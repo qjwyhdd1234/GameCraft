@@ -1,0 +1,51 @@
+name: Build macOS Apple Silicon (.app & .dmg)
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+jobs:
+  build-macos-arm64:
+    runs-on: macos-14
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Build frontend
+        run: |
+          npm --prefix frontend ci
+          npm --prefix frontend run build
+
+      - name: Download MobileSAM ONNX weights
+        run: |
+          mkdir -p models/mobilesam
+          curl -fSL "https://huggingface.co/Acly/MobileSAM/resolve/main/mobile_sam_image_encoder.onnx" \
+            -o models/mobilesam/mobile_sam_image_encoder.onnx
+          curl -fSL "https://huggingface.co/Acly/MobileSAM/resolve/main/sam_mask_decoder_multi.onnx" \
+            -o models/mobilesam/sam_mask_decoder_multi.onnx
+
+      - name: Build native .app and .dmg
+        run: |
+          chmod +x macos/build_mac_app.sh
+          bash macos/build_mac_app.sh
+
+      - name: Upload macOS ARM64 DMG artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dreamcraft-studio-macos-arm64
+          path: |
+            dist/造梦工坊-macOS-arm64.dmg
+          retention-days: 30

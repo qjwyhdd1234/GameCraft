@@ -1,0 +1,443 @@
+"""Permanent universal game-dev experience memory, engine detection & dynamic Skills injection."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import re
+import sys
+from typing import Any
+
+from ..config import APP_DATA_DIR, bundle_root
+
+KNOWLEDGE_DIR = bundle_root() / "knowledge"
+MODELING_EXP_PATH = KNOWLEDGE_DIR / "modeling_experience.md"
+MAP_EXP_PATH = KNOWLEDGE_DIR / "map_making_experience.md"
+VERIFICATION_RULES_PATH = KNOWLEDGE_DIR / "verification_capture_rules.md"
+USER_MEMORY_PATH = APP_DATA_DIR / "user_experience_memory.md"
+USER_KNOWLEDGE_OVERRIDE_DIR = APP_DATA_DIR / "knowledge"
+
+
+def _active_exp_path(builtin_path: Path) -> Path:
+    if getattr(sys, "frozen", False):
+        ovr = USER_KNOWLEDGE_OVERRIDE_DIR / builtin_path.name
+        if ovr.is_file():
+            return ovr
+    return builtin_path
+
+
+def _read_exp_text(builtin_path: Path) -> str:
+    p = _active_exp_path(builtin_path)
+    return p.read_text(encoding="utf-8") if p.is_file() else ""
+
+_LEGACY_DEFAULT_SNIPPET = "基础柔和基底草（如梦幻蓝绿）"
+
+DEFAULT_USER_MEMORY = """# 我的通用游戏开发经验与审美偏好（可随时补充，所有项目与模型永久生效）
+
+- 【通用建模底线】拒绝粗陋方盒积木、硬卡纸软装、橡皮泥质感、大面积马赛克 UV 与悬空/穿模浮件；硬表面与布料有机结构各用擅长工具。
+- 【通用场景底线】先定光影氛围与尺度比例再细化摆件；地表需基础铺装消除塑料裸地，不同区域做出明确层次与密度差异；改场景必保护未提及区域并全图防悬空体检。
+- 【通用交付习惯】重大修改优先基于参考图与同机位对比核验；改完代码或场景后主动同步并保存，不掩盖报错。
+"""
+
+SKILL_ROOTS = [
+    Path.home() / ".agents" / "skills",
+    Path.home() / ".codex" / "skills",
+]
+
+# Engine-neutral + engine-specific skill routing table
+GENERAL_SKILL_ROUTES: list[tuple[tuple[str, ...], list[str]]] = [
+    (
+        ("ui", "hud", "界面", "按钮", "图标", "弹窗", "菜单", "交互", "排版"),
+        ["game-ui-ux"],
+    ),
+    (
+        ("存档", "保存数据", "save", "load", "datastore", "排行榜"),
+        ["save-systems"],
+    ),
+    (
+        ("建模", "模型", "mesh", "glb", "fbx", "blender", "雕刻", "拓扑", "布料", "服装", "角色", "武器", "道具", "雕塑", "树"),
+        ["blender-hardsurface-modeling", "blender-asset-qa"],
+    ),
+    (
+        ("贴图", "pbr", "uv", "材质", "粗糙", "法线", "烘焙", "normal", "roughness", "发霉", "塑料"),
+        ["blender-pbr-materials", "blender-texture-baking"],
+    ),
+    (
+        ("骨骼", "权重", "蒙皮", "动画", "步态", "rig", "skin", "nla", "披风"),
+        ["blender-character-rigging", "blender-animation"],
+    ),
+    (
+        ("forma", "sculta", "scolta", "硬表面", "建筑", "塔", "拱门", "齿轮", "桥梁"),
+        ["sculta", "blender-hardsurface-modeling", "forma"],
+    ),
+    (
+        ("地图", "场景", "地形", "草地", "植被", "光影", "氛围", "效果图", "悬空", "穿模", "天气", "夜景", "灯光", "关卡", "路线"),
+        ["level-design", "blender-environment-kits", "blender-time-of-day"],
+    ),
+    (
+        ("特效", "vfx", "粒子", "手感", "打击感", "震屏", "shader", "着色器"),
+        ["game-feel", "shader-programming"],
+    ),
+    (
+        ("优化", "卡顿", "掉帧", "内存", "lod", "面数", "draw call", "性能"),
+        ["performance-optimization", "blender-game-optimization"],
+    ),
+    (
+        ("ai", "寻路", "状态机", "行为树", "巡逻", "敌人", "npc"),
+        ["game-ai"],
+    ),
+    (
+        ("相机", "镜头", "视角", "跟拍", "第三人称", "防遮挡"),
+        ["camera-systems"],
+    ),
+]
+
+ENGINE_BONUS_SKILLS: dict[str, dict[str, list[str]]] = {
+    "roblox": {
+        "script": ["roblox-studio-workflow", "roblox-luau"],
+        "ui": ["roblox-ui"],
+        "save": ["roblox-datastores"],
+        "physics": ["roblox-physics"],
+    },
+    "unity": {
+        "script": ["unity-csharp-scripting", "unity-scriptableobjects"],
+        "map": ["unity-navmesh", "unity-physics"],
+        "anim": ["unity-animation"],
+    },
+    "godot": {
+        "script": ["godot-gdscript", "godot-nodes-scenes"],
+        "ui": ["godot-ui-control"],
+        "map": ["godot-3d-essentials", "godot-physics"],
+        "anim": ["godot-animation"],
+    },
+    "unreal": {
+        "script": ["unreal-blueprints", "unreal-cpp-gameplay"],
+        "ai": ["unreal-behavior-trees"],
+        "vfx": ["unreal-niagara"],
+    },
+    "threejs": {
+        "script": ["threejs-scene-setup", "threejs-gltf-loading", "threejs-materials-lighting"],
+    },
+}
+
+_SKILLS_INDEX_CACHE: dict[str, Path] | None = None
+
+
+def detect_project_engine(project_root: Path, configured_kind: str = "") -> str:
+    """Detect active game engine from workspace files rather than assuming a single engine."""
+    if project_root.is_dir():
+        try:
+            if (project_root / "project.godot").is_file():
+                return "godot"
+            if (project_root / "Assets").is_dir() and (project_root / "ProjectSettings").is_dir():
+                return "unity"
+            if any(project_root.glob("*.uproject")):
+                return "unreal"
+            if any(project_root.glob("*.rbxl")) or any(project_root.glob("*.rbxlx")) or (project_root / "default.project.json").is_file():
+                return "roblox"
+            pkg = project_root / "package.json"
+            if pkg.is_file() and "three" in pkg.read_text(encoding="utf-8", errors="ignore").lower():
+                return "threejs"
+        except OSError:
+            pass
+    kind = (configured_kind or "").strip().lower()
+    return kind or "generic"
+
+
+def _ensure_user_memory() -> Path:
+    APP_DATA_DIR.mkdir(parents=True, exist_ok=True)
+    if not USER_MEMORY_PATH.is_file():
+        USER_MEMORY_PATH.write_text(DEFAULT_USER_MEMORY, encoding="utf-8")
+    else:
+        try:
+            cur = USER_MEMORY_PATH.read_text(encoding="utf-8")
+            if _LEGACY_DEFAULT_SNIPPET in cur and len(cur) < 500:
+                USER_MEMORY_PATH.write_text(DEFAULT_USER_MEMORY, encoding="utf-8")
+        except OSError:
+            pass
+    return USER_MEMORY_PATH
+
+
+def append_user_memory(note: str, *, category: str = "通用经验") -> dict[str, Any]:
+    """Append a reusable rule/pitfall into persistent user memory (deduplicated)."""
+    p = _ensure_user_memory()
+    cleaned = " ".join((note or "").strip().splitlines()).strip()
+    if not cleaned:
+        return {"ok": False, "error": "Empty experience note."}
+    cur = p.read_text(encoding="utf-8")
+    if cleaned in cur:
+        return {"ok": True, "added": False, "reason": "Already recorded", "path": str(p)}
+    cat = (category or "通用经验").strip()[:20]
+    line = f"- 【{cat}】{cleaned}"
+    updated = cur.rstrip() + "\n" + line + "\n"
+    p.write_text(updated, encoding="utf-8")
+    return {"ok": True, "added": True, "entry": line, "path": str(p)}
+
+
+def index_local_skills(force: bool = False) -> dict[str, Path]:
+    """Scan ~/.agents/skills and ~/.codex/skills once and return {skill_name: SKILL.md path}."""
+    global _SKILLS_INDEX_CACHE
+    if _SKILLS_INDEX_CACHE is not None and not force:
+        return _SKILLS_INDEX_CACHE
+    found: dict[str, Path] = {}
+    for root in SKILL_ROOTS:
+        if not root.is_dir():
+            continue
+        try:
+            for d in root.iterdir():
+                if not d.is_dir():
+                    continue
+                sf = d / "SKILL.md"
+                if sf.is_file() and d.name not in found:
+                    found[d.name] = sf
+        except OSError:
+            continue
+    _SKILLS_INDEX_CACHE = found
+    return found
+
+
+def read_knowledge_bundle() -> dict[str, Any]:
+    """Return all editable permanent experience playbooks & local skills index summary."""
+    _ensure_user_memory()
+    modeling_txt = _read_exp_text(MODELING_EXP_PATH)
+    map_txt = _read_exp_text(MAP_EXP_PATH)
+    verify_txt = _read_exp_text(VERIFICATION_RULES_PATH)
+    user_txt = USER_MEMORY_PATH.read_text(encoding="utf-8") if USER_MEMORY_PATH.is_file() else ""
+    skills = index_local_skills()
+    return {
+        "modelingExperience": modeling_txt,
+        "mapExperience": map_txt,
+        "verificationRules": verify_txt,
+        "userMemory": user_txt,
+        "modelingPath": str(_active_exp_path(MODELING_EXP_PATH)),
+        "mapPath": str(_active_exp_path(MAP_EXP_PATH)),
+        "verificationPath": str(_active_exp_path(VERIFICATION_RULES_PATH)),
+        "userMemoryPath": str(USER_MEMORY_PATH),
+        "localSkillsCount": len(skills),
+        "localSkillNamesSample": sorted(skills.keys())[:40],
+    }
+
+
+def save_knowledge_bundle(
+    *,
+    modeling_experience: str | None = None,
+    map_experience: str | None = None,
+    verification_rules: str | None = None,
+    user_memory: str | None = None,
+) -> dict[str, Any]:
+    """Persist edits made by the user in Settings -> AI 经验库."""
+    APP_DATA_DIR.mkdir(parents=True, exist_ok=True)
+    target_dir = USER_KNOWLEDGE_OVERRIDE_DIR if getattr(sys, "frozen", False) else KNOWLEDGE_DIR
+    target_dir.mkdir(parents=True, exist_ok=True)
+    if modeling_experience is not None:
+        (target_dir / MODELING_EXP_PATH.name).write_text(modeling_experience, encoding="utf-8")
+    if map_experience is not None:
+        (target_dir / MAP_EXP_PATH.name).write_text(map_experience, encoding="utf-8")
+    if verification_rules is not None:
+        (target_dir / VERIFICATION_RULES_PATH.name).write_text(verification_rules, encoding="utf-8")
+    if user_memory is not None:
+        USER_MEMORY_PATH.write_text(user_memory, encoding="utf-8")
+    return read_knowledge_bundle()
+
+
+def _compact_project_context(project_root: Path, engine_kind: str) -> str:
+    """Summarize live workspace build progress, board notes/picks, and existing asset catalog."""
+    lines: list[str] = [f"- 当前识别项目引擎：`{engine_kind}` · 根目录：`{project_root.name}`"]
+
+    builds_p = project_root / "docs" / "design" / ".genex-builds.json"
+    if builds_p.is_file():
+        try:
+            b = json.loads(builds_p.read_text(encoding="utf-8-sig"))
+            if isinstance(b, dict):
+                summary = str(b.get("summary") or "").strip()
+                if summary:
+                    lines.append(f"- 当前项目进度摘要：{summary[:260]}")
+                steps = [s for s in (b.get("steps") or []) if isinstance(s, dict)]
+                if steps:
+                    done_n = sum(1 for s in steps if s.get("status") == "done")
+                    active = [str(s.get("title") or "") for s in steps if s.get("status") != "done"][:3]
+                    lines.append(f"- 构建阶段：{done_n}/{len(steps)} 已完成；待推进：{' / '.join(active) if active else '全部完成'}")
+        except (OSError, ValueError):
+            pass
+
+    board_p = project_root / "docs" / "design" / ".genex-board.json"
+    if board_p.is_file():
+        try:
+            bd = json.loads(board_p.read_text(encoding="utf-8-sig"))
+            if isinstance(bd, dict):
+                stickies = [str(s.get("text") or "").strip() for s in (bd.get("stickies") or []) if isinstance(s, dict) and s.get("text")]
+                notes = [str(n).strip() for n in (bd.get("notes") or []) if str(n).strip()]
+                if stickies or notes:
+                    joined = "；".join((stickies + notes)[:5])[:300]
+                    lines.append(f"- 设计画布批注/便签：{joined}")
+                use_items = [Path(k).name for k, v in (bd.get("picks") or {}).items() if isinstance(v, dict) and v.get("pick") == "use"]
+                cut_items = [Path(k).name for k, v in (bd.get("picks") or {}).items() if isinstance(v, dict) and v.get("pick") == "cut"]
+                if use_items:
+                    lines.append(f"- 画布标为「采用」参考：{', '.join(use_items[:8])}")
+                if cut_items:
+                    lines.append(f"- 画布标为「淘汰」方向（勿重复）：{', '.join(cut_items[:6])}")
+        except (OSError, ValueError):
+            pass
+
+    cat_p = project_root / "assets" / "CATALOG.md"
+    if cat_p.is_file():
+        try:
+            raw = cat_p.read_text(encoding="utf-8", errors="replace")
+            asset_names = re.findall(r"^\|\s*`?([A-Za-z0-9_\-\u4e00-\u9fff ]{2,42})`?\s*\|", raw, flags=re.M)
+            asset_names = [a.strip() for a in asset_names if a.strip() and a.strip() not in ("资产名", "Asset", "---", "名称")]
+            uniq = list(dict.fromkeys(asset_names))
+            if uniq:
+                lines.append(f"- 项目已有资产清单（`assets/CATALOG.md` 共 {len(uniq)} 项，优先复用禁造粗糙占位块）：{', '.join(uniq[:16])}")
+        except OSError:
+            pass
+
+    for doc_name in ("AGENTS.md", "MODELING_PIPELINE.md"):
+        dp = project_root / doc_name
+        if dp.is_file():
+            lines.append(f"- 项目本地规范：`{dp}`（如与通用经验同时存在，项目特定约定可作补充）")
+
+    return "\n".join(lines)
+
+
+def _match_skill_snippets(
+    user_text: str,
+    engine_kind: str = "generic",
+    *,
+    max_skills: int = 2,
+    max_chars_per_skill: int = 1100,
+) -> list[tuple[str, str]]:
+    """Dynamically pick up to 2 most relevant local SKILL.md excerpts tailored to task + detected engine."""
+    q = (user_text or "").lower()
+    skills_idx = index_local_skills()
+    if not skills_idx or not q:
+        return []
+
+    chosen: list[str] = []
+
+    # 1. Engine-aware skills first when relevant keywords appear
+    eb = ENGINE_BONUS_SKILLS.get(engine_kind) or {}
+    if any(k in q for k in ("ui", "hud", "界面", "按钮", "菜单", "弹窗")):
+        for sn in eb.get("ui", []):
+            if sn in skills_idx and sn not in chosen:
+                chosen.append(sn)
+    if any(k in q for k in ("脚本", "代码", "bug", "报错", "修复", "系统", "逻辑", "script", "client", "server", "remote")):
+        for sn in eb.get("script", []):
+            if sn in skills_idx and sn not in chosen:
+                chosen.append(sn)
+    if any(k in q for k in ("存档", "保存", "datastore")):
+        for sn in eb.get("save", []):
+            if sn in skills_idx and sn not in chosen:
+                chosen.append(sn)
+    if any(k in q for k in ("地图", "场景", "碰撞", "物理", "地形", "射线")):
+        for sn in eb.get("map", []) + eb.get("physics", []):
+            if sn in skills_idx and sn not in chosen:
+                chosen.append(sn)
+
+    # 2. General cross-engine skills
+    for keywords, skill_names in GENERAL_SKILL_ROUTES:
+        if any(kw in q for kw in keywords):
+            for sn in skill_names:
+                if sn in skills_idx and sn not in chosen:
+                    chosen.append(sn)
+                    if len(chosen) >= max_skills:
+                        break
+        if len(chosen) >= max_skills:
+            break
+
+    out: list[tuple[str, str]] = []
+    for sn in chosen[:max_skills]:
+        try:
+            raw = skills_idx[sn].read_text(encoding="utf-8", errors="replace")
+            body = re.sub(r"^---\s*\n.*?\n---\s*\n", "", raw, count=1, flags=re.DOTALL).strip()
+            snippet = body[:max_chars_per_skill]
+            if len(body) > max_chars_per_skill:
+                snippet += "\n...(完整技能位于 " + str(skills_idx[sn]) + ")"
+            out.append((sn, snippet))
+        except OSError:
+            continue
+    return out
+
+
+def build_experience_injection(
+    project_root: Path,
+    user_text: str,
+    *,
+    project_kind: str = "",
+    has_model_pick: bool = False,
+    has_scene_pick: bool = False,
+    is_cli_provider: bool = False,
+    enabled: bool = True,
+) -> str:
+    """Build compact, topic- & engine-aware permanent experience + project state + Skills block."""
+    if not enabled:
+        return ""
+
+    _ensure_user_memory()
+    engine_kind = detect_project_engine(project_root, project_kind)
+    q = (user_text or "").lower()
+
+    want_modeling = has_model_pick or any(
+        k in q
+        for k in (
+            "建模", "模型", "mesh", "glb", "fbx", "blender", "forma", "sculta", "雕刻", "贴图", "uv", "pbr",
+            "材质", "烘焙", "骨骼", "权重", "动画", "步态", "武器", "角色", "服装", "大衣", "兜帽",
+            "披风", "道具", "雕塑", "单独渲染", "隔离", "四视图", "树", "草",
+        )
+    )
+    want_map = has_scene_pick or any(
+        k in q
+        for k in (
+            "地图", "场景", "地形", "草地", "植被", "光影", "氛围", "效果图", "悬空", "穿模", "布局",
+            "区域", "板块", "夜景", "灯光", "建筑", "地标", "路径", "道路", "水", "白模", "截屏", "体检", "建图", "关卡",
+        )
+    )
+    want_code_or_ui = any(
+        k in q
+        for k in (
+            "ui", "hud", "界面", "按钮", "图标", "脚本", "代码", "bug", "报错", "修复", "逻辑", "存档", "背包", "商店", "技能",
+        )
+    )
+    want_broad = any(k in q for k in ("巡检", "全局", "总体", "规划", "从头", "整体"))
+
+    # Avoid bloating pure UI/code fixes with unrelated 3D cloth/terrain playbooks; inject both when broad or ambiguous
+    if not want_modeling and not want_map and (want_broad or not want_code_or_ui):
+        want_modeling = True
+        want_map = True
+
+    sections: list[str] = ["=== 造梦工坊 · 通用游戏开发经验库（跨风格/跨引擎自动生效） ==="]
+
+    user_mem = USER_MEMORY_PATH.read_text(encoding="utf-8").strip() if USER_MEMORY_PATH.is_file() else ""
+    if user_mem:
+        sections.append(user_mem[:1400])
+
+    if want_modeling:
+        txt = _read_exp_text(MODELING_EXP_PATH).strip()
+        if txt:
+            sections.append(txt)
+
+    if want_map:
+        txt = _read_exp_text(MAP_EXP_PATH).strip()
+        if txt:
+            sections.append(txt)
+
+    vtxt = _read_exp_text(VERIFICATION_RULES_PATH).strip()
+    if vtxt:
+        sections.append(vtxt)
+
+    proj_ctx = _compact_project_context(project_root, engine_kind)
+    if proj_ctx:
+        sections.append("=== 当前工作区实时上下文 ===\n" + proj_ctx)
+
+    if not is_cli_provider:
+        matched = _match_skill_snippets(user_text, engine_kind, max_skills=2, max_chars_per_skill=1100)
+        if matched:
+            sk_lines = ["=== 本轮按任务动态挂载的本地 Skills ==="]
+            for sname, snippet in matched:
+                sk_lines.append(f"[Skill: {sname}]\n{snippet}")
+            sections.append("\n\n".join(sk_lines))
+    else:
+        matched = _match_skill_snippets(user_text, engine_kind, max_skills=3, max_chars_per_skill=80)
+        if matched:
+            sections.append("=== 建议优先参考的本地 Skills ===\n" + ", ".join(sn for sn, _ in matched))
+
+    return "\n\n".join(sections)

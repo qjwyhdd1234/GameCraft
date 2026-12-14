@@ -1,0 +1,572 @@
+"""SQLite persistence for chat sessions, messages, spatial snapshots, and spatial picks."""
+
+from __future__ import annotations
+
+from contextlib import closing
+from datetime import datetime, timezone
+import json
+from pathlib import Path
+import sqlite3
+import uuid
+from typing import Any
+
+from .config import DB_PATH
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).astimezone().isoformat(timespec="milliseconds")
+
+
+class StudioDB:
+    """Lightweight SQLite store for Game Agent Studio."""
+
+    def __init__(self, path: Path | None = None):
+        self.path = path or DB_PATH
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._init_schema()
+
+    def _connect(self) -> sqlite3.Connection:
+        con = sqlite3.connect(str(self.path), timeout=15.0)
+        con.row_factory = sqlite3.Row
+        con.execute("PRAGMA busy_timeout=15000")
+        return con
+
+    def _init_schema(self) -> None:
+        with closing(self._connect()) as con:
+            con.execute("PRAGMA journal_mode=WAL")
+            con.execute("PRAGMA synchronous=NORMAL")
+            con.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS sessions (
+                    id TEXT PRIMARY KEY,
+                    project_id TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    provider TEXT NOT NULL DEFAULT 'cli_agy',
+                    cli_conversation_id TEXT DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS messages (
+                    id TEXT PRIMARY KEY,
+                    session_id TEXT NOT NULL,
+                    role TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    tool_events_json TEXT NOT NULL DEFAULT '[]',
+                    snapshot_id TEXT DEFAULT '',
+                    pick_ids_json TEXT NOT NULL DEFAULT '[]',
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, created_at);
+                CREATE TABLE IF NOT EXISTS snapshots (
+                    id TEXT PRIMARY KEY,
+                    project_id TEXT NOT NULL,
+                    session_id TEXT DEFAULT '',
+                    source TEXT NOT NULL,
+                    title TEXT NOT NULL DEFAULT '',
+                    image_path TEXT NOT NULL,
+                    meta_json TEXT NOT NULL DEFAULT '{}',
+                    regions_json TEXT NOT NULL DEFAULT '[]',
+                    parent_snapshot_id TEXT DEFAULT '',
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_snapshots_project ON snapshots(project_id, created_at);
+                CREATE TABLE IF NOT EXISTS spatial_picks (
+                    id TEXT PRIMARY KEY,
+                    snapshot_id TEXT NOT NULL,
+                    project_id TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    u REAL NOT NULL,
+                    v REAL NOT NULL,
+                    box_json TEXT DEFAULT '',
+                    annotated_path TEXT DEFAULT '',
+                    crop_path TEXT DEFAULT '',
+                    anchor_json TEXT NOT NULL DEFAULT '{}',
+                    created_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS checkpoints (
+                    id TEXT PRIMARY KEY,
+                    project_id TEXT NOT NULL,
+                    session_id TEXT DEFAULT '',
+                    label TEXT NOT NULL,
+                    stage_index INTEGER DEFAULT 0,
+                    git_head TEXT DEFAULT '',
+                    git_stash_ref TEXT DEFAULT '',
+                    backup_dir TEXT DEFAULT '',
+                    studio_saved INTEGER DEFAULT 0,
+                    snapshot_id TEXT DEFAULT '',
+                    meta_json TEXT NOT NULL DEFAULT '{}',
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_checkpoints_project ON checkpoints(project_id, created_at);
+                CREATE TABLE IF NOT EXISTS session_memory (
+                    session_id TEXT PRIMARY KEY,
+                    project_id TEXT NOT NULL,
+                    summary_md TEXT NOT NULL DEFAULT '',
+                    facts_json TEXT NOT NULL DEFAULT '{}',
+                    compacted_count INTEGER DEFAULT 0,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS run_journal (
+                    id TEXT PRIMARY KEY,
+                    session_id TEXT NOT NULL,
+                    project_id TEXT NOT NULL,
+                    speed TEXT NOT NULL DEFAULT 'fast',
+                    stage_title TEXT DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'done',
+                    summary TEXT NOT NULL DEFAULT '',
+                    gate_json TEXT NOT NULL DEFAULT '{}',
+                    critic_json TEXT NOT NULL DEFAULT '{}',
+                    checkpoint_id TEXT DEFAULT '',
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_journal_session ON run_journal(session_id, created_at);
+                """
+            )
+            con.commit()
+
+    # -- Sessions --
+    def create_session(self, project_id: str, title: str = "新对话", provider: str = "cli_agy") -> dict[str, Any]:
+        sid = str(uuid.uuid4())
+        now = _now_iso()
+        with closing(self._connect()) as con:
+            con.execute(
+                "INSERT INTO sessions (id, project_id, title, provider, created_at, updated_at) VALUES (?,?,?,?,?,?)",
+                (sid, project_id, title, provider, now, now),
+            )
+            con.commit()
+        return self.get_session(sid)  # type: ignore[return-value]
+
+    def get_session(self, session_id: str) -> dict[str, Any] | None:
+        with closing(self._connect()) as con:
+            row = con.execute("SELECT * FROM sessions WHERE id = ?", (session_id,)).fetchone()
+        return dict(row) if row else None
+
+    def list_sessions(self, project_id: str | None = None, limit: int = 40) -> list[dict[str, Any]]:
+        with closing(self._connect()) as con:
+            if project_id:
+                rows = con.execute(
+                    "SELECT * FROM sessions WHERE project_id = ? ORDER BY updated_at DESC LIMIT ?",
+                    (project_id, limit),
+                ).fetchall()
+            else:
+                rows = con.execute("SELECT * FROM sessions ORDER BY updated_at DESC LIMIT ?", (limit,)).fetchall()
+        return [dict(r) for r in rows]
+
+    def update_session(
+        self,
+        session_id: str,
+        *,
+        title: str | None = None,
+        provider: str | None = None,
+        cli_conversation_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        fields: list[str] = ["updated_at = ?"]
+        values: list[Any] = [_now_iso()]
+        if title is not None:
+            fields.append("title = ?")
+            values.append(title[:120])
+        if provider is not None:
+            fields.append("provider = ?")
+            values.append(provider)
+        if cli_conversation_id is not None:
+            fields.append("cli_conversation_id = ?")
+            values.append(cli_conversation_id)
+        values.append(session_id)
+        with closing(self._connect()) as con:
+            con.execute(f"UPDATE sessions SET {', '.join(fields)} WHERE id = ?", values)
+            con.commit()
+        return self.get_session(session_id)
+
+    def delete_session(self, session_id: str) -> None:
+        with closing(self._connect()) as con:
+            con.execute("DELETE FROM messages WHERE session_id = ?", (session_id,))
+            con.execute("DELETE FROM session_memory WHERE session_id = ?", (session_id,))
+            con.execute("DELETE FROM run_journal WHERE session_id = ?", (session_id,))
+            con.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
+            con.commit()
+
+    # -- Messages --
+    def add_message(
+        self,
+        session_id: str,
+        role: str,
+        content: str,
+        *,
+        tool_events: list[dict[str, Any]] | None = None,
+        snapshot_id: str = "",
+        pick_ids: list[str] | None = None,
+    ) -> dict[str, Any]:
+        mid = str(uuid.uuid4())
+        now = _now_iso()
+        with closing(self._connect()) as con:
+            con.execute(
+                """INSERT INTO messages
+                   (id, session_id, role, content, tool_events_json, snapshot_id, pick_ids_json, created_at)
+                   VALUES (?,?,?,?,?,?,?,?)""",
+                (
+                    mid,
+                    session_id,
+                    role,
+                    content,
+                    json.dumps(tool_events or [], ensure_ascii=False),
+                    snapshot_id or "",
+                    json.dumps(pick_ids or [], ensure_ascii=False),
+                    now,
+                ),
+            )
+            con.execute("UPDATE sessions SET updated_at = ? WHERE id = ?", (now, session_id))
+            con.commit()
+        return self.get_message(mid)  # type: ignore[return-value]
+
+    def _hydrate_message(self, row: sqlite3.Row) -> dict[str, Any]:
+        d = dict(row)
+        d["tool_events"] = json.loads(d.pop("tool_events_json") or "[]")
+        d["pick_ids"] = json.loads(d.pop("pick_ids_json") or "[]")
+        return d
+
+    def get_message(self, message_id: str) -> dict[str, Any] | None:
+        with closing(self._connect()) as con:
+            row = con.execute("SELECT * FROM messages WHERE id = ?", (message_id,)).fetchone()
+        return self._hydrate_message(row) if row else None
+
+    def list_messages(self, session_id: str, limit: int = 100) -> list[dict[str, Any]]:
+        with closing(self._connect()) as con:
+            rows = con.execute(
+                "SELECT * FROM messages WHERE session_id = ? ORDER BY created_at ASC, rowid ASC LIMIT ?",
+                (session_id, limit),
+            ).fetchall()
+        return [self._hydrate_message(r) for r in rows]
+
+    # -- Snapshots --
+    def create_snapshot(
+        self,
+        *,
+        project_id: str,
+        source: str,
+        image_path: str,
+        meta: dict[str, Any],
+        regions: list[dict[str, Any]] | None = None,
+        session_id: str = "",
+        title: str = "",
+        parent_snapshot_id: str = "",
+        snapshot_id: str | None = None,
+    ) -> dict[str, Any]:
+        sid = snapshot_id or f"snap_{uuid.uuid4().hex[:12]}"
+        now = _now_iso()
+        with closing(self._connect()) as con:
+            con.execute(
+                """INSERT INTO snapshots
+                   (id, project_id, session_id, source, title, image_path, meta_json, regions_json, parent_snapshot_id, created_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    sid,
+                    project_id,
+                    session_id or "",
+                    source,
+                    title or source,
+                    image_path,
+                    json.dumps(meta, ensure_ascii=False),
+                    json.dumps(regions or [], ensure_ascii=False),
+                    parent_snapshot_id or "",
+                    now,
+                ),
+            )
+            con.commit()
+        return self.get_snapshot(sid)  # type: ignore[return-value]
+
+    def _hydrate_snapshot(self, row: sqlite3.Row) -> dict[str, Any]:
+        d = dict(row)
+        d["meta"] = json.loads(d.pop("meta_json") or "{}")
+        d["regions"] = json.loads(d.pop("regions_json") or "[]")
+        return d
+
+    def get_snapshot(self, snapshot_id: str) -> dict[str, Any] | None:
+        with closing(self._connect()) as con:
+            row = con.execute("SELECT * FROM snapshots WHERE id = ?", (snapshot_id,)).fetchone()
+        return self._hydrate_snapshot(row) if row else None
+
+    def update_snapshot_regions(self, snapshot_id: str, regions: list[dict[str, Any]]) -> dict[str, Any] | None:
+        with closing(self._connect()) as con:
+            con.execute(
+                "UPDATE snapshots SET regions_json = ? WHERE id = ?",
+                (json.dumps(regions, ensure_ascii=False), snapshot_id),
+            )
+            con.commit()
+        return self.get_snapshot(snapshot_id)
+
+    def list_snapshots(self, project_id: str | None = None, limit: int = 30) -> list[dict[str, Any]]:
+        with closing(self._connect()) as con:
+            if project_id:
+                rows = con.execute(
+                    "SELECT * FROM snapshots WHERE project_id = ? ORDER BY created_at DESC LIMIT ?",
+                    (project_id, limit),
+                ).fetchall()
+            else:
+                rows = con.execute("SELECT * FROM snapshots ORDER BY created_at DESC LIMIT ?", (limit,)).fetchall()
+        return [self._hydrate_snapshot(r) for r in rows]
+
+    # -- Spatial Picks --
+    def create_pick(
+        self,
+        *,
+        snapshot_id: str,
+        project_id: str,
+        kind: str,
+        u: float,
+        v: float,
+        box: list[float] | None,
+        annotated_path: str,
+        crop_path: str,
+        anchor: dict[str, Any],
+    ) -> dict[str, Any]:
+        pid = f"pick_{uuid.uuid4().hex[:10]}"
+        now = _now_iso()
+        with closing(self._connect()) as con:
+            con.execute(
+                """INSERT INTO spatial_picks
+                   (id, snapshot_id, project_id, kind, u, v, box_json, annotated_path, crop_path, anchor_json, created_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    pid,
+                    snapshot_id,
+                    project_id,
+                    kind,
+                    float(u),
+                    float(v),
+                    json.dumps(box) if box else "",
+                    annotated_path,
+                    crop_path,
+                    json.dumps(anchor, ensure_ascii=False),
+                    now,
+                ),
+            )
+            con.commit()
+        return self.get_pick(pid)  # type: ignore[return-value]
+
+    def _hydrate_pick(self, row: sqlite3.Row) -> dict[str, Any]:
+        d = dict(row)
+        raw_box = d.pop("box_json")
+        d["box"] = json.loads(raw_box) if raw_box else None
+        d["anchor"] = json.loads(d.pop("anchor_json") or "{}")
+        return d
+
+    def get_pick(self, pick_id: str) -> dict[str, Any] | None:
+        with closing(self._connect()) as con:
+            row = con.execute("SELECT * FROM spatial_picks WHERE id = ?", (pick_id,)).fetchone()
+        return self._hydrate_pick(row) if row else None
+
+    def update_pick(
+        self,
+        pick_id: str,
+        *,
+        box: list[float] | None,
+        annotated_path: str,
+        crop_path: str,
+        anchor: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        with closing(self._connect()) as con:
+            con.execute(
+                """UPDATE spatial_picks
+                   SET box_json = ?, annotated_path = ?, crop_path = ?, anchor_json = ?
+                   WHERE id = ?""",
+                (
+                    json.dumps(box) if box else "",
+                    annotated_path,
+                    crop_path,
+                    json.dumps(anchor, ensure_ascii=False),
+                    pick_id,
+                ),
+            )
+            con.commit()
+        return self.get_pick(pick_id)
+
+    def list_picks(self, snapshot_id: str) -> list[dict[str, Any]]:
+        with closing(self._connect()) as con:
+            rows = con.execute(
+                "SELECT * FROM spatial_picks WHERE snapshot_id = ? ORDER BY created_at DESC",
+                (snapshot_id,),
+            ).fetchall()
+        return [self._hydrate_pick(r) for r in rows]
+
+    # -- Checkpoints (Auto Save-Points) --
+    def create_checkpoint(
+        self,
+        *,
+        project_id: str,
+        session_id: str = "",
+        label: str,
+        stage_index: int = 0,
+        git_head: str = "",
+        git_stash_ref: str = "",
+        backup_dir: str = "",
+        studio_saved: bool = False,
+        snapshot_id: str = "",
+        meta: dict[str, Any] | None = None,
+        checkpoint_id: str | None = None,
+    ) -> dict[str, Any]:
+        cid = checkpoint_id or f"cp_{uuid.uuid4().hex[:10]}"
+        now = _now_iso()
+        with closing(self._connect()) as con:
+            con.execute(
+                """INSERT INTO checkpoints
+                   (id, project_id, session_id, label, stage_index, git_head, git_stash_ref,
+                    backup_dir, studio_saved, snapshot_id, meta_json, created_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    cid,
+                    project_id,
+                    session_id or "",
+                    label[:160],
+                    int(stage_index),
+                    git_head or "",
+                    git_stash_ref or "",
+                    backup_dir or "",
+                    1 if studio_saved else 0,
+                    snapshot_id or "",
+                    json.dumps(meta or {}, ensure_ascii=False),
+                    now,
+                ),
+            )
+            con.commit()
+        return self.get_checkpoint(cid)  # type: ignore[return-value]
+
+    def _hydrate_checkpoint(self, row: sqlite3.Row) -> dict[str, Any]:
+        d = dict(row)
+        d["studio_saved"] = bool(d.get("studio_saved"))
+        d["meta"] = json.loads(d.pop("meta_json") or "{}")
+        return d
+
+    def get_checkpoint(self, checkpoint_id: str) -> dict[str, Any] | None:
+        with closing(self._connect()) as con:
+            row = con.execute("SELECT * FROM checkpoints WHERE id = ?", (checkpoint_id,)).fetchone()
+        return self._hydrate_checkpoint(row) if row else None
+
+    def list_checkpoints(self, project_id: str | None = None, session_id: str | None = None, limit: int = 25) -> list[dict[str, Any]]:
+        with closing(self._connect()) as con:
+            if session_id:
+                rows = con.execute(
+                    "SELECT * FROM checkpoints WHERE session_id = ? ORDER BY created_at DESC LIMIT ?",
+                    (session_id, limit),
+                ).fetchall()
+            elif project_id:
+                rows = con.execute(
+                    "SELECT * FROM checkpoints WHERE project_id = ? ORDER BY created_at DESC LIMIT ?",
+                    (project_id, limit),
+                ).fetchall()
+            else:
+                rows = con.execute("SELECT * FROM checkpoints ORDER BY created_at DESC LIMIT ?", (limit,)).fetchall()
+        return [self._hydrate_checkpoint(r) for r in rows]
+
+    # -- Session Compacted Memory --
+    def get_session_memory(self, session_id: str) -> dict[str, Any] | None:
+        with closing(self._connect()) as con:
+            row = con.execute("SELECT * FROM session_memory WHERE session_id = ?", (session_id,)).fetchone()
+        if not row:
+            return None
+        d = dict(row)
+        d["facts"] = json.loads(d.pop("facts_json") or "{}")
+        return d
+
+    def upsert_session_memory(
+        self,
+        *,
+        session_id: str,
+        project_id: str,
+        summary_md: str,
+        facts: dict[str, Any],
+        compacted_count: int,
+    ) -> dict[str, Any]:
+        now = _now_iso()
+        with closing(self._connect()) as con:
+            con.execute(
+                """INSERT INTO session_memory (session_id, project_id, summary_md, facts_json, compacted_count, updated_at)
+                   VALUES (?,?,?,?,?,?)
+                   ON CONFLICT(session_id) DO UPDATE SET
+                     summary_md = excluded.summary_md,
+                     facts_json = excluded.facts_json,
+                     compacted_count = excluded.compacted_count,
+                     updated_at = excluded.updated_at""",
+                (
+                    session_id,
+                    project_id,
+                    summary_md,
+                    json.dumps(facts, ensure_ascii=False),
+                    int(compacted_count),
+                    now,
+                ),
+            )
+            con.commit()
+        return self.get_session_memory(session_id)  # type: ignore[return-value]
+
+    # -- Run Journal --
+    def add_journal_entry(
+        self,
+        *,
+        session_id: str,
+        project_id: str,
+        speed: str = "fast",
+        stage_title: str = "",
+        status: str = "done",
+        summary: str = "",
+        gate: dict[str, Any] | None = None,
+        critic: dict[str, Any] | None = None,
+        checkpoint_id: str = "",
+    ) -> dict[str, Any]:
+        jid = f"jr_{uuid.uuid4().hex[:10]}"
+        now = _now_iso()
+        with closing(self._connect()) as con:
+            con.execute(
+                """INSERT INTO run_journal
+                   (id, session_id, project_id, speed, stage_title, status, summary, gate_json, critic_json, checkpoint_id, created_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    jid,
+                    session_id,
+                    project_id,
+                    speed,
+                    stage_title[:120],
+                    status,
+                    summary[:1200],
+                    json.dumps(gate or {}, ensure_ascii=False),
+                    json.dumps(critic or {}, ensure_ascii=False),
+                    checkpoint_id or "",
+                    now,
+                ),
+            )
+            con.commit()
+            row = con.execute("SELECT * FROM run_journal WHERE id = ?", (jid,)).fetchone()
+        return self._hydrate_journal(row) if row else {
+            "id": jid,
+            "session_id": session_id,
+            "project_id": project_id,
+            "speed": speed,
+            "stage_title": stage_title[:120],
+            "status": status,
+            "summary": summary[:1200],
+            "gate": gate or {},
+            "critic": critic or {},
+            "checkpoint_id": checkpoint_id or "",
+            "created_at": now,
+        }
+
+    def _hydrate_journal(self, row: sqlite3.Row) -> dict[str, Any]:
+        d = dict(row)
+        d["gate"] = json.loads(d.pop("gate_json") or "{}")
+        d["critic"] = json.loads(d.pop("critic_json") or "{}")
+        return d
+
+    def list_journal(self, *, session_id: str | None = None, project_id: str | None = None, limit: int = 30) -> list[dict[str, Any]]:
+        with closing(self._connect()) as con:
+            if session_id:
+                rows = con.execute(
+                    "SELECT * FROM run_journal WHERE session_id = ? ORDER BY created_at DESC LIMIT ?",
+                    (session_id, limit),
+                ).fetchall()
+            elif project_id:
+                rows = con.execute(
+                    "SELECT * FROM run_journal WHERE project_id = ? ORDER BY created_at DESC LIMIT ?",
+                    (project_id, limit),
+                ).fetchall()
+            else:
+                rows = con.execute("SELECT * FROM run_journal ORDER BY created_at DESC LIMIT ?", (limit,)).fetchall()
+        return [self._hydrate_journal(r) for r in rows]

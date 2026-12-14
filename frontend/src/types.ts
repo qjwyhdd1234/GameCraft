@@ -1,0 +1,532 @@
+export type AgentMode = "agent" | "plan" | "ask";
+export type WorkflowSpeed = "auto" | "fast" | "continuous";
+export type EffortLevel = "low" | "medium" | "high" | "xhigh";
+
+export interface WorkflowConfig {
+  defaultSpeed?: WorkflowSpeed;
+  hardFinishGate?: boolean;
+  maxGateRetries?: number;
+  autoCheckpoint?: boolean;
+  visualCritic?: "off" | "auto" | "always";
+  criticProvider?: string;
+  criticModel?: string;
+  autoCompactMessages?: number;
+}
+
+export interface WorkflowStage {
+  index: number;
+  id: string;
+  title: string;
+  focus: string;
+  gateKind: string;
+  shouldCritic: boolean;
+  status: "pending" | "in_progress" | "done" | "warn" | "needs_you" | "skipped";
+}
+
+export interface WorkflowCheckpoint {
+  id: string;
+  project_id: string;
+  session_id: string;
+  label: string;
+  stage_index: number;
+  git_head: string;
+  git_stash_ref: string;
+  backup_dir: string;
+  studio_saved: boolean;
+  snapshot_id: string;
+  meta: {
+    backedFiles?: string[];
+    backedFileCount?: number;
+    placeBackup?: string;
+    isGitRepo?: boolean;
+  };
+  created_at: string;
+}
+
+export interface SessionMemory {
+  session_id: string;
+  project_id: string;
+  summary_md: string;
+  facts: {
+    knownCoordinates?: string[];
+    touchedAssets?: string[];
+    completedStages?: string[];
+    userDecisions?: string[];
+    openIssues?: string[];
+  };
+  compacted_count: number;
+  updated_at: string;
+}
+
+export interface RunJournalEntry {
+  id: string;
+  session_id: string;
+  project_id: string;
+  speed: string;
+  stage_title: string;
+  status: string;
+  summary: string;
+  gate?: { passed?: boolean; required?: string; detail?: string; defects?: string[] };
+  critic?: { skipped?: boolean; score?: number; pass?: boolean; summary?: string; reviewer?: string; defects?: Array<{ severity: string; area: string; issue: string; fix: string }> };
+  checkpoint_id?: string;
+  created_at: string;
+}
+
+export interface SessionWorkflowState {
+  sessionId: string;
+  memory: SessionMemory | null;
+  journal: RunJournalEntry[];
+  checkpoints: WorkflowCheckpoint[];
+  pendingSteers: Array<{ id: string; text: string; createdAt: string }>;
+}
+
+export interface ProjectEntry {
+  id: string;
+  name: string;
+  root: string;
+  kind: string;
+}
+
+export interface CustomProvider {
+  id: string;
+  name: string;
+  protocol: "openai" | "openai_responses" | "anthropic" | "gemini";
+  baseUrl: string;
+  apiKey: string;
+  models: string[];
+  enabled: boolean;
+}
+
+export interface CcSwitchProvider {
+  id: string;
+  providerId: string;
+  source: string;
+  appType: string;
+  name: string;
+  rawName: string;
+  host: string;
+  protocol: "openai" | "openai_responses" | "anthropic" | "gemini";
+  baseUrl: string;
+  hasKey: boolean;
+  keyHint: string;
+  models: string[];
+  isCurrent: boolean;
+  enabled: boolean;
+}
+
+export interface CcSwitchStatus {
+  ok: boolean;
+  found: boolean;
+  dbPath: string;
+  autoSync: boolean;
+  count: number;
+  providers: CcSwitchProvider[];
+}
+
+export interface KnowledgeBundle {
+  ok?: boolean;
+  modelingExperience: string;
+  mapExperience: string;
+  verificationRules?: string;
+  userMemory: string;
+  modelingPath: string;
+  mapPath: string;
+  verificationPath?: string;
+  userMemoryPath: string;
+  localSkillsCount: number;
+  localSkillNamesSample: string[];
+}
+
+export interface ModelCatalogItem {
+  id: string;
+  label: string;
+}
+
+export interface ModelCatalogGroup {
+  provider: string;
+  name: string;
+  badge: string;
+  ready: boolean;
+  supportsEffort: boolean;
+  models: ModelCatalogItem[];
+}
+
+export interface EngineConfig {
+  provider: string;
+  model?: string;
+  effort?: EffortLevel;
+  geminiApiKeys: string[];
+  geminiModel: string;
+  geminiBaseUrl: string;
+  openaiBaseUrl: string;
+  openaiApiKey: string;
+  openaiModel: string;
+  agyBin: string;
+  codexBin: string;
+  autoSyncCcSwitch?: boolean;
+  ccSwitchDbPath?: string;
+  autoInjectExperience?: boolean;
+  customProviders?: CustomProvider[];
+  autoCaptureAfterEdit: boolean;
+  autoSaveStudioAfterEdit?: boolean;
+  autoDecomposeSnapshot: boolean;
+  workflow?: WorkflowConfig;
+}
+
+export interface ContentClass {
+  kind: "terrain_map" | "modeling" | "concept_art" | "ui_hud" | "other";
+  label: string;
+  autoDecompose: boolean;
+}
+
+export interface MapDirectorState {
+  referenceImagePath: string;
+  referenceTitle: string;
+  referenceUrl?: string;
+  referencePalette?: {
+    width: number;
+    height: number;
+    meanLuminance: number;
+    meanSaturation: number;
+    skyAvgHex: string;
+    groundAvgHex: string;
+    dominantColors: Array<{ hex: string; rgb: number[]; ratio: number }>;
+  } | null;
+  referenceCamera?: Record<string, any> | null;
+  cameraBookmarks: Array<{ id: string; name: string; camera: Record<string, any>; createdAt?: string }>;
+}
+
+export interface UpdaterConfig {
+  autoCheck?: boolean;
+  repoUrl?: string;
+  branch?: string;
+  token?: string;
+  includePrerelease?: boolean;
+  lastCheckedAt?: number;
+}
+
+export interface UpdateCheckResult {
+  ok: boolean;
+  currentVersion: string;
+  latestVersion: string;
+  hasUpdate: boolean;
+  source: string;
+  repoUrl: string;
+  releaseName: string;
+  releaseNotes: string;
+  publishedAt: string;
+  releaseUrl: string;
+  assetName: string;
+  assetSize: number;
+  downloadUrl: string;
+  applyMode: "git_pull" | "windows_zip" | "windows_exe" | "macos_dmg" | "macos_zip" | "browser";
+  platform: string;
+  isFrozen: boolean;
+  checkedAt: number;
+  error: string;
+}
+
+export interface UpdaterState {
+  status: "idle" | "checking" | "available" | "up_to_date" | "downloading" | "applying" | "ready_to_restart" | "restarting" | "error";
+  currentVersion: string;
+  resolvedRepoUrl: string;
+  platform: string;
+  isFrozen: boolean;
+  isGitRepo: boolean;
+  progressPct: number;
+  downloadedBytes: number;
+  totalBytes: number;
+  message: string;
+  error: string;
+  checkResult: UpdateCheckResult | null;
+  downloadedPath: string;
+  stagedDir: string;
+  canRestart: boolean;
+}
+
+export interface AppConfig {
+  activeProjectId: string;
+  projects: ProjectEntry[];
+  engine: EngineConfig;
+  ui: { theme: string; splitRatio: number };
+  updater?: UpdaterConfig;
+}
+
+export interface SpatialRegion {
+  id: string;
+  label: string;
+  category: string;
+  fullName?: string;
+  description?: string;
+  box: [number, number, number, number];
+  polygons?: Array<Array<[number, number]>>;
+  centroid?: [number, number];
+  contourFitted?: boolean;
+  worldPos?: number[];
+  worldSize?: number[];
+  childCount?: number;
+  source?: string;
+}
+
+export interface Snapshot {
+  id: string;
+  project_id: string;
+  session_id: string;
+  source: "roblox_studio" | "model_3d" | "render_2d" | "isolated_model" | string;
+  title: string;
+  image_path: string;
+  imageUrl: string;
+  meta: Record<string, any>;
+  regions: SpatialRegion[];
+  parent_snapshot_id: string;
+  created_at: string;
+  contentClass?: ContentClass;
+}
+
+export interface ContainedPart {
+  name: string;
+  fullName?: string;
+  className?: string;
+  position?: number[];
+  size?: number[];
+  localCenter?: number[];
+  localSize?: number[];
+  material?: string;
+  materials?: string[];
+  color?: string;
+  triangles?: number;
+}
+
+export interface SpatialPick {
+  id: string;
+  snapshot_id: string;
+  project_id: string;
+  kind: string;
+  u: number;
+  v: number;
+  box: [number, number, number, number] | null;
+  annotatedUrl: string;
+  cropUrl: string;
+  anchor: {
+    kind?: string;
+    modelPath?: string;
+    uv?: [number, number];
+    box?: [number, number, number, number] | null;
+    silhouette?: {
+      polygons?: Array<Array<[number, number]>>;
+      box?: number[];
+      centroid?: [number, number];
+      label?: string;
+    } | null;
+    isolatedFrom?: string | null;
+    primary?: {
+      worldPosition?: number[];
+      normal?: number[];
+      distance?: number;
+      material?: string;
+      hitInstance?: { name: string; fullName: string; className: string };
+      ownerModel?: { name: string; fullName: string; worldPos?: number[]; worldSize?: number[] } | null;
+    };
+    hitMesh?: {
+      name: string;
+      localPosition: number[];
+      localNormal?: number[] | null;
+      bounds?: { min: number[]; max: number[]; size: number[] } | null;
+    };
+    uniqueTargets?: Array<{ name: string; fullName: string; className: string; hitCount?: number }>;
+    containedParts?: ContainedPart[];
+    nearbyObjects?: Array<{ name: string; fullName: string; distanceFromHit?: number; worldPos?: number[] }>;
+  };
+  created_at: string;
+}
+
+export interface AttachedPickDraft {
+  pick: SpatialPick;
+  focusedPartPaths: string[];
+}
+
+export interface Session {
+  id: string;
+  project_id: string;
+  title: string;
+  provider: string;
+  cli_conversation_id?: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ChatMessage {
+  id: string;
+  session_id: string;
+  role: "user" | "assistant";
+  content: string;
+  tool_events: Array<{ tool: string; ok: boolean; summary?: string; checkpoint_id?: string }>;
+  snapshot_id?: string;
+  snapshot?: Snapshot | null;
+  pick_ids: string[];
+  picks?: SpatialPick[];
+  created_at: string;
+}
+
+export interface ModelInfo {
+  name: string;
+  path: string;
+  group: string;
+  bytes: number;
+  previewPath: string | null;
+}
+
+export interface WorkspaceFile {
+  name: string;
+  path: string;
+  isDir: boolean;
+  ext: string;
+  bytes: number;
+}
+
+export interface SearchFileItem {
+  name: string;
+  path: string;
+  ext: string;
+  bytes: number;
+}
+
+export interface FileReadResult {
+  path: string;
+  name: string;
+  ext: string;
+  bytes: number;
+  lines: number;
+  truncated: boolean;
+  content: string;
+}
+
+export interface GenexBoardItem {
+  path: string;
+  name: string;
+  group: string;
+  ext: string;
+  bytes: number;
+  mtime?: number;
+  previewImage?: string;
+  contentClass?: ContentClass;
+}
+
+export interface GenexSticky {
+  id: string;
+  x: number;
+  y: number;
+  text: string;
+  tone?: string;
+  told?: boolean;
+}
+
+export interface GenexBoardData {
+  v: number;
+  places: Record<string, { x: number; y: number }>;
+  picks: Record<string, { pick: "use" | "cut"; told?: boolean }>;
+  asset_picks: Record<string, { pick: "use" | "cut"; told?: boolean }>;
+  notes: string[];
+  stickies: GenexSticky[];
+  choices?: any[];
+}
+
+export interface GenexState {
+  project: ProjectEntry;
+  board: GenexBoardData;
+  builds: {
+    summary: string;
+    updatedAt: string;
+    steps: Array<{ id?: string; title: string; status: string; note?: string }>;
+  };
+  designItems: GenexBoardItem[];
+  assetItems: GenexBoardItem[];
+  proofs: Array<{ name: string; path: string }>;
+}
+
+export type WorkerRole = "modeling" | "scripting" | "map" | "qa";
+export type WorkerStatus = "queued" | "working" | "needs_you" | "done" | "error" | "cancelled";
+
+export interface WorkerTask {
+  id: string;
+  projectId: string;
+  sessionId: string;
+  role: WorkerRole;
+  roleLabel: string;
+  badge: string;
+  title: string;
+  prompt: string;
+  provider: string;
+  model: string;
+  status: WorkerStatus;
+  statusText: string;
+  question: string;
+  summary: string;
+  error: string;
+  snapshotId: string;
+  toolCount: number;
+  recentTools: Array<{ tool: string; status: "running" | "ok" | "err" }>;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface UsageRow {
+  group: string;
+  window: string;
+  remainingPct: number;
+  usedPct: number;
+  resetAt: string;
+  status: "ok" | "warn" | "critical";
+}
+
+export interface UsageSnapshot {
+  ok: boolean;
+  updatedAt: string;
+  warningLevel: "ok" | "warn" | "critical";
+  minRemainingPct: number;
+  headline: string;
+  antigravity: { installed: boolean; ok?: boolean; rows: UsageRow[]; error?: string };
+  codex: { installed: boolean; defaultModel?: string };
+  claude: { installed: boolean };
+  ccSwitchCount: number;
+  ccSwitchCurrent: string;
+}
+
+export interface DiffLine {
+  kind: "ctx" | "add" | "del" | "meta";
+  oldLine: number | null;
+  newLine: number | null;
+  text: string;
+}
+
+export interface DiffHunk {
+  header: string;
+  lines: DiffLine[];
+}
+
+export interface DiffFile {
+  path: string;
+  status: "M" | "A" | "D" | "?";
+  additions: number;
+  deletions: number;
+  isBinary: boolean;
+  hunks: DiffHunk[];
+}
+
+export interface DiffResponse {
+  ok: boolean;
+  isGitRepo: boolean;
+  branch: string;
+  files: DiffFile[];
+  totalFiles?: number;
+  totalAdditions: number;
+  totalDeletions: number;
+}
+
+export interface DesktopAppInfo {
+  pid: number;
+  processName: string;
+  title: string;
+  hwnd: number;
+  rect: [number, number, number, number];
+}

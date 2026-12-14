@@ -1,0 +1,500 @@
+"""Persistent stdio MCP bridge to local Roblox StudioMCP.exe (zero-tunnel local IPC)."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import concurrent.futures
+from contextlib import AsyncExitStack
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import sys
+import threading
+from typing import Any
+import uuid
+
+from mcp import ClientSession, StdioServerParameters
+from mcp.client.stdio import stdio_client
+from mcp.types import ImageContent, TextContent
+
+STUDIO_READ_TOOLS = frozenset(
+    {
+        "list_roblox_studios",
+        "get_studio_state",
+        "search_game_tree",
+        "inspect_instance",
+        "script_read",
+        "script_search",
+        "script_grep",
+        "get_console_output",
+        "screen_capture",
+        "video_capture",
+        "list_roblox_skills",
+        "get_roblox_skill",
+        "list_plugin_actions",
+        "wait_job_finished",
+    }
+)
+
+
+def find_studio_mcp_command() -> tuple[str, list[str]]:
+    """Locate StudioMCP binary cross-platform (Windows StudioMCP.exe / macOS / mcp_config.json)."""
+    env_bin = os.environ.get("ROBLOX_STUDIO_MCP_EXE")
+    if env_bin and os.path.isfile(env_bin):
+        return env_bin, []
+
+    which_bin = shutil.which("StudioMCP") or shutil.which("StudioMCP.exe")
+    if which_bin:
+        return which_bin, []
+
+    mcp_cfg = Path.home() / ".gemini" / "config" / "mcp_config.json"
+    if mcp_cfg.is_file():
+        try:
+            servers = json.loads(mcp_cfg.read_text(encoding="utf-8")).get("mcpServers", {})
+            rs = servers.get("Roblox_Studio")
+            if isinstance(rs, dict) and isinstance(rs.get("command"), str):
+                cmd = os.path.expandvars(os.path.expanduser(rs["command"]))
+                args = [os.path.expandvars(os.path.expanduser(str(a))) for a in (rs.get("args") or [])]
+                if os.path.isabs(cmd) and os.path.isfile(cmd):
+                    return cmd, args
+                if cmd in {"cmd.exe", "sh", "bash"} and args:
+                    return cmd, args
+        except (OSError, ValueError, TypeError):
+            pass
+
+    if os.name == "nt":
+        local_app = os.environ.get("LOCALAPPDATA", "")
+        bat = Path(local_app) / "Roblox" / "mcp.bat" if local_app else None
+        if bat and bat.is_file():
+            text = bat.read_text(encoding="utf-8", errors="ignore")
+            for match in re.finditer(r'"([^"]*StudioMCP\.exe)"', text, flags=re.IGNORECASE):
+                cand = match.group(1)
+                if "%" not in cand and os.path.isfile(cand):
+                    return cand, []
+        try:
+            import winreg
+
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Roblox\RobloxStudio") as key:
+                content_folder, _ = winreg.QueryValueEx(key, "ContentFolder")
+                cand = (Path(content_folder).parent / "StudioMCP.exe").resolve()
+                if cand.is_file():
+                    return str(cand), []
+        except OSError:
+            pass
+        if bat and bat.is_file():
+            return "cmd.exe", ["/c", str(bat)]
+
+    if sys.platform == "darwin":
+        for cand in (
+            Path("/Applications/RobloxStudio.app/Contents/MacOS/StudioMCP"),
+            Path("/Applications/RobloxStudio.app/Contents/MacOS/rbx-studio-mcp"),
+            Path.home() / "Applications" / "RobloxStudio.app" / "Contents" / "MacOS" / "StudioMCP",
+            Path.home() / "Applications" / "RobloxStudio.app" / "Contents" / "MacOS" / "rbx-studio-mcp",
+        ):
+            if cand.is_file():
+                return str(cand), []
+        mcp_sh = Path.home() / "Library" / "Application Support" / "Roblox" / "mcp.sh"
+        if mcp_sh.is_file():
+            return "sh", [str(mcp_sh)]
+
+    raise FileNotFoundError(
+        "Roblox Studio MCP binary (StudioMCP.exe) not found. Open Roblox Studio with MCP enabled or set ROBLOX_STUDIO_MCP_EXE."
+    )
+
+
+def _luau_long_quote(text: str) -> str:
+    eq_count = 2
+    while f"]{'=' * eq_count}]" in text or f"[{'=' * eq_count}[" in text:
+        eq_count += 1
+    eq = "=" * eq_count
+    prefix = "\n" if text.startswith("\n") else ""
+    return f"[{eq}[{prefix}{text}]{eq}]"
+
+
+def build_luau_sync_script(entries: list[dict[str, str]]) -> str:
+    """Build deterministic Edit-mode Luau that creates missing Folders and writes Script sources."""
+    lines = [
+        "local ChangeHistoryService = game:GetService('ChangeHistoryService')",
+        "local ScriptEditorService = game:GetService('ScriptEditorService')",
+        "local rec = ChangeHistoryService:TryBeginRecording('GameAgentStudioSync')",
+        "local results = {}",
+        "local function ensurePath(parts, className)",
+        "  local cur = game:GetService(parts[1])",
+        "  for i = 2, #parts - 1 do",
+        "    local child = cur:FindFirstChild(parts[i])",
+        "    if not child then",
+        "      child = Instance.new('Folder')",
+        "      child.Name = parts[i]",
+        "      child.Parent = cur",
+        "    end",
+        "    cur = child",
+        "  end",
+        "  local leafName = parts[#parts]",
+        "  local leaf = cur:FindFirstChild(leafName)",
+        "  local created = false",
+        "  if leaf and leaf.ClassName ~= className then leaf:Destroy(); leaf = nil end",
+        "  if not leaf then",
+        "    leaf = Instance.new(className)",
+        "    leaf.Name = leafName",
+        "    leaf.Parent = cur",
+        "    created = true",
+        "  end",
+        "  return leaf, created",
+        "end",
+    ]
+    for entry in entries:
+        raw = entry["target_container"].strip().replace("\\", "/").replace("/", ".")
+        parts = [p.strip() for p in raw.split(".") if p.strip()]
+        if parts and parts[0] == "game":
+            parts = parts[1:]
+        parts_lit = ", ".join(json.dumps(p) for p in parts)
+        class_lit = json.dumps(entry["instance_type"])
+        source_lit = _luau_long_quote(entry["source"])
+        lines.extend(
+            [
+                "do",
+                f"  local parts = {{{parts_lit}}}",
+                f"  local inst, created = ensurePath(parts, {class_lit})",
+                f"  local src = {source_lit}",
+                "  local ok = pcall(function() ScriptEditorService:UpdateSourceAsync(inst, function() return src end) end)",
+                "  if not ok then inst.Source = src end",
+                "  table.insert(results, {path = table.concat(parts, '.'), className = inst.ClassName, created = created, bytes = #inst.Source})",
+                "end",
+            ]
+        )
+    lines.extend(
+        [
+            "if rec then ChangeHistoryService:FinishRecording(rec, Enum.FinishRecordingOperation.Commit) end",
+            "return game:GetService('HttpService'):JSONEncode(results)",
+        ]
+    )
+    return "\n".join(lines)
+
+
+class StudioBridge:
+    """Persistent daemon-thread stdio MCP client for StudioMCP.exe."""
+
+    def __init__(self, command_finder=find_studio_mcp_command):
+        self._command_finder = command_finder
+        self._thread_lock = threading.Lock()
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._thread: threading.Thread | None = None
+        self._ready = threading.Event()
+        self._stack: AsyncExitStack | None = None
+        self._session: ClientSession | None = None
+        self._cached_tools: list[dict[str, Any]] | None = None
+        self._op_lock: asyncio.Lock | None = None
+
+    def _ensure_worker_loop(self) -> asyncio.AbstractEventLoop:
+        with self._thread_lock:
+            if self._loop is not None and self._thread is not None and self._thread.is_alive():
+                return self._loop
+            self._ready.clear()
+
+            def _runner():
+                loop = asyncio.new_event_loop()
+                asyncio.set_event_loop(loop)
+                self._loop = loop
+                self._op_lock = asyncio.Lock()
+                self._ready.set()
+                try:
+                    loop.run_forever()
+                finally:
+                    try:
+                        loop.run_until_complete(loop.shutdown_asyncgens())
+                    except Exception:
+                        pass
+                    loop.close()
+
+            t = threading.Thread(target=_runner, name="GAS-StudioMCP", daemon=True)
+            t.start()
+            self._thread = t
+        self._ready.wait(timeout=10)
+        assert self._loop is not None
+        return self._loop
+
+    async def _run_on_worker(self, coro_fn):
+        loop = self._ensure_worker_loop()
+        cfut: concurrent.futures.Future = concurrent.futures.Future()
+        worker_task_holder: list[asyncio.Task[Any]] = []
+
+        async def _dispatch():
+            try:
+                assert self._op_lock is not None
+                async with self._op_lock:
+                    res = await coro_fn()
+                if not cfut.done():
+                    cfut.set_result(res)
+            except BaseException as exc:
+                if not cfut.done():
+                    cfut.set_exception(exc)
+
+        def _schedule():
+            t = asyncio.ensure_future(_dispatch(), loop=loop)
+            worker_task_holder.append(t)
+
+        loop.call_soon_threadsafe(_schedule)
+        try:
+            return await asyncio.wrap_future(cfut)
+        except asyncio.CancelledError:
+            def _cancel_worker():
+                if worker_task_holder and not worker_task_holder[0].done():
+                    worker_task_holder[0].cancel()
+            loop.call_soon_threadsafe(_cancel_worker)
+            raise
+
+    async def _ensure_session_on_worker(self) -> ClientSession:
+        if self._session is not None:
+            return self._session
+        cmd, args = self._command_finder()
+        params = StdioServerParameters(command=cmd, args=args)
+        stack = AsyncExitStack()
+        try:
+            errlog = stack.enter_context(open(os.devnull, "w", encoding="utf-8"))
+            read, write = await stack.enter_async_context(stdio_client(params, errlog=errlog))
+            session = await stack.enter_async_context(ClientSession(read, write))
+            await asyncio.wait_for(session.initialize(), timeout=20)
+            self._stack = stack
+            self._session = session
+            return session
+        except Exception:
+            await stack.aclose()
+            raise
+
+    async def _reset_unlocked(self) -> None:
+        self._session = None
+        self._cached_tools = None
+        if self._stack is not None:
+            try:
+                await self._stack.aclose()
+            except Exception:
+                pass
+            self._stack = None
+
+    async def close(self) -> None:
+        with self._thread_lock:
+            loop = self._loop
+            thread = self._thread
+        if loop is None or thread is None or not thread.is_alive():
+            self._session = None
+            return
+        try:
+            await self._run_on_worker(self._reset_unlocked)
+        finally:
+            loop.call_soon_threadsafe(loop.stop)
+            thread.join(timeout=5)
+            with self._thread_lock:
+                self._loop = None
+                self._thread = None
+                self._op_lock = None
+
+    async def _with_retry_on_worker(self, fn, *, allow_retry: bool = True):
+        last_exc: Exception | None = None
+        attempts = 2 if allow_retry else 1
+        for attempt in range(attempts):
+            try:
+                session = await self._ensure_session_on_worker()
+                return await fn(session)
+            except Exception as exc:
+                last_exc = exc
+                await self._reset_unlocked()
+                if attempt + 1 >= attempts:
+                    break
+        assert last_exc is not None
+        raise last_exc
+
+    async def list_tools(self, refresh: bool = False) -> list[dict[str, Any]]:
+        if self._cached_tools is not None and not refresh:
+            return self._cached_tools
+
+        async def _job():
+            async def _op(session: ClientSession):
+                res = await asyncio.wait_for(session.list_tools(), timeout=15)
+                return [
+                    {
+                        "name": t.name,
+                        "description": t.description or "",
+                        "inputSchema": getattr(t, "inputSchema", None) or getattr(t, "input_schema", None) or {},
+                        "readOnly": t.name in STUDIO_READ_TOOLS,
+                    }
+                    for t in res.tools
+                ]
+
+            self._cached_tools = await self._with_retry_on_worker(_op)
+            return self._cached_tools
+
+        return await self._run_on_worker(_job)
+
+    async def call_raw(self, tool_name: str, arguments: dict[str, Any] | None = None, *, timeout: float = 60.0):
+        args = dict(arguments or {})
+        is_read_only = tool_name in STUDIO_READ_TOOLS
+
+        async def _job():
+            async def _op(session: ClientSession):
+                return await asyncio.wait_for(session.call_tool(tool_name, args), timeout=timeout)
+
+            return await self._with_retry_on_worker(_op, allow_retry=is_read_only)
+
+        return await self._run_on_worker(_job)
+
+    async def list_studios(self, poll_attempts: int = 8, poll_delay: float = 0.35) -> list[dict[str, Any]]:
+        for idx in range(poll_attempts):
+            res = await self.call_raw("list_roblox_studios", {}, timeout=12)
+            parsed = decode_text_result(res)
+            found = parsed.get("studios", []) if isinstance(parsed, dict) else []
+            if found:
+                return found
+            if idx + 1 < poll_attempts:
+                await asyncio.sleep(poll_delay)
+        return []
+
+    async def resolve_studio_id(self, explicit_id: str | None = None, target_place: str | None = None) -> tuple[str, dict[str, Any]]:
+        studios = await self.list_studios()
+        if not studios:
+            raise RuntimeError("未检测到已连接的 Roblox Studio，请先打开 place1.rbxl 并开启 Studio Assistant/MCP。")
+        if explicit_id:
+            for st in studios:
+                if st.get("id") == explicit_id:
+                    return explicit_id, st
+        if target_place and len(studios) > 1:
+            target = Path(target_place).name.casefold()
+            for st in studios:
+                name = str(st.get("file") or st.get("name") or "").casefold()
+                if target in name:
+                    return st["id"], st
+        return studios[0]["id"], studios[0]
+
+    async def execute_luau(
+        self,
+        script: str,
+        studio_id: str | None = None,
+        timeout: float = 45.0,
+        *,
+        datamodel_type: str = "Edit",
+    ) -> Any:
+        sid, _ = await self.resolve_studio_id(studio_id)
+        # Match StudioMCP live schema (code + datamodel_type), while falling back cleanly if older script-key binary is used.
+        use_legacy_script = False
+        if self._cached_tools:
+            meta = next((t for t in self._cached_tools if t.get("name") == "execute_luau"), None)
+            props = ((meta or {}).get("inputSchema") or {}).get("properties") or {}
+            if "script" in props and "code" not in props:
+                use_legacy_script = True
+        args = (
+            {"studio_id": sid, "script": script}
+            if use_legacy_script
+            else {"studio_id": sid, "code": script, "datamodel_type": datamodel_type}
+        )
+        res = await self.call_raw("execute_luau", args, timeout=timeout)
+        return decode_text_result(res)
+
+    async def capture_image(
+        self,
+        save_to: Path,
+        studio_id: str | None = None,
+        *,
+        capture_id: str | None = None,
+        camera_position: list[float] | None = None,
+        look_at_position: list[float] | None = None,
+    ) -> Path:
+        sid, _ = await self.resolve_studio_id(studio_id)
+        args: dict[str, Any] = {
+            "studio_id": sid,
+            "capture_id": capture_id or f"GAS_{uuid.uuid4().hex[:8]}",
+        }
+        if camera_position and len(camera_position) == 3:
+            args["camera_position"] = [float(x) for x in camera_position]
+        if look_at_position and len(look_at_position) == 3:
+            args["look_at_position"] = [float(x) for x in look_at_position]
+        res = await self.call_raw("screen_capture", args, timeout=35.0)
+        for block in getattr(res, "content", ()):
+            if isinstance(block, ImageContent):
+                raw = base64.b64decode(block.data)
+                save_to.parent.mkdir(parents=True, exist_ok=True)
+                save_to.write_bytes(raw)
+                return save_to
+        txt = decode_text_result(res)
+        raise RuntimeError(f"screen_capture did not return an image: {txt}")
+
+    async def get_studio_state(self, studio_id: str | None = None) -> Any:
+        sid, _ = await self.resolve_studio_id(studio_id)
+        res = await self.call_raw("get_studio_state", {"studio_id": sid}, timeout=15.0)
+        return decode_text_result(res)
+
+    async def start_stop_play(self, is_start: bool, studio_id: str | None = None) -> Any:
+        sid, _ = await self.resolve_studio_id(studio_id)
+        res = await self.call_raw("start_stop_play", {"studio_id": sid, "is_start": bool(is_start)}, timeout=45.0)
+        return decode_text_result(res)
+
+    async def get_console_output(self, studio_id: str | None = None) -> Any:
+        sid, _ = await self.resolve_studio_id(studio_id)
+        res = await self.call_raw("get_console_output", {"studio_id": sid}, timeout=15.0)
+        return decode_text_result(res)
+
+    async def character_navigation(
+        self,
+        *,
+        instance_path: str = "",
+        position: list[float] | None = None,
+        speed_multiplier: float = 1.0,
+        studio_id: str | None = None,
+    ) -> Any:
+        sid, _ = await self.resolve_studio_id(studio_id)
+        args: dict[str, Any] = {
+            "studio_id": sid,
+            "datamodel_type": "Client",
+            "speed_multiplier": float(speed_multiplier),
+        }
+        if instance_path:
+            args["instance_path"] = instance_path
+        elif position and len(position) == 3:
+            args["x"], args["y"], args["z"] = float(position[0]), float(position[1]), float(position[2])
+        res = await self.call_raw("character_navigation", args, timeout=35.0)
+        return decode_text_result(res)
+
+    async def user_keyboard_input(
+        self,
+        actions: list[dict[str, Any]],
+        *,
+        datamodel_type: str = "Client",
+        studio_id: str | None = None,
+    ) -> Any:
+        sid, _ = await self.resolve_studio_id(studio_id)
+        res = await self.call_raw(
+            "user_keyboard_input",
+            {"studio_id": sid, "datamodel_type": datamodel_type, "actions": actions},
+            timeout=25.0,
+        )
+        return decode_text_result(res)
+
+
+def decode_text_result(result: Any) -> Any:
+    """Decode StudioMCP CallToolResult text blocks into JSON or string."""
+    texts = [c.text for c in getattr(result, "content", ()) if isinstance(c, TextContent)]
+    joined = "\n".join(texts).strip()
+    if not joined:
+        return None
+    try:
+        parsed = json.loads(joined)
+        # StudioMCP execute_luau sometimes wraps return string inside {"output": "..."} or {"result": "..."}
+        if isinstance(parsed, dict):
+            for key in ("result", "output", "return_value"):
+                val = parsed.get(key)
+                if isinstance(val, str) and val.strip().startswith(("{", "[")):
+                    try:
+                        return json.loads(val)
+                    except ValueError:
+                        pass
+        return parsed
+    except ValueError:
+        # Handle trailing/leading log lines around a JSON marker if present.
+        m = re.search(r"@@GAS_JSON@@(.*)@@END_GAS_JSON@@", joined, flags=re.DOTALL)
+        if m:
+            try:
+                return json.loads(m.group(1).strip())
+            except ValueError:
+                pass
+        return joined

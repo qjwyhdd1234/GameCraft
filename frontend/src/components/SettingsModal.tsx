@@ -1,0 +1,1265 @@
+import React, { useEffect, useRef, useState } from "react";
+import {
+  ArrowDownToLine,
+  BookOpen,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Cpu,
+  ExternalLink,
+  FolderGit2,
+  FolderPlus,
+  Keyboard,
+  Loader2,
+  Plug,
+  Plus,
+  RefreshCw,
+  RotateCw,
+  Save,
+  SlidersHorizontal,
+  Trash2,
+  X,
+} from "lucide-react";
+import { api } from "../api";
+import { PopoverMenu } from "./PopoverMenu";
+import type {
+  AppConfig,
+  CcSwitchStatus,
+  CustomProvider,
+  EffortLevel,
+  EngineConfig,
+  KnowledgeBundle,
+  UpdaterConfig,
+  UpdaterState,
+} from "../types";
+
+type SettingsTab = "models" | "knowledge" | "general" | "workspaces" | "shortcuts";
+
+interface Props {
+  config: AppConfig;
+  initialTab?: SettingsTab;
+  updaterState?: UpdaterState | null;
+  onUpdaterStateChange?: (st: UpdaterState) => void;
+  onSaveEngine: (patch: Partial<EngineConfig>) => Promise<void>;
+  onSaveUpdater?: (patch: Partial<UpdaterConfig>) => Promise<void>;
+  onSaveTheme?: (theme: "system" | "light" | "dark") => Promise<void>;
+  onAddProject: (root: string, name: string) => Promise<void>;
+  onSwitchProject: (projectId: string) => Promise<void>;
+  onClose: () => void;
+}
+
+const PROVIDER_PRESETS: Array<Omit<CustomProvider, "id" | "enabled">> = [
+  { name: "DeepSeek", protocol: "openai", baseUrl: "https://api.deepseek.com/v1", apiKey: "", models: ["deepseek-chat", "deepseek-reasoner"] },
+  { name: "OpenRouter", protocol: "openai", baseUrl: "https://openrouter.ai/api/v1", apiKey: "", models: ["anthropic/claude-sonnet-4", "google/gemini-2.5-pro", "openai/gpt-4.1"] },
+  { name: "Anthropic Claude", protocol: "anthropic", baseUrl: "https://api.anthropic.com", apiKey: "", models: ["claude-sonnet-4-5", "claude-opus-4-1"] },
+  { name: "通义千问 Qwen", protocol: "openai", baseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1", apiKey: "", models: ["qwen-max", "qwen-vl-max", "qwen3-coder-plus"] },
+  { name: "SiliconFlow", protocol: "openai", baseUrl: "https://api.siliconflow.cn/v1", apiKey: "", models: ["deepseek-ai/DeepSeek-V3", "deepseek-ai/DeepSeek-R1"] },
+  { name: "Ollama 本地", protocol: "openai", baseUrl: "http://127.0.0.1:11434/v1", apiKey: "ollama", models: ["qwen2.5-coder:14b", "llama3.2-vision"] },
+  { name: "CC-Switch 桥接", protocol: "openai", baseUrl: "http://127.0.0.1:4000/v1", apiKey: "local-bridge", models: ["claude-sonnet-4-5", "gpt-5", "gemini-2.5-pro"] },
+  { name: "自定义端点", protocol: "openai", baseUrl: "", apiKey: "", models: [] },
+];
+
+const PROTOCOL_OPTIONS: Array<{ value: CustomProvider["protocol"]; label: string }> = [
+  { value: "openai", label: "OpenAI 兼容" },
+  { value: "openai_responses", label: "OpenAI Responses" },
+  { value: "anthropic", label: "Anthropic 原生" },
+  { value: "gemini", label: "Gemini 原生" },
+];
+
+const EFFORT_OPTIONS: Array<{ value: EffortLevel; label: string; sub: string }> = [
+  { value: "low", label: "Low · 极速", sub: "快速响应，轻量修改" },
+  { value: "medium", label: "Medium · 均衡", sub: "速度与质量兼顾" },
+  { value: "high", label: "High · 深度", sub: "复杂地图与脚本首选" },
+  { value: "xhigh", label: "XHigh · 极限", sub: "最高思考预算" },
+];
+
+const SHORTCUTS = [
+  { label: "打开全局命令与模型面板", kbd: "Ctrl + K" },
+  { label: "收起 / 展开左侧历史会话栏", kbd: "Ctrl + B" },
+  { label: "最大化 / 还原右侧空间画布", kbd: "Ctrl + \\" },
+  { label: "新建对话线程", kbd: "Ctrl + N" },
+  { label: "发送消息 / 换行", kbd: "Enter / Shift+Enter" },
+  { label: "剪贴板直接粘贴参考图", kbd: "Ctrl + V" },
+  { label: "引用项目代码 / 运行快捷斜杠命令", kbd: "@ / /" },
+  { label: "实机画布抓手平移 / 滚轮缩放", kbd: "Space+拖拽 / 滚轮" },
+];
+
+function Switch({ checked, onChange }: { checked: boolean; onChange: (v: boolean) => void }) {
+  return (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={checked}
+      className={`switch ${checked ? "on" : ""}`}
+      onClick={(e) => {
+        e.stopPropagation();
+        onChange(!checked);
+      }}
+    />
+  );
+}
+
+export const SettingsModal: React.FC<Props> = ({
+  config,
+  initialTab = "models",
+  updaterState,
+  onUpdaterStateChange,
+  onSaveEngine,
+  onSaveUpdater,
+  onSaveTheme,
+  onAddProject,
+  onSwitchProject,
+  onClose,
+}) => {
+  const [tab, setTab] = useState<SettingsTab>(initialTab);
+  const [expandedId, setExpandedId] = useState<string>("");
+  const [showPresetMenu, setShowPresetMenu] = useState(false);
+
+  const [customProviders, setCustomProviders] = useState<CustomProvider[]>(
+    () => (config.engine.customProviders || []).map((p) => ({ ...p, models: [...(p.models || [])] }))
+  );
+  const [modelsDrafts, setModelsDrafts] = useState<Record<string, string>>(() => {
+    const out: Record<string, string> = {};
+    for (const p of config.engine.customProviders || []) {
+      out[p.id] = (p.models || []).join(", ");
+    }
+    return out;
+  });
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+  const [probingId, setProbingId] = useState("");
+  const [probeFeedback, setProbeFeedback] = useState<Record<string, { ok: boolean; text: string }>>({});
+
+  const [geminiKeysText, setGeminiKeysText] = useState("");
+  const [geminiModel, setGeminiModel] = useState(config.engine.geminiModel || "gemini-2.5-pro");
+  const [openaiBaseUrl, setOpenaiBaseUrl] = useState(config.engine.openaiBaseUrl || "https://api.openai.com/v1");
+  const [openaiApiKey, setOpenaiApiKey] = useState("");
+  const [openaiModel, setOpenaiModel] = useState(config.engine.openaiModel || "gpt-4.1");
+
+  const [effort, setEffort] = useState<EffortLevel>((config.engine.effort as EffortLevel) || "high");
+  const [autoCapture, setAutoCapture] = useState(Boolean(config.engine.autoCaptureAfterEdit));
+  const [autoSaveStudio, setAutoSaveStudio] = useState(config.engine.autoSaveStudioAfterEdit !== false);
+  const [autoDecompose, setAutoDecompose] = useState(Boolean(config.engine.autoDecomposeSnapshot));
+  const [autoSyncCcSwitch, setAutoSyncCcSwitch] = useState(config.engine.autoSyncCcSwitch !== false);
+  const [autoInjectExperience, setAutoInjectExperience] = useState(config.engine.autoInjectExperience !== false);
+  const wfInit = config.engine.workflow || {};
+  const [wfDefaultSpeed, setWfDefaultSpeed] = useState<"auto" | "fast" | "continuous">(
+    wfInit.defaultSpeed === "fast" || wfInit.defaultSpeed === "continuous" ? wfInit.defaultSpeed : "auto"
+  );
+  const [wfHardGate, setWfHardGate] = useState(wfInit.hardFinishGate !== false);
+  const [wfMaxRetries, setWfMaxRetries] = useState(wfInit.maxGateRetries ?? 2);
+  const [wfAutoCheckpoint, setWfAutoCheckpoint] = useState(wfInit.autoCheckpoint !== false);
+  const [wfVisualCritic, setWfVisualCritic] = useState<"off" | "auto" | "always">(wfInit.visualCritic || "auto");
+  const [wfCompactThreshold, setWfCompactThreshold] = useState(wfInit.autoCompactMessages ?? 16);
+  const [ccStatus, setCcStatus] = useState<CcSwitchStatus | null>(null);
+  const [knowledge, setKnowledge] = useState<KnowledgeBundle | null>(null);
+  const [knowledgeSubTab, setKnowledgeSubTab] = useState<"modeling" | "map" | "verification" | "user">("modeling");
+  const [modelingExpDraft, setModelingExpDraft] = useState("");
+  const [mapExpDraft, setMapExpDraft] = useState("");
+  const [verificationRulesDraft, setVerificationRulesDraft] = useState("");
+  const [userMemDraft, setUserMemDraft] = useState("");
+  const [savingKnowledge, setSavingKnowledge] = useState(false);
+  const [loadingCc, setLoadingCc] = useState(false);
+  const [importingCc, setImportingCc] = useState(false);
+  const [agyBin, setAgyBin] = useState(config.engine.agyBin || "");
+  const [codexBin, setCodexBin] = useState(config.engine.codexBin || "");
+  const [showAdvancedCli, setShowAdvancedCli] = useState(false);
+
+  const updInit = config.updater || {};
+  const [updAutoCheck, setUpdAutoCheck] = useState(updInit.autoCheck !== false);
+  const [updRepoUrl, setUpdRepoUrl] = useState(updInit.repoUrl || "");
+  const [updBranch, setUpdBranch] = useState(updInit.branch || "main");
+  const [updToken, setUpdToken] = useState(updInit.token || "");
+  const [showUpdaterConfig, setShowUpdaterConfig] = useState(false);
+  const [localUpdState, setLocalUpdState] = useState<UpdaterState | null>(updaterState || null);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [applyingUpdate, setApplyingUpdate] = useState(false);
+
+  useEffect(() => {
+    if (updaterState) setLocalUpdState(updaterState);
+  }, [updaterState]);
+
+  useEffect(() => {
+    if (tab !== "general") return;
+    api.getUpdaterStatus().then((st) => {
+      setLocalUpdState(st);
+      onUpdaterStateChange?.(st);
+    }).catch(() => {});
+  }, [tab]);
+
+  useEffect(() => {
+    if (!localUpdState || (localUpdState.status !== "downloading" && localUpdState.status !== "applying")) return;
+    const id = window.setInterval(() => {
+      api.getUpdaterStatus().then((st) => {
+        setLocalUpdState(st);
+        onUpdaterStateChange?.(st);
+        if (st.status !== "downloading" && st.status !== "applying") {
+          setApplyingUpdate(false);
+        }
+      }).catch(() => {});
+    }, 650);
+    return () => window.clearInterval(id);
+  }, [localUpdState?.status]);
+
+  const handleCheckUpdateNow = async () => {
+    setCheckingUpdate(true);
+    setStatusMsg(null);
+    try {
+      if (onSaveUpdater) {
+        await onSaveUpdater({
+          autoCheck: updAutoCheck,
+          repoUrl: updRepoUrl.trim(),
+          branch: updBranch.trim() || "main",
+          token: updToken.trim(),
+        });
+      }
+      const st = await api.checkUpdates({
+        repo_url: updRepoUrl.trim() || undefined,
+        token: updToken.trim() || undefined,
+        branch: updBranch.trim() || "main",
+      });
+      setLocalUpdState(st);
+      onUpdaterStateChange?.(st);
+    } catch (e: any) {
+      setStatusMsg({ ok: false, text: `检查更新失败：${e?.message || String(e)}` });
+    } finally {
+      setCheckingUpdate(false);
+    }
+  };
+
+  const handleApplyUpdateNow = async () => {
+    setApplyingUpdate(true);
+    try {
+      const st = await api.applyUpdate();
+      setLocalUpdState(st);
+      onUpdaterStateChange?.(st);
+      if (st.status !== "downloading" && st.status !== "applying") {
+        setApplyingUpdate(false);
+      }
+    } catch (e: any) {
+      setApplyingUpdate(false);
+      setStatusMsg({ ok: false, text: `下载更新失败：${e?.message || String(e)}` });
+    }
+  };
+
+  const handleRestartForUpdate = async () => {
+    try {
+      const res = await api.restartForUpdate();
+      if (!res.ok) {
+        setStatusMsg({ ok: false, text: res.error || "重启更新失败" });
+      } else {
+        setStatusMsg({ ok: true, text: res.message || "正在重启并应用更新…" });
+      }
+    } catch (e: any) {
+      setStatusMsg({ ok: false, text: `重启更新失败：${e?.message || String(e)}` });
+    }
+  };
+
+  const [newProjRoot, setNewProjRoot] = useState("");
+  const [newProjName, setNewProjName] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [statusMsg, setStatusMsg] = useState<{ ok: boolean; text: string } | null>(null);
+
+  const refreshCcSwitch = async () => {
+    setLoadingCc(true);
+    try {
+      const st = await api.getCcSwitchStatus();
+      setCcStatus(st);
+    } catch {
+      setCcStatus(null);
+    } finally {
+      setLoadingCc(false);
+    }
+  };
+
+  useEffect(() => {
+    refreshCcSwitch();
+    api.getKnowledge().then((kb) => {
+      setKnowledge(kb);
+      setModelingExpDraft(kb.modelingExperience || "");
+      setMapExpDraft(kb.mapExperience || "");
+      setVerificationRulesDraft(kb.verificationRules || "");
+      setUserMemDraft(kb.userMemory || "");
+    }).catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        if (showPresetMenu) {
+          setShowPresetMenu(false);
+          return;
+        }
+        onCloseRef.current();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [showPresetMenu]);
+
+  const toggleExpand = (id: string) => setExpandedId((cur) => (cur === id ? "" : id));
+
+  const addPreset = (preset: Omit<CustomProvider, "id" | "enabled">) => {
+    const id = `cp_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`;
+    setCustomProviders((prev) => [{ id, enabled: true, ...preset, models: [...preset.models] }, ...prev]);
+    setModelsDrafts((prev) => ({ ...prev, [id]: preset.models.join(", ") }));
+    setExpandedId(id);
+    setShowPresetMenu(false);
+  };
+
+  const updateCP = (id: string, patch: Partial<CustomProvider>) => {
+    setCustomProviders((prev) => prev.map((p) => (p.id === id ? { ...p, ...patch } : p)));
+  };
+
+  const removeCP = (id: string) => {
+    setCustomProviders((prev) => prev.filter((p) => p.id !== id));
+    if (expandedId === id) setExpandedId("");
+  };
+
+  const handleProbe = async (id: string, protocol: string, baseUrl: string, apiKey: string, onModels?: (ms: string[]) => void) => {
+    setProbingId(id);
+    try {
+      const res = await api.probeProvider({ protocol, base_url: baseUrl, api_key: apiKey });
+      if (res.ok) {
+        const fetched = (res.models || []).map((m) => m.id).filter(Boolean).slice(0, 16);
+        if (fetched.length > 0 && onModels) onModels(fetched);
+        setProbeFeedback((prev) => ({ ...prev, [id]: { ok: true, text: `连通 ${res.latencyMs}ms · 发现 ${res.models.length} 个模型` } }));
+      } else {
+        setProbeFeedback((prev) => ({ ...prev, [id]: { ok: false, text: res.error || "连接失败" } }));
+      }
+    } catch (e: any) {
+      setProbeFeedback((prev) => ({ ...prev, [id]: { ok: false, text: e?.message || String(e) } }));
+    } finally {
+      setProbingId("");
+    }
+  };
+
+  const handleProbeCc = async (ccId: string) => {
+    setProbingId(ccId);
+    try {
+      const res = await api.probeCcSwitch(ccId);
+      if (res.ok) {
+        setProbeFeedback((prev) => ({ ...prev, [ccId]: { ok: true, text: `连通 ${res.latencyMs}ms · ${res.models.length} 模型` } }));
+      } else {
+        setProbeFeedback((prev) => ({ ...prev, [ccId]: { ok: false, text: res.error || "连接失败" } }));
+      }
+    } catch (e: any) {
+      setProbeFeedback((prev) => ({ ...prev, [ccId]: { ok: false, text: e?.message || String(e) } }));
+    } finally {
+      setProbingId("");
+    }
+  };
+
+  const handleImportCcSwitch = async () => {
+    setImportingCc(true);
+    setStatusMsg(null);
+    try {
+      const res = await api.importCcSwitch();
+      if (res.config?.engine?.customProviders) {
+        setCustomProviders(res.config.engine.customProviders.map((p) => ({ ...p, models: [...(p.models || [])] })));
+      }
+      await onSaveEngine({ autoSyncCcSwitch });
+      setStatusMsg({ ok: true, text: `已复制 ${res.imported} 个 CC Switch 通道到自定义列表` });
+    } catch (e: any) {
+      setStatusMsg({ ok: false, text: `导入失败：${e?.message || String(e)}` });
+    } finally {
+      setImportingCc(false);
+    }
+  };
+
+  const handleSaveKnowledge = async () => {
+    setSavingKnowledge(true);
+    setStatusMsg(null);
+    try {
+      const updated = await api.saveKnowledge({
+        modelingExperience: modelingExpDraft,
+        mapExperience: mapExpDraft,
+        verificationRules: verificationRulesDraft,
+        userMemory: userMemDraft,
+      });
+      setKnowledge(updated);
+      await onSaveEngine({ autoInjectExperience });
+      setStatusMsg({ ok: true, text: "已保存永久经验库，所有模型与 CC Switch 通道下次对话即时生效" });
+    } catch (e: any) {
+      setStatusMsg({ ok: false, text: `经验库保存失败：${e?.message || String(e)}` });
+    } finally {
+      setSavingKnowledge(false);
+    }
+  };
+
+  const handleSave = async () => {
+    setSaving(true);
+    setStatusMsg(null);
+    try {
+      const patch: Partial<EngineConfig> = {
+        effort,
+        geminiModel,
+        openaiBaseUrl,
+        openaiModel,
+        agyBin,
+        codexBin,
+        autoCaptureAfterEdit: autoCapture,
+        autoSaveStudioAfterEdit: autoSaveStudio,
+        autoDecomposeSnapshot: autoDecompose,
+        autoSyncCcSwitch,
+        autoInjectExperience,
+        customProviders,
+        workflow: {
+          defaultSpeed: wfDefaultSpeed,
+          hardFinishGate: wfHardGate,
+          maxGateRetries: wfMaxRetries,
+          autoCheckpoint: wfAutoCheckpoint,
+          visualCritic: wfVisualCritic,
+          autoCompactMessages: wfCompactThreshold,
+        },
+      };
+      const keys = geminiKeysText
+        .split(/\r?\n|,/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      if (keys.length > 0) patch.geminiApiKeys = keys;
+      if (openaiApiKey.trim()) patch.openaiApiKey = openaiApiKey.trim();
+      await onSaveEngine(patch);
+      if (onSaveUpdater) {
+        await onSaveUpdater({
+          autoCheck: updAutoCheck,
+          repoUrl: updRepoUrl.trim(),
+          branch: updBranch.trim() || "main",
+          token: updToken.trim(),
+        });
+      }
+      setStatusMsg({ ok: true, text: "已保存设置" });
+    } catch (e: any) {
+      setStatusMsg({ ok: false, text: `保存失败：${e?.message || String(e)}` });
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleRegisterProject = async () => {
+    if (!newProjRoot.trim()) return;
+    setSaving(true);
+    setStatusMsg(null);
+    try {
+      await onAddProject(newProjRoot.trim(), newProjName.trim());
+      setNewProjRoot("");
+      setNewProjName("");
+      setStatusMsg({ ok: true, text: "已导入并切换到新项目" });
+    } catch (e: any) {
+      setStatusMsg({ ok: false, text: `导入失败：${e?.message || String(e)}` });
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const TAB_META: Record<SettingsTab, { title: string; sub: string }> = {
+    models: { title: "模型与通道", sub: "统一管理本机 CLI、CC Switch 自动同步与第三方 API" },
+    knowledge: {
+      title: "AI 经验库（永久植入）",
+      sub: `双机建模 + 地图实战经验已永久生效 · 自动索引本机 ${knowledge?.localSkillsCount ?? 0} 个专业 Skills`,
+    },
+    general: { title: "通用与自动化", sub: "推理强度、空间实机抓拍钩子与 CLI 路径" },
+    workspaces: { title: "工作区项目", sub: `已管理 ${config.projects.length} 个本地游戏项目目录` },
+    shortcuts: { title: "快捷键", sub: "桌面工作台高频键盘操作一览" },
+  };
+
+  return (
+    <div className="modal-backdrop" onClick={onClose}>
+      <div className="settings-dialog" onClick={(e) => e.stopPropagation()}>
+        {/* Left Navigation Rail */}
+        <nav className="settings-nav">
+          <div className="settings-nav-title">设置</div>
+          <button className={`settings-nav-item ${tab === "models" ? "active" : ""}`} onClick={() => setTab("models")}>
+            <Cpu size={14} /> 模型与通道
+          </button>
+          <button className={`settings-nav-item ${tab === "knowledge" ? "active" : ""}`} onClick={() => setTab("knowledge")}>
+            <BookOpen size={14} /> AI 经验库
+          </button>
+          <button className={`settings-nav-item ${tab === "general" ? "active" : ""}`} onClick={() => setTab("general")}>
+            <SlidersHorizontal size={14} /> 通用与自动化
+          </button>
+          <button className={`settings-nav-item ${tab === "workspaces" ? "active" : ""}`} onClick={() => setTab("workspaces")}>
+            <FolderGit2 size={14} /> 工作区项目
+          </button>
+          <button className={`settings-nav-item ${tab === "shortcuts" ? "active" : ""}`} onClick={() => setTab("shortcuts")}>
+            <Keyboard size={14} /> 快捷键
+          </button>
+        </nav>
+
+        {/* Right Detail Pane */}
+        <div className="settings-main">
+          <div className="settings-head">
+            <div>
+              <div style={{ fontSize: 13.5, fontWeight: 650, color: "var(--ink)" }}>{TAB_META[tab].title}</div>
+              <div style={{ fontSize: 11, color: "var(--ink-3)" }}>{TAB_META[tab].sub}</div>
+            </div>
+            <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+              {tab === "models" && (
+                <div className="popover-wrap">
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    onClick={() => setShowPresetMenu((v) => !v)}
+                  >
+                    <Plus size={12} /> 添加通道
+                  </button>
+                  {showPresetMenu && (
+                    <div className="popover-menu down right" style={{ width: 210 }}>
+                      {PROVIDER_PRESETS.map((pr) => (
+                        <button
+                          key={pr.name}
+                          type="button"
+                          className="popover-item"
+                          onClick={() => addPreset(pr)}
+                        >
+                          <span style={{ flex: 1, fontWeight: 500 }}>{pr.name}</span>
+                          <span className="model-badge-mini">{pr.protocol.toUpperCase()}</span>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+              <button className="btn btn-ghost btn-icon sm" onClick={onClose} title="关闭 (Esc)">
+                <X size={15} />
+              </button>
+            </div>
+          </div>
+
+          <div className="settings-body">
+            {/* TAB 1: Models & Providers (Accordion List) */}
+            {tab === "models" && (
+              <>
+                {/* Built-in Local CLIs summary */}
+                <div className="setting-row">
+                  <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                    <span className="ready-dot on" />
+                    <div>
+                      <div className="setting-row-title">Antigravity CLI & Codex CLI</div>
+                      <div className="setting-row-desc">已自动复用本机登录与模型列表（20+ 模型，含 Gemini 4 / Claude 5.5 / GPT-6.2）</div>
+                    </div>
+                  </div>
+                  <span className="model-badge-mini">BUILT-IN</span>
+                </div>
+
+                {/* Auto-Synced CC Switch Local Database Accordion */}
+                <div className={`acc-card ${expandedId === "cc_switch_sync" ? "open" : ""}`}>
+                  <div className="acc-head" onClick={() => toggleExpand("cc_switch_sync")}>
+                    {expandedId === "cc_switch_sync" ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                    <span className={`ready-dot ${autoSyncCcSwitch && (ccStatus?.count || 0) > 0 ? "on" : ""}`} />
+                    <div style={{ flex: 1, minWidth: 0 }}>
+                      <div style={{ fontWeight: 550, fontSize: 12.5 }}>
+                        CC Switch 自动同步
+                        <span style={{ marginLeft: 6, fontSize: 11, fontWeight: 400, color: "var(--ink-3)" }}>
+                          {ccStatus?.found
+                            ? `已实时发现 ${ccStatus.count} 个 API 通道`
+                            : "未检测到 ~/.cc-switch/cc-switch.db"}
+                        </span>
+                      </div>
+                    </div>
+                    <span className="model-badge-mini">AUTO SYNC</span>
+                    <Switch
+                      checked={autoSyncCcSwitch}
+                      onChange={(v) => {
+                        setAutoSyncCcSwitch(v);
+                        onSaveEngine({ autoSyncCcSwitch: v }).catch(() => {});
+                      }}
+                    />
+                  </div>
+                  {expandedId === "cc_switch_sync" && (
+                    <div className="acc-body">
+                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                        <span className="mono" style={{ fontSize: 10.5, color: "var(--ink-3)", overflow: "hidden", textOverflow: "ellipsis" }}>
+                          {ccStatus?.dbPath || "C:\\Users\\...\\.cc-switch\\cc-switch.db"}（只读实时读取，在 CC Switch 新增或改 Key 后刷新即生效）
+                        </span>
+                        <div style={{ display: "flex", gap: 6 }}>
+                          <button type="button" className="btn btn-sm" onClick={refreshCcSwitch} disabled={loadingCc}>
+                            <RefreshCw size={11} className={loadingCc ? "spin" : ""} /> 刷新读取
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-primary btn-sm"
+                            onClick={handleImportCcSwitch}
+                            disabled={importingCc || !ccStatus?.count}
+                            title="将 CC Switch 里的全部 API 复制到下方自定义通道列表中以便单独编辑"
+                          >
+                            {importingCc ? <Loader2 size={11} className="spin" /> : <Plus size={11} />}
+                            固化导入到自定义通道
+                          </button>
+                        </div>
+                      </div>
+
+                      {ccStatus && ccStatus.providers.length > 0 && (
+                        <div style={{ display: "flex", flexDirection: "column", gap: 4, maxHeight: 220, overflowY: "auto", marginTop: 4 }}>
+                          {ccStatus.providers.map((cp) => {
+                            const fb = probeFeedback[cp.id];
+                            return (
+                              <div
+                                key={cp.id}
+                                style={{
+                                  display: "flex",
+                                  alignItems: "center",
+                                  gap: 8,
+                                  padding: "6px 8px",
+                                  borderRadius: 6,
+                                  background: "var(--bg-app)",
+                                  border: "1px solid var(--border)",
+                                  fontSize: 11.5,
+                                }}
+                              >
+                                <span className="ready-dot on" />
+                                <div style={{ flex: 1, minWidth: 0 }}>
+                                  <div style={{ fontWeight: 550, color: "var(--ink)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                                    {cp.name}
+                                    <span className="mono" style={{ marginLeft: 6, fontSize: 10, color: "var(--ink-3)", fontWeight: 400 }}>
+                                      {cp.keyHint}
+                                    </span>
+                                  </div>
+                                  <div className="mono" style={{ fontSize: 10, color: "var(--ink-3)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                                    {cp.baseUrl} · {cp.models.join(", ")}
+                                  </div>
+                                  {fb && (
+                                    <div style={{ fontSize: 10, color: fb.ok ? "var(--green)" : "#fda4af", marginTop: 1 }}>
+                                      {fb.text}
+                                    </div>
+                                  )}
+                                </div>
+                                <span className="model-badge-mini">{cp.protocol === "openai_responses" ? "RESP" : cp.protocol.toUpperCase()}</span>
+                                <button
+                                  type="button"
+                                  className="btn btn-ghost btn-sm"
+                                  style={{ height: 22, padding: "0 7px", fontSize: 10.5 }}
+                                  disabled={probingId === cp.id}
+                                  onClick={() => handleProbeCc(cp.id)}
+                                >
+                                  {probingId === cp.id ? <Loader2 size={11} className="spin" /> : <Plug size={11} color="var(--cyan)" />}
+                                  测速
+                                </button>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+
+                {/* Built-in Gemini API Accordion */}
+                <div className={`acc-card ${expandedId === "builtin_gemini" ? "open" : ""}`}>
+                  <div className="acc-head" onClick={() => toggleExpand("builtin_gemini")}>
+                    {expandedId === "builtin_gemini" ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                    <span className={`ready-dot ${config.engine.geminiApiKeys.length > 0 ? "on" : ""}`} />
+                    <span style={{ fontWeight: 550, fontSize: 12.5, flex: 1 }}>Gemini API 直连（多 Key 容灾池）</span>
+                    <span style={{ fontSize: 11, color: "var(--ink-3)" }}>{config.engine.geminiApiKeys.length} Key</span>
+                    <span className="model-badge-mini">GEMINI</span>
+                  </div>
+                  {expandedId === "builtin_gemini" && (
+                    <div className="acc-body">
+                      <div className="field">
+                        <label>API Keys（每行一个，429 自动切换；留空保持已保存密钥）</label>
+                        <textarea
+                          className="textarea mono"
+                          rows={2}
+                          placeholder="AIzaSy..."
+                          value={geminiKeysText}
+                          onChange={(e) => setGeminiKeysText(e.target.value)}
+                        />
+                      </div>
+                      <div className="field">
+                        <label>默认模型名</label>
+                        <input className="input mono" value={geminiModel} onChange={(e) => setGeminiModel(e.target.value)} />
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                {/* Built-in OpenAI-Compat Accordion */}
+                <div className={`acc-card ${expandedId === "builtin_openai" ? "open" : ""}`}>
+                  <div className="acc-head" onClick={() => toggleExpand("builtin_openai")}>
+                    {expandedId === "builtin_openai" ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                    <span className={`ready-dot ${config.engine.openaiApiKey ? "on" : ""}`} />
+                    <span style={{ fontWeight: 550, fontSize: 12.5, flex: 1 }}>OpenAI 兼容接口（默认槽位）</span>
+                    <span className="mono" style={{ fontSize: 11, color: "var(--ink-3)" }}>{openaiModel}</span>
+                    <span className="model-badge-mini">OPENAI</span>
+                  </div>
+                  {expandedId === "builtin_openai" && (
+                    <div className="acc-body">
+                      <div style={{ display: "grid", gridTemplateColumns: "1.3fr 1fr", gap: 8 }}>
+                        <div className="field">
+                          <label>Base URL</label>
+                          <input className="input mono" value={openaiBaseUrl} onChange={(e) => setOpenaiBaseUrl(e.target.value)} />
+                        </div>
+                        <div className="field">
+                          <label>API Key（留空保持不变）</label>
+                          <input className="input mono" type="password" placeholder="sk-..." value={openaiApiKey} onChange={(e) => setOpenaiApiKey(e.target.value)} />
+                        </div>
+                      </div>
+                      <div className="field">
+                        <label>默认模型名</label>
+                        <input className="input mono" value={openaiModel} onChange={(e) => setOpenaiModel(e.target.value)} />
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                {/* Custom External Providers Accordion */}
+                {customProviders.map((cp) => {
+                  const open = expandedId === cp.id;
+                  const fb = probeFeedback[cp.id];
+                  const isReady = Boolean(cp.apiKey || cp.baseUrl.includes("127.0.0.1") || cp.baseUrl.includes("localhost"));
+                  return (
+                    <div key={cp.id} className={`acc-card ${open ? "open" : ""}`}>
+                      <div className="acc-head" onClick={() => toggleExpand(cp.id)}>
+                        {open ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                        <span className={`ready-dot ${cp.enabled && isReady ? "on" : ""}`} />
+                        <span style={{ fontWeight: 550, fontSize: 12.5, flex: 1, opacity: cp.enabled ? 1 : 0.45 }}>
+                          {cp.name || "未命名通道"}
+                        </span>
+                        <span style={{ fontSize: 11, color: "var(--ink-3)" }}>{cp.models.length} 模型</span>
+                        <span className="model-badge-mini">{cp.protocol.toUpperCase()}</span>
+                        <Switch checked={cp.enabled} onChange={(v) => updateCP(cp.id, { enabled: v })} />
+                      </div>
+
+                      {open && (
+                        <div className="acc-body">
+                          <div style={{ display: "grid", gridTemplateColumns: "1fr auto", gap: 8, alignItems: "end" }}>
+                            <div className="field">
+                              <label>通道名称</label>
+                              <input className="input" value={cp.name} onChange={(e) => updateCP(cp.id, { name: e.target.value })} />
+                            </div>
+                            <div className="field">
+                              <label>协议类型</label>
+                              <PopoverMenu
+                                value={cp.protocol}
+                                options={PROTOCOL_OPTIONS}
+                                onChange={(v) => updateCP(cp.id, { protocol: v })}
+                                bordered
+                              />
+                            </div>
+                          </div>
+
+                          <div style={{ display: "grid", gridTemplateColumns: "1.2fr 1fr", gap: 8 }}>
+                            <div className="field">
+                              <label>Base URL</label>
+                              <input className="input mono" value={cp.baseUrl} onChange={(e) => updateCP(cp.id, { baseUrl: e.target.value })} placeholder="https://api.deepseek.com/v1" />
+                            </div>
+                            <div className="field">
+                              <label>API Key（支持逗号分隔多 Key）</label>
+                              <input className="input mono" type="password" value={cp.apiKey} onChange={(e) => updateCP(cp.id, { apiKey: e.target.value })} placeholder="sk-..." />
+                            </div>
+                          </div>
+
+                          <div className="field">
+                            <label>可用模型列表（逗号分隔，或点下方自动拉取）</label>
+                            <input
+                              className="input mono"
+                              value={modelsDrafts[cp.id] ?? cp.models.join(", ")}
+                              onChange={(e) => {
+                                const raw = e.target.value;
+                                setModelsDrafts((prev) => ({ ...prev, [cp.id]: raw }));
+                                updateCP(cp.id, {
+                                  models: raw.split(",").map((s) => s.trim()).filter(Boolean),
+                                });
+                              }}
+                              onBlur={() => {
+                                setModelsDrafts((prev) => ({ ...prev, [cp.id]: cp.models.join(", ") }));
+                              }}
+                            />
+                          </div>
+
+                          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, marginTop: 2 }}>
+                            <div style={{ fontSize: 11, color: fb ? (fb.ok ? "var(--green)" : "var(--pin)") : "var(--ink-3)" }}>
+                              {fb ? fb.text : "可先测试连通并自动拉取 /models"}
+                            </div>
+                            <div style={{ display: "flex", gap: 6 }}>
+                              <button
+                                type="button"
+                                className="btn btn-sm"
+                                disabled={probingId === cp.id}
+                                onClick={() =>
+                                  handleProbe(cp.id, cp.protocol, cp.baseUrl, cp.apiKey, (ms) => {
+                                    updateCP(cp.id, { models: ms });
+                                    setModelsDrafts((prev) => ({ ...prev, [cp.id]: ms.join(", ") }));
+                                  })
+                                }
+                              >
+                                {probingId === cp.id ? <Loader2 size={12} className="spin" /> : <Plug size={12} color="var(--cyan)" />}
+                                测试并拉取
+                              </button>
+                              <button type="button" className="btn btn-danger-ghost btn-sm" onClick={() => removeCP(cp.id)}>
+                                <Trash2 size={12} /> 删除
+                              </button>
+                            </div>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </>
+            )}
+
+            {/* TAB 2: General & Automation */}
+            {tab === "general" && (
+              <>
+                <div className="setting-row" style={{ flexDirection: "column", alignItems: "stretch", gap: 10 }}>
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
+                    <div>
+                      <div className="setting-row-title" style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                        <span>软件自动更新（GitCode）</span>
+                        <span className="model-badge-mini">v{localUpdState?.currentVersion || "1.0.0"}</span>
+                        {localUpdState?.checkResult?.hasUpdate && (
+                          <span className="update-badge-inline">新版本 v{localUpdState.checkResult.latestVersion}</span>
+                        )}
+                      </div>
+                      <div className="setting-row-desc">
+                        {localUpdState?.message
+                          ? localUpdState.message
+                          : localUpdState?.resolvedRepoUrl
+                            ? `更新源：${localUpdState.resolvedRepoUrl}`
+                            : "配置 GitCode 仓库地址后即可一键检查、下载并自动升级"}
+                      </div>
+                    </div>
+                    <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        disabled={checkingUpdate || localUpdState?.status === "downloading"}
+                        onClick={handleCheckUpdateNow}
+                      >
+                        {checkingUpdate ? <Loader2 size={12} className="spin" /> : <RefreshCw size={12} />}
+                        检查更新
+                      </button>
+                      {localUpdState?.canRestart ? (
+                        <button type="button" className="btn btn-primary btn-sm" onClick={handleRestartForUpdate}>
+                          <RotateCw size={12} /> 立即重启生效
+                        </button>
+                      ) : localUpdState?.checkResult?.hasUpdate ? (
+                        localUpdState.checkResult.applyMode === "browser" ? (
+                          <a
+                            className="btn btn-primary btn-sm"
+                            href={localUpdState.checkResult.releaseUrl || localUpdState.checkResult.downloadUrl}
+                            target="_blank"
+                            rel="noreferrer"
+                          >
+                            <ExternalLink size={12} /> 前往下载
+                          </a>
+                        ) : (
+                          <button
+                            type="button"
+                            className="btn btn-primary btn-sm"
+                            disabled={applyingUpdate || localUpdState.status === "downloading" || localUpdState.status === "applying"}
+                            onClick={handleApplyUpdateNow}
+                          >
+                            {applyingUpdate || localUpdState.status === "downloading" ? (
+                              <Loader2 size={12} className="spin" />
+                            ) : (
+                              <ArrowDownToLine size={12} />
+                            )}
+                            一键下载更新
+                          </button>
+                        )
+                      ) : null}
+                    </div>
+                  </div>
+
+                  {(localUpdState?.status === "downloading" || localUpdState?.status === "applying") && (
+                    <div className="update-progress-wrap">
+                      <div className="update-progress-bar">
+                        <div className="update-progress-fill" style={{ width: `${Math.max(4, localUpdState.progressPct || 0)}%` }} />
+                      </div>
+                      <span className="mono" style={{ fontSize: 11, color: "var(--ink-2)" }}>
+                        {localUpdState.progressPct}%
+                      </span>
+                    </div>
+                  )}
+
+                  {localUpdState?.checkResult?.hasUpdate && localUpdState.checkResult.releaseNotes && (
+                    <div className="update-notes-box">{localUpdState.checkResult.releaseNotes}</div>
+                  )}
+
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-sm"
+                      style={{ padding: "2px 6px", fontSize: 11.5 }}
+                      onClick={() => setShowUpdaterConfig((v) => !v)}
+                    >
+                      {showUpdaterConfig ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+                      配置 GitCode 仓库与私有令牌
+                    </button>
+                    <label style={{ display: "inline-flex", alignItems: "center", gap: 8, fontSize: 11.5, color: "var(--ink-2)" }}>
+                      <span>启动时自动检查</span>
+                      <Switch checked={updAutoCheck} onChange={setUpdAutoCheck} />
+                    </label>
+                  </div>
+
+                  {showUpdaterConfig && (
+                    <div style={{ display: "flex", flexDirection: "column", gap: 8, paddingTop: 4 }}>
+                      <div className="field-row">
+                        <div className="field" style={{ flex: 2 }}>
+                          <label>GitCode 仓库地址（留空自动读取 Git 远程）</label>
+                          <input
+                            className="input mono"
+                            placeholder="https://gitcode.com/你的用户名/dreamcraft-studio"
+                            value={updRepoUrl}
+                            onChange={(e) => setUpdRepoUrl(e.target.value)}
+                          />
+                        </div>
+                        <div className="field" style={{ flex: 1 }}>
+                          <label>分支</label>
+                          <input
+                            className="input mono"
+                            placeholder="main"
+                            value={updBranch}
+                            onChange={(e) => setUpdBranch(e.target.value)}
+                          />
+                        </div>
+                      </div>
+                      <div className="field">
+                        <label>GitCode 访问令牌（公开仓库可留空，私有仓库必填）</label>
+                        <input
+                          className="input mono"
+                          type="password"
+                          placeholder="留空用于公开仓库"
+                          value={updToken}
+                          onChange={(e) => setUpdToken(e.target.value)}
+                        />
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                {onSaveTheme && (
+                  <div className="setting-row">
+                    <div>
+                      <div className="setting-row-title">界面外观主题（护眼配色）</div>
+                      <div className="setting-row-desc">默认跟随 Windows 系统浅色/深色主题自动切换，也可手动固定</div>
+                    </div>
+                    <div className="seg-pill">
+                      {(
+                        [
+                          ["system", "跟随系统"],
+                          ["light", "柔和浅色"],
+                          ["dark", "静谧深色"],
+                        ] as const
+                      ).map(([val, lbl]) => (
+                        <button
+                          key={val}
+                          type="button"
+                          className={(config.ui?.theme || "system") === val ? "active" : ""}
+                          onClick={() => onSaveTheme(val)}
+                        >
+                          {lbl}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                <div className="setting-row">
+                  <div>
+                    <div className="setting-row-title">默认推理思考强度</div>
+                    <div className="setting-row-desc">作用于 Antigravity CLI 与 Codex CLI，也可在输入框随时临时切换</div>
+                  </div>
+                  <PopoverMenu value={effort} options={EFFORT_OPTIONS} onChange={setEffort} bordered align="right" />
+                </div>
+
+                <div className="setting-row">
+                  <div>
+                    <div className="setting-row-title">修改场景后自动同机位抓拍实机图</div>
+                    <div className="setting-row-desc">仅在 Agent 模式生效，优先按锁定对比机位抓拍并附在回复下方</div>
+                  </div>
+                  <Switch checked={autoCapture} onChange={setAutoCapture} />
+                </div>
+
+                <div className="setting-row">
+                  <div>
+                    <div className="setting-row-title">修改 Studio 后自动保存场景 (save_place)</div>
+                    <div className="setting-row-desc">每轮 Studio 场景修改完成后自动写盘保存，避免进度丢失</div>
+                  </div>
+                  <Switch checked={autoSaveStudio} onChange={setAutoSaveStudio} />
+                </div>
+
+                <div className="setting-row">
+                  <div>
+                    <div className="setting-row-title">地形图 / 建模图 / 效果图点开自动拆解热区</div>
+                    <div className="setting-row-desc">支持 Antigravity CLI、Codex CLI、视觉 API 及本地视觉引擎，UI/贴图按需点击拆解</div>
+                  </div>
+                  <Switch checked={autoDecompose} onChange={setAutoDecompose} />
+                </div>
+
+                <div style={{ fontSize: 11.5, fontWeight: 600, color: "var(--ink-3)", marginTop: 6 }}>
+                  智能运作流与验收门禁（造梦工坊核心引擎）
+                </div>
+
+                <div className="setting-row">
+                  <div>
+                    <div className="setting-row-title">默认运作模式</div>
+                    <div className="setting-row-desc">自动：按任务智能分流；快速：单轮极速省额度；持续：分阶段 + 存档点 + 独立评审</div>
+                  </div>
+                  <div className="seg-pill">
+                    <button type="button" className={wfDefaultSpeed === "auto" ? "active" : ""} onClick={() => setWfDefaultSpeed("auto")}>
+                      自动
+                    </button>
+                    <button type="button" className={wfDefaultSpeed === "fast" ? "active" : ""} onClick={() => setWfDefaultSpeed("fast")}>
+                      快速
+                    </button>
+                    <button type="button" className={wfDefaultSpeed === "continuous" ? "active" : ""} onClick={() => setWfDefaultSpeed("continuous")}>
+                      持续
+                    </button>
+                  </div>
+                </div>
+
+                <div className="setting-row">
+                  <div>
+                    <div className="setting-row-title">代码级硬验收门禁</div>
+                    <div className="setting-row-desc">改完场景/动作/玩法脚本却缺实机证据或 Playtest 报错时自动拦截并返工</div>
+                  </div>
+                  <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                    <select
+                      className="select"
+                      style={{ height: 26, fontSize: 11 }}
+                      value={wfMaxRetries}
+                      onChange={(e) => setWfMaxRetries(Number(e.target.value))}
+                      title="最大自动返工轮次"
+                    >
+                      <option value={1}>最多返工 1 轮</option>
+                      <option value={2}>最多返工 2 轮</option>
+                      <option value={0}>仅拦截不返工</option>
+                    </select>
+                    <Switch checked={wfHardGate} onChange={setWfHardGate} />
+                  </div>
+                </div>
+
+                <div className="setting-row">
+                  <div>
+                    <div className="setting-row-title">持续模式各阶段前自动创建安全存档点</div>
+                    <div className="setting-row-desc">自动快照 Git 改动、脏文件与 Studio 场景文件，改飞随时一键回滚</div>
+                  </div>
+                  <Switch checked={wfAutoCheckpoint} onChange={setWfAutoCheckpoint} />
+                </div>
+
+                <div className="setting-row">
+                  <div>
+                    <div className="setting-row-title">独立冷眼视觉评审</div>
+                    <div className="setting-row-desc">零上下文偏见对照效果图打分挑刺，低于 7.5 分自动精修 1 轮</div>
+                  </div>
+                  <div className="seg-pill">
+                    <button type="button" className={wfVisualCritic === "auto" ? "active" : ""} onClick={() => setWfVisualCritic("auto")}>
+                      自动
+                    </button>
+                    <button type="button" className={wfVisualCritic === "always" ? "active" : ""} onClick={() => setWfVisualCritic("always")}>
+                      始终
+                    </button>
+                    <button type="button" className={wfVisualCritic === "off" ? "active" : ""} onClick={() => setWfVisualCritic("off")}>
+                      关闭
+                    </button>
+                  </div>
+                </div>
+
+                <div className="setting-row">
+                  <div>
+                    <div className="setting-row-title">长对话自动压缩记忆阈值</div>
+                    <div className="setting-row-desc">消息数超过阈值后自动沉淀坐标、已完成板块与用户禁令，防失忆</div>
+                  </div>
+                  <select
+                    className="select"
+                    style={{ height: 26, fontSize: 11 }}
+                    value={wfCompactThreshold}
+                    onChange={(e) => setWfCompactThreshold(Number(e.target.value))}
+                  >
+                    <option value={12}>12 条自动压缩</option>
+                    <option value={16}>16 条自动压缩</option>
+                    <option value={24}>24 条自动压缩</option>
+                    <option value={40}>40 条自动压缩</option>
+                  </select>
+                </div>
+
+                <div className={`acc-card ${showAdvancedCli ? "open" : ""}`}>
+                  <div className="acc-head" onClick={() => setShowAdvancedCli((v) => !v)}>
+                    {showAdvancedCli ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                    <span style={{ fontWeight: 550, fontSize: 12, color: "var(--ink-2)" }}>高级 · 手动指定 CLI 可执行路径（留空自动探测）</span>
+                  </div>
+                  {showAdvancedCli && (
+                    <div className="acc-body">
+                      <div className="field">
+                        <label>Antigravity CLI (agy.EXE)</label>
+                        <input className="input mono" placeholder="自动探测" value={agyBin} onChange={(e) => setAgyBin(e.target.value)} />
+                      </div>
+                      <div className="field">
+                        <label>Codex CLI (codex.exe)</label>
+                        <input className="input mono" placeholder="自动探测" value={codexBin} onChange={(e) => setCodexBin(e.target.value)} />
+                      </div>
+                    </div>
+                  )}
+                </div>
+              </>
+            )}
+
+            {/* TAB 3: Workspaces */}
+            {tab === "workspaces" && (
+              <>
+                <div style={{ display: "flex", gap: 7 }}>
+                  <input
+                    className="input"
+                    style={{ flex: 2 }}
+                    placeholder="导入新项目目录（如 C:\Users\Administrator\AI Games\my-game）"
+                    value={newProjRoot}
+                    onChange={(e) => setNewProjRoot(e.target.value)}
+                  />
+                  <input
+                    className="input"
+                    style={{ flex: 1 }}
+                    placeholder="别名（可选）"
+                    value={newProjName}
+                    onChange={(e) => setNewProjName(e.target.value)}
+                  />
+                  <button className="btn btn-primary" onClick={handleRegisterProject} disabled={saving || !newProjRoot.trim()}>
+                    <FolderPlus size={13} /> 导入
+                  </button>
+                </div>
+
+                <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                  {config.projects.map((p) => {
+                    const active = p.id === config.activeProjectId;
+                    return (
+                      <div key={p.id} className="setting-row">
+                        <div style={{ minWidth: 0, flex: 1 }}>
+                          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                            <span className="setting-row-title">{p.name}</span>
+                            <span className="model-badge-mini">{p.kind.toUpperCase()}</span>
+                          </div>
+                          <div className="setting-row-desc mono" style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                            {p.root}
+                          </div>
+                        </div>
+                        {active ? (
+                          <span style={{ fontSize: 11.5, color: "var(--green)", fontWeight: 600, display: "inline-flex", alignItems: "center", gap: 4 }}>
+                            <Check size={13} /> 当前项目
+                          </span>
+                        ) : (
+                          <button className="btn btn-sm" onClick={() => onSwitchProject(p.id)}>
+                            切换
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </>
+            )}
+
+            {/* TAB 1.5: Permanent AI Experience & Local Skills Injection */}
+            {tab === "knowledge" && (
+              <>
+                <div className="setting-row">
+                  <div>
+                    <div className="setting-row-title">全模型自动植入建模/地图经验 & 本地 Skills</div>
+                    <div className="setting-row-desc">
+                      开启后，无论选 Antigravity、Codex、CC Switch 还是自定义 API，都会自动携带你的双机建模经验、地图经验、项目进度与按需匹配的本地 {knowledge?.localSkillsCount ?? 0} 个 Skills
+                    </div>
+                  </div>
+                  <Switch
+                    checked={autoInjectExperience}
+                    onChange={(v) => {
+                      setAutoInjectExperience(v);
+                      onSaveEngine({ autoInjectExperience: v }).catch(() => {});
+                    }}
+                  />
+                </div>
+
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6, flexWrap: "wrap" }}>
+                  <div style={{ display: "flex", gap: 5, flexWrap: "wrap" }}>
+                    <button
+                      type="button"
+                      className={`btn btn-sm ${knowledgeSubTab === "modeling" ? "btn-primary" : ""}`}
+                      onClick={() => setKnowledgeSubTab("modeling")}
+                    >
+                      3D 建模经验
+                    </button>
+                    <button
+                      type="button"
+                      className={`btn btn-sm ${knowledgeSubTab === "map" ? "btn-primary" : ""}`}
+                      onClick={() => setKnowledgeSubTab("map")}
+                    >
+                      地图与场景经验
+                    </button>
+                    <button
+                      type="button"
+                      className={`btn btn-sm ${knowledgeSubTab === "verification" ? "btn-primary" : ""}`}
+                      onClick={() => setKnowledgeSubTab("verification")}
+                    >
+                      检验与动态截图规则
+                    </button>
+                    <button
+                      type="button"
+                      className={`btn btn-sm ${knowledgeSubTab === "user" ? "btn-primary" : ""}`}
+                      onClick={() => setKnowledgeSubTab("user")}
+                    >
+                      我的个人记忆
+                    </button>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    disabled={savingKnowledge}
+                    onClick={handleSaveKnowledge}
+                  >
+                    {savingKnowledge ? <Loader2 size={12} className="spin" /> : <Save size={12} />}
+                    保存经验库
+                  </button>
+                </div>
+
+                <textarea
+                  className="textarea mono"
+                  rows={14}
+                  style={{ fontSize: 11.5, lineHeight: 1.55 }}
+                  value={
+                    knowledgeSubTab === "modeling"
+                      ? modelingExpDraft
+                      : knowledgeSubTab === "map"
+                      ? mapExpDraft
+                      : knowledgeSubTab === "verification"
+                      ? verificationRulesDraft
+                      : userMemDraft
+                  }
+                  onChange={(e) => {
+                    if (knowledgeSubTab === "modeling") setModelingExpDraft(e.target.value);
+                    else if (knowledgeSubTab === "map") setMapExpDraft(e.target.value);
+                    else if (knowledgeSubTab === "verification") setVerificationRulesDraft(e.target.value);
+                    else setUserMemDraft(e.target.value);
+                  }}
+                />
+              </>
+            )}
+
+            {/* TAB 4: Keyboard Shortcuts */}
+            {tab === "shortcuts" && (
+              <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                {SHORTCUTS.map((s) => (
+                  <div key={s.label} className="shortcut-row">
+                    <span style={{ color: "var(--ink)" }}>{s.label}</span>
+                    <span className="kbd">{s.kbd}</span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <div className="settings-foot">
+            <div style={{ fontSize: 11.5, color: statusMsg ? (statusMsg.ok ? "var(--green)" : "#fda4af") : "var(--ink-3)" }}>
+              {statusMsg ? statusMsg.text : "修改后点击右侧「保存设置」即时生效"}
+            </div>
+            <div style={{ display: "flex", gap: 7 }}>
+              <button className="btn btn-sm" onClick={onClose}>关闭</button>
+              <button className="btn btn-primary btn-sm" onClick={handleSave} disabled={saving}>
+                <Save size={12} /> 保存设置
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};

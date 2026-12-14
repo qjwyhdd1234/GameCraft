@@ -1,0 +1,664 @@
+import React, { useEffect, useRef, useState } from "react";
+import * as THREE from "three";
+import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
+import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
+import {
+  ArrowLeft,
+  ArrowUp,
+  Box,
+  Crosshair,
+  Grid,
+  Layers,
+  Loader2,
+  Pause,
+  Play,
+  RotateCcw,
+  RotateCw,
+  Send,
+  X,
+} from "lucide-react";
+import { api } from "../api";
+import type { AttachedPickDraft, ModelInfo, Snapshot } from "../types";
+
+interface Props {
+  projectId: string;
+  models: ModelInfo[];
+  externalModelPath?: string | null;
+  onBackToLibrary?: () => void;
+  onAttachPick: (draft: AttachedPickDraft) => void;
+  onQuickSendPick: (draft: AttachedPickDraft, prompt: string) => void;
+  onSnapshotCreated: (snap: Snapshot) => void;
+  onToast: (msg: string) => void;
+}
+
+interface HitMeshState {
+  meshName: string;
+  localPoint: [number, number, number];
+  localNormal: [number, number, number] | null;
+  uv: [number, number];
+  bounds: { min: number[]; max: number[]; size: number[] };
+  materialName: string;
+}
+
+export const ModelViewer3D: React.FC<Props> = ({
+  projectId,
+  models,
+  externalModelPath,
+  onBackToLibrary,
+  onAttachPick,
+  onQuickSendPick,
+  onSnapshotCreated,
+  onToast,
+}) => {
+  const [selectedPath, setSelectedPath] = useState<string>("");
+  const [loadingGlb, setLoadingGlb] = useState(false);
+  const [wireframe, setWireframe] = useState(false);
+  const [showGrid, setShowGrid] = useState(true);
+  const [showDrawer, setShowDrawer] = useState(false);
+  const [subParts, setSubParts] = useState<Array<{ name: string; material: string; size: number[] }>>([]);
+  const [checkedParts, setCheckedParts] = useState<string[]>([]);
+  const [hitState, setHitState] = useState<HitMeshState | null>(null);
+  const [inlinePrompt, setInlinePrompt] = useState("");
+  const [savingPick, setSavingPick] = useState(false);
+  const [errMsg, setErrMsg] = useState("");
+  const [animClips, setAnimClips] = useState<Array<{ name: string; duration: number }>>([]);
+  const [activeClipIdx, setActiveClipIdx] = useState(0);
+  const [animPlaying, setAnimPlaying] = useState(true);
+  const [animSpeed, setAnimSpeed] = useState(1);
+  const [autoTurntable, setAutoTurntable] = useState(false);
+
+  const mountRef = useRef<HTMLDivElement | null>(null);
+  const rendererRef = useRef<THREE.WebGLRenderer | null>(null);
+  const sceneRef = useRef<THREE.Scene | null>(null);
+  const cameraRef = useRef<THREE.PerspectiveCamera | null>(null);
+  const controlsRef = useRef<OrbitControls | null>(null);
+  const gridRef = useRef<THREE.GridHelper | null>(null);
+  const rootGroupRef = useRef<THREE.Group | null>(null);
+  const mixerRef = useRef<THREE.AnimationMixer | null>(null);
+  const rawClipsRef = useRef<THREE.AnimationClip[]>([]);
+  const activeActionRef = useRef<THREE.AnimationAction | null>(null);
+  const animPlayingRef = useRef(true);
+  const animSpeedRef = useRef(1);
+  const autoTurntableRef = useRef(false);
+  animPlayingRef.current = animPlaying;
+  animSpeedRef.current = animSpeed;
+  autoTurntableRef.current = autoTurntable;
+  const modelMetricsRef = useRef<{ dist: number; targetY: number }>({ dist: 5, targetY: 1 });
+  const meshesRef = useRef<THREE.Mesh[]>([]);
+  const highlightedRef = useRef<THREE.Mesh | null>(null);
+  const savedEmissiveRef = useRef<THREE.Color | null>(null);
+  const pointerDownPos = useRef<{ x: number; y: number } | null>(null);
+
+  useEffect(() => {
+    if (externalModelPath) {
+      setSelectedPath(externalModelPath);
+    } else if (!selectedPath && models.length > 0) {
+      setSelectedPath(models[0].path);
+    }
+  }, [externalModelPath, models]);
+
+  useEffect(() => {
+    const container = mountRef.current;
+    if (!container) return;
+
+    const isLightTheme = () => document.documentElement.dataset.theme === "light";
+    const scene = new THREE.Scene();
+    scene.background = new THREE.Color(isLightTheme() ? 0xeceef2 : 0x14161a);
+    sceneRef.current = scene;
+
+    const camera = new THREE.PerspectiveCamera(
+      42,
+      Math.max(1, container.clientWidth) / Math.max(1, container.clientHeight),
+      0.02,
+      500
+    );
+    camera.position.set(4, 3, 5);
+    cameraRef.current = camera;
+
+    const renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    renderer.setSize(container.clientWidth || 720, container.clientHeight || 520);
+    renderer.outputColorSpace = THREE.SRGBColorSpace;
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 1.08;
+    container.innerHTML = "";
+    container.appendChild(renderer.domElement);
+    rendererRef.current = renderer;
+
+    const controls = new OrbitControls(camera, renderer.domElement);
+    controls.enableDamping = true;
+    controls.dampingFactor = 0.07;
+    controlsRef.current = controls;
+
+    scene.add(new THREE.HemisphereLight(0xe0f2fe, 0x1a1d24, 1.45));
+    const keyLight = new THREE.DirectionalLight(0xfffbeb, 2.15);
+    keyLight.position.set(6, 11, 7);
+    scene.add(keyLight);
+    const rimLight = new THREE.DirectionalLight(0x38bdf8, 0.95);
+    rimLight.position.set(-7, 5, -6);
+    scene.add(rimLight);
+    const fillLight = new THREE.DirectionalLight(0x93c5fd, 0.42);
+    fillLight.position.set(-4, 2, 6);
+    scene.add(fillLight);
+
+    const grid = new THREE.GridHelper(18, 18, isLightTheme() ? 0xbec6d2 : 0x2c3240, isLightTheme() ? 0xd9dee6 : 0x1a1e26);
+    scene.add(grid);
+    gridRef.current = grid;
+
+    const themeObs = new MutationObserver(() => {
+      const light = isLightTheme();
+      scene.background = new THREE.Color(light ? 0xeceef2 : 0x14161a);
+    });
+    themeObs.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
+
+    const rootGroup = new THREE.Group();
+    scene.add(rootGroup);
+    rootGroupRef.current = rootGroup;
+
+    const disposeMaterial = (mat: any) => {
+      if (!mat) return;
+      for (const k of ["map", "normalMap", "roughnessMap", "metalnessMap", "aoMap", "emissiveMap", "alphaMap", "bumpMap", "envMap"]) {
+        if (mat[k] && typeof mat[k].dispose === "function") mat[k].dispose();
+      }
+      if (typeof mat.dispose === "function") mat.dispose();
+    };
+    const disposeTree = (root: THREE.Object3D) => {
+      root.traverse((node: any) => {
+        if (node.geometry && typeof node.geometry.dispose === "function") node.geometry.dispose();
+        if (Array.isArray(node.material)) node.material.forEach(disposeMaterial);
+        else if (node.material) disposeMaterial(node.material);
+      });
+    };
+
+    const clock = new THREE.Clock();
+    let raf = 0;
+    const animate = () => {
+      raf = requestAnimationFrame(animate);
+      const dt = Math.min(0.1, clock.getDelta());
+      if (mixerRef.current && animPlayingRef.current) {
+        mixerRef.current.update(dt * animSpeedRef.current);
+      }
+      if (rootGroupRef.current && autoTurntableRef.current) {
+        rootGroupRef.current.rotation.y += dt * 0.85 * animSpeedRef.current;
+      }
+      controls.update();
+      renderer.render(scene, camera);
+    };
+    animate();
+
+    const ro = new ResizeObserver(() => {
+      const w = container.clientWidth || 720;
+      const h = container.clientHeight || 520;
+      camera.aspect = w / Math.max(1, h);
+      camera.updateProjectionMatrix();
+      renderer.setSize(w, h);
+    });
+    ro.observe(container);
+
+    return () => {
+      cancelAnimationFrame(raf);
+      themeObs.disconnect();
+      ro.disconnect();
+      if (mixerRef.current && rootGroupRef.current) {
+        mixerRef.current.stopAllAction();
+        mixerRef.current.uncacheRoot(rootGroupRef.current);
+        mixerRef.current = null;
+      }
+      disposeTree(rootGroup);
+      disposeTree(grid);
+      controls.dispose();
+      renderer.dispose();
+      if (renderer.domElement.parentNode === container) {
+        container.removeChild(renderer.domElement);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (gridRef.current) gridRef.current.visible = showGrid;
+  }, [showGrid]);
+
+  useEffect(() => {
+    for (const mesh of meshesRef.current) {
+      const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+      for (const m of mats) {
+        if (m && "wireframe" in m) (m as any).wireframe = wireframe;
+      }
+    }
+  }, [wireframe]);
+
+  const setViewPreset = (preset: "iso" | "front" | "top" | "side") => {
+    const cam = cameraRef.current;
+    const ctrl = controlsRef.current;
+    if (!cam || !ctrl) return;
+    const { dist, targetY } = modelMetricsRef.current;
+    ctrl.target.set(0, targetY, 0);
+    if (preset === "iso") cam.position.set(dist * 0.85, targetY + dist * 0.55, dist * 0.95);
+    else if (preset === "front") cam.position.set(0, targetY, dist * 1.25);
+    else if (preset === "top") cam.position.set(0.01, targetY + dist * 1.45, 0.01);
+    else cam.position.set(dist * 1.25, targetY, 0);
+    ctrl.update();
+  };
+
+  const clearHighlight = () => {
+    const prev = highlightedRef.current;
+    if (prev && savedEmissiveRef.current) {
+      const mat = prev.material as any;
+      if (mat?.emissive) mat.emissive.copy(savedEmissiveRef.current);
+    }
+    highlightedRef.current = null;
+    savedEmissiveRef.current = null;
+  };
+
+  const highlightMesh = (mesh: THREE.Mesh) => {
+    clearHighlight();
+    const mat = mesh.material as any;
+    if (mat?.emissive) {
+      savedEmissiveRef.current = mat.emissive.clone();
+      mat.emissive.setHex(0x9f1239);
+      highlightedRef.current = mesh;
+    }
+  };
+
+  useEffect(() => {
+    if (!selectedPath || !rootGroupRef.current || !cameraRef.current || !controlsRef.current) return;
+    let cancelled = false;
+    setLoadingGlb(true);
+    setHitState(null);
+    setCheckedParts([]);
+    setInlinePrompt("");
+    setErrMsg("");
+    clearHighlight();
+
+    const disposeMat = (m: any) => {
+      if (!m) return;
+      for (const k of ["map", "normalMap", "roughnessMap", "metalnessMap", "aoMap", "emissiveMap", "alphaMap", "bumpMap"]) {
+        if (m[k] && typeof m[k].dispose === "function") m[k].dispose();
+      }
+      if (typeof m.dispose === "function") m.dispose();
+    };
+    const disposeObj = (obj: THREE.Object3D) => {
+      obj.traverse((n: any) => {
+        if (n.geometry && typeof n.geometry.dispose === "function") n.geometry.dispose();
+        if (Array.isArray(n.material)) n.material.forEach(disposeMat);
+        else if (n.material) disposeMat(n.material);
+      });
+    };
+
+    const rootGroup = rootGroupRef.current;
+    if (mixerRef.current) {
+      mixerRef.current.stopAllAction();
+      for (const ch of rootGroup.children) mixerRef.current.uncacheRoot(ch);
+      mixerRef.current = null;
+    }
+    while (rootGroup.children.length > 0) {
+      const ch = rootGroup.children[0];
+      rootGroup.remove(ch);
+      disposeObj(ch);
+    }
+    rootGroup.rotation.y = 0;
+    rawClipsRef.current = [];
+    activeActionRef.current = null;
+    setAnimClips([]);
+    setActiveClipIdx(0);
+    meshesRef.current = [];
+
+    const loader = new GLTFLoader();
+    const url = api.rawFileUrl(selectedPath, projectId);
+    loader.load(
+      url,
+      (gltf) => {
+        const obj = gltf.scene;
+        if (cancelled) {
+          disposeObj(obj);
+          return;
+        }
+        const box = new THREE.Box3().setFromObject(obj);
+        const center = box.getCenter(new THREE.Vector3());
+        const size = box.getSize(new THREE.Vector3());
+        obj.position.sub(center);
+        obj.position.y += size.y * 0.5;
+        rootGroup.add(obj);
+
+        const foundMeshes: THREE.Mesh[] = [];
+        const partsSummary: Array<{ name: string; material: string; size: number[] }> = [];
+        obj.traverse((node: any) => {
+          if (node.isMesh) {
+            if (node.material && !Array.isArray(node.material)) {
+              const origMat = node.material;
+              node.material = origMat.clone();
+              origMat.dispose();
+              if ("wireframe" in node.material) node.material.wireframe = wireframe;
+            }
+            foundMeshes.push(node);
+            const mb = new THREE.Box3().setFromObject(node);
+            const ms = mb.getSize(new THREE.Vector3());
+            partsSummary.push({
+              name: node.name || `Mesh_${foundMeshes.length}`,
+              material: (Array.isArray(node.material) ? node.material[0]?.name : (node.material as any)?.name) || "Default",
+              size: [Number(ms.x.toFixed(3)), Number(ms.y.toFixed(3)), Number(ms.z.toFixed(3))],
+            });
+          }
+        });
+        meshesRef.current = foundMeshes;
+        setSubParts(partsSummary);
+
+        const clips = Array.isArray(gltf.animations) ? gltf.animations : [];
+        rawClipsRef.current = clips;
+        setAnimClips(clips.map((c, idx) => ({ name: c.name || `Action_${idx + 1}`, duration: Number(c.duration.toFixed(2)) })));
+        if (clips.length > 0) {
+          const mixer = new THREE.AnimationMixer(obj);
+          mixerRef.current = mixer;
+          const act = mixer.clipAction(clips[0]);
+          act.play();
+          activeActionRef.current = act;
+          setAnimPlaying(true);
+        }
+
+        const maxDim = Math.max(size.x, size.y, size.z, 1);
+        modelMetricsRef.current = { dist: maxDim * 1.85, targetY: size.y * 0.45 };
+        setViewPreset("iso");
+        setLoadingGlb(false);
+      },
+      undefined,
+      (err: any) => {
+        if (cancelled) return;
+        setErrMsg(`加载 GLB 失败：${err?.message || String(err)}`);
+        setLoadingGlb(false);
+      }
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedPath, projectId]);
+
+  const handleCanvasPointerDown = (e: React.PointerEvent) => {
+    pointerDownPos.current = { x: e.clientX, y: e.clientY };
+  };
+
+  const handleCanvasPointerUp = (e: React.PointerEvent) => {
+    if (!pointerDownPos.current || !rendererRef.current || !cameraRef.current) return;
+    const dx = Math.abs(e.clientX - pointerDownPos.current.x);
+    const dy = Math.abs(e.clientY - pointerDownPos.current.y);
+    pointerDownPos.current = null;
+    if (dx > 5 || dy > 5) return;
+
+    const rect = rendererRef.current.domElement.getBoundingClientRect();
+    const u = (e.clientX - rect.left) / rect.width;
+    const v = (e.clientY - rect.top) / rect.height;
+    const ndc = new THREE.Vector2(u * 2 - 1, -(v * 2 - 1));
+
+    const raycaster = new THREE.Raycaster();
+    raycaster.setFromCamera(ndc, cameraRef.current);
+    const hits = raycaster.intersectObjects(meshesRef.current, false);
+    if (hits.length === 0) return;
+
+    const hit = hits[0];
+    const mesh = hit.object as THREE.Mesh;
+    highlightMesh(mesh);
+    const mb = new THREE.Box3().setFromObject(mesh);
+    const sz = mb.getSize(new THREE.Vector3());
+    setHitState({
+      meshName: mesh.name || "UnnamedMesh",
+      localPoint: [Number(hit.point.x.toFixed(4)), Number(hit.point.y.toFixed(4)), Number(hit.point.z.toFixed(4))],
+      localNormal: hit.face
+        ? [Number(hit.face.normal.x.toFixed(4)), Number(hit.face.normal.y.toFixed(4)), Number(hit.face.normal.z.toFixed(4))]
+        : null,
+      uv: [u, v],
+      bounds: {
+        min: [Number(mb.min.x.toFixed(3)), Number(mb.min.y.toFixed(3)), Number(mb.min.z.toFixed(3))],
+        max: [Number(mb.max.x.toFixed(3)), Number(mb.max.y.toFixed(3)), Number(mb.max.z.toFixed(3))],
+        size: [Number(sz.x.toFixed(3)), Number(sz.y.toFixed(3)), Number(sz.z.toFixed(3))],
+      },
+      materialName: (mesh.material as any)?.name || "Default",
+    });
+    setShowDrawer(true);
+  };
+
+  const commitPick = async (sendPrompt?: string) => {
+    if (!selectedPath || !hitState || !rendererRef.current || !sceneRef.current || !cameraRef.current) return;
+    setSavingPick(true);
+    setErrMsg("");
+    try {
+      rendererRef.current.render(sceneRef.current, cameraRef.current);
+      const dataUrl = rendererRef.current.domElement.toDataURL("image/png");
+      const cam = cameraRef.current;
+      const res = await api.pickModel3D({
+        project_id: projectId,
+        model_rel_path: selectedPath,
+        screenshot_data_url: dataUrl,
+        u: hitState.uv[0],
+        v: hitState.uv[1],
+        hit_mesh_name: hitState.meshName,
+        local_point: hitState.localPoint,
+        local_normal: hitState.localNormal,
+        hit_bbox: hitState.bounds,
+        all_parts: subParts,
+        camera_state: { pos: cam.position.toArray(), fov: cam.fov },
+      });
+      onSnapshotCreated(res.snapshot);
+      const draft: AttachedPickDraft = {
+        pick: res.pick,
+        focusedPartPaths: checkedParts.length > 0 ? checkedParts : [hitState.meshName],
+      };
+      if (sendPrompt && sendPrompt.trim()) {
+        onQuickSendPick(draft, sendPrompt.trim());
+        setInlinePrompt("");
+      } else {
+        onAttachPick(draft);
+        onToast(`已锁定 3D 部件 ${hitState.meshName} 并挂载到对话`);
+      }
+    } catch (e: any) {
+      setErrMsg(e?.message || "保存 3D 部件锚点失败");
+    } finally {
+      setSavingPick(false);
+    }
+  };
+
+  const modelName = selectedPath.split("/").slice(-1)[0] || "未选择 3D 模型";
+
+  return (
+    <div className="spatial-root" style={{ position: "relative" }}>
+      {errMsg && (
+        <div style={{ padding: "7px 12px", background: "rgba(244,63,94,0.14)", color: "#fda4af", fontSize: 12 }}>
+          {errMsg}
+        </div>
+      )}
+
+      {/* 100% Full-Bleed Three.js Viewport */}
+      <div style={{ flex: 1, position: "relative", minHeight: 0, background: "var(--bg-stage)" }}>
+        <div
+          ref={mountRef}
+          style={{ width: "100%", height: "100%", cursor: "crosshair" }}
+          onPointerDown={handleCanvasPointerDown}
+          onPointerUp={handleCanvasPointerUp}
+        />
+
+        {/* Floating Top-Left Back & Model Pill */}
+        <div className="floating-top-left">
+          {onBackToLibrary && (
+            <button className="btn btn-sm" onClick={onBackToLibrary}>
+              <ArrowLeft size={12} /> 返回素材库
+            </button>
+          )}
+          <div className="status-pill" style={{ cursor: "default", maxWidth: 280 }}>
+            <Box size={12} color="var(--cyan)" />
+            <span className="label mono">{modelName}</span>
+          </div>
+        </div>
+
+        {/* Floating Top-Right Sub-Parts Drawer Toggle */}
+        <div className="floating-top-right">
+          <button
+            className={`btn btn-sm ${showDrawer ? "btn-primary" : ""}`}
+            onClick={() => setShowDrawer((v) => !v)}
+          >
+            <Layers size={12} /> 子部件 ({subParts.length})
+          </button>
+        </div>
+
+        {loadingGlb && (
+          <div style={{ position: "absolute", inset: 0, display: "flex", alignItems: "center", justifyContent: "center", background: "rgba(9,10,13,0.65)", gap: 8, fontWeight: 600 }}>
+            <Loader2 size={16} className="spin" /> 正在加载 3D 网格…
+          </div>
+        )}
+
+        {/* Bottom Center Camera HUD */}
+        <div className="floating-hud">
+          <button className="hud-btn" onClick={() => setViewPreset("iso")} title="等轴测默认视角">
+            <RotateCcw size={12} /> 透视
+          </button>
+          <button className="hud-btn" onClick={() => setViewPreset("front")}>正面</button>
+          <button className="hud-btn" onClick={() => setViewPreset("top")}>顶视</button>
+          <button className="hud-btn" onClick={() => setViewPreset("side")}>侧面</button>
+          <div className="divider-v" />
+          <button className={`hud-btn ${wireframe ? "active" : ""}`} onClick={() => setWireframe((w) => !w)}>线框</button>
+          <button className={`hud-btn ${showGrid ? "active" : ""}`} onClick={() => setShowGrid((g) => !g)}>
+            <Grid size={12} /> 网格
+          </button>
+          <button
+            className={`hud-btn ${autoTurntable ? "active" : ""}`}
+            onClick={() => setAutoTurntable((v) => !v)}
+            title="开启 360° 连续转台预览静态或动态造型"
+          >
+            <RotateCw size={12} /> 360°旋转
+          </button>
+          {animClips.length > 0 && (
+            <>
+              <div className="divider-v" />
+              <button
+                className={`hud-btn ${animPlaying ? "active" : ""}`}
+                onClick={() => setAnimPlaying((p) => !p)}
+                title="播放 / 暂停模型骨骼动画"
+              >
+                {animPlaying ? <Pause size={12} /> : <Play size={12} />}
+                {animPlaying ? "暂停动画" : "播放动画"}
+              </button>
+              {animClips.length > 1 && (
+                <select
+                  className="input"
+                  style={{ height: 22, fontSize: 10.5, padding: "0 6px", maxWidth: 115 }}
+                  value={activeClipIdx}
+                  onChange={(e) => {
+                    const idx = Number(e.target.value);
+                    setActiveClipIdx(idx);
+                    const mixer = mixerRef.current;
+                    const clip = rawClipsRef.current[idx];
+                    if (mixer && clip) {
+                      activeActionRef.current?.stop();
+                      const act = mixer.clipAction(clip);
+                      act.reset().play();
+                      activeActionRef.current = act;
+                      setAnimPlaying(true);
+                    }
+                  }}
+                >
+                  {animClips.map((c, idx) => (
+                    <option key={`${c.name}_${idx}`} value={idx}>
+                      {c.name} ({c.duration}s)
+                    </option>
+                  ))}
+                </select>
+              )}
+              <button
+                className="hud-btn"
+                onClick={() => setAnimSpeed((s) => (s === 1 ? 0.5 : s === 0.5 ? 2 : 1))}
+                title="切换播放速度"
+              >
+                {animSpeed}x
+              </button>
+            </>
+          )}
+        </div>
+
+        {/* Floating Slide-Over Sub-Mesh Quick-Edit Drawer (Only when clicked or toggled) */}
+        {showDrawer && (
+          <div className="inspector-drawer" style={{ top: 48 }}>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", paddingBottom: 4, borderBottom: "1px solid var(--border)" }}>
+              <span style={{ fontSize: 12, fontWeight: 650 }}>3D 子部件精修</span>
+              <button className="btn btn-ghost btn-icon sm" onClick={() => setShowDrawer(false)}>
+                <X size={13} />
+              </button>
+            </div>
+
+            {hitState ? (
+              <div className="inspector-card">
+                <div className="inspector-title">命中网格 · {hitState.materialName}</div>
+                <div style={{ fontWeight: 650, color: "#fff", fontSize: 12.5, marginBottom: 7 }}>{hitState.meshName}</div>
+                <div className="xyz-grid" style={{ marginBottom: 8 }}>
+                  <div className="xyz-cell"><span className="xyz-axis x">X</span><span>{hitState.localPoint[0]}</span></div>
+                  <div className="xyz-cell"><span className="xyz-axis y">Y</span><span>{hitState.localPoint[1]}</span></div>
+                  <div className="xyz-cell"><span className="xyz-axis z">Z</span><span>{hitState.localPoint[2]}</span></div>
+                </div>
+                <div className="pin-inline-form" style={{ marginBottom: 7 }}>
+                  <input
+                    className="input"
+                    placeholder="直接修改该子部件… Enter"
+                    value={inlinePrompt}
+                    autoFocus
+                    onChange={(e) => setInlinePrompt(e.target.value)}
+                    onKeyDown={(e) => {
+                      if ((e.nativeEvent as any).isComposing) return;
+                      if (e.key === "Enter" && inlinePrompt.trim()) {
+                        e.preventDefault();
+                        commitPick(inlinePrompt);
+                      }
+                    }}
+                  />
+                  <button
+                    className="btn btn-pin btn-icon"
+                    disabled={savingPick || !inlinePrompt.trim()}
+                    onClick={() => commitPick(inlinePrompt)}
+                    title="直接发送给 AI 精修此部件"
+                  >
+                    {savingPick ? <Loader2 size={12} className="spin" /> : <ArrowUp size={13} />}
+                  </button>
+                </div>
+                <button className="btn btn-sm" style={{ width: "100%" }} onClick={() => commitPick()} disabled={savingPick}>
+                  <Send size={12} /> 仅挂载到对话
+                </button>
+              </div>
+            ) : (
+              <div style={{ fontSize: 11.5, color: "var(--ink-3)", padding: "4px 2px", lineHeight: 1.55 }}>
+                <Crosshair size={12} color="var(--cyan)" style={{ verticalAlign: -2, marginRight: 4 }} />
+                直接轻点画面中的模型表面，即可高亮子网格、读取局部坐标并下达修改指令。
+              </div>
+            )}
+
+            <div className="inspector-card">
+              <div className="inspector-title">全部子部件 ({subParts.length})</div>
+              <div className="part-list">
+                {subParts.map((sp, i) => {
+                  const checked = checkedParts.includes(sp.name);
+                  return (
+                    <div
+                      key={`${sp.name}_${i}`}
+                      className={`part-row ${checked || hitState?.meshName === sp.name ? "selected" : ""}`}
+                      onClick={() => {
+                        const mesh = meshesRef.current.find((m) => (m.name || "") === sp.name) || meshesRef.current[i];
+                        if (mesh) highlightMesh(mesh);
+                        setCheckedParts((prev) =>
+                          prev.includes(sp.name) ? prev.filter((x) => x !== sp.name) : [...prev, sp.name]
+                        );
+                      }}
+                    >
+                      <input type="checkbox" checked={checked} readOnly />
+                      <div style={{ flex: 1, minWidth: 0 }}>
+                        <div style={{ fontWeight: 500, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                          {sp.name}
+                        </div>
+                        <div style={{ fontSize: 10.5, color: "var(--ink-3)" }}>
+                          {sp.material} · {sp.size.join("×")} m
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+};

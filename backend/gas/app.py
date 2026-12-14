@@ -1,0 +1,2410 @@
+"""FastAPI + WebSocket local backend for Game Agent Studio."""
+
+from __future__ import annotations
+
+import asyncio
+from contextlib import asynccontextmanager
+import json
+from pathlib import Path
+import threading
+from typing import Any
+from urllib.parse import quote
+import uuid
+
+from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from . import __version__
+from .agent.feature_builder import (
+    builds_stats,
+    delete_build_step,
+    get_next_resumable_step,
+    load_builds,
+    update_build_step,
+    upsert_feature_plan,
+)
+from .agent.knowledge import read_knowledge_bundle, save_knowledge_bundle
+from .agent.models import (
+    decompose_snapshot_with_vlm,
+    discover_agy_models,
+    discover_claude_models,
+    discover_codex_models,
+    find_agy_bin,
+    find_claude_bin,
+    find_codex_bin,
+    probe_remote_provider,
+)
+from .agent.orchestrator import AgentOrchestrator
+from .agent.tools import _safe_project_path
+from .agent.workers import WorkerManager
+from .agent.workflow import run_independent_visual_critic, update_session_facts_and_compact
+from .config import SNAPSHOTS_DIR, ConfigStore, bundle_root
+from .db import StudioDB
+from .engines.ai_native import (
+    apply_declarative_scene_patch,
+    build_ai_evidence_packet,
+    export_scene_spatial_graph,
+)
+from .engines.cc_switch import (
+    discover_cc_switch_providers,
+    find_cc_switch_db,
+    resolve_cc_switch_provider,
+)
+from .engines.desktop_uia import WindowsUiaController
+from .engines.git_diff import inspect_workspace_git_diff
+from .engines.usage_tracker import collect_usage_snapshot
+from .engines.updater import get_update_manager
+from .engines.sam_engine import get_sam_status, is_sam_ready
+from .engines.spatial_3d import ground_2d_render_pick, inspect_glb_hierarchy, save_threejs_model_pick
+from .engines.spatial_studio import (
+    AUDIT_SCENE_LUAU,
+    CAPTURE_METADATA_LUAU,
+    capture_studio_motion_preview,
+    capture_studio_spatial_snapshot,
+    ground_studio_pick,
+    isolate_render_studio_model,
+    render_pick_visuals,
+    verify_studio_gameplay,
+)
+from .engines.studio_bridge import StudioBridge
+from .engines.visual_parser import (
+    build_hybrid_studio_regions,
+    classify_visual_asset,
+    extract_palette_summary,
+    fallback_local_regions,
+    refine_regions_with_contours,
+    render_side_by_side_compare,
+    segment_object_at_point,
+)
+
+
+# ---------------------------------------------------------------------------
+# Request Schemas
+# ---------------------------------------------------------------------------
+
+class ProjectAddReq(BaseModel):
+    root: str
+    name: str | None = None
+    kind: str = "roblox"
+
+
+class SessionCreateReq(BaseModel):
+    project_id: str | None = None
+    title: str = "新对话"
+    provider: str | None = None
+
+
+class SessionUpdateReq(BaseModel):
+    title: str | None = None
+    provider: str | None = None
+
+
+class CaptureStudioReq(BaseModel):
+    project_id: str | None = None
+    session_id: str = ""
+    title: str = "Roblox Studio 实机快照"
+    parent_snapshot_id: str = ""
+    restore_parent_camera: bool = False
+    camera_preset: str = "current"
+    target_path: str = ""
+    auto_decompose: bool = False
+
+
+class MapReferenceReq(BaseModel):
+    project_id: str | None = None
+    rel_path: str
+    title: str = ""
+
+
+class LockCameraReq(BaseModel):
+    project_id: str | None = None
+    snapshot_id: str = ""
+    name: str = "对齐效果图主视角"
+
+
+class CompareSheetReq(BaseModel):
+    project_id: str | None = None
+    snapshot_id: str
+
+
+class OpenAssetSnapshotReq(BaseModel):
+    project_id: str | None = None
+    rel_path: str
+    title: str = ""
+
+
+class IsolateRenderReq(BaseModel):
+    project_id: str | None = None
+    target_path: str = ""
+    query: str = ""
+    source_snapshot_id: str = ""
+    pick_id: str = ""
+
+
+class SegmentPointReq(BaseModel):
+    u: float = Field(ge=0.0, le=1.0)
+    v: float = Field(ge=0.0, le=1.0)
+
+
+class SegmentRefineReq(BaseModel):
+    pick_id: str | None = None
+    prompt_points: list[dict[str, Any]] = Field(default_factory=list)
+    box: list[float] | None = None
+
+
+class SnapshotPickReq(BaseModel):
+    u: float = Field(ge=0.0, le=1.0)
+    v: float = Field(ge=0.0, le=1.0)
+    box: list[float] | None = None
+    radius: float = Field(default=14.0, ge=2.0, le=80.0)
+
+
+class Model3DPickReq(BaseModel):
+    project_id: str | None = None
+    model_rel_path: str
+    screenshot_data_url: str
+    u: float = Field(ge=0.0, le=1.0)
+    v: float = Field(ge=0.0, le=1.0)
+    box: list[float] | None = None
+    hit_mesh_name: str
+    local_point: list[float]
+    local_normal: list[float] | None = None
+    hit_bbox: dict[str, Any] | None = None
+    all_parts: list[dict[str, Any]] = Field(default_factory=list)
+    camera_state: dict[str, Any] | None = None
+
+
+class ChatTurnReq(BaseModel):
+    session_id: str
+    message: str
+    pick_ids: list[str] = Field(default_factory=list)
+    focused_part_paths: list[str] = Field(default_factory=list)
+    mentioned_files: list[str] = Field(default_factory=list)
+    mode: str = "agent"
+    speed: str | None = None
+    feature_build: dict[str, Any] | None = None
+    provider: str | None = None
+    model: str | None = None
+    effort: str | None = None
+
+
+class BuildPlanReq(BaseModel):
+    project_id: str | None = None
+    goal: str = ""
+    summary: str = ""
+    mode: str = "append"
+    steps: list[dict[str, Any]] | None = None
+
+
+class BuildStepUpsertReq(BaseModel):
+    project_id: str | None = None
+    step_id: str
+    status: str | None = None
+    title: str | None = None
+    note: str | None = None
+    proof_path: str | None = None
+    summary: str | None = None
+
+
+class SceneGraphReq(BaseModel):
+    focus_center: list[float] | None = None
+    focus_radius: float = 280.0
+    max_objects: int = 80
+    grid_n: int = 7
+
+
+class ScenePatchReq(BaseModel):
+    patch: dict[str, Any]
+
+
+class EvidencePacketReq(BaseModel):
+    project_id: str | None = None
+    snapshot_id: str = ""
+    run_studio_assertions: bool = True
+
+
+class SteerReq(BaseModel):
+    message: str
+
+
+class CheckpointCreateReq(BaseModel):
+    project_id: str | None = None
+    session_id: str = ""
+    label: str = "手动存档点"
+    save_studio: bool = True
+
+
+class CheckpointRestoreReq(BaseModel):
+    project_id: str | None = None
+    restore_place: bool = False
+
+
+class VisualCriticReq(BaseModel):
+    project_id: str | None = None
+    snapshot_id: str
+    goal: str = "实机视觉质量与效果图一致性复审"
+
+
+class ProviderProbeReq(BaseModel):
+    protocol: str = "openai"
+    base_url: str = ""
+    api_key: str = ""
+
+
+class CcSwitchProbeReq(BaseModel):
+    cc_id: str
+
+
+class KnowledgeUpdateReq(BaseModel):
+    modelingExperience: str | None = None
+    mapExperience: str | None = None
+    verificationRules: str | None = None
+    userMemory: str | None = None
+
+
+class UpdaterCheckReq(BaseModel):
+    repo_url: str | None = None
+    token: str | None = None
+    branch: str | None = None
+    include_prerelease: bool | None = None
+
+
+class MotionCaptureReq(BaseModel):
+    project_id: str | None = None
+    target_path: str = ""
+    query: str = ""
+    step_luau: str = ""
+    frame_count: int = 8
+    interval_sec: float = 0.18
+    in_playtest: bool = False
+    title: str = ""
+
+
+class GameplayVerifyReq(BaseModel):
+    project_id: str | None = None
+    test_goal: str = "实机运行玩法与交互自检"
+    navigate_to: str = ""
+    key_actions: list[dict[str, Any]] | None = None
+    client_test_luau: str = ""
+    server_test_luau: str = ""
+    capture_motion: bool = True
+    stop_after: bool = True
+
+
+class WorkerSpawnReq(BaseModel):
+    project_id: str | None = None
+    role: str = "modeling"
+    prompt: str
+    title: str = ""
+    provider: str | None = None
+    model: str | None = None
+    effort: str | None = None
+
+
+class WorkerReplyReq(BaseModel):
+    answer: str
+
+
+class AgentHookStatusReq(BaseModel):
+    session_id: str = ""
+    worker_id: str = ""
+    state: str = "working"
+    message: str = ""
+
+
+class DesktopTreeReq(BaseModel):
+    app: str
+    max_nodes: int = 80
+
+
+class DesktopClickReq(BaseModel):
+    app: str
+    index: int
+
+
+class DesktopTypeReq(BaseModel):
+    app: str
+    index: int
+    text: str
+
+
+class DesktopShotReq(BaseModel):
+    app: str
+    out_path: str = ""
+    project_id: str | None = None
+
+
+class UploadImageReq(BaseModel):
+    project_id: str | None = None
+    data_url: str
+    title: str = "剪贴板贴图参考"
+
+
+class GenexBoardPatchReq(BaseModel):
+    project_id: str | None = None
+    path: str | None = None
+    kind: str = "design"
+    pick: str | None = None
+    place: dict[str, Any] | None = None
+    places: dict[str, Any] | None = None
+    sticky: dict[str, Any] | None = None
+    deleteStickyId: str | None = None
+    markTold: bool = False
+    note: str | None = None
+
+
+class GenexBuildStepReq(BaseModel):
+    project_id: str | None = None
+    step_id: str
+    status: str
+
+
+class ImportSnapshotReq(BaseModel):
+    project_id: str | None = None
+    rel_path: str
+    title: str = ""
+
+
+def _snapshot_url(path_str: str) -> str:
+    if not path_str:
+        return ""
+    p = Path(path_str).resolve()
+    base = SNAPSHOTS_DIR.resolve()
+    if base in p.parents:
+        rel = p.relative_to(base).as_posix()
+        return f"/api/snapshots/file/{rel}"
+    return ""
+
+
+def _decorate_snapshot(snap: dict[str, Any] | None) -> dict[str, Any] | None:
+    if not snap:
+        return None
+    out = dict(snap)
+    out["imageUrl"] = _snapshot_url(out.get("image_path") or "")
+    src_path = str((out.get("meta") or {}).get("sourcePath") or out.get("title") or "")
+    out["contentClass"] = classify_visual_asset(src_path, source=str(out.get("source") or ""), title=str(out.get("title") or ""))
+    return out
+
+
+def _decorate_pick(pick: dict[str, Any] | None) -> dict[str, Any] | None:
+    if not pick:
+        return None
+    out = dict(pick)
+    out["annotatedUrl"] = _snapshot_url(out.get("annotated_path") or "")
+    out["cropUrl"] = _snapshot_url(out.get("crop_path") or "")
+    return out
+
+
+def create_app(
+    *,
+    config_store: ConfigStore | None = None,
+    db: StudioDB | None = None,
+    studio_bridge: StudioBridge | None = None,
+    frontend_dist: Path | None = None,
+) -> FastAPI:
+    cfg_store = config_store or ConfigStore()
+    store_db = db or StudioDB()
+    bridge = studio_bridge or StudioBridge()
+    orchestrator = AgentOrchestrator(cfg_store, store_db, bridge)
+    worker_manager = WorkerManager(orchestrator, store_db, cfg_store)
+    desktop_uia = WindowsUiaController()
+    orchestrator.worker_manager = worker_manager
+    orchestrator.desktop_uia = desktop_uia
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        yield
+        try:
+            desktop_uia.close()
+        except Exception:
+            pass
+        try:
+            await bridge.close()
+        except Exception:
+            pass
+
+    app = FastAPI(title="造梦工坊 · Dreamcraft Studio", version=__version__, lifespan=lifespan)
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["http://127.0.0.1:5178", "http://localhost:5178", "http://127.0.0.1:47890", "http://localhost:47890"],
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    @app.get("/api/health")
+    async def health():
+        return {"ok": True, "version": __version__}
+
+    # -- Auto-Updater (GitCode Releases / version.json / git pull) --
+    @app.get("/api/updater/status")
+    async def updater_status():
+        cfg = cfg_store.load()
+        upd = cfg.get("updater") or {}
+        return get_update_manager().get_state(str(upd.get("repoUrl") or ""))
+
+    @app.post("/api/updater/check")
+    async def updater_check(req: UpdaterCheckReq | None = None):
+        cfg = cfg_store.load()
+        upd = dict(cfg.get("updater") or {})
+        if req is not None:
+            if req.repo_url is not None:
+                upd["repoUrl"] = req.repo_url
+            if req.token is not None:
+                upd["token"] = req.token
+            if req.branch is not None:
+                upd["branch"] = req.branch
+            if req.include_prerelease is not None:
+                upd["includePrerelease"] = req.include_prerelease
+        state = await get_update_manager().check(upd)
+        try:
+            cfg_store.update({"updater": {"lastCheckedAt": int(time.time())}})
+        except Exception:
+            pass
+        return state
+
+    @app.post("/api/updater/apply")
+    async def updater_apply():
+        cfg = cfg_store.load()
+        upd = dict(cfg.get("updater") or {})
+        return await get_update_manager().start_apply(upd)
+
+    @app.post("/api/updater/restart")
+    async def updater_restart():
+        return get_update_manager().trigger_restart_and_apply()
+
+    @app.get("/api/config")
+    async def get_config():
+        return cfg_store.mask_for_ui()
+
+    @app.patch("/api/config")
+    async def patch_config(patch: dict[str, Any]):
+        return cfg_store.update(patch)
+
+    @app.post("/api/projects")
+    async def add_project(req: ProjectAddReq):
+        try:
+            return cfg_store.add_project(req.root, req.name, req.kind)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    # -- Studio Status --
+    @app.get("/api/models/catalog")
+    async def models_catalog(refresh: bool = False):
+        cfg = cfg_store.load()
+        eng = cfg["engine"]
+
+        groups: list[dict[str, Any]] = []
+
+        # 1. Antigravity CLI (live models from `agy models`)
+        agy_ready = True
+        try:
+            find_agy_bin(eng.get("agyBin") or "")
+            agy_models = await discover_agy_models(eng.get("agyBin") or "", force=refresh)
+        except FileNotFoundError:
+            agy_ready = False
+            agy_models = []
+        if not agy_models:
+            agy_models = [
+                {"id": "gemini-4-neon-high", "label": "Gemini 4 Neon (High)"},
+                {"id": "gemini-4-carbon-high", "label": "Gemini 4 Carbon (High)"},
+                {"id": "claude-opus-5-5-high", "label": "Claude Opus 5.5 (High)"},
+                {"id": "claude-sonnet-5-5-high", "label": "Claude Sonnet 5.5 (High)"},
+            ]
+        groups.append(
+            {
+                "provider": "cli_agy",
+                "name": "Antigravity CLI（本机登录 · 免费复用）",
+                "badge": "CLI",
+                "ready": agy_ready,
+                "supportsEffort": True,
+                "models": agy_models,
+            }
+        )
+
+        # 2. Codex CLI
+        codex_ready = True
+        try:
+            find_codex_bin(eng.get("codexBin") or "")
+        except FileNotFoundError:
+            codex_ready = False
+        groups.append(
+            {
+                "provider": "cli_codex",
+                "name": "Codex CLI（本机配置 · 支持原图输入与续接）",
+                "badge": "CLI",
+                "ready": codex_ready,
+                "supportsEffort": True,
+                "models": discover_codex_models(),
+            }
+        )
+
+        # 2.2 Claude Code CLI (native subscription)
+        claude_ready = True
+        try:
+            find_claude_bin(eng.get("claudeBin") or "")
+        except FileNotFoundError:
+            claude_ready = False
+        groups.append(
+            {
+                "provider": "cli_claude",
+                "name": "Claude Code CLI（本机订阅 · 支持流式续接）",
+                "badge": "CLI",
+                "ready": claude_ready,
+                "supportsEffort": False,
+                "models": discover_claude_models(),
+            }
+        )
+
+        # 2.5 Auto-synced CC Switch live API providers (reads ~/.cc-switch/cc-switch.db read-only!)
+        if eng.get("autoSyncCcSwitch", True):
+            cc_items = discover_cc_switch_providers(str(eng.get("ccSwitchDbPath") or ""), include_secrets=False)
+            badge_map = {
+                "openai_responses": "CC·RESP",
+                "anthropic": "CC·CLAUDE",
+                "gemini": "CC·GEMINI",
+                "openai": "CC·OPENAI",
+            }
+            for ccp in cc_items:
+                groups.append(
+                    {
+                        "provider": ccp["providerId"],
+                        "name": f"CC Switch · {ccp['name']}",
+                        "badge": badge_map.get(ccp["protocol"], "CC"),
+                        "ready": True,
+                        "supportsEffort": False,
+                        "models": [{"id": m, "label": m} for m in (ccp.get("models") or [])],
+                    }
+                )
+
+        # 3. Gemini Native API (multi-key failover)
+        g_cur = eng.get("geminiModel") or "gemini-2.5-pro"
+        g_models = [
+            {"id": "gemini-2.5-pro", "label": "Gemini 2.5 Pro"},
+            {"id": "gemini-2.5-flash", "label": "Gemini 2.5 Flash"},
+            {"id": "gemini-3.1-pro-preview", "label": "Gemini 3.1 Pro Preview"},
+        ]
+        if g_cur and not any(m["id"] == g_cur for m in g_models):
+            g_models.insert(0, {"id": g_cur, "label": g_cur})
+        groups.append(
+            {
+                "provider": "gemini_api",
+                "name": f"Gemini API 直连（{len(eng.get('geminiApiKeys') or [])} Key 容灾）",
+                "badge": "API",
+                "ready": bool(eng.get("geminiApiKeys")),
+                "supportsEffort": False,
+                "models": g_models,
+            }
+        )
+
+        # 4. Default OpenAI-Compatible slot
+        oa_cur = eng.get("openaiModel") or "gpt-4.1"
+        oa_models = [{"id": oa_cur, "label": oa_cur}]
+        for fallback in ("gpt-4.1", "gpt-4o", "o3-mini"):
+            if not any(m["id"] == fallback for m in oa_models):
+                oa_models.append({"id": fallback, "label": fallback})
+        groups.append(
+            {
+                "provider": "openai_compat",
+                "name": "OpenAI 兼容接口（默认通道）",
+                "badge": "API",
+                "ready": bool(eng.get("openaiApiKey") or ("127.0.0.1" in (eng.get("openaiBaseUrl") or ""))),
+                "supportsEffort": False,
+                "models": oa_models,
+            }
+        )
+
+        # 5. User Custom Providers (DeepSeek / OpenRouter / Claude API / Qwen / Ollama / Local Bridge)
+        for cp in eng.get("customProviders") or []:
+            if not cp.get("enabled", True):
+                continue
+            cid = str(cp.get("id") or "").strip()
+            if not cid:
+                continue
+            raw_ms = [str(m).strip() for m in (cp.get("models") or []) if str(m).strip()]
+            if not raw_ms:
+                raw_ms = ["default"]
+            proto = str(cp.get("protocol") or "openai").upper()
+            groups.append(
+                {
+                    "provider": f"custom:{cid}",
+                    "name": str(cp.get("name") or cid),
+                    "badge": proto,
+                    "ready": bool(cp.get("apiKey") or ("127.0.0.1" in str(cp.get("baseUrl") or "")) or ("localhost" in str(cp.get("baseUrl") or ""))),
+                    "supportsEffort": False,
+                    "models": [{"id": m, "label": m} for m in raw_ms],
+                }
+            )
+
+        return {"groups": groups}
+
+    @app.post("/api/providers/probe")
+    async def providers_probe(req: ProviderProbeReq):
+        return await probe_remote_provider(
+            protocol=req.protocol,
+            base_url=req.base_url,
+            api_key=req.api_key,
+        )
+
+    @app.get("/api/cc-switch/status")
+    async def cc_switch_status():
+        cfg = cfg_store.load()
+        eng = cfg.get("engine") or {}
+        db_override = str(eng.get("ccSwitchDbPath") or "")
+        db_path = find_cc_switch_db(db_override)
+        items = discover_cc_switch_providers(db_override, include_secrets=False) if db_path else []
+        return {
+            "ok": True,
+            "found": bool(db_path),
+            "dbPath": str(db_path) if db_path else "",
+            "autoSync": bool(eng.get("autoSyncCcSwitch", True)),
+            "count": len(items),
+            "providers": items,
+        }
+
+    @app.post("/api/cc-switch/probe")
+    async def cc_switch_probe(req: CcSwitchProbeReq):
+        cfg = cfg_store.load()
+        eng = cfg.get("engine") or {}
+        ccp = resolve_cc_switch_provider(req.cc_id, str(eng.get("ccSwitchDbPath") or ""))
+        if not ccp:
+            return {"ok": False, "latencyMs": 0, "error": "未找到该 CC Switch 通道", "models": []}
+        return await probe_remote_provider(
+            protocol=ccp["protocol"],
+            base_url=ccp["baseUrl"],
+            api_key=ccp["apiKey"],
+        )
+
+    @app.post("/api/cc-switch/import")
+    async def cc_switch_import():
+        """Copy all CC Switch API providers into customProviders (preserving user custom entries)."""
+        cfg = cfg_store.load()
+        eng = cfg.get("engine") or {}
+        cc_items = discover_cc_switch_providers(str(eng.get("ccSwitchDbPath") or ""), include_secrets=True)
+        if not cc_items:
+            raise HTTPException(status_code=404, detail="未检测到本机 CC Switch 数据库或其中暂无已配置密钥的 API 通道。")
+
+        existing = [p for p in (eng.get("customProviders") or []) if not str(p.get("id") or "").startswith("cc_")]
+        imported: list[dict[str, Any]] = []
+        for ccp in cc_items:
+            imported.append(
+                {
+                    "id": ccp["id"],
+                    "name": f"CC · {ccp['name']}",
+                    "protocol": ccp["protocol"],
+                    "baseUrl": ccp["baseUrl"],
+                    "apiKey": ccp["apiKey"],
+                    "models": ccp["models"],
+                    "enabled": True,
+                }
+            )
+        updated = cfg_store.update({"engine": {"customProviders": imported + existing}})
+        return {"ok": True, "imported": len(imported), "config": cfg_store.mask_for_ui(updated)}
+
+    @app.get("/api/knowledge")
+    async def get_knowledge():
+        return {"ok": True, **read_knowledge_bundle()}
+
+    @app.put("/api/knowledge")
+    async def update_knowledge(req: KnowledgeUpdateReq):
+        updated = save_knowledge_bundle(
+            modeling_experience=req.modelingExperience,
+            map_experience=req.mapExperience,
+            verification_rules=req.verificationRules,
+            user_memory=req.userMemory,
+        )
+        return {"ok": True, **updated}
+
+    # -- Orca-Inspired Parallel Worker Fleet, Needs-You Hooks, Usage, Diff, Desktop UIA --
+    @app.get("/api/workers")
+    async def list_workers(project_id: str | None = None):
+        workers = worker_manager.list_workers(project_id)
+        needs_you = sum(1 for w in workers if w.get("status") == "needs_you")
+        working = sum(1 for w in workers if w.get("status") in ("working", "queued"))
+        return {
+            "ok": True,
+            "workers": workers,
+            "needsYouCount": needs_you,
+            "workingCount": working,
+            "hooks": worker_manager.get_hook_states(),
+        }
+
+    @app.post("/api/workers")
+    async def spawn_worker(req: WorkerSpawnReq):
+        if not req.prompt.strip():
+            raise HTTPException(status_code=400, detail="请填写要派发给并行 Worker 的任务说明。")
+        try:
+            wk = worker_manager.spawn(
+                project_id=req.project_id,
+                role=req.role,
+                prompt=req.prompt,
+                title=req.title,
+                provider=req.provider,
+                model=req.model,
+                effort=req.effort,
+            )
+            return {"ok": True, "worker": wk}
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.get("/api/workers/{worker_id}")
+    async def get_worker(worker_id: str):
+        wk = worker_manager.get_worker(worker_id)
+        if not wk:
+            raise HTTPException(status_code=404, detail="Worker not found")
+        return {"ok": True, "worker": wk}
+
+    @app.post("/api/workers/{worker_id}/reply")
+    async def reply_worker(worker_id: str, req: WorkerReplyReq):
+        try:
+            wk = worker_manager.reply(worker_id, req.answer)
+            return {"ok": True, "worker": wk}
+        except KeyError:
+            raise HTTPException(status_code=404, detail="Worker not found")
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.post("/api/workers/{worker_id}/cancel")
+    async def cancel_worker(worker_id: str):
+        try:
+            wk = worker_manager.cancel(worker_id)
+            return {"ok": True, "worker": wk}
+        except KeyError:
+            raise HTTPException(status_code=404, detail="Worker not found")
+
+    @app.delete("/api/workers/{worker_id}")
+    async def delete_worker(worker_id: str):
+        worker_manager.delete(worker_id)
+        return {"ok": True}
+
+    @app.post("/api/hooks/agent-status")
+    async def post_agent_hook_status(req: AgentHookStatusReq):
+        entry = worker_manager.record_hook_status(
+            session_id=req.session_id,
+            worker_id=req.worker_id,
+            state=req.state,
+            message=req.message,
+        )
+        return {"ok": True, "hook": entry}
+
+    @app.get("/api/hooks/agent-status")
+    async def get_agent_hook_status():
+        return {"ok": True, "hooks": worker_manager.get_hook_states()}
+
+    @app.get("/api/usage")
+    async def get_usage_telemetry(force: bool = False):
+        cfg = cfg_store.load()
+        return await collect_usage_snapshot(cfg["engine"], force=force)
+
+    @app.get("/api/diff")
+    async def get_workspace_diff(project_id: str | None = None):
+        proj = cfg_store.get_project(project_id)
+        return await asyncio.to_thread(inspect_workspace_git_diff, Path(proj["root"]))
+
+    @app.get("/api/desktop-ui/apps")
+    async def desktop_ui_list_apps():
+        return await desktop_uia.list_apps()
+
+    @app.post("/api/desktop-ui/tree")
+    async def desktop_ui_get_tree(req: DesktopTreeReq):
+        return await desktop_uia.get_tree(req.app, max_nodes=req.max_nodes)
+
+    @app.post("/api/desktop-ui/click")
+    async def desktop_ui_click(req: DesktopClickReq):
+        return await desktop_uia.click(req.app, req.index)
+
+    @app.post("/api/desktop-ui/type")
+    async def desktop_ui_type(req: DesktopTypeReq):
+        return await desktop_uia.type_text(req.app, req.index, req.text)
+
+    @app.post("/api/desktop-ui/screenshot")
+    async def desktop_ui_screenshot(req: DesktopShotReq):
+        proj = cfg_store.get_project(req.project_id)
+        out_p = _safe_project_path(Path(proj["root"]), req.out_path) if req.out_path.strip() else None
+        res = await desktop_uia.screenshot(req.app, out_path=out_p, project_id=proj["id"])
+        if res.get("ok") and res.get("path") and Path(res["path"]).is_file():
+            snap_id = f"uia_{uuid.uuid4().hex[:10]}"
+            saved = store_db.create_snapshot(
+                snapshot_id=snap_id,
+                project_id=proj["id"],
+                source="desktop_uia",
+                title=f"桌面窗口 · {res.get('processName') or req.app}",
+                image_path=res["path"],
+                meta={"desktopApp": res},
+                regions=[],
+            )
+            res["snapshot"] = _decorate_snapshot(saved)
+        return res
+
+    @app.get("/api/studio/status")
+    async def studio_status():
+        try:
+            studios = await bridge.list_studios(poll_attempts=2, poll_delay=0.25)
+            return {"ok": True, "connected": len(studios) > 0, "studios": studios}
+        except Exception as exc:
+            return {"ok": False, "connected": False, "studios": [], "error": str(exc)}
+
+    # -- Sessions & Chat --
+    @app.get("/api/sessions")
+    async def list_sessions(project_id: str | None = None):
+        return {"sessions": store_db.list_sessions(project_id)}
+
+    @app.post("/api/sessions")
+    async def create_session(req: SessionCreateReq):
+        cfg = cfg_store.load()
+        pid = req.project_id or cfg["activeProjectId"]
+        provider = req.provider or cfg["engine"].get("provider") or "cli_agy"
+        return store_db.create_session(pid, title=req.title, provider=provider)
+
+    @app.patch("/api/sessions/{session_id}")
+    async def update_session(session_id: str, req: SessionUpdateReq):
+        updated = store_db.update_session(session_id, title=req.title, provider=req.provider)
+        if not updated:
+            raise HTTPException(status_code=404, detail="Session not found")
+        return updated
+
+    @app.delete("/api/sessions/{session_id}")
+    async def delete_session(session_id: str):
+        store_db.delete_session(session_id)
+        return {"ok": True}
+
+    @app.get("/api/sessions/{session_id}/messages")
+    async def list_messages(session_id: str):
+        msgs = store_db.list_messages(session_id)
+        snap_cache: dict[str, Any] = {}
+        pick_cache: dict[str, Any] = {}
+        for m in msgs:
+            sid = m.get("snapshot_id")
+            if sid:
+                if sid not in snap_cache:
+                    snap_cache[sid] = _decorate_snapshot(store_db.get_snapshot(sid))
+                m["snapshot"] = snap_cache[sid]
+            picks_out = []
+            for pid in m.get("pick_ids") or []:
+                if pid not in pick_cache:
+                    pick_cache[pid] = _decorate_pick(store_db.get_pick(pid))
+                if pick_cache[pid]:
+                    picks_out.append(pick_cache[pid])
+            m["picks"] = picks_out
+        return {"messages": msgs}
+
+    @app.post("/api/chat/turn")
+    async def chat_turn(req: ChatTurnReq):
+        try:
+            res = await orchestrator.run_turn(
+                session_id=req.session_id,
+                user_text=req.message,
+                pick_ids=req.pick_ids,
+                focused_part_paths=req.focused_part_paths,
+                mentioned_files=req.mentioned_files,
+                mode=req.mode,
+                speed=req.speed,
+                feature_build=req.feature_build,
+                provider_override=req.provider,
+                model_override=req.model,
+                effort_override=req.effort,
+            )
+            res["snapshot"] = _decorate_snapshot(res.get("snapshot"))
+            return res
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.websocket("/ws/chat/{session_id}")
+    async def ws_chat(websocket: WebSocket, session_id: str):
+        await websocket.accept()
+        active_task: asyncio.Task[Any] | None = None
+        turn_seq = 0
+
+        async def _stop_active() -> None:
+            nonlocal active_task
+            if active_task and not active_task.done():
+                active_task.cancel()
+                try:
+                    await asyncio.wait_for(asyncio.shield(active_task), timeout=2.5)
+                except Exception:
+                    pass
+            active_task = None
+
+        async def _run(raw: dict[str, Any], my_seq: int):
+            async def _send(ev: dict[str, Any]):
+                if my_seq != turn_seq:
+                    return
+                if ev.get("snapshot"):
+                    ev = {**ev, "snapshot": _decorate_snapshot(ev["snapshot"])}
+                await websocket.send_json(ev)
+
+            try:
+                await orchestrator.run_turn(
+                    session_id=session_id,
+                    user_text=str(raw.get("message") or "").strip(),
+                    pick_ids=list(raw.get("pick_ids") or []),
+                    focused_part_paths=list(raw.get("focused_part_paths") or []),
+                    mentioned_files=list(raw.get("mentioned_files") or []),
+                    mode=str(raw.get("mode") or "agent"),
+                    speed=raw.get("speed"),
+                    feature_build=raw.get("feature_build") if isinstance(raw.get("feature_build"), dict) else None,
+                    provider_override=raw.get("provider"),
+                    model_override=raw.get("model"),
+                    effort_override=raw.get("effort"),
+                    emit=_send,
+                )
+                # If a live steering note arrived during the tail of a CLI turn, continue seamlessly
+                if my_seq == turn_seq and orchestrator.steer_broker.has_pending(session_id):
+                    tail_notes = orchestrator.steer_broker.drain(session_id)
+                    if tail_notes and not orchestrator.steer_broker.is_stop_request(tail_notes):
+                        await _send({"type": "steer_applied", "notes": tail_notes})
+                        joined = "\n".join(n["text"] for n in tail_notes)
+                        await orchestrator.run_turn(
+                            session_id=session_id,
+                            user_text=f"【接续实时插话纠偏】{joined}",
+                            mode=str(raw.get("mode") or "agent"),
+                            speed="fast",
+                            provider_override=raw.get("provider"),
+                            model_override=raw.get("model"),
+                            effort_override=raw.get("effort"),
+                            emit=_send,
+                        )
+            except asyncio.CancelledError:
+                if my_seq == turn_seq:
+                    try:
+                        await websocket.send_json({"type": "cancelled"})
+                    except Exception:
+                        pass
+            except Exception as exc:
+                if my_seq == turn_seq:
+                    try:
+                        await websocket.send_json({"type": "error", "error": str(exc)})
+                    except Exception:
+                        pass
+
+        try:
+            while True:
+                raw = await websocket.receive_json()
+                if not isinstance(raw, dict):
+                    continue
+                rtype = raw.get("type")
+                if rtype == "cancel":
+                    orchestrator.steer_broker.clear(session_id)
+                    await _stop_active()
+                    continue
+                if rtype == "steer":
+                    msg = str(raw.get("message") or "").strip()
+                    if msg:
+                        entry = orchestrator.steer_broker.push(session_id, msg)
+                        await websocket.send_json({"type": "steer_queued", "note": entry})
+                        if not active_task or active_task.done():
+                            drained = orchestrator.steer_broker.drain(session_id)
+                            if drained:
+                                joined = "\n".join(n["text"] for n in drained)
+                                turn_seq += 1
+                                active_task = asyncio.create_task(_run({**raw, "message": joined}, turn_seq))
+                    continue
+                message = str(raw.get("message") or "").strip()
+                if not message:
+                    continue
+                orchestrator.steer_broker.clear(session_id)
+                await _stop_active()
+                turn_seq += 1
+                active_task = asyncio.create_task(_run(raw, turn_seq))
+        except WebSocketDisconnect:
+            return
+        except Exception:
+            return
+        finally:
+            orchestrator.steer_broker.clear(session_id)
+            if active_task and not active_task.done():
+                active_task.cancel()
+
+    # -- Dual-Speed Workflow: Live Steer, Compaction, Checkpoints, Journal & Critic --
+    @app.post("/api/sessions/{session_id}/steer")
+    async def session_steer(session_id: str, req: SteerReq):
+        if not store_db.get_session(session_id):
+            raise HTTPException(status_code=404, detail="Session not found")
+        try:
+            note = orchestrator.steer_broker.push(session_id, req.message)
+            return {"ok": True, "note": note, "pendingCount": len(orchestrator.steer_broker.peek(session_id))}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.post("/api/sessions/{session_id}/compact")
+    async def session_compact(session_id: str):
+        sess = store_db.get_session(session_id)
+        if not sess:
+            raise HTTPException(status_code=404, detail="Session not found")
+        mem = update_session_facts_and_compact(
+            store_db,
+            session_id=session_id,
+            project_id=sess["project_id"],
+            force_compact=True,
+        )
+        return {"ok": True, "memory": mem}
+
+    @app.get("/api/sessions/{session_id}/workflow")
+    async def session_workflow_state(session_id: str):
+        sess = store_db.get_session(session_id)
+        if not sess:
+            raise HTTPException(status_code=404, detail="Session not found")
+        return {
+            "sessionId": session_id,
+            "memory": store_db.get_session_memory(session_id),
+            "journal": store_db.list_journal(session_id=session_id, limit=25),
+            "checkpoints": store_db.list_checkpoints(project_id=sess["project_id"], limit=20),
+            "pendingSteers": orchestrator.steer_broker.peek(session_id),
+        }
+
+    @app.get("/api/checkpoints")
+    async def list_checkpoints(project_id: str | None = None, session_id: str | None = None):
+        pid = project_id or cfg_store.get_project(None)["id"]
+        return {"checkpoints": store_db.list_checkpoints(project_id=pid, session_id=session_id, limit=25)}
+
+    @app.post("/api/checkpoints")
+    async def create_checkpoint_endpoint(req: CheckpointCreateReq):
+        proj = cfg_store.get_project(req.project_id)
+        cp = await orchestrator.checkpoints.create(
+            project_id=proj["id"],
+            project_root=Path(proj["root"]),
+            session_id=req.session_id,
+            label=req.label or "手动存档点",
+            save_studio=req.save_studio,
+        )
+        return {"ok": True, "checkpoint": cp}
+
+    @app.post("/api/checkpoints/{checkpoint_id}/restore")
+    async def restore_checkpoint_endpoint(checkpoint_id: str, req: CheckpointRestoreReq):
+        cp = store_db.get_checkpoint(checkpoint_id)
+        if not cp:
+            raise HTTPException(status_code=404, detail="Checkpoint not found")
+        proj = cfg_store.get_project(req.project_id or cp["project_id"])
+        res = await orchestrator.checkpoints.restore(
+            checkpoint_id,
+            Path(proj["root"]),
+            restore_place=req.restore_place,
+        )
+        return res
+
+    @app.post("/api/workflow/critic")
+    async def run_visual_critic_endpoint(req: VisualCriticReq):
+        snap = store_db.get_snapshot(req.snapshot_id)
+        if not snap:
+            raise HTTPException(status_code=404, detail="Snapshot not found")
+        proj = cfg_store.get_project(req.project_id or snap["project_id"])
+        root = Path(proj["root"])
+        cfg = cfg_store.load()
+        eng = cfg["engine"]
+        director = cfg_store.get_map_director(proj["id"])
+        ref_file: Path | None = None
+        if director.get("referenceImagePath"):
+            try:
+                cand = _safe_project_path(root, str(director["referenceImagePath"]))
+                if cand.is_file():
+                    ref_file = cand
+            except Exception:
+                pass
+        verdict = await run_independent_visual_critic(
+            target_image=Path(snap["image_path"]),
+            user_goal=req.goal,
+            engine_cfg=eng,
+            project_root=root,
+            active_provider=str(eng.get("provider") or "cli_agy"),
+            active_model=str(eng.get("model") or ""),
+            reference_image=ref_file,
+            reference_palette=director.get("referencePalette"),
+            allow_cli_fallback=True,
+        )
+        return {"ok": True, "critic": verdict}
+
+    # -- Spatial Snapshots & Grounding --
+    @app.get("/api/snapshots")
+    async def list_snapshots(project_id: str | None = None):
+        snaps = [_decorate_snapshot(s) for s in store_db.list_snapshots(project_id)]
+        return {"snapshots": snaps}
+
+    @app.get("/api/snapshots/file/{rel_path:path}")
+    async def serve_snapshot_file(rel_path: str):
+        base = SNAPSHOTS_DIR.resolve()
+        target = (base / rel_path).resolve()
+        if target != base and base not in target.parents:
+            raise HTTPException(status_code=403, detail="Forbidden path")
+        if not target.is_file():
+            raise HTTPException(status_code=404, detail="Snapshot file not found")
+        return FileResponse(str(target), headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/snapshots/{snapshot_id}")
+    async def get_snapshot(snapshot_id: str):
+        snap = store_db.get_snapshot(snapshot_id)
+        if not snap:
+            raise HTTPException(status_code=404, detail="Snapshot not found")
+        picks = [_decorate_pick(p) for p in store_db.list_picks(snapshot_id)]
+        parent = _decorate_snapshot(store_db.get_snapshot(snap["parent_snapshot_id"])) if snap.get("parent_snapshot_id") else None
+        return {"snapshot": _decorate_snapshot(snap), "picks": picks, "parentSnapshot": parent}
+
+    @app.post("/api/snapshots/capture-studio")
+    async def capture_studio(req: CaptureStudioReq):
+        proj = cfg_store.get_project(req.project_id)
+        restore_cam = None
+        preset = req.camera_preset or "current"
+        if preset == "reference_match":
+            director = cfg_store.get_map_director(proj["id"])
+            if isinstance(director.get("referenceCamera"), dict):
+                restore_cam = director["referenceCamera"]
+            else:
+                preset = "hero_34"
+        elif req.parent_snapshot_id and req.restore_parent_camera:
+            ps = store_db.get_snapshot(req.parent_snapshot_id)
+            if ps and (ps.get("meta") or {}).get("camera"):
+                restore_cam = ps["meta"]["camera"]
+        try:
+            payload = await capture_studio_spatial_snapshot(
+                bridge,
+                proj["id"],
+                title=req.title,
+                restore_camera=restore_cam,
+                camera_preset="current" if restore_cam else preset,
+                target_path=req.target_path,
+            )
+            regions = payload["regions"]
+            if req.auto_decompose:
+                cfg = cfg_store.load()
+                try:
+                    vlm_regs = await decompose_snapshot_with_vlm(
+                        Path(payload["image_path"]),
+                        payload["meta"].get("objects") or [],
+                        cfg["engine"],
+                        content_kind="terrain_map",
+                    )
+                    if vlm_regs:
+                        regions = vlm_regs + [r for r in regions if not any(v.get("fullName") == r.get("fullName") for v in vlm_regs)]
+                except Exception:
+                    pass
+            saved = store_db.create_snapshot(
+                snapshot_id=payload["snapshot_id"],
+                project_id=proj["id"],
+                session_id=req.session_id,
+                source="roblox_studio",
+                title=payload["title"],
+                image_path=payload["image_path"],
+                meta=payload["meta"],
+                regions=regions,
+                parent_snapshot_id=req.parent_snapshot_id,
+            )
+            return {"ok": True, "snapshot": _decorate_snapshot(saved)}
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.post("/api/snapshots/open-asset")
+    async def open_asset_snapshot(req: OpenAssetSnapshotReq):
+        """Open any project image as an interactive snapshot (reusing cached regions + smart classification)."""
+        import shutil, uuid
+
+        proj = cfg_store.get_project(req.project_id)
+        root = Path(proj["root"])
+        src = _safe_project_path(root, req.rel_path)
+        if not src.is_file():
+            raise HTTPException(status_code=404, detail=f"Image not found: {req.rel_path}")
+
+        content_cls = classify_visual_asset(req.rel_path, source="render_2d", title=req.title or src.name)
+        # Reuse existing snapshot if already imported for this exact file (auto-upgrade old box-only regions to contours)
+        for existing in store_db.list_snapshots(proj["id"], limit=80):
+            if (existing.get("meta") or {}).get("sourcePath") == req.rel_path and Path(existing["image_path"]).is_file():
+                dec = _decorate_snapshot(existing)
+                regs = existing.get("regions") or []
+                has_contours = any(isinstance(r.get("polygons"), list) and len(r["polygons"]) > 0 for r in regs)
+                needs = bool(content_cls["autoDecompose"] and not has_contours)
+                return {"ok": True, "snapshot": dec, "contentClass": content_cls, "needsAutoDecompose": needs}
+
+        snap_dir = SNAPSHOTS_DIR / proj["id"]
+        snap_dir.mkdir(parents=True, exist_ok=True)
+        sid = f"snapimg_{uuid.uuid4().hex[:10]}"
+        dst = snap_dir / f"{sid}{src.suffix.lower() or '.png'}"
+        shutil.copy2(src, dst)
+        meta: dict[str, Any] = {"sourcePath": req.rel_path, "objects": [], "contentClass": content_cls}
+        sibling_meta = src.with_suffix(".meta.json")
+        if sibling_meta.is_file():
+            try:
+                meta.update(json.loads(sibling_meta.read_text(encoding="utf-8")))
+            except (OSError, ValueError):
+                pass
+        saved = store_db.create_snapshot(
+            snapshot_id=sid,
+            project_id=proj["id"],
+            source="render_2d",
+            title=req.title or src.name,
+            image_path=str(dst),
+            meta=meta,
+            regions=[],
+        )
+        return {
+            "ok": True,
+            "snapshot": _decorate_snapshot(saved),
+            "contentClass": content_cls,
+            "needsAutoDecompose": bool(content_cls["autoDecompose"]),
+        }
+
+    # -- Map Director (Reference Concept Art, Locked Camera Bookmarks, Compare Sheet & Scene Audit) --
+    @app.get("/api/map-director")
+    async def get_map_director(project_id: str | None = None):
+        proj = cfg_store.get_project(project_id)
+        data = cfg_store.get_map_director(proj["id"])
+        ref_rel = data.get("referenceImagePath") or ""
+        data["referenceUrl"] = f"/api/workspace/raw?path={ref_rel}&project_id={proj['id']}" if ref_rel else ""
+        return {"ok": True, "project": proj, "director": data}
+
+    @app.post("/api/map-director/reference")
+    async def set_map_reference(req: MapReferenceReq):
+        proj = cfg_store.get_project(req.project_id)
+        root = Path(proj["root"])
+        target = _safe_project_path(root, req.rel_path)
+        if not target.is_file():
+            raise HTTPException(status_code=404, detail=f"Reference image not found: {req.rel_path}")
+        try:
+            palette = extract_palette_summary(target)
+        except Exception:
+            palette = None
+        updated = cfg_store.update_map_director(
+            proj["id"],
+            {
+                "referenceImagePath": req.rel_path,
+                "referenceTitle": req.title or target.name,
+                "referencePalette": palette,
+            },
+        )
+        updated["referenceUrl"] = f"/api/workspace/raw?path={req.rel_path}&project_id={proj['id']}"
+        return {"ok": True, "director": updated}
+
+    @app.post("/api/map-director/lock-camera")
+    async def lock_reference_camera(req: LockCameraReq):
+        from datetime import datetime, timezone
+        import uuid
+
+        proj = cfg_store.get_project(req.project_id)
+        cam_data: dict[str, Any] | None = None
+        if req.snapshot_id:
+            snap = store_db.get_snapshot(req.snapshot_id)
+            if snap and isinstance((snap.get("meta") or {}).get("camera"), dict):
+                cam_data = snap["meta"]["camera"]
+        if not cam_data:
+            meta = await bridge.execute_luau(CAPTURE_METADATA_LUAU, timeout=20)
+            if not isinstance(meta, dict) or not meta.get("ok") or not meta.get("camera"):
+                raise HTTPException(status_code=400, detail="无法读取当前 Roblox Studio 相机，请确认 Studio 已打开并连接 MCP。")
+            cam_data = meta["camera"]
+
+        cur = cfg_store.get_map_director(proj["id"])
+        bookmarks = [b for b in (cur.get("cameraBookmarks") or []) if b.get("name") != req.name]
+        bookmarks.insert(
+            0,
+            {
+                "id": f"cam_{uuid.uuid4().hex[:8]}",
+                "name": req.name or "对齐效果图主视角",
+                "camera": cam_data,
+                "createdAt": datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds"),
+            },
+        )
+        updated = cfg_store.update_map_director(
+            proj["id"],
+            {"referenceCamera": cam_data, "cameraBookmarks": bookmarks[:12]},
+        )
+        ref_rel = updated.get("referenceImagePath") or ""
+        updated["referenceUrl"] = f"/api/workspace/raw?path={ref_rel}&project_id={proj['id']}" if ref_rel else ""
+        return {"ok": True, "director": updated}
+
+    @app.post("/api/map-director/compare-sheet")
+    async def create_compare_sheet(req: CompareSheetReq):
+        import uuid
+
+        proj = cfg_store.get_project(req.project_id)
+        director = cfg_store.get_map_director(proj["id"])
+        ref_rel = director.get("referenceImagePath") or ""
+        if not ref_rel:
+            raise HTTPException(status_code=400, detail="尚未设定目标效果图，请先在「设计画布」选一张效果图设为目标。")
+        ref_path = _safe_project_path(Path(proj["root"]), ref_rel)
+        snap = store_db.get_snapshot(req.snapshot_id)
+        if not snap or not Path(snap["image_path"]).is_file():
+            raise HTTPException(status_code=404, detail="Live snapshot not found")
+
+        sid = f"snapcmp_{uuid.uuid4().hex[:10]}"
+        out_path = SNAPSHOTS_DIR / proj["id"] / f"{sid}.png"
+        render_side_by_side_compare(ref_path, Path(snap["image_path"]), out_path)
+        saved = store_db.create_snapshot(
+            snapshot_id=sid,
+            project_id=proj["id"],
+            source="render_2d",
+            title=f"效果图 vs 实机并排对比",
+            image_path=str(out_path),
+            meta={"sourcePath": f"compare/{sid}.png", "referencePath": ref_rel, "liveSnapshotId": snap["id"], "objects": []},
+            regions=[],
+            parent_snapshot_id=snap["id"],
+        )
+        return {"ok": True, "snapshot": _decorate_snapshot(saved)}
+
+    @app.post("/api/map-director/audit")
+    async def audit_live_scene(project_id: str | None = None):
+        try:
+            res = await bridge.execute_luau(AUDIT_SCENE_LUAU, timeout=25)
+            return {"ok": True, "audit": res}
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"场景体检失败：{exc}")
+
+    @app.post("/api/studio/isolate-render")
+    async def studio_isolate_render(req: IsolateRenderReq):
+        """Non-destructively isolate and multi-angle render a selected model in Roblox Studio for canvas inspection."""
+        proj = cfg_store.get_project(req.project_id)
+        target_path = req.target_path.strip()
+        query = req.query.strip()
+        source_snap_id = req.source_snapshot_id.strip()
+
+        if req.pick_id and not target_path:
+            pick = store_db.get_pick(req.pick_id)
+            if pick:
+                source_snap_id = source_snap_id or str(pick.get("snapshot_id") or "")
+                anc = pick.get("anchor") or {}
+                prim = anc.get("primary") or {}
+                owner = prim.get("ownerModel") or prim.get("hitInstance") or {}
+                target_path = str(anc.get("isolatedFrom") or owner.get("fullName") or "").strip()
+                if not query:
+                    query = str(owner.get("name") or (anc.get("silhouette") or {}).get("label") or "").strip()
+
+        if not target_path and not query:
+            raise HTTPException(status_code=400, detail="请先点选一个模型或提供模型名称/路径。")
+
+        try:
+            res = await isolate_render_studio_model(
+                bridge,
+                proj["id"],
+                Path(proj["root"]),
+                target_path=target_path,
+                query=query,
+                source_snapshot_id=source_snap_id,
+            )
+            saved_views = []
+            for vp in res["view_payloads"]:
+                sv = store_db.create_snapshot(
+                    snapshot_id=vp["snapshot_id"],
+                    project_id=proj["id"],
+                    source="isolated_model",
+                    title=vp["title"],
+                    image_path=vp["image_path"],
+                    meta=vp["meta"],
+                    regions=vp["regions"],
+                    parent_snapshot_id=source_snap_id,
+                )
+                saved_views.append(_decorate_snapshot(sv))
+
+            sp = res["sheet_payload"]
+            saved_sheet = store_db.create_snapshot(
+                snapshot_id=sp["snapshot_id"],
+                project_id=proj["id"],
+                source="isolated_model",
+                title=sp["title"],
+                image_path=sp["image_path"],
+                meta=sp["meta"],
+                regions=sp["regions"],
+                parent_snapshot_id=source_snap_id,
+            )
+            return {
+                "ok": True,
+                "sheet": _decorate_snapshot(saved_sheet),
+                "views": saved_views,
+                "isolation": res["isolation"],
+            }
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"实机单独渲染失败：{exc}")
+
+    @app.post("/api/studio/capture-motion")
+    async def studio_capture_motion(req: MotionCaptureReq):
+        """Capture dynamic multi-frame model/action sequence -> animated WebP + labeled contact sheet PNG."""
+        proj = cfg_store.get_project(req.project_id)
+        try:
+            res = await capture_studio_motion_preview(
+                bridge,
+                proj["id"],
+                Path(proj["root"]),
+                target_path=req.target_path,
+                query=req.query,
+                step_luau=req.step_luau,
+                frame_count=req.frame_count,
+                interval_sec=req.interval_sec,
+                in_playtest=req.in_playtest,
+                title=req.title,
+            )
+            sp = res["sheet_payload"]
+            saved_sheet = store_db.create_snapshot(
+                snapshot_id=sp["snapshot_id"],
+                project_id=proj["id"],
+                source="motion_preview",
+                title=sp["title"],
+                image_path=sp["image_path"],
+                meta=sp["meta"],
+                regions=sp["regions"],
+            )
+            ap = res["anim_payload"]
+            saved_anim = store_db.create_snapshot(
+                snapshot_id=ap["snapshot_id"],
+                project_id=proj["id"],
+                source="motion_preview",
+                title=ap["title"],
+                image_path=ap["image_path"],
+                meta=ap["meta"],
+                regions=ap["regions"],
+                parent_snapshot_id=sp["snapshot_id"],
+            )
+            return {
+                "ok": True,
+                "anim": _decorate_snapshot(saved_anim),
+                "sheet": _decorate_snapshot(saved_sheet),
+                "motion": res["motion"],
+            }
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"动态动作采样失败：{exc}")
+
+    @app.post("/api/studio/verify-gameplay")
+    async def studio_verify_gameplay(req: GameplayVerifyReq):
+        """Boot Roblox Studio Playtest, execute optional gameplay probes, capture frames & check console errors."""
+        proj = cfg_store.get_project(req.project_id)
+        try:
+            res = await verify_studio_gameplay(
+                bridge,
+                proj["id"],
+                Path(proj["root"]),
+                test_goal=req.test_goal,
+                navigate_to=req.navigate_to,
+                key_actions=req.key_actions,
+                client_test_luau=req.client_test_luau,
+                server_test_luau=req.server_test_luau,
+                capture_motion=req.capture_motion,
+                stop_after=req.stop_after,
+            )
+            sp = res["sheet_payload"]
+            saved_sheet = store_db.create_snapshot(
+                snapshot_id=sp["snapshot_id"],
+                project_id=proj["id"],
+                source="gameplay_verify",
+                title=sp["title"],
+                image_path=sp["image_path"],
+                meta=sp["meta"],
+                regions=sp["regions"],
+            )
+            ap = res["anim_payload"]
+            saved_anim = store_db.create_snapshot(
+                snapshot_id=ap["snapshot_id"],
+                project_id=proj["id"],
+                source="gameplay_verify",
+                title=ap["title"],
+                image_path=ap["image_path"],
+                meta=ap["meta"],
+                regions=ap["regions"],
+                parent_snapshot_id=sp["snapshot_id"],
+            )
+            return {
+                "ok": True,
+                "passed": res["passed"],
+                "errors": res["errors"],
+                "warnings": res["warnings"],
+                "consoleTail": res["consoleTail"],
+                "probeResults": res["probeResults"],
+                "anim": _decorate_snapshot(saved_anim),
+                "sheet": _decorate_snapshot(saved_sheet),
+            }
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"玩法实机检验失败：{exc}")
+
+    @app.get("/api/vision/sam-status")
+    async def vision_sam_status():
+        return {"ok": True, **get_sam_status()}
+
+    @app.post("/api/snapshots/{snapshot_id}/segment-point")
+    async def segment_snapshot_point(snapshot_id: str, req: SegmentPointReq):
+        """Instant click-to-hug contour extraction at normalized point (u, v)."""
+        snap = store_db.get_snapshot(snapshot_id)
+        if not snap:
+            raise HTTPException(status_code=404, detail="Snapshot not found")
+        sil = await asyncio.to_thread(segment_object_at_point, Path(snap["image_path"]), req.u, req.v)
+        return {"ok": True, "silhouette": sil}
+
+    @app.post("/api/snapshots/{snapshot_id}/segment-refine")
+    async def segment_snapshot_refine(snapshot_id: str, req: SegmentRefineReq):
+        """Interactive multi-point (+/-) SAM contour refinement; persists onto existing pick when pick_id is given."""
+        snap = store_db.get_snapshot(snapshot_id)
+        if not snap:
+            raise HTTPException(status_code=404, detail="Snapshot not found")
+        img_path = Path(snap["image_path"])
+        if not img_path.is_file():
+            raise HTTPException(status_code=404, detail="Snapshot image missing")
+
+        pts: list[dict[str, Any]] = []
+        for p in req.prompt_points[:24]:
+            if not isinstance(p, dict):
+                continue
+            try:
+                pts.append(
+                    {
+                        "u": max(0.0, min(1.0, float(p["u"]))),
+                        "v": max(0.0, min(1.0, float(p["v"]))),
+                        "label": 1 if int(p.get("label", 1)) > 0 else 0,
+                    }
+                )
+            except (KeyError, TypeError, ValueError):
+                continue
+        if not pts and not req.box:
+            raise HTTPException(status_code=400, detail="prompt_points or box is required")
+
+        first_pos = next((p for p in pts if p["label"] == 1), pts[0] if pts else {"u": 0.5, "v": 0.5})
+        sil = await asyncio.to_thread(
+            segment_object_at_point,
+            img_path,
+            float(first_pos["u"]),
+            float(first_pos["v"]),
+            box=req.box,
+            prompt_points=pts or None,
+        )
+
+        updated_pick = None
+        if req.pick_id:
+            pick = store_db.get_pick(req.pick_id)
+            if pick and pick.get("snapshot_id") == snapshot_id:
+                anchor = dict(pick.get("anchor") or {})
+                old_sil = anchor.get("silhouette") if isinstance(anchor.get("silhouette"), dict) else {}
+                new_sil = {
+                    **old_sil,
+                    **sil,
+                    "label": old_sil.get("label") or sil.get("label") or "",
+                }
+                anchor["silhouette"] = new_sil
+                anchor["promptPoints"] = pts
+                if sil.get("box"):
+                    anchor["box"] = sil["box"]
+                out_dir = SNAPSHOTS_DIR / snap["project_id"] / "picks"
+                annotated_path, crop_path = await asyncio.to_thread(
+                    render_pick_visuals,
+                    img_path,
+                    float(first_pos["u"]),
+                    float(first_pos["v"]),
+                    sil.get("box") or req.box,
+                    out_dir,
+                    label=str(new_sil.get("label") or ""),
+                    polygons=sil.get("polygons"),
+                )
+                saved = store_db.update_pick(
+                    req.pick_id,
+                    box=sil.get("box") or pick.get("box"),
+                    annotated_path=str(annotated_path),
+                    crop_path=str(crop_path),
+                    anchor=anchor,
+                )
+                if saved:
+                    updated_pick = _decorate_pick(saved)
+
+        return {"ok": True, "silhouette": sil, "pick": updated_pick}
+
+    @app.post("/api/snapshots/upload-image")
+    async def upload_pasted_image(req: UploadImageReq):
+        import base64, uuid
+
+        proj = cfg_store.get_project(req.project_id)
+        data_url = req.data_url or ""
+        if "," not in data_url:
+            raise HTTPException(status_code=400, detail="Invalid image data URL")
+        header, b64 = data_url.split(",", 1)
+        ext = ".jpg" if "jpeg" in header or "jpg" in header else ".webp" if "webp" in header else ".png"
+        try:
+            raw_bytes = base64.b64decode(b64)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid base64 image: {exc}")
+
+        snap_dir = SNAPSHOTS_DIR / proj["id"]
+        snap_dir.mkdir(parents=True, exist_ok=True)
+        sid = f"snappaste_{uuid.uuid4().hex[:10]}"
+        dst = snap_dir / f"{sid}{ext}"
+        dst.write_bytes(raw_bytes)
+
+        snap = store_db.create_snapshot(
+            snapshot_id=sid,
+            project_id=proj["id"],
+            source="render_2d",
+            title=req.title or "粘贴参考图",
+            image_path=str(dst),
+            meta={"sourcePath": f"clipboard/{sid}{ext}", "objects": []},
+            regions=[],
+        )
+        pick = store_db.create_pick(
+            snapshot_id=snap["id"],
+            project_id=proj["id"],
+            kind="render_2d",
+            u=0.5,
+            v=0.5,
+            box=None,
+            annotated_path=str(dst),
+            crop_path=str(dst),
+            anchor={"kind": "render_2d", "uv": [0.5, 0.5], "primary": {"hitInstance": {"name": snap["title"], "fullName": snap["title"], "className": "Image"}}},
+        )
+        return {"ok": True, "snapshot": _decorate_snapshot(snap), "pick": _decorate_pick(pick)}
+
+    @app.post("/api/snapshots/import-image")
+    async def import_project_image(req: ImportSnapshotReq):
+        proj = cfg_store.get_project(req.project_id)
+        root = Path(proj["root"])
+        src = _safe_project_path(root, req.rel_path)
+        if not src.is_file():
+            raise HTTPException(status_code=404, detail=f"Image not found: {req.rel_path}")
+        snap_dir = SNAPSHOTS_DIR / proj["id"]
+        snap_dir.mkdir(parents=True, exist_ok=True)
+        import shutil, uuid
+
+        sid = f"snapimg_{uuid.uuid4().hex[:10]}"
+        dst = snap_dir / f"{sid}{src.suffix.lower() or '.png'}"
+        shutil.copy2(src, dst)
+        # Check optional sibling spatial meta json exported by Blender runner
+        meta: dict[str, Any] = {"sourcePath": req.rel_path, "objects": []}
+        sibling_meta = src.with_suffix(".meta.json")
+        if sibling_meta.is_file():
+            try:
+                meta.update(json.loads(sibling_meta.read_text(encoding="utf-8")))
+            except (OSError, ValueError):
+                pass
+        saved = store_db.create_snapshot(
+            snapshot_id=sid,
+            project_id=proj["id"],
+            source="render_2d",
+            title=req.title or src.name,
+            image_path=str(dst),
+            meta=meta,
+            regions=[],
+        )
+        return {"ok": True, "snapshot": _decorate_snapshot(saved)}
+
+    @app.post("/api/snapshots/{snapshot_id}/decompose")
+    async def decompose_snapshot(snapshot_id: str, mode: str = Query(default="auto")):
+        snap = store_db.get_snapshot(snapshot_id)
+        if not snap:
+            raise HTTPException(status_code=404, detail="Snapshot not found")
+        cfg = cfg_store.load()
+        meta = snap.get("meta") or {}
+        img_path = Path(snap["image_path"])
+        src_path = str(meta.get("sourcePath") or snap.get("title") or "")
+        c_cls = classify_visual_asset(src_path, source=str(snap.get("source") or ""), title=str(snap.get("title") or ""))
+        sam_ready = is_sam_ready()
+        existing_engine = [
+            r for r in (snap.get("regions") or [])
+            if r.get("source") in ("engine_projection", "studio_raycast", "studio_ray_sam", "studio_hull_sam")
+        ]
+
+        # Scheme D Fast Local Path (0 API tokens, <0.5s):
+        # Live Studio -> Adaptive 3D Raycast ID Buffer + MobileSAM edge snap
+        # 2D Concept Art / 3D Renders -> MobileSAM ONNX full-image object segmentation
+        use_local_sam = mode == "sam_local" or (mode == "auto" and sam_ready)
+        if use_local_sam:
+            if snap.get("source") == "roblox_studio" or meta.get("rayGrid") or meta.get("objects"):
+                merged = await asyncio.to_thread(
+                    build_hybrid_studio_regions,
+                    img_path,
+                    meta=meta,
+                    base_regions=existing_engine,
+                    include_sam_fill=True,
+                )
+                engine_used = "studio_ray_sam" if meta.get("rayGrid") else "mobilesam_onnx"
+            else:
+                merged = await asyncio.to_thread(fallback_local_regions, img_path, content_kind=c_cls["kind"])
+                engine_used = "mobilesam_onnx" if sam_ready else "opencv_local"
+            updated = store_db.update_snapshot_regions(snapshot_id, merged or snap.get("regions") or [])
+            return {
+                "ok": True,
+                "vlmCount": len(merged),
+                "engine": engine_used,
+                "samStatus": get_sam_status(),
+                "contentClass": c_cls,
+                "snapshot": _decorate_snapshot(updated),
+            }
+
+        # Explicit VLM Semantic Labeling + MobileSAM pixel-hugging contour snap
+        vlm_regs = await decompose_snapshot_with_vlm(
+            img_path,
+            meta.get("objects") or [],
+            cfg["engine"],
+            content_kind=c_cls["kind"],
+        )
+        if existing_engine:
+            try:
+                existing_engine = await asyncio.to_thread(
+                    refine_regions_with_contours,
+                    img_path,
+                    existing_engine,
+                    studio_objects=meta.get("objects") or [],
+                    ray_grid=meta.get("rayGrid"),
+                )
+            except Exception:
+                pass
+        merged = vlm_regs + [r for r in existing_engine if not any(v.get("fullName") == r.get("fullName") for v in vlm_regs)]
+        updated = store_db.update_snapshot_regions(snapshot_id, merged or snap.get("regions") or [])
+        return {
+            "ok": True,
+            "vlmCount": len(vlm_regs),
+            "engine": "vlm_sam" if sam_ready else "vlm_opencv",
+            "samStatus": get_sam_status(),
+            "contentClass": c_cls,
+            "snapshot": _decorate_snapshot(updated),
+        }
+
+    @app.post("/api/snapshots/{snapshot_id}/pick")
+    async def pick_snapshot(snapshot_id: str, req: SnapshotPickReq):
+        snap = store_db.get_snapshot(snapshot_id)
+        if not snap:
+            raise HTTPException(status_code=404, detail="Snapshot not found")
+        try:
+            if snap["source"] == "roblox_studio" and (snap.get("meta") or {}).get("camera"):
+                res = await ground_studio_pick(
+                    bridge,
+                    snap,
+                    u=req.u,
+                    v=req.v,
+                    box=req.box,
+                    radius=req.radius,
+                )
+                kind = "roblox_studio"
+            else:
+                res = await asyncio.to_thread(ground_2d_render_pick, snap, u=req.u, v=req.v, box=req.box)
+                kind = snap["source"]
+
+            saved = store_db.create_pick(
+                snapshot_id=snapshot_id,
+                project_id=snap["project_id"],
+                kind=kind,
+                u=req.u,
+                v=req.v,
+                box=req.box,
+                annotated_path=res["annotated_path"],
+                crop_path=res["crop_path"],
+                anchor=res["anchor"],
+            )
+            return {"ok": True, "pick": _decorate_pick(saved)}
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    # -- 3D Model Discovery & Interactive Three.js Pick --
+    @app.get("/api/models")
+    async def list_models(project_id: str | None = None):
+        proj = cfg_store.get_project(project_id)
+        root = Path(proj["root"])
+        models: list[dict[str, Any]] = []
+        for folder_name in ("assets", "docs/design"):
+            base = root / folder_name
+            if not base.is_dir():
+                continue
+            for p in sorted(base.rglob("*.glb"), key=lambda f: f.stat().st_mtime, reverse=True)[:120]:
+                rel = p.relative_to(root).as_posix()
+                quad = p.with_name(p.stem + "_quad.png")
+                if not quad.is_file():
+                    quad = p.parent / "preview.png"
+                models.append(
+                    {
+                        "name": p.name,
+                        "path": rel,
+                        "group": p.parent.relative_to(root).as_posix(),
+                        "bytes": p.stat().st_size,
+                        "previewPath": quad.relative_to(root).as_posix() if quad.is_file() else None,
+                    }
+                )
+        return {"project": proj, "models": models}
+
+    @app.get("/api/models/inspect")
+    async def inspect_model(path: str = Query(...), project_id: str | None = None):
+        proj = cfg_store.get_project(project_id)
+        target = _safe_project_path(Path(proj["root"]), path)
+        try:
+            return {"ok": True, **inspect_glb_hierarchy(target)}
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.post("/api/models/pick")
+    async def pick_model_3d(req: Model3DPickReq):
+        proj = cfg_store.get_project(req.project_id)
+        try:
+            res = save_threejs_model_pick(
+                proj["id"],
+                model_rel_path=req.model_rel_path,
+                screenshot_data_url=req.screenshot_data_url,
+                u=req.u,
+                v=req.v,
+                box=req.box,
+                hit_mesh_name=req.hit_mesh_name,
+                local_point=req.local_point,
+                local_normal=req.local_normal,
+                hit_bbox=req.hit_bbox,
+                all_parts=req.all_parts,
+                camera_state=req.camera_state,
+            )
+            snap = store_db.create_snapshot(
+                snapshot_id=res["snapshot_id"],
+                project_id=proj["id"],
+                source="model_3d",
+                title=f"3D 模型: {Path(req.model_rel_path).name} · {req.hit_mesh_name}",
+                image_path=res["image_path"],
+                meta={"modelPath": req.model_rel_path, "camera": req.camera_state, "parts": req.all_parts},
+                regions=[],
+            )
+            pick = store_db.create_pick(
+                snapshot_id=snap["id"],
+                project_id=proj["id"],
+                kind="model_3d",
+                u=req.u,
+                v=req.v,
+                box=req.box,
+                annotated_path=res["annotated_path"],
+                crop_path=res["crop_path"],
+                anchor=res["anchor"],
+            )
+            return {"ok": True, "snapshot": _decorate_snapshot(snap), "pick": _decorate_pick(pick)}
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    # -- Workspace Files & Builds --
+    @app.get("/api/workspace/files")
+    async def workspace_files(path: str = ".", project_id: str | None = None):
+        proj = cfg_store.get_project(project_id)
+        root = Path(proj["root"])
+        target = _safe_project_path(root, path)
+        if not target.is_dir():
+            raise HTTPException(status_code=400, detail="Not a directory")
+        items = []
+        for child in sorted(target.iterdir(), key=lambda c: (not c.is_dir(), c.name.lower()))[:200]:
+            if child.name in (".git", "node_modules", "__pycache__"):
+                continue
+            items.append(
+                {
+                    "name": child.name,
+                    "path": child.relative_to(root).as_posix(),
+                    "isDir": child.is_dir(),
+                    "ext": child.suffix.lower() if child.is_file() else "",
+                    "bytes": child.stat().st_size if child.is_file() else 0,
+                }
+            )
+        return {"project": proj, "cwd": target.relative_to(root).as_posix() if target != root else ".", "items": items}
+
+    @app.get("/api/workspace/raw")
+    async def workspace_raw(path: str = Query(...), project_id: str | None = None):
+        proj = cfg_store.get_project(project_id)
+        target = _safe_project_path(Path(proj["root"]), path)
+        if not target.is_file():
+            raise HTTPException(status_code=404, detail="File not found")
+        return FileResponse(str(target), headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/workspace/read")
+    async def workspace_read(path: str = Query(...), project_id: str | None = None):
+        proj = cfg_store.get_project(project_id)
+        target = _safe_project_path(Path(proj["root"]), path)
+        if not target.is_file():
+            raise HTTPException(status_code=404, detail="File not found")
+        max_bytes = 220_000
+
+        def _read_bounded() -> tuple[int, bool, str]:
+            total_size = target.stat().st_size
+            with target.open("rb") as fh:
+                chunk = fh.read(max_bytes + 1)
+            return total_size, len(chunk) > max_bytes, chunk[:max_bytes].decode("utf-8-sig", errors="replace")
+
+        total_size, truncated, text = await asyncio.to_thread(_read_bounded)
+        return {
+            "path": target.relative_to(Path(proj["root"])).as_posix(),
+            "name": target.name,
+            "ext": target.suffix.lower(),
+            "bytes": total_size,
+            "lines": text.count("\n") + 1,
+            "truncated": truncated,
+            "content": text,
+        }
+
+    @app.get("/api/workspace/search")
+    async def workspace_search(q: str = "", project_id: str | None = None, limit: int = Query(default=40, ge=1, le=120)):
+        proj = cfg_store.get_project(project_id)
+        root = Path(proj["root"])
+        needle = q.strip().lower()
+        results: list[dict[str, Any]] = []
+        skip_dirs = {".git", "node_modules", "__pycache__", ".venv", "dist", "build", ".genex-cache"}
+        stack: list[Path] = [root]
+        scanned = 0
+        while stack and len(results) < limit and scanned < 2500:
+            cur = stack.pop(0)
+            try:
+                entries = sorted(cur.iterdir(), key=lambda c: (not c.is_dir(), c.name.lower()))
+            except OSError:
+                continue
+            for entry in entries:
+                scanned += 1
+                if entry.name in skip_dirs or entry.name.startswith("."):
+                    continue
+                if entry.is_dir():
+                    stack.append(entry)
+                elif entry.is_file():
+                    rel = entry.relative_to(root).as_posix()
+                    if not needle or needle in rel.lower():
+                        results.append(
+                            {
+                                "name": entry.name,
+                                "path": rel,
+                                "ext": entry.suffix.lower(),
+                                "bytes": entry.stat().st_size,
+                            }
+                        )
+                        if len(results) >= limit:
+                            break
+        return {"items": results}
+
+    @app.get("/api/workspace/site/{project_id}/{rel_path:path}")
+    async def workspace_site_file(project_id: str, rel_path: str):
+        proj = cfg_store.get_project(project_id)
+        target = _safe_project_path(Path(proj["root"]), rel_path)
+        if not target.is_file():
+            raise HTTPException(status_code=404, detail="File not found")
+        return FileResponse(str(target), headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/workspace/thumb")
+    async def workspace_thumb(path: str = Query(...), project_id: str | None = None, w: int = Query(default=420, ge=80, le=960)):
+        import hashlib
+        from PIL import Image as PilImage
+
+        proj = cfg_store.get_project(project_id)
+        target = _safe_project_path(Path(proj["root"]), path)
+        if not target.is_file():
+            raise HTTPException(status_code=404, detail="Image not found")
+        ext = target.suffix.lower()
+        if ext == ".svg":
+            return FileResponse(str(target), headers={"Cache-Control": "public, max-age=86400"})
+        if ext == ".gif":
+            return FileResponse(str(target), media_type="image/gif", headers={"Cache-Control": "public, max-age=86400"})
+        if ext not in {".png", ".jpg", ".jpeg", ".webp", ".gif"}:
+            raise HTTPException(status_code=400, detail="Not an image")
+
+        st = target.stat()
+        cache_dir = SNAPSHOTS_DIR.parent / "thumbcache"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        key = hashlib.md5(f"{target}:{st.st_mtime_ns}:{st.st_size}:{w}".encode("utf-8")).hexdigest()
+        cached = cache_dir / f"{key}.webp"
+        if not cached.is_file():
+            def _make_thumb() -> str:
+                with PilImage.open(target) as im:
+                    if getattr(im, "is_animated", False):
+                        return "animated"
+                    im.thumbnail((w, w))
+                    tmp = cached.with_name(f"{cached.stem}.{uuid.uuid4().hex[:6]}.tmp")
+                    im.save(tmp, format="WEBP", quality=80)
+                    tmp.replace(cached)
+                return "cached"
+
+            try:
+                status_t = await asyncio.to_thread(_make_thumb)
+                if status_t == "animated":
+                    return FileResponse(str(target), media_type=f"image/{ext.lstrip('.')}", headers={"Cache-Control": "public, max-age=86400"})
+            except Exception:
+                return FileResponse(str(target), headers={"Cache-Control": "public, max-age=3600"})
+        return FileResponse(str(cached), media_type="image/webp", headers={"Cache-Control": "public, max-age=86400"})
+
+    # -- Genex / Gemini-Bridge 1:1 Design (250) + Assets (480) + Board Sync --
+    def _attach_3d_previews(items: list[dict[str, Any]], image_paths: set[str], root_prefix: str) -> list[dict[str, Any]]:
+        for entry in items:
+            if entry["ext"] in {".glb", ".gltf", ".fbx", ".obj", ".blend"}:
+                rel_posix = entry["path"]
+                rel_sub = rel_posix[len(root_prefix) + 1 :] if rel_posix.startswith(root_prefix + "/") else rel_posix
+                parent_rel = Path(rel_sub).parent.as_posix()
+                prefix = f"{root_prefix}/{parent_rel}" if parent_rel != "." else root_prefix
+                stem = Path(rel_sub).stem
+                base = stem[:-8] if stem.endswith("_preview") else stem
+                for cand in (
+                    f"{prefix}/{base}_quad.png",
+                    f"{prefix}/{base}_quad.webp",
+                    f"{prefix}/{base}_cycles.png",
+                    f"{prefix}/{base}_preview.png",
+                    f"{prefix}/{stem}_preview.png",
+                    f"{prefix}/{base}.png",
+                    f"{prefix}/{stem}.png",
+                    f"{prefix}/preview.png",
+                ):
+                    if cand in image_paths:
+                        entry["previewImage"] = cand
+                        break
+        return items
+
+    @app.get("/api/genex/state")
+    async def genex_state(project_id: str | None = None):
+        proj = cfg_store.get_project(project_id)
+        root = Path(proj["root"])
+
+        design_exts = {".html", ".htm", ".png", ".jpg", ".jpeg", ".webp", ".glb", ".gltf", ".svg", ".md"}
+        asset_exts = {".png", ".jpg", ".jpeg", ".webp", ".svg", ".glb", ".gltf", ".fbx", ".obj", ".blend", ".html", ".wav", ".mp3", ".ogg"}
+
+        # 1. Design items (all subfolder depths, newest first, generous 2000 cap so older concept art is never cut off)
+        design_items: list[dict[str, Any]] = []
+        design_root = root / "docs" / "design"
+        if design_root.is_dir():
+            img_paths: set[str] = set()
+            raw_design: list[tuple[float, dict[str, Any]]] = []
+            for p in design_root.rglob("*"):
+                if not p.is_file() or p.name.startswith("."):
+                    continue
+                rel = p.relative_to(design_root)
+                if any(part.startswith(".") for part in rel.parts):
+                    continue
+                ext = p.suffix.lower()
+                if ext not in design_exts:
+                    continue
+                rel_posix = f"docs/design/{rel.as_posix()}"
+                if ext in {".png", ".jpg", ".jpeg", ".webp"}:
+                    img_paths.add(rel_posix)
+                group = "/".join(rel.parts[:-1]) if len(rel.parts) > 1 else "root"
+                st = p.stat()
+                raw_design.append(
+                    (
+                        st.st_mtime,
+                        {
+                            "path": rel_posix,
+                            "name": p.name,
+                            "group": group,
+                            "ext": ext,
+                            "bytes": st.st_size,
+                            "mtime": int(st.st_mtime),
+                            "contentClass": classify_visual_asset(rel_posix, title=p.name),
+                        },
+                    )
+                )
+            raw_design.sort(key=lambda x: x[0], reverse=True)
+            design_items = _attach_3d_previews([d for _, d in raw_design[:2000]], img_paths, "docs/design")
+
+        # 2. Asset items (newest first, generous 2000 cap so older assets remain accessible)
+        asset_items: list[dict[str, Any]] = []
+        asset_root = root / "assets"
+        if asset_root.is_dir():
+            img_paths = set()
+            raw_assets: list[tuple[float, dict[str, Any]]] = []
+            for p in asset_root.rglob("*"):
+                if not p.is_file() or p.name.startswith("."):
+                    continue
+                ext = p.suffix.lower()
+                if ext not in asset_exts:
+                    continue
+                rel = p.relative_to(asset_root)
+                if any(part.startswith(".") for part in rel.parts):
+                    continue
+                rel_posix = f"assets/{rel.as_posix()}"
+                if ext in {".png", ".jpg", ".jpeg", ".webp"}:
+                    img_paths.add(rel_posix)
+                group = "/".join(rel.parts[:-1]) if len(rel.parts) > 1 else "root"
+                st = p.stat()
+                raw_assets.append(
+                    (
+                        st.st_mtime,
+                        {
+                            "path": rel_posix,
+                            "name": p.name,
+                            "group": group,
+                            "ext": ext,
+                            "bytes": st.st_size,
+                            "mtime": int(st.st_mtime),
+                            "contentClass": classify_visual_asset(rel_posix, title=p.name),
+                        },
+                    )
+                )
+            raw_assets.sort(key=lambda x: x[0], reverse=True)
+            asset_items = _attach_3d_previews([a for _, a in raw_assets[:2000]], img_paths, "assets")
+
+        # 3. Board state (.genex-board.json)
+        board: dict[str, Any] = {"v": 1, "places": {}, "picks": {}, "asset_picks": {}, "notes": [], "stickies": [], "choices": []}
+        board_path = design_root / ".genex-board.json"
+        if board_path.is_file():
+            try:
+                loaded = json.loads(board_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    board.update(loaded)
+            except (OSError, ValueError):
+                pass
+        if not isinstance(board.get("stickies"), list):
+            board["stickies"] = []
+
+        # 4. Builds & proofs
+        builds: dict[str, Any] = {"summary": "", "updatedAt": "", "steps": []}
+        builds_path = design_root / ".genex-builds.json"
+        if builds_path.is_file():
+            try:
+                raw_b = json.loads(builds_path.read_text(encoding="utf-8"))
+                if isinstance(raw_b, dict):
+                    builds["summary"] = str(raw_b.get("summary") or "")
+                    builds["updatedAt"] = str(raw_b.get("updatedAt") or "")
+                    builds["steps"] = raw_b.get("steps") or []
+            except (OSError, ValueError):
+                pass
+
+        found_proofs: list[tuple[float, dict[str, str]]] = []
+        for base in (root / "docs" / "proof", root / ".genex" / "proof"):
+            if not base.is_dir():
+                continue
+            for img in base.rglob("*"):
+                if img.is_file() and img.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"} and not img.name.startswith("_debug"):
+                    found_proofs.append((img.stat().st_mtime, {"name": img.name, "path": img.relative_to(root).as_posix()}))
+        found_proofs.sort(key=lambda x: x[0], reverse=True)
+        proofs = [item for _, item in found_proofs[:24]]
+
+        return {
+            "project": proj,
+            "board": board,
+            "builds": builds,
+            "designItems": design_items,
+            "assetItems": asset_items,
+            "proofs": proofs,
+        }
+
+    _board_lock = threading.RLock()
+
+    @app.patch("/api/genex/board")
+    async def genex_board_patch(req: GenexBoardPatchReq):
+        proj = cfg_store.get_project(req.project_id)
+        root = Path(proj["root"])
+        board_path = _safe_project_path(root, "docs/design/.genex-board.json")
+
+        def _patch_sync() -> dict[str, Any]:
+            with _board_lock:
+                board_path.parent.mkdir(parents=True, exist_ok=True)
+                data: dict[str, Any] = {"v": 1, "places": {}, "picks": {}, "asset_picks": {}, "notes": [], "stickies": [], "choices": []}
+                if board_path.is_file():
+                    try:
+                        loaded = json.loads(board_path.read_text(encoding="utf-8-sig"))
+                        if isinstance(loaded, dict):
+                            data.update(loaded)
+                    except (OSError, ValueError):
+                        pass
+                if not isinstance(data.get("stickies"), list):
+                    data["stickies"] = []
+
+                if req.path and req.pick in {"use", "cut", "clear"}:
+                    bucket = "asset_picks" if req.kind == "asset" else "picks"
+                    picks = data.setdefault(bucket, {})
+                    if req.pick == "clear":
+                        picks.pop(req.path, None)
+                    else:
+                        picks[req.path] = {"pick": req.pick, "told": False}
+
+                if req.path and isinstance(req.place, dict):
+                    data.setdefault("places", {})[req.path] = {
+                        "x": int(round(float(req.place.get("x", 0)))),
+                        "y": int(round(float(req.place.get("y", 0)))),
+                    }
+
+                if isinstance(req.places, dict):
+                    places = data.setdefault("places", {})
+                    for k, v in req.places.items():
+                        if isinstance(k, str) and isinstance(v, dict):
+                            places[k] = {"x": int(round(float(v.get("x", 0)))), "y": int(round(float(v.get("y", 0))))}
+
+                if isinstance(req.sticky, dict) and isinstance(req.sticky.get("id"), str):
+                    sid = req.sticky["id"]
+                    stickies = [s for s in data["stickies"] if isinstance(s, dict) and s.get("id") != sid]
+                    stickies.append(
+                        {
+                            "id": sid,
+                            "x": int(round(float(req.sticky.get("x", 40)))),
+                            "y": int(round(float(req.sticky.get("y", 40)))),
+                            "text": str(req.sticky.get("text", ""))[:500],
+                            "tone": str(req.sticky.get("tone") or "yellow"),
+                            "told": False,
+                        }
+                    )
+                    data["stickies"] = stickies
+
+                if req.deleteStickyId:
+                    data["stickies"] = [s for s in data["stickies"] if isinstance(s, dict) and s.get("id") != req.deleteStickyId]
+
+                if req.markTold:
+                    for bucket in ("picks", "asset_picks"):
+                        for entry in (data.get(bucket) or {}).values():
+                            if isinstance(entry, dict):
+                                entry["told"] = True
+                    for st in data["stickies"]:
+                        if isinstance(st, dict):
+                            st["told"] = True
+
+                if req.note and req.note.strip():
+                    data.setdefault("notes", []).append(req.note.strip())
+
+                tmp = board_path.with_name(f"{board_path.name}.{uuid.uuid4().hex[:6]}.tmp")
+                tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+                tmp.replace(board_path)
+                return data
+
+        data = await asyncio.to_thread(_patch_sync)
+        return {"ok": True, "board": data}
+
+    @app.patch("/api/genex/builds/step")
+    async def genex_build_step(req: GenexBuildStepReq):
+        proj = cfg_store.get_project(req.project_id)
+        try:
+            res = update_build_step(Path(proj["root"]), step_id=req.step_id, status=req.status)
+            return {"ok": True, "builds": res["builds"]}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.get("/api/builds")
+    async def workspace_builds(project_id: str | None = None):
+        proj = cfg_store.get_project(project_id)
+        root = Path(proj["root"])
+        raw = load_builds(root)
+        steps: list[dict[str, Any]] = list(raw.get("steps") or [])
+        summary = str(raw.get("summary") or "")
+        updated_at = str(raw.get("updatedAt") or "")
+        boards = []
+        ddir = root / "docs" / "design"
+        if ddir.is_dir():
+            for html in sorted(ddir.rglob("*.html"), key=lambda f: f.stat().st_mtime, reverse=True):
+                if html.is_file():
+                    rel = html.relative_to(root).as_posix()
+                    boards.append(
+                        {
+                            "name": html.name,
+                            "path": rel,
+                            "url": f"/api/workspace/site/{proj['id']}/{rel}",
+                        }
+                    )
+                    if len(boards) >= 24:
+                        break
+        proofs = []
+        pdir = root / "docs" / "proof"
+        if pdir.is_dir():
+            for img in sorted(pdir.rglob("*"), key=lambda f: f.stat().st_mtime, reverse=True):
+                if img.is_file() and img.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp") and not img.name.startswith("_debug"):
+                    proofs.append({"name": img.name, "path": img.relative_to(root).as_posix()})
+                    if len(proofs) >= 28:
+                        break
+        return {
+            "project": proj,
+            "summary": summary,
+            "updatedAt": updated_at,
+            "steps": steps,
+            "boards": boards,
+            "proofs": proofs,
+        }
+
+    @app.post("/api/builds/plan")
+    async def builds_plan_upsert(req: BuildPlanReq):
+        proj = cfg_store.get_project(req.project_id)
+        try:
+            return upsert_feature_plan(
+                Path(proj["root"]),
+                goal=req.goal,
+                summary=req.summary,
+                steps=req.steps,
+                mode=req.mode,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.post("/api/builds/step")
+    async def builds_step_upsert(req: BuildStepUpsertReq):
+        proj = cfg_store.get_project(req.project_id)
+        try:
+            return update_build_step(
+                Path(proj["root"]),
+                step_id=req.step_id,
+                status=req.status,
+                title=req.title,
+                note=req.note,
+                proof_path=req.proof_path,
+                summary=req.summary,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.delete("/api/builds/step/{step_id}")
+    async def builds_step_delete(step_id: str, project_id: str | None = None):
+        proj = cfg_store.get_project(project_id)
+        return delete_build_step(Path(proj["root"]), step_id)
+
+    @app.get("/api/builds/next")
+    async def builds_next(project_id: str | None = None):
+        proj = cfg_store.get_project(project_id)
+        root = Path(proj["root"])
+        data = load_builds(root)
+        nxt = get_next_resumable_step(root)
+        return {
+            "ok": True,
+            "nextStep": nxt,
+            "stats": builds_stats(data),
+            "summary": data.get("summary") or "",
+        }
+
+    # -- AI-Native Studio Primitives (Spatial Graph, Atomic Batch Patch, Quantitative Evidence) --
+    @app.post("/api/studio/scene-graph")
+    async def api_studio_scene_graph(req: SceneGraphReq):
+        try:
+            return await export_scene_spatial_graph(
+                bridge,
+                focus_center=req.focus_center,
+                focus_radius=req.focus_radius,
+                max_objects=req.max_objects,
+                grid_n=req.grid_n,
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=str(exc))
+
+    @app.post("/api/studio/scene-patch")
+    async def api_studio_scene_patch(req: ScenePatchReq):
+        try:
+            return await apply_declarative_scene_patch(bridge, req.patch)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.post("/api/studio/evidence")
+    async def api_studio_evidence(req: EvidencePacketReq):
+        proj = cfg_store.get_project(req.project_id)
+        root = Path(proj["root"])
+        actual_img: Path | None = None
+        if req.snapshot_id:
+            snap = store_db.get_snapshot(req.snapshot_id)
+            if snap and snap.get("image_path"):
+                cand = Path(snap["image_path"])
+                if cand.is_file():
+                    actual_img = cand
+        else:
+            snaps = store_db.list_snapshots(proj["id"], limit=1)
+            if snaps and snaps[0].get("image_path"):
+                cand = Path(snaps[0]["image_path"])
+                if cand.is_file():
+                    actual_img = cand
+        director = cfg_store.get_map_director(proj["id"])
+        ref_img: Path | None = None
+        if director.get("referenceImagePath"):
+            try:
+                cand_ref = _safe_project_path(root, str(director["referenceImagePath"]))
+                if cand_ref.is_file():
+                    ref_img = cand_ref
+            except Exception:
+                pass
+        return await build_ai_evidence_packet(
+            bridge,
+            actual_image=actual_img,
+            reference_image=ref_img,
+            run_studio_assertions=req.run_studio_assertions,
+        )
+
+    # Serve built frontend SPA & brand icon when available
+    root_dir = bundle_root()
+    brand_png = root_dir / "assets" / "dreamcraft_icon.png"
+
+    @app.get("/icon.png")
+    async def serve_brand_icon():
+        dist_icon = (frontend_dist or (root_dir / "frontend" / "dist")) / "icon.png"
+        target_icon = dist_icon if dist_icon.is_file() else brand_png
+        if not target_icon.is_file():
+            raise HTTPException(status_code=404, detail="Icon not found")
+        return FileResponse(str(target_icon), media_type="image/png", headers={"Cache-Control": "no-store"})
+
+    dist = frontend_dist or (root_dir / "frontend" / "dist")
+    if dist.is_dir():
+        assets_dir = dist / "assets"
+        if assets_dir.is_dir():
+            app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
+
+        @app.get("/")
+        async def serve_index():
+            return FileResponse(str(dist / "index.html"), headers={"Cache-Control": "no-store"})
+
+    return app
+
+
+app = create_app()

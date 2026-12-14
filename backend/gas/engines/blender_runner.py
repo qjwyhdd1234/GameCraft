@@ -1,0 +1,149 @@
+"""Blender 5.2 headless runner with spatial object projection export helper."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+from typing import Any
+import uuid
+
+
+def find_blender_exe() -> str:
+    env_bin = os.environ.get("BLENDER_EXE")
+    if env_bin and os.path.isfile(env_bin):
+        return env_bin
+    for cand in (
+        r"C:\Program Files\Blender Foundation\Blender 5.2\blender.exe",
+        r"C:\Program Files\Blender Foundation\Blender 5.1\blender.exe",
+        r"C:\Program Files\Blender Foundation\Blender 5.0\blender.exe",
+        r"C:\Program Files\Blender Foundation\Blender 4.4\blender.exe",
+        "/Applications/Blender.app/Contents/MacOS/Blender",
+        str(Path.home() / "Applications" / "Blender.app" / "Contents" / "MacOS" / "Blender"),
+    ):
+        if os.path.isfile(cand):
+            return cand
+    found = shutil.which("blender")
+    if found:
+        return found
+    raise FileNotFoundError("Blender 5.2 executable not found. Set BLENDER_EXE environment variable.")
+
+
+BLENDER_SPATIAL_HOOK = r'''
+# --- Game Agent Studio automatic object projection metadata helper ---
+def _gas_export_spatial_meta(meta_path):
+    import json, bpy
+    from mathutils import Vector
+    from bpy_extras.object_utils import world_to_camera_view
+    scene = bpy.context.scene
+    cam = scene.camera
+    if not cam:
+        return
+    objs = []
+    for obj in scene.objects:
+        if obj.type != 'MESH' or obj.hide_render:
+            continue
+        corners = [obj.matrix_world @ Vector(c) for c in obj.bound_box]
+        pts = [world_to_camera_view(scene, cam, p) for p in corners]
+        xs = [p.x for p in pts if p.z > 0]
+        ys = [1.0 - p.y for p in pts if p.z > 0]
+        if not xs or not ys:
+            continue
+        u1, v1 = max(0.0, min(xs)), max(0.0, min(ys))
+        u2, v2 = min(1.0, max(xs)), min(1.0, max(ys))
+        if (u2 - u1) < 0.01 or (v2 - v1) < 0.01:
+            continue
+        mats = [m.name for m in obj.data.materials if m]
+        center = sum(corners, Vector()) / 8.0
+        dims = obj.dimensions
+        objs.append({
+            "name": obj.name,
+            "fullName": obj.name,
+            "className": "BlenderMesh",
+            "box": [round(u1, 4), round(v1, 4), round(u2, 4), round(v2, 4)],
+            "worldPos": [round(center.x, 4), round(center.y, 4), round(center.z, 4)],
+            "worldSize": [round(dims.x, 4), round(dims.y, 4), round(dims.z, 4)],
+            "materials": mats,
+            "polyCount": len(obj.data.polygons),
+        })
+    with open(meta_path, "w", encoding="utf-8") as fh:
+        json.dump({"ok": True, "source": "blender", "cameraName": cam.name, "objects": objs}, fh, ensure_ascii=False, indent=2)
+'''
+
+
+def run_blender_script(
+    project_root: Path,
+    *,
+    script_path: str | None = None,
+    code: str | None = None,
+    blend_file: str | None = None,
+    export_meta_to: Path | None = None,
+    timeout: int = 240,
+) -> dict[str, Any]:
+    """Run a headless Blender 5.2 Python script inside project_root."""
+    if not script_path and not code:
+        raise ValueError("Either script_path or code is required.")
+    blender = find_blender_exe()
+    temp_script: Path | None = None
+    meta_file = export_meta_to or (project_root / "docs" / "proof" / "blender" / f"meta_{uuid.uuid4().hex[:8]}.json")
+    try:
+        if script_path:
+            target = (project_root / script_path).resolve()
+            if not target.is_file():
+                raise FileNotFoundError(f"Blender script not found: {target}")
+            script_text = target.read_text(encoding="utf-8")
+        else:
+            script_text = code or ""
+
+        meta_file.parent.mkdir(parents=True, exist_ok=True)
+        wrapped = (
+            script_text
+            + "\n\n"
+            + BLENDER_SPATIAL_HOOK
+            + f"\ntry:\n    _gas_export_spatial_meta({json.dumps(str(meta_file))})\nexcept Exception:\n    pass\n"
+        )
+        fd, tname = tempfile.mkstemp(prefix="gas_bpy_", suffix=".py")
+        os.close(fd)
+        temp_script = Path(tname)
+        temp_script.write_text(wrapped, encoding="utf-8")
+
+        cmd = [blender, "-b"]
+        if blend_file:
+            bf = (project_root / blend_file).resolve()
+            cmd.append(str(bf))
+        cmd.extend(["--python-exit-code", "1", "--python", str(temp_script)])
+
+        kwargs: dict[str, Any] = {}
+        if os.name == "nt":
+            kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        proc = subprocess.run(
+            cmd,
+            cwd=str(project_root),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=timeout,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            **kwargs,
+        )
+        spatial_meta = None
+        if meta_file.is_file():
+            try:
+                spatial_meta = json.loads(meta_file.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                spatial_meta = None
+        return {
+            "ok": proc.returncode == 0,
+            "returncode": proc.returncode,
+            "stdout": proc.stdout[-4500:],
+            "stderr": proc.stderr[-2500:],
+            "spatial_meta": spatial_meta,
+            "meta_path": str(meta_file) if meta_file.is_file() else None,
+        }
+    finally:
+        if temp_script:
+            temp_script.unlink(missing_ok=True)

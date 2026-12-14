@@ -1,0 +1,204 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# 造梦工坊 · Dreamcraft Studio — macOS Apple Silicon (M1/M2/M3/M4) 原生 .app + .dmg 构建脚本
+
+ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$ROOT_DIR"
+
+export PATH="/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:$HOME/.local/bin:$PATH"
+export COPYFILE_DISABLE=1
+
+echo "============================================================"
+echo "  造梦工坊 · Dreamcraft Studio (macOS Apple Silicon 打包)"
+echo "============================================================"
+echo "[1/6] 检测系统环境..."
+ARCH="$(uname -m)"
+echo "  架构: $ARCH  |  目录: $ROOT_DIR"
+if [[ "$ARCH" != "arm64" ]]; then
+  echo "  [提示] 当前终端为 $ARCH；若在 Apple Silicon Mac 上运行，请勿用 Rosetta 终端打开。"
+fi
+
+# 查找 Python 3.11 ~ 3.13（onnxruntime Apple Silicon wheel 最佳支持版本）
+PYTHON_BIN=""
+for cand in \
+  /opt/homebrew/bin/python3.13 \
+  /opt/homebrew/bin/python3.12 \
+  /opt/homebrew/bin/python3.11 \
+  /usr/local/bin/python3.13 \
+  /usr/local/bin/python3.12 \
+  /usr/local/bin/python3.11 \
+  "$(command -v python3.13 2>/dev/null || true)" \
+  "$(command -v python3.12 2>/dev/null || true)" \
+  "$(command -v python3.11 2>/dev/null || true)" \
+  "$(command -v python3 2>/dev/null || true)"; do
+  if [[ -n "$cand" && -x "$cand" ]]; then
+    VER="$("$cand" -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")' 2>/dev/null || true)"
+    case "$VER" in
+      3.11|3.12|3.13)
+        PYTHON_BIN="$cand"
+        break
+        ;;
+    esac
+  fi
+done
+
+if [[ -z "$PYTHON_BIN" ]]; then
+  echo "[错误] 未找到 Python 3.11 ~ 3.13。"
+  echo "请先在终端执行：brew install python@3.12"
+  echo "（如未安装 Homebrew，可访问 https://brew.sh 或官网安装 Python 3.12）"
+  exit 1
+fi
+echo "  使用 Python: $PYTHON_BIN ($("$PYTHON_BIN" --version))"
+
+echo "[2/6] 准备隔离虚拟环境 (.venv-mac) 并安装原生依赖..."
+VENV_DIR="$ROOT_DIR/.venv-mac"
+if [[ ! -x "$VENV_DIR/bin/python" ]]; then
+  "$PYTHON_BIN" -m venv "$VENV_DIR"
+fi
+VENV_PY="$VENV_DIR/bin/python"
+VENV_PIP="$VENV_DIR/bin/pip"
+
+PIP_EXTRA_ARGS=()
+if [[ -n "${PIP_INDEX_URL:-}" ]]; then
+  PIP_EXTRA_ARGS+=(-i "$PIP_INDEX_URL")
+fi
+
+"$VENV_PY" -m pip install --upgrade pip wheel setuptools "${PIP_EXTRA_ARGS[@]}" || \
+  "$VENV_PY" -m pip install --upgrade pip wheel setuptools -i https://pypi.tuna.tsinghua.edu.cn/simple
+
+if ! "$VENV_PIP" install -e "$ROOT_DIR/backend" "pyinstaller>=6.10" "${PIP_EXTRA_ARGS[@]}"; then
+  echo "  [提示] 默认源安装较慢或受阻，自动切换清华镜像源重试..."
+  "$VENV_PIP" install -e "$ROOT_DIR/backend" "pyinstaller>=6.10" -i https://pypi.tuna.tsinghua.edu.cn/simple
+fi
+
+echo "  校验核心运行库与 Apple CoreML 加速..."
+"$VENV_PY" -c "
+import webview, onnxruntime as ort, cv2, fastapi, uvicorn, mcp
+print('  ONNX Runtime:', ort.__version__, '| Providers:', ort.get_available_providers())
+"
+
+echo "[3/6] 预置 MobileSAM 本地轮廓识别模型..."
+APP_SUPPORT_MODELS="$HOME/Library/Application Support/GameAgentStudio/models/mobilesam"
+if [[ -f "$ROOT_DIR/models/mobilesam/mobile_sam_image_encoder.onnx" && -f "$ROOT_DIR/models/mobilesam/sam_mask_decoder_multi.onnx" ]]; then
+  mkdir -p "$APP_SUPPORT_MODELS"
+  cp -f "$ROOT_DIR/models/mobilesam/mobile_sam_image_encoder.onnx" "$APP_SUPPORT_MODELS/"
+  cp -f "$ROOT_DIR/models/mobilesam/sam_mask_decoder_multi.onnx" "$APP_SUPPORT_MODELS/"
+  echo "  已同步离线 MobileSAM 权重到: $APP_SUPPORT_MODELS"
+else
+  echo "  [提示] 未发现随包 models/mobilesam，首次点击识别时会自动在线下载。"
+fi
+
+echo "[4/6] 检查前端构建产物 (frontend/dist)..."
+if [[ ! -f "$ROOT_DIR/frontend/dist/index.html" ]]; then
+  if ! command -v npm >/dev/null 2>&1; then
+    echo "[错误] 缺少 frontend/dist 且未安装 Node.js/npm，无法编译前端。"
+    exit 1
+  fi
+  echo "  正在编译 React 前端..."
+  npm --prefix "$ROOT_DIR/frontend" ci
+  npm --prefix "$ROOT_DIR/frontend" run build
+else
+  echo "  已检测到预编译 frontend/dist（免 Node.js，直接打包）"
+fi
+
+if [[ ! -f "$ROOT_DIR/assets/dreamcraft.icns" && -f "$ROOT_DIR/assets/dreamcraft_icon.png" ]]; then
+  echo "  生成 Apple .icns 图标..."
+  "$VENV_PY" "$ROOT_DIR/macos/make_icns.py"
+fi
+
+echo "[5/6] 使用 PyInstaller 构建原生 造梦工坊.app..."
+rm -rf "$ROOT_DIR/build" "$ROOT_DIR/dist/造梦工坊" "$ROOT_DIR/dist/造梦工坊.app"
+
+ADD_DATA_ARGS=(
+  --add-data "$ROOT_DIR/frontend/dist:frontend/dist"
+  --add-data "$ROOT_DIR/knowledge:knowledge"
+  --add-data "$ROOT_DIR/assets:assets"
+)
+if [[ -f "$ROOT_DIR/version.json" ]]; then
+  ADD_DATA_ARGS+=(--add-data "$ROOT_DIR/version.json:.")
+fi
+if [[ -f "$ROOT_DIR/models/mobilesam/mobile_sam_image_encoder.onnx" ]]; then
+  ADD_DATA_ARGS+=(--add-data "$ROOT_DIR/models/mobilesam:models/mobilesam")
+fi
+
+ICON_ARGS=()
+if [[ -f "$ROOT_DIR/assets/dreamcraft.icns" ]]; then
+  ICON_ARGS+=(--icon "$ROOT_DIR/assets/dreamcraft.icns")
+fi
+
+"$VENV_PY" -m PyInstaller \
+  --noconfirm \
+  --clean \
+  --windowed \
+  --onedir \
+  --name "造梦工坊" \
+  --osx-bundle-identifier "com.dreamcraft.studio" \
+  --paths "$ROOT_DIR/backend" \
+  "${ICON_ARGS[@]}" \
+  "${ADD_DATA_ARGS[@]}" \
+  --collect-all onnxruntime \
+  --collect-submodules webview \
+  --collect-submodules mcp.client \
+  --collect-submodules mcp.shared \
+  --collect-submodules uvicorn \
+  --collect-submodules websockets \
+  --hidden-import objc \
+  --hidden-import Foundation \
+  --hidden-import AppKit \
+  --hidden-import WebKit \
+  --hidden-import UniformTypeIdentifiers \
+  --hidden-import PyObjCTools.AppHelper \
+  --hidden-import multipart \
+  --hidden-import cv2 \
+  --hidden-import PIL \
+  --hidden-import sqlite3 \
+  --exclude-module mcp.cli \
+  --exclude-module typer \
+  --exclude-module pytest \
+  --exclude-module tkinter \
+  "$ROOT_DIR/dreamcraft_entry.py"
+
+APP_PATH="$ROOT_DIR/dist/造梦工坊.app"
+PLIST="$APP_PATH/Contents/Info.plist"
+if [[ -f "$PLIST" ]]; then
+  /usr/libexec/PlistBuddy -c "Delete :NSHighResolutionCapable" "$PLIST" >/dev/null 2>&1 || true
+  /usr/libexec/PlistBuddy -c "Add :NSHighResolutionCapable bool true" "$PLIST"
+  /usr/libexec/PlistBuddy -c "Delete :CFBundleDisplayName" "$PLIST" >/dev/null 2>&1 || true
+  /usr/libexec/PlistBuddy -c "Add :CFBundleDisplayName string 造梦工坊" "$PLIST"
+  /usr/libexec/PlistBuddy -c "Delete :CFBundleShortVersionString" "$PLIST" >/dev/null 2>&1 || true
+  /usr/libexec/PlistBuddy -c "Add :CFBundleShortVersionString string 1.0.0" "$PLIST"
+  /usr/libexec/PlistBuddy -c "Delete :LSMinimumSystemVersion" "$PLIST" >/dev/null 2>&1 || true
+  /usr/libexec/PlistBuddy -c "Add :LSMinimumSystemVersion string 13.0" "$PLIST"
+  /usr/libexec/PlistBuddy -c "Delete :NSLocalNetworkUsageDescription" "$PLIST" >/dev/null 2>&1 || true
+  /usr/libexec/PlistBuddy -c "Add :NSLocalNetworkUsageDescription string 造梦工坊需要访问本机 127.0.0.1 服务及 Roblox Studio 本地通信端口。" "$PLIST"
+fi
+
+echo "  执行 Apple Silicon 必需的本地 Ad-Hoc 代码签名..."
+xattr -cr "$APP_PATH" || true
+codesign --force --deep --sign - "$APP_PATH"
+
+echo "[6/6] 生成 造梦工坊-macOS-${ARCH}.dmg 安装镜像..."
+DMG_PATH="$ROOT_DIR/dist/造梦工坊-macOS-${ARCH}.dmg"
+DMG_STAGE="$ROOT_DIR/build/dmg_stage"
+rm -rf "$DMG_STAGE" "$DMG_PATH"
+mkdir -p "$DMG_STAGE"
+cp -R "$APP_PATH" "$DMG_STAGE/"
+ln -s /Applications "$DMG_STAGE/Applications"
+
+hdiutil create \
+  -volname "造梦工坊" \
+  -srcfolder "$DMG_STAGE" \
+  -ov \
+  -format UDZO \
+  "$DMG_PATH"
+
+rm -rf "$DMG_STAGE"
+
+echo ""
+echo "============================================================"
+echo "  打包完成！"
+echo "  独立应用: $APP_PATH"
+echo "  安装镜像: $DMG_PATH"
+echo "  将「造梦工坊.app」拖入「应用程序 (Applications)」即可使用。"
+echo "============================================================"

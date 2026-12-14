@@ -1,0 +1,42 @@
+"""PyInstaller frozen entry point for 造梦工坊 · Dreamcraft Studio (Desktop GUI + `dreamcraft` CLI)."""
+
+from __future__ import annotations
+
+import multiprocessing
+from pathlib import Path
+import sys
+
+_BACKEND_DIR = Path(__file__).resolve().parent / "backend"
+if _BACKEND_DIR.is_dir() and str(_BACKEND_DIR) not in sys.path:
+    sys.path.insert(0, str(_BACKEND_DIR))
+
+_CLI_COMMANDS = frozenset(
+    {"--cli", "status", "capture", "audit", "isolate", "motion", "verify-gameplay", "worker", "desktop", "diff", "usage", "notify"}
+)
+
+
+def _main() -> None:
+    multiprocessing.freeze_support()
+    if len(sys.argv) >= 2 and sys.argv[1] in _CLI_COMMANDS:
+        from gas.cli import main as cli_main
+
+        argv = sys.argv[2:] if sys.argv[1] == "--cli" else sys.argv[1:]
+        raise SystemExit(cli_main(argv))
+
+    from gas.desktop import main
+
+    main()
+
+
+if __name__ == "__main__":
+    try:
+        _main()
+    except SystemExit:
+        raise
+    except BaseException:
+        import traceback
+        from gas.desktop import _ensure_stdio
+
+        _ensure_stdio()
+        traceback.print_exc()
+        sys.exit(1)
