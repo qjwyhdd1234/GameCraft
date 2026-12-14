@@ -151,7 +151,7 @@ def default_config() -> dict[str, Any]:
         },
         "updater": {
             "autoCheck": True,
-            "repoUrl": "",
+            "repoUrl": "https://gitcode.com/qjwyhdd/dreamcraft-studio",
             "branch": "main",
             "token": "",
             "includePrerelease": False,

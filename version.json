@@ -1,6 +1,6 @@
 {
   "version": "1.0.0",
-  "repo": "",
+  "repo": "https://gitcode.com/qjwyhdd/dreamcraft-studio",
   "branch": "main",
   "publishedAt": "2026-12-14",
   "notes": "造梦工坊 v1.0.0：全平台 Windows / macOS Apple Silicon (M4 CoreML) 支持、MobileSAM 轮廓识别、GitCode 自动更新。"
