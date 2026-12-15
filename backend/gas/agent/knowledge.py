@@ -358,6 +358,54 @@ def _match_skill_snippets(
     return out
 
 
+def build_split_experience_injection(
+    project_root: Path,
+    user_text: str,
+    *,
+    project_kind: str = "",
+    has_model_pick: bool = False,
+    has_scene_pick: bool = False,
+    is_cli_provider: bool = False,
+    enabled: bool = True,
+) -> tuple[str, str]:
+    """Return `(stable_system_block, dynamic_turn_block)` so static knowledge stays KV-cacheable across turns."""
+    if not enabled:
+        return "", ""
+
+    _ensure_user_memory()
+    engine_kind = detect_project_engine(project_root, project_kind)
+
+    # 1) Stable prefix block: identical byte-for-byte across every turn in the same project
+    stable_sections: list[str] = ["=== 造梦工坊 · 通用游戏开发经验库（跨风格/跨引擎永久生效） ==="]
+    user_mem = USER_MEMORY_PATH.read_text(encoding="utf-8").strip() if USER_MEMORY_PATH.is_file() else ""
+    if user_mem:
+        stable_sections.append(user_mem[:1400])
+    for exp_p in (MODELING_EXP_PATH, MAP_EXP_PATH, VERIFICATION_RULES_PATH):
+        txt = _read_exp_text(exp_p).strip()
+        if txt:
+            stable_sections.append(txt)
+
+    # 2) Dynamic per-turn block: live workspace scan + keyword-matched local skills (appended to user turn, never system)
+    dynamic_sections: list[str] = []
+    proj_ctx = _compact_project_context(project_root, engine_kind)
+    if proj_ctx:
+        dynamic_sections.append("=== 当前工作区实时上下文 ===\n" + proj_ctx)
+
+    if not is_cli_provider:
+        matched = _match_skill_snippets(user_text, engine_kind, max_skills=2, max_chars_per_skill=1100)
+        if matched:
+            sk_lines = ["=== 本轮按任务动态挂载的本地 Skills ==="]
+            for sname, snippet in matched:
+                sk_lines.append(f"[Skill: {sname}]\n{snippet}")
+            dynamic_sections.append("\n\n".join(sk_lines))
+    else:
+        matched = _match_skill_snippets(user_text, engine_kind, max_skills=3, max_chars_per_skill=80)
+        if matched:
+            dynamic_sections.append("=== 建议优先参考的本地 Skills ===\n" + ", ".join(sn for sn, _ in matched))
+
+    return "\n\n".join(stable_sections), "\n\n".join(dynamic_sections)
+
+
 def build_experience_injection(
     project_root: Path,
     user_text: str,

@@ -96,7 +96,7 @@ def _detect_luau_error(res: Any) -> str | None:
 
 
 _LUAU_MUTATE_CALL_RE = re.compile(
-    r"(ChangeHistoryService|WriteVoxels|FillBlock|FillBall|FillCylinder|FillRegion|FillWedge|"
+    r"(WriteVoxels|FillBlock|FillBall|FillCylinder|FillRegion|FillWedge|"
     r"PasteRegion|ReplaceMaterial|SetMaterialColor|Instance\.new\s*\(|:Clone\s*\(|:Destroy\s*\(|"
     r":ClearAllChildren\s*\(|:PivotTo\s*\(|:SetPrimaryPartCFrame\s*\(|:MoveTo\s*\(|"
     r":SetAttribute\s*\(|:AddTag\s*\(|:RemoveTag\s*\(|:ApplyDescription\s*\()",

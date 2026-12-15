@@ -17,6 +17,12 @@ BACKEND_DIR = Path(__file__).resolve().parents[1]
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
+from gas.agent.diagnostics import (
+    analyze_turn_diagnostics,
+    get_diagnostic_for_message,
+    load_latest_diagnostic,
+    record_turn_diagnostic,
+)
 from gas.agent.models import _encode_image_b64
 from gas.agent.orchestrator import AgentOrchestrator, _prune_tool_vision_images, _resolve_reference_image_fallback
 from gas.agent.telemetry import resolve_model_rate
@@ -587,6 +593,92 @@ class TestRuntimeAuditFixes(unittest.TestCase):
         # Ensure exhaustion wrap-up in orchestrator uses stream=True for Responses & Anthropic relays
         orch_src = (BACKEND_DIR / "gas" / "agent" / "orchestrator.py").read_text(encoding="utf-8")
         self.assertNotIn("stream=False", orch_src)
+
+    def test_15_turn_diagnostic_logging_anomaly_analysis_and_api(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            logs_dir = td_p / "logs"
+            with patch("gas.agent.diagnostics.LOGS_DIR", logs_dir):
+                rec = record_turn_diagnostic(
+                    session_id="sess_d1",
+                    project_id="p_demo",
+                    message_id="msg_abc",
+                    user_text="按效果图优化主岛瀑布",
+                    provider="ccswitch:cc1",
+                    model="gpt-6.3-astra",
+                    mode="agent",
+                    speed="continuous",
+                    lane="continuous",
+                    status="disconnected",
+                    metrics={
+                        "durationSec": 680.0,
+                        "ttftSec": 4.2,
+                        "totalTokens": 120_000,
+                        "inputTokens": 110_000,
+                        "outputTokens": 10_000,
+                        "cacheHitPct": 12.5,
+                        "costUsd": 2.4,
+                        "llmCalls": 18,
+                    },
+                    tool_events=[
+                        {
+                            "tool": "studio_execute_luau",
+                            "ok": False,
+                            "detail": "build waterfall",
+                            "duration_sec": 22.5,
+                            "summary": "err",
+                            "error": "Target is not reachable (DMN_ID_EDIT failed) full detail trace",
+                        }
+                    ],
+                    studio_disconnected=True,
+                    studio_disconnect_error="Target is not reachable",
+                    loop_exhausted=True,
+                )
+                codes = {f["code"] for f in rec["findings"]}
+                self.assertIn("studio_disconnect", codes)
+                self.assertIn("tool_failures", codes)
+                self.assertIn("slow_turn", codes)
+                self.assertIn("slow_tools", codes)
+                self.assertIn("low_cache_hit", codes)
+                self.assertIn("loop_exhausted", codes)
+                self.assertTrue((logs_dir / "turns.jsonl").is_file())
+                self.assertTrue((logs_dir / "latest_turn_report.md").is_file())
+
+                found = get_diagnostic_for_message("msg_abc")
+                self.assertIsNotNone(found)
+                assert found is not None
+                self.assertIn("full detail trace", found["reportMarkdown"])
+
+                app = create_app(config_store=ConfigStore(td_p / "config.json"), db=StudioDB(td_p / "studio.sqlite3"))
+                client = TestClient(app)
+                r1 = client.get("/api/diagnostics/latest")
+                self.assertEqual(r1.status_code, 200)
+                self.assertTrue(r1.json()["hasLog"])
+                r2 = client.get("/api/diagnostics/message/msg_abc")
+                self.assertEqual(r2.status_code, 200)
+                self.assertTrue(r2.json()["found"])
+                r3 = client.get("/api/diagnostics/turns?limit=5")
+                self.assertEqual(r3.status_code, 200)
+                self.assertEqual(len(r3.json()["turns"]), 1)
+
+    def test_16_cache_prefix_stability_and_camera_changehistory_readonly(self) -> None:
+        from gas.agent.knowledge import build_split_experience_injection
+
+        # Camera-only Luau wrapped in ChangeHistoryService must NOT be flagged as scene mutation
+        cam_script = (
+            "local h=game:GetService('ChangeHistoryService') local cam=workspace.CurrentCamera "
+            "local id=h:TryBeginRecording('View') cam.CFrame=CFrame.lookAt(Vector3.new(1,2,3), Vector3.new(0,0,0)) "
+            "cam.FieldOfView=44 if id then h:FinishRecording(id, Enum.FinishRecordingOperation.Commit) end return 'ok'"
+        )
+        self.assertFalse(_is_mutating_luau(cam_script))
+
+        # Split experience injection keeps stable_system_block byte-identical across wildly different user prompts
+        with tempfile.TemporaryDirectory() as td:
+            proj = Path(td)
+            stable_a, _dyn_a = build_split_experience_injection(proj, "按效果图重构整个海湾瀑布和地图光影", project_kind="roblox")
+            stable_b, _dyn_b = build_split_experience_injection(proj, "继续", project_kind="roblox")
+            self.assertTrue(len(stable_a) > 100)
+            self.assertEqual(stable_a, stable_b)
 
 
 if __name__ == "__main__":

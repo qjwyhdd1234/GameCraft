@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
 import re
 import time
+import traceback
 from typing import Any, Awaitable, Callable
 
 from ..config import ConfigStore
@@ -14,7 +16,8 @@ from ..engines.cc_switch import resolve_cc_switch_provider
 from ..engines.spatial_studio import capture_studio_spatial_snapshot, isolate_render_studio_model
 from ..engines.studio_bridge import StudioBridge
 from ..engines.visual_parser import extract_palette_summary
-from .knowledge import build_experience_injection
+from .diagnostics import record_turn_diagnostic
+from .knowledge import build_split_experience_injection
 from .micro_ops import execute_direct_studio_micro_op, parse_direct_studio_micro_op
 from .models import (
     AnthropicAPIAdapter,
@@ -248,7 +251,7 @@ SYSTEM_PROMPT = """你是 造梦工坊（Dreamcraft Studio）的资深 3D 游戏
    - 项目基础规则与目录结构已内置在系统上下文中，**不要在每个阶段重复读取 `AGENTS.md` 或 `MODELING_PIPELINE.md`**；快速定位后立即执行实际修改，绝不只输出「我会做…」口头计划就交卷。
 2. 【精准锚定 · 严禁误伤既有成品】
    - 当用户附带「精确空间选区锚点（SpatialAnchor）」及标注截图/局部放大图时，严格基于精确三维坐标、实例路径与子部件树精准修改，**严禁删除、挪动或覆盖未提及的已完成建筑、道路与板块**。
-   - 改动实时场景必须用可撤销事务（`ChangeHistoryService`）包装，改动后主动同步脚本并保存。
+   - 改动实时场景必须用可撤销事务（`ChangeHistoryService`）包装，且**严禁对 `TryBeginRecording()` 使用 `assert`**（可能返回 `nil`，必须 `if id then ... else SetWaypoint(...) end`）；纯移动 `CurrentCamera` 拍图无需 `ChangeHistoryService`。改动后主动同步脚本并保存。
 3. 【防遮挡截屏与制作完强制验收集（含动态动作 & Playtest 玩法检验）】
    - 若项目已锁定效果图对比机位，优先用 `preset="reference_match"` 保持 1:1 视角对照；否则按需选用 `hero_34` / `eye_level` / `overview_45` / `closeup` 避开遮挡。
    - **静态模型**：调 `studio_isolate_render_model` 无损克隆棚拍四视图，对照 `5.5 studs` 尺度检查。
@@ -1062,6 +1065,110 @@ class AgentOrchestrator:
         allow_studio: bool = True,
         emit: ProgressCallback | None = None,
     ) -> dict[str, Any]:
+        diag_ctx: dict[str, Any] = {
+            "session_id": session_id,
+            "project_id": "",
+            "user_text": user_text,
+            "mode": mode,
+            "speed": speed or "auto",
+            "lane": "fast",
+            "provider": provider_override or "",
+            "model": model_override or "",
+            "tool_events": [],
+            "stages": [],
+            "gate": {},
+            "critic": {},
+            "reply_text": "",
+            "message_id": "",
+            "has_reference": False,
+        }
+        diag_status = "ok"
+        diag_error = ""
+        diag_tb = ""
+        try:
+            return await self._run_turn_inner(
+                session_id=session_id,
+                user_text=user_text,
+                pick_ids=pick_ids,
+                focused_part_paths=focused_part_paths,
+                mentioned_files=mentioned_files,
+                mode=mode,
+                speed=speed,
+                feature_build=feature_build,
+                provider_override=provider_override,
+                model_override=model_override,
+                effort_override=effort_override,
+                project_root_override=project_root_override,
+                system_prompt_extra=system_prompt_extra,
+                allow_studio=allow_studio,
+                emit=emit,
+                _diag_ctx=diag_ctx,
+            )
+        except asyncio.CancelledError:
+            diag_status = "cancelled"
+            raise
+        except Exception as exc:
+            diag_status = "error"
+            diag_error = str(exc)
+            diag_tb = traceback.format_exc()
+            raise
+        finally:
+            try:
+                ex = diag_ctx.get("executor")
+                acc = diag_ctx.get("metrics_acc")
+                final_metrics = diag_ctx.get("turn_metrics")
+                if not isinstance(final_metrics, dict) and acc is not None:
+                    final_metrics = acc.finalize()
+                if diag_status == "ok" and ex is not None and getattr(ex, "studio_disconnected", False):
+                    diag_status = "disconnected"
+                record_turn_diagnostic(
+                    session_id=str(diag_ctx.get("session_id") or session_id),
+                    project_id=str(diag_ctx.get("project_id") or ""),
+                    message_id=str(diag_ctx.get("message_id") or ""),
+                    user_text=str(diag_ctx.get("user_text") or user_text),
+                    provider=str(diag_ctx.get("provider") or ""),
+                    model=str(diag_ctx.get("model") or ""),
+                    mode=str(diag_ctx.get("mode") or mode),
+                    speed=str(diag_ctx.get("speed") or speed or "fast"),
+                    lane=str(diag_ctx.get("lane") or "fast"),
+                    status=diag_status,
+                    metrics=final_metrics if isinstance(final_metrics, dict) else {},
+                    tool_events=diag_ctx.get("tool_events") or [],
+                    stages=diag_ctx.get("stages") or [],
+                    gate=diag_ctx.get("gate") or {},
+                    critic=diag_ctx.get("critic") or {},
+                    reply_text=str(diag_ctx.get("reply_text") or ""),
+                    error=diag_error,
+                    traceback_text=diag_tb,
+                    studio_disconnected=bool(getattr(ex, "studio_disconnected", False)) if ex is not None else False,
+                    studio_disconnect_error=str(getattr(ex, "studio_disconnect_error", "") or "") if ex is not None else "",
+                    loop_exhausted=bool(getattr(ex, "loop_exhausted", False)) if ex is not None else False,
+                    archived_scripts=list(getattr(ex, "archived_luau_scripts", None) or []) if ex is not None else [],
+                    has_reference=bool(diag_ctx.get("has_reference", False)),
+                )
+            except Exception:
+                pass
+
+    async def _run_turn_inner(
+        self,
+        *,
+        session_id: str,
+        user_text: str,
+        pick_ids: list[str] | None = None,
+        focused_part_paths: list[str] | None = None,
+        mentioned_files: list[str] | None = None,
+        mode: str = "agent",
+        speed: str | None = None,
+        feature_build: dict[str, Any] | None = None,
+        provider_override: str | None = None,
+        model_override: str | None = None,
+        effort_override: str | None = None,
+        project_root_override: Path | None = None,
+        system_prompt_extra: str = "",
+        allow_studio: bool = True,
+        emit: ProgressCallback | None = None,
+        _diag_ctx: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         async def _emit(event: dict[str, Any]) -> None:
             if emit:
                 await emit(event)
@@ -1329,10 +1436,11 @@ class AgentOrchestrator:
             sys_parts = [MICRO_FAST_SYSTEM_PROMPT]
             if rules_block:
                 sys_parts.append(rules_block)
+            dynamic_turn_blocks: list[str] = []
         else:
             has_model_pick = any((p.get("anchor") or {}).get("kind") == "model_3d" or (p.get("anchor") or {}).get("isolatedFrom") for p in picks)
             has_scene_pick = any((p.get("anchor") or {}).get("kind") == "roblox_studio" for p in picks)
-            exp_block = build_experience_injection(
+            stable_exp_block, dynamic_exp_block = build_split_experience_injection(
                 project_root,
                 user_text,
                 project_kind=str(project.get("kind") or ""),
@@ -1342,20 +1450,28 @@ class AgentOrchestrator:
                 enabled=bool(engine_cfg.get("autoInjectExperience", True)),
             )
             mem_block = build_session_memory_prompt(self.db, session_id)
+            # Keep system prompt 100% stable byte-for-byte across turns for maximum KV-cache hit rate
             sys_parts = [SYSTEM_PROMPT]
-            if rules_block:
-                sys_parts.append(rules_block)
-            if exp_block:
-                sys_parts.append(exp_block)
-            if mem_block:
-                sys_parts.append(mem_block)
+            if stable_exp_block:
+                sys_parts.append(stable_exp_block)
+            dynamic_turn_blocks = [b for b in (rules_block, dynamic_exp_block, mem_block) if b and b.strip()]
         if system_prompt_extra and system_prompt_extra.strip():
             sys_parts.append(system_prompt_extra.strip())
         active_system_prompt = "\n\n".join(sys_parts)
+        if dynamic_turn_blocks:
+            enriched_prompt = "\n\n".join(dynamic_turn_blocks) + "\n\n=== 本轮用户指令 ===\n" + enriched_prompt
 
-        # Keep raw API history lean when compacted memory already exists or in micro-fast mode
-        has_compacted_mem = bool((self.db.get_session_memory(session_id) or {}).get("summary_md"))
-        history_slice = existing_msgs[:-1][-4:] if is_micro_fast else (existing_msgs[:-1][-8:] if has_compacted_mem else existing_msgs[:-1][-12:])
+        # Block-aligned history window (shifts in 8-msg steps, keeping conversation prefix stable for KV-cache!)
+        prior_msgs = existing_msgs[:-1]
+        if is_micro_fast:
+            history_slice = prior_msgs[-4:]
+        else:
+            win_size = 12 if bool((self.db.get_session_memory(session_id) or {}).get("summary_md")) else 16
+            if len(prior_msgs) <= win_size:
+                history_slice = prior_msgs
+            else:
+                block_start = max(0, ((len(prior_msgs) - win_size + 7) // 8) * 8)
+                history_slice = prior_msgs[block_start:]
 
         label_now = f"{provider} · {model_name}" if model_name else provider
         last_checkpoint: dict[str, Any] | None = None
@@ -1374,6 +1490,20 @@ class AgentOrchestrator:
             effort=effective_effort,
             lane=active_lane,
         )
+        if _diag_ctx is not None:
+            _diag_ctx.update(
+                {
+                    "project_id": project["id"],
+                    "provider": provider,
+                    "model": model_name,
+                    "speed": active_speed,
+                    "lane": active_lane,
+                    "executor": executor,
+                    "metrics_acc": metrics_acc,
+                    "tool_events": tool_events,
+                    "has_reference": ref_file is not None,
+                }
+            )
 
         # =====================================================================
         # PATH 0: SUB-SECOND DIRECT STUDIO MICRO-OP (点选删除/移动/旋转/缩放/显隐/贴地/改色 <1s 直达)
@@ -1469,6 +1599,8 @@ class AgentOrchestrator:
             stages = custom_build_stages if custom_build_stages else build_stage_plan(
                 user_text, has_reference=ref_file is not None, has_picks=bool(picks)
             )
+            if _diag_ctx is not None:
+                _diag_ctx["stages"] = stages
             await _emit({"type": "workflow_stages", "stages": stages})
 
             if wf["autoCheckpoint"]:
@@ -2089,6 +2221,17 @@ class AgentOrchestrator:
             "checkpoint": last_checkpoint,
             "memoryCompacted": bool(mem_res.get("compactedNow")),
         }
+        if _diag_ctx is not None:
+            _diag_ctx.update(
+                {
+                    "lane": active_lane,
+                    "turn_metrics": turn_metrics,
+                    "gate": last_gate,
+                    "critic": last_critic,
+                    "reply_text": reply_text or "",
+                    "message_id": str(assistant_msg.get("id") or ""),
+                }
+            )
         await _emit({"type": "done", "message": assistant_msg, "snapshot": attached_snapshot, "workflow": wf_meta})
         return {
             "userMessage": user_msg,
@@ -2121,7 +2264,7 @@ class AgentOrchestrator:
     ) -> str:
         adapter = GeminiAPIAdapter(api_keys=api_keys, model=model, base_url=base_url)
         contents: list[dict[str, Any]] = []
-        for msg in history[-12:]:
+        for msg in history:
             role = "user" if msg["role"] == "user" else "model"
             contents.append({"role": role, "parts": [{"text": msg["content"]}]})
         contents.append({"role": "user", "parts": build_gemini_user_parts(enriched_prompt, attached_images)})
@@ -2178,7 +2321,10 @@ class AgentOrchestrator:
                     ok = False
                 tdur = round(time.perf_counter() - tc0, 2)
                 summary = json.dumps(result, ensure_ascii=False)[:240]
-                tool_events.append({"tool": tname, "ok": ok, "detail": detail, "duration_sec": tdur, "summary": summary})
+                ev_item: dict[str, Any] = {"tool": tname, "ok": ok, "detail": detail, "duration_sec": tdur, "summary": summary}
+                if not ok:
+                    ev_item["error"] = str(result.get("error") or summary)[:1500]
+                tool_events.append(ev_item)
                 await emit({"type": "tool_end", "id": cid, "tool": tname, "ok": ok, "detail": detail, "duration_sec": tdur, "summary": summary})
                 fn_responses.append({"functionResponse": {"name": tname, "response": {"result": result}}})
             vision_imgs = executor.pop_pending_vision_images()
@@ -2211,7 +2357,7 @@ class AgentOrchestrator:
                 fn_responses.append({"text": self.steer_broker.format_injection(notes)})
             contents.append({"role": "user", "parts": fn_responses})
             if vision_imgs:
-                _prune_tool_vision_images(contents, protocol="gemini", start_idx=tool_vision_start_idx, keep_latest=2)
+                _prune_tool_vision_images(contents, protocol="gemini", start_idx=tool_vision_start_idx, keep_latest=6)
         if not completed_normally:
             executor.loop_exhausted = True
             await emit({"type": "status", "text": f"已达工具步数上限（{max_steps} 步），正在客观汇总已落地改动…"})
@@ -2258,7 +2404,7 @@ class AgentOrchestrator:
     ) -> str:
         adapter = OpenAICompatAdapter(api_key=api_key, base_url=base_url, model=model)
         messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
-        for msg in history[-12:]:
+        for msg in history:
             messages.append({"role": msg["role"], "content": msg["content"]})
         messages.append({"role": "user", "content": build_openai_user_content(enriched_prompt, attached_images)})
         tool_vision_start_idx = len(messages)
@@ -2315,7 +2461,10 @@ class AgentOrchestrator:
                     ok = False
                 tdur = round(time.perf_counter() - tc0, 2)
                 summary = json.dumps(result, ensure_ascii=False)[:240]
-                tool_events.append({"tool": tname, "ok": ok, "detail": detail, "duration_sec": tdur, "summary": summary})
+                ev_item: dict[str, Any] = {"tool": tname, "ok": ok, "detail": detail, "duration_sec": tdur, "summary": summary}
+                if not ok:
+                    ev_item["error"] = str(result.get("error") or summary)[:1500]
+                tool_events.append(ev_item)
                 await emit({"type": "tool_end", "id": cid, "tool": tname, "ok": ok, "detail": detail, "duration_sec": tdur, "summary": summary})
                 messages.append(
                     {
@@ -2336,7 +2485,7 @@ class AgentOrchestrator:
                         ),
                     }
                 )
-                _prune_tool_vision_images(messages, protocol="openai", start_idx=tool_vision_start_idx, keep_latest=2)
+                _prune_tool_vision_images(messages, protocol="openai", start_idx=tool_vision_start_idx, keep_latest=6)
             if executor.studio_disconnected:
                 warn_txt = f"⚠️ 检测到 Roblox Studio 连接已断开或退回主页（{executor.studio_disconnect_error or '连接中断'}），已立即暂停后续工具调用以防空耗额度。"
                 final_text = f"{final_text}\n\n{warn_txt}".strip() if final_text else warn_txt
@@ -2398,7 +2547,7 @@ class AgentOrchestrator:
     ) -> str:
         adapter = OpenAIResponsesAdapter(api_key=api_key, base_url=base_url, model=model)
         input_items: list[dict[str, Any]] = []
-        for msg in history[-12:]:
+        for msg in history:
             role = "user" if msg["role"] == "user" else "assistant"
             ctype = "input_text" if role == "user" else "output_text"
             input_items.append({"role": role, "content": [{"type": ctype, "text": msg["content"]}]})
@@ -2432,6 +2581,7 @@ class AgentOrchestrator:
                     input_items=input_items,
                     tools=active_tools,
                     stream=True,
+                    prompt_cache_key=f"dc_{session_id[:28]}" if session_id else "",
                     on_text_delta=_on_resp_text,
                     on_thinking_delta=_on_resp_think,
                 )
@@ -2519,7 +2669,10 @@ class AgentOrchestrator:
                     ok = False
                 tdur = round(time.perf_counter() - tc0, 2)
                 summary = json.dumps(result, ensure_ascii=False)[:240]
-                tool_events.append({"tool": tname, "ok": ok, "detail": detail, "duration_sec": tdur, "summary": summary})
+                ev_item: dict[str, Any] = {"tool": tname, "ok": ok, "detail": detail, "duration_sec": tdur, "summary": summary}
+                if not ok:
+                    ev_item["error"] = str(result.get("error") or summary)[:1500]
+                tool_events.append(ev_item)
                 await emit({"type": "tool_end", "id": cid, "tool": tname, "ok": ok, "detail": detail, "duration_sec": tdur, "summary": summary})
                 input_items.append(
                     {
@@ -2540,7 +2693,7 @@ class AgentOrchestrator:
                         ),
                     }
                 )
-                _prune_tool_vision_images(input_items, protocol="openai_responses", start_idx=tool_vision_start_idx, keep_latest=2)
+                _prune_tool_vision_images(input_items, protocol="openai_responses", start_idx=tool_vision_start_idx, keep_latest=6)
             if executor.studio_disconnected:
                 warn_txt = f"⚠️ 检测到 Roblox Studio 连接已断开或退回主页（{executor.studio_disconnect_error or '连接中断'}），已立即暂停后续工具调用以防空耗额度。"
                 final_text = f"{final_text}\n\n{warn_txt}".strip() if final_text else warn_txt
@@ -2599,6 +2752,7 @@ class AgentOrchestrator:
                     input_items=input_items,
                     tools=None,
                     stream=True,
+                    prompt_cache_key=f"dc_{session_id[:28]}" if session_id else "",
                     on_text_delta=_on_wrap_resp_text,
                     on_thinking_delta=_on_wrap_resp_think,
                 )
@@ -2649,7 +2803,7 @@ class AgentOrchestrator:
                 return
             messages.append({"role": role_name, "content": content_val})
 
-        for msg in history[-12:]:
+        for msg in history:
             if not (msg.get("content") or "").strip():
                 continue
             _append_anthropic_msg("user" if msg["role"] == "user" else "assistant", msg["content"])
@@ -2742,7 +2896,10 @@ class AgentOrchestrator:
                     ok = False
                 tdur = round(time.perf_counter() - tc0, 2)
                 summary = json.dumps(result, ensure_ascii=False)[:240]
-                tool_events.append({"tool": tname, "ok": ok, "detail": detail, "duration_sec": tdur, "summary": summary})
+                ev_item: dict[str, Any] = {"tool": tname, "ok": ok, "detail": detail, "duration_sec": tdur, "summary": summary}
+                if not ok:
+                    ev_item["error"] = str(result.get("error") or summary)[:1500]
+                tool_events.append(ev_item)
                 await emit({"type": "tool_end", "id": cid, "tool": tname, "ok": ok, "detail": detail, "duration_sec": tdur, "summary": summary})
                 tool_results.append(
                     {
@@ -2781,7 +2938,7 @@ class AgentOrchestrator:
                 tool_results.append({"type": "text", "text": self.steer_broker.format_injection(notes)})
             messages.append({"role": "user", "content": tool_results})
             if vision_imgs:
-                _prune_tool_vision_images(messages, protocol="anthropic", start_idx=tool_vision_start_idx, keep_latest=2)
+                _prune_tool_vision_images(messages, protocol="anthropic", start_idx=tool_vision_start_idx, keep_latest=6)
         if not completed_normally:
             executor.loop_exhausted = True
             await emit({"type": "status", "text": f"已达工具步数上限（{max_steps} 步），正在客观汇总已落地改动…"})

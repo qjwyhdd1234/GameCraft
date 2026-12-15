@@ -1,0 +1,480 @@
+"""Lightweight, zero-overhead per-turn diagnostic logging & automatic anomaly analyzer.
+
+Writes structured turn traces to `%LOCALAPPDATA%/GameAgentStudio/logs/` (or platform equivalent):
+- `turns.jsonl` — rotated NDJSON log of the last 200 turns (full errors, timing breakdown, anomalies)
+- `latest_turn_report.md` — concise human & Antigravity-ready Markdown report of the latest turn
+- `latest_turn.json` — machine-readable latest turn snapshot
+"""
+
+from __future__ import annotations
+
+from collections import Counter, defaultdict
+from datetime import datetime
+import json
+from pathlib import Path
+import threading
+from typing import Any
+import uuid
+
+from .. import __version__
+from ..config import LOGS_DIR
+
+_WRITE_LOCK = threading.Lock()
+_MAX_JSONL_TURNS = 200
+_TRIM_TRIGGER_LINES = 240
+
+
+def _now_iso() -> str:
+    return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def _fmt_sec(val: Any) -> str:
+    try:
+        v = float(val or 0.0)
+    except (TypeError, ValueError):
+        return "0s"
+    if v < 60:
+        return f"{v:.1f}s" if v < 10 else f"{int(round(v))}s"
+    m = int(v // 60)
+    s = int(round(v % 60))
+    return f"{m}m {s}s"
+
+
+def analyze_turn_diagnostics(record: dict[str, Any]) -> list[dict[str, str]]:
+    """Run fast local rule-based diagnostics (0 LLM calls, <0.2ms) to flag bugs & speed bottlenecks."""
+    findings: list[dict[str, str]] = []
+    status = str(record.get("status") or "ok")
+    err_msg = str(record.get("error") or "").strip()
+    metrics = record.get("metrics") if isinstance(record.get("metrics"), dict) else {}
+    tool_events = record.get("toolEvents") if isinstance(record.get("toolEvents"), list) else []
+    gate = record.get("gate") if isinstance(record.get("gate"), dict) else {}
+    critic = record.get("critic") if isinstance(record.get("critic"), dict) else {}
+    speed = str(record.get("speed") or "fast")
+
+    if status == "error" or err_msg:
+        findings.append(
+            {
+                "severity": "P0",
+                "code": "turn_exception",
+                "title": "本轮执行抛出异常",
+                "detail": err_msg[:360] or "未知运行异常",
+            }
+        )
+
+    if record.get("studioDisconnected") or gate.get("fatalDisconnect"):
+        findings.append(
+            {
+                "severity": "P0",
+                "code": "studio_disconnect",
+                "title": "Roblox Studio 连接中断或退回主页",
+                "detail": str(record.get("studioDisconnectError") or "Target is not reachable")[:260],
+            }
+        )
+
+    failed_tools = [t for t in tool_events if isinstance(t, dict) and t.get("ok") is False]
+    if failed_tools:
+        sample = "; ".join(
+            f"{t.get('tool', '?')}: {str(t.get('error') or t.get('summary') or '')[:120]}"
+            for t in failed_tools[:4]
+        )
+        findings.append(
+            {
+                "severity": "P1",
+                "code": "tool_failures",
+                "title": f"共 {len(failed_tools)} 次工具调用失败",
+                "detail": sample,
+            }
+        )
+
+    if gate and gate.get("passed") is False and not gate.get("fatalDisconnect"):
+        defects = gate.get("defects") if isinstance(gate.get("defects"), list) else []
+        findings.append(
+            {
+                "severity": "P1",
+                "code": "gate_failed",
+                "title": f"硬验收门禁未通过（{gate.get('required') or 'gate'}）",
+                "detail": "；".join(str(d)[:140] for d in defects[:3]) or str(gate.get("detail") or ""),
+            }
+        )
+
+    if critic and not critic.get("skipped", True):
+        if critic.get("hasReference") is False:
+            findings.append(
+                {
+                    "severity": "P1",
+                    "code": "critic_no_ref",
+                    "title": "冷眼视觉评审缺少参考效果图",
+                    "detail": "本轮评审未能获取到目标效果图路径，仅按通用观感打分。",
+                }
+            )
+        score = critic.get("score")
+        if isinstance(score, (int, float)) and score < 7.5:
+            findings.append(
+                {
+                    "severity": "P2",
+                    "code": "critic_low_score",
+                    "title": f"冷眼视觉评审偏低（{score}/10）",
+                    "detail": str(critic.get("summary") or "")[:180],
+                }
+            )
+
+    if record.get("loopExhausted"):
+        findings.append(
+            {
+                "severity": "P1",
+                "code": "loop_exhausted",
+                "title": "达到工具调用步数上限",
+                "detail": "模型在单阶段/单轮内用完了最大步数，建议合并探测与批量写入减少碎片调用。",
+            }
+        )
+
+    dur = float(metrics.get("durationSec") or 0.0)
+    slow_threshold = 600.0 if speed == "continuous" else 120.0
+    if dur > slow_threshold:
+        findings.append(
+            {
+                "severity": "P1",
+                "code": "slow_turn",
+                "title": f"本轮总耗时偏慢（{_fmt_sec(dur)}）",
+                "detail": f"模式={speed}，工具调用 {len(tool_events)} 次，LLM 请求 {metrics.get('llmCalls', 0)} 次。",
+            }
+        )
+
+    slow_tools = sorted(
+        [t for t in tool_events if isinstance(t, dict) and float(t.get("duration_sec") or 0.0) >= 15.0],
+        key=lambda x: float(x.get("duration_sec") or 0.0),
+        reverse=True,
+    )
+    if slow_tools:
+        top = "、".join(f"{t.get('tool')}({_fmt_sec(t.get('duration_sec'))})" for t in slow_tools[:4])
+        findings.append(
+            {
+                "severity": "P2",
+                "code": "slow_tools",
+                "title": f"存在 {len(slow_tools)} 次慢工具调用（≥15s）",
+                "detail": top,
+            }
+        )
+
+    luau_cnt = sum(1 for t in tool_events if isinstance(t, dict) and t.get("tool") == "studio_execute_luau")
+    if luau_cnt >= 10:
+        findings.append(
+            {
+                "severity": "P2",
+                "code": "excessive_luau_calls",
+                "title": f"Luau 碎片调用较多（{luau_cnt} 次）",
+                "detail": "可将多个只读查询或搭建动作合并为 1-2 个批量事务以显著提速省额度。",
+            }
+        )
+
+    total_tok = int(metrics.get("totalTokens") or 0)
+    cache_pct = float(metrics.get("cacheHitPct") or 0.0)
+    if total_tok >= 25_000 and cache_pct < 30.0:
+        findings.append(
+            {
+                "severity": "P2",
+                "code": "low_cache_hit",
+                "title": f"提示词缓存命中率偏低（{cache_pct:.1f}%）",
+                "detail": f"总计 {total_tok:,} tokens，若中转站/上游不支持前缀缓存或频繁变动系统提示，可重点排查。",
+            }
+        )
+
+    cost_usd = metrics.get("costUsd")
+    if isinstance(cost_usd, (int, float)) and cost_usd >= 1.5:
+        findings.append(
+            {
+                "severity": "P2",
+                "code": "high_cost",
+                "title": f"本轮估算消耗偏高（${cost_usd:.2f}）",
+                "detail": f"模型 {metrics.get('model') or record.get('model') or '?'}，LLM 调用 {metrics.get('llmCalls', 0)} 次。",
+            }
+        )
+
+    if status == "ok" and not str(record.get("replyPreview") or "").strip():
+        findings.append(
+            {
+                "severity": "P1",
+                "code": "empty_reply",
+                "title": "本轮未生成有效回复正文",
+                "detail": "模型或 CLI 通道返回了空正文，建议检查上游流式解析或权限拦截。",
+            }
+        )
+
+    return findings
+
+
+def render_turn_report_md(record: dict[str, Any]) -> str:
+    """Render a compact, high-signal Markdown diagnostic report for Antigravity review."""
+    metrics = record.get("metrics") if isinstance(record.get("metrics"), dict) else {}
+    tool_events = record.get("toolEvents") if isinstance(record.get("toolEvents"), list) else []
+    findings = record.get("findings") if isinstance(record.get("findings"), list) else []
+    stages = record.get("stages") if isinstance(record.get("stages"), list) else []
+    gate = record.get("gate") if isinstance(record.get("gate"), dict) else {}
+    critic = record.get("critic") if isinstance(record.get("critic"), dict) else {}
+
+    cost_val = metrics.get("costUsd")
+    cost_str = f"${cost_val:.4f}" if isinstance(cost_val, (int, float)) else "-"
+    lines: list[str] = [
+        f"# 造梦工坊 · 单轮运行诊断报告 (`{record.get('turnId', '')}`)",
+        "",
+        "| 字段 | 值 |",
+        "| --- | --- |",
+        f"| 时间 / 版本 | `{record.get('timestamp', '')}` · `v{record.get('appVersion', __version__)}` |",
+        f"| 结果状态 | `{record.get('status', 'ok')}` |",
+        f"| 项目 / 会话 | `{record.get('projectId', '')}` / `{record.get('sessionId', '')}` |",
+        f"| 通道 / 模型 | `{record.get('provider', '')}` / `{metrics.get('model') or record.get('model') or ''}` |",
+        f"| 模式 / 通道 | `{record.get('mode', '')}` · `{record.get('speed', '')}` · `{record.get('lane', '')}` |",
+        f"| 耗时 / 首字 | `{_fmt_sec(metrics.get('durationSec'))}` / `{_fmt_sec(metrics.get('ttftSec')) if metrics.get('ttftSec') is not None else '-'}` |",
+        f"| Token / 缓存 / 费用 | 总 `{int(metrics.get('totalTokens') or 0):,}`（↑`{int(metrics.get('inputTokens') or 0):,}` ↓`{int(metrics.get('outputTokens') or 0):,}`）· 缓存 `{metrics.get('cacheHitPct', 0)}%` · 估算 `{cost_str}` |",
+        f"| LLM / 工具次数 | LLM `{metrics.get('llmCalls', 0)}` 次 · 工具 `{len(tool_events)}` 次（失败 `{sum(1 for t in tool_events if not t.get('ok', True))}` 次） |",
+        "",
+        "## 用户指令",
+        f"> {str(record.get('userText') or '').strip()[:360]}",
+        "",
+        "## 自动发现的问题与优化点",
+    ]
+    if not findings:
+        lines.append("- 未检测到显式报错或明显性能异常。")
+    else:
+        for f in findings:
+            lines.append(f"- **[{f.get('severity', 'P2')} · {f.get('code', '')}] {f.get('title', '')}**：{f.get('detail', '')}")
+
+    if record.get("error"):
+        lines.extend(["", "## 未捕获异常 / 堆栈", "```text", str(record.get("error"))[:1800]])
+        if record.get("traceback"):
+            lines.append(str(record.get("traceback"))[:2400])
+        lines.append("```")
+
+    if stages:
+        lines.extend(["", "## 阶段执行状态"])
+        for st in stages:
+            lines.append(f"- 阶段 {st.get('index', '?')} `{st.get('id', '')}` · {st.get('title', '')} → **{st.get('status', '')}**")
+
+    if gate and gate.get("required") not in (None, "", "none"):
+        lines.extend(
+            [
+                "",
+                "## 验收门禁与冷眼评审",
+                f"- 硬门禁 (`{gate.get('required')}`): `passed={gate.get('passed')}` · {gate.get('detail', '')}",
+            ]
+        )
+        if critic and not critic.get("skipped", True):
+            lines.append(
+                f"- 冷眼评审 (`{critic.get('reviewer', '')}`): `{critic.get('score', '-')}/10` · `pass={critic.get('pass')}` · `hasReference={critic.get('hasReference')}` · {critic.get('summary', '')}"
+            )
+
+    if tool_events:
+        counts = Counter(str(t.get("tool") or "?") for t in tool_events)
+        dur_by_tool: dict[str, float] = defaultdict(float)
+        fail_by_tool: Counter[str] = Counter()
+        for t in tool_events:
+            name = str(t.get("tool") or "?")
+            dur_by_tool[name] += float(t.get("duration_sec") or 0.0)
+            if t.get("ok") is False:
+                fail_by_tool[name] += 1
+        lines.extend(["", "## 工具耗时分布", "| 工具 | 次数 | 失败 | 累计耗时 |", "| --- | ---: | ---: | ---: |"])
+        for name, cnt in counts.most_common(12):
+            lines.append(f"| `{name}` | {cnt} | {fail_by_tool[name]} | {_fmt_sec(dur_by_tool[name])} |")
+
+        failed = [t for t in tool_events if t.get("ok") is False]
+        if failed:
+            lines.extend(["", "## 失败工具明细（完整报错）"])
+            for idx, ft in enumerate(failed[:12], start=1):
+                err_body = str(ft.get("error") or ft.get("summary") or "").strip()[:1200]
+                lines.append(f"{idx}. **`{ft.get('tool', '?')}`** ({_fmt_sec(ft.get('duration_sec'))}) · `{ft.get('detail', '')}`")
+                if err_body:
+                    lines.append(f"   - 报错：`{err_body}`")
+
+    if record.get("archivedScripts"):
+        lines.extend(["", "## 自动热备的 Luau 脚本"])
+        for sp in list(record.get("archivedScripts") or [])[-5:]:
+            lines.append(f"- `{sp}`")
+
+    return "\n".join(lines).strip() + "\n"
+
+
+def record_turn_diagnostic(
+    *,
+    session_id: str,
+    project_id: str,
+    message_id: str = "",
+    user_text: str = "",
+    provider: str = "",
+    model: str = "",
+    mode: str = "agent",
+    speed: str = "fast",
+    lane: str = "fast",
+    status: str = "ok",
+    metrics: dict[str, Any] | None = None,
+    tool_events: list[dict[str, Any]] | None = None,
+    stages: list[dict[str, Any]] | None = None,
+    gate: dict[str, Any] | None = None,
+    critic: dict[str, Any] | None = None,
+    reply_text: str = "",
+    error: str = "",
+    traceback_text: str = "",
+    studio_disconnected: bool = False,
+    studio_disconnect_error: str = "",
+    loop_exhausted: bool = False,
+    archived_scripts: list[str] | None = None,
+    has_reference: bool = False,
+) -> dict[str, Any]:
+    """Persist a single turn's structured diagnostics atomically (<2ms) with automatic log rotation."""
+    clean_tools: list[dict[str, Any]] = []
+    for te in (tool_events or [])[:250]:
+        if not isinstance(te, dict):
+            continue
+        item: dict[str, Any] = {
+            "tool": str(te.get("tool") or ""),
+            "ok": bool(te.get("ok", True)),
+            "detail": str(te.get("detail") or "")[:180],
+            "duration_sec": te.get("duration_sec"),
+            "summary": str(te.get("summary") or "")[:360],
+        }
+        if te.get("error"):
+            item["error"] = str(te.get("error"))[:1500]
+        clean_tools.append(item)
+
+    clean_stages = [
+        {"index": s.get("index"), "id": s.get("id"), "title": s.get("title"), "status": s.get("status")}
+        for s in (stages or [])
+        if isinstance(s, dict)
+    ]
+
+    record: dict[str, Any] = {
+        "turnId": f"turn_{uuid.uuid4().hex[:10]}",
+        "timestamp": _now_iso(),
+        "appVersion": __version__,
+        "status": status,
+        "sessionId": session_id,
+        "projectId": project_id,
+        "messageId": message_id,
+        "userText": (user_text or "").strip()[:500],
+        "provider": provider,
+        "model": model,
+        "mode": mode,
+        "speed": speed,
+        "lane": lane,
+        "hasReference": bool(has_reference),
+        "studioDisconnected": bool(studio_disconnected),
+        "studioDisconnectError": (studio_disconnect_error or "")[:260],
+        "loopExhausted": bool(loop_exhausted),
+        "metrics": dict(metrics or {}),
+        "toolEvents": clean_tools,
+        "stages": clean_stages,
+        "gate": dict(gate or {}) if isinstance(gate, dict) else {},
+        "critic": dict(critic or {}) if isinstance(critic, dict) else {},
+        "replyPreview": (reply_text or "").strip()[:400],
+        "error": (error or "")[:1800],
+        "traceback": (traceback_text or "")[:2800],
+        "archivedScripts": list(archived_scripts or [])[-10:],
+    }
+    record["findings"] = analyze_turn_diagnostics(record)
+    report_md = render_turn_report_md(record)
+
+    try:
+        with _WRITE_LOCK:
+            LOGS_DIR.mkdir(parents=True, exist_ok=True)
+            jsonl_path = LOGS_DIR / "turns.jsonl"
+            latest_json = LOGS_DIR / "latest_turn.json"
+            latest_md = LOGS_DIR / "latest_turn_report.md"
+
+            line = json.dumps(record, ensure_ascii=False)
+            with open(jsonl_path, "a", encoding="utf-8") as fh:
+                fh.write(line + "\n")
+
+            # Keep turns.jsonl bounded without scanning every single turn
+            try:
+                if jsonl_path.stat().st_size > 400_000:
+                    raw_lines = jsonl_path.read_text(encoding="utf-8", errors="replace").splitlines()
+                    if len(raw_lines) > _TRIM_TRIGGER_LINES:
+                        tmp_j = jsonl_path.with_suffix(".jsonl.tmp")
+                        tmp_j.write_text("\n".join(raw_lines[-_MAX_JSONL_TURNS:]) + "\n", encoding="utf-8")
+                        tmp_j.replace(jsonl_path)
+            except OSError:
+                pass
+
+            tmp_latest = latest_json.with_suffix(".json.tmp")
+            tmp_latest.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
+            tmp_latest.replace(latest_json)
+
+            tmp_md = latest_md.with_suffix(".md.tmp")
+            tmp_md.write_text(report_md, encoding="utf-8")
+            tmp_md.replace(latest_md)
+    except OSError:
+        pass
+
+    return record
+
+
+def list_recent_diagnostics(limit: int = 20) -> list[dict[str, Any]]:
+    """Read newest N diagnostic turn records from turns.jsonl."""
+    jsonl_path = LOGS_DIR / "turns.jsonl"
+    if not jsonl_path.is_file():
+        return []
+    try:
+        lines = jsonl_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return []
+    out: list[dict[str, Any]] = []
+    for ln in reversed(lines):
+        if not ln.strip():
+            continue
+        try:
+            obj = json.loads(ln)
+            if isinstance(obj, dict):
+                out.append(obj)
+                if len(out) >= max(1, min(100, int(limit))):
+                    break
+        except ValueError:
+            continue
+    return out
+
+
+def load_latest_diagnostic() -> dict[str, Any]:
+    """Return latest turn diagnostic JSON + Markdown report + exact disk file paths."""
+    jsonl_path = LOGS_DIR / "turns.jsonl"
+    latest_json = LOGS_DIR / "latest_turn.json"
+    latest_md = LOGS_DIR / "latest_turn_report.md"
+
+    latest: dict[str, Any] | None = None
+    if latest_json.is_file():
+        try:
+            latest = json.loads(latest_json.read_text(encoding="utf-8", errors="replace"))
+        except (OSError, ValueError):
+            latest = None
+    if latest is None:
+        rec = list_recent_diagnostics(limit=1)
+        latest = rec[0] if rec else None
+
+    md_text = ""
+    if latest_md.is_file():
+        try:
+            md_text = latest_md.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            md_text = ""
+    elif latest is not None:
+        md_text = render_turn_report_md(latest)
+
+    return {
+        "ok": True,
+        "hasLog": latest is not None,
+        "reportPath": str(latest_md),
+        "jsonlPath": str(jsonl_path),
+        "latest": latest,
+        "reportMarkdown": md_text,
+    }
+
+
+def get_diagnostic_for_message(message_id: str) -> dict[str, Any] | None:
+    """Find a recorded turn diagnostic by its assistant message ID."""
+    mid = (message_id or "").strip()
+    if not mid:
+        return None
+    for rec in list_recent_diagnostics(limit=100):
+        if rec.get("messageId") == mid:
+            return {
+                "record": rec,
+                "reportMarkdown": render_turn_report_md(rec),
+            }
+    return None

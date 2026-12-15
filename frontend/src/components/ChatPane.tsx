@@ -1,5 +1,6 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
+  Activity,
   Archive,
   ArrowUp,
   AtSign,
@@ -567,6 +568,7 @@ export const ChatPane: React.FC<Props> = ({
 }) => {
   const [input, setInput] = useState("");
   const [copiedMsgId, setCopiedMsgId] = useState("");
+  const [copiedDiagId, setCopiedDiagId] = useState("");
   const [showAdvancedBar, setShowAdvancedBar] = useState(false);
   const [dismissedDecisionIds, setDismissedDecisionIds] = useState<Record<string, boolean>>({});
   const [undoingCpId, setUndoingCpId] = useState("");
@@ -613,12 +615,22 @@ export const ChatPane: React.FC<Props> = ({
   const endRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const stickToBottomRef = useRef<boolean>(true);
+  const lastSnappedSessionRef = useRef<string>("");
+
+  const scrollFeedToBottom = () => {
+    const el = feedRef.current;
+    if (!el) return;
+    el.scrollTop = el.scrollHeight;
+    setShowScrollBottom(false);
+  };
 
   const handleFeedScroll = () => {
     const el = feedRef.current;
     if (!el) return;
     const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
-    setShowScrollBottom(dist > 180);
+    stickToBottomRef.current = dist < 110;
+    setShowScrollBottom(dist > 160);
   };
 
   // Auto-grow composer textarea smoothly up to 168px (like Cursor / Claude Code)
@@ -669,22 +681,44 @@ export const ChatPane: React.FC<Props> = ({
   const isMacPlatform = useMemo(() => /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent), []);
   const modKeyLabel = isMacPlatform ? "⌘" : "Ctrl+";
 
+  // Reset bottom-lock whenever switching sessions
   useEffect(() => {
+    stickToBottomRef.current = true;
+    lastSnappedSessionRef.current = "";
+  }, [activeSession?.id]);
+
+  // Snap to latest message immediately when a session finishes loading or when sending starts
+  useLayoutEffect(() => {
     const el = feedRef.current;
     if (!el) return;
-    const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 160;
-    if (nearBottom) {
-      el.scrollTop = el.scrollHeight;
-      setShowScrollBottom(false);
+    const sid = activeSession?.id || "__default__";
+    const isInitialLoadForSession = messages.length > 0 && lastSnappedSessionRef.current !== sid;
+    if (isInitialLoadForSession) {
+      lastSnappedSessionRef.current = sid;
+      stickToBottomRef.current = true;
+      scrollFeedToBottom();
+      const raf = window.requestAnimationFrame(() => {
+        if (stickToBottomRef.current) scrollFeedToBottom();
+      });
+      const t = window.setTimeout(() => {
+        if (stickToBottomRef.current) scrollFeedToBottom();
+      }, 90);
+      return () => {
+        window.cancelAnimationFrame(raf);
+        window.clearTimeout(t);
+      };
     }
-  }, [messages.length, liveStatus, liveTools.length, liveText.length]);
+    if (stickToBottomRef.current) {
+      scrollFeedToBottom();
+    }
+  }, [activeSession?.id, messages, liveStatus, liveTools.length, liveStages.length, liveThinking.length, liveText.length]);
 
   useEffect(() => {
-    const el = textareaRef.current;
-    if (!el) return;
-    el.style.height = "auto";
-    el.style.height = `${Math.min(150, Math.max(44, el.scrollHeight))}px`;
-  }, [input]);
+    if (sending) {
+      stickToBottomRef.current = true;
+      scrollFeedToBottom();
+    }
+  }, [sending]);
 
   useEffect(() => {
     if (input.startsWith("/") && !input.includes(" ")) {
@@ -909,6 +943,39 @@ export const ChatPane: React.FC<Props> = ({
     }
   };
 
+  const handleCopyDiagnostic = async (m: ChatMessage) => {
+    try {
+      const res = await api.getMessageDiagnostic(m.id);
+      let md = res?.found && res.reportMarkdown ? res.reportMarkdown : "";
+      if (!md) {
+        const latest = await api.getLatestDiagnostics().catch(() => null);
+        if (latest?.latest?.messageId === m.id && latest.reportMarkdown) {
+          md = latest.reportMarkdown;
+        }
+      }
+      if (!md) {
+        const met = m.meta?.metrics;
+        const tools = m.tool_events || [];
+        const failed = tools.filter((t) => !t.ok);
+        md = [
+          `# 造梦工坊 · 历史轮次摘要 (${m.id})`,
+          `- 模型：${met ? `${met.provider} / ${met.model}` : "未知"}`,
+          met ? `- 耗时：${fmtDuration(met.durationSec)} · Token：${met.totalTokens} · 缓存：${met.cacheHitPct}% · 估算：${fmtUsd(met.costUsd) || "-"}` : "",
+          `- 工具调用：${tools.length} 次（失败 ${failed.length} 次）`,
+          ...failed.slice(0, 6).map((f) => `  - 失败 \`${f.tool}\`：${f.summary || f.detail || ""}`),
+        ]
+          .filter(Boolean)
+          .join("\n");
+      }
+      await navigator.clipboard?.writeText(md);
+      setCopiedDiagId(m.id);
+      setTimeout(() => setCopiedDiagId(""), 1500);
+      onToast("已复制本轮诊断报告，发给 Antigravity 即可直接复盘");
+    } catch {
+      onToast("复制诊断报告失败");
+    }
+  };
+
   const handleFileLinkClick = (filePath: string) => {
     navigator.clipboard?.writeText(filePath).catch(() => {});
     const base = filePath.split(/[\\/]/).pop() || filePath;
@@ -1092,7 +1159,13 @@ export const ChatPane: React.FC<Props> = ({
 
               {m.snapshot && (
                 <div className="msg-snap-card" onClick={() => onOpenSnapshot(m.snapshot!)}>
-                  <img src={m.snapshot.imageUrl} alt={m.snapshot.title} />
+                  <img
+                    src={m.snapshot.imageUrl}
+                    alt={m.snapshot.title}
+                    onLoad={() => {
+                      if (stickToBottomRef.current) scrollFeedToBottom();
+                    }}
+                  />
                   <div className="msg-snap-foot">
                     <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
                       <Camera size={12} /> {m.snapshot.title}
@@ -1111,6 +1184,13 @@ export const ChatPane: React.FC<Props> = ({
                   )}
                 </div>
                 <div className="ag-msg-footer-actions">
+                  <button
+                    className="btn btn-ghost btn-icon sm"
+                    title="复制本轮诊断报告（发给 Antigravity 查错优化）"
+                    onClick={() => handleCopyDiagnostic(m)}
+                  >
+                    {copiedDiagId === m.id ? <Check size={12} color="var(--green)" /> : <Activity size={12} />}
+                  </button>
                   <button
                     className="btn btn-ghost btn-icon sm"
                     title="复制回复"
@@ -1344,7 +1424,11 @@ export const ChatPane: React.FC<Props> = ({
       <button
         type="button"
         className={`scroll-bottom-pill ${showScrollBottom ? "visible" : ""}`}
-        onClick={() => endRef.current?.scrollIntoView({ behavior: "smooth" })}
+        onClick={() => {
+          stickToBottomRef.current = true;
+          setShowScrollBottom(false);
+          endRef.current?.scrollIntoView({ behavior: "smooth" });
+        }}
         title="平滑回到底部"
       >
         <ChevronDown size={13} />

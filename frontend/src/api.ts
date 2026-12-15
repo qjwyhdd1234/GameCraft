@@ -570,4 +570,14 @@ export const api = {
       `/api/ops/cancel-all?stop_workers=${opts?.stop_workers ? "true" : "false"}&stop_playtest=${opts?.stop_playtest ? "true" : "false"}`,
       { method: "POST" }
     ),
+
+  // Per-Turn Diagnostic Logs (Zero-Overhead Local Audit Trail)
+  getLatestDiagnostics: () =>
+    req<{ ok: boolean; hasLog: boolean; reportPath: string; jsonlPath: string; latest: any; reportMarkdown: string }>(
+      "/api/diagnostics/latest"
+    ),
+  getMessageDiagnostic: (messageId: string) =>
+    req<{ ok: boolean; found: boolean; record: any; reportMarkdown: string }>(
+      `/api/diagnostics/message/${encodeURIComponent(messageId)}`
+    ),
 };

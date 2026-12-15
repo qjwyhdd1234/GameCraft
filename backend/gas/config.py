@@ -27,6 +27,7 @@ CONFIG_PATH = APP_DATA_DIR / "config.json"
 MAP_DIRECTOR_PATH = APP_DATA_DIR / "map_director.json"
 DB_PATH = APP_DATA_DIR / "studio.sqlite3"
 SNAPSHOTS_DIR = APP_DATA_DIR / "snapshots"
+LOGS_DIR = APP_DATA_DIR / "logs"
 SERVER_INFO_PATH = APP_DATA_DIR / "server.json"
 
 
