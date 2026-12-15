@@ -95,10 +95,10 @@ export function useDraggablePanel({ storageKey, containerRef, scale = 1 }: UseDr
     let minDy = -9999;
     let maxDy = 9999;
     if (panelRect && boxRect) {
-      minDx = boxRect.left + 6 - panelRect.left;
-      maxDx = boxRect.right - 6 - panelRect.right;
-      minDy = boxRect.top + 6 - panelRect.top;
-      maxDy = boxRect.bottom - 6 - panelRect.bottom;
+      minDx = Math.min(0, boxRect.left + 6 - panelRect.left);
+      maxDx = Math.max(0, boxRect.right - 6 - panelRect.right);
+      minDy = Math.min(0, boxRect.top + 6 - panelRect.top);
+      maxDy = Math.max(0, boxRect.bottom - 6 - panelRect.bottom);
     }
 
     setDragging(true);

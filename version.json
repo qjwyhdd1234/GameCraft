@@ -1,7 +1,7 @@
 {
-  "version": "1.0.3",
+  "version": "1.0.4",
   "repo": "https://gitcode.com/qjwyhdd/dreamcraft-studio",
   "branch": "main",
   "publishedAt": "2026-12-15",
-  "notes": "造梦工坊 v1.0.3：轮廓标签与浮卡全面升级为通透玻璃透明背景，支持任意缩放比例下 1:1 自由拖动及收起为透明可拖动迷你标签。"
+  "notes": "造梦工坊 v1.0.4：修复轮廓浮卡/标签因 CSS animation-fill-mode: both 锁定 transform 导致无法拖动的问题，并彻底防止按钮/输入框点击穿透到底层画布。"
 }

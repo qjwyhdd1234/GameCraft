@@ -1217,9 +1217,13 @@ export const SpatialViewport: React.FC<Props> = ({
                     top: `${Math.max(0.06, c[1]) * 100}%`,
                     transform: `translate3d(${contourTagDrag.offset.x}px, ${contourTagDrag.offset.y}px, 0) translate(-50%, -125%) scale(${1 / zoom})`,
                   }}
+                  onMouseDown={(e) => {
+                    e.stopPropagation();
+                    contourTagDrag.gripProps.onMouseDown(e);
+                  }}
+                  onDoubleClick={contourTagDrag.gripProps.onDoubleClick}
                   onMouseUp={(e) => e.stopPropagation()}
                   onClick={(e) => e.stopPropagation()}
-                  {...contourTagDrag.gripProps}
                   title="按住任意拖动轮廓标签 · 双击复位"
                 >
                   <GripVertical size={11} style={{ opacity: 0.72, flexShrink: 0 }} />
@@ -1253,9 +1257,13 @@ export const SpatialViewport: React.FC<Props> = ({
                   transform: `translate3d(${pinCardDrag.offset.x}px, ${pinCardDrag.offset.y}px, 0) translate(${activePick.u > 0.56 ? "-100%" : "0"}, ${activePick.v > 0.62 ? "-88%" : "-12%"}) scale(${1 / zoom})`,
                   transformOrigin: `${activePick.u > 0.56 ? "right" : "left"} ${activePick.v > 0.62 ? "bottom" : "top"}`,
                 }}
+                onMouseDown={(e) => {
+                  e.stopPropagation();
+                  pinCardDrag.gripProps.onMouseDown(e);
+                }}
+                onDoubleClick={pinCardDrag.gripProps.onDoubleClick}
                 onMouseUp={(e) => e.stopPropagation()}
                 onClick={(e) => e.stopPropagation()}
-                {...pinCardDrag.gripProps}
                 title="按住标题或空白处即可任意拖动 · 双击复位"
               >
                 <div className="pin-inline-head">
