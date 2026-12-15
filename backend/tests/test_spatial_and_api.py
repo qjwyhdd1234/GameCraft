@@ -1066,6 +1066,75 @@ class SpatialAndApiTests(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_agy_cli_add_dir_and_denied_action_never_leaks_raw_ndjson(self):
+        import os
+        import sys
+        from gas.agent.models import _collect_extra_cli_dirs, run_local_cli_turn
+        from gas.config import SNAPSHOTS_DIR
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            proj = root / "game_proj"
+            proj.mkdir()
+            ext_dir = root / "external_refs"
+            ext_dir.mkdir()
+            ext_img = ext_dir / "ref.png"
+            ext_img.write_bytes(b"png")
+            in_proj_img = proj / "local.png"
+            in_proj_img.write_bytes(b"png")
+
+            extra = _collect_extra_cli_dirs(proj, [in_proj_img, ext_img])
+            self.assertIn(str(SNAPSHOTS_DIR.resolve()), extra)
+            self.assertIn(str(ext_dir.resolve()), extra)
+            self.assertNotIn(str(proj.resolve()), extra)
+
+            # Fake agy CLI wrapper that echoes the exact denied_actions stream-json payload
+            fake_py = root / "fake_agy.py"
+            fake_py.write_text(
+                "import json, sys\n"
+                "assert '--add-dir' in sys.argv, f'missing --add-dir in {sys.argv}'\n"
+                "events = [\n"
+                "  {'event':'step_update','step_update':{'conversation_id':'c-test','step_index':2,'state':'ERROR','step_type':'tool','tool_name':'read_file','tool_info':{'name':'read_file','error':{'type':'TOOL_ERROR','message':'permission check failed for read_file'}}}},\n"
+                "  {'event':'step_update','step_update':{'conversation_id':'c-test','step_index':3,'state':'DONE','step_type':'tool','tool_name':'read_file'}},\n"
+                "  {'event':'result','result':{'conversation_id':'c-test','status':'SUCCESS','response':'','denied_actions':[{'action':'read_file','display_name':'ReadFile'}]}},\n"
+                "]\n"
+                "for e in events:\n"
+                "    print(json.dumps(e), flush=True)\n",
+                encoding="utf-8",
+            )
+            if os.name == "nt":
+                fake_bin = root / "fake_agy.cmd"
+                fake_bin.write_text(f'@echo off\r\n"{sys.executable}" "{fake_py}" %*\r\n', encoding="utf-8")
+            else:
+                fake_bin = root / "fake_agy.sh"
+                fake_bin.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{fake_py}" "$@"\n', encoding="utf-8")
+                fake_bin.chmod(0o755)
+
+            emitted: list[dict] = []
+
+            async def _emit(ev: dict):
+                emitted.append(ev)
+
+            res = asyncio.run(
+                run_local_cli_turn(
+                    "cli_agy",
+                    "test prompt",
+                    proj,
+                    engine_cfg={"agyBin": str(fake_bin)},
+                    attached_images=[ext_img],
+                    emit=_emit,
+                    timeout=15,
+                )
+            )
+            self.assertFalse(res["ok"])
+            self.assertNotIn('{"event":', res["text"])
+            self.assertIn("ReadFile", res["text"])
+            self.assertEqual(len(res["tool_events"]), 2)
+            self.assertEqual(res["tool_events"][0]["tool"], "read_file")
+            self.assertFalse(res["tool_events"][0]["ok"])
+            self.assertTrue(res["tool_events"][1]["ok"])
+            self.assertTrue(any(e.get("type") == "tool_end" and e.get("tool") == "read_file" and e.get("ok") is False for e in emitted))
+
 
 if __name__ == "__main__":
     unittest.main()

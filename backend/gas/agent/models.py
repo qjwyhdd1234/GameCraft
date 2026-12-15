@@ -15,6 +15,7 @@ from typing import Any, Awaitable, Callable
 
 import httpx
 
+from ..config import SNAPSHOTS_DIR
 from ..engines.proxy import build_subprocess_env, create_async_http_client, format_network_error
 
 ProgressCallback = Callable[[dict[str, Any]], Awaitable[None]]
@@ -627,6 +628,35 @@ def build_anthropic_user_content(text: str, image_paths: list[Path] | None = Non
 # Streaming Local CLI Adapters (Antigravity agy.EXE & Codex CLI)
 # ---------------------------------------------------------------------------
 
+def _collect_extra_cli_dirs(project_root: Path, attached_images: list[Path] | None = None) -> list[str]:
+    """Return unique external directories (snapshots + attached image parents) for CLI --add-dir."""
+    root_res = project_root.resolve()
+    candidates: list[Path] = []
+    try:
+        SNAPSHOTS_DIR.mkdir(parents=True, exist_ok=True)
+        candidates.append(SNAPSHOTS_DIR.resolve())
+    except OSError:
+        pass
+    for img in (attached_images or [])[:8]:
+        try:
+            p = img.resolve()
+            parent = p if p.is_dir() else p.parent
+            if parent.exists():
+                candidates.append(parent)
+        except OSError:
+            continue
+    extra: list[Path] = []
+    for cand in candidates:
+        if cand == root_res or root_res in cand.parents:
+            continue
+        if any(cand == existing or existing in cand.parents for existing in extra):
+            continue
+        extra.append(cand)
+        if len(extra) >= 6:
+            break
+    return [str(d) for d in extra]
+
+
 async def run_local_cli_turn(
     provider: str,
     prompt: str,
@@ -646,11 +676,15 @@ async def run_local_cli_turn(
         if emit:
             await emit(ev)
 
+    extra_dirs = _collect_extra_cli_dirs(project_root, attached_images)
+
     def _build_cli_cmd(use_resume_id: str) -> list[str]:
         if provider == "cli_agy":
             exe = find_agy_bin(engine_cfg.get("agyBin") or "")
             agy_mode = "plan" if mode in ("plan", "ask") else "accept-edits"
             c = [exe, "-p", prompt, "--mode", agy_mode, "--output-format", "stream-json"]
+            for d in extra_dirs:
+                c.extend(["--add-dir", d])
             if model:
                 c.extend(["--model", model])
             if effort in ("none", "low", "medium", "high", "xhigh", "max"):
@@ -678,6 +712,8 @@ async def run_local_cli_turn(
                 c.extend(["--sandbox", "read-only"])
             else:
                 c.append("--full-auto")
+            for d in extra_dirs:
+                c.extend(["--add-dir", d])
             if model:
                 c.extend(["-m", model])
             if effort in ("low", "medium", "high", "xhigh"):
@@ -741,9 +777,12 @@ async def run_local_cli_turn(
     tool_events: list[dict[str, Any]] = []
     raw_lines: list[str] = []
     seen_tools: set[int] = set()
+    denied_actions: list[dict[str, Any]] = []
+    last_tool_error = ""
+    result_error = ""
 
     async def _read_stdout():
-        nonlocal final_response, found_cid, usage_info
+        nonlocal final_response, found_cid, usage_info, denied_actions, last_tool_error, result_error
         assert proc.stdout is not None
         while True:
             raw = await proc.stdout.readline()
@@ -767,6 +806,8 @@ async def run_local_cli_turn(
                     stype = str(su.get("step_type") or "")
                     state = str(su.get("state") or "")
                     sidx = int(su.get("step_index") or 0)
+                    tinfo = su.get("tool_info") if isinstance(su.get("tool_info"), dict) else {}
+                    tname = str(su.get("tool_name") or tinfo.get("name") or stype)
                     delta = su.get("text_delta")
                     if stype == "agent_response" and isinstance(delta, str) and delta:
                         streamed_chunks.append(delta)
@@ -774,11 +815,23 @@ async def run_local_cli_turn(
                     elif stype and stype not in ("user_input", "agent_response"):
                         if state == "ACTIVE" and sidx not in seen_tools:
                             seen_tools.add(sidx)
-                            await _emit({"type": "tool_start", "tool": stype})
-                        elif state == "DONE":
-                            ok_flag = not bool(su.get("error"))
-                            tool_events.append({"tool": stype, "ok": ok_flag, "summary": str(su.get("summary") or "")[:180]})
-                            await _emit({"type": "tool_end", "tool": stype, "ok": ok_flag})
+                            await _emit({"type": "tool_start", "tool": tname})
+                        elif state in ("DONE", "ERROR", "FAILED", "CANCELLED"):
+                            raw_err = su.get("error") or tinfo.get("error")
+                            err_msg = ""
+                            if isinstance(raw_err, dict):
+                                err_msg = str(raw_err.get("message") or raw_err.get("type") or "")
+                            elif raw_err:
+                                err_msg = str(raw_err)
+                            ok_step = state == "DONE" and not err_msg
+                            if err_msg:
+                                last_tool_error = err_msg.splitlines()[0][:220]
+                            tool_events.append({
+                                "tool": tname,
+                                "ok": ok_step,
+                                "summary": str(su.get("summary") or err_msg or "")[:180],
+                            })
+                            await _emit({"type": "tool_end", "tool": tname, "ok": ok_step})
                 elif ev_type == "result":
                     res = ev.get("result") or {}
                     if res.get("conversation_id"):
@@ -787,6 +840,10 @@ async def run_local_cli_turn(
                         final_response = res["response"].strip()
                     if isinstance(res.get("usage"), dict):
                         usage_info = res["usage"]
+                    if isinstance(res.get("denied_actions"), list):
+                        denied_actions = [a for a in res["denied_actions"] if isinstance(a, dict)]
+                    if res.get("error"):
+                        result_error = str(res["error"])[:240]
             elif provider == "cli_codex":
                 etype = str(ev.get("type") or "")
                 if ev.get("thread_id"):
@@ -892,18 +949,44 @@ async def run_local_cli_turn(
             emit=emit,
             timeout=timeout,
         )
-    text = final_response or "".join(streamed_chunks).strip() or "\n".join(raw_lines[-8:]).strip() or stderr_text or "(CLI 未返回输出)"
+    non_json_lines = [ln for ln in raw_lines if not (ln.startswith("{") and ln.endswith("}"))]
+    text = final_response or "".join(streamed_chunks).strip()
+    ok_result = rc == 0
+    if not text:
+        if denied_actions:
+            names = "、".join(
+                str(a.get("display_name") or a.get("action") or "未授权工具")
+                for a in denied_actions
+            )
+            detail = f"\n详情：{last_tool_error}" if last_tool_error else ""
+            text = (
+                f"Antigravity CLI 执行被权限策略拦截（{names}），本轮未生成回复。{detail}\n"
+                "提示：截图目录已纳入 `--add-dir` 工作区范围；若涉及其他外部路径或受限命令，请调整目标或点击重试。"
+            )
+            ok_result = False
+        elif result_error or last_tool_error:
+            text = f"CLI 工具调用异常：{result_error or last_tool_error}"
+            ok_result = False
+        elif non_json_lines:
+            text = "\n".join(non_json_lines[-8:]).strip()
+        elif stderr_text:
+            text = stderr_text
+            ok_result = False
+        else:
+            text = "(CLI 本轮未返回文本回复，可点击重试)"
+            ok_result = False
     if not found_cid:
         m_cid = re.search(r"conversation[_ -]?id[:=]\s*([a-f0-9-]{8,64})", "\n".join(raw_lines) + "\n" + stderr_text, re.IGNORECASE)
         if m_cid:
             found_cid = m_cid.group(1)
 
     return {
-        "ok": rc == 0,
+        "ok": ok_result,
         "text": text,
         "stderr": stderr_text,
         "cli_conversation_id": found_cid,
         "tool_events": tool_events,
+        "denied_actions": denied_actions,
         "usage": usage_info,
         "duration_sec": round(time.perf_counter() - t0, 2),
     }
@@ -1081,6 +1164,7 @@ async def decompose_snapshot_with_vlm(
                 model="gemini-4-carbon-low",
                 effort="low",
                 mode="ask",
+                attached_images=[image_path],
                 timeout=45,
             )
             raw_text = res.get("text") or ""

@@ -205,7 +205,7 @@ class AgentOrchestrator:
                 cli_conversation_id=session.get("cli_conversation_id") or "",
                 emit=emit,
             )
-            if res.get("cli_conversation_id"):
+            if res.get("cli_conversation_id") and res.get("ok"):
                 self.db.update_session(session_id, cli_conversation_id=res["cli_conversation_id"])
             for te in res.get("tool_events") or []:
                 tool_events.append(te)
