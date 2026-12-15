@@ -289,7 +289,8 @@ export const SpatialViewport: React.FC<Props> = ({
 
   const hudDrag = useDraggablePanel({ storageKey: "spatial_floating_hud", containerRef: stageRef });
   const refineDrag = useDraggablePanel({ storageKey: "spatial_refine_bar", containerRef: stageRef });
-  const pinCardDrag = useDraggablePanel({ storageKey: "spatial_pin_card", containerRef: stageRef });
+  const pinCardDrag = useDraggablePanel({ storageKey: "spatial_pin_card", containerRef: stageRef, scale: zoom });
+  const contourTagDrag = useDraggablePanel({ storageKey: "spatial_contour_tag", containerRef: stageRef, scale: zoom });
 
   const stopMorphAnim = () => {
     if (morphRafRef.current !== null) {
@@ -507,6 +508,7 @@ export const SpatialViewport: React.FC<Props> = ({
     if (!activeSnapshot) return;
     stopMorphAnim();
     pinCardDrag.resetOffset();
+    contourTagDrag.resetOffset();
     if (box) setPendingMorphBox(box);
     setShowPinCard(false);
     setGrounding(true);
@@ -1203,6 +1205,44 @@ export const SpatialViewport: React.FC<Props> = ({
               />
             ) : null}
 
+            {/* Collapsed Ultra-Transparent Draggable Contour Tag (when card closed, drag anywhere so it never blocks the scene) */}
+            {!showPinCard && refineMode === "none" && activeSilhouettePolys.length > 0 && !hoveringSelectedStroke && (() => {
+              const c = activePick.anchor?.silhouette?.centroid || [activePick.u, activePick.v];
+              return (
+                <div
+                  ref={contourTagDrag.panelRef}
+                  className={`contour-float-tag ${contourTagDrag.dragging ? "is-panel-dragging" : ""}`}
+                  style={{
+                    left: `${c[0] * 100}%`,
+                    top: `${Math.max(0.06, c[1]) * 100}%`,
+                    transform: `translate3d(${contourTagDrag.offset.x}px, ${contourTagDrag.offset.y}px, 0) translate(-50%, -125%) scale(${1 / zoom})`,
+                  }}
+                  onMouseUp={(e) => e.stopPropagation()}
+                  onClick={(e) => e.stopPropagation()}
+                  {...contourTagDrag.gripProps}
+                  title="按住任意拖动轮廓标签 · 双击复位"
+                >
+                  <GripVertical size={11} style={{ opacity: 0.72, flexShrink: 0 }} />
+                  <button
+                    type="button"
+                    className="contour-tag-open"
+                    onClick={() => setShowPinCard(true)}
+                    title="展开透明快捷编辑卡"
+                  >
+                    {targetLabel}
+                  </button>
+                  <button
+                    type="button"
+                    className="contour-tag-close"
+                    onClick={() => clearActiveContour()}
+                    title="取消轮廓选中"
+                  >
+                    <X size={11} />
+                  </button>
+                </div>
+              );
+            })()}
+
             {showPinCard && refineMode === "none" && (
               <div
                 ref={pinCardDrag.panelRef}
@@ -1213,19 +1253,20 @@ export const SpatialViewport: React.FC<Props> = ({
                   transform: `translate3d(${pinCardDrag.offset.x}px, ${pinCardDrag.offset.y}px, 0) translate(${activePick.u > 0.56 ? "-100%" : "0"}, ${activePick.v > 0.62 ? "-88%" : "-12%"}) scale(${1 / zoom})`,
                   transformOrigin: `${activePick.u > 0.56 ? "right" : "left"} ${activePick.v > 0.62 ? "bottom" : "top"}`,
                 }}
-                onMouseDown={(e) => e.stopPropagation()}
                 onMouseUp={(e) => e.stopPropagation()}
                 onClick={(e) => e.stopPropagation()}
+                {...pinCardDrag.gripProps}
+                title="按住标题或空白处即可任意拖动 · 双击复位"
               >
-                <div className="pin-inline-head" style={{ cursor: "grab" }} {...pinCardDrag.gripProps}>
+                <div className="pin-inline-head">
                   <span style={{ display: "inline-flex", alignItems: "center", gap: 4, minWidth: 0 }}>
                     <GripVertical size={11} style={{ color: "var(--ink-3)", flexShrink: 0 }} />
                     <span className="pin-inline-title">{targetLabel}</span>
                   </span>
                   <button
                     className="btn btn-ghost btn-icon sm"
-                    onMouseDown={(e) => e.stopPropagation()}
                     onClick={() => setShowPinCard(false)}
+                    title="收起为透明迷你轮廓标签"
                   >
                     <X size={12} />
                   </button>

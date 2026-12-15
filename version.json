@@ -1,7 +1,7 @@
 {
-  "version": "1.0.2",
+  "version": "1.0.3",
   "repo": "https://gitcode.com/qjwyhdd/dreamcraft-studio",
   "branch": "main",
   "publishedAt": "2026-12-15",
-  "notes": "造梦工坊 v1.0.2：\n- 免开系统代理自动接入本地代理端口（支持 Clash Verge Rev / ClashX / Mihomo / v2rayN / Surge）\n- 左下角状态栏新增「代理节点」一键选择、策略组切换（AI 组置顶）、实时延迟测速与专属端口绑定（Windows Named Pipe / macOS Unix Socket / TCP 全兼容）"
+  "notes": "造梦工坊 v1.0.3：轮廓标签与浮卡全面升级为通透玻璃透明背景，支持任意缩放比例下 1:1 自由拖动及收起为透明可拖动迷你标签。"
 }

@@ -8,13 +8,14 @@ interface Offset {
 interface UseDraggablePanelOptions {
   storageKey: string;
   containerRef?: React.RefObject<HTMLElement | null>;
+  scale?: number;
 }
 
 /**
  * Makes any floating canvas toolbar/card smoothly draggable inside its viewport bounds,
  * persisting offset in localStorage and supporting double-click on the grip to reset.
  */
-export function useDraggablePanel({ storageKey, containerRef }: UseDraggablePanelOptions) {
+export function useDraggablePanel({ storageKey, containerRef, scale = 1 }: UseDraggablePanelOptions) {
   const [offset, setOffset] = useState<Offset>(() => {
     try {
       const raw = window.localStorage.getItem(`dc_panel_pos_${storageKey}`);
@@ -32,6 +33,8 @@ export function useDraggablePanel({ storageKey, containerRef }: UseDraggablePane
   const panelRef = useRef<HTMLDivElement | null>(null);
   const offsetRef = useRef(offset);
   offsetRef.current = offset;
+  const scaleRef = useRef(scale);
+  scaleRef.current = scale || 1;
 
   const saveOffset = (next: Offset) => {
     try {
@@ -73,17 +76,20 @@ export function useDraggablePanel({ storageKey, containerRef }: UseDraggablePane
 
   const onGripMouseDown = (e: React.MouseEvent) => {
     if (e.button !== 0) return;
+    const tgt = e.target as HTMLElement | null;
+    if (tgt && tgt.closest("button, input, textarea, select, a")) return;
     e.preventDefault();
     e.stopPropagation();
 
     const startX = e.clientX;
     const startY = e.clientY;
     const orig = { ...offsetRef.current };
+    const invScale = 1 / Math.max(0.2, scaleRef.current);
     const el = panelRef.current;
     const panelRect = el?.getBoundingClientRect();
     const boxRect = containerRef?.current?.getBoundingClientRect();
 
-    // Pre-compute allowable delta bounds around current position
+    // Pre-compute allowable delta bounds around current position (screen pixels)
     let minDx = -9999;
     let maxDx = 9999;
     let minDy = -9999;
@@ -102,8 +108,8 @@ export function useDraggablePanel({ storageKey, containerRef }: UseDraggablePane
 
     const flush = () => {
       rafId = null;
-      const cdx = Math.max(minDx, Math.min(maxDx, latestDx));
-      const cdy = Math.max(minDy, Math.min(maxDy, latestDy));
+      const cdx = Math.max(minDx, Math.min(maxDx, latestDx)) * invScale;
+      const cdy = Math.max(minDy, Math.min(maxDy, latestDy)) * invScale;
       const next = { x: Math.round(orig.x + cdx), y: Math.round(orig.y + cdy) };
       offsetRef.current = next;
       setOffset(next);
