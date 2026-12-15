@@ -35,6 +35,11 @@ export function useDraggablePanel({ storageKey, containerRef, scale = 1 }: UseDr
   offsetRef.current = offset;
   const scaleRef = useRef(scale);
   scaleRef.current = scale || 1;
+  const activeEndRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => () => {
+    activeEndRef.current?.();
+  }, []);
 
   const saveOffset = (next: Offset) => {
     try {
@@ -101,10 +106,14 @@ export function useDraggablePanel({ storageKey, containerRef, scale = 1 }: UseDr
       maxDy = Math.max(0, boxRect.bottom - 6 - panelRect.bottom);
     }
 
+    // Terminate any stale drag before starting a fresh one
+    activeEndRef.current?.();
+
     setDragging(true);
     let rafId: number | null = null;
     let latestDx = 0;
     let latestDy = 0;
+    let ended = false;
 
     const flush = () => {
       rafId = null;
@@ -115,25 +124,44 @@ export function useDraggablePanel({ storageKey, containerRef, scale = 1 }: UseDr
       setOffset(next);
     };
 
-    const onMove = (mv: MouseEvent) => {
-      latestDx = mv.clientX - startX;
-      latestDy = mv.clientY - startY;
-      if (rafId === null) rafId = requestAnimationFrame(flush);
-    };
-
     const onUp = () => {
+      if (ended) return;
+      ended = true;
+      activeEndRef.current = null;
       if (rafId !== null) {
         cancelAnimationFrame(rafId);
         flush();
       }
       setDragging(false);
       saveOffset(offsetRef.current);
-      window.removeEventListener("mousemove", onMove);
-      window.removeEventListener("mouseup", onUp);
+      window.removeEventListener("mousemove", onMove, true);
+      window.removeEventListener("mouseup", onUp, true);
+      window.removeEventListener("pointerup", onUp, true);
+      window.removeEventListener("pointercancel", onUp, true);
+      window.removeEventListener("blur", onUp);
+      window.removeEventListener("contextmenu", onUp, true);
     };
 
-    window.addEventListener("mousemove", onMove);
-    window.addEventListener("mouseup", onUp);
+    const onMove = (mv: MouseEvent) => {
+      if (ended) return;
+      // Guarantee hold-to-drag only: if left button is no longer pressed, release immediately
+      if ((mv.buttons & 1) === 0) {
+        onUp();
+        return;
+      }
+      latestDx = mv.clientX - startX;
+      latestDy = mv.clientY - startY;
+      if (rafId === null) rafId = requestAnimationFrame(flush);
+    };
+
+    activeEndRef.current = onUp;
+    // Use capture phase so stopPropagation() on the floating card can never swallow mouseup
+    window.addEventListener("mousemove", onMove, true);
+    window.addEventListener("mouseup", onUp, true);
+    window.addEventListener("pointerup", onUp, true);
+    window.addEventListener("pointercancel", onUp, true);
+    window.addEventListener("blur", onUp);
+    window.addEventListener("contextmenu", onUp, true);
   };
 
   return {
