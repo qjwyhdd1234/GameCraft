@@ -1,7 +1,7 @@
 {
-  "version": "1.0.1",
+  "version": "1.0.2",
   "repo": "https://gitcode.com/qjwyhdd/dreamcraft-studio",
   "branch": "main",
   "publishedAt": "2026-12-15",
-  "notes": "造梦工坊 v1.0.1：\n- 画布卡片/截图/文件可直接拖进对话框（图片自动以视觉附件传入模型）\n- 画布全部悬浮工具条与标点卡支持自由拖动与双击复位\n- 抓实机默认直抓当前 Studio 镜头\n- 新增系统/VPN 代理自动继承（macOS scutil / Windows WinINet + SOCKS5 + certifi）修复 Mac 对话报错\n- 框选轮廓新增磁吸液态贴合变形动画 + 锁定光闪\n- 新增报错一键重试、↑/↓ 历史指令回溯、输入框自动伸缩与全局粘贴截图"
+  "notes": "造梦工坊 v1.0.2：\n- 免开系统代理自动接入本地代理端口（支持 Clash Verge Rev / ClashX / Mihomo / v2rayN / Surge）\n- 左下角状态栏新增「代理节点」一键选择、策略组切换（AI 组置顶）、实时延迟测速与专属端口绑定（Windows Named Pipe / macOS Unix Socket / TCP 全兼容）"
 }

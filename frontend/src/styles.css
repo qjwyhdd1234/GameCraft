@@ -5053,6 +5053,196 @@ body,
   margin-top: 8px;
 }
 
+/* ---------- In-App Proxy Node Selector Popover (Status Bar) ---------- */
+.sb-proxy-name {
+  max-width: 148px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.proxy-delay-mini {
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 600;
+  opacity: 0.9;
+}
+.proxy-delay-mini.good,
+.proxy-delay-tag.good {
+  color: var(--green);
+}
+.proxy-delay-mini.mid,
+.proxy-delay-tag.mid {
+  color: var(--amber);
+}
+.proxy-delay-mini.bad,
+.proxy-delay-tag.bad {
+  color: var(--pin);
+}
+.proxy-popover {
+  position: absolute;
+  left: 0;
+  bottom: calc(100% + 7px);
+  width: 350px;
+  max-width: 90vw;
+  max-height: 450px;
+  border-radius: var(--r-md);
+  background: var(--glass-bg, var(--bg-elevated));
+  backdrop-filter: blur(18px) saturate(140%);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--shadow-lg);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  z-index: 120;
+  animation: popIn 150ms var(--ease-spring) both;
+}
+.proxy-pop-head {
+  padding: 10px 11px 8px;
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.proxy-pop-bar {
+  padding: 7px 10px 6px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.proxy-listeners-row {
+  padding: 0 10px 7px;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+.proxy-group-strip {
+  padding: 4px 10px 6px;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  overflow-x: auto;
+  border-top: 1px solid var(--border);
+  scrollbar-width: none;
+}
+.proxy-group-strip::-webkit-scrollbar {
+  display: none;
+}
+.proxy-group-tab {
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 99px;
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--ink-2);
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+.proxy-group-tab:hover {
+  color: var(--ink);
+  border-color: var(--border-strong);
+}
+.proxy-group-tab.active {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+  font-weight: 600;
+}
+.proxy-search-wrap {
+  margin: 0 10px 6px;
+  padding: 0 8px;
+  height: 28px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-app);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.proxy-search-wrap input {
+  flex: 1;
+  border: none;
+  outline: none;
+  background: transparent;
+  color: var(--ink);
+  font-family: inherit;
+  font-size: 11.5px;
+}
+.proxy-node-list {
+  flex: 1;
+  min-height: 120px;
+  max-height: 250px;
+  overflow-y: auto;
+  padding: 2px 6px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.proxy-node-row {
+  width: 100%;
+  border: none;
+  background: transparent;
+  border-radius: 6px;
+  padding: 6px 8px;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  cursor: pointer;
+  color: var(--ink-2);
+  font-family: inherit;
+  font-size: 11.5px;
+  text-align: left;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+.proxy-node-row:hover {
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--ink);
+}
+:root[data-theme="light"] .proxy-node-row:hover {
+  background: rgba(15, 23, 42, 0.05);
+}
+.proxy-node-row.active {
+  background: rgba(85, 132, 255, 0.14);
+  color: var(--ink);
+  font-weight: 600;
+}
+.proxy-node-check {
+  width: 14px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+.proxy-node-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.proxy-node-type {
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  color: var(--ink-3);
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: rgba(128, 128, 128, 0.12);
+  flex-shrink: 0;
+}
+.proxy-delay-tag {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  min-width: 38px;
+  text-align: right;
+  flex-shrink: 0;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
     animation-duration: 0.01ms !important;

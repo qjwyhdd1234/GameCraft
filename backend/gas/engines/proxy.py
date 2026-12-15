@@ -21,6 +21,8 @@ import urllib.request
 
 import httpx
 
+from .clash_ctl import discover_local_proxy_client
+
 try:
     import certifi  # type: ignore
 except ImportError:  # pragma: no cover
@@ -221,10 +223,32 @@ def detect_system_proxy() -> dict[str, Any]:
     # Prefer HTTP/HTTPS proxy over raw SOCKS when both are active (Clash/Surge exposes both on same port)
     active = https_p or http_p or (socks_p if _SOCKS_SUPPORTED else "") or env_all
     source = "none"
+    client_name = ""
+    local_client: dict[str, Any] = {}
     if any((os_info["httpsProxy"], os_info["httpProxy"], os_info["socksProxy"])):
         source = "macos_scutil" if sys.platform == "darwin" else "windows_system" if sys.platform == "win32" else "os_system"
     elif any((env_https, env_http, env_all)):
         source = "env"
+
+    # Zero-System-Proxy auto-attach: even when "System Proxy" is OFF in Clash Verge / ClashX / v2rayN,
+    # automatically detect the running local loopback proxy port (e.g. 127.0.0.1:7897 / 7890 / 10809)!
+    if not active:
+        try:
+            local_client = discover_local_proxy_client()
+            if local_client.get("running") and local_client.get("proxyUrl"):
+                active = str(local_client["proxyUrl"])
+                http_p = active
+                https_p = active
+                source = "local_client_auto"
+                client_name = str(local_client.get("clientName") or "Local Proxy")
+        except Exception:
+            local_client = {}
+    else:
+        try:
+            local_client = discover_local_proxy_client()
+            client_name = str(local_client.get("clientName") or "")
+        except Exception:
+            local_client = {}
 
     return {
         "httpProxy": http_p,
@@ -233,6 +257,9 @@ def detect_system_proxy() -> dict[str, Any]:
         "activeProxy": active,
         "noProxy": _merge_no_proxy(os_info.get("noProxy", ""), env_no),
         "source": source,
+        "clientName": client_name,
+        "localClientRunning": bool(local_client.get("running")),
+        "listeners": local_client.get("listeners") or [],
         "socksSupported": _SOCKS_SUPPORTED,
         "certifiPath": certifi.where() if certifi is not None else "",
     }

@@ -8,6 +8,7 @@ from unittest import mock
 from fastapi.testclient import TestClient
 
 from gas.app import create_app
+from gas.engines.clash_ctl import _parse_clash_listeners, _yaml_scalar
 from gas.engines.proxy import (
     _is_loopback_url,
     _parse_scutil_proxy_output,
@@ -78,6 +79,34 @@ class TestSystemProxy(unittest.TestCase):
         self.assertTrue(body["ok"])
         self.assertIn("mode", body)
         self.assertIn("effectiveNoProxy", body)
+
+        resp_nodes = client.get("/api/network/proxy/nodes")
+        self.assertEqual(resp_nodes.status_code, 200)
+        nb = resp_nodes.json()
+        self.assertTrue(nb["ok"])
+        self.assertIn("groups", nb)
+
+    def test_clash_yaml_and_listener_parser(self) -> None:
+        sample = """
+mixed-port: 7897
+external-controller: '127.0.0.1:9097'
+secret: 'my-secret-123'
+listeners:
+- name: antigravity-us
+  type: mixed
+  port: 7896
+  listen: 127.0.0.1
+  proxy: US-Node
+tun:
+  enable: true
+"""
+        self.assertEqual(_yaml_scalar(sample, "mixed-port"), "7897")
+        self.assertEqual(_yaml_scalar(sample, "external-controller"), "127.0.0.1:9097")
+        self.assertEqual(_yaml_scalar(sample, "secret"), "my-secret-123")
+        lns = _parse_clash_listeners(sample)
+        self.assertEqual(len(lns), 1)
+        self.assertEqual(lns[0]["port"], 7896)
+        self.assertEqual(lns[0]["proxy"], "US-Node")
 
 
 if __name__ == "__main__":

@@ -58,6 +58,7 @@ from .engines.git_diff import inspect_workspace_git_diff
 from .engines.usage_tracker import collect_usage_snapshot
 from .engines.updater import get_update_manager
 from .engines.proxy import apply_system_proxy_to_env, format_network_error, resolve_proxy_settings
+from .engines.clash_ctl import ClashControllerClient
 from .engines.sam_engine import get_sam_status, is_sam_ready
 from .engines.spatial_3d import ground_2d_render_pick, inspect_glb_hierarchy, save_threejs_model_pick
 from .engines.spatial_studio import (
@@ -273,6 +274,17 @@ class UpdaterCheckReq(BaseModel):
     include_prerelease: bool | None = None
 
 
+class ProxySelectReq(BaseModel):
+    group: str
+    node: str
+
+
+class ProxyDelayReq(BaseModel):
+    group: str = ""
+    nodes: list[str] | None = None
+    timeout_ms: int = Field(default=3500, ge=500, le=10000)
+
+
 class MotionCaptureReq(BaseModel):
     project_id: str | None = None
     target_path: str = ""
@@ -443,7 +455,44 @@ def create_app(
     @app.get("/api/network/proxy")
     async def network_proxy_status():
         cfg = cfg_store.load()
-        return {"ok": True, **resolve_proxy_settings(cfg.get("network"))}
+        net = cfg.get("network") or {}
+        st = resolve_proxy_settings(net)
+        ctl = ClashControllerClient(net)
+        summary = await ctl.list_selector_groups(preferred_group=str(net.get("clashGroup") or ""))
+        return {
+            "ok": True,
+            **st,
+            "controllerConnected": bool(summary.get("connected")),
+            "activeGroup": summary.get("activeGroup") or "",
+            "activeNode": summary.get("activeNode") or "",
+            "activeDelayMs": summary.get("activeDelayMs") or 0,
+        }
+
+    @app.get("/api/network/proxy/nodes")
+    async def network_proxy_nodes():
+        cfg = cfg_store.load()
+        net = cfg.get("network") or {}
+        ctl = ClashControllerClient(net)
+        res = await ctl.list_selector_groups(preferred_group=str(net.get("clashGroup") or ""))
+        return {"ok": True, **res}
+
+    @app.post("/api/network/proxy/select")
+    async def network_proxy_select(req: ProxySelectReq):
+        cfg = cfg_store.load()
+        net = cfg.get("network") or {}
+        ctl = ClashControllerClient(net)
+        res = await ctl.select_node(req.group, req.node)
+        if not res.get("ok"):
+            raise HTTPException(status_code=400, detail=res.get("error") or "切换代理节点失败")
+        cfg_store.update({"network": {"clashGroup": req.group}})
+        return res
+
+    @app.post("/api/network/proxy/test-delay")
+    async def network_proxy_test_delay(req: ProxyDelayReq):
+        cfg = cfg_store.load()
+        net = cfg.get("network") or {}
+        ctl = ClashControllerClient(net)
+        return await ctl.test_group_delays(req.group, nodes=req.nodes, timeout_ms=req.timeout_ms)
 
     # -- Auto-Updater (GitCode Releases / version.json / git pull) --
     @app.get("/api/updater/status")

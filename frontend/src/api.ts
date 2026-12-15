@@ -13,6 +13,7 @@ import type {
   ModelCatalogGroup,
   ModelInfo,
   NetworkProxyStatus,
+  ProxyNodesResponse,
   SearchFileItem,
   Session,
   SessionMemory,
@@ -369,8 +370,19 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
-  // GitCode Auto-Updater & Network Proxy APIs
+  // GitCode Auto-Updater & Network Proxy / Clash Node APIs
   getNetworkProxy: () => req<NetworkProxyStatus>("/api/network/proxy"),
+  getProxyNodes: () => req<ProxyNodesResponse>("/api/network/proxy/nodes"),
+  selectProxyNode: (group: string, node: string) =>
+    req<{ ok: boolean; group: string; node: string; error?: string }>("/api/network/proxy/select", {
+      method: "POST",
+      body: JSON.stringify({ group, node }),
+    }),
+  testProxyDelays: (group: string, nodes?: string[]) =>
+    req<{ ok: boolean; group: string; delays: Record<string, number>; error?: string }>("/api/network/proxy/test-delay", {
+      method: "POST",
+      body: JSON.stringify({ group, nodes }),
+    }),
   getUpdaterStatus: () => req<UpdaterState>("/api/updater/status"),
   checkUpdates: (payload?: { repo_url?: string; token?: string; branch?: string; include_prerelease?: boolean }) =>
     req<UpdaterState>("/api/updater/check", {

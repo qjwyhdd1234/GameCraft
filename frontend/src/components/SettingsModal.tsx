@@ -184,6 +184,9 @@ export const SettingsModal: React.FC<Props> = ({
     netInit.proxyMode === "manual" || netInit.proxyMode === "direct" ? netInit.proxyMode : "system"
   );
   const [proxyUrl, setProxyUrl] = useState(netInit.proxyUrl || "");
+  const [clashControllerUrl, setClashControllerUrl] = useState(netInit.clashControllerUrl || "");
+  const [clashSecret, setClashSecret] = useState(netInit.clashSecret || "");
+  const [showClashAdv, setShowClashAdv] = useState(false);
   const [proxyStatus, setProxyStatus] = useState<NetworkProxyStatus | null>(null);
   const [loadingProxy, setLoadingProxy] = useState(false);
 
@@ -457,6 +460,8 @@ export const SettingsModal: React.FC<Props> = ({
         await onSaveNetwork({
           proxyMode,
           proxyUrl: proxyUrl.trim(),
+          clashControllerUrl: clashControllerUrl.trim(),
+          clashSecret: clashSecret.trim(),
         });
         refreshProxyStatus();
       }
@@ -962,27 +967,32 @@ export const SettingsModal: React.FC<Props> = ({
                   )}
                 </div>
 
-                {/* System / VPN Proxy Auto-Inheritance */}
+                {/* Zero-SysProxy Auto Proxy & In-App Clash/Mihomo Node Selector */}
                 <div className="setting-row" style={{ flexDirection: "column", alignItems: "stretch", gap: 8 }}>
                   <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
                     <div>
-                      <div className="setting-row-title" style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                        <span>网络代理（自动跟随系统 / VPN）</span>
+                      <div className="setting-row-title" style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                        <span>网络代理（免开系统代理 · 自动接入）</span>
                         {proxyStatus?.effectiveProxy ? (
-                          <span className="update-badge-inline mono">{proxyStatus.effectiveProxy}</span>
+                          <span className="update-badge-inline mono">
+                            {proxyStatus.clientName ? `${proxyStatus.clientName} · ` : ""}
+                            {proxyStatus.effectiveProxy}
+                          </span>
                         ) : (
                           <span className="model-badge-mini">直连</span>
                         )}
                       </div>
                       <div className="setting-row-desc">
-                        默认自动读取 macOS / Windows 系统代理与 VPN（无需重启），同时自动放行 127.0.0.1 本地服务
+                        {proxyStatus?.controllerConnected && proxyStatus?.activeNode
+                          ? `当前节点：${proxyStatus.activeGroup} → ${proxyStatus.activeNode}（可在左下角状态栏随时一键切换与测速）`
+                          : "无需开启系统代理开关，自动识别 Clash Verge / ClashX / Mihomo / v2rayN 本地端口并放行 127.0.0.1"}
                       </div>
                     </div>
                     <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
                       <div className="seg-pill">
                         {(
                           [
-                            ["system", "跟随系统"],
+                            ["system", "自动代理"],
                             ["manual", "手动"],
                             ["direct", "直连"],
                           ] as const
@@ -1001,7 +1011,7 @@ export const SettingsModal: React.FC<Props> = ({
                         type="button"
                         className="btn btn-ghost btn-icon sm"
                         onClick={refreshProxyStatus}
-                        title="重新探测系统/VPN 代理"
+                        title="重新探测本地代理与节点"
                       >
                         <RefreshCw size={12} className={loadingProxy ? "spin" : ""} />
                       </button>
@@ -1013,10 +1023,46 @@ export const SettingsModal: React.FC<Props> = ({
                       <label>代理地址（支持 http:// 与 socks5://）</label>
                       <input
                         className="input mono"
-                        placeholder="http://127.0.0.1:7890"
+                        placeholder="http://127.0.0.1:7897"
                         value={proxyUrl}
                         onChange={(e) => setProxyUrl(e.target.value)}
                       />
+                    </div>
+                  )}
+
+                  <div>
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-sm"
+                      style={{ padding: "2px 6px", fontSize: 11.5 }}
+                      onClick={() => setShowClashAdv((v) => !v)}
+                    >
+                      {showClashAdv ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+                      自定义 Clash / Mihomo 控制端口与密钥（默认自动探测，无需填写）
+                    </button>
+                  </div>
+
+                  {showClashAdv && (
+                    <div className="field-row">
+                      <div className="field" style={{ flex: 1 }}>
+                        <label>外部控制地址（留空自动探测 Pipe/Socket/9097）</label>
+                        <input
+                          className="input mono"
+                          placeholder="127.0.0.1:9097"
+                          value={clashControllerUrl}
+                          onChange={(e) => setClashControllerUrl(e.target.value)}
+                        />
+                      </div>
+                      <div className="field" style={{ flex: 1 }}>
+                        <label>API Secret（留空自动读取配置）</label>
+                        <input
+                          className="input mono"
+                          type="password"
+                          placeholder="自动读取"
+                          value={clashSecret}
+                          onChange={(e) => setClashSecret(e.target.value)}
+                        />
+                      </div>
                     </div>
                   )}
                 </div>

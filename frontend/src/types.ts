@@ -248,12 +248,61 @@ export interface NetworkConfig {
   proxyMode?: "system" | "manual" | "direct";
   proxyUrl?: string;
   noProxy?: string;
+  clashGroup?: string;
+  clashControllerUrl?: string;
+  clashSecret?: string;
+}
+
+export interface ProxyListenerInfo {
+  name?: string;
+  type?: string;
+  port: number;
+  proxy?: string;
+  proxyUrl: string;
+}
+
+export interface ProxyNodeItem {
+  name: string;
+  type: string;
+  delayMs: number;
+  isGroup: boolean;
+  isMeta: boolean;
+  alive: boolean;
+}
+
+export interface ProxyGroupInfo {
+  name: string;
+  now: string;
+  nowDelayMs: number;
+  count: number;
+  nodes: ProxyNodeItem[];
+}
+
+export interface ProxyNodesResponse {
+  ok?: boolean;
+  connected: boolean;
+  transport?: string;
+  clientName: string;
+  proxyUrl: string;
+  running: boolean;
+  listeners: ProxyListenerInfo[];
+  groups: ProxyGroupInfo[];
+  activeGroup: string;
+  activeNode: string;
+  activeDelayMs: number;
 }
 
 export interface NetworkProxyStatus {
   ok?: boolean;
   mode: "system" | "manual" | "direct";
   source: string;
+  clientName?: string;
+  localClientRunning?: boolean;
+  listeners?: ProxyListenerInfo[];
+  controllerConnected?: boolean;
+  activeGroup?: string;
+  activeNode?: string;
+  activeDelayMs?: number;
   httpProxy: string;
   httpsProxy: string;
   socksProxy: string;

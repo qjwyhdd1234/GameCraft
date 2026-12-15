@@ -161,6 +161,9 @@ def default_config() -> dict[str, Any]:
             "proxyMode": "system",
             "proxyUrl": "",
             "noProxy": "127.0.0.1,localhost,::1",
+            "clashGroup": "",
+            "clashControllerUrl": "",
+            "clashSecret": "",
         },
     }
 

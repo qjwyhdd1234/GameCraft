@@ -36,6 +36,7 @@ import { FileExplorerPane } from "./components/FileExplorerPane";
 import { MapBuilderWizard } from "./components/MapBuilderWizard";
 import { ModelViewer3D } from "./components/ModelViewer3D";
 import { PopoverMenu } from "./components/PopoverMenu";
+import { ProxyNodePopover } from "./components/ProxyNodePopover";
 import { SettingsModal } from "./components/SettingsModal";
 import { Sidebar } from "./components/Sidebar";
 import { SpatialViewport } from "./components/SpatialViewport";
@@ -53,6 +54,7 @@ import type {
   ModelCatalogGroup,
   ModelInfo,
   NetworkConfig,
+  NetworkProxyStatus,
   Session,
   Snapshot,
   UpdaterConfig,
@@ -101,6 +103,8 @@ export default function App() {
   const [showSettings, setShowSettings] = useState(false);
   const [settingsInitTab, setSettingsInitTab] = useState<"models" | "knowledge" | "general" | "workspaces" | "shortcuts">("models");
   const [updaterState, setUpdaterState] = useState<UpdaterState | null>(null);
+  const [proxyStatus, setProxyStatus] = useState<NetworkProxyStatus | null>(null);
+  const [showProxyPopover, setShowProxyPopover] = useState(false);
   const [showMapWizard, setShowMapWizard] = useState(false);
   const [mapDirector, setMapDirector] = useState<MapDirectorState | null>(null);
   const [captureTrigger, setCaptureTrigger] = useState(0);
@@ -235,6 +239,13 @@ export default function App() {
     }
   };
 
+  const refreshProxyStatus = async () => {
+    try {
+      const st = await api.getNetworkProxy();
+      setProxyStatus(st);
+    } catch {}
+  };
+
   const handleCreateSession = async () => {
     if (!activeProjectId) return;
     const created = await api.createSession(activeProjectId, "新对话", config?.engine.provider);
@@ -253,7 +264,9 @@ export default function App() {
     }).catch(() => {});
     refreshCatalog(false);
     refreshStudio();
+    refreshProxyStatus();
     const timer = setInterval(refreshStudio, 9000);
+    const proxyTimer = setInterval(refreshProxyStatus, 25000);
     const onPyReady = () => {
       const apiBridge = (window as any).pywebview?.api;
       if (typeof apiBridge?.is_frameless === "function") {
@@ -272,6 +285,7 @@ export default function App() {
     window.addEventListener("pywebviewready", onPyReady);
     return () => {
       clearInterval(timer);
+      clearInterval(proxyTimer);
       window.removeEventListener("pywebviewready", onPyReady);
     };
   }, []);
@@ -869,6 +883,7 @@ export default function App() {
   const handleSaveNetwork = async (patch: Partial<NetworkConfig>) => {
     const updated = await api.patchConfig({ network: patch });
     setConfig(updated);
+    refreshProxyStatus();
   };
 
   const handleDropCanvasItem = async (item: DreamcraftDragItem) => {
@@ -1523,6 +1538,21 @@ export default function App() {
             <span className={`sb-dot ${studioStatus.connected ? "online" : ""}`} />
             <span>{studioStatus.label}</span>
           </button>
+
+          <ProxyNodePopover
+            proxyStatus={proxyStatus}
+            open={showProxyPopover}
+            onToggle={() => {
+              setShowProxyPopover((v) => !v);
+              setShowFleetPopover(false);
+              setShowUsagePopover(false);
+            }}
+            onClose={() => setShowProxyPopover(false)}
+            onRefreshStatus={refreshProxyStatus}
+            onSaveNetwork={handleSaveNetwork}
+            onOpenSettings={() => openSettingsTab("general")}
+            onToast={showToast}
+          />
 
           {(builds.steps.length > 0 || showAdvancedStatus) && (
             <button
