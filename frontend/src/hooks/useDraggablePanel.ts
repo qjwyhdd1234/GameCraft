@@ -1,0 +1,147 @@
+import React, { useEffect, useRef, useState } from "react";
+
+interface Offset {
+  x: number;
+  y: number;
+}
+
+interface UseDraggablePanelOptions {
+  storageKey: string;
+  containerRef?: React.RefObject<HTMLElement | null>;
+}
+
+/**
+ * Makes any floating canvas toolbar/card smoothly draggable inside its viewport bounds,
+ * persisting offset in localStorage and supporting double-click on the grip to reset.
+ */
+export function useDraggablePanel({ storageKey, containerRef }: UseDraggablePanelOptions) {
+  const [offset, setOffset] = useState<Offset>(() => {
+    try {
+      const raw = window.localStorage.getItem(`dc_panel_pos_${storageKey}`);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (typeof parsed?.x === "number" && typeof parsed?.y === "number") {
+          return { x: parsed.x, y: parsed.y };
+        }
+      }
+    } catch {}
+    return { x: 0, y: 0 };
+  });
+
+  const [dragging, setDragging] = useState(false);
+  const panelRef = useRef<HTMLDivElement | null>(null);
+  const offsetRef = useRef(offset);
+  offsetRef.current = offset;
+
+  const saveOffset = (next: Offset) => {
+    try {
+      window.localStorage.setItem(`dc_panel_pos_${storageKey}`, JSON.stringify(next));
+    } catch {}
+  };
+
+  const resetOffset = () => {
+    const zero = { x: 0, y: 0 };
+    offsetRef.current = zero;
+    setOffset(zero);
+    saveOffset(zero);
+  };
+
+  // Keep panel inside container on window resize
+  useEffect(() => {
+    const clampOnResize = () => {
+      const el = panelRef.current;
+      const box = containerRef?.current?.getBoundingClientRect();
+      if (!el || !box) return;
+      const cur = offsetRef.current;
+      const r = el.getBoundingClientRect();
+      let nx = cur.x;
+      let ny = cur.y;
+      if (r.left < box.left + 6) nx += box.left + 6 - r.left;
+      if (r.right > box.right - 6) nx -= r.right - (box.right - 6);
+      if (r.top < box.top + 6) ny += box.top + 6 - r.top;
+      if (r.bottom > box.bottom - 6) ny -= r.bottom - (box.bottom - 6);
+      if (Math.abs(nx - cur.x) > 1 || Math.abs(ny - cur.y) > 1) {
+        const clamped = { x: Math.round(nx), y: Math.round(ny) };
+        offsetRef.current = clamped;
+        setOffset(clamped);
+        saveOffset(clamped);
+      }
+    };
+    window.addEventListener("resize", clampOnResize);
+    return () => window.removeEventListener("resize", clampOnResize);
+  }, [storageKey]);
+
+  const onGripMouseDown = (e: React.MouseEvent) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+
+    const startX = e.clientX;
+    const startY = e.clientY;
+    const orig = { ...offsetRef.current };
+    const el = panelRef.current;
+    const panelRect = el?.getBoundingClientRect();
+    const boxRect = containerRef?.current?.getBoundingClientRect();
+
+    // Pre-compute allowable delta bounds around current position
+    let minDx = -9999;
+    let maxDx = 9999;
+    let minDy = -9999;
+    let maxDy = 9999;
+    if (panelRect && boxRect) {
+      minDx = boxRect.left + 6 - panelRect.left;
+      maxDx = boxRect.right - 6 - panelRect.right;
+      minDy = boxRect.top + 6 - panelRect.top;
+      maxDy = boxRect.bottom - 6 - panelRect.bottom;
+    }
+
+    setDragging(true);
+    let rafId: number | null = null;
+    let latestDx = 0;
+    let latestDy = 0;
+
+    const flush = () => {
+      rafId = null;
+      const cdx = Math.max(minDx, Math.min(maxDx, latestDx));
+      const cdy = Math.max(minDy, Math.min(maxDy, latestDy));
+      const next = { x: Math.round(orig.x + cdx), y: Math.round(orig.y + cdy) };
+      offsetRef.current = next;
+      setOffset(next);
+    };
+
+    const onMove = (mv: MouseEvent) => {
+      latestDx = mv.clientX - startX;
+      latestDy = mv.clientY - startY;
+      if (rafId === null) rafId = requestAnimationFrame(flush);
+    };
+
+    const onUp = () => {
+      if (rafId !== null) {
+        cancelAnimationFrame(rafId);
+        flush();
+      }
+      setDragging(false);
+      saveOffset(offsetRef.current);
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+    };
+
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+  };
+
+  return {
+    panelRef,
+    offset,
+    dragging,
+    resetOffset,
+    gripProps: {
+      onMouseDown: onGripMouseDown,
+      onDoubleClick: (e: React.MouseEvent) => {
+        e.stopPropagation();
+        resetOffset();
+      },
+      title: "按住拖动工具条位置 · 双击复位默认位置",
+    },
+  };
+}

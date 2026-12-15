@@ -1,0 +1,418 @@
+"""Cross-platform OS system proxy auto-detection & resilient HTTP client factory.
+
+Automatically inherits existing VPN / Clash / Surge / Shadowrocket / V2Ray system proxies:
+- macOS (`darwin`): parses `scutil --proxy` (HTTP / HTTPS / SOCKS + ExceptionsList) & env vars
+- Windows (`win32`): reads WinINet `Internet Settings` registry (`ProxyEnable`, `ProxyServer`) & env vars
+- Always bypasses proxy for loopback (`127.0.0.1`, `localhost`, `::1`) so local services never break
+- Bundles `certifi` CA roots so frozen macOS `.app` / Python.org installs never fail SSL verification
+- Supports HTTP, HTTPS, and SOCKS5 proxies natively (via `httpx[socks]` / `socksio`)
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import ssl
+import subprocess
+import sys
+from typing import Any
+from urllib.parse import urlparse
+import urllib.request
+
+import httpx
+
+try:
+    import certifi  # type: ignore
+except ImportError:  # pragma: no cover
+    certifi = None  # type: ignore
+
+try:
+    import socksio  # type: ignore
+
+    _SOCKS_SUPPORTED = True
+except ImportError:  # pragma: no cover
+    socksio = None  # type: ignore
+    _SOCKS_SUPPORTED = False
+
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "0.0.0.0"})
+_DEFAULT_NO_PROXY = "127.0.0.1,localhost,::1,.local"
+
+
+def _normalize_proxy_url(raw: str, default_scheme: str = "http") -> str:
+    s = (raw or "").strip()
+    if not s:
+        return ""
+    if "://" not in s:
+        s = f"{default_scheme}://{s}"
+    return s
+
+
+def _is_loopback_url(url: str) -> bool:
+    if not url:
+        return False
+    try:
+        host = (urlparse(url).hostname or "").strip().lower()
+        return host in _LOOPBACK_HOSTS or host.endswith(".local")
+    except Exception:
+        return False
+
+
+def _merge_no_proxy(*parts: str) -> str:
+    seen: list[str] = []
+    for raw in (*parts, _DEFAULT_NO_PROXY):
+        for item in re.split(r"[,;\s]+", raw or ""):
+            v = item.strip()
+            if v and v not in seen:
+                seen.append(v)
+    return ",".join(seen)
+
+
+def _parse_scutil_proxy_output(text: str) -> dict[str, Any]:
+    """Parse macOS `scutil --proxy` text output into structured HTTP/HTTPS/SOCKS URLs."""
+    kv: dict[str, str] = {}
+    exceptions: list[str] = []
+    in_exc = False
+    for line in (text or "").splitlines():
+        s = line.strip()
+        if s.startswith("ExceptionsList"):
+            in_exc = True
+            continue
+        if in_exc:
+            if s.startswith("}"):
+                in_exc = False
+                continue
+            m_ex = re.match(r"^\d+\s*:\s*(.+)$", s)
+            if m_ex:
+                exceptions.append(m_ex.group(1).strip())
+            continue
+        m = re.match(r"^([A-Za-z0-9_]+)\s*:\s*(.+)$", s)
+        if m:
+            kv[m.group(1)] = m.group(2).strip()
+
+    http_proxy = ""
+    https_proxy = ""
+    socks_proxy = ""
+
+    if kv.get("HTTPEnable") == "1" and kv.get("HTTPProxy"):
+        port = kv.get("HTTPPort") or "80"
+        http_proxy = f"http://{kv['HTTPProxy']}:{port}"
+    if kv.get("HTTPSEnable") == "1" and kv.get("HTTPSProxy"):
+        port = kv.get("HTTPSPort") or kv.get("HTTPPort") or "443"
+        https_proxy = f"http://{kv['HTTPSProxy']}:{port}"
+    if kv.get("SOCKSEnable") == "1" and kv.get("SOCKSProxy"):
+        port = kv.get("SOCKSPort") or "1080"
+        socks_proxy = f"socks5://{kv['SOCKSProxy']}:{port}"
+
+    return {
+        "httpProxy": http_proxy,
+        "httpsProxy": https_proxy,
+        "socksProxy": socks_proxy,
+        "noProxy": _merge_no_proxy(",".join(exceptions)),
+    }
+
+
+def _detect_macos_scutil_proxy() -> dict[str, Any]:
+    if sys.platform != "darwin":
+        return {"httpProxy": "", "httpsProxy": "", "socksProxy": "", "noProxy": _DEFAULT_NO_PROXY}
+    try:
+        cp = subprocess.run(
+            ["scutil", "--proxy"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=2.5,
+        )
+        if cp.returncode == 0 and cp.stdout:
+            return _parse_scutil_proxy_output(cp.stdout)
+    except Exception:
+        pass
+    return {"httpProxy": "", "httpsProxy": "", "socksProxy": "", "noProxy": _DEFAULT_NO_PROXY}
+
+
+def _detect_windows_registry_proxy() -> dict[str, Any]:
+    if sys.platform != "win32":
+        return {"httpProxy": "", "httpsProxy": "", "socksProxy": "", "noProxy": _DEFAULT_NO_PROXY}
+    try:
+        import winreg
+
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER,
+            r"Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+        ) as key:
+            enabled, _ = winreg.QueryValueEx(key, "ProxyEnable")
+            if int(enabled) != 1:
+                return {"httpProxy": "", "httpsProxy": "", "socksProxy": "", "noProxy": _DEFAULT_NO_PROXY}
+            server = ""
+            override = ""
+            try:
+                server, _ = winreg.QueryValueEx(key, "ProxyServer")
+            except OSError:
+                pass
+            try:
+                override, _ = winreg.QueryValueEx(key, "ProxyOverride")
+            except OSError:
+                pass
+
+        server_s = str(server or "").strip()
+        http_p = ""
+        https_p = ""
+        socks_p = ""
+        if "=" in server_s:
+            for part in server_s.split(";"):
+                if "=" not in part:
+                    continue
+                k, v = part.split("=", 1)
+                kl = k.strip().lower()
+                if kl == "http":
+                    http_p = _normalize_proxy_url(v, "http")
+                elif kl == "https":
+                    https_p = _normalize_proxy_url(v, "http")
+                elif kl in ("socks", "socks5"):
+                    socks_p = _normalize_proxy_url(v, "socks5")
+        elif server_s:
+            http_p = _normalize_proxy_url(server_s, "http")
+            https_p = http_p
+
+        no_p = str(override or "").replace("<local>", "localhost,127.0.0.1,::1")
+        return {
+            "httpProxy": http_p,
+            "httpsProxy": https_p,
+            "socksProxy": socks_p,
+            "noProxy": _merge_no_proxy(no_p),
+        }
+    except Exception:
+        return {"httpProxy": "", "httpsProxy": "", "socksProxy": "", "noProxy": _DEFAULT_NO_PROXY}
+
+
+def detect_system_proxy() -> dict[str, Any]:
+    """Inspect environment variables + OS system proxy settings (macOS scutil / Windows WinINet)."""
+    env_https = _normalize_proxy_url(os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy") or "")
+    env_http = _normalize_proxy_url(os.environ.get("HTTP_PROXY") or os.environ.get("http_proxy") or "")
+    env_all = _normalize_proxy_url(os.environ.get("ALL_PROXY") or os.environ.get("all_proxy") or "")
+    env_no = os.environ.get("NO_PROXY") or os.environ.get("no_proxy") or ""
+
+    os_info = (
+        _detect_macos_scutil_proxy()
+        if sys.platform == "darwin"
+        else _detect_windows_registry_proxy()
+        if sys.platform == "win32"
+        else {"httpProxy": "", "httpsProxy": "", "socksProxy": "", "noProxy": _DEFAULT_NO_PROXY}
+    )
+
+    # Also check Python stdlib fallback if OS native query returned empty
+    if not any((os_info["httpProxy"], os_info["httpsProxy"], os_info["socksProxy"])):
+        try:
+            gp = urllib.request.getproxies()
+            if gp.get("http"):
+                os_info["httpProxy"] = _normalize_proxy_url(gp["http"], "http")
+            if gp.get("https"):
+                os_info["httpsProxy"] = _normalize_proxy_url(gp["https"], "http")
+            if gp.get("socks"):
+                os_info["socksProxy"] = _normalize_proxy_url(gp["socks"], "socks5")
+        except Exception:
+            pass
+
+    # Prefer OS live proxy when it exists (so toggling VPN on/off updates immediately), falling back to env
+    http_p = os_info["httpProxy"] or env_http
+    https_p = os_info["httpsProxy"] or env_https or http_p
+    socks_p = os_info["socksProxy"] or (env_all if env_all.startswith("socks") else "")
+
+    # Prefer HTTP/HTTPS proxy over raw SOCKS when both are active (Clash/Surge exposes both on same port)
+    active = https_p or http_p or (socks_p if _SOCKS_SUPPORTED else "") or env_all
+    source = "none"
+    if any((os_info["httpsProxy"], os_info["httpProxy"], os_info["socksProxy"])):
+        source = "macos_scutil" if sys.platform == "darwin" else "windows_system" if sys.platform == "win32" else "os_system"
+    elif any((env_https, env_http, env_all)):
+        source = "env"
+
+    return {
+        "httpProxy": http_p,
+        "httpsProxy": https_p,
+        "socksProxy": socks_p,
+        "activeProxy": active,
+        "noProxy": _merge_no_proxy(os_info.get("noProxy", ""), env_no),
+        "source": source,
+        "socksSupported": _SOCKS_SUPPORTED,
+        "certifiPath": certifi.where() if certifi is not None else "",
+    }
+
+
+def resolve_proxy_settings(network_cfg: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Resolve effective proxy state from user network config + live OS system proxy."""
+    cfg = network_cfg or {}
+    mode = str(cfg.get("proxyMode") or "system").strip().lower()
+    if mode not in ("system", "manual", "direct"):
+        mode = "system"
+    sys_det = detect_system_proxy()
+    custom_no = str(cfg.get("noProxy") or "")
+
+    if mode == "direct":
+        return {
+            **sys_det,
+            "mode": "direct",
+            "effectiveProxy": "",
+            "effectiveNoProxy": _merge_no_proxy(custom_no),
+        }
+
+    if mode == "manual":
+        manual_url = _normalize_proxy_url(str(cfg.get("proxyUrl") or ""), "http")
+        return {
+            **sys_det,
+            "mode": "manual",
+            "effectiveProxy": manual_url,
+            "effectiveNoProxy": _merge_no_proxy(custom_no, sys_det.get("noProxy", "")),
+        }
+
+    return {
+        **sys_det,
+        "mode": "system",
+        "effectiveProxy": sys_det["activeProxy"],
+        "effectiveNoProxy": _merge_no_proxy(custom_no, sys_det.get("noProxy", "")),
+    }
+
+
+def apply_system_proxy_to_env(network_cfg: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Apply resolved proxy & certifi CA bundle into process env (safe for startup & config save)."""
+    st = resolve_proxy_settings(network_cfg)
+    if certifi is not None:
+        ca = certifi.where()
+        if ca and os.path.isfile(ca):
+            os.environ.setdefault("SSL_CERT_FILE", ca)
+            os.environ.setdefault("REQUESTS_CA_BUNDLE", ca)
+
+    os.environ["NO_PROXY"] = st["effectiveNoProxy"]
+    os.environ["no_proxy"] = st["effectiveNoProxy"]
+
+    if st["mode"] == "direct":
+        for k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
+            os.environ.pop(k, None)
+        return st
+
+    eff = st["effectiveProxy"]
+    if eff:
+        os.environ["HTTP_PROXY"] = st["httpProxy"] if (st["mode"] == "system" and st["httpProxy"]) else eff
+        os.environ["HTTPS_PROXY"] = eff
+        os.environ["http_proxy"] = os.environ["HTTP_PROXY"]
+        os.environ["https_proxy"] = eff
+        # Avoid leaving a raw socks5 ALL_PROXY if HTTP proxy is already set (prevents legacy CLI crashes)
+        if not eff.startswith("socks") and str(os.environ.get("ALL_PROXY", "")).startswith("socks"):
+            os.environ["ALL_PROXY"] = eff
+            os.environ["all_proxy"] = eff
+    return st
+
+
+def build_subprocess_env(network_cfg: dict[str, Any] | None = None) -> dict[str, str]:
+    """Return a subprocess env dict enriched with the LIVE system VPN/proxy and CA certs."""
+    st = resolve_proxy_settings(network_cfg)
+    env = os.environ.copy()
+    if certifi is not None:
+        ca = certifi.where()
+        if ca and os.path.isfile(ca):
+            env.setdefault("SSL_CERT_FILE", ca)
+            env.setdefault("REQUESTS_CA_BUNDLE", ca)
+    env["NO_PROXY"] = st["effectiveNoProxy"]
+    env["no_proxy"] = st["effectiveNoProxy"]
+
+    if st["mode"] == "direct":
+        for k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
+            env.pop(k, None)
+        return env
+
+    eff = st["effectiveProxy"]
+    if eff:
+        http_val = st["httpProxy"] if (st["mode"] == "system" and st["httpProxy"]) else eff
+        env["HTTP_PROXY"] = http_val
+        env["HTTPS_PROXY"] = eff
+        env["http_proxy"] = http_val
+        env["https_proxy"] = eff
+        if st["mode"] == "system" and st["socksProxy"] and not http_val:
+            env["ALL_PROXY"] = st["socksProxy"]
+            env["all_proxy"] = st["socksProxy"]
+    return env
+
+
+def _load_saved_network_cfg() -> dict[str, Any]:
+    try:
+        from ..config import ConfigStore
+
+        return dict(ConfigStore().load().get("network") or {})
+    except Exception:
+        return {}
+
+
+def _build_ssl_verify() -> Any:
+    if certifi is not None:
+        ca = certifi.where()
+        if ca and os.path.isfile(ca):
+            try:
+                return ssl.create_default_context(cafile=ca)
+            except Exception:
+                return True
+    return True
+
+
+def create_async_http_client(
+    *,
+    timeout: float | httpx.Timeout = 120.0,
+    target_url: str = "",
+    follow_redirects: bool = True,
+    network_cfg: dict[str, Any] | None = None,
+) -> httpx.AsyncClient:
+    """Create an httpx.AsyncClient that automatically follows OS/VPN proxy and bypasses loopback."""
+    verify: Any = _build_ssl_verify()
+    if _is_loopback_url(target_url):
+        return httpx.AsyncClient(
+            timeout=timeout,
+            follow_redirects=follow_redirects,
+            proxy=None,
+            trust_env=False,
+            verify=verify,
+        )
+
+    cfg = network_cfg if network_cfg is not None else _load_saved_network_cfg()
+    st = resolve_proxy_settings(cfg)
+    eff = st["effectiveProxy"]
+
+    if eff and eff.startswith("socks") and not _SOCKS_SUPPORTED:
+        raise RuntimeError(
+            f"检测到系统 SOCKS 代理 ({eff})，但当前环境缺少 socksio 依赖。请在终端执行 `pip install httpx[socks]` 或开启代理软件的 HTTP 代理端口。"
+        )
+
+    if st["mode"] == "direct" or not eff:
+        return httpx.AsyncClient(
+            timeout=timeout,
+            follow_redirects=follow_redirects,
+            proxy=None,
+            trust_env=False,
+            verify=verify,
+        )
+
+    return httpx.AsyncClient(
+        timeout=timeout,
+        follow_redirects=follow_redirects,
+        proxy=eff,
+        trust_env=False,
+        verify=verify,
+    )
+
+
+def format_network_error(exc: BaseException, target_url: str = "", network_cfg: dict[str, Any] | None = None) -> str:
+    """Convert raw network/proxy/SSL errors into actionable Chinese guidance."""
+    raw = str(exc).strip() or exc.__class__.__name__
+    cfg = network_cfg if network_cfg is not None else _load_saved_network_cfg()
+    st = resolve_proxy_settings(cfg)
+    eff = st["effectiveProxy"]
+    proxy_note = f"当前已自动走代理 `{eff}`" if eff else "当前未检测到系统代理（直连模式）"
+
+    lower = raw.lower()
+    if isinstance(exc, httpx.ProxyError) or "proxy" in lower:
+        return f"代理连接失败（{proxy_note}）：{raw}。请确认 VPN/代理客户端已启动，或在「设置 → 通用 → 网络代理」切换为手动代理/直连。"
+    if isinstance(exc, (httpx.ConnectTimeout, httpx.ReadTimeout, TimeoutError)) or "timed out" in lower:
+        return f"模型接口请求超时（{proxy_note}）：{raw}。如访问海外模型接口，请开启 VPN/系统代理后点击「重试」。"
+    if isinstance(exc, httpx.ConnectError) or "connection refused" in lower or "nodename nor servname" in lower or "getaddrinfo" in lower:
+        hint = "请确认 VPN 已连接或检查 API 地址是否正确。" if eff else "未检测到系统代理，若调用海外模型请开启 VPN 系统代理（开启后无需重启软件，直接点重试即可）。"
+        return f"无法连接到模型服务 {target_url or ''}（{proxy_note}）：{raw}。{hint}"
+    if "certificate_verify_failed" in lower or "ssl" in lower:
+        return f"SSL 证书校验失败（{proxy_note}）：{raw}。若使用了开启 HTTPS 解密的代理软件，请确认系统信任根证书或关闭代理 MITM 解密。"
+    return raw

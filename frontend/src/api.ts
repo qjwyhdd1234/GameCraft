@@ -12,6 +12,7 @@ import type {
   MapDirectorState,
   ModelCatalogGroup,
   ModelInfo,
+  NetworkProxyStatus,
   SearchFileItem,
   Session,
   SessionMemory,
@@ -368,7 +369,8 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
-  // GitCode Auto-Updater APIs
+  // GitCode Auto-Updater & Network Proxy APIs
+  getNetworkProxy: () => req<NetworkProxyStatus>("/api/network/proxy"),
   getUpdaterStatus: () => req<UpdaterState>("/api/updater/status"),
   checkUpdates: (payload?: { repo_url?: string; token?: string; branch?: string; include_prerelease?: boolean }) =>
     req<UpdaterState>("/api/updater/check", {

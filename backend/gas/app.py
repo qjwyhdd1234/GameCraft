@@ -57,6 +57,7 @@ from .engines.desktop_uia import WindowsUiaController
 from .engines.git_diff import inspect_workspace_git_diff
 from .engines.usage_tracker import collect_usage_snapshot
 from .engines.updater import get_update_manager
+from .engines.proxy import apply_system_proxy_to_env, format_network_error, resolve_proxy_settings
 from .engines.sam_engine import get_sam_status, is_sam_ready
 from .engines.spatial_3d import ground_2d_render_pick, inspect_glb_hierarchy, save_threejs_model_pick
 from .engines.spatial_studio import (
@@ -439,6 +440,11 @@ def create_app(
     async def health():
         return {"ok": True, "version": __version__}
 
+    @app.get("/api/network/proxy")
+    async def network_proxy_status():
+        cfg = cfg_store.load()
+        return {"ok": True, **resolve_proxy_settings(cfg.get("network"))}
+
     # -- Auto-Updater (GitCode Releases / version.json / git pull) --
     @app.get("/api/updater/status")
     async def updater_status():
@@ -482,7 +488,13 @@ def create_app(
 
     @app.patch("/api/config")
     async def patch_config(patch: dict[str, Any]):
-        return cfg_store.update(patch)
+        updated = cfg_store.update(patch)
+        if "network" in patch:
+            try:
+                apply_system_proxy_to_env(updated.get("network"))
+            except Exception:
+                pass
+        return updated
 
     @app.post("/api/projects")
     async def add_project(req: ProjectAddReq):
@@ -976,7 +988,7 @@ def create_app(
             except Exception as exc:
                 if my_seq == turn_seq:
                     try:
-                        await websocket.send_json({"type": "error", "error": str(exc)})
+                        await websocket.send_json({"type": "error", "error": format_network_error(exc)})
                     except Exception:
                         pass
 
@@ -1151,7 +1163,7 @@ def create_app(
             if isinstance(director.get("referenceCamera"), dict):
                 restore_cam = director["referenceCamera"]
             else:
-                preset = "hero_34"
+                preset = "current"
         elif req.parent_snapshot_id and req.restore_parent_camera:
             ps = store_db.get_snapshot(req.parent_snapshot_id)
             if ps and (ps.get("meta") or {}).get("camera"):

@@ -26,6 +26,7 @@ import {
   X,
 } from "lucide-react";
 import { api } from "./api";
+import type { DreamcraftDragItem } from "./dragBridge";
 import { BoardCanvasPane } from "./components/BoardCanvasPane";
 import { BuildsDrawer } from "./components/BuildsDrawer";
 import { ChatPane } from "./components/ChatPane";
@@ -51,6 +52,7 @@ import type {
   MapDirectorState,
   ModelCatalogGroup,
   ModelInfo,
+  NetworkConfig,
   Session,
   Snapshot,
   UpdaterConfig,
@@ -145,6 +147,7 @@ export default function App() {
   });
 
   const wsRef = useRef<WebSocket | null>(null);
+  const [wsReconnectTick, setWsReconnectTick] = useState(0);
   const toastTimerRef = useRef<number | null>(null);
   const toastExitTimerRef = useRef<number | null>(null);
   const [toastExiting, setToastExiting] = useState(false);
@@ -273,7 +276,7 @@ export default function App() {
     };
   }, []);
 
-  // Global IDE Keyboard Shortcuts (Ctrl+K, Ctrl+B, Ctrl+\, Ctrl+N)
+  // Global IDE Keyboard Shortcuts (Ctrl/Cmd+K, B, \, N) + Global Clipboard Screenshot Paste
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const mod = e.ctrlKey || e.metaKey;
@@ -293,8 +296,36 @@ export default function App() {
         handleCreateSession();
       }
     };
+    const onGlobalPaste = (e: ClipboardEvent) => {
+      const activeEl = document.activeElement as HTMLElement | null;
+      if (activeEl && (activeEl.tagName === "TEXTAREA" || activeEl.tagName === "INPUT" || activeEl.isContentEditable)) {
+        return;
+      }
+      const items = e.clipboardData?.items;
+      if (!items) return;
+      for (let i = 0; i < items.length; i++) {
+        if (items[i].type.startsWith("image/")) {
+          const f = items[i].getAsFile();
+          if (f) {
+            e.preventDefault();
+            const reader = new FileReader();
+            reader.onload = () => {
+              if (typeof reader.result === "string") {
+                handleUploadImage(reader.result, f.name || "剪贴板截图");
+              }
+            };
+            reader.readAsDataURL(f);
+            return;
+          }
+        }
+      }
+    };
     window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
+    window.addEventListener("paste", onGlobalPaste);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("paste", onGlobalPaste);
+    };
   }, [activeProjectId, config?.engine.provider]);
 
   // Resizable splitter between Chat & Workbench (rAF-throttled silky drag)
@@ -596,24 +627,29 @@ export default function App() {
     ws.onerror = () => {
       if (!cancelled) setSending(false);
     };
+    let reconnectTimer: number | null = null;
     ws.onclose = () => {
       if (!cancelled) {
         setSending((cur) => {
-          if (cur) showToast("与本地服务连接短暂断开，请重试发送");
+          if (cur) showToast("与本地服务连接短暂断开，正在自动重连…");
           return false;
         });
+        reconnectTimer = window.setTimeout(() => {
+          if (!cancelled) setWsReconnectTick((n) => n + 1);
+        }, 1800);
       }
     };
     wsRef.current = ws;
     return () => {
       cancelled = true;
+      if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
       if (tokenRafRef.current !== null) {
         cancelAnimationFrame(tokenRafRef.current);
         tokenRafRef.current = null;
       }
       ws.close();
     };
-  }, [activeSession?.id]);
+  }, [activeSession?.id, wsReconnectTick]);
 
   const dispatchTurn = async (
     text: string,
@@ -828,6 +864,29 @@ export default function App() {
   const handleSaveUpdater = async (patch: Partial<UpdaterConfig>) => {
     const updated = await api.patchConfig({ updater: patch });
     setConfig(updated);
+  };
+
+  const handleSaveNetwork = async (patch: Partial<NetworkConfig>) => {
+    const updated = await api.patchConfig({ network: patch });
+    setConfig(updated);
+  };
+
+  const handleDropCanvasItem = async (item: DreamcraftDragItem) => {
+    if (!item) return;
+    if (item.kind === "snapshot" && item.snapshotId) {
+      try {
+        const res = await api.pickSnapshot(item.snapshotId, { u: 0.5, v: 0.5, box: [0.02, 0.02, 0.98, 0.98], radius: 14 });
+        if (res.pick) {
+          handleAttachPick({ pick: res.pick, focusedPartPaths: [] });
+          showToast(`已将实机快照「${item.name}」拖入对话`);
+          return;
+        }
+      } catch {}
+    }
+    if (item.path) {
+      handleAddMentionFile(item.path);
+      showToast(`已拖入对话：@${item.name}`);
+    }
   };
 
   const openSettingsTab = (tab: "models" | "knowledge" | "general" | "workspaces" | "shortcuts" = "models") => {
@@ -1115,6 +1174,7 @@ export default function App() {
               onRemovePick={(id) => setAttachedPicks((prev) => prev.filter((p) => p.pick.id !== id))}
               onAddMentionFile={handleAddMentionFile}
               onRemoveMentionFile={(fp) => setMentionedFiles((prev) => prev.filter((x) => x !== fp))}
+              onDropCanvasItem={handleDropCanvasItem}
               onUploadImage={handleUploadImage}
               onOpenSnapshot={(snap) => {
                 setActiveSnapshot(snap);
@@ -1713,6 +1773,7 @@ export default function App() {
           onUpdaterStateChange={setUpdaterState}
           onSaveEngine={handleSaveEngine}
           onSaveUpdater={handleSaveUpdater}
+          onSaveNetwork={handleSaveNetwork}
           onSaveTheme={handleSaveTheme}
           onAddProject={async (root, name) => {
             const updated = await api.addProject(root, name);

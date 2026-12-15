@@ -12,6 +12,7 @@ import {
   Eye,
   EyeOff,
   Film,
+  GripVertical,
   Hand,
   Layers,
   Loader2,
@@ -28,6 +29,16 @@ import {
   X,
 } from "lucide-react";
 import { api } from "../api";
+import { setActiveDragItem, startNativeCanvasDrag } from "../dragBridge";
+import { useDraggablePanel } from "../hooks/useDraggablePanel";
+import {
+  alignClosedRing,
+  interpolateRingsToSvgPath,
+  resampleClosedPoly,
+  samplePointRing,
+  sampleRectPerimeter,
+  type Pt2,
+} from "../utils/contourMorph";
 import { PopoverMenu } from "./PopoverMenu";
 import type { AttachedPickDraft, MapDirectorState, Snapshot, SpatialPick, SpatialRegion } from "../types";
 
@@ -52,11 +63,11 @@ interface Props {
 }
 
 const CAMERA_PRESETS = [
+  { value: "current", label: "当前 Studio 镜头", sub: "默认按你正在看的角度直接抓拍" },
   { value: "reference_match", label: "对齐效果图机位", sub: "复原已锁定的对比视角，1:1 像素对照" },
   { value: "hero_34", label: "黄金 3/4 视角（防遮挡）", sub: "自动避开树冠与墙体，适合主场景展示" },
   { value: "eye_level", label: "玩家平视体验", sub: "人眼高度 Y+6.5，检查沉浸感与比例" },
   { value: "overview_45", label: "45° 全局鸟瞰", sub: "俯瞰整片地形起伏与动线布局" },
-  { value: "current", label: "当前 Studio 镜头", sub: "按你正在看的角度直接抓拍" },
 ];
 
 const PIN_QUICK_CHIPS = [
@@ -143,7 +154,7 @@ export const SpatialViewport: React.FC<Props> = ({
   studioConnected,
 }) => {
   const [tool, setTool] = useState<"select" | "pan">("select");
-  const [cameraPreset, setCameraPreset] = useState<string>("reference_match");
+  const [cameraPreset, setCameraPreset] = useState<string>("current");
   const [showRegions, setShowRegions] = useState(true);
   const [showAllOutlines, setShowAllOutlines] = useState(false);
   const [hoveredRegionId, setHoveredRegionId] = useState<string | null>(null);
@@ -270,6 +281,82 @@ export const SpatialViewport: React.FC<Props> = ({
   const frameRef = useRef<HTMLDivElement | null>(null);
   const pointerStartRef = useRef<{ clientX: number; clientY: number; u: number; v: number; dragging: boolean } | null>(null);
   const [dragBox, setDragBox] = useState<[number, number, number, number] | null>(null);
+  const [pendingMorphBox, setPendingMorphBox] = useState<[number, number, number, number] | null>(null);
+  const [morphPathD, setMorphPathD] = useState<string>("");
+  const [snapFlash, setSnapFlash] = useState(false);
+  const morphRafRef = useRef<number | null>(null);
+  const snapFlashTimerRef = useRef<number | null>(null);
+
+  const hudDrag = useDraggablePanel({ storageKey: "spatial_floating_hud", containerRef: stageRef });
+  const refineDrag = useDraggablePanel({ storageKey: "spatial_refine_bar", containerRef: stageRef });
+  const pinCardDrag = useDraggablePanel({ storageKey: "spatial_pin_card", containerRef: stageRef });
+
+  const stopMorphAnim = () => {
+    if (morphRafRef.current !== null) {
+      cancelAnimationFrame(morphRafRef.current);
+      morphRafRef.current = null;
+    }
+    if (snapFlashTimerRef.current !== null) {
+      window.clearTimeout(snapFlashTimerRef.current);
+      snapFlashTimerRef.current = null;
+    }
+    setMorphPathD("");
+    setPendingMorphBox(null);
+  };
+
+  useEffect(() => () => stopMorphAnim(), []);
+
+  const triggerContourMorph = (
+    targetPolys: Array<Array<[number, number]>>,
+    fromBox: [number, number, number, number] | null,
+    fromPt: [number, number],
+    onDone: () => void
+  ) => {
+    stopMorphAnim();
+    if (!Array.isArray(targetPolys) || targetPolys.length === 0) {
+      onDone();
+      return;
+    }
+    // Morph primary (largest) silhouette polygon smoothly from the dragged box or click ring
+    let primaryPoly = targetPolys[0];
+    let bestArea = polygonArea(primaryPoly);
+    for (let i = 1; i < targetPolys.length; i++) {
+      const a = polygonArea(targetPolys[i]);
+      if (a > bestArea) {
+        bestArea = a;
+        primaryPoly = targetPolys[i];
+      }
+    }
+    if (!primaryPoly || primaryPoly.length < 3) {
+      onDone();
+      return;
+    }
+
+    const SAMPLES = 72;
+    const dstRing: Pt2[] = resampleClosedPoly(primaryPoly as Pt2[], SAMPLES);
+    const rawSrc: Pt2[] = fromBox
+      ? sampleRectPerimeter(fromBox, SAMPLES)
+      : samplePointRing(fromPt[0], fromPt[1], 0.009, SAMPLES);
+    const srcRing = alignClosedRing(rawSrc, dstRing);
+    const durationMs = fromBox ? 480 : 270;
+    const t0 = performance.now();
+
+    const step = (now: number) => {
+      const t = Math.min(1, (now - t0) / durationMs);
+      setMorphPathD(interpolateRingsToSvgPath(srcRing, dstRing, t));
+      if (t < 1) {
+        morphRafRef.current = requestAnimationFrame(step);
+      } else {
+        morphRafRef.current = null;
+        setMorphPathD("");
+        setSnapFlash(true);
+        snapFlashTimerRef.current = window.setTimeout(() => setSnapFlash(false), 360);
+        onDone();
+      }
+    };
+    setMorphPathD(interpolateRingsToSvgPath(srcRing, dstRing, 0));
+    morphRafRef.current = requestAnimationFrame(step);
+  };
 
   const refUrl = mapDirector?.referenceUrl || "";
   const hasLockedCam = Boolean(mapDirector?.referenceCamera);
@@ -363,11 +450,31 @@ export const SpatialViewport: React.FC<Props> = ({
 
   useEffect(() => {
     const onDown = (e: KeyboardEvent) => {
-      if (e.code === "Space" && !["INPUT", "TEXTAREA"].includes((e.target as HTMLElement)?.tagName)) {
+      const tag = (e.target as HTMLElement)?.tagName;
+      const inEditable = tag === "INPUT" || tag === "TEXTAREA" || (e.target as HTMLElement)?.isContentEditable;
+      if (e.code === "Space" && !inEditable) {
         spaceDownRef.current = true;
       } else if (e.key === "Escape") {
         setShowToolsMenu(false);
         setRefineMode("none");
+        if (!inEditable) {
+          setShowPinCard(false);
+          setActivePick(null);
+          stopMorphAnim();
+        }
+      } else if ((e.key === "Backspace" || e.key === "Delete") && !inEditable) {
+        setActivePick((cur) => {
+          if (cur) {
+            setShowPinCard(false);
+            setRefineMode("none");
+            setPromptPoints([]);
+            setFocusedParts([]);
+            onToast("已取消选中的轮廓");
+          }
+          return null;
+        });
+      } else if (e.key === "0" && !inEditable && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        animateViewTo(1, 0, 0);
       }
     };
     const onUp = (e: KeyboardEvent) => {
@@ -398,17 +505,28 @@ export const SpatialViewport: React.FC<Props> = ({
 
   const runGroundPick = async (u: number, v: number, box: [number, number, number, number] | null = null) => {
     if (!activeSnapshot) return;
+    stopMorphAnim();
+    pinCardDrag.resetOffset();
+    if (box) setPendingMorphBox(box);
+    setShowPinCard(false);
     setGrounding(true);
     setError("");
     try {
       const res = await api.pickSnapshot(activeSnapshot.id, { u, v, box, radius: 14 });
+      setPendingMorphBox(null);
       setActivePick(res.pick);
       setPromptPoints([{ u, v, label: 1 }]);
       setRefineMode("none");
       setFocusedParts([]);
       setInlinePrompt("");
-      setShowPinCard(true);
+      const polys = res.pick?.anchor?.silhouette?.polygons || [];
+      if (polys.length > 0) {
+        triggerContourMorph(polys, box, [u, v], () => setShowPinCard(true));
+      } else {
+        setShowPinCard(true);
+      }
     } catch (err: any) {
+      setPendingMorphBox(null);
       setError(err?.message || "反查三维坐标失败");
     } finally {
       setGrounding(false);
@@ -912,9 +1030,11 @@ export const SpatialViewport: React.FC<Props> = ({
           </>
         )}
 
-        {/* Pixel-Hugging SVG Contour Silhouettes — Zero Interior Fill + Flowing Iridescent Light Ribbon */}
+        {/* Pixel-Hugging SVG Contour Silhouettes — Zero Interior Fill + Flowing Iridescent Light Ribbon + Magnetic Morph */}
         {compareMode !== "before_after" && (() => {
-          const activePathD = activePick && activeSilhouettePolys.length > 0 ? polygonsToSvgPath(activeSilhouettePolys) : "";
+          const finalPathD = activePick && activeSilhouettePolys.length > 0 ? polygonsToSvgPath(activeSilhouettePolys) : "";
+          const activePathD = morphPathD || finalPathD;
+          const isMorphing = Boolean(morphPathD);
           return (
             <svg className="silhouette-svg" viewBox="0 0 1000 1000" preserveAspectRatio="none">
               <defs>
@@ -971,11 +1091,11 @@ export const SpatialViewport: React.FC<Props> = ({
                 })}
 
               {activePathD && (
-                <g className={`silhouette-selected-group ${hoveringSelectedStroke ? "stroke-hovered" : ""}`}>
+                <g className={`silhouette-selected-group ${hoveringSelectedStroke ? "stroke-hovered" : ""} ${isMorphing ? "is-morphing" : ""} ${snapFlash ? "snap-flash" : ""}`}>
                   <path d={activePathD} fill="none" className="silhouette-ribbon-glow" stroke="url(#gas-rainbow-ribbon)" />
                   <path d={activePathD} fill="none" className="silhouette-ribbon-base" stroke="url(#gas-rainbow-ribbon)" />
                   <path d={activePathD} fill="none" pathLength={100} className="silhouette-ribbon-flow" stroke="url(#gas-rainbow-stream)" />
-                  {hoveringSelectedStroke && (
+                  {(hoveringSelectedStroke || snapFlash) && (
                     <path d={activePathD} fill="none" className="silhouette-ribbon-highlight" />
                   )}
                   {/* Wide stroke-only hit target: hover glows contour line, single left-click cancels contour, interior stays pass-through */}
@@ -1040,17 +1160,21 @@ export const SpatialViewport: React.FC<Props> = ({
           );
         })()}
 
-        {dragBox && (
-          <div
-            className="drag-rect"
-            style={{
-              left: `${dragBox[0] * 100}%`,
-              top: `${dragBox[1] * 100}%`,
-              width: `${(dragBox[2] - dragBox[0]) * 100}%`,
-              height: `${(dragBox[3] - dragBox[1]) * 100}%`,
-            }}
-          />
-        )}
+        {(dragBox || pendingMorphBox) && (() => {
+          const b = dragBox || pendingMorphBox!;
+          const isPending = !dragBox && Boolean(pendingMorphBox);
+          return (
+            <div
+              className={`drag-rect ${isPending ? "scanning" : ""}`}
+              style={{
+                left: `${b[0] * 100}%`,
+                top: `${b[1] * 100}%`,
+                width: `${(b[2] - b[0]) * 100}%`,
+                height: `${(b[3] - b[1]) * 100}%`,
+              }}
+            />
+          );
+        })()}
 
         {compareMode !== "before_after" && activePick && (
           <>
@@ -1081,20 +1205,28 @@ export const SpatialViewport: React.FC<Props> = ({
 
             {showPinCard && refineMode === "none" && (
               <div
-                className="pin-inline-card"
+                ref={pinCardDrag.panelRef}
+                className={`pin-inline-card ${pinCardDrag.dragging ? "is-panel-dragging" : ""}`}
                 style={{
                   left: activePick.u > 0.56 ? `calc(${activePick.u * 100}% - 16px)` : `calc(${activePick.u * 100}% + 16px)`,
                   top: `${activePick.v * 100}%`,
-                  transform: `translate(${activePick.u > 0.56 ? "-100%" : "0"}, ${activePick.v > 0.62 ? "-88%" : "-12%"}) scale(${1 / zoom})`,
+                  transform: `translate3d(${pinCardDrag.offset.x}px, ${pinCardDrag.offset.y}px, 0) translate(${activePick.u > 0.56 ? "-100%" : "0"}, ${activePick.v > 0.62 ? "-88%" : "-12%"}) scale(${1 / zoom})`,
                   transformOrigin: `${activePick.u > 0.56 ? "right" : "left"} ${activePick.v > 0.62 ? "bottom" : "top"}`,
                 }}
                 onMouseDown={(e) => e.stopPropagation()}
                 onMouseUp={(e) => e.stopPropagation()}
                 onClick={(e) => e.stopPropagation()}
               >
-                <div className="pin-inline-head">
-                  <span className="pin-inline-title">{targetLabel}</span>
-                  <button className="btn btn-ghost btn-icon sm" onClick={() => setShowPinCard(false)}>
+                <div className="pin-inline-head" style={{ cursor: "grab" }} {...pinCardDrag.gripProps}>
+                  <span style={{ display: "inline-flex", alignItems: "center", gap: 4, minWidth: 0 }}>
+                    <GripVertical size={11} style={{ color: "var(--ink-3)", flexShrink: 0 }} />
+                    <span className="pin-inline-title">{targetLabel}</span>
+                  </span>
+                  <button
+                    className="btn btn-ghost btn-icon sm"
+                    onMouseDown={(e) => e.stopPropagation()}
+                    onClick={() => setShowPinCard(false)}
+                  >
                     <X size={12} />
                   </button>
                 </div>
@@ -1229,7 +1361,7 @@ export const SpatialViewport: React.FC<Props> = ({
           </>
         )}
 
-        {(grounding || isolating || capturingMotion || verifyingPlay) && (
+        {(grounding || isolating || capturingMotion || verifyingPlay) && !pendingMorphBox && (
           <div className="spatial-busy-veil">
             <div className="spatial-busy-pill">
               <Loader2 size={15} className="spin" color="var(--cyan)" />
@@ -1534,7 +1666,15 @@ export const SpatialViewport: React.FC<Props> = ({
             )}
 
             {activePick && refineMode !== "none" && !decomposing && (
-              <div className="decompose-banner refine-floating-bar" onMouseDown={(e) => e.stopPropagation()}>
+              <div
+                ref={refineDrag.panelRef}
+                className={`decompose-banner refine-floating-bar ${refineDrag.dragging ? "is-panel-dragging" : ""}`}
+                style={{ transform: `translate3d(calc(-50% + ${refineDrag.offset.x}px), ${refineDrag.offset.y}px, 0)` }}
+                onMouseDown={(e) => e.stopPropagation()}
+              >
+                <span className="toolbar-drag-grip" {...refineDrag.gripProps}>
+                  <GripVertical size={12} />
+                </span>
                 {refining ? <Loader2 size={13} className="spin" color="var(--cyan)" /> : <Sparkles size={13} color="var(--cyan)" />}
                 <span>{refineMode === "add" ? "加选模式：左键加选 · 右键拖移视图" : "排除模式：左键扣除多余区域 · 右键拖移视图"}</span>
                 <div className="seg-pill" style={{ marginLeft: 4 }}>
@@ -1607,9 +1747,17 @@ export const SpatialViewport: React.FC<Props> = ({
               </div>
             )}
 
-            {/* Floating Bottom Tool + Reference Comparison HUD */}
+            {/* Draggable Floating Bottom Tool + Reference Comparison HUD */}
             {activeSnapshot && (
-              <div className="floating-hud">
+              <div
+                ref={hudDrag.panelRef}
+                className={`floating-hud ${hudDrag.dragging ? "is-panel-dragging" : ""}`}
+                style={{ transform: `translate3d(calc(-50% + ${hudDrag.offset.x}px), ${hudDrag.offset.y}px, 0)` }}
+                onMouseDown={(e) => e.stopPropagation()}
+              >
+                <span className="toolbar-drag-grip" {...hudDrag.gripProps}>
+                  <GripVertical size={12} />
+                </span>
                 <button
                   className={`hud-btn ${tool === "select" && compareMode !== "before_after" ? "active" : ""}`}
                   onClick={() => { if (compareMode === "before_after") setCompareMode("none"); setTool("select"); }}
@@ -1731,10 +1879,22 @@ export const SpatialViewport: React.FC<Props> = ({
                 <div
                   key={s.id}
                   className={`film-thumb ${activeSnapshot?.id === s.id ? "active" : ""}`}
+                  draggable
+                  onDragStart={(e) => {
+                    startNativeCanvasDrag(e, {
+                      path: s.meta?.sourcePath || s.image_path || s.title,
+                      name: s.title,
+                      kind: "snapshot",
+                      projectId,
+                      snapshotId: s.id,
+                      previewUrl: s.imageUrl,
+                    });
+                  }}
+                  onDragEnd={() => setActiveDragItem(null)}
                   onClick={() => onSelectSnapshot(s)}
-                  title={s.title}
+                  title={`${s.title} · 点击查看，拖入左侧对话框可直接引用`}
                 >
-                  <img src={s.imageUrl} alt={s.title} />
+                  <img src={s.imageUrl} alt={s.title} draggable={false} />
                   <div className="film-thumb-cap">{s.title}</div>
                 </div>
               ))}

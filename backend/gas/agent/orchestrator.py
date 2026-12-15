@@ -767,7 +767,7 @@ class AgentOrchestrator:
                                     project_id,
                                     title="冷眼评审精修后实机快照",
                                     restore_camera=ref_cam,
-                                    camera_preset="current" if ref_cam else "hero_34",
+                                    camera_preset="current",
                                 )
                                 executor.latest_snapshot_payload = payload
                                 executor.visual_verified = True
@@ -921,15 +921,37 @@ class AgentOrchestrator:
             )
 
         if mentioned_files:
-            file_blocks: list[str] = ["", "=== 用户通过 @ 引用的项目文件 ==="]
-            for rel in mentioned_files[:5]:
+            img_exts = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
+            model_exts = {".glb", ".gltf", ".fbx", ".obj", ".blend"}
+            file_blocks: list[str] = ["", "=== 用户拖入或通过 @ 引用的项目文件 ==="]
+            for rel in mentioned_files[:8]:
                 try:
                     fp = _safe_project_path(project_root, rel)
                     if fp.is_file():
-                        raw_txt = fp.read_text(encoding="utf-8", errors="replace")
-                        snippet = raw_txt[:4500]
-                        suffix = "\n... (已截断)" if len(raw_txt) > 4500 else ""
-                        file_blocks.append(f"--- 文件: {rel} ---\n{snippet}{suffix}")
+                        ext = fp.suffix.lower()
+                        if ext in img_exts:
+                            if fp not in attached_images:
+                                attached_images.append(fp)
+                            file_blocks.append(f"--- 参考图片: {rel} (已作为视觉图片附件传入，绝对路径: {fp}) ---")
+                        elif ext in model_exts:
+                            sz_kb = round(fp.stat().st_size / 1024.0, 1)
+                            extra = ""
+                            if ext == ".glb":
+                                try:
+                                    from ..engines.spatial_3d import inspect_glb_hierarchy
+
+                                    h = inspect_glb_hierarchy(fp)
+                                    names = [p.get("name") for p in (h.get("parts") or [])[:20] if p.get("name")]
+                                    if names:
+                                        extra = f" | 子网格: {', '.join(names)}"
+                                except Exception:
+                                    pass
+                            file_blocks.append(f"--- 3D 模型文件: {rel} ({sz_kb} KB, 绝对路径: {fp}{extra}) ---")
+                        else:
+                            raw_txt = fp.read_text(encoding="utf-8", errors="replace")
+                            snippet = raw_txt[:4500]
+                            suffix = "\n... (已截断)" if len(raw_txt) > 4500 else ""
+                            file_blocks.append(f"--- 文件: {rel} ---\n{snippet}{suffix}")
                 except Exception:
                     file_blocks.append(f"--- 文件: {rel} (引用路径) ---")
             enriched_prompt = f"{enriched_prompt}\n" + "\n".join(file_blocks)
@@ -1380,9 +1402,9 @@ class AgentOrchestrator:
                     payload = await capture_studio_spatial_snapshot(
                         self.studio_bridge,
                         project["id"],
-                        title="对齐机位实机快照" if ref_cam else ("修改后实机快照" if parent_snap_id else "Roblox Studio 实机快照"),
+                        title="对齐机位实机快照" if ref_cam else ("修改后实机快照" if parent_snap_id else "Roblox Studio 当前镜头实机快照"),
                         restore_camera=restore_cam,
-                        camera_preset="current" if restore_cam else "hero_34",
+                        camera_preset="current",
                     )
                     regions = payload["regions"]
                     if engine_cfg.get("autoDecomposeSnapshot", True):

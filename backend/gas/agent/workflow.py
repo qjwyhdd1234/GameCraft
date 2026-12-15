@@ -736,7 +736,7 @@ async def evaluate_hard_finish_gate(
                         project_id,
                         title="门禁对齐实机快照" if reference_camera else "门禁修改后实机快照",
                         restore_camera=reference_camera,
-                        camera_preset="current" if reference_camera else "hero_34",
+                        camera_preset="current",
                         target_path=target_path,
                     )
                     executor.latest_snapshot_payload = payload

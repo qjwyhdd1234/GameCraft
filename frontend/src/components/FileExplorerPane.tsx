@@ -14,6 +14,7 @@ import {
   RefreshCw,
 } from "lucide-react";
 import { api } from "../api";
+import { setActiveDragItem, startNativeCanvasDrag } from "../dragBridge";
 import type { FileReadResult, WorkspaceFile } from "../types";
 
 interface Props {
@@ -172,6 +173,19 @@ export const FileExplorerPane: React.FC<Props> = ({
               <div
                 key={f.path}
                 className={`file-row ${active ? "active" : ""}`}
+                draggable={!f.isDir}
+                onDragStart={(e) => {
+                  if (f.isDir) return;
+                  startNativeCanvasDrag(e, {
+                    path: f.path,
+                    name: f.name,
+                    kind: IMAGE_EXTS.has(f.ext) ? "image" : f.ext === ".glb" ? "model" : "file",
+                    projectId,
+                    previewUrl: IMAGE_EXTS.has(f.ext) ? api.thumbUrl(f.path, projectId, 240) : undefined,
+                  });
+                }}
+                onDragEnd={() => setActiveDragItem(null)}
+                title={f.isDir ? f.path : `${f.path} · 点击预览，拖入左侧对话框即可引用`}
                 onClick={() => {
                   if (f.isDir) {
                     setFilter("");

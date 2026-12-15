@@ -104,7 +104,7 @@ class TestGitCodeUpdater(unittest.TestCase):
                     return _FakeResponse(200, fake_release)
                 return _FakeResponse(404, {})
 
-        with mock.patch("gas.engines.updater.httpx.AsyncClient", _MockClient):
+        with mock.patch("gas.engines.updater.create_async_http_client", return_value=_MockClient()):
             res = asyncio.run(check_for_updates(repo_url="https://gitcode.com/alice/dreamcraft-studio"))
             self.assertTrue(res["ok"])
             self.assertTrue(res["hasUpdate"])
@@ -128,7 +128,7 @@ class TestGitCodeUpdater(unittest.TestCase):
                     return _FakeResponse(200, {"version": "1.0.5", "notes": "热修复版本"})
                 return _FakeResponse(404, {})
 
-        with mock.patch("gas.engines.updater.httpx.AsyncClient", _MockClient):
+        with mock.patch("gas.engines.updater.create_async_http_client", return_value=_MockClient()):
             res = asyncio.run(check_for_updates(repo_url="https://gitcode.com/alice/dreamcraft-studio"))
             self.assertTrue(res["ok"])
             self.assertTrue(res["hasUpdate"])

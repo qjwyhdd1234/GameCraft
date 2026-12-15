@@ -157,6 +157,11 @@ def default_config() -> dict[str, Any]:
             "includePrerelease": False,
             "lastCheckedAt": 0,
         },
+        "network": {
+            "proxyMode": "system",
+            "proxyUrl": "",
+            "noProxy": "127.0.0.1,localhost,::1",
+        },
     }
 
 

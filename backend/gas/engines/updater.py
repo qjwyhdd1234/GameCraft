@@ -30,6 +30,7 @@ import httpx
 
 from .. import __version__
 from ..config import APP_DATA_DIR, bundle_root
+from .proxy import create_async_http_client
 
 UPDATES_DIR = APP_DATA_DIR / "updates"
 
@@ -299,7 +300,7 @@ async def check_for_updates(
     params = {"access_token": token.strip()} if (provider in ("gitcode", "gitee") and token.strip()) else {}
 
     last_err = ""
-    async with httpx.AsyncClient(timeout=14.0, follow_redirects=True) as client:
+    async with create_async_http_client(timeout=14.0, target_url=canonical, follow_redirects=True) as client:
         # 1. Try Releases API
         release_urls: list[str] = []
         if provider == "gitcode":
@@ -543,7 +544,11 @@ class UpdateManager:
             parsed = parse_repo_url(str(check_res.get("repoUrl") or ""))
             headers = _build_auth_headers(parsed["provider"] if parsed else "gitcode", token)
 
-            async with httpx.AsyncClient(timeout=httpx.Timeout(20.0, read=120.0), follow_redirects=True) as client:
+            async with create_async_http_client(
+                timeout=httpx.Timeout(20.0, read=120.0),
+                target_url=dl_url,
+                follow_redirects=True,
+            ) as client:
                 async with client.stream("GET", dl_url, headers=headers) as resp:
                     if resp.status_code != 200:
                         raise RuntimeError(f"下载失败：HTTP {resp.status_code}")

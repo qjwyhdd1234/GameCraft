@@ -29,6 +29,8 @@ import type {
   EffortLevel,
   EngineConfig,
   KnowledgeBundle,
+  NetworkConfig,
+  NetworkProxyStatus,
   UpdaterConfig,
   UpdaterState,
 } from "../types";
@@ -42,6 +44,7 @@ interface Props {
   onUpdaterStateChange?: (st: UpdaterState) => void;
   onSaveEngine: (patch: Partial<EngineConfig>) => Promise<void>;
   onSaveUpdater?: (patch: Partial<UpdaterConfig>) => Promise<void>;
+  onSaveNetwork?: (patch: Partial<NetworkConfig>) => Promise<void>;
   onSaveTheme?: (theme: "system" | "light" | "dark") => Promise<void>;
   onAddProject: (root: string, name: string) => Promise<void>;
   onSwitchProject: (projectId: string) => Promise<void>;
@@ -106,6 +109,7 @@ export const SettingsModal: React.FC<Props> = ({
   onUpdaterStateChange,
   onSaveEngine,
   onSaveUpdater,
+  onSaveNetwork,
   onSaveTheme,
   onAddProject,
   onSwitchProject,
@@ -175,6 +179,26 @@ export const SettingsModal: React.FC<Props> = ({
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [applyingUpdate, setApplyingUpdate] = useState(false);
 
+  const netInit = config.network || {};
+  const [proxyMode, setProxyMode] = useState<"system" | "manual" | "direct">(
+    netInit.proxyMode === "manual" || netInit.proxyMode === "direct" ? netInit.proxyMode : "system"
+  );
+  const [proxyUrl, setProxyUrl] = useState(netInit.proxyUrl || "");
+  const [proxyStatus, setProxyStatus] = useState<NetworkProxyStatus | null>(null);
+  const [loadingProxy, setLoadingProxy] = useState(false);
+
+  const refreshProxyStatus = async () => {
+    setLoadingProxy(true);
+    try {
+      const st = await api.getNetworkProxy();
+      setProxyStatus(st);
+    } catch {
+      setProxyStatus(null);
+    } finally {
+      setLoadingProxy(false);
+    }
+  };
+
   useEffect(() => {
     if (updaterState) setLocalUpdState(updaterState);
   }, [updaterState]);
@@ -185,6 +209,7 @@ export const SettingsModal: React.FC<Props> = ({
       setLocalUpdState(st);
       onUpdaterStateChange?.(st);
     }).catch(() => {});
+    refreshProxyStatus();
   }, [tab]);
 
   useEffect(() => {
@@ -427,6 +452,13 @@ export const SettingsModal: React.FC<Props> = ({
           branch: updBranch.trim() || "main",
           token: updToken.trim(),
         });
+      }
+      if (onSaveNetwork) {
+        await onSaveNetwork({
+          proxyMode,
+          proxyUrl: proxyUrl.trim(),
+        });
+        refreshProxyStatus();
       }
       setStatusMsg({ ok: true, text: "已保存设置" });
     } catch (e: any) {
@@ -926,6 +958,65 @@ export const SettingsModal: React.FC<Props> = ({
                           onChange={(e) => setUpdToken(e.target.value)}
                         />
                       </div>
+                    </div>
+                  )}
+                </div>
+
+                {/* System / VPN Proxy Auto-Inheritance */}
+                <div className="setting-row" style={{ flexDirection: "column", alignItems: "stretch", gap: 8 }}>
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
+                    <div>
+                      <div className="setting-row-title" style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                        <span>网络代理（自动跟随系统 / VPN）</span>
+                        {proxyStatus?.effectiveProxy ? (
+                          <span className="update-badge-inline mono">{proxyStatus.effectiveProxy}</span>
+                        ) : (
+                          <span className="model-badge-mini">直连</span>
+                        )}
+                      </div>
+                      <div className="setting-row-desc">
+                        默认自动读取 macOS / Windows 系统代理与 VPN（无需重启），同时自动放行 127.0.0.1 本地服务
+                      </div>
+                    </div>
+                    <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+                      <div className="seg-pill">
+                        {(
+                          [
+                            ["system", "跟随系统"],
+                            ["manual", "手动"],
+                            ["direct", "直连"],
+                          ] as const
+                        ).map(([val, lbl]) => (
+                          <button
+                            key={val}
+                            type="button"
+                            className={proxyMode === val ? "active" : ""}
+                            onClick={() => setProxyMode(val)}
+                          >
+                            {lbl}
+                          </button>
+                        ))}
+                      </div>
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-icon sm"
+                        onClick={refreshProxyStatus}
+                        title="重新探测系统/VPN 代理"
+                      >
+                        <RefreshCw size={12} className={loadingProxy ? "spin" : ""} />
+                      </button>
+                    </div>
+                  </div>
+
+                  {proxyMode === "manual" && (
+                    <div className="field">
+                      <label>代理地址（支持 http:// 与 socks5://）</label>
+                      <input
+                        className="input mono"
+                        placeholder="http://127.0.0.1:7890"
+                        value={proxyUrl}
+                        onChange={(e) => setProxyUrl(e.target.value)}
+                      />
                     </div>
                   )}
                 </div>

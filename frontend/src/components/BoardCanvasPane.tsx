@@ -7,6 +7,7 @@ import {
   Crosshair,
   FileText,
   Globe,
+  GripVertical,
   Hand,
   Maximize,
   Minus,
@@ -22,6 +23,15 @@ import {
   X,
 } from "lucide-react";
 import { api } from "../api";
+import {
+  isPointOverChatPane,
+  notifyPointerDragChat,
+  notifyPointerDropChat,
+  setActiveDragItem,
+  startNativeCanvasDrag,
+  type DreamcraftDragItem,
+} from "../dragBridge";
+import { useDraggablePanel } from "../hooks/useDraggablePanel";
 import { PopoverMenu } from "./PopoverMenu";
 import type { GenexBoardData, GenexBoardItem, GenexSticky } from "../types";
 
@@ -195,9 +205,86 @@ export const BoardCanvasPane: React.FC<Props> = ({
   const fittedToggleRef = useRef(false);
 
   const panStartRef = useRef<{ mx: number; my: number; cx: number; cy: number } | null>(null);
-  const dragCardRef = useRef<{ path: string; mx: number; my: number; ox: number; oy: number; lastPos: { x: number; y: number } } | null>(null);
+  const dragCardRef = useRef<{
+    path: string;
+    item: DreamcraftDragItem;
+    mx: number;
+    my: number;
+    ox: number;
+    oy: number;
+    lastPos: { x: number; y: number };
+    overChat: boolean;
+  } | null>(null);
   const dragStickyRef = useRef<{ id: string; mx: number; my: number; ox: number; oy: number; lastPos: { x: number; y: number } } | null>(null);
   const [localPlaces, setLocalPlaces] = useState<Record<string, { x: number; y: number }>>({});
+  const [pointerGhost, setPointerGhost] = useState<{ x: number; y: number; name: string } | null>(null);
+
+  const dockDrag = useDraggablePanel({ storageKey: `board_dock_${kind}`, containerRef: vpRef });
+  const tellDrag = useDraggablePanel({ storageKey: `board_tell_${kind}`, containerRef: vpRef });
+
+  const buildDragItem = (item: GenexBoardItem): DreamcraftDragItem => {
+    const isImg = IMG_EXTS.has(item.ext);
+    const is3d = MODEL_EXTS.has(item.ext);
+    return {
+      path: item.path,
+      name: item.name,
+      kind: isImg ? "image" : is3d ? "model" : "file",
+      projectId,
+      previewUrl: isImg
+        ? api.thumbUrl(item.path, projectId, 240)
+        : item.previewImage
+          ? api.thumbUrl(item.previewImage, projectId, 240)
+          : undefined,
+    };
+  };
+
+  // Global window listeners while dragging a canvas card so dragging across the divider into ChatPane never breaks!
+  useEffect(() => {
+    if (!draggingCardPath) return;
+    const onWinMove = (ev: MouseEvent) => {
+      const d = dragCardRef.current;
+      if (!d) return;
+      if (isPointOverChatPane(ev.clientX, ev.clientY)) {
+        if (!d.overChat) {
+          d.overChat = true;
+          setSnapGuides([]);
+          notifyPointerDragChat(d.item);
+        }
+        setPointerGhost({ x: ev.clientX, y: ev.clientY, name: d.item.name });
+        return;
+      }
+      if (d.overChat) {
+        d.overChat = false;
+        notifyPointerDragChat(null);
+        setPointerGhost(null);
+      }
+    };
+    const onWinUp = (ev: MouseEvent) => {
+      const d = dragCardRef.current;
+      if (!d) return;
+      const droppedOnChat = d.overChat || isPointOverChatPane(ev.clientX, ev.clientY);
+      dragCardRef.current = null;
+      setDraggingCardPath(null);
+      setSnapGuides([]);
+      notifyPointerDragChat(null);
+      setPointerGhost(null);
+      if (droppedOnChat) {
+        // Restore card to its original canvas spot and attach file to ChatPane
+        setLocalPlaces((prev) => ({ ...prev, [d.path]: { x: d.ox, y: d.oy } }));
+        notifyPointerDropChat(d.item);
+        return;
+      }
+      if (d.lastPos && (d.lastPos.x !== d.ox || d.lastPos.y !== d.oy)) {
+        onPatchBoard({ path: d.path, place: d.lastPos });
+      }
+    };
+    window.addEventListener("mousemove", onWinMove);
+    window.addEventListener("mouseup", onWinUp);
+    return () => {
+      window.removeEventListener("mousemove", onWinMove);
+      window.removeEventListener("mouseup", onWinUp);
+    };
+  }, [draggingCardPath]);
   const [localStickyPos, setLocalStickyPos] = useState<Record<string, { x: number; y: number }>>({});
   const [vpSize, setVpSize] = useState<{ w: number; h: number }>({ w: 960, h: 680 });
   const autoFittedRef = useRef(false);
@@ -684,6 +771,7 @@ export const BoardCanvasPane: React.FC<Props> = ({
     const scale = camRef.current.scale;
     if (dragCardRef.current) {
       const d = dragCardRef.current;
+      if (d.overChat) return;
       const rawX = d.ox + (e.clientX - d.mx) / scale;
       const rawY = d.oy + (e.clientY - d.my) / scale;
       const snapped = computeMagneticSnap(d.path, rawX, rawY);
@@ -721,13 +809,8 @@ export const BoardCanvasPane: React.FC<Props> = ({
 
   const onStageMouseUp = () => {
     if (dragCardRef.current) {
-      const d = dragCardRef.current;
-      dragCardRef.current = null;
-      setDraggingCardPath(null);
-      setSnapGuides([]);
-      if (d.lastPos && (d.lastPos.x !== d.ox || d.lastPos.y !== d.oy)) {
-        onPatchBoard({ path: d.path, place: d.lastPos });
-      }
+      // Handled globally by window mouseup listener so cross-pane drag to ChatPane completes cleanly
+      return;
     }
     if (dragStickyRef.current) {
       const d = dragStickyRef.current;
@@ -842,9 +925,18 @@ export const BoardCanvasPane: React.FC<Props> = ({
             e.stopPropagation();
             stopCamAnim();
             setDraggingCardPath(item.path);
-            dragCardRef.current = { path: item.path, mx: e.clientX, my: e.clientY, ox: pos.x, oy: pos.y, lastPos: pos };
+            dragCardRef.current = {
+              path: item.path,
+              item: buildDragItem(item),
+              mx: e.clientX,
+              my: e.clientY,
+              ox: pos.x,
+              oy: pos.y,
+              lastPos: pos,
+              overChat: false,
+            };
           }}
-          title={item.path}
+          title={`${item.path} · 拖动排版，拖到左侧对话框可直接引用`}
         >
           <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", fontWeight: 550, color: "var(--ink)", flex: 1 }}>
             {cleanName}
@@ -862,7 +954,17 @@ export const BoardCanvasPane: React.FC<Props> = ({
           </button>
         </div>
 
-        <div className="board-card-media" onClick={() => handleOpenItem(item, indexInFiltered)}>
+        <div
+          className="board-card-media"
+          draggable
+          onDragStart={(e) => {
+            e.stopPropagation();
+            startNativeCanvasDrag(e, buildDragItem(item));
+          }}
+          onDragEnd={() => setActiveDragItem(null)}
+          onClick={() => handleOpenItem(item, indexInFiltered)}
+          title="点击放大查看 · 直接拖入左侧对话框即可引用"
+        >
           {renderCardMedia(item, false)}
         </div>
 
@@ -1146,8 +1248,16 @@ export const BoardCanvasPane: React.FC<Props> = ({
           </div>
         )}
 
-        {/* Bottom-Left Infinite Canvas Tool Dock: 移动 | 便利贴 | - 88% + | 整理 | 聚焦最新 | 全景 */}
-        <div className="genex-dock-left">
+        {/* Bottom-Left Draggable Infinite Canvas Tool Dock */}
+        <div
+          ref={dockDrag.panelRef}
+          className={`genex-dock-left ${dockDrag.dragging ? "is-panel-dragging" : ""}`}
+          style={{ transform: `translate3d(${dockDrag.offset.x}px, ${dockDrag.offset.y}px, 0)` }}
+          onMouseDown={(e) => e.stopPropagation()}
+        >
+          <span className="toolbar-drag-grip" {...dockDrag.gripProps}>
+            <GripVertical size={12} />
+          </span>
           {kind === "design" && (
             <>
               <button className={`hud-btn ${tool === "move" ? "active" : ""}`} onClick={() => setTool("move")}>
@@ -1199,13 +1309,27 @@ export const BoardCanvasPane: React.FC<Props> = ({
           )}
         </div>
 
-        {/* Bottom-Right Unsent Feedback Sync Pill */}
-        <div className="genex-tell-right">
+        {/* Bottom-Right Draggable Unsent Feedback Sync Pill */}
+        <div
+          ref={tellDrag.panelRef}
+          className={`genex-tell-right ${tellDrag.dragging ? "is-panel-dragging" : ""}`}
+          style={{ transform: `translate3d(${tellDrag.offset.x}px, ${tellDrag.offset.y}px, 0)` }}
+          onMouseDown={(e) => e.stopPropagation()}
+        >
+          <span className="toolbar-drag-grip" {...tellDrag.gripProps}>
+            <GripVertical size={12} />
+          </span>
           <span>{unsentCount > 0 ? `${unsentCount} 项未发送` : "标注或贴便利贴后同步"}</span>
           <button className="btn btn-primary btn-sm" onClick={handleTellAI}>
             <Send size={11} /> 告诉 AI
           </button>
         </div>
+
+        {pointerGhost && (
+          <div className="canvas-drag-ghost" style={{ left: pointerGhost.x + 14, top: pointerGhost.y + 12 }}>
+            <span>松开加入对话 · {pointerGhost.name}</span>
+          </div>
+        )}
       </div>
 
       {/* Genex Lightbox with ← / → Prev/Next Navigation */}

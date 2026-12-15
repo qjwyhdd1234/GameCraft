@@ -435,14 +435,14 @@ class LocalToolExecutor:
             return {"ok": True, "result": res}
 
         if name == "studio_capture_snapshot":
-            preset = str(args.get("preset") or ("reference_match" if self.reference_camera else "hero_34"))
+            preset = str(args.get("preset") or ("reference_match" if self.reference_camera else "current"))
             restore_cam = self.reference_camera if (preset == "reference_match" and self.reference_camera) else None
             snap = await capture_studio_spatial_snapshot(
                 self.studio_bridge,
                 self.project_id,
                 title=str(args.get("title") or "Roblox Studio 实机快照"),
                 restore_camera=restore_cam,
-                camera_preset="current" if restore_cam else preset,
+                camera_preset="current" if (restore_cam or preset == "reference_match") else preset,
                 target_path=str(args.get("target_path") or ""),
             )
             self.latest_snapshot_payload = snap

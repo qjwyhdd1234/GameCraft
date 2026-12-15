@@ -352,6 +352,13 @@ def _set_windows_app_id(app_id: str = "DreamcraftStudio.Desktop.App.1") -> None:
 def main(argv: list[str] | None = None) -> None:
     _ensure_stdio()
     _ensure_macos_path()
+    try:
+        from .config import ConfigStore
+        from .engines.proxy import apply_system_proxy_to_env
+
+        apply_system_proxy_to_env(ConfigStore().load().get("network"))
+    except Exception:
+        pass
     _set_windows_app_id()
     parser = argparse.ArgumentParser(prog="game-agent-studio")
     parser.add_argument("--port", type=int, default=47890)

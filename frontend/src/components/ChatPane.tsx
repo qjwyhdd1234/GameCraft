@@ -36,6 +36,13 @@ import {
   Zap,
 } from "lucide-react";
 import { api } from "../api";
+import {
+  POINTER_DRAG_CHAT_EVENT,
+  POINTER_DROP_CHAT_EVENT,
+  readNativeCanvasDrag,
+  setActiveDragItem,
+  type DreamcraftDragItem,
+} from "../dragBridge";
 import { ModelPicker } from "./ModelPicker";
 import { PopoverMenu } from "./PopoverMenu";
 import type {
@@ -87,6 +94,7 @@ interface Props {
   onRemovePick: (pickId: string) => void;
   onAddMentionFile: (path: string) => void;
   onRemoveMentionFile: (path: string) => void;
+  onDropCanvasItem?: (item: DreamcraftDragItem) => void;
   onUploadImage: (dataUrl: string, title?: string) => void;
   onOpenSnapshot: (snap: Snapshot) => void;
   onOpenMapWizard?: () => void;
@@ -299,6 +307,7 @@ export const ChatPane: React.FC<Props> = ({
   onRemovePick,
   onAddMentionFile,
   onRemoveMentionFile,
+  onDropCanvasItem,
   onUploadImage,
   onOpenSnapshot,
   onOpenMapWizard,
@@ -318,6 +327,10 @@ export const ChatPane: React.FC<Props> = ({
   const [mentionItems, setMentionItems] = useState<SearchFileItem[]>([]);
   const [popupIdx, setPopupIdx] = useState(0);
   const [dragOver, setDragOver] = useState(false);
+  const [pointerDropItem, setPointerDropItem] = useState<DreamcraftDragItem | null>(null);
+  const [histCursor, setHistCursor] = useState<number>(-1);
+  const draftBeforeHistRef = useRef<string>("");
+  const dragDepthRef = useRef(0);
   const [elapsedSec, setElapsedSec] = useState(0);
   const [showScrollBottom, setShowScrollBottom] = useState(false);
   const [speedGlider, setSpeedGlider] = useState<{ left: number; width: number }>({ left: 0, width: 0 });
@@ -357,6 +370,54 @@ export const ChatPane: React.FC<Props> = ({
     const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
     setShowScrollBottom(dist > 180);
   };
+
+  // Auto-grow composer textarea smoothly up to 168px (like Cursor / Claude Code)
+  useEffect(() => {
+    const ta = textareaRef.current;
+    if (!ta) return;
+    ta.style.height = "auto";
+    ta.style.height = `${Math.max(44, Math.min(168, ta.scrollHeight))}px`;
+  }, [input]);
+
+  // Listen to cross-pane 2D canvas pointer drag/drop events
+  const dropCanvasRef = useRef(onDropCanvasItem);
+  dropCanvasRef.current = onDropCanvasItem;
+  const addMentionRef = useRef(onAddMentionFile);
+  addMentionRef.current = onAddMentionFile;
+  const toastRef = useRef(onToast);
+  toastRef.current = onToast;
+
+  useEffect(() => {
+    const onDragEv = (e: Event) => {
+      const detail = (e as CustomEvent<DreamcraftDragItem | null>).detail || null;
+      setPointerDropItem(detail);
+    };
+    const onDropEv = (e: Event) => {
+      const item = (e as CustomEvent<DreamcraftDragItem>).detail;
+      setPointerDropItem(null);
+      if (!item) return;
+      if (dropCanvasRef.current) {
+        dropCanvasRef.current(item);
+      } else if (item.path) {
+        addMentionRef.current(item.path);
+        toastRef.current(`已拖入对话：@${item.name}`);
+      }
+      textareaRef.current?.focus();
+    };
+    window.addEventListener(POINTER_DRAG_CHAT_EVENT, onDragEv);
+    window.addEventListener(POINTER_DROP_CHAT_EVENT, onDropEv);
+    return () => {
+      window.removeEventListener(POINTER_DRAG_CHAT_EVENT, onDragEv);
+      window.removeEventListener(POINTER_DROP_CHAT_EVENT, onDropEv);
+    };
+  }, []);
+
+  const userHistory = useMemo(
+    () => messages.filter((m) => m.role === "user" && m.content.trim()).map((m) => m.content),
+    [messages]
+  );
+  const isMacPlatform = useMemo(() => /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent), []);
+  const modKeyLabel = isMacPlatform ? "⌘" : "Ctrl+";
 
   useEffect(() => {
     const el = feedRef.current;
@@ -441,7 +502,22 @@ export const ChatPane: React.FC<Props> = ({
 
   const handleDrop = (e: React.DragEvent) => {
     e.preventDefault();
+    dragDepthRef.current = 0;
     setDragOver(false);
+
+    const canvasItem = readNativeCanvasDrag(e);
+    setActiveDragItem(null);
+    if (canvasItem) {
+      if (onDropCanvasItem) {
+        onDropCanvasItem(canvasItem);
+      } else {
+        onAddMentionFile(canvasItem.path);
+        onToast(`已拖入对话：@${canvasItem.name}`);
+      }
+      textareaRef.current?.focus();
+      return;
+    }
+
     const files = e.dataTransfer?.files;
     if (!files || !files.length) return;
     for (let i = 0; i < files.length; i++) {
@@ -460,6 +536,7 @@ export const ChatPane: React.FC<Props> = ({
 
   const selectSlash = (item: (typeof SLASH_COMMANDS)[number]) => {
     setInput("");
+    setHistCursor(-1);
     setPopupKind("none");
     onQuickAction(item.action);
   };
@@ -480,6 +557,7 @@ export const ChatPane: React.FC<Props> = ({
       return;
     }
     setInput("");
+    setHistCursor(-1);
     setPopupKind("none");
     if (sending) {
       if (!forceQueue && onSteerLive) {
@@ -523,6 +601,36 @@ export const ChatPane: React.FC<Props> = ({
       }
     }
 
+    // Terminal / Claude Code style Up/Down prompt history recall when caret is on first/last line
+    if (e.key === "ArrowUp" && !e.shiftKey && !e.ctrlKey && !e.metaKey && userHistory.length > 0) {
+      const ta = e.currentTarget;
+      const atStart = ta.selectionStart === 0 && ta.selectionEnd === 0;
+      if (input.length === 0 || (histCursor >= 0 && atStart)) {
+        e.preventDefault();
+        if (histCursor < 0) draftBeforeHistRef.current = input;
+        const nextIdx = histCursor < 0 ? userHistory.length - 1 : Math.max(0, histCursor - 1);
+        setHistCursor(nextIdx);
+        setInput(userHistory[nextIdx]);
+        return;
+      }
+    }
+    if (e.key === "ArrowDown" && !e.shiftKey && !e.ctrlKey && !e.metaKey && histCursor >= 0) {
+      const ta = e.currentTarget;
+      const atEnd = ta.selectionStart === input.length && ta.selectionEnd === input.length;
+      if (atEnd) {
+        e.preventDefault();
+        if (histCursor + 1 >= userHistory.length) {
+          setHistCursor(-1);
+          setInput(draftBeforeHistRef.current);
+        } else {
+          const nextIdx = histCursor + 1;
+          setHistCursor(nextIdx);
+          setInput(userHistory[nextIdx]);
+        }
+        return;
+      }
+    }
+
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
       submit();
@@ -530,9 +638,41 @@ export const ChatPane: React.FC<Props> = ({
   };
 
   const modeLabel = mode === "agent" ? "Agent" : mode === "plan" ? "Plan" : "Ask";
+  const showChatDropOverlay = dragOver || Boolean(pointerDropItem);
 
   return (
-    <section className="chat-pane" style={{ width: `${widthPercent}%` }}>
+    <section
+      className={`chat-pane ${showChatDropOverlay ? "is-drop-target" : ""}`}
+      style={{ width: `${widthPercent}%` }}
+      onDragEnter={(e) => {
+        e.preventDefault();
+        dragDepthRef.current += 1;
+        setDragOver(true);
+      }}
+      onDragOver={(e) => {
+        e.preventDefault();
+        if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
+        if (!dragOver) setDragOver(true);
+      }}
+      onDragLeave={(e) => {
+        e.preventDefault();
+        dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+        if (dragDepthRef.current === 0) setDragOver(false);
+      }}
+      onDrop={handleDrop}
+    >
+      {showChatDropOverlay && (
+        <div className="chat-drop-overlay" aria-hidden="true">
+          <div className="chat-drop-pill">
+            <ImagePlus size={16} color="var(--accent)" />
+            <span>
+              {pointerDropItem
+                ? `松开即可将「${pointerDropItem.name}」加入对话`
+                : "松开即可将画布文件或图片加入对话"}
+            </span>
+          </div>
+        </div>
+      )}
       <div className="chat-subbar">
         <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
           <span className="chat-subbar-title">{activeSession?.title || "新对话"}</span>
@@ -549,7 +689,7 @@ export const ChatPane: React.FC<Props> = ({
             <img src="/icon.png" alt="造梦工坊" style={{ width: 38, height: 38, borderRadius: 10, display: "block" }} />
             <div className="welcome-title">今天想先打磨哪部分？</div>
             <div className="welcome-sub">
-              直接发指令，或 <code className="mono">Ctrl+V</code> 贴图 · <code className="mono">@</code> 引代码 · <code className="mono">/</code> 快捷操作
+              直接发指令，或从画布拖文件进来 · <code className="mono">{modKeyLabel}V</code> 贴图 · <code className="mono">@</code> 引代码 · <code className="mono">/</code> 快捷命令
             </div>
             <div className="welcome-pills">
               <button className="welcome-pill" onClick={() => onQuickAction("capture")}>
@@ -648,6 +788,32 @@ export const ChatPane: React.FC<Props> = ({
             {m.tool_events && m.tool_events.length > 0 && <ToolTimeline events={m.tool_events} />}
 
             <RichMessageBody text={m.content} />
+
+            {m.role === "assistant" &&
+              (m.id.startsWith("err_") || m.content.startsWith("执行出错")) &&
+              !sending && (() => {
+                const prevUser = [...messages.slice(0, idx)].reverse().find((x) => x.role === "user");
+                return (
+                  <div className="msg-error-bar">
+                    {prevUser && (
+                      <button
+                        type="button"
+                        className="btn btn-primary btn-sm"
+                        onClick={() => onSend(prevUser.content)}
+                      >
+                        <RotateCcw size={11} /> 一键重试
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={onManageProviders}
+                    >
+                      <SlidersHorizontal size={11} /> 检查代理 / 切换模型
+                    </button>
+                  </div>
+                );
+              })()}
 
             {m.snapshot && (
               <div className="msg-snap-card" onClick={() => onOpenSnapshot(m.snapshot!)}>
@@ -895,13 +1061,7 @@ export const ChatPane: React.FC<Props> = ({
         )}
 
         <div
-          className={`composer-shell ${dragOver ? "drag-over" : ""} ${sending ? "is-thinking" : ""}`}
-          onDragOver={(e) => {
-            e.preventDefault();
-            setDragOver(true);
-          }}
-          onDragLeave={() => setDragOver(false)}
-          onDrop={handleDrop}
+          className={`composer-shell ${showChatDropOverlay ? "drag-over" : ""} ${sending ? "is-thinking" : ""}`}
         >
           {(attachedPicks.length > 0 || mentionedFiles.length > 0) && (
             <div className="chip-bar">
@@ -927,17 +1087,24 @@ export const ChatPane: React.FC<Props> = ({
                 );
               })}
 
-              {mentionedFiles.map((fp) => (
-                <div key={fp} className="ctx-chip file" title={fp}>
-                  <FileCode2 size={12} />
-                  <span style={{ maxWidth: 180, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                    @{fp.split("/").slice(-1)[0]}
-                  </span>
-                  <button onClick={() => onRemoveMentionFile(fp)} title="移除引用文件">
-                    <X size={11} />
-                  </button>
-                </div>
-              ))}
+              {mentionedFiles.map((fp) => {
+                const isImgFile = /\.(png|jpe?g|webp|gif)$/i.test(fp);
+                return (
+                  <div key={fp} className="ctx-chip file" title={fp}>
+                    {isImgFile && projectId ? (
+                      <img src={api.thumbUrl(fp, projectId, 80)} alt={fp} />
+                    ) : (
+                      <FileCode2 size={12} />
+                    )}
+                    <span style={{ maxWidth: 180, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                      @{fp.split("/").slice(-1)[0]}
+                    </span>
+                    <button onClick={() => onRemoveMentionFile(fp)} title="移除引用文件">
+                      <X size={11} />
+                    </button>
+                  </div>
+                );
+              })}
             </div>
           )}
 
@@ -949,10 +1116,13 @@ export const ChatPane: React.FC<Props> = ({
                 ? "AI 执行中… 直接输入并按 Enter 实时插话纠偏（不中断任务）…"
                 : attachedPicks.length > 0
                 ? "描述对已锁定三维位置/参考图的修改要求…（Enter 发送）"
-                : "输入指令，Ctrl+V 粘贴截图，@ 引用代码，/ 快捷命令…"
+                : `输入指令，或直接从画布拖入文件 · ${modKeyLabel}V 贴图 · ↑ 回溯上条`
             }
             value={input}
-            onChange={(e) => setInput(e.target.value)}
+            onChange={(e) => {
+              setHistCursor(-1);
+              setInput(e.target.value);
+            }}
             onPaste={handlePaste}
             onKeyDown={handleKeyDown}
           />

@@ -138,11 +138,13 @@ fi
   "${ICON_ARGS[@]}" \
   "${ADD_DATA_ARGS[@]}" \
   --collect-all onnxruntime \
+  --collect-all certifi \
   --collect-submodules webview \
   --collect-submodules mcp.client \
   --collect-submodules mcp.shared \
   --collect-submodules uvicorn \
   --collect-submodules websockets \
+  --hidden-import socksio \
   --hidden-import objc \
   --hidden-import Foundation \
   --hidden-import AppKit \
@@ -166,8 +168,9 @@ if [[ -f "$PLIST" ]]; then
   /usr/libexec/PlistBuddy -c "Add :NSHighResolutionCapable bool true" "$PLIST"
   /usr/libexec/PlistBuddy -c "Delete :CFBundleDisplayName" "$PLIST" >/dev/null 2>&1 || true
   /usr/libexec/PlistBuddy -c "Add :CFBundleDisplayName string 造梦工坊" "$PLIST"
+  APP_VER="$("$VENV_PY" -c "import json; print(json.load(open('$ROOT_DIR/version.json', encoding='utf-8')).get('version', '1.0.1'))" 2>/dev/null || echo '1.0.1')"
   /usr/libexec/PlistBuddy -c "Delete :CFBundleShortVersionString" "$PLIST" >/dev/null 2>&1 || true
-  /usr/libexec/PlistBuddy -c "Add :CFBundleShortVersionString string 1.0.0" "$PLIST"
+  /usr/libexec/PlistBuddy -c "Add :CFBundleShortVersionString string $APP_VER" "$PLIST"
   /usr/libexec/PlistBuddy -c "Delete :LSMinimumSystemVersion" "$PLIST" >/dev/null 2>&1 || true
   /usr/libexec/PlistBuddy -c "Add :LSMinimumSystemVersion string 13.0" "$PLIST"
   /usr/libexec/PlistBuddy -c "Delete :NSLocalNetworkUsageDescription" "$PLIST" >/dev/null 2>&1 || true

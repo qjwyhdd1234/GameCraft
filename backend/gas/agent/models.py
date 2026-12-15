@@ -15,6 +15,8 @@ from typing import Any, Awaitable, Callable
 
 import httpx
 
+from ..engines.proxy import build_subprocess_env, create_async_http_client, format_network_error
+
 ProgressCallback = Callable[[dict[str, Any]], Awaitable[None]]
 
 _AGY_MODELS_CACHE: tuple[float, list[dict[str, str]]] = (0.0, [])
@@ -119,6 +121,7 @@ def _discover_agy_models_sync(agy_bin: str = "") -> list[dict[str, str]]:
             text=True,
             encoding="utf-8",
             errors="replace",
+            env=build_subprocess_env(),
             **kwargs,
         )
     except Exception:
@@ -203,7 +206,7 @@ async def probe_remote_provider(
     t0 = time.perf_counter()
 
     try:
-        async with httpx.AsyncClient(timeout=timeout) as client:
+        async with create_async_http_client(timeout=timeout, target_url=url_base) as client:
             if proto == "gemini":
                 url_base = url_base or "https://generativelanguage.googleapis.com"
                 resp = await client.get(f"{url_base}/v1beta/models", params={"key": key} if key else {})
@@ -256,7 +259,7 @@ async def probe_remote_provider(
             return {"ok": True, "latencyMs": ms, "models": models[:80]}
     except Exception as exc:
         ms = int((time.perf_counter() - t0) * 1000)
-        return {"ok": False, "latencyMs": ms, "error": str(exc), "models": []}
+        return {"ok": False, "latencyMs": ms, "error": format_network_error(exc, url_base), "models": []}
 
 
 # ---------------------------------------------------------------------------
@@ -299,17 +302,20 @@ class GeminiAPIAdapter:
             payload["tools"] = [{"functionDeclarations": tools}]
 
         last_err: str = ""
-        async with httpx.AsyncClient(timeout=timeout) as client:
-            for offset, key in enumerate(keys):
-                url = f"{self.base_url}/v1beta/models/{self.model}:generateContent"
-                resp = await client.post(url, params={"key": key}, json=payload)
-                if resp.status_code == 200:
-                    self._key_idx = (self._key_idx + offset) % max(1, len(keys))
-                    return resp.json()
-                last_err = f"HTTP {resp.status_code}: {resp.text[:400]}"
-                if resp.status_code in (429, 503) or "RESOURCE_EXHAUSTED" in resp.text:
-                    continue
-                raise RuntimeError(f"Gemini API error ({last_err})")
+        try:
+            async with create_async_http_client(timeout=timeout, target_url=self.base_url) as client:
+                for offset, key in enumerate(keys):
+                    url = f"{self.base_url}/v1beta/models/{self.model}:generateContent"
+                    resp = await client.post(url, params={"key": key}, json=payload)
+                    if resp.status_code == 200:
+                        self._key_idx = (self._key_idx + offset) % max(1, len(keys))
+                        return resp.json()
+                    last_err = f"HTTP {resp.status_code}: {resp.text[:400]}"
+                    if resp.status_code in (429, 503) or "RESOURCE_EXHAUSTED" in resp.text:
+                        continue
+                    raise RuntimeError(f"Gemini API error ({last_err})")
+        except httpx.HTTPError as exc:
+            raise RuntimeError(format_network_error(exc, self.base_url)) from exc
         raise RuntimeError(f"All Gemini API keys exhausted or unavailable: {last_err}")
 
 
@@ -372,16 +378,19 @@ class OpenAICompatAdapter:
             payload["tools"] = [{"type": "function", "function": t} for t in tools]
 
         last_err = ""
-        async with httpx.AsyncClient(timeout=timeout) as client:
-            for key in keys:
-                headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
-                resp = await client.post(f"{self.base_url}/chat/completions", headers=headers, json=payload)
-                if resp.status_code == 200:
-                    return resp.json()
-                last_err = f"HTTP {resp.status_code}: {resp.text[:400]}"
-                if resp.status_code in (429, 503):
-                    continue
-                raise RuntimeError(f"OpenAI-compatible API error ({last_err})")
+        try:
+            async with create_async_http_client(timeout=timeout, target_url=self.base_url) as client:
+                for key in keys:
+                    headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
+                    resp = await client.post(f"{self.base_url}/chat/completions", headers=headers, json=payload)
+                    if resp.status_code == 200:
+                        return resp.json()
+                    last_err = f"HTTP {resp.status_code}: {resp.text[:400]}"
+                    if resp.status_code in (429, 503):
+                        continue
+                    raise RuntimeError(f"OpenAI-compatible API error ({last_err})")
+        except httpx.HTTPError as exc:
+            raise RuntimeError(format_network_error(exc, self.base_url)) from exc
         raise RuntimeError(f"All API keys exhausted or unavailable: {last_err}")
 
 
@@ -443,21 +452,24 @@ class OpenAIResponsesAdapter:
             ]
 
         last_err = ""
-        async with httpx.AsyncClient(timeout=timeout) as client:
-            for key in keys:
-                headers = {
-                    "Authorization": f"Bearer {key}",
-                    "Content-Type": "application/json",
-                }
-                resp = await client.post(f"{self.base_url}/responses", headers=headers, json=payload)
-                if resp.status_code == 200:
-                    return parse_openai_responses_body(resp)
-                last_err = f"HTTP {resp.status_code}: {resp.text[:400]}"
-                if resp.status_code in (404, 405, 501):
-                    raise LookupError(f"Responses endpoint unavailable ({last_err})")
-                if resp.status_code in (429, 503):
-                    continue
-                raise RuntimeError(f"OpenAI Responses API error ({last_err})")
+        try:
+            async with create_async_http_client(timeout=timeout, target_url=self.base_url) as client:
+                for key in keys:
+                    headers = {
+                        "Authorization": f"Bearer {key}",
+                        "Content-Type": "application/json",
+                    }
+                    resp = await client.post(f"{self.base_url}/responses", headers=headers, json=payload)
+                    if resp.status_code == 200:
+                        return parse_openai_responses_body(resp)
+                    last_err = f"HTTP {resp.status_code}: {resp.text[:400]}"
+                    if resp.status_code in (404, 405, 501):
+                        raise LookupError(f"Responses endpoint unavailable ({last_err})")
+                    if resp.status_code in (429, 503):
+                        continue
+                    raise RuntimeError(f"OpenAI Responses API error ({last_err})")
+        except httpx.HTTPError as exc:
+            raise RuntimeError(format_network_error(exc, self.base_url)) from exc
         raise RuntimeError(f"All API keys exhausted or unavailable: {last_err}")
 
 
@@ -586,11 +598,14 @@ class AnthropicAPIAdapter:
             "anthropic-version": "2023-06-01",
             "Content-Type": "application/json",
         }
-        async with httpx.AsyncClient(timeout=timeout) as client:
-            resp = await client.post(ep, headers=headers, json=payload)
-            if resp.status_code != 200:
-                raise RuntimeError(f"Anthropic API error HTTP {resp.status_code}: {resp.text[:400]}")
-            return resp.json()
+        try:
+            async with create_async_http_client(timeout=timeout, target_url=self.base_url) as client:
+                resp = await client.post(ep, headers=headers, json=payload)
+                if resp.status_code != 200:
+                    raise RuntimeError(f"Anthropic API error HTTP {resp.status_code}: {resp.text[:400]}")
+                return resp.json()
+        except httpx.HTTPError as exc:
+            raise RuntimeError(format_network_error(exc, self.base_url)) from exc
 
 
 def build_anthropic_user_content(text: str, image_paths: list[Path] | None = None) -> list[dict[str, Any]]:
@@ -695,6 +710,7 @@ async def run_local_cli_turn(
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
         limit=8 * 1024 * 1024,
+        env=build_subprocess_env(),
         **kwargs,
     )
 

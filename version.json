@@ -1,7 +1,7 @@
 {
-  "version": "1.0.0",
+  "version": "1.0.1",
   "repo": "https://gitcode.com/qjwyhdd/dreamcraft-studio",
   "branch": "main",
-  "publishedAt": "2026-12-14",
-  "notes": "造梦工坊 v1.0.0：全平台 Windows / macOS Apple Silicon (M4 CoreML) 支持、MobileSAM 轮廓识别、GitCode 自动更新。"
+  "publishedAt": "2026-12-15",
+  "notes": "造梦工坊 v1.0.1：\n- 画布卡片/截图/文件可直接拖进对话框（图片自动以视觉附件传入模型）\n- 画布全部悬浮工具条与标点卡支持自由拖动与双击复位\n- 抓实机默认直抓当前 Studio 镜头\n- 新增系统/VPN 代理自动继承（macOS scutil / Windows WinINet + SOCKS5 + certifi）修复 Mac 对话报错\n- 框选轮廓新增磁吸液态贴合变形动画 + 锁定光闪\n- 新增报错一键重试、↑/↓ 历史指令回溯、输入框自动伸缩与全局粘贴截图"
 }

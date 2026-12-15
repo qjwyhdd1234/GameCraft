@@ -244,12 +244,32 @@ export interface UpdaterState {
   canRestart: boolean;
 }
 
+export interface NetworkConfig {
+  proxyMode?: "system" | "manual" | "direct";
+  proxyUrl?: string;
+  noProxy?: string;
+}
+
+export interface NetworkProxyStatus {
+  ok?: boolean;
+  mode: "system" | "manual" | "direct";
+  source: string;
+  httpProxy: string;
+  httpsProxy: string;
+  socksProxy: string;
+  activeProxy: string;
+  effectiveProxy: string;
+  effectiveNoProxy: string;
+  socksSupported: boolean;
+}
+
 export interface AppConfig {
   activeProjectId: string;
   projects: ProjectEntry[];
   engine: EngineConfig;
   ui: { theme: string; splitRatio: number };
   updater?: UpdaterConfig;
+  network?: NetworkConfig;
 }
 
 export interface SpatialRegion {
