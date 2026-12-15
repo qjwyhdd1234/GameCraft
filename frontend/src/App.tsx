@@ -1375,6 +1375,25 @@ export default function App() {
                 setSnapshots((prev) => prev.map((s) => (s.id === snap.id ? snap : s)));
                 if (activeSnapshot?.id === snap.id) setActiveSnapshot(snap);
               }}
+              onDeleteSnapshot={async (snap) => {
+                try {
+                  await api.deleteSnapshot(snap.id);
+                  setSnapshots((prev) => {
+                    const idx = prev.findIndex((item) => item.id === snap.id);
+                    const next = prev.filter((item) => item.id !== snap.id);
+                    setActiveSnapshot((cur) => {
+                      if (cur?.id !== snap.id) return cur;
+                      if (next.length === 0) return null;
+                      return next[Math.min(Math.max(0, idx), next.length - 1)] || next[0];
+                    });
+                    return next;
+                  });
+                  setAttachedPicks((prev) => prev.filter((d) => d.pick.snapshot_id !== snap.id));
+                  showToast(`已删除「${snap.title}」`);
+                } catch (e: any) {
+                  showToast(`删除失败：${e?.message || String(e)}`);
+                }
+              }}
               onAttachPick={handleAttachPick}
               onQuickSendPick={(draft, prompt) => dispatchTurn(prompt, [draft], mentionedFiles)}
               onSendPrompt={(prompt) => dispatchTurn(prompt)}

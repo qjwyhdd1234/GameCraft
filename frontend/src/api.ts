@@ -226,6 +226,11 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ project_id: projectId, rel_path: relPath, title }),
     }),
+  deleteSnapshot: (snapshotId: string) =>
+    req<{ ok: boolean; deletedId: string; removedFiles?: number }>(
+      `/api/snapshots/${encodeURIComponent(snapshotId)}`,
+      { method: "DELETE" }
+    ),
 
   listModels: (projectId?: string) =>
     req<{ models: ModelInfo[] }>(`/api/models${projectId ? `?project_id=${encodeURIComponent(projectId)}` : ""}`),

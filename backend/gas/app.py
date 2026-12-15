@@ -1202,6 +1202,33 @@ def create_app(
         parent = _decorate_snapshot(store_db.get_snapshot(snap["parent_snapshot_id"])) if snap.get("parent_snapshot_id") else None
         return {"snapshot": _decorate_snapshot(snap), "picks": picks, "parentSnapshot": parent}
 
+    @app.delete("/api/snapshots/{snapshot_id}")
+    async def delete_snapshot(snapshot_id: str):
+        deleted = store_db.delete_snapshot(snapshot_id)
+        if not deleted:
+            raise HTTPException(status_code=404, detail="Snapshot not found")
+        snap = deleted["snapshot"]
+        picks = deleted["picks"]
+        base = SNAPSHOTS_DIR.resolve()
+        candidate_paths: set[str] = set()
+        if snap.get("image_path"):
+            candidate_paths.add(str(snap["image_path"]))
+        for p in picks:
+            if p.get("crop_path"):
+                candidate_paths.add(str(p["crop_path"]))
+            if p.get("annotated_path"):
+                candidate_paths.add(str(p["annotated_path"]))
+        removed_files = 0
+        for raw in candidate_paths:
+            try:
+                target = Path(raw).resolve()
+                if target != base and base in target.parents and target.is_file():
+                    target.unlink()
+                    removed_files += 1
+            except OSError:
+                pass
+        return {"ok": True, "deletedId": snapshot_id, "removedFiles": removed_files}
+
     @app.post("/api/snapshots/capture-studio")
     async def capture_studio(req: CaptureStudioReq):
         proj = cfg_store.get_project(req.project_id)

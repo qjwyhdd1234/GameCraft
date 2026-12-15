@@ -1909,6 +1909,50 @@ body,
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.film-thumb-del {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  z-index: 4;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.24);
+  background: rgba(15, 18, 26, 0.72);
+  color: #f8fafc;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.42);
+  animation: filmThumbDelIn 160ms cubic-bezier(0.22, 1, 0.36, 1);
+  transition: background 140ms ease, border-color 140ms ease, transform 140ms ease;
+}
+.film-thumb-del:hover:not(:disabled) {
+  background: rgba(239, 68, 68, 0.92);
+  border-color: rgba(255, 255, 255, 0.36);
+  transform: scale(1.08);
+}
+.film-thumb-del:active:not(:disabled) {
+  transform: scale(0.94);
+}
+.film-thumb-del:disabled {
+  opacity: 0.75;
+  cursor: wait;
+}
+@keyframes filmThumbDelIn {
+  from {
+    opacity: 0;
+    transform: scale(0.74);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
 
 /* ---------- Floating Slide-Over Inspector Drawer (90% Canvas-First) ---------- */
 .inspector-drawer {

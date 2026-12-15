@@ -305,6 +305,20 @@ class StudioDB:
                 rows = con.execute("SELECT * FROM snapshots ORDER BY created_at DESC LIMIT ?", (limit,)).fetchall()
         return [self._hydrate_snapshot(r) for r in rows]
 
+    def delete_snapshot(self, snapshot_id: str) -> dict[str, Any] | None:
+        snap = self.get_snapshot(snapshot_id)
+        if not snap:
+            return None
+        picks = self.list_picks(snapshot_id)
+        with closing(self._connect()) as con:
+            con.execute("DELETE FROM spatial_picks WHERE snapshot_id = ?", (snapshot_id,))
+            con.execute("UPDATE snapshots SET parent_snapshot_id = '' WHERE parent_snapshot_id = ?", (snapshot_id,))
+            con.execute("UPDATE messages SET snapshot_id = '' WHERE snapshot_id = ?", (snapshot_id,))
+            con.execute("UPDATE checkpoints SET snapshot_id = '' WHERE snapshot_id = ?", (snapshot_id,))
+            con.execute("DELETE FROM snapshots WHERE id = ?", (snapshot_id,))
+            con.commit()
+        return {"snapshot": snap, "picks": picks}
+
     # -- Spatial Picks --
     def create_pick(
         self,

@@ -53,6 +53,7 @@ interface Props {
   onSnapshotCreated: (snap: Snapshot) => void;
   onSnapshotsAdded?: (snaps: Snapshot[], focusSnap: Snapshot) => void;
   onSnapshotUpdated: (snap: Snapshot) => void;
+  onDeleteSnapshot?: (snap: Snapshot) => Promise<void> | void;
   onAttachPick: (draft: AttachedPickDraft) => void;
   onQuickSendPick: (draft: AttachedPickDraft, prompt: string) => void;
   onSendPrompt: (prompt: string) => void;
@@ -145,6 +146,7 @@ export const SpatialViewport: React.FC<Props> = ({
   onSnapshotCreated,
   onSnapshotsAdded,
   onSnapshotUpdated,
+  onDeleteSnapshot,
   onAttachPick,
   onQuickSendPick,
   onSendPrompt,
@@ -160,6 +162,18 @@ export const SpatialViewport: React.FC<Props> = ({
   const [hoveredRegionId, setHoveredRegionId] = useState<string | null>(null);
   const [showInspector, setShowInspector] = useState(false);
   const [showFilmstrip, setShowFilmstrip] = useState(true);
+  const [hoverDelSnapId, setHoverDelSnapId] = useState<string | null>(null);
+  const [deletingSnapId, setDeletingSnapId] = useState<string | null>(null);
+  const hoverDelTimerRef = useRef<number | null>(null);
+
+  const clearHoverDelTimer = () => {
+    if (hoverDelTimerRef.current !== null) {
+      window.clearTimeout(hoverDelTimerRef.current);
+      hoverDelTimerRef.current = null;
+    }
+  };
+
+  useEffect(() => () => clearHoverDelTimer(), []);
   const [capturing, setCapturing] = useState(false);
   const [decomposing, setDecomposing] = useState(false);
   const [grounding, setGrounding] = useState(false);
@@ -1929,7 +1943,21 @@ export const SpatialViewport: React.FC<Props> = ({
                   key={s.id}
                   className={`film-thumb ${activeSnapshot?.id === s.id ? "active" : ""}`}
                   draggable
+                  onMouseEnter={() => {
+                    clearHoverDelTimer();
+                    const sid = s.id;
+                    hoverDelTimerRef.current = window.setTimeout(() => {
+                      hoverDelTimerRef.current = null;
+                      setHoverDelSnapId(sid);
+                    }, 420);
+                  }}
+                  onMouseLeave={() => {
+                    clearHoverDelTimer();
+                    setHoverDelSnapId((cur) => (cur === s.id ? null : cur));
+                  }}
                   onDragStart={(e) => {
+                    clearHoverDelTimer();
+                    setHoverDelSnapId(null);
                     startNativeCanvasDrag(e, {
                       path: s.meta?.sourcePath || s.image_path || s.title,
                       name: s.title,
@@ -1944,6 +1972,36 @@ export const SpatialViewport: React.FC<Props> = ({
                   title={`${s.title} · 点击查看，拖入左侧对话框可直接引用`}
                 >
                   <img src={s.imageUrl} alt={s.title} draggable={false} />
+                  {onDeleteSnapshot && (hoverDelSnapId === s.id || deletingSnapId === s.id) && (
+                    <button
+                      type="button"
+                      className="film-thumb-del"
+                      draggable={false}
+                      disabled={deletingSnapId === s.id}
+                      title="删除该文件"
+                      aria-label={`删除 ${s.title}`}
+                      onMouseDown={(e) => e.stopPropagation()}
+                      onClick={async (e) => {
+                        e.stopPropagation();
+                        e.preventDefault();
+                        if (deletingSnapId) return;
+                        clearHoverDelTimer();
+                        setDeletingSnapId(s.id);
+                        try {
+                          await onDeleteSnapshot(s);
+                        } finally {
+                          setDeletingSnapId((cur) => (cur === s.id ? null : cur));
+                          setHoverDelSnapId((cur) => (cur === s.id ? null : cur));
+                        }
+                      }}
+                    >
+                      {deletingSnapId === s.id ? (
+                        <Loader2 size={10} className="spin" />
+                      ) : (
+                        <X size={10} strokeWidth={2.5} />
+                      )}
+                    </button>
+                  )}
                   <div className="film-thumb-cap">{s.title}</div>
                 </div>
               ))}

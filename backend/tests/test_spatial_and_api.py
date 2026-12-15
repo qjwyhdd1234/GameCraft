@@ -981,6 +981,91 @@ class SpatialAndApiTests(unittest.TestCase):
 
             asyncio.run(_run_workers_and_api())
 
+    def test_delete_snapshot_removes_db_and_only_snapshots_dir_files(self):
+        from gas.config import SNAPSHOTS_DIR
+
+        async def _run():
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                repo = root / "proj"
+                repo.mkdir()
+                cfg = ConfigStore(root / "config.json")
+                cfg.add_project(str(repo), "proj", "roblox")
+                db = StudioDB(root / "studio.sqlite3")
+                app = create_app(config_store=cfg, db=db, frontend_dist=root / "no_dist")
+
+                # 1. File inside SNAPSHOTS_DIR should be deleted from DB & disk
+                snap_dir = SNAPSHOTS_DIR / "_unit_test_delete"
+                snap_dir.mkdir(parents=True, exist_ok=True)
+                img_file = snap_dir / "snap_del_test.png"
+                crop_file = snap_dir / "snap_del_crop.png"
+                img_file.write_bytes(b"pngdata")
+                crop_file.write_bytes(b"cropdata")
+                outside_file = root / "keep_me.png"
+                outside_file.write_bytes(b"precious")
+
+                try:
+                    s1 = db.create_snapshot(
+                        snapshot_id="snap_del_1",
+                        project_id="proj",
+                        source="roblox_studio",
+                        title="待删截图",
+                        image_path=str(img_file),
+                        meta={},
+                        regions=[],
+                    )
+                    db.create_pick(
+                        snapshot_id=s1["id"],
+                        project_id="proj",
+                        kind="roblox_studio",
+                        u=0.5,
+                        v=0.5,
+                        box=None,
+                        annotated_path=str(img_file),
+                        crop_path=str(crop_file),
+                        anchor={},
+                    )
+                    s2 = db.create_snapshot(
+                        snapshot_id="snap_del_outside",
+                        project_id="proj",
+                        source="render_2d",
+                        title="外部路径保护",
+                        image_path=str(outside_file),
+                        meta={},
+                        regions=[],
+                    )
+
+                    transport = httpx.ASGITransport(app=app)
+                    async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
+                        r1 = await client.delete(f"/api/snapshots/{s1['id']}")
+                        self.assertEqual(r1.status_code, 200)
+                        self.assertTrue(r1.json()["ok"])
+                        self.assertEqual(r1.json()["removedFiles"], 2)
+                        self.assertFalse(img_file.exists())
+                        self.assertFalse(crop_file.exists())
+                        self.assertIsNone(db.get_snapshot(s1["id"]))
+                        self.assertEqual(db.list_picks(s1["id"]), [])
+
+                        # Second delete returns 404
+                        r404 = await client.delete(f"/api/snapshots/{s1['id']}")
+                        self.assertEqual(r404.status_code, 404)
+
+                        # Outside SNAPSHOTS_DIR must NOT be unlinked
+                        r2 = await client.delete(f"/api/snapshots/{s2['id']}")
+                        self.assertEqual(r2.status_code, 200)
+                        self.assertEqual(r2.json()["removedFiles"], 0)
+                        self.assertTrue(outside_file.exists())
+                finally:
+                    for f in (img_file, crop_file):
+                        if f.exists():
+                            f.unlink()
+                    try:
+                        snap_dir.rmdir()
+                    except OSError:
+                        pass
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()
