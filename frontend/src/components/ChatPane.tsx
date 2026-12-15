@@ -43,17 +43,22 @@ import {
   setActiveDragItem,
   type DreamcraftDragItem,
 } from "../dragBridge";
+import { MarkdownRenderer } from "./MarkdownRenderer";
 import { ModelPicker } from "./ModelPicker";
 import { PopoverMenu } from "./PopoverMenu";
 import type {
   AgentMode,
   AttachedPickDraft,
   ChatMessage,
+  DecisionCardData,
   EffortLevel,
+  LiveToolItem,
   ModelCatalogGroup,
   SearchFileItem,
   Session,
   Snapshot,
+  ToolEventItem,
+  TurnMetrics,
   WorkflowSpeed,
   WorkflowStage,
 } from "../types";
@@ -75,9 +80,10 @@ interface Props {
   sending: boolean;
   liveStatus: string;
   liveText: string;
-  liveTools: Array<{ tool: string; status: "running" | "ok" | "err" }>;
+  liveThinking?: string;
+  liveTools: LiveToolItem[];
   liveStages?: WorkflowStage[];
-  liveRoute?: { requested: string; resolved: string; autoRouted?: boolean; reason?: string } | null;
+  liveRoute?: { requested: string; resolved: string; microFast?: boolean; lane?: string; autoRouted?: boolean; reason?: string } | null;
   liveGate?: { status: string; kind: string; detail: string } | null;
   liveCritic?: { score?: number; pass?: boolean; summary?: string } | null;
   liveSteers?: string[];
@@ -144,129 +150,370 @@ const EFFORT_OPTIONS: Array<{ value: EffortLevel; label: string; sub: string }> 
   { value: "xhigh", label: "XHigh", sub: "极限推理强度（部分模型支持）" },
 ];
 
-function CodeCard({ lang, code }: { lang: string; code: string }) {
-  const [copied, setCopied] = useState(false);
-  return (
-    <div className="code-card">
-      <div className="code-card-head">
-        <span>{lang || "code"}</span>
-        <button
-          className="btn btn-ghost btn-sm"
-          style={{ height: 20, padding: "0 6px", fontSize: 10.5 }}
-          onClick={() => {
-            navigator.clipboard?.writeText(code).catch(() => {});
-            setCopied(true);
-            setTimeout(() => setCopied(false), 1400);
-          }}
-        >
-          {copied ? <Check size={11} color="var(--green)" /> : <Copy size={11} />}
-          {copied ? "已复制" : "复制"}
-        </button>
-      </div>
-      <pre>{code}</pre>
-    </div>
-  );
-}
-
-function renderInline(line: string): React.ReactNode[] {
-  const parts: React.ReactNode[] = [];
-  const regex = /(`[^`]+`|\*\*[^*]+\*\*)/g;
-  let last = 0;
-  let m: RegExpExecArray | null;
-  let k = 0;
-  while ((m = regex.exec(line)) !== null) {
-    if (m.index > last) parts.push(line.slice(last, m.index));
-    const tok = m[0];
-    if (tok.startsWith("`")) parts.push(<code key={k++}>{tok.slice(1, -1)}</code>);
-    else if (tok.startsWith("**")) parts.push(<strong key={k++}>{tok.slice(2, -2)}</strong>);
-    last = m.index + tok.length;
+function describeToolAction(rawTool: string): { label: string; icon: React.ReactNode } {
+  const t = (rawTool || "").trim();
+  const low = t.toLowerCase();
+  if (low === "studio_scene_graph") return { label: "读取场景空间图谱", icon: <Box size={11} /> };
+  if (low === "studio_execute_luau") return { label: "执行 Studio 脚本", icon: <Terminal size={11} /> };
+  if (low === "studio_apply_scene_patch") return { label: "批量修改场景", icon: <Wand2 size={11} /> };
+  if (low === "studio_capture_snapshot") return { label: "抓取实机快照", icon: <Camera size={11} /> };
+  if (low === "studio_isolate_render_model") return { label: "四视图隔离棚拍", icon: <Box size={11} /> };
+  if (low === "studio_capture_motion_preview") return { label: "采集动态多帧预览", icon: <Play size={11} /> };
+  if (low === "studio_verify_gameplay") return { label: "Playtest 实机验证", icon: <Play size={11} /> };
+  if (low === "studio_evidence_packet") return { label: "几何与色差体检", icon: <ShieldCheck size={11} /> };
+  if (low === "studio_audit_scene") return { label: "场景体检扫描", icon: <ShieldCheck size={11} /> };
+  if (low === "studio_sync_script") return { label: "同步脚本至 Studio", icon: <FileCode2 size={11} /> };
+  if (low === "studio_save_place" || low === "studio_stage_save" || low === "studio_auto_save") {
+    return { label: "保存 Studio 场景", icon: <Archive size={11} /> };
   }
-  if (last < line.length) parts.push(line.slice(last));
-  return parts;
+  if (low === "read_file") return { label: "读取文件", icon: <FileCode2 size={11} /> };
+  if (low === "list_files") return { label: "浏览目录", icon: <FolderOpen size={11} /> };
+  if (low === "write_file" || low === "edit_file") return { label: "编辑文件", icon: <Pencil size={11} /> };
+  if (low === "read_image") return { label: "查看视觉图像", icon: <ImagePlus size={11} /> };
+  if (low === "sculta_eval" || low === "forma_eval") return { label: "Sculta 3D 建模", icon: <Box size={11} /> };
+  if (low === "blender_run") return { label: "Blender 建模渲染", icon: <Box size={11} /> };
+  if (low === "inspect_glb") return { label: "检查 GLB 网格", icon: <Box size={11} /> };
+  if (low.startsWith("qa_check_")) return { label: "QA 质检", icon: <ShieldCheck size={11} /> };
+  if (low === "checkpoint") return { label: "安全存档点", icon: <Archive size={11} /> };
+  if (low.startsWith("finish_gate:")) return { label: "硬验收门禁", icon: <ShieldCheck size={11} /> };
+  if (low.startsWith("visual_critic:")) return { label: "冷眼视觉评审", icon: <Sparkles size={11} /> };
+  if (low.startsWith("build_")) return { label: "同步构建进度", icon: <Wand2 size={11} /> };
+  if (low.startsWith("studio_")) return { label: t.replace(/^studio_/, "Studio · "), icon: <Zap size={11} /> };
+  return { label: t || "执行操作", icon: <Terminal size={11} /> };
 }
 
-const RichMessageBody = React.memo(function RichMessageBody({ text }: { text: string }) {
-  const blocks = text.split(/(```[\s\S]*?```)/g);
+function summarizeToolOutput(raw?: string): string {
+  const s = (raw || "").trim();
+  if (!s) return "";
+  if (s.startsWith("{") && s.endsWith("}")) {
+    try {
+      const obj = JSON.parse(s);
+      if (typeof obj?.error === "string" && obj.error.trim()) return obj.error.trim().slice(0, 140);
+      if (typeof obj?.summary === "string" && obj.summary.trim()) return obj.summary.trim().slice(0, 140);
+      if (typeof obj?.result === "string" && obj.result.trim()) return obj.result.trim().slice(0, 140);
+      if (obj?.saved === true) return "已保存";
+      if (obj?.visionAttached === true) {
+        const cnt = typeof obj?.object_count === "number" ? ` · ${obj.object_count} 对象` : "";
+        return `画面已回传视觉上下文${cnt}`;
+      }
+      if (obj?.mutated === true) return "已写入场景改动";
+      if (obj?.mutated === false) return "只读查询完成";
+      if (obj?.ok === true) return "执行完成";
+    } catch {
+      // fall through
+    }
+  }
+  return s.length > 140 ? `${s.slice(0, 140)}…` : s;
+}
+
+function fmtTokens(n: number | undefined | null): string {
+  const v = Number(n || 0);
+  if (v >= 1_000_000) return `${(v / 1_000_000).toFixed(2)}M`;
+  if (v >= 10_000) return `${(v / 1_000).toFixed(1)}k`;
+  if (v >= 1_000) return `${(v / 1_000).toFixed(2)}k`;
+  return String(Math.round(v));
+}
+
+function fmtDuration(sec: number | undefined | null): string {
+  const v = Number(sec ?? 0);
+  if (!Number.isFinite(v) || v < 0) return "0s";
+  if (v < 60) return `${v.toFixed(v < 10 ? 1 : 0)}s`;
+  const m = Math.floor(v / 60);
+  const s = Math.round(v % 60);
+  return `${m}m ${s}s`;
+}
+
+function fmtUsd(usd: number | null | undefined): string {
+  if (usd === null || usd === undefined || !Number.isFinite(usd)) return "";
+  if (usd === 0) return "$0.00";
+  if (usd < 0.0001) return "<$0.0001";
+  if (usd < 0.01) return `$${usd.toFixed(4)}`;
+  if (usd < 1) return `$${usd.toFixed(3)}`;
+  return `$${usd.toFixed(2)}`;
+}
+
+function providerShortLabel(provider: string): string {
+  if (provider === "studio_direct") return "⚡ 直达";
+  if (provider === "cli_agy") return "AGY";
+  if (provider === "cli_codex") return "Codex";
+  if (provider === "cli_claude") return "Claude";
+  if (provider === "gemini_api") return "Gemini";
+  if (provider === "openai_compat") return "OpenAI";
+  if (provider.startsWith("ccswitch:")) return "CCSwitch";
+  if (provider.startsWith("custom:")) return "Custom";
+  return provider || "AI";
+}
+
+function DecisionCard({
+  decision,
+  answered,
+  disabled,
+  onChoose,
+}: {
+  decision: DecisionCardData;
+  answered: boolean;
+  disabled: boolean;
+  onChoose: (label: string, description?: string) => void;
+}) {
+  const [customVal, setCustomVal] = useState("");
+  const [showCustom, setShowCustom] = useState(false);
+
   return (
-    <div className="md-body">
-      {blocks.map((blk, bi) => {
-        if (blk.startsWith("```") && blk.endsWith("```")) {
-          const body = blk.slice(3, -3);
-          const firstNl = body.indexOf("\n");
-          const lang = firstNl > -1 ? body.slice(0, firstNl).trim() : "";
-          const code = firstNl > -1 ? body.slice(firstNl + 1) : body;
-          return <CodeCard key={bi} lang={lang} code={code} />;
-        }
-        const lines = blk.split(/\r?\n/);
-        const nodes: React.ReactNode[] = [];
-        let listBuf: string[] = [];
-        const flushList = (keyBase: number) => {
-          if (!listBuf.length) return;
-          nodes.push(
-            <ul key={`ul_${bi}_${keyBase}`}>
-              {listBuf.map((item, idx) => (
-                <li key={idx}>{renderInline(item)}</li>
-              ))}
-            </ul>
-          );
-          listBuf = [];
-        };
-        lines.forEach((ln, li) => {
-          const t = ln.trim();
-          if (/^###\s+/.test(t)) {
-            flushList(li);
-            nodes.push(<h3 key={`h3_${bi}_${li}`}>{renderInline(t.replace(/^###\s+/, ""))}</h3>);
-          } else if (/^##\s+/.test(t)) {
-            flushList(li);
-            nodes.push(<h2 key={`h2_${bi}_${li}`}>{renderInline(t.replace(/^##\s+/, ""))}</h2>);
-          } else if (/^#\s+/.test(t)) {
-            flushList(li);
-            nodes.push(<h1 key={`h1_${bi}_${li}`}>{renderInline(t.replace(/^#\s+/, ""))}</h1>);
-          } else if (/^[-*•]\s+/.test(t)) {
-            listBuf.push(t.replace(/^[-*•]\s+/, ""));
-          } else {
-            flushList(li);
-            if (t) nodes.push(<p key={`p_${bi}_${li}`}>{renderInline(ln)}</p>);
-          }
-        });
-        flushList(lines.length);
-        return <React.Fragment key={bi}>{nodes}</React.Fragment>;
-      })}
+    <div className={`decision-card ${answered ? "answered" : ""}`}>
+      <div className="decision-card-head">
+        <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+          <Sparkles size={13} color="var(--accent)" />
+          <span className="decision-card-title">{decision.stepLabel || "请你拍板"}</span>
+        </div>
+        {answered && <span className="decision-answered-pill">已回应</span>}
+      </div>
+      {decision.recap && <div className="decision-card-recap">{decision.recap}</div>}
+      <div className="decision-card-q">{decision.question}</div>
+      <div className="decision-options">
+        {(decision.options || []).map((opt, idx) => (
+          <button
+            key={opt.id || idx}
+            type="button"
+            className={`decision-option ${opt.recommended ? "recommended" : ""}`}
+            disabled={answered || disabled}
+            onClick={() => onChoose(opt.label, opt.description)}
+          >
+            <div className="decision-opt-top">
+              <span className="decision-opt-idx mono">{idx + 1}</span>
+              <span className="decision-opt-label">{opt.label}</span>
+              {opt.recommended && <span className="decision-rec-tag">推荐</span>}
+            </div>
+            {opt.description && <div className="decision-opt-desc">{opt.description}</div>}
+          </button>
+        ))}
+      </div>
+      {decision.allowCustom !== false && !answered && (
+        <div className="decision-custom-row">
+          {!showCustom ? (
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              style={{ fontSize: 11, color: "var(--ink-3)", padding: "0 4px", height: 22 }}
+              disabled={disabled}
+              onClick={() => setShowCustom(true)}
+            >
+              <Pencil size={11} /> 或输入其他想法…
+            </button>
+          ) : (
+            <div className="decision-custom-form">
+              <input
+                className="input"
+                placeholder="输入你的自定义方案，Enter 发送"
+                value={customVal}
+                autoFocus
+                disabled={disabled}
+                onChange={(e) => setCustomVal(e.target.value)}
+                onKeyDown={(e) => {
+                  if ((e.nativeEvent as any).isComposing) return;
+                  if (e.key === "Enter" && customVal.trim()) {
+                    e.preventDefault();
+                    onChoose(customVal.trim());
+                    setCustomVal("");
+                    setShowCustom(false);
+                  }
+                }}
+              />
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                disabled={disabled || !customVal.trim()}
+                onClick={() => {
+                  if (!customVal.trim()) return;
+                  onChoose(customVal.trim());
+                  setCustomVal("");
+                  setShowCustom(false);
+                }}
+              >
+                <ArrowUp size={12} /> 发送
+              </button>
+            </div>
+          )}
+        </div>
+      )}
     </div>
   );
-});
+}
 
-function ToolTimeline({ events }: { events: Array<{ tool: string; ok: boolean; summary?: string }> }) {
+function ThinkingBlock({ text, live = false }: { text: string; live?: boolean }) {
   const [open, setOpen] = useState(false);
-  const okCount = events.filter((e) => e.ok).length;
-  const last = events[events.length - 1];
+  if (!text.trim()) return null;
   return (
-    <div className="tool-timeline">
-      <button type="button" className="tool-timeline-head" onClick={() => setOpen((v) => !v)}>
+    <div className={`ag-thought ${live ? "live" : ""}`}>
+      <button type="button" className="ag-thought-toggle" onClick={() => setOpen((v) => !v)}>
+        <Sparkles size={12} className="ag-thought-ico" />
+        <span>{live ? "正在深度思考…" : `思考过程 · ${text.length} 字`}</span>
         <span className={`tool-timeline-chevron ${open ? "open" : ""}`}>
           <ChevronRight size={12} />
         </span>
-        <Terminal size={12} color="var(--ink-3)" />
-        <span>
-          已执行 {events.length} 步（成功 {okCount}）
-          {last?.summary ? ` · ${last.summary}` : ""}
+      </button>
+      {open && <div className="ag-thought-body">{text}</div>}
+    </div>
+  );
+}
+
+function ToolTimeline({ events }: { events: ToolEventItem[] }) {
+  const [open, setOpen] = useState(false);
+  const [expandedStep, setExpandedStep] = useState<number | null>(null);
+  const okCount = events.filter((e) => e.ok).length;
+  const errCount = events.length - okCount;
+  const totalToolSec = events.reduce((acc, e) => acc + (typeof e.duration_sec === "number" ? e.duration_sec : 0), 0);
+  const last = events[events.length - 1];
+  const lastMeta = last ? describeToolAction(last.tool) : null;
+  return (
+    <div className={`ag-activity ${open ? "open" : ""}`}>
+      <button type="button" className="ag-activity-head" onClick={() => setOpen((v) => !v)}>
+        <span className={`tool-timeline-chevron ${open ? "open" : ""}`}>
+          <ChevronRight size={12} />
         </span>
+        <span className="ag-activity-title">
+          已执行 {events.length} 步操作
+          {errCount > 0 ? <span className="ag-activity-err">（{errCount} 项异常）</span> : null}
+          {totalToolSec > 0 ? <span className="ag-activity-meta mono"> · {fmtDuration(totalToolSec)}</span> : null}
+        </span>
+        {!open && lastMeta && (
+          <span className="ag-activity-preview">
+            {lastMeta.label}
+            {last.detail ? ` · ${last.detail}` : ""}
+          </span>
+        )}
       </button>
       <div className={`tool-timeline-collapse ${open ? "open" : ""}`}>
         <div>
-          <div className="tool-timeline-list">
-            {events.map((te, i) => (
-              <div key={i} className="tool-step">
-                <span style={{ color: te.ok ? "var(--green)" : "var(--pin)", fontWeight: 700 }}>
-                  {te.ok ? "✓" : "✗"}
-                </span>
-                <span className="tool-step-name">{te.tool}</span>
-                {te.summary && <span className="tool-step-summary">— {te.summary}</span>}
-              </div>
-            ))}
+          <div className="ag-step-rail">
+            {events.map((te, i) => {
+              const meta = describeToolAction(te.tool);
+              const cleanSum = summarizeToolOutput(te.summary);
+              const hasRaw = Boolean(te.summary && te.summary.trim());
+              const isExp = expandedStep === i;
+              return (
+                <div key={i} className={`ag-step-row ${te.ok ? "ok" : "err"}`}>
+                  <div
+                    className="ag-step-main"
+                    style={{ cursor: hasRaw ? "pointer" : "default" }}
+                    onClick={() => hasRaw && setExpandedStep(isExp ? null : i)}
+                  >
+                    <span className={`ag-step-dot ${te.ok ? "ok" : "err"}`}>
+                      {te.ok ? <Check size={9} strokeWidth={3} /> : <X size={9} strokeWidth={3} />}
+                    </span>
+                    <span className="ag-step-ico">{meta.icon}</span>
+                    <span className="ag-step-label">{meta.label}</span>
+                    {(te.detail || (!te.ok && cleanSum)) && (
+                      <span className="ag-step-detail mono" title={te.detail || cleanSum}>
+                        {te.detail || cleanSum}
+                      </span>
+                    )}
+                    {typeof te.duration_sec === "number" && (
+                      <span className="ag-step-dur mono">{fmtDuration(te.duration_sec)}</span>
+                    )}
+                  </div>
+                  {isExp && hasRaw && (
+                    <pre className="ag-step-raw" onClick={() => setExpandedStep(null)}>
+                      {te.summary}
+                    </pre>
+                  )}
+                </div>
+              );
+            })}
           </div>
         </div>
       </div>
+    </div>
+  );
+}
+
+function MessageTelemetryBar({ metrics, rulesApplied }: { metrics: TurnMetrics; rulesApplied?: string[] }) {
+  const hasTokens = metrics.totalTokens > 0 || metrics.inputTokens > 0 || metrics.outputTokens > 0;
+  const costStr = fmtUsd(metrics.costUsd);
+  const savedStr = metrics.cacheSavedUsd && metrics.cacheSavedUsd > 0.00005 ? fmtUsd(metrics.cacheSavedUsd) : "";
+  const cacheStrong = metrics.cacheHitPct >= 40;
+  const laneLabel =
+    metrics.lane === "micro_direct"
+      ? "极速直达"
+      : metrics.lane === "micro_fast"
+      ? "极速微操"
+      : metrics.lane === "continuous"
+      ? "持续"
+      : "";
+
+  const rateTip = metrics.pricingRate
+    ? `估算依据 ${metrics.pricingRate.model} 官方 API 标价：输入 $${metrics.pricingRate.input}/1M · 缓存 $${metrics.pricingRate.cache}/1M · 输出 $${metrics.pricingRate.output}/1M（订阅制按配额计费，此为折合额度参考）`
+    : "按模型估算折合 API 额度（订阅制以实际配额为准）";
+
+  return (
+    <div className="ag-telemetry">
+      <span className="ag-tel-item ag-tel-model" title={`通道：${metrics.provider}${metrics.effort ? ` · 推理强度：${metrics.effort}` : ""}`}>
+        <span className="ag-tel-prov">{providerShortLabel(metrics.provider)}</span>
+        <span className="mono">{metrics.model}</span>
+      </span>
+
+      {laneLabel && (
+        <>
+          <span className="ag-tel-sep">·</span>
+          <span className={`ag-tel-item ${metrics.lane === "micro_direct" ? "amber" : "green"}`}>
+            {laneLabel}
+          </span>
+        </>
+      )}
+
+      <span className="ag-tel-sep">·</span>
+      <span
+        className="ag-tel-item mono"
+        title={metrics.ttftSec != null ? `总耗时 ${fmtDuration(metrics.durationSec)} · 首字延迟 ${fmtDuration(metrics.ttftSec)}` : `总耗时 ${fmtDuration(metrics.durationSec)}`}
+      >
+        {fmtDuration(metrics.durationSec)}
+      </span>
+
+      {hasTokens && (
+        <>
+          <span className="ag-tel-sep">·</span>
+          <span
+            className="ag-tel-item mono"
+            title={`总计 ${metrics.totalTokens.toLocaleString()} tok（新输入 ${metrics.uncachedInputTokens.toLocaleString()} + 缓存读取 ${metrics.cacheReadTokens.toLocaleString()} + 输出 ${metrics.outputTokens.toLocaleString()}${metrics.thinkingTokens ? `，含思考 ${metrics.thinkingTokens.toLocaleString()}` : ""}）`}
+          >
+            ↑{fmtTokens(metrics.inputTokens)} ↓{fmtTokens(metrics.outputTokens)}
+            {metrics.thinkingTokens > 0 ? ` 思${fmtTokens(metrics.thinkingTokens)}` : ""}
+          </span>
+        </>
+      )}
+
+      {hasTokens && (
+        <>
+          <span className="ag-tel-sep">·</span>
+          <span
+            className={`ag-tel-item mono ${cacheStrong ? "green" : ""}`}
+            title={
+              metrics.cacheReadTokens > 0
+                ? `提示词缓存命中 ${metrics.cacheReadTokens.toLocaleString()} tok（命中率 ${metrics.cacheHitPct}%）${savedStr ? ` · 节省 ≈ ${savedStr}` : ""}`
+                : "本轮未命中缓存（首次请求或缓存未复用）"
+            }
+          >
+            缓存 {metrics.cacheHitPct}%
+          </span>
+        </>
+      )}
+
+      {costStr && (
+        <>
+          <span className="ag-tel-sep">·</span>
+          <span className={`ag-tel-item mono ${metrics.costUsd === 0 ? "green" : "amber"}`} title={rateTip}>
+            {metrics.costUsd === 0 ? "$0" : costStr}
+          </span>
+        </>
+      )}
+
+      {rulesApplied && rulesApplied.length > 0 && (
+        <>
+          <span className="ag-tel-sep">·</span>
+          <span className="ag-tel-item purple" title={`已生效规矩：${rulesApplied.join(" / ")}`}>
+            规矩×{rulesApplied.length}
+          </span>
+        </>
+      )}
     </div>
   );
 }
@@ -288,6 +535,7 @@ export const ChatPane: React.FC<Props> = ({
   sending,
   liveStatus,
   liveText,
+  liveThinking = "",
   liveTools,
   liveStages = [],
   liveRoute = null,
@@ -332,6 +580,7 @@ export const ChatPane: React.FC<Props> = ({
   const draftBeforeHistRef = useRef<string>("");
   const dragDepthRef = useRef(0);
   const [elapsedSec, setElapsedSec] = useState(0);
+  const [showAllLiveTools, setShowAllLiveTools] = useState(false);
   const [showScrollBottom, setShowScrollBottom] = useState(false);
   const [speedGlider, setSpeedGlider] = useState<{ left: number; width: number }>({ left: 0, width: 0 });
   const speedBtnRefs = useRef<Record<WorkflowSpeed, HTMLButtonElement | null>>({
@@ -350,6 +599,7 @@ export const ChatPane: React.FC<Props> = ({
   useEffect(() => {
     if (!sending) {
       setElapsedSec(0);
+      setShowAllLiveTools(false);
       return;
     }
     const start = Date.now();
@@ -455,14 +705,36 @@ export const ChatPane: React.FC<Props> = ({
 
   useEffect(() => {
     if (popupKind !== "mention" || !projectId) return;
+    let cancelled = false;
     const t = window.setTimeout(() => {
       api
         .searchFiles(popupQuery, projectId, 12)
-        .then((res) => setMentionItems(res.items || []))
-        .catch(() => setMentionItems([]));
+        .then((res) => {
+          if (!cancelled) setMentionItems(res.items || []);
+        })
+        .catch(() => {
+          if (!cancelled) setMentionItems([]);
+        });
     }, 60);
-    return () => window.clearTimeout(t);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(t);
+    };
   }, [popupKind, popupQuery, projectId]);
+
+  // Clear stuck drag overlay if an OS/native drag cancels outside the pane
+  useEffect(() => {
+    const clearDrag = () => {
+      dragDepthRef.current = 0;
+      setDragOver(false);
+    };
+    window.addEventListener("dragend", clearDrag);
+    window.addEventListener("drop", clearDrag);
+    return () => {
+      window.removeEventListener("dragend", clearDrag);
+      window.removeEventListener("drop", clearDrag);
+    };
+  }, []);
 
   const filteredSlash = useMemo(() => {
     if (popupKind !== "slash") return [];
@@ -637,6 +909,12 @@ export const ChatPane: React.FC<Props> = ({
     }
   };
 
+  const handleFileLinkClick = (filePath: string) => {
+    navigator.clipboard?.writeText(filePath).catch(() => {});
+    const base = filePath.split(/[\\/]/).pop() || filePath;
+    onToast(`已复制文件路径：${base}`);
+  };
+
   const modeLabel = mode === "agent" ? "Agent" : mode === "plan" ? "Plan" : "Ask";
   const showChatDropOverlay = dragOver || Boolean(pointerDropItem);
 
@@ -705,272 +983,361 @@ export const ChatPane: React.FC<Props> = ({
           </div>
         )}
 
-        {messages.map((m, idx) => (
-          <div key={m.id} className={`msg-block ${m.role}`}>
-            <div className="msg-head">
-              <div className="msg-author">
-                <span className="msg-author-dot" />
-                <span>{m.role === "user" ? "你" : "造梦工坊 AI"}</span>
+        {messages.map((m, idx) =>
+          m.role === "user" ? (
+            <div key={m.id} className="msg-block user ag-user-msg">
+              <div className="ag-user-actions">
+                <button
+                  className="btn btn-ghost btn-icon sm"
+                  title="复制内容"
+                  onClick={() => {
+                    navigator.clipboard?.writeText(m.content).catch(() => {});
+                    setCopiedMsgId(m.id);
+                    setTimeout(() => setCopiedMsgId(""), 1300);
+                  }}
+                >
+                  {copiedMsgId === m.id ? <Check size={11} color="var(--green)" /> : <Copy size={11} />}
+                </button>
+                <button
+                  className="btn btn-ghost btn-icon sm"
+                  title="载回输入框编辑重发"
+                  onClick={() => {
+                    setInput(m.content);
+                    textareaRef.current?.focus();
+                    onToast("已载入输入框，可直接修改后重发");
+                  }}
+                >
+                  <Pencil size={11} />
+                </button>
+                <button
+                  className="btn btn-ghost btn-icon sm"
+                  title="重新发送该指令"
+                  disabled={sending}
+                  onClick={() => onSend(m.content)}
+                >
+                  <RotateCcw size={11} />
+                </button>
               </div>
-              <div style={{ display: "flex", alignItems: "center" }}>
-                <span className="msg-time">{m.created_at?.slice(11, 19)}</span>
-                <div className="msg-hover-bar">
+
+              {m.picks && m.picks.length > 0 && (
+                <div className="chip-bar" style={{ marginBottom: 4 }}>
+                  {m.picks.map((p) => {
+                    const lbl =
+                      p.anchor?.primary?.ownerModel?.name ||
+                      p.anchor?.primary?.hitInstance?.name ||
+                      p.anchor?.hitMesh?.name ||
+                      `(${p.u.toFixed(2)}, ${p.v.toFixed(2)})`;
+                    const pos = p.anchor?.primary?.worldPosition || p.anchor?.hitMesh?.localPosition;
+                    return (
+                      <div key={p.id} className="ctx-chip pick">
+                        {p.cropUrl && <img src={p.cropUrl} alt={lbl} />}
+                        <span>
+                          <strong>{lbl}</strong>
+                          {pos ? ` (${pos[0]}, ${pos[1]}, ${pos[2]})` : ""}
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
+              <div className="ag-user-text">{m.content}</div>
+            </div>
+          ) : (
+            <div key={m.id} className="msg-block assistant ag-assistant-msg">
+              {m.meta?.thinking && <ThinkingBlock text={m.meta.thinking} />}
+
+              {m.tool_events && m.tool_events.length > 0 && <ToolTimeline events={m.tool_events} />}
+
+              <MarkdownRenderer text={m.content} onClickFileLink={handleFileLinkClick} />
+
+              {m.meta?.decision && (
+                <DecisionCard
+                  decision={m.meta.decision}
+                  answered={messages.slice(idx + 1).some((x) => x.role === "user")}
+                  disabled={sending}
+                  onChoose={(label, desc) => {
+                    const text = desc
+                      ? `我选择方案「${label}」（${desc}），请按此方案继续执行。`
+                      : `我选择「${label}」，请按此方案继续执行。`;
+                    onSend(text);
+                  }}
+                />
+              )}
+
+              {(m.id.startsWith("err_") || m.content.startsWith("执行出错")) &&
+                !sending && (() => {
+                  const prevUser = [...messages.slice(0, idx)].reverse().find((x) => x.role === "user");
+                  return (
+                    <div className="msg-error-bar">
+                      {prevUser && (
+                        <button
+                          type="button"
+                          className="btn btn-primary btn-sm"
+                          onClick={() => onSend(prevUser.content)}
+                        >
+                          <RotateCcw size={11} /> 一键重试
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        onClick={onManageProviders}
+                      >
+                        <SlidersHorizontal size={11} /> 检查代理 / 切换模型
+                      </button>
+                    </div>
+                  );
+                })()}
+
+              {m.snapshot && (
+                <div className="msg-snap-card" onClick={() => onOpenSnapshot(m.snapshot!)}>
+                  <img src={m.snapshot.imageUrl} alt={m.snapshot.title} />
+                  <div className="msg-snap-foot">
+                    <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                      <Camera size={12} /> {m.snapshot.title}
+                    </span>
+                    <span style={{ color: "var(--accent)", fontWeight: 500 }}>点图指哪改哪 →</span>
+                  </div>
+                </div>
+              )}
+
+              <div className="ag-msg-footer">
+                <div className="ag-msg-footer-left">
+                  {m.meta?.metrics ? (
+                    <MessageTelemetryBar metrics={m.meta.metrics} rulesApplied={m.meta.rulesApplied} />
+                  ) : (
+                    <span className="ag-tel-item mono">{m.created_at?.slice(11, 16)}</span>
+                  )}
+                </div>
+                <div className="ag-msg-footer-actions">
                   <button
                     className="btn btn-ghost btn-icon sm"
-                    title="复制内容"
+                    title="复制回复"
                     onClick={() => {
                       navigator.clipboard?.writeText(m.content).catch(() => {});
                       setCopiedMsgId(m.id);
                       setTimeout(() => setCopiedMsgId(""), 1300);
                     }}
                   >
-                    {copiedMsgId === m.id ? <Check size={11} color="var(--green)" /> : <Copy size={11} />}
+                    {copiedMsgId === m.id ? <Check size={12} color="var(--green)" /> : <Copy size={12} />}
                   </button>
-                  {m.role === "user" && (
-                    <>
-                      <button
-                        className="btn btn-ghost btn-icon sm"
-                        title="载回输入框编辑重发"
-                        onClick={() => {
-                          setInput(m.content);
-                          textareaRef.current?.focus();
-                          onToast("已载入输入框，可直接修改后重发");
-                        }}
-                      >
-                        <Pencil size={11} />
-                      </button>
-                      <button
-                        className="btn btn-ghost btn-icon sm"
-                        title="重新发送该指令"
-                        disabled={sending}
-                        onClick={() => onSend(m.content)}
-                      >
-                        <RotateCcw size={11} />
-                      </button>
-                    </>
-                  )}
-                  {m.role === "assistant" && idx > 0 && messages[idx - 1]?.role === "user" && (
+                  {idx > 0 && messages[idx - 1]?.role === "user" && (
                     <button
                       className="btn btn-ghost btn-icon sm"
-                      title="换当前选中模型重新生成本轮回复"
+                      title="换当前模型重新生成"
                       disabled={sending}
                       onClick={() => onSend(messages[idx - 1].content)}
                     >
-                      <RotateCcw size={11} />
+                      <RotateCcw size={12} />
                     </button>
                   )}
                 </div>
               </div>
-            </div>
 
-            {m.picks && m.picks.length > 0 && (
-              <div className="chip-bar" style={{ marginBottom: 2 }}>
-                {m.picks.map((p) => {
-                  const lbl =
-                    p.anchor?.primary?.ownerModel?.name ||
-                    p.anchor?.primary?.hitInstance?.name ||
-                    p.anchor?.hitMesh?.name ||
-                    `(${p.u.toFixed(2)}, ${p.v.toFixed(2)})`;
-                  const pos = p.anchor?.primary?.worldPosition || p.anchor?.hitMesh?.localPosition;
+              {idx === messages.length - 1 &&
+                !sending &&
+                !m.meta?.decision &&
+                !dismissedDecisionIds[m.id] &&
+                ((m.tool_events && m.tool_events.length > 0) || Boolean(m.snapshot)) && (() => {
+                  const cpEv = [...(m.tool_events || [])].reverse().find((e) => e.checkpoint_id);
+                  const cpId = cpEv?.checkpoint_id || "";
                   return (
-                    <div key={p.id} className="ctx-chip pick">
-                      {p.cropUrl && <img src={p.cropUrl} alt={lbl} />}
-                      <span>
-                        <strong>{lbl}</strong>
-                        {pos ? ` (${pos[0]}, ${pos[1]}, ${pos[2]})` : ""}
-                      </span>
+                    <div className="msg-decision-bar">
+                      <button
+                        type="button"
+                        className="decision-btn ok"
+                        onClick={() => {
+                          setDismissedDecisionIds((prev) => ({ ...prev, [m.id]: true }));
+                          onToast("已确认本次效果");
+                        }}
+                      >
+                        <ThumbsUp size={11} /> 满意
+                      </button>
+                      <button
+                        type="button"
+                        className="decision-btn"
+                        onClick={() => {
+                          setInput("继续优化刚刚的修改：");
+                          textareaRef.current?.focus();
+                        }}
+                      >
+                        <Pencil size={11} /> 继续微调
+                      </button>
+                      {cpId && onUndoCheckpoint && (
+                        <button
+                          type="button"
+                          className="decision-btn undo"
+                          disabled={undoingCpId === cpId}
+                          onClick={async () => {
+                            setUndoingCpId(cpId);
+                            try {
+                              await onUndoCheckpoint(cpId);
+                              setDismissedDecisionIds((prev) => ({ ...prev, [m.id]: true }));
+                            } finally {
+                              setUndoingCpId("");
+                            }
+                          }}
+                          title="像 Ctrl+Z 一样一键撤回本轮代码修改"
+                        >
+                          {undoingCpId === cpId ? <Loader2 size={11} className="spin" /> : <Undo2 size={11} />}
+                          一键撤回
+                        </button>
+                      )}
                     </div>
                   );
-                })}
-              </div>
-            )}
+                })()}
+            </div>
+          )
+        )}
 
-            {m.tool_events && m.tool_events.length > 0 && <ToolTimeline events={m.tool_events} />}
-
-            <RichMessageBody text={m.content} />
-
-            {m.role === "assistant" &&
-              (m.id.startsWith("err_") || m.content.startsWith("执行出错")) &&
-              !sending && (() => {
-                const prevUser = [...messages.slice(0, idx)].reverse().find((x) => x.role === "user");
-                return (
-                  <div className="msg-error-bar">
-                    {prevUser && (
-                      <button
-                        type="button"
-                        className="btn btn-primary btn-sm"
-                        onClick={() => onSend(prevUser.content)}
-                      >
-                        <RotateCcw size={11} /> 一键重试
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      className="btn btn-sm"
-                      onClick={onManageProviders}
-                    >
-                      <SlidersHorizontal size={11} /> 检查代理 / 切换模型
+        {sending && (() => {
+          const hiddenLiveCount = showAllLiveTools ? 0 : Math.max(0, liveTools.length - 4);
+          const visibleLiveTools = hiddenLiveCount > 0 ? liveTools.slice(-4) : liveTools;
+          return (
+            <div className="msg-block assistant ag-assistant-msg">
+              <div className="ag-live-tray">
+                <div className="ag-live-head">
+                  <div className="ag-live-focus">
+                    <Loader2 size={13} className="spin" color="var(--accent)" style={{ flexShrink: 0 }} />
+                    <span>{liveStatus || "正在执行任务…"}</span>
+                  </div>
+                  <div className="ag-live-controls">
+                    <span className="ag-live-timer mono">
+                      {String(Math.floor(elapsedSec / 60)).padStart(2, "0")}:{String(elapsedSec % 60).padStart(2, "0")}
+                    </span>
+                    <button type="button" className="ag-stop-btn" onClick={onStop}>
+                      <Square size={9} fill="currentColor" /> 停止
                     </button>
                   </div>
-                );
-              })()}
+                </div>
 
-            {m.snapshot && (
-              <div className="msg-snap-card" onClick={() => onOpenSnapshot(m.snapshot!)}>
-                <img src={m.snapshot.imageUrl} alt={m.snapshot.title} />
-                <div className="msg-snap-foot">
-                  <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                    <Camera size={12} /> {m.snapshot.title}
-                  </span>
-                  <span style={{ color: "var(--accent)", fontWeight: 600 }}>点图直接指哪改哪 →</span>
-                </div>
-              </div>
-            )}
-
-            {m.role === "assistant" &&
-              idx === messages.length - 1 &&
-              !sending &&
-              !dismissedDecisionIds[m.id] &&
-              ((m.tool_events && m.tool_events.length > 0) || Boolean(m.snapshot)) && (() => {
-                const cpEv = [...(m.tool_events || [])].reverse().find((e) => e.checkpoint_id);
-                const cpId = cpEv?.checkpoint_id || "";
-                return (
-                  <div className="msg-decision-bar">
-                    <button
-                      type="button"
-                      className="decision-btn ok"
-                      onClick={() => {
-                        setDismissedDecisionIds((prev) => ({ ...prev, [m.id]: true }));
-                        onToast("已确认本次效果");
-                      }}
-                    >
-                      <ThumbsUp size={11} /> 满意
-                    </button>
-                    <button
-                      type="button"
-                      className="decision-btn"
-                      onClick={() => {
-                        setInput("继续优化刚刚的修改：");
-                        textareaRef.current?.focus();
-                      }}
-                    >
-                      <Pencil size={11} /> 继续微调
-                    </button>
-                    {cpId && onUndoCheckpoint && (
-                      <button
-                        type="button"
-                        className="decision-btn undo"
-                        disabled={undoingCpId === cpId}
-                        onClick={async () => {
-                          setUndoingCpId(cpId);
-                          try {
-                            await onUndoCheckpoint(cpId);
-                            setDismissedDecisionIds((prev) => ({ ...prev, [m.id]: true }));
-                          } finally {
-                            setUndoingCpId("");
-                          }
-                        }}
-                        title="像 Ctrl+Z 一样一键撤回本轮代码修改"
-                      >
-                        {undoingCpId === cpId ? <Loader2 size={11} className="spin" /> : <Undo2 size={11} />}
-                        一键撤回
-                      </button>
-                    )}
-                  </div>
-                );
-              })()}
-          </div>
-        ))}
-
-        {sending && (
-          <div className="msg-block assistant">
-            <div className="live-progress-card">
-              <div className="msg-head">
-                <div className="msg-author">
-                  <Loader2 size={13} className="spin" color="var(--accent)" />
-                  <span style={{ color: "var(--ink)" }}>{liveStatus || "正在实时流式执行…"}</span>
-                </div>
-                <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                  <span className="mono" style={{ fontSize: 11, color: "var(--cyan)" }}>
-                    已耗时 {String(Math.floor(elapsedSec / 60)).padStart(2, "0")}:{String(elapsedSec % 60).padStart(2, "0")}
-                  </span>
-                  <button className="btn btn-danger-ghost btn-sm" onClick={onStop}>
-                    <Square size={10} fill="currentColor" /> 中断
-                  </button>
-                </div>
-              </div>
-              {liveStages.length > 0 && (
-                <div className="wf-stage-strip">
-                  {liveStages.map((st) => (
-                    <span
-                      key={st.id}
-                      className={`wf-stage-dot ${st.status}`}
-                      title={`阶段 ${st.index}: ${st.title} (${st.status})`}
-                    >
-                      {st.status === "done" ? "✓" : st.status === "in_progress" ? "●" : st.status === "needs_you" ? "?" : st.index} {st.title}
-                    </span>
-                  ))}
-                </div>
-              )}
-              {(liveRoute || liveGate || liveCritic || liveSteers.length > 0) && (
-                <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginTop: 4 }}>
-                  {liveRoute && (
-                    <span className={`wf-tag ${liveRoute.resolved === "continuous" ? "auto" : ""}`} title={liveRoute.reason || ""}>
-                      {liveRoute.autoRouted
-                        ? `自动 → ${liveRoute.resolved === "continuous" ? "持续" : "快速"}`
-                        : liveRoute.resolved === "continuous"
-                        ? "持续模式"
-                        : "快速模式"}
-                    </span>
-                  )}
-                  {liveGate && (
-                    <span className={`wf-tag ${liveGate.status === "passed" ? "ok" : liveGate.status === "checking" ? "" : "warn"}`}>
-                      <ShieldCheck size={10} /> {liveGate.detail}
-                    </span>
-                  )}
-                  {liveCritic && liveCritic.score !== undefined && (
-                    <span className={`wf-tag ${liveCritic.pass ? "ok" : "warn"}`}>
-                      冷眼评审 {liveCritic.score}/10
-                    </span>
-                  )}
-                  {liveSteers.map((st, si) => (
-                    <span key={si} className="wf-tag steer">
-                      ↳ 已插话：{st.slice(0, 28)}
-                    </span>
-                  ))}
-                </div>
-              )}
-              {liveTools.length > 0 && (
-                <div className="tool-timeline-list" style={{ borderTop: "1px solid var(--border)", padding: "6px 0 0" }}>
-                  {liveTools.map((t, i) => (
-                    <div key={i} className="tool-step">
-                      {t.status === "running" ? (
-                        <Loader2 size={11} className="spin" color="var(--cyan)" />
-                      ) : (
-                        <span style={{ color: t.status === "ok" ? "var(--green)" : "var(--pin)", fontWeight: 700 }}>
-                          {t.status === "ok" ? "✓" : "✗"}
+                {liveStages.length > 0 && (
+                  <div className="ag-stage-checklist">
+                    {liveStages.map((st) => (
+                      <div key={st.id} className={`ag-stage-item ${st.status}`}>
+                        <span className={`ag-stage-mark ${st.status}`}>
+                          {st.status === "done" ? (
+                            <Check size={9} strokeWidth={3} />
+                          ) : st.status === "in_progress" ? (
+                            <Loader2 size={9} className="spin" />
+                          ) : st.status === "warn" ? (
+                            "!"
+                          ) : (
+                            st.index
+                          )}
                         </span>
-                      )}
-                      <span className="tool-step-name">{t.tool}</span>
-                      <span style={{ fontSize: 10.5, color: "var(--ink-3)" }}>
-                        {t.status === "running" ? "执行中…" : t.status === "ok" ? "完成" : "失败"}
+                        <span className="ag-stage-title">{st.title}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {(liveRoute || liveGate || liveCritic || liveSteers.length > 0) && (
+                  <div className="ag-live-tags">
+                    {liveRoute && (
+                      <span className={`wf-tag ${liveRoute.resolved === "continuous" ? "auto" : liveRoute.microFast ? "ok" : ""}`} title={liveRoute.reason || ""}>
+                        {liveRoute.lane === "micro_direct"
+                          ? "⚡ 极速直达"
+                          : liveRoute.microFast
+                          ? "⚡ 极速微操"
+                          : liveRoute.autoRouted
+                          ? `自动 → ${liveRoute.resolved === "continuous" ? "持续" : "快速"}`
+                          : liveRoute.resolved === "continuous"
+                          ? "持续模式"
+                          : "快速模式"}
                       </span>
+                    )}
+                    {liveGate && (
+                      <span className={`wf-tag ${liveGate.status === "passed" ? "ok" : liveGate.status === "checking" ? "" : "warn"}`}>
+                        <ShieldCheck size={10} /> {liveGate.detail}
+                      </span>
+                    )}
+                    {liveCritic && liveCritic.score !== undefined && (
+                      <span className={`wf-tag ${liveCritic.pass ? "ok" : "warn"}`}>
+                        冷眼评审 {liveCritic.score}/10
+                      </span>
+                    )}
+                    {liveSteers.map((st, si) => (
+                      <span key={si} className="wf-tag steer">
+                        ↳ 已插话：{st.slice(0, 28)}
+                      </span>
+                    ))}
+                  </div>
+                )}
+
+                {liveThinking && <ThinkingBlock text={liveThinking} live />}
+
+                {liveTools.length > 0 && (
+                  <div className="ag-live-steps">
+                    {hiddenLiveCount > 0 && (
+                      <button
+                        type="button"
+                        className="ag-live-more"
+                        onClick={() => setShowAllLiveTools(true)}
+                      >
+                        展开更早的 {hiddenLiveCount} 步操作（共 {liveTools.length} 步）
+                      </button>
+                    )}
+                    {showAllLiveTools && liveTools.length > 4 && (
+                      <button
+                        type="button"
+                        className="ag-live-more"
+                        onClick={() => setShowAllLiveTools(false)}
+                      >
+                        收起早期步骤，仅看最近 4 步
+                      </button>
+                    )}
+                    <div className="ag-step-rail">
+                      {visibleLiveTools.map((t, i) => {
+                        const meta = describeToolAction(t.tool);
+                        const sum = t.status !== "running" && t.status === "err" ? summarizeToolOutput(t.summary) : "";
+                        return (
+                          <div key={t.id || i} className={`ag-step-row ${t.status}`}>
+                            <div className="ag-step-main">
+                              <span className={`ag-step-dot ${t.status}`}>
+                                {t.status === "running" ? (
+                                  <Loader2 size={9} className="spin" />
+                                ) : t.status === "ok" ? (
+                                  <Check size={9} strokeWidth={3} />
+                                ) : (
+                                  <X size={9} strokeWidth={3} />
+                                )}
+                              </span>
+                              <span className="ag-step-ico">{meta.icon}</span>
+                              <span className="ag-step-label">{meta.label}</span>
+                              {(t.detail || sum) && (
+                                <span className="ag-step-detail mono" title={t.detail || sum}>
+                                  {t.detail || sum}
+                                </span>
+                              )}
+                              <span className="ag-step-dur mono">
+                                {t.status === "running"
+                                  ? "运行中"
+                                  : typeof t.duration_sec === "number"
+                                  ? fmtDuration(t.duration_sec)
+                                  : ""}
+                              </span>
+                            </div>
+                          </div>
+                        );
+                      })}
                     </div>
-                  ))}
-                </div>
-              )}
+                  </div>
+                )}
+              </div>
+
               {liveText ? (
-                <RichMessageBody text={liveText} />
+                <MarkdownRenderer text={liveText} onClickFileLink={handleFileLinkClick} />
               ) : liveTools.length === 0 ? (
                 <div className="thinking-skeleton" aria-hidden="true">
-                  <div className="shimmer-box" style={{ width: "88%" }} />
-                  <div className="shimmer-box" style={{ width: "68%" }} />
-                  <div className="shimmer-box" style={{ width: "46%" }} />
+                  <div className="shimmer-box" style={{ width: "82%" }} />
+                  <div className="shimmer-box" style={{ width: "60%" }} />
                 </div>
               ) : null}
             </div>
-          </div>
-        )}
+          );
+        })()}
         <div ref={endRef} />
       </div>
 

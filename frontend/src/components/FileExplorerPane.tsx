@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   ArrowLeft,
   AtSign,
@@ -69,34 +69,42 @@ export const FileExplorerPane: React.FC<Props> = ({
   const [fileData, setFileData] = useState<FileReadResult | null>(null);
   const [loadingFile, setLoadingFile] = useState(false);
   const [copied, setCopied] = useState(false);
+  const dirSeqRef = useRef(0);
+  const fileSeqRef = useRef(0);
 
   const loadDir = async (dirPath: string) => {
     if (!projectId) return;
+    const seq = ++dirSeqRef.current;
     setLoadingDir(true);
     try {
       const res = await api.listFiles(dirPath, projectId);
+      if (dirSeqRef.current !== seq) return;
       setCwd(res.cwd);
       setItems(res.items || []);
     } finally {
-      setLoadingDir(false);
+      if (dirSeqRef.current === seq) setLoadingDir(false);
     }
   };
 
   const openFile = async (relPath: string, extHint?: string) => {
     const ext = (extHint ?? (relPath.includes(".") ? `.${relPath.split(".").pop()}` : "")).toLowerCase();
+    const seq = ++fileSeqRef.current;
     setSelectedPath(relPath);
     setFileData(null);
 
     if (IMAGE_EXTS.has(ext)) {
       setSelectedKind("image");
+      setLoadingFile(false);
       return;
     }
     if (ext === ".glb") {
       setSelectedKind("glb");
+      setLoadingFile(false);
       return;
     }
     if (!TEXT_EXTS.has(ext) && ext !== "") {
       setSelectedKind("binary");
+      setLoadingFile(false);
       return;
     }
 
@@ -104,15 +112,18 @@ export const FileExplorerPane: React.FC<Props> = ({
     setLoadingFile(true);
     try {
       const res = await api.readFile(relPath, projectId);
+      if (fileSeqRef.current !== seq) return;
       setFileData(res);
     } catch (e: any) {
-      onToast(`读取文件失败：${e?.message || String(e)}`);
+      if (fileSeqRef.current === seq) onToast(`读取文件失败：${e?.message || String(e)}`);
     } finally {
-      setLoadingFile(false);
+      if (fileSeqRef.current === seq) setLoadingFile(false);
     }
   };
 
   useEffect(() => {
+    dirSeqRef.current += 1;
+    fileSeqRef.current += 1;
     setSelectedPath("");
     setSelectedKind("none");
     setFileData(null);

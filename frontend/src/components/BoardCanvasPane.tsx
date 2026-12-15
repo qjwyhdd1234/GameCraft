@@ -275,7 +275,9 @@ export const BoardCanvasPane: React.FC<Props> = ({
         return;
       }
       if (d.lastPos && (d.lastPos.x !== d.ox || d.lastPos.y !== d.oy)) {
-        onPatchBoard({ path: d.path, place: d.lastPos });
+        if (!isFilteredRef.current) {
+          onPatchBoard({ path: d.path, place: d.lastPos });
+        }
       }
     };
     window.addEventListener("mousemove", onWinMove);
@@ -283,11 +285,33 @@ export const BoardCanvasPane: React.FC<Props> = ({
     return () => {
       window.removeEventListener("mousemove", onWinMove);
       window.removeEventListener("mouseup", onWinUp);
+      if (dragCardRef.current) {
+        dragCardRef.current = null;
+        notifyPointerDragChat(null);
+      }
     };
   }, [draggingCardPath]);
   const [localStickyPos, setLocalStickyPos] = useState<Record<string, { x: number; y: number }>>({});
+  const [stickyDrafts, setStickyDrafts] = useState<Record<string, string>>({});
+  const stickyDraftsRef = useRef<Record<string, string>>({});
+  stickyDraftsRef.current = stickyDrafts;
+  const isFilteredRef = useRef(false);
   const [vpSize, setVpSize] = useState<{ w: number; h: number }>({ w: 960, h: 680 });
   const autoFittedRef = useRef(false);
+
+  // Sync sticky draft cache cleanly when board stickies refresh from backend
+  useEffect(() => {
+    const liveIds = new Set((board.stickies || []).map((s) => s.id));
+    setStickyDrafts((prev) => {
+      let changed = false;
+      const next: Record<string, string> = {};
+      for (const [k, v] of Object.entries(prev)) {
+        if (liveIds.has(k)) next[k] = v;
+        else changed = true;
+      }
+      return changed ? next : prev;
+    });
+  }, [board.stickies]);
 
   const stopCamAnim = () => {
     animModeRef.current = "idle";
@@ -359,16 +383,26 @@ export const BoardCanvasPane: React.FC<Props> = ({
     startCamLoop();
   };
 
-  useEffect(() => () => stopCamAnim(), []);
+  useEffect(() => () => {
+    stopCamAnim();
+    notifyPointerDragChat(null);
+  }, []);
 
   useEffect(() => {
     stopCamAnim();
+    dragCardRef.current = null;
+    dragStickyRef.current = null;
+    panStartRef.current = null;
+    notifyPointerDragChat(null);
+    setPointerGhost(null);
     setGroupFilter("__all__");
     setLocalPlaces({});
     setLocalStickyPos({});
+    setStickyDrafts({});
     setSnapGuides([]);
     setDraggingCardPath(null);
     setDraggingStickyId(null);
+    setPanning(false);
     setLightboxIdx(-1);
   }, [kind, projectId]);
 
@@ -400,6 +434,7 @@ export const BoardCanvasPane: React.FC<Props> = ({
     groupFilter !== "__all__" ||
     search.trim() !== "" ||
     (kind === "asset" ? assetCategory !== "all" : designCategory !== "all");
+  isFilteredRef.current = isFiltered;
 
   const filteredItems = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -455,14 +490,19 @@ export const BoardCanvasPane: React.FC<Props> = ({
     [visibleItems, localPlaces, board.places, autoPosMap]
   );
 
-  // Unsent feedback counter across picks + asset_picks + stickies (exact Genex countUnsentFeedback)
+  // Unsent feedback counter across picks + asset_picks + stickies (including live unblurred drafts)
   const unsentCount = useMemo(() => {
     let total = 0;
     for (const v of Object.values(board.picks || {})) if (v && !v.told) total += 1;
     for (const v of Object.values(board.asset_picks || {})) if (v && !v.told) total += 1;
-    for (const s of board.stickies || []) if (s && !s.told && String(s.text || "").trim()) total += 1;
+    for (const s of board.stickies || []) {
+      if (!s) continue;
+      const curText = stickyDrafts[s.id] !== undefined ? stickyDrafts[s.id] : String(s.text || "");
+      const dirty = stickyDrafts[s.id] !== undefined && stickyDrafts[s.id] !== String(s.text || "");
+      if ((!s.told || dirty) && curText.trim()) total += 1;
+    }
     return total;
-  }, [board]);
+  }, [board, stickyDrafts]);
 
   const fitToBounds = (ptsOverride?: Array<{ x: number; y: number }>, instant = false) => {
     const pts = ptsOverride ?? visibleItems.map(getPos);
@@ -620,6 +660,8 @@ export const BoardCanvasPane: React.FC<Props> = ({
   };
 
   const handleTellAI = async () => {
+    const drafts = stickyDraftsRef.current;
+    const dirtyPatches: Array<{ sticky: { id: string; x: number; y: number; text: string } }> = [];
     const lines: string[] = [];
     for (const [p, v] of Object.entries(board.picks || {})) {
       if (v && !v.told) lines.push(`- [${v.pick === "use" ? "用这个" : "不要这个"}] 设计稿: ${p}`);
@@ -628,12 +670,25 @@ export const BoardCanvasPane: React.FC<Props> = ({
       if (v && !v.told) lines.push(`- [${v.pick === "use" ? "入选" : "弃用"}] 素材: ${p}`);
     }
     for (const s of board.stickies || []) {
-      if (s && !s.told && String(s.text || "").trim()) lines.push(`- [画布便利贴] ${String(s.text).trim()}`);
+      if (!s) continue;
+      const curText = drafts[s.id] !== undefined ? drafts[s.id] : String(s.text || "");
+      const isDirty = drafts[s.id] !== undefined && drafts[s.id] !== String(s.text || "");
+      if (isDirty) {
+        const pos = localStickyPos[s.id] || { x: Number(s.x || 40), y: Number(s.y || 40) };
+        dirtyPatches.push({ sticky: { id: s.id, x: pos.x, y: pos.y, text: curText } });
+      }
+      if ((!s.told || isDirty) && curText.trim()) {
+        lines.push(`- [画布便利贴] ${curText.trim()}`);
+      }
     }
     if (lines.length === 0) {
       onToast("当前没有未发送的新标注或便利贴");
       return;
     }
+    for (const dp of dirtyPatches) {
+      await onPatchBoard(dp);
+    }
+    setStickyDrafts({});
     const prompt = `我在工作室画布标记了以下选型与批注，请按此继续推进：\n${lines.join("\n")}`;
     onSendBoardFeedback(prompt);
     await onPatchBoard({ markTold: true });
@@ -834,6 +889,22 @@ export const BoardCanvasPane: React.FC<Props> = ({
       setPanning(false);
     }
   };
+
+  const onStageMouseUpRef = useRef<() => void>(() => {});
+  onStageMouseUpRef.current = onStageMouseUp;
+  useEffect(() => {
+    const onGlobalRelease = () => {
+      if (panStartRef.current || dragStickyRef.current) {
+        onStageMouseUpRef.current();
+      }
+    };
+    window.addEventListener("mouseup", onGlobalRelease);
+    window.addEventListener("blur", onGlobalRelease);
+    return () => {
+      window.removeEventListener("mouseup", onGlobalRelease);
+      window.removeEventListener("blur", onGlobalRelease);
+    };
+  }, []);
 
   const renderCardMedia = (item: GenexBoardItem, allowLiveHtml: boolean) => {
     const is3d = MODEL_EXTS.has(item.ext);
@@ -1229,11 +1300,16 @@ export const BoardCanvasPane: React.FC<Props> = ({
                     </button>
                   </div>
                   <textarea
-                    defaultValue={st.text}
+                    value={stickyDrafts[st.id] !== undefined ? stickyDrafts[st.id] : st.text}
                     placeholder="输入给 AI 的修改意见…"
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setStickyDrafts((prev) => ({ ...prev, [st.id]: val }));
+                    }}
                     onBlur={(e) => {
-                      if (e.target.value !== st.text) {
-                        onPatchBoard({ sticky: { ...st, x: pos.x, y: pos.y, text: e.target.value } });
+                      const val = e.target.value;
+                      if (val !== st.text) {
+                        onPatchBoard({ sticky: { ...st, x: pos.x, y: pos.y, text: val } });
                       }
                     }}
                   />
@@ -1266,11 +1342,9 @@ export const BoardCanvasPane: React.FC<Props> = ({
               <button
                 className={`hud-btn ${tool === "sticky" ? "active" : ""}`}
                 onClick={() => {
-                  setTool((t) => {
-                    const next = t === "sticky" ? "move" : "sticky";
-                    if (next === "sticky") onToast("点击画布任意空白处贴上便利贴");
-                    return next;
-                  });
+                  const next = tool === "sticky" ? "move" : "sticky";
+                  setTool(next);
+                  if (next === "sticky") onToast("点击画布任意空白处贴上便利贴");
                 }}
               >
                 <StickyNote size={12} color="#fde047" /> 便利贴
@@ -1409,6 +1483,7 @@ export const BoardCanvasPane: React.FC<Props> = ({
                 alt={lightboxItem.name}
                 className={`lightbox-img ${lightboxZoomed ? "zoomed" : ""}`}
                 onLoad={() => setLightboxLoaded(true)}
+                onError={() => setLightboxLoaded(true)}
                 onClick={() => setLightboxZoomed((z) => !z)}
                 title={lightboxZoomed ? "点击还原尺寸" : "点击放大 1.75× 查看细节"}
                 style={{

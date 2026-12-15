@@ -17,14 +17,16 @@ import os
 from pathlib import Path
 import re
 import shutil
+import socket
 import subprocess
 from typing import Any
+from urllib.parse import urlparse
 import uuid
 
 from ..config import APP_DATA_DIR
 from ..db import StudioDB
 from ..engines.ai_native import compute_visual_metrics_vs_reference
-from ..engines.cc_switch import resolve_cc_switch_provider
+from ..engines.cc_switch import discover_cc_switch_providers, resolve_cc_switch_provider
 from ..engines.spatial_studio import (
     capture_studio_motion_preview,
     capture_studio_spatial_snapshot,
@@ -35,9 +37,13 @@ from .models import (
     AnthropicAPIAdapter,
     GeminiAPIAdapter,
     OpenAICompatAdapter,
+    OpenAIResponsesAdapter,
     build_anthropic_user_content,
     build_gemini_user_parts,
     build_openai_user_content,
+    build_responses_user_content,
+    extract_responses_output,
+    find_codex_bin,
     parse_gemini_response,
     run_local_cli_turn,
 )
@@ -72,6 +78,14 @@ _QUICK_TWEAK_RE = re.compile(
     r"(只改|微调|稍微|调一下|改个颜色|换个颜色|移一下|挪一下|挪高|挪低|删掉|看看|为什么|查一下|帮我检查|单独渲染|隔离渲染|四视图检查|什么情况)",
     re.IGNORECASE,
 )
+_MICRO_OP_RE = re.compile(
+    r"(删掉|删除|移除|去掉|干掉|清掉|隐藏|藏起来|显示|取消隐藏|移动|移到|移一下|挪一下|挪动|挪高|挪低|挪到|往左|往右|往前|往后|往上|往下|平移|旋转|转动|转一下|放大|缩小|缩放|改色|改颜色|改个颜色|换个颜色|改透明|改材质|重命名|改名|复制一个|贴地|落位|调大|调小)",
+    re.IGNORECASE,
+)
+_MICRO_BLOCKER_RE = re.compile(
+    r"(建图|搭建|整张|全图|批量|从零|从头|重做|新建模型|生成.*模型|脚本|系统|UI|HUD|玩法|Playtest|动画|动作|特效|粒子|效果图|精修|重构|全流程|所有板块|全部)",
+    re.IGNORECASE,
+)
 _MULTI_STEP_LIST_RE = re.compile(r"(?:^|\s)[1-9][\.、\)][\s\S]*?(?:^|\s)[2-9][\.、\)]", re.MULTILINE)
 _NEEDS_USER_RE = re.compile(
     r"(需要你确认|请你确认|等你拍板|请告诉我|请提供|授权权限|NEEDS_YOU|无法继续.*等待)",
@@ -100,6 +114,28 @@ def get_workflow_config(engine_cfg: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def is_micro_fast_task(
+    user_text: str,
+    *,
+    requested_speed: str = "auto",
+    mode: str = "agent",
+    has_picks: bool = False,
+) -> bool:
+    """Detect simple single-target edits (delete/move/rotate/scale/recolor/hide) suitable for the ultra-fast lane."""
+    if requested_speed == "continuous" or mode == "plan":
+        return False
+    txt = (user_text or "").strip()
+    if not txt or len(txt) > 85:
+        return False
+    if _CONTINUOUS_EXPLICIT_RE.search(txt) or _MULTI_STEP_LIST_RE.search(txt) or _MICRO_BLOCKER_RE.search(txt):
+        return False
+    if _MICRO_OP_RE.search(txt):
+        return True
+    if has_picks and len(txt) <= 40 and not _GAMEPLAY_RE.search(txt) and not _MOTION_RE.search(txt):
+        return True
+    return False
+
+
 def resolve_execution_speed(
     requested_speed: str | None,
     user_text: str,
@@ -110,12 +146,19 @@ def resolve_execution_speed(
 ) -> dict[str, Any]:
     """Resolve user-selected mode ('auto' | 'fast' | 'continuous') into concrete execution path ('fast' | 'continuous')."""
     req = requested_speed if requested_speed in ("auto", "fast", "continuous") else "auto"
+    micro = is_micro_fast_task(user_text, requested_speed=req, mode=mode, has_picks=has_picks)
     if mode in ("plan", "ask"):
-        return {"requested": req, "resolved": "fast", "autoRouted": False, "reason": "只读模式走快速通道"}
+        return {"requested": req, "resolved": "fast", "microFast": micro, "autoRouted": False, "reason": "只读模式走快速通道"}
     if req == "fast":
-        return {"requested": "fast", "resolved": "fast", "autoRouted": False, "reason": "已固定为「快速」模式"}
+        return {
+            "requested": "fast",
+            "resolved": "fast",
+            "microFast": micro,
+            "autoRouted": False,
+            "reason": "极速微操通道（低延迟直达）" if micro else "已固定为「快速」模式",
+        }
     if req == "continuous":
-        return {"requested": "continuous", "resolved": "continuous", "autoRouted": False, "reason": "已固定为「持续」多阶段模式"}
+        return {"requested": "continuous", "resolved": "continuous", "microFast": False, "autoRouted": False, "reason": "已固定为「持续」多阶段模式"}
 
     # Smart 'auto' mode routing
     txt = (user_text or "").strip()
@@ -123,13 +166,23 @@ def resolve_execution_speed(
         return {
             "requested": "auto",
             "resolved": "continuous",
+            "microFast": False,
             "autoRouted": True,
             "reason": "检测到大型全流程/多阶段任务，自动切入「持续」模式",
+        }
+    if micro:
+        return {
+            "requested": "auto",
+            "resolved": "fast",
+            "microFast": True,
+            "autoRouted": True,
+            "reason": "检测到简单单点微操，自动走「极速微操」通道压缩延迟",
         }
     if _QUICK_TWEAK_RE.search(txt) and len(txt) < 120:
         return {
             "requested": "auto",
             "resolved": "fast",
+            "microFast": False,
             "autoRouted": True,
             "reason": "检测到单点微调/排查任务，自动走「快速」模式省额度",
         }
@@ -137,8 +190,9 @@ def resolve_execution_speed(
         return {
             "requested": "auto",
             "resolved": "continuous",
+            "microFast": False,
             "autoRouted": True,
-            "reason": "已锁定目标效果图且需整图搭建，自动切入「持续」5 阶段模式",
+            "reason": "已锁定目标效果图且需整图搭建，自动切入「持续」3 阶段高速模式",
         }
 
     domain_hits = sum(
@@ -150,6 +204,7 @@ def resolve_execution_speed(
         return {
             "requested": "auto",
             "resolved": "continuous",
+            "microFast": False,
             "autoRouted": True,
             "reason": "检测到跨领域/多步骤复合需求，自动切入「持续」模式",
         }
@@ -158,12 +213,14 @@ def resolve_execution_speed(
         return {
             "requested": "auto",
             "resolved": "fast",
+            "microFast": False,
             "autoRouted": True,
             "reason": "已锚定局部精准选区，自动走「快速」模式直接修改",
         }
     return {
         "requested": "auto",
         "resolved": "fast",
+        "microFast": False,
         "autoRouted": True,
         "reason": "常规单步任务，自动走「快速」模式省额度",
     }
@@ -231,36 +288,22 @@ def build_stage_plan(
         stages = [
             {
                 "id": "atmosphere",
-                "title": "全局光影与氛围定调",
-                "focus": "先校准 Lighting / Sky / Atmosphere / ColorCorrection 与主色板对齐，建立基准日照与雾效层次。",
+                "title": "光影氛围与地形基底",
+                "focus": "用 1-2 个批量事务一次性对齐 Lighting / Sky / Atmosphere / ColorCorrection、持久化 DayNightConfig 并塑形地形起伏、道路与岸线；严禁零散试探，改完按对齐机位拍 1 张改后图验效。",
                 "gateKind": "visual",
                 "shouldCritic": False,
             },
             {
-                "id": "terrain_flow",
-                "title": "地形起伏与视觉动线",
-                "focus": "塑造高低错落地形、道路动线与视线走廊，确保角色通行顺畅、无生硬方台与穿帮切面。",
-                "gateKind": "visual",
-                "shouldCritic": False,
-            },
-            {
-                "id": "landmarks",
-                "title": "主地标与三景层次落地",
-                "focus": "摆放并校准前景/中景/远景主地标与建筑体块，全部贴地防悬空，锁定主视角构图。",
-                "gateKind": "visual",
-                "shouldCritic": True,
-            },
-            {
-                "id": "foliage_zones",
-                "title": "生态分层与分区植被铺装",
-                "focus": "按板块差异分层铺设基础地被、装饰草丛、灌木与乔木，避免千篇一律与遮挡核心镜头。",
+                "id": "landmarks_foliage",
+                "title": "主地标与生态植被批量落地",
+                "focus": "直接复用上一阶段记录的坐标，用 1-2 个批量脚本/ScenePatch 一次性落地主地标、水体瀑布与分区域生态植被（全部贴地防悬空、严禁破坏既有成品），改完按对齐机位拍 1 张图验效。",
                 "gateKind": "visual",
                 "shouldCritic": False,
             },
             {
                 "id": "polish_audit",
-                "title": "局域控光与全图体检验收",
-                "focus": "补充重点局部点光与细节氛围件，运行全图悬空/白模体检并按对齐机位抓拍终验图对照效果图收尾。",
+                "title": "局域控光、冷眼对照与终验存盘",
+                "focus": "补充重点局部点光与水雾/氛围细节，调 studio_evidence_packet 量化核查悬空/白模/色差 ΔE，按对齐机位拍终验图交冷眼评审收尾存盘。",
                 "gateKind": "visual",
                 "shouldCritic": True,
             },
@@ -378,6 +421,14 @@ class CheckpointManager:
         self.db = db
         self.studio_bridge = studio_bridge
 
+    def _safe_project_dir(self, project_id: str) -> Path:
+        safe_pid = re.sub(r"[^0-9A-Za-z._\-\u4e00-\u9fff]+", "_", (project_id or "").strip()).strip("._") or "project"
+        root_res = CHECKPOINTS_DIR.resolve()
+        target = (root_res / safe_pid).resolve()
+        if target != root_res and root_res not in target.parents:
+            raise ValueError(f"Unsafe project_id for checkpoints: {project_id!r}")
+        return target
+
     async def create(
         self,
         *,
@@ -390,7 +441,7 @@ class CheckpointManager:
         save_studio: bool = True,
     ) -> dict[str, Any]:
         cp_id = f"cp_{uuid.uuid4().hex[:10]}"
-        cp_dir = CHECKPOINTS_DIR / project_id / cp_id
+        cp_dir = self._safe_project_dir(project_id) / cp_id
         git_head = ""
         git_stash_ref = ""
         backed_files: list[str] = []
@@ -436,15 +487,30 @@ class CheckpointManager:
                 backed_files = await asyncio.to_thread(_copy_dirty_files)
 
         # Save live Roblox Studio place + lightweight backup of .rbxl/.rbxlx (<= 80MB, keep newest 5)
+        studio_save_error = ""
         if save_studio and self.studio_bridge is not None:
             try:
                 studios = await self.studio_bridge.list_studios(poll_attempts=1, poll_delay=0.1)
                 if studios:
-                    sid, _ = await self.studio_bridge.resolve_studio_id()
-                    await self.studio_bridge.call_raw("save_place", {"studio_id": sid}, timeout=20)
-                    studio_saved = True
-            except Exception:
-                pass
+                    if hasattr(self.studio_bridge, "save_place"):
+                        for save_try in range(2):
+                            sres = await self.studio_bridge.save_place(notes=label[:80], timeout=75.0)
+                            if isinstance(sres, dict) and sres.get("saved"):
+                                studio_saved = True
+                                studio_save_error = ""
+                                break
+                            studio_save_error = str((sres or {}).get("error") or "save_place returned error")[:200]
+                            low_err = studio_save_error.lower()
+                            if any(tok in low_err for tok in ("not reachable", "dmn_id_edit", "未检测到", "disconnected")):
+                                break
+                            if save_try == 0:
+                                await asyncio.sleep(1.5)
+                    else:
+                        sid, _ = await self.studio_bridge.resolve_studio_id()
+                        await self.studio_bridge.call_raw("save_place", {"studio_id": sid}, timeout=75.0)
+                        studio_saved = True
+            except Exception as exc:
+                studio_save_error = str(exc)[:200]
 
         try:
             for ext in ("*.rbxl", "*.rbxlx"):
@@ -480,11 +546,12 @@ class CheckpointManager:
                 "backedFileCount": len(backed_files),
                 "placeBackup": place_backup,
                 "isGitRepo": ok_repo,
+                "studioSaveError": studio_save_error,
             },
         )
 
     def _prune_old_place_backups(self, project_id: str, keep: int = 5) -> None:
-        base = CHECKPOINTS_DIR / project_id
+        base = self._safe_project_dir(project_id)
         if not base.is_dir():
             return
         place_dirs = [d / "place" for d in base.iterdir() if (d / "place").is_dir()]
@@ -493,7 +560,7 @@ class CheckpointManager:
             shutil.rmtree(old, ignore_errors=True)
 
     def _prune_old_checkpoints(self, project_id: str, keep: int = 25) -> None:
-        base = CHECKPOINTS_DIR / project_id
+        base = self._safe_project_dir(project_id)
         if not base.is_dir():
             return
         cp_dirs = [d for d in base.iterdir() if d.is_dir()]
@@ -624,9 +691,24 @@ async def evaluate_hard_finish_gate(
     reference_camera: dict[str, Any] | None,
     cli_signals: dict[str, bool] | None = None,
     emit: Any = None,
+    allow_studio: bool = True,
+    require_mutation: bool = False,
+    stage_title: str = "",
 ) -> dict[str, Any]:
     """Enforce code-level verification gate; auto-run missing checks when Studio is online."""
     req = contract.get("required") or "none"
+    if allow_studio and getattr(executor, "studio_disconnected", False):
+        disc_err = str(getattr(executor, "studio_disconnect_error", "") or "连接中断")[:180]
+        return {
+            "passed": False,
+            "required": req,
+            "fatalDisconnect": True,
+            "detail": "Studio 连接已断开，已安全暂停",
+            "defects": [
+                f"Roblox Studio 连接已断开或被退回主页（{disc_err}），为防止改动丢失与继续空耗额度，已安全暂停。请在 Studio 重新打开场景后继续。"
+            ],
+            "reworkPrompt": "",
+        }
     if req == "none":
         return {"passed": True, "required": "none", "detail": contract.get("reason") or "免检放行", "defects": [], "reworkPrompt": ""}
 
@@ -636,14 +718,72 @@ async def evaluate_hard_finish_gate(
 
     sig = cli_signals or {}
     studios: list[dict[str, Any]] = []
-    try:
-        studios = await studio_bridge.list_studios(poll_attempts=1, poll_delay=0.15)
-    except Exception:
-        studios = []
-    studio_online = bool(studios)
+    if allow_studio:
+        try:
+            studios = await studio_bridge.list_studios(poll_attempts=1, poll_delay=0.15)
+        except Exception:
+            studios = []
+    studio_online = bool(allow_studio and studios)
 
     defects: list[str] = []
     evidence_kind = ""
+
+    # 0) Offline Static Script Gate (runs even when Studio is offline whenever scripts were modified)
+    touched_scripts = [
+        p for p in (getattr(executor, "code_touched_files", None) or [])
+        if str(p).lower().endswith((".luau", ".lua"))
+    ]
+    if touched_scripts and project_root and project_root.is_dir():
+        try:
+            from ..engines.platforms import get_platform_adapter
+
+            adapter = get_platform_adapter(getattr(executor, "project_kind", "roblox"))
+            await _say(f"硬验收门禁：正在离线静态检查 {len(touched_scripts)} 个改动脚本…")
+            srep = await adapter.check_scripts(project_root, changed_files=touched_scripts)
+            if not srep.get("passed", True):
+                for err in (srep.get("errors") or [])[:6]:
+                    defects.append(
+                        f"离线脚本检查失败 [{err.get('tool', 'lint')}] {err.get('file', '')}:{err.get('line', 0)} - {err.get('message', '')}"
+                    )
+        except Exception:
+            pass
+
+    # 0.5) Guard against empty-mutation continuous stages (read-only probing + "I will do..." promises)
+    if require_mutation:
+        did_mutate = bool(
+            getattr(executor, "studio_mutated", False)
+            or getattr(executor, "code_touched_files", None)
+            or getattr(executor, "model_touched", False)
+            or sig.get("studio_touched")
+            or sig.get("code_touched")
+            or sig.get("model_touched")
+        )
+        if not did_mutate:
+            exhausted_hint = "（工具调用步数已用满仍未落盘改动）" if getattr(executor, "loop_exhausted", False) else ""
+            defects.append(
+                f"本阶段「{stage_title or '构建阶段'}」仅完成了只读探测或改动前拍照{exhausted_hint}，未对 Studio 场景或项目文件执行任何实际修改。"
+                "严禁仅口头承诺「我会做…」，请立刻直接执行实际写入修改，改完后再按对齐机位重新拍改后对比图。"
+            )
+
+    if not allow_studio:
+        passed = len(defects) == 0
+        rework_prompt = ""
+        if not passed:
+            bullet_str = "\n".join(f"- {d}" for d in defects)
+            rework_prompt = (
+                "=== 【代码级硬验收门禁拦截 · 必须修复以下问题后再交卷】 ===\n"
+                f"{bullet_str}\n"
+                "请直接针对上述实测问题在本地工作区完成修复并复验。"
+            )
+        return {
+            "passed": passed,
+            "required": req,
+            "skippedOffline": True,
+            "evidenceKind": "offline_static",
+            "detail": "隔离/离线角色已跳过 Studio 实机门禁（仅做本地静态与改动核验）" if passed else f"门禁拦截（{len(defects)} 项待修复）",
+            "defects": defects,
+            "reworkPrompt": rework_prompt,
+        }
 
     # Target hint from first spatial pick if available
     target_path = ""
@@ -670,27 +810,34 @@ async def evaluate_hard_finish_gate(
                     )
                     executor.latest_gameplay_result = gp
                     executor.latest_snapshot_payload = gp["anim_payload"]
+                    if hasattr(executor, "latest_visual_kind"):
+                        executor.latest_visual_kind = "gameplay"
                     executor.gameplay_verified = True
                     executor.gameplay_passed = bool(gp["passed"])
                     executor.gameplay_errors = list(gp.get("errors") or [])
                     executor.visual_verified = True
                 except Exception as exc:
                     defects.append(f"Playtest 自动门禁启动失败：{exc}")
-            else:
+            elif not defects:
                 return {
                     "passed": True,
                     "required": req,
                     "skippedOffline": True,
-                    "detail": "Studio 未连接，跳过实机 Playtest 门禁（连接后可用 /playtest 复验）",
+                    "detail": "Studio 未连接，已完成离线脚本门禁并跳过实机 Playtest（连接后可用 /playtest 复验）",
                     "defects": [],
                     "reworkPrompt": "",
                 }
 
         if executor.gameplay_verified:
             evidence_kind = "gameplay_verify"
-            if executor.gameplay_passed is False or executor.gameplay_errors:
-                for err in (executor.gameplay_errors or [])[:6]:
-                    defects.append(f"Playtest 运行期报错：{err}")
+            for err in (executor.gameplay_errors or [])[:6]:
+                defects.append(f"Playtest 运行期报错：{err}")
+            if executor.gameplay_passed is False and not executor.gameplay_errors:
+                gp_res = getattr(executor, "latest_gameplay_result", None) or {}
+                probes = gp_res.get("probeResults") if isinstance(gp_res, dict) else {}
+                defects.append(
+                    f"Playtest 实机运行未通过（未捕获显式错误日志，探针状态：{json.dumps(probes, ensure_ascii=False)[:160]}），请排查客户端启动或交互脚本"
+                )
 
     elif req == "motion":
         if not executor.motion_verified and not sig.get("motion_verified"):
@@ -709,6 +856,8 @@ async def evaluate_hard_finish_gate(
                     )
                     executor.latest_motion_result = mot
                     executor.latest_snapshot_payload = mot["anim_payload"]
+                    if hasattr(executor, "latest_visual_kind"):
+                        executor.latest_visual_kind = "motion"
                     executor.motion_verified = True
                     executor.visual_verified = True
                     evidence_kind = "motion_preview"
@@ -740,6 +889,8 @@ async def evaluate_hard_finish_gate(
                         target_path=target_path,
                     )
                     executor.latest_snapshot_payload = payload
+                    if hasattr(executor, "latest_visual_kind"):
+                        executor.latest_visual_kind = "snapshot"
                     executor.visual_verified = True
                     evidence_kind = "roblox_studio"
                 except Exception as exc:
@@ -830,18 +981,45 @@ def _extract_critic_json(raw_text: str) -> dict[str, Any] | None:
         return None
 
 
-def _pick_critic_channel(
+def _is_local_endpoint_reachable(base_url: str, timeout_sec: float = 0.15) -> bool:
+    """Quickly skip stopped loopback relays (e.g. local ccswitch_bridge on port 4000)."""
+    try:
+        parsed = urlparse(base_url or "")
+        host = (parsed.hostname or "").lower()
+        if host not in ("127.0.0.1", "localhost", "::1"):
+            return True
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        with socket.create_connection((host, port), timeout=timeout_sec):
+            return True
+    except OSError:
+        return False
+
+
+def _pick_critic_candidates(
     engine_cfg: dict[str, Any],
     *,
     active_provider: str,
     active_model: str,
-) -> tuple[str, dict[str, Any]] | None:
-    """Choose an independent multimodal channel for cold-eye visual critique."""
+) -> list[tuple[str, dict[str, Any]]]:
+    """Build ordered multimodal candidate channels for cold-eye visual critique (supports roleModels.critic & ccswitch)."""
     wf = get_workflow_config(engine_cfg)
-    explicit_p = wf["criticProvider"]
-    explicit_m = wf["criticModel"]
+    roles = engine_cfg.get("roleModels") if isinstance(engine_cfg.get("roleModels"), dict) else {}
+    critic_slot = roles.get("critic") if isinstance(roles.get("critic"), dict) else {}
+    explicit_p = str(critic_slot.get("provider") or wf["criticProvider"] or "").strip()
+    explicit_m = str(critic_slot.get("model") or wf["criticModel"] or "").strip()
+    explicit_eff = str(critic_slot.get("effort") or "medium").strip()
 
     def _resolve_one(prov: str, mdl: str) -> tuple[str, dict[str, Any]] | None:
+        if prov in ("cli_agy", "cli_codex", "cli_claude"):
+            return (
+                "cli",
+                {
+                    "provider": prov,
+                    "model": mdl,
+                    "effort": explicit_eff or "medium",
+                    "label": f"{prov}:{mdl or 'default'}",
+                },
+            )
         if prov == "gemini_api" and (engine_cfg.get("geminiApiKeys") or []):
             return (
                 "gemini",
@@ -853,11 +1031,14 @@ def _pick_critic_channel(
                 },
             )
         if prov == "openai_compat" and (engine_cfg.get("openaiApiKey") or "127.0.0.1" in (engine_cfg.get("openaiBaseUrl") or "")):
+            burl = engine_cfg.get("openaiBaseUrl") or "https://api.openai.com/v1"
+            if not _is_local_endpoint_reachable(burl):
+                return None
             return (
                 "openai",
                 {
                     "apiKey": engine_cfg.get("openaiApiKey") or "",
-                    "baseUrl": engine_cfg.get("openaiBaseUrl") or "https://api.openai.com/v1",
+                    "baseUrl": burl,
                     "model": mdl or engine_cfg.get("openaiModel") or "gpt-4.1",
                     "label": f"openai_compat:{mdl or engine_cfg.get('openaiModel') or 'gpt-4.1'}",
                 },
@@ -865,31 +1046,50 @@ def _pick_critic_channel(
         if prov.startswith("ccswitch:"):
             ccp = resolve_cc_switch_provider(prov, str(engine_cfg.get("ccSwitchDbPath") or ""))
             if ccp:
+                burl = str(ccp.get("baseUrl") or "")
+                if burl and not _is_local_endpoint_reachable(burl):
+                    return None
                 proto = str(ccp.get("protocol") or "openai").lower()
                 cm = mdl or ((ccp.get("models") or [""])[0])
                 if proto == "anthropic":
-                    return ("anthropic", {"apiKey": ccp.get("apiKey", ""), "baseUrl": ccp.get("baseUrl", ""), "model": cm or "claude-sonnet-4-5", "label": f"{prov}:{cm}"})
+                    return ("anthropic", {"apiKey": ccp.get("apiKey", ""), "baseUrl": burl, "model": cm or "claude-sonnet-4-5", "label": f"{prov}:{cm}"})
                 if proto == "gemini":
-                    return ("gemini", {"apiKeys": [ccp.get("apiKey", "")], "baseUrl": ccp.get("baseUrl", ""), "model": cm or "gemini-2.5-flash", "label": f"{prov}:{cm}"})
-                return ("openai", {"apiKey": ccp.get("apiKey", ""), "baseUrl": ccp.get("baseUrl", ""), "model": cm or "gpt-4.1", "label": f"{prov}:{cm}"})
+                    return ("gemini", {"apiKeys": [ccp.get("apiKey", "")], "baseUrl": burl, "model": cm or "gemini-2.5-flash", "label": f"{prov}:{cm}"})
+                if proto == "openai_responses":
+                    return ("openai_responses", {"apiKey": ccp.get("apiKey", ""), "baseUrl": burl, "model": cm or "gpt-4.1", "label": f"{prov}:{cm}"})
+                return ("openai", {"apiKey": ccp.get("apiKey", ""), "baseUrl": burl, "model": cm or "gpt-4.1", "label": f"{prov}:{cm}"})
         if prov.startswith("custom:"):
             cid = prov.split(":", 1)[1]
             cp = next((p for p in (engine_cfg.get("customProviders") or []) if p.get("id") == cid and p.get("enabled", True)), None)
             if cp and (cp.get("apiKey") or "127.0.0.1" in str(cp.get("baseUrl") or "")):
+                burl = str(cp.get("baseUrl") or "")
+                if burl and not _is_local_endpoint_reachable(burl):
+                    return None
                 proto = str(cp.get("protocol") or "openai").lower()
                 cm = mdl or ((cp.get("models") or [""])[0])
                 if proto == "anthropic":
-                    return ("anthropic", {"apiKey": cp.get("apiKey", ""), "baseUrl": cp.get("baseUrl", ""), "model": cm, "label": f"{prov}:{cm}"})
+                    return ("anthropic", {"apiKey": cp.get("apiKey", ""), "baseUrl": burl, "model": cm, "label": f"{prov}:{cm}"})
                 if proto == "gemini":
                     keys = [k.strip() for k in str(cp.get("apiKey") or "").replace("\n", ",").split(",") if k.strip()]
-                    return ("gemini", {"apiKeys": keys, "baseUrl": cp.get("baseUrl", ""), "model": cm, "label": f"{prov}:{cm}"})
-                return ("openai", {"apiKey": cp.get("apiKey", ""), "baseUrl": cp.get("baseUrl", ""), "model": cm, "label": f"{prov}:{cm}"})
+                    return ("gemini", {"apiKeys": keys, "baseUrl": burl, "model": cm, "label": f"{prov}:{cm}"})
+                if proto == "openai_responses":
+                    return ("openai_responses", {"apiKey": cp.get("apiKey", ""), "baseUrl": burl, "model": cm, "label": f"{prov}:{cm}"})
+                return ("openai", {"apiKey": cp.get("apiKey", ""), "baseUrl": burl, "model": cm, "label": f"{prov}:{cm}"})
         return None
 
+    resolved: list[tuple[str, dict[str, Any]]] = []
+    seen_labels: set[str] = set()
+
+    def _add(item: tuple[str, dict[str, Any]] | None) -> None:
+        if not item:
+            return
+        lbl = str(item[1].get("label") or item[0])
+        if lbl not in seen_labels:
+            seen_labels.add(lbl)
+            resolved.append(item)
+
     if explicit_p:
-        picked = _resolve_one(explicit_p, explicit_m)
-        if picked:
-            return picked
+        _add(_resolve_one(explicit_p, explicit_m))
 
     # Prefer an independent fast multimodal API channel different from active builder
     candidates: list[tuple[str, str]] = []
@@ -900,14 +1100,33 @@ def _pick_critic_channel(
     for cp in engine_cfg.get("customProviders") or []:
         if cp.get("enabled", True) and cp.get("id"):
             candidates.append((f"custom:{cp['id']}", ""))
+    # Include discovered CC Switch providers (and active ccswitch provider as fresh-context fallback)
+    try:
+        for ccp in discover_cc_switch_providers(str(engine_cfg.get("ccSwitchDbPath") or ""), include_secrets=False):
+            pid = f"ccswitch:{ccp['id']}"
+            mdl = (ccp.get("models") or [""])[0]
+            candidates.append((pid, mdl))
+    except Exception:
+        pass
+    if active_provider.startswith("ccswitch:") and not any(p == active_provider for p, _ in candidates):
+        candidates.append((active_provider, active_model))
 
-    # Sort so provider != active_provider comes first
+    # Sort so provider != active_provider comes first, keeping active API channel as zero-history cold-eye fallback
     candidates.sort(key=lambda pair: 0 if pair[0] != active_provider else 1)
     for prov, mdl in candidates:
-        picked = _resolve_one(prov, mdl)
-        if picked:
-            return picked
-    return None
+        _add(_resolve_one(prov, mdl))
+    return resolved
+
+
+def _pick_critic_channel(
+    engine_cfg: dict[str, Any],
+    *,
+    active_provider: str,
+    active_model: str,
+) -> tuple[str, dict[str, Any]] | None:
+    """Choose the primary independent multimodal channel for cold-eye visual critique."""
+    cands = _pick_critic_candidates(engine_cfg, active_provider=active_provider, active_model=active_model)
+    return cands[0] if cands else None
 
 
 async def run_independent_visual_critic(
@@ -944,47 +1163,100 @@ async def run_independent_visual_critic(
     prompt_lines.append("请结合客观量化数据与图像，严格按要求返回纯 JSON 视觉评审结论。")
     user_prompt = "\n".join(prompt_lines)
 
-    channel = _pick_critic_channel(engine_cfg, active_provider=active_provider, active_model=active_model)
+    channels = _pick_critic_candidates(engine_cfg, active_provider=active_provider, active_model=active_model)
     raw_text = ""
     reviewer_label = ""
+    last_err = ""
     try:
-        if channel is not None:
-            proto, cfg = channel
-            reviewer_label = cfg.get("label") or proto
-            if proto == "gemini":
-                ad = GeminiAPIAdapter(api_keys=cfg["apiKeys"], model=cfg["model"], base_url=cfg["baseUrl"])
-                resp = await ad.generate(
-                    system_prompt=CRITIC_SYSTEM_PROMPT,
-                    contents=[{"role": "user", "parts": build_gemini_user_parts(user_prompt, images)}],
-                    tools=None,
-                )
-                raw_text, _, _ = parse_gemini_response(resp)
-            elif proto == "anthropic":
-                ad_a = AnthropicAPIAdapter(api_key=cfg["apiKey"], base_url=cfg["baseUrl"], model=cfg["model"])
-                resp = await ad_a.messages(
-                    system_prompt=CRITIC_SYSTEM_PROMPT,
-                    messages=[{"role": "user", "content": build_anthropic_user_content(user_prompt, images)}],
-                    tools=None,
-                )
-                blocks = resp.get("content") or []
-                raw_text = "\n".join(str(b.get("text") or "") for b in blocks if b.get("type") == "text")
-            else:
-                ad_o = OpenAICompatAdapter(api_key=cfg["apiKey"], base_url=cfg["baseUrl"], model=cfg["model"])
-                resp = await ad_o.chat(
-                    messages=[
-                        {"role": "system", "content": CRITIC_SYSTEM_PROMPT},
-                        {"role": "user", "content": build_openai_user_content(user_prompt, images)},
-                    ],
-                    tools=None,
-                )
-                raw_text = str(((resp.get("choices") or [{}])[0].get("message") or {}).get("content") or "")
+        if channels:
+            for proto, cfg in channels[:3]:
+                reviewer_label = cfg.get("label") or proto
+                try:
+                    if proto == "cli":
+                        img_hint_lines = [
+                            f"- 图片 {idx} 路径：`{img}`（请先用读图工具读取该图片再打分）"
+                            for idx, img in enumerate(images, start=1)
+                            if img.is_file()
+                        ]
+                        cli_critic_prompt = f"{CRITIC_SYSTEM_PROMPT}\n\n{user_prompt}"
+                        if img_hint_lines:
+                            cli_critic_prompt += "\n\n待审图片绝对路径：\n" + "\n".join(img_hint_lines)
+                        res_cli = await run_local_cli_turn(
+                            cfg["provider"],
+                            cli_critic_prompt,
+                            project_root,
+                            engine_cfg=engine_cfg,
+                            model=cfg.get("model") or "",
+                            effort=cfg.get("effort") or "medium",
+                            mode="ask",
+                            attached_images=images,
+                            cli_conversation_id="",
+                            emit=None,
+                        )
+                        raw_text = str(res_cli.get("text") or "")
+                    elif proto == "gemini":
+                        ad = GeminiAPIAdapter(api_keys=cfg["apiKeys"], model=cfg["model"], base_url=cfg["baseUrl"])
+                        resp = await ad.generate(
+                            system_prompt=CRITIC_SYSTEM_PROMPT,
+                            contents=[{"role": "user", "parts": build_gemini_user_parts(user_prompt, images)}],
+                            tools=None,
+                        )
+                        raw_text, _, _ = parse_gemini_response(resp)
+                    elif proto == "anthropic":
+                        ad_a = AnthropicAPIAdapter(api_key=cfg["apiKey"], base_url=cfg["baseUrl"], model=cfg["model"])
+                        resp = await ad_a.messages(
+                            system_prompt=CRITIC_SYSTEM_PROMPT,
+                            messages=[{"role": "user", "content": build_anthropic_user_content(user_prompt, images)}],
+                            tools=None,
+                        )
+                        blocks = resp.get("content") or []
+                        raw_text = "\n".join(str(b.get("text") or "") for b in blocks if b.get("type") == "text")
+                    elif proto == "openai_responses":
+                        ad_r = OpenAIResponsesAdapter(api_key=cfg["apiKey"], base_url=cfg["baseUrl"], model=cfg["model"])
+                        resp = await ad_r.respond(
+                            instructions=CRITIC_SYSTEM_PROMPT,
+                            input_items=[{"role": "user", "content": build_responses_user_content(user_prompt, images)}],
+                            tools=None,
+                        )
+                        raw_text, _, _ = extract_responses_output(resp)
+                    else:
+                        ad_o = OpenAICompatAdapter(api_key=cfg["apiKey"], base_url=cfg["baseUrl"], model=cfg["model"])
+                        resp = await ad_o.chat(
+                            messages=[
+                                {"role": "system", "content": CRITIC_SYSTEM_PROMPT},
+                                {"role": "user", "content": build_openai_user_content(user_prompt, images)},
+                            ],
+                            tools=None,
+                        )
+                        raw_text = str(((resp.get("choices") or [{}])[0].get("message") or {}).get("content") or "")
+                    if raw_text.strip():
+                        break
+                except Exception as exc_cand:
+                    last_err = str(exc_cand)[:140]
+                    continue
+            if not raw_text.strip() and last_err:
+                return {"skipped": True, "pass": True, "reason": f"独立视觉评审暂不可用：{last_err}"}
         elif allow_cli_fallback and active_provider in ("cli_agy", "cli_codex", "cli_claude"):
             # Independent fresh CLI turn (empty cli_conversation_id -> zero sycophancy bias!)
-            critic_cli = "cli_codex" if active_provider == "cli_agy" else active_provider
+            critic_cli = active_provider
+            if active_provider == "cli_agy":
+                try:
+                    find_codex_bin(engine_cfg.get("codexBin") or "")
+                    critic_cli = "cli_codex"
+                except FileNotFoundError:
+                    critic_cli = "cli_agy"
             reviewer_label = f"{critic_cli}:fresh_critic"
+            img_hint_lines = [
+                f"- 图片 {idx} 路径：`{img}`（请先用读图工具读取该图片再打分）"
+                for idx, img in enumerate(images, start=1)
+                if img.is_file()
+            ]
+            cli_critic_prompt = f"{CRITIC_SYSTEM_PROMPT}\n\n{user_prompt}"
+            if img_hint_lines:
+                cli_critic_prompt += "\n\n待审图片绝对路径：\n" + "\n".join(img_hint_lines)
             res = await run_local_cli_turn(
                 critic_cli,
-                f"{CRITIC_SYSTEM_PROMPT}\n\n{user_prompt}",
+                cli_critic_prompt,
                 project_root,
                 engine_cfg=engine_cfg,
                 model="",
@@ -1098,12 +1370,13 @@ def update_session_facts_and_compact(
         "openIssues": _dedupe_tail(open_issues, 6),
     }
 
+    total_msgs = db.count_messages(session_id)
     msgs = db.list_messages(session_id, limit=200)
     prev_compacted = int((existing or {}).get("compacted_count") or 0)
     summary_md = str((existing or {}).get("summary_md") or "")
     compacted_now = False
 
-    need_compact = force_compact or (len(msgs) >= compact_threshold and (len(msgs) - prev_compacted) >= 6)
+    need_compact = force_compact or (total_msgs >= compact_threshold and (total_msgs - prev_compacted) >= 6)
     if need_compact and len(msgs) > 2:
         cutoff = max(1, len(msgs) - 6) if not force_compact else max(1, len(msgs) - 4)
         older = msgs[:cutoff]
@@ -1117,7 +1390,8 @@ def update_session_facts_and_compact(
             for m in older
             if m.get("role") == "assistant" and m.get("content")
         ]
-        lines = [f"### 早期对话压缩摘要（已压缩前 {cutoff} 条，共 {len(msgs)} 条）"]
+        compacted_total = max(prev_compacted, total_msgs - (len(msgs) - cutoff))
+        lines = [f"### 早期对话压缩摘要（已压缩前 {compacted_total} 条，共 {total_msgs} 条）"]
         if user_goals:
             lines.append("**核心需求脉络：**")
             for g in user_goals[-6:]:
@@ -1135,7 +1409,7 @@ def update_session_facts_and_compact(
         if facts["openIssues"]:
             lines.append("**待跟进视觉/运行问题：** " + "；".join(facts["openIssues"]))
         summary_md = "\n".join(lines)[:2400]
-        prev_compacted = cutoff
+        prev_compacted = compacted_total
         compacted_now = True
 
     saved = db.upsert_session_memory(

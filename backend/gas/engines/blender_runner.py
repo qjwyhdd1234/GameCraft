@@ -88,13 +88,31 @@ def run_blender_script(
         raise ValueError("Either script_path or code is required.")
     blender = find_blender_exe()
     temp_script: Path | None = None
-    meta_file = export_meta_to or (project_root / "docs" / "proof" / "blender" / f"meta_{uuid.uuid4().hex[:8]}.json")
+    temp_meta_owned = export_meta_to is None
+    if export_meta_to is not None:
+        meta_file = export_meta_to
+    else:
+        mfd, mname = tempfile.mkstemp(prefix="gas_bpy_meta_", suffix=".json")
+        os.close(mfd)
+        meta_file = Path(mname)
+        meta_file.unlink(missing_ok=True)
     try:
         if script_path:
             target = (project_root / script_path).resolve()
-            if not target.is_file():
+            if target.is_file():
+                script_text = target.read_text(encoding="utf-8")
+            elif code:
+                # Tolerate models passing both inline `code` and a target `script_path` before creating the file
+                try:
+                    root_res = project_root.resolve()
+                    if target == root_res or root_res in target.parents:
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        target.write_text(code, encoding="utf-8")
+                except OSError:
+                    pass
+                script_text = code
+            else:
                 raise FileNotFoundError(f"Blender script not found: {target}")
-            script_text = target.read_text(encoding="utf-8")
         else:
             script_text = code or ""
 
@@ -142,8 +160,10 @@ def run_blender_script(
             "stdout": proc.stdout[-4500:],
             "stderr": proc.stderr[-2500:],
             "spatial_meta": spatial_meta,
-            "meta_path": str(meta_file) if meta_file.is_file() else None,
+            "meta_path": str(meta_file) if (not temp_meta_owned and meta_file.is_file()) else None,
         }
     finally:
         if temp_script:
             temp_script.unlink(missing_ok=True)
+        if temp_meta_owned:
+            meta_file.unlink(missing_ok=True)

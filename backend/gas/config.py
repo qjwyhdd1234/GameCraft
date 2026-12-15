@@ -134,6 +134,11 @@ def default_config() -> dict[str, Any]:
             "autoCaptureAfterEdit": True,
             "autoSaveStudioAfterEdit": True,
             "autoDecomposeSnapshot": False,
+            "roleModels": {
+                "lead": {"provider": "", "model": "", "effort": ""},
+                "worker": {"provider": "", "model": "", "effort": ""},
+                "critic": {"provider": "", "model": "", "effort": ""},
+            },
             "workflow": {
                 "defaultSpeed": "auto",
                 "hardFinishGate": True,
@@ -176,6 +181,27 @@ def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any
         else:
             out[k] = v
     return out
+
+
+def resolve_role_model(engine_cfg: dict[str, Any], role: str) -> tuple[str, str, str]:
+    """Resolve (provider, model, effort) for lead / worker / critic with clean fallback to active main model."""
+    roles = engine_cfg.get("roleModels") if isinstance(engine_cfg.get("roleModels"), dict) else {}
+    slot = roles.get(role) if isinstance(roles.get(role), dict) else {}
+    prov = str(slot.get("provider") or "").strip()
+    mdl = str(slot.get("model") or "").strip()
+    eff = str(slot.get("effort") or "").strip()
+    if role == "critic" and not prov:
+        wf = engine_cfg.get("workflow") if isinstance(engine_cfg.get("workflow"), dict) else {}
+        prov = str(wf.get("criticProvider") or "").strip()
+        if not mdl:
+            mdl = str(wf.get("criticModel") or "").strip()
+    if prov:
+        return prov, mdl, eff or str(engine_cfg.get("effort") or "high")
+    return (
+        str(engine_cfg.get("provider") or "cli_agy").strip(),
+        str(engine_cfg.get("model") or "").strip(),
+        eff or str(engine_cfg.get("effort") or "high").strip(),
+    )
 
 
 class ConfigStore:
@@ -236,13 +262,18 @@ class ConfigStore:
         return projects[0]
 
     def add_project(self, root: str, name: str | None = None, kind: str = "roblox") -> dict[str, Any]:
+        import re as _re
+
         path = Path(root).expanduser().resolve()
         if not path.is_dir():
             raise ValueError(f"Directory does not exist: {path}")
         cfg = self.load()
-        pid = (name or path.name).strip() or "project"
+        raw_name = (name or path.name).strip() or "project"
+        pid = _re.sub(r"[^0-9A-Za-z._\-\u4e00-\u9fff]+", "_", raw_name).strip("._-") or "project"
+        if ".." in pid:
+            pid = pid.replace("..", "_")
         projects = [p for p in cfg.get("projects", []) if p.get("id") != pid]
-        entry = {"id": pid, "name": pid, "root": str(path), "kind": kind}
+        entry = {"id": pid, "name": raw_name[:80], "root": str(path), "kind": kind}
         projects.insert(0, entry)
         cfg["projects"] = projects
         cfg["activeProjectId"] = pid

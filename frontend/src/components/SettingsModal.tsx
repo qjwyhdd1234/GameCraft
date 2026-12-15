@@ -17,20 +17,24 @@ import {
   RotateCw,
   Save,
   SlidersHorizontal,
+  Square,
   Trash2,
   X,
 } from "lucide-react";
-import { api } from "../api";
+import { api, CancelableOp, isAbortError } from "../api";
 import { PopoverMenu } from "./PopoverMenu";
 import type {
   AppConfig,
   CcSwitchStatus,
   CustomProvider,
+  CustomRule,
   EffortLevel,
   EngineConfig,
   KnowledgeBundle,
+  ModelCatalogGroup,
   NetworkConfig,
   NetworkProxyStatus,
+  StudioCompanionStatus,
   UpdaterConfig,
   UpdaterState,
 } from "../types";
@@ -155,9 +159,28 @@ export const SettingsModal: React.FC<Props> = ({
   const [wfAutoCheckpoint, setWfAutoCheckpoint] = useState(wfInit.autoCheckpoint !== false);
   const [wfVisualCritic, setWfVisualCritic] = useState<"off" | "auto" | "always">(wfInit.visualCritic || "auto");
   const [wfCompactThreshold, setWfCompactThreshold] = useState(wfInit.autoCompactMessages ?? 16);
+  const rmInit = config.engine.roleModels || {};
+  const [workerRoleVal, setWorkerRoleVal] = useState<string>(
+    rmInit.worker?.provider ? `${rmInit.worker.provider}::${rmInit.worker.model || ""}` : ""
+  );
+  const [criticRoleVal, setCriticRoleVal] = useState<string>(() => {
+    const cp = rmInit.critic?.provider || wfInit.criticProvider || "";
+    const cm = rmInit.critic?.model || wfInit.criticModel || "";
+    return cp ? `${cp}::${cm}` : "";
+  });
+  const [catalogGroups, setCatalogGroups] = useState<ModelCatalogGroup[]>([]);
+  const [companionSt, setCompanionSt] = useState<StudioCompanionStatus | null>(null);
+  const [companionBusy, setCompanionBusy] = useState(false);
+  const [showCompanionCode, setShowCompanionCode] = useState(false);
+  const companionOpRef = useRef<CancelableOp | null>(null);
   const [ccStatus, setCcStatus] = useState<CcSwitchStatus | null>(null);
   const [knowledge, setKnowledge] = useState<KnowledgeBundle | null>(null);
-  const [knowledgeSubTab, setKnowledgeSubTab] = useState<"modeling" | "map" | "verification" | "user">("modeling");
+  const [knowledgeSubTab, setKnowledgeSubTab] = useState<"rules" | "modeling" | "map" | "verification" | "user">("rules");
+  const [customRules, setCustomRules] = useState<CustomRule[]>([]);
+  const [newRuleTitle, setNewRuleTitle] = useState("");
+  const [newRuleScope, setNewRuleScope] = useState<CustomRule["scope"]>("always");
+  const [newRuleContent, setNewRuleContent] = useState("");
+  const [savingRule, setSavingRule] = useState(false);
   const [modelingExpDraft, setModelingExpDraft] = useState("");
   const [mapExpDraft, setMapExpDraft] = useState("");
   const [verificationRulesDraft, setVerificationRulesDraft] = useState("");
@@ -178,6 +201,21 @@ export const SettingsModal: React.FC<Props> = ({
   const [localUpdState, setLocalUpdState] = useState<UpdaterState | null>(updaterState || null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [applyingUpdate, setApplyingUpdate] = useState(false);
+  const checkUpdOpRef = useRef<CancelableOp | null>(null);
+  const probeOpRef = useRef<CancelableOp | null>(null);
+
+  useEffect(
+    () => () => {
+      checkUpdOpRef.current?.cancel();
+      probeOpRef.current?.cancel();
+      companionOpRef.current?.cancel();
+    },
+    []
+  );
+
+  useEffect(() => {
+    api.getModelsCatalog().then((r) => setCatalogGroups(r.groups || [])).catch(() => {});
+  }, []);
 
   const netInit = config.network || {};
   const [proxyMode, setProxyMode] = useState<"system" | "manual" | "direct">(
@@ -213,7 +251,50 @@ export const SettingsModal: React.FC<Props> = ({
       onUpdaterStateChange?.(st);
     }).catch(() => {});
     refreshProxyStatus();
+    api.getStudioCompanionStatus().then(setCompanionSt).catch(() => {});
   }, [tab]);
+
+  const handleInstallCompanion = async () => {
+    companionOpRef.current?.cancel();
+    const op = new CancelableOp("安装 Studio 辅助插件");
+    companionOpRef.current = op;
+    setCompanionBusy(true);
+    try {
+      const st = await api.installStudioCompanion(op.control);
+      if (!op.cancelled) {
+        setCompanionSt(st);
+        setStatusMsg({ ok: true, text: st.message || "已安装 Roblox Studio 辅助插件" });
+      }
+    } catch (e: any) {
+      if (!op.cancelled && !isAbortError(e)) {
+        setStatusMsg({ ok: false, text: `安装插件失败：${e?.message || String(e)}` });
+      }
+    } finally {
+      if (companionOpRef.current === op) companionOpRef.current = null;
+      if (!op.cancelled) setCompanionBusy(false);
+    }
+  };
+
+  const handleUninstallCompanion = async () => {
+    companionOpRef.current?.cancel();
+    const op = new CancelableOp("卸载 Studio 辅助插件");
+    companionOpRef.current = op;
+    setCompanionBusy(true);
+    try {
+      const st = await api.uninstallStudioCompanion(op.control);
+      if (!op.cancelled) {
+        setCompanionSt(st);
+        setStatusMsg({ ok: true, text: st.message || "已卸载辅助插件" });
+      }
+    } catch (e: any) {
+      if (!op.cancelled && !isAbortError(e)) {
+        setStatusMsg({ ok: false, text: `卸载插件失败：${e?.message || String(e)}` });
+      }
+    } finally {
+      if (companionOpRef.current === op) companionOpRef.current = null;
+      if (!op.cancelled) setCompanionBusy(false);
+    }
+  };
 
   useEffect(() => {
     if (!localUpdState || (localUpdState.status !== "downloading" && localUpdState.status !== "applying")) return;
@@ -229,7 +310,17 @@ export const SettingsModal: React.FC<Props> = ({
     return () => window.clearInterval(id);
   }, [localUpdState?.status]);
 
+  const handleStopCheckUpdate = () => {
+    checkUpdOpRef.current?.cancel();
+    checkUpdOpRef.current = null;
+    setCheckingUpdate(false);
+    setStatusMsg({ ok: true, text: "已手动停止检查更新" });
+  };
+
   const handleCheckUpdateNow = async () => {
+    checkUpdOpRef.current?.cancel();
+    const op = new CancelableOp("检查更新");
+    checkUpdOpRef.current = op;
     setCheckingUpdate(true);
     setStatusMsg(null);
     try {
@@ -241,17 +332,36 @@ export const SettingsModal: React.FC<Props> = ({
           token: updToken.trim(),
         });
       }
-      const st = await api.checkUpdates({
-        repo_url: updRepoUrl.trim() || undefined,
-        token: updToken.trim() || undefined,
-        branch: updBranch.trim() || "main",
-      });
+      if (op.cancelled) return;
+      const st = await api.checkUpdates(
+        {
+          repo_url: updRepoUrl.trim() || undefined,
+          token: updToken.trim() || undefined,
+          branch: updBranch.trim() || "main",
+        },
+        op.control
+      );
+      if (op.cancelled) return;
       setLocalUpdState(st);
       onUpdaterStateChange?.(st);
     } catch (e: any) {
+      if (op.cancelled || isAbortError(e)) return;
       setStatusMsg({ ok: false, text: `检查更新失败：${e?.message || String(e)}` });
     } finally {
-      setCheckingUpdate(false);
+      if (checkUpdOpRef.current === op) checkUpdOpRef.current = null;
+      if (!op.cancelled) setCheckingUpdate(false);
+    }
+  };
+
+  const handleCancelApplyUpdate = async () => {
+    try {
+      const st = await api.cancelUpdate();
+      setApplyingUpdate(false);
+      setLocalUpdState(st);
+      onUpdaterStateChange?.(st);
+      setStatusMsg({ ok: true, text: "已手动取消更新下载" });
+    } catch (e: any) {
+      setStatusMsg({ ok: false, text: `取消更新失败：${e?.message || String(e)}` });
     }
   };
 
@@ -309,6 +419,7 @@ export const SettingsModal: React.FC<Props> = ({
       setVerificationRulesDraft(kb.verificationRules || "");
       setUserMemDraft(kb.userMemory || "");
     }).catch(() => {});
+    api.listRules().then((r) => setCustomRules(r.rules || [])).catch(() => {});
   }, []);
 
   useEffect(() => {
@@ -344,10 +455,21 @@ export const SettingsModal: React.FC<Props> = ({
     if (expandedId === id) setExpandedId("");
   };
 
+  const handleStopProbe = (id: string) => {
+    probeOpRef.current?.cancel();
+    probeOpRef.current = null;
+    setProbingId((cur) => (cur === id ? "" : cur));
+    setProbeFeedback((prev) => ({ ...prev, [id]: { ok: false, text: "已手动停止测速" } }));
+  };
+
   const handleProbe = async (id: string, protocol: string, baseUrl: string, apiKey: string, onModels?: (ms: string[]) => void) => {
+    probeOpRef.current?.cancel();
+    const op = new CancelableOp("探测模型通道");
+    probeOpRef.current = op;
     setProbingId(id);
     try {
-      const res = await api.probeProvider({ protocol, base_url: baseUrl, api_key: apiKey });
+      const res = await api.probeProvider({ protocol, base_url: baseUrl, api_key: apiKey }, op.control);
+      if (op.cancelled) return;
       if (res.ok) {
         const fetched = (res.models || []).map((m) => m.id).filter(Boolean).slice(0, 16);
         if (fetched.length > 0 && onModels) onModels(fetched);
@@ -356,25 +478,33 @@ export const SettingsModal: React.FC<Props> = ({
         setProbeFeedback((prev) => ({ ...prev, [id]: { ok: false, text: res.error || "连接失败" } }));
       }
     } catch (e: any) {
+      if (op.cancelled || isAbortError(e)) return;
       setProbeFeedback((prev) => ({ ...prev, [id]: { ok: false, text: e?.message || String(e) } }));
     } finally {
-      setProbingId("");
+      if (probeOpRef.current === op) probeOpRef.current = null;
+      if (!op.cancelled) setProbingId((cur) => (cur === id ? "" : cur));
     }
   };
 
   const handleProbeCc = async (ccId: string) => {
+    probeOpRef.current?.cancel();
+    const op = new CancelableOp("探测 CC Switch 通道");
+    probeOpRef.current = op;
     setProbingId(ccId);
     try {
-      const res = await api.probeCcSwitch(ccId);
+      const res = await api.probeCcSwitch(ccId, op.control);
+      if (op.cancelled) return;
       if (res.ok) {
         setProbeFeedback((prev) => ({ ...prev, [ccId]: { ok: true, text: `连通 ${res.latencyMs}ms · ${res.models.length} 模型` } }));
       } else {
         setProbeFeedback((prev) => ({ ...prev, [ccId]: { ok: false, text: res.error || "连接失败" } }));
       }
     } catch (e: any) {
+      if (op.cancelled || isAbortError(e)) return;
       setProbeFeedback((prev) => ({ ...prev, [ccId]: { ok: false, text: e?.message || String(e) } }));
     } finally {
-      setProbingId("");
+      if (probeOpRef.current === op) probeOpRef.current = null;
+      if (!op.cancelled) setProbingId((cur) => (cur === ccId ? "" : cur));
     }
   };
 
@@ -432,12 +562,28 @@ export const SettingsModal: React.FC<Props> = ({
         autoSyncCcSwitch,
         autoInjectExperience,
         customProviders,
+        roleModels: (() => {
+          const splitSlot = (raw: string) => {
+            if (!raw) return { provider: "", model: "", effort: "" };
+            const idx = raw.indexOf("::");
+            return idx >= 0
+              ? { provider: raw.slice(0, idx), model: raw.slice(idx + 2), effort: "" }
+              : { provider: raw, model: "", effort: "" };
+          };
+          return {
+            lead: { provider: "", model: "", effort: "" },
+            worker: splitSlot(workerRoleVal),
+            critic: splitSlot(criticRoleVal),
+          };
+        })(),
         workflow: {
           defaultSpeed: wfDefaultSpeed,
           hardFinishGate: wfHardGate,
           maxGateRetries: wfMaxRetries,
           autoCheckpoint: wfAutoCheckpoint,
           visualCritic: wfVisualCritic,
+          criticProvider: criticRoleVal.includes("::") ? criticRoleVal.slice(0, criticRoleVal.indexOf("::")) : "",
+          criticModel: criticRoleVal.includes("::") ? criticRoleVal.slice(criticRoleVal.indexOf("::") + 2) : "",
           autoCompactMessages: wfCompactThreshold,
         },
       };
@@ -579,6 +725,63 @@ export const SettingsModal: React.FC<Props> = ({
                   <span className="model-badge-mini">BUILT-IN</span>
                 </div>
 
+                {/* 3-Role Independent Model Routing (Lead / Worker / Critic) */}
+                <div className="setting-row" style={{ flexDirection: "column", alignItems: "stretch", gap: 9 }}>
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                    <div>
+                      <div className="setting-row-title">三角色独立配模型（总控 / 后台执行 / 独立验收官）</div>
+                      <div className="setting-row-desc">可跨 CLI、API 与 CC Switch 自由混搭：例如强模型做总控、高速低价模型跑后台 Worker、异构模型做冷眼验收</div>
+                    </div>
+                    <span className="model-badge-mini">MULTI-ROLE</span>
+                  </div>
+                  <div className="role-model-grid">
+                    <div className="role-model-row">
+                      <span className="role-model-lbl">总控 / 主对话</span>
+                      <span className="mono role-model-fixed" title="与聊天栏模型选择器实时同步">
+                        {config.engine.provider} · {config.engine.model || "默认"}（同步聊天栏）
+                      </span>
+                    </div>
+                    <div className="role-model-row">
+                      <span className="role-model-lbl">后台并行 Worker</span>
+                      <select
+                        className="input mono role-model-select"
+                        value={workerRoleVal}
+                        onChange={(e) => setWorkerRoleVal(e.target.value)}
+                      >
+                        <option value="">跟随总控主模型（默认）</option>
+                        {catalogGroups.map((g) => (
+                          <optgroup key={`wk_${g.provider}`} label={`${g.name} [${g.badge}]`}>
+                            {(g.models || []).map((m) => (
+                              <option key={`wk_${g.provider}::${m.id}`} value={`${g.provider}::${m.id}`}>
+                                {g.name} · {m.label}
+                              </option>
+                            ))}
+                          </optgroup>
+                        ))}
+                      </select>
+                    </div>
+                    <div className="role-model-row">
+                      <span className="role-model-lbl">独立视觉验收官</span>
+                      <select
+                        className="input mono role-model-select"
+                        value={criticRoleVal}
+                        onChange={(e) => setCriticRoleVal(e.target.value)}
+                      >
+                        <option value="">自动挑选异构多模态通道（默认）</option>
+                        {catalogGroups.map((g) => (
+                          <optgroup key={`cr_${g.provider}`} label={`${g.name} [${g.badge}]`}>
+                            {(g.models || []).map((m) => (
+                              <option key={`cr_${g.provider}::${m.id}`} value={`${g.provider}::${m.id}`}>
+                                {g.name} · {m.label}
+                              </option>
+                            ))}
+                          </optgroup>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+                </div>
+
                 {/* Auto-Synced CC Switch Local Database Accordion */}
                 <div className={`acc-card ${expandedId === "cc_switch_sync" ? "open" : ""}`}>
                   <div className="acc-head" onClick={() => toggleExpand("cc_switch_sync")}>
@@ -662,16 +865,27 @@ export const SettingsModal: React.FC<Props> = ({
                                   )}
                                 </div>
                                 <span className="model-badge-mini">{cp.protocol === "openai_responses" ? "RESP" : cp.protocol.toUpperCase()}</span>
-                                <button
-                                  type="button"
-                                  className="btn btn-ghost btn-sm"
-                                  style={{ height: 22, padding: "0 7px", fontSize: 10.5 }}
-                                  disabled={probingId === cp.id}
-                                  onClick={() => handleProbeCc(cp.id)}
-                                >
-                                  {probingId === cp.id ? <Loader2 size={11} className="spin" /> : <Plug size={11} color="var(--cyan)" />}
-                                  测速
-                                </button>
+                                {probingId === cp.id ? (
+                                  <button
+                                    type="button"
+                                    className="btn btn-danger-ghost btn-sm"
+                                    style={{ height: 22, padding: "0 7px", fontSize: 10.5 }}
+                                    onClick={() => handleStopProbe(cp.id)}
+                                  >
+                                    <Square size={9} fill="currentColor" />
+                                    停止
+                                  </button>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    className="btn btn-ghost btn-sm"
+                                    style={{ height: 22, padding: "0 7px", fontSize: 10.5 }}
+                                    onClick={() => handleProbeCc(cp.id)}
+                                  >
+                                    <Plug size={11} color="var(--cyan)" />
+                                    测速
+                                  </button>
+                                )}
                               </div>
                             );
                           })}
@@ -809,20 +1023,29 @@ export const SettingsModal: React.FC<Props> = ({
                               {fb ? fb.text : "可先测试连通并自动拉取 /models"}
                             </div>
                             <div style={{ display: "flex", gap: 6 }}>
-                              <button
-                                type="button"
-                                className="btn btn-sm"
-                                disabled={probingId === cp.id}
-                                onClick={() =>
-                                  handleProbe(cp.id, cp.protocol, cp.baseUrl, cp.apiKey, (ms) => {
-                                    updateCP(cp.id, { models: ms });
-                                    setModelsDrafts((prev) => ({ ...prev, [cp.id]: ms.join(", ") }));
-                                  })
-                                }
-                              >
-                                {probingId === cp.id ? <Loader2 size={12} className="spin" /> : <Plug size={12} color="var(--cyan)" />}
-                                测试并拉取
-                              </button>
+                              {probingId === cp.id ? (
+                                <button
+                                  type="button"
+                                  className="btn btn-danger-ghost btn-sm"
+                                  onClick={() => handleStopProbe(cp.id)}
+                                >
+                                  <Square size={10} fill="currentColor" /> 停止探测
+                                </button>
+                              ) : (
+                                <button
+                                  type="button"
+                                  className="btn btn-sm"
+                                  onClick={() =>
+                                    handleProbe(cp.id, cp.protocol, cp.baseUrl, cp.apiKey, (ms) => {
+                                      updateCP(cp.id, { models: ms });
+                                      setModelsDrafts((prev) => ({ ...prev, [cp.id]: ms.join(", ") }));
+                                    })
+                                  }
+                                >
+                                  <Plug size={12} color="var(--cyan)" />
+                                  测试并拉取
+                                </button>
+                              )}
                               <button type="button" className="btn btn-danger-ghost btn-sm" onClick={() => removeCP(cp.id)}>
                                 <Trash2 size={12} /> 删除
                               </button>
@@ -858,16 +1081,36 @@ export const SettingsModal: React.FC<Props> = ({
                       </div>
                     </div>
                     <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
-                      <button
-                        type="button"
-                        className="btn btn-sm"
-                        disabled={checkingUpdate || localUpdState?.status === "downloading"}
-                        onClick={handleCheckUpdateNow}
-                      >
-                        {checkingUpdate ? <Loader2 size={12} className="spin" /> : <RefreshCw size={12} />}
-                        检查更新
-                      </button>
-                      {localUpdState?.canRestart ? (
+                      {checkingUpdate ? (
+                        <button
+                          type="button"
+                          className="btn btn-danger-ghost btn-sm"
+                          onClick={handleStopCheckUpdate}
+                        >
+                          <Square size={10} fill="currentColor" />
+                          停止检查
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          disabled={localUpdState?.status === "downloading" || localUpdState?.status === "applying"}
+                          onClick={handleCheckUpdateNow}
+                        >
+                          <RefreshCw size={12} />
+                          检查更新
+                        </button>
+                      )}
+                      {localUpdState?.status === "downloading" || localUpdState?.status === "applying" ? (
+                        <button
+                          type="button"
+                          className="btn btn-danger-ghost btn-sm"
+                          onClick={handleCancelApplyUpdate}
+                          title="立即取消正在进行的更新下载"
+                        >
+                          <Square size={10} fill="currentColor" /> 取消下载
+                        </button>
+                      ) : localUpdState?.canRestart ? (
                         <button type="button" className="btn btn-primary btn-sm" onClick={handleRestartForUpdate}>
                           <RotateCw size={12} /> 立即重启生效
                         </button>
@@ -885,10 +1128,10 @@ export const SettingsModal: React.FC<Props> = ({
                           <button
                             type="button"
                             className="btn btn-primary btn-sm"
-                            disabled={applyingUpdate || localUpdState.status === "downloading" || localUpdState.status === "applying"}
+                            disabled={applyingUpdate}
                             onClick={handleApplyUpdateNow}
                           >
-                            {applyingUpdate || localUpdState.status === "downloading" ? (
+                            {applyingUpdate ? (
                               <Loader2 size={12} className="spin" />
                             ) : (
                               <ArrowDownToLine size={12} />
@@ -1064,6 +1307,74 @@ export const SettingsModal: React.FC<Props> = ({
                         />
                       </div>
                     </div>
+                  )}
+                </div>
+
+                {/* Lightweight Open-Source Roblox Studio Companion Plugin */}
+                <div className="setting-row" style={{ flexDirection: "column", alignItems: "stretch", gap: 8 }}>
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
+                    <div style={{ minWidth: 0 }}>
+                      <div className="setting-row-title" style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                        <span>轻量开源 Studio 辅助插件</span>
+                        <span className={`model-badge-mini ${companionSt?.installed ? "on" : ""}`}>
+                          {companionSt?.installed ? `已安装 v${companionSt.installedVersion || companionSt.latestVersion}` : "未安装（可选）"}
+                        </span>
+                        {companionSt?.activity?.humanBusy && (
+                          <span className="update-badge-inline">检测到你正在手操 Studio</span>
+                        )}
+                      </div>
+                      <div className="setting-row-desc">
+                        单文件开源 Luau 插件（DreamcraftCompanion.lua）：补齐「用户手操礼让心跳」「视口手机刘海安全区参考线」与「多屏/联机速览」
+                      </div>
+                    </div>
+                    <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+                      {companionBusy ? (
+                        <button
+                          type="button"
+                          className="btn btn-danger-ghost btn-sm"
+                          onClick={() => {
+                            companionOpRef.current?.cancel();
+                            companionOpRef.current = null;
+                            setCompanionBusy(false);
+                          }}
+                        >
+                          <Square size={10} fill="currentColor" /> 停止
+                        </button>
+                      ) : (
+                        <>
+                          <button type="button" className="btn btn-primary btn-sm" onClick={handleInstallCompanion}>
+                            <Plug size={12} />
+                            {companionSt?.installed ? "重新安装/更新" : "一键安装插件"}
+                          </button>
+                          {companionSt?.installed && (
+                            <button type="button" className="btn btn-danger-ghost btn-sm" onClick={handleUninstallCompanion}>
+                              卸载
+                            </button>
+                          )}
+                        </>
+                      )}
+                    </div>
+                  </div>
+                  {companionSt?.pluginPath && (
+                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                      <span className="mono" style={{ fontSize: 10.5, color: "var(--ink-3)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                        路径：{companionSt.pluginPath}
+                      </span>
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-sm"
+                        style={{ padding: "2px 6px", fontSize: 11, flexShrink: 0 }}
+                        onClick={() => setShowCompanionCode((v) => !v)}
+                      >
+                        {showCompanionCode ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
+                        查看开源源码
+                      </button>
+                    </div>
+                  )}
+                  {showCompanionCode && companionSt?.sourcePreview && (
+                    <pre className="wf-memory-pre" style={{ maxHeight: 150, fontSize: 10.5 }}>
+                      {companionSt.sourcePreview}
+                    </pre>
                   )}
                 </div>
 
@@ -1310,6 +1621,13 @@ export const SettingsModal: React.FC<Props> = ({
                   <div style={{ display: "flex", gap: 5, flexWrap: "wrap" }}>
                     <button
                       type="button"
+                      className={`btn btn-sm ${knowledgeSubTab === "rules" ? "btn-primary" : ""}`}
+                      onClick={() => setKnowledgeSubTab("rules")}
+                    >
+                      规矩 ({customRules.filter((r) => r.enabled).length}/{customRules.length})
+                    </button>
+                    <button
+                      type="button"
                       className={`btn btn-sm ${knowledgeSubTab === "modeling" ? "btn-primary" : ""}`}
                       onClick={() => setKnowledgeSubTab("modeling")}
                     >
@@ -1337,37 +1655,152 @@ export const SettingsModal: React.FC<Props> = ({
                       我的个人记忆
                     </button>
                   </div>
-                  <button
-                    type="button"
-                    className="btn btn-primary btn-sm"
-                    disabled={savingKnowledge}
-                    onClick={handleSaveKnowledge}
-                  >
-                    {savingKnowledge ? <Loader2 size={12} className="spin" /> : <Save size={12} />}
-                    保存经验库
-                  </button>
+                  {knowledgeSubTab !== "rules" && (
+                    <button
+                      type="button"
+                      className="btn btn-primary btn-sm"
+                      disabled={savingKnowledge}
+                      onClick={handleSaveKnowledge}
+                    >
+                      {savingKnowledge ? <Loader2 size={12} className="spin" /> : <Save size={12} />}
+                      保存经验库
+                    </button>
+                  )}
                 </div>
 
-                <textarea
-                  className="textarea mono"
-                  rows={14}
-                  style={{ fontSize: 11.5, lineHeight: 1.55 }}
-                  value={
-                    knowledgeSubTab === "modeling"
-                      ? modelingExpDraft
-                      : knowledgeSubTab === "map"
-                      ? mapExpDraft
-                      : knowledgeSubTab === "verification"
-                      ? verificationRulesDraft
-                      : userMemDraft
-                  }
-                  onChange={(e) => {
-                    if (knowledgeSubTab === "modeling") setModelingExpDraft(e.target.value);
-                    else if (knowledgeSubTab === "map") setMapExpDraft(e.target.value);
-                    else if (knowledgeSubTab === "verification") setVerificationRulesDraft(e.target.value);
-                    else setUserMemDraft(e.target.value);
-                  }}
-                />
+                {knowledgeSubTab === "rules" ? (
+                  <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                    <div className="setting-row" style={{ flexDirection: "column", alignItems: "stretch", gap: 7 }}>
+                      <div style={{ display: "flex", gap: 6 }}>
+                        <input
+                          className="input"
+                          style={{ flex: 2 }}
+                          placeholder="新增规矩标题（如：禁止动主岛地形）"
+                          value={newRuleTitle}
+                          onChange={(e) => setNewRuleTitle(e.target.value)}
+                        />
+                        <select
+                          className="select"
+                          style={{ height: 30, fontSize: 11.5 }}
+                          value={newRuleScope}
+                          onChange={(e) => setNewRuleScope(e.target.value as CustomRule["scope"])}
+                        >
+                          <option value="always">全局生效</option>
+                          <option value="micro_fast">极速微操</option>
+                          <option value="modeling">建模任务</option>
+                          <option value="map">地图场景</option>
+                          <option value="scripting">脚本玩法</option>
+                        </select>
+                        <button
+                          type="button"
+                          className="btn btn-primary btn-sm"
+                          disabled={savingRule || !newRuleTitle.trim() || !newRuleContent.trim()}
+                          onClick={async () => {
+                            setSavingRule(true);
+                            try {
+                              const res = await api.createRule({
+                                title: newRuleTitle.trim(),
+                                content: newRuleContent.trim(),
+                                scope: newRuleScope,
+                                enabled: true,
+                              });
+                              setCustomRules(res.rules || []);
+                              setNewRuleTitle("");
+                              setNewRuleContent("");
+                              setStatusMsg({ ok: true, text: `已添加规矩「${res.rule.title}」，立即生效` });
+                            } catch (err: any) {
+                              setStatusMsg({ ok: false, text: `添加失败：${err?.message || String(err)}` });
+                            } finally {
+                              setSavingRule(false);
+                            }
+                          }}
+                        >
+                          {savingRule ? <Loader2 size={12} className="spin" /> : <Plus size={12} />}
+                          添加规矩
+                        </button>
+                      </div>
+                      <textarea
+                        className="textarea"
+                        rows={2}
+                        style={{ fontSize: 11.5 }}
+                        placeholder="写明 AI 必须遵守的具体约束，后续每次对话会自动按作用域注入…"
+                        value={newRuleContent}
+                        onChange={(e) => setNewRuleContent(e.target.value)}
+                      />
+                    </div>
+
+                    <div className="rules-list">
+                      {customRules.map((r) => {
+                        const scopeLbl: Record<string, string> = {
+                          always: "全局",
+                          micro_fast: "极速微操",
+                          modeling: "建模",
+                          map: "地图",
+                          scripting: "脚本",
+                        };
+                        return (
+                          <div key={r.id} className={`rule-card ${r.enabled ? "" : "off"}`}>
+                            <div className="rule-card-head">
+                              <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+                                <span style={{ fontSize: 12, fontWeight: 600, color: "var(--ink)" }}>{r.title}</span>
+                                <span className="model-badge-mini">{scopeLbl[r.scope] || r.scope}</span>
+                                {r.builtin && <span className="model-badge-mini">内置</span>}
+                              </div>
+                              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                                <Switch
+                                  checked={r.enabled}
+                                  onChange={async (v) => {
+                                    try {
+                                      const res = await api.updateRule(r.id, { enabled: v });
+                                      setCustomRules(res.rules || []);
+                                    } catch {}
+                                  }}
+                                />
+                                {!r.builtin && (
+                                  <button
+                                    type="button"
+                                    className="btn btn-ghost btn-icon sm"
+                                    title="删除规矩"
+                                    onClick={async () => {
+                                      try {
+                                        const res = await api.deleteRule(r.id);
+                                        setCustomRules(res.rules || []);
+                                      } catch {}
+                                    }}
+                                  >
+                                    <Trash2 size={12} color="var(--pin)" />
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                            <div className="rule-card-body">{r.content}</div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                ) : (
+                  <textarea
+                    className="textarea mono"
+                    rows={14}
+                    style={{ fontSize: 11.5, lineHeight: 1.55 }}
+                    value={
+                      knowledgeSubTab === "modeling"
+                        ? modelingExpDraft
+                        : knowledgeSubTab === "map"
+                        ? mapExpDraft
+                        : knowledgeSubTab === "verification"
+                        ? verificationRulesDraft
+                        : userMemDraft
+                    }
+                    onChange={(e) => {
+                      if (knowledgeSubTab === "modeling") setModelingExpDraft(e.target.value);
+                      else if (knowledgeSubTab === "map") setMapExpDraft(e.target.value);
+                      else if (knowledgeSubTab === "verification") setVerificationRulesDraft(e.target.value);
+                      else setUserMemDraft(e.target.value);
+                    }}
+                  />
+                )}
               </>
             )}
 

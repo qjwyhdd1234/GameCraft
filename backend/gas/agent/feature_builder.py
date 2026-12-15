@@ -274,69 +274,70 @@ def upsert_feature_plan(
     mode: str = "append",
 ) -> dict[str, Any]:
     """Create or merge feature build steps into `docs/design/.genex-builds.json` without losing done history."""
-    data = load_builds(project_root)
-    existing: list[dict[str, Any]] = list(data.get("steps") or [])
+    with _BUILDS_LOCK:
+        data = load_builds(project_root)
+        existing: list[dict[str, Any]] = list(data.get("steps") or [])
 
-    incoming_raw = steps if steps else decompose_feature_steps(goal)
-    if not incoming_raw:
-        raise ValueError("请提供功能需求描述或具体的 steps 列表")
+        incoming_raw = steps if steps else decompose_feature_steps(goal)
+        if not incoming_raw:
+            raise ValueError("请提供功能需求描述或具体的 steps 列表")
 
-    normalized: list[dict[str, Any]] = []
-    for idx, st in enumerate(incoming_raw, start=1):
-        title = str(st.get("title") or f"构建步骤 {idx}").strip()[:120]
-        sid = str(st.get("id") or _slug_id(title, f"s{idx}")).strip()
-        status = str(st.get("status") or "pending").strip()
-        if status not in VALID_STEP_STATUSES:
-            status = "pending"
-        entry: dict[str, Any] = {
-            "id": sid,
-            "title": title,
-            "status": status,
-            "note": str(st.get("note") or st.get("focus") or "").strip()[:400],
+        normalized: list[dict[str, Any]] = []
+        for idx, st in enumerate(incoming_raw, start=1):
+            title = str(st.get("title") or f"构建步骤 {idx}").strip()[:120]
+            sid = str(st.get("id") or _slug_id(title, f"s{idx}")).strip()
+            status = str(st.get("status") or "pending").strip()
+            if status not in VALID_STEP_STATUSES:
+                status = "pending"
+            entry: dict[str, Any] = {
+                "id": sid,
+                "title": title,
+                "status": status,
+                "note": str(st.get("note") or st.get("focus") or "").strip()[:400],
+            }
+            if st.get("verifyKind"):
+                entry["verifyKind"] = str(st["verifyKind"])
+            if st.get("focus"):
+                entry["focus"] = str(st["focus"])[:400]
+            if st.get("proofPath"):
+                entry["proofPath"] = str(st["proofPath"])
+            normalized.append(entry)
+
+        if mode == "replace_pending":
+            kept = [s for s in existing if s.get("status") == "done"]
+            seen_ids = {s.get("id") for s in kept}
+            for st in normalized:
+                if st["id"] in seen_ids:
+                    st["id"] = f"{st['id']}-{len(kept) + 1}"
+                kept.append(st)
+                seen_ids.add(st["id"])
+            data["steps"] = kept
+        else:
+            by_id = {str(s.get("id") or ""): i for i, s in enumerate(existing)}
+            for st in normalized:
+                if st["id"] in by_id:
+                    idx_old = by_id[st["id"]]
+                    merged = dict(existing[idx_old])
+                    merged.update({k: v for k, v in st.items() if v != ""})
+                    existing[idx_old] = merged
+                else:
+                    by_id[st["id"]] = len(existing)
+                    existing.append(st)
+            data["steps"] = existing
+
+        if summary.strip():
+            data["summary"] = summary.strip()[:500]
+        elif goal.strip():
+            stats = builds_stats(data)
+            data["summary"] = f"功能构建：{goal.strip()[:120]}（已完成 {stats['done']}/{stats['total']} 项）"
+
+        saved = save_builds(project_root, data)
+        return {
+            "ok": True,
+            "addedSteps": normalized,
+            "builds": saved,
+            "stats": builds_stats(saved),
         }
-        if st.get("verifyKind"):
-            entry["verifyKind"] = str(st["verifyKind"])
-        if st.get("focus"):
-            entry["focus"] = str(st["focus"])[:400]
-        if st.get("proofPath"):
-            entry["proofPath"] = str(st["proofPath"])
-        normalized.append(entry)
-
-    if mode == "replace_pending":
-        kept = [s for s in existing if s.get("status") == "done"]
-        seen_ids = {s.get("id") for s in kept}
-        for st in normalized:
-            if st["id"] in seen_ids:
-                st["id"] = f"{st['id']}-{len(kept) + 1}"
-            kept.append(st)
-            seen_ids.add(st["id"])
-        data["steps"] = kept
-    else:
-        by_id = {str(s.get("id") or ""): i for i, s in enumerate(existing)}
-        for st in normalized:
-            if st["id"] in by_id:
-                idx_old = by_id[st["id"]]
-                merged = dict(existing[idx_old])
-                merged.update({k: v for k, v in st.items() if v != ""})
-                existing[idx_old] = merged
-            else:
-                by_id[st["id"]] = len(existing)
-                existing.append(st)
-        data["steps"] = existing
-
-    if summary.strip():
-        data["summary"] = summary.strip()[:500]
-    elif goal.strip():
-        stats = builds_stats(data)
-        data["summary"] = f"功能构建：{goal.strip()[:120]}（已完成 {stats['done']}/{stats['total']} 项）"
-
-    saved = save_builds(project_root, data)
-    return {
-        "ok": True,
-        "addedSteps": normalized,
-        "builds": saved,
-        "stats": builds_stats(saved),
-    }
 
 
 def update_build_step(
@@ -356,56 +357,58 @@ def update_build_step(
     if status is not None and status not in VALID_STEP_STATUSES:
         raise ValueError(f"Invalid build step status: {status}")
 
-    data = load_builds(project_root)
-    steps: list[dict[str, Any]] = list(data.get("steps") or [])
-    target: dict[str, Any] | None = None
-    for st in steps:
-        if st.get("id") == sid:
-            target = st
-            break
+    with _BUILDS_LOCK:
+        data = load_builds(project_root)
+        steps: list[dict[str, Any]] = list(data.get("steps") or [])
+        target: dict[str, Any] | None = None
+        for st in steps:
+            if st.get("id") == sid:
+                target = st
+                break
 
-    if target is None:
-        target = {
-            "id": sid,
-            "title": (title or sid).strip()[:120],
-            "status": status or "pending",
-            "note": (note or "").strip()[:400],
+        if target is None:
+            target = {
+                "id": sid,
+                "title": (title or sid).strip()[:120],
+                "status": status or "pending",
+                "note": (note or "").strip()[:400],
+            }
+            steps.append(target)
+        else:
+            if title is not None and title.strip():
+                target["title"] = title.strip()[:120]
+            if status is not None:
+                target["status"] = status
+            if note is not None:
+                target["note"] = note.strip()[:400]
+        if proof_path is not None and proof_path.strip():
+            target["proofPath"] = proof_path.strip()
+
+        data["steps"] = steps
+        if summary is not None and summary.strip():
+            data["summary"] = summary.strip()[:500]
+
+        saved = save_builds(project_root, data)
+        return {
+            "ok": True,
+            "step": target,
+            "builds": saved,
+            "stats": builds_stats(saved),
         }
-        steps.append(target)
-    else:
-        if title is not None and title.strip():
-            target["title"] = title.strip()[:120]
-        if status is not None:
-            target["status"] = status
-        if note is not None:
-            target["note"] = note.strip()[:400]
-    if proof_path is not None and proof_path.strip():
-        target["proofPath"] = proof_path.strip()
-
-    data["steps"] = steps
-    if summary is not None and summary.strip():
-        data["summary"] = summary.strip()[:500]
-
-    saved = save_builds(project_root, data)
-    return {
-        "ok": True,
-        "step": target,
-        "builds": saved,
-        "stats": builds_stats(saved),
-    }
 
 
 def delete_build_step(project_root: Path, step_id: str) -> dict[str, Any]:
-    data = load_builds(project_root)
-    before = len(data.get("steps") or [])
-    data["steps"] = [s for s in (data.get("steps") or []) if s.get("id") != step_id]
-    saved = save_builds(project_root, data)
-    return {
-        "ok": True,
-        "removed": before - len(saved["steps"]),
-        "builds": saved,
-        "stats": builds_stats(saved),
-    }
+    with _BUILDS_LOCK:
+        data = load_builds(project_root)
+        before = len(data.get("steps") or [])
+        data["steps"] = [s for s in (data.get("steps") or []) if s.get("id") != step_id]
+        saved = save_builds(project_root, data)
+        return {
+            "ok": True,
+            "removed": before - len(saved["steps"]),
+            "builds": saved,
+            "stats": builds_stats(saved),
+        }
 
 
 def archive_step_proof(project_root: Path, step_id: str, source_image: Path | None) -> str:

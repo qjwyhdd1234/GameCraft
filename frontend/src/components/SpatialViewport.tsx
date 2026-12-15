@@ -1,16 +1,20 @@
 import React, { useEffect, useRef, useState } from "react";
 import {
   Activity,
+  AlertTriangle,
   ArrowLeft,
   ArrowUp,
   Box,
   Camera,
   Check,
+  CheckCircle2,
   Columns2,
   Copy,
   Crosshair,
+  Download,
   Eye,
   EyeOff,
+  FileCode2,
   Film,
   GripVertical,
   Hand,
@@ -25,10 +29,13 @@ import {
   Play,
   Plus,
   Send,
+  ShieldAlert,
+  Smartphone,
   Sparkles,
+  Square,
   X,
 } from "lucide-react";
-import { api } from "../api";
+import { api, CancelableOp, isAbortError } from "../api";
 import { setActiveDragItem, startNativeCanvasDrag } from "../dragBridge";
 import { useDraggablePanel } from "../hooks/useDraggablePanel";
 import {
@@ -39,8 +46,21 @@ import {
   sampleRectPerimeter,
   type Pt2,
 } from "../utils/contourMorph";
+import { DestroyPartFxOverlay } from "./DestroyPartFxOverlay";
 import { PopoverMenu } from "./PopoverMenu";
-import type { AttachedPickDraft, MapDirectorState, Snapshot, SpatialPick, SpatialRegion } from "../types";
+import type {
+  AttachedPickDraft,
+  DestroyFxEvent,
+  DestroyFxItem,
+  MapDirectorState,
+  QaModelReport,
+  QaScriptReport,
+  QaSecurityReport,
+  QaUiReport,
+  Snapshot,
+  SpatialPick,
+  SpatialRegion,
+} from "../types";
 
 interface Props {
   projectId: string;
@@ -49,6 +69,10 @@ interface Props {
   mapDirector: MapDirectorState | null;
   captureTrigger?: number;
   decomposeTrigger?: number;
+  onCaptureHandled?: () => void;
+  onDecomposeHandled?: () => void;
+  destroyFx?: DestroyFxEvent | null;
+  destroyedBySnapshot?: Record<string, DestroyFxItem[]>;
   onSelectSnapshot: (snap: Snapshot) => void;
   onSnapshotCreated: (snap: Snapshot) => void;
   onSnapshotsAdded?: (snaps: Snapshot[], focusSnap: Snapshot) => void;
@@ -71,7 +95,8 @@ const CAMERA_PRESETS = [
   { value: "overview_45", label: "45° 全局鸟瞰", sub: "俯瞰整片地形起伏与动线布局" },
 ];
 
-const PIN_QUICK_CHIPS = [
+const PIN_QUICK_CHIPS: Array<{ label: string; text: string; danger?: boolean }> = [
+  { label: "删除此部件", text: "删掉这个部件", danger: true },
   { label: "单独渲染检查", text: "请在 Roblox Studio 中把选中的这个模型单独隔离渲染四视图放到画布里给我检查，并分析它的比例、穿模与材质细节。" },
   { label: "贴地对齐", text: "检查并把这里精确贴地对齐，避免悬空或下沉穿模。" },
   { label: "换材质配色", text: "对照目标效果图优化这一处部件的材质粗糙度与色彩层次，让画面更融合。" },
@@ -142,6 +167,10 @@ export const SpatialViewport: React.FC<Props> = ({
   mapDirector,
   captureTrigger,
   decomposeTrigger,
+  onCaptureHandled,
+  onDecomposeHandled,
+  destroyFx = null,
+  destroyedBySnapshot,
   onSelectSnapshot,
   onSnapshotCreated,
   onSnapshotsAdded,
@@ -163,8 +192,82 @@ export const SpatialViewport: React.FC<Props> = ({
   const [showInspector, setShowInspector] = useState(false);
   const [showFilmstrip, setShowFilmstrip] = useState(true);
   const [hoverDelSnapId, setHoverDelSnapId] = useState<string | null>(null);
+  const [qaBusy, setQaBusy] = useState<"" | "scripts" | "models" | "security" | "ui" | "install">("");
+  const [qaReport, setQaReport] = useState<
+    | { kind: "scripts"; data: QaScriptReport }
+    | { kind: "models"; data: QaModelReport }
+    | { kind: "security"; data: QaSecurityReport }
+    | { kind: "ui"; data: QaUiReport }
+    | null
+  >(null);
+  const [qaExpanded, setQaExpanded] = useState(true);
   const [deletingSnapId, setDeletingSnapId] = useState<string | null>(null);
   const hoverDelTimerRef = useRef<number | null>(null);
+  const activeOpsRef = useRef<Record<string, CancelableOp>>({});
+
+  const startOp = (key: string, label: string): CancelableOp => {
+    activeOpsRef.current[key]?.cancel();
+    const op = new CancelableOp(label);
+    activeOpsRef.current[key] = op;
+    return op;
+  };
+
+  const finishOp = (key: string, op: CancelableOp) => {
+    if (activeOpsRef.current[key] === op) {
+      delete activeOpsRef.current[key];
+    }
+  };
+
+  const stopOp = (key: string, label?: string) => {
+    const op = activeOpsRef.current[key];
+    if (op) {
+      op.cancel();
+      delete activeOpsRef.current[key];
+    }
+    if (key === "pick") {
+      pickSeqRef.current += 1;
+      setPendingMorphBox(null);
+      setGrounding(false);
+    } else if (key === "refine") {
+      pickSeqRef.current += 1;
+      setRefining(false);
+    } else if (key === "decompose") {
+      setDecomposing(false);
+    } else if (key === "capture") {
+      setCapturing(false);
+    } else if (key === "audit") {
+      setAuditing(false);
+    } else if (key === "qa") {
+      setQaBusy("");
+    } else if (key === "isolate") {
+      setIsolating(false);
+    } else if (key === "motion") {
+      setCapturingMotion(false);
+    } else if (key === "playtest") {
+      setVerifyingPlay(false);
+    }
+    if (label) onToast(`已手动停止${label}`);
+  };
+
+  const stopAllSpatialOps = () => {
+    const keys = Object.keys(activeOpsRef.current);
+    for (const k of keys) {
+      activeOpsRef.current[k]?.cancel();
+      delete activeOpsRef.current[k];
+    }
+    pickSeqRef.current += 1;
+    setPendingMorphBox(null);
+    setCapturing(false);
+    setDecomposing(false);
+    setGrounding(false);
+    setRefining(false);
+    setIsolating(false);
+    setCapturingMotion(false);
+    setVerifyingPlay(false);
+    setAuditing(false);
+    setQaBusy("");
+    onToast("已手动停止当前实机操作");
+  };
 
   const clearHoverDelTimer = () => {
     if (hoverDelTimerRef.current !== null) {
@@ -173,7 +276,14 @@ export const SpatialViewport: React.FC<Props> = ({
     }
   };
 
-  useEffect(() => () => clearHoverDelTimer(), []);
+  useEffect(
+    () => () => {
+      clearHoverDelTimer();
+      Object.values(activeOpsRef.current).forEach((op) => op.cancel());
+      activeOpsRef.current = {};
+    },
+    []
+  );
   const [capturing, setCapturing] = useState(false);
   const [decomposing, setDecomposing] = useState(false);
   const [grounding, setGrounding] = useState(false);
@@ -375,8 +485,25 @@ export const SpatialViewport: React.FC<Props> = ({
 
   const refUrl = mapDirector?.referenceUrl || "";
   const hasLockedCam = Boolean(mapDirector?.referenceCamera);
-  const lastHandledCaptureRef = useRef<number>(captureTrigger || 0);
-  const lastHandledDecomposeRef = useRef<number>(decomposeTrigger || 0);
+  const lastHandledCaptureRef = useRef<number>(0);
+  const lastHandledDecomposeRef = useRef<number>(0);
+  const activeSnapIdRef = useRef<string>(activeSnapshot?.id || "");
+  activeSnapIdRef.current = activeSnapshot?.id || "";
+  const activePickRef = useRef<SpatialPick | null>(activePick);
+  activePickRef.current = activePick;
+  const pickSeqRef = useRef<number>(0);
+  const toolsMenuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!showToolsMenu) return;
+    const onDocDown = (e: MouseEvent) => {
+      if (toolsMenuRef.current && !toolsMenuRef.current.contains(e.target as Node)) {
+        setShowToolsMenu(false);
+      }
+    };
+    window.addEventListener("mousedown", onDocDown);
+    return () => window.removeEventListener("mousedown", onDocDown);
+  }, [showToolsMenu]);
 
   useEffect(() => {
     api
@@ -386,10 +513,12 @@ export const SpatialViewport: React.FC<Props> = ({
   }, []);
 
   const runDecompose = async (snap: Snapshot, silent = false, mode: "auto" | "sam_local" | "vlm_semantic" = "auto") => {
+    const op = startOp("decompose", "轮廓拆解");
     setDecomposing(true);
     setError("");
     try {
-      const res = await api.decomposeSnapshot(snap.id, mode);
+      const res = await api.decomposeSnapshot(snap.id, mode, op.control);
+      if (op.cancelled) return;
       onSnapshotUpdated(res.snapshot);
       if (!silent) {
         const engTag =
@@ -403,14 +532,19 @@ export const SpatialViewport: React.FC<Props> = ({
         onToast(`${engTag} 已拆解 ${res.vlmCount || res.snapshot.regions?.length || 0} 个可点选轮廓`);
       }
     } catch (err: any) {
+      if (op.cancelled || isAbortError(err)) return;
       if (!silent) setError(err?.message || "自动拆解失败");
     } finally {
-      setDecomposing(false);
+      finishOp("decompose", op);
+      if (!op.cancelled) setDecomposing(false);
     }
   };
 
   useEffect(() => {
     stopViewAnim();
+    stopMorphAnim();
+    pickSeqRef.current += 1;
+    setPendingMorphBox(null);
     setActivePick(null);
     setShowPinCard(false);
     setRefineMode("none");
@@ -427,7 +561,7 @@ export const SpatialViewport: React.FC<Props> = ({
     setPan({ x: 0, y: 0 });
     targetViewRef.current = { zoom: 1, x: 0, y: 0 };
     if (!activeSnapshot) return;
-    requestAnimationFrame(() => {
+    const loadedRaf = requestAnimationFrame(() => {
       const img = shotImgRef.current;
       if (img && img.complete && img.naturalWidth > 0) setShotLoaded(true);
     });
@@ -444,22 +578,41 @@ export const SpatialViewport: React.FC<Props> = ({
 
     return () => {
       cancelled = true;
+      cancelAnimationFrame(loadedRaf);
+      stopMorphAnim();
     };
   }, [activeSnapshot?.id]);
 
   useEffect(() => {
+    if (!destroyFx || !activeSnapshot) return;
+    const hit = destroyFx.items.some((it) => !it.snapshotId || it.snapshotId === activeSnapshot.id);
+    if (hit) {
+      setShowPinCard(false);
+      setActivePick(null);
+      setRefineMode("none");
+      stopMorphAnim();
+    }
+  }, [destroyFx?.id]);
+
+  useEffect(() => {
     const val = captureTrigger || 0;
-    if (val > lastHandledCaptureRef.current) {
+    if (val > 0 && val !== lastHandledCaptureRef.current) {
       lastHandledCaptureRef.current = val;
+      onCaptureHandled?.();
       handleCaptureStudio(cameraPreset);
+    } else if (val === 0) {
+      lastHandledCaptureRef.current = 0;
     }
   }, [captureTrigger]);
 
   useEffect(() => {
     const val = decomposeTrigger || 0;
-    if (val > lastHandledDecomposeRef.current) {
+    if (val > 0 && val !== lastHandledDecomposeRef.current) {
       lastHandledDecomposeRef.current = val;
+      onDecomposeHandled?.();
       if (activeSnapshot) runDecompose(activeSnapshot, false);
+    } else if (val === 0) {
+      lastHandledDecomposeRef.current = 0;
     }
   }, [decomposeTrigger]);
 
@@ -478,16 +631,14 @@ export const SpatialViewport: React.FC<Props> = ({
           stopMorphAnim();
         }
       } else if ((e.key === "Backspace" || e.key === "Delete") && !inEditable) {
-        setActivePick((cur) => {
-          if (cur) {
-            setShowPinCard(false);
-            setRefineMode("none");
-            setPromptPoints([]);
-            setFocusedParts([]);
-            onToast("已取消选中的轮廓");
-          }
-          return null;
-        });
+        if (activePickRef.current) {
+          setActivePick(null);
+          setShowPinCard(false);
+          setRefineMode("none");
+          setPromptPoints([]);
+          setFocusedParts([]);
+          onToast("已取消选中的轮廓");
+        }
       } else if (e.key === "0" && !inEditable && !e.ctrlKey && !e.metaKey && !e.altKey) {
         animateViewTo(1, 0, 0);
       }
@@ -520,6 +671,9 @@ export const SpatialViewport: React.FC<Props> = ({
 
   const runGroundPick = async (u: number, v: number, box: [number, number, number, number] | null = null) => {
     if (!activeSnapshot) return;
+    const snapId = activeSnapshot.id;
+    const seq = ++pickSeqRef.current;
+    const op = startOp("pick", "选区定位");
     stopMorphAnim();
     pinCardDrag.resetOffset();
     contourTagDrag.resetOffset();
@@ -528,7 +682,8 @@ export const SpatialViewport: React.FC<Props> = ({
     setGrounding(true);
     setError("");
     try {
-      const res = await api.pickSnapshot(activeSnapshot.id, { u, v, box, radius: 14 });
+      const res = await api.pickSnapshot(snapId, { u, v, box, radius: 14 }, op.control);
+      if (op.cancelled || pickSeqRef.current !== seq || activeSnapIdRef.current !== snapId) return;
       setPendingMorphBox(null);
       setActivePick(res.pick);
       setPromptPoints([{ u, v, label: 1 }]);
@@ -537,27 +692,39 @@ export const SpatialViewport: React.FC<Props> = ({
       setInlinePrompt("");
       const polys = res.pick?.anchor?.silhouette?.polygons || [];
       if (polys.length > 0) {
-        triggerContourMorph(polys, box, [u, v], () => setShowPinCard(true));
+        triggerContourMorph(polys, box, [u, v], () => {
+          if (pickSeqRef.current === seq && activeSnapIdRef.current === snapId) setShowPinCard(true);
+        });
       } else {
         setShowPinCard(true);
       }
     } catch (err: any) {
+      if (op.cancelled || isAbortError(err) || pickSeqRef.current !== seq || activeSnapIdRef.current !== snapId) return;
       setPendingMorphBox(null);
       setError(err?.message || "反查三维坐标失败");
     } finally {
-      setGrounding(false);
+      finishOp("pick", op);
+      if (!op.cancelled && pickSeqRef.current === seq) setGrounding(false);
     }
   };
 
   const applyRefinePoints = async (nextPoints: Array<{ u: number; v: number; label: 1 | 0 }>, keepCardHidden = true) => {
     if (!activeSnapshot || !activePick || nextPoints.length === 0) return;
+    const snapId = activeSnapshot.id;
+    const seq = ++pickSeqRef.current;
+    const op = startOp("refine", "轮廓精修");
     setPromptPoints(nextPoints);
     setRefining(true);
     try {
-      const res = await api.refineSegment(activeSnapshot.id, {
-        pick_id: activePick.id,
-        prompt_points: nextPoints,
-      });
+      const res = await api.refineSegment(
+        snapId,
+        {
+          pick_id: activePick.id,
+          prompt_points: nextPoints,
+        },
+        op.control
+      );
+      if (op.cancelled || pickSeqRef.current !== seq || activeSnapIdRef.current !== snapId) return;
       if (res.pick) {
         setActivePick(res.pick);
       } else if (res.silhouette) {
@@ -576,46 +743,159 @@ export const SpatialViewport: React.FC<Props> = ({
       }
       if (!keepCardHidden) setShowPinCard(true);
     } catch (err: any) {
+      if (op.cancelled || isAbortError(err) || pickSeqRef.current !== seq || activeSnapIdRef.current !== snapId) return;
       onToast(`轮廓精修失败：${err?.message || "请重试"}`);
     } finally {
-      setRefining(false);
+      finishOp("refine", op);
+      if (!op.cancelled && pickSeqRef.current === seq) setRefining(false);
     }
   };
 
   const handleCaptureStudio = async (presetOverride?: string) => {
     const usePreset = presetOverride || cameraPreset;
+    const op = startOp("capture", "实机抓拍");
     setCapturing(true);
     setError("");
     try {
       const label = CAMERA_PRESETS.find((p) => p.value === usePreset)?.label || "Roblox Studio 实机快照";
-      const res = await api.captureStudio({
-        project_id: projectId,
-        title: `实机 · ${label}`,
-        parent_snapshot_id: activeSnapshot?.source === "roblox_studio" ? activeSnapshot.id : "",
-        camera_preset: usePreset,
-      });
+      const res = await api.captureStudio(
+        {
+          project_id: projectId,
+          title: `实机 · ${label}`,
+          parent_snapshot_id: activeSnapshot?.source === "roblox_studio" ? activeSnapshot.id : "",
+          camera_preset: usePreset,
+        },
+        op.control
+      );
+      if (op.cancelled) return;
       onSnapshotCreated(res.snapshot);
       onToast(`已按「${label}」抓取实机快照并自动投影热区`);
     } catch (err: any) {
+      if (op.cancelled || isAbortError(err)) return;
       setError(err?.message || "抓拍 Roblox Studio 失败，请确认 Studio 已打开并开启 Assistant / MCP。");
     } finally {
-      setCapturing(false);
+      finishOp("capture", op);
+      if (!op.cancelled) setCapturing(false);
     }
   };
 
   const handleRunAudit = async () => {
+    const op = startOp("audit", "场景体检");
     setAuditing(true);
     setError("");
     try {
-      const res = await api.auditLiveScene(projectId);
+      const res = await api.auditLiveScene(projectId, op.control);
+      if (op.cancelled) return;
       setAuditReport(res.audit);
       const fc = res.audit?.floatingCount || 0;
       const gc = res.audit?.primitiveGreyBlockCount || 0;
       onToast(`体检完成：发现 ${fc} 处悬空模型、${gc} 块灰色白模`);
     } catch (err: any) {
+      if (op.cancelled || isAbortError(err)) return;
       setError(err?.message || "场景体检失败（请确认 Roblox Studio 已连接）");
     } finally {
-      setAuditing(false);
+      finishOp("audit", op);
+      if (!op.cancelled) setAuditing(false);
+    }
+  };
+
+  const handleRunScriptQa = async () => {
+    const op = startOp("qa", "脚本检查");
+    setQaBusy("scripts");
+    setError("");
+    try {
+      const res = await api.qaCheckScripts({ project_id: projectId, all_files: true }, op.control);
+      if (op.cancelled) return;
+      setQaReport({ kind: "scripts", data: res });
+      setQaExpanded(!res.passed || (res.warnings?.length || 0) > 0);
+      onToast(res.summary);
+    } catch (err: any) {
+      if (op.cancelled || isAbortError(err)) return;
+      setError(err?.message || "离线脚本检查失败");
+    } finally {
+      finishOp("qa", op);
+      if (!op.cancelled) setQaBusy("");
+    }
+  };
+
+  const handleInstallScriptTools = async () => {
+    const op = startOp("qa", "工具安装");
+    setQaBusy("install");
+    setError("");
+    try {
+      const res = await api.qaInstallScriptTools({ project_id: projectId }, op.control);
+      if (op.cancelled) return;
+      onToast(res.summary || "检查工具安装完成");
+      if (res.installed && res.installed.length > 0) {
+        const recheck = await api.qaCheckScripts({ project_id: projectId, all_files: true }, op.control);
+        if (!op.cancelled) setQaReport({ kind: "scripts", data: recheck });
+      }
+    } catch (err: any) {
+      if (op.cancelled || isAbortError(err)) return;
+      setError(err?.message || "安装离线脚本检查器失败（请检查网络/代理）");
+    } finally {
+      finishOp("qa", op);
+      if (!op.cancelled) setQaBusy("");
+    }
+  };
+
+  const handleRunModelQa = async () => {
+    const op = startOp("qa", "模型全检");
+    setQaBusy("models");
+    setError("");
+    try {
+      const res = await api.qaCheckModel({ project_id: projectId }, op.control);
+      if (op.cancelled) return;
+      setQaReport({ kind: "models", data: res });
+      setQaExpanded(!res.passed || (res.warningCount || 0) > 0);
+      onToast(res.summary);
+    } catch (err: any) {
+      if (op.cancelled || isAbortError(err)) return;
+      setError(err?.message || "3D 模型入库预检失败");
+    } finally {
+      finishOp("qa", op);
+      if (!op.cancelled) setQaBusy("");
+    }
+  };
+
+  const handleRunSecurityQa = async () => {
+    const op = startOp("qa", "防外挂压测");
+    setQaBusy("security");
+    setError("");
+    try {
+      const res = await api.qaCheckSecurity({ project_id: projectId, stop_after: true }, op.control);
+      if (op.cancelled) return;
+      setQaReport({ kind: "security", data: res });
+      setQaExpanded(!res.passed || (res.findings?.length || 0) > 0);
+      onToast(res.summary);
+    } catch (err: any) {
+      if (op.cancelled || isAbortError(err)) return;
+      setError(err?.message || "防外挂安全压测失败");
+    } finally {
+      finishOp("qa", op);
+      if (!op.cancelled) setQaBusy("");
+    }
+  };
+
+  const handleRunUiQa = async () => {
+    const op = startOp("qa", "多屏 UI 体检");
+    setQaBusy("ui");
+    setError("");
+    try {
+      const res = await api.qaCheckUi({ project_id: projectId }, op.control);
+      if (op.cancelled) return;
+      setQaReport({ kind: "ui", data: res });
+      setQaExpanded(!res.passed || (res.findings?.length || 0) > 0);
+      if (res.snapshot) {
+        onSnapshotCreated(res.snapshot);
+      }
+      onToast(res.summary);
+    } catch (err: any) {
+      if (op.cancelled || isAbortError(err)) return;
+      setError(err?.message || "多屏 UI 适配体检失败");
+    } finally {
+      finishOp("qa", op);
+      if (!op.cancelled) setQaBusy("");
     }
   };
 
@@ -637,17 +917,22 @@ export const SpatialViewport: React.FC<Props> = ({
       onToast("请先点击选择一个要检查的模型或区域");
       return;
     }
+    const op = startOp("isolate", "隔离四视图渲染");
     setIsolating(true);
     setShowPinCard(false);
     setError("");
     try {
-      const res = await api.isolateRenderModel({
-        project_id: projectId,
-        target_path: tPath,
-        query: tQuery,
-        source_snapshot_id: activeSnapshot.id,
-        pick_id: activePick?.id || "",
-      });
+      const res = await api.isolateRenderModel(
+        {
+          project_id: projectId,
+          target_path: tPath,
+          query: tQuery,
+          source_snapshot_id: activeSnapshot.id,
+          pick_id: activePick?.id || "",
+        },
+        op.control
+      );
+      if (op.cancelled) return;
       const added = [res.sheet, ...(res.views || [])];
       if (onSnapshotsAdded) {
         onSnapshotsAdded(added, res.sheet);
@@ -656,9 +941,11 @@ export const SpatialViewport: React.FC<Props> = ({
       }
       onToast(`已在 Studio 隔离渲染「${res.isolation?.targetName || tQuery}」（四视图 + 4 独立角度）`);
     } catch (err: any) {
+      if (op.cancelled || isAbortError(err)) return;
       setError(err?.message || "实机单独渲染失败，请确认 Roblox Studio 已打开且 MCP 在线。");
     } finally {
-      setIsolating(false);
+      finishOp("isolate", op);
+      if (!op.cancelled) setIsolating(false);
     }
   };
 
@@ -671,37 +958,49 @@ export const SpatialViewport: React.FC<Props> = ({
       onToast("请先在实机截图上点选一个模型，或开启实时动作采样");
       return;
     }
+    const op = startOp("motion", "动态动作采样");
     setCapturingMotion(true);
     setShowPinCard(false);
     setError("");
     try {
-      const res = await api.captureMotion({
-        project_id: projectId,
-        target_path: targetPath,
-        query,
-        frame_count: 8,
-        in_playtest: inPlaytest,
-      });
+      const res = await api.captureMotion(
+        {
+          project_id: projectId,
+          target_path: targetPath,
+          query,
+          frame_count: 8,
+          in_playtest: inPlaytest,
+        },
+        op.control
+      );
+      if (op.cancelled) return;
       if (onSnapshotsAdded) onSnapshotsAdded([res.anim, res.sheet], res.anim);
       else onSnapshotCreated(res.anim);
       onToast(`已生成 8 帧动态动作预览（自动循环动图 + 关键帧分解条）`);
     } catch (err: any) {
+      if (op.cancelled || isAbortError(err)) return;
       setError(err?.message || "动态动作采样失败，请确认 Roblox Studio 已连接。");
     } finally {
-      setCapturingMotion(false);
+      finishOp("motion", op);
+      if (!op.cancelled) setCapturingMotion(false);
     }
   };
 
   const handleVerifyGameplay = async () => {
+    const op = startOp("playtest", "Playtest 玩法检验");
     setVerifyingPlay(true);
     setError("");
     try {
-      const res = await api.verifyGameplay({
-        project_id: projectId,
-        test_goal: "一键实机 Playtest 玩法与控制台检验",
-        capture_motion: true,
-        stop_after: true,
-      });
+      const res = await api.verifyGameplay(
+        {
+          project_id: projectId,
+          test_goal: "一键实机 Playtest 玩法与控制台检验",
+          capture_motion: true,
+          stop_after: true,
+        },
+        op.control
+      );
+      if (op.cancelled) return;
       if (onSnapshotsAdded) onSnapshotsAdded([res.anim, res.sheet], res.anim);
       else onSnapshotCreated(res.anim);
       onToast(
@@ -710,9 +1009,11 @@ export const SpatialViewport: React.FC<Props> = ({
           : `Playtest 检测到 ${res.errors?.length || 0} 处运行期报错，已抓取运行帧与日志`
       );
     } catch (err: any) {
+      if (op.cancelled || isAbortError(err)) return;
       setError(err?.message || "实机 Playtest 检验失败，请确认 Roblox Studio 已开启并连接 MCP。");
     } finally {
-      setVerifyingPlay(false);
+      finishOp("playtest", op);
+      if (!op.cancelled) setVerifyingPlay(false);
     }
   };
 
@@ -832,6 +1133,22 @@ export const SpatialViewport: React.FC<Props> = ({
       setPanning(false);
     }
   };
+
+  const handleStageMouseUpRef = useRef<() => void>(() => {});
+  handleStageMouseUpRef.current = handleStageMouseUp;
+  useEffect(() => {
+    const onGlobalRelease = () => {
+      if (panStartRef.current || pointerStartRef.current) {
+        handleStageMouseUpRef.current();
+      }
+    };
+    window.addEventListener("mouseup", onGlobalRelease);
+    window.addEventListener("blur", onGlobalRelease);
+    return () => {
+      window.removeEventListener("mouseup", onGlobalRelease);
+      window.removeEventListener("blur", onGlobalRelease);
+    };
+  }, []);
 
   const handleStageDoubleClick = (e: React.MouseEvent) => {
     if ((e.target as HTMLElement).closest(".spatial-image-frame, .floating-hud, button, input")) return;
@@ -1046,6 +1363,25 @@ export const SpatialViewport: React.FC<Props> = ({
           </>
         )}
 
+        {/* Part Destruction Real-Pixel Shatter & Void Ghost Overlay */}
+        {compareMode !== "before_after" && (() => {
+          const activeBurst =
+            destroyFx && activeSnapshot
+              ? destroyFx.items.filter((it) => !it.snapshotId || it.snapshotId === activeSnapshot.id)
+              : [];
+          const ghostItems = activeSnapshot ? destroyedBySnapshot?.[activeSnapshot.id] || [] : [];
+          const showItems = activeBurst.length > 0 ? activeBurst : ghostItems;
+          if (!showItems.length) return null;
+          return (
+            <DestroyPartFxOverlay
+              items={showItems}
+              imgEl={shotImgRef.current}
+              animate={activeBurst.length > 0}
+              fxKey={activeBurst.length > 0 ? destroyFx!.id : `ghost_${activeSnapshot?.id}_${ghostItems.length}`}
+            />
+          );
+        })()}
+
         {/* Pixel-Hugging SVG Contour Silhouettes — Zero Interior Fill + Flowing Iridescent Light Ribbon + Magnetic Morph */}
         {compareMode !== "before_after" && (() => {
           const finalPathD = activePick && activeSilhouettePolys.length > 0 ? polygonsToSvgPath(activeSilhouettePolys) : "";
@@ -1236,7 +1572,9 @@ export const SpatialViewport: React.FC<Props> = ({
                     contourTagDrag.gripProps.onMouseDown(e);
                   }}
                   onDoubleClick={contourTagDrag.gripProps.onDoubleClick}
-                  onMouseUp={(e) => e.stopPropagation()}
+                  onMouseUp={(e) => {
+                    if (!panStartRef.current && !pointerStartRef.current) e.stopPropagation();
+                  }}
                   onClick={(e) => e.stopPropagation()}
                   title="按住任意拖动轮廓标签 · 双击复位"
                 >
@@ -1276,7 +1614,9 @@ export const SpatialViewport: React.FC<Props> = ({
                   pinCardDrag.gripProps.onMouseDown(e);
                 }}
                 onDoubleClick={pinCardDrag.gripProps.onDoubleClick}
-                onMouseUp={(e) => e.stopPropagation()}
+                onMouseUp={(e) => {
+                  if (!panStartRef.current && !pointerStartRef.current) e.stopPropagation();
+                }}
                 onClick={(e) => e.stopPropagation()}
                 title="按住标题或空白处即可任意拖动 · 双击复位"
               >
@@ -1366,7 +1706,11 @@ export const SpatialViewport: React.FC<Props> = ({
 
                 <div className="pin-quick-chips">
                   {PIN_QUICK_CHIPS.map((c) => (
-                    <button key={c.label} className="pin-quick-chip" onClick={() => setInlinePrompt(c.text)}>
+                    <button
+                      key={c.label}
+                      className={`pin-quick-chip ${c.danger ? "danger" : ""}`}
+                      onClick={() => setInlinePrompt(c.text)}
+                    >
                       {c.label}
                     </button>
                   ))}
@@ -1424,19 +1768,41 @@ export const SpatialViewport: React.FC<Props> = ({
           </>
         )}
 
-        {(grounding || isolating || capturingMotion || verifyingPlay) && !pendingMorphBox && (
+        {(grounding || isolating || capturingMotion || verifyingPlay || auditing || qaBusy === "security" || qaBusy === "models" || qaBusy === "ui" || qaBusy === "install") && !pendingMorphBox && (
           <div className="spatial-busy-veil">
             <div className="spatial-busy-pill">
               <Loader2 size={15} className="spin" color="var(--cyan)" />
               <span>
                 {verifyingPlay
                   ? "正在自动启动 Roblox Studio Playtest 验证玩法、抓取动态帧与控制台…"
+                  : qaBusy === "security"
+                  ? "正在执行防外挂安全压测（静态审计 + Studio Playtest Remote 恶意包测试）…"
+                  : qaBusy === "ui"
+                  ? "正在对桌面/手机横竖屏/平板 4 端分辨率做 UI 适配体检并生成布局线框图…"
+                  : qaBusy === "models"
+                  ? "正在扫描项目 GLB/glTF 模型并校验面数/封闭体/材质/贴图预算…"
+                  : qaBusy === "install"
+                  ? "正在通过代理下载并安装离线 Luau 脚本检查工具…"
+                  : auditing
+                  ? "正在扫描实机场景悬空模型、灰白模与光照参数…"
                   : capturingMotion
                   ? "正在连续采样 8 帧模型动作并合成循环动图与关键帧…"
                   : isolating
                   ? "正在 Studio 隔离棚拍 4 个视角（绝不改动原场景）…"
                   : "正在贴合轮廓并定位精确三维坐标与子部件…"}
               </span>
+              <button
+                type="button"
+                className="btn btn-danger-ghost btn-sm"
+                style={{ marginLeft: 4, flexShrink: 0 }}
+                onMouseDown={(e) => e.stopPropagation()}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  stopAllSpatialOps();
+                }}
+              >
+                <Square size={10} fill="currentColor" /> 手动停止
+              </button>
             </div>
             <div className="shimmer-box" style={{ width: 180, height: 4, borderRadius: 99 }} />
           </div>
@@ -1450,10 +1816,21 @@ export const SpatialViewport: React.FC<Props> = ({
       {/* Minimal 3-Control Single-Row Spatial Toolbar */}
       <div className="spatial-toolbar">
         <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
-          <button className="btn btn-primary btn-sm" onClick={() => handleCaptureStudio()} disabled={capturing}>
-            {capturing ? <Loader2 size={12} className="spin" /> : <Camera size={12} />}
-            抓实机
-          </button>
+          {capturing ? (
+            <button
+              className="btn btn-danger-ghost btn-sm"
+              onClick={() => stopOp("capture", "实机抓拍")}
+              title="点击手动停止当前抓拍"
+            >
+              <Square size={10} fill="currentColor" />
+              停止抓图
+            </button>
+          ) : (
+            <button className="btn btn-primary btn-sm" onClick={() => handleCaptureStudio()}>
+              <Camera size={12} />
+              抓实机
+            </button>
+          )}
 
           <PopoverMenu
             value={cameraPreset}
@@ -1466,14 +1843,14 @@ export const SpatialViewport: React.FC<Props> = ({
             title="防遮挡构图机位"
           />
 
-          <div className="popover-wrap">
+          <div className="popover-wrap" ref={toolsMenuRef}>
             <button
               type="button"
               className={`btn btn-sm ${showToolsMenu ? "btn-primary" : ""}`}
               onClick={() => setShowToolsMenu((v) => !v)}
               title="玩法检验、全图体检、建图向导、锁定机位与拆解"
             >
-              {verifyingPlay || auditing || decomposing ? (
+              {verifyingPlay || auditing || decomposing || Boolean(qaBusy) ? (
                 <Loader2 size={12} className="spin" />
               ) : (
                 <Sparkles size={12} />
@@ -1482,7 +1859,7 @@ export const SpatialViewport: React.FC<Props> = ({
             </button>
 
             {showToolsMenu && (
-              <div className="popover-menu down left" style={{ width: 226 }} onClick={() => setShowToolsMenu(false)}>
+              <div className="popover-menu down left" style={{ width: 242 }} onClick={() => setShowToolsMenu(false)}>
                 <button
                   type="button"
                   className="popover-item"
@@ -1505,6 +1882,54 @@ export const SpatialViewport: React.FC<Props> = ({
                   <div style={{ flex: 1 }}>
                     <div style={{ fontWeight: 550 }}>全图悬空与白模体检</div>
                     <div style={{ fontSize: 10.5, color: "var(--ink-3)" }}>扫描悬空件、灰块与光照参数</div>
+                  </div>
+                </button>
+                <button
+                  type="button"
+                  className="popover-item"
+                  disabled={Boolean(qaBusy)}
+                  onClick={() => handleRunScriptQa()}
+                >
+                  <FileCode2 size={13} color="var(--cyan)" />
+                  <div style={{ flex: 1 }}>
+                    <div style={{ fontWeight: 550 }}>离线脚本静态门禁</div>
+                    <div style={{ fontSize: 10.5, color: "var(--ink-3)" }}>Luau 语法/安全/Selene 免启动秒检</div>
+                  </div>
+                </button>
+                <button
+                  type="button"
+                  className="popover-item"
+                  disabled={Boolean(qaBusy)}
+                  onClick={() => handleRunModelQa()}
+                >
+                  <Box size={13} color="var(--green)" />
+                  <div style={{ flex: 1 }}>
+                    <div style={{ fontWeight: 550 }}>3D 模型入库全检 (GLB)</div>
+                    <div style={{ fontSize: 10.5, color: "var(--ink-3)" }}>面数/封闭体/材质槽/贴图尺寸预算</div>
+                  </div>
+                </button>
+                <button
+                  type="button"
+                  className="popover-item"
+                  disabled={Boolean(qaBusy)}
+                  onClick={() => handleRunSecurityQa()}
+                >
+                  <ShieldAlert size={13} color="var(--amber)" />
+                  <div style={{ flex: 1 }}>
+                    <div style={{ fontWeight: 550 }}>防外挂 Remote 压测</div>
+                    <div style={{ fontSize: 10.5, color: "var(--ink-3)" }}>静态权限审计 + 实机恶意包轰炸</div>
+                  </div>
+                </button>
+                <button
+                  type="button"
+                  className="popover-item"
+                  disabled={Boolean(qaBusy)}
+                  onClick={() => handleRunUiQa()}
+                >
+                  <Smartphone size={13} color="var(--purple)" />
+                  <div style={{ flex: 1 }}>
+                    <div style={{ fontWeight: 550 }}>手机/平板多屏 UI 体检</div>
+                    <div style={{ fontSize: 10.5, color: "var(--ink-3)" }}>4 端分辨率防裁切/防重叠 + 线框图</div>
                   </div>
                 </button>
                 <button type="button" className="popover-item" onClick={onOpenMapWizard}>
@@ -1554,6 +1979,18 @@ export const SpatialViewport: React.FC<Props> = ({
               </div>
             )}
           </div>
+
+          {(verifyingPlay || auditing || decomposing || Boolean(qaBusy) || isolating || capturingMotion || grounding || refining) && (
+            <button
+              type="button"
+              className="btn btn-danger-ghost btn-sm"
+              onClick={() => stopAllSpatialOps()}
+              title="立即手动停止当前正在运行的体检、拆解、采样或 Playtest 任务"
+            >
+              <Square size={10} fill="currentColor" />
+              停止
+            </button>
+          )}
         </div>
 
         <div style={{ display: "flex", alignItems: "center", gap: 5, flexShrink: 0 }}>
@@ -1668,14 +2105,14 @@ export const SpatialViewport: React.FC<Props> = ({
 
       {/* Live Scene Audit Diagnostics Strip */}
       {auditReport && (
-        <div style={{ padding: "7px 12px", background: "rgba(22,28,40,0.95)", borderBottom: "1px solid var(--border)", display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, fontSize: 11.5 }}>
+        <div className="audit-strip">
           <div style={{ display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
             <strong style={{ color: "var(--cyan)" }}>场景体检</strong>
             <span>模型 {auditReport.modelCount}</span>
-            <span style={{ color: auditReport.floatingCount > 0 ? "#fda4af" : "var(--green)" }}>
+            <span style={{ color: auditReport.floatingCount > 0 ? "var(--pin)" : "var(--green)" }}>
               悬空 {auditReport.floatingCount} 处
             </span>
-            <span style={{ color: auditReport.primitiveGreyBlockCount > 0 ? "#fcd34d" : "var(--green)" }}>
+            <span style={{ color: auditReport.primitiveGreyBlockCount > 0 ? "var(--amber)" : "var(--green)" }}>
               灰白模 {auditReport.primitiveGreyBlockCount} 块
             </span>
             <span style={{ color: "var(--ink-3)" }}>
@@ -1704,6 +2141,127 @@ export const SpatialViewport: React.FC<Props> = ({
         </div>
       )}
 
+      {/* Unified Multi-Platform QA Report Strip (Scripts / GLB Models / Anti-Cheat Security) */}
+      {qaReport && (() => {
+        const passed = qaReport.data.passed;
+        const fixPrompt = qaReport.data.fixPrompt || "";
+        const items: Array<{ sev: string; loc: string; msg: string; hint?: string }> =
+          qaReport.kind === "scripts"
+            ? [
+                ...(qaReport.data.errors || []).map((e) => ({
+                  sev: "error",
+                  loc: `${e.file}:${e.line} [${e.tool}]`,
+                  msg: e.message,
+                })),
+                ...(qaReport.data.warnings || []).map((w) => ({
+                  sev: "warn",
+                  loc: `${w.file}:${w.line} [${w.tool}]`,
+                  msg: w.message,
+                })),
+              ]
+            : qaReport.kind === "models"
+            ? (qaReport.data.issues || []).map((it) => ({
+                sev: it.severity === "error" ? "error" : "warn",
+                loc: it.path || qaReport.data.path || it.code,
+                msg: it.message,
+                hint: it.hint,
+              }))
+            : qaReport.kind === "ui"
+            ? (qaReport.data.findings || []).map((f) => ({
+                sev: f.severity === "critical" || f.severity === "high" ? "error" : "warn",
+                loc: f.device ? `[${f.device}] ${f.file ? `${f.file}:${f.line || 1}` : f.target || f.code}` : f.file ? `${f.file}:${f.line || 1}` : f.target || f.code,
+                msg: f.message,
+                hint: f.hint,
+              }))
+            : (qaReport.data.findings || []).map((f) => ({
+                sev: f.severity === "critical" || f.severity === "high" ? "error" : "warn",
+                loc: f.file ? `${f.file}:${f.line || 1}` : f.target || f.code,
+                msg: f.message,
+                hint: f.hint,
+              }));
+
+        const missingTools = qaReport.kind === "scripts" ? qaReport.data.missingTools || [] : [];
+
+        return (
+          <div className={`qa-report-strip ${passed ? "pass" : "fail"}`}>
+            <div className="qa-report-head">
+              <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0, flex: 1 }}>
+                {passed ? (
+                  <CheckCircle2 size={14} color="var(--green)" style={{ flexShrink: 0 }} />
+                ) : (
+                  <AlertTriangle size={14} color="var(--pin)" style={{ flexShrink: 0 }} />
+                )}
+                <span className="qa-report-summary" title={qaReport.data.summary}>
+                  {qaReport.data.summary}
+                </span>
+              </div>
+              <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+                {missingTools.length > 0 && (
+                  qaBusy === "install" ? (
+                    <button
+                      className="btn btn-danger-ghost btn-sm"
+                      onClick={() => stopOp("qa", "工具安装")}
+                      title="手动停止下载安装"
+                    >
+                      <Square size={10} fill="currentColor" /> 停止安装
+                    </button>
+                  ) : (
+                    <button
+                      className="btn btn-sm"
+                      disabled={Boolean(qaBusy)}
+                      onClick={handleInstallScriptTools}
+                      title={`自动通过代理安装缺失检查器：${missingTools.join(", ")}`}
+                    >
+                      <Download size={11} />
+                      补齐工具 ({missingTools.length})
+                    </button>
+                  )
+                )}
+                {items.length > 0 && (
+                  <button className="btn btn-ghost btn-sm" onClick={() => setQaExpanded((v) => !v)}>
+                    {qaExpanded ? "收起明细" : `展开明细 (${items.length})`}
+                  </button>
+                )}
+                {fixPrompt && (
+                  <button
+                    className="btn btn-primary btn-sm"
+                    onClick={() => {
+                      onSendPrompt(fixPrompt);
+                      setQaExpanded(false);
+                    }}
+                  >
+                    <Sparkles size={11} /> 一键让 AI 修复
+                  </button>
+                )}
+                <button className="btn btn-ghost btn-icon sm" onClick={() => setQaReport(null)}>
+                  <X size={12} />
+                </button>
+              </div>
+            </div>
+            {qaExpanded && items.length > 0 && (
+              <div className="qa-finding-list">
+                {items.slice(0, 12).map((it, idx) => (
+                  <div key={idx} className={`qa-finding-item ${it.sev}`}>
+                    <span className={`qa-sev-badge ${it.sev}`}>
+                      {it.sev === "error" ? "阻断" : "建议"}
+                    </span>
+                    <span className="qa-finding-loc mono">{it.loc}</span>
+                    <span className="qa-finding-msg" title={it.hint || it.msg}>
+                      {it.msg}
+                    </span>
+                  </div>
+                ))}
+                {items.length > 12 && (
+                  <div style={{ fontSize: 10.5, color: "var(--ink-3)", padding: "2px 4px" }}>
+                    还有 {items.length - 12} 条未展开，点「一键让 AI 修复」可批量处理。
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        );
+      })()}
+
       <div className="spatial-body" style={{ position: "relative" }}>
         <div className="spatial-canvas-col">
           <div
@@ -1725,6 +2283,15 @@ export const SpatialViewport: React.FC<Props> = ({
                     ? `本地 SAM (${samInfo.providerLabel}) 正在贴合像素级物体轮廓…`
                     : "AI 正在自动识别分解画面中的可选部分…"}
                 </span>
+                <button
+                  type="button"
+                  className="btn btn-danger-ghost btn-sm"
+                  style={{ height: 22, padding: "0 7px", fontSize: 11, marginLeft: 4 }}
+                  onMouseDown={(e) => e.stopPropagation()}
+                  onClick={() => stopOp("decompose", "轮廓拆解")}
+                >
+                  <Square size={9} fill="currentColor" /> 停止
+                </button>
               </div>
             )}
 
@@ -1738,7 +2305,21 @@ export const SpatialViewport: React.FC<Props> = ({
                 <span className="toolbar-drag-grip" {...refineDrag.gripProps}>
                   <GripVertical size={12} />
                 </span>
-                {refining ? <Loader2 size={13} className="spin" color="var(--cyan)" /> : <Sparkles size={13} color="var(--cyan)" />}
+                {refining ? (
+                  <>
+                    <Loader2 size={13} className="spin" color="var(--cyan)" />
+                    <button
+                      type="button"
+                      className="btn btn-danger-ghost btn-sm"
+                      style={{ height: 20, padding: "0 6px", fontSize: 10.5 }}
+                      onClick={() => stopOp("refine", "轮廓精修")}
+                    >
+                      <Square size={8} fill="currentColor" /> 停止
+                    </button>
+                  </>
+                ) : (
+                  <Sparkles size={13} color="var(--cyan)" />
+                )}
                 <span>{refineMode === "add" ? "加选模式：左键加选 · 右键拖移视图" : "排除模式：左键扣除多余区域 · 右键拖移视图"}</span>
                 <div className="seg-pill" style={{ marginLeft: 4 }}>
                   <button

@@ -1,18 +1,20 @@
-import React, { useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   Bot,
   CheckCircle2,
   ExternalLink,
+  GitMerge,
   Loader2,
   Play,
   RefreshCw,
   Send,
+  ShieldCheck,
   Square,
   Trash2,
   X,
 } from "lucide-react";
-import { api } from "../api";
-import type { WorkerRole, WorkerTask } from "../types";
+import { api, CancelableOp, isAbortError } from "../api";
+import type { WorkerRole, WorkerSandboxDiff, WorkerTask } from "../types";
 
 interface Props {
   projectId: string;
@@ -49,28 +51,120 @@ export const WorkerFleetPopover: React.FC<Props> = ({
   onToast,
 }) => {
   const [role, setRole] = useState<WorkerRole>("modeling");
+  const [isolatedMode, setIsolatedMode] = useState(true);
   const [prompt, setPrompt] = useState("");
   const [spawning, setSpawning] = useState(false);
   const [replyDrafts, setReplyDrafts] = useState<Record<string, string>>({});
   const [replyingId, setReplyingId] = useState("");
+  const [diffByWorker, setDiffByWorker] = useState<Record<string, WorkerSandboxDiff>>({});
+  const [openDiffId, setOpenDiffId] = useState("");
+  const [sandboxBusyId, setSandboxBusyId] = useState("");
+  const sandboxOpRef = useRef<CancelableOp | null>(null);
+  const wrapRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => () => sandboxOpRef.current?.cancel(), []);
+
+  useEffect(() => {
+    if (!open) return;
+    const onDocDown = (e: MouseEvent) => {
+      if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) {
+        onToggle();
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onToggle();
+    };
+    window.addEventListener("mousedown", onDocDown);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("mousedown", onDocDown);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [open, onToggle]);
 
   const handleSpawn = async () => {
     const clean = prompt.trim();
     if (!clean) return;
     setSpawning(true);
     try {
+      const useIso = (role === "modeling" || role === "scripting") ? isolatedMode : false;
       const res = await api.spawnWorker({
         project_id: projectId,
         role,
         prompt: clean,
+        isolated: useIso,
       });
       setPrompt("");
       onRefresh();
-      onToast(`已并行派出「${res.worker.roleLabel}」在后台执行`);
+      onToast(
+        useIso
+          ? `已在独立沙盒副本中派出「${res.worker.roleLabel}」（验收后再合入主工程）`
+          : `已并行派出「${res.worker.roleLabel}」在后台执行`
+      );
     } catch (e: any) {
       onToast(`派发 Worker 失败：${e?.message || String(e)}`);
     } finally {
       setSpawning(false);
+    }
+  };
+
+  const handleToggleSandboxDiff = async (wkId: string) => {
+    if (openDiffId === wkId) {
+      setOpenDiffId("");
+      return;
+    }
+    sandboxOpRef.current?.cancel();
+    const op = new CancelableOp("读取沙盒改动");
+    sandboxOpRef.current = op;
+    setSandboxBusyId(wkId);
+    try {
+      const diff = await api.getWorkerSandboxDiff(wkId, op.control);
+      if (op.cancelled) return;
+      setDiffByWorker((prev) => ({ ...prev, [wkId]: diff }));
+      setOpenDiffId(wkId);
+    } catch (e: any) {
+      if (!op.cancelled && !isAbortError(e)) onToast(`读取沙盒 Diff 失败：${e?.message || String(e)}`);
+    } finally {
+      if (sandboxOpRef.current === op) sandboxOpRef.current = null;
+      if (!op.cancelled) setSandboxBusyId("");
+    }
+  };
+
+  const handleMergeSandbox = async (wkId: string) => {
+    sandboxOpRef.current?.cancel();
+    const op = new CancelableOp("合入沙盒改动");
+    sandboxOpRef.current = op;
+    setSandboxBusyId(wkId);
+    try {
+      const res = await api.mergeWorkerSandbox(wkId, op.control);
+      if (op.cancelled) return;
+      setOpenDiffId((cur) => (cur === wkId ? "" : cur));
+      onRefresh();
+      onToast(`已安全合入 ${res.mergedCount} 个改动文件到主工程（已自动备份被覆盖文件）`);
+    } catch (e: any) {
+      if (!op.cancelled && !isAbortError(e)) onToast(`合入失败：${e?.message || String(e)}`);
+    } finally {
+      if (sandboxOpRef.current === op) sandboxOpRef.current = null;
+      if (!op.cancelled) setSandboxBusyId("");
+    }
+  };
+
+  const handleDiscardSandbox = async (wkId: string) => {
+    sandboxOpRef.current?.cancel();
+    const op = new CancelableOp("丢弃沙盒副本");
+    sandboxOpRef.current = op;
+    setSandboxBusyId(wkId);
+    try {
+      await api.discardWorkerSandbox(wkId, op.control);
+      if (op.cancelled) return;
+      setOpenDiffId((cur) => (cur === wkId ? "" : cur));
+      onRefresh();
+      onToast("已丢弃该 Worker 沙盒副本，主工程零污染");
+    } catch (e: any) {
+      if (!op.cancelled && !isAbortError(e)) onToast(`丢弃失败：${e?.message || String(e)}`);
+    } finally {
+      if (sandboxOpRef.current === op) sandboxOpRef.current = null;
+      if (!op.cancelled) setSandboxBusyId("");
     }
   };
 
@@ -101,7 +195,7 @@ export const WorkerFleetPopover: React.FC<Props> = ({
       : `并行团队${workers.length > 0 ? ` (${workers.length})` : ""}`;
 
   return (
-    <div className="popover-wrap">
+    <div className="popover-wrap" ref={wrapRef}>
       <button
         type="button"
         className={`${direction === "up" ? "sb-item" : "status-pill fleet-pill"} ${dotClass}`}
@@ -119,7 +213,22 @@ export const WorkerFleetPopover: React.FC<Props> = ({
             <span style={{ fontSize: 12.5, fontWeight: 650, display: "inline-flex", alignItems: "center", gap: 6 }}>
               <Bot size={14} color="var(--cyan)" /> 并行专家团队 · Orchestrator
             </span>
-            <div style={{ display: "flex", gap: 4 }}>
+            <div style={{ display: "flex", gap: 4, alignItems: "center" }}>
+              {workingCount > 0 && (
+                <button
+                  type="button"
+                  className="btn btn-danger-ghost btn-sm"
+                  style={{ height: 22, padding: "0 7px", fontSize: 10.5 }}
+                  onClick={async () => {
+                    await api.cancelAllWorkers();
+                    onRefresh();
+                    onToast("已全部停止后台并行 Worker");
+                  }}
+                  title="立即停止所有运行中/排队中的后台 Worker"
+                >
+                  <Square size={9} fill="currentColor" /> 全部停止
+                </button>
+              )}
               <button className="btn btn-ghost btn-icon sm" onClick={onRefresh} title="刷新状态">
                 <RefreshCw size={11} />
               </button>
@@ -145,8 +254,20 @@ export const WorkerFleetPopover: React.FC<Props> = ({
                 </button>
               ))}
             </div>
-            <div style={{ fontSize: 10.5, color: "var(--ink-3)" }}>
-              {ROLES.find((r) => r.id === role)?.hint}
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+              <div style={{ fontSize: 10.5, color: "var(--ink-3)" }}>
+                {ROLES.find((r) => r.id === role)?.hint}
+              </div>
+              {(role === "modeling" || role === "scripting") && (
+                <button
+                  type="button"
+                  className={`pick-mini ${isolatedMode ? "use active" : ""}`}
+                  onClick={() => setIsolatedMode((v) => !v)}
+                  title="开启后 Worker 在独立副本工作，改坏直接丢弃、验收通过再合入主工程"
+                >
+                  <ShieldCheck size={10} /> {isolatedMode ? "副本隔离: 开" : "直写主目录"}
+                </button>
+              )}
             </div>
             <div style={{ display: "flex", gap: 6 }}>
               <input
@@ -186,6 +307,11 @@ export const WorkerFleetPopover: React.FC<Props> = ({
                   <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
                     <span className={`fleet-dot ${w.status === "needs_you" ? "needs-you" : w.status === "working" || w.status === "queued" ? "working" : w.status === "error" ? "error" : "done"}`} />
                     <span className="model-badge-mini">{w.badge}</span>
+                    {w.isolated && (
+                      <span className="model-badge-mini" style={{ color: "var(--cyan)" }} title="在独立沙盒副本中运行">
+                        {w.sandboxState === "merged" ? "已合入" : w.sandboxState === "discarded" ? "已丢弃" : "沙盒"}
+                      </span>
+                    )}
                     <span style={{ flex: 1, fontSize: 11.5, fontWeight: 600, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                       {w.title}
                     </span>
@@ -239,6 +365,77 @@ export const WorkerFleetPopover: React.FC<Props> = ({
                   {w.summary && w.status === "done" && (
                     <div style={{ fontSize: 10.5, color: "var(--ink-3)", maxHeight: 46, overflow: "hidden", lineHeight: 1.4 }}>
                       {w.summary}
+                    </div>
+                  )}
+
+                  {w.isolated && w.sandboxState === "ready_to_merge" && (
+                    <div className="sandbox-merge-box">
+                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6, flexWrap: "wrap" }}>
+                        <span style={{ fontSize: 10.5, color: w.sandboxQaPassed === false ? "var(--pin)" : "var(--green)", fontWeight: 600 }}>
+                          {w.sandboxChangedCount || 0} 个副本改动 · {w.sandboxQaPassed === false ? "QA 发现问题" : "QA 已通过"}
+                        </span>
+                        <div style={{ display: "flex", gap: 4 }}>
+                          {sandboxBusyId === w.id ? (
+                            <button
+                              type="button"
+                              className="btn btn-danger-ghost btn-sm"
+                              style={{ height: 21, padding: "0 6px", fontSize: 10.5 }}
+                              onClick={() => {
+                                sandboxOpRef.current?.cancel();
+                                sandboxOpRef.current = null;
+                                setSandboxBusyId("");
+                              }}
+                            >
+                              <Square size={8} fill="currentColor" /> 停止
+                            </button>
+                          ) : (
+                            <>
+                              <button
+                                type="button"
+                                className="btn btn-ghost btn-sm"
+                                style={{ height: 21, padding: "0 6px", fontSize: 10.5 }}
+                                onClick={() => handleToggleSandboxDiff(w.id)}
+                              >
+                                {openDiffId === w.id ? "收起 Diff" : "看改动"}
+                              </button>
+                              <button
+                                type="button"
+                                className="btn btn-primary btn-sm"
+                                style={{ height: 21, padding: "0 7px", fontSize: 10.5 }}
+                                onClick={() => handleMergeSandbox(w.id)}
+                                title="验收通过，将沙盒改动原子合入主工程（自动备份原文件）"
+                              >
+                                <GitMerge size={10} /> 合入主工程
+                              </button>
+                              <button
+                                type="button"
+                                className="btn btn-danger-ghost btn-sm"
+                                style={{ height: 21, padding: "0 6px", fontSize: 10.5 }}
+                                onClick={() => handleDiscardSandbox(w.id)}
+                                title="放弃改动并删除沙盒副本，主工程零污染"
+                              >
+                                丢弃
+                              </button>
+                            </>
+                          )}
+                        </div>
+                      </div>
+                      {openDiffId === w.id && diffByWorker[w.id] && (
+                        <div className="sandbox-diff-preview mono">
+                          {diffByWorker[w.id].files.slice(0, 12).map((f) => (
+                            <div key={f.path} style={{ marginBottom: 4 }}>
+                              <div style={{ color: f.status === "added" ? "var(--green)" : f.status === "deleted" ? "var(--pin)" : "var(--cyan)" }}>
+                                [{f.status === "added" ? "+" : f.status === "deleted" ? "-" : "~"}] {f.path}
+                              </div>
+                              {f.diff && (
+                                <pre style={{ margin: "2px 0 0", whiteSpace: "pre-wrap", fontSize: 9.5, color: "var(--ink-2)", maxHeight: 80, overflowY: "auto" }}>
+                                  {f.diff.slice(0, 600)}
+                                </pre>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      )}
                     </div>
                   )}
 

@@ -17,7 +17,9 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import threading
@@ -30,9 +32,53 @@ import httpx
 
 from .. import __version__
 from ..config import APP_DATA_DIR, bundle_root
-from .proxy import create_async_http_client
+from .proxy import build_subprocess_env, create_async_http_client
 
 UPDATES_DIR = APP_DATA_DIR / "updates"
+
+
+def _safe_version_dirname(raw_ver: str) -> str:
+    """Sanitize a remote version tag so it can never escape UPDATES_DIR."""
+    cleaned = re.sub(r"[^0-9A-Za-z._-]+", "_", (raw_ver or "").strip()).strip("._-")
+    if not cleaned or ".." in cleaned:
+        cleaned = "latest"
+    return f"v{cleaned[:48]}"
+
+
+def _safe_extract_zip(zip_path: Path, dest_dir: Path) -> None:
+    """Extract ZIP entries safely while blocking Zip Slip traversal and symlinks."""
+    dest_res = dest_dir.resolve()
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        for info in zf.infolist():
+            member_name = info.filename
+            if not member_name:
+                continue
+            # Block symlinks inside archives
+            mode = (info.external_attr >> 16) & 0o170000
+            if mode == stat.S_IFLNK:
+                raise RuntimeError(f"安全校验失败：安装包包含符号链接 ({member_name})")
+            norm = member_name.replace("\\", "/")
+            if norm.startswith("/") or re.match(r"^[A-Za-z]:", norm):
+                raise RuntimeError(f"安全校验失败：安装包包含绝对路径 ({member_name})")
+            parts = [p for p in norm.split("/") if p not in ("", ".")]
+            if any(p == ".." for p in parts):
+                raise RuntimeError(f"安全校验失败：安装包包含非法越界路径 ({member_name})")
+            target = (dest_res / Path(*parts)).resolve() if parts else dest_res
+            if target != dest_res and dest_res not in target.parents:
+                raise RuntimeError(f"安全校验失败：解压路径越界 ({member_name})")
+            if info.is_dir():
+                target.mkdir(parents=True, exist_ok=True)
+            else:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with zf.open(info, "r") as src, open(target, "wb") as dst:
+                    shutil.copyfileobj(src, dst)
+                if os.name != "nt":
+                    perm = (info.external_attr >> 16) & 0o777
+                    if perm:
+                        try:
+                            os.chmod(target, perm)
+                        except OSError:
+                            pass
 
 
 def parse_version(raw: str) -> tuple[tuple[int, ...], int, str]:
@@ -427,6 +473,7 @@ class UpdateManager:
 
     def __init__(self) -> None:
         self._lock = threading.RLock()
+        self._apply_lock: asyncio.Lock | None = None
         self._task: asyncio.Task | None = None
         self._state: dict[str, Any] = {
             "status": "idle",  # idle | checking | available | up_to_date | downloading | applying | ready_to_restart | restarting | error
@@ -490,20 +537,43 @@ class UpdateManager:
 
     async def start_apply(self, updater_cfg: dict[str, Any] | None = None) -> dict[str, Any]:
         cfg = updater_cfg or {}
-        with self._lock:
-            if self._task is not None and not self._task.done():
-                return self.get_state(str(cfg.get("repoUrl") or ""))
-            check_res = self._state.get("checkResult")
-        if not isinstance(check_res, dict) or not check_res.get("ok"):
-            await self.check(cfg)
+        if self._apply_lock is None:
+            self._apply_lock = asyncio.Lock()
+        async with self._apply_lock:
             with self._lock:
+                if self._task is not None and not self._task.done():
+                    return self.get_state(str(cfg.get("repoUrl") or ""))
                 check_res = self._state.get("checkResult")
+            if not isinstance(check_res, dict) or not check_res.get("ok"):
+                await self.check(cfg)
+                with self._lock:
+                    check_res = self._state.get("checkResult")
 
-        if not isinstance(check_res, dict) or not check_res.get("ok"):
+            if not isinstance(check_res, dict) or not check_res.get("ok"):
+                return self.get_state(str(cfg.get("repoUrl") or ""))
+
+            with self._lock:
+                if self._task is not None and not self._task.done():
+                    return self.get_state(str(cfg.get("repoUrl") or ""))
+                self._task = asyncio.create_task(self._run_apply_pipeline(check_res, cfg))
             return self.get_state(str(cfg.get("repoUrl") or ""))
 
-        self._task = asyncio.create_task(self._run_apply_pipeline(check_res, cfg))
-        return self.get_state(str(cfg.get("repoUrl") or ""))
+    def cancel_apply(self, repo_url: str = "") -> dict[str, Any]:
+        """Cancel an in-progress update download/apply task cleanly."""
+        with self._lock:
+            task = self._task
+            has_upd = bool((self._state.get("checkResult") or {}).get("hasUpdate"))
+        if task is not None and not task.done():
+            task.cancel()
+        self._set(
+            status="available" if has_upd else "idle",
+            progressPct=0,
+            downloadedBytes=0,
+            error="",
+            canRestart=False,
+            message="已手动取消更新下载。",
+        )
+        return self.get_state(repo_url)
 
     async def _run_apply_pipeline(self, check_res: dict[str, Any], cfg: dict[str, Any]) -> None:
         apply_mode = str(check_res.get("applyMode") or "browser")
@@ -511,6 +581,7 @@ class UpdateManager:
         dl_url = str(check_res.get("downloadUrl") or "")
         asset_name = str(check_res.get("assetName") or f"dreamcraft-{latest_ver}.zip")
         token = str(cfg.get("token") or "")
+        tmp_file: Path | None = None
 
         try:
             if apply_mode == "git_pull":
@@ -535,9 +606,13 @@ class UpdateManager:
                 canRestart=False,
             )
 
-            target_dir = UPDATES_DIR / f"v{latest_ver}"
+            UPDATES_DIR.mkdir(parents=True, exist_ok=True)
+            updates_root = UPDATES_DIR.resolve()
+            target_dir = (updates_root / _safe_version_dirname(latest_ver)).resolve()
+            if updates_root not in target_dir.parents:
+                raise RuntimeError("更新版本号路径安全校验失败。")
             target_dir.mkdir(parents=True, exist_ok=True)
-            safe_name = re.sub(r"[^\w.\-()\u4e00-\u9fff]+", "_", asset_name)
+            safe_name = re.sub(r"[^\w.\-()\u4e00-\u9fff]+", "_", Path(asset_name).name or f"dreamcraft-{latest_ver}.zip")
             dst_file = target_dir / safe_name
             tmp_file = dst_file.with_suffix(dst_file.suffix + ".part")
 
@@ -577,12 +652,13 @@ class UpdateManager:
                 self._set(status="applying", progressPct=99, message="正在校验并解压更新包…")
                 if not zipfile.is_zipfile(dst_file):
                     raise RuntimeError("下载的文件不是有效的 ZIP 安装包。")
-                stage_path = target_dir / "staged"
+                stage_path = (target_dir / "staged").resolve()
+                if updates_root not in stage_path.parents:
+                    raise RuntimeError("解压暂存目录安全校验失败。")
                 if stage_path.exists():
                     shutil.rmtree(stage_path, ignore_errors=True)
                 stage_path.mkdir(parents=True, exist_ok=True)
-                with zipfile.ZipFile(dst_file, "r") as zf:
-                    zf.extractall(stage_path)
+                _safe_extract_zip(dst_file, stage_path)
                 staged_dir = str(stage_path)
 
             self._set(
@@ -593,6 +669,22 @@ class UpdateManager:
                 canRestart=True,
                 message=f"v{latest_ver} 已就绪，点击「立即重启生效」完成更新。",
             )
+        except asyncio.CancelledError:
+            if tmp_file is not None and tmp_file.exists():
+                try:
+                    tmp_file.unlink()
+                except OSError:
+                    pass
+            has_upd = bool(check_res.get("hasUpdate"))
+            self._set(
+                status="available" if has_upd else "idle",
+                progressPct=0,
+                downloadedBytes=0,
+                error="",
+                canRestart=False,
+                message="已手动取消更新下载。",
+            )
+            raise
         except Exception as exc:
             self._set(status="error", error=str(exc), message=f"更新失败：{exc}", canRestart=False)
 
@@ -625,6 +717,7 @@ class UpdateManager:
                 text=True,
                 encoding="utf-8",
                 errors="replace",
+                env=build_subprocess_env(),
                 timeout=45,
                 **kwargs,
             )
@@ -650,13 +743,16 @@ class UpdateManager:
                 return {"ok": False, "error": "尚无已就绪的待安装更新。"}
             check_res = self._state.get("checkResult") or {}
             apply_mode = str(check_res.get("applyMode") or "")
-            dl_path = Path(self._state.get("downloadedPath") or "")
-            staged_dir = Path(self._state.get("stagedDir") or "")
+            dl_raw = str(self._state.get("downloadedPath") or "").strip()
+            staged_raw = str(self._state.get("stagedDir") or "").strip()
+            dl_path = Path(dl_raw) if dl_raw else None
+            staged_dir = Path(staged_raw) if staged_raw else None
             self._state["status"] = "restarting"
             self._state["message"] = "正在应用更新并重启造梦工坊…"
 
         pid = os.getpid()
         UPDATES_DIR.mkdir(parents=True, exist_ok=True)
+        launched = False
 
         if apply_mode == "git_pull":
             repo_root = _source_repo_root()
@@ -665,7 +761,7 @@ class UpdateManager:
                 if sys.platform == "win32":
                     bat = UPDATES_DIR / "relaunch_source.cmd"
                     bat.write_text(
-                        f'@echo off\r\ntimeout /t 2 /nobreak >nul\r\nstart "" "{sys.executable}" "{entry}"\r\n',
+                        f'@echo off\r\nchcp 65001 >nul\r\ntimeout /t 2 /nobreak >nul\r\nstart "" "{sys.executable}" "{entry}"\r\n',
                         encoding="utf-8",
                     )
                     subprocess.Popen(
@@ -674,16 +770,18 @@ class UpdateManager:
                         | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
                         | getattr(subprocess, "CREATE_NO_WINDOW", 0),
                     )
+                    launched = True
                 else:
                     sh = UPDATES_DIR / "relaunch_source.sh"
                     sh.write_text(
-                        f'#!/usr/bin/env bash\nsleep 2\nnohup "{sys.executable}" "{entry}" >/dev/null 2>&1 &\n',
+                        f"#!/usr/bin/env bash\nsleep 2\nnohup {shlex.quote(sys.executable)} {shlex.quote(str(entry))} >/dev/null 2>&1 &\n",
                         encoding="utf-8",
                     )
                     os.chmod(sh, 0o755)
                     subprocess.Popen(["bash", str(sh)], start_new_session=True)
+                    launched = True
 
-        elif apply_mode == "windows_zip" and sys.platform == "win32" and staged_dir.is_dir():
+        elif apply_mode == "windows_zip" and sys.platform == "win32" and staged_dir is not None and staged_dir.is_dir():
             exe_path = Path(sys.executable).resolve()
             install_dir = exe_path.parent
             # Locate root containing 造梦工坊.exe inside staged zip
@@ -698,7 +796,7 @@ class UpdateManager:
                     [
                         "@echo off",
                         "chcp 65001 >nul",
-                        f":waitloop",
+                        ":waitloop",
                         f'tasklist /FI "PID eq {pid}" 2>nul | find "{pid}" >nul',
                         "if not errorlevel 1 (timeout /t 1 /nobreak >nul & goto waitloop)",
                         f'robocopy "{src_root}" "{install_dir}" /E /R:4 /W:1 /NFL /NDL /NJH /NJS >nul',
@@ -714,15 +812,17 @@ class UpdateManager:
                 | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
                 | getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
+            launched = True
 
-        elif apply_mode == "windows_exe" and sys.platform == "win32" and dl_path.is_file():
+        elif apply_mode == "windows_exe" and sys.platform == "win32" and dl_path is not None and dl_path.is_file():
             subprocess.Popen(
                 [str(dl_path)],
                 creationflags=getattr(subprocess, "DETACHED_PROCESS", 0)
                 | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
             )
+            launched = True
 
-        elif apply_mode == "macos_dmg" and sys.platform == "darwin" and dl_path.is_file():
+        elif apply_mode == "macos_dmg" and sys.platform == "darwin" and dl_path is not None and dl_path.is_file():
             # Locate current .app bundle if running frozen
             cur_app = "/Applications/造梦工坊.app"
             exe_parts = Path(sys.executable).resolve().parts
@@ -730,23 +830,35 @@ class UpdateManager:
                 if part.endswith(".app"):
                     cur_app = str(Path(*exe_parts[: idx + 1]))
                     break
+            q_dl = shlex.quote(str(dl_path))
+            q_app = shlex.quote(cur_app)
+            q_tmp_app = shlex.quote(cur_app + ".new")
+            q_bak_app = shlex.quote(cur_app + ".bak")
             sh = UPDATES_DIR / "apply_mac_dmg.sh"
             sh.write_text(
                 "\n".join(
                     [
                         "#!/usr/bin/env bash",
-                        "set -e",
-                        f'while kill -0 {pid} 2>/dev/null; do sleep 0.5; done',
+                        "set -euo pipefail",
+                        f"while kill -0 {pid} 2>/dev/null; do sleep 0.5; done",
                         'MNT="$(mktemp -d /tmp/dreamcraft_upd.XXXXXX)"',
-                        f'hdiutil attach "{dl_path}" -mountpoint "$MNT" -nobrowse -quiet',
+                        'cleanup() { hdiutil detach "$MNT" -quiet 2>/dev/null || true; rmdir "$MNT" 2>/dev/null || true; }',
+                        "trap cleanup EXIT",
+                        f'hdiutil attach {q_dl} -mountpoint "$MNT" -nobrowse -quiet',
                         'SRC_APP="$(find "$MNT" -maxdepth 2 -name "*.app" | head -n 1)"',
                         'if [[ -n "$SRC_APP" ]]; then',
-                        f'  rm -rf "{cur_app}"',
-                        f'  ditto "$SRC_APP" "{cur_app}"',
-                        f'  xattr -cr "{cur_app}" || true',
+                        f"  rm -rf {q_tmp_app} {q_bak_app}",
+                        f'  ditto "$SRC_APP" {q_tmp_app}',
+                        f"  xattr -cr {q_tmp_app} || true",
+                        f"  if [[ -d {q_app} ]]; then mv {q_app} {q_bak_app}; fi",
+                        f"  if mv {q_tmp_app} {q_app}; then",
+                        f"    rm -rf {q_bak_app}",
+                        "  else",
+                        f"    if [[ -d {q_bak_app} ]]; then mv {q_bak_app} {q_app}; fi",
+                        "    exit 1",
+                        "  fi",
                         "fi",
-                        'hdiutil detach "$MNT" -quiet || true',
-                        f'open "{cur_app}"',
+                        f"open {q_app}",
                     ]
                 )
                 + "\n",
@@ -754,10 +866,22 @@ class UpdateManager:
             )
             os.chmod(sh, 0o755)
             subprocess.Popen(["bash", str(sh)], start_new_session=True)
+            launched = True
 
-        elif apply_mode == "macos_zip" and sys.platform == "darwin" and staged_dir.is_dir():
+        elif apply_mode == "macos_zip" and sys.platform == "darwin" and staged_dir is not None and staged_dir.is_dir():
             subprocess.Popen(["open", str(staged_dir)], start_new_session=True)
+            self._set(
+                status="ready_to_restart",
+                message=f"已解压新版到 {staged_dir}，请在访达中完成升级。",
+            )
             return {"ok": True, "restarting": False, "message": f"已解压新版到 {staged_dir}，请在访达中双击脚本完成升级。"}
+
+        if not launched:
+            self._set(
+                status="ready_to_restart",
+                message="未能启动自动安装器，请前往下载目录手动覆盖安装。",
+            )
+            return {"ok": False, "restarting": False, "error": f"当前模式 ({apply_mode or 'unknown'}) 未找到可启动的更新安装目标。"}
 
         def _delayed_exit() -> None:
             time.sleep(0.7)

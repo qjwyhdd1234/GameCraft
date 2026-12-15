@@ -151,6 +151,12 @@ export interface ModelCatalogGroup {
   models: ModelCatalogItem[];
 }
 
+export interface RoleModelSlot {
+  provider: string;
+  model: string;
+  effort?: string;
+}
+
 export interface EngineConfig {
   provider: string;
   model?: string;
@@ -170,6 +176,11 @@ export interface EngineConfig {
   autoCaptureAfterEdit: boolean;
   autoSaveStudioAfterEdit?: boolean;
   autoDecomposeSnapshot: boolean;
+  roleModels?: {
+    lead?: RoleModelSlot;
+    worker?: RoleModelSlot;
+    critic?: RoleModelSlot;
+  };
   workflow?: WorkflowConfig;
 }
 
@@ -424,12 +435,255 @@ export interface Session {
   updated_at: string;
 }
 
+export interface ToolEventItem {
+  tool: string;
+  ok: boolean;
+  detail?: string;
+  duration_sec?: number | null;
+  summary?: string;
+  checkpoint_id?: string;
+}
+
+export interface LiveToolItem {
+  id?: string;
+  tool: string;
+  detail?: string;
+  status: "running" | "ok" | "err";
+  duration_sec?: number | null;
+  summary?: string;
+  startedAt?: number;
+}
+
+export interface TurnMetrics {
+  provider: string;
+  model: string;
+  effort?: string;
+  lane?: "micro_direct" | "micro_fast" | "fast" | "continuous" | string;
+  durationSec: number;
+  ttftSec?: number | null;
+  llmCalls?: number;
+  uncachedInputTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens?: number;
+  inputTokens: number;
+  outputTokens: number;
+  thinkingTokens: number;
+  totalTokens: number;
+  cacheHitPct: number;
+  costUsd: number | null;
+  cacheSavedUsd?: number;
+  pricingMatched?: boolean;
+  pricingRate?: { model: string; input: number; cache: number; output: number } | null;
+}
+
+export interface MessageMeta {
+  metrics?: TurnMetrics;
+  thinking?: string;
+  lane?: string;
+  rulesApplied?: string[];
+  decision?: DecisionCardData;
+}
+
+export interface DecisionOption {
+  id: string;
+  label: string;
+  description?: string;
+  recommended?: boolean;
+}
+
+export interface DecisionCardData {
+  question: string;
+  recap?: string;
+  stepLabel?: string;
+  allowCustom?: boolean;
+  options: DecisionOption[];
+}
+
+export interface QaScriptDiag {
+  tool: string;
+  file: string;
+  line: number;
+  code: string;
+  message: string;
+}
+
+export interface QaScriptReport {
+  ok: boolean;
+  passed: boolean;
+  platform: string;
+  toolsUsed: string[];
+  availableTools?: Record<string, boolean>;
+  missingTools: string[];
+  checkedCount: number;
+  errorCount?: number;
+  warningCount?: number;
+  errors: QaScriptDiag[];
+  warnings: QaScriptDiag[];
+  summary: string;
+  fixPrompt: string;
+}
+
+export interface QaModelIssue {
+  severity: "error" | "warning";
+  code: string;
+  message: string;
+  hint?: string;
+  path?: string;
+}
+
+export interface QaModelReport {
+  ok: boolean;
+  passed: boolean;
+  mode?: "single" | "batch";
+  platform: string;
+  path?: string;
+  totalModels?: number;
+  passedCount?: number;
+  failedCount?: number;
+  errorCount?: number;
+  warningCount?: number;
+  metrics?: {
+    fileSizeKB?: number;
+    triangles?: number;
+    triangleLimit?: number;
+    vertices?: number;
+    meshCount?: number;
+    materialCount?: number;
+    maxMaterialsPerMesh?: number;
+    textureCount?: number;
+    maxTextureSide?: number;
+    textureLimit?: number;
+    watertight?: boolean;
+    openBoundaryEdges?: number;
+    maxBoneWeights?: number;
+    originDistance?: number;
+  };
+  models?: QaModelReport[];
+  issues: QaModelIssue[];
+  summary: string;
+  fixPrompt: string;
+}
+
+export interface QaSecurityFinding {
+  source: "static" | "live";
+  severity: "critical" | "high" | "medium" | "low";
+  code: string;
+  file?: string;
+  line?: number;
+  target?: string;
+  message: string;
+  hint?: string;
+}
+
+export interface QaSecurityReport {
+  ok: boolean;
+  passed: boolean;
+  platform: string;
+  mode: "live+static" | "static_only" | "unsupported";
+  note?: string;
+  remoteCount: number;
+  highCount?: number;
+  mediumCount?: number;
+  findings: QaSecurityFinding[];
+  consoleErrors?: string[];
+  summary: string;
+  fixPrompt: string;
+}
+
+export interface QaUiFinding {
+  source: "static" | "live";
+  severity: "critical" | "high" | "medium" | "low";
+  code: string;
+  device?: string;
+  file?: string;
+  line?: number;
+  target?: string;
+  message: string;
+  hint?: string;
+}
+
+export interface QaUiReport {
+  ok: boolean;
+  passed: boolean;
+  platform: string;
+  mode: "live+static" | "static_only" | "unsupported";
+  note?: string;
+  screenGuiCount?: number;
+  devices?: Array<{ id: string; name: string; width: number; height: number; rectCount: number; issueCount: number }>;
+  highCount?: number;
+  mediumCount?: number;
+  findings: QaUiFinding[];
+  snapshot?: Snapshot | null;
+  summary: string;
+  fixPrompt: string;
+}
+
+export interface StudioCompanionStatus {
+  ok: boolean;
+  installed: boolean;
+  upToDate: boolean;
+  installedVersion: string;
+  latestVersion: string;
+  pluginPath: string;
+  pluginsDir: string;
+  message?: string;
+  activity?: {
+    humanBusy: boolean;
+    secondsSinceLastEdit: number;
+    lastAction: string;
+    studioPlace: string;
+    pluginVersion: string;
+    yieldEnabled: boolean;
+  };
+  sourcePreview?: string;
+}
+
+export interface WorkerSandboxDiff {
+  ok: boolean;
+  workerId: string;
+  isolated: boolean;
+  sandboxState: string;
+  totalChanged: number;
+  added: string[];
+  modified: string[];
+  deleted: string[];
+  files: Array<{ path: string; status: "added" | "modified" | "deleted"; bytes: number; deltaBytes?: number; diff?: string }>;
+  qaPassed?: boolean | null;
+  qaSummary?: string;
+}
+
+export interface CustomRule {
+  id: string;
+  title: string;
+  scope: "always" | "micro_fast" | "modeling" | "map" | "scripting";
+  enabled: boolean;
+  priority: number;
+  builtin?: boolean;
+  content: string;
+  updatedAt?: string;
+}
+
+export interface DestroyFxItem {
+  snapshotId: string;
+  label: string;
+  target?: string;
+  polygons?: Array<Array<[number, number]>>;
+  box?: [number, number, number, number];
+  centroid?: [number, number];
+}
+
+export interface DestroyFxEvent {
+  id: string;
+  items: DestroyFxItem[];
+}
+
 export interface ChatMessage {
   id: string;
   session_id: string;
   role: "user" | "assistant";
   content: string;
-  tool_events: Array<{ tool: string; ok: boolean; summary?: string; checkpoint_id?: string }>;
+  tool_events: ToolEventItem[];
+  meta?: MessageMeta;
   snapshot_id?: string;
   snapshot?: Snapshot | null;
   pick_ids: string[];
@@ -535,6 +789,11 @@ export interface WorkerTask {
   snapshotId: string;
   toolCount: number;
   recentTools: Array<{ tool: string; status: "running" | "ok" | "err" }>;
+  isolated?: boolean;
+  sandboxState?: "none" | "preparing" | "active" | "ready_to_merge" | "clean" | "merged" | "discarded";
+  sandboxChangedCount?: number;
+  sandboxQaPassed?: boolean | null;
+  sandboxQaSummary?: string;
   createdAt: string;
   updatedAt: string;
 }

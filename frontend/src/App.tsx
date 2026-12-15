@@ -25,7 +25,7 @@ import {
   Sun,
   X,
 } from "lucide-react";
-import { api } from "./api";
+import { api, CancelableOp, isAbortError } from "./api";
 import type { DreamcraftDragItem } from "./dragBridge";
 import { BoardCanvasPane } from "./components/BoardCanvasPane";
 import { BuildsDrawer } from "./components/BuildsDrawer";
@@ -47,9 +47,12 @@ import type {
   AppConfig,
   AttachedPickDraft,
   ChatMessage,
+  DestroyFxEvent,
+  DestroyFxItem,
   EffortLevel,
   EngineConfig,
   GenexState,
+  LiveToolItem,
   MapDirectorState,
   ModelCatalogGroup,
   ModelInfo,
@@ -109,6 +112,10 @@ export default function App() {
   const [mapDirector, setMapDirector] = useState<MapDirectorState | null>(null);
   const [captureTrigger, setCaptureTrigger] = useState(0);
   const [decomposeTrigger, setDecomposeTrigger] = useState(0);
+  const [destroyFx, setDestroyFx] = useState<DestroyFxEvent | null>(null);
+  const [destroyedBySnapshot, setDestroyedBySnapshot] = useState<Record<string, DestroyFxItem[]>>({});
+  const destroyFxUntilRef = useRef<number>(0);
+  const pendingSnapTimerRef = useRef<number | null>(null);
   const [toastMsg, setToastMsg] = useState("");
 
   const [chatWidthPct, setChatWidthPct] = useState(34);
@@ -118,9 +125,10 @@ export default function App() {
   const [sending, setSending] = useState(false);
   const [liveStatus, setLiveStatus] = useState("");
   const [liveText, setLiveText] = useState("");
-  const [liveTools, setLiveTools] = useState<Array<{ tool: string; status: "running" | "ok" | "err" }>>([]);
+  const [liveThinking, setLiveThinking] = useState("");
+  const [liveTools, setLiveTools] = useState<LiveToolItem[]>([]);
   const [liveStages, setLiveStages] = useState<WorkflowStage[]>([]);
-  const [liveRoute, setLiveRoute] = useState<{ requested: string; resolved: string; autoRouted?: boolean; reason?: string } | null>(null);
+  const [liveRoute, setLiveRoute] = useState<{ requested: string; resolved: string; microFast?: boolean; lane?: string; autoRouted?: boolean; reason?: string } | null>(null);
   const [liveGate, setLiveGate] = useState<{ status: string; kind: string; detail: string } | null>(null);
   const [liveCritic, setLiveCritic] = useState<{ score?: number; pass?: boolean; summary?: string } | null>(null);
   const [liveSteers, setLiveSteers] = useState<string[]>([]);
@@ -151,6 +159,7 @@ export default function App() {
   });
 
   const wsRef = useRef<WebSocket | null>(null);
+  const chatHttpOpRef = useRef<CancelableOp | null>(null);
   const [wsReconnectTick, setWsReconnectTick] = useState(0);
   const toastTimerRef = useRef<number | null>(null);
   const toastExitTimerRef = useRef<number | null>(null);
@@ -168,6 +177,29 @@ export default function App() {
   const activeProjectId = config?.activeProjectId || "";
   const activeProjectIdRef = useRef(activeProjectId);
   activeProjectIdRef.current = activeProjectId;
+  const activeSessionIdRef = useRef<string>(activeSession?.id || "");
+  activeSessionIdRef.current = activeSession?.id || "";
+  const sendingRef = useRef<boolean>(sending);
+  sendingRef.current = sending;
+  const usagePopoverRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!showUsagePopover) return;
+    const onDocDown = (e: MouseEvent) => {
+      if (usagePopoverRef.current && !usagePopoverRef.current.contains(e.target as Node)) {
+        setShowUsagePopover(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setShowUsagePopover(false);
+    };
+    window.addEventListener("mousedown", onDocDown);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("mousedown", onDocDown);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [showUsagePopover]);
 
   const showToast = (msg: string) => {
     if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
@@ -217,6 +249,7 @@ export default function App() {
     if (!pid) return;
     try {
       const res = await api.listModels(pid);
+      if (activeProjectIdRef.current !== pid) return;
       setModels(res.models || []);
     } catch {}
   };
@@ -225,6 +258,7 @@ export default function App() {
     if (!pid) return;
     try {
       const st = await api.getGenexState(pid);
+      if (activeProjectIdRef.current !== pid) return;
       setGenexState(st);
     } catch {}
   };
@@ -373,6 +407,17 @@ export default function App() {
   useEffect(() => {
     if (!activeProjectId) return;
     let cancelled = false;
+    if (pendingSnapTimerRef.current !== null) {
+      window.clearTimeout(pendingSnapTimerRef.current);
+      pendingSnapTimerRef.current = null;
+    }
+    setActiveSession(null);
+    setMessages([]);
+    setSnapshots([]);
+    setActiveSnapshot(null);
+    setGenexState(null);
+    setDestroyFx(null);
+    setDestroyedBySnapshot({});
     setAttachedPicks([]);
     setMentionedFiles([]);
     setQueuedPrompts([]);
@@ -466,6 +511,7 @@ export default function App() {
   const refreshWorkers = async (pid = activeProjectId) => {
     try {
       const r = await api.listWorkers(pid || undefined);
+      if (pid && activeProjectIdRef.current !== pid) return;
       setWorkers(r.workers || []);
       setNeedsYouCount(r.needsYouCount || 0);
       setWorkingCount(r.workingCount || 0);
@@ -492,6 +538,11 @@ export default function App() {
     return () => window.clearInterval(t);
   }, [activeProjectId, workingCount, showFleetPopover]);
 
+  // Clear queued prompts when switching sessions so Session A's queue never fires into Session B
+  useEffect(() => {
+    setQueuedPrompts([]);
+  }, [activeSession?.id]);
+
   // Auto-drain queued follow-up prompts cleanly without stealing unrelated composer attachments
   useEffect(() => {
     if (!sending && queuedPrompts.length > 0 && activeSession && config) {
@@ -515,6 +566,7 @@ export default function App() {
       setSending(false);
       setLiveStatus("");
       setLiveText("");
+      setLiveThinking("");
       setLiveTools([]);
       setLiveStages([]);
       setLiveRoute(null);
@@ -541,6 +593,8 @@ export default function App() {
         const curPid = activeProjectIdRef.current;
         if (data.type === "status") {
           setLiveStatus(data.text || "");
+        } else if (data.type === "thinking") {
+          if (data.delta) setLiveThinking((prev) => (prev + String(data.delta)).slice(-4000));
         } else if (data.type === "token") {
           tokenBufRef.current += data.delta || "";
           if (tokenRafRef.current === null) {
@@ -552,18 +606,62 @@ export default function App() {
             });
           }
         } else if (data.type === "tool_start") {
-          setLiveTools((prev) => [...prev, { tool: data.tool, status: "running" }]);
+          setLiveTools((prev) => [
+            ...prev,
+            {
+              id: data.id || undefined,
+              tool: data.tool,
+              detail: data.detail || "",
+              status: "running",
+              startedAt: Date.now(),
+            },
+          ]);
         } else if (data.type === "tool_end") {
           setLiveTools((prev) => {
-            const idx = [...prev].reverse().findIndex((t) => t.status === "running" && t.tool === data.tool);
-            if (idx === -1) return prev;
-            const realIdx = prev.length - 1 - idx;
-            return prev.map((t, i) => (i === realIdx ? { ...t, status: data.ok ? "ok" : "err" } : t));
+            let realIdx = -1;
+            if (data.id) {
+              realIdx = prev.findIndex((t) => t.id === data.id);
+            }
+            if (realIdx === -1) {
+              const rIdx = [...prev].reverse().findIndex((t) => t.status === "running" && t.tool === data.tool);
+              if (rIdx !== -1) realIdx = prev.length - 1 - rIdx;
+            }
+            if (realIdx === -1) {
+              return [
+                ...prev,
+                {
+                  id: data.id,
+                  tool: data.tool,
+                  detail: data.detail || "",
+                  status: data.ok ? "ok" : "err",
+                  duration_sec: data.duration_sec ?? null,
+                  summary: data.summary || "",
+                },
+              ];
+            }
+            return prev.map((t, i) =>
+              i === realIdx
+                ? {
+                    ...t,
+                    status: data.ok ? "ok" : "err",
+                    detail: data.detail || t.detail || "",
+                    duration_sec:
+                      data.duration_sec !== undefined && data.duration_sec !== null
+                        ? data.duration_sec
+                        : t.startedAt
+                        ? Number(((Date.now() - t.startedAt) / 1000).toFixed(2))
+                        : null,
+                    summary: data.summary || t.summary || "",
+                  }
+                : t
+            );
           });
         } else if (data.type === "workflow_route") {
           setLiveRoute({
             requested: data.requested || "auto",
             resolved: data.resolved || "fast",
+            microFast: Boolean(data.microFast),
+            lane: data.lane || (data.microFast ? "micro_fast" : data.resolved || "fast"),
             autoRouted: Boolean(data.autoRouted),
             reason: data.reason || "",
           });
@@ -573,6 +671,8 @@ export default function App() {
           setLiveGate({ status: data.status || "checking", kind: data.kind || "", detail: data.detail || "" });
         } else if (data.type === "workflow_critic") {
           setLiveCritic(data.critic || null);
+        } else if (data.type === "decision_card" && data.decision) {
+          setLiveStatus("等待你点击确认接下来的方案…");
         } else if (data.type === "checkpoint") {
           setWorkflowRefreshTick((n) => n + 1);
           showToast(`已创建安全存档点：${data.checkpoint?.label || data.checkpoint?.id || ""}`);
@@ -585,6 +685,31 @@ export default function App() {
         } else if (data.type === "stage_snapshot" && data.snapshot) {
           setSnapshots((prev) => [data.snapshot, ...prev.filter((s) => s.id !== data.snapshot.id)]);
           setActiveSnapshot(data.snapshot);
+        } else if (data.type === "spatial_fx" && data.fx === "destroy" && Array.isArray(data.items) && data.items.length > 0) {
+          const fxItems: DestroyFxItem[] = data.items;
+          const fxId = String(data.id || `fx_${Date.now()}`);
+          const targetSnapId = fxItems[0]?.snapshotId || "";
+          setRightTab("spatial");
+          if (targetSnapId) {
+            setSnapshots((curList) => {
+              const found = curList.find((s) => s.id === targetSnapId);
+              if (found) setActiveSnapshot(found);
+              return curList;
+            });
+          }
+          setDestroyFx({ id: fxId, items: fxItems });
+          destroyFxUntilRef.current = Date.now() + 1480;
+          setDestroyedBySnapshot((prev) => {
+            const next = { ...prev };
+            for (const it of fxItems) {
+              if (!it.snapshotId) continue;
+              const arr = next[it.snapshotId] || [];
+              if (!arr.some((x) => x.target && x.target === it.target)) {
+                next[it.snapshotId] = [...arr, it];
+              }
+            }
+            return next;
+          });
         } else if (data.type === "builds_updated" && data.builds) {
           setBuilds((prev) => ({
             ...prev,
@@ -612,10 +737,25 @@ export default function App() {
             showToast("已自动压缩早期长对话记忆，保留所有坐标与资产记录");
           }
           if (data.snapshot) {
-            setSnapshots((prev) => [data.snapshot, ...prev.filter((s) => s.id !== data.snapshot.id)]);
-            setActiveSnapshot(data.snapshot);
-            if (["isolated_model", "motion_preview", "gameplay_verify"].includes(data.snapshot.source)) {
-              setRightTab("spatial");
+            const nextSnap = data.snapshot;
+            setSnapshots((prev) => [nextSnap, ...prev.filter((s) => s.id !== nextSnap.id)]);
+            const waitMs = Math.max(0, destroyFxUntilRef.current - Date.now());
+            if (pendingSnapTimerRef.current !== null) {
+              window.clearTimeout(pendingSnapTimerRef.current);
+              pendingSnapTimerRef.current = null;
+            }
+            if (waitMs > 40) {
+              pendingSnapTimerRef.current = window.setTimeout(() => {
+                pendingSnapTimerRef.current = null;
+                setDestroyFx(null);
+                setActiveSnapshot(nextSnap);
+              }, waitMs);
+            } else {
+              setDestroyFx(null);
+              setActiveSnapshot(nextSnap);
+            }
+            if (["isolated_model", "motion_preview", "gameplay_verify"].includes(nextSnap.source)) {
+              navigateWorkbench("spatial");
             }
           }
         } else if (data.type === "cancelled") {
@@ -644,10 +784,9 @@ export default function App() {
     let reconnectTimer: number | null = null;
     ws.onclose = () => {
       if (!cancelled) {
-        setSending((cur) => {
-          if (cur) showToast("与本地服务连接短暂断开，正在自动重连…");
-          return false;
-        });
+        const wasSending = sendingRef.current;
+        setSending(false);
+        if (wasSending) showToast("与本地服务连接短暂断开，正在自动重连…");
         reconnectTimer = window.setTimeout(() => {
           if (!cancelled) setWsReconnectTick((n) => n + 1);
         }, 1800);
@@ -657,6 +796,10 @@ export default function App() {
     return () => {
       cancelled = true;
       if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
+      if (pendingSnapTimerRef.current !== null) {
+        window.clearTimeout(pendingSnapTimerRef.current);
+        pendingSnapTimerRef.current = null;
+      }
       if (tokenRafRef.current !== null) {
         cancelAnimationFrame(tokenRafRef.current);
         tokenRafRef.current = null;
@@ -728,32 +871,61 @@ export default function App() {
     if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
       wsRef.current.send(JSON.stringify(payload));
     } else {
+      const reqSessionId = activeSession.id;
+      const reqProjectId = activeProjectId;
+      chatHttpOpRef.current?.cancel();
+      const op = new CancelableOp("对话执行");
+      chatHttpOpRef.current = op;
       try {
         const resp = await fetch("/api/chat/turn", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ session_id: activeSession.id, ...payload }),
+          headers: {
+            "Content-Type": "application/json",
+            "X-Dreamcraft-Op-Id": op.id,
+          },
+          signal: op.signal,
+          body: JSON.stringify({ session_id: reqSessionId, ...payload }),
         });
+        if (resp.status === 499) return;
         const res = await resp.json().catch(() => ({}));
         if (!resp.ok) {
           throw new Error(res?.detail || `HTTP ${resp.status}`);
         }
-        if (res.snapshot) {
+        if (op.cancelled) return;
+        if (res.snapshot && activeProjectIdRef.current === reqProjectId) {
           setSnapshots((prev) => [res.snapshot, ...prev.filter((s) => s.id !== res.snapshot.id)]);
           setActiveSnapshot(res.snapshot);
         }
-        const refreshed = await api.listMessages(activeSession.id);
-        setMessages(refreshed.messages || []);
+        if (activeSessionIdRef.current === reqSessionId) {
+          const refreshed = await api.listMessages(reqSessionId);
+          if (activeSessionIdRef.current === reqSessionId) {
+            setMessages(refreshed.messages || []);
+          }
+        }
       } catch (e: any) {
-        showToast(`发送失败：${e?.message || String(e)}`);
+        if (op.cancelled || isAbortError(e)) return;
+        if (activeSessionIdRef.current === reqSessionId) {
+          showToast(`发送失败：${e?.message || String(e)}`);
+        }
       } finally {
-        setSending(false);
-        setLiveStatus("");
+        if (chatHttpOpRef.current === op) chatHttpOpRef.current = null;
+        if (activeSessionIdRef.current === reqSessionId) {
+          setSending(false);
+          setLiveStatus("");
+        }
       }
     }
   };
 
   const handleStopTurn = () => {
+    if (chatHttpOpRef.current) {
+      chatHttpOpRef.current.cancel();
+      chatHttpOpRef.current = null;
+      setSending(false);
+      setLiveStatus("");
+      showToast("已手动停止当前对话任务");
+      return;
+    }
     if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
       wsRef.current.send(JSON.stringify({ type: "cancel" }));
     } else {
@@ -853,12 +1025,12 @@ export default function App() {
   const autoCheckedRef = useRef(false);
   useEffect(() => {
     if (!config || autoCheckedRef.current) return;
-    autoCheckedRef.current = true;
     const upd = config.updater || {};
     if (upd.autoCheck === false) return;
     const lastTs = Number(upd.lastCheckedAt || 0);
-    const nowSec = Math.floor(Date.now() / 1000);
     const timer = window.setTimeout(async () => {
+      autoCheckedRef.current = true;
+      const nowSec = Math.floor(Date.now() / 1000);
       try {
         const st = await api.getUpdaterStatus();
         setUpdaterState(st);
@@ -1149,6 +1321,7 @@ export default function App() {
               sending={sending}
               liveStatus={liveStatus}
               liveText={liveText}
+              liveThinking={liveThinking}
               liveTools={liveTools}
               liveStages={liveStages}
               liveRoute={liveRoute}
@@ -1193,15 +1366,15 @@ export default function App() {
               onUploadImage={handleUploadImage}
               onOpenSnapshot={(snap) => {
                 setActiveSnapshot(snap);
-                setRightTab("spatial");
+                navigateWorkbench("spatial");
               }}
               onOpenMapWizard={() => setShowMapWizard(true)}
               onQuickAction={(action, prompt) => {
                 if (action === "capture") {
-                  setRightTab("spatial");
+                  navigateWorkbench("spatial");
                   setCaptureTrigger((n) => n + 1);
                 } else if (action === "decompose") {
-                  setRightTab("spatial");
+                  navigateWorkbench("spatial");
                   setDecomposeTrigger((n) => n + 1);
                 } else if (action === "models") {
                   setActive3dModelPath(models[0]?.path || null);
@@ -1222,17 +1395,15 @@ export default function App() {
                     })
                     .catch((e) => showToast(`Playtest 检验失败：${e?.message || String(e)}`));
                 } else if (action === "toggle_auto") {
-                  setWorkflowSpeed((cur) => {
-                    const next: WorkflowSpeed = cur === "auto" ? "fast" : cur === "fast" ? "continuous" : "auto";
-                    showToast(
-                      next === "auto"
-                        ? "已切为「自动」智能分流模式"
-                        : next === "continuous"
-                        ? "已切为「持续」多阶段运作模式"
-                        : "已切为「快速」极速模式"
-                    );
-                    return next;
-                  });
+                  const next: WorkflowSpeed = workflowSpeed === "auto" ? "fast" : workflowSpeed === "fast" ? "continuous" : "auto";
+                  setWorkflowSpeed(next);
+                  showToast(
+                    next === "auto"
+                      ? "已切为「自动」智能分流模式"
+                      : next === "continuous"
+                      ? "已切为「持续」多阶段运作模式"
+                      : "已切为「快速」极速模式"
+                  );
                 } else if (action === "compact") {
                   if (activeSession) {
                     api.compactSession(activeSession.id)
@@ -1361,7 +1532,18 @@ export default function App() {
               mapDirector={mapDirector}
               captureTrigger={captureTrigger}
               decomposeTrigger={decomposeTrigger}
-              onSelectSnapshot={setActiveSnapshot}
+              onCaptureHandled={() => setCaptureTrigger(0)}
+              onDecomposeHandled={() => setDecomposeTrigger(0)}
+              destroyFx={destroyFx}
+              destroyedBySnapshot={destroyedBySnapshot}
+              onSelectSnapshot={(snap) => {
+                if (pendingSnapTimerRef.current !== null) {
+                  window.clearTimeout(pendingSnapTimerRef.current);
+                  pendingSnapTimerRef.current = null;
+                }
+                setDestroyFx(null);
+                setActiveSnapshot(snap);
+              }}
               onSnapshotCreated={(snap) => {
                 setSnapshots((prev) => [snap, ...prev.filter((s) => s.id !== snap.id)]);
                 setActiveSnapshot(snap);
@@ -1373,20 +1555,18 @@ export default function App() {
               }}
               onSnapshotUpdated={(snap) => {
                 setSnapshots((prev) => prev.map((s) => (s.id === snap.id ? snap : s)));
-                if (activeSnapshot?.id === snap.id) setActiveSnapshot(snap);
+                setActiveSnapshot((cur) => (cur?.id === snap.id ? snap : cur));
               }}
               onDeleteSnapshot={async (snap) => {
                 try {
                   await api.deleteSnapshot(snap.id);
-                  setSnapshots((prev) => {
-                    const idx = prev.findIndex((item) => item.id === snap.id);
-                    const next = prev.filter((item) => item.id !== snap.id);
-                    setActiveSnapshot((cur) => {
-                      if (cur?.id !== snap.id) return cur;
-                      if (next.length === 0) return null;
-                      return next[Math.min(Math.max(0, idx), next.length - 1)] || next[0];
-                    });
-                    return next;
+                  const idx = snapshots.findIndex((item) => item.id === snap.id);
+                  const next = snapshots.filter((item) => item.id !== snap.id);
+                  setSnapshots(next);
+                  setActiveSnapshot((cur) => {
+                    if (cur?.id !== snap.id) return cur;
+                    if (next.length === 0) return null;
+                    return next[Math.min(Math.max(0, idx), next.length - 1)] || next[0];
                   });
                   setAttachedPicks((prev) => prev.filter((d) => d.pick.snapshot_id !== snap.id));
                   showToast(`已删除「${snap.title}」`);
@@ -1413,6 +1593,7 @@ export default function App() {
                 onBackToLibrary={() => setActive3dModelPath(null)}
                 onAttachPick={handleAttachPick}
                 onQuickSendPick={(draft, prompt) => dispatchTurn(prompt, [draft], mentionedFiles)}
+                onSendPrompt={(prompt) => dispatchTurn(prompt)}
                 onSnapshotCreated={(snap) => {
                   setSnapshots((prev) => [snap, ...prev.filter((s) => s.id !== snap.id)]);
                 }}
@@ -1483,10 +1664,10 @@ export default function App() {
               builds={builds}
               onRefresh={() => api.getBuilds(activeProjectId).then(setBuilds)}
               onToggleStep={handleToggleBuildStep}
-              onStartFeatureBuild={async (goal, planOnly) => {
+              onStartFeatureBuild={async (goal, planOnly, ctrl) => {
                 if (planOnly) {
                   try {
-                    const res = await api.planFeatureBuild({ project_id: activeProjectId, goal });
+                    const res = await api.planFeatureBuild({ project_id: activeProjectId, goal }, ctrl);
                     setBuilds((prev) => ({
                       ...prev,
                       summary: res.builds?.summary ?? prev.summary,
@@ -1495,6 +1676,10 @@ export default function App() {
                     }));
                     showToast(`已拆解 ${res.addedSteps.length} 项功能步骤加入构建清单`);
                   } catch (e: any) {
+                    if (isAbortError(e)) {
+                      showToast("已手动停止功能拆解");
+                      return;
+                    }
                     showToast(`拆解功能失败：${e?.message || String(e)}`);
                     throw e;
                   }
@@ -1505,6 +1690,7 @@ export default function App() {
               onResumeBuild={() => {
                 dispatchTurn("【断点续建】从构建清单中当前未完成项起持续推进并完成实机验收", [], mentionedFiles, { action: "resume" });
               }}
+              onStopBuild={handleStopTurn}
               onRunStep={(st) => {
                 dispatchTurn(
                   `【定向功能构建】执行并实机验收构建项「${st.title}」`,
@@ -1604,6 +1790,25 @@ export default function App() {
         </div>
 
         <div className="sb-right">
+          {(sending || workingCount > 0 || updaterState?.status === "downloading" || updaterState?.status === "applying") && (
+            <button
+              type="button"
+              className="sb-item stop-all"
+              onClick={async () => {
+                if (sending) handleStopTurn();
+                try {
+                  await api.cancelAllOps({ stop_workers: true, stop_playtest: studioStatus.connected });
+                  refreshWorkers(activeProjectId);
+                  api.getUpdaterStatus().then(setUpdaterState).catch(() => {});
+                  showToast("已手动停止全部进行中的任务");
+                } catch {}
+              }}
+              title="一键手动停止当前对话、后台并行团队、更新下载及运行中的后端任务"
+            >
+              <Square size={9} fill="currentColor" />
+              <span>停止全部</span>
+            </button>
+          )}
           {(needsYouCount > 0 || workingCount > 0 || showAdvancedStatus) && (
             <WorkerFleetPopover
               projectId={activeProjectId}
@@ -1651,7 +1856,7 @@ export default function App() {
           )}
 
           {(showAdvancedStatus || usageSnap?.warningLevel === "critical" || usageSnap?.warningLevel === "warn") && (
-            <div className="popover-wrap">
+            <div className="popover-wrap" ref={usagePopoverRef}>
               <button
                 type="button"
                 className={`sb-item ${usageSnap?.warningLevel === "warn" ? "warn" : usageSnap?.warningLevel === "critical" ? "critical" : ""}`}

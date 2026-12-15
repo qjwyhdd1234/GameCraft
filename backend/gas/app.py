@@ -7,13 +7,14 @@ from contextlib import asynccontextmanager
 import json
 from pathlib import Path
 import threading
+import time
 from typing import Any
 from urllib.parse import quote
 import uuid
 
-from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -27,6 +28,7 @@ from .agent.feature_builder import (
     upsert_feature_plan,
 )
 from .agent.knowledge import read_knowledge_bundle, save_knowledge_bundle
+from .agent.rules import RulesStore
 from .agent.models import (
     decompose_snapshot_with_vlm,
     discover_agy_models,
@@ -55,6 +57,14 @@ from .engines.cc_switch import (
 )
 from .engines.desktop_uia import WindowsUiaController
 from .engines.git_diff import inspect_workspace_git_diff
+from .engines.op_registry import OperationCancelledError, get_op_registry
+from .engines.platforms import get_platform_adapter
+from .engines.roblox_companion import (
+    get_companion_status,
+    install_companion_plugin,
+    record_human_heartbeat,
+    uninstall_companion_plugin,
+)
 from .engines.usage_tracker import collect_usage_snapshot
 from .engines.updater import get_update_manager
 from .engines.proxy import apply_system_proxy_to_env, format_network_error, resolve_proxy_settings
@@ -267,6 +277,22 @@ class KnowledgeUpdateReq(BaseModel):
     userMemory: str | None = None
 
 
+class RuleCreateReq(BaseModel):
+    title: str
+    content: str
+    scope: str = "always"
+    enabled: bool = True
+    priority: int = 50
+
+
+class RuleUpdateReq(BaseModel):
+    title: str | None = None
+    content: str | None = None
+    scope: str | None = None
+    enabled: bool | None = None
+    priority: int | None = None
+
+
 class UpdaterCheckReq(BaseModel):
     repo_url: str | None = None
     token: str | None = None
@@ -307,6 +333,41 @@ class GameplayVerifyReq(BaseModel):
     stop_after: bool = True
 
 
+class QaCheckScriptsReq(BaseModel):
+    project_id: str | None = None
+    all_files: bool = True
+    changed_files: list[str] | None = None
+
+
+class QaInstallToolsReq(BaseModel):
+    project_id: str | None = None
+    tools: list[str] | None = None
+
+
+class QaCheckModelReq(BaseModel):
+    project_id: str | None = None
+    path: str = ""
+    max_triangles: int | None = None
+    max_texture_side: int | None = None
+
+
+class QaCheckSecurityReq(BaseModel):
+    project_id: str | None = None
+    max_remotes: int = Field(default=24, ge=1, le=60)
+    stop_after: bool = True
+
+
+class QaCheckUiReq(BaseModel):
+    project_id: str | None = None
+
+
+class CompanionHeartbeatReq(BaseModel):
+    action: str = "edit"
+    studio_place: str = ""
+    plugin_version: str = "1.0.0"
+    yield_enabled: bool = True
+
+
 class WorkerSpawnReq(BaseModel):
     project_id: str | None = None
     role: str = "modeling"
@@ -315,6 +376,7 @@ class WorkerSpawnReq(BaseModel):
     provider: str | None = None
     model: str | None = None
     effort: str | None = None
+    isolated: bool | None = None
 
 
 class WorkerReplyReq(BaseModel):
@@ -388,7 +450,7 @@ def _snapshot_url(path_str: str) -> str:
     base = SNAPSHOTS_DIR.resolve()
     if base in p.parents:
         rel = p.relative_to(base).as_posix()
-        return f"/api/snapshots/file/{rel}"
+        return f"/api/snapshots/file/{quote(rel, safe='/')}"
     return ""
 
 
@@ -431,6 +493,14 @@ def create_app(
     async def lifespan(_app: FastAPI):
         yield
         try:
+            get_op_registry().cancel_all()
+        except Exception:
+            pass
+        try:
+            worker_manager.cancel_all()
+        except Exception:
+            pass
+        try:
             desktop_uia.close()
         except Exception:
             pass
@@ -447,6 +517,84 @@ def create_app(
         allow_methods=["*"],
         allow_headers=["*"],
     )
+
+    class _CancelableOpASGIMiddleware:
+        """Pure ASGI middleware tracking X-Dreamcraft-Op-Id without Starlette BaseHTTPMiddleware traceback spam."""
+
+        def __init__(self, inner_app):
+            self.inner_app = inner_app
+
+        async def __call__(self, scope, receive, send):
+            if scope.get("type") != "http":
+                await self.inner_app(scope, receive, send)
+                return
+            path = str(scope.get("path") or "")
+            if path.startswith("/api/ops/"):
+                await self.inner_app(scope, receive, send)
+                return
+            op_id = ""
+            for k, v in scope.get("headers") or ():
+                if k.lower() == b"x-dreamcraft-op-id":
+                    op_id = v.decode("latin-1", errors="ignore").strip()
+                    break
+            if not op_id:
+                await self.inner_app(scope, receive, send)
+                return
+
+            response_started = False
+
+            async def _send_wrapper(message):
+                nonlocal response_started
+                if message.get("type") == "http.response.start":
+                    response_started = True
+                await send(message)
+
+            reg = get_op_registry()
+            try:
+                async with reg.track(op_id, label=path):
+                    await self.inner_app(scope, receive, _send_wrapper)
+            except (asyncio.CancelledError, OperationCancelledError):
+                if not response_started:
+                    resp = JSONResponse(
+                        status_code=499,
+                        content={"ok": False, "cancelled": True, "detail": "操作已手动停止"},
+                    )
+                    await resp(scope, receive, send)
+
+    app.add_middleware(_CancelableOpASGIMiddleware)
+
+    @app.get("/api/ops/active")
+    async def ops_list_active():
+        ops = get_op_registry().list_active()
+        upd_state = get_update_manager().get_state("")
+        return {
+            "ok": True,
+            "ops": ops,
+            "updaterBusy": upd_state.get("status") in ("downloading", "applying"),
+        }
+
+    @app.post("/api/ops/{op_id}/cancel")
+    async def ops_cancel_one(op_id: str):
+        return get_op_registry().cancel(op_id)
+
+    @app.post("/api/ops/cancel-all")
+    async def ops_cancel_all(stop_workers: bool = False, stop_playtest: bool = False):
+        res = get_op_registry().cancel_all()
+        upd = get_update_manager()
+        upd_st = upd.get_state("")
+        if upd_st.get("status") in ("downloading", "applying"):
+            upd.cancel_apply()
+            res["updaterCancelled"] = True
+        if stop_workers:
+            worker_manager.cancel_all()
+            res["workersCancelled"] = True
+        if stop_playtest:
+            try:
+                await asyncio.wait_for(bridge.start_stop_play(False), timeout=6.0)
+                res["playtestStopped"] = True
+            except Exception:
+                res["playtestStopped"] = False
+        return res
 
     @app.get("/api/health")
     async def health():
@@ -526,6 +674,12 @@ def create_app(
         cfg = cfg_store.load()
         upd = dict(cfg.get("updater") or {})
         return await get_update_manager().start_apply(upd)
+
+    @app.post("/api/updater/cancel")
+    async def updater_cancel():
+        cfg = cfg_store.load()
+        upd = cfg.get("updater") or {}
+        return get_update_manager().cancel_apply(str(upd.get("repoUrl") or ""))
 
     @app.post("/api/updater/restart")
     async def updater_restart():
@@ -779,6 +933,39 @@ def create_app(
         )
         return {"ok": True, **updated}
 
+    rules_store = RulesStore()
+
+    @app.get("/api/rules")
+    async def list_rules():
+        return {"ok": True, "rules": rules_store.list_rules()}
+
+    @app.post("/api/rules")
+    async def create_rule(req: RuleCreateReq):
+        if not req.title.strip() or not req.content.strip():
+            raise HTTPException(status_code=400, detail="规则标题与内容不能为空")
+        rule = rules_store.create_rule(
+            title=req.title,
+            content=req.content,
+            scope=req.scope,
+            enabled=req.enabled,
+            priority=req.priority,
+        )
+        return {"ok": True, "rule": rule, "rules": rules_store.list_rules()}
+
+    @app.patch("/api/rules/{rule_id}")
+    async def update_rule(rule_id: str, req: RuleUpdateReq):
+        patch = {k: v for k, v in req.model_dump().items() if v is not None}
+        updated = rules_store.update_rule(rule_id, patch)
+        if not updated:
+            raise HTTPException(status_code=404, detail="Rule not found")
+        return {"ok": True, "rule": updated, "rules": rules_store.list_rules()}
+
+    @app.delete("/api/rules/{rule_id}")
+    async def delete_rule(rule_id: str):
+        if not rules_store.delete_rule(rule_id):
+            raise HTTPException(status_code=404, detail="Rule not found")
+        return {"ok": True, "deletedId": rule_id, "rules": rules_store.list_rules()}
+
     # -- Orca-Inspired Parallel Worker Fleet, Needs-You Hooks, Usage, Diff, Desktop UIA --
     @app.get("/api/workers")
     async def list_workers(project_id: str | None = None):
@@ -806,6 +993,7 @@ def create_app(
                 provider=req.provider,
                 model=req.model,
                 effort=req.effort,
+                isolated=req.isolated,
             )
             return {"ok": True, "worker": wk}
         except Exception as exc:
@@ -833,6 +1021,34 @@ def create_app(
         try:
             wk = worker_manager.cancel(worker_id)
             return {"ok": True, "worker": wk}
+        except KeyError:
+            raise HTTPException(status_code=404, detail="Worker not found")
+
+    @app.post("/api/workers/cancel-all")
+    async def cancel_all_workers():
+        worker_manager.cancel_all()
+        return {"ok": True}
+
+    @app.get("/api/workers/{worker_id}/sandbox-diff")
+    async def worker_sandbox_diff(worker_id: str):
+        try:
+            return await asyncio.to_thread(worker_manager.get_sandbox_diff, worker_id)
+        except KeyError:
+            raise HTTPException(status_code=404, detail="Worker not found")
+
+    @app.post("/api/workers/{worker_id}/merge")
+    async def worker_sandbox_merge(worker_id: str):
+        try:
+            return await asyncio.to_thread(worker_manager.merge_sandbox, worker_id)
+        except KeyError:
+            raise HTTPException(status_code=404, detail="Worker not found")
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.post("/api/workers/{worker_id}/discard")
+    async def worker_sandbox_discard(worker_id: str):
+        try:
+            return await asyncio.to_thread(worker_manager.discard_sandbox, worker_id)
         except KeyError:
             raise HTTPException(status_code=404, detail="Worker not found")
 
@@ -1067,8 +1283,8 @@ def create_app(
                 if not message:
                     continue
                 orchestrator.steer_broker.clear(session_id)
-                await _stop_active()
                 turn_seq += 1
+                await _stop_active()
                 active_task = asyncio.create_task(_run(raw, turn_seq))
         except WebSocketDisconnect:
             return
@@ -1598,6 +1814,124 @@ def create_app(
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"玩法实机检验失败：{exc}")
 
+    # -- Multi-Platform QA Endpoints (Scripts / 3D Model Preflight / Anti-Cheat Security) --
+    @app.post("/api/qa/check-scripts")
+    async def qa_check_scripts(req: QaCheckScriptsReq):
+        """Run offline static script checks for the active project platform (Roblox Luau first)."""
+        proj = cfg_store.get_project(req.project_id)
+        adapter = get_platform_adapter(proj.get("kind"))
+        try:
+            return await adapter.check_scripts(
+                Path(proj["root"]),
+                all_files=req.all_files,
+                changed_files=req.changed_files,
+            )
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc))
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"脚本静态检查失败：{exc}")
+
+    @app.post("/api/qa/install-script-tools")
+    async def qa_install_script_tools(req: QaInstallToolsReq):
+        """Download missing offline script checkers (selene / luau-lsp / stylua) via configured proxy."""
+        proj = cfg_store.get_project(req.project_id)
+        adapter = get_platform_adapter(proj.get("kind"))
+        try:
+            return await adapter.install_script_tools(tools=req.tools)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"离线检查工具安装失败：{exc}")
+
+    @app.post("/api/qa/check-model")
+    async def qa_check_model(req: QaCheckModelReq):
+        """Validate one .glb/.gltf model or batch-scan project 3D models against platform budgets."""
+        proj = cfg_store.get_project(req.project_id)
+        adapter = get_platform_adapter(proj.get("kind"))
+        try:
+            return await adapter.check_model(
+                Path(proj["root"]),
+                rel_path=req.path,
+                max_triangles=req.max_triangles,
+                max_texture_side=req.max_texture_side,
+            )
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc))
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"3D 模型预检失败：{exc}")
+
+    @app.post("/api/qa/check-security")
+    async def qa_check_security(req: QaCheckSecurityReq):
+        """Run anti-cheat Remote security audit (static + live Studio Playtest fuzzer)."""
+        proj = cfg_store.get_project(req.project_id)
+        adapter = get_platform_adapter(proj.get("kind"))
+        try:
+            return await adapter.check_security(
+                bridge,
+                Path(proj["root"]),
+                max_remotes=req.max_remotes,
+                stop_after=req.stop_after,
+            )
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc))
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"防外挂安全压测失败：{exc}")
+
+    @app.post("/api/qa/check-ui")
+    async def qa_check_ui(req: QaCheckUiReq):
+        """Run multi-screen (Desktop / iPhone Landscape / Portrait / iPad) responsive UI audit."""
+        proj = cfg_store.get_project(req.project_id)
+        adapter = get_platform_adapter(proj.get("kind"))
+        try:
+            res = await adapter.check_ui(
+                bridge,
+                Path(proj["root"]),
+                project_id=proj["id"],
+            )
+            saved_snap = None
+            sp = res.pop("snapshotPayload", None)
+            if isinstance(sp, dict) and sp.get("image_path"):
+                saved = store_db.create_snapshot(
+                    snapshot_id=sp["snapshot_id"],
+                    project_id=proj["id"],
+                    source="ui_audit",
+                    title=sp["title"],
+                    image_path=sp["image_path"],
+                    meta=sp.get("meta") or {},
+                    regions=sp.get("regions") or [],
+                )
+                saved_snap = _decorate_snapshot(saved)
+            return {**res, "snapshot": saved_snap}
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"多屏 UI 适配体检失败：{exc}")
+
+    # -- Open-Source Studio Companion Plugin (Human-Edit Yield / Mobile Safe-Area / Multi-Player Helper) --
+    @app.get("/api/studio/companion/status")
+    async def studio_companion_status(request: Request):
+        port = request.url.port or 47890
+        return get_companion_status(port)
+
+    @app.post("/api/studio/companion/install")
+    async def studio_companion_install(request: Request):
+        port = request.url.port or 47890
+        try:
+            return install_companion_plugin(port)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"安装 Studio 辅助插件失败：{exc}")
+
+    @app.post("/api/studio/companion/uninstall")
+    async def studio_companion_uninstall(request: Request):
+        port = request.url.port or 47890
+        return uninstall_companion_plugin(port)
+
+    @app.post("/api/studio/companion/heartbeat")
+    async def studio_companion_heartbeat(req: CompanionHeartbeatReq):
+        st = record_human_heartbeat(
+            action=req.action,
+            studio_place=req.studio_place,
+            plugin_version=req.plugin_version,
+            yield_enabled=req.yield_enabled,
+        )
+        return {"ok": True, "activity": st}
+
     @app.get("/api/vision/sam-status")
     async def vision_sam_status():
         return {"ok": True, **get_sam_status()}
@@ -1958,13 +2292,18 @@ def create_app(
         for child in sorted(target.iterdir(), key=lambda c: (not c.is_dir(), c.name.lower()))[:200]:
             if child.name in (".git", "node_modules", "__pycache__"):
                 continue
+            try:
+                is_dir = child.is_dir()
+                size_b = child.stat().st_size if not is_dir else 0
+            except OSError:
+                continue
             items.append(
                 {
                     "name": child.name,
                     "path": child.relative_to(root).as_posix(),
-                    "isDir": child.is_dir(),
-                    "ext": child.suffix.lower() if child.is_file() else "",
-                    "bytes": child.stat().st_size if child.is_file() else 0,
+                    "isDir": is_dir,
+                    "ext": child.suffix.lower() if not is_dir else "",
+                    "bytes": size_b,
                 }
             )
         return {"project": proj, "cwd": target.relative_to(root).as_posix() if target != root else ".", "items": items}
@@ -1972,7 +2311,10 @@ def create_app(
     @app.get("/api/workspace/raw")
     async def workspace_raw(path: str = Query(...), project_id: str | None = None):
         proj = cfg_store.get_project(project_id)
-        target = _safe_project_path(Path(proj["root"]), path)
+        try:
+            target = _safe_project_path(Path(proj["root"]), path)
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc))
         if not target.is_file():
             raise HTTPException(status_code=404, detail="File not found")
         return FileResponse(str(target), headers={"Cache-Control": "no-store"})
@@ -1980,7 +2322,10 @@ def create_app(
     @app.get("/api/workspace/read")
     async def workspace_read(path: str = Query(...), project_id: str | None = None):
         proj = cfg_store.get_project(project_id)
-        target = _safe_project_path(Path(proj["root"]), path)
+        try:
+            target = _safe_project_path(Path(proj["root"]), path)
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc))
         if not target.is_file():
             raise HTTPException(status_code=404, detail="File not found")
         max_bytes = 220_000
@@ -2026,12 +2371,16 @@ def create_app(
                 elif entry.is_file():
                     rel = entry.relative_to(root).as_posix()
                     if not needle or needle in rel.lower():
+                        try:
+                            size_b = entry.stat().st_size
+                        except OSError:
+                            continue
                         results.append(
                             {
                                 "name": entry.name,
                                 "path": rel,
                                 "ext": entry.suffix.lower(),
-                                "bytes": entry.stat().st_size,
+                                "bytes": size_b,
                             }
                         )
                         if len(results) >= limit:
@@ -2041,7 +2390,10 @@ def create_app(
     @app.get("/api/workspace/site/{project_id}/{rel_path:path}")
     async def workspace_site_file(project_id: str, rel_path: str):
         proj = cfg_store.get_project(project_id)
-        target = _safe_project_path(Path(proj["root"]), rel_path)
+        try:
+            target = _safe_project_path(Path(proj["root"]), rel_path)
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc))
         if not target.is_file():
             raise HTTPException(status_code=404, detail="File not found")
         return FileResponse(str(target), headers={"Cache-Control": "no-store"})
@@ -2052,7 +2404,16 @@ def create_app(
         from PIL import Image as PilImage
 
         proj = cfg_store.get_project(project_id)
-        target = _safe_project_path(Path(proj["root"]), path)
+        try:
+            target = _safe_project_path(Path(proj["root"]), path)
+        except PermissionError as exc:
+            # Also permit thumbnails of local snapshots under SNAPSHOTS_DIR (e.g. dragged snapshot chips)
+            cand = Path(path).resolve()
+            snaps_base = SNAPSHOTS_DIR.resolve()
+            if snaps_base in cand.parents:
+                target = cand
+            else:
+                raise HTTPException(status_code=403, detail=str(exc))
         if not target.is_file():
             raise HTTPException(status_code=404, detail="Image not found")
         ext = target.suffix.lower()
@@ -2139,7 +2500,10 @@ def create_app(
                 if ext in {".png", ".jpg", ".jpeg", ".webp"}:
                     img_paths.add(rel_posix)
                 group = "/".join(rel.parts[:-1]) if len(rel.parts) > 1 else "root"
-                st = p.stat()
+                try:
+                    st = p.stat()
+                except OSError:
+                    continue
                 raw_design.append(
                     (
                         st.st_mtime,
@@ -2176,7 +2540,10 @@ def create_app(
                 if ext in {".png", ".jpg", ".jpeg", ".webp"}:
                     img_paths.add(rel_posix)
                 group = "/".join(rel.parts[:-1]) if len(rel.parts) > 1 else "root"
-                st = p.stat()
+                try:
+                    st = p.stat()
+                except OSError:
+                    continue
                 raw_assets.append(
                     (
                         st.st_mtime,
@@ -2226,7 +2593,11 @@ def create_app(
                 continue
             for img in base.rglob("*"):
                 if img.is_file() and img.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"} and not img.name.startswith("_debug"):
-                    found_proofs.append((img.stat().st_mtime, {"name": img.name, "path": img.relative_to(root).as_posix()}))
+                    try:
+                        mt = img.stat().st_mtime
+                    except OSError:
+                        continue
+                    found_proofs.append((mt, {"name": img.name, "path": img.relative_to(root).as_posix()}))
         found_proofs.sort(key=lambda x: x[0], reverse=True)
         proofs = [item for _, item in found_proofs[:24]]
 
@@ -2339,26 +2710,38 @@ def create_app(
         boards = []
         ddir = root / "docs" / "design"
         if ddir.is_dir():
-            for html in sorted(ddir.rglob("*.html"), key=lambda f: f.stat().st_mtime, reverse=True):
-                if html.is_file():
-                    rel = html.relative_to(root).as_posix()
-                    boards.append(
-                        {
-                            "name": html.name,
-                            "path": rel,
-                            "url": f"/api/workspace/site/{proj['id']}/{rel}",
-                        }
-                    )
-                    if len(boards) >= 24:
-                        break
+            html_entries: list[tuple[float, Path]] = []
+            for html in ddir.rglob("*.html"):
+                try:
+                    if html.is_file():
+                        html_entries.append((html.stat().st_mtime, html))
+                except OSError:
+                    continue
+            html_entries.sort(key=lambda item: item[0], reverse=True)
+            for _, html in html_entries:
+                rel = html.relative_to(root).as_posix()
+                boards.append(
+                    {
+                        "name": html.name,
+                        "path": rel,
+                        "url": f"/api/workspace/site/{quote(proj['id'], safe='')}/{quote(rel, safe='/')}",
+                    }
+                )
+                if len(boards) >= 24:
+                    break
         proofs = []
         pdir = root / "docs" / "proof"
         if pdir.is_dir():
-            for img in sorted(pdir.rglob("*"), key=lambda f: f.stat().st_mtime, reverse=True):
-                if img.is_file() and img.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp") and not img.name.startswith("_debug"):
-                    proofs.append({"name": img.name, "path": img.relative_to(root).as_posix()})
-                    if len(proofs) >= 28:
-                        break
+            proof_entries: list[tuple[float, Path]] = []
+            for img in pdir.rglob("*"):
+                try:
+                    if img.is_file() and img.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp") and not img.name.startswith("_debug"):
+                        proof_entries.append((img.stat().st_mtime, img))
+                except OSError:
+                    continue
+            proof_entries.sort(key=lambda item: item[0], reverse=True)
+            for _, img in proof_entries[:28]:
+                proofs.append({"name": img.name, "path": img.relative_to(root).as_posix()})
         return {
             "project": proj,
             "summary": summary,
@@ -2495,4 +2878,13 @@ def create_app(
     return app
 
 
-app = create_app()
+_LAZY_APP: FastAPI | None = None
+
+
+def __getattr__(name: str) -> Any:
+    global _LAZY_APP
+    if name == "app":
+        if _LAZY_APP is None:
+            _LAZY_APP = create_app()
+        return _LAZY_APP
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

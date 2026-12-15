@@ -10,11 +10,14 @@ Automatically inherits existing VPN / Clash / Surge / Shadowrocket / V2Ray syste
 
 from __future__ import annotations
 
+import fnmatch
+import ipaddress
 import os
 import re
 import ssl
 import subprocess
 import sys
+import threading
 from typing import Any
 from urllib.parse import urlparse
 import urllib.request
@@ -38,6 +41,76 @@ except ImportError:  # pragma: no cover
 
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "0.0.0.0"})
 _DEFAULT_NO_PROXY = "127.0.0.1,localhost,::1,.local"
+_PROXY_ENV_KEYS = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy")
+_MANAGED_PROXY_LOCK = threading.RLock()
+# Tracks exact env values written by apply_system_proxy_to_env() so live detection never reads back stale self-written vars.
+_MANAGED_PROXY_ENV: dict[str, str] = {}
+
+
+def _get_unmanaged_env(key: str) -> str:
+    val = os.environ.get(key) or ""
+    if not val:
+        return ""
+    with _MANAGED_PROXY_LOCK:
+        if key in _MANAGED_PROXY_ENV and _MANAGED_PROXY_ENV[key] == val:
+            return ""
+    return val
+
+
+def _matches_no_proxy(url: str, no_proxy: str) -> bool:
+    if not url or not no_proxy:
+        return False
+    try:
+        parsed = urlparse(url)
+        host = (parsed.hostname or "").strip().lower()
+        port = parsed.port
+    except Exception:
+        return False
+    if not host:
+        return False
+    host_ip = None
+    try:
+        host_ip = ipaddress.ip_address(host)
+    except ValueError:
+        host_ip = None
+
+    for raw in re.split(r"[,;\s]+", no_proxy):
+        pat = raw.strip().lower()
+        if not pat:
+            continue
+        if pat == "*":
+            return True
+        if pat == "<local>":
+            if "." not in host or host in _LOOPBACK_HOSTS:
+                return True
+            continue
+        # Optional :port suffix (skip IPv6 / CIDR)
+        pat_host = pat
+        pat_port: int | None = None
+        if "/" not in pat and pat.count(":") == 1:
+            h_part, p_part = pat.rsplit(":", 1)
+            if p_part.isdigit():
+                pat_host = h_part
+                pat_port = int(p_part)
+        if pat_port is not None and port is not None and pat_port != port:
+            continue
+        if host_ip is not None and "/" in pat_host:
+            try:
+                if host_ip in ipaddress.ip_network(pat_host, strict=False):
+                    return True
+            except ValueError:
+                pass
+            continue
+        if "*" in pat_host or "?" in pat_host:
+            if fnmatch.fnmatch(host, pat_host):
+                return True
+            continue
+        if pat_host.startswith("."):
+            if host == pat_host[1:] or host.endswith(pat_host):
+                return True
+        elif host == pat_host or host.endswith("." + pat_host):
+            return True
+    return False
 
 
 def _normalize_proxy_url(raw: str, default_scheme: str = "http") -> str:
@@ -189,9 +262,9 @@ def _detect_windows_registry_proxy() -> dict[str, Any]:
 
 def detect_system_proxy() -> dict[str, Any]:
     """Inspect environment variables + OS system proxy settings (macOS scutil / Windows WinINet)."""
-    env_https = _normalize_proxy_url(os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy") or "")
-    env_http = _normalize_proxy_url(os.environ.get("HTTP_PROXY") or os.environ.get("http_proxy") or "")
-    env_all = _normalize_proxy_url(os.environ.get("ALL_PROXY") or os.environ.get("all_proxy") or "")
+    env_https = _normalize_proxy_url(_get_unmanaged_env("HTTPS_PROXY") or _get_unmanaged_env("https_proxy"))
+    env_http = _normalize_proxy_url(_get_unmanaged_env("HTTP_PROXY") or _get_unmanaged_env("http_proxy"))
+    env_all = _normalize_proxy_url(_get_unmanaged_env("ALL_PROXY") or _get_unmanaged_env("all_proxy"))
     env_no = os.environ.get("NO_PROXY") or os.environ.get("no_proxy") or ""
 
     os_info = (
@@ -202,15 +275,17 @@ def detect_system_proxy() -> dict[str, Any]:
         else {"httpProxy": "", "httpsProxy": "", "socksProxy": "", "noProxy": _DEFAULT_NO_PROXY}
     )
 
-    # Also check Python stdlib fallback if OS native query returned empty
-    if not any((os_info["httpProxy"], os_info["httpsProxy"], os_info["socksProxy"])):
+    # On non-Win/macOS platforms, consult stdlib proxy discovery if OS native query returned empty
+    if sys.platform not in ("win32", "darwin") and not any((os_info["httpProxy"], os_info["httpsProxy"], os_info["socksProxy"])):
         try:
             gp = urllib.request.getproxies()
-            if gp.get("http"):
+            with _MANAGED_PROXY_LOCK:
+                managed_vals = set(_MANAGED_PROXY_ENV.values())
+            if gp.get("http") and gp["http"] not in managed_vals:
                 os_info["httpProxy"] = _normalize_proxy_url(gp["http"], "http")
-            if gp.get("https"):
+            if gp.get("https") and gp["https"] not in managed_vals:
                 os_info["httpsProxy"] = _normalize_proxy_url(gp["https"], "http")
-            if gp.get("socks"):
+            if gp.get("socks") and gp["socks"] not in managed_vals:
                 os_info["socksProxy"] = _normalize_proxy_url(gp["socks"], "socks5")
         except Exception:
             pass
@@ -299,6 +374,16 @@ def resolve_proxy_settings(network_cfg: dict[str, Any] | None = None) -> dict[st
     }
 
 
+def _clear_managed_proxy_env(env: dict[str, str] | None = None) -> None:
+    target = os.environ if env is None else env
+    with _MANAGED_PROXY_LOCK:
+        for k, v in list(_MANAGED_PROXY_ENV.items()):
+            if target.get(k) == v:
+                target.pop(k, None)
+        if env is None:
+            _MANAGED_PROXY_ENV.clear()
+
+
 def apply_system_proxy_to_env(network_cfg: dict[str, Any] | None = None) -> dict[str, Any]:
     """Apply resolved proxy & certifi CA bundle into process env (safe for startup & config save)."""
     st = resolve_proxy_settings(network_cfg)
@@ -312,20 +397,36 @@ def apply_system_proxy_to_env(network_cfg: dict[str, Any] | None = None) -> dict
     os.environ["no_proxy"] = st["effectiveNoProxy"]
 
     if st["mode"] == "direct":
-        for k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
-            os.environ.pop(k, None)
+        with _MANAGED_PROXY_LOCK:
+            for k in _PROXY_ENV_KEYS:
+                os.environ.pop(k, None)
+            _MANAGED_PROXY_ENV.clear()
         return st
 
     eff = st["effectiveProxy"]
     if eff:
-        os.environ["HTTP_PROXY"] = st["httpProxy"] if (st["mode"] == "system" and st["httpProxy"]) else eff
-        os.environ["HTTPS_PROXY"] = eff
-        os.environ["http_proxy"] = os.environ["HTTP_PROXY"]
-        os.environ["https_proxy"] = eff
+        http_val = st["httpProxy"] if (st["mode"] == "system" and st["httpProxy"]) else eff
+        updates = {
+            "HTTP_PROXY": http_val,
+            "HTTPS_PROXY": eff,
+            "http_proxy": http_val,
+            "https_proxy": eff,
+        }
         # Avoid leaving a raw socks5 ALL_PROXY if HTTP proxy is already set (prevents legacy CLI crashes)
         if not eff.startswith("socks") and str(os.environ.get("ALL_PROXY", "")).startswith("socks"):
-            os.environ["ALL_PROXY"] = eff
-            os.environ["all_proxy"] = eff
+            updates["ALL_PROXY"] = eff
+            updates["all_proxy"] = eff
+        with _MANAGED_PROXY_LOCK:
+            for k, old_v in list(_MANAGED_PROXY_ENV.items()):
+                if k not in updates and os.environ.get(k) == old_v:
+                    os.environ.pop(k, None)
+                    _MANAGED_PROXY_ENV.pop(k, None)
+            for k, v in updates.items():
+                os.environ[k] = v
+                _MANAGED_PROXY_ENV[k] = v
+    else:
+        # VPN/system proxy disconnected: remove any stale proxy vars previously written by Dreamcraft
+        _clear_managed_proxy_env(None)
     return st
 
 
@@ -342,7 +443,7 @@ def build_subprocess_env(network_cfg: dict[str, Any] | None = None) -> dict[str,
     env["no_proxy"] = st["effectiveNoProxy"]
 
     if st["mode"] == "direct":
-        for k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
+        for k in _PROXY_ENV_KEYS:
             env.pop(k, None)
         return env
 
@@ -356,6 +457,8 @@ def build_subprocess_env(network_cfg: dict[str, Any] | None = None) -> dict[str,
         if st["mode"] == "system" and st["socksProxy"] and not http_val:
             env["ALL_PROXY"] = st["socksProxy"]
             env["all_proxy"] = st["socksProxy"]
+    else:
+        _clear_managed_proxy_env(env)
     return env
 
 
@@ -401,6 +504,15 @@ def create_async_http_client(
     st = resolve_proxy_settings(cfg)
     eff = st["effectiveProxy"]
 
+    if target_url and _matches_no_proxy(target_url, st.get("effectiveNoProxy") or ""):
+        return httpx.AsyncClient(
+            timeout=timeout,
+            follow_redirects=follow_redirects,
+            proxy=None,
+            trust_env=False,
+            verify=verify,
+        )
+
     if eff and eff.startswith("socks") and not _SOCKS_SUPPORTED:
         raise RuntimeError(
             f"检测到系统 SOCKS 代理 ({eff})，但当前环境缺少 socksio 依赖。请在终端执行 `pip install httpx[socks]` 或开启代理软件的 HTTP 代理端口。"
@@ -430,7 +542,11 @@ def format_network_error(exc: BaseException, target_url: str = "", network_cfg: 
     cfg = network_cfg if network_cfg is not None else _load_saved_network_cfg()
     st = resolve_proxy_settings(cfg)
     eff = st["effectiveProxy"]
-    proxy_note = f"当前已自动走代理 `{eff}`" if eff else "当前未检测到系统代理（直连模式）"
+
+    if target_url and _matches_no_proxy(target_url, st.get("effectiveNoProxy") or ""):
+        proxy_note = "当前命中直连白名单（no_proxy / 本机地址）"
+    else:
+        proxy_note = f"当前已自动走代理 `{eff}`" if eff else "当前未检测到系统代理（直连模式）"
 
     lower = raw.lower()
     if isinstance(exc, httpx.ProxyError) or "proxy" in lower:

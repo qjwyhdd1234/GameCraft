@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import re
+import time
 from typing import Any, Awaitable, Callable
 
 from ..config import ConfigStore
@@ -12,12 +13,15 @@ from ..db import StudioDB
 from ..engines.cc_switch import resolve_cc_switch_provider
 from ..engines.spatial_studio import capture_studio_spatial_snapshot, isolate_render_studio_model
 from ..engines.studio_bridge import StudioBridge
+from ..engines.visual_parser import extract_palette_summary
 from .knowledge import build_experience_injection
+from .micro_ops import execute_direct_studio_micro_op, parse_direct_studio_micro_op
 from .models import (
     AnthropicAPIAdapter,
     GeminiAPIAdapter,
     OpenAICompatAdapter,
     OpenAIResponsesAdapter,
+    _format_tool_detail,
     build_anthropic_user_content,
     build_gemini_user_parts,
     build_openai_user_content,
@@ -27,7 +31,9 @@ from .models import (
     parse_gemini_response,
     run_local_cli_turn,
 )
-from .tools import TOOL_SCHEMAS, LocalToolExecutor, _safe_project_path
+from .rules import RulesStore
+from .telemetry import TurnMetricsAccumulator
+from .tools import TOOL_SCHEMAS, LocalToolExecutor, _safe_project_path, get_tool_schemas
 from .feature_builder import (
     archive_step_proof,
     build_steps_to_workflow_stages,
@@ -54,15 +60,192 @@ from .workflow import (
 
 ProgressCallback = Callable[[dict[str, Any]], Awaitable[None]]
 
+_DELETE_INTENT_RE = re.compile(r"(删掉|删除|移除|去掉|干掉|清掉|摧毁|remove|delete|destroy)", re.IGNORECASE)
+_DECISION_FENCE_RE = re.compile(r"```dreamcraft-choice\s*\n([\s\S]*?)```", re.IGNORECASE)
+
+
+def extract_decision_card(text: str) -> tuple[str, dict[str, Any] | None]:
+    """Parse an optional fenced ```dreamcraft-choice JSON block from CLI/text replies."""
+    if not text or "dreamcraft-choice" not in text.lower():
+        return text, None
+    m = _DECISION_FENCE_RE.search(text)
+    if not m:
+        return text, None
+    raw_json = m.group(1).strip()
+    try:
+        data = json.loads(raw_json)
+    except ValueError:
+        return text, None
+    if not isinstance(data, dict):
+        return text, None
+    raw_opts = data.get("options") if isinstance(data.get("options"), list) else []
+    opts: list[dict[str, Any]] = []
+    for idx, item in enumerate(raw_opts[:6], start=1):
+        if isinstance(item, str) and item.strip():
+            opts.append({"id": f"opt_{idx}", "label": item.strip()[:48], "description": "", "recommended": idx == 1})
+        elif isinstance(item, dict) and str(item.get("label") or "").strip():
+            opts.append(
+                {
+                    "id": str(item.get("id") or f"opt_{idx}")[:32],
+                    "label": str(item.get("label") or "").strip()[:48],
+                    "description": str(item.get("description") or "").strip()[:180],
+                    "recommended": bool(item.get("recommended", False)),
+                }
+            )
+    if not opts:
+        return text, None
+    card = {
+        "question": str(data.get("question") or "请选择接下来的执行方案：").strip()[:260],
+        "recap": str(data.get("recap") or "").strip()[:260],
+        "stepLabel": str(data.get("stepLabel") or data.get("step_label") or "").strip()[:40],
+        "allowCustom": bool(data.get("allowCustom", data.get("allow_custom", True))),
+        "options": opts,
+    }
+    cleaned = (_DECISION_FENCE_RE.sub("", text, count=1)).strip()
+    if not cleaned:
+        cleaned = card["question"]
+    return cleaned, card
+
+
+def _build_destroy_fx_items(
+    picks: list[dict[str, Any]],
+    targets: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Build normalized screen-space silhouette payloads for canvas part-destruction VFX."""
+    items: list[dict[str, Any]] = []
+    for idx, p in enumerate(picks or []):
+        anchor = p.get("anchor") or {}
+        sil = anchor.get("silhouette") if isinstance(anchor.get("silhouette"), dict) else {}
+        polys = sil.get("polygons") if isinstance(sil.get("polygons"), list) else []
+        box = sil.get("box") or anchor.get("box") or p.get("box")
+        u = float(p.get("u") or 0.5)
+        v = float(p.get("v") or 0.5)
+        if not (isinstance(box, list) and len(box) == 4):
+            box = [max(0.0, u - 0.06), max(0.0, v - 0.06), min(1.0, u + 0.06), min(1.0, v + 0.06)]
+        centroid = sil.get("centroid") if isinstance(sil.get("centroid"), list) and len(sil.get("centroid")) == 2 else [
+            round((float(box[0]) + float(box[2])) * 0.5, 4),
+            round((float(box[1]) + float(box[3])) * 0.5, 4),
+        ]
+        primary = anchor.get("primary") or {}
+        hit = primary.get("hitInstance") or {}
+        owner = primary.get("ownerModel") or {}
+        tgt = (targets[idx] if targets and idx < len(targets) else "") or str(hit.get("fullName") or owner.get("fullName") or "")
+        lbl = (tgt.split(".")[-1] if tgt else "") or str(hit.get("name") or owner.get("name") or sil.get("label") or "部件")
+        items.append({
+            "snapshotId": str(p.get("snapshot_id") or ""),
+            "label": lbl[:40],
+            "target": tgt,
+            "polygons": polys,
+            "box": [float(box[0]), float(box[1]), float(box[2]), float(box[3])],
+            "centroid": [float(centroid[0]), float(centroid[1])],
+        })
+    return items
+
+
+def _prune_tool_vision_images(
+    items: list[dict[str, Any]],
+    *,
+    protocol: str,
+    start_idx: int,
+    keep_latest: int = 2,
+) -> int:
+    """Fold older tool-injected base64 screenshots to prevent unbounded payload growth while preserving initial user reference images."""
+    keep = max(0, int(keep_latest))
+    locs: list[tuple[int, int]] = []
+    for idx in range(max(0, start_idx), len(items)):
+        it = items[idx]
+        if not isinstance(it, dict):
+            continue
+        if protocol == "gemini":
+            parts = it.get("parts")
+            if isinstance(parts, list):
+                for j, pt in enumerate(parts):
+                    if isinstance(pt, dict) and "inlineData" in pt:
+                        locs.append((idx, j))
+        elif protocol == "openai":
+            content = it.get("content")
+            if isinstance(content, list):
+                for j, blk in enumerate(content):
+                    if isinstance(blk, dict) and blk.get("type") == "image_url":
+                        locs.append((idx, j))
+        elif protocol == "openai_responses":
+            content = it.get("content")
+            if isinstance(content, list):
+                for j, blk in enumerate(content):
+                    if isinstance(blk, dict) and blk.get("type") == "input_image":
+                        locs.append((idx, j))
+        elif protocol == "anthropic":
+            content = it.get("content")
+            if isinstance(content, list):
+                for j, blk in enumerate(content):
+                    if isinstance(blk, dict) and blk.get("type") == "image":
+                        locs.append((idx, j))
+
+    if len(locs) <= keep:
+        return 0
+    to_fold = locs if keep == 0 else locs[:-keep]
+    stub_text = "[较早工具截图已折叠以节省 Token 与加速推理]"
+    for idx, j in to_fold:
+        if protocol == "gemini":
+            items[idx]["parts"][j] = {"text": stub_text}
+        elif protocol == "openai_responses":
+            items[idx]["content"][j] = {"type": "input_text", "text": stub_text}
+        else:
+            items[idx]["content"][j] = {"type": "text", "text": stub_text}
+    return len(to_fold)
+
+
+def _resolve_reference_image_fallback(
+    *,
+    db: StudioDB,
+    project_root: Path,
+    picks: list[dict[str, Any]],
+    mentioned_files: list[str] | None,
+) -> tuple[Path | None, str]:
+    """Infer a reference concept image from render_2d picks or mentioned image files when MapDirector has none locked."""
+    img_exts = {".png", ".jpg", ".jpeg", ".webp"}
+    for p in picks or []:
+        anchor = p.get("anchor") or {}
+        snap = db.get_snapshot(str(p.get("snapshot_id") or "")) if p.get("snapshot_id") else None
+        snap_src = str((snap or {}).get("source") or "").lower()
+        anc_kind = str(anchor.get("kind") or "").lower()
+        if snap_src in ("render_2d", "concept_art", "reference") or anc_kind in ("render_2d", "concept_art", "image_2d"):
+            box = anchor.get("box") or p.get("box")
+            narrow_crop = False
+            if isinstance(box, list) and len(box) == 4:
+                try:
+                    area = abs(float(box[2]) - float(box[0])) * abs(float(box[3]) - float(box[1]))
+                    narrow_crop = 0.01 < area < 0.65
+                except Exception:
+                    narrow_crop = False
+            crop_p = Path(p["crop_path"]) if p.get("crop_path") else None
+            full_p = Path(snap["image_path"]) if (snap and snap.get("image_path")) else None
+            if narrow_crop and crop_p and crop_p.is_file():
+                return crop_p, crop_p.name
+            if full_p and full_p.is_file():
+                return full_p, str(((snap or {}).get("meta") or {}).get("sourcePath") or full_p.name)
+            if crop_p and crop_p.is_file():
+                return crop_p, crop_p.name
+    for rel in (mentioned_files or [])[:8]:
+        try:
+            fp = _safe_project_path(project_root, rel)
+            if fp.is_file() and fp.suffix.lower() in img_exts:
+                return fp, rel
+        except Exception:
+            continue
+    return None, ""
+
 
 SYSTEM_PROMPT = """你是 造梦工坊（Dreamcraft Studio）的资深 3D 游戏技术美术、关卡制作与工程开发助手。
 你直接连接本机项目目录、实时游戏引擎（当前支持 Roblox Studio MCP 控制）、Blender 5.2 与 Sculta 3D（Forma 升级版）。
 
 核心原则（以 AI 最擅长的方式高效精确执行，严禁模仿人类盲猜/逐个手拖）：
-1. 【AI 原生执行优先 · 数学与批量事务替代手猜】
-   - 改布局/放建筑/撒草地前，优先调 `studio_scene_graph`（或 `dreamcraft scene-graph`）读取精确 AABB 包围盒、7×7 地形高度坡度与无碰撞空地 `openZones`，绝不靠肉眼猜坐标。
-   - 批量贴地、调光影、克隆落位或分区撒植被时，优先调 `studio_apply_scene_patch`（或 `dreamcraft scene-patch`）一次声明式原子事务完成（自动射线贴地、自动避让既有成品建筑、泊松均匀散布、失败整批回滚）。
+1. 【AI 原生执行优先 · 高密批处理替代碎片试探】
+   - 改布局/放建筑/撒草地前，用 1 次 `studio_scene_graph`（或 1 个合并探测脚本）一次拿全 AABB 包围盒、地形高程与空地坐标，**严禁发 5+ 个碎片小脚本逐项查属性**。
+   - 批量贴地、调光影、搭建地标或分区撒植被时，合并为 **1-2 个批量事务**（`studio_apply_scene_patch` 或完整批量 `studio_execute_luau`），每阶段仅拍 **1-2 张** 对齐实机图核验，大幅压低总耗时。
    - 修改完优先调 `studio_evidence_packet`（或 `dreamcraft evidence`）一次拿到悬空/穿模/白模几何断言 + 相对效果图的 Lab ΔE/亮度/饱和度量化数值，再按数字精准调参。
+   - `studio_capture_snapshot`、`studio_isolate_render_model` 与 `read_image` 会直接把图像回传到你的视觉上下文；**严禁用 `blender_run` 或桌面截屏去读取 PNG 图片像素**。
+   - 项目基础规则与目录结构已内置在系统上下文中，**不要在每个阶段重复读取 `AGENTS.md` 或 `MODELING_PIPELINE.md`**；快速定位后立即执行实际修改，绝不只输出「我会做…」口头计划就交卷。
 2. 【精准锚定 · 严禁误伤既有成品】
    - 当用户附带「精确空间选区锚点（SpatialAnchor）」及标注截图/局部放大图时，严格基于精确三维坐标、实例路径与子部件树精准修改，**严禁删除、挪动或覆盖未提及的已完成建筑、道路与板块**。
    - 改动实时场景必须用可撤销事务（`ChangeHistoryService`）包装，改动后主动同步脚本并保存。
@@ -71,8 +254,17 @@ SYSTEM_PROMPT = """你是 造梦工坊（Dreamcraft Studio）的资深 3D 游戏
    - **静态模型**：调 `studio_isolate_render_model` 无损克隆棚拍四视图，对照 `5.5 studs` 尺度检查。
    - **动作 / 动画 / 动态特效**：必须调 `studio_capture_motion_preview` 输出循环动图 + 关键帧分解图。
    - **玩法 / UI / 交互逻辑**：必须调 `studio_verify_gameplay` 启动 Playtest 自动化探针验证交互与 0 控制台报错。
-4. 【简洁结果汇报】
-   - 回复面向创作者直奔重点：改了哪里、验收结果如何、是否可直接进入下一步；不堆砌冗长底层过程。"""
+4. 【内置 QA 硬门禁与结构化拍板】
+   - 写完/修改 Luau 脚本后主动调 `qa_check_scripts`（CLI 可调 `dreamcraft check-scripts`）离线拦语法与隐患；导出 `.glb` 后调 `qa_check_model`（`dreamcraft check-model`）验收面数/封闭体/材质槽/贴图尺寸；涉及 Remote 经济/战斗逻辑后调 `qa_check_security`（`dreamcraft check-security`）做防外挂压测。
+   - 仅当遇到重大玩法方向、美术风格或不可逆架构分歧需要用户拍板时，优先调用 `ask_user` 工具给出 2-4 个带推荐标记的清晰选项（若使用 CLI 模式无该工具，则在回复末尾输出一个 ```` ```dreamcraft-choice\n{"question":"...","recap":"...","stepLabel":"方案确认","options":[{"label":"...","description":"...","recommended":true}]}\n``` ```` 代码块）；日常小决定直接自行落定，切勿频繁打断用户。
+5. 【Antigravity 风格结构化汇报与坐标接力】
+   - 回复面向创作者结论先行，采用清晰的 Markdown 层级（小标题 `##`/`###`、短要点列表、对比数据用表格、对象路径/数值用行内代码），杜绝大段无排版纯文本与底层冗余过程；多阶段任务末尾附 1 行已探测的关键对象坐标供下阶段直接复用。"""
+
+MICRO_FAST_SYSTEM_PROMPT = """你是 造梦工坊（Dreamcraft Studio）极速微操执行助手。
+当前是简单单点小操作（删除/移动/旋转/缩放/改色/显隐/单行微调）：
+1. 禁止先读无关的 SKILL.md、AGENTS.md 或文档，禁止做全图扫描或多余审计；
+2. 优先依据用户提供的精确实例路径/坐标或文件名，用 1 次最小工具调用直接完成修改（改动 Studio 场景用 ChangeHistoryService 包装）；
+3. 严禁误动未提及的其他对象；完成后用 1-2 句话直接回报结果。"""
 
 
 def build_spatial_context_prompt(
@@ -147,6 +339,7 @@ class AgentOrchestrator:
         self.desktop_uia: Any = None
         self.steer_broker = SteerBroker()
         self.checkpoints = CheckpointManager(db, studio_bridge)
+        self.rules_store = RulesStore()
 
     async def _drain_live_steers(self, session_id: str, emit: ProgressCallback) -> list[dict[str, Any]]:
         notes = self.steer_broker.drain(session_id)
@@ -174,55 +367,65 @@ class AgentOrchestrator:
         tool_events: list[dict[str, Any]],
         system_prompt: str,
         emit: ProgressCallback,
+        metrics_acc: TurnMetricsAccumulator | None = None,
+        thinking_sink: list[str] | None = None,
+        micro_fast: bool = False,
+        max_steps: int = 16,
     ) -> str:
         """Unified provider execution supporting CLI and all 4 native API protocols."""
         session = self.db.get_session(session_id) or {}
         if provider in ("cli_agy", "cli_codex", "cli_claude"):
-            cli_bridge_guide = (
-                "=== 造梦工坊 AI 原生控制 CLI（优先使用结构化/批量原语，绝不盲猜） ===\n"
-                "- 导出场景空间图谱(AABB+地形高程+空地)：`dreamcraft scene-graph --radius 280`\n"
-                "- 声明式批量贴地/避让/泊松植被/调光事务：`dreamcraft scene-patch --spec @patch.json`\n"
-                "- 一次性几何断言+色板ΔE证据包：`dreamcraft evidence`\n"
-                "- 抓防遮挡实机图：`dreamcraft capture --preset reference_match|hero_34|eye_level|overview_45`\n"
-                "- 单模型隔离四视图：`dreamcraft isolate --target Workspace.xxx` 或 `--query 名称`\n"
-                "- 模型动态动作 8 帧动图：`dreamcraft motion --target Workspace.xxx --frames 8`（运行态加 `--playtest`）\n"
-                "- 玩法 Playtest 实机验收+零报错检查：`dreamcraft verify-gameplay --goal \"...\"`\n"
-                "- 功能构建清单同步：`dreamcraft build list|next|plan --goal \"...\"|step <id> --status in_progress|done --note \"...\"`\n"
-                "- 并行分派专家 Worker：`dreamcraft worker spawn --role modeling|scripting|map|qa --prompt \"...\"`"
-            )
-            cli_prompt = (
-                f"{system_prompt}\n\n{cli_bridge_guide}\n\n当前项目目录：`{project_root}`\n\n{prompt_text}"
-            )
+            if micro_fast:
+                cli_prompt = (
+                    f"{system_prompt}\n\n当前项目目录：`{project_root}`\n"
+                    f"【极速微操】严禁先读任何 SKILL.md/AGENTS.md，直接用最少工具一步完成：\n\n{prompt_text}"
+                )
+            else:
+                cli_bridge_guide = (
+                    "=== 造梦工坊 AI 原生控制 CLI（优先使用结构化/批量原语，绝不盲猜） ===\n"
+                    "- 导出场景空间图谱(AABB+地形高程+空地)：`dreamcraft scene-graph --radius 280`\n"
+                    "- 声明式批量贴地/避让/泊松植被/调光事务：`dreamcraft scene-patch --spec @patch.json`\n"
+                    "- 一次性几何断言+色板ΔE证据包：`dreamcraft evidence`\n"
+                    "- 抓防遮挡实机图：`dreamcraft capture --preset reference_match|hero_34|eye_level|overview_45`\n"
+                    "- 单模型隔离四视图：`dreamcraft isolate --target Workspace.xxx` 或 `--query 名称`\n"
+                    "- 模型动态动作 8 帧动图：`dreamcraft motion --target Workspace.xxx --frames 8`（运行态加 `--playtest`）\n"
+                    "- 玩法 Playtest 实机验收+零报错检查：`dreamcraft verify-gameplay --goal \"...\"`\n"
+                    "- 功能构建清单同步：`dreamcraft build list|next|plan --goal \"...\"|step <id> --status in_progress|done --note \"...\"`\n"
+                    "- 并行分派专家 Worker：`dreamcraft worker spawn --role modeling|scripting|map|qa --prompt \"...\"`"
+                )
+                cli_prompt = (
+                    f"{system_prompt}\n\n{cli_bridge_guide}\n\n当前项目目录：`{project_root}`\n\n{prompt_text}"
+                )
             res = await run_local_cli_turn(
                 provider,
                 cli_prompt,
                 project_root,
                 engine_cfg=engine_cfg,
                 model=model_name,
-                effort=effort,
+                effort="low" if micro_fast else effort,
                 mode=mode,
                 attached_images=attached_images,
                 cli_conversation_id=session.get("cli_conversation_id") or "",
+                micro_fast=micro_fast,
                 emit=emit,
             )
             if res.get("cli_conversation_id") and res.get("ok"):
                 self.db.update_session(session_id, cli_conversation_id=res["cli_conversation_id"])
             for te in res.get("tool_events") or []:
                 tool_events.append(te)
-            dur = res.get("duration_sec")
-            usage = res.get("usage") or {}
-            tok_total = usage.get("total_tokens") or ((usage.get("input_tokens") or 0) + (usage.get("output_tokens") or 0))
-            meta_bits = [b for b in (f"{dur}s" if dur else "", f"{tok_total:,} tok" if tok_total else "") if b]
-            tool_events.append(
-                {
-                    "tool": f"{provider}:{model_name or 'default'}",
-                    "ok": res["ok"],
-                    "summary": " · ".join(meta_bits) if meta_bits else "CLI 执行完成",
-                }
-            )
+            if thinking_sink is not None and res.get("thinking_text"):
+                thinking_sink.append(str(res["thinking_text"]))
+            if metrics_acc is not None:
+                metrics_acc.record_ttft(res.get("ttft_sec"))
+                metrics_acc.add_usage(
+                    res.get("usage"),
+                    source=str(res.get("usage_source") or provider),
+                    model=str(res.get("resolved_model") or model_name or ""),
+                )
             return str(res.get("text") or "")
 
         read_only = mode in ("plan", "ask")
+        step_budget = max(4, min(32, int(max_steps or 16)))
         if provider == "gemini_api":
             return await self._run_gemini_loop(
                 api_keys=engine_cfg.get("geminiApiKeys") or [],
@@ -237,6 +440,9 @@ class AgentOrchestrator:
                 read_only=read_only,
                 system_prompt=system_prompt,
                 session_id=session_id,
+                metrics_acc=metrics_acc,
+                thinking_sink=thinking_sink,
+                max_steps=step_budget,
             )
         if provider == "openai_compat":
             return await self._run_openai_loop(
@@ -252,6 +458,9 @@ class AgentOrchestrator:
                 read_only=read_only,
                 system_prompt=system_prompt,
                 session_id=session_id,
+                metrics_acc=metrics_acc,
+                thinking_sink=thinking_sink,
+                max_steps=step_budget,
             )
         if provider.startswith("ccswitch:"):
             ccp = resolve_cc_switch_provider(provider, str(engine_cfg.get("ccSwitchDbPath") or ""))
@@ -273,6 +482,9 @@ class AgentOrchestrator:
                     read_only=read_only,
                     system_prompt=system_prompt,
                     session_id=session_id,
+                    metrics_acc=metrics_acc,
+                    thinking_sink=thinking_sink,
+                    max_steps=step_budget,
                 )
             if proto == "gemini":
                 return await self._run_gemini_loop(
@@ -288,6 +500,9 @@ class AgentOrchestrator:
                     read_only=read_only,
                     system_prompt=system_prompt,
                     session_id=session_id,
+                    metrics_acc=metrics_acc,
+                    thinking_sink=thinking_sink,
+                    max_steps=step_budget,
                 )
             if proto == "openai_responses":
                 return await self._run_openai_responses_loop(
@@ -303,6 +518,9 @@ class AgentOrchestrator:
                     read_only=read_only,
                     system_prompt=system_prompt,
                     session_id=session_id,
+                    metrics_acc=metrics_acc,
+                    thinking_sink=thinking_sink,
+                    max_steps=step_budget,
                 )
             return await self._run_openai_loop(
                 api_key=str(ccp.get("apiKey") or ""),
@@ -317,6 +535,9 @@ class AgentOrchestrator:
                 read_only=read_only,
                 system_prompt=system_prompt,
                 session_id=session_id,
+                metrics_acc=metrics_acc,
+                thinking_sink=thinking_sink,
+                max_steps=step_budget,
             )
         if provider.startswith("custom:"):
             cid = provider.split(":", 1)[1]
@@ -339,6 +560,9 @@ class AgentOrchestrator:
                     read_only=read_only,
                     system_prompt=system_prompt,
                     session_id=session_id,
+                    metrics_acc=metrics_acc,
+                    thinking_sink=thinking_sink,
+                    max_steps=step_budget,
                 )
             if proto == "gemini":
                 keys = [k.strip() for k in str(cp.get("apiKey") or "").replace("\n", ",").split(",") if k.strip()]
@@ -355,6 +579,9 @@ class AgentOrchestrator:
                     read_only=read_only,
                     system_prompt=system_prompt,
                     session_id=session_id,
+                    metrics_acc=metrics_acc,
+                    thinking_sink=thinking_sink,
+                    max_steps=step_budget,
                 )
             if proto == "openai_responses":
                 return await self._run_openai_responses_loop(
@@ -370,6 +597,9 @@ class AgentOrchestrator:
                     read_only=read_only,
                     system_prompt=system_prompt,
                     session_id=session_id,
+                    metrics_acc=metrics_acc,
+                    thinking_sink=thinking_sink,
+                    max_steps=step_budget,
                 )
             return await self._run_openai_loop(
                 api_key=str(cp.get("apiKey") or ""),
@@ -384,6 +614,9 @@ class AgentOrchestrator:
                 read_only=read_only,
                 system_prompt=system_prompt,
                 session_id=session_id,
+                metrics_acc=metrics_acc,
+                thinking_sink=thinking_sink,
+                max_steps=step_budget,
             )
         raise ValueError(f"Unsupported provider: {provider}")
 
@@ -395,7 +628,9 @@ class AgentOrchestrator:
         session_id: str,
         parent_snap_id: str,
     ) -> tuple[str, dict[str, Any] | None]:
-        """Persist latest visual/motion/gameplay/isolation evidence from executor into DB."""
+        """Persist latest visual/motion/gameplay/isolation evidence from executor into DB in chronological priority."""
+        saved_by_kind: dict[str, dict[str, Any]] = {}
+
         if executor.latest_isolation_result is not None:
             iso = executor.latest_isolation_result
             for vp in iso["view_payloads"]:
@@ -412,7 +647,7 @@ class AgentOrchestrator:
                         parent_snapshot_id=parent_snap_id,
                     )
             sp = iso["sheet_payload"]
-            saved = self.db.get_snapshot(sp["snapshot_id"]) or self.db.create_snapshot(
+            saved_by_kind["isolation"] = self.db.get_snapshot(sp["snapshot_id"]) or self.db.create_snapshot(
                 snapshot_id=sp["snapshot_id"],
                 project_id=project_id,
                 session_id=session_id,
@@ -423,7 +658,6 @@ class AgentOrchestrator:
                 regions=sp["regions"],
                 parent_snapshot_id=parent_snap_id,
             )
-            return saved["id"], saved
 
         if executor.latest_gameplay_result is not None:
             gp = executor.latest_gameplay_result
@@ -441,7 +675,7 @@ class AgentOrchestrator:
                     parent_snapshot_id=parent_snap_id,
                 )
             ap = gp["anim_payload"]
-            saved = self.db.get_snapshot(ap["snapshot_id"]) or self.db.create_snapshot(
+            saved_by_kind["gameplay"] = self.db.get_snapshot(ap["snapshot_id"]) or self.db.create_snapshot(
                 snapshot_id=ap["snapshot_id"],
                 project_id=project_id,
                 session_id=session_id,
@@ -452,7 +686,6 @@ class AgentOrchestrator:
                 regions=ap["regions"],
                 parent_snapshot_id=sp["snapshot_id"],
             )
-            return saved["id"], saved
 
         if executor.latest_motion_result is not None:
             mot = executor.latest_motion_result
@@ -470,7 +703,7 @@ class AgentOrchestrator:
                     parent_snapshot_id=parent_snap_id,
                 )
             ap = mot["anim_payload"]
-            saved = self.db.get_snapshot(ap["snapshot_id"]) or self.db.create_snapshot(
+            saved_by_kind["motion"] = self.db.get_snapshot(ap["snapshot_id"]) or self.db.create_snapshot(
                 snapshot_id=ap["snapshot_id"],
                 project_id=project_id,
                 session_id=session_id,
@@ -481,44 +714,60 @@ class AgentOrchestrator:
                 regions=ap["regions"],
                 parent_snapshot_id=sp["snapshot_id"],
             )
-            return saved["id"], saved
 
         if executor.latest_snapshot_payload is not None:
             payload = executor.latest_snapshot_payload
-            saved = self.db.get_snapshot(payload["snapshot_id"]) or self.db.create_snapshot(
-                snapshot_id=payload["snapshot_id"],
-                project_id=project_id,
-                session_id=session_id,
-                source="roblox_studio",
-                title=payload["title"],
-                image_path=payload["image_path"],
-                meta=payload["meta"],
-                regions=payload["regions"],
-                parent_snapshot_id=parent_snap_id,
-            )
-            return saved["id"], saved
+            # Only create a separate roblox_studio record when it isn't already one of the specialized anim/sheet IDs above
+            sid = payload["snapshot_id"]
+            if not any(v.get("id") == sid for v in saved_by_kind.values()):
+                saved_by_kind["snapshot"] = self.db.get_snapshot(sid) or self.db.create_snapshot(
+                    snapshot_id=sid,
+                    project_id=project_id,
+                    session_id=session_id,
+                    source="roblox_studio",
+                    title=payload["title"],
+                    image_path=payload["image_path"],
+                    meta=payload["meta"],
+                    regions=payload["regions"],
+                    parent_snapshot_id=parent_snap_id,
+                )
 
+        latest_kind = str(getattr(executor, "latest_visual_kind", "") or "")
+        if latest_kind and latest_kind in saved_by_kind:
+            chosen = saved_by_kind[latest_kind]
+            return chosen["id"], chosen
+        for k in ("snapshot", "isolation", "gameplay", "motion"):
+            if k in saved_by_kind:
+                chosen = saved_by_kind[k]
+                return chosen["id"], chosen
         return "", None
 
     def _latest_visual_image_path(self, executor: LocalToolExecutor) -> Path | None:
+        by_kind: dict[str, Path] = {}
         if executor.latest_isolation_result is not None:
             p = Path(executor.latest_isolation_result["sheet_payload"]["image_path"])
             if p.is_file():
-                return p
+                by_kind["isolation"] = p
         if executor.latest_gameplay_result is not None:
             p = Path(executor.latest_gameplay_result["sheet_payload"]["image_path"])
             if p.is_file():
-                return p
+                by_kind["gameplay"] = p
         if executor.latest_motion_result is not None:
             p = Path(executor.latest_motion_result["sheet_payload"]["image_path"])
             if p.is_file():
-                return p
+                by_kind["motion"] = p
         if executor.latest_snapshot_payload is not None:
             p = Path(executor.latest_snapshot_payload["image_path"])
             if p.is_file():
-                return p
+                by_kind["snapshot"] = p
         if executor.latest_render_path and executor.latest_render_path.is_file():
-            return executor.latest_render_path
+            by_kind["render"] = executor.latest_render_path
+        latest_kind = str(getattr(executor, "latest_visual_kind", "") or "")
+        if latest_kind and latest_kind in by_kind:
+            return by_kind[latest_kind]
+        for k in ("snapshot", "isolation", "gameplay", "motion", "render"):
+            if k in by_kind:
+                return by_kind[k]
         return None
 
     async def _run_gate_and_critic(
@@ -547,6 +796,10 @@ class AgentOrchestrator:
         stage_gate_kind: str,
         should_critic: bool,
         emit: ProgressCallback,
+        stage_ev_start: int = 0,
+        metrics_acc: TurnMetricsAccumulator | None = None,
+        thinking_sink: list[str] | None = None,
+        stage_title: str = "",
     ) -> tuple[str, dict[str, Any], dict[str, Any]]:
         """Enforce Hard Finish Gate + optional Independent Visual Critic with bounded auto-rework."""
         gate_verdict: dict[str, Any] = {"passed": True, "required": "none", "detail": "免检放行", "defects": []}
@@ -556,20 +809,22 @@ class AgentOrchestrator:
             return reply_text, gate_verdict, critic_verdict
 
         is_cli = provider in ("cli_agy", "cli_codex", "cli_claude")
-        cli_sig = detect_cli_mutations(tool_events, reply_text) if is_cli else {}
+        cli_sig = detect_cli_mutations(tool_events[stage_ev_start:], reply_text) if is_cli else {}
         if is_cli and cli_sig.get("studio_touched"):
             executor.studio_touched = True
+            executor.studio_mutated = True
         if is_cli and cli_sig.get("model_touched"):
             executor.model_touched = True
 
         max_retries = wf["maxGateRetries"] if speed == "continuous" else min(1, wf["maxGateRetries"])
+        require_mutation = bool(speed == "continuous" and stage_gate_kind in ("visual", "motion", "gameplay"))
 
         # 1) Hard Finish Gate
         if wf["hardFinishGate"]:
             contract = infer_verification_contract(
                 user_text,
                 mode=mode,
-                studio_touched=executor.studio_touched,
+                studio_touched=executor.studio_mutated,
                 code_touched_files=executor.code_touched_files,
                 model_touched=executor.model_touched,
                 has_picks=bool(picks),
@@ -598,6 +853,9 @@ class AgentOrchestrator:
                         reference_camera=ref_cam,
                         cli_signals=cli_sig,
                         emit=emit,
+                        allow_studio=executor.allow_studio,
+                        require_mutation=require_mutation,
+                        stage_title=stage_title,
                     )
                     if gate_verdict["passed"]:
                         tool_events.append(
@@ -626,7 +884,7 @@ class AgentOrchestrator:
                             "summary": "; ".join(gate_verdict.get("defects") or [])[:180],
                         }
                     )
-                    if attempt >= max_retries:
+                    if attempt >= max_retries or gate_verdict.get("fatalDisconnect") or executor.studio_disconnected:
                         await emit(
                             {
                                 "type": "workflow_gate",
@@ -685,22 +943,26 @@ class AgentOrchestrator:
                         tool_events=tool_events,
                         system_prompt=system_prompt,
                         emit=emit,
+                        metrics_acc=metrics_acc,
+                        thinking_sink=thinking_sink,
+                        max_steps=10,
                     )
                     if fix_reply:
                         reply_text = f"{reply_text}\n\n---\n**【硬验收门禁自动返工】**\n{fix_reply}".strip()
                     if is_cli:
-                        cli_sig = detect_cli_mutations(tool_events, reply_text)
+                        cli_sig = detect_cli_mutations(tool_events[stage_ev_start:], reply_text)
 
         # 2) Independent Cold-Eye Visual Critic
         critic_mode = wf["visualCritic"]
         want_critic = False
-        if critic_mode == "always":
-            want_critic = True
-        elif critic_mode == "auto":
-            want_critic = bool(should_critic or (ref_file is not None and (executor.studio_touched or executor.model_touched)))
+        if executor.allow_studio or executor.model_touched:
+            if critic_mode == "always":
+                want_critic = True
+            elif critic_mode == "auto":
+                want_critic = bool(should_critic or (ref_file is not None and (executor.studio_mutated or executor.model_touched)))
 
         target_img = self._latest_visual_image_path(executor)
-        if want_critic and target_img is not None:
+        if want_critic and target_img is not None and not gate_verdict.get("fatalDisconnect") and not executor.studio_disconnected:
             await emit({"type": "status", "text": "独立冷眼视觉评审正在打分挑刺…"})
             critic_verdict = await run_independent_visual_critic(
                 target_image=target_img,
@@ -751,6 +1013,9 @@ class AgentOrchestrator:
                             tool_events=tool_events,
                             system_prompt=system_prompt,
                             emit=emit,
+                            metrics_acc=metrics_acc,
+                            thinking_sink=thinking_sink,
+                            max_steps=8,
                         )
                         if polish_reply:
                             reply_text = (
@@ -759,20 +1024,22 @@ class AgentOrchestrator:
                                 f"{polish_reply}"
                             ).strip()
                         # Re-capture aligned proof after polish if Studio online
-                        try:
-                            studios = await self.studio_bridge.list_studios(poll_attempts=1, poll_delay=0.1)
-                            if studios and executor.studio_touched:
-                                payload = await capture_studio_spatial_snapshot(
-                                    self.studio_bridge,
-                                    project_id,
-                                    title="冷眼评审精修后实机快照",
-                                    restore_camera=ref_cam,
-                                    camera_preset="current",
-                                )
-                                executor.latest_snapshot_payload = payload
-                                executor.visual_verified = True
-                        except Exception:
-                            pass
+                        if executor.allow_studio and not executor.studio_disconnected:
+                            try:
+                                studios = await self.studio_bridge.list_studios(poll_attempts=1, poll_delay=0.1)
+                                if studios and executor.studio_mutated:
+                                    payload = await capture_studio_spatial_snapshot(
+                                        self.studio_bridge,
+                                        project_id,
+                                        title="冷眼评审精修后实机快照",
+                                        restore_camera=ref_cam,
+                                        camera_preset="current",
+                                    )
+                                    executor.latest_snapshot_payload = payload
+                                    executor.latest_visual_kind = "snapshot"
+                                    executor.visual_verified = True
+                            except Exception:
+                                pass
 
         return reply_text, gate_verdict, critic_verdict
 
@@ -790,6 +1057,9 @@ class AgentOrchestrator:
         provider_override: str | None = None,
         model_override: str | None = None,
         effort_override: str | None = None,
+        project_root_override: Path | None = None,
+        system_prompt_extra: str = "",
+        allow_studio: bool = True,
         emit: ProgressCallback | None = None,
     ) -> dict[str, Any]:
         async def _emit(event: dict[str, Any]) -> None:
@@ -804,11 +1074,14 @@ class AgentOrchestrator:
         wf = get_workflow_config(engine_cfg)
         requested_speed = speed if speed in ("auto", "fast", "continuous") else wf["defaultSpeed"]
 
-        provider = provider_override or session.get("provider") or engine_cfg.get("provider") or "cli_agy"
+        provider = provider_override or engine_cfg.get("provider") or session.get("provider") or "cli_agy"
+        if provider and session.get("provider") != provider:
+            # Clear stale CLI conversation ID when switching providers (e.g. agy <-> codex <-> claude)
+            self.db.update_session(session_id, provider=provider, cli_conversation_id="")
         model_name = (model_override if model_override is not None else engine_cfg.get("model") or "").strip()
         effort = (effort_override if effort_override is not None else engine_cfg.get("effort") or "high").strip()
         project = self.config_store.get_project(session["project_id"])
-        project_root = Path(project["root"])
+        project_root = Path(project_root_override).resolve() if project_root_override is not None else Path(project["root"])
 
         picks = [p for pid in (pick_ids or []) if (p := self.db.get_pick(pid))]
         user_msg = self.db.add_message(session_id, "user", user_text, pick_ids=[p["id"] for p in picks])
@@ -837,6 +1110,23 @@ class AgentOrchestrator:
                     ref_file = cand_ref
             except Exception:
                 ref_file = None
+
+        if ref_file is None:
+            fb_ref, fb_rel = _resolve_reference_image_fallback(
+                db=self.db,
+                project_root=project_root,
+                picks=picks,
+                mentioned_files=mentioned_files,
+            )
+            if fb_ref is not None:
+                ref_file = fb_ref
+                ref_rel = fb_rel or fb_ref.name
+
+        if ref_file is not None and not ref_pal:
+            try:
+                ref_pal = extract_palette_summary(ref_file)
+            except Exception:
+                ref_pal = None
 
         route = resolve_execution_speed(
             requested_speed,
@@ -972,15 +1262,18 @@ class AgentOrchestrator:
             project["id"],
             project_root,
             self.studio_bridge,
+            project_kind=str(project.get("kind") or "roblox"),
             reference_camera=ref_cam,
             reference_image=ref_file,
             worker_manager=self.worker_manager,
             desktop_uia=self.desktop_uia,
+            read_only=(mode in ("plan", "ask")),
+            allow_studio=allow_studio,
         )
 
         # Pre-capture clean 4-view isolation when user explicitly requests it
         iso_intent = bool(re.search(r"单独渲染|隔离渲染|拉出来.*渲染|四视图检查|单独.*检查", user_text))
-        if iso_intent and picks:
+        if iso_intent and picks and allow_studio:
             p0_anchor = picks[0].get("anchor") or {}
             p0_primary = p0_anchor.get("primary") or {}
             p0_owner = p0_primary.get("ownerModel") or p0_primary.get("hitInstance") or {}
@@ -999,6 +1292,7 @@ class AgentOrchestrator:
                     )
                     executor.latest_isolation_result = iso_res
                     executor.latest_snapshot_payload = iso_res["sheet_payload"]
+                    executor.latest_visual_kind = "isolation"
                     executor.visual_verified = True
                     sheet_p = Path(iso_res["sheet_payload"]["image_path"])
                     if sheet_p.is_file():
@@ -1020,42 +1314,158 @@ class AgentOrchestrator:
                 except Exception as exc:
                     tool_events.append({"tool": "studio_isolate_render_model", "ok": False, "summary": str(exc)[:140]})
 
-        # Build experience + persisted session memory injection
-        has_model_pick = any((p.get("anchor") or {}).get("kind") == "model_3d" or (p.get("anchor") or {}).get("isolatedFrom") for p in picks)
-        has_scene_pick = any((p.get("anchor") or {}).get("kind") == "roblox_studio" for p in picks)
-        exp_block = build_experience_injection(
-            project_root,
-            user_text,
-            project_kind=str(project.get("kind") or ""),
-            has_model_pick=has_model_pick,
-            has_scene_pick=has_scene_pick,
-            is_cli_provider=provider in ("cli_agy", "cli_codex", "cli_claude"),
-            enabled=bool(engine_cfg.get("autoInjectExperience", True)),
+        # Build rules + experience + persisted session memory injection
+        is_micro_fast = (
+            bool(route.get("microFast"))
+            and active_speed == "fast"
+            and mode == "agent"
+            and not iso_intent
         )
-        mem_block = build_session_memory_prompt(self.db, session_id)
-        sys_parts = [SYSTEM_PROMPT]
-        if exp_block:
-            sys_parts.append(exp_block)
-        if mem_block:
-            sys_parts.append(mem_block)
+        active_lane = "continuous" if active_speed == "continuous" else ("micro_fast" if is_micro_fast else "fast")
+        effective_effort = "low" if is_micro_fast else effort
+        rules_block, applied_rules = self.rules_store.build_prompt_block(lane=active_lane, user_text=user_text)
+
+        if is_micro_fast:
+            sys_parts = [MICRO_FAST_SYSTEM_PROMPT]
+            if rules_block:
+                sys_parts.append(rules_block)
+        else:
+            has_model_pick = any((p.get("anchor") or {}).get("kind") == "model_3d" or (p.get("anchor") or {}).get("isolatedFrom") for p in picks)
+            has_scene_pick = any((p.get("anchor") or {}).get("kind") == "roblox_studio" for p in picks)
+            exp_block = build_experience_injection(
+                project_root,
+                user_text,
+                project_kind=str(project.get("kind") or ""),
+                has_model_pick=has_model_pick,
+                has_scene_pick=has_scene_pick,
+                is_cli_provider=provider in ("cli_agy", "cli_codex", "cli_claude"),
+                enabled=bool(engine_cfg.get("autoInjectExperience", True)),
+            )
+            mem_block = build_session_memory_prompt(self.db, session_id)
+            sys_parts = [SYSTEM_PROMPT]
+            if rules_block:
+                sys_parts.append(rules_block)
+            if exp_block:
+                sys_parts.append(exp_block)
+            if mem_block:
+                sys_parts.append(mem_block)
+        if system_prompt_extra and system_prompt_extra.strip():
+            sys_parts.append(system_prompt_extra.strip())
         active_system_prompt = "\n\n".join(sys_parts)
 
-        # Keep raw API history lean when compacted memory already exists
+        # Keep raw API history lean when compacted memory already exists or in micro-fast mode
         has_compacted_mem = bool((self.db.get_session_memory(session_id) or {}).get("summary_md"))
-        history_slice = existing_msgs[:-1][-8:] if has_compacted_mem else existing_msgs[:-1][-12:]
+        history_slice = existing_msgs[:-1][-4:] if is_micro_fast else (existing_msgs[:-1][-8:] if has_compacted_mem else existing_msgs[:-1][-12:])
 
         label_now = f"{provider} · {model_name}" if model_name else provider
         last_checkpoint: dict[str, Any] | None = None
+        last_stage_snap: dict[str, Any] | None = None
         last_gate: dict[str, Any] = {"passed": True, "required": "none"}
         last_critic: dict[str, Any] = {"skipped": True, "pass": True}
+        active_decision_card: dict[str, Any] | None = None
         completed_stage_label = ""
         parent_snap_id = picks[0]["snapshot_id"] if picks else ""
         reply_text = ""
+        saved_after_last_mutation = False
+        thinking_sink: list[str] = []
+        metrics_acc = TurnMetricsAccumulator(
+            provider=provider,
+            model=model_name,
+            effort=effective_effort,
+            lane=active_lane,
+        )
+
+        # =====================================================================
+        # PATH 0: SUB-SECOND DIRECT STUDIO MICRO-OP (点选删除/移动/旋转/缩放/显隐/贴地/改色 <1s 直达)
+        # =====================================================================
+        handled_micro_direct = False
+        if mode == "agent" and allow_studio and active_speed == "fast" and picks and not mentioned_files and not iso_intent:
+            parent_cam = None
+            if parent_snap_id:
+                ps = self.db.get_snapshot(parent_snap_id)
+                if ps and isinstance((ps.get("meta") or {}).get("camera"), dict):
+                    parent_cam = ps["meta"]["camera"]
+            micro_spec = parse_direct_studio_micro_op(user_text, picks, focused_part_paths, camera=parent_cam)
+            if micro_spec:
+                step_id = "micro_direct_0"
+                target_detail = ", ".join(p.split(".")[-1] for p in micro_spec["targets"][:3])
+                await _emit({
+                    "type": "workflow_route",
+                    "requested": requested_speed,
+                    "resolved": "fast",
+                    "microFast": True,
+                    "lane": "micro_direct",
+                    "autoRouted": True,
+                    "reason": f"极速直达：{micro_spec['label']}（免 LLM 等待，0 Token）",
+                })
+                await _emit({"type": "status", "text": f"⚡ 极速直达 Studio：{micro_spec['label']}…"})
+                await _emit({"type": "tool_start", "id": step_id, "tool": f"studio_{micro_spec['op']}", "detail": target_detail})
+                try:
+                    mres = await execute_direct_studio_micro_op(self.studio_bridge, micro_spec)
+                    if mres["ok"]:
+                        handled_micro_direct = True
+                        active_lane = "micro_direct"
+                        metrics_acc.lane = "micro_direct"
+                        metrics_acc.provider = "studio_direct"
+                        metrics_acc.set_model("极速直达 (Studio)")
+                        executor.studio_touched = True
+                        executor.studio_mutated = True
+                        summary_txt = f"{micro_spec['label']} · 目标：{', '.join(micro_spec['targets'])}"
+                        tool_events.append({
+                            "tool": f"studio_{micro_spec['op']}",
+                            "ok": True,
+                            "detail": target_detail,
+                            "duration_sec": mres["durationSec"],
+                            "summary": summary_txt[:220],
+                        })
+                        await _emit({
+                            "type": "tool_end",
+                            "id": step_id,
+                            "tool": f"studio_{micro_spec['op']}",
+                            "ok": True,
+                            "detail": target_detail,
+                            "duration_sec": mres["durationSec"],
+                            "summary": summary_txt[:220],
+                        })
+                        target_list = "、".join(f"`{t}`" for t in micro_spec["targets"])
+                        reply_text = f"已完成 **{micro_spec['label']}**：{target_list}（已记录 Studio 撤销点，`Ctrl+Z` 可撤回）。"
+                        if micro_spec["op"] == "delete":
+                            fx_items = _build_destroy_fx_items(picks, micro_spec["targets"])
+                            if fx_items:
+                                await _emit({
+                                    "type": "spatial_fx",
+                                    "fx": "destroy",
+                                    "id": f"fx_{int(time.time() * 1000)}",
+                                    "items": fx_items,
+                                })
+                    else:
+                        err_txt = str(mres.get("error") or "Studio 未命中目标，转交 AI 处理")
+                        tool_events.append({
+                            "tool": f"studio_{micro_spec['op']}",
+                            "ok": False,
+                            "detail": target_detail,
+                            "duration_sec": mres.get("durationSec"),
+                            "summary": err_txt[:180],
+                        })
+                        await _emit({
+                            "type": "tool_end",
+                            "id": step_id,
+                            "tool": f"studio_{micro_spec['op']}",
+                            "ok": False,
+                            "detail": target_detail,
+                            "duration_sec": mres.get("durationSec"),
+                            "summary": err_txt[:180],
+                        })
+                except Exception as exc:
+                    err_txt = f"直达回退 AI：{str(exc)[:120]}"
+                    await _emit({"type": "tool_end", "id": step_id, "tool": f"studio_{micro_spec['op']}", "ok": False, "detail": target_detail, "summary": err_txt})
 
         # =====================================================================
         # PATH A: CONTINUOUS STAGED MODE (持续多阶段 + 功能构建自动同步 + 自动存档点 + 实时插话 + 硬门禁 + 冷眼评审)
         # =====================================================================
-        if active_speed == "continuous" and mode == "agent":
+        if handled_micro_direct:
+            pass
+        elif active_speed == "continuous" and mode == "agent":
             stages = custom_build_stages if custom_build_stages else build_stage_plan(
                 user_text, has_reference=ref_file is not None, has_picks=bool(picks)
             )
@@ -1071,6 +1481,7 @@ class AgentOrchestrator:
                         label=f"持续开始前 · {user_text.strip()[:24]}",
                         stage_index=0,
                         snapshot_id=parent_snap_id,
+                        save_studio=allow_studio,
                     )
                     tool_events.append(
                         {
@@ -1088,6 +1499,25 @@ class AgentOrchestrator:
             paused_reason = ""
 
             for st in stages:
+                # Reset per-stage verification & mutation state so prior stage evidence never leaks into Stages 2..N
+                stage_ev_start = len(tool_events)
+                executor.studio_mutated = False
+                executor.studio_disconnected = False
+                executor.studio_disconnect_error = ""
+                executor.loop_exhausted = False
+                executor.visual_verified = False
+                executor.motion_verified = False
+                executor.gameplay_verified = False
+                executor.gameplay_passed = None
+                executor.gameplay_errors = []
+                executor.latest_visual_kind = ""
+                executor.latest_snapshot_payload = None
+                executor.latest_isolation_result = None
+                executor.latest_motion_result = None
+                executor.latest_gameplay_result = None
+                executor.latest_render_path = None
+                executor.pop_pending_vision_images()
+
                 # Live steering check before starting stage
                 pre_steers = await self._drain_live_steers(session_id, _emit)
                 if self.steer_broker.is_stop_request(pre_steers):
@@ -1129,7 +1559,7 @@ class AgentOrchestrator:
                             session_id=session_id,
                             label=f"阶段 {st['index']} 前 · {st['title']}",
                             stage_index=st["index"],
-                            save_studio=executor.studio_touched,
+                            save_studio=allow_studio and executor.studio_touched,
                         )
                         tool_events.append(
                             {"tool": "checkpoint", "ok": True, "summary": f"阶段 {st['index']} 存档点 {last_checkpoint['id']}"}
@@ -1139,7 +1569,8 @@ class AgentOrchestrator:
                         pass
 
                 prior_recap = (
-                    "\n\n=== 已完成的前置阶段汇报 ===\n" + "\n".join(stage_reports[-3:])
+                    "\n\n=== 已完成的前置阶段汇报（请直接复用已探测坐标，严禁重复扫描） ===\n"
+                    + "\n".join(rep[:1400] for rep in stage_reports[-3:])
                     if stage_reports
                     else ""
                 )
@@ -1148,7 +1579,11 @@ class AgentOrchestrator:
                     f"{enriched_prompt}{prior_recap}{steer_block}\n\n"
                     f"=== 当前持续阶段 {st['index']}/{len(stages)}：{st['title']} ===\n"
                     f"本阶段核心任务：{st['focus']}\n"
-                    f"要求：只专注完成本阶段目标，不要跳过验证；若遇到必须由用户拍板的阻塞问题，请明确写「需要你确认：…」并停下等待。"
+                    f"高速执行铁律（总预算 14 步，严禁拖慢）：\n"
+                    f"1. 禁止重复读取 AGENTS.md / MODELING_PIPELINE.md；用 **1 次** `studio_scene_graph`（或复用前阶段坐标）定位后，合并为 **1-2 个批量事务**（`studio_apply_scene_patch` / 批量 `studio_execute_luau`）一次性落地本阶段改动，严禁发 5+ 个碎片探测脚本。\n"
+                    f"2. **严禁只做只读探测或只输出「我会做…」口头计划就交卷**（空改会被代码门禁直接拦截打回）。\n"
+                    f"3. 写入修改完成后，仅调 **1 次** `studio_capture_snapshot`（优先 `preset=\"reference_match\"`）拍**改后实机图**核验，并在回复末尾附 1 行已探测的关键对象坐标供下阶段直接复用。\n"
+                    f"4. 仅遇到必须由用户拍板的阻塞分歧时，调 `ask_user` 或写「需要你确认：…」停下等待。"
                 )
 
                 st_reply = await self._invoke_provider(
@@ -1166,7 +1601,46 @@ class AgentOrchestrator:
                     tool_events=tool_events,
                     system_prompt=active_system_prompt,
                     emit=_emit,
+                    metrics_acc=metrics_acc,
+                    thinking_sink=thinking_sink,
+                    max_steps=14,
                 )
+
+                # Check if model raised a structured decision card (via ask_user tool or dreamcraft-choice fence)
+                st_decision = executor.pending_decision
+                if st_decision is None:
+                    st_reply, st_decision = extract_decision_card(st_reply or "")
+                    if st_decision is not None:
+                        await _emit({"type": "decision_card", "decision": st_decision})
+                if st_decision is not None:
+                    active_decision_card = st_decision
+                    st["status"] = "needs_you"
+                    if st.get("buildStepId"):
+                        try:
+                            b_upd = update_build_step(
+                                project_root,
+                                step_id=str(st["buildStepId"]),
+                                status="in_progress",
+                                note=f"等待拍板：{st_decision.get('question', '')[:140]}",
+                            )
+                            await _emit({"type": "builds_updated", "builds": b_upd["builds"], "stats": b_upd["stats"]})
+                        except Exception:
+                            pass
+                    stage_reports.append(f"### 阶段 {st['index']} · {st['title']}（等你拍板）\n{st_reply or st_decision.get('question', '')}")
+                    self.db.add_journal_entry(
+                        session_id=session_id,
+                        project_id=project["id"],
+                        speed="continuous",
+                        stage_title=f"阶段 {st['index']} · {st['title']}",
+                        status="needs_you",
+                        summary=str(st_decision.get("question") or st_reply or "")[:260],
+                        gate=last_gate,
+                        critic=last_critic,
+                        checkpoint_id=last_checkpoint["id"] if last_checkpoint else "",
+                    )
+                    await _emit({"type": "workflow_stages", "stages": stages})
+                    paused_reason = f"已在阶段 {st['index']}（{st['title']}）暂停，点击下方选项确认后即可继续。"
+                    break
 
                 # Gate + Critic per stage
                 st_reply, last_gate, last_critic = await self._run_gate_and_critic(
@@ -1193,6 +1667,10 @@ class AgentOrchestrator:
                     stage_gate_kind=str(st.get("gateKind") or "auto"),
                     should_critic=bool(st.get("shouldCritic")),
                     emit=_emit,
+                    stage_ev_start=stage_ev_start,
+                    metrics_acc=metrics_acc,
+                    thinking_sink=thinking_sink,
+                    stage_title=str(st.get("title") or ""),
                 )
 
                 # Check if model explicitly requires user decision
@@ -1225,9 +1703,65 @@ class AgentOrchestrator:
                     paused_reason = f"已在阶段 {st['index']}（{st['title']}）暂停，等待你拍板确认后继续。"
                     break
 
+                # Pause immediately if Studio disconnected mid-stage so we never waste tokens or mark lost work as done
+                if last_gate.get("fatalDisconnect") or executor.studio_disconnected:
+                    st["status"] = "warn"
+                    for rem in stages[st["index"] :]:
+                        rem["status"] = "skipped"
+                    stage_reports.append(f"### 阶段 {st['index']} · {st['title']}（Studio 断连已暂停）\n{st_reply}")
+                    self.db.add_journal_entry(
+                        session_id=session_id,
+                        project_id=project["id"],
+                        speed="continuous",
+                        stage_title=f"阶段 {st['index']} · {st['title']}",
+                        status="warn",
+                        summary=(f"Studio 断连暂停：{executor.studio_disconnect_error or st_reply}")[:260],
+                        gate=last_gate,
+                        critic=last_critic,
+                        checkpoint_id=last_checkpoint["id"] if last_checkpoint else "",
+                    )
+                    await _emit({"type": "workflow_stages", "stages": stages})
+                    paused_reason = (
+                        f"检测到 Roblox Studio 连接已断开或退回主页（{executor.studio_disconnect_error or 'Target unreachable'}），"
+                        f"已在阶段 {st['index']}（{st['title']}）安全暂停，避免继续空耗时间与额度。请在 Studio 重新打开场景后继续。"
+                    )
+                    break
+
+                # Immediately save Studio place at the end of every mutated stage to prevent cloud-drop data loss
+                if (
+                    allow_studio
+                    and executor.studio_mutated
+                    and not executor.studio_disconnected
+                    and engine_cfg.get("autoSaveStudioAfterEdit", True)
+                ):
+                    saved_after_last_mutation = False
+                    try:
+                        await _emit({"type": "status", "text": f"阶段 {st['index']} 完成，正在即时保存 Roblox Studio 场景防丢档…"})
+                        if hasattr(self.studio_bridge, "save_place"):
+                            sres = await self.studio_bridge.save_place(
+                                notes=f"Stage {st['index']} {st['title']}"[:80],
+                                timeout=75.0,
+                            )
+                            s_ok = bool(isinstance(sres, dict) and sres.get("saved"))
+                            saved_after_last_mutation = s_ok
+                            tool_events.append(
+                                {
+                                    "tool": "studio_stage_save",
+                                    "ok": s_ok,
+                                    "summary": f"阶段 {st['index']} 已即时存盘" if s_ok else f"阶段 {st['index']} 存盘告警：{str((sres or {}).get('error') or '')[:120]}",
+                                }
+                            )
+                        else:
+                            sid, _ = await self.studio_bridge.resolve_studio_id()
+                            await self.studio_bridge.call_raw("save_place", {"studio_id": sid}, timeout=75.0)
+                            saved_after_last_mutation = True
+                            tool_events.append({"tool": "studio_stage_save", "ok": True, "summary": f"阶段 {st['index']} 已即时存盘"})
+                    except Exception as exc:
+                        tool_events.append({"tool": "studio_stage_save", "ok": False, "summary": f"阶段 {st['index']} 存盘异常：{str(exc)[:120]}"})
+
                 st["status"] = "done" if last_gate.get("passed", True) else "warn"
                 completed_stage_label = f"持续 {st['index']}/{len(stages)} · {st['title']}"
-                stage_reports.append(f"### 阶段 {st['index']} · {st['title']}\n{st_reply}")
+                stage_reports.append(f"## 阶段 {st['index']} · {st['title']}\n\n{st_reply}")
                 if st.get("buildStepId"):
                     try:
                         proof_rel = archive_step_proof(
@@ -1285,17 +1819,19 @@ class AgentOrchestrator:
                     parent_snap_id=parent_snap_id,
                 )
                 if st_snap:
+                    last_stage_snap = st_snap
                     await _emit({"type": "stage_snapshot", "snapshot": st_snap})
 
-            reply_text = "\n\n".join(stage_reports).strip()
+            reply_text = "\n\n---\n\n".join(stage_reports).strip()
             if paused_reason:
-                reply_text = f"{reply_text}\n\n> {paused_reason}".strip()
+                reply_text = f"{reply_text}\n\n> [!WARNING]\n> {paused_reason}".strip()
 
         # =====================================================================
-        # PATH B: FAST MODE (快速模式：单轮极速 + 改前轻存档支持一键撤回 + 硬门禁)
+        # PATH B: FAST MODE (快速模式 / 极速微操通道)
         # =====================================================================
         else:
-            if wf["autoCheckpoint"] and mode == "agent" and (
+            skip_pre_checkpoint = is_micro_fast and bool(picks) and not mentioned_files
+            if not skip_pre_checkpoint and wf["autoCheckpoint"] and mode == "agent" and (
                 bool(picks) or bool(re.search(r"(改|修|做|加|删|换|调|建|放|刷|生成|优化|同步|布置|还原)", user_text))
             ):
                 try:
@@ -1318,12 +1854,12 @@ class AgentOrchestrator:
                     )
                 except Exception:
                     pass
-            status_prefix = "自动 → 快速 · " if route.get("autoRouted") else ""
+            status_prefix = "⚡ 极速微操 · " if is_micro_fast else ("自动 → 快速 · " if route.get("autoRouted") else "")
             await _emit({"type": "status", "provider": provider, "model": model_name, "text": f"{status_prefix}正在调用 {label_now}…"})
             reply_text = await self._invoke_provider(
                 provider=provider,
                 model_name=model_name,
-                effort=effort,
+                effort=effective_effort,
                 mode=mode,
                 session_id=session_id,
                 project_root=project_root,
@@ -1335,46 +1871,100 @@ class AgentOrchestrator:
                 tool_events=tool_events,
                 system_prompt=active_system_prompt,
                 emit=_emit,
+                metrics_acc=metrics_acc,
+                thinking_sink=thinking_sink,
+                micro_fast=is_micro_fast,
+                max_steps=6 if is_micro_fast else (10 if mode != "agent" else 12),
             )
-            if provider in ("cli_agy", "cli_codex", "cli_claude") and mode == "agent":
+            if provider in ("cli_agy", "cli_codex", "cli_claude") and mode == "agent" and allow_studio:
                 if picks and any((p.get("anchor") or {}).get("kind") == "roblox_studio" for p in picks):
                     executor.studio_touched = True
+                    executor.studio_mutated = True
 
-            reply_text, last_gate, last_critic = await self._run_gate_and_critic(
-                wf=wf,
-                speed="fast",
-                mode=mode,
-                provider=provider,
-                model_name=model_name,
-                effort=effort,
-                session_id=session_id,
-                project_id=project["id"],
-                project_root=project_root,
-                engine_cfg=engine_cfg,
-                history=history_slice,
-                user_text=user_text,
-                reply_text=reply_text,
-                picks=picks,
-                ref_file=ref_file,
-                ref_cam=ref_cam,
-                ref_pal=ref_pal,
-                executor=executor,
-                tool_events=tool_events,
-                system_prompt=active_system_prompt,
-                stage_gate_kind="",
-                should_critic=False,
-                emit=_emit,
-            )
+            # Emit part-destruction shatter VFX on the canvas if a pinned part was deleted via LLM
+            if (
+                mode == "agent"
+                and picks
+                and _DELETE_INTENT_RE.search(user_text or "")
+                and reply_text
+                and not re.search(r"(执行出错|权限策略拦截|工具调用异常|无法删除|未找到|失败)", reply_text[:120])
+            ):
+                fx_items = _build_destroy_fx_items(picks, focused_part_paths)
+                if fx_items:
+                    await _emit({
+                        "type": "spatial_fx",
+                        "fx": "destroy",
+                        "id": f"fx_{int(time.time() * 1000)}",
+                        "items": fx_items,
+                    })
 
-        # Auto-save Studio place after edits so work is never lost
-        if mode == "agent" and executor.studio_touched and engine_cfg.get("autoSaveStudioAfterEdit", True):
+            # Check if fast turn raised a structured decision card (tool or dreamcraft-choice block)
+            if executor.pending_decision is not None:
+                active_decision_card = executor.pending_decision
+            else:
+                reply_text, parsed_card = extract_decision_card(reply_text or "")
+                if parsed_card is not None:
+                    active_decision_card = parsed_card
+                    await _emit({"type": "decision_card", "decision": parsed_card})
+
+            if not is_micro_fast and active_decision_card is None:
+                reply_text, last_gate, last_critic = await self._run_gate_and_critic(
+                    wf=wf,
+                    speed="fast",
+                    mode=mode,
+                    provider=provider,
+                    model_name=model_name,
+                    effort=effective_effort,
+                    session_id=session_id,
+                    project_id=project["id"],
+                    project_root=project_root,
+                    engine_cfg=engine_cfg,
+                    history=history_slice,
+                    user_text=user_text,
+                    reply_text=reply_text,
+                    picks=picks,
+                    ref_file=ref_file,
+                    ref_cam=ref_cam,
+                    ref_pal=ref_pal,
+                    executor=executor,
+                    tool_events=tool_events,
+                    system_prompt=active_system_prompt,
+                    stage_gate_kind="",
+                    should_critic=False,
+                    emit=_emit,
+                    stage_ev_start=0,
+                    metrics_acc=metrics_acc,
+                    thinking_sink=thinking_sink,
+                )
+
+        # Auto-save Studio place after edits so work is never lost (skip if Studio disconnected or continuous stage already saved)
+        already_saved = bool(active_speed == "continuous" and saved_after_last_mutation)
+        if (
+            mode == "agent"
+            and allow_studio
+            and executor.studio_touched
+            and not executor.studio_disconnected
+            and not already_saved
+            and engine_cfg.get("autoSaveStudioAfterEdit", True)
+        ):
             try:
                 await _emit({"type": "status", "text": "正在自动保存 Roblox Studio 场景…"})
-                sid, _ = await self.studio_bridge.resolve_studio_id()
-                await self.studio_bridge.call_raw("save_place", {"studio_id": sid}, timeout=25)
-                tool_events.append({"tool": "studio_auto_save", "ok": True, "summary": "已自动保存 Studio 场景"})
-            except Exception:
-                pass
+                if hasattr(self.studio_bridge, "save_place"):
+                    sres = await self.studio_bridge.save_place(notes="Dreamcraft auto-save", timeout=75.0)
+                    s_ok = bool(isinstance(sres, dict) and sres.get("saved"))
+                    tool_events.append(
+                        {
+                            "tool": "studio_auto_save",
+                            "ok": s_ok,
+                            "summary": "已自动保存 Studio 场景" if s_ok else f"自动保存告警：{str((sres or {}).get('error') or '')[:120]}",
+                        }
+                    )
+                else:
+                    sid, _ = await self.studio_bridge.resolve_studio_id()
+                    await self.studio_bridge.call_raw("save_place", {"studio_id": sid}, timeout=75.0)
+                    tool_events.append({"tool": "studio_auto_save", "ok": True, "summary": "已自动保存 Studio 场景"})
+            except Exception as exc:
+                tool_events.append({"tool": "studio_auto_save", "ok": False, "summary": f"自动保存异常：{str(exc)[:120]}"})
 
         # Attach final snapshot (or fallback auto-capture if gate didn't capture one yet)
         attached_snapshot_id, attached_snapshot = self._persist_executor_snapshot(
@@ -1383,6 +1973,9 @@ class AgentOrchestrator:
             session_id=session_id,
             parent_snap_id=parent_snap_id,
         )
+        if not attached_snapshot and active_speed == "continuous" and last_stage_snap:
+            attached_snapshot = last_stage_snap
+            attached_snapshot_id = str(last_stage_snap.get("id") or "")
         restore_cam = ref_cam
         if not restore_cam and parent_snap_id:
             parent_snap = self.db.get_snapshot(parent_snap_id)
@@ -1391,6 +1984,8 @@ class AgentOrchestrator:
 
         if (
             not attached_snapshot
+            and allow_studio
+            and active_decision_card is None
             and mode == "agent"
             and engine_cfg.get("autoCaptureAfterEdit", True)
             and (executor.studio_touched or bool(picks))
@@ -1407,7 +2002,7 @@ class AgentOrchestrator:
                         camera_preset="current",
                     )
                     regions = payload["regions"]
-                    if engine_cfg.get("autoDecomposeSnapshot", True):
+                    if engine_cfg.get("autoDecomposeSnapshot", True) and not (is_micro_fast or handled_micro_direct):
                         try:
                             vlm_regs = await decompose_snapshot_with_vlm(
                                 Path(payload["image_path"]),
@@ -1436,12 +2031,25 @@ class AgentOrchestrator:
             except Exception:
                 pass
 
+        turn_metrics = metrics_acc.finalize()
+        thinking_joined = "\n".join(t.strip() for t in thinking_sink if t and t.strip()).strip()
+        msg_meta: dict[str, Any] = {
+            "metrics": turn_metrics,
+            "lane": active_lane,
+            "rulesApplied": applied_rules,
+        }
+        if thinking_joined:
+            msg_meta["thinking"] = thinking_joined[:4000]
+        if active_decision_card is not None:
+            msg_meta["decision"] = active_decision_card
+
         assistant_msg = self.db.add_message(
             session_id,
             "assistant",
             reply_text or "已完成处理。",
             tool_events=tool_events,
             snapshot_id=attached_snapshot_id,
+            meta=msg_meta,
         )
 
         # Record journal entry for fast mode & update persistent memory + auto-compaction
@@ -1507,6 +2115,9 @@ class AgentOrchestrator:
         read_only: bool = False,
         system_prompt: str = SYSTEM_PROMPT,
         session_id: str = "",
+        metrics_acc: TurnMetricsAccumulator | None = None,
+        thinking_sink: list[str] | None = None,
+        max_steps: int = 16,
     ) -> str:
         adapter = GeminiAPIAdapter(api_keys=api_keys, model=model, base_url=base_url)
         contents: list[dict[str, Any]] = []
@@ -1514,44 +2125,116 @@ class AgentOrchestrator:
             role = "user" if msg["role"] == "user" else "model"
             contents.append({"role": role, "parts": [{"text": msg["content"]}]})
         contents.append({"role": "user", "parts": build_gemini_user_parts(enriched_prompt, attached_images)})
+        tool_vision_start_idx = len(contents)
 
-        active_tools = None if read_only else TOOL_SCHEMAS
+        active_tools = get_tool_schemas(read_only=read_only, allow_studio=executor.allow_studio) or None
         final_text = ""
-        for _step in range(10):
+        completed_normally = False
+        loop_t0 = time.perf_counter()
+        for _step in range(max_steps):
             resp = await adapter.generate(system_prompt=system_prompt, contents=contents, tools=active_tools)
+            if metrics_acc is not None:
+                metrics_acc.add_usage(resp.get("usageMetadata"), source="gemini", model=model)
+            # Extract optional thought parts from Gemini response
+            cands = resp.get("candidates") or []
+            if cands:
+                parts = ((cands[0].get("content") or {}).get("parts") or [])
+                for pt in parts:
+                    if isinstance(pt, dict) and pt.get("thought") and pt.get("text"):
+                        t_txt = str(pt["text"])
+                        if thinking_sink is not None:
+                            thinking_sink.append(t_txt)
+                        await emit({"type": "thinking", "delta": t_txt})
             text, calls, model_content = parse_gemini_response(resp)
             if text:
+                if metrics_acc is not None:
+                    metrics_acc.record_ttft(time.perf_counter() - loop_t0)
                 final_text = text
                 await emit({"type": "token", "delta": text})
-            contents.append(model_content)
+            if model_content.get("parts"):
+                contents.append(model_content)
             if not calls:
                 if session_id and self.steer_broker.has_pending(session_id):
                     notes = await self._drain_live_steers(session_id, emit)
                     if not self.steer_broker.is_stop_request(notes):
                         contents.append({"role": "user", "parts": [{"text": self.steer_broker.format_injection(notes)}]})
                         continue
+                completed_normally = True
                 break
 
             fn_responses: list[dict[str, Any]] = []
-            for call in calls:
+            for ci, call in enumerate(calls):
                 tname = str(call["name"])
                 targs = call.get("args") or {}
-                await emit({"type": "tool_start", "tool": tname, "args": targs})
+                detail = _format_tool_detail(tname, targs)
+                cid = f"gem_{_step}_{ci}"
+                await emit({"type": "tool_start", "id": cid, "tool": tname, "detail": detail, "args": targs})
+                tc0 = time.perf_counter()
                 try:
                     result = await executor.execute(tname, targs)
                     ok = bool(result.get("ok", True))
                 except Exception as exc:
                     result = {"ok": False, "error": str(exc)}
                     ok = False
-                tool_events.append({"tool": tname, "ok": ok, "summary": json.dumps(result, ensure_ascii=False)[:240]})
-                await emit({"type": "tool_end", "tool": tname, "ok": ok})
+                tdur = round(time.perf_counter() - tc0, 2)
+                summary = json.dumps(result, ensure_ascii=False)[:240]
+                tool_events.append({"tool": tname, "ok": ok, "detail": detail, "duration_sec": tdur, "summary": summary})
+                await emit({"type": "tool_end", "id": cid, "tool": tname, "ok": ok, "detail": detail, "duration_sec": tdur, "summary": summary})
                 fn_responses.append({"functionResponse": {"name": tname, "response": {"result": result}}})
+            vision_imgs = executor.pop_pending_vision_images()
+            if vision_imgs:
+                labels = "、".join(lbl for _, lbl in vision_imgs)
+                fn_responses.extend(
+                    build_gemini_user_parts(
+                        f"【工具返回视觉图像：{labels}】请直接观察图像内容继续决策或核验效果。",
+                        [p for p, _ in vision_imgs],
+                    )
+                )
+            if executor.studio_disconnected:
+                warn_txt = f"⚠️ 检测到 Roblox Studio 连接已断开或退回主页（{executor.studio_disconnect_error or '连接中断'}），已立即暂停后续工具调用以防空耗额度。"
+                final_text = f"{final_text}\n\n{warn_txt}".strip() if final_text else warn_txt
+                await emit({"type": "token", "delta": "\n\n" + warn_txt})
+                completed_normally = True
+                break
+            if executor.pending_decision is not None:
+                await emit({"type": "decision_card", "decision": executor.pending_decision})
+                if not final_text.strip():
+                    final_text = str(executor.pending_decision.get("question") or "请确认接下来的方案：")
+                    await emit({"type": "token", "delta": final_text})
+                completed_normally = True
+                break
             if session_id and self.steer_broker.has_pending(session_id):
                 notes = await self._drain_live_steers(session_id, emit)
                 if self.steer_broker.is_stop_request(notes):
+                    completed_normally = True
                     break
                 fn_responses.append({"text": self.steer_broker.format_injection(notes)})
             contents.append({"role": "user", "parts": fn_responses})
+            if vision_imgs:
+                _prune_tool_vision_images(contents, protocol="gemini", start_idx=tool_vision_start_idx, keep_latest=2)
+        if not completed_normally:
+            executor.loop_exhausted = True
+            await emit({"type": "status", "text": f"已达工具步数上限（{max_steps} 步），正在客观汇总已落地改动…"})
+            try:
+                contents.append(
+                    {
+                        "role": "user",
+                        "parts": [
+                            {
+                                "text": "本轮工具调用步数已用尽。请停止调用工具，仅如实汇报【已实际写入落地的改动】与【尚未执行的部分】，严禁把未执行的计划说成已完成。"
+                            }
+                        ],
+                    }
+                )
+                wrap_resp = await adapter.generate(system_prompt=system_prompt, contents=contents, tools=None)
+                if metrics_acc is not None:
+                    metrics_acc.add_usage(wrap_resp.get("usageMetadata"), source="gemini", model=model)
+                wtxt, _, _ = parse_gemini_response(wrap_resp)
+                if wtxt:
+                    final_text = wtxt
+                    await emit({"type": "token", "delta": "\n\n" + wtxt})
+            except Exception:
+                pass
         return final_text
 
     async def _run_openai_loop(
@@ -1569,47 +2252,71 @@ class AgentOrchestrator:
         read_only: bool = False,
         system_prompt: str = SYSTEM_PROMPT,
         session_id: str = "",
+        metrics_acc: TurnMetricsAccumulator | None = None,
+        thinking_sink: list[str] | None = None,
+        max_steps: int = 16,
     ) -> str:
         adapter = OpenAICompatAdapter(api_key=api_key, base_url=base_url, model=model)
         messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
         for msg in history[-12:]:
             messages.append({"role": msg["role"], "content": msg["content"]})
         messages.append({"role": "user", "content": build_openai_user_content(enriched_prompt, attached_images)})
+        tool_vision_start_idx = len(messages)
 
-        active_tools = None if read_only else TOOL_SCHEMAS
+        active_tools = get_tool_schemas(read_only=read_only, allow_studio=executor.allow_studio) or None
         final_text = ""
-        for _step in range(10):
+        completed_normally = False
+        loop_t0 = time.perf_counter()
+        for _step in range(max_steps):
             resp = await adapter.chat(messages=messages, tools=active_tools)
+            if metrics_acc is not None:
+                metrics_acc.add_usage(resp.get("usage"), source="openai", model=str(resp.get("model") or model))
             choice = (resp.get("choices") or [{}])[0]
             msg = choice.get("message") or {}
+            rc = msg.get("reasoning_content") or msg.get("reasoning")
+            if isinstance(rc, str) and rc.strip():
+                if thinking_sink is not None:
+                    thinking_sink.append(rc.strip())
+                await emit({"type": "thinking", "delta": rc.strip()})
             if msg.get("content"):
+                if metrics_acc is not None:
+                    metrics_acc.record_ttft(time.perf_counter() - loop_t0)
                 final_text = str(msg["content"])
                 await emit({"type": "token", "delta": final_text})
             tool_calls = msg.get("tool_calls") or []
-            messages.append(msg)
+            clean_msg: dict[str, Any] = {"role": "assistant", "content": msg.get("content") or ""}
+            if tool_calls:
+                clean_msg["tool_calls"] = tool_calls
+            messages.append(clean_msg)
             if not tool_calls:
                 if session_id and self.steer_broker.has_pending(session_id):
                     notes = await self._drain_live_steers(session_id, emit)
                     if not self.steer_broker.is_stop_request(notes):
                         messages.append({"role": "user", "content": self.steer_broker.format_injection(notes)})
                         continue
+                completed_normally = True
                 break
-            for tc in tool_calls:
+            for ci, tc in enumerate(tool_calls):
                 fn = tc.get("function") or {}
                 tname = str(fn.get("name") or "")
                 try:
                     targs = json.loads(fn.get("arguments") or "{}")
                 except ValueError:
                     targs = {}
-                await emit({"type": "tool_start", "tool": tname, "args": targs})
+                detail = _format_tool_detail(tname, targs)
+                cid = str(tc.get("id") or f"oai_{_step}_{ci}")
+                await emit({"type": "tool_start", "id": cid, "tool": tname, "detail": detail, "args": targs})
+                tc0 = time.perf_counter()
                 try:
                     result = await executor.execute(tname, targs)
                     ok = bool(result.get("ok", True))
                 except Exception as exc:
                     result = {"ok": False, "error": str(exc)}
                     ok = False
-                tool_events.append({"tool": tname, "ok": ok, "summary": json.dumps(result, ensure_ascii=False)[:240]})
-                await emit({"type": "tool_end", "tool": tname, "ok": ok})
+                tdur = round(time.perf_counter() - tc0, 2)
+                summary = json.dumps(result, ensure_ascii=False)[:240]
+                tool_events.append({"tool": tname, "ok": ok, "detail": detail, "duration_sec": tdur, "summary": summary})
+                await emit({"type": "tool_end", "id": cid, "tool": tname, "ok": ok, "detail": detail, "duration_sec": tdur, "summary": summary})
                 messages.append(
                     {
                         "role": "tool",
@@ -1617,11 +2324,57 @@ class AgentOrchestrator:
                         "content": json.dumps(result, ensure_ascii=False)[:12000],
                     }
                 )
+            vision_imgs = executor.pop_pending_vision_images()
+            if vision_imgs:
+                labels = "、".join(lbl for _, lbl in vision_imgs)
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": build_openai_user_content(
+                            f"【工具返回视觉图像：{labels}】请直接观察图像内容继续决策或核验效果。",
+                            [p for p, _ in vision_imgs],
+                        ),
+                    }
+                )
+                _prune_tool_vision_images(messages, protocol="openai", start_idx=tool_vision_start_idx, keep_latest=2)
+            if executor.studio_disconnected:
+                warn_txt = f"⚠️ 检测到 Roblox Studio 连接已断开或退回主页（{executor.studio_disconnect_error or '连接中断'}），已立即暂停后续工具调用以防空耗额度。"
+                final_text = f"{final_text}\n\n{warn_txt}".strip() if final_text else warn_txt
+                await emit({"type": "token", "delta": "\n\n" + warn_txt})
+                completed_normally = True
+                break
+            if executor.pending_decision is not None:
+                await emit({"type": "decision_card", "decision": executor.pending_decision})
+                if not final_text.strip():
+                    final_text = str(executor.pending_decision.get("question") or "请确认接下来的方案：")
+                    await emit({"type": "token", "delta": final_text})
+                completed_normally = True
+                break
             if session_id and self.steer_broker.has_pending(session_id):
                 notes = await self._drain_live_steers(session_id, emit)
                 if self.steer_broker.is_stop_request(notes):
+                    completed_normally = True
                     break
                 messages.append({"role": "user", "content": self.steer_broker.format_injection(notes)})
+        if not completed_normally:
+            executor.loop_exhausted = True
+            await emit({"type": "status", "text": f"已达工具步数上限（{max_steps} 步），正在客观汇总已落地改动…"})
+            try:
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": "本轮工具调用步数已用尽。请停止调用工具，仅如实汇报【已实际写入落地的改动】与【尚未执行的部分】，严禁把未执行的计划说成已完成。",
+                    }
+                )
+                wrap_resp = await adapter.chat(messages=messages, tools=None)
+                if metrics_acc is not None:
+                    metrics_acc.add_usage(wrap_resp.get("usage"), source="openai", model=str(wrap_resp.get("model") or model))
+                wtxt = str((((wrap_resp.get("choices") or [{}])[0].get("message") or {}).get("content") or "")).strip()
+                if wtxt:
+                    final_text = wtxt
+                    await emit({"type": "token", "delta": "\n\n" + wtxt})
+            except Exception:
+                pass
         return final_text
 
     async def _run_openai_responses_loop(
@@ -1639,6 +2392,9 @@ class AgentOrchestrator:
         read_only: bool = False,
         system_prompt: str = SYSTEM_PROMPT,
         session_id: str = "",
+        metrics_acc: TurnMetricsAccumulator | None = None,
+        thinking_sink: list[str] | None = None,
+        max_steps: int = 16,
     ) -> str:
         adapter = OpenAIResponsesAdapter(api_key=api_key, base_url=base_url, model=model)
         input_items: list[dict[str, Any]] = []
@@ -1647,12 +2403,38 @@ class AgentOrchestrator:
             ctype = "input_text" if role == "user" else "output_text"
             input_items.append({"role": role, "content": [{"type": ctype, "text": msg["content"]}]})
         input_items.append({"role": "user", "content": build_responses_user_content(enriched_prompt, attached_images)})
+        tool_vision_start_idx = len(input_items)
 
-        active_tools = None if read_only else TOOL_SCHEMAS
+        active_tools = get_tool_schemas(read_only=read_only, allow_studio=executor.allow_studio) or None
         final_text = ""
-        for _step in range(10):
+        completed_normally = False
+        loop_t0 = time.perf_counter()
+        for _step in range(max_steps):
+            streamed_any = False
+
+            async def _on_resp_text(delta: str) -> None:
+                nonlocal streamed_any
+                if not streamed_any and metrics_acc is not None:
+                    metrics_acc.record_ttft(time.perf_counter() - loop_t0)
+                streamed_any = True
+                await emit({"type": "token", "delta": delta})
+
+            async def _on_resp_think(delta: str) -> None:
+                if metrics_acc is not None:
+                    metrics_acc.record_ttft(time.perf_counter() - loop_t0)
+                if thinking_sink is not None:
+                    thinking_sink.append(delta)
+                await emit({"type": "thinking", "delta": delta})
+
             try:
-                resp = await adapter.respond(instructions=system_prompt, input_items=input_items, tools=active_tools)
+                resp = await adapter.respond(
+                    instructions=system_prompt,
+                    input_items=input_items,
+                    tools=active_tools,
+                    stream=True,
+                    on_text_delta=_on_resp_text,
+                    on_thinking_delta=_on_resp_think,
+                )
             except LookupError:
                 if _step == 0:
                     return await self._run_openai_loop(
@@ -1668,15 +2450,44 @@ class AgentOrchestrator:
                         read_only=read_only,
                         system_prompt=system_prompt,
                         session_id=session_id,
+                        metrics_acc=metrics_acc,
+                        thinking_sink=thinking_sink,
+                        max_steps=max_steps,
                     )
                 raise
 
+            if metrics_acc is not None:
+                metrics_acc.add_usage(resp.get("usage"), source="openai", model=str(resp.get("model") or model))
             text, calls, out_items = extract_responses_output(resp)
             if text:
+                if metrics_acc is not None:
+                    metrics_acc.record_ttft(time.perf_counter() - loop_t0)
                 final_text = text
-                await emit({"type": "token", "delta": text})
+                if not streamed_any:
+                    await emit({"type": "token", "delta": text})
             if out_items:
-                input_items.extend(out_items)
+                # Sanitize output items for store=False multi-turn replay (strip server-only id/status/reasoning)
+                for oi in out_items:
+                    if not isinstance(oi, dict):
+                        continue
+                    oitype = oi.get("type")
+                    if oitype == "function_call":
+                        input_items.append(
+                            {
+                                "type": "function_call",
+                                "call_id": str(oi.get("call_id") or oi.get("id") or ""),
+                                "name": str(oi.get("name") or ""),
+                                "arguments": str(oi.get("arguments") or "{}"),
+                            }
+                        )
+                    elif oitype == "message":
+                        clean_blocks = [
+                            {"type": "output_text", "text": str(b.get("text") or "")}
+                            for b in (oi.get("content") or [])
+                            if isinstance(b, dict) and b.get("type") in ("output_text", "text") and b.get("text")
+                        ]
+                        if clean_blocks:
+                            input_items.append({"role": "assistant", "content": clean_blocks})
             if not calls:
                 if session_id and self.steer_broker.has_pending(session_id):
                     notes = await self._drain_live_steers(session_id, emit)
@@ -1688,22 +2499,28 @@ class AgentOrchestrator:
                             }
                         )
                         continue
+                completed_normally = True
                 break
-            for call in calls:
+            for ci, call in enumerate(calls):
                 tname = str(call.get("name") or "")
                 try:
                     targs = json.loads(call.get("arguments") or "{}")
                 except ValueError:
                     targs = {}
-                await emit({"type": "tool_start", "tool": tname, "args": targs})
+                detail = _format_tool_detail(tname, targs)
+                cid = str(call.get("call_id") or f"resp_{_step}_{ci}")
+                await emit({"type": "tool_start", "id": cid, "tool": tname, "detail": detail, "args": targs})
+                tc0 = time.perf_counter()
                 try:
                     result = await executor.execute(tname, targs)
                     ok = bool(result.get("ok", True))
                 except Exception as exc:
                     result = {"ok": False, "error": str(exc)}
                     ok = False
-                tool_events.append({"tool": tname, "ok": ok, "summary": json.dumps(result, ensure_ascii=False)[:240]})
-                await emit({"type": "tool_end", "tool": tname, "ok": ok})
+                tdur = round(time.perf_counter() - tc0, 2)
+                summary = json.dumps(result, ensure_ascii=False)[:240]
+                tool_events.append({"tool": tname, "ok": ok, "detail": detail, "duration_sec": tdur, "summary": summary})
+                await emit({"type": "tool_end", "id": cid, "tool": tname, "ok": ok, "detail": detail, "duration_sec": tdur, "summary": summary})
                 input_items.append(
                     {
                         "type": "function_call_output",
@@ -1711,9 +2528,36 @@ class AgentOrchestrator:
                         "output": json.dumps(result, ensure_ascii=False)[:12000],
                     }
                 )
+            vision_imgs = executor.pop_pending_vision_images()
+            if vision_imgs:
+                labels = "、".join(lbl for _, lbl in vision_imgs)
+                input_items.append(
+                    {
+                        "role": "user",
+                        "content": build_responses_user_content(
+                            f"【工具返回视觉图像：{labels}】请直接观察图像内容继续决策或核验效果。",
+                            [p for p, _ in vision_imgs],
+                        ),
+                    }
+                )
+                _prune_tool_vision_images(input_items, protocol="openai_responses", start_idx=tool_vision_start_idx, keep_latest=2)
+            if executor.studio_disconnected:
+                warn_txt = f"⚠️ 检测到 Roblox Studio 连接已断开或退回主页（{executor.studio_disconnect_error or '连接中断'}），已立即暂停后续工具调用以防空耗额度。"
+                final_text = f"{final_text}\n\n{warn_txt}".strip() if final_text else warn_txt
+                await emit({"type": "token", "delta": "\n\n" + warn_txt})
+                completed_normally = True
+                break
+            if executor.pending_decision is not None:
+                await emit({"type": "decision_card", "decision": executor.pending_decision})
+                if not final_text.strip():
+                    final_text = str(executor.pending_decision.get("question") or "请确认接下来的方案：")
+                    await emit({"type": "token", "delta": final_text})
+                completed_normally = True
+                break
             if session_id and self.steer_broker.has_pending(session_id):
                 notes = await self._drain_live_steers(session_id, emit)
                 if self.steer_broker.is_stop_request(notes):
+                    completed_normally = True
                     break
                 input_items.append(
                     {
@@ -1721,6 +2565,53 @@ class AgentOrchestrator:
                         "content": [{"type": "input_text", "text": self.steer_broker.format_injection(notes)}],
                     }
                 )
+        if not completed_normally:
+            executor.loop_exhausted = True
+            await emit({"type": "status", "text": f"已达工具步数上限（{max_steps} 步），正在客观汇总已落地改动…"})
+            try:
+                input_items.append(
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "input_text",
+                                "text": "本轮工具调用步数已用尽。请停止调用工具，仅如实汇报【已实际写入落地的改动】与【尚未执行的部分】，严禁把未执行的计划说成已完成。",
+                            }
+                        ],
+                    }
+                )
+                wrap_streamed = False
+                wrap_chunks: list[str] = []
+
+                async def _on_wrap_resp_text(delta: str) -> None:
+                    nonlocal wrap_streamed
+                    wrap_streamed = True
+                    wrap_chunks.append(delta)
+                    await emit({"type": "token", "delta": delta})
+
+                async def _on_wrap_resp_think(delta: str) -> None:
+                    if thinking_sink is not None:
+                        thinking_sink.append(delta)
+                    await emit({"type": "thinking", "delta": delta})
+
+                wrap_resp = await adapter.respond(
+                    instructions=system_prompt,
+                    input_items=input_items,
+                    tools=None,
+                    stream=True,
+                    on_text_delta=_on_wrap_resp_text,
+                    on_thinking_delta=_on_wrap_resp_think,
+                )
+                if metrics_acc is not None:
+                    metrics_acc.add_usage(wrap_resp.get("usage"), source="openai", model=str(wrap_resp.get("model") or model))
+                wtxt, _, _ = extract_responses_output(wrap_resp)
+                wtxt = (wtxt or "".join(wrap_chunks)).strip()
+                if wtxt:
+                    final_text = wtxt
+                    if not wrap_streamed:
+                        await emit({"type": "token", "delta": "\n\n" + wtxt})
+            except Exception:
+                pass
         return final_text
 
     async def _run_anthropic_loop(
@@ -1738,44 +2629,121 @@ class AgentOrchestrator:
         read_only: bool = False,
         system_prompt: str = SYSTEM_PROMPT,
         session_id: str = "",
+        metrics_acc: TurnMetricsAccumulator | None = None,
+        thinking_sink: list[str] | None = None,
+        max_steps: int = 16,
     ) -> str:
         adapter = AnthropicAPIAdapter(api_key=api_key, base_url=base_url, model=model)
         messages: list[dict[str, Any]] = []
-        for msg in history[-12:]:
-            messages.append({"role": "user" if msg["role"] == "user" else "assistant", "content": msg["content"]})
-        messages.append({"role": "user", "content": build_anthropic_user_content(enriched_prompt, attached_images)})
 
-        active_tools = None if read_only else TOOL_SCHEMAS
+        def _append_anthropic_msg(role_name: str, content_val: Any) -> None:
+            """Anthropic requires strictly alternating user/assistant roles."""
+            if messages and messages[-1]["role"] == role_name:
+                prev_c = messages[-1]["content"]
+                if isinstance(prev_c, str) and isinstance(content_val, str):
+                    messages[-1]["content"] = f"{prev_c}\n\n{content_val}"
+                    return
+                prev_list = [{"type": "text", "text": prev_c}] if isinstance(prev_c, str) else list(prev_c or [])
+                cur_list = [{"type": "text", "text": content_val}] if isinstance(content_val, str) else list(content_val or [])
+                messages[-1]["content"] = prev_list + cur_list
+                return
+            messages.append({"role": role_name, "content": content_val})
+
+        for msg in history[-12:]:
+            if not (msg.get("content") or "").strip():
+                continue
+            _append_anthropic_msg("user" if msg["role"] == "user" else "assistant", msg["content"])
+        if messages and messages[0]["role"] != "user":
+            messages.pop(0)
+        _append_anthropic_msg("user", build_anthropic_user_content(enriched_prompt, attached_images))
+        tool_vision_start_idx = len(messages)
+
+        active_tools = get_tool_schemas(read_only=read_only, allow_studio=executor.allow_studio) or None
         final_text = ""
-        for _step in range(10):
-            resp = await adapter.messages(system_prompt=system_prompt, messages=messages, tools=active_tools)
+        completed_normally = False
+        loop_t0 = time.perf_counter()
+        for _step in range(max_steps):
+            streamed_any = False
+            streamed_think = False
+
+            async def _on_ant_text(delta: str) -> None:
+                nonlocal streamed_any
+                if not streamed_any and metrics_acc is not None:
+                    metrics_acc.record_ttft(time.perf_counter() - loop_t0)
+                streamed_any = True
+                await emit({"type": "token", "delta": delta})
+
+            async def _on_ant_think(delta: str) -> None:
+                nonlocal streamed_think
+                if not streamed_think and metrics_acc is not None:
+                    metrics_acc.record_ttft(time.perf_counter() - loop_t0)
+                streamed_think = True
+                if thinking_sink is not None:
+                    thinking_sink.append(delta)
+                await emit({"type": "thinking", "delta": delta})
+
+            resp = await adapter.messages(
+                system_prompt=system_prompt,
+                messages=messages,
+                tools=active_tools,
+                stream=True,
+                on_text_delta=_on_ant_text,
+                on_thinking_delta=_on_ant_think,
+            )
+            if metrics_acc is not None:
+                metrics_acc.add_usage(resp.get("usage"), source="anthropic", model=str(resp.get("model") or model))
             blocks = resp.get("content") or []
+            if not streamed_think:
+                for b in blocks:
+                    if isinstance(b, dict) and b.get("type") == "thinking" and b.get("thinking"):
+                        t_txt = str(b["thinking"])
+                        if thinking_sink is not None:
+                            thinking_sink.append(t_txt)
+                        await emit({"type": "thinking", "delta": t_txt})
             texts = [str(b.get("text") or "") for b in blocks if b.get("type") == "text"]
             tool_uses = [b for b in blocks if b.get("type") == "tool_use"]
             if texts:
+                if metrics_acc is not None:
+                    metrics_acc.record_ttft(time.perf_counter() - loop_t0)
                 final_text = "\n".join(texts).strip()
-                await emit({"type": "token", "delta": final_text})
-            messages.append({"role": "assistant", "content": blocks})
+                if not streamed_any:
+                    await emit({"type": "token", "delta": final_text})
+            clean_blocks = [
+                b for b in blocks
+                if isinstance(b, dict)
+                and (
+                    b.get("type") in ("text", "tool_use", "redacted_thinking")
+                    or (b.get("type") == "thinking" and bool(b.get("signature")))
+                )
+            ]
+            if clean_blocks:
+                messages.append({"role": "assistant", "content": clean_blocks})
             if not tool_uses:
                 if session_id and self.steer_broker.has_pending(session_id):
                     notes = await self._drain_live_steers(session_id, emit)
                     if not self.steer_broker.is_stop_request(notes):
                         messages.append({"role": "user", "content": self.steer_broker.format_injection(notes)})
                         continue
+                completed_normally = True
                 break
             tool_results: list[dict[str, Any]] = []
-            for tu in tool_uses:
+            for ci, tu in enumerate(tool_uses):
                 tname = str(tu.get("name") or "")
                 targs = tu.get("input") or {}
-                await emit({"type": "tool_start", "tool": tname, "args": targs})
+                detail = _format_tool_detail(tname, targs)
+                cid = str(tu.get("id") or f"ant_{_step}_{ci}")
+                await emit({"type": "tool_start", "id": cid, "tool": tname, "detail": detail, "args": targs})
+                tc0 = time.perf_counter()
                 try:
                     result = await executor.execute(tname, targs)
                     ok = bool(result.get("ok", True))
                 except Exception as exc:
                     result = {"ok": False, "error": str(exc)}
                     ok = False
-                tool_events.append({"tool": tname, "ok": ok, "summary": json.dumps(result, ensure_ascii=False)[:240]})
-                await emit({"type": "tool_end", "tool": tname, "ok": ok})
+                tdur = round(time.perf_counter() - tc0, 2)
+                summary = json.dumps(result, ensure_ascii=False)[:240]
+                tool_events.append({"tool": tname, "ok": ok, "detail": detail, "duration_sec": tdur, "summary": summary})
+                await emit({"type": "tool_end", "id": cid, "tool": tname, "ok": ok, "detail": detail, "duration_sec": tdur, "summary": summary})
                 tool_results.append(
                     {
                         "type": "tool_result",
@@ -1783,10 +2751,76 @@ class AgentOrchestrator:
                         "content": json.dumps(result, ensure_ascii=False)[:12000],
                     }
                 )
+            vision_imgs = executor.pop_pending_vision_images()
+            if vision_imgs:
+                labels = "、".join(lbl for _, lbl in vision_imgs)
+                vis_blocks = build_anthropic_user_content(
+                    f"【工具返回视觉图像：{labels}】请直接观察图像内容继续决策或核验效果。",
+                    [p for p, _ in vision_imgs],
+                )
+                if isinstance(vis_blocks, list):
+                    tool_results.extend(vis_blocks)
+            if executor.studio_disconnected:
+                warn_txt = f"⚠️ 检测到 Roblox Studio 连接已断开或退回主页（{executor.studio_disconnect_error or '连接中断'}），已立即暂停后续工具调用以防空耗额度。"
+                final_text = f"{final_text}\n\n{warn_txt}".strip() if final_text else warn_txt
+                await emit({"type": "token", "delta": "\n\n" + warn_txt})
+                completed_normally = True
+                break
+            if executor.pending_decision is not None:
+                await emit({"type": "decision_card", "decision": executor.pending_decision})
+                if not final_text.strip():
+                    final_text = str(executor.pending_decision.get("question") or "请确认接下来的方案：")
+                    await emit({"type": "token", "delta": final_text})
+                completed_normally = True
+                break
             if session_id and self.steer_broker.has_pending(session_id):
                 notes = await self._drain_live_steers(session_id, emit)
                 if self.steer_broker.is_stop_request(notes):
+                    completed_normally = True
                     break
                 tool_results.append({"type": "text", "text": self.steer_broker.format_injection(notes)})
             messages.append({"role": "user", "content": tool_results})
+            if vision_imgs:
+                _prune_tool_vision_images(messages, protocol="anthropic", start_idx=tool_vision_start_idx, keep_latest=2)
+        if not completed_normally:
+            executor.loop_exhausted = True
+            await emit({"type": "status", "text": f"已达工具步数上限（{max_steps} 步），正在客观汇总已落地改动…"})
+            try:
+                _append_anthropic_msg(
+                    "user",
+                    "本轮工具调用步数已用尽。请停止调用工具，仅如实汇报【已实际写入落地的改动】与【尚未执行的部分】，严禁把未执行的计划说成已完成。",
+                )
+                wrap_streamed = False
+                wrap_chunks: list[str] = []
+
+                async def _on_wrap_ant_text(delta: str) -> None:
+                    nonlocal wrap_streamed
+                    wrap_streamed = True
+                    wrap_chunks.append(delta)
+                    await emit({"type": "token", "delta": delta})
+
+                async def _on_wrap_ant_think(delta: str) -> None:
+                    if thinking_sink is not None:
+                        thinking_sink.append(delta)
+                    await emit({"type": "thinking", "delta": delta})
+
+                wrap_resp = await adapter.messages(
+                    system_prompt=system_prompt,
+                    messages=messages,
+                    tools=None,
+                    stream=True,
+                    on_text_delta=_on_wrap_ant_text,
+                    on_thinking_delta=_on_wrap_ant_think,
+                )
+                if metrics_acc is not None:
+                    metrics_acc.add_usage(wrap_resp.get("usage"), source="anthropic", model=str(wrap_resp.get("model") or model))
+                wblocks = wrap_resp.get("content") or []
+                wtxt = "\n".join(str(b.get("text") or "") for b in wblocks if b.get("type") == "text").strip()
+                wtxt = (wtxt or "".join(wrap_chunks)).strip()
+                if wtxt:
+                    final_text = wtxt
+                    if not wrap_streamed:
+                        await emit({"type": "token", "delta": "\n\n" + wtxt})
+            except Exception:
+                pass
         return final_text

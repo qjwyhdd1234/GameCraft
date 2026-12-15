@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   Archive,
   History,
@@ -7,8 +7,9 @@ import {
   RotateCcw,
   ShieldCheck,
   Sparkles,
+  Square,
 } from "lucide-react";
-import { api } from "../api";
+import { api, CancelableOp, isAbortError } from "../api";
 import type { SessionWorkflowState } from "../types";
 
 interface Props {
@@ -29,68 +30,105 @@ export const WorkflowRunDrawer: React.FC<Props> = ({
   const [state, setState] = useState<SessionWorkflowState | null>(null);
   const [loading, setLoading] = useState(false);
   const [busyAction, setBusyAction] = useState("");
+  const loadSeqRef = useRef(0);
+  const opRef = useRef<CancelableOp | null>(null);
+
+  useEffect(() => () => opRef.current?.cancel(), []);
+
+  const handleStopBusy = () => {
+    opRef.current?.cancel();
+    opRef.current = null;
+    setBusyAction("");
+    onToast("已手动停止当前操作");
+  };
 
   const load = async () => {
     if (!sessionId) return;
+    const seq = ++loadSeqRef.current;
     setLoading(true);
     try {
       const res = await api.getSessionWorkflow(sessionId);
+      if (loadSeqRef.current !== seq) return;
       setState(res);
     } catch {
-      setState(null);
+      if (loadSeqRef.current === seq) setState(null);
     } finally {
-      setLoading(false);
+      if (loadSeqRef.current === seq) setLoading(false);
     }
   };
 
   useEffect(() => {
     load();
+    return () => {
+      loadSeqRef.current += 1;
+    };
   }, [sessionId, refreshTick]);
 
   const handleCompact = async () => {
     if (!sessionId) return;
+    opRef.current?.cancel();
+    const op = new CancelableOp("压缩运行记忆");
+    opRef.current = op;
     setBusyAction("compact");
     try {
-      await api.compactSession(sessionId);
+      await api.compactSession(sessionId, op.control);
+      if (op.cancelled) return;
       await load();
       onToast("已压缩本会话早期对话为持久化运行记忆");
     } catch (e: any) {
+      if (op.cancelled || isAbortError(e)) return;
       onToast(`压缩失败：${e?.message || String(e)}`);
     } finally {
-      setBusyAction("");
+      if (opRef.current === op) opRef.current = null;
+      if (!op.cancelled) setBusyAction("");
     }
   };
 
   const handleCreateCp = async () => {
     if (!projectId) return;
+    opRef.current?.cancel();
+    const op = new CancelableOp("新建存档点");
+    opRef.current = op;
     setBusyAction("cp");
     try {
-      const res = await api.createCheckpoint({
-        project_id: projectId,
-        session_id: sessionId,
-        label: `手动存档点 · ${new Date().toLocaleTimeString()}`,
-        save_studio: true,
-      });
+      const res = await api.createCheckpoint(
+        {
+          project_id: projectId,
+          session_id: sessionId,
+          label: `手动存档点 · ${new Date().toLocaleTimeString()}`,
+          save_studio: true,
+        },
+        op.control
+      );
+      if (op.cancelled) return;
       await load();
       onToast(`已创建存档点 ${res.checkpoint.id}`);
     } catch (e: any) {
+      if (op.cancelled || isAbortError(e)) return;
       onToast(`创建存档点失败：${e?.message || String(e)}`);
     } finally {
-      setBusyAction("");
+      if (opRef.current === op) opRef.current = null;
+      if (!op.cancelled) setBusyAction("");
     }
   };
 
   const handleRestore = async (cpId: string, restorePlace: boolean) => {
+    opRef.current?.cancel();
+    const op = new CancelableOp("回滚存档点");
+    opRef.current = op;
     setBusyAction(`restore:${cpId}`);
     try {
-      const res = await api.restoreCheckpoint(cpId, { project_id: projectId, restore_place: restorePlace });
+      const res = await api.restoreCheckpoint(cpId, { project_id: projectId, restore_place: restorePlace }, op.control);
+      if (op.cancelled) return;
       await load();
       onRefreshDiff?.();
       onToast(res.notes?.[0] || `已回滚至存档点 ${cpId}`);
     } catch (e: any) {
+      if (op.cancelled || isAbortError(e)) return;
       onToast(`回滚失败：${e?.message || String(e)}`);
     } finally {
-      setBusyAction("");
+      if (opRef.current === op) opRef.current = null;
+      if (!op.cancelled) setBusyAction("");
     }
   };
 
@@ -105,6 +143,12 @@ export const WorkflowRunDrawer: React.FC<Props> = ({
       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
         <span style={{ fontSize: 13, fontWeight: 650 }}>运行记忆、存档点与验收日志</span>
         <div style={{ display: "flex", gap: 6 }}>
+          {busyAction !== "" && (
+            <button className="btn btn-danger-ghost btn-sm" onClick={handleStopBusy} title="手动停止当前运行操作">
+              <Square size={10} fill="currentColor" />
+              停止
+            </button>
+          )}
           <button className="btn btn-sm" onClick={handleCompact} disabled={busyAction !== ""}>
             {busyAction === "compact" ? <Loader2 size={11} className="spin" /> : <Sparkles size={11} />}
             压缩记忆

@@ -3,6 +3,7 @@ import type {
   CcSwitchStatus,
   ChatMessage,
   ContentClass,
+  CustomRule,
   DesktopAppInfo,
   DiffResponse,
   FileReadResult,
@@ -14,25 +15,91 @@ import type {
   ModelInfo,
   NetworkProxyStatus,
   ProxyNodesResponse,
+  QaModelReport,
+  QaScriptReport,
+  QaSecurityReport,
+  QaUiReport,
   SearchFileItem,
   Session,
   SessionMemory,
   SessionWorkflowState,
   Snapshot,
   SpatialPick,
+  StudioCompanionStatus,
   UpdaterState,
   UsageSnapshot,
   WorkflowCheckpoint,
   WorkerRole,
+  WorkerSandboxDiff,
   WorkerTask,
   WorkspaceFile,
 } from "./types";
 
-async function req<T>(url: string, init?: RequestInit): Promise<T> {
+export interface ReqControl {
+  signal?: AbortSignal;
+  opId?: string;
+}
+
+export class CancelableOp {
+  readonly id: string;
+  readonly label: string;
+  private readonly ac = new AbortController();
+  private _cancelled = false;
+
+  constructor(label = "op") {
+    this.label = label;
+    this.id = `op_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+  }
+
+  get signal(): AbortSignal {
+    return this.ac.signal;
+  }
+
+  get cancelled(): boolean {
+    return this._cancelled || this.ac.signal.aborted;
+  }
+
+  get control(): ReqControl {
+    return { signal: this.ac.signal, opId: this.id };
+  }
+
+  cancel(): void {
+    if (this._cancelled) return;
+    this._cancelled = true;
+    try {
+      this.ac.abort();
+    } catch {}
+    fetch(`/api/ops/${encodeURIComponent(this.id)}/cancel`, { method: "POST" }).catch(() => {});
+  }
+}
+
+export function isAbortError(err: any): boolean {
+  if (!err) return false;
+  if (err.name === "AbortError" || err.cancelled) return true;
+  const msg = String(err.message || err);
+  return msg.includes("aborted") || msg.includes("AbortError") || msg.includes("操作已手动停止");
+}
+
+function withCtrl(ctrl?: ReqControl): RequestInit & { opId?: string } {
+  return ctrl ? { signal: ctrl.signal, opId: ctrl.opId } : {};
+}
+
+async function req<T>(url: string, init?: RequestInit & { opId?: string }): Promise<T> {
+  const { opId, ...rest } = init || {};
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+    ...(opId ? { "X-Dreamcraft-Op-Id": opId } : {}),
+    ...((rest.headers as Record<string, string>) || {}),
+  };
   const res = await fetch(url, {
-    ...init,
-    headers: { "Content-Type": "application/json", ...(init?.headers || {}) },
+    ...rest,
+    headers,
   });
+  if (res.status === 499) {
+    const err = new Error("操作已手动停止");
+    err.name = "AbortError";
+    throw err;
+  }
   if (!res.ok) {
     let detail = `HTTP ${res.status}`;
     try {
@@ -53,19 +120,19 @@ export const api = {
 
   getModelsCatalog: (refresh = false) =>
     req<{ groups: ModelCatalogGroup[] }>(`/api/models/catalog${refresh ? "?refresh=true" : ""}`),
-  probeProvider: (payload: { protocol: string; base_url: string; api_key: string }) =>
+  probeProvider: (payload: { protocol: string; base_url: string; api_key: string }, ctrl?: ReqControl) =>
     req<{ ok: boolean; latencyMs: number; error?: string; models: Array<{ id: string; label: string }> }>(
       "/api/providers/probe",
-      { method: "POST", body: JSON.stringify(payload) }
+      { method: "POST", body: JSON.stringify(payload), ...withCtrl(ctrl) }
     ),
   getCcSwitchStatus: () => req<CcSwitchStatus>("/api/cc-switch/status"),
-  probeCcSwitch: (ccId: string) =>
+  probeCcSwitch: (ccId: string, ctrl?: ReqControl) =>
     req<{ ok: boolean; latencyMs: number; error?: string; models: Array<{ id: string; label: string }> }>(
       "/api/cc-switch/probe",
-      { method: "POST", body: JSON.stringify({ cc_id: ccId }) }
+      { method: "POST", body: JSON.stringify({ cc_id: ccId }), ...withCtrl(ctrl) }
     ),
-  importCcSwitch: () =>
-    req<{ ok: boolean; imported: number; config: AppConfig }>("/api/cc-switch/import", { method: "POST" }),
+  importCcSwitch: (ctrl?: ReqControl) =>
+    req<{ ok: boolean; imported: number; config: AppConfig }>("/api/cc-switch/import", { method: "POST", ...withCtrl(ctrl) }),
   getKnowledge: () => req<KnowledgeBundle>("/api/knowledge"),
   saveKnowledge: (payload: {
     modelingExperience?: string;
@@ -73,6 +140,23 @@ export const api = {
     verificationRules?: string;
     userMemory?: string;
   }) => req<KnowledgeBundle>("/api/knowledge", { method: "PUT", body: JSON.stringify(payload) }),
+  listRules: () => req<{ ok: boolean; rules: CustomRule[] }>("/api/rules"),
+  createRule: (payload: {
+    title: string;
+    content: string;
+    scope?: CustomRule["scope"];
+    enabled?: boolean;
+    priority?: number;
+  }) => req<{ ok: boolean; rule: CustomRule; rules: CustomRule[] }>("/api/rules", { method: "POST", body: JSON.stringify(payload) }),
+  updateRule: (ruleId: string, patch: Partial<Pick<CustomRule, "title" | "content" | "scope" | "enabled" | "priority">>) =>
+    req<{ ok: boolean; rule: CustomRule; rules: CustomRule[] }>(`/api/rules/${encodeURIComponent(ruleId)}`, {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    }),
+  deleteRule: (ruleId: string) =>
+    req<{ ok: boolean; deletedId: string; rules: CustomRule[] }>(`/api/rules/${encodeURIComponent(ruleId)}`, {
+      method: "DELETE",
+    }),
 
   getStudioStatus: () => req<{ ok: boolean; connected: boolean; studios: any[]; error?: string }>("/api/studio/status"),
 
@@ -89,16 +173,19 @@ export const api = {
     req<{ snapshots: Snapshot[] }>(`/api/snapshots${projectId ? `?project_id=${encodeURIComponent(projectId)}` : ""}`),
   getSnapshot: (snapshotId: string) =>
     req<{ snapshot: Snapshot; picks: SpatialPick[]; parentSnapshot: Snapshot | null }>(`/api/snapshots/${snapshotId}`),
-  captureStudio: (payload: {
-    project_id?: string;
-    session_id?: string;
-    title?: string;
-    parent_snapshot_id?: string;
-    restore_parent_camera?: boolean;
-    camera_preset?: string;
-    target_path?: string;
-    auto_decompose?: boolean;
-  }) => req<{ ok: boolean; snapshot: Snapshot }>("/api/snapshots/capture-studio", { method: "POST", body: JSON.stringify(payload) }),
+  captureStudio: (
+    payload: {
+      project_id?: string;
+      session_id?: string;
+      title?: string;
+      parent_snapshot_id?: string;
+      restore_parent_camera?: boolean;
+      camera_preset?: string;
+      target_path?: string;
+      auto_decompose?: boolean;
+    },
+    ctrl?: ReqControl
+  ) => req<{ ok: boolean; snapshot: Snapshot }>("/api/snapshots/capture-studio", { method: "POST", body: JSON.stringify(payload), ...withCtrl(ctrl) }),
   openAssetSnapshot: (projectId: string, relPath: string, title = "") =>
     req<{ ok: boolean; snapshot: Snapshot; contentClass: ContentClass; needsAutoDecompose: boolean }>("/api/snapshots/open-asset", {
       method: "POST",
@@ -121,45 +208,57 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ project_id: projectId, snapshot_id: snapshotId }),
     }),
-  auditLiveScene: (projectId?: string) =>
+  auditLiveScene: (projectId?: string, ctrl?: ReqControl) =>
     req<{ ok: boolean; audit: any }>(`/api/map-director/audit${projectId ? `?project_id=${encodeURIComponent(projectId)}` : ""}`, {
       method: "POST",
+      ...withCtrl(ctrl),
     }),
-  isolateRenderModel: (payload: {
-    project_id?: string;
-    target_path?: string;
-    query?: string;
-    source_snapshot_id?: string;
-    pick_id?: string;
-  }) =>
+  isolateRenderModel: (
+    payload: {
+      project_id?: string;
+      target_path?: string;
+      query?: string;
+      source_snapshot_id?: string;
+      pick_id?: string;
+    },
+    ctrl?: ReqControl
+  ) =>
     req<{ ok: boolean; sheet: Snapshot; views: Snapshot[]; isolation: Record<string, any> }>("/api/studio/isolate-render", {
       method: "POST",
       body: JSON.stringify(payload),
+      ...withCtrl(ctrl),
     }),
-  captureMotion: (payload: {
-    project_id?: string;
-    target_path?: string;
-    query?: string;
-    step_luau?: string;
-    frame_count?: number;
-    interval_sec?: number;
-    in_playtest?: boolean;
-    title?: string;
-  }) =>
+  captureMotion: (
+    payload: {
+      project_id?: string;
+      target_path?: string;
+      query?: string;
+      step_luau?: string;
+      frame_count?: number;
+      interval_sec?: number;
+      in_playtest?: boolean;
+      title?: string;
+    },
+    ctrl?: ReqControl
+  ) =>
     req<{ ok: boolean; anim: Snapshot; sheet: Snapshot; motion: Record<string, any> }>("/api/studio/capture-motion", {
       method: "POST",
       body: JSON.stringify(payload),
+      ...withCtrl(ctrl),
     }),
-  verifyGameplay: (payload: {
-    project_id?: string;
-    test_goal?: string;
-    navigate_to?: string;
-    key_actions?: Array<Record<string, any>>;
-    client_test_luau?: string;
-    server_test_luau?: string;
-    capture_motion?: boolean;
-    stop_after?: boolean;
-  }) =>
+  verifyGameplay: (
+    payload: {
+      project_id?: string;
+      test_goal?: string;
+      navigate_to?: string;
+      key_actions?: Array<Record<string, any>>;
+      client_test_luau?: string;
+      server_test_luau?: string;
+      capture_motion?: boolean;
+      stop_after?: boolean;
+    },
+    ctrl?: ReqControl
+  ) =>
     req<{
       ok: boolean;
       passed: boolean;
@@ -172,6 +271,7 @@ export const api = {
     }>("/api/studio/verify-gameplay", {
       method: "POST",
       body: JSON.stringify(payload),
+      ...withCtrl(ctrl),
     }),
   getSamStatus: () =>
     req<{
@@ -194,7 +294,8 @@ export const api = {
       pick_id?: string;
       prompt_points: Array<{ u: number; v: number; label: 1 | 0 }>;
       box?: number[] | null;
-    }
+    },
+    ctrl?: ReqControl
   ) =>
     req<{
       ok: boolean;
@@ -208,14 +309,14 @@ export const api = {
         decodeMs?: number;
       };
       pick?: SpatialPick | null;
-    }>(`/api/snapshots/${snapshotId}/segment-refine`, { method: "POST", body: JSON.stringify(payload) }),
-  decomposeSnapshot: (snapshotId: string, mode: "auto" | "sam_local" | "vlm_semantic" = "auto") =>
+    }>(`/api/snapshots/${snapshotId}/segment-refine`, { method: "POST", body: JSON.stringify(payload), ...withCtrl(ctrl) }),
+  decomposeSnapshot: (snapshotId: string, mode: "auto" | "sam_local" | "vlm_semantic" = "auto", ctrl?: ReqControl) =>
     req<{ ok: boolean; vlmCount: number; engine?: string; snapshot: Snapshot }>(
       `/api/snapshots/${snapshotId}/decompose?mode=${encodeURIComponent(mode)}`,
-      { method: "POST" }
+      { method: "POST", ...withCtrl(ctrl) }
     ),
-  pickSnapshot: (snapshotId: string, payload: { u: number; v: number; box?: number[] | null; radius?: number }) =>
-    req<{ ok: boolean; pick: SpatialPick }>(`/api/snapshots/${snapshotId}/pick`, { method: "POST", body: JSON.stringify(payload) }),
+  pickSnapshot: (snapshotId: string, payload: { u: number; v: number; box?: number[] | null; radius?: number }, ctrl?: ReqControl) =>
+    req<{ ok: boolean; pick: SpatialPick }>(`/api/snapshots/${snapshotId}/pick`, { method: "POST", body: JSON.stringify(payload), ...withCtrl(ctrl) }),
   uploadPastedImage: (projectId: string, dataUrl: string, title = "粘贴参考图") =>
     req<{ ok: boolean; snapshot: Snapshot; pick: SpatialPick }>("/api/snapshots/upload-image", {
       method: "POST",
@@ -234,10 +335,11 @@ export const api = {
 
   listModels: (projectId?: string) =>
     req<{ models: ModelInfo[] }>(`/api/models${projectId ? `?project_id=${encodeURIComponent(projectId)}` : ""}`),
-  pickModel3D: (payload: Record<string, any>) =>
+  pickModel3D: (payload: Record<string, any>, ctrl?: ReqControl) =>
     req<{ ok: boolean; snapshot: Snapshot; pick: SpatialPick }>("/api/models/pick", {
       method: "POST",
       body: JSON.stringify(payload),
+      ...withCtrl(ctrl),
     }),
 
   listFiles: (path = ".", projectId?: string) =>
@@ -273,15 +375,19 @@ export const api = {
       method: "PATCH",
       body: JSON.stringify({ project_id: projectId, step_id: stepId, status }),
     }),
-  planFeatureBuild: (payload: {
-    project_id?: string;
-    goal: string;
-    summary?: string;
-    mode?: "append" | "replace_pending";
-  }) =>
+  planFeatureBuild: (
+    payload: {
+      project_id?: string;
+      goal: string;
+      summary?: string;
+      mode?: "append" | "replace_pending";
+    },
+    ctrl?: ReqControl
+  ) =>
     req<{ ok: boolean; addedSteps: any[]; builds: GenexState["builds"]; stats: Record<string, number> }>("/api/builds/plan", {
       method: "POST",
       body: JSON.stringify(payload),
+      ...withCtrl(ctrl),
     }),
   upsertBuildStep: (payload: {
     project_id?: string;
@@ -325,6 +431,7 @@ export const api = {
     title?: string;
     provider?: string;
     model?: string;
+    isolated?: boolean;
   }) => req<{ ok: boolean; worker: WorkerTask }>("/api/workers", { method: "POST", body: JSON.stringify(payload) }),
   replyWorker: (workerId: string, answer: string) =>
     req<{ ok: boolean; worker: WorkerTask }>(`/api/workers/${encodeURIComponent(workerId)}/reply`, {
@@ -333,6 +440,19 @@ export const api = {
     }),
   cancelWorker: (workerId: string) =>
     req<{ ok: boolean; worker: WorkerTask }>(`/api/workers/${encodeURIComponent(workerId)}/cancel`, { method: "POST" }),
+  cancelAllWorkers: () => req<{ ok: boolean }>("/api/workers/cancel-all", { method: "POST" }),
+  getWorkerSandboxDiff: (workerId: string, ctrl?: ReqControl) =>
+    req<WorkerSandboxDiff>(`/api/workers/${encodeURIComponent(workerId)}/sandbox-diff`, withCtrl(ctrl)),
+  mergeWorkerSandbox: (workerId: string, ctrl?: ReqControl) =>
+    req<{ ok: boolean; mergedCount: number; mergedFiles: string[]; deletedFiles: string[]; worker: WorkerTask }>(
+      `/api/workers/${encodeURIComponent(workerId)}/merge`,
+      { method: "POST", ...withCtrl(ctrl) }
+    ),
+  discardWorkerSandbox: (workerId: string, ctrl?: ReqControl) =>
+    req<{ ok: boolean; worker: WorkerTask }>(`/api/workers/${encodeURIComponent(workerId)}/discard`, {
+      method: "POST",
+      ...withCtrl(ctrl),
+    }),
   deleteWorker: (workerId: string) =>
     req<{ ok: boolean }>(`/api/workers/${encodeURIComponent(workerId)}`, { method: "DELETE" }),
 
@@ -353,26 +473,29 @@ export const api = {
       `/api/sessions/${encodeURIComponent(sessionId)}/steer`,
       { method: "POST", body: JSON.stringify({ message }) }
     ),
-  compactSession: (sessionId: string) =>
+  compactSession: (sessionId: string, ctrl?: ReqControl) =>
     req<{ ok: boolean; memory: SessionMemory }>(`/api/sessions/${encodeURIComponent(sessionId)}/compact`, {
       method: "POST",
+      ...withCtrl(ctrl),
     }),
   getSessionWorkflow: (sessionId: string) =>
     req<SessionWorkflowState>(`/api/sessions/${encodeURIComponent(sessionId)}/workflow`),
-  createCheckpoint: (payload: { project_id?: string; session_id?: string; label?: string; save_studio?: boolean }) =>
+  createCheckpoint: (payload: { project_id?: string; session_id?: string; label?: string; save_studio?: boolean }, ctrl?: ReqControl) =>
     req<{ ok: boolean; checkpoint: WorkflowCheckpoint }>("/api/checkpoints", {
       method: "POST",
       body: JSON.stringify(payload),
+      ...withCtrl(ctrl),
     }),
-  restoreCheckpoint: (checkpointId: string, payload: { project_id?: string; restore_place?: boolean } = {}) =>
+  restoreCheckpoint: (checkpointId: string, payload: { project_id?: string; restore_place?: boolean } = {}, ctrl?: ReqControl) =>
     req<{ ok: boolean; checkpoint: WorkflowCheckpoint; restoredFiles: string[]; notes: string[] }>(
       `/api/checkpoints/${encodeURIComponent(checkpointId)}/restore`,
-      { method: "POST", body: JSON.stringify(payload) }
+      { method: "POST", body: JSON.stringify(payload), ...withCtrl(ctrl) }
     ),
-  runVisualCritic: (payload: { project_id?: string; snapshot_id: string; goal?: string }) =>
+  runVisualCritic: (payload: { project_id?: string; snapshot_id: string; goal?: string }, ctrl?: ReqControl) =>
     req<{ ok: boolean; critic: Record<string, any> }>("/api/workflow/critic", {
       method: "POST",
       body: JSON.stringify(payload),
+      ...withCtrl(ctrl),
     }),
 
   // GitCode Auto-Updater & Network Proxy / Clash Node APIs
@@ -383,17 +506,68 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ group, node }),
     }),
-  testProxyDelays: (group: string, nodes?: string[]) =>
+  testProxyDelays: (group: string, nodes?: string[], ctrl?: ReqControl) =>
     req<{ ok: boolean; group: string; delays: Record<string, number>; error?: string }>("/api/network/proxy/test-delay", {
       method: "POST",
       body: JSON.stringify({ group, nodes }),
+      ...withCtrl(ctrl),
     }),
   getUpdaterStatus: () => req<UpdaterState>("/api/updater/status"),
-  checkUpdates: (payload?: { repo_url?: string; token?: string; branch?: string; include_prerelease?: boolean }) =>
+  checkUpdates: (payload?: { repo_url?: string; token?: string; branch?: string; include_prerelease?: boolean }, ctrl?: ReqControl) =>
     req<UpdaterState>("/api/updater/check", {
       method: "POST",
       body: JSON.stringify(payload || {}),
+      ...withCtrl(ctrl),
     }),
   applyUpdate: () => req<UpdaterState>("/api/updater/apply", { method: "POST" }),
+  cancelUpdate: () => req<UpdaterState>("/api/updater/cancel", { method: "POST" }),
   restartForUpdate: () => req<{ ok: boolean; restarting?: boolean; message?: string; error?: string }>("/api/updater/restart", { method: "POST" }),
+
+  // Multi-Platform QA Endpoints (Scripts / 3D Models / Anti-Cheat Security)
+  qaCheckScripts: (payload: { project_id?: string; all_files?: boolean; changed_files?: string[] }, ctrl?: ReqControl) =>
+    req<QaScriptReport>("/api/qa/check-scripts", {
+      method: "POST",
+      body: JSON.stringify(payload),
+      ...withCtrl(ctrl),
+    }),
+  qaInstallScriptTools: (payload: { project_id?: string; tools?: string[] } = {}, ctrl?: ReqControl) =>
+    req<{ ok: boolean; installed: string[]; failed: Array<{ tool: string; error: string }>; summary: string }>("/api/qa/install-script-tools", {
+      method: "POST",
+      body: JSON.stringify(payload),
+      ...withCtrl(ctrl),
+    }),
+  qaCheckModel: (payload: { project_id?: string; path?: string; max_triangles?: number; max_texture_side?: number }, ctrl?: ReqControl) =>
+    req<QaModelReport>("/api/qa/check-model", {
+      method: "POST",
+      body: JSON.stringify(payload),
+      ...withCtrl(ctrl),
+    }),
+  qaCheckSecurity: (payload: { project_id?: string; max_remotes?: number; stop_after?: boolean }, ctrl?: ReqControl) =>
+    req<QaSecurityReport>("/api/qa/check-security", {
+      method: "POST",
+      body: JSON.stringify(payload),
+      ...withCtrl(ctrl),
+    }),
+  qaCheckUi: (payload: { project_id?: string }, ctrl?: ReqControl) =>
+    req<QaUiReport>("/api/qa/check-ui", {
+      method: "POST",
+      body: JSON.stringify(payload),
+      ...withCtrl(ctrl),
+    }),
+
+  // Open-Source Roblox Studio Companion Plugin
+  getStudioCompanionStatus: () => req<StudioCompanionStatus>("/api/studio/companion/status"),
+  installStudioCompanion: (ctrl?: ReqControl) =>
+    req<StudioCompanionStatus>("/api/studio/companion/install", { method: "POST", ...withCtrl(ctrl) }),
+  uninstallStudioCompanion: (ctrl?: ReqControl) =>
+    req<StudioCompanionStatus>("/api/studio/companion/uninstall", { method: "POST", ...withCtrl(ctrl) }),
+
+  // Unified Operation Cancel API
+  cancelOp: (opId: string) =>
+    req<{ ok: boolean; cancelled: boolean }>(`/api/ops/${encodeURIComponent(opId)}/cancel`, { method: "POST" }),
+  cancelAllOps: (opts?: { stop_workers?: boolean; stop_playtest?: boolean }) =>
+    req<{ ok: boolean; cancelledCount: number }>(
+      `/api/ops/cancel-all?stop_workers=${opts?.stop_workers ? "true" : "false"}&stop_playtest=${opts?.stop_playtest ? "true" : "false"}`,
+      { method: "POST" }
+    ),
 };

@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   CheckCircle2,
   Circle,
@@ -6,10 +6,11 @@ import {
   Play,
   Plus,
   RefreshCw,
+  Square,
   Trash2,
   XCircle,
 } from "lucide-react";
-import { api } from "../api";
+import { api, CancelableOp, isAbortError, type ReqControl } from "../api";
 
 interface BuildStepItem {
   id?: string;
@@ -31,8 +32,9 @@ interface Props {
   };
   onRefresh: () => void;
   onToggleStep: (stepId: string, curStatus: string) => void;
-  onStartFeatureBuild: (goal: string, planOnly?: boolean) => void;
+  onStartFeatureBuild: (goal: string, planOnly?: boolean, ctrl?: ReqControl) => Promise<void> | void;
   onResumeBuild: () => void;
+  onStopBuild?: () => void;
   onRunStep: (step: BuildStepItem) => void;
   onDeleteStep: (stepId: string) => void;
   onImportProof: (relPath: string, name: string) => void;
@@ -46,12 +48,16 @@ export const BuildsDrawer: React.FC<Props> = ({
   onToggleStep,
   onStartFeatureBuild,
   onResumeBuild,
+  onStopBuild,
   onRunStep,
   onDeleteStep,
   onImportProof,
 }) => {
   const [goalInput, setGoalInput] = useState("");
   const [planningOnly, setPlanningOnly] = useState(false);
+  const planOpRef = useRef<CancelableOp | null>(null);
+
+  useEffect(() => () => planOpRef.current?.cancel(), []);
 
   const stats = useMemo(() => {
     const steps = builds.steps || [];
@@ -69,14 +75,19 @@ export const BuildsDrawer: React.FC<Props> = ({
     if (!trimmed) return;
     if (!planOnly && sending) return;
     if (planOnly) {
+      planOpRef.current?.cancel();
+      const op = new CancelableOp("拆解功能清单");
+      planOpRef.current = op;
       setPlanningOnly(true);
       try {
-        await onStartFeatureBuild(trimmed, true);
-        setGoalInput("");
-      } catch {
+        await onStartFeatureBuild(trimmed, true, op.control);
+        if (!op.cancelled) setGoalInput("");
+      } catch (e: any) {
+        if (op.cancelled || isAbortError(e)) return;
         // Error toast handled by parent
       } finally {
-        setPlanningOnly(false);
+        if (planOpRef.current === op) planOpRef.current = null;
+        if (!op.cancelled) setPlanningOnly(false);
       }
       return;
     }
@@ -95,10 +106,18 @@ export const BuildsDrawer: React.FC<Props> = ({
           </span>
         </div>
         <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-          {stats.next && (
+          {sending && onStopBuild && (
+            <button
+              className="btn btn-danger-ghost btn-sm"
+              onClick={onStopBuild}
+              title="立即手动停止正在运行的功能构建与实机验收"
+            >
+              <Square size={10} fill="currentColor" /> 停止构建
+            </button>
+          )}
+          {stats.next && !sending && (
             <button
               className="btn btn-primary btn-sm"
-              disabled={sending}
               onClick={onResumeBuild}
               title={`从「${stats.next.title}」起持续推进剩余未完成项并自动验收打勾`}
             >
@@ -131,27 +150,56 @@ export const BuildsDrawer: React.FC<Props> = ({
               }
             }}
           />
-          <button
-            type="button"
-            className="btn btn-sm"
-            style={{ height: 30 }}
-            disabled={!goalInput.trim() || planningOnly}
-            onClick={() => handleCreate(true)}
-            title="只拆解加入清单，稍后再点执行"
-          >
-            {planningOnly ? <Loader2 size={11} className="spin" /> : <Plus size={12} />}
-            仅拆解
-          </button>
-          <button
-            type="button"
-            className="btn btn-primary btn-sm"
-            style={{ height: 30 }}
-            disabled={!goalInput.trim() || sending}
-            onClick={() => handleCreate(false)}
-            title="拆解并立刻以「持续」模式开始构建与验收"
-          >
-            <Play size={11} fill="currentColor" /> 构建
-          </button>
+          {planningOnly ? (
+            <button
+              type="button"
+              className="btn btn-danger-ghost btn-sm"
+              style={{ height: 30 }}
+              onClick={() => {
+                planOpRef.current?.cancel();
+                planOpRef.current = null;
+                setPlanningOnly(false);
+              }}
+              title="手动停止拆解"
+            >
+              <Square size={10} fill="currentColor" />
+              停止
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="btn btn-sm"
+              style={{ height: 30 }}
+              disabled={!goalInput.trim()}
+              onClick={() => handleCreate(true)}
+              title="只拆解加入清单，稍后再点执行"
+            >
+              <Plus size={12} />
+              仅拆解
+            </button>
+          )}
+          {sending && onStopBuild ? (
+            <button
+              type="button"
+              className="btn btn-danger-ghost btn-sm"
+              style={{ height: 30 }}
+              onClick={onStopBuild}
+              title="立即手动停止当前构建"
+            >
+              <Square size={10} fill="currentColor" /> 停止
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="btn btn-primary btn-sm"
+              style={{ height: 30 }}
+              disabled={!goalInput.trim() || sending}
+              onClick={() => handleCreate(false)}
+              title="拆解并立刻以「持续」模式开始构建与验收"
+            >
+              <Play size={11} fill="currentColor" /> 构建
+            </button>
+          )}
         </div>
       </div>
 

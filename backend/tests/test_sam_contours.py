@@ -134,51 +134,69 @@ class TestSamAndStudioRayGridContours(unittest.TestCase):
                     self.assertIn(r.get("source"), ("studio_ray_sam", "studio_raycast"))
 
     def test_fastapi_sam_status_and_segment_refine_endpoint(self) -> None:
-        app = create_app()
-        client = TestClient(app)
-        r_st = client.get("/api/vision/sam-status")
-        self.assertEqual(r_st.status_code, 200)
-        body = r_st.json()
-        self.assertTrue(body["ok"])
-        self.assertTrue(body["ready"])
-
-        # Upload a synthetic image, run local SAM decompose, pick, then refine with +/- points
         import base64
-        import io
+        from unittest.mock import patch
+
+        from gas.config import ConfigStore
+        from gas.db import StudioDB
 
         with tempfile.TemporaryDirectory() as td:
-            img_path = _make_scene_image(pathlib.Path(td) / "up.png")
-            b64 = base64.b64encode(img_path.read_bytes()).decode("ascii")
-            r_up = client.post(
-                "/api/snapshots/upload-image",
-                json={"data_url": f"data:image/png;base64,{b64}", "title": "test_sam_scene"},
+            td_p = pathlib.Path(td)
+            proj_dir = td_p / "proj"
+            proj_dir.mkdir(parents=True)
+            cfg_store = ConfigStore(td_p / "config.json")
+            cfg_store.save(
+                {
+                    "activeProjectId": "sam_test_proj",
+                    "projects": [{"id": "sam_test_proj", "name": "SamTest", "root": str(proj_dir), "kind": "roblox"}],
+                }
             )
-            self.assertEqual(r_up.status_code, 200)
-            snap_id = r_up.json()["snapshot"]["id"]
-            pick_id = r_up.json()["pick"]["id"]
+            db = StudioDB(td_p / "studio.sqlite3")
+            snap_tmp = td_p / "snapshots"
+            snap_tmp.mkdir(parents=True)
 
-            r_dec = client.post(f"/api/snapshots/{snap_id}/decompose?mode=auto")
-            self.assertEqual(r_dec.status_code, 200)
-            dec_json = r_dec.json()
-            self.assertEqual(dec_json["engine"], "mobilesam_onnx")
-            self.assertGreaterEqual(len(dec_json["snapshot"]["regions"]), 2)
+            with patch("gas.app.SNAPSHOTS_DIR", snap_tmp), patch("gas.engines.spatial_studio.SNAPSHOTS_DIR", snap_tmp):
+                app = create_app(config_store=cfg_store, db=db)
+                client = TestClient(app)
+                r_st = client.get("/api/vision/sam-status")
+                self.assertEqual(r_st.status_code, 200)
+                body = r_st.json()
+                self.assertTrue(body["ok"])
+                self.assertTrue(body["ready"])
 
-            r_ref = client.post(
-                f"/api/snapshots/{snap_id}/segment-refine",
-                json={
-                    "pick_id": pick_id,
-                    "prompt_points": [
-                        {"u": 0.34, "v": 0.45, "label": 1},
-                        {"u": 0.74, "v": 0.42, "label": 0},
-                    ],
-                },
-            )
-            self.assertEqual(r_ref.status_code, 200)
-            ref_json = r_ref.json()
-            self.assertTrue(ref_json["ok"])
-            self.assertGreater(len(ref_json["silhouette"]["polygons"]), 0)
-            self.assertEqual(ref_json["pick"]["id"], pick_id)
-            self.assertEqual(len(ref_json["pick"]["anchor"]["promptPoints"]), 2)
+                # Upload a synthetic image, run local SAM decompose, pick, then refine with +/- points
+                img_path = _make_scene_image(td_p / "up.png")
+                b64 = base64.b64encode(img_path.read_bytes()).decode("ascii")
+                r_up = client.post(
+                    "/api/snapshots/upload-image",
+                    json={"data_url": f"data:image/png;base64,{b64}", "title": "test_sam_scene"},
+                )
+                self.assertEqual(r_up.status_code, 200)
+                snap_id = r_up.json()["snapshot"]["id"]
+                pick_id = r_up.json()["pick"]["id"]
+
+                r_dec = client.post(f"/api/snapshots/{snap_id}/decompose?mode=auto")
+                self.assertEqual(r_dec.status_code, 200)
+                dec_json = r_dec.json()
+                self.assertEqual(dec_json["engine"], "mobilesam_onnx")
+                self.assertGreaterEqual(len(dec_json["snapshot"]["regions"]), 2)
+
+                r_ref = client.post(
+                    f"/api/snapshots/{snap_id}/segment-refine",
+                    json={
+                        "pick_id": pick_id,
+                        "prompt_points": [
+                            {"u": 0.34, "v": 0.45, "label": 1},
+                            {"u": 0.74, "v": 0.42, "label": 0},
+                        ],
+                    },
+                )
+                self.assertEqual(r_ref.status_code, 200)
+                ref_json = r_ref.json()
+                self.assertTrue(ref_json["ok"])
+                self.assertGreater(len(ref_json["silhouette"]["polygons"]), 0)
+                self.assertEqual(ref_json["pick"]["id"], pick_id)
+                self.assertEqual(len(ref_json["pick"]["anchor"]["promptPoints"]), 2)
 
 
 if __name__ == "__main__":

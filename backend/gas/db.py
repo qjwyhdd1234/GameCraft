@@ -122,6 +122,10 @@ class StudioDB:
                 CREATE INDEX IF NOT EXISTS idx_journal_session ON run_journal(session_id, created_at);
                 """
             )
+            # Non-breaking migration: add meta_json to messages for persisted turn telemetry/thinking
+            cols = {row[1] for row in con.execute("PRAGMA table_info(messages)").fetchall()}
+            if "meta_json" not in cols:
+                con.execute("ALTER TABLE messages ADD COLUMN meta_json TEXT NOT NULL DEFAULT '{}'")
             con.commit()
 
     # -- Sessions --
@@ -195,14 +199,15 @@ class StudioDB:
         tool_events: list[dict[str, Any]] | None = None,
         snapshot_id: str = "",
         pick_ids: list[str] | None = None,
+        meta: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         mid = str(uuid.uuid4())
         now = _now_iso()
         with closing(self._connect()) as con:
             con.execute(
                 """INSERT INTO messages
-                   (id, session_id, role, content, tool_events_json, snapshot_id, pick_ids_json, created_at)
-                   VALUES (?,?,?,?,?,?,?,?)""",
+                   (id, session_id, role, content, tool_events_json, snapshot_id, pick_ids_json, meta_json, created_at)
+                   VALUES (?,?,?,?,?,?,?,?,?)""",
                 (
                     mid,
                     session_id,
@@ -211,6 +216,7 @@ class StudioDB:
                     json.dumps(tool_events or [], ensure_ascii=False),
                     snapshot_id or "",
                     json.dumps(pick_ids or [], ensure_ascii=False),
+                    json.dumps(meta or {}, ensure_ascii=False),
                     now,
                 ),
             )
@@ -220,8 +226,10 @@ class StudioDB:
 
     def _hydrate_message(self, row: sqlite3.Row) -> dict[str, Any]:
         d = dict(row)
+        d.pop("_rid", None)
         d["tool_events"] = json.loads(d.pop("tool_events_json") or "[]")
         d["pick_ids"] = json.loads(d.pop("pick_ids_json") or "[]")
+        d["meta"] = json.loads(d.pop("meta_json", "{}") or "{}")
         return d
 
     def get_message(self, message_id: str) -> dict[str, Any] | None:
@@ -229,10 +237,20 @@ class StudioDB:
             row = con.execute("SELECT * FROM messages WHERE id = ?", (message_id,)).fetchone()
         return self._hydrate_message(row) if row else None
 
+    def count_messages(self, session_id: str) -> int:
+        with closing(self._connect()) as con:
+            row = con.execute("SELECT COUNT(*) FROM messages WHERE session_id = ?", (session_id,)).fetchone()
+        return int(row[0]) if row else 0
+
     def list_messages(self, session_id: str, limit: int = 100) -> list[dict[str, Any]]:
         with closing(self._connect()) as con:
             rows = con.execute(
-                "SELECT * FROM messages WHERE session_id = ? ORDER BY created_at ASC, rowid ASC LIMIT ?",
+                """SELECT * FROM (
+                       SELECT *, rowid AS _rid FROM messages
+                       WHERE session_id = ?
+                       ORDER BY created_at DESC, rowid DESC
+                       LIMIT ?
+                   ) ORDER BY created_at ASC, _rid ASC""",
                 (session_id, limit),
             ).fetchall()
         return [self._hydrate_message(r) for r in rows]

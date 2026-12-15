@@ -3,9 +3,11 @@ import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 import {
+  AlertTriangle,
   ArrowLeft,
   ArrowUp,
   Box,
+  CheckCircle2,
   Crosshair,
   Grid,
   Layers,
@@ -15,10 +17,13 @@ import {
   RotateCcw,
   RotateCw,
   Send,
+  ShieldCheck,
+  Sparkles,
+  Square,
   X,
 } from "lucide-react";
-import { api } from "../api";
-import type { AttachedPickDraft, ModelInfo, Snapshot } from "../types";
+import { api, CancelableOp, isAbortError } from "../api";
+import type { AttachedPickDraft, ModelInfo, QaModelReport, Snapshot } from "../types";
 
 interface Props {
   projectId: string;
@@ -27,6 +32,7 @@ interface Props {
   onBackToLibrary?: () => void;
   onAttachPick: (draft: AttachedPickDraft) => void;
   onQuickSendPick: (draft: AttachedPickDraft, prompt: string) => void;
+  onSendPrompt?: (prompt: string) => void;
   onSnapshotCreated: (snap: Snapshot) => void;
   onToast: (msg: string) => void;
 }
@@ -47,6 +53,7 @@ export const ModelViewer3D: React.FC<Props> = ({
   onBackToLibrary,
   onAttachPick,
   onQuickSendPick,
+  onSendPrompt,
   onSnapshotCreated,
   onToast,
 }) => {
@@ -66,6 +73,11 @@ export const ModelViewer3D: React.FC<Props> = ({
   const [animPlaying, setAnimPlaying] = useState(true);
   const [animSpeed, setAnimSpeed] = useState(1);
   const [autoTurntable, setAutoTurntable] = useState(false);
+  const [qaChecking, setQaChecking] = useState(false);
+  const [qaReport, setQaReport] = useState<QaModelReport | null>(null);
+  const qaOpRef = useRef<CancelableOp | null>(null);
+  const pickOpRef = useRef<CancelableOp | null>(null);
+  const glbLoadCancelRef = useRef<(() => void) | null>(null);
 
   const mountRef = useRef<HTMLDivElement | null>(null);
   const rendererRef = useRef<THREE.WebGLRenderer | null>(null);
@@ -80,9 +92,11 @@ export const ModelViewer3D: React.FC<Props> = ({
   const animPlayingRef = useRef(true);
   const animSpeedRef = useRef(1);
   const autoTurntableRef = useRef(false);
+  const wireframeRef = useRef(wireframe);
   animPlayingRef.current = animPlaying;
   animSpeedRef.current = animSpeed;
   autoTurntableRef.current = autoTurntable;
+  wireframeRef.current = wireframe;
   const modelMetricsRef = useRef<{ dist: number; targetY: number }>({ dist: 5, targetY: 1 });
   const meshesRef = useRef<THREE.Mesh[]>([]);
   const highlightedRef = useRef<THREE.Mesh | null>(null);
@@ -328,7 +342,7 @@ export const ModelViewer3D: React.FC<Props> = ({
               const origMat = node.material;
               node.material = origMat.clone();
               origMat.dispose();
-              if ("wireframe" in node.material) node.material.wireframe = wireframe;
+              if ("wireframe" in node.material) node.material.wireframe = wireframeRef.current;
             }
             foundMeshes.push(node);
             const mb = new THREE.Box3().setFromObject(node);
@@ -367,10 +381,59 @@ export const ModelViewer3D: React.FC<Props> = ({
         setLoadingGlb(false);
       }
     );
+    glbLoadCancelRef.current = () => {
+      cancelled = true;
+      setLoadingGlb(false);
+      onToast("已取消加载 3D 模型");
+    };
     return () => {
       cancelled = true;
+      glbLoadCancelRef.current = null;
     };
   }, [selectedPath, projectId]);
+
+  useEffect(
+    () => () => {
+      qaOpRef.current?.cancel();
+      pickOpRef.current?.cancel();
+    },
+    []
+  );
+
+  useEffect(() => {
+    qaOpRef.current?.cancel();
+    qaOpRef.current = null;
+    setQaChecking(false);
+    setQaReport(null);
+  }, [selectedPath]);
+
+  const handleStopModelPreflight = () => {
+    qaOpRef.current?.cancel();
+    qaOpRef.current = null;
+    setQaChecking(false);
+    onToast("已手动停止 3D 模型安检");
+  };
+
+  const handleModelPreflight = async () => {
+    if (!selectedPath) return;
+    qaOpRef.current?.cancel();
+    const op = new CancelableOp("3D模型安检");
+    qaOpRef.current = op;
+    setQaChecking(true);
+    setErrMsg("");
+    try {
+      const rep = await api.qaCheckModel({ project_id: projectId, path: selectedPath }, op.control);
+      if (op.cancelled) return;
+      setQaReport(rep);
+      onToast(rep.summary);
+    } catch (e: any) {
+      if (op.cancelled || isAbortError(e)) return;
+      setErrMsg(e?.message || "3D 模型入库安检失败");
+    } finally {
+      if (qaOpRef.current === op) qaOpRef.current = null;
+      if (!op.cancelled) setQaChecking(false);
+    }
+  };
 
   const handleCanvasPointerDown = (e: React.PointerEvent) => {
     pointerDownPos.current = { x: e.clientX, y: e.clientY };
@@ -417,25 +480,32 @@ export const ModelViewer3D: React.FC<Props> = ({
 
   const commitPick = async (sendPrompt?: string) => {
     if (!selectedPath || !hitState || !rendererRef.current || !sceneRef.current || !cameraRef.current) return;
+    pickOpRef.current?.cancel();
+    const op = new CancelableOp("保存3D部件锚点");
+    pickOpRef.current = op;
     setSavingPick(true);
     setErrMsg("");
     try {
       rendererRef.current.render(sceneRef.current, cameraRef.current);
       const dataUrl = rendererRef.current.domElement.toDataURL("image/png");
       const cam = cameraRef.current;
-      const res = await api.pickModel3D({
-        project_id: projectId,
-        model_rel_path: selectedPath,
-        screenshot_data_url: dataUrl,
-        u: hitState.uv[0],
-        v: hitState.uv[1],
-        hit_mesh_name: hitState.meshName,
-        local_point: hitState.localPoint,
-        local_normal: hitState.localNormal,
-        hit_bbox: hitState.bounds,
-        all_parts: subParts,
-        camera_state: { pos: cam.position.toArray(), fov: cam.fov },
-      });
+      const res = await api.pickModel3D(
+        {
+          project_id: projectId,
+          model_rel_path: selectedPath,
+          screenshot_data_url: dataUrl,
+          u: hitState.uv[0],
+          v: hitState.uv[1],
+          hit_mesh_name: hitState.meshName,
+          local_point: hitState.localPoint,
+          local_normal: hitState.localNormal,
+          hit_bbox: hitState.bounds,
+          all_parts: subParts,
+          camera_state: { pos: cam.position.toArray(), fov: cam.fov },
+        },
+        op.control
+      );
+      if (op.cancelled) return;
       onSnapshotCreated(res.snapshot);
       const draft: AttachedPickDraft = {
         pick: res.pick,
@@ -449,9 +519,11 @@ export const ModelViewer3D: React.FC<Props> = ({
         onToast(`已锁定 3D 部件 ${hitState.meshName} 并挂载到对话`);
       }
     } catch (e: any) {
+      if (op.cancelled || isAbortError(e)) return;
       setErrMsg(e?.message || "保存 3D 部件锚点失败");
     } finally {
-      setSavingPick(false);
+      if (pickOpRef.current === op) pickOpRef.current = null;
+      if (!op.cancelled) setSavingPick(false);
     }
   };
 
@@ -498,8 +570,16 @@ export const ModelViewer3D: React.FC<Props> = ({
         </div>
 
         {loadingGlb && (
-          <div style={{ position: "absolute", inset: 0, display: "flex", alignItems: "center", justifyContent: "center", background: "rgba(9,10,13,0.65)", gap: 8, fontWeight: 600 }}>
-            <Loader2 size={16} className="spin" /> 正在加载 3D 网格…
+          <div style={{ position: "absolute", inset: 0, display: "flex", alignItems: "center", justifyContent: "center", background: "rgba(9,10,13,0.65)", gap: 10, fontWeight: 600 }}>
+            <Loader2 size={16} className="spin" />
+            <span>正在加载 3D 网格…</span>
+            <button
+              type="button"
+              className="btn btn-danger-ghost btn-sm"
+              onClick={() => glbLoadCancelRef.current?.()}
+            >
+              <Square size={10} fill="currentColor" /> 取消加载
+            </button>
           </div>
         )}
 
@@ -523,6 +603,26 @@ export const ModelViewer3D: React.FC<Props> = ({
           >
             <RotateCw size={12} /> 360°旋转
           </button>
+          <div className="divider-v" />
+          {qaChecking ? (
+            <button
+              className="hud-btn stop-active"
+              onClick={handleStopModelPreflight}
+              title="点击手动停止 3D 模型安检"
+            >
+              <Square size={10} fill="currentColor" /> 停止安检
+            </button>
+          ) : (
+            <button
+              className={`hud-btn ${qaReport ? (qaReport.passed ? "active" : "") : ""}`}
+              disabled={!selectedPath}
+              onClick={handleModelPreflight}
+              title="检查面数预算、封闭体流形、材质槽、骨骼权重与贴图尺寸"
+            >
+              <ShieldCheck size={12} />
+              入库安检
+            </button>
+          )}
           {animClips.length > 0 && (
             <>
               <div className="divider-v" />
@@ -571,6 +671,59 @@ export const ModelViewer3D: React.FC<Props> = ({
           )}
         </div>
 
+        {/* Floating Single-Model Preflight Result Card */}
+        {qaReport && (
+          <div className={`model-qa-card ${qaReport.passed ? "pass" : "fail"}`}>
+            <div className="model-qa-head">
+              <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+                {qaReport.passed ? (
+                  <CheckCircle2 size={14} color="var(--green)" />
+                ) : (
+                  <AlertTriangle size={14} color="var(--pin)" />
+                )}
+                <span style={{ fontWeight: 650, fontSize: 12 }}>
+                  {qaReport.passed ? "入库预检通过" : `阻断 ${qaReport.errorCount || 1} 项`}
+                </span>
+              </div>
+              <button className="btn btn-ghost btn-icon sm" onClick={() => setQaReport(null)}>
+                <X size={12} />
+              </button>
+            </div>
+            {qaReport.metrics && (
+              <div className="model-qa-metrics mono">
+                <span>面数 {(qaReport.metrics.triangles || 0).toLocaleString()}/{(qaReport.metrics.triangleLimit || 20000).toLocaleString()}</span>
+                <span>{qaReport.metrics.watertight ? "封闭体 ✓" : `开放边 ${qaReport.metrics.openBoundaryEdges || 0}`}</span>
+                <span>材质槽 {qaReport.metrics.maxMaterialsPerMesh ?? 0}</span>
+                {qaReport.metrics.maxTextureSide ? <span>贴图 {qaReport.metrics.maxTextureSide}px</span> : null}
+              </div>
+            )}
+            {(qaReport.issues || []).length > 0 && (
+              <div className="model-qa-issues">
+                {qaReport.issues.slice(0, 5).map((iss, idx) => (
+                  <div key={idx} className={`qa-finding-item ${iss.severity === "error" ? "error" : "warn"}`}>
+                    <span className={`qa-sev-badge ${iss.severity === "error" ? "error" : "warn"}`}>
+                      {iss.severity === "error" ? "阻断" : "建议"}
+                    </span>
+                    <span className="qa-finding-msg" title={iss.hint || iss.message}>{iss.message}</span>
+                  </div>
+                ))}
+              </div>
+            )}
+            {qaReport.fixPrompt && onSendPrompt && (
+              <button
+                className="btn btn-primary btn-sm"
+                style={{ width: "100%", justifyContent: "center", marginTop: 6 }}
+                onClick={() => {
+                  onSendPrompt(qaReport.fixPrompt);
+                  setQaReport(null);
+                }}
+              >
+                <Sparkles size={11} /> 一键让 AI 修复模型问题
+              </button>
+            )}
+          </div>
+        )}
+
         {/* Floating Slide-Over Sub-Mesh Quick-Edit Drawer (Only when clicked or toggled) */}
         {showDrawer && (
           <div className="inspector-drawer" style={{ top: 48 }}>
@@ -584,7 +737,7 @@ export const ModelViewer3D: React.FC<Props> = ({
             {hitState ? (
               <div className="inspector-card">
                 <div className="inspector-title">命中网格 · {hitState.materialName}</div>
-                <div style={{ fontWeight: 650, color: "#fff", fontSize: 12.5, marginBottom: 7 }}>{hitState.meshName}</div>
+                <div style={{ fontWeight: 650, color: "var(--ink)", fontSize: 12.5, marginBottom: 7 }}>{hitState.meshName}</div>
                 <div className="xyz-grid" style={{ marginBottom: 8 }}>
                   <div className="xyz-cell"><span className="xyz-axis x">X</span><span>{hitState.localPoint[0]}</span></div>
                   <div className="xyz-cell"><span className="xyz-axis y">Y</span><span>{hitState.localPoint[1]}</span></div>
@@ -605,14 +758,29 @@ export const ModelViewer3D: React.FC<Props> = ({
                       }
                     }}
                   />
-                  <button
-                    className="btn btn-pin btn-icon"
-                    disabled={savingPick || !inlinePrompt.trim()}
-                    onClick={() => commitPick(inlinePrompt)}
-                    title="直接发送给 AI 精修此部件"
-                  >
-                    {savingPick ? <Loader2 size={12} className="spin" /> : <ArrowUp size={13} />}
-                  </button>
+                  {savingPick ? (
+                    <button
+                      className="btn btn-danger-ghost btn-icon"
+                      onClick={() => {
+                        pickOpRef.current?.cancel();
+                        pickOpRef.current = null;
+                        setSavingPick(false);
+                        onToast("已手动停止保存 3D 锚点");
+                      }}
+                      title="停止保存"
+                    >
+                      <Square size={11} fill="currentColor" />
+                    </button>
+                  ) : (
+                    <button
+                      className="btn btn-pin btn-icon"
+                      disabled={!inlinePrompt.trim()}
+                      onClick={() => commitPick(inlinePrompt)}
+                      title="直接发送给 AI 精修此部件"
+                    >
+                      <ArrowUp size={13} />
+                    </button>
+                  )}
                 </div>
                 <button className="btn btn-sm" style={{ width: "100%" }} onClick={() => commitPick()} disabled={savingPick}>
                   <Send size={12} /> 仅挂载到对话

@@ -17,8 +17,37 @@ from typing import Any
 
 if sys.platform == "win32":
     from ctypes import wintypes
+
+    def _win_user32():
+        u32 = ctypes.windll.user32
+        if not getattr(u32, "_gas_typed", False):
+            u32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+            u32.GetWindowRect.restype = wintypes.BOOL
+            u32.SetWindowPos.argtypes = [
+                wintypes.HWND,
+                wintypes.HWND,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                wintypes.UINT,
+            ]
+            u32.SetWindowPos.restype = wintypes.BOOL
+            u32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
+            u32.GetCursorPos.restype = wintypes.BOOL
+            u32.ReleaseCapture.argtypes = []
+            u32.ReleaseCapture.restype = wintypes.BOOL
+            u32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+            u32.PostMessageW.restype = wintypes.BOOL
+            u32.GetAsyncKeyState.argtypes = [ctypes.c_int]
+            u32.GetAsyncKeyState.restype = ctypes.c_short
+            u32._gas_typed = True
+        return u32
 else:
     wintypes = None  # type: ignore
+
+    def _win_user32():
+        return None
 
 import uvicorn
 
@@ -138,8 +167,50 @@ def _resolve_initial_dark() -> bool:
     return True
 
 
+def _ensure_taskbar_minimize_style(hwnd: int) -> None:
+    """Restore WS_MINIMIZEBOX | WS_SYSMENU on frameless WinForms HWND so clicking taskbar icon minimizes."""
+    if sys.platform != "win32" or not hwnd:
+        return
+    try:
+        user32 = _win_user32()
+        GWL_STYLE = -16
+        WS_MINIMIZEBOX = 0x00020000
+        WS_SYSMENU = 0x00080000
+        WS_CAPTION = 0x00C00000
+        SWP_NOMOVE = 0x0002
+        SWP_NOSIZE = 0x0001
+        SWP_NOZORDER = 0x0004
+        SWP_NOACTIVATE = 0x0010
+        SWP_FRAMECHANGED = 0x0020
+
+        is_64 = ctypes.sizeof(ctypes.c_void_p) == 8
+        get_wl = user32.GetWindowLongPtrW if is_64 and hasattr(user32, "GetWindowLongPtrW") else user32.GetWindowLongW
+        set_wl = user32.SetWindowLongPtrW if is_64 and hasattr(user32, "SetWindowLongPtrW") else user32.SetWindowLongW
+        get_wl.argtypes = [wintypes.HWND, ctypes.c_int]
+        get_wl.restype = ctypes.c_ssize_t
+        set_wl.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t]
+        set_wl.restype = ctypes.c_ssize_t
+
+        cur = int(get_wl(hwnd, GWL_STYLE))
+        desired = (cur | WS_MINIMIZEBOX | WS_SYSMENU) & ~WS_CAPTION
+        if desired != cur:
+            set_wl(hwnd, GWL_STYLE, desired)
+            user32.SetWindowPos(
+                hwnd,
+                0,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            )
+    except Exception:
+        pass
+
+
 def _style_dark_frameless(hwnd: int, *, maximized: bool = False, dark: bool = True) -> None:
-    """Apply Windows 11 light/dark mode, rounded corners, and subtle 1px DWM border."""
+    """Apply Windows 11 light/dark mode, rounded corners, subtle 1px DWM border, and taskbar minimize support."""
+    _ensure_taskbar_minimize_style(hwnd)
     _dwm_set(hwnd, 20, 1 if dark else 0)  # DWMWA_USE_IMMERSIVE_DARK_MODE
     _dwm_set(hwnd, 33, 1 if maximized else 2)  # DWMWA_WINDOW_CORNER_PREFERENCE: DONOTROUND / ROUND
     _dwm_set(hwnd, 34, 0x002E2A26 if dark else 0x00DFDCD8)  # subtle charcoal or warm stone border
@@ -153,6 +224,7 @@ class _DesktopWindowApi:
         self._maximized = False
         self._saved_rect: tuple[int, int, int, int] | None = None
         self._resizing = False
+        self._reveal_lock = threading.Lock()
         self._revealed = False
         self._on_reveal: Any = None
         self._dark = True
@@ -166,12 +238,13 @@ class _DesktopWindowApi:
 
     def signal_ready(self) -> bool:
         """Called by frontend after first paint (or fallback) to reveal the window without black flash."""
-        if self._revealed:
-            return True
-        self._revealed = True
+        with self._reveal_lock:
+            if self._revealed:
+                return True
+            self._revealed = True
         if callable(self._on_reveal):
             try:
-                self._on_reveal()
+                self._invoke_ui(self._on_reveal)
             except Exception:
                 pass
         return True
@@ -180,7 +253,8 @@ class _DesktopWindowApi:
         if not self._window or not getattr(self._window, "native", None):
             return 0
         try:
-            return int(self._window.native.Handle.ToInt32())
+            handle = self._window.native.Handle
+            return int(handle.ToInt64()) if hasattr(handle, "ToInt64") else int(handle.ToInt32())
         except Exception:
             return 0
 
@@ -234,7 +308,7 @@ class _DesktopWindowApi:
         if not hwnd:
             return self._maximized
 
-        user32 = ctypes.windll.user32
+        user32 = _win_user32()
 
         if not self._maximized:
             rect = wintypes.RECT()
@@ -273,13 +347,22 @@ class _DesktopWindowApi:
 
         # If currently maximized, smoothly restore around cursor first like Chrome/Cursor
         if self._maximized:
-            user32 = ctypes.windll.user32
+            user32 = _win_user32()
             pt = wintypes.POINT()
             user32.GetCursorPos(ctypes.byref(pt))
             saved = self._saved_rect or (120, 70, 1460, 900)
             w, h = saved[2], saved[3]
-            nx = max(0, pt.x - w // 2)
-            ny = max(0, pt.y - 18)
+            nx = pt.x - w // 2
+            ny = pt.y - 18
+            try:
+                import System.Drawing as Drawing  # type: ignore
+                import System.Windows.Forms as WinForms  # type: ignore
+
+                wa = WinForms.Screen.FromPoint(Drawing.Point(int(pt.x), int(pt.y))).WorkingArea
+                nx = max(int(wa.X), min(int(wa.X + wa.Width - w), nx))
+                ny = max(int(wa.Y), min(int(wa.Y + wa.Height - 40), ny))
+            except Exception:
+                pass
 
             def _unmax():
                 user32.SetWindowPos(hwnd, 0, nx, ny, w, h, 0x0004 | 0x0040)
@@ -289,7 +372,7 @@ class _DesktopWindowApi:
             self._maximized = False
 
         def _do_drag():
-            user32 = ctypes.windll.user32
+            user32 = _win_user32()
             pt = wintypes.POINT()
             user32.GetCursorPos(ctypes.byref(pt))
             lparam = ((pt.y & 0xFFFF) << 16) | (pt.x & 0xFFFF)
@@ -306,7 +389,7 @@ class _DesktopWindowApi:
         self._resizing = True
 
         def _loop():
-            user32 = ctypes.windll.user32
+            user32 = _win_user32()
             try:
                 start_pt = wintypes.POINT()
                 rect = wintypes.RECT()
@@ -444,6 +527,8 @@ def main(argv: list[str] | None = None) -> None:
         if not icon_file.is_file():
             icon_file = assets_root / "app.ico"
 
+        icon_handles: list[int] = [0, 0]
+
         def _apply_chrome():
             if not is_win:
                 return
@@ -452,7 +537,7 @@ def main(argv: list[str] | None = None) -> None:
                 _style_dark_frameless(hwnd, maximized=False, dark=win_api._dark)
                 if icon_file.is_file():
                     try:
-                        user32 = ctypes.windll.user32
+                        user32 = _win_user32()
                         user32.LoadImageW.argtypes = [
                             wintypes.HINSTANCE,
                             wintypes.LPCWSTR,
@@ -472,12 +557,14 @@ def main(argv: list[str] | None = None) -> None:
                         IMAGE_ICON = 1
                         LR_LOADFROMFILE = 0x0010
                         WM_SETICON = 0x0080
-                        h_big = user32.LoadImageW(None, str(icon_file), IMAGE_ICON, 48, 48, LR_LOADFROMFILE)
-                        h_small = user32.LoadImageW(None, str(icon_file), IMAGE_ICON, 16, 16, LR_LOADFROMFILE)
-                        if h_big:
-                            user32.SendMessageW(hwnd, WM_SETICON, 1, h_big)
-                        if h_small:
-                            user32.SendMessageW(hwnd, WM_SETICON, 0, h_small)
+                        if not icon_handles[0]:
+                            icon_handles[0] = int(user32.LoadImageW(None, str(icon_file), IMAGE_ICON, 48, 48, LR_LOADFROMFILE) or 0)
+                        if not icon_handles[1]:
+                            icon_handles[1] = int(user32.LoadImageW(None, str(icon_file), IMAGE_ICON, 16, 16, LR_LOADFROMFILE) or 0)
+                        if icon_handles[0]:
+                            user32.SendMessageW(hwnd, WM_SETICON, 1, icon_handles[0])
+                        if icon_handles[1]:
+                            user32.SendMessageW(hwnd, WM_SETICON, 0, icon_handles[1])
                     except Exception:
                         pass
 
@@ -528,6 +615,10 @@ def main(argv: list[str] | None = None) -> None:
         t.join()
     finally:
         server.should_exit = True
+        try:
+            t.join(timeout=4.0)
+        except Exception:
+            pass
         try:
             if SERVER_INFO_PATH.is_file():
                 info = _json.loads(SERVER_INFO_PATH.read_text(encoding="utf-8"))

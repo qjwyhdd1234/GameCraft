@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Any
 
 import numpy as np
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageFont
 
 try:
     import cv2  # type: ignore
@@ -1086,6 +1087,69 @@ def fallback_local_regions(image_path: Path, content_kind: str = "terrain_map") 
     return out_regions
 
 
+_CJK_FONT_CACHE: dict[int, Any] = {}
+
+
+def _load_cjk_font(size: int = 15) -> Any:
+    """Load a system TrueType/OpenType font supporting Chinese glyphs so contact sheets never draw tofu boxes."""
+    if size in _CJK_FONT_CACHE:
+        return _CJK_FONT_CACHE[size]
+    candidates: list[str] = []
+    if os.name == "nt":
+        win_dir = os.environ.get("WINDIR") or "C:/Windows"
+        candidates.extend([
+            f"{win_dir}/Fonts/msyh.ttc",
+            f"{win_dir}/Fonts/msyhbd.ttc",
+            f"{win_dir}/Fonts/simhei.ttf",
+            f"{win_dir}/Fonts/simsun.ttc",
+            f"{win_dir}/Fonts/segoeui.ttf",
+        ])
+    else:
+        candidates.extend([
+            "/System/Library/Fonts/PingFang.ttc",
+            "/System/Library/Fonts/STHeiti Medium.ttc",
+            "/System/Library/Fonts/Hiragino Sans GB.ttc",
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        ])
+    font: Any = None
+    for cand in candidates:
+        if os.path.isfile(cand):
+            try:
+                font = ImageFont.truetype(cand, size=size)
+                break
+            except Exception:
+                continue
+    if font is None:
+        font = ImageFont.load_default()
+    _CJK_FONT_CACHE[size] = font
+    return font
+
+
+def _draw_pill_label(
+    draw: ImageDraw.ImageDraw,
+    x: int,
+    y: int,
+    text: str,
+    *,
+    font: Any,
+    text_fill: tuple[int, int, int],
+    bg_fill: tuple[int, int, int] = (10, 14, 22),
+    pad_x: int = 8,
+    pad_y: int = 4,
+    min_w: int = 72,
+) -> None:
+    try:
+        bbox = draw.textbbox((0, 0), text, font=font)
+        tw = max(min_w, int(bbox[2] - bbox[0]) + pad_x * 2)
+        th = max(22, int(bbox[3] - bbox[1]) + pad_y * 2)
+    except Exception:
+        tw, th = max(min_w, len(text) * 10 + pad_x * 2), 24
+    draw.rectangle([x, y, x + tw, y + th], fill=bg_fill)
+    draw.text((x + pad_x, y + pad_y - 1), text, fill=text_fill, font=font)
+
+
 def render_side_by_side_compare(
     reference_path: Path,
     live_path: Path,
@@ -1115,10 +1179,11 @@ def render_side_by_side_compare(
     canvas.paste(r_res, (lw + gap, header_h))
 
     draw = ImageDraw.Draw(canvas)
+    hdr_font = _load_cjk_font(15)
     draw.rectangle([0, 0, lw, header_h], fill=(24, 34, 58))
     draw.rectangle([lw + gap, 0, lw + gap + rw, header_h], fill=(20, 44, 42))
-    draw.text((12, 10), left_label, fill=(235, 242, 255))
-    draw.text((lw + gap + 12, 10), right_label, fill=(195, 255, 232))
+    draw.text((12, 7), left_label, fill=(235, 242, 255), font=hdr_font)
+    draw.text((lw + gap + 12, 7), right_label, fill=(195, 255, 232), font=hdr_font)
 
     canvas.save(out_path, format="PNG")
     return out_path
@@ -1141,8 +1206,10 @@ def render_four_view_inspection_sheet(
 
     canvas = Image.new("RGB", (total_w, total_h), (16, 19, 27))
     draw = ImageDraw.Draw(canvas)
+    hdr_font = _load_cjk_font(16)
+    lbl_font = _load_cjk_font(13)
     draw.rectangle([0, 0, total_w, top_bar], fill=(22, 27, 39))
-    draw.text((16, 13), f"{title}   |   {subtitle}" if subtitle else title, fill=(232, 240, 255))
+    draw.text((16, 11), f"{title}   |   {subtitle}" if subtitle else title, fill=(232, 240, 255), font=hdr_font)
 
     coords = [
         (gap, top_bar + gap),
@@ -1163,8 +1230,7 @@ def render_four_view_inspection_sheet(
                 ox = cx + (cell_w - nw) // 2
                 oy = cy + (cell_h - nh) // 2
                 canvas.paste(res, (ox, oy))
-        draw.rectangle([cx + 8, cy + 8, cx + 178, cy + 32], fill=(12, 16, 24))
-        draw.text((cx + 16, cy + 14), label, fill=(125, 211, 252))
+        _draw_pill_label(draw, cx + 8, cy + 8, label, font=lbl_font, text_fill=(125, 211, 252), bg_fill=(12, 16, 24))
 
     canvas.save(out_path, format="PNG")
     return out_path
@@ -1202,8 +1268,10 @@ def render_motion_strip_and_animated_preview(
 
     sheet = Image.new("RGB", (total_w, total_h), (14, 17, 24))
     draw = ImageDraw.Draw(sheet)
+    hdr_font = _load_cjk_font(16)
+    lbl_font = _load_cjk_font(13)
     draw.rectangle([0, 0, total_w, top_bar], fill=(22, 27, 39))
-    draw.text((14, 12), f"{title}   |   {subtitle}" if subtitle else title, fill=(232, 240, 255))
+    draw.text((14, 10), f"{title}   |   {subtitle}" if subtitle else title, fill=(232, 240, 255), font=hdr_font)
 
     anim_frames: list[Image.Image] = []
     anim_w, anim_h = 720, 432
@@ -1218,8 +1286,7 @@ def render_motion_strip_and_animated_preview(
         nh = max(1, int(round(rgb.height * scale)))
         cell_im = rgb.resize((nw, nh), Image.Resampling.LANCZOS)
         sheet.paste(cell_im, (cx + (cell_w - nw) // 2, cy + (cell_h - nh) // 2))
-        draw.rectangle([cx + 6, cy + 6, cx + 150, cy + 28], fill=(10, 14, 22))
-        draw.text((cx + 12, cy + 11), label[:20], fill=(110, 231, 183))
+        _draw_pill_label(draw, cx + 6, cy + 6, label[:24], font=lbl_font, text_fill=(110, 231, 183), bg_fill=(10, 14, 22))
 
         # Resize consistently for smooth animated WebP loop
         asc = min(anim_w / max(1, rgb.width), anim_h / max(1, rgb.height))
@@ -1228,8 +1295,7 @@ def render_motion_strip_and_animated_preview(
         a_canvas = Image.new("RGB", (anim_w, anim_h), (12, 14, 20))
         a_canvas.paste(rgb.resize((aw, ah), Image.Resampling.LANCZOS), ((anim_w - aw) // 2, (anim_h - ah) // 2))
         adraw = ImageDraw.Draw(a_canvas)
-        adraw.rectangle([10, 10, 210, 34], fill=(12, 16, 26))
-        adraw.text((18, 16), label[:24], fill=(125, 211, 252))
+        _draw_pill_label(adraw, 10, 10, label[:28], font=lbl_font, text_fill=(125, 211, 252), bg_fill=(12, 16, 26))
         anim_frames.append(a_canvas)
 
     sheet.save(out_strip_path, format="PNG")

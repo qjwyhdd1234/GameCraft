@@ -168,6 +168,7 @@ def discover_local_proxy_client(*, force: bool = False) -> dict[str, Any]:
         "listeners": [],
     }
 
+    fallback_info: dict[str, Any] | None = None
     for client_name, cdir in _standard_clash_config_dirs():
         if not cdir.is_dir():
             continue
@@ -182,42 +183,51 @@ def discover_local_proxy_client(*, force: bool = False) -> dict[str, Any]:
         if not texts:
             continue
 
-        info["clientName"] = client_name
-        info["configDir"] = str(cdir)
+        cand = dict(info)
+        cand["listeners"] = []
+        cand["clientName"] = client_name
+        cand["configDir"] = str(cdir)
         for txt in texts:
-            if not info["mixedPort"]:
+            if not cand["mixedPort"]:
                 mp = _yaml_scalar(txt, "mixed-port") or _yaml_scalar(txt, "verge_mixed_port")
                 if mp.isdigit():
-                    info["mixedPort"] = int(mp)
-            if not info["httpPort"]:
+                    cand["mixedPort"] = int(mp)
+            if not cand["httpPort"]:
                 hp = _yaml_scalar(txt, "port") or _yaml_scalar(txt, "verge_port")
                 if hp.isdigit():
-                    info["httpPort"] = int(hp)
-            if not info["socksPort"]:
+                    cand["httpPort"] = int(hp)
+            if not cand["socksPort"]:
                 sp = _yaml_scalar(txt, "socks-port") or _yaml_scalar(txt, "verge_socks_port")
                 if sp.isdigit():
-                    info["socksPort"] = int(sp)
-            if not info["controllerTcp"]:
+                    cand["socksPort"] = int(sp)
+            if not cand["controllerTcp"]:
                 ec = _yaml_scalar(txt, "external-controller")
                 if ec and ":" in ec:
-                    info["controllerTcp"] = ec
-            if not info["controllerPipe"]:
+                    cand["controllerTcp"] = ec
+            if not cand["controllerPipe"]:
                 ep = _yaml_scalar(txt, "external-controller-pipe")
                 if ep:
-                    info["controllerPipe"] = ep
-            if not info["controllerUnix"]:
+                    cand["controllerPipe"] = ep
+            if not cand["controllerUnix"]:
                 eu = _yaml_scalar(txt, "external-controller-unix")
                 if eu:
-                    info["controllerUnix"] = eu
-            if not info["secret"]:
+                    cand["controllerUnix"] = eu
+            if not cand["secret"]:
                 sec = _yaml_scalar(txt, "secret")
                 if sec:
-                    info["secret"] = sec
-            if not info["listeners"]:
+                    cand["secret"] = sec
+            if not cand["listeners"]:
                 lns = _parse_clash_listeners(txt)
                 if lns:
-                    info["listeners"] = lns
-        break
+                    cand["listeners"] = lns
+        if fallback_info is None:
+            fallback_info = cand
+        if any(p and _tcp_port_open(p) for p in (cand["mixedPort"], cand["httpPort"])):
+            info = cand
+            break
+    else:
+        if fallback_info is not None:
+            info = fallback_info
 
     # Check configured ports first
     for p in (info["mixedPort"], info["httpPort"]):
@@ -289,6 +299,19 @@ def _find_macos_mihomo_sockets(configured_unix: str = "", config_dir: str = "") 
     return cands
 
 
+def _normalize_controller_base_url(endpoint: str) -> str:
+    ep = (endpoint or "").strip().rstrip("/")
+    if not ep:
+        return "http://127.0.0.1:9090"
+    if ep.startswith(":"):
+        ep = f"127.0.0.1{ep}"
+    elif ep.startswith("0.0.0.0:"):
+        ep = "127.0.0.1:" + ep.split(":", 1)[1]
+    elif ep.startswith("[::]:"):
+        ep = "127.0.0.1:" + ep[5:]
+    return ep if ep.startswith(("http://", "https://")) else f"http://{ep}"
+
+
 def _win_pipe_http_request(
     pipe_path: str,
     method: str,
@@ -297,12 +320,13 @@ def _win_pipe_http_request(
     secret: str = "",
     json_body: dict[str, Any] | None = None,
 ) -> tuple[int, str]:
-    """Minimal HTTP/1.0 JSON request over a Windows Named Pipe (Mihomo IPC)."""
+    """Minimal HTTP/1.1 JSON request over a Windows Named Pipe (Mihomo IPC) with Content-Length/204 stop."""
     body_bytes = json.dumps(json_body, ensure_ascii=False).encode("utf-8") if json_body is not None else b""
     hdrs = [
-        f"{method.upper()} {path} HTTP/1.0",
+        f"{method.upper()} {path} HTTP/1.1",
         "Host: localhost",
         "Accept: application/json",
+        "Connection: close",
     ]
     if secret:
         hdrs.append(f"Authorization: Bearer {secret}")
@@ -311,20 +335,72 @@ def _win_pipe_http_request(
         hdrs.append(f"Content-Length: {len(body_bytes)}")
     raw_req = ("\r\n".join(hdrs) + "\r\n\r\n").encode("utf-8") + body_bytes
 
+    buf = bytearray()
+    header_end = -1
+    content_length: int | None = None
+    status_code = 0
+    is_chunked = False
     with open(pipe_path, "r+b", buffering=0) as fp:
         fp.write(raw_req)
-        chunks: list[bytes] = []
-        while True:
+        while len(buf) < 4 * 1024 * 1024:
             chunk = fp.read(32768)
             if not chunk:
                 break
-            chunks.append(chunk)
-    raw = b"".join(chunks).decode("utf-8", errors="replace")
-    head, _, body = raw.partition("\r\n\r\n")
-    status_line = head.splitlines()[0] if head else ""
-    m = re.search(r"HTTP/\d\.\d\s+(\d{3})", status_line)
-    code = int(m.group(1)) if m else 0
-    return code, body
+            buf.extend(chunk)
+            if header_end < 0:
+                idx = buf.find(b"\r\n\r\n")
+                if idx >= 0:
+                    header_end = idx + 4
+                    head_txt = bytes(buf[:idx]).decode("utf-8", errors="replace")
+                    lines = head_txt.splitlines()
+                    if lines:
+                        m = re.search(r"HTTP/\d\.\d\s+(\d{3})", lines[0])
+                        status_code = int(m.group(1)) if m else 0
+                    for hl in lines[1:]:
+                        low = hl.lower()
+                        if low.startswith("content-length:"):
+                            val = hl.split(":", 1)[1].strip()
+                            if val.isdigit():
+                                content_length = int(val)
+                        elif low.startswith("transfer-encoding:") and "chunked" in low:
+                            is_chunked = True
+                    if status_code in (204, 304) or method.upper() == "HEAD":
+                        break
+            if header_end >= 0:
+                body_len = len(buf) - header_end
+                if content_length is not None and body_len >= content_length:
+                    break
+                if is_chunked and buf[header_end:].endswith(b"0\r\n\r\n"):
+                    break
+
+    raw = bytes(buf)
+    if header_end < 0:
+        head_s, _, body_s = raw.decode("utf-8", errors="replace").partition("\r\n\r\n")
+        status_line = head_s.splitlines()[0] if head_s else ""
+        m = re.search(r"HTTP/\d\.\d\s+(\d{3})", status_line)
+        return (int(m.group(1)) if m else 0), body_s
+
+    body_bytes_out = raw[header_end : header_end + content_length] if content_length is not None else raw[header_end:]
+    if is_chunked:
+        # Decode simple HTTP chunked framing
+        out_parts: list[bytes] = []
+        pos = 0
+        while pos < len(body_bytes_out):
+            crlf = body_bytes_out.find(b"\r\n", pos)
+            if crlf < 0:
+                break
+            sz_hex = body_bytes_out[pos:crlf].split(b";", 1)[0].strip()
+            try:
+                sz = int(sz_hex, 16)
+            except ValueError:
+                break
+            if sz == 0:
+                break
+            start = crlf + 2
+            out_parts.append(body_bytes_out[start : start + sz])
+            pos = start + sz + 2
+        body_bytes_out = b"".join(out_parts)
+    return status_code, body_bytes_out.decode("utf-8", errors="replace")
 
 
 class ClashControllerClient:
@@ -354,13 +430,16 @@ class ClashControllerClient:
         timeout: float = 5.0,
     ) -> tuple[int, str]:
         if kind == "pipe":
-            return await asyncio.to_thread(
-                _win_pipe_http_request,
-                endpoint,
-                method,
-                path,
-                secret=self.secret,
-                json_body=json_body,
+            return await asyncio.wait_for(
+                asyncio.to_thread(
+                    _win_pipe_http_request,
+                    endpoint,
+                    method,
+                    path,
+                    secret=self.secret,
+                    json_body=json_body,
+                ),
+                timeout=timeout,
             )
 
         if kind == "unix":
@@ -369,8 +448,8 @@ class ClashControllerClient:
                 r = await c.request(method, path, headers=self._headers(), json=json_body)
                 return r.status_code, r.text
 
-        base = endpoint if endpoint.startswith(("http://", "https://")) else f"http://{endpoint}"
-        async with httpx.AsyncClient(base_url=base.rstrip("/"), timeout=timeout, proxy=None, trust_env=False) as c:
+        base = _normalize_controller_base_url(endpoint)
+        async with httpx.AsyncClient(base_url=base, timeout=timeout, proxy=None, trust_env=False) as c:
             r = await c.request(method, path, headers=self._headers(), json=json_body)
             return r.status_code, r.text
 

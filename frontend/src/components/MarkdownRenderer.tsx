@@ -1,0 +1,651 @@
+import React, { useState } from "react";
+import {
+  AlertCircle,
+  AlertTriangle,
+  Check,
+  Copy,
+  FileCode2,
+  Info,
+  Lightbulb,
+  ShieldAlert,
+} from "lucide-react";
+
+interface MarkdownRendererProps {
+  text: string;
+  onClickFileLink?: (path: string) => void;
+}
+
+type CalloutKind = "NOTE" | "TIP" | "IMPORTANT" | "WARNING" | "CAUTION";
+
+const CALLOUT_META: Record<
+  CalloutKind,
+  { label: string; cls: string; icon: React.ReactNode }
+> = {
+  NOTE: { label: "说明", cls: "note", icon: <Info size={13} /> },
+  TIP: { label: "提示", cls: "tip", icon: <Lightbulb size={13} /> },
+  IMPORTANT: { label: "重点", cls: "important", icon: <AlertCircle size={13} /> },
+  WARNING: { label: "注意", cls: "warning", icon: <AlertTriangle size={13} /> },
+  CAUTION: { label: "风险", cls: "caution", icon: <ShieldAlert size={13} /> },
+};
+
+const LANG_KEYWORDS: Record<string, Set<string>> = {
+  luau: new Set([
+    "local", "function", "if", "then", "else", "elseif", "end", "for", "in",
+    "do", "while", "repeat", "until", "return", "break", "continue", "true",
+    "false", "nil", "and", "or", "not", "export", "type", "typeof", "game",
+    "workspace", "script", "pairs", "ipairs", "pcall", "xpcall", "task",
+  ]),
+  python: new Set([
+    "def", "class", "return", "import", "from", "as", "if", "elif", "else",
+    "for", "while", "with", "try", "except", "finally", "raise", "async",
+    "await", "yield", "lambda", "pass", "break", "continue", "True", "False",
+    "None", "and", "or", "not", "in", "is", "self",
+  ]),
+  ts: new Set([
+    "const", "let", "var", "function", "return", "if", "else", "for", "while",
+    "switch", "case", "default", "break", "continue", "import", "export",
+    "from", "async", "await", "class", "interface", "type", "extends",
+    "implements", "new", "try", "catch", "finally", "throw", "true", "false",
+    "null", "undefined", "typeof", "of", "in",
+  ]),
+  bash: new Set([
+    "if", "then", "else", "fi", "for", "do", "done", "while", "in", "case",
+    "esac", "function", "export", "local", "return", "exit", "echo", "cd",
+    "set", "true", "false",
+  ]),
+};
+
+function normalizeLang(raw: string): string {
+  const l = raw.trim().toLowerCase();
+  if (l === "lua" || l === "luau") return "luau";
+  if (l === "py" || l === "python") return "python";
+  if (["ts", "tsx", "js", "jsx", "typescript", "javascript"].includes(l)) return "ts";
+  if (["sh", "bash", "zsh", "shell", "ps1", "powershell"].includes(l)) return "bash";
+  if (l === "json" || l === "jsonc") return "json";
+  return l;
+}
+
+function highlightCode(code: string, rawLang: string): React.ReactNode {
+  const lang = normalizeLang(rawLang);
+  if (!lang || (!LANG_KEYWORDS[lang] && lang !== "json")) {
+    return code;
+  }
+
+  const kwSet = LANG_KEYWORDS[lang];
+  const tokenParts: string[] = [];
+  if (lang === "luau") {
+    tokenParts.push("--\\[\\[[\\s\\S]*?\\]\\]", "--[^\\n]*");
+  } else if (lang === "python" || lang === "bash") {
+    tokenParts.push("#[^\\n]*");
+  } else if (lang === "ts" || lang === "json") {
+    tokenParts.push("\\/\\*[\\s\\S]*?\\*\\/", "\\/\\/[^\\n]*");
+  }
+  tokenParts.push(
+    '"(?:\\\\.|[^"\\\\\\n])*"',
+    "'(?:\\\\.|[^'\\\\\\n])*'",
+    "`(?:\\\\.|[^`\\\\])*`",
+    "\\b0x[0-9a-fA-F]+\\b|\\b\\d+(?:\\.\\d+)?\\b",
+    "\\b[A-Za-z_][A-Za-z0-9_]*\\b"
+  );
+
+  const re = new RegExp(tokenParts.join("|"), "g");
+  const out: React.ReactNode[] = [];
+  let last = 0;
+  let m: RegExpExecArray | null;
+  let key = 0;
+
+  while ((m = re.exec(code)) !== null) {
+    if (m.index > last) {
+      out.push(code.slice(last, m.index));
+    }
+    const tok = m[0];
+    let cls = "";
+    if (
+      tok.startsWith("--") ||
+      tok.startsWith("#") ||
+      tok.startsWith("//") ||
+      tok.startsWith("/*")
+    ) {
+      cls = "tok-cmt";
+    } else if (tok.startsWith('"') || tok.startsWith("'") || tok.startsWith("`")) {
+      // For JSON, distinguish property keys from string values
+      if (lang === "json" && /^\s*:/.test(code.slice(m.index + tok.length, m.index + tok.length + 12))) {
+        cls = "tok-key";
+      } else {
+        cls = "tok-str";
+      }
+    } else if (/^(?:0x[0-9a-fA-F]+|\d)/.test(tok)) {
+      cls = "tok-num";
+    } else if (lang === "json" && (tok === "true" || tok === "false" || tok === "null")) {
+      cls = "tok-kw";
+    } else if (kwSet && kwSet.has(tok)) {
+      cls = "tok-kw";
+    }
+
+    if (cls) {
+      out.push(
+        <span key={key++} className={cls}>
+          {tok}
+        </span>
+      );
+    } else {
+      out.push(tok);
+    }
+    last = m.index + tok.length;
+  }
+  if (last < code.length) {
+    out.push(code.slice(last));
+  }
+  return out;
+}
+
+function CodeCard({ lang, code }: { lang: string; code: string }) {
+  const [copied, setCopied] = useState(false);
+  const cleanCode = code.replace(/\n$/, "");
+  return (
+    <div className="code-card">
+      <div className="code-card-head">
+        <span className="code-card-lang">{lang || "text"}</span>
+        <button
+          type="button"
+          className="code-copy-btn"
+          onClick={() => {
+            navigator.clipboard?.writeText(cleanCode).catch(() => {});
+            setCopied(true);
+            setTimeout(() => setCopied(false), 1400);
+          }}
+        >
+          {copied ? <Check size={11} color="var(--green)" /> : <Copy size={11} />}
+          <span>{copied ? "已复制" : "复制"}</span>
+        </button>
+      </div>
+      <pre>
+        <code>{highlightCode(cleanCode, lang)}</code>
+      </pre>
+    </div>
+  );
+}
+
+function renderInline(
+  text: string,
+  onClickFileLink?: (path: string) => void,
+  depth = 0
+): React.ReactNode[] {
+  if (!text) return [];
+  if (depth > 4) return [text];
+
+  const out: React.ReactNode[] = [];
+  // Match inline code, markdown links, bold+italic, bold, strikethrough, italic
+  const re =
+    /(`[^`\n]+`|\[[^\]]+\]\([^)\s]+\)|\*\*\*[^*\n]+\*\*\*|\*\*[^*\n]+(?:\*(?!\*)[^*\n]*)*\*\*|~~[^~\n]+~~|\*[^*\s\n](?:[^*\n]*[^*\s\n])?\*)/g;
+  let last = 0;
+  let m: RegExpExecArray | null;
+  let k = 0;
+
+  while ((m = re.exec(text)) !== null) {
+    if (m.index > last) {
+      out.push(text.slice(last, m.index));
+    }
+    const tok = m[0];
+    if (tok.startsWith("`") && tok.endsWith("`")) {
+      out.push(
+        <code key={k++} className="md-inline-code">
+          {tok.slice(1, -1)}
+        </code>
+      );
+    } else if (tok.startsWith("[")) {
+      const lm = tok.match(/^\[([^\]]+)\]\(([^)\s]+)\)$/);
+      if (lm) {
+        const label = lm[1];
+        const href = lm[2];
+        if (href.startsWith("file:///") || href.startsWith("file://")) {
+          let decoded = href.replace(/^file:\/\/\//i, "").replace(/^file:\/\//i, "");
+          try {
+            decoded = decodeURIComponent(decoded);
+          } catch {
+            // keep raw
+          }
+          out.push(
+            <button
+              key={k++}
+              type="button"
+              className="md-file-chip"
+              title={decoded}
+              onClick={() => {
+                if (onClickFileLink) {
+                  onClickFileLink(decoded);
+                } else {
+                  navigator.clipboard?.writeText(decoded).catch(() => {});
+                }
+              }}
+            >
+              <FileCode2 size={11} />
+              <span>{label}</span>
+            </button>
+          );
+        } else if (/^https?:\/\//i.test(href)) {
+          out.push(
+            <a
+              key={k++}
+              className="md-link"
+              href={href}
+              target="_blank"
+              rel="noreferrer"
+            >
+              {label}
+            </a>
+          );
+        } else {
+          out.push(
+            <code key={k++} className="md-inline-code">
+              {label}
+            </code>
+          );
+        }
+      } else {
+        out.push(tok);
+      }
+    } else if (tok.startsWith("***") && tok.endsWith("***")) {
+      out.push(
+        <strong key={k++}>
+          <em>{renderInline(tok.slice(3, -3), onClickFileLink, depth + 1)}</em>
+        </strong>
+      );
+    } else if (tok.startsWith("**") && tok.endsWith("**")) {
+      out.push(
+        <strong key={k++}>
+          {renderInline(tok.slice(2, -2), onClickFileLink, depth + 1)}
+        </strong>
+      );
+    } else if (tok.startsWith("~~") && tok.endsWith("~~")) {
+      out.push(
+        <del key={k++} className="md-del">
+          {renderInline(tok.slice(2, -2), onClickFileLink, depth + 1)}
+        </del>
+      );
+    } else if (tok.startsWith("*") && tok.endsWith("*")) {
+      out.push(
+        <em key={k++}>
+          {renderInline(tok.slice(1, -1), onClickFileLink, depth + 1)}
+        </em>
+      );
+    } else {
+      out.push(tok);
+    }
+    last = m.index + tok.length;
+  }
+
+  if (last < text.length) {
+    out.push(text.slice(last));
+  }
+  return out;
+}
+
+function splitTableRow(line: string): string[] {
+  let s = line.trim();
+  if (s.startsWith("|")) s = s.slice(1);
+  if (s.endsWith("|")) s = s.slice(0, -1);
+  return s.split("|").map((c) => c.trim());
+}
+
+function isTableSeparator(line: string): boolean {
+  const t = line.trim();
+  if (!t.includes("-")) return false;
+  const cells = splitTableRow(t);
+  return cells.length >= 1 && cells.every((c) => /^:?-{2,}:?$/.test(c));
+}
+
+function parseTableAligns(line: string): Array<"left" | "center" | "right"> {
+  return splitTableRow(line).map((c) => {
+    if (c.startsWith(":") && c.endsWith(":")) return "center";
+    if (c.endsWith(":")) return "right";
+    return "left";
+  });
+}
+
+function isHorizontalRule(trimmed: string): boolean {
+  return /^(-{3,}|\*{3,}|_{3,})$/.test(trimmed.replace(/\s+/g, ""));
+}
+
+interface ListEntry {
+  indent: number;
+  ordered: boolean;
+  checked: boolean | null;
+  text: string;
+}
+
+function parseListLine(line: string): ListEntry | null {
+  const mUnordered = line.match(/^(\s*)[-*•]\s+(.*)$/);
+  if (mUnordered) {
+    let body = mUnordered[2];
+    let checked: boolean | null = null;
+    const taskM = body.match(/^\[( |x|X)\]\s+(.*)$/);
+    if (taskM) {
+      checked = taskM[1].toLowerCase() === "x";
+      body = taskM[2];
+    }
+    return {
+      indent: mUnordered[1].replace(/\t/g, "  ").length,
+      ordered: false,
+      checked,
+      text: body,
+    };
+  }
+  const mOrdered = line.match(/^(\s*)\d+[.)]\s+(.*)$/);
+  if (mOrdered) {
+    return {
+      indent: mOrdered[1].replace(/\t/g, "  ").length,
+      ordered: true,
+      checked: null,
+      text: mOrdered[2],
+    };
+  }
+  return null;
+}
+
+function renderListItems(
+  entries: ListEntry[],
+  keyPrefix: string,
+  onClickFileLink?: (path: string) => void
+): React.ReactNode {
+  if (!entries.length) return null;
+  const baseIndent = entries[0].indent;
+  const isOrdered = entries[0].ordered;
+  const grouped: Array<{ item: ListEntry; children: ListEntry[] }> = [];
+
+  for (const entry of entries) {
+    if (entry.indent > baseIndent && grouped.length > 0) {
+      grouped[grouped.length - 1].children.push(entry);
+    } else {
+      grouped.push({ item: entry, children: [] });
+    }
+  }
+
+  const Tag = isOrdered ? "ol" : "ul";
+  const hasTasks = grouped.some((g) => g.item.checked !== null);
+  return (
+    <Tag key={keyPrefix} className={`md-list ${hasTasks ? "md-task-list" : ""}`}>
+      {grouped.map((g, idx) => (
+        <li
+          key={`${keyPrefix}_${idx}`}
+          className={g.item.checked !== null ? "md-task-item" : undefined}
+        >
+          {g.item.checked !== null && (
+            <span className={`md-task-box ${g.item.checked ? "done" : ""}`}>
+              {g.item.checked ? <Check size={9} strokeWidth={3} /> : null}
+            </span>
+          )}
+          <span className={g.item.checked ? "md-task-done-text" : undefined}>
+            {renderInline(g.item.text, onClickFileLink)}
+          </span>
+          {g.children.length > 0 &&
+            renderListItems(g.children, `${keyPrefix}_${idx}_sub`, onClickFileLink)}
+        </li>
+      ))}
+    </Tag>
+  );
+}
+
+function renderMarkdownBlocks(
+  text: string,
+  keyBase: string,
+  onClickFileLink?: (path: string) => void
+): React.ReactNode[] {
+  const lines = text.split(/\r?\n/);
+  const nodes: React.ReactNode[] = [];
+  let i = 0;
+
+  while (i < lines.length) {
+    const raw = lines[i];
+    const trimmed = raw.trim();
+
+    if (!trimmed) {
+      i += 1;
+      continue;
+    }
+
+    // Horizontal rule
+    if (isHorizontalRule(trimmed)) {
+      nodes.push(<hr key={`${keyBase}_hr_${i}`} className="md-hr" />);
+      i += 1;
+      continue;
+    }
+
+    // Headings H1..H4
+    const hMatch = trimmed.match(/^(#{1,4})\s+(.+)$/);
+    if (hMatch) {
+      const level = hMatch[1].length;
+      const content = renderInline(hMatch[2].replace(/\s+#+$/, ""), onClickFileLink);
+      if (level === 1) nodes.push(<h1 key={`${keyBase}_h1_${i}`}>{content}</h1>);
+      else if (level === 2) nodes.push(<h2 key={`${keyBase}_h2_${i}`}>{content}</h2>);
+      else if (level === 3) nodes.push(<h3 key={`${keyBase}_h3_${i}`}>{content}</h3>);
+      else nodes.push(<h4 key={`${keyBase}_h4_${i}`}>{content}</h4>);
+      i += 1;
+      continue;
+    }
+
+    // Blockquote / GitHub-Antigravity Callout (> [!NOTE], > [!WARNING], etc.)
+    if (trimmed.startsWith(">")) {
+      const qLines: string[] = [];
+      const startI = i;
+      while (i < lines.length && lines[i].trim().startsWith(">")) {
+        qLines.push(lines[i].trim().replace(/^>\s?/, ""));
+        i += 1;
+      }
+      const firstQ = (qLines[0] || "").trim();
+      const alertMatch = firstQ.match(/^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s*(.*)$/i);
+      if (alertMatch) {
+        const kind = alertMatch[1].toUpperCase() as CalloutKind;
+        const meta = CALLOUT_META[kind];
+        const bodyLines = alertMatch[2] ? [alertMatch[2], ...qLines.slice(1)] : qLines.slice(1);
+        nodes.push(
+          <div key={`${keyBase}_co_${startI}`} className={`md-callout ${meta.cls}`}>
+            <div className="md-callout-head">
+              {meta.icon}
+              <span>{meta.label}</span>
+            </div>
+            <div className="md-callout-body">
+              {renderMarkdownBlocks(bodyLines.join("\n"), `${keyBase}_cob_${startI}`, onClickFileLink)}
+            </div>
+          </div>
+        );
+      } else {
+        nodes.push(
+          <blockquote key={`${keyBase}_bq_${startI}`} className="md-blockquote">
+            {renderMarkdownBlocks(qLines.join("\n"), `${keyBase}_bqb_${startI}`, onClickFileLink)}
+          </blockquote>
+        );
+      }
+      continue;
+    }
+
+    // GFM Table
+    if (
+      trimmed.includes("|") &&
+      i + 1 < lines.length &&
+      isTableSeparator(lines[i + 1])
+    ) {
+      const startI = i;
+      const headers = splitTableRow(raw);
+      const aligns = parseTableAligns(lines[i + 1]);
+      i += 2;
+      const rows: string[][] = [];
+      while (i < lines.length && lines[i].trim().includes("|") && lines[i].trim() !== "") {
+        rows.push(splitTableRow(lines[i]));
+        i += 1;
+      }
+      nodes.push(
+        <div key={`${keyBase}_tbl_${startI}`} className="md-table-wrap">
+          <table className="md-table">
+            <thead>
+              <tr>
+                {headers.map((h, ci) => (
+                  <th key={ci} style={{ textAlign: aligns[ci] || "left" }}>
+                    {renderInline(h, onClickFileLink)}
+                  </th>
+                ))}
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map((row, ri) => (
+                <tr key={ri}>
+                  {headers.map((_, ci) => (
+                    <td key={ci} style={{ textAlign: aligns[ci] || "left" }}>
+                      {renderInline(row[ci] ?? "", onClickFileLink)}
+                    </td>
+                  ))}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      );
+      continue;
+    }
+
+    // Ordered / Unordered / Task List
+    const listFirst = parseListLine(raw);
+    if (listFirst) {
+      const startI = i;
+      const entries: ListEntry[] = [listFirst];
+      i += 1;
+      while (i < lines.length) {
+        const nextRaw = lines[i];
+        if (!nextRaw.trim()) {
+          // Allow single blank line between list items of the same list
+          if (i + 1 < lines.length && parseListLine(lines[i + 1])) {
+            i += 1;
+            continue;
+          }
+          break;
+        }
+        const parsed = parseListLine(nextRaw);
+        if (parsed) {
+          // Split if top-level switches between ordered and unordered
+          if (parsed.indent === listFirst.indent && parsed.ordered !== listFirst.ordered) {
+            break;
+          }
+          entries.push(parsed);
+          i += 1;
+        } else if (/^\s{2,}/.test(nextRaw) && entries.length > 0) {
+          // Continuation line inside previous list item
+          entries[entries.length - 1].text += " " + nextRaw.trim();
+          i += 1;
+        } else {
+          break;
+        }
+      }
+      nodes.push(renderListItems(entries, `${keyBase}_ls_${startI}`, onClickFileLink));
+      continue;
+    }
+
+    // Paragraph (join contiguous plain lines until blank or block boundary)
+    const startI = i;
+    const paraLines: string[] = [raw];
+    i += 1;
+    while (i < lines.length) {
+      const nxt = lines[i];
+      const nt = nxt.trim();
+      if (
+        !nt ||
+        isHorizontalRule(nt) ||
+        /^#{1,4}\s+/.test(nt) ||
+        nt.startsWith(">") ||
+        parseListLine(nxt) !== null ||
+        (nt.includes("|") && i + 1 < lines.length && isTableSeparator(lines[i + 1]))
+      ) {
+        break;
+      }
+      paraLines.push(nxt);
+      i += 1;
+    }
+    nodes.push(
+      <p key={`${keyBase}_p_${startI}`}>
+        {paraLines.map((pl, pi) => (
+          <React.Fragment key={pi}>
+            {pi > 0 && <br />}
+            {renderInline(pl, onClickFileLink)}
+          </React.Fragment>
+        ))}
+      </p>
+    );
+  }
+
+  return nodes;
+}
+
+interface TextOrCodeSegment {
+  type: "text" | "code";
+  content: string;
+  lang?: string;
+}
+
+function splitFencedSegments(text: string): TextOrCodeSegment[] {
+  const segments: TextOrCodeSegment[] = [];
+  const lines = text.split(/\r?\n/);
+  let inFence = false;
+  let fenceLang = "";
+  let fenceBuf: string[] = [];
+  let textBuf: string[] = [];
+
+  const flushText = () => {
+    if (textBuf.length) {
+      segments.push({ type: "text", content: textBuf.join("\n") });
+      textBuf = [];
+    }
+  };
+  const flushCode = () => {
+    segments.push({ type: "code", lang: fenceLang, content: fenceBuf.join("\n") });
+    fenceBuf = [];
+    fenceLang = "";
+  };
+
+  for (const ln of lines) {
+    const trimmed = ln.trim();
+    if (!inFence) {
+      const openM = trimmed.match(/^`{3,}\s*([A-Za-z0-9_+#.-]*)\s*$/);
+      if (openM) {
+        flushText();
+        inFence = true;
+        fenceLang = openM[1] || "";
+        continue;
+      }
+      textBuf.push(ln);
+    } else {
+      if (/^`{3,}\s*$/.test(trimmed)) {
+        flushCode();
+        inFence = false;
+      } else {
+        fenceBuf.push(ln);
+      }
+    }
+  }
+
+  // Handle streaming unclosed code fence gracefully
+  if (inFence) {
+    flushCode();
+  } else {
+    flushText();
+  }
+  return segments;
+}
+
+export const MarkdownRenderer = React.memo(function MarkdownRenderer({
+  text,
+  onClickFileLink,
+}: MarkdownRendererProps) {
+  const segments = splitFencedSegments(text || "");
+  return (
+    <div className="md-body">
+      {segments.map((seg, idx) =>
+        seg.type === "code" ? (
+          <CodeCard key={`code_${idx}`} lang={seg.lang || ""} code={seg.content} />
+        ) : (
+          <React.Fragment key={`txt_${idx}`}>
+            {renderMarkdownBlocks(seg.content, `b_${idx}`, onClickFileLink)}
+          </React.Fragment>
+        )
+      )}
+    </div>
+  );
+});

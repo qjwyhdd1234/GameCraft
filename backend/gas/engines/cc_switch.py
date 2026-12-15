@@ -214,7 +214,7 @@ def discover_cc_switch_providers(
 
     rows: list[dict[str, Any]] = []
     try:
-        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2.0)
+        conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=2.0)
         conn.row_factory = sqlite3.Row
         try:
             cur = conn.execute(

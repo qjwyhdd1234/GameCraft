@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   FileCode2,
   GitBranch,
@@ -42,25 +42,27 @@ export const DiffReviewPane: React.FC<Props> = ({
   const [comments, setComments] = useState<DiffComment[]>([]);
   const [editingKey, setEditingKey] = useState<string>("");
   const [draftNote, setDraftNote] = useState("");
+  const diffSeqRef = useRef(0);
 
   const loadDiff = async () => {
     if (!projectId) return;
+    const seq = ++diffSeqRef.current;
     setLoading(true);
     try {
       const res = await api.getDiff(projectId);
+      if (diffSeqRef.current !== seq) return;
       setDiff(res);
       onCountChange?.(res.files?.length || 0);
-      if (res.files?.length && !res.files.some((f) => f.path === selectedPath)) {
-        setSelectedPath(res.files[0].path);
-      }
+      setSelectedPath((cur) => (res.files?.length && !res.files.some((f) => f.path === cur) ? res.files[0].path : cur));
     } catch (e: any) {
-      onToast(`读取 Git Diff 失败：${e?.message || String(e)}`);
+      if (diffSeqRef.current === seq) onToast(`读取 Git Diff 失败：${e?.message || String(e)}`);
     } finally {
-      setLoading(false);
+      if (diffSeqRef.current === seq) setLoading(false);
     }
   };
 
   useEffect(() => {
+    diffSeqRef.current += 1;
     setComments([]);
     setEditingKey("");
     loadDiff();

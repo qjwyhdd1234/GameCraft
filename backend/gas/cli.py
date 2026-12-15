@@ -192,6 +192,21 @@ def build_parser() -> argparse.ArgumentParser:
     ev = sub.add_parser("evidence", help="AI-Native: collect deterministic geometry assertions + Lab Delta-E visual metrics packet")
     ev.add_argument("--snapshot", default="", help="Optional snapshot_id to compare against locked reference")
 
+    cs = sub.add_parser("check-scripts", help="Run offline static script gate for active platform (Roblox Luau: builtin + selene/luau-lsp/stylua)")
+    cs.add_argument("--all", action="store_true", help="Check all project scripts")
+    cs.add_argument("--files", nargs="*", default=[], help="Optional relative script paths")
+
+    cm = sub.add_parser("check-model", help="Run 3D GLB/glTF preflight validator against target platform budget")
+    cm.add_argument("path", nargs="?", default="", help="Optional relative .glb/.gltf path (omit to scan all project models)")
+    cm.add_argument("--max-tris", type=int, default=0, help="Optional triangle budget override")
+    cm.add_argument("--max-tex", type=int, default=0, help="Optional max texture side px override")
+
+    csec = sub.add_parser("check-security", help="Run anti-cheat Remote audit (static + live Studio Playtest fuzzer)")
+    csec.add_argument("--max-remotes", type=int, default=24)
+    csec.add_argument("--keep-playing", action="store_true")
+
+    sub.add_parser("check-ui", help="Run multi-screen (Desktop/iPhone/iPad) responsive UI audit")
+
     return p
 
 
@@ -440,6 +455,59 @@ def main(argv: list[str] | None = None) -> int:
                 "POST",
                 "/api/studio/evidence",
                 {"project_id": pid, "snapshot_id": args.snapshot},
+            )
+        )
+
+    if args.cmd == "check-scripts":
+        return _print_json(
+            _http_json(
+                base,
+                "POST",
+                "/api/qa/check-scripts",
+                {"project_id": pid, "all_files": bool(args.all), "changed_files": args.files or None},
+                timeout=60.0,
+            )
+        )
+
+    if args.cmd == "check-model":
+        return _print_json(
+            _http_json(
+                base,
+                "POST",
+                "/api/qa/check-model",
+                {
+                    "project_id": pid,
+                    "path": args.path,
+                    "max_triangles": args.max_tris or None,
+                    "max_texture_side": args.max_tex or None,
+                },
+                timeout=60.0,
+            )
+        )
+
+    if args.cmd == "check-security":
+        return _print_json(
+            _http_json(
+                base,
+                "POST",
+                "/api/qa/check-security",
+                {
+                    "project_id": pid,
+                    "max_remotes": args.max_remotes,
+                    "stop_after": not bool(args.keep_playing),
+                },
+                timeout=180.0,
+            )
+        )
+
+    if args.cmd == "check-ui":
+        return _print_json(
+            _http_json(
+                base,
+                "POST",
+                "/api/qa/check-ui",
+                {"project_id": pid},
+                timeout=60.0,
             )
         )
 

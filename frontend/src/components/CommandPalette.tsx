@@ -86,13 +86,21 @@ export const CommandPalette: React.FC<Props> = ({
 
   useEffect(() => {
     if (!open || !projectId) return;
+    let cancelled = false;
     const t = window.setTimeout(() => {
       api
         .searchFiles(query, projectId, 14)
-        .then((res) => setFiles(res.items || []))
-        .catch(() => setFiles([]));
+        .then((res) => {
+          if (!cancelled) setFiles(res.items || []);
+        })
+        .catch(() => {
+          if (!cancelled) setFiles([]);
+        });
     }, 80);
-    return () => window.clearTimeout(t);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(t);
+    };
   }, [open, query, projectId]);
 
   const items = useMemo<PaletteAction[]>(() => {

@@ -36,6 +36,25 @@ export function useDraggablePanel({ storageKey, containerRef, scale = 1 }: UseDr
   const scaleRef = useRef(scale);
   scaleRef.current = scale || 1;
   const activeEndRef = useRef<(() => void) | null>(null);
+  const prevStorageKeyRef = useRef(storageKey);
+
+  useEffect(() => {
+    if (prevStorageKeyRef.current === storageKey) return;
+    prevStorageKeyRef.current = storageKey;
+    activeEndRef.current?.();
+    let loaded: Offset = { x: 0, y: 0 };
+    try {
+      const raw = window.localStorage.getItem(`dc_panel_pos_${storageKey}`);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (typeof parsed?.x === "number" && typeof parsed?.y === "number") {
+          loaded = { x: parsed.x, y: parsed.y };
+        }
+      }
+    } catch {}
+    offsetRef.current = loaded;
+    setOffset(loaded);
+  }, [storageKey]);
 
   useEffect(() => () => {
     activeEndRef.current?.();
@@ -62,12 +81,15 @@ export function useDraggablePanel({ storageKey, containerRef, scale = 1 }: UseDr
       if (!el || !box) return;
       const cur = offsetRef.current;
       const r = el.getBoundingClientRect();
-      let nx = cur.x;
-      let ny = cur.y;
-      if (r.left < box.left + 6) nx += box.left + 6 - r.left;
-      if (r.right > box.right - 6) nx -= r.right - (box.right - 6);
-      if (r.top < box.top + 6) ny += box.top + 6 - r.top;
-      if (r.bottom > box.bottom - 6) ny -= r.bottom - (box.bottom - 6);
+      const invScale = 1 / Math.max(0.2, scaleRef.current);
+      let dxPx = 0;
+      let dyPx = 0;
+      if (r.left < box.left + 6) dxPx += box.left + 6 - r.left;
+      if (r.right > box.right - 6) dxPx -= r.right - (box.right - 6);
+      if (r.top < box.top + 6) dyPx += box.top + 6 - r.top;
+      if (r.bottom > box.bottom - 6) dyPx -= r.bottom - (box.bottom - 6);
+      const nx = cur.x + dxPx * invScale;
+      const ny = cur.y + dyPx * invScale;
       if (Math.abs(nx - cur.x) > 1 || Math.abs(ny - cur.y) > 1) {
         const clamped = { x: Math.round(nx), y: Math.round(ny) };
         offsetRef.current = clamped;
@@ -172,6 +194,8 @@ export function useDraggablePanel({ storageKey, containerRef, scale = 1 }: UseDr
     gripProps: {
       onMouseDown: onGripMouseDown,
       onDoubleClick: (e: React.MouseEvent) => {
+        const tgt = e.target as HTMLElement | null;
+        if (tgt && tgt.closest("button, input, textarea, select, a")) return;
         e.stopPropagation();
         resetOffset();
       },

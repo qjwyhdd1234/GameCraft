@@ -260,8 +260,11 @@ class StudioBridge:
             self._stack = stack
             self._session = session
             return session
-        except Exception:
-            await stack.aclose()
+        except BaseException:
+            try:
+                await stack.aclose()
+            except Exception:
+                pass
             raise
 
     async def _reset_unlocked(self) -> None:
@@ -291,7 +294,7 @@ class StudioBridge:
                 self._thread = None
                 self._op_lock = None
 
-    async def _with_retry_on_worker(self, fn, *, allow_retry: bool = True):
+    async def _with_retry_on_worker(self, fn, *, allow_retry: bool = True, reset_on_timeout: bool = True):
         last_exc: Exception | None = None
         attempts = 2 if allow_retry else 1
         for attempt in range(attempts):
@@ -300,7 +303,10 @@ class StudioBridge:
                 return await fn(session)
             except Exception as exc:
                 last_exc = exc
-                await self._reset_unlocked()
+                is_timeout = isinstance(exc, (asyncio.TimeoutError, TimeoutError))
+                # Do not kill the live StudioMCP worker when a slow write/save_place times out
+                if not is_timeout or reset_on_timeout:
+                    await self._reset_unlocked()
                 if attempt + 1 >= attempts:
                     break
         assert last_exc is not None
@@ -336,7 +342,7 @@ class StudioBridge:
             async def _op(session: ClientSession):
                 return await asyncio.wait_for(session.call_tool(tool_name, args), timeout=timeout)
 
-            return await self._with_retry_on_worker(_op, allow_retry=is_read_only)
+            return await self._with_retry_on_worker(_op, allow_retry=is_read_only, reset_on_timeout=is_read_only)
 
         return await self._run_on_worker(_job)
 
@@ -389,7 +395,13 @@ class StudioBridge:
             else {"studio_id": sid, "code": script, "datamodel_type": datamodel_type}
         )
         res = await self.call_raw("execute_luau", args, timeout=timeout)
-        return decode_text_result(res)
+        decoded = decode_text_result(res)
+        if getattr(res, "isError", False):
+            if isinstance(decoded, str) and not decoded.startswith("[Luau Error]"):
+                return f"[Luau Error] {decoded}"
+            if decoded is None:
+                return "[Luau Error] StudioMCP execute_luau returned isError=true"
+        return decoded
 
     async def capture_image(
         self,
@@ -418,6 +430,32 @@ class StudioBridge:
                 return save_to
         txt = decode_text_result(res)
         raise RuntimeError(f"screen_capture did not return an image: {txt}")
+
+    async def save_place(
+        self,
+        studio_id: str | None = None,
+        *,
+        notes: str = "",
+        timeout: float = 90.0,
+    ) -> dict[str, Any]:
+        """Save the active Roblox Studio place with a generous timeout and explicit error inspection."""
+        sid, _ = await self.resolve_studio_id(studio_id)
+        args: dict[str, Any] = {"studio_id": sid}
+        if notes:
+            args["notes"] = str(notes)[:200]
+        res = await self.call_raw("save_place", args, timeout=timeout)
+        decoded = decode_text_result(res)
+        is_err = bool(getattr(res, "isError", False))
+        raw_str = decoded if isinstance(decoded, str) else json.dumps(decoded, ensure_ascii=False)
+        low = raw_str.lower()
+        if not is_err and any(tok in low for tok in ("target is not reachable", "dmn_id_edit", "failed to save", "error:")):
+            is_err = True
+        return {
+            "ok": not is_err,
+            "saved": not is_err,
+            "raw": raw_str[:300],
+            "error": raw_str[:300] if is_err else "",
+        }
 
     async def get_studio_state(self, studio_id: str | None = None) -> Any:
         sid, _ = await self.resolve_studio_id(studio_id)

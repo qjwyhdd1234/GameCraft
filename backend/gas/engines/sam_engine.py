@@ -138,19 +138,29 @@ def is_sam_ready() -> bool:
 
 
 def _download_single_weight(fname: str) -> Path:
+    import httpx
+    from .proxy import _build_ssl_verify, _load_saved_network_cfg, resolve_proxy_settings
+
     SAM_MODELS_DIR.mkdir(parents=True, exist_ok=True)
     dst = SAM_MODELS_DIR / fname
     if dst.is_file() and dst.stat().st_size > 1_000_000:
         return dst
 
+    st = resolve_proxy_settings(_load_saved_network_cfg())
+    proxy_url = None if st["mode"] == "direct" or not st["effectiveProxy"] else st["effectiveProxy"]
+    verify = _build_ssl_verify()
+    headers_base = {"User-Agent": "DreamcraftStudio/1.0"}
+
     last_err = ""
     for base in MODEL_MIRRORS:
         url = f"{base}/{fname}"
         try:
-            req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "DreamcraftStudio/1.0"})
-            with urllib.request.urlopen(req, timeout=20) as resp:
-                final_url = resp.geturl()
-                total = int(resp.headers.get("Content-Length") or 0)
+            with httpx.Client(timeout=25.0, follow_redirects=True, proxy=proxy_url, trust_env=False, verify=verify) as hc:
+                head = hc.head(url, headers=headers_base)
+                if head.status_code >= 400:
+                    continue
+                final_url = str(head.url)
+                total = int(head.headers.get("Content-Length") or 0)
             if total < 1_000_000:
                 continue
 
@@ -168,14 +178,10 @@ def _download_single_weight(fname: str) -> Path:
                 expected = e - s + 1
                 for attempt in range(4):
                     try:
-                        r_req = urllib.request.Request(
-                            final_url,
-                            headers={"Range": f"bytes={s}-{e}", "User-Agent": "DreamcraftStudio/1.0"},
-                        )
-                        with urllib.request.urlopen(r_req, timeout=90) as r:
-                            data = r.read()
-                            if len(data) == expected:
-                                return idx, data
+                        with httpx.Client(timeout=90.0, follow_redirects=True, proxy=proxy_url, trust_env=False, verify=verify) as cc:
+                            r = cc.get(final_url, headers={**headers_base, "Range": f"bytes={s}-{e}"})
+                            if r.status_code in (200, 206) and len(r.content) == expected:
+                                return idx, r.content
                     except Exception:
                         time.sleep(0.5 * (attempt + 1))
                 raise RuntimeError(f"Chunk {idx} download failed")
@@ -328,7 +334,9 @@ def _run_decoder_raw(
 
     has_box = False
     if box and len(box) == 4:
-        u1, v1, u2, v2 = [float(np.clip(x, 0.0, 1.0)) for x in box]
+        rx1, ry1, rx2, ry2 = [float(np.clip(x, 0.0, 1.0)) for x in box]
+        u1, u2 = min(rx1, rx2), max(rx1, rx2)
+        v1, v2 = min(ry1, ry2), max(ry1, ry2)
         if u2 > u1 and v2 > v1:
             coords.append([u1 * float(max(1, enc_w - 1)), v1 * float(max(1, enc_h - 1))])
             labels.append(2.0)

@@ -819,7 +819,7 @@ class SpatialAndApiTests(unittest.TestCase):
                     return {"ok": True}
 
                 async def get_console_output(self, studio_id=None):
-                    return {"lines": self.console_lines}
+                    return {"lines": self.console_lines if self.playing else []}
 
                 async def execute_luau(self, script: str, studio_id=None, timeout: float = 25.0, *, datamodel_type: str = "Edit"):
                     return await super().execute_luau(script, studio_id=studio_id, timeout=timeout)
@@ -1069,8 +1069,15 @@ class SpatialAndApiTests(unittest.TestCase):
     def test_agy_cli_add_dir_and_denied_action_never_leaks_raw_ndjson(self):
         import os
         import sys
-        from gas.agent.models import _collect_extra_cli_dirs, run_local_cli_turn
+        from gas.agent.models import _collect_extra_cli_dirs, _resolve_agy_model_and_effort, run_local_cli_turn
         from gas.config import SNAPSHOTS_DIR
+
+        # Verify model-suffix vs --effort conflict resolution
+        self.assertEqual(_resolve_agy_model_and_effort("gemini-4-neon-high", "low", micro_fast=True), ("gemini-4-neon-low", ""))
+        self.assertEqual(_resolve_agy_model_and_effort("gemini-4-neon-high", "low", micro_fast=False), ("gemini-4-neon-high", ""))
+        self.assertEqual(_resolve_agy_model_and_effort("claude-opus-5-5-high", "high", micro_fast=True), ("claude-opus-5-5-low", ""))
+        self.assertEqual(_resolve_agy_model_and_effort("gemini-pro-orchestrator", "high", micro_fast=False), ("gemini-pro-orchestrator", "high"))
+        self.assertEqual(_resolve_agy_model_and_effort("gemini-pro-orchestrator", "high", micro_fast=True), ("gemini-pro-orchestrator", "low"))
 
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -1088,11 +1095,15 @@ class SpatialAndApiTests(unittest.TestCase):
             self.assertIn(str(ext_dir.resolve()), extra)
             self.assertNotIn(str(proj.resolve()), extra)
 
-            # Fake agy CLI wrapper that echoes the exact denied_actions stream-json payload
+            # Fake agy CLI wrapper verifying flags + denied_actions stream-json handling
             fake_py = root / "fake_agy.py"
             fake_py.write_text(
                 "import json, sys\n"
                 "assert '--add-dir' in sys.argv, f'missing --add-dir in {sys.argv}'\n"
+                "if '--mode' in sys.argv and sys.argv[sys.argv.index('--mode') + 1] == 'plan':\n"
+                "    assert '--dangerously-skip-permissions' not in sys.argv\n"
+                "else:\n"
+                "    assert '--dangerously-skip-permissions' in sys.argv\n"
                 "events = [\n"
                 "  {'event':'step_update','step_update':{'conversation_id':'c-test','step_index':2,'state':'ERROR','step_type':'tool','tool_name':'read_file','tool_info':{'name':'read_file','error':{'type':'TOOL_ERROR','message':'permission check failed for read_file'}}}},\n"
                 "  {'event':'step_update','step_update':{'conversation_id':'c-test','step_index':3,'state':'DONE','step_type':'tool','tool_name':'read_file'}},\n"

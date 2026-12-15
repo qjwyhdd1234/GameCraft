@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { Check, Globe, Loader2, RefreshCw, Search, Settings, Zap } from "lucide-react";
-import { api } from "../api";
+import { Check, Globe, Loader2, RefreshCw, Search, Settings, Square, Zap } from "lucide-react";
+import { api, CancelableOp, isAbortError } from "../api";
 import type { NetworkConfig, NetworkProxyStatus, ProxyNodesResponse } from "../types";
 
 interface Props {
@@ -40,6 +40,9 @@ export const ProxyNodePopover: React.FC<Props> = ({
   const [switchingNode, setSwitchingNode] = useState("");
   const [testingDelay, setTestingDelay] = useState(false);
   const [liveDelays, setLiveDelays] = useState<Record<string, number>>({});
+  const delayOpRef = useRef<CancelableOp | null>(null);
+
+  useEffect(() => () => delayOpRef.current?.cancel(), []);
 
   const loadNodes = async () => {
     setLoading(true);
@@ -120,19 +123,32 @@ export const ProxyNodePopover: React.FC<Props> = ({
     }
   };
 
+  const handleStopDelayTest = () => {
+    delayOpRef.current?.cancel();
+    delayOpRef.current = null;
+    setTestingDelay(false);
+    onToast("已手动停止代理节点测速");
+  };
+
   const handleTestDelay = async () => {
     if (!activeGroupObj) return;
+    delayOpRef.current?.cancel();
+    const op = new CancelableOp("代理节点测速");
+    delayOpRef.current = op;
     setTestingDelay(true);
     try {
-      const res = await api.testProxyDelays(activeGroupObj.name);
+      const res = await api.testProxyDelays(activeGroupObj.name, undefined, op.control);
+      if (op.cancelled) return;
       if (res.ok && res.delays) {
         setLiveDelays((prev) => ({ ...prev, ...res.delays }));
         onToast(`已完成「${activeGroupObj.name}」延迟测速`);
       }
     } catch (e: any) {
+      if (op.cancelled || isAbortError(e)) return;
       onToast(`测速失败：${e?.message || String(e)}`);
     } finally {
-      setTestingDelay(false);
+      if (delayOpRef.current === op) delayOpRef.current = null;
+      if (!op.cancelled) setTestingDelay(false);
     }
   };
 
@@ -140,7 +156,7 @@ export const ProxyNodePopover: React.FC<Props> = ({
   const isDirect = mode === "direct";
   const hasEffective = Boolean(proxyStatus?.effectiveProxy) && !isDirect;
   const activeNodeName = proxyStatus?.activeNode || data?.activeNode || "";
-  const activeDelay = proxyStatus?.activeDelayMs || (activeNodeName ? liveDelays[activeNodeName] : 0) || 0;
+  const activeDelay = (activeNodeName ? liveDelays[activeNodeName] : 0) || proxyStatus?.activeDelayMs || 0;
   const portSuffix = proxyStatus?.effectiveProxy?.match(/:(\d+)$/)?.[1] || "";
 
   const pillLabel = isDirect
@@ -193,17 +209,29 @@ export const ProxyNodePopover: React.FC<Props> = ({
             </div>
             <div style={{ display: "flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
               {data?.connected && (
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  style={{ height: 24, padding: "0 8px", fontSize: 11 }}
-                  disabled={testingDelay}
-                  onClick={handleTestDelay}
-                  title="测试当前策略组节点延迟"
-                >
-                  {testingDelay ? <Loader2 size={11} className="spin" /> : <Zap size={11} color="var(--amber)" />}
-                  测速
-                </button>
+                testingDelay ? (
+                  <button
+                    type="button"
+                    className="btn btn-danger-ghost btn-sm"
+                    style={{ height: 24, padding: "0 8px", fontSize: 11 }}
+                    onClick={handleStopDelayTest}
+                    title="立即停止延迟测速"
+                  >
+                    <Square size={9} fill="currentColor" />
+                    停止
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    style={{ height: 24, padding: "0 8px", fontSize: 11 }}
+                    onClick={handleTestDelay}
+                    title="测试当前策略组节点延迟"
+                  >
+                    <Zap size={11} color="var(--amber)" />
+                    测速
+                  </button>
+                )
               )}
               <button
                 type="button"

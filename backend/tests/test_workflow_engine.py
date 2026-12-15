@@ -96,8 +96,9 @@ class WorkflowEngineTests(unittest.TestCase):
 
     def test_stage_planner_domains(self):
         map_stages = build_stage_plan("按效果图把主岛地图做出来", has_reference=True)
-        self.assertEqual(len(map_stages), 5)
+        self.assertEqual(len(map_stages), 3)
         self.assertEqual(map_stages[0]["id"], "atmosphere")
+        self.assertEqual(map_stages[1]["id"], "landmarks_foliage")
         self.assertEqual(map_stages[-1]["id"], "polish_audit")
 
         gp_stages = build_stage_plan("实现背包 UI 与烹饪交互玩法系统")

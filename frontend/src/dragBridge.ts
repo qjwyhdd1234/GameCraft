@@ -19,6 +19,12 @@ export interface DreamcraftDragItem {
 
 let activeDragItem: DreamcraftDragItem | null = null;
 
+if (typeof window !== "undefined") {
+  window.addEventListener("dragend", () => {
+    activeDragItem = null;
+  });
+}
+
 export function setActiveDragItem(item: DreamcraftDragItem | null) {
   activeDragItem = item;
 }
@@ -44,6 +50,9 @@ export function readNativeCanvasDrag(e: React.DragEvent): DreamcraftDragItem | n
       if (parsed && typeof parsed.path === "string") return parsed as DreamcraftDragItem;
     }
   } catch {}
+  if (e.dataTransfer?.files && e.dataTransfer.files.length > 0) {
+    return null;
+  }
   return activeDragItem;
 }
 

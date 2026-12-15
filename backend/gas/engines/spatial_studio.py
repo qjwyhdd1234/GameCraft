@@ -1706,7 +1706,10 @@ async def isolate_render_studio_model(
             sheet_inputs.append((angle["label"], vpath))
     finally:
         try:
-            await bridge.execute_luau(build_isolate_cleanup_luau(saved_cam), studio_id=studio_id, timeout=20)
+            await asyncio.wait_for(
+                asyncio.shield(bridge.execute_luau(build_isolate_cleanup_luau(saved_cam), studio_id=studio_id, timeout=15)),
+                timeout=8.0,
+            )
         except Exception:
             pass
 
@@ -1808,8 +1811,8 @@ def _studio_has_client(state: Any) -> bool:
     return '"client"' in txt or "playing" in txt
 
 
-def _parse_console_diagnostics(raw_console: Any) -> tuple[list[str], list[str], list[str]]:
-    """Extract runtime error lines, warning lines, and clean tail lines from get_console_output."""
+def _extract_console_lines(raw_console: Any) -> list[str]:
+    """Normalize get_console_output responses into a clean list of non-empty lines."""
     if isinstance(raw_console, dict):
         lines_raw: Any = None
         found_key = False
@@ -1820,21 +1823,48 @@ def _parse_console_diagnostics(raw_console: Any) -> tuple[list[str], list[str], 
                 break
         if found_key:
             if isinstance(lines_raw, list):
-                lines = [str(x).strip() for x in lines_raw if str(x).strip()]
-            else:
-                lines = [ln.strip() for ln in str(lines_raw).splitlines() if ln.strip()]
-        else:
-            # Explicit error lists if provided directly by MCP without raw lines
-            explicit_errs = raw_console.get("errors")
-            if isinstance(explicit_errs, list):
-                lines = [str(x).strip() for x in explicit_errs if str(x).strip()]
-            else:
-                lines = []
-    elif isinstance(raw_console, list):
-        lines = [str(x).strip() for x in raw_console if str(x).strip()]
-    else:
-        lines = [ln.strip() for ln in str(raw_console or "").splitlines() if ln.strip()]
+                return [str(x).strip() for x in lines_raw if str(x).strip()]
+            return [ln.strip() for ln in str(lines_raw).splitlines() if ln.strip()]
+        explicit_errs = raw_console.get("errors")
+        if isinstance(explicit_errs, list):
+            return [str(x).strip() for x in explicit_errs if str(x).strip()]
+        return []
+    if isinstance(raw_console, list):
+        return [str(x).strip() for x in raw_console if str(x).strip()]
+    return [ln.strip() for ln in str(raw_console or "").splitlines() if ln.strip()]
 
+
+def _diff_console_lines(before: list[str], after: list[str]) -> list[str]:
+    """Return only console lines newly emitted after the pre-playtest baseline."""
+    if not before:
+        return list(after)
+    if not after:
+        return []
+    n_b = len(before)
+    if len(after) >= n_b and after[:n_b] == before:
+        return after[n_b:]
+    # Rolling ring-buffer overlap: find longest suffix of `before` matching prefix of `after`
+    max_ov = min(n_b, len(after))
+    for k in range(max_ov, 0, -1):
+        if before[n_b - k :] == after[:k]:
+            return after[k:]
+    # Fallback multiset subtraction preserving chronological order
+    counts: dict[str, int] = {}
+    for ln in before:
+        counts[ln] = counts.get(ln, 0) + 1
+    delta: list[str] = []
+    for ln in after:
+        c = counts.get(ln, 0)
+        if c > 0:
+            counts[ln] = c - 1
+        else:
+            delta.append(ln)
+    return delta
+
+
+def _parse_console_diagnostics(raw_console: Any) -> tuple[list[str], list[str], list[str]]:
+    """Extract runtime error lines, warning lines, and clean tail lines from get_console_output."""
+    lines = _extract_console_lines(raw_console)
     errors: list[str] = []
     warnings: list[str] = []
     for ln in lines:
@@ -1978,12 +2008,18 @@ async def capture_studio_motion_preview(
     finally:
         if started_play_here:
             try:
-                await bridge.start_stop_play(False, studio_id=studio_id)
+                await asyncio.wait_for(
+                    asyncio.shield(bridge.start_stop_play(False, studio_id=studio_id)),
+                    timeout=8.0,
+                )
             except Exception:
                 pass
         if isinstance(setup, dict) and setup.get("ok"):
             try:
-                await bridge.execute_luau(build_isolate_cleanup_luau(saved_cam), studio_id=studio_id, timeout=20)
+                await asyncio.wait_for(
+                    asyncio.shield(bridge.execute_luau(build_isolate_cleanup_luau(saved_cam), studio_id=studio_id, timeout=15)),
+                    timeout=8.0,
+                )
             except Exception:
                 pass
 
@@ -2092,20 +2128,31 @@ async def verify_studio_gameplay(
     probe_results: dict[str, Any] = {}
     frames: list[tuple[str, Path]] = []
 
+    before_console_lines: list[str] = []
     try:
         st = await bridge.get_studio_state(studio_id=studio_id)
         if not _studio_has_client(st):
-            await bridge.start_stop_play(True, studio_id=studio_id)
+            try:
+                pre_console = await bridge.get_console_output(studio_id=studio_id)
+                before_console_lines = _extract_console_lines(pre_console)
+                probe_results["preExistingConsoleLines"] = len(before_console_lines)
+            except Exception:
+                before_console_lines = []
+            start_res = await bridge.start_stop_play(True, studio_id=studio_id)
+            probe_results["startPlay"] = start_res
             started_here = True
             ready = False
-            for _ in range(30):
+            for _ in range(24):
                 await asyncio.sleep(0.5)
                 st2 = await bridge.get_studio_state(studio_id=studio_id)
                 if _studio_has_client(st2):
                     ready = True
                     break
             probe_results["clientReady"] = ready
-            await asyncio.sleep(1.0)
+            if ready:
+                await asyncio.sleep(0.8)
+            else:
+                probe_results["clientError"] = "Playtest 未能在 12s 内进入 Client/Server 运行态（Studio 可能处于编辑态弹窗、未聚焦或云端同步中）"
         else:
             probe_results["clientReady"] = True
 
@@ -2115,49 +2162,56 @@ async def verify_studio_gameplay(
         await bridge.capture_image(boot_path, studio_id=studio_id)
         frames.append(("首屏状态", boot_path))
 
-        # 2. Optional Server probe
-        if server_test_luau.strip():
-            probe_results["serverTest"] = await bridge.execute_luau(
-                server_test_luau, studio_id=studio_id, datamodel_type="Server", timeout=25
-            )
+        if probe_results.get("clientReady"):
+            # 2. Optional Server probe
+            if server_test_luau.strip():
+                probe_results["serverTest"] = await bridge.execute_luau(
+                    server_test_luau, studio_id=studio_id, datamodel_type="Server", timeout=25
+                )
 
-        # 3. Optional Character Navigation
-        if navigate_to.strip():
-            probe_results["navigation"] = await bridge.character_navigation(
-                instance_path=navigate_to.strip(), studio_id=studio_id
-            )
-            mid_path = snap_dir / f"snapplay_{uuid.uuid4().hex[:10]}.png"
-            await bridge.capture_image(mid_path, studio_id=studio_id)
-            frames.append(("角色移动后", mid_path))
+            # 3. Optional Character Navigation
+            if navigate_to.strip():
+                probe_results["navigation"] = await bridge.character_navigation(
+                    instance_path=navigate_to.strip(), studio_id=studio_id
+                )
+                mid_path = snap_dir / f"snapplay_{uuid.uuid4().hex[:10]}.png"
+                await bridge.capture_image(mid_path, studio_id=studio_id)
+                frames.append(("角色移动后", mid_path))
 
-        # 4. Optional Keyboard Actions
-        if key_actions:
-            probe_results["keyboardInput"] = await bridge.user_keyboard_input(
-                key_actions, datamodel_type="Client", studio_id=studio_id
-            )
-            await asyncio.sleep(0.25)
+            # 4. Optional Keyboard Actions
+            if key_actions:
+                probe_results["keyboardInput"] = await bridge.user_keyboard_input(
+                    key_actions, datamodel_type="Client", studio_id=studio_id
+                )
+                await asyncio.sleep(0.25)
 
-        # 5. Optional Client probe
-        if client_test_luau.strip():
-            probe_results["clientTest"] = await bridge.execute_luau(
-                client_test_luau, studio_id=studio_id, datamodel_type="Client", timeout=25
-            )
+            # 5. Optional Client probe
+            if client_test_luau.strip():
+                probe_results["clientTest"] = await bridge.execute_luau(
+                    client_test_luau, studio_id=studio_id, datamodel_type="Client", timeout=25
+                )
 
-        # 6. Burst capture live action frames
-        burst_n = 5 if capture_motion else 1
-        for i in range(burst_n):
-            fpath = snap_dir / f"snapplay_{uuid.uuid4().hex[:10]}.png"
-            await bridge.capture_image(fpath, studio_id=studio_id)
-            frames.append((f"交互帧 {i + 1}", fpath))
-            if i + 1 < burst_n:
-                await asyncio.sleep(0.22)
+            # 6. Burst capture live action frames
+            burst_n = 5 if capture_motion else 1
+            for i in range(burst_n):
+                fpath = snap_dir / f"snapplay_{uuid.uuid4().hex[:10]}.png"
+                await bridge.capture_image(fpath, studio_id=studio_id)
+                frames.append((f"交互帧 {i + 1}", fpath))
+                if i + 1 < burst_n:
+                    await asyncio.sleep(0.22)
 
         raw_console = await bridge.get_console_output(studio_id=studio_id)
-        errors, warnings, tail = _parse_console_diagnostics(raw_console)
+        after_lines = _extract_console_lines(raw_console)
+        delta_lines = _diff_console_lines(before_console_lines, after_lines)
+        errors, warnings, tail = _parse_console_diagnostics(delta_lines)
+        probe_results["newConsoleLines"] = len(delta_lines)
     finally:
         if started_here and stop_after:
             try:
-                await bridge.start_stop_play(False, studio_id=studio_id)
+                await asyncio.wait_for(
+                    asyncio.shield(bridge.start_stop_play(False, studio_id=studio_id)),
+                    timeout=8.0,
+                )
             except Exception:
                 pass
 
@@ -2167,14 +2221,22 @@ async def verify_studio_gameplay(
     sheet_path = snap_dir / f"{sheet_id}.png"
     anim_path = snap_dir / f"{anim_id}.webp"
 
-    render_motion_strip_and_animated_preview(
-        frames,
-        sheet_path,
-        anim_path,
-        title=f"PLAYTEST VERIFY: {test_goal[:36]}",
-        subtitle=f"{'PASS (0 Errors)' if passed else f'FAIL ({len(errors)} Errors)'} | {len(frames)} captures",
-        frame_duration_ms=260,
-    )
+    try:
+        render_motion_strip_and_animated_preview(
+            frames,
+            sheet_path,
+            anim_path,
+            title=f"PLAYTEST VERIFY: {test_goal[:36]}",
+            subtitle=f"{'PASS (0 Errors)' if passed else f'FAIL ({len(errors)} Errors)'} | {len(frames)} captures",
+            frame_duration_ms=260,
+        )
+    finally:
+        for _lbl, fpath in frames:
+            try:
+                if fpath.is_file() and fpath.name.startswith("snapplay_"):
+                    fpath.unlink()
+            except OSError:
+                pass
 
     if project_root and project_root.is_dir():
         try:

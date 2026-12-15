@@ -219,7 +219,8 @@ local result = {{
   openZonesCount = #openZones,
   openZones = openZones,
 }}
-print("DREAMCRAFT_SCENE_GRAPH:" .. HttpService:JSONEncode(result))
+local _payload = "DREAMCRAFT_SCENE_GRAPH:" .. HttpService:JSONEncode(result)
+return _payload
 """
 
 
@@ -639,7 +640,8 @@ if not okAll then
 else
   if rec then ChangeHistoryService:FinishRecording(rec, Enum.FinishRecordingOperation.Commit) end
 end
-print("DREAMCRAFT_SCENE_PATCH:" .. HttpService:JSONEncode(stats))
+local _payload = "DREAMCRAFT_SCENE_PATCH:" .. HttpService:JSONEncode(stats)
+return _payload
 """
 
 
@@ -853,7 +855,7 @@ for i = 1, math.min(#topBoxes, 60) do
   if #overlaps >= 12 then break end
 end
 
-print("DREAMCRAFT_GEOM_ASSERT:" .. HttpService:JSONEncode({
+local _payload = "DREAMCRAFT_GEOM_ASSERT:" .. HttpService:JSONEncode({
   ok = true,
   floatingCount = #floating,
   floatingSample = {table.unpack(floating, 1, math.min(10, #floating))},
@@ -862,7 +864,8 @@ print("DREAMCRAFT_GEOM_ASSERT:" .. HttpService:JSONEncode({
   overlapCount = #overlaps,
   overlapSample = overlaps,
   checkedModels = #topBoxes,
-}))
+})
+return _payload
 """
 
 
