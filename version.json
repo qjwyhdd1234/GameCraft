@@ -1,7 +1,7 @@
 {
-  "version": "1.0.4",
+  "version": "1.0.5",
   "repo": "https://gitcode.com/qjwyhdd/dreamcraft-studio",
   "branch": "main",
   "publishedAt": "2026-12-15",
-  "notes": "造梦工坊 v1.0.4：修复轮廓浮卡/标签因 CSS animation-fill-mode: both 锁定 transform 导致无法拖动的问题，并彻底防止按钮/输入框点击穿透到底层画布。"
+  "notes": "造梦工坊 v1.0.5：Antigravity 风格对话与富文本 Markdown 排版（表格/提示卡/语法高亮/极简步骤轨与底部指标条）、持续模式 3 阶段提速与视觉截图压缩折叠、Studio 断连急停与每阶段即时存盘防丢档、Playtest 基线差量校验、参考图自动兜底、全功能手动停止与多平台 QA 门禁。"
 }
