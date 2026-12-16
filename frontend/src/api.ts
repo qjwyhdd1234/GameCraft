@@ -26,8 +26,14 @@ import type {
   Snapshot,
   SpatialPick,
   StudioCompanionStatus,
+  StudioLightingState,
+  StudioTunableObject,
+  StudioTunableUi,
+  TuningOverviewResponse,
+  TuningQuickFrame,
   UpdaterState,
   UsageSnapshot,
+  VisualEvolutionRecord,
   WorkflowCheckpoint,
   WorkerRole,
   WorkerSandboxDiff,
@@ -45,6 +51,8 @@ export class CancelableOp {
   readonly label: string;
   private readonly ac = new AbortController();
   private _cancelled = false;
+  private _started = false;
+  private _finished = false;
 
   constructor(label = "op") {
     this.label = label;
@@ -60,7 +68,12 @@ export class CancelableOp {
   }
 
   get control(): ReqControl {
+    this._started = true;
     return { signal: this.ac.signal, opId: this.id };
+  }
+
+  finish(): void {
+    this._finished = true;
   }
 
   cancel(): void {
@@ -69,7 +82,9 @@ export class CancelableOp {
     try {
       this.ac.abort();
     } catch {}
-    fetch(`/api/ops/${encodeURIComponent(this.id)}/cancel`, { method: "POST" }).catch(() => {});
+    if (this._started && !this._finished) {
+      fetch(`/api/ops/${encodeURIComponent(this.id)}/cancel`, { method: "POST" }).catch(() => {});
+    }
   }
 }
 
@@ -77,38 +92,56 @@ export function isAbortError(err: any): boolean {
   if (!err) return false;
   if (err.name === "AbortError" || err.cancelled) return true;
   const msg = String(err.message || err);
-  return msg.includes("aborted") || msg.includes("AbortError") || msg.includes("操作已手动停止");
+  return msg === "操作已手动停止" || msg === "The user aborted a request." || msg.includes("AbortError");
 }
 
 function withCtrl(ctrl?: ReqControl): RequestInit & { opId?: string } {
   return ctrl ? { signal: ctrl.signal, opId: ctrl.opId } : {};
 }
 
-async function req<T>(url: string, init?: RequestInit & { opId?: string }): Promise<T> {
-  const { opId, ...rest } = init || {};
+async function req<T>(url: string, init?: RequestInit & { opId?: string; timeoutMs?: number }): Promise<T> {
+  const { opId, timeoutMs, ...rest } = init || {};
   const headers: Record<string, string> = {
-    "Content-Type": "application/json",
+    ...(rest.body !== undefined ? { "Content-Type": "application/json" } : {}),
     ...(opId ? { "X-Dreamcraft-Op-Id": opId } : {}),
     ...((rest.headers as Record<string, string>) || {}),
   };
-  const res = await fetch(url, {
-    ...rest,
-    headers,
-  });
-  if (res.status === 499) {
-    const err = new Error("操作已手动停止");
-    err.name = "AbortError";
-    throw err;
+  let timer: number | null = null;
+  let signal = rest.signal;
+  let localAc: AbortController | null = null;
+  if (timeoutMs && timeoutMs > 0) {
+    localAc = new AbortController();
+    const onExtAbort = () => localAc?.abort();
+    if (rest.signal) {
+      if (rest.signal.aborted) localAc.abort();
+      else rest.signal.addEventListener("abort", onExtAbort, { once: true });
+    }
+    timer = window.setTimeout(() => localAc?.abort(), timeoutMs);
+    signal = localAc.signal;
   }
-  if (!res.ok) {
-    let detail = `HTTP ${res.status}`;
-    try {
-      const err = await res.json();
-      detail = err?.detail || detail;
-    } catch {}
-    throw new Error(detail);
+  try {
+    const res = await fetch(url, {
+      ...rest,
+      signal,
+      headers,
+    });
+    if (res.status === 499) {
+      const err = new Error("操作已手动停止");
+      err.name = "AbortError";
+      throw err;
+    }
+    if (!res.ok) {
+      let detail = `HTTP ${res.status}`;
+      try {
+        const err = await res.json();
+        detail = err?.detail || detail;
+      } catch {}
+      throw new Error(detail);
+    }
+    return res.json();
+  } finally {
+    if (timer !== null) window.clearTimeout(timer);
   }
-  return res.json();
 }
 
 export const api = {
@@ -136,7 +169,14 @@ export const api = {
   getKnowledge: () => req<KnowledgeBundle>("/api/knowledge"),
   saveKnowledge: (payload: {
     modelingExperience?: string;
+    scenePropExperience?: string;
     mapExperience?: string;
+    gameplayExperience?: string;
+    uiUxExperience?: string;
+    animationVfxExperience?: string;
+    debugOptExperience?: string;
+    designOrchestrationExperience?: string;
+    audioCameraFeelExperience?: string;
     verificationRules?: string;
     userMemory?: string;
   }) => req<KnowledgeBundle>("/api/knowledge", { method: "PUT", body: JSON.stringify(payload) }),
@@ -183,9 +223,11 @@ export const api = {
       camera_preset?: string;
       target_path?: string;
       auto_decompose?: boolean;
+      multi_angle?: boolean;
+      angles?: string[];
     },
     ctrl?: ReqControl
-  ) => req<{ ok: boolean; snapshot: Snapshot }>("/api/snapshots/capture-studio", { method: "POST", body: JSON.stringify(payload), ...withCtrl(ctrl) }),
+  ) => req<{ ok: boolean; snapshot: Snapshot; views?: Snapshot[] }>("/api/snapshots/capture-studio", { method: "POST", body: JSON.stringify(payload), ...withCtrl(ctrl) }),
   openAssetSnapshot: (projectId: string, relPath: string, title = "") =>
     req<{ ok: boolean; snapshot: Snapshot; contentClass: ContentClass; needsAutoDecompose: boolean }>("/api/snapshots/open-asset", {
       method: "POST",
@@ -579,5 +621,85 @@ export const api = {
   getMessageDiagnostic: (messageId: string) =>
     req<{ ok: boolean; found: boolean; record: any; reportMarkdown: string }>(
       `/api/diagnostics/message/${encodeURIComponent(messageId)}`
+    ),
+
+  // Quick-Peek & Live Tuning Workbench API
+  getTuningOverview: (projectId?: string) =>
+    req<TuningOverviewResponse>(
+      `/api/tuning/overview${projectId ? `?project_id=${encodeURIComponent(projectId)}` : ""}`
+    ),
+  applyTuningConfig: (payload: {
+    project_id?: string;
+    file: string;
+    configName?: string;
+    line: number;
+    key: string;
+    type: "number" | "boolean" | "color";
+    value: number | boolean | string;
+    sync_studio?: boolean;
+  }) =>
+    req<{
+      ok: boolean;
+      file: string;
+      line: number;
+      key: string;
+      oldValue: any;
+      newValue: any;
+      studioSynced: boolean;
+    }>("/api/tuning/config/apply", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  getStudioLighting: () => req<StudioLightingState>("/api/tuning/studio/lighting"),
+  applyStudioLighting: (payload: {
+    preset?: string;
+    patch?: Record<string, any>;
+    capture_frame?: boolean;
+  }) =>
+    req<{ ok: boolean; lighting: StudioLightingState; frame?: TuningQuickFrame }>(
+      "/api/tuning/studio/lighting",
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }
+    ),
+  listStudioTunableObjects: (q = "", targetPath = "", limit = 36) =>
+    req<{ ok: boolean; focused: StudioTunableObject | null; objects: StudioTunableObject[] }>(
+      `/api/tuning/studio/objects?q=${encodeURIComponent(q)}&target_path=${encodeURIComponent(targetPath)}&limit=${limit}`
+    ),
+  applyStudioObject: (payload: {
+    target_path: string;
+    patch: Record<string, any>;
+    capture_frame?: boolean;
+  }) =>
+    req<{ ok: boolean; object: StudioTunableObject | null; frame?: TuningQuickFrame }>(
+      "/api/tuning/studio/object/apply",
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }
+    ),
+  getStudioUiTuning: () =>
+    req<{ ok: boolean; screenGuis: StudioTunableUi[] }>("/api/tuning/studio/ui"),
+  applyStudioUiTuning: (payload: {
+    name: string;
+    patch: Record<string, any>;
+    capture_frame?: boolean;
+  }) =>
+    req<{ ok: boolean; screenGuis: StudioTunableUi[]; frame?: TuningQuickFrame }>(
+      "/api/tuning/studio/ui/apply",
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }
+    ),
+  captureTuningQuickFrame: (maxWidth = 960) =>
+    req<TuningQuickFrame>("/api/tuning/studio/quick-frame", {
+      method: "POST",
+      body: JSON.stringify({ max_width: maxWidth }),
+    }),
+  listEvolutions: (projectId?: string, limit = 12) =>
+    req<{ ok: boolean; projectId: string; evolutions: VisualEvolutionRecord[] }>(
+      `/api/tuning/evolutions?limit=${limit}${projectId ? `&project_id=${encodeURIComponent(projectId)}` : ""}`
     ),
 };

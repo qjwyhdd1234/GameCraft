@@ -62,6 +62,24 @@ from .engines.cc_switch import (
 )
 from .engines.desktop_uia import WindowsUiaController
 from .engines.git_diff import inspect_workspace_git_diff
+from .engines.live_tuning import (
+    PROGRESS_FRAMES_DIR,
+    QUICK_FRAMES_DIR,
+    READ_LIGHTING_LUAU,
+    READ_STUDIO_UI_LUAU,
+    TIME_OF_DAY_PRESETS,
+    build_apply_lighting_luau,
+    build_apply_studio_object_luau,
+    build_apply_studio_ui_luau,
+    build_list_studio_objects_luau,
+    build_live_tuning_attr_luau,
+    collect_showcase_media,
+    compress_quick_frame_to_data_url,
+    get_progress_frame_path,
+    list_evolutions,
+    patch_luau_config_param,
+    scan_project_configs,
+)
 from .engines.op_registry import OperationCancelledError, get_op_registry
 from .engines.platforms import get_platform_adapter
 from .engines.roblox_companion import (
@@ -80,6 +98,7 @@ from .engines.spatial_studio import (
     AUDIT_SCENE_LUAU,
     CAPTURE_METADATA_LUAU,
     capture_studio_motion_preview,
+    capture_studio_multi_angle_snapshots,
     capture_studio_spatial_snapshot,
     ground_studio_pick,
     isolate_render_studio_model,
@@ -128,6 +147,14 @@ class CaptureStudioReq(BaseModel):
     camera_preset: str = "current"
     target_path: str = ""
     auto_decompose: bool = False
+    multi_angle: bool = False
+    angles: list[str] | None = None
+
+
+class ExecuteLuauReq(BaseModel):
+    project_id: str | None = None
+    script: str
+    timeout: float = 45.0
 
 
 class MapReferenceReq(BaseModel):
@@ -202,6 +229,7 @@ class ChatTurnReq(BaseModel):
     mentioned_files: list[str] = Field(default_factory=list)
     mode: str = "agent"
     speed: str | None = None
+    workflow_domain: str | None = None
     feature_build: dict[str, Any] | None = None
     provider: str | None = None
     model: str | None = None
@@ -277,7 +305,14 @@ class CcSwitchProbeReq(BaseModel):
 
 class KnowledgeUpdateReq(BaseModel):
     modelingExperience: str | None = None
+    scenePropExperience: str | None = None
     mapExperience: str | None = None
+    gameplayExperience: str | None = None
+    uiUxExperience: str | None = None
+    animationVfxExperience: str | None = None
+    debugOptExperience: str | None = None
+    designOrchestrationExperience: str | None = None
+    audioCameraFeelExperience: str | None = None
     verificationRules: str | None = None
     userMemory: str | None = None
 
@@ -518,10 +553,15 @@ def create_app(
     app.add_middleware(
         CORSMiddleware,
         allow_origins=["http://127.0.0.1:5178", "http://localhost:5178", "http://127.0.0.1:47890", "http://localhost:47890"],
+        allow_origin_regex=r"^https?://(127\.0\.0\.1|localhost)(:\d+)?$",
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
     )
+
+    @app.exception_handler(PermissionError)
+    async def _handle_permission_error(_request: Request, exc: PermissionError):
+        return JSONResponse(status_code=403, content={"detail": str(exc) or "Forbidden path"})
 
     class _CancelableOpASGIMiddleware:
         """Pure ASGI middleware tracking X-Dreamcraft-Op-Id without Starlette BaseHTTPMiddleware traceback spam."""
@@ -543,7 +583,14 @@ def create_app(
                     op_id = v.decode("latin-1", errors="ignore").strip()
                     break
             if not op_id:
-                await self.inner_app(scope, receive, send)
+                try:
+                    await self.inner_app(scope, receive, send)
+                except OperationCancelledError:
+                    resp = JSONResponse(
+                        status_code=499,
+                        content={"ok": False, "cancelled": True, "detail": "操作已手动停止"},
+                    )
+                    await resp(scope, receive, send)
                 return
 
             response_started = False
@@ -555,10 +602,17 @@ def create_app(
                 await send(message)
 
             reg = get_op_registry()
+            cancelled_by_user = False
             try:
-                async with reg.track(op_id, label=path):
-                    await self.inner_app(scope, receive, _send_wrapper)
-            except (asyncio.CancelledError, OperationCancelledError):
+                async with reg.track(op_id, label=path) as op_entry:
+                    try:
+                        await self.inner_app(scope, receive, _send_wrapper)
+                    except (asyncio.CancelledError, OperationCancelledError):
+                        cancelled_by_user = bool(op_entry.cancel_event.is_set())
+                        raise
+            except (asyncio.CancelledError, OperationCancelledError) as exc:
+                if not cancelled_by_user and isinstance(exc, asyncio.CancelledError):
+                    raise
                 if not response_started:
                     resp = JSONResponse(
                         status_code=499,
@@ -945,6 +999,12 @@ def create_app(
         updated = cfg_store.update({"engine": {"customProviders": imported + existing}})
         return {"ok": True, "imported": len(imported), "config": cfg_store.mask_for_ui(updated)}
 
+    @app.get("/api/workflow/domains")
+    async def get_workflow_domains():
+        from .agent.domain_workflows import list_workflow_domains
+
+        return {"ok": True, "domains": list_workflow_domains()}
+
     @app.get("/api/knowledge")
     async def get_knowledge():
         return {"ok": True, **read_knowledge_bundle()}
@@ -953,7 +1013,14 @@ def create_app(
     async def update_knowledge(req: KnowledgeUpdateReq):
         updated = save_knowledge_bundle(
             modeling_experience=req.modelingExperience,
+            scene_prop_experience=req.scenePropExperience,
             map_experience=req.mapExperience,
+            gameplay_experience=req.gameplayExperience,
+            ui_ux_experience=req.uiUxExperience,
+            animation_vfx_experience=req.animationVfxExperience,
+            debug_opt_experience=req.debugOptExperience,
+            design_orchestration_experience=req.designOrchestrationExperience,
+            audio_camera_feel_experience=req.audioCameraFeelExperience,
             verification_rules=req.verificationRules,
             user_memory=req.userMemory,
         )
@@ -1205,6 +1272,7 @@ def create_app(
                 mentioned_files=req.mentioned_files,
                 mode=req.mode,
                 speed=req.speed,
+                workflow_domain=req.workflow_domain,
                 feature_build=req.feature_build,
                 provider_override=req.provider,
                 model_override=req.model,
@@ -1223,13 +1291,14 @@ def create_app(
 
         async def _stop_active() -> None:
             nonlocal active_task
-            if active_task and not active_task.done():
-                active_task.cancel()
-                try:
-                    await asyncio.wait_for(asyncio.shield(active_task), timeout=2.5)
-                except Exception:
-                    pass
+            t_cur = active_task
             active_task = None
+            if t_cur and not t_cur.done():
+                t_cur.cancel()
+                try:
+                    await asyncio.wait_for(t_cur, timeout=4.0)
+                except (Exception, asyncio.CancelledError):
+                    pass
 
         async def _run(raw: dict[str, Any], my_seq: int):
             async def _send(ev: dict[str, Any]):
@@ -1248,6 +1317,7 @@ def create_app(
                     mentioned_files=list(raw.get("mentioned_files") or []),
                     mode=str(raw.get("mode") or "agent"),
                     speed=raw.get("speed"),
+                    workflow_domain=raw.get("workflow_domain"),
                     feature_build=raw.get("feature_build") if isinstance(raw.get("feature_build"), dict) else None,
                     provider_override=raw.get("provider"),
                     model_override=raw.get("model"),
@@ -1265,6 +1335,7 @@ def create_app(
                             user_text=f"【接续实时插话纠偏】{joined}",
                             mode=str(raw.get("mode") or "agent"),
                             speed="fast",
+                            workflow_domain=raw.get("workflow_domain"),
                             provider_override=raw.get("provider"),
                             model_override=raw.get("model"),
                             effort_override=raw.get("effort"),
@@ -1320,6 +1391,10 @@ def create_app(
             orchestrator.steer_broker.clear(session_id)
             if active_task and not active_task.done():
                 active_task.cancel()
+                try:
+                    await asyncio.wait_for(active_task, timeout=4.0)
+                except (Exception, asyncio.CancelledError):
+                    pass
 
     # -- Dual-Speed Workflow: Live Steer, Compaction, Checkpoints, Journal & Critic --
     @app.post("/api/sessions/{session_id}/steer")
@@ -1435,6 +1510,19 @@ def create_app(
             raise HTTPException(status_code=404, detail="Snapshot file not found")
         return FileResponse(str(target), headers={"Cache-Control": "no-store"})
 
+    @app.get("/api/snapshots/{snapshot_id}/image")
+    async def serve_snapshot_image(snapshot_id: str):
+        snap = store_db.get_snapshot(snapshot_id)
+        if not snap or not snap.get("image_path"):
+            raise HTTPException(status_code=404, detail="Snapshot not found")
+        base = SNAPSHOTS_DIR.resolve()
+        target = Path(str(snap["image_path"])).resolve()
+        if target != base and base not in target.parents:
+            raise HTTPException(status_code=403, detail="Forbidden path")
+        if not target.is_file():
+            raise HTTPException(status_code=404, detail="Snapshot image not found")
+        return FileResponse(str(target), headers={"Cache-Control": "no-store"})
+
     @app.get("/api/snapshots/{snapshot_id}")
     async def get_snapshot(snapshot_id: str):
         snap = store_db.get_snapshot(snapshot_id)
@@ -1487,6 +1575,60 @@ def create_app(
             if ps and (ps.get("meta") or {}).get("camera"):
                 restore_cam = ps["meta"]["camera"]
         try:
+            if req.multi_angle:
+                director = cfg_store.get_map_director(proj["id"])
+                ref_file = None
+                ref_rel = str(director.get("referenceImagePath") or "").strip()
+                if ref_rel:
+                    try:
+                        cand_r = _safe_project_path(Path(proj["root"]), ref_rel)
+                        if cand_r.is_file():
+                            ref_file = cand_r
+                    except Exception:
+                        ref_file = None
+                ma = await capture_studio_multi_angle_snapshots(
+                    bridge,
+                    proj["id"],
+                    title=req.title or "多角度实机总览",
+                    target_path=req.target_path,
+                    reference_camera=restore_cam,
+                    reference_image=ref_file,
+                    angles=req.angles,
+                )
+                saved_views = []
+                for vp in ma.get("view_payloads") or []:
+                    sv = store_db.create_snapshot(
+                        snapshot_id=vp["snapshot_id"],
+                        project_id=proj["id"],
+                        session_id=req.session_id,
+                        source="roblox_studio",
+                        title=vp["title"],
+                        image_path=vp["image_path"],
+                        meta=vp["meta"],
+                        regions=vp.get("regions") or [],
+                        parent_snapshot_id=req.parent_snapshot_id,
+                    )
+                    saved_views.append(_decorate_snapshot(sv))
+                sp = ma["sheet_payload"]
+                saved_sheet = store_db.create_snapshot(
+                    snapshot_id=sp["snapshot_id"],
+                    project_id=proj["id"],
+                    session_id=req.session_id,
+                    source="roblox_studio",
+                    title=sp["title"],
+                    image_path=sp["image_path"],
+                    meta=sp["meta"],
+                    regions=sp.get("regions") or [],
+                    parent_snapshot_id=req.parent_snapshot_id,
+                )
+                return {
+                    "ok": True,
+                    "multiAngle": True,
+                    "snapshot": _decorate_snapshot(saved_sheet),
+                    "views": saved_views,
+                    "comparePath": ma.get("compare_path") or "",
+                }
+
             payload = await capture_studio_spatial_snapshot(
                 bridge,
                 proj["id"],
@@ -1521,6 +1663,14 @@ def create_app(
                 parent_snapshot_id=req.parent_snapshot_id,
             )
             return {"ok": True, "snapshot": _decorate_snapshot(saved)}
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.post("/api/studio/execute-luau")
+    async def api_studio_execute_luau(req: ExecuteLuauReq):
+        try:
+            res = await bridge.execute_luau(req.script, timeout=max(5.0, min(120.0, float(req.timeout or 45.0))))
+            return {"ok": True, "result": res}
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc))
 
@@ -2433,10 +2583,11 @@ def create_app(
         try:
             target = _safe_project_path(Path(proj["root"]), path)
         except PermissionError as exc:
-            # Also permit thumbnails of local snapshots under SNAPSHOTS_DIR (e.g. dragged snapshot chips)
+            # Also permit thumbnails of local snapshots & live progress frames under APP_DATA_DIR
             cand = Path(path).resolve()
             snaps_base = SNAPSHOTS_DIR.resolve()
-            if snaps_base in cand.parents:
+            prog_base = PROGRESS_FRAMES_DIR.resolve()
+            if snaps_base in cand.parents or prog_base in cand.parents:
                 target = cand
             else:
                 raise HTTPException(status_code=403, detail=str(exc))
@@ -2878,6 +3029,188 @@ def create_app(
             reference_image=ref_img,
             run_studio_assertions=req.run_studio_assertions,
         )
+
+    # -------------------------------------------------------------------------
+    # Quick-Peek & Live Tuning Workbench API (Configs / Lighting / 3D / UI / Live Frame)
+    # -------------------------------------------------------------------------
+    async def _capture_ephemeral_quick_frame(studio_id: str | None = None, max_width: int = 960) -> dict[str, Any]:
+        QUICK_FRAMES_DIR.mkdir(parents=True, exist_ok=True)
+        tmp_png = QUICK_FRAMES_DIR / f"qf_{uuid.uuid4().hex[:10]}.png"
+        try:
+            await bridge.capture_image(tmp_png, studio_id=studio_id)
+            data_url, w, h = await asyncio.to_thread(compress_quick_frame_to_data_url, tmp_png, max_width, 82)
+            return {"ok": True, "dataUrl": data_url, "width": w, "height": h, "capturedAt": time.time()}
+        finally:
+            try:
+                if tmp_png.is_file():
+                    tmp_png.unlink()
+            except Exception:
+                pass
+
+    @app.get("/api/tuning/overview")
+    async def api_tuning_overview(project_id: str | None = None):
+        proj = cfg_store.get_project(project_id)
+        root = Path(proj["root"])
+        configs = await asyncio.to_thread(scan_project_configs, root)
+        snaps = store_db.list_snapshots(proj["id"], limit=40)
+        showcase = await asyncio.to_thread(collect_showcase_media, root, snaps)
+        for item in showcase:
+            if item.get("relPath"):
+                item["url"] = f"/api/workspace/raw?project_id={proj['id']}&path={item['relPath']}"
+        return {
+            "ok": True,
+            "projectId": proj["id"],
+            "configs": configs,
+            "timePresets": [
+                {"id": k, "label": v["label"], "clockTime": v["clockTime"]}
+                for k, v in TIME_OF_DAY_PRESETS.items()
+            ],
+            "showcaseMedia": showcase,
+        }
+
+    @app.post("/api/tuning/config/apply")
+    async def api_tuning_config_apply(payload: dict[str, Any]):
+        proj = cfg_store.get_project(payload.get("project_id"))
+        root = Path(proj["root"])
+        rel_path = str(payload.get("file") or "").strip()
+        key = str(payload.get("key") or "").strip()
+        line_no = int(payload.get("line") or 0)
+        param_type = str(payload.get("type") or "number")
+        value = payload.get("value")
+        sync_studio = bool(payload.get("sync_studio", True))
+        if not rel_path or not key or line_no <= 0:
+            raise HTTPException(status_code=400, detail="Missing file, key, or line")
+        try:
+            res = await asyncio.to_thread(
+                patch_luau_config_param, root, rel_path, line_no, key, value, param_type
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+        studio_synced = False
+        if sync_studio:
+            try:
+                config_name = str(payload.get("configName") or Path(rel_path).stem)
+                luau = build_live_tuning_attr_luau(config_name, key, res["newValue"], param_type)
+                await bridge.execute_luau(luau, timeout=8)
+                studio_synced = True
+            except Exception:
+                studio_synced = False
+        res["studioSynced"] = studio_synced
+        return res
+
+    @app.get("/api/tuning/studio/lighting")
+    async def api_tuning_read_lighting():
+        try:
+            res = await bridge.execute_luau(READ_LIGHTING_LUAU, timeout=15)
+            return res if isinstance(res, dict) else {"ok": False, "error": "Invalid lighting response"}
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.post("/api/tuning/studio/lighting")
+    async def api_tuning_apply_lighting(payload: dict[str, Any]):
+        preset = str(payload.get("preset") or "").strip()
+        patch = dict(TIME_OF_DAY_PRESETS.get(preset, {})) if preset else {}
+        if isinstance(payload.get("patch"), dict):
+            patch.update(payload["patch"])
+        patch.pop("label", None)
+        if not patch:
+            raise HTTPException(status_code=400, detail="No lighting fields to apply")
+        try:
+            await bridge.execute_luau(build_apply_lighting_luau(patch), timeout=15)
+            cur = await bridge.execute_luau(READ_LIGHTING_LUAU, timeout=15)
+            out: dict[str, Any] = {"ok": True, "lighting": cur}
+            if bool(payload.get("capture_frame", False)):
+                out["frame"] = await _capture_ephemeral_quick_frame()
+            return out
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.get("/api/tuning/studio/objects")
+    async def api_tuning_list_objects(q: str = "", target_path: str = "", limit: int = 36):
+        try:
+            res = await bridge.execute_luau(
+                build_list_studio_objects_luau(query=q, target_path=target_path, limit=limit),
+                timeout=15,
+            )
+            return res if isinstance(res, dict) else {"ok": False, "objects": []}
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.post("/api/tuning/studio/object/apply")
+    async def api_tuning_apply_object(payload: dict[str, Any]):
+        target_path = str(payload.get("target_path") or "").strip()
+        patch = payload.get("patch") if isinstance(payload.get("patch"), dict) else {}
+        if not target_path:
+            raise HTTPException(status_code=400, detail="Missing target_path")
+        try:
+            res = await bridge.execute_luau(build_apply_studio_object_luau(target_path, patch), timeout=15)
+            if isinstance(res, dict) and not res.get("ok", True):
+                raise RuntimeError(str(res.get("error") or "Apply failed"))
+            refreshed = await bridge.execute_luau(
+                build_list_studio_objects_luau(target_path=target_path, limit=6),
+                timeout=15,
+            )
+            out: dict[str, Any] = {
+                "ok": True,
+                "object": (refreshed or {}).get("focused") if isinstance(refreshed, dict) else None,
+            }
+            if bool(payload.get("capture_frame", False)):
+                out["frame"] = await _capture_ephemeral_quick_frame()
+            return out
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.get("/api/tuning/studio/ui")
+    async def api_tuning_read_ui():
+        try:
+            res = await bridge.execute_luau(READ_STUDIO_UI_LUAU, timeout=15)
+            return res if isinstance(res, dict) else {"ok": False, "screenGuis": []}
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.post("/api/tuning/studio/ui/apply")
+    async def api_tuning_apply_ui(payload: dict[str, Any]):
+        gui_name = str(payload.get("name") or "").strip()
+        patch = payload.get("patch") if isinstance(payload.get("patch"), dict) else {}
+        if not gui_name:
+            raise HTTPException(status_code=400, detail="Missing ScreenGui name")
+        try:
+            res = await bridge.execute_luau(build_apply_studio_ui_luau(gui_name, patch), timeout=15)
+            if isinstance(res, dict) and not res.get("ok", True):
+                raise RuntimeError(str(res.get("error") or "UI apply failed"))
+            refreshed = await bridge.execute_luau(READ_STUDIO_UI_LUAU, timeout=15)
+            out: dict[str, Any] = {
+                "ok": True,
+                "screenGuis": (refreshed or {}).get("screenGuis", []) if isinstance(refreshed, dict) else [],
+            }
+            if bool(payload.get("capture_frame", False)):
+                out["frame"] = await _capture_ephemeral_quick_frame()
+            return out
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.post("/api/tuning/studio/quick-frame")
+    async def api_tuning_quick_frame(payload: dict[str, Any] | None = None):
+        max_w = int((payload or {}).get("max_width") or 960)
+        try:
+            return await _capture_ephemeral_quick_frame(max_width=max(480, min(1440, max_w)))
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.get("/api/tuning/progress-frame/{project_id}/{filename}")
+    async def api_tuning_progress_frame(project_id: str, filename: str):
+        p = get_progress_frame_path(project_id, filename)
+        if not p:
+            raise HTTPException(status_code=404, detail="Progress frame not found")
+        mt = "image/webp" if p.suffix.lower() == ".webp" else ("image/gif" if p.suffix.lower() == ".gif" else "image/jpeg")
+        return FileResponse(str(p), media_type=mt, headers={"Cache-Control": "public, max-age=3600"})
+
+    @app.get("/api/tuning/evolutions")
+    async def api_tuning_evolutions(project_id: str | None = None, limit: int = 12):
+        proj = cfg_store.get_project(project_id)
+        evos = await asyncio.to_thread(list_evolutions, proj["id"], max(1, min(30, limit)))
+        return {"ok": True, "projectId": proj["id"], "evolutions": evos}
 
     # Serve built frontend SPA & brand icon when available
     root_dir = bundle_root()

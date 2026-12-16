@@ -8,6 +8,7 @@ import {
   ArrowUp,
   Box,
   CheckCircle2,
+  Columns2,
   Crosshair,
   Grid,
   Layers,
@@ -18,17 +19,21 @@ import {
   RotateCw,
   Send,
   ShieldCheck,
+  SlidersHorizontal,
   Sparkles,
   Square,
   X,
 } from "lucide-react";
 import { api, CancelableOp, isAbortError } from "../api";
-import type { AttachedPickDraft, ModelInfo, QaModelReport, Snapshot } from "../types";
+import { BeforeAfterSlider } from "./BeforeAfterSlider";
+import type { AttachedPickDraft, ModelInfo, QaModelReport, Snapshot, VisualEvolutionRecord } from "../types";
 
 interface Props {
   projectId: string;
   models: ModelInfo[];
   externalModelPath?: string | null;
+  modelReloadTick?: number;
+  liveEvolution?: VisualEvolutionRecord | null;
   onBackToLibrary?: () => void;
   onAttachPick: (draft: AttachedPickDraft) => void;
   onQuickSendPick: (draft: AttachedPickDraft, prompt: string) => void;
@@ -50,6 +55,8 @@ export const ModelViewer3D: React.FC<Props> = ({
   projectId,
   models,
   externalModelPath,
+  modelReloadTick = 0,
+  liveEvolution = null,
   onBackToLibrary,
   onAttachPick,
   onQuickSendPick,
@@ -62,6 +69,15 @@ export const ModelViewer3D: React.FC<Props> = ({
   const [wireframe, setWireframe] = useState(false);
   const [showGrid, setShowGrid] = useState(true);
   const [showDrawer, setShowDrawer] = useState(false);
+  const [showTuner, setShowTuner] = useState(true);
+  const [showEvoCompare, setShowEvoCompare] = useState(false);
+  const [scaleUniform, setScaleUniform] = useState(1.0);
+  const [scaleX, setScaleX] = useState(1.0);
+  const [scaleY, setScaleY] = useState(1.0);
+  const [scaleZ, setScaleZ] = useState(1.0);
+  const [exposure3d, setExposure3d] = useState(1.08);
+  const [baseDims, setBaseDims] = useState<[number, number, number]>([1, 1, 1]);
+  const [animProgress, setAnimProgress] = useState(0);
   const [subParts, setSubParts] = useState<Array<{ name: string; material: string; size: number[] }>>([]);
   const [checkedParts, setCheckedParts] = useState<string[]>([]);
   const [hitState, setHitState] = useState<HitMeshState | null>(null);
@@ -102,6 +118,7 @@ export const ModelViewer3D: React.FC<Props> = ({
   const highlightedRef = useRef<THREE.Mesh | null>(null);
   const savedEmissiveRef = useRef<THREE.Color | null>(null);
   const pointerDownPos = useRef<{ x: number; y: number } | null>(null);
+  const markDirtyRef = useRef<((frames?: number) => void) | null>(null);
 
   useEffect(() => {
     if (externalModelPath) {
@@ -129,7 +146,7 @@ export const ModelViewer3D: React.FC<Props> = ({
     camera.position.set(4, 3, 5);
     cameraRef.current = camera;
 
-    const renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
+    const renderer = new THREE.WebGLRenderer({ antialias: true });
     renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
     renderer.setSize(container.clientWidth || 720, container.clientHeight || 520);
     renderer.outputColorSpace = THREE.SRGBColorSpace;
@@ -159,9 +176,17 @@ export const ModelViewer3D: React.FC<Props> = ({
     scene.add(grid);
     gridRef.current = grid;
 
+    let idleFramesLeft = 45;
+    const markDirty = (frames = 25) => {
+      idleFramesLeft = Math.max(idleFramesLeft, frames);
+    };
+    markDirtyRef.current = markDirty;
+    controls.addEventListener("change", () => markDirty(30));
+
     const themeObs = new MutationObserver(() => {
       const light = isLightTheme();
       scene.background = new THREE.Color(light ? 0xeceef2 : 0x14161a);
+      markDirty(5);
     });
     themeObs.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
 
@@ -169,18 +194,24 @@ export const ModelViewer3D: React.FC<Props> = ({
     scene.add(rootGroup);
     rootGroupRef.current = rootGroup;
 
-    const disposeMaterial = (mat: any) => {
+    const disposeMaterial = (mat: any, disposedTex: Set<any>) => {
       if (!mat) return;
-      for (const k of ["map", "normalMap", "roughnessMap", "metalnessMap", "aoMap", "emissiveMap", "alphaMap", "bumpMap", "envMap"]) {
-        if (mat[k] && typeof mat[k].dispose === "function") mat[k].dispose();
+      for (const val of Object.values(mat)) {
+        if (val && typeof val === "object" && (val as any).isTexture && !disposedTex.has(val)) {
+          disposedTex.add(val);
+          try {
+            (val as any).dispose?.();
+          } catch {}
+        }
       }
       if (typeof mat.dispose === "function") mat.dispose();
     };
     const disposeTree = (root: THREE.Object3D) => {
+      const disposedTex = new Set<any>();
       root.traverse((node: any) => {
         if (node.geometry && typeof node.geometry.dispose === "function") node.geometry.dispose();
-        if (Array.isArray(node.material)) node.material.forEach(disposeMaterial);
-        else if (node.material) disposeMaterial(node.material);
+        if (Array.isArray(node.material)) node.material.forEach((m: any) => disposeMaterial(m, disposedTex));
+        else if (node.material) disposeMaterial(node.material, disposedTex);
       });
     };
 
@@ -188,15 +219,22 @@ export const ModelViewer3D: React.FC<Props> = ({
     let raf = 0;
     const animate = () => {
       raf = requestAnimationFrame(animate);
+      if (document.hidden) return;
       const dt = Math.min(0.1, clock.getDelta());
+      let active = false;
       if (mixerRef.current && animPlayingRef.current) {
         mixerRef.current.update(dt * animSpeedRef.current);
+        active = true;
       }
       if (rootGroupRef.current && autoTurntableRef.current) {
         rootGroupRef.current.rotation.y += dt * 0.85 * animSpeedRef.current;
+        active = true;
       }
-      controls.update();
-      renderer.render(scene, camera);
+      const camMoved = controls.update();
+      if (active || camMoved || idleFramesLeft > 0) {
+        if (idleFramesLeft > 0) idleFramesLeft -= 1;
+        renderer.render(scene, camera);
+      }
     };
     animate();
 
@@ -206,10 +244,12 @@ export const ModelViewer3D: React.FC<Props> = ({
       camera.aspect = w / Math.max(1, h);
       camera.updateProjectionMatrix();
       renderer.setSize(w, h);
+      markDirty(6);
     });
     ro.observe(container);
 
     return () => {
+      markDirtyRef.current = null;
       cancelAnimationFrame(raf);
       themeObs.disconnect();
       ro.disconnect();
@@ -230,6 +270,7 @@ export const ModelViewer3D: React.FC<Props> = ({
 
   useEffect(() => {
     if (gridRef.current) gridRef.current.visible = showGrid;
+    markDirtyRef.current?.(6);
   }, [showGrid]);
 
   useEffect(() => {
@@ -239,7 +280,26 @@ export const ModelViewer3D: React.FC<Props> = ({
         if (m && "wireframe" in m) (m as any).wireframe = wireframe;
       }
     }
+    markDirtyRef.current?.(6);
   }, [wireframe]);
+
+  useEffect(() => {
+    if (rootGroupRef.current) {
+      rootGroupRef.current.scale.set(
+        scaleUniform * scaleX,
+        scaleUniform * scaleY,
+        scaleUniform * scaleZ
+      );
+    }
+    markDirtyRef.current?.(6);
+  }, [scaleUniform, scaleX, scaleY, scaleZ]);
+
+  useEffect(() => {
+    if (rendererRef.current) {
+      rendererRef.current.toneMappingExposure = exposure3d;
+    }
+    markDirtyRef.current?.(6);
+  }, [exposure3d]);
 
   const setViewPreset = (preset: "iso" | "front" | "top" | "side") => {
     const cam = cameraRef.current;
@@ -252,6 +312,7 @@ export const ModelViewer3D: React.FC<Props> = ({
     else if (preset === "top") cam.position.set(0.01, targetY + dist * 1.45, 0.01);
     else cam.position.set(dist * 1.25, targetY, 0);
     ctrl.update();
+    markDirtyRef.current?.(16);
   };
 
   const clearHighlight = () => {
@@ -262,6 +323,7 @@ export const ModelViewer3D: React.FC<Props> = ({
     }
     highlightedRef.current = null;
     savedEmissiveRef.current = null;
+    markDirtyRef.current?.(4);
   };
 
   const highlightMesh = (mesh: THREE.Mesh) => {
@@ -271,6 +333,7 @@ export const ModelViewer3D: React.FC<Props> = ({
       savedEmissiveRef.current = mat.emissive.clone();
       mat.emissive.setHex(0x9f1239);
       highlightedRef.current = mesh;
+      markDirtyRef.current?.(6);
     }
   };
 
@@ -282,20 +345,31 @@ export const ModelViewer3D: React.FC<Props> = ({
     setCheckedParts([]);
     setInlinePrompt("");
     setErrMsg("");
+    setScaleUniform(1);
+    setScaleX(1);
+    setScaleY(1);
+    setScaleZ(1);
+    setAnimProgress(0);
     clearHighlight();
 
-    const disposeMat = (m: any) => {
+    const disposeMat = (m: any, disposedTex: Set<any>) => {
       if (!m) return;
-      for (const k of ["map", "normalMap", "roughnessMap", "metalnessMap", "aoMap", "emissiveMap", "alphaMap", "bumpMap"]) {
-        if (m[k] && typeof m[k].dispose === "function") m[k].dispose();
+      for (const val of Object.values(m)) {
+        if (val && typeof val === "object" && (val as any).isTexture && !disposedTex.has(val)) {
+          disposedTex.add(val);
+          try {
+            (val as any).dispose?.();
+          } catch {}
+        }
       }
       if (typeof m.dispose === "function") m.dispose();
     };
     const disposeObj = (obj: THREE.Object3D) => {
+      const disposedTex = new Set<any>();
       obj.traverse((n: any) => {
         if (n.geometry && typeof n.geometry.dispose === "function") n.geometry.dispose();
-        if (Array.isArray(n.material)) n.material.forEach(disposeMat);
-        else if (n.material) disposeMat(n.material);
+        if (Array.isArray(n.material)) n.material.forEach((m: any) => disposeMat(m, disposedTex));
+        else if (n.material) disposeMat(n.material, disposedTex);
       });
     };
 
@@ -318,7 +392,8 @@ export const ModelViewer3D: React.FC<Props> = ({
     meshesRef.current = [];
 
     const loader = new GLTFLoader();
-    const url = api.rawFileUrl(selectedPath, projectId);
+    const baseUrl = api.rawFileUrl(selectedPath, projectId);
+    const url = modelReloadTick > 0 ? `${baseUrl}${baseUrl.includes("?") ? "&" : "?"}rev=${modelReloadTick}` : baseUrl;
     loader.load(
       url,
       (gltf) => {
@@ -330,6 +405,11 @@ export const ModelViewer3D: React.FC<Props> = ({
         const box = new THREE.Box3().setFromObject(obj);
         const center = box.getCenter(new THREE.Vector3());
         const size = box.getSize(new THREE.Vector3());
+        setBaseDims([
+          Number(size.x.toFixed(2)),
+          Number(size.y.toFixed(2)),
+          Number(size.z.toFixed(2)),
+        ]);
         obj.position.sub(center);
         obj.position.y += size.y * 0.5;
         rootGroup.add(obj);
@@ -372,6 +452,7 @@ export const ModelViewer3D: React.FC<Props> = ({
         const maxDim = Math.max(size.x, size.y, size.z, 1);
         modelMetricsRef.current = { dist: maxDim * 1.85, targetY: size.y * 0.45 };
         setViewPreset("iso");
+        markDirtyRef.current?.(20);
         setLoadingGlb(false);
       },
       undefined,
@@ -390,7 +471,7 @@ export const ModelViewer3D: React.FC<Props> = ({
       cancelled = true;
       glbLoadCancelRef.current = null;
     };
-  }, [selectedPath, projectId]);
+  }, [selectedPath, projectId, modelReloadTick]);
 
   useEffect(
     () => () => {
@@ -559,15 +640,186 @@ export const ModelViewer3D: React.FC<Props> = ({
           </div>
         </div>
 
-        {/* Floating Top-Right Sub-Parts Drawer Toggle */}
-        <div className="floating-top-right">
+        {/* Floating Top-Right Controls: Live Tuner + Sub-Parts + Evolution Compare */}
+        <div className="floating-top-right" style={{ display: "flex", alignItems: "center", gap: 6 }}>
+          {liveEvolution?.inProgress && liveEvolution.kind === "model" && (
+            <div className="ba-live-pill" style={{ position: "static" }}>
+              <Loader2 size={10} className="spin" /> AI 建模演进中 · 第 {liveEvolution.steps.length} 步
+            </div>
+          )}
+          {liveEvolution && liveEvolution.beforeUrl && liveEvolution.afterUrl && (
+            <button
+              className={`btn btn-sm ${showEvoCompare ? "btn-primary" : ""}`}
+              onClick={() => setShowEvoCompare((v) => !v)}
+              title="横拉对比初始与最终建模渲染图"
+            >
+              <Columns2 size={12} /> 初始/最终对比
+            </button>
+          )}
+          <button
+            className={`btn btn-sm ${showTuner ? "btn-primary" : ""}`}
+            onClick={() => {
+              setShowTuner((v) => !v);
+              setShowDrawer(false);
+            }}
+            title="展开/收起模型比例、曝光与逐帧动画实时微调栏"
+          >
+            <SlidersHorizontal size={12} /> 实时微调
+          </button>
           <button
             className={`btn btn-sm ${showDrawer ? "btn-primary" : ""}`}
-            onClick={() => setShowDrawer((v) => !v)}
+            onClick={() => {
+              setShowDrawer((v) => !v);
+              setShowTuner(false);
+            }}
           >
             <Layers size={12} /> 子部件 ({subParts.length})
           </button>
         </div>
+
+        {/* Inline Before / After Split-Curtain Compare Overlay for 3D Modeling Evolution */}
+        {showEvoCompare && liveEvolution && liveEvolution.beforeUrl && liveEvolution.afterUrl && (
+          <div className="m3d-evo-overlay" onMouseDown={(e) => e.stopPropagation()}>
+            <div className="m3d-evo-head">
+              <span style={{ fontWeight: 650, fontSize: 12.5 }}>
+                3D 建模演进对比 · {liveEvolution.title}
+              </span>
+              <button className="btn btn-ghost btn-icon sm" onClick={() => setShowEvoCompare(false)}>
+                <X size={13} />
+              </button>
+            </div>
+            <div style={{ flex: 1, minHeight: 0, display: "flex" }}>
+              <BeforeAfterSlider
+                beforeUrl={liveEvolution.beforeUrl}
+                afterUrl={liveEvolution.afterUrl}
+                beforeLabel={liveEvolution.beforeLabel || "初版 V1"}
+                afterLabel={liveEvolution.afterLabel || "最终精修版"}
+                steps={liveEvolution.steps || []}
+                liveBadge={liveEvolution.inProgress ? `实时演进 · ${liveEvolution.steps.length} 步` : ""}
+              />
+            </div>
+          </div>
+        )}
+
+        {/* Inline Live Proportion, Exposure & Frame Scrubber Panel (Built right into 3D Viewer!) */}
+        {showTuner && !showDrawer && (
+          <div className="inspector-drawer m3d-tuner-drawer" style={{ top: 48 }} onMouseDown={(e) => e.stopPropagation()}>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", paddingBottom: 4, borderBottom: "1px solid var(--border)" }}>
+              <span style={{ fontSize: 12, fontWeight: 650 }}>比例与动作实时微调</span>
+              <button className="btn btn-ghost btn-icon sm" onClick={() => setShowTuner(false)}>
+                <X size={13} />
+              </button>
+            </div>
+            <div className="qpt-obj-meta mono" style={{ padding: "2px 0" }}>
+              当前尺寸 {(baseDims[0] * scaleUniform * scaleX).toFixed(2)} × {(baseDims[1] * scaleUniform * scaleY).toFixed(2)} × {(baseDims[2] * scaleUniform * scaleZ).toFixed(2)}
+            </div>
+            <div className="qpt-param-list" style={{ gap: 6 }}>
+              {([
+                ["整体比例", scaleUniform, setScaleUniform, 0.3, 2.5, 0.05],
+                ["宽 X", scaleX, setScaleX, 0.4, 2.2, 0.05],
+                ["高 Y", scaleY, setScaleY, 0.4, 2.2, 0.05],
+                ["厚 Z", scaleZ, setScaleZ, 0.4, 2.2, 0.05],
+              ] as const).map(([lbl, val, setter, lo, hi, st]) => (
+                <div key={lbl} className="qpt-param-row">
+                  <div className="qpt-param-top">
+                    <span className="qpt-param-key">{lbl}</span>
+                    <span className="mono" style={{ fontSize: 11 }}>{val.toFixed(2)}×</span>
+                  </div>
+                  <div className="qpt-slider-line">
+                    <input
+                      type="range"
+                      min={lo}
+                      max={hi}
+                      step={st}
+                      value={val}
+                      onChange={(e) => setter(parseFloat(e.target.value))}
+                    />
+                  </div>
+                </div>
+              ))}
+              <div className="qpt-param-row">
+                <div className="qpt-param-top">
+                  <span className="qpt-param-key">棚拍曝光</span>
+                  <span className="mono" style={{ fontSize: 11 }}>{exposure3d.toFixed(2)}</span>
+                </div>
+                <div className="qpt-slider-line">
+                  <input
+                    type="range"
+                    min={0.5}
+                    max={2.2}
+                    step={0.05}
+                    value={exposure3d}
+                    onChange={(e) => setExposure3d(parseFloat(e.target.value))}
+                  />
+                </div>
+              </div>
+              {animClips.length > 0 && (
+                <div className="qpt-param-row">
+                  <div className="qpt-param-top">
+                    <span className="qpt-param-key">逐帧拖审动画</span>
+                    <span className="mono" style={{ fontSize: 10.5 }}>{Math.round(animProgress * 100)}%</span>
+                  </div>
+                  <div className="qpt-slider-line">
+                    <input
+                      type="range"
+                      min={0}
+                      max={1}
+                      step={0.01}
+                      value={animProgress}
+                      onChange={(e) => {
+                        const frac = parseFloat(e.target.value);
+                        setAnimPlaying(false);
+                        setAnimProgress(frac);
+                        const mixer = mixerRef.current;
+                        const act = activeActionRef.current;
+                        const clip = act?.getClip();
+                        if (mixer && act && clip && clip.duration > 0) {
+                          act.paused = false;
+                          mixer.setTime(frac * clip.duration);
+                          markDirtyRef.current?.(4);
+                        }
+                      }}
+                    />
+                  </div>
+                </div>
+              )}
+              <div style={{ display: "flex", gap: 6, marginTop: 2 }}>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  style={{ flex: 1, justifyContent: "center" }}
+                  onClick={() => {
+                    setScaleUniform(1);
+                    setScaleX(1);
+                    setScaleY(1);
+                    setScaleZ(1);
+                    setExposure3d(1.08);
+                  }}
+                >
+                  <RotateCcw size={11} /> 重置
+                </button>
+                {onSendPrompt && selectedPath && (
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    style={{ flex: 1.4, justifyContent: "center" }}
+                    onClick={() => {
+                      const dw = (baseDims[0] * scaleUniform * scaleX).toFixed(2);
+                      const dh = (baseDims[1] * scaleUniform * scaleY).toFixed(2);
+                      const dd = (baseDims[2] * scaleUniform * scaleZ).toFixed(2);
+                      onSendPrompt(
+                        `请把 3D 模型 \`${selectedPath}\` 按我在 3D 视口实时微调好的比例落盘重写并重新导出：整体 \`${scaleUniform.toFixed(2)}×\`，分轴 \`X=${scaleX.toFixed(2)}, Y=${scaleY.toFixed(2)}, Z=${scaleZ.toFixed(2)}\`（目标尺寸约 \`${dw} × ${dh} × ${dd}\`）。`
+                      );
+                      onToast("已将微调比例发给 AI 落盘");
+                    }}
+                  >
+                    <Send size={11} /> 落盘给 AI
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
 
         {loadingGlb && (
           <div style={{ position: "absolute", inset: 0, display: "flex", alignItems: "center", justifyContent: "center", background: "rgba(9,10,13,0.65)", gap: 10, fontWeight: 600 }}>
@@ -650,6 +902,7 @@ export const ModelViewer3D: React.FC<Props> = ({
                       act.reset().play();
                       activeActionRef.current = act;
                       setAnimPlaying(true);
+                      markDirtyRef.current?.(8);
                     }
                   }}
                 >

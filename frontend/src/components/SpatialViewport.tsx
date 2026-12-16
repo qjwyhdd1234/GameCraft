@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from "react";
 import {
   Activity,
   AlertTriangle,
+  ArrowDownToLine,
   ArrowLeft,
   ArrowUp,
   Box,
@@ -28,14 +29,17 @@ import {
   PanelRightOpen,
   Play,
   Plus,
+  RefreshCw,
   Send,
   ShieldAlert,
+  SlidersHorizontal,
   Smartphone,
   Sparkles,
   Square,
   X,
 } from "lucide-react";
 import { api, CancelableOp, isAbortError } from "../api";
+import { BeforeAfterSlider } from "./BeforeAfterSlider";
 import { setActiveDragItem, startNativeCanvasDrag } from "../dragBridge";
 import { useDraggablePanel } from "../hooks/useDraggablePanel";
 import {
@@ -60,6 +64,8 @@ import type {
   Snapshot,
   SpatialPick,
   SpatialRegion,
+  StudioTunableObject,
+  VisualEvolutionRecord,
 } from "../types";
 
 interface Props {
@@ -67,6 +73,9 @@ interface Props {
   snapshots: Snapshot[];
   activeSnapshot: Snapshot | null;
   mapDirector: MapDirectorState | null;
+  liveEvolution?: VisualEvolutionRecord | null;
+  externalRestorePick?: { pick: SpatialPick; focusedPartPaths?: string[]; nonce: number } | null;
+  onExternalRestoreHandled?: () => void;
   captureTrigger?: number;
   decomposeTrigger?: number;
   onCaptureHandled?: () => void;
@@ -165,6 +174,9 @@ export const SpatialViewport: React.FC<Props> = ({
   snapshots,
   activeSnapshot,
   mapDirector,
+  liveEvolution = null,
+  externalRestorePick = null,
+  onExternalRestoreHandled,
   captureTrigger,
   decomposeTrigger,
   onCaptureHandled,
@@ -190,6 +202,9 @@ export const SpatialViewport: React.FC<Props> = ({
   const [showAllOutlines, setShowAllOutlines] = useState(false);
   const [hoveredRegionId, setHoveredRegionId] = useState<string | null>(null);
   const [showInspector, setShowInspector] = useState(false);
+  const [livePartObj, setLivePartObj] = useState<StudioTunableObject | null>(null);
+  const [tuningPartBusy, setTuningPartBusy] = useState(false);
+  const [showEvoCompare, setShowEvoCompare] = useState(false);
   const [showFilmstrip, setShowFilmstrip] = useState(true);
   const [hoverDelSnapId, setHoverDelSnapId] = useState<string | null>(null);
   const [qaBusy, setQaBusy] = useState<"" | "scripts" | "models" | "security" | "ui" | "install">("");
@@ -492,6 +507,8 @@ export const SpatialViewport: React.FC<Props> = ({
   const activePickRef = useRef<SpatialPick | null>(activePick);
   activePickRef.current = activePick;
   const pickSeqRef = useRef<number>(0);
+  const restoredForSnapRef = useRef<{ snapId: string; nonce: number } | null>(null);
+  const lastRestoreNonceRef = useRef<number>(0);
   const toolsMenuRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -560,6 +577,9 @@ export const SpatialViewport: React.FC<Props> = ({
     setZoom(1);
     setPan({ x: 0, y: 0 });
     targetViewRef.current = { zoom: 1, x: 0, y: 0 };
+    if (restoredForSnapRef.current && restoredForSnapRef.current.snapId !== activeSnapshot?.id) {
+      restoredForSnapRef.current = null;
+    }
     if (!activeSnapshot) return;
     const loadedRaf = requestAnimationFrame(() => {
       const img = shotImgRef.current;
@@ -572,6 +592,8 @@ export const SpatialViewport: React.FC<Props> = ({
       .then((res) => {
         if (cancelled) return;
         setParentSnapshot(res.parentSnapshot || null);
+        // Never overwrite an explicitly restored pick/contour (from Retry / Edit-Resend / Chip click) with default picks[0]
+        if (restoredForSnapRef.current?.snapId === activeSnapshot.id) return;
         if (res.picks && res.picks.length > 0) setActivePick(res.picks[0]);
       })
       .catch(() => {});
@@ -582,6 +604,27 @@ export const SpatialViewport: React.FC<Props> = ({
       stopMorphAnim();
     };
   }, [activeSnapshot?.id]);
+
+  // Restore exact historical pick + glowing contour polygons when retrying, editing, or clicking a user-message pick chip
+  useEffect(() => {
+    if (!externalRestorePick || !activeSnapshot) return;
+    if (externalRestorePick.pick.snapshot_id !== activeSnapshot.id) return;
+    if (externalRestorePick.nonce === lastRestoreNonceRef.current) return;
+    lastRestoreNonceRef.current = externalRestorePick.nonce;
+    restoredForSnapRef.current = { snapId: activeSnapshot.id, nonce: externalRestorePick.nonce };
+    stopMorphAnim();
+    setPendingMorphBox(null);
+    setActivePick(externalRestorePick.pick);
+    setFocusedParts(externalRestorePick.focusedPartPaths || []);
+    const pts = externalRestorePick.pick.anchor?.promptPoints;
+    setPromptPoints(Array.isArray(pts) ? pts : []);
+    setRefineMode("none");
+    setShowPinCard(false);
+    setSnapFlash(true);
+    onExternalRestoreHandled?.();
+    const t = window.setTimeout(() => setSnapFlash(false), 650);
+    return () => window.clearTimeout(t);
+  }, [externalRestorePick?.nonce, activeSnapshot?.id]);
 
   useEffect(() => {
     if (!destroyFx || !activeSnapshot) return;
@@ -670,6 +713,9 @@ export const SpatialViewport: React.FC<Props> = ({
   };
 
   const runGroundPick = async (u: number, v: number, box: [number, number, number, number] | null = null) => {
+    if (restoredForSnapRef.current && restoredForSnapRef.current.snapId !== activeSnapshot?.id) {
+      restoredForSnapRef.current = null;
+    }
     if (!activeSnapshot) return;
     const snapId = activeSnapshot.id;
     const seq = ++pickSeqRef.current;
@@ -690,6 +736,17 @@ export const SpatialViewport: React.FC<Props> = ({
       setRefineMode("none");
       setFocusedParts([]);
       setInlinePrompt("");
+      // Auto-expand sleek right-side live micro-tuner when user clicks a localized Studio part!
+      const pPrimary = res.pick?.anchor?.primary;
+      const pTargetFull = String(pPrimary?.ownerModel?.fullName || pPrimary?.hitInstance?.fullName || "");
+      const pBox = res.pick?.anchor?.box;
+      const pArea = Array.isArray(pBox) && pBox.length === 4 ? Math.abs(pBox[2] - pBox[0]) * Math.abs(pBox[3] - pBox[1]) : 0;
+      if (studioConnected && pTargetFull && pArea < 0.42) {
+        setShowInspector(true);
+        api.listStudioTunableObjects("", pTargetFull, 4).then((r) => {
+          if (r.focused) setLivePartObj(r.focused);
+        }).catch(() => {});
+      }
       const polys = res.pick?.anchor?.silhouette?.polygons || [];
       if (polys.length > 0) {
         triggerContourMorph(polys, box, [u, v], () => {
@@ -900,6 +957,9 @@ export const SpatialViewport: React.FC<Props> = ({
   };
 
   const handleIsolateRender = async (overridePath?: string, overrideQuery?: string) => {
+    if (restoredForSnapRef.current && restoredForSnapRef.current.snapId !== activeSnapshot?.id) {
+      restoredForSnapRef.current = null;
+    }
     if (!activeSnapshot) return;
     const tPath =
       overridePath ||
@@ -1265,6 +1325,18 @@ export const SpatialViewport: React.FC<Props> = ({
   const hoveredRegion = (activeSnapshot?.regions || []).find((r) => r.id === hoveredRegionId) || null;
   const isolation = activeSnapshot?.meta?.isolation || null;
   const activeSilhouettePolys = activePick?.anchor?.silhouette?.polygons || [];
+  const memoFinalPathD = React.useMemo(
+    () => (activePick && activeSilhouettePolys.length > 0 ? polygonsToSvgPath(activeSilhouettePolys) : ""),
+    [activePick?.id, activeSilhouettePolys]
+  );
+  const regionPathMap = React.useMemo(() => {
+    const m = new Map<string, string>();
+    for (const reg of activeSnapshot?.regions || []) {
+      const d = polygonsToSvgPath(regionPolygons(reg));
+      if (d) m.set(reg.id, d);
+    }
+    return m;
+  }, [activeSnapshot?.id, activeSnapshot?.regions]);
 
   const renderInteractiveFrame = (compactMax = false) => {
     if (!activeSnapshot) return null;
@@ -1384,11 +1456,12 @@ export const SpatialViewport: React.FC<Props> = ({
 
         {/* Pixel-Hugging SVG Contour Silhouettes — Zero Interior Fill + Flowing Iridescent Light Ribbon + Magnetic Morph */}
         {compareMode !== "before_after" && (() => {
-          const finalPathD = activePick && activeSilhouettePolys.length > 0 ? polygonsToSvgPath(activeSilhouettePolys) : "";
-          const activePathD = morphPathD || finalPathD;
+          const activePathD = morphPathD || memoFinalPathD;
           const isMorphing = Boolean(morphPathD);
+          const hasAnimatedRibbon = Boolean(activePathD || hoveredRegionId);
           return (
             <svg className="silhouette-svg" viewBox="0 0 1000 1000" preserveAspectRatio="none">
+              {hasAnimatedRibbon && (
               <defs>
                 <linearGradient id="gas-rainbow-ribbon" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="1000" y2="1000">
                   <stop offset="0%" stopColor="#38bdf8" />
@@ -1422,13 +1495,14 @@ export const SpatialViewport: React.FC<Props> = ({
                   />
                 </linearGradient>
               </defs>
+              )}
 
               {showRegions &&
                 (activeSnapshot.regions || []).map((reg) => {
-                  const polys = regionPolygons(reg);
-                  const d = polygonsToSvgPath(polys);
-                  if (!d) return null;
                   const isHovered = reg.id === hoveredRegionId;
+                  if (!isHovered && !showAllOutlines) return null;
+                  const d = regionPathMap.get(reg.id);
+                  if (!d) return null;
                   if (isHovered) {
                     return (
                       <g key={reg.id}>
@@ -1438,7 +1512,6 @@ export const SpatialViewport: React.FC<Props> = ({
                       </g>
                     );
                   }
-                  if (!showAllOutlines) return null;
                   return <path key={reg.id} d={d} fill="none" className="silhouette-path" />;
                 })}
 
@@ -1994,6 +2067,27 @@ export const SpatialViewport: React.FC<Props> = ({
         </div>
 
         <div style={{ display: "flex", alignItems: "center", gap: 5, flexShrink: 0 }}>
+          {liveEvolution?.inProgress && (
+            <button
+              type="button"
+              className="ba-live-pill"
+              style={{ position: "static", cursor: "pointer", border: "none" }}
+              onClick={() => setShowEvoCompare((v) => !v)}
+              title="查看 AI 实时改动进展与横拉对比"
+            >
+              <Loader2 size={10} className="spin" /> AI 实时进度 ({liveEvolution.steps.length}步)
+            </button>
+          )}
+          {liveEvolution && liveEvolution.beforeUrl && liveEvolution.afterUrl && (
+            <button
+              type="button"
+              className={`btn btn-ghost btn-sm ${showEvoCompare ? "active-subtle" : ""}`}
+              onClick={() => setShowEvoCompare((v) => !v)}
+              title="横拉二合一对比：初始状态 vs 最终修改结果"
+            >
+              <Columns2 size={12} /> 初始/最终对比
+            </button>
+          )}
           {snapshots.length > 1 && (
             <button className="btn btn-ghost btn-sm" onClick={() => setShowFilmstrip((v) => !v)}>
               历史 ({snapshots.length})
@@ -2004,10 +2098,34 @@ export const SpatialViewport: React.FC<Props> = ({
             onClick={() => setShowInspector((s) => !s)}
           >
             {showInspector ? <PanelRightClose size={13} /> : <PanelRightOpen size={13} />}
-            详情{containedParts.length > 0 ? ` (${containedParts.length})` : ""}
+            微调 & 详情{containedParts.length > 0 ? ` (${containedParts.length})` : ""}
           </button>
         </div>
       </div>
+
+      {/* Inline AI Live Evolution Before/After Horizontal Split-Curtain Compare Overlay */}
+      {showEvoCompare && liveEvolution && liveEvolution.beforeUrl && liveEvolution.afterUrl && (
+        <div className="m3d-evo-overlay" style={{ top: 44 }} onMouseDown={(e) => e.stopPropagation()}>
+          <div className="m3d-evo-head">
+            <span style={{ fontWeight: 650, fontSize: 12.5 }}>
+              实时制作演进对比 · {liveEvolution.title}
+            </span>
+            <button className="btn btn-ghost btn-icon sm" onClick={() => setShowEvoCompare(false)}>
+              <X size={13} />
+            </button>
+          </div>
+          <div style={{ flex: 1, minHeight: 0, display: "flex" }}>
+            <BeforeAfterSlider
+              beforeUrl={liveEvolution.beforeUrl}
+              afterUrl={liveEvolution.afterUrl}
+              beforeLabel={liveEvolution.beforeLabel || "修改前初始状态"}
+              afterLabel={liveEvolution.afterLabel || "最终修改结果"}
+              steps={liveEvolution.steps || []}
+              liveBadge={liveEvolution.inProgress ? `AI 实时改动中 · 第 ${liveEvolution.steps.length} 步` : ""}
+            />
+          </div>
+        </div>
+      )}
 
       {error && (
         <div style={{ padding: "7px 12px", background: "rgba(244,63,94,0.12)", color: "#fda4af", fontSize: 12, borderBottom: "1px solid rgba(244,63,94,0.28)" }}>
@@ -2637,6 +2755,228 @@ export const SpatialViewport: React.FC<Props> = ({
                     实机单独渲染此模型（4 视角检查）
                   </button>
                 )}
+
+                {/* Inline Real-Time Part/Model Micro-Tuner (Scale / Pos / Yaw / Snap-to-Ground / Color) */}
+                {studioConnected && (primary?.ownerModel?.fullName || primary?.hitInstance?.fullName) && (() => {
+                  const targetFull = String(primary?.ownerModel?.fullName || primary?.hitInstance?.fullName || "");
+                  const isSynced = livePartObj?.path === targetFull;
+                  const loadTargetObj = async () => {
+                    setTuningPartBusy(true);
+                    try {
+                      const r = await api.listStudioTunableObjects("", targetFull, 4);
+                      if (r.focused) setLivePartObj(r.focused);
+                    } catch {
+                      // ignore
+                    } finally {
+                      setTuningPartBusy(false);
+                    }
+                  };
+                  const applyPartPatch = async (patch: Record<string, any>) => {
+                    setTuningPartBusy(true);
+                    try {
+                      const r = await api.applyStudioObject({ target_path: targetFull, patch, capture_frame: false });
+                      if (r.object) setLivePartObj(r.object);
+                    } catch (e: any) {
+                      onToast(`实时微调失败：${e?.message || String(e)}`);
+                    } finally {
+                      setTuningPartBusy(false);
+                    }
+                  };
+                  return (
+                    <div className="inspector-card sp-tuner-card">
+                      <div className="inspector-title">
+                        <span>
+                          <SlidersHorizontal size={11} style={{ verticalAlign: -1, marginRight: 4 }} />
+                          部件实时微调
+                        </span>
+                        <div style={{ display: "flex", gap: 4 }}>
+                          <button
+                            type="button"
+                            className="btn btn-ghost btn-sm"
+                            style={{ height: 20, padding: "0 5px", fontSize: 10 }}
+                            disabled={tuningPartBusy}
+                            onClick={loadTargetObj}
+                            title="从 Studio 读取该部件最新变换数据"
+                          >
+                            <RefreshCw size={10} className={tuningPartBusy ? "spin" : ""} /> {isSynced ? "刷新" : "读取数据"}
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-ghost btn-sm"
+                            style={{ height: 20, padding: "0 5px", fontSize: 10 }}
+                            disabled={capturing}
+                            onClick={() => handleCaptureStudio("current")}
+                            title="在当前视角重拍刷新实机画布"
+                          >
+                            <Camera size={10} /> 刷新图
+                          </button>
+                        </div>
+                      </div>
+
+                      <div style={{ display: "flex", gap: 5, marginBottom: 6 }}>
+                        <button type="button" className="btn btn-sm" style={{ flex: 1, justifyContent: "center" }} disabled={tuningPartBusy} onClick={() => applyPartPatch({ snapToGround: true })}>
+                          <ArrowDownToLine size={11} /> 一键贴地
+                        </button>
+                        <button type="button" className="btn btn-sm" style={{ flex: 1, justifyContent: "center" }} disabled={tuningPartBusy} onClick={() => applyPartPatch({ focusCamera: true })}>
+                          <Crosshair size={11} /> 聚焦镜头
+                        </button>
+                      </div>
+
+                      <div className="qpt-param-row" style={{ marginBottom: 5 }}>
+                        <div className="qpt-param-top">
+                          <span className="qpt-param-key">整体缩放 Scale</span>
+                          <span className="mono" style={{ fontSize: 10.5 }}>{(isSynced ? livePartObj!.scale : 1.0).toFixed(2)}×</span>
+                        </div>
+                        <div className="qpt-slider-line">
+                          <input
+                            type="range"
+                            min={0.2}
+                            max={3.0}
+                            step={0.05}
+                            value={isSynced ? livePartObj!.scale : 1.0}
+                            onChange={(e) => {
+                              const sc = parseFloat(e.target.value);
+                              setLivePartObj((prev) =>
+                                prev && prev.path === targetFull
+                                  ? { ...prev, scale: sc }
+                                  : {
+                                      name: primary?.ownerModel?.name || primary?.hitInstance?.name || "Object",
+                                      path: targetFull,
+                                      className: primary?.hitInstance?.className || "Model",
+                                      pos: (hitPos as [number, number, number]) || [0, 0, 0],
+                                      size: [1, 1, 1],
+                                      rotDeg: [0, 0, 0],
+                                      scale: sc,
+                                      color: "#cccccc",
+                                      transparency: 0,
+                                      material: "SmoothPlastic",
+                                      partCount: 1,
+                                      dist: 0,
+                                    }
+                              );
+                            }}
+                            onPointerUp={(e) => applyPartPatch({ scale: parseFloat((e.target as HTMLInputElement).value) })}
+                            onKeyUp={(e) => applyPartPatch({ scale: parseFloat((e.target as HTMLInputElement).value) })}
+                          />
+                        </div>
+                      </div>
+
+                      <div className="qpt-param-row" style={{ marginBottom: 5 }}>
+                        <div className="qpt-param-top">
+                          <span className="qpt-param-key">水平旋转 Yaw</span>
+                          <span className="mono" style={{ fontSize: 10.5 }}>{(isSynced ? livePartObj!.rotDeg[1] : 0).toFixed(0)}°</span>
+                        </div>
+                        <div className="qpt-slider-line">
+                          <input
+                            type="range"
+                            min={-180}
+                            max={180}
+                            step={5}
+                            value={isSynced ? livePartObj!.rotDeg[1] : 0}
+                            onChange={(e) => {
+                              const yw = parseFloat(e.target.value);
+                              setLivePartObj((prev) =>
+                                prev && prev.path === targetFull
+                                  ? { ...prev, rotDeg: [prev.rotDeg[0], yw, prev.rotDeg[2]] }
+                                  : {
+                                      name: primary?.ownerModel?.name || primary?.hitInstance?.name || "Object",
+                                      path: targetFull,
+                                      className: primary?.hitInstance?.className || "Model",
+                                      pos: (hitPos as [number, number, number]) || [0, 0, 0],
+                                      size: [1, 1, 1],
+                                      rotDeg: [0, yw, 0],
+                                      scale: 1,
+                                      color: "#cccccc",
+                                      transparency: 0,
+                                      material: "SmoothPlastic",
+                                      partCount: 1,
+                                      dist: 0,
+                                    }
+                              );
+                            }}
+                            onPointerUp={(e) => applyPartPatch({ yawDeg: parseFloat((e.target as HTMLInputElement).value) })}
+                            onKeyUp={(e) => applyPartPatch({ yawDeg: parseFloat((e.target as HTMLInputElement).value) })}
+                          />
+                        </div>
+                      </div>
+
+                      <div className="qpt-param-row" style={{ marginBottom: 5 }}>
+                        <div className="qpt-param-top">
+                          <span className="qpt-param-key">位置微移 (stud)</span>
+                        </div>
+                        <div className="qpt-nudge-grid">
+                          {([
+                            ["X", [1, 0, 0]],
+                            ["Y", [0, 1, 0]],
+                            ["Z", [0, 0, 1]],
+                          ] as const).map(([axis, vec]) => (
+                            <div key={axis} className="qpt-nudge-row">
+                              <span className="mono">{axis}</span>
+                              {[-5, -1, 1, 5].map((d) => (
+                                <button
+                                  key={d}
+                                  type="button"
+                                  className="qpt-chip"
+                                  disabled={tuningPartBusy}
+                                  onClick={() => applyPartPatch({ deltaPos: [vec[0] * d, vec[1] * d, vec[2] * d] })}
+                                >
+                                  {d > 0 ? `+${d}` : d}
+                                </button>
+                              ))}
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+
+                      <div className="qpt-param-row">
+                        <div className="qpt-color-line" style={{ justifyContent: "space-between" }}>
+                          <label style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                            <span>染色</span>
+                            <input
+                              type="color"
+                              value={isSynced ? livePartObj!.color : "#cccccc"}
+                              onChange={(e) => applyPartPatch({ color: e.target.value })}
+                            />
+                          </label>
+                          <label style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+                            <span>透明</span>
+                            <input
+                              type="range"
+                              min={0}
+                              max={1}
+                              step={0.05}
+                              style={{ width: 68 }}
+                              value={isSynced ? livePartObj!.transparency : 0}
+                              onChange={(e) => {
+                                const tr = parseFloat(e.target.value);
+                                setLivePartObj((prev) =>
+                                  prev && prev.path === targetFull
+                                    ? { ...prev, transparency: tr }
+                                    : {
+                                        name: primary?.ownerModel?.name || primary?.hitInstance?.name || "Object",
+                                        path: targetFull,
+                                        className: primary?.hitInstance?.className || "Model",
+                                        pos: (hitPos as [number, number, number]) || [0, 0, 0],
+                                        size: [1, 1, 1],
+                                        rotDeg: [0, 0, 0],
+                                        scale: 1,
+                                        color: "#cccccc",
+                                        transparency: tr,
+                                        material: "SmoothPlastic",
+                                        partCount: 1,
+                                        dist: 0,
+                                      }
+                                );
+                              }}
+                              onPointerUp={(e) => applyPartPatch({ transparency: parseFloat((e.target as HTMLInputElement).value) })}
+                              onKeyUp={(e) => applyPartPatch({ transparency: parseFloat((e.target as HTMLInputElement).value) })}
+                            />
+                          </label>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })()}
 
                 {activePick.cropUrl && (
                   <div className="inspector-card">

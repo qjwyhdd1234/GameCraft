@@ -91,11 +91,18 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("status", help="Check server, active project, Studio connection, and workers")
 
-    cap = sub.add_parser("capture", help="Capture anti-occlusion Roblox Studio viewport snapshot")
-    cap.add_argument("--preset", default="reference_match", choices=["reference_match", "hero_34", "eye_level", "overview_45", "closeup", "current"])
+    cap = sub.add_parser("capture", help="Capture anti-occlusion Roblox Studio viewport snapshot (single or 4-angle multi-view)")
+    cap.add_argument("--preset", default="reference_match", choices=["reference_match", "hero_34", "hero_front", "eye_level", "overview_45", "top_overview", "side_flank", "back_reverse", "closeup", "current"])
     cap.add_argument("--target", default="", help="Optional Workspace path to frame")
     cap.add_argument("--title", default="CLI 实机校验快照")
     cap.add_argument("--decompose", action="store_true")
+    cap.add_argument("--multi-angle", action="store_true", help="Capture 4 synchronized angles (front/top/side-elevation/back) in one call")
+    cap.add_argument("--angles", default="", help="Comma-separated angle subset: hero_front,top_overview,side_flank,back_reverse")
+
+    exl = sub.add_parser("execute-luau", help="Execute Luau directly in live connected Roblox Studio Edit mode")
+    exl.add_argument("--code", default="", help="Inline Luau snippet or @path/to/script.luau")
+    exl.add_argument("--file", default="", help="Path to a .luau file to execute")
+    exl.add_argument("--timeout", type=float, default=45.0)
 
     sub.add_parser("audit", help="Run live Roblox Studio scene quality audit")
 
@@ -233,6 +240,7 @@ def main(argv: list[str] | None = None) -> int:
         )
 
     if args.cmd == "capture":
+        angles_list = [a.strip() for a in str(args.angles or "").split(",") if a.strip()] or None
         return _print_json(
             _http_json(
                 base,
@@ -244,7 +252,28 @@ def main(argv: list[str] | None = None) -> int:
                     "camera_preset": args.preset,
                     "target_path": args.target,
                     "auto_decompose": bool(args.decompose),
+                    "multi_angle": bool(args.multi_angle),
+                    "angles": angles_list,
                 },
+                timeout=120.0,
+            )
+        )
+
+    if args.cmd == "execute-luau":
+        src = ""
+        if args.file.strip():
+            src = Path(args.file.strip()).read_text(encoding="utf-8", errors="replace")
+        elif args.code.strip():
+            src = _read_maybe_file(args.code.strip())
+        if not src.strip():
+            return _print_json({"ok": False, "error": "Provide --code or --file for execute-luau"})
+        return _print_json(
+            _http_json(
+                base,
+                "POST",
+                "/api/studio/execute-luau",
+                {"project_id": pid, "script": src, "timeout": float(args.timeout or 45.0)},
+                timeout=max(60.0, float(args.timeout or 45.0) + 15.0),
             )
         )
 

@@ -241,6 +241,9 @@ class _DesktopWindowApi:
         with self._reveal_lock:
             if self._revealed:
                 return True
+            # Never lock _revealed=True before the native WinForms handle exists (prevents permanent invisible window on slow cold start!)
+            if sys.platform == "win32" and (not self._window or getattr(self._window, "native", None) is None):
+                return False
             self._revealed = True
         if callable(self._on_reveal):
             try:
@@ -474,9 +477,21 @@ def main(argv: list[str] | None = None) -> None:
     except OSError:
         pass
 
+    def _cleanup_server_info() -> None:
+        try:
+            if SERVER_INFO_PATH.is_file():
+                info = _json.loads(SERVER_INFO_PATH.read_text(encoding="utf-8"))
+                if info.get("pid") == _my_pid:
+                    SERVER_INFO_PATH.unlink(missing_ok=True)
+        except Exception:
+            pass
+
     if args.server_only:
         print(f"Dreamcraft Studio (造梦工坊) running at http://127.0.0.1:{port}", flush=True)
-        server.run()
+        try:
+            server.run()
+        finally:
+            _cleanup_server_info()
         return
 
     t = threading.Thread(target=server.run, daemon=True, name="GAS-Server")
@@ -484,6 +499,8 @@ def main(argv: list[str] | None = None) -> None:
 
     url = f"http://127.0.0.1:{port}/"
     for _ in range(50):
+        if not t.is_alive():
+            break
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
             if s.connect_ex(("127.0.0.1", port)) == 0:
                 break
@@ -495,6 +512,8 @@ def main(argv: list[str] | None = None) -> None:
             t.join()
         except KeyboardInterrupt:
             server.should_exit = True
+        finally:
+            _cleanup_server_info()
         return
 
     try:
@@ -592,8 +611,11 @@ def main(argv: list[str] | None = None) -> None:
         def _watchdog():
             if not is_win:
                 return
-            time.sleep(2.4)
-            win_api.signal_ready()
+            time.sleep(1.8)
+            for _ in range(40):
+                if win_api.signal_ready():
+                    return
+                time.sleep(0.35)
 
         win.events.loaded += _on_loaded
         if is_win:
@@ -616,16 +638,13 @@ def main(argv: list[str] | None = None) -> None:
     finally:
         server.should_exit = True
         try:
-            t.join(timeout=4.0)
+            t.join(timeout=2.5)
+            if t.is_alive():
+                server.force_exit = True
+                t.join(timeout=1.5)
         except Exception:
             pass
-        try:
-            if SERVER_INFO_PATH.is_file():
-                info = _json.loads(SERVER_INFO_PATH.read_text(encoding="utf-8"))
-                if info.get("pid") == _my_pid:
-                    SERVER_INFO_PATH.unlink(missing_ok=True)
-        except Exception:
-            pass
+        _cleanup_server_info()
 
 
 if __name__ == "__main__":

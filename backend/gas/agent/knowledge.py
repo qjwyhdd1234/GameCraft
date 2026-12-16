@@ -12,7 +12,14 @@ from ..config import APP_DATA_DIR, bundle_root
 
 KNOWLEDGE_DIR = bundle_root() / "knowledge"
 MODELING_EXP_PATH = KNOWLEDGE_DIR / "modeling_experience.md"
+SCENE_PROP_EXP_PATH = KNOWLEDGE_DIR / "scene_prop_modeling_experience.md"
 MAP_EXP_PATH = KNOWLEDGE_DIR / "map_making_experience.md"
+GAMEPLAY_EXP_PATH = KNOWLEDGE_DIR / "gameplay_systems_experience.md"
+UI_UX_EXP_PATH = KNOWLEDGE_DIR / "ui_ux_experience.md"
+ANIM_VFX_EXP_PATH = KNOWLEDGE_DIR / "animation_vfx_experience.md"
+DEBUG_OPT_EXP_PATH = KNOWLEDGE_DIR / "debug_opt_experience.md"
+DESIGN_ORCH_EXP_PATH = KNOWLEDGE_DIR / "design_orchestration_experience.md"
+AUDIO_CAMERA_EXP_PATH = KNOWLEDGE_DIR / "audio_camera_feel_experience.md"
 VERIFICATION_RULES_PATH = KNOWLEDGE_DIR / "verification_capture_rules.md"
 USER_MEMORY_PATH = APP_DATA_DIR / "user_experience_memory.md"
 USER_KNOWLEDGE_OVERRIDE_DIR = APP_DATA_DIR / "knowledge"
@@ -56,15 +63,15 @@ GENERAL_SKILL_ROUTES: list[tuple[tuple[str, ...], list[str]]] = [
     ),
     (
         ("建模", "模型", "mesh", "glb", "fbx", "blender", "雕刻", "拓扑", "布料", "服装", "角色", "武器", "道具", "雕塑", "树"),
-        ["blender-hardsurface-modeling", "blender-asset-qa"],
+        ["blender-3d-agent-pipeline", "blender-hardsurface-modeling", "blender-asset-qa"],
     ),
     (
         ("贴图", "pbr", "uv", "材质", "粗糙", "法线", "烘焙", "normal", "roughness", "发霉", "塑料"),
-        ["blender-pbr-materials", "blender-texture-baking"],
+        ["blender-3d-agent-pipeline", "blender-pbr-materials", "blender-texture-baking"],
     ),
     (
         ("骨骼", "权重", "蒙皮", "动画", "步态", "rig", "skin", "nla", "披风"),
-        ["blender-character-rigging", "blender-animation"],
+        ["blender-3d-agent-pipeline", "blender-character-rigging", "blender-animation"],
     ),
     (
         ("forma", "sculta", "scolta", "硬表面", "建筑", "塔", "拱门", "齿轮", "桥梁"),
@@ -200,17 +207,38 @@ def read_knowledge_bundle() -> dict[str, Any]:
     """Return all editable permanent experience playbooks & local skills index summary."""
     _ensure_user_memory()
     modeling_txt = _read_exp_text(MODELING_EXP_PATH)
+    scene_prop_txt = _read_exp_text(SCENE_PROP_EXP_PATH)
     map_txt = _read_exp_text(MAP_EXP_PATH)
+    gameplay_txt = _read_exp_text(GAMEPLAY_EXP_PATH)
+    ui_ux_txt = _read_exp_text(UI_UX_EXP_PATH)
+    anim_vfx_txt = _read_exp_text(ANIM_VFX_EXP_PATH)
+    debug_opt_txt = _read_exp_text(DEBUG_OPT_EXP_PATH)
+    design_orch_txt = _read_exp_text(DESIGN_ORCH_EXP_PATH)
+    audio_cam_txt = _read_exp_text(AUDIO_CAMERA_EXP_PATH)
     verify_txt = _read_exp_text(VERIFICATION_RULES_PATH)
     user_txt = USER_MEMORY_PATH.read_text(encoding="utf-8") if USER_MEMORY_PATH.is_file() else ""
     skills = index_local_skills()
     return {
         "modelingExperience": modeling_txt,
+        "scenePropExperience": scene_prop_txt,
         "mapExperience": map_txt,
+        "gameplayExperience": gameplay_txt,
+        "uiUxExperience": ui_ux_txt,
+        "animationVfxExperience": anim_vfx_txt,
+        "debugOptExperience": debug_opt_txt,
+        "designOrchestrationExperience": design_orch_txt,
+        "audioCameraFeelExperience": audio_cam_txt,
         "verificationRules": verify_txt,
         "userMemory": user_txt,
         "modelingPath": str(_active_exp_path(MODELING_EXP_PATH)),
+        "scenePropPath": str(_active_exp_path(SCENE_PROP_EXP_PATH)),
         "mapPath": str(_active_exp_path(MAP_EXP_PATH)),
+        "gameplayPath": str(_active_exp_path(GAMEPLAY_EXP_PATH)),
+        "uiUxPath": str(_active_exp_path(UI_UX_EXP_PATH)),
+        "animationVfxPath": str(_active_exp_path(ANIM_VFX_EXP_PATH)),
+        "debugOptPath": str(_active_exp_path(DEBUG_OPT_EXP_PATH)),
+        "designOrchestrationPath": str(_active_exp_path(DESIGN_ORCH_EXP_PATH)),
+        "audioCameraFeelPath": str(_active_exp_path(AUDIO_CAMERA_EXP_PATH)),
         "verificationPath": str(_active_exp_path(VERIFICATION_RULES_PATH)),
         "userMemoryPath": str(USER_MEMORY_PATH),
         "localSkillsCount": len(skills),
@@ -221,7 +249,14 @@ def read_knowledge_bundle() -> dict[str, Any]:
 def save_knowledge_bundle(
     *,
     modeling_experience: str | None = None,
+    scene_prop_experience: str | None = None,
     map_experience: str | None = None,
+    gameplay_experience: str | None = None,
+    ui_ux_experience: str | None = None,
+    animation_vfx_experience: str | None = None,
+    debug_opt_experience: str | None = None,
+    design_orchestration_experience: str | None = None,
+    audio_camera_feel_experience: str | None = None,
     verification_rules: str | None = None,
     user_memory: str | None = None,
 ) -> dict[str, Any]:
@@ -231,8 +266,22 @@ def save_knowledge_bundle(
     target_dir.mkdir(parents=True, exist_ok=True)
     if modeling_experience is not None:
         (target_dir / MODELING_EXP_PATH.name).write_text(modeling_experience, encoding="utf-8")
+    if scene_prop_experience is not None:
+        (target_dir / SCENE_PROP_EXP_PATH.name).write_text(scene_prop_experience, encoding="utf-8")
     if map_experience is not None:
         (target_dir / MAP_EXP_PATH.name).write_text(map_experience, encoding="utf-8")
+    if gameplay_experience is not None:
+        (target_dir / GAMEPLAY_EXP_PATH.name).write_text(gameplay_experience, encoding="utf-8")
+    if ui_ux_experience is not None:
+        (target_dir / UI_UX_EXP_PATH.name).write_text(ui_ux_experience, encoding="utf-8")
+    if animation_vfx_experience is not None:
+        (target_dir / ANIM_VFX_EXP_PATH.name).write_text(animation_vfx_experience, encoding="utf-8")
+    if debug_opt_experience is not None:
+        (target_dir / DEBUG_OPT_EXP_PATH.name).write_text(debug_opt_experience, encoding="utf-8")
+    if design_orchestration_experience is not None:
+        (target_dir / DESIGN_ORCH_EXP_PATH.name).write_text(design_orchestration_experience, encoding="utf-8")
+    if audio_camera_feel_experience is not None:
+        (target_dir / AUDIO_CAMERA_EXP_PATH.name).write_text(audio_camera_feel_experience, encoding="utf-8")
     if verification_rules is not None:
         (target_dir / VERIFICATION_RULES_PATH.name).write_text(verification_rules, encoding="utf-8")
     if user_memory is not None:
@@ -295,6 +344,13 @@ def _compact_project_context(project_root: Path, engine_kind: str) -> str:
         dp = project_root / doc_name
         if dp.is_file():
             lines.append(f"- 项目本地规范：`{dp}`（如与通用经验同时存在，项目特定约定可作补充）")
+
+    try:
+        from ..engines.part_sculpt import summarize_part_manifests_for_prompt
+
+        lines.extend(summarize_part_manifests_for_prompt(project_root))
+    except Exception:
+        pass
 
     return "\n".join(lines)
 
@@ -367,26 +423,36 @@ def build_split_experience_injection(
     has_scene_pick: bool = False,
     is_cli_provider: bool = False,
     enabled: bool = True,
+    domain_info: dict[str, Any] | None = None,
 ) -> tuple[str, str]:
-    """Return `(stable_system_block, dynamic_turn_block)` so static knowledge stays KV-cacheable across turns."""
+    """Return `(stable_system_block, dynamic_turn_block)` so static knowledge stays KV-cacheable while domain playbooks route cleanly."""
     if not enabled:
         return "", ""
+
+    from .domain_workflows import build_domain_workflow_prompt, classify_workflow_domain
 
     _ensure_user_memory()
     engine_kind = detect_project_engine(project_root, project_kind)
 
-    # 1) Stable prefix block: identical byte-for-byte across every turn in the same project
-    stable_sections: list[str] = ["=== 造梦工坊 · 通用游戏开发经验库（跨风格/跨引擎永久生效） ==="]
+    # 1) Stable prefix block: lean & byte-identical across every turn for maximum KV-cache hit rate
+    stable_sections: list[str] = ["=== 造梦工坊 · 通用开发底线与验收总规（跨工种/跨引擎永久生效） ==="]
     user_mem = USER_MEMORY_PATH.read_text(encoding="utf-8").strip() if USER_MEMORY_PATH.is_file() else ""
     if user_mem:
         stable_sections.append(user_mem[:1400])
-    for exp_p in (MODELING_EXP_PATH, MAP_EXP_PATH, VERIFICATION_RULES_PATH):
-        txt = _read_exp_text(exp_p).strip()
-        if txt:
-            stable_sections.append(txt)
+    vtxt = _read_exp_text(VERIFICATION_RULES_PATH).strip()
+    if vtxt:
+        stable_sections.append(vtxt)
 
-    # 2) Dynamic per-turn block: live workspace scan + keyword-matched local skills (appended to user turn, never system)
+    # 2) Dynamic per-turn block: active domain dedicated playbook + live workspace scan + matched local skills
     dynamic_sections: list[str] = []
+    dom_info = domain_info or classify_workflow_domain(
+        user_text,
+        has_picks=bool(has_model_pick or has_scene_pick),
+    )
+    dom_block = build_domain_workflow_prompt(dom_info, user_text=user_text)
+    if dom_block:
+        dynamic_sections.append(dom_block)
+
     proj_ctx = _compact_project_context(project_root, engine_kind)
     if proj_ctx:
         dynamic_sections.append("=== 当前工作区实时上下文 ===\n" + proj_ctx)

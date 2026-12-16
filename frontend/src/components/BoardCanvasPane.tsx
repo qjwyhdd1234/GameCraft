@@ -15,6 +15,7 @@ import {
   Plus,
   RefreshCw,
   Send,
+  SlidersHorizontal,
   Sparkles,
   StickyNote,
   ThumbsDown,
@@ -40,7 +41,7 @@ interface Props {
   projectId: string;
   items: GenexBoardItem[];
   board: GenexBoardData;
-  onSwitchKind?: (next: "design" | "asset") => void;
+  onSwitchKind?: (next: "design" | "asset" | "tuner") => void;
   onPatchBoard: (patch: Record<string, any>) => Promise<void>;
   onSendBoardFeedback: (promptText: string) => void;
   onRefresh: () => void;
@@ -1087,6 +1088,19 @@ export const BoardCanvasPane: React.FC<Props> = ({
                 🎯 效果图
               </button>
             )}
+            {onSwitchKind && (
+              <button
+                type="button"
+                className="pick-mini"
+                title="切到画布实时调参台，边看实机边调参数"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onSwitchKind("tuner");
+                }}
+              >
+                <SlidersHorizontal size={10} /> 调参
+              </button>
+            )}
             {pk && (
               <span className={`told-dot ${entry?.told ? "sent" : ""}`}>{entry?.told ? "已发" : "未发"}</span>
             )}
@@ -1159,6 +1173,13 @@ export const BoardCanvasPane: React.FC<Props> = ({
                 onClick={() => onSwitchKind("asset")}
               >
                 素材 & 3D
+              </button>
+              <button
+                type="button"
+                onClick={() => onSwitchKind("tuner")}
+                title="直接在画布内查看实机、3D 建模与动效，并实时微调玩法数值、光影、模型与 UI（快捷键 Ctrl+Shift+T）"
+              >
+                <SlidersHorizontal size={11} style={{ marginRight: 3 }} /> 实时调参
               </button>
             </div>
           )}

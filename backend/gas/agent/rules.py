@@ -43,7 +43,33 @@ DEFAULT_RULES: list[dict[str, Any]] = [
     },
 ]
 
-VALID_SCOPES = ("always", "micro_fast", "modeling", "map", "scripting")
+VALID_SCOPES = (
+    "always",
+    "micro_fast",
+    "character_outfit",
+    "scene_prop_foliage",
+    "map_level",
+    "gameplay_system",
+    "ui_hud",
+    "animation_vfx",
+    "debug_qa_opt",
+    "design_orchestration",
+    # Backward-compatible broad scopes
+    "modeling",
+    "map",
+    "scripting",
+)
+
+_DOMAIN_LEGACY_SCOPE_ALIASES: dict[str, tuple[str, ...]] = {
+    "character_outfit": ("modeling",),
+    "scene_prop_foliage": ("modeling",),
+    "map_level": ("map",),
+    "gameplay_system": ("scripting",),
+    "ui_hud": ("scripting",),
+    "animation_vfx": ("modeling", "scripting"),
+    "debug_qa_opt": ("scripting",),
+    "design_orchestration": (),
+}
 
 
 def _now_iso() -> str:
@@ -163,8 +189,14 @@ class RulesStore:
             self._save(next_rules)
             return True
 
-    def build_prompt_block(self, *, lane: str = "fast", user_text: str = "") -> tuple[str, list[str]]:
-        """Compile active rules matching the current lane & domain into a compact prompt section."""
+    def build_prompt_block(
+        self,
+        *,
+        lane: str = "fast",
+        user_text: str = "",
+        workflow_domain: str = "",
+    ) -> tuple[str, list[str]]:
+        """Compile active rules matching the current lane & 8-domain workflow into a compact prompt section."""
         rules = [r for r in self.list_rules() if r.get("enabled") and r.get("content")]
         if not rules:
             return "", []
@@ -172,12 +204,20 @@ class RulesStore:
         active_scopes = {"always"}
         if lane in ("micro_fast", "micro_direct"):
             active_scopes.add("micro_fast")
-        if any(k in low for k in ("建模", "模型", "mesh", "glb", "blender", "sculta", "forma", "材质", "贴图")):
-            active_scopes.add("modeling")
-        if any(k in low for k in ("地图", "场景", "地形", "植被", "草", "光影", "效果图", "板块")):
-            active_scopes.add("map")
-        if any(k in low for k in ("脚本", "luau", "ui", "hud", "玩法", "系统", "交互", "bug", "报错")):
-            active_scopes.add("scripting")
+        dom = (workflow_domain or "").strip().lower()
+        if dom and dom in VALID_SCOPES and dom != "always":
+            active_scopes.add(dom)
+            for alias in _DOMAIN_LEGACY_SCOPE_ALIASES.get(dom, ()):
+                active_scopes.add(alias)
+        else:
+            if any(k in low for k in ("建模", "模型", "mesh", "glb", "blender", "sculta", "forma", "材质", "贴图")):
+                active_scopes.update({"modeling", "character_outfit", "scene_prop_foliage"})
+            if any(k in low for k in ("地图", "场景", "地形", "植被", "草", "光影", "效果图", "板块")):
+                active_scopes.update({"map", "map_level"})
+            if any(k in low for k in ("脚本", "luau", "ui", "hud", "玩法", "系统", "交互", "bug", "报错")):
+                active_scopes.update({"scripting", "gameplay_system", "ui_hud", "debug_qa_opt"})
+            if any(k in low for k in ("骨骼", "动画", "动作", "特效", "vfx", "步态")):
+                active_scopes.add("animation_vfx")
 
         matched = [r for r in rules if r["scope"] in active_scopes]
         if not matched:

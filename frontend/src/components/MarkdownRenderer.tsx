@@ -65,13 +65,14 @@ function normalizeLang(raw: string): string {
   return l;
 }
 
-function highlightCode(code: string, rawLang: string): React.ReactNode {
-  const lang = normalizeLang(rawLang);
-  if (!lang || (!LANG_KEYWORDS[lang] && lang !== "json")) {
-    return code;
-  }
+const _LANG_REGEX_CACHE = new Map<string, RegExp>();
 
-  const kwSet = LANG_KEYWORDS[lang];
+function _getLangRegex(lang: string): RegExp {
+  const cached = _LANG_REGEX_CACHE.get(lang);
+  if (cached) {
+    cached.lastIndex = 0;
+    return cached;
+  }
   const tokenParts: string[] = [];
   if (lang === "luau") {
     tokenParts.push("--\\[\\[[\\s\\S]*?\\]\\]", "--[^\\n]*");
@@ -87,8 +88,20 @@ function highlightCode(code: string, rawLang: string): React.ReactNode {
     "\\b0x[0-9a-fA-F]+\\b|\\b\\d+(?:\\.\\d+)?\\b",
     "\\b[A-Za-z_][A-Za-z0-9_]*\\b"
   );
+  const compiled = new RegExp(tokenParts.join("|"), "g");
+  _LANG_REGEX_CACHE.set(lang, compiled);
+  return compiled;
+}
 
-  const re = new RegExp(tokenParts.join("|"), "g");
+function highlightCode(code: string, rawLang: string): React.ReactNode {
+  const lang = normalizeLang(rawLang);
+  if (!lang || (!LANG_KEYWORDS[lang] && lang !== "json")) {
+    return code;
+  }
+
+  const kwSet = LANG_KEYWORDS[lang];
+  const re = _getLangRegex(lang);
+  re.lastIndex = 0;
   const out: React.ReactNode[] = [];
   let last = 0;
   let m: RegExpExecArray | null;
@@ -139,9 +152,14 @@ function highlightCode(code: string, rawLang: string): React.ReactNode {
   return out;
 }
 
-function CodeCard({ lang, code }: { lang: string; code: string }) {
+const CodeCard = React.memo(function CodeCard({ lang, code }: { lang: string; code: string }) {
   const [copied, setCopied] = useState(false);
+  const timerRef = React.useRef<number | null>(null);
   const cleanCode = code.replace(/\n$/, "");
+  const highlighted = React.useMemo(() => highlightCode(cleanCode, lang), [cleanCode, lang]);
+  React.useEffect(() => () => {
+    if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+  }, []);
   return (
     <div className="code-card">
       <div className="code-card-head">
@@ -152,7 +170,8 @@ function CodeCard({ lang, code }: { lang: string; code: string }) {
           onClick={() => {
             navigator.clipboard?.writeText(cleanCode).catch(() => {});
             setCopied(true);
-            setTimeout(() => setCopied(false), 1400);
+            if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+            timerRef.current = window.setTimeout(() => setCopied(false), 1400);
           }}
         >
           {copied ? <Check size={11} color="var(--green)" /> : <Copy size={11} />}
@@ -160,11 +179,11 @@ function CodeCard({ lang, code }: { lang: string; code: string }) {
         </button>
       </div>
       <pre>
-        <code>{highlightCode(cleanCode, lang)}</code>
+        <code>{highlighted}</code>
       </pre>
     </div>
   );
-}
+});
 
 function renderInline(
   text: string,

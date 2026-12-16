@@ -11,17 +11,36 @@ from __future__ import annotations
 from collections import Counter, defaultdict
 from datetime import datetime
 import json
+import os
 from pathlib import Path
+import sys
 import threading
 from typing import Any
 import uuid
 
 from .. import __version__
-from ..config import LOGS_DIR
+from ..config import LOGS_DIR as _DEFAULT_LOGS_DIR
+
+LOGS_DIR = _DEFAULT_LOGS_DIR
 
 _WRITE_LOCK = threading.Lock()
 _MAX_JSONL_TURNS = 200
 _TRIM_TRIGGER_LINES = 240
+
+
+def _effective_logs_dir() -> Path | None:
+    """Resolve diagnostic log directory while preventing unittest/pytest runs from polluting user logs."""
+    # Respect explicit monkeypatching in unit tests (e.g. patch("gas.agent.diagnostics.LOGS_DIR", tmp))
+    if LOGS_DIR != _DEFAULT_LOGS_DIR:
+        return LOGS_DIR
+    env_dir = (os.environ.get("GAS_LOGS_DIR") or "").strip()
+    if env_dir:
+        return Path(env_dir)
+    if (os.environ.get("GAS_DISABLE_DIAG_LOGS") or "").strip() == "1":
+        return None
+    if os.environ.get("PYTEST_CURRENT_TEST") or "pytest" in sys.modules or "unittest" in sys.modules:
+        return None
+    return LOGS_DIR
 
 
 def _now_iso() -> str:
@@ -51,7 +70,16 @@ def analyze_turn_diagnostics(record: dict[str, Any]) -> list[dict[str, str]]:
     critic = record.get("critic") if isinstance(record.get("critic"), dict) else {}
     speed = str(record.get("speed") or "fast")
 
-    if status == "error" or err_msg:
+    if status == "timeout":
+        findings.append(
+            {
+                "severity": "P0",
+                "code": "turn_timeout",
+                "title": "本轮执行超时终止",
+                "detail": err_msg[:360] or "CLI 或模型通道超时",
+            }
+        )
+    elif status == "error" or err_msg:
         findings.append(
             {
                 "severity": "P0",
@@ -168,6 +196,16 @@ def analyze_turn_diagnostics(record: dict[str, Any]) -> list[dict[str, str]]:
         )
 
     total_tok = int(metrics.get("totalTokens") or 0)
+    in_tok = int(metrics.get("inputTokens") or 0)
+    if in_tok >= 500_000:
+        findings.append(
+            {
+                "severity": "P2",
+                "code": "cli_session_bloat",
+                "title": f"单轮上下文输入过大（{in_tok:,} tokens）",
+                "detail": "历史会话累积过长会拖慢思考与推高消耗，下轮将自动轮换轻量化新会话。",
+            }
+        )
     cache_pct = float(metrics.get("cacheHitPct") or 0.0)
     if total_tok >= 25_000 and cache_pct < 30.0:
         findings.append(
@@ -224,6 +262,11 @@ def render_turn_report_md(record: dict[str, Any]) -> str:
         f"| 项目 / 会话 | `{record.get('projectId', '')}` / `{record.get('sessionId', '')}` |",
         f"| 通道 / 模型 | `{record.get('provider', '')}` / `{metrics.get('model') or record.get('model') or ''}` |",
         f"| 模式 / 通道 | `{record.get('mode', '')}` · `{record.get('speed', '')}` · `{record.get('lane', '')}` |",
+        f"| 工作流 / 参考图 | `{record.get('workflowDomain') or '-'}`"
+        + (f" / `{record.get('subTrack')}`" if record.get("subTrack") else "")
+        + f" · 寻图 `{record.get('refSourceTier') or 'none'}`"
+        + (f" (`{record.get('refRel')}`)" if record.get("refRel") else "")
+        + " |",
         f"| 耗时 / 首字 | `{_fmt_sec(metrics.get('durationSec'))}` / `{_fmt_sec(metrics.get('ttftSec')) if metrics.get('ttftSec') is not None else '-'}` |",
         f"| Token / 缓存 / 费用 | 总 `{int(metrics.get('totalTokens') or 0):,}`（↑`{int(metrics.get('inputTokens') or 0):,}` ↓`{int(metrics.get('outputTokens') or 0):,}`）· 缓存 `{metrics.get('cacheHitPct', 0)}%` · 估算 `{cost_str}` |",
         f"| LLM / 工具次数 | LLM `{metrics.get('llmCalls', 0)}` 次 · 工具 `{len(tool_events)}` 次（失败 `{sum(1 for t in tool_events if not t.get('ok', True))}` 次） |",
@@ -318,6 +361,10 @@ def record_turn_diagnostic(
     loop_exhausted: bool = False,
     archived_scripts: list[str] | None = None,
     has_reference: bool = False,
+    workflow_domain: str = "",
+    sub_track: str = "",
+    ref_source_tier: str = "",
+    ref_rel: str = "",
 ) -> dict[str, Any]:
     """Persist a single turn's structured diagnostics atomically (<2ms) with automatic log rotation."""
     clean_tools: list[dict[str, Any]] = []
@@ -355,6 +402,10 @@ def record_turn_diagnostic(
         "mode": mode,
         "speed": speed,
         "lane": lane,
+        "workflowDomain": workflow_domain,
+        "subTrack": sub_track,
+        "refSourceTier": ref_source_tier,
+        "refRel": ref_rel,
         "hasReference": bool(has_reference),
         "studioDisconnected": bool(studio_disconnected),
         "studioDisconnectError": (studio_disconnect_error or "")[:260],
@@ -372,44 +423,49 @@ def record_turn_diagnostic(
     record["findings"] = analyze_turn_diagnostics(record)
     report_md = render_turn_report_md(record)
 
-    try:
-        with _WRITE_LOCK:
-            LOGS_DIR.mkdir(parents=True, exist_ok=True)
-            jsonl_path = LOGS_DIR / "turns.jsonl"
-            latest_json = LOGS_DIR / "latest_turn.json"
-            latest_md = LOGS_DIR / "latest_turn_report.md"
+    target_dir = _effective_logs_dir()
+    if target_dir is not None:
+        try:
+            with _WRITE_LOCK:
+                target_dir.mkdir(parents=True, exist_ok=True)
+                jsonl_path = target_dir / "turns.jsonl"
+                latest_json = target_dir / "latest_turn.json"
+                latest_md = target_dir / "latest_turn_report.md"
 
-            line = json.dumps(record, ensure_ascii=False)
-            with open(jsonl_path, "a", encoding="utf-8") as fh:
-                fh.write(line + "\n")
+                line = json.dumps(record, ensure_ascii=False)
+                with open(jsonl_path, "a", encoding="utf-8") as fh:
+                    fh.write(line + "\n")
 
-            # Keep turns.jsonl bounded without scanning every single turn
-            try:
-                if jsonl_path.stat().st_size > 400_000:
-                    raw_lines = jsonl_path.read_text(encoding="utf-8", errors="replace").splitlines()
-                    if len(raw_lines) > _TRIM_TRIGGER_LINES:
-                        tmp_j = jsonl_path.with_suffix(".jsonl.tmp")
-                        tmp_j.write_text("\n".join(raw_lines[-_MAX_JSONL_TURNS:]) + "\n", encoding="utf-8")
-                        tmp_j.replace(jsonl_path)
-            except OSError:
-                pass
+                # Keep turns.jsonl bounded without scanning every single turn
+                try:
+                    if jsonl_path.stat().st_size > 400_000:
+                        raw_lines = jsonl_path.read_text(encoding="utf-8", errors="replace").splitlines()
+                        if len(raw_lines) > _TRIM_TRIGGER_LINES:
+                            tmp_j = jsonl_path.with_suffix(".jsonl.tmp")
+                            tmp_j.write_text("\n".join(raw_lines[-_MAX_JSONL_TURNS:]) + "\n", encoding="utf-8")
+                            tmp_j.replace(jsonl_path)
+                except OSError:
+                    pass
 
-            tmp_latest = latest_json.with_suffix(".json.tmp")
-            tmp_latest.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
-            tmp_latest.replace(latest_json)
+                tmp_latest = latest_json.with_suffix(".json.tmp")
+                tmp_latest.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
+                tmp_latest.replace(latest_json)
 
-            tmp_md = latest_md.with_suffix(".md.tmp")
-            tmp_md.write_text(report_md, encoding="utf-8")
-            tmp_md.replace(latest_md)
-    except OSError:
-        pass
+                tmp_md = latest_md.with_suffix(".md.tmp")
+                tmp_md.write_text(report_md, encoding="utf-8")
+                tmp_md.replace(latest_md)
+        except OSError:
+            pass
 
     return record
 
 
 def list_recent_diagnostics(limit: int = 20) -> list[dict[str, Any]]:
     """Read newest N diagnostic turn records from turns.jsonl."""
-    jsonl_path = LOGS_DIR / "turns.jsonl"
+    target_dir = _effective_logs_dir()
+    if target_dir is None:
+        return []
+    jsonl_path = target_dir / "turns.jsonl"
     if not jsonl_path.is_file():
         return []
     try:
@@ -433,9 +489,10 @@ def list_recent_diagnostics(limit: int = 20) -> list[dict[str, Any]]:
 
 def load_latest_diagnostic() -> dict[str, Any]:
     """Return latest turn diagnostic JSON + Markdown report + exact disk file paths."""
-    jsonl_path = LOGS_DIR / "turns.jsonl"
-    latest_json = LOGS_DIR / "latest_turn.json"
-    latest_md = LOGS_DIR / "latest_turn_report.md"
+    target_dir = _effective_logs_dir() or LOGS_DIR
+    jsonl_path = target_dir / "turns.jsonl"
+    latest_json = target_dir / "latest_turn.json"
+    latest_md = target_dir / "latest_turn_report.md"
 
     latest: dict[str, Any] | None = None
     if latest_json.is_file():

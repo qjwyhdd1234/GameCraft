@@ -30,8 +30,8 @@ def _encode_image_b64(path: Path, *, max_side: int = 1024, jpeg_quality: int = 8
     raw = path.read_bytes()
     suffix = path.suffix.lower()
     mime = "image/jpeg" if suffix in (".jpg", ".jpeg") else "image/webp" if suffix == ".webp" else "image/png"
-    # Downscale / compress large raster screenshots & concept art to slash multi-turn VLM payload & latency
-    if suffix in (".png", ".jpg", ".jpeg", ".webp", ".bmp") and len(raw) > 75_000:
+    # Downscale / compress raster screenshots & concept art by pixel dimension (even small-byte high-res PNGs cost vision tokens!)
+    if suffix in (".png", ".jpg", ".jpeg", ".webp", ".bmp"):
         try:
             from PIL import Image
 
@@ -377,7 +377,7 @@ class GeminiAPIAdapter:
         base_prefix = self.base_url if re.search(r"/v\d+[a-z0-9_-]*$", self.base_url, flags=re.I) else f"{self.base_url}/v1beta"
         last_err: str = ""
         try:
-            async with create_async_http_client(timeout=timeout, target_url=self.base_url) as client:
+            async with create_async_http_client(timeout=httpx.Timeout(timeout, connect=20.0), target_url=self.base_url) as client:
                 for offset, key in enumerate(keys):
                     url = f"{base_prefix}/models/{self.model}:generateContent"
                     resp = await client.post(url, params={"key": key}, json=payload)
@@ -458,7 +458,7 @@ class OpenAICompatAdapter:
 
         last_err = ""
         try:
-            async with create_async_http_client(timeout=timeout, target_url=self.base_url) as client:
+            async with create_async_http_client(timeout=httpx.Timeout(timeout, connect=20.0), target_url=self.base_url) as client:
                 for key in keys:
                     headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
                     resp = await client.post(f"{self.base_url}/chat/completions", headers=headers, json=payload)
@@ -540,7 +540,7 @@ class OpenAIResponsesAdapter:
 
         last_err = ""
         try:
-            async with create_async_http_client(timeout=timeout, target_url=self.base_url) as client:
+            async with create_async_http_client(timeout=httpx.Timeout(timeout, connect=20.0), target_url=self.base_url) as client:
                 for key in keys:
                     headers = {
                         "Authorization": f"Bearer {key}",
@@ -687,6 +687,11 @@ def parse_openai_responses_body(resp: httpx.Response) -> dict[str, Any]:
                 deltas.append(ev["delta"])
             elif etype == "response.completed" and isinstance(ev.get("response"), dict):
                 completed = ev["response"]
+            elif etype == "response.failed":
+                err_obj = (ev.get("response") or {}).get("error") or ev.get("error") or ev
+                raise RuntimeError(f"Responses stream failed: {str(err_obj)[:300]}")
+            elif etype == "error":
+                raise RuntimeError(f"Responses stream error: {str(ev.get('error') or ev)[:300]}")
             elif etype == "response.output_item.done" and isinstance(ev.get("item"), dict):
                 if ev["item"].get("type") == "function_call":
                     fn_calls.append(ev["item"])
@@ -768,21 +773,27 @@ class AnthropicAPIAdapter:
             )
             msg_out: list[dict[str, Any]] = [dict(m) for m in messages]
             if use_cache and msg_out:
-                for idx in range(len(msg_out) - 1, -1, -1):
-                    if msg_out[idx].get("role") == "user":
-                        cval = msg_out[idx].get("content")
-                        if isinstance(cval, str) and cval.strip():
-                            msg_out[idx]["content"] = [
-                                {"type": "text", "text": cval, "cache_control": {"type": "ephemeral"}}
-                            ]
-                        elif isinstance(cval, list) and cval:
-                            copied = [dict(b) if isinstance(b, dict) else b for b in cval]
-                            for bi in range(len(copied) - 1, -1, -1):
-                                if isinstance(copied[bi], dict) and copied[bi].get("type") in ("text", "tool_result"):
-                                    copied[bi]["cache_control"] = {"type": "ephemeral"}
-                                    break
-                            msg_out[idx]["content"] = copied
-                        break
+                # Place up to 2 user-turn cache breakpoints (current turn + last historical user turn)
+                # so multi-turn Anthropic history hits 75-90% KV cache instead of 0%!
+                def _mark_user_bp(m_idx: int) -> None:
+                    cval = msg_out[m_idx].get("content")
+                    if isinstance(cval, str) and cval.strip():
+                        msg_out[m_idx]["content"] = [
+                            {"type": "text", "text": cval, "cache_control": {"type": "ephemeral"}}
+                        ]
+                    elif isinstance(cval, list) and cval:
+                        copied = [dict(b) if isinstance(b, dict) else b for b in cval]
+                        for bi in range(len(copied) - 1, -1, -1):
+                            if isinstance(copied[bi], dict) and copied[bi].get("type") in ("text", "tool_result"):
+                                copied[bi]["cache_control"] = {"type": "ephemeral"}
+                                break
+                        msg_out[m_idx]["content"] = copied
+
+                user_indices = [i for i, m in enumerate(msg_out) if m.get("role") == "user"]
+                if user_indices:
+                    _mark_user_bp(user_indices[-1])
+                    if len(user_indices) >= 2:
+                        _mark_user_bp(user_indices[-2])
             pl: dict[str, Any] = {
                 "model": self.model,
                 "max_tokens": max_tokens,
@@ -807,15 +818,18 @@ class AnthropicAPIAdapter:
 
         last_err = ""
         try:
-            async with create_async_http_client(timeout=timeout, target_url=self.base_url) as client:
+            http_to = httpx.Timeout(timeout, connect=20.0)
+            async with create_async_http_client(timeout=http_to, target_url=self.base_url) as client:
+                is_official_ant = "api.anthropic.com" in self.base_url.lower()
                 for key in self.api_keys:
                     headers = {
                         "x-api-key": key,
-                        "Authorization": f"Bearer {key}",
                         "anthropic-version": "2023-06-01",
                         "Content-Type": "application/json",
                         "Accept": "text/event-stream, application/json",
                     }
+                    if not is_official_ant:
+                        headers["Authorization"] = f"Bearer {key}"
                     use_cache_now = bool(enable_prompt_cache)
                     for _compat_try in range(2):
                         payload = _build_ant_payload(use_cache_now)
@@ -905,8 +919,12 @@ class AnthropicAPIAdapter:
                                 elif etype == "message_delta":
                                     if isinstance(ev.get("usage"), dict):
                                         for uk, uv in ev["usage"].items():
-                                            if uv is not None:
-                                                usage[uk] = uv
+                                            if uv is None:
+                                                continue
+                                            # Never let a relay's placeholder 0 in message_delta wipe non-zero input/cache tokens from message_start!
+                                            if isinstance(uv, (int, float)) and uv == 0 and uk in usage and (usage.get(uk) or 0) > 0:
+                                                continue
+                                            usage[uk] = uv
                                 elif etype == "message_stop":
                                     break
                                 elif etype == "error":
@@ -983,14 +1001,14 @@ _AGY_MODEL_EFFORT_SUFFIX_RE = re.compile(r"^(.*)-(none|low|medium|high|xhigh|max
 
 
 def _resolve_agy_model_and_effort(model: str, effort: str, *, micro_fast: bool = False) -> tuple[str, str]:
-    """Avoid passing conflicting --effort when agy model ID already embeds an effort suffix."""
+    """Avoid passing conflicting --effort when agy model ID already embeds an effort suffix; downgrade on fast lanes."""
     m_clean = (model or "").strip()
     e_clean = (effort or "").strip().lower()
     m = _AGY_MODEL_EFFORT_SUFFIX_RE.match(m_clean) if m_clean else None
     if m:
         base = m.group(1)
         if micro_fast:
-            # Every suffixed agy family (gemini-4-*, claude-*-5-5-*) provides a -low variant
+            # Fast lanes (micro_fast / quick_qa) downgrade suffixed agy models to -low for 2-3x latency win
             return f"{base}-low", ""
         return m_clean, ""
     if micro_fast:
@@ -1028,6 +1046,54 @@ def _format_tool_detail(tool_name: str, params: Any) -> str:
         return ""
 
 
+_AGY_BRAIN_IMG_EXTS = {".png", ".jpg", ".jpeg", ".webp"}
+
+
+def scan_agy_brain_activity(
+    conversation_id: str,
+    since_mtime: float,
+    *,
+    brain_root: Path | None = None,
+) -> tuple[float, list[Path]]:
+    """Detect active background subagent output in Antigravity CLI brain dir while parent stdout is silent."""
+    cid = (conversation_id or "").strip()
+    if not cid:
+        return since_mtime, []
+    broot = brain_root if brain_root is not None else (Path.home() / ".gemini" / "antigravity-cli" / "brain")
+    bdir = broot / cid
+    if not bdir.is_dir():
+        return since_mtime, []
+    newest = since_mtime
+    new_imgs_pairs: list[tuple[float, Path]] = []
+    try:
+        for fp in bdir.iterdir():
+            if not fp.is_file():
+                continue
+            try:
+                mt = fp.stat().st_mtime
+            except OSError:
+                continue
+            if mt > newest:
+                newest = mt
+            if mt > since_mtime and fp.suffix.lower() in _AGY_BRAIN_IMG_EXTS:
+                new_imgs_pairs.append((mt, fp))
+    except OSError:
+        pass
+    for sub in (
+        bdir / ".system_generated" / "logs" / "transcript.jsonl",
+        bdir / ".system_generated" / "logs" / "transcript_full.jsonl",
+    ):
+        try:
+            if sub.is_file():
+                mt = sub.stat().st_mtime
+                if mt > newest:
+                    newest = mt
+        except OSError:
+            pass
+    new_imgs_pairs.sort(key=lambda pair: pair[0])
+    return newest, [fp for _, fp in new_imgs_pairs]
+
+
 async def run_local_cli_turn(
     provider: str,
     prompt: str,
@@ -1042,6 +1108,7 @@ async def run_local_cli_turn(
     micro_fast: bool = False,
     emit: ProgressCallback | None = None,
     timeout: int = 360,
+    fresh_prompt: str = "",
 ) -> dict[str, Any]:
     """Execute a turn using locally logged-in Antigravity (agy.EXE) or Codex CLI with live streaming & cancel-kill."""
     async def _emit(ev: dict[str, Any]) -> None:
@@ -1060,8 +1127,9 @@ async def run_local_cli_turn(
             agy_mode = "plan" if mode in ("plan", "ask") else "accept-edits"
             eff_model, eff_flag = _resolve_agy_model_and_effort(model, effort, micro_fast=micro_fast)
             cli_prompt = prompt
-            # Avoid Windows 32KB CreateProcessW argv limit for oversized prompts with embedded playbooks/@files
-            if len(cli_prompt) > 22000:
+            # Avoid Windows CreateProcessW (32KB) and cmd.exe (.cmd 8KB) argv limits
+            argv_limit = 6500 if (os.name == "nt" and exe.lower().endswith((".cmd", ".bat"))) else 22000
+            if len(cli_prompt) > argv_limit:
                 pdir = SNAPSHOTS_DIR / "_cli_prompts"
                 pdir.mkdir(parents=True, exist_ok=True)
                 prompt_temp_file = pdir / f"agy_prompt_{uuid.uuid4().hex[:10]}.md"
@@ -1186,6 +1254,7 @@ async def run_local_cli_turn(
                 pass
 
     t0 = time.perf_counter()
+    last_activity_ts = t0
     ttft_sec: float | None = None
     resolved_model = model or ""
     streamed_chunks: list[str] = []
@@ -1202,12 +1271,13 @@ async def run_local_cli_turn(
     result_error = ""
 
     async def _read_stdout():
-        nonlocal final_response, found_cid, usage_info, denied_actions, last_tool_error, result_error, ttft_sec, resolved_model
+        nonlocal final_response, found_cid, usage_info, denied_actions, last_tool_error, result_error, ttft_sec, resolved_model, last_activity_ts
         assert proc.stdout is not None
         while True:
             raw = await proc.stdout.readline()
             if not raw:
                 break
+            last_activity_ts = time.perf_counter()
             line = raw.decode("utf-8", errors="replace").strip()
             if not line:
                 continue
@@ -1415,25 +1485,94 @@ async def run_local_cli_turn(
             if sum(len(c) for c in stderr_chunks) < 256 * 1024:
                 stderr_chunks.append(chunk)
 
+    eff_req = max(15, int(timeout or 360))
+    idle_timeout = min(eff_req, 300) if eff_req < 180 else max(180, min(eff_req, 300))
+    hard_cap = eff_req if eff_req < 180 else max(eff_req * 2, 720)
+    timeout_reason = ""
+    last_brain_mtime = time.time() - 0.5
+    seen_brain_imgs: set[str] = set()
+
+    async def _run_with_activity_watchdog() -> None:
+        nonlocal timeout_reason, last_activity_ts, last_brain_mtime
+        t_out = asyncio.create_task(_read_stdout())
+        t_err = asyncio.create_task(_read_stderr())
+        tasks = {t_out, t_err}
+        try:
+            while not (t_out.done() and t_err.done()):
+                pending = {t for t in tasks if not t.done()}
+                if not pending:
+                    break
+                await asyncio.wait(pending, timeout=2.0, return_when=asyncio.ALL_COMPLETED)
+                if t_out.done() and t_err.done():
+                    break
+                # While agy waits for background subagents (e.g. image-generator), parent stdout stays silent
+                # even though subagents actively write images into ~/.gemini/antigravity-cli/brain/<cid>/!
+                if provider == "cli_agy" and found_cid:
+                    try:
+                        newest_mt, fresh_imgs = scan_agy_brain_activity(found_cid, last_brain_mtime)
+                    except OSError:
+                        newest_mt, fresh_imgs = last_brain_mtime, []
+                    if newest_mt > last_brain_mtime:
+                        last_brain_mtime = newest_mt
+                        last_activity_ts = time.perf_counter()
+                    for im_p in fresh_imgs:
+                        if im_p.name not in seen_brain_imgs:
+                            seen_brain_imgs.add(im_p.name)
+                            await _emit(
+                                {
+                                    "type": "status",
+                                    "text": f"🎨 后台生图子代理已产出：{im_p.name}（继续等待收尾…）",
+                                }
+                            )
+                has_subagent = any(t.get("tool") == "invoke_subagent" for t in tool_events)
+                eff_idle = max(idle_timeout, 360) if (has_subagent and eff_req >= 180) else idle_timeout
+                eff_cap = max(hard_cap, 960) if (has_subagent and eff_req >= 180) else hard_cap
+                now = time.perf_counter()
+                idle_sec = now - last_activity_ts
+                total_sec = now - t0
+                if idle_sec > eff_idle:
+                    timeout_reason = f"连续无输出超过 {eff_idle}s"
+                    raise asyncio.TimeoutError(timeout_reason)
+                if total_sec > eff_cap:
+                    timeout_reason = f"总耗时超过 {eff_cap}s"
+                    raise asyncio.TimeoutError(timeout_reason)
+            # Propagate any real non-cancellation error from reader tasks cleanly
+            for t in (t_out, t_err):
+                if t.done() and not t.cancelled():
+                    exc = t.exception()
+                    if exc is not None:
+                        raise exc
+        finally:
+            for t in (t_out, t_err):
+                if not t.done():
+                    t.cancel()
+            # Always retrieve CancelledError / exceptions so Python never logs `_GatheringFuture exception was never retrieved`
+            await asyncio.gather(t_out, t_err, return_exceptions=True)
+
     try:
-        await asyncio.wait_for(asyncio.gather(_read_stdout(), _read_stderr()), timeout=timeout)
+        await _run_with_activity_watchdog()
         rc = await proc.wait()
     except asyncio.CancelledError:
-        _terminate_proc_tree()
+        await asyncio.to_thread(_terminate_proc_tree)
         try:
             await asyncio.wait_for(proc.wait(), timeout=3.0)
         except Exception:
             pass
         raise
     except asyncio.TimeoutError:
-        _terminate_proc_tree()
+        await asyncio.to_thread(_terminate_proc_tree)
         try:
             await asyncio.wait_for(proc.wait(), timeout=3.0)
         except Exception:
             pass
+        reason_lbl = timeout_reason or f">{hard_cap}s"
+        msg_timeout = f"CLI 执行超时（{reason_lbl}），已自动终止子进程。"
         return {
             "ok": False,
-            "text": f"CLI 执行超时（>{timeout}s），已自动终止子进程。",
+            "timed_out": True,
+            "timeout_reason": reason_lbl,
+            "text": msg_timeout,
+            "error": msg_timeout,
             "stderr": "timeout",
             "cli_conversation_id": found_cid,
             "tool_events": tool_events,
@@ -1442,7 +1581,7 @@ async def run_local_cli_turn(
         }
     finally:
         if proc.returncode is None:
-            _terminate_proc_tree()
+            await asyncio.to_thread(_terminate_proc_tree)
         if prompt_temp_file is not None:
             try:
                 prompt_temp_file.unlink(missing_ok=True)
@@ -1452,11 +1591,14 @@ async def run_local_cli_turn(
     stderr_bytes = b"".join(stderr_chunks)
 
     stderr_text = stderr_bytes.decode("utf-8", errors="replace").strip()
-    if rc != 0 and cli_conversation_id and not final_response and not streamed_chunks:
-        # Stale/expired CLI session id -> fall back cleanly to a fresh session turn
+    _non_session_err = bool(
+        re.search(r"(invalid model|quota|429|resource_exhausted|unauthorized|401|forbidden|403|conflicts with)", stderr_text, re.I)
+    )
+    if rc != 0 and cli_conversation_id and not final_response and not streamed_chunks and not _non_session_err:
+        # Stale/expired CLI session id -> fall back cleanly to a fresh session turn using full fresh_prompt!
         return await run_local_cli_turn(
             provider,
-            prompt,
+            fresh_prompt or prompt,
             project_root,
             engine_cfg=engine_cfg,
             model=model,

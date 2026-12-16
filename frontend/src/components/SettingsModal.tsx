@@ -175,14 +175,34 @@ export const SettingsModal: React.FC<Props> = ({
   const companionOpRef = useRef<CancelableOp | null>(null);
   const [ccStatus, setCcStatus] = useState<CcSwitchStatus | null>(null);
   const [knowledge, setKnowledge] = useState<KnowledgeBundle | null>(null);
-  const [knowledgeSubTab, setKnowledgeSubTab] = useState<"rules" | "modeling" | "map" | "verification" | "user">("rules");
+  const [knowledgeSubTab, setKnowledgeSubTab] = useState<
+    | "rules"
+    | "modeling"
+    | "scene_prop"
+    | "map"
+    | "gameplay"
+    | "ui_ux"
+    | "anim_vfx"
+    | "debug_opt"
+    | "design_orch"
+    | "audio_cam"
+    | "verification"
+    | "user"
+  >("rules");
   const [customRules, setCustomRules] = useState<CustomRule[]>([]);
   const [newRuleTitle, setNewRuleTitle] = useState("");
   const [newRuleScope, setNewRuleScope] = useState<CustomRule["scope"]>("always");
   const [newRuleContent, setNewRuleContent] = useState("");
   const [savingRule, setSavingRule] = useState(false);
   const [modelingExpDraft, setModelingExpDraft] = useState("");
+  const [scenePropExpDraft, setScenePropExpDraft] = useState("");
   const [mapExpDraft, setMapExpDraft] = useState("");
+  const [gameplayExpDraft, setGameplayExpDraft] = useState("");
+  const [uiUxExpDraft, setUiUxExpDraft] = useState("");
+  const [animVfxExpDraft, setAnimVfxExpDraft] = useState("");
+  const [debugOptExpDraft, setDebugOptExpDraft] = useState("");
+  const [designOrchExpDraft, setDesignOrchExpDraft] = useState("");
+  const [audioCamExpDraft, setAudioCamExpDraft] = useState("");
   const [verificationRulesDraft, setVerificationRulesDraft] = useState("");
   const [userMemDraft, setUserMemDraft] = useState("");
   const [savingKnowledge, setSavingKnowledge] = useState(false);
@@ -415,7 +435,14 @@ export const SettingsModal: React.FC<Props> = ({
     api.getKnowledge().then((kb) => {
       setKnowledge(kb);
       setModelingExpDraft(kb.modelingExperience || "");
+      setScenePropExpDraft(kb.scenePropExperience || "");
       setMapExpDraft(kb.mapExperience || "");
+      setGameplayExpDraft(kb.gameplayExperience || "");
+      setUiUxExpDraft(kb.uiUxExperience || "");
+      setAnimVfxExpDraft(kb.animationVfxExperience || "");
+      setDebugOptExpDraft(kb.debugOptExperience || "");
+      setDesignOrchExpDraft(kb.designOrchestrationExperience || "");
+      setAudioCamExpDraft(kb.audioCameraFeelExperience || "");
       setVerificationRulesDraft(kb.verificationRules || "");
       setUserMemDraft(kb.userMemory || "");
     }).catch(() => {});
@@ -531,7 +558,14 @@ export const SettingsModal: React.FC<Props> = ({
     try {
       const updated = await api.saveKnowledge({
         modelingExperience: modelingExpDraft,
+        scenePropExperience: scenePropExpDraft,
         mapExperience: mapExpDraft,
+        gameplayExperience: gameplayExpDraft,
+        uiUxExperience: uiUxExpDraft,
+        animationVfxExperience: animVfxExpDraft,
+        debugOptExperience: debugOptExpDraft,
+        designOrchestrationExperience: designOrchExpDraft,
+        audioCameraFeelExperience: audioCamExpDraft,
         verificationRules: verificationRulesDraft,
         userMemory: userMemDraft,
       });
@@ -1631,28 +1665,77 @@ export const SettingsModal: React.FC<Props> = ({
                       className={`btn btn-sm ${knowledgeSubTab === "modeling" ? "btn-primary" : ""}`}
                       onClick={() => setKnowledgeSubTab("modeling")}
                     >
-                      3D 建模经验
+                      角色与服饰精雕
+                    </button>
+                    <button
+                      type="button"
+                      className={`btn btn-sm ${knowledgeSubTab === "scene_prop" ? "btn-primary" : ""}`}
+                      onClick={() => setKnowledgeSubTab("scene_prop")}
+                    >
+                      场景部件/植被
                     </button>
                     <button
                       type="button"
                       className={`btn btn-sm ${knowledgeSubTab === "map" ? "btn-primary" : ""}`}
                       onClick={() => setKnowledgeSubTab("map")}
                     >
-                      地图与场景经验
+                      地图与关卡
+                    </button>
+                    <button
+                      type="button"
+                      className={`btn btn-sm ${knowledgeSubTab === "gameplay" ? "btn-primary" : ""}`}
+                      onClick={() => setKnowledgeSubTab("gameplay")}
+                    >
+                      玩法与安全
+                    </button>
+                    <button
+                      type="button"
+                      className={`btn btn-sm ${knowledgeSubTab === "ui_ux" ? "btn-primary" : ""}`}
+                      onClick={() => setKnowledgeSubTab("ui_ux")}
+                    >
+                      UI/多屏交互
+                    </button>
+                    <button
+                      type="button"
+                      className={`btn btn-sm ${knowledgeSubTab === "anim_vfx" ? "btn-primary" : ""}`}
+                      onClick={() => setKnowledgeSubTab("anim_vfx")}
+                    >
+                      骨骼动作/VFX
+                    </button>
+                    <button
+                      type="button"
+                      className={`btn btn-sm ${knowledgeSubTab === "debug_opt" ? "btn-primary" : ""}`}
+                      onClick={() => setKnowledgeSubTab("debug_opt")}
+                    >
+                      排错/性能
+                    </button>
+                    <button
+                      type="button"
+                      className={`btn btn-sm ${knowledgeSubTab === "design_orch" ? "btn-primary" : ""}`}
+                      onClick={() => setKnowledgeSubTab("design_orch")}
+                    >
+                      总控/归档
+                    </button>
+                    <button
+                      type="button"
+                      className={`btn btn-sm ${knowledgeSubTab === "audio_cam" ? "btn-primary" : ""}`}
+                      onClick={() => setKnowledgeSubTab("audio_cam")}
+                    >
+                      音频/相机/手感
                     </button>
                     <button
                       type="button"
                       className={`btn btn-sm ${knowledgeSubTab === "verification" ? "btn-primary" : ""}`}
                       onClick={() => setKnowledgeSubTab("verification")}
                     >
-                      检验与动态截图规则
+                      验收总规
                     </button>
                     <button
                       type="button"
                       className={`btn btn-sm ${knowledgeSubTab === "user" ? "btn-primary" : ""}`}
                       onClick={() => setKnowledgeSubTab("user")}
                     >
-                      我的个人记忆
+                      个人记忆
                     </button>
                   </div>
                   {knowledgeSubTab !== "rules" && (
@@ -1687,9 +1770,14 @@ export const SettingsModal: React.FC<Props> = ({
                         >
                           <option value="always">全局生效</option>
                           <option value="micro_fast">极速微操</option>
-                          <option value="modeling">建模任务</option>
-                          <option value="map">地图场景</option>
-                          <option value="scripting">脚本玩法</option>
+                          <option value="character_outfit">🎭 角色与服饰精雕</option>
+                          <option value="scene_prop_foliage">🏛️ 场景部件与植被</option>
+                          <option value="map_level">🗺️ 地图与关卡</option>
+                          <option value="gameplay_system">⚙️ 核心玩法与系统</option>
+                          <option value="ui_hud">📱 UI 与多屏交互</option>
+                          <option value="animation_vfx">🎞️ 骨骼动作与特效</option>
+                          <option value="debug_qa_opt">🩺 排查修复与性能</option>
+                          <option value="design_orchestration">📐 总控规划与归档</option>
                         </select>
                         <button
                           type="button"
@@ -1734,6 +1822,14 @@ export const SettingsModal: React.FC<Props> = ({
                         const scopeLbl: Record<string, string> = {
                           always: "全局",
                           micro_fast: "极速微操",
+                          character_outfit: "🎭 角色服饰",
+                          scene_prop_foliage: "🏛️ 场景建模",
+                          map_level: "🗺️ 地图关卡",
+                          gameplay_system: "⚙️ 玩法系统",
+                          ui_hud: "📱 UI 交互",
+                          animation_vfx: "🎞️ 动作特效",
+                          debug_qa_opt: "🩺 排错性能",
+                          design_orchestration: "📐 总控规划",
                           modeling: "建模",
                           map: "地图",
                           scripting: "脚本",
@@ -1787,15 +1883,36 @@ export const SettingsModal: React.FC<Props> = ({
                     value={
                       knowledgeSubTab === "modeling"
                         ? modelingExpDraft
+                        : knowledgeSubTab === "scene_prop"
+                        ? scenePropExpDraft
                         : knowledgeSubTab === "map"
                         ? mapExpDraft
+                        : knowledgeSubTab === "gameplay"
+                        ? gameplayExpDraft
+                        : knowledgeSubTab === "ui_ux"
+                        ? uiUxExpDraft
+                        : knowledgeSubTab === "anim_vfx"
+                        ? animVfxExpDraft
+                        : knowledgeSubTab === "debug_opt"
+                        ? debugOptExpDraft
+                        : knowledgeSubTab === "design_orch"
+                        ? designOrchExpDraft
+                        : knowledgeSubTab === "audio_cam"
+                        ? audioCamExpDraft
                         : knowledgeSubTab === "verification"
                         ? verificationRulesDraft
                         : userMemDraft
                     }
                     onChange={(e) => {
                       if (knowledgeSubTab === "modeling") setModelingExpDraft(e.target.value);
+                      else if (knowledgeSubTab === "scene_prop") setScenePropExpDraft(e.target.value);
                       else if (knowledgeSubTab === "map") setMapExpDraft(e.target.value);
+                      else if (knowledgeSubTab === "gameplay") setGameplayExpDraft(e.target.value);
+                      else if (knowledgeSubTab === "ui_ux") setUiUxExpDraft(e.target.value);
+                      else if (knowledgeSubTab === "anim_vfx") setAnimVfxExpDraft(e.target.value);
+                      else if (knowledgeSubTab === "debug_opt") setDebugOptExpDraft(e.target.value);
+                      else if (knowledgeSubTab === "design_orch") setDesignOrchExpDraft(e.target.value);
+                      else if (knowledgeSubTab === "audio_cam") setAudioCamExpDraft(e.target.value);
                       else if (knowledgeSubTab === "verification") setVerificationRulesDraft(e.target.value);
                       else setUserMemDraft(e.target.value);
                     }}

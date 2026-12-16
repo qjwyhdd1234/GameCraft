@@ -1,6 +1,16 @@
 export type AgentMode = "agent" | "plan" | "ask";
 export type WorkflowSpeed = "auto" | "fast" | "continuous";
 export type EffortLevel = "low" | "medium" | "high" | "xhigh";
+export type WorkflowDomainId =
+  | "auto"
+  | "character_outfit"
+  | "scene_prop_foliage"
+  | "map_level"
+  | "gameplay_system"
+  | "ui_hud"
+  | "animation_vfx"
+  | "debug_qa_opt"
+  | "design_orchestration";
 
 export interface WorkflowConfig {
   defaultSpeed?: WorkflowSpeed;
@@ -126,11 +136,25 @@ export interface CcSwitchStatus {
 export interface KnowledgeBundle {
   ok?: boolean;
   modelingExperience: string;
+  scenePropExperience?: string;
   mapExperience: string;
+  gameplayExperience?: string;
+  uiUxExperience?: string;
+  animationVfxExperience?: string;
+  debugOptExperience?: string;
+  designOrchestrationExperience?: string;
+  audioCameraFeelExperience?: string;
   verificationRules?: string;
   userMemory: string;
   modelingPath: string;
+  scenePropPath?: string;
   mapPath: string;
+  gameplayPath?: string;
+  uiUxPath?: string;
+  animationVfxPath?: string;
+  debugOptPath?: string;
+  designOrchestrationPath?: string;
+  audioCameraFeelPath?: string;
   verificationPath?: string;
   userMemoryPath: string;
   localSkillsCount: number;
@@ -398,6 +422,7 @@ export interface SpatialPick {
       centroid?: [number, number];
       label?: string;
     } | null;
+    promptPoints?: Array<{ u: number; v: number; label: 1 | 0 }>;
     isolatedFrom?: string | null;
     primary?: {
       worldPosition?: number[];
@@ -482,6 +507,8 @@ export interface MessageMeta {
   lane?: string;
   rulesApplied?: string[];
   decision?: DecisionCardData;
+  focusedPartPaths?: string[];
+  mentionedFiles?: string[];
 }
 
 export interface DecisionOption {
@@ -655,7 +682,20 @@ export interface WorkerSandboxDiff {
 export interface CustomRule {
   id: string;
   title: string;
-  scope: "always" | "micro_fast" | "modeling" | "map" | "scripting";
+  scope:
+    | "always"
+    | "micro_fast"
+    | "character_outfit"
+    | "scene_prop_foliage"
+    | "map_level"
+    | "gameplay_system"
+    | "ui_hud"
+    | "animation_vfx"
+    | "debug_qa_opt"
+    | "design_orchestration"
+    | "modeling"
+    | "map"
+    | "scripting";
   enabled: boolean;
   priority: number;
   builtin?: boolean;
@@ -857,4 +897,130 @@ export interface DesktopAppInfo {
   title: string;
   hwnd: number;
   rect: [number, number, number, number];
+}
+
+export interface TuningParamItem {
+  id: string;
+  file: string;
+  configName: string;
+  line: number;
+  key: string;
+  label: string;
+  comment?: string;
+  type: "number" | "boolean" | "color";
+  isInt?: boolean;
+  value: number | boolean | string;
+  min?: number;
+  max?: number;
+  step?: number;
+  rgb?: [number, number, number];
+  category: "gameplay" | "lighting" | "ui" | "vfx_anim" | "model_scale";
+}
+
+export interface TuningConfigFile {
+  path: string;
+  name: string;
+  paramCount: number;
+  params: TuningParamItem[];
+}
+
+export interface TuningShowcaseMedia {
+  id: string;
+  kind: "motion_anim" | "multi_angle" | "compare" | "model_studio" | "proof" | "snapshot";
+  title: string;
+  url: string;
+  snapshotId?: string;
+  relPath?: string;
+  isAnimated?: boolean;
+  createdAt?: string;
+}
+
+export interface TuningOverviewResponse {
+  ok: boolean;
+  projectId: string;
+  configs: TuningConfigFile[];
+  timePresets: Array<{ id: string; label: string; clockTime: number }>;
+  showcaseMedia: TuningShowcaseMedia[];
+}
+
+export interface StudioLightingState {
+  ok: boolean;
+  clockTime: number;
+  brightness: number;
+  exposure: number;
+  geographicLatitude: number;
+  globalShadows: boolean;
+  ambient: string;
+  outdoorAmbient: string;
+  hasAtmosphere: boolean;
+  atmoDensity: number;
+  atmoOffset: number;
+  atmoHaze: number;
+  atmoGlare: number;
+  atmoColor: string;
+  hasBloom: boolean;
+  bloomIntensity: number;
+  bloomThreshold: number;
+  hasColorCorrection: boolean;
+  ccSaturation: number;
+  ccContrast: number;
+  ccBrightness: number;
+}
+
+export interface StudioTunableObject {
+  name: string;
+  path: string;
+  className: string;
+  pos: [number, number, number];
+  size: [number, number, number];
+  rotDeg: [number, number, number];
+  scale: number;
+  color: string;
+  transparency: number;
+  material: string;
+  partCount: number;
+  dist: number;
+}
+
+export interface StudioTunableUi {
+  name: string;
+  path: string;
+  enabled: boolean;
+  displayOrder: number;
+  scale: number;
+  bgTransparency: number;
+  childCount: number;
+}
+
+export interface TuningQuickFrame {
+  ok: boolean;
+  dataUrl: string;
+  width: number;
+  height: number;
+  capturedAt: number;
+}
+
+export interface VisualEvolutionStep {
+  index: number;
+  phase: "before" | "step" | "final" | string;
+  kind: "map" | "model" | "effect" | string;
+  label: string;
+  imageUrl: string;
+  modelPath?: string;
+  ts?: number;
+}
+
+export interface VisualEvolutionRecord {
+  runId: string;
+  projectId?: string;
+  title: string;
+  kind: "map" | "model" | "effect" | string;
+  modelPath?: string;
+  beforeUrl: string;
+  afterUrl: string;
+  beforeLabel?: string;
+  afterLabel?: string;
+  steps: VisualEvolutionStep[];
+  inProgress?: boolean;
+  createdAt?: string;
 }

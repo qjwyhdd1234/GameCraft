@@ -58,8 +58,10 @@ import type {
   SearchFileItem,
   Session,
   Snapshot,
+  SpatialPick,
   ToolEventItem,
   TurnMetrics,
+  WorkflowDomainId,
   WorkflowSpeed,
   WorkflowStage,
 } from "../types";
@@ -76,6 +78,8 @@ interface Props {
   effort: EffortLevel;
   mode: AgentMode;
   speed: WorkflowSpeed;
+  workflowDomain: WorkflowDomainId;
+  lastDetectedDomain?: { id: WorkflowDomainId; label: string; shortLabel: string; icon: string } | null;
   attachedPicks: AttachedPickDraft[];
   mentionedFiles: string[];
   sending: boolean;
@@ -84,7 +88,19 @@ interface Props {
   liveThinking?: string;
   liveTools: LiveToolItem[];
   liveStages?: WorkflowStage[];
-  liveRoute?: { requested: string; resolved: string; microFast?: boolean; lane?: string; autoRouted?: boolean; reason?: string } | null;
+  liveRoute?: {
+    requested: string;
+    resolved: string;
+    microFast?: boolean;
+    lane?: string;
+    autoRouted?: boolean;
+    reason?: string;
+    domain?: WorkflowDomainId;
+    domainLabel?: string;
+    domainShortLabel?: string;
+    domainIcon?: string;
+    domainLocked?: boolean;
+  } | null;
   liveGate?: { status: string; kind: string; detail: string } | null;
   liveCritic?: { score?: number; pass?: boolean; summary?: string } | null;
   liveSteers?: string[];
@@ -98,6 +114,7 @@ interface Props {
   onChangeEffort: (e: EffortLevel) => void;
   onChangeMode: (m: AgentMode) => void;
   onChangeSpeed: (s: WorkflowSpeed) => void;
+  onChangeWorkflowDomain: (d: WorkflowDomainId) => void;
   onRemovePick: (pickId: string) => void;
   onAddMentionFile: (path: string) => void;
   onRemoveMentionFile: (path: string) => void;
@@ -110,6 +127,9 @@ interface Props {
     prompt?: string
   ) => void;
   onSend: (text: string) => void;
+  onRetryMessage?: (userMsg: ChatMessage) => void;
+  onRestoreToComposer?: (userMsg: ChatMessage) => void;
+  onInspectPick?: (pick: SpatialPick, focusedPartPaths?: string[]) => void;
   onStop: () => void;
   onUndoCheckpoint?: (checkpointId: string) => Promise<void> | void;
   onToast: (msg: string) => void;
@@ -151,9 +171,22 @@ const EFFORT_OPTIONS: Array<{ value: EffortLevel; label: string; sub: string }> 
   { value: "xhigh", label: "XHigh", sub: "极限推理强度（部分模型支持）" },
 ];
 
+const WORKFLOW_DOMAIN_OPTIONS: Array<{ value: WorkflowDomainId; label: string; sub: string }> = [
+  { value: "auto", label: "🧭 自动工种", sub: "按指令自动识别并切入专属工作流与规则" },
+  { value: "character_outfit", label: "🎭 角色服饰", sub: "人物/怪物/盔甲/Cloth Sim：分部件母版锁定精雕" },
+  { value: "scene_prop_foliage", label: "🏛️ 场景建模", sub: "建筑套件/道具/树木山石：Sculta 硬表面 vs Blender 植被" },
+  { value: "map_level", label: "🗺️ 地图构建", sub: "光影氛围、地形起伏、批量贴地与悬空白模体检" },
+  { value: "gameplay_system", label: "⚙️ 玩法系统", sub: "服务端权威、静态 0 错、防外挂压测与 Playtest" },
+  { value: "ui_hud", label: "📱 UI 交互", sub: "纯 Scale 响应式与 PC/手机横竖/平板四屏越界体检" },
+  { value: "animation_vfx", label: "🎞️ 动作特效", sub: "21-27 骨权重、步态连招、粒子与 8 帧 WebP 验收" },
+  { value: "debug_qa_opt", label: "🩺 排查质检", sub: "抓证定位、最小侵入修复与专项回归门禁" },
+  { value: "design_orchestration", label: "📐 总控规划", sub: "跨工种大需求先拍板拆解，再分流并行推进" },
+];
+
 function describeToolAction(rawTool: string): { label: string; icon: React.ReactNode } {
   const t = (rawTool || "").trim();
   const low = t.toLowerCase();
+  if (low === "model_part_sculpt") return { label: "分部件精雕与母版锁定", icon: <Box size={11} /> };
   if (low === "studio_scene_graph") return { label: "读取场景空间图谱", icon: <Box size={11} /> };
   if (low === "studio_execute_luau") return { label: "执行 Studio 脚本", icon: <Terminal size={11} /> };
   if (low === "studio_apply_scene_patch") return { label: "批量修改场景", icon: <Wand2 size={11} /> };
@@ -531,6 +564,8 @@ export const ChatPane: React.FC<Props> = ({
   effort,
   mode,
   speed,
+  workflowDomain,
+  lastDetectedDomain,
   attachedPicks,
   mentionedFiles,
   sending,
@@ -553,6 +588,7 @@ export const ChatPane: React.FC<Props> = ({
   onChangeEffort,
   onChangeMode,
   onChangeSpeed,
+  onChangeWorkflowDomain,
   onRemovePick,
   onAddMentionFile,
   onRemoveMentionFile,
@@ -562,6 +598,9 @@ export const ChatPane: React.FC<Props> = ({
   onOpenMapWizard,
   onQuickAction,
   onSend,
+  onRetryMessage,
+  onRestoreToComposer,
+  onInspectPick,
   onStop,
   onUndoCheckpoint,
   onToast,
@@ -618,18 +657,31 @@ export const ChatPane: React.FC<Props> = ({
   const stickToBottomRef = useRef<boolean>(true);
   const lastSnappedSessionRef = useRef<string>("");
 
-  const scrollFeedToBottom = () => {
+  const scrollRafRef = useRef<number | null>(null);
+  const scrollFeedToBottom = React.useCallback(() => {
     const el = feedRef.current;
     if (!el) return;
     el.scrollTop = el.scrollHeight;
     setShowScrollBottom(false);
-  };
+  }, []);
+
+  const scheduleScrollBottom = React.useCallback(() => {
+    if (scrollRafRef.current !== null) return;
+    scrollRafRef.current = requestAnimationFrame(() => {
+      scrollRafRef.current = null;
+      if (stickToBottomRef.current) scrollFeedToBottom();
+    });
+  }, [scrollFeedToBottom]);
+
+  useEffect(() => () => {
+    if (scrollRafRef.current !== null) cancelAnimationFrame(scrollRafRef.current);
+  }, []);
 
   const handleFeedScroll = () => {
     const el = feedRef.current;
     if (!el) return;
     const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
-    stickToBottomRef.current = dist < 110;
+    stickToBottomRef.current = dist < 90;
     setShowScrollBottom(dist > 160);
   };
 
@@ -709,7 +761,7 @@ export const ChatPane: React.FC<Props> = ({
       };
     }
     if (stickToBottomRef.current) {
-      scrollFeedToBottom();
+      scheduleScrollBottom();
     }
   }, [activeSession?.id, messages, liveStatus, liveTools.length, liveStages.length, liveThinking.length, liveText.length]);
 
@@ -976,11 +1028,21 @@ export const ChatPane: React.FC<Props> = ({
     }
   };
 
-  const handleFileLinkClick = (filePath: string) => {
+  const prevUserByIdx = useMemo(() => {
+    const map: Array<ChatMessage | undefined> = new Array(messages.length);
+    let lastUser: ChatMessage | undefined;
+    for (let i = 0; i < messages.length; i++) {
+      map[i] = lastUser;
+      if (messages[i].role === "user") lastUser = messages[i];
+    }
+    return map;
+  }, [messages]);
+
+  const handleFileLinkClick = React.useCallback((filePath: string) => {
     navigator.clipboard?.writeText(filePath).catch(() => {});
     const base = filePath.split(/[\\/]/).pop() || filePath;
-    onToast(`已复制文件路径：${base}`);
-  };
+    toastRef.current(`已复制文件路径：${base}`);
+  }, []);
 
   const modeLabel = mode === "agent" ? "Agent" : mode === "plan" ? "Plan" : "Ask";
   const showChatDropOverlay = dragOver || Boolean(pointerDropItem);
@@ -1028,7 +1090,14 @@ export const ChatPane: React.FC<Props> = ({
         </button>
       </div>
 
-      <div className="chat-feed" ref={feedRef} onScroll={handleFeedScroll}>
+      <div
+        className="chat-feed"
+        ref={feedRef}
+        onScroll={handleFeedScroll}
+        onWheel={(e) => {
+          if (e.deltaY < 0) stickToBottomRef.current = false;
+        }}
+      >
         {messages.length === 0 && (
           <div className="welcome-wrap minimal">
             <img src="/icon.png" alt="造梦工坊" style={{ width: 38, height: 38, borderRadius: 10, display: "block" }} />
@@ -1067,44 +1136,79 @@ export const ChatPane: React.FC<Props> = ({
                 </button>
                 <button
                   className="btn btn-ghost btn-icon sm"
-                  title="载回输入框编辑重发"
+                  title={
+                    m.picks && m.picks.length > 0
+                      ? `载回输入框编辑重发（含 ${m.picks.length} 个原图与选区轮廓）`
+                      : "载回输入框编辑重发"
+                  }
                   onClick={() => {
                     setInput(m.content);
+                    onRestoreToComposer?.(m);
                     textareaRef.current?.focus();
-                    onToast("已载入输入框，可直接修改后重发");
+                    const pCnt = m.picks?.length || 0;
+                    const fCnt = m.meta?.mentionedFiles?.length || 0;
+                    const suffix =
+                      pCnt > 0 && fCnt > 0
+                        ? `（已还原 ${pCnt} 个原图选区轮廓 + ${fCnt} 个引用文件）`
+                        : pCnt > 0
+                        ? `（已还原 ${pCnt} 个原图与选区轮廓）`
+                        : fCnt > 0
+                        ? `（已还原 ${fCnt} 个引用文件）`
+                        : "";
+                    onToast(`已载入输入框${suffix}，可直接修改后重发`);
                   }}
                 >
                   <Pencil size={11} />
                 </button>
                 <button
                   className="btn btn-ghost btn-icon sm"
-                  title="重新发送该指令"
+                  title={
+                    m.picks && m.picks.length > 0
+                      ? `重新发送该指令（附带原图与 ${m.picks.length} 个选区轮廓）`
+                      : "重新发送该指令"
+                  }
                   disabled={sending}
-                  onClick={() => onSend(m.content)}
+                  onClick={() => (onRetryMessage ? onRetryMessage(m) : onSend(m.content))}
                 >
                   <RotateCcw size={11} />
                 </button>
               </div>
 
-              {m.picks && m.picks.length > 0 && (
+              {((m.picks && m.picks.length > 0) || (m.meta?.mentionedFiles && m.meta.mentionedFiles.length > 0)) && (
                 <div className="chip-bar" style={{ marginBottom: 4 }}>
-                  {m.picks.map((p) => {
+                  {(m.picks || []).map((p) => {
                     const lbl =
                       p.anchor?.primary?.ownerModel?.name ||
                       p.anchor?.primary?.hitInstance?.name ||
                       p.anchor?.hitMesh?.name ||
+                      p.anchor?.silhouette?.label ||
                       `(${p.u.toFixed(2)}, ${p.v.toFixed(2)})`;
                     const pos = p.anchor?.primary?.worldPosition || p.anchor?.hitMesh?.localPosition;
+                    const hasContour = Boolean(p.anchor?.silhouette?.polygons && p.anchor.silhouette.polygons.length > 0);
+                    const subCnt = m.meta?.focusedPartPaths?.length || 0;
                     return (
-                      <div key={p.id} className="ctx-chip pick">
-                        {p.cropUrl && <img src={p.cropUrl} alt={lbl} />}
+                      <div
+                        key={p.id}
+                        className="ctx-chip pick"
+                        style={{ cursor: onInspectPick ? "pointer" : undefined }}
+                        title="点击在右侧实机视口定位此原图与选中轮廓"
+                        onClick={() => onInspectPick?.(p, m.meta?.focusedPartPaths)}
+                      >
+                        {(p.cropUrl || p.annotatedUrl) && <img src={p.cropUrl || p.annotatedUrl} alt={lbl} />}
                         <span>
                           <strong>{lbl}</strong>
+                          {hasContour ? " · 轮廓" : ""}
+                          {subCnt > 0 ? ` · ${subCnt}件` : ""}
                           {pos ? ` (${pos[0]}, ${pos[1]}, ${pos[2]})` : ""}
                         </span>
                       </div>
                     );
                   })}
+                  {(m.meta?.mentionedFiles || []).map((fp) => (
+                    <div key={fp} className="ctx-chip file" title={fp}>
+                      <span>@{fp.split("/").pop() || fp}</span>
+                    </div>
+                  ))}
                 </div>
               )}
 
@@ -1134,16 +1238,17 @@ export const ChatPane: React.FC<Props> = ({
 
               {(m.id.startsWith("err_") || m.content.startsWith("执行出错")) &&
                 !sending && (() => {
-                  const prevUser = [...messages.slice(0, idx)].reverse().find((x) => x.role === "user");
+                  const prevUser = prevUserByIdx[idx];
                   return (
                     <div className="msg-error-bar">
                       {prevUser && (
                         <button
                           type="button"
                           className="btn btn-primary btn-sm"
-                          onClick={() => onSend(prevUser.content)}
+                          onClick={() => (onRetryMessage ? onRetryMessage(prevUser) : onSend(prevUser.content))}
                         >
-                          <RotateCcw size={11} /> 一键重试
+                          <RotateCcw size={11} />{" "}
+                          {prevUser.picks && prevUser.picks.length > 0 ? "一键重试（含原图轮廓）" : "一键重试"}
                         </button>
                       )}
                       <button
@@ -1202,16 +1307,25 @@ export const ChatPane: React.FC<Props> = ({
                   >
                     {copiedMsgId === m.id ? <Check size={12} color="var(--green)" /> : <Copy size={12} />}
                   </button>
-                  {idx > 0 && messages[idx - 1]?.role === "user" && (
-                    <button
-                      className="btn btn-ghost btn-icon sm"
-                      title="换当前模型重新生成"
-                      disabled={sending}
-                      onClick={() => onSend(messages[idx - 1].content)}
-                    >
-                      <RotateCcw size={12} />
-                    </button>
-                  )}
+                  {(() => {
+                    const prevUser = prevUserByIdx[idx];
+                    if (!prevUser) return null;
+                    const hasPicks = Boolean(prevUser.picks && prevUser.picks.length > 0);
+                    return (
+                      <button
+                        className="btn btn-ghost btn-icon sm"
+                        title={
+                          hasPicks
+                            ? `换当前模型重新生成（自动附带原图与 ${prevUser.picks!.length} 个选区轮廓）`
+                            : "换当前模型重新生成"
+                        }
+                        disabled={sending}
+                        onClick={() => (onRetryMessage ? onRetryMessage(prevUser) : onSend(prevUser.content))}
+                      >
+                        <RotateCcw size={12} />
+                      </button>
+                    );
+                  })()}
                 </div>
               </div>
 
@@ -1315,6 +1429,15 @@ export const ChatPane: React.FC<Props> = ({
 
                 {(liveRoute || liveGate || liveCritic || liveSteers.length > 0) && (
                   <div className="ag-live-tags">
+                    {liveRoute && liveRoute.domainShortLabel && (
+                      <span
+                        className="wf-tag auto"
+                        title={liveRoute.domainLabel ? `当前专属工作流：${liveRoute.domainLabel}` : ""}
+                      >
+                        {liveRoute.domainIcon || "🧭"} {liveRoute.domainShortLabel}
+                        {liveRoute.domainLocked ? " · 锁定" : ""}
+                      </span>
+                    )}
                     {liveRoute && (
                       <span className={`wf-tag ${liveRoute.resolved === "continuous" ? "auto" : liveRoute.microFast ? "ok" : ""}`} title={liveRoute.reason || ""}>
                         {liveRoute.lane === "micro_direct"
@@ -1687,6 +1810,28 @@ export const ChatPane: React.FC<Props> = ({
                 onSelect={onSelectModel}
                 onRefresh={onRefreshCatalog}
                 onManageProviders={onManageProviders}
+              />
+              <PopoverMenu
+                value={workflowDomain}
+                options={
+                  workflowDomain === "auto" && lastDetectedDomain
+                    ? WORKFLOW_DOMAIN_OPTIONS.map((opt) =>
+                        opt.value === "auto"
+                          ? { ...opt, label: `🧭 自动·${lastDetectedDomain.shortLabel}` }
+                          : opt
+                      )
+                    : WORKFLOW_DOMAIN_OPTIONS
+                }
+                onChange={onChangeWorkflowDomain}
+                direction="up"
+                bordered={workflowDomain !== "auto"}
+                title={
+                  workflowDomain === "auto"
+                    ? lastDetectedDomain
+                      ? `自动识别工种（最近：${lastDetectedDomain.icon} ${lastDetectedDomain.label}）· 点击可手动锁定专属工作流`
+                      : "自动识别工种工作流 · 点击可手动锁定（角色服饰 / 场景建模 / 地图 / 玩法 / UI / 动作 / 排错）"
+                    : "已手动锁定专属工种工作流 · 点击可切换或恢复自动"
+                }
               />
               <button
                 type="button"

@@ -13,6 +13,7 @@ import re
 import shutil
 import sys
 import threading
+import time
 from typing import Any
 import uuid
 
@@ -107,10 +108,16 @@ def find_studio_mcp_command() -> tuple[str, list[str]]:
 
 def _luau_long_quote(text: str) -> str:
     eq_count = 2
-    while f"]{'=' * eq_count}]" in text or f"[{'=' * eq_count}[" in text:
+    while (
+        f"]{'=' * eq_count}]" in text
+        or f"[{'=' * eq_count}[" in text
+        or text.endswith(f"]{'=' * eq_count}")
+        or text.endswith("]")
+        and f"{text}]{'=' * eq_count}]".count(f"]{'=' * eq_count}]") > 1
+    ):
         eq_count += 1
     eq = "=" * eq_count
-    prefix = "\n" if text.startswith("\n") else ""
+    prefix = "\n" if text.startswith(("\n", "\r")) else ""
     return f"[{eq}[{prefix}{text}]{eq}]"
 
 
@@ -144,6 +151,7 @@ def build_luau_sync_script(entries: list[dict[str, str]]) -> str:
         "  end",
         "  return leaf, created",
         "end",
+        "local syncOk, syncErr = pcall(function()",
     ]
     for entry in entries:
         raw = entry["target_container"].strip().replace("\\", "/").replace("/", ".")
@@ -155,19 +163,23 @@ def build_luau_sync_script(entries: list[dict[str, str]]) -> str:
         source_lit = _luau_long_quote(entry["source"])
         lines.extend(
             [
-                "do",
-                f"  local parts = {{{parts_lit}}}",
-                f"  local inst, created = ensurePath(parts, {class_lit})",
-                f"  local src = {source_lit}",
-                "  local ok = pcall(function() ScriptEditorService:UpdateSourceAsync(inst, function() return src end) end)",
-                "  if not ok then inst.Source = src end",
-                "  table.insert(results, {path = table.concat(parts, '.'), className = inst.ClassName, created = created, bytes = #inst.Source})",
-                "end",
+                "  do",
+                f"    local parts = {{{parts_lit}}}",
+                f"    local inst, created = ensurePath(parts, {class_lit})",
+                f"    local src = {source_lit}",
+                "    local ok = pcall(function() ScriptEditorService:UpdateSourceAsync(inst, function() return src end) end)",
+                "    if not ok then inst.Source = src end",
+                "    table.insert(results, {path = table.concat(parts, '.'), className = inst.ClassName, created = created, bytes = #inst.Source})",
+                "  end",
             ]
         )
     lines.extend(
         [
-            "if rec then ChangeHistoryService:FinishRecording(rec, Enum.FinishRecordingOperation.Commit) end",
+            "end)",
+            "if rec then",
+            "  ChangeHistoryService:FinishRecording(rec, syncOk and Enum.FinishRecordingOperation.Commit or Enum.FinishRecordingOperation.Cancel)",
+            "end",
+            "if not syncOk then error(tostring(syncErr)) end",
             "return game:GetService('HttpService'):JSONEncode(results)",
         ]
     )
@@ -183,13 +195,19 @@ class StudioBridge:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._thread: threading.Thread | None = None
         self._ready = threading.Event()
-        self._stack: AsyncExitStack | None = None
+        self._closing = False
+        self._pending_futures: set[concurrent.futures.Future] = set()
+        self._session_owner_task: asyncio.Task[Any] | None = None
+        self._session_close_ev: asyncio.Event | None = None
         self._session: ClientSession | None = None
         self._cached_tools: list[dict[str, Any]] | None = None
+        self._cached_studios: tuple[float, list[dict[str, Any]]] = (0.0, [])
         self._op_lock: asyncio.Lock | None = None
 
     def _ensure_worker_loop(self) -> asyncio.AbstractEventLoop:
         with self._thread_lock:
+            if self._closing:
+                raise RuntimeError("StudioBridge is shutting down")
             if self._loop is not None and self._thread is not None and self._thread.is_alive():
                 return self._loop
             self._ready.clear()
@@ -203,6 +221,11 @@ class StudioBridge:
                 try:
                     loop.run_forever()
                 finally:
+                    # Resolve any unfinished futures so callers never hang forever on close()
+                    for cf in list(self._pending_futures):
+                        if not cf.done():
+                            cf.set_exception(RuntimeError("StudioBridge worker loop stopped"))
+                    self._pending_futures.clear()
                     try:
                         loop.run_until_complete(loop.shutdown_asyncgens())
                     except Exception:
@@ -212,13 +235,15 @@ class StudioBridge:
             t = threading.Thread(target=_runner, name="GAS-StudioMCP", daemon=True)
             t.start()
             self._thread = t
-        self._ready.wait(timeout=10)
-        assert self._loop is not None
-        return self._loop
+            # Wait inside lock so concurrent callers never double-spawn GAS-StudioMCP threads
+            self._ready.wait(timeout=10)
+            assert self._loop is not None
+            return self._loop
 
     async def _run_on_worker(self, coro_fn):
         loop = self._ensure_worker_loop()
         cfut: concurrent.futures.Future = concurrent.futures.Future()
+        self._pending_futures.add(cfut)
         worker_task_holder: list[asyncio.Task[Any]] = []
 
         async def _dispatch():
@@ -231,51 +256,96 @@ class StudioBridge:
             except BaseException as exc:
                 if not cfut.done():
                     cfut.set_exception(exc)
+            finally:
+                self._pending_futures.discard(cfut)
 
         def _schedule():
+            if loop.is_closed():
+                if not cfut.done():
+                    cfut.set_exception(RuntimeError("StudioBridge loop closed"))
+                self._pending_futures.discard(cfut)
+                return
             t = asyncio.ensure_future(_dispatch(), loop=loop)
             worker_task_holder.append(t)
 
-        loop.call_soon_threadsafe(_schedule)
+        try:
+            loop.call_soon_threadsafe(_schedule)
+        except RuntimeError as exc:
+            self._pending_futures.discard(cfut)
+            raise RuntimeError("StudioBridge worker loop is not running") from exc
         try:
             return await asyncio.wrap_future(cfut)
         except asyncio.CancelledError:
             def _cancel_worker():
                 if worker_task_holder and not worker_task_holder[0].done():
                     worker_task_holder[0].cancel()
-            loop.call_soon_threadsafe(_cancel_worker)
+            try:
+                loop.call_soon_threadsafe(_cancel_worker)
+            except RuntimeError:
+                pass
             raise
 
     async def _ensure_session_on_worker(self) -> ClientSession:
-        if self._session is not None:
+        if self._session is not None and self._session_owner_task is not None and not self._session_owner_task.done():
             return self._session
+        await self._reset_unlocked()
         cmd, args = self._command_finder()
         params = StdioServerParameters(command=cmd, args=args)
-        stack = AsyncExitStack()
-        try:
-            errlog = stack.enter_context(open(os.devnull, "w", encoding="utf-8"))
-            read, write = await stack.enter_async_context(stdio_client(params, errlog=errlog))
-            session = await stack.enter_async_context(ClientSession(read, write))
-            await asyncio.wait_for(session.initialize(), timeout=20)
-            self._stack = stack
-            self._session = session
-            return session
-        except BaseException:
+        ready_ev = asyncio.Event()
+        close_ev = asyncio.Event()
+        init_err: list[BaseException] = []
+        session_box: list[ClientSession] = []
+
+        async def _owner():
+            # Enter & exit anyio stdio_client + ClientSession inside ONE dedicated task to prevent cross-task cancel-scope errors & StudioMCP.exe leaks!
+            stack = AsyncExitStack()
             try:
-                await stack.aclose()
-            except Exception:
-                pass
-            raise
+                errlog = stack.enter_context(open(os.devnull, "w", encoding="utf-8"))
+                read, write = await stack.enter_async_context(stdio_client(params, errlog=errlog))
+                session = await stack.enter_async_context(ClientSession(read, write))
+                await asyncio.wait_for(session.initialize(), timeout=20)
+                session_box.append(session)
+                ready_ev.set()
+                await close_ev.wait()
+            except BaseException as exc:
+                if not ready_ev.is_set():
+                    init_err.append(exc)
+                    ready_ev.set()
+            finally:
+                try:
+                    await stack.aclose()
+                except BaseException:
+                    pass
+
+        owner_task = asyncio.create_task(_owner())
+        self._session_owner_task = owner_task
+        self._session_close_ev = close_ev
+        await ready_ev.wait()
+        if init_err or not session_box:
+            await self._reset_unlocked()
+            raise init_err[0] if init_err else RuntimeError("StudioMCP session failed to initialize")
+        self._session = session_box[0]
+        return self._session
 
     async def _reset_unlocked(self) -> None:
         self._session = None
         self._cached_tools = None
-        if self._stack is not None:
+        self._cached_studios = (0.0, [])
+        close_ev = self._session_close_ev
+        owner_task = self._session_owner_task
+        self._session_close_ev = None
+        self._session_owner_task = None
+        if close_ev is not None:
+            close_ev.set()
+        if owner_task is not None and not owner_task.done():
             try:
-                await self._stack.aclose()
-            except Exception:
-                pass
-            self._stack = None
+                await asyncio.wait_for(owner_task, timeout=4.0)
+            except BaseException:
+                owner_task.cancel()
+                try:
+                    await asyncio.wait_for(owner_task, timeout=1.5)
+                except BaseException:
+                    pass
 
     async def close(self) -> None:
         with self._thread_lock:
@@ -286,13 +356,21 @@ class StudioBridge:
             return
         try:
             await self._run_on_worker(self._reset_unlocked)
+        except Exception:
+            pass
         finally:
-            loop.call_soon_threadsafe(loop.stop)
+            with self._thread_lock:
+                self._closing = True
+            try:
+                loop.call_soon_threadsafe(loop.stop)
+            except RuntimeError:
+                pass
             thread.join(timeout=5)
             with self._thread_lock:
                 self._loop = None
                 self._thread = None
                 self._op_lock = None
+                self._closing = False
 
     async def _with_retry_on_worker(self, fn, *, allow_retry: bool = True, reset_on_timeout: bool = True):
         last_exc: Exception | None = None
@@ -346,25 +424,38 @@ class StudioBridge:
 
         return await self._run_on_worker(_job)
 
-    async def list_studios(self, poll_attempts: int = 8, poll_delay: float = 0.35) -> list[dict[str, Any]]:
+    async def list_studios(self, poll_attempts: int = 8, poll_delay: float = 0.35, *, use_cache_ttl: float = 0.0) -> list[dict[str, Any]]:
+        now = time.monotonic()
+        if use_cache_ttl > 0.0 and self._cached_studios[1] and (now - self._cached_studios[0] <= use_cache_ttl):
+            return list(self._cached_studios[1])
         for idx in range(poll_attempts):
             res = await self.call_raw("list_roblox_studios", {}, timeout=12)
             parsed = decode_text_result(res)
             found = parsed.get("studios", []) if isinstance(parsed, dict) else []
             if found:
+                self._cached_studios = (time.monotonic(), list(found))
                 return found
             if idx + 1 < poll_attempts:
                 await asyncio.sleep(poll_delay)
+        self._cached_studios = (0.0, [])
         return []
 
     async def resolve_studio_id(self, explicit_id: str | None = None, target_place: str | None = None) -> tuple[str, dict[str, Any]]:
-        studios = await self.list_studios()
+        studios = await self.list_studios(use_cache_ttl=2.5)
+        if not studios:
+            studios = await self.list_studios(poll_attempts=4, poll_delay=0.3, use_cache_ttl=0.0)
         if not studios:
             raise RuntimeError("未检测到已连接的 Roblox Studio，请先打开 place1.rbxl 并开启 Studio Assistant/MCP。")
         if explicit_id:
             for st in studios:
                 if st.get("id") == explicit_id:
                     return explicit_id, st
+            # Refresh once before refusing so we never silently mutate the wrong open Studio place
+            studios = await self.list_studios(poll_attempts=2, poll_delay=0.2, use_cache_ttl=0.0)
+            for st in studios:
+                if st.get("id") == explicit_id:
+                    return explicit_id, st
+            raise RuntimeError(f"指定的 Roblox Studio 实例 `{explicit_id}` 已断开或不存在，已中止操作以防误改其他场景。")
         if target_place and len(studios) > 1:
             target = Path(target_place).name.casefold()
             for st in studios:

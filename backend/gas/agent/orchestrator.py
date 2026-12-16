@@ -4,16 +4,29 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from pathlib import Path
 import re
+import shutil
+import sys
 import time
 import traceback
+import uuid
 from typing import Any, Awaitable, Callable
 
 from ..config import ConfigStore
 from ..db import StudioDB
 from ..engines.cc_switch import resolve_cc_switch_provider
-from ..engines.spatial_studio import capture_studio_spatial_snapshot, isolate_render_studio_model
+from ..engines.concept_art import (
+    build_disk_concept_art_payloads,
+    detect_concept_art_intent,
+    discover_reference_images,
+)
+from ..engines.spatial_studio import (
+    capture_studio_multi_angle_snapshots,
+    capture_studio_spatial_snapshot,
+    isolate_render_studio_model,
+)
 from ..engines.studio_bridge import StudioBridge
 from ..engines.visual_parser import extract_palette_summary
 from .diagnostics import record_turn_diagnostic
@@ -46,6 +59,7 @@ from .feature_builder import (
     update_build_step,
     upsert_feature_plan,
 )
+from .domain_workflows import build_stage_execution_footer, classify_workflow_domain
 from .workflow import (
     CheckpointManager,
     SteerBroker,
@@ -53,6 +67,7 @@ from .workflow import (
     build_session_memory_prompt,
     build_stage_plan,
     detect_cli_mutations,
+    evaluate_critic_stall,
     evaluate_hard_finish_gate,
     get_workflow_config,
     infer_verification_contract,
@@ -249,8 +264,9 @@ SYSTEM_PROMPT = """你是 造梦工坊（Dreamcraft Studio）的资深 3D 游戏
    - 修改完优先调 `studio_evidence_packet`（或 `dreamcraft evidence`）一次拿到悬空/穿模/白模几何断言 + 相对效果图的 Lab ΔE/亮度/饱和度量化数值，再按数字精准调参。
    - `studio_capture_snapshot`、`studio_isolate_render_model` 与 `read_image` 会直接把图像回传到你的视觉上下文；**严禁用 `blender_run` 或桌面截屏去读取 PNG 图片像素**。
    - 项目基础规则与目录结构已内置在系统上下文中，**不要在每个阶段重复读取 `AGENTS.md` 或 `MODELING_PIPELINE.md`**；快速定位后立即执行实际修改，绝不只输出「我会做…」口头计划就交卷。
-2. 【精准锚定 · 严禁误伤既有成品】
-   - 当用户附带「精确空间选区锚点（SpatialAnchor）」及标注截图/局部放大图时，严格基于精确三维坐标、实例路径与子部件树精准修改，**严禁删除、挪动或覆盖未提及的已完成建筑、道路与板块**。
+2. 【精准锚定 · 严禁误伤既有成品 & 未框选局部轮廓=默认整个板块】
+   - **未框选局部轮廓默认整个板块铁律**：当用户未框选具体局部小轮廓（包括直接发整张截图、无选区提问、或轮廓覆盖整块区域 ≥42% 画面）时，本轮操作目标一律默认为**整个板块/完整画面区域**，严禁把目标缩小成画面中心射线偶然碰到的单个小模型；仅当用户明确框选/点选了局部小轮廓（`selectionScope="local_part"`）时，才限定为该单个部件或局部。
+   - 当用户附带局部精确空间选区锚点（SpatialAnchor）及标注截图/局部放大图时，严格基于精确三维坐标、实例路径与子部件树精准修改，**严禁删除、挪动或覆盖未提及的已完成建筑、道路与板块**。
    - 改动实时场景必须用可撤销事务（`ChangeHistoryService`）包装，且**严禁对 `TryBeginRecording()` 使用 `assert`**（可能返回 `nil`，必须 `if id then ... else SetWaypoint(...) end`）；纯移动 `CurrentCamera` 拍图无需 `ChangeHistoryService`。改动后主动同步脚本并保存。
 3. 【防遮挡截屏与制作完强制验收集（含动态动作 & Playtest 玩法检验）】
    - 若项目已锁定效果图对比机位，优先用 `preset="reference_match"` 保持 1:1 视角对照；否则按需选用 `hero_34` / `eye_level` / `overview_45` / `closeup` 避开遮挡。
@@ -270,6 +286,39 @@ MICRO_FAST_SYSTEM_PROMPT = """你是 造梦工坊（Dreamcraft Studio）极速�
 3. 严禁误动未提及的其他对象；完成后用 1-2 句话直接回报结果。"""
 
 
+def _is_whole_sector_pick(pick: dict[str, Any]) -> bool:
+    """True when the pick represents an entire sector/full-frame area rather than a localized sub-part contour."""
+    anchor = pick.get("anchor") or {}
+    box = anchor.get("box") or pick.get("box")
+    if isinstance(box, list) and len(box) == 4:
+        try:
+            bw = abs(float(box[2]) - float(box[0]))
+            bh = abs(float(box[3]) - float(box[1]))
+            area = bw * bh
+            if area >= 0.42 or (bw >= 0.68 and bh >= 0.58):
+                return True
+            return False
+        except Exception:
+            pass
+    # No localized box/contour polygon recorded -> treat as whole sector/frame
+    sil = anchor.get("silhouette") if isinstance(anchor.get("silhouette"), dict) else {}
+    if not sil.get("polygons"):
+        return True
+    return False
+
+
+def _extract_sector_display_name(raw_name: str) -> str:
+    """Turn a prop name like S4_WillowSpring_GlassAqueduct into clean sector label S4_WillowSpring."""
+    nm = (raw_name or "").strip().split(".")[-1]
+    m2 = re.match(r"^([A-Za-z0-9]+_[A-Za-z0-9]+)_", nm)
+    if m2 and len(m2.group(1)) >= 4:
+        return m2.group(1)
+    m1 = re.match(r"^([SsZzAa]\d+|Sector\w+|Zone\w+|Area\w+)_", nm)
+    if m1:
+        return m1.group(1)
+    return "整个板块"
+
+
 def build_spatial_context_prompt(
     user_text: str,
     picks: list[dict[str, Any]],
@@ -280,37 +329,66 @@ def build_spatial_context_prompt(
         return user_text, []
 
     images: list[Path] = []
-    blocks: list[str] = [user_text.strip(), "", "=== 用户在实机截图 / 3D 视口中精确点选的目标锚点 ==="]
+    blocks: list[str] = [user_text.strip(), "", "=== 用户在实机截图 / 3D 视口中的空间选区锚点 ==="]
+    any_whole_sector = False
     for idx, p in enumerate(picks, start=1):
         anchor = p.get("anchor") or {}
+        whole_sector = _is_whole_sector_pick(p) and not bool(focused_part_paths)
+        if whole_sector:
+            any_whole_sector = True
         ann = Path(p["annotated_path"]) if p.get("annotated_path") else None
         crop = Path(p["crop_path"]) if p.get("crop_path") else None
         if ann and ann.is_file():
             images.append(ann)
-        if crop and crop.is_file():
+        if not whole_sector and crop and crop.is_file():
             images.append(crop)
 
         summary: dict[str, Any] = {
             "pickIndex": idx,
             "kind": anchor.get("kind"),
+            "selectionScope": "whole_sector" if whole_sector else "local_part",
             "uv": anchor.get("uv"),
             "box": anchor.get("box"),
             "annotatedImagePath": str(ann) if ann and ann.is_file() else None,
-            "zoomedCropImagePath": str(crop) if crop and crop.is_file() else None,
+            "zoomedCropImagePath": (None if whole_sector else (str(crop) if crop and crop.is_file() else None)),
         }
+        sil = anchor.get("silhouette") if isinstance(anchor.get("silhouette"), dict) else None
+        sil_polys = sil.get("polygons") if isinstance(sil, dict) and isinstance(sil.get("polygons"), list) else []
+        if sil_polys:
+            summary["selectedContour"] = {
+                "hasExplicitContour": not whole_sector,
+                "polygonsCount": len(sil_polys),
+                "label": str(sil.get("label") or ""),
+                "centroid": sil.get("centroid"),
+                "areaRatio": sil.get("areaRatio"),
+            }
+        if whole_sector:
+            summary["scopeRule"] = (
+                "用户未框选具体局部小轮廓（选区覆盖整块区域/整图），默认本轮目标为【整个板块/整张画面区域】；"
+                "下方 centerReferenceHit 仅作中心方位坐标参考，严禁把操作缩小成画面中心这一个单独部件！"
+            )
         if anchor.get("isolatedFrom"):
             summary["selectedInsideIsolatedInspectionView"] = True
             summary["realWorldTargetModel"] = anchor.get("isolatedFrom")
         if anchor.get("kind") == "roblox_studio":
-            summary["primaryHit"] = anchor.get("primary")
-            summary["uniqueTargetsInBox"] = anchor.get("uniqueTargets")
-            all_parts = anchor.get("containedParts") or []
-            if focused_part_paths:
-                summary["userSelectedSubParts"] = [
-                    pt for pt in all_parts if pt.get("fullName") in focused_part_paths or pt.get("name") in focused_part_paths
-                ]
-            summary["containedPartsCount"] = len(all_parts)
-            summary["containedPartsSample"] = all_parts[:20]
+            if whole_sector:
+                prim = anchor.get("primary") or {}
+                own = prim.get("ownerModel") or prim.get("hitInstance") or {}
+                summary["sectorLabel"] = _extract_sector_display_name(str(own.get("name") or ""))
+                summary["centerReferenceHit"] = {
+                    "worldPosition": prim.get("worldPosition"),
+                    "note": "仅作整个板块中心坐标参考，不是唯一目标部件",
+                }
+            else:
+                summary["primaryHit"] = anchor.get("primary")
+                summary["uniqueTargetsInBox"] = anchor.get("uniqueTargets")
+                all_parts = anchor.get("containedParts") or []
+                if focused_part_paths:
+                    summary["userSelectedSubParts"] = [
+                        pt for pt in all_parts if pt.get("fullName") in focused_part_paths or pt.get("name") in focused_part_paths
+                    ]
+                summary["containedPartsCount"] = len(all_parts)
+                summary["containedPartsSample"] = all_parts[:20]
             summary["nearbyObjects"] = (anchor.get("nearbyObjects") or [])[:10]
         elif anchor.get("kind") == "model_3d":
             summary["modelPath"] = anchor.get("modelPath")
@@ -323,12 +401,110 @@ def build_spatial_context_prompt(
             summary["primaryHit"] = anchor.get("primary")
             summary["uniqueTargets"] = anchor.get("uniqueTargets")
 
-        blocks.append(json.dumps(summary, ensure_ascii=False, indent=2))
+        blocks.append(json.dumps(summary, ensure_ascii=False, separators=(",", ": ")))
 
-    blocks.append(
-        "请优先读取/观察上述标注图与局部放大图，并严格基于上述精确坐标、实例路径与子部件树执行精准修改。"
-    )
+    if any_whole_sector:
+        blocks.append(
+            "【范围铁律】当前未框选局部小轮廓，请将整个板块/完整画面区域作为操作目标，严禁误缩小成中心单个小部件。"
+        )
+    else:
+        blocks.append(
+            "请优先读取/观察上述标注图与局部放大图，并严格基于上述精确坐标、实例路径与子部件树执行精准修改。"
+        )
     return "\n".join(blocks), images
+
+
+_CLI_ROTATE_INPUT_TOKENS = 450_000
+_CLI_ROTATE_COMPACT_BYTES = 60_000
+_CLI_ROTATE_FULL_BYTES = 110_000
+_CLI_ROTATE_LINES = 40
+
+
+def inspect_cli_conversation_bloat(
+    provider: str,
+    cli_conversation_id: str,
+    *,
+    last_input_tokens: int = 0,
+    brain_root: Path | None = None,
+) -> tuple[bool, str]:
+    """Detect bloated CLI resume sessions so we auto-rotate with a compact handoff summary instead of burning >1M tokens."""
+    cid = (cli_conversation_id or "").strip()
+    if not cid:
+        return False, ""
+    if int(last_input_tokens or 0) >= _CLI_ROTATE_INPUT_TOKENS:
+        return True, f"上轮输入 {int(last_input_tokens):,} tokens ≥ {_CLI_ROTATE_INPUT_TOKENS:,}"
+    if provider == "cli_agy":
+        broot = brain_root if brain_root is not None else (Path.home() / ".gemini" / "antigravity-cli" / "brain")
+        log_dir = broot / cid / ".system_generated" / "logs"
+        try:
+            compact_p = log_dir / "transcript.jsonl"
+            full_p = log_dir / "transcript_full.jsonl"
+            compact_sz = compact_p.stat().st_size if compact_p.is_file() else 0
+            full_sz = full_p.stat().st_size if full_p.is_file() else 0
+            if compact_sz >= _CLI_ROTATE_COMPACT_BYTES:
+                return True, f"历史记录 {compact_sz // 1024}KB"
+            if full_sz >= _CLI_ROTATE_FULL_BYTES:
+                return True, f"完整历史 {full_sz // 1024}KB"
+            if compact_sz >= 20_000:
+                with open(compact_p, "rb") as fh:
+                    line_cnt = sum(1 for _ in fh)
+                if line_cnt >= _CLI_ROTATE_LINES:
+                    return True, f"累计 {line_cnt} 条历史事件"
+        except OSError:
+            pass
+    return False, ""
+
+
+_BRAIN_ITER_SUFFIX_RE = re.compile(r"(?:_v\d+)?_\d{10,}$", re.IGNORECASE)
+
+
+def recover_agy_brain_images(
+    cli_conversation_id: str,
+    project_root: Path,
+    since_ts: float,
+    *,
+    brain_root: Path | None = None,
+) -> list[Path]:
+    """Rescue finished subagent-generated images from `~/.gemini/antigravity-cli/brain/<cid>/` into project docs/design/concepts/."""
+    cid = (cli_conversation_id or "").strip()
+    if not cid:
+        return []
+    broot = brain_root if brain_root is not None else (Path.home() / ".gemini" / "antigravity-cli" / "brain")
+    bdir = broot / cid
+    if not bdir.is_dir():
+        return []
+    by_logical_stem: dict[str, Path] = {}
+    try:
+        for fp in bdir.iterdir():
+            if not fp.is_file() or fp.suffix.lower() not in (".png", ".jpg", ".jpeg", ".webp"):
+                continue
+            try:
+                st = fp.stat()
+            except OSError:
+                continue
+            if st.st_mtime < since_ts:
+                continue
+            logical = _BRAIN_ITER_SUFFIX_RE.sub("", fp.stem).strip("_- ") or fp.stem
+            prev = by_logical_stem.get(logical)
+            if prev is None or st.st_mtime > prev.stat().st_mtime:
+                by_logical_stem[logical] = fp
+    except OSError:
+        return []
+    if not by_logical_stem:
+        return []
+    out_dir = project_root / "docs" / "design" / "concepts"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    rescued: list[Path] = []
+    for logical, src in sorted(by_logical_stem.items()):
+        safe_name = re.sub(r"[^0-9A-Za-z\u4e00-\u9fff_\-]+", "_", logical).strip("_")[:48] or src.stem
+        dst = out_dir / f"{safe_name}{src.suffix.lower()}"
+        try:
+            shutil.copy2(src, dst)
+            os.utime(dst, None)
+            rescued.append(dst)
+        except OSError:
+            continue
+    return rescued
 
 
 class AgentOrchestrator:
@@ -343,6 +519,46 @@ class AgentOrchestrator:
         self.steer_broker = SteerBroker()
         self.checkpoints = CheckpointManager(db, studio_bridge)
         self.rules_store = RulesStore()
+        self._cli_session_state: dict[str, dict[str, Any]] = {}
+
+    def _last_session_input_tokens(self, session_id: str) -> int:
+        try:
+            msgs = self.db.list_messages(session_id) or []
+            for m in reversed(msgs):
+                if m.get("role") == "assistant":
+                    meta = m.get("meta") if isinstance(m.get("meta"), dict) else {}
+                    metrics = meta.get("metrics") if isinstance(meta.get("metrics"), dict) else {}
+                    tok = int(metrics.get("inputTokens") or 0)
+                    if tok > 0:
+                        return tok
+                    return 0
+        except Exception:
+            pass
+        return 0
+
+    def _build_cli_rotation_handoff(self, session_id: str) -> str:
+        """Build a concise continuity brief when rotating a bloated CLI session to a fresh lightweight one."""
+        parts: list[str] = ["=== 【自动会话轻量化交接摘要（保留进度与坐标）】 ==="]
+        try:
+            mem_blk = build_session_memory_prompt(self.db, session_id)
+            if mem_blk:
+                parts.append(mem_blk[:900])
+        except Exception:
+            pass
+        try:
+            msgs = self.db.list_messages(session_id) or []
+            recent_asst = [m for m in msgs if m.get("role") == "assistant" and str(m.get("content") or "").strip()][-2:]
+            for m in recent_asst:
+                txt = str(m.get("content") or "").strip()
+                # Preserve coordinate handoff line if present + concise head
+                coord_lines = [ln.strip() for ln in txt.splitlines() if "坐标接力" in ln or "Workspace." in ln]
+                snippet = txt[:320].replace("\n", " ")
+                if coord_lines:
+                    snippet += " | " + coord_lines[-1][:220]
+                parts.append(f"- 近期进展：{snippet}")
+        except Exception:
+            pass
+        return "\n".join(parts)[:1600] if len(parts) > 1 else ""
 
     async def _drain_live_steers(self, session_id: str, emit: ProgressCallback) -> list[dict[str, Any]]:
         notes = self.steer_broker.drain(session_id)
@@ -374,31 +590,84 @@ class AgentOrchestrator:
         thinking_sink: list[str] | None = None,
         micro_fast: bool = False,
         max_steps: int = 16,
+        resume_prompt_text: str = "",
+        workflow_domain: str = "",
     ) -> str:
         """Unified provider execution supporting CLI and all 4 native API protocols."""
         session = self.db.get_session(session_id) or {}
         if provider in ("cli_agy", "cli_codex", "cli_claude"):
+            from ..config import APP_DATA_DIR
+            import sys as _sys
+
+            _venv_py = APP_DATA_DIR / "venv" / ("Scripts" if _sys.platform == "win32" else "bin") / ("python.exe" if _sys.platform == "win32" else "python")
+            _py_bin = str(_venv_py) if _venv_py.is_file() else _sys.executable
+            raw_cli_cid = str(session.get("cli_conversation_id") or "").strip()
+            use_cli_cid = raw_cli_cid
+            rotation_handoff = ""
+            if raw_cli_cid:
+                last_in_tok = self._last_session_input_tokens(session_id)
+                should_rot, rot_reason = inspect_cli_conversation_bloat(
+                    provider,
+                    raw_cli_cid,
+                    last_input_tokens=last_in_tok,
+                )
+                if should_rot:
+                    use_cli_cid = ""
+                    self.db.update_session(session_id, cli_conversation_id="")
+                    rotation_handoff = self._build_cli_rotation_handoff(session_id)
+                    if emit:
+                        await emit(
+                            {
+                                "type": "status",
+                                "text": f"🔄 CLI 会话上下文偏重（{rot_reason}），已携摘要自动轮换轻量化新会话以提速省费",
+                            }
+                        )
+
+            cli_bridge_guide = (
+                "=== 【重要：已通过造梦工坊后端直连 Roblox Studio · `dreamcraft` CLI 桥接】 ===\n"
+                "即使当前 CLI 会话未单独挂载 Roblox Studio MCP 工具，**严禁回复「未挂载 Roblox Studio MCP」**！\n"
+                "**效率铁律**：严禁浪费步骤运行 `dreamcraft --help` 或全盘递归搜图；提示中已给参考图路径时直接开始制作/出图；需要用 Python 处理图片（Pillow/NumPy/OpenCV）时必须直接调用内置环境：`"
+                f"{_py_bin}`（切勿调用系统裸 `python`）。\n"
+                "**多视角生图省额度 & 用户审图铁律**：\n"
+                "  1) 调内置 `image-generator` 子代理时，**必须在传给子代理的 `Prompt` 开头原样写入**：`STRICT: Call generate_image ONCE only. Do NOT self-critique, inspect-and-retry, or generate v2/v3. Return the single generated image path immediately.`\n"
+                "  2) 避免 3+ 子代理同秒并发撞 3s 限流（最多同时派 2 个，其余等首批返回再派，防止 429）。\n"
+                "  3) **效果图检查一律交由用户决定选用还是修改**：每个缺失视角严格只出 **1 次图**，绝不私自重画 v2/v3 消耗配额；出图后立刻用内置 Python 拷入项目 `docs/design/` 并拼好四视角汇总板，回复末尾附 ```dreamcraft-choice``` 卡片请用户拍板（「全部选用」「指定视角修改」「调整提示词重出」）。\n"
+                "直接通过终端命令调用 `dreamcraft` CLI 即可实时操控运行中的 Roblox Studio：\n"
+                "- **1 次联拍 4 视角实机截图**（统一复杂地形 360° 环拍）：`dreamcraft capture --multi-angle --target Workspace.xxx`\n"
+                "- 抓单视角防遮挡实机图：`dreamcraft capture --preset reference_match|hero_34|top_overview|side_flank|back_reverse --target Workspace.xxx`\n"
+                "- 执行实时 Luau 事务：`dreamcraft execute-luau --file @path/to/edit.luau` 或 `--code \"...\"`\n"
+                "- 导出空间图谱(AABB+高程等高线+多层穿透射线)：`dreamcraft scene-graph --radius 280`\n"
+                "- 声明式批量 5 点贴地/生态簇/调光事务：`dreamcraft scene-patch --spec @patch.json`\n"
+                "- 一次性几何断言+三区色差ΔE证据包：`dreamcraft evidence`\n"
+                "- 单模型隔离四视图：`dreamcraft isolate --target Workspace.xxx` 或 `--query 名称`\n"
+                "- 模型动态动作 8 帧动图：`dreamcraft motion --target Workspace.xxx --frames 8`（运行态加 `--playtest`）\n"
+                "- 玩法 Playtest 实机验收+零报错：`dreamcraft verify-gameplay --goal \"...\"`\n"
+                "- 离线脚本/模型/安全/多屏UI体检：`dreamcraft check-scripts` / `check-model` / `check-security` / `check-ui`"
+            )
+            lean_resume_header = (
+                f"当前项目目录：`{project_root}`｜内置 Python：`{_py_bin}`（严禁跑 `dreamcraft --help` 或裸 `python`）。"
+            )
+            cid_state = self._cli_session_state.get(use_cli_cid, {}) if use_cli_cid else {}
+            dom_clean = (workflow_domain or "").strip()
+            already_has_full = bool(use_cli_cid and cid_state.get("has_full_system", True))
+            already_has_dom = bool(use_cli_cid and dom_clean and dom_clean in (cid_state.get("injected_domains") or set()))
+            handoff_blk = f"\n\n{rotation_handoff}" if rotation_handoff else ""
+            full_fresh_prompt = (
+                f"{system_prompt}\n\n{cli_bridge_guide}\n\n当前项目目录：`{project_root}`{handoff_blk}\n\n{prompt_text}"
+            )
             if micro_fast:
+                header = lean_resume_header if use_cli_cid else f"{system_prompt}\n\n{cli_bridge_guide}\n\n当前项目目录：`{project_root}`"
+                body_now = (resume_prompt_text or prompt_text) if use_cli_cid else prompt_text
                 cli_prompt = (
-                    f"{system_prompt}\n\n当前项目目录：`{project_root}`\n"
-                    f"【极速微操】严禁先读任何 SKILL.md/AGENTS.md，直接用最少工具一步完成：\n\n{prompt_text}"
+                    f"{header}\n"
+                    f"【极速微操】严禁先读任何 SKILL.md/AGENTS.md，直接用最少工具一步完成：\n\n{body_now}"
                 )
+            elif use_cli_cid and already_has_full:
+                # Skip re-sending full domain playbooks/rules/session_memory when resuming in the same domain!
+                body_now = (resume_prompt_text or prompt_text) if already_has_dom else prompt_text
+                cli_prompt = f"{lean_resume_header}\n\n{body_now}"
             else:
-                cli_bridge_guide = (
-                    "=== 造梦工坊 AI 原生控制 CLI（优先使用结构化/批量原语，绝不盲猜） ===\n"
-                    "- 导出场景空间图谱(AABB+地形高程+空地)：`dreamcraft scene-graph --radius 280`\n"
-                    "- 声明式批量贴地/避让/泊松植被/调光事务：`dreamcraft scene-patch --spec @patch.json`\n"
-                    "- 一次性几何断言+色板ΔE证据包：`dreamcraft evidence`\n"
-                    "- 抓防遮挡实机图：`dreamcraft capture --preset reference_match|hero_34|eye_level|overview_45`\n"
-                    "- 单模型隔离四视图：`dreamcraft isolate --target Workspace.xxx` 或 `--query 名称`\n"
-                    "- 模型动态动作 8 帧动图：`dreamcraft motion --target Workspace.xxx --frames 8`（运行态加 `--playtest`）\n"
-                    "- 玩法 Playtest 实机验收+零报错检查：`dreamcraft verify-gameplay --goal \"...\"`\n"
-                    "- 功能构建清单同步：`dreamcraft build list|next|plan --goal \"...\"|step <id> --status in_progress|done --note \"...\"`\n"
-                    "- 并行分派专家 Worker：`dreamcraft worker spawn --role modeling|scripting|map|qa --prompt \"...\"`"
-                )
-                cli_prompt = (
-                    f"{system_prompt}\n\n{cli_bridge_guide}\n\n当前项目目录：`{project_root}`\n\n{prompt_text}"
-                )
+                cli_prompt = full_fresh_prompt
             res = await run_local_cli_turn(
                 provider,
                 cli_prompt,
@@ -408,12 +677,24 @@ class AgentOrchestrator:
                 effort="low" if micro_fast else effort,
                 mode=mode,
                 attached_images=attached_images,
-                cli_conversation_id=session.get("cli_conversation_id") or "",
+                cli_conversation_id=use_cli_cid,
                 micro_fast=micro_fast,
                 emit=emit,
+                fresh_prompt=full_fresh_prompt,
             )
+            if res.get("cli_conversation_id"):
+                setattr(executor, "cli_brain_cid", str(res["cli_conversation_id"]))
+            if res.get("timed_out"):
+                setattr(executor, "cli_timed_out", True)
+                setattr(executor, "cli_timeout_msg", str(res.get("error") or res.get("text") or "CLI execution timed out"))
             if res.get("cli_conversation_id") and res.get("ok"):
-                self.db.update_session(session_id, cli_conversation_id=res["cli_conversation_id"])
+                new_cid = str(res["cli_conversation_id"])
+                self.db.update_session(session_id, cli_conversation_id=new_cid)
+                st_rec = self._cli_session_state.setdefault(new_cid, {"has_full_system": False, "injected_domains": set()})
+                if not micro_fast:
+                    st_rec["has_full_system"] = True
+                if dom_clean and not micro_fast:
+                    st_rec["injected_domains"].add(dom_clean)
             for te in res.get("tool_events") or []:
                 tool_events.append(te)
             if thinking_sink is not None and res.get("thinking_text"):
@@ -718,16 +999,34 @@ class AgentOrchestrator:
                 parent_snapshot_id=sp["snapshot_id"],
             )
 
+        if getattr(executor, "concept_art_payloads", None):
+            for ca in executor.concept_art_payloads:
+                sid_ca = ca.get("snapshot_id")
+                if sid_ca and not self.db.get_snapshot(sid_ca):
+                    created_ca = self.db.create_snapshot(
+                        snapshot_id=sid_ca,
+                        project_id=project_id,
+                        session_id=session_id,
+                        source=str(ca.get("source") or "concept_art"),
+                        title=str(ca.get("title") or "效果图"),
+                        image_path=str(ca.get("image_path") or ""),
+                        meta=ca.get("meta") or {},
+                        regions=ca.get("regions") or [],
+                        parent_snapshot_id=parent_snap_id,
+                    )
+                    if ca.get("angle") == "sheet" or "concept" not in saved_by_kind:
+                        saved_by_kind["concept"] = created_ca
+
         if executor.latest_snapshot_payload is not None:
             payload = executor.latest_snapshot_payload
             # Only create a separate roblox_studio record when it isn't already one of the specialized anim/sheet IDs above
             sid = payload["snapshot_id"]
-            if not any(v.get("id") == sid for v in saved_by_kind.values()):
-                saved_by_kind["snapshot"] = self.db.get_snapshot(sid) or self.db.create_snapshot(
+            if not any(v.get("id") == sid for v in saved_by_kind.values()) and not self.db.get_snapshot(sid):
+                saved_by_kind["snapshot"] = self.db.create_snapshot(
                     snapshot_id=sid,
                     project_id=project_id,
                     session_id=session_id,
-                    source="roblox_studio",
+                    source=str(payload.get("source") or "roblox_studio"),
                     title=payload["title"],
                     image_path=payload["image_path"],
                     meta=payload["meta"],
@@ -735,11 +1034,31 @@ class AgentOrchestrator:
                     parent_snapshot_id=parent_snap_id,
                 )
 
+        if not saved_by_kind and executor.latest_render_path and executor.latest_render_path.is_file():
+            fallback_payloads = build_disk_concept_art_payloads(
+                project_id=project_id,
+                project_root=executor.project_root,
+                files=[executor.latest_render_path],
+            )
+            if fallback_payloads:
+                ca0 = fallback_payloads[-1]
+                saved_by_kind["concept"] = self.db.create_snapshot(
+                    snapshot_id=ca0["snapshot_id"],
+                    project_id=project_id,
+                    session_id=session_id,
+                    source=str(ca0.get("source") or "concept_art"),
+                    title=str(ca0.get("title") or "效果图"),
+                    image_path=str(ca0.get("image_path") or ""),
+                    meta=ca0.get("meta") or {},
+                    regions=ca0.get("regions") or [],
+                    parent_snapshot_id=parent_snap_id,
+                )
+
         latest_kind = str(getattr(executor, "latest_visual_kind", "") or "")
         if latest_kind and latest_kind in saved_by_kind:
             chosen = saved_by_kind[latest_kind]
             return chosen["id"], chosen
-        for k in ("snapshot", "isolation", "gameplay", "motion"):
+        for k in ("snapshot", "concept", "isolation", "gameplay", "motion"):
             if k in saved_by_kind:
                 chosen = saved_by_kind[k]
                 return chosen["id"], chosen
@@ -803,6 +1122,7 @@ class AgentOrchestrator:
         metrics_acc: TurnMetricsAccumulator | None = None,
         thinking_sink: list[str] | None = None,
         stage_title: str = "",
+        workflow_domain: str = "",
     ) -> tuple[str, dict[str, Any], dict[str, Any]]:
         """Enforce Hard Finish Gate + optional Independent Visual Critic with bounded auto-rework."""
         gate_verdict: dict[str, Any] = {"passed": True, "required": "none", "detail": "免检放行", "defects": []}
@@ -820,7 +1140,7 @@ class AgentOrchestrator:
             executor.model_touched = True
 
         max_retries = wf["maxGateRetries"] if speed == "continuous" else min(1, wf["maxGateRetries"])
-        require_mutation = bool(speed == "continuous" and stage_gate_kind in ("visual", "motion", "gameplay"))
+        require_mutation = bool(speed == "continuous" and stage_gate_kind in ("visual", "motion", "gameplay", "ui"))
 
         # 1) Hard Finish Gate
         if wf["hardFinishGate"]:
@@ -832,6 +1152,7 @@ class AgentOrchestrator:
                 model_touched=executor.model_touched,
                 has_picks=bool(picks),
                 stage_gate_kind=stage_gate_kind,
+                workflow_domain=workflow_domain,
             )
             if contract["required"] != "none":
                 for attempt in range(max_retries + 1):
@@ -979,25 +1300,73 @@ class AgentOrchestrator:
                 allow_cli_fallback=(speed == "continuous" or critic_mode == "always"),
             )
             if not critic_verdict.get("skipped"):
+                sess_mem = self.db.get_session_memory(session_id) or {}
+                prior_critic_hist = list(((sess_mem.get("facts") or {}).get("criticHistory") or []))
+                stall = evaluate_critic_stall(prior_critic_hist, critic_verdict)
+                critic_verdict["stall"] = stall
+                if stall["status"] == "stall_approaching":
+                    critic_verdict["escalated"] = True
                 tool_events.append(
                     {
                         "tool": f"visual_critic:{critic_verdict.get('reviewer') or 'independent'}",
                         "ok": bool(critic_verdict.get("pass")),
-                        "summary": f"{critic_verdict.get('score')}/10 · {critic_verdict.get('summary', '')}",
+                        "summary": (
+                            f"{critic_verdict.get('score')}/10"
+                            + (f" [{stall['status']}]" if stall["status"] != "ok" else "")
+                            + f" · {critic_verdict.get('summary', '')}"
+                        ),
                     }
                 )
                 await emit({"type": "workflow_critic", "critic": critic_verdict})
 
-                if not critic_verdict.get("pass") and max_retries > 0 and critic_verdict.get("reworkPrompt"):
+                if stall["status"] == "stalled" and not critic_verdict.get("pass"):
+                    await emit(
+                        {
+                            "type": "status",
+                            "text": f"冷眼评审连续停滞（{critic_verdict.get('score')}/10，Δ={stall.get('delta')}），已自动止损暂停，等待你拍板方向…",
+                        }
+                    )
+                    stall_card = {
+                        "question": f"视觉评审连续 2 轮未明显提升（当前 {critic_verdict.get('score')}/10），避免继续空烧额度，请选择下一步方案：",
+                        "recap": str(critic_verdict.get("summary") or "")[:200],
+                        "stepLabel": "停滞止损",
+                        "allowCustom": True,
+                        "options": [
+                            {
+                                "id": "part_lock_rebuild",
+                                "label": "改走分件锁定重做",
+                                "description": "先将核心主件（如头部/主地标）1:1 修到对齐参考图并锁定，再逐件对齐其余部件",
+                                "recommended": True,
+                            },
+                            {
+                                "id": "switch_pipeline",
+                                "label": "切换建模/材质路线",
+                                "description": "改为 AI 坯体精修 / Blender Cloth Sim / 拆套 1024px UV 重新烘焙",
+                                "recommended": False,
+                            },
+                            {
+                                "id": "accept_continue",
+                                "label": "暂按当前结果继续",
+                                "description": "保留当前改动，直接推进下一阶段或后续微调",
+                                "recommended": False,
+                            },
+                        ],
+                    }
+                    executor.pending_decision = stall_card
+                    await emit({"type": "decision_card", "decision": stall_card})
+                elif not critic_verdict.get("pass") and max_retries > 0 and critic_verdict.get("reworkPrompt"):
                     steer_notes = await self._drain_live_steers(session_id, emit)
                     if not self.steer_broker.is_stop_request(steer_notes):
+                        escalate_banner = "（已触发架构级重构，禁止继续微调）" if stall["status"] == "stall_approaching" else ""
                         await emit(
                             {
                                 "type": "status",
-                                "text": f"冷眼评审 {critic_verdict.get('score')}/10 未达标，自动按缺陷清单精修 1 轮…",
+                                "text": f"冷眼评审 {critic_verdict.get('score')}/10 未达标，自动按缺陷清单精修 1 轮{escalate_banner}…",
                             }
                         )
                         cprompt = str(critic_verdict["reworkPrompt"])
+                        if stall.get("escalateInstruction"):
+                            cprompt = f"{stall['escalateInstruction']}\n\n{cprompt}"
                         if steer_notes:
                             cprompt = f"{cprompt}\n\n{self.steer_broker.format_injection(steer_notes)}"
                         cimgs = [p for p in (ref_file, target_img) if p and p.is_file()]
@@ -1056,6 +1425,7 @@ class AgentOrchestrator:
         mentioned_files: list[str] | None = None,
         mode: str = "agent",
         speed: str | None = None,
+        workflow_domain: str | None = None,
         feature_build: dict[str, Any] | None = None,
         provider_override: str | None = None,
         model_override: str | None = None,
@@ -1094,6 +1464,7 @@ class AgentOrchestrator:
                 mentioned_files=mentioned_files,
                 mode=mode,
                 speed=speed,
+                workflow_domain=workflow_domain,
                 feature_build=feature_build,
                 provider_override=provider_override,
                 model_override=model_override,
@@ -1121,6 +1492,9 @@ class AgentOrchestrator:
                     final_metrics = acc.finalize()
                 if diag_status == "ok" and ex is not None and getattr(ex, "studio_disconnected", False):
                     diag_status = "disconnected"
+                elif diag_status == "ok" and ex is not None and getattr(ex, "cli_timed_out", False):
+                    diag_status = "timeout"
+                    diag_error = str(getattr(ex, "cli_timeout_msg", "") or "CLI execution timed out")
                 record_turn_diagnostic(
                     session_id=str(diag_ctx.get("session_id") or session_id),
                     project_id=str(diag_ctx.get("project_id") or ""),
@@ -1145,6 +1519,10 @@ class AgentOrchestrator:
                     loop_exhausted=bool(getattr(ex, "loop_exhausted", False)) if ex is not None else False,
                     archived_scripts=list(getattr(ex, "archived_luau_scripts", None) or []) if ex is not None else [],
                     has_reference=bool(diag_ctx.get("has_reference", False)),
+                    workflow_domain=str(diag_ctx.get("workflow_domain") or ""),
+                    sub_track=str(diag_ctx.get("sub_track") or ""),
+                    ref_source_tier=str(diag_ctx.get("ref_source_tier") or ""),
+                    ref_rel=str(diag_ctx.get("ref_rel") or ""),
                 )
             except Exception:
                 pass
@@ -1159,6 +1537,7 @@ class AgentOrchestrator:
         mentioned_files: list[str] | None = None,
         mode: str = "agent",
         speed: str | None = None,
+        workflow_domain: str | None = None,
         feature_build: dict[str, Any] | None = None,
         provider_override: str | None = None,
         model_override: str | None = None,
@@ -1190,8 +1569,20 @@ class AgentOrchestrator:
         project = self.config_store.get_project(session["project_id"])
         project_root = Path(project_root_override).resolve() if project_root_override is not None else Path(project["root"])
 
+        turn_started_ts = time.time() - 0.5
         picks = [p for pid in (pick_ids or []) if (p := self.db.get_pick(pid))]
-        user_msg = self.db.add_message(session_id, "user", user_text, pick_ids=[p["id"] for p in picks])
+        user_msg_meta: dict[str, Any] = {}
+        if focused_part_paths:
+            user_msg_meta["focusedPartPaths"] = [str(x) for x in focused_part_paths if str(x).strip()]
+        if mentioned_files:
+            user_msg_meta["mentionedFiles"] = [str(x) for x in mentioned_files if str(x).strip()]
+        user_msg = self.db.add_message(
+            session_id,
+            "user",
+            user_text,
+            pick_ids=[p["id"] for p in picks],
+            meta=user_msg_meta or None,
+        )
 
         # Auto-title first real turn
         existing_msgs = self.db.list_messages(session_id)
@@ -1200,41 +1591,55 @@ class AgentOrchestrator:
 
         enriched_prompt, attached_images = build_spatial_context_prompt(user_text, picks, focused_part_paths)
         director = self.config_store.get_map_director(project["id"])
-        ref_rel = str(director.get("referenceImagePath") or "").strip()
+        director_rel = str(director.get("referenceImagePath") or "").strip()
         ref_cam = director.get("referenceCamera") if isinstance(director.get("referenceCamera"), dict) else None
         ref_pal = director.get("referencePalette")
-        ref_file: Path | None = None
-
-        # Inject locked reference concept art context whenever map/reference keywords appear or Auto mode
-        map_intent = any(
-            k in user_text
-            for k in ("效果图", "地图", "地形", "氛围", "光影", "草地", "植被", "对比", "建图", "精修", "还原", "板块", "场景")
-        )
-        if ref_rel:
+        director_ref_file: Path | None = None
+        if director_rel:
             try:
-                cand_ref = _safe_project_path(project_root, ref_rel)
+                cand_ref = _safe_project_path(project_root, director_rel)
                 if cand_ref.is_file():
-                    ref_file = cand_ref
+                    director_ref_file = cand_ref
             except Exception:
-                ref_file = None
+                director_ref_file = None
 
-        if ref_file is None:
-            fb_ref, fb_rel = _resolve_reference_image_fallback(
-                db=self.db,
-                project_root=project_root,
-                picks=picks,
-                mentioned_files=mentioned_files,
-            )
-            if fb_ref is not None:
-                ref_file = fb_ref
-                ref_rel = fb_rel or fb_ref.name
+        # Step 1: Classify domain FIRST so the 4-tier Reference Radar respects domain isolation
+        # (a map reference will never hijack a single character/prop modeling task!)
+        domain_info = classify_workflow_domain(
+            user_text,
+            requested_domain=workflow_domain,
+            mode=mode,
+            has_reference=director_ref_file is not None,
+            has_picks=bool(picks),
+            picks=picks,
+            mentioned_files=mentioned_files,
+        )
 
-        if ref_file is not None and not ref_pal:
+        # Step 2: Run 4-tier Automatic Reference Discovery Radar (L1 Explicit -> L2 Canvas -> L3 Project Files -> MapDirector)
+        ref_discovery = discover_reference_images(
+            db=self.db,
+            project_id=project["id"],
+            project_root=project_root,
+            user_text=user_text,
+            domain=str(domain_info.get("domain") or ""),
+            picks=picks,
+            mentioned_files=mentioned_files,
+            map_director_ref=director_ref_file,
+            map_director_rel=director_rel,
+        )
+        ref_file: Path | None = ref_discovery.get("primaryPath")
+        ref_rel = str(ref_discovery.get("primaryRel") or "")
+        ref_multiview: list[dict[str, Any]] = list(ref_discovery.get("multiViewPaths") or [])
+        ref_ambiguous: list[dict[str, Any]] = list(ref_discovery.get("ambiguousCandidates") or [])
+        if ref_file is not None and (not ref_pal or ref_file != director_ref_file):
             try:
                 ref_pal = extract_palette_summary(ref_file)
             except Exception:
                 ref_pal = None
+        if ref_discovery.get("sourceTier") in ("L2_canvas", "L3_project") and ref_file is not None:
+            await _emit({"type": "status", "text": f"🎯 {ref_discovery['reason']}"})
 
+        concept_intent = detect_concept_art_intent(user_text)
         route = resolve_execution_speed(
             requested_speed,
             user_text,
@@ -1242,6 +1647,9 @@ class AgentOrchestrator:
             has_reference=ref_file is not None,
             has_picks=bool(picks),
         )
+        if concept_intent["wantsConceptArt"] and route.get("microFast"):
+            route["microFast"] = False
+        route = {**domain_info, **route}
         # Explicit Feature Build Pipeline (plan_and_run / resume / run_step)
         custom_build_stages: list[dict[str, Any]] | None = None
         fb_req = dict(feature_build) if isinstance(feature_build, dict) else None
@@ -1304,17 +1712,54 @@ class AgentOrchestrator:
                     }
 
         active_speed = route["resolved"]
+        route = {**domain_info, **route}
         await _emit({"type": "workflow_route", **route})
 
-        if ref_file and (map_intent or active_speed == "continuous"):
+        visual_domain = domain_info.get("domain") in ("character_outfit", "scene_prop_foliage", "map_level", "ui_hud")
+        if ref_file and (visual_domain or active_speed == "continuous" or ref_discovery.get("sourceTier") == "L1_explicit"):
+            # Attach primary + up to 2 sibling multi-angle reference images directly into visual context
+            for mv in ref_multiview[:3]:
+                mp = mv.get("path")
+                if isinstance(mp, Path) and mp.is_file() and mp not in attached_images:
+                    attached_images.append(mp)
             if ref_file not in attached_images:
                 attached_images.insert(0, ref_file)
             pal_json = json.dumps(ref_pal, ensure_ascii=False) if ref_pal else "{}"
+            angle_lines = ""
+            if len(ref_multiview) > 1:
+                angle_lines = (
+                    "- 已自动打包的多角度参考组："
+                    + "、".join(f"`{m['rel']}` ({m['angle']})" for m in ref_multiview[:6])
+                    + "\n"
+                )
+            elif visual_domain and not concept_intent["isMinorLocalTweak"]:
+                angle_lines = "- 当前仅有单视角效果图：如涉及立体建模或全图搭建，可调 `generate_concept_art(mode='expand_angles', reference_image=...)` 基于本图扩出一致的俯视/侧面/背面多角度套图。\n"
+            amb_lines = ""
+            if ref_ambiguous and not concept_intent["wantsConceptArt"]:
+                amb_list = "、".join(f"`{a['rel']}`" for a in ref_ambiguous[:3])
+                amb_lines = f"- 注意：画布/项目里发现多张相似候选效果图（{amb_list}），若不确定用户所指请先调 `ask_user` 确认再开工。\n"
             enriched_prompt += (
-                f"\n\n=== 当前锁定的目标效果图（必须以此为视觉基准） ===\n"
-                f"- 效果图路径：`{ref_file}`（相对路径 `{ref_rel}`）\n"
+                f"\n\n=== 当前自动命中的目标效果图（必须以此为视觉基准 · {ref_discovery.get('sourceTier')}） ===\n"
+                f"- 寻图说明：{ref_discovery.get('reason')}\n"
+                f"- 主效果图路径：`{ref_file}`（相对路径 `{ref_rel}`）\n"
+                f"{angle_lines}{amb_lines}"
                 f"- 实测主色板与氛围指标：{pal_json}\n"
-                f"- 对比机位状态：{'已锁定对齐机位（请优先使用 preset=reference_match 截屏对比）' if ref_cam else '未锁定（建议选好英雄视角并锁定）'}\n"
+                f"- 对比机位状态：{'已锁定对齐机位（请优先使用 preset=reference_match 或 multi_angle=true 截屏对比）' if ref_cam else '未锁定（建议选好英雄视角或用 multi_angle=true 联拍四视角）'}\n"
+            )
+        elif visual_domain and (concept_intent["wantsConceptArt"] or (not concept_intent["isMinorLocalTweak"] and active_speed == "continuous")):
+            enriched_prompt += (
+                "\n\n=== 效果图状态提示 ===\n"
+                "- 当前对话/画布/项目目录均未命中对应目标的效果图（或用户已显式要求重新生成效果图）。\n"
+                "- 请优先调用 `generate_concept_art`（或 Antigravity CLI 原生生图工具落盘至 `docs/design/concepts/`）生成多角度一致效果图并调 `ask_user` 请用户拍板后再开雕/建图。\n"
+            )
+
+        if concept_intent["wantsConceptArt"] or concept_intent["wantsAngleExpand"]:
+            enriched_prompt += (
+                "\n\n=== 【本轮生图省额度 & 用户审图硬约束】 ===\n"
+                "- **每个缺失视角严格只调用 1 次生图**；派发 `image-generator` 子代理时，**必须在子代理 `Prompt` 首行原样加入**：\n"
+                "  `STRICT: Call generate_image ONCE only. Do NOT self-critique, inspect-and-retry, or generate v2/v3. Return the single generated image path immediately.`\n"
+                "- 严禁 3 个以上生图任务同秒并发（最多 2 个一组错峰派发，避免触发 3s 限流与 429）。\n"
+                "- **审图与取舍权完全交由用户**：禁止 AI 私自重画 v2/v3；拿到每视角首版图后直接落盘项目 `docs/design/` 并拼好四视角总览板，最后给用户结构化选项决定「全部选用」或「指定哪张修改」。\n"
             )
 
         if mentioned_files:
@@ -1372,11 +1817,26 @@ class AgentOrchestrator:
             project_kind=str(project.get("kind") or "roblox"),
             reference_camera=ref_cam,
             reference_image=ref_file,
+            reference_multiview=ref_multiview,
+            db=self.db,
+            engine_cfg=engine_cfg,
+            active_provider=provider,
+            active_model=model_name,
             worker_manager=self.worker_manager,
             desktop_uia=self.desktop_uia,
             read_only=(mode in ("plan", "ask")),
             allow_studio=allow_studio,
+            on_visual_progress=_emit,
+            evolution_run_id=f"evo_{uuid.uuid4().hex[:8]}",
+            evolution_title=user_text.strip()[:48],
         )
+        # Seed baseline Before frame immediately from parent snapshot (0ms, enables Before/After split compare even for CLI turns!)
+        if picks and picks[0].get("snapshot_id"):
+            executor.seed_before_frame(
+                f"/api/snapshots/{picks[0]['snapshot_id']}/image",
+                label="修改前初始画面",
+                kind="model" if domain_info.get("domain") in ("character_outfit", "scene_prop_foliage") else "map",
+            )
 
         # Pre-capture clean 4-view isolation when user explicitly requests it
         iso_intent = bool(re.search(r"单独渲染|隔离渲染|拉出来.*渲染|四视图检查|单独.*检查", user_text))
@@ -1422,21 +1882,56 @@ class AgentOrchestrator:
                     tool_events.append({"tool": "studio_isolate_render_model", "ok": False, "summary": str(exc)[:140]})
 
         # Build rules + experience + persisted session memory injection
+        is_cli_prov = provider in ("cli_agy", "cli_codex", "cli_claude")
         is_micro_fast = (
             bool(route.get("microFast"))
             and active_speed == "fast"
             and mode == "agent"
             and not iso_intent
         )
-        active_lane = "continuous" if active_speed == "continuous" else ("micro_fast" if is_micro_fast else "fast")
-        effective_effort = "low" if is_micro_fast else effort
-        rules_block, applied_rules = self.rules_store.build_prompt_block(lane=active_lane, user_text=user_text)
+        is_quick_qa = (
+            bool(route.get("quickQa"))
+            and active_speed == "fast"
+            and not is_micro_fast
+            and not iso_intent
+            and not (concept_intent["wantsConceptArt"] or concept_intent["wantsAngleExpand"])
+        )
+        active_lane = (
+            "continuous"
+            if active_speed == "continuous"
+            else ("micro_fast" if is_micro_fast else ("quick_qa" if is_quick_qa else "fast"))
+        )
+        effective_effort = "low" if (is_micro_fast or is_quick_qa) else effort
+        rules_block, applied_rules = self.rules_store.build_prompt_block(
+            lane="fast" if is_quick_qa else active_lane,
+            user_text=user_text,
+            workflow_domain=str(domain_info.get("domain") or ""),
+        )
 
+        # Keep clean user prompt before dynamic_turn_blocks so resumed CLI turns in the same domain don't re-bill playbooks/memory
+        lean_user_prompt = enriched_prompt
         if is_micro_fast:
-            sys_parts = [MICRO_FAST_SYSTEM_PROMPT]
-            if rules_block:
-                sys_parts.append(rules_block)
-            dynamic_turn_blocks: list[str] = []
+            if is_cli_prov:
+                sys_parts = [MICRO_FAST_SYSTEM_PROMPT]
+                if rules_block:
+                    sys_parts.append(rules_block)
+                dynamic_turn_blocks: list[str] = []
+            else:
+                # Preserve static SYSTEM_PROMPT prefix on API sessions so micro_fast turns never bust session KV cache!
+                sys_parts = [SYSTEM_PROMPT]
+                dynamic_turn_blocks = [b for b in ("【极速微操】直接一步到位完成单点修改，回复控制在 1-3 句。", rules_block) if b and b.strip()]
+        elif is_quick_qa:
+            # Lightweight Q&A / Ask lane: skip heavy 3KB-5KB build playbooks & capture manuals to slash tokens & TTFT!
+            mem_block = build_session_memory_prompt(self.db, session_id)
+            sys_parts = [SYSTEM_PROMPT]
+            dynamic_turn_blocks = [
+                b
+                for b in (
+                    "【极速问答】直接回答问题或做精简只读核查，回复简洁直击重点，无需套用大型建图/建模流程。",
+                    mem_block,
+                )
+                if b and b.strip()
+            ]
         else:
             has_model_pick = any((p.get("anchor") or {}).get("kind") == "model_3d" or (p.get("anchor") or {}).get("isolatedFrom") for p in picks)
             has_scene_pick = any((p.get("anchor") or {}).get("kind") == "roblox_studio" for p in picks)
@@ -1446,8 +1941,9 @@ class AgentOrchestrator:
                 project_kind=str(project.get("kind") or ""),
                 has_model_pick=has_model_pick,
                 has_scene_pick=has_scene_pick,
-                is_cli_provider=provider in ("cli_agy", "cli_codex", "cli_claude"),
+                is_cli_provider=is_cli_prov,
                 enabled=bool(engine_cfg.get("autoInjectExperience", True)),
+                domain_info=domain_info,
             )
             mem_block = build_session_memory_prompt(self.db, session_id)
             # Keep system prompt 100% stable byte-for-byte across turns for maximum KV-cache hit rate
@@ -1463,7 +1959,7 @@ class AgentOrchestrator:
 
         # Block-aligned history window (shifts in 8-msg steps, keeping conversation prefix stable for KV-cache!)
         prior_msgs = existing_msgs[:-1]
-        if is_micro_fast:
+        if is_micro_fast and is_cli_prov:
             history_slice = prior_msgs[-4:]
         else:
             win_size = 12 if bool((self.db.get_session_memory(session_id) or {}).get("summary_md")) else 16
@@ -1502,14 +1998,227 @@ class AgentOrchestrator:
                     "metrics_acc": metrics_acc,
                     "tool_events": tool_events,
                     "has_reference": ref_file is not None,
+                    "workflow_domain": str(domain_info.get("domain") or ""),
+                    "sub_track": str(domain_info.get("subTrack") or ""),
+                    "ref_source_tier": str(ref_discovery.get("sourceTier") or "none"),
+                    "ref_rel": ref_rel,
                 }
             )
 
         # =====================================================================
-        # PATH 0: SUB-SECOND DIRECT STUDIO MICRO-OP (点选删除/移动/旋转/缩放/显隐/贴地/改色 <1s 直达)
+        # PATH -1: DIRECT 0-TOKEN MULTI-ANGLE LIVE STUDIO CAPTURE (多视角/其他三视角实机截图 3s 直出)
         # =====================================================================
         handled_micro_direct = False
-        if mode == "agent" and allow_studio and active_speed == "fast" and picks and not mentioned_files and not iso_intent:
+        _ma_angle_re = re.compile(r"((其他|其它|另外|其余|多|四|4|三|3).{0,6}(视角|角度)|联拍|补拍|多角度|多视角)")
+        _ma_live_re = re.compile(r"(实机|截图|截屏|拍图|画面|镜头|snapshot|capture)", re.IGNORECASE)
+        _ma_blocker_re = re.compile(r"(效果图|概念图|原画|三视图|建图|搭建|重做|重构|精修|精雕|建模|优化光影|修改|脚本|玩法|UI|HUD|动画|特效)", re.IGNORECASE)
+        multi_angle_direct_intent = (
+            mode == "agent"
+            and allow_studio
+            and not iso_intent
+            and bool(_ma_angle_re.search(user_text))
+            and bool(_ma_live_re.search(user_text))
+            and not bool(_ma_blocker_re.search(user_text))
+        )
+        if multi_angle_direct_intent:
+            t_path_ma = ""
+            t_label_ma = "当前场景"
+            if focused_part_paths:
+                t_path_ma = str(focused_part_paths[0])
+                t_label_ma = t_path_ma.split(".")[-1]
+            elif picks:
+                p0_anc = picks[0].get("anchor") or {}
+                p0_prim = p0_anc.get("primary") or {}
+                p0_own = p0_prim.get("ownerModel") or p0_prim.get("hitInstance") or {}
+                t_path_ma = str(p0_anc.get("isolatedFrom") or p0_own.get("fullName") or "")
+                t_label_ma = str(p0_own.get("name") or (t_path_ma.split(".")[-1] if t_path_ma else "选中板块"))
+
+            other_three_only = bool(re.search(r"(其他|其它|另外|其余).{0,4}(三|3)个?(视角|角度)", user_text))
+            req_angles = ["top_overview", "side_flank", "back_reverse"] if other_three_only else None
+            # Global UX Rule: WITHOUT a localized sub-part contour pick, ALWAYS treat the target as the WHOLE SECTOR!
+            has_local_contour_pick = bool(focused_part_paths) or (bool(picks) and not _is_whole_sector_pick(picks[0]))
+            explicit_whole_words = bool(re.search(r"(板块|区域|片区|整片|整个|全图|全景|地图|岛)", user_text))
+            ma_scope = "object" if (has_local_contour_pick and not explicit_whole_words) else "sector"
+            if ma_scope == "sector" and t_label_ma not in ("当前场景", "选中板块"):
+                sec_lbl = _extract_sector_display_name(t_label_ma)
+                t_label_ma = f"整个板块 ({sec_lbl})" if sec_lbl != "整个板块" else "整个板块"
+
+            # Derive exact parent camera orbit + anchor image (works BOTH with whole-sector pick AND when user dragged whole image with ZERO contour picks!)
+            min_dist_ma = 0.0
+            anchor_img_ma: Path | None = None
+            orbit_cam_ma: dict[str, Any] | None = None
+            orbit_center_ma: list[float] | None = None
+            ps_ma = self.db.get_snapshot(parent_snap_id) if parent_snap_id else None
+            if ps_ma is None:
+                # User dragged whole image or spoke without selecting any contour -> find matching or latest Studio snapshot!
+                recent_snaps = self.db.list_snapshots(project["id"], limit=30) or []
+                for mf in (mentioned_files or []):
+                    mf_name = Path(str(mf)).name.lower()
+                    hit_sn = next(
+                        (
+                            sn for sn in recent_snaps
+                            if sn.get("source") == "roblox_studio"
+                            and (mf_name in str(sn.get("image_path") or "").lower() or mf_name == str(sn.get("id") or "").lower())
+                        ),
+                        None,
+                    )
+                    if hit_sn is not None:
+                        ps_ma = hit_sn
+                        break
+                if ps_ma is None:
+                    ps_ma = next(
+                        (
+                            sn for sn in recent_snaps
+                            if sn.get("source") == "roblox_studio"
+                            and isinstance((sn.get("meta") or {}).get("camera"), dict)
+                        ),
+                        None,
+                    )
+
+            if ps_ma:
+                p_img = Path(str(ps_ma.get("image_path") or ""))
+                if p_img.is_file():
+                    anchor_img_ma = p_img
+                pcam = (ps_ma.get("meta") or {}).get("camera")
+                p0_anc_ma = picks[0].get("anchor") or {} if picks else {}
+                p0_hit = (p0_anc_ma.get("primary") or {}).get("worldPosition")
+                if isinstance(pcam, dict) and isinstance(pcam.get("pos"), list) and len(pcam["pos"]) >= 3:
+                    if isinstance(p0_hit, list) and len(p0_hit) >= 3:
+                        try:
+                            dx = float(pcam["pos"][0]) - float(p0_hit[0])
+                            dy = float(pcam["pos"][1]) - float(p0_hit[1])
+                            dz = float(pcam["pos"][2]) - float(p0_hit[2])
+                            d_cam = (dx * dx + dy * dy + dz * dz) ** 0.5
+                            min_dist_ma = round(d_cam * 1.05, 1)
+                            if ma_scope == "sector" or other_three_only:
+                                orbit_cam_ma = pcam
+                                orbit_center_ma = [float(p0_hit[0]), float(p0_hit[1]), float(p0_hit[2])]
+                        except Exception:
+                            min_dist_ma = 0.0
+                    elif ma_scope == "sector":
+                        # Whole-image with 0 contour picks: pass parent camera and let Studio raycast along look vector to exact sector center!
+                        orbit_cam_ma = pcam
+                        orbit_center_ma = None
+            step_id = "multi_angle_direct_0"
+            await _emit({
+                "type": "workflow_route",
+                **domain_info,
+                "requested": requested_speed,
+                "resolved": "fast",
+                "microFast": True,
+                "lane": "micro_direct",
+                "autoRouted": True,
+                "reason": f"多视角实机直出：{t_label_ma}（{'同轨全板块 360° 环拍' if orbit_cam_ma else ('全板块取景' if ma_scope == 'sector' else '单模型取景')}，0 Token）",
+            })
+            await _emit({"type": "status", "text": f"📸 正在围绕「{t_label_ma}」同轨联拍全板块多角度实机画面…"})
+            await _emit({"type": "tool_start", "id": step_id, "tool": "studio_capture_multi_angle", "detail": t_path_ma or t_label_ma})
+            t0_ma = time.perf_counter()
+            try:
+                studios = await self.studio_bridge.list_studios(poll_attempts=2, poll_delay=0.2)
+                if not studios:
+                    raise RuntimeError("未检测到已连接的 Roblox Studio，请确认 Studio 已打开目标场景。")
+                ma_res = await capture_studio_multi_angle_snapshots(
+                    self.studio_bridge,
+                    project["id"],
+                    title=f"全板块多视角 · {t_label_ma}" if ma_scope == "sector" else f"多视角实机 · {t_label_ma}",
+                    target_path=t_path_ma,
+                    reference_camera=None if t_path_ma else ref_cam,
+                    reference_image=ref_file,
+                    angles=req_angles,
+                    scope=ma_scope,
+                    min_distance=min_dist_ma,
+                    anchor_view_image=anchor_img_ma,
+                    orbit_camera=orbit_cam_ma,
+                    orbit_center=orbit_center_ma,
+                )
+                dur_ma = round(time.perf_counter() - t0_ma, 2)
+                # Persist every single angle onto the infinite canvas so user can inspect/click any angle directly!
+                saved_view_titles: list[str] = []
+                for vp in ma_res.get("view_payloads") or []:
+                    self.db.create_snapshot(
+                        snapshot_id=vp["snapshot_id"],
+                        project_id=project["id"],
+                        session_id=session_id,
+                        source="roblox_studio",
+                        title=vp["title"],
+                        image_path=vp["image_path"],
+                        meta=vp["meta"],
+                        regions=vp.get("regions") or [],
+                        parent_snapshot_id=parent_snap_id,
+                    )
+                    saved_view_titles.append(vp["angleLabel"])
+                executor.latest_snapshot_payload = ma_res["sheet_payload"]
+                executor.latest_visual_kind = "snapshot"
+                executor.visual_verified = True
+                handled_micro_direct = True
+                active_lane = "micro_direct"
+                metrics_acc.lane = "micro_direct"
+                metrics_acc.provider = "studio_direct"
+                metrics_acc.set_model("多视角联拍直出 (Studio)")
+                if _diag_ctx is not None:
+                    _diag_ctx["lane"] = "micro_direct"
+                sec_meta = ma_res.get("sector_info") or {}
+                sk_label = {
+                    "island": "海岛地形",
+                    "continent_folder": f"大陆板块（{sec_meta.get('matchedContainer') or '容器匹配'}）",
+                    "indoor": "室内/洞穴空间",
+                    "open_mainland": "连续大陆区域",
+                }.get(str(sec_meta.get("sectorKind") or ""), "全板块")
+                om_label = {
+                    "fixed_radius": f"固定半径等比转盘 R={sec_meta.get('fixedDist') or 0}s",
+                    "elongated_fit": "长条地形逐角适配",
+                    "indoor_safe": "顶棚防穿墙安全环拍",
+                }.get(str(sec_meta.get("orbitMode") or ""), "自动适配")
+                basin_tag = " · 盆地抬升仰角" if sec_meta.get("isBasin") else ""
+                summary_ma = f"已联拍 {len(saved_view_titles)} 个视角（{sk_label} · {om_label}{basin_tag}）并合成总览图"
+                display_target = t_label_ma if ma_scope == "sector" else (t_path_ma or t_label_ma)
+                tool_events.append({
+                    "tool": "studio_capture_multi_angle",
+                    "ok": True,
+                    "detail": display_target,
+                    "duration_sec": dur_ma,
+                    "summary": summary_ma,
+                })
+                await _emit({
+                    "type": "tool_end",
+                    "id": step_id,
+                    "tool": "studio_capture_multi_angle",
+                    "ok": True,
+                    "detail": display_target,
+                    "duration_sec": dur_ma,
+                    "summary": summary_ma,
+                })
+                angle_bullets = "\n".join(f"- **{lbl}**" for lbl in saved_view_titles)
+                reply_text = (
+                    f"已围绕 `{display_target}` 完成 **{len(saved_view_titles)} 个视角** 实机联拍（`{sk_label} · {om_label}{basin_tag}`，耗时 `{dur_ma}s`，镜头已自动归位 `Custom`）：\n"
+                    f"{angle_bullets}\n\n"
+                    "所有单视角实机图与 4 格总览图均已推送到右侧无限画布，点击任意视角图即可直接定位精修。"
+                )
+            except Exception as exc_ma:
+                dur_ma = round(time.perf_counter() - t0_ma, 2)
+                err_ma = str(exc_ma)[:180]
+                tool_events.append({
+                    "tool": "studio_capture_multi_angle",
+                    "ok": False,
+                    "detail": t_path_ma or t_label_ma,
+                    "duration_sec": dur_ma,
+                    "error": err_ma,
+                    "summary": err_ma,
+                })
+                await _emit({
+                    "type": "tool_end",
+                    "id": step_id,
+                    "tool": "studio_capture_multi_angle",
+                    "ok": False,
+                    "detail": t_path_ma or t_label_ma,
+                    "duration_sec": dur_ma,
+                    "summary": err_ma,
+                })
+
+        # =====================================================================
+        # PATH 0: SUB-SECOND DIRECT STUDIO MICRO-OP (点选删除/移动/旋转/缩放/显隐/贴地/改色 <1s 直达)
+        # =====================================================================
+        if not handled_micro_direct and mode == "agent" and allow_studio and active_speed == "fast" and picks and not mentioned_files and not iso_intent:
             parent_cam = None
             if parent_snap_id:
                 ps = self.db.get_snapshot(parent_snap_id)
@@ -1521,6 +2230,7 @@ class AgentOrchestrator:
                 target_detail = ", ".join(p.split(".")[-1] for p in micro_spec["targets"][:3])
                 await _emit({
                     "type": "workflow_route",
+                    **domain_info,
                     "requested": requested_speed,
                     "resolved": "fast",
                     "microFast": True,
@@ -1597,7 +2307,14 @@ class AgentOrchestrator:
             pass
         elif active_speed == "continuous" and mode == "agent":
             stages = custom_build_stages if custom_build_stages else build_stage_plan(
-                user_text, has_reference=ref_file is not None, has_picks=bool(picks)
+                user_text,
+                has_reference=ref_file is not None,
+                has_picks=bool(picks),
+                domain_info=domain_info,
+                multi_view_count=len(ref_multiview),
+                wants_concept_art=concept_intent["wantsConceptArt"],
+                wants_angle_expand=concept_intent["wantsAngleExpand"],
+                is_minor_tweak=concept_intent["isMinorLocalTweak"],
             )
             if _diag_ctx is not None:
                 _diag_ctx["stages"] = stages
@@ -1642,6 +2359,9 @@ class AgentOrchestrator:
                 executor.gameplay_verified = False
                 executor.gameplay_passed = None
                 executor.gameplay_errors = []
+                executor.deep_model_audited = False
+                executor.security_verified = False
+                executor.touched_model_paths.clear()
                 executor.latest_visual_kind = ""
                 executor.latest_snapshot_payload = None
                 executor.latest_isolation_result = None
@@ -1707,15 +2427,12 @@ class AgentOrchestrator:
                     else ""
                 )
                 steer_block = f"\n\n{self.steer_broker.format_injection(pre_steers)}" if pre_steers else ""
+                stage_footer = build_stage_execution_footer(domain_info, st)
                 stage_prompt = (
                     f"{enriched_prompt}{prior_recap}{steer_block}\n\n"
                     f"=== 当前持续阶段 {st['index']}/{len(stages)}：{st['title']} ===\n"
                     f"本阶段核心任务：{st['focus']}\n"
-                    f"高速执行铁律（总预算 14 步，严禁拖慢）：\n"
-                    f"1. 禁止重复读取 AGENTS.md / MODELING_PIPELINE.md；用 **1 次** `studio_scene_graph`（或复用前阶段坐标）定位后，合并为 **1-2 个批量事务**（`studio_apply_scene_patch` / 批量 `studio_execute_luau`）一次性落地本阶段改动，严禁发 5+ 个碎片探测脚本。\n"
-                    f"2. **严禁只做只读探测或只输出「我会做…」口头计划就交卷**（空改会被代码门禁直接拦截打回）。\n"
-                    f"3. 写入修改完成后，仅调 **1 次** `studio_capture_snapshot`（优先 `preset=\"reference_match\"`）拍**改后实机图**核验，并在回复末尾附 1 行已探测的关键对象坐标供下阶段直接复用。\n"
-                    f"4. 仅遇到必须由用户拍板的阻塞分歧时，调 `ask_user` 或写「需要你确认：…」停下等待。"
+                    f"{stage_footer}"
                 )
 
                 st_reply = await self._invoke_provider(
@@ -1803,7 +2520,30 @@ class AgentOrchestrator:
                     metrics_acc=metrics_acc,
                     thinking_sink=thinking_sink,
                     stage_title=str(st.get("title") or ""),
+                    workflow_domain=str(domain_info.get("domain") or ""),
                 )
+
+                # Check if gate/critic stop-loss raised a structured decision card
+                if executor.pending_decision is not None:
+                    active_decision_card = executor.pending_decision
+                    st["status"] = "needs_you"
+                    stage_reports.append(
+                        f"### 阶段 {st['index']} · {st['title']}（评审停滞止损，等你拍板）\n{st_reply}"
+                    )
+                    self.db.add_journal_entry(
+                        session_id=session_id,
+                        project_id=project["id"],
+                        speed="continuous",
+                        stage_title=f"阶段 {st['index']} · {st['title']}",
+                        status="needs_you",
+                        summary=str(active_decision_card.get("question") or st_reply or "")[:260],
+                        gate=last_gate,
+                        critic=last_critic,
+                        checkpoint_id=last_checkpoint["id"] if last_checkpoint else "",
+                    )
+                    await _emit({"type": "workflow_stages", "stages": stages})
+                    paused_reason = f"阶段 {st['index']}（{st['title']}）视觉评审触发停滞止损，已暂停等待你选择下一步方向。"
+                    break
 
                 # Check if model explicitly requires user decision
                 if _NEEDS_USER_RE.search(st_reply or "") and not last_gate.get("defects"):
@@ -1962,7 +2702,11 @@ class AgentOrchestrator:
         # PATH B: FAST MODE (快速模式 / 极速微操通道)
         # =====================================================================
         else:
-            skip_pre_checkpoint = is_micro_fast and bool(picks) and not mentioned_files
+            skip_pre_checkpoint = (
+                is_quick_qa
+                or (is_micro_fast and bool(picks) and not mentioned_files)
+                or bool(concept_intent["wantsConceptArt"] or concept_intent["wantsAngleExpand"])
+            )
             if not skip_pre_checkpoint and wf["autoCheckpoint"] and mode == "agent" and (
                 bool(picks) or bool(re.search(r"(改|修|做|加|删|换|调|建|放|刷|生成|优化|同步|布置|还原)", user_text))
             ):
@@ -1986,7 +2730,11 @@ class AgentOrchestrator:
                     )
                 except Exception:
                     pass
-            status_prefix = "⚡ 极速微操 · " if is_micro_fast else ("自动 → 快速 · " if route.get("autoRouted") else "")
+            status_prefix = (
+                "⚡ 极速微操 · "
+                if is_micro_fast
+                else ("⚡ 极速问答 · " if is_quick_qa else ("自动 → 快速 · " if route.get("autoRouted") else ""))
+            )
             await _emit({"type": "status", "provider": provider, "model": model_name, "text": f"{status_prefix}正在调用 {label_now}…"})
             reply_text = await self._invoke_provider(
                 provider=provider,
@@ -2005,11 +2753,16 @@ class AgentOrchestrator:
                 emit=_emit,
                 metrics_acc=metrics_acc,
                 thinking_sink=thinking_sink,
-                micro_fast=is_micro_fast,
-                max_steps=6 if is_micro_fast else (10 if mode != "agent" else 12),
+                micro_fast=(is_micro_fast or is_quick_qa),
+                max_steps=6 if (is_micro_fast or is_quick_qa) else (10 if mode != "agent" else 12),
+                resume_prompt_text=lean_user_prompt,
+                workflow_domain=str(domain_info.get("domain") or ""),
             )
-            if provider in ("cli_agy", "cli_codex", "cli_claude") and mode == "agent" and allow_studio:
-                if picks and any((p.get("anchor") or {}).get("kind") == "roblox_studio" for p in picks):
+            cli_timed_out_now = bool(getattr(executor, "cli_timed_out", False))
+            pure_concept_turn = bool(concept_intent["wantsConceptArt"] or concept_intent["wantsAngleExpand"])
+            if provider in ("cli_agy", "cli_codex", "cli_claude") and mode == "agent" and allow_studio and not cli_timed_out_now:
+                cli_sig_fast = detect_cli_mutations(tool_events, reply_text or "")
+                if cli_sig_fast["studio_touched"]:
                     executor.studio_touched = True
                     executor.studio_mutated = True
 
@@ -2039,7 +2792,7 @@ class AgentOrchestrator:
                     active_decision_card = parsed_card
                     await _emit({"type": "decision_card", "decision": parsed_card})
 
-            if not is_micro_fast and active_decision_card is None:
+            if not is_micro_fast and not is_quick_qa and active_decision_card is None and not cli_timed_out_now and not (pure_concept_turn and not executor.studio_touched):
                 reply_text, last_gate, last_critic = await self._run_gate_and_critic(
                     wf=wf,
                     speed="fast",
@@ -2067,14 +2820,18 @@ class AgentOrchestrator:
                     stage_ev_start=0,
                     metrics_acc=metrics_acc,
                     thinking_sink=thinking_sink,
+                    workflow_domain=str(domain_info.get("domain") or ""),
                 )
+                if executor.pending_decision is not None:
+                    active_decision_card = executor.pending_decision
 
-        # Auto-save Studio place after edits so work is never lost (skip if Studio disconnected or continuous stage already saved)
+        # Auto-save Studio place ONLY after real mutations (never after read-only probes/captures!)
         already_saved = bool(active_speed == "continuous" and saved_after_last_mutation)
         if (
             mode == "agent"
             and allow_studio
-            and executor.studio_touched
+            and executor.studio_mutated
+            and not getattr(executor, "cli_timed_out", False)
             and not executor.studio_disconnected
             and not already_saved
             and engine_cfg.get("autoSaveStudioAfterEdit", True)
@@ -2095,8 +2852,84 @@ class AgentOrchestrator:
                     sid, _ = await self.studio_bridge.resolve_studio_id()
                     await self.studio_bridge.call_raw("save_place", {"studio_id": sid}, timeout=75.0)
                     tool_events.append({"tool": "studio_auto_save", "ok": True, "summary": "已自动保存 Studio 场景"})
+            except asyncio.TimeoutError:
+                tool_events.append(
+                    {
+                        "tool": "studio_auto_save",
+                        "ok": False,
+                        "error": "TimeoutError",
+                        "summary": "自动保存超时（Studio 无响应或正忙）",
+                    }
+                )
             except Exception as exc:
-                tool_events.append({"tool": "studio_auto_save", "ok": False, "summary": f"自动保存异常：{str(exc)[:120]}"})
+                err_s = str(exc).strip() or type(exc).__name__
+                tool_events.append(
+                    {
+                        "tool": "studio_auto_save",
+                        "ok": False,
+                        "error": err_s[:180],
+                        "summary": f"自动保存异常：{err_s[:120]}",
+                    }
+                )
+
+        # Sync newly generated on-disk concept/multi-angle/render images directly into Canvas snapshots
+        # (covers both normal CLI image-gen turns and partial outputs before CLI timeout!)
+        if (
+            not executor.concept_art_payloads
+            and (
+                concept_intent["wantsConceptArt"]
+                or concept_intent["wantsAngleExpand"]
+                or getattr(executor, "cli_timed_out", False)
+                or (provider in ("cli_agy", "cli_codex", "cli_claude") and not executor.latest_snapshot_payload)
+            )
+        ):
+            try:
+                newest_imgs: list[Path] = []
+                for sub_d in ("docs/design", "docs/proof", "assets/exported"):
+                    dp = project_root / sub_d
+                    if not dp.is_dir():
+                        continue
+                    for fp in dp.rglob("*"):
+                        if not fp.is_file() or fp.suffix.lower() not in (".png", ".jpg", ".jpeg", ".webp"):
+                            continue
+                        st = fp.stat()
+                        # On Windows Copy-Item preserves old mtime while updating st_ctime on the new copy
+                        fresh_ts = max(st.st_mtime, st.st_ctime) if sys.platform == "win32" else st.st_mtime
+                        if fresh_ts >= turn_started_ts:
+                            newest_imgs.append(fp)
+                # If CLI timed out after background image-generator subagents already produced files in brain/<cid>/, rescue them!
+                brain_cid = str(getattr(executor, "cli_brain_cid", "") or "")
+                if getattr(executor, "cli_timed_out", False) and brain_cid:
+                    rescued = recover_agy_brain_images(brain_cid, project_root, turn_started_ts)
+                    for rfp in rescued:
+                        if rfp not in newest_imgs:
+                            newest_imgs.append(rfp)
+                newest_imgs.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+                if newest_imgs:
+                    existing_rels = {
+                        str((ca.get("meta") or {}).get("sourcePath") or ca.get("project_rel") or "")
+                        for ca in (executor.concept_art_payloads or [])
+                    }
+                    disk_payloads = build_disk_concept_art_payloads(
+                        project_id=project["id"],
+                        project_root=project_root,
+                        files=newest_imgs,
+                        domain=str(domain_info.get("domain") or ""),
+                        subject=user_text.strip()[:24],
+                        existing_rels=existing_rels,
+                    )
+                    if disk_payloads:
+                        executor.concept_art_payloads.extend(disk_payloads)
+                        executor.latest_render_path = Path(disk_payloads[-1]["image_path"])
+                        if not executor.latest_snapshot_payload:
+                            executor.latest_visual_kind = "concept"
+                    else:
+                        executor.latest_render_path = newest_imgs[0]
+                    if getattr(executor, "cli_timed_out", False):
+                        rel_list = ", ".join(f"`{p.relative_to(project_root).as_posix()}`" for p in newest_imgs[:4])
+                        reply_text = (reply_text or "").strip() + f"\n\n已自动回收本轮超时前生成的 {len(newest_imgs)} 张图片并推送至画布：{rel_list}"
+            except OSError:
+                pass
 
         # Attach final snapshot (or fallback auto-capture if gate didn't capture one yet)
         attached_snapshot_id, attached_snapshot = self._persist_executor_snapshot(
@@ -2119,6 +2952,8 @@ class AgentOrchestrator:
             and allow_studio
             and active_decision_card is None
             and mode == "agent"
+            and not getattr(executor, "cli_timed_out", False)
+            and not ((concept_intent["wantsConceptArt"] or concept_intent["wantsAngleExpand"]) and not executor.studio_touched)
             and engine_cfg.get("autoCaptureAfterEdit", True)
             and (executor.studio_touched or bool(picks))
         ):
@@ -2134,7 +2969,8 @@ class AgentOrchestrator:
                         camera_preset="current",
                     )
                     regions = payload["regions"]
-                    if engine_cfg.get("autoDecomposeSnapshot", True) and not (is_micro_fast or handled_micro_direct):
+                    # Skip heavy 20-55s VLM snapshot decomposition in fast/micro/quick_qa lanes so replies return instantly!
+                    if engine_cfg.get("autoDecomposeSnapshot", True) and active_speed == "continuous" and not (is_micro_fast or is_quick_qa or handled_micro_direct):
                         try:
                             vlm_regs = await decompose_snapshot_with_vlm(
                                 Path(payload["image_path"]),
@@ -2162,6 +2998,20 @@ class AgentOrchestrator:
                     attached_snapshot = saved
             except Exception:
                 pass
+
+        # Finalize live visual evolution timeline (Before -> Steps -> Final split-curtain compare!)
+        try:
+            final_url = f"/api/snapshots/{attached_snapshot_id}/image" if attached_snapshot_id else ""
+            final_path = executor.latest_render_path if (not final_url and executor.latest_render_path and executor.latest_render_path.is_file()) else None
+            if final_url or final_path or executor.touched_model_paths:
+                await executor.finalize_evolution(
+                    final_image_url=final_url,
+                    final_image_path=final_path,
+                    final_model_path=executor.touched_model_paths[-1] if executor.touched_model_paths else "",
+                    label="最终修改结果",
+                )
+        except Exception:
+            pass
 
         turn_metrics = metrics_acc.finalize()
         thinking_joined = "\n".join(t.strip() for t in thinking_sink if t and t.strip()).strip()
@@ -2326,7 +3176,12 @@ class AgentOrchestrator:
                     ev_item["error"] = str(result.get("error") or summary)[:1500]
                 tool_events.append(ev_item)
                 await emit({"type": "tool_end", "id": cid, "tool": tname, "ok": ok, "detail": detail, "duration_sec": tdur, "summary": summary})
-                fn_responses.append({"functionResponse": {"name": tname, "response": {"result": result}}})
+                res_json = json.dumps(result, ensure_ascii=False)
+                if len(res_json) > 8000:
+                    gem_res: Any = {"truncated": True, "preview": res_json[:8000]}
+                else:
+                    gem_res = result
+                fn_responses.append({"functionResponse": {"name": tname, "response": {"result": gem_res}}})
             vision_imgs = executor.pop_pending_vision_images()
             if vision_imgs:
                 labels = "、".join(lbl for _, lbl in vision_imgs)
@@ -2357,7 +3212,7 @@ class AgentOrchestrator:
                 fn_responses.append({"text": self.steer_broker.format_injection(notes)})
             contents.append({"role": "user", "parts": fn_responses})
             if vision_imgs:
-                _prune_tool_vision_images(contents, protocol="gemini", start_idx=tool_vision_start_idx, keep_latest=6)
+                _prune_tool_vision_images(contents, protocol="gemini", start_idx=tool_vision_start_idx, keep_latest=2)
         if not completed_normally:
             executor.loop_exhausted = True
             await emit({"type": "status", "text": f"已达工具步数上限（{max_steps} 步），正在客观汇总已落地改动…"})
@@ -2485,7 +3340,7 @@ class AgentOrchestrator:
                         ),
                     }
                 )
-                _prune_tool_vision_images(messages, protocol="openai", start_idx=tool_vision_start_idx, keep_latest=6)
+                _prune_tool_vision_images(messages, protocol="openai", start_idx=tool_vision_start_idx, keep_latest=2)
             if executor.studio_disconnected:
                 warn_txt = f"⚠️ 检测到 Roblox Studio 连接已断开或退回主页（{executor.studio_disconnect_error or '连接中断'}），已立即暂停后续工具调用以防空耗额度。"
                 final_text = f"{final_text}\n\n{warn_txt}".strip() if final_text else warn_txt
@@ -2693,7 +3548,7 @@ class AgentOrchestrator:
                         ),
                     }
                 )
-                _prune_tool_vision_images(input_items, protocol="openai_responses", start_idx=tool_vision_start_idx, keep_latest=6)
+                _prune_tool_vision_images(input_items, protocol="openai_responses", start_idx=tool_vision_start_idx, keep_latest=2)
             if executor.studio_disconnected:
                 warn_txt = f"⚠️ 检测到 Roblox Studio 连接已断开或退回主页（{executor.studio_disconnect_error or '连接中断'}），已立即暂停后续工具调用以防空耗额度。"
                 final_text = f"{final_text}\n\n{warn_txt}".strip() if final_text else warn_txt
@@ -2938,7 +3793,7 @@ class AgentOrchestrator:
                 tool_results.append({"type": "text", "text": self.steer_broker.format_injection(notes)})
             messages.append({"role": "user", "content": tool_results})
             if vision_imgs:
-                _prune_tool_vision_images(messages, protocol="anthropic", start_idx=tool_vision_start_idx, keep_latest=6)
+                _prune_tool_vision_images(messages, protocol="anthropic", start_idx=tool_vision_start_idx, keep_latest=2)
         if not completed_normally:
             executor.loop_exhausted = True
             await emit({"type": "status", "text": f"已达工具步数上限（{max_steps} 步），正在客观汇总已落地改动…"})

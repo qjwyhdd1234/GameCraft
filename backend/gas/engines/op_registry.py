@@ -14,6 +14,7 @@ import asyncio
 from contextlib import asynccontextmanager
 import contextvars
 from dataclasses import dataclass, field
+import os
 import subprocess
 import threading
 import time
@@ -36,6 +37,7 @@ class _OpEntry:
     task: asyncio.Task[Any] | None
     cancel_event: threading.Event = field(default_factory=threading.Event)
     procs: set[subprocess.Popen[Any]] = field(default_factory=set)
+    procs_lock: threading.Lock = field(default_factory=threading.Lock)
     started_at: float = field(default_factory=time.time)
 
 
@@ -58,7 +60,8 @@ def register_subprocess(proc: subprocess.Popen[Any]) -> None:
     entry = _CURRENT_OP.get()
     if entry is None:
         return
-    entry.procs.add(proc)
+    with entry.procs_lock:
+        entry.procs.add(proc)
     if entry.cancel_event.is_set():
         _kill_proc_quiet(proc)
 
@@ -66,19 +69,37 @@ def register_subprocess(proc: subprocess.Popen[Any]) -> None:
 def unregister_subprocess(proc: subprocess.Popen[Any]) -> None:
     entry = _CURRENT_OP.get()
     if entry is not None:
-        entry.procs.discard(proc)
+        with entry.procs_lock:
+            entry.procs.discard(proc)
 
 
 def _kill_proc_quiet(proc: subprocess.Popen[Any]) -> None:
-    try:
-        if proc.poll() is None:
-            proc.terminate()
+    def _do_kill() -> None:
+        try:
+            if proc.poll() is not None:
+                return
+            if os.name == "nt":
+                subprocess.run(
+                    ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=3.0,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+            else:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=0.5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+        except Exception:
             try:
-                proc.wait(timeout=0.6)
-            except subprocess.TimeoutExpired:
                 proc.kill()
-    except Exception:
-        pass
+            except Exception:
+                pass
+
+    # Offload tree kill onto daemon thread so cancelling never stalls the asyncio event loop
+    threading.Thread(target=_do_kill, name="GAS-KillProc", daemon=True).start()
 
 
 class OperationRegistry:
@@ -102,10 +123,12 @@ class OperationRegistry:
             yield entry
         finally:
             _CURRENT_OP.reset(token)
-            for p in list(entry.procs):
-                if entry.cancel_event.is_set():
+            with entry.procs_lock:
+                live_procs = list(entry.procs)
+                entry.procs.clear()
+            for p in live_procs:
+                if p.poll() is None:
                     _kill_proc_quiet(p)
-            entry.procs.clear()
             if clean_id:
                 with self._lock:
                     if self._ops.get(clean_id) is entry:
@@ -113,7 +136,9 @@ class OperationRegistry:
 
     def _cancel_entry(self, entry: _OpEntry) -> None:
         entry.cancel_event.set()
-        for p in list(entry.procs):
+        with entry.procs_lock:
+            live_procs = list(entry.procs)
+        for p in live_procs:
             _kill_proc_quiet(p)
         t = entry.task
         if t is not None and not t.done():

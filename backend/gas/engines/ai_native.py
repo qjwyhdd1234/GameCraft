@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageDraw
 
 from .studio_bridge import StudioBridge
 
@@ -32,7 +32,7 @@ def build_scene_graph_luau(
     focus_center: list[float] | None = None,
     focus_radius: float = 280.0,
     max_objects: int = 80,
-    grid_n: int = 7,
+    grid_n: int = 10,
 ) -> str:
     fc_lua = (
         f"Vector3.new({float(focus_center[0]):.2f}, {float(focus_center[1]):.2f}, {float(focus_center[2]):.2f})"
@@ -55,7 +55,7 @@ end
 local focusCenter = {fc_lua}
 local focusRadius = {float(focus_radius):.1f}
 local maxObjects = {int(max(15, min(180, max_objects)))}
-local gridN = {int(max(3, min(11, grid_n)))}
+local gridN = {int(max(3, min(20, grid_n)))}
 
 local cam = Workspace.CurrentCamera
 if not focusCenter then
@@ -157,6 +157,8 @@ local startZ = (minZ + maxZ) * 0.5 - spanZ * 0.5
 
 local heightGrid = {{}}
 local openZones = {{}}
+local elevMinY, elevMaxY = 1e9, -1e9
+local steepCells, flatCells = 0, 0
 for gx = 0, gridN - 1 do
   for gz = 0, gridN - 1 do
     local x = startX + (gx / math.max(1, gridN - 1)) * spanX
@@ -164,7 +166,12 @@ for gx = 0, gridN - 1 do
     local hit = Workspace:Raycast(Vector3.new(x, maxY + 120, z), Vector3.new(0, -600, 0), rayParams)
     if hit then
       local slopeDeg = math.deg(math.acos(math.clamp(hit.Normal.Y, -1, 1)))
+      if hit.Position.Y < elevMinY then elevMinY = hit.Position.Y end
+      if hit.Position.Y > elevMaxY then elevMaxY = hit.Position.Y end
+      if slopeDeg > 30 then steepCells += 1 elseif slopeDeg <= 14 then flatCells += 1 end
       local cell = {{
+        gx = gx,
+        gz = gz,
         x = round1(x),
         y = round1(hit.Position.Y),
         z = round1(z),
@@ -187,6 +194,78 @@ for gx = 0, gridN - 1 do
     end
   end
 end
+
+-- Multi-hit penetrating vertical raycasts to detect bridges, overhangs, multi-story floors & clearances
+local function probeVerticalStack(px, pz)
+  local layers = {{}}
+  local curY = maxY + 140
+  local minStopY = math.min(minY, elevMinY < 1e8 and elevMinY or 0) - 80
+  local ignored = {{}}
+  for _ = 1, 6 do
+    local rpAll = RaycastParams.new()
+    rpAll.FilterType = Enum.RaycastFilterType.Exclude
+    rpAll.FilterDescendantsInstances = ignored
+    local h = Workspace:Raycast(Vector3.new(px, curY, pz), Vector3.new(0, minStopY - curY, 0), rpAll)
+    if not h then break end
+    local instName = h.Instance and h.Instance.Name or "Terrain"
+    local isTerrain = h.Instance and h.Instance:IsA("Terrain") or false
+    local yVal = round1(h.Position.Y)
+    local prev = layers[#layers]
+    local clearance = prev and round1(prev.y - yVal) or nil
+    table.insert(layers, {{
+      y = yVal,
+      surface = instName,
+      material = h.Material.Name,
+      isTerrain = isTerrain,
+      slopeDeg = round1(math.deg(math.acos(math.clamp(h.Normal.Y, -1, 1)))),
+      clearanceAbove = clearance,
+      walkableClearance = clearance == nil or clearance >= 6.0,
+    }})
+    if not isTerrain and h.Instance then
+      table.insert(ignored, h.Instance)
+    end
+    curY = h.Position.Y - 1.2
+    if curY <= minStopY then break end
+  end
+  return layers
+end
+
+local verticalProbes = {{}}
+local probeCoords = {{
+  {{tag = "center", x = (minX + maxX) * 0.5, z = (minZ + maxZ) * 0.5}},
+  {{tag = "nw", x = startX + spanX * 0.25, z = startZ + spanZ * 0.25}},
+  {{tag = "ne", x = startX + spanX * 0.75, z = startZ + spanZ * 0.25}},
+  {{tag = "sw", x = startX + spanX * 0.25, z = startZ + spanZ * 0.75}},
+  {{tag = "se", x = startX + spanX * 0.75, z = startZ + spanZ * 0.75}},
+}}
+for i = 1, math.min(#trimmed, 12) do
+  local ob = trimmed[i]
+  if ob.size[2] >= 6 or ob.size[1] >= 12 or ob.size[3] >= 12 then
+    table.insert(probeCoords, {{tag = ob.name, x = ob.center[1], z = ob.center[3]}})
+  end
+end
+local multiLevelCount = 0
+for _, pc in ipairs(probeCoords) do
+  local stack = probeVerticalStack(pc.x, pc.z)
+  if #stack >= 2 then multiLevelCount += 1 end
+  table.insert(verticalProbes, {{
+    tag = pc.tag,
+    x = round1(pc.x),
+    z = round1(pc.z),
+    layerCount = #stack,
+    layers = stack,
+  }})
+end
+
+local elevationSummary = {{
+  gridN = gridN,
+  minY = elevMinY < 1e8 and round1(elevMinY) or 0,
+  maxY = elevMaxY > -1e8 and round1(elevMaxY) or 0,
+  deltaY = (elevMinY < 1e8 and elevMaxY > -1e8) and round1(elevMaxY - elevMinY) or 0,
+  steepCellRatio = #heightGrid > 0 and round1((steepCells / #heightGrid) * 100) or 0,
+  flatCellRatio = #heightGrid > 0 and round1((flatCells / #heightGrid) * 100) or 0,
+  multiLevelZones = multiLevelCount,
+}}
 
 local atm = Lighting:FindFirstChildOfClass("Atmosphere")
 local cc = Lighting:FindFirstChildOfClass("ColorCorrectionEffect")
@@ -216,6 +295,8 @@ local result = {{
   occupiedBoxes = trimmed,
   terrainSamplesCount = #heightGrid,
   terrainHeightGrid = heightGrid,
+  elevationSummary = elevationSummary,
+  verticalProbes = verticalProbes,
   openZonesCount = #openZones,
   openZones = openZones,
 }}
@@ -272,13 +353,126 @@ def _extract_tagged_json(raw: Any, tag: str) -> dict[str, Any]:
     return {"ok": False, "error": f"Failed to parse {tag} payload", "raw": raw_preview[:400]}
 
 
+def render_elevation_contour_and_profiles(
+    graph: dict[str, Any],
+    out_path: Path,
+) -> Path | None:
+    """Render a top-down elevation contour heatmap + X/Z elevation cross-section curves for AI vertical reasoning."""
+    grid = graph.get("terrainHeightGrid") or []
+    if len(grid) < 4:
+        return None
+    xs = sorted({float(c["x"]) for c in grid if "x" in c and "y" in c and "z" in c})
+    zs = sorted({float(c["z"]) for c in grid if "x" in c and "y" in c and "z" in c})
+    if len(xs) < 2 or len(zs) < 2:
+        return None
+
+    nx, nz = len(xs), len(zs)
+    x_idx = {v: i for i, v in enumerate(xs)}
+    z_idx = {v: i for i, v in enumerate(zs)}
+    y_mat = np.full((nz, nx), np.nan, dtype=np.float32)
+    s_mat = np.zeros((nz, nx), dtype=np.float32)
+    for c in grid:
+        ix = x_idx.get(float(c["x"]))
+        iz = z_idx.get(float(c["z"]))
+        if ix is not None and iz is not None:
+            y_mat[iz, ix] = float(c["y"])
+            s_mat[iz, ix] = float(c.get("slopeDeg") or 0.0)
+
+    valid_vals = y_mat[~np.isnan(y_mat)]
+    if valid_vals.size == 0:
+        return None
+    min_y = float(valid_vals.min())
+    max_y = float(valid_vals.max())
+    span_y = max(1.0, max_y - min_y)
+    filled = np.where(np.isnan(y_mat), min_y, y_mat)
+    norm = np.clip((filled - min_y) / span_y, 0.0, 1.0)
+
+    # Color ramp: low blue-green -> mid green-amber -> high warm brown-white; mark steep cells (>30deg) in red tint
+    r_c = np.clip(45 + 210 * np.maximum(0.0, norm * 1.4 - 0.25), 0, 255)
+    g_c = np.clip(90 + 150 * (1.0 - np.abs(norm - 0.45) * 1.6), 0, 255)
+    b_c = np.clip(175 * (1.0 - norm * 1.15) + 45, 0, 255)
+    steep_mask = s_mat > 30.0
+    r_c = np.where(steep_mask, np.minimum(255, r_c * 0.5 + 125), r_c)
+    g_c = np.where(steep_mask, g_c * 0.45, g_c)
+    b_c = np.where(steep_mask, b_c * 0.45, b_c)
+
+    map_rgb = np.stack([r_c, g_c, b_c], axis=-1).astype(np.uint8)
+    map_im = Image.fromarray(map_rgb, mode="RGB").resize((420, 420), Image.Resampling.BILINEAR)
+
+    canvas = Image.new("RGB", (760, 480), (16, 20, 28))
+    draw = ImageDraw.Draw(canvas)
+    summ = graph.get("elevationSummary") or {}
+    header = (
+        f"ELEVATION CONTOUR & VERTICAL PROFILES | "
+        f"Y: {min_y:.1f}..{max_y:.1f} (dY={max_y - min_y:.1f} studs) | "
+        f"Multi-Level Zones: {summ.get('multiLevelZones', 0)}"
+    )
+    draw.rectangle([0, 0, 760, 36], fill=(24, 30, 42))
+    draw.text((12, 10), header[:92], fill=(235, 242, 255))
+
+    mx0, my0 = 16, 48
+    canvas.paste(map_im, (mx0, my0))
+    draw.rectangle([mx0, my0, mx0 + 420, my0 + 420], outline=(80, 96, 122), width=2)
+
+    # Overlay occupied buildings & multi-level markers
+    min_x, max_x = xs[0], xs[-1]
+    min_z, max_z = zs[0], zs[-1]
+    span_x = max(1.0, max_x - min_x)
+    span_z = max(1.0, max_z - min_z)
+
+    def _to_px(wx: float, wz: float) -> tuple[int, int]:
+        u = max(0.0, min(1.0, (wx - min_x) / span_x))
+        v = max(0.0, min(1.0, (wz - min_z) / span_z))
+        return mx0 + int(round(u * 419)), my0 + int(round(v * 419))
+
+    for ob in (graph.get("occupiedBoxes") or [])[:30]:
+        bmin = ob.get("min")
+        bmax = ob.get("max")
+        if isinstance(bmin, list) and isinstance(bmax, list) and len(bmin) >= 3 and len(bmax) >= 3:
+            p1 = _to_px(float(bmin[0]), float(bmin[2]))
+            p2 = _to_px(float(bmax[0]), float(bmax[2]))
+            draw.rectangle([min(p1[0], p2[0]), min(p1[1], p2[1]), max(p1[0], p2[0]), max(p1[1], p2[1])], outline=(255, 224, 102), width=2)
+
+    for vp in (graph.get("verticalProbes") or [])[:16]:
+        if int(vp.get("layerCount") or 0) >= 2:
+            px, pz = _to_px(float(vp["x"]), float(vp["z"]))
+            draw.ellipse([px - 5, pz - 5, px + 5, pz + 5], fill=(96, 220, 255), outline=(15, 20, 30))
+            draw.text((px + 7, pz - 6), f"L{vp['layerCount']}", fill=(255, 255, 255))
+
+    # Draw X cross-section (mid Z) and Z cross-section (mid X) on the right side
+    def _draw_profile(title: str, vals: np.ndarray, box_x: int, box_y: int, bw: int, bh: int, color: tuple[int, int, int]) -> None:
+        draw.rectangle([box_x, box_y, box_x + bw, box_y + bh], fill=(24, 30, 42), outline=(66, 80, 104))
+        draw.text((box_x + 8, box_y + 6), title, fill=(215, 228, 248))
+        pts: list[tuple[int, int]] = []
+        n = len(vals)
+        for i, v in enumerate(vals):
+            px = box_x + 14 + int(round((i / max(1, n - 1)) * (bw - 28)))
+            py = box_y + bh - 18 - int(round(((float(v) - min_y) / span_y) * (bh - 48)))
+            pts.append((px, py))
+        if len(pts) >= 2:
+            poly = [(pts[0][0], box_y + bh - 18)] + pts + [(pts[-1][0], box_y + bh - 18)]
+            draw.polygon(poly, fill=(color[0] // 3, color[1] // 3, color[2] // 3))
+            draw.line(pts, fill=color, width=3)
+        draw.text((box_x + 8, box_y + bh - 16), f"min {min_y:.1f}  |  max {max_y:.1f} studs", fill=(150, 168, 195))
+
+    mid_z = nz // 2
+    mid_x = nx // 2
+    _draw_profile("X Cross-Section (West -> East)", filled[mid_z, :], 452, 48, 292, 195, (90, 225, 165))
+    _draw_profile("Z Cross-Section (North -> South)", filled[:, mid_x], 452, 260, 292, 208, (110, 185, 255))
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    canvas.save(out_path, format="PNG")
+    return out_path
+
+
 async def export_scene_spatial_graph(
     studio_bridge: StudioBridge,
     *,
     focus_center: list[float] | None = None,
     focus_radius: float = 280.0,
     max_objects: int = 80,
-    grid_n: int = 7,
+    grid_n: int = 10,
+    out_contour_path: Path | None = None,
 ) -> dict[str, Any]:
     luau = build_scene_graph_luau(
         focus_center=focus_center,
@@ -287,7 +481,15 @@ async def export_scene_spatial_graph(
         grid_n=grid_n,
     )
     raw = await studio_bridge.execute_luau(luau, timeout=30.0)
-    return _extract_tagged_json(raw, "DREAMCRAFT_SCENE_GRAPH:")
+    parsed = _extract_tagged_json(raw, "DREAMCRAFT_SCENE_GRAPH:")
+    if parsed.get("ok") and out_contour_path is not None:
+        try:
+            saved = await asyncio.to_thread(render_elevation_contour_and_profiles, parsed, out_contour_path)
+            if saved is not None:
+                parsed["elevationContourPath"] = str(saved)
+        except Exception:
+            pass
+    return parsed
 
 
 # ---------------------------------------------------------------------------
@@ -360,7 +562,15 @@ local function parseColor(val)
   return nil
 end
 
-local function raycastGround(x, z, startY, ignoreList)
+local function raycastGround(x, z, startY, ignoreList, targetY)
+  -- Multi-layer support: when targetY is provided, probe from just above targetY so 1st-floor / under-bridge props never snap to roof!
+  if targetY ~= nil then
+    local rpL = RaycastParams.new()
+    rpL.FilterType = Enum.RaycastFilterType.Exclude
+    rpL.FilterDescendantsInstances = ignoreList or {{}}
+    local hL = Workspace:Raycast(Vector3.new(x, tonumber(targetY) + 8, z), Vector3.new(0, -180, 0), rpL)
+    if hL then return hL end
+  end
   local rp = RaycastParams.new()
   if Terrain then
     rp.FilterType = Enum.RaycastFilterType.Include
@@ -373,23 +583,92 @@ local function raycastGround(x, z, startY, ignoreList)
   return Workspace:Raycast(Vector3.new(x, startY or 450, z), Vector3.new(0, -1200, 0), rp)
 end
 
-local function groundInstance(inst, sinkOffset)
-  local sink = tonumber(sinkOffset) or 0.05
+-- 5-point (center + 4 bottom corners) grounding prevents one corner floating on slopes; optionally adds foundation plinth on steep slopes.
+local function groundInstance(inst, sinkOffset, targetY, maxSlopeDeg, autoFoundation)
+  local sink = tonumber(sinkOffset) or 0.08
+  local cf, sz = nil, nil
   if inst:IsA("Model") then
-    local okB, cf, sz = pcall(function() return inst:GetBoundingBox() end)
-    if not okB or not cf or not sz then return false end
-    local hit = raycastGround(cf.Position.X, cf.Position.Z, cf.Position.Y + sz.Y + 40, {{inst}})
-    if not hit then return false end
-    local bottomY = cf.Position.Y - sz.Y * 0.5
-    local dy = (hit.Position.Y - sink) - bottomY
-    inst:PivotTo(inst:GetPivot() + Vector3.new(0, dy, 0))
-    return true
+    local okB, bcf, bsz = pcall(function() return inst:GetBoundingBox() end)
+    if not okB or not bcf or not bsz then return false, 0 end
+    cf, sz = bcf, bsz
   elseif inst:IsA("BasePart") then
-    local hit = raycastGround(inst.Position.X, inst.Position.Z, inst.Position.Y + inst.Size.Y + 40, {{inst}})
-    if not hit then return false end
-    local dy = (hit.Position.Y - sink) - (inst.Position.Y - inst.Size.Y * 0.5)
+    cf, sz = inst.CFrame, inst.Size
+  else
+    return false, 0
+  end
+
+  local hx = math.min(sz.X * 0.42, 40)
+  local hz = math.min(sz.Z * 0.42, 40)
+  local probeOffsets = {{
+    Vector3.new(0, 0, 0),
+    Vector3.new(-hx, 0, -hz),
+    Vector3.new(hx, 0, -hz),
+    Vector3.new(-hx, 0, hz),
+    Vector3.new(hx, 0, hz),
+  }}
+  local startY = cf.Position.Y + sz.Y + 40
+  local minHitY, maxHitY, maxSlope = 1e9, -1e9, 0
+  local hitCount = 0
+  for _, off in ipairs(probeOffsets) do
+    local wp = cf.Position + off
+    local h = raycastGround(wp.X, wp.Z, startY, {{inst}}, targetY)
+    if h then
+      hitCount += 1
+      if h.Position.Y < minHitY then minHitY = h.Position.Y end
+      if h.Position.Y > maxHitY then maxHitY = h.Position.Y end
+      local sl = math.deg(math.acos(math.clamp(h.Normal.Y, -1, 1)))
+      if sl > maxSlope then maxSlope = sl end
+    end
+  end
+  if hitCount == 0 then return false, 0 end
+
+  local bottomY = cf.Position.Y - sz.Y * 0.5
+  local dy = (minHitY - sink) - bottomY
+  if inst:IsA("Model") then
+    inst:PivotTo(inst:GetPivot() + Vector3.new(0, dy, 0))
+  else
     inst.CFrame = inst.CFrame + Vector3.new(0, dy, 0)
-    return true
+  end
+
+  -- Optional stone foundation skirt when ground delta across footprint is steep (> 1.5 studs)
+  local slopeDelta = maxHitY - minHitY
+  if autoFoundation and inst:IsA("Model") and slopeDelta >= 1.5 and sz.X >= 6 and sz.Z >= 6 then
+    local existing = inst:FindFirstChild("_AutoFoundationPlinth")
+    if existing then existing:Destroy() end
+    local plinth = Instance.new("Part")
+    plinth.Name = "_AutoFoundationPlinth"
+    plinth.Anchored = true
+    plinth.Material = Enum.Material.Cobblestone
+    plinth.Color = Color3.fromRGB(108, 104, 98)
+    local ph = math.min(24, slopeDelta + 2.5)
+    plinth.Size = Vector3.new(sz.X * 0.96, ph, sz.Z * 0.96)
+    plinth.CFrame = CFrame.new(cf.Position.X, (minHitY - sink) - ph * 0.5 + 0.6, cf.Position.Z)
+    plinth.Parent = inst
+  end
+  return true, maxSlope
+end
+
+local function pointSegmentDistSq2D(px, pz, ax, az, bx, bz)
+  local vx, vz = bx - ax, bz - az
+  local wx, wz = px - ax, pz - az
+  local lenSq = vx * vx + vz * vz
+  local t = 0
+  if lenSq > 1e-6 then
+    t = math.clamp((wx * vx + wz * vz) / lenSq, 0, 1)
+  end
+  local cx, cz = ax + t * vx, az + t * vz
+  local dx, dz = px - cx, pz - cz
+  return dx * dx + dz * dz
+end
+
+local function hitsRoadCorridors(x, z, corridors)
+  if type(corridors) ~= "table" then return false end
+  for _, seg in ipairs(corridors) do
+    if type(seg) == "table" and #seg >= 5 then
+      local halfW = (tonumber(seg[5]) or 10) * 0.5
+      local d2 = pointSegmentDistSq2D(x, z, tonumber(seg[1]) or 0, tonumber(seg[2]) or 0, tonumber(seg[3]) or 0, tonumber(seg[4]) or 0)
+      if d2 <= halfW * halfW then return true end
+    end
   end
   return false
 end
@@ -475,7 +754,7 @@ local okAll, errAll = pcall(function()
       if target then
         local targets = op.childrenOnly and target:GetChildren() or {{target}}
         for _, item in ipairs(targets) do
-          if groundInstance(item, op.sinkOffset) then stats.groundedCount += 1 end
+          if groundInstance(item, op.sinkOffset, op.targetY, op.maxSlopeDeg, op.autoFoundation == true) then stats.groundedCount += 1 end
         end
         stats.appliedOps += 1
       else
@@ -495,7 +774,7 @@ local okAll, errAll = pcall(function()
         local rot = yawNum ~= nil and CFrame.Angles(0, math.rad(yawNum), 0) or (curPivot - curPivot.Position)
         if target:IsA("Model") then target:PivotTo(CFrame.new(pos) * rot) else target.CFrame = CFrame.new(pos) * rot end
         if op.autoGround ~= false then
-          if groundInstance(target, op.sinkOffset) then stats.groundedCount += 1 end
+          if groundInstance(target, op.sinkOffset, op.targetY, op.maxSlopeDeg, op.autoFoundation == true) then stats.groundedCount += 1 end
         end
         stats.appliedOps += 1
       else
@@ -537,24 +816,112 @@ local okAll, errAll = pcall(function()
         local px = tonumber(op.x) or 0
         local pz = tonumber(op.z) or 0
         local pad = tonumber(op.avoidPadding) or 4.0
-        if (op.avoidExisting ~= false) and hitsOccupied(px, pz, pad, boxes) then
+        local corridors = op.roadCorridors or patch.roadCorridors
+        if ((op.avoidExisting ~= false) and hitsOccupied(px, pz, pad, boxes)) or hitsRoadCorridors(px, pz, corridors) then
           stats.skippedCollisions += 1
         else
           local clone = tpl:Clone()
           if op.name then clone.Name = tostring(op.name) end
           clone.Parent = parentF
           if op.scale and clone:IsA("Model") then pcall(function() clone:ScaleTo(tonumber(op.scale)) end) end
-          local yaw = math.rad(tonumber(op.yawDeg) or 0)
-          local targetCF = CFrame.new(px, tonumber(op.y) or 50, pz) * CFrame.Angles(0, yaw, 0)
+          local yawDegVal = tonumber(op.yawDeg)
+          if yawDegVal == nil and type(op.facePoint) == "table" and #op.facePoint >= 2 then
+            local fx = tonumber(op.facePoint[1]) or px
+            local fz = (#op.facePoint >= 3 and tonumber(op.facePoint[3])) or tonumber(op.facePoint[2]) or pz
+            yawDegVal = math.deg(math.atan2(fx - px, fz - pz))
+          end
+          local yaw = math.rad(yawDegVal or 0)
+          local targetCF = CFrame.new(px, tonumber(op.targetY or op.y) or 50, pz) * CFrame.Angles(0, yaw, 0)
           if clone:IsA("Model") then clone:PivotTo(targetCF) elseif clone:IsA("BasePart") then clone.CFrame = targetCF end
           if op.autoGround ~= false then
-            if groundInstance(clone, op.sinkOffset) then stats.groundedCount += 1 end
+            if groundInstance(clone, op.sinkOffset, op.targetY, op.maxSlopeDeg, op.autoFoundation == true) then stats.groundedCount += 1 end
           end
           stats.placedCount += 1
         end
         stats.appliedOps += 1
       else
         table.insert(stats.errors, "op[" .. idx .. "] template not found: " .. tostring(op.templatePath))
+      end
+    elseif kind == "scatter_clusters" then
+      -- 3-Tier Ecological Cluster Placement: 1 Hero + 1-2 Mid Companions + 2-4 Base Ground Cover (avoids buildings & roads!)
+      local heroTpl = resolvePath(op.heroTemplatePath or op.templatePath)
+      local midTpl = resolvePath(op.midTemplatePath or op.heroTemplatePath or op.templatePath)
+      local baseTpl = resolvePath(op.groundCoverTemplatePath or "")
+      if not heroTpl then
+        table.insert(stats.errors, "op[" .. idx .. "] heroTemplatePath not found for scatter_clusters")
+      else
+        local parentF = ensureFolder(op.parentFolder or "Workspace.DreamcraftEcoClusters")
+        if op.clearFolder == true then parentF:ClearAllChildren() end
+        local boxes = (op.avoidExisting ~= false) and collectOccupiedBoxes(parentF) or {{}}
+        local corridors = op.roadCorridors or patch.roadCorridors
+        local ctr = type(op.center) == "table" and op.center or {{0, 0}}
+        local cx = tonumber(ctr[1]) or 0
+        local cz = (#ctr >= 3 and tonumber(ctr[3])) or tonumber(ctr[2]) or 0
+        local radius = tonumber(op.radius) or 75
+        local clusterCount = math.min(40, math.max(1, tonumber(op.clusterCount) or 8))
+        local minSp = math.max(8.0, tonumber(op.minSpacing) or 18.0)
+        local maxSlope = tonumber(op.maxSlopeDeg) or 28
+        local pad = tonumber(op.avoidPadding) or 5.0
+        local rng = Random.new(tonumber(op.seed) or 2026)
+        local centers = {{}}
+        local function spawnOne(tplObj, x, z, sc, sink, disableQuery)
+          local h = raycastGround(x, z, 450, {{parentF}}, op.targetY)
+          if not h or h.Material == Enum.Material.Water then return false end
+          local sl = math.deg(math.acos(math.clamp(h.Normal.Y, -1, 1)))
+          if sl > maxSlope then return false end
+          local cl = tplObj:Clone()
+          cl.Parent = parentF
+          if cl:IsA("Model") then pcall(function() cl:ScaleTo(sc) end) end
+          local cf = CFrame.new(x, h.Position.Y, z) * CFrame.Angles(0, rng:NextNumber(0, math.pi * 2), 0)
+          if cl:IsA("Model") then cl:PivotTo(cf) elseif cl:IsA("BasePart") then cl.CFrame = cf end
+          groundInstance(cl, sink, op.targetY, maxSlope, false)
+          if disableQuery then
+            for _, d in ipairs(cl:GetDescendants()) do
+              if d:IsA("BasePart") then d.CanCollide = false; d.CanTouch = false; d.CanQuery = false end
+            end
+          end
+          stats.placedCount += 1
+          stats.groundedCount += 1
+          return true
+        end
+        for _ = 1, clusterCount * 14 do
+          if #centers >= clusterCount then break end
+          local ang = rng:NextNumber(0, math.pi * 2)
+          local rad = radius * math.sqrt(rng:NextNumber(0, 1))
+          local hx, hz = cx + math.cos(ang) * rad, cz + math.sin(ang) * rad
+          local okPos = not hitsRoadCorridors(hx, hz, corridors) and not ((op.avoidExisting ~= false) and hitsOccupied(hx, hz, pad, boxes))
+          if okPos then
+            for _, p in ipairs(centers) do
+              if ((hx - p[1])^2 + (hz - p[2])^2) < (minSp * minSp) then okPos = false; break end
+            end
+          end
+          if okPos and spawnOne(heroTpl, hx, hz, rng:NextNumber(0.95, 1.18), op.sinkOffset or 0.15, false) then
+            table.insert(centers, {{hx, hz}})
+            if midTpl then
+              local nMid = rng:NextInteger(1, 2)
+              for _m = 1, nMid do
+                local ma = rng:NextNumber(0, math.pi * 2)
+                local mr = rng:NextNumber(4.5, 9.5)
+                local mx, mz = hx + math.cos(ma) * mr, hz + math.sin(ma) * mr
+                if not hitsRoadCorridors(mx, mz, corridors) then
+                  spawnOne(midTpl, mx, mz, rng:NextNumber(0.62, 0.86), 0.12, false)
+                end
+              end
+            end
+            if baseTpl then
+              local nBase = rng:NextInteger(2, 4)
+              for _b = 1, nBase do
+                local ba = rng:NextNumber(0, math.pi * 2)
+                local br = rng:NextNumber(1.6, 5.2)
+                local bx, bz = hx + math.cos(ba) * br, hz + math.sin(ba) * br
+                if not hitsRoadCorridors(bx, bz, corridors) then
+                  spawnOne(baseTpl, bx, bz, rng:NextNumber(0.75, 1.15), 0.1, true)
+                end
+              end
+            end
+          end
+        end
+        stats.appliedOps += 1
       end
     elseif kind == "scatter_poisson" then
       local tplList = {{}}
@@ -599,10 +966,11 @@ local okAll, errAll = pcall(function()
             if ((x - p[1])^2 + (z - p[2])^2) < (minSp * minSp) then tooClose = true; break end
           end
           if not tooClose then
-            if (op.avoidExisting ~= false) and hitsOccupied(x, z, pad, boxes) then
+            local corridors = op.roadCorridors or patch.roadCorridors
+            if ((op.avoidExisting ~= false) and hitsOccupied(x, z, pad, boxes)) or hitsRoadCorridors(x, z, corridors) then
               stats.skippedCollisions += 1
             else
-              local hit = raycastGround(x, z, 450, {{parentF}})
+              local hit = raycastGround(x, z, 450, {{parentF}}, op.targetY)
               if hit and hit.Material ~= Enum.Material.Water then
                 local slope = math.deg(math.acos(math.clamp(hit.Normal.Y, -1, 1)))
                 if slope <= maxSlope then
@@ -613,7 +981,7 @@ local okAll, errAll = pcall(function()
                   if cl:IsA("Model") then pcall(function() cl:ScaleTo(sc) end) end
                   local cf = CFrame.new(x, hit.Position.Y, z) * CFrame.Angles(0, rng:NextNumber(0, math.pi * 2), 0)
                   if cl:IsA("Model") then cl:PivotTo(cf) elseif cl:IsA("BasePart") then cl.CFrame = cf end
-                  groundInstance(cl, op.sinkOffset or 0.08)
+                  groundInstance(cl, op.sinkOffset or 0.08, op.targetY, maxSlope, false)
                   if tint then
                     for _, d in ipairs(cl:GetDescendants()) do
                       if d:IsA("BasePart") then d.Color = d.Color:Lerp(tint, 0.35) end
@@ -698,9 +1066,16 @@ def _image_band_stats(path: Path) -> dict[str, Any]:
     mn = rgb.min(axis=-1)
     sat = np.where(mx > 1e-3, (mx - mn) / np.maximum(mx, 1e-3), 0.0).mean()
 
+    sky_lum = float((0.2126 * sky[..., 0] + 0.7152 * sky[..., 1] + 0.0722 * sky[..., 2]).mean())
+    mid_lum = float((0.2126 * mid[..., 0] + 0.7152 * mid[..., 1] + 0.0722 * mid[..., 2]).mean())
+    gnd_lum = float((0.2126 * ground[..., 0] + 0.7152 * ground[..., 1] + 0.0722 * ground[..., 2]).mean())
+
     return {
         "meanLuminance": round(float(lum), 1),
         "meanSaturation": round(float(sat), 3),
+        "skyLum": round(sky_lum, 1),
+        "midLum": round(mid_lum, 1),
+        "groundLum": round(gnd_lum, 1),
         "skyRgb": sky.reshape(-1, 3).mean(axis=0),
         "midRgb": mid.reshape(-1, 3).mean(axis=0),
         "groundRgb": ground.reshape(-1, 3).mean(axis=0),
@@ -745,17 +1120,23 @@ def compute_visual_metrics_vs_reference(
     lum_delta = round(act["meanLuminance"] - ref["meanLuminance"], 1)
     sat_delta = round(act["meanSaturation"] - ref["meanSaturation"], 3)
 
+    sky_lum_d = round(act["skyLum"] - ref["skyLum"], 1)
+    mid_lum_d = round(act["midLum"] - ref["midLum"], 1)
+    gnd_lum_d = round(act["groundLum"] - ref["groundLum"], 1)
+
     hints: list[str] = []
     if lum_delta < -14:
-        hints.append(f"实机比效果图偏暗（亮度差 {lum_delta}），建议提高 Lighting.Brightness 或 ExposureCompensation")
+        hints.append(f"实机比效果图偏暗（整体亮度差 {lum_delta}；天空 {sky_lum_d:+.1f} / 中景 {mid_lum_d:+.1f} / 地面 {gnd_lum_d:+.1f}），建议提高 Lighting.Brightness 或 ExposureCompensation")
     elif lum_delta > 18:
-        hints.append(f"实机比效果图偏亮/过曝（亮度差 +{lum_delta}），建议略降 Brightness 或 Exposure")
+        hints.append(f"实机比效果图偏亮/过曝（整体亮度差 +{lum_delta}；天空 {sky_lum_d:+.1f} / 中景 {mid_lum_d:+.1f} / 地面 {gnd_lum_d:+.1f}），建议略降 Brightness 或 Exposure")
     if sat_delta < -0.08:
         hints.append(f"实机比效果图偏灰淡（饱和度差 {sat_delta}），建议提高 ColorCorrection.Saturation 或植被/地面色彩饱和度")
     elif sat_delta > 0.12:
         hints.append(f"实机比效果图过饱和（饱和度差 +{sat_delta}），建议适度柔和主色调")
     if sky_de > 18:
         hints.append(f"天空与雾效色偏较大（ΔE={round(sky_de, 1)}：实机 {act['skyHex']} vs 效果图 {ref['skyHex']}），建议对齐 Atmosphere.Color/Decay")
+    if mid_de > 20:
+        hints.append(f"中景主地标区色调偏离效果图（ΔE={round(mid_de, 1)}：实机 {act['midHex']} vs 效果图 {ref['midHex']}，亮度差 {mid_lum_d:+.1f}），建议核对地标材质与补光")
     if gnd_de > 18:
         hints.append(f"地面与草地主色偏离效果图（ΔE={round(gnd_de, 1)}：实机 {act['groundHex']} vs 效果图 {ref['groundHex']}），建议校准地形/草地主色")
 
@@ -775,6 +1156,9 @@ def compute_visual_metrics_vs_reference(
                 "midDeltaE": round(mid_de, 1),
                 "groundDeltaE": round(gnd_de, 1),
                 "luminanceDelta": lum_delta,
+                "skyLuminanceDelta": sky_lum_d,
+                "midLuminanceDelta": mid_lum_d,
+                "groundLuminanceDelta": gnd_lum_d,
                 "saturationDelta": sat_delta,
             },
             "matchScore": max(0.0, min(10.0, round(10.0 - overall_de / 6.5, 1))),

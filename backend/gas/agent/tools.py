@@ -19,12 +19,31 @@ from ..engines.ai_native import (
     export_scene_spatial_graph,
 )
 from ..engines.blender_runner import run_blender_script
+from ..engines.concept_art import (
+    analyze_reference_elevation_and_depth,
+    discover_reference_images,
+    generate_multiview_concept_art,
+)
 from ..engines.forma_runner import run_sculta_eval
+from ..engines.part_sculpt import (
+    init_part_sculpt_plan,
+    load_part_manifest,
+    record_or_lock_part,
+    render_part_comparison_sheet,
+    sanitize_asset_slug,
+    split_part_in_plan,
+)
+from ..engines.live_tuning import (
+    QUICK_FRAMES_DIR,
+    save_evolution_record,
+    save_progress_frame_from_path,
+)
 from ..engines.platforms import get_platform_adapter
 from ..engines.spatial_3d import inspect_glb_hierarchy
 from ..engines.spatial_studio import (
     AUDIT_SCENE_LUAU,
     capture_studio_motion_preview,
+    capture_studio_multi_angle_snapshots,
     capture_studio_spatial_snapshot,
     isolate_render_studio_model,
     verify_studio_gameplay,
@@ -97,12 +116,12 @@ def _detect_luau_error(res: Any) -> str | None:
 
 _LUAU_MUTATE_CALL_RE = re.compile(
     r"(WriteVoxels|FillBlock|FillBall|FillCylinder|FillRegion|FillWedge|"
-    r"PasteRegion|ReplaceMaterial|SetMaterialColor|Instance\.new\s*\(|:Clone\s*\(|:Destroy\s*\(|"
-    r":ClearAllChildren\s*\(|:PivotTo\s*\(|:SetPrimaryPartCFrame\s*\(|:MoveTo\s*\(|"
+    r"PasteRegion|ReplaceMaterial|SetMaterialColor|UpdateSourceAsync|Instance\.new\s*\(|:Clone\s*\(|:Destroy\s*\(|"
+    r":ClearAllChildren\s*\(|:Clear\s*\(|:ScaleTo\s*\(|:PivotTo\s*\(|:SetPrimaryPartCFrame\s*\(|:MoveTo\s*\(|"
     r":SetAttribute\s*\(|:AddTag\s*\(|:RemoveTag\s*\(|:ApplyDescription\s*\()",
 )
 _LUAU_MUTATE_PROP_RE = re.compile(
-    r"\.(Parent|Source|Brightness|ExposureCompensation|Ambient|OutdoorAmbient|ClockTime|"
+    r"\.(Parent|Source|CFrame|Brightness|ExposureCompensation|Ambient|OutdoorAmbient|ClockTime|"
     r"ColorShift_Top|ColorShift_Bottom|EnvironmentDiffuseScale|EnvironmentSpecularScale|"
     r"GlobalShadows|GeographicLatitude|WaterColor|WaterTransparency|WaterReflectance|"
     r"WaterWaveSize|WaterWaveSpeed|Density|Offset|Haze|Glare|Saturation|Contrast|"
@@ -130,12 +149,16 @@ def _is_mutating_luau(script: str) -> bool:
     cleaned = "\n".join(cleaned_lines)
     if _LUAU_MUTATE_CALL_RE.search(cleaned):
         return True
+    # Collect local aliases bound to CurrentCamera so camera-positioning scripts aren't flagged as scene mutations
+    cam_aliases = set(re.findall(r"local\s+([A-Za-z_]\w*)\s*=\s*[^\n;]*CurrentCamera\b", cleaned))
     # Check property assignments on lines/statements that aren't purely camera/raycast setup
     for stmt in re.split(r"[;\n]+", cleaned):
         s = stmt.strip()
         if not s or s.startswith("local ") or s.startswith("return "):
             continue
         if _LUAU_READONLY_ASSIGN_RE.search(s) and not re.search(r"(Lighting|Terrain|Workspace\.|game\.)", s):
+            continue
+        if cam_aliases and any(re.match(rf"^{re.escape(al)}\.(CFrame|Focus|FieldOfView|CameraType|CameraSubject)\s*=", s) for al in cam_aliases):
             continue
         if _LUAU_MUTATE_PROP_RE.search(s):
             return True
@@ -216,17 +239,23 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     },
     {
         "name": "studio_capture_snapshot",
-        "description": "Capture a live Roblox Studio viewport screenshot with exact Camera.CFrame, FOV, and 2D object bounding boxes. Prefer preset='reference_match' when a locked reference camera exists, or 'hero_34'/'eye_level'/'overview_45' for clean anti-occlusion framing.",
+        "description": "Capture a live Roblox Studio viewport screenshot with exact Camera.CFrame, FOV, and 2D object bounding boxes. Set multi_angle=true to capture 4 synchronized angles (hero_front, top_overview, side_flank with elevation ruler, back_reverse) in ONE call and produce a 2x2 overview + reference comparison board.",
         "parameters": {
             "type": "object",
             "properties": {
                 "title": {"type": "string"},
                 "preset": {
                     "type": "string",
-                    "enum": ["reference_match", "hero_34", "eye_level", "overview_45", "closeup", "current"],
+                    "enum": ["reference_match", "hero_34", "hero_front", "eye_level", "overview_45", "top_overview", "side_flank", "back_reverse", "closeup", "current"],
                     "description": "Camera framing preset (auto anti-occlusion).",
                 },
                 "target_path": {"type": "string", "description": "Optional Workspace path (e.g. Workspace.MainIsland.Windmill) to frame."},
+                "multi_angle": {"type": "boolean", "description": "Capture 4 synchronized angles (front/top/side-elevation/back) in one call and restore Custom camera (default false)."},
+                "angles": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional subset of angles when multi_angle=true: hero_front, top_overview, side_flank, back_reverse.",
+                },
             },
         },
     },
@@ -258,6 +287,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "frame_count": {"type": "integer", "description": "Frames to sample (4..10, default 8)"},
                 "interval_sec": {"type": "number", "description": "Delay between Playtest captures in seconds (default 0.18)"},
                 "in_playtest": {"type": "boolean", "description": "True to boot/capture live Playtest motion instead of Edit turntable"},
+                "dual_angle": {"type": "boolean", "description": "True to capture both Hero 3/4 and Side Profile frames (checks gait lean, stance & attack reach)"},
                 "title": {"type": "string"},
             },
         },
@@ -315,13 +345,51 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     },
     {
         "name": "blender_run",
-        "description": "Run headless Blender 5.2 Python script for organic vegetation, sculpting, PBR baking, and GLB export.",
+        "description": "Run headless Blender 5.2 Python script (--factory-startup --python-exit-code 1, serialized single-process) for organic vegetation, sculpting, Cloth Sim, PBR baking, and GLB/FBX export.",
         "parameters": {
             "type": "object",
             "properties": {
                 "script_path": {"type": "string"},
                 "code": {"type": "string"},
+                "blend_file": {"type": "string", "description": "Optional project-relative .blend file to open before running script"},
+                "factory_startup": {"type": "boolean", "description": "Use --factory-startup isolation (default true)"},
             },
+        },
+    },
+    {
+        "name": "model_part_sculpt",
+        "description": "Part-by-Part Locked Master Sculpting manager for complex characters, armor, and hero assets. Use op='init_plan' to decompose an asset into Part 1 (Master Anchor, e.g. Head/Helmet) -> Part 2A/2B -> Part 3 -> Final Assembly; op='get_status' to inspect locked master parts & millimeter seam anchors; op='record_part' to save an iteration version/seams; op='lock_part' to freeze an approved part as an immutable master anchor; op='split_part' to subdivide any complex part further when quality drops; op='compare_sheet' to stitch a side-by-side 'Left: Reference Art (optional part zoom) | Right: Sculpted Part' PNG and attach it to vision.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "op": {
+                    "type": "string",
+                    "enum": ["init_plan", "get_status", "record_part", "lock_part", "split_part", "compare_sheet"],
+                },
+                "asset_name": {"type": "string", "description": "Asset identifier e.g. iron_knight_v9"},
+                "asset_kind": {"type": "string", "enum": ["character", "landmark", "prop"], "description": "Asset preset for init_plan"},
+                "part_id": {"type": "string", "description": "Part id e.g. part_1_head, part_2a_pauldrons_gorget"},
+                "reference_image": {"type": "string", "description": "Project-relative or snapshot reference art image path"},
+                "target_height": {"type": "number", "description": "Optional real-world height target in meters/studs"},
+                "palette_notes": {"type": "string", "description": "Material/weathering palette rules locked across all parts"},
+                "custom_parts": {"type": "array", "items": {"type": "object"}, "description": "Optional custom part list for init_plan"},
+                "sub_parts": {"type": "array", "items": {"type": "object"}, "description": "2+ finer sub-parts for op='split_part'"},
+                "blend_path": {"type": "string"},
+                "glb_path": {"type": "string"},
+                "render_path": {"type": "string", "description": "Part 4-view / close-up render PNG path"},
+                "out_path": {"type": "string", "description": "Optional output path for op='compare_sheet'"},
+                "ref_crop_box": {
+                    "type": "array",
+                    "items": {"type": "number"},
+                    "description": "Optional normalized [u1, v1, u2, v2] crop box on reference image to zoom in on this exact part",
+                },
+                "seam_anchors": {"type": "object", "description": "Exact seam coordinates/radii dict e.g. {'neck_ring': {'center':[0,0,1.72],'radius':0.095}}"},
+                "dimensions": {"type": "array", "items": {"type": "number"}, "description": "[dx, dy, dz] part bounds"},
+                "tris": {"type": "integer"},
+                "qa_passed": {"type": "boolean"},
+                "notes": {"type": "string"},
+            },
+            "required": ["op"],
         },
     },
     {
@@ -429,29 +497,35 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     },
     {
         "name": "studio_scene_graph",
-        "description": "AI-NATIVE FIRST CHOICE before placing or editing scene layouts: export compact JSON Spatial Graph of live Roblox Studio (exact AABBs of existing buildings, 7x7 terrain elevation+slope grid, Lighting/Atmosphere params, and mathematically collision-free openZones). Never guess coordinates from pixels when you can query the exact spatial graph.",
+        "description": "AI-NATIVE FIRST CHOICE before placing or editing scene layouts: export compact JSON Spatial Graph of live Roblox Studio (exact AABBs, NxN elevation+slope grid, multi-hit penetrating verticalLayers for bridges/overhangs/multi-story floors, Lighting params, openZones) AND optionally render a top-down Elevation Contour + X/Z Cross-Section Profile PNG for visual height judgment.",
         "parameters": {
             "type": "object",
             "properties": {
                 "focus_center": {"type": "array", "items": {"type": "number"}, "description": "Optional [x,y,z] center (defaults to camera focus)"},
                 "focus_radius": {"type": "number", "description": "Search radius in studs (default 280)"},
                 "max_objects": {"type": "integer", "description": "Max major occupied AABBs (default 80)"},
-                "grid_n": {"type": "integer", "description": "Terrain sample grid resolution NxN (3..11, default 7)"},
+                "grid_n": {"type": "integer", "description": "Terrain sample grid resolution NxN (3..20, default 10)"},
+                "render_contour": {"type": "boolean", "description": "Render top-down elevation contour heatmap + X/Z height cross-sections PNG and attach to vision (default true)"},
             },
         },
     },
     {
         "name": "studio_apply_scene_patch",
-        "description": "AI-NATIVE ATOMIC BATCH MUTATOR: apply declarative Lighting/Atmosphere tuning + batch spatial ops (`ground_align`, `move_transform`, `restyle`, `place_clone`, `scatter_poisson`) inside ONE atomic ChangeHistoryService transaction with automatic raycast grounding, collision avoidance against finished buildings, and Poisson biome scatter.",
+        "description": "AI-NATIVE ATOMIC BATCH MUTATOR: apply declarative Lighting/Atmosphere tuning + batch spatial ops (`ground_align`, `move_transform`, `restyle`, `place_clone`, `scatter_poisson`, `scatter_clusters`) inside ONE atomic ChangeHistoryService transaction with 5-point bottom-corner raycast grounding, multi-layer targetY vertical surface support, optional slope foundation plinth (`autoFoundation`), road corridor keep-out (`roadCorridors`), and 3-tier ecological cluster placement.",
         "parameters": {
             "type": "object",
             "properties": {
                 "label": {"type": "string", "description": "Undo recording label"},
                 "lighting": {"type": "object", "description": "Optional Lighting/Atmosphere/ColorCorrection declarative patch"},
+                "roadCorridors": {
+                    "type": "array",
+                    "items": {"type": "array", "items": {"type": "number"}},
+                    "description": "Optional road keep-out corridors [[x1,z1,x2,z2,width], ...] automatically avoided by placement/scatter",
+                },
                 "ops": {
                     "type": "array",
                     "items": {"type": "object"},
-                    "description": "List of ops: {op:'ground_align'|'move_transform'|'restyle'|'place_clone'|'scatter_poisson', ...}",
+                    "description": "List of ops: {op:'ground_align'|'move_transform'|'restyle'|'place_clone'|'scatter_poisson'|'scatter_clusters', targetY?, autoFoundation?, facePoint?, ...}",
                 },
             },
         },
@@ -483,13 +557,16 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     },
     {
         "name": "qa_check_model",
-        "description": "Run 3D asset preflight check (.glb / .gltf) against the active game platform budget (Roblox default: <= 20k tris, watertight manifold, <= 1 material per mesh, <= 4 bone weights, textures <= 1024px, pivot near origin). Checks one file if path is set, or scans all project assets.",
+        "description": "Run 3D asset preflight check (.glb / .gltf / .fbx / .obj / .stl / .blend) against active platform budgets (Roblox default: <= 20k tris or <= 4k with accessory=true, watertight manifold, <= 1 material per mesh, <= 4 bone weights, textures <= 1024px, doubleSided/metallic traps). Set deep_audit=true on a target path to run headless Blender BMesh/BVHTree round-trip audit (catches inside-out shells, inward winding, z-fighting, floating fragments, unapplied/negative scale).",
         "parameters": {
             "type": "object",
             "properties": {
-                "path": {"type": "string", "description": "Optional project-relative .glb/.gltf path; omit to scan all project models"},
+                "path": {"type": "string", "description": "Optional project-relative model path (.glb/.gltf/.fbx/.obj/.stl/.blend); omit to batch-scan all GLB/glTF"},
                 "max_triangles": {"type": "integer", "description": "Optional custom triangle budget override"},
                 "max_texture_side": {"type": "integer", "description": "Optional max texture side px override"},
+                "deep_audit": {"type": "boolean", "description": "Run headless Blender BMesh/BVHTree round-trip audit on single model (default false; auto-enabled for .fbx/.obj/.stl/.blend)"},
+                "accessory": {"type": "boolean", "description": "Enforce Roblox 4,000-triangle accessory budget"},
+                "ground_z": {"type": "number", "description": "Optional ground plane Z height for floor-resting assembly gap/floating check"},
             },
         },
     },
@@ -508,6 +585,44 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "name": "qa_check_ui",
         "description": "Run multi-screen responsive UI audit across Desktop (1280x720), iPhone Landscape (844x390), iPhone Portrait (390x844), and iPad (1024x768). Detects out-of-bounds clipping, overlapping buttons, tiny touch targets (<38px), topbar/notch collisions, and ResetOnSpawn pitfalls; generates a 4-device wireframe proof image when Studio is online.",
         "parameters": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "generate_concept_art",
+        "description": "Use the active model's native image generation capability to create consistent single-view or multi-angle concept art (or expand 1 existing reference image into matching Front/Side/Back/Top/Overview angles via image-to-image), auto-saving to docs/design/concepts/ and pushing directly onto the user's infinite canvas.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "subject": {"type": "string", "description": "Short clear asset/map subject name (e.g. '哥特石桥' / '暗黑守夜骑士' / '海岸火山副本')"},
+                "style_prompt": {"type": "string", "description": "Visual art direction, materials, lighting, elevation & silhouette details"},
+                "domain": {
+                    "type": "string",
+                    "enum": ["character_outfit", "scene_prop_foliage", "map_level", "ui_hud"],
+                    "description": "Workflow domain controlling the multi-angle template",
+                },
+                "sub_track": {"type": "string", "description": "Optional sub-track: humanoid_outfit, creature_monster, hard_surface, foliage_organic"},
+                "mode": {
+                    "type": "string",
+                    "enum": ["single", "multiview", "expand_angles"],
+                    "description": "single=hero angle only; multiview=full synchronized multi-angle set + 2x2 sheet; expand_angles=keep existing reference_image as anchor and generate the remaining consistent angles",
+                },
+                "reference_image": {"type": "string", "description": "Optional existing reference image path to anchor style/silhouette when expanding angles"},
+                "angles": {"type": "array", "items": {"type": "string"}, "description": "Optional explicit angle keys to generate"},
+            },
+            "required": ["subject"],
+        },
+    },
+    {
+        "name": "find_reference_art",
+        "description": "Automatically scan the infinite canvas and project files (docs/design, references, concept, assets) to locate matching single or multi-angle reference concept art for a target asset/map without requiring the user to drag it into chat; optionally produces a 2D elevation/depth cue map.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Target asset or map description/keywords"},
+                "domain": {"type": "string", "description": "Active workflow domain (character_outfit / scene_prop_foliage / map_level / ui_hud)"},
+                "analyze_depth": {"type": "boolean", "description": "Generate 2D depth/elevation visual cue heatmap for the matched reference image (default false)"},
+            },
+            "required": ["query"],
+        },
     },
     {
         "name": "ask_user",
@@ -554,6 +669,7 @@ READ_ONLY_TOOL_NAMES: frozenset[str] = frozenset(
         "studio_capture_snapshot",
         "studio_evidence_packet",
         "qa_check_ui",
+        "find_reference_art",
         "ask_user",
     }
 )
@@ -601,10 +717,18 @@ class LocalToolExecutor:
         project_kind: str = "roblox",
         reference_camera: dict[str, Any] | None = None,
         reference_image: Path | None = None,
+        reference_multiview: list[dict[str, Any]] | None = None,
+        db: Any = None,
+        engine_cfg: dict[str, Any] | None = None,
+        active_provider: str = "",
+        active_model: str = "",
         worker_manager: Any = None,
         desktop_uia: Any = None,
         read_only: bool = False,
         allow_studio: bool = True,
+        on_visual_progress: Any = None,
+        evolution_run_id: str = "",
+        evolution_title: str = "",
     ):
         self.project_id = project_id
         self.project_root = project_root.resolve()
@@ -612,16 +736,32 @@ class LocalToolExecutor:
         self.studio_bridge = studio_bridge
         self.reference_camera = reference_camera
         self.reference_image = reference_image
+        self.reference_multiview = list(reference_multiview or [])
+        self.db = db
+        self.engine_cfg = engine_cfg or {}
+        self.active_provider = active_provider
+        self.active_model = active_model
         self.worker_manager = worker_manager
         self.desktop_uia = desktop_uia
         self.read_only = bool(read_only)
         self.allow_studio = bool(allow_studio)
+        self.on_visual_progress = on_visual_progress
+        self.evolution_run_id = evolution_run_id or f"evo_{uuid.uuid4().hex[:8]}"
+        self.evolution_title = (evolution_title or "").strip()[:60]
+        self.evolution_kind: str = "map"
+        self.evolution_steps: list[dict[str, Any]] = []
+        self._evolution_before_captured = False
+        self._last_live_progress_ts = 0.0
         self.studio_touched = False
         self.studio_mutated = False
         self.studio_disconnected = False
         self.studio_disconnect_error = ""
         self.code_touched_files: list[str] = []
+        self.remote_scripts_touched: list[str] = []
+        self.touched_model_paths: list[str] = []
         self.model_touched = False
+        self.deep_model_audited = False
+        self.security_verified = False
         self.motion_verified = False
         self.gameplay_verified = False
         self.gameplay_passed: bool | None = None
@@ -630,6 +770,7 @@ class LocalToolExecutor:
         self.loop_exhausted = False
         self.pending_decision: dict[str, Any] | None = None
         self.pending_vision_images: list[tuple[Path, str]] = []
+        self.concept_art_payloads: list[dict[str, Any]] = []
         self.latest_visual_kind: str = ""
         self.latest_snapshot_payload: dict[str, Any] | None = None
         self.latest_isolation_result: dict[str, Any] | None = None
@@ -637,6 +778,31 @@ class LocalToolExecutor:
         self.latest_gameplay_result: dict[str, Any] | None = None
         self.latest_render_path: Path | None = None
         self.archived_luau_scripts: list[str] = []
+
+    def _track_script_file(self, rel_path: str, content: str = "") -> None:
+        if rel_path not in self.code_touched_files:
+            self.code_touched_files.append(rel_path)
+        low = rel_path.lower()
+        if low.endswith((".luau", ".lua")) and (
+            "remote" in low
+            or "server" in low
+            or any(tok in content for tok in ("OnServerEvent", "OnServerInvoke", "RemoteEvent", "RemoteFunction"))
+        ):
+            if rel_path not in self.remote_scripts_touched:
+                self.remote_scripts_touched.append(rel_path)
+
+    def _track_model_path(self, raw_path: str | None) -> None:
+        if not raw_path:
+            return
+        try:
+            p = _safe_project_path(self.project_root, str(raw_path))
+            if p.suffix.lower() in (".glb", ".gltf", ".fbx", ".obj", ".stl", ".blend"):
+                rel = p.relative_to(self.project_root).as_posix()
+                if rel not in self.touched_model_paths:
+                    self.touched_model_paths.append(rel)
+                self.deep_model_audited = False
+        except Exception:
+            pass
 
     def _record_studio_disconnect(self, err: Any) -> bool:
         if _is_studio_disconnect_error(err):
@@ -686,6 +852,179 @@ class LocalToolExecutor:
         self.pending_vision_images.clear()
         return imgs
 
+    def seed_before_frame(self, image_url: str, label: str = "初始状态", kind: str = "map") -> None:
+        if not image_url or self._evolution_before_captured:
+            return
+        self._evolution_before_captured = True
+        self.evolution_kind = kind or self.evolution_kind
+        self.evolution_steps.append(
+            {
+                "index": 0,
+                "phase": "before",
+                "kind": self.evolution_kind,
+                "label": label,
+                "imageUrl": image_url,
+                "modelPath": "",
+                "ts": time.time(),
+            }
+        )
+
+    async def emit_visual_progress(
+        self,
+        *,
+        phase: str = "step",
+        kind: str = "map",
+        label: str = "",
+        image_path: str | Path | None = None,
+        image_url: str = "",
+        model_path: str = "",
+    ) -> dict[str, Any] | None:
+        resolved_url = image_url
+        if not resolved_url and image_path:
+            try:
+                p = Path(image_path)
+                if p.is_file():
+                    resolved_url = await asyncio.to_thread(
+                        save_progress_frame_from_path,
+                        self.project_id,
+                        self.evolution_run_id,
+                        p,
+                        f"{phase}_{len(self.evolution_steps)}",
+                    )
+            except Exception:
+                resolved_url = ""
+        if not resolved_url and not model_path:
+            return None
+        if kind:
+            self.evolution_kind = kind
+        step_entry = {
+            "index": len(self.evolution_steps),
+            "phase": phase,
+            "kind": self.evolution_kind,
+            "label": label or ("初始状态" if phase == "before" else ("最终效果" if phase == "final" else f"演进步骤 #{len(self.evolution_steps)}")),
+            "imageUrl": resolved_url,
+            "modelPath": model_path or (self.touched_model_paths[-1] if self.touched_model_paths else ""),
+            "ts": time.time(),
+        }
+        # Avoid back-to-back duplicate URLs unless a model hot-reloaded
+        if (
+            self.evolution_steps
+            and resolved_url
+            and self.evolution_steps[-1].get("imageUrl") == resolved_url
+            and not model_path
+            and phase != "final"
+        ):
+            return self.evolution_steps[-1]
+        self.evolution_steps.append(step_entry)
+        if phase == "before":
+            self._evolution_before_captured = True
+        if self.on_visual_progress:
+            try:
+                img_steps = [s for s in self.evolution_steps if s.get("imageUrl")]
+                before_u = img_steps[0]["imageUrl"] if img_steps else ""
+                after_u = img_steps[-1]["imageUrl"] if img_steps else ""
+                await self.on_visual_progress(
+                    {
+                        "type": "visual_progress",
+                        "runId": self.evolution_run_id,
+                        "projectId": self.project_id,
+                        "title": self.evolution_title or "实时制作演进",
+                        "phase": phase,
+                        "kind": self.evolution_kind,
+                        "step": step_entry,
+                        "steps": list(self.evolution_steps[-24:]),
+                        "beforeUrl": before_u,
+                        "afterUrl": after_u,
+                        "modelPath": step_entry["modelPath"],
+                    }
+                )
+            except Exception:
+                pass
+        return step_entry
+
+    async def _ensure_before_studio_frame(self, label: str = "修改前初始实机") -> None:
+        if self._evolution_before_captured or not self.allow_studio or self.studio_disconnected:
+            return
+        self._evolution_before_captured = True
+        tmp_png: Path | None = None
+        try:
+            QUICK_FRAMES_DIR.mkdir(parents=True, exist_ok=True)
+            tmp_png = QUICK_FRAMES_DIR / f"evo_b_{uuid.uuid4().hex[:8]}.png"
+            await asyncio.wait_for(self.studio_bridge.capture_image(tmp_png), timeout=8.0)
+            if tmp_png.is_file():
+                await self.emit_visual_progress(phase="before", kind="map", label=label, image_path=tmp_png)
+        except Exception:
+            pass
+        finally:
+            if tmp_png and tmp_png.is_file():
+                try:
+                    tmp_png.unlink()
+                except OSError:
+                    pass
+
+    async def _maybe_capture_live_studio_step(self, label: str = "实时改动进度") -> None:
+        if not self.allow_studio or self.studio_disconnected:
+            return
+        now = time.time()
+        if now - self._last_live_progress_ts < 3.2:
+            return
+        self._last_live_progress_ts = now
+        tmp_png: Path | None = None
+        try:
+            QUICK_FRAMES_DIR.mkdir(parents=True, exist_ok=True)
+            tmp_png = QUICK_FRAMES_DIR / f"evo_s_{uuid.uuid4().hex[:8]}.png"
+            await asyncio.wait_for(self.studio_bridge.capture_image(tmp_png), timeout=8.0)
+            if tmp_png.is_file():
+                await self.emit_visual_progress(phase="step", kind=self.evolution_kind, label=label, image_path=tmp_png)
+        except Exception:
+            pass
+        finally:
+            if tmp_png and tmp_png.is_file():
+                try:
+                    tmp_png.unlink()
+                except OSError:
+                    pass
+
+    async def finalize_evolution(
+        self,
+        *,
+        final_image_url: str = "",
+        final_image_path: str | Path | None = None,
+        final_model_path: str = "",
+        label: str = "最终结果",
+    ) -> dict[str, Any] | None:
+        mpath = final_model_path or (self.touched_model_paths[-1] if self.touched_model_paths else "")
+        if final_image_url or final_image_path or mpath:
+            await self.emit_visual_progress(
+                phase="final",
+                kind="model" if (self.model_touched and not self.studio_mutated) else self.evolution_kind,
+                label=label,
+                image_path=final_image_path,
+                image_url=final_image_url,
+                model_path=mpath,
+            )
+        img_steps = [s for s in self.evolution_steps if s.get("imageUrl")]
+        if len(img_steps) < 2 and not mpath:
+            return None
+        record = {
+            "runId": self.evolution_run_id,
+            "projectId": self.project_id,
+            "title": self.evolution_title or "实时制作演进",
+            "kind": self.evolution_kind,
+            "modelPath": mpath,
+            "beforeUrl": img_steps[0]["imageUrl"] if img_steps else "",
+            "afterUrl": img_steps[-1]["imageUrl"] if img_steps else "",
+            "beforeLabel": img_steps[0].get("label") or "初始状态" if img_steps else "初始状态",
+            "afterLabel": img_steps[-1].get("label") or "最终结果" if img_steps else "最终结果",
+            "steps": list(self.evolution_steps[-24:]),
+            "createdAt": time.strftime("%Y-%m-%d %H:%M:%S"),
+        }
+        try:
+            await asyncio.to_thread(save_evolution_record, self.project_id, record)
+        except Exception:
+            pass
+        return record
+
     async def execute(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
         if self.read_only and name not in READ_ONLY_TOOL_NAMES:
             return {
@@ -720,16 +1059,25 @@ class LocalToolExecutor:
             for child in sorted(p.iterdir(), key=lambda c: (not c.is_dir(), c.name.lower()))[:120]:
                 if child.name in (".git", "node_modules", "__pycache__"):
                     continue
-                items.append({"name": child.name, "isDir": child.is_dir(), "size": child.stat().st_size if child.is_file() else 0})
+                try:
+                    is_d = child.is_dir()
+                    sz = child.stat().st_size if (not is_d and child.is_file()) else 0
+                except OSError:
+                    continue
+                items.append({"name": child.name, "isDir": is_d, "size": sz})
             return {"ok": True, "path": str(p), "items": items}
 
         if name == "read_file":
             p = _safe_project_path(self.project_root, str(args["path"]))
-            lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
+            raw_bytes = p.read_bytes()
+            truncated_bytes = len(raw_bytes) > 512_000
+            lines = raw_bytes[:512_000].decode("utf-8", errors="replace").splitlines()
             start = max(1, int(args.get("start_line") or 1))
             end = min(len(lines), int(args.get("end_line") or min(len(lines), start + 240)))
             snippet = "\n".join(f"{i}: {lines[i - 1]}" for i in range(start, end + 1))
-            return {"ok": True, "path": str(p), "totalLines": len(lines), "content": snippet}
+            if len(snippet) > 16_000:
+                snippet = snippet[:16_000] + "\n... (content truncated at 16KB; narrow start_line/end_line)"
+            return {"ok": True, "path": str(p), "totalLines": len(lines), "truncated": truncated_bytes, "content": snippet}
 
         if name == "read_image":
             p = _safe_image_path(self.project_root, str(args["path"]))
@@ -754,32 +1102,35 @@ class LocalToolExecutor:
         if name == "write_file":
             p = _safe_project_path(self.project_root, str(args["path"]))
             p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_text(str(args["content"]), encoding="utf-8")
+            content_s = str(args["content"])
+            p.write_text(content_s, encoding="utf-8")
             rel_s = p.relative_to(self.project_root).as_posix()
-            if rel_s not in self.code_touched_files:
-                self.code_touched_files.append(rel_s)
+            self._track_script_file(rel_s, content_s)
             return {"ok": True, "path": str(p), "bytes": p.stat().st_size}
 
         if name == "edit_file":
             p = _safe_project_path(self.project_root, str(args["path"]))
-            text = p.read_text(encoding="utf-8")
+            text = p.read_text(encoding="utf-8-sig")
             target = str(args["target"])
             if target not in text:
                 return {"ok": False, "error": "Target text not found in file."}
             updated = text.replace(target, str(args["replacement"]), 1)
-            p.write_text(updated, encoding="utf-8")
+            tmp_p = p.with_name(f".{p.name}.{uuid.uuid4().hex[:6]}.tmp")
+            tmp_p.write_text(updated, encoding="utf-8")
+            tmp_p.replace(p)
             rel_s = p.relative_to(self.project_root).as_posix()
-            if rel_s not in self.code_touched_files:
-                self.code_touched_files.append(rel_s)
+            self._track_script_file(rel_s, updated)
             return {"ok": True, "path": str(p)}
 
         if name == "studio_execute_luau":
             script_src = str(args["script"])
+            mutated = _is_mutating_luau(script_src)
+            if mutated:
+                await self._ensure_before_studio_frame("修改前初始实机")
             res = await self.studio_bridge.execute_luau(script_src)
             luau_err = _detect_luau_error(res)
             if luau_err:
                 return {"ok": False, "error": luau_err, "result": res}
-            mutated = _is_mutating_luau(script_src)
             archived_path = ""
             if mutated:
                 self.studio_touched = True
@@ -787,12 +1138,47 @@ class LocalToolExecutor:
                 # Any mutation invalidates earlier pre-edit snapshots so post-edit capture is mandatory
                 self.visual_verified = False
                 archived_path = self._archive_mutating_luau(script_src)
+                await self._maybe_capture_live_studio_step(f"场景修改 #{len(self.evolution_steps)}")
             out = {"ok": True, "mutated": mutated, "result": res}
             if archived_path:
                 out["archivedScript"] = archived_path
             return out
 
         if name == "studio_capture_snapshot":
+            if bool(args.get("multi_angle", False)):
+                ma = await capture_studio_multi_angle_snapshots(
+                    self.studio_bridge,
+                    self.project_id,
+                    title=str(args.get("title") or "多角度实机总览"),
+                    target_path=str(args.get("target_path") or ""),
+                    reference_camera=self.reference_camera,
+                    reference_image=self.reference_image,
+                    angles=args.get("angles") if isinstance(args.get("angles"), list) else None,
+                    scope=str(args.get("scope") or "sector"),
+                )
+                self.latest_snapshot_payload = ma["sheet_payload"]
+                self.latest_visual_kind = "snapshot"
+                self.visual_verified = True
+                self._queue_vision_image(ma["sheet_payload"]["image_path"], ma["sheet_payload"]["title"])
+                if ma.get("compare_path"):
+                    self._queue_vision_image(ma["compare_path"], "效果图 vs 实机对照板")
+                await self.emit_visual_progress(
+                    phase="step",
+                    kind="map",
+                    label=str(args.get("title") or "四视角实机进展"),
+                    image_path=ma.get("hero_path") or ma["sheet_payload"]["image_path"],
+                )
+                return {
+                    "ok": True,
+                    "multiAngle": True,
+                    "snapshot_id": ma["sheet_payload"]["snapshot_id"],
+                    "image_path": ma["sheet_payload"]["image_path"],
+                    "compare_path": ma.get("compare_path") or "",
+                    "angleCount": len(ma.get("view_payloads") or []),
+                    "angles": [v["angleKey"] for v in (ma.get("view_payloads") or [])],
+                    "sectorInfo": ma.get("sector_info") or {},
+                    "visionAttached": True,
+                }
             preset = str(args.get("preset") or ("reference_match" if self.reference_camera else "current"))
             restore_cam = self.reference_camera if (preset == "reference_match" and self.reference_camera) else None
             snap = await capture_studio_spatial_snapshot(
@@ -807,6 +1193,12 @@ class LocalToolExecutor:
             self.latest_visual_kind = "snapshot"
             self.visual_verified = True
             self._queue_vision_image(snap["image_path"], snap.get("title") or "实机快照")
+            await self.emit_visual_progress(
+                phase="step",
+                kind="map",
+                label=str(snap.get("title") or "实机快照"),
+                image_path=snap["image_path"],
+            )
             return {
                 "ok": True,
                 "snapshot_id": snap["snapshot_id"],
@@ -854,6 +1246,7 @@ class LocalToolExecutor:
                 frame_count=int(args.get("frame_count") or 8),
                 interval_sec=float(args.get("interval_sec") or 0.18),
                 in_playtest=bool(args.get("in_playtest", False)),
+                dual_angle=bool(args.get("dual_angle", False)),
                 title=str(args.get("title") or ""),
             )
             self.latest_motion_result = mot
@@ -862,6 +1255,12 @@ class LocalToolExecutor:
             self.motion_verified = True
             self.visual_verified = True
             self._queue_vision_image(mot["sheet_payload"]["image_path"], "动作关键帧分解图")
+            await self.emit_visual_progress(
+                phase="step",
+                kind="effect",
+                label=str(args.get("title") or "动效与动作演进"),
+                image_path=mot["anim_payload"]["image_path"],
+            )
             return {
                 "ok": True,
                 "anim_snapshot_id": mot["anim_payload"]["snapshot_id"],
@@ -892,6 +1291,12 @@ class LocalToolExecutor:
             self.gameplay_errors = list(gp.get("errors") or [])
             self.visual_verified = True
             self._queue_vision_image(gp["sheet_payload"]["image_path"], "Playtest 实机分帧图")
+            await self.emit_visual_progress(
+                phase="step",
+                kind="effect",
+                label="Playtest 实机效果演进",
+                image_path=gp["anim_payload"]["image_path"],
+            )
             return {
                 "ok": True,
                 "passed": gp["passed"],
@@ -906,9 +1311,8 @@ class LocalToolExecutor:
         if name == "studio_sync_script":
             p = _safe_project_path(self.project_root, str(args["local_path"]))
             rel_s = p.relative_to(self.project_root).as_posix()
-            if rel_s not in self.code_touched_files:
-                self.code_touched_files.append(rel_s)
             src = p.read_text(encoding="utf-8-sig")
+            self._track_script_file(rel_s, src)
             luau = build_luau_sync_script(
                 [
                     {
@@ -926,7 +1330,13 @@ class LocalToolExecutor:
             self.studio_touched = True
             self.studio_mutated = True
             self.visual_verified = False
-            return {"ok": True, "result": res}
+            out_sync: dict[str, Any] = {"ok": True, "result": res}
+            if str(args.get("instance_type") or "") == "ModuleScript":
+                out_sync["editModeCacheHint"] = (
+                    "提示：Roblox Studio Edit 模式会缓存已 require() 的 ModuleScript。"
+                    "若要在 Edit 模式立即执行脚本验证刚同步的模块，请先用 `local tmp = mod:Clone(); local m = require(tmp); tmp:Destroy()` 绕过旧缓存。"
+                )
+            return out_sync
 
         if name == "studio_save_place":
             if hasattr(self.studio_bridge, "save_place"):
@@ -937,32 +1347,216 @@ class LocalToolExecutor:
             return {"ok": True, "saved": True, "raw": str(res)[:300]}
 
         if name in ("sculta_eval", "forma_eval"):
+            out_mesh_arg = str(args.get("out_mesh") or "").strip() or None
+            render_png_arg = str(args.get("render_png") or "").strip() or None
+            if out_mesh_arg:
+                _safe_project_path(self.project_root, out_mesh_arg)
+            if render_png_arg:
+                _safe_project_path(self.project_root, render_png_arg)
             res = await asyncio.to_thread(
                 run_sculta_eval,
                 self.project_root,
                 code=args.get("code"),
-                out_mesh=args.get("out_mesh"),
-                render_png=args.get("render_png"),
+                out_mesh=out_mesh_arg,
+                render_png=render_png_arg,
             )
             if res.get("ok"):
                 self.model_touched = True
+                self._track_model_path(out_mesh_arg)
             if res.get("render_png"):
                 self.latest_render_path = Path(res["render_png"])
                 self.latest_visual_kind = "render"
                 self.visual_verified = True
                 self._queue_vision_image(res["render_png"], "Sculta 3D 渲染预览")
+            if res.get("ok"):
+                await self.emit_visual_progress(
+                    phase="before" if not self.evolution_steps else "step",
+                    kind="model",
+                    label=f"3D 建模演进 #{len(self.evolution_steps) + 1}",
+                    image_path=res.get("render_png"),
+                    model_path=self.touched_model_paths[-1] if self.touched_model_paths else "",
+                )
             return res
 
         if name == "blender_run":
+            script_path_arg = str(args.get("script_path") or "").strip() or None
+            blend_file_arg = str(args.get("blend_file") or "").strip() or None
+            if script_path_arg:
+                _safe_project_path(self.project_root, script_path_arg)
+            if blend_file_arg:
+                _safe_project_path(self.project_root, blend_file_arg)
+            before_ts = time.time() - 1.0
             res = await asyncio.to_thread(
                 run_blender_script,
                 self.project_root,
-                script_path=args.get("script_path"),
+                script_path=script_path_arg,
                 code=args.get("code"),
+                blend_file=blend_file_arg,
+                factory_startup=bool(args.get("factory_startup", True)),
             )
             if res.get("ok"):
                 self.model_touched = True
+                newest_model = ""
+                newest_model_mt = -1.0
+                newest_render: Path | None = None
+                newest_render_mt = -1.0
+                # Detect newly exported/updated 3D assets (deduplicated roots, pick highest mtime!)
+                try:
+                    for sub_dir in ("assets", "docs/proof"):
+                        d_p = self.project_root / sub_dir
+                        if not d_p.is_dir():
+                            continue
+                        for f in d_p.rglob("*"):
+                            if not f.is_file():
+                                continue
+                            try:
+                                mt = f.stat().st_mtime
+                            except OSError:
+                                continue
+                            if mt < before_ts:
+                                continue
+                            suf = f.suffix.lower()
+                            if suf in (".glb", ".fbx", ".obj"):
+                                self._track_model_path(str(f))
+                                if suf == ".glb" and mt >= newest_model_mt:
+                                    newest_model_mt = mt
+                                    newest_model = f.relative_to(self.project_root).as_posix()
+                            elif suf in (".png", ".webp"):
+                                low_f = f.as_posix().lower()
+                                if ("render" in low_f or "preview" in low_f or "sheet" in low_f) and mt >= newest_render_mt:
+                                    newest_render_mt = mt
+                                    newest_render = f
+                    if newest_render is not None:
+                        self.latest_render_path = newest_render
+                        self.latest_visual_kind = "render"
+                        self.visual_verified = True
+                except OSError:
+                    pass
+                await self.emit_visual_progress(
+                    phase="before" if not self.evolution_steps else "step",
+                    kind="model",
+                    label=f"Blender 建模演进 #{len(self.evolution_steps) + 1}",
+                    image_path=newest_render,
+                    model_path=newest_model or (self.touched_model_paths[-1] if self.touched_model_paths else ""),
+                )
             return res
+
+        if name == "model_part_sculpt":
+            op = str(args.get("op") or "").strip().lower()
+            asset_name = str(args.get("asset_name") or "").strip()
+            if op == "get_status":
+                return load_part_manifest(self.project_root, asset_name)
+            if not asset_name:
+                return {"ok": False, "error": f"model_part_sculpt op={op!r} requires `asset_name`."}
+            if op == "init_plan":
+                ref_raw = str(args.get("reference_image") or "")
+                if not ref_raw and self.reference_image and self.reference_image.is_file():
+                    ref_raw = str(self.reference_image)
+                th = args.get("target_height")
+                return init_part_sculpt_plan(
+                    self.project_root,
+                    asset_name,
+                    asset_kind=str(args.get("asset_kind") or "character"),
+                    reference_image=ref_raw,
+                    target_height=float(th) if th is not None else None,
+                    palette_notes=str(args.get("palette_notes") or ""),
+                    custom_parts=args.get("custom_parts") if isinstance(args.get("custom_parts"), list) else None,
+                )
+            part_id = str(args.get("part_id") or "").strip()
+            if not part_id:
+                return {"ok": False, "error": f"model_part_sculpt op={op!r} requires `part_id`."}
+            if op in ("record_part", "lock_part"):
+                res_p = record_or_lock_part(
+                    self.project_root,
+                    asset_name,
+                    part_id,
+                    blend_path=str(args.get("blend_path") or ""),
+                    glb_path=str(args.get("glb_path") or ""),
+                    render_path=str(args.get("render_path") or ""),
+                    seam_anchors=args.get("seam_anchors") if isinstance(args.get("seam_anchors"), dict) else None,
+                    dimensions=args.get("dimensions") if isinstance(args.get("dimensions"), list) else None,
+                    tris=int(args["tris"]) if args.get("tris") is not None else None,
+                    qa_passed=bool(args["qa_passed"]) if args.get("qa_passed") is not None else None,
+                    notes=str(args.get("notes") or ""),
+                    lock=(op == "lock_part"),
+                )
+                if res_p.get("ok"):
+                    self.model_touched = True
+                    if args.get("glb_path"):
+                        self._track_model_path(str(args.get("glb_path")))
+                return res_p
+            if op == "split_part":
+                return split_part_in_plan(
+                    self.project_root,
+                    asset_name,
+                    part_id,
+                    args.get("sub_parts") if isinstance(args.get("sub_parts"), list) else [],
+                )
+            if op == "compare_sheet":
+                ref_raw = str(args.get("reference_image") or "").strip()
+                manifest_res = load_part_manifest(self.project_root, asset_name)
+                part_title = part_id
+                ver_label = "v1"
+                if manifest_res.get("ok"):
+                    mf = manifest_res["manifest"]
+                    if not ref_raw:
+                        ref_raw = str(mf.get("referenceImage") or "")
+                    found_p = next((p for p in (mf.get("parts") or []) if isinstance(p, dict) and p.get("id") == part_id), None)
+                    if found_p:
+                        part_title = str(found_p.get("title") or part_id)
+                        ver_label = f"v{max(1, int(found_p.get('version') or 1))}"
+                if not ref_raw and self.reference_image and self.reference_image.is_file():
+                    ref_raw = str(self.reference_image)
+                if not ref_raw:
+                    return {"ok": False, "error": "compare_sheet requires `reference_image` (or a locked project reference image)."}
+                ref_p = _safe_image_path(self.project_root, ref_raw)
+                part_render_raw = str(args.get("render_path") or "").strip()
+                if not part_render_raw:
+                    return {"ok": False, "error": "compare_sheet requires `render_path` (the sculpted part's rendered PNG)."}
+                part_render_p = _safe_image_path(self.project_root, part_render_raw)
+                out_raw = str(args.get("out_path") or "").strip()
+                if out_raw:
+                    out_p = _safe_project_path(self.project_root, out_raw)
+                else:
+                    slug = sanitize_asset_slug(asset_name)
+                    out_p = _safe_project_path(
+                        self.project_root,
+                        f"assets/src/{slug}/renders/{part_id}_{ver_label}_compare.png",
+                    )
+                crop_box = args.get("ref_crop_box") if isinstance(args.get("ref_crop_box"), list) else None
+                saved_p = await asyncio.to_thread(
+                    render_part_comparison_sheet,
+                    ref_p,
+                    part_render_p,
+                    out_p,
+                    part_title=part_title,
+                    version=ver_label,
+                    ref_crop_box=crop_box,
+                )
+                rel_saved = saved_p.relative_to(self.project_root).as_posix()
+                if manifest_res.get("ok"):
+                    record_or_lock_part(
+                        self.project_root,
+                        asset_name,
+                        part_id,
+                        render_path=part_render_p.relative_to(self.project_root).as_posix() if self.project_root in part_render_p.parents else str(part_render_p),
+                        comparison_path=rel_saved,
+                        lock=False,
+                    )
+                self.model_touched = True
+                self.latest_render_path = saved_p
+                self.latest_visual_kind = "render"
+                self.visual_verified = True
+                self._queue_vision_image(saved_p, f"分件并排对比 · {part_title} ({ver_label})")
+                return {
+                    "ok": True,
+                    "comparisonPath": rel_saved,
+                    "absolutePath": str(saved_p),
+                    "partTitle": part_title,
+                    "version": ver_label,
+                    "visionAttached": True,
+                }
+            return {"ok": False, "error": f"Unknown model_part_sculpt op: {op}"}
 
         if name == "inspect_glb":
             p = _safe_project_path(self.project_root, str(args["path"]))
@@ -1032,13 +1626,23 @@ class LocalToolExecutor:
             )
 
         if name == "studio_scene_graph":
-            return await export_scene_spatial_graph(
+            contour_out: Path | None = None
+            if bool(args.get("render_contour", True)):
+                contour_dir = SNAPSHOTS_DIR / self.project_id
+                contour_dir.mkdir(parents=True, exist_ok=True)
+                contour_out = contour_dir / f"snapelev_{uuid.uuid4().hex[:8]}.png"
+            res_sg = await export_scene_spatial_graph(
                 self.studio_bridge,
                 focus_center=args.get("focus_center") if isinstance(args.get("focus_center"), list) else None,
                 focus_radius=float(args.get("focus_radius") or 280.0),
                 max_objects=int(args.get("max_objects") or 80),
-                grid_n=int(args.get("grid_n") or 7),
+                grid_n=int(args.get("grid_n") or 10),
+                out_contour_path=contour_out,
             )
+            if res_sg.get("elevationContourPath"):
+                self._queue_vision_image(res_sg["elevationContourPath"], "地形高程等高线与纵横剖面图")
+                res_sg["visionAttached"] = True
+            return res_sg
 
         if name == "studio_apply_scene_patch":
             res = await apply_declarative_scene_patch(self.studio_bridge, args)
@@ -1083,21 +1687,127 @@ class LocalToolExecutor:
 
         if name == "qa_check_model":
             adapter = get_platform_adapter(self.project_kind)
-            return await adapter.check_model(
+            gz = args.get("ground_z")
+            is_deep = bool(args.get("deep_audit", False))
+            res_m = await adapter.check_model(
                 self.project_root,
                 rel_path=str(args.get("path") or ""),
                 max_triangles=int(args["max_triangles"]) if args.get("max_triangles") else None,
                 max_texture_side=int(args["max_texture_side"]) if args.get("max_texture_side") else None,
+                deep_audit=is_deep,
+                accessory=bool(args.get("accessory", False)),
+                ground_z=float(gz) if gz is not None else None,
             )
+            effective_deep = bool(
+                is_deep
+                or res_m.get("deepAudit")
+                or res_m.get("blenderAudit")
+                or bool(args.get("accessory", False))
+                or gz is not None
+            )
+            if effective_deep and res_m.get("passed"):
+                self.deep_model_audited = True
+            return res_m
 
         if name == "qa_check_security":
             adapter = get_platform_adapter(self.project_kind)
-            return await adapter.check_security(
+            res_sec = await adapter.check_security(
                 self.studio_bridge,
                 self.project_root,
                 max_remotes=int(args.get("max_remotes") or 24),
                 stop_after=bool(args.get("stop_after", True)),
             )
+            if res_sec.get("ok"):
+                self.security_verified = bool(res_sec.get("passed", False))
+            return res_sec
+
+        if name == "generate_concept_art":
+            ref_raw = str(args.get("reference_image") or "").strip()
+            ref_p: Path | None = None
+            if ref_raw:
+                ref_p = _safe_image_path(self.project_root, ref_raw)
+            elif str(args.get("mode") or "") == "expand_angles" and self.reference_image and self.reference_image.is_file():
+                ref_p = self.reference_image
+            res_gen = await generate_multiview_concept_art(
+                project_id=self.project_id,
+                project_root=self.project_root,
+                subject=str(args.get("subject") or "游戏资产"),
+                style_prompt=str(args.get("style_prompt") or ""),
+                domain=str(args.get("domain") or "scene_prop_foliage"),
+                sub_track=str(args.get("sub_track") or ""),
+                mode=str(args.get("mode") or "multiview"),
+                reference_image=ref_p,
+                angles=args.get("angles") if isinstance(args.get("angles"), list) else None,
+                engine_cfg=self.engine_cfg,
+                active_provider=self.active_provider,
+                active_model=self.active_model,
+            )
+            if res_gen.get("ok"):
+                if res_gen.get("primaryPath"):
+                    p_ref = Path(res_gen["primaryPath"])
+                    if p_ref.is_file():
+                        self.reference_image = p_ref
+                for vp in res_gen.get("viewPayloads") or []:
+                    self.concept_art_payloads.append(vp)
+                sheet_pl = res_gen.get("sheetPayload")
+                if isinstance(sheet_pl, dict):
+                    self.concept_art_payloads.append(sheet_pl)
+                    self.latest_snapshot_payload = sheet_pl
+                    self._queue_vision_image(sheet_pl["image_path"], sheet_pl["title"])
+                elif res_gen.get("viewPayloads"):
+                    v0 = res_gen["viewPayloads"][0]
+                    self.latest_snapshot_payload = v0
+                    self._queue_vision_image(v0["image_path"], v0["title"])
+                self.latest_visual_kind = "render"
+                self.visual_verified = True
+                return {
+                    "ok": True,
+                    "groupId": res_gen["groupId"],
+                    "templateKey": res_gen["templateKey"],
+                    "model": res_gen["model"],
+                    "primaryRel": res_gen["primaryRel"],
+                    "sheetRel": res_gen.get("sheetRel") or "",
+                    "viewCount": len(res_gen.get("viewPayloads") or []),
+                    "angles": [{"angle": v["angle"], "label": v["angle_label"], "path": v["project_rel"]} for v in (res_gen.get("viewPayloads") or [])],
+                    "partialErrors": res_gen.get("partialErrors") or [],
+                    "visionAttached": True,
+                }
+            return res_gen
+
+        if name == "find_reference_art":
+            found = discover_reference_images(
+                db=self.db,
+                project_id=self.project_id,
+                project_root=self.project_root,
+                user_text=str(args.get("query") or ""),
+                domain=str(args.get("domain") or "scene_prop_foliage"),
+                map_director_ref=self.reference_image,
+            )
+            out_find: dict[str, Any] = {
+                "ok": True,
+                "found": found["primaryPath"] is not None,
+                "sourceTier": found["sourceTier"],
+                "reason": found["reason"],
+                "primaryRel": found["primaryRel"],
+                "primaryPath": str(found["primaryPath"]) if found["primaryPath"] else "",
+                "multiViewAngles": [
+                    {"angle": v["angle"], "label": v["label"], "rel": v["rel"], "path": str(v["path"])}
+                    for v in (found.get("multiViewPaths") or [])
+                ],
+                "ambiguousCandidates": found.get("ambiguousCandidates") or [],
+            }
+            if found["primaryPath"] is not None:
+                self.reference_image = found["primaryPath"]
+                self.reference_multiview = found.get("multiViewPaths") or []
+                self._queue_vision_image(found["primaryPath"], f"自动命中效果图 · {found['primaryRel']}")
+                out_find["visionAttached"] = True
+                if bool(args.get("analyze_depth", False)):
+                    d_out = SNAPSHOTS_DIR / self.project_id / f"snapdepth_{uuid.uuid4().hex[:8]}.png"
+                    d_res = await asyncio.to_thread(analyze_reference_elevation_and_depth, found["primaryPath"], d_out)
+                    out_find["depthAnalysis"] = d_res
+                    if d_res.get("depthMapPath"):
+                        self._queue_vision_image(d_res["depthMapPath"], "效果图深度与高低差分析图")
+            return out_find
 
         if name == "qa_check_ui":
             adapter = get_platform_adapter(self.project_kind)

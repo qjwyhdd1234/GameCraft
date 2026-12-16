@@ -8,6 +8,7 @@ runtime security probe.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 from collections import defaultdict
 import io
@@ -629,6 +630,40 @@ def check_model_preflight(
             }
         )
 
+    # AI-Mesh / glTF material traps: doubleSided masking holes & unmapped metallicFactor=1.0 chrome blowout
+    double_sided_mats = [
+        str(m.get("name") or f"mat_{i}")
+        for i, m in enumerate(materials)
+        if isinstance(m, dict) and m.get("doubleSided") is True
+    ]
+    if double_sided_mats:
+        issues.append(
+            {
+                "severity": "warning",
+                "code": "double_sided_material",
+                "message": f"材质启用了 doubleSided（{', '.join(double_sided_mats[:3])}），可能掩盖破洞或反转法线。",
+                "hint": "请关闭 doubleSided 并在 Blender 用显式封口/Solidify 加厚修复开边，避免导入引擎后漏光透空。",
+            }
+        )
+
+    full_metal_unmapped = []
+    for i, m in enumerate(materials):
+        if not isinstance(m, dict):
+            continue
+        pbr = m.get("pbrMetallicRoughness") if isinstance(m.get("pbrMetallicRoughness"), dict) else {}
+        mf = pbr.get("metallicFactor")
+        if mf is not None and float(mf) >= 0.99 and not pbr.get("metallicRoughnessTexture"):
+            full_metal_unmapped.append(str(m.get("name") or f"mat_{i}"))
+    if full_metal_unmapped:
+        issues.append(
+            {
+                "severity": "warning",
+                "code": "full_metallic_without_map",
+                "message": f"材质 `{', '.join(full_metal_unmapped[:3])}` 的 metallicFactor=1.0 且缺少金属度贴图（常见 AI 坯体通病）。",
+                "hint": "非纯金属部位请将 Metallic 归 0，金属与非金属混用部位请烘焙独立 MetalnessMap，防止进引擎变漆黑/塑料反光。",
+            }
+        )
+
     errors_count = sum(1 for i in issues if i["severity"] == "error")
     warnings_count = sum(1 for i in issues if i["severity"] == "warning")
     passed = errors_count == 0
@@ -691,6 +726,175 @@ def check_model_preflight(
     }
 
 
+def _blender_audit_to_preflight(
+    project_root: Path,
+    target: Path,
+    *,
+    platform: str,
+    display_path: str,
+    max_triangles: int | None = None,
+    accessory: bool = False,
+    ground_z: float | None = None,
+) -> dict[str, Any]:
+    """Run headless Blender mesh_qa_audit.py and wrap findings into standard preflight schema."""
+    from ..blender_runner import run_blender_mesh_qa
+
+    pid = normalize_platform_id(platform)
+    budget = get_platform_budget(pid)
+    prof = "roblox" if pid == "roblox" else "game"
+    is_blend = target.suffix.lower() == ".blend"
+    bres = run_blender_mesh_qa(
+        project_root,
+        model_path=None if is_blend else target,
+        blend_file=target if is_blend else None,
+        profile=prof,
+        accessory=accessory,
+        max_tris=max_triangles,
+        ground_z=ground_z,
+    )
+    if not bres.get("ok"):
+        return {
+            "ok": True,
+            "passed": False,
+            "platform": pid,
+            "path": display_path,
+            "metrics": {"blenderAuditAvailable": bool(bres.get("available", False))},
+            "issues": [
+                {
+                    "severity": "error",
+                    "code": "blender_mesh_qa_failed",
+                    "message": f"Blender 深度拓扑体检执行失败：{bres.get('error', 'unknown')}",
+                    "hint": "请确认已安装 Blender 5.x 且模型文件可正常导入。",
+                }
+            ],
+            "errorCount": 1,
+            "warningCount": 0,
+            "summary": f"[{budget['displayName']}] {display_path} · Blender 深度体检失败",
+            "fixPrompt": f"模型 `{display_path}` 在 Blender 深度回读验收时失败（{bres.get('error', '')}），请排查导出格式与拓扑后重试。",
+        }
+
+    rep = bres.get("report") or {}
+    issues: list[dict[str, Any]] = []
+    for msg in rep.get("errors") or []:
+        issues.append({"severity": "error", "code": "blender_qa_error", "message": str(msg)})
+    for msg in rep.get("warnings") or []:
+        issues.append({"severity": "warning", "code": "blender_qa_warning", "message": str(msg)})
+    for msg in rep.get("skipped") or []:
+        issues.append({"severity": "error", "code": "blender_qa_skipped", "message": f"未完成校验：{msg}"})
+
+    err_n = sum(1 for i in issues if i["severity"] == "error")
+    warn_n = sum(1 for i in issues if i["severity"] == "warning")
+    passed = bool(rep.get("pass", False)) and err_n == 0
+    total_tris = int(rep.get("total_tris") or 0)
+    per_obj = rep.get("per_object") if isinstance(rep.get("per_object"), dict) else {}
+
+    summary = (
+        f"[{budget['displayName']} · Blender 深度回读] {display_path} · "
+        + ("通过" if passed else f"不通过（{err_n} 项阻断）")
+        + f" · {total_tris:,} 面 · {len(per_obj)} 对象"
+        + (f" · {warn_n} 警" if warn_n else "")
+    )
+    fix_prompt = ""
+    if issues:
+        lines = "\n".join(f"- [{i['severity'].upper()}] {i['message']}" for i in issues[:15])
+        fix_prompt = (
+            f"请修复模型 `{display_path}` 的 Blender 深度拓扑/法线/悬空体检问题，重新导出后调用 "
+            f"`qa_check_model(path=\"{display_path}\", deep_audit=True)` 复验直至 0 Error：\n{lines}"
+        )
+    return {
+        "ok": True,
+        "passed": passed,
+        "platform": pid,
+        "path": display_path,
+        "metrics": {
+            "triangles": total_tris,
+            "meshCount": len(per_obj),
+            "diagonal": rep.get("diagonal"),
+            "blenderAudit": rep,
+        },
+        "issues": issues,
+        "errorCount": err_n,
+        "warningCount": warn_n,
+        "summary": summary,
+        "fixPrompt": fix_prompt,
+    }
+
+
+def _merge_blender_deep_audit(
+    single: dict[str, Any],
+    project_root: Path,
+    target: Path,
+    *,
+    platform: str,
+    max_triangles: int | None = None,
+    accessory: bool = False,
+    ground_z: float | None = None,
+) -> dict[str, Any]:
+    """Augment fast pure-Python GLB preflight with deterministic Blender BMesh/BVHTree checks."""
+    from ..blender_runner import run_blender_mesh_qa
+
+    pid = normalize_platform_id(platform)
+    prof = "roblox" if pid == "roblox" else "game"
+    bres = run_blender_mesh_qa(
+        project_root,
+        model_path=target,
+        profile=prof,
+        accessory=accessory,
+        max_tris=max_triangles,
+        ground_z=ground_z,
+    )
+    metrics = dict(single.get("metrics") or {})
+    if not bres.get("ok"):
+        metrics["blenderAuditAvailable"] = bool(bres.get("available", False))
+        metrics["blenderAuditNote"] = str(bres.get("error") or "Blender 不可用，已跳过深度回读")[:200]
+        single["metrics"] = metrics
+        return single
+
+    rep = bres.get("report") or {}
+    metrics["blenderAuditAvailable"] = True
+    metrics["blenderAudit"] = rep
+    single["metrics"] = metrics
+
+    issues = list(single.get("issues") or [])
+    existing_codes = {str(i.get("code") or "") for i in issues}
+    for msg in rep.get("errors") or []:
+        mstr = str(msg)
+        # Avoid double-counting open boundary / tri cap if pure-Python layer already raised it
+        if "open boundary" in mstr.lower() and "open_mesh_not_watertight" in existing_codes:
+            continue
+        if "exceeds budget" in mstr.lower() and "triangle_budget_exceeded" in existing_codes:
+            continue
+        issues.append({"severity": "error", "code": "blender_qa_error", "message": f"[Blender深度体检] {mstr}"})
+    for msg in rep.get("warnings") or []:
+        mstr = str(msg)
+        if "non-manifold" in mstr.lower() and "non_manifold_edges" in existing_codes:
+            continue
+        issues.append({"severity": "warning", "code": "blender_qa_warning", "message": f"[Blender深度体检] {mstr}"})
+    for msg in rep.get("skipped") or []:
+        issues.append({"severity": "error", "code": "blender_qa_skipped", "message": f"[Blender深度体检] 未完成校验：{msg}"})
+
+    err_n = sum(1 for i in issues if i["severity"] == "error")
+    warn_n = sum(1 for i in issues if i["severity"] == "warning")
+    single["issues"] = issues
+    single["errorCount"] = err_n
+    single["warningCount"] = warn_n
+    single["passed"] = err_n == 0 and bool(rep.get("pass", True))
+    if not single["passed"] and "通过" in str(single.get("summary") or "") and "不通过" not in str(single.get("summary") or ""):
+        single["summary"] = str(single["summary"]).replace("通过", f"不通过（深度体检 {err_n} 项阻断）", 1)
+    elif single["passed"]:
+        single["summary"] = f"{single.get('summary', '')} · Blender深度回读通过"
+    if issues:
+        issue_lines = "\n".join(
+            f"- [{i['severity'].upper()}] {i['message']}" + (f"（建议：{i['hint']}）" if i.get("hint") else "")
+            for i in issues
+        )
+        single["fixPrompt"] = (
+            f"请按 {get_platform_budget(pid)['displayName']} 3D 入库标准修复模型 `{single['path']}` 的以下问题，"
+            f"修复后重新导出并再次调用 `qa_check_model(path=\"{single['path']}\", deep_audit=True)` 验证通过：\n{issue_lines}"
+        )
+    return single
+
+
 def check_project_models(
     project_root: Path,
     *,
@@ -698,6 +902,9 @@ def check_project_models(
     rel_path: str = "",
     max_triangles: int | None = None,
     max_texture_side: int | None = None,
+    deep_audit: bool = False,
+    accessory: bool = False,
+    ground_z: float | None = None,
     limit: int = 40,
 ) -> dict[str, Any]:
     """Check one model (if rel_path is set) or batch-scan project GLB/glTF assets."""
@@ -709,13 +916,37 @@ def check_project_models(
         target = (project_root / clean).resolve()
         if target != root_res and root_res not in target.parents:
             raise PermissionError(f"Path outside project root: {rel_path}")
-        single = check_model_preflight(
-            target,
-            platform=pid,
-            max_triangles=max_triangles,
-            max_texture_side=max_texture_side,
-            display_path=clean,
-        )
+        if not target.is_file():
+            single = check_model_preflight(target, platform=pid, display_path=clean)
+        elif target.suffix.lower() in (".fbx", ".obj", ".stl", ".blend"):
+            single = _blender_audit_to_preflight(
+                project_root,
+                target,
+                platform=pid,
+                display_path=clean,
+                max_triangles=max_triangles,
+                accessory=accessory,
+                ground_z=ground_z,
+            )
+        else:
+            effective_max_tris = max_triangles or (4000 if (accessory and pid == "roblox") else None)
+            single = check_model_preflight(
+                target,
+                platform=pid,
+                max_triangles=effective_max_tris,
+                max_texture_side=max_texture_side,
+                display_path=clean,
+            )
+            if deep_audit or accessory or ground_z is not None:
+                single = _merge_blender_deep_audit(
+                    single,
+                    project_root,
+                    target,
+                    platform=pid,
+                    max_triangles=effective_max_tris,
+                    accessory=accessory,
+                    ground_z=ground_z,
+                )
         single["mode"] = "single"
         single["models"] = [single]
         single["totalModels"] = 1
@@ -953,13 +1184,20 @@ class BasePlatformAdapter:
         rel_path: str = "",
         max_triangles: int | None = None,
         max_texture_side: int | None = None,
+        deep_audit: bool = False,
+        accessory: bool = False,
+        ground_z: float | None = None,
     ) -> dict[str, Any]:
-        return check_project_models(
+        return await asyncio.to_thread(
+            check_project_models,
             project_root,
             platform=self.platform_id,
             rel_path=rel_path,
             max_triangles=max_triangles,
             max_texture_side=max_texture_side,
+            deep_audit=deep_audit,
+            accessory=accessory,
+            ground_z=ground_z,
         )
 
     async def check_security(

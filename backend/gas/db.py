@@ -29,6 +29,7 @@ class StudioDB:
         con = sqlite3.connect(str(self.path), timeout=15.0)
         con.row_factory = sqlite3.Row
         con.execute("PRAGMA busy_timeout=15000")
+        con.execute("PRAGMA synchronous=NORMAL")
         return con
 
     def _init_schema(self) -> None:
@@ -98,6 +99,10 @@ class StudioDB:
                     created_at TEXT NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS idx_checkpoints_project ON checkpoints(project_id, created_at);
+                CREATE INDEX IF NOT EXISTS idx_checkpoints_session ON checkpoints(session_id, created_at);
+                CREATE INDEX IF NOT EXISTS idx_picks_snapshot ON spatial_picks(snapshot_id, created_at);
+                CREATE INDEX IF NOT EXISTS idx_sessions_project ON sessions(project_id, updated_at);
+                CREATE INDEX IF NOT EXISTS idx_messages_snapshot ON messages(snapshot_id);
                 CREATE TABLE IF NOT EXISTS session_memory (
                     session_id TEXT PRIMARY KEY,
                     project_id TEXT NOT NULL,
@@ -186,6 +191,8 @@ class StudioDB:
             con.execute("DELETE FROM messages WHERE session_id = ?", (session_id,))
             con.execute("DELETE FROM session_memory WHERE session_id = ?", (session_id,))
             con.execute("DELETE FROM run_journal WHERE session_id = ?", (session_id,))
+            con.execute("DELETE FROM checkpoints WHERE session_id = ?", (session_id,))
+            con.execute("UPDATE snapshots SET session_id = '' WHERE session_id = ?", (session_id,))
             con.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
             con.commit()
 
@@ -224,12 +231,20 @@ class StudioDB:
             con.commit()
         return self.get_message(mid)  # type: ignore[return-value]
 
+    def _safe_json(self, raw: Any, default: Any) -> Any:
+        if not raw:
+            return default
+        try:
+            return json.loads(raw)
+        except (TypeError, ValueError):
+            return default
+
     def _hydrate_message(self, row: sqlite3.Row) -> dict[str, Any]:
         d = dict(row)
         d.pop("_rid", None)
-        d["tool_events"] = json.loads(d.pop("tool_events_json") or "[]")
-        d["pick_ids"] = json.loads(d.pop("pick_ids_json") or "[]")
-        d["meta"] = json.loads(d.pop("meta_json", "{}") or "{}")
+        d["tool_events"] = self._safe_json(d.pop("tool_events_json", "[]"), [])
+        d["pick_ids"] = self._safe_json(d.pop("pick_ids_json", "[]"), [])
+        d["meta"] = self._safe_json(d.pop("meta_json", "{}"), {})
         return d
 
     def get_message(self, message_id: str) -> dict[str, Any] | None:
@@ -324,11 +339,18 @@ class StudioDB:
         return [self._hydrate_snapshot(r) for r in rows]
 
     def delete_snapshot(self, snapshot_id: str) -> dict[str, Any] | None:
-        snap = self.get_snapshot(snapshot_id)
-        if not snap:
-            return None
-        picks = self.list_picks(snapshot_id)
         with closing(self._connect()) as con:
+            con.execute("BEGIN IMMEDIATE")
+            srow = con.execute("SELECT * FROM snapshots WHERE id = ?", (snapshot_id,)).fetchone()
+            if not srow:
+                con.rollback()
+                return None
+            snap = self._hydrate_snapshot(srow)
+            prows = con.execute(
+                "SELECT * FROM spatial_picks WHERE snapshot_id = ? ORDER BY created_at DESC",
+                (snapshot_id,),
+            ).fetchall()
+            picks = [self._hydrate_pick(r) for r in prows]
             con.execute("DELETE FROM spatial_picks WHERE snapshot_id = ?", (snapshot_id,))
             con.execute("UPDATE snapshots SET parent_snapshot_id = '' WHERE parent_snapshot_id = ?", (snapshot_id,))
             con.execute("UPDATE messages SET snapshot_id = '' WHERE snapshot_id = ?", (snapshot_id,))

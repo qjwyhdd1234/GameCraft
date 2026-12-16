@@ -1,7 +1,7 @@
 {
-  "version": "1.0.5",
+  "version": "1.0.6",
   "repo": "https://gitcode.com/qjwyhdd/dreamcraft-studio",
   "branch": "main",
-  "publishedAt": "2026-12-15",
-  "notes": "造梦工坊 v1.0.5：Antigravity 风格对话与富文本 Markdown 排版（表格/提示卡/语法高亮/极简步骤轨与底部指标条）、持续模式 3 阶段提速与视觉截图压缩折叠、Studio 断连急停与每阶段即时存盘防丢档、Playtest 基线差量校验、参考图自动兜底、全功能手动停止与多平台 QA 门禁。"
+  "publishedAt": "2026-12-16",
+  "notes": "造梦工坊 v1.0.6：全身体检消除前后端隐形隐患（StudioMCP 跨任务关闭泄漏、Blender/Forma 管道缓冲死锁、冷启动窗口竞态、/api/snapshots 实机图接口、更新器安全防护与参数还原）；极速问答低延迟通道与静态提示词瘦身（-65%）、CLI 同工种续聊去重、Anthropic 双缓存断点与 60Hz 流式渲染提速；8 大工种分轨工作流、4 级参考图雷达、全板块固定半径多视角环拍与画布内嵌实时微调/前后对比滑帘。"
 }

@@ -125,14 +125,14 @@ class TestGitCodeUpdater(unittest.TestCase):
 
             async def get(self, url, **kwargs):
                 if "raw/version.json" in url:
-                    return _FakeResponse(200, {"version": "1.0.5", "notes": "热修复版本"})
+                    return _FakeResponse(200, {"version": "9.9.9", "notes": "热修复版本"})
                 return _FakeResponse(404, {})
 
         with mock.patch("gas.engines.updater.create_async_http_client", return_value=_MockClient()):
             res = asyncio.run(check_for_updates(repo_url="https://gitcode.com/alice/dreamcraft-studio"))
             self.assertTrue(res["ok"])
             self.assertTrue(res["hasUpdate"])
-            self.assertEqual(res["latestVersion"], "1.0.5")
+            self.assertEqual(res["latestVersion"], "9.9.9")
             self.assertEqual(res["source"], "gitcode_manifest")
 
     def test_updater_fastapi_status_endpoint(self) -> None:

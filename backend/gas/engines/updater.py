@@ -240,10 +240,22 @@ def _build_auth_headers(provider: str, token: str) -> dict[str, str]:
     return headers
 
 
-def select_platform_asset(assets: list[dict[str, Any]], platform_name: str = sys.platform) -> dict[str, Any] | None:
-    """Pick best downloadable release asset for the current OS."""
+def select_platform_asset(
+    assets: list[dict[str, Any]],
+    platform_name: str = sys.platform,
+    machine: str | None = None,
+) -> dict[str, Any] | None:
+    """Pick best downloadable release asset for the current OS (preferring matching CPU arch on macOS)."""
     if not assets:
         return None
+    import platform as _plat
+
+    if machine is None:
+        mach = _plat.machine().lower() if sys.platform == platform_name else ""
+    else:
+        mach = machine.lower()
+    is_arm = "arm" in mach or "aarch64" in mach
+    is_x64 = any(k in mach for k in ("x86_64", "amd64", "x64", "i386", "i686"))
 
     def _score(asset: dict[str, Any]) -> int:
         name = str(asset.get("name") or "").lower()
@@ -263,14 +275,19 @@ def select_platform_asset(assets: list[dict[str, Any]], platform_name: str = sys
         if platform_name == "darwin":
             if any(k in name for k in ("win", "windows", ".exe", "linux", "appimage")):
                 return -100
-            if name.endswith(".dmg") and any(k in name for k in ("arm64", "m4", "apple", "mac")):
-                return 110
+            has_arm_tag = any(k in name for k in ("arm64", "aarch64", "m4", "apple"))
+            has_x64_tag = any(k in name for k in ("x86_64", "x64", "amd64", "intel"))
+            arch_match = (is_arm and has_arm_tag) or (is_x64 and has_x64_tag)
+            arch_mismatch = (is_arm and has_x64_tag and not has_arm_tag) or (is_x64 and has_arm_tag and not has_x64_tag)
+            bonus = 10 if arch_match else (-20 if arch_mismatch else 0)
+            if name.endswith(".dmg") and (has_arm_tag or has_x64_tag or "mac" in name or "darwin" in name):
+                return 110 + bonus
             if name.endswith(".dmg"):
-                return 100
-            if name.endswith(".zip") and any(k in name for k in ("mac", "darwin", "arm64", "m4")):
-                return 90
+                return 100 + bonus
+            if name.endswith(".zip") and (has_arm_tag or has_x64_tag or "mac" in name or "darwin" in name):
+                return 90 + bonus
             if name.endswith(".zip"):
-                return 40
+                return 40 + bonus
             return 10
         if "linux" in name:
             return 80
@@ -282,10 +299,13 @@ def select_platform_asset(assets: list[dict[str, Any]], platform_name: str = sys
     return None
 
 
-def _determine_apply_mode(asset_name: str, download_url: str) -> str:
+def _determine_apply_mode(asset_name: str, download_url: str, *, is_source_archive: bool = False) -> str:
     is_frozen = bool(getattr(sys, "frozen", False))
     if not is_frozen and _source_repo_root() is not None:
         return "git_pull"
+    if is_frozen and is_source_archive:
+        # Never overwrite a frozen binary app directory with a raw Git source archive zip!
+        return "browser"
     lower = (asset_name or download_url or "").lower()
     if sys.platform == "win32":
         if lower.endswith(".zip"):
@@ -400,9 +420,11 @@ async def check_for_updates(
             asset_name = str(picked.get("name") or "") if picked else ""
             asset_size = int(picked.get("size") or 0) if picked else 0
             dl_url = str(picked.get("browser_download_url") or picked.get("download_url") or "") if picked else ""
+            is_src_archive = False
             if not dl_url and tag:
                 dl_url = f"{canonical}/archive/refs/tags/{tag}.zip"
                 asset_name = f"{repo}-{tag}.zip"
+                is_src_archive = True
             rel_html = str(release_obj.get("html_url") or f"{canonical}/releases")
             return {
                 **base_res,
@@ -417,7 +439,7 @@ async def check_for_updates(
                 "assetName": asset_name,
                 "assetSize": asset_size,
                 "downloadUrl": dl_url,
-                "applyMode": _determine_apply_mode(asset_name, dl_url),
+                "applyMode": _determine_apply_mode(asset_name, dl_url, is_source_archive=is_src_archive),
                 "error": "",
             }
 
@@ -622,26 +644,43 @@ class UpdateManager:
             async with create_async_http_client(
                 timeout=httpx.Timeout(20.0, read=120.0),
                 target_url=dl_url,
-                follow_redirects=True,
+                follow_redirects=False,
             ) as client:
-                async with client.stream("GET", dl_url, headers=headers) as resp:
-                    if resp.status_code != 200:
-                        raise RuntimeError(f"下载失败：HTTP {resp.status_code}")
-                    total = int(resp.headers.get("Content-Length") or check_res.get("assetSize") or 0)
-                    done = 0
-                    with open(tmp_file, "wb") as fh:
-                        async for chunk in resp.aiter_bytes(chunk_size=131072):
-                            if not chunk:
-                                continue
-                            fh.write(chunk)
-                            done += len(chunk)
-                            pct = int(min(99, round(done * 100 / total))) if total > 0 else 0
-                            self._set(
-                                downloadedBytes=done,
-                                totalBytes=total,
-                                progressPct=pct,
-                                message=f"正在下载 {asset_name} ({done / 1048576:.1f} MB)",
-                            )
+                cur_url = dl_url
+                cur_headers = dict(headers)
+                origin_host = urlparse(dl_url).netloc.lower()
+                for _redir in range(6):
+                    async with client.stream("GET", cur_url, headers=cur_headers) as resp:
+                        if resp.status_code in (301, 302, 303, 307, 308) and resp.headers.get("location"):
+                            nxt = resp.headers["location"]
+                            if nxt.startswith("/"):
+                                pu = urlparse(cur_url)
+                                nxt = f"{pu.scheme}://{pu.netloc}{nxt}"
+                            # Strip private auth tokens when redirected to third-party OSS/S3 CDN
+                            if urlparse(nxt).netloc.lower() != origin_host:
+                                cur_headers = {"User-Agent": cur_headers.get("User-Agent", "DreamcraftStudio-Updater/1.0")}
+                            cur_url = nxt
+                            continue
+                        if resp.status_code != 200:
+                            raise RuntimeError(f"下载失败：HTTP {resp.status_code}")
+                        total = int(resp.headers.get("Content-Length") or check_res.get("assetSize") or 0)
+                        done = 0
+                        with open(tmp_file, "wb") as fh:
+                            async for chunk in resp.aiter_bytes(chunk_size=131072):
+                                if not chunk:
+                                    continue
+                                fh.write(chunk)
+                                done += len(chunk)
+                                pct = int(min(99, round(done * 100 / total))) if total > 0 else 0
+                                self._set(
+                                    downloadedBytes=done,
+                                    totalBytes=total,
+                                    progressPct=pct,
+                                    message=f"正在下载 {asset_name} ({done / 1048576:.1f} MB)",
+                                )
+                        break
+                else:
+                    raise RuntimeError("下载重定向次数过多。")
 
             if not tmp_file.is_file() or tmp_file.stat().st_size < 1024:
                 raise RuntimeError("下载的安装包为空或损坏。")
@@ -686,6 +725,11 @@ class UpdateManager:
             )
             raise
         except Exception as exc:
+            if tmp_file is not None and tmp_file.exists():
+                try:
+                    tmp_file.unlink()
+                except OSError:
+                    pass
             self._set(status="error", error=str(exc), message=f"更新失败：{exc}", canRestart=False)
 
     async def _apply_git_pull(self, branch: str) -> None:
@@ -760,8 +804,9 @@ class UpdateManager:
             if entry and entry.is_file():
                 if sys.platform == "win32":
                     bat = UPDATES_DIR / "relaunch_source.cmd"
+                    # Use ping delay instead of timeout.exe (timeout.exe fails immediately under DETACHED_PROCESS!)
                     bat.write_text(
-                        f'@echo off\r\nchcp 65001 >nul\r\ntimeout /t 2 /nobreak >nul\r\nstart "" "{sys.executable}" "{entry}"\r\n',
+                        f'@echo off\r\nchcp 65001 >nul\r\nping -n 3 127.0.0.1 >nul\r\nstart "" "{sys.executable}" "{entry}"\r\n',
                         encoding="utf-8",
                     )
                     subprocess.Popen(
@@ -784,12 +829,14 @@ class UpdateManager:
         elif apply_mode == "windows_zip" and sys.platform == "win32" and staged_dir is not None and staged_dir.is_dir():
             exe_path = Path(sys.executable).resolve()
             install_dir = exe_path.parent
-            # Locate root containing 造梦工坊.exe inside staged zip
-            src_root = staged_dir
+            # Locate root containing 造梦工坊.exe inside staged zip; refuse to overwrite binary dir with source zip!
+            src_root: Path | None = None
             for cand_exe in staged_dir.rglob("*.exe"):
                 if "造梦工坊" in cand_exe.name or "dreamcraft" in cand_exe.name.lower():
                     src_root = cand_exe.parent
                     break
+            if src_root is None:
+                return {"ok": False, "error": "解压后的更新包不含可执行文件（造梦工坊.exe），已中止覆盖以保护当前程序。"}
             bat = UPDATES_DIR / "apply_win_update.cmd"
             bat.write_text(
                 "\r\n".join(
@@ -798,7 +845,7 @@ class UpdateManager:
                         "chcp 65001 >nul",
                         ":waitloop",
                         f'tasklist /FI "PID eq {pid}" 2>nul | find "{pid}" >nul',
-                        "if not errorlevel 1 (timeout /t 1 /nobreak >nul & goto waitloop)",
+                        "if not errorlevel 1 (ping -n 2 127.0.0.1 >nul & goto waitloop)",
                         f'robocopy "{src_root}" "{install_dir}" /E /R:4 /W:1 /NFL /NDL /NJH /NJS >nul',
                         f'start "" "{exe_path}"',
                     ]

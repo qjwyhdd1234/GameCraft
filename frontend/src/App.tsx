@@ -37,6 +37,7 @@ import { MapBuilderWizard } from "./components/MapBuilderWizard";
 import { ModelViewer3D } from "./components/ModelViewer3D";
 import { PopoverMenu } from "./components/PopoverMenu";
 import { ProxyNodePopover } from "./components/ProxyNodePopover";
+import { QuickPeekTunerFloat } from "./components/QuickPeekTunerFloat";
 import { SettingsModal } from "./components/SettingsModal";
 import { Sidebar } from "./components/Sidebar";
 import { SpatialViewport } from "./components/SpatialViewport";
@@ -60,9 +61,12 @@ import type {
   NetworkProxyStatus,
   Session,
   Snapshot,
+  SpatialPick,
   UpdaterConfig,
   UpdaterState,
   UsageSnapshot,
+  VisualEvolutionRecord,
+  WorkflowDomainId,
   WorkflowSpeed,
   WorkflowStage,
   WorkerTask,
@@ -87,18 +91,32 @@ export default function App() {
   const [externalFilePath, setExternalFilePath] = useState<string | null>(null);
 
   const [attachedPicks, setAttachedPicks] = useState<AttachedPickDraft[]>([]);
+  const [externalRestorePick, setExternalRestorePick] = useState<{
+    pick: SpatialPick;
+    focusedPartPaths?: string[];
+    nonce: number;
+  } | null>(null);
   const [mentionedFiles, setMentionedFiles] = useState<string[]>([]);
   const [agentMode, setAgentMode] = useState<AgentMode>("agent");
   const [workflowSpeed, setWorkflowSpeed] = useState<WorkflowSpeed>("auto");
+  const [workflowDomain, setWorkflowDomain] = useState<WorkflowDomainId>("auto");
+  const [lastDetectedDomain, setLastDetectedDomain] = useState<{
+    id: WorkflowDomainId;
+    label: string;
+    shortLabel: string;
+    icon: string;
+  } | null>(null);
   const [modelCatalog, setModelCatalog] = useState<ModelCatalogGroup[]>([]);
   const [loadingCatalog, setLoadingCatalog] = useState(false);
 
   const [rightTab, setRightTab] = useState<RightTab>("spatial");
-  const [canvasKind, setCanvasKind] = useState<"design" | "asset">("design");
+  const [canvasKind, setCanvasKind] = useState<"design" | "asset" | "tuner">("design");
   const [drawerTab, setDrawerTab] = useState<DrawerTab>(null);
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [maximizeWorkbench, setMaximizeWorkbench] = useState(false);
   const [active3dModelPath, setActive3dModelPath] = useState<string | null>(null);
+  const [modelReloadTick, setModelReloadTick] = useState(0);
+  const [liveEvolution, setLiveEvolution] = useState<VisualEvolutionRecord | null>(null);
   const [diffBranch, setDiffBranch] = useState("");
   const [cmdOpen, setCmdOpen] = useState(false);
   const [isFramelessWin, setIsFramelessWin] = useState(false);
@@ -128,7 +146,19 @@ export default function App() {
   const [liveThinking, setLiveThinking] = useState("");
   const [liveTools, setLiveTools] = useState<LiveToolItem[]>([]);
   const [liveStages, setLiveStages] = useState<WorkflowStage[]>([]);
-  const [liveRoute, setLiveRoute] = useState<{ requested: string; resolved: string; microFast?: boolean; lane?: string; autoRouted?: boolean; reason?: string } | null>(null);
+  const [liveRoute, setLiveRoute] = useState<{
+    requested: string;
+    resolved: string;
+    microFast?: boolean;
+    lane?: string;
+    autoRouted?: boolean;
+    reason?: string;
+    domain?: WorkflowDomainId;
+    domainLabel?: string;
+    domainShortLabel?: string;
+    domainIcon?: string;
+    domainLocked?: boolean;
+  } | null>(null);
   const [liveGate, setLiveGate] = useState<{ status: string; kind: string; detail: string } | null>(null);
   const [liveCritic, setLiveCritic] = useState<{ score?: number; pass?: boolean; summary?: string } | null>(null);
   const [liveSteers, setLiveSteers] = useState<string[]>([]);
@@ -166,6 +196,13 @@ export default function App() {
   const [toastExiting, setToastExiting] = useState(false);
   const tokenBufRef = useRef<string>("");
   const tokenRafRef = useRef<number | null>(null);
+  const thinkingBufRef = useRef<string>("");
+  const thinkingRafRef = useRef<number | null>(null);
+  const wsBackoffRef = useRef<number>(1500);
+  const active3dModelPathRef = useRef<string>("");
+  active3dModelPathRef.current = active3dModelPath || "";
+  const workersInFlightRef = useRef<boolean>(false);
+  const usageInFlightRef = useRef<boolean>(false);
   const tabSpatialRef = useRef<HTMLButtonElement | null>(null);
   const tabCanvasRef = useRef<HTMLButtonElement | null>(null);
   const [tabIndicator, setTabIndicator] = useState<{ left: number; width: number; visible: boolean }>({
@@ -463,12 +500,30 @@ export default function App() {
       setNeedsYouCount(r.needsYouCount || 0);
       setWorkingCount(r.workingCount || 0);
     }).catch(() => {});
+    api.listEvolutions(activeProjectId, 4).then((r) => {
+      if (cancelled) return;
+      setLiveEvolution(r.evolutions?.[0] || null);
+    }).catch(() => {});
     return () => {
       cancelled = true;
     };
   }, [activeProjectId]);
 
   // System / Light / Dark Theme Synchronization + Windows DWM Sync
+  useEffect(() => {
+    const onShortcut = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === "t") {
+        e.preventDefault();
+        setDrawerTab(null);
+        setActive3dModelPath(null);
+        setRightTab("canvas");
+        setCanvasKind((cur) => (cur === "tuner" ? "design" : "tuner"));
+      }
+    };
+    window.addEventListener("keydown", onShortcut);
+    return () => window.removeEventListener("keydown", onShortcut);
+  }, []);
+
   const themePref: ThemePref = ((config?.ui?.theme as ThemePref) || "system");
   useEffect(() => {
     const mq = window.matchMedia("(prefers-color-scheme: dark)");
@@ -509,20 +564,35 @@ export default function App() {
   };
 
   const refreshWorkers = async (pid = activeProjectId) => {
+    if (workersInFlightRef.current || document.hidden) return;
+    workersInFlightRef.current = true;
     try {
       const r = await api.listWorkers(pid || undefined);
       if (pid && activeProjectIdRef.current !== pid) return;
-      setWorkers(r.workers || []);
-      setNeedsYouCount(r.needsYouCount || 0);
-      setWorkingCount(r.workingCount || 0);
-    } catch {}
+      const nextWorkers = r.workers || [];
+      const nextNeeds = r.needsYouCount || 0;
+      const nextWorking = r.workingCount || 0;
+      setWorkers((prev) =>
+        prev.length === nextWorkers.length && JSON.stringify(prev) === JSON.stringify(nextWorkers) ? prev : nextWorkers
+      );
+      setNeedsYouCount((prev) => (prev === nextNeeds ? prev : nextNeeds));
+      setWorkingCount((prev) => (prev === nextWorking ? prev : nextWorking));
+    } catch {
+    } finally {
+      workersInFlightRef.current = false;
+    }
   };
 
   const refreshUsage = async (force = false) => {
+    if (usageInFlightRef.current || (!force && document.hidden)) return;
+    usageInFlightRef.current = true;
     try {
       const u = await api.getUsage(force);
       setUsageSnap(u);
-    } catch {}
+    } catch {
+    } finally {
+      usageInFlightRef.current = false;
+    }
   };
 
   useEffect(() => {
@@ -552,33 +622,52 @@ export default function App() {
     }
   }, [sending, queuedPrompts.length, activeSession?.id]);
 
+  const resetLiveState = () => {
+    tokenBufRef.current = "";
+    if (tokenRafRef.current !== null) {
+      cancelAnimationFrame(tokenRafRef.current);
+      tokenRafRef.current = null;
+    }
+    thinkingBufRef.current = "";
+    if (thinkingRafRef.current !== null) {
+      cancelAnimationFrame(thinkingRafRef.current);
+      thinkingRafRef.current = null;
+    }
+    sendingRef.current = false;
+    setSending(false);
+    setLiveStatus("");
+    setLiveText("");
+    setLiveThinking("");
+    setLiveTools([]);
+    setLiveStages([]);
+    setLiveRoute(null);
+    setLiveGate(null);
+    setLiveCritic(null);
+    setLiveSteers([]);
+  };
+
+  // Load messages & reset live state ONLY when activeSession changes (NOT on every WS reconnect tick!)
   useEffect(() => {
     if (!activeSession) return;
     let cancelled = false;
     const sessId = activeSession.id;
-
-    const resetLive = () => {
-      tokenBufRef.current = "";
-      if (tokenRafRef.current !== null) {
-        cancelAnimationFrame(tokenRafRef.current);
-        tokenRafRef.current = null;
-      }
-      setSending(false);
-      setLiveStatus("");
-      setLiveText("");
-      setLiveThinking("");
-      setLiveTools([]);
-      setLiveStages([]);
-      setLiveRoute(null);
-      setLiveGate(null);
-      setLiveCritic(null);
-      setLiveSteers([]);
-    };
-    resetLive();
-
+    chatHttpOpRef.current?.cancel();
+    chatHttpOpRef.current = null;
+    wsBackoffRef.current = 1500;
+    resetLiveState();
     api.listMessages(sessId).then((res) => {
       if (!cancelled) setMessages(res.messages || []);
     }).catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [activeSession?.id]);
+
+  useEffect(() => {
+    if (!activeSession) return;
+    let cancelled = false;
+    const sessId = activeSession.id;
+    const resetLive = resetLiveState;
 
     if (wsRef.current) {
       wsRef.current.close();
@@ -586,6 +675,9 @@ export default function App() {
     }
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
     const ws = new WebSocket(`${proto}//${location.host}/ws/chat/${sessId}`);
+    ws.onopen = () => {
+      wsBackoffRef.current = 1500;
+    };
     ws.onmessage = (ev) => {
       if (cancelled) return;
       try {
@@ -594,7 +686,17 @@ export default function App() {
         if (data.type === "status") {
           setLiveStatus(data.text || "");
         } else if (data.type === "thinking") {
-          if (data.delta) setLiveThinking((prev) => (prev + String(data.delta)).slice(-4000));
+          if (data.delta) {
+            thinkingBufRef.current += String(data.delta);
+            if (thinkingRafRef.current === null) {
+              thinkingRafRef.current = requestAnimationFrame(() => {
+                const chunk = thinkingBufRef.current;
+                thinkingBufRef.current = "";
+                thinkingRafRef.current = null;
+                if (chunk) setLiveThinking((prev) => (prev + chunk).slice(-4000));
+              });
+            }
+          }
         } else if (data.type === "token") {
           tokenBufRef.current += data.delta || "";
           if (tokenRafRef.current === null) {
@@ -656,6 +758,26 @@ export default function App() {
                 : t
             );
           });
+        } else if (data.type === "visual_progress") {
+          setLiveEvolution({
+            runId: String(data.runId || "live"),
+            projectId: String(data.projectId || curPid),
+            title: String(data.title || "实时制作演进"),
+            kind: String(data.kind || "map"),
+            modelPath: String(data.modelPath || ""),
+            beforeUrl: String(data.beforeUrl || ""),
+            afterUrl: String(data.afterUrl || ""),
+            beforeLabel: data.steps?.[0]?.label || "初始状态",
+            afterLabel: data.step?.label || (data.phase === "final" ? "最终结果" : "最新进度"),
+            steps: Array.isArray(data.steps) ? data.steps : [],
+            inProgress: data.phase !== "final",
+          });
+          if (data.modelPath) {
+            if (!active3dModelPathRef.current || active3dModelPathRef.current === data.modelPath) {
+              setModelReloadTick((t) => t + 1);
+            }
+            refreshModels(curPid);
+          }
         } else if (data.type === "workflow_route") {
           setLiveRoute({
             requested: data.requested || "auto",
@@ -664,7 +786,20 @@ export default function App() {
             lane: data.lane || (data.microFast ? "micro_fast" : data.resolved || "fast"),
             autoRouted: Boolean(data.autoRouted),
             reason: data.reason || "",
+            domain: data.domain || undefined,
+            domainLabel: data.domainLabel || "",
+            domainShortLabel: data.domainShortLabel || "",
+            domainIcon: data.domainIcon || "",
+            domainLocked: Boolean(data.domainLocked),
           });
+          if (data.domain && data.domainShortLabel) {
+            setLastDetectedDomain({
+              id: data.domain as WorkflowDomainId,
+              label: data.domainLabel || data.domainShortLabel,
+              shortLabel: data.domainShortLabel,
+              icon: data.domainIcon || "🧭",
+            });
+          }
         } else if (data.type === "workflow_stages") {
           setLiveStages(data.stages || []);
         } else if (data.type === "workflow_gate") {
@@ -718,6 +853,16 @@ export default function App() {
             steps: data.builds.steps || prev.steps,
           }));
         } else if (data.type === "done") {
+          // Commit finished assistant message synchronously BEFORE resetLive so the reply never blank-flashes!
+          if (data.message && data.message.id) {
+            const doneMsg: ChatMessage = data.snapshot
+              ? { ...data.message, snapshot: data.snapshot }
+              : data.message;
+            setMessages((prev) => {
+              const filtered = prev.filter((m) => m.id !== doneMsg.id);
+              return [...filtered, doneMsg];
+            });
+          }
           resetLive();
           setWorkflowRefreshTick((n) => n + 1);
           api.listMessages(sessId).then((res) => {
@@ -739,6 +884,12 @@ export default function App() {
           if (data.snapshot) {
             const nextSnap = data.snapshot;
             setSnapshots((prev) => [nextSnap, ...prev.filter((s) => s.id !== nextSnap.id)]);
+            // Also refresh full snapshot list so multi-angle batches (3-4 views + sheet) all appear in canvas strip immediately
+            api.listSnapshots(curPid).then((r) => {
+              if (!cancelled && Array.isArray(r.snapshots) && r.snapshots.length > 0) {
+                setSnapshots(r.snapshots);
+              }
+            }).catch(() => {});
             const waitMs = Math.max(0, destroyFxUntilRef.current - Date.now());
             if (pendingSnapTimerRef.current !== null) {
               window.clearTimeout(pendingSnapTimerRef.current);
@@ -779,17 +930,31 @@ export default function App() {
       } catch {}
     };
     ws.onerror = () => {
-      if (!cancelled) setSending(false);
+      // Let ws.onclose handle disconnect cleanly without killing HTTP fallback or hiding toast
     };
     let reconnectTimer: number | null = null;
     ws.onclose = () => {
       if (!cancelled) {
-        const wasSending = sendingRef.current;
-        setSending(false);
+        const httpActive = Boolean(chatHttpOpRef.current);
+        const wasSending = sendingRef.current && !httpActive;
+        if (!httpActive) {
+          sendingRef.current = false;
+          setSending(false);
+        }
         if (wasSending) showToast("与本地服务连接短暂断开，正在自动重连…");
-        reconnectTimer = window.setTimeout(() => {
-          if (!cancelled) setWsReconnectTick((n) => n + 1);
-        }, 1800);
+        const delay = wsBackoffRef.current;
+        wsBackoffRef.current = Math.min(15000, Math.round(delay * 1.8));
+        const scheduleReconnect = () => {
+          reconnectTimer = window.setTimeout(() => {
+            if (cancelled) return;
+            if (document.hidden) {
+              scheduleReconnect();
+              return;
+            }
+            setWsReconnectTick((n) => n + 1);
+          }, delay);
+        };
+        scheduleReconnect();
       }
     };
     wsRef.current = ws;
@@ -804,6 +969,10 @@ export default function App() {
         cancelAnimationFrame(tokenRafRef.current);
         tokenRafRef.current = null;
       }
+      if (thinkingRafRef.current !== null) {
+        cancelAnimationFrame(thinkingRafRef.current);
+        thinkingRafRef.current = null;
+      }
       ws.close();
     };
   }, [activeSession?.id, wsReconnectTick]);
@@ -815,11 +984,12 @@ export default function App() {
     featureBuild?: { action: "plan_and_run" | "resume" | "run_step"; goal?: string; stepId?: string; mode?: "append" | "replace_pending" }
   ) => {
     if (!activeSession || !config) return;
-    if (sending) {
+    if (sendingRef.current) {
       setQueuedPrompts((prev) => [...prev, text]);
       showToast("当前任务执行中，已加入待发送队列");
       return;
     }
+    sendingRef.current = true;
     const usePicks = picksOverride ?? attachedPicks;
     const useFiles = filesOverride ?? mentionedFiles;
     const pickIds = usePicks.map((p) => p.pick.id);
@@ -833,6 +1003,13 @@ export default function App() {
       tool_events: [],
       pick_ids: pickIds,
       picks: usePicks.map((a) => a.pick),
+      meta:
+        focusedPartPaths.length > 0 || useFiles.length > 0
+          ? {
+              ...(focusedPartPaths.length > 0 ? { focusedPartPaths } : {}),
+              ...(useFiles.length > 0 ? { mentionedFiles: useFiles } : {}),
+            }
+          : undefined,
       created_at: new Date().toISOString(),
     };
     setMessages((prev) => [...prev, optimistic]);
@@ -862,6 +1039,7 @@ export default function App() {
       mentioned_files: useFiles,
       mode: agentMode,
       speed: featureBuild ? "continuous" : workflowSpeed,
+      workflow_domain: workflowDomain,
       feature_build: featureBuild || undefined,
       provider: config.engine.provider,
       model: config.engine.model || "",
@@ -914,6 +1092,74 @@ export default function App() {
           setLiveStatus("");
         }
       }
+    }
+  };
+
+  const buildDraftsFromMessage = (userMsg: ChatMessage): AttachedPickDraft[] => {
+    const picksList = Array.isArray(userMsg.picks) ? userMsg.picks : [];
+    const savedFocused = Array.isArray(userMsg.meta?.focusedPartPaths) ? userMsg.meta!.focusedPartPaths! : [];
+    return picksList.map((pick, idx) => {
+      let focusedForPick: string[] = [];
+      if (savedFocused.length > 0) {
+        if (picksList.length === 1) {
+          focusedForPick = [...savedFocused];
+        } else {
+          const contained = pick.anchor?.containedParts || [];
+          const matched = savedFocused.filter((fp) => contained.some((cp) => cp.fullName === fp || cp.name === fp));
+          focusedForPick = matched.length > 0 ? matched : idx === 0 ? [...savedFocused] : [];
+        }
+      }
+      return { pick, focusedPartPaths: focusedForPick };
+    });
+  };
+
+  const restorePickInViewport = async (
+    pick: SpatialPick,
+    focusedPartPaths: string[] = [],
+    switchToSpatial = false
+  ) => {
+    if (switchToSpatial) {
+      setDrawerTab(null);
+      setRightTab("spatial");
+    }
+    const sid = pick.snapshot_id;
+    if (sid) {
+      const localSnap = snapshots.find((s) => s.id === sid);
+      if (localSnap) {
+        setActiveSnapshot(localSnap);
+      } else {
+        try {
+          const res = await api.getSnapshot(sid);
+          if (res?.snapshot) {
+            setSnapshots((prev) => [res.snapshot, ...prev.filter((s) => s.id !== res.snapshot.id)]);
+            setActiveSnapshot(res.snapshot);
+          }
+        } catch {
+          // Snapshot may have been deleted; pick's own annotated/crop visuals still travel to backend!
+        }
+      }
+    }
+    setExternalRestorePick({ pick, focusedPartPaths, nonce: Date.now() + Math.floor(Math.random() * 1000) });
+  };
+
+  const handleRetryMessage = (userMsg: ChatMessage) => {
+    const drafts = buildDraftsFromMessage(userMsg);
+    const filesOverride = Array.isArray(userMsg.meta?.mentionedFiles) ? [...userMsg.meta!.mentionedFiles!] : [];
+    if (drafts.length > 0) {
+      restorePickInViewport(drafts[0].pick, drafts[0].focusedPartPaths, false).catch(() => {});
+    }
+    dispatchTurn(userMsg.content, drafts, filesOverride);
+  };
+
+  const handleRestoreToComposer = (userMsg: ChatMessage) => {
+    const drafts = buildDraftsFromMessage(userMsg);
+    const files = Array.isArray(userMsg.meta?.mentionedFiles) ? [...userMsg.meta!.mentionedFiles!] : [];
+    if (drafts.length > 0) {
+      setAttachedPicks(drafts);
+      restorePickInViewport(drafts[0].pick, drafts[0].focusedPartPaths, true).catch(() => {});
+    }
+    if (files.length > 0) {
+      setMentionedFiles(files);
     }
   };
 
@@ -1316,6 +1562,8 @@ export default function App() {
               effort={(config?.engine.effort as EffortLevel) || "high"}
               mode={agentMode}
               speed={workflowSpeed}
+              workflowDomain={workflowDomain}
+              lastDetectedDomain={lastDetectedDomain}
               attachedPicks={attachedPicks}
               mentionedFiles={mentionedFiles}
               sending={sending}
@@ -1358,6 +1606,21 @@ export default function App() {
                     ? "已切为「持续」模式：分阶段推进 + 自动存档点 + 独立冷眼评审"
                     : "已切为「快速」模式：单轮极速 + 代码硬验收门禁"
                 );
+              }}
+              onChangeWorkflowDomain={(dom) => {
+                setWorkflowDomain(dom);
+                const labels: Record<WorkflowDomainId, string> = {
+                  auto: "🧭 自动工种（按指令自动分流专属工作流）",
+                  character_outfit: "🎭 角色与服饰精雕流（分部件母版锁定）",
+                  scene_prop_foliage: "🏛️ 场景部件与植被建模流",
+                  map_level: "🗺️ 地图与关卡构建流",
+                  gameplay_system: "⚙️ 核心玩法与系统流",
+                  ui_hud: "📱 UI 与多屏交互流",
+                  animation_vfx: "🎞️ 骨骼动作与特效流",
+                  debug_qa_opt: "🩺 排查修复与专项质检流",
+                  design_orchestration: "📐 方案定调与跨领域总控流",
+                };
+                showToast(`工作流已切为：${labels[dom]}`);
               }}
               onRemovePick={(id) => setAttachedPicks((prev) => prev.filter((p) => p.pick.id !== id))}
               onAddMentionFile={handleAddMentionFile}
@@ -1448,6 +1711,11 @@ export default function App() {
                 }
               }}
               onSend={(text) => dispatchTurn(text)}
+              onRetryMessage={handleRetryMessage}
+              onRestoreToComposer={handleRestoreToComposer}
+              onInspectPick={(pick, focused) => {
+                restorePickInViewport(pick, focused || [], true).catch(() => {});
+              }}
               onStop={handleStopTurn}
               onUndoCheckpoint={async (cpId) => {
                 try {
@@ -1523,13 +1791,16 @@ export default function App() {
             )}
           </div>
 
-          <div key={drawerTab ? `drawer:${drawerTab}` : `tab:${rightTab}:${active3dModelPath ? "3d" : "board"}`} className="workbench-view-enter">
-          {!drawerTab && rightTab === "spatial" && (
+          {/* Keep SpatialViewport mounted across drawer switches so Playtest/QA/Capture ops & zoom/picks are never aborted! */}
+          <div style={{ display: !drawerTab && rightTab === "spatial" ? "contents" : "none" }}>
             <SpatialViewport
               projectId={activeProjectId}
               snapshots={snapshots}
               activeSnapshot={activeSnapshot}
               mapDirector={mapDirector}
+              liveEvolution={liveEvolution}
+              externalRestorePick={externalRestorePick}
+              onExternalRestoreHandled={() => setExternalRestorePick(null)}
               captureTrigger={captureTrigger}
               decomposeTrigger={decomposeTrigger}
               onCaptureHandled={() => setCaptureTrigger(0)}
@@ -1560,13 +1831,15 @@ export default function App() {
               onDeleteSnapshot={async (snap) => {
                 try {
                   await api.deleteSnapshot(snap.id);
-                  const idx = snapshots.findIndex((item) => item.id === snap.id);
-                  const next = snapshots.filter((item) => item.id !== snap.id);
-                  setSnapshots(next);
-                  setActiveSnapshot((cur) => {
-                    if (cur?.id !== snap.id) return cur;
-                    if (next.length === 0) return null;
-                    return next[Math.min(Math.max(0, idx), next.length - 1)] || next[0];
+                  setSnapshots((prev) => {
+                    const idx = prev.findIndex((item) => item.id === snap.id);
+                    const next = prev.filter((item) => item.id !== snap.id);
+                    setActiveSnapshot((cur) => {
+                      if (cur?.id !== snap.id) return cur;
+                      if (next.length === 0) return null;
+                      return next[Math.min(Math.max(0, idx), next.length - 1)] || next[0];
+                    });
+                    return next;
                   });
                   setAttachedPicks((prev) => prev.filter((d) => d.pick.snapshot_id !== snap.id));
                   showToast(`已删除「${snap.title}」`);
@@ -1582,7 +1855,9 @@ export default function App() {
               onToast={showToast}
               studioConnected={studioStatus.connected}
             />
-          )}
+          </div>
+
+          <div key={drawerTab ? `drawer:${drawerTab}` : `tab:${rightTab}:${active3dModelPath ? "3d" : canvasKind}`} className="workbench-view-enter" style={{ display: !drawerTab && rightTab === "spatial" ? "none" : "contents" }}>
 
           {!drawerTab && rightTab === "canvas" && (
             active3dModelPath ? (
@@ -1590,6 +1865,8 @@ export default function App() {
                 projectId={activeProjectId}
                 models={models}
                 externalModelPath={active3dModelPath}
+                modelReloadTick={modelReloadTick}
+                liveEvolution={liveEvolution}
                 onBackToLibrary={() => setActive3dModelPath(null)}
                 onAttachPick={handleAttachPick}
                 onQuickSendPick={(draft, prompt) => dispatchTurn(prompt, [draft], mentionedFiles)}
@@ -1597,6 +1874,31 @@ export default function App() {
                 onSnapshotCreated={(snap) => {
                   setSnapshots((prev) => [snap, ...prev.filter((s) => s.id !== snap.id)]);
                 }}
+                onToast={showToast}
+              />
+            ) : canvasKind === "tuner" ? (
+              <QuickPeekTunerFloat
+                projectId={activeProjectId}
+                studioConnected={studioStatus.connected}
+                snapshots={snapshots}
+                activeSnapshot={activeSnapshot}
+                focusedObjectPath={(() => {
+                  const last = attachedPicks[attachedPicks.length - 1];
+                  const anc: any = last?.pick?.anchor;
+                  return anc?.primary?.ownerModel?.fullName || anc?.primary?.hitInstance?.fullName || "";
+                })()}
+                liveEvolution={liveEvolution}
+                onSwitchCanvasKind={(next) => setCanvasKind(next)}
+                onSnapshotCreated={(snap) => {
+                  setSnapshots((prev) => [snap, ...prev.filter((s) => s.id !== snap.id)]);
+                  setActiveSnapshot(snap);
+                }}
+                onSnapshotsAdded={(added, focusSnap) => {
+                  const ids = new Set(added.map((a) => a.id));
+                  setSnapshots((prev) => [...added, ...prev.filter((s) => !ids.has(s.id))]);
+                  setActiveSnapshot(focusSnap);
+                }}
+                onSendPrompt={(prompt) => dispatchTurn(prompt)}
                 onToast={showToast}
               />
             ) : genexState ? (

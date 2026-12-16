@@ -33,6 +33,11 @@ from ..engines.spatial_studio import (
     verify_studio_gameplay,
 )
 from ..engines.studio_bridge import StudioBridge
+from .domain_workflows import (
+    build_domain_stage_plan,
+    classify_workflow_domain,
+    list_workflow_domains,
+)
 from .models import (
     AnthropicAPIAdapter,
     GeminiAPIAdapter,
@@ -63,7 +68,15 @@ _MAP_RE = re.compile(
     re.IGNORECASE,
 )
 _MODEL_RE = re.compile(
-    r"(建模|模型|白模|贴图|材质|倒角|glb|sculta|forma|blender|建筑|道具|树木|角色|装备|四视图)",
+    r"(建模|模型|白模|贴图|材质|倒角|glb|sculta|forma|blender|建筑|道具|树木|角色|装备|四视图|头盔|肩甲|胸甲|护喉|精雕)",
+    re.IGNORECASE,
+)
+_PART_SCULPT_RE = re.compile(
+    r"(分部件|分件|逐件|一个一个做|一个部件一个部件|单独精雕|精雕|母版锁定|头盔|肩甲|护喉|护颈|胸甲|臂铠|腿甲|骑士|角色模型|boss|敌人模型|重甲|盔甲|英雄资产)",
+    re.IGNORECASE,
+)
+_SINGLE_PART_FOCUS_RE = re.compile(
+    r"(先把.{0,12}(头|头盔|肩|胸|手|腿|武器|盾|底座|塔顶)|再精修|弧度.{0,8}没做出来|做旧一点|战损|单独改|只改.{0,8}(部件|头盔|肩甲|胸甲)|Part\s*[1-9][ABab]?)",
     re.IGNORECASE,
 )
 _STOP_STEER_RE = re.compile(
@@ -83,7 +96,7 @@ _MICRO_OP_RE = re.compile(
     re.IGNORECASE,
 )
 _MICRO_BLOCKER_RE = re.compile(
-    r"(建图|搭建|整张|全图|批量|从零|从头|重做|新建模型|生成.*模型|脚本|系统|UI|HUD|玩法|Playtest|动画|动作|特效|粒子|效果图|精修|重构|全流程|所有板块|全部)",
+    r"(建图|搭建|整张|全图|批量|从零|从头|重做|新建|生成|脚本|系统|UI|HUD|玩法|Playtest|动画|动作|特效|粒子|效果图|概念图|精修|精雕|建模|重构|全流程|所有板块|全部|视角|多角度|多视角|截图|截屏|实机|联拍|补拍|板块|对比|审计|体检|质检|安全|防外挂)",
     re.IGNORECASE,
 )
 _MULTI_STEP_LIST_RE = re.compile(r"(?:^|\s)[1-9][\.、\)][\s\S]*?(?:^|\s)[2-9][\.、\)]", re.MULTILINE)
@@ -131,9 +144,37 @@ def is_micro_fast_task(
         return False
     if _MICRO_OP_RE.search(txt):
         return True
-    if has_picks and len(txt) <= 40 and not _GAMEPLAY_RE.search(txt) and not _MOTION_RE.search(txt):
-        return True
     return False
+
+
+_QUICK_QA_CUE_RE = re.compile(
+    r"(为什么|为啥|怎么回事|怎么做|如何|是什么|区别|原理|解释|能不能|是不是|有没有|可不可以|哪里|哪个|什么意思|帮我看|查一下|看看|检查一下|问一下|\?|？)",
+    re.IGNORECASE,
+)
+_IMPERATIVE_MUTATE_BLOCK_RE = re.compile(
+    r"(开始做|开始建|开始修|直接修|全部修|帮我修|帮我改|帮我做|帮我写|帮我建|生成.*(效果图|概念图|视图)|出.*视角|制作|精雕|建模|搭建|重做|重构|删除|删掉|移除|移到|替换|写入|布置|撒树|贴地|实现.*系统|开发.*功能)",
+    re.IGNORECASE,
+)
+
+
+def is_quick_qa_task(
+    user_text: str,
+    *,
+    requested_speed: str = "auto",
+    mode: str = "agent",
+    has_picks: bool = False,
+) -> bool:
+    """Detect pure Q&A / explanation / read-only inspection queries that benefit from low-latency low-effort lane."""
+    if mode == "ask":
+        return True
+    if requested_speed == "continuous" or mode == "plan":
+        return False
+    txt = (user_text or "").strip()
+    if not txt or len(txt) > 180 or has_picks:
+        return False
+    if _CONTINUOUS_EXPLICIT_RE.search(txt) or _MULTI_STEP_LIST_RE.search(txt) or _IMPERATIVE_MUTATE_BLOCK_RE.search(txt):
+        return False
+    return bool(_QUICK_QA_CUE_RE.search(txt))
 
 
 def resolve_execution_speed(
@@ -147,18 +188,31 @@ def resolve_execution_speed(
     """Resolve user-selected mode ('auto' | 'fast' | 'continuous') into concrete execution path ('fast' | 'continuous')."""
     req = requested_speed if requested_speed in ("auto", "fast", "continuous") else "auto"
     micro = is_micro_fast_task(user_text, requested_speed=req, mode=mode, has_picks=has_picks)
+    quick_qa = is_quick_qa_task(user_text, requested_speed=req, mode=mode, has_picks=has_picks)
     if mode in ("plan", "ask"):
-        return {"requested": req, "resolved": "fast", "microFast": micro, "autoRouted": False, "reason": "只读模式走快速通道"}
+        return {
+            "requested": req,
+            "resolved": "fast",
+            "microFast": micro,
+            "quickQa": quick_qa,
+            "autoRouted": False,
+            "reason": "只读问答走极速低延迟通道" if quick_qa else "只读模式走快速通道",
+        }
     if req == "fast":
         return {
             "requested": "fast",
             "resolved": "fast",
             "microFast": micro,
+            "quickQa": quick_qa and not micro,
             "autoRouted": False,
-            "reason": "极速微操通道（低延迟直达）" if micro else "已固定为「快速」模式",
+            "reason": (
+                "极速微操通道（低延迟直达）"
+                if micro
+                else ("极速问答通道（跳过重型建图上下文）" if quick_qa else "已固定为「快速」模式")
+            ),
         }
     if req == "continuous":
-        return {"requested": "continuous", "resolved": "continuous", "microFast": False, "autoRouted": False, "reason": "已固定为「持续」多阶段模式"}
+        return {"requested": "continuous", "resolved": "continuous", "microFast": False, "quickQa": False, "autoRouted": False, "reason": "已固定为「持续」多阶段模式"}
 
     # Smart 'auto' mode routing
     txt = (user_text or "").strip()
@@ -167,6 +221,7 @@ def resolve_execution_speed(
             "requested": "auto",
             "resolved": "continuous",
             "microFast": False,
+            "quickQa": False,
             "autoRouted": True,
             "reason": "检测到大型全流程/多阶段任务，自动切入「持续」模式",
         }
@@ -175,8 +230,18 @@ def resolve_execution_speed(
             "requested": "auto",
             "resolved": "fast",
             "microFast": True,
+            "quickQa": False,
             "autoRouted": True,
             "reason": "检测到简单单点微操，自动走「极速微操」通道压缩延迟",
+        }
+    if quick_qa:
+        return {
+            "requested": "auto",
+            "resolved": "fast",
+            "microFast": False,
+            "quickQa": True,
+            "autoRouted": True,
+            "reason": "检测到纯问答/排查咨询，自动走「极速问答」低延迟通道",
         }
     if _QUICK_TWEAK_RE.search(txt) and len(txt) < 120:
         return {
@@ -185,6 +250,22 @@ def resolve_execution_speed(
             "microFast": False,
             "autoRouted": True,
             "reason": "检测到单点微调/排查任务，自动走「快速」模式省额度",
+        }
+    if _SINGLE_PART_FOCUS_RE.search(txt) and not any(k in txt for k in ("全部从头", "整套", "全身", "全流程")):
+        return {
+            "requested": "auto",
+            "resolved": "fast",
+            "microFast": False,
+            "autoRouted": True,
+            "reason": "检测到单部件死磕精雕/做旧精调，自动走「快速」模式聚焦打磨当前部件",
+        }
+    if _PART_SCULPT_RE.search(txt) and (has_reference or any(k in txt for k in ("分部件", "分件", "逐件", "一个一个", "从头", "整套", "全身", "角色模型", "敌人模型"))) and not has_picks:
+        return {
+            "requested": "auto",
+            "resolved": "continuous",
+            "microFast": False,
+            "autoRouted": True,
+            "reason": "检测到复杂角色/英雄资产分部件精雕任务，自动切入「持续」逐件母版锁定模式",
         }
     if has_reference and _MAP_RE.search(txt) and any(k in txt for k in ("建图", "还原", "搭建", "重做", "布置", "生成", "做出来")) and not has_picks:
         return {
@@ -281,117 +362,28 @@ def build_stage_plan(
     *,
     has_reference: bool = False,
     has_picks: bool = False,
+    domain_info: dict[str, Any] | None = None,
+    multi_view_count: int = 0,
+    wants_concept_art: bool | None = None,
+    wants_angle_expand: bool | None = None,
+    is_minor_tweak: bool | None = None,
 ) -> list[dict[str, Any]]:
-    """Build a crisp, domain-tailored multi-stage plan for Autopilot mode."""
-    txt = user_text or ""
-    if _MAP_RE.search(txt) and (has_reference or "地图" in txt or "建图" in txt or "效果图" in txt or "地形" in txt):
-        stages = [
-            {
-                "id": "atmosphere",
-                "title": "光影氛围与地形基底",
-                "focus": "用 1-2 个批量事务一次性对齐 Lighting / Sky / Atmosphere / ColorCorrection、持久化 DayNightConfig 并塑形地形起伏、道路与岸线；严禁零散试探，改完按对齐机位拍 1 张改后图验效。",
-                "gateKind": "visual",
-                "shouldCritic": False,
-            },
-            {
-                "id": "landmarks_foliage",
-                "title": "主地标与生态植被批量落地",
-                "focus": "直接复用上一阶段记录的坐标，用 1-2 个批量脚本/ScenePatch 一次性落地主地标、水体瀑布与分区域生态植被（全部贴地防悬空、严禁破坏既有成品），改完按对齐机位拍 1 张图验效。",
-                "gateKind": "visual",
-                "shouldCritic": False,
-            },
-            {
-                "id": "polish_audit",
-                "title": "局域控光、冷眼对照与终验存盘",
-                "focus": "补充重点局部点光与水雾/氛围细节，调 studio_evidence_packet 量化核查悬空/白模/色差 ΔE，按对齐机位拍终验图交冷眼评审收尾存盘。",
-                "gateKind": "visual",
-                "shouldCritic": True,
-            },
-        ]
-    elif _GAMEPLAY_RE.search(txt):
-        stages = [
-            {
-                "id": "architecture",
-                "title": "数据契约与模块边界梳理",
-                "focus": "先读取现有相关脚本与事件定义，明确服务端权威状态、Remote 协议与客户端模块职责，严禁破坏既有功能。",
-                "gateKind": "none",
-                "shouldCritic": False,
-            },
-            {
-                "id": "core_logic",
-                "title": "核心玩法逻辑与服务端实现",
-                "focus": "编写或修复核心模块与服务端校验脚本，确保边界条件安全、可撤销且结构清晰。",
-                "gateKind": "none",
-                "shouldCritic": False,
-            },
-            {
-                "id": "client_ui",
-                "title": "客户端交互与 HUD 接线同步",
-                "focus": "完成客户端输入/反馈/UI 联动并同步脚本进 Roblox Studio（如已连接），准备实机验证。",
-                "gateKind": "visual",
-                "shouldCritic": False,
-            },
-            {
-                "id": "playtest_verify",
-                "title": "Playtest 实机运行与零报错验收",
-                "focus": "启动 Playtest 验证首屏与核心交互动作，检查控制台 0 运行期报错并修复任何异常。",
-                "gateKind": "gameplay",
-                "shouldCritic": False,
-            },
-        ]
-    elif _MODEL_RE.search(txt):
-        stages = [
-            {
-                "id": "blockout",
-                "title": "主体结构与比例白模",
-                "focus": "按硬表面(Sculta)/有机(Blender)工具分工建立封闭主体比例，对照 5.5 studs 角色尺度校验轮廓。",
-                "gateKind": "visual",
-                "shouldCritic": False,
-            },
-            {
-                "id": "detail_pbr",
-                "title": "倒角细节与 PBR 材质精修",
-                "focus": "补充结构倒角、层级细节、合理粗糙度与配色层次，杜绝塑料盒感与 UV 拉伸。",
-                "gateKind": "visual",
-                "shouldCritic": True,
-            },
-            {
-                "id": "isolate_verify",
-                "title": "四视图棚拍与动效终验",
-                "focus": "执行无损隔离四视图渲染（若含动画则补采多帧动态预览），确认无穿模、无破面与比例过关。",
-                "gateKind": "motion" if _MOTION_RE.search(txt) else "visual",
-                "shouldCritic": True,
-            },
-        ]
-    else:
-        stages = [
-            {
-                "id": "analyze",
-                "title": "现状盘点与精准改动定位",
-                "focus": "核查目标对象、坐标/文件依赖与已有成果边界，制定最小侵入修改方案。",
-                "gateKind": "none",
-                "shouldCritic": False,
-            },
-            {
-                "id": "execute",
-                "title": "精准实施核心修改",
-                "focus": "严格在目标区域/文件内执行修改，保留既有成品，使用可撤销事务与清晰结构。",
-                "gateKind": "visual" if has_picks else "auto",
-                "shouldCritic": False,
-            },
-            {
-                "id": "verify",
-                "title": "实机验证与收尾存档",
-                "focus": "抓取对齐实机画面或运行 Playtest/体检核验结果，修复可见缺陷并保存场景。",
-                "gateKind": "auto",
-                "shouldCritic": True,
-            },
-        ]
-
-    out: list[dict[str, Any]] = []
-    for idx, st in enumerate(stages, start=1):
-        out.append({"index": idx, "status": "pending", **st})
-    return out
+    """Build a crisp, domain-tailored multi-stage plan using the 8-domain workflow router."""
+    dom_info = domain_info or classify_workflow_domain(
+        user_text,
+        has_reference=has_reference,
+        has_picks=has_picks,
+    )
+    return build_domain_stage_plan(
+        dom_info,
+        user_text,
+        has_reference=has_reference,
+        has_picks=has_picks,
+        multi_view_count=multi_view_count,
+        wants_concept_art=wants_concept_art,
+        wants_angle_expand=wants_angle_expand,
+        is_minor_tweak=is_minor_tweak,
+    )
 
 
 def _run_git(project_root: Path, args: list[str], timeout: float = 8.0) -> tuple[bool, str]:
@@ -632,11 +624,12 @@ def infer_verification_contract(
     model_touched: bool,
     has_picks: bool,
     stage_gate_kind: str = "",
+    workflow_domain: str = "",
 ) -> dict[str, str]:
     """Determine mandatory verification evidence for the current turn/stage."""
     if mode in ("plan", "ask"):
         return {"required": "none", "reason": "只读模式无需实机验收"}
-    if stage_gate_kind in ("none", "visual", "motion", "gameplay"):
+    if stage_gate_kind in ("none", "visual", "motion", "gameplay", "ui"):
         return {"required": stage_gate_kind, "reason": f"阶段合约指定：{stage_gate_kind}"}
 
     txt = user_text or ""
@@ -644,11 +637,14 @@ def infer_verification_contract(
     if not mutated:
         return {"required": "none", "reason": "本轮未改动场景或代码"}
 
-    if _MOTION_RE.search(txt) and (studio_touched or model_touched or has_picks):
+    if workflow_domain == "animation_vfx" or (_MOTION_RE.search(txt) and (studio_touched or model_touched or has_picks)):
         return {"required": "motion", "reason": "涉及模型动作/动画/特效，必须输出多帧动态预览"}
 
     luau_touched = any(f.lower().endswith((".luau", ".lua")) for f in code_touched_files)
-    if _GAMEPLAY_RE.search(txt) and (luau_touched or studio_touched):
+    if workflow_domain == "ui_hud" and (luau_touched or studio_touched) and not re.search(r"(报错|bug|玩法|服务端|存档)", txt, re.IGNORECASE):
+        return {"required": "ui", "reason": "涉及 UI/HUD 响应式布局，必须通过四端多屏越界与触控体检"}
+
+    if workflow_domain == "gameplay_system" or (_GAMEPLAY_RE.search(txt) and (luau_touched or studio_touched)):
         return {"required": "gameplay", "reason": "涉及玩法/UI/交互脚本，必须执行 Playtest 实机验收与 0 报错检查"}
 
     if studio_touched or model_touched or has_picks:
@@ -658,17 +654,57 @@ def infer_verification_contract(
 
 
 def detect_cli_mutations(tool_events: list[dict[str, Any]], reply_text: str) -> dict[str, bool]:
-    """Infer what a CLI provider touched/verified from its recorded tool events & summary."""
-    joined = " ".join(
-        f"{e.get('tool', '')} {e.get('summary', '')}" for e in (tool_events or [])
+    """Infer what a CLI provider touched/verified from its recorded tool events & summary.
+
+    CRITICAL: For `studio_touched`, inspect ONLY actual invoked tool/command strings (`tool` + `detail`)
+    and ignore `--help` / read-only shell output (`summary`) so `dreamcraft --help` NEVER falsely sets
+    `studio_mutated=True` or triggers `studio_auto_save`!
+    """
+    events = tool_events or []
+    invoked_chunks: list[str] = []
+    studio_touched = False
+    for e in events:
+        tname = str(e.get("tool") or "").strip().lower()
+        detail = str(e.get("detail") or "").strip().lower()
+        invoked_chunks.append(f"{tname} {detail}")
+        # Ignore read-only help / directory listing commands even if stdout lists subcommands
+        if "--help" in detail or " -h" in detail or tname in ("read_file", "list_files", "update_steps", "system_message"):
+            continue
+        if tname in (
+            "studio_execute_luau",
+            "studio_apply_scene_patch",
+            "studio_sync_script",
+            "studio_delete",
+            "studio_move",
+            "execute_luau",
+        ):
+            studio_touched = True
+        elif any(
+            cmd in detail
+            for cmd in (
+                "dreamcraft execute-luau",
+                "dreamcraft scene-patch",
+                "/api/studio/execute-luau",
+                "/api/studio/scene-patch",
+                "studio_execute_luau",
+                "studio_apply_scene_patch",
+            )
+        ):
+            studio_touched = True
+
+    joined_invoked = " ".join(invoked_chunks)
+    joined_all = " ".join(
+        f"{e.get('tool', '')} {e.get('detail', '')} {e.get('summary', '')}" for e in events
     ).lower()
     txt = (reply_text or "").lower()
-    studio_touched = any(k in joined for k in ("execute_luau", "studio_sync", "place1.rbxl", "roblox"))
-    code_touched = any(k in joined for k in ("write_file", "edit_file", ".luau", ".py", ".ts", ".tsx"))
-    model_touched = any(k in joined for k in ("sculta", "forma", "blender", ".glb"))
-    motion_verified = "motion" in joined or ("webp" in txt and "帧" in txt)
-    gameplay_verified = "verify-gameplay" in joined or "verify_gameplay" in joined or "playtest" in joined
-    visual_verified = any(k in joined for k in ("capture", "isolate", "snapshot", "render_png"))
+
+    code_touched = any(k in joined_invoked for k in ("write_file", "edit_file", ".luau", ".py", ".ts", ".tsx"))
+    model_touched = any(k in joined_invoked for k in ("sculta", "forma", "blender", ".glb"))
+    motion_verified = "motion" in joined_invoked or ("webp" in txt and "帧" in txt)
+    gameplay_verified = "verify-gameplay" in joined_invoked or "verify_gameplay" in joined_invoked or "playtest" in joined_invoked
+    visual_verified = any(
+        k in joined_all for k in ("dreamcraft capture", "studio_capture_snapshot", "isolate", "snapshot", "render_png")
+    )
     return {
         "studio_touched": studio_touched,
         "code_touched": code_touched,
@@ -745,6 +781,54 @@ async def evaluate_hard_finish_gate(
                     defects.append(
                         f"离线脚本检查失败 [{err.get('tool', 'lint')}] {err.get('file', '')}:{err.get('line', 0)} - {err.get('message', '')}"
                     )
+        except Exception:
+            pass
+
+    # 0.2) Offline/Online 3D Model Deep Audit Gate (auto-runs deep_audit=True on newly produced 3D models)
+    touched_models = list(getattr(executor, "touched_model_paths", None) or [])
+    if touched_models and not getattr(executor, "deep_model_audited", False) and project_root and project_root.is_dir():
+        try:
+            from ..engines.platforms import get_platform_adapter
+
+            adapter = get_platform_adapter(getattr(executor, "project_kind", "roblox"))
+            all_models_ok = True
+            for mp in touched_models[-2:]:
+                await _say(f"硬验收门禁：正在对产出模型 `{mp}` 运行深度拓扑回读质检…")
+                mrep = await adapter.check_model(project_root, rel_path=mp, deep_audit=True)
+                if not mrep.get("passed", True):
+                    all_models_ok = False
+                    for merr in (mrep.get("errors") or [])[:5]:
+                        msg = merr.get("message") if isinstance(merr, dict) else str(merr)
+                        defects.append(f"3D 模型深度质检拦截 `{mp}`: {msg}")
+            if all_models_ok and hasattr(executor, "deep_model_audited"):
+                executor.deep_model_audited = True
+        except Exception:
+            pass
+
+    # 0.3) Remote Anti-Cheat Security Gate (auto-runs static + live security check when gameplay/Remotes are touched)
+    remote_scripts = list(getattr(executor, "remote_scripts_touched", None) or [])
+    should_sec_check = (req == "gameplay" or bool(remote_scripts)) and not getattr(executor, "security_verified", False)
+    if should_sec_check and project_root and project_root.is_dir():
+        try:
+            from ..engines.platforms import get_platform_adapter
+
+            adapter = get_platform_adapter(getattr(executor, "project_kind", "roblox"))
+            await _say("硬验收门禁：正在执行防外挂 Remote 安全审计…")
+            sec_rep = await adapter.check_security(
+                studio_bridge if (allow_studio and studio_online) else None,
+                project_root,
+                max_remotes=16,
+                stop_after=True,
+            )
+            if not sec_rep.get("passed", True):
+                for fnd in (sec_rep.get("findings") or [])[:6]:
+                    sev = str(fnd.get("severity") or "").lower()
+                    if sev in ("critical", "high"):
+                        defects.append(
+                            f"防外挂安全门禁拦截 [{fnd.get('target') or fnd.get('file', '')}]: {fnd.get('message', '')}"
+                        )
+            elif hasattr(executor, "security_verified"):
+                executor.security_verified = True
         except Exception:
             pass
 
@@ -839,6 +923,52 @@ async def evaluate_hard_finish_gate(
                     f"Playtest 实机运行未通过（未捕获显式错误日志，探针状态：{json.dumps(probes, ensure_ascii=False)[:160]}），请排查客户端启动或交互脚本"
                 )
 
+    elif req == "ui":
+        await _say("硬验收门禁：正在运行四端多屏 UI 越界/重叠/触控体检…")
+        try:
+            from ..engines.platforms import get_platform_adapter
+
+            adapter = get_platform_adapter(getattr(executor, "project_kind", "roblox"))
+            ui_rep = await adapter.check_ui(
+                studio_bridge if studio_online else None,
+                project_root,
+                project_id=project_id,
+            )
+            evidence_kind = "ui_audit"
+            if isinstance(ui_rep.get("snapshotPayload"), dict):
+                executor.latest_snapshot_payload = ui_rep["snapshotPayload"]
+                if hasattr(executor, "latest_visual_kind"):
+                    executor.latest_visual_kind = "snapshot"
+                executor.visual_verified = True
+            if not ui_rep.get("passed", True):
+                for fnd in (ui_rep.get("findings") or [])[:6]:
+                    if str(fnd.get("severity") or "").lower() in ("critical", "high"):
+                        defects.append(
+                            f"多屏 UI 体检拦截 [{fnd.get('device', 'all')}] {fnd.get('target', '')}: {fnd.get('message', '')}"
+                        )
+        except Exception as exc:
+            defects.append(f"多屏 UI 门禁执行异常：{exc}")
+        # Dual UI gate: also verify live Playtest first-screen 0-error boot when Studio is connected
+        if studio_online and not getattr(executor, "gameplay_verified", False) and not sig.get("gameplay_verified"):
+            await _say("硬验收门禁：自动运行 Playtest 复核 UI 首屏与控制台 0 报错…")
+            try:
+                gp_ui = await verify_studio_gameplay(
+                    studio_bridge,
+                    project_id,
+                    project_root,
+                    test_goal=f"UI 首屏与交互零报错验效：{user_text[:80]}",
+                    capture_motion=False,
+                    stop_after=True,
+                )
+                executor.latest_gameplay_result = gp_ui
+                executor.gameplay_verified = True
+                executor.gameplay_passed = bool(gp_ui["passed"])
+                executor.gameplay_errors = list(gp_ui.get("errors") or [])
+                for err in (gp_ui.get("errors") or [])[:5]:
+                    defects.append(f"UI Playtest 运行期报错：{err}")
+            except Exception as exc:
+                defects.append(f"UI Playtest 首屏门禁异常：{exc}")
+
     elif req == "motion":
         if not executor.motion_verified and not sig.get("motion_verified"):
             if studio_online:
@@ -864,14 +994,17 @@ async def evaluate_hard_finish_gate(
                 except Exception as exc:
                     defects.append(f"动作多帧预览采集失败：{exc}")
             else:
-                return {
-                    "passed": True,
-                    "required": req,
-                    "skippedOffline": True,
-                    "detail": "Studio 未连接，跳过实机动态预览门禁",
-                    "defects": [],
-                    "reworkPrompt": "",
-                }
+                if getattr(executor, "model_touched", False) and not getattr(executor, "latest_render_path", None):
+                    defects.append("离线动作/动画阶段改动了 3D 模型，但未产出多帧 Blender 渲染或关键帧分解预览图，请先渲染多帧分解图再交卷。")
+                elif not defects:
+                    return {
+                        "passed": True,
+                        "required": req,
+                        "skippedOffline": True,
+                        "detail": "Studio 未连接，已完成离线校验并跳过实机动态预览门禁",
+                        "defects": [],
+                        "reworkPrompt": "",
+                    }
         else:
             evidence_kind = "motion_preview"
 
@@ -925,20 +1058,27 @@ async def evaluate_hard_finish_gate(
 # ---------------------------------------------------------------------------
 CRITIC_SYSTEM_PROMPT = """你是独立的游戏技术美术总监（冷眼视觉评审员）。你完全独立于执行者，不相信任何口头“已完成”声明，只以眼前实拍画面和效果图为准。
 
-请严格审视画面，必须输出纯 JSON（不要 markdown 代码块或额外解释）：
+请按 4 维 10 分制严格审视画面，必须输出纯 JSON（不要 markdown 代码块或额外解释）：
 {
-  "score": 0.0 到 10.0 的数值,
-  "pass": true 或 false (score >= 7.5 且无 high 级硬伤才为 true),
+  "score": 0.0 到 10.0 的总分（应等于 breakdown 四项之和）,
+  "breakdown": {
+    "composition_silhouette": 0.0 到 3.0（构图、比例、大剪影辨识度与形体节奏）,
+    "lighting_readability": 0.0 到 3.0（光影层次、夜景可读性、防死黑/过曝与局域光防溢染）,
+    "materials_pbr": 0.0 到 3.0（粗糙度反差、边缘磨损/积灰自然度、UV 清晰度、杜绝塑料/发霉噪点）,
+    "details_joints": 0.0 到 1.0（物理承托接缝、关节嵌套、武器握持贴合与无穿模漏底）
+  },
+  "pass": true 或 false (score >= 8.0 且无 high 级硬伤才为 true；若仅为常规场景微调可放宽至 >= 7.5 且无 high 级硬伤),
   "summary": "一句客观精炼的总评（中文，40字内）",
   "defects": [
     {"severity": "high|medium|low", "area": "具体区域/部件", "issue": "肉眼可见的具体问题", "fix": "可直接落地的修改动作"}
   ]
 }
 
-评审硬标准：
+评审硬标准（以下任意一项出现必须判 high 级缺陷并打回）：
 1. 至少给出 3 条具体观察/缺陷（即便高分也给出可提升项）。
 2. 若提供了「目标效果图」，逐项核对：天空光影色调、地面草色与色彩饱和度、地形层次与主地标构图、植被疏密。
-3. 严查硬伤：悬空穿模、大块未上材质灰白模、塑料盒感无倒角、镜头被树冠/墙体遮挡、画面过暗/过曝。"""
+3. 严查场景硬伤：悬空穿模、大块未上材质灰白模、塑料盒感无倒角、镜头被树冠/墙体遮挡、画面过暗/过曝、近光源溢染角色衣着。
+4. 严查 3D 资产硬伤：圆柱/球体偷懒堆砌（如圆球手掌、平板硬纸板衣摆、橡皮泥软装）、兜帽/面罩/长裙低角度空壳透空、法线反转导致纯黑或半灰半黑、断肢/浮空重复挂件、握柄脱离手掌、UV 糊成马赛克或粗噪点发霉。"""
 
 
 def _extract_critic_json(raw_text: str) -> dict[str, Any] | None:
@@ -954,7 +1094,25 @@ def _extract_critic_json(raw_text: str) -> dict[str, Any] | None:
         data = json.loads(m.group(0))
         if not isinstance(data, dict):
             return None
-        score = float(data.get("score", 7.0))
+        raw_bd = data.get("breakdown") if isinstance(data.get("breakdown"), dict) else None
+        breakdown: dict[str, float] | None = None
+        if raw_bd:
+            cs = max(0.0, min(3.0, round(float(raw_bd.get("composition_silhouette", 0.0)), 1)))
+            lr = max(0.0, min(3.0, round(float(raw_bd.get("lighting_readability", 0.0)), 1)))
+            mp = max(0.0, min(3.0, round(float(raw_bd.get("materials_pbr", 0.0)), 1)))
+            dj = max(0.0, min(1.0, round(float(raw_bd.get("details_joints", 0.0)), 1)))
+            breakdown = {
+                "composition_silhouette": cs,
+                "lighting_readability": lr,
+                "materials_pbr": mp,
+                "details_joints": dj,
+            }
+        if "score" in data and data.get("score") is not None:
+            score = float(data.get("score", 7.0))
+        elif breakdown is not None:
+            score = sum(breakdown.values())
+        else:
+            score = 7.0
         score = max(0.0, min(10.0, round(score, 1)))
         raw_defects = data.get("defects") if isinstance(data.get("defects"), list) else []
         defects: list[dict[str, str]] = []
@@ -970,15 +1128,77 @@ def _extract_critic_json(raw_text: str) -> dict[str, Any] | None:
                 )
         has_high = any(d["severity"] == "high" for d in defects)
         passed = bool(data.get("pass", score >= 7.5 and not has_high)) and score >= 7.0 and not has_high
-        return {
+        out: dict[str, Any] = {
             "skipped": False,
             "score": score,
             "pass": passed,
             "summary": str(data.get("summary") or "视觉评审完成")[:140],
             "defects": defects,
         }
+        if breakdown is not None:
+            out["breakdown"] = breakdown
+        return out
     except Exception:
         return None
+
+
+def evaluate_critic_stall(
+    prior_history: list[dict[str, Any]],
+    current_verdict: dict[str, Any],
+) -> dict[str, Any]:
+    """Detect stagnant visual-refinement loops and enforce architectural pivot or user stop-loss."""
+    if not current_verdict or current_verdict.get("skipped") or current_verdict.get("pass"):
+        return {"status": "ok", "delta": None, "repeatedAreas": [], "escalateInstruction": ""}
+
+    valid_prev = [
+        h for h in (prior_history or [])
+        if isinstance(h, dict) and h.get("score") is not None and not h.get("passed", False)
+    ]
+    if not valid_prev:
+        return {"status": "ok", "delta": None, "repeatedAreas": [], "escalateInstruction": ""}
+
+    prev = valid_prev[-1]
+    prev_score = float(prev.get("score", 0.0))
+    curr_score = float(current_verdict.get("score", 0.0))
+    delta = round(curr_score - prev_score, 2)
+
+    generic_areas = {"画面", "整体", "全局", "模型", "场景", ""}
+    prev_areas = {
+        str(a).strip().lower()
+        for a in (prev.get("areas") or [])
+        if str(a).strip().lower() not in generic_areas
+    }
+    curr_areas = {
+        str(d.get("area") or "").strip().lower()
+        for d in (current_verdict.get("defects") or [])
+        if isinstance(d, dict) and str(d.get("severity") or "").lower() in ("high", "medium")
+        and str(d.get("area") or "").strip().lower() not in generic_areas
+    }
+    repeated = sorted(prev_areas & curr_areas)
+
+    if bool(prev.get("escalated")) and delta < 1.0:
+        return {
+            "status": "stalled",
+            "delta": delta,
+            "repeatedAreas": repeated,
+            "escalateInstruction": "",
+        }
+
+    if delta < 1.0 or bool(repeated):
+        rep_txt = f"；重复未愈缺陷区域：{'、'.join(repeated[:4])}" if repeated else ""
+        return {
+            "status": "stall_approaching",
+            "delta": delta,
+            "repeatedAreas": repeated,
+            "escalateInstruction": (
+                f"=== 【停滞止损预警 · 评分涨幅 {delta:+.1f} < 1.0{rep_txt}】 ===\n"
+                "严禁继续微调噪点、色值或小位移敷衍！本轮必须执行**架构级重构**，例如：\n"
+                "1. 3D 资产：停止单脚本硬凑整个人物，改用「分件锁定」先修好核心主件，或改用真实 Blender 栈（Subdivision+Edge Crease+Solidify / 高度图 Displace / Exact Boolean / Cloth Sim），拆分独立 PBR UV 套；\n"
+                "2. 场景布局：先用 `studio_scene_graph` 重查精确地形高度与占位 AABB，用批量射线贴地和重构光影预设一次到位。"
+            ),
+        }
+
+    return {"status": "ok", "delta": delta, "repeatedAreas": [], "escalateInstruction": ""}
 
 
 def _is_local_endpoint_reachable(base_url: str, timeout_sec: float = 0.15) -> bool:
@@ -1330,6 +1550,9 @@ def update_session_facts_and_compact(
     stages: list[str] = list(facts.get("completedStages") or [])
     decisions: list[str] = list(facts.get("userDecisions") or [])
     open_issues: list[str] = list(facts.get("openIssues") or [])
+    critic_history: list[dict[str, Any]] = [
+        h for h in (facts.get("criticHistory") or []) if isinstance(h, dict)
+    ]
 
     for p in picks or []:
         anc = p.get("anchor") or {}
@@ -1355,12 +1578,27 @@ def update_session_facts_and_compact(
     if critic and not critic.get("skipped"):
         if critic.get("pass"):
             open_issues = []
+            critic_history = []
         else:
             open_issues = [
                 f"[{d.get('area', '')}] {d.get('issue', '')}"
                 for d in (critic.get("defects") or [])[:4]
                 if d.get("issue")
             ]
+            areas = [
+                str(d.get("area") or "").strip()
+                for d in (critic.get("defects") or [])[:6]
+                if isinstance(d, dict) and str(d.get("severity") or "").lower() in ("high", "medium")
+            ]
+            critic_history.append(
+                {
+                    "score": float(critic.get("score") or 0.0),
+                    "passed": False,
+                    "areas": areas,
+                    "escalated": bool(critic.get("escalated") or (critic.get("stall") or {}).get("status") == "stall_approaching"),
+                }
+            )
+            critic_history = critic_history[-6:]
 
     facts = {
         "knownCoordinates": _dedupe_tail(coords, 14),
@@ -1368,6 +1606,7 @@ def update_session_facts_and_compact(
         "completedStages": _dedupe_tail(stages, 12),
         "userDecisions": _dedupe_tail(decisions, 10),
         "openIssues": _dedupe_tail(open_issues, 6),
+        "criticHistory": critic_history,
     }
 
     total_msgs = db.count_messages(session_id)
@@ -1432,17 +1671,23 @@ def build_session_memory_prompt(db: StudioDB, session_id: str) -> str:
 
     parts: list[str] = ["=== 本会话持久化记忆与运行日志（严禁违背既有成果与已确认坐标） ==="]
     if mem:
-        if mem.get("summary_md"):
-            parts.append(str(mem["summary_md"])[:1400])
+        summary_s = str(mem.get("summary_md") or "")[:1400]
+        if summary_s:
+            parts.append(summary_s)
         facts = mem.get("facts") or {}
-        if facts.get("knownCoordinates"):
-            parts.append("- 最新实机坐标/路径：" + "；".join(facts["knownCoordinates"][-6:]))
-        if facts.get("touchedAssets"):
-            parts.append("- 本会话已改动文件：" + "、".join(facts["touchedAssets"][-8:]))
-        if facts.get("userDecisions"):
-            parts.append("- 用户偏好/禁令：" + "；".join(facts["userDecisions"][-4:]))
-        if facts.get("openIssues"):
-            parts.append("- 上轮遗留待修问题：" + "；".join(facts["openIssues"]))
+        # Deduplicate against summary_md so coordinates/assets/decisions aren't billed twice in the same prompt!
+        new_coords = [c for c in (facts.get("knownCoordinates") or [])[-6:] if c and c not in summary_s]
+        if new_coords:
+            parts.append("- 最新实机坐标/路径：" + "；".join(new_coords))
+        new_assets = [a for a in (facts.get("touchedAssets") or [])[-8:] if a and a not in summary_s]
+        if new_assets:
+            parts.append("- 本会话已改动文件：" + "、".join(new_assets))
+        new_decs = [d for d in (facts.get("userDecisions") or [])[-4:] if d and d not in summary_s]
+        if new_decs:
+            parts.append("- 用户偏好/禁令：" + "；".join(new_decs))
+        new_issues = [i for i in (facts.get("openIssues") or []) if i and i not in summary_s]
+        if new_issues:
+            parts.append("- 上轮遗留待修问题：" + "；".join(new_issues))
 
     if journal:
         parts.append("近期运行记录：")

@@ -680,6 +680,423 @@ class TestRuntimeAuditFixes(unittest.TestCase):
             self.assertTrue(len(stable_a) > 100)
             self.assertEqual(stable_a, stable_b)
 
+    def test_17_blender_pipeline_qa_critic_stall_and_module_cache_hint(self) -> None:
+        import json as _json
+        import struct as _struct
+
+        from gas.agent.knowledge import _match_skill_snippets, index_local_skills
+        from gas.agent.workflow import _extract_critic_json, evaluate_critic_stall, update_session_facts_and_compact
+        from gas.engines.blender_runner import find_mesh_qa_script, run_blender_mesh_qa, run_blender_script
+        from gas.engines.platforms import check_model_preflight, check_project_models
+
+        # 1) Bundled mesh_qa_audit.py exists & Blender runner enforces --factory-startup + exit code 2 handling
+        qa_script = find_mesh_qa_script()
+        self.assertIsNotNone(qa_script)
+        assert qa_script is not None
+        self.assertTrue(qa_script.is_file())
+
+        captured_cmds: list[list[str]] = []
+
+        def _fake_popen(cmd: list[str], *, cwd: Path, timeout: int):
+            captured_cmds.append(list(cmd))
+            if "--json" in cmd:
+                jpath = Path(cmd[cmd.index("--json") + 1])
+                jpath.write_text(
+                    _json.dumps(
+                        {
+                            "ok": True,
+                            "pass": False,
+                            "profile": "roblox",
+                            "diagonal": 2.2,
+                            "total_tris": 4200,
+                            "errors": [
+                                "Helmet: inside-out closed shell",
+                                "Shield: floating part/fragment (0.2500 units from main asset)",
+                            ],
+                            "warnings": ["Helmet: unapplied scale (1.0, 1.0, 1.2)"],
+                            "skipped": [],
+                            "per_object": {"Helmet": {"tris": 4200, "islands": 1, "dimensions": [1, 1, 1]}},
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                return 2, "{}", ""
+            return 0, "ok", ""
+
+        with tempfile.TemporaryDirectory() as td:
+            proj = Path(td)
+            # Minimal valid GLB containing doubleSided=True + unmapped metallicFactor=1.0
+            bin_buf = bytearray()
+            # 3 vertices of a single triangle
+            for x, y, z in ((0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0)):
+                bin_buf.extend(_struct.pack("<fff", x, y, z))
+            while len(bin_buf) % 4 != 0:
+                bin_buf.append(0)
+            gltf_doc = {
+                "asset": {"version": "2.0"},
+                "buffers": [{"byteLength": len(bin_buf)}],
+                "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": len(bin_buf)}],
+                "accessors": [
+                    {
+                        "bufferView": 0,
+                        "componentType": 5126,
+                        "count": 3,
+                        "type": "VEC3",
+                        "min": [0.0, 0.0, 0.0],
+                        "max": [1.0, 1.0, 0.0],
+                    }
+                ],
+                "materials": [
+                    {
+                        "name": "AiRawMat",
+                        "doubleSided": True,
+                        "pbrMetallicRoughness": {"metallicFactor": 1.0},
+                    }
+                ],
+                "meshes": [{"primitives": [{"attributes": {"POSITION": 0}, "material": 0}]}],
+            }
+            j_bytes = _json.dumps(gltf_doc).encode("utf-8")
+            while len(j_bytes) % 4 != 0:
+                j_bytes += b" "
+            total_len = 12 + 8 + len(j_bytes) + 8 + len(bin_buf)
+            glb_path = proj / "hero.glb"
+            glb_path.write_bytes(
+                _struct.pack("<4sII", b"glTF", 2, total_len)
+                + _struct.pack("<II", len(j_bytes), 0x4E4F534A)
+                + j_bytes
+                + _struct.pack("<II", len(bin_buf), 0x004E4942)
+                + bytes(bin_buf)
+            )
+
+            # Fast preflight catches AI-mesh doubleSided + full metallic traps
+            fast_rep = check_model_preflight(glb_path, platform="roblox")
+            fast_codes = {i["code"] for i in fast_rep["issues"]}
+            self.assertIn("double_sided_material", fast_codes)
+            self.assertIn("full_metallic_without_map", fast_codes)
+
+            with patch("gas.engines.blender_runner.find_blender_exe", return_value="blender"), patch(
+                "gas.engines.blender_runner._run_blender_popen", side_effect=_fake_popen
+            ):
+                sres = run_blender_script(proj, code="print('hi')")
+                self.assertTrue(sres["ok"])
+                self.assertIn("--factory-startup", captured_cmds[-1])
+                self.assertIn("--python-exit-code", captured_cmds[-1])
+
+                qa_res = run_blender_mesh_qa(proj, model_path=glb_path, profile="roblox", accessory=True, ground_z=0.0)
+                self.assertTrue(qa_res["ok"])
+                self.assertFalse(qa_res["passed"])
+                self.assertEqual(qa_res["returncode"], 2)
+                self.assertIn("--accessory", captured_cmds[-1])
+                self.assertIn("--ground", captured_cmds[-1])
+
+                merged = check_project_models(proj, platform="roblox", rel_path="hero.glb", deep_audit=True, accessory=True)
+                self.assertFalse(merged["passed"])
+                self.assertTrue(any("inside-out closed shell" in i["message"] for i in merged["issues"]))
+                self.assertTrue(any("floating part/fragment" in i["message"] for i in merged["issues"]))
+
+            # 2) Studio ModuleScript sync surfaces Edit-mode require() cache bypass hint
+            mod_file = proj / "RigSpec.luau"
+            mod_file.write_text("return {version = 2}\n", encoding="utf-8")
+            ex = LocalToolExecutor("p1", proj, _MockStudioBridge("[]"))
+            sync_res = asyncio.run(
+                ex.execute(
+                    "studio_sync_script",
+                    {"local_path": "RigSpec.luau", "target_container": "ReplicatedStorage.RigSpec", "instance_type": "ModuleScript"},
+                )
+            )
+            self.assertTrue(sync_res["ok"])
+            self.assertIn(":Clone()", sync_res.get("editModeCacheHint", ""))
+
+        # 3) Critic 4-axis breakdown + stall-recovery progression (ok -> stall_approaching -> stalled)
+        parsed = _extract_critic_json(
+            _json.dumps(
+                {
+                    "breakdown": {
+                        "composition_silhouette": 2.0,
+                        "lighting_readability": 2.0,
+                        "materials_pbr": 1.5,
+                        "details_joints": 0.5,
+                    },
+                    "pass": False,
+                    "summary": "兜帽内侧空壳且布料过平",
+                    "defects": [{"severity": "high", "area": "兜帽", "issue": "底视透空", "fix": "补实体内颅"}],
+                }
+            )
+        )
+        self.assertIsNotNone(parsed)
+        assert parsed is not None
+        self.assertEqual(parsed["score"], 6.0)
+        self.assertEqual(parsed["breakdown"]["materials_pbr"], 1.5)
+
+        st0 = evaluate_critic_stall([], parsed)
+        self.assertEqual(st0["status"], "ok")
+
+        hist1 = [{"score": 5.8, "passed": False, "areas": ["兜帽"], "escalated": False}]
+        st1 = evaluate_critic_stall(hist1, parsed)
+        self.assertEqual(st1["status"], "stall_approaching")
+        self.assertIn("兜帽", st1["repeatedAreas"])
+        self.assertIn("架构级重构", st1["escalateInstruction"])
+
+        hist2 = [{"score": 6.0, "passed": False, "areas": ["兜帽"], "escalated": True}]
+        parsed_stuck = {**parsed, "score": 6.3}
+        st2 = evaluate_critic_stall(hist2, parsed_stuck)
+        self.assertEqual(st2["status"], "stalled")
+
+        # 4) Session memory persists criticHistory on fail and clears on pass
+        with tempfile.TemporaryDirectory() as td:
+            db = StudioDB(Path(td) / "studio.sqlite3")
+            db.create_session("s1", "p1", "test")
+            saved1 = update_session_facts_and_compact(db, session_id="s1", project_id="p1", critic={**parsed, "escalated": True})
+            self.assertEqual(len(saved1["facts"]["criticHistory"]), 1)
+            saved2 = update_session_facts_and_compact(db, session_id="s1", project_id="p1", critic={"skipped": False, "pass": True, "score": 8.6, "defects": []})
+            self.assertEqual(saved2["facts"]["criticHistory"], [])
+
+        # 5) Local skill router discovers installed blender-3d-agent-pipeline first for 3D modeling queries
+        index_local_skills(force=True)
+        matched = _match_skill_snippets("优化角色建模、UV 烘焙与骨骼权重", engine_kind="roblox")
+        if matched:
+            self.assertEqual(matched[0][0], "blender-3d-agent-pipeline")
+
+    def test_18_part_by_part_locked_sculpting_workflow(self) -> None:
+        from gas.agent.knowledge import _compact_project_context
+        from gas.agent.workflow import build_stage_plan, resolve_execution_speed
+
+        # 1) Smart speed routing: single part focus -> fast; full multi-part hero sculpt -> continuous
+        r_single = resolve_execution_speed("auto", "先把头部头盔做出来，再精修一下下摆弧度", has_reference=True)
+        self.assertEqual(r_single["resolved"], "fast")
+
+        r_full = resolve_execution_speed("auto", "照着效果图分部件从头做整套铁骑士角色模型", has_reference=True)
+        self.assertEqual(r_full["resolved"], "continuous")
+
+        # 2) Stage planner emits 5-stage Part-by-Part Locked Sculpting plan for hero/character/part-sculpt requests
+        stages = build_stage_plan("按效果图分部件单独精雕黑铁骑士模型", has_reference=True)
+        stage_ids = [s["id"] for s in stages]
+        self.assertEqual(
+            stage_ids,
+            ["part_1_master", "part_2a_secondary", "part_2b_torso", "part_3_limbs_gear", "final_assembly_bake"],
+        )
+        self.assertTrue(all(s["shouldCritic"] for s in stages))
+
+        # 3) Full LocalToolExecutor lifecycle: init_plan -> record -> compare_sheet -> lock -> protect locked -> split_part -> context injection
+        with tempfile.TemporaryDirectory() as td:
+            proj = Path(td)
+            ref_img = proj / "docs" / "concept.png"
+            ref_img.parent.mkdir(parents=True)
+            Image.new("RGB", (600, 900), (40, 45, 60)).save(ref_img)
+            part_img = proj / "assets" / "src" / "iron_knight" / "head_v1.png"
+            part_img.parent.mkdir(parents=True)
+            Image.new("RGB", (512, 512), (90, 95, 110)).save(part_img)
+
+            ex = LocalToolExecutor("p1", proj, _MockStudioBridge(), reference_image=ref_img, allow_studio=False)
+
+            init_r = asyncio.run(
+                ex.execute(
+                    "model_part_sculpt",
+                    {"op": "init_plan", "asset_name": "iron_knight", "asset_kind": "character", "target_height": 2.22},
+                )
+            )
+            self.assertTrue(init_r["ok"])
+            self.assertEqual(init_r["manifest"]["activePartId"], "part_1_head")
+
+            cmp_r = asyncio.run(
+                ex.execute(
+                    "model_part_sculpt",
+                    {
+                        "op": "compare_sheet",
+                        "asset_name": "iron_knight",
+                        "part_id": "part_1_head",
+                        "render_path": "assets/src/iron_knight/head_v1.png",
+                        "ref_crop_box": [0.25, 0.05, 0.75, 0.35],
+                    },
+                )
+            )
+            self.assertTrue(cmp_r["ok"])
+            self.assertTrue(cmp_r["visionAttached"])
+            self.assertTrue((proj / cmp_r["comparisonPath"]).is_file())
+            self.assertEqual(len(ex.pop_pending_vision_images()), 1)
+
+            lock_r = asyncio.run(
+                ex.execute(
+                    "model_part_sculpt",
+                    {
+                        "op": "lock_part",
+                        "asset_name": "iron_knight",
+                        "part_id": "part_1_head",
+                        "blend_path": "assets/src/iron_knight/part_1_head_locked.blend",
+                        "seam_anchors": {"neck_ring": {"center": [0.0, 0.0, 1.72], "radius": 0.095}},
+                        "tris": 2800,
+                        "qa_passed": True,
+                    },
+                )
+            )
+            self.assertTrue(lock_r["ok"])
+            self.assertTrue(lock_r["locked"])
+            self.assertEqual(lock_r["nextPart"]["id"], "part_2a_pauldrons_gorget")
+
+            # Attempting to overwrite a locked master part MUST be blocked
+            blocked = asyncio.run(
+                ex.execute(
+                    "model_part_sculpt",
+                    {"op": "record_part", "asset_name": "iron_knight", "part_id": "part_1_head", "notes": "accidental overwrite"},
+                )
+            )
+            self.assertFalse(blocked["ok"])
+            self.assertIn("已作为母版锁定", blocked["error"])
+
+            # Dynamic sub-splitting works cleanly when a stage is too complex
+            split_r = asyncio.run(
+                ex.execute(
+                    "model_part_sculpt",
+                    {
+                        "op": "split_part",
+                        "asset_name": "iron_knight",
+                        "part_id": "part_2a_pauldrons_gorget",
+                        "sub_parts": [
+                            {"id": "part_2a1_gorget", "title": "Part 2A-1 · 护喉与立领"},
+                            {"id": "part_2a2_pauldrons", "title": "Part 2A-2 · 哥特尖塔肩甲"},
+                        ],
+                    },
+                )
+            )
+            self.assertTrue(split_r["ok"])
+            new_ids = [p["id"] for p in split_r["manifest"]["parts"]]
+            self.assertIn("part_2a1_gorget", new_ids)
+            self.assertIn("part_2a2_pauldrons", new_ids)
+            self.assertNotIn("part_2a_pauldrons_gorget", new_ids)
+
+            # Workspace context automatically surfaces locked masters & seam anchors across turns
+            ctx = _compact_project_context(proj, "roblox")
+            self.assertIn("iron_knight", ctx)
+            self.assertIn("part_1_head", ctx)
+            self.assertIn("neck_ring", ctx)
+
+    def test_19_eight_domain_smart_workflow_router_and_gates(self) -> None:
+        from gas.agent.domain_workflows import (
+            build_domain_stage_plan,
+            build_domain_workflow_prompt,
+            classify_workflow_domain,
+            list_workflow_domains,
+        )
+        from gas.agent.knowledge import build_split_experience_injection, read_knowledge_bundle
+        from gas.agent.workflow import infer_verification_contract
+
+        # 1) All 9 options (auto + 8 concrete workflows) and all 7 playbooks present
+        domains = list_workflow_domains()
+        self.assertEqual(len(domains), 9)
+        kb = read_knowledge_bundle()
+        self.assertIn("5.5 studs", kb["scenePropExperience"])
+        self.assertIn("Server Authority", kb["gameplayExperience"])
+        self.assertIn("ResetOnSpawn", kb["uiUxExperience"])
+        self.assertIn("studio_capture_motion_preview", kb["animationVfxExperience"])
+
+        # 2) Accurate domain separation across all 8 workflows
+        d_char = classify_workflow_domain("按效果图分部件单独精雕黑铁骑士头盔和披风布料", has_reference=True)
+        self.assertEqual(d_char["domain"], "character_outfit")
+
+        d_prop = classify_workflow_domain("用 Sculta 做一个哥特风石桥和塔楼场景部件模型")
+        self.assertEqual(d_prop["domain"], "scene_prop_foliage")
+        self.assertEqual(d_prop["subTrack"], "hard_surface")
+
+        d_tree = classify_workflow_domain("用 Blender 建模一棵带根颈的苍劲古松树")
+        self.assertEqual(d_tree["domain"], "scene_prop_foliage")
+        self.assertEqual(d_tree["subTrack"], "foliage_organic")
+
+        d_map = classify_workflow_domain("按效果图调整全图光影氛围、地形起伏并批量铺设草地植被", has_reference=True)
+        self.assertEqual(d_map["domain"], "map_level")
+
+        d_gp = classify_workflow_domain("实现商店购买、服务端金币校验和 DataStore 存档系统")
+        self.assertEqual(d_gp["domain"], "gameplay_system")
+
+        d_ui = classify_workflow_domain("优化手机竖屏和 iPad 上的 HUD 血条与背包弹窗排版布局，避开刘海安全区")
+        self.assertEqual(d_ui["domain"], "ui_hud")
+
+        d_anim = classify_workflow_domain("修复巡夜人走路外八字、调整挥砍连招和刀光粒子特效")
+        self.assertEqual(d_anim["domain"], "animation_vfx")
+
+        d_dbg = classify_workflow_domain("排查控制台报错与掉帧卡顿，做一次防外挂安全审计")
+        self.assertEqual(d_dbg["domain"], "debug_qa_opt")
+
+        d_orch = classify_workflow_domain(
+            "从零策划并做一套完整副本：包含 Boss 角色盔甲模型、走路挥砍动画、主岛地图光影、战斗存档玩法和手机适配 UI"
+        )
+        self.assertEqual(d_orch["domain"], "design_orchestration")
+
+        # 3) Explicit user domain lock overrides auto-detection cleanly
+        d_lock = classify_workflow_domain("调整一下灯光颜色", requested_domain="ui_hud")
+        self.assertEqual(d_lock["domain"], "ui_hud")
+        self.assertTrue(d_lock["domainLocked"])
+
+        # 4) Scene prop plan never drags character helmet locking; inserts Stage 0 when no reference, skips when reference exists
+        prop_stages_no_ref = build_domain_stage_plan(d_prop, "用 Sculta 做一个石桥模型", has_reference=False)
+        self.assertEqual(prop_stages_no_ref[0]["id"], "stage_0_concept")
+        self.assertEqual(prop_stages_no_ref[1]["id"], "prop_scale_structure")
+        prop_stages = build_domain_stage_plan(d_prop, "用 Sculta 做一个石桥模型", has_reference=True)
+        self.assertEqual(prop_stages[0]["id"], "prop_scale_structure")
+        prop_prompt = build_domain_workflow_prompt(d_prop)
+        self.assertIn("严禁套用人物头盔分件流程", prop_prompt)
+
+        ui_contract = infer_verification_contract(
+            "优化手机竖屏 HUD 布局与按钮大小",
+            mode="agent",
+            studio_touched=False,
+            code_touched_files=["src/StarterGui/Hud.client.luau"],
+            model_touched=False,
+            has_picks=False,
+            workflow_domain="ui_hud",
+        )
+        self.assertEqual(ui_contract["required"], "ui")
+
+        # 5) KV-cache static prefix remains byte-identical across different domains while dynamic turn block isolates domain rules
+        with tempfile.TemporaryDirectory() as td:
+            proj = Path(td)
+            st_ui, dyn_ui = build_split_experience_injection(proj, "优化手机竖屏 HUD 按钮布局", domain_info=d_ui)
+            st_char, dyn_char = build_split_experience_injection(proj, "精雕铁骑士头盔", domain_info=d_char)
+            self.assertEqual(st_ui, st_char)
+            self.assertIn("ResetOnSpawn", dyn_ui)
+            self.assertNotIn("Cloth Sim", dyn_ui)
+            self.assertIn("model_part_sculpt", dyn_char)
+            self.assertNotIn("ResetOnSpawn", dyn_char)
+
+            # 6) /api/workflow/domains & /api/knowledge expose new playbooks
+            app = create_app(config_store=ConfigStore(proj / "config.json"), db=StudioDB(proj / "studio.sqlite3"))
+            client = TestClient(app)
+            r_dom = client.get("/api/workflow/domains")
+            self.assertEqual(r_dom.status_code, 200)
+            self.assertEqual(len(r_dom.json()["domains"]), 9)
+            r_kb = client.get("/api/knowledge")
+            self.assertEqual(r_kb.status_code, 200)
+            kjson = r_kb.json()
+            for key in (
+                "scenePropExperience",
+                "gameplayExperience",
+                "uiUxExperience",
+                "animationVfxExperience",
+                "debugOptExperience",
+                "designOrchestrationExperience",
+                "audioCameraFeelExperience",
+            ):
+                self.assertTrue(len(kjson.get(key) or "") > 100, f"missing playbook {key}")
+
+            # 7) Conditional audio/camera/feel attachment & 8-domain custom rule scoping
+            p_feel = build_domain_workflow_prompt(d_gp, user_text="优化跳跃土狼时间、冲刺 FOV 相机和打击音效混音")
+            self.assertIn("SoundGroup", p_feel)
+            self.assertIn("Coyote Time", p_feel)
+            p_plain = build_domain_workflow_prompt(d_gp, user_text="实现商店购买和金币校验")
+            self.assertNotIn("SoundGroup", p_plain)
+
+            from gas.agent.rules import RulesStore
+
+            rs = RulesStore(proj / "custom_rules.json")
+            rs.create_rule(title="UI 专用规矩", content="按钮圆角统一 8px", scope="ui_hud")
+            rs.create_rule(title="角色专用规矩", content="骑士甲片保持暗冷灰", scope="character_outfit")
+            blk_ui, titles_ui = rs.build_prompt_block(lane="fast", user_text="调界面", workflow_domain="ui_hud")
+            self.assertIn("UI 专用规矩", titles_ui)
+            self.assertNotIn("角色专用规矩", titles_ui)
+            self.assertIn("按钮圆角统一 8px", blk_ui)
+            _blk_ch, titles_ch = rs.build_prompt_block(lane="fast", user_text="雕头盔", workflow_domain="character_outfit")
+            self.assertIn("角色专用规矩", titles_ch)
+            self.assertNotIn("UI 专用规矩", titles_ch)
+
 
 if __name__ == "__main__":
     unittest.main()

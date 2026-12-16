@@ -81,9 +81,17 @@ def run_sculta_eval(
     cmd.append("--strict" if strict else "--no-strict")
 
     temp_file: Path | None = None
+    root_res = project_root.resolve()
+
+    def _safe_under_root(rel: str) -> Path:
+        cand = (root_res / rel).resolve()
+        if cand != root_res and root_res not in cand.parents:
+            raise PermissionError(f"Path escapes project root: {rel}")
+        return cand
+
     try:
         if script_path:
-            src = (project_root / script_path).resolve()
+            src = _safe_under_root(script_path)
             script_arg = str(src)
         else:
             fd, tname = tempfile.mkstemp(prefix="gas_sculta_", suffix=f".{engine_name}")
@@ -94,15 +102,15 @@ def run_sculta_eval(
 
         resolved_mesh: Path | None = None
         if out_mesh:
-            resolved_mesh = (project_root / out_mesh).resolve()
+            resolved_mesh = _safe_under_root(out_mesh)
             resolved_mesh.parent.mkdir(parents=True, exist_ok=True)
             cmd.extend(["--out", str(resolved_mesh)])
 
         resolved_png: Path | None = None
         if render_png:
-            resolved_png = (project_root / render_png).resolve()
+            resolved_png = _safe_under_root(render_png)
         else:
-            cap_dir = project_root / "docs" / "proof" / engine_name
+            cap_dir = root_res / "docs" / "proof" / engine_name
             cap_dir.mkdir(parents=True, exist_ok=True)
             resolved_png = cap_dir / f"{engine_name}_{uuid.uuid4().hex[:8]}.png"
         resolved_png.parent.mkdir(parents=True, exist_ok=True)
@@ -110,29 +118,85 @@ def run_sculta_eval(
 
         resolved_svg: Path | None = None
         if draw_svg:
-            resolved_svg = (project_root / draw_svg).resolve()
+            resolved_svg = _safe_under_root(draw_svg)
             resolved_svg.parent.mkdir(parents=True, exist_ok=True)
             cmd.extend(["--draw", str(resolved_svg)])
 
         cmd.append(script_arg)
 
-        proc = subprocess.run(
+        from .op_registry import (
+            OperationCancelledError,
+            is_current_op_cancelled,
+            raise_if_cancelled,
+            register_subprocess,
+            unregister_subprocess,
+        )
+        import threading
+        import time
+
+        raise_if_cancelled()
+        proc = subprocess.Popen(
             cmd,
-            cwd=str(project_root),
+            cwd=str(root_res),
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            timeout=timeout,
             text=True,
             encoding="utf-8",
             errors="replace",
             **_subproc_kwargs(),
         )
+        register_subprocess(proc)
+        out_chunks: list[str] = []
+        err_chunks: list[str] = []
+
+        def _drain(stream: Any, sink: list[str]) -> None:
+            if stream is None:
+                return
+            try:
+                while True:
+                    chunk = stream.read(4096)
+                    if not chunk:
+                        break
+                    sink.append(chunk)
+            except Exception:
+                pass
+
+        t_out = threading.Thread(target=_drain, args=(proc.stdout, out_chunks), daemon=True)
+        t_err = threading.Thread(target=_drain, args=(proc.stderr, err_chunks), daemon=True)
+        t_out.start()
+        t_err.start()
+        try:
+            deadline = time.monotonic() + max(5, int(timeout))
+            while proc.poll() is None:
+                if is_current_op_cancelled():
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=2.0)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                    raise OperationCancelledError("Sculta 建模任务已手动停止")
+                if time.monotonic() >= deadline:
+                    proc.kill()
+                    raise subprocess.TimeoutExpired(cmd, timeout)
+                time.sleep(0.08)
+            t_out.join(timeout=2.5)
+            t_err.join(timeout=2.5)
+        finally:
+            unregister_subprocess(proc)
+            for st in (proc.stdout, proc.stderr):
+                try:
+                    if st is not None:
+                        st.close()
+                except Exception:
+                    pass
+        stdout_txt = "".join(out_chunks)
+        stderr_txt = "".join(err_chunks)
         return {
             "ok": proc.returncode == 0,
             "engine": engine_name,
             "returncode": proc.returncode,
-            "stdout": proc.stdout[-4000:],
-            "stderr": proc.stderr[-2500:],
+            "stdout": stdout_txt[-4000:],
+            "stderr": stderr_txt[-2500:],
             "out_mesh": str(resolved_mesh) if resolved_mesh and resolved_mesh.is_file() else None,
             "render_png": str(resolved_png) if resolved_png and resolved_png.is_file() else None,
             "draw_svg": str(resolved_svg) if resolved_svg and resolved_svg.is_file() else None,

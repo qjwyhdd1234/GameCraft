@@ -688,9 +688,24 @@ def build_restore_camera_luau(camera: dict[str, Any]) -> str:
     )
 
 
-def build_smart_camera_luau(preset: str = "hero_34", target_path: str = "", fov: float = 52.0) -> str:
-    """Position Studio CurrentCamera at a concept-art-friendly anti-occlusion viewpoint."""
-    preset_clean = preset if preset in ("hero_34", "eye_level", "overview_45", "closeup") else "hero_34"
+def build_smart_camera_luau(
+    preset: str = "hero_34",
+    target_path: str = "",
+    fov: float = 52.0,
+    *,
+    scope: str = "object",
+    min_distance: float = 0.0,
+    sector_radius_hint: float = 145.0,
+) -> str:
+    """Position Studio CurrentCamera at a concept-art-friendly anti-occlusion viewpoint.
+
+    When scope='sector', expands target_path from a single clicked prop (e.g. S4_WillowSpring_GlassAqueduct)
+    to the ENTIRE sector/zone bounding box (matching sector prefix siblings or all models within sector_radius_hint),
+    honors min_distance from the user's current sector shot, and lifts above local trees instead of collapsing inward.
+    """
+    valid_presets = ("hero_34", "hero_front", "eye_level", "overview_45", "top_overview", "side_flank", "back_reverse", "closeup")
+    preset_clean = preset if preset in valid_presets else "hero_34"
+    scope_clean = "sector" if scope == "sector" else "object"
     return f"""
 local HttpService = game:GetService("HttpService")
 local cam = workspace.CurrentCamera
@@ -700,6 +715,9 @@ end
 
 local preset = {json.dumps(preset_clean)}
 local targetPath = {json.dumps(target_path or "")}
+local scopeMode = {json.dumps(scope_clean)}
+local minDistanceFloor = {float(max(0.0, min_distance)):.2f}
+local sectorSearchRadius = {float(max(60.0, min(320.0, sector_radius_hint))):.1f}
 
 local function findByPath(pathStr)
     if not pathStr or pathStr == "" then return nil end
@@ -717,18 +735,137 @@ end
 
 local center = Vector3.new(0, 12, 0)
 local radius = 60
+local matchedSectorPrefix = ""
+local sectorMemberCount = 0
 
 local targetInst = findByPath(targetPath)
+local seedCenter = nil
 if targetInst and targetInst:IsA("Model") then
     local ok, bcf, bsize = pcall(function() return targetInst:GetBoundingBox() end)
     if ok and bsize.Magnitude > 0.5 then
+        seedCenter = bcf.Position
         center = bcf.Position
         radius = math.max(10, bsize.Magnitude * 0.55)
     end
 elseif targetInst and targetInst:IsA("BasePart") then
+    seedCenter = targetInst.Position
     center = targetInst.Position
     radius = math.max(8, targetInst.Size.Magnitude * 0.6)
-else
+elseif targetInst and targetInst:IsA("Folder") then
+    local minV, maxV, cnt = Vector3.new(1e9, 1e9, 1e9), Vector3.new(-1e9, -1e9, -1e9), 0
+    for _, d in ipairs(targetInst:GetDescendants()) do
+        if d:IsA("BasePart") and d.Transparency < 0.95 and d.Size.Magnitude < 600 then
+            local p = d.Position
+            minV = Vector3.new(math.min(minV.X, p.X), math.min(minV.Y, p.Y), math.min(minV.Z, p.Z))
+            maxV = Vector3.new(math.max(maxV.X, p.X), math.max(maxV.Y, p.Y), math.max(maxV.Z, p.Z))
+            cnt += 1
+        end
+    end
+    if cnt > 0 then
+        seedCenter = (minV + maxV) * 0.5
+        center = seedCenter
+        radius = math.clamp((maxV - minV).Magnitude * 0.52, 24, 240)
+    end
+end
+
+if scopeMode == "sector" then
+    -- Expand single clicked prop inside a sector to the ENTIRE sector's bounding hull!
+    local minV = Vector3.new(1e9, 1e9, 1e9)
+    local maxV = Vector3.new(-1e9, -1e9, -1e9)
+    local function includeBox(pos, sz)
+        local half = sz * 0.5
+        local lo, hi = pos - half, pos + half
+        minV = Vector3.new(math.min(minV.X, lo.X), math.min(minV.Y, lo.Y), math.min(minV.Z, lo.Z))
+        maxV = Vector3.new(math.max(maxV.X, hi.X), math.max(maxV.Y, hi.Y), math.max(maxV.Z, hi.Z))
+        sectorMemberCount += 1
+    end
+
+    if not seedCenter and cam then
+        seedCenter = cam.Focus and cam.Focus.Position or (cam.CFrame.Position + cam.CFrame.LookVector * 80)
+    end
+
+    -- 1) Try matching named sector prefix (e.g. S4_WillowSpring_GlassAqueduct -> S4_WillowSpring_ or S4_)
+    local prefixes = {{}}
+    if targetInst then
+        local nm = targetInst.Name
+        local p2 = string.match(nm, "^([A-Za-z0-9]+_[A-Za-z0-9]+)_")
+        if p2 and #p2 >= 4 then table.insert(prefixes, p2 .. "_") end
+        local p1 = string.match(nm, "^([SsZzAa]%d+)_") or string.match(nm, "^(Sector%w+)_") or string.match(nm, "^(Zone%w+)_") or string.match(nm, "^(Area%w+)_")
+        if p1 and #p1 >= 2 then table.insert(prefixes, p1 .. "_") end
+    end
+
+    for _, pref in ipairs(prefixes) do
+        local tmpMin, tmpMax, tmpCnt = Vector3.new(1e9, 1e9, 1e9), Vector3.new(-1e9, -1e9, -1e9), 0
+        local function scanPref(parent, depth)
+            for _, ch in ipairs(parent:GetChildren()) do
+                if ch:IsA("Terrain") or ch:IsA("Camera") or ch.Name == "__GAS_ISOLATE_STAGE__" then
+                    -- skip
+                elseif string.sub(ch.Name, 1, #pref) == pref then
+                    if ch:IsA("Model") then
+                        local okB, bcf, bsz = pcall(function() return ch:GetBoundingBox() end)
+                        if okB and bsz.Magnitude > 0.5 and bsz.Magnitude < 550 then
+                            local lo, hi = bcf.Position - bsz * 0.5, bcf.Position + bsz * 0.5
+                            tmpMin = Vector3.new(math.min(tmpMin.X, lo.X), math.min(tmpMin.Y, lo.Y), math.min(tmpMin.Z, lo.Z))
+                            tmpMax = Vector3.new(math.max(tmpMax.X, hi.X), math.max(tmpMax.Y, hi.Y), math.max(tmpMax.Z, hi.Z))
+                            tmpCnt += 1
+                        end
+                    elseif ch:IsA("BasePart") and ch.Size.Magnitude < 550 then
+                        local lo, hi = ch.Position - ch.Size * 0.5, ch.Position + ch.Size * 0.5
+                        tmpMin = Vector3.new(math.min(tmpMin.X, lo.X), math.min(tmpMin.Y, lo.Y), math.min(tmpMin.Z, lo.Z))
+                        tmpMax = Vector3.new(math.max(tmpMax.X, hi.X), math.max(tmpMax.Y, hi.Y), math.max(tmpMax.Z, hi.Z))
+                        tmpCnt += 1
+                    end
+                elseif ch:IsA("Folder") and depth < 3 then
+                    scanPref(ch, depth + 1)
+                end
+            end
+        end
+        scanPref(workspace, 0)
+        if tmpCnt >= 2 then
+            minV, maxV, sectorMemberCount = tmpMin, tmpMax, tmpCnt
+            matchedSectorPrefix = pref
+            break
+        end
+    end
+
+    -- 2) Also union nearby non-baseplate models within sectorSearchRadius of seedCenter so trees/ponds/cliffs without prefix stay in frame!
+    if seedCenter then
+        local function scanNear(parent, depth)
+            for _, ch in ipairs(parent:GetChildren()) do
+                if ch:IsA("Terrain") or ch:IsA("Camera") or ch.Name == "__GAS_ISOLATE_STAGE__" then
+                    -- skip
+                elseif ch:IsA("Folder") and depth < 2 then
+                    scanNear(ch, depth + 1)
+                elseif ch:IsA("Model") then
+                    local okB, bcf, bsz = pcall(function() return ch:GetBoundingBox() end)
+                    if okB and bsz.Magnitude > 1.5 and bsz.Magnitude < 360 then
+                        local dXZ = (Vector3.new(bcf.Position.X, 0, bcf.Position.Z) - Vector3.new(seedCenter.X, 0, seedCenter.Z)).Magnitude
+                        if dXZ <= sectorSearchRadius then
+                            includeBox(bcf.Position, bsz)
+                        end
+                    end
+                elseif ch:IsA("BasePart") and ch.Transparency < 0.95 and ch.Size.Magnitude > 3 and ch.Size.Magnitude < 280 then
+                    local dXZ = (Vector3.new(ch.Position.X, 0, ch.Position.Z) - Vector3.new(seedCenter.X, 0, seedCenter.Z)).Magnitude
+                    if dXZ <= sectorSearchRadius then
+                        includeBox(ch.Position, ch.Size)
+                    end
+                end
+            end
+        end
+        scanNear(workspace, 0)
+    end
+
+    if sectorMemberCount > 0 then
+        center = (minV + maxV) * 0.5
+        local spanXZ = math.max(maxV.X - minV.X, maxV.Z - minV.Z)
+        local spanY = maxV.Y - minV.Y
+        local diag = math.sqrt(spanXZ * spanXZ + spanY * spanY)
+        radius = math.clamp(math.max(spanXZ * 0.58, diag * 0.48), 68, 250)
+    elseif seedCenter then
+        center = seedCenter
+        radius = math.max(radius, 85)
+    end
+elseif not targetInst then
     -- Auto-compute bounding box of non-baseplate models in Workspace
     local minV = Vector3.new(1e9, 1e9, 1e9)
     local maxV = Vector3.new(-1e9, -1e9, -1e9)
@@ -754,17 +891,39 @@ else
 end
 
 local azDeg, elDeg, distMult, outFov = 35, 20, 2.05, {float(fov)}
-if preset == "eye_level" then
-    azDeg, elDeg, distMult, outFov = 28, 7, 1.55, 55
-elseif preset == "overview_45" then
-    azDeg, elDeg, distMult, outFov = 40, 42, 2.45, 48
-elseif preset == "closeup" then
-    azDeg, elDeg, distMult, outFov = 32, 16, 1.35, 44
+if scopeMode == "sector" then
+    if preset == "eye_level" then
+        azDeg, elDeg, distMult, outFov = 28, 12, 1.45, 62
+    elseif preset == "hero_front" then
+        azDeg, elDeg, distMult, outFov = 22, 22, 1.75, 58
+    elseif preset == "overview_45" or preset == "top_overview" then
+        azDeg, elDeg, distMult, outFov = 42, 52, 2.05, 58
+    elseif preset == "side_flank" then
+        azDeg, elDeg, distMult, outFov = 95, 20, 1.85, 54
+    elseif preset == "back_reverse" then
+        azDeg, elDeg, distMult, outFov = 208, 24, 1.85, 58
+    elseif preset == "closeup" then
+        azDeg, elDeg, distMult, outFov = 32, 18, 1.35, 50
+    end
+else
+    if preset == "eye_level" then
+        azDeg, elDeg, distMult, outFov = 28, 7, 1.55, 55
+    elseif preset == "hero_front" then
+        azDeg, elDeg, distMult, outFov = 22, 14, 1.95, 50
+    elseif preset == "overview_45" or preset == "top_overview" then
+        azDeg, elDeg, distMult, outFov = 40, 48, 2.55, 48
+    elseif preset == "side_flank" then
+        azDeg, elDeg, distMult, outFov = 92, 10, 2.25, 42
+    elseif preset == "back_reverse" then
+        azDeg, elDeg, distMult, outFov = 205, 16, 2.05, 52
+    elseif preset == "closeup" then
+        azDeg, elDeg, distMult, outFov = 32, 16, 1.35, 44
+    end
 end
 
 local az = math.rad(azDeg)
 local el = math.rad(elDeg)
-local dist = math.max(16, radius * distMult)
+local dist = math.max(16, radius * distMult, minDistanceFloor)
 local offset = Vector3.new(
     math.cos(el) * math.sin(az) * dist,
     math.sin(el) * dist,
@@ -775,30 +934,45 @@ if preset == "eye_level" then
     desiredPos = Vector3.new(desiredPos.X, math.max(center.Y + 6.5, desiredPos.Y), desiredPos.Z)
 end
 
--- Anti-occlusion raycast: if a tree/wall sits between focus and camera, pull clear cleanly
+-- Anti-occlusion: for single objects pull clear of blockers; for whole-sector shots NEVER collapse inward into the middle of the sector — lift camera up above tree canopies instead!
 local rp = RaycastParams.new()
 rp.FilterType = Enum.RaycastFilterType.Exclude
 if targetInst then rp.FilterDescendantsInstances = {{targetInst}} end
-local dirVec = desiredPos - center
-local hit = workspace:Raycast(center + Vector3.new(0, 2, 0), dirVec, rp)
 local occluded = false
-if hit and hit.Distance < dirVec.Magnitude - 3 then
-    occluded = true
-    local safeDist = math.max(12, hit.Distance - 3.5)
-    desiredPos = center + Vector3.new(0, 2, 0) + dirVec.Unit * safeDist + Vector3.new(0, 4.5, 0)
+if scopeMode == "sector" then
+    -- Check only immediate camera neighborhood (within 24 studs of lens) so interior landmarks don't cause false zoom-in
+    local toCenter = (center - desiredPos)
+    local nearHit = workspace:Raycast(desiredPos, toCenter.Unit * math.min(26, toCenter.Magnitude * 0.35), rp)
+    if nearHit then
+        occluded = true
+        desiredPos = desiredPos + Vector3.new(0, 26, 0)
+    end
+else
+    local dirVec = desiredPos - center
+    local hit = workspace:Raycast(center + Vector3.new(0, 2, 0), dirVec, rp)
+    if hit and hit.Distance < dirVec.Magnitude - 3 then
+        occluded = true
+        local safeDist = math.max(12, hit.Distance - 3.5)
+        desiredPos = center + Vector3.new(0, 2, 0) + dirVec.Unit * safeDist + Vector3.new(0, 4.5, 0)
+    end
 end
 
 cam.CameraType = Enum.CameraType.Scriptable
 cam.FieldOfView = outFov
 cam.CFrame = CFrame.lookAt(desiredPos, center)
 task.wait(0.08)
-cam.CameraType = Enum.CameraType.Fixed
+cam.CameraType = Enum.CameraType.Custom
 
 return "@@GAS_JSON@@" .. HttpService:JSONEncode({{
     ok = true,
     preset = preset,
+    scope = scopeMode,
+    matchedSectorPrefix = matchedSectorPrefix,
+    sectorMemberCount = sectorMemberCount,
     occludedAdjusted = occluded,
     focus = {{math.floor(center.X*10)/10, math.floor(center.Y*10)/10, math.floor(center.Z*10)/10}},
+    radius = math.floor(radius*10)/10,
+    dist = math.floor(dist*10)/10,
     fov = outFov,
 }}) .. "@@END_GAS_JSON@@"
 """
@@ -1063,6 +1237,1092 @@ async def capture_studio_spatial_snapshot(
         "image_path": str(img_path),
         "meta": meta,
         "regions": regions,
+    }
+
+
+MULTI_ANGLE_SCENE_VIEWS: list[dict[str, str]] = [
+    {"key": "hero_front", "label": "主英雄视角 (Hero Front)", "preset": "hero_front"},
+    {"key": "top_overview", "label": "45° 高空鸟瞰 (Top Overview)", "preset": "top_overview"},
+    {"key": "side_flank", "label": "侧翼高低差剖面 (Side Elevation)", "preset": "side_flank"},
+    {"key": "back_reverse", "label": "反向回望视角 (Back Reverse)", "preset": "back_reverse"},
+]
+
+
+def _overlay_side_elevation_ruler(image_path: Path, focus_y: float = 0.0, radius: float = 40.0) -> None:
+    """Stamp crisp elevation ruler tick marks onto the right edge of side_flank shots for visual height judgment."""
+    try:
+        with Image.open(image_path) as im:
+            rgb = im.convert("RGB")
+            w, h = rgb.size
+            draw = ImageDraw.Draw(rgb)
+            rx = w - 74
+            draw.rectangle([rx - 6, 10, w - 8, h - 10], fill=(16, 22, 32))
+            draw.line([(rx, 24), (rx, h - 24)], fill=(96, 220, 255), width=2)
+            half_span = max(12.0, min(80.0, radius * 0.75))
+            ticks = [(-1.0, -half_span), (-0.5, -half_span * 0.5), (0.0, 0.0), (0.5, half_span * 0.5), (1.0, half_span)]
+            for frac, dy in ticks:
+                py = int(round((h * 0.5) - frac * (h * 0.38)))
+                draw.line([(rx - 4, py), (rx + 10, py)], fill=(255, 224, 102), width=2)
+                abs_y = focus_y + dy
+                draw.text((rx + 14, py - 6), f"{abs_y:+.0f}s", fill=(235, 244, 255))
+            rgb.save(image_path, format="PNG")
+    except Exception:
+        pass
+
+
+def render_reference_vs_live_comparison_board(
+    reference_image: Path,
+    live_image: Path,
+    out_path: Path,
+    *,
+    title: str = "REFERENCE vs LIVE STUDIO",
+    subtitle: str = "",
+) -> Path:
+    """Compose a clean side-by-side (Left Reference | Right Live Capture) comparison PNG."""
+    with Image.open(reference_image) as rim, Image.open(live_image) as lim:
+        ref_rgb = rim.convert("RGB")
+        live_rgb = lim.convert("RGB")
+    cell_w, cell_h = 640, 440
+    header_h = 52
+    pad = 12
+    canvas_w = cell_w * 2 + pad * 3
+    canvas_h = header_h + cell_h + pad * 2
+    board = Image.new("RGB", (canvas_w, canvas_h), (18, 22, 30))
+    draw = ImageDraw.Draw(board)
+    draw.rectangle([0, 0, canvas_w, header_h], fill=(24, 30, 42))
+    draw.text((16, 8), title[:78], fill=(240, 246, 255))
+    if subtitle:
+        draw.text((16, 30), subtitle[:104], fill=(160, 178, 204))
+
+    for idx, (lbl, im_obj) in enumerate((("REFERENCE CONCEPT", ref_rgb), ("LIVE REAL-TIME CAPTURE", live_rgb))):
+        x0 = pad + idx * (cell_w + pad)
+        y0 = header_h + pad
+        draw.rectangle([x0, y0, x0 + cell_w, y0 + cell_h], fill=(28, 34, 46), outline=(56, 70, 92))
+        draw.rectangle([x0, y0, x0 + cell_w, y0 + 26], fill=(36, 44, 60))
+        draw.text((x0 + 10, y0 + 6), lbl, fill=(226, 238, 255))
+        scale = min(cell_w / max(1, im_obj.width), (cell_h - 26) / max(1, im_obj.height))
+        nw, nh = max(1, int(round(im_obj.width * scale))), max(1, int(round(im_obj.height * scale)))
+        rs = im_obj.resize((nw, nh), Image.Resampling.LANCZOS)
+        board.paste(rs, (x0 + (cell_w - nw) // 2, y0 + 26 + ((cell_h - 26) - nh) // 2))
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    board.save(out_path, format="PNG")
+    return out_path
+
+
+_SECTOR_PROBE_LUAU_BODY = r"""
+local HttpService = game:GetService("HttpService")
+local ws = workspace
+local cam = ws.CurrentCamera
+if not cam then
+    return "@@GAS_JSON@@" .. HttpService:JSONEncode({ok = false, error = "No CurrentCamera"}) .. "@@END_GAS_JSON@@"
+end
+
+local function findByPath(pathStr)
+    if not pathStr or pathStr == "" then return nil end
+    local cur = game
+    for seg in string.gmatch(pathStr, "[^%.]+") do
+        if seg == "Workspace" and cur == game then
+            cur = ws
+        else
+            cur = cur:FindFirstChild(seg)
+        end
+        if not cur then return nil end
+    end
+    return cur
+end
+
+if baseLook.Magnitude < 1e-4 then
+    baseLook = Vector3.new(0, -0.5, -0.866)
+else
+    baseLook = baseLook.Unit
+end
+
+local targetInst = findByPath(targetPath)
+if not seedCenter and targetInst then
+    if targetInst:IsA("Model") then
+        local okB, bcf, bsz = pcall(function() return targetInst:GetBoundingBox() end)
+        if okB and bsz.Magnitude > 0.5 then seedCenter = bcf.Position end
+    elseif targetInst:IsA("BasePart") and not targetInst:IsA("Terrain") then
+        seedCenter = targetInst.Position
+    elseif targetInst:IsA("Folder") then
+        local fMin, fMax, fCnt = Vector3.new(1e9, 1e9, 1e9), Vector3.new(-1e9, -1e9, -1e9), 0
+        for _, d in ipairs(targetInst:GetDescendants()) do
+            if d:IsA("BasePart") and not d:IsA("Terrain") and d.Transparency < 0.95 and d.Size.X < 450 and d.Size.Z < 450 then
+                local p = d.Position
+                fMin = Vector3.new(math.min(fMin.X, p.X), math.min(fMin.Y, p.Y), math.min(fMin.Z, p.Z))
+                fMax = Vector3.new(math.max(fMax.X, p.X), math.max(fMax.Y, p.Y), math.max(fMax.Z, p.Z))
+                fCnt += 1
+            end
+        end
+        if fCnt > 0 then seedCenter = (fMin + fMax) * 0.5 end
+    end
+end
+
+if not seedCenter then
+    local rpC = RaycastParams.new()
+    rpC.FilterType = Enum.RaycastFilterType.Exclude
+    local hitC = ws:Raycast(basePos, baseLook * 1800, rpC)
+    if hitC then
+        seedCenter = hitC.Position
+    else
+        seedCenter = basePos + baseLook * 240
+    end
+end
+
+local v0 = basePos - seedCenter
+local baseDist = math.max(24.0, v0.Magnitude)
+local horiz0 = math.sqrt(v0.X * v0.X + v0.Z * v0.Z)
+local baseAz = math.atan2(v0.X, v0.Z)
+local baseEl = math.atan2(v0.Y, math.max(1e-4, horiz0))
+
+local vp = cam.ViewportSize
+local aspect = (vp.X > 1 and vp.Y > 1) and (vp.X / vp.Y) or aspectFallback
+local tanHalfY = math.tan(math.rad(fovDeg) * 0.5)
+local tanHalfX = tanHalfY * aspect
+
+-- 1) Build raycast filters:
+--    ignoreSea: giant ocean/baseplate BaseParts ONLY (CRITICAL: NEVER exclude workspace.Terrain because Terrain:IsA("BasePart") == true!)
+--    ignoreBridgeAndSea: additionally skips narrow bridges/docks/walkways/piers during island flood-fill so BFS NEVER leaks across a bridge to a neighboring island!
+local ignoreSea = {}
+local ignoreBridgeAndSea = {}
+local function isBridgeLikeName(nm)
+    return string.find(nm, "bridge", 1, true)
+        or string.find(nm, "pier", 1, true)
+        or string.find(nm, "dock", 1, true)
+        or string.find(nm, "walkway", 1, true)
+        or string.find(nm, "boardwalk", 1, true)
+        or string.find(nm, "causeway", 1, true)
+        or string.find(nm, "plank", 1, true)
+end
+for _, ch in ipairs(ws:GetDescendants()) do
+    if ch:IsA("BasePart") and not ch:IsA("Terrain") then
+        local nm = string.lower(ch.Name)
+        local sz = ch.Size
+        local isGiantSea = (sz.X > 450 or sz.Z > 450 or string.find(nm, "ocean", 1, true) or string.find(nm, "baseplate", 1, true))
+        if isGiantSea then
+            table.insert(ignoreSea, ch)
+            table.insert(ignoreBridgeAndSea, ch)
+        elseif isBridgeLikeName(nm) or (math.min(sz.X, sz.Z) < 30 and math.max(sz.X, sz.Z) > 26 and sz.Y < 16 and ch.Position.Y < seedCenter.Y + 45) then
+            table.insert(ignoreBridgeAndSea, ch)
+        end
+    end
+end
+
+local rpFull = RaycastParams.new()
+rpFull.FilterType = Enum.RaycastFilterType.Exclude
+rpFull.FilterDescendantsInstances = ignoreSea
+
+local rpLand = RaycastParams.new()
+rpLand.FilterType = Enum.RaycastFilterType.Exclude
+rpLand.FilterDescendantsInstances = ignoreBridgeAndSea
+
+-- 2) Indoor / Cave / Roof Detection: only if solid roof sits overhead AND user's camera is ALSO beneath that roof
+local isIndoor = false
+local ceilingY = 1e9
+local roofHit = ws:Raycast(seedCenter + Vector3.new(0, 2.5, 0), Vector3.new(0, 95, 0), rpFull)
+if roofHit and roofHit.Instance then
+    local rInst = roofHit.Instance
+    local solidRoof = rInst:IsA("Terrain") or (rInst:IsA("BasePart") and rInst.Size.Magnitude > 14 and rInst.Transparency < 0.6)
+    if solidRoof and basePos.Y < roofHit.Position.Y - 1.5 then
+        isIndoor = true
+        ceilingY = roofHit.Position.Y - 2.2
+    end
+end
+
+local sectorKind = "open_mainland"
+local matchedContainer = ""
+local hullPts = {}
+local minX, minY, minZ = seedCenter.X, seedCenter.Y, seedCenter.Z
+local maxX, maxY, maxZ = seedCenter.X, seedCenter.Y, seedCenter.Z
+local seaLevelY = seedCenter.Y - 68.0
+local gridStep = math.clamp(math.floor(baseDist * 0.085), 8, 28)
+local isBasin = false
+local islandDetected = false
+
+if isIndoor then
+    sectorKind = "indoor"
+    minX, maxX = seedCenter.X - 18, seedCenter.X + 18
+    minZ, maxZ = seedCenter.Z - 18, seedCenter.Z + 18
+    minY = seedCenter.Y
+    maxY = math.max(seedCenter.Y + 8.0, ceilingY)
+    -- 16 horizontal wall probes to bound the interior room accurately
+    for i = 0, 15 do
+        local a = (i / 16.0) * math.pi * 2
+        local dir = Vector3.new(math.cos(a), 0, math.sin(a))
+        local wh = ws:Raycast(seedCenter + Vector3.new(0, 4.0, 0), dir * 160, rpFull)
+        local distW = wh and math.max(6.0, wh.Distance - 1.5) or math.min(60.0, baseDist * 0.9)
+        local wp = seedCenter + dir * distW
+        if wp.X < minX then minX = wp.X end
+        if wp.X > maxX then maxX = wp.X end
+        if wp.Z < minZ then minZ = wp.Z end
+        if wp.Z > maxZ then maxZ = wp.Z end
+        table.insert(hullPts, Vector3.new(wp.X, minY, wp.Z))
+        table.insert(hullPts, Vector3.new(wp.X, maxY, wp.Z))
+    end
+elseif fitFlag then
+    -- 3) Detect true ocean surface Y across 3 rings (so elevated mountain ponds/waterfalls stay part of land!)
+    local minWaterY = 1e9
+    local minFarY = 1e9
+    local r1 = math.clamp(baseDist * 1.4, 340, 520)
+    for _, rad in ipairs({r1, 750, 1150}) do
+        for i = 0, 7 do
+            local a = i * (math.pi / 4)
+            local sx = seedCenter.X + math.cos(a) * rad
+            local sz = seedCenter.Z + math.sin(a) * rad
+            local h = ws:Raycast(Vector3.new(sx, seedCenter.Y + 350, sz), Vector3.new(0, -850, 0), rpLand)
+            if h then
+                if h.Material == Enum.Material.Water and h.Position.Y < minWaterY then
+                    minWaterY = h.Position.Y
+                end
+                if h.Position.Y < minFarY then
+                    minFarY = h.Position.Y
+                end
+            end
+        end
+    end
+    seaLevelY = (minWaterY < 1e8) and minWaterY or ((minFarY < seedCenter.Y - 12) and minFarY or (seedCenter.Y - 68.0))
+    local function isOceanHit(h)
+        if not h then return true end
+        if h.Material == Enum.Material.Water and h.Position.Y <= seaLevelY + 4.5 then return true end
+        if h.Position.Y <= seaLevelY + 1.2 then return true end
+        return false
+    end
+
+    -- 4) Adaptive-step Connected BFS Landmass Flood-Fill (anti-bridge-leak via rpLand)
+    local maxGrid = 28
+    local maxCells = 1200
+    local visited = {}
+    local landMap = {}
+    local queue = {}
+    local startGx, startGz = 0, 0
+    local foundSeed = false
+    for sr = 0, 4 do
+        for gx = -sr, sr do
+            for gz = -sr, sr do
+                if not foundSeed then
+                    local h = ws:Raycast(Vector3.new(seedCenter.X + gx * gridStep, seedCenter.Y + 380, seedCenter.Z + gz * gridStep), Vector3.new(0, -900, 0), rpLand)
+                    if not isOceanHit(h) then
+                        startGx, startGz = gx, gz
+                        foundSeed = true
+                    end
+                end
+            end
+        end
+        if foundSeed then break end
+    end
+
+    if foundSeed then
+        visited[tostring(startGx) .. "," .. tostring(startGz)] = true
+        table.insert(queue, {startGx, startGz})
+    end
+
+    minX, minY, minZ = 1e9, 1e9, 1e9
+    maxX, maxY, maxZ = -1e9, -1e9, -1e9
+    local waterEdges = 0
+    local fenceEdges = 0
+    local head = 1
+    local cellList = {}
+
+    while head <= #queue and #cellList < maxCells do
+        local cur = queue[head]
+        head += 1
+        local gx, gz = cur[1], cur[2]
+        local wx = seedCenter.X + gx * gridStep
+        local wz = seedCenter.Z + gz * gridStep
+        local h = ws:Raycast(Vector3.new(wx, seedCenter.Y + 380, wz), Vector3.new(0, -900, 0), rpLand)
+        if not isOceanHit(h) then
+            local p = h.Position
+            landMap[tostring(gx) .. "," .. tostring(gz)] = p
+            table.insert(cellList, {gx, gz, p})
+            if p.X < minX then minX = p.X end
+            if p.Y < minY then minY = p.Y end
+            if p.Z < minZ then minZ = p.Z end
+            if p.X > maxX then maxX = p.X end
+            if p.Y > maxY then maxY = p.Y end
+            if p.Z > maxZ then maxZ = p.Z end
+            for _, nb in ipairs({{1,0}, {-1,0}, {0,1}, {0,-1}}) do
+                local nx, nz = gx + nb[1], gz + nb[2]
+                if math.abs(nx) > maxGrid or math.abs(nz) > maxGrid then
+                    fenceEdges += 1
+                else
+                    local nkey = tostring(nx) .. "," .. tostring(nz)
+                    if not visited[nkey] then
+                        visited[nkey] = true
+                        table.insert(queue, {nx, nz})
+                    end
+                end
+            end
+        else
+            waterEdges += 1
+        end
+    end
+    if #cellList >= maxCells then
+        fenceEdges += 100
+    end
+
+    islandDetected = (#cellList >= 10) and (waterEdges >= 8) and (fenceEdges == 0 or (waterEdges / math.max(1, waterEdges + fenceEdges)) >= 0.62)
+
+    if islandDetected then
+        sectorKind = "island"
+        local sumCenterY, cntCenter = 0.0, 0
+        local sumRimY, cntRim = 0.0, 0
+        local midX = (minX + maxX) * 0.5
+        local midZ = (minZ + maxZ) * 0.5
+        local radRef = math.max(30.0, math.max(maxX - minX, maxZ - minZ) * 0.28)
+        for _, cell in ipairs(cellList) do
+            local gx, gz, p = cell[1], cell[2], cell[3]
+            -- Top headroom (+20 studs) for tall cherry/palm trees & landmarks
+            table.insert(hullPts, Vector3.new(p.X, p.Y + 20.0, p.Z))
+            local isShore = false
+            for _, nb in ipairs({{1,0}, {-1,0}, {0,1}, {0,-1}}) do
+                if not landMap[tostring(gx + nb[1]) .. "," .. tostring(gz + nb[2])] then
+                    isShore = true
+                    break
+                end
+            end
+            if isShore then
+                table.insert(hullPts, Vector3.new(p.X, math.max(seaLevelY, p.Y - 120.0), p.Z))
+                sumRimY += p.Y
+                cntRim += 1
+            else
+                local dC = math.sqrt((p.X - midX)^2 + (p.Z - midZ)^2)
+                if dC <= radRef then
+                    sumCenterY += p.Y
+                    cntCenter += 1
+                end
+            end
+        end
+        if cntCenter >= 4 and cntRim >= 6 and (sumRimY / cntRim) > (sumCenterY / cntCenter) + 14.0 then
+            isBasin = true
+        end
+    else
+        -- 5) Seamless Mainland / Multi-Sector Continent: 2-Level Tight Container Match (Level 1 + Level 2 Folders/Models)
+        local targetPrefix = ""
+        if targetInst then
+            local p1 = string.match(targetInst.Name, "^([SsZzAa]%d+)_") or string.match(targetInst.Name, "^([A-Za-z0-9]+_[A-Za-z0-9]+)_")
+            if p1 then targetPrefix = string.lower(p1) end
+        end
+        local function isSectorKeyword(nm)
+            return string.find(nm, "sector", 1, true)
+                or string.find(nm, "zone", 1, true)
+                or string.find(nm, "biome", 1, true)
+                or string.find(nm, "area", 1, true)
+                or string.find(nm, "island", 1, true)
+                or string.find(nm, "village", 1, true)
+                or string.find(nm, "town", 1, true)
+                or string.find(nm, "arena", 1, true)
+                or string.find(nm, "dungeon", 1, true)
+                or string.find(nm, "stage", 1, true)
+                or string.find(nm, "hub", 1, true)
+                or string.find(nm, "meadow", 1, true)
+                or string.find(nm, "highland", 1, true)
+                or string.find(nm, "plaza", 1, true)
+                or string.find(nm, "castle", 1, true)
+                or string.find(nm, "harbor", 1, true)
+                or (string.match(nm, "^s%d+_") ~= nil)
+        end
+        local candidates = {}
+        for _, ch in ipairs(ws:GetChildren()) do
+            if (ch:IsA("Folder") or ch:IsA("Model")) and not ch:IsA("Terrain") and ch.Name ~= "__GAS_ISOLATE_STAGE__" then
+                table.insert(candidates, ch)
+                if ch:IsA("Folder") and #ch:GetChildren() <= 40 then
+                    for _, sub in ipairs(ch:GetChildren()) do
+                        if (sub:IsA("Folder") or sub:IsA("Model")) and not sub:IsA("Terrain") then
+                            table.insert(candidates, sub)
+                        end
+                    end
+                end
+            end
+        end
+        local bestPts = nil
+        local bestScore = 1e9
+        local bestName = ""
+        local bResMin, bResMax = nil, nil
+        for _, cand in ipairs(candidates) do
+            local bMinX, bMinY, bMinZ = 1e9, 1e9, 1e9
+            local bMaxX, bMaxY, bMaxZ = -1e9, -1e9, -1e9
+            local cnt = 0
+            for _, d in ipairs(cand:GetDescendants()) do
+                if d:IsA("BasePart") and not d:IsA("Terrain") and d.Size.X < 450 and d.Size.Z < 450 and d.Transparency < 0.95 then
+                    cnt += 1
+                    local lo = d.Position - d.Size * 0.5
+                    local hi = d.Position + d.Size * 0.5
+                    if lo.X < bMinX then bMinX = lo.X end
+                    if lo.Y < bMinY then bMinY = lo.Y end
+                    if lo.Z < bMinZ then bMinZ = lo.Z end
+                    if hi.X > bMaxX then bMaxX = hi.X end
+                    if hi.Y > bMaxY then bMaxY = hi.Y end
+                    if hi.Z > bMaxZ then bMaxZ = hi.Z end
+                    if cnt >= 1800 then break end
+                end
+            end
+            if cnt >= 6 and seedCenter.X >= bMinX - 24 and seedCenter.X <= bMaxX + 24 and seedCenter.Z >= bMinZ - 24 and seedCenter.Z <= bMaxZ + 24 then
+                local spanXZ = math.max(bMaxX - bMinX, bMaxZ - bMinZ)
+                if spanXZ >= 40 and spanXZ <= 900 then
+                    local nmL = string.lower(cand.Name)
+                    local mult = 1.0
+                    if targetPrefix ~= "" and string.find(nmL, targetPrefix, 1, true) then
+                        mult = 0.65
+                    elseif isSectorKeyword(nmL) then
+                        mult = 0.78
+                    end
+                    local sc = spanXZ * mult
+                    if sc < bestScore then
+                        bestScore = sc
+                        bestName = cand.Name
+                        bResMin = Vector3.new(bMinX, bMinY, bMinZ)
+                        bResMax = Vector3.new(bMaxX, bMaxY + 14.0, bMaxZ)
+                        bestPts = {
+                            Vector3.new(bMinX, bMinY, bMinZ), Vector3.new(bMaxX, bMinY, bMinZ),
+                            Vector3.new(bMinX, bMaxY + 14.0, bMinZ), Vector3.new(bMaxX, bMaxY + 14.0, bMinZ),
+                            Vector3.new(bMinX, bMinY, bMaxZ), Vector3.new(bMaxX, bMinY, bMaxZ),
+                            Vector3.new(bMinX, bMaxY + 14.0, bMaxZ), Vector3.new(bMaxX, bMaxY + 14.0, bMaxZ),
+                        }
+                    end
+                end
+            end
+        end
+        if bestPts and bResMin and bResMax then
+            sectorKind = "continent_folder"
+            matchedContainer = bestName
+            hullPts = bestPts
+            minX, minY, minZ = bResMin.X, bResMin.Y, bResMin.Z
+            maxX, maxY, maxZ = bResMax.X, bResMax.Y, bResMax.Z
+        else
+            -- Open seamless mainland fallback: viewport-bounded terrain disc (never swallows whole continent!)
+            sectorKind = "open_mainland"
+            local discR = math.clamp(baseDist * 0.92, 65.0, 240.0)
+            minX, minY, minZ = 1e9, 1e9, 1e9
+            maxX, maxY, maxZ = -1e9, -1e9, -1e9
+            local sumC, cntC, sumR, cntR = 0.0, 0, 0.0, 0
+            for _, cell in ipairs(cellList) do
+                local p = cell[3]
+                local d2 = math.sqrt((p.X - seedCenter.X)^2 + (p.Z - seedCenter.Z)^2)
+                if d2 <= discR then
+                    table.insert(hullPts, Vector3.new(p.X, p.Y + 16.0, p.Z))
+                    if p.X < minX then minX = p.X end
+                    if p.Y < minY then minY = p.Y end
+                    if p.Z < minZ then minZ = p.Z end
+                    if p.X > maxX then maxX = p.X end
+                    if p.Y > maxY then maxY = p.Y end
+                    if p.Z > maxZ then maxZ = p.Z end
+                    if d2 <= discR * 0.45 then
+                        sumC += p.Y; cntC += 1
+                    elseif d2 >= discR * 0.72 then
+                        sumR += p.Y; cntR += 1
+                    end
+                end
+            end
+            if cntC >= 4 and cntR >= 6 and (sumR / cntR) > (sumC / cntC) + 14.0 then
+                isBasin = true
+            end
+        end
+    end
+end
+
+-- 6) Compute canonical elevation (Basin / Indoor / Standard relief)
+local canonEl = elOverride
+if canonEl == nil then
+    if isIndoor then
+        canonEl = math.clamp(baseEl, math.rad(12.0), math.rad(28.0))
+    elseif isBasin then
+        canonEl = math.clamp(baseEl, math.rad(40.0), math.rad(54.0))
+    else
+        canonEl = math.clamp(baseEl, math.rad(28.0), math.rad(48.0))
+    end
+end
+
+local trueCenter = (#hullPts >= 4) and Vector3.new((minX + maxX) * 0.5, (minY + maxY) * 0.5, (minZ + maxZ) * 0.5) or seedCenter
+local spanX = math.max(1.0, maxX - minX)
+local spanY = math.max(1.0, maxY - minY)
+local spanZ = math.max(1.0, maxZ - minZ)
+local aspectRatio = math.max(spanX, spanZ) / math.min(spanX, spanZ)
+
+-- 7) Exact pinhole perspective solver for any (azRad, elRad) with optional forcedDist for turntable consistency!
+local function solveAngle(azRad, elRad, forcedDist)
+    local lookDir = Vector3.new(
+        math.cos(elRad) * math.sin(azRad),
+        math.sin(elRad),
+        math.cos(elRad) * math.cos(azRad)
+    ).Unit
+    local camLook = -lookDir
+    local camRight = camLook:Cross(Vector3.new(0, 1, 0))
+    if camRight.Magnitude < 1e-4 then camRight = Vector3.new(1, 0, 0) else camRight = camRight.Unit end
+    local camUp = camRight:Cross(camLook).Unit
+
+    local lookTarget = trueCenter
+    local diag = Vector3.new(spanX, spanY, spanZ).Magnitude
+    local dist = forcedDist or math.max(baseDist, diag * 0.85)
+    local targetFillX = isIndoor and 0.80 or 0.85
+    local targetFillY = isIndoor and 0.78 or 0.82
+
+    if #hullPts >= 6 then
+        local iters = forcedDist and 4 or 10
+        for _ = 1, iters do
+            local minNX, maxNX = 1e9, -1e9
+            local minNY, maxNY = 1e9, -1e9
+            local maxFront = -1e9
+            for _, pt in ipairs(hullPts) do
+                local rel = pt - lookTarget
+                local front = rel:Dot(lookDir)
+                if front > maxFront then maxFront = front end
+                local depth = math.max(10.0, dist - front)
+                local nx = rel:Dot(camRight) / (depth * tanHalfX)
+                local ny = rel:Dot(camUp) / (depth * tanHalfY)
+                if nx < minNX then minNX = nx end
+                if nx > maxNX then maxNX = nx end
+                if ny < minNY then minNY = ny end
+                if ny > maxNY then maxNY = ny end
+            end
+            local midNX = (minNX + maxNX) * 0.5
+            local midNY = (minNY + maxNY) * 0.5
+            local halfX = math.max(0.05, (maxNX - minNX) * 0.5)
+            local halfY = math.max(0.05, (maxNY - minNY) * 0.5)
+            lookTarget = lookTarget + camRight * (midNX * dist * tanHalfX * 0.72) + camUp * (midNY * dist * tanHalfY * 0.72)
+            if not forcedDist then
+                local scale = math.max(halfX / targetFillX, halfY / targetFillY)
+                dist = math.max(maxFront + 30.0, dist * (0.28 + 0.72 * scale))
+            end
+        end
+    else
+        dist = forcedDist or math.max(24.0, baseDist * distScaleFallback)
+    end
+    local pos = lookTarget + lookDir * dist
+    return {pos = pos, target = lookTarget, dist = dist, azRad = azRad, elRad = elRad, occludedAdjusted = false}
+end
+
+-- 8) Full-Path Line-of-Sight (LOS) & Indoor Ceiling/Wall Anti-Occlusion
+local sectorOuterR = math.sqrt((spanX * 0.5)^2 + (spanZ * 0.5)^2)
+local function isOutdoorOccluded(pos, tgt)
+    local vec = tgt - pos
+    local d = vec.Magnitude
+    if d < 12.0 then return false end
+    -- Check if camera itself is embedded inside terrain/cliff (ray straight down from above camera)
+    local aboveHit = ws:Raycast(pos + Vector3.new(0, 120, 0), Vector3.new(0, -124, 0), rpFull)
+    if aboveHit and aboveHit.Position.Y > pos.Y - 2.0 then
+        return true
+    end
+    -- Only flag EXTERNAL blockers strictly outside the target sector's own hull radius (never treat the sector's own front cliff as occlusion!)
+    local extCheckDist = math.min(d * 0.55, math.max(24.0, d - sectorOuterR - 14.0))
+    if extCheckDist >= 18.0 then
+        local losHit = ws:Raycast(pos, vec.Unit * extCheckDist, rpFull)
+        if losHit and losHit.Position.Y > tgt.Y - 10.0 then
+            return true
+        end
+    end
+    return false
+end
+
+local function applyLOS(sol, forcedDist)
+    if isIndoor then
+        local pos = sol.pos
+        if pos.Y > ceilingY then
+            pos = Vector3.new(pos.X, ceilingY, pos.Z)
+            sol.occludedAdjusted = true
+        end
+        local dirOut = pos - sol.target
+        if dirOut.Magnitude > 2.0 then
+            local wh = ws:Raycast(sol.target, dirOut, rpFull)
+            if wh and wh.Distance < dirOut.Magnitude - 1.5 then
+                local safeD = math.max(6.0, wh.Distance - 2.5)
+                pos = sol.target + dirOut.Unit * safeD
+                sol.dist = safeD
+                sol.occludedAdjusted = true
+            end
+        end
+        sol.pos = pos
+        return sol
+    end
+    if not isOutdoorOccluded(sol.pos, sol.target) then
+        return sol
+    end
+    -- Lift elevation first (+12 deg, +22 deg) to clear neighboring mountains/trees without collapsing zoom!
+    for _, addElDeg in ipairs({12.0, 22.0}) do
+        local tryEl = math.min(math.rad(68.0), sol.elRad + math.rad(addElDeg))
+        local cand = solveAngle(sol.azRad, tryEl, forcedDist)
+        if not isOutdoorOccluded(cand.pos, cand.target) then
+            cand.occludedAdjusted = true
+            return cand
+        end
+    end
+    -- Still blocked: slight azimuth sidestep (+12 deg, -12 deg) at +12 deg elevation
+    for _, addAzDeg in ipairs({12.0, -12.0}) do
+        local tryEl = math.min(math.rad(65.0), sol.elRad + math.rad(12.0))
+        local cand = solveAngle(sol.azRad + math.rad(addAzDeg), tryEl, forcedDist)
+        if not isOutdoorOccluded(cand.pos, cand.target) then
+            cand.occludedAdjusted = true
+            return cand
+        end
+    end
+    -- Final safe lift so lens is never buried inside geometry
+    sol.pos = sol.pos + Vector3.new(0, 36, 0)
+    sol.occludedAdjusted = true
+    return sol
+end
+
+-- 9) Hybrid Turntable Rule:
+--    Round/Square sectors (aspectRatio < 1.45) -> uniform FIXED RADIUS across all 4 angles (1:1 turntable consistency!)
+--    Elongated sectors (aspectRatio >= 1.45) -> per-angle exact fit (never clips broadside or shrinks narrow end!)
+local orbitMode = isIndoor and "indoor_safe" or ((aspectRatio < 1.45) and "fixed_radius" or "elongated_fit")
+
+local raw0 = solveAngle(baseAz, canonEl, nil)
+local raw90 = solveAngle(baseAz + math.rad(90.0), canonEl, nil)
+local raw180 = solveAngle(baseAz + math.rad(180.0), canonEl, nil)
+local raw270 = solveAngle(baseAz + math.rad(270.0), canonEl, nil)
+
+local fixedDist = math.max(raw0.dist, raw90.dist, raw180.dist, raw270.dist)
+local useFixed = (orbitMode == "fixed_radius") and (#hullPts >= 6)
+
+local sol0 = applyLOS(useFixed and solveAngle(baseAz, canonEl, fixedDist) or raw0, useFixed and fixedDist or nil)
+local sol90 = applyLOS(useFixed and solveAngle(baseAz + math.rad(90.0), canonEl, fixedDist) or raw90, useFixed and fixedDist or nil)
+local sol180 = applyLOS(useFixed and solveAngle(baseAz + math.rad(180.0), canonEl, fixedDist) or raw180, useFixed and fixedDist or nil)
+local sol270 = applyLOS(useFixed and solveAngle(baseAz + math.rad(270.0), canonEl, fixedDist) or raw270, useFixed and fixedDist or nil)
+local solTop = applyLOS(solveAngle(baseAz + math.rad(42.0), math.rad(isIndoor and 30.0 or 56.0), nil), nil)
+
+local function packSol(s)
+    return {
+        pos = {math.floor(s.pos.X*10)/10, math.floor(s.pos.Y*10)/10, math.floor(s.pos.Z*10)/10},
+        target = {math.floor(s.target.X*10)/10, math.floor(s.target.Y*10)/10, math.floor(s.target.Z*10)/10},
+        dist = math.floor(s.dist*10)/10,
+        elDeg = math.floor(math.deg(s.elRad)*10)/10,
+        occludedAdjusted = s.occludedAdjusted,
+    }
+end
+
+if applyDeltaDeg ~= nil then
+    local chosen = sol0
+    local normD = ((applyDeltaDeg % 360) + 360) % 360
+    if math.abs(normD - 90) < 1 then
+        chosen = sol90
+    elseif math.abs(normD - 180) < 1 then
+        chosen = sol180
+    elseif math.abs(normD - 270) < 1 then
+        chosen = sol270
+    elseif math.abs(normD) >= 1 then
+        chosen = applyLOS(solveAngle(baseAz + math.rad(applyDeltaDeg), canonEl, useFixed and fixedDist or nil), useFixed and fixedDist or nil)
+    end
+    cam.CameraType = Enum.CameraType.Scriptable
+    cam.FieldOfView = fovDeg
+    cam.CFrame = CFrame.lookAt(chosen.pos, chosen.target)
+    task.wait(0.10)
+    cam.CameraType = Enum.CameraType.Custom
+    return "@@GAS_JSON@@" .. HttpService:JSONEncode({
+        ok = true,
+        orbitDeltaDeg = applyDeltaDeg,
+        sectorKind = sectorKind,
+        orbitMode = orbitMode,
+        matchedContainer = matchedContainer,
+        isBasin = isBasin,
+        aspectRatio = math.floor(aspectRatio * 100) / 100,
+        islandDetected = islandDetected,
+        hullCount = #hullPts,
+        occludedAdjusted = chosen.occludedAdjusted,
+        focus = {math.floor(chosen.target.X*10)/10, math.floor(chosen.target.Y*10)/10, math.floor(chosen.target.Z*10)/10},
+        radius = math.floor(chosen.dist * 4.5) / 10,
+        dist = math.floor(chosen.dist * 10) / 10,
+        fixedDist = math.floor(fixedDist * 10) / 10,
+        fov = fovDeg,
+    }) .. "@@END_GAS_JSON@@"
+end
+
+return "@@GAS_JSON@@" .. HttpService:JSONEncode({
+    ok = true,
+    sectorKind = sectorKind,
+    orbitMode = orbitMode,
+    matchedContainer = matchedContainer,
+    isBasin = isBasin,
+    aspectRatio = math.floor(aspectRatio * 100) / 100,
+    gridStep = gridStep,
+    islandDetected = islandDetected,
+    hullCount = #hullPts,
+    fixedDist = math.floor(fixedDist * 10) / 10,
+    canonElDeg = math.floor(math.deg(canonEl) * 10) / 10,
+    fov = fovDeg,
+    trueCenter = {math.floor(trueCenter.X*10)/10, math.floor(trueCenter.Y*10)/10, math.floor(trueCenter.Z*10)/10},
+    span = {math.floor(spanX*10)/10, math.floor(spanY*10)/10, math.floor(spanZ*10)/10},
+    angles = {
+        deg_0 = packSol(sol0),
+        deg_90 = packSol(sol90),
+        deg_180 = packSol(sol180),
+        deg_270 = packSol(sol270),
+        top_56 = packSol(solTop),
+    },
+}) .. "@@END_GAS_JSON@@"
+"""
+
+
+def _build_sector_probe_header(
+    center: list[float] | None,
+    base_camera: dict[str, Any],
+    *,
+    target_path: str = "",
+    el_override_deg: float | None = None,
+    dist_scale: float = 1.18,
+    fit_island_bounds: bool = True,
+    apply_delta_deg: float | None = None,
+) -> str:
+    cp = base_camera.get("pos") or [0.0, 120.0, 160.0]
+    lk = base_camera.get("look") or [0.0, -0.5, -0.866]
+    fov = float(base_camera.get("fov") or 70.0)
+    vw = max(1.0, float(base_camera.get("viewportWidth") or 1280.0))
+    vh = max(1.0, float(base_camera.get("viewportHeight") or 720.0))
+    aspect = vw / vh
+    center_lua = (
+        f"Vector3.new({float(center[0]):.3f}, {float(center[1]):.3f}, {float(center[2]):.3f})"
+        if (center and len(center) >= 3)
+        else "nil"
+    )
+    el_lua = f"{math.radians(float(el_override_deg)):.5f}" if el_override_deg is not None else "nil"
+    fit_lua = "true" if fit_island_bounds else "false"
+    apply_lua = f"{float(apply_delta_deg):.2f}" if apply_delta_deg is not None else "nil"
+    return (
+        f"local basePos = Vector3.new({float(cp[0]):.3f}, {float(cp[1]):.3f}, {float(cp[2]):.3f})\n"
+        f"local baseLook = Vector3.new({float(lk[0]):.6f}, {float(lk[1]):.6f}, {float(lk[2]):.6f})\n"
+        f"local seedCenter = {center_lua}\n"
+        f"local targetPath = {json.dumps(target_path or '')}\n"
+        f"local fovDeg = {fov:.2f}\n"
+        f"local aspectFallback = {aspect:.4f}\n"
+        f"local elOverride = {el_lua}\n"
+        f"local distScaleFallback = {float(dist_scale):.3f}\n"
+        f"local fitFlag = {fit_lua}\n"
+        f"local applyDeltaDeg = {apply_lua}\n"
+    )
+
+
+def build_sector_probe_luau(
+    center: list[float] | None,
+    base_camera: dict[str, Any],
+    *,
+    target_path: str = "",
+    el_override_deg: float | None = None,
+    dist_scale: float = 1.18,
+    fit_island_bounds: bool = True,
+) -> str:
+    """1-pass complex-terrain sector detector & 360° hybrid fixed-radius turntable solver.
+
+    Handles islands (anti-bridge-leak Terrain BFS), seamless continents (2-level tight container match
+    + viewport disc), indoor/cave rooms (roof clamp + wall pull-in), deep basins (lifted elevation),
+    elongated corridors (per-angle fit), and full-path LOS anti-occlusion — returning all 4 cardinal
+    angles + top overview in a single ~20ms Studio call.
+    """
+    return _build_sector_probe_header(
+        center,
+        base_camera,
+        target_path=target_path,
+        el_override_deg=el_override_deg,
+        dist_scale=dist_scale,
+        fit_island_bounds=fit_island_bounds,
+        apply_delta_deg=None,
+    ) + _SECTOR_PROBE_LUAU_BODY
+
+
+def build_place_camera_luau(pos: list[float], target: list[float], fov: float = 70.0) -> str:
+    """Fast <5ms camera placement helper used after 1-pass build_sector_probe_luau."""
+    return f"""
+local HttpService = game:GetService("HttpService")
+local cam = workspace.CurrentCamera
+if not cam then
+    return "@@GAS_JSON@@" .. HttpService:JSONEncode({{ok = false, error = "No CurrentCamera"}}) .. "@@END_GAS_JSON@@"
+end
+local p = Vector3.new({float(pos[0]):.3f}, {float(pos[1]):.3f}, {float(pos[2]):.3f})
+local t = Vector3.new({float(target[0]):.3f}, {float(target[1]):.3f}, {float(target[2]):.3f})
+cam.CameraType = Enum.CameraType.Scriptable
+cam.FieldOfView = {float(fov):.2f}
+cam.CFrame = CFrame.lookAt(p, t)
+task.wait(0.10)
+cam.CameraType = Enum.CameraType.Custom
+return "@@GAS_JSON@@" .. HttpService:JSONEncode({{ok = true, focus = {{{float(target[0]):.1f}, {float(target[1]):.1f}, {float(target[2]):.1f}}}, dist = math.floor((p - t).Magnitude * 10) / 10, fov = {float(fov):.1f}}}) .. "@@END_GAS_JSON@@"
+"""
+
+
+def build_orbit_camera_luau(
+    center: list[float] | None,
+    base_camera: dict[str, Any],
+    *,
+    delta_az_deg: float = 90.0,
+    el_override_deg: float | None = None,
+    dist_scale: float = 1.18,
+    fit_island_bounds: bool = True,
+    target_path: str = "",
+) -> str:
+    """Orbit camera using the unified complex-terrain sector detector & hybrid fixed-radius solver."""
+    return _build_sector_probe_header(
+        center,
+        base_camera,
+        target_path=target_path,
+        el_override_deg=el_override_deg,
+        dist_scale=dist_scale,
+        fit_island_bounds=fit_island_bounds,
+        apply_delta_deg=delta_az_deg,
+    ) + _SECTOR_PROBE_LUAU_BODY
+
+
+async def capture_studio_multi_angle_snapshots(
+    bridge: StudioBridge,
+    project_id: str,
+    *,
+    studio_id: str | None = None,
+    title: str = "多角度实机总览",
+    target_path: str = "",
+    reference_camera: dict[str, Any] | None = None,
+    reference_image: Path | None = None,
+    angles: list[str] | None = None,
+    scope: str = "sector",
+    min_distance: float = 0.0,
+    anchor_view_image: Path | None = None,
+    orbit_camera: dict[str, Any] | None = None,
+    orbit_center: list[float] | None = None,
+) -> dict[str, Any]:
+    """Capture synchronized live Studio camera angles in one call, restore Custom camera, and composite 2x2 sheet.
+
+    Unified Complex-Terrain Standard (applies BOTH to user-triggered 3/4-angle shots AND post-edit AI
+    verification 4-view sheets whenever `scope == 'sector'`):
+    - Runs 1-pass `build_sector_probe_luau` ONCE (~20ms) to detect true center, terrain kind
+      (island / continent_folder / indoor / open_mainland), basin elevation, hybrid fixed-radius
+      turntable scale, and full-path LOS anti-occlusion for all 4 cardinal angles (0/+90/+180/+270).
+    - Places camera rapidly via `build_place_camera_luau` (<5ms/angle) so every view shares ONE center!
+    """
+    saved_meta = await bridge.execute_luau(CAPTURE_METADATA_LUAU, studio_id=studio_id, timeout=20)
+    saved_cam = (saved_meta or {}).get("camera") if isinstance(saved_meta, dict) else None
+
+    def _valid_cam(c: Any) -> bool:
+        return bool(isinstance(c, dict) and isinstance(c.get("pos"), list) and len(c["pos"]) >= 3)
+
+    base_cam_for_probe: dict[str, Any] | None = (
+        orbit_camera if _valid_cam(orbit_camera)
+        else (reference_camera if _valid_cam(reference_camera) else (saved_cam if _valid_cam(saved_cam) else None))
+    )
+    use_unified_sector = bool((scope == "sector" or _valid_cam(orbit_camera)) and base_cam_for_probe)
+
+    # Map legacy or explicit angle keys onto our unified 1-pass probe slots
+    _PROBE_KEY_MAP: dict[str, tuple[str, str]] = {
+        "orbit_0": ("deg_0", "正面全景 (0°)"),
+        "hero_front": ("deg_0", "正面全景 (0°)"),
+        "orbit_90": ("deg_90", "右侧全景 (+90°)"),
+        "side_flank": ("deg_90", "右侧全景 (+90°)"),
+        "orbit_180": ("deg_180", "背面全景 (+180°)"),
+        "back_reverse": ("deg_180", "背面全景 (+180°)"),
+        "orbit_270": ("deg_270", "左侧全景 (+270°)"),
+        "top_overview": ("top_56", "高空俯瞰 (+56°)"),
+    }
+
+    probe_res: dict[str, Any] | None = None
+    if use_unified_sector and base_cam_for_probe:
+        try:
+            probe_out = await bridge.execute_luau(
+                build_sector_probe_luau(
+                    orbit_center,
+                    base_cam_for_probe,
+                    target_path=target_path,
+                ),
+                studio_id=studio_id,
+                timeout=25,
+            )
+            if isinstance(probe_out, dict) and probe_out.get("ok") and isinstance(probe_out.get("angles"), dict):
+                probe_res = probe_out
+        except Exception:
+            probe_res = None
+
+    has_anchor = bool(anchor_view_image and anchor_view_image.is_file())
+    if probe_res is not None:
+        if angles:
+            wanted = []
+            seen_slots: set[str] = set()
+            for ak in angles:
+                slot, lbl = _PROBE_KEY_MAP.get(str(ak), ("deg_90", str(ak)))
+                if slot not in seen_slots:
+                    seen_slots.add(slot)
+                    wanted.append({"key": str(ak), "label": lbl, "probe_slot": slot})
+            # If user passed 3 angles (other_three_only) + anchor_view_image, keep those 3!
+        elif has_anchor and _valid_cam(orbit_camera):
+            wanted = [
+                {"key": "orbit_90", "label": "右侧全景 (+90°)", "probe_slot": "deg_90"},
+                {"key": "orbit_180", "label": "背面全景 (+180°)", "probe_slot": "deg_180"},
+                {"key": "orbit_270", "label": "左侧全景 (+270°)", "probe_slot": "deg_270"},
+            ]
+        else:
+            # Post-edit AI verification 4-view sheet OR full 4-angle sector capture:
+            # Unified 360° turntable standard (0° / +90° / +180° / +270°) around ONE shared true center!
+            wanted = [
+                {"key": "orbit_0", "label": "正面全景 (0°)", "probe_slot": "deg_0"},
+                {"key": "orbit_90", "label": "右侧全景 (+90°)", "probe_slot": "deg_90"},
+                {"key": "orbit_180", "label": "背面全景 (+180°)", "probe_slot": "deg_180"},
+                {"key": "orbit_270", "label": "左侧全景 (+270°)", "probe_slot": "deg_270"},
+            ]
+    else:
+        wanted = [v for v in MULTI_ANGLE_SCENE_VIEWS if not angles or v["key"] in angles]
+        if not wanted:
+            wanted = list(MULTI_ANGLE_SCENE_VIEWS)
+
+    snap_dir = SNAPSHOTS_DIR / project_id
+    snap_dir.mkdir(parents=True, exist_ok=True)
+    captured: list[tuple[str, Path]] = []
+    if len(wanted) == 3 and has_anchor and anchor_view_image:
+        captured.append(("原当前视角 (0° 基准)", anchor_view_image))
+    view_payloads: list[dict[str, Any]] = []
+    hero_path: Path | None = None
+    sector_info: dict[str, Any] = {}
+    if probe_res:
+        sector_info = {
+            "scope": "unified_sector",
+            "sectorKind": probe_res.get("sectorKind") or "island",
+            "orbitMode": probe_res.get("orbitMode") or "fixed_radius",
+            "matchedContainer": probe_res.get("matchedContainer") or "",
+            "isBasin": bool(probe_res.get("isBasin")),
+            "aspectRatio": probe_res.get("aspectRatio") or 1.0,
+            "gridStep": probe_res.get("gridStep") or 24,
+            "fixedDist": probe_res.get("fixedDist") or 0,
+            "canonElDeg": probe_res.get("canonElDeg") or 35.0,
+            "trueCenter": probe_res.get("trueCenter") or [],
+            "span": probe_res.get("span") or [],
+        }
+
+    try:
+        for view in wanted:
+            focus_y = 0.0
+            rad_val = 40.0
+            if probe_res is not None and view.get("probe_slot"):
+                slot_data = (probe_res.get("angles") or {}).get(view["probe_slot"]) or {}
+                pos_v = slot_data.get("pos")
+                tgt_v = slot_data.get("target")
+                fov_v = float(probe_res.get("fov") or 70.0)
+                if isinstance(pos_v, list) and len(pos_v) >= 3 and isinstance(tgt_v, list) and len(tgt_v) >= 3:
+                    cam_res = await bridge.execute_luau(
+                        build_place_camera_luau(pos_v, tgt_v, fov=fov_v),
+                        studio_id=studio_id,
+                        timeout=15,
+                    )
+                else:
+                    cam_res = {}
+            elif view["key"] == "hero_front" and reference_camera:
+                cam_res = await bridge.execute_luau(build_restore_camera_luau(reference_camera), studio_id=studio_id, timeout=15)
+            else:
+                cam_res = await bridge.execute_luau(
+                    build_smart_camera_luau(
+                        preset=view.get("preset", "hero_34"),
+                        target_path=target_path,
+                        scope=scope,
+                        min_distance=min_distance,
+                    ),
+                    studio_id=studio_id,
+                    timeout=20,
+                )
+            if isinstance(cam_res, dict):
+                if isinstance(cam_res.get("focus"), list) and len(cam_res["focus"]) >= 2:
+                    focus_y = float(cam_res["focus"][1])
+                    rad_val = float(cam_res.get("radius") or (float(cam_res.get("dist") or 80.0) * 0.45))
+                if not sector_info:
+                    sector_info = {
+                        "scope": cam_res.get("scope") or scope,
+                        "matchedSectorPrefix": cam_res.get("matchedSectorPrefix") or "",
+                        "sectorMemberCount": cam_res.get("sectorMemberCount") or 0,
+                        "radius": cam_res.get("radius") or rad_val,
+                        "dist": cam_res.get("dist") or 0,
+                    }
+            view_meta = await bridge.execute_luau(CAPTURE_METADATA_LUAU, studio_id=studio_id, timeout=20)
+            vmeta: dict[str, Any] = dict(view_meta) if isinstance(view_meta, dict) and view_meta.get("ok") else {"objects": []}
+            vmeta["angleKey"] = view["key"]
+            vid = f"snapma_{uuid.uuid4().hex[:10]}"
+            vpath = snap_dir / f"{vid}.png"
+            await bridge.capture_image(vpath, studio_id=studio_id)
+            try:
+                with Image.open(vpath) as vim:
+                    vmeta["imageWidth"], vmeta["imageHeight"] = vim.size
+            except Exception:
+                pass
+            if probe_res is None and view["key"] == "side_flank":
+                await asyncio.to_thread(_overlay_side_elevation_ruler, vpath, focus_y, rad_val)
+            if hero_path is None:
+                hero_path = vpath
+            captured.append((view["label"], vpath))
+            view_payloads.append(
+                {
+                    "snapshot_id": vid,
+                    "angleKey": view["key"],
+                    "angleLabel": view["label"],
+                    "title": f"{title} · {view['label']}",
+                    "image_path": str(vpath),
+                    "meta": vmeta,
+                    "regions": _default_regions_from_objects(vmeta.get("objects") or []),
+                }
+            )
+    finally:
+        try:
+            if saved_cam:
+                restore_code = (
+                    build_restore_camera_luau(saved_cam)
+                    + "\nlocal c = workspace.CurrentCamera; if c then c.CameraType = Enum.CameraType.Custom end\n"
+                )
+                await asyncio.wait_for(asyncio.shield(bridge.execute_luau(restore_code, studio_id=studio_id, timeout=15)), timeout=6.0)
+            else:
+                await asyncio.wait_for(
+                    asyncio.shield(
+                        bridge.execute_luau(
+                            "local c = workspace.CurrentCamera; if c then c.CameraType = Enum.CameraType.Custom end; return 'OK'",
+                            studio_id=studio_id,
+                            timeout=10,
+                        )
+                    ),
+                    timeout=5.0,
+                )
+        except Exception:
+            pass
+
+    if not captured:
+        raise RuntimeError("多角度实机联拍未能采集到有效视角")
+
+    sheet_id = f"snapmasheet_{uuid.uuid4().hex[:10]}"
+    sheet_path = snap_dir / f"{sheet_id}.png"
+    if probe_res is not None:
+        sk = sector_info.get("sectorKind", "sector")
+        om = sector_info.get("orbitMode", "fixed_radius")
+        fd = sector_info.get("fixedDist", 0)
+        sheet_subtitle = f"{len(captured)} synchronized 360° whole-sector angles · {sk} · {om} (R={fd}s)"
+    else:
+        sheet_subtitle = f"{len(captured)} synchronized angles | side elevation ruler included"
+    await asyncio.to_thread(
+        render_four_view_inspection_sheet,
+        captured,
+        sheet_path,
+        title=f"MULTI-ANGLE LIVE STUDIO: {title[:36]}",
+        subtitle=sheet_subtitle,
+    )
+
+    compare_path: Path | None = None
+    if reference_image and reference_image.is_file() and hero_path and hero_path.is_file():
+        compare_path = snap_dir / f"snapmacmp_{uuid.uuid4().hex[:10]}.png"
+        await asyncio.to_thread(
+            render_reference_vs_live_comparison_board,
+            reference_image,
+            hero_path,
+            compare_path,
+            title=f"CONCEPT vs LIVE: {title[:34]}",
+            subtitle="Left: Reference Concept | Right: Live Hero Angle",
+        )
+
+    sheet_payload = {
+        "snapshot_id": sheet_id,
+        "title": f"{title}（{len(captured)} 视角联拍）",
+        "image_path": str(sheet_path),
+        "meta": {
+            "multiAngle": {
+                "angles": [v["angleKey"] for v in view_payloads],
+                "heroPath": str(hero_path) if hero_path else "",
+                "comparePath": str(compare_path) if compare_path else "",
+                "sectorInfo": sector_info,
+            },
+            "objects": [],
+        },
+        "regions": [],
+    }
+    return {
+        "ok": True,
+        "sheet_payload": sheet_payload,
+        "view_payloads": view_payloads,
+        "hero_path": str(hero_path) if hero_path else str(sheet_path),
+        "compare_path": str(compare_path) if compare_path else "",
+        "sector_info": sector_info,
     }
 
 
@@ -1647,7 +2907,8 @@ async def isolate_render_studio_model(
         timeout=30,
     )
     if not isinstance(setup, dict) or not setup.get("ok"):
-        raise RuntimeError(str((setup or {}).get("error") or f"模型隔离渲染初始化失败: {setup}"))
+        err_detail = setup.get("error") if isinstance(setup, dict) else setup
+        raise RuntimeError(str(err_detail or f"模型隔离渲染初始化失败: {setup}"))
 
     saved_cam = setup.get("savedCamera")
     center = setup.get("center") or [0.0, 8004.0, 0.0]
@@ -1870,6 +3131,8 @@ def _parse_console_diagnostics(raw_console: Any) -> tuple[list[str], list[str], 
     for ln in lines:
         low = ln.lower()
         if any(tok in low for tok in ("error", "exception", "stack begin", "script timeout", "attempt to ", "not a valid member")):
+            if re.search(r"\b(?:0|no|zero)\s+errors?\b|errors?\s*[:=]\s*0\b", low):
+                continue
             errors.append(ln[:260])
         elif any(tok in low for tok in ("warn", "infinite yield", "deprecated")):
             warnings.append(ln[:260])
@@ -1887,6 +3150,7 @@ async def capture_studio_motion_preview(
     frame_count: int = 8,
     interval_sec: float = 0.18,
     in_playtest: bool = False,
+    dual_angle: bool = False,
     title: str = "",
     studio_id: str | None = None,
 ) -> dict[str, Any]:
@@ -1975,11 +3239,16 @@ async def capture_studio_motion_preview(
                         )
                     )
                     await bridge.execute_luau(step_code, studio_id=studio_id, timeout=20)
+                    orbit_az = (
+                        (32.0 if idx < (n_frames // 2) else 92.0)
+                        if dual_angle
+                        else (32.0 if step_luau.strip() else (28.0 + ang_deg))
+                    )
                     orbit_angle = {
                         "key": f"m_{idx}",
                         "label": f"帧 {idx + 1}/{n_frames}",
-                        "az": 32.0 if step_luau.strip() else (28.0 + ang_deg),
-                        "el": 18.0,
+                        "az": orbit_az,
+                        "el": 12.0 if (dual_angle and idx >= (n_frames // 2)) else 18.0,
                         "dist": 2.35,
                         "fov": 44.0,
                     }
@@ -1987,7 +3256,11 @@ async def capture_studio_motion_preview(
                     fid = f"snapmot_{uuid.uuid4().hex[:10]}"
                     fpath = snap_dir / f"{fid}.png"
                     await bridge.capture_image(fpath, studio_id=studio_id)
-                    label = f"{int(phase * 100)}%" if step_luau.strip() else f"{int(ang_deg)}° · F{idx + 1}"
+                    if dual_angle:
+                        cam_tag = "3/4" if idx < (n_frames // 2) else "Side"
+                        label = f"{cam_tag} {int(phase * 100)}%"
+                    else:
+                        label = f"{int(phase * 100)}%" if step_luau.strip() else f"{int(ang_deg)}° · F{idx + 1}"
                     captured_frames.append((label, fpath))
             else:
                 motion_mode = "scene_step"

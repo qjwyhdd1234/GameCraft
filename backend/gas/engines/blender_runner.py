@@ -1,4 +1,4 @@
-"""Blender 5.2 headless runner with spatial object projection export helper."""
+"""Blender 5.2 headless runner with factory-startup isolation, serialization lock, and Mesh QA audit."""
 
 from __future__ import annotations
 
@@ -8,28 +8,134 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+import threading
+import time
 from typing import Any
-import uuid
+
+from ..config import bundle_root
+from .op_registry import (
+    OperationCancelledError,
+    is_current_op_cancelled,
+    raise_if_cancelled,
+    register_subprocess,
+    unregister_subprocess,
+)
+
+# Serialize headless Blender processes so concurrent workers/audits never fight over GPU/unified RAM
+_BLENDER_PROC_LOCK = threading.Lock()
 
 
 def find_blender_exe() -> str:
     env_bin = os.environ.get("BLENDER_EXE")
     if env_bin and os.path.isfile(env_bin):
         return env_bin
-    for cand in (
+    candidates: list[str] = [
         r"C:\Program Files\Blender Foundation\Blender 5.2\blender.exe",
         r"C:\Program Files\Blender Foundation\Blender 5.1\blender.exe",
         r"C:\Program Files\Blender Foundation\Blender 5.0\blender.exe",
         r"C:\Program Files\Blender Foundation\Blender 4.4\blender.exe",
         "/Applications/Blender.app/Contents/MacOS/Blender",
         str(Path.home() / "Applications" / "Blender.app" / "Contents" / "MacOS" / "Blender"),
-    ):
+    ]
+    # Auto-discover versioned macOS bundles such as /Applications/Blender 5.2.app
+    for app_root in (Path("/Applications"), Path.home() / "Applications"):
+        if app_root.is_dir():
+            try:
+                for app_dir in sorted(app_root.glob("Blender*.app"), reverse=True):
+                    cand = app_dir / "Contents" / "MacOS" / "Blender"
+                    if cand.is_file():
+                        candidates.append(str(cand))
+            except OSError:
+                pass
+    for cand in candidates:
         if os.path.isfile(cand):
             return cand
     found = shutil.which("blender")
     if found:
         return found
     raise FileNotFoundError("Blender 5.2 executable not found. Set BLENDER_EXE environment variable.")
+
+
+def find_mesh_qa_script() -> Path | None:
+    """Locate bundled headless Blender mesh_qa_audit.py script."""
+    candidates = [
+        bundle_root() / "knowledge" / "scripts" / "mesh_qa_audit.py",
+        Path(__file__).resolve().parents[3] / "knowledge" / "scripts" / "mesh_qa_audit.py",
+    ]
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    return None
+
+
+def _run_blender_popen(
+    cmd: list[str],
+    *,
+    cwd: Path,
+    timeout: int,
+) -> tuple[int, str, str]:
+    """Run a single serialized, cancellable headless Blender subprocess."""
+    raise_if_cancelled()
+    kwargs: dict[str, Any] = {
+        "cwd": str(cwd),
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+    }
+    if os.name == "nt":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+    with _BLENDER_PROC_LOCK:
+        raise_if_cancelled()
+        proc = subprocess.Popen(cmd, **kwargs)
+        register_subprocess(proc)
+        out_chunks: list[str] = []
+        err_chunks: list[str] = []
+
+        def _drain(stream: Any, sink: list[str]) -> None:
+            if stream is None:
+                return
+            try:
+                while True:
+                    chunk = stream.read(4096)
+                    if not chunk:
+                        break
+                    sink.append(chunk)
+            except Exception:
+                pass
+
+        # Drain stdout & stderr concurrently so Blender output >4KB (Windows pipe buffer) never deadlocks!
+        t_out = threading.Thread(target=_drain, args=(proc.stdout, out_chunks), daemon=True)
+        t_err = threading.Thread(target=_drain, args=(proc.stderr, err_chunks), daemon=True)
+        t_out.start()
+        t_err.start()
+        try:
+            deadline = time.monotonic() + max(5, int(timeout))
+            while proc.poll() is None:
+                if is_current_op_cancelled():
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=3.0)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                    raise OperationCancelledError("Blender 后台任务已手动停止")
+                if time.monotonic() >= deadline:
+                    proc.kill()
+                    raise subprocess.TimeoutExpired(cmd, timeout)
+                time.sleep(0.1)
+            t_out.join(timeout=3.0)
+            t_err.join(timeout=3.0)
+            return int(proc.returncode or 0), "".join(out_chunks), "".join(err_chunks)
+        finally:
+            unregister_subprocess(proc)
+            for st in (proc.stdout, proc.stderr):
+                try:
+                    if st is not None:
+                        st.close()
+                except Exception:
+                    pass
 
 
 BLENDER_SPATIAL_HOOK = r'''
@@ -80,6 +186,7 @@ def run_blender_script(
     script_path: str | None = None,
     code: str | None = None,
     blend_file: str | None = None,
+    factory_startup: bool = True,
     export_meta_to: Path | None = None,
     timeout: int = 240,
 ) -> dict[str, Any]:
@@ -132,22 +239,11 @@ def run_blender_script(
         if blend_file:
             bf = (project_root / blend_file).resolve()
             cmd.append(str(bf))
+        if factory_startup:
+            cmd.append("--factory-startup")
         cmd.extend(["--python-exit-code", "1", "--python", str(temp_script)])
 
-        kwargs: dict[str, Any] = {}
-        if os.name == "nt":
-            kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        proc = subprocess.run(
-            cmd,
-            cwd=str(project_root),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            timeout=timeout,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            **kwargs,
-        )
+        rc, stdout, stderr = _run_blender_popen(cmd, cwd=project_root, timeout=timeout)
         spatial_meta = None
         if meta_file.is_file():
             try:
@@ -155,10 +251,10 @@ def run_blender_script(
             except (OSError, ValueError):
                 spatial_meta = None
         return {
-            "ok": proc.returncode == 0,
-            "returncode": proc.returncode,
-            "stdout": proc.stdout[-4500:],
-            "stderr": proc.stderr[-2500:],
+            "ok": rc == 0,
+            "returncode": rc,
+            "stdout": stdout[-4500:],
+            "stderr": stderr[-2500:],
             "spatial_meta": spatial_meta,
             "meta_path": str(meta_file) if (not temp_meta_owned and meta_file.is_file()) else None,
         }
@@ -167,3 +263,87 @@ def run_blender_script(
             temp_script.unlink(missing_ok=True)
         if temp_meta_owned:
             meta_file.unlink(missing_ok=True)
+
+
+def run_blender_mesh_qa(
+    project_root: Path,
+    *,
+    model_path: Path | None = None,
+    blend_file: Path | None = None,
+    profile: str = "roblox",
+    accessory: bool = False,
+    max_tris: int | None = None,
+    ground_z: float | None = None,
+    timeout: int = 180,
+) -> dict[str, Any]:
+    """Run bundled deterministic BMesh/BVHTree mesh QA audit in a clean --factory-startup Blender process."""
+    qa_script = find_mesh_qa_script()
+    if qa_script is None:
+        return {"ok": False, "available": False, "error": "Bundled mesh_qa_audit.py script not found."}
+    try:
+        blender = find_blender_exe()
+    except FileNotFoundError as exc:
+        return {"ok": False, "available": False, "error": str(exc)}
+
+    if model_path is None and blend_file is None:
+        raise ValueError("Either model_path or blend_file is required for run_blender_mesh_qa.")
+
+    prof = profile if profile in ("game", "roblox", "render", "print") else "game"
+    fd, json_name = tempfile.mkstemp(prefix="gas_mesh_qa_", suffix=".json")
+    os.close(fd)
+    json_path = Path(json_name)
+    json_path.unlink(missing_ok=True)
+    try:
+        cmd = [blender, "-b"]
+        if blend_file is not None:
+            cmd.append(str(blend_file.resolve()))
+        cmd.extend(
+            [
+                "--factory-startup",
+                "--python-exit-code",
+                "1",
+                "--python",
+                str(qa_script),
+                "--",
+                "--profile",
+                prof,
+                "--json",
+                str(json_path),
+            ]
+        )
+        if model_path is not None:
+            cmd.extend(["--import", str(model_path.resolve())])
+        if accessory:
+            cmd.append("--accessory")
+        if max_tris is not None and int(max_tris) > 0:
+            cmd.extend(["--max-tris", str(int(max_tris))])
+        if ground_z is not None:
+            cmd.extend(["--ground", str(float(ground_z))])
+
+        rc, stdout, stderr = _run_blender_popen(cmd, cwd=project_root, timeout=timeout)
+        report: dict[str, Any] | None = None
+        if json_path.is_file():
+            try:
+                loaded = json.loads(json_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    report = loaded
+            except (OSError, ValueError):
+                report = None
+
+        if report is not None and rc in (0, 2):
+            return {
+                "ok": True,
+                "available": True,
+                "passed": bool(report.get("pass", False)),
+                "returncode": rc,
+                "report": report,
+            }
+        return {
+            "ok": False,
+            "available": True,
+            "passed": False,
+            "returncode": rc,
+            "error": (stderr or stdout or f"Blender mesh QA failed (exit {rc})")[-1200:],
+        }
+    finally:
+        json_path.unlink(missing_ok=True)
