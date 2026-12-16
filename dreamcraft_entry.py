@@ -11,16 +11,35 @@ if _BACKEND_DIR.is_dir() and str(_BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(_BACKEND_DIR))
 
 _CLI_COMMANDS = frozenset(
-    {"--cli", "status", "capture", "audit", "isolate", "motion", "verify-gameplay", "worker", "desktop", "diff", "usage", "notify"}
+    {
+        "--cli",
+        "-h",
+        "--help",
+        "status",
+        "capture",
+        "audit",
+        "isolate",
+        "motion",
+        "verify-gameplay",
+        "worker",
+        "desktop",
+        "diff",
+        "usage",
+        "notify",
+        "build",
+        "scene-graph",
+        "scene-patch",
+        "evidence",
+    }
 )
 
 
 def _main() -> None:
     multiprocessing.freeze_support()
-    if len(sys.argv) >= 2 and sys.argv[1] in _CLI_COMMANDS:
+    if Path(sys.argv[0]).stem == "dreamcraft" or (len(sys.argv) >= 2 and sys.argv[1] in _CLI_COMMANDS):
         from gas.cli import main as cli_main
 
-        argv = sys.argv[2:] if sys.argv[1] == "--cli" else sys.argv[1:]
+        argv = sys.argv[2:] if (len(sys.argv) >= 2 and sys.argv[1] == "--cli") else sys.argv[1:]
         raise SystemExit(cli_main(argv))
 
     from gas.desktop import main

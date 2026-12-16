@@ -1035,6 +1035,8 @@ def _resolve_agy_model_and_effort(model: str, effort: str, *, micro_fast: bool =
     """Avoid passing conflicting --effort when agy model ID already embeds an effort suffix; downgrade on fast lanes."""
     m_clean = (model or "").strip()
     e_clean = (effort or "").strip().lower()
+    if "orchestrator" in m_clean.lower():
+        return m_clean, ""
     m = _AGY_MODEL_EFFORT_SUFFIX_RE.match(m_clean) if m_clean else None
     if m:
         base = m.group(1)
@@ -1698,6 +1700,29 @@ async def run_local_cli_turn(
     stderr_bytes = b"".join(stderr_chunks)
 
     stderr_text = stderr_bytes.decode("utf-8", errors="replace").strip()
+    if (
+        provider == "cli_agy"
+        and rc != 0
+        and effort
+        and not final_response
+        and not streamed_chunks
+        and "--effort is not supported" in stderr_text
+    ):
+        return await run_local_cli_turn(
+            provider,
+            prompt,
+            project_root,
+            engine_cfg=engine_cfg,
+            model=model,
+            effort="",
+            mode=mode,
+            attached_images=attached_images,
+            cli_conversation_id=cli_conversation_id,
+            micro_fast=micro_fast,
+            emit=emit,
+            timeout=timeout,
+            fresh_prompt=fresh_prompt,
+        )
     _non_session_err = bool(
         re.search(r"(invalid model|quota|429|resource_exhausted|unauthorized|401|forbidden|403|conflicts with)", stderr_text, re.I)
     )

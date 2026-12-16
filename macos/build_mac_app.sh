@@ -64,12 +64,16 @@ if [[ -n "${PIP_INDEX_URL:-}" ]]; then
   PIP_EXTRA_ARGS+=(-i "$PIP_INDEX_URL")
 fi
 
-"$VENV_PY" -m pip install --upgrade pip wheel setuptools "${PIP_EXTRA_ARGS[@]}" || \
-  "$VENV_PY" -m pip install --upgrade pip wheel setuptools -i https://pypi.tuna.tsinghua.edu.cn/simple
+if "$VENV_PY" -c "import webview, onnxruntime, cv2, fastapi, uvicorn, mcp, socksio, certifi, PyInstaller" >/dev/null 2>&1; then
+  echo "  核心依赖与 PyInstaller 已就绪，跳过联网安装。"
+else
+  "$VENV_PY" -m pip install --upgrade pip wheel setuptools ${PIP_EXTRA_ARGS[@]+"${PIP_EXTRA_ARGS[@]}"} || \
+    "$VENV_PY" -m pip install --upgrade pip wheel setuptools -i https://pypi.tuna.tsinghua.edu.cn/simple
 
-if ! "$VENV_PIP" install -e "$ROOT_DIR/backend" "pyinstaller>=6.10" "${PIP_EXTRA_ARGS[@]}"; then
-  echo "  [提示] 默认源安装较慢或受阻，自动切换清华镜像源重试..."
-  "$VENV_PIP" install -e "$ROOT_DIR/backend" "pyinstaller>=6.10" -i https://pypi.tuna.tsinghua.edu.cn/simple
+  if ! "$VENV_PIP" install -e "$ROOT_DIR/backend" "pyinstaller>=6.10" ${PIP_EXTRA_ARGS[@]+"${PIP_EXTRA_ARGS[@]}"}; then
+    echo "  [提示] 默认源安装较慢或受阻，自动切换清华镜像源重试..."
+    "$VENV_PIP" install -e "$ROOT_DIR/backend" "pyinstaller>=6.10" -i https://pypi.tuna.tsinghua.edu.cn/simple
+  fi
 fi
 
 echo "  校验核心运行库与 Apple CoreML 加速..."
@@ -135,8 +139,8 @@ fi
   --name "造梦工坊" \
   --osx-bundle-identifier "com.dreamcraft.studio" \
   --paths "$ROOT_DIR/backend" \
-  "${ICON_ARGS[@]}" \
-  "${ADD_DATA_ARGS[@]}" \
+  ${ICON_ARGS[@]+"${ICON_ARGS[@]}"} \
+  ${ADD_DATA_ARGS[@]+"${ADD_DATA_ARGS[@]}"} \
   --collect-all onnxruntime \
   --collect-all certifi \
   --collect-submodules webview \
