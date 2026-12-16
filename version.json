@@ -1,7 +1,7 @@
 {
-  "version": "1.0.6",
+  "version": "1.0.7",
   "repo": "https://gitcode.com/qjwyhdd/dreamcraft-studio",
   "branch": "main",
   "publishedAt": "2026-12-16",
-  "notes": "造梦工坊 v1.0.6：全身体检消除前后端隐形隐患（StudioMCP 跨任务关闭泄漏、Blender/Forma 管道缓冲死锁、冷启动窗口竞态、/api/snapshots 实机图接口、更新器安全防护与参数还原）；极速问答低延迟通道与静态提示词瘦身（-65%）、CLI 同工种续聊去重、Anthropic 双缓存断点与 60Hz 流式渲染提速；8 大工种分轨工作流、4 级参考图雷达、全板块固定半径多视角环拍与画布内嵌实时微调/前后对比滑帘。"
+  "notes": "造梦工坊 v1.0.7：原生集成 Gemini 网页双向工作流（彻底取代 Gemini-Bridge）：内置独立隔离端口 47891 MCP 网关（暴露 21 个造梦工坊工具，主程序零公网暴露）与 cloudflared Quick/Named 隧道托管；支持 256 位私密网址（推荐免跳转）与标准 OAuth 2.1（PKCE S256）双鉴权及弹窗写操作审批；Win32 真 Chrome/Chromium 单窗左侧无缝嵌合（60Hz 随动、Chrome_RenderWidgetHostHWND 动态裁顶去书签栏/叉号、GetWindowRgnBox 自愈、单任务栏图标）；原生 UTF-16LE 系统剪贴板一键发图/3D 锚点、下载自动收图入画布与 4 级雷达、MCP 执行防抖回流共享对话记忆、会话 1:1 绑定与官方 cli_gemini 适配器。"
 }

@@ -88,12 +88,17 @@ def build_bundle() -> Path:
             total_files += 1
         _add_file(zf, ROOT / "macos" / "双击一键生成Mac版.command", "双击一键生成Mac版.command")
         _add_file(zf, ROOT / "macos" / "直接免打包运行_Mac.command", "直接免打包运行_Mac.command")
+        if (ROOT / "macos" / "启动单窗一体版_Mac.command").is_file():
+            _add_file(zf, ROOT / "macos" / "启动单窗一体版_Mac.command", "启动单窗一体版_Mac.command")
+            total_files += 1
         _add_file(zf, ROOT / "macos" / "README_MAC.md", "使用说明_必看.md")
         total_files += 4
 
-        # Backend, prebuilt frontend, knowledge base, assets, macos helpers
+        # Backend, prebuilt frontend, knowledge base, assets, macos helpers, electron shell
         total_files += _add_tree(zf, ROOT / "backend", "backend")
         total_files += _add_tree(zf, frontend_dist, "frontend/dist")
+        if (ROOT / "electron").is_dir():
+            total_files += _add_tree(zf, ROOT / "electron", "electron")
         if (ROOT / "knowledge").is_dir():
             total_files += _add_tree(zf, ROOT / "knowledge", "knowledge")
         total_files += _add_tree(zf, ROOT / "assets", "assets")

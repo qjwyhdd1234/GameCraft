@@ -89,6 +89,7 @@ interface Props {
   onDeleteSnapshot?: (snap: Snapshot) => Promise<void> | void;
   onAttachPick: (draft: AttachedPickDraft) => void;
   onQuickSendPick: (draft: AttachedPickDraft, prompt: string) => void;
+  onSendToGeminiWeb?: (payload: { snapshotId?: string; pickIds?: string[]; note?: string }) => void;
   onSendPrompt: (prompt: string) => void;
   onLockCamera: (snapshotId?: string) => void;
   onOpenMapWizard: () => void;
@@ -190,6 +191,7 @@ export const SpatialViewport: React.FC<Props> = ({
   onDeleteSnapshot,
   onAttachPick,
   onQuickSendPick,
+  onSendToGeminiWeb,
   onSendPrompt,
   onLockCamera,
   onOpenMapWizard,
@@ -2615,6 +2617,26 @@ export const SpatialViewport: React.FC<Props> = ({
                 <button className="hud-btn" onClick={() => animateViewTo(1, 0, 0)} title="复位居中">
                   <Maximize size={11} />
                 </button>
+                {onSendToGeminiWeb && (
+                  <>
+                    <div className="divider-v" />
+                    <button
+                      className="hud-btn active"
+                      onClick={() =>
+                        onSendToGeminiWeb({
+                          snapshotId: activeSnapshot.id,
+                          pickIds: activePick ? [activePick.id] : [],
+                          note: activePick
+                            ? `请查看当前选中的实机轮廓与 3D 坐标并给出/执行调整方案`
+                            : `请查看当前实机画面「${activeSnapshot.title}」`,
+                        })
+                      }
+                      title="把当前实机画面与选中轮廓一键发给左侧 Gemini 网页输入框（解决 MCP 传图盲区）"
+                    >
+                      <Sparkles size={11} /> 发给 Gemini 网页
+                    </button>
+                  </>
+                )}
               </div>
             )}
           </div>

@@ -1230,7 +1230,7 @@ def _pick_critic_candidates(
     explicit_eff = str(critic_slot.get("effort") or "medium").strip()
 
     def _resolve_one(prov: str, mdl: str) -> tuple[str, dict[str, Any]] | None:
-        if prov in ("cli_agy", "cli_codex", "cli_claude"):
+        if prov in ("cli_agy", "cli_codex", "cli_claude", "cli_gemini"):
             return (
                 "cli",
                 {
@@ -1456,7 +1456,7 @@ async def run_independent_visual_critic(
                     continue
             if not raw_text.strip() and last_err:
                 return {"skipped": True, "pass": True, "reason": f"独立视觉评审暂不可用：{last_err}"}
-        elif allow_cli_fallback and active_provider in ("cli_agy", "cli_codex", "cli_claude"):
+        elif allow_cli_fallback and active_provider in ("cli_agy", "cli_codex", "cli_claude", "cli_gemini"):
             # Independent fresh CLI turn (empty cli_conversation_id -> zero sycophancy bias!)
             critic_cli = active_provider
             if active_provider == "cli_agy":

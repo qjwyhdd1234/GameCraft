@@ -31,3 +31,7 @@ models/
 .DS_Store
 Thumbs.db
 desktop.ini
+
+# Electron single-window shell dependencies & builds
+electron/node_modules/
+electron/dist/

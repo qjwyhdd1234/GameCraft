@@ -213,6 +213,22 @@ def normalize_usage(raw_usage: dict[str, Any] | None, *, source: str = "generic"
             "totalTokens": total_in + out,
         }
 
+    if source == "cli_gemini":
+        total_in = _int(u.get("input_tokens") or u.get("prompt_tokens") or u.get("input"))
+        cache_read = min(total_in, _int(u.get("cached") or u.get("cached_tokens") or u.get("cache_read_tokens")))
+        uncached = max(0, total_in - cache_read)
+        out = _int(u.get("output_tokens") or u.get("completion_tokens") or u.get("output"))
+        thinking = _int(u.get("thoughts") or u.get("thinking_tokens"))
+        return {
+            "uncachedInputTokens": uncached,
+            "cacheReadTokens": cache_read,
+            "cacheWriteTokens": 0,
+            "inputTokens": total_in,
+            "outputTokens": out,
+            "thinkingTokens": thinking,
+            "totalTokens": total_in + out,
+        }
+
     if source == "gemini":
         # Gemini usageMetadata: promptTokenCount includes cachedContentTokenCount; candidatesTokenCount excludes thoughtsTokenCount
         total_in = _int(u.get("promptTokenCount"))

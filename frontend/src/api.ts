@@ -11,6 +11,7 @@ import type {
   GenexState,
   KnowledgeBundle,
   MapDirectorState,
+  McpGatewayStatus,
   ModelCatalogGroup,
   ModelInfo,
   NetworkProxyStatus,
@@ -21,6 +22,7 @@ import type {
   QaUiReport,
   SearchFileItem,
   Session,
+  SessionHandoffBrief,
   SessionMemory,
   SessionWorkflowState,
   Snapshot,
@@ -204,7 +206,7 @@ export const api = {
     req<{ sessions: Session[] }>(`/api/sessions${projectId ? `?project_id=${encodeURIComponent(projectId)}` : ""}`),
   createSession: (projectId: string, title = "新对话", provider?: string) =>
     req<Session>("/api/sessions", { method: "POST", body: JSON.stringify({ project_id: projectId, title, provider }) }),
-  updateSession: (sessionId: string, patch: { title?: string; provider?: string }) =>
+  updateSession: (sessionId: string, patch: { title?: string; provider?: string; gemini_web_url?: string }) =>
     req<Session>(`/api/sessions/${sessionId}`, { method: "PATCH", body: JSON.stringify(patch) }),
   deleteSession: (sessionId: string) => req<{ ok: boolean }>(`/api/sessions/${sessionId}`, { method: "DELETE" }),
   listMessages: (sessionId: string) => req<{ messages: ChatMessage[] }>(`/api/sessions/${sessionId}/messages`),
@@ -702,4 +704,148 @@ export const api = {
     req<{ ok: boolean; projectId: string; evolutions: VisualEvolutionRecord[] }>(
       `/api/tuning/evolutions?limit=${limit}${projectId ? `&project_id=${encodeURIComponent(projectId)}` : ""}`
     ),
+  // -- Built-In MCP Gateway & Gemini Web Sync --
+  getMcpGatewayStatus: () => req<McpGatewayStatus>("/api/mcp-gateway/status"),
+  startMcpGateway: (payload?: { withTunnel?: boolean; tunnelMode?: string }) =>
+    req<McpGatewayStatus>("/api/mcp-gateway/start", {
+      method: "POST",
+      body: JSON.stringify(payload || { withTunnel: true }),
+      timeoutMs: 50000,
+    }),
+  stopMcpGateway: () =>
+    req<McpGatewayStatus>("/api/mcp-gateway/stop", { method: "POST" }),
+  rotateMcpSecret: () =>
+    req<McpGatewayStatus>("/api/mcp-gateway/rotate-secret", { method: "POST" }),
+  updateMcpGatewaySettings: (patch: Record<string, any>) =>
+    req<McpGatewayStatus>("/api/mcp-gateway/settings", {
+      method: "POST",
+      body: JSON.stringify(patch),
+    }),
+  approveMcpRequest: (reqId: string, approved: boolean) =>
+    req<{ ok: boolean; id: string; approved: boolean; gateway: McpGatewayStatus }>(
+      `/api/mcp-gateway/approve/${encodeURIComponent(reqId)}`,
+      { method: "POST", body: JSON.stringify({ approved }) }
+    ),
+  setMcpActiveSession: (sessionId: string) =>
+    req<{ ok: boolean }>("/api/mcp-gateway/active-session", {
+      method: "POST",
+      body: JSON.stringify({ sessionId }),
+    }),
+  stageGeminiWebHandoff: (payload: {
+    sessionId?: string;
+    projectId?: string;
+    pickIds?: string[];
+    snapshotId?: string;
+    imagePath?: string;
+    note?: string;
+    copyToClipboard?: boolean;
+    copyMode?: "auto" | "image" | "text";
+    focusGemini?: boolean;
+  }) =>
+    req<SessionHandoffBrief & { focusedGemini?: { ok: boolean; focused: boolean; title: string } }>("/api/gemini-web/stage-handoff", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  ingestGeminiWebImage: (payload: {
+    projectId?: string;
+    sessionId?: string;
+    srcPath?: string;
+    dataBase64?: string;
+    filename?: string;
+    note?: string;
+  }) =>
+    req<{ ok: boolean; snapshot: Snapshot; relPath: string; message?: ChatMessage }>(
+      "/api/gemini-web/ingest-image",
+      { method: "POST", body: JSON.stringify(payload) }
+    ),
+  ingestLatestDownload: (payload?: { projectId?: string; sessionId?: string }) =>
+    req<{ ok: boolean; snapshot: Snapshot; relPath: string; message?: ChatMessage }>(
+      "/api/gemini-web/ingest-latest-download",
+      { method: "POST", body: JSON.stringify(payload || {}) }
+    ),
+  getGeminiEmbedStatus: () =>
+    req<{
+      ok: boolean;
+      available: boolean;
+      platformSupported: boolean;
+      browserName: string;
+      embedded: boolean;
+      visible: boolean;
+      attachedExisting: boolean;
+      geminiTitle: string;
+      existingCandidateTitle: string;
+      url: string;
+    }>("/api/gemini-embed/status"),
+  syncGeminiEmbedBounds: (payload: {
+    visible: boolean;
+    x?: number;
+    y?: number;
+    width?: number;
+    height?: number;
+    dpr?: number;
+    url?: string;
+    autoLaunch?: boolean;
+  }) =>
+    req<{
+      ok: boolean;
+      embedded: boolean;
+      visible: boolean;
+      attachedExisting: boolean;
+      browserName: string;
+      geminiTitle: string;
+      existingCandidateTitle: string;
+    }>("/api/gemini-embed/bounds", {
+      method: "POST",
+      body: JSON.stringify(payload),
+      timeoutMs: 15000,
+    }),
+  attachExistingGemini: (payload?: { x?: number; y?: number; width?: number; height?: number; dpr?: number }) =>
+    req<{
+      ok: boolean;
+      embedded: boolean;
+      attachedExisting: boolean;
+      attachedTitle?: string;
+      geminiTitle: string;
+      existingCandidateTitle: string;
+    }>("/api/gemini-embed/attach", {
+      method: "POST",
+      body: JSON.stringify(payload || {}),
+      timeoutMs: 10000,
+    }),
+  detachGeminiEmbed: (closeSpawned = true) =>
+    req<{ ok: boolean; embedded: boolean }>("/api/gemini-embed/detach", {
+      method: "POST",
+      body: JSON.stringify({ closeSpawned }),
+    }),
+  focusGeminiEmbed: () =>
+    req<{ ok: boolean; focused: boolean; title: string }>("/api/gemini-embed/focus", { method: "POST" }),
+  getGeminiDockStatus: () =>
+    req<{
+      ok: boolean;
+      available: boolean;
+      browserName: string;
+      browserPath: string;
+      docked: boolean;
+      geminiWindowFound: boolean;
+      geminiTitle: string;
+      ratio: number;
+      url: string;
+    }>("/api/gemini-dock/status"),
+  openGeminiDock: (payload?: { url?: string; ratio?: number }) =>
+    req<{
+      ok: boolean;
+      launchedNew?: boolean;
+      browserName: string;
+      docked: boolean;
+      geminiWindowFound: boolean;
+      geminiTitle: string;
+    }>("/api/gemini-dock/open", {
+      method: "POST",
+      body: JSON.stringify(payload || {}),
+      timeoutMs: 15000,
+    }),
+  undockGeminiDock: () =>
+    req<{ ok: boolean; docked: boolean }>("/api/gemini-dock/undock", { method: "POST" }),
+  focusGeminiDock: () =>
+    req<{ ok: boolean; focused: boolean; title: string }>("/api/gemini-dock/focus", { method: "POST" }),
 };

@@ -131,6 +131,10 @@ class StudioDB:
             cols = {row[1] for row in con.execute("PRAGMA table_info(messages)").fetchall()}
             if "meta_json" not in cols:
                 con.execute("ALTER TABLE messages ADD COLUMN meta_json TEXT NOT NULL DEFAULT '{}'")
+            # Non-breaking migration: 1:1 Gemini Web conversation URL binding per session
+            scols = {row[1] for row in con.execute("PRAGMA table_info(sessions)").fetchall()}
+            if "gemini_web_url" not in scols:
+                con.execute("ALTER TABLE sessions ADD COLUMN gemini_web_url TEXT NOT NULL DEFAULT ''")
             con.commit()
 
     # -- Sessions --
@@ -168,6 +172,7 @@ class StudioDB:
         title: str | None = None,
         provider: str | None = None,
         cli_conversation_id: str | None = None,
+        gemini_web_url: str | None = None,
     ) -> dict[str, Any] | None:
         fields: list[str] = ["updated_at = ?"]
         values: list[Any] = [_now_iso()]
@@ -180,6 +185,9 @@ class StudioDB:
         if cli_conversation_id is not None:
             fields.append("cli_conversation_id = ?")
             values.append(cli_conversation_id)
+        if gemini_web_url is not None:
+            fields.append("gemini_web_url = ?")
+            values.append(gemini_web_url.strip()[:512])
         values.append(session_id)
         with closing(self._connect()) as con:
             con.execute(f"UPDATE sessions SET {', '.join(fields)} WHERE id = ?", values)

@@ -33,7 +33,9 @@ import { ChatPane } from "./components/ChatPane";
 import { CommandPalette } from "./components/CommandPalette";
 import { DiffReviewPane } from "./components/DiffReviewPane";
 import { FileExplorerPane } from "./components/FileExplorerPane";
+import { GeminiWebPane } from "./components/GeminiWebPane";
 import { MapBuilderWizard } from "./components/MapBuilderWizard";
+import { McpGatewayPopover } from "./components/McpGatewayPopover";
 import { ModelViewer3D } from "./components/ModelViewer3D";
 import { PopoverMenu } from "./components/PopoverMenu";
 import { ProxyNodePopover } from "./components/ProxyNodePopover";
@@ -55,6 +57,7 @@ import type {
   GenexState,
   LiveToolItem,
   MapDirectorState,
+  McpGatewayStatus,
   ModelCatalogGroup,
   ModelInfo,
   NetworkConfig,
@@ -126,6 +129,9 @@ export default function App() {
   const [updaterState, setUpdaterState] = useState<UpdaterState | null>(null);
   const [proxyStatus, setProxyStatus] = useState<NetworkProxyStatus | null>(null);
   const [showProxyPopover, setShowProxyPopover] = useState(false);
+  const [leftViewMode, setLeftViewMode] = useState<"unified" | "gemini_web">("unified");
+  const [mcpGatewayStatus, setMcpGatewayStatus] = useState<McpGatewayStatus | null>(null);
+  const [showMcpPopover, setShowMcpPopover] = useState(false);
   const [showMapWizard, setShowMapWizard] = useState(false);
   const [mapDirector, setMapDirector] = useState<MapDirectorState | null>(null);
   const [captureTrigger, setCaptureTrigger] = useState(0);
@@ -172,6 +178,7 @@ export default function App() {
 
   const [usageSnap, setUsageSnap] = useState<UsageSnapshot | null>(null);
   const [showUsagePopover, setShowUsagePopover] = useState(false);
+  const [lastGeminiStagedText, setLastGeminiStagedText] = useState("");
   const [showAdvancedStatus, setShowAdvancedStatus] = useState(false);
   const [diffCount, setDiffCount] = useState(0);
 
@@ -214,6 +221,155 @@ export default function App() {
   const activeProjectId = config?.activeProjectId || "";
   const activeProjectIdRef = useRef(activeProjectId);
   activeProjectIdRef.current = activeProjectId;
+  const activeSessionRef = useRef<Session | null>(activeSession);
+  activeSessionRef.current = activeSession;
+
+  // Sync active session ID to built-in MCP gateway so Gemini Web edits/captures land in the same session!
+  useEffect(() => {
+    if (activeSession?.id) {
+      api.setMcpActiveSession(activeSession.id).catch(() => {});
+    }
+  }, [activeSession?.id]);
+
+  // Global /ws/events subscriber for live MCP tool activity, Canvas snapshots, 3D model reloads & timeline reflow
+  useEffect(() => {
+    api.getMcpGatewayStatus().then(setMcpGatewayStatus).catch(() => {});
+    let ws: WebSocket | null = null;
+    let closed = false;
+    let backoff = 1500;
+    let timer: number | null = null;
+
+    const connect = () => {
+      if (closed) return;
+      const proto = window.location.protocol === "https:" ? "wss" : "ws";
+      try {
+        ws = new WebSocket(`${proto}://${window.location.host}/ws/events`);
+      } catch {
+        return;
+      }
+      ws.onopen = () => {
+        backoff = 1500;
+      };
+      ws.onmessage = (e) => {
+        try {
+          const ev = JSON.parse(e.data);
+          if (!ev || typeof ev !== "object") return;
+          if (ev.type === "mcp_gateway_status" && ev.gateway) {
+            setMcpGatewayStatus(ev.gateway);
+          } else if (ev.type === "mcp_approval_request") {
+            if (ev.gateway) setMcpGatewayStatus(ev.gateway);
+            setShowMcpPopover(true);
+            showToast(`待审批：${ev.approval?.title || "Gemini 网页请求执行本地操作"}`);
+          } else if (ev.type === "mcp_tool_end") {
+            api.getMcpGatewayStatus().then(setMcpGatewayStatus).catch(() => {});
+          } else if (ev.type === "snapshot_created" && ev.snapshot) {
+            if (!ev.projectId || ev.projectId === activeProjectIdRef.current) {
+              const snap: Snapshot = ev.snapshot;
+              setSnapshots((prev) => [snap, ...prev.filter((s) => s.id !== snap.id)]);
+              setActiveSnapshot(snap);
+            }
+          } else if (ev.type === "model_updated") {
+            if (!ev.projectId || ev.projectId === activeProjectIdRef.current) {
+              setModelReloadTick((n) => n + 1);
+            }
+          } else if (ev.type === "session_synced" && ev.message) {
+            if (ev.sessionId && ev.sessionId === activeSessionRef.current?.id) {
+              const m: ChatMessage = ev.message;
+              setMessages((prev) => (prev.some((x) => x.id === m.id) ? prev : [...prev, m]));
+            }
+          }
+        } catch {}
+      };
+      ws.onclose = () => {
+        if (closed) return;
+        const wait = document.hidden ? Math.max(backoff, 8000) : backoff;
+        backoff = Math.min(15000, Math.round(backoff * 1.6));
+        timer = window.setTimeout(connect, wait);
+      };
+    };
+    connect();
+    return () => {
+      closed = true;
+      if (timer !== null) window.clearTimeout(timer);
+      try {
+        ws?.close();
+      } catch {}
+    };
+  }, []);
+
+  // Electron single-window shell hooks: 1:1 Gemini URL binding + image auto-ingest toast
+  useEffect(() => {
+    const shell = window.dreamcraftShell;
+    if (!shell?.isElectron) return;
+    const unsubUrl = shell.onGeminiUrlChanged((url) => {
+      if (!/^https:\/\/gemini\.google\.com\/app\/[A-Za-z0-9_-]{6,}/.test(url)) return;
+      const cur = activeSessionRef.current;
+      if (!cur || cur.gemini_web_url === url) return;
+      api
+        .updateSession(cur.id, { gemini_web_url: url })
+        .then((updated) => {
+          setActiveSession((prev) => (prev?.id === updated.id ? updated : prev));
+          setSessions((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
+        })
+        .catch(() => {});
+    });
+    const unsubImg = shell.onGeminiImageIngested((info) => {
+      if (info?.ok) {
+        showToast(`已自动收入 Gemini 网页效果图到画布：${info.relPath || ""}`);
+      } else if (info?.error) {
+        showToast(`收入效果图失败：${info.error}`);
+      }
+    });
+    return () => {
+      unsubUrl?.();
+      unsubImg?.();
+    };
+  }, []);
+
+  const handleSwitchToGeminiWeb = () => {
+    setLeftViewMode("gemini_web");
+  };
+
+  const handleSwitchToUnified = () => {
+    setLeftViewMode("unified");
+    api.syncGeminiEmbedBounds({ visible: false }).catch(() => {});
+  };
+
+  const handleSendToGeminiWeb = async (opts?: {
+    snapshotId?: string;
+    pickIds?: string[];
+    note?: string;
+    copyMode?: "auto" | "image" | "text";
+  }) => {
+    const sid = activeSessionRef.current?.id || "";
+    try {
+      const needSwitch = leftViewMode !== "gemini_web";
+      if (needSwitch) setLeftViewMode("gemini_web");
+      const brief = await api.stageGeminiWebHandoff({
+        sessionId: sid,
+        projectId: activeProjectIdRef.current,
+        pickIds: opts?.pickIds,
+        snapshotId: opts?.snapshotId,
+        note: opts?.note || "",
+        copyToClipboard: true,
+        copyMode: opts?.copyMode || "auto",
+        focusGemini: true,
+      });
+      if (brief.handoffText) {
+        setLastGeminiStagedText(brief.handoffText);
+      }
+      if (!brief.clipboard?.copiedImage && !brief.clipboard?.copiedText && brief.handoffText) {
+        navigator.clipboard?.writeText(brief.handoffText).catch(() => {});
+      }
+      showToast(
+        brief.clipboard?.copiedImage
+          ? "已复制实机标注图并聚焦左侧 Gemini，直接按 Ctrl+V 粘贴（可点顶栏复制键补发 3D 坐标文字）"
+          : "已复制项目进度与 3D 锚点文字并聚焦左侧 Gemini，直接按 Ctrl+V 粘贴发送"
+      );
+    } catch (e: any) {
+      showToast(`发送给 Gemini 网页失败：${e?.message || String(e)}`);
+    }
+  };
   const activeSessionIdRef = useRef<string>(activeSession?.id || "");
   activeSessionIdRef.current = activeSession?.id || "";
   const sendingRef = useRef<boolean>(sending);
@@ -1550,6 +1706,48 @@ export default function App() {
 
         {!maximizeWorkbench && (
           <>
+            {leftViewMode === "gemini_web" ? (
+              <GeminiWebPane
+                widthPercent={chatWidthPct}
+                projectId={activeProjectId}
+                activeSession={activeSession}
+                mcpStatus={mcpGatewayStatus}
+                overlayOpen={
+                  showSettings ||
+                  cmdOpen ||
+                  showMapWizard ||
+                  showMcpPopover ||
+                  showProxyPopover ||
+                  showFleetPopover ||
+                  showUsagePopover ||
+                  sidebarOpen
+                }
+                lastStagedText={lastGeminiStagedText}
+                onSwitchToUnified={handleSwitchToUnified}
+                onSyncTextToGemini={() =>
+                  handleSendToGeminiWeb({
+                    note: "请接续当前项目进度并核对下一步任务",
+                    copyMode: "text",
+                  })
+                }
+                onCopyLastText={() => {
+                  if (!lastGeminiStagedText) return;
+                  (navigator.clipboard?.writeText(lastGeminiStagedText) || Promise.resolve())
+                    .catch(() => {})
+                    .finally(() => {
+                      api.focusGeminiEmbed().catch(() => {});
+                    });
+                  showToast("已复制刚才的 3D 坐标与改动提示词并聚焦左侧 Gemini，按 Ctrl+V 粘贴");
+                }}
+                onOpenMcpPopover={() => {
+                  setShowMcpPopover(true);
+                  setShowProxyPopover(false);
+                  setShowFleetPopover(false);
+                  setShowUsagePopover(false);
+                }}
+                onToast={showToast}
+              />
+            ) : (
             <ChatPane
               projectId={activeProjectId}
               widthPercent={chatWidthPct}
@@ -1726,8 +1924,10 @@ export default function App() {
                   showToast(`撤回失败：${e?.message || String(e)}`);
                 }
               }}
+              onSwitchToGeminiWeb={handleSwitchToGeminiWeb}
               onToast={showToast}
             />
+            )}
 
             <div
               className={`split-handle ${draggingSplit ? "dragging" : ""}`}
@@ -1849,6 +2049,7 @@ export default function App() {
               }}
               onAttachPick={handleAttachPick}
               onQuickSendPick={(draft, prompt) => dispatchTurn(prompt, [draft], mentionedFiles)}
+              onSendToGeminiWeb={handleSendToGeminiWeb}
               onSendPrompt={(prompt) => dispatchTurn(prompt)}
               onLockCamera={handleLockCamera}
               onOpenMapWizard={() => setShowMapWizard(true)}
@@ -2051,6 +2252,7 @@ export default function App() {
             open={showProxyPopover}
             onToggle={() => {
               setShowProxyPopover((v) => !v);
+              setShowMcpPopover(false);
               setShowFleetPopover(false);
               setShowUsagePopover(false);
             }}
@@ -2058,6 +2260,20 @@ export default function App() {
             onRefreshStatus={refreshProxyStatus}
             onSaveNetwork={handleSaveNetwork}
             onOpenSettings={() => openSettingsTab("general")}
+            onToast={showToast}
+          />
+
+          <McpGatewayPopover
+            status={mcpGatewayStatus}
+            open={showMcpPopover}
+            onToggle={() => {
+              setShowMcpPopover((v) => !v);
+              setShowProxyPopover(false);
+              setShowFleetPopover(false);
+              setShowUsagePopover(false);
+            }}
+            onClose={() => setShowMcpPopover(false)}
+            onStatusChange={setMcpGatewayStatus}
             onToast={showToast}
           />
 

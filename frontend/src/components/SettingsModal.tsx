@@ -210,6 +210,7 @@ export const SettingsModal: React.FC<Props> = ({
   const [importingCc, setImportingCc] = useState(false);
   const [agyBin, setAgyBin] = useState(config.engine.agyBin || "");
   const [codexBin, setCodexBin] = useState(config.engine.codexBin || "");
+  const [geminiCliBin, setGeminiCliBin] = useState(config.engine.geminiCliBin || "");
   const [showAdvancedCli, setShowAdvancedCli] = useState(false);
 
   const updInit = config.updater || {};
@@ -590,6 +591,7 @@ export const SettingsModal: React.FC<Props> = ({
         openaiModel,
         agyBin,
         codexBin,
+        geminiCliBin,
         autoCaptureAfterEdit: autoCapture,
         autoSaveStudioAfterEdit: autoSaveStudio,
         autoDecomposeSnapshot: autoDecompose,
@@ -1572,6 +1574,10 @@ export const SettingsModal: React.FC<Props> = ({
                       <div className="field">
                         <label>Codex CLI (codex.exe)</label>
                         <input className="input mono" placeholder="自动探测" value={codexBin} onChange={(e) => setCodexBin(e.target.value)} />
+                      </div>
+                      <div className="field">
+                        <label>Gemini CLI (gemini · npm i -g @google/gemini-cli)</label>
+                        <input className="input mono" placeholder="自动探测" value={geminiCliBin} onChange={(e) => setGeminiCliBin(e.target.value)} />
                       </div>
                     </div>
                   )}

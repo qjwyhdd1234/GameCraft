@@ -128,6 +128,7 @@ def default_config() -> dict[str, Any]:
             "openaiModel": "gpt-4.1",
             "agyBin": "",
             "codexBin": "",
+            "geminiCliBin": "",
             "autoSyncCcSwitch": True,
             "ccSwitchDbPath": "",
             "autoInjectExperience": True,
@@ -170,6 +171,16 @@ def default_config() -> dict[str, Any]:
             "clashGroup": "",
             "clashControllerUrl": "",
             "clashSecret": "",
+        },
+        "mcpGateway": {
+            "autoStart": False,
+            "port": 47891,
+            "authMode": "secret_url",
+            "permissionMode": "auto",
+            "tunnelMode": "quick",
+            "namedTunnelToken": "",
+            "namedTunnelOrigin": "",
+            "autoWatchDownloads": True,
         },
     }
 

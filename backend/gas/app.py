@@ -39,9 +39,11 @@ from .agent.models import (
     discover_agy_models,
     discover_claude_models,
     discover_codex_models,
+    discover_gemini_cli_models,
     find_agy_bin,
     find_claude_bin,
     find_codex_bin,
+    find_gemini_cli_bin,
     probe_remote_provider,
 )
 from .agent.orchestrator import AgentOrchestrator
@@ -79,6 +81,12 @@ from .engines.live_tuning import (
     list_evolutions,
     patch_luau_config_param,
     scan_project_configs,
+)
+from .engines.mcp_gateway import (
+    DreamcraftMcpGateway,
+    build_session_handoff_brief,
+    copy_handoff_to_os_clipboard,
+    ingest_gemini_web_image,
 )
 from .engines.op_registry import OperationCancelledError, get_op_registry
 from .engines.platforms import get_platform_adapter
@@ -136,6 +144,7 @@ class SessionCreateReq(BaseModel):
 class SessionUpdateReq(BaseModel):
     title: str | None = None
     provider: str | None = None
+    gemini_web_url: str | None = None
 
 
 class CaptureStudioReq(BaseModel):
@@ -529,9 +538,50 @@ def create_app(
     orchestrator.worker_manager = worker_manager
     orchestrator.desktop_uia = desktop_uia
 
+    event_subscribers: set[WebSocket] = set()
+
+    async def _broadcast_event(payload: dict[str, Any]) -> None:
+        if not event_subscribers:
+            return
+        msg = dict(payload)
+        if isinstance(msg.get("snapshot"), dict):
+            msg["snapshot"] = _decorate_snapshot(msg["snapshot"])
+        dead: list[WebSocket] = []
+        for ws in list(event_subscribers):
+            try:
+                await ws.send_json(msg)
+            except Exception:
+                dead.append(ws)
+        for ws in dead:
+            event_subscribers.discard(ws)
+
+    mcp_gateway = DreamcraftMcpGateway(
+        db=store_db,
+        config_store=cfg_store,
+        studio_bridge=bridge,
+        checkpoint_mgr=orchestrator.checkpoints,
+        broadcast=_broadcast_event,
+    )
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
+        try:
+            gw_cfg = (cfg_store.load().get("mcpGateway") or {}) if isinstance(cfg_store.load(), dict) else {}
+            if bool(gw_cfg.get("autoStart", False)):
+                await mcp_gateway.start(with_tunnel=True)
+        except Exception:
+            pass
         yield
+        try:
+            await mcp_gateway.stop()
+        except Exception:
+            pass
+        try:
+            from .engines.gemini_dock import shutdown_gemini_embed
+
+            await asyncio.to_thread(shutdown_gemini_embed)
+        except Exception:
+            pass
         try:
             get_op_registry().cancel_all()
         except Exception:
@@ -851,6 +901,23 @@ def create_app(
                 "ready": claude_ready,
                 "supportsEffort": False,
                 "models": discover_claude_models(),
+            }
+        )
+
+        # 2.3 Official Gemini CLI (Google OAuth · shares unified chat timeline)
+        gemini_cli_ready = True
+        try:
+            find_gemini_cli_bin(eng.get("geminiCliBin") or "")
+        except FileNotFoundError:
+            gemini_cli_ready = False
+        groups.append(
+            {
+                "provider": "cli_gemini",
+                "name": "Gemini CLI（Google 官方账号 OAuth · 共享统一对话）",
+                "badge": "CLI",
+                "ready": gemini_cli_ready,
+                "supportsEffort": False,
+                "models": discover_gemini_cli_models(),
             }
         )
 
@@ -1231,9 +1298,15 @@ def create_app(
 
     @app.patch("/api/sessions/{session_id}")
     async def update_session(session_id: str, req: SessionUpdateReq):
-        updated = store_db.update_session(session_id, title=req.title, provider=req.provider)
+        updated = store_db.update_session(
+            session_id,
+            title=req.title,
+            provider=req.provider,
+            gemini_web_url=req.gemini_web_url,
+        )
         if not updated:
             raise HTTPException(status_code=404, detail="Session not found")
+        mcp_gateway.set_active_session(session_id)
         return updated
 
     @app.delete("/api/sessions/{session_id}")
@@ -3211,6 +3284,291 @@ def create_app(
         proj = cfg_store.get_project(project_id)
         evos = await asyncio.to_thread(list_evolutions, proj["id"], max(1, min(30, limit)))
         return {"ok": True, "projectId": proj["id"], "evolutions": evos}
+
+    # -- Built-In MCP Gateway & Gemini Web Native Sync --
+    @app.websocket("/ws/events")
+    async def ws_global_events(websocket: WebSocket):
+        await websocket.accept()
+        event_subscribers.add(websocket)
+        try:
+            await websocket.send_json({"type": "mcp_gateway_status", "gateway": mcp_gateway.status()})
+            while True:
+                msg = await websocket.receive_text()
+                if msg == "ping":
+                    await websocket.send_text("pong")
+        except (WebSocketDisconnect, Exception):
+            pass
+        finally:
+            event_subscribers.discard(websocket)
+
+    @app.get("/api/mcp-gateway/status")
+    async def api_mcp_gateway_status():
+        return {"ok": True, **mcp_gateway.status()}
+
+    @app.post("/api/mcp-gateway/start")
+    async def api_mcp_gateway_start(payload: dict[str, Any] | None = None):
+        body = payload or {}
+        with_tunnel = bool(body.get("withTunnel", True))
+        t_mode = str(body.get("tunnelMode") or "").strip() or None
+        try:
+            st = await mcp_gateway.start(with_tunnel=with_tunnel, tunnel_mode=t_mode)
+            return {"ok": True, **st}
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.post("/api/mcp-gateway/stop")
+    async def api_mcp_gateway_stop():
+        st = await mcp_gateway.stop()
+        return {"ok": True, **st}
+
+    @app.post("/api/mcp-gateway/rotate-secret")
+    async def api_mcp_gateway_rotate_secret():
+        st = mcp_gateway.rotate_secret()
+        await _broadcast_event({"type": "mcp_gateway_status", "gateway": st})
+        return {"ok": True, **st}
+
+    @app.post("/api/mcp-gateway/settings")
+    async def api_mcp_gateway_settings(payload: dict[str, Any]):
+        allowed_keys = {
+            "autoStart",
+            "port",
+            "authMode",
+            "permissionMode",
+            "tunnelMode",
+            "namedTunnelToken",
+            "namedTunnelOrigin",
+            "autoWatchDownloads",
+        }
+        patch = {k: v for k, v in payload.items() if k in allowed_keys}
+        if "authMode" in patch and patch["authMode"] not in ("secret_url", "oauth"):
+            raise HTTPException(status_code=400, detail="Unsupported authMode")
+        if "permissionMode" in patch and patch["permissionMode"] not in ("auto", "confirm_write"):
+            raise HTTPException(status_code=400, detail="Unsupported permissionMode")
+        if "tunnelMode" in patch and patch["tunnelMode"] not in ("quick", "named", "none"):
+            raise HTTPException(status_code=400, detail="Unsupported tunnelMode")
+        if patch:
+            cfg_store.update({"mcpGateway": patch})
+        st = mcp_gateway.status()
+        await _broadcast_event({"type": "mcp_gateway_status", "gateway": st})
+        return {"ok": True, **st}
+
+    @app.post("/api/mcp-gateway/approve/{req_id}")
+    async def api_mcp_gateway_approve(req_id: str, payload: dict[str, Any] | None = None):
+        approved = bool((payload or {}).get("approved", True))
+        try:
+            return await mcp_gateway.resolve_approval(req_id, approved)
+        except KeyError:
+            raise HTTPException(status_code=404, detail="Approval request not found")
+
+    @app.post("/api/mcp-gateway/active-session")
+    async def api_mcp_gateway_active_session(payload: dict[str, Any]):
+        sid = str(payload.get("sessionId") or "").strip()
+        if sid:
+            mcp_gateway.set_active_session(sid)
+        return {"ok": True, "activeSessionId": sid}
+
+    @app.get("/api/sessions/{session_id}/handoff-brief")
+    async def api_session_handoff_brief(
+        session_id: str,
+        project_id: str = "",
+        pick_ids: str = "",
+        note: str = "",
+    ):
+        pids = [x.strip() for x in pick_ids.split(",") if x.strip()] if pick_ids else []
+        return await asyncio.to_thread(
+            build_session_handoff_brief,
+            store_db,
+            cfg_store,
+            session_id=session_id,
+            project_id=project_id,
+            pick_ids=pids,
+            extra_note=note,
+        )
+
+    @app.post("/api/gemini-web/stage-handoff")
+    async def api_gemini_web_stage_handoff(payload: dict[str, Any]):
+        sid = str(payload.get("sessionId") or "").strip()
+        pid = str(payload.get("projectId") or "").strip()
+        pids = payload.get("pickIds") if isinstance(payload.get("pickIds"), list) else []
+        note = str(payload.get("note") or "")
+        copy_os = bool(payload.get("copyToClipboard", False))
+        explicit_img = str(payload.get("imagePath") or "").strip()
+        snap_id = str(payload.get("snapshotId") or "").strip()
+        if not explicit_img and snap_id:
+            srec = store_db.get_snapshot(snap_id)
+            if srec and srec.get("image_path"):
+                explicit_img = str(srec["image_path"])
+        brief = await asyncio.to_thread(
+            build_session_handoff_brief,
+            store_db,
+            cfg_store,
+            session_id=sid,
+            project_id=pid,
+            pick_ids=[str(x) for x in pids],
+            extra_note=note,
+        )
+        if explicit_img and Path(explicit_img).is_file():
+            # Restrict explicit image paths to active project or SNAPSHOTS_DIR
+            proj = cfg_store.get_project(pid or None)
+            p_res = Path(explicit_img).resolve()
+            allowed_bases = (Path(proj["root"]).resolve(), SNAPSHOTS_DIR.resolve())
+            if any(p_res == b or b in p_res.parents for b in allowed_bases):
+                brief["primaryImagePath"] = str(p_res)
+        if copy_os:
+            copy_mode = str(payload.get("copyMode") or "auto")
+            brief["clipboard"] = await asyncio.to_thread(
+                copy_handoff_to_os_clipboard,
+                str(brief.get("primaryImagePath") or ""),
+                str(brief.get("handoffText") or ""),
+                copy_mode=copy_mode,
+            )
+            if bool(payload.get("focusGemini", True)):
+                from .engines.gemini_dock import focus_gemini_window
+
+                brief["focusedGemini"] = await asyncio.to_thread(focus_gemini_window)
+        return brief
+
+    @app.get("/api/gemini-embed/status")
+    async def api_gemini_embed_status():
+        from .engines.gemini_dock import embed_status
+
+        return {"ok": True, **(await asyncio.to_thread(embed_status))}
+
+    @app.post("/api/gemini-embed/bounds")
+    async def api_gemini_embed_bounds(payload: dict[str, Any]):
+        from .engines.gemini_dock import sync_embed_bounds
+
+        visible = bool(payload.get("visible", False))
+        auto_launch = bool(payload.get("autoLaunch", False))
+        if visible:
+            mcp_gateway.ensure_downloads_watcher()
+        try:
+            return await asyncio.to_thread(
+                sync_embed_bounds,
+                visible=visible,
+                x=float(payload.get("x") or 0),
+                y=float(payload.get("y") or 0),
+                width=float(payload.get("width") or 0),
+                height=float(payload.get("height") or 0),
+                dpr=float(payload.get("dpr") or 1.0),
+                url=str(payload.get("url") or ""),
+                auto_launch=auto_launch,
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.post("/api/gemini-embed/attach")
+    async def api_gemini_embed_attach(payload: dict[str, Any] | None = None):
+        from .engines.gemini_dock import attach_existing_gemini_window
+
+        body = payload or {}
+        mcp_gateway.ensure_downloads_watcher()
+        try:
+            return await asyncio.to_thread(
+                attach_existing_gemini_window,
+                x=float(body.get("x") or 0),
+                y=float(body.get("y") or 0),
+                width=float(body.get("width") or 0),
+                height=float(body.get("height") or 0),
+                dpr=float(body.get("dpr") or 1.0),
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.post("/api/gemini-embed/detach")
+    async def api_gemini_embed_detach(payload: dict[str, Any] | None = None):
+        from .engines.gemini_dock import detach_gemini_embed
+
+        close_spawned = bool((payload or {}).get("closeSpawned", True))
+        return await asyncio.to_thread(detach_gemini_embed, close_spawned=close_spawned)
+
+    @app.post("/api/gemini-embed/focus")
+    async def api_gemini_embed_focus():
+        from .engines.gemini_dock import focus_gemini_window
+
+        return await asyncio.to_thread(focus_gemini_window)
+
+    @app.get("/api/gemini-dock/status")
+    async def api_gemini_dock_status():
+        from .engines.gemini_dock import dock_status
+
+        return {"ok": True, **(await asyncio.to_thread(dock_status))}
+
+    @app.post("/api/gemini-dock/open")
+    async def api_gemini_dock_open(payload: dict[str, Any] | None = None):
+        from .engines.gemini_dock import open_and_dock_gemini
+
+        body = payload or {}
+        url = str(body.get("url") or "").strip()
+        ratio = float(body.get("ratio") or 0.38)
+        mcp_gateway.ensure_downloads_watcher()
+        try:
+            res = await asyncio.to_thread(open_and_dock_gemini, url=url, ratio=ratio)
+            return res
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.post("/api/gemini-dock/undock")
+    async def api_gemini_dock_undock():
+        from .engines.gemini_dock import undock_gemini
+
+        return await asyncio.to_thread(undock_gemini)
+
+    @app.post("/api/gemini-dock/focus")
+    async def api_gemini_dock_focus():
+        from .engines.gemini_dock import focus_gemini_window
+
+        return await asyncio.to_thread(focus_gemini_window)
+
+    @app.post("/api/gemini-web/ingest-latest-download")
+    async def api_gemini_web_ingest_latest_download(payload: dict[str, Any] | None = None):
+        body = payload or {}
+        dl_dir = Path.home() / "Downloads"
+        if not dl_dir.is_dir():
+            raise HTTPException(status_code=404, detail="Downloads directory not found")
+        imgs = [
+            fp
+            for fp in dl_dir.iterdir()
+            if fp.is_file() and fp.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp") and fp.stat().st_size >= 2048
+        ]
+        if not imgs:
+            raise HTTPException(status_code=404, detail="下载目录里未找到图片文件")
+        newest = max(imgs, key=lambda p: p.stat().st_mtime)
+        try:
+            res = await ingest_gemini_web_image(
+                store_db,
+                cfg_store,
+                project_id=str(body.get("projectId") or ""),
+                session_id=str(body.get("sessionId") or ""),
+                src_path=str(newest),
+                note=f"手动导入最新下载图 ({newest.name})",
+                broadcast=_broadcast_event,
+            )
+            if isinstance(res.get("snapshot"), dict):
+                res["snapshot"] = _decorate_snapshot(res["snapshot"])
+            return res
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.post("/api/gemini-web/ingest-image")
+    async def api_gemini_web_ingest_image(payload: dict[str, Any]):
+        try:
+            res = await ingest_gemini_web_image(
+                store_db,
+                cfg_store,
+                project_id=str(payload.get("projectId") or ""),
+                session_id=str(payload.get("sessionId") or ""),
+                src_path=str(payload.get("srcPath") or ""),
+                data_b64=str(payload.get("dataBase64") or ""),
+                filename=str(payload.get("filename") or ""),
+                note=str(payload.get("note") or ""),
+                broadcast=_broadcast_event,
+            )
+            if isinstance(res.get("snapshot"), dict):
+                res["snapshot"] = _decorate_snapshot(res["snapshot"])
+            return res
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
 
     # Serve built frontend SPA & brand icon when available
     root_dir = bundle_root()

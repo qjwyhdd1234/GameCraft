@@ -193,6 +193,7 @@ export interface EngineConfig {
   openaiModel: string;
   agyBin: string;
   codexBin: string;
+  geminiCliBin?: string;
   autoSyncCcSwitch?: boolean;
   ccSwitchDbPath?: string;
   autoInjectExperience?: boolean;
@@ -347,6 +348,93 @@ export interface NetworkProxyStatus {
   socksSupported: boolean;
 }
 
+export interface McpGatewayApproval {
+  id: string;
+  kind: "tool_write" | "oauth_pair" | string;
+  title: string;
+  detail: string;
+  createdAt: number;
+}
+
+export interface McpGatewayCallLog {
+  id: string;
+  tool: string;
+  ok: boolean;
+  detail: string;
+  durationSec?: number;
+  summary: string;
+  snapshotId?: string;
+  at: number;
+}
+
+export interface McpGatewayTunnelStatus {
+  installed: boolean;
+  binary: string;
+  running: boolean;
+  ready: boolean;
+  mode: "none" | "quick" | "named" | string;
+  origin: string;
+  metricsPort: number;
+  startedAt: number;
+  error: string;
+}
+
+export interface McpGatewayStatus {
+  ok?: boolean;
+  running: boolean;
+  port: number;
+  authMode: "secret_url" | "oauth" | string;
+  permissionMode: "auto" | "confirm_write" | string;
+  tunnelMode: "quick" | "named" | "none" | string;
+  namedTunnelOrigin: string;
+  hasNamedTunnelToken: boolean;
+  autoWatchDownloads: boolean;
+  localEndpointUrl: string;
+  publicEndpointUrl: string;
+  activeEndpointUrl: string;
+  tunnel: McpGatewayTunnelStatus;
+  pendingApprovals: McpGatewayApproval[];
+  recentCalls: McpGatewayCallLog[];
+  startedAt: number;
+  error: string;
+}
+
+export interface SessionHandoffBrief {
+  ok: boolean;
+  projectId: string;
+  projectName: string;
+  projectRoot: string;
+  sessionId: string;
+  sessionTitle: string;
+  geminiWebUrl: string;
+  handoffText: string;
+  primaryImagePath: string;
+  referenceRel: string;
+  picksCount: number;
+  buildsDone: number;
+  buildsTotal: number;
+  clipboard?: { copiedImage: boolean; copiedText: boolean };
+}
+
+export interface DreamcraftElectronShell {
+  isElectron: boolean;
+  platform: string;
+  setGeminiBounds: (bounds: { visible: boolean; x: number; y: number; width: number; height: number }) => void;
+  navigateGemini: (url: string) => void;
+  geminiGoBack: () => void;
+  geminiGoForward: () => void;
+  geminiReload: () => void;
+  sendToGeminiWeb: (payload: { imagePath?: string; text?: string }) => Promise<{ ok: boolean; pastedImage?: boolean; insertedText?: boolean; note?: string }>;
+  onGeminiUrlChanged: (cb: (url: string) => void) => () => void;
+  onGeminiImageIngested: (cb: (info: { ok: boolean; relPath?: string; error?: string }) => void) => () => void;
+}
+
+declare global {
+  interface Window {
+    dreamcraftShell?: DreamcraftElectronShell;
+  }
+}
+
 export interface AppConfig {
   activeProjectId: string;
   projects: ProjectEntry[];
@@ -354,6 +442,16 @@ export interface AppConfig {
   ui: { theme: string; splitRatio: number };
   updater?: UpdaterConfig;
   network?: NetworkConfig;
+  mcpGateway?: {
+    autoStart?: boolean;
+    port?: number;
+    authMode?: "secret_url" | "oauth";
+    permissionMode?: "auto" | "confirm_write";
+    tunnelMode?: "quick" | "named" | "none";
+    namedTunnelToken?: string;
+    namedTunnelOrigin?: string;
+    autoWatchDownloads?: boolean;
+  };
 }
 
 export interface SpatialRegion {
@@ -456,6 +554,7 @@ export interface Session {
   title: string;
   provider: string;
   cli_conversation_id?: string;
+  gemini_web_url?: string;
   created_at: string;
   updated_at: string;
 }

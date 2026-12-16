@@ -595,7 +595,7 @@ class AgentOrchestrator:
     ) -> str:
         """Unified provider execution supporting CLI and all 4 native API protocols."""
         session = self.db.get_session(session_id) or {}
-        if provider in ("cli_agy", "cli_codex", "cli_claude"):
+        if provider in ("cli_agy", "cli_codex", "cli_claude", "cli_gemini"):
             from ..config import APP_DATA_DIR
             import sys as _sys
 
@@ -1131,7 +1131,7 @@ class AgentOrchestrator:
         if mode != "agent":
             return reply_text, gate_verdict, critic_verdict
 
-        is_cli = provider in ("cli_agy", "cli_codex", "cli_claude")
+        is_cli = provider in ("cli_agy", "cli_codex", "cli_claude", "cli_gemini")
         cli_sig = detect_cli_mutations(tool_events[stage_ev_start:], reply_text) if is_cli else {}
         if is_cli and cli_sig.get("studio_touched"):
             executor.studio_touched = True
@@ -1882,7 +1882,7 @@ class AgentOrchestrator:
                     tool_events.append({"tool": "studio_isolate_render_model", "ok": False, "summary": str(exc)[:140]})
 
         # Build rules + experience + persisted session memory injection
-        is_cli_prov = provider in ("cli_agy", "cli_codex", "cli_claude")
+        is_cli_prov = provider in ("cli_agy", "cli_codex", "cli_claude", "cli_gemini")
         is_micro_fast = (
             bool(route.get("microFast"))
             and active_speed == "fast"
@@ -2760,7 +2760,7 @@ class AgentOrchestrator:
             )
             cli_timed_out_now = bool(getattr(executor, "cli_timed_out", False))
             pure_concept_turn = bool(concept_intent["wantsConceptArt"] or concept_intent["wantsAngleExpand"])
-            if provider in ("cli_agy", "cli_codex", "cli_claude") and mode == "agent" and allow_studio and not cli_timed_out_now:
+            if provider in ("cli_agy", "cli_codex", "cli_claude", "cli_gemini") and mode == "agent" and allow_studio and not cli_timed_out_now:
                 cli_sig_fast = detect_cli_mutations(tool_events, reply_text or "")
                 if cli_sig_fast["studio_touched"]:
                     executor.studio_touched = True
@@ -2880,7 +2880,7 @@ class AgentOrchestrator:
                 concept_intent["wantsConceptArt"]
                 or concept_intent["wantsAngleExpand"]
                 or getattr(executor, "cli_timed_out", False)
-                or (provider in ("cli_agy", "cli_codex", "cli_claude") and not executor.latest_snapshot_payload)
+                or (provider in ("cli_agy", "cli_codex", "cli_claude", "cli_gemini") and not executor.latest_snapshot_payload)
             )
         ):
             try:

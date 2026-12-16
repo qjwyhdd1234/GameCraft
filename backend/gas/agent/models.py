@@ -136,6 +136,37 @@ def discover_claude_models() -> list[dict[str, str]]:
     ]
 
 
+def find_gemini_cli_bin(custom: str = "") -> str:
+    if custom and os.path.isfile(custom):
+        return custom
+    appdata = os.environ.get("APPDATA", "")
+    local_app = os.environ.get("LOCALAPPDATA", "")
+    cands = [
+        shutil.which("gemini.exe"),
+        shutil.which("gemini.cmd"),
+        shutil.which("gemini"),
+        str(Path(appdata) / "npm" / "gemini.cmd") if (os.name == "nt" and appdata) else "",
+        str(Path(local_app) / "npm" / "gemini.cmd") if (os.name == "nt" and local_app) else "",
+        *_posix_bin_candidates("gemini"),
+    ]
+    for cand in cands:
+        if cand and os.path.isfile(cand):
+            return cand
+    raise FileNotFoundError(
+        "Gemini CLI (gemini) not found. Install via `npm install -g @google/gemini-cli` and run `gemini` once to sign in."
+    )
+
+
+def discover_gemini_cli_models() -> list[dict[str, str]]:
+    return [
+        {"id": "gemini-2.5-pro", "label": "Gemini 2.5 Pro (官方 OAuth)"},
+        {"id": "gemini-2.5-flash", "label": "Gemini 2.5 Flash (极速)"},
+        {"id": "gemini-3-pro-preview", "label": "Gemini 3 Pro Preview"},
+        {"id": "gemini-3-flash-preview", "label": "Gemini 3 Flash Preview"},
+        {"id": "auto", "label": "Auto (Gemini CLI 自动路由)"},
+    ]
+
+
 # ---------------------------------------------------------------------------
 # Live Local Model Discovery (agy models + codex catalog + remote /models)
 # ---------------------------------------------------------------------------
@@ -1202,6 +1233,24 @@ async def run_local_cli_turn(
             if use_resume_id:
                 c.extend(["--resume", use_resume_id])
             return c
+        if provider == "cli_gemini":
+            exe = find_gemini_cli_bin(engine_cfg.get("geminiCliBin") or "")
+            use_stdin = len(prompt) > 6000 or (os.name == "nt" and exe.lower().endswith((".cmd", ".bat")))
+            c = [exe, "--output-format", "stream-json"]
+            if mode not in ("plan", "ask"):
+                c.append("--yolo")
+            if extra_dirs:
+                c.extend(["--include-directories", ",".join(extra_dirs)])
+            if model and model.strip().lower() != "auto":
+                c.extend(["--model", model.strip()])
+            if use_resume_id:
+                c.extend(["--resume", use_resume_id])
+            if use_stdin:
+                stdin_payload = prompt.encode("utf-8")
+                c.extend(["-p", ""])
+            else:
+                c.extend(["-p", prompt])
+            return c
         raise ValueError(f"Unsupported CLI provider: {provider}")
 
     cmd = _build_cli_cmd(cli_conversation_id)
@@ -1471,6 +1520,64 @@ async def run_local_cli_turn(
                     elif isinstance(ev.get("result"), str) and ev["result"].strip():
                         final_response = ev["result"].strip()
                     if isinstance(ev.get("usage"), dict):
+                        usage_info = ev["usage"]
+            elif provider == "cli_gemini":
+                etype = str(ev.get("type") or "")
+                if ev.get("session_id"):
+                    found_cid = str(ev["session_id"])
+                if ev.get("model"):
+                    resolved_model = str(ev["model"])
+                if etype == "message":
+                    role_g = str(ev.get("role") or "")
+                    content_g = ev.get("content")
+                    if role_g == "assistant" and isinstance(content_g, str) and content_g:
+                        if ttft_sec is None:
+                            ttft_sec = round(time.perf_counter() - t0, 2)
+                        streamed_chunks.append(content_g)
+                        await _emit({"type": "token", "delta": content_g})
+                elif etype == "tool_use":
+                    tname = str(ev.get("tool_name") or ev.get("name") or "tool")
+                    tid = str(ev.get("tool_id") or ev.get("id") or tname)
+                    detail = _format_tool_detail(tname, ev.get("parameters") or ev.get("input"))
+                    codex_tool_starts[tid] = time.perf_counter()
+                    await _emit({"type": "tool_start", "id": tid, "tool": tname, "detail": detail})
+                elif etype == "tool_result":
+                    tid = str(ev.get("tool_id") or ev.get("id") or "tool")
+                    tname = str(ev.get("tool_name") or ev.get("name") or tid)
+                    st_g = str(ev.get("status") or "success").lower()
+                    ok_flag = st_g not in ("error", "failed", "denied")
+                    t_start = codex_tool_starts.pop(tid, None)
+                    step_dur = round(time.perf_counter() - t_start, 2) if t_start else None
+                    out_prev = str(ev.get("output") or ev.get("error") or "")[:180]
+                    if not ok_flag and out_prev:
+                        last_tool_error = out_prev
+                    tool_events.append({
+                        "tool": tname,
+                        "ok": ok_flag,
+                        "detail": tid[:60],
+                        "duration_sec": step_dur,
+                        "summary": out_prev,
+                    })
+                    await _emit({
+                        "type": "tool_end",
+                        "id": tid,
+                        "tool": tname,
+                        "ok": ok_flag,
+                        "detail": tid[:60],
+                        "duration_sec": step_dur,
+                        "summary": out_prev,
+                    })
+                elif etype == "error":
+                    msg_e = str(ev.get("message") or ev.get("error") or "Gemini CLI error")
+                    result_error = msg_e[:240]
+                elif etype == "result":
+                    st_res = str(ev.get("status") or "success").lower()
+                    if st_res == "error":
+                        err_o = ev.get("error") if isinstance(ev.get("error"), dict) else {}
+                        result_error = str(err_o.get("message") or ev.get("error") or "Gemini CLI failed")[:240]
+                    if isinstance(ev.get("stats"), dict):
+                        usage_info = ev["stats"]
+                    elif isinstance(ev.get("usage"), dict):
                         usage_info = ev["usage"]
 
     stderr_chunks: list[bytes] = []

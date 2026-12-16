@@ -17,6 +17,7 @@ import {
   History,
   ImagePlus,
   Loader2,
+  MessageSquare,
   Pencil,
   Play,
   Plus,
@@ -132,6 +133,7 @@ interface Props {
   onInspectPick?: (pick: SpatialPick, focusedPartPaths?: string[]) => void;
   onStop: () => void;
   onUndoCheckpoint?: (checkpointId: string) => Promise<void> | void;
+  onSwitchToGeminiWeb?: () => void;
   onToast: (msg: string) => void;
 }
 
@@ -603,6 +605,7 @@ export const ChatPane: React.FC<Props> = ({
   onInspectPick,
   onStop,
   onUndoCheckpoint,
+  onSwitchToGeminiWeb,
   onToast,
 }) => {
   const [input, setInput] = useState("");
@@ -1082,7 +1085,23 @@ export const ChatPane: React.FC<Props> = ({
       )}
       <div className="chat-subbar">
         <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
-          <span className="chat-subbar-title">{activeSession?.title || "新对话"}</span>
+          {onSwitchToGeminiWeb ? (
+            <div className="left-mode-switch" role="tablist" aria-label="对话模式切换">
+              <button type="button" className="lms-btn active" title="当前：造梦工坊统一对话（Agy / Gemini CLI / Codex / Claude）">
+                <MessageSquare size={12} /> 统一对话
+              </button>
+              <button
+                type="button"
+                className="lms-btn"
+                onClick={onSwitchToGeminiWeb}
+                title="原地切到原版 Gemini 网页同窗模式（共享画布、MCP 与项目记忆）"
+              >
+                <Sparkles size={12} /> Gemini 网页
+              </button>
+            </div>
+          ) : (
+            <span className="chat-subbar-title">{activeSession?.title || "新对话"}</span>
+          )}
           <span className={`mode-badge ${mode}`}>{modeLabel}</span>
         </div>
         <button className="btn btn-ghost btn-sm" onClick={() => onQuickAction("new")} title="新建对话 (Ctrl+N)">
