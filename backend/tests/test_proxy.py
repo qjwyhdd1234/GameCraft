@@ -108,6 +108,30 @@ tun:
         self.assertEqual(lns[0]["port"], 7896)
         self.assertEqual(lns[0]["proxy"], "US-Node")
 
+    def test_usage_tracker_passes_proxy_env_and_failure_cooldown(self) -> None:
+        from gas.engines import usage_tracker
+
+        usage_tracker._AGY_FAIL_UNTIL = 0.0
+        usage_tracker._AGY_FAIL_CACHE = None
+        seen_envs: list[dict[str, str]] = []
+
+        def fake_run(cmd, **kwargs):
+            seen_envs.append(dict(kwargs.get("env") or {}))
+            raise TimeoutError("timed out")
+
+        with mock.patch("gas.engines.usage_tracker.find_agy_bin", return_value="/usr/local/bin/agy"), \
+             mock.patch("gas.engines.usage_tracker.build_subprocess_env", return_value={"HTTPS_PROXY": "http://127.0.0.1:17877"}), \
+             mock.patch("gas.engines.usage_tracker.subprocess.run", side_effect=fake_run):
+            first = usage_tracker._query_agy_usage_sync()
+            second = usage_tracker._query_agy_usage_sync()
+            forced = usage_tracker._query_agy_usage_sync(force=True)
+
+        self.assertFalse(first["ok"])
+        self.assertFalse(second["ok"])
+        self.assertFalse(forced["ok"])
+        self.assertEqual(len(seen_envs), 2)
+        self.assertEqual(seen_envs[0]["HTTPS_PROXY"], "http://127.0.0.1:17877")
+
 
 if __name__ == "__main__":
     unittest.main()

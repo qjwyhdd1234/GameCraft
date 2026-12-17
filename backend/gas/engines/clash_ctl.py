@@ -30,6 +30,7 @@ _WELL_KNOWN_LOCAL_PROXY_PORTS: tuple[tuple[int, str], ...] = (
     (7897, "Clash Verge"),
     (7890, "Clash / Mihomo"),
     (7877, "Clash Plus"),
+    (17877, "Mihomo (Blackbox)"),
     (10809, "v2rayN"),
     (6152, "Surge"),
     (1087, "Shadowrocket / ClashX"),
@@ -130,6 +131,7 @@ def _standard_clash_config_dirs() -> list[tuple[str, Path]]:
                 ("ClashX Meta", app_sup / "com.metacubex.ClashX.meta"),
                 ("ClashX", home / ".config" / "clash"),
                 ("Mihomo", home / ".config" / "mihomo"),
+                ("Mihomo (Blackbox)", home / ".config" / "blackbox-proxy"),
                 ("FlClash", app_sup / "FlClash"),
                 ("Clash Verge", app_sup / "clash-verge"),
             ]
