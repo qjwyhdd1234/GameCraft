@@ -1,6 +1,6 @@
 {
   "version": "1.0.9",
-  "repo": "https://github.com/qjwyhdd1234/dreamcraft-studio",
+  "repo": "https://github.com/qjwyhdd1234/GameCraft",
   "branch": "main",
   "publishedAt": "2026-12-17",
   "notes": "GameCraft v1.0.9：全面统一 GameCraft 品牌与 macOS 安装包（GameCraft.app / GameCraft-macOS-arm64.dmg）；修复弹出菜单毛玻璃通透感与后台额度查询误弹登录页问题，原生自动探测 Mihomo 17877 代理端口，集成 v1.0.8 Liquid Glass 全界面与实时语音引擎。"
