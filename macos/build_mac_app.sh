@@ -19,18 +19,18 @@ if [[ "$ARCH" != "arm64" ]]; then
   echo "  [提示] 当前终端为 $ARCH；若在 Apple Silicon Mac 上运行，请勿用 Rosetta 终端打开。"
 fi
 
-# 查找 Python 3.11 ~ 3.13（onnxruntime Apple Silicon wheel 最佳支持版本）
+# 查找 Python 3.11 ~ 3.13（优先 3.12，兼容 CI setup-python 与 Apple Silicon onnxruntime/sherpa-onnx wheel）
 PYTHON_BIN=""
 for cand in \
-  /opt/homebrew/bin/python3.13 \
+  "$(command -v python3.12 2>/dev/null || true)" \
   /opt/homebrew/bin/python3.12 \
-  /opt/homebrew/bin/python3.11 \
-  /usr/local/bin/python3.13 \
   /usr/local/bin/python3.12 \
+  "$(command -v python3.11 2>/dev/null || true)" \
+  /opt/homebrew/bin/python3.11 \
   /usr/local/bin/python3.11 \
   "$(command -v python3.13 2>/dev/null || true)" \
-  "$(command -v python3.12 2>/dev/null || true)" \
-  "$(command -v python3.11 2>/dev/null || true)" \
+  /opt/homebrew/bin/python3.13 \
+  /usr/local/bin/python3.13 \
   "$(command -v python3 2>/dev/null || true)"; do
   if [[ -n "$cand" && -x "$cand" ]]; then
     VER="$("$cand" -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")' 2>/dev/null || true)"
@@ -193,6 +193,8 @@ if [[ -f "$PLIST" ]]; then
   /usr/libexec/PlistBuddy -c "Add :LSMinimumSystemVersion string 13.0" "$PLIST"
   /usr/libexec/PlistBuddy -c "Delete :NSLocalNetworkUsageDescription" "$PLIST" >/dev/null 2>&1 || true
   /usr/libexec/PlistBuddy -c "Add :NSLocalNetworkUsageDescription string 造梦工坊需要访问本机 127.0.0.1 服务及 Roblox Studio 本地通信端口。" "$PLIST"
+  /usr/libexec/PlistBuddy -c "Delete :NSMicrophoneUsageDescription" "$PLIST" >/dev/null 2>&1 || true
+  /usr/libexec/PlistBuddy -c "Add :NSMicrophoneUsageDescription string GameCraft 造梦工坊需要访问麦克风以启用本地声纹门控与实时语音操控。" "$PLIST"
 fi
 
 echo "  执行 Apple Silicon 必需的本地 Ad-Hoc 代码签名..."
