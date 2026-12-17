@@ -724,6 +724,8 @@ body,
 .popover-wrap {
   position: relative;
   display: inline-flex;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .popover-trigger {
@@ -731,6 +733,8 @@ body,
   align-items: center;
   gap: 5px;
   height: 26px;
+  min-width: 0;
+  max-width: 100%;
   padding: 0 8px;
   border-radius: var(--r-xs);
   border: 1px solid transparent;
@@ -741,6 +745,15 @@ body,
   font-weight: 500;
   cursor: pointer;
   transition: background 0.12s, color 0.12s, border-color 0.12s;
+}
+.popover-trigger > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.popover-trigger > svg {
+  flex-shrink: 0;
 }
 .popover-trigger:hover,
 .popover-trigger.open {
@@ -1949,21 +1962,33 @@ body,
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 6px;
+  flex-wrap: wrap;
+  row-gap: 6px;
+  column-gap: 6px;
+  min-width: 0;
 }
 .composer-bar-left,
 .composer-bar-right {
   display: flex;
   align-items: center;
-  flex-wrap: nowrap;
   gap: 4px;
   min-width: 0;
 }
 .composer-bar-left {
-  flex: 1;
+  flex: 1 1 180px;
+  flex-wrap: wrap;
   overflow: visible;
 }
 .composer-bar-right {
+  flex-shrink: 0;
+  flex-wrap: nowrap;
+  margin-left: auto;
+}
+.composer-bar-left > .popover-wrap {
+  flex: 0 1 auto;
+  min-width: 0;
+}
+.composer-bar-left > button {
   flex-shrink: 0;
 }
 .composer-snap-btn {
@@ -1999,28 +2024,34 @@ body,
     padding: 0 6px;
   }
   .composer-bar-left > .popover-wrap:first-child .popover-trigger {
-    max-width: 215px;
+    max-width: 195px;
   }
   .composer-bar-left > .popover-wrap:nth-child(2) .popover-trigger {
-    max-width: 94px;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+    max-width: 90px;
   }
 }
-@container chatpane (max-width: 410px) {
+@container chatpane (max-width: 420px) {
   .composer-bar-left {
-    gap: 2px;
+    gap: 3px;
   }
   .composer-bar-left > .popover-wrap:first-child .popover-trigger {
-    max-width: 164px;
+    max-width: 142px;
   }
   .composer-bar-left > .popover-wrap:first-child .model-badge-mini {
     display: none;
   }
   .composer-bar-left > .popover-wrap:nth-child(2) .popover-trigger {
-    max-width: 74px;
+    max-width: 68px;
     padding: 0 5px;
+  }
+}
+@container chatpane (max-width: 350px) {
+  .composer-bar-left > .popover-wrap:first-child .popover-trigger {
+    max-width: 118px;
+    padding: 0 5px;
+  }
+  .composer-bar-left > .popover-wrap:nth-child(2) .popover-trigger {
+    max-width: 58px;
   }
 }
 

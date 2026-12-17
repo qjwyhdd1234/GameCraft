@@ -75,12 +75,12 @@ export const ModelPicker: React.FC<Props> = ({
         onClick={() => setOpen((o) => !o)}
         title={`当前模型：${activeDisplay.label}（点击切换任意通道与模型）`}
       >
-        <Cpu size={12} color="var(--accent)" />
-        <span style={{ maxWidth: 155, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", color: "var(--ink)" }}>
+        <Cpu size={12} color="var(--accent)" style={{ flexShrink: 0 }} />
+        <span style={{ minWidth: 0, flex: "1 1 auto", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", color: "var(--ink)" }}>
           {activeDisplay.label}
         </span>
-        <span className="model-badge-mini">{activeDisplay.badge}</span>
-        <ChevronDown size={11} style={{ opacity: 0.65 }} />
+        <span className="model-badge-mini" style={{ flexShrink: 0 }}>{activeDisplay.badge}</span>
+        <ChevronDown size={11} style={{ opacity: 0.65, flexShrink: 0 }} />
       </button>
 
       {open && (
