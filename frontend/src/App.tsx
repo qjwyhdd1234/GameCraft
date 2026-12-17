@@ -208,6 +208,7 @@ export default function App() {
   const [diffBranch, setDiffBranch] = useState("");
   const [cmdOpen, setCmdOpen] = useState(false);
   const [isFramelessWin, setIsFramelessWin] = useState(false);
+  const [isMacUnifiedWin, setIsMacUnifiedWin] = useState(false);
   const [winMaximized, setWinMaximized] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
   const [settingsInitTab, setSettingsInitTab] = useState<"models" | "knowledge" | "general" | "workspaces" | "shortcuts">("models");
@@ -694,6 +695,9 @@ export default function App() {
         apiBridge.is_frameless().then((v: boolean) => setIsFramelessWin(Boolean(v))).catch(() => setIsFramelessWin(false));
       } else {
         setIsFramelessWin(true);
+      }
+      if (typeof apiBridge?.get_platform === "function") {
+        apiBridge.get_platform().then((p: string) => setIsMacUnifiedWin(p === "darwin")).catch(() => setIsMacUnifiedWin(false));
       }
       apiBridge?.is_maximized?.().then((v: boolean) => setWinMaximized(Boolean(v))).catch(() => {});
       requestAnimationFrame(() => {
@@ -1760,14 +1764,14 @@ export default function App() {
   const pyApi = () => (window as any).pywebview?.api;
 
   const handleTopbarMouseDown = (e: React.MouseEvent<HTMLElement>) => {
-    if (!isFramelessWin || e.button !== 0 || e.detail >= 2) return;
+    if ((!isFramelessWin && !isMacUnifiedWin) || e.button !== 0 || e.detail >= 2) return;
     if ((e.target as HTMLElement).closest("button, input, select, .popover-wrap, .status-pill, .di-anchor, .di-shell, .di-satellite, .tb-brand-pop, .brand-menu-trigger, .tb-right-tabs")) return;
     if (winMaximized) setWinMaximized(false);
     pyApi()?.start_drag?.();
   };
 
   const handleTopbarDoubleClick = (e: React.MouseEvent<HTMLElement>) => {
-    if (!isFramelessWin) return;
+    if (!isFramelessWin && !isMacUnifiedWin) return;
     if ((e.target as HTMLElement).closest("button, input, select, .popover-wrap, .status-pill, .di-anchor, .di-shell, .di-satellite, .tb-brand-pop, .brand-menu-trigger, .tb-right-tabs")) return;
     pyApi()?.toggle_maximize?.().then((v: boolean) => setWinMaximized(Boolean(v))).catch(() => {});
   };
@@ -1800,11 +1804,11 @@ export default function App() {
   };
 
   return (
-    <div className="app-shell">
+    <div className={`app-shell ${isMacUnifiedWin ? "mac-unified-shell" : ""}`}>
       {/* Minimal Quiet Integrated Title Bar */}
       <header
         className={`topbar minimal ${sidebarOpen ? "has-sidebar" : ""} ${rightPaneCollapsed ? "right-collapsed" : ""}`}
-        style={!isFramelessWin ? { paddingRight: 10 } : undefined}
+        style={!isFramelessWin && !isMacUnifiedWin ? { paddingRight: 10 } : undefined}
         onMouseDown={handleTopbarMouseDown}
         onDoubleClick={handleTopbarDoubleClick}
       >

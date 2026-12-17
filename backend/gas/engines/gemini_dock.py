@@ -701,7 +701,7 @@ if sys.platform == "darwin" and _MAC_COCOA_OK:
                 title = str(w.title() or "")
             except Exception:
                 title = ""
-            if "造梦工坊" in title or "Dreamcraft" in title:
+            if "造梦工坊" in title or "Dreamcraft" in title or "GameCraft" in title:
                 return w
         main_w = app.mainWindow() or app.keyWindow()
         if main_w is not None and main_w not in popups:

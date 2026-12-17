@@ -389,6 +389,17 @@ body,
   z-index: 30;
 }
 
+/* macOS Unified Transparent Titlebar (traffic lights float cleanly inside .topbar-left) */
+.app-shell.mac-unified-shell .topbar {
+  padding: 0 12px 0 8px;
+}
+.app-shell.mac-unified-shell .topbar-left {
+  padding-left: 70px;
+}
+.app-shell.mac-unified-shell .tb-corner-slot.is-sidebar-open {
+  width: 158px;
+}
+
 /* Native Cursor / Windows 11 Frameless Window Controls */
 .win-controls {
   display: inline-flex;

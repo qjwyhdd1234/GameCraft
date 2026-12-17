@@ -208,6 +208,77 @@ def _ensure_taskbar_minimize_style(hwnd: int) -> None:
         pass
 
 
+def _style_macos_unified_titlebar(win: Any, *, dark: bool = True) -> None:
+    """Fuse the macOS titlebar transparently into the React topbar (traffic lights inset)."""
+    if sys.platform != "darwin":
+        return
+    nswin = getattr(win, "native", None)
+    if nswin is None:
+        return
+    try:
+        import AppKit  # type: ignore
+        from PyObjCTools import AppHelper  # type: ignore
+    except Exception:
+        return
+
+    def _apply() -> None:
+        try:
+            full_mask = getattr(AppKit, "NSWindowStyleMaskFullSizeContentView", 1 << 15)
+            mask = int(nswin.styleMask()) | int(full_mask)
+            nswin.setStyleMask_(mask)
+            nswin.setTitlebarAppearsTransparent_(True)
+            title_hidden = getattr(AppKit, "NSWindowTitleHidden", 1)
+            nswin.setTitleVisibility_(title_hidden)
+            if not nswin.toolbar():
+                tb = AppKit.NSToolbar.alloc().initWithIdentifier_("GameCraftUnifiedToolbar")
+                tb.setShowsBaselineSeparator_(False)
+                nswin.setToolbar_(tb)
+            if hasattr(nswin, "setToolbarStyle_"):
+                compact = getattr(AppKit, "NSWindowToolbarStyleUnifiedCompact", 4)
+                nswin.setToolbarStyle_(compact)
+            app_name = getattr(
+                AppKit,
+                "NSAppearanceNameDarkAqua" if dark else "NSAppearanceNameAqua",
+                "NSAppearanceNameDarkAqua" if dark else "NSAppearanceNameAqua",
+            )
+            appearance = AppKit.NSAppearance.appearanceNamed_(app_name)
+            if appearance is not None:
+                nswin.setAppearance_(appearance)
+            nswin.setBackgroundColor_(
+                AppKit.NSColor.colorWithSRGBRed_green_blue_alpha_(
+                    0.035 if dark else 0.949,
+                    0.039 if dark else 0.957,
+                    0.051 if dark else 0.969,
+                    1.0,
+                )
+            )
+            # Clear pywebview's opaque NSTitlebarContainerView background so our HTML topbar shows seamlessly.
+            cv = nswin.contentView()
+            if cv is not None and cv.superview() is not None:
+                for sv in cv.superview().subviews():
+                    cls_name = str(sv.className()) if hasattr(sv, "className") else ""
+                    if "TitlebarContainer" in cls_name:
+                        if hasattr(sv, "setBackgroundColor_"):
+                            sv.setBackgroundColor_(AppKit.NSColor.clearColor())
+                        if hasattr(sv, "setOpaque_"):
+                            sv.setOpaque_(False)
+            for btn_id in (
+                AppKit.NSWindowCloseButton,
+                AppKit.NSWindowMiniaturizeButton,
+                AppKit.NSWindowZoomButton,
+            ):
+                btn = nswin.standardWindowButton_(btn_id)
+                if btn is not None:
+                    btn.setHidden_(False)
+        except Exception:
+            pass
+
+    try:
+        AppHelper.callAfter(_apply)
+    except Exception:
+        _apply()
+
+
 def _style_dark_frameless(hwnd: int, *, maximized: bool = False, dark: bool = True) -> None:
     """Apply Windows 11 light/dark mode, rounded corners, subtle 1px DWM border, and taskbar minimize support."""
     _ensure_taskbar_minimize_style(hwnd)
@@ -233,9 +304,12 @@ class _DesktopWindowApi:
         self._dark = True
         self._tray_icon: Any = None
         self._tray_ready = False
+        self._mac_last_mouse_down: Any = None
 
     def set_theme(self, is_dark: bool) -> bool:
         self._dark = bool(is_dark)
+        if sys.platform == "darwin" and self._window is not None:
+            _style_macos_unified_titlebar(self._window, dark=self._dark)
         hwnd = self._hwnd()
         if hwnd:
             self._invoke_ui(lambda: _style_dark_frameless(hwnd, maximized=self._maximized, dark=self._dark))
@@ -427,6 +501,17 @@ class _DesktopWindowApi:
             self._window.destroy()
 
     def toggle_maximize(self) -> bool:
+        if sys.platform == "darwin":
+            nswin = getattr(self._window, "native", None) if self._window else None
+            if nswin is not None:
+                try:
+                    from PyObjCTools import AppHelper  # type: ignore
+
+                    AppHelper.callAfter(lambda: nswin.zoom_(None))
+                    self._maximized = not self._maximized
+                except Exception:
+                    pass
+            return self._maximized
         if sys.platform != "win32":
             if self._window:
                 try:
@@ -471,7 +556,34 @@ class _DesktopWindowApi:
         return self._maximized
 
     def start_drag(self) -> None:
-        """Trigger native Win32 caption drag (supports smooth move & snap)."""
+        """Trigger native caption drag (Win32 HTCAPTION or macOS performWindowDragWithEvent)."""
+        if sys.platform == "darwin":
+            nswin = getattr(self._window, "native", None) if self._window else None
+            if nswin is None:
+                return
+            try:
+                import AppKit  # type: ignore
+                from PyObjCTools import AppHelper  # type: ignore
+
+                def _mac_drag() -> None:
+                    try:
+                        if not (int(AppKit.NSEvent.pressedMouseButtons()) & 1):
+                            return
+                        ev = AppKit.NSApp.currentEvent()
+                        down_type = getattr(AppKit, "NSEventTypeLeftMouseDown", 1)
+                        drag_type = getattr(AppKit, "NSEventTypeLeftMouseDragged", 6)
+                        if ev is None or ev.type() not in (down_type, drag_type):
+                            ev = self._mac_last_mouse_down
+                        if ev is not None:
+                            nswin.performWindowDragWithEvent_(ev)
+                    except Exception:
+                        pass
+
+                AppHelper.callAfter(_mac_drag)
+            except Exception:
+                pass
+            return
+
         hwnd = self._hwnd()
         if not hwnd or sys.platform != "win32":
             return
@@ -765,6 +877,29 @@ def main(argv: list[str] | None = None) -> None:
                 register_host_window(win)
             except Exception:
                 pass
+
+            def _mac_setup() -> None:
+                _style_macos_unified_titlebar(win, dark=win_api._dark)
+                try:
+                    import AppKit  # type: ignore
+
+                    mask_down = getattr(AppKit, "NSEventMaskLeftMouseDown", 1 << 1)
+
+                    def _on_mouse_down(event):
+                        try:
+                            nswin = getattr(win, "native", None)
+                            if nswin is not None and event.window() == nswin:
+                                win_api._mac_last_mouse_down = event
+                        except Exception:
+                            pass
+                        return event
+
+                    AppKit.NSEvent.addLocalMonitorForEventsMatchingMask_handler_(mask_down, _on_mouse_down)
+                except Exception:
+                    pass
+
+            win.events.shown += _mac_setup
+            win.events.loaded += lambda: _style_macos_unified_titlebar(win, dark=win_api._dark)
 
         assets_root = bundle_root() / "assets"
         icon_file = assets_root / "gamecraft_app.ico"
