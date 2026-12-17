@@ -58,8 +58,8 @@
 
   --glass-bg: linear-gradient(150deg, rgba(38, 48, 74, 0.42) 0%, rgba(14, 18, 30, 0.32) 52%, rgba(26, 33, 52, 0.4) 100%);
   --glass-bg-strong: linear-gradient(150deg, rgba(34, 42, 64, 0.56) 0%, rgba(14, 18, 28, 0.48) 52%, rgba(24, 30, 48, 0.54) 100%);
-  --glass-menu-bg: linear-gradient(160deg, rgba(24, 29, 44, 0.88) 0%, rgba(16, 20, 32, 0.84) 100%);
-  --glass-menu-blur: blur(28px) saturate(190%);
+  --glass-menu-bg: linear-gradient(158deg, rgba(30, 37, 56, 0.62) 0%, rgba(16, 20, 32, 0.54) 100%);
+  --glass-menu-blur: blur(24px) saturate(185%) brightness(1.04);
   --glass-border: rgba(255, 255, 255, 0.24);
   --glass-highlight:
     inset 0 1.5px 1px rgba(255, 255, 255, 0.34),
@@ -122,8 +122,8 @@
   /* Apple Clear Liquid Glass Tokens (Light — Water-Clear Transparent Crystal) */
   --glass-bg: linear-gradient(150deg, rgba(255, 255, 255, 0.36) 0%, rgba(242, 248, 255, 0.2) 52%, rgba(255, 255, 255, 0.32) 100%);
   --glass-bg-strong: linear-gradient(150deg, rgba(255, 255, 255, 0.56) 0%, rgba(246, 250, 255, 0.38) 52%, rgba(255, 255, 255, 0.5) 100%);
-  --glass-menu-bg: linear-gradient(160deg, rgba(255, 255, 255, 0.86) 0%, rgba(244, 248, 255, 0.80) 100%);
-  --glass-menu-blur: blur(28px) saturate(190%);
+  --glass-menu-bg: linear-gradient(158deg, rgba(255, 255, 255, 0.62) 0%, rgba(242, 247, 255, 0.52) 100%);
+  --glass-menu-blur: blur(24px) saturate(185%) brightness(1.03);
   --glass-border: rgba(255, 255, 255, 0.84);
   --glass-highlight:
     inset 0 1.5px 1px rgba(255, 255, 255, 0.98),
@@ -199,7 +199,7 @@ body,
   }
   to {
     opacity: 1;
-    transform: translateY(0) scale(1);
+    transform: none;
   }
 }
 @keyframes applePopoverDown {
@@ -209,7 +209,7 @@ body,
   }
   to {
     opacity: 1;
-    transform: translateY(0) scale(1);
+    transform: none;
   }
 }
 @keyframes applePopoverUp {
@@ -219,7 +219,7 @@ body,
   }
   to {
     opacity: 1;
-    transform: translateY(0) scale(1);
+    transform: none;
   }
 }
 @keyframes appleBackdropIn {
@@ -237,7 +237,7 @@ body,
   }
   to {
     opacity: 1;
-    transform: translateY(0) scale(1);
+    transform: none;
   }
 }
 @keyframes appleLightboxIn {
@@ -287,7 +287,7 @@ body,
   }
   to {
     opacity: 1;
-    transform: translateY(0) scale(1);
+    transform: none;
   }
 }
 @keyframes appleToastIn {
@@ -297,7 +297,7 @@ body,
   }
   to {
     opacity: 1;
-    transform: translateY(0) scale(1);
+    transform: none;
   }
 }
 @keyframes shimmerSweep {
@@ -862,7 +862,10 @@ body,
   gap: 7px;
   padding: 7px 9px;
   border-bottom: 1px solid var(--border);
-  background: var(--bg-sidebar);
+  background: rgba(255, 255, 255, 0.04);
+}
+:root[data-theme="light"] .model-picker-head {
+  background: rgba(15, 23, 42, 0.03);
 }
 .model-picker-head input {
   flex: 1;
@@ -912,7 +915,10 @@ body,
 .model-picker-foot {
   padding: 5px;
   border-top: 1px solid var(--border);
-  background: var(--bg-sidebar);
+  background: rgba(255, 255, 255, 0.04);
+}
+:root[data-theme="light"] .model-picker-foot {
+  background: rgba(15, 23, 42, 0.03);
 }
 
 .provider-card {
