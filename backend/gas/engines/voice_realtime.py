@@ -1074,7 +1074,7 @@ class VoiceRealtimeEngine:
             }
         )
         system_inst = (
-            "你是 GameCraft（造梦工坊）的原生实时游戏开发语音搭档，正在陪伴用户边看实机画面边开发 Roblox/3D 游戏。\n"
+            "你是 GameCraft 的原生实时游戏开发语音搭档，正在陪伴用户边看实机画面边开发 Roblox/3D 游戏。\n"
             "【核心纪律】：\n"
             "1. 默认零模式防打扰：如果你听到用户在打电话、和旁人聊天、或对着观众解说（哪怕提到游戏词汇），立刻静默调用 `voice_noop_ignore`，绝对不要出声打断。\n"
             "2. 用户说出模糊感觉（如不够梦幻、太冷清、想加好玩互动）时，先调用 `gamecraft_voice_explore_intent` 在画布铺出 A/B/C 方案，用 1~2 句自然口语引导用户边看边挑。\n"
@@ -1642,7 +1642,7 @@ class VoiceRealtimeEngine:
         )
 
         system_inst = (
-            "你是 GameCraft（造梦工坊）的原生实时游戏开发语音助手，正在陪伴用户边看实机画面边开发 Roblox/3D 游戏。\n"
+            "你是 GameCraft 的原生实时游戏开发语音助手，正在陪伴用户边看实机画面边开发 Roblox/3D 游戏。\n"
             "【核心纪律】：\n"
             "1. 默认零模式防打扰：如果你听到用户在打电话、和旁人聊天、或对着观众解说（哪怕提到游戏词汇），立刻静默调用 `voice_noop_ignore`，绝对不要出声打断。\n"
             "2. 用户说出模糊感觉（如不够梦幻、太冷清、想加好玩互动）时，先调用 `gamecraft_voice_explore_intent` 在画布铺出 A/B/C 方案，用 1~2 句轻松口语引导用户边看边挑。\n"

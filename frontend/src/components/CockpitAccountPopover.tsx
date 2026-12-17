@@ -270,7 +270,7 @@ export const CockpitAccountPopover: React.FC<Props> = ({
           ) : (
             <div style={{ padding: "14px 12px", display: "flex", flexDirection: "column", gap: 8, alignItems: "center" }}>
               <div style={{ fontSize: 11.5, color: "var(--ink-2)", textAlign: "center", lineHeight: 1.5 }}>
-                未连接到 Cockpit Tools 本地服务（`127.0.0.1:{status?.wsPort || 19528}`）。打开 Cockpit Tools 后即可在造梦工坊内一键切换 Antigravity 账号。
+                未连接到 Cockpit Tools 本地服务（`127.0.0.1:{status?.wsPort || 19528}`）。打开 Cockpit Tools 后即可在 GameCraft 内一键切换 Antigravity 账号。
               </div>
               {status?.installed && (
                 <button

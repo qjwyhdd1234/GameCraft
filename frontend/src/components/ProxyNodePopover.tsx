@@ -316,7 +316,7 @@ export const ProxyNodePopover: React.FC<Props> = ({
                       await onRefreshStatus();
                       onToast(`已独占绑定端口 ${ln.port} (${ln.proxy || ln.name})`);
                     }}
-                    title={`仅造梦工坊走 ${ln.proxyUrl} (${ln.proxy || ln.name})，不影响其他软件`}
+                    title={`仅 GameCraft 走 ${ln.proxyUrl} (${ln.proxy || ln.name})，不影响其他软件`}
                   >
                     {ln.proxy || ln.name || `:${ln.port}`} · {ln.port}
                   </button>

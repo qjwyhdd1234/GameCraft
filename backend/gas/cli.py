@@ -65,7 +65,7 @@ def _http_json(
             detail = err_body or str(exc)
         return {"ok": False, "status": exc.code, "error": detail}
     except Exception as exc:
-        return {"ok": False, "error": f"无法连接造梦工坊本地服务 ({base_url})：{exc}"}
+        return {"ok": False, "error": f"无法连接 GameCraft 本地服务 ({base_url})：{exc}"}
 
 
 def _read_maybe_file(raw: str) -> str:
@@ -84,8 +84,8 @@ def _print_json(data: Any) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="dreamcraft", description="Dreamcraft Studio (造梦工坊) Agent CLI")
-    p.add_argument("--url", default="", help="Override Dreamcraft Studio server URL")
+    p = argparse.ArgumentParser(prog="dreamcraft", description="GameCraft Agent CLI")
+    p.add_argument("--url", default="", help="Override GameCraft server URL")
     p.add_argument("--project", default="", help="Optional project_id override")
     sub = p.add_subparsers(dest="cmd", required=True)
 

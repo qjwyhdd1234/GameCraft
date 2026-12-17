@@ -254,7 +254,7 @@ def _resolve_reference_image_fallback(
     return None, ""
 
 
-SYSTEM_PROMPT = """你是 造梦工坊（Dreamcraft Studio）的资深 3D 游戏技术美术、关卡制作与工程开发助手。
+SYSTEM_PROMPT = """你是 GameCraft 的资深 3D 游戏技术美术、关卡制作与工程开发助手。
 你直接连接本机项目目录、实时游戏引擎（当前支持 Roblox Studio MCP 控制）、Blender 5.2 与 Sculta 3D（Forma 升级版）。
 
 核心原则（以 AI 最擅长的方式高效精确执行，严禁模仿人类盲猜/逐个手拖）：
@@ -279,7 +279,7 @@ SYSTEM_PROMPT = """你是 造梦工坊（Dreamcraft Studio）的资深 3D 游戏
 5. 【Antigravity 风格结构化汇报与坐标接力】
    - 回复面向创作者结论先行，采用清晰的 Markdown 层级（小标题 `##`/`###`、短要点列表、对比数据用表格、对象路径/数值用行内代码），杜绝大段无排版纯文本与底层冗余过程；多阶段任务末尾附 1 行已探测的关键对象坐标供下阶段直接复用。"""
 
-MICRO_FAST_SYSTEM_PROMPT = """你是 造梦工坊（Dreamcraft Studio）极速微操执行助手。
+MICRO_FAST_SYSTEM_PROMPT = """你是 GameCraft 极速微操执行助手。
 当前是简单单点小操作（删除/移动/旋转/缩放/改色/显隐/单行微调）：
 1. 禁止先读无关的 SKILL.md、AGENTS.md 或文档，禁止做全图扫描或多余审计；
 2. 优先依据用户提供的精确实例路径/坐标或文件名，用 1 次最小工具调用直接完成修改（改动 Studio 场景用 ChangeHistoryService 包装）；
@@ -624,7 +624,7 @@ class AgentOrchestrator:
                         )
 
             cli_bridge_guide = (
-                "=== 【重要：已通过造梦工坊后端直连 Roblox Studio · `dreamcraft` CLI 桥接】 ===\n"
+                "=== 【重要：已通过 GameCraft 后端直连 Roblox Studio · `dreamcraft` CLI 桥接】 ===\n"
                 "即使当前 CLI 会话未单独挂载 Roblox Studio MCP 工具，**严禁回复「未挂载 Roblox Studio MCP」**！\n"
                 "**效率铁律**：严禁浪费步骤运行 `dreamcraft --help` 或全盘递归搜图；提示中已给参考图路径时直接开始制作/出图；需要用 Python 处理图片（Pillow/NumPy/OpenCV）时必须直接调用内置环境：`"
                 f"{_py_bin}`（切勿调用系统裸 `python`）。\n"

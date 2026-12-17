@@ -10,6 +10,7 @@ build_local/
 dist/
 dist_local/
 dist-mac/
+*.spec
 .pytest_cache/
 
 # Node / Frontend

@@ -335,7 +335,7 @@ if sys.platform == "win32":
 
     def _win32_find_dreamcraft_hwnd() -> int:
         for hwnd, title, _cls in _win32_enum_windows(visible_only=False):
-            if "造梦工坊" in title or "Dreamcraft Studio" in title:
+            if "GameCraft" in title or "Dreamcraft" in title or "造梦工坊" in title:
                 if _user32.IsWindow(hwnd):
                     return hwnd
         return 0
@@ -358,7 +358,7 @@ if sys.platform == "win32":
             if hwnd == exclude_hwnd or cls != "Chrome_WidgetWin_1":
                 continue
             tl = title.lower()
-            if "造梦工坊" in title or "dreamcraft" in tl or "antigravity" in tl:
+            if "造梦工坊" in title or "dreamcraft" in tl or "gamecraft" in tl or "antigravity" in tl:
                 continue
             if "gemini" not in tl:
                 continue
@@ -997,7 +997,7 @@ if sys.platform == "darwin" and _MAC_COCOA_OK:
     def _mac_ensure_webview_main(nswin, target_url: str):
         container = _mac_ensure_container_main(nswin)
         if container is None:
-            raise RuntimeError("造梦工坊主窗口视图尚未就绪")
+            raise RuntimeError("GameCraft 主窗口视图尚未就绪")
         wv = _MAC_STATE.get("webview")
         if wv is not None:
             if wv.superview() is not container:
@@ -1268,7 +1268,7 @@ def _launch_fresh_chrome_app_locked(target_url: str, init_rect: tuple[int, int, 
         for h, t, c in _win32_enum_windows(visible_only=True):
             if c == "Chrome_WidgetWin_1" and h not in existing_before:
                 tl = t.lower()
-                if "造梦工坊" not in t and "dreamcraft" not in tl:
+                if "造梦工坊" not in t and "dreamcraft" not in tl and "gamecraft" not in tl:
                     found = h
                     break
         if found:
@@ -1602,7 +1602,7 @@ def open_and_dock_gemini(url: str = "", ratio: float = 0.38) -> dict[str, Any]:
         try
           tell application "System Events"
             repeat with p in (every process whose visible is true)
-              if (name of p) contains "造梦工坊" or (name of p) contains "Dreamcraft" then
+              if (name of p) contains "GameCraft" or (name of p) contains "造梦工坊" or (name of p) contains "Dreamcraft" then
                 tell p
                   if (count of windows) > 0 then
                     set position of window 1 to {{lw, menuTop}}
@@ -1640,7 +1640,7 @@ def undock_gemini() -> dict[str, Any]:
         try
           tell application "System Events"
             repeat with p in (every process whose visible is true)
-              if (name of p) contains "造梦工坊" or (name of p) contains "Dreamcraft" then
+              if (name of p) contains "GameCraft" or (name of p) contains "造梦工坊" or (name of p) contains "Dreamcraft" then
                 tell p
                   if (count of windows) > 0 then
                     set position of window 1 to {round (sw * 0.05), 36}

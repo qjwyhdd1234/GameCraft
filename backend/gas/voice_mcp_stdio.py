@@ -60,7 +60,7 @@ def _discover_voice_mcp_endpoint(explicit_url: str = "") -> tuple[str, str]:
             pass
 
     if not secret:
-        return "", "尚未找到 GameCraft 本机密钥，请先启动 GameCraft（造梦工坊）主程序。"
+        return "", "尚未找到 GameCraft 本机密钥，请先启动 GameCraft 主程序。"
     return f"http://127.0.0.1:{port}/mcp-voice/{secret}", ""
 
 
@@ -139,7 +139,7 @@ def _forward_to_http(url: str, payload: dict[str, Any], client_name: str = "") -
             offline_payload = {
                 "ok": False,
                 "mode": "sync",
-                "spokenSummary": "GameCraft 造梦工坊主程序还没打开，请先启动 GameCraft 再继续语音协作。",
+                "spokenSummary": "GameCraft 主程序还没打开，请先启动 GameCraft 再继续语音协作。",
                 "error": str(exc),
             }
             return {

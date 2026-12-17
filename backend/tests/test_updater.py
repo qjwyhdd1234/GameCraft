@@ -54,17 +54,17 @@ class TestGitCodeUpdater(unittest.TestCase):
 
     def test_select_platform_asset(self) -> None:
         assets = [
-            {"name": "dreamcraft-win64.zip", "browser_download_url": "https://gitcode.com/a/b/win.zip", "size": 100},
-            {"name": "造梦工坊-macOS-arm64.dmg", "browser_download_url": "https://gitcode.com/a/b/mac.dmg", "size": 200},
-            {"name": "造梦工坊-macOS-M4安装包.zip", "browser_download_url": "https://gitcode.com/a/b/mac.zip", "size": 150},
+            {"name": "GameCraft-win64.zip", "browser_download_url": "https://gitcode.com/a/b/win.zip", "size": 100},
+            {"name": "GameCraft-macOS-arm64.dmg", "browser_download_url": "https://gitcode.com/a/b/mac.dmg", "size": 200},
+            {"name": "GameCraft-macOS-M4安装包.zip", "browser_download_url": "https://gitcode.com/a/b/mac.zip", "size": 150},
         ]
         win_pick = select_platform_asset(assets, "win32")
         assert win_pick is not None
-        self.assertEqual(win_pick["name"], "dreamcraft-win64.zip")
+        self.assertEqual(win_pick["name"], "GameCraft-win64.zip")
 
         mac_pick = select_platform_asset(assets, "darwin")
         assert mac_pick is not None
-        self.assertEqual(mac_pick["name"], "造梦工坊-macOS-arm64.dmg")
+        self.assertEqual(mac_pick["name"], "GameCraft-macOS-arm64.dmg")
 
     def test_check_gitcode_releases_api(self) -> None:
         fake_release = {
@@ -77,12 +77,12 @@ class TestGitCodeUpdater(unittest.TestCase):
             "html_url": "https://gitcode.com/alice/dreamcraft-studio/releases/tag/v1.2.0",
             "assets": [
                 {
-                    "name": "dreamcraft-win64.zip",
+                    "name": "GameCraft-win64.zip",
                     "size": 52428800,
-                    "browser_download_url": "https://gitcode.com/alice/dreamcraft-studio/releases/download/v1.2.0/dreamcraft-win64.zip",
+                    "browser_download_url": "https://gitcode.com/alice/dreamcraft-studio/releases/download/v1.2.0/GameCraft-win64.zip",
                 },
                 {
-                    "name": "造梦工坊-macOS-arm64.dmg",
+                    "name": "GameCraft-macOS-arm64.dmg",
                     "size": 62428800,
                     "browser_download_url": "https://gitcode.com/alice/dreamcraft-studio/releases/download/v1.2.0/mac.dmg",
                 },

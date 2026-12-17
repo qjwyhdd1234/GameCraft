@@ -1643,7 +1643,7 @@ export default function App() {
           const fresh = await api.checkUpdates();
           setUpdaterState(fresh);
           if (fresh.checkResult?.hasUpdate) {
-            showToast(`发现造梦工坊新版本 v${fresh.checkResult.latestVersion}，点右上角更新`);
+            showToast(`发现 GameCraft 新版本 v${fresh.checkResult.latestVersion}，点右上角更新`);
           }
         }
       } catch {}

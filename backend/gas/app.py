@@ -643,7 +643,7 @@ def create_app(
         except Exception:
             pass
 
-    app = FastAPI(title="造梦工坊 · Dreamcraft Studio", version=__version__, lifespan=lifespan)
+    app = FastAPI(title="GameCraft", version=__version__, lifespan=lifespan)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=["http://127.0.0.1:5178", "http://localhost:5178", "http://127.0.0.1:47890", "http://localhost:47890"],

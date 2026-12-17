@@ -1,7 +1,7 @@
 {
-  "version": "1.0.8",
+  "version": "1.0.9",
   "repo": "https://github.com/qjwyhdd1234/dreamcraft-studio",
   "branch": "main",
   "publishedAt": "2026-12-17",
-  "notes": "GameCraft (造梦工坊) v1.0.8：全新 GameCraft 品牌与三套图标；全界面透明液态玻璃（Liquid Glass）视觉升级与可拖拽双击自动归位灵动岛；左右窗口锚定推拉顶栏与实机/画布滑块切换；对话窗口四组体验升级（纯净时间轴/代码块折叠/悬停引用与灯箱/缩略图拖拽时间点/草稿记忆与插话队列）；AI 原生语音直控接口（9 精简原语 /mcp-voice + /ws/voice-agent + --voice-mcp-stdio 桥接 + 液态玻璃 A/B/C 方案台 + 外部语音自动退让）；内置融合全速实时语音引擎（本地声纹 + gemini-decision-2 零模式旁人语境守门 + 5 秒无声玻璃建议 + 命中后 20 秒 Gemini 4 Live 全双工热直通 + Edge-TTS 播报）。"
+  "notes": "GameCraft v1.0.9：全面统一 GameCraft 品牌与 macOS 安装包（GameCraft.app / GameCraft-macOS-arm64.dmg）；修复弹出菜单毛玻璃通透感与后台额度查询误弹登录页问题，原生自动探测 Mihomo 17877 代理端口，集成 v1.0.8 Liquid Glass 全界面与实时语音引擎。"
 }

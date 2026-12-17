@@ -1,4 +1,4 @@
-# 造梦工坊 · Dreamcraft Studio
+# GameCraft
 
 跨平台本地游戏开发 AI 工作台（支持 **Windows 10/11** 与 **macOS Apple Silicon M1–M4**），面向 Roblox Studio / Blender 5.2 / Sculta(Forma) 提供可视化空间锚定、MobileSAM 轮廓识别、双速 Agent 运作流与 GitCode 自动更新。
 
@@ -30,7 +30,7 @@ python dreamcraft_entry.py
 # 安装 Python 3.12（如未安装）
 brew install python@3.12
 
-# 方式一：一键打包原生 造梦工坊.app + .dmg
+# 方式一：一键打包原生 GameCraft.app + .dmg
 bash macos/build_mac_app.sh
 
 # 方式二：免打包直接运行
@@ -47,4 +47,4 @@ bash macos/直接免打包运行_Mac.command
    git tag v1.0.1
    git push origin main --tags
    ```
-3. 在 GitCode 仓库的 **发行版 (Releases)** 页面创建对应 `v1.0.1` 发布，上传 `造梦工坊-win64.zip` / `造梦工坊-macOS-arm64.dmg`（或仅更新 `version.json`），客户端即自动收到更新提示并一键升级。
+3. 在 GitCode / GitHub 仓库的 **发行版 (Releases)** 页面创建对应 `v1.0.9` 发布，上传 `GameCraft-win64.zip` / `GameCraft-macOS-arm64.dmg`（或仅更新 `version.json`），客户端即自动收到更新提示并一键升级。

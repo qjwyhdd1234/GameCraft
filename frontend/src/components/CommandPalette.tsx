@@ -352,7 +352,7 @@ export const CommandPalette: React.FC<Props> = ({
 
         <div className="cmd-foot">
           <span>↑↓ 导航 · Enter 执行/打开 · Shift+Enter 直接 @ 引用文件</span>
-          <span>造梦工坊 · Dreamcraft Studio</span>
+          <span>GameCraft</span>
         </div>
       </div>
     </div>

@@ -45,15 +45,15 @@ jobs:
           chmod +x macos/build_mac_app.sh
           bash macos/build_mac_app.sh
           VER="$(python3 -c 'import json; print(json.load(open("version.json", encoding="utf-8"))["version"])')"
-          cp -f "dist/造梦工坊-macOS-arm64.dmg" "dist/Dreamcraft-Studio-${VER}-macOS-arm64.dmg"
+          cp -f "dist/GameCraft-macOS-arm64.dmg" "dist/GameCraft-${VER}-macOS-arm64.dmg"
 
       - name: Upload macOS ARM64 DMG artifact
         uses: actions/upload-artifact@v4
         with:
-          name: dreamcraft-studio-macos-arm64
+          name: gamecraft-macos-arm64
           path: |
-            dist/Dreamcraft-Studio-*-macOS-arm64.dmg
-            dist/造梦工坊-macOS-arm64.dmg
+            dist/GameCraft-*-macOS-arm64.dmg
+            dist/GameCraft-macOS-arm64.dmg
           retention-days: 30
 
       - name: Publish DMG to GitHub Release (on v* tag)
@@ -62,4 +62,4 @@ jobs:
         with:
           tag_name: ${{ github.ref_name }}
           files: |
-            dist/Dreamcraft-Studio-*-macOS-arm64.dmg
+            dist/GameCraft-*-macOS-arm64.dmg

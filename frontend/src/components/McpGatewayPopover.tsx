@@ -114,7 +114,7 @@ export const McpGatewayPopover: React.FC<Props> = ({
     setTimeout(() => setCopied(false), 1600);
     onToast(
       tunnelReady
-        ? "已复制 MCP 地址！粘贴到 Gemini 网页的 MCP 连接器即可，以后开关造梦工坊自动保活免重连"
+        ? "已复制 MCP 地址！粘贴到 Gemini 网页的 MCP 连接器即可，以后开关 GameCraft 自动保活免重连"
         : "已复制本地回环 MCP 地址"
     );
   };
@@ -250,7 +250,7 @@ export const McpGatewayPopover: React.FC<Props> = ({
           type="button"
           className={`${isTop ? "tb-dot-btn" : "sb-item"} ${tunnelReady ? "online" : ""} ${pendingCount > 0 ? "warn" : ""}`}
           onClick={onToggle}
-          title={`${pillLabel} · 造梦工坊内置常驻 MCP（关闭造梦工坊自动保活免重连）`}
+          title={`${pillLabel} · GameCraft 内置常驻 MCP（关闭 GameCraft 自动保活免重连）`}
         >
           <span
             className={`sb-dot ${pendingCount > 0 ? "warn" : tunnelReady ? "online" : running ? "online" : ""}`}
@@ -567,7 +567,7 @@ export const McpGatewayPopover: React.FC<Props> = ({
                 {running ? "拉起常驻隧道（自动复制地址）" : "一键开启常驻 MCP（自动复制地址）"}
               </button>
               <div className="mcp-gw-sub" style={{ marginTop: 7 }}>
-                开启后会自动复制链接，粘进左侧 Gemini 连接器一次即可；之后<strong>开关或重启造梦工坊都会自动保持连接</strong>，不用来回重连。
+                开启后会自动复制链接，粘进左侧 Gemini 连接器一次即可；之后<strong>开关或重启 GameCraft 都会自动保持连接</strong>，不用来回重连。
               </div>
             </div>
           ) : (
@@ -576,7 +576,7 @@ export const McpGatewayPopover: React.FC<Props> = ({
                 <span style={{ fontSize: 11, color: "var(--ink-2)", fontWeight: 500 }}>
                   {status?.tunnel?.mode === "named"
                     ? "永久固定地址（重启电脑也不变）"
-                    : "常驻隧道地址（关闭造梦工坊不断线）"}
+                    : "常驻隧道地址（关闭 GameCraft 不断线）"}
                 </span>
                 <span style={{ fontSize: 10.5, color: "var(--green)" }}>
                   {isConnected
@@ -603,7 +603,7 @@ export const McpGatewayPopover: React.FC<Props> = ({
                 {isConnected
                   ? "Gemini 已完成配对握手！直接发任务或点顶栏「同步」即可调用工具干活。"
                   : (
-                    <>已在 Gemini 里连过就无需重复填；新对话敲 <code>@</code> 选中造梦工坊即可直接干活。</>
+                    <>已在 Gemini 里连过就无需重复填；新对话敲 <code>@</code> 选中 GameCraft 即可直接干活。</>
                   )}
               </div>
             </div>
@@ -613,8 +613,8 @@ export const McpGatewayPopover: React.FC<Props> = ({
 
           {/* Persistent Keep-Alive Switch (The Only Setting Most Users Ever Need) */}
           <div className="mcp-gw-row" style={{ marginTop: 10, paddingTop: 8, borderTop: "1px solid var(--border)" }}>
-            <span title="关闭造梦工坊时保留后台隧道与 OAuth 令牌，下次打开秒级自动重连且网址不变">
-              关闭造梦工坊后保持连接
+            <span title="关闭 GameCraft 时保留后台隧道与 OAuth 令牌，下次打开秒级自动重连且网址不变">
+              关闭 GameCraft 后保持连接
             </span>
             <div className="seg-mini">
               <button
@@ -623,7 +623,7 @@ export const McpGatewayPopover: React.FC<Props> = ({
                 onClick={async () => {
                   const next = await api.updateMcpGatewaySettings({ keepTunnelAlive: true, autoStart: true });
                   onStatusChange(next);
-                  onToast("已开启常驻保活：关闭/重启造梦工坊不断线、不换地址");
+                  onToast("已开启常驻保活：关闭/重启 GameCraft 不断线、不换地址");
                 }}
               >
                 保持在线
@@ -634,7 +634,7 @@ export const McpGatewayPopover: React.FC<Props> = ({
                 onClick={async () => {
                   const next = await api.updateMcpGatewaySettings({ keepTunnelAlive: false });
                   onStatusChange(next);
-                  onToast("已设为随造梦工坊关闭时一起断开");
+                  onToast("已设为随 GameCraft 关闭时一起断开");
                 }}
               >
                 随关断开

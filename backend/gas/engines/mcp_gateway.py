@@ -80,7 +80,7 @@ _IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp"}
 _GEMINI_DL_NAME_RE = re.compile(r"(gemini[_ -]?generated|imagen|unnamed|whisk|dreamcraft|^image(?: \(\d+\))?\.(?:png|jpe?g|webp)$)", re.IGNORECASE)
 
 MCP_SERVER_INSTRUCTIONS = (
-    "You are connected directly to **造梦工坊 (Dreamcraft Studio)** running on the user's computer. "
+    "You are connected directly to **GameCraft** running on the user's computer. "
     "ALWAYS start a new or resumed task by calling `dreamcraft_get_session_brief` to read the active game project root, "
     "recent unified-chat memory & progress summary, build checklist, latest SAM pixel-contour picks with 3D world coordinates, "
     "and discovered reference concept art. "
@@ -90,9 +90,9 @@ MCP_SERVER_INSTRUCTIONS = (
     "use `dreamcraft_blender_run`, `dreamcraft_forma_run`, and `dreamcraft_mesh_qa` for 3D assets; "
     "use `dreamcraft_live_tune_scan` / `dreamcraft_live_tune_patch` for gameplay parameter tuning; "
     "and call `dreamcraft_sync_progress` after finishing a meaningful milestone so the shared timeline & memory stay synced "
-    "with the user's Dreamcraft Studio workspace. "
+    "with the user's GameCraft workspace. "
     "Note: If you need to inspect a captured screenshot visually and MCP image blocks are not rendered in your client, "
-    "ask the user to click '发给 Gemini 网页' in the right-hand Dreamcraft Canvas."
+    "ask the user to click '发给 Gemini 网页' in the right-hand GameCraft Canvas."
 )
 
 
@@ -1015,7 +1015,7 @@ def build_session_handoff_brief(
     )
 
     parts: list[str] = [
-        f"【造梦工坊同步上下文】项目：`{proj['name']}`（路径：`{root}`，会话：`{(sess or {}).get('title') or '默认'}`）",
+        f"【GameCraft 同步上下文】项目：`{proj['name']}`（路径：`{root}`，会话：`{(sess or {}).get('title') or '默认'}`）",
     ]
     if pick_lines:
         parts.append("【当前画布精准选区】\n" + "\n".join(pick_lines))
@@ -1032,7 +1032,7 @@ def build_session_handoff_brief(
         parts.append(f"【当前参考效果图】`{disc['primaryRel']}`")
     if extra_note.strip():
         parts.append(f"【本轮补充指令】{extra_note.strip()}")
-    parts.append("（如需读取最新场景/文件或直接修改，请直接调用造梦工坊内置 MCP 工具，首步可调 `dreamcraft_get_session_brief`。）")
+    parts.append("（如需读取最新场景/文件或直接修改，请直接调用 GameCraft 内置 MCP 工具，首步可调 `dreamcraft_get_session_brief`。）")
 
     return {
         "ok": True,
@@ -1956,7 +1956,7 @@ class DreamcraftMcpGateway:
                 return HTMLResponse(
                     f"<!doctype html><meta charset=utf-8><meta http-equiv='refresh' content='2'>"
                     f"<body style='font-family:system-ui;background:#0e0f12;color:#e5e7eb;display:flex;align-items:center;justify-content:center;height:100vh'>"
-                    f"<div style='text-align:center'><h3>等待在「造梦工坊」窗口中点击允许配对…</h3><p style='opacity:.7'>批准后将自动跳回 Gemini</p></div></body>",
+                    f"<div style='text-align:center'><h3>等待在「GameCraft」窗口中点击允许配对…</h3><p style='opacity:.7'>批准后将自动跳回 Gemini</p></div></body>",
                     headers={"Cache-Control": "no-store"},
                 )
 
@@ -2302,7 +2302,7 @@ class DreamcraftMcpGateway:
                         "tools": {"listChanged": False},
                         "resources": {"subscribe": False, "listChanged": False},
                     },
-                    "serverInfo": {"name": "Dreamcraft Studio (造梦工坊)", "version": __version__},
+                    "serverInfo": {"name": "GameCraft", "version": __version__},
                     "instructions": MCP_SERVER_INSTRUCTIONS,
                 },
             }
@@ -2374,7 +2374,7 @@ class DreamcraftMcpGateway:
                     "id": req_id,
                     "result": {
                         "isError": True,
-                        "content": [{"type": "text", "text": "用户在造梦工坊拒绝了本次写入操作（或审批超时）。"}],
+                        "content": [{"type": "text", "text": "用户在 GameCraft 拒绝了本次写入操作（或审批超时）。"}],
                     },
                 }
 

@@ -253,7 +253,7 @@ def render_turn_report_md(record: dict[str, Any]) -> str:
     cost_val = metrics.get("costUsd")
     cost_str = f"${cost_val:.4f}" if isinstance(cost_val, (int, float)) else "-"
     lines: list[str] = [
-        f"# 造梦工坊 · 单轮运行诊断报告 (`{record.get('turnId', '')}`)",
+        f"# GameCraft · 单轮运行诊断报告 (`{record.get('turnId', '')}`)",
         "",
         "| 字段 | 值 |",
         "| --- | --- |",

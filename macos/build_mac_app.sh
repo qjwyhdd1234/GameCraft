@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# 造梦工坊 · Dreamcraft Studio — macOS Apple Silicon (M1/M2/M3/M4) 原生 .app + .dmg 构建脚本
+# GameCraft — macOS Apple Silicon (M1/M2/M3/M4) 原生 .app + .dmg 构建脚本
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT_DIR"
@@ -10,7 +10,7 @@ export PATH="/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:$HOME/.local/bi
 export COPYFILE_DISABLE=1
 
 echo "============================================================"
-echo "  造梦工坊 · Dreamcraft Studio (macOS Apple Silicon 打包)"
+echo "  GameCraft (macOS Apple Silicon 打包)"
 echo "============================================================"
 echo "[1/6] 检测系统环境..."
 ARCH="$(uname -m)"
@@ -107,13 +107,13 @@ else
   echo "  已检测到预编译 frontend/dist（免 Node.js，直接打包）"
 fi
 
-if [[ ! -f "$ROOT_DIR/assets/dreamcraft.icns" && -f "$ROOT_DIR/assets/dreamcraft_icon.png" ]]; then
+if [[ ! -f "$ROOT_DIR/assets/gamecraft.icns" && ! -f "$ROOT_DIR/assets/dreamcraft.icns" && -f "$ROOT_DIR/assets/dreamcraft_icon.png" ]]; then
   echo "  生成 Apple .icns 图标..."
   "$VENV_PY" "$ROOT_DIR/macos/make_icns.py"
 fi
 
-echo "[5/6] 使用 PyInstaller 构建原生 造梦工坊.app..."
-rm -rf "$ROOT_DIR/build" "$ROOT_DIR/dist/造梦工坊" "$ROOT_DIR/dist/造梦工坊.app"
+echo "[5/6] 使用 PyInstaller 构建原生 GameCraft.app..."
+rm -rf "$ROOT_DIR/build" "$ROOT_DIR/dist/造梦工坊" "$ROOT_DIR/dist/造梦工坊.app" "$ROOT_DIR/dist/GameCraft" "$ROOT_DIR/dist/GameCraft.app"
 
 ADD_DATA_ARGS=(
   --add-data "$ROOT_DIR/frontend/dist:frontend/dist"
@@ -144,8 +144,8 @@ fi
   --clean \
   --windowed \
   --onedir \
-  --name "造梦工坊" \
-  --osx-bundle-identifier "com.dreamcraft.studio" \
+  --name "GameCraft" \
+  --osx-bundle-identifier "com.gamecraft.studio" \
   --paths "$ROOT_DIR/backend" \
   ${ICON_ARGS[@]+"${ICON_ARGS[@]}"} \
   ${ADD_DATA_ARGS[@]+"${ADD_DATA_ARGS[@]}"} \
@@ -179,30 +179,30 @@ fi
   --exclude-module tkinter \
   "$ROOT_DIR/dreamcraft_entry.py"
 
-APP_PATH="$ROOT_DIR/dist/造梦工坊.app"
+APP_PATH="$ROOT_DIR/dist/GameCraft.app"
 PLIST="$APP_PATH/Contents/Info.plist"
 if [[ -f "$PLIST" ]]; then
   /usr/libexec/PlistBuddy -c "Delete :NSHighResolutionCapable" "$PLIST" >/dev/null 2>&1 || true
   /usr/libexec/PlistBuddy -c "Add :NSHighResolutionCapable bool true" "$PLIST"
   /usr/libexec/PlistBuddy -c "Delete :CFBundleDisplayName" "$PLIST" >/dev/null 2>&1 || true
-  /usr/libexec/PlistBuddy -c "Add :CFBundleDisplayName string 造梦工坊" "$PLIST"
-  APP_VER="$("$VENV_PY" -c "import json; print(json.load(open('$ROOT_DIR/version.json', encoding='utf-8')).get('version', '1.0.1'))" 2>/dev/null || echo '1.0.1')"
+  /usr/libexec/PlistBuddy -c "Add :CFBundleDisplayName string GameCraft" "$PLIST"
+  APP_VER="$("$VENV_PY" -c "import json; print(json.load(open('$ROOT_DIR/version.json', encoding='utf-8')).get('version', '1.0.9'))" 2>/dev/null || echo '1.0.9')"
   /usr/libexec/PlistBuddy -c "Delete :CFBundleShortVersionString" "$PLIST" >/dev/null 2>&1 || true
   /usr/libexec/PlistBuddy -c "Add :CFBundleShortVersionString string $APP_VER" "$PLIST"
   /usr/libexec/PlistBuddy -c "Delete :LSMinimumSystemVersion" "$PLIST" >/dev/null 2>&1 || true
   /usr/libexec/PlistBuddy -c "Add :LSMinimumSystemVersion string 13.0" "$PLIST"
   /usr/libexec/PlistBuddy -c "Delete :NSLocalNetworkUsageDescription" "$PLIST" >/dev/null 2>&1 || true
-  /usr/libexec/PlistBuddy -c "Add :NSLocalNetworkUsageDescription string 造梦工坊需要访问本机 127.0.0.1 服务及 Roblox Studio 本地通信端口。" "$PLIST"
+  /usr/libexec/PlistBuddy -c "Add :NSLocalNetworkUsageDescription string GameCraft 需要访问本机 127.0.0.1 服务及 Roblox Studio 本地通信端口。" "$PLIST"
   /usr/libexec/PlistBuddy -c "Delete :NSMicrophoneUsageDescription" "$PLIST" >/dev/null 2>&1 || true
-  /usr/libexec/PlistBuddy -c "Add :NSMicrophoneUsageDescription string GameCraft 造梦工坊需要访问麦克风以启用本地声纹门控与实时语音操控。" "$PLIST"
+  /usr/libexec/PlistBuddy -c "Add :NSMicrophoneUsageDescription string GameCraft 需要访问麦克风以启用本地声纹门控与实时语音操控。" "$PLIST"
 fi
 
 echo "  执行 Apple Silicon 必需的本地 Ad-Hoc 代码签名..."
 xattr -cr "$APP_PATH" || true
 codesign --force --deep --sign - "$APP_PATH"
 
-echo "[6/6] 生成 造梦工坊-macOS-${ARCH}.dmg 安装镜像..."
-DMG_PATH="$ROOT_DIR/dist/造梦工坊-macOS-${ARCH}.dmg"
+echo "[6/6] 生成 GameCraft-macOS-${ARCH}.dmg 安装镜像..."
+DMG_PATH="$ROOT_DIR/dist/GameCraft-macOS-${ARCH}.dmg"
 DMG_STAGE="$ROOT_DIR/build/dmg_stage"
 rm -rf "$DMG_STAGE" "$DMG_PATH"
 mkdir -p "$DMG_STAGE"
@@ -210,7 +210,7 @@ cp -R "$APP_PATH" "$DMG_STAGE/"
 ln -s /Applications "$DMG_STAGE/Applications"
 
 hdiutil create \
-  -volname "造梦工坊" \
+  -volname "GameCraft" \
   -srcfolder "$DMG_STAGE" \
   -ov \
   -format UDZO \
@@ -223,5 +223,5 @@ echo "============================================================"
 echo "  打包完成！"
 echo "  独立应用: $APP_PATH"
 echo "  安装镜像: $DMG_PATH"
-echo "  将「造梦工坊.app」拖入「应用程序 (Applications)」即可使用。"
+echo "  将「GameCraft.app」拖入「应用程序 (Applications)」即可使用。"
 echo "============================================================"

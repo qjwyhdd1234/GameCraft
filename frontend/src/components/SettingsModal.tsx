@@ -1474,7 +1474,7 @@ export const SettingsModal: React.FC<Props> = ({
                 </div>
 
                 <div style={{ fontSize: 11.5, fontWeight: 600, color: "var(--ink-3)", marginTop: 6 }}>
-                  智能运作流与验收门禁（造梦工坊核心引擎）
+                  智能运作流与验收门禁（GameCraft 核心引擎）
                 </div>
 
                 <div className="setting-row">

@@ -8,8 +8,8 @@ import time
 import zipfile
 
 ROOT = Path(__file__).resolve().parent.parent
-OUT_ZIP = ROOT / "dist-mac" / "造梦工坊-macOS-M4安装包.zip"
-TOP_PREFIX = "造梦工坊-macOS-M4"
+OUT_ZIP = ROOT / "dist-mac" / "GameCraft-macOS-M4安装包.zip"
+TOP_PREFIX = "GameCraft-macOS-M4"
 
 SKIP_DIR_NAMES = {"__pycache__", ".pytest_cache", "node_modules", ".venv", ".venv-mac", ".tmp", "tests"}
 SKIP_SUFFIXES = {".pyc", ".pyo", ".egg-info"}
@@ -60,7 +60,9 @@ def _add_tree(zf: zipfile.ZipFile, src_dir: Path, dst_rel_root: str) -> int:
 
 
 def build_bundle() -> Path:
-    icns = ROOT / "assets" / "dreamcraft.icns"
+    icns = ROOT / "assets" / "gamecraft.icns"
+    if not icns.is_file():
+        icns = ROOT / "assets" / "dreamcraft.icns"
     if not icns.is_file() or icns.read_bytes()[:4] != b"icns":
         raise RuntimeError(f"Missing or invalid Apple .icns icon: {icns}")
 

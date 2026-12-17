@@ -131,6 +131,10 @@ function findBackendCommand() {
     : path.resolve(__dirname, "..");
   if (process.platform === "win32") {
     const localApp = process.env.LOCALAPPDATA || "";
+    const installedGcExe = localApp ? path.join(localApp, "GameAgentStudio", "app", "GameCraft.exe") : "";
+    if (installedGcExe && fs.existsSync(installedGcExe)) {
+      return { cmd: installedGcExe, args: ["--server-only", "--port", String(BACKEND_PORT)], cwd: path.dirname(installedGcExe) };
+    }
     const installedExe = localApp ? path.join(localApp, "GameAgentStudio", "app", "造梦工坊.exe") : "";
     if (installedExe && fs.existsSync(installedExe)) {
       return { cmd: installedExe, args: ["--server-only", "--port", String(BACKEND_PORT)], cwd: path.dirname(installedExe) };
@@ -426,7 +430,7 @@ function ensureGeminiView() {
     const items = [];
     if (params.mediaType === "image" && params.srcURL) {
       items.push({
-        label: "✨ 收入造梦工坊画布 / 设为参考图",
+        label: "✨ 收入 GameCraft 画布 / 设为参考图",
         click: () => {
           try {
             geminiView.webContents.downloadURL(params.srcURL);

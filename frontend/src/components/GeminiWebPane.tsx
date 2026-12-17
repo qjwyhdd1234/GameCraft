@@ -344,8 +344,8 @@ export const GeminiWebPane: React.FC<Props> = ({
       });
       onToast(
         res.launchedNew
-          ? `已用 ${res.browserName} 左贴靠打开 Gemini，造梦工坊已对齐右侧`
-          : `已重新左右对齐 ${res.browserName} Gemini（左）与造梦工坊（右）`
+          ? `已用 ${res.browserName} 左贴靠打开 Gemini，GameCraft 已对齐右侧`
+          : `已重新左右对齐 ${res.browserName} Gemini（左）与 GameCraft（右）`
       );
     } catch (err: any) {
       const msg = err?.message || "启动 Chrome Gemini 并排失败";
@@ -559,7 +559,7 @@ export const GeminiWebPane: React.FC<Props> = ({
               macOS 原生 Chrome 左右并排联控
             </div>
             <div style={{ fontSize: 12, color: "var(--ink-2)", textAlign: "center", lineHeight: 1.6 }}>
-              macOS 系统隔离各应用窗口，点击下方按钮会用本机 <strong>Chrome --app</strong> 极简窗贴靠左侧并自动把造梦工坊对齐右侧（发消息、登录、生图 100% 原生，如需单窗也可双击 <code>启动单窗一体版_Mac.command</code>）。
+              macOS 系统隔离各应用窗口，点击下方按钮会用本机 <strong>Chrome --app</strong> 极简窗贴靠左侧并自动把 GameCraft 对齐右侧（发消息、登录、生图 100% 原生，如需单窗也可双击 <code>启动单窗一体版_Mac.command</code>）。
             </div>
 
             {errorMsg && <div className="mcp-gw-err" style={{ width: "100%" }}>{errorMsg}</div>}

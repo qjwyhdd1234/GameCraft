@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# 免打包直接启动 造梦工坊（首次自动创建轻量 .venv-mac，后续秒开）
+# 免打包直接启动 GameCraft（首次自动创建轻量 .venv-mac，后续秒开）
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 if [[ -f "$SCRIPT_DIR/dreamcraft_entry.py" ]]; then
   ROOT_DIR="$SCRIPT_DIR"
@@ -40,7 +40,7 @@ if [[ ! -x "$VENV_DIR/bin/python" ]]; then
     exit 1
   fi
 
-  echo "[造梦工坊] 首次初始化 macOS 运行环境 ($PYTHON_BIN)..."
+  echo "[GameCraft] 首次初始化 macOS 运行环境 ($PYTHON_BIN)..."
   "$PYTHON_BIN" -m venv "$VENV_DIR"
   "$VENV_DIR/bin/python" -m pip install --upgrade pip wheel setuptools || \
     "$VENV_DIR/bin/python" -m pip install --upgrade pip wheel setuptools -i https://pypi.tuna.tsinghua.edu.cn/simple
@@ -55,5 +55,5 @@ if [[ ! -f "$APP_SUPPORT_MODELS/mobile_sam_image_encoder.onnx" && -f "$ROOT_DIR/
   cp -f "$ROOT_DIR/models/mobilesam/"*.onnx "$APP_SUPPORT_MODELS/"
 fi
 
-echo "[造梦工坊] 正在启动原生 macOS 桌面窗口 (Apple CoreML 轮廓引擎就绪)..."
+echo "[GameCraft] 正在启动原生 macOS 桌面窗口 (Apple CoreML 轮廓引擎就绪)..."
 exec "$VENV_DIR/bin/python" "$ROOT_DIR/dreamcraft_entry.py"

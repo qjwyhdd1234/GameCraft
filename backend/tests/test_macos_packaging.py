@@ -13,7 +13,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 
 class TestMacOSPackaging(unittest.TestCase):
     def test_icns_icon_valid(self) -> None:
-        icns = REPO_ROOT / "assets" / "dreamcraft.icns"
+        icns = REPO_ROOT / "assets" / "gamecraft.icns"
         self.assertTrue(icns.is_file(), f"Missing {icns}")
         raw = icns.read_bytes()
         self.assertEqual(raw[:4], b"icns")

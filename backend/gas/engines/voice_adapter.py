@@ -64,7 +64,7 @@ VALID_POLICIES = ("copilot_safe", "copilot_auto", "strict_ask")
 # Ultra-Lean 9-Tool Voice MCP Schema (< 2.5k tokens total!)
 # ---------------------------------------------------------------------------
 VOICE_MCP_INSTRUCTIONS = (
-    "You are connected directly to **GameCraft (造梦工坊) AI-Native Voice Control Port**. "
+    "You are connected directly to **GameCraft AI-Native Voice Control Port**. "
     "CRITICAL RULES: "
     "1) NEVER click, type, or simulate mouse actions inside the GameCraft window—use these 9 semantic tools exclusively. "
     "2) Start by calling `gamecraft_voice_observe` once to ground yourself in the active project, Studio state, and proposals. "
@@ -481,8 +481,8 @@ class VoiceAdapterEngine:
             ensure_ascii=False,
         )
         anti_click_prompt = (
-            "【GameCraft 造梦工坊 · 语音直控专用协作协议】\n"
-            "1. 检测到用户正在使用 GameCraft（造梦工坊）或开发 Roblox/3D 游戏时，禁止在 GameCraft 窗口内模拟鼠标点击、拖拽或打字，全部改用 `gamecraft_voice_*` 工具直连操作。\n"
+            "【GameCraft · 语音直控专用协作协议】\n"
+            "1. 检测到用户正在使用 GameCraft 或开发 Roblox/3D 游戏时，禁止在 GameCraft 窗口内模拟鼠标点击、拖拽或打字，全部改用 `gamecraft_voice_*` 工具直连操作。\n"
             "2. 首次交互先调 `gamecraft_voice_observe` 获取当前项目、实机状态与可调参数。\n"
             "3. 用户表达模糊感受（如“不够梦幻”“想加点好玩的”“太冷清”）时，务必先调 `gamecraft_voice_explore_intent` 在画布弹出 A/B/C 方案供边看边挑，不要闷头盲改。\n"
             "4. 每次工具返回都自带 `spokenSummary`，请直接用 1~2 句自然口语播报，切勿念出文件路径、JSON 或代码名。\n"

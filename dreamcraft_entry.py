@@ -1,4 +1,4 @@
-"""PyInstaller frozen entry point for 造梦工坊 · Dreamcraft Studio (Desktop GUI + `dreamcraft` CLI)."""
+"""PyInstaller frozen entry point for GameCraft (Desktop GUI + `dreamcraft` CLI)."""
 
 from __future__ import annotations
 

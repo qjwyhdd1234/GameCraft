@@ -1,7 +1,7 @@
 {
   "name": "dreamcraft-studio-electron",
-  "version": "1.0.7",
-  "description": "造梦工坊单窗口双 WebView 原生一体壳（原生同步 Gemini 网页 + 造梦工坊工作台）",
+  "version": "1.0.9",
+  "description": "GameCraft 单窗口双 WebView 原生一体壳（原生同步 Gemini 网页 + GameCraft 工作台）",
   "main": "main.js",
   "private": true,
   "scripts": {

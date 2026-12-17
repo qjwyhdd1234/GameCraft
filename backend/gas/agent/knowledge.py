@@ -435,7 +435,7 @@ def build_split_experience_injection(
     engine_kind = detect_project_engine(project_root, project_kind)
 
     # 1) Stable prefix block: lean & byte-identical across every turn for maximum KV-cache hit rate
-    stable_sections: list[str] = ["=== 造梦工坊 · 通用开发底线与验收总规（跨工种/跨引擎永久生效） ==="]
+    stable_sections: list[str] = ["=== GameCraft · 通用开发底线与验收总规（跨工种/跨引擎永久生效） ==="]
     user_mem = USER_MEMORY_PATH.read_text(encoding="utf-8").strip() if USER_MEMORY_PATH.is_file() else ""
     if user_mem:
         stable_sections.append(user_mem[:1400])
@@ -518,7 +518,7 @@ def build_experience_injection(
         want_modeling = True
         want_map = True
 
-    sections: list[str] = ["=== 造梦工坊 · 通用游戏开发经验库（跨风格/跨引擎自动生效） ==="]
+    sections: list[str] = ["=== GameCraft · 通用游戏开发经验库（跨风格/跨引擎自动生效） ==="]
 
     user_mem = USER_MEMORY_PATH.read_text(encoding="utf-8").strip() if USER_MEMORY_PATH.is_file() else ""
     if user_mem:

@@ -1300,7 +1300,7 @@ export const ChatPane: React.FC<Props> = ({
         const tools = m.tool_events || [];
         const failed = tools.filter((t) => !t.ok);
         md = [
-          `# 造梦工坊 · 历史轮次摘要 (${m.id})`,
+          `# GameCraft · 历史轮次摘要 (${m.id})`,
           `- 模型：${met ? `${met.provider} / ${met.model}` : "未知"}`,
           met ? `- 耗时：${fmtDuration(met.durationSec)} · Token：${met.totalTokens} · 缓存：${met.cacheHitPct}% · 估算：${fmtUsd(met.costUsd) || "-"}` : "",
           `- 工具调用：${tools.length} 次（失败 ${failed.length} 次）`,

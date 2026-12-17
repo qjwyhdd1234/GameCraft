@@ -79,7 +79,7 @@ def resolve_roblox_plugins_dir() -> Path:
 def build_companion_plugin_source(server_port: int = 47890) -> str:
     """Return transparent, open-source single-file Roblox Studio plugin code."""
     return f"""--!strict
--- DreamcraftCompanion.lua (Open-Source Companion Plugin for 造梦工坊 · Dreamcraft Studio)
+-- DreamcraftCompanion.lua (Open-Source Companion Plugin for GameCraft)
 -- Version: {COMPANION_VERSION}
 -- Purpose:
 --   1. Human-Edit Yield Heartbeat (marks non-AI Selection/ChangeHistory activity so AI yields politely)
@@ -100,10 +100,10 @@ local PLUGIN_VERSION = "{COMPANION_VERSION}"
 local HEARTBEAT_URL = "http://127.0.0.1:{int(server_port)}/api/studio/companion/heartbeat"
 local OVERLAY_NAME = "__DreamcraftSafeAreaGuide__"
 
-local toolbar = plugin:CreateToolbar("造梦工坊")
+local toolbar = plugin:CreateToolbar("GameCraft")
 local btnYield = toolbar:CreateButton(
     "DreamcraftYield",
-    "手操礼让：你在 Studio 手动拖拽或编辑时，自动通知造梦工坊 AI 礼让避免抢鼠标",
+    "手操礼让：你在 Studio 手动拖拽或编辑时，自动通知 GameCraft AI 礼让避免抢鼠标",
     "rbxassetid://4458901886",
     "手操礼让: 开"
 )
@@ -164,7 +164,7 @@ btnYield.Click:Connect(function()
     pcall(function()
         workspace:SetAttribute("__DreamcraftYieldEnabled", yieldEnabled)
     end)
-    print("[造梦工坊] 手操礼让已" .. (yieldEnabled and "开启" or "关闭"))
+    print("[GameCraft] 手操礼让已" .. (yieldEnabled and "开启" or "关闭"))
 end)
 
 Selection.SelectionChanged:Connect(function()
@@ -231,7 +231,7 @@ local function applyOverlay(idx: number)
     badge.TextColor3 = Color3.fromRGB(125, 211, 252)
     badge.Font = Enum.Font.GothamMedium
     badge.TextSize = 12
-    badge.Text = "造梦工坊 · " .. mode.label
+    badge.Text = "GameCraft · " .. mode.label
     badge.Parent = frame
 
     local corner = Instance.new("UICorner")
@@ -239,7 +239,7 @@ local function applyOverlay(idx: number)
     corner.Parent = badge
 
     sg.Parent = CoreGui
-    print("[造梦工坊] 安全区参考线已切换：" .. mode.label)
+    print("[GameCraft] 安全区参考线已切换：" .. mode.label)
 end
 
 btnGuide.Click:Connect(function()
@@ -258,7 +258,7 @@ btnMpInfo.Click:Connect(function()
             remCount += 1
         end
     end
-    print(string.format("[造梦工坊速览] StarterGui=%d 个 ScreenGui / %d 个交互按钮 | ReplicatedStorage=%d 个 Remote", sgCount, btnCount, remCount))
+    print(string.format("[GameCraft 速览] StarterGui=%d 个 ScreenGui / %d 个交互按钮 | ReplicatedStorage=%d 个 Remote", sgCount, btnCount, remCount))
 end)
 
 plugin.Unloading:Connect(function()
@@ -303,7 +303,7 @@ def install_companion_plugin(server_port: int = 47890) -> dict[str, Any]:
     tmp.write_text(src, encoding="utf-8")
     tmp.replace(plugin_path)
     st = get_companion_status(server_port)
-    st["message"] = f"已安装轻量开源辅助插件到 {plugin_path}（重启或重新打开 Roblox Studio 后工具栏即出现「造梦工坊」按钮）"
+    st["message"] = f"已安装轻量开源辅助插件到 {plugin_path}（重启或重新打开 Roblox Studio 后工具栏即出现「GameCraft」按钮）"
     return st
 
 

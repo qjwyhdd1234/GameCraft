@@ -6,8 +6,8 @@ Supports:
 - GitHub & Gitee URL compatibility as seamless fallbacks
 - Real in-place apply & relaunch:
   - Source / Git checkout: `git pull --ff-only` + clean restart
-  - Windows frozen `造梦工坊.exe`: streaming download -> staging -> detached swap + relaunch
-  - macOS frozen `造梦工坊.app`: streaming `.dmg`/`.zip` download -> detached `ditto` swap + relaunch
+  - Windows frozen `GameCraft.exe`: streaming download -> staging -> detached swap + relaunch
+  - macOS frozen `GameCraft.app`: streaming `.dmg`/`.zip` download -> detached `ditto` swap + relaunch
 """
 
 from __future__ import annotations
@@ -792,7 +792,7 @@ class UpdateManager:
             dl_path = Path(dl_raw) if dl_raw else None
             staged_dir = Path(staged_raw) if staged_raw else None
             self._state["status"] = "restarting"
-            self._state["message"] = "正在应用更新并重启造梦工坊…"
+            self._state["message"] = "正在应用更新并重启 GameCraft…"
 
         pid = os.getpid()
         UPDATES_DIR.mkdir(parents=True, exist_ok=True)
@@ -875,7 +875,7 @@ class UpdateManager:
 
         elif apply_mode == "macos_dmg" and sys.platform == "darwin" and dl_path is not None and dl_path.is_file():
             # Locate current .app bundle if running frozen
-            cur_app = "/Applications/造梦工坊.app"
+            cur_app = "/Applications/GameCraft.app"
             exe_parts = Path(sys.executable).resolve().parts
             for idx, part in enumerate(exe_parts):
                 if part.endswith(".app"):

@@ -819,7 +819,7 @@ def main(argv: list[str] | None = None) -> None:
             pass
 
     if args.server_only:
-        print(f"Dreamcraft Studio (造梦工坊) running at http://127.0.0.1:{port}", flush=True)
+        print(f"GameCraft running at http://127.0.0.1:{port}", flush=True)
         try:
             server.run()
         finally:
