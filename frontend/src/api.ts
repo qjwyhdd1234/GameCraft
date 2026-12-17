@@ -2,6 +2,7 @@ import type {
   AppConfig,
   CcSwitchStatus,
   ChatMessage,
+  CockpitAccountsResponse,
   ContentClass,
   CustomRule,
   DesktopAppInfo,
@@ -780,6 +781,7 @@ export const api = {
       ok: boolean;
       available: boolean;
       platformSupported: boolean;
+      embedMode?: string;
       browserName: string;
       embedded: boolean;
       visible: boolean;
@@ -787,6 +789,8 @@ export const api = {
       geminiTitle: string;
       existingCandidateTitle: string;
       url: string;
+      proxyUsed?: string;
+      lastError?: string;
     }>("/api/gemini-embed/status"),
   syncGeminiEmbedBounds: (payload: {
     visible: boolean;
@@ -803,9 +807,12 @@ export const api = {
       embedded: boolean;
       visible: boolean;
       attachedExisting: boolean;
+      embedMode?: string;
       browserName: string;
       geminiTitle: string;
       existingCandidateTitle: string;
+      proxyUsed?: string;
+      lastError?: string;
     }>("/api/gemini-embed/bounds", {
       method: "POST",
       body: JSON.stringify(payload),
@@ -831,6 +838,10 @@ export const api = {
     }),
   focusGeminiEmbed: () =>
     req<{ ok: boolean; focused: boolean; title: string }>("/api/gemini-embed/focus", { method: "POST" }),
+  reloadGeminiEmbed: () =>
+    req<{ ok: boolean; embedded: boolean; visible: boolean; geminiTitle: string; url?: string }>("/api/gemini-embed/reload", {
+      method: "POST",
+    }),
   getGeminiDockStatus: () =>
     req<{
       ok: boolean;
@@ -929,4 +940,19 @@ export const api = {
       method: "POST",
       body: JSON.stringify(payload),
     }),
+
+  // Cockpit Tools Antigravity Account Switcher
+  getCockpitAccounts: () => req<CockpitAccountsResponse>("/api/cockpit/accounts"),
+  switchCockpitAccount: (payload: {
+    accountId: string;
+    runtimeTarget?: "antigravity" | "antigravity_ide";
+    launchOnSwitch?: boolean;
+  }) =>
+    req<CockpitAccountsResponse>("/api/cockpit/switch", {
+      method: "POST",
+      body: JSON.stringify(payload),
+      timeoutMs: 30000,
+    }),
+  launchCockpitApp: () =>
+    req<{ ok: boolean; appPath?: string; error?: string }>("/api/cockpit/launch", { method: "POST" }),
 };

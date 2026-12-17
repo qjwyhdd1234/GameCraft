@@ -29,6 +29,7 @@ import httpx
 _WELL_KNOWN_LOCAL_PROXY_PORTS: tuple[tuple[int, str], ...] = (
     (7897, "Clash Verge"),
     (7890, "Clash / Mihomo"),
+    (7877, "Clash Plus"),
     (10809, "v2rayN"),
     (6152, "Surge"),
     (1087, "Shadowrocket / ClashX"),

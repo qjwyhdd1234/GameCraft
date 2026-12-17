@@ -1280,6 +1280,42 @@ def create_app(
         cfg = cfg_store.load()
         return await collect_usage_snapshot(cfg["engine"], force=force)
 
+    @app.get("/api/cockpit/accounts")
+    async def api_cockpit_accounts():
+        from .engines.cockpit_tools import cockpit_get_accounts
+
+        return await cockpit_get_accounts()
+
+    @app.post("/api/cockpit/switch")
+    async def api_cockpit_switch(payload: dict[str, Any]):
+        from .engines.cockpit_tools import cockpit_switch_account
+
+        account_id = str(payload.get("accountId") or payload.get("account_id") or "").strip()
+        runtime_target = str(payload.get("runtimeTarget") or payload.get("runtime_target") or "antigravity").strip()
+        launch_on_switch = bool(payload.get("launchOnSwitch", False))
+        try:
+            res = await cockpit_switch_account(
+                account_id,
+                runtime_target=runtime_target,
+                launch_on_switch=launch_on_switch,
+            )
+            # Refresh cached Antigravity model list & usage telemetry in the background
+            cfg = cfg_store.load()
+            asyncio.create_task(discover_agy_models(cfg["engine"].get("agyBin") or "", force=True))
+            asyncio.create_task(collect_usage_snapshot(cfg["engine"], force=True))
+            return res
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.post("/api/cockpit/launch")
+    async def api_cockpit_launch():
+        from .engines.cockpit_tools import cockpit_launch_app
+
+        res = await asyncio.to_thread(cockpit_launch_app)
+        if not res.get("ok"):
+            raise HTTPException(status_code=400, detail=res.get("error") or "启动 Cockpit Tools 失败")
+        return res
+
     @app.get("/api/diff")
     async def get_workspace_diff(project_id: str | None = None):
         proj = cfg_store.get_project(project_id)
@@ -3734,6 +3770,12 @@ def create_app(
         from .engines.gemini_dock import focus_gemini_window
 
         return await asyncio.to_thread(focus_gemini_window)
+
+    @app.post("/api/gemini-embed/reload")
+    async def api_gemini_embed_reload():
+        from .engines.gemini_dock import reload_gemini_embed
+
+        return await asyncio.to_thread(reload_gemini_embed)
 
     @app.get("/api/gemini-dock/status")
     async def api_gemini_dock_status():

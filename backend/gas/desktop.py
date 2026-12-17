@@ -758,6 +758,13 @@ def main(argv: list[str] | None = None) -> None:
             js_api=win_api,
         )
         win_api._window = win
+        if sys.platform == "darwin":
+            try:
+                from .engines.gemini_dock import register_host_window
+
+                register_host_window(win)
+            except Exception:
+                pass
 
         assets_root = bundle_root() / "assets"
         icon_file = assets_root / "gamecraft_app.ico"
@@ -868,6 +875,12 @@ def main(argv: list[str] | None = None) -> None:
     finally:
         try:
             win_api.dispose_tray()
+        except Exception:
+            pass
+        try:
+            from .engines.gemini_dock import shutdown_gemini_embed
+
+            shutdown_gemini_embed()
         except Exception:
             pass
         server.should_exit = True

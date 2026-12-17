@@ -1308,3 +1308,31 @@ export interface VoiceLiveStatus {
   activeSuggestion: VoiceLiveSuggestion | null;
   availableLiveModels: string[];
 }
+
+export interface CockpitAccount {
+  id: string;
+  email: string;
+  name: string;
+  isCurrent: boolean;
+  disabled: boolean;
+  lastUsed: number;
+  subscriptionTier: string;
+  tierLabel: string;
+}
+
+export interface CockpitAccountsResponse {
+  ok: boolean;
+  installed: boolean;
+  appPath: string;
+  running: boolean;
+  version: string;
+  wsPort: number;
+  currentAccountId: string;
+  currentEmail: string;
+  accounts: CockpitAccount[];
+  error?: string;
+  switchedAccountId?: string;
+  switchedEmail?: string;
+  runtimeTarget?: string;
+  message?: string;
+}

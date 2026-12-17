@@ -25,6 +25,8 @@ import threading
 import time
 from typing import Any
 
+from urllib.parse import urlparse
+
 DEFAULT_GEMINI_URL = "https://gemini.google.com/app"
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
 
@@ -583,10 +585,625 @@ if sys.platform == "win32":
 
 
 # ---------------------------------------------------------------------------
-# Public Single-Window Native Chrome Embed API
+# macOS Native Cocoa Single-Window WKWebView Embed Host
+# ---------------------------------------------------------------------------
+
+_MAC_HOST_PYWEBVIEW_WIN: Any = None
+_MAC_COCOA_OK = False
+
+if sys.platform == "darwin":
+    try:
+        import AppKit  # type: ignore
+        import Foundation  # type: ignore
+        import WebKit  # type: ignore
+        import objc  # type: ignore
+        from PyObjCTools import AppHelper  # type: ignore
+
+        _MAC_COCOA_OK = True
+    except Exception:
+        _MAC_COCOA_OK = False
+
+_MAC_SAFARI_UA = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+    "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Safari/605.1.15"
+)
+_MAC_GEMINI_STORE_UUID = "9B5A8E34-6A4B-4E91-9D3E-1C6F2E7B8A10"
+_MAC_STATE: dict[str, Any] = {
+    "container": None,
+    "main_webview": None,
+    "webview": None,
+    "datastore": None,
+    "delegate": None,
+    "popup_windows": [],
+    "proxy_refs": [],
+    "applied_proxy": None,
+    "embedded": False,
+    "visible": False,
+    "title": "",
+    "url": DEFAULT_GEMINI_URL,
+    "last_error": "",
+    "slot_css": None,
+}
+
+
+def register_host_window(win: Any) -> None:
+    """Register the pywebview Window object so macOS can natively embed Gemini inside its NSWindow."""
+    global _MAC_HOST_PYWEBVIEW_WIN
+    _MAC_HOST_PYWEBVIEW_WIN = win
+
+
+if sys.platform == "darwin" and _MAC_COCOA_OK:
+    _MAC_IN_APP_POPUP_HOSTS = (
+        "google.com",
+        "googleusercontent.com",
+        "gstatic.com",
+        "googleapis.com",
+        "127.0.0.1",
+        "localhost",
+        "trycloudflare.com",
+    )
+
+    def _mac_is_in_app_popup_url(url_str: str) -> bool:
+        raw = (url_str or "").strip()
+        if not raw or raw == "about:blank":
+            return True
+        try:
+            host = (urlparse(raw).hostname or "").lower()
+        except Exception:
+            return False
+        if not host:
+            return True
+        return any(host == h or host.endswith("." + h) for h in _MAC_IN_APP_POPUP_HOSTS)
+
+    def _mac_cocoa_loop_active() -> bool:
+        try:
+            app = AppKit.NSApplication.sharedApplication()
+            return bool(app is not None and app.isRunning())
+        except Exception:
+            return False
+
+    def _mac_run_on_main(fn, timeout: float = 5.0):
+        if Foundation.NSThread.isMainThread():
+            return fn()
+        if not _mac_cocoa_loop_active():
+            return None
+        ev = threading.Event()
+        box: list[Any] = [None, None]
+
+        def _trampoline() -> None:
+            try:
+                box[0] = fn()
+            except BaseException as exc:
+                box[1] = exc
+            finally:
+                ev.set()
+
+        AppHelper.callAfter(_trampoline)
+        if not ev.wait(timeout):
+            raise TimeoutError("macOS AppKit 主线程调度超时")
+        if box[1] is not None:
+            raise box[1]
+        return box[0]
+
+    def _mac_find_host_window_main():
+        if _MAC_HOST_PYWEBVIEW_WIN is not None:
+            native = getattr(_MAC_HOST_PYWEBVIEW_WIN, "native", None)
+            if native is not None and isinstance(native, AppKit.NSWindow):
+                return native
+        app = AppKit.NSApplication.sharedApplication()
+        if app is None:
+            return None
+        popups = set(_MAC_STATE.get("popup_windows") or [])
+        for w in list(app.windows() or []):
+            if w in popups:
+                continue
+            try:
+                title = str(w.title() or "")
+            except Exception:
+                title = ""
+            if "造梦工坊" in title or "Dreamcraft" in title:
+                return w
+        main_w = app.mainWindow() or app.keyWindow()
+        if main_w is not None and main_w not in popups:
+            return main_w
+        return None
+
+    def _mac_ensure_container_main(nswin):
+        existing = _MAC_STATE.get("container")
+        if existing is not None and nswin.contentView() is existing:
+            return existing
+        cur = nswin.contentView()
+        if cur is None:
+            return None
+        bounds = cur.bounds()
+        container = AppKit.NSView.alloc().initWithFrame_(bounds)
+        container.setAutoresizingMask_(AppKit.NSViewWidthSizable | AppKit.NSViewHeightSizable)
+        container.setWantsLayer_(True)
+        cur.setFrame_(bounds)
+        cur.setAutoresizingMask_(AppKit.NSViewWidthSizable | AppKit.NSViewHeightSizable)
+        nswin.setContentView_(container)
+        container.addSubview_(cur)
+        _MAC_STATE["container"] = container
+        _MAC_STATE["main_webview"] = cur
+        return container
+
+    def _mac_apply_proxy_main(datastore) -> str:
+        """Apply resolved local/system proxy to Gemini's isolated WKWebsiteDataStore (macOS 14+)."""
+        effective = ""
+        try:
+            from .proxy import resolve_proxy_settings
+
+            effective = str((resolve_proxy_settings() or {}).get("effectiveProxy") or "").strip()
+        except Exception:
+            effective = ""
+        if _MAC_STATE.get("applied_proxy") == effective:
+            return effective
+        if not hasattr(datastore, "setProxyConfigurations_"):
+            _MAC_STATE["applied_proxy"] = effective
+            return effective
+        if not effective:
+            try:
+                datastore.setProxyConfigurations_([])
+            except Exception:
+                pass
+            _MAC_STATE["applied_proxy"] = ""
+            return ""
+        try:
+            parsed = urlparse(effective)
+            scheme = (parsed.scheme or "http").lower()
+            host = (parsed.hostname or "").strip()
+            port = parsed.port
+            if not host or not port:
+                return ""
+            nw = ctypes.CDLL("/usr/lib/libnetwork.dylib")
+            nw.nw_endpoint_create_host.argtypes = [ctypes.c_char_p, ctypes.c_char_p]
+            nw.nw_endpoint_create_host.restype = ctypes.c_void_p
+            ep = nw.nw_endpoint_create_host(host.encode("utf-8"), str(port).encode("utf-8"))
+            if not ep:
+                return ""
+            if scheme.startswith("socks") and hasattr(nw, "nw_proxy_config_create_socksv5"):
+                nw.nw_proxy_config_create_socksv5.argtypes = [ctypes.c_void_p]
+                nw.nw_proxy_config_create_socksv5.restype = ctypes.c_void_p
+                pc = nw.nw_proxy_config_create_socksv5(ep)
+            else:
+                nw.nw_proxy_config_create_http_connect.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+                nw.nw_proxy_config_create_http_connect.restype = ctypes.c_void_p
+                pc = nw.nw_proxy_config_create_http_connect(ep, None)
+            if not pc:
+                return ""
+            if parsed.username and hasattr(nw, "nw_proxy_config_set_username_and_password"):
+                nw.nw_proxy_config_set_username_and_password.argtypes = [
+                    ctypes.c_void_p,
+                    ctypes.c_char_p,
+                    ctypes.c_char_p,
+                ]
+                nw.nw_proxy_config_set_username_and_password(
+                    pc,
+                    parsed.username.encode("utf-8"),
+                    (parsed.password or "").encode("utf-8"),
+                )
+            proxy_obj = objc.objc_object(c_void_p=pc)
+            _MAC_STATE["proxy_refs"].append((ep, pc, proxy_obj))
+            datastore.setProxyConfigurations_([proxy_obj])
+            _MAC_STATE["applied_proxy"] = effective
+            return effective
+        except Exception:
+            return ""
+
+    class _MacGeminiWebView(WebKit.WKWebView):
+        def performKeyEquivalent_(self, event):
+            try:
+                win = self.window()
+                resp = win.firstResponder() if win is not None else None
+                is_ours = resp is self or (isinstance(resp, AppKit.NSView) and resp.isDescendantOf_(self))
+                if is_ours:
+                    flags = int(event.modifierFlags()) & int(AppKit.NSEventModifierFlagDeviceIndependentFlagsMask)
+                    cmd_only = int(AppKit.NSEventModifierFlagCommand)
+                    cmd_shift = cmd_only | int(AppKit.NSEventModifierFlagShift)
+                    chars = str(event.charactersIgnoringModifiers() or "").lower()
+                    app = AppKit.NSApplication.sharedApplication()
+                    if flags == cmd_only:
+                        if chars == "c":
+                            app.sendAction_to_from_("copy:", None, self)
+                            return True
+                        if chars == "v":
+                            app.sendAction_to_from_("paste:", None, self)
+                            return True
+                        if chars == "x":
+                            app.sendAction_to_from_("cut:", None, self)
+                            return True
+                        if chars == "a":
+                            app.sendAction_to_from_("selectAll:", None, self)
+                            return True
+                        if chars == "z":
+                            app.sendAction_to_from_("undo:", None, self)
+                            return True
+                        if chars == "r":
+                            self.reload_(None)
+                            return True
+                    elif flags == cmd_shift and chars == "z":
+                        app.sendAction_to_from_("redo:", None, self)
+                        return True
+            except Exception:
+                pass
+            return objc.super(_MacGeminiWebView, self).performKeyEquivalent_(event)
+
+    class _MacGeminiDelegate(AppKit.NSObject):
+        def webView_didStartProvisionalNavigation_(self, webview, navigation):
+            if webview is _MAC_STATE.get("webview"):
+                _MAC_STATE["last_error"] = ""
+
+        def webView_didCommitNavigation_(self, webview, navigation):
+            if webview is _MAC_STATE.get("webview"):
+                try:
+                    u = str(webview.URL().absoluteString()) if webview.URL() else ""
+                    if u:
+                        _MAC_STATE["url"] = u
+                except Exception:
+                    pass
+
+        def webView_didFinishNavigation_(self, webview, navigation):
+            if webview is _MAC_STATE.get("webview"):
+                try:
+                    u = str(webview.URL().absoluteString()) if webview.URL() else ""
+                    t = str(webview.title() or "")
+                    if u:
+                        _MAC_STATE["url"] = u
+                    if t:
+                        _MAC_STATE["title"] = t
+                    _MAC_STATE["last_error"] = ""
+                except Exception:
+                    pass
+
+        def webView_didFailProvisionalNavigation_withError_(self, webview, navigation, error):
+            if webview is _MAC_STATE.get("webview"):
+                try:
+                    code = int(error.code())
+                    if code != -999:  # Ignore benign NSURLErrorCancelled
+                        _MAC_STATE["last_error"] = str(error.localizedDescription() or error)
+                except Exception:
+                    pass
+
+        def webView_decidePolicyForNavigationAction_decisionHandler_(self, webview, navigationAction, decisionHandler):
+            try:
+                if hasattr(navigationAction, "shouldPerformDownload") and navigationAction.shouldPerformDownload():
+                    decisionHandler(getattr(WebKit, "WKNavigationActionPolicyDownload", 2))
+                    return
+            except Exception:
+                pass
+            decisionHandler(getattr(WebKit, "WKNavigationActionPolicyAllow", 1))
+
+        def webView_decidePolicyForNavigationResponse_decisionHandler_(self, webview, navigationResponse, decisionHandler):
+            try:
+                if not navigationResponse.canShowMIMEType():
+                    decisionHandler(getattr(WebKit, "WKNavigationResponsePolicyDownload", 2))
+                    return
+            except Exception:
+                pass
+            decisionHandler(getattr(WebKit, "WKNavigationResponsePolicyAllow", 1))
+
+        def webView_navigationAction_didBecomeDownload_(self, webview, navigationAction, download):
+            download.setDelegate_(self)
+
+        def webView_navigationResponse_didBecomeDownload_(self, webview, navigationResponse, download):
+            download.setDelegate_(self)
+
+        def download_decideDestinationUsingResponse_suggestedFilename_completionHandler_(
+            self, download, response, suggestedFilename, completionHandler
+        ):
+            try:
+                dl_dir = Path.home() / "Downloads"
+                dl_dir.mkdir(parents=True, exist_ok=True)
+                raw_name = str(suggestedFilename or f"gemini_download_{int(time.time())}.png")
+                safe_name = Path(raw_name).name or f"gemini_download_{int(time.time())}.png"
+                dst = dl_dir / safe_name
+                if dst.exists():
+                    dst = dl_dir / f"{dst.stem}_{int(time.time() * 1000)}{dst.suffix}"
+                completionHandler(Foundation.NSURL.fileURLWithPath_(str(dst)))
+            except Exception:
+                completionHandler(None)
+
+        def webView_createWebViewWithConfiguration_forNavigationAction_windowFeatures_(
+            self, webview, configuration, navigationAction, windowFeatures
+        ):
+            try:
+                req_url = navigationAction.request().URL()
+                url_str = str(req_url.absoluteString()) if req_url else ""
+            except Exception:
+                req_url = None
+                url_str = ""
+
+            if url_str and not _mac_is_in_app_popup_url(url_str):
+                try:
+                    AppKit.NSWorkspace.sharedWorkspace().openURL_(req_url)
+                except Exception:
+                    pass
+                return None
+
+            try:
+                frame = Foundation.NSMakeRect(0.0, 0.0, 620.0, 760.0)
+                mask = (
+                    AppKit.NSWindowStyleMaskTitled
+                    | AppKit.NSWindowStyleMaskClosable
+                    | AppKit.NSWindowStyleMaskMiniaturizable
+                    | AppKit.NSWindowStyleMaskResizable
+                )
+                popup_win = AppKit.NSWindow.alloc().initWithContentRect_styleMask_backing_defer_(
+                    frame, mask, AppKit.NSBackingStoreBuffered, False
+                )
+                popup_win.setReleasedWhenClosed_(False)
+                popup_win.setTitle_("Gemini 账号验证 / 弹窗")
+                popup_win.center()
+                popup_wv = _MacGeminiWebView.alloc().initWithFrame_configuration_(frame, configuration)
+                popup_wv.setCustomUserAgent_(_MAC_SAFARI_UA)
+                popup_wv.setUIDelegate_(self)
+                popup_wv.setNavigationDelegate_(self)
+                popup_win.setContentView_(popup_wv)
+                popup_win.makeKeyAndOrderFront_(None)
+                _MAC_STATE["popup_windows"].append(popup_win)
+                return popup_wv
+            except Exception:
+                return None
+
+        def webViewDidClose_(self, webview):
+            try:
+                win = webview.window()
+                if win is not None and win in _MAC_STATE["popup_windows"]:
+                    _MAC_STATE["popup_windows"].remove(win)
+                    win.close()
+            except Exception:
+                pass
+
+        def webView_runOpenPanelWithParameters_initiatedByFrame_completionHandler_(
+            self, webview, parameters, frame, completionHandler
+        ):
+            try:
+                panel = AppKit.NSOpenPanel.openPanel()
+                panel.setCanChooseFiles_(True)
+                panel.setCanChooseDirectories_(bool(parameters.allowsDirectories()))
+                panel.setAllowsMultipleSelection_(bool(parameters.allowsMultipleSelection()))
+                if panel.runModal() == AppKit.NSModalResponseOK:
+                    completionHandler(panel.URLs())
+                else:
+                    completionHandler(None)
+            except Exception:
+                completionHandler(None)
+
+        def webView_runJavaScriptAlertPanelWithMessage_initiatedByFrame_completionHandler_(
+            self, webview, message, frame, completionHandler
+        ):
+            try:
+                alert = AppKit.NSAlert.alloc().init()
+                alert.setInformativeText_(str(message or ""))
+                alert.runModal()
+            except Exception:
+                pass
+            completionHandler()
+
+        def webView_runJavaScriptConfirmPanelWithMessage_initiatedByFrame_completionHandler_(
+            self, webview, message, frame, completionHandler
+        ):
+            ok = False
+            try:
+                alert = AppKit.NSAlert.alloc().init()
+                alert.setInformativeText_(str(message or ""))
+                alert.addButtonWithTitle_("确定")
+                alert.addButtonWithTitle_("取消")
+                ok = alert.runModal() == AppKit.NSAlertFirstButtonReturn
+            except Exception:
+                ok = False
+            completionHandler(ok)
+
+    def _mac_ensure_webview_main(nswin, target_url: str):
+        container = _mac_ensure_container_main(nswin)
+        if container is None:
+            raise RuntimeError("造梦工坊主窗口视图尚未就绪")
+        wv = _MAC_STATE.get("webview")
+        if wv is not None:
+            if wv.superview() is not container:
+                container.addSubview_positioned_relativeTo_(wv, AppKit.NSWindowAbove, _MAC_STATE.get("main_webview"))
+            ds = _MAC_STATE.get("datastore")
+            if ds is not None:
+                _mac_apply_proxy_main(ds)
+            return wv
+
+        ds = _MAC_STATE.get("datastore")
+        if ds is None:
+            if hasattr(WebKit.WKWebsiteDataStore, "dataStoreForIdentifier_"):
+                uid = Foundation.NSUUID.alloc().initWithUUIDString_(_MAC_GEMINI_STORE_UUID)
+                ds = WebKit.WKWebsiteDataStore.dataStoreForIdentifier_(uid)
+            else:
+                ds = WebKit.WKWebsiteDataStore.defaultDataStore()
+            _MAC_STATE["datastore"] = ds
+        _mac_apply_proxy_main(ds)
+
+        cfg = WebKit.WKWebViewConfiguration.alloc().init()
+        cfg.setWebsiteDataStore_(ds)
+        try:
+            cfg.preferences().setJavaScriptCanOpenWindowsAutomatically_(True)
+        except Exception:
+            pass
+        try:
+            cfg.preferences().setValue_forKey_(True, "developerExtrasEnabled")
+        except Exception:
+            pass
+
+        delegate = _MAC_STATE.get("delegate")
+        if delegate is None:
+            delegate = _MacGeminiDelegate.alloc().init()
+            _MAC_STATE["delegate"] = delegate
+
+        init_rect = Foundation.NSMakeRect(0.0, 0.0, 480.0, 680.0)
+        wv = _MacGeminiWebView.alloc().initWithFrame_configuration_(init_rect, cfg)
+        wv.setCustomUserAgent_(_MAC_SAFARI_UA)
+        wv.setNavigationDelegate_(delegate)
+        wv.setUIDelegate_(delegate)
+        wv.setAutoresizingMask_(AppKit.NSViewHeightSizable | AppKit.NSViewMaxXMargin)
+        wv.setHidden_(True)
+        container.addSubview_positioned_relativeTo_(wv, AppKit.NSWindowAbove, _MAC_STATE.get("main_webview"))
+
+        _MAC_STATE["webview"] = wv
+        _MAC_STATE["embedded"] = True
+        _MAC_STATE["url"] = target_url
+        _MAC_STATE["title"] = "Gemini"
+        req = Foundation.NSURLRequest.requestWithURL_(Foundation.NSURL.URLWithString_(target_url))
+        wv.loadRequest_(req)
+        return wv
+
+    def _mac_apply_bounds_main(
+        visible: bool,
+        x: float,
+        y: float,
+        width: float,
+        height: float,
+        target_url: str,
+        auto_launch: bool,
+    ) -> dict[str, Any]:
+        nswin = _mac_find_host_window_main()
+        if nswin is None:
+            return _mac_status_main()
+
+        wv = _MAC_STATE.get("webview")
+        if not visible or width < 80 or height < 80:
+            _MAC_STATE["visible"] = False
+            if wv is not None:
+                wv.setHidden_(True)
+            return _mac_status_main()
+
+        if wv is None and auto_launch:
+            wv = _mac_ensure_webview_main(nswin, target_url)
+        elif wv is not None:
+            container = _mac_ensure_container_main(nswin)
+            if container is not None and wv.superview() is not container:
+                container.addSubview_positioned_relativeTo_(wv, AppKit.NSWindowAbove, _MAC_STATE.get("main_webview"))
+            ds = _MAC_STATE.get("datastore")
+            if ds is not None:
+                _mac_apply_proxy_main(ds)
+            if target_url and target_url != _MAC_STATE.get("url") and target_url != DEFAULT_GEMINI_URL:
+                _MAC_STATE["url"] = target_url
+                req = Foundation.NSURLRequest.requestWithURL_(Foundation.NSURL.URLWithString_(target_url))
+                wv.loadRequest_(req)
+
+        if wv is not None:
+            container = _MAC_STATE.get("container") or nswin.contentView()
+            if container is not None:
+                cbounds = container.bounds()
+                cv_h = float(cbounds.size.height)
+                fw = max(80.0, float(width))
+                fh = max(80.0, float(height))
+                fx = max(0.0, float(x))
+                fy = float(y) if container.isFlipped() else max(0.0, cv_h - float(y) - fh)
+                wv.setFrame_(Foundation.NSMakeRect(fx, fy, fw, fh))
+                wv.setHidden_(False)
+                _MAC_STATE["embedded"] = True
+                _MAC_STATE["visible"] = True
+                _MAC_STATE["slot_css"] = (fx, float(y), fw, fh)
+        return _mac_status_main()
+
+    def _mac_detach_main() -> dict[str, Any]:
+        for pw in list(_MAC_STATE.get("popup_windows") or []):
+            try:
+                pw.close()
+            except Exception:
+                pass
+        _MAC_STATE["popup_windows"] = []
+        wv = _MAC_STATE.get("webview")
+        if wv is not None:
+            try:
+                wv.setNavigationDelegate_(None)
+                wv.setUIDelegate_(None)
+                wv.loadHTMLString_baseURL_("", None)
+                wv.removeFromSuperview()
+            except Exception:
+                pass
+        _MAC_STATE["webview"] = None
+        _MAC_STATE["embedded"] = False
+        _MAC_STATE["visible"] = False
+        _MAC_STATE["title"] = ""
+        _MAC_STATE["last_error"] = ""
+        return _mac_status_main()
+
+    def _mac_focus_main() -> dict[str, Any]:
+        nswin = _mac_find_host_window_main()
+        wv = _MAC_STATE.get("webview")
+        if nswin is not None and wv is not None and _MAC_STATE.get("visible"):
+            try:
+                AppKit.NSApplication.sharedApplication().activateIgnoringOtherApps_(True)
+                nswin.makeKeyAndOrderFront_(None)
+                nswin.makeFirstResponder_(wv)
+                return {"ok": True, "focused": True, "title": str(_MAC_STATE.get("title") or "Gemini")}
+            except Exception:
+                pass
+        return {"ok": False, "focused": False, "title": ""}
+
+    def _mac_reload_main() -> dict[str, Any]:
+        wv = _MAC_STATE.get("webview")
+        ds = _MAC_STATE.get("datastore")
+        if ds is not None:
+            _MAC_STATE["applied_proxy"] = None
+            _mac_apply_proxy_main(ds)
+        if wv is not None:
+            try:
+                if wv.URL() is not None and str(wv.URL().absoluteString() or "").startswith("http"):
+                    wv.reload_(None)
+                else:
+                    u = str(_MAC_STATE.get("url") or DEFAULT_GEMINI_URL)
+                    wv.loadRequest_(Foundation.NSURLRequest.requestWithURL_(Foundation.NSURL.URLWithString_(u)))
+            except Exception:
+                pass
+        return _mac_status_main()
+
+    def _mac_status_main() -> dict[str, Any]:
+        nswin = _mac_find_host_window_main()
+        wv = _MAC_STATE.get("webview")
+        is_emb = bool(wv is not None and wv.superview() is not None)
+        is_vis = bool(is_emb and _MAC_STATE.get("visible") and not wv.isHidden())
+        title = str(_MAC_STATE.get("title") or "")
+        cur_url = str(_MAC_STATE.get("url") or DEFAULT_GEMINI_URL)
+        if is_emb and wv is not None:
+            try:
+                t = str(wv.title() or "")
+                if t:
+                    title = t
+                    _MAC_STATE["title"] = t
+                u = str(wv.URL().absoluteString()) if wv.URL() else ""
+                if u.startswith("http"):
+                    cur_url = u
+                    _MAC_STATE["url"] = u
+            except Exception:
+                pass
+        _, bpath = find_native_browser()
+        return {
+            "available": True,
+            "platformSupported": nswin is not None,
+            "embedMode": "wkwebview",
+            "browserName": "macOS 原生 WebKit",
+            "browserPath": bpath,
+            "embedded": is_emb,
+            "visible": is_vis,
+            "attachedExisting": False,
+            "geminiTitle": title,
+            "existingCandidateTitle": "",
+            "url": cur_url,
+            "proxyUsed": str(_MAC_STATE.get("applied_proxy") or ""),
+            "lastError": str(_MAC_STATE.get("last_error") or ""),
+            "docked": bool(is_emb or _STATE.get("docked")),
+            "geminiWindowFound": is_emb,
+        }
+
+
+# ---------------------------------------------------------------------------
+# Public Single-Window Native Chrome / macOS WKWebView Embed API
 # ---------------------------------------------------------------------------
 
 def embed_status() -> dict[str, Any]:
+    if sys.platform == "darwin" and _MAC_COCOA_OK and _mac_cocoa_loop_active():
+        try:
+            st = _mac_run_on_main(_mac_status_main)
+            if isinstance(st, dict):
+                return st
+        except Exception:
+            pass
     with _LOCK:
         bname, bpath = find_native_browser()
         g_hwnd = int(_STATE.get("gemini_hwnd") or 0)
@@ -604,6 +1221,7 @@ def embed_status() -> dict[str, Any]:
         return {
             "available": bool(bpath),
             "platformSupported": sys.platform == "win32",
+            "embedMode": "win32_chrome" if sys.platform == "win32" else "external",
             "browserName": bname,
             "browserPath": bpath,
             "embedded": bool(_STATE.get("embedded") and g_hwnd),
@@ -672,6 +1290,17 @@ def sync_embed_bounds(
     auto_launch: bool = False,
 ) -> dict[str, Any]:
     """Pixel-lock the embedded genuine Chrome window onto Dreamcraft Studio's left-pane div."""
+    if sys.platform == "darwin" and _MAC_COCOA_OK and _mac_cocoa_loop_active():
+        target_url = (url or "").strip() or str(_MAC_STATE.get("url") or DEFAULT_GEMINI_URL)
+        if not target_url.startswith("https://"):
+            target_url = DEFAULT_GEMINI_URL
+        st = _mac_run_on_main(
+            lambda: _mac_apply_bounds_main(
+                bool(visible), float(x), float(y), float(width), float(height), target_url, bool(auto_launch)
+            )
+        )
+        return {"ok": True, **(st if isinstance(st, dict) else embed_status())}
+
     if sys.platform != "win32":
         if visible and auto_launch:
             return open_and_dock_gemini(url=url)
@@ -782,7 +1411,10 @@ def attach_existing_gemini_window(
 
 
 def detach_gemini_embed(*, close_spawned: bool = True) -> dict[str, Any]:
-    """Cleanly restore an attached user window (or close our spawned Chrome --app window)."""
+    """Cleanly restore an attached user window (or close our spawned Chrome --app / macOS WKWebView)."""
+    if sys.platform == "darwin" and _MAC_COCOA_OK and _mac_cocoa_loop_active():
+        st = _mac_run_on_main(_mac_detach_main)
+        return {"ok": True, **(st if isinstance(st, dict) else embed_status())}
     with _LOCK:
         _STATE["sync_stop"].set()
         g_hwnd = int(_STATE.get("gemini_hwnd") or 0)
@@ -814,8 +1446,23 @@ def shutdown_gemini_embed() -> None:
         pass
 
 
+def reload_gemini_embed() -> dict[str, Any]:
+    """Reload the embedded Gemini WebView (macOS) and refresh proxy config."""
+    if sys.platform == "darwin" and _MAC_COCOA_OK and _mac_cocoa_loop_active():
+        st = _mac_run_on_main(_mac_reload_main)
+        return {"ok": True, **(st if isinstance(st, dict) else embed_status())}
+    return {"ok": True, **embed_status()}
+
+
 def focus_gemini_window() -> dict[str, Any]:
-    """Bring the embedded (or open) Chrome Gemini window into keyboard focus so Ctrl+V lands right in it."""
+    """Bring the embedded (or open) Gemini window into keyboard focus so Cmd/Ctrl+V lands right in it."""
+    if sys.platform == "darwin" and _MAC_COCOA_OK and _mac_cocoa_loop_active():
+        try:
+            res = _mac_run_on_main(_mac_focus_main)
+            if isinstance(res, dict) and res.get("focused"):
+                return res
+        except Exception:
+            pass
     with _LOCK:
         if sys.platform == "win32":
             g_hwnd = int(_STATE.get("gemini_hwnd") or 0)

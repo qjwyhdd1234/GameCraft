@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   Copy,
   Download,
+  ExternalLink,
   Globe,
   ImagePlus,
   Loader2,
@@ -9,6 +10,7 @@ import {
   MessageSquare,
   PanelRightOpen,
   Play,
+  RotateCw,
   Send,
   Sparkles,
   Unlink,
@@ -72,12 +74,15 @@ export const GeminiWebPane: React.FC<Props> = ({
   const [embedState, setEmbedState] = useState<{
     available: boolean;
     platformSupported: boolean;
+    embedMode?: string;
     browserName: string;
     embedded: boolean;
     visible: boolean;
     attachedExisting: boolean;
     geminiTitle: string;
     existingCandidateTitle: string;
+    proxyUsed?: string;
+    lastError?: string;
   } | null>(null);
   const [busy, setBusy] = useState(false);
   const [ingestBusy, setIngestBusy] = useState(false);
@@ -184,12 +189,15 @@ export const GeminiWebPane: React.FC<Props> = ({
           setEmbedState((prev) => ({
             available: prev?.available ?? true,
             platformSupported: prev?.platformSupported ?? true,
+            embedMode: st.embedMode || prev?.embedMode,
             browserName: st.browserName || prev?.browserName || "Google Chrome",
             embedded: st.embedded,
             visible: st.visible,
             attachedExisting: st.attachedExisting,
             geminiTitle: st.geminiTitle,
             existingCandidateTitle: st.existingCandidateTitle,
+            proxyUsed: st.proxyUsed ?? prev?.proxyUsed,
+            lastError: st.lastError ?? prev?.lastError,
           }));
         } catch (err: any) {
           const msg = err?.message || "内嵌原生 Chrome 启动失败";
@@ -293,10 +301,17 @@ export const GeminiWebPane: React.FC<Props> = ({
     setBusy(true);
     try {
       const wasAttached = Boolean(embedState?.attachedExisting);
+      const wasMacNative = embedState?.embedMode === "wkwebview";
       await api.detachGeminiEmbed(true);
       const st = await api.getGeminiEmbedStatus();
       setEmbedState(st);
-      onToast(wasAttached ? "已分离并还原你的原浏览器窗口" : "已关闭内嵌的 Chrome Gemini 窗口");
+      onToast(
+        wasAttached
+          ? "已分离并还原你的原浏览器窗口"
+          : wasMacNative
+            ? "已关闭内嵌的原生 Gemini 视图"
+            : "已关闭内嵌的 Chrome Gemini 窗口"
+      );
     } catch (err: any) {
       onToast(err?.message || "分离失败");
     } finally {
@@ -341,6 +356,24 @@ export const GeminiWebPane: React.FC<Props> = ({
     }
   };
 
+  const handleReload = async () => {
+    try {
+      await api.reloadGeminiEmbed();
+      onToast("已刷新内嵌 Gemini 网页（并同步最新代理设置）");
+    } catch (err: any) {
+      onToast(err?.message || "刷新失败");
+    }
+  };
+
+  const handleOpenExternalChrome = async () => {
+    try {
+      await api.openGeminiDock({ url: activeSession?.gemini_web_url || DEFAULT_GEMINI_URL });
+      onToast("已在外部 Chrome 打开 Gemini 网页");
+    } catch (err: any) {
+      onToast(err?.message || "打开外部 Chrome 失败");
+    }
+  };
+
   const tunnelOk = Boolean(mcpStatus?.tunnel?.running && mcpStatus?.tunnel?.origin);
   const mcpConnected = Boolean(
     (mcpStatus?.recentCalls?.length || 0) > 0 ||
@@ -352,6 +385,7 @@ export const GeminiWebPane: React.FC<Props> = ({
   const embedded = Boolean(embedState?.embedded);
   const platformEmbedSupported = embedState ? Boolean(embedState.platformSupported) : true;
   const hasExistingCand = Boolean(embedState?.existingCandidateTitle);
+  const isMacNative = embedState?.embedMode === "wkwebview";
 
   const handleNativeDrop = (e: React.DragEvent) => {
     e.preventDefault();
@@ -408,6 +442,17 @@ export const GeminiWebPane: React.FC<Props> = ({
         </div>
 
         <div style={{ display: "flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
+          {embedded && isMacNative && (
+            <button
+              type="button"
+              className="btn btn-ghost btn-icon sm"
+              disabled={busy}
+              onClick={handleReload}
+              title="刷新内嵌 Gemini 网页（重新检测本机代理）"
+            >
+              <RotateCw size={10} />
+            </button>
+          )}
           {embedded ? (
             <button
               type="button"
@@ -417,7 +462,9 @@ export const GeminiWebPane: React.FC<Props> = ({
               title={
                 embedState?.attachedExisting
                   ? "分离并还原你原来的浏览器窗口"
-                  : "关闭当前内嵌的 Chrome Gemini 窗口"
+                  : isMacNative
+                    ? "关闭当前内嵌的原生 Gemini 视图"
+                    : "关闭当前内嵌的 Chrome Gemini 窗口"
               }
             >
               <Unlink size={10} /> 分离
@@ -439,7 +486,11 @@ export const GeminiWebPane: React.FC<Props> = ({
             type="button"
             className="btn btn-ghost btn-xs"
             onClick={onSyncTextToGemini}
-            title="复制最新项目进度与 3D 锚点并聚焦左侧 Gemini（直接 Ctrl+V）"
+            title={
+              isMacNative
+                ? "复制最新项目进度与 3D 锚点并聚焦左侧 Gemini（直接 ⌘V）"
+                : "复制最新项目进度与 3D 锚点并聚焦左侧 Gemini（直接 Ctrl+V）"
+            }
           >
             <Send size={10} /> 同步
           </button>
@@ -492,9 +543,13 @@ export const GeminiWebPane: React.FC<Props> = ({
         ) : embedded ? (
           <div className="gemini-web-placeholder">
             <Loader2 size={20} className="spin" color="var(--accent)" />
-            <div style={{ fontWeight: 600, fontSize: 13 }}>原生 Chrome Gemini 已无缝嵌合在本窗左侧</div>
+            <div style={{ fontWeight: 600, fontSize: 13 }}>
+              {isMacNative ? "原生 Gemini 网页已无缝嵌合在本窗左侧" : "原生 Chrome Gemini 已无缝嵌合在本窗左侧"}
+            </div>
             <div style={{ fontSize: 11.5, color: "var(--ink-3)", textAlign: "center", maxWidth: 300 }}>
-              拖动中间分栏线或窗口标题栏会实时随动；发消息、登录与 MCP 完全走本机真浏览器。
+              {isMacNative
+                ? "与主窗口一体随动，零双标题栏与层级遮挡；支持 ⌘V 粘贴图文与下载自动入画布。"
+                : "拖动中间分栏线或窗口标题栏会实时随动；发消息、登录与 MCP 完全走本机真浏览器。"}
             </div>
           </div>
         ) : !platformEmbedSupported ? (
@@ -534,10 +589,18 @@ export const GeminiWebPane: React.FC<Props> = ({
           <div className="gemini-web-fallback" style={{ maxWidth: 340 }}>
             <Sparkles size={24} color="var(--accent)" />
             <div style={{ fontWeight: 600, fontSize: 14, textAlign: "center" }}>
-              单窗口原生嵌合真 Chrome Gemini
+              {isMacNative ? "macOS 单窗口原生内嵌 Gemini 网页" : "单窗口原生嵌合真 Chrome Gemini"}
             </div>
             <div style={{ fontSize: 12, color: "var(--ink-2)", textAlign: "center", lineHeight: 1.6 }}>
-              直接把你本机的<strong>真 Chrome / Chromium</strong> 裁掉边框无缝嵌进当前窗口左侧：零 Electron 风控、发消息 100% 正常、与右侧画布同窗一体。
+              {isMacNative ? (
+                <>
+                  直接在本窗口左侧嵌入 <strong>macOS 原生 WebKit</strong> 独立持久化视图：零双标题栏、零遮挡、自动继承本机代理、与右侧画布同窗一体。
+                </>
+              ) : (
+                <>
+                  直接把你本机的<strong>真 Chrome / Chromium</strong> 裁掉边框无缝嵌进当前窗口左侧：零 Electron 风控、发消息 100% 正常、与右侧画布同窗一体。
+                </>
+              )}
             </div>
 
             {errorMsg && <div className="mcp-gw-err" style={{ width: "100%" }}>{errorMsg}</div>}
@@ -569,8 +632,20 @@ export const GeminiWebPane: React.FC<Props> = ({
                 onClick={() => void pushBounds({ forceLaunch: true })}
               >
                 {busy ? <Loader2 size={12} className="spin" /> : <Play size={11} />}
-                在本窗口启动全新真 Chrome Gemini
+                {isMacNative ? "在本窗口启动原生内嵌 Gemini" : "在本窗口启动全新真 Chrome Gemini"}
               </button>
+
+              {isMacNative && (
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  style={{ justifyContent: "center" }}
+                  disabled={busy}
+                  onClick={handleOpenExternalChrome}
+                >
+                  <ExternalLink size={11} /> 改在外部 Chrome 独立窗口打开
+                </button>
+              )}
 
               <button
                 type="button"

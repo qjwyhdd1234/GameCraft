@@ -1214,18 +1214,36 @@ def copy_handoff_to_os_clipboard(image_path: str = "", text: str = "", *, copy_m
                     copied_image = False
         elif sys.platform == "darwin":
             try:
-                script = f'set the clipboard to (read (POSIX file "{str(img_p)}") as «class PNGf»)'
-                cp = subprocess.run(["osascript", "-e", script], capture_output=True, timeout=6)
-                copied_image = cp.returncode == 0
+                import io as _io
+                import AppKit  # type: ignore
+                import Foundation  # type: ignore
+
+                raw_png = img_p.read_bytes()
+                if img_p.suffix.lower() != ".png":
+                    from PIL import Image as _PilImage
+
+                    buf = _io.BytesIO()
+                    _PilImage.open(img_p).convert("RGBA").save(buf, format="PNG")
+                    raw_png = buf.getvalue()
+                pb = AppKit.NSPasteboard.generalPasteboard()
+                pb.clearContents()
+                ns_data = Foundation.NSData.dataWithBytes_length_(raw_png, len(raw_png))
+                copied_image = bool(pb.setData_forType_(ns_data, AppKit.NSPasteboardTypePNG))
             except Exception:
-                copied_image = False
+                try:
+                    script = f'set the clipboard to (read (POSIX file "{str(img_p)}") as «class PNGf»)'
+                    cp = subprocess.run(["osascript", "-e", script], capture_output=True, timeout=6)
+                    copied_image = cp.returncode == 0
+                except Exception:
+                    copied_image = False
     if text and (mode == "text" or not copied_image):
         try:
             if sys.platform == "win32":
                 copied_text = _win32_set_clipboard_text(text)
             elif sys.platform == "darwin":
-                subprocess.run(["pbcopy"], input=text.encode("utf-8"), capture_output=True, timeout=5)
-                copied_text = True
+                utf8_env = {**os.environ, "LANG": "en_US.UTF-8", "LC_CTYPE": "UTF-8"}
+                cp = subprocess.run(["pbcopy"], input=text.encode("utf-8"), capture_output=True, timeout=5, env=utf8_env)
+                copied_text = cp.returncode == 0
         except Exception:
             copied_text = False
     return {"copiedImage": copied_image, "copiedText": copied_text}

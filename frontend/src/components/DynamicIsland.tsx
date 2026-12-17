@@ -26,6 +26,7 @@ import {
   Sparkles,
   Square,
   Sun,
+  UserRound,
   Users,
   Volume2,
   Wifi,
@@ -44,6 +45,7 @@ import type {
   VoiceLiveSuggestion,
   VoiceRealtimeEngineKind,
   VoiceSafetyPolicy,
+  CockpitAccountsResponse,
 } from "../types";
 import type { NativeVoiceController } from "../hooks/useNativeVoice";
 import { GameCraftMark } from "./GameCraftMark";
@@ -67,6 +69,8 @@ export interface DynamicIslandProps {
   onOpenProxy: () => void;
   mcpStatus: McpGatewayStatus | null;
   onOpenMcp: (tab?: "gemini" | "voice") => void;
+  cockpitAccounts?: CockpitAccountsResponse | null;
+  onOpenCockpit?: () => void;
   // Voice Co-Pilot (External + Built-In Native Realtime Voice)
   voiceStatus?: VoiceAgentStatus | null;
   voiceLiveStatus?: VoiceLiveStatus | null;
@@ -165,6 +169,8 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
   onOpenProxy,
   mcpStatus,
   onOpenMcp,
+  cockpitAccounts,
+  onOpenCockpit,
   voiceStatus,
   voiceLiveStatus,
   voiceLiveSuggestion,
@@ -1122,6 +1128,24 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
                           <Mic size={11} />
                           <span>{voiceExternal ? "语音中" : "语音口"}</span>
                         </button>
+                        {onOpenCockpit && (
+                          <button
+                            type="button"
+                            className={`di-conn-chip ${cockpitAccounts?.running ? "ok" : ""}`}
+                            onClick={() => {
+                              onClose();
+                              onOpenCockpit();
+                            }}
+                            title={
+                              cockpitAccounts?.running
+                                ? `Antigravity 当前账号：${cockpitAccounts.currentEmail || "已连接"}（点击切换）`
+                                : "通过 Cockpit Tools 一键切换 Antigravity 账号"
+                            }
+                          >
+                            <UserRound size={11} />
+                            <span>切号</span>
+                          </button>
+                        )}
                       </div>
                     </div>
                   </div>

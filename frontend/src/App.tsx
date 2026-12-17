@@ -23,6 +23,7 @@ import type { DreamcraftDragItem } from "./dragBridge";
 import { BoardCanvasPane } from "./components/BoardCanvasPane";
 import { BuildsDrawer } from "./components/BuildsDrawer";
 import { ChatPane } from "./components/ChatPane";
+import { CockpitAccountPopover } from "./components/CockpitAccountPopover";
 import { CommandPalette } from "./components/CommandPalette";
 import { DiffReviewPane } from "./components/DiffReviewPane";
 import { DynamicIsland } from "./components/DynamicIsland";
@@ -48,6 +49,7 @@ import type {
   AppConfig,
   AttachedPickDraft,
   ChatMessage,
+  CockpitAccountsResponse,
   DestroyFxEvent,
   DestroyFxItem,
   EffortLevel,
@@ -221,6 +223,8 @@ export default function App() {
   const [voiceLiveStatus, setVoiceLiveStatus] = useState<VoiceLiveStatus | null>(null);
   const [voiceLiveSuggestion, setVoiceLiveSuggestion] = useState<VoiceLiveSuggestion | null>(null);
   const suggestionTimerRef = useRef<number | null>(null);
+  const [cockpitAccounts, setCockpitAccounts] = useState<CockpitAccountsResponse | null>(null);
+  const [showCockpitPopover, setShowCockpitPopover] = useState(false);
   const [showMapWizard, setShowMapWizard] = useState(false);
   const [mapDirector, setMapDirector] = useState<MapDirectorState | null>(null);
   const [captureTrigger, setCaptureTrigger] = useState(0);
@@ -681,6 +685,7 @@ export default function App() {
     refreshCatalog(false);
     refreshStudio();
     refreshProxyStatus();
+    api.getCockpitAccounts().then(setCockpitAccounts).catch(() => {});
     const timer = setInterval(refreshStudio, 9000);
     const proxyTimer = setInterval(refreshProxyStatus, 25000);
     const onPyReady = () => {
@@ -2068,6 +2073,8 @@ export default function App() {
               setMcpPopoverTab(tab || "gemini");
               setShowMcpPopover(true);
             }}
+            cockpitAccounts={cockpitAccounts}
+            onOpenCockpit={() => setShowCockpitPopover(true)}
             voiceStatus={voiceStatus}
             voiceLiveStatus={voiceLiveStatus}
             voiceLiveSuggestion={voiceLiveSuggestion}
@@ -2180,6 +2187,7 @@ export default function App() {
             onToggle={() => {
               setShowProxyPopover((v) => !v);
               setShowMcpPopover(false);
+              setShowCockpitPopover(false);
               setShowFleetPopover(false);
               setShowUsagePopover(false);
               setShowAdvancedStatus(false);
@@ -2202,6 +2210,7 @@ export default function App() {
             onToggle={() => {
               setShowMcpPopover((v) => !v);
               setShowProxyPopover(false);
+              setShowCockpitPopover(false);
               setShowFleetPopover(false);
               setShowUsagePopover(false);
               setShowAdvancedStatus(false);
@@ -2218,6 +2227,29 @@ export default function App() {
               if (next.activeProposal !== undefined) {
                 setActiveVoiceProposal(next.activeProposal || null);
               }
+            }}
+            onToast={showToast}
+          />
+
+          <CockpitAccountPopover
+            status={cockpitAccounts}
+            placement="island"
+            hideTrigger
+            open={showCockpitPopover}
+            onToggle={() => {
+              setShowCockpitPopover((v) => !v);
+              setShowProxyPopover(false);
+              setShowMcpPopover(false);
+              setShowFleetPopover(false);
+              setShowUsagePopover(false);
+              setShowAdvancedStatus(false);
+              setShowBrandMenu(false);
+            }}
+            onClose={() => setShowCockpitPopover(false)}
+            onStatusChange={setCockpitAccounts}
+            onAfterSwitch={() => {
+              refreshUsage(true);
+              refreshCatalog(true);
             }}
             onToast={showToast}
           />
@@ -2307,16 +2339,28 @@ export default function App() {
                   <div>Claude Code：{usageSnap?.claude?.installed ? "已就绪" : "未安装"}</div>
                   <div>CC Switch：{usageSnap?.ccSwitchCount || 0} 条中转通道</div>
                 </div>
-                <button
-                  className="btn btn-sm"
-                  style={{ justifyContent: "center" }}
-                  onClick={() => {
-                    setShowUsagePopover(false);
-                    setShowSettings(true);
-                  }}
-                >
-                  管理通道与设置
-                </button>
+                <div style={{ display: "flex", gap: 6 }}>
+                  <button
+                    className="btn btn-sm"
+                    style={{ flex: 1, justifyContent: "center" }}
+                    onClick={() => {
+                      setShowUsagePopover(false);
+                      setShowCockpitPopover(true);
+                    }}
+                  >
+                    切换 AGY 账号
+                  </button>
+                  <button
+                    className="btn btn-sm"
+                    style={{ flex: 1, justifyContent: "center" }}
+                    onClick={() => {
+                      setShowUsagePopover(false);
+                      setShowSettings(true);
+                    }}
+                  >
+                    管理通道与设置
+                  </button>
+                </div>
               </div>
             </div>
           )}
@@ -2481,6 +2525,7 @@ export default function App() {
                   showMapWizard ||
                   showMcpPopover ||
                   showProxyPopover ||
+                  showCockpitPopover ||
                   showFleetPopover ||
                   showUsagePopover ||
                   showAdvancedStatus ||
@@ -2510,6 +2555,7 @@ export default function App() {
                 onOpenMcpPopover={() => {
                   setShowMcpPopover(true);
                   setShowProxyPopover(false);
+                  setShowCockpitPopover(false);
                   setShowFleetPopover(false);
                   setShowUsagePopover(false);
                 }}
