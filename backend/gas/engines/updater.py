@@ -829,14 +829,18 @@ class UpdateManager:
         elif apply_mode == "windows_zip" and sys.platform == "win32" and staged_dir is not None and staged_dir.is_dir():
             exe_path = Path(sys.executable).resolve()
             install_dir = exe_path.parent
-            # Locate root containing 造梦工坊.exe inside staged zip; refuse to overwrite binary dir with source zip!
+            # Locate root containing GameCraft.exe / 造梦工坊.exe inside staged zip; refuse to overwrite binary dir with source zip!
             src_root: Path | None = None
+            target_exe_name = exe_path.name
             for cand_exe in staged_dir.rglob("*.exe"):
-                if "造梦工坊" in cand_exe.name or "dreamcraft" in cand_exe.name.lower():
+                low_name = cand_exe.name.lower()
+                if "gamecraft" in low_name or "造梦工坊" in cand_exe.name or "dreamcraft" in low_name:
                     src_root = cand_exe.parent
+                    target_exe_name = cand_exe.name
                     break
             if src_root is None:
-                return {"ok": False, "error": "解压后的更新包不含可执行文件（造梦工坊.exe），已中止覆盖以保护当前程序。"}
+                return {"ok": False, "error": "解压后的更新包不含可执行文件（GameCraft.exe），已中止覆盖以保护当前程序。"}
+            next_exe_path = install_dir / target_exe_name
             bat = UPDATES_DIR / "apply_win_update.cmd"
             bat.write_text(
                 "\r\n".join(
@@ -847,7 +851,7 @@ class UpdateManager:
                         f'tasklist /FI "PID eq {pid}" 2>nul | find "{pid}" >nul',
                         "if not errorlevel 1 (ping -n 2 127.0.0.1 >nul & goto waitloop)",
                         f'robocopy "{src_root}" "{install_dir}" /E /R:4 /W:1 /NFL /NDL /NJH /NJS >nul',
-                        f'start "" "{exe_path}"',
+                        f'start "" "{next_exe_path}"',
                     ]
                 )
                 + "\r\n",

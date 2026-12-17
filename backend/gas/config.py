@@ -174,6 +174,7 @@ def default_config() -> dict[str, Any]:
         },
         "mcpGateway": {
             "autoStart": False,
+            "keepTunnelAlive": True,
             "port": 47891,
             "authMode": "secret_url",
             "permissionMode": "auto",

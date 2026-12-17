@@ -46,7 +46,19 @@ from .studio_bridge import StudioBridge
 BroadcastFn = Callable[[dict[str, Any]], Awaitable[None]]
 
 _SECRET_FILE = APP_DATA_DIR / "mcp_gateway_secret.json"
+_OAUTH_STATE_FILE = APP_DATA_DIR / "mcp_oauth_state.json"
+_TUNNEL_STATE_FILE = APP_DATA_DIR / "mcp_tunnel_daemon.json"
+_TUNNEL_LOG_FILE = APP_DATA_DIR / "mcp_tunnel.log"
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+_DETACHED_FLAGS = (
+    (
+        getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        | getattr(subprocess, "DETACHED_PROCESS", 0)
+        | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    )
+    if os.name == "nt"
+    else 0
+)
 _TUNNEL_URL_RE = re.compile(rb"https://[a-z0-9-]+\.trycloudflare\.com")
 _GOOGLE_OAUTH_HOSTS = {
     "oauth-redirect.googleusercontent.com",
@@ -188,35 +200,228 @@ def _probe_cloudflared_ready(metrics_port: int, timeout: float = 1.5) -> bool:
                 pass
 
 
+def _is_cloudflared_pid_alive(pid: int) -> bool:
+    """Fast check (<1ms on Windows) verifying PID is alive AND belongs to cloudflared (guards PID reuse)."""
+    if not pid or pid <= 0:
+        return False
+    if sys.platform == "win32":
+        import ctypes
+        from ctypes import wintypes
+
+        k32 = ctypes.windll.kernel32
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        STILL_ACTIVE = 259
+        k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        k32.OpenProcess.restype = wintypes.HANDLE
+        k32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        k32.GetExitCodeProcess.restype = wintypes.BOOL
+        k32.QueryFullProcessImageNameW.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)]
+        k32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.CloseHandle.restype = wintypes.BOOL
+
+        h = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+        if not h:
+            return False
+        try:
+            code = wintypes.DWORD(0)
+            if not k32.GetExitCodeProcess(h, ctypes.byref(code)) or code.value != STILL_ACTIVE:
+                return False
+            buf = ctypes.create_unicode_buffer(512)
+            size = wintypes.DWORD(512)
+            if k32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)):
+                return "cloudflared" in Path(buf.value).name.lower()
+            return True
+        finally:
+            k32.CloseHandle(h)
+
+    try:
+        os.kill(int(pid), 0)
+    except OSError:
+        return False
+    try:
+        cp = subprocess.run(["ps", "-p", str(int(pid)), "-o", "comm="], capture_output=True, text=True, timeout=1.5)
+        if cp.returncode == 0 and cp.stdout.strip():
+            return "cloudflared" in cp.stdout.strip().lower()
+    except Exception:
+        pass
+    return True
+
+
+def _terminate_cloudflared_pid(pid: int) -> None:
+    if not pid or pid <= 0 or not _is_cloudflared_pid_alive(pid):
+        return
+    if sys.platform == "win32":
+        import ctypes
+        from ctypes import wintypes
+
+        k32 = ctypes.windll.kernel32
+        k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        k32.OpenProcess.restype = wintypes.HANDLE
+        k32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+        k32.TerminateProcess.restype = wintypes.BOOL
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.CloseHandle.restype = wintypes.BOOL
+        h = k32.OpenProcess(0x0001, False, int(pid))  # PROCESS_TERMINATE
+        if h:
+            try:
+                k32.TerminateProcess(h, 0)
+            finally:
+                k32.CloseHandle(h)
+        return
+    import signal
+
+    try:
+        os.kill(int(pid), signal.SIGTERM)
+        for _ in range(10):
+            if not _is_cloudflared_pid_alive(pid):
+                return
+            time.sleep(0.1)
+        os.kill(int(pid), signal.SIGKILL)
+    except OSError:
+        pass
+
+
 # ---------------------------------------------------------------------------
-# Cloudflared Tunnel Manager
+# Cloudflared Tunnel Manager (Detached Persistent Daemon Support)
 # ---------------------------------------------------------------------------
 
 class CloudflaredManager:
-    """Manages an optional Cloudflare Quick or Named Tunnel forwarding ONLY to the isolated MCP port."""
+    """Manages a Cloudflare Quick or Named Tunnel forwarding ONLY to the isolated MCP port.
 
-    def __init__(self) -> None:
+    Runs ``cloudflared`` detached with file-backed logging so closing & reopening Dreamcraft Studio
+    keeps the EXACT same ``trycloudflare.com`` URL and Gemini MCP connection alive with zero re-pairing.
+    """
+
+    def __init__(self, state_path: Path | None = None, log_path: Path | None = None) -> None:
         self._lock = threading.RLock()
+        self._state_path = state_path or _TUNNEL_STATE_FILE
+        self._log_path = log_path or _TUNNEL_LOG_FILE
         self._proc: subprocess.Popen[bytes] | None = None
+        self._external_pid: int = 0
+        self._adopted: bool = False
         self._origin: str = ""
         self._mode: str = "none"  # none | quick | named
         self._metrics_port: int = 0
+        self._mcp_port: int = 0
         self._last_error: str = ""
         self._started_at: float = 0.0
 
+    def _read_daemon_state(self) -> dict[str, Any]:
+        try:
+            if self._state_path.is_file():
+                data = json.loads(self._state_path.read_text(encoding="utf-8"))
+                return data if isinstance(data, dict) else {}
+        except (OSError, ValueError):
+            pass
+        return {}
+
+    def _write_daemon_state(self, payload: dict[str, Any]) -> None:
+        try:
+            self._state_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self._state_path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+            tmp.replace(self._state_path)
+        except OSError:
+            pass
+
+    def _clear_daemon_state(self) -> None:
+        try:
+            self._state_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    def _is_alive_locked(self) -> bool:
+        if self._proc is not None:
+            if self._proc.poll() is None:
+                return True
+            self._proc = None
+        if self._external_pid > 0:
+            if _is_cloudflared_pid_alive(self._external_pid):
+                return True
+            self._external_pid = 0
+        return False
+
+    def has_live_daemon(self, expected_mcp_port: int) -> bool:
+        """Return True if a detached cloudflared daemon for this port is already running on disk."""
+        data = self._read_daemon_state()
+        pid = int(data.get("pid") or 0)
+        mport = int(data.get("metricsPort") or 0)
+        port = int(data.get("mcpPort") or 0)
+        orig = str(data.get("origin") or "")
+        return bool(
+            pid > 0
+            and port == int(expected_mcp_port)
+            and orig.startswith("https://")
+            and _is_cloudflared_pid_alive(pid)
+            and (not mport or _probe_cloudflared_ready(mport, timeout=1.0))
+        )
+
+    def adopt_existing(
+        self,
+        expected_mcp_port: int,
+        *,
+        desired_mode: str = "",
+        expected_named_origin: str = "",
+    ) -> bool:
+        """Instantly re-attach (<20ms) to an already-running detached cloudflared daemon."""
+        with self._lock:
+            if self._is_alive_locked() and self._mcp_port == int(expected_mcp_port) and self._origin:
+                if desired_mode and self._mode != desired_mode:
+                    return False
+                if desired_mode == "named" and expected_named_origin and self._origin != expected_named_origin.rstrip("/"):
+                    return False
+                return True
+
+            data = self._read_daemon_state()
+            pid = int(data.get("pid") or 0)
+            mport = int(data.get("metricsPort") or 0)
+            port = int(data.get("mcpPort") or 0)
+            orig = str(data.get("origin") or "").rstrip("/")
+            mode = str(data.get("mode") or "quick")
+            started_at = float(data.get("startedAt") or time.time())
+
+            if not (pid > 0 and port == int(expected_mcp_port) and orig.startswith("https://")):
+                return False
+            if desired_mode and mode != desired_mode:
+                return False
+            if desired_mode == "named" and expected_named_origin and orig != expected_named_origin.rstrip("/"):
+                return False
+            if not _is_cloudflared_pid_alive(pid):
+                self._clear_daemon_state()
+                return False
+            if mport and not _probe_cloudflared_ready(mport, timeout=1.2):
+                return False
+
+            self._proc = None
+            self._external_pid = pid
+            self._adopted = True
+            self._origin = orig
+            self._mode = mode
+            self._metrics_port = mport
+            self._mcp_port = port
+            self._started_at = started_at
+            self._last_error = ""
+            return True
+
     def status(self) -> dict[str, Any]:
         with self._lock:
-            alive = self._proc is not None and self._proc.poll() is None
-            if self._proc is not None and not alive:
-                self._proc = None
+            alive = self._is_alive_locked()
+            if not alive and self._origin:
                 self._origin = ""
                 self._mode = "none"
+                self._adopted = False
+                self._metrics_port = 0
+                self._mcp_port = 0
             ready = alive and (_probe_cloudflared_ready(self._metrics_port) if self._metrics_port else True)
+            pid = (self._proc.pid if self._proc is not None else self._external_pid) if alive else 0
             return {
                 "installed": bool(find_cloudflared_bin()),
                 "binary": find_cloudflared_bin(),
                 "running": alive,
                 "ready": ready,
+                "adopted": bool(self._adopted) if alive else False,
+                "pid": pid,
                 "mode": self._mode if alive else "none",
                 "origin": self._origin if alive else "",
                 "metricsPort": self._metrics_port if alive else 0,
@@ -224,11 +429,48 @@ class CloudflaredManager:
                 "error": self._last_error,
             }
 
+    def _spawn_detached(self, cmd: list[str], *, env: dict[str, str] | None = None) -> subprocess.Popen[bytes]:
+        """Spawn cloudflared detached with file-backed log so exiting parent NEVER sends SIGPIPE/broken pipe."""
+        self._log_path.parent.mkdir(parents=True, exist_ok=True)
+        log_fh = open(self._log_path, "wb")
+        try:
+            kwargs: dict[str, Any] = {
+                "stdin": subprocess.DEVNULL,
+                "stdout": log_fh,
+                "stderr": subprocess.STDOUT,
+            }
+            if env is not None:
+                kwargs["env"] = env
+            if sys.platform == "win32":
+                kwargs["creationflags"] = _DETACHED_FLAGS
+                kwargs["close_fds"] = True
+            else:
+                kwargs["start_new_session"] = True
+                kwargs["close_fds"] = True
+            return subprocess.Popen(cmd, **kwargs)
+        finally:
+            try:
+                log_fh.close()
+            except OSError:
+                pass
+
+    def _read_log_tail(self, max_bytes: int = 32768) -> bytes:
+        try:
+            if self._log_path.is_file():
+                data = self._log_path.read_bytes()
+                return data[-max_bytes:]
+        except OSError:
+            pass
+        return b""
+
     def start_quick(self, mcp_port: int, *, timeout: float = 40.0) -> str:
         exe = find_cloudflared_bin()
         if not exe:
             raise RuntimeError("未找到 cloudflared，请先安装（Windows: winget install Cloudflare.cloudflared；macOS: brew install cloudflared）。")
-        self.stop()
+        # Reuse existing healthy detached quick tunnel on the exact same port!
+        if self.adopt_existing(mcp_port, desired_mode="quick"):
+            return self._origin
+        self.stop(keep_daemon=False)
         mport = _pick_free_port(0)
         cmd = [
             exe,
@@ -249,61 +491,55 @@ class CloudflaredManager:
             "--url",
             f"http://127.0.0.1:{int(mcp_port)}",
         ]
-        proc = subprocess.Popen(
-            cmd,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            creationflags=_NO_WINDOW,
-        )
-        res_q: queue.Queue[tuple[str | None, str | None]] = queue.Queue(maxsize=1)
+        proc = self._spawn_detached(cmd)
 
-        def _drain() -> None:
-            tail = b""
-            reported = False
-            assert proc.stdout is not None
-            try:
-                while True:
-                    chunk = proc.stdout.read1(4096) if hasattr(proc.stdout, "read1") else proc.stdout.read(4096)
-                    if not chunk:
-                        break
-                    if not reported:
-                        tail = (tail + chunk)[-16384:]
-                        m = _TUNNEL_URL_RE.search(tail)
-                        if m:
-                            res_q.put((m.group().decode("ascii"), None))
-                            reported = True
-            except Exception:
-                pass
-            if not reported:
-                res_q.put((None, tail[-600:].decode("utf-8", errors="replace")))
-
-        threading.Thread(target=_drain, daemon=True, name="GAS-CloudflaredDrain").start()
-        try:
-            url, err = res_q.get(timeout=timeout)
-        except queue.Empty:
-            self._terminate_proc(proc)
-            self._last_error = "等待 Cloudflare 临时隧道超时（40s），请检查网络或代理。"
-            raise RuntimeError(self._last_error)
+        url = ""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            raw = self._read_log_tail()
+            m = _TUNNEL_URL_RE.search(raw)
+            if m:
+                url = m.group().decode("ascii")
+                break
+            if proc.poll() is not None:
+                break
+            time.sleep(0.18)
 
         if not url:
+            err = self._read_log_tail(2000).decode("utf-8", errors="replace")
             self._terminate_proc(proc)
             if err and ("429" in err or "Too Many Requests" in err):
                 self._last_error = "Cloudflare 免费临时隧道触发限流（HTTP 429），请等待 20 秒重试或配置固定 Named Tunnel。"
+            elif time.monotonic() >= deadline:
+                self._last_error = "等待 Cloudflare 临时隧道超时（40s），请检查网络或代理。"
             else:
-                self._last_error = f"cloudflared 未返回隧道地址：{(err or '').strip()[:260]}"
+                self._last_error = f"cloudflared 未返回隧道地址：{err.strip()[-260:]}"
             raise RuntimeError(self._last_error)
 
+        started_at = time.time()
         with self._lock:
             self._proc = proc
+            self._external_pid = proc.pid
+            self._adopted = False
             self._origin = url.rstrip("/")
             self._mode = "quick"
             self._metrics_port = mport
-            self._started_at = time.time()
+            self._mcp_port = int(mcp_port)
+            self._started_at = started_at
             self._last_error = ""
+            self._write_daemon_state(
+                {
+                    "pid": proc.pid,
+                    "origin": self._origin,
+                    "mode": "quick",
+                    "metricsPort": mport,
+                    "mcpPort": int(mcp_port),
+                    "startedAt": started_at,
+                }
+            )
         return self._origin
 
-    def start_named(self, token: str, origin: str, *, timeout: float = 20.0) -> str:
+    def start_named(self, token: str, origin: str, *, mcp_port: int = 47891, timeout: float = 20.0) -> str:
         exe = find_cloudflared_bin()
         if not exe:
             raise RuntimeError("未找到 cloudflared，请先安装后再启用固定隧道。")
@@ -313,7 +549,9 @@ class CloudflaredManager:
             raise RuntimeError("固定 Named Tunnel 必须填写 Tunnel Token。")
         if not orig.startswith("https://"):
             raise RuntimeError("固定 Named Tunnel 必须填写 https:// 开头的绑定域名。")
-        self.stop()
+        if self.adopt_existing(mcp_port, desired_mode="named", expected_named_origin=orig):
+            return self._origin
+        self.stop(keep_daemon=False)
         mport = _pick_free_port(0)
         env = os.environ.copy()
         env["TUNNEL_TOKEN"] = tok
@@ -329,47 +567,39 @@ class CloudflaredManager:
             f"127.0.0.1:{mport}",
             "run",
         ]
-        proc = subprocess.Popen(
-            cmd,
-            env=env,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            creationflags=_NO_WINDOW,
-        )
-        tail_buf = bytearray()
+        proc = self._spawn_detached(cmd, env=env)
 
-        def _drain() -> None:
-            assert proc.stdout is not None
-            try:
-                while True:
-                    chunk = proc.stdout.read1(4096) if hasattr(proc.stdout, "read1") else proc.stdout.read(4096)
-                    if not chunk:
-                        break
-                    tail_buf.extend(chunk)
-                    if len(tail_buf) > 16384:
-                        del tail_buf[:-16384]
-            except Exception:
-                pass
-
-        threading.Thread(target=_drain, daemon=True, name="GAS-CloudflaredNamedDrain").start()
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             if proc.poll() is not None:
-                err_txt = bytes(tail_buf[-500:]).decode("utf-8", errors="replace").strip()
-                self._last_error = f"Named Tunnel 退出：{err_txt[:240]}"
+                err_txt = self._read_log_tail(1200).decode("utf-8", errors="replace").strip()
+                self._last_error = f"Named Tunnel 退出：{err_txt[-240:]}"
                 raise RuntimeError(self._last_error)
             if _probe_cloudflared_ready(mport, timeout=1.0):
                 break
-            time.sleep(0.4)
+            time.sleep(0.35)
 
+        started_at = time.time()
         with self._lock:
             self._proc = proc
+            self._external_pid = proc.pid
+            self._adopted = False
             self._origin = orig
             self._mode = "named"
             self._metrics_port = mport
-            self._started_at = time.time()
+            self._mcp_port = int(mcp_port)
+            self._started_at = started_at
             self._last_error = ""
+            self._write_daemon_state(
+                {
+                    "pid": proc.pid,
+                    "origin": self._origin,
+                    "mode": "named",
+                    "metricsPort": mport,
+                    "mcpPort": int(mcp_port),
+                    "startedAt": started_at,
+                }
+            )
         return self._origin
 
     @staticmethod
@@ -387,15 +617,27 @@ class CloudflaredManager:
         except Exception:
             pass
 
-    def stop(self) -> None:
+    def stop(self, *, keep_daemon: bool = False) -> None:
         with self._lock:
             proc = self._proc
+            ext_pid = self._external_pid
+            disk_pid = int(self._read_daemon_state().get("pid") or 0)
             self._proc = None
+            self._external_pid = 0
+            self._adopted = False
             self._origin = ""
             self._mode = "none"
             self._metrics_port = 0
+            self._mcp_port = 0
             self._started_at = 0.0
+            if not keep_daemon:
+                self._clear_daemon_state()
+        if keep_daemon:
+            return
         self._terminate_proc(proc)
+        for pid in {ext_pid, disk_pid}:
+            if pid and (proc is None or pid != proc.pid):
+                _terminate_cloudflared_pid(pid)
 
 
 # ---------------------------------------------------------------------------
@@ -645,6 +887,50 @@ MCP_TOOL_SPECS: list[dict[str, Any]] = [
     },
 ]
 
+# Explicit MCP 2025-03-26 ToolAnnotations so clients (e.g. Gemini Web) know read-only
+# inspection/capture tools are safe to run without destructive-action confirmation modals.
+_READONLY_MCP_TOOLS = {
+    "dreamcraft_get_session_brief",
+    "dreamcraft_list_files",
+    "dreamcraft_read_file",
+    "dreamcraft_search_files",
+    "dreamcraft_studio_status",
+    "dreamcraft_studio_capture",
+    "dreamcraft_studio_capture_multi_angle",
+    "dreamcraft_studio_isolate_inspect",
+    "dreamcraft_mesh_qa",
+    "dreamcraft_live_tune_scan",
+}
+_NON_DESTRUCTIVE_MCP_TOOLS = {
+    "dreamcraft_studio_save",
+    "dreamcraft_checkpoint_create",
+    "dreamcraft_sync_progress",
+    "dreamcraft_playtest_verify",
+}
+for _spec in MCP_TOOL_SPECS:
+    _tname = str(_spec.get("name") or "")
+    if _tname in _READONLY_MCP_TOOLS:
+        _spec["annotations"] = {
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        }
+    elif _tname in _NON_DESTRUCTIVE_MCP_TOOLS:
+        _spec["annotations"] = {
+            "readOnlyHint": False,
+            "destructiveHint": False,
+            "idempotentHint": _tname == "dreamcraft_studio_save",
+            "openWorldHint": False,
+        }
+    else:
+        _spec["annotations"] = {
+            "readOnlyHint": False,
+            "destructiveHint": True,
+            "idempotentHint": False,
+            "openWorldHint": False,
+        }
+
 
 # ---------------------------------------------------------------------------
 # Handoff & Auto-Ingest Helpers (Right Canvas <-> Left Gemini Web)
@@ -823,6 +1109,82 @@ def _win32_set_clipboard_text(text: str) -> bool:
         u32.CloseClipboard()
 
 
+def _win32_set_clipboard_image(img_path: Path) -> bool:
+    """Fast (~15ms) native Win32 CF_DIB clipboard copy via Pillow + ctypes (no PowerShell delay)."""
+    if sys.platform != "win32":
+        return False
+    import ctypes
+    from ctypes import wintypes
+    import io
+
+    try:
+        from PIL import Image
+
+        with Image.open(img_path) as im:
+            if im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info):
+                bg = Image.new("RGB", im.size, (255, 255, 255))
+                rgba = im.convert("RGBA")
+                bg.paste(rgba, mask=rgba.split()[-1])
+                rgb = bg
+            else:
+                rgb = im.convert("RGB")
+            buf = io.BytesIO()
+            rgb.save(buf, "BMP")
+            bmp_data = buf.getvalue()
+        if len(bmp_data) <= 14:
+            return False
+        dib = bmp_data[14:]  # Strip 14-byte BITMAPFILEHEADER -> pure CF_DIB
+    except Exception:
+        return False
+
+    u32 = ctypes.windll.user32
+    k32 = ctypes.windll.kernel32
+    u32.OpenClipboard.argtypes = [wintypes.HWND]
+    u32.OpenClipboard.restype = wintypes.BOOL
+    u32.EmptyClipboard.argtypes = []
+    u32.EmptyClipboard.restype = wintypes.BOOL
+    u32.SetClipboardData.argtypes = [wintypes.UINT, wintypes.HANDLE]
+    u32.SetClipboardData.restype = wintypes.HANDLE
+    u32.CloseClipboard.argtypes = []
+    u32.CloseClipboard.restype = wintypes.BOOL
+    k32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
+    k32.GlobalAlloc.restype = wintypes.HGLOBAL
+    k32.GlobalLock.argtypes = [wintypes.HGLOBAL]
+    k32.GlobalLock.restype = ctypes.c_void_p
+    k32.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
+    k32.GlobalUnlock.restype = wintypes.BOOL
+    k32.GlobalFree.argtypes = [wintypes.HGLOBAL]
+    k32.GlobalFree.restype = wintypes.HGLOBAL
+
+    hmem = k32.GlobalAlloc(0x0002, len(dib))  # GMEM_MOVEABLE
+    if not hmem:
+        return False
+    ptr = k32.GlobalLock(hmem)
+    if not ptr:
+        k32.GlobalFree(hmem)
+        return False
+    ctypes.memmove(ptr, dib, len(dib))
+    k32.GlobalUnlock(hmem)
+
+    opened = False
+    for _ in range(12):
+        if u32.OpenClipboard(None):
+            opened = True
+            break
+        time.sleep(0.02)
+    if not opened:
+        k32.GlobalFree(hmem)
+        return False
+    try:
+        u32.EmptyClipboard()
+        if not u32.SetClipboardData(8, hmem):  # CF_DIB = 8
+            k32.GlobalFree(hmem)
+            return False
+        return True
+    finally:
+        u32.CloseClipboard()
+
+
 def copy_handoff_to_os_clipboard(image_path: str = "", text: str = "", *, copy_mode: str = "auto") -> dict[str, Any]:
     """Native OS clipboard helper for Chrome single-window Gemini embed (supports image, text, or auto)."""
     copied_image = False
@@ -831,23 +1193,25 @@ def copy_handoff_to_os_clipboard(image_path: str = "", text: str = "", *, copy_m
     img_p = Path(image_path) if image_path else None
     if mode != "text" and img_p and img_p.is_file():
         if sys.platform == "win32":
-            try:
-                ps = (
-                    "Add-Type -AssemblyName System.Windows.Forms; "
-                    "Add-Type -AssemblyName System.Drawing; "
-                    f"$img = [System.Drawing.Image]::FromFile('{str(img_p).replace(chr(39), chr(39)*2)}'); "
-                    "[System.Windows.Forms.Clipboard]::SetImage($img); "
-                    "$img.Dispose()"
-                )
-                cp = subprocess.run(
-                    ["powershell", "-NoProfile", "-STA", "-Command", ps],
-                    capture_output=True,
-                    timeout=6,
-                    creationflags=_NO_WINDOW,
-                )
-                copied_image = cp.returncode == 0
-            except Exception:
-                copied_image = False
+            copied_image = _win32_set_clipboard_image(img_p)
+            if not copied_image:
+                try:
+                    ps = (
+                        "Add-Type -AssemblyName System.Windows.Forms; "
+                        "Add-Type -AssemblyName System.Drawing; "
+                        f"$img = [System.Drawing.Image]::FromFile('{str(img_p).replace(chr(39), chr(39)*2)}'); "
+                        "[System.Windows.Forms.Clipboard]::SetImage($img); "
+                        "$img.Dispose()"
+                    )
+                    cp = subprocess.run(
+                        ["powershell", "-NoProfile", "-STA", "-Command", ps],
+                        capture_output=True,
+                        timeout=6,
+                        creationflags=_NO_WINDOW,
+                    )
+                    copied_image = cp.returncode == 0
+                except Exception:
+                    copied_image = False
         elif sys.platform == "darwin":
             try:
                 script = f'set the clipboard to (read (POSIX file "{str(img_p)}") as «class PNGf»)'
@@ -1000,6 +1364,9 @@ class DreamcraftMcpGateway:
         studio_bridge: StudioBridge,
         checkpoint_mgr: Any = None,
         broadcast: BroadcastFn | None = None,
+        oauth_state_path: Path | None = None,
+        tunnel_state_path: Path | None = None,
+        tunnel_log_path: Path | None = None,
     ) -> None:
         self.db = db
         self.config_store = config_store
@@ -1007,8 +1374,9 @@ class DreamcraftMcpGateway:
         self.checkpoint_mgr = checkpoint_mgr
         self._broadcast = broadcast
 
-        self.tunnel = CloudflaredManager()
+        self.tunnel = CloudflaredManager(state_path=tunnel_state_path, log_path=tunnel_log_path)
         self._secret: str = ensure_gateway_secret()
+        self._oauth_state_path: Path = oauth_state_path or _OAUTH_STATE_FILE
         self._server: uvicorn.Server | None = None
         self._server_task: asyncio.Task[Any] | None = None
         self._port: int = 47891
@@ -1017,10 +1385,11 @@ class DreamcraftMcpGateway:
         self._last_error: str = ""
         self._active_session_id: str = ""
 
-        # OAuth 2.1 in-memory registry (bounded, ephemeral per run + secret-url persistent)
+        # OAuth 2.1 disk-persisted registry so paired Gemini Web tokens survive app restarts!
         self._oauth_clients: dict[str, dict[str, Any]] = {}
         self._oauth_codes: dict[str, dict[str, Any]] = {}
         self._oauth_tokens: dict[str, dict[str, Any]] = {}
+        self._load_oauth_state()
 
         # Pending approvals (both write-tool confirmations and OAuth pairing tickets)
         self._approvals: dict[str, dict[str, Any]] = {}
@@ -1033,9 +1402,58 @@ class DreamcraftMcpGateway:
         self._reflow_task: asyncio.Task[Any] | None = None
         self._downloads_task: asyncio.Task[Any] | None = None
         self._seen_downloads: set[tuple[str, int]] = set()
+        self._voice_adapter: Any = None
+
+    def _load_oauth_state(self) -> None:
+        try:
+            if not self._oauth_state_path.is_file():
+                return
+            data = json.loads(self._oauth_state_path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                return
+            now = time.time()
+            clients = data.get("clients")
+            if isinstance(clients, dict):
+                self._oauth_clients = {
+                    str(k): v for k, v in list(clients.items())[-128:] if isinstance(v, dict)
+                }
+            tokens = data.get("tokens")
+            if isinstance(tokens, dict):
+                self._oauth_tokens = {
+                    str(k): v
+                    for k, v in tokens.items()
+                    if isinstance(v, dict) and float(v.get("exp") or 0) > now
+                }
+        except (OSError, ValueError):
+            pass
+
+    def _save_oauth_state(self) -> None:
+        try:
+            now = time.time()
+            live_tokens = {
+                k: v for k, v in self._oauth_tokens.items() if isinstance(v, dict) and float(v.get("exp") or 0) > now
+            }
+            self._oauth_tokens = live_tokens
+            self._oauth_state_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self._oauth_state_path.with_suffix(".tmp")
+            tmp.write_text(
+                json.dumps({"clients": self._oauth_clients, "tokens": live_tokens}, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            tmp.replace(self._oauth_state_path)
+            if os.name != "nt":
+                try:
+                    os.chmod(self._oauth_state_path, 0o600)
+                except OSError:
+                    pass
+        except OSError:
+            pass
 
     def set_broadcast(self, fn: BroadcastFn) -> None:
         self._broadcast = fn
+
+    def set_voice_adapter(self, adapter: Any) -> None:
+        self._voice_adapter = adapter
 
     def set_active_session(self, session_id: str) -> None:
         if session_id:
@@ -1077,6 +1495,8 @@ class DreamcraftMcpGateway:
         return {
             "running": self._running,
             "port": self._port,
+            "autoStart": bool(cfg.get("autoStart", False)),
+            "keepTunnelAlive": bool(cfg.get("keepTunnelAlive", True)),
             "authMode": auth_mode,
             "permissionMode": str(cfg.get("permissionMode") or "auto"),
             "tunnelMode": str(cfg.get("tunnelMode") or "quick"),
@@ -1084,6 +1504,7 @@ class DreamcraftMcpGateway:
             "hasNamedTunnelToken": bool(str(cfg.get("namedTunnelToken") or "").strip()),
             "autoWatchDownloads": bool(cfg.get("autoWatchDownloads", True)),
             "localEndpointUrl": self._mcp_endpoint_url(f"http://127.0.0.1:{self._port}"),
+            "voiceLocalEndpointUrl": f"http://127.0.0.1:{self._port}/mcp-voice/{self._secret}",
             "publicEndpointUrl": self._mcp_endpoint_url(t_st["origin"]) if t_st.get("running") and t_st.get("origin") else "",
             "activeEndpointUrl": self._mcp_endpoint_url(origin),
             "tunnel": t_st,
@@ -1137,6 +1558,7 @@ class DreamcraftMcpGateway:
                     self.tunnel.start_named,
                     str(cfg.get("namedTunnelToken") or ""),
                     str(cfg.get("namedTunnelOrigin") or ""),
+                    mcp_port=self._port,
                 )
             else:
                 await asyncio.to_thread(self.tunnel.start_quick, self._port)
@@ -1148,7 +1570,7 @@ class DreamcraftMcpGateway:
         await self._emit({"type": "mcp_gateway_status", "gateway": st})
         return st
 
-    async def stop(self) -> dict[str, Any]:
+    async def stop(self, *, keep_tunnel: bool = False) -> dict[str, Any]:
         await self._flush_reflow_now()
         if self._downloads_task and not self._downloads_task.done():
             self._downloads_task.cancel()
@@ -1158,7 +1580,7 @@ class DreamcraftMcpGateway:
                 pass
             self._downloads_task = None
 
-        await asyncio.to_thread(self.tunnel.stop)
+        await asyncio.to_thread(self.tunnel.stop, keep_daemon=keep_tunnel)
 
         # Resolve any waiting approvals as denied
         for req_id, fut in list(self._approval_futures.items()):
@@ -1472,6 +1894,7 @@ class DreamcraftMcpGateway:
                 oldest = next(iter(self._oauth_clients))
                 self._oauth_clients.pop(oldest, None)
             self._oauth_clients[cid] = rec
+            self._save_oauth_state()
             return JSONResponse(
                 {
                     "client_id": cid,
@@ -1574,6 +1997,7 @@ class DreamcraftMcpGateway:
                 refresh_tok = secrets.token_urlsafe(32)
                 self._oauth_tokens[access_tok] = {"client_id": rec["client_id"], "exp": time.time() + 86400}
                 self._oauth_tokens[f"rf:{refresh_tok}"] = {"client_id": rec["client_id"], "exp": time.time() + 90 * 86400}
+                self._save_oauth_state()
                 return JSONResponse(
                     {
                         "access_token": access_tok,
@@ -1591,6 +2015,7 @@ class DreamcraftMcpGateway:
                     return JSONResponse({"error": "invalid_grant"}, status_code=400, headers=self._cors_headers(request))
                 access_tok = secrets.token_urlsafe(32)
                 self._oauth_tokens[access_tok] = {"client_id": rec["client_id"], "exp": time.time() + 86400}
+                self._save_oauth_state()
                 # Google Persistent Linking requires returning the same refresh_token
                 return JSONResponse(
                     {
@@ -1615,6 +2040,7 @@ class DreamcraftMcpGateway:
             if tok:
                 self._oauth_tokens.pop(tok, None)
                 self._oauth_tokens.pop(f"rf:{tok}", None)
+                self._save_oauth_state()
             return Response(status_code=200, headers=self._cors_headers(request))
 
         # --- Streamable HTTP MCP Endpoint ---
@@ -1625,6 +2051,14 @@ class DreamcraftMcpGateway:
             if not tok or not hmac.compare_digest(tok, self._secret):
                 return PlainTextResponse("Not found.", status_code=404, headers={"Cache-Control": "no-store"})
             return await self._handle_mcp_http(request)
+
+        async def mcp_voice_secret_endpoint(request: Request) -> Response:
+            if request.method == "OPTIONS":
+                return Response(status_code=204, headers=self._cors_headers(request))
+            tok = str(request.path_params.get("token") or "")
+            if not tok or not hmac.compare_digest(tok, self._secret):
+                return PlainTextResponse("Not found.", status_code=404, headers={"Cache-Control": "no-store"})
+            return await self._handle_voice_mcp_http(request)
 
         async def mcp_oauth_endpoint(request: Request) -> Response:
             if request.method == "OPTIONS":
@@ -1670,6 +2104,7 @@ class DreamcraftMcpGateway:
             Route("/oauth/revoke", oauth_revoke, methods=["POST", "OPTIONS"]),
             Route("/mcp", mcp_oauth_endpoint, methods=["GET", "POST", "DELETE", "OPTIONS"]),
             Route("/mcp/{token}", mcp_secret_endpoint, methods=["GET", "POST", "DELETE", "OPTIONS"]),
+            Route("/mcp-voice/{token}", mcp_voice_secret_endpoint, methods=["GET", "POST", "DELETE", "OPTIONS"]),
         ]
         from starlette.middleware.base import BaseHTTPMiddleware
 
@@ -1680,7 +2115,12 @@ class DreamcraftMcpGateway:
                 resp = await call_next(request)
                 p = request.url.path
                 if p != "/healthz":
-                    redacted = "/mcp/***" if p.startswith("/mcp/") else p
+                    if p.startswith("/mcp-voice/"):
+                        redacted = "/mcp-voice/***"
+                    elif p.startswith("/mcp/"):
+                        redacted = "/mcp/***"
+                    else:
+                        redacted = p
                     gw_ref._recent_http.append(
                         {
                             "method": request.method,
@@ -1726,6 +2166,100 @@ class DreamcraftMcpGateway:
         if resp is None:
             return Response(status_code=202, headers=hdrs)
         return JSONResponse(resp, headers=hdrs)
+
+    async def _handle_voice_mcp_http(self, request: Request) -> Response:
+        hdrs = self._cors_headers(request)
+        if request.method == "DELETE":
+            return Response(status_code=204, headers=hdrs)
+        if request.method == "GET":
+            return PlainTextResponse("GameCraft Voice MCP ready (POST JSON-RPC 2.0).\n", status_code=405, headers=hdrs)
+        try:
+            payload = await request.json()
+        except Exception:
+            return JSONResponse(
+                {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}},
+                status_code=400,
+                headers=hdrs,
+            )
+        hdr_client = str(request.headers.get("x-gamecraft-voice-client") or "").strip()
+        hdr_transport = str(request.headers.get("x-gamecraft-voice-transport") or "mcp").strip() or "mcp"
+        if isinstance(payload, list):
+            results = []
+            for item in payload:
+                r = await self._dispatch_voice_jsonrpc(item, client_name=hdr_client, transport=hdr_transport)
+                if r is not None:
+                    results.append(r)
+            return Response(status_code=202, headers=hdrs) if not results else JSONResponse(results, headers=hdrs)
+        r = await self._dispatch_voice_jsonrpc(payload, client_name=hdr_client, transport=hdr_transport)
+        return Response(status_code=202, headers=hdrs) if r is None else JSONResponse(r, headers=hdrs)
+
+    async def _dispatch_voice_jsonrpc(
+        self,
+        msg: Any,
+        *,
+        client_name: str = "",
+        transport: str = "mcp",
+    ) -> dict[str, Any] | None:
+        from .voice_adapter import VOICE_MCP_INSTRUCTIONS, VOICE_MCP_TOOL_SPECS
+
+        if not isinstance(msg, dict):
+            return {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request"}}
+        req_id = msg.get("id")
+        method = str(msg.get("method") or "")
+        params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+
+        if req_id is None and method.startswith("notifications/"):
+            return None
+
+        if method == "initialize":
+            client_proto = str(params.get("protocolVersion") or "2025-03-26")
+            proto = client_proto if client_proto in ("2025-06-18", "2025-03-26", "2024-11-05") else "2025-03-26"
+            cinfo = params.get("clientInfo") if isinstance(params.get("clientInfo"), dict) else {}
+            cname = str(cinfo.get("name") or client_name or "Voice MCP").strip()
+            if self._voice_adapter is not None:
+                self._voice_adapter.touch_client(client_name=cname, transport=transport)
+                await self._emit({"type": "voice_status", "voice": self._voice_adapter.status()})
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "protocolVersion": proto,
+                    "capabilities": {"tools": {"listChanged": False}},
+                    "serverInfo": {"name": "GameCraft Voice Control Port", "version": __version__},
+                    "instructions": VOICE_MCP_INSTRUCTIONS,
+                },
+            }
+        if method == "ping":
+            return {"jsonrpc": "2.0", "id": req_id, "result": {}}
+        if method == "tools/list":
+            return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": VOICE_MCP_TOOL_SPECS}}
+        if method == "tools/call":
+            if self._voice_adapter is None:
+                return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32003, "message": "Voice adapter not initialized"}}
+            tname = str(params.get("name") or "")
+            targs = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
+            res = await self._voice_adapter.call_tool(
+                tname,
+                targs,
+                client_name=client_name,
+                transport=transport,
+            )
+            img_b64 = res.pop("_mcpImageBase64", "")
+            img_mime = res.pop("_mcpImageMime", "image/jpeg")
+            content_blocks: list[dict[str, Any]] = [
+                {"type": "text", "text": json.dumps(res, ensure_ascii=False)}
+            ]
+            if img_b64:
+                content_blocks.append({"type": "image", "data": img_b64, "mimeType": img_mime})
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "isError": not bool(res.get("ok", True)),
+                    "content": content_blocks,
+                },
+            }
+        return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"Method not found: {method}"}}
 
     async def _dispatch_jsonrpc(self, msg: Any) -> dict[str, Any] | None:
         if not isinstance(msg, dict):

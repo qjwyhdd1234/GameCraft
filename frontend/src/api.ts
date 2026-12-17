@@ -12,6 +12,12 @@ import type {
   KnowledgeBundle,
   MapDirectorState,
   McpGatewayStatus,
+  VoiceAgentStatus,
+  VoiceLiveModelsStatus,
+  VoiceLiveSettings,
+  VoiceLiveStatus,
+  VoiceProposal,
+  VoiceSafetyPolicy,
   ModelCatalogGroup,
   ModelInfo,
   NetworkProxyStatus,
@@ -741,8 +747,14 @@ export const api = {
     copyToClipboard?: boolean;
     copyMode?: "auto" | "image" | "text";
     focusGemini?: boolean;
+    autoPaste?: boolean;
   }) =>
-    req<SessionHandoffBrief & { focusedGemini?: { ok: boolean; focused: boolean; title: string } }>("/api/gemini-web/stage-handoff", {
+    req<
+      SessionHandoffBrief & {
+        focusedGemini?: { ok: boolean; focused: boolean; title: string };
+        autoPasted?: { ok: boolean; pasted: boolean; focused: boolean; title: string };
+      }
+    >("/api/gemini-web/stage-handoff", {
       method: "POST",
       body: JSON.stringify(payload),
     }),
@@ -848,4 +860,73 @@ export const api = {
     req<{ ok: boolean; docked: boolean }>("/api/gemini-dock/undock", { method: "POST" }),
   focusGeminiDock: () =>
     req<{ ok: boolean; focused: boolean; title: string }>("/api/gemini-dock/focus", { method: "POST" }),
+
+  // AI-Native Voice Control Port
+  getVoiceAgentStatus: () => req<{ ok: boolean } & VoiceAgentStatus>("/api/voice-agent/status"),
+  setVoicePolicy: (policy: VoiceSafetyPolicy) =>
+    req<{ ok: boolean } & VoiceAgentStatus>("/api/voice-agent/policy", {
+      method: "POST",
+      body: JSON.stringify({ policy }),
+    }),
+  callVoiceTool: (toolName: string, args: Record<string, any> = {}, clientName = "GameCraft UI") =>
+    req<Record<string, any>>(`/api/voice-agent/call/${encodeURIComponent(toolName)}`, {
+      method: "POST",
+      headers: { "X-GameCraft-Voice-Client": clientName },
+      body: JSON.stringify(args),
+    }),
+  respondVoiceProposal: (
+    proposalId: string,
+    payload: { action: "preview" | "commit" | "revert" | "generate_images" | "dismiss"; choice?: string; tweaks?: string }
+  ) =>
+    req<{ ok: boolean; proposal: VoiceProposal; result?: Record<string, any> }>(
+      `/api/voice-agent/proposals/${encodeURIComponent(proposalId)}/respond`,
+      { method: "POST", body: JSON.stringify(payload) }
+    ),
+  resolveVoiceApproval: (approvalId: string, approved: boolean) =>
+    req<Record<string, any>>(`/api/voice-agent/approvals/${encodeURIComponent(approvalId)}/resolve`, {
+      method: "POST",
+      body: JSON.stringify({ approved }),
+    }),
+  completeVoiceHumanAction: (actionId: string, result: Record<string, any> = {}) =>
+    req<{ ok: boolean; humanAction: any }>(
+      `/api/voice-agent/human-actions/${encodeURIComponent(actionId)}/complete`,
+      { method: "POST", body: JSON.stringify(result) }
+    ),
+  disconnectVoiceClient: (clientId = "") =>
+    req<{ ok: boolean } & VoiceAgentStatus>("/api/voice-agent/disconnect", {
+      method: "POST",
+      body: JSON.stringify({ clientId }),
+    }),
+
+  // Built-In Dual-Engine Native Realtime Voice
+  getVoiceLiveStatus: () => req<{ ok: boolean } & VoiceLiveStatus>("/api/voice-live/status"),
+  updateVoiceLiveConfig: (patch: Partial<VoiceLiveSettings>) =>
+    req<{ ok: boolean } & VoiceLiveStatus>("/api/voice-live/config", {
+      method: "POST",
+      body: JSON.stringify(patch),
+    }),
+  downloadVoiceModels: () =>
+    req<{ ok: boolean; models: VoiceLiveModelsStatus }>("/api/voice-live/models/download", {
+      method: "POST",
+    }),
+  enrollVoiceprintPcm: (pcmBase64: string) =>
+    req<{ ok: boolean; dim?: number; spokenSummary?: string; error?: string }>("/api/voice-live/voiceprint/enroll", {
+      method: "POST",
+      body: JSON.stringify({ pcmBase64 }),
+    }),
+  clearVoiceprint: () => req<{ ok: boolean }>("/api/voice-live/voiceprint", { method: "DELETE" }),
+  acceptVoiceSuggestion: (suggestionId: string) =>
+    req<{ ok: boolean; spokenSummary?: string; error?: string }>(
+      `/api/voice-live/suggestion/${encodeURIComponent(suggestionId)}/accept`,
+      { method: "POST" }
+    ),
+  simulateVoiceUtterance: (payload: {
+    text: string;
+    speaker?: "owner" | "other";
+    forceAddressed?: boolean;
+  }) =>
+    req<Record<string, any>>("/api/voice-live/simulate", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
 };

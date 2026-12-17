@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { MoveHorizontal } from "lucide-react";
 import type { VisualEvolutionStep } from "../types";
 
@@ -32,6 +32,27 @@ export const BeforeAfterSlider: React.FC<Props> = ({
   const pendingXRef = useRef<number>(0);
   const [selectedAfterIdx, setSelectedAfterIdx] = useState<number | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
+  const timelineWheelCleanupRef = useRef<(() => void) | null>(null);
+  const timelineRef = useCallback((el: HTMLDivElement | null) => {
+    if (timelineWheelCleanupRef.current) {
+      timelineWheelCleanupRef.current();
+      timelineWheelCleanupRef.current = null;
+    }
+    if (!el) return;
+    const onWheel = (e: WheelEvent) => {
+      if (el.scrollWidth <= el.clientWidth + 1) return;
+      const scale = e.deltaMode === 1 ? 32 : e.deltaMode === 2 ? el.clientWidth : 1;
+      const dx = e.deltaX * scale;
+      const dy = e.deltaY * scale;
+      const delta = Math.abs(dy) >= Math.abs(dx) ? dy : dx;
+      if (!delta) return;
+      e.preventDefault();
+      e.stopPropagation();
+      el.scrollLeft += delta;
+    };
+    el.addEventListener("wheel", onWheel, { passive: false });
+    timelineWheelCleanupRef.current = () => el.removeEventListener("wheel", onWheel);
+  }, []);
 
   // Reset selected step whenever switching to a different evolution record
   useEffect(() => {
@@ -136,7 +157,7 @@ export const BeforeAfterSlider: React.FC<Props> = ({
 
       {/* Intermediate step filmstrip scrubber when evolution has multiple steps */}
       {imgSteps.length >= 2 && (
-        <div className="ba-timeline">
+        <div ref={timelineRef} className="ba-timeline">
           {imgSteps.map((st, idx) => {
             const isSelected =
               selectedAfterIdx === null

@@ -44,8 +44,16 @@ contextBridge.exposeInMainWorld("pywebview", {
     signal_ready: () => ipcRenderer.invoke("win:signal-ready"),
     set_theme: (isDark) => ipcRenderer.invoke("win:set-theme", Boolean(isDark)),
     minimize: () => ipcRenderer.invoke("win:minimize"),
+    hide_to_tray: () => ipcRenderer.invoke("win:hide-to-tray"),
     toggle_maximize: () => ipcRenderer.invoke("win:toggle-maximize"),
     close: () => ipcRenderer.invoke("win:close"),
+    animate_window_width: (deltaCss, clientCssW, dpr, durationMs) =>
+      ipcRenderer.invoke("win:animate-width", {
+        deltaCss,
+        clientCssW,
+        dpr,
+        durationMs,
+      }),
     start_drag: () => Promise.resolve(false), // handled natively by -webkit-app-region: drag
     start_resize: () => Promise.resolve(false), // handled natively by BaseWindow resizable borders
   },

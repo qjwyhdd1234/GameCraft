@@ -6,6 +6,8 @@ import type { NetworkConfig, NetworkProxyStatus, ProxyNodesResponse } from "../t
 interface Props {
   proxyStatus: NetworkProxyStatus | null;
   open: boolean;
+  placement?: "bottom" | "top" | "island";
+  hideTrigger?: boolean;
   onToggle: () => void;
   onClose: () => void;
   onRefreshStatus: () => Promise<void> | void;
@@ -25,6 +27,8 @@ function delayTone(ms: number): "good" | "mid" | "bad" | "none" {
 export const ProxyNodePopover: React.FC<Props> = ({
   proxyStatus,
   open,
+  placement = "bottom",
+  hideTrigger = false,
   onToggle,
   onClose,
   onRefreshStatus,
@@ -167,28 +171,36 @@ export const ProxyNodePopover: React.FC<Props> = ({
         ? `自动代理${portSuffix ? ` · ${portSuffix}` : ""}`
         : "未连代理";
 
+  const isTop = placement === "top";
+  const isIsland = placement === "island";
+
   return (
     <div className="popover-wrap" ref={wrapRef}>
-      <button
-        type="button"
-        className={`sb-item ${hasEffective ? "online" : ""}`}
-        onClick={onToggle}
-        title={
-          hasEffective
-            ? `代理已接管 (${proxyStatus?.effectiveProxy}) · 免开系统代理，点击切换节点`
-            : "点击查看代理状态或选择节点"
-        }
-      >
-        <span className={`sb-dot ${hasEffective ? "online" : ""}`} />
-        <Globe size={11} />
-        <span className="sb-proxy-name">{pillLabel}</span>
-        {hasEffective && activeDelay > 0 && (
-          <span className={`proxy-delay-mini ${delayTone(activeDelay)}`}>{activeDelay}ms</span>
-        )}
-      </button>
+      {!hideTrigger && (
+        <button
+          type="button"
+          className={`${isTop ? "tb-dot-btn" : "sb-item"} ${hasEffective ? "online" : ""}`}
+          onClick={onToggle}
+          title={
+            hasEffective
+              ? `${pillLabel}${activeDelay > 0 ? ` · ${activeDelay}ms` : ""} (${proxyStatus?.effectiveProxy}) · 点击切换代理节点`
+              : "点击查看代理状态或选择节点"
+          }
+        >
+          <span className={`sb-dot ${hasEffective ? "online" : ""}`} />
+          {!isTop && <Globe size={11} />}
+          <span className="sb-proxy-name">{isTop ? (isDirect ? "直连" : "代理") : pillLabel}</span>
+          {!isTop && hasEffective && activeDelay > 0 && (
+            <span className={`proxy-delay-mini ${delayTone(activeDelay)}`}>{activeDelay}ms</span>
+          )}
+        </button>
+      )}
 
       {open && (
-        <div className="proxy-popover" onMouseDown={(e) => e.stopPropagation()}>
+        <div
+          className={`proxy-popover ${isTop ? "down" : ""} ${isIsland ? "island-center" : ""}`}
+          onMouseDown={(e) => e.stopPropagation()}
+        >
           <div className="proxy-pop-head">
             <div style={{ minWidth: 0 }}>
               <div style={{ fontSize: 12.5, fontWeight: 650, color: "var(--ink)", display: "flex", alignItems: "center", gap: 6 }}>

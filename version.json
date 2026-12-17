@@ -1,7 +1,7 @@
 {
-  "version": "1.0.7",
-  "repo": "https://gitcode.com/qjwyhdd/dreamcraft-studio",
+  "version": "1.0.8",
+  "repo": "https://github.com/qjwyhdd1234/dreamcraft-studio",
   "branch": "main",
-  "publishedAt": "2026-12-16",
-  "notes": "造梦工坊 v1.0.7：原生集成 Gemini 网页双向工作流（彻底取代 Gemini-Bridge）：内置独立隔离端口 47891 MCP 网关（暴露 21 个造梦工坊工具，主程序零公网暴露）与 cloudflared Quick/Named 隧道托管；支持 256 位私密网址（推荐免跳转）与标准 OAuth 2.1（PKCE S256）双鉴权及弹窗写操作审批；Win32 真 Chrome/Chromium 单窗左侧无缝嵌合（60Hz 随动、Chrome_RenderWidgetHostHWND 动态裁顶去书签栏/叉号、GetWindowRgnBox 自愈、单任务栏图标）；原生 UTF-16LE 系统剪贴板一键发图/3D 锚点、下载自动收图入画布与 4 级雷达、MCP 执行防抖回流共享对话记忆、会话 1:1 绑定与官方 cli_gemini 适配器。"
+  "publishedAt": "2026-12-17",
+  "notes": "GameCraft (造梦工坊) v1.0.8：全新 GameCraft 品牌与三套图标；全界面透明液态玻璃（Liquid Glass）视觉升级与可拖拽双击自动归位灵动岛；左右窗口锚定推拉顶栏与实机/画布滑块切换；对话窗口四组体验升级（纯净时间轴/代码块折叠/悬停引用与灯箱/缩略图拖拽时间点/草稿记忆与插话队列）；AI 原生语音直控接口（9 精简原语 /mcp-voice + /ws/voice-agent + --voice-mcp-stdio 桥接 + 液态玻璃 A/B/C 方案台 + 外部语音自动退让）；内置融合全速实时语音引擎（本地声纹 + gemini-decision-2 零模式旁人语境守门 + 5 秒无声玻璃建议 + 命中后 20 秒 Gemini 4 Live 全双工热直通 + Edge-TTS 播报）。"
 }

@@ -1,28 +1,21 @@
 import React, { useEffect, useRef, useState } from "react";
 import {
   CheckCircle2,
+  ChevronDown,
   Copy,
   Crosshair,
   FolderGit2,
-  FolderOpen,
-  Gauge,
-  GitBranch,
-  History,
-  ListChecks,
+  Keyboard,
+  LogOut,
   Maximize2,
   Minimize2,
   Minus,
-  Monitor,
-  Moon,
   Palette,
-  PanelLeftClose,
-  PanelLeftOpen,
+  Plus,
   RefreshCw,
   Search,
   Settings,
-  SlidersHorizontal,
   Square,
-  Sun,
   X,
 } from "lucide-react";
 import { api, CancelableOp, isAbortError } from "./api";
@@ -32,19 +25,24 @@ import { BuildsDrawer } from "./components/BuildsDrawer";
 import { ChatPane } from "./components/ChatPane";
 import { CommandPalette } from "./components/CommandPalette";
 import { DiffReviewPane } from "./components/DiffReviewPane";
+import { DynamicIsland } from "./components/DynamicIsland";
 import { FileExplorerPane } from "./components/FileExplorerPane";
+import { GameCraftMark } from "./components/GameCraftMark";
 import { GeminiWebPane } from "./components/GeminiWebPane";
 import { MapBuilderWizard } from "./components/MapBuilderWizard";
 import { McpGatewayPopover } from "./components/McpGatewayPopover";
 import { ModelViewer3D } from "./components/ModelViewer3D";
+import { PanelToggleIcon } from "./components/PanelToggleIcon";
 import { PopoverMenu } from "./components/PopoverMenu";
 import { ProxyNodePopover } from "./components/ProxyNodePopover";
 import { QuickPeekTunerFloat } from "./components/QuickPeekTunerFloat";
 import { SettingsModal } from "./components/SettingsModal";
 import { Sidebar } from "./components/Sidebar";
 import { SpatialViewport } from "./components/SpatialViewport";
+import { VoiceProposalDeck } from "./components/VoiceProposalDeck";
 import { WorkerFleetPopover } from "./components/WorkerFleetPopover";
 import { WorkflowRunDrawer } from "./components/WorkflowRunDrawer";
+import { useNativeVoice } from "./hooks/useNativeVoice";
 import type {
   AgentMode,
   AppConfig,
@@ -67,6 +65,11 @@ import type {
   SpatialPick,
   UpdaterConfig,
   UpdaterState,
+  VoiceAgentStatus,
+  VoiceLiveStatus,
+  VoiceLiveSuggestion,
+  VoiceProposal,
+  VoiceSafetyPolicy,
   UsageSnapshot,
   VisualEvolutionRecord,
   WorkflowDomainId,
@@ -117,6 +120,86 @@ export default function App() {
   const [drawerTab, setDrawerTab] = useState<DrawerTab>(null);
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [maximizeWorkbench, setMaximizeWorkbench] = useState(false);
+  const [rightPaneCollapsed, setRightPaneCollapsed] = useState(false);
+  const [wbPhase, setWbPhase] = useState<"open" | "collapsing" | "collapsed" | "expanding">("open");
+  const [wbAnimWidth, setWbAnimWidth] = useState<number>(0);
+  const [wbOffscreen, setWbOffscreen] = useState(false);
+  const splitWrapRef = useRef<HTMLDivElement | null>(null);
+  const workbenchRef = useRef<HTMLElement | null>(null);
+  const wbAnimTimerRef = useRef<number | null>(null);
+  const wbRaf1Ref = useRef<number | null>(null);
+  const wbRaf2Ref = useRef<number | null>(null);
+
+  const clearWbAnim = () => {
+    if (wbAnimTimerRef.current !== null) {
+      window.clearTimeout(wbAnimTimerRef.current);
+      wbAnimTimerRef.current = null;
+    }
+    if (wbRaf1Ref.current !== null) {
+      window.cancelAnimationFrame(wbRaf1Ref.current);
+      wbRaf1Ref.current = null;
+    }
+    if (wbRaf2Ref.current !== null) {
+      window.cancelAnimationFrame(wbRaf2Ref.current);
+      wbRaf2Ref.current = null;
+    }
+  };
+
+  useEffect(() => () => clearWbAnim(), []);
+
+  const setRightCollapsedSmooth = (wantCollapse: boolean) => {
+    if (wantCollapse === rightPaneCollapsed && (wbPhase === "open" || wbPhase === "collapsed")) return;
+    clearWbAnim();
+    if (wantCollapse) setMaximizeWorkbench(false);
+    setRightPaneCollapsed(wantCollapse);
+
+    const splitEl = splitWrapRef.current;
+    const splitCs = splitEl ? window.getComputedStyle(splitEl) : null;
+    const splitInnerW = splitEl
+      ? splitEl.clientWidth - parseFloat(splitCs?.paddingLeft || "0") - parseFloat(splitCs?.paddingRight || "0")
+      : window.innerWidth || 1200;
+    const durMs = 220;
+
+    if (wantCollapse) {
+      const curW = Math.round(
+        workbenchRef.current?.getBoundingClientRect().width || splitInnerW * (1 - chatWidthPct / 100)
+      );
+      setWbAnimWidth(Math.max(300, curW));
+      setWbOffscreen(false);
+      setWbPhase("collapsing");
+      wbRaf1Ref.current = window.requestAnimationFrame(() => {
+        wbRaf1Ref.current = null;
+        wbRaf2Ref.current = window.requestAnimationFrame(() => {
+          wbRaf2Ref.current = null;
+          setWbOffscreen(true);
+        });
+      });
+      wbAnimTimerRef.current = window.setTimeout(() => {
+        wbAnimTimerRef.current = null;
+        setWbPhase("collapsed");
+        window.dispatchEvent(new Event("resize"));
+      }, durMs + 16);
+    } else {
+      const targetW = Math.max(300, Math.round(splitInnerW * (1 - chatWidthPct / 100)) - 8);
+      setWbAnimWidth(targetW);
+      setWbOffscreen(true);
+      setWbPhase("expanding");
+      wbRaf1Ref.current = window.requestAnimationFrame(() => {
+        wbRaf1Ref.current = null;
+        wbRaf2Ref.current = window.requestAnimationFrame(() => {
+          wbRaf2Ref.current = null;
+          setWbOffscreen(false);
+        });
+      });
+      wbAnimTimerRef.current = window.setTimeout(() => {
+        wbAnimTimerRef.current = null;
+        setWbPhase("open");
+        window.dispatchEvent(new Event("resize"));
+      }, durMs + 16);
+    }
+  };
+  const toggleRightPaneRef = useRef<() => void>(() => {});
+  toggleRightPaneRef.current = () => setRightCollapsedSmooth(!rightPaneCollapsed);
   const [active3dModelPath, setActive3dModelPath] = useState<string | null>(null);
   const [modelReloadTick, setModelReloadTick] = useState(0);
   const [liveEvolution, setLiveEvolution] = useState<VisualEvolutionRecord | null>(null);
@@ -132,6 +215,12 @@ export default function App() {
   const [leftViewMode, setLeftViewMode] = useState<"unified" | "gemini_web">("unified");
   const [mcpGatewayStatus, setMcpGatewayStatus] = useState<McpGatewayStatus | null>(null);
   const [showMcpPopover, setShowMcpPopover] = useState(false);
+  const [mcpPopoverTab, setMcpPopoverTab] = useState<"gemini" | "voice">("gemini");
+  const [voiceStatus, setVoiceStatus] = useState<VoiceAgentStatus | null>(null);
+  const [activeVoiceProposal, setActiveVoiceProposal] = useState<VoiceProposal | null>(null);
+  const [voiceLiveStatus, setVoiceLiveStatus] = useState<VoiceLiveStatus | null>(null);
+  const [voiceLiveSuggestion, setVoiceLiveSuggestion] = useState<VoiceLiveSuggestion | null>(null);
+  const suggestionTimerRef = useRef<number | null>(null);
   const [showMapWizard, setShowMapWizard] = useState(false);
   const [mapDirector, setMapDirector] = useState<MapDirectorState | null>(null);
   const [captureTrigger, setCaptureTrigger] = useState(0);
@@ -180,6 +269,8 @@ export default function App() {
   const [showUsagePopover, setShowUsagePopover] = useState(false);
   const [lastGeminiStagedText, setLastGeminiStagedText] = useState("");
   const [showAdvancedStatus, setShowAdvancedStatus] = useState(false);
+  const [showBrandMenu, setShowBrandMenu] = useState(false);
+  const brandMenuRef = useRef<HTMLDivElement | null>(null);
   const [diffCount, setDiffCount] = useState(0);
 
   const [genexState, setGenexState] = useState<GenexState | null>(null);
@@ -210,13 +301,6 @@ export default function App() {
   active3dModelPathRef.current = active3dModelPath || "";
   const workersInFlightRef = useRef<boolean>(false);
   const usageInFlightRef = useRef<boolean>(false);
-  const tabSpatialRef = useRef<HTMLButtonElement | null>(null);
-  const tabCanvasRef = useRef<HTMLButtonElement | null>(null);
-  const [tabIndicator, setTabIndicator] = useState<{ left: number; width: number; visible: boolean }>({
-    left: 0,
-    width: 0,
-    visible: false,
-  });
 
   const activeProjectId = config?.activeProjectId || "";
   const activeProjectIdRef = useRef(activeProjectId);
@@ -249,6 +333,11 @@ export default function App() {
       }
       ws.onopen = () => {
         backoff = 1500;
+        api.getVoiceAgentStatus().then((st) => {
+          setVoiceStatus(st);
+          if (st.activeProposal) setActiveVoiceProposal(st.activeProposal);
+        }).catch(() => {});
+        api.getVoiceLiveStatus().then(setVoiceLiveStatus).catch(() => {});
       };
       ws.onmessage = (e) => {
         try {
@@ -256,6 +345,65 @@ export default function App() {
           if (!ev || typeof ev !== "object") return;
           if (ev.type === "mcp_gateway_status" && ev.gateway) {
             setMcpGatewayStatus(ev.gateway);
+          } else if (ev.type === "voice_live_status" && ev.live) {
+            setVoiceLiveStatus(ev.live);
+            if (ev.live.activeSuggestion === null) {
+              setVoiceLiveSuggestion(null);
+            }
+          } else if (ev.type === "voice_live_suggestion") {
+            if (suggestionTimerRef.current !== null) {
+              window.clearTimeout(suggestionTimerRef.current);
+              suggestionTimerRef.current = null;
+            }
+            const sug: VoiceLiveSuggestion | null = ev.suggestion || null;
+            setVoiceLiveSuggestion(sug);
+            if (sug) {
+              suggestionTimerRef.current = window.setTimeout(() => {
+                setVoiceLiveSuggestion((cur) => (cur?.id === sug.id ? null : cur));
+                suggestionTimerRef.current = null;
+              }, 6500);
+            }
+          } else if (ev.type === "voice_status" && ev.voice) {
+            setVoiceStatus((prev) => ({
+              ...(prev || {}),
+              ...ev.voice,
+              adapterKit: ev.voice.adapterKit || prev?.adapterKit,
+            }));
+            if (ev.voice.activeProposal !== undefined) {
+              setActiveVoiceProposal(ev.voice.activeProposal || null);
+            }
+          } else if (ev.type === "voice_proposal" && ev.proposal) {
+            const prop: VoiceProposal = ev.proposal;
+            setActiveVoiceProposal(prop.status === "dismissed" ? null : prop);
+            if (ev.focusPane === "spatial" || ev.focusPane === "canvas") {
+              setDrawerTab(null);
+              setRightTab(ev.focusPane);
+              if (rightPaneCollapsed) setRightCollapsedSmooth(false);
+            }
+          } else if (ev.type === "voice_approval" && ev.approval) {
+            showToast(`🎙 待确认：${ev.approval.title}（可口头说“确认执行”或点灵动岛放行）`);
+          } else if (ev.type === "voice_human_action" && ev.humanAction) {
+            showToast(`🎙 等待手操：${ev.humanAction.prompt}`);
+          } else if (ev.type === "voice_ui_direct" && ev.directive) {
+            const d = ev.directive;
+            if (d.pane === "spatial" || d.pane === "canvas") {
+              setDrawerTab(null);
+              setRightTab(d.pane);
+              if (rightPaneCollapsed) setRightCollapsedSmooth(false);
+            }
+            if (d.focusSnapshotId) {
+              setSnapshots((cur) => {
+                const hit = cur.find((s) => s.id === d.focusSnapshotId);
+                if (hit) setActiveSnapshot(hit);
+                return cur;
+              });
+            }
+          } else if (ev.type === "voice_toast" && ev.text) {
+            showToast(String(ev.text));
+          } else if (ev.type === "session_updated" && ev.sessionId) {
+            if (ev.sessionId === activeSessionRef.current?.id) {
+              api.listMessages(ev.sessionId).then((r) => setMessages(r.messages || [])).catch(() => {});
+            }
           } else if (ev.type === "mcp_approval_request") {
             if (ev.gateway) setMcpGatewayStatus(ev.gateway);
             setShowMcpPopover(true);
@@ -330,30 +478,45 @@ export default function App() {
     setLeftViewMode("gemini_web");
   };
 
+  const nativeVoice = useNativeVoice({
+    liveStatus: voiceLiveStatus,
+    onStatusRefresh: () => {
+      api.getVoiceLiveStatus().then(setVoiceLiveStatus).catch(() => {});
+    },
+    onToast: (m) => showToast(m),
+  });
+
   const handleSwitchToUnified = () => {
     setLeftViewMode("unified");
-    api.syncGeminiEmbedBounds({ visible: false }).catch(() => {});
+    api.undockGeminiDock().catch(() => {});
   };
 
   const handleSendToGeminiWeb = async (opts?: {
     snapshotId?: string;
+    imagePath?: string;
     pickIds?: string[];
     note?: string;
     copyMode?: "auto" | "image" | "text";
+    autoPaste?: boolean;
   }) => {
     const sid = activeSessionRef.current?.id || "";
     try {
       const needSwitch = leftViewMode !== "gemini_web";
       if (needSwitch) setLeftViewMode("gemini_web");
+      if (maximizeWorkbench) setMaximizeWorkbench(false);
+      const copyMode = opts?.copyMode || "auto";
+      const wantAutoPaste = opts?.autoPaste !== undefined ? opts.autoPaste : copyMode !== "text";
       const brief = await api.stageGeminiWebHandoff({
         sessionId: sid,
         projectId: activeProjectIdRef.current,
         pickIds: opts?.pickIds,
         snapshotId: opts?.snapshotId,
+        imagePath: opts?.imagePath,
         note: opts?.note || "",
         copyToClipboard: true,
-        copyMode: opts?.copyMode || "auto",
+        copyMode,
         focusGemini: true,
+        autoPaste: wantAutoPaste,
       });
       if (brief.handoffText) {
         setLastGeminiStagedText(brief.handoffText);
@@ -361,13 +524,49 @@ export default function App() {
       if (!brief.clipboard?.copiedImage && !brief.clipboard?.copiedText && brief.handoffText) {
         navigator.clipboard?.writeText(brief.handoffText).catch(() => {});
       }
+      const pastedOk = Boolean(brief.autoPasted?.pasted);
       showToast(
         brief.clipboard?.copiedImage
-          ? "已复制实机标注图并聚焦左侧 Gemini，直接按 Ctrl+V 粘贴（可点顶栏复制键补发 3D 坐标文字）"
+          ? pastedOk
+            ? "已把图片自动贴进左侧 Gemini 对话框（如未入框可直接按 Ctrl+V 补粘）"
+            : "已复制图片并聚焦左侧 Gemini，按 Ctrl+V 即可粘贴进输入框"
+          : pastedOk
+          ? "已自动贴入项目进度与 3D 锚点文字到左侧 Gemini"
           : "已复制项目进度与 3D 锚点文字并聚焦左侧 Gemini，直接按 Ctrl+V 粘贴发送"
       );
     } catch (e: any) {
       showToast(`发送给 Gemini 网页失败：${e?.message || String(e)}`);
+    }
+  };
+
+  const handleDropCanvasItemToGemini = (item: DreamcraftDragItem) => {
+    if (!item) return;
+    if (item.snapshotId) {
+      void handleSendToGeminiWeb({
+        snapshotId: item.snapshotId,
+        note: `请查看实机画面「${item.name}」`,
+        copyMode: "image",
+        autoPaste: true,
+      });
+      return;
+    }
+    const isImg =
+      item.kind === "image" || /\.(png|jpe?g|webp|bmp|gif)$/i.test(item.path || "");
+    if (isImg && item.path) {
+      void handleSendToGeminiWeb({
+        imagePath: item.path,
+        note: `请查看画布图片「${item.name}」`,
+        copyMode: "image",
+        autoPaste: true,
+      });
+      return;
+    }
+    if (item.path) {
+      void handleSendToGeminiWeb({
+        note: `请查看项目文件：\`${item.path}\``,
+        copyMode: "text",
+        autoPaste: true,
+      });
     }
   };
   const activeSessionIdRef = useRef<string>(activeSession?.id || "");
@@ -377,14 +576,20 @@ export default function App() {
   const usagePopoverRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
-    if (!showUsagePopover) return;
+    if (!showUsagePopover && !showBrandMenu) return;
     const onDocDown = (e: MouseEvent) => {
-      if (usagePopoverRef.current && !usagePopoverRef.current.contains(e.target as Node)) {
+      if (showUsagePopover && usagePopoverRef.current && !usagePopoverRef.current.contains(e.target as Node)) {
         setShowUsagePopover(false);
+      }
+      if (showBrandMenu && brandMenuRef.current && !brandMenuRef.current.contains(e.target as Node)) {
+        setShowBrandMenu(false);
       }
     };
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setShowUsagePopover(false);
+      if (e.key === "Escape") {
+        setShowUsagePopover(false);
+        setShowBrandMenu(false);
+      }
     };
     window.addEventListener("mousedown", onDocDown);
     window.addEventListener("keydown", onKey);
@@ -392,7 +597,7 @@ export default function App() {
       window.removeEventListener("mousedown", onDocDown);
       window.removeEventListener("keydown", onKey);
     };
-  }, [showUsagePopover]);
+  }, [showUsagePopover, showBrandMenu]);
 
   const showToast = (msg: string) => {
     if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
@@ -407,22 +612,6 @@ export default function App() {
       }, 240);
     }, 2400);
   };
-
-  useEffect(() => {
-    const syncIndicator = () => {
-      if (drawerTab) {
-        setTabIndicator((prev) => (prev.visible ? { ...prev, visible: false } : prev));
-        return;
-      }
-      const btn = rightTab === "spatial" ? tabSpatialRef.current : tabCanvasRef.current;
-      if (btn) {
-        setTabIndicator({ left: btn.offsetLeft + 8, width: Math.max(16, btn.offsetWidth - 16), visible: true });
-      }
-    };
-    syncIndicator();
-    window.addEventListener("resize", syncIndicator);
-    return () => window.removeEventListener("resize", syncIndicator);
-  }, [rightTab, drawerTab, sidebarOpen, maximizeWorkbench]);
 
   const refreshStudio = async () => {
     try {
@@ -526,9 +715,12 @@ export default function App() {
       if (k === "k") {
         e.preventDefault();
         setCmdOpen((v) => !v);
-      } else if (k === "b") {
+      } else if (k === "b" && !e.shiftKey) {
         e.preventDefault();
         setSidebarOpen((v) => !v);
+      } else if ((k === "b" && e.shiftKey) || e.key === "]") {
+        e.preventDefault();
+        toggleRightPaneRef.current();
       } else if (e.key === "\\") {
         e.preventDefault();
         setMaximizeWorkbench((v) => !v);
@@ -700,6 +892,7 @@ export default function App() {
   };
 
   const navigateWorkbench = (tab: "spatial" | "design" | "assets" | "diff" | "files") => {
+    if (rightPaneCollapsed) setRightCollapsedSmooth(false);
     if (tab === "spatial") {
       setDrawerTab(null);
       setRightTab("spatial");
@@ -1460,6 +1653,19 @@ export default function App() {
     refreshProxyStatus();
   };
 
+  const handleAttachSnapshotToComposer = async (snap: Snapshot) => {
+    if (!snap?.id) return;
+    try {
+      const res = await api.pickSnapshot(snap.id, { u: 0.5, v: 0.5, box: [0.02, 0.02, 0.98, 0.98], radius: 14 });
+      if (res.pick) {
+        handleAttachPick({ pick: res.pick, focusedPartPaths: [] });
+        showToast(`已引用实机画面「${snap.title || "当前快照"}」进输入框`);
+        return;
+      }
+    } catch {}
+    showToast("引用快照失败，请重新抓取实机画面");
+  };
+
   const handleDropCanvasItem = async (item: DreamcraftDragItem) => {
     if (!item) return;
     if (item.kind === "snapshot" && item.snapshotId) {
@@ -1550,103 +1756,658 @@ export default function App() {
 
   const handleTopbarMouseDown = (e: React.MouseEvent<HTMLElement>) => {
     if (!isFramelessWin || e.button !== 0 || e.detail >= 2) return;
-    if ((e.target as HTMLElement).closest("button, input, select, .popover-wrap, .status-pill")) return;
+    if ((e.target as HTMLElement).closest("button, input, select, .popover-wrap, .status-pill, .di-anchor, .di-shell, .di-satellite, .tb-brand-pop, .brand-menu-trigger, .tb-right-tabs")) return;
     if (winMaximized) setWinMaximized(false);
     pyApi()?.start_drag?.();
   };
 
   const handleTopbarDoubleClick = (e: React.MouseEvent<HTMLElement>) => {
     if (!isFramelessWin) return;
-    if ((e.target as HTMLElement).closest("button, input, select, .popover-wrap, .status-pill")) return;
+    if ((e.target as HTMLElement).closest("button, input, select, .popover-wrap, .status-pill, .di-anchor, .di-shell, .di-satellite, .tb-brand-pop, .brand-menu-trigger, .tb-right-tabs")) return;
     pyApi()?.toggle_maximize?.().then((v: boolean) => setWinMaximized(Boolean(v))).catch(() => {});
+  };
+
+  const handleStopAllOps = async () => {
+    if (sending) handleStopTurn();
+    try {
+      await api.cancelAllOps({ stop_workers: true, stop_playtest: studioStatus.connected });
+      refreshWorkers(activeProjectId);
+      api.getUpdaterStatus().then(setUpdaterState).catch(() => {});
+      showToast("已手动停止全部进行中的任务");
+    } catch {}
+  };
+
+  const handleQuickPlaytestFromIsland = () => {
+    navigateWorkbench("spatial");
+    api
+      .verifyGameplay({
+        project_id: activeProjectId,
+        test_goal: "灵动岛一键 Playtest 玩法验收",
+        capture_motion: true,
+        stop_after: true,
+      })
+      .then((res) => {
+        setSnapshots((prev) => [res.anim, res.sheet, ...prev.filter((s) => s.id !== res.anim.id && s.id !== res.sheet.id)]);
+        setActiveSnapshot(res.anim);
+        showToast(res.passed ? "Playtest 检验通过（0 报错）" : `检测到 ${res.errors.length} 处报错`);
+      })
+      .catch((e) => showToast(`Playtest 检验失败：${e?.message || String(e)}`));
   };
 
   return (
     <div className="app-shell">
       {/* Minimal Quiet Integrated Title Bar */}
       <header
-        className="topbar minimal"
+        className={`topbar minimal ${sidebarOpen ? "has-sidebar" : ""} ${rightPaneCollapsed ? "right-collapsed" : ""}`}
         style={!isFramelessWin ? { paddingRight: 10 } : undefined}
         onMouseDown={handleTopbarMouseDown}
         onDoubleClick={handleTopbarDoubleClick}
       >
         <div className="topbar-left">
-          <button
-            className="btn btn-ghost btn-icon sm"
-            onClick={() => setSidebarOpen((s) => !s)}
-            title="收起 / 展开会话侧栏 (Ctrl+B)"
-          >
-            {sidebarOpen ? <PanelLeftClose size={15} /> : <PanelLeftOpen size={15} />}
-          </button>
+          {/* Fixed Window/Sidebar Corner Anchor — expands cleanly to 228px with Sidebar to push Chat tools in lockstep */}
+          <div className={`tb-corner-slot ${sidebarOpen ? "is-sidebar-open" : ""}`}>
+            <div className="popover-wrap" ref={brandMenuRef}>
+            <button
+              type="button"
+              className={`brand-menu-trigger ${showBrandMenu ? "open" : ""}`}
+              onClick={() => {
+                setShowBrandMenu((v) => !v);
+                setShowAdvancedStatus(false);
+                setShowProxyPopover(false);
+                setShowMcpPopover(false);
+                setShowFleetPopover(false);
+                setShowUsagePopover(false);
+              }}
+              title="GameCraft 主菜单"
+              aria-label="GameCraft 主菜单"
+              aria-expanded={showBrandMenu}
+            >
+              <GameCraftMark size={16} />
+              <ChevronDown size={11} className="brand-menu-caret" />
+            </button>
 
-          <div className="brand-pill" title="造梦工坊 · Dreamcraft Studio">
-            <img
-              src="/icon.png"
-              alt="造梦工坊"
-              style={{ width: 18, height: 18, borderRadius: 5, display: "block", flexShrink: 0 }}
-            />
-            <span>造梦工坊</span>
+            {showBrandMenu && (
+              <div className="tb-brand-pop" onMouseDown={(e) => e.stopPropagation()}>
+                <div className="tb-brand-head">
+                  <GameCraftMark size={15} />
+                  <span className="tb-brand-name">GameCraft</span>
+                  <span className="tb-brand-ver mono">
+                    v{updaterState?.currentVersion || "1.0.7"}
+                  </span>
+                </div>
+
+                <div className="tb-overview-section">
+                  <button
+                    type="button"
+                    className="tb-overview-row"
+                    onClick={() => {
+                      setShowBrandMenu(false);
+                      handleCreateSession();
+                    }}
+                  >
+                    <Plus size={13} />
+                    <span>新建对话</span>
+                    <span className="tb-overview-meta mono">Ctrl+N</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="tb-overview-row"
+                    onClick={() => {
+                      setShowBrandMenu(false);
+                      setCmdOpen(true);
+                    }}
+                  >
+                    <Search size={13} />
+                    <span>命令面板</span>
+                    <span className="tb-overview-meta mono">Ctrl+K</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="tb-overview-row"
+                    onClick={() => {
+                      setShowBrandMenu(false);
+                      openSettingsTab("workspaces");
+                    }}
+                  >
+                    <FolderGit2 size={13} />
+                    <span>管理项目工作区</span>
+                  </button>
+                </div>
+
+                <div className="tb-overview-divider" />
+
+                <div className="tb-overview-section">
+                  <button
+                    type="button"
+                    className="tb-overview-row"
+                    onClick={() => {
+                      setShowBrandMenu(false);
+                      setSidebarOpen((s) => !s);
+                    }}
+                  >
+                    <PanelToggleIcon side="left" filled={sidebarOpen} size={13} />
+                    <span>{sidebarOpen ? "收起会话侧栏" : "展开会话侧栏"}</span>
+                    <span className="tb-overview-meta mono">Ctrl+B</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="tb-overview-row"
+                    onClick={() => {
+                      setShowBrandMenu(false);
+                      setRightCollapsedSmooth(!rightPaneCollapsed);
+                    }}
+                  >
+                    <PanelToggleIcon side="right" filled={!rightPaneCollapsed} size={13} />
+                    <span>{rightPaneCollapsed ? "展开右侧画布" : "收起右侧画布"}</span>
+                    <span className="tb-overview-meta mono">Ctrl+]</span>
+                  </button>
+                  {typeof pyApi()?.hide_to_tray === "function" && (
+                    <button
+                      type="button"
+                      className="tb-overview-row"
+                      onClick={() => {
+                        setShowBrandMenu(false);
+                        pyApi()?.hide_to_tray?.();
+                      }}
+                    >
+                      <Minus size={13} />
+                      <span>隐藏到后台托盘</span>
+                    </button>
+                  )}
+                </div>
+
+                <div className="tb-overview-divider" />
+
+                <div className="tb-overview-section">
+                  <button
+                    type="button"
+                    className="tb-overview-row"
+                    onClick={() => {
+                      setShowBrandMenu(false);
+                      openSettingsTab("models");
+                    }}
+                  >
+                    <Settings size={13} />
+                    <span>偏好设置与模型通道</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="tb-overview-row"
+                    onClick={() => {
+                      setShowBrandMenu(false);
+                      openSettingsTab("shortcuts");
+                    }}
+                  >
+                    <Keyboard size={13} />
+                    <span>快捷键一览</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="tb-overview-row"
+                    onClick={() => {
+                      setShowBrandMenu(false);
+                      openSettingsTab("general");
+                    }}
+                  >
+                    <RefreshCw size={13} />
+                    <span>检查更新</span>
+                    {updaterState?.checkResult?.hasUpdate && (
+                      <span className="tb-overview-meta mono" style={{ color: "var(--green)" }}>
+                        v{updaterState.checkResult.latestVersion}
+                      </span>
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    className="tb-overview-row"
+                    onClick={() => {
+                      setShowBrandMenu(false);
+                      window.location.reload();
+                    }}
+                  >
+                    <RefreshCw size={13} />
+                    <span>重新加载界面</span>
+                  </button>
+                  {typeof pyApi()?.close === "function" && (
+                    <button
+                      type="button"
+                      className="tb-overview-row danger"
+                      onClick={() => {
+                        setShowBrandMenu(false);
+                        pyApi()?.close?.();
+                      }}
+                    >
+                      <LogOut size={13} />
+                      <span>退出 GameCraft</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
           </div>
 
-          <span className="slash-sep">/</span>
+          <button
+            className={`btn btn-ghost btn-icon sm panel-toggle-btn ${sidebarOpen ? "is-open" : ""}`}
+            onClick={() => setSidebarOpen((s) => !s)}
+            title={sidebarOpen ? "收起会话侧栏 (Ctrl+B)" : "展开会话侧栏 (Ctrl+B)"}
+          >
+            <PanelToggleIcon side="left" filled={sidebarOpen} size={15} />
+          </button>
+          </div>
 
-          {config && projectOptions.length > 0 && (
-            <PopoverMenu
-              value={config.activeProjectId}
-              options={projectOptions}
-              onChange={async (pid) => {
-                const updated = await api.patchConfig({ activeProjectId: pid });
-                setConfig(updated);
-                showToast(`已切换工作区：${pid}`);
-              }}
+          {/* Chat-Pane Top-Left Tools — pushed/pulled in 1:1 lockstep with Chat Window, collapses when Chat is hidden */}
+          <div
+            className={`tb-chat-tools-clip ${maximizeWorkbench ? "is-hidden" : ""}`}
+            aria-hidden={maximizeWorkbench}
+          >
+            <div className="tb-chat-tools-inner">
+              {config && projectOptions.length > 0 && (
+                <PopoverMenu
+                  value={config.activeProjectId}
+                  options={projectOptions}
+                  onChange={async (pid) => {
+                    const updated = await api.patchConfig({ activeProjectId: pid });
+                    setConfig(updated);
+                    showToast(`已切换工作区：${pid}`);
+                  }}
+                  direction="down"
+                  title="切换当前项目工作区"
+                />
+              )}
+
+              {leftViewMode === "unified" && activeSession?.title && (
+                <span className="tb-session-crumb" title={activeSession.title}>
+                  <span className="slash-sep">/</span>
+                  <span className="tb-session-name">{activeSession.title}</span>
+                </span>
+              )}
+
+              {leftViewMode === "unified" && (
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-icon sm"
+                  onClick={handleCreateSession}
+                  title="新建对话 (Ctrl+N)"
+                >
+                  <Plus size={14} />
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+
+        {/* Center: Floating Apple-Style Liquid-Morph Dynamic Island + Center Sub-Popovers */}
+        <div className="topbar-center">
+          <DynamicIsland
+            open={showAdvancedStatus}
+            onToggle={() => {
+              setShowAdvancedStatus((v) => !v);
+              setShowProxyPopover(false);
+              setShowMcpPopover(false);
+              setShowFleetPopover(false);
+              setShowUsagePopover(false);
+              setShowBrandMenu(false);
+            }}
+            onClose={() => setShowAdvancedStatus(false)}
+            sending={sending}
+            liveStatus={liveStatus}
+            workingCount={workingCount}
+            needsYouCount={needsYouCount}
+            workersTotal={workers.length}
+            onStopAll={handleStopAllOps}
+            studioConnected={studioStatus.connected}
+            studioLabel={studioStatus.label}
+            onRefreshStudio={() => {
+              refreshStudio();
+              showToast("正在重新探测本机 Roblox Studio…");
+            }}
+            proxyStatus={proxyStatus}
+            onOpenProxy={() => setShowProxyPopover(true)}
+            mcpStatus={mcpGatewayStatus}
+            onOpenMcp={(tab) => {
+              setMcpPopoverTab(tab || "gemini");
+              setShowMcpPopover(true);
+            }}
+            voiceStatus={voiceStatus}
+            voiceLiveStatus={voiceLiveStatus}
+            voiceLiveSuggestion={voiceLiveSuggestion}
+            nativeVoice={nativeVoice}
+            onUpdateVoiceLiveConfig={async (patch) => {
+              try {
+                const next = await api.updateVoiceLiveConfig(patch);
+                setVoiceLiveStatus(next);
+              } catch (e: any) {
+                showToast(`更新语音配置失败：${e?.message || String(e)}`);
+              }
+            }}
+            onDownloadVoiceModels={async () => {
+              try {
+                await api.downloadVoiceModels();
+                showToast("已开始后台下载 SenseVoice 双语识别 + Silero VAD + 3D-Speaker 声纹模型");
+                api.getVoiceLiveStatus().then(setVoiceLiveStatus).catch(() => {});
+              } catch (e: any) {
+                showToast(`启动下载失败：${e?.message || String(e)}`);
+              }
+            }}
+            onClearVoiceprint={async () => {
+              try {
+                await api.clearVoiceprint();
+                showToast("已清除本机主人声纹");
+                api.getVoiceLiveStatus().then(setVoiceLiveStatus).catch(() => {});
+              } catch {}
+            }}
+            onAcceptVoiceSuggestion={async (id) => {
+              try {
+                setVoiceLiveSuggestion(null);
+                const res = await api.acceptVoiceSuggestion(id);
+                if (res?.spokenSummary) showToast(res.spokenSummary);
+              } catch {}
+            }}
+            onDismissVoiceSuggestion={() => setVoiceLiveSuggestion(null)}
+            onResolveVoiceApproval={async (approvalId, approved) => {
+              try {
+                const res = await api.resolveVoiceApproval(approvalId, approved);
+                showToast(res?.spokenSummary || (approved ? "已放行语音任务" : "已拒绝语音任务"));
+                api.getVoiceAgentStatus().then(setVoiceStatus).catch(() => {});
+              } catch (e: any) {
+                showToast(`处理失败：${e?.message || String(e)}`);
+              }
+            }}
+            onCompleteVoiceHuman={async (actionId) => {
+              try {
+                await api.completeVoiceHumanAction(actionId, {
+                  activeSnapshotId: activeSnapshot?.id || "",
+                  attachedPicksCount: attachedPicks.length,
+                });
+                showToast("已交回给外部语音助手继续执行");
+                api.getVoiceAgentStatus().then(setVoiceStatus).catch(() => {});
+              } catch (e: any) {
+                showToast(`交回失败：${e?.message || String(e)}`);
+              }
+            }}
+            onSetVoicePolicy={async (pol: VoiceSafetyPolicy) => {
+              try {
+                const next = await api.setVoicePolicy(pol);
+                setVoiceStatus((prev) => ({ ...(prev || {}), ...next, adapterKit: prev?.adapterKit }));
+              } catch (e: any) {
+                showToast(`切换策略失败：${e?.message || String(e)}`);
+              }
+            }}
+            onDisconnectVoice={async () => {
+              try {
+                const next = await api.disconnectVoiceClient();
+                setVoiceStatus((prev) => ({ ...(prev || {}), ...next, adapterKit: prev?.adapterKit }));
+                showToast("已断开外部语音接管");
+              } catch {}
+            }}
+            previewSnapshot={activeSnapshot || snapshots[0] || null}
+            onOpenSnapshot={() => navigateWorkbench("spatial")}
+            onQuickCapture={() => {
+              navigateWorkbench("spatial");
+              setCaptureTrigger((n) => n + 1);
+            }}
+            onQuickPlaytest={handleQuickPlaytestFromIsland}
+            usageSnap={usageSnap}
+            onOpenUsage={() => setShowUsagePopover(true)}
+            drawerTab={drawerTab}
+            diffCount={diffCount}
+            builds={builds}
+            onToggleDrawer={(tab) => {
+              if (rightPaneCollapsed) setRightCollapsedSmooth(false);
+              setDrawerTab((cur) => (cur === tab ? null : tab));
+            }}
+            onOpenWorkers={() => setShowFleetPopover(true)}
+            onOpenCommandPalette={() => setCmdOpen(true)}
+            onOpenSettings={(tab) => openSettingsTab(tab || "models")}
+            leftViewMode={leftViewMode}
+            onToggleWebCompanion={() => {
+              if (leftViewMode === "gemini_web") handleSwitchToUnified();
+              else handleSwitchToGeminiWeb();
+            }}
+            themePref={themePref}
+            onChangeTheme={handleSaveTheme}
+            updaterState={updaterState}
+            canHideToTray={typeof pyApi()?.hide_to_tray === "function"}
+            onHideToTray={() => pyApi()?.hide_to_tray?.()}
+          />
+
+          {/* Center-Anchored Island Sub-Popovers (Proxy / MCP / Workers / Quota) */}
+          <ProxyNodePopover
+            proxyStatus={proxyStatus}
+            placement="island"
+            hideTrigger
+            open={showProxyPopover}
+            onToggle={() => {
+              setShowProxyPopover((v) => !v);
+              setShowMcpPopover(false);
+              setShowFleetPopover(false);
+              setShowUsagePopover(false);
+              setShowAdvancedStatus(false);
+              setShowBrandMenu(false);
+            }}
+            onClose={() => setShowProxyPopover(false)}
+            onRefreshStatus={refreshProxyStatus}
+            onSaveNetwork={handleSaveNetwork}
+            onOpenSettings={() => openSettingsTab("general")}
+            onToast={showToast}
+          />
+
+          <McpGatewayPopover
+            status={mcpGatewayStatus}
+            voiceStatus={voiceStatus}
+            initialTab={mcpPopoverTab}
+            placement="island"
+            hideTrigger
+            open={showMcpPopover}
+            onToggle={() => {
+              setShowMcpPopover((v) => !v);
+              setShowProxyPopover(false);
+              setShowFleetPopover(false);
+              setShowUsagePopover(false);
+              setShowAdvancedStatus(false);
+              setShowBrandMenu(false);
+            }}
+            onClose={() => setShowMcpPopover(false)}
+            onStatusChange={setMcpGatewayStatus}
+            onVoiceStatusChange={(next) => {
+              setVoiceStatus((prev) => ({
+                ...(prev || {}),
+                ...next,
+                adapterKit: next.adapterKit || prev?.adapterKit,
+              }));
+              if (next.activeProposal !== undefined) {
+                setActiveVoiceProposal(next.activeProposal || null);
+              }
+            }}
+            onToast={showToast}
+          />
+
+          {showFleetPopover && (
+            <WorkerFleetPopover
+              projectId={activeProjectId}
+              workers={workers}
+              needsYouCount={needsYouCount}
+              workingCount={workingCount}
+              open={showFleetPopover}
               direction="down"
-              title="切换当前项目工作区"
+              anchor="island"
+              hideTrigger
+              onToggle={() => setShowFleetPopover((v) => !v)}
+              onRefresh={() => refreshWorkers(activeProjectId)}
+              onOpenWorkerSession={async (sid) => {
+                const res = await api.listSessions(activeProjectId);
+                const list = res.sessions || [];
+                setSessions(list);
+                const found = list.find((s) => s.id === sid);
+                if (found) setActiveSession(found);
+              }}
+              onOpenWorkerSnapshot={async (snapId) => {
+                try {
+                  const r = await api.getSnapshot(snapId);
+                  if (r.snapshot) {
+                    setSnapshots((prev) => [r.snapshot, ...prev.filter((s) => s.id !== r.snapshot.id)]);
+                    setActiveSnapshot(r.snapshot);
+                    navigateWorkbench("spatial");
+                  }
+                } catch {}
+              }}
+              onToast={showToast}
             />
+          )}
+
+          {showUsagePopover && (
+            <div className="popover-wrap" ref={usagePopoverRef}>
+              <div className="quota-popover island-center" onClick={(e) => e.stopPropagation()}>
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+                  <span style={{ fontSize: 12, fontWeight: 650 }}>实时订阅额度</span>
+                  <div style={{ display: "flex", gap: 4 }}>
+                    <button
+                      className="btn btn-ghost btn-icon sm"
+                      onClick={() => {
+                        refreshUsage(true);
+                        showToast("正在刷新 Antigravity / CLI 额度…");
+                      }}
+                      title="强制刷新"
+                    >
+                      <RefreshCw size={11} />
+                    </button>
+                    <button className="btn btn-ghost btn-icon sm" onClick={() => setShowUsagePopover(false)}>
+                      <X size={12} />
+                    </button>
+                  </div>
+                </div>
+
+                {(usageSnap?.antigravity?.rows || []).length > 0 ? (
+                  <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                    {usageSnap!.antigravity.rows.map((row, idx) => (
+                      <div key={idx} className="quota-row">
+                        <div style={{ display: "flex", justifyContent: "space-between", fontSize: 11 }}>
+                          <span style={{ color: "var(--ink)" }}>{row.group} · {row.window.replace("Limit Remaining", "")}</span>
+                          <span className="mono" style={{ color: row.status === "critical" ? "#e11d48" : row.status === "warn" ? "#d97706" : "var(--green)", fontWeight: 650 }}>
+                            余 {row.remainingPct}%
+                          </span>
+                        </div>
+                        <div className="quota-bar-bg">
+                          <div className={`quota-bar-fill ${row.status}`} style={{ width: `${row.remainingPct}%` }} />
+                        </div>
+                        {row.resetAt && (
+                          <div className="mono" style={{ fontSize: 9.5, color: "var(--ink-3)" }}>
+                            重置：{new Date(row.resetAt).toLocaleString()}
+                          </div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <div style={{ fontSize: 11, color: "var(--ink-3)" }}>暂未读到 agy 限额信息</div>
+                )}
+
+                <div style={{ borderTop: "1px solid var(--border)", paddingTop: 6, display: "flex", flexDirection: "column", gap: 4, fontSize: 11, color: "var(--ink-2)" }}>
+                  <div>Codex CLI：{usageSnap?.codex?.installed ? `已就绪 (${usageSnap.codex.defaultModel || "默认"})` : "未安装"}</div>
+                  <div>Claude Code：{usageSnap?.claude?.installed ? "已就绪" : "未安装"}</div>
+                  <div>CC Switch：{usageSnap?.ccSwitchCount || 0} 条中转通道</div>
+                </div>
+                <button
+                  className="btn btn-sm"
+                  style={{ justifyContent: "center" }}
+                  onClick={() => {
+                    setShowUsagePopover(false);
+                    setShowSettings(true);
+                  }}
+                >
+                  管理通道与设置
+                </button>
+              </div>
+            </div>
           )}
         </div>
 
-        <div className="topbar-spacer" />
-
+        {/* Right: Anchored Strictly Above Right Workbench Pane (Sliding Segmented Switch + Push/Pull Collapse Track) */}
         <div className="topbar-right">
-          <button
-            className="btn btn-ghost btn-icon sm"
-            onClick={() => setCmdOpen(true)}
-            title="命令面板 · 搜索代码/模型/操作 (Ctrl+K)"
+          <div
+            className={`tb-right-tools-clip ${rightPaneCollapsed ? "is-collapsed" : ""}`}
+            aria-hidden={rightPaneCollapsed}
           >
-            <Search size={14} />
-          </button>
+            <div className="tb-right-tools-inner">
+              <div className="tb-right-tabs" role="tablist" aria-label="右侧工作区视图">
+                <span
+                  className={`tb-rtab-thumb ${
+                    drawerTab ? "is-hidden" : rightTab === "canvas" ? "pos-canvas" : "pos-spatial"
+                  }`}
+                  aria-hidden="true"
+                />
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={!drawerTab && rightTab === "spatial"}
+                  className={`tb-rtab ${!drawerTab && rightTab === "spatial" ? "active" : ""}`}
+                  onClick={() => navigateWorkbench("spatial")}
+                  title="Roblox Studio 实机视口与指哪改哪"
+                >
+                  <Crosshair size={12} /> 实机
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={!drawerTab && rightTab === "canvas"}
+                  className={`tb-rtab ${!drawerTab && rightTab === "canvas" ? "active" : ""}`}
+                  onClick={() => {
+                    setDrawerTab(null);
+                    setRightTab("canvas");
+                  }}
+                  title="无限设计画布、3D 资产与实时调参台"
+                >
+                  <Palette size={12} /> 画布
+                </button>
+              </div>
+
+              {drawerTab && (
+                <button
+                  type="button"
+                  className="tb-drawer-pill"
+                  onClick={() => setDrawerTab(null)}
+                  title="关闭当前抽屉并返回实机/画布"
+                >
+                  <span>
+                    {drawerTab === "diff"
+                      ? `Diff${diffCount > 0 ? ` (${diffCount})` : ""}`
+                      : drawerTab === "files"
+                      ? "项目文件"
+                      : drawerTab === "builds"
+                      ? "构建清单"
+                      : "运行记忆"}
+                  </span>
+                  <X size={11} />
+                </button>
+              )}
+
+              <button
+                className="btn btn-ghost btn-icon sm"
+                onClick={() => {
+                  setMaximizeWorkbench((m) => {
+                    const next = !m;
+                    if (next && rightPaneCollapsed) {
+                      clearWbAnim();
+                      setRightPaneCollapsed(false);
+                      setWbPhase("open");
+                      setWbOffscreen(false);
+                    }
+                    return next;
+                  });
+                }}
+                title={maximizeWorkbench ? "恢复分栏视图 (Ctrl+\\)" : "最大化右侧空间画布 (Ctrl+\\)"}
+              >
+                {maximizeWorkbench ? <Minimize2 size={14} /> : <Maximize2 size={14} />}
+              </button>
+            </div>
+          </div>
 
           <button
-            className={`btn btn-ghost btn-icon sm ${drawerTab ? "active-subtle" : ""}`}
-            style={{ position: "relative" }}
-            onClick={() => setDrawerTab((cur) => (cur ? null : diffCount > 0 ? "diff" : "files"))}
-            title="打开工作区抽屉（代码 Diff / 代码文件 / 构建进度）"
+            className={`btn btn-ghost btn-icon sm panel-toggle-btn ${!rightPaneCollapsed ? "is-open" : ""}`}
+            onClick={() => setRightCollapsedSmooth(!rightPaneCollapsed)}
+            title={rightPaneCollapsed ? "展开右侧实机与画布工作区 (Ctrl+])" : "收起右侧工作区 (Ctrl+])"}
           >
-            <FolderOpen size={14} />
-            {diffCount > 0 && <span className="tiny-dot" />}
-          </button>
-
-          <button
-            className="btn btn-ghost btn-icon sm"
-            onClick={() => setMaximizeWorkbench((m) => !m)}
-            title={maximizeWorkbench ? "恢复分栏视图 (Ctrl+\\)" : "最大化右侧空间画布 (Ctrl+\\)"}
-          >
-            {maximizeWorkbench ? <Minimize2 size={14} /> : <Maximize2 size={14} />}
-          </button>
-
-          {updaterState?.checkResult?.hasUpdate && (
-            <button
-              className="update-topbar-pill"
-              onClick={() => openSettingsTab("general")}
-              title={`发现新版本 v${updaterState.checkResult.latestVersion}，点击查看更新`}
-            >
-              <span className="update-dot" />
-              <span>新版本 v{updaterState.checkResult.latestVersion}</span>
-            </button>
-          )}
-
-          <button className="btn btn-ghost btn-icon sm" onClick={() => openSettingsTab("models")} title="设置与主题">
-            <Settings size={14} />
+            <PanelToggleIcon side="right" filled={!rightPaneCollapsed} size={15} />
           </button>
 
           {isFramelessWin && (
@@ -1704,11 +2465,13 @@ export default function App() {
           />
         </div>
 
+        <div className="ide-workspace-split" ref={splitWrapRef}>
         {!maximizeWorkbench && (
           <>
             {leftViewMode === "gemini_web" ? (
               <GeminiWebPane
-                widthPercent={chatWidthPct}
+                widthPercent={wbPhase === "collapsed" ? 100 : chatWidthPct}
+                rightCollapsed={rightPaneCollapsed}
                 projectId={activeProjectId}
                 activeSession={activeSession}
                 mcpStatus={mcpGatewayStatus}
@@ -1720,14 +2483,19 @@ export default function App() {
                   showProxyPopover ||
                   showFleetPopover ||
                   showUsagePopover ||
+                  showAdvancedStatus ||
+                  showBrandMenu ||
                   sidebarOpen
                 }
                 lastStagedText={lastGeminiStagedText}
                 onSwitchToUnified={handleSwitchToUnified}
+                onExpandRight={() => setRightCollapsedSmooth(false)}
+                onDropItemToGemini={handleDropCanvasItemToGemini}
                 onSyncTextToGemini={() =>
                   handleSendToGeminiWeb({
                     note: "请接续当前项目进度并核对下一步任务",
                     copyMode: "text",
+                    autoPaste: false,
                   })
                 }
                 onCopyLastText={() => {
@@ -1750,7 +2518,9 @@ export default function App() {
             ) : (
             <ChatPane
               projectId={activeProjectId}
-              widthPercent={chatWidthPct}
+              widthPercent={rightPaneCollapsed ? 100 : chatWidthPct}
+              rightCollapsed={rightPaneCollapsed}
+              onExpandRight={() => setRightCollapsedSmooth(false)}
               activeSession={activeSession}
               messages={messages}
               modelCatalog={modelCatalog}
@@ -1829,6 +2599,8 @@ export default function App() {
                 setActiveSnapshot(snap);
                 navigateWorkbench("spatial");
               }}
+              activeSnapshot={activeSnapshot}
+              onAttachSnapshot={handleAttachSnapshotToComposer}
               onOpenMapWizard={() => setShowMapWizard(true)}
               onQuickAction={(action, prompt) => {
                 if (action === "capture") {
@@ -1925,71 +2697,70 @@ export default function App() {
                 }
               }}
               onSwitchToGeminiWeb={handleSwitchToGeminiWeb}
+              onOpenDiff={() => {
+                if (rightPaneCollapsed) setRightCollapsedSmooth(false);
+                setDrawerTab("diff");
+              }}
+              onOpenFilePath={(fp) => {
+                navigator.clipboard?.writeText(fp).catch(() => {});
+                if (rightPaneCollapsed) setRightCollapsedSmooth(false);
+                setDrawerTab("files");
+                const base = fp.split(/[\\/]/).pop() || fp;
+                showToast(`已打开文件面板并复制路径：${base}`);
+              }}
               onToast={showToast}
             />
             )}
 
-            <div
-              className={`split-handle ${draggingSplit ? "dragging" : ""}`}
-              onMouseDown={() => setDraggingSplit(true)}
-              title="左右拖拽调整分栏宽度"
-            />
+            {wbPhase === "open" && (
+              <div
+                className={`split-handle ${draggingSplit ? "dragging" : ""}`}
+                onMouseDown={() => setDraggingSplit(true)}
+                title="左右拖拽调整分栏宽度"
+              />
+            )}
           </>
         )}
 
         {/* Column 3: Ultra-Minimal Right Workbench — ONLY 2 Main Tabs (实机 | 画布) + Slide-Over Drawer for Code/Diff/Builds */}
-        <main className="workbench-pane" style={{ position: "relative" }}>
-          <div className="workbench-tabs minimal">
-            <div className="tab-strip">
-              <button
-                ref={tabSpatialRef}
-                className={`wb-tab ${!drawerTab && rightTab === "spatial" ? "active" : ""}`}
-                onClick={() => navigateWorkbench("spatial")}
-              >
-                <Crosshair size={13} /> 实机
-              </button>
-              <button
-                ref={tabCanvasRef}
-                className={`wb-tab ${!drawerTab && rightTab === "canvas" ? "active" : ""}`}
-                onClick={() => {
-                  setDrawerTab(null);
-                  setRightTab("canvas");
-                }}
-              >
-                <Palette size={13} /> 画布
-              </button>
-              <span
-                className="wb-tab-indicator"
-                style={{
-                  transform: `translateX(${tabIndicator.left}px)`,
-                  width: tabIndicator.width,
-                  opacity: tabIndicator.visible ? 1 : 0,
-                }}
-              />
-            </div>
-
-            {drawerTab && (
-              <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                <div className="seg-pill">
-                  <button className={drawerTab === "diff" ? "active" : ""} onClick={() => setDrawerTab("diff")}>
-                    Diff{diffCount > 0 ? ` (${diffCount})` : ""}
-                  </button>
-                  <button className={drawerTab === "files" ? "active" : ""} onClick={() => setDrawerTab("files")}>
-                    文件
-                  </button>
-                  <button className={drawerTab === "builds" ? "active" : ""} onClick={() => setDrawerTab("builds")}>
-                    构建{builds.steps.length > 0 ? ` ${builds.steps.filter((s) => s.status === "done").length}/${builds.steps.length}` : ""}
-                  </button>
-                  <button className={drawerTab === "workflow" ? "active" : ""} onClick={() => setDrawerTab("workflow")}>
-                    运行
-                  </button>
-                </div>
-                <button className="btn btn-ghost btn-icon sm" onClick={() => setDrawerTab(null)} title="关闭抽屉回到主视图">
-                  <X size={13} />
+        <main
+          ref={workbenchRef}
+          className={`workbench-pane ${
+            wbPhase === "collapsing" || wbPhase === "expanding"
+              ? `is-gliding ${wbOffscreen ? "is-offscreen" : ""}`
+              : wbPhase === "collapsed"
+              ? "is-collapsed"
+              : ""
+          }`}
+          style={
+            wbPhase === "collapsing" || wbPhase === "expanding"
+              ? { width: wbAnimWidth }
+              : { position: "relative" }
+          }
+          aria-hidden={wbPhase === "collapsed"}
+        >
+          <div className="workbench-pop-inner">
+          {drawerTab && (
+            <div className="workbench-drawer-bar">
+              <div className="seg-pill">
+                <button className={drawerTab === "diff" ? "active" : ""} onClick={() => setDrawerTab("diff")}>
+                  Diff{diffCount > 0 ? ` (${diffCount})` : ""}
+                </button>
+                <button className={drawerTab === "files" ? "active" : ""} onClick={() => setDrawerTab("files")}>
+                  文件
+                </button>
+                <button className={drawerTab === "builds" ? "active" : ""} onClick={() => setDrawerTab("builds")}>
+                  构建{builds.steps.length > 0 ? ` ${builds.steps.filter((s) => s.status === "done").length}/${builds.steps.length}` : ""}
+                </button>
+                <button className={drawerTab === "workflow" ? "active" : ""} onClick={() => setDrawerTab("workflow")}>
+                  运行
                 </button>
               </div>
-            )}
-          </div>
+              <button className="btn btn-ghost btn-icon sm" onClick={() => setDrawerTab(null)} title="关闭抽屉回到主视图">
+                <X size={13} />
+              </button>
+            </div>
+          )}
 
           {/* Keep SpatialViewport mounted across drawer switches so Playtest/QA/Capture ops & zoom/picks are never aborted! */}
           <div style={{ display: !drawerTab && rightTab === "spatial" ? "contents" : "none" }}>
@@ -2122,6 +2893,7 @@ export default function App() {
                 }}
                 onImportImageToSpatial={handleImportProofToSpatial}
                 onSetReferenceImage={handleSetReference}
+                onSendToGeminiWeb={handleSendToGeminiWeb}
                 onMentionFile={handleAddMentionFile}
                 onToast={showToast}
               />
@@ -2228,253 +3000,35 @@ export default function App() {
             />
           )}
           </div>
-        </main>
-      </div>
+          </div>
 
-      {/* Ultra-Minimal 24px Quiet Bottom Status Bar (Advanced tools collapsed until needed) */}
-      <footer className="statusbar">
-        <div className="sb-left">
-          <button
-            type="button"
-            className={`sb-item ${studioStatus.connected ? "online" : ""}`}
-            onClick={() => {
-              refreshStudio();
-              showToast("正在重新探测本机 Roblox Studio…");
-            }}
-            title="点击刷新 Roblox Studio 连接状态"
-          >
-            <span className={`sb-dot ${studioStatus.connected ? "online" : ""}`} />
-            <span>{studioStatus.label}</span>
-          </button>
-
-          <ProxyNodePopover
-            proxyStatus={proxyStatus}
-            open={showProxyPopover}
-            onToggle={() => {
-              setShowProxyPopover((v) => !v);
-              setShowMcpPopover(false);
-              setShowFleetPopover(false);
-              setShowUsagePopover(false);
-            }}
-            onClose={() => setShowProxyPopover(false)}
-            onRefreshStatus={refreshProxyStatus}
-            onSaveNetwork={handleSaveNetwork}
-            onOpenSettings={() => openSettingsTab("general")}
-            onToast={showToast}
-          />
-
-          <McpGatewayPopover
-            status={mcpGatewayStatus}
-            open={showMcpPopover}
-            onToggle={() => {
-              setShowMcpPopover((v) => !v);
-              setShowProxyPopover(false);
-              setShowFleetPopover(false);
-              setShowUsagePopover(false);
-            }}
-            onClose={() => setShowMcpPopover(false)}
-            onStatusChange={setMcpGatewayStatus}
-            onToast={showToast}
-          />
-
-          {(builds.steps.length > 0 || showAdvancedStatus) && (
-            <button
-              type="button"
-              className="sb-item"
-              onClick={() => setDrawerTab((cur) => (cur === "builds" ? null : "builds"))}
-              title="打开功能构建清单（新建拆解 / 断点续建 / 实机验收进度）"
-            >
-              <ListChecks size={11} />
-              <span>
-                {builds.steps.length > 0
-                  ? `构建 ${builds.steps.filter((s) => s.status === "done").length}/${builds.steps.length}`
-                  : "功能构建"}
-              </span>
-            </button>
-          )}
-
-          {diffBranch && (diffCount > 0 || showAdvancedStatus) && (
-            <button
-              type="button"
-              className="sb-item"
-              onClick={() => setDrawerTab((cur) => (cur === "diff" ? null : "diff"))}
-              title="点击打开代码 Diff 逐行批注审阅"
-            >
-              <GitBranch size={11} />
-              <span className="mono">{diffBranch}</span>
-              {diffCount > 0 && <span className="sb-count">· {diffCount} 改动</span>}
-            </button>
-          )}
-        </div>
-
-        <div className="sb-right">
-          {(sending || workingCount > 0 || updaterState?.status === "downloading" || updaterState?.status === "applying") && (
-            <button
-              type="button"
-              className="sb-item stop-all"
-              onClick={async () => {
-                if (sending) handleStopTurn();
+          {activeVoiceProposal && activeVoiceProposal.status !== "dismissed" && (
+            <VoiceProposalDeck
+              proposal={activeVoiceProposal}
+              studioConnected={studioStatus.connected}
+              onAction={async (action, choice, tweaks) => {
                 try {
-                  await api.cancelAllOps({ stop_workers: true, stop_playtest: studioStatus.connected });
-                  refreshWorkers(activeProjectId);
-                  api.getUpdaterStatus().then(setUpdaterState).catch(() => {});
-                  showToast("已手动停止全部进行中的任务");
-                } catch {}
-              }}
-              title="一键手动停止当前对话、后台并行团队、更新下载及运行中的后端任务"
-            >
-              <Square size={9} fill="currentColor" />
-              <span>停止全部</span>
-            </button>
-          )}
-          {(needsYouCount > 0 || workingCount > 0 || showAdvancedStatus) && (
-            <WorkerFleetPopover
-              projectId={activeProjectId}
-              workers={workers}
-              needsYouCount={needsYouCount}
-              workingCount={workingCount}
-              open={showFleetPopover}
-              direction="up"
-              onToggle={() => {
-                setShowFleetPopover((v) => !v);
-                setShowUsagePopover(false);
-              }}
-              onRefresh={() => refreshWorkers(activeProjectId)}
-              onOpenWorkerSession={async (sid) => {
-                const res = await api.listSessions(activeProjectId);
-                const list = res.sessions || [];
-                setSessions(list);
-                const found = list.find((s) => s.id === sid);
-                if (found) setActiveSession(found);
-              }}
-              onOpenWorkerSnapshot={async (snapId) => {
-                try {
-                  const r = await api.getSnapshot(snapId);
-                  if (r.snapshot) {
-                    setSnapshots((prev) => [r.snapshot, ...prev.filter((s) => s.id !== r.snapshot.id)]);
-                    setActiveSnapshot(r.snapshot);
-                    navigateWorkbench("spatial");
+                  const res = await api.respondVoiceProposal(activeVoiceProposal.id, {
+                    action,
+                    choice,
+                    tweaks,
+                  });
+                  if (action === "dismiss") {
+                    setActiveVoiceProposal(null);
+                  } else if (res?.proposal) {
+                    setActiveVoiceProposal(res.proposal);
                   }
-                } catch {}
+                  const msg = res?.result?.spokenSummary;
+                  if (msg) showToast(msg);
+                } catch (e: any) {
+                  showToast(`方案操作失败：${e?.message || String(e)}`);
+                }
               }}
-              onToast={showToast}
             />
           )}
-
-          {showAdvancedStatus && (
-            <button
-              type="button"
-              className="sb-item"
-              onClick={() => setDrawerTab((cur) => (cur === "workflow" ? null : "workflow"))}
-              title="打开会话运行记忆、安全存档点回滚与门禁验收日志"
-            >
-              <History size={11} />
-              <span>运行 · 存档</span>
-            </button>
-          )}
-
-          {(showAdvancedStatus || usageSnap?.warningLevel === "critical" || usageSnap?.warningLevel === "warn") && (
-            <div className="popover-wrap" ref={usagePopoverRef}>
-              <button
-                type="button"
-                className={`sb-item ${usageSnap?.warningLevel === "warn" ? "warn" : usageSnap?.warningLevel === "critical" ? "critical" : ""}`}
-                onClick={() => {
-                  setShowUsagePopover((v) => !v);
-                  setShowFleetPopover(false);
-                }}
-                title="查看实时订阅剩余额度与重置倒计时"
-              >
-                <Gauge size={11} />
-                <span className="mono">{usageSnap?.headline || "额度"}</span>
-              </button>
-
-              {showUsagePopover && (
-                <div className="quota-popover up" onClick={(e) => e.stopPropagation()}>
-                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-                    <span style={{ fontSize: 12, fontWeight: 650 }}>实时订阅额度</span>
-                    <div style={{ display: "flex", gap: 4 }}>
-                      <button
-                        className="btn btn-ghost btn-icon sm"
-                        onClick={() => {
-                          refreshUsage(true);
-                          showToast("正在刷新 Antigravity / CLI 额度…");
-                        }}
-                        title="强制刷新"
-                      >
-                        <RefreshCw size={11} />
-                      </button>
-                      <button className="btn btn-ghost btn-icon sm" onClick={() => setShowUsagePopover(false)}>
-                        <X size={12} />
-                      </button>
-                    </div>
-                  </div>
-
-                  {(usageSnap?.antigravity?.rows || []).length > 0 ? (
-                    <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                      {usageSnap!.antigravity.rows.map((row, idx) => (
-                        <div key={idx} className="quota-row">
-                          <div style={{ display: "flex", justifyContent: "space-between", fontSize: 11 }}>
-                            <span style={{ color: "var(--ink)" }}>{row.group} · {row.window.replace("Limit Remaining", "")}</span>
-                            <span className="mono" style={{ color: row.status === "critical" ? "#e11d48" : row.status === "warn" ? "#d97706" : "var(--green)", fontWeight: 650 }}>
-                              余 {row.remainingPct}%
-                            </span>
-                          </div>
-                          <div className="quota-bar-bg">
-                            <div className={`quota-bar-fill ${row.status}`} style={{ width: `${row.remainingPct}%` }} />
-                          </div>
-                          {row.resetAt && (
-                            <div className="mono" style={{ fontSize: 9.5, color: "var(--ink-3)" }}>
-                              重置：{new Date(row.resetAt).toLocaleString()}
-                            </div>
-                          )}
-                        </div>
-                      ))}
-                    </div>
-                  ) : (
-                    <div style={{ fontSize: 11, color: "var(--ink-3)" }}>暂未读到 agy 限额信息</div>
-                  )}
-
-                  <div style={{ borderTop: "1px solid var(--border)", paddingTop: 6, display: "flex", flexDirection: "column", gap: 4, fontSize: 11, color: "var(--ink-2)" }}>
-                    <div>Codex CLI：{usageSnap?.codex?.installed ? `已就绪 (${usageSnap.codex.defaultModel || "默认"})` : "未安装"}</div>
-                    <div>Claude Code：{usageSnap?.claude?.installed ? "已就绪" : "未安装"}</div>
-                    <div>CC Switch：{usageSnap?.ccSwitchCount || 0} 条中转通道</div>
-                  </div>
-                  <button
-                    className="btn btn-sm"
-                    style={{ justifyContent: "center" }}
-                    onClick={() => {
-                      setShowUsagePopover(false);
-                      setShowSettings(true);
-                    }}
-                  >
-                    管理通道与设置
-                  </button>
-                </div>
-              )}
-            </div>
-          )}
-
-          <button
-            type="button"
-            className={`sb-item ${showAdvancedStatus ? "adv-on" : ""}`}
-            onClick={() => setShowAdvancedStatus((v) => !v)}
-            title="展开/收起底栏高级工程工具（并行团队 / 存档记忆 / 订阅额度 / Diff）"
-          >
-            <SlidersHorizontal size={10} />
-            <span>{showAdvancedStatus ? "收起" : "工具"}</span>
-          </button>
-
-          <button
-            type="button"
-            className="sb-item"
-            onClick={() => handleSaveTheme(themePref === "system" ? "light" : themePref === "light" ? "dark" : "system")}
-            title="切换外观主题：跟随系统 / 柔和浅色 / 静谧深色"
-          >
-            {themePref === "system" ? <Monitor size={11} /> : themePref === "light" ? <Sun size={11} /> : <Moon size={11} />}
-            <span>{themePref === "system" ? "跟随系统" : themePref === "light" ? "浅色" : "深色"}</span>
-          </button>
+        </main>
         </div>
-      </footer>
+      </div>
 
       <CommandPalette
         open={cmdOpen}

@@ -36,6 +36,12 @@ _CLI_COMMANDS = frozenset(
 
 def _main() -> None:
     multiprocessing.freeze_support()
+    # Ultra-fast <100ms stdio bridge for external voice MCP hosts (zero FastAPI/WebView import)
+    if len(sys.argv) >= 2 and sys.argv[1] in ("--voice-mcp-stdio", "voice-mcp-stdio"):
+        from gas.voice_mcp_stdio import run_voice_mcp_stdio
+
+        raise SystemExit(run_voice_mcp_stdio(sys.argv[2:]))
+
     if Path(sys.argv[0]).stem == "dreamcraft" or (len(sys.argv) >= 2 and sys.argv[1] in _CLI_COMMANDS):
         from gas.cli import main as cli_main
 

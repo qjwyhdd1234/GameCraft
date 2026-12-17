@@ -16,8 +16,9 @@ import {
   GitBranch,
   History,
   ImagePlus,
+  ListChecks,
   Loader2,
-  MessageSquare,
+  Maximize2,
   Pencil,
   Play,
   Plus,
@@ -70,6 +71,9 @@ import type {
 interface Props {
   projectId: string;
   widthPercent: number;
+  pinnedWidthPx?: number | null;
+  rightCollapsed?: boolean;
+  onExpandRight?: () => void;
   activeSession: Session | null;
   messages: ChatMessage[];
   modelCatalog: ModelCatalogGroup[];
@@ -122,6 +126,8 @@ interface Props {
   onDropCanvasItem?: (item: DreamcraftDragItem) => void;
   onUploadImage: (dataUrl: string, title?: string) => void;
   onOpenSnapshot: (snap: Snapshot) => void;
+  activeSnapshot?: Snapshot | null;
+  onAttachSnapshot?: (snap: Snapshot) => void;
   onOpenMapWizard?: () => void;
   onQuickAction: (
     action: "capture" | "decompose" | "models" | "files" | "diff" | "workers" | "playtest" | "new" | "status" | "compact" | "checkpoint" | "journal" | "toggle_auto" | "builds" | "prompt",
@@ -134,6 +140,8 @@ interface Props {
   onStop: () => void;
   onUndoCheckpoint?: (checkpointId: string) => Promise<void> | void;
   onSwitchToGeminiWeb?: () => void;
+  onOpenDiff?: () => void;
+  onOpenFilePath?: (filePath: string) => void;
   onToast: (msg: string) => void;
 }
 
@@ -174,20 +182,41 @@ const EFFORT_OPTIONS: Array<{ value: EffortLevel; label: string; sub: string }> 
 ];
 
 const WORKFLOW_DOMAIN_OPTIONS: Array<{ value: WorkflowDomainId; label: string; sub: string }> = [
-  { value: "auto", label: "🧭 自动工种", sub: "按指令自动识别并切入专属工作流与规则" },
-  { value: "character_outfit", label: "🎭 角色服饰", sub: "人物/怪物/盔甲/Cloth Sim：分部件母版锁定精雕" },
-  { value: "scene_prop_foliage", label: "🏛️ 场景建模", sub: "建筑套件/道具/树木山石：Sculta 硬表面 vs Blender 植被" },
-  { value: "map_level", label: "🗺️ 地图构建", sub: "光影氛围、地形起伏、批量贴地与悬空白模体检" },
-  { value: "gameplay_system", label: "⚙️ 玩法系统", sub: "服务端权威、静态 0 错、防外挂压测与 Playtest" },
-  { value: "ui_hud", label: "📱 UI 交互", sub: "纯 Scale 响应式与 PC/手机横竖/平板四屏越界体检" },
-  { value: "animation_vfx", label: "🎞️ 动作特效", sub: "21-27 骨权重、步态连招、粒子与 8 帧 WebP 验收" },
-  { value: "debug_qa_opt", label: "🩺 排查质检", sub: "抓证定位、最小侵入修复与专项回归门禁" },
-  { value: "design_orchestration", label: "📐 总控规划", sub: "跨工种大需求先拍板拆解，再分流并行推进" },
+  { value: "auto", label: "自动工种", sub: "按指令自动识别并切入专属工作流与规则" },
+  { value: "character_outfit", label: "角色服饰", sub: "人物/怪物/盔甲/Cloth Sim：分部件母版锁定精雕" },
+  { value: "scene_prop_foliage", label: "场景建模", sub: "建筑套件/道具/树木山石：Sculta 硬表面 vs Blender 植被" },
+  { value: "map_level", label: "地图构建", sub: "光影氛围、地形起伏、批量贴地与悬空白模体检" },
+  { value: "gameplay_system", label: "玩法系统", sub: "服务端权威、静态 0 错、防外挂压测与 Playtest" },
+  { value: "ui_hud", label: "UI 交互", sub: "纯 Scale 响应式与 PC/手机横竖/平板四屏越界体检" },
+  { value: "animation_vfx", label: "动作特效", sub: "21-27 骨权重、步态连招、粒子与 8 帧 WebP 验收" },
+  { value: "debug_qa_opt", label: "排查质检", sub: "抓证定位、最小侵入修复与专项回归门禁" },
+  { value: "design_orchestration", label: "总控规划", sub: "跨工种大需求先拍板拆解，再分流并行推进" },
 ];
 
 function describeToolAction(rawTool: string): { label: string; icon: React.ReactNode } {
   const t = (rawTool || "").trim();
   const low = t.toLowerCase();
+  if (low === "dreamcraft_get_session_brief") return { label: "读取项目与记忆", icon: <FolderOpen size={11} /> };
+  if (low === "dreamcraft_list_files") return { label: "浏览项目目录", icon: <FolderOpen size={11} /> };
+  if (low === "dreamcraft_read_file") return { label: "读取文件", icon: <FileCode2 size={11} /> };
+  if (low === "dreamcraft_search_files") return { label: "搜索代码", icon: <FileCode2 size={11} /> };
+  if (low === "dreamcraft_write_file") return { label: "写入文件", icon: <Pencil size={11} /> };
+  if (low === "dreamcraft_edit_file") return { label: "编辑文件", icon: <Pencil size={11} /> };
+  if (low === "dreamcraft_run_command") return { label: "执行终端命令", icon: <Terminal size={11} /> };
+  if (low === "dreamcraft_studio_status") return { label: "检查 Studio 状态", icon: <Activity size={11} /> };
+  if (low === "dreamcraft_studio_capture") return { label: "抓取实机快照", icon: <Camera size={11} /> };
+  if (low === "dreamcraft_studio_capture_multi_angle") return { label: "四视角实机环拍", icon: <Camera size={11} /> };
+  if (low === "dreamcraft_studio_isolate_inspect") return { label: "单模型四视图检视", icon: <Box size={11} /> };
+  if (low === "dreamcraft_execute_luau") return { label: "执行 Studio Luau", icon: <Terminal size={11} /> };
+  if (low === "dreamcraft_playtest_verify") return { label: "Playtest 实机验证", icon: <Play size={11} /> };
+  if (low === "dreamcraft_studio_save") return { label: "保存 Studio 场景", icon: <Archive size={11} /> };
+  if (low === "dreamcraft_blender_run") return { label: "Blender 建模渲染", icon: <Box size={11} /> };
+  if (low === "dreamcraft_forma_run") return { label: "Forma 3D 建模", icon: <Box size={11} /> };
+  if (low === "dreamcraft_mesh_qa") return { label: "3D 模型质检", icon: <ShieldCheck size={11} /> };
+  if (low === "dreamcraft_live_tune_scan") return { label: "扫描可调参数", icon: <SlidersHorizontal size={11} /> };
+  if (low === "dreamcraft_live_tune_patch") return { label: "微调玩法参数", icon: <SlidersHorizontal size={11} /> };
+  if (low === "dreamcraft_checkpoint_create") return { label: "创建安全存档点", icon: <Archive size={11} /> };
+  if (low === "dreamcraft_sync_progress") return { label: "同步里程碑进度", icon: <Sparkles size={11} /> };
   if (low === "model_part_sculpt") return { label: "分部件精雕与母版锁定", icon: <Box size={11} /> };
   if (low === "studio_scene_graph") return { label: "读取场景空间图谱", icon: <Box size={11} /> };
   if (low === "studio_execute_luau") return { label: "执行 Studio 脚本", icon: <Terminal size={11} /> };
@@ -269,7 +298,7 @@ function fmtUsd(usd: number | null | undefined): string {
 }
 
 function providerShortLabel(provider: string): string {
-  if (provider === "studio_direct") return "⚡ 直达";
+  if (provider === "studio_direct") return "直达";
   if (provider === "cli_agy") return "AGY";
   if (provider === "cli_codex") return "Codex";
   if (provider === "cli_claude") return "Claude";
@@ -392,55 +421,119 @@ function ThinkingBlock({ text, live = false }: { text: string; live?: boolean })
   );
 }
 
-function ToolTimeline({ events }: { events: ToolEventItem[] }) {
-  const [open, setOpen] = useState(false);
+function cleanStepDetail(label: string, detail?: string, summary?: string): string {
+  let text = (detail || summarizeToolOutput(summary) || "").trim();
+  if (!text) return "";
+  // Strip repeated leading label (handles accidental double-prefixed MCP step text)
+  const cleanLabel = (label || "").trim();
+  if (cleanLabel) {
+    for (let i = 0; i < 2; i++) {
+      if (text.startsWith(cleanLabel)) {
+        text = text.slice(cleanLabel.length).replace(/^[\s·:：-]+/, "").trim();
+      } else {
+        break;
+      }
+    }
+  }
+  // Unwrap clean parenthesized notes like "(current)" or "（只读查询）"
+  const parenMatch = text.match(/^[（(]([^()（）]{1,40})[）)]$/);
+  if (parenMatch) {
+    text = parenMatch[1].trim();
+  }
+  if (text.toLowerCase() === "current") return "当前视角";
+  return text;
+}
+
+function ToolTimeline({
+  events,
+  defaultOpen = false,
+  titlePrefix = "",
+}: {
+  events: ToolEventItem[];
+  defaultOpen?: boolean;
+  titlePrefix?: string;
+}) {
+  const [open, setOpen] = useState(defaultOpen);
+  const [showAll, setShowAll] = useState(false);
   const [expandedStep, setExpandedStep] = useState<number | null>(null);
+  const [copiedStep, setCopiedStep] = useState<number | null>(null);
+
+  useEffect(() => {
+    if (defaultOpen) setOpen(true);
+  }, [defaultOpen]);
+
   const okCount = events.filter((e) => e.ok).length;
   const errCount = events.length - okCount;
   const totalToolSec = events.reduce((acc, e) => acc + (typeof e.duration_sec === "number" ? e.duration_sec : 0), 0);
   const last = events[events.length - 1];
   const lastMeta = last ? describeToolAction(last.tool) : null;
+  const lastPreviewDetail = last && lastMeta ? cleanStepDetail(lastMeta.label, last.detail, last.summary) : "";
+  const maxVisible = 6;
+  const hiddenCount = !showAll && events.length > maxVisible ? events.length - maxVisible : 0;
+  const visibleSlice = hiddenCount > 0 ? events.slice(hiddenCount) : events;
+
   return (
     <div className={`ag-activity ${open ? "open" : ""}`}>
       <button type="button" className="ag-activity-head" onClick={() => setOpen((v) => !v)}>
-        <span className={`tool-timeline-chevron ${open ? "open" : ""}`}>
-          <ChevronRight size={12} />
-        </span>
+        <span className={`dc-activity-dot ${errCount > 0 ? "err" : "ok"}`} aria-hidden="true" />
         <span className="ag-activity-title">
-          已执行 {events.length} 步操作
+          {titlePrefix ? `${titlePrefix} · ` : ""}已执行 {events.length} 步操作
           {errCount > 0 ? <span className="ag-activity-err">（{errCount} 项异常）</span> : null}
           {totalToolSec > 0 ? <span className="ag-activity-meta mono"> · {fmtDuration(totalToolSec)}</span> : null}
         </span>
         {!open && lastMeta && (
           <span className="ag-activity-preview">
             {lastMeta.label}
-            {last.detail ? ` · ${last.detail}` : ""}
+            {lastPreviewDetail ? ` · ${lastPreviewDetail}` : ""}
           </span>
         )}
+        <span className={`tool-timeline-chevron ${open ? "open" : ""}`} style={{ marginLeft: open ? "auto" : 2 }}>
+          <ChevronRight size={12} />
+        </span>
       </button>
       <div className={`tool-timeline-collapse ${open ? "open" : ""}`}>
         <div>
           <div className="ag-step-rail">
-            {events.map((te, i) => {
+            {hiddenCount > 0 && (
+              <button
+                type="button"
+                className="ag-live-more"
+                style={{ marginLeft: 24, marginBottom: 2 }}
+                onClick={() => setShowAll(true)}
+              >
+                展开更早的 {hiddenCount} 步（共 {events.length} 步）
+              </button>
+            )}
+            {showAll && events.length > maxVisible && (
+              <button
+                type="button"
+                className="ag-live-more"
+                style={{ marginLeft: 24, marginBottom: 2 }}
+                onClick={() => setShowAll(false)}
+              >
+                收起更早步骤，仅看最近 {maxVisible} 步
+              </button>
+            )}
+            {visibleSlice.map((te, idxInSlice) => {
+              const realIdx = hiddenCount + idxInSlice;
               const meta = describeToolAction(te.tool);
-              const cleanSum = summarizeToolOutput(te.summary);
               const hasRaw = Boolean(te.summary && te.summary.trim());
-              const isExp = expandedStep === i;
+              const isExp = expandedStep === realIdx;
+              const secondaryText = cleanStepDetail(meta.label, te.detail, te.summary);
               return (
-                <div key={i} className={`ag-step-row ${te.ok ? "ok" : "err"}`}>
+                <div key={realIdx} className={`ag-step-row ${te.ok ? "ok" : "err"}`}>
                   <div
-                    className="ag-step-main"
-                    style={{ cursor: hasRaw ? "pointer" : "default" }}
-                    onClick={() => hasRaw && setExpandedStep(isExp ? null : i)}
+                    className={`ag-step-main ${hasRaw ? "is-clickable" : ""}`}
+                    onClick={() => hasRaw && setExpandedStep(isExp ? null : realIdx)}
                   >
                     <span className={`ag-step-dot ${te.ok ? "ok" : "err"}`}>
                       {te.ok ? <Check size={9} strokeWidth={3} /> : <X size={9} strokeWidth={3} />}
                     </span>
                     <span className="ag-step-ico">{meta.icon}</span>
                     <span className="ag-step-label">{meta.label}</span>
-                    {(te.detail || (!te.ok && cleanSum)) && (
-                      <span className="ag-step-detail mono" title={te.detail || cleanSum}>
-                        {te.detail || cleanSum}
+                    {secondaryText && (
+                      <span className="ag-step-detail mono" title={secondaryText}>
+                        {secondaryText}
                       </span>
                     )}
                     {typeof te.duration_sec === "number" && (
@@ -448,9 +541,33 @@ function ToolTimeline({ events }: { events: ToolEventItem[] }) {
                     )}
                   </div>
                   {isExp && hasRaw && (
-                    <pre className="ag-step-raw" onClick={() => setExpandedStep(null)}>
-                      {te.summary}
-                    </pre>
+                    <div className="ag-step-raw-box">
+                      <div className="ag-step-raw-head">
+                        <span className="mono">{te.tool || "输出详情"}</span>
+                        <div className="ag-step-raw-acts">
+                          <button
+                            type="button"
+                            className="ag-step-raw-btn"
+                            onClick={() => {
+                              navigator.clipboard?.writeText(te.summary || "").catch(() => {});
+                              setCopiedStep(realIdx);
+                              window.setTimeout(() => setCopiedStep((cur) => (cur === realIdx ? null : cur)), 1300);
+                            }}
+                          >
+                            {copiedStep === realIdx ? <Check size={10} color="var(--green)" /> : <Copy size={10} />}
+                            <span>{copiedStep === realIdx ? "已复制" : "复制"}</span>
+                          </button>
+                          <button
+                            type="button"
+                            className="ag-step-raw-btn"
+                            onClick={() => setExpandedStep(null)}
+                          >
+                            收起
+                          </button>
+                        </div>
+                      </div>
+                      <pre className="ag-step-raw">{te.summary}</pre>
+                    </div>
                   )}
                 </div>
               );
@@ -462,16 +579,58 @@ function ToolTimeline({ events }: { events: ToolEventItem[] }) {
   );
 }
 
+function extractChangedFiles(events?: ToolEventItem[]): string[] {
+  if (!events || events.length === 0) return [];
+  const WRITE_TOOLS = new Set([
+    "write_file",
+    "edit_file",
+    "create_file",
+    "delete_file",
+    "patch_file",
+    "multi_edit",
+    "replace_file_content",
+    "dreamcraft_write_file",
+    "dreamcraft_edit_file",
+    "dreamcraft_live_tune_patch",
+    "studio_sync_script",
+  ]);
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const te of events) {
+    const low = (te.tool || "").trim().toLowerCase();
+    if (!WRITE_TOOLS.has(low)) continue;
+    const raw = (te.detail || "").trim();
+    if (!raw) continue;
+    // Strip leading Chinese/English verb prefixes if present
+    const cleaned = raw
+      .replace(/^(写入文件|编辑文件|写入|编辑|修改|创建|删除|同步脚本)\s*[:：·-]?\s*/i, "")
+      .split(/\s+(?:->|=>|·|\||[(（])/)[0]
+      .trim()
+      .replace(/^["'`]|["'`]$/g, "");
+    if (!cleaned || cleaned.length > 260) continue;
+    if (!seen.has(cleaned)) {
+      seen.add(cleaned);
+      out.push(cleaned);
+    }
+  }
+  return out;
+}
+
+function formatModelBadge(model: string): string {
+  const m = (model || "").trim();
+  if (!m) return "Model";
+  return m.replace(/^models\//i, "");
+}
+
 function MessageTelemetryBar({ metrics, rulesApplied }: { metrics: TurnMetrics; rulesApplied?: string[] }) {
   const hasTokens = metrics.totalTokens > 0 || metrics.inputTokens > 0 || metrics.outputTokens > 0;
   const costStr = fmtUsd(metrics.costUsd);
   const savedStr = metrics.cacheSavedUsd && metrics.cacheSavedUsd > 0.00005 ? fmtUsd(metrics.cacheSavedUsd) : "";
-  const cacheStrong = metrics.cacheHitPct >= 40;
   const laneLabel =
     metrics.lane === "micro_direct"
-      ? "极速直达"
+      ? "直达"
       : metrics.lane === "micro_fast"
-      ? "极速微操"
+      ? "快轨"
       : metrics.lane === "continuous"
       ? "持续"
       : "";
@@ -482,21 +641,36 @@ function MessageTelemetryBar({ metrics, rulesApplied }: { metrics: TurnMetrics; 
 
   return (
     <div className="ag-telemetry">
-      <span className="ag-tel-item ag-tel-model" title={`通道：${metrics.provider}${metrics.effort ? ` · 推理强度：${metrics.effort}` : ""}`}>
-        <span className="ag-tel-prov">{providerShortLabel(metrics.provider)}</span>
-        <span className="mono">{metrics.model}</span>
+      <span
+        className="ag-tel-chip"
+        title={`通道：${providerShortLabel(metrics.provider)} (${metrics.provider})${metrics.effort ? ` · 推理强度：${metrics.effort}` : ""}`}
+      >
+        {formatModelBadge(metrics.model)}
       </span>
 
-      {laneLabel && (
-        <>
-          <span className="ag-tel-sep">·</span>
-          <span className={`ag-tel-item ${metrics.lane === "micro_direct" ? "amber" : "green"}`}>
-            {laneLabel}
-          </span>
-        </>
+      {hasTokens && (
+        <span
+          className="ag-tel-item mono"
+          title={
+            metrics.cacheReadTokens > 0
+              ? `提示词缓存命中 ${metrics.cacheReadTokens.toLocaleString()} tok（命中率 ${metrics.cacheHitPct}%）${savedStr ? ` · 节省 ≈ ${savedStr}` : ""}`
+              : "本轮未命中缓存（首次请求或缓存未复用）"
+          }
+        >
+          缓存 {metrics.cacheHitPct}%
+        </span>
       )}
 
-      <span className="ag-tel-sep">·</span>
+      {hasTokens && (
+        <span
+          className="ag-tel-item mono"
+          title={`总计 ${metrics.totalTokens.toLocaleString()} tok（新输入 ${metrics.uncachedInputTokens.toLocaleString()} + 缓存读取 ${metrics.cacheReadTokens.toLocaleString()} + 输出 ${metrics.outputTokens.toLocaleString()}${metrics.thinkingTokens ? `，含思考 ${metrics.thinkingTokens.toLocaleString()}` : ""}）`}
+        >
+          输入 {fmtTokens(metrics.inputTokens)} / 输出 {fmtTokens(metrics.outputTokens)}
+          {metrics.thinkingTokens > 0 ? ` · 思 ${fmtTokens(metrics.thinkingTokens)}` : ""}
+        </span>
+      )}
+
       <span
         className="ag-tel-item mono"
         title={metrics.ttftSec != null ? `总耗时 ${fmtDuration(metrics.durationSec)} · 首字延迟 ${fmtDuration(metrics.ttftSec)}` : `总耗时 ${fmtDuration(metrics.durationSec)}`}
@@ -504,51 +678,20 @@ function MessageTelemetryBar({ metrics, rulesApplied }: { metrics: TurnMetrics; 
         {fmtDuration(metrics.durationSec)}
       </span>
 
-      {hasTokens && (
-        <>
-          <span className="ag-tel-sep">·</span>
-          <span
-            className="ag-tel-item mono"
-            title={`总计 ${metrics.totalTokens.toLocaleString()} tok（新输入 ${metrics.uncachedInputTokens.toLocaleString()} + 缓存读取 ${metrics.cacheReadTokens.toLocaleString()} + 输出 ${metrics.outputTokens.toLocaleString()}${metrics.thinkingTokens ? `，含思考 ${metrics.thinkingTokens.toLocaleString()}` : ""}）`}
-          >
-            ↑{fmtTokens(metrics.inputTokens)} ↓{fmtTokens(metrics.outputTokens)}
-            {metrics.thinkingTokens > 0 ? ` 思${fmtTokens(metrics.thinkingTokens)}` : ""}
-          </span>
-        </>
-      )}
-
-      {hasTokens && (
-        <>
-          <span className="ag-tel-sep">·</span>
-          <span
-            className={`ag-tel-item mono ${cacheStrong ? "green" : ""}`}
-            title={
-              metrics.cacheReadTokens > 0
-                ? `提示词缓存命中 ${metrics.cacheReadTokens.toLocaleString()} tok（命中率 ${metrics.cacheHitPct}%）${savedStr ? ` · 节省 ≈ ${savedStr}` : ""}`
-                : "本轮未命中缓存（首次请求或缓存未复用）"
-            }
-          >
-            缓存 {metrics.cacheHitPct}%
-          </span>
-        </>
-      )}
-
       {costStr && (
-        <>
-          <span className="ag-tel-sep">·</span>
-          <span className={`ag-tel-item mono ${metrics.costUsd === 0 ? "green" : "amber"}`} title={rateTip}>
-            {metrics.costUsd === 0 ? "$0" : costStr}
-          </span>
-        </>
+        <span className="ag-tel-item mono" title={rateTip}>
+          {metrics.costUsd === 0 ? "$0" : costStr}
+        </span>
+      )}
+
+      {laneLabel && (
+        <span className="ag-tel-item">{laneLabel}</span>
       )}
 
       {rulesApplied && rulesApplied.length > 0 && (
-        <>
-          <span className="ag-tel-sep">·</span>
-          <span className="ag-tel-item purple" title={`已生效规矩：${rulesApplied.join(" / ")}`}>
-            规矩×{rulesApplied.length}
-          </span>
-        </>
+        <span className="ag-tel-item" title={`已生效规矩：${rulesApplied.join(" / ")}`}>
+          规矩×{rulesApplied.length}
+        </span>
       )}
     </div>
   );
@@ -557,6 +700,8 @@ function MessageTelemetryBar({ metrics, rulesApplied }: { metrics: TurnMetrics; 
 export const ChatPane: React.FC<Props> = ({
   projectId,
   widthPercent,
+  pinnedWidthPx = null,
+  rightCollapsed = false,
   activeSession,
   messages,
   modelCatalog,
@@ -597,6 +742,8 @@ export const ChatPane: React.FC<Props> = ({
   onDropCanvasItem,
   onUploadImage,
   onOpenSnapshot,
+  activeSnapshot = null,
+  onAttachSnapshot,
   onOpenMapWizard,
   onQuickAction,
   onSend,
@@ -606,12 +753,21 @@ export const ChatPane: React.FC<Props> = ({
   onStop,
   onUndoCheckpoint,
   onSwitchToGeminiWeb,
+  onOpenDiff,
+  onOpenFilePath,
   onToast,
 }) => {
   const [input, setInput] = useState("");
   const [copiedMsgId, setCopiedMsgId] = useState("");
   const [copiedDiagId, setCopiedDiagId] = useState("");
+  const [activeAnchorKey, setActiveAnchorKey] = useState("");
+  const [hoveredAnchorKey, setHoveredAnchorKey] = useState("");
+  const [flashedAnchorKey, setFlashedAnchorKey] = useState("");
+  const [scrubbingDots, setScrubbingDots] = useState(false);
+  const [expandedFileCards, setExpandedFileCards] = useState<Record<string, boolean>>({});
+  const [lightboxSnap, setLightboxSnap] = useState<Snapshot | null>(null);
   const [showAdvancedBar, setShowAdvancedBar] = useState(false);
+  const [expandedUserMsgs, setExpandedUserMsgs] = useState<Record<string, boolean>>({});
   const [dismissedDecisionIds, setDismissedDecisionIds] = useState<Record<string, boolean>>({});
   const [undoingCpId, setUndoingCpId] = useState("");
   const [popupKind, setPopupKind] = useState<"none" | "mention" | "slash">("none");
@@ -623,6 +779,8 @@ export const ChatPane: React.FC<Props> = ({
   const [histCursor, setHistCursor] = useState<number>(-1);
   const draftBeforeHistRef = useRef<string>("");
   const dragDepthRef = useRef(0);
+  const prevScrollTopRef = useRef(0);
+  const lastDraftSessionRef = useRef<string>("");
   const [elapsedSec, setElapsedSec] = useState(0);
   const [showAllLiveTools, setShowAllLiveTools] = useState(false);
   const [showScrollBottom, setShowScrollBottom] = useState(false);
@@ -654,6 +812,9 @@ export const ChatPane: React.FC<Props> = ({
   }, [sending]);
 
   const feedRef = useRef<HTMLDivElement | null>(null);
+  const msgNodeMapRef = useRef<Record<string, HTMLDivElement | null>>({});
+  const dotBtnMapRef = useRef<Record<string, HTMLButtonElement | null>>({});
+  const flashTimerRef = useRef<number | null>(null);
   const endRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -676,16 +837,108 @@ export const ChatPane: React.FC<Props> = ({
     });
   }, [scrollFeedToBottom]);
 
+  const composerColRef = useRef<HTMLDivElement | null>(null);
+  const feedInnerRef = useRef<HTMLDivElement | null>(null);
+  const lastColCenterRef = useRef<number | null>(null);
+  const flipCleanupTimerRef = useRef<number | null>(null);
+
   useEffect(() => () => {
     if (scrollRafRef.current !== null) cancelAnimationFrame(scrollRafRef.current);
+    if (flipCleanupTimerRef.current !== null) window.clearTimeout(flipCleanupTimerRef.current);
+    if (flashTimerRef.current !== null) window.clearTimeout(flashTimerRef.current);
+  }, []);
+
+  // Track idle column center X so expanding/collapsing right pane does a silky 60fps GPU FLIP glide!
+  useEffect(() => {
+    const col = composerColRef.current;
+    if (!col) return;
+    const sample = () => {
+      const r = col.getBoundingClientRect();
+      if (r.width > 0) lastColCenterRef.current = r.left + r.width / 2;
+    };
+    sample();
+    window.addEventListener("resize", sample);
+    return () => window.removeEventListener("resize", sample);
+  }, [widthPercent, rightCollapsed]);
+
+  // 60fps GPU-only FLIP glide for chat messages & composer when right pane collapses/expands inside a fixed window
+  useLayoutEffect(() => {
+    if (pinnedWidthPx != null) return;
+    const col = composerColRef.current;
+    const feed = feedRef.current;
+    const feedInner = feedInnerRef.current;
+    if (!col || !feed) return;
+    const newRect = col.getBoundingClientRect();
+    const newCenter = newRect.left + newRect.width / 2;
+    const prevCenter = lastColCenterRef.current;
+    lastColCenterRef.current = newCenter;
+
+    if (stickToBottomRef.current) {
+      feed.scrollTop = feed.scrollHeight;
+    }
+
+    if (prevCenter === null) return;
+    const dx = Math.round(prevCenter - newCenter);
+    if (Math.abs(dx) < 6) return;
+
+    if (flipCleanupTimerRef.current !== null) {
+      window.clearTimeout(flipCleanupTimerRef.current);
+      flipCleanupTimerRef.current = null;
+    }
+    const targets = feedInner ? [feedInner, col] : [col];
+    for (const t of targets) {
+      t.style.transition = "none";
+      t.style.transform = `translate3d(${dx}px, 0, 0)`;
+    }
+    // Commit starting transform once, then glide purely on GPU compositor thread in exact lockstep with right panel
+    void col.offsetWidth;
+    for (const t of targets) {
+      t.style.transition = "transform 220ms cubic-bezier(0.22, 1, 0.36, 1)";
+      t.style.transform = "translate3d(0, 0, 0)";
+    }
+    flipCleanupTimerRef.current = window.setTimeout(() => {
+      flipCleanupTimerRef.current = null;
+      for (const t of targets) {
+        t.style.transition = "";
+        t.style.transform = "";
+      }
+    }, 240);
+  }, [rightCollapsed]);
+
+  // Keep latest message anchored cleanly during manual divider drag (rAF-throttled, zero layout thrash)
+  useEffect(() => {
+    const el = feedRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    let rafId: number | null = null;
+    const ro = new ResizeObserver(() => {
+      if (!stickToBottomRef.current || rafId !== null) return;
+      rafId = window.requestAnimationFrame(() => {
+        rafId = null;
+        if (stickToBottomRef.current && feedRef.current) {
+          feedRef.current.scrollTop = feedRef.current.scrollHeight;
+        }
+      });
+    });
+    ro.observe(el);
+    return () => {
+      if (rafId !== null) window.cancelAnimationFrame(rafId);
+      ro.disconnect();
+    };
   }, []);
 
   const handleFeedScroll = () => {
     const el = feedRef.current;
     if (!el) return;
+    const prevTop = prevScrollTopRef.current;
+    prevScrollTopRef.current = el.scrollTop;
     const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
-    stickToBottomRef.current = dist < 90;
-    setShowScrollBottom(dist > 160);
+    // Any explicit upward scroll immediately releases auto-follow; returning near bottom re-locks
+    if (el.scrollTop < prevTop - 4 && dist > 64) {
+      stickToBottomRef.current = false;
+    } else if (dist < 64) {
+      stickToBottomRef.current = true;
+    }
+    setShowScrollBottom(dist > 140);
   };
 
   // Auto-grow composer textarea smoothly up to 168px (like Cursor / Claude Code)
@@ -736,11 +989,40 @@ export const ChatPane: React.FC<Props> = ({
   const isMacPlatform = useMemo(() => /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent), []);
   const modKeyLabel = isMacPlatform ? "⌘" : "Ctrl+";
 
-  // Reset bottom-lock whenever switching sessions
+  // Per-session draft persistence + bottom-lock reset whenever switching sessions
   useEffect(() => {
     stickToBottomRef.current = true;
     lastSnappedSessionRef.current = "";
+    const sid = activeSession?.id || "";
+    if (sid && sid !== lastDraftSessionRef.current) {
+      lastDraftSessionRef.current = sid;
+      try {
+        const saved = window.localStorage.getItem(`gamecraft.draft.v1.${sid}`) || "";
+        setInput(saved);
+        setHistCursor(-1);
+      } catch {}
+    }
   }, [activeSession?.id]);
+
+  useEffect(() => {
+    const sid = activeSession?.id;
+    if (!sid || sid !== lastDraftSessionRef.current) return;
+    try {
+      const key = `gamecraft.draft.v1.${sid}`;
+      if (input.trim()) window.localStorage.setItem(key, input);
+      else window.localStorage.removeItem(key);
+    } catch {}
+  }, [input, activeSession?.id]);
+
+  // Close inline snapshot lightbox on Escape
+  useEffect(() => {
+    if (!lightboxSnap) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setLightboxSnap(null);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [lightboxSnap]);
 
   // Snap to latest message immediately when a session finishes loading or when sending starts
   useLayoutEffect(() => {
@@ -971,7 +1253,12 @@ export const ChatPane: React.FC<Props> = ({
         if (histCursor < 0) draftBeforeHistRef.current = input;
         const nextIdx = histCursor < 0 ? userHistory.length - 1 : Math.max(0, histCursor - 1);
         setHistCursor(nextIdx);
-        setInput(userHistory[nextIdx]);
+        const recalled = userHistory[nextIdx];
+        setInput(recalled);
+        window.requestAnimationFrame(() => {
+          const el = textareaRef.current;
+          if (el) el.setSelectionRange(recalled.length, recalled.length);
+        });
         return;
       }
     }
@@ -1031,17 +1318,208 @@ export const ChatPane: React.FC<Props> = ({
     }
   };
 
-  const prevUserByIdx = useMemo(() => {
-    const map: Array<ChatMessage | undefined> = new Array(messages.length);
-    let lastUser: ChatMessage | undefined;
-    for (let i = 0; i < messages.length; i++) {
-      map[i] = lastUser;
-      if (messages[i].role === "user") lastUser = messages[i];
+  // Coalesce consecutive Gemini Web MCP single-step sync messages into one clean continuous timeline rail
+  const displayEntries = useMemo(() => {
+    const out: Array<{ msg: ChatMessage; isPureMcpSync: boolean; key: string }> = [];
+    for (const m of messages) {
+      const isMcp =
+        m.role === "assistant" &&
+        Boolean(m.tool_events && m.tool_events.length > 0) &&
+        (m.meta?.source === "gemini_web_mcp" ||
+          (typeof m.content === "string" && m.content.trim().startsWith("**【Gemini 网页 · 已同步执行】**")));
+      const prev = out[out.length - 1];
+      if (isMcp && prev && prev.isPureMcpSync) {
+        prev.msg = {
+          ...prev.msg,
+          id: m.id,
+          created_at: m.created_at || prev.msg.created_at,
+          tool_events: [...(prev.msg.tool_events || []), ...(m.tool_events || [])],
+          snapshot: m.snapshot || prev.msg.snapshot,
+          content: `${prev.msg.content}\n${m.content}`,
+        };
+      } else {
+        out.push({ msg: m, isPureMcpSync: isMcp, key: m.id });
+      }
     }
-    return map;
+    return out;
   }, [messages]);
 
+  const prevUserByIdx = useMemo(() => {
+    const map: Array<ChatMessage | undefined> = new Array(displayEntries.length);
+    let lastUser: ChatMessage | undefined;
+    for (let i = 0; i < displayEntries.length; i++) {
+      map[i] = lastUser;
+      if (displayEntries[i].msg.role === "user") lastUser = displayEntries[i].msg;
+    }
+    return map;
+  }, [displayEntries]);
+
+  // Antigravity-style left-edge conversation turn jump dots (with thumbnail preview + drag-scrub support)
+  const turnAnchors = useMemo(() => {
+    const list: Array<{
+      key: string;
+      turnNo: number;
+      preview: string;
+      time: string;
+      isMcp: boolean;
+      pickCount: number;
+      thumbUrl: string;
+    }> = [];
+    let turnNo = 0;
+    for (let i = 0; i < displayEntries.length; i++) {
+      const { msg: m, isPureMcpSync, key } = displayEntries[i];
+      if (m.role === "user") {
+        turnNo += 1;
+        const clean = (m.content || "").replace(/\s+/g, " ").trim();
+        const firstPickThumb =
+          m.picks?.find((p) => p.cropUrl || p.annotatedUrl)?.cropUrl ||
+          m.picks?.find((p) => p.annotatedUrl)?.annotatedUrl ||
+          "";
+        const nextEntry = displayEntries[i + 1];
+        const nextSnapThumb =
+          !firstPickThumb && nextEntry?.msg.role === "assistant" && nextEntry.msg.snapshot?.imageUrl
+            ? nextEntry.msg.snapshot.imageUrl
+            : "";
+        list.push({
+          key,
+          turnNo,
+          preview: clean ? (clean.length > 72 ? `${clean.slice(0, 72)}…` : clean) : "（附带图片 / 选区指令）",
+          time: m.created_at ? m.created_at.slice(11, 16) : "",
+          isMcp: false,
+          pickCount: m.picks?.length || 0,
+          thumbUrl: firstPickThumb || nextSnapThumb,
+        });
+      } else if (isPureMcpSync && (i === displayEntries.length - 1 || displayEntries[i - 1]?.msg.role !== "user")) {
+        turnNo += 1;
+        const cnt = m.tool_events?.length || 0;
+        list.push({
+          key,
+          turnNo,
+          preview: `Gemini 网页同步 · 已执行 ${cnt} 步操作`,
+          time: m.created_at ? m.created_at.slice(11, 16) : "",
+          isMcp: true,
+          pickCount: 0,
+          thumbUrl: m.snapshot?.imageUrl || "",
+        });
+      }
+    }
+    return list;
+  }, [displayEntries]);
+
+  const turnAnchorsRef = useRef(turnAnchors);
+  turnAnchorsRef.current = turnAnchors;
+
+  const syncActiveAnchor = React.useCallback(() => {
+    const feed = feedRef.current;
+    const anchors = turnAnchorsRef.current;
+    if (!feed || anchors.length === 0) return;
+    const feedRect = feed.getBoundingClientRect();
+    const probeY = feedRect.top + Math.min(120, feedRect.height * 0.28);
+    let active = anchors[0].key;
+    for (const a of anchors) {
+      const node = msgNodeMapRef.current[a.key];
+      if (!node) continue;
+      if (node.getBoundingClientRect().top <= probeY) {
+        active = a.key;
+      } else {
+        break;
+      }
+    }
+    // If scrolled right to the bottom, always highlight the latest anchor
+    if (feed.scrollHeight - feed.scrollTop - feed.clientHeight < 36) {
+      active = anchors[anchors.length - 1].key;
+    }
+    setActiveAnchorKey((prev) => (prev === active ? prev : active));
+  }, []);
+
+  useEffect(() => {
+    const raf = window.requestAnimationFrame(syncActiveAnchor);
+    return () => window.cancelAnimationFrame(raf);
+  }, [turnAnchors.length, activeSession?.id, syncActiveAnchor]);
+
+  useEffect(() => {
+    if (!activeAnchorKey) return;
+    const btn = dotBtnMapRef.current[activeAnchorKey];
+    if (btn) btn.scrollIntoView({ block: "nearest" });
+  }, [activeAnchorKey]);
+
+  const jumpToAnchor = (anchorKey: string, isLast: boolean, instant = false) => {
+    const node = msgNodeMapRef.current[anchorKey];
+    if (!node) return;
+    stickToBottomRef.current = isLast;
+    setActiveAnchorKey(anchorKey);
+    node.scrollIntoView({ behavior: instant ? "auto" : "smooth", block: "start" });
+    if (!instant) {
+      setFlashedAnchorKey(anchorKey);
+      if (flashTimerRef.current !== null) window.clearTimeout(flashTimerRef.current);
+      flashTimerRef.current = window.setTimeout(() => {
+        flashTimerRef.current = null;
+        setFlashedAnchorKey("");
+      }, 1150);
+    }
+  };
+
+  // Drag-scrub vertically along left turn dots for instant iOS-style timeline navigation
+  const handleDotRailPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0 || turnAnchorsRef.current.length < 2) return;
+    const findNearestAnchor = (clientY: number) => {
+      const list = turnAnchorsRef.current;
+      let bestIdx = 0;
+      let bestDist = Infinity;
+      for (let i = 0; i < list.length; i++) {
+        const btn = dotBtnMapRef.current[list[i].key];
+        if (!btn) continue;
+        const r = btn.getBoundingClientRect();
+        const dist = Math.abs(clientY - (r.top + r.height / 2));
+        if (dist < bestDist) {
+          bestDist = dist;
+          bestIdx = i;
+        }
+      }
+      return { item: list[bestIdx], isLast: bestIdx === list.length - 1 };
+    };
+
+    const startY = e.clientY;
+    let scrubbing = false;
+    let lastKey = "";
+
+    const onMove = (ev: PointerEvent) => {
+      if (!scrubbing && Math.abs(ev.clientY - startY) < 6) return;
+      if (!scrubbing) {
+        scrubbing = true;
+        setScrubbingDots(true);
+      }
+      const { item, isLast } = findNearestAnchor(ev.clientY);
+      if (item && item.key !== lastKey) {
+        lastKey = item.key;
+        setHoveredAnchorKey(item.key);
+        jumpToAnchor(item.key, isLast, true);
+      }
+    };
+
+    const onUp = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onUp);
+      if (scrubbing) {
+        setScrubbingDots(false);
+        setHoveredAnchorKey("");
+      }
+    };
+
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onUp);
+  };
+
+  const openFilePathRef = useRef(onOpenFilePath);
+  openFilePathRef.current = onOpenFilePath;
+
   const handleFileLinkClick = React.useCallback((filePath: string) => {
+    if (openFilePathRef.current) {
+      openFilePathRef.current(filePath);
+      return;
+    }
     navigator.clipboard?.writeText(filePath).catch(() => {});
     const base = filePath.split(/[\\/]/).pop() || filePath;
     toastRef.current(`已复制文件路径：${base}`);
@@ -1052,8 +1530,12 @@ export const ChatPane: React.FC<Props> = ({
 
   return (
     <section
-      className={`chat-pane ${showChatDropOverlay ? "is-drop-target" : ""}`}
-      style={{ width: `${widthPercent}%` }}
+      className={`chat-pane ${showChatDropOverlay ? "is-drop-target" : ""} ${rightCollapsed && pinnedWidthPx == null ? "is-expanded-full" : ""}`}
+      style={
+        pinnedWidthPx != null
+          ? { width: `${pinnedWidthPx}px`, flex: `0 0 ${pinnedWidthPx}px` }
+          : { width: `${widthPercent}%` }
+      }
       onDragEnter={(e) => {
         e.preventDefault();
         dragDepthRef.current += 1;
@@ -1083,168 +1565,316 @@ export const ChatPane: React.FC<Props> = ({
           </div>
         </div>
       )}
-      <div className="chat-subbar">
-        <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
-          {onSwitchToGeminiWeb ? (
-            <div className="left-mode-switch" role="tablist" aria-label="对话模式切换">
-              <button type="button" className="lms-btn active" title="当前：造梦工坊统一对话（Agy / Gemini CLI / Codex / Claude）">
-                <MessageSquare size={12} /> 统一对话
+
+      <div className="chat-feed-wrap">
+        {turnAnchors.length >= 2 && (
+          <nav
+            className={`dc-turn-dots ${scrubbingDots ? "is-scrubbing" : ""}`}
+            aria-label="历史对话快速跳转（点击或按住上下滑扫）"
+            onMouseLeave={() => {
+              if (!scrubbingDots) setHoveredAnchorKey("");
+            }}
+          >
+            <div className="dc-turn-dots-track" onPointerDown={handleDotRailPointerDown}>
+              {turnAnchors.map((a, aIdx) => {
+                const isActive = activeAnchorKey ? activeAnchorKey === a.key : aIdx === turnAnchors.length - 1;
+                const isLast = aIdx === turnAnchors.length - 1;
+                return (
+                  <button
+                    key={a.key}
+                    ref={(el) => {
+                      dotBtnMapRef.current[a.key] = el;
+                    }}
+                    type="button"
+                    className={`dc-turn-dot-btn ${isActive ? "active" : ""} ${a.isMcp ? "mcp" : ""} ${a.thumbUrl ? "has-media" : ""}`}
+                    onMouseEnter={() => setHoveredAnchorKey(a.key)}
+                    onFocus={() => setHoveredAnchorKey(a.key)}
+                    onBlur={() => setHoveredAnchorKey((cur) => (cur === a.key ? "" : cur))}
+                    onClick={() => jumpToAnchor(a.key, isLast)}
+                    aria-label={`跳到第 ${a.turnNo} 轮：${a.preview}`}
+                  >
+                    <span className="dc-turn-dot" />
+                  </button>
+                );
+              })}
+            </div>
+            {hoveredAnchorKey && (() => {
+              const target = turnAnchors.find((x) => x.key === hoveredAnchorKey);
+              const btn = dotBtnMapRef.current[hoveredAnchorKey];
+              if (!target) return null;
+              const parentRect = btn?.closest(".dc-turn-dots")?.getBoundingClientRect();
+              const btnRect = btn?.getBoundingClientRect();
+              const maxBottomPad = target.thumbUrl ? 128 : 44;
+              const topOffset =
+                parentRect && btnRect
+                  ? Math.max(4, Math.min(parentRect.height - maxBottomPad, btnRect.top - parentRect.top + btnRect.height / 2))
+                  : 16;
+              return (
+                <div className="dc-turn-tooltip" style={{ top: topOffset }}>
+                  {target.thumbUrl && (
+                    <img className="dc-turn-tooltip-thumb" src={target.thumbUrl} alt="" />
+                  )}
+                  <div className="dc-turn-tooltip-meta">
+                    <span className="mono">#{target.turnNo}</span>
+                    {target.isMcp && <span className="dc-turn-tooltip-tag">Gemini 同步</span>}
+                    {target.pickCount > 0 && <span className="dc-turn-tooltip-tag">含选区×{target.pickCount}</span>}
+                    {target.time && <span className="mono" style={{ marginLeft: "auto" }}>{target.time}</span>}
+                  </div>
+                  <div className="dc-turn-tooltip-text">{target.preview}</div>
+                </div>
+              );
+            })()}
+          </nav>
+        )}
+        <div
+          className={`chat-feed ${turnAnchors.length >= 2 ? "has-turn-dots" : ""}`}
+          ref={feedRef}
+          onScroll={() => {
+            handleFeedScroll();
+            syncActiveAnchor();
+          }}
+          onWheel={(e) => {
+            if (e.deltaY < 0) stickToBottomRef.current = false;
+          }}
+        >
+        <div className="chat-feed-inner" ref={feedInnerRef}>
+        {messages.length === 0 && (
+          <div className="welcome-wrap minimal">
+            <img src="/icon.png" alt="GameCraft" className="welcome-hero-icon" />
+            <div className="welcome-title">今天想先打磨哪部分？</div>
+            <div className="welcome-sub">
+              直接发指令，或拖入画布素材 · <code className="mono">{modKeyLabel}V</code> 贴图 · <code className="mono">@</code> 引代码 · <code className="mono">/</code> 快捷命令
+            </div>
+            <div className="welcome-grid-cards">
+              <button type="button" className="welcome-glass-card" onClick={() => onQuickAction("capture")}>
+                <span className="welcome-card-ico cyan"><Camera size={14} /></span>
+                <div className="welcome-card-body">
+                  <strong>抓取实机画面</strong>
+                  <span>投影 3D 坐标热区，指哪改哪</span>
+                </div>
               </button>
               <button
                 type="button"
-                className="lms-btn"
-                onClick={onSwitchToGeminiWeb}
-                title="原地切到原版 Gemini 网页同窗模式（共享画布、MCP 与项目记忆）"
+                className="welcome-glass-card"
+                onClick={() => (onOpenMapWizard ? onOpenMapWizard() : onQuickAction("capture"))}
               >
-                <Sparkles size={12} /> Gemini 网页
+                <span className="welcome-card-ico purple"><Sparkles size={14} /></span>
+                <div className="welcome-card-body">
+                  <strong>按效果图建图</strong>
+                  <span>四视角构图拆解与分阶段还原</span>
+                </div>
               </button>
-            </div>
-          ) : (
-            <span className="chat-subbar-title">{activeSession?.title || "新对话"}</span>
-          )}
-          <span className={`mode-badge ${mode}`}>{modeLabel}</span>
-        </div>
-        <button className="btn btn-ghost btn-sm" onClick={() => onQuickAction("new")} title="新建对话 (Ctrl+N)">
-          <Plus size={13} /> 新对话
-        </button>
-      </div>
-
-      <div
-        className="chat-feed"
-        ref={feedRef}
-        onScroll={handleFeedScroll}
-        onWheel={(e) => {
-          if (e.deltaY < 0) stickToBottomRef.current = false;
-        }}
-      >
-        {messages.length === 0 && (
-          <div className="welcome-wrap minimal">
-            <img src="/icon.png" alt="造梦工坊" style={{ width: 38, height: 38, borderRadius: 10, display: "block" }} />
-            <div className="welcome-title">今天想先打磨哪部分？</div>
-            <div className="welcome-sub">
-              直接发指令，或从画布拖文件进来 · <code className="mono">{modKeyLabel}V</code> 贴图 · <code className="mono">@</code> 引代码 · <code className="mono">/</code> 快捷命令
-            </div>
-            <div className="welcome-pills">
-              <button className="welcome-pill" onClick={() => onQuickAction("capture")}>
-                <Camera size={12} /> 抓取实机画面
+              <button type="button" className="welcome-glass-card" onClick={() => onQuickAction("playtest")}>
+                <span className="welcome-card-ico green"><Play size={14} /></span>
+                <div className="welcome-card-body">
+                  <strong>Playtest 玩法验收</strong>
+                  <span>真机试跑、录动图并抓报错</span>
+                </div>
               </button>
-              <button className="welcome-pill" onClick={() => onOpenMapWizard ? onOpenMapWizard() : onQuickAction("capture")}>
-                <Sparkles size={12} /> 按效果图建图
-              </button>
-              <button className="welcome-pill" onClick={() => onQuickAction("playtest")}>
-                <Play size={12} /> Playtest 玩法检验
+              <button type="button" className="welcome-glass-card" onClick={() => onQuickAction("builds")}>
+                <span className="welcome-card-ico amber"><ListChecks size={14} /></span>
+                <div className="welcome-card-body">
+                  <strong>继续构建清单</strong>
+                  <span>查看里程碑进度与断点续建</span>
+                </div>
               </button>
             </div>
           </div>
         )}
 
-        {messages.map((m, idx) =>
-          m.role === "user" ? (
-            <div key={m.id} className="msg-block user ag-user-msg">
-              <div className="ag-user-actions">
-                <button
-                  className="btn btn-ghost btn-icon sm"
-                  title="复制内容"
-                  onClick={() => {
-                    navigator.clipboard?.writeText(m.content).catch(() => {});
-                    setCopiedMsgId(m.id);
-                    setTimeout(() => setCopiedMsgId(""), 1300);
-                  }}
-                >
-                  {copiedMsgId === m.id ? <Check size={11} color="var(--green)" /> : <Copy size={11} />}
-                </button>
-                <button
-                  className="btn btn-ghost btn-icon sm"
-                  title={
-                    m.picks && m.picks.length > 0
-                      ? `载回输入框编辑重发（含 ${m.picks.length} 个原图与选区轮廓）`
-                      : "载回输入框编辑重发"
-                  }
-                  onClick={() => {
-                    setInput(m.content);
-                    onRestoreToComposer?.(m);
-                    textareaRef.current?.focus();
-                    const pCnt = m.picks?.length || 0;
-                    const fCnt = m.meta?.mentionedFiles?.length || 0;
-                    const suffix =
-                      pCnt > 0 && fCnt > 0
-                        ? `（已还原 ${pCnt} 个原图选区轮廓 + ${fCnt} 个引用文件）`
-                        : pCnt > 0
-                        ? `（已还原 ${pCnt} 个原图与选区轮廓）`
-                        : fCnt > 0
-                        ? `（已还原 ${fCnt} 个引用文件）`
-                        : "";
-                    onToast(`已载入输入框${suffix}，可直接修改后重发`);
-                  }}
-                >
-                  <Pencil size={11} />
-                </button>
-                <button
-                  className="btn btn-ghost btn-icon sm"
-                  title={
-                    m.picks && m.picks.length > 0
-                      ? `重新发送该指令（附带原图与 ${m.picks.length} 个选区轮廓）`
-                      : "重新发送该指令"
-                  }
-                  disabled={sending}
-                  onClick={() => (onRetryMessage ? onRetryMessage(m) : onSend(m.content))}
-                >
-                  <RotateCcw size={11} />
-                </button>
-              </div>
+        {displayEntries.map(({ msg: m, isPureMcpSync, key: entryKey }, idx) =>
+          m.role === "user" ? (() => {
+            const picks = m.picks || [];
+            const imagePicks = picks.filter((p) => Boolean(p.cropUrl || p.annotatedUrl));
+            const textOnlyPicks = picks.filter((p) => !p.cropUrl && !p.annotatedUrl);
+            const mentioned = m.meta?.mentionedFiles || [];
+            const rawText = (m.content || "").trim();
+            const lineCount = rawText ? rawText.split(/\r?\n/).length : 0;
+            const isLongUserMsg = lineCount > 6 || rawText.length > 340;
+            const isExpanded = Boolean(expandedUserMsgs[m.id]);
+            const timeLabel = m.created_at ? m.created_at.slice(11, 16) : "";
+            return (
+              <div
+                key={entryKey}
+                ref={(el) => {
+                  msgNodeMapRef.current[entryKey] = el;
+                }}
+                className={`msg-block user dc-user-turn ${flashedAnchorKey === entryKey ? "dc-jump-flash" : ""}`}
+              >
+                {imagePicks.length > 0 && (
+                  <div className="dc-user-media-row">
+                    {imagePicks.map((p) => {
+                      const lbl =
+                        p.anchor?.primary?.ownerModel?.name ||
+                        p.anchor?.primary?.hitInstance?.name ||
+                        p.anchor?.hitMesh?.name ||
+                        p.anchor?.silhouette?.label ||
+                        "附图";
+                      const pos = p.anchor?.primary?.worldPosition || p.anchor?.hitMesh?.localPosition;
+                      const hasContour = Boolean(p.anchor?.silhouette?.polygons && p.anchor.silhouette.polygons.length > 0);
+                      const subCnt = m.meta?.focusedPartPaths?.length || 0;
+                      const tip = [
+                        lbl,
+                        hasContour ? "含选中轮廓" : "",
+                        subCnt > 0 ? `${subCnt} 个子部件` : "",
+                        pos ? `坐标 (${pos[0]}, ${pos[1]}, ${pos[2]})` : "",
+                        "点击在右侧实机视口定位",
+                      ]
+                        .filter(Boolean)
+                        .join(" · ");
+                      return (
+                        <button
+                          key={p.id}
+                          type="button"
+                          className="dc-user-media-card"
+                          title={tip}
+                          onClick={() => onInspectPick?.(p, m.meta?.focusedPartPaths)}
+                        >
+                          <img src={p.cropUrl || p.annotatedUrl} alt={lbl} />
+                          <span className="dc-user-media-cap">
+                            <span className="dc-user-media-lbl">{lbl}</span>
+                            {hasContour && <span className="dc-user-media-tag">轮廓</span>}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
 
-              {((m.picks && m.picks.length > 0) || (m.meta?.mentionedFiles && m.meta.mentionedFiles.length > 0)) && (
-                <div className="chip-bar" style={{ marginBottom: 4 }}>
-                  {(m.picks || []).map((p) => {
-                    const lbl =
-                      p.anchor?.primary?.ownerModel?.name ||
-                      p.anchor?.primary?.hitInstance?.name ||
-                      p.anchor?.hitMesh?.name ||
-                      p.anchor?.silhouette?.label ||
-                      `(${p.u.toFixed(2)}, ${p.v.toFixed(2)})`;
-                    const pos = p.anchor?.primary?.worldPosition || p.anchor?.hitMesh?.localPosition;
-                    const hasContour = Boolean(p.anchor?.silhouette?.polygons && p.anchor.silhouette.polygons.length > 0);
-                    const subCnt = m.meta?.focusedPartPaths?.length || 0;
-                    return (
-                      <div
-                        key={p.id}
-                        className="ctx-chip pick"
-                        style={{ cursor: onInspectPick ? "pointer" : undefined }}
-                        title="点击在右侧实机视口定位此原图与选中轮廓"
-                        onClick={() => onInspectPick?.(p, m.meta?.focusedPartPaths)}
+                {(textOnlyPicks.length > 0 || mentioned.length > 0) && (
+                  <div className="dc-user-meta-chips">
+                    {textOnlyPicks.map((p) => {
+                      const lbl =
+                        p.anchor?.primary?.ownerModel?.name ||
+                        p.anchor?.primary?.hitInstance?.name ||
+                        p.anchor?.hitMesh?.name ||
+                        `(${p.u.toFixed(2)}, ${p.v.toFixed(2)})`;
+                      return (
+                        <button
+                          key={p.id}
+                          type="button"
+                          className="dc-user-micro-chip"
+                          title="点击在右侧实机视口定位"
+                          onClick={() => onInspectPick?.(p, m.meta?.focusedPartPaths)}
+                        >
+                          <span>{lbl}</span>
+                        </button>
+                      );
+                    })}
+                    {mentioned.map((fp) => (
+                      <span key={fp} className="dc-user-micro-chip file" title={fp}>
+                        <FileCode2 size={11} />
+                        <span>{fp.split(/[\\/]/).pop() || fp}</span>
+                      </span>
+                    ))}
+                  </div>
+                )}
+
+                {rawText && (
+                  <div className={`dc-user-bubble ${isLongUserMsg && !isExpanded ? "is-clamped" : ""}`}>
+                    <div className="dc-user-text">{m.content}</div>
+                    {isLongUserMsg && (
+                      <button
+                        type="button"
+                        className="dc-user-expand-btn"
+                        onClick={() =>
+                          setExpandedUserMsgs((prev) => ({
+                            ...prev,
+                            [m.id]: !prev[m.id],
+                          }))
+                        }
                       >
-                        {(p.cropUrl || p.annotatedUrl) && <img src={p.cropUrl || p.annotatedUrl} alt={lbl} />}
-                        <span>
-                          <strong>{lbl}</strong>
-                          {hasContour ? " · 轮廓" : ""}
-                          {subCnt > 0 ? ` · ${subCnt}件` : ""}
-                          {pos ? ` (${pos[0]}, ${pos[1]}, ${pos[2]})` : ""}
-                        </span>
-                      </div>
-                    );
-                  })}
-                  {(m.meta?.mentionedFiles || []).map((fp) => (
-                    <div key={fp} className="ctx-chip file" title={fp}>
-                      <span>@{fp.split("/").pop() || fp}</span>
-                    </div>
-                  ))}
-                </div>
-              )}
+                        {isExpanded ? "收起" : `展开全部 (${rawText.length} 字)`}
+                      </button>
+                    )}
+                  </div>
+                )}
 
-              <div className="ag-user-text">{m.content}</div>
-            </div>
-          ) : (
-            <div key={m.id} className="msg-block assistant ag-assistant-msg">
+                <div className="dc-user-foot">
+                  {timeLabel && <span className="dc-user-time mono">{timeLabel}</span>}
+                  <div className="dc-user-actions">
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-icon sm"
+                      title="复制内容"
+                      onClick={() => {
+                        navigator.clipboard?.writeText(m.content).catch(() => {});
+                        setCopiedMsgId(m.id);
+                        setTimeout(() => setCopiedMsgId(""), 1300);
+                      }}
+                    >
+                      {copiedMsgId === m.id ? <Check size={11} color="var(--green)" /> : <Copy size={11} />}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-icon sm"
+                      title={
+                        picks.length > 0
+                          ? `载回输入框编辑重发（含 ${picks.length} 个原图与选区轮廓）`
+                          : "载回输入框编辑重发"
+                      }
+                      onClick={() => {
+                        setInput(m.content);
+                        onRestoreToComposer?.(m);
+                        textareaRef.current?.focus();
+                        const pCnt = picks.length;
+                        const fCnt = mentioned.length;
+                        const suffix =
+                          pCnt > 0 && fCnt > 0
+                            ? `（已还原 ${pCnt} 个原图选区轮廓 + ${fCnt} 个引用文件）`
+                            : pCnt > 0
+                            ? `（已还原 ${pCnt} 个原图与选区轮廓）`
+                            : fCnt > 0
+                            ? `（已还原 ${fCnt} 个引用文件）`
+                            : "";
+                        onToast(`已载入输入框${suffix}，可直接修改后重发`);
+                      }}
+                    >
+                      <Pencil size={11} />
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-icon sm"
+                      title={
+                        picks.length > 0
+                          ? `重新发送该指令（附带原图与 ${picks.length} 个选区轮廓）`
+                          : "重新发送该指令"
+                      }
+                      disabled={sending}
+                      onClick={() => (onRetryMessage ? onRetryMessage(m) : onSend(m.content))}
+                    >
+                      <RotateCcw size={11} />
+                    </button>
+                  </div>
+                </div>
+              </div>
+            );
+          })() : (
+            <div
+              key={entryKey}
+              ref={(el) => {
+                msgNodeMapRef.current[entryKey] = el;
+              }}
+              className={`msg-block assistant ag-assistant-msg ${flashedAnchorKey === entryKey ? "dc-jump-flash" : ""}`}
+            >
               {m.meta?.thinking && <ThinkingBlock text={m.meta.thinking} />}
 
-              {m.tool_events && m.tool_events.length > 0 && <ToolTimeline events={m.tool_events} />}
+              {m.tool_events && m.tool_events.length > 0 && (
+                <ToolTimeline
+                  events={m.tool_events}
+                  titlePrefix={isPureMcpSync ? "Gemini 网页同步" : ""}
+                  defaultOpen={idx === displayEntries.length - 1 || (idx >= displayEntries.length - 3 && m.tool_events.length <= 6)}
+                />
+              )}
 
-              <MarkdownRenderer text={m.content} onClickFileLink={handleFileLinkClick} />
+              {!isPureMcpSync && (
+                <MarkdownRenderer text={m.content} onClickFileLink={handleFileLinkClick} />
+              )}
 
               {m.meta?.decision && (
                 <DecisionCard
                   decision={m.meta.decision}
-                  answered={messages.slice(idx + 1).some((x) => x.role === "user")}
+                  answered={displayEntries.slice(idx + 1).some((x) => x.msg.role === "user")}
                   disabled={sending}
                   onChoose={(label, desc) => {
                     const text = desc
@@ -1290,14 +1920,101 @@ export const ChatPane: React.FC<Props> = ({
                       if (stickToBottomRef.current) scrollFeedToBottom();
                     }}
                   />
+                  <div className="msg-snap-actions" onClick={(e) => e.stopPropagation()}>
+                    {onAttachSnapshot && (
+                      <button
+                        type="button"
+                        className="msg-snap-act-btn"
+                        title="直接引用此实机图进输入框继续修改"
+                        onClick={() => {
+                          onAttachSnapshot(m.snapshot!);
+                          textareaRef.current?.focus();
+                        }}
+                      >
+                        <ImagePlus size={11} />
+                        <span>引用续改</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="msg-snap-act-btn icon-only"
+                      title="放大预览此实机截图"
+                      onClick={() => setLightboxSnap(m.snapshot!)}
+                    >
+                      <Maximize2 size={11} />
+                    </button>
+                  </div>
                   <div className="msg-snap-foot">
-                    <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                    <span className="msg-snap-title">
                       <Camera size={12} /> {m.snapshot.title}
                     </span>
-                    <span style={{ color: "var(--accent)", fontWeight: 500 }}>点图指哪改哪 →</span>
+                    <span className="msg-snap-cta">指哪改哪 →</span>
                   </div>
                 </div>
               )}
+
+              {(() => {
+                const changedFiles = extractChangedFiles(m.tool_events);
+                if (changedFiles.length === 0) return null;
+                const isFilesExp = Boolean(expandedFileCards[entryKey]);
+                return (
+                  <div className={`dc-files-changed-card ${isFilesExp ? "is-open" : ""}`}>
+                    <div className="dc-files-changed-row">
+                      <button
+                        type="button"
+                        className="dc-files-changed-left"
+                        onClick={() =>
+                          setExpandedFileCards((prev) => ({ ...prev, [entryKey]: !prev[entryKey] }))
+                        }
+                        title={isFilesExp ? "收起更改文件清单" : "展开查看所有更改的文件"}
+                      >
+                        <span className={`tool-timeline-chevron ${isFilesExp ? "open" : ""}`}>
+                          <ChevronRight size={12} />
+                        </span>
+                        <span className="dc-files-changed-count">{changedFiles.length} 个文件已更改</span>
+                        {!isFilesExp && (
+                          <span className="dc-files-changed-names mono" title={changedFiles.join("\n")}>
+                            {changedFiles.slice(0, 3).map((f) => f.split(/[\\/]/).pop() || f).join(" · ")}
+                            {changedFiles.length > 3 ? " 等" : ""}
+                          </span>
+                        )}
+                      </button>
+                      {onOpenDiff && (
+                        <button type="button" className="dc-files-review-btn" onClick={onOpenDiff}>
+                          <FileCode2 size={12} />
+                          <span>审查</span>
+                        </button>
+                      )}
+                    </div>
+                    {isFilesExp && (
+                      <div className="dc-files-changed-list">
+                        {changedFiles.map((fp) => {
+                          const parts = fp.split(/[\\/]/);
+                          const base = parts.pop() || fp;
+                          const dir = parts.join("/");
+                          return (
+                            <button
+                              key={fp}
+                              type="button"
+                              className="dc-files-changed-item"
+                              title={fp}
+                              onClick={() => {
+                                navigator.clipboard?.writeText(fp).catch(() => {});
+                                if (onOpenDiff) onOpenDiff();
+                                else handleFileLinkClick(fp);
+                              }}
+                            >
+                              <FileCode2 size={11} className="dc-files-item-ico" />
+                              <span className="dc-files-item-base mono">{base}</span>
+                              {dir && <span className="dc-files-item-dir mono">{dir}</span>}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
 
               <div className="ag-msg-footer">
                 <div className="ag-msg-footer-left">
@@ -1348,8 +2065,9 @@ export const ChatPane: React.FC<Props> = ({
                 </div>
               </div>
 
-              {idx === messages.length - 1 &&
+              {idx === displayEntries.length - 1 &&
                 !sending &&
+                !isPureMcpSync &&
                 !m.meta?.decision &&
                 !dismissedDecisionIds[m.id] &&
                 ((m.tool_events && m.tool_events.length > 0) || Boolean(m.snapshot)) && (() => {
@@ -1405,152 +2123,186 @@ export const ChatPane: React.FC<Props> = ({
         )}
 
         {sending && (() => {
-          const hiddenLiveCount = showAllLiveTools ? 0 : Math.max(0, liveTools.length - 4);
-          const visibleLiveTools = hiddenLiveCount > 0 ? liveTools.slice(-4) : liveTools;
+          const hiddenLiveCount = showAllLiveTools ? 0 : Math.max(0, liveTools.length - 5);
+          const visibleLiveTools = hiddenLiveCount > 0 ? liveTools.slice(-5) : liveTools;
+          const hasRailContent = liveStages.length > 0 || Boolean(liveThinking) || liveTools.length > 0;
+          const routeText = liveRoute
+            ? liveRoute.lane === "micro_direct"
+              ? "极速直达"
+              : liveRoute.microFast
+              ? "极速微操"
+              : liveRoute.autoRouted
+              ? `自动 · ${liveRoute.resolved === "continuous" ? "持续" : "快速"}`
+              : liveRoute.resolved === "continuous"
+              ? "持续模式"
+              : "快速模式"
+            : "";
+          const hasMetaLine = Boolean(
+            (liveRoute && (liveRoute.domainShortLabel || routeText)) ||
+              liveGate ||
+              (liveCritic && liveCritic.score !== undefined) ||
+              liveSteers.length > 0
+          );
+
           return (
             <div className="msg-block assistant ag-assistant-msg">
-              <div className="ag-live-tray">
-                <div className="ag-live-head">
-                  <div className="ag-live-focus">
-                    <Loader2 size={13} className="spin" color="var(--accent)" style={{ flexShrink: 0 }} />
-                    <span>{liveStatus || "正在执行任务…"}</span>
+              <div className="dc-live-stream">
+                <div className="dc-live-head">
+                  <div className="dc-live-focus">
+                    <span className="dc-beacon" aria-hidden="true" />
+                    <span className="dc-live-focus-text">{liveStatus || "正在执行任务…"}</span>
                   </div>
-                  <div className="ag-live-controls">
+                  <div className="dc-live-controls">
                     <span className="ag-live-timer mono">
                       {String(Math.floor(elapsedSec / 60)).padStart(2, "0")}:{String(elapsedSec % 60).padStart(2, "0")}
                     </span>
                     <button type="button" className="ag-stop-btn" onClick={onStop}>
-                      <Square size={9} fill="currentColor" /> 停止
+                      <Square size={8} fill="currentColor" /> 停止
                     </button>
                   </div>
                 </div>
 
-                {liveStages.length > 0 && (
-                  <div className="ag-stage-checklist">
-                    {liveStages.map((st) => (
-                      <div key={st.id} className={`ag-stage-item ${st.status}`}>
-                        <span className={`ag-stage-mark ${st.status}`}>
-                          {st.status === "done" ? (
-                            <Check size={9} strokeWidth={3} />
-                          ) : st.status === "in_progress" ? (
-                            <Loader2 size={9} className="spin" />
-                          ) : st.status === "warn" ? (
-                            "!"
-                          ) : (
-                            st.index
-                          )}
-                        </span>
-                        <span className="ag-stage-title">{st.title}</span>
-                      </div>
-                    ))}
-                  </div>
-                )}
-
-                {(liveRoute || liveGate || liveCritic || liveSteers.length > 0) && (
-                  <div className="ag-live-tags">
-                    {liveRoute && liveRoute.domainShortLabel && (
+                {hasMetaLine && (
+                  <div className="dc-live-meta">
+                    {liveRoute?.domainShortLabel && (
                       <span
-                        className="wf-tag auto"
+                        className="dc-meta-item"
                         title={liveRoute.domainLabel ? `当前专属工作流：${liveRoute.domainLabel}` : ""}
                       >
-                        {liveRoute.domainIcon || "🧭"} {liveRoute.domainShortLabel}
+                        <span className="dc-meta-dot accent" />
+                        {liveRoute.domainShortLabel}
                         {liveRoute.domainLocked ? " · 锁定" : ""}
                       </span>
                     )}
-                    {liveRoute && (
-                      <span className={`wf-tag ${liveRoute.resolved === "continuous" ? "auto" : liveRoute.microFast ? "ok" : ""}`} title={liveRoute.reason || ""}>
-                        {liveRoute.lane === "micro_direct"
-                          ? "⚡ 极速直达"
-                          : liveRoute.microFast
-                          ? "⚡ 极速微操"
-                          : liveRoute.autoRouted
-                          ? `自动 → ${liveRoute.resolved === "continuous" ? "持续" : "快速"}`
-                          : liveRoute.resolved === "continuous"
-                          ? "持续模式"
-                          : "快速模式"}
+                    {liveRoute?.domainShortLabel && routeText && <span className="dc-meta-sep">·</span>}
+                    {routeText && (
+                      <span className="dc-meta-item" title={liveRoute?.reason || ""}>
+                        {routeText}
                       </span>
                     )}
                     {liveGate && (
-                      <span className={`wf-tag ${liveGate.status === "passed" ? "ok" : liveGate.status === "checking" ? "" : "warn"}`}>
-                        <ShieldCheck size={10} /> {liveGate.detail}
-                      </span>
+                      <>
+                        <span className="dc-meta-sep">·</span>
+                        <span className="dc-meta-item">
+                          <span
+                            className={`dc-meta-dot ${
+                              liveGate.status === "passed" ? "ok" : liveGate.status === "checking" ? "accent" : "warn"
+                            }`}
+                          />
+                          {liveGate.detail}
+                        </span>
+                      </>
                     )}
                     {liveCritic && liveCritic.score !== undefined && (
-                      <span className={`wf-tag ${liveCritic.pass ? "ok" : "warn"}`}>
-                        冷眼评审 {liveCritic.score}/10
-                      </span>
+                      <>
+                        <span className="dc-meta-sep">·</span>
+                        <span className="dc-meta-item">
+                          <span className={`dc-meta-dot ${liveCritic.pass ? "ok" : "warn"}`} />
+                          评审 {liveCritic.score}/10
+                        </span>
+                      </>
                     )}
                     {liveSteers.map((st, si) => (
-                      <span key={si} className="wf-tag steer">
-                        ↳ 已插话：{st.slice(0, 28)}
-                      </span>
+                      <React.Fragment key={si}>
+                        <span className="dc-meta-sep">·</span>
+                        <span className="dc-meta-item">已插话：{st.slice(0, 26)}</span>
+                      </React.Fragment>
                     ))}
                   </div>
                 )}
 
-                {liveThinking && <ThinkingBlock text={liveThinking} live />}
-
-                {liveTools.length > 0 && (
-                  <div className="ag-live-steps">
-                    {hiddenLiveCount > 0 && (
-                      <button
-                        type="button"
-                        className="ag-live-more"
-                        onClick={() => setShowAllLiveTools(true)}
-                      >
-                        展开更早的 {hiddenLiveCount} 步操作（共 {liveTools.length} 步）
-                      </button>
-                    )}
-                    {showAllLiveTools && liveTools.length > 4 && (
-                      <button
-                        type="button"
-                        className="ag-live-more"
-                        onClick={() => setShowAllLiveTools(false)}
-                      >
-                        收起早期步骤，仅看最近 4 步
-                      </button>
-                    )}
-                    <div className="ag-step-rail">
-                      {visibleLiveTools.map((t, i) => {
-                        const meta = describeToolAction(t.tool);
-                        const sum = t.status !== "running" && t.status === "err" ? summarizeToolOutput(t.summary) : "";
-                        return (
-                          <div key={t.id || i} className={`ag-step-row ${t.status}`}>
-                            <div className="ag-step-main">
-                              <span className={`ag-step-dot ${t.status}`}>
-                                {t.status === "running" ? (
-                                  <Loader2 size={9} className="spin" />
-                                ) : t.status === "ok" ? (
-                                  <Check size={9} strokeWidth={3} />
-                                ) : (
-                                  <X size={9} strokeWidth={3} />
-                                )}
-                              </span>
-                              <span className="ag-step-ico">{meta.icon}</span>
-                              <span className="ag-step-label">{meta.label}</span>
-                              {(t.detail || sum) && (
-                                <span className="ag-step-detail mono" title={t.detail || sum}>
-                                  {t.detail || sum}
-                                </span>
+                {hasRailContent && (
+                  <div className="dc-rail">
+                    {liveStages.length > 0 && (
+                      <div className="dc-stage-list">
+                        {liveStages.map((st) => (
+                          <div key={st.id} className={`ag-stage-item ${st.status}`}>
+                            <span className={`ag-stage-mark ${st.status}`}>
+                              {st.status === "done" ? (
+                                <Check size={9} strokeWidth={3} />
+                              ) : st.status === "in_progress" ? (
+                                <Loader2 size={9} className="spin" />
+                              ) : st.status === "warn" ? (
+                                "!"
+                              ) : (
+                                st.index
                               )}
-                              <span className="ag-step-dur mono">
-                                {t.status === "running"
-                                  ? "运行中"
-                                  : typeof t.duration_sec === "number"
-                                  ? fmtDuration(t.duration_sec)
-                                  : ""}
-                              </span>
-                            </div>
+                            </span>
+                            <span className="ag-stage-title">{st.title}</span>
                           </div>
-                        );
-                      })}
-                    </div>
+                        ))}
+                      </div>
+                    )}
+
+                    {liveThinking && <ThinkingBlock text={liveThinking} live />}
+
+                    {liveTools.length > 0 && (
+                      <div className="ag-live-steps">
+                        {hiddenLiveCount > 0 && (
+                          <button
+                            type="button"
+                            className="ag-live-more"
+                            onClick={() => setShowAllLiveTools(true)}
+                          >
+                            展开更早的 {hiddenLiveCount} 步操作（共 {liveTools.length} 步）
+                          </button>
+                        )}
+                        {showAllLiveTools && liveTools.length > 5 && (
+                          <button
+                            type="button"
+                            className="ag-live-more"
+                            onClick={() => setShowAllLiveTools(false)}
+                          >
+                            收起早期步骤，仅看最近 5 步
+                          </button>
+                        )}
+                        <div className="ag-step-rail">
+                          {visibleLiveTools.map((t, i) => {
+                            const meta = describeToolAction(t.tool);
+                            const sum = t.status === "err" ? summarizeToolOutput(t.summary) : "";
+                            const detailText = cleanStepDetail(meta.label, t.detail, sum);
+                            return (
+                              <div key={t.id || i} className={`ag-step-row ${t.status}`}>
+                                <div className="ag-step-main">
+                                  <span className={`ag-step-dot ${t.status}`}>
+                                    {t.status === "running" ? (
+                                      <Loader2 size={9} className="spin" />
+                                    ) : t.status === "ok" ? (
+                                      <Check size={9} strokeWidth={3} />
+                                    ) : (
+                                      <X size={9} strokeWidth={3} />
+                                    )}
+                                  </span>
+                                  <span className="ag-step-ico">{meta.icon}</span>
+                                  <span className="ag-step-label">{meta.label}</span>
+                                  {detailText && (
+                                    <span className="ag-step-detail mono" title={detailText}>
+                                      {detailText}
+                                    </span>
+                                  )}
+                                  <span className="ag-step-dur mono">
+                                    {t.status === "running"
+                                      ? "运行中"
+                                      : typeof t.duration_sec === "number"
+                                      ? fmtDuration(t.duration_sec)
+                                      : ""}
+                                  </span>
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
                   </div>
                 )}
               </div>
 
               {liveText ? (
-                <MarkdownRenderer text={liveText} onClickFileLink={handleFileLinkClick} />
+                <div className="dc-live-md-wrap">
+                  <MarkdownRenderer text={liveText} onClickFileLink={handleFileLinkClick} />
+                  <span className="dc-stream-caret" aria-hidden="true" />
+                </div>
               ) : liveTools.length === 0 ? (
                 <div className="thinking-skeleton" aria-hidden="true">
                   <div className="shimmer-box" style={{ width: "82%" }} />
@@ -1560,25 +2312,80 @@ export const ChatPane: React.FC<Props> = ({
             </div>
           );
         })()}
-        <div ref={endRef} />
+          <div ref={endRef} />
+          </div>
+        </div>
+
+        <button
+          type="button"
+          className={`scroll-bottom-pill ${showScrollBottom ? "visible" : ""} ${sending ? "is-live" : ""}`}
+          onClick={() => {
+            stickToBottomRef.current = true;
+            setShowScrollBottom(false);
+            endRef.current?.scrollIntoView({ behavior: "smooth" });
+          }}
+          title="平滑回到底部并恢复自动跟滚"
+        >
+          {sending && <span className="scroll-live-dot" aria-hidden="true" />}
+          <ChevronDown size={13} />
+          <span>{sending ? "新内容生成中 · 回到底部" : "回到底部"}</span>
+        </button>
       </div>
 
-      <button
-        type="button"
-        className={`scroll-bottom-pill ${showScrollBottom ? "visible" : ""}`}
-        onClick={() => {
-          stickToBottomRef.current = true;
-          setShowScrollBottom(false);
-          endRef.current?.scrollIntoView({ behavior: "smooth" });
-        }}
-        title="平滑回到底部"
-      >
-        <ChevronDown size={13} />
-        <span>{sending ? "跟随实时输出" : "回到底部"}</span>
-      </button>
+      {/* Inline Snapshot Lightbox Preview (Transparent Liquid Glass) */}
+      {lightboxSnap && (
+        <div className="dc-snap-lightbox-backdrop" onClick={() => setLightboxSnap(null)}>
+          <div className="dc-snap-lightbox-card" onClick={(e) => e.stopPropagation()}>
+            <div className="dc-snap-lightbox-head">
+              <span className="dc-snap-lightbox-title">
+                <Camera size={13} />
+                <span>{lightboxSnap.title || "实机截图预览"}</span>
+              </span>
+              <div className="dc-snap-lightbox-acts">
+                {onAttachSnapshot && (
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => {
+                      onAttachSnapshot(lightboxSnap);
+                      setLightboxSnap(null);
+                      textareaRef.current?.focus();
+                    }}
+                  >
+                    <ImagePlus size={12} /> 引用续改
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  onClick={() => {
+                    const s = lightboxSnap;
+                    setLightboxSnap(null);
+                    onOpenSnapshot(s);
+                  }}
+                >
+                  去实机视口指哪改哪
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-icon sm"
+                  onClick={() => setLightboxSnap(null)}
+                  title="关闭预览 (Esc)"
+                >
+                  <X size={14} />
+                </button>
+              </div>
+            </div>
+            <div className="dc-snap-lightbox-body">
+              <img src={lightboxSnap.imageUrl} alt={lightboxSnap.title || "实机截图"} />
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Composer with Genex Multi-Model Picker + Effort + Paste/Drop Image */}
       <div className="composer-area">
+        <div className="composer-column" ref={composerColRef}>
         {popupKind === "mention" && (
           <div className="auto-popup">
             <div className="auto-popup-head">
@@ -1636,17 +2443,49 @@ export const ChatPane: React.FC<Props> = ({
         {queuedPrompts.length > 0 && (
           <div className="queue-bar">
             <span className="queue-label">待发队列 ({queuedPrompts.length})</span>
-            <div style={{ display: "flex", flexDirection: "column", gap: 4, flex: 1, minWidth: 0 }}>
+            <div className="queue-list">
               {queuedPrompts.map((qp, idx) => (
                 <div key={`${idx}_${qp.slice(0, 12)}`} className="queue-item">
-                  <span style={{ flex: 1, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                  <span className="queue-item-text" title={qp}>
                     {idx + 1}. {qp}
                   </span>
-                  {onRemoveQueued && (
-                    <button className="btn btn-ghost btn-icon sm" style={{ width: 18, height: 18 }} onClick={() => onRemoveQueued(idx)}>
-                      <X size={10} />
+                  <div className="queue-item-acts">
+                    {sending && onSteerLive && (
+                      <button
+                        type="button"
+                        className="queue-act-btn primary"
+                        title="立刻插话注入当前执行"
+                        onClick={() => {
+                          onSteerLive(qp);
+                          onRemoveQueued?.(idx);
+                        }}
+                      >
+                        <Send size={9} /> 插话
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="queue-act-btn"
+                      title="拉回输入框重新编辑"
+                      onClick={() => {
+                        setInput(qp);
+                        onRemoveQueued?.(idx);
+                        textareaRef.current?.focus();
+                      }}
+                    >
+                      <Pencil size={9} />
                     </button>
-                  )}
+                    {onRemoveQueued && (
+                      <button
+                        type="button"
+                        className="queue-act-btn"
+                        title="从队列移除"
+                        onClick={() => onRemoveQueued(idx)}
+                      >
+                        <X size={10} />
+                      </button>
+                    )}
+                  </div>
                 </div>
               ))}
             </div>
@@ -1706,10 +2545,10 @@ export const ChatPane: React.FC<Props> = ({
             className="composer-input"
             placeholder={
               sending
-                ? "AI 执行中… 直接输入并按 Enter 实时插话纠偏（不中断任务）…"
+                ? "AI 执行中… 直接输入并按 Enter 实时插话纠偏…"
                 : attachedPicks.length > 0
-                ? "描述对已锁定三维位置/参考图的修改要求…（Enter 发送）"
-                : `输入指令，或直接从画布拖入文件 · ${modKeyLabel}V 贴图 · ↑ 回溯上条`
+                ? "描述对已选中 3D 位置或参考图的修改要求…"
+                : `发消息、拖入画布图片，或输入 / 快捷指令…`
             }
             value={input}
             onChange={(e) => {
@@ -1820,7 +2659,7 @@ export const ChatPane: React.FC<Props> = ({
           </div>
 
           <div className="composer-bar">
-            <div className="composer-bar-left" style={{ flexWrap: "wrap" }}>
+            <div className="composer-bar-left">
               <ModelPicker
                 groups={modelCatalog}
                 provider={provider}
@@ -1829,6 +2668,7 @@ export const ChatPane: React.FC<Props> = ({
                 onSelect={onSelectModel}
                 onRefresh={onRefreshCatalog}
                 onManageProviders={onManageProviders}
+                onSwitchToGeminiWeb={onSwitchToGeminiWeb}
               />
               <PopoverMenu
                 value={workflowDomain}
@@ -1836,7 +2676,7 @@ export const ChatPane: React.FC<Props> = ({
                   workflowDomain === "auto" && lastDetectedDomain
                     ? WORKFLOW_DOMAIN_OPTIONS.map((opt) =>
                         opt.value === "auto"
-                          ? { ...opt, label: `🧭 自动·${lastDetectedDomain.shortLabel}` }
+                          ? { ...opt, label: `自动 · ${lastDetectedDomain.shortLabel}` }
                           : opt
                       )
                     : WORKFLOW_DOMAIN_OPTIONS
@@ -1844,14 +2684,34 @@ export const ChatPane: React.FC<Props> = ({
                 onChange={onChangeWorkflowDomain}
                 direction="up"
                 bordered={workflowDomain !== "auto"}
+                prefixIcon={<Wand2 size={11} color={workflowDomain !== "auto" ? "var(--accent)" : "var(--ink-3)"} />}
                 title={
                   workflowDomain === "auto"
                     ? lastDetectedDomain
-                      ? `自动识别工种（最近：${lastDetectedDomain.icon} ${lastDetectedDomain.label}）· 点击可手动锁定专属工作流`
+                      ? `自动识别工种（最近：${lastDetectedDomain.label}）· 点击可手动锁定专属工作流`
                       : "自动识别工种工作流 · 点击可手动锁定（角色服饰 / 场景建模 / 地图 / 玩法 / UI / 动作 / 排错）"
                     : "已手动锁定专属工种工作流 · 点击可切换或恢复自动"
                 }
               />
+              <button
+                type="button"
+                className={`btn btn-ghost btn-icon sm composer-snap-btn ${activeSnapshot ? "has-snap" : ""}`}
+                title={
+                  activeSnapshot
+                    ? `一键附当前实机图「${activeSnapshot.title || "最新快照"}」（Shift+点击重新抓拍）`
+                    : "立即抓取 Roblox Studio 实机画面"
+                }
+                onClick={(e) => {
+                  if (activeSnapshot && onAttachSnapshot && !e.shiftKey) {
+                    onAttachSnapshot(activeSnapshot);
+                    textareaRef.current?.focus();
+                  } else {
+                    onQuickAction("capture");
+                  }
+                }}
+              >
+                <Camera size={13} />
+              </button>
               <button
                 type="button"
                 className="btn btn-ghost btn-icon sm"
@@ -1862,13 +2722,12 @@ export const ChatPane: React.FC<Props> = ({
               </button>
               <button
                 type="button"
-                className={`btn btn-ghost btn-sm ${showAdvancedBar ? "active-subtle" : ""}`}
-                style={{ height: 24, padding: "0 7px", fontSize: 11, color: showAdvancedBar ? "var(--ink)" : "var(--ink-3)" }}
+                className={`btn btn-ghost btn-sm composer-adv-toggle ${showAdvancedBar ? "active-subtle" : ""}`}
                 title="展开/收起高级控制（模式 / 自动·快速·持续 / 推理强度 / @ /）"
                 onClick={() => setShowAdvancedBar((v) => !v)}
               >
                 <SlidersHorizontal size={11} />
-                <span>高级</span>
+                <span className="composer-adv-lbl">高级</span>
                 {!showAdvancedBar && (mode !== "agent" || speed !== "auto") && (
                   <span className="wf-tag auto" style={{ padding: "0 4px", fontSize: 9.5 }}>
                     {mode !== "agent" ? modeLabel : speed === "continuous" ? "持续" : "快速"}
@@ -1880,11 +2739,10 @@ export const ChatPane: React.FC<Props> = ({
             <div className="composer-bar-right">
               {activeSession?.cli_conversation_id && provider.startsWith("cli_") && (
                 <span
-                  className="model-badge-mini"
-                  style={{ color: "var(--green)", borderColor: "rgba(34,197,94,0.35)" }}
+                  className="composer-resume-dot"
                   title={`已绑定 CLI 原生会话续接：${activeSession.cli_conversation_id}`}
                 >
-                  续接中
+                  续接
                 </span>
               )}
               {sending ? (
@@ -1893,6 +2751,7 @@ export const ChatPane: React.FC<Props> = ({
                     <button
                       type="button"
                       className="btn btn-primary btn-sm"
+                      style={{ borderRadius: 999, height: 26, padding: "0 10px" }}
                       onClick={() => submit(false)}
                       title="实时插话纠偏：直接注入当前正在执行的 Agent"
                     >
@@ -1903,30 +2762,38 @@ export const ChatPane: React.FC<Props> = ({
                     <button
                       type="button"
                       className="btn btn-ghost btn-sm"
+                      style={{ borderRadius: 999, height: 26 }}
                       onClick={() => submit(true)}
                       title="加入待发送队列，等本轮结束后执行"
                     >
                       + 排队
                     </button>
                   )}
-                  <button type="button" className="btn btn-danger-ghost btn-sm" onClick={onStop} title="立即终止模型与子进程">
-                    <Square size={10} fill="currentColor" /> 停止
+                  <button
+                    type="button"
+                    className="composer-send-btn stop"
+                    onClick={onStop}
+                    title="立即终止模型与子进程"
+                    aria-label="停止执行"
+                  >
+                    <Square size={11} fill="currentColor" />
                   </button>
                 </>
               ) : (
                 <button
                   type="button"
-                  className="btn btn-primary btn-sm"
-                  style={{ padding: "0 10px" }}
+                  className="composer-send-btn"
                   onClick={() => submit(false)}
                   disabled={!input.trim()}
                   title="Enter 发送（Shift+Enter 换行）"
+                  aria-label="发送消息"
                 >
-                  <ArrowUp size={13} /> 发送
+                  <ArrowUp size={15} strokeWidth={2.4} />
                 </button>
               )}
             </div>
           </div>
+        </div>
         </div>
       </div>
     </section>

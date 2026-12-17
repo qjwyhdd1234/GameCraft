@@ -74,6 +74,7 @@ else
     echo "  [提示] 默认源安装较慢或受阻，自动切换清华镜像源重试..."
     "$VENV_PIP" install -e "$ROOT_DIR/backend" "pyinstaller>=6.10" -i https://pypi.tuna.tsinghua.edu.cn/simple
   fi
+  "$VENV_PIP" install sherpa-onnx ${PIP_EXTRA_ARGS[@]+"${PIP_EXTRA_ARGS[@]}"} || true
 fi
 
 echo "  校验核心运行库与 Apple CoreML 加速..."
@@ -127,8 +128,15 @@ if [[ -f "$ROOT_DIR/models/mobilesam/mobile_sam_image_encoder.onnx" ]]; then
 fi
 
 ICON_ARGS=()
-if [[ -f "$ROOT_DIR/assets/dreamcraft.icns" ]]; then
+if [[ -f "$ROOT_DIR/assets/gamecraft.icns" ]]; then
+  ICON_ARGS+=(--icon "$ROOT_DIR/assets/gamecraft.icns")
+elif [[ -f "$ROOT_DIR/assets/dreamcraft.icns" ]]; then
   ICON_ARGS+=(--icon "$ROOT_DIR/assets/dreamcraft.icns")
+fi
+
+SHERPA_ARGS=()
+if "$VENV_PY" -c "import sherpa_onnx" >/dev/null 2>&1; then
+  SHERPA_ARGS+=(--collect-all sherpa_onnx)
 fi
 
 "$VENV_PY" -m PyInstaller \
@@ -143,6 +151,7 @@ fi
   ${ADD_DATA_ARGS[@]+"${ADD_DATA_ARGS[@]}"} \
   --collect-all onnxruntime \
   --collect-all certifi \
+  ${SHERPA_ARGS[@]+"${SHERPA_ARGS[@]}"} \
   --collect-submodules webview \
   --collect-submodules mcp.client \
   --collect-submodules mcp.shared \
@@ -159,6 +168,11 @@ fi
   --hidden-import cv2 \
   --hidden-import PIL \
   --hidden-import sqlite3 \
+  --hidden-import gas.voice_mcp_stdio \
+  --hidden-import gas.engines.voice_adapter \
+  --hidden-import gas.engines.voice_intent_engine \
+  --hidden-import gas.engines.voice_realtime \
+  --hidden-import edge_tts \
   --exclude-module mcp.cli \
   --exclude-module typer \
   --exclude-module pytest \

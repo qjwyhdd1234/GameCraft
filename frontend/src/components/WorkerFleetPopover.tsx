@@ -23,6 +23,8 @@ interface Props {
   workingCount: number;
   open: boolean;
   direction?: "down" | "up";
+  anchor?: "right" | "island";
+  hideTrigger?: boolean;
   onToggle: () => void;
   onRefresh: () => void;
   onOpenWorkerSession: (sessionId: string) => void;
@@ -44,6 +46,8 @@ export const WorkerFleetPopover: React.FC<Props> = ({
   workingCount,
   open,
   direction = "down",
+  anchor = "right",
+  hideTrigger = false,
   onToggle,
   onRefresh,
   onOpenWorkerSession,
@@ -196,19 +200,24 @@ export const WorkerFleetPopover: React.FC<Props> = ({
 
   return (
     <div className="popover-wrap" ref={wrapRef}>
-      <button
-        type="button"
-        className={`${direction === "up" ? "sb-item" : "status-pill fleet-pill"} ${dotClass}`}
-        onClick={onToggle}
-        title="多 Agent 并行分工与 Needs-You 确认收件箱"
-      >
-        <span className={`fleet-dot ${dotClass}`} />
-        <Bot size={11} />
-        <span className="label">{pillLabel}</span>
-      </button>
+      {!hideTrigger && (
+        <button
+          type="button"
+          className={`${direction === "up" ? "sb-item" : "status-pill fleet-pill"} ${dotClass}`}
+          onClick={onToggle}
+          title="多 Agent 并行分工与 Needs-You 确认收件箱"
+        >
+          <span className={`fleet-dot ${dotClass}`} />
+          <Bot size={11} />
+          <span className="label">{pillLabel}</span>
+        </button>
+      )}
 
       {open && (
-        <div className={`fleet-popover ${direction === "up" ? "up" : ""}`} onClick={(e) => e.stopPropagation()}>
+        <div
+          className={`fleet-popover ${direction === "up" ? "up" : ""} ${hideTrigger ? (anchor === "island" ? "island-center" : "floating-top") : ""}`}
+          onClick={(e) => e.stopPropagation()}
+        >
           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
             <span style={{ fontSize: 12.5, fontWeight: 650, display: "inline-flex", alignItems: "center", gap: 6 }}>
               <Bot size={14} color="var(--cyan)" /> 并行专家团队 · Orchestrator

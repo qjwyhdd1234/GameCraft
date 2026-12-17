@@ -1076,8 +1076,9 @@ class SpatialAndApiTests(unittest.TestCase):
         self.assertEqual(_resolve_agy_model_and_effort("gemini-4-neon-high", "low", micro_fast=True), ("gemini-4-neon-low", ""))
         self.assertEqual(_resolve_agy_model_and_effort("gemini-4-neon-high", "low", micro_fast=False), ("gemini-4-neon-high", ""))
         self.assertEqual(_resolve_agy_model_and_effort("claude-opus-5-5-high", "high", micro_fast=True), ("claude-opus-5-5-low", ""))
-        self.assertEqual(_resolve_agy_model_and_effort("gemini-pro-orchestrator", "high", micro_fast=False), ("gemini-pro-orchestrator", "high"))
-        self.assertEqual(_resolve_agy_model_and_effort("gemini-pro-orchestrator", "high", micro_fast=True), ("gemini-pro-orchestrator", "low"))
+        self.assertEqual(_resolve_agy_model_and_effort("gemini-pro-orchestrator", "high", micro_fast=False), ("gemini-pro-orchestrator", ""))
+        self.assertEqual(_resolve_agy_model_and_effort("gemini-pro-orchestrator", "high", micro_fast=True), ("gemini-pro-orchestrator", ""))
+        self.assertEqual(_resolve_agy_model_and_effort("gemini-3-pro", "high", micro_fast=True), ("gemini-3-pro", "low"))
 
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

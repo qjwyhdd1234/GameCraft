@@ -17,16 +17,26 @@ export interface DreamcraftDragItem {
   previewUrl?: string;
 }
 
+export const CANVAS_DRAG_ACTIVE_EVENT = "dreamcraft:canvas-drag-active";
+export const POINTER_DRAG_CHAT_EVENT = "dreamcraft:pointer-drag-chat";
+export const POINTER_DROP_CHAT_EVENT = "dreamcraft:pointer-drop-chat";
+
+export function notifyCanvasDragActive(item: DreamcraftDragItem | null) {
+  window.dispatchEvent(new CustomEvent(CANVAS_DRAG_ACTIVE_EVENT, { detail: item }));
+}
+
 let activeDragItem: DreamcraftDragItem | null = null;
 
 if (typeof window !== "undefined") {
   window.addEventListener("dragend", () => {
     activeDragItem = null;
+    notifyCanvasDragActive(null);
   });
 }
 
 export function setActiveDragItem(item: DreamcraftDragItem | null) {
   activeDragItem = item;
+  if (!item) notifyCanvasDragActive(null);
 }
 
 export function getActiveDragItem(): DreamcraftDragItem | null {
@@ -35,6 +45,7 @@ export function getActiveDragItem(): DreamcraftDragItem | null {
 
 export function startNativeCanvasDrag(e: React.DragEvent, item: DreamcraftDragItem) {
   setActiveDragItem(item);
+  notifyCanvasDragActive(item);
   try {
     e.dataTransfer.effectAllowed = "copy";
     e.dataTransfer.setData(DREAMCRAFT_DRAG_MIME, JSON.stringify(item));
@@ -56,9 +67,6 @@ export function readNativeCanvasDrag(e: React.DragEvent): DreamcraftDragItem | n
   return activeDragItem;
 }
 
-export const POINTER_DRAG_CHAT_EVENT = "dreamcraft:pointer-drag-chat";
-export const POINTER_DROP_CHAT_EVENT = "dreamcraft:pointer-drop-chat";
-
 export function notifyPointerDragChat(item: DreamcraftDragItem | null) {
   window.dispatchEvent(new CustomEvent(POINTER_DRAG_CHAT_EVENT, { detail: item }));
 }
@@ -72,4 +80,11 @@ export function isPointOverChatPane(clientX: number, clientY: number): boolean {
   if (!el) return false;
   const r = el.getBoundingClientRect();
   return clientX >= r.left && clientX <= r.right && clientY >= r.top && clientY <= r.bottom;
+}
+
+export function isPointNearChatPane(clientX: number, clientY: number, marginPx = 48): boolean {
+  const el = document.querySelector(".chat-pane");
+  if (!el) return false;
+  const r = el.getBoundingClientRect();
+  return clientX >= r.left - marginPx && clientX <= r.right + marginPx && clientY >= r.top - 12 && clientY <= r.bottom + 12;
 }

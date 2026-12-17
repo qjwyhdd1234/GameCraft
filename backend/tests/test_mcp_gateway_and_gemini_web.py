@@ -88,6 +88,29 @@ class McpGatewayAndGeminiWebTests(unittest.TestCase):
             self.assertIn("dreamcraft_get_session_brief", names)
             self.assertIn("dreamcraft_studio_capture_multi_angle", names)
             self.assertIn("dreamcraft_sync_progress", names)
+            by_name = {t["name"]: t for t in tools}
+            for t in tools:
+                ann = t.get("annotations")
+                self.assertIsInstance(ann, dict, f"missing annotations on {t['name']}")
+                for k in ("readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint"):
+                    self.assertIn(k, ann, f"missing {k} on {t['name']}")
+                self.assertFalse(ann["openWorldHint"])
+            for ro_name in (
+                "dreamcraft_get_session_brief",
+                "dreamcraft_list_files",
+                "dreamcraft_read_file",
+                "dreamcraft_search_files",
+                "dreamcraft_studio_status",
+                "dreamcraft_studio_capture",
+                "dreamcraft_studio_capture_multi_angle",
+                "dreamcraft_studio_isolate_inspect",
+                "dreamcraft_mesh_qa",
+                "dreamcraft_live_tune_scan",
+            ):
+                self.assertTrue(by_name[ro_name]["annotations"]["readOnlyHint"])
+                self.assertFalse(by_name[ro_name]["annotations"]["destructiveHint"])
+            for wr_name in ("dreamcraft_write_file", "dreamcraft_edit_file", "dreamcraft_execute_luau", "dreamcraft_run_command"):
+                self.assertFalse(by_name[wr_name]["annotations"]["readOnlyHint"])
 
             # 3) Brief + Read + Search + Write + Edit + Sync progress
             r_brief = client.post(ep, json={"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "dreamcraft_get_session_brief", "arguments": {}}})
@@ -124,7 +147,15 @@ class McpGatewayAndGeminiWebTests(unittest.TestCase):
             cfg.add_project(str(proj_dir), name="P", kind="roblox")
             cfg.update({"mcpGateway": {"authMode": "oauth"}})
             db = StudioDB(root / "studio.sqlite3")
-            gw = DreamcraftMcpGateway(db=db, config_store=cfg, studio_bridge=_FakeStudioBridge())
+            oauth_file = root / "oauth_state.json"
+            tunnel_file = root / "tunnel_state.json"
+            gw = DreamcraftMcpGateway(
+                db=db,
+                config_store=cfg,
+                studio_bridge=_FakeStudioBridge(),
+                oauth_state_path=oauth_file,
+                tunnel_state_path=tunnel_file,
+            )
             client = TestClient(gw._build_asgi_app())
 
             # Unauthenticated /mcp in oauth mode returns 401 with WWW-Authenticate discovery pointer
@@ -173,6 +204,55 @@ class McpGatewayAndGeminiWebTests(unittest.TestCase):
                 json={"jsonrpc": "2.0", "id": 9, "method": "ping"},
             )
             self.assertEqual(r_ok.status_code, 200)
+
+            # Verify OAuth client & tokens survive gateway restart via disk persistence!
+            self.assertTrue(oauth_file.is_file())
+            gw2 = DreamcraftMcpGateway(
+                db=db,
+                config_store=cfg,
+                studio_bridge=_FakeStudioBridge(),
+                oauth_state_path=oauth_file,
+                tunnel_state_path=tunnel_file,
+            )
+            client2 = TestClient(gw2._build_asgi_app())
+            r_ok2 = client2.post(
+                "/mcp",
+                headers={"Authorization": f"Bearer {access_token}"},
+                json={"jsonrpc": "2.0", "id": 10, "method": "ping"},
+            )
+            self.assertEqual(r_ok2.status_code, 200)
+
+            # Verify detached tunnel daemon state adoption & keep_daemon preserve behavior
+            from gas.engines.mcp_gateway import CloudflaredManager
+
+            t_mgr = CloudflaredManager(state_path=tunnel_file, log_path=root / "tunnel.log")
+            t_mgr._write_daemon_state(
+                {
+                    "pid": 999999,
+                    "origin": "https://persist-demo.trycloudflare.com",
+                    "mode": "quick",
+                    "metricsPort": 54321,
+                    "mcpPort": 47891,
+                    "startedAt": 1700000000,
+                }
+            )
+            with patch("gas.engines.mcp_gateway._is_cloudflared_pid_alive", return_value=True), patch(
+                "gas.engines.mcp_gateway._probe_cloudflared_ready", return_value=True
+            ):
+                self.assertTrue(t_mgr.has_live_daemon(47891))
+                self.assertTrue(t_mgr.adopt_existing(47891, desired_mode="quick"))
+                st_ad = t_mgr.status()
+                self.assertTrue(st_ad["running"])
+                self.assertTrue(st_ad["adopted"])
+                self.assertEqual(st_ad["origin"], "https://persist-demo.trycloudflare.com")
+                # Closing Dreamcraft with keep_daemon=True keeps state file intact for next launch!
+                t_mgr.stop(keep_daemon=True)
+                self.assertTrue(tunnel_file.is_file())
+                # Explicit disconnect clears state file
+                with patch("gas.engines.mcp_gateway._terminate_cloudflared_pid") as mock_kill:
+                    t_mgr.stop(keep_daemon=False)
+                    self.assertFalse(tunnel_file.is_file())
+                    mock_kill.assert_called_once_with(999999)
 
     def test_03_gemini_web_image_ingest_session_url_binding_and_cli_gemini(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -293,6 +373,39 @@ class McpGatewayAndGeminiWebTests(unittest.TestCase):
                     finally:
                         u32.CloseClipboard()
                     self.assertEqual(got.replace("\r\n", "\n"), sample)
+
+                # Native Win32 CF_DIB clipboard image copy (<50ms, no PowerShell needed)
+                img_file = proj_dir / "docs" / "design" / "canvas_sample.png"
+                img_file.parent.mkdir(parents=True, exist_ok=True)
+                img_file.write_bytes(_make_png_bytes())
+                cb_img = copy_handoff_to_os_clipboard(str(img_file), "", copy_mode="image")
+                self.assertTrue(cb_img["copiedImage"])
+                self.assertTrue(bool(u32.IsClipboardFormatAvailable(8)))  # CF_DIB
+
+                # Relative imagePath resolves cleanly inside project root & blocks traversal
+                r_rel = client.post(
+                    "/api/gemini-web/stage-handoff",
+                    json={
+                        "projectId": "GameDemo",
+                        "sessionId": sess["id"],
+                        "imagePath": "docs/design/canvas_sample.png",
+                        "copyToClipboard": False,
+                    },
+                ).json()
+                self.assertEqual(Path(r_rel["primaryImagePath"]).resolve(), img_file.resolve())
+
+                outside = root / "secret_outside.png"
+                outside.write_bytes(_make_png_bytes())
+                r_bad = client.post(
+                    "/api/gemini-web/stage-handoff",
+                    json={
+                        "projectId": "GameDemo",
+                        "sessionId": sess["id"],
+                        "imagePath": "../secret_outside.png",
+                        "copyToClipboard": False,
+                    },
+                ).json()
+                self.assertNotEqual(str(Path(r_bad.get("primaryImagePath") or "").resolve()), str(outside.resolve()))
 
 
 if __name__ == "__main__":

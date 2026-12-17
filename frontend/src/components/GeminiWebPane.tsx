@@ -3,25 +3,39 @@ import {
   Copy,
   Download,
   Globe,
+  ImagePlus,
   Loader2,
   Magnet,
   MessageSquare,
+  PanelRightOpen,
   Play,
   Send,
   Sparkles,
   Unlink,
 } from "lucide-react";
 import { api } from "../api";
+import {
+  CANVAS_DRAG_ACTIVE_EVENT,
+  POINTER_DRAG_CHAT_EVENT,
+  POINTER_DROP_CHAT_EVENT,
+  readNativeCanvasDrag,
+  setActiveDragItem,
+  type DreamcraftDragItem,
+} from "../dragBridge";
 import type { McpGatewayStatus, Session } from "../types";
 
 interface Props {
   widthPercent: number;
+  pinnedWidthPx?: number | null;
+  rightCollapsed?: boolean;
   projectId: string;
   activeSession: Session | null;
   mcpStatus: McpGatewayStatus | null;
   overlayOpen: boolean;
   lastStagedText: string;
   onSwitchToUnified: () => void;
+  onExpandRight?: () => void;
+  onDropItemToGemini?: (item: DreamcraftDragItem) => void;
   onSyncTextToGemini: () => void;
   onCopyLastText: () => void;
   onOpenMcpPopover: () => void;
@@ -32,12 +46,16 @@ const DEFAULT_GEMINI_URL = "https://gemini.google.com/app";
 
 export const GeminiWebPane: React.FC<Props> = ({
   widthPercent,
+  pinnedWidthPx = null,
+  rightCollapsed = false,
   projectId,
   activeSession,
   mcpStatus,
   overlayOpen,
   lastStagedText,
   onSwitchToUnified,
+  onExpandRight,
+  onDropItemToGemini,
   onSyncTextToGemini,
   onCopyLastText,
   onOpenMcpPopover,
@@ -46,6 +64,10 @@ export const GeminiWebPane: React.FC<Props> = ({
   const hostRef = useRef<HTMLDivElement | null>(null);
   const rafRef = useRef<number>(0);
   const autoLaunchedRef = useRef<boolean>(false);
+  const syncInFlightRef = useRef<boolean>(false);
+  const pendingSyncRef = useRef<{ forceLaunch?: boolean; forceHide?: boolean } | null>(null);
+  const dropCbRef = useRef(onDropItemToGemini);
+  dropCbRef.current = onDropItemToGemini;
 
   const [embedState, setEmbedState] = useState<{
     available: boolean;
@@ -60,6 +82,44 @@ export const GeminiWebPane: React.FC<Props> = ({
   const [busy, setBusy] = useState(false);
   const [ingestBusy, setIngestBusy] = useState(false);
   const [errorMsg, setErrorMsg] = useState("");
+  const [dragReadyItem, setDragReadyItem] = useState<DreamcraftDragItem | null>(null);
+  const [dragOver, setDragOver] = useState(false);
+
+  // Temporarily park native Chrome HWND whenever the user drags a Canvas/Filmstrip image so WebView2 catches the drop!
+  useEffect(() => {
+    const onActive = (e: Event) => {
+      const item = (e as CustomEvent<DreamcraftDragItem | null>).detail || null;
+      setDragReadyItem(item);
+      if (!item) setDragOver(false);
+    };
+    const onPtrDrag = (e: Event) => {
+      const item = (e as CustomEvent<DreamcraftDragItem | null>).detail || null;
+      if (item) {
+        setDragReadyItem(item);
+        setDragOver(true);
+      } else {
+        setDragOver(false);
+      }
+    };
+    const onPtrDrop = (e: Event) => {
+      const item = (e as CustomEvent<DreamcraftDragItem>).detail;
+      setDragReadyItem(null);
+      setDragOver(false);
+      if (item && dropCbRef.current) {
+        dropCbRef.current(item);
+      }
+    };
+    window.addEventListener(CANVAS_DRAG_ACTIVE_EVENT, onActive);
+    window.addEventListener(POINTER_DRAG_CHAT_EVENT, onPtrDrag);
+    window.addEventListener(POINTER_DROP_CHAT_EVENT, onPtrDrop);
+    return () => {
+      window.removeEventListener(CANVAS_DRAG_ACTIVE_EVENT, onActive);
+      window.removeEventListener(POINTER_DRAG_CHAT_EVENT, onPtrDrag);
+      window.removeEventListener(POINTER_DROP_CHAT_EVENT, onPtrDrop);
+    };
+  }, []);
+
+  const hideNativeChrome = overlayOpen || Boolean(dragReadyItem);
 
   const getSlotRect = useCallback(() => {
     const el = hostRef.current;
@@ -76,61 +136,78 @@ export const GeminiWebPane: React.FC<Props> = ({
 
   const pushBounds = useCallback(
     async (opts?: { forceLaunch?: boolean; forceHide?: boolean }) => {
-      const hide = Boolean(opts?.forceHide || overlayOpen || document.hidden);
-      if (hide) {
+      if (syncInFlightRef.current && !opts?.forceLaunch) {
+        pendingSyncRef.current = {
+          forceLaunch: Boolean(pendingSyncRef.current?.forceLaunch || opts?.forceLaunch),
+          forceHide: opts?.forceHide ?? pendingSyncRef.current?.forceHide,
+        };
+        return;
+      }
+      syncInFlightRef.current = true;
+      try {
+        const hide = Boolean(opts?.forceHide || hideNativeChrome || document.hidden);
+        if (hide) {
+          try {
+            const st = await api.syncGeminiEmbedBounds({ visible: false });
+            setEmbedState((prev) => ({
+              available: prev?.available ?? true,
+              platformSupported: prev?.platformSupported ?? true,
+              browserName: st.browserName || prev?.browserName || "Google Chrome",
+              embedded: st.embedded,
+              visible: false,
+              attachedExisting: st.attachedExisting,
+              geminiTitle: st.geminiTitle,
+              existingCandidateTitle: st.existingCandidateTitle,
+            }));
+          } catch {}
+          return;
+        }
+
+        const rect = getSlotRect();
+        if (!rect || rect.width < 80 || rect.height < 80) {
+          await api.syncGeminiEmbedBounds({ visible: false }).catch(() => {});
+          return;
+        }
+
+        const doLaunch = Boolean(opts?.forceLaunch);
+        if (doLaunch) {
+          setBusy(true);
+          setErrorMsg("");
+        }
         try {
-          const st = await api.syncGeminiEmbedBounds({ visible: false });
+          const st = await api.syncGeminiEmbedBounds({
+            visible: true,
+            ...rect,
+            url: activeSession?.gemini_web_url || DEFAULT_GEMINI_URL,
+            autoLaunch: doLaunch,
+          });
           setEmbedState((prev) => ({
             available: prev?.available ?? true,
             platformSupported: prev?.platformSupported ?? true,
             browserName: st.browserName || prev?.browserName || "Google Chrome",
             embedded: st.embedded,
-            visible: false,
+            visible: st.visible,
             attachedExisting: st.attachedExisting,
             geminiTitle: st.geminiTitle,
             existingCandidateTitle: st.existingCandidateTitle,
           }));
-        } catch {}
-        return;
-      }
-
-      const rect = getSlotRect();
-      if (!rect || rect.width < 80 || rect.height < 80) {
-        await api.syncGeminiEmbedBounds({ visible: false }).catch(() => {});
-        return;
-      }
-
-      const doLaunch = Boolean(opts?.forceLaunch);
-      if (doLaunch) {
-        setBusy(true);
-        setErrorMsg("");
-      }
-      try {
-        const st = await api.syncGeminiEmbedBounds({
-          visible: true,
-          ...rect,
-          url: activeSession?.gemini_web_url || DEFAULT_GEMINI_URL,
-          autoLaunch: doLaunch,
-        });
-        setEmbedState((prev) => ({
-          available: prev?.available ?? true,
-          platformSupported: prev?.platformSupported ?? true,
-          browserName: st.browserName || prev?.browserName || "Google Chrome",
-          embedded: st.embedded,
-          visible: st.visible,
-          attachedExisting: st.attachedExisting,
-          geminiTitle: st.geminiTitle,
-          existingCandidateTitle: st.existingCandidateTitle,
-        }));
-      } catch (err: any) {
-        const msg = err?.message || "内嵌原生 Chrome 启动失败";
-        setErrorMsg(msg);
-        if (doLaunch) onToast(msg);
+        } catch (err: any) {
+          const msg = err?.message || "内嵌原生 Chrome 启动失败";
+          setErrorMsg(msg);
+          if (doLaunch) onToast(msg);
+        } finally {
+          if (doLaunch) setBusy(false);
+        }
       } finally {
-        if (doLaunch) setBusy(false);
+        syncInFlightRef.current = false;
+        const queued = pendingSyncRef.current;
+        if (queued) {
+          pendingSyncRef.current = null;
+          void pushBounds(queued);
+        }
       }
     },
-    [overlayOpen, getSlotRect, activeSession?.gemini_web_url, onToast]
+    [hideNativeChrome, getSlotRect, activeSession?.gemini_web_url, onToast]
   );
 
   // Initial status probe + automatic single-window embed on mount
@@ -184,7 +261,7 @@ export const GeminiWebPane: React.FC<Props> = ({
       window.removeEventListener("resize", scheduleSync);
       document.removeEventListener("visibilitychange", scheduleSync);
     };
-  }, [pushBounds, widthPercent, overlayOpen]);
+  }, [pushBounds, widthPercent, rightCollapsed, hideNativeChrome]);
 
   const handleAttachExisting = async () => {
     const rect = getSlotRect() || { x: 0, y: 76, width: 520, height: 760, dpr: window.devicePixelRatio || 1 };
@@ -242,33 +319,95 @@ export const GeminiWebPane: React.FC<Props> = ({
     }
   };
 
+  const handleMacDock = async () => {
+    setBusy(true);
+    setErrorMsg("");
+    try {
+      const res = await api.openGeminiDock({
+        url: activeSession?.gemini_web_url || DEFAULT_GEMINI_URL,
+        ratio: 0.38,
+      });
+      onToast(
+        res.launchedNew
+          ? `已用 ${res.browserName} 左贴靠打开 Gemini，造梦工坊已对齐右侧`
+          : `已重新左右对齐 ${res.browserName} Gemini（左）与造梦工坊（右）`
+      );
+    } catch (err: any) {
+      const msg = err?.message || "启动 Chrome Gemini 并排失败";
+      setErrorMsg(msg);
+      onToast(msg);
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const tunnelOk = Boolean(mcpStatus?.tunnel?.running && mcpStatus?.tunnel?.origin);
-  const hasCalls = Boolean((mcpStatus?.recentCalls?.length || 0) > 0);
+  const mcpConnected = Boolean(
+    (mcpStatus?.recentCalls?.length || 0) > 0 ||
+      (mcpStatus?.oauthTokensCount || 0) > 0 ||
+      (mcpStatus?.recentHttp || []).some(
+        (h) => h.method === "POST" && h.path === "/mcp" && (h.status === 200 || h.status === 202)
+      )
+  );
   const embedded = Boolean(embedState?.embedded);
+  const platformEmbedSupported = embedState ? Boolean(embedState.platformSupported) : true;
   const hasExistingCand = Boolean(embedState?.existingCandidateTitle);
+
+  const handleNativeDrop = (e: React.DragEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const item = readNativeCanvasDrag(e) || dragReadyItem;
+    setActiveDragItem(null);
+    setDragReadyItem(null);
+    setDragOver(false);
+    if (item && onDropItemToGemini) {
+      onDropItemToGemini(item);
+    }
+  };
 
   return (
     <section
-      className="chat-pane gemini-web-pane"
-      style={{ width: `${widthPercent}%`, minWidth: 320, maxWidth: "70%" }}
+      className={`chat-pane gemini-web-pane ${dragOver || dragReadyItem ? "is-drop-target" : ""} ${rightCollapsed && pinnedWidthPx == null ? "is-expanded-full" : ""}`}
+      style={
+        pinnedWidthPx != null
+          ? { width: `${pinnedWidthPx}px`, flex: `0 0 ${pinnedWidthPx}px`, minWidth: 320 }
+          : { width: `${widthPercent}%`, minWidth: 320 }
+      }
+      onTransitionEnd={(e) => {
+        if (e.propertyName === "width") void pushBounds({ forceLaunch: false });
+      }}
+      onDragOver={(e) => {
+        if (!dragReadyItem) return;
+        e.preventDefault();
+        if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
+        if (!dragOver) setDragOver(true);
+      }}
+      onDragLeave={(e) => {
+        if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
+        setDragOver(false);
+      }}
+      onDrop={handleNativeDrop}
     >
-      {/* Unified Left Mode Switcher + Single-Window Native Chrome Controls */}
-      <div className="chat-subbar gemini-web-bar">
-        <div className="left-mode-switch" role="tablist" aria-label="对话模式切换">
+      {/* Ultra-slim Chrome Embed Controls (return pill + Chrome attach/sync) */}
+      <div className="chat-subbar gemini-web-bar compact">
+        <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0, color: "var(--ink-3)", fontSize: 11.5 }}>
           <button
             type="button"
-            className="lms-btn"
+            className="btn btn-ghost btn-xs"
+            style={{ color: "var(--ink-2)", paddingLeft: 5, paddingRight: 7 }}
             onClick={onSwitchToUnified}
-            title="切回造梦工坊统一对话（Agy / Gemini CLI / Codex / Claude）"
+            title="切回 GameCraft 标准对话（可在底部模型选择器随时切回）"
           >
-            <MessageSquare size={12} /> 统一对话
+            <MessageSquare size={10} /> 返回标准对话
           </button>
-          <button type="button" className="lms-btn active" title="当前：单窗口原生 Chrome 无缝嵌入模式">
-            <Sparkles size={12} /> Gemini 网页
-          </button>
+          <span style={{ opacity: 0.35 }}>·</span>
+          <Sparkles size={11} />
+          <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+            {embedded ? embedState?.geminiTitle || "原生 Chrome Gemini" : "Gemini 网页同窗"}
+          </span>
         </div>
 
-        <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
           {embedded ? (
             <button
               type="button"
@@ -286,7 +425,8 @@ export const GeminiWebPane: React.FC<Props> = ({
           ) : hasExistingCand ? (
             <button
               type="button"
-              className="btn btn-primary btn-xs"
+              className="btn btn-sm"
+              style={{ height: 22, padding: "0 8px", fontSize: 11 }}
               disabled={busy}
               onClick={handleAttachExisting}
               title={`将已登录的「${embedState?.existingCandidateTitle}」无缝嵌合到本窗口左侧`}
@@ -324,22 +464,24 @@ export const GeminiWebPane: React.FC<Props> = ({
           >
             {ingestBusy ? <Loader2 size={11} className="spin" /> : <Download size={11} />}
           </button>
-
-          <button
-            type="button"
-            className={`btn btn-xs ${tunnelOk ? "" : "btn-ghost"}`}
-            onClick={onOpenMcpPopover}
-            title="管理造梦工坊内置 MCP 网关与安全隧道"
-          >
-            <Globe size={11} color={hasCalls ? "var(--green)" : tunnelOk ? "var(--cyan)" : undefined} />
-            {hasCalls ? "MCP已连" : tunnelOk ? "隧道就绪" : "连MCP"}
-          </button>
         </div>
       </div>
 
       {/* Pixel-Locked Single-Window Native Chrome Viewport Slot */}
       <div ref={hostRef} className="gemini-web-host">
-        {overlayOpen ? (
+        {dragReadyItem ? (
+          <div className="gemini-web-placeholder gemini-drop-ready">
+            <ImagePlus size={28} color="var(--accent)" />
+            <div style={{ fontWeight: 650, fontSize: 14 }}>
+              {dragOver
+                ? `松开即可将「${dragReadyItem.name}」自动贴进 Gemini`
+                : `拖到这里松开 · 直接放进 Gemini 对话`}
+            </div>
+            <div style={{ fontSize: 11.5, color: "var(--ink-3)", textAlign: "center", maxWidth: 300 }}>
+              松手后会自动恢复内嵌 Gemini 窗口并把图片自动粘贴到输入框（同时保留在剪贴板）。
+            </div>
+          </div>
+        ) : overlayOpen ? (
           <div className="gemini-web-placeholder">
             <Sparkles size={22} color="var(--accent)" />
             <div style={{ fontWeight: 600, fontSize: 13 }}>弹窗打开中（已暂隐内嵌 Gemini 防遮挡）</div>
@@ -353,6 +495,39 @@ export const GeminiWebPane: React.FC<Props> = ({
             <div style={{ fontWeight: 600, fontSize: 13 }}>原生 Chrome Gemini 已无缝嵌合在本窗左侧</div>
             <div style={{ fontSize: 11.5, color: "var(--ink-3)", textAlign: "center", maxWidth: 300 }}>
               拖动中间分栏线或窗口标题栏会实时随动；发消息、登录与 MCP 完全走本机真浏览器。
+            </div>
+          </div>
+        ) : !platformEmbedSupported ? (
+          <div className="gemini-web-fallback" style={{ maxWidth: 340 }}>
+            <Sparkles size={24} color="var(--accent)" />
+            <div style={{ fontWeight: 600, fontSize: 14, textAlign: "center" }}>
+              macOS 原生 Chrome 左右并排联控
+            </div>
+            <div style={{ fontSize: 12, color: "var(--ink-2)", textAlign: "center", lineHeight: 1.6 }}>
+              macOS 系统隔离各应用窗口，点击下方按钮会用本机 <strong>Chrome --app</strong> 极简窗贴靠左侧并自动把造梦工坊对齐右侧（发消息、登录、生图 100% 原生，如需单窗也可双击 <code>启动单窗一体版_Mac.command</code>）。
+            </div>
+
+            {errorMsg && <div className="mcp-gw-err" style={{ width: "100%" }}>{errorMsg}</div>}
+
+            <div style={{ display: "flex", flexDirection: "column", gap: 8, width: "100%", marginTop: 4 }}>
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                style={{ justifyContent: "center" }}
+                disabled={busy}
+                onClick={handleMacDock}
+              >
+                {busy ? <Loader2 size={12} className="spin" /> : <Play size={11} />}
+                左贴靠打开 / 对齐 Chrome Gemini
+              </button>
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                style={{ justifyContent: "center" }}
+                onClick={onOpenMcpPopover}
+              >
+                <Globe size={12} /> {tunnelOk ? "查看 / 复制 MCP 接入地址" : "先配置并启动内置 MCP + 隧道"}
+              </button>
             </div>
           </div>
         ) : (

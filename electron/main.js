@@ -10,6 +10,7 @@ const {
   shell,
   session,
   Menu,
+  Tray,
 } = require("electron");
 const { spawn } = require("child_process");
 const fs = require("fs");
@@ -138,6 +139,10 @@ function findBackendCommand() {
     const entry = path.join(repoRoot, "dreamcraft_entry.py");
     if (venvPy && fs.existsSync(venvPy) && fs.existsSync(entry)) {
       return { cmd: venvPy, args: [entry, "--server-only", "--port", String(BACKEND_PORT)], cwd: repoRoot };
+    }
+    const gcExe = path.join(repoRoot, "dist_local", "GameCraft", "GameCraft.exe");
+    if (fs.existsSync(gcExe)) {
+      return { cmd: gcExe, args: ["--server-only", "--port", String(BACKEND_PORT)], cwd: path.dirname(gcExe) };
     }
     const distExe = path.join(repoRoot, "dist_local", "造梦工坊", "造梦工坊.exe");
     if (fs.existsSync(distExe)) {
@@ -494,20 +499,78 @@ function layoutMainView() {
   mainView.setBounds({ x: 0, y: 0, width: w, height: h });
 }
 
-function resolveWindowIcon() {
+let appTray = null;
+
+function resolveAssetFile(names) {
   const repoRoot = process.env.DREAMCRAFT_REPO_ROOT
     ? path.resolve(process.env.DREAMCRAFT_REPO_ROOT)
     : path.resolve(__dirname, "..");
-  const cands = [
-    path.join(__dirname, "dreamcraft_prism_v2.ico"),
-    path.join(repoRoot, "assets", "dreamcraft_prism_v2.ico"),
-    path.join(repoRoot, "assets", "dreamcraft.ico"),
-    path.join(repoRoot, "assets", "dreamcraft_icon.png"),
-  ];
-  for (const p of cands) {
-    if (fs.existsSync(p)) return p;
+  for (const name of names) {
+    const p1 = path.join(__dirname, name);
+    if (fs.existsSync(p1)) return p1;
+    const p2 = path.join(repoRoot, "assets", name);
+    if (fs.existsSync(p2)) return p2;
   }
   return undefined;
+}
+
+function resolveWindowIcon() {
+  return resolveAssetFile([
+    "gamecraft_app.ico",
+    "gamecraft_app.png",
+    "dreamcraft_prism_v2.ico",
+    "dreamcraft.ico",
+    "dreamcraft_icon.png",
+  ]);
+}
+
+function setupSystemTray() {
+  if (appTray) return;
+  const trayPath = resolveAssetFile(["gamecraft_tray.png", "gamecraft_tray.ico", "gamecraft_app.png"]);
+  if (!trayPath) return;
+  try {
+    let img = nativeImage.createFromPath(trayPath);
+    if (!img.isEmpty()) {
+      const sz = process.platform === "darwin" ? 18 : 16;
+      img = img.resize({ width: sz, height: sz, quality: "best" });
+    }
+    appTray = new Tray(img);
+    appTray.setToolTip("GameCraft · 后台运行中");
+    const restoreMain = () => {
+      if (!mainWin || mainWin.isDestroyed()) return;
+      if (mainWin.isMinimized()) mainWin.restore();
+      mainWin.show();
+      mainWin.focus();
+    };
+    appTray.on("click", restoreMain);
+    appTray.setContextMenu(
+      Menu.buildFromTemplate([
+        { label: "显示 GameCraft 主窗口", click: restoreMain },
+        {
+          label: "隐藏到后台托盘",
+          click: () => {
+            if (mainWin && !mainWin.isDestroyed()) mainWin.hide();
+          },
+        },
+        { type: "separator" },
+        {
+          label: "退出 GameCraft",
+          click: () => {
+            if (appTray) {
+              try {
+                appTray.destroy();
+              } catch {}
+              appTray = null;
+            }
+            if (mainWin && !mainWin.isDestroyed()) mainWin.close();
+            app.quit();
+          },
+        },
+      ])
+    );
+  } catch (err) {
+    logShell("Tray setup skipped: " + String(err));
+  }
 }
 
 async function createMainWindow() {
@@ -517,15 +580,16 @@ async function createMainWindow() {
   mainWin = new BaseWindow({
     width: 1520,
     height: 940,
-    minWidth: 1080,
-    minHeight: 680,
+    minWidth: 480,
+    minHeight: 560,
     show: false,
     frame: isMac,
     titleBarStyle: isMac ? "hiddenInset" : undefined,
-    backgroundColor: "#14161a",
-    title: "造梦工坊 · Dreamcraft Studio",
+    backgroundColor: "#090a0d",
+    title: "GameCraft",
     icon: resolveWindowIcon(),
   });
+  setupSystemTray();
 
   mainView = new WebContentsView({
     webPreferences: {
@@ -583,6 +647,10 @@ ipcMain.handle("win:minimize", () => {
   if (mainWin && !mainWin.isDestroyed()) mainWin.minimize();
   return true;
 });
+ipcMain.handle("win:hide-to-tray", () => {
+  if (mainWin && !mainWin.isDestroyed()) mainWin.hide();
+  return true;
+});
 ipcMain.handle("win:toggle-maximize", () => {
   if (!mainWin || mainWin.isDestroyed()) return false;
   if (mainWin.isMaximized()) mainWin.unmaximize();
@@ -592,6 +660,71 @@ ipcMain.handle("win:toggle-maximize", () => {
 ipcMain.handle("win:close", () => {
   if (mainWin && !mainWin.isDestroyed()) mainWin.close();
   return true;
+});
+
+let popShiftX = 0;
+let popExpandedX = 0;
+let popAnimTimer = null;
+
+ipcMain.handle("win:animate-width", (_e, opts) => {
+  if (!mainWin || mainWin.isDestroyed()) return { ok: false, reason: "no_win" };
+  if (mainWin.isMaximized() || mainWin.isFullScreen()) return { ok: false, reason: "maximized" };
+  const deltaCss = Number((opts && opts.deltaCss) || 0);
+  const durationMs = Math.max(80, Math.min(450, Number((opts && opts.durationMs) || 230)));
+  const b = mainWin.getBounds();
+  const { screen } = require("electron");
+  const wa = screen.getDisplayMatching(b).workArea;
+  const minW = 480;
+  const targetW = Math.max(minW, Math.min(wa.width, Math.round(b.width + deltaCss)));
+  let targetX = b.x;
+  if (deltaCss > 0) {
+    if (targetX + targetW > wa.x + wa.width) {
+      targetX = Math.max(wa.x, wa.x + wa.width - targetW);
+      popShiftX = targetX - b.x;
+      popExpandedX = targetX;
+    } else {
+      popShiftX = 0;
+      popExpandedX = b.x;
+    }
+  } else if (deltaCss < 0) {
+    if (popShiftX < 0 && Math.abs(b.x - popExpandedX) <= 16) {
+      targetX = Math.min(wa.x + wa.width - targetW, b.x - popShiftX);
+    }
+    popShiftX = 0;
+    popExpandedX = targetX;
+  }
+
+  if (popAnimTimer) {
+    clearInterval(popAnimTimer);
+    popAnimTimer = null;
+  }
+  if (process.platform === "darwin") {
+    mainWin.setBounds({ x: targetX, y: b.y, width: targetW, height: b.height }, true);
+  } else {
+    const t0 = Date.now();
+    popAnimTimer = setInterval(() => {
+      if (!mainWin || mainWin.isDestroyed()) {
+        clearInterval(popAnimTimer);
+        popAnimTimer = null;
+        return;
+      }
+      const u = Math.min(1, (Date.now() - t0) / durationMs);
+      const ease = 1 - Math.pow(1 - u, 3);
+      const nx = Math.round(b.x + (targetX - b.x) * ease);
+      const nw = Math.round(b.width + (targetW - b.width) * ease);
+      mainWin.setBounds({ x: nx, y: b.y, width: nw, height: b.height }, false);
+      if (u >= 1) {
+        clearInterval(popAnimTimer);
+        popAnimTimer = null;
+      }
+    }, 12);
+  }
+  return {
+    ok: true,
+    actualDeltaCss: targetW - b.width,
+    targetWinCssW: targetW,
+    durationMs,
+  };
 });
 
 ipcMain.on("shell:set-gemini-bounds", (_e, bounds) => applyGeminiBounds(bounds));
@@ -692,7 +825,7 @@ async function shutdownCleanly() {
   if (quitting) return;
   quitting = true;
   try {
-    await httpJson("POST", "/api/mcp-gateway/stop", {}, 1500);
+    await httpJson("POST", "/api/mcp-gateway/stop", { keepTunnel: true }, 1500);
   } catch {}
   if (spawnedBackend && !spawnedBackend.killed) {
     try {

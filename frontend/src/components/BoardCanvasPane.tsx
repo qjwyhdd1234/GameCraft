@@ -25,7 +25,9 @@ import {
 } from "lucide-react";
 import { api } from "../api";
 import {
+  isPointNearChatPane,
   isPointOverChatPane,
+  notifyCanvasDragActive,
   notifyPointerDragChat,
   notifyPointerDropChat,
   setActiveDragItem,
@@ -49,6 +51,12 @@ interface Props {
   onOpenFilePath: (relPath: string) => void;
   onImportImageToSpatial: (relPath: string, name: string) => void;
   onSetReferenceImage?: (relPath: string, name: string) => void;
+  onSendToGeminiWeb?: (opts: {
+    imagePath?: string;
+    note?: string;
+    copyMode?: "auto" | "image" | "text";
+    autoPaste?: boolean;
+  }) => void;
   onMentionFile: (relPath: string) => void;
   onToast: (msg: string) => void;
 }
@@ -169,6 +177,7 @@ export const BoardCanvasPane: React.FC<Props> = ({
   onOpenFilePath,
   onImportImageToSpatial,
   onSetReferenceImage,
+  onSendToGeminiWeb,
   onMentionFile,
   onToast,
 }) => {
@@ -242,9 +251,18 @@ export const BoardCanvasPane: React.FC<Props> = ({
   // Global window listeners while dragging a canvas card so dragging across the divider into ChatPane never breaks!
   useEffect(() => {
     if (!draggingCardPath) return;
+    let armedGeminiDrop = false;
     const onWinMove = (ev: MouseEvent) => {
       const d = dragCardRef.current;
       if (!d) return;
+      const nearChat = isPointNearChatPane(ev.clientX, ev.clientY, 52);
+      if (nearChat && !armedGeminiDrop) {
+        armedGeminiDrop = true;
+        notifyCanvasDragActive(d.item);
+      } else if (!nearChat && armedGeminiDrop) {
+        armedGeminiDrop = false;
+        notifyCanvasDragActive(null);
+      }
       if (isPointOverChatPane(ev.clientX, ev.clientY)) {
         if (!d.overChat) {
           d.overChat = true;
@@ -268,9 +286,13 @@ export const BoardCanvasPane: React.FC<Props> = ({
       setDraggingCardPath(null);
       setSnapGuides([]);
       notifyPointerDragChat(null);
+      if (armedGeminiDrop) {
+        armedGeminiDrop = false;
+        notifyCanvasDragActive(null);
+      }
       setPointerGhost(null);
       if (droppedOnChat) {
-        // Restore card to its original canvas spot and attach file to ChatPane
+        // Restore card to its original canvas spot and attach file to ChatPane / GeminiWebPane
         setLocalPlaces((prev) => ({ ...prev, [d.path]: { x: d.ox, y: d.oy } }));
         notifyPointerDropChat(d.item);
         return;
@@ -286,6 +308,9 @@ export const BoardCanvasPane: React.FC<Props> = ({
     return () => {
       window.removeEventListener("mousemove", onWinMove);
       window.removeEventListener("mouseup", onWinUp);
+      if (armedGeminiDrop) {
+        notifyCanvasDragActive(null);
+      }
       if (dragCardRef.current) {
         dragCardRef.current = null;
         notifyPointerDragChat(null);
@@ -1088,6 +1113,24 @@ export const BoardCanvasPane: React.FC<Props> = ({
                 🎯 效果图
               </button>
             )}
+            {isImg && onSendToGeminiWeb && (
+              <button
+                type="button"
+                className="pick-mini"
+                title="一键把这张图片自动贴进左侧 Gemini 对话框（也可直接拖到左侧松开）"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onSendToGeminiWeb({
+                    imagePath: item.path,
+                    note: `请查看画布图片「${item.name}」`,
+                    copyMode: "image",
+                    autoPaste: true,
+                  });
+                }}
+              >
+                <Sparkles size={10} /> 发Gemini
+              </button>
+            )}
             {onSwitchKind && (
               <button
                 type="button"
@@ -1156,7 +1199,7 @@ export const BoardCanvasPane: React.FC<Props> = ({
   return (
     <div className="board-root">
       {/* Single-Row Clean Filter & View Bar */}
-      <div className="board-toolbar" style={{ flexWrap: "nowrap" }}>
+      <div className="board-toolbar">
         <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
           {onSwitchKind && (
             <div className="seg-pill">
@@ -1466,6 +1509,24 @@ export const BoardCanvasPane: React.FC<Props> = ({
                     }}
                   >
                     🎯 设为目标效果图
+                  </button>
+                )}
+                {onSendToGeminiWeb && (
+                  <button
+                    className="btn btn-primary btn-sm"
+                    onClick={() => {
+                      const target = lightboxItem;
+                      setLightboxIdx(-1);
+                      onSendToGeminiWeb({
+                        imagePath: target.path,
+                        note: `请查看画布图片「${target.name}」`,
+                        copyMode: "image",
+                        autoPaste: true,
+                      });
+                    }}
+                    title="把这张图片直接贴进左侧 Gemini 对话框"
+                  >
+                    <Sparkles size={12} /> 发给 Gemini
                   </button>
                 )}
                 <button

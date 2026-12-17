@@ -98,6 +98,8 @@ from .engines.roblox_companion import (
 )
 from .engines.usage_tracker import collect_usage_snapshot
 from .engines.updater import get_update_manager
+from .engines.voice_adapter import VoiceAdapterEngine
+from .engines.voice_realtime import VoiceRealtimeEngine
 from .engines.proxy import apply_system_proxy_to_env, format_network_error, resolve_proxy_settings
 from .engines.clash_ctl import ClashControllerClient
 from .engines.sam_engine import get_sam_status, is_sam_ready
@@ -562,18 +564,60 @@ def create_app(
         checkpoint_mgr=orchestrator.checkpoints,
         broadcast=_broadcast_event,
     )
+    voice_adapter = VoiceAdapterEngine(
+        db=store_db,
+        config_store=cfg_store,
+        studio_bridge=bridge,
+        orchestrator=orchestrator,
+        broadcast=_broadcast_event,
+        get_mcp_info=mcp_gateway.status,
+        get_active_session=lambda: mcp_gateway._active_session_id,
+    )
+    mcp_gateway.set_voice_adapter(voice_adapter)
+    voice_realtime = VoiceRealtimeEngine(
+        config_store=cfg_store,
+        voice_adapter=voice_adapter,
+        broadcast=_broadcast_event,
+    )
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
+        bg_tunnel_task: asyncio.Task[Any] | None = None
         try:
-            gw_cfg = (cfg_store.load().get("mcpGateway") or {}) if isinstance(cfg_store.load(), dict) else {}
-            if bool(gw_cfg.get("autoStart", False)):
-                await mcp_gateway.start(with_tunnel=True)
+            loaded_cfg = cfg_store.load()
+            gw_cfg = (loaded_cfg.get("mcpGateway") or {}) if isinstance(loaded_cfg, dict) else {}
+            desired_port = int(gw_cfg.get("port") or 47891)
+            has_live_daemon = await asyncio.to_thread(mcp_gateway.tunnel.has_live_daemon, desired_port)
+            # Always bind local loopback MCP (47891) for zero-tunnel Voice MCP + stdio bridge!
+            await mcp_gateway.start(with_tunnel=False)
+            if bool(gw_cfg.get("autoStart", False)) or has_live_daemon:
+                t_mode = str(gw_cfg.get("tunnelMode") or "quick").strip().lower()
+                adopted = await asyncio.to_thread(
+                    mcp_gateway.tunnel.adopt_existing,
+                    mcp_gateway._port,
+                    desired_mode=t_mode if t_mode in ("quick", "named") else "",
+                    expected_named_origin=str(gw_cfg.get("namedTunnelOrigin") or ""),
+                )
+                if adopted:
+                    await _broadcast_event({"type": "mcp_gateway_status", "gateway": mcp_gateway.status()})
+                elif bool(gw_cfg.get("autoStart", False)) and t_mode != "none":
+                    async def _bg_start_tunnel() -> None:
+                        try:
+                            await mcp_gateway.start(with_tunnel=True)
+                        except Exception:
+                            pass
+
+                    bg_tunnel_task = asyncio.create_task(_bg_start_tunnel(), name="GAS-McpAutoStartTunnel")
         except Exception:
             pass
         yield
+        if bg_tunnel_task and not bg_tunnel_task.done():
+            bg_tunnel_task.cancel()
         try:
-            await mcp_gateway.stop()
+            loaded_exit = cfg_store.load()
+            gw_exit = (loaded_exit.get("mcpGateway") or {}) if isinstance(loaded_exit, dict) else {}
+            keep_tunnel = bool(gw_exit.get("keepTunnelAlive", True))
+            await mcp_gateway.stop(keep_tunnel=keep_tunnel)
         except Exception:
             pass
         try:
@@ -3292,6 +3336,8 @@ def create_app(
         event_subscribers.add(websocket)
         try:
             await websocket.send_json({"type": "mcp_gateway_status", "gateway": mcp_gateway.status()})
+            await websocket.send_json({"type": "voice_status", "voice": voice_adapter.status()})
+            await websocket.send_json({"type": "voice_live_status", "live": voice_realtime.status()})
             while True:
                 msg = await websocket.receive_text()
                 if msg == "ping":
@@ -3300,6 +3346,179 @@ def create_app(
             pass
         finally:
             event_subscribers.discard(websocket)
+
+    # -- AI-Native Voice Control Port (HTTP + Bidirectional WS + Mutual Exclusion) --
+    @app.get("/api/voice-agent/status")
+    async def api_voice_agent_status(request: Request):
+        http_base = str(request.base_url).rstrip("/")
+        return {
+            "ok": True,
+            **voice_adapter.status(),
+            "adapterKit": voice_adapter.build_adapter_kit(http_base=http_base),
+        }
+
+    @app.post("/api/voice-agent/policy")
+    async def api_voice_agent_policy(payload: dict[str, Any]):
+        pol = str(payload.get("policy") or "").strip()
+        try:
+            st = await voice_adapter.set_policy(pol)
+            return {"ok": True, **st}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.post("/api/voice-agent/call/{tool_name}")
+    async def api_voice_agent_call(tool_name: str, request: Request, payload: dict[str, Any] | None = None):
+        body = payload or {}
+        cname = str(request.headers.get("x-gamecraft-voice-client") or body.get("client_name") or "Voice HTTP").strip()
+        res = await voice_adapter.call_tool(tool_name, body, client_name=cname, transport="http")
+        res.pop("_mcpImageBase64", None)
+        res.pop("_mcpImageMime", None)
+        return res
+
+    @app.post("/api/voice-agent/proposals/{proposal_id}/respond")
+    async def api_voice_proposal_respond(proposal_id: str, payload: dict[str, Any]):
+        action = str(payload.get("action") or "preview").strip()
+        choice = str(payload.get("choice") or "").strip()
+        tweaks = str(payload.get("tweaks") or "").strip()
+        try:
+            return await voice_adapter.handle_ui_proposal_action(
+                proposal_id=proposal_id,
+                action=action,
+                choice=choice,
+                tweaks=tweaks,
+            )
+        except KeyError:
+            raise HTTPException(status_code=404, detail="Proposal not found")
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.post("/api/voice-agent/approvals/{approval_id}/resolve")
+    async def api_voice_approval_resolve(approval_id: str, payload: dict[str, Any] | None = None):
+        approved = bool((payload or {}).get("approved", True))
+        return await voice_adapter.resolve_approval(approval_id=approval_id, approved=approved, via="ui")
+
+    @app.post("/api/voice-agent/human-actions/{action_id}/complete")
+    async def api_voice_human_action_complete(action_id: str, payload: dict[str, Any] | None = None):
+        try:
+            act = await voice_adapter.complete_human_action(action_id, payload or {})
+            return {"ok": True, "humanAction": act}
+        except KeyError:
+            raise HTTPException(status_code=404, detail="Human action not found")
+
+    @app.post("/api/voice-agent/disconnect")
+    async def api_voice_agent_disconnect(payload: dict[str, Any] | None = None):
+        cid = str((payload or {}).get("clientId") or "").strip()
+        st = await voice_adapter.disconnect_client(cid)
+        return {"ok": True, **st}
+
+    @app.get("/api/voice-agent/media/{filename}")
+    async def api_voice_agent_media(filename: str):
+        safe_name = Path(filename).name
+        if not safe_name or safe_name != filename or ".." in safe_name:
+            raise HTTPException(status_code=400, detail="Invalid filename")
+        target = SNAPSHOTS_DIR / "voice_proposals" / safe_name
+        if not target.is_file():
+            raise HTTPException(status_code=404, detail="Media not found")
+        return FileResponse(target)
+
+    @app.websocket("/ws/voice-agent")
+    async def ws_voice_agent(websocket: WebSocket):
+        await websocket.accept()
+        client_name = str(websocket.query_params.get("client") or "Voice WS").strip()[:40]
+        cid = voice_adapter.register_ws(websocket, client_name=client_name)
+        await _broadcast_event({"type": "voice_status", "voice": voice_adapter.status()})
+        try:
+            await websocket.send_json({"type": "hello", "clientId": cid, "status": voice_adapter.status()})
+            while True:
+                raw = await websocket.receive_json()
+                if not isinstance(raw, dict):
+                    continue
+                mtype = str(raw.get("type") or "").strip().lower()
+                req_id = raw.get("id")
+                if mtype == "ping":
+                    voice_adapter.touch_client(client_name=client_name, transport="ws", client_id=cid, ws_connected=True)
+                    await websocket.send_json({"type": "pong", "id": req_id, "cursor": voice_adapter._event_cursor})
+                elif mtype == "barge_in_stop":
+                    res = await voice_adapter.call_tool(
+                        "gamecraft_voice_steer_or_stop",
+                        {"action": "stop"},
+                        client_name=client_name,
+                        transport="ws",
+                        client_id=cid,
+                    )
+                    await websocket.send_json({"type": "result", "id": req_id, "result": res})
+                elif mtype == "call":
+                    tname = str(raw.get("tool") or "").strip()
+                    targs = raw.get("args") if isinstance(raw.get("args"), dict) else {}
+                    res = await voice_adapter.call_tool(
+                        tname,
+                        targs,
+                        client_name=client_name,
+                        transport="ws",
+                        client_id=cid,
+                    )
+                    res.pop("_mcpImageBase64", None)
+                    res.pop("_mcpImageMime", None)
+                    await websocket.send_json({"type": "result", "id": req_id, "result": res})
+        except (WebSocketDisconnect, Exception):
+            pass
+        finally:
+            await voice_adapter.unregister_ws(websocket, cid)
+
+    # -- Built-In Native Dual-Engine Realtime Voice (Local Zero-Mode + Cloud Gemini Live) --
+    @app.get("/api/voice-live/status")
+    async def api_voice_live_status():
+        return {"ok": True, **voice_realtime.status()}
+
+    @app.post("/api/voice-live/config")
+    async def api_voice_live_config(payload: dict[str, Any]):
+        st = await voice_realtime.update_settings(payload or {})
+        return {"ok": True, **st}
+
+    @app.post("/api/voice-live/models/download")
+    async def api_voice_live_download_models():
+        ms = await voice_realtime.start_model_download()
+        return {"ok": True, "models": ms}
+
+    @app.post("/api/voice-live/voiceprint/enroll")
+    async def api_voice_live_enroll_voiceprint(request: Request):
+        raw = await request.body()
+        if not raw:
+            raise HTTPException(status_code=400, detail="Empty audio payload")
+        # Support either raw PCM16 bytes or JSON { pcmBase64 }
+        ct = (request.headers.get("content-type") or "").lower()
+        if "application/json" in ct:
+            try:
+                body = json.loads(raw.decode("utf-8"))
+                pcm = base64.b64decode(str(body.get("pcmBase64") or ""))
+            except Exception as exc:
+                raise HTTPException(status_code=400, detail=f"Invalid JSON audio: {exc}")
+        else:
+            pcm = raw
+        return await voice_realtime.enroll_owner_voiceprint(pcm)
+
+    @app.delete("/api/voice-live/voiceprint")
+    async def api_voice_live_clear_voiceprint():
+        return await voice_realtime.clear_owner_voiceprint()
+
+    @app.post("/api/voice-live/suggestion/{suggestion_id}/accept")
+    async def api_voice_live_accept_suggestion(suggestion_id: str):
+        return await voice_realtime.accept_active_suggestion(suggestion_id)
+
+    @app.post("/api/voice-live/simulate")
+    async def api_voice_live_simulate(payload: dict[str, Any]):
+        """Simulate a spoken turn (owner or bystander) through the real Zero-Mode Decision-2 Gate."""
+        return await voice_realtime.process_local_utterance(
+            text=str(payload.get("text") or ""),
+            speaker=str(payload.get("speaker") or "owner"),
+            similarity=float(payload.get("similarity", 1.0)),
+            emotion=str(payload.get("emotion") or "NEUTRAL"),
+            force_addressed=bool(payload.get("forceAddressed", False)),
+        )
+
+    @app.websocket("/ws/voice-live")
+    async def ws_voice_live(websocket: WebSocket):
+        await voice_realtime.handle_live_websocket(websocket)
 
     @app.get("/api/mcp-gateway/status")
     async def api_mcp_gateway_status():
@@ -3310,15 +3529,26 @@ def create_app(
         body = payload or {}
         with_tunnel = bool(body.get("withTunnel", True))
         t_mode = str(body.get("tunnelMode") or "").strip() or None
+        persist_auto = bool(body.get("persistAutoStart", True))
         try:
             st = await mcp_gateway.start(with_tunnel=with_tunnel, tunnel_mode=t_mode)
+            if persist_auto:
+                cfg_store.update({"mcpGateway": {"autoStart": True}})
+                st = mcp_gateway.status()
+                await _broadcast_event({"type": "mcp_gateway_status", "gateway": st})
             return {"ok": True, **st}
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc))
 
     @app.post("/api/mcp-gateway/stop")
-    async def api_mcp_gateway_stop():
-        st = await mcp_gateway.stop()
+    async def api_mcp_gateway_stop(payload: dict[str, Any] | None = None):
+        body = payload or {}
+        keep_tunnel = bool(body.get("keepTunnel", False))
+        st = await mcp_gateway.stop(keep_tunnel=keep_tunnel)
+        if not keep_tunnel:
+            cfg_store.update({"mcpGateway": {"autoStart": False}})
+            st = mcp_gateway.status()
+            await _broadcast_event({"type": "mcp_gateway_status", "gateway": st})
         return {"ok": True, **st}
 
     @app.post("/api/mcp-gateway/rotate-secret")
@@ -3331,6 +3561,7 @@ def create_app(
     async def api_mcp_gateway_settings(payload: dict[str, Any]):
         allowed_keys = {
             "autoStart",
+            "keepTunnelAlive",
             "port",
             "authMode",
             "permissionMode",
@@ -3407,13 +3638,18 @@ def create_app(
             pick_ids=[str(x) for x in pids],
             extra_note=note,
         )
-        if explicit_img and Path(explicit_img).is_file():
-            # Restrict explicit image paths to active project or SNAPSHOTS_DIR
+        if explicit_img:
+            # Resolve relative project paths cleanly AND restrict to active project or SNAPSHOTS_DIR
             proj = cfg_store.get_project(pid or None)
-            p_res = Path(explicit_img).resolve()
-            allowed_bases = (Path(proj["root"]).resolve(), SNAPSHOTS_DIR.resolve())
-            if any(p_res == b or b in p_res.parents for b in allowed_bases):
-                brief["primaryImagePath"] = str(p_res)
+            proj_root = Path(proj["root"]).resolve()
+            cand_p = Path(explicit_img)
+            if not cand_p.is_absolute():
+                cand_p = proj_root / explicit_img.lstrip("/\\")
+            if cand_p.is_file():
+                p_res = cand_p.resolve()
+                allowed_bases = (proj_root, SNAPSHOTS_DIR.resolve())
+                if any(p_res == b or b in p_res.parents for b in allowed_bases):
+                    brief["primaryImagePath"] = str(p_res)
         if copy_os:
             copy_mode = str(payload.get("copyMode") or "auto")
             brief["clipboard"] = await asyncio.to_thread(
@@ -3422,7 +3658,18 @@ def create_app(
                 str(brief.get("handoffText") or ""),
                 copy_mode=copy_mode,
             )
-            if bool(payload.get("focusGemini", True)):
+            auto_paste = bool(payload.get("autoPaste", False))
+            if auto_paste and (brief["clipboard"].get("copiedImage") or brief["clipboard"].get("copiedText")):
+                from .engines.gemini_dock import paste_to_gemini_window
+
+                paste_res = await asyncio.to_thread(paste_to_gemini_window, 110)
+                brief["autoPasted"] = paste_res
+                brief["focusedGemini"] = {
+                    "ok": bool(paste_res.get("focused")),
+                    "focused": bool(paste_res.get("focused")),
+                    "title": str(paste_res.get("title") or ""),
+                }
+            elif bool(payload.get("focusGemini", True)):
                 from .engines.gemini_dock import focus_gemini_window
 
                 brief["focusedGemini"] = await asyncio.to_thread(focus_gemini_window)

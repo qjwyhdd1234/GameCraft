@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { Check, ChevronDown, Cpu, Plus, RefreshCw, Search } from "lucide-react";
+import { Check, ChevronDown, Cpu, Plus, RefreshCw, Search, Sparkles } from "lucide-react";
 import type { ModelCatalogGroup } from "../types";
 
 interface Props {
@@ -10,6 +10,7 @@ interface Props {
   onSelect: (provider: string, model: string) => void;
   onRefresh: () => void;
   onManageProviders: () => void;
+  onSwitchToGeminiWeb?: () => void;
 }
 
 export const ModelPicker: React.FC<Props> = ({
@@ -20,6 +21,7 @@ export const ModelPicker: React.FC<Props> = ({
   onSelect,
   onRefresh,
   onManageProviders,
+  onSwitchToGeminiWeb,
 }) => {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
@@ -145,6 +147,24 @@ export const ModelPicker: React.FC<Props> = ({
           </div>
 
           <div className="model-picker-foot">
+            {onSwitchToGeminiWeb && (
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                style={{ width: "100%", justifyContent: "space-between", color: "var(--ink)" }}
+                onClick={() => {
+                  setOpen(false);
+                  onSwitchToGeminiWeb();
+                }}
+                title="内嵌 Chrome 原版 Gemini 网页与画布联动（免配 API，适合已登录用户）"
+              >
+                <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                  <Sparkles size={12} color="var(--accent)" />
+                  <span>Gemini 网页伴侣模式</span>
+                </span>
+                <span className="model-badge-mini">免配直连</span>
+              </button>
+            )}
             <button
               type="button"
               className="btn btn-ghost btn-sm"

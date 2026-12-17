@@ -224,10 +224,15 @@ class _DesktopWindowApi:
         self._maximized = False
         self._saved_rect: tuple[int, int, int, int] | None = None
         self._resizing = False
+        self._anim_seq = 0
+        self._pop_shift_x = 0
+        self._pop_expanded_left = 0
         self._reveal_lock = threading.Lock()
         self._revealed = False
         self._on_reveal: Any = None
         self._dark = True
+        self._tray_icon: Any = None
+        self._tray_ready = False
 
     def set_theme(self, is_dark: bool) -> bool:
         self._dark = bool(is_dark)
@@ -294,7 +299,130 @@ class _DesktopWindowApi:
         if self._window:
             self._window.minimize()
 
+    def show_from_tray(self) -> bool:
+        """Restore and focus the main GameCraft window from the Windows hidden tray."""
+        if sys.platform != "win32" or not self._window:
+            return False
+
+        def _restore():
+            form = getattr(self._window, "native", None)
+            if form is not None:
+                try:
+                    import System.Windows.Forms as WinForms  # type: ignore
+
+                    if not form.Visible:
+                        form.Show()
+                    if form.WindowState == WinForms.FormWindowState.Minimized:
+                        form.WindowState = WinForms.FormWindowState.Normal
+                    form.TopMost = True
+                    form.Activate()
+                    form.TopMost = False
+                except Exception:
+                    pass
+            hwnd = self._hwnd()
+            if hwnd:
+                try:
+                    u32 = _win_user32()
+                    u32.ShowWindow(hwnd, 9)  # SW_RESTORE
+                    u32.SetForegroundWindow(hwnd)
+                    _style_dark_frameless(hwnd, maximized=self._maximized, dark=self._dark)
+                except Exception:
+                    pass
+
+        self._invoke_ui(_restore)
+        return True
+
+    def hide_to_tray(self) -> bool:
+        """Hide the main window into the Windows hidden notification tray while keeping backend & MCP alive."""
+        if sys.platform != "win32" or not self._window:
+            return False
+
+        def _hide():
+            form = getattr(self._window, "native", None)
+            if form is not None:
+                try:
+                    form.Hide()
+                except Exception:
+                    pass
+
+        self._invoke_ui(_hide)
+        return True
+
+    def init_tray(self, tray_ico_path: Path) -> None:
+        """Register native WinForms NotifyIcon (differentiated Set 3A dark inverted + emerald live dot)."""
+        if sys.platform != "win32" or self._tray_ready or not tray_ico_path.is_file():
+            return
+        self._tray_ready = True
+
+        def _setup():
+            try:
+                import System.Drawing as Drawing  # type: ignore
+                import System.Windows.Forms as WinForms  # type: ignore
+
+                tray = WinForms.NotifyIcon()
+                tray.Icon = Drawing.Icon(str(tray_ico_path))
+                tray.Text = "GameCraft · 后台运行中"
+
+                menu = WinForms.ContextMenuStrip()
+                item_show = WinForms.ToolStripMenuItem("显示 GameCraft 主窗口")
+                try:
+                    item_show.Font = Drawing.Font(item_show.Font, Drawing.FontStyle.Bold)
+                except Exception:
+                    pass
+                item_hide = WinForms.ToolStripMenuItem("隐藏到后台托盘")
+                item_quit = WinForms.ToolStripMenuItem("退出 GameCraft")
+
+                def _on_show(_sender, _args):
+                    self.show_from_tray()
+
+                def _on_hide(_sender, _args):
+                    self.hide_to_tray()
+
+                def _on_quit(_sender, _args):
+                    self.close()
+
+                def _on_click(_sender, args):
+                    try:
+                        if args.Button == WinForms.MouseButtons.Left:
+                            self.show_from_tray()
+                    except Exception:
+                        self.show_from_tray()
+
+                item_show.Click += _on_show
+                item_hide.Click += _on_hide
+                item_quit.Click += _on_quit
+                menu.Items.Add(item_show)
+                menu.Items.Add(item_hide)
+                menu.Items.Add(WinForms.ToolStripSeparator())
+                menu.Items.Add(item_quit)
+
+                tray.ContextMenuStrip = menu
+                tray.MouseClick += _on_click
+                tray.Visible = True
+                self._tray_icon = tray
+            except Exception:
+                self._tray_ready = False
+
+        self._invoke_ui(_setup)
+
+    def dispose_tray(self) -> None:
+        """Cleanly remove tray icon so Windows never leaves a stale ghost icon after exit."""
+        tray = self._tray_icon
+        if tray is None:
+            return
+        self._tray_icon = None
+
+        def _kill():
+            try:
+                tray.Visible = False
+                tray.Dispose()
+            except Exception:
+                pass
+
+        self._invoke_ui(_kill)
+
     def close(self) -> None:
+        self.dispose_tray()
         if self._window:
             self._window.destroy()
 
@@ -399,7 +527,7 @@ class _DesktopWindowApi:
                 user32.GetCursorPos(ctypes.byref(start_pt))
                 user32.GetWindowRect(hwnd, ctypes.byref(rect))
                 sl, st, sr, sb = rect.left, rect.top, rect.right, rect.bottom
-                min_w, min_h = 980, 620
+                min_w, min_h = 480, 560
 
                 while user32.GetAsyncKeyState(0x01) & 0x8000:
                     pt = wintypes.POINT()
@@ -424,9 +552,101 @@ class _DesktopWindowApi:
 
         threading.Thread(target=_loop, daemon=True, name="GAS-Resize").start()
 
+    def animate_window_width(
+        self,
+        delta_css: float,
+        client_css_w: float = 0.0,
+        dpr: float = 1.0,
+        duration_ms: int = 230,
+    ) -> dict[str, Any]:
+        """Smoothly expand/shrink the OS desktop window outward from the right edge (keeping chat pane anchored)."""
+        if sys.platform != "win32":
+            return {"ok": False, "reason": "unsupported"}
+        hwnd = self._hwnd()
+        if not hwnd:
+            return {"ok": False, "reason": "no_hwnd"}
+        if self._maximized:
+            return {"ok": False, "reason": "maximized"}
 
-def _set_windows_app_id(app_id: str = "DreamcraftStudio.Desktop.App.1") -> None:
-    """Give Dreamcraft Studio (造梦工坊) its own Windows taskbar group & crisp icon."""
+        user32 = _win_user32()
+        rect = wintypes.RECT()
+        if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+            return {"ok": False, "reason": "rect_failed"}
+
+        cur_l, cur_t = int(rect.left), int(rect.top)
+        cur_w = int(rect.right - rect.left)
+        cur_h = int(rect.bottom - rect.top)
+        scale = (cur_w / float(client_css_w)) if client_css_w and float(client_css_w) > 120.0 else float(dpr or 1.0)
+        if scale <= 0.2 or scale > 5.0:
+            scale = 1.0
+
+        delta_phys = int(round(float(delta_css) * scale))
+        min_w_phys = int(round(480.0 * scale))
+
+        # Query current monitor working area so expanding near screen right edge never clips off-monitor
+        wa_x, wa_w = 0, 1920
+        try:
+            import System.Windows.Forms as WinForms  # type: ignore
+
+            wa = WinForms.Screen.FromControl(self._window.native).WorkingArea
+            wa_x, wa_w = int(wa.X), int(wa.Width)
+        except Exception:
+            try:
+                wa_w = int(user32.GetSystemMetrics(0) or 1920)
+            except Exception:
+                pass
+        wa_right = wa_x + wa_w
+
+        target_w = max(min_w_phys, min(wa_w, cur_w + delta_phys))
+        target_l = cur_l
+
+        if delta_phys > 0:
+            if target_l + target_w > wa_right:
+                target_l = max(wa_x, wa_right - target_w)
+                self._pop_shift_x = target_l - cur_l
+                self._pop_expanded_left = target_l
+            else:
+                self._pop_shift_x = 0
+                self._pop_expanded_left = cur_l
+        elif delta_phys < 0:
+            if self._pop_shift_x < 0 and abs(cur_l - self._pop_expanded_left) <= int(round(16 * scale)):
+                target_l = min(wa_right - target_w, cur_l - self._pop_shift_x)
+            self._pop_shift_x = 0
+            self._pop_expanded_left = target_l
+
+        self._anim_seq += 1
+        seq = self._anim_seq
+        dur_sec = max(0.08, min(0.45, float(duration_ms) / 1000.0))
+
+        def _animate():
+            u32 = _win_user32()
+            flags = 0x0004 | 0x0010  # SWP_NOZORDER | SWP_NOACTIVATE
+            t0 = time.perf_counter()
+            while True:
+                if self._anim_seq != seq or self._maximized:
+                    return
+                elapsed = time.perf_counter() - t0
+                u = 1.0 if elapsed >= dur_sec else (elapsed / dur_sec)
+                # Ease-out cubic for silky native deceleration
+                e = 1.0 - (1.0 - u) ** 3
+                nx = int(round(cur_l + (target_l - cur_l) * e))
+                nw = int(round(cur_w + (target_w - cur_w) * e))
+                u32.SetWindowPos(hwnd, 0, nx, cur_t, nw, cur_h, flags)
+                if u >= 1.0:
+                    break
+                time.sleep(0.008)
+
+        threading.Thread(target=_animate, daemon=True, name="GAS-WinPop").start()
+        return {
+            "ok": True,
+            "actualDeltaCss": round((target_w - cur_w) / scale, 2),
+            "targetWinCssW": round(target_w / scale, 2),
+            "durationMs": int(round(dur_sec * 1000)),
+        }
+
+
+def _set_windows_app_id(app_id: str = "GameCraft.Desktop.App.1") -> None:
+    """Give GameCraft its own Windows taskbar group & crisp icon."""
     if sys.platform != "win32":
         return
     try:
@@ -524,27 +744,32 @@ def main(argv: list[str] | None = None) -> None:
         win_api = _DesktopWindowApi()
         win_api._dark = init_dark
         win = webview.create_window(
-            title="造梦工坊 · Dreamcraft Studio",
+            title="GameCraft",
             url=url,
             width=1480,
             height=920,
-            min_size=(980, 620),
+            min_size=(480, 560),
             resizable=True,
             frameless=is_win,
             easy_drag=False,
             shadow=True,
             hidden=is_win,
-            background_color="#14161a" if init_dark else "#f5f5f7",
+            background_color="#090a0d" if init_dark else "#f2f4f7",
             js_api=win_api,
         )
         win_api._window = win
 
         assets_root = bundle_root() / "assets"
-        icon_file = assets_root / "dreamcraft_prism_v2.ico"
+        icon_file = assets_root / "gamecraft_app.ico"
+        if not icon_file.is_file():
+            icon_file = assets_root / "dreamcraft_prism_v2.ico"
         if not icon_file.is_file():
             icon_file = assets_root / "dreamcraft.ico"
         if not icon_file.is_file():
             icon_file = assets_root / "app.ico"
+        tray_icon_file = assets_root / "gamecraft_tray.ico"
+        if not tray_icon_file.is_file():
+            tray_icon_file = icon_file
 
         icon_handles: list[int] = [0, 0]
 
@@ -586,6 +811,7 @@ def main(argv: list[str] | None = None) -> None:
                             user32.SendMessageW(hwnd, WM_SETICON, 0, icon_handles[1])
                     except Exception:
                         pass
+                win_api.init_tray(tray_icon_file)
 
         def _reveal():
             if not is_win:
@@ -619,6 +845,10 @@ def main(argv: list[str] | None = None) -> None:
 
         win.events.loaded += _on_loaded
         if is_win:
+            try:
+                win.events.closing += lambda: win_api.dispose_tray()
+            except Exception:
+                pass
             threading.Thread(target=_watchdog, daemon=True).start()
 
         wv_profile = APP_DATA_DIR / "webview_profile"
@@ -636,6 +866,10 @@ def main(argv: list[str] | None = None) -> None:
         webbrowser.open(url)
         t.join()
     finally:
+        try:
+            win_api.dispose_tray()
+        except Exception:
+            pass
         server.should_exit = True
         try:
             t.join(timeout=2.5)

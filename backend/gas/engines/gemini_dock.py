@@ -37,6 +37,7 @@ _STATE: dict[str, Any] = {
     "url": DEFAULT_GEMINI_URL,
     "gemini_hwnd": 0,
     "dreamcraft_hwnd": 0,
+    "orig_style": 0,
     "orig_exstyle": 0,
     "orig_owner": 0,
     "orig_rect": None,  # (x, y, w, h)
@@ -149,6 +150,7 @@ def compute_embed_window_geometry(
 if sys.platform == "win32":
     _user32 = ctypes.windll.user32
     _gdi32 = ctypes.windll.gdi32
+    _dwmapi = ctypes.windll.dwmapi
     _IS_64 = ctypes.sizeof(ctypes.c_void_p) == 8
 
     class _RECT(ctypes.Structure):
@@ -203,9 +205,26 @@ if sys.platform == "win32":
     _gdi32.CreateRectRgn.restype = wintypes.HRGN
     _gdi32.DeleteObject.argtypes = [wintypes.HGDIOBJ]
     _gdi32.DeleteObject.restype = wintypes.BOOL
+    _dwmapi.DwmSetWindowAttribute.argtypes = [wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD]
+    _dwmapi.DwmSetWindowAttribute.restype = ctypes.c_long
+
+    _DWMWA_NCRENDERING_POLICY = 2
+    _DWMNCRP_USEWINDOWSTYLE = 0
+    _DWMNCRP_DISABLED = 1
+
+    def _win32_set_dwm_nc_disabled(hwnd: int, disabled: bool) -> None:
+        try:
+            val = ctypes.c_int(_DWMNCRP_DISABLED if disabled else _DWMNCRP_USEWINDOWSTYLE)
+            _dwmapi.DwmSetWindowAttribute(hwnd, _DWMWA_NCRENDERING_POLICY, ctypes.byref(val), 4)
+        except Exception:
+            pass
 
     _GWLP_HWNDPARENT = -8
+    _GWL_STYLE = -16
     _GWL_EXSTYLE = -20
+    _WS_SYSMENU = 0x00080000
+    _WS_MINIMIZEBOX = 0x00020000
+    _WS_MAXIMIZEBOX = 0x00010000
     _WS_EX_TOOLWINDOW = 0x00000080
     _WS_EX_APPWINDOW = 0x00040000
     _SW_HIDE = 0
@@ -355,6 +374,8 @@ if sys.platform == "win32":
     def _win32_attach_owner_and_toolstyle(chrome_hwnd: int, owner_hwnd: int) -> None:
         if not chrome_hwnd or not _user32.IsWindow(chrome_hwnd):
             return
+        if not _STATE.get("orig_style"):
+            _STATE["orig_style"] = int(_GetWindowLongPtr(chrome_hwnd, _GWL_STYLE))
         if not _STATE.get("orig_exstyle"):
             _STATE["orig_exstyle"] = int(_GetWindowLongPtr(chrome_hwnd, _GWL_EXSTYLE))
         if not _STATE.get("orig_owner"):
@@ -362,10 +383,15 @@ if sys.platform == "win32":
         if not _STATE.get("orig_rect"):
             _STATE["orig_rect"] = _win32_get_rect(chrome_hwnd)
 
-        # Hide briefly so taskbar icon disappears cleanly when WS_EX_TOOLWINDOW is applied
+        # Hide briefly so taskbar icon disappears cleanly; strip WS_SYSMENU/MIN/MAX so Windows DWM
+        # NEVER composites the floating WS_EX_TOOLWINDOW [x] caption button above SetWindowRgn!
         _user32.ShowWindow(chrome_hwnd, _SW_HIDE)
+        new_style = int(_STATE["orig_style"]) & ~(_WS_SYSMENU | _WS_MINIMIZEBOX | _WS_MAXIMIZEBOX)
+        _SetWindowLongPtr(chrome_hwnd, _GWL_STYLE, new_style)
         new_ex = (int(_STATE["orig_exstyle"]) | _WS_EX_TOOLWINDOW) & ~_WS_EX_APPWINDOW
         _SetWindowLongPtr(chrome_hwnd, _GWL_EXSTYLE, new_ex)
+        # Disable DWM non-client border/drop-shadow so clipped top chrome area NEVER draws a protruding transparent frame!
+        _win32_set_dwm_nc_disabled(chrome_hwnd, True)
         if owner_hwnd and _user32.IsWindow(owner_hwnd):
             _SetWindowLongPtr(chrome_hwnd, _GWLP_HWNDPARENT, owner_hwnd)
         _user32.SetWindowPos(
@@ -384,11 +410,15 @@ if sys.platform == "win32":
         try:
             _user32.SetWindowRgn(chrome_hwnd, None, True)
             _user32.ShowWindow(chrome_hwnd, _SW_HIDE)
+            orig_style = int(_STATE.get("orig_style") or 0)
             orig_ex = int(_STATE.get("orig_exstyle") or 0)
             orig_owner = int(_STATE.get("orig_owner") or 0)
+            if orig_style:
+                _SetWindowLongPtr(chrome_hwnd, _GWL_STYLE, orig_style)
             if orig_ex:
                 _SetWindowLongPtr(chrome_hwnd, _GWL_EXSTYLE, orig_ex)
             _SetWindowLongPtr(chrome_hwnd, _GWLP_HWNDPARENT, orig_owner)
+            _win32_set_dwm_nc_disabled(chrome_hwnd, False)
             rect = _STATE.get("orig_rect")
             if isinstance(rect, tuple) and len(rect) == 4 and rect[2] >= 400 and rect[3] >= 300:
                 _user32.SetWindowPos(
@@ -463,9 +493,18 @@ if sys.platform == "win32":
             cur_rgn = _RECT()
             if _user32.GetWindowRgnBox(chrome_hwnd, ctypes.byref(cur_rgn)) > 0:
                 if (cur_rgn.left, cur_rgn.top, cur_rgn.right, cur_rgn.bottom) == rgn_rect:
-                    rgn_ok = True
+                    cur_style = int(_GetWindowLongPtr(chrome_hwnd, _GWL_STYLE))
+                    if (cur_style & (_WS_SYSMENU | _WS_MINIMIZEBOX | _WS_MAXIMIZEBOX)) == 0:
+                        rgn_ok = True
         if rgn_ok:
             return True
+
+        cur_style = int(_GetWindowLongPtr(chrome_hwnd, _GWL_STYLE))
+        stripped_style = cur_style & ~(_WS_SYSMENU | _WS_MINIMIZEBOX | _WS_MAXIMIZEBOX)
+        swp_flags = _SWP_NOZORDER | _SWP_NOACTIVATE | _SWP_SHOWWINDOW
+        if stripped_style != cur_style:
+            _SetWindowLongPtr(chrome_hwnd, _GWL_STYLE, stripped_style)
+            swp_flags |= _SWP_FRAMECHANGED
 
         # Ensure restored (not maximized/minimized) before applying exact SetWindowPos + SetWindowRgn
         if _user32.IsIconic(chrome_hwnd) or _user32.IsZoomed(chrome_hwnd):
@@ -494,7 +533,7 @@ if sys.platform == "win32":
             oy,
             ow,
             oh,
-            _SWP_NOZORDER | _SWP_NOACTIVATE | _SWP_SHOWWINDOW,
+            swp_flags,
         )
         hrgn = _gdi32.CreateRectRgn(rl, rt, rr, rb)
         if hrgn:
@@ -678,6 +717,7 @@ def sync_embed_bounds(
             _STATE["gemini_hwnd"] = g_hwnd
             _STATE["attached_existing"] = False
             _STATE["is_tabbed_browser"] = False
+            _STATE["orig_style"] = 0
             _STATE["orig_exstyle"] = 0
             _STATE["orig_owner"] = 0
             _STATE["orig_rect"] = None
@@ -725,6 +765,7 @@ def attach_existing_gemini_window(
         _STATE["gemini_hwnd"] = cand_hwnd
         _STATE["attached_existing"] = True
         _STATE["is_tabbed_browser"] = is_tabbed
+        _STATE["orig_style"] = 0
         _STATE["orig_exstyle"] = 0
         _STATE["orig_owner"] = 0
         _STATE["orig_rect"] = None
@@ -757,6 +798,7 @@ def detach_gemini_embed(*, close_spawned: bool = True) -> dict[str, Any]:
         _STATE["visible"] = False
         _STATE["attached_existing"] = False
         _STATE["is_tabbed_browser"] = False
+        _STATE["orig_style"] = 0
         _STATE["orig_exstyle"] = 0
         _STATE["orig_owner"] = 0
         _STATE["orig_rect"] = None
@@ -780,6 +822,9 @@ def focus_gemini_window() -> dict[str, Any]:
             if not (g_hwnd and _user32.IsWindow(g_hwnd)):
                 g_hwnd, _, _ = _win32_find_existing_gemini_browser(0)
             if g_hwnd and _user32.IsWindow(g_hwnd):
+                if _STATE.get("embedded") and g_hwnd == int(_STATE.get("gemini_hwnd") or 0):
+                    _STATE["visible"] = True
+                    _win32_position_embedded_locked()
                 ok = _win32_focus(g_hwnd)
                 return {"ok": ok, "focused": ok, "title": _win32_get_text(g_hwnd)}
             return {"ok": False, "focused": False, "title": ""}
@@ -791,6 +836,57 @@ def focus_gemini_window() -> dict[str, Any]:
             except Exception:
                 return {"ok": False, "focused": False, "title": ""}
         return {"ok": False, "focused": False, "title": ""}
+
+
+def paste_to_gemini_window(delay_ms: int = 90) -> dict[str, Any]:
+    """Focus the embedded (or open) Gemini Chrome window and send native Ctrl+V / Cmd+V so clipboard media drops straight in."""
+    if sys.platform == "win32":
+        with _LOCK:
+            g_hwnd = int(_STATE.get("gemini_hwnd") or 0)
+            if not (g_hwnd and _user32.IsWindow(g_hwnd)):
+                g_hwnd, _, _ = _win32_find_existing_gemini_browser(0)
+            if not (g_hwnd and _user32.IsWindow(g_hwnd)):
+                return {"ok": False, "pasted": False, "focused": False, "title": ""}
+            if _STATE.get("embedded") and g_hwnd == int(_STATE.get("gemini_hwnd") or 0):
+                _STATE["visible"] = True
+                _win32_position_embedded_locked()
+            ok_focus = _win32_focus(g_hwnd)
+            title = _win32_get_text(g_hwnd)
+
+        time.sleep(max(0.05, min(0.35, delay_ms / 1000.0)))
+        if _user32.GetForegroundWindow() != g_hwnd:
+            with _LOCK:
+                ok_focus = _win32_focus(g_hwnd)
+            time.sleep(0.06)
+        if _user32.GetForegroundWindow() != g_hwnd:
+            return {"ok": False, "pasted": False, "focused": bool(ok_focus), "title": title}
+
+        try:
+            # Ensure Alt/Shift aren't held down before sending Ctrl+V
+            _user32.keybd_event(0x11, 0, 0, 0)  # VK_CONTROL down
+            _user32.keybd_event(0x56, 0, 0, 0)  # 'V' down
+            time.sleep(0.03)
+            _user32.keybd_event(0x56, 0, 2, 0)  # 'V' up
+            _user32.keybd_event(0x11, 0, 2, 0)  # VK_CONTROL up
+            return {"ok": True, "pasted": True, "focused": True, "title": title}
+        except Exception:
+            return {"ok": False, "pasted": False, "focused": True, "title": title}
+
+    if sys.platform == "darwin":
+        bname = str(_STATE.get("browser_name") or "Google Chrome")
+        try:
+            script = (
+                f'tell application "{bname}" to activate\n'
+                f'delay {max(0.08, delay_ms / 1000.0):.2f}\n'
+                'tell application "System Events" to keystroke "v" using command down'
+            )
+            cp = subprocess.run(["osascript", "-e", script], capture_output=True, timeout=4)
+            ok = cp.returncode == 0
+            return {"ok": ok, "pasted": ok, "focused": ok, "title": bname}
+        except Exception:
+            return {"ok": False, "pasted": False, "focused": False, "title": ""}
+
+    return {"ok": False, "pasted": False, "focused": False, "title": ""}
 
 
 # ---------------------------------------------------------------------------
@@ -808,11 +904,76 @@ def open_and_dock_gemini(url: str = "", ratio: float = 0.38) -> dict[str, Any]:
     bname, bpath = find_native_browser()
     if not bpath:
         raise RuntimeError("未找到本机 Google Chrome 或 Microsoft Edge。")
+    r = max(0.28, min(0.55, float(ratio or 0.38)))
     if sys.platform == "darwin":
         app_name = "Google Chrome" if "Chrome" in bname else "Microsoft Edge"
-        subprocess.Popen(["open", "-na", app_name, "--args", f"--app={target_url}"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        # Check if Chrome already has a Gemini window open; otherwise launch --app cleanly
+        launched_new = False
+        has_gemini_as = f'''
+        tell application "System Events"
+          if exists (process "{app_name}") then
+            tell process "{app_name}"
+              repeat with w in windows
+                if (name of w) contains "Gemini" then return "YES"
+              end repeat
+            end tell
+          end if
+        end tell
+        return "NO"
+        '''
+        has_win = False
+        try:
+            cp = subprocess.run(["osascript", "-e", has_gemini_as], capture_output=True, text=True, timeout=3)
+            has_win = cp.stdout.strip() == "YES"
+        except Exception:
+            has_win = False
+
+        if not has_win:
+            subprocess.Popen(
+                ["open", "-na", app_name, "--args", f"--app={target_url}"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            launched_new = True
+            time.sleep(0.95)
+
+        # Snap Chrome Gemini left + Dreamcraft right inside macOS visible screen work area
+        snap_as = f'''
+        tell application "Finder" to set dBounds to bounds of window of desktop
+        set sx to item 1 of dBounds
+        set sw to item 3 of dBounds
+        set sh to item 4 of dBounds
+        set menuTop to 25
+        set lw to round (sw * {r:.2f})
+        try
+          tell application "{app_name}"
+            activate
+            set bounds of front window to {{sx, menuTop, lw, sh}}
+          end tell
+        end try
+        try
+          tell application "System Events"
+            repeat with p in (every process whose visible is true)
+              if (name of p) contains "造梦工坊" or (name of p) contains "Dreamcraft" then
+                tell p
+                  if (count of windows) > 0 then
+                    set position of window 1 to {{lw, menuTop}}
+                    set size of window 1 to {{sw - lw, sh - menuTop}}
+                  end if
+                end tell
+              end if
+            end repeat
+          end tell
+        end try
+        '''
+        try:
+            subprocess.run(["osascript", "-e", snap_as], capture_output=True, timeout=5)
+        except Exception:
+            pass
         _STATE["docked"] = True
-        return {"ok": True, "launchedNew": True, **embed_status()}
+        _STATE["ratio"] = r
+        return {"ok": True, "launchedNew": launched_new, "docked": True, **embed_status()}
     if sys.platform != "win32":
         subprocess.Popen([bpath, f"--app={target_url}"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         _STATE["docked"] = True
@@ -824,5 +985,29 @@ def open_and_dock_gemini(url: str = "", ratio: float = 0.38) -> dict[str, Any]:
 def undock_gemini() -> dict[str, Any]:
     if sys.platform == "win32":
         return sync_embed_bounds(visible=False)
+    if sys.platform == "darwin":
+        restore_as = '''
+        tell application "Finder" to set dBounds to bounds of window of desktop
+        set sw to item 3 of dBounds
+        set sh to item 4 of dBounds
+        try
+          tell application "System Events"
+            repeat with p in (every process whose visible is true)
+              if (name of p) contains "造梦工坊" or (name of p) contains "Dreamcraft" then
+                tell p
+                  if (count of windows) > 0 then
+                    set position of window 1 to {round (sw * 0.05), 36}
+                    set size of window 1 to {round (sw * 0.9), sh - 56}
+                  end if
+                end tell
+              end if
+            end repeat
+          end tell
+        end try
+        '''
+        try:
+            subprocess.run(["osascript", "-e", restore_as], capture_output=True, timeout=4)
+        except Exception:
+            pass
     _STATE["docked"] = False
     return {"ok": True, **embed_status()}

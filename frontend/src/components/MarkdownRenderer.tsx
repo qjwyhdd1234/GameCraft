@@ -3,8 +3,11 @@ import {
   AlertCircle,
   AlertTriangle,
   Check,
+  ChevronDown,
+  ChevronUp,
   Copy,
   FileCode2,
+  Hash,
   Info,
   Lightbulb,
   ShieldAlert,
@@ -152,38 +155,91 @@ function highlightCode(code: string, rawLang: string): React.ReactNode {
   return out;
 }
 
+const CODE_COLLAPSE_THRESHOLD = 18;
+
 const CodeCard = React.memo(function CodeCard({ lang, code }: { lang: string; code: string }) {
   const [copied, setCopied] = useState(false);
-  const timerRef = React.useRef<number | null>(null);
+  const [showLines, setShowLines] = useState(false);
   const cleanCode = code.replace(/\n$/, "");
-  const highlighted = React.useMemo(() => highlightCode(cleanCode, lang), [cleanCode, lang]);
+  const lines = React.useMemo(() => cleanCode.split("\n"), [cleanCode]);
+  const isLong = lines.length > CODE_COLLAPSE_THRESHOLD;
+  const [expanded, setExpanded] = useState(!isLong);
+  const timerRef = React.useRef<number | null>(null);
+  const visibleCode = expanded || !isLong ? cleanCode : lines.slice(0, CODE_COLLAPSE_THRESHOLD).join("\n");
+  const visibleLines = expanded || !isLong ? lines : lines.slice(0, CODE_COLLAPSE_THRESHOLD);
+  const highlighted = React.useMemo(() => highlightCode(visibleCode, lang), [visibleCode, lang]);
   React.useEffect(() => () => {
     if (timerRef.current !== null) window.clearTimeout(timerRef.current);
   }, []);
   return (
-    <div className="code-card">
+    <div className={`code-card ${isLong && !expanded ? "is-collapsed" : ""}`}>
       <div className="code-card-head">
-        <span className="code-card-lang">{lang || "text"}</span>
+        <div className="code-card-meta">
+          <span className="code-card-lang">{lang || "text"}</span>
+          <span className="code-card-lines mono">{lines.length} 行</span>
+        </div>
+        <div className="code-card-actions">
+          <button
+            type="button"
+            className={`code-copy-btn ${showLines ? "active" : ""}`}
+            title={showLines ? "隐藏行号" : "显示行号"}
+            onClick={() => setShowLines((v) => !v)}
+          >
+            <Hash size={10} />
+          </button>
+          {isLong && (
+            <button
+              type="button"
+              className="code-copy-btn"
+              onClick={() => setExpanded((v) => !v)}
+            >
+              {expanded ? <ChevronUp size={11} /> : <ChevronDown size={11} />}
+              <span>{expanded ? "收起" : `展开`}</span>
+            </button>
+          )}
+          <button
+            type="button"
+            className="code-copy-btn"
+            onClick={() => {
+              navigator.clipboard?.writeText(cleanCode).catch(() => {});
+              setCopied(true);
+              if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+              timerRef.current = window.setTimeout(() => setCopied(false), 1400);
+            }}
+          >
+            {copied ? <Check size={11} color="var(--green)" /> : <Copy size={11} />}
+            <span>{copied ? "已复制" : "复制"}</span>
+          </button>
+        </div>
+      </div>
+      <div className={`code-card-body ${showLines ? "with-ln" : ""}`}>
+        {showLines && (
+          <div className="code-ln-gutter mono" aria-hidden="true">
+            {visibleLines.map((_, idx) => (
+              <span key={idx}>{idx + 1}</span>
+            ))}
+          </div>
+        )}
+        <pre>
+          <code>{highlighted}</code>
+        </pre>
+      </div>
+      {isLong && !expanded && (
         <button
           type="button"
-          className="code-copy-btn"
-          onClick={() => {
-            navigator.clipboard?.writeText(cleanCode).catch(() => {});
-            setCopied(true);
-            if (timerRef.current !== null) window.clearTimeout(timerRef.current);
-            timerRef.current = window.setTimeout(() => setCopied(false), 1400);
-          }}
+          className="code-expand-veil"
+          onClick={() => setExpanded(true)}
         >
-          {copied ? <Check size={11} color="var(--green)" /> : <Copy size={11} />}
-          <span>{copied ? "已复制" : "复制"}</span>
+          <ChevronDown size={12} />
+          <span>展开剩余 {lines.length - CODE_COLLAPSE_THRESHOLD} 行（共 {lines.length} 行）</span>
         </button>
-      </div>
-      <pre>
-        <code>{highlighted}</code>
-      </pre>
+      )}
     </div>
   );
 });
+
+const FILE_PATH_INLINE_RE =
+  /^(?:[A-Za-z]:[\\/]|[./]{0,2})(?:[\w.-]+[\\/])+[\w.-]+\.(?:luau|lua|tsx?|jsx?|py|css|scss|html|json|md|toml|ya?ml|rbxlx?|glb|gltf|png|jpe?g|webp|svg)(?:#L\d+(?:-L?\d+)?)?$/i;
 
 function renderInline(
   text: string,
@@ -207,11 +263,28 @@ function renderInline(
     }
     const tok = m[0];
     if (tok.startsWith("`") && tok.endsWith("`")) {
-      out.push(
-        <code key={k++} className="md-inline-code">
-          {tok.slice(1, -1)}
-        </code>
-      );
+      const inner = tok.slice(1, -1);
+      if (onClickFileLink && FILE_PATH_INLINE_RE.test(inner)) {
+        const base = inner.replace(/#L\d+(?:-L?\d+)?$/, "").split(/[\\/]/).pop() || inner;
+        out.push(
+          <button
+            key={k++}
+            type="button"
+            className="md-file-chip"
+            title={`点击打开/定位：${inner}`}
+            onClick={() => onClickFileLink(inner)}
+          >
+            <FileCode2 size={11} />
+            <span>{base}</span>
+          </button>
+        );
+      } else {
+        out.push(
+          <code key={k++} className="md-inline-code">
+            {inner}
+          </code>
+        );
+      }
     } else if (tok.startsWith("[")) {
       const lm = tok.match(/^\[([^\]]+)\]\(([^)\s]+)\)$/);
       if (lm) {

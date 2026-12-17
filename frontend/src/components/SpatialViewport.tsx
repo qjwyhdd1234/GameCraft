@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   Activity,
   AlertTriangle,
@@ -25,8 +25,6 @@ import {
   Map as MapIcon,
   Maximize,
   Minus,
-  PanelRightClose,
-  PanelRightOpen,
   Play,
   Plus,
   RefreshCw,
@@ -39,6 +37,7 @@ import {
   X,
 } from "lucide-react";
 import { api, CancelableOp, isAbortError } from "../api";
+import { PanelToggleIcon } from "./PanelToggleIcon";
 import { BeforeAfterSlider } from "./BeforeAfterSlider";
 import { setActiveDragItem, startNativeCanvasDrag } from "../dragBridge";
 import { useDraggablePanel } from "../hooks/useDraggablePanel";
@@ -89,7 +88,14 @@ interface Props {
   onDeleteSnapshot?: (snap: Snapshot) => Promise<void> | void;
   onAttachPick: (draft: AttachedPickDraft) => void;
   onQuickSendPick: (draft: AttachedPickDraft, prompt: string) => void;
-  onSendToGeminiWeb?: (payload: { snapshotId?: string; pickIds?: string[]; note?: string }) => void;
+  onSendToGeminiWeb?: (payload: {
+    snapshotId?: string;
+    imagePath?: string;
+    pickIds?: string[];
+    note?: string;
+    copyMode?: "auto" | "image" | "text";
+    autoPaste?: boolean;
+  }) => void;
   onSendPrompt: (prompt: string) => void;
   onLockCamera: (snapshotId?: string) => void;
   onOpenMapWizard: () => void;
@@ -220,6 +226,27 @@ export const SpatialViewport: React.FC<Props> = ({
   const [qaExpanded, setQaExpanded] = useState(true);
   const [deletingSnapId, setDeletingSnapId] = useState<string | null>(null);
   const hoverDelTimerRef = useRef<number | null>(null);
+  const filmstripWheelCleanupRef = useRef<(() => void) | null>(null);
+  const filmstripRef = useCallback((el: HTMLDivElement | null) => {
+    if (filmstripWheelCleanupRef.current) {
+      filmstripWheelCleanupRef.current();
+      filmstripWheelCleanupRef.current = null;
+    }
+    if (!el) return;
+    const onWheel = (e: WheelEvent) => {
+      if (el.scrollWidth <= el.clientWidth + 1) return;
+      const scale = e.deltaMode === 1 ? 32 : e.deltaMode === 2 ? el.clientWidth : 1;
+      const dx = e.deltaX * scale;
+      const dy = e.deltaY * scale;
+      const delta = Math.abs(dy) >= Math.abs(dx) ? dy : dx;
+      if (!delta) return;
+      e.preventDefault();
+      e.stopPropagation();
+      el.scrollLeft += delta;
+    };
+    el.addEventListener("wheel", onWheel, { passive: false });
+    filmstripWheelCleanupRef.current = () => el.removeEventListener("wheel", onWheel);
+  }, []);
   const activeOpsRef = useRef<Record<string, CancelableOp>>({});
 
   const startOp = (key: string, label: string): CancelableOp => {
@@ -2096,10 +2123,10 @@ export const SpatialViewport: React.FC<Props> = ({
             </button>
           )}
           <button
-            className={`btn btn-ghost btn-sm ${showInspector ? "active-subtle" : ""}`}
+            className={`btn btn-ghost btn-sm panel-toggle-btn ${showInspector ? "is-open" : ""}`}
             onClick={() => setShowInspector((s) => !s)}
           >
-            {showInspector ? <PanelRightClose size={13} /> : <PanelRightOpen size={13} />}
+            <PanelToggleIcon side="right" filled={showInspector} size={13} />
             微调 & 详情{containedParts.length > 0 ? ` (${containedParts.length})` : ""}
           </button>
         </div>
@@ -2534,7 +2561,7 @@ export const SpatialViewport: React.FC<Props> = ({
                   onClick={() => setTool("pan")}
                   title="随时可按住鼠标右键拖动视图，滚轮缩放"
                 >
-                  <Hand size={12} /> 平移（右键拖动）
+                  <Hand size={12} /> 平移
                 </button>
 
                 <div className="divider-v" />
@@ -2629,11 +2656,13 @@ export const SpatialViewport: React.FC<Props> = ({
                           note: activePick
                             ? `请查看当前选中的实机轮廓与 3D 坐标并给出/执行调整方案`
                             : `请查看当前实机画面「${activeSnapshot.title}」`,
+                          copyMode: "image",
+                          autoPaste: true,
                         })
                       }
-                      title="把当前实机画面与选中轮廓一键发给左侧 Gemini 网页输入框（解决 MCP 传图盲区）"
+                      title="把当前实机画面与选中轮廓一键自动贴进左侧 Gemini 网页输入框（也可直接把下方缩略图拖过去）"
                     >
-                      <Sparkles size={11} /> 发给 Gemini 网页
+                      <Sparkles size={11} /> 发给 Gemini
                     </button>
                   </>
                 )}
@@ -2658,7 +2687,7 @@ export const SpatialViewport: React.FC<Props> = ({
           )}
 
           {showFilmstrip && snapshots.length > 0 && (
-            <div className="filmstrip">
+            <div ref={filmstripRef} className="filmstrip">
               {snapshots.map((s) => (
                 <div
                   key={s.id}

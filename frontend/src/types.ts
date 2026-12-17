@@ -372,6 +372,8 @@ export interface McpGatewayTunnelStatus {
   binary: string;
   running: boolean;
   ready: boolean;
+  adopted?: boolean;
+  pid?: number;
   mode: "none" | "quick" | "named" | string;
   origin: string;
   metricsPort: number;
@@ -383,6 +385,8 @@ export interface McpGatewayStatus {
   ok?: boolean;
   running: boolean;
   port: number;
+  autoStart?: boolean;
+  keepTunnelAlive?: boolean;
   authMode: "secret_url" | "oauth" | string;
   permissionMode: "auto" | "confirm_write" | string;
   tunnelMode: "quick" | "named" | "none" | string;
@@ -395,6 +399,9 @@ export interface McpGatewayStatus {
   tunnel: McpGatewayTunnelStatus;
   pendingApprovals: McpGatewayApproval[];
   recentCalls: McpGatewayCallLog[];
+  recentHttp?: Array<{ method: string; path: string; status: number; at: number }>;
+  oauthClientsCount?: number;
+  oauthTokensCount?: number;
   startedAt: number;
   error: string;
 }
@@ -608,6 +615,8 @@ export interface MessageMeta {
   decision?: DecisionCardData;
   focusedPartPaths?: string[];
   mentionedFiles?: string[];
+  source?: string;
+  toolCount?: number;
 }
 
 export interface DecisionOption {
@@ -1122,4 +1131,180 @@ export interface VisualEvolutionRecord {
   steps: VisualEvolutionStep[];
   inProgress?: boolean;
   createdAt?: string;
+}
+
+export type VoiceSafetyPolicy = "copilot_safe" | "copilot_auto" | "strict_ask";
+
+export interface VoiceClientInfo {
+  id: string;
+  name: string;
+  transport: "mcp" | "ws" | "http" | "stdio" | string;
+  builtin?: boolean;
+  connectedAt: number;
+  lastSeen: number;
+  callCount: number;
+  lastTool: string;
+  lastLatencyMs: number;
+  wsConnected?: boolean;
+}
+
+export interface VoiceProposalOption {
+  key: string;
+  title: string;
+  tagline: string;
+  category: string;
+  swatches: string[];
+  deltas?: string[];
+  highlights?: string[];
+  canLivePreview?: boolean;
+  lightingPatch?: Record<string, any> | null;
+  specSummary?: string;
+  imageUrl?: string;
+  estimatedSec?: number;
+}
+
+export interface VoiceProposal {
+  id: string;
+  utterance: string;
+  scope: string;
+  domainId: string;
+  domainLabel?: string;
+  brainMode?: string;
+  sourceClient?: string;
+  status: "open" | "previewing" | "generating_images" | "committed" | "dismissed" | string;
+  selectedKey?: string;
+  previewingKey?: string;
+  tweaks?: string;
+  imagesGenerating?: boolean;
+  options: VoiceProposalOption[];
+  beforeFrameUrl?: string;
+  afterFrameUrl?: string;
+  spokenSummary: string;
+  jobId?: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface VoiceApprovalItem {
+  id: string;
+  title: string;
+  detail: string;
+  domain: string;
+  caller: string;
+  proposalId?: string;
+  allowVoiceConfirm: boolean;
+  status: "pending" | "approved" | "rejected" | string;
+  createdAt: number;
+}
+
+export interface VoiceHumanActionItem {
+  id: string;
+  kind: string;
+  prompt: string;
+  targetPane: string;
+  caller: string;
+  status: "pending" | "completed" | string;
+  result?: Record<string, any> | null;
+  createdAt: number;
+}
+
+export interface VoiceRecentCall {
+  id: string;
+  tool: string;
+  client: string;
+  ok: boolean;
+  latencyMs: number;
+  spokenSummary: string;
+  at: number;
+}
+
+export interface VoiceAdapterKit {
+  mcpRunning: boolean;
+  voiceMcpUrl: string;
+  wsUrl: string;
+  httpApiBase: string;
+  httpMcpJson: string;
+  stdioMcpJson: string;
+  antiClickPrompt: string;
+  toolCount: number;
+}
+
+export interface VoiceAgentStatus {
+  policy: VoiceSafetyPolicy;
+  externalVoiceActive: boolean;
+  builtinMicSuppressed: boolean;
+  clients: VoiceClientInfo[];
+  primaryClientName: string;
+  activeProposal: VoiceProposal | null;
+  pendingApprovals: VoiceApprovalItem[];
+  pendingHumanActions: VoiceHumanActionItem[];
+  activeJobs: Array<{ id: string; title: string; stage: string; status: string }>;
+  recentCalls: VoiceRecentCall[];
+  hasUndoBaseline: boolean;
+  cursor: number;
+  adapterKit?: VoiceAdapterKit;
+}
+
+export type VoiceRealtimeEngineKind = "fusion_auto" | "local_hybrid" | "gemini_live";
+export type VoiceListenMode = "always_on" | "push_to_talk";
+
+export interface VoiceLiveSuggestion {
+  id: string;
+  label: string;
+  utterance: string;
+  route: string;
+  choice?: string;
+  confidence?: number;
+  createdAt: number;
+}
+
+export interface VoiceLiveTranscript {
+  speaker: "owner" | "other" | string;
+  similarity?: number;
+  text: string;
+  emotion?: string;
+  decision?: "execute" | "suggest" | "ignore" | string;
+  confidence?: number;
+  gateSource?: string;
+  reason?: string;
+  at: number;
+}
+
+export interface VoiceLiveModelsStatus {
+  sherpaInstalled: boolean;
+  vadReady: boolean;
+  senseVoiceReady: boolean;
+  speakerModelReady: boolean;
+  allReady: boolean;
+  downloading: boolean;
+  downloadStage: string;
+  downloadProgress: number;
+  downloadError: string;
+}
+
+export interface VoiceLiveSettings {
+  engine: VoiceRealtimeEngineKind;
+  listenMode: VoiceListenMode;
+  liveModel: string;
+  ttsVoice: string;
+  ttsEnabled: boolean;
+  useDecisionGate: boolean;
+  hasGeminiKey: boolean;
+  voiceprintThreshold: number;
+}
+
+export interface VoiceLiveStatus {
+  settings: VoiceLiveSettings;
+  models: VoiceLiveModelsStatus;
+  voiceprintEnrolled: boolean;
+  activeSessions: number;
+  listening: boolean;
+  speaking: boolean;
+  gateState?: "idle" | "guarding" | "hot_duplex" | "yielded" | string;
+  hotRemainingSec?: number;
+  yieldedToExternal: boolean;
+  externalClientName?: string;
+  lastTranscript: VoiceLiveTranscript | null;
+  activeSuggestion: VoiceLiveSuggestion | null;
+  availableLiveModels: string[];
 }
