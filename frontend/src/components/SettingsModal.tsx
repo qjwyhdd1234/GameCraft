@@ -1217,7 +1217,7 @@ export const SettingsModal: React.FC<Props> = ({
                           <label>GitCode 仓库地址（留空自动读取 Git 远程）</label>
                           <input
                             className="input mono"
-                            placeholder="https://gitcode.com/你的用户名/dreamcraft-studio"
+                            placeholder="https://gitcode.com/你的用户名/GameCraft"
                             value={updRepoUrl}
                             onChange={(e) => setUpdRepoUrl(e.target.value)}
                           />
