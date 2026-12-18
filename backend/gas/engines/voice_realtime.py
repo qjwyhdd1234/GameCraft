@@ -70,12 +70,12 @@ VALID_LIVE_MODELS = (
     "gemini-3.8-live",
 )
 LIVE_MODEL_FALLBACK_ORDER = (
-    "gemini-3.1-flash-live-preview",
-    "gemini-2.5-flash-native-audio-latest",
-    "gemini-live-duplex-1",
-    "gemini-live-1",
     "gemini-4-live",
+    "gemini-live-1",
     "gemini-3.8-live",
+    "gemini-3.1-flash-live-preview",
+    "gemini-live-duplex-1",
+    "gemini-2.5-flash-native-audio-latest",
 )
 DEFAULT_TTS_VOICE = "zh-CN-XiaoxiaoNeural"
 HOT_DUPLEX_WINDOW_SEC = 25.0
@@ -115,6 +115,10 @@ _TUNE_RE = re.compile(
     re.IGNORECASE,
 )
 _VIEW_RE = re.compile(r"(切到画布|看画布|切到实机|看实机|抓拍|拍一张|前后对比|show canvas|show studio|capture)", re.IGNORECASE)
+_CAPABILITY_RE = re.compile(
+    r"(你能做什么|你可以做什么|能干什么|能干嘛|有什么功能|怎么用|你是谁|介绍一下|帮我介绍|what can you do|who are you|help me)",
+    re.IGNORECASE,
+)
 _BYSTANDER_HINT_RE = re.compile(r"(兄弟们|家人们|大家看|观众|弹幕|喂.*听得到|晚上吃啥|几点吃饭|待会儿再聊)", re.IGNORECASE)
 
 
@@ -276,11 +280,14 @@ class VoiceRealtimeEngine:
         self._active_live_model: str = ""
         self._key_cooldowns: dict[tuple[int, str], float] = {}
         self._model_cooldowns: dict[str, float] = {}
+        self._asr_model_cooldowns: dict[str, float] = {}
+        self._last_asr_error: str = ""
         self._decision_gate_disabled_until: float = 0.0
         self._fallback_notice: str = ""
         self._fallback_notice_ts: float = 0.0
         self._last_vision_push_ts: float = 0.0
         self._last_vision_frame_id: int = 0
+        self._live_transcript_sources: dict[str, str] = {}
 
     # ------------------------------------------------------------------
     # Persistent Settings & Model Discovery
@@ -644,46 +651,63 @@ class VoiceRealtimeEngine:
 
     async def transcribe_pcm(self, pcm_bytes: bytes) -> tuple[str, str, str]:
         """Return `(text, emotion, backend_used)` using local SenseVoice first, Gemini multimodal fallback second."""
+        self._last_asr_error = ""
         if self._model_paths()["asr_model"].is_file():
             txt, emo = await asyncio.to_thread(self._transcribe_local_sync, pcm_bytes)
             return (txt, emo, "sensevoice_local" if txt else "sensevoice_empty")
 
         # Instant zero-download fallback using user's Gemini Flash-Lite multimodal audio understanding!
-        key, base = _get_gemini_key_and_base(self.config_store)
-        if not key or len(pcm_bytes) < 3200:
+        keys, base = _get_all_gemini_keys_and_base(self.config_store)
+        if not keys or len(pcm_bytes) < 3200:
+            if not keys:
+                self._last_asr_error = "未配置 Gemini API Key，且尚未下载本地语音模型。"
             return ("", "", "none")
         wav_b64 = base64.b64encode(_pcm16_to_wav_bytes(pcm_bytes, 16000)).decode("ascii")
         net_cfg = self.config_store.load().get("network") or {}
+        key = keys[self._active_key_idx % len(keys)]
+        now_m = time.monotonic()
+        asr_models = [m for m in ("gemini-3.5-flash-lite", "gemini-2.5-flash-lite") if self._asr_model_cooldowns.get(m, 0.0) <= now_m]
+        if not asr_models:
+            asr_models = ["gemini-3.5-flash-lite"]
         try:
-            async with create_async_http_client(network_cfg=net_cfg, timeout=10.0) as client:
-                r = await client.post(
-                    f"{base}/v1beta/models/gemini-2.5-flash-lite:generateContent",
-                    params={"key": key},
-                    json={
-                        "contents": [
-                            {
-                                "role": "user",
-                                "parts": [
-                                    {"inlineData": {"mimeType": "audio/wav", "data": wav_b64}},
-                                    {
-                                        "text": (
-                                            "逐字精准转写这段音频（支持中英文混说，只输出转写文本本身；"
-                                            "如果只是背景噪音或无人声则输出空字符串）。"
-                                        )
-                                    },
-                                ],
-                            }
-                        ],
-                        "generationConfig": {"temperature": 0.0, "maxOutputTokens": 120},
-                    },
-                )
-                if r.status_code == 200:
-                    parts = (((r.json().get("candidates") or [{}])[0]).get("content") or {}).get("parts") or []
-                    txt = "".join(str(p.get("text") or "") for p in parts if isinstance(p, dict)).strip()
-                    if txt and txt not in ("空", "无", "(无)", "[无]"):
-                        return (txt, "NEUTRAL", "gemini_audio_fast")
-        except Exception:
-            pass
+            async with create_async_http_client(network_cfg=net_cfg, timeout=15.0) as client:
+                for asr_model in asr_models:
+                    r = await client.post(
+                        f"{base}/v1beta/models/{asr_model}:generateContent",
+                        params={"key": key},
+                        json={
+                            "contents": [
+                                {
+                                    "role": "user",
+                                    "parts": [
+                                        {"inlineData": {"mimeType": "audio/wav", "data": wav_b64}},
+                                        {
+                                            "text": (
+                                                "逐字精准转写这段音频（支持中英文混说，只输出转写文本本身，中文字间不要加空格；"
+                                                "如果只是背景噪音或无人声则输出空字符串）。"
+                                            )
+                                        },
+                                    ],
+                                }
+                            ],
+                            "generationConfig": {"temperature": 0.0, "maxOutputTokens": 120},
+                        },
+                    )
+                    if r.status_code == 200:
+                        parts = (((r.json().get("candidates") or [{}])[0]).get("content") or {}).get("parts") or []
+                        txt = "".join(str(p.get("text") or "") for p in parts if isinstance(p, dict)).strip()
+                        txt = re.sub(r"(?<=[\u4e00-\u9fff])\s+(?=[\u4e00-\u9fff])", "", txt)
+                        if txt and txt not in ("空", "无", "(无)", "[无]"):
+                            return (txt, "NEUTRAL", "gemini_audio_fast")
+                        return ("", "", "empty")
+                    if r.status_code in (400, 404):
+                        self._asr_model_cooldowns[asr_model] = time.monotonic() + 3600.0
+                    elif r.status_code in (429, 503) and len(keys) > 1:
+                        self._active_key_idx = (self._active_key_idx + 1) % len(keys)
+                        key = keys[self._active_key_idx]
+                    self._last_asr_error = f"云端语音识别 {asr_model} HTTP {r.status_code}: {r.text[:120]}"
+        except Exception as exc:
+            self._last_asr_error = f"云端语音识别异常: {type(exc).__name__} {str(exc)[:100]}".strip()
         return ("", "", "none")
 
     # ------------------------------------------------------------------
@@ -773,7 +797,11 @@ class VoiceRealtimeEngine:
                             "even if game terms appear casually)."
                         ),
                         "criteria": {
-                            "execute": "Clearly giving a command, edit, choice (A/B/C), stop/undo, or answering GameCraft AI's question.",
+                            "execute": (
+                                "Clearly addressing GameCraft / MyCraft AI: giving a command, edit, choice (A/B/C), "
+                                "stop/undo, answering GameCraft AI's question, or asking the assistant a direct question "
+                                "(such as what it can do, how to use it, project status, or help)."
+                            ),
                             "suggest": "Muttering or thinking aloud about a visual/gameplay flaw in the game without directly commanding AI.",
                             "ignore": "Replying to [旁人/手机外放], phone call conversation, talking to viewers/friends, or unrelated chatter.",
                         },
@@ -825,23 +853,24 @@ class VoiceRealtimeEngine:
                         p_exec = float(probs.get("execute") or 0.0)
                         p_sugg = float(probs.get("suggest") or 0.0)
                         p_ign = float(probs.get("ignore") or 0.0)
-                        if p_ign >= 0.55:
+                        if p_ign >= 0.55 and not (_CAPABILITY_RE.search(text) and p_ign < 0.78):
                             decision = "ignore"
                             conf = p_ign
-                        elif p_exec >= 0.62:
+                        elif p_exec >= 0.62 or (_CAPABILITY_RE.search(text) and p_exec >= 0.35):
                             decision = "execute"
-                            conf = p_exec
+                            conf = max(p_exec, 0.75) if _CAPABILITY_RE.search(text) else p_exec
                         elif p_sugg + p_exec >= 0.48:
                             decision = "suggest"
                             conf = max(p_sugg, p_exec)
                         else:
                             decision = "ignore"
                             conf = p_ign
+                        route_choice = "capability_qa" if _CAPABILITY_RE.search(text) else str(rt.get("choice") or "explore_intent")
                         return {
                             "decision": decision,
                             "confidence": round(conf, 3),
                             "probabilities": probs,
-                            "route": str(rt.get("choice") or "explore_intent"),
+                            "route": route_choice,
                             "choice": str(ck.get("choice") or "none"),
                             "source": "gemini-decision-2",
                         }
@@ -872,6 +901,8 @@ class VoiceRealtimeEngine:
 
         if _STOP_RE.search(text) or _UNDO_RE.search(text) or _APPROVE_RE.search(text) or _REJECT_RE.search(text):
             return {"route": "steer_or_stop", "choice": choice}
+        if _CAPABILITY_RE.search(text):
+            return {"route": "capability_qa", "choice": choice}
         if choice != "none" and self.voice_adapter.status().get("activeProposal"):
             return {"route": "refine_proposal", "choice": choice}
         if _VIEW_RE.search(text):
@@ -902,6 +933,16 @@ class VoiceRealtimeEngine:
                 str(sug.get("utterance") or text),
                 {"route": sug.get("route") or "explore_intent", "choice": sug.get("choice") or "none"},
             )
+
+        if route == "capability_qa" or _CAPABILITY_RE.search(text):
+            return {
+                "ok": True,
+                "mode": "sync",
+                "spokenSummary": (
+                    "我是 GameCraft 语音助手：可以动嘴帮你实时调光影氛围、抓拍或切换 Studio 实机和画布、"
+                    "框选建模部位、生成 A/B/C 方案，也能直接派发写代码、建图和自进化任务。"
+                ),
+            }
 
         # Call VoiceAdapter marked as builtin so it doesn't self-suppress built-in mic!
         self.voice_adapter.touch_client(client_name="GameCraft 内置语音", transport="ws", client_id="builtin:island", builtin=True)
@@ -1301,6 +1342,8 @@ class VoiceRealtimeEngine:
             return True
         if route == "refine_proposal" and choice != "none" and len(text) <= 18 and not _COMMIT_RE.search(text):
             return True
+        if route == "capability_qa":
+            return True
         if route == "accept_suggestion":
             return True
         return False
@@ -1395,6 +1438,8 @@ class VoiceRealtimeEngine:
             "setup": {
                 "model": model_name,
                 "generationConfig": {"responseModalities": ["AUDIO"]},
+                "inputAudioTranscription": {},
+                "outputAudioTranscription": {},
                 "systemInstruction": {"parts": [{"text": system_inst}]},
                 "tools": [{"functionDeclarations": fn_decls}],
             }
@@ -1419,7 +1464,16 @@ class VoiceRealtimeEngine:
             }
             for f in fn_decls
         ]
-        create_payload = {
+        ws_base = base.replace("https://", "wss://").replace("http://", "ws://")
+        ws_url = f"{ws_base}/v1beta/interactions/live?key={api_key}"
+        ws_live = await websockets.connect(
+            ws_url,
+            proxy=use_proxy,
+            open_timeout=6,
+            max_size=8 * 1024 * 1024,
+        )
+        create_ev = {
+            "event_type": "interaction.create",
             "model": model,
             "store": False,
             "system_instruction": system_inst,
@@ -1429,27 +1483,17 @@ class VoiceRealtimeEngine:
                 "audio_config": {"input_stream": "audio/pcm;rate=16000"},
             },
         }
-        async with create_async_http_client(self.config_store.load().get("network"), timeout=12.0) as client:
-            resp = await client.post(
-                f"{base}/v1beta/interactions",
-                params={"key": api_key},
-                json=create_payload,
-            )
-            if resp.status_code >= 400:
-                raise RuntimeError(f"Live Interactions HTTP {resp.status_code}: {resp.text[:240]}")
-            data = resp.json()
-            interaction_id = str(data.get("id") or data.get("interaction_id") or "")
-            if not interaction_id:
-                raise RuntimeError("Live Interactions API did not return interaction id")
-
-        ws_base = base.replace("https://", "wss://").replace("http://", "ws://")
-        ws_url = f"{ws_base}/v1beta/interactions/live?key={api_key}&interaction_id={interaction_id}"
-        ws_live = await websockets.connect(
-            ws_url,
-            proxy=use_proxy,
-            open_timeout=12,
-            max_size=8 * 1024 * 1024,
-        )
+        await ws_live.send(json.dumps(create_ev))
+        raw_ack = await asyncio.wait_for(ws_live.recv(), timeout=6.0)
+        ack_txt = raw_ack.decode("utf-8", errors="replace") if isinstance(raw_ack, (bytes, bytearray)) else str(raw_ack)
+        ack = json.loads(ack_txt)
+        if ack.get("event_type") == "error" or ack.get("error"):
+            try:
+                await ws_live.close()
+            except Exception:
+                pass
+            raise RuntimeError(f"Live Interactions error: {json.dumps(ack, ensure_ascii=False)[:240]}")
+        interaction_id = str(ack.get("interaction_id") or ack.get("id") or "")
         return ws_live, interaction_id
 
     async def _connect_with_key_rotation(
@@ -1495,11 +1539,11 @@ class VoiceRealtimeEngine:
                     ws_live = await websockets.connect(
                         live_url,
                         proxy=use_proxy,
-                        open_timeout=10,
+                        open_timeout=6,
                         max_size=8 * 1024 * 1024,
                     )
                     await ws_live.send(json.dumps(setup_msg))
-                    await asyncio.wait_for(ws_live.recv(), timeout=10.0)
+                    await asyncio.wait_for(ws_live.recv(), timeout=6.0)
                     inter_id = ""
                     proto = "bidi"
 
@@ -1510,7 +1554,10 @@ class VoiceRealtimeEngine:
                     msg = f"已自动切换至 Key #{kidx + 1} · {model}"
                     self._fallback_notice = msg
                     self._fallback_notice_ts = time.time()
-                    await send_ws({"type": "live_fallback", "message": msg, "model": model, "keyIndex": kidx + 1})
+                    try:
+                        await send_ws({"type": "live_fallback", "message": msg, "model": model, "keyIndex": kidx + 1})
+                    except Exception:
+                        pass
                 return (ws_live, proto, model, kidx, inter_id)
             except Exception as exc:
                 last_err = str(exc)
@@ -1525,7 +1572,10 @@ class VoiceRealtimeEngine:
 
         self._fallback_notice = f"云端 Live 暂不可用（{last_err[:60]}），已无感切回本地零额度语音"
         self._fallback_notice_ts = time.time()
-        await send_ws({"type": "live_fallback", "message": self._fallback_notice, "model": "local_hybrid"})
+        try:
+            await send_ws({"type": "live_fallback", "message": self._fallback_notice, "model": "local_hybrid"})
+        except Exception:
+            pass
         return None
 
     async def _maybe_push_live_viewport_frame(
@@ -1558,7 +1608,7 @@ class VoiceRealtimeEngine:
                 await ws_live.send(
                     json.dumps(
                         {
-                            "type": "input.video.append",
+                            "event_type": "input.video.append",
                             "data": b64,
                             "mime_type": "image/jpeg",
                         }
@@ -1578,6 +1628,234 @@ class VoiceRealtimeEngine:
             self._last_vision_frame_id = fid
         except Exception:
             pass
+
+    async def _send_live_audio_chunk(self, ws_live: Any, proto: str, chunk: bytes) -> None:
+        b64 = base64.b64encode(chunk).decode("ascii")
+        if proto == "interactions":
+            await ws_live.send(json.dumps({"event_type": "input.audio.append", "data": b64}))
+        else:
+            await ws_live.send(
+                json.dumps({"realtimeInput": {"mediaChunks": [{"mimeType": "audio/pcm;rate=16000", "data": b64}]}})
+            )
+
+    async def _send_live_text_turn(self, ws_live: Any, proto: str, text: str) -> bool:
+        if proto != "bidi" or not text:
+            return False
+        await ws_live.send(
+            json.dumps(
+                {
+                    "clientContent": {
+                        "turns": [{"role": "user", "parts": [{"text": text}]}],
+                        "turnComplete": True,
+                    }
+                }
+            )
+        )
+        return True
+
+    async def _close_live_ws(self, ws_live: Any, proto: str) -> None:
+        try:
+            if proto == "interactions":
+                await asyncio.wait_for(ws_live.send(json.dumps({"event_type": "interaction.complete"})), timeout=0.4)
+        except Exception:
+            pass
+        try:
+            await asyncio.wait_for(ws_live.close(), timeout=0.6)
+        except Exception:
+            pass
+
+    async def _send_local_spoken_reply(
+        self,
+        utterance: str,
+        verdict: dict[str, Any],
+        settings: dict[str, Any],
+        send_ws: Any,
+        *,
+        fast_lane: bool = False,
+        fallback_local: bool = False,
+    ) -> dict[str, Any]:
+        res = await self.execute_routed_utterance(utterance, verdict)
+        spoken = sanitize_spoken_summary(str(res.get("spokenSummary") or "已处理完成。"))
+        self._last_ai_spoke_at = time.time()
+        await send_ws(
+            {
+                "type": "reply",
+                "fastLane": fast_lane,
+                "fallbackLocal": fallback_local,
+                "spokenSummary": spoken,
+                "result": res,
+                "verdict": verdict,
+            }
+        )
+        if settings.get("ttsEnabled", True) and spoken:
+            mp3_b64 = await self.synthesize_edge_tts_b64(spoken)
+            if mp3_b64:
+                await send_ws({"type": "tts_audio", "mime": "audio/mpeg", "data": mp3_b64, "text": spoken})
+        await self._emit_ui({"type": "voice_live_status", "live": self.status()})
+        return res
+
+    async def _handle_live_upstream_payload(
+        self,
+        payload: dict[str, Any],
+        *,
+        ws_live: Any,
+        proto: str,
+        active_model: str,
+        kidx: int,
+        settings: dict[str, Any],
+        send_ws: Any,
+        client_name: str,
+        client_id: str,
+        refresh_hot: bool = False,
+    ) -> None:
+        ev_type = str(payload.get("event_type") or payload.get("type") or "")
+        if ev_type == "error":
+            err_msg = str(payload.get("error") or payload.get("message") or payload)
+            if _is_rate_limit_error(err_msg):
+                self._mark_key_model_limited(kidx, active_model, f"Key #{kidx + 1} 限流，下次发言自动切 Key")
+            return
+        if ev_type in ("output.audio.append", "output.audio.delta", "output.audio") and payload.get("data"):
+            self._last_ai_spoke_at = time.time()
+            if refresh_hot:
+                self._hot_until = time.monotonic() + _hot_window_for_model(active_model)
+            await send_ws({"type": "pcm24_audio", "mime": "audio/pcm;rate=24000", "data": payload["data"]})
+            return
+        if ev_type == "output.transcript.start":
+            tid = str(payload.get("transcript_id") or "")
+            src = str(payload.get("source") or "model").lower()
+            if tid:
+                if len(self._live_transcript_sources) > 64:
+                    self._live_transcript_sources.clear()
+                self._live_transcript_sources[tid] = src
+            return
+        if ev_type == "output.transcript.delta":
+            txt_delta = str(payload.get("text") or payload.get("delta") or "")
+            if txt_delta:
+                tid = str(payload.get("transcript_id") or "")
+                src = self._live_transcript_sources.get(tid, "model")
+                if src == "user":
+                    await send_ws(
+                        {"type": "transcript", "speaker": "owner", "text": txt_delta, "decision": "execute", "liveInput": True, "append": True}
+                    )
+                else:
+                    if refresh_hot:
+                        self._hot_until = time.monotonic() + _hot_window_for_model(active_model)
+                    await send_ws({"type": "ai_transcript", "text": txt_delta, "append": True, "model": active_model})
+            return
+        if ev_type == "output.transcript.end":
+            tid = str(payload.get("transcript_id") or "")
+            if self._live_transcript_sources.get(tid, "model") != "user":
+                await send_ws({"type": "ai_transcript_done"})
+            return
+        if ev_type in ("output.text.delta", "output.text", "output.audio_transcript.delta", "output.audio_transcript"):
+            out_txt = str(payload.get("delta") or payload.get("text") or "")
+            if out_txt:
+                if refresh_hot:
+                    self._hot_until = time.monotonic() + _hot_window_for_model(active_model)
+                await send_ws({"type": "ai_transcript", "text": out_txt, "append": True, "model": active_model})
+            return
+        if ev_type in ("input.audio_transcript.delta", "input.audio_transcript", "input.transcript"):
+            in_txt = str(payload.get("delta") or payload.get("text") or "")
+            if in_txt:
+                await send_ws(
+                    {"type": "transcript", "speaker": "owner", "text": in_txt, "decision": "execute", "liveInput": True, "append": True}
+                )
+            return
+        if ev_type == "output.interrupted":
+            await send_ws({"type": "interrupted"})
+            return
+        if ev_type in ("turn.complete", "output.done", "output.audio.end"):
+            await send_ws({"type": "ai_transcript_done"})
+            return
+        if ev_type == "interaction.status_update" and payload.get("status") == "completed":
+            await send_ws({"type": "ai_transcript_done"})
+            return
+        if ev_type == "function_call":
+            if refresh_hot:
+                self._hot_until = time.monotonic() + _hot_window_for_model(active_model)
+            fc_id = str(payload.get("call_id") or payload.get("id") or "")
+            fc_name = str(payload.get("name") or "")
+            fc_args = payload.get("arguments") if isinstance(payload.get("arguments"), dict) else {}
+            if fc_name == "voice_noop_ignore":
+                await ws_live.send(json.dumps({"event_type": "function_result", "call_id": fc_id, "result": {"ignored": True}}))
+                return
+            self.voice_adapter.touch_client(client_name=client_name, transport="ws", client_id=client_id, builtin=True)
+            res = await self.voice_adapter.call_tool(fc_name, fc_args, client_name=client_name, transport="ws", client_id=client_id)
+            res.pop("_mcpImageBase64", None)
+            res.pop("_mcpImageMime", None)
+            await ws_live.send(json.dumps({"event_type": "function_result", "call_id": fc_id, "result": res}))
+            await send_ws({"type": "tool_executed", "tool": fc_name, "result": res})
+            await self._maybe_push_live_viewport_frame(ws_live, proto, settings, force=True)
+            return
+
+        sc = payload.get("serverContent")
+        if isinstance(sc, dict):
+            if sc.get("interrupted"):
+                await send_ws({"type": "interrupted"})
+            in_tr = sc.get("inputTranscription")
+            if isinstance(in_tr, dict) and in_tr.get("text"):
+                await send_ws(
+                    {
+                        "type": "transcript",
+                        "speaker": "owner",
+                        "text": str(in_tr["text"]),
+                        "decision": "execute",
+                        "liveInput": True,
+                        "append": True,
+                    }
+                )
+            out_tr = sc.get("outputTranscription")
+            has_out_tr = False
+            if isinstance(out_tr, dict) and out_tr.get("text"):
+                has_out_tr = True
+                if refresh_hot:
+                    self._hot_until = time.monotonic() + _hot_window_for_model(active_model)
+                await send_ws({"type": "ai_transcript", "text": str(out_tr["text"]), "append": True, "model": active_model})
+            mt = sc.get("modelTurn")
+            if isinstance(mt, dict):
+                for part in mt.get("parts") or []:
+                    if not isinstance(part, dict):
+                        continue
+                    inl = part.get("inlineData")
+                    if isinstance(inl, dict) and inl.get("data"):
+                        self._last_ai_spoke_at = time.time()
+                        if refresh_hot:
+                            self._hot_until = time.monotonic() + _hot_window_for_model(active_model)
+                        await send_ws(
+                            {
+                                "type": "pcm24_audio",
+                                "mime": inl.get("mimeType") or "audio/pcm;rate=24000",
+                                "data": inl["data"],
+                            }
+                        )
+                    if not has_out_tr and part.get("text") and not part.get("thought"):
+                        if refresh_hot:
+                            self._hot_until = time.monotonic() + _hot_window_for_model(active_model)
+                        await send_ws({"type": "ai_transcript", "text": str(part["text"]), "append": True, "model": active_model})
+            if sc.get("turnComplete") or sc.get("generationComplete"):
+                await send_ws({"type": "ai_transcript_done"})
+
+        tc = payload.get("toolCall")
+        if isinstance(tc, dict):
+            if refresh_hot:
+                self._hot_until = time.monotonic() + _hot_window_for_model(active_model)
+            fresps = []
+            for fc in tc.get("functionCalls") or []:
+                fc_id = str(fc.get("id") or "")
+                fc_name = str(fc.get("name") or "")
+                fc_args = fc.get("args") if isinstance(fc.get("args"), dict) else {}
+                if fc_name == "voice_noop_ignore":
+                    fresps.append({"id": fc_id, "name": fc_name, "response": {"ignored": True}})
+                    continue
+                self.voice_adapter.touch_client(client_name=client_name, transport="ws", client_id=client_id, builtin=True)
+                res = await self.voice_adapter.call_tool(fc_name, fc_args, client_name=client_name, transport="ws", client_id=client_id)
+                res.pop("_mcpImageBase64", None)
+                res.pop("_mcpImageMime", None)
+                fresps.append({"id": fc_id, "name": fc_name, "response": res})
+                await send_ws({"type": "tool_executed", "tool": fc_name, "result": res})
+            if fresps:
+                await ws_live.send(json.dumps({"toolResponse": {"functionResponses": fresps}}))
+                await self._maybe_push_live_viewport_frame(ws_live, proto, settings, force=True)
 
     async def _run_fusion_auto_bridge(self, websocket: Any, settings: dict[str, Any]) -> None:
         """Fused Super-Engine:
@@ -1635,37 +1913,26 @@ class VoiceRealtimeEngine:
                 await _set_gate("guarding", 0.0)
                 await _send({"type": "hot_window_closed", "reason": reason})
             if ws_live is not None:
-                async def _bg_close(conn: Any, pr: str) -> None:
-                    try:
-                        if pr == "interactions":
-                            await asyncio.wait_for(conn.send(json.dumps({"type": "interaction.complete"})), timeout=0.4)
-                    except Exception:
-                        pass
-                    try:
-                        await asyncio.wait_for(conn.close(), timeout=0.6)
-                    except Exception:
-                        pass
+                asyncio.create_task(self._close_live_ws(ws_live, proto_closing), name="GAS-FusionLiveClose")
 
-                asyncio.create_task(_bg_close(ws_live, proto_closing), name="GAS-FusionLiveClose")
-
-        async def _open_hot_live(opening_utterance: str = "") -> bool:
+        async def _open_hot_live(opening_utterance: str = "", opening_pcm: bytes = b"") -> bool:
             nonlocal gws, gws_reader_task, gws_proto, gws_model, gws_key_idx
             if gws is not None:
                 win_sec = _hot_window_for_model(gws_model)
                 self._hot_until = time.monotonic() + win_sec
                 await self._maybe_push_live_viewport_frame(gws, gws_proto, settings)
-                if opening_utterance and gws_proto == "bidi":
+                if opening_pcm and gws_proto == "interactions":
                     try:
-                        await gws.send(
-                            json.dumps(
-                                {
-                                    "clientContent": {
-                                        "turns": [{"role": "user", "parts": [{"text": opening_utterance}]}],
-                                        "turnComplete": True,
-                                    }
-                                }
-                            )
-                        )
+                        for off in range(0, len(opening_pcm), 3200):
+                            await self._send_live_audio_chunk(gws, gws_proto, opening_pcm[off : off + 3200])
+                        for _ in range(12):
+                            await self._send_live_audio_chunk(gws, gws_proto, b"\x00" * 3200)
+                    except Exception:
+                        await _close_hot_live("send_error")
+                        return False
+                elif opening_utterance and gws_proto == "bidi":
+                    try:
+                        await self._send_live_text_turn(gws, gws_proto, opening_utterance)
                     except Exception:
                         await _close_hot_live("send_error")
                         return False
@@ -1702,99 +1969,18 @@ class VoiceRealtimeEngine:
                             payload = json.loads(txt)
                         except ValueError:
                             continue
-
-                        # Handle Live Interactions API error / audio / tool events
-                        ev_type = str(payload.get("type") or "")
-                        if ev_type == "error":
-                            err_msg = str(payload.get("error") or payload.get("message") or payload)
-                            if _is_rate_limit_error(err_msg):
-                                self._mark_key_model_limited(kidx, active_model, f"Key #{kidx + 1} 限流，下次发言自动切 Key")
-                            continue
-                        if ev_type in ("output.audio.delta", "output.audio") and payload.get("data"):
-                            self._last_ai_spoke_at = time.time()
-                            self._hot_until = time.monotonic() + _hot_window_for_model(active_model)
-                            await _send({"type": "pcm24_audio", "mime": "audio/pcm;rate=24000", "data": payload["data"]})
-                            continue
-                        if ev_type == "output.interrupted":
-                            await _send({"type": "interrupted"})
-                            continue
-                        if ev_type == "function_call":
-                            self._hot_until = time.monotonic() + _hot_window_for_model(active_model)
-                            fc_id = str(payload.get("call_id") or payload.get("id") or "")
-                            fc_name = str(payload.get("name") or "")
-                            fc_args = payload.get("arguments") if isinstance(payload.get("arguments"), dict) else {}
-                            if fc_name == "voice_noop_ignore":
-                                await ws_live.send(json.dumps({"type": "function_result", "call_id": fc_id, "result": {"ignored": True}}))
-                                continue
-                            self.voice_adapter.touch_client(
-                                client_name="GameCraft 融合语音",
-                                transport="ws",
-                                client_id="builtin:fusion",
-                                builtin=True,
-                            )
-                            res = await self.voice_adapter.call_tool(
-                                fc_name,
-                                fc_args,
-                                client_name="GameCraft 融合语音",
-                                transport="ws",
-                                client_id="builtin:fusion",
-                            )
-                            res.pop("_mcpImageBase64", None)
-                            res.pop("_mcpImageMime", None)
-                            await ws_live.send(json.dumps({"type": "function_result", "call_id": fc_id, "result": res}))
-                            await _send({"type": "tool_executed", "tool": fc_name, "result": res})
-                            await self._maybe_push_live_viewport_frame(ws_live, proto, settings, force=True)
-                            continue
-
-                        sc = payload.get("serverContent")
-                        if isinstance(sc, dict):
-                            if sc.get("interrupted"):
-                                await _send({"type": "interrupted"})
-                            mt = sc.get("modelTurn")
-                            if isinstance(mt, dict):
-                                for part in mt.get("parts") or []:
-                                    inl = part.get("inlineData") if isinstance(part, dict) else None
-                                    if isinstance(inl, dict) and inl.get("data"):
-                                        self._last_ai_spoke_at = time.time()
-                                        self._hot_until = time.monotonic() + _hot_window_for_model(active_model)
-                                        await _send(
-                                            {
-                                                "type": "pcm24_audio",
-                                                "mime": inl.get("mimeType") or "audio/pcm;rate=24000",
-                                                "data": inl["data"],
-                                            }
-                                        )
-                        tc = payload.get("toolCall")
-                        if isinstance(tc, dict):
-                            self._hot_until = time.monotonic() + _hot_window_for_model(active_model)
-                            fresps = []
-                            for fc in tc.get("functionCalls") or []:
-                                fc_id = str(fc.get("id") or "")
-                                fc_name = str(fc.get("name") or "")
-                                fc_args = fc.get("args") if isinstance(fc.get("args"), dict) else {}
-                                if fc_name == "voice_noop_ignore":
-                                    fresps.append({"id": fc_id, "name": fc_name, "response": {"ignored": True}})
-                                    continue
-                                self.voice_adapter.touch_client(
-                                    client_name="GameCraft 融合语音",
-                                    transport="ws",
-                                    client_id="builtin:fusion",
-                                    builtin=True,
-                                )
-                                res = await self.voice_adapter.call_tool(
-                                    fc_name,
-                                    fc_args,
-                                    client_name="GameCraft 融合语音",
-                                    transport="ws",
-                                    client_id="builtin:fusion",
-                                )
-                                res.pop("_mcpImageBase64", None)
-                                res.pop("_mcpImageMime", None)
-                                fresps.append({"id": fc_id, "name": fc_name, "response": res})
-                                await _send({"type": "tool_executed", "tool": fc_name, "result": res})
-                            if fresps:
-                                await ws_live.send(json.dumps({"toolResponse": {"functionResponses": fresps}}))
-                                await self._maybe_push_live_viewport_frame(ws_live, proto, settings, force=True)
+                        await self._handle_live_upstream_payload(
+                            payload,
+                            ws_live=ws_live,
+                            proto=proto,
+                            active_model=active_model,
+                            kidx=kidx,
+                            settings=settings,
+                            send_ws=_send,
+                            client_name="GameCraft 融合语音",
+                            client_id="builtin:fusion",
+                            refresh_hot=True,
+                        )
                 except asyncio.CancelledError:
                     pass
                 except Exception as exc:
@@ -1803,18 +1989,18 @@ class VoiceRealtimeEngine:
                     await _close_hot_live("upstream_closed")
 
             gws_reader_task = asyncio.create_task(_read_gemini(), name="GAS-FusionLiveReader")
-            if opening_utterance and proto == "bidi":
+            if opening_pcm and proto == "interactions":
                 try:
-                    await ws_live.send(
-                        json.dumps(
-                            {
-                                "clientContent": {
-                                    "turns": [{"role": "user", "parts": [{"text": opening_utterance}]}],
-                                    "turnComplete": True,
-                                }
-                            }
-                        )
-                    )
+                    for off in range(0, len(opening_pcm), 3200):
+                        await self._send_live_audio_chunk(ws_live, proto, opening_pcm[off : off + 3200])
+                    for _ in range(12):
+                        await self._send_live_audio_chunk(ws_live, proto, b"\x00" * 3200)
+                except Exception:
+                    await _close_hot_live("opening_send_err")
+                    return False
+            elif opening_utterance and proto == "bidi":
+                try:
+                    await self._send_live_text_turn(ws_live, proto, opening_utterance)
                 except Exception:
                     await _close_hot_live("opening_send_err")
                     return False
@@ -1832,7 +2018,14 @@ class VoiceRealtimeEngine:
             except asyncio.CancelledError:
                 pass
 
-        async def _handle_guarded_utterance(text: str, speaker: str, sim: float, emotion: str, force_addressed: bool) -> None:
+        async def _handle_guarded_utterance(
+            text: str,
+            speaker: str,
+            sim: float,
+            emotion: str,
+            force_addressed: bool,
+            opening_pcm: bytes = b"",
+        ) -> None:
             clean = (text or "").strip()
             if not clean:
                 return
@@ -1885,30 +2078,16 @@ class VoiceRealtimeEngine:
 
             # Fast Lane (<0.4s local execution for stop / undo / quick pick / view switch)
             if self._is_instant_hot_command(clean, verdict):
-                res = await self.execute_routed_utterance(clean, verdict)
-                spoken = sanitize_spoken_summary(str(res.get("spokenSummary") or "已处理完成。"))
-                self._last_ai_spoke_at = time.time()
-                await _send({"type": "reply", "fastLane": True, "spokenSummary": spoken, "result": res, "verdict": verdict})
-                if settings.get("ttsEnabled", True) and spoken:
-                    mp3_b64 = await self.synthesize_edge_tts_b64(spoken)
-                    if mp3_b64:
-                        await _send({"type": "tts_audio", "mime": "audio/mpeg", "data": mp3_b64, "text": spoken})
-                await self._emit_ui({"type": "voice_live_status", "live": self.status()})
+                await self._send_local_spoken_reply(clean, verdict, settings, _send, fast_lane=True)
                 return
 
             # Full-Duplex Hot Lane -> Open Gemini 4 Live + 20s zero-lag direct audio window!
-            opened = await _open_hot_live(opening_utterance=clean)
+            opened = await _open_hot_live(opening_utterance=clean, opening_pcm=opening_pcm)
             if not opened:
-                # Graceful automatic fallback to local 9-primitive + Edge-TTS if cloud Live unreachable
-                res = await self.execute_routed_utterance(clean, verdict)
-                spoken = sanitize_spoken_summary(str(res.get("spokenSummary") or "已处理完成。"))
-                self._last_ai_spoke_at = time.time()
-                await _send({"type": "reply", "fallbackLocal": True, "spokenSummary": spoken, "result": res, "verdict": verdict})
-                if settings.get("ttsEnabled", True) and spoken:
-                    mp3_b64 = await self.synthesize_edge_tts_b64(spoken)
-                    if mp3_b64:
-                        await _send({"type": "tts_audio", "mime": "audio/mpeg", "data": mp3_b64, "text": spoken})
-                await self._emit_ui({"type": "voice_live_status", "live": self.status()})
+                await self._send_local_spoken_reply(clean, verdict, settings, _send, fallback_local=True)
+            elif gws_proto == "interactions" and not opening_pcm:
+                # Live Interactions API rejects discrete text turns, so answer text_sim immediately via routed reply
+                await self._send_local_spoken_reply(clean, verdict, settings, _send, fast_lane=True)
 
         async def _flush_guarded_pcm(force_addressed: bool) -> None:
             nonlocal in_speech, silence_frames, speech_frames
@@ -1927,7 +2106,9 @@ class VoiceRealtimeEngine:
                 return
             text, emotion, _ = await self.transcribe_pcm(raw)
             if text:
-                await _handle_guarded_utterance(text, speaker, sim, emotion, force_addressed)
+                await _handle_guarded_utterance(text, speaker, sim, emotion, force_addressed, opening_pcm=raw)
+            elif self._last_asr_error:
+                await _send({"type": "asr_empty", "error": self._last_asr_error})
 
         hot_pre_roll: deque[bytes] = deque(maxlen=4)
         guard_pre_roll: deque[bytes] = deque(maxlen=4)
@@ -1977,13 +2158,7 @@ class VoiceRealtimeEngine:
                         if chunks_to_send:
                             try:
                                 for chunk in chunks_to_send:
-                                    b64 = base64.b64encode(chunk).decode("ascii")
-                                    if gws_proto == "interactions":
-                                        await gws.send(json.dumps({"type": "input.audio.append", "data": b64}))
-                                    else:
-                                        await gws.send(
-                                            json.dumps({"realtimeInput": {"mediaChunks": [{"mimeType": "audio/pcm;rate=16000", "data": b64}]}})
-                                        )
+                                    await self._send_live_audio_chunk(gws, gws_proto, chunk)
                             except Exception:
                                 await _close_hot_live("stream_send_error")
                         continue
@@ -2057,7 +2232,12 @@ class VoiceRealtimeEngine:
                             await _close_hot_live("bystander_voiceprint_detected")
                             await _send({"type": "transcript", "speaker": "other", "text": sim_text, "decision": "ignore", "reason": "旁人介入已自动收闸"})
                         else:
-                            await _open_hot_live(opening_utterance=sim_text)
+                            await _send({"type": "transcript", "speaker": "owner", "text": sim_text, "decision": "execute", "gateSource": "hot_text_sim"})
+                            if gws_proto == "interactions":
+                                verdict = await self.evaluate_ambient_gate(sim_text, force_addressed=True)
+                                await self._send_local_spoken_reply(sim_text, verdict, settings, _send, fast_lane=True)
+                            else:
+                                await _open_hot_live(opening_utterance=sim_text)
                     else:
                         await _handle_guarded_utterance(
                             sim_text,
@@ -2099,6 +2279,8 @@ class VoiceRealtimeEngine:
             speaker, sim = await self.identify_speaker(raw)
             text, emotion, asr_backend = await self.transcribe_pcm(raw)
             if not text:
+                if self._last_asr_error:
+                    await _send({"type": "asr_empty", "error": self._last_asr_error})
                 return
             await self.process_local_utterance(
                 text=text,
@@ -2236,31 +2418,23 @@ class VoiceRealtimeEngine:
                             live_pre_roll.append(raw_bytes)
                             chunks_d = []
                         for chunk in chunks_d:
-                            b64 = base64.b64encode(chunk).decode("ascii")
-                            if proto == "interactions":
-                                await gws.send(json.dumps({"type": "input.audio.append", "data": b64}))
-                            else:
-                                await gws.send(
-                                    json.dumps({"realtimeInput": {"mediaChunks": [{"mimeType": "audio/pcm;rate=16000", "data": b64}]}})
-                                )
+                            await self._send_live_audio_chunk(gws, proto, chunk)
                     elif msg.get("text"):
                         try:
                             data = json.loads(msg["text"])
                         except ValueError:
                             continue
                         if data.get("type") == "text_sim" and data.get("text"):
+                            sim_text = str(data["text"])
                             await self._maybe_push_live_viewport_frame(gws, proto, settings, force=True)
+                            await websocket.send_json(
+                                {"type": "transcript", "speaker": "owner", "text": sim_text, "decision": "execute", "gateSource": "live_text_sim"}
+                            )
                             if proto == "bidi":
-                                await gws.send(
-                                    json.dumps(
-                                        {
-                                            "clientContent": {
-                                                "turns": [{"role": "user", "parts": [{"text": str(data["text"])}]}],
-                                                "turnComplete": True,
-                                            }
-                                        }
-                                    )
-                                )
+                                await self._send_live_text_turn(gws, proto, sim_text)
+                            else:
+                                verdict = await self.evaluate_ambient_gate(sim_text, force_addressed=True)
+                                await self._send_local_spoken_reply(sim_text, verdict, settings, websocket.send_json, fast_lane=True)
                         elif data.get("type") == "ping":
                             await websocket.send_json({"type": "pong"})
 
@@ -2271,100 +2445,18 @@ class VoiceRealtimeEngine:
                         payload = json.loads(txt)
                     except ValueError:
                         continue
-
-                    ev_type = str(payload.get("type") or "")
-                    if ev_type == "error":
-                        err_msg = str(payload.get("error") or payload.get("message") or payload)
-                        if _is_rate_limit_error(err_msg):
-                            self._mark_key_model_limited(kidx, active_model, f"Key #{kidx + 1} 触发限流，已自动切换")
-                        continue
-                    if ev_type in ("output.audio.delta", "output.audio") and payload.get("data"):
-                        self._last_ai_spoke_at = time.time()
-                        await websocket.send_json(
-                            {"type": "pcm24_audio", "mime": "audio/pcm;rate=24000", "data": payload["data"]}
-                        )
-                        continue
-                    if ev_type == "output.interrupted":
-                        await websocket.send_json({"type": "interrupted"})
-                        continue
-                    if ev_type == "function_call":
-                        fc_id = str(payload.get("call_id") or payload.get("id") or "")
-                        fc_name = str(payload.get("name") or "")
-                        fc_args = payload.get("arguments") if isinstance(payload.get("arguments"), dict) else {}
-                        if fc_name == "voice_noop_ignore":
-                            await gws.send(json.dumps({"type": "function_result", "call_id": fc_id, "result": {"ignored": True}}))
-                            continue
-                        self.voice_adapter.touch_client(
-                            client_name="Gemini Live 内置",
-                            transport="ws",
-                            client_id="builtin:gemini_live",
-                            builtin=True,
-                        )
-                        res = await self.voice_adapter.call_tool(
-                            fc_name,
-                            fc_args,
-                            client_name="Gemini Live 内置",
-                            transport="ws",
-                            client_id="builtin:gemini_live",
-                        )
-                        res.pop("_mcpImageBase64", None)
-                        res.pop("_mcpImageMime", None)
-                        await gws.send(json.dumps({"type": "function_result", "call_id": fc_id, "result": res}))
-                        await websocket.send_json({"type": "tool_executed", "tool": fc_name, "result": res})
-                        await self._maybe_push_live_viewport_frame(gws, proto, settings, force=True)
-                        continue
-
-                    # 1. Native audio output chunks (24kHz PCM) + barge-in interruption
-                    sc = payload.get("serverContent")
-                    if isinstance(sc, dict):
-                        if sc.get("interrupted"):
-                            await websocket.send_json({"type": "interrupted"})
-                        mt = sc.get("modelTurn")
-                        if isinstance(mt, dict):
-                            for part in mt.get("parts") or []:
-                                inl = part.get("inlineData") if isinstance(part, dict) else None
-                                if isinstance(inl, dict) and inl.get("data"):
-                                    self._last_ai_spoke_at = time.time()
-                                    await websocket.send_json(
-                                        {
-                                            "type": "pcm24_audio",
-                                            "mime": inl.get("mimeType") or "audio/pcm;rate=24000",
-                                            "data": inl["data"],
-                                        }
-                                    )
-
-                    # 2. Native tool calls -> execute Milestone 1 9-primitive VoiceAdapter!
-                    tc = payload.get("toolCall")
-                    if isinstance(tc, dict):
-                        fcalls = tc.get("functionCalls") or []
-                        fresps = []
-                        for fc in fcalls:
-                            fc_id = str(fc.get("id") or "")
-                            fc_name = str(fc.get("name") or "")
-                            fc_args = fc.get("args") if isinstance(fc.get("args"), dict) else {}
-                            if fc_name == "voice_noop_ignore":
-                                fresps.append({"id": fc_id, "name": fc_name, "response": {"ignored": True}})
-                                continue
-                            self.voice_adapter.touch_client(
-                                client_name="Gemini Live 内置",
-                                transport="ws",
-                                client_id="builtin:gemini_live",
-                                builtin=True,
-                            )
-                            res = await self.voice_adapter.call_tool(
-                                fc_name,
-                                fc_args,
-                                client_name="Gemini Live 内置",
-                                transport="ws",
-                                client_id="builtin:gemini_live",
-                            )
-                            res.pop("_mcpImageBase64", None)
-                            res.pop("_mcpImageMime", None)
-                            fresps.append({"id": fc_id, "name": fc_name, "response": res})
-                            await websocket.send_json({"type": "tool_executed", "tool": fc_name, "result": res})
-                        if fresps:
-                            await gws.send(json.dumps({"toolResponse": {"functionResponses": fresps}}))
-                            await self._maybe_push_live_viewport_frame(gws, proto, settings, force=True)
+                    await self._handle_live_upstream_payload(
+                        payload,
+                        ws_live=gws,
+                        proto=proto,
+                        active_model=active_model,
+                        kidx=kidx,
+                        settings=settings,
+                        send_ws=websocket.send_json,
+                        client_name="Gemini Live 内置",
+                        client_id="builtin:gemini_live",
+                        refresh_hot=False,
+                    )
 
             t1 = asyncio.create_task(_client_to_gemini())
             t2 = asyncio.create_task(_gemini_to_client())
@@ -2378,12 +2470,4 @@ class VoiceRealtimeEngine:
                         self._mark_key_model_limited(kidx, active_model, f"Key #{kidx + 1} ({active_model}) 限流，已自动切 Key")
                     raise exc
         finally:
-            try:
-                if proto == "interactions":
-                    await asyncio.wait_for(gws.send(json.dumps({"type": "interaction.complete"})), timeout=0.4)
-            except Exception:
-                pass
-            try:
-                await asyncio.wait_for(gws.close(), timeout=0.6)
-            except Exception:
-                pass
+            await self._close_live_ws(gws, proto)

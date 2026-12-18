@@ -57,6 +57,7 @@ export interface NativeVoiceController {
   pttHeld: boolean;
   enrollingSec: number;
   lastTranscript: VoiceLiveTranscript | null;
+  aiTranscript: string;
   error: string;
   start: () => Promise<void>;
   stop: () => void;
@@ -87,6 +88,7 @@ export function useNativeVoice(opts: {
   const [pttHeld, setPttHeld] = useState(false);
   const [enrollingSec, setEnrollingSec] = useState(0);
   const [lastTranscript, setLastTranscript] = useState<VoiceLiveTranscript | null>(null);
+  const [aiTranscript, setAiTranscript] = useState("");
   const [error, setError] = useState("");
 
   const wsRef = useRef<WebSocket | null>(null);
@@ -99,6 +101,7 @@ export function useNativeVoice(opts: {
   const bargeFramesRef = useRef<number>(0);
   const aiSpeakingRef = useRef<boolean>(false);
   const suppressedRef = useRef<boolean>(false);
+  const aiTurnDoneRef = useRef<boolean>(false);
 
   suppressedRef.current = Boolean(liveStatus?.yieldedToExternal);
 
@@ -216,6 +219,7 @@ export function useNativeVoice(opts: {
     setGateState("idle");
     setHotRemainingSec(0);
     setPttHeld(false);
+    aiTurnDoneRef.current = false;
   }, [stopPlayback]);
 
   // Smooth 1s UI countdown while in 20s Gemini 4 Live hot-duplex window
@@ -242,6 +246,9 @@ export function useNativeVoice(opts: {
       return;
     }
     setError("");
+    setLastTranscript(null);
+    setAiTranscript("");
+    aiTurnDoneRef.current = false;
     setConnecting(true);
 
     try {
@@ -343,7 +350,39 @@ export function useNativeVoice(opts: {
           } else if (msg.type === "vad") {
             setVadSpeaking(Boolean(msg.speaking));
           } else if (msg.type === "transcript") {
-            setLastTranscript(msg);
+            const incoming = String(msg.text || "");
+            if (msg.append && (msg as any).liveInput) {
+              setLastTranscript((prev) =>
+                prev && (prev as any).liveInput
+                  ? { ...prev, ...msg, text: `${prev.text || ""}${incoming}` }
+                  : msg
+              );
+            } else {
+              setLastTranscript(msg);
+              if (msg.decision === "execute" && !(msg as any).liveInput) {
+                aiTurnDoneRef.current = false;
+                setAiTranscript("");
+              }
+            }
+          } else if (msg.type === "ai_transcript") {
+            const chunk = String(msg.text || "");
+            if (chunk) {
+              setError("");
+              if (!msg.append || aiTurnDoneRef.current) {
+                aiTurnDoneRef.current = false;
+                setAiTranscript(chunk);
+              } else {
+                setAiTranscript((prev) => prev + chunk);
+              }
+            }
+          } else if (msg.type === "ai_transcript_done") {
+            aiTurnDoneRef.current = true;
+          } else if (msg.type === "reply") {
+            if (msg.spokenSummary) {
+              setError("");
+              aiTurnDoneRef.current = true;
+              setAiTranscript(String(msg.spokenSummary));
+            }
           } else if (msg.type === "tts_audio" && msg.data) {
             playMp3Base64(String(msg.data));
           } else if (msg.type === "pcm24_audio" && msg.data) {
@@ -358,9 +397,15 @@ export function useNativeVoice(opts: {
             } else {
               onToastRef.current(`Gemini Live 全双工已就绪（${msg.model || "gemini-4-live"}），直接开口即可`);
             }
-          } else if (msg.type === "error" && msg.message) {
-            setError(String(msg.message));
-            onToastRef.current(`实时语音提示：${msg.message}`);
+          } else if (msg.type === "live_fallback" && msg.message) {
+            onToastRef.current(String(msg.message));
+          } else if (msg.type === "asr_empty" && msg.error) {
+            setError(String(msg.error));
+            onToastRef.current(String(msg.error));
+          } else if (msg.type === "error" && (msg.message || msg.error)) {
+            const em = String(msg.message || msg.error);
+            setError(em);
+            onToastRef.current(`实时语音提示：${em}`);
           }
         } catch {}
       };
@@ -496,6 +541,7 @@ export function useNativeVoice(opts: {
     pttHeld,
     enrollingSec,
     lastTranscript,
+    aiTranscript,
     error,
     start,
     stop,

@@ -848,8 +848,46 @@ def main(argv: list[str] | None = None) -> None:
             _cleanup_server_info()
         return
 
+    def _install_macos_media_capture_permission_handler() -> None:
+        """Allow localhost WKWebView origins to capture microphone without WebKit blocking."""
+        if sys.platform != "darwin":
+            return
+        try:
+            import objc  # type: ignore
+            from webview.platforms import cocoa  # type: ignore
+
+            delegate_cls = getattr(getattr(cocoa, "BrowserView", None), "BrowserDelegate", None)
+            if delegate_cls is None or getattr(delegate_cls, "_gas_media_capture_patched", False):
+                return
+
+            def _req_media_capture(self, web_view, origin, frame, media_type, decision_handler):
+                grant = 0
+                try:
+                    host = str(origin.host() or "").lower() if origin is not None else ""
+                    if host in ("127.0.0.1", "localhost", "::1"):
+                        grant = 1
+                except Exception:
+                    grant = 0
+                try:
+                    decision_handler(grant)
+                except Exception:
+                    pass
+
+            sel = objc.selector(
+                _req_media_capture,
+                selector=b"webView:requestMediaCapturePermissionForOrigin:initiatedByFrame:type:decisionHandler:",
+                signature=b"v@:@@@q@?",
+            )
+            objc.classAddMethod(delegate_cls, sel.selector, sel)
+            setattr(delegate_cls, "_gas_media_capture_patched", True)
+        except Exception:
+            pass
+
     try:
         import webview  # type: ignore
+
+        if sys.platform == "darwin":
+            _install_macos_media_capture_permission_handler()
 
         is_win = sys.platform == "win32"
         init_dark = _resolve_initial_dark()

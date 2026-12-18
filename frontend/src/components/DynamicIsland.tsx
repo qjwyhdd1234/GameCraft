@@ -532,6 +532,8 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
   const isHotDuplex = builtinListening && (nativeVoice?.gateState === "hot_duplex" || effEngine === "gemini_live");
   const hotRemSec = nativeVoice?.hotRemainingSec || voiceLiveStatus?.hotRemainingSec || 0;
   const lastLiveTr = nativeVoice?.lastTranscript || voiceLiveStatus?.lastTranscript || null;
+  const aiLiveText = nativeVoice?.aiTranscript || "";
+  const voiceErr = nativeVoice?.error || "";
 
   // Compact status text
   const compactText = isBusy
@@ -1070,6 +1072,23 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
                         </div>
                       )}
 
+                      {voiceErr && (
+                        <div
+                          style={{
+                            fontSize: 10.5,
+                            color: "#fecaca",
+                            background: "rgba(244,63,94,0.14)",
+                            border: "1px solid rgba(244,63,94,0.35)",
+                            borderRadius: 8,
+                            padding: "4px 8px",
+                            marginTop: 4,
+                            wordBreak: "break-word",
+                          }}
+                        >
+                          ⚠️ {voiceErr}
+                        </div>
+                      )}
+
                       {lastLiveTr && (
                         <div className="di-nv-whisper">
                           <span className={`di-nv-tag ${lastLiveTr.decision === "ignore" ? "muted" : lastLiveTr.decision === "suggest" ? "amber" : "ok"}`}>
@@ -1079,10 +1098,19 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
                               ? "闲聊静默"
                               : lastLiveTr.decision === "suggest"
                               ? "无声建议"
-                              : "已执行"}
+                              : "我"}
                           </span>
                           <span className="di-nv-txt" title={lastLiveTr.text}>
                             {lastLiveTr.text}
+                          </span>
+                        </div>
+                      )}
+
+                      {aiLiveText && (
+                        <div className="di-nv-whisper">
+                          <span className="di-nv-tag cyan">AI</span>
+                          <span className="di-nv-txt" title={aiLiveText}>
+                            {aiLiveText}
                           </span>
                         </div>
                       )}
@@ -1491,6 +1519,22 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
           >
             {satellite.icon}
             <span className="mono">{satellite.text}</span>
+          </button>
+        ) : !open && (builtinListening || aiLiveText || voiceErr) && (voiceErr || aiLiveText || lastLiveTr?.text) ? (
+          <button
+            type="button"
+            className={`di-satellite kind-voice-caption ${voiceErr ? "kind-warn" : ""}`}
+            onClick={onToggle}
+            title="点击展开查看完整语音字幕"
+          >
+            <Mic size={11} />
+            <span>
+              {voiceErr
+                ? `语音提示：${voiceErr}`
+                : aiLiveText
+                ? `${lastLiveTr?.text ? `我：${lastLiveTr.text} · ` : ""}AI：${aiLiveText}`
+                : `我：${lastLiveTr?.text}`}
+            </span>
           </button>
         ) : null}
       </div>
