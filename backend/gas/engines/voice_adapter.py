@@ -223,6 +223,42 @@ VOICE_MCP_TOOL_SPECS: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "name": "mycraft_voice_control_ui",
+        "description": "MyCraft Voice Master backdoor: inspect live app UI state or directly control any panel, view, sidebar, settings, toast, or reload without clicking.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["get_state", "ui.set_theme", "ui.apply_overlay", "ui.toggle_overlay", "ui.remove_overlay", "ui.set_layout", "ui.open_settings_tab", "ui.navigate", "ui.toggle_panel", "ui.set_left_view", "ui.toast", "ui.reload"],
+                    "description": "Control action to execute on the MyCraft app.",
+                },
+                "payload": {"type": "object", "description": "Action parameters (e.g. {panel:'settings', open:true} or {tab:'spatial'})."},
+            },
+            "required": ["action"],
+        },
+    },
+    {
+        "name": "mycraft_voice_evolve",
+        "description": "MyCraft L3 self-evolution master tool: discover local models/CLIs, grant user authorization, propose/confirm/cancel self-modifications, check watchdog status, or undo the last change.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["fleet_discover", "authorize", "propose", "confirm", "cancel", "undo", "rollback", "status", "list_overlays", "base_plan", "base_upgrade"],
+                },
+                "request": {"type": "string", "description": "User's self-evolution request when action='propose'."},
+                "title": {"type": "string"},
+                "touched_files": {"type": "array", "items": {"type": "string"}},
+                "proposal_id": {"type": "string"},
+                "policy": {"type": "string", "enum": ["tiered", "confirm_all", "autonomous"]},
+                "allowed_executors": {"type": "array", "items": {"type": "string"}},
+            },
+            "required": ["action"],
+        },
+    },
 ]
 
 
@@ -249,6 +285,8 @@ class VoiceAdapterEngine:
         self._get_mcp_info = get_mcp_info
         self._get_active_session = get_active_session
         self.viewport_stream = viewport_stream
+        self.control_plane: Any = None
+        self.evolution_runner: Any = None
 
         self._clients: dict[str, dict[str, Any]] = {}
         self._ws_subscribers: set[Any] = set()
@@ -556,6 +594,10 @@ class VoiceAdapterEngine:
                 result = await self._tool_request_human(params, caller)
             elif tool_name == "gamecraft_voice_poll_status":
                 result = await self._tool_poll_status(params)
+            elif tool_name == "mycraft_voice_control_ui":
+                result = await self._tool_control_ui(params)
+            elif tool_name == "mycraft_voice_evolve":
+                result = await self._tool_evolve(params)
             else:
                 result = {
                     "ok": False,
@@ -1540,6 +1582,26 @@ class VoiceAdapterEngine:
                 "uiProjection": {"pane": "unchanged"},
             }
 
+        if action == "list_overlays":
+            mgr = getattr(self, "overlay_manager", None)
+            ov = mgr.list_overlays() if mgr else []
+            return {"ok": True, "mode": "sync", "overlays": ov, "spokenSummary": f"当前共有 {len(ov)} 个独立样式外挂。"}
+        if action == "rollback":
+            sid = str(params.get("snapshot_id") or "").strip()
+            if not sid:
+                return {"ok": False, "mode": "sync", "spokenSummary": "请提供需要回滚的快照编号。"}
+            res = cp.watchdog.rollback(sid, reason="语音指令指定回滚", auto=False)
+            return {"ok": True, "mode": "sync", "result": res, "spokenSummary": f"已回滚至快照 {sid}。"}
+        if action in ("base_plan", "base_upgrade"):
+            upg = getattr(self, "base_upgrader", None)
+            if upg is None:
+                return {"ok": False, "mode": "sync", "spokenSummary": "无损地基升级器尚未就绪。"}
+            ref = str(params.get("target_ref") or "github/main")
+            if action == "base_plan":
+                pl = upg.plan_upgrade(ref)
+                return {"ok": bool(pl.get("ok")), "mode": "sync", "plan": pl, "spokenSummary": f"升级预览完成，风险等级 {pl.get('riskLevel', 'low')}，外挂 {pl.get('overlayCount', 0)} 个不受影响。"}
+            res = await asyncio.to_thread(upg.upgrade_base, ref, True)
+            return {"ok": bool(res.get("ok")), "mode": "sync", "result": res, "spokenSummary": "官方地基已无损升级完成。" if res.get("ok") else f"地基升级未通过，已安全回滚：{res.get('error', '')}"}
         if action == "undo":
             if self._tune_baselines:
                 return await self._revert_last_tune_baseline()
@@ -1906,3 +1968,92 @@ class VoiceAdapterEngine:
             )
         except Exception:
             pass
+
+    def bind_evolution(self, control_plane: Any, evolution_runner: Any, overlay_manager: Any = None, base_upgrader: Any = None) -> None:
+        self.control_plane = control_plane
+        self.evolution_runner = evolution_runner
+        self.overlay_manager = overlay_manager
+        self.base_upgrader = base_upgrader
+
+    async def _tool_control_ui(self, params: dict[str, Any]) -> dict[str, Any]:
+        cp = self.control_plane
+        if cp is None:
+            return {"ok": False, "mode": "sync", "spokenSummary": "控制平面尚未就绪。"}
+        action = str(params.get("action") or "").strip()
+        payload = params.get("payload") if isinstance(params.get("payload"), dict) else {}
+        if action == "get_state":
+            st = cp.get_full_state(scan_fleet=False)
+            ui = st.get("ui") or {}
+            return {
+                "ok": True, "mode": "sync", "state": st,
+                "spokenSummary": f"当前视图是 {ui.get('activeView') or '主界面'}，控制通道{'已连接' if ui.get('connected') else '未连接'}。",
+            }
+        if action in ("ui.apply_overlay", "ui.toggle_overlay", "ui.remove_overlay"):
+            mgr = getattr(self, "overlay_manager", None)
+            if mgr is None:
+                return {"ok": False, "mode": "sync", "spokenSummary": "样式外挂管理器尚未就绪。"}
+            oid = str(payload.get("id") or "voice-style").strip()
+            try:
+                if action == "ui.apply_overlay":
+                    entry = mgr.save_overlay(overlay_id=oid, kind="css", content=str(payload.get("css") or payload.get("content") or ""), title=str(payload.get("title") or oid), enabled=bool(payload.get("enabled", True)))
+                    await cp.dispatch_command("ui.reload_overlays", {}, wait_ack=False, source="voice")
+                    return {"ok": True, "mode": "sync", "overlay": entry, "spokenSummary": f"已瞬间应用样式外挂「{entry.get('title') or oid}」。"}
+                if action == "ui.toggle_overlay":
+                    en = bool(payload.get("enabled", True))
+                    entry = mgr.toggle_overlay(oid, en)
+                    await cp.dispatch_command("ui.reload_overlays", {}, wait_ack=False, source="voice")
+                    return {"ok": True, "mode": "sync", "overlay": entry, "spokenSummary": f"已{'启用' if en else '停用'}样式外挂「{oid}」。"}
+                res = mgr.delete_overlay(oid)
+                await cp.dispatch_command("ui.reload_overlays", {}, wait_ack=False, source="voice")
+                return {"ok": True, "mode": "sync", "result": res, "spokenSummary": f"已移除样式外挂「{oid}」。"}
+            except Exception as exc:
+                return {"ok": False, "mode": "sync", "spokenSummary": f"样式外挂操作失败：{exc}"}
+        res = await cp.dispatch_command(action=action, payload=payload, wait_ack=True, source="voice")
+        return {
+            "ok": bool(res.get("ok")), "mode": "sync", "result": res,
+            "spokenSummary": "已为你完成界面操作。" if res.get("ok") else f"界面操作未能执行：{res.get('error', '')}",
+        }
+
+    async def _tool_evolve(self, params: dict[str, Any]) -> dict[str, Any]:
+        cp, runner = self.control_plane, self.evolution_runner
+        if cp is None or runner is None:
+            return {"ok": False, "mode": "sync", "spokenSummary": "自进化引擎尚未就绪。"}
+        action = str(params.get("action") or "").strip()
+        if action == "fleet_discover":
+            fl = cp.fleet.discover(force=True)
+            ids = fl.get("availableIds") or []
+            return {"ok": True, "mode": "sync", "fleet": fl,
+                    "spokenSummary": f"本机检测到 {len(ids)} 个可用执行引擎：{', '.join(ids[:5]) or '暂无'}。"}
+        if action == "authorize":
+            auth = cp.fleet.update_authorization(
+                authorized=True, policy=params.get("policy") or "tiered",
+                allowed_executors=params.get("allowed_executors") if isinstance(params.get("allowed_executors"), list) else None,
+            )
+            return {"ok": True, "mode": "sync", "authorization": auth, "spokenSummary": "已收到你的授权，现在可以帮你操控并升级软件了。"}
+        if action == "status":
+            st = cp.watchdog.get_status()
+            return {"ok": True, "mode": "sync", "status": st, "spokenSummary": f"当前地基版本 {st.get('baseVersion')}，共记录 {st.get('snapshotCount', 0)} 条进化快照。"}
+        if action == "undo":
+            res = await runner.undo_last(reason="语音指令一键撤回")
+            return {"ok": bool(res.get("ok")), "mode": "sync", "result": res, "spokenSummary": "已为你撤回上一次自进化改动。" if res.get("ok") else str(res.get("error", "暂无可撤回的改动。"))}
+        if action in ("confirm", "cancel"):
+            pid = str(params.get("proposal_id") or "").strip()
+            if not pid:
+                pend = next((x for x in runner.list_proposals(limit=10) if x.get("status") == "pending_confirm"), None)
+                pid = pend["proposal_id"] if pend else ""
+            if not pid:
+                return {"ok": False, "mode": "sync", "spokenSummary": "当前没有等待确认的升级方案。"}
+            res = await runner.confirm(pid, wait=False) if action == "confirm" else runner.cancel(pid)
+            msg = "好的，已打好快照并开始执行升级。" if action == "confirm" else "已取消这次升级方案。"
+            return {"ok": bool(res.get("ok")), "mode": "sync", "result": res, "spokenSummary": msg if res.get("ok") else str(res.get("error", ""))}
+        if action == "propose":
+            res = await runner.propose(
+                request=str(params.get("request") or ""),
+                touched_files=params.get("touched_files") if isinstance(params.get("touched_files"), list) else [],
+                title=str(params.get("title") or ""),
+                source="voice",
+            )
+            prop = res.get("proposal") or {}
+            spoken = prop.get("spoken_summary") or res.get("reason") or res.get("error") or "已处理自进化请求。"
+            return {"ok": bool(res.get("ok")), "mode": "sync", "result": res, "spokenSummary": sanitize_spoken_summary(spoken)}
+        return {"ok": False, "mode": "sync", "spokenSummary": f"不支持的自进化操作：{action}"}

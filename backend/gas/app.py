@@ -613,6 +613,12 @@ def create_app(
                     bg_tunnel_task = asyncio.create_task(_bg_start_tunnel(), name="GAS-McpAutoStartTunnel")
         except Exception:
             pass
+        try:
+            wd = getattr(_app.state, "evolution_watchdog", None)
+            if wd is not None:
+                wd.check_and_recover_on_startup()
+        except Exception:
+            pass
         yield
         if bg_tunnel_task and not bg_tunnel_task.done():
             bg_tunnel_task.cancel()
@@ -4045,6 +4051,52 @@ def create_app(
             return res
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc))
+
+    # MyCraft Phase 1: Immutable Evolution Watchdog, Local Fleet Discovery & Voice Control Plane
+    from .engines.control_plane import ControlPlaneHub, register_control_plane_routes
+    from .engines.evolution_watchdog import EvolutionWatchdog, resolve_evolution_source_root
+    from .engines.local_fleet import LocalFleetManager
+
+    _evo_cfg = cfg_store.load()
+    _evo_cfg_root = str((_evo_cfg.model_dump() if hasattr(_evo_cfg, "model_dump") else (_evo_cfg if isinstance(_evo_cfg, dict) else {})).get("evolutionSourceRoot") or "")
+    _evo_source_root = resolve_evolution_source_root(bundle_root(), SNAPSHOTS_DIR.parent, _evo_cfg_root)
+    _runtime_dist_dir = frontend_dist or (bundle_root() / "frontend" / "dist")
+    _evo_watchdog = EvolutionWatchdog(
+        project_root=_evo_source_root,
+        data_dir=SNAPSHOTS_DIR.parent,
+        base_version=__version__,
+    )
+    _local_fleet = LocalFleetManager(
+        data_dir=SNAPSHOTS_DIR.parent,
+        settings_provider=lambda: cfg_store.load().model_dump(),
+    )
+    _control_plane = ControlPlaneHub(watchdog=_evo_watchdog, fleet=_local_fleet)
+    from .engines.evolution_runner import EvolutionRunner
+
+    _evo_runner = EvolutionRunner(
+        project_root=_evo_source_root,
+        watchdog=_evo_watchdog,
+        fleet=_local_fleet,
+        notify_ui=lambda action, pl: _control_plane.dispatch_command(action, pl, wait_ack=False, source="evolution"),
+        runtime_dist_dir=_runtime_dist_dir,
+    )
+    app.state.control_plane = _control_plane
+    app.state.evolution_watchdog = _evo_watchdog
+    from .engines.overlay_loader import OverlayManager
+    from .engines.base_upgrader import BaseUpgrader
+
+    _overlay_mgr = OverlayManager(data_dir=SNAPSHOTS_DIR.parent)
+    _base_upgrader = BaseUpgrader(
+        project_root=_evo_source_root,
+        watchdog=_evo_watchdog,
+        fleet=_local_fleet,
+        overlays=_overlay_mgr,
+    )
+    app.state.evolution_runner = _evo_runner
+    app.state.overlay_manager = _overlay_mgr
+    app.state.base_upgrader = _base_upgrader
+    voice_adapter.bind_evolution(_control_plane, _evo_runner, _overlay_mgr, _base_upgrader)
+    register_control_plane_routes(app, _control_plane)
 
     # Serve built frontend SPA & brand icon when available
     root_dir = bundle_root()

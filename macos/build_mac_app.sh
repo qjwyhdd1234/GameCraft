@@ -175,6 +175,12 @@ fi
   --hidden-import gas.engines.cockpit_tools \
   --hidden-import gas.engines.open_cloud \
   --hidden-import gas.engines.viewport_stream \
+  --hidden-import gas.engines.evolution_watchdog \
+  --hidden-import gas.engines.local_fleet \
+  --hidden-import gas.engines.control_plane \
+  --hidden-import gas.engines.evolution_runner \
+  --hidden-import gas.engines.overlay_loader \
+  --hidden-import gas.engines.base_upgrader \
   --hidden-import Quartz \
   --hidden-import edge_tts \
   --exclude-module mcp.cli \

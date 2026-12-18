@@ -44,6 +44,11 @@ import { VoiceProposalDeck } from "./components/VoiceProposalDeck";
 import { WorkerFleetPopover } from "./components/WorkerFleetPopover";
 import { WorkflowRunDrawer } from "./components/WorkflowRunDrawer";
 import { useNativeVoice } from "./hooks/useNativeVoice";
+import { useControlPlane } from "./hooks/useControlPlane";
+import { EvolutionProposalCard, type EvolutionProposalItem } from "./components/EvolutionProposalCard";
+import { StartupSplash } from "./components/StartupSplash";
+const EvolutionConsole = lazy(() => import("./components/EvolutionConsole").then((m) => ({ default: m.EvolutionConsole })));
+const VoiceOnboarding = lazy(() => import("./components/VoiceOnboarding").then((m) => ({ default: m.VoiceOnboarding })));
 import type {
   AgentMode,
   AppConfig,
@@ -236,6 +241,16 @@ export default function App() {
   const destroyFxUntilRef = useRef<number>(0);
   const pendingSnapTimerRef = useRef<number | null>(null);
   const [toastMsg, setToastMsg] = useState("");
+  const [pendingEvoProposal, setPendingEvoProposal] = useState<EvolutionProposalItem | null>(null);
+  const [showEvolutionConsole, setShowEvolutionConsole] = useState(false);
+  const [showSplash, setShowSplash] = useState(true);
+  const [showOnboarding, setShowOnboarding] = useState(false);
+  const [splashKey, setSplashKey] = useState(0);
+  const [splashFallbackReady, setSplashFallbackReady] = useState(false);
+  useEffect(() => {
+    const timer = window.setTimeout(() => setSplashFallbackReady(true), 3500);
+    return () => window.clearTimeout(timer);
+  }, [splashKey]);
 
   const [chatWidthPct, setChatWidthPct] = useState(34);
   const [draggingSplit, setDraggingSplit] = useState(false);
@@ -506,6 +521,90 @@ export default function App() {
       api.getVoiceLiveStatus().then(setVoiceLiveStatus).catch(() => {});
     },
     onToast: (m) => showToast(m),
+  });
+
+  useControlPlane({
+    uiState: {
+      projectId: activeSession?.id || null,
+      activeView: rightTab,
+      theme: document.documentElement.dataset.theme || "dark",
+      openPanels: [
+        ...(showSettings ? ["settings"] : []),
+        ...(showEvolutionConsole ? ["evolution"] : []),
+        ...(sidebarOpen ? ["sidebar"] : []),
+        ...(drawerTab ? [`drawer:${drawerTab}`] : []),
+        ...(leftViewMode === "gemini_web" ? ["gemini_web"] : []),
+      ],
+    },
+    onRecoveryNotice: (rep) => {
+      showToast(`🛡️ 看门狗已自动回滚（${rep.snapshotId || "安全基线"}）：${rep.reason.slice(0, 90)}`);
+    },
+    onCommand: async (cmd) => {
+      const a = cmd.action;
+      const pl = cmd.payload || {};
+      if (a === "ui.evolution_proposal" && pl.proposal) {
+        setPendingEvoProposal(pl.proposal as EvolutionProposalItem);
+        return { ok: true };
+      }
+      if (a === "ui.toast" && pl.message) {
+        showToast(String(pl.message));
+        return { ok: true };
+      }
+      if (a === "ui.navigate" && pl.tab) {
+        setRightTab(pl.tab);
+        return { ok: true, tab: pl.tab };
+      }
+      if (a === "ui.toggle_panel") {
+        const panel = String(pl.panel || "");
+        const force = typeof pl.open === "boolean" ? pl.open : undefined;
+        if (panel === "settings") setShowSettings((v) => (force ?? !v));
+        else if (panel === "evolution") setShowEvolutionConsole((v) => (force ?? !v));
+        else if (panel === "sidebar") setSidebarOpen((v) => (force ?? !v));
+        else if (panel === "map_wizard") setShowMapWizard((v) => (force ?? !v));
+        else if (panel === "drawer") setDrawerTab(pl.tab ?? null);
+        return { ok: true, panel };
+      }
+      if (a === "ui.set_theme" && (pl.theme === "dark" || pl.theme === "light" || pl.theme === "system")) {
+        await handleSaveTheme(pl.theme);
+        return { ok: true, theme: pl.theme };
+      }
+      if (a === "ui.set_layout") {
+        if (typeof pl.rightPaneCollapsed === "boolean") setRightCollapsedSmooth(pl.rightPaneCollapsed);
+        if (typeof pl.maximizeWorkbench === "boolean") setMaximizeWorkbench(pl.maximizeWorkbench);
+        if (typeof pl.sidebarOpen === "boolean") setSidebarOpen(pl.sidebarOpen);
+        return { ok: true };
+      }
+      if (a === "ui.open_settings_tab") {
+        const valid = ["models", "knowledge", "general", "workspaces", "shortcuts"] as const;
+        const tab = valid.includes(pl.tab) ? pl.tab : "models";
+        setSettingsInitTab(tab);
+        setShowSettings(true);
+        return { ok: true, tab };
+      }
+      if (a === "ui.set_left_view" && (pl.mode === "unified" || pl.mode === "gemini_web")) {
+        setLeftViewMode(pl.mode);
+        return { ok: true, mode: pl.mode };
+      }
+      if (a === "voice.toggle") {
+        nativeVoice.toggle();
+        return { ok: true };
+      }
+      if (a === "ui.replay_onboarding") {
+        setShowOnboarding(true);
+        return { ok: true };
+      }
+      if (a === "ui.replay_splash") {
+        setSplashFallbackReady(false);
+        setSplashKey((k) => k + 1);
+        setShowSplash(true);
+        return { ok: true };
+      }
+      if (a === "ui.reload") {
+        window.setTimeout(() => window.location.reload(), 120);
+        return { ok: true, reloading: true };
+      }
+      return { ok: false, error: `Unknown control action: ${a}` };
+    },
   });
 
   const handleSwitchToUnified = () => {
@@ -2499,6 +2598,15 @@ export default function App() {
           </div>
 
           <button
+            className={`btn btn-ghost btn-icon sm ${showEvolutionConsole ? "is-open" : ""}`}
+            onClick={() => setShowEvolutionConsole((v) => !v)}
+            title="MyCraft 自进化控制台（时光机 / 外挂层 / 本机模型 / 无损升级）"
+            style={{ fontSize: 14 }}
+          >
+            🧬
+          </button>
+
+          <button
             className={`btn btn-ghost btn-icon sm panel-toggle-btn ${!rightPaneCollapsed ? "is-open" : ""}`}
             onClick={() => setRightCollapsedSmooth(!rightPaneCollapsed)}
             title={rightPaneCollapsed ? "展开右侧实机与画布工作区 (Ctrl+])" : "收起右侧工作区 (Ctrl+])"}
@@ -3225,6 +3333,60 @@ export default function App() {
             showToast(`已切换工作区：${pid}`);
           }}
           onClose={() => setShowSettings(false)}
+        />
+      )}
+
+      {showSplash && (
+        <StartupSplash
+          key={splashKey}
+          ready={Boolean(config) || splashFallbackReady}
+          statusText={config ? "工作台已就绪" : "正在加载工作台与本机引擎..."}
+          onFinish={() => {
+            setShowSplash(false);
+            try {
+              if (!localStorage.getItem("mycraft_onboarding_done_v1")) {
+                setShowOnboarding(true);
+              }
+            } catch {}
+          }}
+        />
+      )}
+
+      {showOnboarding && !showSplash && (
+        <VoiceOnboarding
+          voiceActive={Boolean(nativeVoice.active)}
+          onToggleVoice={() => nativeVoice.toggle()}
+          onQuickThemeToggle={() => {
+            const cur = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
+            handleSaveTheme(cur);
+          }}
+          onOpenEvolutionConsole={() => setShowEvolutionConsole(true)}
+          onToast={showToast}
+          onComplete={() => setShowOnboarding(false)}
+        />
+      )}
+
+      {showEvolutionConsole && (
+        <EvolutionConsole
+          onClose={() => setShowEvolutionConsole(false)}
+          onReplayOnboarding={() => setShowOnboarding(true)}
+          onToast={showToast}
+        />
+      )}
+
+      {pendingEvoProposal && (
+        <EvolutionProposalCard
+          proposal={pendingEvoProposal}
+          onConfirm={async (id) => {
+            setPendingEvoProposal(null);
+            await fetch(`/api/evolution/proposals/${encodeURIComponent(id)}/confirm`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+            showToast("🧬 已打好快照并开始执行自进化...");
+          }}
+          onCancel={async (id) => {
+            setPendingEvoProposal(null);
+            await fetch(`/api/evolution/proposals/${encodeURIComponent(id)}/cancel`, { method: "POST" });
+            showToast("已取消该自进化方案");
+          }}
         />
       )}
 
