@@ -16,7 +16,7 @@ echo "[1/6] 检测系统环境..."
 ARCH="$(uname -m)"
 echo "  架构: $ARCH  |  目录: $ROOT_DIR"
 if [[ "$ARCH" != "arm64" ]]; then
-  echo "  [提示] 当前终端为 $ARCH；若在 Apple Silicon Mac 上运行，请勿用 Rosetta 终端打开。"
+  echo "  [提示] 当前终端为 ${ARCH}；若在 Apple Silicon Mac 上运行，请勿用 Rosetta 终端打开。"
 fi
 
 # 查找 Python 3.11 ~ 3.13（优先 3.12，兼容 CI setup-python 与 Apple Silicon onnxruntime/sherpa-onnx wheel）
