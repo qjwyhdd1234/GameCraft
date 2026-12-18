@@ -151,11 +151,29 @@ VOICE_MCP_TOOL_SPECS: list[dict[str, Any]] = [
     },
     {
         "name": "gamecraft_voice_direct_view",
-        "description": "Direct GameCraft's UI without mouse clicking: switch spatial/canvas pane, focus a snapshot/proposal, toggle compare slider, or capture fresh Studio view.",
+        "description": "Direct GameCraft's UI & live 3D Studio camera without mouse clicking: toggle live 3D stream or zen mode, orbit/zoom/pan/turntable camera, locate any building/part across the map (e.g. '酒馆里的吧台'), or auto-focus an anatomical/structural sub-region of the current model (e.g. '腿部细节', '头部', '背面').",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "pane": {"type": "string", "enum": ["spatial", "canvas"]},
+                "live_stream": {"type": "boolean", "description": "Turn real-time 30-60 FPS Studio 3D viewport stream on/off."},
+                "zen_mode": {"type": "boolean", "description": "Toggle full-screen pure 3D canvas zen mode (hides chat sidebar)."},
+                "camera_action": {
+                    "type": "string",
+                    "enum": ["orbit", "zoom", "pan", "preset", "focus_selected", "turntable_start", "turntable_stop"],
+                    "description": "Live Studio camera movement.",
+                },
+                "yaw_deg": {"type": "number", "description": "Horizontal orbit angle in degrees (+right, -left) or turntable deg/sec."},
+                "pitch_deg": {"type": "number", "description": "Vertical orbit angle in degrees (+up, -down)."},
+                "delta": {"type": "number", "description": "Zoom distance in studs (+closer, -farther)."},
+                "camera_preset": {"type": "string", "description": "hero_34, overview_45, top_down, front, back, side_left, side_right, closeup, first_person, reset."},
+                "turntable": {"type": "boolean", "description": "Start/stop smooth 360-degree turntable showcase around focused object."},
+                "locate_query": {"type": "string", "description": "Semantic search across the whole map to fly camera smoothly to a building/part (e.g. '酒馆二楼的吧台', '喷泉')."},
+                "focus_region": {"type": "string", "description": "Anatomical/structural sub-region of current or located model to focus (e.g. '腿部细节', '头部', '底座', '背面')."},
+                "candidate_index": {"type": "integer", "description": "1, 2, or 3 to jump to a numbered disambiguation candidate."},
+                "segment_action": {"type": "string", "enum": ["select", "expand", "shrink", "merge", "exclude", "clear"], "description": "Voice-driven fluorescent contour selection on live 3D viewport via local MobileSAM."},
+                "merge_indices": {"type": "array", "items": {"type": "integer"}, "description": "Candidate numbers to merge into one locked selection, e.g. [1, 2]."},
+                "focus_previous": {"type": "boolean", "description": "Fly back to the previously focused object ('刚才那个 / 回到上一个')."},
                 "capture_preset": {"type": "string", "description": "Optional camera preset to capture fresh snapshot: current, hero_34, overview_45, closeup."},
                 "focus_proposal_id": {"type": "string"},
                 "focus_snapshot_id": {"type": "string"},
@@ -221,6 +239,7 @@ class VoiceAdapterEngine:
         broadcast: BroadcastFn,
         get_mcp_info: Callable[[], dict[str, Any]] | None = None,
         get_active_session: Callable[[], str] | None = None,
+        viewport_stream: Any = None,
     ) -> None:
         self.db = db
         self.config_store = config_store
@@ -229,6 +248,7 @@ class VoiceAdapterEngine:
         self._broadcast = broadcast
         self._get_mcp_info = get_mcp_info
         self._get_active_session = get_active_session
+        self.viewport_stream = viewport_stream
 
         self._clients: dict[str, dict[str, Any]] = {}
         self._ws_subscribers: set[Any] = set()
@@ -623,25 +643,44 @@ class VoiceAdapterEngine:
         pending_human = [h for h in self._human_actions.values() if h.get("status") == "pending"]
 
         image_b64 = ""
-        if include_snap and snaps:
-            img_path = Path(str(snaps[0].get("image_path") or ""))
-            if img_path.is_file():
-                try:
-                    data_url, _, _ = await asyncio.to_thread(compress_quick_frame_to_data_url, img_path, 768, 78)
-                    if "," in data_url:
-                        image_b64 = data_url.split(",", 1)[1]
-                except Exception:
-                    pass
+        if include_snap:
+            # 0ms zero-latency frame reuse when Milestone 2 live viewport stream is active
+            if self.viewport_stream is not None:
+                live_got = self.viewport_stream.get_latest_frame_jpeg(max_width=768)
+                if live_got:
+                    image_b64 = base64.b64encode(live_got[0]).decode("ascii")
+            if not image_b64 and snaps:
+                img_path = Path(str(snaps[0].get("image_path") or ""))
+                if img_path.is_file():
+                    try:
+                        data_url, _, _ = await asyncio.to_thread(compress_quick_frame_to_data_url, img_path, 768, 78)
+                        if "," in data_url:
+                            image_b64 = data_url.split(",", 1)[1]
+                    except Exception:
+                        pass
 
+        vs_status = self.viewport_stream.status() if self.viewport_stream is not None else None
+        active_focus = (vs_status or {}).get("activeFocus") if isinstance(vs_status, dict) else None
         studio_txt = "Roblox Studio 已在线" if studio_online else "Roblox Studio 暂未连接"
         busy_txt = f"，正在跑 {len(active_ops)} 项任务" if active_ops else ""
         prop_txt = f"，画布正开着方案台（可选 A/B/C）" if active_prop else ""
-        spoken = f"当前在「{proj.get('name', '游戏项目')}」，{studio_txt}{busy_txt}{prop_txt}，随时可以开聊或调参。"
+        focus_txt = ""
+        if isinstance(active_focus, dict) and active_focus.get("name"):
+            rlbl = f"·{active_focus['regionLabel']}" if active_focus.get("regionLabel") else ""
+            focus_txt = f"，当前镜头聚焦在「{active_focus['name']}{rlbl}」"
+        spoken = f"当前在「{proj.get('name', '游戏项目')}」，{studio_txt}{focus_txt}{busy_txt}{prop_txt}，随时可以开聊或调参。"
 
         data: dict[str, Any] = {
             "project": {"id": pid, "name": proj.get("name"), "kind": proj.get("kind", "roblox")},
             "sessionId": sid,
             "studioOnline": studio_online,
+            "liveStream": {
+                "running": bool((vs_status or {}).get("running")),
+                "backend": (vs_status or {}).get("backend"),
+                "measuredFps": (vs_status or {}).get("measuredFps"),
+                "turntableActive": bool((vs_status or {}).get("turntableActive")),
+            } if isinstance(vs_status, dict) else None,
+            "activeFocus": active_focus,
             "policy": self.get_policy(),
             "activeOpsCount": len(active_ops),
             "activeJobs": [j for j in self._jobs.values() if j.get("status") == "running"],
@@ -1272,6 +1311,120 @@ class VoiceAdapterEngine:
         focus_snapshot_id = str(params.get("focus_snapshot_id") or "").strip()
         show_compare = params.get("show_compare")
         highlight_label = str(params.get("highlight_label") or "").strip()
+        live_stream = params.get("live_stream")
+        zen_mode = params.get("zen_mode")
+        camera_action = str(params.get("camera_action") or "").strip().lower()
+        camera_preset = str(params.get("camera_preset") or "").strip().lower()
+        turntable = params.get("turntable")
+        locate_query = str(params.get("locate_query") or "").strip()
+        focus_region = str(params.get("focus_region") or "").strip()
+        candidate_index = params.get("candidate_index")
+        segment_action = str(params.get("segment_action") or "").strip().lower()
+        merge_indices = params.get("merge_indices") if isinstance(params.get("merge_indices"), list) else None
+        focus_previous = bool(params.get("focus_previous"))
+
+        bits: list[str] = []
+        locate_res: dict[str, Any] | None = None
+        camera_res: dict[str, Any] | None = None
+        segment_res: dict[str, Any] | None = None
+
+        if self.viewport_stream is not None:
+            if segment_action:
+                segment_res = await self.viewport_stream.segment_live_target(
+                    action=segment_action,
+                    query=locate_query,
+                    candidate_index=int(candidate_index) if candidate_index is not None else None,
+                    merge_indices=[int(x) for x in merge_indices if str(x).isdigit()] if merge_indices else None,
+                )
+                if segment_res.get("ok"):
+                    cnts = segment_res.get("contours") or []
+                    if segment_action == "clear":
+                        bits.append("已清除实时画面上的荧光选区轮廓")
+                    elif segment_action == "expand":
+                        bits.append("已把荧光选区扩大了一圈")
+                    elif segment_action == "shrink":
+                        bits.append("已把荧光选区收紧了一圈")
+                    elif segment_action == "exclude":
+                        bits.append("已从选区里剔除了这个部件")
+                    elif segment_action == "merge":
+                        lbls = "和".join(str(c.get("label") or "") for c in cnts[:3])
+                        bits.append(f"已合并锁定「{lbls}」的荧光轮廓")
+                    else:
+                        lbls = "、".join(str(c.get("label") or "") for c in cnts[:2])
+                        bits.append(f"已用荧光轮廓锁定「{lbls or '目标'}」，可以直接说要怎么改")
+                    if not pane:
+                        pane = "spatial"
+                    if live_stream is None:
+                        live_stream = True
+                else:
+                    bits.append(str(segment_res.get("error") or "轮廓选区操作失败"))
+            elif focus_previous:
+                locate_res = await self.viewport_stream.focus_previous_target()
+                if locate_res.get("ok"):
+                    fc = locate_res.get("focus") or {}
+                    bits.append(f"已切回刚才的「{fc.get('name', '上一个目标')}」")
+                    if not pane:
+                        pane = "spatial"
+                    if live_stream is None:
+                        live_stream = True
+                else:
+                    bits.append(str(locate_res.get("error") or "还没有上一个定位目标"))
+            elif locate_query or focus_region or candidate_index is not None:
+                locate_res = await self.viewport_stream.locate_and_focus(
+                    query=locate_query,
+                    region=focus_region,
+                    candidate_index=int(candidate_index) if candidate_index is not None else None,
+                )
+                if locate_res.get("ok"):
+                    fc = locate_res.get("focus") or {}
+                    rlbl = f"的{fc['regionLabel']}" if fc.get("regionLabel") else ""
+                    cands = locate_res.get("candidates") or []
+                    if len(cands) > 1 and candidate_index is None:
+                        bits.append(f"已把镜头移到「{fc.get('name', '目标')}{rlbl}」，附近还有 {len(cands)-1} 个相似目标，说“2号”可切换")
+                    else:
+                        bits.append(f"已把镜头平滑移到「{fc.get('name', '目标')}{rlbl}」")
+                    if not pane:
+                        pane = "spatial"
+                    if live_stream is None:
+                        live_stream = True
+                else:
+                    bits.append(str(locate_res.get("error") or "没找到对应场景部件"))
+            elif turntable is True:
+                camera_res = await self.viewport_stream.control_camera(action="turntable_start", yaw_deg=float(params.get("yaw_deg") or 20.0))
+                bits.append("已开启 360 度展台环绕，说“停”可以随时定格")
+                if not pane:
+                    pane = "spatial"
+                if live_stream is None:
+                    live_stream = True
+            elif turntable is False:
+                camera_res = await self.viewport_stream.control_camera(action="turntable_stop")
+                bits.append("已定格当前镜头")
+            elif camera_action or camera_preset:
+                act = camera_action or "preset"
+                camera_res = await self.viewport_stream.control_camera(
+                    action=act,
+                    yaw_deg=float(params.get("yaw_deg") or 0.0),
+                    pitch_deg=float(params.get("pitch_deg") or 0.0),
+                    delta=float(params.get("delta") or 0.0),
+                    preset=camera_preset,
+                )
+                if camera_res.get("ok"):
+                    if act == "orbit":
+                        bits.append("已按指令转动镜头")
+                    elif act == "zoom":
+                        bits.append("已推拉镜头距离")
+                    elif act == "focus_selected":
+                        bits.append("已聚焦当前选中物体")
+                    elif act == "turntable_start":
+                        bits.append("已开启 360 度环绕")
+                    elif act == "turntable_stop":
+                        bits.append("已停止环绕")
+                    else:
+                        bits.append("已切换镜头视角")
+                    if not pane:
+                        pane = "spatial"
+                    if live_stream is None:
+                        live_stream = True
 
         captured_snap = None
         if capture_preset:
@@ -1308,13 +1461,23 @@ class VoiceAdapterEngine:
             "focusSnapshotId": focus_snapshot_id,
             "showCompare": show_compare,
             "highlightLabel": highlight_label,
+            "liveStream": live_stream,
+            "zenMode": zen_mode,
         }
         await self._emit_ui({"type": "voice_ui_direct", "directive": directive})
-        bits = []
-        if pane == "spatial":
-            bits.append("切到了实机视窗")
-        elif pane == "canvas":
-            bits.append("切到了画布")
+        if live_stream is True and not bits:
+            bits.append("已打开实时 3D 实机画布")
+        elif live_stream is False:
+            bits.append("已切回静态快照视图")
+        if zen_mode is True:
+            bits.append("已进入全屏禅模式")
+        elif zen_mode is False:
+            bits.append("已退出禅模式")
+        if not bits:
+            if pane == "spatial":
+                bits.append("切到了实机视窗")
+            elif pane == "canvas":
+                bits.append("切到了画布")
         if captured_snap:
             bits.append("抓拍了最新实机画面")
         if show_compare is True:
@@ -1324,7 +1487,12 @@ class VoiceAdapterEngine:
             "ok": True,
             "mode": "sync",
             "spokenSummary": spoken,
-            "data": {"directive": directive, "snapshot": captured_snap},
+            "data": {
+                "directive": directive,
+                "snapshot": captured_snap,
+                "locate": locate_res,
+                "camera": camera_res,
+            },
             "uiProjection": {"pane": pane or "unchanged", "proposalId": focus_proposal_id},
         }
 
@@ -1352,6 +1520,8 @@ class VoiceAdapterEngine:
             }
 
         if action == "stop":
+            if self.viewport_stream is not None:
+                self.viewport_stream.stop_turntable()
             cancelled = get_op_registry().cancel_all()
             for jid, task in list(self._job_tasks.items()):
                 if not task.done():

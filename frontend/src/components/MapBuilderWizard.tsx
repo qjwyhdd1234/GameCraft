@@ -1,4 +1,4 @@
-import React from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { Camera, CheckCircle2, Compass, Layers, Lock, Palette, Sparkles, Trees, Wand2, X } from "lucide-react";
 import type { MapDirectorState } from "../types";
 
@@ -74,16 +74,47 @@ export const MapBuilderWizard: React.FC<Props> = ({
   const hasRef = Boolean(director?.referenceImagePath);
   const hasCam = Boolean(director?.referenceCamera);
   const pal = director?.referencePalette;
+  const [closing, setClosing] = useState(false);
+  const closeTimerRef = useRef<number | null>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
+  const requestClose = () => {
+    if (closeTimerRef.current !== null) return;
+    setClosing(true);
+    closeTimerRef.current = window.setTimeout(() => {
+      closeTimerRef.current = null;
+      onCloseRef.current();
+    }, 255);
+  };
+
+  useEffect(
+    () => () => {
+      if (closeTimerRef.current !== null) {
+        window.clearTimeout(closeTimerRef.current);
+        closeTimerRef.current = null;
+      }
+    },
+    []
+  );
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") requestClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
 
   return (
-    <div className="modal-backdrop" onClick={onClose}>
+    <div className={`modal-backdrop ${closing ? "closing" : ""}`} onClick={requestClose}>
       <div className="modal-card" style={{ width: 660 }} onClick={(e) => e.stopPropagation()}>
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
           <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
             <Sparkles size={15} color="var(--accent)" />
             <span style={{ fontWeight: 650, fontSize: 14 }}>效果图对照建图向导（5 步闭环精修）</span>
           </div>
-          <button className="btn btn-ghost btn-icon sm" onClick={onClose}>
+          <button className="btn btn-ghost btn-icon sm" onClick={requestClose}>
             <X size={15} />
           </button>
         </div>
@@ -154,7 +185,7 @@ export const MapBuilderWizard: React.FC<Props> = ({
               style={{ display: "flex", alignItems: "center", gap: 11, padding: "10px 12px" }}
               onClick={() => {
                 onRunStage(st.step, st.buildPrompt(director), Boolean(st.compareSheet && hasRef && hasActiveSnapshot));
-                onClose();
+                requestClose();
               }}
             >
               <div className="welcome-mark" style={{ width: 32, height: 32 }}>

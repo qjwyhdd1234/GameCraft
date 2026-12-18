@@ -177,8 +177,11 @@ export const ModelViewer3D: React.FC<Props> = ({
     gridRef.current = grid;
 
     let idleFramesLeft = 45;
+    let raf = 0;
+    let scheduleFrame: () => void = () => {};
     const markDirty = (frames = 25) => {
       idleFramesLeft = Math.max(idleFramesLeft, frames);
+      scheduleFrame();
     };
     markDirtyRef.current = markDirty;
     controls.addEventListener("change", () => markDirty(30));
@@ -216,9 +219,8 @@ export const ModelViewer3D: React.FC<Props> = ({
     };
 
     const clock = new THREE.Clock();
-    let raf = 0;
     const animate = () => {
-      raf = requestAnimationFrame(animate);
+      raf = 0;
       if (document.hidden) return;
       const dt = Math.min(0.1, clock.getDelta());
       let active = false;
@@ -234,9 +236,20 @@ export const ModelViewer3D: React.FC<Props> = ({
       if (active || camMoved || idleFramesLeft > 0) {
         if (idleFramesLeft > 0) idleFramesLeft -= 1;
         renderer.render(scene, camera);
+        raf = requestAnimationFrame(animate);
       }
     };
-    animate();
+    scheduleFrame = () => {
+      if (!raf && !document.hidden) {
+        clock.getDelta();
+        raf = requestAnimationFrame(animate);
+      }
+    };
+    const onVisChange = () => {
+      if (!document.hidden) markDirty(6);
+    };
+    document.addEventListener("visibilitychange", onVisChange);
+    scheduleFrame();
 
     const ro = new ResizeObserver(() => {
       const w = container.clientWidth || 720;
@@ -250,7 +263,8 @@ export const ModelViewer3D: React.FC<Props> = ({
 
     return () => {
       markDirtyRef.current = null;
-      cancelAnimationFrame(raf);
+      document.removeEventListener("visibilitychange", onVisChange);
+      if (raf) cancelAnimationFrame(raf);
       themeObs.disconnect();
       ro.disconnect();
       if (mixerRef.current && rootGroupRef.current) {

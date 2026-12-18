@@ -9,6 +9,7 @@ build/
 build_local/
 dist/
 dist_local/
+dist_build/
 dist-mac/
 *.spec
 .pytest_cache/

@@ -15,5 +15,14 @@ export default defineConfig({
     outDir: "dist",
     emptyOutDir: true,
     chunkSizeWarningLimit: 900,
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (id.includes("node_modules/three")) return "three-vendor";
+          if (id.includes("node_modules/lucide-react")) return "lucide-vendor";
+          if (id.includes("node_modules/react-dom") || id.includes("node_modules/react/")) return "react-vendor";
+        },
+      },
+    },
   },
 });

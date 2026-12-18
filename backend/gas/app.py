@@ -98,6 +98,7 @@ from .engines.roblox_companion import (
 )
 from .engines.usage_tracker import collect_usage_snapshot
 from .engines.updater import get_update_manager
+from .engines.viewport_stream import ViewportStreamManager
 from .engines.voice_adapter import VoiceAdapterEngine
 from .engines.voice_realtime import VoiceRealtimeEngine
 from .engines.proxy import apply_system_proxy_to_env, format_network_error, resolve_proxy_settings
@@ -564,6 +565,7 @@ def create_app(
         checkpoint_mgr=orchestrator.checkpoints,
         broadcast=_broadcast_event,
     )
+    viewport_stream = ViewportStreamManager(bridge)
     voice_adapter = VoiceAdapterEngine(
         db=store_db,
         config_store=cfg_store,
@@ -572,6 +574,7 @@ def create_app(
         broadcast=_broadcast_event,
         get_mcp_info=mcp_gateway.status,
         get_active_session=lambda: mcp_gateway._active_session_id,
+        viewport_stream=viewport_stream,
     )
     mcp_gateway.set_voice_adapter(voice_adapter)
     voice_realtime = VoiceRealtimeEngine(
@@ -636,6 +639,10 @@ def create_app(
             pass
         try:
             desktop_uia.close()
+        except Exception:
+            pass
+        try:
+            viewport_stream.stop()
         except Exception:
             pass
         try:
@@ -752,6 +759,89 @@ def create_app(
     @app.get("/api/health")
     async def health():
         return {"ok": True, "version": __version__}
+
+    @app.get("/api/toolchain/status")
+    async def toolchain_status():
+        import shutil as _shutil
+        import subprocess as _subproc
+        from .engines.forma_runner import find_sculta_command
+        from .engines.blender_runner import find_blender_exe
+
+        def _probe_all() -> dict[str, Any]:
+            sculta_info: dict[str, Any] = {
+                "installed": False,
+                "kind": "sculta",
+                "path": "",
+                "version": "",
+                "hint": "npm install -g sculta-3d",
+            }
+            try:
+                cmd, kind = find_sculta_command()
+                sculta_info["installed"] = True
+                sculta_info["kind"] = kind
+                sculta_info["path"] = cmd[0] if cmd else ""
+                try:
+                    kw: dict[str, Any] = {"creationflags": getattr(_subproc, "CREATE_NO_WINDOW", 0)} if os.name == "nt" else {}
+                    p = _subproc.run([*cmd, "--version"], capture_output=True, text=True, timeout=4, **kw)
+                    ver = (p.stdout or p.stderr or "").strip().splitlines()
+                    if ver:
+                        sculta_info["version"] = ver[0][:64]
+                except Exception:
+                    pass
+            except Exception:
+                pass
+
+            blender_info: dict[str, Any] = {
+                "installed": False,
+                "path": "",
+                "version": "",
+                "hint": "安装 Blender 4.2/5.x 或设置 BLENDER_EXE",
+            }
+            try:
+                bpath = find_blender_exe()
+                if bpath:
+                    blender_info["installed"] = True
+                    blender_info["path"] = bpath
+                    try:
+                        kw = {"creationflags": getattr(_subproc, "CREATE_NO_WINDOW", 0)} if os.name == "nt" else {}
+                        p = _subproc.run([bpath, "--version"], capture_output=True, text=True, timeout=4, **kw)
+                        ver = (p.stdout or "").strip().splitlines()
+                        if ver:
+                            blender_info["version"] = ver[0][:64]
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+
+            cfg = cfg_store.load()
+            eng = cfg.get("engine") or {}
+            clis: dict[str, Any] = {}
+            for key, cfg_key, names in (
+                ("antigravity", "agyBin", ("agy", "agy.exe", "antigravity")),
+                ("codex", "codexBin", ("codex", "codex.exe")),
+                ("gemini", "geminiCliBin", ("gemini", "gemini.cmd", "gemini.exe")),
+            ):
+                custom_p = str(eng.get(cfg_key) or "").strip()
+                resolved = custom_p if (custom_p and os.path.isfile(custom_p)) else ""
+                if not resolved:
+                    for nm in names:
+                        hit = _shutil.which(nm)
+                        if hit:
+                            resolved = hit
+                            break
+                clis[key] = {"installed": bool(resolved), "path": resolved, "custom": bool(custom_p)}
+
+            return {"sculta": sculta_info, "blender": blender_info, "clis": clis}
+
+        probed = await asyncio.to_thread(_probe_all)
+        try:
+            studios = await bridge.list_studios(poll_attempts=1, poll_delay=0.15)
+            studio_st: dict[str, Any] = {"ok": True, "connected": len(studios) > 0, "studios": studios}
+        except Exception as exc:
+            studio_st = {"ok": False, "connected": False, "studios": [], "error": str(exc)}
+        sam_st = get_sam_status()
+        mcp_st = mcp_gateway.status()
+        return {"ok": True, **probed, "studio": studio_st, "sam": sam_st, "mcpGateway": mcp_st}
 
     @app.get("/api/diagnostics/latest")
     async def diagnostics_latest():
@@ -3555,6 +3645,103 @@ def create_app(
     @app.websocket("/ws/voice-live")
     async def ws_voice_live(websocket: WebSocket):
         await voice_realtime.handle_live_websocket(websocket)
+
+    @app.get("/api/viewport-stream/status")
+    async def api_viewport_stream_status():
+        return viewport_stream.status()
+
+    @app.post("/api/viewport-stream/config")
+    async def api_viewport_stream_config(payload: dict[str, Any]):
+        return viewport_stream.update_config(
+            fps=payload.get("fps"),
+            quality=payload.get("quality"),
+            max_width=payload.get("maxWidth"),
+            crop_mode=payload.get("cropMode"),
+            crop_rect=payload.get("cropRect"),
+            smart_throttle=payload.get("smartThrottle"),
+        )
+
+    @app.post("/api/viewport-stream/calibrate")
+    async def api_viewport_stream_calibrate():
+        return await viewport_stream.calibrate_from_studio()
+
+    @app.post("/api/viewport-stream/camera")
+    async def api_viewport_stream_camera(payload: dict[str, Any]):
+        return await viewport_stream.control_camera(
+            action=str(payload.get("action") or ""),
+            yaw_deg=float(payload.get("yawDeg") or 0.0),
+            pitch_deg=float(payload.get("pitchDeg") or 0.0),
+            delta=float(payload.get("delta") or 0.0),
+            dx=float(payload.get("dx") or 0.0),
+            dy=float(payload.get("dy") or 0.0),
+            preset=str(payload.get("preset") or ""),
+        )
+
+    @app.post("/api/viewport-stream/pick")
+    async def api_viewport_stream_pick(payload: dict[str, Any]):
+        return await viewport_stream.pick_at_uv(
+            float(payload.get("u", 0.5)),
+            float(payload.get("v", 0.5)),
+        )
+
+    @app.post("/api/viewport-stream/locate")
+    async def api_viewport_stream_locate(payload: dict[str, Any]):
+        return await viewport_stream.locate_and_focus(
+            query=str(payload.get("query") or ""),
+            region=str(payload.get("region") or ""),
+            candidate_index=payload.get("candidateIndex"),
+        )
+
+    @app.post("/api/viewport-stream/segment")
+    async def api_viewport_stream_segment(payload: dict[str, Any]):
+        return await viewport_stream.segment_live_target(
+            action=str(payload.get("action") or "select"),
+            query=str(payload.get("query") or ""),
+            candidate_index=payload.get("candidateIndex"),
+            merge_indices=payload.get("mergeIndices"),
+            point_uv=payload.get("pointUv"),
+        )
+
+    @app.post("/api/viewport-stream/previous")
+    async def api_viewport_stream_previous():
+        return await viewport_stream.focus_previous_target()
+
+    @app.post("/api/viewport-stream/snapshot-freeze")
+    async def api_viewport_stream_snapshot_freeze(payload: dict[str, Any] | None = None):
+        body = payload or {}
+        proj = cfg_store.get_project(body.get("projectId") or body.get("project_id"))
+        pid = str(proj["id"])
+        got = viewport_stream.get_latest_frame_jpeg()
+        if not got:
+            raise HTTPException(status_code=400, detail="实时视口流尚未捕获到有效画面")
+        jpg_bytes, fw, fh = got
+        snap_id = f"snap_{uuid.uuid4().hex[:10]}"
+        out_dir = SNAPSHOTS_DIR / pid
+        out_dir.mkdir(parents=True, exist_ok=True)
+        out_path = out_dir / f"{snap_id}.jpg"
+        out_path.write_bytes(jpg_bytes)
+        title = str(body.get("title") or "").strip()
+        if not title:
+            st = viewport_stream.status()
+            af = st.get("activeFocus") or {}
+            title = f"实时定格 · {af['name']}" if af.get("name") else "实时 3D 视口定格"
+        snap = store_db.create_snapshot(
+            project_id=pid,
+            title=title,
+            source="roblox_studio",
+            image_path=str(out_path),
+            width=fw,
+            height=fh,
+            metadata={"liveFreeze": True, "activeFocus": viewport_stream.status().get("activeFocus")},
+            snapshot_id=snap_id,
+        )
+        snap["imageUrl"] = f"/api/snapshots/{snap['id']}/image"
+        await _broadcast_event({"type": "snapshot_created", "projectId": pid, "snapshot": snap})
+        return {"ok": True, "snapshot": snap}
+
+    @app.websocket("/ws/viewport-stream")
+    async def ws_viewport_stream(websocket: WebSocket):
+        await viewport_stream.handle_websocket(websocket)
 
     @app.get("/api/mcp-gateway/status")
     async def api_mcp_gateway_status():

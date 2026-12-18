@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowDownToLine,
   BookOpen,
@@ -9,20 +9,27 @@ import {
   ExternalLink,
   FolderGit2,
   FolderPlus,
+  Globe,
   Keyboard,
   Loader2,
+  Mic,
+  Palette,
   Plug,
   Plus,
   RefreshCw,
   RotateCw,
   Save,
+  Search,
   SlidersHorizontal,
   Square,
   Trash2,
+  Video,
+  Wrench,
   X,
 } from "lucide-react";
 import { api, CancelableOp, isAbortError } from "../api";
 import { PopoverMenu } from "./PopoverMenu";
+import { ToolchainTab, ViewportVisionTab, VoicePoolTab } from "./SettingsNewTabs";
 import type {
   AppConfig,
   CcSwitchStatus,
@@ -39,11 +46,41 @@ import type {
   UpdaterState,
 } from "../types";
 
-type SettingsTab = "models" | "knowledge" | "general" | "workspaces" | "shortcuts";
+type SettingsTab =
+  | "models"
+  | "voice"
+  | "knowledge"
+  | "viewport"
+  | "toolchain"
+  | "workflow"
+  | "workspaces"
+  | "system"
+  | "shortcuts";
+
+type LegacyInitialTab = SettingsTab | "general";
+
+const SEARCH_INDEX: Array<{ tab: SettingsTab; title: string; desc: string; keywords: string }> = [
+  { tab: "models", title: "三角色独立配模型", desc: "总控 / 后台并行 Worker / 独立视觉验收官混搭模型", keywords: "模型 路由 worker critic 验收 总控 role" },
+  { tab: "models", title: "CC Switch 自动同步 & 自定义 API 通道", desc: "DeepSeek / OpenRouter / Claude / Ollama / 自定义端点测速", keywords: "cc switch api key deepseek claude openai custom 通道 测速" },
+  { tab: "voice", title: "多账号 Gemini API Key 轮换池", desc: "多 Key 自动切换、429 冷却 75s、防撞限降级链", keywords: "key api 轮换 多账号 免费 限流 429 gemini live" },
+  { tab: "voice", title: "实时语音引擎与 Live 模型", desc: "本地零费混合 / Gemini 4 Live / Live 1 / Duplex 1 / TTS 音色", keywords: "语音 voice live duplex tts 播报 音色" },
+  { tab: "voice", title: "意图门禁、3D 视觉喂图与声纹锁", desc: "Decision-2 门禁、640px 关键帧、声纹阈值、ONNX 模型下载", keywords: "声纹 voiceprint onnx 门禁 视觉 喂图" },
+  { tab: "knowledge", title: "AI 经验库与永久规矩", desc: "12 域建模/地图/玩法经验、个人记忆与自定义规矩", keywords: "经验 规矩 skills 记忆 modeling map rules" },
+  { tab: "viewport", title: "实时 3D 视口推流参数（WGC）", desc: "15-60 FPS 帧率、JPEG 画质、最大宽度、自动去边栏裁切、闲置降频", keywords: "视口 3d fps 帧率 画质 裁切 wgc viewport 校准" },
+  { tab: "viewport", title: "MobileSAM 轮廓与自动抓拍", desc: "本地 ONNX 荧光圈选、改场景自动同机位抓拍、点开自动拆解热区", keywords: "sam mobilesam 抓拍 热区 轮廓 视觉" },
+  { tab: "toolchain", title: "Sculta 3D / Blender / Studio Open Cloud 检测", desc: "一键检测 3D 引擎版本、路径与 Roblox Studio MCP 连接状态", keywords: "sculta forma blender studio open cloud 工具链 检测" },
+  { tab: "toolchain", title: "DreamcraftCompanion 辅助插件与 MCP 网关", desc: "开源 Luau 辅助插件安装、MCP 远程网关启停与写入确认策略", keywords: "插件 companion lua mcp 网关 隧道 cli 路径" },
+  { tab: "workflow", title: "推理强度、运作模式与硬验收门禁", desc: "Low-XHigh 思考强度、自动/快速/持续模式、代码门禁、冷眼视觉评审", keywords: "推理 effort 模式 门禁 返工 评审 critic 存档 压缩 记忆" },
+  { tab: "workspaces", title: "工作区项目目录管理", desc: "导入本地游戏目录、快速切换当前激活项目", keywords: "项目 工作区 workspace 目录 切换" },
+  { tab: "system", title: "护眼外观主题与布局密度", desc: "跟随系统 / 柔和浅色 / 静谧深色主题与舒适/紧凑界面密度", keywords: "主题 外观 护眼 深色 浅色 theme 密度" },
+  { tab: "system", title: "网络代理（免开系统代理）", desc: "Clash / Mihomo / v2rayN 自动探测、节点状态与手动代理", keywords: "代理 proxy clash mihomo v2rayn 网络" },
+  { tab: "system", title: "软件自动更新（GitCode）", desc: "检查新版本、一键下载安装更新与仓库配置", keywords: "更新 update gitcode 版本" },
+  { tab: "shortcuts", title: "桌面与 3D 视口快捷键", desc: "命令面板、侧栏、空间画布、3D 镜头旋转/平移/聚焦快捷键", keywords: "快捷键 shortcut 键盘" },
+];
 
 interface Props {
   config: AppConfig;
-  initialTab?: SettingsTab;
+  initialTab?: LegacyInitialTab;
   updaterState?: UpdaterState | null;
   onUpdaterStateChange?: (st: UpdaterState) => void;
   onSaveEngine: (patch: Partial<EngineConfig>) => Promise<void>;
@@ -87,8 +124,12 @@ const SHORTCUTS = [
   { label: "新建对话线程", kbd: "Ctrl + N" },
   { label: "发送消息 / 换行", kbd: "Enter / Shift+Enter" },
   { label: "剪贴板直接粘贴参考图", kbd: "Ctrl + V" },
-  { label: "引用项目代码 / 运行快捷斜杠命令", kbd: "@ / /" },
-  { label: "实机画布抓手平移 / 滚轮缩放", kbd: "Space+拖拽 / 滚轮" },
+  { label: "引用项目代码 / 运行斜杠命令", kbd: "@ / /" },
+  { label: "实时 3D 视口：左键 3D 拾取对象", kbd: "左键点击" },
+  { label: "实时 3D 视口：右键环绕旋转镜头", kbd: "右键拖拽" },
+  { label: "实时 3D 视口：中键平移 / 滚轮缩放", kbd: "中键 / 滚轮" },
+  { label: "实机画布抓手平移 / 缩放", kbd: "Space+拖拽 / 滚轮" },
+  { label: "关闭当前弹窗或浮层", kbd: "Esc" },
 ];
 
 function Switch({ checked, onChange }: { checked: boolean; onChange: (v: boolean) => void }) {
@@ -119,9 +160,23 @@ export const SettingsModal: React.FC<Props> = ({
   onSwitchProject,
   onClose,
 }) => {
-  const [tab, setTab] = useState<SettingsTab>(initialTab);
+  const [tab, setTab] = useState<SettingsTab>(() => (initialTab === "general" ? "workflow" : initialTab));
+  const [closing, setClosing] = useState(false);
+  const closeTimerRef = useRef<number | null>(null);
+  const [searchQuery, setSearchQuery] = useState("");
   const [expandedId, setExpandedId] = useState<string>("");
   const [showPresetMenu, setShowPresetMenu] = useState(false);
+
+  const searchHits = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return [];
+    return SEARCH_INDEX.filter(
+      (item) =>
+        item.title.toLowerCase().includes(q) ||
+        item.desc.toLowerCase().includes(q) ||
+        item.keywords.toLowerCase().includes(q)
+    );
+  }, [searchQuery]);
 
   const [customProviders, setCustomProviders] = useState<CustomProvider[]>(
     () => (config.engine.customProviders || []).map((p) => ({ ...p, models: [...(p.models || [])] }))
@@ -266,13 +321,16 @@ export const SettingsModal: React.FC<Props> = ({
   }, [updaterState]);
 
   useEffect(() => {
-    if (tab !== "general") return;
-    api.getUpdaterStatus().then((st) => {
-      setLocalUpdState(st);
-      onUpdaterStateChange?.(st);
-    }).catch(() => {});
-    refreshProxyStatus();
-    api.getStudioCompanionStatus().then(setCompanionSt).catch(() => {});
+    if (tab === "system") {
+      api.getUpdaterStatus().then((st) => {
+        setLocalUpdState(st);
+        onUpdaterStateChange?.(st);
+      }).catch(() => {});
+      refreshProxyStatus();
+    }
+    if (tab === "toolchain") {
+      api.getStudioCompanionStatus().then(setCompanionSt).catch(() => {});
+    }
   }, [tab]);
 
   const handleInstallCompanion = async () => {
@@ -450,6 +508,25 @@ export const SettingsModal: React.FC<Props> = ({
     api.listRules().then((r) => setCustomRules(r.rules || [])).catch(() => {});
   }, []);
 
+  const requestClose = () => {
+    if (closeTimerRef.current !== null) return;
+    setClosing(true);
+    closeTimerRef.current = window.setTimeout(() => {
+      closeTimerRef.current = null;
+      onCloseRef.current();
+    }, 255);
+  };
+
+  useEffect(
+    () => () => {
+      if (closeTimerRef.current !== null) {
+        window.clearTimeout(closeTimerRef.current);
+        closeTimerRef.current = null;
+      }
+    },
+    []
+  );
+
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
@@ -457,7 +534,7 @@ export const SettingsModal: React.FC<Props> = ({
           setShowPresetMenu(false);
           return;
         }
-        onCloseRef.current();
+        requestClose();
       }
     };
     window.addEventListener("keydown", onKey);
@@ -672,35 +749,108 @@ export const SettingsModal: React.FC<Props> = ({
   };
 
   const TAB_META: Record<SettingsTab, { title: string; sub: string }> = {
-    models: { title: "模型与通道", sub: "统一管理本机 CLI、CC Switch 自动同步与第三方 API" },
+    models: { title: "模型与通道", sub: "统一管理本机 CLI、三角色独立路由、CC Switch 与第三方 API" },
+    voice: { title: "语音与多 Key 池", sub: "多账号 Gemini API Key 自动轮换、Live 模型策略、意图门禁与声纹锁" },
     knowledge: {
       title: "AI 经验库（永久植入）",
       sub: `双机建模 + 地图实战经验已永久生效 · 自动索引本机 ${knowledge?.localSkillsCount ?? 0} 个专业 Skills`,
     },
-    general: { title: "通用与自动化", sub: "推理强度、空间实机抓拍钩子与 CLI 路径" },
+    viewport: { title: "3D 视口与视觉", sub: "WGC 实时 3D 推流帧率/画质、自动去边栏裁切、MobileSAM 与抓拍钩子" },
+    toolchain: { title: "3D 引擎与工具链", sub: "Sculta 3D / Blender / Roblox Open Cloud 状态、Studio 辅助插件与 MCP 网关" },
+    workflow: { title: "工作流与自动化", sub: "推理思考强度、运作模式、代码硬验收门禁、冷眼评审与长记忆压缩" },
     workspaces: { title: "工作区项目", sub: `已管理 ${config.projects.length} 个本地游戏项目目录` },
-    shortcuts: { title: "快捷键", sub: "桌面工作台高频键盘操作一览" },
+    system: { title: "外观、网络与更新", sub: "护眼主题配色、免开系统代理自动接入与 GitCode 一键热更新" },
+    shortcuts: { title: "快捷键", sub: "桌面工作台与实时 3D 视口高频键盘操作一览" },
   };
 
   return (
-    <div className="modal-backdrop" onClick={onClose}>
+    <div className={`modal-backdrop ${closing ? "closing" : ""}`} onClick={requestClose}>
       <div className="settings-dialog" onClick={(e) => e.stopPropagation()}>
-        {/* Left Navigation Rail */}
+        {/* Left Navigation Rail (Grouped Pro Workbench) */}
         <nav className="settings-nav">
-          <div className="settings-nav-title">设置</div>
-          <button className={`settings-nav-item ${tab === "models" ? "active" : ""}`} onClick={() => setTab("models")}>
+          <div className="settings-nav-title">
+            <span>工作台设置</span>
+            <span className="model-badge-mini">v{localUpdState?.currentVersion || "1.0.10"}</span>
+          </div>
+
+          <div className="settings-nav-search">
+            <Search size={12} className="search-ico" />
+            <input
+              placeholder="搜索设置项…"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+            />
+            {searchQuery && (
+              <button type="button" className="search-clear" onClick={() => setSearchQuery("")} title="清空搜索">
+                <X size={11} />
+              </button>
+            )}
+          </div>
+
+          <div className="settings-nav-group">核心 AI</div>
+          <button
+            className={`settings-nav-item ${!searchQuery && tab === "models" ? "active" : ""}`}
+            onClick={() => { setSearchQuery(""); setTab("models"); }}
+          >
             <Cpu size={14} /> 模型与通道
           </button>
-          <button className={`settings-nav-item ${tab === "knowledge" ? "active" : ""}`} onClick={() => setTab("knowledge")}>
+          <button
+            className={`settings-nav-item ${!searchQuery && tab === "voice" ? "active" : ""}`}
+            onClick={() => { setSearchQuery(""); setTab("voice"); }}
+          >
+            <Mic size={14} /> 语音与多 Key 池
+            {config.engine.geminiApiKeys.length > 0 && (
+              <span className="settings-nav-badge ok">{config.engine.geminiApiKeys.length}K</span>
+            )}
+          </button>
+          <button
+            className={`settings-nav-item ${!searchQuery && tab === "knowledge" ? "active" : ""}`}
+            onClick={() => { setSearchQuery(""); setTab("knowledge"); }}
+          >
             <BookOpen size={14} /> AI 经验库
           </button>
-          <button className={`settings-nav-item ${tab === "general" ? "active" : ""}`} onClick={() => setTab("general")}>
-            <SlidersHorizontal size={14} /> 通用与自动化
+
+          <div className="settings-nav-group">视口与工具链</div>
+          <button
+            className={`settings-nav-item ${!searchQuery && tab === "viewport" ? "active" : ""}`}
+            onClick={() => { setSearchQuery(""); setTab("viewport"); }}
+          >
+            <Video size={14} /> 3D 视口与视觉
           </button>
-          <button className={`settings-nav-item ${tab === "workspaces" ? "active" : ""}`} onClick={() => setTab("workspaces")}>
+          <button
+            className={`settings-nav-item ${!searchQuery && tab === "toolchain" ? "active" : ""}`}
+            onClick={() => { setSearchQuery(""); setTab("toolchain"); }}
+          >
+            <Wrench size={14} /> 3D 引擎与工具链
+          </button>
+
+          <div className="settings-nav-group">工作流与项目</div>
+          <button
+            className={`settings-nav-item ${!searchQuery && tab === "workflow" ? "active" : ""}`}
+            onClick={() => { setSearchQuery(""); setTab("workflow"); }}
+          >
+            <SlidersHorizontal size={14} /> 工作流与自动化
+          </button>
+          <button
+            className={`settings-nav-item ${!searchQuery && tab === "workspaces" ? "active" : ""}`}
+            onClick={() => { setSearchQuery(""); setTab("workspaces"); }}
+          >
             <FolderGit2 size={14} /> 工作区项目
+            <span className="settings-nav-badge">{config.projects.length}</span>
           </button>
-          <button className={`settings-nav-item ${tab === "shortcuts" ? "active" : ""}`} onClick={() => setTab("shortcuts")}>
+
+          <div className="settings-nav-group">外观与系统</div>
+          <button
+            className={`settings-nav-item ${!searchQuery && tab === "system" ? "active" : ""}`}
+            onClick={() => { setSearchQuery(""); setTab("system"); }}
+          >
+            <Palette size={14} /> 外观、网络与更新
+            {localUpdState?.checkResult?.hasUpdate && <span className="settings-nav-badge ok">NEW</span>}
+          </button>
+          <button
+            className={`settings-nav-item ${!searchQuery && tab === "shortcuts" ? "active" : ""}`}
+            onClick={() => { setSearchQuery(""); setTab("shortcuts"); }}
+          >
             <Keyboard size={14} /> 快捷键
           </button>
         </nav>
@@ -709,11 +859,15 @@ export const SettingsModal: React.FC<Props> = ({
         <div className="settings-main">
           <div className="settings-head">
             <div>
-              <div style={{ fontSize: 13.5, fontWeight: 650, color: "var(--ink)" }}>{TAB_META[tab].title}</div>
-              <div style={{ fontSize: 11, color: "var(--ink-3)" }}>{TAB_META[tab].sub}</div>
+              <div style={{ fontSize: 14, fontWeight: 680, color: "var(--ink)" }}>
+                {searchQuery.trim() ? `搜索结果：“${searchQuery.trim()}”` : TAB_META[tab].title}
+              </div>
+              <div style={{ fontSize: 11.5, color: "var(--ink-3)" }}>
+                {searchQuery.trim() ? `找到 ${searchHits.length} 个匹配设置项，点击直达对应分区` : TAB_META[tab].sub}
+              </div>
             </div>
             <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-              {tab === "models" && (
+              {!searchQuery.trim() && tab === "models" && (
                 <div className="popover-wrap">
                   <button
                     type="button"
@@ -739,16 +893,54 @@ export const SettingsModal: React.FC<Props> = ({
                   )}
                 </div>
               )}
-              <button className="btn btn-ghost btn-icon sm" onClick={onClose} title="关闭 (Esc)">
+              <button className="btn btn-ghost btn-icon sm" onClick={requestClose} title="关闭 (Esc)">
                 <X size={15} />
               </button>
             </div>
           </div>
 
           <div className="settings-body">
-            {/* TAB 1: Models & Providers (Accordion List) */}
+            {/* Search Results Overlay View */}
+            {searchQuery.trim() ? (
+              <div key="search-results" className="settings-tab-stage">
+              {searchHits.length > 0 ? (
+                <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                  {searchHits.map((hit) => (
+                    <button
+                      key={`${hit.tab}_${hit.title}`}
+                      type="button"
+                      className="settings-search-hit"
+                      onClick={() => {
+                        setTab(hit.tab);
+                        setSearchQuery("");
+                      }}
+                    >
+                      <div style={{ minWidth: 0 }}>
+                        <div className="setting-row-title">{hit.title}</div>
+                        <div className="setting-row-desc">{hit.desc}</div>
+                      </div>
+                      <span className="model-badge-mini" style={{ flexShrink: 0 }}>
+                        {TAB_META[hit.tab].title} →
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              ) : (
+                <div className="setting-row" style={{ justifyContent: "center", padding: "28px 16px", color: "var(--ink-3)" }}>
+                  没有找到匹配“{searchQuery.trim()}”的设置项，试试搜索：key、帧率、代理、sculta、门禁、主题
+                </div>
+              )}
+              </div>
+            ) : (
+            <div key={tab} className="settings-tab-stage">
+            {/* TAB: Models & Providers */}
             {tab === "models" && (
               <>
+                <div className="settings-group">
+                  <div className="settings-group-header">
+                    <div className="settings-group-title"><Cpu size={13} /> 本机 CLI 与三角色独立路由</div>
+                  </div>
+                  <div className="settings-group-card">
                 {/* Built-in Local CLIs summary */}
                 <div className="setting-row">
                   <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
@@ -817,7 +1009,14 @@ export const SettingsModal: React.FC<Props> = ({
                     </div>
                   </div>
                 </div>
+                  </div>
+                </div>
 
+                <div className="settings-group">
+                  <div className="settings-group-header">
+                    <div className="settings-group-title"><Plug size={13} /> 外部 API 通道与 CC Switch 自动同步</div>
+                    <span className="settings-group-sub">点击展开配置或一键测速</span>
+                  </div>
                 {/* Auto-Synced CC Switch Local Database Accordion */}
                 <div className={`acc-card ${expandedId === "cc_switch_sync" ? "open" : ""}`}>
                   <div className="acc-head" onClick={() => toggleExpand("cc_switch_sync")}>
@@ -1092,12 +1291,100 @@ export const SettingsModal: React.FC<Props> = ({
                     </div>
                   );
                 })}
+                </div>
               </>
             )}
 
-            {/* TAB 2: General & Automation */}
-            {tab === "general" && (
+            {/* TAB: Voice Live & Multi-Key Pool */}
+            {tab === "voice" && (
+              <VoicePoolTab
+                config={config}
+                geminiKeysText={geminiKeysText}
+                setGeminiKeysText={setGeminiKeysText}
+                onSaveEngine={onSaveEngine}
+                setStatusMsg={setStatusMsg}
+              />
+            )}
+
+            {/* TAB: Real-Time 3D Viewport & Vision */}
+            {tab === "viewport" && (
+              <ViewportVisionTab
+                autoCapture={autoCapture}
+                setAutoCapture={setAutoCapture}
+                autoDecompose={autoDecompose}
+                setAutoDecompose={setAutoDecompose}
+                setStatusMsg={setStatusMsg}
+              />
+            )}
+
+            {/* TAB: 3D Engines, Plugins & Toolchain */}
+            {tab === "toolchain" && (
+              <ToolchainTab
+                companionSt={companionSt}
+                companionBusy={companionBusy}
+                showCompanionCode={showCompanionCode}
+                setShowCompanionCode={setShowCompanionCode}
+                onInstallCompanion={handleInstallCompanion}
+                onUninstallCompanion={handleUninstallCompanion}
+                onCancelCompanion={() => {
+                  companionOpRef.current?.cancel();
+                  companionOpRef.current = null;
+                  setCompanionBusy(false);
+                }}
+                agyBin={agyBin}
+                setAgyBin={setAgyBin}
+                codexBin={codexBin}
+                setCodexBin={setCodexBin}
+                geminiCliBin={geminiCliBin}
+                setGeminiCliBin={setGeminiCliBin}
+                showAdvancedCli={showAdvancedCli}
+                setShowAdvancedCli={setShowAdvancedCli}
+                setStatusMsg={setStatusMsg}
+              />
+            )}
+
+            {/* TAB: Appearance, Network & Updates (Split from General) */}
+            {tab === "system" && (
               <>
+                {onSaveTheme && (
+                  <div className="settings-group">
+                    <div className="settings-group-header">
+                      <div className="settings-group-title"><Palette size={13} /> 外观与护眼配色</div>
+                    </div>
+                    <div className="settings-group-card">
+                      <div className="setting-row">
+                        <div>
+                          <div className="setting-row-title">界面外观主题（护眼配色）</div>
+                          <div className="setting-row-desc">默认跟随 Windows 系统浅色/深色主题自动切换，也可手动固定</div>
+                        </div>
+                        <div className="seg-pill">
+                          {(
+                            [
+                              ["system", "跟随系统"],
+                              ["light", "柔和浅色"],
+                              ["dark", "静谧深色"],
+                            ] as const
+                          ).map(([val, lbl]) => (
+                            <button
+                              key={val}
+                              type="button"
+                              className={(config.ui?.theme || "system") === val ? "active" : ""}
+                              onClick={() => onSaveTheme(val)}
+                            >
+                              {lbl}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                <div className="settings-group">
+                  <div className="settings-group-header">
+                    <div className="settings-group-title"><Globe size={13} /> 软件更新与网络代理</div>
+                  </div>
+                  <div className="settings-group-card">
                 <div className="setting-row" style={{ flexDirection: "column", alignItems: "stretch", gap: 10 }}>
                   <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
                     <div>
@@ -1345,242 +1632,132 @@ export const SettingsModal: React.FC<Props> = ({
                     </div>
                   )}
                 </div>
+                  </div>
+                </div>
+              </>
+            )}
 
-                {/* Lightweight Open-Source Roblox Studio Companion Plugin */}
-                <div className="setting-row" style={{ flexDirection: "column", alignItems: "stretch", gap: 8 }}>
-                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
-                    <div style={{ minWidth: 0 }}>
-                      <div className="setting-row-title" style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                        <span>轻量开源 Studio 辅助插件</span>
-                        <span className={`model-badge-mini ${companionSt?.installed ? "on" : ""}`}>
-                          {companionSt?.installed ? `已安装 v${companionSt.installedVersion || companionSt.latestVersion}` : "未安装（可选）"}
-                        </span>
-                        {companionSt?.activity?.humanBusy && (
-                          <span className="update-badge-inline">检测到你正在手操 Studio</span>
-                        )}
+            {/* TAB: Workflow & Automation (Split from General) */}
+            {tab === "workflow" && (
+              <>
+                <div className="settings-group">
+                  <div className="settings-group-header">
+                    <div className="settings-group-title"><SlidersHorizontal size={13} /> 推理强度与默认运作流</div>
+                  </div>
+                  <div className="settings-group-card">
+                    <div className="setting-row">
+                      <div>
+                        <div className="setting-row-title">默认推理思考强度</div>
+                        <div className="setting-row-desc">作用于 Antigravity CLI 与 Codex CLI，也可在输入框随时临时切换</div>
                       </div>
-                      <div className="setting-row-desc">
-                        单文件开源 Luau 插件（DreamcraftCompanion.lua）：补齐「用户手操礼让心跳」「视口手机刘海安全区参考线」与「多屏/联机速览」
-                      </div>
+                      <PopoverMenu value={effort} options={EFFORT_OPTIONS} onChange={setEffort} bordered align="right" />
                     </div>
-                    <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
-                      {companionBusy ? (
-                        <button
-                          type="button"
-                          className="btn btn-danger-ghost btn-sm"
-                          onClick={() => {
-                            companionOpRef.current?.cancel();
-                            companionOpRef.current = null;
-                            setCompanionBusy(false);
-                          }}
-                        >
-                          <Square size={10} fill="currentColor" /> 停止
+
+                    <div className="setting-row">
+                      <div>
+                        <div className="setting-row-title">默认运作模式</div>
+                        <div className="setting-row-desc">自动：按任务智能分流；快速：单轮极速省额度；持续：分阶段 + 存档点 + 独立评审</div>
+                      </div>
+                      <div className="seg-pill">
+                        <button type="button" className={wfDefaultSpeed === "auto" ? "active" : ""} onClick={() => setWfDefaultSpeed("auto")}>
+                          自动
                         </button>
-                      ) : (
-                        <>
-                          <button type="button" className="btn btn-primary btn-sm" onClick={handleInstallCompanion}>
-                            <Plug size={12} />
-                            {companionSt?.installed ? "重新安装/更新" : "一键安装插件"}
-                          </button>
-                          {companionSt?.installed && (
-                            <button type="button" className="btn btn-danger-ghost btn-sm" onClick={handleUninstallCompanion}>
-                              卸载
-                            </button>
-                          )}
-                        </>
-                      )}
+                        <button type="button" className={wfDefaultSpeed === "fast" ? "active" : ""} onClick={() => setWfDefaultSpeed("fast")}>
+                          快速
+                        </button>
+                        <button type="button" className={wfDefaultSpeed === "continuous" ? "active" : ""} onClick={() => setWfDefaultSpeed("continuous")}>
+                          持续
+                        </button>
+                      </div>
                     </div>
                   </div>
-                  {companionSt?.pluginPath && (
-                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                      <span className="mono" style={{ fontSize: 10.5, color: "var(--ink-3)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                        路径：{companionSt.pluginPath}
-                      </span>
-                      <button
-                        type="button"
-                        className="btn btn-ghost btn-sm"
-                        style={{ padding: "2px 6px", fontSize: 11, flexShrink: 0 }}
-                        onClick={() => setShowCompanionCode((v) => !v)}
+                </div>
+
+                <div className="settings-group">
+                  <div className="settings-group-header">
+                    <div className="settings-group-title"><Check size={13} /> 质量验收门禁与冷眼评审</div>
+                  </div>
+                  <div className="settings-group-card">
+                    <div className="setting-row">
+                      <div>
+                        <div className="setting-row-title">代码级硬验收门禁</div>
+                        <div className="setting-row-desc">改完场景/动作/玩法脚本却缺实机证据或 Playtest 报错时自动拦截并返工</div>
+                      </div>
+                      <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                        <select
+                          className="select"
+                          style={{ height: 26, fontSize: 11 }}
+                          value={wfMaxRetries}
+                          onChange={(e) => setWfMaxRetries(Number(e.target.value))}
+                          title="最大自动返工轮次"
+                        >
+                          <option value={1}>最多返工 1 轮</option>
+                          <option value={2}>最多返工 2 轮</option>
+                          <option value={0}>仅拦截不返工</option>
+                        </select>
+                        <Switch checked={wfHardGate} onChange={setWfHardGate} />
+                      </div>
+                    </div>
+
+                    <div className="setting-row">
+                      <div>
+                        <div className="setting-row-title">独立冷眼视觉评审</div>
+                        <div className="setting-row-desc">零上下文偏见对照效果图打分挑刺，低于 7.5 分自动精修 1 轮</div>
+                      </div>
+                      <div className="seg-pill">
+                        <button type="button" className={wfVisualCritic === "auto" ? "active" : ""} onClick={() => setWfVisualCritic("auto")}>
+                          自动
+                        </button>
+                        <button type="button" className={wfVisualCritic === "always" ? "active" : ""} onClick={() => setWfVisualCritic("always")}>
+                          始终
+                        </button>
+                        <button type="button" className={wfVisualCritic === "off" ? "active" : ""} onClick={() => setWfVisualCritic("off")}>
+                          关闭
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="settings-group">
+                  <div className="settings-group-header">
+                    <div className="settings-group-title"><Save size={13} /> 场景安全存档与长对话记忆</div>
+                  </div>
+                  <div className="settings-group-card">
+                    <div className="setting-row">
+                      <div>
+                        <div className="setting-row-title">修改 Studio 后自动保存场景 (save_place)</div>
+                        <div className="setting-row-desc">每轮 Studio 场景修改完成后自动写盘保存，避免进度丢失</div>
+                      </div>
+                      <Switch checked={autoSaveStudio} onChange={setAutoSaveStudio} />
+                    </div>
+
+                    <div className="setting-row">
+                      <div>
+                        <div className="setting-row-title">持续模式各阶段前自动创建安全存档点</div>
+                        <div className="setting-row-desc">自动快照 Git 改动、脏文件与 Studio 场景文件，改飞随时一键回滚</div>
+                      </div>
+                      <Switch checked={wfAutoCheckpoint} onChange={setWfAutoCheckpoint} />
+                    </div>
+
+                    <div className="setting-row">
+                      <div>
+                        <div className="setting-row-title">长对话自动压缩记忆阈值</div>
+                        <div className="setting-row-desc">消息数超过阈值后自动沉淀坐标、已完成板块与用户禁令，防失忆</div>
+                      </div>
+                      <select
+                        className="select"
+                        style={{ height: 26, fontSize: 11 }}
+                        value={wfCompactThreshold}
+                        onChange={(e) => setWfCompactThreshold(Number(e.target.value))}
                       >
-                        {showCompanionCode ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
-                        查看开源源码
-                      </button>
-                    </div>
-                  )}
-                  {showCompanionCode && companionSt?.sourcePreview && (
-                    <pre className="wf-memory-pre" style={{ maxHeight: 150, fontSize: 10.5 }}>
-                      {companionSt.sourcePreview}
-                    </pre>
-                  )}
-                </div>
-
-                {onSaveTheme && (
-                  <div className="setting-row">
-                    <div>
-                      <div className="setting-row-title">界面外观主题（护眼配色）</div>
-                      <div className="setting-row-desc">默认跟随 Windows 系统浅色/深色主题自动切换，也可手动固定</div>
-                    </div>
-                    <div className="seg-pill">
-                      {(
-                        [
-                          ["system", "跟随系统"],
-                          ["light", "柔和浅色"],
-                          ["dark", "静谧深色"],
-                        ] as const
-                      ).map(([val, lbl]) => (
-                        <button
-                          key={val}
-                          type="button"
-                          className={(config.ui?.theme || "system") === val ? "active" : ""}
-                          onClick={() => onSaveTheme(val)}
-                        >
-                          {lbl}
-                        </button>
-                      ))}
+                        <option value={12}>12 条自动压缩</option>
+                        <option value={16}>16 条自动压缩</option>
+                        <option value={24}>24 条自动压缩</option>
+                        <option value={40}>40 条自动压缩</option>
+                      </select>
                     </div>
                   </div>
-                )}
-
-                <div className="setting-row">
-                  <div>
-                    <div className="setting-row-title">默认推理思考强度</div>
-                    <div className="setting-row-desc">作用于 Antigravity CLI 与 Codex CLI，也可在输入框随时临时切换</div>
-                  </div>
-                  <PopoverMenu value={effort} options={EFFORT_OPTIONS} onChange={setEffort} bordered align="right" />
-                </div>
-
-                <div className="setting-row">
-                  <div>
-                    <div className="setting-row-title">修改场景后自动同机位抓拍实机图</div>
-                    <div className="setting-row-desc">仅在 Agent 模式生效，优先按锁定对比机位抓拍并附在回复下方</div>
-                  </div>
-                  <Switch checked={autoCapture} onChange={setAutoCapture} />
-                </div>
-
-                <div className="setting-row">
-                  <div>
-                    <div className="setting-row-title">修改 Studio 后自动保存场景 (save_place)</div>
-                    <div className="setting-row-desc">每轮 Studio 场景修改完成后自动写盘保存，避免进度丢失</div>
-                  </div>
-                  <Switch checked={autoSaveStudio} onChange={setAutoSaveStudio} />
-                </div>
-
-                <div className="setting-row">
-                  <div>
-                    <div className="setting-row-title">地形图 / 建模图 / 效果图点开自动拆解热区</div>
-                    <div className="setting-row-desc">支持 Antigravity CLI、Codex CLI、视觉 API 及本地视觉引擎，UI/贴图按需点击拆解</div>
-                  </div>
-                  <Switch checked={autoDecompose} onChange={setAutoDecompose} />
-                </div>
-
-                <div style={{ fontSize: 11.5, fontWeight: 600, color: "var(--ink-3)", marginTop: 6 }}>
-                  智能运作流与验收门禁（GameCraft 核心引擎）
-                </div>
-
-                <div className="setting-row">
-                  <div>
-                    <div className="setting-row-title">默认运作模式</div>
-                    <div className="setting-row-desc">自动：按任务智能分流；快速：单轮极速省额度；持续：分阶段 + 存档点 + 独立评审</div>
-                  </div>
-                  <div className="seg-pill">
-                    <button type="button" className={wfDefaultSpeed === "auto" ? "active" : ""} onClick={() => setWfDefaultSpeed("auto")}>
-                      自动
-                    </button>
-                    <button type="button" className={wfDefaultSpeed === "fast" ? "active" : ""} onClick={() => setWfDefaultSpeed("fast")}>
-                      快速
-                    </button>
-                    <button type="button" className={wfDefaultSpeed === "continuous" ? "active" : ""} onClick={() => setWfDefaultSpeed("continuous")}>
-                      持续
-                    </button>
-                  </div>
-                </div>
-
-                <div className="setting-row">
-                  <div>
-                    <div className="setting-row-title">代码级硬验收门禁</div>
-                    <div className="setting-row-desc">改完场景/动作/玩法脚本却缺实机证据或 Playtest 报错时自动拦截并返工</div>
-                  </div>
-                  <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                    <select
-                      className="select"
-                      style={{ height: 26, fontSize: 11 }}
-                      value={wfMaxRetries}
-                      onChange={(e) => setWfMaxRetries(Number(e.target.value))}
-                      title="最大自动返工轮次"
-                    >
-                      <option value={1}>最多返工 1 轮</option>
-                      <option value={2}>最多返工 2 轮</option>
-                      <option value={0}>仅拦截不返工</option>
-                    </select>
-                    <Switch checked={wfHardGate} onChange={setWfHardGate} />
-                  </div>
-                </div>
-
-                <div className="setting-row">
-                  <div>
-                    <div className="setting-row-title">持续模式各阶段前自动创建安全存档点</div>
-                    <div className="setting-row-desc">自动快照 Git 改动、脏文件与 Studio 场景文件，改飞随时一键回滚</div>
-                  </div>
-                  <Switch checked={wfAutoCheckpoint} onChange={setWfAutoCheckpoint} />
-                </div>
-
-                <div className="setting-row">
-                  <div>
-                    <div className="setting-row-title">独立冷眼视觉评审</div>
-                    <div className="setting-row-desc">零上下文偏见对照效果图打分挑刺，低于 7.5 分自动精修 1 轮</div>
-                  </div>
-                  <div className="seg-pill">
-                    <button type="button" className={wfVisualCritic === "auto" ? "active" : ""} onClick={() => setWfVisualCritic("auto")}>
-                      自动
-                    </button>
-                    <button type="button" className={wfVisualCritic === "always" ? "active" : ""} onClick={() => setWfVisualCritic("always")}>
-                      始终
-                    </button>
-                    <button type="button" className={wfVisualCritic === "off" ? "active" : ""} onClick={() => setWfVisualCritic("off")}>
-                      关闭
-                    </button>
-                  </div>
-                </div>
-
-                <div className="setting-row">
-                  <div>
-                    <div className="setting-row-title">长对话自动压缩记忆阈值</div>
-                    <div className="setting-row-desc">消息数超过阈值后自动沉淀坐标、已完成板块与用户禁令，防失忆</div>
-                  </div>
-                  <select
-                    className="select"
-                    style={{ height: 26, fontSize: 11 }}
-                    value={wfCompactThreshold}
-                    onChange={(e) => setWfCompactThreshold(Number(e.target.value))}
-                  >
-                    <option value={12}>12 条自动压缩</option>
-                    <option value={16}>16 条自动压缩</option>
-                    <option value={24}>24 条自动压缩</option>
-                    <option value={40}>40 条自动压缩</option>
-                  </select>
-                </div>
-
-                <div className={`acc-card ${showAdvancedCli ? "open" : ""}`}>
-                  <div className="acc-head" onClick={() => setShowAdvancedCli((v) => !v)}>
-                    {showAdvancedCli ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-                    <span style={{ fontWeight: 550, fontSize: 12, color: "var(--ink-2)" }}>高级 · 手动指定 CLI 可执行路径（留空自动探测）</span>
-                  </div>
-                  {showAdvancedCli && (
-                    <div className="acc-body">
-                      <div className="field">
-                        <label>Antigravity CLI (agy.EXE)</label>
-                        <input className="input mono" placeholder="自动探测" value={agyBin} onChange={(e) => setAgyBin(e.target.value)} />
-                      </div>
-                      <div className="field">
-                        <label>Codex CLI (codex.exe)</label>
-                        <input className="input mono" placeholder="自动探测" value={codexBin} onChange={(e) => setCodexBin(e.target.value)} />
-                      </div>
-                      <div className="field">
-                        <label>Gemini CLI (gemini · npm i -g @google/gemini-cli)</label>
-                        <input className="input mono" placeholder="自动探测" value={geminiCliBin} onChange={(e) => setGeminiCliBin(e.target.value)} />
-                      </div>
-                    </div>
-                  )}
                 </div>
               </>
             )}
@@ -1657,8 +1834,8 @@ export const SettingsModal: React.FC<Props> = ({
                   />
                 </div>
 
-                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6, flexWrap: "wrap" }}>
-                  <div style={{ display: "flex", gap: 5, flexWrap: "wrap" }}>
+                <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                  <div className="settings-knowledge-pills">
                     <button
                       type="button"
                       className={`btn btn-sm ${knowledgeSubTab === "rules" ? "btn-primary" : ""}`}
@@ -1929,7 +2106,7 @@ export const SettingsModal: React.FC<Props> = ({
 
             {/* TAB 4: Keyboard Shortcuts */}
             {tab === "shortcuts" && (
-              <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+              <div className="settings-shortcuts-grid">
                 {SHORTCUTS.map((s) => (
                   <div key={s.label} className="shortcut-row">
                     <span style={{ color: "var(--ink)" }}>{s.label}</span>
@@ -1938,14 +2115,20 @@ export const SettingsModal: React.FC<Props> = ({
                 ))}
               </div>
             )}
+            </div>
+            )}
           </div>
 
           <div className="settings-foot">
-            <div style={{ fontSize: 11.5, color: statusMsg ? (statusMsg.ok ? "var(--green)" : "#fda4af") : "var(--ink-3)" }}>
+            <div
+              key={statusMsg?.text || "idle"}
+              className="settings-status-toast"
+              style={{ fontSize: 11.5, color: statusMsg ? (statusMsg.ok ? "var(--green)" : "#fda4af") : "var(--ink-3)" }}
+            >
               {statusMsg ? statusMsg.text : "修改后点击右侧「保存设置」即时生效"}
             </div>
             <div style={{ display: "flex", gap: 7 }}>
-              <button className="btn btn-sm" onClick={onClose}>关闭</button>
+              <button className="btn btn-sm" onClick={requestClose}>关闭</button>
               <button className="btn btn-primary btn-sm" onClick={handleSave} disabled={saving}>
                 <Save size={12} /> 保存设置
               </button>

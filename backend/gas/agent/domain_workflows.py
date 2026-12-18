@@ -976,7 +976,7 @@ def build_stage_execution_footer(domain_info: dict[str, Any], stage: dict[str, A
         return (
             "本阶段执行铁律（预算 14 步 · 3D 建模专精阶段）：\n"
             "1. 禁止重复读取 AGENTS.md / MODELING_PIPELINE.md；直接用 `blender_run` / `sculta_eval` + `model_part_sculpt` 落地真实几何与材质改动，严禁空改或只写口头计划。\n"
-            "2. 导出 `.glb/.fbx` 后必调 `qa_check_model(deep_audit=True)` 干净回读，并产出多角度四视图 / `compare_sheet` 左右对照图核验。\n"
+            "2. 导出 `.glb/.fbx` 后必调 `qa_check_model(deep_audit=True)` 干净回读，并产出多角度四视图 / `compare_sheet` 左右对照图核验；需导入 Roblox Studio 时可直接调 `roblox_open_cloud_upload_asset` 经 Open Cloud 自动上传并入场（免手点 Import 弹窗）。\n"
             "3. 角色/怪物逐件精雕锁母版节点必须调 `ask_user` 请用户拍板锁定后再进入下一件。"
         )
     if dom == "map_level":

@@ -1,7 +1,7 @@
 {
-  "version": "1.0.9",
+  "version": "1.0.10",
   "repo": "https://github.com/qjwyhdd1234/GameCraft",
   "branch": "main",
-  "publishedAt": "2026-12-17",
-  "notes": "GameCraft v1.0.9：全面统一 GameCraft 品牌与 macOS 安装包（GameCraft.app / GameCraft-macOS-arm64.dmg）；修复弹出菜单毛玻璃通透感与后台额度查询误弹登录页问题，原生自动探测 Mihomo 17877 代理端口，集成 v1.0.8 Liquid Glass 全界面与实时语音引擎。"
+  "publishedAt": "2026-12-18",
+  "notes": "GameCraft v1.0.10：全栈 Agent/语音/界面性能优化与降耗（动态工具集精简、KV-Cache 前缀稳定、并发只读工具调用、旧工具输出折叠、Silero VAD 静音门控与打断截断、前端首包减重 70.5%、3D 空闲停帧与滚动虚拟化）；修复对话文字模糊、输入框遮挡消息与灵动岛原地展开收起交互。"
 }

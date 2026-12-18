@@ -71,6 +71,9 @@ _MUTATING_MCP_TOOLS = {
     "dreamcraft_run_command",
     "dreamcraft_execute_luau",
     "dreamcraft_studio_save",
+    "dreamcraft_open_cloud_upload_asset",
+    "dreamcraft_open_cloud_invoke",
+    "dreamcraft_insert_asset",
     "dreamcraft_blender_run",
     "dreamcraft_forma_run",
     "dreamcraft_live_tune_patch",
@@ -803,6 +806,73 @@ MCP_TOOL_SPECS: list[dict[str, Any]] = [
         "inputSchema": {"type": "object", "properties": {}},
     },
     {
+        "name": "dreamcraft_open_cloud_upload_asset",
+        "description": (
+            "Upload a local 3D model (.glb/.fbx/.rbxm), image, or audio file to Roblox Open Cloud via Studio MCP "
+            "(zero API key needed) and optionally insert it directly into the live Roblox Studio scene."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "Project-relative file path"},
+                "display_name": {"type": "string"},
+                "description": {"type": "string"},
+                "asset_type": {"type": "string", "enum": ["Model", "Decal", "Audio"]},
+                "insert_into_scene": {"type": "boolean"},
+                "parent_path": {"type": "string"},
+                "position": {"type": "array", "items": {"type": "number"}},
+                "poll_timeout_sec": {"type": "number"},
+            },
+            "required": ["path"],
+        },
+    },
+    {
+        "name": "dreamcraft_open_cloud_invoke",
+        "description": (
+            "Invoke any Roblox Open Cloud REST endpoint through Studio MCP "
+            "(zero API key needed; Studio manages permissions)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "endpoint": {"type": "string"},
+                "method": {"type": "string", "enum": ["GET", "POST", "PUT", "PATCH", "DELETE"]},
+                "body": {},
+                "body_encoding": {"type": "string", "enum": ["json", "multipart"]},
+                "files": {"type": "array", "items": {"type": "object"}},
+                "confirm_high_risk": {"type": "boolean"},
+            },
+            "required": ["endpoint"],
+        },
+    },
+    {
+        "name": "dreamcraft_search_asset",
+        "description": "Search Roblox user/group/universe inventory or Creator Store assets.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string"},
+                "asset_type": {"type": "string"},
+                "max_results": {"type": "integer"},
+            },
+        },
+    },
+    {
+        "name": "dreamcraft_insert_asset",
+        "description": "Insert an existing Roblox asset by asset_id into the open Roblox Studio scene.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "asset_id": {"type": "integer"},
+                "asset_name": {"type": "string"},
+                "asset_type": {"type": "string"},
+                "parent_path": {"type": "string"},
+                "position": {"type": "array", "items": {"type": "number"}},
+            },
+            "required": ["asset_id"],
+        },
+    },
+    {
         "name": "dreamcraft_blender_run",
         "description": "Execute a headless Blender 5.2 Python script in the active project and hot-reload updated 3D models on Canvas.",
         "inputSchema": {
@@ -900,6 +970,7 @@ _READONLY_MCP_TOOLS = {
     "dreamcraft_studio_isolate_inspect",
     "dreamcraft_mesh_qa",
     "dreamcraft_live_tune_scan",
+    "dreamcraft_search_asset",
 }
 _NON_DESTRUCTIVE_MCP_TOOLS = {
     "dreamcraft_studio_save",
@@ -2554,6 +2625,18 @@ class DreamcraftMcpGateway:
             elif tool_name == "dreamcraft_studio_save":
                 out_obj = await executor.execute("studio_save_place", args)
                 summary = "保存 Roblox Studio 场景"
+            elif tool_name == "dreamcraft_open_cloud_upload_asset":
+                out_obj = await executor.execute("roblox_open_cloud_upload_asset", args)
+                summary = f"Open Cloud 上传资产 ({args.get('display_name') or args.get('path') or ''})"
+            elif tool_name == "dreamcraft_open_cloud_invoke":
+                out_obj = await executor.execute("roblox_open_cloud_invoke", args)
+                summary = f"Open Cloud {str(args.get('method') or 'GET').upper()} {args.get('endpoint') or ''}"
+            elif tool_name == "dreamcraft_search_asset":
+                out_obj = await executor.execute("roblox_search_asset", args)
+                summary = f"检索 Roblox 资产 ({args.get('query') or args.get('asset_type') or 'all'})"
+            elif tool_name == "dreamcraft_insert_asset":
+                out_obj = await executor.execute("roblox_insert_asset", args)
+                summary = f"插入 Roblox 资产 ({args.get('asset_name') or args.get('asset_id') or ''})"
             elif tool_name == "dreamcraft_blender_run":
                 b_args = dict(args)
                 if "inline_code" in b_args and "code" not in b_args:

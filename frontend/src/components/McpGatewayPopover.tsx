@@ -63,13 +63,16 @@ export const McpGatewayPopover: React.FC<Props> = ({
     if (open) setActiveTab(initialTab);
   }, [open, initialTab]);
 
+  const onVoiceStatusChangeRef = useRef(onVoiceStatusChange);
+  onVoiceStatusChangeRef.current = onVoiceStatusChange;
+
   useEffect(() => {
     if (!open || activeTab !== "voice") return;
     api
       .getVoiceAgentStatus()
-      .then((st) => onVoiceStatusChange?.(st))
+      .then((st) => onVoiceStatusChangeRef.current?.(st))
       .catch(() => {});
-  }, [open, activeTab, onVoiceStatusChange]);
+  }, [open, activeTab]);
 
   useEffect(() => {
     if (status?.namedTunnelOrigin) setNamedOrigin(status.namedTunnelOrigin);

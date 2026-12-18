@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   ArrowUpCircle,
   Bell,
@@ -215,6 +215,12 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
 
   const [isDragging, setIsDragging] = useState(false);
   const [isReturning, setIsReturning] = useState(false);
+  const [expandShift, setExpandShift] = useState<IslandPos>({ x: 0, y: 0 });
+  const expandShiftRef = useRef<IslandPos>(expandShift);
+  expandShiftRef.current = expandShift;
+  const [expandMode, setExpandMode] = useState<"down" | "up">("down");
+  const [stageMaxH, setStageMaxH] = useState<number | null>(null);
+  const [isAdaptiveMorph, setIsAdaptiveMorph] = useState(false);
 
   const onToggleRef = useRef(onToggle);
   onToggleRef.current = onToggle;
@@ -222,6 +228,7 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
   const lastTapAtRef = useRef(0);
   const tapTimerRef = useRef<number | null>(null);
   const returnTimerRef = useRef<number | null>(null);
+  const morphTimerRef = useRef<number | null>(null);
   const cleanupDragRef = useRef<(() => void) | null>(null);
 
   const isUpdating = updaterState?.status === "downloading" || updaterState?.status === "applying";
@@ -277,17 +284,61 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
     }, 500);
   }, []);
 
-  // Re-clamp safely when expanding near screen edges
-  useEffect(() => {
-    if (!isDisplaced) return;
-    const estW = open ? Math.min(452, window.innerWidth - 24) : undefined;
-    const estH = open ? 372 : undefined;
-    const clamped = clampPos(posRef.current.x, posRef.current.y, estW, estH);
-    if (clamped.x !== posRef.current.x || clamped.y !== posRef.current.y) {
-      setPos(clamped);
-      savePos(clamped);
+  // Adaptive directional expansion: near top -> expand down; middle -> bloom symmetrically from center; near bottom -> stretch purely upward
+  useLayoutEffect(() => {
+    const triggerMorph = () => {
+      setIsAdaptiveMorph(true);
+      if (morphTimerRef.current !== null) window.clearTimeout(morphTimerRef.current);
+      morphTimerRef.current = window.setTimeout(() => {
+        setIsAdaptiveMorph(false);
+        morphTimerRef.current = null;
+      }, 340);
+    };
+
+    if (!open) {
+      if (expandShiftRef.current.x !== 0 || expandShiftRef.current.y !== 0) triggerMorph();
+      setExpandShift({ x: 0, y: 0 });
+      setStageMaxH(null);
+      return;
     }
-  }, [open, isDisplaced, clampPos]);
+    const recalcAdaptive = (animate: boolean) => {
+      const vw = window.innerWidth || 1280;
+      const vh = window.innerHeight || 800;
+      const closedH = 32;
+      const openBarH = 40;
+      const barGrowth = openBarH - closedH;
+      const stageEl = clusterRef.current?.querySelector(".di-stage") as HTMLElement | null;
+      const measuredStageH = stageEl ? Math.ceil(stageEl.scrollHeight || stageEl.offsetHeight) : 420;
+      const openW = Math.min(452, vw - 24);
+      const pillTop = ANCHOR_TOP + posRef.current.y;
+      const spaceAbove = Math.max(0, pillTop - SAFE_MARGIN);
+      const spaceBelow = Math.max(0, vh - SAFE_MARGIN - (pillTop + closedH));
+      const expandDown = spaceBelow >= measuredStageH + barGrowth + 8 || spaceBelow >= spaceAbove;
+      const mode: "down" | "up" = expandDown ? "down" : "up";
+      const nextStageMaxH = Math.max(140, Math.floor((expandDown ? spaceBelow : spaceAbove) - barGrowth - 8));
+      const openH = openBarH + Math.min(measuredStageH, nextStageMaxH);
+      const shiftY = mode === "up"
+        ? Math.round(Math.max(SAFE_MARGIN, pillTop - Math.max(0, openH - closedH)) - pillTop)
+        : 0;
+      const maxAbsX = Math.max(0, Math.floor((vw - openW) / 2) - SAFE_MARGIN);
+      const shiftX = Math.round(Math.max(-maxAbsX, Math.min(maxAbsX, posRef.current.x)) - posRef.current.x);
+      setExpandMode(mode);
+      setStageMaxH(nextStageMaxH);
+      if (shiftX !== expandShiftRef.current.x || shiftY !== expandShiftRef.current.y) {
+        if (animate) triggerMorph();
+        setExpandShift({ x: shiftX, y: shiftY });
+      }
+    };
+
+    recalcAdaptive(true);
+
+    // Keep bottom/center/top clamping exact if stage content height changes while open
+    const stageEl = clusterRef.current?.querySelector(".di-stage") as HTMLElement | null;
+    if (!stageEl || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(() => recalcAdaptive(true));
+    ro.observe(stageEl);
+    return () => ro.disconnect();
+  }, [open]);
 
   useEffect(() => {
     const onResize = () => {
@@ -306,6 +357,7 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
     return () => {
       if (tapTimerRef.current !== null) window.clearTimeout(tapTimerRef.current);
       if (returnTimerRef.current !== null) window.clearTimeout(returnTimerRef.current);
+      if (morphTimerRef.current !== null) window.clearTimeout(morphTimerRef.current);
       cleanupDragRef.current?.();
     };
   }, []);
@@ -321,8 +373,8 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
 
     const startClientX = e.clientX;
     const startClientY = e.clientY;
-    const originX = posRef.current.x;
-    const originY = posRef.current.y;
+    const originX = posRef.current.x + (open ? expandShiftRef.current.x : 0);
+    const originY = posRef.current.y + (open ? expandShiftRef.current.y : 0);
     const rect = clusterRef.current?.getBoundingClientRect();
     const boxW = rect ? Math.ceil(rect.width) : open ? 452 : 210;
     const boxH = rect ? Math.ceil(rect.height) : open ? 360 : 32;
@@ -377,6 +429,7 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
         }
         setPos(finalPos);
         savePos(finalPos);
+        setExpandShift({ x: 0, y: 0 });
         if (clusterRef.current) {
           clusterRef.current.style.transform =
             finalPos.x === 0 && finalPos.y === 0 && !snapHome
@@ -389,22 +442,15 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
       // Clean tap (no drag): check single-click vs double-click!
       const now = Date.now();
       const displaced = posRef.current.x !== 0 || posRef.current.y !== 0;
-      const isDoubleTap = now - lastTapAtRef.current <= DOUBLE_TAP_MS;
-
+      const isDoubleTap = displaced && !open && now - lastTapAtRef.current <= DOUBLE_TAP_MS;
       if (isDoubleTap) {
         lastTapAtRef.current = 0;
-        if (tapTimerRef.current !== null) {
-          window.clearTimeout(tapTimerRef.current);
-          tapTimerRef.current = null;
-        }
-        if (displaced) {
-          snapBackHome();
-        }
+        if (tapTimerRef.current !== null) { window.clearTimeout(tapTimerRef.current); tapTimerRef.current = null; }
+        snapBackHome();
         return;
       }
-
       lastTapAtRef.current = now;
-      if (!displaced) {
+      if (!displaced || open) {
         // Already at home -> ZERO delay instant open/close!
         onToggleRef.current();
       } else {
@@ -550,10 +596,16 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
 
   const doneBuilds = builds.steps.filter((s) => s.status === "done").length;
 
-  // Apply transform ONLY while displaced or gliding home so default home renders at native HiDPI sharpness
+  // Apply transform ONLY while displaced, adaptive-morphing, or gliding home so default home renders at native HiDPI sharpness
+  const renderX = pos.x + (open ? expandShift.x : 0);
+  const renderY = pos.y + (open ? expandShift.y : 0);
+  const hasTransform = renderX !== 0 || renderY !== 0 || isReturning || isAdaptiveMorph;
   const clusterStyle: React.CSSProperties | undefined =
-    pos.x !== 0 || pos.y !== 0 || isReturning
-      ? { transform: `translate3d(${pos.x}px, ${pos.y}px, 0)` }
+    hasTransform || stageMaxH !== null
+      ? ({
+          ...(hasTransform ? { transform: `translate3d(${renderX}px, ${renderY}px, 0)` } : {}),
+          ...(stageMaxH !== null ? { "--di-stage-max-h": `${stageMaxH}px` } : {}),
+        } as React.CSSProperties)
       : undefined;
 
   return (
@@ -562,11 +614,12 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
         ref={clusterRef}
         className={`di-cluster ${open ? "is-open" : ""} ${isDragging ? "is-dragging" : ""} ${
           isReturning ? "is-returning" : ""
-        } ${isDisplaced ? "is-displaced" : ""}`}
+        } ${isAdaptiveMorph && !isDragging ? "is-morphing" : ""} ${isDisplaced ? "is-displaced" : ""}`}
         style={clusterStyle}
       >
         {/* Single Apple Liquid Glass Dynamic Island Shell */}
         <div
+          data-expand-mode={expandMode}
           className={`di-shell ${open ? "is-open" : ""} ${isBusy ? "is-busy" : ""} ${
             attentionCount > 0 && !isBusy ? "is-warn" : ""
           }`}
@@ -935,6 +988,8 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
                           <div className="di-nv-chips">
                             {(voiceLiveStatus?.availableLiveModels || [
                               "gemini-4-live",
+                              "gemini-live-1",
+                              "gemini-live-duplex-1",
                               "gemini-3.8-live",
                               "gemini-3.1-flash-live-preview",
                               "gemini-2.5-flash-native-audio-latest",
@@ -943,19 +998,75 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
                                   key={m}
                                   type="button"
                                   className={voiceLiveStatus?.settings?.liveModel === m ? "active" : ""}
+                                  title={
+                                    m === "gemini-4-live"
+                                      ? "免费层级主力推荐（无每日 RPD 上限）"
+                                      : m === "gemini-live-1"
+                                      ? "GA 正式版（95% 缓存折扣，70+ 语言，支持自动换 Key 防限流）"
+                                      : m === "gemini-live-duplex-1"
+                                      ? "全双工边看边听边说（Live Interactions API，适合共创评审）"
+                                      : m
+                                  }
                                   onClick={() => {
                                     if (builtinListening) nativeVoice.stop();
                                     onUpdateVoiceLiveConfig?.({ liveModel: m });
                                   }}
                                 >
-                                  {m
-                                    .replace("gemini-", "")
-                                    .replace("-native-audio-latest", " Native")
-                                    .replace("-flash-live-preview", " Live")
-                                    .replace("-live", " Live")}
+                                  {m === "gemini-live-1"
+                                    ? "Live 1"
+                                    : m === "gemini-live-duplex-1"
+                                    ? "Duplex 1"
+                                    : m
+                                        .replace("gemini-", "")
+                                        .replace("-native-audio-latest", " Native")
+                                        .replace("-flash-live-preview", " Live")
+                                        .replace("-live", " Live")}
                                 </button>
                               ))}
+                            <button
+                              type="button"
+                              className={voiceLiveStatus?.settings?.visionFeedEnabled !== false ? "active" : ""}
+                              title="开启后会在开口/切镜时自动按需推送实时 3D 关键帧给 Live 模型（省 TPM 防撞限）"
+                              onClick={() =>
+                                onUpdateVoiceLiveConfig?.({
+                                  visionFeedEnabled: voiceLiveStatus?.settings?.visionFeedEnabled === false,
+                                })
+                              }
+                            >
+                              👁 3D直推
+                            </button>
+                            {(voiceLiveStatus?.keyCount || 0) > 1 && (
+                              <span
+                                style={{
+                                  fontSize: 10,
+                                  padding: "2px 6px",
+                                  borderRadius: 999,
+                                  background: "rgba(56,189,248,0.16)",
+                                  color: "#7dd3fc",
+                                  border: "1px solid rgba(56,189,248,0.35)",
+                                }}
+                                title="已启用多账号 API Key 自动轮换 + 限流无感降级"
+                              >
+                                Key {voiceLiveStatus?.activeKeyIndex || 1}/{voiceLiveStatus?.keyCount}
+                              </span>
+                            )}
                           </div>
+                        </div>
+                      )}
+
+                      {voiceLiveStatus?.fallbackNotice && (
+                        <div
+                          style={{
+                            fontSize: 10.5,
+                            color: "#fde68a",
+                            background: "rgba(245,158,11,0.14)",
+                            border: "1px solid rgba(245,158,11,0.35)",
+                            borderRadius: 8,
+                            padding: "3px 8px",
+                            marginTop: 4,
+                          }}
+                        >
+                          ⚡ {voiceLiveStatus.fallbackNotice}
                         </div>
                       )}
 

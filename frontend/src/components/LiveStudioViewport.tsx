@@ -1,0 +1,1015 @@
+import React, { useCallback, useEffect, useRef, useState } from "react";
+import {
+  Camera,
+  Crosshair,
+  Crop,
+  Maximize2,
+  Minimize2,
+  Radio,
+  RefreshCw,
+  RotateCcw,
+  RotateCw,
+  Search,
+  Sparkles,
+  ZoomIn,
+  ZoomOut,
+} from "lucide-react";
+import { api } from "../api";
+import type { Snapshot } from "../types";
+
+interface TrackingBox {
+  label: string;
+  fullName: string;
+  size?: number[];
+  u1: number;
+  v1: number;
+  u2: number;
+  v2: number;
+  primary?: boolean;
+  regionLabel?: string;
+}
+
+interface FocusCandidate {
+  index: number;
+  name: string;
+  fullName: string;
+}
+
+interface StreamStatus {
+  running: boolean;
+  backend: string;
+  studioFound: boolean;
+  studioMinimized: boolean;
+  windowTitle: string;
+  targetFps: number;
+  measuredFps: number;
+  captureMs: number;
+  throttled: boolean;
+  frameWidth: number;
+  frameHeight: number;
+  cropMode: "auto" | "full" | "custom";
+  cropRect: { x: number; y: number; w: number; h: number };
+  turntableActive: boolean;
+  activeFocus?: {
+    name?: string;
+    fullName?: string;
+    region?: string;
+    regionLabel?: string;
+    candidates?: FocusCandidate[];
+  } | null;
+  trackingBoxes?: TrackingBox[];
+  selectionContours?: Array<{
+    id: string;
+    index: number;
+    label: string;
+    fullName?: string;
+    color?: string;
+    polygons: number[][][];
+    box?: number[];
+    locked?: boolean;
+    method?: string;
+  }>;
+  hudBanner?: string;
+}
+
+interface Props {
+  projectId: string;
+  zenMode: boolean;
+  onToggleZenMode: () => void;
+  onSnapshotFrozen: (snap: Snapshot) => void;
+  onSendPrompt: (prompt: string) => void;
+  onToast: (msg: string) => void;
+}
+
+export const LiveStudioViewport: React.FC<Props> = ({
+  projectId,
+  zenMode,
+  onToggleZenMode,
+  onSnapshotFrozen,
+  onSendPrompt,
+  onToast,
+}) => {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const stageRef = useRef<HTMLDivElement | null>(null);
+  const wsRef = useRef<WebSocket | null>(null);
+
+  const [connected, setConnected] = useState(false);
+  const [hasFrame, setHasFrame] = useState(false);
+  const [status, setStatus] = useState<StreamStatus | null>(null);
+  const [locateInput, setLocateInput] = useState("");
+  const [locating, setLocating] = useState(false);
+  const [freezing, setFreezing] = useState(false);
+  const [showCropGuide, setShowCropGuide] = useState(false);
+
+  // Pointer drag state for native 3D camera orbit/pan & left-click raycast pick
+  const dragRef = useRef<{
+    mode: "none" | "orbit" | "pan" | "click";
+    startX: number;
+    startY: number;
+    lastX: number;
+    lastY: number;
+    accDx: number;
+    accDy: number;
+    lastSend: number;
+    moved: boolean;
+  }>({
+    mode: "none",
+    startX: 0,
+    startY: 0,
+    lastX: 0,
+    lastY: 0,
+    accDx: 0,
+    accDy: 0,
+    lastSend: 0,
+    moved: false,
+  });
+
+  const sendWs = useCallback((payload: Record<string, any>) => {
+    const ws = wsRef.current;
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify(payload));
+      return true;
+    }
+    return false;
+  }, []);
+
+  // Connect to /ws/viewport-stream binary JPEG feed
+  useEffect(() => {
+    let closed = false;
+    let timer: number | null = null;
+    let backoff = 800;
+    let decoding = false;
+
+    const connect = () => {
+      if (closed) return;
+      const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+      const wsUrl = `${proto}//${window.location.host}/ws/viewport-stream`;
+      const ws = new WebSocket(wsUrl);
+      ws.binaryType = "blob";
+      wsRef.current = ws;
+
+      ws.onopen = () => {
+        backoff = 800;
+        setConnected(true);
+      };
+
+      ws.onmessage = (ev) => {
+        if (typeof ev.data === "string") {
+          try {
+            const msg = JSON.parse(ev.data);
+            if (msg.type === "status") {
+              setStatus(msg as StreamStatus);
+            } else if (msg.type === "pick_ack" && !msg.ok && msg.error) {
+              if (msg.error !== "MISS") onToast(`点选提示：${msg.error}`);
+            } else if (msg.type === "locate_ack") {
+              setLocating(false);
+              if (!msg.ok && msg.error) onToast(msg.error);
+            }
+          } catch {}
+          return;
+        }
+        if (ev.data instanceof Blob) {
+          if (decoding) return; // Drop stale frame if GPU still decoding previous
+          decoding = true;
+          createImageBitmap(ev.data)
+            .then((bmp) => {
+              const canvas = canvasRef.current;
+              if (canvas) {
+                if (canvas.width !== bmp.width || canvas.height !== bmp.height) {
+                  canvas.width = bmp.width;
+                  canvas.height = bmp.height;
+                }
+                const ctx = canvas.getContext("2d");
+                if (ctx) {
+                  ctx.drawImage(bmp, 0, 0);
+                }
+              }
+              bmp.close();
+              setHasFrame(true);
+            })
+            .catch(() => {})
+            .finally(() => {
+              decoding = false;
+            });
+        }
+      };
+
+      ws.onclose = () => {
+        setConnected(false);
+        if (closed) return;
+        timer = window.setTimeout(connect, backoff);
+        backoff = Math.min(6000, Math.round(backoff * 1.5));
+      };
+
+      ws.onerror = () => {
+        try {
+          ws.close();
+        } catch {}
+      };
+    };
+
+    connect();
+    return () => {
+      closed = true;
+      if (timer !== null) window.clearTimeout(timer);
+      try {
+        wsRef.current?.close();
+      } catch {}
+      wsRef.current = null;
+    };
+  }, [onToast]);
+
+  // Compute normalized (u, v) within the rendered canvas rect
+  const eventToUv = (e: React.MouseEvent): { u: number; v: number } | null => {
+    const canvas = canvasRef.current;
+    if (!canvas) return null;
+    const rect = canvas.getBoundingClientRect();
+    if (rect.width < 10 || rect.height < 10) return null;
+    const u = (e.clientX - rect.left) / rect.width;
+    const v = (e.clientY - rect.top) / rect.height;
+    if (u < 0 || u > 1 || v < 0 || v > 1) return null;
+    return { u, v };
+  };
+
+  const handleMouseDown = (e: React.MouseEvent) => {
+    if (e.button === 2) {
+      dragRef.current = {
+        mode: "orbit",
+        startX: e.clientX,
+        startY: e.clientY,
+        lastX: e.clientX,
+        lastY: e.clientY,
+        accDx: 0,
+        accDy: 0,
+        lastSend: performance.now(),
+        moved: false,
+      };
+    } else if (e.button === 1 || (e.button === 0 && e.shiftKey)) {
+      dragRef.current = {
+        mode: "pan",
+        startX: e.clientX,
+        startY: e.clientY,
+        lastX: e.clientX,
+        lastY: e.clientY,
+        accDx: 0,
+        accDy: 0,
+        lastSend: performance.now(),
+        moved: false,
+      };
+    } else if (e.button === 0) {
+      dragRef.current = {
+        mode: "click",
+        startX: e.clientX,
+        startY: e.clientY,
+        lastX: e.clientX,
+        lastY: e.clientY,
+        accDx: 0,
+        accDy: 0,
+        lastSend: performance.now(),
+        moved: false,
+      };
+    }
+  };
+
+  const handleMouseMove = (e: React.MouseEvent) => {
+    const d = dragRef.current;
+    if (d.mode === "none") return;
+    const dx = e.clientX - d.lastX;
+    const dy = e.clientY - d.lastY;
+    d.lastX = e.clientX;
+    d.lastY = e.clientY;
+    if (Math.hypot(e.clientX - d.startX, e.clientY - d.startY) > 4) {
+      d.moved = true;
+    }
+    if (d.mode === "orbit" || d.mode === "pan") {
+      d.accDx += dx;
+      d.accDy += dy;
+      const now = performance.now();
+      if (now - d.lastSend >= 55 && (Math.abs(d.accDx) > 1 || Math.abs(d.accDy) > 1)) {
+        d.lastSend = now;
+        if (d.mode === "orbit") {
+          sendWs({
+            type: "camera",
+            action: "orbit",
+            yawDeg: -d.accDx * 0.42,
+            pitchDeg: d.accDy * 0.32,
+          });
+        } else {
+          sendWs({
+            type: "camera",
+            action: "pan",
+            dx: -d.accDx * 0.14,
+            dy: d.accDy * 0.14,
+          });
+        }
+        d.accDx = 0;
+        d.accDy = 0;
+      }
+    }
+  };
+
+  const handleMouseUp = (e: React.MouseEvent) => {
+    const d = dragRef.current;
+    if (d.mode === "click" && !d.moved) {
+      const uv = eventToUv(e);
+      if (uv) {
+        sendWs({ type: "pick", u: uv.u, v: uv.v });
+      }
+    } else if ((d.mode === "orbit" || d.mode === "pan") && (Math.abs(d.accDx) > 1 || Math.abs(d.accDy) > 1)) {
+      if (d.mode === "orbit") {
+        sendWs({
+          type: "camera",
+          action: "orbit",
+          yawDeg: -d.accDx * 0.42,
+          pitchDeg: d.accDy * 0.32,
+        });
+      } else {
+        sendWs({
+          type: "camera",
+          action: "pan",
+          dx: -d.accDx * 0.14,
+          dy: d.accDy * 0.14,
+        });
+      }
+    }
+    d.mode = "none";
+  };
+
+  const handleWheel = (e: React.WheelEvent) => {
+    e.preventDefault();
+    const delta = e.deltaY < 0 ? 7.5 : -7.5;
+    sendWs({ type: "camera", action: "zoom", delta });
+  };
+
+  const handleLocateSubmit = (e?: React.FormEvent, overrideQuery?: string, overrideRegion?: string) => {
+    e?.preventDefault();
+    const q = (overrideQuery ?? locateInput).trim();
+    const r = (overrideRegion ?? "").trim();
+    if (!q && !r) return;
+    setLocating(true);
+    if (!sendWs({ type: "locate", query: q, region: r })) {
+      api
+        .locateViewportTarget({ query: q, region: r })
+        .then((res) => {
+          if (!res.ok && res.error) onToast(res.error);
+        })
+        .catch(() => {})
+        .finally(() => setLocating(false));
+    }
+  };
+
+  const handleFreezeSnapshot = async () => {
+    if (freezing) return;
+    setFreezing(true);
+    try {
+      const res = await api.freezeViewportSnapshot(projectId);
+      if (res.ok && res.snapshot) {
+        onSnapshotFrozen(res.snapshot);
+        onToast("已定格当前实时画面为快照（可立即拆解轮廓或对比）");
+      }
+    } catch (err: any) {
+      onToast(`定格失败：${err?.message || String(err)}`);
+    } finally {
+      setFreezing(false);
+    }
+  };
+
+  const toggleCropMode = () => {
+    const next = status?.cropMode === "full" ? "auto" : "full";
+    sendWs({ type: "config", cropMode: next });
+  };
+
+  const toggleFps = () => {
+    const next = (status?.targetFps || 30) >= 50 ? 30 : 60;
+    sendWs({ type: "config", fps: next });
+  };
+
+  const toggleTurntable = () => {
+    const active = Boolean(status?.turntableActive);
+    sendWs({ type: "camera", action: active ? "turntable_stop" : "turntable_start", yawDeg: 20 });
+  };
+
+  const backendLabel =
+    status?.backend === "wgc"
+      ? "WGC 硬件零拷贝"
+      : status?.backend === "printwindow"
+      ? "Win32 后台捕获"
+      : status?.backend === "macos_quartz"
+      ? "macOS 窗口流"
+      : status?.backend === "studio_minimized"
+      ? "Studio 已最小化（请取消最小化，无需置顶）"
+      : status?.backend === "waiting_studio"
+      ? "等待 Roblox Studio 启动..."
+      : "连接中...";
+
+  const activeFocus = status?.activeFocus;
+  const trackingBoxes = status?.trackingBoxes || [];
+  const candidates = activeFocus?.candidates || [];
+
+  return (
+    <div
+      ref={stageRef}
+      className="live-viewport-root"
+      style={{
+        position: "relative",
+        flex: 1,
+        width: "100%",
+        height: "100%",
+        minHeight: 320,
+        display: "flex",
+        alignItems: "center",
+        justifyContent: "center",
+        background: "radial-gradient(circle at 50% 40%, #111827 0%, #070b14 100%)",
+        overflow: "hidden",
+        userSelect: "none",
+      }}
+      onMouseDown={handleMouseDown}
+      onMouseMove={handleMouseMove}
+      onMouseUp={handleMouseUp}
+      onMouseLeave={() => {
+        dragRef.current.mode = "none";
+      }}
+      onWheel={handleWheel}
+      onContextMenu={(e) => e.preventDefault()}
+    >
+      {/* Live 30-60 FPS Canvas + Transparent 3D Tracking SVG Overlay */}
+      <div
+        style={{
+          position: "relative",
+          maxWidth: "100%",
+          maxHeight: "100%",
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "center",
+        }}
+      >
+        <canvas
+          ref={canvasRef}
+          style={{
+            maxWidth: "100%",
+            maxHeight: zenMode ? "calc(100vh - 90px)" : "calc(100vh - 175px)",
+            objectFit: "contain",
+            borderRadius: 10,
+            boxShadow: "0 18px 48px rgba(0,0,0,0.52)",
+            display: hasFrame ? "block" : "none",
+            cursor: "crosshair",
+          }}
+        />
+
+        {/* Full-Transparent 3D Tracking + Fluorescent MobileSAM Contour Overlay */}
+        {hasFrame && (trackingBoxes.length > 0 || (status?.selectionContours?.length || 0) > 0) && (
+          <svg
+            viewBox="0 0 1000 1000"
+            preserveAspectRatio="none"
+            style={{
+              position: "absolute",
+              inset: 0,
+              width: "100%",
+              height: "100%",
+              pointerEvents: "none",
+              borderRadius: 10,
+            }}
+          >
+            <defs>
+              <filter id="liveContourGlow" x="-20%" y="-20%" width="140%" height="140%">
+                <feGaussianBlur stdDeviation="4" result="blur" />
+                <feMerge>
+                  <feMergeNode in="blur" />
+                  <feMergeNode in="SourceGraphic" />
+                </feMerge>
+              </filter>
+            </defs>
+            {trackingBoxes.map((b, i) => {
+              const x = b.u1 * 1000;
+              const y = b.v1 * 1000;
+              const w = Math.max(12, (b.u2 - b.u1) * 1000);
+              const h = Math.max(12, (b.v2 - b.v1) * 1000);
+              const color = b.primary ? "#38bdf8" : "#a78bfa";
+              return (
+                <g key={`${b.fullName}_${i}`}>
+                  <rect
+                    x={x}
+                    y={y}
+                    width={w}
+                    height={h}
+                    rx={6}
+                    fill={b.primary ? "rgba(56,189,248,0.08)" : "rgba(167,139,250,0.06)"}
+                    stroke={color}
+                    strokeWidth={2}
+                    strokeDasharray={b.primary ? undefined : "8 5"}
+                  />
+                </g>
+              );
+            })}
+            {(status?.selectionContours || []).map((c, ci) => {
+              const col = c.color || "#22d3ee";
+              return (
+                <g key={c.id || `contour_${ci}`} filter="url(#liveContourGlow)">
+                  {(c.polygons || []).map((poly, pi) => {
+                    const pts = poly
+                      .map((p) => `${(p[0] * 1000).toFixed(1)},${(p[1] * 1000).toFixed(1)}`)
+                      .join(" ");
+                    return (
+                      <polygon
+                        key={`poly_${pi}`}
+                        points={pts}
+                        fill={`${col}24`}
+                        stroke={col}
+                        strokeWidth={3.5}
+                        strokeLinejoin="round"
+                      />
+                    );
+                  })}
+                </g>
+              );
+            })}
+          </svg>
+        )}
+
+        {/* Crisp HTML Labels for Tracked 3D Objects (avoid SVG aspect-ratio text stretch) */}
+        {hasFrame &&
+          trackingBoxes.map((b, i) => (
+            <div
+              key={`lbl_${b.fullName}_${i}`}
+              style={{
+                position: "absolute",
+                left: `${Math.min(82, Math.max(1, b.u1 * 100))}%`,
+                top: `${Math.max(2, b.v1 * 100 - 4.5)}%`,
+                padding: "2px 8px",
+                borderRadius: 999,
+                background: "rgba(10, 16, 28, 0.78)",
+                backdropFilter: "blur(10px)",
+                border: "1px solid rgba(56, 189, 248, 0.55)",
+                color: "#e0f2fe",
+                fontSize: 11,
+                fontWeight: 600,
+                pointerEvents: "none",
+                whiteSpace: "nowrap",
+                boxShadow: "0 4px 14px rgba(0,0,0,0.35)",
+              }}
+            >
+              🎯 {b.label}
+              {b.regionLabel ? ` · ${b.regionLabel}` : ""}
+              {b.size ? ` (${b.size[0]}×${b.size[1]}×${b.size[2]})` : ""}
+            </div>
+          ))}
+      </div>
+
+      {/* Empty / Waiting State */}
+      {!hasFrame && (
+        <div
+          style={{
+            display: "flex",
+            flexDirection: "column",
+            alignItems: "center",
+            gap: 10,
+            color: "var(--ink-2)",
+            textAlign: "center",
+            padding: 28,
+          }}
+        >
+          <Radio size={28} color="#38bdf8" className={connected ? "spin" : ""} />
+          <div style={{ fontSize: 14, fontWeight: 650, color: "var(--ink)" }}>{backendLabel}</div>
+          <div style={{ fontSize: 12, maxWidth: 380, lineHeight: 1.6 }}>
+            只需保持 Roblox Studio 处于打开状态（藏在 GameCraft 窗口后面即可，不要最小化），系统会自动以 30–60 FPS 后台零拷贝捕获纯净 3D 视口。
+          </div>
+        </div>
+      )}
+
+      {/* Top-Left Liquid Glass Telemetry & Active Focus Pill */}
+      <div
+        onMouseDown={(e) => e.stopPropagation()}
+        style={{
+          position: "absolute",
+          top: 12,
+          left: 12,
+          display: "flex",
+          alignItems: "center",
+          gap: 8,
+          flexWrap: "wrap",
+          zIndex: 10,
+        }}
+      >
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            gap: 6,
+            padding: "4px 10px",
+            borderRadius: 999,
+            background: "rgba(10, 15, 28, 0.72)",
+            backdropFilter: "blur(14px)",
+            border: "1px solid rgba(255,255,255,0.12)",
+            fontSize: 11,
+            color: "#e2e8f0",
+          }}
+        >
+          <span
+            style={{
+              width: 7,
+              height: 7,
+              borderRadius: "50%",
+              background: hasFrame ? "#22c55e" : "#f59e0b",
+              boxShadow: hasFrame ? "0 0 8px #22c55e" : "none",
+            }}
+          />
+          <strong>LIVE</strong>
+          <span style={{ opacity: 0.75 }}>{backendLabel}</span>
+          {hasFrame && status && (
+            <>
+              <span style={{ opacity: 0.4 }}>·</span>
+              <span>
+                {status.measuredFps} FPS{status.throttled ? " (节能)" : ""}
+              </span>
+              <span style={{ opacity: 0.4 }}>·</span>
+              <span>{status.captureMs}ms</span>
+            </>
+          )}
+        </div>
+
+        {status?.hudBanner && (
+          <div
+            style={{
+              padding: "4px 11px",
+              borderRadius: 999,
+              background: "rgba(14, 165, 233, 0.22)",
+              backdropFilter: "blur(14px)",
+              border: "1px solid rgba(56, 189, 248, 0.45)",
+              fontSize: 11.5,
+              color: "#e0f2fe",
+              fontWeight: 550,
+            }}
+          >
+            {status.hudBanner}
+          </div>
+        )}
+      </div>
+
+      {/* Top-Right Quick Director Controls */}
+      <div
+        onMouseDown={(e) => e.stopPropagation()}
+        style={{
+          position: "absolute",
+          top: 12,
+          right: 12,
+          display: "flex",
+          alignItems: "center",
+          gap: 6,
+          zIndex: 10,
+        }}
+      >
+        <button
+          type="button"
+          className="btn btn-sm"
+          style={{
+            background: "rgba(10, 15, 28, 0.72)",
+            backdropFilter: "blur(14px)",
+            border: "1px solid rgba(255,255,255,0.14)",
+            color: "#e2e8f0",
+          }}
+          onClick={toggleCropMode}
+          title="切换自动去边纯净 3D 视口 / 完整 Studio 窗口"
+        >
+          <Crop size={12} />
+          {status?.cropMode === "full" ? "全窗口" : "纯净3D"}
+        </button>
+
+        <button
+          type="button"
+          className="btn btn-sm"
+          style={{
+            background: "rgba(10, 15, 28, 0.72)",
+            backdropFilter: "blur(14px)",
+            border: "1px solid rgba(255,255,255,0.14)",
+            color: "#e2e8f0",
+          }}
+          onClick={() => sendWs({ type: "calibrate" })}
+          title="重新读取 Studio 视口尺寸校准去边"
+        >
+          <RefreshCw size={12} />
+        </button>
+
+        <button
+          type="button"
+          className="btn btn-sm"
+          style={{
+            background: "rgba(10, 15, 28, 0.72)",
+            backdropFilter: "blur(14px)",
+            border: "1px solid rgba(255,255,255,0.14)",
+            color: "#e2e8f0",
+          }}
+          onClick={toggleFps}
+          title="切换 30 / 60 FPS 上限"
+        >
+          {(status?.targetFps || 30) >= 50 ? "60P" : "30P"}
+        </button>
+
+        <button
+          type="button"
+          className="btn btn-sm"
+          style={{
+            background: status?.turntableActive ? "rgba(56, 189, 248, 0.3)" : "rgba(10, 15, 28, 0.72)",
+            backdropFilter: "blur(14px)",
+            border: status?.turntableActive ? "1px solid #38bdf8" : "1px solid rgba(255,255,255,0.14)",
+            color: "#e2e8f0",
+          }}
+          onClick={toggleTurntable}
+          title="360° 展台平滑环绕欣赏"
+        >
+          <Sparkles size={12} />
+          {status?.turntableActive ? "停转" : "360°"}
+        </button>
+
+        <button
+          type="button"
+          className="btn btn-sm"
+          disabled={!hasFrame || freezing}
+          style={{
+            background: "rgba(10, 15, 28, 0.72)",
+            backdropFilter: "blur(14px)",
+            border: "1px solid rgba(255,255,255,0.14)",
+            color: "#e2e8f0",
+          }}
+          onClick={handleFreezeSnapshot}
+          title="0ms 定格当前实时画面为高分快照（用于 SAM 轮廓精修与前后对比）"
+        >
+          <Camera size={12} />
+          定格快照
+        </button>
+
+        <button
+          type="button"
+          className="btn btn-sm"
+          style={{
+            background: zenMode ? "rgba(56, 189, 248, 0.3)" : "rgba(10, 15, 28, 0.72)",
+            backdropFilter: "blur(14px)",
+            border: zenMode ? "1px solid #38bdf8" : "1px solid rgba(255,255,255,0.14)",
+            color: "#e2e8f0",
+          }}
+          onClick={onToggleZenMode}
+          title={zenMode ? "退出禅模式" : "进入全屏纯净 3D 禅模式"}
+        >
+          {zenMode ? <Minimize2 size={12} /> : <Maximize2 size={12} />}
+          {zenMode ? "退出禅" : "禅模式"}
+        </button>
+      </div>
+
+      {/* Disambiguation 1/2/3 Candidate Bubbles */}
+      {candidates.length > 1 && (
+        <div
+          onMouseDown={(e) => e.stopPropagation()}
+          style={{
+            position: "absolute",
+            top: 52,
+            left: 12,
+            display: "flex",
+            alignItems: "center",
+            gap: 6,
+            zIndex: 10,
+          }}
+        >
+          <span style={{ fontSize: 11, color: "rgba(226,232,240,0.8)" }}>候选切换：</span>
+          {candidates.map((c) => {
+            const active = activeFocus?.fullName === c.fullName;
+            return (
+              <button
+                key={c.fullName}
+                type="button"
+                onClick={() => sendWs({ type: "locate", candidateIndex: c.index })}
+                style={{
+                  padding: "3px 9px",
+                  borderRadius: 999,
+                  background: active ? "rgba(56,189,248,0.32)" : "rgba(10,15,28,0.74)",
+                  backdropFilter: "blur(12px)",
+                  border: active ? "1px solid #38bdf8" : "1px solid rgba(255,255,255,0.16)",
+                  color: "#f8fafc",
+                  fontSize: 11,
+                  cursor: "pointer",
+                }}
+              >
+                {c.index}. {c.name}
+              </button>
+            );
+          })}
+        </div>
+      )}
+
+      {/* Bottom Floating Liquid Glass Director Bar (Semantic Fly-To + Region Chips + Camera) */}
+      <div
+        onMouseDown={(e) => e.stopPropagation()}
+        style={{
+          position: "absolute",
+          bottom: 14,
+          left: "50%",
+          transform: "translateX(-50%)",
+          display: "flex",
+          flexDirection: "column",
+          alignItems: "center",
+          gap: 6,
+          maxWidth: "94%",
+          zIndex: 10,
+        }}
+      >
+        {/* Quick Anatomical / Sub-Region & AI Action Chips */}
+        <div style={{ display: "flex", alignItems: "center", gap: 5, flexWrap: "wrap", justifyContent: "center" }}>
+          {[
+            { label: "头部/顶", region: "头部" },
+            { label: "躯干/中", region: "躯干" },
+            { label: "腿部/底", region: "腿部" },
+            { label: "背面", region: "背面" },
+          ].map((chip) => (
+            <button
+              key={chip.region}
+              type="button"
+              onClick={() => handleLocateSubmit(undefined, "", chip.region)}
+              style={{
+                padding: "2px 8px",
+                borderRadius: 999,
+                background: "rgba(10,15,28,0.68)",
+                backdropFilter: "blur(10px)",
+                border: "1px solid rgba(255,255,255,0.14)",
+                color: "#cbd5e1",
+                fontSize: 11,
+                cursor: "pointer",
+              }}
+            >
+              {chip.label}
+            </button>
+          ))}
+          {activeFocus?.name && (
+            <button
+              type="button"
+              onClick={() => {
+                const r = activeFocus.regionLabel ? `的${activeFocus.regionLabel}` : "";
+                onSendPrompt(`针对当前镜头聚焦的「${activeFocus.name}」${r}进行细节精修优化`);
+              }}
+              style={{
+                padding: "2px 9px",
+                borderRadius: 999,
+                background: "rgba(56,189,248,0.24)",
+                backdropFilter: "blur(10px)",
+                border: "1px solid rgba(56,189,248,0.5)",
+                color: "#e0f2fe",
+                fontSize: 11,
+                cursor: "pointer",
+              }}
+            >
+              ✨ 让 AI 精修「{activeFocus.name}{activeFocus.regionLabel ? `·${activeFocus.regionLabel}` : ""}」
+            </button>
+          )}
+        </div>
+
+        {/* Main Search + Camera Control Pill */}
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            gap: 6,
+            padding: "5px 10px",
+            borderRadius: 999,
+            background: "rgba(10, 15, 28, 0.78)",
+            backdropFilter: "blur(18px)",
+            border: "1px solid rgba(255,255,255,0.14)",
+            boxShadow: "0 10px 30px rgba(0,0,0,0.45)",
+          }}
+        >
+          <form onSubmit={handleLocateSubmit} style={{ display: "flex", alignItems: "center", gap: 4 }}>
+            <Search size={13} color="#94a3b8" />
+            <input
+              type="text"
+              value={locateInput}
+              onChange={(e) => setLocateInput(e.target.value)}
+              placeholder="找地图建筑/部件或切部位（如：酒馆吧台、腿部细节）"
+              style={{
+                width: 240,
+                background: "transparent",
+                border: "none",
+                outline: "none",
+                color: "#f8fafc",
+                fontSize: 12,
+              }}
+            />
+            <button
+              type="submit"
+              disabled={locating || !locateInput.trim()}
+              style={{
+                padding: "3px 9px",
+                borderRadius: 999,
+                background: "rgba(56,189,248,0.28)",
+                border: "1px solid rgba(56,189,248,0.5)",
+                color: "#e0f2fe",
+                fontSize: 11,
+                cursor: "pointer",
+              }}
+            >
+              {locating ? "飞镜中..." : "飞过去"}
+            </button>
+          </form>
+
+          <span style={{ width: 1, height: 16, background: "rgba(255,255,255,0.14)" }} />
+
+          <button
+            type="button"
+            className="hud-btn"
+            onClick={() => sendWs({ type: "camera", action: "orbit", yawDeg: -30 })}
+            title="左转 30°（或按住右键拖动）"
+          >
+            <RotateCcw size={12} />
+          </button>
+          <button
+            type="button"
+            className="hud-btn"
+            onClick={() => sendWs({ type: "camera", action: "orbit", yawDeg: 30 })}
+            title="右转 30°（或按住右键拖动）"
+          >
+            <RotateCw size={12} />
+          </button>
+          <button
+            type="button"
+            className="hud-btn"
+            onClick={() => sendWs({ type: "camera", action: "zoom", delta: 10 })}
+            title="拉近（或滚轮上滑）"
+          >
+            <ZoomIn size={12} />
+          </button>
+          <button
+            type="button"
+            className="hud-btn"
+            onClick={() => sendWs({ type: "camera", action: "zoom", delta: -12 })}
+            title="拉远（或滚轮下滑）"
+          >
+            <ZoomOut size={12} />
+          </button>
+          <button
+            type="button"
+            className="hud-btn"
+            onClick={() => sendWs({ type: "camera", action: "preset", preset: "overview_45" })}
+            title="45° 鸟瞰全图"
+          >
+            全图
+          </button>
+          <button
+            type="button"
+            className="hud-btn"
+            onClick={() => sendWs({ type: "camera", action: "focus_selected" })}
+            title="聚焦当前选中物体"
+          >
+            <Crosshair size={12} />
+          </button>
+          <span style={{ width: 1, height: 16, background: "rgba(255,255,255,0.14)" }} />
+          <button
+            type="button"
+            className="hud-btn"
+            onClick={() => sendWs({ type: "segment", action: "select" })}
+            title="本地 MobileSAM 荧光圈出当前物体（0 额度，也可直接语音说“圈出这个”）"
+            style={{ color: "#22d3ee" }}
+          >
+            ✨圈选
+          </button>
+          {(status?.selectionContours?.length || 0) > 0 && (
+            <>
+              <button
+                type="button"
+                className="hud-btn"
+                onClick={() => sendWs({ type: "segment", action: "expand" })}
+                title="扩大选区一圈"
+              >
+                +扩
+              </button>
+              <button
+                type="button"
+                className="hud-btn"
+                onClick={() => sendWs({ type: "segment", action: "shrink" })}
+                title="收紧选区一圈"
+              >
+                -缩
+              </button>
+              <button
+                type="button"
+                className="hud-btn"
+                onClick={() => sendWs({ type: "segment", action: "clear" })}
+                title="清除荧光轮廓"
+              >
+                清
+              </button>
+            </>
+          )}
+        </div>
+
+        <div style={{ fontSize: 10.5, color: "rgba(148,163,184,0.75)" }}>
+          左键点选 3D 物体 · 右键拖拽环绕 · Shift+拖拽平移 · 滚轮缩放 · 或直接动嘴指挥
+        </div>
+      </div>
+
+      {showCropGuide && (
+        <button
+          type="button"
+          onClick={() => setShowCropGuide(false)}
+          style={{ position: "absolute", top: 48, right: 12, zIndex: 11 }}
+        >
+          关闭校准
+        </button>
+      )}
+    </div>
+  );
+};

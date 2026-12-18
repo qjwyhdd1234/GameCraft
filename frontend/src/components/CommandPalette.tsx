@@ -75,14 +75,43 @@ export const CommandPalette: React.FC<Props> = ({
   const [query, setQuery] = useState("");
   const [files, setFiles] = useState<SearchFileItem[]>([]);
   const [activeIdx, setActiveIdx] = useState(0);
+  const [closing, setClosing] = useState(false);
+  const closeTimerRef = useRef<number | null>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
   const inputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     if (!open) return;
+    if (closeTimerRef.current !== null) {
+      window.clearTimeout(closeTimerRef.current);
+      closeTimerRef.current = null;
+    }
+    setClosing(false);
     setQuery("");
     setActiveIdx(0);
     setTimeout(() => inputRef.current?.focus(), 20);
   }, [open]);
+
+  useEffect(
+    () => () => {
+      if (closeTimerRef.current !== null) {
+        window.clearTimeout(closeTimerRef.current);
+        closeTimerRef.current = null;
+      }
+    },
+    []
+  );
+
+  const requestClose = () => {
+    if (closeTimerRef.current !== null) return;
+    setClosing(true);
+    closeTimerRef.current = window.setTimeout(() => {
+      closeTimerRef.current = null;
+      setClosing(false);
+      onCloseRef.current();
+    }, 255);
+  };
 
   useEffect(() => {
     if (!open || !projectId) return;
@@ -273,17 +302,17 @@ export const CommandPalette: React.FC<Props> = ({
     if (!target) return;
     if (shiftMention && target.section === "项目文件" && target.sub) {
       onMentionFile(target.sub);
-      onClose();
+      requestClose();
       return;
     }
     target.run();
-    onClose();
+    requestClose();
   };
 
   let lastSection = "";
 
   return (
-    <div className="cmd-backdrop" onClick={onClose}>
+    <div className={`cmd-backdrop ${closing ? "closing" : ""}`} onClick={requestClose}>
       <div className="cmd-dialog" onClick={(e) => e.stopPropagation()}>
         <div className="cmd-input-row">
           <Search size={15} color="var(--ink-3)" />
@@ -295,7 +324,7 @@ export const CommandPalette: React.FC<Props> = ({
             onKeyDown={(e) => {
               if (e.key === "Escape") {
                 e.preventDefault();
-                onClose();
+                requestClose();
               } else if (e.key === "ArrowDown") {
                 e.preventDefault();
                 setActiveIdx((i) => Math.min(items.length - 1, i + 1));

@@ -27,6 +27,7 @@ import {
   Minus,
   Play,
   Plus,
+  Radio,
   RefreshCw,
   Send,
   ShieldAlert,
@@ -50,6 +51,7 @@ import {
   type Pt2,
 } from "../utils/contourMorph";
 import { DestroyPartFxOverlay } from "./DestroyPartFxOverlay";
+import { LiveStudioViewport } from "./LiveStudioViewport";
 import { PopoverMenu } from "./PopoverMenu";
 import type {
   AttachedPickDraft,
@@ -101,6 +103,10 @@ interface Props {
   onOpenMapWizard: () => void;
   onToast: (msg: string) => void;
   studioConnected: boolean;
+  liveStreamMode?: boolean;
+  onToggleLiveStream?: () => void;
+  zenMode?: boolean;
+  onToggleZenMode?: () => void;
 }
 
 const CAMERA_PRESETS = [
@@ -203,6 +209,10 @@ export const SpatialViewport: React.FC<Props> = ({
   onOpenMapWizard,
   onToast,
   studioConnected,
+  liveStreamMode = false,
+  onToggleLiveStream,
+  zenMode = false,
+  onToggleZenMode,
 }) => {
   const [tool, setTool] = useState<"select" | "pan">("select");
   const [cameraPreset, setCameraPreset] = useState<string>("current");
@@ -1918,6 +1928,27 @@ export const SpatialViewport: React.FC<Props> = ({
       {/* Minimal 3-Control Single-Row Spatial Toolbar */}
       <div className="spatial-toolbar">
         <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+          {onToggleLiveStream && (
+            <button
+              type="button"
+              className={`btn btn-sm ${liveStreamMode ? "btn-primary" : ""}`}
+              onClick={onToggleLiveStream}
+              title="开启/关闭 30–60 FPS 后台零拷贝实时 3D 视口流（支持左键点选、右键环绕与语音飞镜）"
+              style={
+                liveStreamMode
+                  ? {
+                      background: "linear-gradient(135deg, #0ea5e9, #22c55e)",
+                      borderColor: "transparent",
+                      color: "#fff",
+                    }
+                  : undefined
+              }
+            >
+              <Radio size={12} />
+              {liveStreamMode ? "实时 3D 中" : "实时 3D"}
+            </button>
+          )}
+
           {capturing ? (
             <button
               className="btn btn-danger-ghost btn-sm"
@@ -2508,7 +2539,19 @@ export const SpatialViewport: React.FC<Props> = ({
               </div>
             )}
 
-            {!activeSnapshot ? (
+            {liveStreamMode ? (
+              <LiveStudioViewport
+                projectId={projectId}
+                zenMode={zenMode}
+                onToggleZenMode={() => onToggleZenMode?.()}
+                onSnapshotFrozen={(snap) => {
+                  onSnapshotCreated(snap);
+                  onToggleLiveStream?.();
+                }}
+                onSendPrompt={onSendPrompt}
+                onToast={onToast}
+              />
+            ) : !activeSnapshot ? (
               <div className="empty-state">
                 <Crosshair size={28} color="var(--accent)" strokeWidth={1.6} />
                 <div style={{ fontSize: 14, color: "var(--ink)", fontWeight: 650 }}>实机点选 & 效果图对照视口</div>
@@ -2539,7 +2582,7 @@ export const SpatialViewport: React.FC<Props> = ({
             )}
 
             {/* Draggable Floating Bottom Tool + Reference Comparison HUD */}
-            {activeSnapshot && (
+            {!liveStreamMode && activeSnapshot && (
               <div
                 ref={hudDrag.panelRef}
                 className={`floating-hud ${hudDrag.dragging ? "is-panel-dragging" : ""}`}

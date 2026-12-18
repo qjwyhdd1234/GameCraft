@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { Suspense, lazy, useEffect, useRef, useState } from "react";
 import {
   CheckCircle2,
   ChevronDown,
@@ -24,20 +24,20 @@ import { BoardCanvasPane } from "./components/BoardCanvasPane";
 import { BuildsDrawer } from "./components/BuildsDrawer";
 import { ChatPane } from "./components/ChatPane";
 import { CockpitAccountPopover } from "./components/CockpitAccountPopover";
-import { CommandPalette } from "./components/CommandPalette";
-import { DiffReviewPane } from "./components/DiffReviewPane";
+const CommandPalette = lazy(() => import("./components/CommandPalette").then((m) => ({ default: m.CommandPalette })));
+const DiffReviewPane = lazy(() => import("./components/DiffReviewPane").then((m) => ({ default: m.DiffReviewPane })));
 import { DynamicIsland } from "./components/DynamicIsland";
-import { FileExplorerPane } from "./components/FileExplorerPane";
+const FileExplorerPane = lazy(() => import("./components/FileExplorerPane").then((m) => ({ default: m.FileExplorerPane })));
 import { GameCraftMark } from "./components/GameCraftMark";
-import { GeminiWebPane } from "./components/GeminiWebPane";
-import { MapBuilderWizard } from "./components/MapBuilderWizard";
+const GeminiWebPane = lazy(() => import("./components/GeminiWebPane").then((m) => ({ default: m.GeminiWebPane })));
+const MapBuilderWizard = lazy(() => import("./components/MapBuilderWizard").then((m) => ({ default: m.MapBuilderWizard })));
 import { McpGatewayPopover } from "./components/McpGatewayPopover";
-import { ModelViewer3D } from "./components/ModelViewer3D";
+const ModelViewer3D = lazy(() => import("./components/ModelViewer3D").then((m) => ({ default: m.ModelViewer3D })));
 import { PanelToggleIcon } from "./components/PanelToggleIcon";
 import { PopoverMenu } from "./components/PopoverMenu";
 import { ProxyNodePopover } from "./components/ProxyNodePopover";
 import { QuickPeekTunerFloat } from "./components/QuickPeekTunerFloat";
-import { SettingsModal } from "./components/SettingsModal";
+const SettingsModal = lazy(() => import("./components/SettingsModal").then((m) => ({ default: m.SettingsModal })));
 import { Sidebar } from "./components/Sidebar";
 import { SpatialViewport } from "./components/SpatialViewport";
 import { VoiceProposalDeck } from "./components/VoiceProposalDeck";
@@ -223,6 +223,7 @@ export default function App() {
   const [activeVoiceProposal, setActiveVoiceProposal] = useState<VoiceProposal | null>(null);
   const [voiceLiveStatus, setVoiceLiveStatus] = useState<VoiceLiveStatus | null>(null);
   const [voiceLiveSuggestion, setVoiceLiveSuggestion] = useState<VoiceLiveSuggestion | null>(null);
+  const [liveStreamMode, setLiveStreamMode] = useState(false);
   const suggestionTimerRef = useRef<number | null>(null);
   const [cockpitAccounts, setCockpitAccounts] = useState<CockpitAccountsResponse | null>(null);
   const [showCockpitPopover, setShowCockpitPopover] = useState(false);
@@ -395,6 +396,22 @@ export default function App() {
               setDrawerTab(null);
               setRightTab(d.pane);
               if (rightPaneCollapsed) setRightCollapsedSmooth(false);
+            }
+            if (typeof d.liveStream === "boolean") {
+              setLiveStreamMode(d.liveStream);
+              if (d.liveStream) {
+                setDrawerTab(null);
+                setRightTab("spatial");
+                if (rightPaneCollapsed) setRightCollapsedSmooth(false);
+              }
+            }
+            if (typeof d.zenMode === "boolean") {
+              setMaximizeWorkbench(d.zenMode);
+              if (d.zenMode) {
+                setDrawerTab(null);
+                setRightTab("spatial");
+                if (rightPaneCollapsed) setRightCollapsedSmooth(false);
+              }
             }
             if (d.focusSnapshotId) {
               setSnapshots((cur) => {
@@ -618,17 +635,17 @@ export default function App() {
     }, 2400);
   };
 
-  const refreshStudio = async () => {
+  const refreshStudio = async (force = false) => {
+    if (!force && document.hidden) return;
     try {
       const st = await api.getStudioStatus();
-      if (st.connected && st.studios.length > 0) {
-        const first = st.studios[0];
-        setStudioStatus({ connected: true, label: `Studio 在线 · ${first.file || first.name || first.id}` });
-      } else {
-        setStudioStatus({ connected: false, label: "Studio 未连接" });
-      }
+      const next =
+        st.connected && st.studios.length > 0
+          ? { connected: true, label: `Studio 在线 · ${st.studios[0].file || st.studios[0].name || st.studios[0].id}` }
+          : { connected: false, label: "Studio 未连接" };
+      setStudioStatus((prev) => (prev.connected === next.connected && prev.label === next.label ? prev : next));
     } catch {
-      setStudioStatus({ connected: false, label: "Studio 未连接" });
+      setStudioStatus((prev) => (!prev.connected && prev.label === "Studio 未连接" ? prev : { connected: false, label: "Studio 未连接" }));
     }
   };
 
@@ -660,10 +677,11 @@ export default function App() {
     }
   };
 
-  const refreshProxyStatus = async () => {
+  const refreshProxyStatus = async (force = false) => {
+    if (!force && document.hidden) return;
     try {
       const st = await api.getNetworkProxy();
-      setProxyStatus(st);
+      setProxyStatus((prev) => (prev && JSON.stringify(prev) === JSON.stringify(st) ? prev : st));
     } catch {}
   };
 
@@ -775,24 +793,33 @@ export default function App() {
     if (!draggingSplit) return;
     let rafId: number | null = null;
     let latestX = 0;
+    let pendingPct: number | null = null;
     const applySplit = () => {
       rafId = null;
-      const box = splitBodyRef.current?.getBoundingClientRect();
-      if (!box || box.width <= 1) return;
+      const el = splitBodyRef.current;
+      const box = el?.getBoundingClientRect();
+      if (!el || !box || box.width <= 1) return;
       const sidebarW = sidebarOpen ? 236 : 0;
       const usableW = Math.max(400, box.width - sidebarW);
-      const pct = ((latestX - (box.left + sidebarW)) / usableW) * 100;
-      setChatWidthPct(Math.max(26, Math.min(62, pct)));
+      const pct = Math.max(26, Math.min(62, ((latestX - (box.left + sidebarW)) / usableW) * 100));
+      pendingPct = pct;
+      el.style.setProperty("--chat-w", `${pct}%`);
     };
     const onMove = (ev: MouseEvent) => {
       latestX = ev.clientX;
       if (rafId === null) rafId = requestAnimationFrame(applySplit);
     };
-    const onUp = () => setDraggingSplit(false);
+    const onUp = () => {
+      if (rafId !== null) { cancelAnimationFrame(rafId); rafId = null; }
+      splitBodyRef.current?.style.removeProperty("--chat-w");
+      if (pendingPct !== null) setChatWidthPct(pendingPct);
+      setDraggingSplit(false);
+    };
     window.addEventListener("mousemove", onMove);
     window.addEventListener("mouseup", onUp);
     return () => {
       if (rafId !== null) cancelAnimationFrame(rafId);
+      splitBodyRef.current?.style.removeProperty("--chat-w");
       window.removeEventListener("mousemove", onMove);
       window.removeEventListener("mouseup", onUp);
     };
@@ -900,6 +927,26 @@ export default function App() {
     showToast(`主题已切换：${next === "system" ? "跟随系统" : next === "light" ? "柔和浅色" : "静谧深色"}`);
   };
 
+  // Clear unintended WebView2 initial autofocus on topbar buttons (e.g., top-left brand icon)
+  useEffect(() => {
+    const blurTopbarAutoFocus = () => {
+      const el = document.activeElement as HTMLElement | null;
+      if (el && el.closest(".topbar") && el.tagName === "BUTTON") {
+        el.blur();
+      }
+    };
+    const raf = window.requestAnimationFrame(blurTopbarAutoFocus);
+    const t1 = window.setTimeout(blurTopbarAutoFocus, 120);
+    const t2 = window.setTimeout(blurTopbarAutoFocus, 420);
+    window.addEventListener("focus", blurTopbarAutoFocus);
+    return () => {
+      window.cancelAnimationFrame(raf);
+      window.clearTimeout(t1);
+      window.clearTimeout(t2);
+      window.removeEventListener("focus", blurTopbarAutoFocus);
+    };
+  }, []);
+
   const navigateWorkbench = (tab: "spatial" | "design" | "assets" | "diff" | "files") => {
     if (rightPaneCollapsed) setRightCollapsedSmooth(false);
     if (tab === "spatial") {
@@ -946,7 +993,7 @@ export default function App() {
     usageInFlightRef.current = true;
     try {
       const u = await api.getUsage(force);
-      setUsageSnap(u);
+      setUsageSnap((prev) => (prev && JSON.stringify(prev) === JSON.stringify(u) ? prev : u));
     } catch {
     } finally {
       usageInFlightRef.current = false;
@@ -983,12 +1030,12 @@ export default function App() {
   const resetLiveState = () => {
     tokenBufRef.current = "";
     if (tokenRafRef.current !== null) {
-      cancelAnimationFrame(tokenRafRef.current);
+      window.clearTimeout(tokenRafRef.current);
       tokenRafRef.current = null;
     }
     thinkingBufRef.current = "";
     if (thinkingRafRef.current !== null) {
-      cancelAnimationFrame(thinkingRafRef.current);
+      window.clearTimeout(thinkingRafRef.current);
       thinkingRafRef.current = null;
     }
     sendingRef.current = false;
@@ -1047,23 +1094,23 @@ export default function App() {
           if (data.delta) {
             thinkingBufRef.current += String(data.delta);
             if (thinkingRafRef.current === null) {
-              thinkingRafRef.current = requestAnimationFrame(() => {
+              thinkingRafRef.current = window.setTimeout(() => {
                 const chunk = thinkingBufRef.current;
                 thinkingBufRef.current = "";
                 thinkingRafRef.current = null;
                 if (chunk) setLiveThinking((prev) => (prev + chunk).slice(-4000));
-              });
+              }, 50);
             }
           }
         } else if (data.type === "token") {
           tokenBufRef.current += data.delta || "";
           if (tokenRafRef.current === null) {
-            tokenRafRef.current = requestAnimationFrame(() => {
+            tokenRafRef.current = window.setTimeout(() => {
               const chunk = tokenBufRef.current;
               tokenBufRef.current = "";
               tokenRafRef.current = null;
               if (chunk) setLiveText((prev) => prev + chunk);
-            });
+            }, 50);
           }
         } else if (data.type === "tool_start") {
           setLiveTools((prev) => [
@@ -1324,11 +1371,11 @@ export default function App() {
         pendingSnapTimerRef.current = null;
       }
       if (tokenRafRef.current !== null) {
-        cancelAnimationFrame(tokenRafRef.current);
+        window.clearTimeout(tokenRafRef.current);
         tokenRafRef.current = null;
       }
       if (thinkingRafRef.current !== null) {
-        cancelAnimationFrame(thinkingRafRef.current);
+        window.clearTimeout(thinkingRafRef.current);
         thinkingRafRef.current = null;
       }
       ws.close();
@@ -1804,6 +1851,7 @@ export default function App() {
   };
 
   return (
+    <Suspense fallback={null}>
     <div className={`app-shell ${isMacUnifiedWin ? "mac-unified-shell" : ""}`}>
       {/* Minimal Quiet Integrated Title Bar */}
       <header
@@ -2812,9 +2860,14 @@ export default function App() {
             </div>
           )}
 
-          {/* Keep SpatialViewport mounted across drawer switches so Playtest/QA/Capture ops & zoom/picks are never aborted! */}
-          <div style={{ display: !drawerTab && rightTab === "spatial" ? "contents" : "none" }}>
-            <SpatialViewport
+          {/* 2-Page Synchronized Horizontal Sliding Stage (实机 ↔ 画布) — keeps SpatialViewport & Canvas mounted so toolbars and views glide in lockstep with the top-right pill */}
+          <div className="wb-slide-stage" style={{ display: drawerTab ? "none" : "flex" }}>
+            <div className={`wb-slide-track ${rightTab === "canvas" ? "pos-canvas" : "pos-spatial"}`}>
+              <section
+                className={`wb-slide-page wb-slide-spatial ${rightTab === "spatial" ? "is-active" : "is-inactive"}`}
+                aria-hidden={rightTab !== "spatial"}
+              >
+                <SpatialViewport
               projectId={activeProjectId}
               snapshots={snapshots}
               activeSnapshot={activeSnapshot}
@@ -2876,13 +2929,18 @@ export default function App() {
               onOpenMapWizard={() => setShowMapWizard(true)}
               onToast={showToast}
               studioConnected={studioStatus.connected}
+              liveStreamMode={liveStreamMode}
+              onToggleLiveStream={() => setLiveStreamMode((v) => !v)}
+              zenMode={maximizeWorkbench}
+              onToggleZenMode={() => setMaximizeWorkbench((v) => !v)}
             />
-          </div>
+              </section>
 
-          <div key={drawerTab ? `drawer:${drawerTab}` : `tab:${rightTab}:${active3dModelPath ? "3d" : canvasKind}`} className="workbench-view-enter" style={{ display: !drawerTab && rightTab === "spatial" ? "none" : "contents" }}>
-
-          {!drawerTab && rightTab === "canvas" && (
-            active3dModelPath ? (
+              <section
+                className={`wb-slide-page wb-slide-canvas ${rightTab === "canvas" ? "is-active" : "is-inactive"}`}
+                aria-hidden={rightTab !== "canvas"}
+              >
+                {active3dModelPath ? (
               <ModelViewer3D
                 projectId={activeProjectId}
                 models={models}
@@ -2953,8 +3011,13 @@ export default function App() {
                   <div key={n} className="shimmer-box" style={{ height: 220, borderRadius: 10 }} />
                 ))}
               </div>
-            )
-          )}
+            )}
+              </section>
+            </div>
+          </div>
+
+          {drawerTab && (
+          <div key={`drawer:${drawerTab}`} className="workbench-view-enter" style={{ display: "contents" }}>
 
           {drawerTab === "diff" && (
             <DiffReviewPane
@@ -3050,6 +3113,7 @@ export default function App() {
             />
           )}
           </div>
+          )}
           </div>
 
           {activeVoiceProposal && activeVoiceProposal.status !== "dismissed" && (
@@ -3185,5 +3249,6 @@ export default function App() {
         </>
       )}
     </div>
+    </Suspense>
   );
 }

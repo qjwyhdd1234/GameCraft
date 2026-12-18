@@ -172,6 +172,10 @@ fi
   --hidden-import gas.engines.voice_adapter \
   --hidden-import gas.engines.voice_intent_engine \
   --hidden-import gas.engines.voice_realtime \
+  --hidden-import gas.engines.cockpit_tools \
+  --hidden-import gas.engines.open_cloud \
+  --hidden-import gas.engines.viewport_stream \
+  --hidden-import Quartz \
   --hidden-import edge_tts \
   --exclude-module mcp.cli \
   --exclude-module typer \

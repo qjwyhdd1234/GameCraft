@@ -1316,7 +1316,7 @@ def _pick_critic_candidates(
     if engine_cfg.get("geminiApiKeys"):
         candidates.append(("gemini_api", "gemini-2.5-flash" if active_model != "gemini-2.5-flash" else "gemini-2.5-pro"))
     if engine_cfg.get("openaiApiKey"):
-        candidates.append(("openai_compat", engine_cfg.get("openaiModel") or "gpt-4.1"))
+        candidates.append(("openai_compat", "gpt-4.1-mini"))
     for cp in engine_cfg.get("customProviders") or []:
         if cp.get("enabled", True) and cp.get("id"):
             candidates.append((f"custom:{cp['id']}", ""))
@@ -1360,6 +1360,7 @@ async def run_independent_visual_critic(
     reference_image: Path | None = None,
     reference_palette: dict[str, Any] | None = None,
     allow_cli_fallback: bool = False,
+    metrics_acc: Any | None = None,
 ) -> dict[str, Any]:
     """Run an independent cold-eye visual review on the latest rendered/captured frame."""
     if not target_image or not target_image.is_file():
@@ -1420,7 +1421,10 @@ async def run_independent_visual_critic(
                             system_prompt=CRITIC_SYSTEM_PROMPT,
                             contents=[{"role": "user", "parts": build_gemini_user_parts(user_prompt, images)}],
                             tools=None,
+                            timeout=45.0,
                         )
+                        if metrics_acc is not None:
+                            metrics_acc.add_usage(resp.get("usageMetadata"), source="gemini_critic", model=cfg["model"])
                         raw_text, _, _ = parse_gemini_response(resp)
                     elif proto == "anthropic":
                         ad_a = AnthropicAPIAdapter(api_key=cfg["apiKey"], base_url=cfg["baseUrl"], model=cfg["model"])
@@ -1428,7 +1432,10 @@ async def run_independent_visual_critic(
                             system_prompt=CRITIC_SYSTEM_PROMPT,
                             messages=[{"role": "user", "content": build_anthropic_user_content(user_prompt, images)}],
                             tools=None,
+                            timeout=45.0,
                         )
+                        if metrics_acc is not None:
+                            metrics_acc.add_usage(resp.get("usage"), source="anthropic_critic", model=cfg["model"])
                         blocks = resp.get("content") or []
                         raw_text = "\n".join(str(b.get("text") or "") for b in blocks if b.get("type") == "text")
                     elif proto == "openai_responses":

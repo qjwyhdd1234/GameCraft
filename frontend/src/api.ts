@@ -955,4 +955,31 @@ export const api = {
     }),
   launchCockpitApp: () =>
     req<{ ok: boolean; appPath?: string; error?: string }>("/api/cockpit/launch", { method: "POST" }),
+
+  // Milestone 2+: Real-Time Studio 3D Viewport Stream & Director Camera
+  getViewportStreamStatus: () => req<Record<string, any>>("/api/viewport-stream/status"),
+  updateViewportStreamConfig: (patch: {
+    fps?: number;
+    quality?: number;
+    maxWidth?: number;
+    cropMode?: "auto" | "full" | "custom";
+    smartThrottle?: boolean;
+  }) =>
+    req<Record<string, any>>("/api/viewport-stream/config", {
+      method: "POST",
+      body: JSON.stringify(patch),
+    }),
+  calibrateViewportStream: () =>
+    req<Record<string, any>>("/api/viewport-stream/calibrate", { method: "POST" }),
+  locateViewportTarget: (payload: { query?: string; region?: string; candidateIndex?: number }) =>
+    req<Record<string, any>>("/api/viewport-stream/locate", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  freezeViewportSnapshot: (projectId: string, title = "") =>
+    req<{ ok: boolean; snapshot?: Snapshot }>("/api/viewport-stream/snapshot-freeze", {
+      method: "POST",
+      body: JSON.stringify({ projectId, title }),
+    }),
+  getToolchainStatus: () => req<Record<string, any>>("/api/toolchain/status"),
 };

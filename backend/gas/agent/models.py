@@ -25,6 +25,54 @@ ProgressCallback = Callable[[dict[str, Any]], Awaitable[None]]
 
 _AGY_MODELS_CACHE: tuple[float, list[dict[str, str]]] = (0.0, [])
 
+# Shared cross-turn API key cooldown & round-robin registry
+_KEY_COOLDOWNS: dict[str, float] = {}
+_KEY_POOL_CURSOR: dict[str, int] = {}
+
+
+def _key_fp(bucket: str, key: str) -> str:
+    return f"{bucket}:{key[:6]}:{key[-6:]}:{len(key)}"
+
+
+def _select_ordered_keys(bucket: str, keys: list[str]) -> list[str]:
+    if len(keys) <= 1:
+        return list(keys)
+    now = time.monotonic()
+    n = len(keys)
+    start = _KEY_POOL_CURSOR.get(bucket, 0) % n
+    rotated = [keys[(start + i) % n] for i in range(n)]
+    healthy: list[str] = []
+    cooled: list[tuple[float, str]] = []
+    for k in rotated:
+        exp = _KEY_COOLDOWNS.get(_key_fp(bucket, k), 0.0)
+        if exp > now:
+            cooled.append((exp, k))
+        else:
+            healthy.append(k)
+    cooled.sort(key=lambda x: x[0])
+    return healthy + [k for _, k in cooled]
+
+
+def _mark_key_cooldown(bucket: str, key: str, status_code: int, retry_after_hdr: str | None = None) -> float:
+    ra = 0.0
+    if retry_after_hdr:
+        try:
+            ra = float(retry_after_hdr.strip())
+        except ValueError:
+            ra = 0.0
+    ttl = max(5.0, min(120.0, ra)) if ra > 0 else (45.0 if status_code == 429 else 15.0)
+    _KEY_COOLDOWNS[_key_fp(bucket, key)] = time.monotonic() + ttl
+    return ttl
+
+
+def _mark_key_success(bucket: str, orig_keys: list[str], key: str) -> None:
+    _KEY_COOLDOWNS.pop(_key_fp(bucket, key), None)
+    if orig_keys:
+        try:
+            _KEY_POOL_CURSOR[bucket] = orig_keys.index(key)
+        except ValueError:
+            pass
+
 
 def _encode_image_b64(path: Path, *, max_side: int = 1024, jpeg_quality: int = 80) -> tuple[str, str]:
     raw = path.read_bytes()
@@ -408,17 +456,23 @@ class GeminiAPIAdapter:
         base_prefix = self.base_url if re.search(r"/v\d+[a-z0-9_-]*$", self.base_url, flags=re.I) else f"{self.base_url}/v1beta"
         last_err: str = ""
         try:
+            bucket = f"gemini:{self.base_url}:{self.model}"
             async with create_async_http_client(timeout=httpx.Timeout(timeout, connect=20.0), target_url=self.base_url) as client:
-                for offset, key in enumerate(keys):
-                    url = f"{base_prefix}/models/{self.model}:generateContent"
-                    resp = await client.post(url, params={"key": key}, json=payload)
-                    if resp.status_code == 200:
-                        self._key_idx = (self._key_idx + offset) % max(1, len(keys))
-                        return resp.json()
-                    last_err = f"HTTP {resp.status_code}: {resp.text[:400]}"
-                    if resp.status_code in (429, 503) or "RESOURCE_EXHAUSTED" in resp.text:
-                        continue
-                    raise RuntimeError(f"Gemini API error ({last_err})")
+                for attempt in range(2):
+                    if attempt > 0:
+                        await asyncio.sleep(0.8 * attempt)
+                    for offset, key in enumerate(_select_ordered_keys(bucket, keys)):
+                        url = f"{base_prefix}/models/{self.model}:generateContent"
+                        resp = await client.post(url, params={"key": key}, json=payload)
+                        if resp.status_code == 200:
+                            self._key_idx = (self._key_idx + offset) % max(1, len(keys))
+                            _mark_key_success(bucket, keys, key)
+                            return resp.json()
+                        last_err = f"HTTP {resp.status_code}: {resp.text[:400]}"
+                        if resp.status_code in (429, 503, 529) or "RESOURCE_EXHAUSTED" in resp.text:
+                            _mark_key_cooldown(bucket, key, resp.status_code, resp.headers.get("retry-after"))
+                            continue
+                        raise RuntimeError(f"Gemini API error ({last_err})")
         except httpx.HTTPError as exc:
             raise RuntimeError(format_network_error(exc, self.base_url)) from exc
         raise RuntimeError(f"All Gemini API keys exhausted or unavailable: {last_err}")
@@ -489,16 +543,22 @@ class OpenAICompatAdapter:
 
         last_err = ""
         try:
+            bucket = f"openai_chat:{self.base_url}:{self.model}"
             async with create_async_http_client(timeout=httpx.Timeout(timeout, connect=20.0), target_url=self.base_url) as client:
-                for key in keys:
-                    headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
-                    resp = await client.post(f"{self.base_url}/chat/completions", headers=headers, json=payload)
-                    if resp.status_code == 200:
-                        return resp.json()
-                    last_err = f"HTTP {resp.status_code}: {resp.text[:400]}"
-                    if resp.status_code in (429, 503):
-                        continue
-                    raise RuntimeError(f"OpenAI-compatible API error ({last_err})")
+                for attempt in range(2):
+                    if attempt > 0:
+                        await asyncio.sleep(0.8 * attempt)
+                    for key in _select_ordered_keys(bucket, keys):
+                        headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
+                        resp = await client.post(f"{self.base_url}/chat/completions", headers=headers, json=payload)
+                        if resp.status_code == 200:
+                            _mark_key_success(bucket, keys, key)
+                            return resp.json()
+                        last_err = f"HTTP {resp.status_code}: {resp.text[:400]}"
+                        if resp.status_code in (429, 503, 529):
+                            _mark_key_cooldown(bucket, key, resp.status_code, resp.headers.get("retry-after"))
+                            continue
+                        raise RuntimeError(f"OpenAI-compatible API error ({last_err})")
         except httpx.HTTPError as exc:
             raise RuntimeError(format_network_error(exc, self.base_url)) from exc
         raise RuntimeError(f"All API keys exhausted or unavailable: {last_err}")
@@ -572,7 +632,8 @@ class OpenAIResponsesAdapter:
         last_err = ""
         try:
             async with create_async_http_client(timeout=httpx.Timeout(timeout, connect=20.0), target_url=self.base_url) as client:
-                for key in keys:
+                _rb = f"openai_resp:{self.base_url}:{self.model}"
+                for key in _select_ordered_keys(_rb, keys):
                     headers = {
                         "Authorization": f"Bearer {key}",
                         "Content-Type": "application/json",
@@ -594,7 +655,9 @@ class OpenAIResponsesAdapter:
                                 continue
                             if resp.status_code in (404, 405, 501):
                                 raise LookupError(f"Responses endpoint unavailable ({last_err})")
-                            if resp.status_code in (429, 503):
+                            if resp.status_code in (429, 503, 529):
+                                _mark_key_cooldown(_rb, key, resp.status_code, resp.headers.get("retry-after"))
+                                await asyncio.sleep(0.5)
                                 break
                             raise RuntimeError(f"OpenAI Responses API error ({last_err})")
 
@@ -611,7 +674,9 @@ class OpenAIResponsesAdapter:
                                     continue
                                 if resp.status_code in (404, 405, 501):
                                     raise LookupError(f"Responses endpoint unavailable ({last_err})")
-                                if resp.status_code in (429, 503):
+                                if resp.status_code in (429, 503, 529):
+                                    _mark_key_cooldown(_rb, key, resp.status_code, resp.headers.get("retry-after"))
+                                    await asyncio.sleep(0.5)
                                     break
                                 raise RuntimeError(f"OpenAI Responses API error ({last_err})")
 
@@ -852,7 +917,8 @@ class AnthropicAPIAdapter:
             http_to = httpx.Timeout(timeout, connect=20.0)
             async with create_async_http_client(timeout=http_to, target_url=self.base_url) as client:
                 is_official_ant = "api.anthropic.com" in self.base_url.lower()
-                for key in self.api_keys:
+                _ab = f"anthropic:{self.base_url}:{self.model}"
+                for key in _select_ordered_keys(_ab, self.api_keys):
                     headers = {
                         "x-api-key": key,
                         "anthropic-version": "2023-06-01",
@@ -867,12 +933,15 @@ class AnthropicAPIAdapter:
                         if not stream:
                             resp = await client.post(ep, headers=headers, json=payload)
                             if resp.status_code == 200:
+                                _mark_key_success(_ab, self.api_keys, key)
                                 return resp.json()
                             last_err = f"HTTP {resp.status_code}: {resp.text[:400]}"
                             if resp.status_code == 400 and use_cache_now and "cache_control" in last_err.lower():
                                 use_cache_now = False
                                 continue
                             if resp.status_code in (429, 503, 529):
+                                _mark_key_cooldown(_ab, key, resp.status_code, resp.headers.get("retry-after"))
+                                await asyncio.sleep(0.5)
                                 break
                             raise RuntimeError(f"Anthropic API error {last_err}")
 
@@ -884,6 +953,8 @@ class AnthropicAPIAdapter:
                                     use_cache_now = False
                                     continue
                                 if resp.status_code in (429, 503, 529):
+                                    _mark_key_cooldown(_ab, key, resp.status_code, resp.headers.get("retry-after"))
+                                    await asyncio.sleep(0.5)
                                     break
                                 raise RuntimeError(f"Anthropic API error {last_err}")
 
@@ -1837,7 +1908,20 @@ async def decompose_snapshot_with_vlm(
 
     raw_text = ""
     try:
-        if provider.startswith("ccswitch:"):
+        gem_keys = [k for k in (engine_cfg.get("geminiApiKeys") or []) if str(k).strip()]
+        if gem_keys:
+            adapter_fast = GeminiAPIAdapter(
+                gem_keys,
+                "gemini-2.5-flash",
+                str(engine_cfg.get("geminiBaseUrl") or "https://generativelanguage.googleapis.com"),
+            )
+            resp_fast = await adapter_fast.generate(
+                system_prompt=DECOMPOSE_SYSTEM,
+                contents=[{"role": "user", "parts": build_gemini_user_parts(user_prompt, [image_path])}],
+                timeout=35.0,
+            )
+            raw_text, _, _ = parse_gemini_response(resp_fast)
+        elif provider.startswith("ccswitch:"):
             from ..engines.cc_switch import resolve_cc_switch_provider
 
             ccp = resolve_cc_switch_provider(provider, str(engine_cfg.get("ccSwitchDbPath") or ""))

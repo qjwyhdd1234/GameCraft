@@ -37,6 +37,8 @@ STUDIO_READ_TOOLS = frozenset(
         "get_roblox_skill",
         "list_plugin_actions",
         "wait_job_finished",
+        "list_place",
+        "search_asset",
     }
 )
 
@@ -598,6 +600,83 @@ class StudioBridge:
             timeout=25.0,
         )
         return decode_text_result(res)
+
+    async def open_cloud_invoke(
+        self,
+        *,
+        endpoint: str,
+        method: str = "GET",
+        body: str | None = None,
+        body_encoding: str | None = None,
+        files: list[dict[str, str]] | None = None,
+        scopes: list[str] | None = None,
+        studio_id: str | None = None,
+        timeout: float = 60.0,
+    ) -> Any:
+        """Invoke Roblox Open Cloud API via StudioMCP `open_cloud_invoke` (Studio-managed auth)."""
+        sid, _ = await self.resolve_studio_id(studio_id)
+        args: dict[str, Any] = {
+            "studio_id": sid,
+            "endpoint": endpoint,
+            "method": method.upper(),
+        }
+        if body is not None:
+            args["body"] = body
+        if body_encoding:
+            args["bodyEncoding"] = body_encoding
+        if files:
+            args["files"] = files
+        if scopes:
+            args["scopes"] = scopes
+        res = await self.call_raw("open_cloud_invoke", args, timeout=timeout)
+        decoded = decode_text_result(res)
+        if getattr(res, "isError", False):
+            return {"ok": False, "isError": True, "error": str(decoded or "open_cloud_invoke returned isError=true")}
+        return decoded
+
+    async def search_asset(
+        self,
+        *,
+        query: str = "",
+        asset_type: str = "",
+        scope: str = "auto",
+        max_results: int = 8,
+        studio_id: str | None = None,
+    ) -> Any:
+        sid, _ = await self.resolve_studio_id(studio_id)
+        args: dict[str, Any] = {
+            "studio_id": sid,
+            "query": str(query or ""),
+            "scope": str(scope or "auto"),
+            "maxResults": max(1, min(int(max_results or 8), 20)),
+        }
+        if asset_type:
+            args["assetType"] = str(asset_type)
+        res = await self.call_raw("search_asset", args, timeout=25.0)
+        return decode_text_result(res)
+
+    async def insert_asset(
+        self,
+        *,
+        asset_id: str,
+        asset_name: str = "",
+        asset_type: str = "",
+        parent_path: str = "",
+        studio_id: str | None = None,
+    ) -> Any:
+        sid, _ = await self.resolve_studio_id(studio_id)
+        args: dict[str, Any] = {"studio_id": sid, "assetId": str(asset_id)}
+        if asset_name:
+            args["assetName"] = str(asset_name)
+        if asset_type:
+            args["assetType"] = str(asset_type)
+        if parent_path:
+            args["parentPath"] = str(parent_path)
+        res = await self.call_raw("insert_asset", args, timeout=45.0)
+        decoded = decode_text_result(res)
+        if getattr(res, "isError", False):
+            raise RuntimeError(str(decoded or "insert_asset failed"))
+        return decoded
 
 
 def decode_text_result(result: Any) -> Any:

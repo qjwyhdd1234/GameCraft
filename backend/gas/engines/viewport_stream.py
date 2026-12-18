@@ -1,0 +1,2128 @@
+"""Milestone 2+: OS-Level Real-Time Studio 3D Viewport Stream, Tracking & Semantic Fly-To Engine.
+
+Capabilities:
+  1. Zero-airspace background Roblox Studio capture (30-60 FPS):
+     - Windows Primary: Windows Graphics Capture (WGC via `windows_capture`)
+     - Windows Fallback: Win32 `PrintWindow(..., PW_RENDERFULLCONTENT)`
+     - macOS: CoreGraphics / Quartz window capture (`CGWindowListCreateImage`)
+  2. Smart Activity Throttling:
+     - Drops to ~7 FPS when viewport is static (near-zero CPU/GPU)
+     - Boosts instantaneously to 30-60 FPS on camera motion, turntable, Playtest, or AI edits
+  3. Pure 3D Auto-Crop + Live Studio `ViewportSize` calibration + custom 4-edge crop box
+  4. Zero-latency (`<16ms`) live JPEG frame reuse for Voice & AI visual observation
+  5. Direct 3D Raycast Pick (`ViewportPointToRay`) + Live `WorldToViewportPoint` 3D-to-2D
+     tracking overlay boxes & 1/2/3 disambiguation bubbles
+  6. Director-Grade Camera Control (orbit / zoom / pan / presets / 360 turntable)
+  7. Hybrid Bilingual Semantic Spatial Locator + Anatomical/Sub-Region Auto-Focus:
+     - Large map hierarchical search ("酒馆里的吧台" -> smooth anti-occlusion fly-to)
+     - Modeling part/region focus ("头 -> 腿部细节", works on both rigged sub-parts and
+       single unsplit `.glb` meshes via bounding-box anatomical zone slicing)
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import ctypes
+import json
+import math
+import os
+import re
+import sys
+import threading
+import time
+from typing import Any
+
+import cv2
+import numpy as np
+
+from .studio_bridge import StudioBridge
+
+
+# ---------------------------------------------------------------------------
+# Bilingual (ZH <-> EN) Spatial & Anatomical Synonym Lexicon
+# ---------------------------------------------------------------------------
+
+BILINGUAL_SYNONYMS: dict[str, tuple[str, ...]] = {
+    # Buildings & Structures
+    "酒馆": ("tavern", "pub", "inn", "bar", "saloon"),
+    "酒吧": ("bar", "pub", "tavern", "club"),
+    "吧台": ("barcounter", "counter", "bar", "bartender"),
+    "城堡": ("castle", "fortress", "citadel", "palace", "keep"),
+    "宫殿": ("palace", "hall", "throne", "castle"),
+    "房屋": ("house", "building", "home", "cabin", "cottage"),
+    "房子": ("house", "building", "home", "cabin", "cottage"),
+    "建筑": ("building", "structure", "house", "tower", "hall"),
+    "商店": ("shop", "store", "market", "stall", "booth"),
+    "教堂": ("church", "cathedral", "chapel", "temple"),
+    "神庙": ("temple", "shrine", "sanctuary"),
+    "塔": ("tower", "spire", "turret"),
+    "桥": ("bridge", "viaduct", "walkway"),
+    "广场": ("plaza", "square", "courtyard", "center"),
+    "喷泉": ("fountain", "water", "basin"),
+    "大门": ("gate", "door", "entrance", "portal", "arch"),
+    "门": ("door", "gate", "entrance", "doorway"),
+    "窗": ("window", "glass", "pane"),
+    "屋顶": ("roof", "rooftop", "ceiling", "dome"),
+    "墙": ("wall", "fence", "barrier", "pillar"),
+    "柱子": ("pillar", "column", "post", "pole"),
+    "楼梯": ("stairs", "staircase", "steps", "ramp"),
+    "地板": ("floor", "ground", "baseplate", "tile", "platform"),
+    "街道": ("street", "road", "path", "lane", "avenue"),
+    "路": ("road", "path", "street", "trail"),
+    "二楼": ("floor2", "2f", "secondfloor", "upper", "upstairs"),
+    "一楼": ("floor1", "1f", "firstfloor", "groundfloor", "downstairs"),
+    "三楼": ("floor3", "3f", "thirdfloor"),
+    # Props & Nature
+    "树": ("tree", "pine", "oak", "palm", "foliage", "bush"),
+    "路灯": ("streetlamp", "lamp", "lantern", "light", "post"),
+    "灯": ("lamp", "light", "lantern", "torch", "chandelier", "neon"),
+    "桌子": ("table", "desk", "counter"),
+    "桌": ("table", "desk", "counter"),
+    "椅子": ("chair", "seat", "stool", "bench", "throne"),
+    "宝座": ("throne", "chair", "seat"),
+    "床": ("bed", "mattress"),
+    "箱子": ("chest", "crate", "box", "barrel"),
+    "雕像": ("statue", "monument", "sculpture", "figurine"),
+    "车": ("car", "vehicle", "truck", "cart", "wagon"),
+    "船": ("boat", "ship", "yacht", "vessel"),
+    "岩石": ("rock", "stone", "boulder", "cliff"),
+    "石头": ("rock", "stone", "boulder"),
+    "水": ("water", "pond", "lake", "river", "pool"),
+    "山": ("mountain", "hill", "peak", "cliff"),
+    "花": ("flower", "plant", "garden"),
+    "招牌": ("sign", "signboard", "billboard", "banner"),
+    "旗帜": ("flag", "banner"),
+    "武器": ("weapon", "sword", "gun", "blade", "staff"),
+    "剑": ("sword", "blade"),
+    # Character & Anatomy
+    "角色": ("character", "npc", "rig", "dummy", "avatar", "hero", "player", "humanoid"),
+    "人物": ("character", "npc", "rig", "dummy", "avatar", "humanoid"),
+    "怪": ("monster", "enemy", "boss", "mob", "creature", "slime"),
+    "史莱姆": ("slime", "blob"),
+    "头部": ("head", "face", "helmet", "hair", "hat", "crown"),
+    "头": ("head", "face", "helmet", "hair"),
+    "脸": ("face", "head", "eye", "mouth"),
+    "眼睛": ("eye", "eyes", "head"),
+    "躯干": ("torso", "uppertorso", "lowertorso", "chest", "body"),
+    "身体": ("torso", "body", "chest"),
+    "上半身": ("uppertorso", "torso", "chest", "body"),
+    "手臂": ("arm", "upperarm", "lowerarm", "hand", "sleeve"),
+    "手": ("hand", "arm", "fist", "wrist"),
+    "左手": ("lefthand", "leftarm", "leftupperarm", "leftlowerarm"),
+    "右手": ("righthand", "rightarm", "rightupperarm", "rightlowerarm"),
+    "腿部": ("leg", "upperleg", "lowerleg", "foot", "thigh", "knee", "boot"),
+    "腿": ("leg", "upperleg", "lowerleg", "foot", "thigh"),
+    "左腿": ("leftleg", "leftupperleg", "leftlowerleg", "leftfoot"),
+    "右腿": ("rightleg", "rightupperleg", "rightlowerleg", "rightfoot"),
+    "脚": ("foot", "feet", "boot", "shoe", "leg"),
+    "底座": ("base", "pedestal", "stand", "bottom", "plinth"),
+    "尾巴": ("tail",),
+    "翅膀": ("wing", "wings"),
+    "轮子": ("wheel", "tire"),
+}
+
+REGION_SPECS: list[tuple[tuple[str, ...], dict[str, Any]]] = [
+    (
+        ("头部", "脑袋", "脸部", "面部", "头顶", "顶部", "屋顶", "楼顶", "帽", "头", "head", "face", "top", "roof"),
+        {
+            "key": "head",
+            "label": "头部 / 顶部",
+            "yMin": 0.72,
+            "yMax": 1.0,
+            "xBias": 0.0,
+            "yawDeg": 18.0,
+            "pitchDeg": 10.0,
+            "distMult": 0.58,
+            "subKeywords": ("head", "face", "hair", "helmet", "hat", "crown", "roof", "top", "头", "脸", "顶"),
+        },
+    ),
+    (
+        ("左腿", "左脚", "left leg", "leftleg", "leftfoot"),
+        {
+            "key": "left_leg",
+            "label": "左腿细节",
+            "yMin": 0.0,
+            "yMax": 0.46,
+            "xBias": -0.22,
+            "yawDeg": -28.0,
+            "pitchDeg": 6.0,
+            "distMult": 0.62,
+            "subKeywords": ("leftupperleg", "leftlowerleg", "leftleg", "leftfoot", "左腿", "左脚"),
+        },
+    ),
+    (
+        ("右腿", "右脚", "right leg", "rightleg", "rightfoot"),
+        {
+            "key": "right_leg",
+            "label": "右腿细节",
+            "yMin": 0.0,
+            "yMax": 0.46,
+            "xBias": 0.22,
+            "yawDeg": 28.0,
+            "pitchDeg": 6.0,
+            "distMult": 0.62,
+            "subKeywords": ("rightupperleg", "rightlowerleg", "rightleg", "rightfoot", "右腿", "右脚"),
+        },
+    ),
+    (
+        ("腿部", "下半身", "双腿", "脚部", "靴子", "裤子", "腿", "脚", "leg", "legs", "foot", "feet", "lower"),
+        {
+            "key": "legs",
+            "label": "腿部 / 下半身",
+            "yMin": 0.0,
+            "yMax": 0.46,
+            "xBias": 0.0,
+            "yawDeg": 20.0,
+            "pitchDeg": 6.0,
+            "distMult": 0.64,
+            "subKeywords": ("leg", "upperleg", "lowerleg", "foot", "boot", "shoe", "knee", "腿", "脚"),
+        },
+    ),
+    (
+        ("底座", "底部", "地基", "一楼", "底层", "base", "bottom", "pedestal"),
+        {
+            "key": "base",
+            "label": "底部 / 底座",
+            "yMin": 0.0,
+            "yMax": 0.34,
+            "xBias": 0.0,
+            "yawDeg": 25.0,
+            "pitchDeg": 12.0,
+            "distMult": 0.72,
+            "subKeywords": ("base", "pedestal", "bottom", "floor1", "ground", "底座", "底"),
+        },
+    ),
+    (
+        ("左手", "左臂", "左肩", "left arm", "leftarm", "lefthand"),
+        {
+            "key": "left_arm",
+            "label": "左臂 / 左手",
+            "yMin": 0.44,
+            "yMax": 0.78,
+            "xBias": -0.32,
+            "yawDeg": -42.0,
+            "pitchDeg": 8.0,
+            "distMult": 0.62,
+            "subKeywords": ("leftupperarm", "leftlowerarm", "leftarm", "lefthand", "左手", "左臂"),
+        },
+    ),
+    (
+        ("右手", "右臂", "右肩", "right arm", "rightarm", "righthand"),
+        {
+            "key": "right_arm",
+            "label": "右臂 / 右手",
+            "yMin": 0.44,
+            "yMax": 0.78,
+            "xBias": 0.32,
+            "yawDeg": 42.0,
+            "pitchDeg": 8.0,
+            "distMult": 0.62,
+            "subKeywords": ("rightupperarm", "rightlowerarm", "rightarm", "righthand", "右手", "右臂"),
+        },
+    ),
+    (
+        ("手臂", "双手", "胳膊", "手部", "arm", "arms", "hand", "hands"),
+        {
+            "key": "arms",
+            "label": "手臂 / 手部",
+            "yMin": 0.44,
+            "yMax": 0.78,
+            "xBias": 0.0,
+            "yawDeg": 32.0,
+            "pitchDeg": 8.0,
+            "distMult": 0.66,
+            "subKeywords": ("arm", "hand", "shoulder", "sleeve", "手", "臂"),
+        },
+    ),
+    (
+        ("躯干", "上半身", "胸部", "腰部", "中层", "中间", "二楼", "torso", "chest", "body", "middle"),
+        {
+            "key": "torso",
+            "label": "躯干 / 中部",
+            "yMin": 0.40,
+            "yMax": 0.76,
+            "xBias": 0.0,
+            "yawDeg": 20.0,
+            "pitchDeg": 10.0,
+            "distMult": 0.68,
+            "subKeywords": ("torso", "chest", "body", "waist", "floor2", "躯干", "胸", "中"),
+        },
+    ),
+    (
+        ("背面", "后面", "背部", "背后", "back", "rear", "behind"),
+        {
+            "key": "back",
+            "label": "背面视角",
+            "yMin": 0.15,
+            "yMax": 0.85,
+            "xBias": 0.0,
+            "yawDeg": 180.0,
+            "pitchDeg": 14.0,
+            "distMult": 0.95,
+            "subKeywords": ("back", "cape", "wing", "tail", "背", "后"),
+        },
+    ),
+    (
+        ("左侧", "左边", "left side", "left"),
+        {
+            "key": "left",
+            "label": "左侧视角",
+            "yMin": 0.15,
+            "yMax": 0.85,
+            "xBias": 0.0,
+            "yawDeg": -90.0,
+            "pitchDeg": 14.0,
+            "distMult": 0.95,
+            "subKeywords": ("left", "左"),
+        },
+    ),
+    (
+        ("右侧", "右边", "right side", "right"),
+        {
+            "key": "right",
+            "label": "右侧视角",
+            "yMin": 0.15,
+            "yMax": 0.85,
+            "xBias": 0.0,
+            "yawDeg": 90.0,
+            "pitchDeg": 14.0,
+            "distMult": 0.95,
+            "subKeywords": ("right", "右"),
+        },
+    ),
+]
+
+
+def detect_region_spec(text: str) -> dict[str, Any] | None:
+    """Detect an anatomical/structural sub-region from Chinese or English phrasing."""
+    low = (text or "").strip().lower()
+    if not low:
+        return None
+    for triggers, spec in REGION_SPECS:
+        for trig in triggers:
+            if trig in low:
+                return spec
+    return None
+
+
+def _expand_query_tokens(text: str) -> list[str]:
+    """Extract normalized search tokens and expand Chinese terms to English Studio synonyms."""
+    raw = (text or "").strip()
+    if not raw:
+        return []
+    cleaned = re.sub(
+        r"(帮我|请|把镜头|镜头|移到|飞到|找一下|找到|定位到|看一下|看看|开始制作|制作|精修|细节|里的|里面的|那个|这个|一下|过去|对准|聚焦到|聚焦|切换到|切到)",
+        " ",
+        raw,
+    )
+    tokens: list[str] = []
+    for m in re.finditer(r"[A-Za-z0-9_]+|[\u4e00-\u9fff]+", cleaned):
+        tok = m.group(0).strip().lower()
+        if not tok or tok in ("的", "了", "在", "到", "和", "与", "里", "中", "上", "下"):
+            continue
+        tokens.append(tok)
+        for zh, en_list in BILINGUAL_SYNONYMS.items():
+            if zh in tok:
+                tokens.extend(en_list)
+                if zh != tok:
+                    tokens.append(zh)
+    seen: set[str] = set()
+    out: list[str] = []
+    for t in tokens:
+        if t not in seen:
+            seen.add(t)
+            out.append(t)
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Cross-platform Roblox Studio Window Discovery (Process-Verified)
+# ---------------------------------------------------------------------------
+
+def _win_get_exe_path(pid: int) -> str:
+    if os.name != "nt" or not pid:
+        return ""
+    try:
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        h = ctypes.windll.kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+        if not h:
+            return ""
+        try:
+            buf = ctypes.create_unicode_buffer(512)
+            sz = ctypes.c_ulong(512)
+            ok = ctypes.windll.kernel32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(sz))
+            return buf.value if ok else ""
+        finally:
+            ctypes.windll.kernel32.CloseHandle(h)
+    except Exception:
+        return ""
+
+
+def find_roblox_studio_window() -> dict[str, Any]:
+    """Locate the live Roblox Studio main window by process executable name."""
+    if os.name == "nt":
+        try:
+            import win32gui
+            import win32process
+        except ImportError:
+            return {"found": False, "reason": "pywin32_missing"}
+
+        candidates: list[tuple[int, int, int, str, tuple[int, int, int, int], bool]] = []
+
+        def _enum_cb(hwnd: int, _extra: Any) -> None:
+            if not win32gui.IsWindowVisible(hwnd):
+                return
+            try:
+                _, pid = win32process.GetWindowThreadProcessId(hwnd)
+            except Exception:
+                return
+            exe = _win_get_exe_path(pid).lower()
+            if "robloxstudiobeta.exe" not in exe and "robloxstudio.exe" not in exe:
+                return
+            title = win32gui.GetWindowText(hwnd) or ""
+            iconic = bool(win32gui.IsIconic(hwnd))
+            rect = win32gui.GetWindowRect(hwnd)
+            w = max(0, rect[2] - rect[0])
+            h = max(0, rect[3] - rect[1])
+            area = w * h
+            if not iconic and (w < 300 or h < 200):
+                return
+            candidates.append((area, hwnd, pid, title, rect, iconic))
+
+        win32gui.EnumWindows(_enum_cb, None)
+        if not candidates:
+            return {"found": False, "reason": "studio_not_running"}
+
+        candidates.sort(key=lambda x: (0 if not x[5] else 1, -x[0]))
+        _, hwnd, pid, title, rect, iconic = candidates[0]
+        return {
+            "found": True,
+            "hwnd": hwnd,
+            "pid": pid,
+            "title": title,
+            "rect": list(rect),
+            "width": max(0, rect[2] - rect[0]),
+            "height": max(0, rect[3] - rect[1]),
+            "minimized": iconic,
+        }
+
+    if sys.platform == "darwin":
+        try:
+            import Quartz  # type: ignore
+        except ImportError:
+            return {"found": False, "reason": "quartz_missing"}
+        wins = Quartz.CGWindowListCopyWindowInfo(
+            Quartz.kCGWindowListOptionAll, Quartz.kCGNullWindowID
+        )
+        best = None
+        for w in wins or []:
+            owner = str(w.get("kCGWindowOwnerName") or "")
+            if "RobloxStudio" not in owner and "Roblox Studio" not in owner:
+                continue
+            bounds = w.get("kCGWindowBounds") or {}
+            bw = int(bounds.get("Width", 0))
+            bh = int(bounds.get("Height", 0))
+            if bw < 300 or bh < 200:
+                continue
+            area = bw * bh
+            if best is None or area > best[0]:
+                best = (
+                    area,
+                    int(w.get("kCGWindowNumber", 0)),
+                    int(w.get("kCGWindowOwnerPID", 0)),
+                    str(w.get("kCGWindowName") or owner),
+                    [int(bounds.get("X", 0)), int(bounds.get("Y", 0)), bw, bh],
+                )
+        if not best:
+            return {"found": False, "reason": "studio_not_running"}
+        return {
+            "found": True,
+            "hwnd": best[1],
+            "pid": best[2],
+            "title": best[3],
+            "rect": best[4],
+            "width": best[4][2],
+            "height": best[4][3],
+            "minimized": False,
+        }
+
+    return {"found": False, "reason": "unsupported_os"}
+
+
+# ---------------------------------------------------------------------------
+# Auto-Crop Heuristic: Trim Studio Ribbon / Explorer / Properties Chrome
+# ---------------------------------------------------------------------------
+
+def detect_studio_3d_crop_rect(
+    frame_bgr: np.ndarray,
+    viewport_size: tuple[int, int] | None = None,
+) -> tuple[float, float, float, float]:
+    """Return normalized (x, y, w, h) in [0..1] framing the pure 3D viewport inside Studio."""
+    fh, fw = frame_bgr.shape[:2]
+    if fw < 320 or fh < 240:
+        return (0.0, 0.0, 1.0, 1.0)
+
+    scale = min(1.0, 480.0 / max(fw, fh))
+    sw = max(64, int(fw * scale))
+    sh = max(64, int(fh * scale))
+    small = cv2.resize(frame_bgr, (sw, sh), interpolation=cv2.INTER_AREA)
+    gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY).astype(np.float32)
+
+    if viewport_size and viewport_size[0] >= 200 and viewport_size[1] >= 150:
+        vp_w, vp_h = viewport_size
+        best_ratio_w = None
+        best_ratio_h = None
+        for dpi in (1.0, 1.25, 1.5, 1.75, 2.0, 0.8):
+            rw = (vp_w * dpi) / fw
+            rh = (vp_h * dpi) / fh
+            if 0.35 <= rw <= 0.995 and 0.35 <= rh <= 0.96:
+                best_ratio_w = rw
+                best_ratio_h = rh
+                break
+
+        if best_ratio_w is not None and best_ratio_h is not None:
+            box_w = max(32, min(sw, int(round(sw * best_ratio_w))))
+            box_h = max(32, min(sh, int(round(sh * best_ratio_h))))
+            min_y = int(sh * 0.08) if best_ratio_h < 0.90 else 0
+            max_y = max(min_y, sh - box_h)
+            max_x = max(0, sw - box_w)
+
+            gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
+            gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
+            mag = np.sqrt(gx * gx + gy * gy)
+            integ = cv2.integral(mag)
+
+            best_score = -1.0
+            best_xy = (max_x // 2, min(max_y, int(sh * 0.14)))
+            step_x = max(2, max_x // 24) if max_x > 0 else 1
+            step_y = max(2, (max_y - min_y) // 20) if max_y > min_y else 1
+
+            for y in range(min_y, max_y + 1, step_y):
+                for x in range(0, max_x + 1, step_x):
+                    x2, y2 = x + box_w, y + box_h
+                    s = float(integ[y2, x2] - integ[y, x2] - integ[y2, x] + integ[y, x])
+                    cx = (x + box_w * 0.5) / sw
+                    cy = (y + box_h * 0.5) / sh
+                    prior = 1.0 - 0.18 * abs(cx - 0.48) - 0.15 * abs(cy - 0.54)
+                    score = s * max(0.5, prior)
+                    if score > best_score:
+                        best_score = score
+                        best_xy = (x, y)
+
+            nx = max(0.0, min(1.0 - best_ratio_w, best_xy[0] / sw))
+            ny = max(0.0, min(1.0 - best_ratio_h, best_xy[1] / sh))
+            return (round(nx, 4), round(ny, 4), round(best_ratio_w, 4), round(best_ratio_h, 4))
+
+    top = 0.145
+    bottom = 0.035
+    left = 0.01
+    right = 0.01
+
+    mid_band = gray[int(sh * 0.22) : int(sh * 0.85), :]
+    if mid_band.size > 0:
+        gx_mid = np.abs(np.diff(mid_band, axis=1)).mean(axis=0)
+        r0, r1 = int(sw * 0.65), int(sw * 0.90)
+        if r1 > r0 + 5:
+            peak_rel = int(np.argmax(gx_mid[r0:r1]))
+            if float(gx_mid[r0 + peak_rel]) > max(6.0, float(gx_mid.mean()) * 2.4):
+                right = max(right, 1.0 - (r0 + peak_rel) / sw)
+
+        l0, l1 = int(sw * 0.10), int(sw * 0.32)
+        if l1 > l0 + 5:
+            peak_rel = int(np.argmax(gx_mid[l0:l1]))
+            if float(gx_mid[l0 + peak_rel]) > max(6.0, float(gx_mid.mean()) * 2.6):
+                left = max(left, (l0 + peak_rel) / sw)
+
+    w = max(0.35, 1.0 - left - right)
+    h = max(0.35, 1.0 - top - bottom)
+    return (round(left, 4), round(top, 4), round(w, 4), round(h, 4))
+
+
+def _extract_luau_json(res: Any) -> dict[str, Any] | list[Any] | None:
+    raw = ""
+    if isinstance(res, dict):
+        raw = str(res.get("output") or res.get("result") or res.get("text") or "")
+    elif isinstance(res, str):
+        raw = res
+    if not raw:
+        return None
+    for open_ch, close_ch in (("{", "}"), ("[", "]")):
+        i1 = raw.find(open_ch)
+        i2 = raw.rfind(close_ch)
+        if i1 != -1 and i2 > i1:
+            try:
+                return json.loads(raw[i1 : i2 + 1])
+            except Exception:
+                continue
+    return None
+
+
+# ---------------------------------------------------------------------------
+# ViewportStreamManager
+# ---------------------------------------------------------------------------
+
+class ViewportStreamManager:
+    """Manages on-demand 30-60 FPS background Roblox Studio capture, 3D tracking & director camera."""
+
+    def __init__(self, studio_bridge: StudioBridge) -> None:
+        self.studio_bridge = studio_bridge
+        self._lock = threading.Lock()
+        self._clients: set[Any] = set()
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._wgc_control: Any = None
+        self._idle_stop_timer: threading.Timer | None = None
+
+        # Configuration
+        self._target_fps: int = 30
+        self._idle_fps: int = 7
+        self._smart_throttle: bool = True
+        self._quality: int = 78
+        self._max_width: int = 1280
+        self._crop_mode: str = "auto"  # "auto" | "full" | "custom"
+        self._custom_crop: tuple[float, float, float, float] = (0.0, 0.145, 1.0, 0.82)
+        self._auto_crop: tuple[float, float, float, float] = (0.0, 0.145, 1.0, 0.82)
+        self._auto_crop_ts: float = 0.0
+        self._viewport_size: tuple[int, int] | None = None
+
+        # Smart activity throttling state
+        self._prev_tiny_gray: np.ndarray | None = None
+        self._last_motion_ts: float = 0.0
+        self._boost_until_ts: float = 0.0
+        self._is_throttled: bool = False
+
+        # Live telemetry & latest frame buffer
+        self._running: bool = False
+        self._backend: str = "idle"
+        self._window_info: dict[str, Any] = {"found": False}
+        self._latest_jpeg: bytes = b""
+        self._frame_id: int = 0
+        self._frame_ts: float = 0.0
+        self._frame_width: int = 0
+        self._frame_height: int = 0
+        self._capture_ms: float = 0.0
+        self._measured_fps: float = 0.0
+        self._fps_timestamps: list[float] = []
+        self._last_error: str = ""
+        self._frame_cond = threading.Condition()
+
+        # Director state: turntable, active spatial focus, live 3D tracking boxes
+        self._turntable_task: asyncio.Task[Any] | None = None
+        self._turntable_active: bool = False
+        self._active_focus: dict[str, Any] = {}
+        self._last_candidates: list[dict[str, Any]] = []
+        self._tracking_boxes: list[dict[str, Any]] = []
+        self._selection_contours: list[dict[str, Any]] = []
+        self._spatial_history: list[dict[str, Any]] = []
+        self._hud_banner: str = ""
+        self._hud_banner_ts: float = 0.0
+
+    def boost_activity(self, duration_sec: float = 3.0) -> None:
+        """Temporarily lock stream at full target FPS (e.g. during camera move or AI edit)."""
+        with self._lock:
+            self._boost_until_ts = max(self._boost_until_ts, time.perf_counter() + max(0.5, duration_sec))
+            self._is_throttled = False
+
+    def set_hud_banner(self, text: str) -> None:
+        with self._lock:
+            self._hud_banner = (text or "").strip()[:120]
+            self._hud_banner_ts = time.time() if self._hud_banner else 0.0
+
+    def status(self) -> dict[str, Any]:
+        with self._lock:
+            crop = self._active_crop_locked()
+            banner = self._hud_banner if (time.time() - self._hud_banner_ts < 6.0) else ""
+            return {
+                "ok": True,
+                "running": self._running,
+                "backend": self._backend,
+                "studioFound": bool(self._window_info.get("found")),
+                "studioMinimized": bool(self._window_info.get("minimized")),
+                "windowTitle": str(self._window_info.get("title") or ""),
+                "windowSize": [
+                    int(self._window_info.get("width") or 0),
+                    int(self._window_info.get("height") or 0),
+                ],
+                "targetFps": self._target_fps,
+                "idleFps": self._idle_fps,
+                "smartThrottle": self._smart_throttle,
+                "throttled": self._is_throttled,
+                "measuredFps": round(self._measured_fps, 1),
+                "captureMs": round(self._capture_ms, 1),
+                "quality": self._quality,
+                "maxWidth": self._max_width,
+                "frameId": self._frame_id,
+                "frameWidth": self._frame_width,
+                "frameHeight": self._frame_height,
+                "cropMode": self._crop_mode,
+                "cropRect": {
+                    "x": crop[0],
+                    "y": crop[1],
+                    "w": crop[2],
+                    "h": crop[3],
+                },
+                "viewportSize": list(self._viewport_size) if self._viewport_size else None,
+                "turntableActive": self._turntable_active,
+                "activeFocus": dict(self._active_focus) if self._active_focus else None,
+                "trackingBoxes": list(self._tracking_boxes),
+                "selectionContours": list(self._selection_contours),
+                "spatialHistory": list(self._spatial_history[-6:]),
+                "hudBanner": banner,
+                "clients": len(self._clients),
+                "lastError": self._last_error,
+            }
+
+    def _active_crop_locked(self) -> tuple[float, float, float, float]:
+        if self._crop_mode == "full":
+            return (0.0, 0.0, 1.0, 1.0)
+        if self._crop_mode == "custom":
+            return self._custom_crop
+        return self._auto_crop
+
+    def update_config(
+        self,
+        *,
+        fps: int | None = None,
+        quality: int | None = None,
+        max_width: int | None = None,
+        crop_mode: str | None = None,
+        crop_rect: dict[str, Any] | None = None,
+        smart_throttle: bool | None = None,
+    ) -> dict[str, Any]:
+        with self._lock:
+            if fps is not None:
+                self._target_fps = max(5, min(60, int(fps)))
+            if quality is not None:
+                self._quality = max(40, min(95, int(quality)))
+            if max_width is not None:
+                self._max_width = max(480, min(2560, int(max_width)))
+            if smart_throttle is not None:
+                self._smart_throttle = bool(smart_throttle)
+            if crop_mode in ("auto", "full", "custom"):
+                self._crop_mode = crop_mode
+                if crop_mode == "auto":
+                    self._auto_crop_ts = 0.0
+            if isinstance(crop_rect, dict):
+                x = max(0.0, min(0.9, float(crop_rect.get("x", 0.0))))
+                y = max(0.0, min(0.9, float(crop_rect.get("y", 0.0))))
+                w = max(0.1, min(1.0 - x, float(crop_rect.get("w", 1.0))))
+                h = max(0.1, min(1.0 - y, float(crop_rect.get("h", 1.0))))
+                self._custom_crop = (round(x, 4), round(y, 4), round(w, 4), round(h, 4))
+                self._crop_mode = "custom"
+        self.boost_activity(2.0)
+        return self.status()
+
+    def get_latest_frame_jpeg(self, *, max_width: int = 0) -> tuple[bytes, int, int] | None:
+        """Zero-latency (`<16ms`) live frame retrieval for Voice / VLM agents."""
+        with self._lock:
+            if not self._latest_jpeg or (time.perf_counter() - self._frame_ts > 5.0):
+                return None
+            jpg = self._latest_jpeg
+            fw, fh = self._frame_width, self._frame_height
+        if max_width and fw > max_width:
+            arr = np.frombuffer(jpg, dtype=np.uint8)
+            img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+            if img is not None:
+                ratio = max_width / float(img.shape[1])
+                resized = cv2.resize(
+                    img,
+                    (max_width, max(16, int(round(img.shape[0] * ratio)))),
+                    interpolation=cv2.INTER_AREA,
+                )
+                ok, enc = cv2.imencode(".jpg", resized, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
+                if ok:
+                    return (enc.tobytes(), resized.shape[1], resized.shape[0])
+        return (jpg, fw, fh)
+
+    def get_latest_frame_data_url(self, *, max_width: int = 768) -> str | None:
+        got = self.get_latest_frame_jpeg(max_width=max_width)
+        if not got:
+            return None
+        return "data:image/jpeg;base64," + base64.b64encode(got[0]).decode("ascii")
+
+    async def calibrate_from_studio(self) -> dict[str, Any]:
+        """Query live Roblox Studio Camera.ViewportSize to sharpen auto-crop bounds."""
+        luau = (
+            "local HttpService = game:GetService('HttpService') "
+            "local cam = workspace.CurrentCamera "
+            "local vs = cam and cam.ViewportSize or Vector2.new(0, 0) "
+            "return HttpService:JSONEncode({w = math.floor(vs.X + 0.5), h = math.floor(vs.Y + 0.5)})"
+        )
+        vp: tuple[int, int] | None = None
+        try:
+            res = await self.studio_bridge.execute_luau(luau)
+            parsed = _extract_luau_json(res)
+            if isinstance(parsed, dict):
+                w = int(parsed.get("w") or 0)
+                h = int(parsed.get("h") or 0)
+                if w >= 200 and h >= 150:
+                    vp = (w, h)
+        except Exception:
+            pass
+
+        with self._lock:
+            if vp:
+                self._viewport_size = vp
+            self._auto_crop_ts = 0.0
+        self.boost_activity(2.0)
+        return self.status()
+
+    def _register_client(self, ws: Any) -> None:
+        with self._lock:
+            if self._idle_stop_timer is not None:
+                self._idle_stop_timer.cancel()
+                self._idle_stop_timer = None
+            self._clients.add(ws)
+            need_start = not self._running
+        self.boost_activity(3.0)
+        if need_start:
+            self.start()
+
+    def _unregister_client(self, ws: Any) -> None:
+        with self._lock:
+            self._clients.discard(ws)
+            empty = len(self._clients) == 0
+            if empty and self._idle_stop_timer is None:
+                self._idle_stop_timer = threading.Timer(2.5, self._stop_if_idle)
+                self._idle_stop_timer.daemon = True
+                self._idle_stop_timer.start()
+
+    def _stop_if_idle(self) -> None:
+        with self._lock:
+            self._idle_stop_timer = None
+            if self._clients:
+                return
+        self.stop()
+
+    def start(self) -> None:
+        with self._lock:
+            if self._running and self._thread and self._thread.is_alive():
+                return
+            self._stop_event.clear()
+            self._running = True
+            self._last_error = ""
+            self._thread = threading.Thread(target=self._capture_loop, name="ViewportStream", daemon=True)
+            self._thread.start()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        self.stop_turntable()
+        ctrl = None
+        with self._lock:
+            ctrl = self._wgc_control
+            self._wgc_control = None
+            self._running = False
+            self._backend = "idle"
+        if ctrl is not None:
+            try:
+                ctrl.stop()
+            except Exception:
+                pass
+        with self._frame_cond:
+            self._frame_cond.notify_all()
+
+    def _effective_fps_locked(self, now: float) -> int:
+        if not self._smart_throttle or self._turntable_active or now < self._boost_until_ts:
+            self._is_throttled = False
+            return self._target_fps
+        if now - self._last_motion_ts > 1.25:
+            self._is_throttled = True
+            return self._idle_fps
+        self._is_throttled = False
+        return self._target_fps
+
+    def _ingest_bgr_frame(self, frame_bgr: np.ndarray, t_start: float) -> None:
+        if frame_bgr is None or frame_bgr.size == 0:
+            return
+        fh, fw = frame_bgr.shape[:2]
+        if fw < 64 or fh < 64:
+            return
+
+        now = time.perf_counter()
+        with self._lock:
+            crop_mode = self._crop_mode
+            need_recalib = crop_mode == "auto" and (now - self._auto_crop_ts > 4.0)
+            vp_size = self._viewport_size
+            quality = self._quality
+            max_width = self._max_width
+
+        if need_recalib:
+            detected = detect_studio_3d_crop_rect(frame_bgr, vp_size)
+            with self._lock:
+                self._auto_crop = detected
+                self._auto_crop_ts = now
+
+        with self._lock:
+            cx, cy, cw, ch = self._active_crop_locked()
+
+        x1 = max(0, min(fw - 16, int(round(cx * fw))))
+        y1 = max(0, min(fh - 16, int(round(cy * fh))))
+        x2 = max(x1 + 16, min(fw, int(round((cx + cw) * fw))))
+        y2 = max(y1 + 16, min(fh, int(round((cy + ch) * fh))))
+        cropped = frame_bgr[y1:y2, x1:x2]
+
+        tiny = cv2.resize(cropped, (64, 36), interpolation=cv2.INTER_AREA)
+        tiny_gray = cv2.cvtColor(tiny, cv2.COLOR_BGR2GRAY)
+        with self._lock:
+            if self._prev_tiny_gray is not None and self._prev_tiny_gray.shape == tiny_gray.shape:
+                diff = float(np.abs(tiny_gray.astype(np.int16) - self._prev_tiny_gray.astype(np.int16)).mean())
+                if diff > 1.15:
+                    self._last_motion_ts = now
+            else:
+                self._last_motion_ts = now
+            self._prev_tiny_gray = tiny_gray
+
+        ch_px, cw_px = cropped.shape[:2]
+        if cw_px > max_width:
+            ratio = max_width / float(cw_px)
+            cropped = cv2.resize(
+                cropped,
+                (max_width, max(16, int(round(ch_px * ratio)))),
+                interpolation=cv2.INTER_AREA,
+            )
+            ch_px, cw_px = cropped.shape[:2]
+
+        ok, enc = cv2.imencode(".jpg", cropped, [int(cv2.IMWRITE_JPEG_QUALITY), int(quality)])
+        if not ok:
+            return
+        jpg_bytes = enc.tobytes()
+        dt_ms = (time.perf_counter() - t_start) * 1000.0
+
+        with self._lock:
+            self._latest_jpeg = jpg_bytes
+            self._frame_id += 1
+            self._frame_ts = now
+            self._frame_width = cw_px
+            self._frame_height = ch_px
+            self._capture_ms = dt_ms
+            self._fps_timestamps.append(now)
+            cutoff = now - 1.5
+            self._fps_timestamps = [t for t in self._fps_timestamps if t >= cutoff]
+            if len(self._fps_timestamps) >= 2:
+                span = self._fps_timestamps[-1] - self._fps_timestamps[0]
+                if span > 0.05:
+                    self._measured_fps = (len(self._fps_timestamps) - 1) / span
+        with self._frame_cond:
+            self._frame_cond.notify_all()
+
+    def _capture_loop(self) -> None:
+        while not self._stop_event.is_set():
+            win = find_roblox_studio_window()
+            with self._lock:
+                self._window_info = win
+            if not win.get("found"):
+                with self._lock:
+                    self._backend = "waiting_studio"
+                    self._measured_fps = 0.0
+                self._stop_event.wait(0.8)
+                continue
+            if win.get("minimized"):
+                with self._lock:
+                    self._backend = "studio_minimized"
+                    self._measured_fps = 0.0
+                self._stop_event.wait(0.8)
+                continue
+
+            hwnd = int(win["hwnd"])
+            if os.name == "nt":
+                if not self._run_win_wgc_session(hwnd):
+                    self._run_win_printwindow_session(hwnd)
+            elif sys.platform == "darwin":
+                self._run_macos_quartz_session(hwnd)
+            else:
+                self._stop_event.wait(1.0)
+
+        with self._lock:
+            self._running = False
+            self._backend = "idle"
+            self._measured_fps = 0.0
+
+    def _run_win_wgc_session(self, hwnd: int) -> bool:
+        try:
+            import windows_capture
+        except ImportError:
+            return False
+
+        last_push = 0.0
+        got_any_frame = False
+
+        try:
+            cap = windows_capture.WindowsCapture(
+                cursor_capture=False,
+                draw_border=None,
+                window_hwnd=hwnd,
+            )
+
+            @cap.event
+            def on_frame_arrived(frame: Any, control: Any) -> None:
+                nonlocal last_push, got_any_frame
+                now = time.perf_counter()
+                with self._lock:
+                    self._wgc_control = control
+                    eff_fps = self._effective_fps_locked(now)
+                if self._stop_event.is_set():
+                    control.stop()
+                    return
+                min_interval = 1.0 / max(4, eff_fps)
+                if now - last_push < min_interval * 0.88:
+                    return
+                last_push = now
+                t0 = time.perf_counter()
+                try:
+                    buf = frame.frame_buffer
+                    if buf is not None and buf.ndim == 3 and buf.shape[2] >= 3:
+                        bgr = np.ascontiguousarray(buf[:, :, :3])
+                        got_any_frame = True
+                        self._ingest_bgr_frame(bgr, t0)
+                except Exception as exc:
+                    with self._lock:
+                        self._last_error = f"wgc_frame_err: {exc}"
+
+            @cap.event
+            def on_closed() -> None:
+                with self._lock:
+                    self._wgc_control = None
+
+            with self._lock:
+                self._backend = "wgc"
+                self._last_error = ""
+            cap.start()
+            return got_any_frame or self._stop_event.is_set()
+        except Exception as exc:
+            with self._lock:
+                self._last_error = f"wgc_fallback: {exc}"
+                self._wgc_control = None
+            return False
+
+    def _run_win_printwindow_session(self, hwnd: int) -> None:
+        try:
+            import win32gui
+            import win32ui
+        except ImportError:
+            self._stop_event.wait(1.0)
+            return
+
+        with self._lock:
+            self._backend = "printwindow"
+
+        while not self._stop_event.is_set():
+            if not win32gui.IsWindow(hwnd) or win32gui.IsIconic(hwnd):
+                break
+            t0 = time.perf_counter()
+            hdc = mfc_dc = save_dc = bmp = None
+            try:
+                l, t, r, b = win32gui.GetWindowRect(hwnd)
+                w, h = r - l, b - t
+                if w < 100 or h < 100:
+                    self._stop_event.wait(0.3)
+                    continue
+                hdc = win32gui.GetWindowDC(hwnd)
+                mfc_dc = win32ui.CreateDCFromHandle(hdc)
+                save_dc = mfc_dc.CreateCompatibleDC()
+                bmp = win32ui.CreateBitmap()
+                bmp.CreateCompatibleBitmap(mfc_dc, w, h)
+                save_dc.SelectObject(bmp)
+                ok = ctypes.windll.user32.PrintWindow(hwnd, save_dc.GetSafeHdc(), 2)
+                if ok:
+                    bits = bmp.GetBitmapBits(True)
+                    arr = np.frombuffer(bits, dtype=np.uint8).reshape((h, w, 4))
+                    bgr = np.ascontiguousarray(arr[:, :, :3])
+                    self._ingest_bgr_frame(bgr, t0)
+            except Exception as exc:
+                with self._lock:
+                    self._last_error = f"pw_err: {exc}"
+                break
+            finally:
+                try:
+                    if bmp is not None:
+                        win32gui.DeleteObject(bmp.GetHandle())
+                    if save_dc is not None:
+                        save_dc.DeleteDC()
+                    if mfc_dc is not None:
+                        mfc_dc.DeleteDC()
+                    if hdc is not None:
+                        win32gui.ReleaseDC(hwnd, hdc)
+                except Exception:
+                    pass
+
+            with self._lock:
+                interval = 1.0 / max(4, self._effective_fps_locked(time.perf_counter()))
+            self._stop_event.wait(max(0.002, interval - (time.perf_counter() - t0)))
+
+    def _run_macos_quartz_session(self, window_id: int) -> None:
+        try:
+            import Quartz  # type: ignore
+        except ImportError:
+            self._stop_event.wait(1.0)
+            return
+
+        with self._lock:
+            self._backend = "macos_quartz"
+
+        while not self._stop_event.is_set():
+            t0 = time.perf_counter()
+            try:
+                cg_img = Quartz.CGWindowListCreateImage(
+                    Quartz.CGRectNull,
+                    Quartz.kCGWindowListOptionIncludingWindow,
+                    int(window_id),
+                    Quartz.kCGWindowImageBoundsIgnoreFraming,
+                )
+                if cg_img is None:
+                    break
+                w = Quartz.CGImageGetWidth(cg_img)
+                h = Quartz.CGImageGetHeight(cg_img)
+                bpr = Quartz.CGImageGetBytesPerRow(cg_img)
+                data_provider = Quartz.CGImageGetDataProvider(cg_img)
+                raw = Quartz.CGDataProviderCopyData(data_provider)
+                arr = np.frombuffer(raw, dtype=np.uint8).reshape((h, bpr // 4, 4))[:, :w, :]
+                bgr = np.ascontiguousarray(arr[:, :, :3])
+                self._ingest_bgr_frame(bgr, t0)
+            except Exception as exc:
+                with self._lock:
+                    self._last_error = f"mac_err: {exc}"
+                break
+
+            with self._lock:
+                interval = 1.0 / max(4, self._effective_fps_locked(time.perf_counter()))
+            self._stop_event.wait(max(0.004, interval - (time.perf_counter() - t0)))
+
+    # ------------------------------------------------------------------
+    # 360 Turntable Showcase Loop
+    # ------------------------------------------------------------------
+    def start_turntable(self, deg_per_sec: float = 20.0) -> None:
+        self.stop_turntable()
+        self._turntable_active = True
+        self.boost_activity(30.0)
+        self.set_hud_banner("🎬 360° 展台环绕中 · 说“停”可定格")
+
+        async def _spin() -> None:
+            step_dt = 0.12
+            step_deg = float(deg_per_sec) * step_dt
+            try:
+                while self._turntable_active:
+                    self.boost_activity(2.0)
+                    await self.control_camera(action="orbit", yaw_deg=step_deg, pitch_deg=0.0, keep_turntable=True)
+                    await asyncio.sleep(step_dt)
+            except asyncio.CancelledError:
+                pass
+            finally:
+                self._turntable_active = False
+
+        try:
+            loop = asyncio.get_running_loop()
+            self._turntable_task = loop.create_task(_spin())
+        except RuntimeError:
+            self._turntable_active = False
+
+    def stop_turntable(self) -> None:
+        was = self._turntable_active
+        self._turntable_active = False
+        if self._turntable_task and not self._turntable_task.done():
+            self._turntable_task.cancel()
+        self._turntable_task = None
+        if was:
+            self.set_hud_banner("⏹ 已定格当前机位")
+
+    # ------------------------------------------------------------------
+    # Real-Time Studio Camera Control (Orbit / Zoom / Pan / Preset)
+    # ------------------------------------------------------------------
+    async def control_camera(
+        self,
+        *,
+        action: str,
+        yaw_deg: float = 0.0,
+        pitch_deg: float = 0.0,
+        delta: float = 0.0,
+        dx: float = 0.0,
+        dy: float = 0.0,
+        preset: str = "",
+        keep_turntable: bool = False,
+    ) -> dict[str, Any]:
+        act = (action or "").strip().lower()
+        if act == "turntable_start":
+            self.start_turntable(deg_per_sec=float(yaw_deg) if yaw_deg else 20.0)
+            return {"ok": True, "action": act, "turntableActive": True}
+        if act == "turntable_stop":
+            self.stop_turntable()
+            return {"ok": True, "action": act, "turntableActive": False}
+
+        if not keep_turntable and self._turntable_active:
+            self.stop_turntable()
+
+        self.boost_activity(2.5)
+
+        if act == "orbit":
+            yaw_rad = math.radians(max(-180.0, min(180.0, float(yaw_deg))))
+            pitch_rad = math.radians(max(-75.0, min(75.0, float(pitch_deg))))
+            luau = f"""
+local cam = workspace.CurrentCamera
+if not cam then return "NO_CAMERA" end
+local focus = cam.Focus.Position
+local offset = cam.CFrame.Position - focus
+local dist = math.max(3, offset.Magnitude)
+if dist > 450 then
+    focus = cam.CFrame.Position + cam.CFrame.LookVector * 32
+    offset = cam.CFrame.Position - focus
+    dist = offset.Magnitude
+end
+local horiz = math.sqrt(offset.X * offset.X + offset.Z * offset.Z)
+local curYaw = math.atan2(offset.X, offset.Z)
+local curPitch = math.atan2(offset.Y, math.max(0.001, horiz))
+local newYaw = curYaw + ({yaw_rad:.6f})
+local newPitch = math.clamp(curPitch + ({pitch_rad:.6f}), -1.38, 1.38)
+local cosP = math.cos(newPitch)
+local newOffset = Vector3.new(math.sin(newYaw) * cosP, math.sin(newPitch), math.cos(newYaw) * cosP) * dist
+local newPos = focus + newOffset
+cam.CFrame = CFrame.lookAt(newPos, focus)
+cam.Focus = CFrame.new(focus)
+return "OK"
+"""
+        elif act == "zoom":
+            d = max(-100.0, min(100.0, float(delta)))
+            luau = f"""
+local cam = workspace.CurrentCamera
+if not cam then return "NO_CAMERA" end
+local focus = cam.Focus.Position
+local dir = cam.CFrame.LookVector
+local newPos = cam.CFrame.Position + dir * ({d:.4f})
+cam.CFrame = CFrame.lookAt(newPos, newPos + dir)
+if (newPos - focus).Magnitude > 2.5 then
+    cam.Focus = CFrame.new(focus)
+end
+return "OK"
+"""
+        elif act == "pan":
+            rx = max(-100.0, min(100.0, float(dx)))
+            ry = max(-100.0, min(100.0, float(dy)))
+            luau = f"""
+local cam = workspace.CurrentCamera
+if not cam then return "NO_CAMERA" end
+local shift = cam.CFrame.RightVector * ({rx:.4f}) + cam.CFrame.UpVector * ({ry:.4f})
+cam.CFrame = cam.CFrame + shift
+cam.Focus = cam.Focus + shift
+return "OK"
+"""
+        elif act == "focus_selected":
+            luau = """
+local Selection = game:GetService("Selection")
+local cam = workspace.CurrentCamera
+if not cam then return "NO_CAMERA" end
+local items = Selection:Get()
+local minV = Vector3.new(math.huge, math.huge, math.huge)
+local maxV = Vector3.new(-math.huge, -math.huge, -math.huge)
+local found = false
+for _, inst in ipairs(items) do
+    if inst:IsA("Model") then
+        local cf, sz = inst:GetBoundingBox()
+        minV = Vector3.new(math.min(minV.X, cf.X - sz.X/2), math.min(minV.Y, cf.Y - sz.Y/2), math.min(minV.Z, cf.Z - sz.Z/2))
+        maxV = Vector3.new(math.max(maxV.X, cf.X + sz.X/2), math.max(maxV.Y, cf.Y + sz.Y/2), math.max(maxV.Z, cf.Z + sz.Z/2))
+        found = true
+    elseif inst:IsA("BasePart") then
+        local cf, sz = inst.CFrame, inst.Size
+        minV = Vector3.new(math.min(minV.X, cf.X - sz.X/2), math.min(minV.Y, cf.Y - sz.Y/2), math.min(minV.Z, cf.Z - sz.Z/2))
+        maxV = Vector3.new(math.max(maxV.X, cf.X + sz.X/2), math.max(maxV.Y, cf.Y + sz.Y/2), math.max(maxV.Z, cf.Z + sz.Z/2))
+        found = true
+    end
+end
+if not found then return "NOTHING_SELECTED" end
+local center = (minV + maxV) * 0.5
+local radius = math.max(5, (maxV - minV).Magnitude * 0.88)
+local pos = center + Vector3.new(radius * 0.72, radius * 0.48, radius * 0.72)
+cam.CFrame = CFrame.lookAt(pos, center)
+cam.Focus = CFrame.new(center)
+return "OK"
+"""
+        elif act == "preset":
+            p = (preset or "hero_34").strip().lower()
+            presets = {
+                "hero_34": (0.75, 0.48, 0.75, 1.0),
+                "overview_45": (0.85, 0.98, 0.85, 1.65),
+                "top_down": (0.04, 1.85, 0.04, 1.85),
+                "front": (0.0, 0.22, 1.0, 1.0),
+                "back": (0.0, 0.25, -1.0, 1.0),
+                "side_left": (-1.0, 0.25, 0.0, 1.0),
+                "side_right": (1.0, 0.25, 0.0, 1.0),
+                "closeup": (0.55, 0.25, 0.55, 0.55),
+                "first_person": (0.0, 0.08, 1.0, 0.42),
+                "reset": (0.72, 0.52, 0.72, 1.0),
+            }
+            ox, oy, oz, mult = presets.get(p, presets["hero_34"])
+            luau = f"""
+local cam = workspace.CurrentCamera
+if not cam then return "NO_CAMERA" end
+local focus = cam.Focus.Position
+local baseDist = math.clamp((cam.CFrame.Position - focus).Magnitude, 12, 140)
+local dist = baseDist * ({mult:.3f})
+local dir = Vector3.new({ox:.3f}, {oy:.3f}, {oz:.3f}).Unit
+local pos = focus + dir * dist
+cam.CFrame = CFrame.lookAt(pos, focus)
+cam.Focus = CFrame.new(focus)
+return "OK"
+"""
+        else:
+            return {"ok": False, "error": f"Unsupported camera action: {act}"}
+
+        try:
+            res = await self.studio_bridge.execute_luau(luau)
+            if not keep_turntable:
+                asyncio.create_task(self.refresh_tracking_boxes())
+            return {"ok": True, "action": act, "preset": preset, "studioResult": res}
+        except Exception as exc:
+            return {"ok": False, "action": act, "error": str(exc)}
+
+    # ------------------------------------------------------------------
+    # Live 3D Raycast Pick + WorldToViewportPoint Tracking Overlay
+    # ------------------------------------------------------------------
+    async def pick_at_uv(self, u: float, v: float) -> dict[str, Any]:
+        """Cast a 3D ray from normalized (u, v) on the live canvas, select in Studio & return 2D box."""
+        u = max(0.0, min(1.0, float(u)))
+        v = max(0.0, min(1.0, float(v)))
+        self.boost_activity(3.0)
+        luau = f"""
+local HttpService = game:GetService("HttpService")
+local Selection = game:GetService("Selection")
+local cam = workspace.CurrentCamera
+if not cam then return HttpService:JSONEncode({{ok = false, error = "NO_CAMERA"}}) end
+local vs = cam.ViewportSize
+local ray = cam:ViewportPointToRay(vs.X * {u:.6f}, vs.Y * {v:.6f})
+local params = RaycastParams.new()
+params.FilterType = Enum.RaycastFilterType.Exclude
+local hit = workspace:Raycast(ray.Origin, ray.Direction * 2000, params)
+if not hit or not hit.Instance then
+    return HttpService:JSONEncode({{ok = false, error = "MISS"}})
+end
+local inst = hit.Instance
+local target = inst
+local p = inst.Parent
+while p and p ~= workspace do
+    if p:IsA("Model") then
+        target = p
+        break
+    end
+    p = p.Parent
+end
+Selection:Set({{target}})
+local cf, sz
+if target:IsA("Model") then
+    cf, sz = target:GetBoundingBox()
+else
+    cf, sz = target.CFrame, target.Size
+end
+local hx, hy, hz = sz.X * 0.5, sz.Y * 0.5, sz.Z * 0.5
+local minU, minV, maxU, maxV = 1, 1, 0, 0
+local anyIn = false
+for _, sx in ipairs({{-1, 1}}) do
+    for _, sy in ipairs({{-1, 1}}) do
+        for _, szs in ipairs({{-1, 1}}) do
+            local wp = cf:PointToWorldSpace(Vector3.new(sx * hx, sy * hy, szs * hz))
+            local sp = cam:WorldToViewportPoint(wp)
+            if sp.Z > 0 then
+                anyIn = true
+                local pu = sp.X / math.max(1, vs.X)
+                local pv = sp.Y / math.max(1, vs.Y)
+                minU = math.min(minU, pu)
+                minV = math.min(minV, pv)
+                maxU = math.max(maxU, pu)
+                maxV = math.max(maxV, pv)
+            end
+        end
+    end
+end
+return HttpService:JSONEncode({{
+    ok = true,
+    name = target.Name,
+    partName = inst.Name,
+    className = target.ClassName,
+    fullName = target:GetFullName(),
+    center = {{cf.X, cf.Y, cf.Z}},
+    size = {{sz.X, sz.Y, sz.Z}},
+    hitPos = {{hit.Position.X, hit.Position.Y, hit.Position.Z}},
+    box = anyIn and {{
+        u1 = math.clamp(minU, 0, 1),
+        v1 = math.clamp(minV, 0, 1),
+        u2 = math.clamp(maxU, 0, 1),
+        v2 = math.clamp(maxV, 0, 1),
+    }} or nil,
+}})
+"""
+        try:
+            res = await self.studio_bridge.execute_luau(luau)
+            data = _extract_luau_json(res)
+            if isinstance(data, dict) and data.get("ok"):
+                focus = {
+                    "fullName": data.get("fullName"),
+                    "name": data.get("name"),
+                    "className": data.get("className"),
+                    "center": data.get("center"),
+                    "size": data.get("size"),
+                    "region": "",
+                    "regionLabel": "",
+                }
+                boxes = []
+                if isinstance(data.get("box"), dict):
+                    b = data["box"]
+                    boxes.append({
+                        "label": str(data.get("name") or ""),
+                        "fullName": str(data.get("fullName") or ""),
+                        "size": data.get("size"),
+                        "u1": b["u1"],
+                        "v1": b["v1"],
+                        "u2": b["u2"],
+                        "v2": b["v2"],
+                        "primary": True,
+                    })
+                with self._lock:
+                    self._active_focus = focus
+                    self._tracking_boxes = boxes
+                self.set_hud_banner(f"🎯 已选中：{focus['name']}")
+                return {"ok": True, "pick": data, "trackingBoxes": boxes}
+            return {"ok": False, "error": (data or {}).get("error") if isinstance(data, dict) else "未点中 3D 物体"}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    async def refresh_tracking_boxes(self) -> list[dict[str, Any]]:
+        """Re-project currently selected Studio object(s) into live 2D viewport coords."""
+        luau = """
+local HttpService = game:GetService("HttpService")
+local Selection = game:GetService("Selection")
+local cam = workspace.CurrentCamera
+if not cam then return "[]" end
+local vs = cam.ViewportSize
+local items = Selection:Get()
+local out = {}
+for idx, target in ipairs(items) do
+    if idx > 4 then break end
+    local cf, sz
+    if target:IsA("Model") then
+        cf, sz = target:GetBoundingBox()
+    elseif target:IsA("BasePart") then
+        cf, sz = target.CFrame, target.Size
+    end
+    if cf and sz then
+        local hx, hy, hz = sz.X * 0.5, sz.Y * 0.5, sz.Z * 0.5
+        local minU, minV, maxU, maxV = 1, 1, 0, 0
+        local anyIn = false
+        for _, sx in ipairs({-1, 1}) do
+            for _, sy in ipairs({-1, 1}) do
+                for _, szs in ipairs({-1, 1}) do
+                    local wp = cf:PointToWorldSpace(Vector3.new(sx * hx, sy * hy, szs * hz))
+                    local sp = cam:WorldToViewportPoint(wp)
+                    if sp.Z > 0 then
+                        anyIn = true
+                        local pu = sp.X / math.max(1, vs.X)
+                        local pv = sp.Y / math.max(1, vs.Y)
+                        minU = math.min(minU, pu)
+                        minV = math.min(minV, pv)
+                        maxU = math.max(maxU, pu)
+                        maxV = math.max(maxV, pv)
+                    end
+                end
+            end
+        end
+        if anyIn and maxU > 0 and minU < 1 and maxV > 0 and minV < 1 then
+            table.insert(out, {
+                label = target.Name,
+                fullName = target:GetFullName(),
+                size = {math.floor(sz.X*10+0.5)/10, math.floor(sz.Y*10+0.5)/10, math.floor(sz.Z*10+0.5)/10},
+                u1 = math.clamp(minU, 0, 1),
+                v1 = math.clamp(minV, 0, 1),
+                u2 = math.clamp(maxU, 0, 1),
+                v2 = math.clamp(maxV, 0, 1),
+                primary = (idx == 1),
+            })
+        end
+    end
+end
+return HttpService:JSONEncode(out)
+"""
+        try:
+            res = await self.studio_bridge.execute_luau(luau)
+            parsed = _extract_luau_json(res)
+            if isinstance(parsed, list):
+                with self._lock:
+                    region_lbl = str(self._active_focus.get("regionLabel") or "")
+                    for i, b in enumerate(parsed):
+                        if i == 0 and region_lbl and b.get("fullName") == self._active_focus.get("fullName"):
+                            b["regionLabel"] = region_lbl
+                    self._tracking_boxes = parsed
+                return parsed
+        except Exception:
+            pass
+        return []
+
+    # ------------------------------------------------------------------
+    # Scenario 1 & 2: Bilingual Semantic Map Search + Anatomical Sub-Region Fly-To
+    # ------------------------------------------------------------------
+    async def locate_and_focus(
+        self,
+        *,
+        query: str = "",
+        region: str = "",
+        candidate_index: int | None = None,
+    ) -> dict[str, Any]:
+        """Find a building/part across the map OR focus an anatomical sub-region of current model."""
+        self.stop_turntable()
+        self.boost_activity(4.0)
+
+        if candidate_index is not None:
+            with self._lock:
+                cands = list(self._last_candidates)
+            idx = int(candidate_index) - 1
+            if 0 <= idx < len(cands):
+                chosen = cands[idx]
+                reg_spec = detect_region_spec(region or query)
+                return await self._fly_to_target(chosen, reg_spec, all_candidates=cands)
+            return {"ok": False, "error": f"当前没有第 {candidate_index} 号候选目标。"}
+
+        reg_spec = detect_region_spec(region or query)
+        tokens = _expand_query_tokens(query)
+        only_region = bool(reg_spec) and (
+            not query.strip()
+            or all(
+                any(t in trig or trig in t for trig in reg_spec["subKeywords"])
+                or t in ("细节", "部位", "区域", "视角", "特写", "地方", "这边", "这里")
+                for t in tokens
+            )
+        )
+
+        if only_region and reg_spec is not None:
+            cur_target = await self._get_current_focus_target()
+            if cur_target:
+                return await self._fly_to_target(cur_target, reg_spec, all_candidates=[cur_target])
+
+        scan_luau = """
+local HttpService = game:GetService("HttpService")
+local cam = workspace.CurrentCamera
+local camPos = cam and cam.CFrame.Position or Vector3.new(0, 0, 0)
+local items = {}
+local count = 0
+local function walk(parent, depth)
+    if depth > 6 or count >= 450 then return end
+    for _, child in ipairs(parent:GetChildren()) do
+        if count >= 450 then break end
+        if child:IsA("Terrain") or child:IsA("Camera") then
+            -- skip
+        elseif child:IsA("Model") or child:IsA("Folder") or child:IsA("BasePart") then
+            local cf, sz
+            if child:IsA("Model") then
+                local ok, c, s = pcall(function() return child:GetBoundingBox() end)
+                if ok and s and s.Magnitude > 0.1 then cf, sz = c, s end
+            elseif child:IsA("BasePart") then
+                cf, sz = child.CFrame, child.Size
+            end
+            if cf and sz then
+                count = count + 1
+                local dist = (cf.Position - camPos).Magnitude
+                table.insert(items, {
+                    name = child.Name,
+                    fullName = child:GetFullName(),
+                    className = child.ClassName,
+                    center = {math.floor(cf.X*100)/100, math.floor(cf.Y*100)/100, math.floor(cf.Z*100)/100},
+                    size = {math.floor(sz.X*100)/100, math.floor(sz.Y*100)/100, math.floor(sz.Z*100)/100},
+                    look = {math.floor(cf.LookVector.X*1000)/1000, math.floor(cf.LookVector.Y*1000)/1000, math.floor(cf.LookVector.Z*1000)/1000},
+                    dist = math.floor(dist * 10) / 10,
+                })
+            end
+            if child:IsA("Model") or child:IsA("Folder") then
+                walk(child, depth + 1)
+            end
+        end
+    end
+end
+walk(workspace, 0)
+return HttpService:JSONEncode(items)
+"""
+        try:
+            res = await self.studio_bridge.execute_luau(scan_luau)
+            items = _extract_luau_json(res)
+        except Exception as exc:
+            return {"ok": False, "error": f"扫描场景失败：{exc}"}
+
+        if not isinstance(items, list) or not items:
+            return {"ok": False, "error": "当前 Workspace 里还没有可定位的 3D 物体。"}
+
+        container_tokens: list[str] = []
+        leaf_tokens: list[str] = list(tokens)
+        m_hier = re.split(r"(?:里的|里面的|中的|内的|的|里的那个)", query.strip())
+        if len(m_hier) >= 2:
+            container_tokens = _expand_query_tokens(" ".join(m_hier[:-1]))
+            leaf_tokens = _expand_query_tokens(m_hier[-1]) or tokens
+
+        scored: list[tuple[float, dict[str, Any]]] = []
+        for it in items:
+            name_low = str(it.get("name") or "").lower()
+            path_low = str(it.get("fullName") or "").lower()
+            parent_low = path_low.rsplit(".", 1)[0] if "." in path_low else ""
+            score = 0.0
+
+            for tok in leaf_tokens:
+                if tok == name_low:
+                    score += 12.0
+                elif tok in name_low:
+                    score += 7.5
+                elif tok in path_low:
+                    score += 3.5
+
+            for ctok in container_tokens:
+                if ctok in parent_low:
+                    score += 6.5
+
+            if score <= 0:
+                continue
+
+            if it.get("className") == "Model":
+                score += 1.2
+            dist = float(it.get("dist") or 100.0)
+            score += max(0.0, 1.0 - min(dist, 500.0) / 500.0) * 0.6
+            scored.append((score, it))
+
+        scored.sort(key=lambda x: -x[0])
+        if not scored:
+            if reg_spec is not None:
+                cur_target = await self._get_current_focus_target()
+                if cur_target:
+                    return await self._fly_to_target(cur_target, reg_spec, all_candidates=[cur_target])
+            return {
+                "ok": False,
+                "error": f"在当前地图里没找到匹配「{query}」的建筑或部件。",
+                "scannedCount": len(items),
+            }
+
+        top_candidates = [x[1] for x in scored[:3]]
+        with self._lock:
+            self._last_candidates = top_candidates
+
+        best = top_candidates[0]
+        return await self._fly_to_target(best, reg_spec, all_candidates=top_candidates)
+
+    async def _get_current_focus_target(self) -> dict[str, Any] | None:
+        luau = """
+local HttpService = game:GetService("HttpService")
+local Selection = game:GetService("Selection")
+local cam = workspace.CurrentCamera
+local target = Selection:Get()[1]
+if not target and cam then
+    local bestD = math.huge
+    local focusPos = cam.Focus.Position
+    for _, ch in ipairs(workspace:GetChildren()) do
+        if ch:IsA("Model") then
+            local ok, cf, sz = pcall(function() return ch:GetBoundingBox() end)
+            if ok and sz and sz.Magnitude > 0.5 then
+                local d = (cf.Position - focusPos).Magnitude
+                if d < bestD then bestD = d; target = ch end
+            end
+        end
+    end
+end
+if not target then return "null" end
+local cf, sz
+if target:IsA("Model") then
+    cf, sz = target:GetBoundingBox()
+elseif target:IsA("BasePart") then
+    cf, sz = target.CFrame, target.Size
+else
+    return "null"
+end
+return HttpService:JSONEncode({
+    name = target.Name,
+    fullName = target:GetFullName(),
+    className = target.ClassName,
+    center = {cf.X, cf.Y, cf.Z},
+    size = {sz.X, sz.Y, sz.Z},
+    look = {cf.LookVector.X, cf.LookVector.Y, cf.LookVector.Z},
+})
+"""
+        try:
+            res = await self.studio_bridge.execute_luau(luau)
+            parsed = _extract_luau_json(res)
+            if isinstance(parsed, dict) and parsed.get("fullName"):
+                return parsed
+        except Exception:
+            pass
+        with self._lock:
+            return dict(self._active_focus) if self._active_focus.get("fullName") else None
+
+    async def _fly_to_target(
+        self,
+        target: dict[str, Any],
+        region_spec: dict[str, Any] | None,
+        *,
+        all_candidates: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        full_name = str(target.get("fullName") or "")
+        esc_full = full_name.replace("\\", "\\\\").replace('"', '\\"')
+        sub_kws_lua = ", ".join(
+            f'"{k}"' for k in ((region_spec or {}).get("subKeywords") or ())
+        )
+        y_min = float((region_spec or {}).get("yMin", 0.0))
+        y_max = float((region_spec or {}).get("yMax", 1.0))
+        x_bias = float((region_spec or {}).get("xBias", 0.0))
+        yaw_deg = float((region_spec or {}).get("yawDeg", 32.0))
+        pitch_deg = float((region_spec or {}).get("pitchDeg", 22.0))
+        dist_mult = float((region_spec or {}).get("distMult", 1.15))
+        has_region = "true" if region_spec else "false"
+
+        luau = f"""
+local HttpService = game:GetService("HttpService")
+local Selection = game:GetService("Selection")
+local cam = workspace.CurrentCamera
+if not cam then return HttpService:JSONEncode({{ok = false, error = "NO_CAMERA"}}) end
+
+local function resolveByFullName(path)
+    local cur = game
+    for seg in string.gmatch(path, "[^%.]+") do
+        if seg ~= "game" then
+            cur = cur:FindFirstChild(seg)
+            if not cur then return nil end
+        end
+    end
+    return cur
+end
+
+local root = resolveByFullName("{esc_full}")
+if not root then return HttpService:JSONEncode({{ok = false, error = "NOT_FOUND"}}) end
+
+local focusInst = root
+local subKws = {{{sub_kws_lua}}}
+local usedSubPart = false
+if {has_region} and #subKws > 0 then
+    for _, desc in ipairs(root:GetDescendants()) do
+        if desc:IsA("BasePart") or desc:IsA("Model") then
+            local nl = string.lower(desc.Name)
+            for _, kw in ipairs(subKws) do
+                if string.find(nl, kw, 1, true) then
+                    focusInst = desc
+                    usedSubPart = true
+                    break
+                end
+            end
+        end
+        if usedSubPart then break end
+    end
+end
+
+Selection:Set({{focusInst}})
+local cf, sz
+if focusInst:IsA("Model") then
+    cf, sz = focusInst:GetBoundingBox()
+elseif focusInst:IsA("BasePart") then
+    cf, sz = focusInst.CFrame, focusInst.Size
+else
+    return HttpService:JSONEncode({{ok = false, error = "NO_BOUNDS"}})
+end
+
+local targetCenter = cf.Position
+local effectiveRadius = math.max(2.2, sz.Magnitude * 0.55)
+
+if {has_region} and (not usedSubPart) then
+    local yFrac = ({y_min:.3f} + {y_max:.3f}) * 0.5
+    local yOffset = (yFrac - 0.5) * sz.Y
+    local xOffset = ({x_bias:.3f}) * sz.X
+    targetCenter = cf:PointToWorldSpace(Vector3.new(xOffset, yOffset, 0))
+    local zoneH = math.max(1.2, sz.Y * ({y_max:.3f} - {y_min:.3f}))
+    effectiveRadius = math.max(1.8, math.sqrt(sz.X * sz.X * 0.35 + zoneH * zoneH + sz.Z * sz.Z * 0.35) * 0.72)
+end
+
+local dist = math.clamp(effectiveRadius * ({dist_mult:.3f}) * 1.65, 3.2, 220)
+local yaw = math.rad({yaw_deg:.2f})
+local pitch = math.rad({pitch_deg:.2f})
+
+local forward = Vector3.new(cf.LookVector.X, 0, cf.LookVector.Z)
+if forward.Magnitude < 0.05 then forward = Vector3.new(0, 0, -1) else forward = forward.Unit end
+local rightV = forward:Cross(Vector3.new(0, 1, 0)).Unit
+local cosP, sinP = math.cos(pitch), math.sin(pitch)
+local dirHoriz = (forward * math.cos(yaw) + rightV * math.sin(yaw)).Unit
+local desiredDir = (dirHoriz * cosP + Vector3.new(0, sinP, 0)).Unit
+local desiredPos = targetCenter + desiredDir * dist
+
+local rp = RaycastParams.new()
+rp.FilterType = Enum.RaycastFilterType.Exclude
+rp.FilterDescendantsInstances = {{root}}
+local occ = workspace:Raycast(targetCenter, desiredDir * dist, rp)
+if occ and occ.Distance > 2.2 then
+    desiredPos = targetCenter + desiredDir * math.max(2.0, occ.Distance - 1.2)
+end
+
+local startCF = cam.CFrame
+local endCF = CFrame.lookAt(desiredPos, targetCenter)
+local steps = 12
+for i = 1, steps do
+    local t = i / steps
+    local ease = 1 - (1 - t) * (1 - t) * (1 - t)
+    cam.CFrame = startCF:Lerp(endCF, ease)
+    task.wait(0.024)
+end
+cam.CFrame = endCF
+cam.Focus = CFrame.new(targetCenter)
+
+return HttpService:JSONEncode({{
+    ok = true,
+    name = focusInst.Name,
+    rootName = root.Name,
+    fullName = focusInst:GetFullName(),
+    usedSubPart = usedSubPart,
+    center = {{targetCenter.X, targetCenter.Y, targetCenter.Z}},
+    size = {{sz.X, sz.Y, sz.Z}},
+}})
+"""
+        try:
+            res = await self.studio_bridge.execute_luau(luau)
+            data = _extract_luau_json(res)
+            if not isinstance(data, dict) or not data.get("ok"):
+                err = (data or {}).get("error") if isinstance(data, dict) else "飞镜失败"
+                return {"ok": False, "error": str(err)}
+
+            region_label = str((region_spec or {}).get("label") or "")
+            focus = {
+                "fullName": data.get("fullName") or full_name,
+                "name": data.get("name") or target.get("name"),
+                "rootName": data.get("rootName") or target.get("name"),
+                "region": str((region_spec or {}).get("key") or ""),
+                "regionLabel": region_label,
+                "usedSubPart": bool(data.get("usedSubPart")),
+                "center": data.get("center"),
+                "size": data.get("size"),
+                "candidates": [
+                    {"index": i + 1, "name": c.get("name"), "fullName": c.get("fullName")}
+                    for i, c in enumerate(all_candidates)
+                ],
+            }
+            with self._lock:
+                self._active_focus = focus
+                self._record_spatial_memory_locked(focus)
+
+            boxes = await self.refresh_tracking_boxes()
+            label_txt = f"{focus['name']} · {region_label}" if region_label else str(focus["name"])
+            self.set_hud_banner(f"🎯 镜头已定位：{label_txt}")
+            return {
+                "ok": True,
+                "focus": focus,
+                "trackingBoxes": boxes,
+                "candidates": focus["candidates"],
+            }
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def _record_spatial_memory_locked(self, focus: dict[str, Any]) -> None:
+        fn = str(focus.get("fullName") or "").strip()
+        if not fn:
+            return
+        entry = {
+            "fullName": fn,
+            "name": str(focus.get("name") or fn.split(".")[-1]),
+            "region": str(focus.get("region") or ""),
+            "regionLabel": str(focus.get("regionLabel") or ""),
+            "at": int(time.time()),
+        }
+        self._spatial_history = [h for h in self._spatial_history if h.get("fullName") != fn]
+        self._spatial_history.append(entry)
+        if len(self._spatial_history) > 8:
+            self._spatial_history = self._spatial_history[-8:]
+
+    async def focus_previous_target(self) -> dict[str, Any]:
+        """Fly back to the previously focused spatial target ('刚才那个 / 回到上一个')."""
+        with self._lock:
+            cur_fn = str((self._active_focus or {}).get("fullName") or "")
+            hist = list(self._spatial_history)
+        prev = None
+        for item in reversed(hist):
+            if item.get("fullName") and item.get("fullName") != cur_fn:
+                prev = item
+                break
+        if not prev:
+            return {"ok": False, "error": "还没有上一个定位目标可以回切。"}
+        return await self.locate_and_focus(
+            query=str(prev.get("name") or prev.get("fullName") or ""),
+            region=str(prev.get("region") or ""),
+        )
+
+    @staticmethod
+    def _scale_polygons(polygons: list[list[list[float]]], factor: float) -> list[list[list[float]]]:
+        out: list[list[list[float]]] = []
+        for poly in polygons or []:
+            if not poly or len(poly) < 3:
+                continue
+            cx = sum(float(p[0]) for p in poly) / len(poly)
+            cy = sum(float(p[1]) for p in poly) / len(poly)
+            scaled = []
+            for p in poly:
+                nx = max(0.005, min(0.995, cx + (float(p[0]) - cx) * factor))
+                ny = max(0.005, min(0.995, cy + (float(p[1]) - cy) * factor))
+                scaled.append([round(nx, 4), round(ny, 4)])
+            out.append(scaled)
+        return out
+
+    @staticmethod
+    def _box_to_polygon(u1: float, v1: float, u2: float, v2: float) -> list[list[list[float]]]:
+        u1 = max(0.005, min(0.99, float(u1)))
+        v1 = max(0.005, min(0.99, float(v1)))
+        u2 = max(u1 + 0.01, min(0.995, float(u2)))
+        v2 = max(v1 + 0.01, min(0.995, float(v2)))
+        return [[[round(u1, 4), round(v1, 4)], [round(u2, 4), round(v1, 4)], [round(u2, 4), round(v2, 4)], [round(u1, 4), round(v2, 4)]]]
+
+    async def segment_live_target(
+        self,
+        *,
+        action: str = "select",
+        query: str = "",
+        candidate_index: int | None = None,
+        merge_indices: list[int] | None = None,
+        point_uv: list[float] | None = None,
+    ) -> dict[str, Any]:
+        """Voice/Click Live 3D Fluorescent Contour Selection using local MobileSAM ONNX + 3D raycast priors.
+        Supports: select | expand | shrink | merge | exclude | clear.
+        Zero cloud API cost!
+        """
+        act = (action or "select").strip().lower()
+        self.boost_activity(3.5)
+
+        if act == "clear":
+            with self._lock:
+                self._selection_contours = []
+            self.set_hud_banner("🧹 已清除实时 3D 选区轮廓")
+            return {"ok": True, "action": "clear", "contours": []}
+
+        if act in ("expand", "shrink"):
+            factor = 1.15 if act == "expand" else 0.86
+            with self._lock:
+                if not self._selection_contours:
+                    return {"ok": False, "error": "当前还没有激活的轮廓选区。"}
+                updated = []
+                for c in self._selection_contours:
+                    nc = dict(c)
+                    nc["polygons"] = self._scale_polygons(c.get("polygons") or [], factor)
+                    updated.append(nc)
+                self._selection_contours = updated
+            self.set_hud_banner("✨ 选区轮廓已扩大一圈" if act == "expand" else "✨ 选区轮廓已收紧一圈")
+            return {"ok": True, "action": act, "contours": list(self._selection_contours)}
+
+        if act == "exclude":
+            with self._lock:
+                if not self._selection_contours:
+                    return {"ok": False, "error": "当前没有可剔除的轮廓选区。"}
+                if candidate_index is not None and 1 <= int(candidate_index) <= len(self._selection_contours):
+                    removed = self._selection_contours.pop(int(candidate_index) - 1)
+                    self.set_hud_banner(f"✂️ 已从选区避开：{removed.get('label', '目标')}")
+                else:
+                    removed = self._selection_contours.pop()
+                    self.set_hud_banner(f"✂️ 已剔除选区：{removed.get('label', '目标')}")
+                return {"ok": True, "action": "exclude", "contours": list(self._selection_contours)}
+
+        # If query or candidate_index is provided, locate/focus first so tracking boxes are fresh
+        if query or candidate_index is not None:
+            loc_res = await self.locate_and_focus(query=query, candidate_index=candidate_index)
+            if not loc_res.get("ok") and not self._tracking_boxes:
+                return {"ok": False, "error": str(loc_res.get("error") or "未找到目标物体")}
+
+        # Refresh 3D projected boxes if needed
+        if not self._tracking_boxes and self._active_focus:
+            await self.refresh_tracking_boxes()
+
+        # Build prompt targets (supports merge_indices like [1, 2])
+        palette = ["#22d3ee", "#f59e0b", "#a78bfa", "#34d399"]
+        targets: list[dict[str, Any]] = []
+        with self._lock:
+            boxes = list(self._tracking_boxes)
+            focus = dict(self._active_focus) if self._active_focus else {}
+            cands = list(self._last_candidates)
+
+        if act == "merge" and merge_indices:
+            for idx in merge_indices:
+                if 1 <= int(idx) <= len(boxes):
+                    targets.append(boxes[int(idx) - 1])
+                elif 1 <= int(idx) <= len(cands):
+                    c = cands[int(idx) - 1]
+                    targets.append({"label": c.get("name", f"#{idx}"), "fullName": c.get("fullName", ""), "u1": 0.35, "v1": 0.35, "u2": 0.65, "v2": 0.65})
+        elif boxes:
+            targets.append(boxes[0])
+        elif point_uv and len(point_uv) >= 2:
+            pu, pv = float(point_uv[0]), float(point_uv[1])
+            targets.append({"label": focus.get("name") or "当前选中部件", "fullName": focus.get("fullName") or "", "u1": max(0.05, pu - 0.12), "v1": max(0.05, pv - 0.12), "u2": min(0.95, pu + 0.12), "v2": min(0.95, pv + 0.12), "pt": [pu, pv]})
+        else:
+            targets.append({"label": focus.get("name") or "画面中心目标", "fullName": focus.get("fullName") or "", "u1": 0.32, "v1": 0.28, "u2": 0.68, "v2": 0.72, "pt": [0.5, 0.5]})
+
+        # Grab latest live frame from memory for local MobileSAM segmentation
+        got = self.get_latest_frame_jpeg(max_width=1024)
+        tmp_img_path = None
+        if got:
+            try:
+                from ..config import APP_DATA_DIR
+                tmp_dir = APP_DATA_DIR / "tmp"
+                tmp_dir.mkdir(parents=True, exist_ok=True)
+                tmp_img_path = tmp_dir / "live_sam_frame.jpg"
+                tmp_img_path.write_bytes(got[0])
+            except Exception:
+                tmp_img_path = None
+
+        loop = asyncio.get_running_loop()
+        new_contours: list[dict[str, Any]] = []
+
+        for idx, t in enumerate(targets):
+            u1, v1 = float(t.get("u1", 0.3)), float(t.get("v1", 0.3))
+            u2, v2 = float(t.get("u2", 0.7)), float(t.get("v2", 0.7))
+            cu, cv = (u1 + u2) * 0.5, (v1 + v2) * 0.5
+            if isinstance(t.get("pt"), list) and len(t["pt"]) >= 2:
+                cu, cv = float(t["pt"][0]), float(t["pt"][1])
+
+            polys = None
+            method = "3d_box_prior"
+            if tmp_img_path is not None:
+                try:
+                    from .sam_engine import is_sam_ready, segment_with_sam_prompts
+                    if is_sam_ready():
+                        sam_res = await loop.run_in_executor(
+                            None,
+                            lambda: segment_with_sam_prompts(
+                                tmp_img_path,
+                                points=[{"u": cu, "v": cv, "label": 1}],
+                                box=[u1, v1, u2, v2],
+                            ),
+                        )
+                        if isinstance(sam_res, dict) and sam_res.get("polygons"):
+                            polys = sam_res["polygons"]
+                            method = "mobilesam_3d"
+                except Exception:
+                    polys = None
+
+            if not polys:
+                polys = self._box_to_polygon(u1, v1, u2, v2)
+
+            new_contours.append({
+                "id": f"c_{int(time.time() * 1000)}_{idx}",
+                "index": idx + 1,
+                "label": str(t.get("label") or focus.get("name") or f"目标 {idx + 1}"),
+                "fullName": str(t.get("fullName") or focus.get("fullName") or ""),
+                "color": palette[idx % len(palette)],
+                "polygons": polys,
+                "box": [round(u1, 4), round(v1, 4), round(u2, 4), round(v2, 4)],
+                "locked": True,
+                "method": method,
+            })
+
+        with self._lock:
+            if act == "merge" and not merge_indices and self._selection_contours:
+                merged = list(self._selection_contours)
+                existing_names = {c.get("fullName") for c in merged if c.get("fullName")}
+                for nc in new_contours:
+                    if not nc.get("fullName") or nc["fullName"] not in existing_names:
+                        nc["index"] = len(merged) + 1
+                        nc["color"] = palette[(len(merged)) % len(palette)]
+                        merged.append(nc)
+                self._selection_contours = merged
+            else:
+                self._selection_contours = new_contours
+
+        labels = "、".join(c["label"] for c in self._selection_contours[:3])
+        self.set_hud_banner(f"✨ 已荧光锁定轮廓：{labels}")
+        return {
+            "ok": True,
+            "action": act,
+            "contours": list(self._selection_contours),
+            "method": new_contours[0]["method"] if new_contours else "none",
+        }
+
+    # ------------------------------------------------------------------
+    # WebSocket Binary Frame Stream Handler
+    # ------------------------------------------------------------------
+    async def handle_websocket(self, websocket: Any) -> None:
+        await websocket.accept()
+        self._register_client(websocket)
+        asyncio.create_task(self.calibrate_from_studio())
+
+        loop = asyncio.get_running_loop()
+        stop_ws = asyncio.Event()
+
+        async def _recv_loop() -> None:
+            try:
+                while not stop_ws.is_set():
+                    msg = await websocket.receive_json()
+                    if not isinstance(msg, dict):
+                        continue
+                    mtype = str(msg.get("type") or "")
+                    if mtype == "config":
+                        st = self.update_config(
+                            fps=msg.get("fps"),
+                            quality=msg.get("quality"),
+                            max_width=msg.get("maxWidth"),
+                            crop_mode=msg.get("cropMode"),
+                            crop_rect=msg.get("cropRect"),
+                            smart_throttle=msg.get("smartThrottle"),
+                        )
+                        await websocket.send_json({"type": "status", **st})
+                    elif mtype == "calibrate":
+                        st = await self.calibrate_from_studio()
+                        await websocket.send_json({"type": "status", **st})
+                    elif mtype == "camera":
+                        res = await self.control_camera(
+                            action=str(msg.get("action") or ""),
+                            yaw_deg=float(msg.get("yawDeg") or 0.0),
+                            pitch_deg=float(msg.get("pitchDeg") or 0.0),
+                            delta=float(msg.get("delta") or 0.0),
+                            dx=float(msg.get("dx") or 0.0),
+                            dy=float(msg.get("dy") or 0.0),
+                            preset=str(msg.get("preset") or ""),
+                        )
+                        await websocket.send_json({"type": "camera_ack", **res})
+                    elif mtype == "pick":
+                        res = await self.pick_at_uv(
+                            float(msg.get("u") or 0.5),
+                            float(msg.get("v") or 0.5),
+                        )
+                        await websocket.send_json({"type": "pick_ack", **res})
+                        await websocket.send_json({"type": "status", **self.status()})
+                    elif mtype == "locate":
+                        res = await self.locate_and_focus(
+                            query=str(msg.get("query") or ""),
+                            region=str(msg.get("region") or ""),
+                            candidate_index=msg.get("candidateIndex"),
+                        )
+                        await websocket.send_json({"type": "locate_ack", **res})
+                        await websocket.send_json({"type": "status", **self.status()})
+                    elif mtype == "segment":
+                        res = await self.segment_live_target(
+                            action=str(msg.get("action") or "select"),
+                            query=str(msg.get("query") or ""),
+                            candidate_index=msg.get("candidateIndex"),
+                            merge_indices=msg.get("mergeIndices"),
+                            point_uv=msg.get("pointUv"),
+                        )
+                        await websocket.send_json({"type": "segment_ack", **res})
+                        await websocket.send_json({"type": "status", **self.status()})
+                    elif mtype == "ping":
+                        await websocket.send_json({"type": "status", **self.status()})
+            except Exception:
+                stop_ws.set()
+
+        recv_task = asyncio.create_task(_recv_loop())
+        last_sent_id = 0
+        last_status_ts = 0.0
+        last_track_ts = 0.0
+
+        def _wait_next_frame(prev_id: int) -> tuple[int, bytes]:
+            with self._frame_cond:
+                if self._frame_id == prev_id and not self._stop_event.is_set():
+                    self._frame_cond.wait(timeout=0.35)
+                return self._frame_id, self._latest_jpeg
+
+        try:
+            await websocket.send_json({"type": "status", **self.status()})
+            while not stop_ws.is_set():
+                fid, jpg = await loop.run_in_executor(None, _wait_next_frame, last_sent_id)
+                now = time.monotonic()
+                if fid != last_sent_id and jpg:
+                    last_sent_id = fid
+                    await websocket.send_bytes(jpg)
+                if now - last_track_ts >= 0.45 and self._active_focus:
+                    last_track_ts = now
+                    asyncio.create_task(self.refresh_tracking_boxes())
+                if now - last_status_ts >= 0.7:
+                    last_status_ts = now
+                    await websocket.send_json({"type": "status", **self.status()})
+        except Exception:
+            pass
+        finally:
+            stop_ws.set()
+            recv_task.cancel()
+            self._unregister_client(websocket)

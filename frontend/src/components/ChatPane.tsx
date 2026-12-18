@@ -697,6 +697,17 @@ function MessageTelemetryBar({ metrics, rulesApplied }: { metrics: TurnMetrics; 
   );
 }
 
+const ElapsedTimer = React.memo(function ElapsedTimer({ active }: { active: boolean }) {
+  const [sec, setSec] = useState(0);
+  useEffect(() => {
+    if (!active) { setSec(0); return; }
+    const start = Date.now();
+    const t = window.setInterval(() => setSec(Math.floor((Date.now() - start) / 1000)), 1000);
+    return () => window.clearInterval(t);
+  }, [active]);
+  return <>{String(Math.floor(sec / 60)).padStart(2, "0")}:{String(sec % 60).padStart(2, "0")}</>;
+});
+
 export const ChatPane: React.FC<Props> = ({
   projectId,
   widthPercent,
@@ -766,6 +777,17 @@ export const ChatPane: React.FC<Props> = ({
   const [scrubbingDots, setScrubbingDots] = useState(false);
   const [expandedFileCards, setExpandedFileCards] = useState<Record<string, boolean>>({});
   const [lightboxSnap, setLightboxSnap] = useState<Snapshot | null>(null);
+  const [lightboxClosing, setLightboxClosing] = useState(false);
+  const lightboxCloseTimerRef = useRef<number | null>(null);
+  const closeLightbox = () => {
+    if (lightboxCloseTimerRef.current !== null) return;
+    setLightboxClosing(true);
+    lightboxCloseTimerRef.current = window.setTimeout(() => {
+      lightboxCloseTimerRef.current = null;
+      setLightboxClosing(false);
+      setLightboxSnap(null);
+    }, 255);
+  };
   const [showAdvancedBar, setShowAdvancedBar] = useState(false);
   const [expandedUserMsgs, setExpandedUserMsgs] = useState<Record<string, boolean>>({});
   const [dismissedDecisionIds, setDismissedDecisionIds] = useState<Record<string, boolean>>({});
@@ -781,7 +803,6 @@ export const ChatPane: React.FC<Props> = ({
   const dragDepthRef = useRef(0);
   const prevScrollTopRef = useRef(0);
   const lastDraftSessionRef = useRef<string>("");
-  const [elapsedSec, setElapsedSec] = useState(0);
   const [showAllLiveTools, setShowAllLiveTools] = useState(false);
   const [showScrollBottom, setShowScrollBottom] = useState(false);
   const [speedGlider, setSpeedGlider] = useState<{ left: number; width: number }>({ left: 0, width: 0 });
@@ -799,16 +820,7 @@ export const ChatPane: React.FC<Props> = ({
   }, [speed, showAdvancedBar, mode]);
 
   useEffect(() => {
-    if (!sending) {
-      setElapsedSec(0);
-      setShowAllLiveTools(false);
-      return;
-    }
-    const start = Date.now();
-    const t = window.setInterval(() => {
-      setElapsedSec(Math.floor((Date.now() - start) / 1000));
-    }, 500);
-    return () => window.clearInterval(t);
+    if (!sending) setShowAllLiveTools(false);
   }, [sending]);
 
   const feedRef = useRef<HTMLDivElement | null>(null);
@@ -1017,12 +1029,27 @@ export const ChatPane: React.FC<Props> = ({
   // Close inline snapshot lightbox on Escape
   useEffect(() => {
     if (!lightboxSnap) return;
+    if (lightboxCloseTimerRef.current !== null) {
+      window.clearTimeout(lightboxCloseTimerRef.current);
+      lightboxCloseTimerRef.current = null;
+    }
+    setLightboxClosing(false);
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setLightboxSnap(null);
+      if (e.key === "Escape") closeLightbox();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [lightboxSnap]);
+
+  useEffect(
+    () => () => {
+      if (lightboxCloseTimerRef.current !== null) {
+        window.clearTimeout(lightboxCloseTimerRef.current);
+        lightboxCloseTimerRef.current = null;
+      }
+    },
+    []
+  );
 
   // Snap to latest message immediately when a session finishes loading or when sending starts
   useLayoutEffect(() => {
@@ -1409,33 +1436,56 @@ export const ChatPane: React.FC<Props> = ({
   const turnAnchorsRef = useRef(turnAnchors);
   turnAnchorsRef.current = turnAnchors;
 
+  const anchorScrollRafRef = useRef<number | null>(null);
   const syncActiveAnchor = React.useCallback(() => {
-    const feed = feedRef.current;
-    const anchors = turnAnchorsRef.current;
-    if (!feed || anchors.length === 0) return;
-    const feedRect = feed.getBoundingClientRect();
-    const probeY = feedRect.top + Math.min(120, feedRect.height * 0.28);
-    let active = anchors[0].key;
-    for (const a of anchors) {
-      const node = msgNodeMapRef.current[a.key];
-      if (!node) continue;
-      if (node.getBoundingClientRect().top <= probeY) {
-        active = a.key;
-      } else {
-        break;
+    if (anchorScrollRafRef.current !== null) return;
+    anchorScrollRafRef.current = window.requestAnimationFrame(() => {
+      anchorScrollRafRef.current = null;
+      const feed = feedRef.current;
+      const anchors = turnAnchorsRef.current;
+      if (!feed || anchors.length === 0) return;
+      if (feed.scrollHeight - feed.scrollTop - feed.clientHeight < 36) {
+        const lastKey = anchors[anchors.length - 1].key;
+        setActiveAnchorKey((prev) => (prev === lastKey ? prev : lastKey));
       }
-    }
-    // If scrolled right to the bottom, always highlight the latest anchor
-    if (feed.scrollHeight - feed.scrollTop - feed.clientHeight < 36) {
-      active = anchors[anchors.length - 1].key;
-    }
-    setActiveAnchorKey((prev) => (prev === active ? prev : active));
+    });
   }, []);
 
   useEffect(() => {
-    const raf = window.requestAnimationFrame(syncActiveAnchor);
-    return () => window.cancelAnimationFrame(raf);
-  }, [turnAnchors.length, activeSession?.id, syncActiveAnchor]);
+    const feed = feedRef.current;
+    const anchors = turnAnchorsRef.current;
+    if (!feed || anchors.length === 0) return;
+    const visible = new Set<string>();
+    const io = new IntersectionObserver(
+      (entries) => {
+        for (const en of entries) {
+          const k = (en.target as HTMLElement).dataset.anchorKey;
+          if (!k) continue;
+          if (en.isIntersecting) visible.add(k);
+          else visible.delete(k);
+        }
+        if (visible.size === 0) return;
+        for (const a of turnAnchorsRef.current) {
+          if (visible.has(a.key)) {
+            setActiveAnchorKey((prev) => (prev === a.key ? prev : a.key));
+            break;
+          }
+        }
+      },
+      { root: feed, rootMargin: "-10% 0px -65% 0px", threshold: 0 },
+    );
+    for (const a of anchors) {
+      const node = msgNodeMapRef.current[a.key];
+      if (node) { node.dataset.anchorKey = a.key; io.observe(node); }
+    }
+    return () => {
+      io.disconnect();
+      if (anchorScrollRafRef.current !== null) {
+        window.cancelAnimationFrame(anchorScrollRafRef.current);
+        anchorScrollRafRef.current = null;
+      }
+    };
+  }, [turnAnchors.length, activeSession?.id]);
 
   useEffect(() => {
     if (!activeAnchorKey) return;
@@ -1534,7 +1584,7 @@ export const ChatPane: React.FC<Props> = ({
       style={
         pinnedWidthPx != null
           ? { width: `${pinnedWidthPx}px`, flex: `0 0 ${pinnedWidthPx}px` }
-          : { width: `${widthPercent}%` }
+          : { width: `var(--chat-w, ${widthPercent}%)` }
       }
       onDragEnter={(e) => {
         e.preventDefault();
@@ -2154,7 +2204,7 @@ export const ChatPane: React.FC<Props> = ({
                   </div>
                   <div className="dc-live-controls">
                     <span className="ag-live-timer mono">
-                      {String(Math.floor(elapsedSec / 60)).padStart(2, "0")}:{String(elapsedSec % 60).padStart(2, "0")}
+                      <ElapsedTimer active={sending} />
                     </span>
                     <button type="button" className="ag-stop-btn" onClick={onStop}>
                       <Square size={8} fill="currentColor" /> 停止
@@ -2334,7 +2384,7 @@ export const ChatPane: React.FC<Props> = ({
 
       {/* Inline Snapshot Lightbox Preview (Transparent Liquid Glass) */}
       {lightboxSnap && (
-        <div className="dc-snap-lightbox-backdrop" onClick={() => setLightboxSnap(null)}>
+        <div className={`dc-snap-lightbox-backdrop ${lightboxClosing ? "closing" : ""}`} onClick={closeLightbox}>
           <div className="dc-snap-lightbox-card" onClick={(e) => e.stopPropagation()}>
             <div className="dc-snap-lightbox-head">
               <span className="dc-snap-lightbox-title">
@@ -2348,7 +2398,7 @@ export const ChatPane: React.FC<Props> = ({
                     className="btn btn-sm"
                     onClick={() => {
                       onAttachSnapshot(lightboxSnap);
-                      setLightboxSnap(null);
+                      closeLightbox();
                       textareaRef.current?.focus();
                     }}
                   >
@@ -2360,7 +2410,7 @@ export const ChatPane: React.FC<Props> = ({
                   className="btn btn-primary btn-sm"
                   onClick={() => {
                     const s = lightboxSnap;
-                    setLightboxSnap(null);
+                    closeLightbox();
                     onOpenSnapshot(s);
                   }}
                 >
@@ -2369,7 +2419,7 @@ export const ChatPane: React.FC<Props> = ({
                 <button
                   type="button"
                   className="btn btn-ghost btn-icon sm"
-                  onClick={() => setLightboxSnap(null)}
+                  onClick={closeLightbox}
                   title="关闭预览 (Esc)"
                 >
                   <X size={14} />

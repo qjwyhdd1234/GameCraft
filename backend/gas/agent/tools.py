@@ -38,6 +38,12 @@ from ..engines.live_tuning import (
     save_evolution_record,
     save_progress_frame_from_path,
 )
+from ..engines.open_cloud import (
+    insert_roblox_asset,
+    invoke_open_cloud,
+    search_roblox_assets,
+    upload_and_insert_asset,
+)
 from ..engines.platforms import get_platform_adapter
 from ..engines.spatial_3d import inspect_glb_hierarchy
 from ..engines.spatial_studio import (
@@ -625,6 +631,81 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "roblox_open_cloud_upload_asset",
+        "description": "Upload a local 3D model (.glb/.fbx/.rbxm), image (.png/.jpg/.webp), or audio (.mp3/.ogg) to Roblox Open Cloud via Studio MCP (zero API key needed; Studio manages permissions), poll until Roblox returns the official rbxassetid://, and optionally auto-insert it into the open Roblox Studio scene. Always confirm with the user before uploading if creating a permanent cloud asset.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "Project-relative path to local asset file (.glb/.fbx/.png/.jpg/.webp/.mp3/.ogg/.rbxm)"},
+                "display_name": {"type": "string", "description": "Display name on Roblox & inserted instance name (defaults to file stem)"},
+                "description": {"type": "string", "description": "Optional asset description"},
+                "asset_type": {"type": "string", "enum": ["Model", "Decal", "Audio"], "description": "Optional Open Cloud assetType override"},
+                "insert_into_scene": {"type": "boolean", "description": "Auto-insert the uploaded asset into live Studio after upload completes (default true)"},
+                "parent_path": {"type": "string", "description": "Optional DataModel parent path for insertion (e.g. 'game.Workspace.Props')"},
+                "position": {"type": "array", "items": {"type": "number"}, "description": "Optional [x, y, z] world position to place the inserted model"},
+                "poll_timeout_sec": {"type": "number", "description": "Max seconds to wait for Roblox asset processing (default 45)"},
+            },
+            "required": ["path"],
+        },
+    },
+    {
+        "name": "roblox_open_cloud_invoke",
+        "description": "Invoke any of Roblox's 350+ Open Cloud REST endpoints through Studio MCP `open_cloud_invoke` (no manual API key required; uses Studio-managed per-game MCP permissions). Supports assets, badges, game passes, analytics, events, experiments, DataStores, Luau Execution, and Game Server APIs. Destructive/publish/monetization calls require confirm_high_risk=true after user approval.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "endpoint": {"type": "string", "description": "Open Cloud path under https://apis.roblox.com starting with / (e.g. '/cloud/v2/universes/{id}')"},
+                "method": {"type": "string", "enum": ["GET", "POST", "PUT", "PATCH", "DELETE"], "description": "HTTP method (default GET)"},
+                "body": {"description": "Optional JSON object or JSON-encoded string body for POST/PUT/PATCH"},
+                "body_encoding": {"type": "string", "enum": ["json", "multipart"], "description": "Body encoding ('json' or 'multipart')"},
+                "files": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "name": {"type": "string"},
+                            "path": {"type": "string"},
+                            "contentType": {"type": "string"},
+                        },
+                        "required": ["name", "path"],
+                    },
+                    "description": "Optional local files inside project to upload via multipart/form-data",
+                },
+                "scopes": {"type": "array", "items": {"type": "string"}, "description": "Required Open Cloud scopes (e.g. ['universe:read'], ['asset:write', 'asset:read'])"},
+                "confirm_high_risk": {"type": "boolean", "description": "Set true ONLY after explicit user confirmation for publish/delete/monetization operations"},
+            },
+            "required": ["endpoint", "method"],
+        },
+    },
+    {
+        "name": "roblox_search_asset",
+        "description": "Search Roblox inventory (user, group, universe) or Creator Store for existing models, meshes, images, audio, or packages before uploading duplicates.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Search keywords (can be empty when filtering by asset_type)"},
+                "asset_type": {"type": "string", "enum": ["Model", "Audio", "Mesh", "MeshPart", "Image", "Decal", "Video", "Package"]},
+                "scope": {"type": "string", "enum": ["auto", "creator_store", "user", "group", "universe"], "description": "Search scope (default 'auto')"},
+                "max_results": {"type": "integer", "description": "Max results 1-20 (default 8)"},
+            },
+        },
+    },
+    {
+        "name": "roblox_insert_asset",
+        "description": "Insert an existing Roblox asset by numeric assetId (or rbxassetid://) directly into the open Roblox Studio scene.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "asset_id": {"type": "string", "description": "Numeric Roblox asset ID or rbxassetid:// URI"},
+                "asset_name": {"type": "string", "description": "Instance name in Studio"},
+                "asset_type": {"type": "string", "enum": ["Model", "Package", "Mesh", "MeshPart", "Image", "Decal", "Audio", "Video", "Animation"]},
+                "parent_path": {"type": "string", "description": "Optional DataModel parent path (defaults to Workspace)"},
+                "position": {"type": "array", "items": {"type": "number"}, "description": "Optional [x, y, z] world position"},
+            },
+            "required": ["asset_id"],
+        },
+    },
+    {
         "name": "ask_user",
         "description": "Present a structured interactive decision card (2 to 4 clickable choices) to the user and pause the current turn cleanly until the user clicks an option. Use ONLY when a real creative direction, architecture, or destructive trade-off requires user sign-off; do NOT use for trivial decisions.",
         "parameters": {
@@ -670,6 +751,7 @@ READ_ONLY_TOOL_NAMES: frozenset[str] = frozenset(
         "studio_evidence_packet",
         "qa_check_ui",
         "find_reference_art",
+        "roblox_search_asset",
         "ask_user",
     }
 )
@@ -687,6 +769,10 @@ STUDIO_TOOL_NAMES: frozenset[str] = frozenset(
         "studio_scene_graph",
         "studio_apply_scene_patch",
         "studio_evidence_packet",
+        "roblox_open_cloud_upload_asset",
+        "roblox_open_cloud_invoke",
+        "roblox_search_asset",
+        "roblox_insert_asset",
         "qa_check_security",
         "qa_check_ui",
     }
@@ -697,12 +783,97 @@ READ_ONLY_TOOL_SCHEMAS: list[dict[str, Any]] = [
 ]
 
 
-def get_tool_schemas(*, read_only: bool = False, allow_studio: bool = True) -> list[dict[str, Any]]:
-    """Return filtered tool schemas respecting read-only mode and Studio isolation."""
+_MICRO_FAST_EXCLUDED_TOOLS: frozenset[str] = frozenset(
+    {
+        "model_part_sculpt",
+        "blender_run",
+        "sculta_eval",
+        "generate_concept_art",
+        "find_reference_art",
+        "roblox_open_cloud_upload_asset",
+        "roblox_open_cloud_invoke",
+        "roblox_search_asset",
+        "roblox_insert_asset",
+        "desktop_ui_control",
+        "spawn_worker",
+        "list_workers",
+        "build_plan_upsert",
+        "build_step_update",
+        "save_experience_memory",
+    }
+)
+
+_DOMAIN_EXCLUDED_TOOLS: dict[str, frozenset[str]] = {
+    "gameplay_system": frozenset(
+        {
+            "model_part_sculpt",
+            "blender_run",
+            "sculta_eval",
+            "inspect_glb",
+            "generate_concept_art",
+            "find_reference_art",
+            "desktop_ui_control",
+        }
+    ),
+    "ui_hud": frozenset(
+        {
+            "model_part_sculpt",
+            "blender_run",
+            "sculta_eval",
+            "inspect_glb",
+            "generate_concept_art",
+            "find_reference_art",
+            "desktop_ui_control",
+        }
+    ),
+    "debug_qa_opt": frozenset(
+        {
+            "model_part_sculpt",
+            "blender_run",
+            "sculta_eval",
+            "inspect_glb",
+            "generate_concept_art",
+            "find_reference_art",
+            "desktop_ui_control",
+        }
+    ),
+    "animation_vfx": frozenset(
+        {
+            "model_part_sculpt",
+            "generate_concept_art",
+            "find_reference_art",
+            "desktop_ui_control",
+            "roblox_open_cloud_upload_asset",
+            "roblox_open_cloud_invoke",
+        }
+    ),
+    "map_level": frozenset({"model_part_sculpt", "desktop_ui_control"}),
+    "character_outfit": frozenset({"desktop_ui_control", "qa_check_ui", "qa_check_security"}),
+    "scene_prop_foliage": frozenset({"desktop_ui_control", "qa_check_ui", "qa_check_security"}),
+}
+
+
+def get_tool_schemas(
+    *,
+    read_only: bool = False,
+    allow_studio: bool = True,
+    workflow_domain: str = "",
+    micro_fast: bool = False,
+) -> list[dict[str, Any]]:
+    """Return filtered tool schemas respecting read-only mode, Studio isolation, lane, and workflow domain."""
     base = READ_ONLY_TOOL_SCHEMAS if read_only else TOOL_SCHEMAS
+    excluded: set[str] = set()
     if not allow_studio:
-        return [t for t in base if t["name"] not in STUDIO_TOOL_NAMES]
-    return list(base)
+        excluded.update(STUDIO_TOOL_NAMES)
+    if micro_fast:
+        excluded.update(_MICRO_FAST_EXCLUDED_TOOLS)
+    else:
+        dom = (workflow_domain or "").strip().lower()
+        if dom and dom not in ("auto", "design_orchestration") and dom in _DOMAIN_EXCLUDED_TOOLS:
+            excluded.update(_DOMAIN_EXCLUDED_TOOLS[dom])
+    if not excluded:
+        return list(base)
+    return [t for t in base if t["name"] not in excluded]
 
 
 class LocalToolExecutor:
@@ -1821,6 +1992,76 @@ class LocalToolExecutor:
                 self.latest_visual_kind = "snapshot"
                 self._queue_vision_image(res["snapshotPayload"].get("image_path"), "多屏 UI 适配四端体检图")
             return {k: v for k, v in res.items() if k != "snapshotPayload"}
+
+        if name == "roblox_open_cloud_upload_asset":
+            p = _safe_project_path(self.project_root, str(args["path"]))
+            pos = args.get("position")
+            pos_list = [float(x) for x in pos] if isinstance(pos, list) and len(pos) == 3 else None
+            res = await upload_and_insert_asset(
+                self.studio_bridge,
+                p,
+                display_name=str(args.get("display_name") or ""),
+                description=str(args.get("description") or ""),
+                asset_type=str(args.get("asset_type") or ""),
+                insert_into_scene=bool(args.get("insert_into_scene", True)),
+                parent_path=str(args.get("parent_path") or ""),
+                position=pos_list,
+                poll_timeout_sec=float(args.get("poll_timeout_sec") or 45.0),
+            )
+            if res.get("inserted"):
+                self.studio_touched = True
+                self.studio_mutated = True
+                self.visual_verified = False
+            return res
+
+        if name == "roblox_open_cloud_invoke":
+            raw_files = args.get("files") if isinstance(args.get("files"), list) else None
+            safe_files: list[dict[str, str]] | None = None
+            if raw_files:
+                safe_files = []
+                for item in raw_files:
+                    if isinstance(item, dict) and item.get("path") and item.get("name"):
+                        fp = _safe_project_path(self.project_root, str(item["path"]))
+                        entry: dict[str, str] = {"name": str(item["name"]), "path": str(fp)}
+                        if item.get("contentType"):
+                            entry["contentType"] = str(item["contentType"])
+                        safe_files.append(entry)
+            return await invoke_open_cloud(
+                self.studio_bridge,
+                endpoint=str(args.get("endpoint") or ""),
+                method=str(args.get("method") or "GET"),
+                body=args.get("body"),
+                body_encoding=str(args.get("body_encoding") or "") or None,
+                files=safe_files,
+                scopes=args.get("scopes") if isinstance(args.get("scopes"), list) else None,
+                confirm_high_risk=bool(args.get("confirm_high_risk", False)),
+            )
+
+        if name == "roblox_search_asset":
+            return await search_roblox_assets(
+                self.studio_bridge,
+                query=str(args.get("query") or ""),
+                asset_type=str(args.get("asset_type") or ""),
+                scope=str(args.get("scope") or "auto"),
+                max_results=int(args.get("max_results") or 8),
+            )
+
+        if name == "roblox_insert_asset":
+            pos = args.get("position")
+            pos_list = [float(x) for x in pos] if isinstance(pos, list) and len(pos) == 3 else None
+            res = await insert_roblox_asset(
+                self.studio_bridge,
+                asset_id=str(args.get("asset_id") or ""),
+                asset_name=str(args.get("asset_name") or ""),
+                asset_type=str(args.get("asset_type") or ""),
+                parent_path=str(args.get("parent_path") or ""),
+                position=pos_list,
+            )
+            if res.get("ok"):
+                self.studio_touched = True
+                self.studio_mutated = True
+                self.visual_verified = False
+            return res
 
         if name == "ask_user":
             question = str(args.get("question") or "").strip() or "请选择接下来的执行方案："

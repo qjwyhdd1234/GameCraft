@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import {
   AtSign,
   Box,
@@ -188,6 +189,28 @@ export const BoardCanvasPane: React.FC<Props> = ({
   const [search, setSearch] = useState("");
   const [activeHtmlItem, setActiveHtmlItem] = useState<GenexBoardItem | null>(null);
   const [lightboxIdx, setLightboxIdx] = useState<number>(-1);
+  const [lightboxClosing, setLightboxClosing] = useState(false);
+  const lightboxCloseTimerRef = useRef<number | null>(null);
+
+  const closeLightbox = () => {
+    if (lightboxCloseTimerRef.current !== null) return;
+    setLightboxClosing(true);
+    lightboxCloseTimerRef.current = window.setTimeout(() => {
+      lightboxCloseTimerRef.current = null;
+      setLightboxIdx(-1);
+      setLightboxClosing(false);
+    }, 255);
+  };
+
+  useEffect(
+    () => () => {
+      if (lightboxCloseTimerRef.current !== null) {
+        window.clearTimeout(lightboxCloseTimerRef.current);
+        lightboxCloseTimerRef.current = null;
+      }
+    },
+    []
+  );
 
   const [cam, setCam] = useState<{ x: number; y: number; scale: number }>({ x: 24, y: 28, scale: 0.88 });
   const [panning, setPanning] = useState(false);
@@ -627,8 +650,13 @@ export const BoardCanvasPane: React.FC<Props> = ({
 
   useEffect(() => {
     if (lightboxIdx < 0) return;
+    if (lightboxCloseTimerRef.current !== null) {
+      window.clearTimeout(lightboxCloseTimerRef.current);
+      lightboxCloseTimerRef.current = null;
+    }
+    setLightboxClosing(false);
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setLightboxIdx(-1);
+      if (e.key === "Escape") closeLightbox();
       else if (e.key === "ArrowLeft") setLightboxIdx((i) => Math.max(0, i - 1));
       else if (e.key === "ArrowRight") setLightboxIdx((i) => Math.min(lightboxImages.length - 1, i + 1));
     };
@@ -1470,9 +1498,9 @@ export const BoardCanvasPane: React.FC<Props> = ({
         )}
       </div>
 
-      {/* Genex Lightbox with ← / → Prev/Next Navigation */}
-      {lightboxItem && (
-        <div className="modal-backdrop" onClick={() => setLightboxIdx(-1)}>
+      {/* Genex Lightbox with ← / → Prev/Next Navigation (portaled to body so fixed overlay escapes sliding transform) */}
+      {lightboxItem && createPortal(
+        <div className={`modal-backdrop ${lightboxClosing ? "closing" : ""}`} onClick={closeLightbox}>
           <div className="lightbox-card" onClick={(e) => e.stopPropagation()}>
             <div className="settings-head">
               <span className="mono" style={{ fontSize: 12, color: "var(--ink)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
@@ -1495,7 +1523,7 @@ export const BoardCanvasPane: React.FC<Props> = ({
                   className="btn btn-primary btn-sm"
                   onClick={() => {
                     onImportImageToSpatial(lightboxItem.path, lightboxItem.name);
-                    setLightboxIdx(-1);
+                    closeLightbox();
                   }}
                 >
                   <Sparkles size={12} /> 拆解可选区域
@@ -1505,7 +1533,7 @@ export const BoardCanvasPane: React.FC<Props> = ({
                     className="btn btn-sm"
                     onClick={() => {
                       onSetReferenceImage(lightboxItem.path, lightboxItem.name);
-                      setLightboxIdx(-1);
+                      closeLightbox();
                     }}
                   >
                     🎯 设为目标效果图
@@ -1516,7 +1544,7 @@ export const BoardCanvasPane: React.FC<Props> = ({
                     className="btn btn-primary btn-sm"
                     onClick={() => {
                       const target = lightboxItem;
-                      setLightboxIdx(-1);
+                      closeLightbox();
                       onSendToGeminiWeb({
                         imagePath: target.path,
                         note: `请查看画布图片「${target.name}」`,
@@ -1538,7 +1566,7 @@ export const BoardCanvasPane: React.FC<Props> = ({
                 >
                   <AtSign size={12} /> 引用
                 </button>
-                <button className="btn btn-ghost btn-icon sm" onClick={() => setLightboxIdx(-1)}>
+                <button className="btn btn-ghost btn-icon sm" onClick={closeLightbox}>
                   <X size={15} />
                 </button>
               </div>
@@ -1578,7 +1606,8 @@ export const BoardCanvasPane: React.FC<Props> = ({
               />
             </div>
           </div>
-        </div>
+        </div>,
+        document.body
       )}
     </div>
   );

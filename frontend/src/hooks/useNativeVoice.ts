@@ -70,6 +70,12 @@ export function useNativeVoice(opts: {
   onToast: (msg: string) => void;
 }): NativeVoiceController {
   const { liveStatus, onStatusRefresh, onToast } = opts;
+  const onStatusRefreshRef = useRef(onStatusRefresh);
+  onStatusRefreshRef.current = onStatusRefresh;
+  const onToastRef = useRef(onToast);
+  onToastRef.current = onToast;
+  const lastMicEmitAtRef = useRef(0);
+  const lastMicValRef = useRef(0);
 
   const [active, setActive] = useState(false);
   const [connecting, setConnecting] = useState(false);
@@ -232,7 +238,7 @@ export function useNativeVoice(opts: {
   const start = useCallback(async () => {
     if (active || connecting) return;
     if (suppressedRef.current) {
-      onToast("当前有外部语音软件在线，内置麦已自动退让（断开外部语音即可启用内置麦）");
+      onToastRef.current("当前有外部语音软件在线，内置麦已自动退让（断开外部语音即可启用内置麦）");
       return;
     }
     setError("");
@@ -277,8 +283,17 @@ export function useNativeVoice(opts: {
           let sq = 0;
           for (let i = 0; i < input.length; i++) sq += input[i] * input[i];
           const rms = Math.sqrt(sq / Math.max(1, input.length));
-          const norm = Math.min(1, rms * 11);
-          setMicLevel(norm);
+          const rawNorm = Math.min(1, rms * 11);
+          const norm = rawNorm < 0.025 ? 0 : Math.round(rawNorm * 20) / 20;
+          const nowTs = performance.now();
+          if (
+            nowTs - lastMicEmitAtRef.current >= 100 &&
+            Math.abs(norm - lastMicValRef.current) >= 0.045
+          ) {
+            lastMicEmitAtRef.current = nowTs;
+            lastMicValRef.current = norm;
+            setMicLevel(norm);
+          }
 
           if (aiSpeakingRef.current && rms > 0.048) {
             bargeFramesRef.current += 1;
@@ -310,7 +325,7 @@ export function useNativeVoice(opts: {
         gain.gain.value = 0;
         proc.connect(gain);
         gain.connect(ctx.destination);
-        onStatusRefresh();
+        onStatusRefreshRef.current();
       };
 
       ws.onmessage = (ev) => {
@@ -341,11 +356,11 @@ export function useNativeVoice(opts: {
               setGateState("hot_duplex");
               setHotRemainingSec(20);
             } else {
-              onToast(`Gemini Live 全双工已就绪（${msg.model || "gemini-4-live"}），直接开口即可`);
+              onToastRef.current(`Gemini Live 全双工已就绪（${msg.model || "gemini-4-live"}），直接开口即可`);
             }
           } else if (msg.type === "error" && msg.message) {
             setError(String(msg.message));
-            onToast(`实时语音提示：${msg.message}`);
+            onToastRef.current(`实时语音提示：${msg.message}`);
           }
         } catch {}
       };
@@ -356,15 +371,15 @@ export function useNativeVoice(opts: {
 
       ws.onclose = () => {
         stop();
-        onStatusRefresh();
+        onStatusRefreshRef.current();
       };
     } catch (e: any) {
       const msg = e?.message || String(e);
       setError(msg);
-      onToast(`开启麦克风失败：${msg}`);
+      onToastRef.current(`开启麦克风失败：${msg}`);
       stop();
     }
-  }, [active, connecting, onStatusRefresh, onToast, playMp3Base64, playPcm24Base64, stop, stopPlayback]);
+  }, [active, connecting, playMp3Base64, playPcm24Base64, stop, stopPlayback]);
 
   const toggle = useCallback(async () => {
     if (active || connecting) stop();

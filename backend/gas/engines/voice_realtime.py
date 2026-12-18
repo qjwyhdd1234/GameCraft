@@ -62,13 +62,25 @@ VOICEPRINT_PATH = APP_DATA_DIR / "voiceprint_owner.json"
 VALID_ENGINES = ("fusion_auto", "local_hybrid", "gemini_live")
 VALID_LISTEN_MODES = ("always_on", "push_to_talk")
 VALID_LIVE_MODELS = (
-    "gemini-4-live",
-    "gemini-3.8-live",
     "gemini-3.1-flash-live-preview",
     "gemini-2.5-flash-native-audio-latest",
+    "gemini-live-duplex-1",
+    "gemini-live-1",
+    "gemini-4-live",
+    "gemini-3.8-live",
+)
+LIVE_MODEL_FALLBACK_ORDER = (
+    "gemini-3.1-flash-live-preview",
+    "gemini-2.5-flash-native-audio-latest",
+    "gemini-live-duplex-1",
+    "gemini-live-1",
+    "gemini-4-live",
+    "gemini-3.8-live",
 )
 DEFAULT_TTS_VOICE = "zh-CN-XiaoxiaoNeural"
-HOT_DUPLEX_WINDOW_SEC = 20.0
+HOT_DUPLEX_WINDOW_SEC = 25.0
+RPD_GUARD_HOT_WINDOW_SEC = 55.0
+RATE_LIMIT_COOLDOWN_SEC = 75.0
 
 # Official k2-fsa/sherpa-onnx lightweight model URLs (downloaded on-demand)
 _SILERO_VAD_URL = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx"
@@ -140,20 +152,60 @@ def _cosine_sim(a: list[float] | np.ndarray, b: list[float] | np.ndarray) -> flo
     return float(np.dot(va, vb) / (na * nb))
 
 
-def _get_gemini_key_and_base(cfg_store: ConfigStore) -> tuple[str, str]:
+def _get_all_gemini_keys_and_base(cfg_store: ConfigStore) -> tuple[list[str], str]:
+    """Return all deduplicated Gemini API keys across engine.geminiApiKeys and providers.gemini.apiKey."""
     cfg = cfg_store.load()
     eng = cfg.get("engine") or {}
     provs = cfg.get("providers") or {}
-    keys = [k.strip() for k in (eng.get("geminiApiKeys") or []) if isinstance(k, str) and k.strip()]
-    if keys:
-        base = str(eng.get("geminiBaseUrl") or "https://generativelanguage.googleapis.com").rstrip("/")
-        return keys[0], base
     gem = provs.get("gemini") or {}
+    raw_keys: list[str] = []
+    for k in (eng.get("geminiApiKeys") or []):
+        if isinstance(k, str) and k.strip():
+            raw_keys.append(k.strip())
     k2 = str(gem.get("apiKey") or "").strip()
     if k2:
-        base = str(gem.get("baseUrl") or "https://generativelanguage.googleapis.com").rstrip("/")
-        return k2, base
-    return "", "https://generativelanguage.googleapis.com"
+        raw_keys.append(k2)
+    seen: set[str] = set()
+    uniq: list[str] = []
+    for k in raw_keys:
+        if k not in seen:
+            seen.add(k)
+            uniq.append(k)
+    base = str(
+        eng.get("geminiBaseUrl")
+        or gem.get("baseUrl")
+        or "https://generativelanguage.googleapis.com"
+    ).rstrip("/")
+    return uniq, base
+
+
+def _get_gemini_key_and_base(cfg_store: ConfigStore) -> tuple[str, str]:
+    keys, base = _get_all_gemini_keys_and_base(cfg_store)
+    return (keys[0] if keys else ""), base
+
+
+def _is_rate_limit_error(exc_or_msg: Any) -> bool:
+    s = str(exc_or_msg or "").lower()
+    return any(
+        tok in s
+        for tok in (
+            "429",
+            "resource_exhausted",
+            "rate_limit",
+            "quota_exceeded",
+            "too_many_requests",
+            "1011",
+            "quota",
+            "limit exceeded",
+        )
+    )
+
+
+def _hot_window_for_model(model: str) -> float:
+    """Keep Free-tier RPD-capped models (live-1: 20 RPD, duplex-1: 5 RPD) alive longer per session."""
+    if model in ("gemini-live-1", "gemini-live-duplex-1"):
+        return RPD_GUARD_HOT_WINDOW_SEC
+    return HOT_DUPLEX_WINDOW_SEC
 
 
 def _clean_json_schema_for_gemini(schema: dict[str, Any]) -> dict[str, Any]:
@@ -209,6 +261,8 @@ class VoiceRealtimeEngine:
         # Lazy-loaded sherpa-onnx engines
         self._sherpa_asr: Any = None
         self._sherpa_spk: Any = None
+        self._sherpa_vad: Any = None
+        self._tts_epoch: int = 0
         self._download_state: dict[str, Any] = {
             "downloading": False,
             "stage": "",
@@ -216,6 +270,17 @@ class VoiceRealtimeEngine:
             "error": "",
         }
         self._download_task: asyncio.Task[Any] | None = None
+
+        # Multi-Account Key Pool & Auto-Fallback state (Free-tier anti-rate-limit!)
+        self._active_key_idx: int = 0
+        self._active_live_model: str = ""
+        self._key_cooldowns: dict[tuple[int, str], float] = {}
+        self._model_cooldowns: dict[str, float] = {}
+        self._decision_gate_disabled_until: float = 0.0
+        self._fallback_notice: str = ""
+        self._fallback_notice_ts: float = 0.0
+        self._last_vision_push_ts: float = 0.0
+        self._last_vision_frame_id: int = 0
 
     # ------------------------------------------------------------------
     # Persistent Settings & Model Discovery
@@ -226,7 +291,7 @@ class VoiceRealtimeEngine:
 
     def get_settings(self) -> dict[str, Any]:
         c = self._cfg()
-        key, _ = _get_gemini_key_and_base(self.config_store)
+        keys, _ = _get_all_gemini_keys_and_base(self.config_store)
         engine = str(c.get("engine") or "fusion_auto").strip()
         if engine not in VALID_ENGINES:
             engine = "fusion_auto"
@@ -243,7 +308,9 @@ class VoiceRealtimeEngine:
             "ttsVoice": str(c.get("ttsVoice") or DEFAULT_TTS_VOICE),
             "ttsEnabled": bool(c.get("ttsEnabled", True)),
             "useDecisionGate": bool(c.get("useDecisionGate", True)),
-            "hasGeminiKey": bool(key),
+            "visionFeedEnabled": bool(c.get("visionFeedEnabled", True)),
+            "hasGeminiKey": bool(keys),
+            "keyCount": len(keys),
             "voiceprintThreshold": float(c.get("voiceprintThreshold") or 0.44),
         }
 
@@ -261,6 +328,8 @@ class VoiceRealtimeEngine:
             clean["ttsEnabled"] = bool(patch["ttsEnabled"])
         if "useDecisionGate" in patch:
             clean["useDecisionGate"] = bool(patch["useDecisionGate"])
+        if "visionFeedEnabled" in patch:
+            clean["visionFeedEnabled"] = bool(patch["visionFeedEnabled"])
         if clean:
             self.config_store.update({"voiceRealtime": clean})
         st = self.status()
@@ -306,8 +375,10 @@ class VoiceRealtimeEngine:
         ext_active = self.voice_adapter.external_voice_active()
         hot_rem = max(0, int(round(self._hot_until - time.monotonic()))) if self._gate_state == "hot_duplex" else 0
         eff_gate = "yielded" if ext_active else (self._gate_state if self._listening else "idle")
+        notice = self._fallback_notice if (time.time() - self._fallback_notice_ts < 12.0) else ""
+        st_settings = self.get_settings()
         return {
-            "settings": self.get_settings(),
+            "settings": st_settings,
             "models": self.local_models_status(),
             "voiceprintEnrolled": bool(self._owner_embedding),
             "activeSessions": self._active_sessions,
@@ -320,6 +391,10 @@ class VoiceRealtimeEngine:
             "lastTranscript": self._last_transcript,
             "activeSuggestion": self._active_suggestion,
             "availableLiveModels": list(VALID_LIVE_MODELS),
+            "keyCount": st_settings.get("keyCount", 0),
+            "activeKeyIndex": (self._active_key_idx % max(1, st_settings.get("keyCount", 1))) + 1 if st_settings.get("keyCount", 0) > 0 else 0,
+            "activeLiveModel": self._active_live_model or st_settings.get("liveModel", ""),
+            "fallbackNotice": notice,
         }
 
     async def _emit_ui(self, ev: dict[str, Any]) -> None:
@@ -497,6 +572,42 @@ class VoiceRealtimeEngine:
     # ------------------------------------------------------------------
     # Local SenseVoice-Small ASR (<120ms) + Instant Multimodal Flash Fallback
     # ------------------------------------------------------------------
+    def _ensure_silero_vad(self) -> Any:
+        if self._sherpa_vad is not None:
+            return self._sherpa_vad
+        vad_path = self._model_paths().get("vad")
+        if not vad_path or not vad_path.is_file():
+            return None
+        try:
+            import sherpa_onnx  # type: ignore
+            cfg = sherpa_onnx.VadModelConfig()
+            cfg.silero_vad.model = str(vad_path)
+            cfg.silero_vad.threshold = 0.45
+            cfg.silero_vad.min_silence_duration = 0.25
+            cfg.silero_vad.min_speech_duration = 0.12
+            cfg.sample_rate = 16000
+            cfg.num_threads = 1
+            self._sherpa_vad = sherpa_onnx.VoiceActivityDetector(cfg, buffer_size_in_seconds=10.0)
+            return self._sherpa_vad
+        except Exception:
+            return None
+
+    def _is_speech_chunk(self, pcm_bytes: bytes, rms: float) -> bool:
+        if rms < 0.008:
+            return False
+        vad = self._ensure_silero_vad()
+        if vad is None:
+            return rms >= 0.016
+        try:
+            samples = _pcm16_to_float32(pcm_bytes)
+            vad.accept_waveform(samples.tolist())
+            detected = bool(vad.is_speech_detected())
+            while not vad.empty():
+                vad.pop()
+            return detected
+        except Exception:
+            return rms >= 0.016
+
     def _ensure_sensevoice(self) -> Any:
         if self._sherpa_asr is not None:
             return self._sherpa_asr
@@ -535,8 +646,7 @@ class VoiceRealtimeEngine:
         """Return `(text, emotion, backend_used)` using local SenseVoice first, Gemini multimodal fallback second."""
         if self._model_paths()["asr_model"].is_file():
             txt, emo = await asyncio.to_thread(self._transcribe_local_sync, pcm_bytes)
-            if txt:
-                return (txt, emo, "sensevoice_local")
+            return (txt, emo, "sensevoice_local" if txt else "sensevoice_empty")
 
         # Instant zero-download fallback using user's Gemini Flash-Lite multimodal audio understanding!
         key, base = _get_gemini_key_and_base(self.config_store)
@@ -647,8 +757,9 @@ class VoiceRealtimeEngine:
                 "source": "ptt_direct",
             }
 
-        key, base = _get_gemini_key_and_base(self.config_store)
-        if key and self.get_settings().get("useDecisionGate", True):
+        keys, base = _get_all_gemini_keys_and_base(self.config_store)
+        key = keys[self._active_key_idx % len(keys)] if keys else ""
+        if key and self.get_settings().get("useDecisionGate", True) and time.monotonic() >= self._decision_gate_disabled_until:
             ctx_input = self._format_context_for_gate(text, emotion)
             body = {
                 "model": "gemini-decision-2",
@@ -693,12 +804,18 @@ class VoiceRealtimeEngine:
             }
             net_cfg = self.config_store.load().get("network") or {}
             try:
-                async with create_async_http_client(network_cfg=net_cfg, timeout=8.0) as client:
+                async with create_async_http_client(network_cfg=net_cfg, timeout=2.2) as client:
                     r = await client.post(
                         f"{base}/v1beta/decisions",
                         headers={"x-goog-api-key": key},
                         json=body,
                     )
+                    if r.status_code in (400, 404, 405, 501):
+                        self._decision_gate_disabled_until = time.monotonic() + 1800.0
+                    elif r.status_code in (429, 503):
+                        self._decision_gate_disabled_until = time.monotonic() + 90.0
+                        if len(keys) > 1:
+                            self._active_key_idx = (self._active_key_idx + 1) % len(keys)
                     if r.status_code == 200:
                         ans = r.json().get("answers") or {}
                         g = ans.get("gate") or {}
@@ -729,7 +846,7 @@ class VoiceRealtimeEngine:
                             "source": "gemini-decision-2",
                         }
             except Exception:
-                pass
+                self._decision_gate_disabled_until = time.monotonic() + 90.0
 
         # Fast offline heuristic fallback
         if _BYSTANDER_HINT_RE.search(text):
@@ -835,11 +952,21 @@ class VoiceRealtimeEngine:
             )
 
         if route == "direct_view":
-            pane = "canvas" if "画布" in text or "canvas" in text.lower() else ("spatial" if "实机" in text or "studio" in text.lower() else "")
-            cap = "current" if re.search(r"(抓拍|拍一张|截一张|capture)", text, re.IGNORECASE) else ""
+            dv_params = self._parse_director_voice_command(text)
             return await self.voice_adapter.call_tool(
                 "gamecraft_voice_direct_view",
-                {"pane": pane, "capture_preset": cap},
+                dv_params,
+                client_name="GameCraft 内置语音",
+                transport="ws",
+                client_id="builtin:island",
+            )
+
+        # Even if ambient gate routed a locate/region utterance to explore/dispatch, intercept pure director moves
+        director_hit = self._parse_director_voice_command(text, strict=True)
+        if director_hit:
+            return await self.voice_adapter.call_tool(
+                "gamecraft_voice_direct_view",
+                director_hit,
                 client_name="GameCraft 内置语音",
                 transport="ws",
                 client_id="builtin:island",
@@ -985,15 +1112,18 @@ class VoiceRealtimeEngine:
         voice = str(self.get_settings().get("ttsVoice") or DEFAULT_TTS_VOICE)
         proxy_cfg = resolve_proxy_settings(self.config_store.load().get("network"))
         proxy_url = proxy_cfg.get("effectiveProxy") or None
+        tts_ep = self._tts_epoch
         try:
             import edge_tts
 
             comm = edge_tts.Communicate(clean, voice, proxy=proxy_url)
             buf = bytearray()
             async for chunk in comm.stream():
+                if self._tts_epoch != tts_ep:
+                    return ""
                 if chunk.get("type") == "audio" and chunk.get("data"):
                     buf.extend(chunk["data"])
-            return base64.b64encode(bytes(buf)).decode("ascii") if buf else ""
+            return base64.b64encode(bytes(buf)).decode("ascii") if (buf and self._tts_epoch == tts_ep) else ""
         except Exception:
             return ""
 
@@ -1032,13 +1162,142 @@ class VoiceRealtimeEngine:
                 self._hot_until = 0.0
             await self._emit_ui({"type": "voice_live_status", "live": self.status()})
 
+    def _parse_director_voice_command(self, text: str, *, strict: bool = False) -> dict[str, Any]:
+        """Parse director-grade camera, live-stream, zen-mode, map-locate & anatomical-region voice commands."""
+        t = (text or "").strip()
+        tl = t.lower()
+        params: dict[str, Any] = {}
+
+        if re.search(r"(打开|开启|切到|看).*(实时画面|实时流|实时实机|实机流)", t):
+            params["live_stream"] = True
+            params["pane"] = "spatial"
+            return params
+        if re.search(r"(关闭|关掉|退出).*(实时画面|实时流|实时实机)", t):
+            params["live_stream"] = False
+            return params
+        if re.search(r"(进|开启|打开|切到)?(禅模式|纯画布|全屏看画面|全屏实机)", t):
+            params["zen_mode"] = True
+            params["live_stream"] = True
+            params["pane"] = "spatial"
+            return params
+        if re.search(r"(退出|关闭|取消)(禅模式|全屏|纯画布)", t):
+            params["zen_mode"] = False
+            return params
+        if re.search(r"(360|绕着看|转一圈|展台模式|环绕展示|慢慢转)", t):
+            params["turntable"] = True
+            return params
+        if re.search(r"(停下旋转|别转了|停止环绕|定格机位)", t):
+            params["turntable"] = False
+            return params
+
+        # Numbered disambiguation pick ("1号" / "2号" / "3号")
+        m_cand = re.match(r"^(?:选|看|切到|飞到)?\s*([123])\s*号?$", t)
+        if m_cand:
+            params["candidate_index"] = int(m_cand.group(1))
+            return params
+
+        # Voice-driven fluorescent contour selection (0-token local MobileSAM!)
+        if re.search(r"(清除选区|取消选区|去掉轮廓|取消高亮|清除轮廓)", t):
+            params["segment_action"] = "clear"
+            return params
+        if re.search(r"(扩大选区|扩大一圈|选区大一点|选大一点|再扩一点)", t):
+            params["segment_action"] = "expand"
+            return params
+        if re.search(r"(缩小选区|收紧一圈|选区小一点|收紧一点|选小一点)", t):
+            params["segment_action"] = "shrink"
+            return params
+        m_merge = re.search(r"(?:把)?([123])\s*(?:号)?\s*(?:和|与|跟|\+)\s*([123])\s*(?:号)?\s*(?:合并|一起选|合起来)", t)
+        if m_merge:
+            params["segment_action"] = "merge"
+            params["merge_indices"] = [int(m_merge.group(1)), int(m_merge.group(2))]
+            return params
+        if re.search(r"(合并选区|加上这个|一起选中)", t):
+            params["segment_action"] = "merge"
+            return params
+        m_excl = re.search(r"(?:避开|去掉|排除|不要)\s*([123])\s*号", t)
+        if m_excl:
+            params["segment_action"] = "exclude"
+            params["candidate_index"] = int(m_excl.group(1))
+            return params
+        if re.search(r"(避开旁边|剔除选区|排除这个)", t):
+            params["segment_action"] = "exclude"
+            return params
+        m_seg_num = re.search(r"(?:把)?([123])\s*号?\s*(?:圈出来|轮廓选出来|高亮出来|锁定轮廓)", t)
+        if m_seg_num:
+            params["segment_action"] = "select"
+            params["candidate_index"] = int(m_seg_num.group(1))
+            return params
+        m_seg_obj = re.search(r"(?:把|帮我)?(?:圈出|圈一下|轮廓选中|高亮轮廓|锁定轮廓)\s*(.*)", t)
+        if m_seg_obj:
+            params["segment_action"] = "select"
+            q_seg = m_seg_obj.group(1).strip(" 。，！？,.!?")
+            if q_seg and q_seg not in ("这个", "它", "这里", "当前", "当前物体"):
+                params["locate_query"] = q_seg
+            return params
+
+        # Spatial coreference: "回到刚才那个 / 切回上一个"
+        if re.search(r"(回到刚才|看刚才那个|切回上一个|上一个目标|刚才那个)", t) and len(t) <= 16:
+            params["focus_previous"] = True
+            return params
+
+        # Orbit / Zoom / Presets
+        if re.search(r"(往右转|向右转|镜头右转|右转一点)", t):
+            params.update({"camera_action": "orbit", "yaw_deg": 32.0})
+            return params
+        if re.search(r"(往左转|向左转|镜头左转|左转一点)", t):
+            params.update({"camera_action": "orbit", "yaw_deg": -32.0})
+            return params
+        if re.search(r"(拉近|凑近|放大看|近一点|推近)", t):
+            params.update({"camera_action": "zoom", "delta": 10.0})
+            return params
+        if re.search(r"(拉远|退后|远一点|看全景)", t):
+            params.update({"camera_action": "zoom", "delta": -14.0})
+            return params
+        if re.search(r"(俯视|顶视|从上看)", t):
+            params["camera_preset"] = "top_down"
+            return params
+        if re.search(r"(看全图|整体氛围|鸟瞰|全局视角)", t):
+            params["camera_preset"] = "overview_45"
+            return params
+        if re.search(r"(第一人称|玩家视角|走进去看)", t):
+            params["camera_preset"] = "first_person"
+            return params
+        if re.search(r"(聚焦选中|居中看|对准选中)", t):
+            params["camera_action"] = "focus_selected"
+            return params
+
+        # Large-map semantic fly-to ("帮我找到酒馆里的吧台" / "把镜头移到喷泉" / "飞到城堡")
+        m_loc = re.search(r"(?:帮我)?(?:找到|找一下|定位到|把镜头移到|镜头移到|移到|飞到|看看那个|对准)\s*(.+)", t)
+        if m_loc:
+            q = m_loc.group(1).strip(" 。，！？,.!?")
+            if q:
+                params["locate_query"] = q
+                return params
+
+        # Anatomical / structural sub-region auto-focus ("开始制作腿部细节" / "看头部" / "切到背面")
+        from .viewport_stream import detect_region_spec
+
+        reg = detect_region_spec(t)
+        if reg and re.search(r"(制作|精修|细节|看看|看下|看|切到|移到|转到|聚焦|调整|画|做)", t):
+            params["focus_region"] = t
+            return params
+
+        if strict:
+            return {}
+
+        pane = "canvas" if "画布" in t or "canvas" in tl else ("spatial" if "实机" in t or "studio" in tl else "")
+        cap = "current" if re.search(r"(抓拍|拍一张|截一张|capture)", t, re.IGNORECASE) else ""
+        return {"pane": pane, "capture_preset": cap}
+
     def _is_instant_hot_command(self, text: str, verdict: dict[str, Any]) -> bool:
         """Ultra-short deterministic commands (<0.4s local execution, zero cloud Live round-trip!)."""
         route = str(verdict.get("route") or "")
         choice = str(verdict.get("choice") or "none")
         if route == "steer_or_stop" and (_STOP_RE.search(text) or _UNDO_RE.search(text) or _APPROVE_RE.search(text) or _REJECT_RE.search(text)):
             return True
-        if route == "direct_view" and len(text) <= 18:
+        if self._parse_director_voice_command(text, strict=True):
+            return True
+        if route == "direct_view" and len(text) <= 22:
             return True
         if route == "refine_proposal" and choice != "none" and len(text) <= 18 and not _COMMIT_RE.search(text):
             return True
@@ -1046,18 +1305,45 @@ class VoiceRealtimeEngine:
             return True
         return False
 
-    def _build_gemini_live_setup(self, settings: dict[str, Any]) -> tuple[str, dict[str, Any], bool]:
-        key, base = _get_gemini_key_and_base(self.config_store)
-        ws_base = base.replace("https://", "wss://").replace("http://", "ws://")
-        live_url = f"{ws_base}/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key={key}"
-        model_name = f"models/{settings['liveModel']}"
+    def _mark_key_model_limited(self, key_idx: int, model: str, reason: str = "") -> None:
+        self._key_cooldowns[(key_idx, model)] = time.monotonic() + RATE_LIMIT_COOLDOWN_SEC
+        self._fallback_notice = reason or f"Key #{key_idx + 1} ({model}) 触发限流，已自动切换"
+        self._fallback_notice_ts = time.time()
 
-        proxy_cfg = resolve_proxy_settings(self.config_store.load().get("network"))
-        eff_proxy = proxy_cfg.get("effectiveProxy") or ""
-        if eff_proxy:
-            os.environ["HTTPS_PROXY"] = eff_proxy
-            os.environ["HTTP_PROXY"] = eff_proxy
+    def _iter_live_candidates(self, preferred_model: str) -> list[tuple[int, str, str]]:
+        """Yield (key_idx, api_key, model) ordered by:
+        1) All non-cooled keys on preferred_model (rotating from active_key_idx)
+        2) Fallback models in LIVE_MODEL_FALLBACK_ORDER across all non-cooled keys.
+        """
+        keys, _ = _get_all_gemini_keys_and_base(self.config_store)
+        if not keys:
+            return []
+        now = time.monotonic()
+        n = len(keys)
+        start = self._active_key_idx % n
+        key_order = [(start + i) % n for i in range(n)]
 
+        models: list[str] = []
+        if preferred_model in VALID_LIVE_MODELS:
+            models.append(preferred_model)
+        for m in LIVE_MODEL_FALLBACK_ORDER:
+            if m not in models:
+                models.append(m)
+
+        ready: list[tuple[int, str, str]] = []
+        cooled: list[tuple[int, str, str]] = []
+        for m in models:
+            if self._model_cooldowns.get(m, 0.0) > now:
+                continue
+            for kidx in key_order:
+                until = self._key_cooldowns.get((kidx, m), 0.0)
+                if until > now:
+                    cooled.append((kidx, keys[kidx], m))
+                else:
+                    ready.append((kidx, keys[kidx], m))
+        return ready if ready else cooled
+
+    def _build_live_tools_and_prompt(self) -> tuple[list[dict[str, Any]], str]:
         fn_decls = [
             {
                 "name": t["name"],
@@ -1074,13 +1360,37 @@ class VoiceRealtimeEngine:
             }
         )
         system_inst = (
-            "你是 GameCraft 的原生实时游戏开发语音搭档，正在陪伴用户边看实机画面边开发 Roblox/3D 游戏。\n"
+            "你是 GameCraft 的原生实时游戏开发语音搭档，正在陪伴用户边看实时 3D 实机画面边开发 Roblox/3D 游戏。\n"
             "【核心纪律】：\n"
             "1. 默认零模式防打扰：如果你听到用户在打电话、和旁人聊天、或对着观众解说（哪怕提到游戏词汇），立刻静默调用 `voice_noop_ignore`，绝对不要出声打断。\n"
             "2. 用户说出模糊感觉（如不够梦幻、太冷清、想加好玩互动）时，先调用 `gamecraft_voice_explore_intent` 在画布铺出 A/B/C 方案，用 1~2 句自然口语引导用户边看边挑。\n"
-            "3. 用户要调光影、改大小、切视图、急停、撤回或确认时，直接调对应 `gamecraft_voice_*` 工具；口播回复严格控制在 1~2 句轻松自然的中文，绝不念文件路径、代码或 JSON。"
+            "3. 用户要调光影、改大小、切视图、急停、撤回或确认时，直接调对应 `gamecraft_voice_*` 工具；口播回复严格控制在 1~2 句轻松自然的中文，绝不念文件路径、代码或 JSON。\n"
+            "4. 当用户要找大地图里的建筑/部件（如“酒馆里的吧台”）、建模切部位（“开始制作腿部细节/看头部/看背面”）、荧光轮廓选区（“圈出这个/扩大一圈/把1和2合并/清除选区”）、回到刚才那个，或指挥镜头旋转/推拉/360度环绕/进禅模式时，直接调用 `gamecraft_voice_direct_view` 对应参数完成丝滑运镜与选区。"
         )
-        setup_msg = {
+        return fn_decls, system_inst
+
+    def _build_gemini_live_setup(
+        self,
+        settings: dict[str, Any],
+        *,
+        api_key: str | None = None,
+        model_override: str | None = None,
+    ) -> tuple[str, dict[str, Any], bool]:
+        default_key, base = _get_gemini_key_and_base(self.config_store)
+        key = api_key or default_key
+        model = model_override or settings["liveModel"]
+        ws_base = base.replace("https://", "wss://").replace("http://", "ws://")
+        live_url = f"{ws_base}/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key={key}"
+        model_name = f"models/{model}"
+
+        proxy_cfg = resolve_proxy_settings(self.config_store.load().get("network"))
+        eff_proxy = proxy_cfg.get("effectiveProxy") or ""
+        if eff_proxy:
+            os.environ["HTTPS_PROXY"] = eff_proxy
+            os.environ["HTTP_PROXY"] = eff_proxy
+
+        fn_decls, system_inst = self._build_live_tools_and_prompt()
+        setup_msg: dict[str, Any] = {
             "setup": {
                 "model": model_name,
                 "generationConfig": {"responseModalities": ["AUDIO"]},
@@ -1089,6 +1399,184 @@ class VoiceRealtimeEngine:
             }
         }
         return live_url, setup_msg, bool(eff_proxy)
+
+    async def _connect_live_interactions_duplex(
+        self,
+        api_key: str,
+        base: str,
+        model: str,
+        use_proxy: bool,
+    ) -> tuple[Any, str]:
+        """Connect to Gemini Live Interactions API WebSocket (required for `gemini-live-duplex-1`)."""
+        fn_decls, system_inst = self._build_live_tools_and_prompt()
+        interactions_tools = [
+            {
+                "type": "function",
+                "name": f["name"],
+                "description": f["description"],
+                "parameters": f["parameters"],
+            }
+            for f in fn_decls
+        ]
+        create_payload = {
+            "model": model,
+            "store": False,
+            "system_instruction": system_inst,
+            "tools": interactions_tools,
+            "generation_config": {
+                "thinking_level": "low",
+                "audio_config": {"input_stream": "audio/pcm;rate=16000"},
+            },
+        }
+        async with create_async_http_client(self.config_store.load().get("network"), timeout=12.0) as client:
+            resp = await client.post(
+                f"{base}/v1beta/interactions",
+                params={"key": api_key},
+                json=create_payload,
+            )
+            if resp.status_code >= 400:
+                raise RuntimeError(f"Live Interactions HTTP {resp.status_code}: {resp.text[:240]}")
+            data = resp.json()
+            interaction_id = str(data.get("id") or data.get("interaction_id") or "")
+            if not interaction_id:
+                raise RuntimeError("Live Interactions API did not return interaction id")
+
+        ws_base = base.replace("https://", "wss://").replace("http://", "ws://")
+        ws_url = f"{ws_base}/v1beta/interactions/live?key={api_key}&interaction_id={interaction_id}"
+        ws_live = await websockets.connect(
+            ws_url,
+            proxy=use_proxy,
+            open_timeout=12,
+            max_size=8 * 1024 * 1024,
+        )
+        return ws_live, interaction_id
+
+    async def _connect_with_key_rotation(
+        self,
+        settings: dict[str, Any],
+        send_ws: Callable[[dict[str, Any]], Awaitable[None]],
+    ) -> tuple[Any, str, str, int, str] | None:
+        """Try configured Gemini keys + automatic model fallback chain until one connects.
+        Returns (ws_live, protocol['bidi'|'interactions'], active_model, key_idx, interaction_id) or None.
+        """
+        _, base = _get_all_gemini_keys_and_base(self.config_store)
+        preferred = str(settings.get("liveModel") or VALID_LIVE_MODELS[0])
+        candidates = self._iter_live_candidates(preferred)
+        if not candidates:
+            return None
+
+        proxy_cfg = resolve_proxy_settings(self.config_store.load().get("network"))
+        eff_proxy = proxy_cfg.get("effectiveProxy") or ""
+        if eff_proxy:
+            os.environ["HTTPS_PROXY"] = eff_proxy
+            os.environ["HTTP_PROXY"] = eff_proxy
+        use_proxy = bool(eff_proxy)
+
+        last_err = ""
+        tried = 0
+        max_tries = max(12, len(VALID_LIVE_MODELS) * 2)
+        for kidx, api_key, model in candidates:
+            if self._model_cooldowns.get(model, 0.0) > time.monotonic():
+                continue
+            tried += 1
+            if tried > max_tries:
+                break
+            try:
+                if model == "gemini-live-duplex-1":
+                    ws_live, inter_id = await self._connect_live_interactions_duplex(
+                        api_key, base, model, use_proxy
+                    )
+                    proto = "interactions"
+                else:
+                    live_url, setup_msg, _ = self._build_gemini_live_setup(
+                        settings, api_key=api_key, model_override=model
+                    )
+                    ws_live = await websockets.connect(
+                        live_url,
+                        proxy=use_proxy,
+                        open_timeout=10,
+                        max_size=8 * 1024 * 1024,
+                    )
+                    await ws_live.send(json.dumps(setup_msg))
+                    await asyncio.wait_for(ws_live.recv(), timeout=10.0)
+                    inter_id = ""
+                    proto = "bidi"
+
+                switched = (kidx != self._active_key_idx) or (model != preferred)
+                self._active_key_idx = kidx
+                self._active_live_model = model
+                if switched:
+                    msg = f"已自动切换至 Key #{kidx + 1} · {model}"
+                    self._fallback_notice = msg
+                    self._fallback_notice_ts = time.time()
+                    await send_ws({"type": "live_fallback", "message": msg, "model": model, "keyIndex": kidx + 1})
+                return (ws_live, proto, model, kidx, inter_id)
+            except Exception as exc:
+                last_err = str(exc)
+                low_err = last_err.lower()
+                if _is_rate_limit_error(exc):
+                    self._mark_key_model_limited(kidx, model, f"Key #{kidx + 1} ({model}) 触发限流，正在自动切换…")
+                elif any(tok in low_err for tok in ("404", "1008", "not found", "not supported", "invalid argument", "model_not_found")):
+                    self._model_cooldowns[model] = time.monotonic() + 600.0
+                else:
+                    self._key_cooldowns[(kidx, model)] = time.monotonic() + 45.0
+                continue
+
+        self._fallback_notice = f"云端 Live 暂不可用（{last_err[:60]}），已无感切回本地零额度语音"
+        self._fallback_notice_ts = time.time()
+        await send_ws({"type": "live_fallback", "message": self._fallback_notice, "model": "local_hybrid"})
+        return None
+
+    async def _maybe_push_live_viewport_frame(
+        self,
+        ws_live: Any,
+        proto: str,
+        settings: dict[str, Any],
+        *,
+        force: bool = False,
+    ) -> None:
+        """Event-driven low-TPM 3D viewport frame push (0ms memory reuse from ViewportStreamManager)."""
+        if not settings.get("visionFeedEnabled", True):
+            return
+        vs = getattr(self.voice_adapter, "viewport_stream", None)
+        if vs is None:
+            return
+        now = time.monotonic()
+        if not force and (now - self._last_vision_push_ts < 2.5):
+            return
+        st = vs.status()
+        fid = int(st.get("frameId") or 0)
+        if not force and fid == self._last_vision_frame_id:
+            return
+        got = vs.get_latest_frame_jpeg(max_width=640)
+        if not got:
+            return
+        b64 = base64.b64encode(got[0]).decode("ascii")
+        try:
+            if proto == "interactions":
+                await ws_live.send(
+                    json.dumps(
+                        {
+                            "type": "input.video.append",
+                            "data": b64,
+                            "mime_type": "image/jpeg",
+                        }
+                    )
+                )
+            else:
+                await ws_live.send(
+                    json.dumps(
+                        {
+                            "realtimeInput": {
+                                "mediaChunks": [{"mimeType": "image/jpeg", "data": b64}]
+                            }
+                        }
+                    )
+                )
+            self._last_vision_push_ts = now
+            self._last_vision_frame_id = fid
+        except Exception:
+            pass
 
     async def _run_fusion_auto_bridge(self, websocket: Any, settings: dict[str, Any]) -> None:
         """Fused Super-Engine:
@@ -1109,6 +1597,9 @@ class VoiceRealtimeEngine:
         listen_mode = settings.get("listenMode", "always_on")
 
         gws: Any = None
+        gws_proto: str = "bidi"
+        gws_model: str = str(settings.get("liveModel") or VALID_LIVE_MODELS[0])
+        gws_key_idx: int = 0
         gws_reader_task: asyncio.Task[Any] | None = None
         hot_guard_task: asyncio.Task[Any] | None = None
 
@@ -1123,37 +1614,46 @@ class VoiceRealtimeEngine:
                     "type": "gate_state",
                     "gateState": state,
                     "hotRemainingSec": int(round(hot_sec)) if state == "hot_duplex" else 0,
-                    "liveModel": settings["liveModel"],
+                    "liveModel": gws_model or settings["liveModel"],
+                    "activeKeyIndex": gws_key_idx + 1,
                 }
             )
             await self._emit_ui({"type": "voice_live_status", "live": self.status()})
 
         async def _close_hot_live(reason: str = "idle_timeout") -> None:
-            nonlocal gws, gws_reader_task
+            nonlocal gws, gws_reader_task, gws_proto
             t = gws_reader_task
             gws_reader_task = None
             if t and not t.done():
                 t.cancel()
             ws_live = gws
+            proto_closing = gws_proto
             gws = None
             hot_spk_buf.clear()
             if self._gate_state == "hot_duplex":
                 await _set_gate("guarding", 0.0)
                 await _send({"type": "hot_window_closed", "reason": reason})
             if ws_live is not None:
-                async def _bg_close(conn: Any) -> None:
+                async def _bg_close(conn: Any, pr: str) -> None:
+                    try:
+                        if pr == "interactions":
+                            await asyncio.wait_for(conn.send(json.dumps({"type": "interaction.complete"})), timeout=0.4)
+                    except Exception:
+                        pass
                     try:
                         await asyncio.wait_for(conn.close(), timeout=0.6)
                     except Exception:
                         pass
 
-                asyncio.create_task(_bg_close(ws_live), name="GAS-FusionLiveClose")
+                asyncio.create_task(_bg_close(ws_live, proto_closing), name="GAS-FusionLiveClose")
 
         async def _open_hot_live(opening_utterance: str = "") -> bool:
-            nonlocal gws, gws_reader_task
+            nonlocal gws, gws_reader_task, gws_proto, gws_model, gws_key_idx
             if gws is not None:
-                self._hot_until = time.monotonic() + HOT_DUPLEX_WINDOW_SEC
-                if opening_utterance:
+                win_sec = _hot_window_for_model(gws_model)
+                self._hot_until = time.monotonic() + win_sec
+                await self._maybe_push_live_viewport_frame(gws, gws_proto, settings)
+                if opening_utterance and gws_proto == "bidi":
                     try:
                         await gws.send(
                             json.dumps(
@@ -1168,25 +1668,30 @@ class VoiceRealtimeEngine:
                     except Exception:
                         await _close_hot_live("send_error")
                         return False
-                await _set_gate("hot_duplex", HOT_DUPLEX_WINDOW_SEC)
+                await _set_gate("hot_duplex", win_sec)
                 return True
 
-            live_url, setup_msg, use_proxy = self._build_gemini_live_setup(settings)
-            try:
-                ws_live = await websockets.connect(
-                    live_url,
-                    proxy=use_proxy,
-                    open_timeout=10,
-                    max_size=8 * 1024 * 1024,
-                )
-                await ws_live.send(json.dumps(setup_msg))
-                await asyncio.wait_for(ws_live.recv(), timeout=10.0)
-            except Exception:
+            conn_res = await self._connect_with_key_rotation(settings, _send)
+            if not conn_res:
                 return False
+            ws_live, proto, active_model, kidx, _inter_id = conn_res
 
             gws = ws_live
-            await _set_gate("hot_duplex", HOT_DUPLEX_WINDOW_SEC)
-            await _send({"type": "gemini_live_connected", "model": settings["liveModel"], "fusionHot": True})
+            gws_proto = proto
+            gws_model = active_model
+            gws_key_idx = kidx
+            win_sec = _hot_window_for_model(active_model)
+            await _set_gate("hot_duplex", win_sec)
+            await _send(
+                {
+                    "type": "gemini_live_connected",
+                    "model": active_model,
+                    "protocol": proto,
+                    "keyIndex": kidx + 1,
+                    "fusionHot": True,
+                }
+            )
+            await self._maybe_push_live_viewport_frame(ws_live, proto, settings, force=True)
 
             async def _read_gemini() -> None:
                 try:
@@ -1196,6 +1701,50 @@ class VoiceRealtimeEngine:
                             payload = json.loads(txt)
                         except ValueError:
                             continue
+
+                        # Handle Live Interactions API error / audio / tool events
+                        ev_type = str(payload.get("type") or "")
+                        if ev_type == "error":
+                            err_msg = str(payload.get("error") or payload.get("message") or payload)
+                            if _is_rate_limit_error(err_msg):
+                                self._mark_key_model_limited(kidx, active_model, f"Key #{kidx + 1} 限流，下次发言自动切 Key")
+                            continue
+                        if ev_type in ("output.audio.delta", "output.audio") and payload.get("data"):
+                            self._last_ai_spoke_at = time.time()
+                            self._hot_until = time.monotonic() + _hot_window_for_model(active_model)
+                            await _send({"type": "pcm24_audio", "mime": "audio/pcm;rate=24000", "data": payload["data"]})
+                            continue
+                        if ev_type == "output.interrupted":
+                            await _send({"type": "interrupted"})
+                            continue
+                        if ev_type == "function_call":
+                            self._hot_until = time.monotonic() + _hot_window_for_model(active_model)
+                            fc_id = str(payload.get("call_id") or payload.get("id") or "")
+                            fc_name = str(payload.get("name") or "")
+                            fc_args = payload.get("arguments") if isinstance(payload.get("arguments"), dict) else {}
+                            if fc_name == "voice_noop_ignore":
+                                await ws_live.send(json.dumps({"type": "function_result", "call_id": fc_id, "result": {"ignored": True}}))
+                                continue
+                            self.voice_adapter.touch_client(
+                                client_name="GameCraft 融合语音",
+                                transport="ws",
+                                client_id="builtin:fusion",
+                                builtin=True,
+                            )
+                            res = await self.voice_adapter.call_tool(
+                                fc_name,
+                                fc_args,
+                                client_name="GameCraft 融合语音",
+                                transport="ws",
+                                client_id="builtin:fusion",
+                            )
+                            res.pop("_mcpImageBase64", None)
+                            res.pop("_mcpImageMime", None)
+                            await ws_live.send(json.dumps({"type": "function_result", "call_id": fc_id, "result": res}))
+                            await _send({"type": "tool_executed", "tool": fc_name, "result": res})
+                            await self._maybe_push_live_viewport_frame(ws_live, proto, settings, force=True)
+                            continue
+
                         sc = payload.get("serverContent")
                         if isinstance(sc, dict):
                             if sc.get("interrupted"):
@@ -1206,7 +1755,7 @@ class VoiceRealtimeEngine:
                                     inl = part.get("inlineData") if isinstance(part, dict) else None
                                     if isinstance(inl, dict) and inl.get("data"):
                                         self._last_ai_spoke_at = time.time()
-                                        self._hot_until = time.monotonic() + HOT_DUPLEX_WINDOW_SEC
+                                        self._hot_until = time.monotonic() + _hot_window_for_model(active_model)
                                         await _send(
                                             {
                                                 "type": "pcm24_audio",
@@ -1216,7 +1765,7 @@ class VoiceRealtimeEngine:
                                         )
                         tc = payload.get("toolCall")
                         if isinstance(tc, dict):
-                            self._hot_until = time.monotonic() + HOT_DUPLEX_WINDOW_SEC
+                            self._hot_until = time.monotonic() + _hot_window_for_model(active_model)
                             fresps = []
                             for fc in tc.get("functionCalls") or []:
                                 fc_id = str(fc.get("id") or "")
@@ -1244,13 +1793,16 @@ class VoiceRealtimeEngine:
                                 await _send({"type": "tool_executed", "tool": fc_name, "result": res})
                             if fresps:
                                 await ws_live.send(json.dumps({"toolResponse": {"functionResponses": fresps}}))
+                                await self._maybe_push_live_viewport_frame(ws_live, proto, settings, force=True)
                 except asyncio.CancelledError:
                     pass
-                except Exception:
+                except Exception as exc:
+                    if _is_rate_limit_error(exc):
+                        self._mark_key_model_limited(kidx, active_model, f"Key #{kidx + 1} ({active_model}) 触发限流，已自动轮换")
                     await _close_hot_live("upstream_closed")
 
             gws_reader_task = asyncio.create_task(_read_gemini(), name="GAS-FusionLiveReader")
-            if opening_utterance:
+            if opening_utterance and proto == "bidi":
                 try:
                     await ws_live.send(
                         json.dumps(
@@ -1370,10 +1922,15 @@ class VoiceRealtimeEngine:
                 await _send({"type": "yielded", "reason": "external_voice_active"})
                 return
             speaker, sim = await self.identify_speaker(raw)
+            if self._owner_embedding and speaker != "owner" and not force_addressed:
+                return
             text, emotion, _ = await self.transcribe_pcm(raw)
             if text:
                 await _handle_guarded_utterance(text, speaker, sim, emotion, force_addressed)
 
+        hot_pre_roll: deque[bytes] = deque(maxlen=4)
+        guard_pre_roll: deque[bytes] = deque(maxlen=4)
+        hot_hangover_until = 0.0
         hot_guard_task = asyncio.create_task(_hot_idle_watchdog(), name="GAS-FusionWatchdog")
         try:
             while True:
@@ -1393,7 +1950,8 @@ class VoiceRealtimeEngine:
                     # HOT DUPLEX WINDOW -> Zero-lag direct PCM streaming straight to Gemini 4 Live!
                     if self._gate_state == "hot_duplex" and gws is not None:
                         if rms >= 0.015:
-                            self._hot_until = time.monotonic() + HOT_DUPLEX_WINDOW_SEC
+                            self._hot_until = time.monotonic() + _hot_window_for_model(gws_model)
+                            await self._maybe_push_live_viewport_frame(gws, gws_proto, settings)
                             # Background bystander check if owner voiceprint enrolled
                             if self._owner_embedding:
                                 hot_spk_buf.extend(raw_bytes)
@@ -1405,19 +1963,28 @@ class VoiceRealtimeEngine:
                                         # Bystander/phone interrupted -> immediately retract gate!
                                         await _close_hot_live("bystander_voiceprint_detected")
                                         continue
-                        try:
-                            b64 = base64.b64encode(raw_bytes).decode("ascii")
-                            await gws.send(
-                                json.dumps(
-                                    {
-                                        "realtimeInput": {
-                                            "mediaChunks": [{"mimeType": "audio/pcm;rate=16000", "data": b64}]
-                                        }
-                                    }
-                                )
-                            )
-                        except Exception:
-                            await _close_hot_live("stream_send_error")
+                        now_m = time.monotonic()
+                        if rms >= 0.012:
+                            chunks_to_send = list(hot_pre_roll) + [raw_bytes]
+                            hot_pre_roll.clear()
+                            hot_hangover_until = now_m + 0.55
+                        elif now_m <= hot_hangover_until:
+                            chunks_to_send = [raw_bytes]
+                        else:
+                            hot_pre_roll.append(raw_bytes)
+                            chunks_to_send = []
+                        if chunks_to_send:
+                            try:
+                                for chunk in chunks_to_send:
+                                    b64 = base64.b64encode(chunk).decode("ascii")
+                                    if gws_proto == "interactions":
+                                        await gws.send(json.dumps({"type": "input.audio.append", "data": b64}))
+                                    else:
+                                        await gws.send(
+                                            json.dumps({"realtimeInput": {"mediaChunks": [{"mimeType": "audio/pcm;rate=16000", "data": b64}]}})
+                                        )
+                            except Exception:
+                                await _close_hot_live("stream_send_error")
                         continue
 
                     # GUARDING STATE -> Local VAD + Voiceprint + Decision-2 (0 idle cloud audio cost)
@@ -1428,11 +1995,14 @@ class VoiceRealtimeEngine:
                                 await _flush_guarded_pcm(force_addressed=True)
                         continue
 
-                    if rms >= 0.016:
+                    if self._is_speech_chunk(raw_bytes, rms):
                         if not in_speech:
                             in_speech = True
                             speech_frames = 0
                             silence_frames = 0
+                            for pre in guard_pre_roll:
+                                pcm_buf.extend(pre)
+                            guard_pre_roll.clear()
                             await _send({"type": "vad", "speaking": True})
                         pcm_buf.extend(raw_bytes)
                         speech_frames += 1
@@ -1449,6 +2019,8 @@ class VoiceRealtimeEngine:
                             else:
                                 pcm_buf.clear()
                                 in_speech = False
+                    else:
+                        guard_pre_roll.append(raw_bytes)
                     continue
 
                 txt = msg.get("text")
@@ -1463,6 +2035,7 @@ class VoiceRealtimeEngine:
                     await _send({"type": "pong", "gateState": self._gate_state})
                 elif mtype == "barge_in":
                     self._speaking = False
+                    self._tts_epoch += 1
                 elif mtype == "close_hot":
                     await _close_hot_live("manual_close")
                 elif mtype == "ptt_start":
@@ -1591,6 +2164,7 @@ class VoiceRealtimeEngine:
                 await _send({"type": "pong"})
             elif mtype == "barge_in":
                 self._speaking = False
+                self._tts_epoch += 1
             elif mtype == "ptt_start":
                 listen_mode = "push_to_talk"
                 ptt_active = True
@@ -1612,60 +2186,33 @@ class VoiceRealtimeEngine:
                 )
 
     async def _run_gemini_live_bridge(self, websocket: Any, settings: dict[str, Any]) -> None:
-        """Full-duplex cloud bridge to Gemini Live (`BidiGenerateContent`) with all 9 tools bound natively."""
-        key, base = _get_gemini_key_and_base(self.config_store)
-        ws_base = base.replace("https://", "wss://").replace("http://", "ws://")
-        live_url = f"{ws_base}/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key={key}"
-        model_name = f"models/{settings['liveModel']}"
+        """Full-duplex cloud bridge to Gemini Live (`BidiGenerateContent` & `Live Interactions API`)
+        with automatic multi-key rotation, model fallback, and on-demand 3D viewport vision push.
+        """
+        async def _send(msg: dict[str, Any]) -> None:
+            await websocket.send_json(msg)
 
-        # Apply GameCraft proxy env for websockets
-        proxy_cfg = resolve_proxy_settings(self.config_store.load().get("network"))
-        eff_proxy = proxy_cfg.get("effectiveProxy") or ""
-        if eff_proxy:
-            os.environ["HTTPS_PROXY"] = eff_proxy
-            os.environ["HTTP_PROXY"] = eff_proxy
+        conn_res = await self._connect_with_key_rotation(settings, _send)
+        if not conn_res:
+            await self._run_local_hybrid_bridge(websocket, settings)
+            return
 
-        fn_decls = [
-            {
-                "name": t["name"],
-                "description": t["description"],
-                "parameters": _clean_json_schema_for_gemini(t["inputSchema"]),
-            }
-            for t in VOICE_MCP_TOOL_SPECS
-        ]
-        fn_decls.append(
-            {
-                "name": "voice_noop_ignore",
-                "description": "Call silently when background chatter, phone call, or bystander conversation is NOT addressed to GameCraft AI.",
-                "parameters": {"type": "object", "properties": {"reason": {"type": "string"}}},
-            }
-        )
-
-        system_inst = (
-            "你是 GameCraft 的原生实时游戏开发语音助手，正在陪伴用户边看实机画面边开发 Roblox/3D 游戏。\n"
-            "【核心纪律】：\n"
-            "1. 默认零模式防打扰：如果你听到用户在打电话、和旁人聊天、或对着观众解说（哪怕提到游戏词汇），立刻静默调用 `voice_noop_ignore`，绝对不要出声打断。\n"
-            "2. 用户说出模糊感觉（如不够梦幻、太冷清、想加好玩互动）时，先调用 `gamecraft_voice_explore_intent` 在画布铺出 A/B/C 方案，用 1~2 句轻松口语引导用户边看边挑。\n"
-            "3. 用户要调光影、改大小、切视图、急停、撤回或确认时，直接调对应 `gamecraft_voice_*` 工具；口播回复严格控制在 1~2 句自然中文，绝不念路径、代码或 JSON。"
-        )
-
-        async with websockets.connect(live_url, proxy=bool(eff_proxy), open_timeout=12, max_size=8 * 1024 * 1024) as gws:
-            await gws.send(
-                json.dumps(
-                    {
-                        "setup": {
-                            "model": model_name,
-                            "generationConfig": {"responseModalities": ["AUDIO"]},
-                            "systemInstruction": {"parts": [{"text": system_inst}]},
-                            "tools": [{"functionDeclarations": fn_decls}],
-                        }
-                    }
-                )
+        gws, proto, active_model, kidx, _inter_id = conn_res
+        try:
+            await websocket.send_json(
+                {
+                    "type": "gemini_live_connected",
+                    "model": active_model,
+                    "protocol": proto,
+                    "keyIndex": kidx + 1,
+                }
             )
-            setup_raw = await asyncio.wait_for(gws.recv(), timeout=10.0)
-            await websocket.send_json({"type": "gemini_live_connected", "model": settings["liveModel"]})
+            await self._emit_ui({"type": "voice_live_status", "live": self.status()})
+            await self._maybe_push_live_viewport_frame(gws, proto, settings, force=True)
 
             async def _client_to_gemini() -> None:
+                live_pre_roll: deque[bytes] = deque(maxlen=4)
+                live_hangover_until = 0.0
                 while True:
                     msg = await websocket.receive()
                     if msg.get("type") == "websocket.disconnect":
@@ -1674,32 +2221,45 @@ class VoiceRealtimeEngine:
                     if raw_bytes:
                         if self.voice_adapter.external_voice_active():
                             continue
-                        b64 = base64.b64encode(raw_bytes).decode("ascii")
-                        await gws.send(
-                            json.dumps(
-                                {
-                                    "realtimeInput": {
-                                        "mediaChunks": [{"mimeType": "audio/pcm;rate=16000", "data": b64}]
-                                    }
-                                }
-                            )
-                        )
+                        rms_d = _rms_energy(raw_bytes)
+                        now_d = time.monotonic()
+                        if rms_d >= 0.015:
+                            await self._maybe_push_live_viewport_frame(gws, proto, settings)
+                        if rms_d >= 0.012:
+                            chunks_d = list(live_pre_roll) + [raw_bytes]
+                            live_pre_roll.clear()
+                            live_hangover_until = now_d + 0.55
+                        elif now_d <= live_hangover_until:
+                            chunks_d = [raw_bytes]
+                        else:
+                            live_pre_roll.append(raw_bytes)
+                            chunks_d = []
+                        for chunk in chunks_d:
+                            b64 = base64.b64encode(chunk).decode("ascii")
+                            if proto == "interactions":
+                                await gws.send(json.dumps({"type": "input.audio.append", "data": b64}))
+                            else:
+                                await gws.send(
+                                    json.dumps({"realtimeInput": {"mediaChunks": [{"mimeType": "audio/pcm;rate=16000", "data": b64}]}})
+                                )
                     elif msg.get("text"):
                         try:
                             data = json.loads(msg["text"])
                         except ValueError:
                             continue
                         if data.get("type") == "text_sim" and data.get("text"):
-                            await gws.send(
-                                json.dumps(
-                                    {
-                                        "clientContent": {
-                                            "turns": [{"role": "user", "parts": [{"text": str(data["text"])}]}],
-                                            "turnComplete": True,
+                            await self._maybe_push_live_viewport_frame(gws, proto, settings, force=True)
+                            if proto == "bidi":
+                                await gws.send(
+                                    json.dumps(
+                                        {
+                                            "clientContent": {
+                                                "turns": [{"role": "user", "parts": [{"text": str(data["text"])}]}],
+                                                "turnComplete": True,
+                                            }
                                         }
-                                    }
+                                    )
                                 )
-                            )
                         elif data.get("type") == "ping":
                             await websocket.send_json({"type": "pong"})
 
@@ -1709,6 +2269,48 @@ class VoiceRealtimeEngine:
                     try:
                         payload = json.loads(txt)
                     except ValueError:
+                        continue
+
+                    ev_type = str(payload.get("type") or "")
+                    if ev_type == "error":
+                        err_msg = str(payload.get("error") or payload.get("message") or payload)
+                        if _is_rate_limit_error(err_msg):
+                            self._mark_key_model_limited(kidx, active_model, f"Key #{kidx + 1} 触发限流，已自动切换")
+                        continue
+                    if ev_type in ("output.audio.delta", "output.audio") and payload.get("data"):
+                        self._last_ai_spoke_at = time.time()
+                        await websocket.send_json(
+                            {"type": "pcm24_audio", "mime": "audio/pcm;rate=24000", "data": payload["data"]}
+                        )
+                        continue
+                    if ev_type == "output.interrupted":
+                        await websocket.send_json({"type": "interrupted"})
+                        continue
+                    if ev_type == "function_call":
+                        fc_id = str(payload.get("call_id") or payload.get("id") or "")
+                        fc_name = str(payload.get("name") or "")
+                        fc_args = payload.get("arguments") if isinstance(payload.get("arguments"), dict) else {}
+                        if fc_name == "voice_noop_ignore":
+                            await gws.send(json.dumps({"type": "function_result", "call_id": fc_id, "result": {"ignored": True}}))
+                            continue
+                        self.voice_adapter.touch_client(
+                            client_name="Gemini Live 内置",
+                            transport="ws",
+                            client_id="builtin:gemini_live",
+                            builtin=True,
+                        )
+                        res = await self.voice_adapter.call_tool(
+                            fc_name,
+                            fc_args,
+                            client_name="Gemini Live 内置",
+                            transport="ws",
+                            client_id="builtin:gemini_live",
+                        )
+                        res.pop("_mcpImageBase64", None)
+                        res.pop("_mcpImageMime", None)
+                        await gws.send(json.dumps({"type": "function_result", "call_id": fc_id, "result": res}))
+                        await websocket.send_json({"type": "tool_executed", "tool": fc_name, "result": res})
+                        await self._maybe_push_live_viewport_frame(gws, proto, settings, force=True)
                         continue
 
                     # 1. Native audio output chunks (24kHz PCM) + barge-in interruption
@@ -1761,6 +2363,7 @@ class VoiceRealtimeEngine:
                             await websocket.send_json({"type": "tool_executed", "tool": fc_name, "result": res})
                         if fresps:
                             await gws.send(json.dumps({"toolResponse": {"functionResponses": fresps}}))
+                            await self._maybe_push_live_viewport_frame(gws, proto, settings, force=True)
 
             t1 = asyncio.create_task(_client_to_gemini())
             t2 = asyncio.create_task(_gemini_to_client())
@@ -1770,4 +2373,16 @@ class VoiceRealtimeEngine:
             for d in done:
                 exc = d.exception()
                 if exc and not isinstance(exc, asyncio.CancelledError):
+                    if _is_rate_limit_error(exc):
+                        self._mark_key_model_limited(kidx, active_model, f"Key #{kidx + 1} ({active_model}) 限流，已自动切 Key")
                     raise exc
+        finally:
+            try:
+                if proto == "interactions":
+                    await asyncio.wait_for(gws.send(json.dumps({"type": "interaction.complete"})), timeout=0.4)
+            except Exception:
+                pass
+            try:
+                await asyncio.wait_for(gws.close(), timeout=0.6)
+            except Exception:
+                pass

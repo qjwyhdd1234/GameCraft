@@ -1289,7 +1289,9 @@ export interface VoiceLiveSettings {
   ttsVoice: string;
   ttsEnabled: boolean;
   useDecisionGate: boolean;
+  visionFeedEnabled?: boolean;
   hasGeminiKey: boolean;
+  keyCount?: number;
   voiceprintThreshold: number;
 }
 
@@ -1307,6 +1309,10 @@ export interface VoiceLiveStatus {
   lastTranscript: VoiceLiveTranscript | null;
   activeSuggestion: VoiceLiveSuggestion | null;
   availableLiveModels: string[];
+  keyCount?: number;
+  activeKeyIndex?: number;
+  activeLiveModel?: string;
+  fallbackNotice?: string;
 }
 
 export interface CockpitAccount {

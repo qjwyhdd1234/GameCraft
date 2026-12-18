@@ -49,7 +49,7 @@ from .models import (
 )
 from .rules import RulesStore
 from .telemetry import TurnMetricsAccumulator
-from .tools import TOOL_SCHEMAS, LocalToolExecutor, _safe_project_path, get_tool_schemas
+from .tools import READ_ONLY_TOOL_NAMES, TOOL_SCHEMAS, LocalToolExecutor, _safe_project_path, get_tool_schemas
 from .feature_builder import (
     archive_step_proof,
     build_steps_to_workflow_stages,
@@ -414,7 +414,7 @@ def build_spatial_context_prompt(
     return "\n".join(blocks), images
 
 
-_CLI_ROTATE_INPUT_TOKENS = 450_000
+_CLI_ROTATE_INPUT_TOKENS = 180_000
 _CLI_ROTATE_COMPACT_BYTES = 60_000
 _CLI_ROTATE_FULL_BYTES = 110_000
 _CLI_ROTATE_LINES = 40
@@ -727,6 +727,8 @@ class AgentOrchestrator:
                 metrics_acc=metrics_acc,
                 thinking_sink=thinking_sink,
                 max_steps=step_budget,
+                workflow_domain=workflow_domain,
+                micro_fast=micro_fast,
             )
         if provider == "openai_compat":
             return await self._run_openai_loop(
@@ -745,6 +747,8 @@ class AgentOrchestrator:
                 metrics_acc=metrics_acc,
                 thinking_sink=thinking_sink,
                 max_steps=step_budget,
+                workflow_domain=workflow_domain,
+                micro_fast=micro_fast,
             )
         if provider.startswith("ccswitch:"):
             ccp = resolve_cc_switch_provider(provider, str(engine_cfg.get("ccSwitchDbPath") or ""))
@@ -769,6 +773,8 @@ class AgentOrchestrator:
                     metrics_acc=metrics_acc,
                     thinking_sink=thinking_sink,
                     max_steps=step_budget,
+                    workflow_domain=workflow_domain,
+                    micro_fast=micro_fast,
                 )
             if proto == "gemini":
                 return await self._run_gemini_loop(
@@ -787,6 +793,8 @@ class AgentOrchestrator:
                     metrics_acc=metrics_acc,
                     thinking_sink=thinking_sink,
                     max_steps=step_budget,
+                    workflow_domain=workflow_domain,
+                    micro_fast=micro_fast,
                 )
             if proto == "openai_responses":
                 return await self._run_openai_responses_loop(
@@ -805,6 +813,8 @@ class AgentOrchestrator:
                     metrics_acc=metrics_acc,
                     thinking_sink=thinking_sink,
                     max_steps=step_budget,
+                    workflow_domain=workflow_domain,
+                    micro_fast=micro_fast,
                 )
             return await self._run_openai_loop(
                 api_key=str(ccp.get("apiKey") or ""),
@@ -822,6 +832,8 @@ class AgentOrchestrator:
                 metrics_acc=metrics_acc,
                 thinking_sink=thinking_sink,
                 max_steps=step_budget,
+                workflow_domain=workflow_domain,
+                micro_fast=micro_fast,
             )
         if provider.startswith("custom:"):
             cid = provider.split(":", 1)[1]
@@ -847,6 +859,8 @@ class AgentOrchestrator:
                     metrics_acc=metrics_acc,
                     thinking_sink=thinking_sink,
                     max_steps=step_budget,
+                    workflow_domain=workflow_domain,
+                    micro_fast=micro_fast,
                 )
             if proto == "gemini":
                 keys = [k.strip() for k in str(cp.get("apiKey") or "").replace("\n", ",").split(",") if k.strip()]
@@ -866,6 +880,8 @@ class AgentOrchestrator:
                     metrics_acc=metrics_acc,
                     thinking_sink=thinking_sink,
                     max_steps=step_budget,
+                    workflow_domain=workflow_domain,
+                    micro_fast=micro_fast,
                 )
             if proto == "openai_responses":
                 return await self._run_openai_responses_loop(
@@ -884,6 +900,8 @@ class AgentOrchestrator:
                     metrics_acc=metrics_acc,
                     thinking_sink=thinking_sink,
                     max_steps=step_budget,
+                    workflow_domain=workflow_domain,
+                    micro_fast=micro_fast,
                 )
             return await self._run_openai_loop(
                 api_key=str(cp.get("apiKey") or ""),
@@ -901,6 +919,8 @@ class AgentOrchestrator:
                 metrics_acc=metrics_acc,
                 thinking_sink=thinking_sink,
                 max_steps=step_budget,
+                workflow_domain=workflow_domain,
+                micro_fast=micro_fast,
             )
         raise ValueError(f"Unsupported provider: {provider}")
 
@@ -1298,6 +1318,7 @@ class AgentOrchestrator:
                 reference_image=ref_file,
                 reference_palette=ref_pal,
                 allow_cli_fallback=(speed == "continuous" or critic_mode == "always"),
+                metrics_acc=metrics_acc,
             )
             if not critic_verdict.get("skipped"):
                 sess_mem = self.db.get_session_memory(session_id) or {}
@@ -1946,11 +1967,13 @@ class AgentOrchestrator:
                 domain_info=domain_info,
             )
             mem_block = build_session_memory_prompt(self.db, session_id)
-            # Keep system prompt 100% stable byte-for-byte across turns for maximum KV-cache hit rate
+            # Keep API system prompt 100% immutable (SYSTEM_PROMPT only) so KV-cache never busts
             sys_parts = [SYSTEM_PROMPT]
-            if stable_exp_block:
+            if is_cli_prov and stable_exp_block:
                 sys_parts.append(stable_exp_block)
-            dynamic_turn_blocks = [b for b in (rules_block, dynamic_exp_block, mem_block) if b and b.strip()]
+                dynamic_turn_blocks = [b for b in (rules_block, dynamic_exp_block, mem_block) if b and b.strip()]
+            else:
+                dynamic_turn_blocks = [b for b in (stable_exp_block, rules_block, dynamic_exp_block, mem_block) if b and b.strip()]
         if system_prompt_extra and system_prompt_extra.strip():
             sys_parts.append(system_prompt_extra.strip())
         active_system_prompt = "\n\n".join(sys_parts)
@@ -2428,8 +2451,18 @@ class AgentOrchestrator:
                 )
                 steer_block = f"\n\n{self.steer_broker.format_injection(pre_steers)}" if pre_steers else ""
                 stage_footer = build_stage_execution_footer(domain_info, st)
+                is_first_stage = int(st.get("index") or 1) == 1
+                stage_base_prompt = enriched_prompt if is_first_stage else (
+                    f"=== 总任务目标（延续阶段 {st['index']}/{len(stages)}，上下文与参考图已在阶段 1 分析完毕） ===\n"
+                    f"{lean_user_prompt[:1400]}"
+                )
+                stage_resume_prompt = (
+                    f"{lean_user_prompt[:1000]}{prior_recap}{steer_block}\n\n"
+                    f"=== 当前持续阶段 {st['index']}/{len(stages)}：{st['title']} ===\n"
+                    f"本阶段核心任务：{st['focus']}\n{stage_footer}"
+                )
                 stage_prompt = (
-                    f"{enriched_prompt}{prior_recap}{steer_block}\n\n"
+                    f"{stage_base_prompt}{prior_recap}{steer_block}\n\n"
                     f"=== 当前持续阶段 {st['index']}/{len(stages)}：{st['title']} ===\n"
                     f"本阶段核心任务：{st['focus']}\n"
                     f"{stage_footer}"
@@ -2445,7 +2478,7 @@ class AgentOrchestrator:
                     engine_cfg=engine_cfg,
                     history=history_slice,
                     prompt_text=stage_prompt,
-                    attached_images=attached_images,
+                    attached_images=attached_images if is_first_stage else [],
                     executor=executor,
                     tool_events=tool_events,
                     system_prompt=active_system_prompt,
@@ -2453,6 +2486,8 @@ class AgentOrchestrator:
                     metrics_acc=metrics_acc,
                     thinking_sink=thinking_sink,
                     max_steps=14,
+                    resume_prompt_text=stage_resume_prompt,
+                    workflow_domain=str(domain_info.get("domain") or ""),
                 )
 
                 # Check if model raised a structured decision card (via ask_user tool or dreamcraft-choice fence)
@@ -3093,6 +3128,66 @@ class AgentOrchestrator:
     # -------------------------------------------------------------------------
     # Native Tool-Calling Loops (with Mid-Run Live Steering Injection!)
     # -------------------------------------------------------------------------
+    async def _execute_tool_batch(
+        self,
+        calls: list[tuple[str, str, dict[str, Any]]],
+        *,
+        executor: LocalToolExecutor,
+        emit: ProgressCallback,
+        tool_events: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        can_parallel = len(calls) > 1 and all(
+            tname in READ_ONLY_TOOL_NAMES and tname != "ask_user" for _, tname, _ in calls
+        )
+        async def _run_one(cid: str, tname: str, targs: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+            detail = _format_tool_detail(tname, targs)
+            await emit({"type": "tool_start", "id": cid, "tool": tname, "detail": detail, "args": targs})
+            tc0 = time.perf_counter()
+            try:
+                result = await executor.execute(tname, targs)
+                ok = bool(result.get("ok", True))
+            except Exception as exc:
+                result = {"ok": False, "error": str(exc)}
+                ok = False
+            tdur = round(time.perf_counter() - tc0, 2)
+            summary = json.dumps(result, ensure_ascii=False)[:240]
+            ev_item: dict[str, Any] = {"tool": tname, "ok": ok, "detail": detail, "duration_sec": tdur, "summary": summary}
+            if not ok:
+                ev_item["error"] = str(result.get("error") or summary)[:1500]
+            await emit({"type": "tool_end", "id": cid, "tool": tname, "ok": ok, "detail": detail, "duration_sec": tdur, "summary": summary})
+            return result, ev_item
+        pairs = await asyncio.gather(*(_run_one(cid, tn, ta) for cid, tn, ta in calls)) if can_parallel else [await _run_one(cid, tn, ta) for cid, tn, ta in calls]
+        results: list[dict[str, Any]] = []
+        for res, ev in pairs:
+            tool_events.append(ev)
+            results.append(res)
+        return results
+
+    @staticmethod
+    def _fold_old_tool_outputs(items: list[dict[str, Any]], *, protocol: str, start_idx: int, keep_recent: int = 6) -> None:
+        cutoff = len(items) - keep_recent
+        if cutoff <= start_idx:
+            return
+        for idx in range(start_idx, cutoff):
+            it = items[idx]
+            if not isinstance(it, dict):
+                continue
+            if protocol == "openai" and it.get("role") == "tool" and isinstance(it.get("content"), str) and len(it["content"]) > 1600:
+                it["content"] = f"[已折叠较早工具输出] {it['content'][:320]}..."
+            elif protocol == "responses" and it.get("type") == "function_call_output" and isinstance(it.get("output"), str) and len(it["output"]) > 1600:
+                it["output"] = f"[已折叠较早工具输出] {it['output'][:320]}..."
+            elif protocol == "anthropic" and it.get("role") == "user" and isinstance(it.get("content"), list):
+                for blk in it["content"]:
+                    if isinstance(blk, dict) and blk.get("type") == "tool_result" and isinstance(blk.get("content"), str) and len(blk["content"]) > 1600:
+                        blk["content"] = f"[已折叠较早工具输出] {blk['content'][:320]}..."
+            elif protocol == "gemini" and it.get("role") == "user" and isinstance(it.get("parts"), list):
+                for pt in it["parts"]:
+                    fr = pt.get("functionResponse") if isinstance(pt, dict) else None
+                    if isinstance(fr, dict) and isinstance(fr.get("response"), dict):
+                        raw = json.dumps(fr["response"], ensure_ascii=False)
+                        if len(raw) > 1600:
+                            fr["response"] = {"result": {"folded": True, "preview": raw[:320]}}
+
     async def _run_gemini_loop(
         self,
         *,
@@ -3111,6 +3206,8 @@ class AgentOrchestrator:
         metrics_acc: TurnMetricsAccumulator | None = None,
         thinking_sink: list[str] | None = None,
         max_steps: int = 16,
+        workflow_domain: str = "",
+        micro_fast: bool = False,
     ) -> str:
         adapter = GeminiAPIAdapter(api_keys=api_keys, model=model, base_url=base_url)
         contents: list[dict[str, Any]] = []
@@ -3120,11 +3217,13 @@ class AgentOrchestrator:
         contents.append({"role": "user", "parts": build_gemini_user_parts(enriched_prompt, attached_images)})
         tool_vision_start_idx = len(contents)
 
-        active_tools = get_tool_schemas(read_only=read_only, allow_studio=executor.allow_studio) or None
+        active_tools = get_tool_schemas(read_only=read_only, allow_studio=executor.allow_studio, workflow_domain=workflow_domain, micro_fast=micro_fast) or None
         final_text = ""
         completed_normally = False
         loop_t0 = time.perf_counter()
         for _step in range(max_steps):
+            if _step >= 3:
+                self._fold_old_tool_outputs(contents, protocol="gemini", start_idx=tool_vision_start_idx)
             resp = await adapter.generate(system_prompt=system_prompt, contents=contents, tools=active_tools)
             if metrics_acc is not None:
                 metrics_acc.add_usage(resp.get("usageMetadata"), source="gemini", model=model)
@@ -3155,32 +3254,12 @@ class AgentOrchestrator:
                 completed_normally = True
                 break
 
+            batch_g = [(f"gem_{_step}_{ci}", str(call["name"]), call.get("args") or {}) for ci, call in enumerate(calls)]
+            res_g = await self._execute_tool_batch(batch_g, executor=executor, emit=emit, tool_events=tool_events)
             fn_responses: list[dict[str, Any]] = []
-            for ci, call in enumerate(calls):
-                tname = str(call["name"])
-                targs = call.get("args") or {}
-                detail = _format_tool_detail(tname, targs)
-                cid = f"gem_{_step}_{ci}"
-                await emit({"type": "tool_start", "id": cid, "tool": tname, "detail": detail, "args": targs})
-                tc0 = time.perf_counter()
-                try:
-                    result = await executor.execute(tname, targs)
-                    ok = bool(result.get("ok", True))
-                except Exception as exc:
-                    result = {"ok": False, "error": str(exc)}
-                    ok = False
-                tdur = round(time.perf_counter() - tc0, 2)
-                summary = json.dumps(result, ensure_ascii=False)[:240]
-                ev_item: dict[str, Any] = {"tool": tname, "ok": ok, "detail": detail, "duration_sec": tdur, "summary": summary}
-                if not ok:
-                    ev_item["error"] = str(result.get("error") or summary)[:1500]
-                tool_events.append(ev_item)
-                await emit({"type": "tool_end", "id": cid, "tool": tname, "ok": ok, "detail": detail, "duration_sec": tdur, "summary": summary})
+            for (_, tname, _), result in zip(batch_g, res_g):
                 res_json = json.dumps(result, ensure_ascii=False)
-                if len(res_json) > 8000:
-                    gem_res: Any = {"truncated": True, "preview": res_json[:8000]}
-                else:
-                    gem_res = result
+                gem_res: Any = {"truncated": True, "preview": res_json[:8000]} if len(res_json) > 8000 else result
                 fn_responses.append({"functionResponse": {"name": tname, "response": {"result": gem_res}}})
             vision_imgs = executor.pop_pending_vision_images()
             if vision_imgs:
@@ -3256,6 +3335,8 @@ class AgentOrchestrator:
         metrics_acc: TurnMetricsAccumulator | None = None,
         thinking_sink: list[str] | None = None,
         max_steps: int = 16,
+        workflow_domain: str = "",
+        micro_fast: bool = False,
     ) -> str:
         adapter = OpenAICompatAdapter(api_key=api_key, base_url=base_url, model=model)
         messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
@@ -3264,11 +3345,13 @@ class AgentOrchestrator:
         messages.append({"role": "user", "content": build_openai_user_content(enriched_prompt, attached_images)})
         tool_vision_start_idx = len(messages)
 
-        active_tools = get_tool_schemas(read_only=read_only, allow_studio=executor.allow_studio) or None
+        active_tools = get_tool_schemas(read_only=read_only, allow_studio=executor.allow_studio, workflow_domain=workflow_domain, micro_fast=micro_fast) or None
         final_text = ""
         completed_normally = False
         loop_t0 = time.perf_counter()
         for _step in range(max_steps):
+            if _step >= 3:
+                self._fold_old_tool_outputs(messages, protocol="openai", start_idx=tool_vision_start_idx)
             resp = await adapter.chat(messages=messages, tools=active_tools)
             if metrics_acc is not None:
                 metrics_acc.add_usage(resp.get("usage"), source="openai", model=str(resp.get("model") or model))
@@ -3297,6 +3380,7 @@ class AgentOrchestrator:
                         continue
                 completed_normally = True
                 break
+            batch_o: list[tuple[str, str, dict[str, Any]]] = []
             for ci, tc in enumerate(tool_calls):
                 fn = tc.get("function") or {}
                 tname = str(fn.get("name") or "")
@@ -3304,30 +3388,10 @@ class AgentOrchestrator:
                     targs = json.loads(fn.get("arguments") or "{}")
                 except ValueError:
                     targs = {}
-                detail = _format_tool_detail(tname, targs)
-                cid = str(tc.get("id") or f"oai_{_step}_{ci}")
-                await emit({"type": "tool_start", "id": cid, "tool": tname, "detail": detail, "args": targs})
-                tc0 = time.perf_counter()
-                try:
-                    result = await executor.execute(tname, targs)
-                    ok = bool(result.get("ok", True))
-                except Exception as exc:
-                    result = {"ok": False, "error": str(exc)}
-                    ok = False
-                tdur = round(time.perf_counter() - tc0, 2)
-                summary = json.dumps(result, ensure_ascii=False)[:240]
-                ev_item: dict[str, Any] = {"tool": tname, "ok": ok, "detail": detail, "duration_sec": tdur, "summary": summary}
-                if not ok:
-                    ev_item["error"] = str(result.get("error") or summary)[:1500]
-                tool_events.append(ev_item)
-                await emit({"type": "tool_end", "id": cid, "tool": tname, "ok": ok, "detail": detail, "duration_sec": tdur, "summary": summary})
-                messages.append(
-                    {
-                        "role": "tool",
-                        "tool_call_id": tc.get("id") or tname,
-                        "content": json.dumps(result, ensure_ascii=False)[:12000],
-                    }
-                )
+                batch_o.append((str(tc.get("id") or f"oai_{_step}_{ci}"), tname, targs))
+            res_o = await self._execute_tool_batch(batch_o, executor=executor, emit=emit, tool_events=tool_events)
+            for tc, (_, tname, _), result in zip(tool_calls, batch_o, res_o):
+                messages.append({"role": "tool", "tool_call_id": tc.get("id") or tname, "content": json.dumps(result, ensure_ascii=False)[:12000]})
             vision_imgs = executor.pop_pending_vision_images()
             if vision_imgs:
                 labels = "、".join(lbl for _, lbl in vision_imgs)
@@ -3399,6 +3463,8 @@ class AgentOrchestrator:
         metrics_acc: TurnMetricsAccumulator | None = None,
         thinking_sink: list[str] | None = None,
         max_steps: int = 16,
+        workflow_domain: str = "",
+        micro_fast: bool = False,
     ) -> str:
         adapter = OpenAIResponsesAdapter(api_key=api_key, base_url=base_url, model=model)
         input_items: list[dict[str, Any]] = []
@@ -3409,11 +3475,13 @@ class AgentOrchestrator:
         input_items.append({"role": "user", "content": build_responses_user_content(enriched_prompt, attached_images)})
         tool_vision_start_idx = len(input_items)
 
-        active_tools = get_tool_schemas(read_only=read_only, allow_studio=executor.allow_studio) or None
+        active_tools = get_tool_schemas(read_only=read_only, allow_studio=executor.allow_studio, workflow_domain=workflow_domain, micro_fast=micro_fast) or None
         final_text = ""
         completed_normally = False
         loop_t0 = time.perf_counter()
         for _step in range(max_steps):
+            if _step >= 3:
+                self._fold_old_tool_outputs(input_items, protocol="responses", start_idx=tool_vision_start_idx)
             streamed_any = False
 
             async def _on_resp_text(delta: str) -> None:
@@ -3458,6 +3526,8 @@ class AgentOrchestrator:
                         metrics_acc=metrics_acc,
                         thinking_sink=thinking_sink,
                         max_steps=max_steps,
+                        workflow_domain=workflow_domain,
+                        micro_fast=micro_fast,
                     )
                 raise
 
@@ -3506,36 +3576,17 @@ class AgentOrchestrator:
                         continue
                 completed_normally = True
                 break
+            batch_r: list[tuple[str, str, dict[str, Any]]] = []
             for ci, call in enumerate(calls):
                 tname = str(call.get("name") or "")
                 try:
                     targs = json.loads(call.get("arguments") or "{}")
                 except ValueError:
                     targs = {}
-                detail = _format_tool_detail(tname, targs)
-                cid = str(call.get("call_id") or f"resp_{_step}_{ci}")
-                await emit({"type": "tool_start", "id": cid, "tool": tname, "detail": detail, "args": targs})
-                tc0 = time.perf_counter()
-                try:
-                    result = await executor.execute(tname, targs)
-                    ok = bool(result.get("ok", True))
-                except Exception as exc:
-                    result = {"ok": False, "error": str(exc)}
-                    ok = False
-                tdur = round(time.perf_counter() - tc0, 2)
-                summary = json.dumps(result, ensure_ascii=False)[:240]
-                ev_item: dict[str, Any] = {"tool": tname, "ok": ok, "detail": detail, "duration_sec": tdur, "summary": summary}
-                if not ok:
-                    ev_item["error"] = str(result.get("error") or summary)[:1500]
-                tool_events.append(ev_item)
-                await emit({"type": "tool_end", "id": cid, "tool": tname, "ok": ok, "detail": detail, "duration_sec": tdur, "summary": summary})
-                input_items.append(
-                    {
-                        "type": "function_call_output",
-                        "call_id": call.get("call_id") or tname,
-                        "output": json.dumps(result, ensure_ascii=False)[:12000],
-                    }
-                )
+                batch_r.append((str(call.get("call_id") or f"resp_{_step}_{ci}"), tname, targs))
+            res_r = await self._execute_tool_batch(batch_r, executor=executor, emit=emit, tool_events=tool_events)
+            for call, (_, tname, _), result in zip(calls, batch_r, res_r):
+                input_items.append({"type": "function_call_output", "call_id": call.get("call_id") or tname, "output": json.dumps(result, ensure_ascii=False)[:12000]})
             vision_imgs = executor.pop_pending_vision_images()
             if vision_imgs:
                 labels = "、".join(lbl for _, lbl in vision_imgs)
@@ -3641,6 +3692,8 @@ class AgentOrchestrator:
         metrics_acc: TurnMetricsAccumulator | None = None,
         thinking_sink: list[str] | None = None,
         max_steps: int = 16,
+        workflow_domain: str = "",
+        micro_fast: bool = False,
     ) -> str:
         adapter = AnthropicAPIAdapter(api_key=api_key, base_url=base_url, model=model)
         messages: list[dict[str, Any]] = []
@@ -3667,7 +3720,7 @@ class AgentOrchestrator:
         _append_anthropic_msg("user", build_anthropic_user_content(enriched_prompt, attached_images))
         tool_vision_start_idx = len(messages)
 
-        active_tools = get_tool_schemas(read_only=read_only, allow_studio=executor.allow_studio) or None
+        active_tools = get_tool_schemas(read_only=read_only, allow_studio=executor.allow_studio, workflow_domain=workflow_domain, micro_fast=micro_fast) or None
         final_text = ""
         completed_normally = False
         loop_t0 = time.perf_counter()
@@ -3735,34 +3788,12 @@ class AgentOrchestrator:
                         continue
                 completed_normally = True
                 break
-            tool_results: list[dict[str, Any]] = []
-            for ci, tu in enumerate(tool_uses):
-                tname = str(tu.get("name") or "")
-                targs = tu.get("input") or {}
-                detail = _format_tool_detail(tname, targs)
-                cid = str(tu.get("id") or f"ant_{_step}_{ci}")
-                await emit({"type": "tool_start", "id": cid, "tool": tname, "detail": detail, "args": targs})
-                tc0 = time.perf_counter()
-                try:
-                    result = await executor.execute(tname, targs)
-                    ok = bool(result.get("ok", True))
-                except Exception as exc:
-                    result = {"ok": False, "error": str(exc)}
-                    ok = False
-                tdur = round(time.perf_counter() - tc0, 2)
-                summary = json.dumps(result, ensure_ascii=False)[:240]
-                ev_item: dict[str, Any] = {"tool": tname, "ok": ok, "detail": detail, "duration_sec": tdur, "summary": summary}
-                if not ok:
-                    ev_item["error"] = str(result.get("error") or summary)[:1500]
-                tool_events.append(ev_item)
-                await emit({"type": "tool_end", "id": cid, "tool": tname, "ok": ok, "detail": detail, "duration_sec": tdur, "summary": summary})
-                tool_results.append(
-                    {
-                        "type": "tool_result",
-                        "tool_use_id": tu.get("id") or tname,
-                        "content": json.dumps(result, ensure_ascii=False)[:12000],
-                    }
-                )
+            batch_a = [(str(tu.get("id") or f"ant_{_step}_{ci}"), str(tu.get("name") or ""), tu.get("input") or {}) for ci, tu in enumerate(tool_uses)]
+            res_a = await self._execute_tool_batch(batch_a, executor=executor, emit=emit, tool_events=tool_events)
+            tool_results: list[dict[str, Any]] = [
+                {"type": "tool_result", "tool_use_id": tu.get("id") or tname, "content": json.dumps(result, ensure_ascii=False)[:12000]}
+                for tu, (_, tname, _), result in zip(tool_uses, batch_a, res_a)
+            ]
             vision_imgs = executor.pop_pending_vision_images()
             if vision_imgs:
                 labels = "、".join(lbl for _, lbl in vision_imgs)
