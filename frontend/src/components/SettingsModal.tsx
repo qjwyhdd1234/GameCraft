@@ -770,7 +770,7 @@ export const SettingsModal: React.FC<Props> = ({
         <nav className="settings-nav">
           <div className="settings-nav-title">
             <span>工作台设置</span>
-            <span className="model-badge-mini">v{localUpdState?.currentVersion || "1.0.10"}</span>
+            <span className="model-badge-mini">v{localUpdState?.currentVersion || "0.10"}</span>
           </div>
 
           <div className="settings-nav-search">
