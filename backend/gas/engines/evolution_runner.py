@@ -468,6 +468,8 @@ class EvolutionRunner:
                         ("backend.tests.test_engine_adapters", "backend/tests/test_engine_adapters.py"),
                         ("backend.tests.test_modeling_open_cloud", "backend/tests/test_modeling_open_cloud.py"),
                         ("backend.tests.test_voice_realtime", "backend/tests/test_voice_realtime.py"),
+                        ("backend.tests.test_voice_navigation", "backend/tests/test_voice_navigation.py"),
+                        ("backend.tests.test_voice_session", "backend/tests/test_voice_session.py"),
                         ("backend.tests.test_updater", "backend/tests/test_updater.py"),
                     ) if (self.project_root / rel).is_file()
                 ]

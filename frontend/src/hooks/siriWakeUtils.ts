@@ -1,3 +1,5 @@
+import { concatInt16 } from "./onboardingMic";
+
 export type WakePresetId = "jarvi" | "steve" | "gamecraft";
 export const WAKE_WORD_PRESETS: Record<WakePresetId, { label: string; short: string; words: string[] }> = {
   jarvi: { label: "贾维 · Jarvi", short: "贾维 / Jarvi", words: ["贾维", "嘿贾维", "你好贾维", "Jarvi", "Hey Jarvi", "Hi Jarvi"] },
@@ -22,6 +24,10 @@ export function matchClientWakeWord(text: string, wakeWords?: string[]): { match
   const raw = (text || "").trim();
   if (!raw) return null;
   const list = (wakeWords && wakeWords.length ? wakeWords : DEFAULT_WAKE_WORDS).map((w) => w.trim()).filter(Boolean);
+  if (list.includes("贾维")) {
+    const alias = raw.match(/^(?:嘿|黑|你好)?[\s,，]*(?:假为|甲为|佳为|嘉为|家为)[\s,，。!！]*(?=请|帮我|打开|关闭|切换|看看|展开|进入|调出)/);
+    if (alias) return { matched: "贾维", remainder: raw.slice(alias[0].length).trim() };
+  }
   const cands: Array<{ nw: string; orig: string }> = [];
   const seen = new Set<string>();
   const add = (nw: string, orig: string) => { if (nw && !seen.has(nw)) { seen.add(nw); cands.push({ nw, orig }); } };
@@ -38,13 +44,14 @@ export function matchClientWakeWord(text: string, wakeWords?: string[]): { match
   if (!nf) return null;
   for (const { nw, orig } of cands) {
     if (nf === nw) return { matched: orig, remainder: "" };
-    if (nf.startsWith(nw)) {
-      const idx = cleaned.toLowerCase().indexOf(nw.slice(0, Math.min(2, nw.length)));
-      const rem = idx >= 0 ? cleaned.slice(idx + nw.length).replace(/^[\s,，。！？!?、:：]+/, "").trim() : nf.slice(nw.length);
-      return { matched: orig, remainder: rem };
-    }
     const pos = nf.indexOf(nw);
-    if (pos > 0 && pos <= 2 && nf.length <= nw.length + 18) return { matched: orig, remainder: nf.slice(pos + nw.length).trim() };
+    if (pos < 0 || pos > 2 || (pos > 0 && nf.length > nw.length + 18)) continue;
+    // Normalized offsets skip spaces and punctuation, e.g. "Hey Jarvi, Open My File".
+    let end = 0, consumed = 0;
+    while (end < cleaned.length && consumed < pos + nw.length) {
+      consumed += normWakeText(cleaned[end++]).length;
+    }
+    return { matched: orig, remainder: cleaned.slice(end).replace(/^[\s,，。！？!?、:：]+/, "").trim() };
   }
   return null;
 }
@@ -103,84 +110,192 @@ export interface StandbyHandle { stop: () => void; }
 
 export async function createStandbyListener(opts: {
   getWakeWords: () => string[];
+  localModelReady?: boolean;
   downsample: (f32: Float32Array, sr: number) => Int16Array;
   onLevel: (lvl: number) => void;
   onWake: (remainder: string) => void;
+  onError?: (message: string) => void;
 }): Promise<StandbyHandle> {
   if (!navigator.mediaDevices?.getUserMedia) throw new Error("当前环境不支持麦克风采集");
+  const AC = window.AudioContext || (window as any).webkitAudioContext;
+  if (!AC) throw new Error("当前环境不支持音频采集");
   const stream = await navigator.mediaDevices.getUserMedia({
     audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 },
   });
   let alive = true;
-  let useVadProbe = false;
+  let ctx: AudioContext | undefined;
+  let source: MediaStreamAudioSourceNode | undefined;
+  let proc: ScriptProcessorNode | undefined;
+  let gain: GainNode | undefined;
   let recog: any = null;
-  const SR = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
-  if (SR) {
-    const launchSR = () => {
-      if (!alive) return;
-      try {
-        const rec = new SR();
-        rec.lang = "zh-CN"; rec.continuous = true; rec.interimResults = true;
-        rec.onresult = (ev: any) => {
-          if (!alive) return;
-          for (let i = ev.resultIndex; i < ev.results.length; i++) {
-            const txt = String(ev.results[i]?.[0]?.transcript || "").trim();
-            const wm = matchClientWakeWord(txt, opts.getWakeWords());
-            if (wm) { alive = false; opts.onWake(wm.remainder); return; }
-          }
-        };
-        rec.onerror = (ev: any) => {
-          const err = String(ev?.error || "");
-          if (err === "network" || err === "service-not-allowed" || err === "not-allowed") useVadProbe = true;
-        };
-        rec.onend = () => { if (alive && !useVadProbe) setTimeout(launchSR, 350); };
-        recog = rec; rec.start();
-      } catch { useVadProbe = true; }
-    };
-    launchSR();
-  } else { useVadProbe = true; }
+  let request: AbortController | undefined;
+  let probeTimer: ReturnType<typeof setTimeout> | undefined;
+  let queued: Int16Array | undefined;
+  let chunks: Int16Array[] = [];
+  let lastError = "", lastErrorAt = 0;
 
-  const ctx = new AudioContext();
-  const srcNode = ctx.createMediaStreamSource(stream);
-  const proc = ctx.createScriptProcessor(4096, 1, 1);
-  let chunks: Int16Array[] = []; let speechMs = 0, silMs = 0, probing = false, lastEmit = 0;
-  proc.onaudioprocess = (ev) => {
+  function stopRecognition() {
+    const rec = recog;
+    if (!rec) return;
+    recog = null;
+    rec.onresult = rec.onend = rec.onerror = null;
+    try { rec.abort ? rec.abort() : rec.stop(); } catch {}
+  }
+
+  function stop() {
     if (!alive) return;
-    const f32 = ev.inputBuffer.getChannelData(0);
-    let sum = 0; for (let i = 0; i < f32.length; i++) sum += f32[i] * f32[i];
-    const rms = Math.sqrt(sum / f32.length);
+    alive = false;
+    stopRecognition();
+    clearTimeout(probeTimer);
+    request?.abort();
+    queued = undefined;
+    chunks = [];
+    if (proc) proc.onaudioprocess = null;
+    for (const node of [source, proc, gain]) {
+      try { node?.disconnect(); } catch {}
+    }
+    for (const track of stream.getTracks()) {
+      try { track.stop(); } catch {}
+    }
+    try { void ctx?.close().catch(() => {}); } catch {}
+  }
+
+  function wake(remainder: string) {
+    if (!alive) return;
+    stop();
+    opts.onWake(remainder);
+  }
+
+  function report(message: string) {
     const now = performance.now();
-    if (now - lastEmit > 180) { lastEmit = now; opts.onLevel(Math.min(1, rms * 5)); }
-    if (!useVadProbe || probing) return;
-    const frameMs = (f32.length / ctx.sampleRate) * 1000;
-    if (rms > 0.022) {
-      speechMs += frameMs; silMs = 0; chunks.push(opts.downsample(f32, ctx.sampleRate));
-      if (speechMs > 2800) { chunks = chunks.slice(-16); speechMs = 1500; }
-    } else if (speechMs > 0) {
-      silMs += frameMs; chunks.push(opts.downsample(f32, ctx.sampleRate));
-      if (silMs >= 520) {
-        const totalLen = chunks.reduce((a, b) => a + b.length, 0); const capMs = speechMs;
-        const merged = new Int16Array(totalLen); let off = 0;
-        for (const c of chunks) { merged.set(c, off); off += c.length; }
-        chunks = []; speechMs = 0; silMs = 0;
-        if (capMs >= 320 && totalLen >= 2400) {
-          probing = true;
-          fetch("/api/voice-live/wake-probe", { method: "POST", body: merged.buffer })
-            .then((r) => r.json()).then((d) => { if (alive && d?.woke) { alive = false; opts.onWake(d.remainder || ""); } })
-            .catch(() => {}).finally(() => { probing = false; });
+    if (!alive || (message === lastError && now - lastErrorAt < 10000)) return;
+    lastError = message;
+    lastErrorAt = now;
+    opts.onError?.(message);
+  }
+
+  async function probe(pcm: Int16Array) {
+    // Keep capturing during recognition, with only one pending utterance.
+    if (request) { queued = pcm; return; }
+    const controller = request = new AbortController();
+    probeTimer = setTimeout(() => {
+      controller.abort();
+      report("唤醒检测超时");
+    }, 12000);
+    try {
+      const response = await fetch("/api/voice-live/wake-probe", {
+        method: "POST", body: pcm.buffer as ArrayBuffer, signal: controller.signal,
+      });
+      const data = await response.json();
+      if (!alive || controller.signal.aborted) return;
+      const error = data?.asrError || data?.error;
+      if (!response.ok || data?.ok === false || error || data?.asrReady === false ||
+          data?.asrBackend === "local_model_missing" || data?.asrBackend === "none") {
+        report(String(error || data?.detail || data?.message ||
+          (response.ok ? "本地语音识别未就绪，请检查语音模型" : `唤醒检测失败（HTTP ${response.status}）`)));
+      } else if (data?.woke === true) {
+        wake(String(data.remainder || "").trim());
+      } else if (data?.woke !== false) {
+        report("唤醒检测返回了无效结果");
+      }
+    } catch (e) {
+      if (!controller.signal.aborted) report(`唤醒检测失败：${formatMicError(e)}`);
+    } finally {
+      clearTimeout(probeTimer);
+      request = undefined;
+      const next = queued;
+      queued = undefined;
+      if (alive && next) void probe(next);
+    }
+  }
+
+  try {
+    ctx = new AC() as AudioContext;
+    if (ctx.state === "suspended" || String(ctx.state) === "interrupted") {
+      // WebView can leave resume() pending indefinitely without a user gesture.
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([ctx.resume(), new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error("音频采集未启动，请点击麦克风重试")), 3000);
+        })]);
+      } finally { clearTimeout(timer); }
+    }
+    const rate = ctx.sampleRate;
+    source = ctx.createMediaStreamSource(stream);
+    proc = ctx.createScriptProcessor(2048, 1, 1);
+    gain = ctx.createGain();
+    gain.gain.value = 0;
+
+    // Always run local VAD. Some WebViews expose SR but never emit results or errors.
+    let speechMs = 0, silenceMs = 0, clipMs = 0, lastEmit = 0;
+    proc.onaudioprocess = (ev) => {
+      if (!alive) return;
+      const input = ev.inputBuffer.getChannelData(0);
+      let sum = 0;
+      for (let i = 0; i < input.length; i++) sum += input[i] * input[i];
+      const rms = Math.sqrt(sum / input.length);
+      const now = performance.now();
+      if (now - lastEmit >= 180) {
+        lastEmit = now;
+        opts.onLevel(Math.min(1, rms * 14));
+        if (!alive) return;
+      }
+      const frameMs = input.length / rate * 1000;
+      chunks.push(opts.downsample(input, rate));
+      if (rms >= 0.007) {
+        speechMs += frameMs;
+        silenceMs = 0;
+      } else if (!speechMs) {
+        // Keep a short lead-in for quiet initial consonants.
+        if (chunks.length > Math.ceil(240 / frameMs)) chunks.shift();
+        return;
+      } else {
+        silenceMs += frameMs;
+      }
+      clipMs += frameMs;
+      if (silenceMs < 340 && clipMs < 6000) return;
+      // Flush long speech intact instead of discarding its wake word.
+      if (speechMs >= 120) void probe(concatInt16(chunks));
+      chunks = [];
+      speechMs = silenceMs = clipMs = 0;
+    };
+    source.connect(proc);
+    proc.connect(gain);
+    gain.connect(ctx.destination);
+  } catch (e) {
+    stop();
+    throw e;
+  }
+
+  // Browser recognition is optional and must not use a remote recognition service.
+  const SR = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
+  // Prefer the bundled recognizer. Starting two recognizers can split a single
+  // wake + command and some embedded browsers expose an unusable native API.
+  if (!opts.localModelReady && SR) {
+    try {
+      const rec = new SR();
+      if ("processLocally" in rec) {
+        rec.processLocally = true;
+        if (rec.processLocally === true) {
+          recog = rec;
+          rec.lang = "zh-CN";
+          rec.continuous = true;
+          rec.interimResults = false;
+          rec.onresult = (ev: any) => {
+            if (!alive || recog !== rec) return;
+            const parts: string[] = [];
+            for (let i = ev.resultIndex; i < ev.results.length; i++) {
+              if (ev.results[i].isFinal === false) break;
+              parts.push(ev.results[i][0]?.transcript || "");
+            }
+            const match = matchClientWakeWord(parts.join(" "), opts.getWakeWords());
+            if (match) wake(match.remainder);
+          };
+          rec.onerror = rec.onend = stopRecognition;
+          rec.start();
         }
       }
-    }
-  };
-  const gain = ctx.createGain(); gain.gain.value = 0;
-  srcNode.connect(proc); proc.connect(gain); gain.connect(ctx.destination);
-  return {
-    stop: () => {
-      alive = false;
-      try { recog?.stop(); } catch {}
-      try { proc.disconnect(); } catch {}
-      try { ctx.close(); } catch {}
-      stream.getTracks().forEach((t) => { try { t.stop(); } catch {} });
-    },
-  };
+    } catch { stopRecognition(); }
+  }
+  return { stop };
 }

@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useState } from "react";
 
-type WorkbenchTab = "map" | "playable" | "workbench" | "multi" | "m4";
+export type WorkbenchTab = "map" | "playable" | "workbench" | "multi" | "m4";
 
 async function apiJson(url: string, init?: RequestInit): Promise<any> {
   const res = await fetch(url, {
@@ -10,8 +10,11 @@ async function apiJson(url: string, init?: RequestInit): Promise<any> {
   return res.json();
 }
 
-export const CreatorWorkbenchPane: React.FC<{ onClose: () => void }> = ({ onClose }) => {
-  const [tab, setTab] = useState<WorkbenchTab>("map");
+export const CreatorWorkbenchPane: React.FC<{
+  tab: WorkbenchTab;
+  onTabChange: (tab: WorkbenchTab) => void;
+  onClose: () => void;
+}> = ({ tab, onTabChange, onClose }) => {
   const [statusMsg, setStatusMsg] = useState<string>("");
   const [lastJson, setLastJson] = useState<string>("");
 
@@ -92,7 +95,8 @@ export const CreatorWorkbenchPane: React.FC<{ onClose: () => void }> = ({ onClos
   const tabBtn = (id: WorkbenchTab, label: string) => (
     <button
       key={id}
-      onClick={() => setTab(id)}
+      onClick={() => onTabChange(id)}
+      aria-pressed={tab === id}
       style={{
         padding: "6px 12px",
         borderRadius: 8,

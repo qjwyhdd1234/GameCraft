@@ -10259,9 +10259,13 @@ body,
   display: flex;
   justify-content: center;
   align-items: flex-start;
-  z-index: 125;
+  z-index: 31;
   pointer-events: none;
   -webkit-app-region: no-drag;
+  user-select: none;
+}
+.di-anchor.is-foreground {
+  z-index: 1201;
 }
 .di-cluster {
   display: inline-flex;
@@ -13195,7 +13199,7 @@ a:focus {
 }
 
 @media (max-width: 820px) {
-  .topbar-center .di-shell:not(.is-open) {
+  .di-anchor .di-shell:not(.is-open) {
     display: none;
   }
   .tb-chat-tools-clip {
@@ -13394,7 +13398,25 @@ html.is-macos .qpt-err-badge {
 
 
 /* Compact two-row Dynamic Island voice & task briefing capsule */
+.di-cluster:has(.di-voice-capsule) {
+  position: relative;
+}
+.di-voice-diagnostics {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  opacity: .86;
+}
 .di-voice-capsule {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 50%;
+  transform: translateX(-50%);
+  width: min(360px, calc(100vw - 24px));
+  pointer-events: auto;
+  box-sizing: border-box;
   display: flex;
   flex-direction: column;
   gap: 3px;
@@ -13463,7 +13485,7 @@ html.is-macos .qpt-err-badge {
   font-size: 12px;
   line-height: 1.38;
   display: -webkit-box;
-  -webkit-line-clamp: 2;
+  -webkit-line-clamp: 3;
   -webkit-box-orient: vertical;
   overflow: hidden;
   word-break: break-word;

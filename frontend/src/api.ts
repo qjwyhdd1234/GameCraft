@@ -910,6 +910,7 @@ export const api = {
     }),
 
   // Built-In Dual-Engine Native Realtime Voice
+  prepareVoice: () => req<{ ok: boolean }>("/api/voice-live/prepare", { method: "POST" }),
   getVoiceLiveStatus: () => req<{ ok: boolean } & VoiceLiveStatus>("/api/voice-live/status"),
   updateVoiceLiveConfig: (patch: Partial<VoiceLiveSettings>) =>
     req<{ ok: boolean } & VoiceLiveStatus>("/api/voice-live/config", {

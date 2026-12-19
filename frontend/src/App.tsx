@@ -23,6 +23,7 @@ import type { DreamcraftDragItem } from "./dragBridge";
 import { BoardCanvasPane } from "./components/BoardCanvasPane";
 import { BuildsDrawer } from "./components/BuildsDrawer";
 import { ChatPane } from "./components/ChatPane";
+import type { WorkbenchTab } from "./components/CreatorWorkbenchPane";
 import { CockpitAccountPopover } from "./components/CockpitAccountPopover";
 const CommandPalette = lazy(() => import("./components/CommandPalette").then((m) => ({ default: m.CommandPalette })));
 const DiffReviewPane = lazy(() => import("./components/DiffReviewPane").then((m) => ({ default: m.DiffReviewPane })));
@@ -88,6 +89,8 @@ import type {
 
 type RightTab = "spatial" | "canvas";
 type DrawerTab = "diff" | "files" | "builds" | "workflow" | null;
+const settingsTabs = ["models", "voice", "knowledge", "viewport", "toolchain", "workflow", "workspaces", "system", "shortcuts", "general"] as const;
+type SettingsTab = typeof settingsTabs[number];
 type ThemePref = "system" | "light" | "dark";
 
 export default function App() {
@@ -237,7 +240,7 @@ export default function App() {
   }, []);
   const [winMaximized, setWinMaximized] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
-  const [settingsInitTab, setSettingsInitTab] = useState<"models" | "knowledge" | "general" | "workspaces" | "shortcuts">("models");
+  const [settingsInitTab, setSettingsInitTab] = useState<SettingsTab>("models");
   const [updaterState, setUpdaterState] = useState<UpdaterState | null>(null);
   const [proxyStatus, setProxyStatus] = useState<NetworkProxyStatus | null>(null);
   const [showProxyPopover, setShowProxyPopover] = useState(false);
@@ -264,7 +267,7 @@ export default function App() {
   const [toastMsg, setToastMsg] = useState("");
   const [pendingEvoProposal, setPendingEvoProposal] = useState<EvolutionProposalItem | null>(null);
   const [showEvolutionConsole, setShowEvolutionConsole] = useState(false);
-  const [showCreatorWorkbench, setShowCreatorWorkbench] = useState(false);
+  const [creatorTab, setCreatorTab] = useState<WorkbenchTab | null>(null);
   const [showSplash, setShowSplash] = useState(true);
   const [showOnboarding, setShowOnboarding] = useState(false);
   const [splashKey, setSplashKey] = useState(0);
@@ -545,6 +548,20 @@ export default function App() {
     onToast: (m) => showToast(m),
   });
 
+  const dismissNavigationOverlays = () => {
+    setCreatorTab(null);
+    setShowSettings(false);
+    setShowEvolutionConsole(false);
+    setShowMapWizard(false);
+    setShowAdvancedStatus(false);
+    setCmdOpen(false);
+    setShowProxyPopover(false);
+    setShowMcpPopover(false);
+    setShowFleetPopover(false);
+    setShowUsagePopover(false);
+    setShowBrandMenu(false);
+  };
+
   useControlPlane({
     uiState: {
       projectId: activeSession?.id || null,
@@ -552,6 +569,10 @@ export default function App() {
       theme: document.documentElement.dataset.theme || "dark",
       openPanels: [
         ...(showSettings ? ["settings"] : []),
+        ...(creatorTab ? ["creator_workbench", `creator_workbench:${creatorTab}`] : []),
+        ...(showAdvancedStatus ? ["voice_panel"] : []),
+        ...(showMapWizard ? ["map_wizard"] : []),
+        ...(cmdOpen ? ["command_palette"] : []),
         ...(showEvolutionConsole ? ["evolution"] : []),
         ...(sidebarOpen ? ["sidebar"] : []),
         ...(drawerTab ? [`drawer:${drawerTab}`] : []),
@@ -572,19 +593,57 @@ export default function App() {
         showToast(String(pl.message));
         return { ok: true };
       }
-      if (a === "ui.navigate" && pl.tab) {
-        setRightTab(pl.tab);
+      if (a === "ui.navigate") {
+        if (!["spatial", "canvas", "design", "assets", "tuner"].includes(pl.tab)) {
+          return { ok: false, error: "未知画面" };
+        }
+        dismissNavigationOverlays();
+        navigateWorkbench(pl.tab === "canvas" ? "design" : pl.tab);
         return { ok: true, tab: pl.tab };
       }
       if (a === "ui.toggle_panel") {
-        const panel = String(pl.panel || "");
-        const force = typeof pl.open === "boolean" ? pl.open : undefined;
-        if (panel === "settings") setShowSettings((v) => (force ?? !v));
-        else if (panel === "evolution") setShowEvolutionConsole((v) => (force ?? !v));
-        else if (panel === "sidebar") setSidebarOpen((v) => (force ?? !v));
-        else if (panel === "map_wizard") setShowMapWizard((v) => (force ?? !v));
-        else if (panel === "drawer") setDrawerTab(pl.tab ?? null);
-        return { ok: true, panel };
+        const { panel, open, tab } = pl;
+        if (open !== undefined && typeof open !== "boolean") return { ok: false, error: "面板状态无效" };
+        if (panel === "creator_workbench") {
+          if (tab !== undefined && !["map", "playable", "workbench", "multi", "m4"].includes(tab)) {
+            return { ok: false, error: "未知创作工作台页面" };
+          }
+          const next = (open ?? (tab !== undefined || !creatorTab)) ? tab ?? creatorTab ?? "map" : null;
+          if (next) dismissNavigationOverlays();
+          setCreatorTab(next);
+          return { ok: true, panel, open: !!next, tab: next };
+        }
+        if (panel === "drawer") {
+          if (tab != null && !["diff", "files", "builds", "workflow"].includes(tab)) {
+            return { ok: false, error: "未知抽屉页面" };
+          }
+          if (open && !tab) return { ok: false, error: "缺少抽屉页面" };
+          if (open === false || !tab) {
+            if (!tab || tab === drawerTab) setDrawerTab(null);
+          } else {
+            if (tab === "workflow" && !activeSession) return { ok: false, error: "没有活动会话" };
+            dismissNavigationOverlays();
+            if (rightPaneCollapsed) setRightCollapsedSmooth(false);
+            setDrawerTab(tab);
+          }
+          return { ok: true, panel, open: open ?? !!tab, tab };
+        }
+        if (tab !== undefined) return { ok: false, error: "该面板不支持子页" };
+        const panels = new Map<string, [boolean, (value: boolean) => void]>([
+          ["settings", [showSettings, setShowSettings]],
+          ["evolution", [showEvolutionConsole, setShowEvolutionConsole]],
+          ["sidebar", [sidebarOpen, setSidebarOpen]],
+          ["map_wizard", [showMapWizard, setShowMapWizard]],
+          ["voice_panel", [showAdvancedStatus, setShowAdvancedStatus]],
+          ["command_palette", [cmdOpen, setCmdOpen]],
+        ]);
+        const target = panels.get(panel);
+        if (!target) return { ok: false, error: "未知面板" };
+        const next = open ?? !target[0];
+        if (next && panel === "settings" && !config) return { ok: false, error: "设置尚未就绪" };
+        if (next) dismissNavigationOverlays();
+        target[1](next);
+        return { ok: true, panel, open: next };
       }
       if (a === "ui.set_theme" && (pl.theme === "dark" || pl.theme === "light" || pl.theme === "system")) {
         await handleSaveTheme(pl.theme);
@@ -597,35 +656,35 @@ export default function App() {
         return { ok: true };
       }
       if (a === "ui.open_settings_tab") {
-        const valid = ["models", "knowledge", "general", "workspaces", "shortcuts"] as const;
-        const tab = valid.includes(pl.tab) ? pl.tab : "models";
-        setSettingsInitTab(tab);
-        setShowSettings(true);
-        return { ok: true, tab };
+        if (!settingsTabs.includes(pl.tab)) return { ok: false, error: "未知设置页面" };
+        if (!config) return { ok: false, error: "设置尚未就绪" };
+        dismissNavigationOverlays();
+        openSettingsTab(pl.tab);
+        return { ok: true, tab: pl.tab };
       }
       if (a === "ui.switch_project" && pl?.project_id) {
         const pid = String(pl.project_id);
-        setConfig((prev) => (prev ? { ...prev, activeProjectId: pid } : prev));
-        api.getConfig().then(setConfig).catch(() => {});
+        const updated = await api.getConfig();
+        if (updated.activeProjectId !== pid) return { ok: false, error: "项目切换尚未确认" };
+        setConfig(updated);
         showToast("已通过语音切换项目");
         return { ok: true, project_id: pid };
       }
       if (a === "ui.switch_session" && pl?.session_id) {
         const sid = String(pl.session_id);
         const curPid = activeProjectIdRef.current;
-        if (curPid) {
-          try {
-            const res = await api.listSessions(curPid);
-            const list = res.sessions || [];
-            setSessions(list);
-            const found = list.find((s) => s.id === sid);
-            if (found) setActiveSession(found);
-          } catch {}
-        }
+        if (!curPid) return { ok: false, error: "没有活动项目" };
+        const { sessions } = await api.listSessions(curPid);
+        const found = sessions.find((s) => s.id === sid);
+        if (!found || curPid !== activeProjectIdRef.current) return { ok: false, error: "当前项目中未找到会话" };
+        setSessions(sessions);
+        setActiveSession(found);
         showToast("已通过语音切换会话");
         return { ok: true, session_id: sid };
       }
       if (a === "ui.set_left_view" && (pl.mode === "unified" || pl.mode === "gemini_web")) {
+        dismissNavigationOverlays();
+        setMaximizeWorkbench(false);
         setLeftViewMode(pl.mode);
         return { ok: true, mode: pl.mode };
       }
@@ -1111,19 +1170,15 @@ export default function App() {
     };
   }, []);
 
-  const navigateWorkbench = (tab: "spatial" | "design" | "assets" | "diff" | "files") => {
+  const navigateWorkbench = (tab: "spatial" | "design" | "assets" | "tuner" | "diff" | "files") => {
     if (rightPaneCollapsed) setRightCollapsedSmooth(false);
     if (tab === "spatial") {
       setDrawerTab(null);
       setRightTab("spatial");
-    } else if (tab === "design") {
+    } else if (tab === "design" || tab === "assets" || tab === "tuner") {
       setDrawerTab(null);
-      setCanvasKind("design");
+      setCanvasKind(tab === "assets" ? "asset" : tab);
       setActive3dModelPath(null);
-      setRightTab("canvas");
-    } else if (tab === "assets") {
-      setDrawerTab(null);
-      setCanvasKind("asset");
       setRightTab("canvas");
     } else if (tab === "diff") {
       setDrawerTab("diff");
@@ -1904,7 +1959,7 @@ export default function App() {
     }
   };
 
-  const openSettingsTab = (tab: "models" | "knowledge" | "general" | "workspaces" | "shortcuts" = "models") => {
+  const openSettingsTab = (tab: SettingsTab = "models") => {
     setSettingsInitTab(tab);
     setShowSettings(true);
   };
@@ -2663,8 +2718,8 @@ export default function App() {
           </div>
 
           <button
-            className={`btn btn-ghost btn-icon sm ${showCreatorWorkbench ? "is-open" : ""}`}
-            onClick={() => setShowCreatorWorkbench((v) => !v)}
+            className={`btn btn-ghost btn-icon sm ${creatorTab ? "is-open" : ""}`}
+            onClick={() => setCreatorTab((v) => v ? null : "map")}
             title="GameCraft 创作工作台（地图 / 可玩手感 / 建模特效 / 多引擎 / M4 创意卡）"
             style={{ fontSize: 14 }}
           >
@@ -2755,6 +2810,8 @@ export default function App() {
                 mcpStatus={mcpGatewayStatus}
                 overlayOpen={
                   showSettings ||
+                  !!creatorTab ||
+                  showEvolutionConsole ||
                   cmdOpen ||
                   showMapWizard ||
                   showMcpPopover ||
@@ -3389,6 +3446,7 @@ export default function App() {
 
       {showSettings && config && (
         <SettingsModal
+          key={settingsInitTab}
           config={config}
           initialTab={settingsInitTab}
           updaterState={updaterState}
@@ -3440,9 +3498,9 @@ export default function App() {
         />
       )}
 
-      {showCreatorWorkbench && (
+      {creatorTab && (
         <Suspense fallback={null}>
-          <CreatorWorkbenchPane onClose={() => setShowCreatorWorkbench(false)} />
+          <CreatorWorkbenchPane tab={creatorTab} onTabChange={setCreatorTab} onClose={() => setCreatorTab(null)} />
         </Suspense>
       )}
       {showEvolutionConsole && (

@@ -248,7 +248,7 @@ VOICE_MCP_TOOL_SPECS: list[dict[str, Any]] = [
                     "enum": ["get_state", "ui.set_theme", "ui.apply_overlay", "ui.toggle_overlay", "ui.remove_overlay", "ui.set_layout", "ui.open_settings_tab", "ui.navigate", "ui.toggle_panel", "ui.set_left_view", "ui.switch_project", "ui.switch_session", "ui.replay_onboarding", "ui.onboarding_step", "ui.onboarding_next", "ui.onboarding_finish", "ui.toast", "ui.reload"],
                     "description": "Control action to execute on the MyCraft app.",
                 },
-                "payload": {"type": "object", "description": "Action parameters (e.g. {panel:'settings', open:true} or {tab:'spatial'})."},
+                "payload": {"type": "object", "description": "ui.toggle_panel: {panel:'creator_workbench',open:true,tab:'map'|'playable'|'workbench'|'multi'|'m4'}, voice_panel (no mic), sidebar, drawer (diff/files/builds/workflow). ui.navigate: tab spatial/design/assets/tuner. ui.open_settings_tab: tab models/voice/knowledge/viewport/toolchain/workflow/workspaces/system/shortcuts."},
             },
             "required": ["action"],
         },
@@ -2393,6 +2393,17 @@ class VoiceAdapterEngine:
         self.mcp_gateway = mcp_gateway
         self.engine_registry = engine_registry
 
+    async def _confirmed_ui(self, action: str, payload: dict[str, Any]) -> dict[str, Any]:
+        res = await self.control_plane.dispatch_command(action, payload, wait_ack=True, source="voice")
+        ack = res.get("result")
+        ok = (res.get("ok") is True and not res.get("ackTimeout")
+              and isinstance(ack, dict) and ack.get("ok") is True)
+        error = res.get("error") or (ack.get("error") if isinstance(ack, dict) else None)
+        return {
+            "ok": ok, "mode": "sync", "result": res,
+            "spokenSummary": "已为你完成界面操作。" if ok else f"界面操作未确认：{error or '未收到有效回执'}",
+        }
+
     async def _tool_control_ui(self, params: dict[str, Any]) -> dict[str, Any]:
         cp = self.control_plane
         if cp is None:
@@ -2415,23 +2426,22 @@ class VoiceAdapterEngine:
             try:
                 if action == "ui.apply_overlay":
                     entry = mgr.save_overlay(overlay_id=oid, kind="css", content=str(payload.get("css") or payload.get("content") or ""), title=str(payload.get("title") or oid), enabled=bool(payload.get("enabled", True)))
-                    await cp.dispatch_command("ui.reload_overlays", {}, wait_ack=False, source="voice")
-                    return {"ok": True, "mode": "sync", "overlay": entry, "spokenSummary": f"已瞬间应用样式外挂「{entry.get('title') or oid}」。"}
-                if action == "ui.toggle_overlay":
+                    summary = f"已瞬间应用样式外挂「{entry.get('title') or oid}」。"
+                elif action == "ui.toggle_overlay":
                     en = bool(payload.get("enabled", True))
                     entry = mgr.toggle_overlay(oid, en)
-                    await cp.dispatch_command("ui.reload_overlays", {}, wait_ack=False, source="voice")
-                    return {"ok": True, "mode": "sync", "overlay": entry, "spokenSummary": f"已{'启用' if en else '停用'}样式外挂「{oid}」。"}
-                res = mgr.delete_overlay(oid)
-                await cp.dispatch_command("ui.reload_overlays", {}, wait_ack=False, source="voice")
-                return {"ok": True, "mode": "sync", "result": res, "spokenSummary": f"已移除样式外挂「{oid}」。"}
+                    summary = f"已{'启用' if en else '停用'}样式外挂「{oid}」。"
+                else:
+                    entry = mgr.delete_overlay(oid)
+                    summary = f"已移除样式外挂「{oid}」。"
+                confirmed = await self._confirmed_ui("ui.reload_overlays", {})
+                if not confirmed["ok"]:
+                    return confirmed
+                key = "result" if action == "ui.remove_overlay" else "overlay"
+                return {"ok": True, "mode": "sync", key: entry, "spokenSummary": summary}
             except Exception as exc:
                 return {"ok": False, "mode": "sync", "spokenSummary": f"样式外挂操作失败：{exc}"}
-        res = await cp.dispatch_command(action=action, payload=payload, wait_ack=True, source="voice")
-        return {
-            "ok": bool(res.get("ok")), "mode": "sync", "result": res,
-            "spokenSummary": "已为你完成界面操作。" if res.get("ok") else f"界面操作未能执行：{res.get('error', '')}",
-        }
+        return await self._confirmed_ui(action, payload)
 
     async def _tool_evolve(self, params: dict[str, Any]) -> dict[str, Any]:
         cp, runner = self.control_plane, self.evolution_runner

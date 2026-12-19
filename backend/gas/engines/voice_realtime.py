@@ -30,6 +30,7 @@ directly driving Milestone 1's `VoiceAdapterEngine` (9 semantic primitives + Pro
 from __future__ import annotations
 
 import asyncio
+import threading
 import base64
 from collections import deque
 import io
@@ -54,6 +55,7 @@ from ..config import APP_DATA_DIR, ConfigStore
 from .proxy import create_async_http_client, resolve_proxy_settings
 from .voice_adapter import ENGINE_NEUTRAL_TOOLS, VOICE_MCP_TOOL_SPECS, VoiceAdapterEngine
 from .voice_intent_engine import sanitize_spoken_summary
+from .voice_navigation import match_navigation
 
 BroadcastFn = Callable[[dict[str, Any]], Awaitable[None]]
 
@@ -145,6 +147,12 @@ def match_wake_word(text: str, wake_words: list[str] | None = None) -> tuple[str
     if not raw:
         return None
     words = [str(w).strip() for w in (wake_words or DEFAULT_WAKE_WORDS) if str(w).strip()] or list(DEFAULT_WAKE_WORDS)
+    # SenseVoice may transcribe “嘿贾维” as “黑甲为”. Ambiguous syllables
+    # require an explicit action, and must respect the selected wake name.
+    if "贾维" in words:
+        alias = re.match(r"^(?:嘿|黑|你好)?[\s,，]*(?:假为|甲为|佳为|嘉为|家为)[\s,，。!！]*(?=请|帮我|打开|关闭|切换|看看|展开|进入|调出)", raw)
+        if alias:
+            return ("贾维", raw[alias.end():].strip())
     cands: list[tuple[str, str]] = []
     seen_nw: set[str] = set()
     def _add(nw: str, orig: str) -> None:
@@ -254,6 +262,11 @@ def _match_local_ui_control(text: str) -> tuple[str, dict[str, Any]] | None:
     t = (text or "").strip()
     if not t:
         return None
+    hit = match_navigation(t)
+    if hit:
+        return hit
+    if re.search(r"(别|不要|不用|不许|不能|不想|先不|不需要|并非).{0,5}(打开|关|切|改|进入|展开|显示|收起)", t):
+        return None
     if re.search(r"(打开|开启|恢复).{0,4}(语音播报|播报|朗读|语音回复|声音)|^(开声|读出来|说话吧)$", t):
         return ("voice.set_tts", {"enabled": True})
     if re.search(r"(关闭|关掉|停止).{0,4}(语音播报|播报|朗读|语音回复|声音)|^(静音|仅文字|只看文字|闭嘴|别说话|别读了)$", t):
@@ -286,25 +299,6 @@ def _match_local_ui_control(text: str) -> tuple[str, dict[str, Any]] | None:
         return ("ui.set_left_view", {"mode": "gemini_web"})
     if re.search(r"(关闭|关掉|退出).{0,4}(网页伴侣|Gemini\s*网页)|(回到|切回).{0,4}(统一对话|主对话)", t, re.I):
         return ("ui.set_left_view", {"mode": "unified"})
-    return None
-    if re.search(r"(浅色|亮色|白色|白天|日间|light\s*mode|light\s*theme)", t, re.IGNORECASE) and re.search(r"(界面|主题|模式|背景|颜色|调成|切|换|变|light)", t, re.IGNORECASE):
-        return ("ui.set_theme", {"theme": "light"})
-    if re.search(r"(深色|暗色|黑色|夜间|黑夜|dark\s*mode|dark\s*theme)", t, re.IGNORECASE) and re.search(r"(界面|主题|模式|背景|颜色|调成|切|换|变|dark)", t, re.IGNORECASE):
-        return ("ui.set_theme", {"theme": "dark"})
-    if re.search(r"(跟随系统|系统主题|system\s*theme)", t, re.IGNORECASE):
-        return ("ui.set_theme", {"theme": "system"})
-    if re.search(r"(打开|开启|进入|看下|看看).{0,4}(设置|偏好|配置)", t):
-        return ("ui.toggle_panel", {"panel": "settings", "open": True})
-    if re.search(r"(关闭|关掉|退出).{0,4}(设置|偏好|配置)", t):
-        return ("ui.toggle_panel", {"panel": "settings", "open": False})
-    if re.search(r"(打开|开启|进入|看下|看看).{0,4}(进化控制台|自进化|进化面板)", t):
-        return ("ui.toggle_panel", {"panel": "evolution", "open": True})
-    if re.search(r"(关闭|关掉|退出).{0,4}(进化控制台|自进化|进化面板)", t):
-        return ("ui.toggle_panel", {"panel": "evolution", "open": False})
-    if re.search(r"(收起|折叠|隐藏|关掉).{0,4}(右侧|右边|右栏|工作台)", t):
-        return ("ui.set_layout", {"rightPaneCollapsed": True})
-    if re.search(r"(展开|打开|显示).{0,4}(右侧|右边|右栏|工作台)", t):
-        return ("ui.set_layout", {"rightPaneCollapsed": False})
     return None
 
 
@@ -449,10 +443,12 @@ class VoiceRealtimeEngine:
         self._owner_embedding: list[float] | None = self._load_voiceprint()
 
         # Lazy-loaded sherpa-onnx engines
+        self._asr_lock = threading.Lock()
         self._sherpa_asr: Any = None
         self._sherpa_spk: Any = None
         self._sherpa_vad: Any = None
         self._tts_epoch: int = 0
+        self._tts_task: asyncio.Task | None = None
         self._download_state: dict[str, Any] = {
             "downloading": False,
             "stage": "",
@@ -616,7 +612,7 @@ class VoiceRealtimeEngine:
             "availableLiveModels": list(VALID_LIVE_MODELS),
             "keyCount": st_settings.get("keyCount", 0),
             "activeKeyIndex": (self._active_key_idx % max(1, st_settings.get("keyCount", 1))) + 1 if st_settings.get("keyCount", 0) > 0 else 0,
-            "activeLiveModel": self._active_live_model or st_settings.get("liveModel", ""),
+            "activeLiveModel": self._active_live_model if eff_gate == "hot_duplex" else "",
             "fallbackNotice": notice,
         }
 
@@ -816,8 +812,7 @@ class VoiceRealtimeEngine:
             return None
 
     def _is_speech_chunk(self, pcm_bytes: bytes, rms: float) -> bool:
-        if rms < 0.008:
-            return False
+        # Feed trailing silence as well so Silero can reset between utterances.
         vad = self._ensure_silero_vad()
         if vad is None:
             return rms >= 0.016
@@ -827,11 +822,15 @@ class VoiceRealtimeEngine:
             detected = bool(vad.is_speech_detected())
             while not vad.empty():
                 vad.pop()
-            return detected
+            return detected and rms >= 0.008
         except Exception:
             return rms >= 0.016
 
     def _ensure_sensevoice(self) -> Any:
+        with self._asr_lock:
+            return self._load_sensevoice()
+
+    def _load_sensevoice(self) -> Any:
         if self._sherpa_asr is not None:
             return self._sherpa_asr
         paths = self._model_paths()
@@ -870,6 +869,9 @@ class VoiceRealtimeEngine:
         self._last_asr_error = ""
         if self._model_paths()["asr_model"].is_file():
             txt, emo = await asyncio.to_thread(self._transcribe_local_sync, pcm_bytes)
+            if not txt and self._sherpa_asr is None:
+                self._last_asr_error = "本地语音模型加载失败，请在语音设置中检查模型文件。"
+                return ("", "", "local_model_unavailable")
             return (txt, emo, "sensevoice_local" if txt else "sensevoice_empty")
 
         if not allow_cloud_fallback:
@@ -990,6 +992,12 @@ class VoiceRealtimeEngine:
                 }
 
         # Instant hard-stop / undo / choice hot-paths when forced (PTT) or hot-turn
+        if not _BYSTANDER_HINT_RE.search(text) and not re.search(r"(不要|先不|别|不想|不用|不能|是否|能否|[?？])", text):
+            if _OBJECT_IDEA_RE.search(text) or re.fullmatch(r"(?:预览\s*[ABC]|取消预览|再[亮暗暖冷]一点|更[亮暗暖冷]一点|确认提交|撤销(?:刚才的修改)?|停止)[。！! ]*", text, re.I):
+                parsed = self._heuristic_route(text)
+                if parsed["route"] in ("refine_proposal", "explore_intent", "steer_or_stop"):
+                    return {"decision": "execute", "confidence": 0.98, **parsed, "source": "local_scene"}
+
         if force_addressed:
             route = self._heuristic_route(text)
             return {
@@ -1229,6 +1237,8 @@ class VoiceRealtimeEngine:
         ui_hit = _match_local_ui_control(text)
         if (route == "ui_control" or ui_hit) and ui_hit:
             ui_action, ui_payload = ui_hit
+            if ui_action == "voice.stop":
+                return {"ok": True, "mode": "sync", "voiceStop": True, "spokenSummary": "已停止收音。"}
             if ui_action == "voice.set_tts":
                 en = bool(ui_payload.get("enabled"))
                 await self.update_settings({"ttsEnabled": en})
@@ -1374,9 +1384,7 @@ class VoiceRealtimeEngine:
         if send_ws:
             await send_ws({"type": "reply", "spokenSummary": spoken, "result": res, "verdict": verdict})
             if self.get_settings().get("ttsEnabled", False) and spoken:
-                mp3_b64 = await self.synthesize_edge_tts_b64(spoken)
-                if mp3_b64:
-                    await send_ws({"type": "tts_audio", "mime": "audio/mpeg", "data": mp3_b64, "text": spoken})
+                self._queue_tts(spoken, send_ws)
 
         await self._emit_ui({"type": "voice_live_status", "live": self.status()})
         return {"decision": "execute", "spokenSummary": spoken, "result": res, "verdict": verdict}
@@ -1398,6 +1406,28 @@ class VoiceRealtimeEngine:
     # ------------------------------------------------------------------
     # Edge-TTS Neural Voice Synthesis (Zero-Cost, <300ms, CN+EN Bilingual)
     # ------------------------------------------------------------------
+    def _cancel_tts(self) -> None:
+        self._tts_epoch += 1
+        if self._tts_task and not self._tts_task.done():
+            self._tts_task.cancel()
+        self._tts_task = None
+
+    def _queue_tts(self, spoken: str, send_ws: Any) -> None:
+        # Keep receiving microphone and interruption events during synthesis.
+        self._cancel_tts()
+        epoch = self._tts_epoch
+
+        async def speak() -> None:
+            try:
+                audio = await self.synthesize_edge_tts_b64(spoken)
+                if audio and epoch == self._tts_epoch and not self.voice_adapter.external_voice_active():
+                    await send_ws({"type": "tts_audio", "mime": "audio/mpeg", "data": audio, "text": spoken})
+            except Exception:
+                # The reply is already visible. The client may have disconnected.
+                return
+
+        self._tts_task = asyncio.create_task(speak())
+
     async def synthesize_edge_tts_b64(self, text: str) -> str:
         clean = sanitize_spoken_summary(text, max_chars=120)
         if not clean:
@@ -1430,6 +1460,8 @@ class VoiceRealtimeEngine:
         text, _, backend = await self.transcribe_pcm(pcm16, allow_cloud_fallback=allow_fb)
         clean = (text or "").strip()
         wm = match_wake_word(clean, self.get_settings().get("wakeWords")) if clean else None
+        if not clean and self._last_asr_error:
+            return {"ok": False, "woke": False, "error": self._last_asr_error, "asrBackend": backend}
         return {"ok": True, "text": clean, "woke": bool(wm), "wakeWord": wm[0] if wm else "", "remainder": wm[1] if wm else "", "asrBackend": backend, "cloudFallback": allow_fb}
 
     async def onboarding_listen_pcm(self, pcm16: bytes, *, phase: str = "pick_name", expected_name: str = "") -> dict[str, Any]:
@@ -1445,7 +1477,8 @@ class VoiceRealtimeEngine:
         self._listening = True
         settings = self.get_settings()
         engine = settings["engine"]
-        self._gate_state = "hot_duplex" if engine == "gemini_live" else "guarding"
+        self._active_live_model = ""
+        self._gate_state = "connecting" if engine == "gemini_live" and settings["hasGeminiKey"] else "guarding"
         self._hot_until = 0.0
         await self._emit_ui({"type": "voice_live_status", "live": self.status()})
 
@@ -1456,6 +1489,9 @@ class VoiceRealtimeEngine:
             elif engine == "gemini_live" and settings["hasGeminiKey"]:
                 await self._run_gemini_live_bridge(websocket, settings)
             else:
+                if engine == "gemini_live":
+                    await websocket.send_json({"type": "live_fallback", "model": "local_hybrid",
+                                               "message": "没有可用的 Gemini 配置，已改用本地语音。"})
                 await self._run_local_hybrid_bridge(websocket, settings)
         except Exception as exc:
             try:
@@ -1465,6 +1501,7 @@ class VoiceRealtimeEngine:
         finally:
             self._active_sessions = max(0, self._active_sessions - 1)
             if self._active_sessions == 0:
+                self._cancel_tts()
                 self._listening = False
                 self._speaking = False
                 self._gate_state = "idle"
@@ -1685,7 +1722,9 @@ class VoiceRealtimeEngine:
             return True
         if route == "refine_proposal" and choice != "none" and len(text) <= 18 and not _COMMIT_RE.search(text):
             return True
-        if route == "capability_qa":
+        if route in ("capability_qa", "ui_control"):
+            return True
+        if route in ("refine_proposal", "explore_intent") and verdict.get("source") == "local_scene":
             return True
         if route == "accept_suggestion":
             return True
@@ -1758,7 +1797,7 @@ class VoiceRealtimeEngine:
             "2. 用户说出模糊感觉（如不够梦幻、太冷清、想加好玩互动）时，先调用 `gamecraft_voice_explore_intent` 在画布铺出 A/B/C 方案，用 1~2 句自然口语引导用户边看边挑。\n"
             "3. 用户要调光影、改大小、切视图、急停、撤回或确认时，直接调对应 `gamecraft_voice_*` 工具；口播回复严格控制在 1~2 句轻松自然的中文，绝不念文件路径、代码或 JSON。\n"
             "4. 当用户要找大地图里的建筑/部件（如“酒馆里的吧台”）、建模切部位（“开始制作腿部细节/看头部/看背面”）、荧光轮廓选区（“圈出这个/扩大一圈/把1和2合并/清除选区”）、回到刚才那个，或指挥镜头旋转/推拉/360度环绕/进禅模式时，直接调用 `gamecraft_voice_direct_view` 对应参数完成丝滑运镜与选区。"
-            "\n5. 你同时也是 MyCraft 的语音总管：当用户要求操控本软件界面（切换深浅主题 ui.set_theme、瞬间改色调/字体/圆角样式外挂 ui.apply_overlay、开关/删除样式外挂、调整分栏布局 ui.set_layout、开关设置/进化控制台/侧边栏/切换视图/刷新）时，直接调用 `gamecraft_voice_control_ui` 实现毫秒级免刷新生效；当用户要求扫描本机模型、授权自进化、改造/升级本软件自身功能或界面、确认/取消升级方案、或撤回上一次自进化改动时，直接调用 `gamecraft_voice_evolve`。\n6. 当用户要求切换项目/会话、创建或回档检查点、执行脚本/3D模型/防外挂安全/多屏UI质检、管理后台 Worker 或增删改规则库/知识库时，直接调用 `gamecraft_voice_workspace`；当用户要求检查/下载/重启软件更新、代理测速或切节点、切换 AI 模型引擎、开关 MCP 外网隧道或中断全部后台操作时，直接调用 `gamecraft_voice_system`。"
+            "\n5. 你同时也是 GameCraft 的语音总管：当用户要求操控本软件界面（切换深浅主题 ui.set_theme、瞬间改色调/字体/圆角样式外挂 ui.apply_overlay、开关/删除样式外挂、调整分栏布局 ui.set_layout、开关设置/进化控制台/侧边栏/切换视图/刷新）时，直接调用 `gamecraft_voice_control_ui`，等待返回成功后再确认。打开地图编辑器或建模工作台使用 ui.toggle_panel，payload 中 panel=creator_workbench，open=true，tab 分别为 map 或 workbench。打开语音设置使用 ui.open_settings_tab，tab=voice。不要把应用内导航当成需要系统权限的操作。当用户要求扫描本机模型、授权自进化、改造/升级本软件自身功能或界面、确认/取消升级方案、或撤回上一次自进化改动时，直接调用 `gamecraft_voice_evolve`。\n6. 当用户要求切换项目/会话、创建或回档检查点、执行脚本/3D模型/防外挂安全/多屏UI质检、管理后台 Worker 或增删改规则库/知识库时，直接调用 `gamecraft_voice_workspace`；当用户要求检查/下载/重启软件更新、代理测速或切节点、切换 AI 模型引擎、开关 MCP 外网隧道或中断全部后台操作时，直接调用 `gamecraft_voice_system`。"
         )
         return fn_decls, system_inst
 
@@ -1857,6 +1896,7 @@ class VoiceRealtimeEngine:
         preferred = str(settings.get("liveModel") or VALID_LIVE_MODELS[0])
         candidates = self._iter_live_candidates(preferred)
         if not candidates:
+            await send_ws({"type": "live_fallback", "model": "local_hybrid", "message": "暂无可用的 Live 连接，已改用本地语音。"})
             return None
 
         proxy_cfg = resolve_proxy_settings(self.config_store.load().get("network"))
@@ -1868,17 +1908,21 @@ class VoiceRealtimeEngine:
 
         last_err = ""
         tried = 0
+        # Bound initial connection time across models. Do not accumulate a series of six-second waits.
+        deadline = time.monotonic() + 8.0
         max_tries = max(12, len(VALID_LIVE_MODELS) * 2)
         for kidx, api_key, model in candidates:
             if self._model_cooldowns.get(model, 0.0) > time.monotonic():
                 continue
             tried += 1
-            if tried > max_tries:
+            remaining = deadline - time.monotonic()
+            if tried > max_tries or remaining < 0.2:
                 break
+            ws_live = None
             try:
                 if model == "gemini-live-duplex-1":
-                    ws_live, inter_id = await self._connect_live_interactions_duplex(
-                        api_key, base, model, use_proxy
+                    ws_live, inter_id = await asyncio.wait_for(
+                        self._connect_live_interactions_duplex(api_key, base, model, use_proxy), remaining
                     )
                     proto = "interactions"
                 else:
@@ -1888,11 +1932,14 @@ class VoiceRealtimeEngine:
                     ws_live = await websockets.connect(
                         live_url,
                         proxy=use_proxy,
-                        open_timeout=6,
+                        open_timeout=min(4.0, remaining),
                         max_size=8 * 1024 * 1024,
                     )
                     await ws_live.send(json.dumps(setup_msg))
-                    await asyncio.wait_for(ws_live.recv(), timeout=6.0)
+                    ack = json.loads(await asyncio.wait_for(ws_live.recv(), timeout=max(0.1, min(4.0, deadline - time.monotonic()))))
+                    if not isinstance(ack, dict) or "error" in ack or not isinstance(ack.get("setupComplete"), dict):
+                        code = (ack.get("error") or {}).get("code") if isinstance(ack, dict) and isinstance(ack.get("error"), dict) else ""
+                        raise RuntimeError(f"Live setup failed {code}")
                     inter_id = ""
                     proto = "bidi"
 
@@ -1908,7 +1955,11 @@ class VoiceRealtimeEngine:
                     except Exception:
                         pass
                 return (ws_live, proto, model, kidx, inter_id)
-            except Exception as exc:
+            except (Exception, asyncio.CancelledError) as exc:
+                if ws_live is not None:
+                    await self._close_live_ws(ws_live, "bidi")
+                if isinstance(exc, asyncio.CancelledError):
+                    raise
                 last_err = str(exc)
                 low_err = last_err.lower()
                 if _is_rate_limit_error(exc):
@@ -1919,7 +1970,7 @@ class VoiceRealtimeEngine:
                     self._key_cooldowns[(kidx, model)] = time.monotonic() + 45.0
                 continue
 
-        self._fallback_notice = f"云端 Live 暂不可用（{last_err[:60]}），已无感切回本地零额度语音"
+        self._fallback_notice = "云端 Live 连接未就绪，已改用本地语音。请检查模型及网络设置。"
         self._fallback_notice_ts = time.time()
         try:
             await send_ws({"type": "live_fallback", "message": self._fallback_notice, "model": "local_hybrid"})
@@ -1968,7 +2019,7 @@ class VoiceRealtimeEngine:
                     json.dumps(
                         {
                             "realtimeInput": {
-                                "mediaChunks": [{"mimeType": "image/jpeg", "data": b64}]
+                                "video": {"mimeType": "image/jpeg", "data": b64}
                             }
                         }
                     )
@@ -1984,7 +2035,7 @@ class VoiceRealtimeEngine:
             await ws_live.send(json.dumps({"event_type": "input.audio.append", "data": b64}))
         else:
             await ws_live.send(
-                json.dumps({"realtimeInput": {"mediaChunks": [{"mimeType": "audio/pcm;rate=16000", "data": b64}]}})
+                json.dumps({"realtimeInput": {"audio": {"mimeType": "audio/pcm;rate=16000", "data": b64}}})
             )
 
     async def _send_live_text_turn(self, ws_live: Any, proto: str, text: str) -> bool:
@@ -2037,9 +2088,7 @@ class VoiceRealtimeEngine:
             }
         )
         if settings.get("ttsEnabled", False) and spoken:
-            mp3_b64 = await self.synthesize_edge_tts_b64(spoken)
-            if mp3_b64:
-                await send_ws({"type": "tts_audio", "mime": "audio/mpeg", "data": mp3_b64, "text": spoken})
+            self._queue_tts(spoken, send_ws)
         await self._emit_ui({"type": "voice_live_status", "live": self.status()})
         return res
 
@@ -2221,6 +2270,7 @@ class VoiceRealtimeEngine:
         silence_frames = 0
         speech_frames = 0
         ptt_active = False
+        client_awake = False  # Per-socket, expires when the client returns to standby.
         listen_mode = settings.get("listenMode", "always_on")
 
         gws: Any = None
@@ -2392,7 +2442,7 @@ class VoiceRealtimeEngine:
                 await self._emit_ui({"type": "voice_live_status", "live": self.status()})
                 return
 
-            if self._gate_state == "guarding" and settings.get("wakeWordEnabled", True) and not force_addressed:
+            if self._gate_state == "guarding" and settings.get("wakeWordEnabled", True) and not (client_awake or force_addressed):
                 wm = match_wake_word(clean, settings.get("wakeWords"))
                 if not wm:
                     self._last_transcript["decision"] = "ignore"
@@ -2408,7 +2458,7 @@ class VoiceRealtimeEngine:
                     await _send({"type": "reply", "spokenSummary": "我在听，请说…", "decision": "execute"})
                     return
                 clean, force_addressed = remainder, True
-            elif self._gate_state == "hot_duplex" and settings.get("wakeWordEnabled", True):
+            elif (client_awake or self._gate_state == "hot_duplex") and settings.get("wakeWordEnabled", True):
                 slp = match_sleep_word(clean)
                 if slp:
                     await _send({"type": "sleep_triggered", "reason": "voice_sleep_word", "phrase": slp})
@@ -2466,18 +2516,19 @@ class VoiceRealtimeEngine:
             in_speech = False
             silence_frames = 0
             speech_frames = 0
-            if len(raw) < 9600:
+            if len(raw) < 4800:
                 return
             if self.voice_adapter.external_voice_active():
                 await _send({"type": "yielded", "reason": "external_voice_active"})
                 return
             speaker, sim = await self.identify_speaker(raw)
             if self._owner_embedding and speaker != "owner" and not force_addressed:
+                await _send({"type": "asr_empty"})
                 return
             text, emotion, _ = await self.transcribe_pcm(raw)
             if text:
                 await _handle_guarded_utterance(text, speaker, sim, emotion, force_addressed, opening_pcm=raw)
-            elif self._last_asr_error:
+            else:
                 await _send({"type": "asr_empty", "error": self._last_asr_error})
 
         hot_pre_roll: deque[bytes] = deque(maxlen=4)
@@ -2558,9 +2609,9 @@ class VoiceRealtimeEngine:
                     elif in_speech:
                         pcm_buf.extend(raw_bytes)
                         silence_frames += 1
-                        if silence_frames >= 7:
-                            await _send({"type": "vad", "speaking": False})
-                            if speech_frames >= 3:
+                        if silence_frames >= 4:
+                            await _send({"type": "vad", "speaking": False, "discarded": speech_frames < 2})
+                            if speech_frames >= 2:
                                 await _flush_guarded_pcm(force_addressed=False)
                             else:
                                 pcm_buf.clear()
@@ -2581,7 +2632,7 @@ class VoiceRealtimeEngine:
                     await _send({"type": "pong", "gateState": self._gate_state})
                 elif mtype == "barge_in":
                     self._speaking = False
-                    self._tts_epoch += 1
+                    self._cancel_tts()
                 elif mtype == "close_hot":
                     await _close_hot_live("manual_close")
                 elif mtype == "ptt_start":
@@ -2593,6 +2644,13 @@ class VoiceRealtimeEngine:
                     await _flush_guarded_pcm(force_addressed=True)
                 elif mtype == "set_listen_mode":
                     listen_mode = str(data.get("listenMode") or "always_on")
+                elif mtype == "voice_awake":
+                    if client_awake or self.voice_adapter.external_voice_active():
+                        continue
+                    client_awake = True
+                    remainder = str(data.get("text") or "").strip()
+                    if remainder:
+                        await _handle_guarded_utterance(remainder, "owner", 1.0, "", True)
                 elif mtype == "text_sim":
                     speaker = str(data.get("speaker") or "owner")
                     sim_text = str(data.get("text") or "")
@@ -2628,10 +2686,13 @@ class VoiceRealtimeEngine:
         silence_frames = 0
         speech_frames = 0
         ptt_active = False
+        client_awake = False  # Per-socket, expires when the client returns to standby.
         listen_mode = settings.get("listenMode", "always_on")
 
         async def _send(msg: dict[str, Any]) -> None:
             await websocket.send_json(msg)
+
+        pre_roll: deque[bytes] = deque(maxlen=2)
 
         async def _flush_utterance(force_addressed: bool) -> None:
             nonlocal pcm_buf, in_speech, silence_frames, speech_frames
@@ -2640,7 +2701,7 @@ class VoiceRealtimeEngine:
             in_speech = False
             silence_frames = 0
             speech_frames = 0
-            if len(raw) < 9600:  # < 0.3s
+            if len(raw) < 4800:  # 150 ms at 16 kHz
                 return
             if self.voice_adapter.external_voice_active():
                 await _send({"type": "yielded", "reason": "external_voice_active"})
@@ -2649,8 +2710,10 @@ class VoiceRealtimeEngine:
             speaker, sim = await self.identify_speaker(raw)
             text, emotion, asr_backend = await self.transcribe_pcm(raw)
             if not text:
-                if self._last_asr_error:
-                    await _send({"type": "asr_empty", "error": self._last_asr_error})
+                await _send({"type": "asr_empty", "error": self._last_asr_error})
+                return
+            if speaker == "owner" and settings.get("wakeWordEnabled", True) and match_sleep_word(text) and not _match_local_ui_control(text):
+                await _send({"type": "sleep_triggered", "reason": "voice_sleep_word"})
                 return
             await self.process_local_utterance(
                 text=text,
@@ -2680,9 +2743,12 @@ class VoiceRealtimeEngine:
                             await _flush_utterance(force_addressed=True)
                     continue
 
-                # Always-on adaptive VAD endpointing (threshold 0.016, hangover ~750ms)
-                if rms >= 0.016:
+                # 100 ms PCM packets, two packets of pre-roll and 400 ms endpoint silence.
+                if rms >= 0.012:
                     if not in_speech:
+                        for chunk in pre_roll:
+                            pcm_buf.extend(chunk)
+                        pre_roll.clear()
                         in_speech = True
                         speech_frames = 0
                         silence_frames = 0
@@ -2695,13 +2761,15 @@ class VoiceRealtimeEngine:
                 elif in_speech:
                     pcm_buf.extend(raw_bytes)
                     silence_frames += 1
-                    if silence_frames >= 7:  # ~700ms silence -> end of utterance
-                        await _send({"type": "vad", "speaking": False})
-                        if speech_frames >= 3:
+                    if silence_frames >= 4:
+                        await _send({"type": "vad", "speaking": False, "discarded": speech_frames < 2})
+                        if speech_frames >= 2:
                             await _flush_utterance(force_addressed=False)
                         else:
                             pcm_buf.clear()
                             in_speech = False
+                else:
+                    pre_roll.append(raw_bytes)
                 continue
 
             # JSON control frame
@@ -2717,7 +2785,7 @@ class VoiceRealtimeEngine:
                 await _send({"type": "pong"})
             elif mtype == "barge_in":
                 self._speaking = False
-                self._tts_epoch += 1
+                self._cancel_tts()
             elif mtype == "ptt_start":
                 listen_mode = "push_to_talk"
                 ptt_active = True
@@ -2727,6 +2795,12 @@ class VoiceRealtimeEngine:
                 await _flush_utterance(force_addressed=True)
             elif mtype == "set_listen_mode":
                 listen_mode = str(data.get("listenMode") or "always_on")
+            elif mtype == "voice_awake":
+                if client_awake or self.voice_adapter.external_voice_active():
+                    continue
+                client_awake = True
+                if data.get("text"):
+                    await self.process_local_utterance(text=str(data["text"]), force_addressed=True, send_ws=_send)
             elif mtype == "text_sim":
                 # Allows instant testing / text-hybrid fallback through the EXACT same Zero-Mode Gate!
                 await self.process_local_utterance(
@@ -2747,10 +2821,12 @@ class VoiceRealtimeEngine:
 
         conn_res = await self._connect_with_key_rotation(settings, _send)
         if not conn_res:
+            self._gate_state = "guarding"
             await self._run_local_hybrid_bridge(websocket, settings)
             return
 
         gws, proto, active_model, kidx, _inter_id = conn_res
+        self._gate_state = "hot_duplex"
         try:
             await websocket.send_json(
                 {
@@ -2780,7 +2856,12 @@ class VoiceRealtimeEngine:
                             data = json.loads(msg["text"])
                         except ValueError:
                             continue
-                        if data.get("type") == "text_sim" and data.get("text"):
+                        if data.get("type") in ("voice_awake", "text_sim") and data.get("text"):
+                            if self.voice_adapter.external_voice_active():
+                                continue
+                            if _match_local_ui_control(str(data["text"])):
+                                await self.process_local_utterance(text=str(data["text"]), force_addressed=True, send_ws=_send)
+                                continue
                             sim_text = str(data["text"])
                             await self._maybe_push_live_viewport_frame(gws, proto, settings, force=True)
                             await websocket.send_json(
@@ -2791,6 +2872,8 @@ class VoiceRealtimeEngine:
                             else:
                                 verdict = await self.evaluate_ambient_gate(sim_text, force_addressed=True)
                                 await self._send_local_spoken_reply(sim_text, verdict, settings, websocket.send_json, fast_lane=True)
+                        elif data.get("type") == "barge_in":
+                            self._cancel_tts()
                         elif data.get("type") == "ping":
                             await websocket.send_json({"type": "pong"})
 
@@ -2819,7 +2902,10 @@ class VoiceRealtimeEngine:
             done, pending = await asyncio.wait({t1, t2}, return_when=asyncio.FIRST_COMPLETED)
             for p in pending:
                 p.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
             for d in done:
+                if d.cancelled():
+                    continue
                 exc = d.exception()
                 if exc and not isinstance(exc, asyncio.CancelledError):
                     if _is_rate_limit_error(exc):

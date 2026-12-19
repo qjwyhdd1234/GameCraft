@@ -60,6 +60,10 @@ export interface NativeVoiceController {
   enrollingSec: number;
   lastTranscript: VoiceLiveTranscript | null;
   aiTranscript: string;
+  connectedModel: string;
+  voiceNotice: string;
+  responseMs: number | null;
+  waitingForReply: boolean;
   error: string;
   start: () => Promise<void>;
   stop: () => void;
@@ -99,8 +103,6 @@ export function useNativeVoice(opts: {
   const liveStatusRef = useRef(liveStatus);
   liveStatusRef.current = liveStatus;
   const [connecting, setConnecting] = useState(false);
-  activeRef.current = active;
-  connectingRef.current = connecting;
   const [micLevel, setMicLevel] = useState(0);
   const [vadSpeaking, setVadSpeaking] = useState(false);
   const [aiSpeaking, setAiSpeaking] = useState(false);
@@ -112,6 +114,25 @@ export function useNativeVoice(opts: {
   const [lastTranscript, setLastTranscript] = useState<VoiceLiveTranscript | null>(null);
   const [aiTranscript, setAiTranscript] = useState("");
   const [error, setError] = useState("");
+  const [connectedModel, setConnectedModel] = useState("");
+  const [voiceNotice, setVoiceNotice] = useState("");
+  const [responseMs, setResponseMs] = useState<number | null>(null);
+  const [waitingForReply, setWaitingForReply] = useState(false);
+  const turnStart = useRef<number | null>(null);
+  const standbyId = useRef(0);
+  const pttDown = useRef(false);
+  const beginTurn = useCallback(() => {
+    turnStart.current = performance.now();
+    setWaitingForReply(true);
+    setResponseMs(null);
+  }, []);
+  const finishTurn = useCallback(() => {
+    if (turnStart.current !== null) {
+      setResponseMs(Math.round(performance.now() - turnStart.current));
+      turnStart.current = null;
+    }
+    setWaitingForReply(false);
+  }, []);
 
   const wsRef = useRef<WebSocket | null>(null);
   const sessionGenRef = useRef<number>(0);
@@ -130,7 +151,6 @@ export function useNativeVoice(opts: {
   const ttsEnabledRef = useRef<boolean>(false);
   const autoStartedRef = useRef<boolean>(false);
   const manualStoppedRef = useRef<boolean>(false);
-  const lastThemeCmdAtRef = useRef<number>(0);
   const liveInputBufRef = useRef<string>("");
   ttsEnabledRef.current = Boolean(liveStatus?.settings?.ttsEnabled);
 
@@ -221,6 +241,7 @@ export function useNativeVoice(opts: {
 
   const stopStandbyOnly = useCallback(() => {
     if (sleepTimerRef.current !== null) { window.clearTimeout(sleepTimerRef.current); sleepTimerRef.current = null; }
+    standbyId.current += 1;
     standbyRef.current = false;
     setStandby(false);
     try { standbyHandleRef.current?.stop(); } catch {}
@@ -260,6 +281,12 @@ export function useNativeVoice(opts: {
     setConnecting(false);
     setMicLevel(0);
     setVadSpeaking(false);
+    turnStart.current = null;
+    setWaitingForReply(false);
+    setConnectedModel("");
+    setVoiceNotice("");
+    liveInputBufRef.current = "";
+    pttDown.current = false;
     setGateState("idle");
     setHotRemainingSec(0);
     setPttHeld(false);
@@ -270,9 +297,22 @@ export function useNativeVoice(opts: {
 
   const stop = useCallback(() => {
     manualStoppedRef.current = true;
+    pendingWakeCmdRef.current = "";
+    setLastTranscript(null);
+    setAiTranscript("");
     stopStandbyOnly();
     stopActiveOnly();
   }, [stopStandbyOnly, stopActiveOnly]);
+
+  useEffect(() => {
+    unmountedRef.current = false;
+    return () => {
+      unmountedRef.current = true;
+      if (sleepTimerRef.current !== null) window.clearTimeout(sleepTimerRef.current);
+      stopStandbyOnly();
+      stopActiveOnly();
+    };
+  }, [stopActiveOnly, stopStandbyOnly]);
 
   // Smooth 1s UI countdown while in 20s Gemini 4 Live hot-duplex window
   useEffect(() => {
@@ -287,7 +327,9 @@ export function useNativeVoice(opts: {
   useEffect(() => {
     if (!liveStatus?.yieldedToExternal) return;
     const extName = liveStatus.externalClientName || "外部总控";
-    if (active) {
+    if (active || connecting) {
+      pendingWakeCmdRef.current = "";
+      autoStartedRef.current = false;
       stopActiveOnly();
       stopStandbyOnly();
       setGateState("yielded");
@@ -297,17 +339,17 @@ export function useNativeVoice(opts: {
       setGateState("yielded");
       onToast(`外部语音（${extName}）已连入，内置唤醒待机已自动让麦`);
     }
-  }, [liveStatus?.yieldedToExternal, liveStatus?.externalClientName, active, standby, stopActiveOnly, stopStandbyOnly, onToast]);
+  }, [liveStatus?.yieldedToExternal, liveStatus?.externalClientName, active, connecting, standby, stopActiveOnly, stopStandbyOnly, onToast]);
 
   const start = useCallback(async () => {
     if (activeRef.current || connectingRef.current) return;
     stopStandbyOnly();
     manualStoppedRef.current = false;
-    connectingRef.current = true;
     if (suppressedRef.current) {
       onToastRef.current("当前有外部语音软件在线，内置麦已自动退让（断开外部语音即可启用内置麦）");
       return;
     }
+    connectingRef.current = true;
     setError("");
     setLastTranscript(null);
     setAiTranscript("");
@@ -338,14 +380,37 @@ export function useNativeVoice(opts: {
       ws.binaryType = "arraybuffer";
       wsRef.current = ws;
 
+      const captureError = (reason: string) => {
+        if (sessionGenRef.current !== gen || unmountedRef.current || wsRef.current !== ws) return;
+        stop();
+        setError(reason);
+        onToastRef.current(reason);
+      };
       ws.onopen = () => {
         if (unmountedRef.current || gen !== sessionGenRef.current || wsRef.current !== ws) { try { ws.close(); } catch {} return; }
         setConnecting(false);
         activeRef.current = true;
-      connectingRef.current = false;
-      setActive(true);
-        const ctx = new AudioContext();
-        audioCtxRef.current = ctx;
+        connectingRef.current = false;
+        setActive(true);
+        setGateState(liveStatusRef.current?.settings?.engine === "gemini_live" ? "connecting" : "guarding");
+        let ctx: AudioContext;
+        try {
+          ctx = new AudioContext();
+          audioCtxRef.current = ctx;
+          if (ctx.state === "suspended" || String(ctx.state) === "interrupted") {
+            void ctx.resume().catch(() => captureError("音频采集暂停，请点击麦克风重新开启。"));
+          }
+        } catch {
+          captureError("无法启动音频采集，请检查麦克风权限。");
+          return;
+        }
+        let captured = false;
+        window.setTimeout(() => {
+          if (!captured) captureError("未收到麦克风音频，请检查输入设备和麦克风权限。");
+        }, 3500);
+        for (const track of stream.getTracks()) {
+          track.onended = () => captureError("麦克风已断开，请重新选择输入设备。");
+        }
         const source = ctx.createMediaStreamSource(stream);
         const proc = ctx.createScriptProcessor(2048, 1, 1);
         procRef.current = proc;
@@ -355,7 +420,9 @@ export function useNativeVoice(opts: {
 
         proc.onaudioprocess = (ev) => {
           if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return;
+          captured = true;
           if (suppressedRef.current) return;
+          if (liveStatusRef.current?.settings?.listenMode === "push_to_talk" && !pttDown.current) return;
           const input = ev.inputBuffer.getChannelData(0);
           // Energy meter for live Island waveform + instant client-side barge-in
           let sq = 0;
@@ -406,12 +473,12 @@ export function useNativeVoice(opts: {
         proc.connect(gain);
         gain.connect(ctx.destination);
         const pendingCmd = pendingWakeCmdRef.current.trim();
-        if (pendingCmd) {
-          pendingWakeCmdRef.current = "";
-          setTimeout(() => {
-            try { if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "text_sim", text: pendingCmd })); } catch {}
-          }, 180);
-        }
+        pendingWakeCmdRef.current = "";
+        if (pendingCmd) beginTurn();
+        // Standby already consumed the wake word. Send the remainder exactly once,
+        // before the first audio frame, including when a session starts by tapping.
+        ws.send(JSON.stringify({ type: "voice_awake", text: pendingCmd }));
+        if (pttDown.current) ws.send(JSON.stringify({ type: "ptt_start" }));
         onStatusRefreshRef.current();
       };
 
@@ -426,45 +493,32 @@ export function useNativeVoice(opts: {
             setGateState(String(msg.gateState || "guarding"));
             setHotRemainingSec(Number(msg.hotRemainingSec || 0));
           } else if (msg.type === "hot_window_closed") {
+            setConnectedModel("");
             setGateState("guarding");
             setHotRemainingSec(0);
           } else if (msg.type === "vad") {
             setVadSpeaking(Boolean(msg.speaking));
+            if (msg.speaking) {
+              setError("");
+              setAiTranscript("");
+              setLastTranscript(null);
+            } else if (!msg.discarded) beginTurn();
           } else if (msg.type === "transcript") {
             const incoming = String(msg.text || "");
             liveInputBufRef.current = (msg.append && (msg as any).liveInput ? liveInputBufRef.current + incoming : incoming).slice(-60);
-            const probe = liveInputBufRef.current;
-            const nowMs = Date.now();
-            if (nowMs - lastThemeCmdAtRef.current > 2200) {
-              const fire = (action: string, payload: Record<string, unknown>, cap: string) => {
-                lastThemeCmdAtRef.current = nowMs;
-                liveInputBufRef.current = "";
-                fetch("/api/control/command", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action, payload, waitAck: false, source: "voice_fast" }) }).catch(() => {});
-                setAiTranscript(cap);
-              };
-              const setTts = (en: boolean) => {
-                lastThemeCmdAtRef.current = nowMs;
-                liveInputBufRef.current = "";
-                if (!en) stopPlayback();
-                fetch("/api/voice/realtime/settings", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ttsEnabled: en }) }).then(() => onStatusRefreshRef.current()).catch(() => {});
-                setAiTranscript(en ? "已打开语音播报。" : "已切回仅文字静音模式。");
-              };
-              if (/(打开|开启|恢复).{0,4}(语音播报|播报|朗读|语音回复|声音)|^(开声|读出来|说话吧)$/.test(probe)) setTts(true);
-              else if (/(关闭|关掉|停止).{0,4}(语音播报|播报|朗读|语音回复|声音)|^(静音|仅文字|只看文字|闭嘴|别说话|别读了)$/.test(probe)) setTts(false);
-              else if (liveStatusRef.current?.settings?.wakeWordEnabled !== false && matchClientSleepWord(probe)) { lastThemeCmdAtRef.current = nowMs; liveInputBufRef.current = ""; setTimeout(() => { enterSleepRef.current("voice_sleep_word").catch(() => {}); }, 80); }
-              else if (/(关闭|关掉|暂停|停止).{0,4}(语音|麦克风|监听|听写)|^(闭麦|先休息|暂停语音)$/.test(probe)) { lastThemeCmdAtRef.current = nowMs; liveInputBufRef.current = ""; if (liveStatusRef.current?.settings?.wakeWordEnabled !== false) { setTimeout(() => { enterSleepRef.current("voice_sleep_word").catch(() => {}); }, 80); } else { setAiTranscript("已声控关闭语音。"); setTimeout(() => { stop(); onToastRef.current("已声控关闭语音，点击灵动岛可随时开启"); }, 120); } }
-              else if (/(浅色|亮色|白色|白天|日间)/.test(probe) && /(界面|主题|模式|背景|颜色|调成|切|换|变)/.test(probe)) fire("ui.set_theme", { theme: "light" }, "已切换为浅色主题。");
-              else if (/(深色|暗色|黑色|夜间|黑夜)/.test(probe) && /(界面|主题|模式|背景|颜色|调成|切|换|变)/.test(probe)) fire("ui.set_theme", { theme: "dark" }, "已切换为深色主题。");
-              else if (/(打开|开启|进入|看下|看看).{0,4}(设置|偏好|配置)/.test(probe)) fire("ui.toggle_panel", { panel: "settings", open: true }, "已打开设置。");
-              else if (/(关闭|关掉|退出).{0,4}(设置|偏好|配置)/.test(probe)) fire("ui.toggle_panel", { panel: "settings", open: false }, "已关闭设置。");
-              else if (/(打开|开启|进入|看下|看看).{0,4}(进化控制台|自进化|进化面板)/.test(probe)) fire("ui.toggle_panel", { panel: "evolution", open: true }, "已打开进化控制台。");
-              else if (/(关闭|关掉|退出).{0,4}(进化控制台|自进化|进化面板)/.test(probe)) fire("ui.toggle_panel", { panel: "evolution", open: false }, "已关闭进化控制台。");
-              else if (/(打开|展开|显示).{0,4}(侧边栏|历史列表|会话列表)/.test(probe)) fire("ui.toggle_panel", { panel: "sidebar", open: true }, "已展开侧边栏。");
-              else if (/(关闭|关掉|收起|隐藏).{0,4}(侧边栏|历史列表|会话列表)/.test(probe)) fire("ui.toggle_panel", { panel: "sidebar", open: false }, "已收起侧边栏。");
-              else if (/(收起|折叠|隐藏|关掉).{0,4}(右侧|右边|右栏|工作台)/.test(probe)) fire("ui.set_layout", { rightPaneCollapsed: true }, "已收起右侧工作台。");
-              else if (/(展开|打开|显示).{0,4}(右侧|右边|右栏|工作台)/.test(probe)) fire("ui.set_layout", { rightPaneCollapsed: false }, "已展开右侧工作台。");
-              else if (/(打开|切到|切换).{0,4}(网页伴侣|Gemini\s*网页)/i.test(probe)) fire("ui.set_left_view", { mode: "gemini_web" }, "已切到 Gemini 网页伴侣。");
-              else if (/(关闭|关掉|退出).{0,4}(网页伴侣|Gemini\s*网页)|(回到|切回).{0,4}(统一对话|主对话)/i.test(probe)) fire("ui.set_left_view", { mode: "unified" }, "已切回统一对话。");
+            // Only the backend executes actions. Partial cloud transcripts and
+            // bystander speech must not issue duplicate or unconfirmed UI commands.
+            if (msg.decision === "ignore" || msg.speaker === "other") {
+              finishTurn();
+              return;
+            }
+            setError("");
+            if (msg.decision === "suggest") finishTurn();
+            else if (turnStart.current === null) beginTurn();
+            if (msg.liveInput && liveStatusRef.current?.settings?.wakeWordEnabled !== false &&
+                matchClientSleepWord(liveInputBufRef.current)) {
+              void enterSleepRef.current("voice_sleep_word");
+              return;
             }
             if (msg.append && (msg as any).liveInput) {
               setLastTranscript((prev) =>
@@ -482,6 +536,8 @@ export function useNativeVoice(opts: {
           } else if (msg.type === "ai_transcript") {
             const chunk = String(msg.text || "");
             if (chunk) {
+              finishTurn();
+              liveInputBufRef.current = "";
               aiStreamingRef.current = true;
               setAiStreaming(true);
               setError("");
@@ -493,10 +549,16 @@ export function useNativeVoice(opts: {
               }
             }
           } else if (msg.type === "ai_transcript_done") {
+            finishTurn();
+            liveInputBufRef.current = "";
             aiTurnDoneRef.current = true;
             aiStreamingRef.current = false;
             setAiStreaming(false);
           } else if (msg.type === "reply") {
+            finishTurn();
+            aiStreamingRef.current = false;
+            setAiStreaming(false);
+            if (msg.result?.voiceStop) { stop(); return; }
             if (msg.spokenSummary) {
               setError("");
               aiTurnDoneRef.current = true;
@@ -508,10 +570,16 @@ export function useNativeVoice(opts: {
             setHotRemainingSec(20);
             if (ttsEnabledRef.current) playPcm24Base64(String(msg.data));
           } else if (msg.type === "interrupted") {
+            liveInputBufRef.current = "";
+            aiTurnDoneRef.current = true;
             aiStreamingRef.current = false;
             setAiStreaming(false);
             stopPlayback();
           } else if (msg.type === "gemini_live_connected") {
+            setConnectedModel(String(msg.model || ""));
+            setGateState("hot_duplex");
+            setVoiceNotice("");
+            setError("");
             if (msg.fusionHot) {
               setGateState("hot_duplex");
               setHotRemainingSec(20);
@@ -523,12 +591,21 @@ export function useNativeVoice(opts: {
           } else if (msg.type === "sleep_triggered") {
             if (liveStatusRef.current?.settings?.wakeWordEnabled !== false) enterSleepRef.current(String(msg.reason || "voice_sleep_word")).catch(() => {});
           } else if (msg.type === "live_fallback" && msg.message) {
+            if (msg.model === "local_hybrid") {
+              setConnectedModel("");
+              setGateState("guarding");
+            }
+            setVoiceNotice(String(msg.message));
             onToastRef.current(String(msg.message));
-          } else if (msg.type === "asr_empty" && msg.error) {
+          } else if (msg.type === "asr_empty") {
+            turnStart.current = null;
+            setWaitingForReply(false);
+            if (!msg.error) return;
             setError(String(msg.error));
             onToastRef.current(String(msg.error));
           } else if (msg.type === "error" && (msg.message || msg.error)) {
             const em = String(msg.message || msg.error);
+            finishTurn();
             setError(em);
             onToastRef.current(`实时语音提示：${em}`);
           }
@@ -553,7 +630,7 @@ export function useNativeVoice(opts: {
       const low = raw.toLowerCase();
       let msg = raw;
       if (low.includes("permission denied by system") || (name === "NotAllowedError" && low.includes("system"))) {
-        msg = "系统已禁止麦克风访问（请在 Windows 设置 → 隐私和安全性 → 麦克风中开启）";
+        msg = "系统已禁止麦克风访问，请在系统隐私设置里允许 GameCraft 使用麦克风。";
       } else if (name === "NotAllowedError" || name === "PermissionDeniedError" || low.includes("permission denied")) {
         msg = "麦克风权限被拒绝，请在系统隐私设置中允许应用访问麦克风";
       } else if (name === "NotFoundError" || name === "DevicesNotFoundError") {
@@ -565,13 +642,12 @@ export function useNativeVoice(opts: {
       onToastRef.current(`开启麦克风失败：${msg}`);
       stop();
     }
-  }, [active, connecting, playMp3Base64, playPcm24Base64, stop, stopActiveOnly, stopPlayback]);
+  }, [beginTurn, finishTurn, playMp3Base64, playPcm24Base64, stop, stopActiveOnly, stopPlayback]);
 
   const wakeNow = useCallback(async (initialCmd?: string) => {
     stopStandbyOnly(); manualStoppedRef.current = false;
     if (liveStatusRef.current?.settings?.wakeChimeEnabled !== false) playSiriChime("wake");
     pendingWakeCmdRef.current = (initialCmd || "").trim();
-    setAiTranscript(pendingWakeCmdRef.current ? "" : "我在听，请说…");
     await start();
   }, [start, stopStandbyOnly]);
 
@@ -579,14 +655,20 @@ export function useNativeVoice(opts: {
     if (unmountedRef.current || standbyRef.current || activeRef.current || connectingRef.current || liveStatusRef.current?.yieldedToExternal) return;
     manualStoppedRef.current = false;
     setError("");
+    const generation = ++standbyId.current;
     try {
       standbyRef.current = true; setStandby(true); setGateState("guarding");
       const h = await createStandbyListener({
+        localModelReady: liveStatusRef.current?.models?.senseVoiceReady,
         getWakeWords: () => liveStatusRef.current?.settings?.wakeWords || DEFAULT_WAKE_WORDS,
         downsample: downsampleTo16kInt16,
-        onLevel: (lvl) => setMicLevel(lvl),
-        onWake: (rem) => { wakeNow(rem).catch(() => {}); },
+        onLevel: (lvl) => { if (generation === standbyId.current) setMicLevel(lvl); },
+        onError: (message) => { if (generation === standbyId.current) setError(message); },
+        onWake: (rem) => {
+          if (generation === standbyId.current && !manualStoppedRef.current && !suppressedRef.current) void wakeNow(rem);
+        },
       });
+      if (generation !== standbyId.current) { h.stop(); return; }
       if (unmountedRef.current || !standbyRef.current || activeRef.current || connectingRef.current || liveStatusRef.current?.yieldedToExternal) {
         h.stop();
         if (standbyRef.current) { standbyRef.current = false; setStandby(false); }
@@ -594,6 +676,7 @@ export function useNativeVoice(opts: {
       }
       standbyHandleRef.current = h;
     } catch (e: any) {
+      if (generation !== standbyId.current) return;
       manualStoppedRef.current = true;
       const msg = formatMicError(e); setError(msg); onToastRef.current(`开启待机监听失败：${msg}`); stopStandbyOnly();
     }
@@ -602,12 +685,12 @@ export function useNativeVoice(opts: {
 
   const enterSleep = useCallback(async (_reason?: string) => {
     if (liveStatusRef.current?.settings?.wakeChimeEnabled !== false) playSiriChime("sleep");
-    stopActiveOnly(); setAiTranscript("");
+    stopActiveOnly();
     if (sleepTimerRef.current !== null) { window.clearTimeout(sleepTimerRef.current); sleepTimerRef.current = null; }
     if (liveStatusRef.current?.settings?.wakeWordEnabled !== false && !manualStoppedRef.current && !liveStatusRef.current?.yieldedToExternal) {
       sleepTimerRef.current = window.setTimeout(() => {
         sleepTimerRef.current = null;
-        startStandbyRef.current().catch(() => {});
+        if (!manualStoppedRef.current && liveStatusRef.current?.settings?.wakeWordEnabled !== false) void startStandbyRef.current();
       }, 160);
     }
   }, [stopActiveOnly]);
@@ -615,9 +698,48 @@ export function useNativeVoice(opts: {
 
   useEffect(() => {
     if (liveStatus?.settings?.wakeWordEnabled === false || !active || connecting || vadSpeaking || aiStreaming || aiSpeaking) return;
-    const t = window.setTimeout(() => { enterSleep("auto_idle").catch(() => {}); }, 15000);
+    if (waitingForReply || gateState === "connecting" || pttHeld) return;
+    const t = window.setTimeout(() => { enterSleep("auto_idle").catch(() => {}); }, 20000);
     return () => window.clearTimeout(t);
-  }, [liveStatus?.settings?.wakeWordEnabled, active, connecting, vadSpeaking, aiStreaming, aiSpeaking, enterSleep]);
+  }, [liveStatus?.settings?.wakeWordEnabled, active, connecting, vadSpeaking, aiStreaming, aiSpeaking, enterSleep, waitingForReply, gateState, pttHeld, aiTranscript, lastTranscript]);
+
+  useEffect(() => {
+    if (!waitingForReply) return;
+    const timer = window.setTimeout(() => {
+      turnStart.current = null;
+      setWaitingForReply(false);
+      setVoiceNotice("尚未收到回复，请检查连接或任务进度。");
+    }, 25000);
+    return () => clearTimeout(timer);
+  }, [waitingForReply]);
+
+  // A switch is a reconnect, not an explicit stop. Wait for settings saved
+  // by the server; a failed save must leave the current session intact.
+  const settings = liveStatus?.settings;
+  const warming = useRef(false);
+  useEffect(() => {
+    if (warming.current || (!standby && (!active || settings?.engine === "gemini_live"))) return;
+    warming.current = true;
+    void api.prepareVoice().then(result => {
+      warming.current = result.ok;
+    }).catch(() => { warming.current = false; });
+  }, [standby, active, settings?.engine]);
+  const connectionKey = settings && JSON.stringify([settings.engine, settings.liveModel,
+    settings.listenMode, settings.wakeWordEnabled, settings.hasGeminiKey]);
+  const previousKey = useRef(connectionKey);
+  useEffect(() => {
+    if (!connectionKey) return;
+    const previous = previousKey.current;
+    previousKey.current = connectionKey;
+    if (!previous || previous === connectionKey || manualStoppedRef.current || suppressedRef.current) return;
+    if (activeRef.current || connectingRef.current) {
+      stopActiveOnly();
+      void start();
+    } else if (standbyRef.current && settings?.wakeWordEnabled === false) {
+      stopStandbyOnly();
+      void start();
+    }
+  }, [connectionKey, settings?.wakeWordEnabled, start, stopActiveOnly, stopStandbyOnly]);
 
   const toggle = useCallback(async () => {
     if (liveStatus?.settings?.wakeWordEnabled !== false) {
@@ -649,8 +771,10 @@ export function useNativeVoice(opts: {
       e.preventDefault();
       const mode = liveStatus?.settings?.listenMode || "always_on";
       if (mode === "push_to_talk") {
+        pttDown.current = true;
+        setPttHeld(true);
         if (!active) {
-          start();
+          void start();
         } else if (wsRef.current?.readyState === WebSocket.OPEN) {
           setPttHeld(true);
           wsRef.current.send(JSON.stringify({ type: "ptt_start" }));
@@ -661,7 +785,8 @@ export function useNativeVoice(opts: {
     };
     const onKeyUp = (e: KeyboardEvent) => {
       if (e.code !== "Space" && e.key !== "Alt") return;
-      if (!pttHeld) return;
+      if (!pttDown.current) return;
+      pttDown.current = false;
       setPttHeld(false);
       if (wsRef.current?.readyState === WebSocket.OPEN) {
         wsRef.current.send(JSON.stringify({ type: "ptt_end" }));
@@ -746,7 +871,6 @@ export function useNativeVoice(opts: {
     try { if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) wsRef.current.send(JSON.stringify({ type: "barge_in" })); } catch {}
   }, [stopPlayback]);
 
-  useEffect(() => { unmountedRef.current = false; return () => { unmountedRef.current = true; stop(); }; }, [stop]);
 
   return {
     active,
@@ -763,6 +887,10 @@ export function useNativeVoice(opts: {
     enrollingSec,
     lastTranscript,
     aiTranscript,
+    connectedModel,
+    voiceNotice,
+    responseMs,
+    waitingForReply,
     error,
     start,
     stop,

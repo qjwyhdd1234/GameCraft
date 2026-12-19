@@ -3667,6 +3667,11 @@ def create_app(
         st = await voice_adapter.disconnect_client(cid)
         return {"ok": True, **st}
 
+    @app.post("/api/voice-live/prepare")
+    async def api_voice_live_prepare():
+        # Local only. Never trigger a download or a cloud request during warm-up.
+        return {"ok": await asyncio.to_thread(voice_realtime._ensure_sensevoice) is not None}
+
     @app.post("/api/voice-live/wake-probe")
     async def api_voice_live_wake_probe(request: Request):
         pcm = await request.body()

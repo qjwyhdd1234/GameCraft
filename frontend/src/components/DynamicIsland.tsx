@@ -1,4 +1,5 @@
 import { WAKE_WORD_PRESETS, WakePresetId } from "../hooks/siriWakeUtils";
+import { createPortal } from "react-dom";
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   ArrowUpCircle,
@@ -540,23 +541,27 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
   const builtinSpeaking = Boolean(nativeVoice?.aiSpeaking);
   const builtinYielded = Boolean(voiceLiveStatus?.yieldedToExternal || voiceExternal);
   const effEngine: VoiceRealtimeEngineKind = voiceLiveStatus?.settings?.engine || "fusion_auto";
-  const isHotDuplex = builtinListening && (nativeVoice?.gateState === "hot_duplex" || effEngine === "gemini_live");
+  const isHotDuplex = builtinListening && !!nativeVoice?.connectedModel;
+  const connectingLive = builtinListening && nativeVoice?.gateState === "connecting";
+  const micState = builtinYielded ? "外部助手接管" : nativeVoice?.connecting ? "正在启动麦克风" :
+    connectingLive ? "正在连接 Live" : isHotDuplex ? nativeVoice?.connectedModel :
+    builtinListening ? "本地收音中" : siriStandby ? "等待唤醒" : "麦克风已关闭";
   const hotRemSec = nativeVoice?.hotRemainingSec || voiceLiveStatus?.hotRemainingSec || 0;
-  const lastLiveTr = nativeVoice?.lastTranscript || voiceLiveStatus?.lastTranscript || null;
+  const lastLiveTr = nativeVoice ? nativeVoice.lastTranscript : voiceLiveStatus?.lastTranscript || null;
   const aiLiveText = nativeVoice?.aiTranscript || "";
   const voiceErr = nativeVoice?.error || "";
   const [captionVisible, setCaptionVisible] = useState(false);
   const aiStreaming = Boolean(nativeVoice?.aiStreaming);
-  const capsuleBusy = Boolean(isBusy || builtinSpeaking || aiStreaming || nativeVoice?.vadSpeaking || siriAwake);
-  const capsuleText = voiceErr ? `语音提示：${voiceErr}` : aiLiveText ? aiLiveText : lastLiveTr?.text ? `我：${lastLiveTr.text}` : "";
-  const capsuleStage = voiceErr ? "语音异常" : isBusy ? (liveStatus || voiceStatus?.activeJobs?.[0]?.stage || "正在执行任务…") : nativeVoice?.vadSpeaking ? "正在听你说…" : (builtinSpeaking || aiStreaming) ? (voiceLiveStatus?.settings?.ttsEnabled ? "正在语音回复" : "AI 流式回复中") : siriAwake ? "已唤醒 · 说「退下」回待机" : siriStandby ? `待机中 · 喊「${primaryWakeWord}」` : "语音已就绪";
+  const capsuleBusy = Boolean(builtinSpeaking || aiStreaming || nativeVoice?.vadSpeaking || nativeVoice?.waitingForReply);
+  const capsuleText = voiceErr ? `语音提示：${voiceErr}` : aiLiveText ? aiLiveText : lastLiveTr?.text ? `我：${lastLiveTr.text}` : nativeVoice?.voiceNotice || "";
+  const capsuleStage = voiceErr ? "语音异常" : isBusy ? (liveStatus || voiceStatus?.activeJobs?.[0]?.stage || "正在执行任务…") : nativeVoice?.vadSpeaking ? "正在听你说…" : (builtinSpeaking || aiStreaming) ? (voiceLiveStatus?.settings?.ttsEnabled ? "正在语音回复" : "AI 流式回复中") : nativeVoice?.waitingForReply ? "正在处理…" : connectingLive ? "正在连接 Live…" : siriAwake ? "已唤醒 · 说「退下」回待机" : siriStandby ? `待机中 · 喊「${primaryWakeWord}」` : "语音已就绪";
   useEffect(() => {
-    if (!capsuleText && !isBusy) { setCaptionVisible(false); return; }
+    if (!capsuleText) { setCaptionVisible(false); return; }
     setCaptionVisible(true);
     if (capsuleBusy) return;
-    const t = window.setTimeout(() => setCaptionVisible(false), 4000);
+    const t = window.setTimeout(() => setCaptionVisible(false), 10000);
     return () => window.clearTimeout(t);
-  }, [capsuleText, capsuleBusy, isBusy]);
+  }, [capsuleText, capsuleBusy, open]);
 
   // Compact status text
   const compactText = isBusy
@@ -580,11 +585,12 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
     : isHotDuplex
     ? hotRemSec > 0 && effEngine === "fusion_auto"
       ? `热直通 · ${hotRemSec}s`
-      : "Gemini 4 Live"
+      : nativeVoice?.connectedModel || "Live"
     : builtinListening
     ? nativeVoice?.vadSpeaking
       ? "正在听你说…"
-      : "零模式守门"
+      : micState
+    : siriStandby ? "等待唤醒 · " + primaryWakeWord
     : studioConnected
     ? "Studio 在线"
     : mcpReady
@@ -633,8 +639,10 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
         } as React.CSSProperties)
       : undefined;
 
-  return (
-    <div className="di-anchor">
+  // The top bar creates a stacking context below blurred settings and workbench overlays.
+  const showCaption = !open && (captionVisible || siriAwake || capsuleBusy) && Boolean(capsuleText || siriAwake);
+  return createPortal(
+    <div className={showCaption || open ? "di-anchor is-foreground" : "di-anchor"}>
       <div
         ref={clusterRef}
         className={`di-cluster ${open ? "is-open" : ""} ${isDragging ? "is-dragging" : ""} ${
@@ -880,9 +888,7 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
                               ? effEngine === "fusion_auto" && hotRemSec > 0
                                 ? `⚡ 热直通 ${hotRemSec}s`
                                 : "⚡ 全双工直通"
-                              : builtinListening
-                              ? "🛡 零模式守门"
-                              : "待命 · Alt+Space"}
+                              : micState}
                           </span>
                         </div>
                         <div className="di-nv-right">
@@ -915,8 +921,14 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
                         </div>
                       </div>
 
+                      <div className="di-voice-diagnostics" role="status">
+                        <span>{micState}</span>
+                        {(builtinListening || siriStandby) && <span>输入 {Math.round(100 * (nativeVoice?.micLevel || 0))}%</span>}
+                        {nativeVoice?.responseMs != null && <span title="本地断句或收到首段转写至首条回复">首条回复 {nativeVoice.responseMs} ms</span>}
+                        {nativeVoice?.voiceNotice && <span>{nativeVoice.voiceNotice}</span>}
+                      </div>
                       <div className="di-nv-row">
-                        <div className="di-nv-seg" title="融合全速：平时声纹+decision-2守门，命中后开启20秒Gemini 4 Live零延迟全双工热直通">
+                        <div className="di-nv-seg" title="融合模式先在本地识别，按需连接实时模型。">
                           {(
                             [
                               ["fusion_auto", "融合全速"],
@@ -929,7 +941,6 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
                               type="button"
                               className={effEngine === k ? "active" : ""}
                               onClick={() => {
-                                if (builtinListening) nativeVoice.stop();
                                 onUpdateVoiceLiveConfig?.({ engine: k });
                               }}
                             >
@@ -1035,7 +1046,7 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
                       )}
                       {effEngine !== "local_hybrid" && (
                         <div className="di-nv-subrow">
-                          <span className="di-nv-lbl">热直通</span>
+                          <span className="di-nv-lbl">实时模型</span>
                           <div className="di-nv-chips">
                             {(voiceLiveStatus?.availableLiveModels || [
                               "gemini-4-live",
@@ -1051,15 +1062,14 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
                                   className={voiceLiveStatus?.settings?.liveModel === m ? "active" : ""}
                                   title={
                                     m === "gemini-4-live"
-                                      ? "免费层级主力推荐（无每日 RPD 上限）"
+                                      ? "Gemini 4 Live · 连接成功后显示实际模型"
                                       : m === "gemini-live-1"
-                                      ? "GA 正式版（95% 缓存折扣，70+ 语言，支持自动换 Key 防限流）"
+                                      ? "Gemini Live 1"
                                       : m === "gemini-live-duplex-1"
                                       ? "全双工边看边听边说（Live Interactions API，适合共创评审）"
                                       : m
                                   }
                                   onClick={() => {
-                                    if (builtinListening) nativeVoice.stop();
                                     onUpdateVoiceLiveConfig?.({ liveModel: m });
                                   }}
                                 >
@@ -1570,8 +1580,9 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
             {satellite.icon}
             <span className="mono">{satellite.text}</span>
           </button>
-        ) : !open && (captionVisible || siriAwake) && (capsuleText || isBusy || siriAwake) ? (
-          <div role="button" tabIndex={0} className={`di-voice-capsule ${voiceErr ? "kind-warn" : ""} ${siriAwake ? "is-siri-awake" : ""}`} onClick={onToggle} onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") onToggle(); }} title="点击展开完整灵动岛">
+        ) : null}
+        {showCaption ? (
+          <div role="button" tabIndex={0} aria-label="查看语音回复" className={`di-voice-capsule ${voiceErr ? "kind-warn" : ""} ${siriAwake ? "is-siri-awake" : ""}`} onClick={onToggle} onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") onToggle(); }} title="点击展开完整灵动岛">
             <div className="di-vc-top">
               <span className="di-vc-stage">{siriAwake ? <span className="di-siri-wave"><i/><i/><i/><i/><i/></span> : <Mic size={11} />}<span>{capsuleStage}</span></span>
               <span className="di-vc-actions">
@@ -1581,10 +1592,11 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
                 )}
               </span>
             </div>
-            {capsuleText && <div className="di-vc-body">{capsuleText}</div>}
+            {capsuleText && <div className="di-vc-body" role="status" aria-live="polite">{capsuleText}</div>}
           </div>
         ) : null}
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 };

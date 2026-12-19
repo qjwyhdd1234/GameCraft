@@ -47,7 +47,7 @@ class ControlPlaneHub:
             cid = str(msg.get("commandId") or "")
             fut = self._pending_acks.pop(cid, None)
             if fut and not fut.done():
-                fut.set_result(msg.get("result") or {"ok": True})
+                fut.set_result(msg.get("result"))
         elif mtype == "ui_error":
             errs = list(self.ui_state.get("recentErrors") or [])
             errs.append({"at": time.time(), "message": str(msg.get("message") or "")[:500]})
@@ -79,10 +79,14 @@ class ControlPlaneHub:
             return {"ok": True, "commandId": cmd_id, "dispatched": True}
         try:
             res = await asyncio.wait_for(fut, timeout=timeout)
+            if not isinstance(res, dict) or res.get("ok") is not True:
+                error = res.get("error") if isinstance(res, dict) else None
+                return {"ok": False, "commandId": cmd_id, "result": res, "error": error or "UI did not confirm command"}
             return {"ok": True, "commandId": cmd_id, "result": res}
         except asyncio.TimeoutError:
+            return {"ok": False, "commandId": cmd_id, "dispatched": True, "ackTimeout": True, "error": "UI ACK timeout"}
+        finally:
             self._pending_acks.pop(cmd_id, None)
-            return {"ok": True, "commandId": cmd_id, "dispatched": True, "ackTimeout": True}
 
     def get_full_state(self, scan_fleet: bool = False) -> dict[str, Any]:
         return {
