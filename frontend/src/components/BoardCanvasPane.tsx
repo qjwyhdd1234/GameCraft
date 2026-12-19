@@ -458,11 +458,30 @@ export const BoardCanvasPane: React.FC<Props> = ({
   useEffect(() => {
     const el = vpRef.current;
     if (!el) return;
-    const updateSize = () => setVpSize({ w: el.clientWidth || 960, h: el.clientHeight || 680 });
-    updateSize();
+    let rafId: number | null = null;
+    let settleTimer: number | null = null;
+    const commitSize = () => {
+      const w = el.clientWidth || 960;
+      const h = el.clientHeight || 680;
+      setVpSize((prev) => (prev.w === w && prev.h === h ? prev : { w, h }));
+    };
+    const updateSize = () => {
+      if (document.documentElement.classList.contains("is-window-resizing")) {
+        if (settleTimer !== null) window.clearTimeout(settleTimer);
+        settleTimer = window.setTimeout(() => { settleTimer = null; commitSize(); }, 170);
+        return;
+      }
+      if (rafId !== null) return;
+      rafId = window.requestAnimationFrame(() => { rafId = null; commitSize(); });
+    };
+    commitSize();
     const ro = new ResizeObserver(updateSize);
     ro.observe(el);
-    return () => ro.disconnect();
+    return () => {
+      if (rafId !== null) window.cancelAnimationFrame(rafId);
+      if (settleTimer !== null) window.clearTimeout(settleTimer);
+      ro.disconnect();
+    };
   }, []);
 
   const cardH = kind === "asset" ? CARD_H_ASSET : CARD_H_DESIGN;
@@ -671,7 +690,7 @@ export const BoardCanvasPane: React.FC<Props> = ({
     const onNativeWheel = (e: WheelEvent) => {
       e.preventDefault();
       const clampedDelta = Math.max(-140, Math.min(140, e.deltaY));
-      const factor = Math.exp(-clampedDelta * 0.00175);
+      const factor = Math.exp(-clampedDelta * (e.ctrlKey ? 0.0085 : 0.00175));
       const rect = el.getBoundingClientRect();
       const base = animModeRef.current === "lerp" ? targetCamRef.current : camRef.current;
       const nextScale = Number(Math.min(2.4, Math.max(0.22, base.scale * factor)).toFixed(4));
@@ -1228,7 +1247,7 @@ export const BoardCanvasPane: React.FC<Props> = ({
     <div className="board-root">
       {/* Single-Row Clean Filter & View Bar */}
       <div className="board-toolbar">
-        <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+        <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 6, minWidth: 0 }}>
           {onSwitchKind && (
             <div className="seg-pill">
               <button
@@ -1296,10 +1315,10 @@ export const BoardCanvasPane: React.FC<Props> = ({
           )}
         </div>
 
-        <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0, flexShrink: 1 }}>
           <input
             className="input"
-            style={{ width: 150, height: 26, fontSize: 11.5 }}
+            style={{ width: 150, minWidth: 88, maxWidth: "100%", height: 26, fontSize: 11.5 }}
             placeholder="搜索文件名…"
             value={search}
             onChange={(e) => setSearch(e.target.value)}
@@ -1416,6 +1435,7 @@ export const BoardCanvasPane: React.FC<Props> = ({
           </div>
         )}
 
+        <div className="genex-bottom-hud-row">
         {/* Bottom-Left Draggable Infinite Canvas Tool Dock */}
         <div
           ref={dockDrag.panelRef}
@@ -1489,6 +1509,7 @@ export const BoardCanvasPane: React.FC<Props> = ({
           <button className="btn btn-primary btn-sm" onClick={handleTellAI}>
             <Send size={11} /> 告诉 AI
           </button>
+        </div>
         </div>
 
         {pointerGhost && (
@@ -1591,7 +1612,7 @@ export const BoardCanvasPane: React.FC<Props> = ({
                 key={lightboxItem.path}
                 src={api.rawFileUrl(lightboxItem.path, projectId)}
                 alt={lightboxItem.name}
-                className={`lightbox-img ${lightboxZoomed ? "zoomed" : ""}`}
+                decoding="async" className={`lightbox-img ${lightboxZoomed ? "zoomed" : ""}`}
                 onLoad={() => setLightboxLoaded(true)}
                 onError={() => setLightboxLoaded(true)}
                 onClick={() => setLightboxZoomed((z) => !z)}

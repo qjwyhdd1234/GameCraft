@@ -252,6 +252,18 @@ def _style_macos_unified_titlebar(win: Any, *, dark: bool = True) -> None:
                     1.0,
                 )
             )
+            # Disable WKWebView two-finger back/forward swipe gestures so canvas/filmstrip trackpad swipes never navigate away.
+            def _tune_wkwebview(view: Any) -> None:
+                try:
+                    if hasattr(view, "setAllowsBackForwardNavigationGestures_"):
+                        view.setAllowsBackForwardNavigationGestures_(False)
+                    for sub in (view.subviews() if hasattr(view, "subviews") else []):
+                        _tune_wkwebview(sub)
+                except Exception:
+                    pass
+
+            if nswin.contentView() is not None:
+                _tune_wkwebview(nswin.contentView())
             # Clear pywebview's opaque NSTitlebarContainerView background so our HTML topbar shows seamlessly.
             cv = nswin.contentView()
             if cv is not None and cv.superview() is not None:
@@ -898,7 +910,7 @@ def main(argv: list[str] | None = None) -> None:
             url=url,
             width=1480,
             height=920,
-            min_size=(480, 560),
+            min_size=(760, 560),
             resizable=True,
             frameless=is_win,
             easy_drag=False,

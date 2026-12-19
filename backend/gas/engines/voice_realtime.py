@@ -299,7 +299,7 @@ class VoiceRealtimeEngine:
     def get_settings(self) -> dict[str, Any]:
         c = self._cfg()
         keys, _ = _get_all_gemini_keys_and_base(self.config_store)
-        engine = str(c.get("engine") or "fusion_auto").strip()
+        engine = str(c.get("engine") or "gemini_live").strip()
         if engine not in VALID_ENGINES:
             engine = "fusion_auto"
         listen_mode = str(c.get("listenMode") or "always_on").strip()
@@ -313,7 +313,7 @@ class VoiceRealtimeEngine:
             "listenMode": listen_mode,
             "liveModel": live_model,
             "ttsVoice": str(c.get("ttsVoice") or DEFAULT_TTS_VOICE),
-            "ttsEnabled": bool(c.get("ttsEnabled", True)),
+            "ttsEnabled": bool(c.get("ttsEnabled", False)),
             "useDecisionGate": bool(c.get("useDecisionGate", True)),
             "visionFeedEnabled": bool(c.get("visionFeedEnabled", True)),
             "hasGeminiKey": bool(keys),
@@ -983,6 +983,11 @@ class VoiceRealtimeEngine:
                 client_id="builtin:island",
             )
 
+        if re.search(r"(浅色|亮色|白色|白天|日间)", text) and re.search(r"(界面|主题|模式|背景|颜色|调成|切|换)", text):
+            return await self.voice_adapter.call_tool("gamecraft_app_control", {"action": "ui.set_theme", "payload": {"theme": "light"}}, client_name="GameCraft 内置语音", transport="ws", client_id="builtin:island")
+        if re.search(r"(深色|暗色|黑色|夜间|黑夜)", text) and re.search(r"(界面|主题|模式|背景|颜色|调成|切|换)", text):
+            return await self.voice_adapter.call_tool("gamecraft_app_control", {"action": "ui.set_theme", "payload": {"theme": "dark"}}, client_name="GameCraft 内置语音", transport="ws", client_id="builtin:island")
+
         if route == "tune_live":
             return await self.voice_adapter.call_tool(
                 "gamecraft_voice_tune_live",
@@ -1121,7 +1126,7 @@ class VoiceRealtimeEngine:
 
         if send_ws:
             await send_ws({"type": "reply", "spokenSummary": spoken, "result": res, "verdict": verdict})
-            if self.get_settings().get("ttsEnabled", True) and spoken:
+            if self.get_settings().get("ttsEnabled", False) and spoken:
                 mp3_b64 = await self.synthesize_edge_tts_b64(spoken)
                 if mp3_b64:
                     await send_ws({"type": "tts_audio", "mime": "audio/mpeg", "data": mp3_b64, "text": spoken})
@@ -1687,7 +1692,7 @@ class VoiceRealtimeEngine:
                 "verdict": verdict,
             }
         )
-        if settings.get("ttsEnabled", True) and spoken:
+        if settings.get("ttsEnabled", False) and spoken:
             mp3_b64 = await self.synthesize_edge_tts_b64(spoken)
             if mp3_b64:
                 await send_ws({"type": "tts_audio", "mime": "audio/mpeg", "data": mp3_b64, "text": spoken})
@@ -1718,7 +1723,8 @@ class VoiceRealtimeEngine:
             self._last_ai_spoke_at = time.time()
             if refresh_hot:
                 self._hot_until = time.monotonic() + _hot_window_for_model(active_model)
-            await send_ws({"type": "pcm24_audio", "mime": "audio/pcm;rate=24000", "data": payload["data"]})
+            if self.get_settings().get("ttsEnabled", False):
+                await send_ws({"type": "pcm24_audio", "mime": "audio/pcm;rate=24000", "data": payload["data"]})
             return
         if ev_type == "output.transcript.start":
             tid = str(payload.get("transcript_id") or "")
@@ -1821,13 +1827,8 @@ class VoiceRealtimeEngine:
                         self._last_ai_spoke_at = time.time()
                         if refresh_hot:
                             self._hot_until = time.monotonic() + _hot_window_for_model(active_model)
-                        await send_ws(
-                            {
-                                "type": "pcm24_audio",
-                                "mime": inl.get("mimeType") or "audio/pcm;rate=24000",
-                                "data": inl["data"],
-                            }
-                        )
+                        if self.get_settings().get("ttsEnabled", False):
+                            await send_ws({"type": "pcm24_audio", "mime": inl.get("mimeType") or "audio/pcm;rate=24000", "data": inl["data"]})
                     if not has_out_tr and part.get("text") and not part.get("thought"):
                         if refresh_hot:
                             self._hot_until = time.monotonic() + _hot_window_for_model(active_model)
@@ -2391,11 +2392,9 @@ class VoiceRealtimeEngine:
                 }
             )
             await self._emit_ui({"type": "voice_live_status", "live": self.status()})
-            await self._maybe_push_live_viewport_frame(gws, proto, settings, force=True)
+            asyncio.create_task(self._maybe_push_live_viewport_frame(gws, proto, settings, force=True))
 
             async def _client_to_gemini() -> None:
-                live_pre_roll: deque[bytes] = deque(maxlen=4)
-                live_hangover_until = 0.0
                 while True:
                     msg = await websocket.receive()
                     if msg.get("type") == "websocket.disconnect":
@@ -2404,21 +2403,9 @@ class VoiceRealtimeEngine:
                     if raw_bytes:
                         if self.voice_adapter.external_voice_active():
                             continue
-                        rms_d = _rms_energy(raw_bytes)
-                        now_d = time.monotonic()
-                        if rms_d >= 0.015:
-                            await self._maybe_push_live_viewport_frame(gws, proto, settings)
-                        if rms_d >= 0.012:
-                            chunks_d = list(live_pre_roll) + [raw_bytes]
-                            live_pre_roll.clear()
-                            live_hangover_until = now_d + 0.55
-                        elif now_d <= live_hangover_until:
-                            chunks_d = [raw_bytes]
-                        else:
-                            live_pre_roll.append(raw_bytes)
-                            chunks_d = []
-                        for chunk in chunks_d:
-                            await self._send_live_audio_chunk(gws, proto, chunk)
+                        if _rms_energy(raw_bytes) >= 0.015:
+                            asyncio.create_task(self._maybe_push_live_viewport_frame(gws, proto, settings))
+                        await self._send_live_audio_chunk(gws, proto, raw_bytes)
                     elif msg.get("text"):
                         try:
                             data = json.loads(msg["text"])

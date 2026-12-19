@@ -1159,7 +1159,7 @@ export const SpatialViewport: React.FC<Props> = ({
       if (!activeSnapshot || compareMode === "ref_side") return;
       e.preventDefault();
       const clampedDelta = Math.max(-140, Math.min(140, e.deltaY));
-      const factor = Math.exp(-clampedDelta * 0.0018);
+      const factor = Math.exp(-clampedDelta * (e.ctrlKey ? 0.0085 : 0.0018));
       const base = viewAnimModeRef.current === "lerp" ? targetViewRef.current : viewRef.current;
       const nextZoom = Number(Math.max(0.55, Math.min(4.0, base.zoom * factor)).toFixed(4));
       const rect = el.getBoundingClientRect();
@@ -1927,7 +1927,7 @@ export const SpatialViewport: React.FC<Props> = ({
     <div className="spatial-root">
       {/* Minimal 3-Control Single-Row Spatial Toolbar */}
       <div className="spatial-toolbar">
-        <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+        <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 6, minWidth: 0 }}>
           {onToggleLiveStream && (
             <button
               type="button"
@@ -2764,7 +2764,7 @@ export const SpatialViewport: React.FC<Props> = ({
                   onClick={() => onSelectSnapshot(s)}
                   title={`${s.title} · 点击查看，拖入左侧对话框可直接引用`}
                 >
-                  <img src={s.imageUrl} alt={s.title} draggable={false} />
+                  <img src={s.imageUrl} alt={s.title} loading="lazy" decoding="async" draggable={false} />
                   {onDeleteSnapshot && (hoverDelSnapId === s.id || deletingSnapId === s.id) && (
                     <button
                       type="button"

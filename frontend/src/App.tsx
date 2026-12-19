@@ -214,6 +214,26 @@ export default function App() {
   const [cmdOpen, setCmdOpen] = useState(false);
   const [isFramelessWin, setIsFramelessWin] = useState(false);
   const [isMacUnifiedWin, setIsMacUnifiedWin] = useState(false);
+
+  useEffect(() => {
+    const html = document.documentElement;
+    if (/mac/i.test(navigator.platform || navigator.userAgent || "")) html.classList.add("is-macos");
+    let resizeTimer: number | null = null;
+    const onWinResize = () => {
+      if (!html.classList.contains("is-window-resizing")) html.classList.add("is-window-resizing");
+      if (resizeTimer !== null) window.clearTimeout(resizeTimer);
+      resizeTimer = window.setTimeout(() => {
+        resizeTimer = null;
+        html.classList.remove("is-window-resizing");
+      }, 150);
+    };
+    window.addEventListener("resize", onWinResize, { passive: true });
+    return () => {
+      window.removeEventListener("resize", onWinResize);
+      if (resizeTimer !== null) window.clearTimeout(resizeTimer);
+      html.classList.remove("is-window-resizing");
+    };
+  }, []);
   const [winMaximized, setWinMaximized] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
   const [settingsInitTab, setSettingsInitTab] = useState<"models" | "knowledge" | "general" | "workspaces" | "shortcuts">("models");
@@ -2969,7 +2989,7 @@ export default function App() {
           )}
 
           {/* 2-Page Synchronized Horizontal Sliding Stage (实机 ↔ 画布) — keeps SpatialViewport & Canvas mounted so toolbars and views glide in lockstep with the top-right pill */}
-          <div className="wb-slide-stage" style={{ display: drawerTab ? "none" : "flex" }}>
+          <div className="wb-slide-stage" style={{ display: drawerTab ? "none" : "block" }}>
             <div className={`wb-slide-track ${rightTab === "canvas" ? "pos-canvas" : "pos-spatial"}`}>
               <section
                 className={`wb-slide-page wb-slide-spatial ${rightTab === "spatial" ? "is-active" : "is-inactive"}`}

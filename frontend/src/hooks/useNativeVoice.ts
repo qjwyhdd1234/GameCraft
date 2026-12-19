@@ -102,6 +102,12 @@ export function useNativeVoice(opts: {
   const aiSpeakingRef = useRef<boolean>(false);
   const suppressedRef = useRef<boolean>(false);
   const aiTurnDoneRef = useRef<boolean>(false);
+  const ttsEnabledRef = useRef<boolean>(false);
+  const autoStartedRef = useRef<boolean>(false);
+  const manualStoppedRef = useRef<boolean>(false);
+  const lastThemeCmdAtRef = useRef<number>(0);
+  const liveInputBufRef = useRef<string>("");
+  ttsEnabledRef.current = Boolean(liveStatus?.settings?.ttsEnabled);
 
   suppressedRef.current = Boolean(liveStatus?.yieldedToExternal);
 
@@ -351,6 +357,23 @@ export function useNativeVoice(opts: {
             setVadSpeaking(Boolean(msg.speaking));
           } else if (msg.type === "transcript") {
             const incoming = String(msg.text || "");
+            liveInputBufRef.current = (msg.append && (msg as any).liveInput ? liveInputBufRef.current + incoming : incoming).slice(-60);
+            const probe = liveInputBufRef.current;
+            const nowMs = Date.now();
+            if (nowMs - lastThemeCmdAtRef.current > 2500) {
+              const wantLight = /(浅色|亮色|白色|白天|日间)/.test(probe) && /(界面|主题|模式|背景|颜色|调成|切|换)/.test(probe);
+              const wantDark = /(深色|暗色|黑色|夜间|黑夜)/.test(probe) && /(界面|主题|模式|背景|颜色|调成|切|换)/.test(probe);
+              if (wantLight || wantDark) {
+                lastThemeCmdAtRef.current = nowMs;
+                liveInputBufRef.current = "";
+                fetch("/api/control/command", {
+                  method: "POST",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({ action: "ui.set_theme", payload: { theme: wantLight ? "light" : "dark" }, waitAck: false, source: "voice_fast" }),
+                }).catch(() => {});
+                setAiTranscript(wantLight ? "已将界面切换为浅色主题。" : "已将界面切换为深色主题。");
+              }
+            }
             if (msg.append && (msg as any).liveInput) {
               setLastTranscript((prev) =>
                 prev && (prev as any).liveInput
@@ -384,10 +407,10 @@ export function useNativeVoice(opts: {
               setAiTranscript(String(msg.spokenSummary));
             }
           } else if (msg.type === "tts_audio" && msg.data) {
-            playMp3Base64(String(msg.data));
+            if (ttsEnabledRef.current) playMp3Base64(String(msg.data));
           } else if (msg.type === "pcm24_audio" && msg.data) {
             setHotRemainingSec(20);
-            playPcm24Base64(String(msg.data));
+            if (ttsEnabledRef.current) playPcm24Base64(String(msg.data));
           } else if (msg.type === "interrupted") {
             stopPlayback();
           } else if (msg.type === "gemini_live_connected") {
@@ -427,9 +450,16 @@ export function useNativeVoice(opts: {
   }, [active, connecting, playMp3Base64, playPcm24Base64, stop, stopPlayback]);
 
   const toggle = useCallback(async () => {
-    if (active || connecting) stop();
-    else await start();
+    if (active || connecting) { manualStoppedRef.current = true; stop(); }
+    else { manualStoppedRef.current = false; await start(); }
   }, [active, connecting, start, stop]);
+
+  useEffect(() => {
+    if (autoStartedRef.current || manualStoppedRef.current) return;
+    if (!liveStatus?.settings?.hasGeminiKey || liveStatus.yieldedToExternal || active || connecting) return;
+    autoStartedRef.current = true;
+    start().catch(() => {});
+  }, [liveStatus?.settings?.hasGeminiKey, liveStatus?.yieldedToExternal, active, connecting, start]);
 
   // Global Alt+Space hotkey (Push-To-Talk when in push_to_talk mode, quick toggle when inactive)
   useEffect(() => {

@@ -1027,6 +1027,18 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
                               ))}
                             <button
                               type="button"
+                              className={voiceLiveStatus?.settings?.ttsEnabled ? "active" : ""}
+                              title="默认静音仅在灵动岛显示文字；点击可开启语音助手声音播报"
+                              onClick={() =>
+                                onUpdateVoiceLiveConfig?.({
+                                  ttsEnabled: !voiceLiveStatus?.settings?.ttsEnabled,
+                                })
+                              }
+                            >
+                              {voiceLiveStatus?.settings?.ttsEnabled ? "🔊 播报" : "🔇 仅文字"}
+                            </button>
+                            <button
+                              type="button"
                               className={voiceLiveStatus?.settings?.visionFeedEnabled !== false ? "active" : ""}
                               title="开启后会在开口/切镜时自动按需推送实时 3D 关键帧给 Live 模型（省 TPM 防撞限）"
                               onClick={() =>
@@ -1532,7 +1544,7 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
               {voiceErr
                 ? `语音提示：${voiceErr}`
                 : aiLiveText
-                ? `${lastLiveTr?.text ? `我：${lastLiveTr.text} · ` : ""}AI：${aiLiveText}`
+                ? aiLiveText
                 : `我：${lastLiveTr?.text}`}
             </span>
           </button>

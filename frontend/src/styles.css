@@ -5936,7 +5936,7 @@ body,
     box-shadow var(--dur-base) var(--ease-apple),
     transform var(--dur-base) var(--ease-apple),
     opacity var(--dur-fast) ease;
-  will-change: transform;
+  contain: layout style;
 }
 .board-card:hover {
   transform: translateY(-2px);
@@ -5946,6 +5946,7 @@ body,
   box-shadow: 0 10px 24px rgba(15, 23, 42, 0.12);
 }
 .board-card.is-dragging {
+  will-change: transform;
   transform: scale(1.032) translateY(-3px);
   border-color: var(--accent) !important;
   box-shadow: 0 22px 48px rgba(0, 0, 0, 0.52), 0 0 0 2px rgba(91, 134, 247, 0.38) !important;
@@ -12668,16 +12669,17 @@ html.electron-shell .titlebar .no-drag {
   opacity: 0.92;
 }
 .di-satellite.kind-voice-caption {
-  max-width: 380px;
+  max-width: min(460px, 72vw);
   height: auto;
-  padding: 5px 10px;
-  border-radius: 12px;
-  line-height: 1.35;
+  padding: 7px 12px;
+  border-radius: 14px;
+  line-height: 1.42;
+  font-size: 12px;
   text-align: left;
 }
 .di-satellite.kind-voice-caption span {
   display: -webkit-box;
-  -webkit-line-clamp: 2;
+  -webkit-line-clamp: 4;
   -webkit-box-orient: vertical;
   overflow: hidden;
   white-space: normal;
@@ -13013,12 +13015,13 @@ a:focus {
 .wb-slide-track {
   display: flex;
   flex-direction: row;
+  flex: 0 0 200%;
   width: 200%;
+  min-width: 200%;
   height: 100%;
   min-height: 0;
   transform: translate3d(0%, 0, 0);
-  transition: transform 380ms cubic-bezier(0.22, 1.06, 0.36, 1);
-  will-change: transform;
+  transition: transform 280ms var(--ease-apple);
 }
 .wb-slide-track.pos-canvas {
   transform: translate3d(-50%, 0, 0);
@@ -13053,8 +13056,7 @@ a:focus {
 .wb-slide-page .board-toolbar {
   transition:
     transform 360ms cubic-bezier(0.22, 1.08, 0.36, 1),
-    opacity 260ms var(--ease-apple);
-  will-change: transform, opacity;
+    opacity 220ms var(--ease-apple);
 }
 .wb-slide-spatial.is-inactive .spatial-toolbar {
   opacity: 0;
@@ -13106,4 +13108,260 @@ a:focus {
 .msg-block {
   content-visibility: auto;
   contain-intrinsic-size: auto 120px;
+}
+
+
+/* GameCraft Responsive Resize Guard (no border collisions) */
+.topbar.minimal {
+  padding-right: 10px;
+}
+.app-shell.mac-unified-shell .topbar.minimal {
+  padding: 0 12px 0 8px;
+}
+.topbar-left,
+.topbar-right {
+  max-width: 100%;
+  box-sizing: border-box;
+}
+.tb-right-tools-clip,
+.tb-chat-tools-clip {
+  min-width: 0;
+  max-width: 100%;
+}
+.chat-pane,
+.workbench-pane,
+.wb-slide-stage,
+.wb-slide-page,
+.spatial-toolbar,
+.board-toolbar,
+.composer-area,
+.composer-shell {
+  box-sizing: border-box;
+  max-width: 100%;
+}
+.spatial-toolbar > *,
+.board-toolbar > * {
+  min-width: 0;
+  max-width: 100%;
+}
+
+/* Keep Topbar Left / Dynamic Island / Right safely separated on narrower windows */
+@media (max-width: 1180px) {
+  .topbar-left .tb-session-crumb {
+    max-width: 96px;
+  }
+  .di-shell:not(.is-open) {
+    width: 132px;
+  }
+  .di-shell.is-busy:not(.is-open) {
+    width: 168px;
+  }
+  .spatial-toolbar,
+  .board-toolbar {
+    padding: 6px 10px;
+    gap: 5px 6px;
+  }
+}
+
+@media (max-width: 980px) {
+  .tb-session-crumb {
+    display: none;
+  }
+  .topbar-left,
+  .topbar-right {
+    gap: 4px;
+  }
+  .di-shell:not(.is-open) {
+    width: 118px;
+  }
+  .di-shell.is-busy:not(.is-open) {
+    width: 148px;
+  }
+  .composer-area {
+    padding-left: 10px;
+    padding-right: 10px;
+  }
+  .spatial-toolbar,
+  .board-toolbar {
+    padding: 5px 8px;
+    gap: 4px 6px;
+  }
+  .spatial-toolbar .btn,
+  .board-toolbar .btn {
+    padding-left: 8px;
+    padding-right: 8px;
+    font-size: 11.5px;
+  }
+}
+
+@media (max-width: 820px) {
+  .topbar-center .di-shell:not(.is-open) {
+    display: none;
+  }
+  .tb-chat-tools-clip {
+    overflow: hidden;
+  }
+  .tb-rtab {
+    padding: 0 8px !important;
+  }
+  .ide-workspace-split {
+    padding: 2px 6px 6px 6px;
+  }
+}
+
+/* Keep right-aligned topbar & inner toolbar buttons clear of the right border during drag-resize */
+.topbar-right {
+  flex-shrink: 0;
+}
+.topbar-left {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.spatial-toolbar > div,
+.board-toolbar > div {
+  flex-wrap: wrap;
+}
+
+
+/* GameCraft Non-Colliding Floating HUDs & Narrow Right-Edge Guard */
+.floating-hud {
+  max-width: calc(100% - 24px);
+  flex-wrap: wrap;
+  justify-content: center;
+  row-gap: 4px;
+  border-radius: 18px;
+  overflow: visible;
+}
+.floating-hud .divider-v {
+  flex-shrink: 0;
+}
+
+.genex-bottom-hud-row {
+  position: absolute;
+  left: 12px;
+  right: 12px;
+  bottom: 12px;
+  display: flex;
+  flex-wrap: wrap-reverse;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 8px;
+  pointer-events: none;
+  z-index: 25;
+}
+.genex-bottom-hud-row .genex-dock-left,
+.genex-bottom-hud-row .genex-tell-right {
+  position: relative;
+  left: auto;
+  right: auto;
+  bottom: auto;
+  max-width: 100%;
+  pointer-events: auto;
+  flex-wrap: wrap;
+  row-gap: 4px;
+  overflow: visible;
+  border-radius: 18px;
+}
+.genex-bottom-hud-row .genex-tell-right {
+  margin-left: auto;
+}
+.genex-bottom-hud-row .genex-tell-right > span {
+  white-space: normal;
+}
+@media (max-width: 760px) {
+  .app-shell.mac-unified-shell .topbar.minimal {
+    padding: 0 10px 0 8px;
+    gap: 4px;
+  }
+  .topbar-right {
+    gap: 4px;
+  }
+  .topbar-left .tb-project-btn,
+  .topbar-left .tb-proj-pill {
+    min-width: 0;
+    max-width: 140px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+}
+
+
+/* GameCraft macOS WKWebView Performance & Zero-Ghosting Resize Guard */
+.wb-slide-page { contain: layout paint; }
+html.is-window-resizing *, html.is-window-resizing *::before, html.is-window-resizing *::after {
+  transition-duration: 0ms !important;
+  transition-delay: 0ms !important;
+  animation-play-state: paused !important;
+}
+html.is-window-resizing .floating-hud,
+html.is-window-resizing .genex-dock-left,
+html.is-window-resizing .genex-tell-right,
+html.is-window-resizing .composer-shell::before,
+html.is-window-resizing .filmstrip,
+html.is-window-resizing .queue-bar,
+html.is-window-resizing .di-bar,
+html.is-window-resizing .pin-inline-card,
+html.is-window-resizing .inspector-drawer {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+html.is-macos {
+  --glass-blur: blur(8px);
+  --glass-menu-blur: blur(14px);
+  --glass-bg: linear-gradient(150deg, rgba(28, 34, 50, 0.86) 0%, rgba(16, 20, 30, 0.84) 55%, rgba(22, 27, 42, 0.86) 100%);
+  --glass-bg-strong: linear-gradient(150deg, rgba(28, 34, 50, 0.92) 0%, rgba(16, 20, 30, 0.90) 55%, rgba(22, 27, 42, 0.92) 100%);
+  --glass-menu-bg: linear-gradient(158deg, rgba(24, 30, 44, 0.92) 0%, rgba(15, 19, 28, 0.90) 100%);
+  --composer-bg: linear-gradient(155deg, rgba(26, 31, 44, 0.90) 0%, rgba(17, 21, 31, 0.88) 100%);
+  --composer-focus-bg: linear-gradient(155deg, rgba(30, 36, 52, 0.94) 0%, rgba(19, 23, 35, 0.92) 100%);
+  --glass-shadow: 0 10px 26px rgba(0, 0, 0, 0.42), 0 2px 6px rgba(0, 0, 0, 0.24);
+}
+html.is-macos[data-theme="light"] {
+  --glass-bg: linear-gradient(150deg, rgba(255, 255, 255, 0.88) 0%, rgba(245, 248, 255, 0.85) 100%);
+  --glass-bg-strong: linear-gradient(150deg, rgba(255, 255, 255, 0.94) 0%, rgba(245, 248, 255, 0.92) 100%);
+  --glass-menu-bg: linear-gradient(158deg, rgba(255, 255, 255, 0.94) 0%, rgba(246, 248, 253, 0.92) 100%);
+  --composer-bg: linear-gradient(155deg, rgba(255, 255, 255, 0.92) 0%, rgba(248, 250, 255, 0.90) 100%);
+  --composer-focus-bg: linear-gradient(155deg, rgba(255, 255, 255, 0.97) 0%, rgba(250, 252, 255, 0.95) 100%);
+}
+html.is-macos .composer-shell::before, html.is-macos .filmstrip {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+html.is-macos .settings-dialog, html.is-macos .lightbox-card, html.is-macos .cmd-dialog {
+  backdrop-filter: blur(14px) !important;
+  -webkit-backdrop-filter: blur(14px) !important;
+}
+html.is-macos .modal-backdrop, html.is-macos .cmd-backdrop {
+  backdrop-filter: blur(4px) !important;
+  -webkit-backdrop-filter: blur(4px) !important;
+}
+html.is-macos .wb-slide-page.is-inactive { transform: none; opacity: 0; }
+html.is-macos .board-card { transition: border-color 120ms ease, box-shadow 140ms ease; }
+html.is-macos .board-card:hover { transform: none; box-shadow: 0 6px 16px rgba(0, 0, 0, 0.28); }
+
+
+/* GameCraft macOS Deep Audit: Overscroll, Drag-Ghost & Remaining Heavy Blur Tuning */
+html, body, .app-shell {
+  overscroll-behavior: none;
+}
+.chat-feed, .board-canvas-vp, .spatial-canvas-stage, .filmstrip {
+  overscroll-behavior: contain;
+}
+html.is-macos {
+  -webkit-font-smoothing: antialiased;
+}
+html.is-macos .canvas-drag-ghost {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  background: rgba(20, 25, 38, 0.94) !important;
+}
+html.is-macos .lightbox-nav,
+html.is-macos .spatial-busy-pill,
+html.is-macos .proxy-popover,
+html.is-macos .dc-snap-lightbox-card,
+html.is-macos .qpt-busy-badge,
+html.is-macos .qpt-time-badge,
+html.is-macos .qpt-3d-hud,
+html.is-macos .qpt-err-badge {
+  backdrop-filter: blur(8px) !important;
+  -webkit-backdrop-filter: blur(8px) !important;
 }
