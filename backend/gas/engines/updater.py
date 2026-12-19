@@ -215,10 +215,22 @@ def _detect_git_origin_url() -> str:
     return ""
 
 
+_LEGACY_REPO_URLS = {
+    "https://gitcode.com/qjwyhdd/dreamcraft-studio",
+    "https://gitcode.com/qjwyhdd/gamecraft",
+    "https://github.com/daniubidani-debug/dreamcraft-studio",
+}
+
+
 def resolve_repo_url(configured_url: str = "") -> str:
+    manifest_repo = str(_read_local_manifest().get("repo") or "").strip()
+    cfg_clean = (configured_url or "").strip()
+    cfg_parsed = parse_repo_url(cfg_clean)
+    if cfg_parsed and cfg_parsed["canonicalUrl"].lower() in _LEGACY_REPO_URLS and manifest_repo:
+        cfg_clean = ""
     for cand in (
-        (configured_url or "").strip(),
-        str(_read_local_manifest().get("repo") or "").strip(),
+        cfg_clean,
+        manifest_repo,
         _detect_git_origin_url(),
     ):
         parsed = parse_repo_url(cand)

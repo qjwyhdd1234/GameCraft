@@ -158,7 +158,7 @@ def default_config() -> dict[str, Any]:
         },
         "updater": {
             "autoCheck": True,
-            "repoUrl": "https://gitcode.com/qjwyhdd/GameCraft",
+            "repoUrl": "https://github.com/qjwyhdd1234/GameCraft",
             "branch": "main",
             "token": "",
             "includePrerelease": False,
