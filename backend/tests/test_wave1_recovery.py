@@ -27,6 +27,165 @@ class _StubFleet:
 
 
 class TestWave1Recovery(unittest.TestCase):
+    def test_bootstrap_and_watchdog_count_each_launch_once(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root, data = Path(folder) / "repo", Path(folder) / "data"
+            root.mkdir()
+            target = root / "module.py"
+            target.write_text("initial")
+            watchdog = EvolutionWatchdog(root, data)
+            snapshot = watchdog.create_snapshot("update", ["module.py"])
+            target.write_text("candidate")
+            watchdog.mark_healthy(snapshot["snapshot_id"])
+            for count in range(2, 5):
+                self.assertEqual(run_bootstrap_recovery(data)["action"], "noop")
+                watchdog = EvolutionWatchdog(root, data)
+                watchdog.check_and_recover_on_startup()
+                self.assertEqual(watchdog.get_status()["bootCount"], count)
+                self.assertEqual(target.read_text(), "candidate")
+                watchdog.mark_boot_healthy()
+            self.assertEqual(run_bootstrap_recovery(data)["action"], "noop")
+            self.assertEqual(run_bootstrap_recovery(data)["action"], "noop")
+            self.assertEqual(target.read_text(), "candidate")
+            self.assertEqual(run_bootstrap_recovery(data)["action"], "rolled_back")
+            restarted = EvolutionWatchdog(root, data)
+            self.assertEqual(restarted.get_status()["bootCount"], 7)
+            self.assertEqual(restarted.list_logs()[0]["status"], "rolled_back")
+            self.assertEqual(target.read_text(), "initial")
+
+    def test_restore_only_owned_versions_in_both_recovery_paths(self) -> None:
+        for bootstrap in (False, True):
+            with self.subTest(bootstrap=bootstrap), tempfile.TemporaryDirectory() as folder:
+                root, data = Path(folder) / "repo", Path(folder) / "data"
+                root.mkdir()
+                files = ["edited", "added", "deleted", "untouched", "owned"]
+                for name in files:
+                    if name != "added":
+                        (root / name).write_text("original")
+                watchdog = EvolutionWatchdog(root, data)
+                snapshot = watchdog.create_snapshot("merged", files, managed=True)["snapshot_id"]
+                for name in ("edited", "added", "owned"):
+                    (root / name).write_text("candidate")
+                (root / "deleted").unlink()
+                watchdog.record_post_change_files(snapshot, [])
+                for name in ("edited", "added", "deleted", "untouched"):
+                    (root / name).write_text("user")
+                report = run_bootstrap_recovery(data) if bootstrap else watchdog.rollback(snapshot)["report"]
+                self.assertEqual(report["status"], "partial_rollback")
+                self.assertFalse(report["rolledBack"])
+                for name in ("edited", "added", "deleted", "untouched"):
+                    self.assertEqual((root / name).read_text(), "user")
+                self.assertEqual((root / "owned").read_text(), "original")
+
+    def test_interrupted_write_never_claims_an_unconfirmed_version(self) -> None:
+        for content in ("initial", "candidate", "user edit"):
+            with self.subTest(content=content), tempfile.TemporaryDirectory() as folder:
+                root, data = Path(folder) / "repo", Path(folder) / "data"
+                root.mkdir()
+                target = root / "module.py"
+                target.write_text("initial")
+                watchdog = EvolutionWatchdog(root, data)
+                snapshot = watchdog.create_snapshot("update", ["module.py"], managed=True)["snapshot_id"]
+                watchdog.begin_write(snapshot, "module.py")
+                target.write_text(content)
+                report = run_bootstrap_recovery(data)
+                self.assertEqual(report["rolledBack"], content == "initial")
+                self.assertEqual(report["conflicts"], [] if content == "initial" else ["module.py"])
+                self.assertEqual(target.read_text(), content)
+
+    def test_verification_and_undo_preserve_later_edits(self) -> None:
+        for case in ("during", "after", "timeout"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as folder:
+                root, data = Path(folder) / "repo", Path(folder) / "data"
+                root.mkdir()
+                target = root / "module.py"
+                target.write_text("initial")
+                watchdog = EvolutionWatchdog(root, data)
+                runner = EvolutionRunner(root, watchdog, _StubFleet(["cli:codex"]))
+                def execute(proposal, prompt):
+                    target.write_text("candidate")
+                    if case == "timeout":
+                        (watchdog.snapshots_dir / proposal.snapshot_id / "files/module.py").unlink()
+                    return 0, "updated"
+                def verify(files):
+                    if case == "timeout":
+                        raise TimeoutError("test timeout")
+                    if case == "during":
+                        target.write_text("user")
+                    return case == "after", "verification"
+                runner._invoke_executor = execute
+                runner._verify_changes = verify
+                proposal = asyncio.run(runner.propose("edit", ["module.py"]))["proposal"]
+                result = asyncio.run(runner.confirm(proposal["proposal_id"], wait=True))
+                if case == "after":
+                    self.assertTrue(result["ok"])
+                    target.write_text("user")
+                    self.assertFalse(asyncio.run(runner.undo_last())["ok"])
+                self.assertEqual(target.read_text(), "candidate" if case == "timeout" else "user")
+                self.assertEqual(runner.get_proposal(proposal["proposal_id"])["status"], "recovery_failed")
+                self.assertFalse(watchdog.get_status()["lastRecoveryReport"]["rolledBack"])
+
+    def test_publication_keeps_factory_and_requires_matching_heartbeat(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root, data = Path(folder) / "repo", Path(folder) / "data"
+            dist, factory = root / "frontend/dist", Path(folder) / "factory"
+            dist.mkdir(parents=True)
+            factory.mkdir()
+            (factory / "index.html").write_text("factory")
+            (dist / "index.html").write_text("<head></head>candidate")
+            watchdog = EvolutionWatchdog(root, data)
+            runner = EvolutionRunner(root, watchdog, _StubFleet([]), runtime_dist_dir=factory)
+            snapshot = watchdog.create_snapshot("UI", ["frontend/src/App.tsx"])["snapshot_id"]
+            self.assertTrue(runner._sync_frontend_dist())
+            self.assertIn(snapshot, (watchdog.get_active_frontend_dist() / "index.html").read_text())
+            self.assertFalse(watchdog.confirm_frontend("stale", {})["ok"])
+            self.assertEqual(watchdog.mark_healthy()["pendingVerifySnapshotId"], snapshot)
+            self.assertEqual(watchdog.confirm_frontend(snapshot, {})["activeSnapshotId"], snapshot)
+            self.assertTrue(watchdog.rollback(snapshot)["ok"])
+            self.assertIsNone(watchdog.get_active_frontend_dist())
+            self.assertEqual((factory / "index.html").read_text(), "factory")
+
+    def test_unrelated_error_cannot_revert_an_accepted_or_different_version(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / "repo"
+            root.mkdir()
+            target = root / "module.py"
+            target.write_text("initial")
+            watchdog = EvolutionWatchdog(root, Path(folder) / "data")
+            runner = EvolutionRunner(root, watchdog, _StubFleet([]))
+            accepted = watchdog.create_snapshot("accepted", ["module.py"])["snapshot_id"]
+            target.write_text("accepted")
+            watchdog.mark_healthy(accepted)
+            for identifier in ("", accepted):
+                self.assertFalse(asyncio.run(runner.report_fatal_error("late", "", identifier))["rolledBack"])
+            pending = watchdog.create_snapshot("candidate", ["module.py"])["snapshot_id"]
+            target.write_text("candidate")
+            watchdog.record_post_change_files(pending, [])
+            self.assertFalse(asyncio.run(runner.report_fatal_error("late", "", accepted))["rolledBack"])
+            self.assertEqual(target.read_text(), "candidate")
+            self.assertTrue(asyncio.run(runner.report_fatal_error("failed", "", pending))["rolledBack"])
+            self.assertEqual(target.read_text(), "accepted")
+
+    def test_three_publications_keep_their_own_rollback_targets(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / "repo"
+            dist = root / "frontend/dist"
+            dist.mkdir(parents=True)
+            watchdog = EvolutionWatchdog(root, Path(folder) / "data")
+            snapshots = []
+            for number in range(3):
+                snapshot = watchdog.create_snapshot("UI", ["frontend/src/App.tsx"])["snapshot_id"]
+                snapshots.append(snapshot)
+                (dist / "index.html").write_text(f"<head></head>version{number}")
+                self.assertTrue(watchdog.publish_frontend_dist(dist)["ok"])
+                watchdog.confirm_frontend(snapshot, {})
+            for number in (2, 1, 0):
+                self.assertEqual(watchdog.get_status()["activeSnapshotId"], snapshots[number])
+                self.assertIn(f"version{number}", (watchdog.get_active_frontend_dist() / "index.html").read_text())
+                self.assertTrue(watchdog.rollback(snapshots[number])["ok"])
+            self.assertIsNone(watchdog.get_active_frontend_dist())
+            self.assertIsNone(watchdog.get_status()["activeSnapshotId"])
+
     def test_p0_01_concurrent_user_edits_preserved_on_failure(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root, data = Path(td) / "repo", Path(td) / "data"
@@ -50,8 +209,9 @@ class TestWave1Recovery(unittest.TestCase):
             runner._invoke_executor = _fail  # type: ignore[method-assign]
             p = asyncio.run(runner.propose(request="edit a.py", title="edit a", touched_files=["a.py"]))
             res = asyncio.run(runner.confirm(p["proposal"]["proposal_id"], wait=True))
-            self.assertEqual(res["status"], "rolled_back")
-            self.assertEqual((root / "a.py").read_text(encoding="utf-8"), "x = 1\n")
+            self.assertEqual(res["status"], "failed")
+            self.assertEqual((root / "a.py").read_text(encoding="utf-8"), "x = 999\n")
+            self.assertIsNone(wd.get_status()["pendingVerifySnapshotId"])
             self.assertEqual((root / "notes.txt").read_text(encoding="utf-8"), "user edited\n")
             self.assertEqual((root / "draft.txt").read_text(encoding="utf-8"), "user draft\n")
 
@@ -94,6 +254,7 @@ class TestWave1Recovery(unittest.TestCase):
 
             snap_ok = wd2.create_snapshot("valid pending", ["a.py"], tier="major")
             (root / "a.py").write_text("broken = True\n", encoding="utf-8")
+            wd2.record_post_change_files(snap_ok["snapshot_id"], [])
             br = run_bootstrap_recovery(app_data_dir=data, project_root=root)
             self.assertTrue(br["ok"])
             self.assertEqual(br["action"], "rolled_back")
@@ -135,10 +296,20 @@ class TestWave1Recovery(unittest.TestCase):
                 py = runner._resolve_python_executable()
                 self.assertNotEqual(py, "C:/Fake/GameCraft.exe")
 
-        spec_src = (Path(__file__).resolve().parents[2] / "GameCraft.spec").read_text(encoding="utf-8")
-        ast.parse(spec_src)
-        self.assertIn("SPECPATH", spec_src)
-        self.assertNotIn("E:/wb/game-agent-studio", spec_src)
+        repo = Path(__file__).resolve().parents[2]
+        script = (repo / "macos/build_mac_app.sh").read_text(encoding="utf-8")
+        self.assertIn('"$ROOT_DIR/dreamcraft_entry.py"', script)
+        self.assertIn('--paths "$ROOT_DIR/backend"', script)
+        self.assertIn('"$ROOT_DIR/frontend/dist:frontend/dist"', script)
+        if sys.platform == "darwin":
+            subprocess.run(["bash", "-n", str(repo / "macos/build_mac_app.sh")], check=True)
+        spec = repo / "GameCraft.spec"
+        if spec.is_file():
+            spec_src = spec.read_text(encoding="utf-8")
+            ast.parse(spec_src)
+            if sys.platform == "win32":
+                self.assertIn("SPECPATH", spec_src)
+            self.assertNotIn("E:/wb/game-agent-studio", spec_src)
 
 
     def test_recheck_p0_01_02_and_p1_01_03(self) -> None:
@@ -197,7 +368,7 @@ class TestWave1Recovery(unittest.TestCase):
             (root / "a.py").write_text("x=2\n", encoding="utf-8")
             wd.mark_healthy(s2["snapshot_id"])
             acts = [run_bootstrap_recovery(app_data_dir=data)["action"] for _ in range(3)]
-            self.assertEqual(acts[:2], ["noop", "rolled_back"])
+            self.assertEqual(acts, ["noop", "noop", "rolled_back"])
             self.assertEqual((root / "a.py").read_text(encoding="utf-8").strip(), "x=1")
 
 if __name__ == "__main__":

@@ -136,11 +136,23 @@ export const LiveStudioViewport: React.FC<Props> = ({
   const sendWs = useCallback((payload: Record<string, any>) => {
     const ws = wsRef.current;
     if (ws && ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify(payload));
-      return true;
+      try {
+        ws.send(JSON.stringify(payload));
+        return true;
+      } catch {
+        return false;
+      }
     }
     return false;
   }, []);
+
+  const requestBookmark = useCallback((slot: number, action: "save" | "goto") => {
+    if (!sendWs({ type: "bookmark", action, slot })) {
+      onToastRef.current(action === "save" ? "视口未连接，无法保存机位" : "视口未连接，无法切换机位");
+    } else if (action === "save") {
+      onToastRef.current(`已发送保存视角到 ${slot} 号机位的请求`);
+    }
+  }, [sendWs]);
 
   // Connect to /ws/viewport-stream binary JPEG feed
   useEffect(() => {
@@ -381,8 +393,7 @@ export const LiveStudioViewport: React.FC<Props> = ({
       if (/^[1-6]$/.test(k)) {
         e.preventDefault();
         const slot = Number(k);
-        if (e.altKey) { const ok = sendWs({ type: "bookmark", action: "save", slot }); onToastRef.current(ok ? `已发送保存视角到 ${slot} 号机位` : "视口未连接，无法保存机位"); }
-        else { sendWs({ type: "bookmark", action: "goto", slot }); }
+        requestBookmark(slot, e.altKey ? "save" : "goto");
       }
     };
     const onKeyUp = (e: KeyboardEvent) => { keysHeldRef.current.delete(e.key.toLowerCase()); };
@@ -402,7 +413,7 @@ export const LiveStudioViewport: React.FC<Props> = ({
     window.addEventListener("keyup", onKeyUp);
     window.addEventListener("blur", onBlur);
     return () => { window.clearInterval(tick); window.removeEventListener("keydown", onKeyDown); window.removeEventListener("keyup", onKeyUp); window.removeEventListener("blur", onBlur); };
-  }, [onToast]);
+  }, [requestBookmark, sendWs]);
 
   const handleLocateSubmit = (e?: React.FormEvent, overrideQuery?: string, overrideRegion?: string) => {
     e?.preventDefault();
@@ -1031,17 +1042,11 @@ export const LiveStudioViewport: React.FC<Props> = ({
                 type="button"
                 className="hud-btn"
                 onClick={(ev) => {
-                  if (ev.shiftKey || ev.altKey || !bm) {
-                    sendWs({ type: "bookmark", action: "save", slot });
-                    onToast(`已保存当前视角到 ${slot} 号机位`);
-                  } else {
-                    sendWs({ type: "bookmark", action: "goto", slot });
-                  }
+                  requestBookmark(slot, ev.shiftKey || ev.altKey || !bm ? "save" : "goto");
                 }}
                 onContextMenu={(ev) => {
                   ev.preventDefault();
-                  sendWs({ type: "bookmark", action: "save", slot });
-                  onToast(`已更新 ${slot} 号机位为当前视角`);
+                  requestBookmark(slot, "save");
                 }}
                 title={bm ? `${slot}号机位「${bm.label}」：点击/按${slot}切镜，右键或Alt+${slot}覆写` : `${slot}号空机位：点击或Alt+${slot}保存当前视角`}
                 style={{

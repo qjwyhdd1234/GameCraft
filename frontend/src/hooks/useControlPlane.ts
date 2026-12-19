@@ -64,6 +64,7 @@ export function useControlPlane({ uiState, onCommand, onRecoveryNotice }: UseCon
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
+          snapshotId: document.querySelector<HTMLMetaElement>('meta[name="gamecraft-snapshot"]')?.content,
           clientInfo: { userAgent: navigator.userAgent.slice(0, 120), href: window.location.pathname },
         }),
       }).catch(() => {});
@@ -90,7 +91,7 @@ export function useControlPlane({ uiState, onCommand, onRecoveryNotice }: UseCon
         try { msg = JSON.parse(String(ev.data || "{}")); } catch { return; }
         if (msg.type === "control_ready") {
           const rep = msg.watchdog?.lastRecoveryReport as RecoveryReport | null;
-          if (rep && rep.rolledBack) {
+          if (rep && (rep.rolledBack || rep.snapshotId)) {
             setRecoveryReport(rep);
             onRecoveryRef.current?.(rep);
           }

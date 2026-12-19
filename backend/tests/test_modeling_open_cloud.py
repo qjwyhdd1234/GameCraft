@@ -6,6 +6,7 @@ import json
 import struct
 import tempfile
 import unittest
+from unittest.mock import AsyncMock
 from pathlib import Path
 from typing import Any
 
@@ -65,6 +66,36 @@ class _FakeStudioBridge:
 
 
 class TestModelingAndOpenCloud(unittest.TestCase):
+    def test_concurrent_resumes_and_terminal_failure(self) -> None:
+        async def run(directory):
+            cache = OpenCloudAssetCache(directory)
+            cache.record_pending("first", {"sha256": "a", "displayName": "sample"})
+            bridge = _FakeStudioBridge()
+            original = bridge.open_cloud_invoke
+            async def delayed(**kwargs):
+                await asyncio.sleep(0.01)
+                return await original(**kwargs)
+            bridge.open_cloud_invoke = delayed
+            async def resume():
+                return await resume_pending_operation(bridge, "first", cache_dir=directory)
+            await asyncio.gather(resume(), resume())
+            result = await resume()
+            self.assertTrue(result["alreadyInserted"])
+            self.assertEqual(len(bridge.inserts), 1)
+            self.assertEqual(cache.get_operation("first")["status"], "inserted")
+            cache.record_pending("second", {"sha256": "b"})
+            bridge.open_cloud_invoke = AsyncMock(return_value={"done": True, "error": {"message": "rejected"}})
+            for attempt in range(2):
+                failure = await resume_pending_operation(bridge, "second", cache_dir=directory)
+                self.assertFalse(failure["ok"])
+                self.assertFalse(failure["pending"])
+                self.assertEqual(failure["status"], "failed")
+            self.assertIsNone(cache.get_pending("second"))
+            self.assertEqual(bridge.open_cloud_invoke.await_count, 1)
+
+        with tempfile.TemporaryDirectory() as folder:
+            asyncio.run(run(Path(folder)))
+
     def test_glb_preflight_valid_overbudget_and_corrupt(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             d = Path(td)
@@ -98,6 +129,9 @@ class TestModelingAndOpenCloud(unittest.TestCase):
                 r1 = await upload_and_insert_asset(bridge, ok_glb, creator_user_id="123456", cache_dir=cache_dir, poll_timeout_sec=2.0)
                 self.assertTrue(r1["ok"], r1)
                 self.assertEqual(str(r1.get("assetId")), "987654321")
+                resumed = await resume_pending_operation(bridge, r1["operationId"], cache_dir=cache_dir)
+                self.assertTrue(resumed["alreadyInserted"])
+                self.assertEqual(len(bridge.inserts), 1)
                 self.assertEqual(sum(1 for m, _ in bridge.invokes if m == "POST"), 1)
 
                 r2 = await upload_and_insert_asset(bridge, ok_glb, creator_user_id="123456", cache_dir=cache_dir, poll_timeout_sec=2.0)

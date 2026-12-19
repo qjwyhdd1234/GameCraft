@@ -542,7 +542,8 @@ export function useNativeVoice(opts: {
 
       ws.onclose = () => {
         if (unmountedRef.current || gen !== sessionGenRef.current || wsRef.current !== ws) return;
-        stop();
+        stopActiveOnly();
+        setError("实时语音连接已断开");
         onStatusRefreshRef.current();
       };
     } catch (e: any) {
@@ -564,7 +565,7 @@ export function useNativeVoice(opts: {
       onToastRef.current(`开启麦克风失败：${msg}`);
       stop();
     }
-  }, [active, connecting, playMp3Base64, playPcm24Base64, stop, stopPlayback]);
+  }, [active, connecting, playMp3Base64, playPcm24Base64, stop, stopActiveOnly, stopPlayback]);
 
   const wakeNow = useCallback(async (initialCmd?: string) => {
     stopStandbyOnly(); manualStoppedRef.current = false;
@@ -593,6 +594,7 @@ export function useNativeVoice(opts: {
       }
       standbyHandleRef.current = h;
     } catch (e: any) {
+      manualStoppedRef.current = true;
       const msg = formatMicError(e); setError(msg); onToastRef.current(`开启待机监听失败：${msg}`); stopStandbyOnly();
     }
   }, [stopStandbyOnly, wakeNow]);

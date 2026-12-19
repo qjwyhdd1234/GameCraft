@@ -66,8 +66,12 @@ class TestEvolutionBatch1(unittest.TestCase):
 
             wd2 = EvolutionWatchdog(project_root=root, data_dir=data)
             self.assertFalse(wd2.get_status()["bootRecoveryTriggered"])
-            self.assertEqual(wd2.get_status()["consecutiveFailedBoots"], 1)
+            self.assertEqual(wd2.get_status()["consecutiveFailedBoots"], 0)
 
+            incomplete = EvolutionWatchdog(project_root=root, data_dir=data)
+            self.assertFalse(incomplete.get_status()["bootRecoveryTriggered"])
+            self.assertEqual(incomplete.get_status()["consecutiveFailedBoots"], 1)
+            self.assertEqual(target.read_text(), "v2-bad-on-boot")
             wd3 = EvolutionWatchdog(project_root=root, data_dir=data)
             self.assertTrue(wd3.get_status()["bootRecoveryTriggered"])
             self.assertEqual(wd3.get_status()["consecutiveFailedBoots"], 0)

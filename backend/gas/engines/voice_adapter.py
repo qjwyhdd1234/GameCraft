@@ -21,9 +21,11 @@ import asyncio
 import base64
 from collections import deque
 import json
+import math
 from pathlib import Path
 import re
 import sys
+import tempfile
 import time
 from typing import Any, Awaitable, Callable
 import uuid
@@ -291,6 +293,64 @@ VOICE_MCP_TOOL_SPECS: list[dict[str, Any]] = [
         },
     },
 ]
+
+
+ENGINE_NEUTRAL_TOOLS = {
+    "gamecraft_voice_observe", "gamecraft_voice_poll_status", "gamecraft_voice_request_human",
+    "gamecraft_voice_control_ui", "gamecraft_voice_evolve", "gamecraft_voice_system",
+}
+
+
+LOCAL_LIGHT_TARGET = re.compile(r"盏|台灯|吊灯|壁灯|路灯|灯泡|lamp|workspace[.]|(?:point|spot|surface)light", re.I)
+
+LIGHTING_FIELDS = {
+    "clockTime", "brightness", "exposure", "geographicLatitude", "globalShadows", "ambient", "outdoorAmbient",
+    "atmoDensity", "atmoOffset", "atmoHaze", "atmoGlare", "atmoColor", "bloomIntensity", "bloomThreshold",
+    "ccSaturation", "ccContrast", "ccBrightness",
+}
+
+
+def _object_matches(changes: dict[str, Any], before: dict[str, Any], after: dict[str, Any]) -> bool:
+    if "color" in changes and str(after.get("color")).lower() != str(changes["color"]).lower():
+        return False
+    if "transparency" in changes and not math.isclose(after["transparency"], float(changes["transparency"]), abs_tol=0.0101):
+        return False
+    if "scale" in changes:
+        if after.get("className") == "Model":
+            if not math.isclose(after["scale"], changes["scale"], abs_tol=0.0011):
+                return False
+        elif not all(math.isclose(new, old * changes["scale"], abs_tol=0.025)
+                     for old, new in zip(before["size"], after["size"], strict=True)):
+            return False
+    if "deltaPos" in changes:
+        for axis, delta in enumerate(changes["deltaPos"]):
+            if axis == 1 and changes.get("snapToGround"):
+                continue
+            if not math.isclose(after["pos"][axis], before["pos"][axis] + delta, abs_tol=0.011):
+                return False
+    if "yawDeg" in changes and abs(math.remainder(after["rotDeg"][1] - changes["yawDeg"], 360)) > 0.11:
+        return False
+    return not changes.get("snapToGround") or before["pos"][1] != after["pos"][1]
+
+
+def _lighting_matches(patch: dict[str, Any], actual: Any) -> bool:
+    if not isinstance(actual, dict) or actual.get("ok") is not True or not patch:
+        return False
+    for key, expected in patch.items():
+        for prefix, flag in (("atmo", "hasAtmosphere"), ("cc", "hasColorCorrection"), ("bloom", "hasBloom")):
+            if key.startswith(prefix) and actual.get(flag) is False:
+                return False
+        observed = actual.get(key)
+        if isinstance(expected, bool):
+            if observed is not expected:
+                return False
+        elif isinstance(expected, (int, float)):
+            tolerance = 0.1 if key == "geographicLatitude" else (0.001 if key in ("atmoDensity", "atmoOffset") else 0.01)
+            if type(observed) not in (int, float) or not math.isclose(expected, observed, abs_tol=tolerance + 1e-6):
+                return False
+        elif not isinstance(observed, str) or observed.lower() != str(expected).lower():
+            return False
+    return True
 
 
 class VoiceAdapterEngine:
@@ -648,6 +708,10 @@ class VoiceAdapterEngine:
     # ------------------------------------------------------------------
     # Unified Tool Entrypoint (9 Semantic Primitives)
     # ------------------------------------------------------------------
+    def _uses_roblox(self) -> bool:
+        registry = getattr(self, "engine_registry", None)
+        return registry is None or getattr(registry.get_active(), "engine_id", None) == "roblox"
+
     async def call_tool(
         self,
         tool_name: str,
@@ -664,7 +728,9 @@ class VoiceAdapterEngine:
         t0 = time.perf_counter()
         result: dict[str, Any]
         try:
-            if tool_name == "gamecraft_voice_observe":
+            if not self._uses_roblox() and tool_name not in ENGINE_NEUTRAL_TOOLS:
+                result = {"ok": False, "mode": "sync", "spokenSummary": "此操作尚未接入当前引擎，未执行。"}
+            elif tool_name == "gamecraft_voice_observe":
                 result = await self._tool_observe(params)
             elif tool_name == "gamecraft_voice_explore_intent":
                 result = await self._tool_explore_intent(params, caller)
@@ -789,7 +855,7 @@ class VoiceAdapterEngine:
         pending_human = [h for h in getattr(self, '_human_actions', {}).values() if h.get("status") == "pending"]
 
         image_b64 = ""
-        if include_snap:
+        if include_snap and active_eid == "roblox":
             # 0ms zero-latency frame reuse when Milestone 2 live viewport stream is active
             if self.viewport_stream is not None:
                 live_got = self.viewport_stream.get_latest_frame_jpeg(max_width=768)
@@ -805,9 +871,10 @@ class VoiceAdapterEngine:
                     except Exception:
                         pass
 
-        vs_status = self.viewport_stream.status() if getattr(self, 'viewport_stream', None) is not None else None
+        vs_status = self.viewport_stream.status() if active_eid == "roblox" and getattr(self, 'viewport_stream', None) is not None else None
         active_focus = (vs_status or {}).get("activeFocus") if isinstance(vs_status, dict) else None
-        studio_txt = "Roblox Studio 已在线" if studio_online else "Roblox Studio 暂未连接"
+        engine_label = "Roblox Studio" if active_eid == "roblox" else active_eng.display_name
+        studio_txt = engine_label + (" 已在线" if studio_online else " 暂未连接")
         busy_txt = f"，正在跑 {len(active_ops)} 项任务" if active_ops else ""
         prop_txt = f"，画布正开着方案台（可选 A/B/C）" if active_prop else ""
         focus_txt = ""
@@ -817,7 +884,8 @@ class VoiceAdapterEngine:
         spoken = f"当前在「{proj.get('name', '游戏项目')}」，{studio_txt}{focus_txt}{busy_txt}{prop_txt}，随时可以开聊或调参。"
 
         data: dict[str, Any] = {
-            "project": {"id": pid, "name": proj.get("name"), "kind": proj.get("kind", "roblox")},
+            "project": {"id": pid, "name": proj.get("name"), "kind": proj.get("kind", active_eid)},
+            "engineId": active_eid,
             "sessionId": sid,
             "studioOnline": studio_online,
             "liveStream": {
@@ -868,24 +936,20 @@ class VoiceAdapterEngine:
     # 2) gamecraft_voice_explore_intent
     # ------------------------------------------------------------------
     async def _tool_explore_intent(self, params: dict[str, Any], caller: str) -> dict[str, Any]:
+        if not self._uses_roblox():
+            return {"ok": False, "mode": "sync", "spokenSummary": "当前引擎尚未接入实机方案预览。"}
         utterance = str(params.get("utterance") or "").strip()
         if not utterance:
             return {"ok": False, "mode": "sync", "spokenSummary": "请告诉我你大概想要的感觉或想法。"}
 
         scope = str(params.get("scope") or "auto").strip().lower()
+        if scope in ("auto", "atmosphere") and LOCAL_LIGHT_TARGET.search(utterance):
+            return {"ok": False, "mode": "sync", "spokenSummary": "请先选定要调整的灯具，已保留全局光照。"}
         want_images = bool(params.get("want_images", False))
         custom_options = params.get("custom_options") if isinstance(params.get("custom_options"), list) else None
 
         proj, sid = self._active_project_and_session()
-        current_lighting: dict[str, Any] | None = None
-        studios = await self.studio_bridge.list_studios(poll_attempts=1, poll_delay=0.06)
-        if studios:
-            try:
-                lres = await self.studio_bridge.execute_luau(READ_LIGHTING_LUAU, timeout=5.0)
-                if isinstance(lres, dict) and lres.get("ok", True):
-                    current_lighting = lres
-            except Exception:
-                pass
+        studio_id, current_lighting = await self._read_lighting_safe()
 
         # Capture brief context summary from recent messages for grounded creative divergence
         recent_msgs = self.db.list_messages(sid, limit=4)
@@ -905,9 +969,8 @@ class VoiceAdapterEngine:
         proposal["projectId"] = str(proj["id"])
         proposal["sessionId"] = sid
 
-        # Push baseline lighting for instant undo if atmosphere presets exist
-        if current_lighting and any(o.get("lightingPatch") for o in proposal.get("options") or []):
-            self._push_tune_baseline("lighting", current_lighting, "方案试看前原貌")
+        if studio_id:
+            proposal["studioId"] = studio_id
 
         self._proposals[proposal["id"]] = proposal
         self._active_proposal_id = proposal["id"]
@@ -980,15 +1043,14 @@ class VoiceAdapterEngine:
             if isinstance(lpatch, dict):
                 final_patch = apply_spoken_lighting_tweaks(lpatch, str(proposal.get("tweaks") or ""))
                 applied = await self._apply_lighting_live(final_patch, label=f"预览方案 {choice} · {opt.get('title')}", proposal=proposal)
+                if not applied:
+                    return {"ok": False, "mode": "sync", "spokenSummary": "未能验证预览结果，请检查实机连接和灯光参数。",
+                            "data": {"proposal": proposal, "studioApplied": False}}
                 proposal["previewingKey"] = choice
                 proposal["status"] = "previewing"
                 await self._emit_ui({"type": "voice_proposal", "proposal": proposal, "focusPane": "spatial"})
                 await self._push_voice_event("proposal_previewed", {"proposalId": proposal["id"], "choice": choice, "studioApplied": applied})
-                if applied:
-                    tw_txt = f"并按要求微调了" if tweaks else ""
-                    spoken = f"已经把方案 {choice}「{opt.get('title')}」切到实机画面{tw_txt}，觉得行的话告诉我确认，或者继续微调。"
-                else:
-                    spoken = f"已选中方案 {choice}「{opt.get('title')}」参数，当前 Roblox Studio 未连线，连上后就能秒看实机效果。"
+                spoken = f"实机已显示方案 {choice}「{opt.get('title')}」，可以确认或继续微调。"
                 return {
                     "ok": True,
                     "mode": "sync",
@@ -1032,8 +1094,13 @@ class VoiceAdapterEngine:
         spec = compile_proposal_to_spec(proposal, choice, tweaks="")
         # If it's a pure lighting proposal with no extra gameplay/code tweaks, apply directly as fast commit!
         if spec.get("lightingPatch") and proposal.get("scope") == "atmosphere" and not re.search(r"(加|做|建|写|脚本|玩法|模型|风车|蘑菇)", spec.get("tweaks") or ""):
-            await self._create_auto_checkpoint(f"语音光影确认前 · {spec['choiceTitle']}")
+            checkpoint = await self._create_auto_checkpoint(f"语音光影确认前 · {spec['choiceTitle']}")
+            if not checkpoint:
+                return {"ok": False, "mode": "sync", "spokenSummary": "未能创建检查点，已暂停提交。"}
             applied = await self._apply_lighting_live(spec["lightingPatch"], label=f"确认方案 {choice} · {spec['choiceTitle']}", proposal=proposal)
+            if not applied:
+                return {"ok": False, "mode": "sync", "spokenSummary": "实机没有确认灯光结果，方案未标记为已提交。",
+                        "data": {"proposal": proposal, "studioApplied": False}}
             proposal["status"] = "committed"
             await self._emit_ui({"type": "voice_proposal", "proposal": proposal})
             await self._push_voice_event("proposal_committed", {"proposalId": proposal["id"], "choice": choice})
@@ -1046,9 +1113,7 @@ class VoiceAdapterEngine:
             return {
                 "ok": True,
                 "mode": "sync",
-                "spokenSummary": f"方案 {choice}「{spec['choiceTitle']}」已经稳稳落进实机并存好检查点，随时喊撤回就能复原。"
-                if applied
-                else f"已锁定方案 {choice}「{spec['choiceTitle']}」配置。",
+                "spokenSummary": f"已在实机核对方案 {choice}「{spec['choiceTitle']}」的灯光参数。",
                 "data": {"spec": spec, "proposal": proposal, "studioApplied": applied},
                 "uiProjection": {"pane": "spatial", "proposalId": proposal["id"]},
             }
@@ -1284,6 +1349,8 @@ class VoiceAdapterEngine:
     # 5) gamecraft_voice_tune_live
     # ------------------------------------------------------------------
     async def _tool_tune_live(self, params: dict[str, Any], caller: str) -> dict[str, Any]:
+        if not self._uses_roblox():
+            return {"ok": False, "mode": "sync", "spokenSummary": "当前引擎未接入实机微调。"}
         category = str(params.get("category") or "lighting").strip().lower()
         action = str(params.get("action") or "set").strip().lower()
         target = str(params.get("target") or "").strip()
@@ -1297,9 +1364,11 @@ class VoiceAdapterEngine:
 
         # Category 1: Studio Lighting (fast <350ms + automatic baseline + Before/After)
         if category == "lighting":
-            cur = await self._read_lighting_safe()
-            if cur and not self._has_baseline_kind("lighting"):
-                self._push_tune_baseline("lighting", cur, "实时语音调光前原貌")
+            if LOCAL_LIGHT_TARGET.search(f"{target} {tweaks}"):
+                return {"ok": False, "mode": "sync", "spokenSummary": "这是单灯请求，不会改全局光照。请先在实机选定灯光。"}
+            studio_id, cur = await self._read_lighting_safe()
+            if not cur:
+                return {"ok": False, "mode": "sync", "spokenSummary": "无法读取当前灯光，未执行修改。"}
 
             patch: dict[str, Any] = {}
             if action == "preset" and target in TIME_OF_DAY_PRESETS:
@@ -1322,13 +1391,18 @@ class VoiceAdapterEngine:
             if tweaks:
                 patch = apply_spoken_lighting_tweaks(patch, tweaks)
 
-            applied = await self._apply_lighting_live(patch, label=f"语音调光 {target or tweaks or '参数'}")
+            patch = {key: value for key, value in patch.items() if key in LIGHTING_FIELDS and cur.get(key) != value}
+            if not patch:
+                return {"ok": False, "mode": "sync", "spokenSummary": "没有识别到可应用的灯光变化。"}
+            applied = await self._apply_lighting_live(
+                patch, label=f"语音调光 {target or tweaks or '参数'}", expected_studio=studio_id, baseline=cur)
             note = tweaks or target or "光影参数"
-            self._record_coalesced_tune(sid, f"光影：{note}")
+            if applied:
+                self._record_coalesced_tune(sid, f"光影：{note}")
             spoken = (
                 f"实机光影已按「{note}」调好了，不满意随时喊撤回。"
                 if applied
-                else "当前 Roblox Studio 未在线，连上后就能秒级调光。"
+                else "未能核实实机光照变化，请检查连接和实际参数。"
             )
             return {
                 "ok": applied,
@@ -1340,48 +1414,58 @@ class VoiceAdapterEngine:
 
         # Category 2: Studio 3D Object transform / scale / snap_ground
         if category == "object":
-            obj_path = target
-            if obj_path and not obj_path.startswith("Workspace"):
-                # Resolve fuzzy object name from live Studio
-                try:
-                    lres = await self.studio_bridge.execute_luau(build_list_studio_objects_luau(query=obj_path, limit=6), timeout=8.0)
-                    objs = (lres or {}).get("objects") if isinstance(lres, dict) else []
-                    if objs:
-                        obj_path = str(objs[0].get("path") or objs[0].get("fullName") or obj_path)
-                except Exception:
-                    pass
-            if not obj_path:
-                return {"ok": False, "mode": "sync", "spokenSummary": "请告诉我你要微调哪个部件或建筑的名字。"}
-
-            patch_obj: dict[str, Any] = {}
-            if "scale_mult" in pdict:
-                patch_obj["scaleFactor"] = float(pdict["scale_mult"])
-            if "scaleFactor" in pdict:
-                patch_obj["scaleFactor"] = float(pdict["scaleFactor"])
-            if pdict.get("snap_ground") or ("贴地" in tweaks):
-                patch_obj["snapToGround"] = True
-            for k in ("dx", "dy", "dz", "ry", "color", "transparency"):
-                if k in pdict:
-                    patch_obj[k] = pdict[k]
-            if not patch_obj and tweaks:
-                if "放大" in tweaks or "大一点" in tweaks:
-                    patch_obj["scaleFactor"] = 1.2
-                elif "缩小" in tweaks or "小一点" in tweaks:
-                    patch_obj["scaleFactor"] = 0.85
-
+            if not target:
+                return {"ok": False, "mode": "sync", "spokenSummary": "请指定要调整的部件。"}
             try:
-                res = await self.studio_bridge.execute_luau(build_apply_studio_object_luau(obj_path, patch_obj), timeout=12.0)
-                ok = isinstance(res, dict) and bool(res.get("ok", True))
-                self._record_coalesced_tune(sid, f"部件 {obj_path.split('.')[-1]}：{tweaks or list(patch_obj.keys())}")
-                return {
-                    "ok": ok,
-                    "mode": "sync",
-                    "spokenSummary": f"已经把「{obj_path.split('.')[-1]}」实时微调好了。" if ok else "微调该部件失败，请确认部件名是否在场景里。",
-                    "data": {"targetPath": obj_path, "patch": patch_obj, "result": res},
-                    "uiProjection": {"pane": "spatial"},
-                }
+                studios = await self.studio_bridge.list_studios(poll_attempts=1, poll_delay=0.06)
+                if len(studios) != 1:
+                    return {"ok": False, "mode": "sync", "spokenSummary": "请先确认唯一的 Studio 场景。"}
+                studio_id = studios[0]["id"]
+                exact = target.startswith("Workspace.")
+                query = build_list_studio_objects_luau(query=target, target_path=target if exact else "", limit=6)
+                found = await self.studio_bridge.execute_luau(query, studio_id=studio_id, timeout=8.0)
+                objects = found.get("objects") or [] if isinstance(found, dict) and found.get("ok", True) else []
+                if exact and isinstance(found, dict) and found.get("focused") and found.get("ok", True):
+                    objects = [found["focused"]]
+                if len(objects) != 1:
+                    return {"ok": False, "mode": "sync", "spokenSummary": "目标不唯一或未找到，请确认具体部件后再调整。",
+                            "data": {"candidates": [item.get("path") for item in objects]}}
+                before = objects[0]
+                path = str(before.get("path") or before.get("fullName") or "")
+                if not path.startswith("Workspace.") or (exact and target != path):
+                    return {"ok": False, "mode": "sync", "spokenSummary": "无法核对目标路径，没有执行修改。"}
+                changes = {key: pdict[key] for key in ("color", "transparency") if key in pdict}
+                factor = pdict.get("scale_mult", pdict.get("scaleFactor"))
+                if factor is None and ("放大" in tweaks or "大一点" in tweaks):
+                    factor = 1.2
+                if factor is None and ("缩小" in tweaks or "小一点" in tweaks):
+                    factor = 0.85
+                if factor is not None:
+                    changes["scale"] = float(before.get("scale") or 1.0) * float(factor)
+                if any(key in pdict for key in ("dx", "dy", "dz")):
+                    changes["deltaPos"] = [float(pdict.get(key, 0)) for key in ("dx", "dy", "dz")]
+                if "ry" in pdict:
+                    changes["yawDeg"] = float(pdict["ry"])
+                if pdict.get("snap_ground") or "贴地" in tweaks:
+                    changes["snapToGround"] = True
+                if not changes:
+                    return {"ok": False, "mode": "sync", "spokenSummary": "没有识别到可应用的部件参数，未执行修改。"}
+                result = await self.studio_bridge.execute_luau(
+                    build_apply_studio_object_luau(path, changes), studio_id=studio_id, timeout=12.0)
+                if not isinstance(result, dict) or result.get("ok") is not True or result.get("path") != path:
+                    return {"ok": False, "mode": "sync", "spokenSummary": "实机没有确认目标修改，请检查场景。"}
+                readback = await self.studio_bridge.execute_luau(
+                    build_list_studio_objects_luau(target_path=path, limit=1), studio_id=studio_id, timeout=8.0)
+                after = readback.get("focused") if isinstance(readback, dict) and readback.get("ok") else None
+                verified = bool(after and after.get("path") == path and _object_matches(changes, before, after))
+                if verified:
+                    self._record_coalesced_tune(sid, f"部件 {path.split('.')[-1]}：{tweaks or list(changes)}")
+                return {"ok": verified, "mode": "sync",
+                        "spokenSummary": f"已核对「{path.split('.')[-1]}」的修改。" if verified else "未能验证修改结果，请检查场景。",
+                        "data": {"targetPath": path, "patch": changes, "result": result, "readback": after},
+                        "uiProjection": {"pane": "spatial"}}
             except Exception as exc:
-                return {"ok": False, "mode": "sync", "spokenSummary": f"未能连接 Studio 调整部件：{exc}"}
+                return {"ok": False, "mode": "sync", "spokenSummary": f"无法确认部件修改：{exc}"}
 
         # Category 3: Luau Config live hot-patch
         if category == "config":
@@ -1717,8 +1801,7 @@ class VoiceAdapterEngine:
             sid = str(params.get("snapshot_id") or "").strip()
             if not sid:
                 return {"ok": False, "mode": "sync", "spokenSummary": "请提供需要回滚的快照编号。"}
-            res = cp.watchdog.rollback(sid, reason="语音指令指定回滚", auto=False)
-            return {"ok": True, "mode": "sync", "result": res, "spokenSummary": f"已回滚至快照 {sid}。"}
+            return await self._tool_evolve({"action": "rollback", "snapshot_id": sid})
         if action in ("base_plan", "base_upgrade"):
             upg = getattr(self, "base_upgrader", None)
             if upg is None:
@@ -1954,15 +2037,26 @@ class VoiceAdapterEngine:
     # ------------------------------------------------------------------
     # Internal Studio / Baseline / Checkpoint / Timeline Helpers
     # ------------------------------------------------------------------
-    async def _read_lighting_safe(self) -> dict[str, Any] | None:
+    async def _read_lighting_safe(self) -> tuple[str, dict[str, Any] | None]:
         try:
             studios = await self.studio_bridge.list_studios(poll_attempts=1, poll_delay=0.06)
-            if not studios:
-                return None
-            res = await self.studio_bridge.execute_luau(READ_LIGHTING_LUAU, timeout=6.0)
-            return res if isinstance(res, dict) and res.get("ok", True) else None
+            if len(studios) != 1:
+                return "", None
+            studio_id = studios[0]["id"]
+            res = await self.studio_bridge.execute_luau(READ_LIGHTING_LUAU, studio_id=studio_id, timeout=6.0)
+            return studio_id, res if isinstance(res, dict) and res.get("ok") is True else None
         except Exception:
-            return None
+            return "", None
+
+    async def _lighting_frame(self, studio_id: str) -> str:
+        try:
+            with tempfile.TemporaryDirectory(prefix="gamecraft-lighting-") as folder:
+                path = await asyncio.wait_for(
+                    self.studio_bridge.capture_image(Path(folder) / "frame.png", studio_id=studio_id), timeout=6.0)
+                url, _, _ = await asyncio.to_thread(compress_quick_frame_to_data_url, path, 820, 80)
+                return url
+        except Exception:
+            return ""
 
     async def _apply_lighting_live(
         self,
@@ -1970,43 +2064,63 @@ class VoiceAdapterEngine:
         *,
         label: str = "",
         proposal: dict[str, Any] | None = None,
+        expected_studio: str | None = None,
+        baseline: dict[str, Any] | None = None,
+        expected_state: dict[str, Any] | None = None,
     ) -> bool:
+        requested = {key: value for key, value in patch.items() if key in LIGHTING_FIELDS}
+        if not requested or not self._uses_roblox():
+            return False
         try:
             studios = await self.studio_bridge.list_studios(poll_attempts=1, poll_delay=0.06)
-            if not studios:
+            if len(studios) != 1:
                 return False
-            await self.studio_bridge.execute_luau(build_apply_lighting_luau(patch), timeout=10.0)
-            # Capture quick ephemeral preview frame for Before/After comparison if supported
+            studio_id = studios[0]["id"]
+            if expected_studio is not None and studio_id != expected_studio:
+                return False
+            if expected_state is not None:
+                current = await self.studio_bridge.execute_luau(READ_LIGHTING_LUAU, studio_id=studio_id, timeout=6.0)
+                if not _lighting_matches(expected_state, current):
+                    return False
             if proposal is not None:
-                try:
-                    proj, _ = self._active_project_and_session()
-                    snap_res = await self.studio_bridge.capture_screenshot(timeout=6.0)
-                    raw_path = Path(str((snap_res or {}).get("path") or ""))
-                    if raw_path.is_file():
-                        data_url, _, _ = await asyncio.to_thread(compress_quick_frame_to_data_url, raw_path, 820, 80)
-                        if not proposal.get("beforeFrameUrl"):
-                            proposal["beforeFrameUrl"] = data_url
-                        else:
-                            proposal["afterFrameUrl"] = data_url
-                            save_evolution_record(
-                                str(proj["id"]),
-                                {
-                                    "id": f"evo_voice_{uuid.uuid4().hex[:6]}",
-                                    "title": label or "语音光影对比",
-                                    "kind": "lighting",
-                                    "beforeUrl": proposal["beforeFrameUrl"],
-                                    "afterUrl": proposal["afterFrameUrl"],
-                                    "createdAt": int(time.time()),
-                                },
-                            )
-                except Exception:
-                    pass
-            return True
+                if proposal.setdefault("studioId", studio_id) != studio_id:
+                    return False
+                baseline = await self.studio_bridge.execute_luau(READ_LIGHTING_LUAU, studio_id=studio_id, timeout=6.0)
+                if not isinstance(baseline, dict) or baseline.get("ok") is not True:
+                    return False
+                if "beforeFrameUrl" not in proposal:
+                    proposal["beforeFrameUrl"] = await self._lighting_frame(studio_id)
+                proposal.pop("afterFrameUrl", None)
+            if baseline is not None and not requested.keys() <= baseline.keys():
+                return False
+            result = await self.studio_bridge.execute_luau(
+                build_apply_lighting_luau(requested), studio_id=studio_id, timeout=10.0)
+            if not isinstance(result, dict) or result.get("ok") is not True:
+                return False
+            readback = await self.studio_bridge.execute_luau(READ_LIGHTING_LUAU, studio_id=studio_id, timeout=6.0)
+            if not _lighting_matches(requested, readback):
+                return False
+            if baseline is not None:
+                original = {key: baseline[key] for key in requested if baseline[key] != readback[key]}
+                if original:
+                    self._push_tune_baseline("lighting", original, label)
+                    self._tune_baselines[-1].update(studioId=studio_id, expected={key: readback[key] for key in original})
         except Exception:
             return False
-
-    def _has_baseline_kind(self, kind: str) -> bool:
-        return any(b.get("kind") == kind for b in self._tune_baselines)
+        if proposal is not None and proposal.get("beforeFrameUrl"):
+            after = await self._lighting_frame(studio_id)
+            if after:
+                proposal["afterFrameUrl"] = after
+                try:
+                    project, _ = self._active_project_and_session()
+                    save_evolution_record(str(project["id"]), {
+                        "id": f"evo_voice_{uuid.uuid4().hex[:6]}", "title": label or "语音光影对比",
+                        "kind": "lighting", "beforeUrl": proposal["beforeFrameUrl"], "afterUrl": after,
+                        "createdAt": int(time.time()),
+                    })
+                except OSError:
+                    pass
+        return True
 
     def _push_tune_baseline(self, kind: str, state: dict[str, Any], label: str) -> None:
         self._tune_baselines.append({"kind": kind, "state": dict(state), "label": label, "at": int(time.time())})
@@ -2020,13 +2134,16 @@ class VoiceAdapterEngine:
         kind = entry["kind"]
         state = entry["state"]
         if kind == "lighting":
-            ok = await self._apply_lighting_live(state, label="复原光影")
+            ok = await self._apply_lighting_live(
+                state, label="复原光影", expected_studio=entry["studioId"], expected_state=entry["expected"])
+            if not ok:
+                self._tune_baselines.append(entry)
             await self._emit_ui({"type": "voice_status", "voice": self.status()})
             return {
                 "ok": ok,
                 "mode": "sync",
-                "spokenSummary": "已经恢复到刚才调光前的原始画面了。" if ok else "Studio 暂未在线，无法恢复光影。",
-                "data": {"reverted": kind},
+                "spokenSummary": "已核对调光前的原始参数。" if ok else "未能确认恢复结果，已保留撤销记录。",
+                "data": {"reverted": kind if ok else None},
                 "uiProjection": {"pane": "spatial"},
             }
         if kind == "config":
@@ -2192,14 +2309,10 @@ class VoiceAdapterEngine:
             return {"ok": bool(res.get("ok")), "mode": "sync", "result": res, "spokenSummary": sanitize_spoken_summary(spoken)}
         if action == "rollback":
             sid = str(params.get("snapshot_id") or "").strip()
-            if not sid:
-                logs = cp.watchdog.list_logs(limit=1)
-                sid = str(logs[0].get("snapshot_id") or "") if logs else ""
-            if not sid:
-                return {"ok": False, "mode": "sync", "spokenSummary": "暂无可回滚的进化快照。"}
-            res = await asyncio.to_thread(cp.watchdog.rollback, sid, "语音指令指定回滚")
+            res = await runner.undo_last(reason="语音指令指定回滚", snapshot_id=sid)
             ok = bool(res.get("ok"))
-            return {"ok": ok, "mode": "sync", "result": res, "spokenSummary": f"已回滚到快照 {sid}。" if ok else f"回滚失败：{res.get('error', '')}"}
+            message = "已撤回这次自进化修改。" if ok else "恢复未完成，请查看控制台的恢复记录。"
+            return {"ok": ok, "mode": "sync", "result": res, "spokenSummary": message}
         if action == "list_overlays":
             mgr = getattr(self, "overlay_manager", None)
             if mgr is None:

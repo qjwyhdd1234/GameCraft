@@ -557,7 +557,7 @@ export default function App() {
       ],
     },
     onRecoveryNotice: (rep) => {
-      showToast(`🛡️ 看门狗已自动回滚（${rep.snapshotId || "安全基线"}）：${rep.reason.slice(0, 90)}`);
+      showToast(`${rep.rolledBack ? "已回滚" : "恢复未完成"}：${rep.reason.slice(0, 120)}`);
     },
     onCommand: async (cmd) => {
       const a = cmd.action;

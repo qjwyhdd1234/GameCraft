@@ -95,7 +95,10 @@ else
 fi
 
 echo "[4/6] 检查前端构建产物 (frontend/dist)..."
-if [[ ! -f "$ROOT_DIR/frontend/dist/index.html" ]]; then
+if [[ -x "$ROOT_DIR/frontend/node_modules/.bin/vite" ]] && command -v npm >/dev/null 2>&1; then
+  echo "  用当前源码重新编译 React 前端..."
+  npm --prefix "$ROOT_DIR/frontend" run build
+elif [[ ! -f "$ROOT_DIR/frontend/dist/index.html" ]]; then
   if ! command -v npm >/dev/null 2>&1; then
     echo "[错误] 缺少 frontend/dist 且未安装 Node.js/npm，无法编译前端。"
     exit 1
@@ -123,6 +126,16 @@ ADD_DATA_ARGS=(
 if [[ -f "$ROOT_DIR/version.json" ]]; then
   ADD_DATA_ARGS+=(--add-data "$ROOT_DIR/version.json:.")
 fi
+if [[ -f "$ROOT_DIR/evolution/agent_runtime_policy.json" ]]; then
+  ADD_DATA_ARGS+=(--add-data "$ROOT_DIR/evolution/agent_runtime_policy.json:evolution")
+fi
+SENSEVOICE="sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17"
+for model in silero_vad.onnx 3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx \
+             "$SENSEVOICE/model.int8.onnx" "$SENSEVOICE/tokens.txt"; do
+  if [[ -f "$ROOT_DIR/models/voice/$model" ]]; then
+    ADD_DATA_ARGS+=(--add-data "$ROOT_DIR/models/voice/$model:models/voice/$(dirname "$model")")
+  fi
+done
 if [[ -f "$ROOT_DIR/models/mobilesam/mobile_sam_image_encoder.onnx" ]]; then
   ADD_DATA_ARGS+=(--add-data "$ROOT_DIR/models/mobilesam:models/mobilesam")
 fi

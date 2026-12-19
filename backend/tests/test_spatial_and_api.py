@@ -7,6 +7,7 @@ import base64
 import io
 import json
 import math
+import os
 from pathlib import Path
 import struct
 import tempfile
@@ -973,9 +974,13 @@ class SpatialAndApiTests(unittest.TestCase):
                 # Live Windows UIA list_apps check (safe read-only)
                 uia = WindowsUiaController()
                 try:
-                    apps_res = await uia.list_apps()
-                    self.assertTrue(apps_res.get("ok"), apps_res)
-                    self.assertIsInstance(apps_res.get("apps"), list)
+                    if os.name == "nt":
+                        apps_res = await uia.list_apps()
+                        self.assertTrue(apps_res.get("ok"), apps_res)
+                        self.assertIsInstance(apps_res.get("apps"), list)
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, "only supported on Windows"):
+                            await uia.list_apps()
                 finally:
                     uia.close()
 

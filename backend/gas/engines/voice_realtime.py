@@ -52,7 +52,7 @@ import websockets
 
 from ..config import APP_DATA_DIR, ConfigStore
 from .proxy import create_async_http_client, resolve_proxy_settings
-from .voice_adapter import VOICE_MCP_TOOL_SPECS, VoiceAdapterEngine
+from .voice_adapter import ENGINE_NEUTRAL_TOOLS, VOICE_MCP_TOOL_SPECS, VoiceAdapterEngine
 from .voice_intent_engine import sanitize_spoken_summary
 
 BroadcastFn = Callable[[dict[str, Any]], Awaitable[None]]
@@ -1735,6 +1735,9 @@ class VoiceRealtimeEngine:
         _reg = getattr(self, "engine_registry", None) or getattr(getattr(self, "voice_adapter", None), "engine_registry", None)
         _eng = _reg.get_active() if _reg is not None else None
         _eng_label = (_eng.display_name if _eng is not None else "3D 游戏引擎")
+        if _eng is not None and _eng.engine_id != "roblox":
+            available = [decl for decl in fn_decls if decl["name"] in ENGINE_NEUTRAL_TOOLS or decl["name"] == "voice_noop_ignore"]
+            return available, f"当前引擎为{_eng_label}，仅支持列出的工具。实机编辑暂未接入，请勿声称已修改场景。"
         system_inst = (
             f"你是 GameCraft 的原生实时游戏开发语音搭档，正在陪伴用户边看实时 3D 实机画面边开发 {_eng_label} 项目。\n"
             "【核心纪律】：\n"

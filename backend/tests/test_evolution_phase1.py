@@ -39,6 +39,7 @@ class TestEvolutionPhase1(unittest.TestCase):
             css.write_text("body { color: BROKEN; }", encoding="utf-8")
             (root / "evolution").mkdir(exist_ok=True)
             (root / "evolution/custom.css").write_text(".x{}", encoding="utf-8")
+            wd.record_post_change_files(snap["snapshot_id"], [])
 
             # Simulate crash/hang before heartbeat -> next boot auto-rolls back!
             wd2 = EvolutionWatchdog(project_root=root, data_dir=data, base_version="0.10")

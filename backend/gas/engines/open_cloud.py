@@ -11,6 +11,7 @@ Supports:
 from __future__ import annotations
 
 import asyncio
+from functools import wraps
 import hashlib
 import os
 import json
@@ -263,6 +264,22 @@ async def invoke_open_cloud(
 
 
 
+def _ledger_write(method):
+    @wraps(method)
+    def locked(self, *args, **kwargs):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with self.path.with_suffix(".lock").open("a+b") as lock:
+            if os.name == "nt":
+                import msvcrt
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(lock, fcntl.LOCK_EX)
+            return method(self, *args, **kwargs)
+    return locked
+
+
 class OpenCloudAssetCache:
     """SHA-256 upload deduplication cache & pending operation ledger (Stage 4)."""
 
@@ -297,13 +314,9 @@ class OpenCloudAssetCache:
         return {"uploaded": {}, "pending": {}, "operations": {}}
 
     def _save(self, data: dict[str, Any]) -> None:
-        try:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self.path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-            os.replace(tmp, self.path)
-        except Exception:
-            pass
+        tmp = self.path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, self.path)
 
     @staticmethod
     def _cache_key(sha256: str, scope: str = "") -> str:
@@ -322,22 +335,29 @@ class OpenCloudAssetCache:
         entry = uploaded.get(self._cache_key(sha256, scope)) if scope else uploaded.get(sha256)
         return dict(entry) if isinstance(entry, dict) and entry.get("assetId") else None
 
+    @_ledger_write
     def record_uploaded(self, sha256: str, entry: dict[str, Any], *, operation_id: str = "", scope: str = "") -> None:
         data = self._load()
         now = round(time.time(), 3)
         data["uploaded"][self._cache_key(sha256, scope)] = {**entry, "sha256": sha256, "cacheScope": scope, "uploadedAt": now}
         if operation_id:
             prev = data["pending"].pop(operation_id, None) or data["operations"].get(operation_id) or {}
-            data["operations"][operation_id] = {**prev, **entry, "operationId": operation_id, "status": "uploaded", "updatedAt": now}
+            status = prev.get("status") if prev.get("insertions") else "uploaded"
+            data["operations"][operation_id] = {**prev, **entry, "sha256": sha256, "cacheScope": scope,
+                                                "operationId": operation_id, "status": status, "updatedAt": now}
         self._save(data)
 
+    @_ledger_write
     def record_pending(self, operation_id: str, meta: dict[str, Any]) -> None:
         if not operation_id: return
         data = self._load()
+        previous = data["operations"].get(operation_id)
+        if previous and previous.get("sha256") == meta.get("sha256"):
+            return
         now = round(time.time(), 3)
         rec = {**meta, "operationId": operation_id, "status": "pending", "createdAt": now, "updatedAt": now}
         data["pending"][operation_id] = rec
-        data["operations"][operation_id] = {**(data["operations"].get(operation_id) or {}), **rec}
+        data["operations"][operation_id] = rec
         self._save(data)
 
     def get_pending(self, operation_id: str) -> dict[str, Any] | None:
@@ -349,6 +369,7 @@ class OpenCloudAssetCache:
         row = d["operations"].get(operation_id) or d["pending"].get(operation_id)
         return dict(row) if isinstance(row, dict) else None
 
+    @_ledger_write
     def mark_operation_failed(self, operation_id: str, error: Any, raw_data: Any = None) -> None:
         if not operation_id: return
         data = self._load()
@@ -356,20 +377,57 @@ class OpenCloudAssetCache:
         data["operations"][operation_id] = {**prev, "operationId": operation_id, "status": "failed", "error": error, "rawData": raw_data, "updatedAt": round(time.time(), 3)}
         self._save(data)
 
-    def mark_insertion(self, operation_id: str, target_key: str, state: str, result: Any = None) -> None:
+    @_ledger_write
+    def mark_insertion(self, operation_id: str, target_key: str, state: str, result: Any = None) -> dict[str, Any] | None:
         if not operation_id: return
         data = self._load()
         op = dict(data["operations"].get(operation_id) or data["pending"].get(operation_id) or {"operationId": operation_id})
         ins = dict(op.get("insertions") or {})
+        if state == "inserting" and target_key in ins:
+            return ins[target_key]
         ins[target_key] = {"state": state, "updatedAt": round(time.time(), 3), "result": result}
         op["insertions"] = ins
-        if state == "inserted": op["status"] = "inserted"
+        op["status"] = state
         data["operations"][operation_id] = op
         self._save(data)
 
     def list_summary(self) -> dict[str, Any]:
         data = self._load()
         return {"cachedCount": len(data["uploaded"]), "pending": list(data["pending"].values())}
+
+
+async def _insert_once(bridge: StudioBridge, cache: OpenCloudAssetCache, op_id: str, asset_id: str,
+                       name: str, meta: dict[str, Any], studio_id: str | None) -> dict[str, Any]:
+    parent = str(meta.get("parentPath") or "")
+    original = meta.get("studioId")
+    if original and studio_id and original != studio_id:
+        return {"ok": False, "inserted": False, "error": "原上传目标与当前 Studio 不一致"}
+    studio_id = original or studio_id
+    key = f"{studio_id or 'default'}::{parent}::{name}"
+    previous = await asyncio.to_thread(cache.mark_insertion, op_id, key, "inserting") if op_id else None
+    if previous:
+        done = previous["state"] == "inserted"
+        return {"ok": done, "inserted": done, "alreadyInserted": done,
+                "status": previous["state"], "insertResult": previous.get("result"),
+                **({} if done else {"error": "此前插入未确认，请先核对场景，未重复插入"})}
+    result = await insert_roblox_asset(bridge, asset_id=asset_id, asset_name=name,
+                                       asset_type=str(meta.get("insertType") or "Model"),
+                                       parent_path=parent, position=meta.get("position"), studio_id=studio_id)
+    success = bool(result.get("ok"))
+    state = "inserted" if success else "insert_failed"
+    if op_id:
+        await asyncio.to_thread(cache.mark_insertion, op_id, key, state, result)
+    return {"ok": success, "inserted": success, "status": state, "insertResult": result,
+            **({} if success else {"error": result.get("error") or "插入未确认"})}
+
+
+def _poll_error(cache: OpenCloudAssetCache, op_id: str, result: dict[str, Any]) -> dict[str, Any]:
+    raw = result.get("raw") or result.get("data")
+    if isinstance(raw, dict) and raw.get("done") is True:
+        error = result.get("error") or "云端处理已结束但未返回资产编号"
+        cache.mark_operation_failed(op_id, error, raw)
+        return {"ok": False, "pending": False, "status": "failed", "operationId": op_id, "error": error}
+    return {**result, "operationId": op_id, "pending": True}
 
 
 async def upload_and_insert_asset(
@@ -497,12 +555,12 @@ async def upload_and_insert_asset(
     op_id = _extract_operation_id(raw_data)
 
     # Persist pending operation immediately before polling
+    metadata = {"sha256": file_sha, "cacheScope": cache_scope, "file": str(abs_path), "displayName": name_clean,
+                "assetType": oc_type, "insertType": default_insert_type, "studioId": studio_id,
+                "parentPath": parent_path, "position": position}
+    if op_id:
+        asset_cache.record_pending(op_id, metadata)
     if not asset_id and op_id:
-        asset_cache.record_pending(op_id, {
-            "sha256": file_sha, "cacheScope": cache_scope, "file": str(abs_path), "displayName": name_clean,
-            "assetType": oc_type, "insertType": default_insert_type,
-            "parentPath": parent_path, "position": position,
-        })
         deadline = time.monotonic() + max(5.0, min(float(poll_timeout_sec), 120.0))
         poll_interval = 1.5
         last_poll: Any = None
@@ -518,23 +576,17 @@ async def upload_and_insert_asset(
             )
             last_poll = poll_res
             if not poll_res.get("ok"):
-                break
+                return _poll_error(asset_cache, op_id, poll_res)
             pdata = poll_res.get("data")
             asset_id = _extract_asset_id(pdata)
             done_flag = isinstance(pdata, dict) and bool(pdata.get("done"))
-            if asset_id or done_flag:
+            if done_flag and not asset_id:
+                return _poll_error(asset_cache, op_id, poll_res)
+            if asset_id:
                 raw_data = pdata
                 break
             poll_interval = min(poll_interval * 1.35, 4.0)
         if not asset_id:
-            if isinstance(raw_data, dict) and raw_data.get("error"):
-                asset_cache.mark_operation_failed(op_id, raw_data.get("error"), raw_data)
-                return {"ok": False, "pending": False, "status": "failed", "sha256": file_sha, "operationId": op_id, "error": str(raw_data.get("error")), "data": raw_data}
-            asset_cache.record_pending(op_id, {
-                "sha256": file_sha, "cacheScope": cache_scope, "file": str(abs_path), "displayName": name_clean,
-                "assetType": oc_type, "insertType": default_insert_type,
-                "parentPath": parent_path, "position": position,
-            })
             return {
                 "ok": True,
                 "pending": True,
@@ -564,17 +616,7 @@ async def upload_and_insert_asset(
     }
 
     if insert_into_scene and asset_id:
-        ins_res = await insert_roblox_asset(
-            studio_bridge,
-            asset_id=asset_id,
-            asset_name=name_clean,
-            asset_type=default_insert_type,
-            parent_path=parent_path,
-            position=position,
-            studio_id=studio_id,
-        )
-        out["inserted"] = bool(ins_res.get("ok"))
-        out["insertResult"] = ins_res
+        out.update(await _insert_once(studio_bridge, asset_cache, op_id, asset_id, name_clean, metadata, studio_id))
 
     return out
 
@@ -627,6 +669,8 @@ async def insert_roblox_asset(
     except Exception as exc:
         return {"ok": False, "error": str(exc)}
 
+    if data is None or _parse_open_cloud_error(data) or (isinstance(data, dict) and (data.get("ok") is False or data.get("inserted") is False)):
+        return {"ok": False, "error": _parse_open_cloud_error(data) or "未收到插入成功确认"}
     moved = False
     if position and len(position) == 3 and asset_name:
         px, py, pz = float(position[0]), float(position[1]), float(position[2])
@@ -670,54 +714,38 @@ async def resume_pending_operation(
         return {"ok": False, "error": "缺少 operation_id"}
     cache = OpenCloudAssetCache(cache_dir=cache_dir)
     meta = cache.get_operation(op_id) or {}
-    has_orig_meta = bool(meta and (meta.get("file") or meta.get("displayName") or meta.get("parentPath") or meta.get("sha256")))
-    poll_res = await invoke_open_cloud(
-        studio_bridge, endpoint=f"/assets/v1/operations/{op_id}", method="GET",
-        scopes=["asset:read"], studio_id=studio_id, timeout=20.0,
-    )
-    if not poll_res.get("ok"):
-        return poll_res
-    pdata = poll_res.get("data")
-    asset_id = _extract_asset_id(pdata)
-    if isinstance(pdata, dict) and pdata.get("error") and (pdata.get("done") or not asset_id):
-        cache.mark_operation_failed(op_id, pdata.get("error"), pdata)
-        return {"ok": False, "pending": False, "status": "failed", "operationId": op_id, "error": str(pdata.get("error")), "data": pdata}
-    if not asset_id:
-        return {"ok": True, "pending": True, "status": "pending", "operationId": op_id, "message": "云端仍在处理中，请稍后重试。", "data": pdata}
-    sha = str(meta.get("sha256") or "")
+    if meta.get("status") == "failed":
+        return {"ok": False, "pending": False, "status": "failed", "operationId": op_id, "error": meta.get("error")}
+    if meta.get("studioId") and studio_id and studio_id != meta["studioId"]:
+        return {"ok": False, "operationId": op_id, "error": "原上传目标与当前 Studio 不一致"}
+    studio_id = meta.get("studioId") or studio_id
     name = str(meta.get("displayName") or op_id)
-    if sha:
-        cache.record_uploaded(sha, {
-            "assetId": asset_id, "assetUri": f"rbxassetid://{asset_id}",
-            "assetType": str(meta.get("assetType") or "Model"),
-            "displayName": name, "file": str(meta.get("file") or ""),
-        }, operation_id=op_id, scope=str(meta.get("cacheScope") or ""))
-    out: dict[str, Any] = {
-        "ok": True, "pending": False, "status": "uploaded", "operationId": op_id,
-        "assetId": asset_id, "assetUri": f"rbxassetid://{asset_id}", "inserted": False,
-    }
-    if insert_into_scene:
-        if not has_orig_meta:
-            out["skippedInsertReason"] = "missing_operation_metadata"
-            return out
-        target_key = f"{studio_id or 'default'}::{meta.get('parentPath') or ''}::{name}"
-        prev_ins = (meta.get("insertions") or {}).get(target_key) or {}
-        if prev_ins.get("state") in ("inserting", "inserted"):
-            out["inserted"] = prev_ins.get("state") == "inserted"
-            out["alreadyInserted"] = True
-            out["status"] = "inserted" if out["inserted"] else "inserting"
-            out["insertResult"] = prev_ins.get("result")
-            return out
-        cache.mark_insertion(op_id, target_key, "inserting")
-        ins_res = await insert_roblox_asset(
-            studio_bridge, asset_id=asset_id, asset_name=name,
-            asset_type=str(meta.get("insertType") or "Model"),
-            parent_path=str(meta.get("parentPath") or ""),
-            position=meta.get("position"), studio_id=studio_id,
+    sha = str(meta.get("sha256") or "")
+    asset_id = str(meta.get("assetId") or "")
+    if not asset_id:
+        poll = await invoke_open_cloud(
+            studio_bridge, endpoint=f"/assets/v1/operations/{op_id}", method="GET",
+            scopes=["asset:read"], studio_id=studio_id, timeout=20.0,
         )
-        ok_ins = bool(ins_res.get("ok"))
-        cache.mark_insertion(op_id, target_key, "inserted" if ok_ins else "insert_failed", ins_res)
-        out["inserted"] = ok_ins
-        out["status"] = "inserted" if ok_ins else "insert_failed"
-        out["insertResult"] = ins_res
+        if not poll.get("ok"):
+            return _poll_error(cache, op_id, poll)
+        data = poll.get("data")
+        asset_id = _extract_asset_id(data)
+        if not asset_id:
+            if isinstance(data, dict) and data.get("done"):
+                return _poll_error(cache, op_id, poll)
+            return {"ok": True, "pending": True, "status": "pending", "operationId": op_id, "data": data}
+        if sha:
+            cache.record_uploaded(sha, {
+                "assetId": asset_id, "assetUri": f"rbxassetid://{asset_id}",
+                "assetType": str(meta.get("assetType") or "Model"),
+                "displayName": name, "file": str(meta.get("file") or ""),
+            }, operation_id=op_id, scope=str(meta.get("cacheScope") or ""))
+    out = {"ok": True, "pending": False, "status": "uploaded", "operationId": op_id,
+           "assetId": asset_id, "assetUri": f"rbxassetid://{asset_id}", "inserted": False}
+    if insert_into_scene:
+        if not (sha or meta.get("displayName") or meta.get("file") or meta.get("parentPath")):
+            out["skippedInsertReason"] = "missing_operation_metadata"
+        else:
+            out.update(await _insert_once(studio_bridge, cache, op_id, asset_id, name, meta, studio_id))
     return out

@@ -637,6 +637,8 @@ def create_app(
             wd = getattr(_app.state, "evolution_watchdog", None)
             if wd is not None:
                 wd.check_and_recover_on_startup()
+                if not getattr(_app.state, "degraded_mode", False):
+                    wd.mark_boot_healthy()
         except Exception:
             pass
         yield
@@ -679,7 +681,6 @@ def create_app(
     app = FastAPI(title="GameCraft", version=__version__, lifespan=lifespan)
     app.state.degraded_mode = orchestrator is None
     app.state.orchestrator_error = orchestrator_error
-    app.state._boot_marked_healthy = False
     app.add_middleware(
         CORSMiddleware,
         allow_origins=["http://127.0.0.1:5178", "http://localhost:5178", "http://127.0.0.1:47890", "http://localhost:47890"],
@@ -792,14 +793,6 @@ def create_app(
     @app.get("/api/health")
     async def health():
         degraded = bool(getattr(app.state, "degraded_mode", False))
-        if not degraded and not getattr(app.state, "_boot_marked_healthy", False):
-            wd = getattr(app.state, "evolution_watchdog", None)
-            if wd is not None and hasattr(wd, "mark_boot_healthy"):
-                try:
-                    wd.mark_boot_healthy()
-                    app.state._boot_marked_healthy = True
-                except Exception:
-                    pass
         return {
             "ok": not degraded,
             "apiReady": True,

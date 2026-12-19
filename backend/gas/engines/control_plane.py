@@ -116,17 +116,24 @@ def register_control_plane_routes(app: FastAPI, hub: ControlPlaneHub) -> None:
         if bool(getattr(app.state, "degraded_mode", False)):
             return {"ok": False, "degradedMode": True, "skipped": True, **hub.watchdog.get_status()}
         body = payload or {}
-        return hub.watchdog.mark_healthy(
-            snapshot_id=body.get("snapshotId"),
-            client_info=body.get("clientInfo") if isinstance(body.get("clientInfo"), dict) else None,
-        )
+        info = body.get("clientInfo") if isinstance(body.get("clientInfo"), dict) else {}
+        snapshot_id = str(body.get("snapshotId") or "")
+        if not snapshot_id:
+            return hub.watchdog.get_status()
+        runner = getattr(app.state, "evolution_runner", None)
+        if runner:
+            return await runner.confirm_frontend(snapshot_id, info)
+        return await asyncio.to_thread(hub.watchdog.confirm_frontend, snapshot_id, info)
 
     @app.post("/api/control/fatal-error")
     async def api_control_fatal_error(payload: dict[str, Any]):
-        return hub.watchdog.report_fatal_error(
-            error=str(payload.get("error") or "Unknown fatal error"),
-            stack=str(payload.get("stack") or ""),
-        )
+        error = str(payload.get("error") or "Unknown fatal error")
+        stack = str(payload.get("stack") or "")
+        snapshot_id = str(payload.get("snapshotId") or "")
+        runner = getattr(app.state, "evolution_runner", None)
+        if runner:
+            return await runner.report_fatal_error(error, stack, snapshot_id)
+        return await asyncio.to_thread(hub.watchdog.report_fatal_error, error, stack, snapshot_id)
 
     @app.websocket("/ws/control")
     async def ws_control_plane(ws: WebSocket):
@@ -174,7 +181,11 @@ def register_control_plane_routes(app: FastAPI, hub: ControlPlaneHub) -> None:
         if not snap_id:
             raise HTTPException(status_code=400, detail="Missing snapshotId")
         try:
-            return hub.watchdog.rollback(snap_id, reason=str(payload.get("reason") or "用户手动撤回"), auto=False)
+            runner = getattr(app.state, "evolution_runner", None)
+            reason = str(payload.get("reason") or "用户手动撤回")
+            if runner:
+                return await runner.undo_last(reason=reason, snapshot_id=snap_id)
+            return await asyncio.to_thread(hub.watchdog.rollback, snap_id, reason=reason)
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
 

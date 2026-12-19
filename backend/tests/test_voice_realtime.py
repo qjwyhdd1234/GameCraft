@@ -5,6 +5,7 @@ import unittest
 from unittest.mock import AsyncMock, patch
 
 from backend.gas.engines.voice_realtime import VoiceRealtimeEngine
+from backend.gas.engines.voice_adapter import VoiceAdapterEngine
 
 
 class _FakeResponse:
@@ -41,6 +42,76 @@ class _FakeConfigStore:
 
 
 class VoiceRealtimeTests(unittest.TestCase):
+    def test_voice_rollback_reports_conflicts_from_both_entry_points(self):
+        adapter = VoiceAdapterEngine.__new__(VoiceAdapterEngine)
+        adapter._active_project_and_session = lambda: ({"id": "project"}, "session")
+        runner = SimpleNamespace(undo_last=AsyncMock(return_value={"ok": False, "status": "recovery_failed"}))
+        adapter.bind_evolution(object(), runner)
+        params = {"action": "rollback", "snapshot_id": "example"}
+        for operation in (adapter._tool_evolve(params), adapter._tool_steer_or_stop(params, "test")):
+            result = asyncio.run(operation)
+            self.assertFalse(result["ok"])
+            self.assertIn("未完成", result["spokenSummary"])
+            self.assertEqual(runner.undo_last.await_args.kwargs["snapshot_id"], "example")
+        self.assertEqual(runner.undo_last.await_count, 2)
+
+    def test_single_lamp_request_cannot_adjust_global_lighting(self):
+        adapter = VoiceAdapterEngine.__new__(VoiceAdapterEngine)
+        adapter._active_project_and_session = lambda: ({"id": "project"}, "session")
+        adapter.studio_bridge = SimpleNamespace(list_studios=AsyncMock())
+        request = "把吧台第二盏灯调暖一点"
+        self.assertFalse(asyncio.run(adapter._tool_explore_intent({"utterance": request}, "test"))["ok"])
+        self.assertFalse(asyncio.run(adapter._tool_tune_live({"tweaks": request}, "test"))["ok"])
+        adapter.studio_bridge.list_studios.assert_not_awaited()
+
+    def test_lighting_undo_requires_same_studio_and_unchanged_values(self):
+        adapter = VoiceAdapterEngine.__new__(VoiceAdapterEngine)
+        adapter._tune_baselines = []
+        adapter.status = lambda: {}
+        adapter._emit_ui = AsyncMock()
+        initial = {"ok": True, "brightness": 1, "clockTime": 10}
+        changed = {"ok": True, "brightness": 2}
+        bridge = SimpleNamespace(list_studios=AsyncMock(return_value=[{"id": "original"}]),
+                                 execute_luau=AsyncMock(side_effect=[{"ok": True}, changed]))
+        adapter.studio_bridge = bridge
+        self.assertTrue(asyncio.run(adapter._apply_lighting_live({"brightness": 2}, baseline=initial)))
+        self.assertEqual(adapter._tune_baselines[-1]["state"], {"brightness": 1})
+        bridge.list_studios.return_value = [{"id": "other"}]
+        self.assertFalse(asyncio.run(adapter._revert_last_tune_baseline())["ok"])
+        self.assertEqual(bridge.execute_luau.await_count, 2)
+        bridge.list_studios.return_value = [{"id": "original"}]
+        bridge.execute_luau.side_effect = [{"ok": True, "brightness": 3}, changed, {"ok": True}, initial]
+        self.assertFalse(asyncio.run(adapter._revert_last_tune_baseline())["ok"])
+        self.assertEqual(bridge.execute_luau.await_count, 3)
+        self.assertTrue(asyncio.run(adapter._revert_last_tune_baseline())["ok"])
+        self.assertFalse(adapter._tune_baselines)
+
+    def test_lighting_requires_positive_ack_and_matching_readback(self):
+        adapter = VoiceAdapterEngine.__new__(VoiceAdapterEngine)
+        adapter.studio_bridge = SimpleNamespace(list_studios=AsyncMock(return_value=[{"id": "studio"}]))
+        for responses, expected in (
+            ([{"ok": False}], False),
+            (["[Luau Error] rejected"], False),
+            ([{"ok": True}, {"ok": True, "brightness": 1}], False),
+            ([{"ok": True}, {"ok": True, "brightness": 2.5}], True),
+        ):
+            adapter.studio_bridge.execute_luau = AsyncMock(side_effect=responses)
+            self.assertEqual(asyncio.run(adapter._apply_lighting_live({"brightness": 2.5})), expected)
+            self.assertEqual(adapter.studio_bridge.execute_luau.await_count, len(responses))
+
+    def test_ambiguous_target_and_empty_patch_do_not_write(self):
+        adapter = VoiceAdapterEngine.__new__(VoiceAdapterEngine)
+        adapter._active_project_and_session = lambda: ({"id": "project"}, "session")
+        for count in (0, 1, 3):
+            objects = [{"path": f"Workspace.Bar.Lamp{number}"} for number in range(count)]
+            adapter.studio_bridge = SimpleNamespace(
+                list_studios=AsyncMock(return_value=[{"id": "studio"}]),
+                execute_luau=AsyncMock(return_value={"ok": True, "objects": objects}))
+            result = asyncio.run(adapter._tool_tune_live(
+                {"category": "object", "target": "吧台第二盏灯", "tweaks": "暖一点"}, "test"))
+            self.assertFalse(result["ok"])
+            self.assertEqual(adapter.studio_bridge.execute_luau.await_count, 1)
+
     def _make_engine(self, api_key: str = "test-key-1") -> VoiceRealtimeEngine:
         adapter = SimpleNamespace(
             call_tool=AsyncMock(return_value={"ok": True, "summary": "done"}),
@@ -357,8 +428,7 @@ class TestVoiceWorkspaceAndSystemCoverage(unittest.TestCase):
 
     def test_evolve_4_branches_and_workers(self):
         va, _st = self._make_adapter()
-        va.control_plane.watchdog.list_logs = staticmethod(lambda limit=1: [{"snapshot_id": "snap_9"}])
-        va.control_plane.watchdog.rollback = staticmethod(lambda sid, reason="": {"ok": True, "snapshot_id": sid})
+        va.evolution_runner = SimpleNamespace(undo_last=AsyncMock(return_value={"ok": True, "snapshot_id": "snap_9"}))
         class _Ovl:
             def list_overlays(self): return [{"id": "o1", "title": "暗夜紫"}]
         class _BaseUp:
@@ -377,6 +447,7 @@ class TestVoiceWorkspaceAndSystemCoverage(unittest.TestCase):
         async def _run():
             for act in ("rollback", "list_overlays", "base_plan", "base_upgrade"):
                 self.assertTrue((await va.call_tool("gamecraft_voice_evolve", {"action": act, "target_ref": "origin/main"}))["ok"])
+            va.evolution_runner.undo_last.assert_awaited_once_with(reason="语音指令指定回滚", snapshot_id="")
             self.assertTrue((await va.call_tool("gamecraft_voice_workspace", {"action": "spawn_worker", "role": "ui", "prompt": "做背包"}))["ok"])
             self.assertTrue((await va.call_tool("gamecraft_voice_workspace", {"action": "reply_worker", "answer": "按方案A"}))["ok"])
             self.assertTrue((await va.call_tool("gamecraft_voice_workspace", {"action": "cancel_all_workers"}))["ok"])

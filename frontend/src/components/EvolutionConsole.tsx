@@ -21,7 +21,14 @@ interface EvoStatus {
   activeSnapshotId: string | null;
   pendingVerifySnapshotId: string | null;
   lastHealthyAt: number | null;
-  lastRecoveryReport: { snapshotId?: string; reason?: string; timestamp?: number } | null;
+  lastRecoveryReport: {
+    snapshotId?: string;
+    reason?: string;
+    rolledBack?: boolean;
+    conflicts?: string[];
+    missingBackups?: string[];
+    verifyFailed?: string[];
+  } | null;
   protectedPaths: string[];
   snapshotCount: number;
   recentLogs: EvoLogRecord[];
@@ -133,7 +140,7 @@ export const EvolutionConsole: React.FC<Props> = ({ onClose, onToast, onReplayOn
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ reason: "控制台一键撤回" }),
       }).then((r) => r.json());
-      onToast(res.ok ? `已撤回至快照 ${res.snapshotId || ""}` : `撤回失败: ${res.error || res.detail || "无可撤回快照"}`);
+      onToast(res.ok ? "已撤回上一次修改" : `撤回未完成，${res.error || res.detail || "无可撤回快照"}`);
       await loadAll(false);
     } finally {
       setBusy(false);
@@ -148,7 +155,7 @@ export const EvolutionConsole: React.FC<Props> = ({ onClose, onToast, onReplayOn
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ snapshotId, reason: "控制台手动回滚" }),
       }).then((r) => r.json());
-      onToast(res.ok ? `已回滚至快照 ${snapshotId}` : `回滚失败: ${res.detail || res.error || "未知错误"}`);
+      onToast(res.ok ? "已撤回所选修改" : `恢复未完成，${res.detail || res.error || "未知错误"}`);
       await loadAll(false);
     } finally {
       setBusy(false);
@@ -354,8 +361,11 @@ export const EvolutionConsole: React.FC<Props> = ({ onClose, onToast, onReplayOn
               </div>
               {status?.lastRecoveryReport && (
                 <div style={{ ...cardStyle, borderColor: "rgba(248,113,113,0.45)", background: "rgba(248,113,113,0.08)" }}>
-                  <strong>🛡️ 最近一次自动回滚记录</strong>
+                  <strong>{status.lastRecoveryReport.rolledBack ? "最近一次恢复已完成" : "最近一次恢复未完成"}</strong>
                   <div style={{ fontSize: 12, marginTop: 4 }}>{status.lastRecoveryReport.reason}</div>
+                  {status.lastRecoveryReport.conflicts?.map(path => <div key={path}>已保留当前内容 · {path}</div>)}
+                  {status.lastRecoveryReport.missingBackups?.map(path => <div key={path}>缺少备份 · {path}</div>)}
+                  {status.lastRecoveryReport.verifyFailed?.map(path => <div key={path}>校验失败 · {path}</div>)}
                 </div>
               )}
               {(!status?.recentLogs || status.recentLogs.length === 0) ? (
@@ -370,7 +380,7 @@ export const EvolutionConsole: React.FC<Props> = ({ onClose, onToast, onReplayOn
                           {rec.tier} · {rec.status}
                         </span>
                       </div>
-                      <button style={btnStyle} disabled={busy} onClick={() => handleRollback(rec.snapshot_id)}>回滚到此版</button>
+                      <button style={btnStyle} disabled={busy || !["applied", "pending_verify", "recovery_failed", "partial_rollback"].includes(rec.status)} onClick={() => handleRollback(rec.snapshot_id)}>撤回此修改</button>
                     </div>
                     <div style={{ fontSize: 11, color: "#94a3b8", marginTop: 4 }}>
                       快照 {rec.snapshot_id} · {fmtTime(rec.created_at)}{rec.executor ? ` · 执行器 ${rec.executor}` : ""}

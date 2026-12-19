@@ -5,8 +5,11 @@ import json, os, posixpath, shutil, subprocess, time, uuid
 from dataclasses import asdict, dataclass, field, is_dataclass
 from pathlib import Path
 from typing import Any
+from ..bootstrap_recovery import BOOT_LOOP_THRESHOLD, _atomic_write_json, consume_bootstrap, file_version, restore_snapshot, start_boot
 
 IMMUTABLE_PROTECTED_PATHS: tuple[str, ...] = (
+    "dreamcraft_entry.py",
+    "backend/gas/bootstrap_recovery.py",
     "backend/gas/engines/evolution_watchdog.py",
     "backend/gas/engines/local_fleet.py",
     "backend/gas/engines/control_plane.py",
@@ -26,7 +29,6 @@ DEPENDENCY_MANIFEST_PATHS: tuple[str, ...] = (
 SENSITIVE_FILENAME_TOKENS: tuple[str, ...] = (".env", "secrets", "credentials", "id_rsa", "id_ed25519")
 SENSITIVE_EXTENSIONS: tuple[str, ...] = (".pem", ".key", ".pfx", ".p12")
 SENSITIVE_EXACT_NAMES: tuple[str, ...] = ("config.json", "secrets.json")
-BOOT_LOOP_THRESHOLD: int = 2
 LIGHT_MAX_ACTUAL_FILES: int = 3
 
 def _norm_rel(path: str) -> str:
@@ -210,41 +212,19 @@ class EvolutionWatchdog:
         if self._startup_checked:
             return self._state.get("lastRecoveryReport") if self._boot_recovery_triggered else None
         self._startup_checked = True
-        self._state["bootCount"] = int(self._state.get("bootCount") or 0) + 1
+        if not consume_bootstrap(self.state_path, self._state):
+            start_boot(self._state, self.state_path, self.project_root)
         self._state["baseVersion"] = self.base_version
-        failed_boots = int(self._state.get("consecutiveFailedBoots") or 0) + 1
-        self._state["consecutiveFailedBoots"] = failed_boots
-        pending_id = self._state.get("pendingVerifySnapshotId")
-        if pending_id:
+        report = self._state.get("lastRecoveryReport") or {}
+        if report.get("bootId") == self._state["bootId"]:
             self._boot_recovery_triggered = True
-            res = self.rollback(pending_id, reason="上次自进化改动后未收到健康心跳（疑似启动卡死或崩溃），看门狗已自动回滚到上一健康快照。", auto=True)
-            if res.get("rolledBack"):
-                self._state["consecutiveFailedBoots"] = 0
-                self._save_state()
-            return res.get("report")
-        if failed_boots >= BOOT_LOOP_THRESHOLD:
-            target_id = self._state.get("activeSnapshotId") or self._latest_applied_snapshot_id()
-            if target_id:
-                self._boot_recovery_triggered = True
-                res = self.rollback(
-                    target_id,
-                    reason=f"连续 {failed_boots} 次启动未通过健康检查（疑似 Boot-Loop 崩溃），看门狗已自动回滚快照 {target_id}。",
-                    auto=True,
-                )
-                if res.get("rolledBack"):
-                    self._state["consecutiveFailedBoots"] = 0
-                    self._save_state()
-                return res.get("report")
-        self._save_state()
-        return None
-
-    def _latest_applied_snapshot_id(self) -> str | None:
-        for rec in self.list_logs(limit=50):
-            if rec.get("status") == "applied" and rec.get("snapshot_id"):
-                return str(rec["snapshot_id"])
+            self._rewrite_log_status(report["snapshotId"], report["status"], error=report["reason"],
+                                     rolled_back_at=report["at"] if report["rolledBack"] else None)
+            return report
         return None
 
     def mark_boot_healthy(self) -> dict[str, Any]:
+        self._state["bootInProgress"] = False
         self._state["consecutiveFailedBoots"] = 0
         self._state["lastHealthyAt"] = time.time()
         self._save_state()
@@ -326,17 +306,25 @@ class EvolutionWatchdog:
             return {"ok": False, "error": f"Missing index.html in {s}"}
         self.dist_slots_dir.mkdir(parents=True, exist_ok=True)
         cur = self.get_active_frontend_slot()
-        nxt = "slot_b" if cur == "slot_a" else "slot_a"
+        snapshot_id = self._state.get("pendingVerifySnapshotId")
+        nxt = "slot_" + (snapshot_id or uuid.uuid4().hex)
         dst = self.dist_slots_dir / nxt
         if dst.exists():
-            shutil.rmtree(dst)
+            return {"ok": False, "error": "已发布的版本不能覆盖"}
         shutil.copytree(s, dst)
         if not (dst / "index.html").is_file():
             return {"ok": False, "error": "index.html missing after slot copy"}
         af = self.dist_slots_dir / "active.json"
-        tmp = af.with_suffix(".tmp")
-        tmp.write_text(json.dumps({"active": nxt, "previous": cur, "updatedAt": time.time()}, indent=2), encoding="utf-8")
-        os.replace(tmp, af)
+        if snapshot_id:
+            manifest = self.snapshots_dir / snapshot_id / "manifest.json"
+            meta = json.loads(manifest.read_text(encoding="utf-8"))
+            meta["frontend_slot_after"] = nxt
+            _atomic_write_json(manifest, meta)
+            index = dst / "index.html"
+            html = index.read_text(encoding="utf-8")
+            marker = f'<meta name="gamecraft-snapshot" content="{snapshot_id}">'
+            index.write_text(html.replace("</head>", marker + "</head>", 1), encoding="utf-8")
+        _atomic_write_json(af, {"active": nxt, "previous": cur, "snapshotId": snapshot_id, "updatedAt": time.time()})
         return {"ok": True, "slot": nxt, "previous": cur, "path": str(dst)}
 
     def rollback_frontend_slot(self, target_slot: str | None = None, *, has_target: bool = False) -> bool:
@@ -367,7 +355,7 @@ class EvolutionWatchdog:
                 dst = files_dir / rel
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(src_f, dst)
-                sha = self._file_sha256(src_f)
+                sha = self._file_sha256(dst)
             meta.setdefault("files", []).append({"path": rel, "existed": existed, "sha256": sha})
             seen.add(rel)
             added.append(rel)
@@ -387,26 +375,64 @@ class EvolutionWatchdog:
         self._save_state()
 
     def record_post_change_files(self, snapshot_id: str, actual_files: list[str]) -> None:
-        mf = self.snapshots_dir / snapshot_id / "manifest.json"
-        if not mf.is_file():
-            return
-        meta = json.loads(mf.read_text(encoding="utf-8"))
-        seen = {_norm_rel(e["path"]) for e in meta.get("files", [])}
-        added = False
-        for f in actual_files:
-            rel = _norm_rel(f)
-            if rel and rel not in seen:
-                meta.setdefault("files", []).append({"path": rel, "existed": False, "sha256": ""})
-                seen.add(rel); added = True
-        if added:
-            tmp = mf.with_suffix(".tmp")
-            tmp.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
-            os.replace(tmp, mf)
+        manifest = self.snapshots_dir / snapshot_id / "manifest.json"
+        meta = json.loads(manifest.read_text(encoding="utf-8"))
+        seen = {entry["path"] for entry in meta["files"]}
+        for name in actual_files:
+            rel = _norm_rel(name)
+            if not rel or is_path_escaping(rel, self.project_root) or is_sensitive_path(rel) or is_immutable_path(rel):
+                raise ValueError(f"Invalid change: {rel}")
+            if rel not in seen:
+                meta["files"].append({"path": rel, "existed": False, "sha256": ""})
+                seen.add(rel)
+        for rel in seen:
+            if rel not in meta["writes"]:
+                meta["writes"][rel] = file_version(self.project_root / rel)
+        _atomic_write_json(manifest, meta)
+
+    def prepare_merge(self, snapshot_id: str, expected: dict[str, str | None]) -> None:
+        self.ensure_files_snapshotted(snapshot_id, list(expected))
+        manifest = self.snapshots_dir / snapshot_id / "manifest.json"
+        meta = json.loads(manifest.read_text(encoding="utf-8"))
+        originals = {entry["path"]: entry["sha256"] if entry["existed"] else None for entry in meta["files"]}
+        for rel, version in expected.items():
+            if version != originals[rel] or file_version(self.project_root / rel) != version:
+                raise FileExistsError(rel)
+
+    def begin_write(self, snapshot_id: str, rel: str) -> None:
+        """Identify a possible interrupted write without claiming ownership of it."""
+        manifest = self.snapshots_dir / snapshot_id / "manifest.json"
+        meta = json.loads(manifest.read_text(encoding="utf-8"))
+        meta["writing"] = rel
+        _atomic_write_json(manifest, meta)
+
+    def record_write(self, snapshot_id: str, rel: str, version: str | None) -> None:
+        manifest = self.snapshots_dir / snapshot_id / "manifest.json"
+        meta = json.loads(manifest.read_text(encoding="utf-8"))
+        meta.pop("writing", None)
+        meta["writes"][rel] = version
+        _atomic_write_json(manifest, meta)
+
+    def verify_written_files(self, snapshot_id: str) -> list[str]:
+        manifest = self.snapshots_dir / snapshot_id / "manifest.json"
+        writes = json.loads(manifest.read_text(encoding="utf-8"))["writes"]
+        return [rel for rel, expected in writes.items() if file_version(self.project_root / rel) != expected]
+
+    def confirm_frontend(self, snapshot_id: str, info: dict[str, Any]) -> dict[str, Any]:
+        if not snapshot_id or snapshot_id != self._state.get("pendingVerifySnapshotId"):
+            return {"ok": False, "error": "页面与待验收快照不匹配"}
+        active = self.dist_slots_dir / "active.json"
+        if not active.is_file() or json.loads(active.read_text(encoding="utf-8")).get("snapshotId") != snapshot_id:
+            return {"ok": False, "error": "当前页面不是候选版本"}
+        if self.verify_written_files(snapshot_id):
+            return {"ok": False, "error": "验收期间文件已变化"}
+        return self.mark_healthy(snapshot_id, info)
 
     def create_snapshot(
         self, title: str, touched_files: list[str],
         intent: IntentSpec | dict[str, Any] | None = None,
         tier: str | None = None, executor: str = "voice-control-plane",
+        *, managed: bool = False,
     ) -> dict[str, Any]:
         raw_files = [str(f).strip() for f in touched_files if str(f).strip()]
         escaping = [f for f in raw_files if is_path_escaping(f, self.project_root)]
@@ -433,7 +459,7 @@ class EvolutionWatchdog:
                 dst = files_dir / rel
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(src, dst)
-                sha = self._file_sha256(src)
+                sha = self._file_sha256(dst)
             manifest_files.append({"path": rel, "existed": existed, "sha256": sha})
         intent_dict = asdict(intent) if (is_dataclass(intent) and not isinstance(intent, type)) else (intent or {"goal": title})
         meta = {
@@ -441,6 +467,8 @@ class EvolutionWatchdog:
             "tier": resolved_tier, "base_version": self.base_version,
             "git_head": self._git_head(), "source_root": str(self.project_root), "frontend_slot_before": self.get_active_frontend_slot(), "files": manifest_files,
             "intent": intent_dict, "executor": executor,
+            "managed": managed, "writes": {},
+            "previous_snapshot_id": self._state.get("activeSnapshotId"),
         }
         (snap_dir / "manifest.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
         rec = EvolutionRecord(
@@ -455,13 +483,20 @@ class EvolutionWatchdog:
 
     def mark_healthy(self, snapshot_id: str | None = None, client_info: dict[str, Any] | None = None) -> dict[str, Any]:
         now = time.time()
-        target_id = snapshot_id or self._state.get("pendingVerifySnapshotId")
+        target_id = snapshot_id
         if target_id:
+            if self._state.get("pendingVerifySnapshotId") != target_id:
+                return {"ok": False, "error": "快照不是当前待验收版本"}
+            manifest = self.snapshots_dir / target_id / "manifest.json"
+            meta = json.loads(manifest.read_text(encoding="utf-8"))
+            if not meta.get("managed") and not meta.get("writes"):
+                self.record_post_change_files(target_id, [])
             self._rewrite_log_status(target_id, status="applied")
             self._state["activeSnapshotId"] = target_id
             self._state["lastHealthySnapshotId"] = target_id
             if self._state.get("pendingVerifySnapshotId") == target_id:
                 self._state["pendingVerifySnapshotId"] = None
+        self._state["bootInProgress"] = False
         self._state["consecutiveFailedBoots"] = 0
         self._state["lastHealthyAt"] = now
         if client_info:
@@ -469,16 +504,11 @@ class EvolutionWatchdog:
         self._save_state()
         return self.get_status()
 
-    def report_fatal_error(self, error: str, stack: str = "") -> dict[str, Any]:
-        pending_id = self._state.get("pendingVerifySnapshotId") or self._state.get("activeSnapshotId")
+    def report_fatal_error(self, error: str, stack: str = "", snapshot_id: str = "") -> dict[str, Any]:
+        if not snapshot_id or snapshot_id != self._state.get("pendingVerifySnapshotId"):
+            return {"ok": False, "rolledBack": False, "error": "错误报告与待验收版本不匹配，未撤回修改"}
         full_err = f"{error}\n{stack}".strip() if stack else str(error)
-        if pending_id:
-            return self.rollback(pending_id, reason=full_err, auto=True)
-        self._state["lastRecoveryReport"] = {
-            "at": time.time(), "auto": True, "snapshotId": None, "rolledBack": False, "reason": full_err,
-        }
-        self._save_state()
-        return {"ok": True, "rolledBack": False, "report": self._state["lastRecoveryReport"]}
+        return self.rollback(snapshot_id, reason=full_err, auto=True)
 
     def rollback(self, snapshot_id: str, reason: str = "用户手动撤回", auto: bool = False) -> dict[str, Any]:
         now = time.time()
@@ -494,43 +524,28 @@ class EvolutionWatchdog:
             self._save_state()
             return {"ok": False, "rolledBack": False, "status": "recovery_failed", "error": str(exc), "report": rep}
 
-        restored, removed, missing_backups, verify_failed = [], [], [], []
-        for entry in meta.get("files", []):
-            rel = _norm_rel(entry["path"])
-            if is_immutable_path(rel):
-                continue
-            target = (self.project_root / rel).resolve()
-            if not str(target).startswith(str(self.project_root)):
-                continue
-            if entry.get("existed"):
-                backup = snap_dir / "files" / rel
-                if not backup.is_file():
-                    missing_backups.append(rel); continue
-                target.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(backup, target)
-                exp_sha = str(entry.get("sha256") or "")
-                if exp_sha and self._file_sha256(target) != exp_sha:
-                    verify_failed.append(rel)
-                else:
-                    restored.append(rel)
-            elif target.is_file():
-                target.unlink()
-                (verify_failed if target.is_file() else removed).append(rel)
-
-        fe_touched = any(_norm_rel(e["path"]).startswith("frontend/") for e in meta.get("files", []))
-        fe_flipped = self.rollback_frontend_slot(meta.get("frontend_slot_before"), has_target=("frontend_slot_before" in meta)) if (fe_touched or meta.get("frontend_slot_before") is not None or self.get_active_frontend_slot()) else False
-        complete = (not missing_backups) and (not verify_failed)
-        status = "rolled_back" if complete else ("partial_rollback" if (restored or removed or fe_flipped) else "recovery_failed")
-        self._rewrite_log_status(snapshot_id, status=status, error=reason if (auto or not complete) else "", rolled_back_at=now)
+        try:
+            outcome = restore_snapshot(snap_dir, self.project_root, meta, self.dist_slots_dir)
+        except Exception as exc:
+            outcome = {"status": "recovery_failed", "rolledBack": False, "error": str(exc)}
+        complete = outcome["rolledBack"]
+        status = outcome["status"]
+        if outcome.get("conflicts"):
+            reason = f"保留后续编辑，请手动确认：{', '.join(outcome['conflicts'])}"
+        elif not complete:
+            reason = f"恢复未完成，请检查备份与文件：{reason}"
+        self._rewrite_log_status(snapshot_id, status=status, error=reason if (auto or not complete) else "",
+                                 rolled_back_at=now if complete else None)
         if complete:
             if self._state.get("pendingVerifySnapshotId") == snapshot_id:
                 self._state["pendingVerifySnapshotId"] = None
             if self._state.get("activeSnapshotId") == snapshot_id:
-                self._state["activeSnapshotId"] = None
-        rep = {"at": now, "auto": auto, "snapshotId": snapshot_id, "title": meta.get("title", ""), "status": status, "rolledBack": complete, "restoredFiles": restored, "removedFiles": removed, "missingBackups": missing_backups, "verifyFailed": verify_failed, "frontendSlotRolledBack": fe_flipped, "reason": reason}
+                self._state["activeSnapshotId"] = meta.get("previous_snapshot_id")
+        rep = {"at": now, "auto": auto, "snapshotId": snapshot_id, "title": meta.get("title", ""), "reason": reason, **outcome}
         self._state["lastRecoveryReport"] = rep
         self._save_state()
-        return {"ok": complete, "rolledBack": complete, "status": status, "report": rep}
+        return {"ok": complete, "rolledBack": complete, "status": status, "report": rep,
+                **({} if complete else {"error": reason})}
 
     def clear_recovery_report(self) -> None:
         self._state["lastRecoveryReport"] = None
