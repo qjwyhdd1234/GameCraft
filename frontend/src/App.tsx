@@ -48,6 +48,7 @@ import { useControlPlane } from "./hooks/useControlPlane";
 import { EvolutionProposalCard, type EvolutionProposalItem } from "./components/EvolutionProposalCard";
 import { StartupSplash } from "./components/StartupSplash";
 const EvolutionConsole = lazy(() => import("./components/EvolutionConsole").then((m) => ({ default: m.EvolutionConsole })));
+const CreatorWorkbenchPane = lazy(() => import("./components/CreatorWorkbenchPane").then((m) => ({ default: m.CreatorWorkbenchPane })));
 const VoiceOnboarding = lazy(() => import("./components/VoiceOnboarding").then((m) => ({ default: m.VoiceOnboarding })));
 import type {
   AgentMode,
@@ -263,6 +264,7 @@ export default function App() {
   const [toastMsg, setToastMsg] = useState("");
   const [pendingEvoProposal, setPendingEvoProposal] = useState<EvolutionProposalItem | null>(null);
   const [showEvolutionConsole, setShowEvolutionConsole] = useState(false);
+  const [showCreatorWorkbench, setShowCreatorWorkbench] = useState(false);
   const [showSplash, setShowSplash] = useState(true);
   const [showOnboarding, setShowOnboarding] = useState(false);
   const [splashKey, setSplashKey] = useState(0);
@@ -2661,6 +2663,15 @@ export default function App() {
           </div>
 
           <button
+            className={`btn btn-ghost btn-icon sm ${showCreatorWorkbench ? "is-open" : ""}`}
+            onClick={() => setShowCreatorWorkbench((v) => !v)}
+            title="GameCraft 创作工作台（地图 / 可玩手感 / 建模特效 / 多引擎 / M4 创意卡）"
+            style={{ fontSize: 14 }}
+          >
+            🛠️
+          </button>
+
+          <button
             className={`btn btn-ghost btn-icon sm ${showEvolutionConsole ? "is-open" : ""}`}
             onClick={() => setShowEvolutionConsole((v) => !v)}
             title="MyCraft 自进化控制台（时光机 / 外挂层 / 本机模型 / 无损升级）"
@@ -3429,6 +3440,11 @@ export default function App() {
         />
       )}
 
+      {showCreatorWorkbench && (
+        <Suspense fallback={null}>
+          <CreatorWorkbenchPane onClose={() => setShowCreatorWorkbench(false)} />
+        </Suspense>
+      )}
       {showEvolutionConsole && (
         <EvolutionConsole
           onClose={() => setShowEvolutionConsole(false)}

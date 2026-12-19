@@ -1,7 +1,7 @@
 {
-  "version": "0.10.2",
+  "version": "0.10.3",
   "repo": "https://github.com/qjwyhdd1234/GameCraft",
   "branch": "main",
   "publishedAt": "2026-12-19",
-  "notes": "GameCraft v0.10.2：全栈稳定性与安全加固——L3 自进化工作区隔离/快照事务/冷启动恢复与前端回滚；四协议（OpenAI/Responses/Anthropic/Gemini）统一预算熔断、429 冷却、成对裁剪与逐模型计价；Open Cloud 作用域去重与断点恢复幂等、GLB 世界包围盒预检与错误精准分类；多引擎解耦与实时语音休眠/外部接管自动恢复待机及纯本地唤醒边界。"
+  "notes": "GameCraft 0.10.3 修复版。加强场景预览、地图撤销和资产替换的冲突保护，统一创作工作台和 Agent 操作，补全雨夜找路样板逻辑与选择性保存，持久化移动历史。M4 为策略推演，推演数据不进入经验库。"
 }

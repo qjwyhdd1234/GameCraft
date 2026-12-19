@@ -232,11 +232,13 @@ _STOP_RE = re.compile(r"(停一下|别改了|先停|急停|全部停止|stop now
 _UNDO_RE = re.compile(r"(撤回|撤销|复原|还原|改回去|恢复原样|undo|revert)", re.IGNORECASE)
 _APPROVE_RE = re.compile(r"(确认执行|放行|允许执行|可以开始|确认修改|approve|confirm execute)", re.IGNORECASE)
 _REJECT_RE = re.compile(r"(算了|取消吧|拒绝|别执行|不要改|reject|cancel execution)", re.IGNORECASE)
-_CHOICE_A_RE = re.compile(r"(选\s*a|方案\s*a|第一个|第一套|切\s*a|option\s*a|first one)", re.IGNORECASE)
-_CHOICE_B_RE = re.compile(r"(选\s*b|方案\s*b|第二个|第二套|切\s*b|option\s*b|second one)", re.IGNORECASE)
-_CHOICE_C_RE = re.compile(r"(选\s*c|方案\s*c|第三个|第三套|切\s*c|option\s*c|third one)", re.IGNORECASE)
+_CHOICE_A_RE = re.compile(r"((?:预览|确认|选|preview)\s*a(?![a-z])|方案\s*a|第一个|第一套|切\s*a|option\s*a|first one)", re.IGNORECASE)
+_CHOICE_B_RE = re.compile(r"((?:预览|确认|选|preview)\s*b(?![a-z])|方案\s*b|第二个|第二套|切\s*b|option\s*b|second one)", re.IGNORECASE)
+_CHOICE_C_RE = re.compile(r"((?:预览|确认|选|preview)\s*c(?![a-z])|方案\s*c|第三个|第三套|切\s*c|option\s*c|third one)", re.IGNORECASE)
 _PREVIEW_RE = re.compile(r"(试看|看看效果|预览|切一下|切换看看|preview|try)", re.IGNORECASE)
-_COMMIT_RE = re.compile(r"(就选|拍板|确认做|开始做|用这个|采用|commit|build it|go with)", re.IGNORECASE)
+_CANCEL_PREVIEW_RE = re.compile(r"取消(预览|方案)?|放弃预览|cancel preview", re.I)
+_OBJECT_IDEA_RE = re.compile(r"(?:盏|台灯|路灯|吊灯|壁灯|lamp).*?(?:方案|方向|看看|选项)", re.I)
+_COMMIT_RE = re.compile(r"(确认(?:方案|提交|落地|[ABC])?|就选|拍板|确认做|开始做|用这个|采用|commit|build it|go with)", re.IGNORECASE)
 _TUNE_RE = re.compile(
     r"(雾淡|雾浓|亮一点|更亮|暗一点|更暗|暖一点|更暖|冷一点|更冷|晚.*小时|早.*小时|放大|缩小|贴地|鲜艳|泛光|brighter|darker|warmer|cooler|fog)",
     re.IGNORECASE,
@@ -1122,6 +1124,12 @@ class VoiceRealtimeEngine:
         elif _CHOICE_C_RE.search(text):
             choice = "C"
 
+        if _OBJECT_IDEA_RE.search(text) and not _STOP_RE.search(text):
+            return {"route": "explore_intent", "choice": "none"}
+        if _CANCEL_PREVIEW_RE.search(text) or _COMMIT_RE.search(text) or re.search(r"(再|更)(亮|暗|暖|冷)", text):
+            active = self.voice_adapter.status().get("activeProposal")
+            if isinstance(active, dict) and active.get("scope") == "object" and active.get("status") in ("ready", "previewing"):
+                return {"route": "refine_proposal", "choice": choice}
         if _STOP_RE.search(text) or _UNDO_RE.search(text) or _APPROVE_RE.search(text) or _REJECT_RE.search(text):
             return {"route": "steer_or_stop", "choice": choice}
         if _match_local_ui_control(text):
@@ -1192,7 +1200,12 @@ class VoiceRealtimeEngine:
             )
 
         if route == "refine_proposal":
-            mode = "commit" if _COMMIT_RE.search(text) else ("preview" if _PREVIEW_RE.search(text) or choice != "none" else "refine")
+            if _CANCEL_PREVIEW_RE.search(text):
+                mode = "cancel"
+            elif _COMMIT_RE.search(text) and not re.search(r"别|不要|不确认|不采用|先不|[?？]", text):
+                mode = "commit"
+            else:
+                mode = "preview" if _PREVIEW_RE.search(text) or choice != "none" else "refine"
             want_imgs = bool(re.search(r"(画图|效果图|出图|概念图|看看图)", text))
             return await self.voice_adapter.call_tool(
                 "gamecraft_voice_refine_or_commit",
@@ -1265,7 +1278,7 @@ class VoiceRealtimeEngine:
         want_imgs = bool(re.search(r"(画图|效果图|出图|概念图|画几张)", text))
         return await self.voice_adapter.call_tool(
             "gamecraft_voice_explore_intent",
-            {"utterance": text, "want_images": want_imgs},
+            {"utterance": text, "want_images": want_imgs, "scope": "object" if _OBJECT_IDEA_RE.search(text) else "auto"},
             client_name="GameCraft 内置语音",
             transport="ws",
             client_id="builtin:island",

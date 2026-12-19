@@ -778,6 +778,14 @@ STUDIO_TOOL_NAMES: frozenset[str] = frozenset(
     }
 )
 
+from .creator_workbench_tools import (
+    CREATOR_WORKBENCH_TOOL_NAMES,
+    CREATOR_WORKBENCH_TOOL_SCHEMAS,
+    execute_creator_workbench_tool,
+)
+
+TOOL_SCHEMAS.extend(CREATOR_WORKBENCH_TOOL_SCHEMAS)
+
 READ_ONLY_TOOL_SCHEMAS: list[dict[str, Any]] = [
     t for t in TOOL_SCHEMAS if t["name"] in READ_ONLY_TOOL_NAMES
 ]
@@ -2089,5 +2097,17 @@ class LocalToolExecutor:
                 "options": opts,
             }
             return {"ok": True, "awaitingUser": True, "decision": self.pending_decision}
+
+        if name in CREATOR_WORKBENCH_TOOL_NAMES:
+            from ..config import APP_DATA_DIR as _CWT_DATA_DIR
+            res = await execute_creator_workbench_tool(
+                name,
+                args,
+                data_dir=_CWT_DATA_DIR,
+                studio_bridge=self.studio_bridge,
+            )
+            if res.get("ok") and name in ("map_editor_action", "playable_loop_action", "asset_workbench_action", "vfx_workbench_action"):
+                self.studio_touched = True
+            return res
 
         return {"ok": False, "error": f"Unknown tool: {name}"}

@@ -471,6 +471,10 @@ class EvolutionRunner:
                         ("backend.tests.test_updater", "backend/tests/test_updater.py"),
                     ) if (self.project_root / rel).is_file()
                 ]
+                mods.extend(
+                    f"backend.tests.{path.stem}"
+                    for path in sorted((self.project_root / "backend/tests").glob("test_batch*.py"))
+                )
                 if mods:
                     rt = subprocess.run(
                         [py_exe, "-m", "unittest", *mods],

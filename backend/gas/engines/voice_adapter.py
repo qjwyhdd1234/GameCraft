@@ -33,6 +33,13 @@ import uuid
 from ..agent.feature_builder import upsert_feature_plan
 from ..config import APP_DATA_DIR, SNAPSHOTS_DIR, ConfigStore
 from ..db import StudioDB
+from .scene_transaction import (
+    SceneTransactionManager,
+    build_object_warm_lamp_options,
+    extract_verifiable_props,
+    parse_spoken_object_light_tweaks,
+    resolve_scene_target,
+)
 from .live_tuning import (
     READ_LIGHTING_LUAU,
     TIME_OF_DAY_PRESETS,
@@ -95,7 +102,9 @@ VOICE_MCP_TOOL_SPECS: list[dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "utterance": {"type": "string", "description": "User's raw spoken request or feeling."},
-                "scope": {"type": "string", "enum": ["auto", "atmosphere", "gameplay", "visual_asset", "layout"], "default": "auto"},
+                "scope": {"type": "string", "enum": ["auto", "atmosphere", "gameplay", "visual_asset", "layout", "object"], "default": "auto"},
+                "target_object_id": {"type": "string"},
+                "target_path": {"type": "string"},
                 "want_images": {"type": "boolean", "default": False, "description": "Only set true if user asked to generate concept images."},
                 "custom_options": {"type": "array", "items": {"type": "object"}, "description": "Optional external A/B/C options to render directly on Canvas."},
                 "client_name": {"type": "string"},
@@ -112,7 +121,7 @@ VOICE_MCP_TOOL_SPECS: list[dict[str, Any]] = [
                 "proposal_id": {"type": "string", "description": "Proposal ID (defaults to latest active proposal if omitted)."},
                 "choice": {"type": "string", "description": "Option key: A, B, or C."},
                 "tweaks": {"type": "string", "description": "Spoken refinements, e.g. '雾淡一半，加个风车'."},
-                "mode": {"type": "string", "enum": ["preview", "refine", "commit"], "default": "preview"},
+                "mode": {"type": "string", "enum": ["preview", "refine", "commit", "cancel"], "default": "preview"},
                 "want_images": {"type": "boolean", "default": False},
                 "user_confirmed": {"type": "boolean", "default": False, "description": "True when user verbally confirmed execution."},
                 "client_name": {"type": "string"},
@@ -392,6 +401,7 @@ class VoiceAdapterEngine:
         self._onboarding_state: dict[str, Any] = {"active": False, "step": "", "hostedByExternal": False, "suggestedScript": "", "availableActions": []}
 
         # Undo baseline stack for live tuning (lighting / object / config)
+        self._scene_tx: SceneTransactionManager | None = SceneTransactionManager(APP_DATA_DIR)
         self._tune_baselines: list[dict[str, Any]] = []
         self._last_auto_checkpoint_id: str = ""
         self._last_tune_burst_at: float = 0.0
@@ -405,6 +415,18 @@ class VoiceAdapterEngine:
     # ------------------------------------------------------------------
     # Settings & Policy
     # ------------------------------------------------------------------
+    def _get_scene_tx(self) -> SceneTransactionManager:
+        mgr = getattr(self, "_scene_tx", None)
+        if mgr is None:
+            mgr = SceneTransactionManager(APP_DATA_DIR)
+            self._scene_tx = mgr
+        mgr.context = self._scene_context
+        return mgr
+
+    def _scene_context(self):
+        project, session = self._active_project_and_session()
+        return [str(project["id"]), str(session)]
+
     def _voice_cfg(self) -> dict[str, Any]:
         if getattr(self, 'config_store', None) is None: return {}
         cfg = self.config_store.load()
@@ -935,6 +957,22 @@ class VoiceAdapterEngine:
     # ------------------------------------------------------------------
     # 2) gamecraft_voice_explore_intent
     # ------------------------------------------------------------------
+    async def _pin_scene_object(self, studio_id: str, snapshot: dict) -> dict | None:
+        """Only give an ID to a uniquely resolved object. Scene discovery is read-only."""
+        if snapshot.get("objectId"):
+            return snapshot
+        path = str(snapshot.get("path") or "")
+        if not path.startswith("Workspace."):
+            return None
+        script = build_list_studio_objects_luau(target_path=path, limit=1, assign_ids=True)
+        result = await self.studio_bridge.execute_luau(script, studio_id=studio_id, timeout=8.0)
+        item = result.get("focused") if isinstance(result, dict) and result.get("ok") else None
+        if not isinstance(item, dict) or not item.get("objectId") or item.get("path") != path:
+            return None
+        if item.get("className") != snapshot.get("className") or extract_verifiable_props(item) != extract_verifiable_props(snapshot):
+            return None
+        return item
+
     async def _tool_explore_intent(self, params: dict[str, Any], caller: str) -> dict[str, Any]:
         if not self._uses_roblox():
             return {"ok": False, "mode": "sync", "spokenSummary": "当前引擎尚未接入实机方案预览。"}
@@ -943,6 +981,51 @@ class VoiceAdapterEngine:
             return {"ok": False, "mode": "sync", "spokenSummary": "请告诉我你大概想要的感觉或想法。"}
 
         scope = str(params.get("scope") or "auto").strip().lower()
+        target_oid = str(params.get("target_object_id") or "").strip()
+        target_path_param = str(params.get("target_path") or "").strip()
+        target_query = str(params.get("target") or utterance).strip()
+        if scope == "object" or target_oid or target_path_param or (scope == "auto" and "方案" in utterance and LOCAL_LIGHT_TARGET.search(utterance)):
+            proj, sid = self._active_project_and_session()
+            studios = await self.studio_bridge.list_studios(poll_attempts=1, poll_delay=0.06)
+            if len(studios) != 1:
+                return {"ok": False, "mode": "sync", "spokenSummary": "请先确认唯一的 Studio 场景。"}
+            studio_id = str(studios[0]["id"])
+            luau = build_list_studio_objects_luau(query="", target_path=target_path_param, limit=60, target_object_id=target_oid, assign_ids=False)
+            found = await self.studio_bridge.execute_luau(luau, studio_id=studio_id, timeout=8.0)
+            objs = list(found.get("objects") or []) if isinstance(found, dict) and found.get("ok", True) else []
+            if isinstance(found, dict) and (target_oid or target_path_param):
+                objs = [found["focused"]] if found.get("ok") and isinstance(found.get("focused"), dict) else []
+            elif isinstance(found, dict) and found.get("truncated"):
+                return {"ok": False, "mode": "sync", "spokenSummary": "候选太多，请先点选具体灯具。"}
+            resolved = resolve_scene_target(objs, target_query, target_object_id=target_oid, target_path=target_path_param)
+            if not resolved.get("ok"):
+                return {"ok": False, "mode": "sync", "spokenSummary": "目标灯具不唯一或未找到，请先确认具体灯具。", "data": resolved}
+            target_snap = resolved["target"]
+            if not isinstance(target_snap.get("light"), dict):
+                return {"ok": False, "mode": "sync", "spokenSummary": "选中的物体没有光源组件，未生成调光方案。"}
+            if self._scene_context() != [str(proj["id"]), str(sid)]:
+                return {"ok": False, "spokenSummary": "当前项目已切换，请重新选择。"}
+            target_snap = await self._pin_scene_object(studio_id, target_snap)
+            if not target_snap or self._scene_context() != [str(proj["id"]), str(sid)]:
+                return {"ok": False, "mode": "sync", "spokenSummary": "无法锁定原目标，请重新选择。"}
+            options = build_object_warm_lamp_options(target_snap, utterance)
+            tx = self._get_scene_tx().begin_proposal(studio_id=studio_id, target_snapshot=target_snap, options=options, label=utterance[:60])
+            proposal = {
+                "id": f"prop_{tx['txId']}", "scope": "object", "sceneTxId": tx["txId"], "studioId": studio_id,
+                "projectId": str(proj["id"]), "sessionId": sid, "targetObjectId": tx["objectId"],
+                "targetPath": tx["path"], "utterance": utterance, "options": options, "status": "ready",
+                "spokenSummary": f"已锁定「{target_snap.get('name') or '目标灯具'}」，准备了 3 个暖光方案 A/B/C，可先预览再确认。",
+            }
+            self._proposals[proposal["id"]] = proposal
+            self._active_proposal_id = proposal["id"]
+            await self._emit_ui({"type": "voice_proposal", "proposal": proposal, "focusPane": "spatial"})
+            await self._push_voice_event("proposal_ready", {"proposal": proposal})
+            return {
+                "ok": True, "mode": "sync", "spokenSummary": proposal["spokenSummary"],
+                "spokenChoices": [{"key": o["key"], "label": o["title"], "tagline": o.get("tagline", ""), "canLivePreview": True} for o in options],
+                "data": {"proposal": proposal, "transaction": tx},
+                "uiProjection": {"pane": "spatial", "proposalId": proposal["id"]},
+            }
         if scope in ("auto", "atmosphere") and LOCAL_LIGHT_TARGET.search(utterance):
             return {"ok": False, "mode": "sync", "spokenSummary": "请先选定要调整的灯具，已保留全局光照。"}
         want_images = bool(params.get("want_images", False))
@@ -1027,15 +1110,64 @@ class VoiceAdapterEngine:
         user_confirmed = bool(params.get("user_confirmed", False))
 
         opt = next((o for o in proposal.get("options") or [] if str(o.get("key") or "").upper() == choice), None)
-        if not opt:
-            opt = (proposal.get("options") or [{}])[0]
-            choice = str(opt.get("key") or "A")
+        if mode not in ("commit", "cancel", "preview", "refine") or (not opt and mode != "cancel"):
+            return {"ok": False, "mode": "sync", "spokenSummary": "无法识别方案或动作，请重新选择。"}
+        if mode == "cancel" and not proposal.get("sceneTxId"):
+            return {"ok": False, "mode": "sync", "spokenSummary": "该方案不支持对象预览取消。"}
+        if proposal.get("sceneTxId") and [str(proposal["projectId"]), str(proposal["sessionId"])] != self._scene_context():
+            return {"ok": False, "mode": "sync", "spokenSummary": "项目或会话已切换，请重新选择。"}
 
         proposal["selectedKey"] = choice
         if tweaks:
             prev_tw = str(proposal.get("tweaks") or "").strip()
             proposal["tweaks"] = f"{prev_tw}；{tweaks}" if prev_tw else tweaks
         proposal["updatedAt"] = int(time.time())
+
+        # Object-level scene transaction proposal (preview / commit / cancel)
+        if proposal.get("scope") == "object" and proposal.get("sceneTxId"):
+            tx_id = str(proposal["sceneTxId"])
+            mgr = self._get_scene_tx()
+            if mode == "cancel":
+                res = await mgr.cancel(self.studio_bridge, tx_id)
+                proposal["status"] = "cancelled" if res.get("ok") else proposal.get("status", "ready")
+                await self._emit_ui({"type": "voice_proposal", "proposal": proposal, "focusPane": "spatial"})
+                return {
+                    "ok": bool(res.get("ok")),
+                    "mode": "sync",
+                    "spokenSummary": "已取消预览并恢复灯具原状。" if res.get("ok") else f"取消失败：{res.get('error') or '未能恢复原状'}",
+                    "data": {"proposal": proposal, **res},
+                    "uiProjection": {"pane": "spatial", "proposalId": proposal["id"]},
+                }
+            if mode in ("preview", "refine"):
+                res = await mgr.preview(self.studio_bridge, tx_id, choice, extra_tweaks=tweaks)
+                if not res.get("ok"):
+                    return {"ok": False, "mode": "sync", "spokenSummary": res.get("error") or "无法确认预览结果，请检查现场。", "data": {"proposal": proposal, **res}}
+                proposal["previewingKey"] = choice
+                proposal["status"] = "previewing"
+                await self._emit_ui({"type": "voice_proposal", "proposal": proposal, "focusPane": "spatial"})
+                await self._push_voice_event("proposal_previewed", {"proposalId": proposal["id"], "choice": choice, "studioApplied": True})
+                return {
+                    "ok": True,
+                    "mode": "sync",
+                    "spokenSummary": f"实机已显示方案 {choice}「{opt.get('title')}」，可继续微调或确认落地。",
+                    "data": {"proposal": proposal, "studioApplied": True, **res},
+                    "uiProjection": {"pane": "spatial", "proposalId": proposal["id"]},
+                }
+            res = await mgr.commit(self.studio_bridge, tx_id, option_key=choice)
+            if not res.get("ok"):
+                return {"ok": False, "mode": "sync", "spokenSummary": res.get("error") or "无法确认提交结果，请检查现场。", "data": {"proposal": proposal, **res}}
+            proposal["status"] = "committed"
+            if not res.get("alreadyCommitted"):
+                self._push_tune_baseline("scene_tx", {"txId": tx_id}, f"物体方案 {choice} 落地前基线")
+            await self._emit_ui({"type": "voice_proposal", "proposal": proposal, "focusPane": "spatial"})
+            await self._push_voice_event("proposal_committed", {"proposalId": proposal["id"], "choice": choice})
+            return {
+                "ok": True,
+                "mode": "sync",
+                "spokenSummary": f"已核对并落地灯具方案 {choice}「{opt.get('title')}」，随时可撤回。",
+                "data": {"proposal": proposal, "studioApplied": True, **res},
+                "uiProjection": {"pane": "spatial", "proposalId": proposal["id"]},
+            }
 
         # Mode A: Live Studio preview (atmosphere / lighting presets)
         if mode == "preview":
@@ -1412,29 +1544,41 @@ class VoiceAdapterEngine:
                 "uiProjection": {"pane": "spatial"},
             }
 
-        # Category 2: Studio 3D Object transform / scale / snap_ground
+        # Category 2: Studio 3D Object transform / scale / light / snap_ground (via SceneTransactionManager)
         if category == "object":
-            if not target:
+            target_oid = str(params.get("target_object_id") or pdict.get("objectId") or "").strip()
+            if not target and not target_oid:
                 return {"ok": False, "mode": "sync", "spokenSummary": "请指定要调整的部件。"}
             try:
                 studios = await self.studio_bridge.list_studios(poll_attempts=1, poll_delay=0.06)
                 if len(studios) != 1:
                     return {"ok": False, "mode": "sync", "spokenSummary": "请先确认唯一的 Studio 场景。"}
-                studio_id = studios[0]["id"]
+                studio_id = str(studios[0]["id"])
                 exact = target.startswith("Workspace.")
-                query = build_list_studio_objects_luau(query=target, target_path=target if exact else "", limit=6)
-                found = await self.studio_bridge.execute_luau(query, studio_id=studio_id, timeout=8.0)
-                objects = found.get("objects") or [] if isinstance(found, dict) and found.get("ok", True) else []
-                if exact and isinstance(found, dict) and found.get("focused") and found.get("ok", True):
-                    objects = [found["focused"]]
-                if len(objects) != 1:
-                    return {"ok": False, "mode": "sync", "spokenSummary": "目标不唯一或未找到，请确认具体部件后再调整。",
-                            "data": {"candidates": [item.get("path") for item in objects]}}
-                before = objects[0]
+                query_luau = build_list_studio_objects_luau(
+                    query="" if (target_oid or exact or LOCAL_LIGHT_TARGET.search(target)) else target,
+                    target_path=target if exact else "",
+                    limit=60,
+                    target_object_id=target_oid,
+                    assign_ids=False,
+                )
+                found = await self.studio_bridge.execute_luau(query_luau, studio_id=studio_id, timeout=8.0)
+                objects = list(found.get("objects") or []) if isinstance(found, dict) and found.get("ok", True) else []
+                if isinstance(found, dict) and (target_oid or exact):
+                    objects = [found["focused"]] if found.get("ok") and isinstance(found.get("focused"), dict) else []
+                elif isinstance(found, dict) and found.get("truncated"):
+                    return {"ok": False, "mode": "sync", "spokenSummary": "候选太多，请先点选具体部件。"}
+                resolved = resolve_scene_target(objects, target, target_object_id=target_oid, target_path=target if exact else "")
+                if not resolved.get("ok"):
+                    return {"ok": False, "mode": "sync", "spokenSummary": "目标不唯一或未找到，请确认具体部件后再调整。", "data": {"candidates": resolved.get("candidates") or [item.get("path") for item in objects]}}
+                before = resolved["target"]
                 path = str(before.get("path") or before.get("fullName") or "")
                 if not path.startswith("Workspace.") or (exact and target != path):
                     return {"ok": False, "mode": "sync", "spokenSummary": "无法核对目标路径，没有执行修改。"}
-                changes = {key: pdict[key] for key in ("color", "transparency") if key in pdict}
+                changes = {k: pdict[k] for k in ("color", "transparency", "lightColor", "lightBrightness", "lightRange", "lightEnabled", "lightShadows") if k in pdict}
+                if tweaks:
+                    for lk, lv in parse_spoken_object_light_tweaks(tweaks, before.get("light") if isinstance(before.get("light"), dict) else None).items():
+                        changes.setdefault(lk, lv)
                 factor = pdict.get("scale_mult", pdict.get("scaleFactor"))
                 if factor is None and ("放大" in tweaks or "大一点" in tweaks):
                     factor = 1.2
@@ -1442,28 +1586,29 @@ class VoiceAdapterEngine:
                     factor = 0.85
                 if factor is not None:
                     changes["scale"] = float(before.get("scale") or 1.0) * float(factor)
-                if any(key in pdict for key in ("dx", "dy", "dz")):
-                    changes["deltaPos"] = [float(pdict.get(key, 0)) for key in ("dx", "dy", "dz")]
+                if any(k in pdict for k in ("dx", "dy", "dz")):
+                    changes["deltaPos"] = [float(pdict.get(k, 0)) for k in ("dx", "dy", "dz")]
                 if "ry" in pdict:
                     changes["yawDeg"] = float(pdict["ry"])
                 if pdict.get("snap_ground") or "贴地" in tweaks:
                     changes["snapToGround"] = True
                 if not changes:
                     return {"ok": False, "mode": "sync", "spokenSummary": "没有识别到可应用的部件参数，未执行修改。"}
-                result = await self.studio_bridge.execute_luau(
-                    build_apply_studio_object_luau(path, changes), studio_id=studio_id, timeout=12.0)
-                if not isinstance(result, dict) or result.get("ok") is not True or result.get("path") != path:
-                    return {"ok": False, "mode": "sync", "spokenSummary": "实机没有确认目标修改，请检查场景。"}
-                readback = await self.studio_bridge.execute_luau(
-                    build_list_studio_objects_luau(target_path=path, limit=1), studio_id=studio_id, timeout=8.0)
-                after = readback.get("focused") if isinstance(readback, dict) and readback.get("ok") else None
-                verified = bool(after and after.get("path") == path and _object_matches(changes, before, after))
+                if any(k.startswith("light") for k in changes) and not isinstance(before.get("light"), dict):
+                    return {"ok": False, "mode": "sync", "spokenSummary": "目标部件没有光源组件，未执行调光。"}
+                context = [str(proj["id"]), str(sid)]
+                if self._scene_context() != context:
+                    return {"ok": False, "mode": "sync", "spokenSummary": "项目已切换，请重新选择。"}
+                before = await self._pin_scene_object(studio_id, before)
+                if not before or self._scene_context() != context:
+                    return {"ok": False, "mode": "sync", "spokenSummary": "无法锁定原目标，请重新选择。"}
+                tx_res = await self._get_scene_tx().apply_direct(self.studio_bridge, studio_id=studio_id, target_snapshot=before, patch=changes, label=f"部件 {path.split('.')[-1]}：{tweaks or list(changes)}")
+                verified = bool(tx_res.get("ok"))
                 if verified:
+                    if tx_res.get("txId"):
+                        self._push_tune_baseline("scene_tx", {"txId": tx_res["txId"]}, f"部件 {path.split('.')[-1]} 原状")
                     self._record_coalesced_tune(sid, f"部件 {path.split('.')[-1]}：{tweaks or list(changes)}")
-                return {"ok": verified, "mode": "sync",
-                        "spokenSummary": f"已核对「{path.split('.')[-1]}」的修改。" if verified else "未能验证修改结果，请检查场景。",
-                        "data": {"targetPath": path, "patch": changes, "result": result, "readback": after},
-                        "uiProjection": {"pane": "spatial"}}
+                return {"ok": verified, "mode": "sync", "spokenSummary": f"已核对「{path.split('.')[-1]}」的修改。" if verified else "未能验证修改结果，请检查场景。", "data": {"targetPath": path, "targetObjectId": before.get("objectId") or "", "patch": changes, **tx_res}, "uiProjection": {"pane": "spatial"}}
             except Exception as exc:
                 return {"ok": False, "mode": "sync", "spokenSummary": f"无法确认部件修改：{exc}"}
 
@@ -2144,6 +2289,29 @@ class VoiceAdapterEngine:
                 "mode": "sync",
                 "spokenSummary": "已核对调光前的原始参数。" if ok else "未能确认恢复结果，已保留撤销记录。",
                 "data": {"reverted": kind if ok else None},
+                "uiProjection": {"pane": "spatial"},
+            }
+        if kind == "scene_tx":
+            tx_id = str(state.get("txId") or "")
+            res = await self._get_scene_tx().undo(
+                self.studio_bridge,
+                tx_id,
+                force=bool(state.get("force", False)),
+            )
+            if not res.get("ok"):
+                self._tune_baselines.append(entry)
+            await self._emit_ui({"type": "voice_status", "voice": self.status()})
+            if res.get("status") == "conflict":
+                spoken = "检测到你在这之后手动修改过该物体，为避免覆盖你的改动，未自动撤回。"
+            elif res.get("ok"):
+                spoken = "已核对并恢复该物体修改前的状态。"
+            else:
+                spoken = f"未能确认恢复结果，已保留撤销记录（{res.get('error') or '未知错误'}）。"
+            return {
+                "ok": bool(res.get("ok")),
+                "mode": "sync",
+                "spokenSummary": spoken,
+                "data": {"reverted": kind if res.get("ok") else None, **res},
                 "uiProjection": {"pane": "spatial"},
             }
         if kind == "config":

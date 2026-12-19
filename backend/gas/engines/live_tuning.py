@@ -372,9 +372,9 @@ if not folder then
     folder.Name = "LiveTuning"
     folder.Parent = RS
 end
-folder:SetAttribute({json.dumps(attr_name)}, {lua_val})
-folder:SetAttribute({json.dumps(short_attr)}, {lua_val})
-return "@@GAS_JSON@@" .. HttpService:JSONEncode({{ok = true, attr = {json.dumps(attr_name)}, shortAttr = {json.dumps(short_attr)}}}) .. "@@END_GAS_JSON@@"
+folder:SetAttribute({json.dumps(attr_name, ensure_ascii=False)}, {lua_val})
+folder:SetAttribute({json.dumps(short_attr, ensure_ascii=False)}, {lua_val})
+return "@@GAS_JSON@@" .. HttpService:JSONEncode({{ok = true, attr = {json.dumps(attr_name, ensure_ascii=False)}, shortAttr = {json.dumps(short_attr, ensure_ascii=False)}}}) .. "@@END_GAS_JSON@@"
 """
 
 
@@ -547,20 +547,65 @@ def build_apply_lighting_luau(patch: dict[str, Any]) -> str:
 # LIVE STUDIO 3D OBJECT / MODEL TUNER
 # =============================================================================
 
-def build_list_studio_objects_luau(query: str = "", target_path: str = "", limit: int = 36) -> str:
-    """List nearby/matching Models & BaseParts in Workspace (or inspect a specific target_path)."""
+def build_list_studio_objects_luau(
+    query: str = "",
+    target_path: str = "",
+    limit: int = 36,
+    target_object_id: str = "",
+    assign_ids: bool = False,
+) -> str:
+    """List nearby/matching Models & BaseParts in Workspace (or inspect by GameCraftObjectId / target_path)."""
     return f"""
 local HttpService = game:GetService("HttpService")
 local ws = workspace
 local cam = ws.CurrentCamera
 local camPos = cam and cam.CFrame.Position or Vector3.new(0, 50, 0)
-local q = string.lower({json.dumps(query or "")})
-local targetPath = {json.dumps(target_path or "")}
-local maxOut = {int(max(6, min(80, limit)))}
+local q = string.lower({json.dumps(query or "", ensure_ascii=False)})
+local targetPath = {json.dumps(target_path or "", ensure_ascii=False)}
+local targetObjectId = {json.dumps(target_object_id or "", ensure_ascii=False)}
+local assignIds = {"true" if assign_ids else "false"}
+local maxOut = {int(max(1, min(120, limit)))}
 
 local function colHex(c)
     if not c then return "#cccccc" end
     return string.format("#%02x%02x%02x", math.clamp(math.floor(c.R * 255 + 0.5), 0, 255), math.clamp(math.floor(c.G * 255 + 0.5), 0, 255), math.clamp(math.floor(c.B * 255 + 0.5), 0, 255))
+end
+
+local function findPrimaryLight(inst)
+    if inst:IsA("Light") then return inst end
+    for _, ch in ipairs(inst:GetChildren()) do
+        if ch:IsA("Light") then return ch end
+    end
+    for _, d in ipairs(inst:GetDescendants()) do
+        if d:IsA("Light") then return d end
+    end
+    return nil
+end
+
+local function readLightInfo(inst)
+    local lt = findPrimaryLight(inst)
+    if not lt then return nil end
+    local okR, rng = pcall(function() return lt.Range end)
+    local okS, sh = pcall(function() return lt.Shadows end)
+    return {{
+        className = lt.ClassName,
+        path = lt:GetFullName(),
+        color = colHex(lt.Color),
+        brightness = math.floor(lt.Brightness * 1000 + 0.5) / 1000,
+        range = okR and (math.floor(rng * 100 + 0.5) / 100) or 16.0,
+        enabled = lt.Enabled == true,
+        shadows = okS and (sh == true) or false,
+    }}
+end
+
+local function ensureObjectId(inst)
+    local oid = inst:GetAttribute("GameCraftObjectId")
+    if type(oid) == "string" and oid ~= "" then return oid end
+    if assignIds and targetPath ~= "" and inst:GetFullName() == targetPath then
+        local nid = "gc_obj_" .. string.sub(string.gsub(HttpService:GenerateGUID(false), "-", ""), 1, 12)
+        if pcall(function() inst:SetAttribute("GameCraftObjectId", nid) end) then return nid end
+    end
+    return ""
 end
 
 local function summarizeInst(inst)
@@ -595,9 +640,20 @@ local function summarizeInst(inst)
         return nil
     end
     local rx, ry, rz = cf:ToOrientation()
+    local vpOut = nil
+    if cam then
+        local okV, vp, onScreen = pcall(function() return cam:WorldToViewportPoint(cf.Position) end)
+        if okV and typeof(vp) == "Vector3" then
+            local vs = cam.ViewportSize
+            local u = (vs and vs.X > 0) and (vp.X / vs.X) or vp.X
+            local v = (vs and vs.Y > 0) and (vp.Y / vs.Y) or vp.Y
+            vpOut = {{math.floor(u * 10000) / 10000, math.floor(v * 10000) / 10000, onScreen == true}}
+        end
+    end
     return {{
         name = inst.Name,
         path = inst:GetFullName(),
+        objectId = ensureObjectId(inst),
         className = inst.ClassName,
         pos = {{math.floor(cf.Position.X*100)/100, math.floor(cf.Position.Y*100)/100, math.floor(cf.Position.Z*100)/100}},
         size = {{math.floor(sz.X*100)/100, math.floor(sz.Y*100)/100, math.floor(sz.Z*100)/100}},
@@ -608,21 +664,39 @@ local function summarizeInst(inst)
         material = matName or "SmoothPlastic",
         partCount = partCount,
         dist = math.floor((cf.Position - camPos).Magnitude * 10) / 10,
+        viewport = vpOut,
+        light = readLightInfo(inst),
     }}
 end
 
-local function findByPath(pstr)
-    if not pstr or pstr == "" then return nil end
-    local cur = game
-    for seg in string.gmatch(pstr, "[^%.]+") do
-        if seg == "Workspace" and cur == game then cur = ws else cur = cur:FindFirstChild(seg) end
-        if not cur then return nil end
+local function findByObjectId(oid)
+    if not oid or oid == "" then return nil end
+    local match = nil
+    for _, d in ipairs(ws:GetDescendants()) do
+        if (d:IsA("Model") or d:IsA("BasePart")) and d:GetAttribute("GameCraftObjectId") == oid then
+            if match then return nil end
+            match = d
+        end
     end
-    return cur
+    return match
+end
+
+local function findByPath(pstr)
+    local match = nil
+    for _, inst in ipairs(ws:GetDescendants()) do
+        if inst:GetFullName() == pstr then
+            if match then return nil end
+            match = inst
+        end
+    end
+    return match
 end
 
 local focused = nil
-if targetPath ~= "" then
+if targetObjectId ~= "" then
+    local ti = findByObjectId(targetObjectId)
+    if ti then focused = summarizeInst(ti) end
+elseif targetPath ~= "" then
     local ti = findByPath(targetPath)
     if ti then focused = summarizeInst(ti) end
 end
@@ -637,27 +711,53 @@ local function scan(parent, depth)
                 local s = summarizeInst(ch)
                 if s then table.insert(items, s) end
             end
-        elseif ch:IsA("Folder") and depth < 2 then
+            if ch:IsA("Model") and depth < 4 then
+                scan(ch, depth + 1)
+            end
+        elseif ch:IsA("Folder") and depth < 4 then
             scan(ch, depth + 1)
         end
     end
 end
-scan(ws, 0)
+if targetObjectId == "" and not assignIds then
+    scan(ws, 0)
+end
 table.sort(items, function(a, b) return a.dist < b.dist end)
 local trimmed = {{}}
 for i = 1, math.min(#items, maxOut) do
     table.insert(trimmed, items[i])
 end
-return "@@GAS_JSON@@" .. HttpService:JSONEncode({{ok = true, focused = focused, objects = trimmed}}) .. "@@END_GAS_JSON@@"
+return "@@GAS_JSON@@" .. HttpService:JSONEncode({{ok = true, focused = focused, objects = trimmed, truncated = #items > maxOut}}) .. "@@END_GAS_JSON@@"
 """
 
 
-def build_apply_studio_object_luau(target_path: str, patch: dict[str, Any]) -> str:
-    """Apply real-time transform/scale/color/transparency/snap-to-ground to a Workspace Model or BasePart."""
+def build_apply_studio_object_luau(
+    target_path: str,
+    patch: dict[str, Any],
+    target_object_id: str = "",
+    expected: dict[str, Any] | None = None,
+) -> str:
+    """Apply real-time transform/scale/color/transparency/light/snap-to-ground to a Workspace Model or BasePart."""
     return f"""
 local HttpService = game:GetService("HttpService")
 local ws = workspace
+local targetPath = {json.dumps(target_path or "", ensure_ascii=False)}
+local targetObjectId = {json.dumps(target_object_id or "", ensure_ascii=False)}
+
+local function findByObjectId(oid)
+    if not oid or oid == "" then return nil end
+    local match = nil
+    for _, d in ipairs(ws:GetDescendants()) do
+        if (d:IsA("Model") or d:IsA("BasePart")) and d:GetAttribute("GameCraftObjectId") == oid then
+            if match then return nil end
+            match = d
+        end
+    end
+    return match
+end
+
 local function findByPath(pstr)
+    if not pstr or pstr == "" then return nil end
     local cur = game
     for seg in string.gmatch(pstr, "[^%.]+") do
         if seg == "Workspace" and cur == game then cur = ws else cur = cur:FindFirstChild(seg) end
@@ -665,11 +765,38 @@ local function findByPath(pstr)
     end
     return cur
 end
-local inst = findByPath({json.dumps(target_path)})
-if not inst then
-    return "@@GAS_JSON@@" .. HttpService:JSONEncode({{ok = false, error = "Object not found: " .. {json.dumps(target_path)}}}) .. "@@END_GAS_JSON@@"
+
+local inst = nil
+if targetObjectId ~= "" then
+    inst = findByObjectId(targetObjectId)
+    if not inst then
+        return "@@GAS_JSON@@" .. HttpService:JSONEncode({{ok = false, error = "ObjectId not found: " .. targetObjectId}}) .. "@@END_GAS_JSON@@"
+    end
+else
+    inst = findByPath(targetPath)
+    if not inst then
+        return "@@GAS_JSON@@" .. HttpService:JSONEncode({{ok = false, error = "Object not found: " .. targetPath}}) .. "@@END_GAS_JSON@@"
+    end
 end
 local patch = HttpService:JSONDecode({json.dumps(json.dumps(patch))})
+local expected = HttpService:JSONDecode({json.dumps(json.dumps(expected or {}))})
+-- Compare immediately before applying so a Studio edit during the round trip wins.
+if next(expected) then
+    local light = inst:FindFirstChildWhichIsA("Light") or inst:FindFirstChildWhichIsA("Light", true)
+    local live = {{}}
+    if light then
+        live.lightColor = "#" .. string.lower(light.Color:ToHex())
+        live.lightBrightness = math.round(light.Brightness * 1000) / 1000
+        live.lightRange = math.round(light.Range * 100) / 100
+        live.lightEnabled = light.Enabled
+        live.lightShadows = light.Shadows
+    end
+    for k,v in pairs(expected) do
+        if live[k] ~= v then
+            return "@@GAS_JSON@@" .. HttpService:JSONEncode({{ok=false,error="conflict",field=k}}) .. "@@END_GAS_JSON@@"
+        end
+    end
+end
 
 if patch.scale ~= nil then
     local sc = math.clamp(tonumber(patch.scale) or 1.0, 0.1, 8.0)
@@ -763,6 +890,47 @@ if patch.transparency ~= nil then
     end
 end
 
+local wantsLight = (patch.lightColor ~= nil) or (patch.lightBrightness ~= nil) or (patch.lightRange ~= nil) or (patch.lightEnabled ~= nil) or (patch.lightShadows ~= nil)
+if wantsLight then
+    local lt = nil
+    if inst:IsA("Light") then
+        lt = inst
+    else
+        for _, ch in ipairs(inst:GetChildren()) do
+            if ch:IsA("Light") then lt = ch break end
+        end
+        if not lt then
+            for _, d in ipairs(inst:GetDescendants()) do
+                if d:IsA("Light") then lt = d break end
+            end
+        end
+    end
+    if not lt then
+        return "@@GAS_JSON@@" .. HttpService:JSONEncode({{ok = false, error = "No Light instance found on target: " .. inst:GetFullName()}}) .. "@@END_GAS_JSON@@"
+    end
+    if patch.lightColor ~= nil then
+        local hex = string.gsub(tostring(patch.lightColor), "#", "")
+        if #hex == 6 then
+            local r = tonumber(string.sub(hex, 1, 2), 16) or 255
+            local g = tonumber(string.sub(hex, 3, 4), 16) or 255
+            local b = tonumber(string.sub(hex, 5, 6), 16) or 255
+            lt.Color = Color3.fromRGB(r, g, b)
+        end
+    end
+    if patch.lightBrightness ~= nil then
+        lt.Brightness = math.clamp(tonumber(patch.lightBrightness) or lt.Brightness, 0.0, 40.0)
+    end
+    if patch.lightRange ~= nil then
+        pcall(function() lt.Range = math.clamp(tonumber(patch.lightRange) or lt.Range, 0.5, 120.0) end)
+    end
+    if patch.lightEnabled ~= nil then
+        lt.Enabled = (patch.lightEnabled == true)
+    end
+    if patch.lightShadows ~= nil then
+        pcall(function() lt.Shadows = (patch.lightShadows == true) end)
+    end
+end
+
 if patch.focusCamera == true then
     local cam = ws.CurrentCamera
     local cf, sz
@@ -782,7 +950,7 @@ if patch.focusCamera == true then
     end
 end
 
-return "@@GAS_JSON@@" .. HttpService:JSONEncode({{ok = true, path = inst:GetFullName()}}) .. "@@END_GAS_JSON@@"
+return "@@GAS_JSON@@" .. HttpService:JSONEncode({{ok = true, path = inst:GetFullName(), objectId = inst:GetAttribute("GameCraftObjectId") or ""}}) .. "@@END_GAS_JSON@@"
 """
 
 
@@ -819,9 +987,9 @@ def build_apply_studio_ui_luau(gui_name: str, patch: dict[str, Any]) -> str:
     return f"""
 local HttpService = game:GetService("HttpService")
 local StarterGui = game:GetService("StarterGui")
-local g = StarterGui:FindFirstChild({json.dumps(gui_name)})
+local g = StarterGui:FindFirstChild({json.dumps(gui_name, ensure_ascii=False)})
 if not g or not g:IsA("ScreenGui") then
-    return "@@GAS_JSON@@" .. HttpService:JSONEncode({{ok = false, error = "ScreenGui not found: " .. {json.dumps(gui_name)}}}) .. "@@END_GAS_JSON@@"
+    return "@@GAS_JSON@@" .. HttpService:JSONEncode({{ok = false, error = "ScreenGui not found: " .. {json.dumps(gui_name, ensure_ascii=False)}}}) .. "@@END_GAS_JSON@@"
 end
 local patch = HttpService:JSONDecode({json.dumps(json.dumps(patch))})
 if patch.enabled ~= nil then

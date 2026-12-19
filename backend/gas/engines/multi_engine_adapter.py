@@ -1,0 +1,479 @@
+"""Batch 5 (E · M3 扩展验证): Multi-Engine Adapter & Godot Minimal Vertical Slice."""
+from __future__ import annotations
+
+import copy
+import json
+import re
+import time
+import uuid
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+
+ENGINE_CAPABILITIES: Dict[str, Dict[str, Dict[str, Any]]] = {
+    "roblox": {
+        "select_object": {"status": "supported", "note": "Live Studio DataModel selection via GameCraftObjectId."},
+        "move_object": {"status": "supported", "note": "PivotTo / CFrame move with readback verification."},
+        "verify_object": {"status": "supported", "note": "Reads live Transform & attributes back from Studio."},
+        "undo_object": {"status": "supported", "note": "Conflict-aware rollback to pre-move baseline."},
+        "light_tune": {"status": "supported", "note": "PointLight / SpotLight color, brightness, and range."},
+        "vfx_socket_attach": {"status": "supported", "note": "Attachment socket mounting for ParticleEmitter/PointLight/Trail."},
+        "open_cloud_upload": {"status": "supported", "note": "Roblox Open Cloud asset upload & dedup."},
+        "playable_luau_deploy": {"status": "supported", "note": "Luau playable core-loop template deployment."},
+    },
+    "godot": {
+        "select_object": {"status": "supported", "note": "Godot 4 Node3D lookup via metadata/GameCraftObjectId or name."},
+        "move_object": {"status": "supported", "note": "Updates Node3D Transform3D origin in .tscn with atomic write."},
+        "verify_object": {"status": "supported", "note": "Re-parses .tscn from disk to verify Transform3D."},
+        "undo_object": {"status": "supported", "note": "Conflict-aware rollback protecting external manual edits."},
+        "light_tune": {"status": "partial", "note": "Basic OmniLight3D energy/color only; no Roblox Atmosphere parity."},
+        "vfx_socket_attach": {
+            "status": "unsupported",
+            "note": "Godot GPUParticles3D / Marker3D layered VFX mounting is not enabled in M3 validation.",
+            "alternative": "Use Roblox Studio for layered VFX workbench, or attach GPUParticles3D in Godot manually.",
+        },
+        "open_cloud_upload": {
+            "status": "unsupported",
+            "note": "Open Cloud upload is specific to Roblox.",
+            "alternative": "Keep assets as local .glb/.tscn files inside your Godot project directory.",
+        },
+        "playable_luau_deploy": {
+            "status": "unsupported",
+            "note": "Luau playable template cannot run in Godot (requires GDScript).",
+            "alternative": "Use Roblox for Luau playable templates; GDScript templates are scheduled for M4.",
+        },
+    },
+}
+
+
+def check_engine_capability(engine_id: str, operation: str) -> Dict[str, Any]:
+    eng = str(engine_id or "").strip().lower()
+    if eng not in ENGINE_CAPABILITIES:
+        return {
+            "engine": eng, "operation": operation, "status": "unsupported", "supported": False,
+            "explanation": f"Unknown engine '{eng}'. Supported: {', '.join(ENGINE_CAPABILITIES.keys())}.",
+            "alternative": "Switch engine to 'roblox' or 'godot'.",
+        }
+    cap = ENGINE_CAPABILITIES[eng].get(operation)
+    if not cap:
+        return {
+            "engine": eng, "operation": operation, "status": "unsupported", "supported": False,
+            "explanation": f"Operation '{operation}' is not registered for engine '{eng}'.",
+            "alternative": "Inspect GET /api/multi-engine/capabilities for supported operations.",
+        }
+    st = cap["status"]
+    return {
+        "engine": eng, "operation": operation, "status": st,
+        "supported": st in ("supported", "partial"),
+        "explanation": cap["note"], "alternative": cap.get("alternative", ""),
+    }
+
+
+def parse_spoken_command(utterance: str) -> Dict[str, Any]:
+    text = str(utterance or "").strip()
+    low = text.lower()
+    if any(k in low for k in ("open cloud", "opencloud", "上传云端", "上传到 open")):
+        return {"action": "unsupported_request", "capability": "open_cloud_upload", "raw": text}
+    if any(k in low for k in ("粒子特效", "挂载特效", "vfx", "socket", "火光特效")):
+        return {"action": "unsupported_request", "capability": "vfx_socket_attach", "raw": text}
+    if any(k in low for k in ("luau", "雨夜找路模板", "部署可玩模板")):
+        return {"action": "unsupported_request", "capability": "playable_luau_deploy", "raw": text}
+    if any(k in low for k in ("撤销", "恢复", "回退", "undo", "revert", "rollback")):
+        return {"action": "undo", "capability": "undo_object", "raw": text}
+
+    target_hint = "middle"
+    if any(k in low for k in ("左边", "左侧", "left")):
+        target_hint = "left"
+    elif any(k in low for k in ("右边", "右侧", "right_lamp")):
+        target_hint = "right"
+    elif any(k in low for k in ("中间", "中央", "middle", "center")):
+        target_hint = "middle"
+
+    m_dist = re.search(r"(-?\d+(?:\.\d+)?)\s*(?:米|格|m|stud|unit)?", low)
+    dist = float(m_dist.group(1)) if m_dist else 2.0
+    delta = [0.0, 0.0, 0.0]
+    if any(k in low for k in ("往右", "向右", "move right", "right ")):
+        delta = [dist, 0.0, 0.0]
+    elif any(k in low for k in ("往左", "向左", "move left", "left ")):
+        delta = [-dist, 0.0, 0.0]
+    elif any(k in low for k in ("往上", "向上", "抬高", "up")):
+        delta = [0.0, dist, 0.0]
+    elif any(k in low for k in ("往下", "向下", "降低", "down")):
+        delta = [0.0, -dist, 0.0]
+    elif any(k in low for k in ("往前", "向前", "forward")):
+        delta = [0.0, 0.0, -dist]
+    elif any(k in low for k in ("往后", "向后", "backward", "back")):
+        delta = [0.0, 0.0, dist]
+
+    if any(k in low for k in ("移", "挪", "move", "shift")) and any(delta):
+        return {"action": "move", "capability": "move_object", "targetHint": target_hint, "delta": delta, "raw": text}
+    if any(k in low for k in ("选中", "选择", "锁定", "select")):
+        return {"action": "select", "capability": "select_object", "targetHint": target_hint, "raw": text}
+    return {"action": "select", "capability": "select_object", "targetHint": target_hint, "raw": text}
+
+
+def build_three_lamps_godot_tscn() -> str:
+    return """[gd_scene format=3]
+
+[node name="CampScene" type="Node3D"]
+
+[node name="Lamp_Left" type="Node3D" parent="."]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, -6, 0, 0)
+metadata/GameCraftObjectId = "lamp_left"
+metadata/GameCraftRole = "left"
+
+[node name="Lamp_Mid" type="Node3D" parent="."]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0)
+metadata/GameCraftObjectId = "lamp_mid"
+metadata/GameCraftRole = "middle"
+
+[node name="Lamp_Right" type="Node3D" parent="."]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 6, 0, 0)
+metadata/GameCraftObjectId = "lamp_right"
+metadata/GameCraftRole = "right"
+"""
+
+
+class GodotTscnSceneAdapter:
+    """Real Godot 4 .tscn scene adapter supporting select -> move -> verify -> undo."""
+
+    engine_id = "godot"
+
+    def __init__(self, scene_path: Path) -> None:
+        self.scene_path = Path(scene_path)
+
+    def ensure_fixture(self) -> Path:
+        self.scene_path.parent.mkdir(parents=True, exist_ok=True)
+        if not self.scene_path.exists():
+            self.scene_path.write_text(build_three_lamps_godot_tscn(), encoding="utf-8")
+        return self.scene_path
+
+    def reset_fixture(self) -> Path:
+        self.scene_path.parent.mkdir(parents=True, exist_ok=True)
+        self.scene_path.write_text(build_three_lamps_godot_tscn(), encoding="utf-8")
+        return self.scene_path
+
+    def list_objects(self) -> List[Dict[str, Any]]:
+        self.ensure_fixture()
+        text = self.scene_path.read_text(encoding="utf-8")
+        blocks = re.split(r"\n(?=\[node )", text)
+        objs: List[Dict[str, Any]] = []
+        for blk in blocks:
+            m_name = re.search(r'^\[node name="([^"]+)" type="([^"]+)"', blk)
+            if not m_name:
+                continue
+            m_oid = re.search(r'metadata/GameCraftObjectId\s*=\s*"([^"]+)"', blk)
+            if not m_oid:
+                continue
+            m_role = re.search(r'metadata/GameCraftRole\s*=\s*"([^"]+)"', blk)
+            m_tf = re.search(r"transform\s*=\s*Transform3D\(([^)]+)\)", blk)
+            nums = [float(x.strip()) for x in m_tf.group(1).split(",")] if m_tf else [1,0,0,0,1,0,0,0,1,0,0,0]
+            pos = [nums[9], nums[10], nums[11]] if len(nums) == 12 else [0.0, 0.0, 0.0]
+            objs.append({
+                "objectId": m_oid.group(1),
+                "name": m_name.group(1),
+                "nodeType": m_name.group(2),
+                "role": m_role.group(1) if m_role else "",
+                "pos": pos,
+            })
+        return objs
+
+    def select_object(self, target_hint: str) -> Optional[Dict[str, Any]]:
+        objs = self.list_objects()
+        hint = str(target_hint or "").strip().lower()
+        for obj in objs:
+            if hint in (obj["objectId"].lower(), obj["name"].lower(), obj["role"].lower()):
+                return obj
+        if hint in ("left", "middle", "right") and len(objs) >= 3:
+            ordered = sorted(objs, key=lambda o: o["pos"][0])
+            return ordered[{"left": 0, "middle": 1, "right": 2}[hint]]
+        return None
+
+    async def set_position(self, object_id: str, new_pos: List[float]) -> Dict[str, Any]:
+        self.ensure_fixture()
+        text = self.scene_path.read_text(encoding="utf-8")
+        blocks = re.split(r"(?=\[node )", text)
+        updated = False
+        for i, blk in enumerate(blocks):
+            if f'metadata/GameCraftObjectId = "{object_id}"' not in blk:
+                continue
+            m_tf = re.search(r"transform\s*=\s*Transform3D\(([^)]+)\)", blk)
+            nums = [float(x.strip()) for x in m_tf.group(1).split(",")] if m_tf else [1,0,0,0,1,0,0,0,1,0,0,0]
+            nums[9], nums[10], nums[11] = float(new_pos[0]), float(new_pos[1]), float(new_pos[2])
+            tf_str = "transform = Transform3D(" + ", ".join(f"{n:g}" for n in nums) + ")"
+            blocks[i] = (blk[:m_tf.start()] + tf_str + blk[m_tf.end():]) if m_tf else (blk + f"\n{tf_str}\n")
+            updated = True
+            break
+        if not updated:
+            return {"ok": False, "error": f"godot_object_not_found:{object_id}"}
+        tmp = self.scene_path.with_suffix(".tscn.tmp")
+        tmp.write_text("".join(blocks), encoding="utf-8")
+        tmp.replace(self.scene_path)
+        readback = self.select_object(object_id)
+        if not readback:
+            return {"ok": False, "error": "godot_readback_missing"}
+        err = sum(abs(readback["pos"][k] - float(new_pos[k])) for k in range(3))
+        return {"ok": err < 1e-3, "verified": err < 1e-3, "object": readback}
+
+
+class RobloxMoveAdapter:
+    """Thin Roblox adapter matching GodotTscnSceneAdapter's select/move/verify protocol."""
+
+    engine_id = "roblox"
+
+    def __init__(self, bridge: Any) -> None:
+        self.bridge = bridge
+        self.studio_id = None
+
+    @staticmethod
+    def _parse_bridge_result(raw: Any) -> Dict[str, Any]:
+        if isinstance(raw, dict):
+            if "ok" in raw and "output" not in raw and "stdout" not in raw:
+                return raw
+            text = str(raw.get("output") or raw.get("stdout") or "")
+        else:
+            text = str(raw or "")
+        if text.startswith("[Luau Error]"):
+            return {"ok": False, "error": text}
+        for line in reversed(text.splitlines()):
+            s = line.strip()
+            if s.startswith("{") and s.endswith("}"):
+                try:
+                    parsed = json.loads(s)
+                    if isinstance(parsed, dict):
+                        return parsed
+                except Exception:
+                    continue
+        return {"ok": False, "error": "roblox_bridge_no_json"}
+
+    async def list_objects_async(self) -> List[Dict[str, Any]]:
+        luau = (
+            'local H=game:GetService("HttpService"); local out={}\n'
+            'for _,i in ipairs(workspace:GetDescendants()) do\n'
+            '  local oid=i:GetAttribute("GameCraftObjectId")\n'
+            '  if type(oid)=="string" then\n'
+            '    local p=i:IsA("BasePart") and i or (i:IsA("Model") and (i.PrimaryPart or i:FindFirstChildWhichIsA("BasePart",true)))\n'
+            '    if p then table.insert(out,{objectId=oid,name=i.Name,role=tostring(i:GetAttribute("GameCraftRole") or ""),pos={p.Position.X,p.Position.Y,p.Position.Z}}) end\n'
+            '  end\n'
+            'end\n'
+            'return "@@GAS_JSON@@" .. H:JSONEncode({ok=true,objects=out}) .. "@@END_GAS_JSON@@"'
+        )
+        try:
+            raw = await self.bridge.execute_luau(luau, **({"studio_id": self.studio_id} if self.studio_id else {}))
+        except Exception:
+            return []
+        parsed = self._parse_bridge_result(raw)
+        return list(parsed.get("objects") or []) if parsed.get("ok") else []
+
+    async def set_position(self, object_id: str, new_pos: List[float], expected: List[float] | None = None) -> Dict[str, Any]:
+        oid_j = json.dumps(object_id)
+        x, y, z = float(new_pos[0]), float(new_pos[1]), float(new_pos[2])
+        guard = f"Vector3.new({expected[0]}, {expected[1]}, {expected[2]})" if expected is not None else "nil"
+        luau = f"""
+local H=game:GetService("HttpService"); local oid={oid_j}
+local function response(t)
+    return "@@GAS_JSON@@" .. H:JSONEncode(t) .. "@@END_GAS_JSON@@"
+end
+local target = nil
+for _,i in ipairs(workspace:GetDescendants()) do
+    if i:GetAttribute("GameCraftObjectId")==oid then
+        if target then return response({{ok=false,error="duplicate_id"}}) end
+        target=i
+    end
+end
+local p=target and (target:IsA("BasePart") and target or (target:IsA("Model") and (target.PrimaryPart or target:FindFirstChildWhichIsA("BasePart",true))))
+if not p then return response({{ok=false,error="roblox_object_not_found"}}) end
+local expected = {guard}
+if expected and (p.Position-expected).Magnitude > 0.001 then
+    return response({{ok=false,error="position_changed"}})
+end
+local destination = CFrame.new({x:.3f},{y:.3f},{z:.3f}).Position
+target:PivotTo(target:GetPivot() + (destination - p.Position))
+local np=p.Position
+return response({{ok=true,verified=(np-destination).Magnitude<0.001,object={{objectId=oid,name=target.Name,pos={{np.X,np.Y,np.Z}}}}}})
+"""
+        try:
+            raw = await self.bridge.execute_luau(luau, **({"studio_id": self.studio_id} if self.studio_id else {}))
+        except Exception as exc:
+            return {"ok": False, "error": "studio_disconnected", "detail": str(exc)}
+        return self._parse_bridge_result(raw)
+
+class MultiEngineCommandRouter:
+    """Routes the same spoken command across Roblox and Godot with capability preflight."""
+
+    def __init__(self, data_dir: Path, roblox_bridge: Any = None, godot_scene_path: Optional[Path] = None) -> None:
+        self.data_dir = Path(data_dir)
+        self.godot = GodotTscnSceneAdapter(godot_scene_path or (self.data_dir / "godot_demo" / "three_lamps.tscn"))
+        self.roblox = RobloxMoveAdapter(roblox_bridge) if roblox_bridge is not None else None
+        self._history_path = self.data_dir / "move_history.json"
+
+    def _load_history(self) -> dict:
+        if not self._history_path.exists():
+            return {}
+        value = json.loads(self._history_path.read_text(encoding="utf-8"))
+        if not isinstance(value, dict):
+            raise ValueError("Invalid movement history")
+        return value
+
+    def _save_history(self, key, stack):
+        history = self._load_history()
+        history[key] = stack[-50:]
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        tmp = self._history_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(history, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(self._history_path)
+
+    def reset_godot_fixture(self):
+        path = self.godot.reset_fixture()
+        for key in self._load_history():
+            if key.startswith(f"godot:{path.resolve()}:"):
+                self._save_history(key, [])
+        return path
+
+    def capabilities(self) -> Dict[str, Any]:
+        return {
+            "ok": True,
+            "parityClaim": False,
+            "engines": copy.deepcopy(ENGINE_CAPABILITIES),
+        }
+
+    async def list_scene_objects(self, engine_id: str) -> List[Dict[str, Any]]:
+        eng = str(engine_id or "").lower()
+        if eng == "godot":
+            return self.godot.list_objects()
+        if eng == "roblox" and self.roblox is not None:
+            return await self.roblox.list_objects_async()
+        return []
+
+    @staticmethod
+    def _pick_target(objs: List[Dict[str, Any]], hint: str) -> Optional[Dict[str, Any]]:
+        h = str(hint or "").strip().lower()
+        if not h:
+            return None
+        exact = [o for o in objs if str(o.get("objectId", "")).lower() == h]
+        if exact:
+            return exact[0] if len(exact) == 1 else None
+        named = [o for o in objs if h in (str(o.get("name", "")).lower(), str(o.get("role", "")).lower())]
+        if named:
+            return named[0] if len(named) == 1 else None
+        if h in ("left", "middle", "right"):
+            lamps = [o for o in objs if re.search(r"lamp|lantern|灯", str(o.get("name", "")), re.I)]
+            if len(lamps) == 3 and len({o["pos"][0] for o in lamps}) == 3:
+                ordered = sorted(lamps, key=lambda x: x["pos"][0])
+                return ordered[{"left": 0, "middle": 1, "right": 2}[h]]
+        return None
+
+    async def _set_pos(self, engine_id: str, object_id: str, pos: List[float], expected: List[float]) -> Dict[str, Any]:
+        if engine_id == "godot":
+            return await self.godot.set_position(object_id, pos)
+        if engine_id == "roblox" and self.roblox is not None:
+            result = await self.roblox.set_position(object_id, pos, expected)
+            if not result.get("ok"):
+                return result
+            matches = [o for o in await self.roblox.list_objects_async() if o.get("objectId") == object_id]
+            if len(matches) != 1 or sum(abs(a-b) for a,b in zip(matches[0]["pos"], pos)) > 0.01:
+                return {"ok": False, "error": "roblox_readback_mismatch"}
+            return {"ok": True, "verified": True, "object": matches[0]}
+        return {"ok": False, "error": f"engine_not_connected:{engine_id}"}
+
+    async def execute_spoken_command(
+        self,
+        *,
+        engine_id: str,
+        utterance: str,
+        session_id: str = "default",
+        force_undo: bool = False,
+    ) -> Dict[str, Any]:
+        eng = str(engine_id or "").strip().lower()
+        parsed = parse_spoken_command(utterance)
+        cap = check_engine_capability(eng, parsed["capability"])
+        if not cap["supported"]:
+            return {
+                "ok": False,
+                "engine": eng,
+                "preflightBlocked": True,
+                "supported": False,
+                "capability": cap,
+                "message": f"引擎 {eng} 当前不支持 {parsed['capability']}：{cap['explanation']}",
+            }
+
+        target_id = str(self.godot.scene_path.resolve())
+        if eng == "roblox":
+            if not self.roblox:
+                return {"ok": False, "error": "studio_disconnected"}
+            if hasattr(self.roblox.bridge, "list_studios"):
+                studios = await self.roblox.bridge.list_studios(poll_attempts=1, poll_delay=0.06)
+                if len(studios) != 1:
+                    return {"ok": False, "error": "studio_not_unique"}
+                target_id = str(studios[0]["id"])
+                self.roblox.studio_id = target_id
+            else:
+                target_id = str(id(self.roblox.bridge))
+        hist_key = f"{eng}:{target_id}:{session_id}"
+        stack = self._load_history().get(hist_key, [])
+        if parsed["action"] == "undo":
+            if not stack:
+                return {"ok": False, "engine": eng, "error": "nothing_to_undo"}
+            last = stack[-1]
+            objs = await self.list_scene_objects(eng)
+            cur = self._pick_target(objs, last["objectId"])
+            if not cur or cur["objectId"] != last["objectId"]:
+                return {"ok": False, "engine": eng, "error": "undo_target_missing"}
+            drift = sum(abs(cur["pos"][k] - last["afterPos"][k]) for k in range(3))
+            if drift > 1e-2 and not force_undo:
+                return {
+                    "ok": False,
+                    "engine": eng,
+                    "conflict": True,
+                    "objectId": last["objectId"],
+                    "expectedPos": last["afterPos"],
+                    "actualPos": cur["pos"],
+                    "message": "检测到对象在提交后被外部手动修改，已保护人工改动并中止撤销。",
+                }
+            res = await self._set_pos(eng, last["objectId"], last["beforePos"], cur["pos"])
+            if not res.get("ok"):
+                return {"ok": False, "engine": eng, "error": "undo_write_failed", "detail": res}
+            stack.pop()
+            self._save_history(hist_key, stack)
+            return {
+                "ok": True,
+                "engine": eng,
+                "action": "undo",
+                "objectId": last["objectId"],
+                "restoredPos": res["object"]["pos"],
+                "verified": bool(res.get("verified")),
+            }
+
+        objs = await self.list_scene_objects(eng)
+        target = self._pick_target(objs, parsed.get("targetHint", "middle"))
+        if not target:
+            return {"ok": False, "engine": eng, "error": "target_not_found", "hint": parsed.get("targetHint")}
+
+        if parsed["action"] == "select":
+            return {"ok": True, "engine": eng, "action": "select", "selected": target, "verified": True}
+
+        before_pos = list(target["pos"])
+        delta = parsed["delta"]
+        after_pos = [round(before_pos[k] + float(delta[k]), 4) for k in range(3)]
+        res = await self._set_pos(eng, target["objectId"], after_pos, before_pos)
+        if not res.get("ok"):
+            return {"ok": False, "engine": eng, "error": "move_failed", "detail": res}
+        tx_id = f"me_{uuid.uuid4().hex[:8]}"
+        stack.append({
+            "txId": tx_id,
+            "objectId": target["objectId"],
+            "beforePos": before_pos,
+            "afterPos": list(res["object"]["pos"]),
+            "utterance": utterance,
+        })
+        self._save_history(hist_key, stack)
+        return {
+            "ok": True,
+            "engine": eng,
+            "action": "move",
+            "txId": tx_id,
+            "selected": target,
+            "beforePos": before_pos,
+            "afterPos": res["object"]["pos"],
+            "verified": bool(res.get("verified")),
+        }

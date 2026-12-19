@@ -3799,6 +3799,392 @@ def create_app(
     async def ws_voice_live(websocket: WebSocket):
         await voice_realtime.handle_live_websocket(websocket)
 
+    async def _safe_studio_call(coro):
+        try:
+            return await coro
+        except Exception as exc:
+            return {"ok": False, "error": "studio_disconnected", "detail": str(exc)}
+
+    async def _safe_list_studios():
+        try:
+            return await bridge.list_studios(poll_attempts=1, poll_delay=0.06)
+        except Exception:
+            return []
+
+    @app.get("/api/scene-tx/list")
+    async def api_scene_tx_list(limit: int = 20):
+        mgr = voice_adapter._get_scene_tx()
+        return {"ok": True, "transactions": mgr.list_transactions(limit=limit)}
+
+    @app.post("/api/scene-tx/setup-three-lamps")
+    async def api_scene_tx_setup_three_lamps():
+        from .engines.scene_transaction import build_three_lamps_fixture_luau
+        studios = await _safe_list_studios()
+        if len(studios) != 1:
+            return {"ok": False, "error": f"Expected 1 connected Roblox Studio, found {len(studios)}"}
+        studio_id = str(studios[0]["id"])
+        res = await bridge.execute_luau(build_three_lamps_fixture_luau(), studio_id=studio_id, timeout=12.0)
+        return {"ok": bool(isinstance(res, dict) and res.get("ok")), "studioId": studio_id, "result": res}
+
+    @app.post("/api/scene-tx/preview")
+    async def api_scene_tx_preview(payload: dict[str, Any]):
+        mgr = voice_adapter._get_scene_tx()
+        return await mgr.preview(
+            bridge,
+            str(payload.get("txId") or ""),
+            str(payload.get("optionKey") or "A"),
+            extra_tweaks=str(payload.get("tweaks") or ""),
+        )
+
+    @app.post("/api/scene-tx/commit")
+    async def api_scene_tx_commit(payload: dict[str, Any]):
+        mgr = voice_adapter._get_scene_tx()
+        return await mgr.commit(
+            bridge,
+            str(payload.get("txId") or ""),
+            option_key=payload.get("optionKey"),
+        )
+
+    @app.post("/api/scene-tx/cancel")
+    async def api_scene_tx_cancel(payload: dict[str, Any]):
+        return await voice_adapter._get_scene_tx().cancel(bridge, str(payload.get("txId") or ""))
+
+    @app.post("/api/scene-tx/undo")
+    async def api_scene_tx_undo(payload: dict[str, Any] | None = None):
+        body = payload or {}
+        mgr = voice_adapter._get_scene_tx()
+        return await mgr.undo(
+            bridge,
+            body.get("txId"),
+            force=bool(body.get("force", False)),
+        )
+
+    from .config import APP_DATA_DIR as _MAP_DATA_DIR
+    from .agent.creator_workbench_tools import workbench_service
+    from .engines.map_editor import MapEditorEngine, build_camp_fixture_luau, scatter_arguments
+    map_editor = workbench_service(MapEditorEngine, _MAP_DATA_DIR)
+
+    @app.get("/api/map-editor/state")
+    async def api_map_editor_state():
+        return {"ok": True, **map_editor.snapshot_state()}
+
+    @app.get("/api/map-editor/assets")
+    async def api_map_editor_assets(q: str = "", category: str = ""):
+        return {"ok": True, "assets": map_editor.library.search_assets(query=q, category=category), "presets": map_editor.library.list_presets()}
+
+    @app.post("/api/map-editor/assets/register")
+    async def api_map_editor_register_asset(payload: dict[str, Any]):
+        return map_editor.library.register_asset(payload)
+
+    @app.post("/api/map-editor/setup-camp")
+    async def api_map_editor_setup_camp():
+        studios = await _safe_list_studios()
+        if len(studios) != 1:
+            return {"ok": False, "error": f"Expected 1 connected Roblox Studio, found {len(studios)}"}
+        sid = str(studios[0]["id"])
+        res = await bridge.execute_luau(build_camp_fixture_luau(), studio_id=sid, timeout=12.0)
+        if isinstance(res, dict) and res.get("ok"):
+            map_editor.register_locked_object("gc_camp_cabin_1", pos=[-16, 0, -8], radius=9.0, name="Cabin")
+            map_editor.register_road_corridor("gc_camp_road_main", [[0, -55], [0, 55]], width=8.0)
+        return {"ok": bool(isinstance(res, dict) and res.get("ok")), "studioId": sid, "result": res}
+
+    @app.post("/api/map-editor/lock")
+    async def api_map_editor_lock(payload: dict[str, Any]):
+        studios = await _safe_list_studios()
+        sid = str(studios[0]["id"]) if len(studios) == 1 else ""
+        return await _safe_studio_call(map_editor.set_locks(bridge if sid else None, sid, list(payload.get("objects") or []), locked=bool(payload.get("locked", True))))
+
+    @app.post("/api/map-editor/road")
+    async def api_map_editor_road(payload: dict[str, Any]):
+        return map_editor.register_road_corridor(str(payload.get("id") or ""), list(payload.get("points") or []), width=float(payload.get("width") or 8.0))
+
+    @app.post("/api/map-editor/place")
+    async def api_map_editor_place(payload: dict[str, Any]):
+        return await _safe_studio_call(
+            map_editor.place_asset(
+            bridge,
+            asset_id=str(payload.get("assetId") or ""),
+            pos=list(payload.get("pos") or [0, 0, 0]),
+            rot_y=float(payload.get("rotY") or 0.0),
+            scale=float(payload.get("scale") or 1.0),
+            layer=str(payload.get("layer") or "default"),
+            locked=bool(payload.get("locked", False)),
+            snap_to_ground=bool(payload.get("snapToGround", True)),
+            name=str(payload.get("name") or ""),
+            )
+        )
+
+    @app.post("/api/map-editor/scatter/estimate")
+    async def api_map_editor_scatter_estimate(payload: dict[str, Any]):
+        return map_editor.estimate_scatter(**scatter_arguments(payload))
+
+    @app.post("/api/map-editor/scatter/apply")
+    async def api_map_editor_scatter_apply(payload: dict[str, Any]):
+        return await _safe_studio_call(map_editor.scatter_region(bridge, **scatter_arguments(payload)))
+
+    @app.post("/api/map-editor/undo")
+    async def api_map_editor_undo(payload: dict[str, Any] | None = None):
+        body = payload or {}
+        return await _safe_studio_call(
+            map_editor.undo_last_batch(
+            bridge,
+            body.get("batchId"),
+            skip_conflicts=bool(body.get("skipConflicts", False)),
+            force=bool(body.get("force", False)),
+            )
+        )
+
+    @app.post("/api/map-editor/presets/save")
+    async def api_map_editor_save_preset(payload: dict[str, Any]):
+        return map_editor.library.save_preset(
+            str(payload.get("name") or "个人组合"),
+            list(payload.get("items") or []),
+            tags=list(payload.get("tags") or []),
+        )
+
+    @app.post("/api/map-editor/presets/place")
+    async def api_map_editor_place_preset(payload: dict[str, Any]):
+        return await _safe_studio_call(
+            map_editor.place_preset(
+            bridge,
+            preset_id=str(payload.get("presetId") or ""),
+            anchor_pos=list(payload.get("anchorPos") or [0, 0, 0]),
+            rot_y=float(payload.get("rotY") or 0.0),
+            snap_to_ground=bool(payload.get("snapToGround", True)),
+            )
+        )
+
+    from .engines.playable_template import (
+        FEEL_VARIANTS,
+        PlaytestTuningManager,
+        build_playable_scoping_questions,
+    )
+    playtest_mgr = workbench_service(PlaytestTuningManager, _MAP_DATA_DIR)
+
+    @app.get("/api/playable/templates")
+    async def api_playable_templates(idea: str = ""):
+        return {
+            "ok": True,
+            "templates": playtest_mgr.list_templates(),
+            "scopingQuestions": build_playable_scoping_questions(idea),
+            "feelVariants": list(FEEL_VARIANTS.values()),
+        }
+
+    @app.get("/api/playable/sessions")
+    async def api_playable_sessions():
+        return {"ok": True, "sessions": playtest_mgr.list_sessions()}
+
+    @app.post("/api/playable/create")
+    async def api_playable_create(payload: dict[str, Any]):
+        created = playtest_mgr.create_session(
+            template_id=str(payload.get("templateId") or "rainy_night_wayfinding"),
+            idea=str(payload.get("idea") or ""),
+            choices=payload.get("choices") if isinstance(payload.get("choices"), dict) else None,
+        )
+        if payload.get("deployNow") and created.get("ok"):
+            dep = await _safe_studio_call(playtest_mgr.deploy_playable(bridge, created["session"]["sessionId"]))
+            created["deploy"] = dep
+        return created
+
+    @app.post("/api/playable/{session_id}/deploy")
+    async def api_playable_deploy(session_id: str):
+        return await _safe_studio_call(playtest_mgr.deploy_playable(bridge, session_id))
+
+    @app.post("/api/playable/{session_id}/tune")
+    async def api_playable_tune(session_id: str, payload: dict[str, Any]):
+        return await _safe_studio_call(playtest_mgr.tune_live_feel(bridge, session_id, dict(payload.get("patch") or payload)))
+
+    @app.post("/api/playable/{session_id}/variant")
+    async def api_playable_variant(session_id: str, payload: dict[str, Any]):
+        return await _safe_studio_call(playtest_mgr.compare_feel_variant(bridge, session_id, str(payload.get("variant") or "responsive")))
+
+    @app.post("/api/playable/{session_id}/commit")
+    async def api_playable_commit(session_id: str, payload: dict[str, Any]):
+        return await _safe_studio_call(playtest_mgr.commit_live_selection(bridge, session_id, list(payload.get("keys") or [])))
+
+    @app.post("/api/playable/{session_id}/discard")
+    async def api_playable_discard(session_id: str):
+        return await _safe_studio_call(playtest_mgr.discard_uncommitted(bridge, session_id))
+
+    @app.post("/api/playable/{session_id}/observe")
+    async def api_playable_observe(session_id: str, payload: dict[str, Any]):
+        return playtest_mgr.record_observation(
+            session_id,
+            understood_goal_sec=payload.get("understoodGoalSec"),
+            completed=bool(payload.get("completed", False)),
+            retries=int(payload.get("retries") or 0),
+            notes=str(payload.get("notes") or ""),
+        )
+
+
+
+    from .engines.asset_vfx_workbench import AssetWorkbenchManager, VfxWorkbenchManager
+    asset_workbench = workbench_service(AssetWorkbenchManager, _MAP_DATA_DIR)
+    vfx_workbench = workbench_service(VfxWorkbenchManager, _MAP_DATA_DIR)
+
+    @app.get("/api/workbench/assets")
+    async def api_workbench_list_assets():
+        return {"ok": True, "drafts": asset_workbench.list_drafts()}
+
+    @app.post("/api/workbench/assets/draft")
+    async def api_workbench_create_draft(payload: dict[str, Any]):
+        draft = asset_workbench.create_asset_draft(
+            name=str(payload.get("name") or "Untitled Asset"),
+            category=str(payload.get("category") or "props"),
+            dimensions=list(payload.get("dimensions") or [2.0, 2.0, 2.0]),
+            color_hex=str(payload.get("colorHex") or "#c8a97e"),
+            origin_anchor=str(payload.get("originAnchor") or "bottom_center"),
+            collision_mode=str(payload.get("collisionMode") or "box"),
+            uv_verified=bool(payload.get("uvVerified", True)),
+            vfx_sockets=list(payload.get("vfxSockets") or []),
+            tags=list(payload.get("tags") or []),
+        )
+        return {"ok": True, "draft": draft}
+
+    @app.post("/api/workbench/assets/replace-in-place")
+    async def api_workbench_replace_in_place(payload: dict[str, Any]):
+        return await _safe_studio_call(
+            asset_workbench.replace_in_place(
+            bridge,
+            target_object_ids=list(payload.get("targetObjectIds") or []),
+            draft_id=str(payload.get("draftId") or ""),
+            scope=str(payload.get("scope") or "instance_only"),
+            register_to_library=bool(payload.get("registerToLibrary", False)),
+            library=map_editor.library,
+            )
+        )
+
+    @app.post("/api/workbench/assets/rollback")
+    async def api_workbench_rollback(payload: dict[str, Any]):
+        return await _safe_studio_call(
+            asset_workbench.rollback_replacement(
+            bridge,
+            replacement_id=payload.get("replacementId"),
+            )
+        )
+
+    @app.get("/api/workbench/vfx")
+    async def api_workbench_list_vfx():
+        return {"ok": True, "presets": vfx_workbench.list_presets()}
+
+    @app.post("/api/workbench/vfx/create")
+    async def api_workbench_create_vfx(payload: dict[str, Any]):
+        preset = vfx_workbench.create_vfx_preset(
+            name=str(payload.get("name") or "Custom VFX"),
+            layers=list(payload.get("layers") or []),
+            description=str(payload.get("description") or ""),
+            vfx_id=payload.get("vfxId"),
+        )
+        return {"ok": True, "preset": preset}
+
+    @app.post("/api/workbench/vfx/{vfx_id}/preview")
+    async def api_workbench_preview_vfx(vfx_id: str):
+        return vfx_workbench.preview_offline(vfx_id)
+
+    @app.post("/api/workbench/vfx/{vfx_id}/layer/{layer_id}")
+    async def api_workbench_update_vfx_layer(vfx_id: str, layer_id: str, payload: dict[str, Any]):
+        return vfx_workbench.update_vfx_layer(vfx_id, layer_id, dict(payload.get("patch") or payload))
+
+    @app.post("/api/workbench/vfx/{vfx_id}/attach")
+    async def api_workbench_attach_vfx(vfx_id: str, payload: dict[str, Any]):
+        return await _safe_studio_call(
+            vfx_workbench.attach_vfx_to_socket(
+            bridge,
+            vfx_id=vfx_id,
+            target_object_id=str(payload.get("targetObjectId") or ""),
+            socket_name=str(payload.get("socketName") or "lantern_flame"),
+            register_to_library=bool(payload.get("registerToLibrary", False)),
+            asset_name=payload.get("assetName"),
+            library=map_editor.library,
+            )
+        )
+
+    from .engines.multi_engine_adapter import MultiEngineCommandRouter, check_engine_capability
+    multi_engine_router = MultiEngineCommandRouter(_MAP_DATA_DIR, roblox_bridge=bridge)
+
+    @app.get("/api/multi-engine/capabilities")
+    async def api_multi_engine_capabilities():
+        return multi_engine_router.capabilities()
+
+    @app.post("/api/multi-engine/check")
+    async def api_multi_engine_check(payload: dict[str, Any]):
+        return check_engine_capability(
+            str(payload.get("engine") or "godot"),
+            str(payload.get("operation") or ""),
+        )
+
+    @app.post("/api/multi-engine/godot/fixture")
+    async def api_multi_engine_godot_fixture():
+        path = multi_engine_router.reset_godot_fixture()
+        return {"ok": True, "engine": "godot", "scenePath": str(path), "objects": multi_engine_router.godot.list_objects()}
+
+    async def _list_me_scene(eng_id: str):
+        return {"ok": True, "engine": eng_id, "objects": await multi_engine_router.list_scene_objects(eng_id)}
+
+    @app.get("/api/multi-engine/scene/{engine_id}")
+    async def api_multi_engine_scene(engine_id: str):
+        return await _safe_studio_call(_list_me_scene(engine_id))
+
+    @app.post("/api/multi-engine/execute")
+    async def api_multi_engine_execute(payload: dict[str, Any]):
+        return await _safe_studio_call(
+            multi_engine_router.execute_spoken_command(
+            engine_id=str(payload.get("engine") or "godot"),
+            utterance=str(payload.get("utterance") or ""),
+            session_id=str(payload.get("sessionId") or "default"),
+            force_undo=bool(payload.get("forceUndo", False)),
+            )
+        )
+
+    from .engines.adaptive_builder import AdaptiveBuildManager
+    m4_builder = workbench_service(AdaptiveBuildManager, _MAP_DATA_DIR)
+
+    @app.post("/api/m4/creative-card")
+    async def api_m4_upsert_card(payload: dict[str, Any]):
+        card = m4_builder.cards.upsert_card(
+            project_id=str(payload.get("projectId") or "default"),
+            player_role=str(payload.get("playerRole") or ""),
+            core_loop=str(payload.get("coreLoop") or ""),
+            target_emotion=str(payload.get("targetEmotion") or ""),
+            unique_rule=str(payload.get("uniqueRule") or ""),
+            must_preserve=list(payload.get("mustPreserve") or []),
+        )
+        return {"ok": True, "card": card}
+
+    @app.post("/api/m4/creative-card/{project_id}/evaluate")
+    async def api_m4_eval_card(project_id: str, payload: dict[str, Any]):
+        return m4_builder.cards.evaluate_expansion(
+            project_id,
+            str(payload.get("proposal") or ""),
+            list(payload.get("touches") or []),
+        )
+
+    @app.get("/api/m4/compare")
+    async def api_m4_compare(task_type: str = "camp_playable", model_id: str | None = None):
+        return m4_builder.ledger.compare_strategies(task_type=task_type, model_id=model_id)
+
+    @app.post("/api/m4/run")
+    async def api_m4_run(payload: dict[str, Any]):
+        return m4_builder.run_timeboxed_build(
+            project_id=str(payload.get("projectId") or "default"),
+            model_id=str(payload.get("modelId") or "gemini-pro"),
+            task_type=str(payload.get("taskType") or "camp_playable"),
+            task_profile=str(payload.get("taskProfile") or "new_project_with_track_record"),
+            modules=list(payload.get("modules") or []),
+            original_snapshot=dict(payload.get("originalSnapshot") or {}),
+            budget=payload.get("budget"),
+            requested_actions=list(payload.get("requestedActions") or []),
+            dimension=str(payload.get("dimension") or "code"),
+        )
+
+    @app.post("/api/m4/runs/{run_id}/rollback")
+    async def api_m4_rollback(run_id: str):
+        return m4_builder.rollback_to_original(run_id)
+
+    @app.get("/api/m4/runs")
+    async def api_m4_list_runs():
+        return {"ok": True, "runs": m4_builder.list_runs()}
+
     @app.get("/api/viewport-stream/status")
     async def api_viewport_stream_status():
         return viewport_stream.status()
