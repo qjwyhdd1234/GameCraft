@@ -215,6 +215,8 @@ def _detect_git_origin_url() -> str:
     return ""
 
 
+_DEFAULT_OFFICIAL_REPO_URL = "https://github.com/qjwyhdd1234/GameCraft"
+
 _LEGACY_REPO_URLS = {
     "https://gitcode.com/qjwyhdd/dreamcraft-studio",
     "https://gitcode.com/qjwyhdd/gamecraft",
@@ -224,19 +226,16 @@ _LEGACY_REPO_URLS = {
 
 def resolve_repo_url(configured_url: str = "") -> str:
     manifest_repo = str(_read_local_manifest().get("repo") or "").strip()
-    cfg_clean = (configured_url or "").strip()
-    cfg_parsed = parse_repo_url(cfg_clean)
-    if cfg_parsed and cfg_parsed["canonicalUrl"].lower() in _LEGACY_REPO_URLS and manifest_repo:
-        cfg_clean = ""
     for cand in (
-        cfg_clean,
+        (configured_url or "").strip(),
         manifest_repo,
         _detect_git_origin_url(),
+        _DEFAULT_OFFICIAL_REPO_URL,
     ):
         parsed = parse_repo_url(cand)
-        if parsed:
+        if parsed and parsed["canonicalUrl"].lower() not in _LEGACY_REPO_URLS:
             return parsed["canonicalUrl"]
-    return ""
+    return _DEFAULT_OFFICIAL_REPO_URL
 
 
 def _build_auth_headers(provider: str, token: str) -> dict[str, str]:

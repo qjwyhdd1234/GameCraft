@@ -15,6 +15,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import time
 import urllib.error
 import urllib.request
 from typing import Any
@@ -199,17 +200,29 @@ def run_voice_mcp_stdio(argv: list[str] | None = None) -> int:
             if isinstance(cinfo, dict) and str(cinfo.get("name") or "").strip():
                 client_name = str(cinfo["name"]).strip()[:40]
 
-        url, err_hint = _discover_voice_mcp_endpoint(explicit_url)
-        if not url:
-            if msg.get("id") is not None:
-                _write_message(
-                    stdout_buf,
-                    {"jsonrpc": "2.0", "id": msg.get("id"), "error": {"code": -32002, "message": err_hint}},
-                    framed,
+        deadline = time.monotonic() + 12.0
+        resp = None
+        last_err_hint = ""
+        while True:
+            url, err_hint = _discover_voice_mcp_endpoint(explicit_url)
+            last_err_hint = err_hint
+            if url:
+                resp = _forward_to_http(url, msg, client_name=client_name)
+                if resp is None:
+                    break
+                err_obj = resp.get("error") if isinstance(resp, dict) else None
+                res_obj = resp.get("result") if isinstance(resp, dict) else None
+                is_offline = (isinstance(err_obj, dict) and err_obj.get("code") == -32001) or (
+                    isinstance(res_obj, dict) and res_obj.get("isError") is True
+                    and "GameCraft 主程序还没打开" in str(res_obj.get("content") or "")
                 )
-            continue
-
-        resp = _forward_to_http(url, msg, client_name=client_name)
+                if not is_offline:
+                    break
+            if time.monotonic() >= deadline:
+                if not url and msg.get("id") is not None:
+                    resp = {"jsonrpc": "2.0", "id": msg.get("id"), "error": {"code": -32002, "message": last_err_hint}}
+                break
+            time.sleep(0.4)
         if resp is not None:
             try:
                 _write_message(stdout_buf, resp, framed)

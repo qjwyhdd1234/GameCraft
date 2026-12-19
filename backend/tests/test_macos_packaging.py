@@ -48,7 +48,7 @@ class TestMacOSPackaging(unittest.TestCase):
     def test_config_darwin_app_data_dir(self) -> None:
         from gas.config import _resolve_app_data_dir
 
-        with mock.patch.object(sys, "platform", "darwin"), mock.patch.dict("os.environ", {}, clear=False):
+        with mock.patch.object(sys, "platform", "darwin"):
             import os
 
             old = os.environ.pop("DREAMCRAFT_DATA_DIR", None)

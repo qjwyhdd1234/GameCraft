@@ -601,6 +601,28 @@ export default function App() {
         setShowSettings(true);
         return { ok: true, tab };
       }
+      if (a === "ui.switch_project" && pl?.project_id) {
+        const pid = String(pl.project_id);
+        setConfig((prev) => (prev ? { ...prev, activeProjectId: pid } : prev));
+        api.getConfig().then(setConfig).catch(() => {});
+        showToast("已通过语音切换项目");
+        return { ok: true, project_id: pid };
+      }
+      if (a === "ui.switch_session" && pl?.session_id) {
+        const sid = String(pl.session_id);
+        const curPid = activeProjectIdRef.current;
+        if (curPid) {
+          try {
+            const res = await api.listSessions(curPid);
+            const list = res.sessions || [];
+            setSessions(list);
+            const found = list.find((s) => s.id === sid);
+            if (found) setActiveSession(found);
+          } catch {}
+        }
+        showToast("已通过语音切换会话");
+        return { ok: true, session_id: sid };
+      }
       if (a === "ui.set_left_view" && (pl.mode === "unified" || pl.mode === "gemini_web")) {
         setLeftViewMode(pl.mode);
         return { ok: true, mode: pl.mode };
@@ -609,8 +631,29 @@ export default function App() {
         nativeVoice.toggle();
         return { ok: true };
       }
+      if (a === "voice.stop") {
+        nativeVoice.stop();
+        showToast("已声控关闭语音，点击灵动岛可随时重新开启");
+        return { ok: true };
+      }
       if (a === "ui.replay_onboarding") {
         setShowOnboarding(true);
+        return { ok: true };
+      }
+      if (a === "ui.onboarding_step") {
+        setShowOnboarding(true);
+        const step = String(pl?.step || "ext_intro");
+        window.setTimeout(() => window.dispatchEvent(new CustomEvent("gamecraft:onboarding-cmd", { detail: { cmd: "step", step } })), 40);
+        return { ok: true, step };
+      }
+      if (a === "ui.onboarding_next") {
+        window.dispatchEvent(new CustomEvent("gamecraft:onboarding-cmd", { detail: { cmd: "next" } }));
+        return { ok: true };
+      }
+      if (a === "ui.onboarding_finish") {
+        window.dispatchEvent(new CustomEvent("gamecraft:onboarding-cmd", { detail: { cmd: "finish" } }));
+        try { localStorage.setItem("mycraft_onboarding_done_v1", "1"); } catch {}
+        window.setTimeout(() => setShowOnboarding(false), 320);
         return { ok: true };
       }
       if (a === "ui.replay_splash") {

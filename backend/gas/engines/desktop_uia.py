@@ -356,11 +356,5 @@ class WindowsUiaController:
                         stream.close()
                     except Exception:
                         pass
-            try:
-                proc.terminate()
-                proc.wait(timeout=2)
-            except Exception:
-                try:
-                    proc.kill()
-                except Exception:
-                    pass
+            from .op_registry import terminate_process_tree
+            terminate_process_tree(proc, timeout=2.0)

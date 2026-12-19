@@ -14,6 +14,7 @@ from typing import Any
 
 from ..config import bundle_root
 from .op_registry import (
+    terminate_process_tree,
     OperationCancelledError,
     is_current_op_cancelled,
     raise_if_cancelled,
@@ -115,15 +116,13 @@ def _run_blender_popen(
             deadline = time.monotonic() + max(5, int(timeout))
             while proc.poll() is None:
                 if is_current_op_cancelled():
-                    proc.terminate()
-                    try:
-                        proc.wait(timeout=3.0)
-                    except subprocess.TimeoutExpired:
-                        proc.kill()
+                    terminate_process_tree(proc, timeout=3.0)
                     raise OperationCancelledError("Blender 后台任务已手动停止")
                 if time.monotonic() >= deadline:
-                    proc.kill()
-                    raise subprocess.TimeoutExpired(cmd, timeout)
+                    terminate_process_tree(proc, timeout=3.0)
+                    t_out.join(timeout=1.5)
+                    t_err.join(timeout=1.5)
+                    return 124, "".join(out_chunks), ("".join(err_chunks) + f"\nTimeoutExpired: Blender timed out after {timeout}s").strip()
                 time.sleep(0.1)
             t_out.join(timeout=3.0)
             t_err.join(timeout=3.0)
@@ -250,6 +249,8 @@ def run_blender_script(
                 spatial_meta = json.loads(meta_file.read_text(encoding="utf-8"))
             except (OSError, ValueError):
                 spatial_meta = None
+        from .glb_preflight import classify_modeling_error
+        diag = classify_modeling_error(rc, stdout, stderr, engine="blender")
         return {
             "ok": rc == 0,
             "returncode": rc,
@@ -257,6 +258,7 @@ def run_blender_script(
             "stderr": stderr[-2500:],
             "spatial_meta": spatial_meta,
             "meta_path": str(meta_file) if (not temp_meta_owned and meta_file.is_file()) else None,
+            "diagnosis": diag if diag.get("errorKind") else None,
         }
     finally:
         if temp_script:

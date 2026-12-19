@@ -609,16 +609,8 @@ class CloudflaredManager:
     def _terminate_proc(proc: subprocess.Popen[bytes] | None) -> None:
         if proc is None:
             return
-        try:
-            if proc.poll() is None:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=4)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait(timeout=2)
-        except Exception:
-            pass
+        from .op_registry import terminate_process_tree
+        terminate_process_tree(proc, timeout=4.0)
 
     def stop(self, *, keep_daemon: bool = False) -> None:
         with self._lock:

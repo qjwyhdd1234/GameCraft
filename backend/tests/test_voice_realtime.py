@@ -93,7 +93,7 @@ class VoiceRealtimeTests(unittest.TestCase):
                 return _FakeResponse(404, {"error": {"message": "retired"}})
 
         pcm = b"\x10\x00" * 8000
-        with patch("backend.gas.engines.voice_realtime.create_async_http_client", return_value=_FakeClient()):
+        with patch("backend.gas.engines.voice_realtime._bundled_voice_models_dir", return_value=None), patch("backend.gas.engines.voice_realtime.create_async_http_client", return_value=_FakeClient()):
             text, _emotion, backend = asyncio.run(eng.transcribe_pcm(pcm))
         self.assertEqual(text, "你能做什么 ?")
         self.assertEqual(backend, "gemini_audio_fast")
@@ -106,7 +106,7 @@ class VoiceRealtimeTests(unittest.TestCase):
                 return _FakeResponse(404, {"error": {"message": "not found"}}, text='{"error":"not found"}')
 
         eng._asr_model_cooldowns.clear()
-        with patch("backend.gas.engines.voice_realtime.create_async_http_client", return_value=_FailClient()):
+        with patch("backend.gas.engines.voice_realtime._bundled_voice_models_dir", return_value=None), patch("backend.gas.engines.voice_realtime.create_async_http_client", return_value=_FailClient()):
             text2, _emotion2, backend2 = asyncio.run(eng.transcribe_pcm(pcm))
         self.assertEqual((text2, backend2), ("", "none"))
         self.assertIn("404", eng._last_asr_error)
@@ -195,6 +195,7 @@ class VoiceRealtimeTests(unittest.TestCase):
                 client_name="test",
                 client_id="test",
             )
+            eng.config_store.load().setdefault("voiceRealtime", {})["ttsEnabled"] = True
             await eng._handle_live_upstream_payload(
                 {"event_type": "output.audio.append", "data": "AAAA"},
                 ws_live=ws,
@@ -239,5 +240,228 @@ class VoiceRealtimeTests(unittest.TestCase):
         self.assertEqual(ws.sent[0]["call_id"], "c1")
 
 
+    def test_local_ui_control_and_capability_fast_paths_bypass_cloud_gate(self):
+        eng = self._make_engine()
+        async def _run():
+            v1 = await eng.evaluate_ambient_gate("把界面调成浅色")
+            v2 = await eng.evaluate_ambient_gate("打开设置")
+            v3 = await eng.evaluate_ambient_gate("收起右侧栏")
+            v4 = await eng.evaluate_ambient_gate("你能做什么")
+            return v1, v2, v3, v4
+        v1, v2, v3, v4 = asyncio.run(_run())
+        self.assertEqual((v1["decision"], v1["route"], v1["source"]), ("execute", "ui_control", "local_fast_ui"))
+        self.assertEqual((v2["decision"], v2["route"], v2["source"]), ("execute", "ui_control", "local_fast_ui"))
+        self.assertEqual((v3["decision"], v3["route"], v3["source"]), ("execute", "ui_control", "local_fast_ui"))
+        self.assertEqual((v4["decision"], v4["route"], v4["source"]), ("execute", "capability_qa", "local_fast_qa"))
+
+    def test_siri_wake_and_sleep_word_matchers(self):
+        from backend.gas.engines.voice_realtime import WAKE_WORD_PRESETS, match_wake_word, match_sleep_word
+        # Jarvi (CN + EN + homophones)
+        self.assertEqual(match_wake_word("贾维"), ("贾维", ""))
+        self.assertEqual(match_wake_word("嘿佳维，切到深色模式"), ("嘿贾维", "切到深色模式"))
+        self.assertEqual(match_wake_word("Hey Jarvi, open settings"), ("Hey Jarvi", "open settings"))
+        self.assertEqual(match_wake_word("Jarvy"), ("Jarvi", ""))
+        # Steve (CN + EN + homophones)
+        steve_ww = WAKE_WORD_PRESETS["steve"]
+        self.assertEqual(match_wake_word("史蒂夫帮我看看场景", steve_ww), ("史蒂夫", "帮我看看场景"))
+        self.assertEqual(match_wake_word("斯蒂夫", steve_ww), ("史蒂夫", ""))
+        self.assertEqual(match_wake_word("Hey Steve, check the map", steve_ww), ("Hey Steve", "check the map"))
+        # GameCraft
+        gc_ww = WAKE_WORD_PRESETS["gamecraft"]
+        self.assertEqual(match_wake_word("Hey GameCraft", gc_ww), ("Hey GameCraft", ""))
+        self.assertEqual(match_wake_word("GameCraft，打开设置", gc_ww), ("GameCraft", "打开设置"))
+        self.assertIsNone(match_wake_word("今天天气真不错啊"))
+        self.assertIsNotNone(match_sleep_word("好了"))
+        self.assertIsNotNone(match_sleep_word("退下吧"))
+        self.assertIsNotNone(match_sleep_word("拜拜"))
+        for ph in ("停下", "停一下", "stop", "Stop listening", "贾维，停下", "别说了", "打住", "cancel", "暂停"):
+            self.assertIsNotNone(match_sleep_word(ph), ph)
+        self.assertIsNone(match_sleep_word("把这个模型修好了再保存一下"))
+
 if __name__ == "__main__":
     unittest.main()
+
+class TestVoiceWorkspaceAndSystemCoverage(unittest.TestCase):
+    def _make_adapter(self):
+        from backend.gas.engines.voice_adapter import VoiceAdapterEngine
+        st = {"activeProjectId": "p1", "projects": [{"id": "p1", "name": "SlimeRanch", "root": "E:/tmp/p1", "kind": "roblox"}, {"id": "p2", "name": "SpaceRPG", "root": "E:/tmp/p2", "kind": "roblox"}], "updater": {}, "network": {"clashGroup": "PROXY"}, "voiceAgent": {"enabled": True}}
+        class _Cfg:
+            def load(self): return st
+            def update(self, patch):
+                for k, v in patch.items():
+                    if isinstance(v, dict) and isinstance(st.get(k), dict): st[k].update(v)
+                    else: st[k] = v
+                return st
+            def get_project(self, pid=None): return next(x for x in st["projects"] if x["id"] == (pid or st["activeProjectId"]))
+        class _DB:
+            def __init__(self):
+                self.sessions = [{"id": "s1", "project_id": "p1", "title": "地图搭建"}]
+                self.cps = [{"id": "cp1", "project_id": "p1", "label": "大改前存档"}]
+            def list_sessions(self, project_id=None, limit=20): return [s for s in self.sessions if not project_id or s["project_id"] == project_id]
+            def create_session(self, project_id, title="新对话", provider="cli_agy"):
+                s = {"id": f"s{len(self.sessions)+1}", "project_id": project_id, "title": title}; self.sessions.insert(0, s); return s
+            def list_checkpoints(self, project_id=None, session_id=None, limit=15): return [c for c in self.cps if not project_id or c["project_id"] == project_id]
+            def get_checkpoint(self, cid): return next((c for c in self.cps if c["id"] == cid), None)
+        class _CP:
+            async def create(self, **kw): return {"id": "cp_new", "label": kw.get("label")}
+            async def restore(self, cid, root, restore_place=True): return {"ok": True, "restored": cid}
+        class _Orch: checkpoints = _CP()
+        class _Ctrl:
+            def __init__(self): self.cmds = []
+            def get_full_state(self, scan_fleet=False): return {"ui": {"activeView": "spatial", "connected": True}}
+            async def dispatch_command(self, a, pl, wait_ack=True, source="voice"): self.cmds.append((a, pl)); return {"ok": True}
+            class watchdog:
+                @staticmethod
+                def get_status(): return {"baseVersion": "0.10.1", "snapshotCount": 2}
+        async def _bc(_ev): pass
+        va = VoiceAdapterEngine(db=_DB(), config_store=_Cfg(), studio_bridge=object(), orchestrator=_Orch(), broadcast=_bc)
+        va.control_plane, va.evolution_runner = _Ctrl(), object()
+        return va, st
+
+    def test_aliases_workspace_and_system(self):
+        va, st = self._make_adapter()
+        async def _run():
+            self.assertTrue((await va.call_tool("gamecraft_voice_control_ui", {"action": "get_state"}))["ok"])
+            self.assertTrue((await va.call_tool("mycraft_voice_control_ui", {"action": "get_state"}))["ok"])
+            self.assertTrue((await va.call_tool("gamecraft_voice_evolve", {"action": "status"}))["ok"])
+            self.assertTrue((await va.call_tool("mycraft_voice_evolve", {"action": "status"}))["ok"])
+            self.assertTrue((await va.call_tool("gamecraft_voice_workspace", {"action": "switch_project", "query": "space"}))["ok"] and st["activeProjectId"] == "p2")
+            cs = await va.call_tool("gamecraft_voice_workspace", {"action": "create_session", "title": "UI打磨"})
+            self.assertTrue(cs["ok"] and cs["session"]["title"] == "UI打磨")
+            await va.call_tool("gamecraft_voice_workspace", {"action": "switch_project", "project_id": "p1"})
+            self.assertTrue((await va.call_tool("gamecraft_voice_workspace", {"action": "restore_checkpoint"}))["ok"])
+            class _Plat:
+                async def check_scripts(self, root, all_files=False): return {"ok": True, "errorCount": 0, "warningCount": 1}
+            with patch("backend.gas.engines.platforms.get_platform_adapter", return_value=_Plat()):
+                self.assertIn("0 个错误", (await va.call_tool("gamecraft_voice_workspace", {"action": "qa_scripts"}))["spokenSummary"])
+            class _Upd:
+                async def check(self, _c): return {"currentVersion": "0.10.1", "latestVersion": "0.10.2", "updateAvailable": True}
+            with patch("backend.gas.engines.updater.get_update_manager", return_value=_Upd()):
+                self.assertIn("0.10.2", (await va.call_tool("gamecraft_voice_system", {"action": "updater_check"}))["spokenSummary"])
+            class _Clash:
+                def __init__(self, _n): pass
+                async def list_selector_groups(self, preferred_group=""): return {"connected": True, "activeGroup": "PROXY", "activeNode": "HK-01", "groups": [{"name": "PROXY", "nodes": [{"name": "HK-01"}, {"name": "JP-Fast"}]}]}
+                async def test_group_delays(self, grp, timeout_ms=3500): return {"ok": True, "group": grp, "delays": {"HK-01": 140, "JP-Fast": 42}}
+                async def select_node(self, grp, node): return {"ok": True, "group": grp, "node": node}
+            with patch("backend.gas.engines.clash_ctl.ClashControllerClient", _Clash):
+                pf = await va.call_tool("gamecraft_voice_system", {"action": "proxy_fastest"})
+                self.assertTrue(pf["ok"] and pf["node"] == "JP-Fast" and pf["delayMs"] == 42)
+        asyncio.run(_run())
+
+    def test_local_fast_path_matcher(self):
+        from backend.gas.engines.voice_realtime import VoiceRealtimeEngine
+        self.assertEqual(VoiceRealtimeEngine._match_local_workspace_or_system("帮我检查更新"), ("gamecraft_voice_system", {"action": "updater_check"}))
+        self.assertEqual(VoiceRealtimeEngine._match_local_workspace_or_system("测速并切换到最快节点"), ("gamecraft_voice_system", {"action": "proxy_fastest"}))
+        self.assertEqual(VoiceRealtimeEngine._match_local_workspace_or_system("跑一下脚本质检"), ("gamecraft_voice_workspace", {"action": "qa_scripts"}))
+        self.assertEqual(VoiceRealtimeEngine._match_local_workspace_or_system("回档到上一个检查点"), ("gamecraft_voice_workspace", {"action": "restore_checkpoint"}))
+
+    def test_evolve_4_branches_and_workers(self):
+        va, _st = self._make_adapter()
+        va.control_plane.watchdog.list_logs = staticmethod(lambda limit=1: [{"snapshot_id": "snap_9"}])
+        va.control_plane.watchdog.rollback = staticmethod(lambda sid, reason="": {"ok": True, "snapshot_id": sid})
+        class _Ovl:
+            def list_overlays(self): return [{"id": "o1", "title": "暗夜紫"}]
+        class _BaseUp:
+            def plan_upgrade(self, ref): return {"ok": True, "ref": ref, "conflicts": []}
+            def upgrade_base(self, ref, auto=True): return {"ok": True, "ref": ref}
+        class _WM:
+            def __init__(self): self.items = [{"id": "w1", "role": "map", "status": "needs_you"}]
+            def list_workers(self, pid=None): return self.items
+            def spawn(self, project_id, role, prompt):
+                w = {"id": "w2", "role": role, "status": "working"}; self.items.append(w); return w
+            def reply(self, wid, ans): return {"id": wid, "status": "working", "answer": ans}
+            def cancel(self, wid): return {"id": wid, "status": "cancelled"}
+            def cancel_all(self): self.items.clear()
+        va.overlay_manager, va.base_upgrader = _Ovl(), _BaseUp()
+        va.bind_runtime(worker_manager=_WM())
+        async def _run():
+            for act in ("rollback", "list_overlays", "base_plan", "base_upgrade"):
+                self.assertTrue((await va.call_tool("gamecraft_voice_evolve", {"action": act, "target_ref": "origin/main"}))["ok"])
+            self.assertTrue((await va.call_tool("gamecraft_voice_workspace", {"action": "spawn_worker", "role": "ui", "prompt": "做背包"}))["ok"])
+            self.assertTrue((await va.call_tool("gamecraft_voice_workspace", {"action": "reply_worker", "answer": "按方案A"}))["ok"])
+            self.assertTrue((await va.call_tool("gamecraft_voice_workspace", {"action": "cancel_all_workers"}))["ok"])
+        asyncio.run(_run())
+
+    def test_rules_model_mcp_and_ops(self):
+        va, st = self._make_adapter()
+        class _RS:
+            def __init__(self): self.rules = []
+            def list_rules(self): return self.rules
+            def create_rule(self, title, content, scope="all", enabled=True):
+                r = {"id": "r1", "title": title, "content": content, "enabled": enabled}; self.rules.append(r); return r
+            def update_rule(self, rid, patch):
+                for r in self.rules:
+                    if r["id"] == rid: r.update(patch); return r
+                return None
+            def delete_rule(self, rid):
+                self.rules = [r for r in self.rules if r["id"] != rid]; return True
+        class _GW:
+            def status(self): return {"running": True, "tunnelUrl": "https://x.trycloudflare.com"}
+            async def start(self, with_tunnel=True, tunnel_mode=None): return {"running": True, "tunnelUrl": "https://x.trycloudflare.com"}
+            async def stop(self, keep_tunnel=False): return {"running": True, "tunnelUrl": ""}
+        va.bind_runtime(rules_store=_RS(), mcp_gateway=_GW())
+        async def _run():
+            self.assertTrue((await va.call_tool("gamecraft_voice_workspace", {"action": "create_rule", "title": "中文注释", "content": "全部中文"}))["ok"])
+            self.assertTrue((await va.call_tool("gamecraft_voice_workspace", {"action": "toggle_rule", "query": "中文", "enabled": False}))["ok"])
+            self.assertTrue((await va.call_tool("gamecraft_voice_workspace", {"action": "delete_rule", "rule_id": "r1"}))["ok"])
+            self.assertTrue((await va.call_tool("gamecraft_voice_system", {"action": "model_switch", "provider": "claude", "model": "claude-sonnet-4"}))["ok"])
+            self.assertEqual(st["engine"]["provider"], "cli_claude")
+            self.assertTrue((await va.call_tool("gamecraft_voice_system", {"action": "mcp_start_tunnel"}))["ok"])
+            self.assertTrue((await va.call_tool("gamecraft_voice_system", {"action": "mcp_stop_tunnel"}))["ok"])
+            self.assertTrue((await va.call_tool("gamecraft_voice_system", {"action": "ops_cancel_all"}))["ok"])
+        asyncio.run(_run())
+
+    def test_viewport_fly_and_bookmarks(self):
+        import pathlib, tempfile
+        from backend.gas.engines.viewport_stream import ViewportStreamManager
+        from backend.gas.engines.voice_realtime import VoiceRealtimeEngine
+        class _Bridge:
+            def __init__(self): self.scripts = []
+            async def execute_luau(self, code):
+                self.scripts.append(code)
+                if "JSONEncode" in code:
+                    return {"result": '{"pos":[10,20,30],"focus":[0,0,0],"fov":70}'}
+                return {"result": "OK"}
+        br = _Bridge()
+        vs = ViewportStreamManager(br)
+        with tempfile.TemporaryDirectory() as td:
+            vs._bookmarks_file = pathlib.Path(td) / "bm.json"
+            vs._bookmarks = {}
+            async def _run():
+                r_fly = await vs.control_camera(action="fly", forward=6.0, right=-3.0, up=2.0)
+                self.assertTrue(r_fly["ok"] and any("LookVector" in s for s in br.scripts))
+                r_pan = await vs.control_camera(action="pan", dx=2.0, dy=1.0)
+                self.assertTrue(r_pan["ok"] and any("math.clamp(dist / 35" in s for s in br.scripts))
+                sv = await vs.save_bookmark(slot=2, label="农场入口")
+                self.assertTrue(sv["ok"] and sv["bookmark"]["slot"] == 2)
+                gt = await vs.goto_bookmark(query="入口")
+                self.assertTrue(gt["ok"] and gt["bookmark"]["label"] == "农场入口")
+                va, _ = self._make_adapter()
+                va.viewport_stream = vs
+                dv = await va.call_tool("gamecraft_voice_direct_view", {"bookmark_action": "goto", "bookmark_slot": 2})
+                self.assertTrue(dv["ok"] and "2 号机位" in dv["spokenSummary"])
+                self.assertTrue(vs.delete_bookmark(2)["ok"])
+            asyncio.run(_run())
+        eng = VoiceRealtimeEngine.__new__(VoiceRealtimeEngine)
+        self.assertEqual(eng._parse_director_voice_command("保存当前视角到2号机位叫主岛全景"), {"bookmark_action": "save", "bookmark_slot": 2, "bookmark_label": "主岛全景"})
+        self.assertEqual(eng._parse_director_voice_command("切到2号机位"), {"bookmark_action": "goto", "bookmark_slot": 2})
+
+    def test_viewport_adaptive_hd_and_presets(self):
+        import time, numpy as np
+        from backend.gas.engines.viewport_stream import ViewportStreamManager
+        vs = ViewportStreamManager(object())
+        st_s = vs.update_config(quality_preset="smooth", adaptive_hd=True)
+        self.assertEqual((st_s["qualityPreset"], st_s["targetFps"], st_s["maxWidth"]), ("smooth", 45, 960))
+        st_h = vs.update_config(quality_preset="hd")
+        self.assertEqual((st_h["qualityPreset"], st_h["targetFps"], st_h["maxWidth"]), ("hd", 24, 1920))
+        vs.update_config(quality_preset="balanced", adaptive_hd=True, crop_mode="full")
+        img = np.zeros((1080, 1920, 3), dtype=np.uint8)
+        vs._last_motion_ts = time.perf_counter()
+        vs._ingest_bgr_frame(img, time.perf_counter())
+        self.assertEqual(vs.status()["frameWidth"], 960)
+        self.assertFalse(vs.status()["isHdRefined"])
+        vs._last_motion_ts = time.perf_counter() - 0.6
+        vs._ingest_bgr_frame(img, time.perf_counter())
+        self.assertEqual(vs.status()["frameWidth"], 1600)
+        self.assertTrue(vs.status()["isHdRefined"])
+

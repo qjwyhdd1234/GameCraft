@@ -895,11 +895,61 @@ def main(argv: list[str] | None = None) -> None:
         except Exception:
             pass
 
+    def _install_windows_media_capture_permission_handler() -> None:
+        """Allow localhost EdgeWebView2 origins to capture microphone without WebView2 prompting/blocking."""
+        if sys.platform != "win32":
+            return
+        try:
+            from webview.platforms import edgechromium  # type: ignore
+            from Microsoft.Web.WebView2.Core import (  # type: ignore
+                CoreWebView2PermissionKind,
+                CoreWebView2PermissionState,
+            )
+
+            cls = getattr(edgechromium, "EdgeChrome", None)
+            if cls is None or getattr(cls, "_gas_media_capture_patched", False):
+                return
+            orig_ready = getattr(cls, "on_webview_ready", None)
+            if orig_ready is None:
+                return
+
+            def _on_permission_requested(_sender, args):
+                try:
+                    uri = str(getattr(args, "Uri", "") or "").lower()
+                    kind = getattr(args, "PermissionKind", None)
+                    if (
+                        uri.startswith("http://127.0.0.1")
+                        or uri.startswith("http://localhost")
+                        or uri.startswith("https://127.0.0.1")
+                        or uri.startswith("https://localhost")
+                    ) and kind in (
+                        CoreWebView2PermissionKind.Microphone,
+                        CoreWebView2PermissionKind.Camera,
+                    ):
+                        args.State = CoreWebView2PermissionState.Allow
+                except Exception:
+                    pass
+
+            def _wrapped_ready(self, sender, args):
+                res = orig_ready(self, sender, args)
+                try:
+                    sender.CoreWebView2.PermissionRequested += _on_permission_requested
+                except Exception:
+                    pass
+                return res
+
+            setattr(cls, "on_webview_ready", _wrapped_ready)
+            setattr(cls, "_gas_media_capture_patched", True)
+        except Exception:
+            pass
+
     try:
         import webview  # type: ignore
 
         if sys.platform == "darwin":
             _install_macos_media_capture_permission_handler()
+        elif sys.platform == "win32":
+            _install_windows_media_capture_permission_handler()
 
         is_win = sys.platform == "win32"
         init_dark = _resolve_initial_dark()

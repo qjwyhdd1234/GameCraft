@@ -173,6 +173,9 @@ VOICE_MCP_TOOL_SPECS: list[dict[str, Any]] = [
                 "candidate_index": {"type": "integer", "description": "1, 2, or 3 to jump to a numbered disambiguation candidate."},
                 "segment_action": {"type": "string", "enum": ["select", "expand", "shrink", "merge", "exclude", "clear"], "description": "Voice-driven fluorescent contour selection on live 3D viewport via local MobileSAM."},
                 "merge_indices": {"type": "array", "items": {"type": "integer"}, "description": "Candidate numbers to merge into one locked selection, e.g. [1, 2]."},
+                "bookmark_action": {"type": "string", "enum": ["save", "goto", "list", "delete"]},
+                "bookmark_slot": {"type": "integer"},
+                "bookmark_label": {"type": "string"},
                 "focus_previous": {"type": "boolean", "description": "Fly back to the previously focused object ('刚才那个 / 回到上一个')."},
                 "capture_preset": {"type": "string", "description": "Optional camera preset to capture fresh snapshot: current, hero_34, overview_45, closeup."},
                 "focus_proposal_id": {"type": "string"},
@@ -224,14 +227,14 @@ VOICE_MCP_TOOL_SPECS: list[dict[str, Any]] = [
         },
     },
     {
-        "name": "mycraft_voice_control_ui",
+        "name": "gamecraft_voice_control_ui",
         "description": "MyCraft Voice Master backdoor: inspect live app UI state or directly control any panel, view, sidebar, settings, toast, or reload without clicking.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["get_state", "ui.set_theme", "ui.apply_overlay", "ui.toggle_overlay", "ui.remove_overlay", "ui.set_layout", "ui.open_settings_tab", "ui.navigate", "ui.toggle_panel", "ui.set_left_view", "ui.toast", "ui.reload"],
+                    "enum": ["get_state", "ui.set_theme", "ui.apply_overlay", "ui.toggle_overlay", "ui.remove_overlay", "ui.set_layout", "ui.open_settings_tab", "ui.navigate", "ui.toggle_panel", "ui.set_left_view", "ui.switch_project", "ui.switch_session", "ui.replay_onboarding", "ui.onboarding_step", "ui.onboarding_next", "ui.onboarding_finish", "ui.toast", "ui.reload"],
                     "description": "Control action to execute on the MyCraft app.",
                 },
                 "payload": {"type": "object", "description": "Action parameters (e.g. {panel:'settings', open:true} or {tab:'spatial'})."},
@@ -240,7 +243,7 @@ VOICE_MCP_TOOL_SPECS: list[dict[str, Any]] = [
         },
     },
     {
-        "name": "mycraft_voice_evolve",
+        "name": "gamecraft_voice_evolve",
         "description": "MyCraft L3 self-evolution master tool: discover local models/CLIs, grant user authorization, propose/confirm/cancel self-modifications, check watchdog status, or undo the last change.",
         "inputSchema": {
             "type": "object",
@@ -255,6 +258,34 @@ VOICE_MCP_TOOL_SPECS: list[dict[str, Any]] = [
                 "proposal_id": {"type": "string"},
                 "policy": {"type": "string", "enum": ["tiered", "confirm_all", "autonomous"]},
                 "allowed_executors": {"type": "array", "items": {"type": "string"}},
+                "snapshot_id": {"type": "string"},
+                "target_ref": {"type": "string"},
+            },
+            "required": ["action"],
+        },
+    },
+    {
+        "name": "gamecraft_voice_workspace",
+        "description": "Manage projects, sessions, checkpoints/rollback, and QA audits (scripts, 3D models, anti-cheat security, multi-screen UI) by voice.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["list_projects", "switch_project", "list_sessions", "switch_session", "create_session", "list_checkpoints", "create_checkpoint", "restore_checkpoint", "qa_scripts", "qa_model", "qa_security", "qa_ui", "list_workers", "spawn_worker", "reply_worker", "cancel_worker", "cancel_all_workers", "list_rules", "create_rule", "toggle_rule", "delete_rule", "get_knowledge", "update_knowledge"]},
+                "project_id": {"type": "string"}, "session_id": {"type": "string"}, "checkpoint_id": {"type": "string"},
+                "query": {"type": "string"}, "title": {"type": "string"}, "label": {"type": "string"},
+                "path": {"type": "string"}, "all_files": {"type": "boolean"}, "restore_place": {"type": "boolean"}, "worker_id": {"type": "string"}, "role": {"type": "string"}, "prompt": {"type": "string"}, "answer": {"type": "string"}, "rule_id": {"type": "string"}, "content": {"type": "string"}, "scope": {"type": "string"}, "enabled": {"type": "boolean"}, "field": {"type": "string"},
+            },
+            "required": ["action"],
+        },
+    },
+    {
+        "name": "gamecraft_voice_system",
+        "description": "Control GameCraft software updates (status/check/apply/cancel/restart) and local Clash/Mihomo proxy nodes (status/list/delay-test/select/auto-fastest).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["updater_status", "updater_check", "updater_apply", "updater_cancel", "updater_restart", "proxy_status", "proxy_nodes", "proxy_test_delay", "proxy_select", "proxy_fastest", "model_status", "model_switch", "mcp_status", "mcp_start_tunnel", "mcp_stop_tunnel", "ops_cancel_all", "engine_list", "engine_status", "engine_switch"]},
+                "group": {"type": "string"}, "node": {"type": "string"}, "timeout_ms": {"type": "integer"}, "include_prerelease": {"type": "boolean"}, "provider": {"type": "string"}, "model": {"type": "string"}, "tunnel_mode": {"type": "string"},
             },
             "required": ["action"],
         },
@@ -297,6 +328,8 @@ class VoiceAdapterEngine:
         self._jobs: dict[str, dict[str, Any]] = {}
         self._job_tasks: dict[str, asyncio.Task[Any]] = {}
         self._recent_calls: deque[dict[str, Any]] = deque(maxlen=24)
+        self._handoff_turns: deque[dict[str, Any]] = deque(maxlen=16)
+        self._onboarding_state: dict[str, Any] = {"active": False, "step": "", "hostedByExternal": False, "suggestedScript": "", "availableActions": []}
 
         # Undo baseline stack for live tuning (lighting / object / config)
         self._tune_baselines: list[dict[str, Any]] = []
@@ -313,6 +346,7 @@ class VoiceAdapterEngine:
     # Settings & Policy
     # ------------------------------------------------------------------
     def _voice_cfg(self) -> dict[str, Any]:
+        if getattr(self, 'config_store', None) is None: return {}
         cfg = self.config_store.load()
         vc = cfg.get("voiceAgent") if isinstance(cfg, dict) else None
         return dict(vc) if isinstance(vc, dict) else {}
@@ -402,6 +436,60 @@ class VoiceAdapterEngine:
         await self._emit_ui({"type": "voice_status", "voice": st})
         return st
 
+    def update_onboarding_state(self, patch: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(patch, dict):
+            return dict(getattr(self, '_onboarding_state', {}))
+        self._onboarding_state = {
+            "active": bool(patch.get("active", False)),
+            "step": str(patch.get("step") or ""),
+            "hostedByExternal": bool(patch.get("hostedByExternal", False)),
+            "suggestedScript": str(patch.get("suggestedScript") or "")[:360],
+            "availableActions": list(patch.get("availableActions") or []),
+            "updatedAt": int(time.time()),
+        }
+        return dict(getattr(self, '_onboarding_state', {}))
+
+    def get_onboarding_state(self) -> dict[str, Any]:
+        return dict(getattr(self, '_onboarding_state', {}))
+
+    def record_handoff_turn(self, *, agent: str, role: str, text: str) -> None:
+        clean = " ".join((text or "").strip().split())[:220]
+        if not clean:
+            return
+        self._handoff_turns.append({
+            "at": int(time.time()),
+            "agent": (agent or "builtin").strip()[:48],
+            "role": (role or "assistant").strip()[:16],
+            "text": clean,
+        })
+
+    def build_handoff_packet(self, *, for_agent: str = "") -> dict[str, Any]:
+        proj, _ = self._active_project_and_session()
+        turns = list(getattr(self, '_handoff_turns', []))[-8:]
+        active_jobs = [
+            {"id": jid, "goal": str(j.get("goal") or "")[:80], "status": j.get("status")}
+            for jid, j in getattr(self, '_jobs', {}).items() if j.get("status") in ("queued", "running")
+        ]
+        pending_approvals = [
+            {"id": aid, "summary": str(a.get("summary") or "")[:80]}
+            for aid, a in getattr(self, '_approvals', {}).items() if a.get("status") == "pending"
+        ]
+        lines = []
+        if turns:
+            lines.append("最近语音对话交接：" + " | ".join(f"[{t['agent']}/{t['role']}] {t['text']}" for t in turns[-5:]))
+        if active_jobs:
+            lines.append("进行中任务：" + "；".join(j["goal"] for j in active_jobs[:3]))
+        if pending_approvals:
+            lines.append("待确认操作：" + "；".join(a["summary"] for a in pending_approvals[:2]))
+        return {
+            "activeProject": proj.get("name") or proj.get("id") or "",
+            "forAgent": for_agent,
+            "recentTurns": turns,
+            "activeJobs": active_jobs,
+            "pendingApprovals": pending_approvals,
+            "summaryText": "\n".join(lines),
+        }
+
     def external_voice_active(self) -> bool:
         """True when an external voice agent is connected — signals built-in mic to auto-yield."""
         self._prune_stale_clients()
@@ -474,10 +562,10 @@ class VoiceAdapterEngine:
             key=lambda x: x["lastSeen"],
             reverse=True,
         )
-        active_prop = self._proposals.get(self._active_proposal_id)
+        active_prop = getattr(self, '_proposals', {}).get(getattr(self, '_active_proposal_id', ''))
         if active_prop and active_prop.get("status") == "dismissed":
             active_prop = None
-        pending_approvals = [a for a in self._approvals.values() if a.get("status") == "pending"]
+        pending_approvals = [a for a in getattr(self, '_approvals', {}).values() if a.get("status") == "pending"]
         pending_human = [h for h in self._human_actions.values() if h.get("status") == "pending"]
         active_jobs = [j for j in self._jobs.values() if j.get("status") == "running"]
         ext_active = any(not c["builtin"] for c in clients)
@@ -594,10 +682,14 @@ class VoiceAdapterEngine:
                 result = await self._tool_request_human(params, caller)
             elif tool_name == "gamecraft_voice_poll_status":
                 result = await self._tool_poll_status(params)
-            elif tool_name == "mycraft_voice_control_ui":
+            elif tool_name in ("gamecraft_voice_control_ui", "mycraft_voice_control_ui", "gamecraft_app_control"):
                 result = await self._tool_control_ui(params)
-            elif tool_name == "mycraft_voice_evolve":
+            elif tool_name in ("gamecraft_voice_evolve", "mycraft_voice_evolve"):
                 result = await self._tool_evolve(params)
+            elif tool_name == "gamecraft_voice_workspace":
+                result = await self._tool_workspace(params)
+            elif tool_name == "gamecraft_voice_system":
+                result = await self._tool_system(params)
             else:
                 result = {
                     "ok": False,
@@ -637,6 +729,7 @@ class VoiceAdapterEngine:
                     "at": int(time.time()),
                 }
             )
+            self.record_handoff_turn(agent=caller, role="assistant", text=str(result.get("spokenSummary") or ""))
             await self._emit_ui({"type": "voice_status", "voice": self.status()})
         return result
 
@@ -650,18 +743,29 @@ class VoiceAdapterEngine:
         detail = str(params.get("detail") or "compact")
         include_snap = bool(params.get("include_snapshot", False))
 
-        studios = await self.studio_bridge.list_studios(poll_attempts=1, poll_delay=0.08)
-        studio_online = bool(studios)
+        reg = getattr(self, "engine_registry", None)
+        active_eng = reg.get_active() if reg is not None else None
+        active_eid = active_eng.engine_id if active_eng is not None else "roblox"
+        studios: list[Any] = []
+        studio_online = False
         lighting: dict[str, Any] | None = None
-        if studio_online:
+        if active_eid == "roblox" and getattr(self, "studio_bridge", None) is not None:
+            studios = await self.studio_bridge.list_studios(poll_attempts=1, poll_delay=0.08)
+            studio_online = bool(studios)
+            if studio_online:
+                try:
+                    lres = await self.studio_bridge.execute_luau(READ_LIGHTING_LUAU, timeout=5.0)
+                    if isinstance(lres, dict) and lres.get("ok", True):
+                        lighting = lres
+                except Exception:
+                    lighting = None
+        elif active_eng is not None:
             try:
-                lres = await self.studio_bridge.execute_luau(READ_LIGHTING_LUAU, timeout=5.0)
-                if isinstance(lres, dict) and lres.get("ok", True):
-                    lighting = lres
+                studio_online = bool((active_eng.detect_status() or {}).get("connected"))
             except Exception:
-                lighting = None
+                studio_online = False
 
-        snaps = self.db.list_snapshots(pid, limit=3)
+        snaps = getattr(self, 'db', None).list_snapshots(pid, limit=3) if getattr(self, "db", None) is not None else []
         snap_briefs = [
             {"id": s["id"], "title": s.get("title") or "实机快照", "kind": s.get("kind") or "studio"}
             for s in snaps
@@ -678,11 +782,11 @@ class VoiceAdapterEngine:
                 break
 
         active_ops = get_op_registry().list_active()
-        active_prop = self._proposals.get(self._active_proposal_id)
+        active_prop = getattr(self, '_proposals', {}).get(getattr(self, '_active_proposal_id', ''))
         if active_prop and active_prop.get("status") == "dismissed":
             active_prop = None
-        pending_approvals = [a for a in self._approvals.values() if a.get("status") == "pending"]
-        pending_human = [h for h in self._human_actions.values() if h.get("status") == "pending"]
+        pending_approvals = [a for a in getattr(self, '_approvals', {}).values() if a.get("status") == "pending"]
+        pending_human = [h for h in getattr(self, '_human_actions', {}).values() if h.get("status") == "pending"]
 
         image_b64 = ""
         if include_snap:
@@ -701,7 +805,7 @@ class VoiceAdapterEngine:
                     except Exception:
                         pass
 
-        vs_status = self.viewport_stream.status() if self.viewport_stream is not None else None
+        vs_status = self.viewport_stream.status() if getattr(self, 'viewport_stream', None) is not None else None
         active_focus = (vs_status or {}).get("activeFocus") if isinstance(vs_status, dict) else None
         studio_txt = "Roblox Studio 已在线" if studio_online else "Roblox Studio 暂未连接"
         busy_txt = f"，正在跑 {len(active_ops)} 项任务" if active_ops else ""
@@ -725,7 +829,7 @@ class VoiceAdapterEngine:
             "activeFocus": active_focus,
             "policy": self.get_policy(),
             "activeOpsCount": len(active_ops),
-            "activeJobs": [j for j in self._jobs.values() if j.get("status") == "running"],
+            "activeJobs": [j for j in getattr(self, '_jobs', {}).values() if j.get("status") == "running"],
             "activeProposal": (
                 {
                     "id": active_prop["id"],
@@ -741,6 +845,8 @@ class VoiceAdapterEngine:
             "recentSnapshots": snap_briefs,
             "lighting": lighting,
             "topTunableKeys": top_keys,
+            "handoffContext": self.build_handoff_packet(for_agent="external"),
+            "onboardingState": self.get_onboarding_state(),
         }
         if detail == "full":
             data["activeOps"] = active_ops
@@ -1370,7 +1476,28 @@ class VoiceAdapterEngine:
         camera_res: dict[str, Any] | None = None
         segment_res: dict[str, Any] | None = None
 
+        bm_action = str(params.get("bookmark_action") or "").strip().lower()
+        bm_slot = params.get("bookmark_slot")
+        bm_label = str(params.get("bookmark_label") or "").strip()
+
         if self.viewport_stream is not None:
+            if bm_action:
+                if bm_action == "save":
+                    camera_res = await self.viewport_stream.save_bookmark(slot=int(bm_slot) if bm_slot else None, label=bm_label)
+                    bm = (camera_res or {}).get("bookmark") or {}
+                    bits.append(f"已保存 {bm.get('slot')} 号机位「{bm.get('label')}」" if camera_res.get("ok") else f"保存机位失败：{camera_res.get('error', '')}")
+                elif bm_action == "goto":
+                    camera_res = await self.viewport_stream.goto_bookmark(slot=int(bm_slot) if bm_slot else None, query=bm_label or locate_query)
+                    bm = (camera_res or {}).get("bookmark") or {}
+                    bits.append(f"已切到 {bm.get('slot')} 号机位「{bm.get('label')}」" if camera_res.get("ok") else f"切换机位失败：{camera_res.get('error', '')}")
+                elif bm_action == "delete" and bm_slot:
+                    camera_res = self.viewport_stream.delete_bookmark(int(bm_slot))
+                    bits.append(f"已删除 {bm_slot} 号机位" if camera_res.get("ok") else f"{bm_slot} 号机位本来就是空的")
+                else:
+                    bms = self.viewport_stream.list_bookmarks()
+                    camera_res = {"ok": True, "bookmarks": bms}
+                    names = [f"{b['slot']}号({b['label']})" for b in bms]
+                    bits.append(f"已保存 {len(bms)} 个机位：{', '.join(names)}" if names else "还没有保存任何机位书签")
             if segment_action:
                 segment_res = await self.viewport_stream.segment_live_target(
                     action=segment_action,
@@ -1975,6 +2102,12 @@ class VoiceAdapterEngine:
         self.overlay_manager = overlay_manager
         self.base_upgrader = base_upgrader
 
+    def bind_runtime(self, *, worker_manager: Any = None, rules_store: Any = None, mcp_gateway: Any = None, engine_registry: Any = None) -> None:
+        self.worker_manager = worker_manager
+        self.rules_store = rules_store
+        self.mcp_gateway = mcp_gateway
+        self.engine_registry = engine_registry
+
     async def _tool_control_ui(self, params: dict[str, Any]) -> dict[str, Any]:
         cp = self.control_plane
         if cp is None:
@@ -1983,6 +2116,7 @@ class VoiceAdapterEngine:
         payload = params.get("payload") if isinstance(params.get("payload"), dict) else {}
         if action == "get_state":
             st = cp.get_full_state(scan_fleet=False)
+            st["onboarding"] = self.get_onboarding_state()
             ui = st.get("ui") or {}
             return {
                 "ok": True, "mode": "sync", "state": st,
@@ -2056,4 +2190,412 @@ class VoiceAdapterEngine:
             prop = res.get("proposal") or {}
             spoken = prop.get("spoken_summary") or res.get("reason") or res.get("error") or "已处理自进化请求。"
             return {"ok": bool(res.get("ok")), "mode": "sync", "result": res, "spokenSummary": sanitize_spoken_summary(spoken)}
+        if action == "rollback":
+            sid = str(params.get("snapshot_id") or "").strip()
+            if not sid:
+                logs = cp.watchdog.list_logs(limit=1)
+                sid = str(logs[0].get("snapshot_id") or "") if logs else ""
+            if not sid:
+                return {"ok": False, "mode": "sync", "spokenSummary": "暂无可回滚的进化快照。"}
+            res = await asyncio.to_thread(cp.watchdog.rollback, sid, "语音指令指定回滚")
+            ok = bool(res.get("ok"))
+            return {"ok": ok, "mode": "sync", "result": res, "spokenSummary": f"已回滚到快照 {sid}。" if ok else f"回滚失败：{res.get('error', '')}"}
+        if action == "list_overlays":
+            mgr = getattr(self, "overlay_manager", None)
+            if mgr is None:
+                return {"ok": False, "mode": "sync", "spokenSummary": "样式外挂管理器尚未就绪。"}
+            items = mgr.list_overlays()
+            titles = [str(x.get("title") or x.get("id") or "") for x in items[:5]]
+            return {"ok": True, "mode": "sync", "overlays": items,
+                    "spokenSummary": f"当前有 {len(items)} 个样式外挂" + (f"：{', '.join(titles)}。" if titles else "。")}
+        if action in ("base_plan", "base_upgrade"):
+            up = getattr(self, "base_upgrader", None)
+            if up is None:
+                return {"ok": False, "mode": "sync", "spokenSummary": "地基升级器尚未就绪。"}
+            ref = str(params.get("target_ref") or "origin/main").strip()
+            if action == "base_plan":
+                res = await asyncio.to_thread(up.plan_upgrade, ref)
+                ok = bool(res.get("ok", True))
+                cnt = len(res.get("conflicts") or [])
+                return {"ok": ok, "mode": "sync", "plan": res,
+                        "spokenSummary": f"已生成升级至 {ref} 的预演方案，预计 {cnt} 处冲突。" if ok else f"升级预演失败：{res.get('error', '')}"}
+            res = await asyncio.to_thread(up.upgrade_base, ref, True)
+            ok = bool(res.get("ok"))
+            return {"ok": ok, "mode": "sync", "result": res,
+                    "spokenSummary": f"已完成地基升级到 {ref}。" if ok else f"地基升级未能完成：{res.get('error', '')}"}
         return {"ok": False, "mode": "sync", "spokenSummary": f"不支持的自进化操作：{action}"}
+
+    async def _dispatch_ui_soft(self, action: str, payload: dict[str, Any]) -> None:
+        if self.control_plane is not None:
+            try:
+                await self.control_plane.dispatch_command(action, payload, wait_ack=False, source="voice")
+            except Exception:
+                pass
+
+    async def _tool_workspace(self, params: dict[str, Any]) -> dict[str, Any]:
+        action = str(params.get("action") or "").strip()
+        cfg = self.config_store.load()
+        projects = list(cfg.get("projects") or []) if isinstance(cfg, dict) else []
+        active_pid = str(cfg.get("activeProjectId") or "") if isinstance(cfg, dict) else ""
+
+        if action == "list_projects":
+            names = [str(x.get("name") or x.get("id") or "") for x in projects]
+            cur = next((x.get("name") for x in projects if x.get("id") == active_pid), active_pid)
+            return {"ok": True, "mode": "sync", "activeProjectId": active_pid, "projects": projects,
+                    "spokenSummary": f"共有 {len(projects)} 个项目，当前在「{cur or '默认项目'}」" + (f"：{', '.join(names[:5])}。" if names else "。")}
+
+        if action == "switch_project":
+            pid, q = str(params.get("project_id") or "").strip(), str(params.get("query") or "").strip().lower()
+            target = next((x for x in projects if x.get("id") == pid), None) if pid else None
+            if target is None and q:
+                target = next((x for x in projects if q in str(x.get("name") or "").lower() or q in str(x.get("id") or "").lower()), None)
+            if target is None:
+                return {"ok": False, "mode": "sync", "spokenSummary": f"没找到匹配的项目「{pid or q or '未指定'}」。"}
+            self.config_store.update({"activeProjectId": target["id"]})
+            await self._dispatch_ui_soft("ui.switch_project", {"project_id": target["id"]})
+            return {"ok": True, "mode": "sync", "project": target, "spokenSummary": f"已切换到项目「{target.get('name') or target['id']}」。"}
+
+        proj = self.config_store.get_project(str(params.get("project_id") or "").strip() or None)
+        return await self._tool_workspace_sessions_cp_qa(action, cfg, proj, params)
+
+    async def _tool_workspace_sessions_cp_qa(self, action: str, cfg: dict[str, Any], proj: dict[str, Any], params: dict[str, Any]) -> dict[str, Any]:
+        pid = proj["id"]
+        if action == "list_sessions":
+            items = self.db.list_sessions(project_id=pid, limit=20)
+            titles = [str(s.get("title") or s.get("id") or "") for s in items[:5]]
+            return {"ok": True, "mode": "sync", "projectId": pid, "sessions": items,
+                    "spokenSummary": f"当前项目有 {len(items)} 个会话" + (f"，最近：{', '.join(titles)}。" if titles else "。")}
+        if action == "create_session":
+            title = str(params.get("title") or params.get("query") or "语音新建会话").strip()[:60]
+            eng = (cfg.get("engine") or {}) if isinstance(cfg, dict) else {}
+            sess = self.db.create_session(pid, title=title, provider=str(eng.get("provider") or "cli_agy"))
+            await self._dispatch_ui_soft("ui.switch_session", {"session_id": sess["id"]})
+            return {"ok": True, "mode": "sync", "session": sess, "spokenSummary": f"已新建并切换到会话「{sess.get('title') or title}」。"}
+        if action == "switch_session":
+            sid, q = str(params.get("session_id") or "").strip(), str(params.get("query") or "").strip().lower()
+            items = self.db.list_sessions(project_id=pid, limit=30)
+            target = next((s for s in items if s.get("id") == sid), None) if sid else None
+            if target is None and q:
+                target = next((s for s in items if q in str(s.get("title") or "").lower()), None)
+            if target is None:
+                return {"ok": False, "mode": "sync", "spokenSummary": f"没找到匹配的会话「{sid or q or '未指定'}」。"}
+            await self._dispatch_ui_soft("ui.switch_session", {"session_id": target["id"]})
+            return {"ok": True, "mode": "sync", "session": target, "spokenSummary": f"已切换到会话「{target.get('title') or target['id']}」。"}
+        return await self._tool_workspace_cp_and_qa(action, proj, params)
+
+    async def _tool_workspace_cp_and_qa(self, action: str, proj: dict[str, Any], params: dict[str, Any]) -> dict[str, Any]:
+        pid, root = proj["id"], Path(proj["root"])
+        if action == "list_checkpoints":
+            cps = self.db.list_checkpoints(project_id=pid, session_id=params.get("session_id") or None, limit=15)
+            labels = [str(c.get("label") or c.get("id") or "") for c in cps[:4]]
+            return {"ok": True, "mode": "sync", "checkpoints": cps,
+                    "spokenSummary": f"当前项目有 {len(cps)} 个检查点" + (f"，最近：{', '.join(labels)}。" if labels else "。")}
+        if action == "create_checkpoint":
+            label = str(params.get("label") or params.get("query") or "语音手动存档").strip()[:80]
+            sid = params.get("session_id") or (self._get_active_session() if self._get_active_session else None)
+            cp = await self.orchestrator.checkpoints.create(project_id=pid, project_root=root, session_id=sid, label=label, save_studio=True)
+            return {"ok": True, "mode": "sync", "checkpoint": cp, "spokenSummary": f"已创建检查点「{label}」。"}
+        if action == "restore_checkpoint":
+            cid = str(params.get("checkpoint_id") or "").strip()
+            if not cid:
+                cps = self.db.list_checkpoints(project_id=pid, limit=1)
+                cid = str(cps[0]["id"]) if cps else ""
+            if not cid:
+                return {"ok": False, "mode": "sync", "spokenSummary": "当前项目还没有可回档的检查点。"}
+            cp = self.db.get_checkpoint(cid)
+            if not cp:
+                return {"ok": False, "mode": "sync", "spokenSummary": f"未找到检查点 {cid}。"}
+            res = await self.orchestrator.checkpoints.restore(cid, root, restore_place=bool(params.get("restore_place", True)))
+            ok, lbl = bool(res.get("ok", True)), cp.get("label") or cid
+            return {"ok": ok, "mode": "sync", "checkpoint": cp, "result": res,
+                    "spokenSummary": f"已回档到检查点「{lbl}」。" if ok else f"回档失败：{res.get('error', '')}"}
+        return await self._tool_workspace_qa(action, proj, params)
+
+    async def _tool_workspace_qa(self, action: str, proj: dict[str, Any], params: dict[str, Any]) -> dict[str, Any]:
+        if action not in ("qa_scripts", "qa_model", "qa_security", "qa_ui"):
+            return await self._tool_workspace_workers_rules(action, proj, params)
+        from .platforms import get_platform_adapter
+        adapter = get_platform_adapter(proj.get("kind"))
+        pid, root = proj["id"], Path(proj["root"])
+        try:
+            if action == "qa_scripts":
+                res = await adapter.check_scripts(root, all_files=bool(params.get("all_files", False)))
+                errs = int(res.get("errorCount") or res.get("errors") or 0)
+                warns = int(res.get("warningCount") or res.get("warnings") or 0)
+                return {"ok": bool(res.get("ok", errs == 0)), "mode": "sync", "result": res, "spokenSummary": f"脚本质检完成，发现 {errs} 个错误、{warns} 条警告。"}
+            if action == "qa_model":
+                res = await adapter.check_model(root, rel_path=params.get("path") or None)
+                ok = bool(res.get("ok", True))
+                return {"ok": ok, "mode": "sync", "result": res, "spokenSummary": "3D 模型预检通过。" if ok else f"3D 模型预检发现问题：{res.get('summary') or res.get('error') or '请查看详情'}。"}
+            if action == "qa_security":
+                res = await adapter.check_security(self.studio_bridge, root)
+                ok = bool(res.get("ok", True))
+                return {"ok": ok, "mode": "sync", "result": res, "spokenSummary": "安全压测完成，未发现高危漏洞。" if ok else f"安全压测发现风险项：{res.get('summary') or '请查看质检报告'}。"}
+            res = await adapter.check_ui(self.studio_bridge, root, project_id=pid)
+            ok = bool(res.get("ok", True))
+            return {"ok": ok, "mode": "sync", "result": res, "spokenSummary": "多屏幕 UI 适配质检通过。" if ok else f"多屏幕 UI 质检发现布局问题：{res.get('summary') or '请查看截图报告'}。"}
+        except Exception as exc:
+            return {"ok": False, "mode": "sync", "spokenSummary": f"QA 质检执行失败：{exc}"}
+
+    async def _tool_system(self, params: dict[str, Any]) -> dict[str, Any]:
+        action = str(params.get("action") or "").strip()
+        cfg = self.config_store.load()
+        upd = dict((cfg.get("updater") or {}) if isinstance(cfg, dict) else {})
+        if action.startswith("updater_"):
+            from .updater import get_update_manager
+            mgr = get_update_manager()
+            if action == "updater_status":
+                st = mgr.get_state(str(upd.get("repoUrl") or ""))
+                cur, lat = st.get("currentVersion") or "", st.get("latestVersion") or ""
+                has_new = bool(st.get("updateAvailable"))
+                msg = f"当前版本 {cur}，检测到新版本 {lat}。" if has_new else f"当前版本 {cur}，已是最新状态。"
+                return {"ok": True, "mode": "sync", "updater": st, "spokenSummary": msg}
+            if action == "updater_check":
+                if "include_prerelease" in params:
+                    upd["includePrerelease"] = bool(params.get("include_prerelease"))
+                st = await mgr.check(upd)
+                try:
+                    self.config_store.update({"updater": {"lastCheckedAt": int(time.time())}})
+                except Exception:
+                    pass
+                has_new = bool(st.get("updateAvailable"))
+                lat, cur = st.get("latestVersion") or "", st.get("currentVersion") or ""
+                msg = f"发现新版本 {lat}（当前 {cur}），随时可以让我下载更新。" if has_new else f"已是最新版本 {cur}，无需更新。"
+                return {"ok": True, "mode": "sync", "updater": st, "spokenSummary": msg}
+            if action == "updater_apply":
+                st = await mgr.start_apply(upd)
+                return {"ok": bool(st.get("ok", True)), "mode": "sync", "updater": st, "spokenSummary": "已开始下载并准备应用新版本更新。"}
+            if action == "updater_cancel":
+                st = mgr.cancel_apply(str(upd.get("repoUrl") or ""))
+                return {"ok": True, "mode": "sync", "updater": st, "spokenSummary": "已取消本次软件更新。"}
+            if action == "updater_restart":
+                st = mgr.trigger_restart_and_apply()
+                ok = bool(st.get("ok", True))
+                return {"ok": ok, "mode": "sync", "updater": st, "spokenSummary": "正在重启 GameCraft 完成更新。" if ok else f"暂无法重启更新：{st.get('error', '')}"}
+        return await self._tool_system_proxy(action, cfg, params)
+
+    async def _tool_system_proxy(self, action: str, cfg: dict[str, Any], params: dict[str, Any]) -> dict[str, Any]:
+        if not action.startswith("proxy_"):
+            return await self._tool_system_model_mcp_ops(action, cfg, params)
+        from .clash_ctl import ClashControllerClient
+        from .proxy import resolve_proxy_settings
+        net = dict((cfg.get("network") or {}) if isinstance(cfg, dict) else {})
+        ctl = ClashControllerClient(net)
+        pref_group = str(params.get("group") or net.get("clashGroup") or "").strip()
+
+        if action == "proxy_status":
+            st = resolve_proxy_settings(net)
+            sm = await ctl.list_selector_groups(preferred_group=pref_group)
+            node, ms, conn = sm.get("activeNode") or "", int(sm.get("activeDelayMs") or 0), bool(sm.get("connected"))
+            msg = (f"代理已连接，当前节点「{node}」" + (f"（{ms}ms）" if ms > 0 else "") + "。") if conn else "未检测到本地 Clash/Mihomo 代理控制器。"
+            return {"ok": True, "mode": "sync", "proxy": {**st, "controllerConnected": conn, "activeGroup": sm.get("activeGroup") or "", "activeNode": node, "activeDelayMs": ms}, "spokenSummary": msg}
+
+        if action == "proxy_nodes":
+            res = await ctl.list_selector_groups(preferred_group=pref_group)
+            grp = res.get("activeGroup") or ""
+            gobj = next((g for g in (res.get("groups") or []) if g.get("name") == grp), None)
+            nodes = [n.get("name") for n in (gobj.get("nodes") or []) if not n.get("isMeta")] if gobj else []
+            return {"ok": bool(res.get("connected")), "mode": "sync", "proxy": res,
+                    "spokenSummary": f"策略组「{grp}」有 {len(nodes)} 个节点，当前在「{res.get('activeNode') or '未知'}」。" if res.get("connected") else "未连接到本地代理控制器。"}
+
+        sm = await ctl.list_selector_groups(preferred_group=pref_group)
+        grp = pref_group or str(sm.get("activeGroup") or "")
+        if not grp:
+            return {"ok": False, "mode": "sync", "spokenSummary": "未找到可用的代理策略组，请确认 Clash/Mihomo 已启动。"}
+        return await self._tool_system_proxy_ops(action, ctl, sm, grp, params)
+
+    async def _tool_system_proxy_ops(self, action: str, ctl: Any, sm: dict[str, Any], grp: str, params: dict[str, Any]) -> dict[str, Any]:
+        if action == "proxy_test_delay":
+            res = await ctl.test_group_delays(grp, timeout_ms=int(params.get("timeout_ms") or 3500))
+            delays = res.get("delays") or {}
+            alive = sorted([(k, int(v)) for k, v in delays.items() if isinstance(v, (int, float)) and v > 0], key=lambda x: x[1])
+            top_txt = "、".join([f"{k}({v}ms)" for k, v in alive[:3]])
+            msg = f"测速完成，共 {len(alive)} 个可用节点，最快：{top_txt}。" if alive else "测速完成，但未测到可用低延迟节点。"
+            return {"ok": bool(res.get("ok")), "mode": "sync", "result": res, "fastest": alive[:5], "spokenSummary": msg}
+
+        if action == "proxy_select":
+            want = str(params.get("node") or "").strip()
+            gobj = next((g for g in (sm.get("groups") or []) if g.get("name") == grp), None)
+            all_nodes = [str(n.get("name") or "") for n in (gobj.get("nodes") or [])] if gobj else []
+            target = want if want in all_nodes else next((n for n in all_nodes if want and want.lower() in n.lower()), want)
+            res = await ctl.select_node(grp, target)
+            if res.get("ok"):
+                try:
+                    self.config_store.update({"network": {"clashGroup": grp}})
+                except Exception:
+                    pass
+                return {"ok": True, "mode": "sync", "result": res, "spokenSummary": f"已切换代理节点到「{target}」。"}
+            return {"ok": False, "mode": "sync", "result": res, "spokenSummary": f"切换代理节点失败：{res.get('error', '')}"}
+
+        if action == "proxy_fastest":
+            t_res = await ctl.test_group_delays(grp, timeout_ms=int(params.get("timeout_ms") or 3500))
+            delays = t_res.get("delays") or {}
+            alive = sorted([(k, int(v)) for k, v in delays.items() if isinstance(v, (int, float)) and v > 0], key=lambda x: x[1])
+            if not alive:
+                return {"ok": False, "mode": "sync", "result": t_res, "spokenSummary": "测速未发现可用代理节点，无法自动切换。"}
+            best_node, best_ms = alive[0]
+            s_res = await ctl.select_node(grp, best_node)
+            if s_res.get("ok"):
+                try:
+                    self.config_store.update({"network": {"clashGroup": grp}})
+                except Exception:
+                    pass
+                return {"ok": True, "mode": "sync", "node": best_node, "delayMs": best_ms, "fastest": alive[:5],
+                        "spokenSummary": f"测速完成，已自动切到最快节点「{best_node}」（{best_ms}ms）。"}
+            return {"ok": False, "mode": "sync", "result": s_res, "spokenSummary": f"测到最快节点「{best_node}」，但切换失败：{s_res.get('error', '')}"}
+
+        return {"ok": False, "mode": "sync", "spokenSummary": f"不支持的代理操作：{action}"}
+
+    async def _tool_workspace_workers_rules(self, action: str, proj: dict[str, Any], params: dict[str, Any]) -> dict[str, Any]:
+        pid = proj["id"]
+        if action in ("list_workers", "spawn_worker", "reply_worker", "cancel_worker", "cancel_all_workers"):
+            wm = getattr(self, "worker_manager", None) or getattr(self.orchestrator, "worker_manager", None)
+            if wm is None:
+                return {"ok": False, "mode": "sync", "spokenSummary": "后台 Worker 管理器尚未就绪。"}
+            if action == "list_workers":
+                wks = wm.list_workers(pid)
+                working = sum(1 for w in wks if w.get("status") in ("working", "queued"))
+                needs = sum(1 for w in wks if w.get("status") == "needs_you")
+                return {"ok": True, "mode": "sync", "workers": wks,
+                        "spokenSummary": f"当前有 {len(wks)} 个后台 Worker，{working} 个运行中，{needs} 个等待你回复。"}
+            if action == "spawn_worker":
+                prompt = str(params.get("prompt") or params.get("query") or "").strip()
+                if not prompt:
+                    return {"ok": False, "mode": "sync", "spokenSummary": "请告诉我要派发给后台 Worker 的任务内容。"}
+                wk = wm.spawn(project_id=pid, role=str(params.get("role") or "general"), prompt=prompt)
+                return {"ok": True, "mode": "sync", "worker": wk, "spokenSummary": f"已派发后台 Worker「{wk.get('role') or 'general'}」开始执行。"}
+            if action == "reply_worker":
+                wid = str(params.get("worker_id") or "").strip()
+                ans = str(params.get("answer") or params.get("query") or "").strip()
+                if not wid:
+                    need = next((w for w in wm.list_workers(pid) if w.get("status") == "needs_you"), None)
+                    wid = str(need["id"]) if need else ""
+                if not wid:
+                    return {"ok": False, "mode": "sync", "spokenSummary": "当前没有等待回复的后台 Worker。"}
+                wk = wm.reply(wid, ans)
+                return {"ok": True, "mode": "sync", "worker": wk, "spokenSummary": "已将你的回复传给后台 Worker，它将继续执行。"}
+            if action == "cancel_worker":
+                wid = str(params.get("worker_id") or "").strip()
+                if not wid:
+                    act = next((w for w in wm.list_workers(pid) if w.get("status") in ("working", "queued", "needs_you")), None)
+                    wid = str(act["id"]) if act else ""
+                if not wid:
+                    return {"ok": False, "mode": "sync", "spokenSummary": "当前没有运行中的后台 Worker。"}
+                wk = wm.cancel(wid)
+                return {"ok": True, "mode": "sync", "worker": wk, "spokenSummary": f"已取消后台 Worker {wid}。"}
+            wm.cancel_all()
+            return {"ok": True, "mode": "sync", "spokenSummary": "已取消全部后台 Worker 任务。"}
+        return await self._tool_workspace_rules_knowledge(action, params)
+
+    async def _tool_workspace_rules_knowledge(self, action: str, params: dict[str, Any]) -> dict[str, Any]:
+        if action in ("list_rules", "create_rule", "toggle_rule", "delete_rule"):
+            rs = getattr(self, "rules_store", None)
+            if rs is None:
+                return {"ok": False, "mode": "sync", "spokenSummary": "规则库尚未就绪。"}
+            if action == "list_rules":
+                rules = rs.list_rules()
+                en_cnt = sum(1 for r in rules if r.get("enabled", True))
+                titles = [str(r.get("title") or "") for r in rules[:4]]
+                return {"ok": True, "mode": "sync", "rules": rules,
+                        "spokenSummary": f"共有 {len(rules)} 条规则（启用 {en_cnt} 条）" + (f"：{', '.join(titles)}。" if titles else "。")}
+            if action == "create_rule":
+                title = str(params.get("title") or "语音新增规则").strip()
+                content = str(params.get("content") or params.get("query") or "").strip()
+                if not content:
+                    return {"ok": False, "mode": "sync", "spokenSummary": "请告诉我这条规则的具体内容。"}
+                rule = rs.create_rule(title=title, content=content, scope=str(params.get("scope") or "all"), enabled=bool(params.get("enabled", True)))
+                return {"ok": True, "mode": "sync", "rule": rule, "spokenSummary": f"已添加规则「{rule.get('title') or title}」。"}
+            rid = str(params.get("rule_id") or "").strip()
+            q = str(params.get("query") or params.get("title") or "").strip().lower()
+            if not rid and q:
+                hit = next((r for r in rs.list_rules() if q in str(r.get("title") or "").lower()), None)
+                rid = str(hit["id"]) if hit else ""
+            if not rid:
+                return {"ok": False, "mode": "sync", "spokenSummary": "没找到匹配的规则。"}
+            if action == "toggle_rule":
+                en = bool(params.get("enabled", True))
+                upd = rs.update_rule(rid, {"enabled": en})
+                if not upd:
+                    return {"ok": False, "mode": "sync", "spokenSummary": f"未找到规则 {rid}。"}
+                return {"ok": True, "mode": "sync", "rule": upd, "spokenSummary": f"已{'启用' if en else '停用'}规则「{upd.get('title') or rid}」。"}
+            ok = bool(rs.delete_rule(rid))
+            return {"ok": ok, "mode": "sync", "deletedId": rid, "spokenSummary": "已删除该条规则。" if ok else f"未找到规则 {rid}。"}
+        return await self._tool_workspace_knowledge(action, params)
+
+    async def _tool_workspace_knowledge(self, action: str, params: dict[str, Any]) -> dict[str, Any]:
+        if action in ("get_knowledge", "update_knowledge"):
+            from ..agent.knowledge import read_knowledge_bundle, save_knowledge_bundle
+            if action == "get_knowledge":
+                kb = read_knowledge_bundle()
+                filled = [k for k, v in kb.items() if isinstance(v, str) and v.strip()]
+                return {"ok": True, "mode": "sync", "knowledge": kb, "spokenSummary": f"知识库已加载，当前有 {len(filled)} 个经验模块有内容。"}
+            fld = str(params.get("field") or "gameplayExperience").strip()
+            content = str(params.get("content") or params.get("query") or "").strip()
+            fmap = {
+                "modelingExperience": "modeling_experience", "scenePropExperience": "scene_prop_experience",
+                "mapExperience": "map_experience", "gameplayExperience": "gameplay_experience",
+                "uiUxExperience": "ui_ux_experience", "animationVfxExperience": "animation_vfx_experience",
+            }
+            kw_key = fmap.get(fld)
+            if not kw_key:
+                return {"ok": False, "mode": "sync", "spokenSummary": f"不支持的知识库字段：{fld}"}
+            upd = save_knowledge_bundle(**{kw_key: content})
+            return {"ok": True, "mode": "sync", "knowledge": upd, "spokenSummary": f"已更新知识库「{fld}」。"}
+        return {"ok": False, "mode": "sync", "spokenSummary": f"不支持的工作区操作：{action}"}
+
+    async def _tool_system_model_mcp_ops(self, action: str, cfg: dict[str, Any], params: dict[str, Any]) -> dict[str, Any]:
+        if action == "model_status":
+            eng = dict((cfg.get("engine") or {}) if isinstance(cfg, dict) else {})
+            prov, mdl = eng.get("provider") or "cli_agy", eng.get("model") or "默认模型"
+            return {"ok": True, "mode": "sync", "engine": eng, "spokenSummary": f"当前主力引擎是 {prov}，模型为 {mdl}。"}
+        if action == "model_switch":
+            prov = str(params.get("provider") or "").strip().lower()
+            mdl = str(params.get("model") or "").strip()
+            alias = {"agy": "cli_agy", "antigravity": "cli_agy", "claude": "cli_claude", "codex": "cli_codex", "gemini": "gemini_api"}
+            prov = alias.get(prov, prov)
+            patch: dict[str, Any] = {}
+            if prov:
+                patch["provider"] = prov
+            if mdl:
+                patch["model"] = mdl
+            if not patch:
+                return {"ok": False, "mode": "sync", "spokenSummary": "请告诉我要切换的引擎或模型名称。"}
+            self.config_store.update({"engine": patch})
+            return {"ok": True, "mode": "sync", "engine": patch, "spokenSummary": f"已切换主力引擎配置：{prov or '保持原引擎'} / {mdl or '默认模型'}。"}
+        if action in ("mcp_status", "mcp_start_tunnel", "mcp_stop_tunnel"):
+            gw = getattr(self, "mcp_gateway", None)
+            if gw is None:
+                st = self._get_mcp_info() if self._get_mcp_info else {}
+                return {"ok": bool(st), "mode": "sync", "gateway": st, "spokenSummary": "已返回 MCP 网关状态。" if st else "MCP 网关尚未绑定。"}
+            if action == "mcp_status":
+                st = gw.status()
+                tun = st.get("tunnelUrl") or ""
+                return {"ok": True, "mode": "sync", "gateway": st,
+                        "spokenSummary": f"MCP 网关运行中，外网隧道{'已开启：' + tun if tun else '未开启'}。"}
+            if action == "mcp_start_tunnel":
+                t_mode = str(params.get("tunnel_mode") or "").strip() or None
+                st = await gw.start(with_tunnel=True, tunnel_mode=t_mode)
+                self.config_store.update({"mcpGateway": {"autoStart": True}})
+                await self._broadcast({"type": "mcp_gateway_status", "gateway": st})
+                return {"ok": True, "mode": "sync", "gateway": st, "spokenSummary": "已开启 MCP 外网隧道。"}
+            st = await gw.stop(keep_tunnel=False)
+            self.config_store.update({"mcpGateway": {"autoStart": False}})
+            await self._broadcast({"type": "mcp_gateway_status", "gateway": st})
+            return {"ok": True, "mode": "sync", "gateway": st, "spokenSummary": "已关闭 MCP 外网隧道。"}
+        if action == "ops_cancel_all":
+            from .op_registry import get_op_registry
+            cnt = get_op_registry().cancel_all()
+            return {"ok": True, "mode": "sync", "cancelled": cnt, "spokenSummary": f"已中断全部运行中的后台操作（共 {cnt} 项）。"}
+        if action in ("engine_list", "engine_status", "engine_switch"):
+            reg = getattr(self, "engine_registry", None)
+            if reg is None:
+                return {"ok": False, "mode": "sync", "spokenSummary": "游戏引擎插件注册表尚未就绪。"}
+            if action == "engine_switch":
+                eid = str(params.get("engine_id") or params.get("node") or params.get("model") or "").strip().lower()
+                res = reg.set_active(eid)
+                ok = bool(res.get("ok"))
+                return {**res, "mode": "sync", "spokenSummary": f"已切换到游戏引擎：{eid}。" if ok else f"切换游戏引擎失败：{res.get('error', '')}"}
+            cat = reg.voice_capabilities_catalog()
+            names = ", ".join(cat.get("engines", {}).keys()) or "无"
+            return {"ok": True, "mode": "sync", "catalog": cat, "spokenSummary": f"当前激活引擎为 {cat.get('activeEngine')}，可用引擎：{names}。"}
+        return {"ok": False, "mode": "sync", "spokenSummary": f"不支持的系统操作：{action}"}

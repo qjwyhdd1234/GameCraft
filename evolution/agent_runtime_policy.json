@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "tiered_routing_enabled": true,
+  "fast_model_override": "",
+  "strong_model_override": "",
+  "keep_recent_messages": 6,
+  "tool_output_fold_chars": 1600,
+  "tool_output_preview_chars": 320,
+  "max_history_turns": 24,
+  "read_only_cache_enabled": true,
+  "read_only_cache_ttl_sec": 30.0,
+  "read_only_cache_max_entries": 128,
+  "max_429_retries": 3,
+  "base_backoff_sec": 1.5,
+  "max_backoff_sec": 30.0,
+  "max_steps_per_turn": 16,
+  "max_tokens_per_turn": 250000
+}

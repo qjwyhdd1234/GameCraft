@@ -325,6 +325,11 @@ class TurnMetricsAccumulator:
         self.output = 0
         self.thinking = 0
         self.llm_calls = 0
+        self._cost_usd_acc = 0.0
+        self._cache_saved_acc = 0.0
+        self._any_pricing_matched = False
+        self._has_per_call_cost = False
+        self._last_rate: dict[str, Any] | None = None
 
     def set_model(self, model: str) -> None:
         if model and model.strip():
@@ -345,6 +350,15 @@ class TurnMetricsAccumulator:
         self.cache_write += norm["cacheWriteTokens"]
         self.output += norm["outputTokens"]
         self.thinking += norm["thinkingTokens"]
+        if norm["totalTokens"] > 0 and self.lane != "micro_direct":
+            call_model = (model or self.model or "").strip()
+            c = estimate_cost_usd(call_model, norm)
+            self._has_per_call_cost = True
+            self._cost_usd_acc += float(c.get("costUsd") or 0.0)
+            self._cache_saved_acc += float(c.get("cacheSavedUsd") or 0.0)
+            if c.get("pricingMatched"):
+                self._any_pricing_matched = True
+                self._last_rate = c.get("rate")
 
     def finalize(self, *, duration_sec: float | None = None) -> dict[str, Any]:
         dur = round(duration_sec if duration_sec is not None else (time.perf_counter() - self.t0), 2)
@@ -360,11 +374,17 @@ class TurnMetricsAccumulator:
             "thinkingTokens": self.thinking,
             "totalTokens": total_tok,
         }
-        cost_info = (
-            {"costUsd": 0.0, "cacheSavedUsd": 0.0, "pricingMatched": True, "rate": None}
-            if self.lane == "micro_direct"
-            else estimate_cost_usd(self.model, usage_dict)
-        )
+        if self.lane == "micro_direct":
+            cost_info = {"costUsd": 0.0, "cacheSavedUsd": 0.0, "pricingMatched": True, "rate": None}
+        elif self._has_per_call_cost:
+            cost_info = {
+                "costUsd": round(self._cost_usd_acc, 6),
+                "cacheSavedUsd": round(self._cache_saved_acc, 6),
+                "pricingMatched": self._any_pricing_matched,
+                "rate": self._last_rate,
+            }
+        else:
+            cost_info = estimate_cost_usd(self.model, usage_dict)
         return {
             "provider": self.provider,
             "model": self.model or self.provider,
@@ -379,4 +399,99 @@ class TurnMetricsAccumulator:
             "cacheSavedUsd": cost_info["cacheSavedUsd"],
             "pricingMatched": cost_info["pricingMatched"],
             "pricingRate": cost_info["rate"],
+        }
+
+
+class AgentUsageLedger:
+    """Append-only local JSONL ledger recording per-turn latency, tokens, cost, cache hits & retries."""
+
+    def __init__(self, data_dir: Path, max_rows: int = 5000) -> None:
+        self.path = Path(data_dir) / "agent_usage_ledger.jsonl"
+        self.max_rows = max(100, int(max_rows))
+
+    def record_turn(
+        self, metrics: dict[str, Any] | None, *, session_id: str = "",
+        tool_calls: int = 0, cache_hits: int = 0, cache_misses: int = 0,
+        retries: int = 0, error_code: str = "", policy_version: int = 1,
+    ) -> dict[str, Any]:
+        m = metrics if isinstance(metrics, dict) else {}
+        usage = m.get("usage") if isinstance(m.get("usage"), dict) else {}
+        cost = m.get("cost") if isinstance(m.get("cost"), dict) else {}
+        in_tok = int(usage.get("inputTokens") or usage.get("input_tokens") or m.get("inputTokens") or m.get("input_tokens") or 0)
+        out_tok = int(usage.get("outputTokens") or usage.get("output_tokens") or m.get("outputTokens") or m.get("output_tokens") or 0)
+        tot_tok = int(usage.get("totalTokens") or usage.get("total_tokens") or m.get("totalTokens") or m.get("total_tokens") or (in_tok + out_tok))
+        row = {
+            "ts": round(time.time(), 3), "sessionId": str(session_id or ""),
+            "provider": str(m.get("provider") or ""), "model": str(m.get("model") or ""),
+            "lane": str(m.get("lane") or ""),
+            "durationSec": round(float(m.get("durationSec") or m.get("duration_sec") or 0.0), 3),
+            "ttftSec": m.get("ttftSec"), "inputTokens": in_tok, "outputTokens": out_tok,
+            "totalTokens": tot_tok,
+            "costUsd": round(float(cost.get("totalUsd") or cost.get("total_usd") or cost.get("costUsd") or m.get("costUsd") or m.get("cost_usd") or 0.0), 6),
+            "toolCalls": int(tool_calls), "cacheHits": int(cache_hits), "cacheMisses": int(cache_misses),
+            "retries": int(retries), "errorCode": str(error_code or ""), "policyVersion": int(policy_version),
+        }
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            with self.path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+            if self.path.stat().st_size > self.max_rows * 260:
+                self._rotate_if_needed()
+        except Exception:
+            pass
+        return row
+
+    def _rotate_if_needed(self) -> None:
+        if not self.path.is_file():
+            return
+        lines = [ln for ln in self.path.read_text(encoding="utf-8", errors="ignore").splitlines() if ln.strip()]
+        if len(lines) > self.max_rows:
+            keep = lines[-self.max_rows:]
+            tmp = self.path.with_suffix(".jsonl.tmp")
+            tmp.write_text("\n".join(keep) + "\n", encoding="utf-8")
+            tmp.replace(self.path)
+
+    def list_recent(self, limit: int = 50) -> list[dict[str, Any]]:
+        if not self.path.is_file():
+            return []
+        rows: list[dict[str, Any]] = []
+        for line in self.path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rows.append(json.loads(line))
+            except Exception:
+                continue
+        return list(reversed(rows[-max(1, min(limit, 500)):]))
+
+    def summarize(self, limit: int = 100) -> dict[str, Any]:
+        rows = self.list_recent(limit=limit)
+        if not rows:
+            return {
+                "turnCount": 0, "avgDurationSec": 0.0, "totalTokens": 0, "avgTokensPerTurn": 0,
+                "totalCostUsd": 0.0, "cacheHits": 0, "cacheMisses": 0, "cacheHitRate": 0.0,
+                "totalRetries": 0, "errorCount": 0, "byModel": {},
+            }
+        n = len(rows)
+        tot_dur = sum(float(r.get("durationSec") or 0.0) for r in rows)
+        tot_tok = sum(int(r.get("totalTokens") or 0) for r in rows)
+        tot_cost = sum(float(r.get("costUsd") or 0.0) for r in rows)
+        hits = sum(int(r.get("cacheHits") or 0) for r in rows)
+        misses = sum(int(r.get("cacheMisses") or 0) for r in rows)
+        retries = sum(int(r.get("retries") or 0) for r in rows)
+        errs = sum(1 for r in rows if r.get("errorCode"))
+        by_model: dict[str, dict[str, Any]] = {}
+        for r in rows:
+            mk = str(r.get("model") or "unknown")
+            bm = by_model.setdefault(mk, {"turns": 0, "tokens": 0, "costUsd": 0.0})
+            bm["turns"] += 1
+            bm["tokens"] += int(r.get("totalTokens") or 0)
+            bm["costUsd"] = round(bm["costUsd"] + float(r.get("costUsd") or 0.0), 6)
+        return {
+            "turnCount": n, "avgDurationSec": round(tot_dur / n, 3),
+            "totalTokens": tot_tok, "avgTokensPerTurn": int(round(tot_tok / n)),
+            "totalCostUsd": round(tot_cost, 6), "cacheHits": hits, "cacheMisses": misses,
+            "cacheHitRate": round(hits / (hits + misses), 4) if (hits + misses) > 0 else 0.0,
+            "totalRetries": retries, "errorCount": errs, "byModel": by_model,
         }

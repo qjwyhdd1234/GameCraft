@@ -146,5 +146,15 @@ class TestGitCodeUpdater(unittest.TestCase):
         self.assertIn("platform", body)
 
 
+    def test_legacy_repo_url_always_migrates_to_official_github(self):
+        from unittest.mock import patch
+        from backend.gas.engines.updater import resolve_repo_url
+        with patch("backend.gas.engines.updater._read_local_manifest", return_value={}),              patch("backend.gas.engines.updater._detect_git_origin_url", return_value="https://gitcode.com/qjwyhdd/dreamcraft-studio.git"):
+            self.assertEqual(
+                resolve_repo_url("https://gitcode.com/qjwyhdd/dreamcraft-studio"),
+                "https://github.com/qjwyhdd1234/GameCraft",
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

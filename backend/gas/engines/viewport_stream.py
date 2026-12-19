@@ -36,6 +36,7 @@ from typing import Any
 import cv2
 import numpy as np
 
+from ..config import SNAPSHOTS_DIR
 from .studio_bridge import StudioBridge
 
 
@@ -617,6 +618,12 @@ class ViewportStreamManager:
         self._spatial_history: list[dict[str, Any]] = []
         self._hud_banner: str = ""
         self._hud_banner_ts: float = 0.0
+        self._quality_preset: str = "balanced"
+        self._adaptive_hd: bool = True
+        self._hd_refined: bool = False
+        self._still_hd_delay: float = 0.4
+        self._bookmarks_file: Path = SNAPSHOTS_DIR.parent / "camera_bookmarks.json"
+        self._bookmarks: dict[int, dict[str, Any]] = self._load_bookmarks()
 
     def boost_activity(self, duration_sec: float = 3.0) -> None:
         """Temporarily lock stream at full target FPS (e.g. during camera move or AI edit)."""
@@ -651,6 +658,9 @@ class ViewportStreamManager:
                 "measuredFps": round(self._measured_fps, 1),
                 "captureMs": round(self._capture_ms, 1),
                 "quality": self._quality,
+                "qualityPreset": self._quality_preset,
+                "adaptiveHd": self._adaptive_hd,
+                "isHdRefined": self._hd_refined,
                 "maxWidth": self._max_width,
                 "frameId": self._frame_id,
                 "frameWidth": self._frame_width,
@@ -668,6 +678,7 @@ class ViewportStreamManager:
                 "trackingBoxes": list(self._tracking_boxes),
                 "selectionContours": list(self._selection_contours),
                 "spatialHistory": list(self._spatial_history[-6:]),
+                "bookmarks": [dict(self._bookmarks[k]) for k in sorted(self._bookmarks.keys())],
                 "hudBanner": banner,
                 "clients": len(self._clients),
                 "lastError": self._last_error,
@@ -689,8 +700,23 @@ class ViewportStreamManager:
         crop_mode: str | None = None,
         crop_rect: dict[str, Any] | None = None,
         smart_throttle: bool | None = None,
+        quality_preset: str | None = None,
+        adaptive_hd: bool | None = None,
     ) -> dict[str, Any]:
+        presets = {
+            "smooth": (45, 68, 960),
+            "balanced": (30, 80, 1280),
+            "hd": (24, 92, 1920),
+        }
         with self._lock:
+            if quality_preset in presets:
+                self._quality_preset = quality_preset
+                pf, pq, pw = presets[quality_preset]
+                self._target_fps, self._quality, self._max_width = pf, pq, pw
+                self._hd_refined = False
+            if adaptive_hd is not None:
+                self._adaptive_hd = bool(adaptive_hd)
+                self._hd_refined = False
             if fps is not None:
                 self._target_fps = max(5, min(60, int(fps)))
             if quality is not None:
@@ -872,6 +898,20 @@ class ViewportStreamManager:
             else:
                 self._last_motion_ts = now
             self._prev_tiny_gray = tiny_gray
+
+        with self._lock:
+            still_for = now - self._last_motion_ts
+            adaptive = self._adaptive_hd
+            q_preset = self._quality_preset
+            if still_for < self._still_hd_delay:
+                self._hd_refined = False
+                if adaptive and q_preset != "hd":
+                    max_width = min(max_width, 960)
+                    quality = min(quality, 68)
+            elif adaptive and not self._hd_refined:
+                max_width = max(max_width, 1600)
+                quality = max(quality, 92)
+                self._hd_refined = True
 
         ch_px, cw_px = cropped.shape[:2]
         if cw_px > max_width:
@@ -1128,6 +1168,101 @@ class ViewportStreamManager:
     # ------------------------------------------------------------------
     # Real-Time Studio Camera Control (Orbit / Zoom / Pan / Preset)
     # ------------------------------------------------------------------
+    def _load_bookmarks(self) -> dict[int, dict[str, Any]]:
+        try:
+            if self._bookmarks_file.exists():
+                raw = json.loads(self._bookmarks_file.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    return {int(k): {**v, "slot": int(k)} for k, v in raw.items() if str(k).isdigit() and 1 <= int(k) <= 6 and isinstance(v, dict)}
+        except Exception:
+            pass
+        return {}
+
+    def _persist_bookmarks(self) -> None:
+        try:
+            self._bookmarks_file.parent.mkdir(parents=True, exist_ok=True)
+            self._bookmarks_file.write_text(json.dumps({str(k): v for k, v in sorted(self._bookmarks.items())}, ensure_ascii=False, indent=2), encoding="utf-8")
+        except Exception:
+            pass
+
+    def list_bookmarks(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return [dict(self._bookmarks[k]) for k in sorted(self._bookmarks.keys())]
+
+    def delete_bookmark(self, slot: int) -> dict[str, Any]:
+        with self._lock:
+            removed = self._bookmarks.pop(int(slot), None)
+        self._persist_bookmarks()
+        return {"ok": removed is not None, "slot": int(slot), "bookmarks": self.list_bookmarks()}
+
+    async def save_bookmark(self, slot: int | None = None, label: str = "") -> dict[str, Any]:
+        with self._lock:
+            if slot is None or not (1 <= int(slot) <= 6):
+                slot = next((i for i in range(1, 7) if i not in self._bookmarks), 1)
+            slot = int(slot)
+        luau = """
+local HttpService = game:GetService("HttpService")
+local cam = workspace.CurrentCamera
+if not cam then return "NO_CAMERA" end
+local p, f = cam.CFrame.Position, cam.Focus.Position
+return HttpService:JSONEncode({pos={p.X,p.Y,p.Z}, focus={f.X,f.Y,f.Z}, fov=cam.FieldOfView})
+"""
+        try:
+            res = await self.studio_bridge.execute_luau(luau)
+            data = _extract_luau_json(res)
+            if not isinstance(data, dict) or not data.get("pos"):
+                return {"ok": False, "error": "无法读取 Studio 当前镜头位置"}
+            bm = {
+                "slot": slot,
+                "label": (label or "").strip()[:32] or f"机位 {slot}",
+                "pos": [round(float(x), 3) for x in data["pos"][:3]],
+                "focus": [round(float(x), 3) for x in (data.get("focus") or [0, 0, 0])[:3]],
+                "fov": round(float(data.get("fov") or 70.0), 1),
+                "savedAt": int(time.time()),
+            }
+            with self._lock:
+                self._bookmarks[slot] = bm
+            self._persist_bookmarks()
+            self.set_hud_banner(f"已保存 {slot} 号机位「{bm['label']}」")
+            return {"ok": True, "bookmark": bm, "bookmarks": self.list_bookmarks()}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    async def goto_bookmark(self, slot: int | None = None, query: str = "") -> dict[str, Any]:
+        q = (query or "").strip().lower()
+        with self._lock:
+            bm = self._bookmarks.get(int(slot)) if slot and 1 <= int(slot) <= 6 else None
+            if bm is None and q:
+                bm = next((v for v in self._bookmarks.values() if q in str(v.get("label") or "").lower()), None)
+        if bm is None:
+            return {"ok": False, "error": f"未找到机位 {slot or query or ''}"}
+        self.boost_activity(2.5)
+        px, py, pz = bm["pos"]
+        fx, fy, fz = bm["focus"]
+        fov = float(bm.get("fov") or 70.0)
+        luau = f"""
+local cam = workspace.CurrentCamera
+if not cam then return "NO_CAMERA" end
+local sp, sf, sfov = cam.CFrame.Position, cam.Focus.Position, cam.FieldOfView
+local tp, tf, tfov = Vector3.new({px},{py},{pz}), Vector3.new({fx},{fy},{fz}), {fov}
+for i = 1, 6 do
+    local a = 1 - (1 - i / 6) ^ 3
+    local cp, cf = sp:Lerp(tp, a), sf:Lerp(tf, a)
+    cam.CFrame = CFrame.lookAt(cp, cf)
+    cam.Focus = CFrame.new(cf)
+    cam.FieldOfView = sfov + (tfov - sfov) * a
+    if i < 6 then task.wait(0.016) end
+end
+return "OK"
+"""
+        try:
+            await self.studio_bridge.execute_luau(luau)
+            asyncio.create_task(self.refresh_tracking_boxes())
+            self.set_hud_banner(f"已切到 {bm['slot']} 号机位「{bm['label']}」")
+            return {"ok": True, "bookmark": bm}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
     async def control_camera(
         self,
         *,
@@ -1137,6 +1272,9 @@ class ViewportStreamManager:
         delta: float = 0.0,
         dx: float = 0.0,
         dy: float = 0.0,
+        forward: float = 0.0,
+        right: float = 0.0,
+        up: float = 0.0,
         preset: str = "",
         keep_turntable: bool = False,
     ) -> dict[str, Any]:
@@ -1199,7 +1337,21 @@ return "OK"
             luau = f"""
 local cam = workspace.CurrentCamera
 if not cam then return "NO_CAMERA" end
-local shift = cam.CFrame.RightVector * ({rx:.4f}) + cam.CFrame.UpVector * ({ry:.4f})
+local dist = (cam.CFrame.Position - cam.Focus.Position).Magnitude
+local scale = math.clamp(dist / 35, 0.25, 6.0)
+local shift = (cam.CFrame.RightVector * ({rx:.4f}) + cam.CFrame.UpVector * ({ry:.4f})) * scale
+cam.CFrame = cam.CFrame + shift
+cam.Focus = cam.Focus + shift
+return "OK"
+"""
+        elif act == "fly":
+            fwd = max(-160.0, min(160.0, float(forward)))
+            rgt = max(-160.0, min(160.0, float(right)))
+            upv = max(-160.0, min(160.0, float(up)))
+            luau = f"""
+local cam = workspace.CurrentCamera
+if not cam then return "NO_CAMERA" end
+local shift = cam.CFrame.LookVector * ({fwd:.4f}) + cam.CFrame.RightVector * ({rgt:.4f}) + Vector3.new(0, {upv:.4f}, 0)
 cam.CFrame = cam.CFrame + shift
 cam.Focus = cam.Focus + shift
 return "OK"
@@ -2033,6 +2185,25 @@ return HttpService:JSONEncode({{
 
         loop = asyncio.get_running_loop()
         stop_ws = asyncio.Event()
+        cam_wake = asyncio.Event()
+        pending_cam: dict[str, dict[str, float]] = {}
+
+        async def _camera_flush_loop() -> None:
+            while not stop_ws.is_set():
+                await cam_wake.wait()
+                cam_wake.clear()
+                while pending_cam and not stop_ws.is_set():
+                    act = next(iter(pending_cam.keys()))
+                    acc = pending_cam.pop(act)
+                    try:
+                        res = await self.control_camera(
+                            action=act, yaw_deg=acc.get("yawDeg", 0.0), pitch_deg=acc.get("pitchDeg", 0.0),
+                            delta=acc.get("delta", 0.0), dx=acc.get("dx", 0.0), dy=acc.get("dy", 0.0),
+                            forward=acc.get("forward", 0.0), right=acc.get("right", 0.0), up=acc.get("up", 0.0),
+                        )
+                        await websocket.send_json({"type": "camera_ack", **res})
+                    except Exception:
+                        break
 
         async def _recv_loop() -> None:
             try:
@@ -2049,22 +2220,47 @@ return HttpService:JSONEncode({{
                             crop_mode=msg.get("cropMode"),
                             crop_rect=msg.get("cropRect"),
                             smart_throttle=msg.get("smartThrottle"),
+                            quality_preset=msg.get("qualityPreset"),
+                            adaptive_hd=msg.get("adaptiveHd"),
                         )
                         await websocket.send_json({"type": "status", **st})
                     elif mtype == "calibrate":
                         st = await self.calibrate_from_studio()
                         await websocket.send_json({"type": "status", **st})
                     elif mtype == "camera":
-                        res = await self.control_camera(
-                            action=str(msg.get("action") or ""),
-                            yaw_deg=float(msg.get("yawDeg") or 0.0),
-                            pitch_deg=float(msg.get("pitchDeg") or 0.0),
-                            delta=float(msg.get("delta") or 0.0),
-                            dx=float(msg.get("dx") or 0.0),
-                            dy=float(msg.get("dy") or 0.0),
-                            preset=str(msg.get("preset") or ""),
-                        )
-                        await websocket.send_json({"type": "camera_ack", **res})
+                        c_act = str(msg.get("action") or "").strip().lower()
+                        if c_act in ("orbit", "pan", "zoom", "fly"):
+                            slot_acc = pending_cam.setdefault(c_act, {})
+                            for k in ("yawDeg", "pitchDeg", "delta", "dx", "dy", "forward", "right", "up"):
+                                v = float(msg.get(k) or 0.0)
+                                if v:
+                                    slot_acc[k] = slot_acc.get(k, 0.0) + v
+                            cam_wake.set()
+                        else:
+                            pending_cam.clear()
+                            res = await self.control_camera(
+                                action=c_act,
+                                yaw_deg=float(msg.get("yawDeg") or 0.0),
+                                pitch_deg=float(msg.get("pitchDeg") or 0.0),
+                                delta=float(msg.get("delta") or 0.0),
+                                dx=float(msg.get("dx") or 0.0),
+                                dy=float(msg.get("dy") or 0.0),
+                                preset=str(msg.get("preset") or ""),
+                            )
+                            await websocket.send_json({"type": "camera_ack", **res})
+                    elif mtype == "bookmark":
+                        b_act = str(msg.get("action") or "goto").strip().lower()
+                        b_slot = msg.get("slot")
+                        if b_act == "save":
+                            res = await self.save_bookmark(slot=int(b_slot) if b_slot else None, label=str(msg.get("label") or ""))
+                        elif b_act == "delete" and b_slot:
+                            res = self.delete_bookmark(int(b_slot))
+                        elif b_act == "list":
+                            res = {"ok": True, "bookmarks": self.list_bookmarks()}
+                        else:
+                            res = await self.goto_bookmark(slot=int(b_slot) if b_slot else None, query=str(msg.get("query") or ""))
+                        await websocket.send_json({"type": "bookmark_ack", **res})
+                        await websocket.send_json({"type": "status", **self.status()})
                     elif mtype == "pick":
                         res = await self.pick_at_uv(
                             float(msg.get("u") or 0.5),
@@ -2096,6 +2292,7 @@ return HttpService:JSONEncode({{
                 stop_ws.set()
 
         recv_task = asyncio.create_task(_recv_loop())
+        cam_task = asyncio.create_task(_camera_flush_loop())
         last_sent_id = 0
         last_status_ts = 0.0
         last_track_ts = 0.0
@@ -2125,4 +2322,6 @@ return HttpService:JSONEncode({{
         finally:
             stop_ws.set()
             recv_task.cancel()
+            cam_wake.set()
+            cam_task.cancel()
             self._unregister_client(websocket)

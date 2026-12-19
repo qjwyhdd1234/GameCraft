@@ -70,6 +70,10 @@ interface StreamStatus {
     method?: string;
   }>;
   hudBanner?: string;
+  bookmarks?: Array<{ slot: number; label: string; pos: number[]; focus: number[]; fov?: number; savedAt?: number }>;
+  qualityPreset?: "smooth" | "balanced" | "hd";
+  adaptiveHd?: boolean;
+  isHdRefined?: boolean;
 }
 
 interface Props {
@@ -92,6 +96,8 @@ export const LiveStudioViewport: React.FC<Props> = ({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
+  const onToastRef = useRef(onToast);
+  onToastRef.current = onToast;
 
   const [connected, setConnected] = useState(false);
   const [hasFrame, setHasFrame] = useState(false);
@@ -100,6 +106,9 @@ export const LiveStudioViewport: React.FC<Props> = ({
   const [locating, setLocating] = useState(false);
   const [freezing, setFreezing] = useState(false);
   const [showCropGuide, setShowCropGuide] = useState(false);
+  const wheelAccRef = useRef<{ delta: number; timer: number | null }>({ delta: 0, timer: null });
+  const stageHoverRef = useRef(false);
+  const keysHeldRef = useRef<Set<string>>(new Set());
 
   // Pointer drag state for native 3D camera orbit/pan & left-click raycast pick
   const dragRef = useRef<{
@@ -142,28 +151,34 @@ export const LiveStudioViewport: React.FC<Props> = ({
 
     const connect = () => {
       if (closed) return;
+      if (timer !== null) { window.clearTimeout(timer); timer = null; }
+      if (wsRef.current) {
+        const prev = wsRef.current; wsRef.current = null;
+        try { prev.onopen = null; prev.onmessage = null; prev.onclose = null; prev.onerror = null; prev.close(); } catch {}
+      }
       const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-      const wsUrl = `${proto}//${window.location.host}/ws/viewport-stream`;
-      const ws = new WebSocket(wsUrl);
+      const ws = new WebSocket(`${proto}//${window.location.host}/ws/viewport-stream`);
       ws.binaryType = "blob";
       wsRef.current = ws;
 
       ws.onopen = () => {
+        if (closed || wsRef.current !== ws) { try { ws.close(); } catch {} return; }
         backoff = 800;
         setConnected(true);
       };
 
       ws.onmessage = (ev) => {
+        if (closed || wsRef.current !== ws) return;
         if (typeof ev.data === "string") {
           try {
             const msg = JSON.parse(ev.data);
             if (msg.type === "status") {
               setStatus(msg as StreamStatus);
             } else if (msg.type === "pick_ack" && !msg.ok && msg.error) {
-              if (msg.error !== "MISS") onToast(`点选提示：${msg.error}`);
+              if (msg.error !== "MISS") onToastRef.current(`点选提示：${msg.error}`);
             } else if (msg.type === "locate_ack") {
               setLocating(false);
-              if (!msg.ok && msg.error) onToast(msg.error);
+              if (!msg.ok && msg.error) onToastRef.current(msg.error);
             }
           } catch {}
           return;
@@ -173,6 +188,7 @@ export const LiveStudioViewport: React.FC<Props> = ({
           decoding = true;
           createImageBitmap(ev.data)
             .then((bmp) => {
+              if (closed || wsRef.current !== ws) { bmp.close(); return; }
               const canvas = canvasRef.current;
               if (canvas) {
                 if (canvas.width !== bmp.width || canvas.height !== bmp.height) {
@@ -195,29 +211,29 @@ export const LiveStudioViewport: React.FC<Props> = ({
       };
 
       ws.onclose = () => {
+        if (wsRef.current !== ws) return;
+        wsRef.current = null;
         setConnected(false);
         if (closed) return;
+        if (timer !== null) window.clearTimeout(timer);
         timer = window.setTimeout(connect, backoff);
         backoff = Math.min(6000, Math.round(backoff * 1.5));
       };
 
       ws.onerror = () => {
-        try {
-          ws.close();
-        } catch {}
+        if (closed || wsRef.current !== ws) return;
+        try { ws.close(); } catch {}
       };
     };
 
     connect();
     return () => {
       closed = true;
-      if (timer !== null) window.clearTimeout(timer);
-      try {
-        wsRef.current?.close();
-      } catch {}
-      wsRef.current = null;
+      if (timer !== null) { window.clearTimeout(timer); timer = null; }
+      const cur = wsRef.current; wsRef.current = null;
+      if (cur) { try { cur.onopen = null; cur.onmessage = null; cur.onclose = null; cur.onerror = null; cur.close(); } catch {} }
     };
-  }, [onToast]);
+  }, []);
 
   // Compute normalized (u, v) within the rendered canvas rect
   const eventToUv = (e: React.MouseEvent): { u: number; v: number } | null => {
@@ -337,9 +353,56 @@ export const LiveStudioViewport: React.FC<Props> = ({
 
   const handleWheel = (e: React.WheelEvent) => {
     e.preventDefault();
-    const delta = e.deltaY < 0 ? 7.5 : -7.5;
-    sendWs({ type: "camera", action: "zoom", delta });
+    const step = e.deltaY < 0 ? 6.5 : -6.5;
+    const acc = wheelAccRef.current;
+    acc.delta = Math.max(-45, Math.min(45, acc.delta + step));
+    if (acc.timer === null) {
+      acc.timer = window.setTimeout(() => {
+        const d = acc.delta;
+        acc.delta = 0;
+        acc.timer = null;
+        if (Math.abs(d) > 0.1) sendWs({ type: "camera", action: "zoom", delta: d });
+      }, 45);
+    }
   };
+
+  useEffect(() => {
+    const isTyping = (el: EventTarget | null) => {
+      const node = el as HTMLElement | null;
+      if (!node) return false;
+      const tag = node.tagName;
+      return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || node.isContentEditable;
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!stageHoverRef.current || isTyping(e.target) || e.ctrlKey || e.metaKey) return;
+      const k = e.key.toLowerCase();
+      if (["w", "a", "s", "d", "q", "e", "shift"].includes(k)) { keysHeldRef.current.add(k); return; }
+      if (k === "f") { e.preventDefault(); sendWs({ type: "camera", action: "focus_selected" }); return; }
+      if (/^[1-6]$/.test(k)) {
+        e.preventDefault();
+        const slot = Number(k);
+        if (e.altKey) { const ok = sendWs({ type: "bookmark", action: "save", slot }); onToastRef.current(ok ? `已发送保存视角到 ${slot} 号机位` : "视口未连接，无法保存机位"); }
+        else { sendWs({ type: "bookmark", action: "goto", slot }); }
+      }
+    };
+    const onKeyUp = (e: KeyboardEvent) => { keysHeldRef.current.delete(e.key.toLowerCase()); };
+    const onBlur = () => keysHeldRef.current.clear();
+    const tick = window.setInterval(() => {
+      const held = keysHeldRef.current;
+      if (held.size === 0 || !stageHoverRef.current) return;
+      const speed = held.has("shift") ? 7.5 : 3.0;
+      const forward = (held.has("w") ? 1 : 0) - (held.has("s") ? 1 : 0);
+      const right = (held.has("d") ? 1 : 0) - (held.has("a") ? 1 : 0);
+      const up = (held.has("e") ? 1 : 0) - (held.has("q") ? 1 : 0);
+      if (forward || right || up) {
+        sendWs({ type: "camera", action: "fly", forward: forward * speed, right: right * speed, up: up * speed });
+      }
+    }, 60);
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("keyup", onKeyUp);
+    window.addEventListener("blur", onBlur);
+    return () => { window.clearInterval(tick); window.removeEventListener("keydown", onKeyDown); window.removeEventListener("keyup", onKeyUp); window.removeEventListener("blur", onBlur); };
+  }, [onToast]);
 
   const handleLocateSubmit = (e?: React.FormEvent, overrideQuery?: string, overrideRegion?: string) => {
     e?.preventDefault();
@@ -409,6 +472,7 @@ export const LiveStudioViewport: React.FC<Props> = ({
   return (
     <div
       ref={stageRef}
+        onMouseEnter={() => { stageHoverRef.current = true; }}
       className="live-viewport-root"
       style={{
         position: "relative",
@@ -427,6 +491,8 @@ export const LiveStudioViewport: React.FC<Props> = ({
       onMouseMove={handleMouseMove}
       onMouseUp={handleMouseUp}
       onMouseLeave={() => {
+        stageHoverRef.current = false;
+        keysHeldRef.current.clear();
         dragRef.current.mode = "none";
       }}
       onWheel={handleWheel}
@@ -952,10 +1018,42 @@ export const LiveStudioViewport: React.FC<Props> = ({
             type="button"
             className="hud-btn"
             onClick={() => sendWs({ type: "camera", action: "focus_selected" })}
-            title="聚焦当前选中物体"
+            title="聚焦当前选中物体（快捷键 F；视口内可用 WASD/QE 飞行）"
           >
             <Crosshair size={12} />
           </button>
+          <span style={{ width: 1, height: 16, background: "rgba(255,255,255,0.14)", flexShrink: 0 }} />
+          {[1, 2, 3, 4, 5, 6].map((slot) => {
+            const bm = status?.bookmarks?.find((b) => b.slot === slot);
+            return (
+              <button
+                key={slot}
+                type="button"
+                className="hud-btn"
+                onClick={(ev) => {
+                  if (ev.shiftKey || ev.altKey || !bm) {
+                    sendWs({ type: "bookmark", action: "save", slot });
+                    onToast(`已保存当前视角到 ${slot} 号机位`);
+                  } else {
+                    sendWs({ type: "bookmark", action: "goto", slot });
+                  }
+                }}
+                onContextMenu={(ev) => {
+                  ev.preventDefault();
+                  sendWs({ type: "bookmark", action: "save", slot });
+                  onToast(`已更新 ${slot} 号机位为当前视角`);
+                }}
+                title={bm ? `${slot}号机位「${bm.label}」：点击/按${slot}切镜，右键或Alt+${slot}覆写` : `${slot}号空机位：点击或Alt+${slot}保存当前视角`}
+                style={{
+                  minWidth: 20, padding: "2px 5px", fontSize: 10, fontWeight: 600, flexShrink: 0,
+                  color: bm ? "#38bdf8" : "rgba(226,232,240,0.48)",
+                  borderColor: bm ? "rgba(56,189,248,0.45)" : undefined,
+                }}
+              >
+                {slot}
+              </button>
+            );
+          })}
           <span style={{ width: 1, height: 16, background: "rgba(255,255,255,0.14)" }} />
           <button
             type="button"
@@ -994,10 +1092,42 @@ export const LiveStudioViewport: React.FC<Props> = ({
               </button>
             </>
           )}
+          <span style={{ width: 1, height: 16, background: "rgba(255,255,255,0.14)", flexShrink: 0 }} />
+          <button
+            type="button"
+            className="hud-btn"
+            onClick={() => {
+              const cur = status?.qualityPreset || "balanced";
+              const next = cur === "smooth" ? "balanced" : cur === "balanced" ? "hd" : "smooth";
+              sendWs({ type: "config", qualityPreset: next, adaptiveHd: true });
+              const names: Record<string, string> = { smooth: "流畅", balanced: "平衡", hd: "高清" };
+              onToast(`画质档位已切换为「${names[next]}」（停稳 0.4s 自动补高清）`);
+            }}
+            title="点击切换画质档位（流畅 / 平衡 / 高清），拖拽优先流畅、停稳 0.4s 自动补高清帧"
+            style={{ fontSize: 10.5, flexShrink: 0, display: "inline-flex", alignItems: "center", gap: 4 }}
+          >
+            <span>{status?.qualityPreset === "smooth" ? "流畅" : status?.qualityPreset === "hd" ? "高清" : "平衡"}</span>
+            {status?.isHdRefined && <span style={{ color: "#38bdf8", fontSize: 9, fontWeight: 700 }}>HD</span>}
+          </button>
+          <button
+            type="button"
+            className="hud-btn"
+            onClick={() => {
+              const cur = status?.targetFps || 30;
+              const steps = [24, 30, 45, 60];
+              const next = steps[(steps.indexOf(cur) + 1) % steps.length];
+              sendWs({ type: "config", fps: next });
+              onToast(`目标帧率已切换为 ${next} FPS`);
+            }}
+            title="点击循环切换目标帧率（24 / 30 / 45 / 60 FPS）"
+            style={{ fontSize: 10, fontFamily: "monospace", color: "rgba(226,232,240,0.8)", flexShrink: 0 }}
+          >
+            {Math.round(status?.measuredFps || status?.targetFps || 30)}fps·{Math.round(status?.captureMs || 0)}ms
+          </button>
         </div>
 
         <div style={{ fontSize: 10.5, color: "rgba(148,163,184,0.75)" }}>
-          左键点选 3D 物体 · 右键拖拽环绕 · Shift+拖拽平移 · 滚轮缩放 · 或直接动嘴指挥
+          左键点选 · 右键环绕 · WASD/QE 飞行 · F 聚焦 · 1~6 切机位 · 滚轮缩放 · 或直接动嘴指挥
         </div>
       </div>
 

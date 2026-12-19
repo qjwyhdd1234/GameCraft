@@ -1293,6 +1293,10 @@ export interface VoiceLiveSettings {
   hasGeminiKey: boolean;
   keyCount?: number;
   voiceprintThreshold: number;
+  wakeWordEnabled?: boolean;
+  wakePreset?: "jarvi" | "steve" | "gamecraft" | "custom";
+  wakeWords?: string[];
+  wakeChimeEnabled?: boolean;
 }
 
 export interface VoiceLiveStatus {

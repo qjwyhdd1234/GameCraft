@@ -113,6 +113,8 @@ def register_control_plane_routes(app: FastAPI, hub: ControlPlaneHub) -> None:
 
     @app.post("/api/control/heartbeat")
     async def api_control_heartbeat(payload: dict[str, Any] | None = None):
+        if bool(getattr(app.state, "degraded_mode", False)):
+            return {"ok": False, "degradedMode": True, "skipped": True, **hub.watchdog.get_status()}
         body = payload or {}
         return hub.watchdog.mark_healthy(
             snapshot_id=body.get("snapshotId"),

@@ -48,6 +48,12 @@ def _main() -> None:
         argv = sys.argv[2:] if (len(sys.argv) >= 2 and sys.argv[1] == "--cli") else sys.argv[1:]
         raise SystemExit(cli_main(argv))
 
+    try:
+        from gas.bootstrap_recovery import run_bootstrap_recovery
+        run_bootstrap_recovery()
+    except Exception:
+        pass
+
     from gas.desktop import main
 
     main()

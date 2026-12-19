@@ -46,9 +46,18 @@ from .agent.models import (
     find_gemini_cli_bin,
     probe_remote_provider,
 )
-from .agent.orchestrator import AgentOrchestrator
+_ORCHESTRATOR_IMPORT_ERROR: str | None = None
+try:
+    from .agent.orchestrator import AgentOrchestrator
+except Exception as _exc:
+    AgentOrchestrator = None  # type: ignore[assignment]
+    _ORCHESTRATOR_IMPORT_ERROR = f"AgentOrchestrator import failed: {_exc}"
 from .agent.tools import _safe_project_path
-from .agent.workers import WorkerManager
+try:
+    from .agent.workers import WorkerManager
+except Exception as _exc:
+    WorkerManager = None  # type: ignore[assignment]
+    _ORCHESTRATOR_IMPORT_ERROR = _ORCHESTRATOR_IMPORT_ERROR or f"WorkerManager import failed: {_exc}"
 from .agent.workflow import run_independent_visual_critic, update_session_facts_and_compact
 from .config import SNAPSHOTS_DIR, ConfigStore, bundle_root
 from .db import StudioDB
@@ -535,11 +544,22 @@ def create_app(
     cfg_store = config_store or ConfigStore()
     store_db = db or StudioDB()
     bridge = studio_bridge or StudioBridge()
-    orchestrator = AgentOrchestrator(cfg_store, store_db, bridge)
-    worker_manager = WorkerManager(orchestrator, store_db, cfg_store)
     desktop_uia = WindowsUiaController()
-    orchestrator.worker_manager = worker_manager
-    orchestrator.desktop_uia = desktop_uia
+    orchestrator: Any = None
+    worker_manager: Any = None
+    orchestrator_error: str | None = _ORCHESTRATOR_IMPORT_ERROR
+    if AgentOrchestrator is not None:
+        try:
+            orchestrator = AgentOrchestrator(cfg_store, store_db, bridge)
+            if WorkerManager is not None:
+                worker_manager = WorkerManager(orchestrator, store_db, cfg_store)
+            orchestrator.worker_manager = worker_manager
+            orchestrator.desktop_uia = desktop_uia
+        except Exception as _exc:
+            orchestrator = None
+            worker_manager = None
+            orchestrator_error = f"AgentOrchestrator init failed: {_exc}"
+
 
     event_subscribers: set[WebSocket] = set()
 
@@ -562,7 +582,7 @@ def create_app(
         db=store_db,
         config_store=cfg_store,
         studio_bridge=bridge,
-        checkpoint_mgr=orchestrator.checkpoints,
+        checkpoint_mgr=getattr(orchestrator, "checkpoints", None),
         broadcast=_broadcast_event,
     )
     viewport_stream = ViewportStreamManager(bridge)
@@ -657,6 +677,9 @@ def create_app(
             pass
 
     app = FastAPI(title="GameCraft", version=__version__, lifespan=lifespan)
+    app.state.degraded_mode = orchestrator is None
+    app.state.orchestrator_error = orchestrator_error
+    app.state._boot_marked_healthy = False
     app.add_middleware(
         CORSMiddleware,
         allow_origins=["http://127.0.0.1:5178", "http://localhost:5178", "http://127.0.0.1:47890", "http://localhost:47890"],
@@ -752,8 +775,12 @@ def create_app(
             upd.cancel_apply()
             res["updaterCancelled"] = True
         if stop_workers:
-            worker_manager.cancel_all()
-            res["workersCancelled"] = True
+            if worker_manager is not None:
+                worker_manager.cancel_all()
+                res["workersCancelled"] = True
+            else:
+                res["workersCancelled"] = False
+                res["degradedMode"] = True
         if stop_playtest:
             try:
                 await asyncio.wait_for(bridge.start_stop_play(False), timeout=6.0)
@@ -764,7 +791,88 @@ def create_app(
 
     @app.get("/api/health")
     async def health():
-        return {"ok": True, "version": __version__}
+        degraded = bool(getattr(app.state, "degraded_mode", False))
+        if not degraded and not getattr(app.state, "_boot_marked_healthy", False):
+            wd = getattr(app.state, "evolution_watchdog", None)
+            if wd is not None and hasattr(wd, "mark_boot_healthy"):
+                try:
+                    wd.mark_boot_healthy()
+                    app.state._boot_marked_healthy = True
+                except Exception:
+                    pass
+        return {
+            "ok": not degraded,
+            "apiReady": True,
+            "agentReady": not degraded,
+            "version": __version__,
+            "degradedMode": degraded,
+            "orchestratorError": getattr(app.state, "orchestrator_error", None),
+        }
+
+    @app.get("/api/agent/runtime-policy")
+    async def get_agent_runtime_policy():
+        from dataclasses import asdict as _asdict
+        if orchestrator is None:
+            return {"ok": False, "error": "orchestrator unavailable", "degradedMode": True}
+        return {
+            "ok": True,
+            "policy": _asdict(orchestrator.policy_store.load()),
+            "usageSummary": orchestrator.usage_ledger.summarize(limit=100),
+        }
+
+    @app.put("/api/agent/runtime-policy")
+    async def update_agent_runtime_policy(body: dict[str, Any]):
+        from dataclasses import asdict as _asdict
+        if orchestrator is None:
+            raise HTTPException(status_code=503, detail="orchestrator unavailable")
+        pol = orchestrator.policy_store.save(body if isinstance(body, dict) else {})
+        return {"ok": True, "policy": _asdict(pol)}
+
+    @app.get("/api/agent/usage-ledger")
+    async def get_agent_usage_ledger(limit: int = 50):
+        if orchestrator is None:
+            return {"ok": False, "error": "orchestrator unavailable", "recent": [], "summary": {}}
+        return {
+            "ok": True,
+            "summary": orchestrator.usage_ledger.summarize(limit=max(limit, 100)),
+            "recent": orchestrator.usage_ledger.list_recent(limit=limit),
+        }
+
+    @app.get("/api/engines")
+    async def list_game_engines():
+        reg = getattr(app.state, "engine_registry", None)
+        if reg is None:
+            return {"ok": False, "activeEngine": None, "engines": {}, "disabledEngines": {}}
+        return {"ok": True, **reg.voice_capabilities_catalog()}
+
+    @app.post("/api/engines/active")
+    async def switch_active_engine(body: dict[str, Any]):
+        reg = getattr(app.state, "engine_registry", None)
+        if reg is None:
+            raise HTTPException(status_code=503, detail="engine_registry unavailable")
+        eid = str((body or {}).get("engineId") or (body or {}).get("engine_id") or "").strip()
+        return reg.set_active(eid)
+
+    @app.get("/api/open-cloud/pending")
+    async def open_cloud_pending():
+        from .engines.open_cloud import OpenCloudAssetCache
+        cache = OpenCloudAssetCache()
+        return {"ok": True, **cache.list_summary()}
+
+    @app.post("/api/open-cloud/resume")
+    async def open_cloud_resume(body: dict[str, Any]):
+        from .engines.open_cloud import resume_pending_operation
+        op_id = str((body or {}).get("operationId") or (body or {}).get("operation_id") or "").strip()
+        if not op_id:
+            raise HTTPException(status_code=400, detail="operationId is required")
+        insert_flag = bool((body or {}).get("insertIntoScene", (body or {}).get("insert_into_scene", True)))
+        studio_id = (body or {}).get("studioId") or (body or {}).get("studio_id") or None
+        return await resume_pending_operation(
+            bridge,
+            op_id,
+            insert_into_scene=insert_flag,
+            studio_id=studio_id,
+        )
 
     @app.get("/api/toolchain/status")
     async def toolchain_status():
@@ -1512,6 +1620,8 @@ def create_app(
 
     @app.post("/api/chat/turn")
     async def chat_turn(req: ChatTurnReq):
+        if orchestrator is None:
+            raise HTTPException(status_code=503, detail=f"Agent unavailable (degraded): {getattr(app.state, 'orchestrator_error', 'uninitialized')}")
         try:
             res = await orchestrator.run_turn(
                 session_id=req.session_id,
@@ -1532,9 +1642,18 @@ def create_app(
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc))
 
+    def _require_orchestrator() -> Any:
+        if orchestrator is None:
+            raise HTTPException(status_code=503, detail=f"Agent 引擎未就绪（降级模式）：{orchestrator_error or 'orchestrator unavailable'}")
+        return orchestrator
+
     @app.websocket("/ws/chat/{session_id}")
     async def ws_chat(websocket: WebSocket, session_id: str):
         await websocket.accept()
+        if orchestrator is None:
+            await websocket.send_json({"type": "error", "error": f"Agent 引擎未就绪（降级模式）：{orchestrator_error or 'orchestrator unavailable'}"})
+            await websocket.close(code=1013)
+            return
         active_task: asyncio.Task[Any] | None = None
         turn_seq = 0
 
@@ -1648,6 +1767,7 @@ def create_app(
     # -- Dual-Speed Workflow: Live Steer, Compaction, Checkpoints, Journal & Critic --
     @app.post("/api/sessions/{session_id}/steer")
     async def session_steer(session_id: str, req: SteerReq):
+        _orch = _require_orchestrator()
         if not store_db.get_session(session_id):
             raise HTTPException(status_code=404, detail="Session not found")
         try:
@@ -1679,7 +1799,7 @@ def create_app(
             "memory": store_db.get_session_memory(session_id),
             "journal": store_db.list_journal(session_id=session_id, limit=25),
             "checkpoints": store_db.list_checkpoints(project_id=sess["project_id"], limit=20),
-            "pendingSteers": orchestrator.steer_broker.peek(session_id),
+            "pendingSteers": orchestrator.steer_broker.peek(session_id) if orchestrator is not None else [],
         }
 
     @app.get("/api/checkpoints")
@@ -1689,6 +1809,7 @@ def create_app(
 
     @app.post("/api/checkpoints")
     async def create_checkpoint_endpoint(req: CheckpointCreateReq):
+        _require_orchestrator()
         proj = cfg_store.get_project(req.project_id)
         cp = await orchestrator.checkpoints.create(
             project_id=proj["id"],
@@ -1701,6 +1822,7 @@ def create_app(
 
     @app.post("/api/checkpoints/{checkpoint_id}/restore")
     async def restore_checkpoint_endpoint(checkpoint_id: str, req: CheckpointRestoreReq):
+        _require_orchestrator()
         cp = store_db.get_checkpoint(checkpoint_id)
         if not cp:
             raise HTTPException(status_code=404, detail="Checkpoint not found")
@@ -3489,6 +3611,15 @@ def create_app(
             "adapterKit": voice_adapter.build_adapter_kit(http_base=http_base),
         }
 
+    @app.post("/api/voice-agent/onboarding-state")
+    async def api_voice_agent_onboarding_state(request: Request):
+        body = await request.json()
+        return {"ok": True, "onboarding": voice_adapter.update_onboarding_state(body if isinstance(body, dict) else {})}
+
+    @app.get("/api/voice-agent/handoff-context")
+    async def api_voice_agent_handoff_context(for_agent: str = "external"):
+        return voice_adapter.build_handoff_packet(for_agent=for_agent)
+
     @app.post("/api/voice-agent/policy")
     async def api_voice_agent_policy(payload: dict[str, Any]):
         pol = str(payload.get("policy") or "").strip()
@@ -3542,6 +3673,29 @@ def create_app(
         cid = str((payload or {}).get("clientId") or "").strip()
         st = await voice_adapter.disconnect_client(cid)
         return {"ok": True, **st}
+
+    @app.post("/api/voice-live/wake-probe")
+    async def api_voice_live_wake_probe(request: Request):
+        pcm = await request.body()
+        return await voice_realtime.probe_wake_pcm(pcm)
+
+    @app.post("/api/voice-live/onboarding-listen")
+    async def api_voice_live_onboarding_listen(request: Request, phase: str = "pick_name", expected_name: str = ""):
+        pcm = await request.body()
+        return await voice_realtime.onboarding_listen_pcm(pcm, phase=phase, expected_name=expected_name)
+
+    @app.post("/api/system/open-mic-settings")
+    async def api_system_open_mic_settings():
+        try:
+            if sys.platform == "win32":
+                os.startfile("ms-settings:privacy-microphone")
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"])
+            else:
+                return {"ok": False, "detail": "Unsupported OS"}
+            return {"ok": True}
+        except Exception as exc:
+            return {"ok": False, "detail": str(exc)}
 
     @app.get("/api/voice-agent/media/{filename}")
     async def api_voice_agent_media(filename: str):
@@ -4068,7 +4222,7 @@ def create_app(
     )
     _local_fleet = LocalFleetManager(
         data_dir=SNAPSHOTS_DIR.parent,
-        settings_provider=lambda: cfg_store.load().model_dump(),
+        settings_provider=lambda: (cfg_store.load().model_dump() if hasattr(cfg_store.load(), 'model_dump') else cfg_store.load()),
     )
     _control_plane = ControlPlaneHub(watchdog=_evo_watchdog, fleet=_local_fleet)
     from .engines.evolution_runner import EvolutionRunner
@@ -4096,6 +4250,13 @@ def create_app(
     app.state.overlay_manager = _overlay_mgr
     app.state.base_upgrader = _base_upgrader
     voice_adapter.bind_evolution(_control_plane, _evo_runner, _overlay_mgr, _base_upgrader)
+    from .engines.adapters import EngineRegistry
+    _engine_registry = EngineRegistry(studio_bridge=bridge, viewport_stream=viewport_stream)
+    app.state.engine_registry = _engine_registry
+    voice_adapter.bind_runtime(
+        worker_manager=worker_manager, rules_store=rules_store,
+        mcp_gateway=mcp_gateway, engine_registry=_engine_registry,
+    )
     register_control_plane_routes(app, _control_plane)
 
     # Serve built frontend SPA & brand icon when available
@@ -4111,14 +4272,23 @@ def create_app(
         return FileResponse(str(target_icon), media_type="image/png", headers={"Cache-Control": "no-store"})
 
     dist = frontend_dist or (root_dir / "frontend" / "dist")
-    if dist.is_dir():
-        assets_dir = dist / "assets"
-        if assets_dir.is_dir():
-            app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
+
+    def _active_dist_dir() -> Path:
+        slot = _evo_watchdog.get_active_frontend_dist()
+        return slot if (slot is not None and (slot / "index.html").is_file()) else dist
+
+    if dist.is_dir() or _active_dist_dir().is_dir():
+        @app.get("/assets/{asset_path:path}")
+        async def serve_asset(asset_path: str):
+            base = (_active_dist_dir() / "assets").resolve()
+            cur = (base / asset_path).resolve()
+            if str(cur).startswith(str(base)) and cur.is_file():
+                return FileResponse(str(cur))
+            raise HTTPException(status_code=404, detail="Asset not found")
 
         @app.get("/")
         async def serve_index():
-            return FileResponse(str(dist / "index.html"), headers={"Cache-Control": "no-store"})
+            return FileResponse(str(_active_dist_dir() / "index.html"), headers={"Cache-Control": "no-store"})
 
     return app
 

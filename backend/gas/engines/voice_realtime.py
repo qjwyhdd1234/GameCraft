@@ -39,6 +39,7 @@ import os
 from pathlib import Path
 import re
 import struct
+import sys
 import tarfile
 import time
 from typing import Any, Awaitable, Callable
@@ -58,9 +59,135 @@ BroadcastFn = Callable[[dict[str, Any]], Awaitable[None]]
 
 VOICE_MODELS_DIR = APP_DATA_DIR / "models" / "voice"
 VOICEPRINT_PATH = APP_DATA_DIR / "voiceprint_owner.json"
+_SENSEVOICE_HF_BASE = "https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/main"
+
+def _bundled_voice_models_dir() -> Path | None:
+    cands: list[Path] = []
+    mp = getattr(sys, "_MEIPASS", None)
+    if mp:
+        cands.append(Path(mp) / "models" / "voice")
+    try:
+        ed = Path(sys.executable).resolve().parent
+        cands.extend([ed / "_internal" / "models" / "voice", ed / "models" / "voice"])
+    except Exception:
+        pass
+    try:
+        cands.append(Path(__file__).resolve().parents[3] / "models" / "voice")
+    except Exception:
+        pass
+    return next((c for c in cands if c.is_dir()), None)
+
+_ONB_REJECT = frozenset({"你好","您好","好的","好呀","嗯","对","是的","没错","谢谢","可以","停下","跳过","下一步","继续","取消","同意","开启","hello","hi","hey","ok","okay","yes","no","stop","skip","next","cancel"})
+_ONB_CONFIRM = frozenset({"对","对的","是的","是","没错","可以","好","好的","好呀","就这个","确定","确认","同意","开启","允许","没问题","行","授权","同意授权","yes","yeah","ok","okay","sure","confirm","agree","approve","right"})
+_ONB_RETRY = frozenset({"不对","错了","重来","再试","换一个","重新","不是","重说","改一下","no","nope","wrong","retry","again","change"})
+_ONB_NEXT = frozenset({"下一步","继续","跳过","进入","完成","开始","进工作台","进入工作台","next","continue","skip","enter","done","finish"})
+
+def extract_custom_wake_word(text: str) -> tuple[str, str]:
+    raw = (text or "").strip(" ，,。！？!?、;；:：'\"“”‘’\r\n\t ")
+    if not raw:
+        return ("", "没有听清，请再说一遍你想取的名字")
+    s = re.sub(r"^(?:那|嗯|我想|我要|以后|就|你可以|帮我|请)?(?:以后)?(?:叫你|喊你|称呼你为|名字叫|改名叫|改叫|唤醒词是|唤醒词叫|就叫|叫|call\s+you|i\s+want\s+to\s+call\s+you|name\s+you|your\s+name\s+is|wake\s+word\s+is)\s*", "", raw, flags=re.IGNORECASE)
+    s = re.sub(r"(?:吧|呀|啊|呢|好吗|好不好|行吗|可以吗|please)$", "", s, flags=re.IGNORECASE).strip(" ，,。！？!?、;；:：'\"“”‘’")
+    ns = _norm_wake_text(s)
+    if not ns or ns in _ONB_REJECT:
+        return ("", "这个词平时太容易误触发啦，换一个 2~6 个字的专属名字吧")
+    if len(ns) < 2:
+        return ("", "名字太短容易误唤醒，请说一个 2~6 个字的名字")
+    if len(ns) > 14:
+        return ("", "名字有点长，换个简短顺口的（2~6 个字）更好唤醒")
+    return (s, "")
+
+def parse_onboarding_intent(text: str, *, phase: str = "pick_name", expected_name: str = "") -> dict[str, Any]:
+    raw = (text or "").strip()
+    nt = _norm_wake_text(raw)
+    matched_preset = ""
+    if nt:
+        for pid, words in WAKE_WORD_PRESETS.items():
+            if match_wake_word(raw, words):
+                matched_preset = pid
+                break
+    is_confirm = bool(nt and (nt in _ONB_CONFIRM or any(k in nt for k in ("同意","确认","确定","授权","就这个","没错","没问题"))))
+    is_retry = bool(nt and (nt in _ONB_RETRY or any(k in nt for k in ("不对","重来","换一个","错了"))))
+    is_next = bool(nt and (nt in _ONB_NEXT or any(k in nt for k in ("下一步","跳过","继续","进入工作台"))))
+    wake_matched = False
+    if expected_name and raw:
+        exp_cands = next((list(w) for p, w in WAKE_WORD_PRESETS.items() if expected_name.lower() == p or expected_name in w), [expected_name])
+        ne = _norm_wake_text(expected_name)
+        wake_matched = bool(match_wake_word(raw, exp_cands) or (ne and (ne in nt or (nt in ne and len(nt) >= 2))))
+    extracted, reject_reason = ("", "")
+    if phase == "pick_name" and raw and not matched_preset and not is_confirm and not is_retry and not is_next:
+        extracted, reject_reason = extract_custom_wake_word(raw)
+    return {"transcript": raw, "matchedPreset": matched_preset, "extractedWakeWord": extracted, "rejectReason": reject_reason, "isConfirm": is_confirm, "isRetry": is_retry, "isNext": is_next, "wakeMatched": wake_matched}
 
 VALID_ENGINES = ("fusion_auto", "local_hybrid", "gemini_live")
 VALID_LISTEN_MODES = ("always_on", "push_to_talk")
+WAKE_WORD_PRESETS: dict[str, list[str]] = {
+    "jarvi": ["贾维", "嘿贾维", "你好贾维", "Jarvi", "Hey Jarvi", "Hi Jarvi"],
+    "steve": ["史蒂夫", "嘿史蒂夫", "你好史蒂夫", "Steve", "Hey Steve", "Hi Steve"],
+    "gamecraft": ["GameCraft", "嘿GameCraft", "Hey GameCraft", "Hi GameCraft", "Game Craft"],
+}
+DEFAULT_WAKE_PRESET = "jarvi"
+DEFAULT_WAKE_WORDS = list(WAKE_WORD_PRESETS[DEFAULT_WAKE_PRESET])
+_WAKE_HOMOPHONE_MAP: dict[str, tuple[str, ...]] = {
+    "贾维": ("佳维", "家维", "嘉维", "加维", "甲维", "假维", "贾威", "贾伟", "贾卫", "贾唯", "贾微", "贾为"),
+    "jarvi": ("jarvy", "jarvee", "jarvie", "javi", "jarvis"),
+    "史蒂夫": ("斯蒂夫", "史提夫", "施蒂夫", "史地夫", "世蒂夫", "师蒂夫", "史蒂芙", "斯蒂芙"),
+    "steve": ("steev", "steeve"),
+}
+_SLEEP_EXACT_WORDS = set(["停", "停下", "停一下", "停止", "停吧", "停下来", "快停", "快停下", "先停", "先停下", "先停一下", "别说了", "别讲了", "别做了", "别弄了", "别动了", "先别说了", "可以停了", "打住", "住手", "住口", "暂停", "暂停一下", "取消", "算了", "闭嘴", "闭麦", "关麦", "好了", "好了好了", "行了", "行了行了", "可以了", "够了", "退下", "退下吧", "下去吧", "拜拜", "再见", "休息", "休息吧", "先休息", "先这样", "先这样吧", "就这样", "就这样吧", "不用了", "不需要了", "没事了", "没别的事了", "回去吧", "待机", "回待机", "休眠", "关闭语音", "关掉语音", "停止聆听", "停止监听", "结束对话", "结束语音", "晚安", "stop", "stopit", "stopnow", "stoplistening", "halt", "pause", "cancel", "abort", "quit", "exit", "shutup", "quiet", "silence", "enough", "thatsenough", "alldone", "done", "nevermind", "nvm", "dismiss", "standby", "sleep", "gotosleep", "rest", "bye", "byebye", "goodbye", "seeya", "goodnight"])
+_SLEEP_SUFFIXES = tuple(["停下", "停一下", "停止", "停吧", "停下来", "别说了", "别讲了", "别做了", "打住", "住手", "暂停", "取消", "算了", "闭嘴", "闭麦", "关麦", "退下", "拜拜", "再见", "休息吧", "先这样", "关闭语音", "关掉语音", "停止聆听", "停止监听", "结束对话", "不用了", "没事了", "回去吧", "回待机", "休眠", "stop", "stopnow", "stoplistening", "cancel", "pause", "sleep", "standby", "dismiss", "bye", "goodbye", "nevermind"])
+
+def _norm_wake_text(text: str) -> str:
+    return re.sub(r"[\s,，。！？!?、;；:：'“”‘’\-_.~～\"]+", "", (text or "").strip().lower())
+
+def match_wake_word(text: str, wake_words: list[str] | None = None) -> tuple[str, str] | None:
+    raw = (text or "").strip()
+    if not raw:
+        return None
+    words = [str(w).strip() for w in (wake_words or DEFAULT_WAKE_WORDS) if str(w).strip()] or list(DEFAULT_WAKE_WORDS)
+    cands: list[tuple[str, str]] = []
+    seen_nw: set[str] = set()
+    def _add(nw: str, orig: str) -> None:
+        if nw and nw not in seen_nw:
+            seen_nw.add(nw)
+            cands.append((nw, orig))
+    for w in words:
+        nw = _norm_wake_text(w)
+        _add(nw, w)
+        for base, homos in _WAKE_HOMOPHONE_MAP.items():
+            if base in nw:
+                for h in homos:
+                    _add(nw.replace(base, h), w)
+    cands.sort(key=lambda x: len(x[0]), reverse=True)
+    cleaned = re.sub(r"^[\s,，。！？!?、]+", "", raw)
+    nf = _norm_wake_text(cleaned)
+    if not nf:
+        return None
+    for nw, orig in cands:
+        if nf == nw:
+            return (orig, "")
+        if nf.startswith(nw):
+            pat = r"^[\s,，。！？!?、]*" + r"[\s,，。！？!?、]*".join(re.escape(ch) for ch in nw) + r"[\s,，。！？!?、:：]*"
+            m = re.match(pat, cleaned, flags=re.IGNORECASE)
+            return (orig, cleaned[m.end():].strip() if m else nf[len(nw):].strip())
+        idx = nf.find(nw)
+        if 0 < idx <= 2 and len(nf) <= len(nw) + 18:
+            pat = r"[\s,，。！？!?、]*".join(re.escape(ch) for ch in nw) + r"[\s,，。！？!?、:：]*"
+            m = re.search(pat, cleaned, flags=re.IGNORECASE)
+            return (orig, cleaned[m.end():].strip() if m else nf[idx + len(nw):].strip())
+    return None
+
+def match_sleep_word(text: str) -> str | None:
+    norm = _norm_wake_text(text)
+    if not norm or len(norm) > 14:
+        return None
+    if norm in _SLEEP_EXACT_WORDS:
+        return norm
+    for w in _SLEEP_SUFFIXES:
+        if norm.endswith(w) and len(norm) <= len(w) + 4:
+            return w
+    return None
+
 VALID_LIVE_MODELS = (
     "gemini-3.1-flash-live-preview",
     "gemini-2.5-flash-native-audio-latest",
@@ -120,6 +247,63 @@ _CAPABILITY_RE = re.compile(
     re.IGNORECASE,
 )
 _BYSTANDER_HINT_RE = re.compile(r"(兄弟们|家人们|大家看|观众|弹幕|喂.*听得到|晚上吃啥|几点吃饭|待会儿再聊)", re.IGNORECASE)
+
+def _match_local_ui_control(text: str) -> tuple[str, dict[str, Any]] | None:
+    t = (text or "").strip()
+    if not t:
+        return None
+    if re.search(r"(打开|开启|恢复).{0,4}(语音播报|播报|朗读|语音回复|声音)|^(开声|读出来|说话吧)$", t):
+        return ("voice.set_tts", {"enabled": True})
+    if re.search(r"(关闭|关掉|停止).{0,4}(语音播报|播报|朗读|语音回复|声音)|^(静音|仅文字|只看文字|闭嘴|别说话|别读了)$", t):
+        return ("voice.set_tts", {"enabled": False})
+    if re.search(r"(关闭|关掉|暂停|停止).{0,4}(语音|麦克风|监听|听写)|^(闭麦|先休息|暂停语音)$", t):
+        return ("voice.stop", {})
+    if re.search(r"(浅色|亮色|白色|白天|日间|light\s*mode)", t, re.I) and re.search(r"(界面|主题|模式|背景|颜色|调成|切|换|变|light)", t, re.I):
+        return ("ui.set_theme", {"theme": "light"})
+    if re.search(r"(深色|暗色|黑色|夜间|黑夜|dark\s*mode)", t, re.I) and re.search(r"(界面|主题|模式|背景|颜色|调成|切|换|变|dark)", t, re.I):
+        return ("ui.set_theme", {"theme": "dark"})
+    if re.search(r"(跟随系统|系统主题|system\s*theme)", t, re.I):
+        return ("ui.set_theme", {"theme": "system"})
+    if re.search(r"(打开|开启|进入|看下|看看).{0,4}(设置|偏好|配置)", t):
+        return ("ui.toggle_panel", {"panel": "settings", "open": True})
+    if re.search(r"(关闭|关掉|退出).{0,4}(设置|偏好|配置)", t):
+        return ("ui.toggle_panel", {"panel": "settings", "open": False})
+    if re.search(r"(打开|开启|进入|看下|看看).{0,4}(进化控制台|自进化|进化面板)", t):
+        return ("ui.toggle_panel", {"panel": "evolution", "open": True})
+    if re.search(r"(关闭|关掉|退出).{0,4}(进化控制台|自进化|进化面板)", t):
+        return ("ui.toggle_panel", {"panel": "evolution", "open": False})
+    if re.search(r"(打开|展开|显示).{0,4}(侧边栏|历史列表|会话列表)", t):
+        return ("ui.toggle_panel", {"panel": "sidebar", "open": True})
+    if re.search(r"(关闭|关掉|收起|隐藏).{0,4}(侧边栏|历史列表|会话列表)", t):
+        return ("ui.toggle_panel", {"panel": "sidebar", "open": False})
+    if re.search(r"(收起|折叠|隐藏|关掉).{0,4}(右侧|右边|右栏|工作台)", t):
+        return ("ui.set_layout", {"rightPaneCollapsed": True})
+    if re.search(r"(展开|打开|显示).{0,4}(右侧|右边|右栏|工作台)", t):
+        return ("ui.set_layout", {"rightPaneCollapsed": False})
+    if re.search(r"(打开|切到|切换).{0,4}(网页伴侣|Gemini\s*网页)", t, re.I):
+        return ("ui.set_left_view", {"mode": "gemini_web"})
+    if re.search(r"(关闭|关掉|退出).{0,4}(网页伴侣|Gemini\s*网页)|(回到|切回).{0,4}(统一对话|主对话)", t, re.I):
+        return ("ui.set_left_view", {"mode": "unified"})
+    return None
+    if re.search(r"(浅色|亮色|白色|白天|日间|light\s*mode|light\s*theme)", t, re.IGNORECASE) and re.search(r"(界面|主题|模式|背景|颜色|调成|切|换|变|light)", t, re.IGNORECASE):
+        return ("ui.set_theme", {"theme": "light"})
+    if re.search(r"(深色|暗色|黑色|夜间|黑夜|dark\s*mode|dark\s*theme)", t, re.IGNORECASE) and re.search(r"(界面|主题|模式|背景|颜色|调成|切|换|变|dark)", t, re.IGNORECASE):
+        return ("ui.set_theme", {"theme": "dark"})
+    if re.search(r"(跟随系统|系统主题|system\s*theme)", t, re.IGNORECASE):
+        return ("ui.set_theme", {"theme": "system"})
+    if re.search(r"(打开|开启|进入|看下|看看).{0,4}(设置|偏好|配置)", t):
+        return ("ui.toggle_panel", {"panel": "settings", "open": True})
+    if re.search(r"(关闭|关掉|退出).{0,4}(设置|偏好|配置)", t):
+        return ("ui.toggle_panel", {"panel": "settings", "open": False})
+    if re.search(r"(打开|开启|进入|看下|看看).{0,4}(进化控制台|自进化|进化面板)", t):
+        return ("ui.toggle_panel", {"panel": "evolution", "open": True})
+    if re.search(r"(关闭|关掉|退出).{0,4}(进化控制台|自进化|进化面板)", t):
+        return ("ui.toggle_panel", {"panel": "evolution", "open": False})
+    if re.search(r"(收起|折叠|隐藏|关掉).{0,4}(右侧|右边|右栏|工作台)", t):
+        return ("ui.set_layout", {"rightPaneCollapsed": True})
+    if re.search(r"(展开|打开|显示).{0,4}(右侧|右边|右栏|工作台)", t):
+        return ("ui.set_layout", {"rightPaneCollapsed": False})
+    return None
 
 
 def _pcm16_to_wav_bytes(pcm_bytes: bytes, sample_rate: int = 16000) -> bytes:
@@ -299,7 +483,7 @@ class VoiceRealtimeEngine:
     def get_settings(self) -> dict[str, Any]:
         c = self._cfg()
         keys, _ = _get_all_gemini_keys_and_base(self.config_store)
-        engine = str(c.get("engine") or "gemini_live").strip()
+        engine = str(c.get("engine") or "fusion_auto").strip()
         if engine not in VALID_ENGINES:
             engine = "fusion_auto"
         listen_mode = str(c.get("listenMode") or "always_on").strip()
@@ -319,6 +503,10 @@ class VoiceRealtimeEngine:
             "hasGeminiKey": bool(keys),
             "keyCount": len(keys),
             "voiceprintThreshold": float(c.get("voiceprintThreshold") or 0.44),
+            "wakeWordEnabled": bool(c.get("wakeWordEnabled", True)),
+            "wakePreset": str(c.get("wakePreset") or DEFAULT_WAKE_PRESET),
+            "wakeWords": [str(w).strip() for w in (c.get("wakeWords") or DEFAULT_WAKE_WORDS) if str(w).strip()] or list(DEFAULT_WAKE_WORDS),
+            "wakeChimeEnabled": bool(c.get("wakeChimeEnabled", True)),
         }
 
     async def update_settings(self, patch: dict[str, Any]) -> dict[str, Any]:
@@ -337,6 +525,28 @@ class VoiceRealtimeEngine:
             clean["useDecisionGate"] = bool(patch["useDecisionGate"])
         if "visionFeedEnabled" in patch:
             clean["visionFeedEnabled"] = bool(patch["visionFeedEnabled"])
+        if "wakeWordEnabled" in patch:
+            clean["wakeWordEnabled"] = bool(patch["wakeWordEnabled"])
+        if "wakeChimeEnabled" in patch:
+            clean["wakeChimeEnabled"] = bool(patch["wakeChimeEnabled"])
+        if "wakePreset" in patch:
+            preset = str(patch["wakePreset"] or "").strip().lower()
+            if preset in WAKE_WORD_PRESETS:
+                clean["wakePreset"] = preset
+                if "wakeWords" not in patch:
+                    clean["wakeWords"] = list(WAKE_WORD_PRESETS[preset])
+            elif preset == "custom":
+                clean["wakePreset"] = "custom"
+        if "wakeWords" in patch:
+            raw_ww = patch["wakeWords"]
+            if isinstance(raw_ww, str):
+                ww = [x.strip() for x in re.split(r"[,，;；\n]+", raw_ww) if x.strip()]
+            elif isinstance(raw_ww, list):
+                ww = [str(x).strip() for x in raw_ww if str(x).strip()]
+            else:
+                ww = []
+            if ww:
+                clean["wakeWords"] = ww[:12]
         if clean:
             self.config_store.update({"voiceRealtime": clean})
         st = self.status()
@@ -344,12 +554,15 @@ class VoiceRealtimeEngine:
         return st
 
     def _model_paths(self) -> dict[str, Path]:
-        sv_dir = VOICE_MODELS_DIR / _SENSEVOICE_DIR_NAME
+        b = _bundled_voice_models_dir()
+        def _p(rel: str) -> Path:
+            u = VOICE_MODELS_DIR / rel
+            return u if u.is_file() else (b / rel if (b and (b / rel).is_file()) else u)
         return {
-            "vad": VOICE_MODELS_DIR / _SILERO_FILE,
-            "asr_model": sv_dir / "model.int8.onnx",
-            "asr_tokens": sv_dir / "tokens.txt",
-            "speaker": VOICE_MODELS_DIR / _SPEAKER_FILE,
+            "vad": _p(_SILERO_FILE),
+            "asr_model": _p(f"{_SENSEVOICE_DIR_NAME}/model.int8.onnx"),
+            "asr_tokens": _p(f"{_SENSEVOICE_DIR_NAME}/tokens.txt"),
+            "speaker": _p(_SPEAKER_FILE),
         }
 
     def local_models_status(self) -> dict[str, Any]:
@@ -369,6 +582,7 @@ class VoiceRealtimeEngine:
             "senseVoiceReady": asr_ok,
             "speakerModelReady": spk_ok,
             "allReady": sherpa_installed and vad_ok and asr_ok and spk_ok,
+            "bundled": bool((b := _bundled_voice_models_dir()) and (b / _SENSEVOICE_DIR_NAME / "model.int8.onnx").is_file()),
             "downloading": bool(self._download_state["downloading"]),
             "downloadStage": self._download_state["stage"],
             "downloadProgress": int(self._download_state["progress"]),
@@ -649,13 +863,16 @@ class VoiceRealtimeEngine:
         emotion = str(getattr(res, "emotion", "") or "").strip()
         return (text, emotion)
 
-    async def transcribe_pcm(self, pcm_bytes: bytes) -> tuple[str, str, str]:
+    async def transcribe_pcm(self, pcm_bytes: bytes, *, allow_cloud_fallback: bool = True) -> tuple[str, str, str]:
         """Return `(text, emotion, backend_used)` using local SenseVoice first, Gemini multimodal fallback second."""
         self._last_asr_error = ""
         if self._model_paths()["asr_model"].is_file():
             txt, emo = await asyncio.to_thread(self._transcribe_local_sync, pcm_bytes)
             return (txt, emo, "sensevoice_local" if txt else "sensevoice_empty")
 
+        if not allow_cloud_fallback:
+            self._last_asr_error = "本地语音模型尚未下载，当前模式已禁用云端转写回退。"
+            return ("", "", "local_model_missing")
         # Instant zero-download fallback using user's Gemini Flash-Lite multimodal audio understanding!
         keys, base = _get_all_gemini_keys_and_base(self.config_store)
         if not keys or len(pcm_bytes) < 3200:
@@ -781,6 +998,12 @@ class VoiceRealtimeEngine:
                 "source": "ptt_direct",
             }
 
+        if not _BYSTANDER_HINT_RE.search(text):
+            if _match_local_ui_control(text):
+                return {"decision": "execute", "confidence": 0.97, "route": "ui_control", "choice": "none", "source": "local_fast_ui"}
+            if _CAPABILITY_RE.search(text):
+                return {"decision": "execute", "confidence": 0.95, "route": "capability_qa", "choice": "none", "source": "local_fast_qa"}
+
         keys, base = _get_all_gemini_keys_and_base(self.config_store)
         key = keys[self._active_key_idx % len(keys)] if keys else ""
         if key and self.get_settings().get("useDecisionGate", True) and time.monotonic() >= self._decision_gate_disabled_until:
@@ -901,6 +1124,8 @@ class VoiceRealtimeEngine:
 
         if _STOP_RE.search(text) or _UNDO_RE.search(text) or _APPROVE_RE.search(text) or _REJECT_RE.search(text):
             return {"route": "steer_or_stop", "choice": choice}
+        if _match_local_ui_control(text):
+            return {"route": "ui_control", "choice": choice}
         if _CAPABILITY_RE.search(text):
             return {"route": "capability_qa", "choice": choice}
         if choice != "none" and self.voice_adapter.status().get("activeProposal"):
@@ -983,10 +1208,19 @@ class VoiceRealtimeEngine:
                 client_id="builtin:island",
             )
 
-        if re.search(r"(浅色|亮色|白色|白天|日间)", text) and re.search(r"(界面|主题|模式|背景|颜色|调成|切|换)", text):
-            return await self.voice_adapter.call_tool("gamecraft_app_control", {"action": "ui.set_theme", "payload": {"theme": "light"}}, client_name="GameCraft 内置语音", transport="ws", client_id="builtin:island")
-        if re.search(r"(深色|暗色|黑色|夜间|黑夜)", text) and re.search(r"(界面|主题|模式|背景|颜色|调成|切|换)", text):
-            return await self.voice_adapter.call_tool("gamecraft_app_control", {"action": "ui.set_theme", "payload": {"theme": "dark"}}, client_name="GameCraft 内置语音", transport="ws", client_id="builtin:island")
+        ws_sys_hit = self._match_local_workspace_or_system(text)
+        if ws_sys_hit:
+            t_name, t_params = ws_sys_hit
+            return await self.voice_adapter.call_tool(t_name, t_params, client_name="GameCraft 内置语音", transport="ws", client_id="builtin:island")
+
+        ui_hit = _match_local_ui_control(text)
+        if (route == "ui_control" or ui_hit) and ui_hit:
+            ui_action, ui_payload = ui_hit
+            if ui_action == "voice.set_tts":
+                en = bool(ui_payload.get("enabled"))
+                await self.update_settings({"ttsEnabled": en})
+                return {"ok": True, "mode": "sync", "spokenSummary": "已打开语音播报。" if en else "已切回仅文字静音模式。"}
+            return await self.voice_adapter.call_tool("gamecraft_voice_control_ui", {"action": ui_action, "payload": ui_payload}, client_name="GameCraft 内置语音", transport="ws", client_id="builtin:island")
 
         if route == "tune_live":
             return await self.voice_adapter.call_tool(
@@ -1176,6 +1410,22 @@ class VoiceRealtimeEngine:
     # ------------------------------------------------------------------
     # WebSocket Live Session Runner (`fusion_auto` | `local_hybrid` | `gemini_live`)
     # ------------------------------------------------------------------
+    async def probe_wake_pcm(self, pcm16: bytes) -> dict[str, Any]:
+        if not pcm16 or len(pcm16) < 4800:
+            return {"ok": True, "text": "", "woke": False, "wakeWord": "", "remainder": ""}
+        allow_fb = bool(self.get_settings().get("wakeCloudFallback", False))
+        text, _, backend = await self.transcribe_pcm(pcm16, allow_cloud_fallback=allow_fb)
+        clean = (text or "").strip()
+        wm = match_wake_word(clean, self.get_settings().get("wakeWords")) if clean else None
+        return {"ok": True, "text": clean, "woke": bool(wm), "wakeWord": wm[0] if wm else "", "remainder": wm[1] if wm else "", "asrBackend": backend, "cloudFallback": allow_fb}
+
+    async def onboarding_listen_pcm(self, pcm16: bytes, *, phase: str = "pick_name", expected_name: str = "") -> dict[str, Any]:
+        if not pcm16 or len(pcm16) < 4800:
+            return {"ok": True, **parse_onboarding_intent("", phase=phase, expected_name=expected_name)}
+        allow_fb = bool(self.get_settings().get("onboardingCloudFallback", False))
+        text, _, backend = await self.transcribe_pcm(pcm16, allow_cloud_fallback=allow_fb)
+        return {"ok": True, "asrBackend": backend, "cloudFallback": allow_fb, **parse_onboarding_intent(text or "", phase=phase, expected_name=expected_name)}
+
     async def handle_live_websocket(self, websocket: Any) -> None:
         await websocket.accept()
         self._active_sessions += 1
@@ -1208,7 +1458,82 @@ class VoiceRealtimeEngine:
                 self._hot_until = 0.0
             await self._emit_ui({"type": "voice_live_status", "live": self.status()})
 
+    @staticmethod
+    def _match_local_workspace_or_system(text: str) -> tuple[str, dict[str, Any]] | None:
+        t = (text or "").strip()
+        if not t:
+            return None
+        if re.search(r"(检查更新|有没有新版本|检测更新|软件更新|查一下更新)", t):
+            return ("gamecraft_voice_system", {"action": "updater_check"})
+        if re.search(r"(开始更新|下载更新|应用更新|升级软件)", t):
+            return ("gamecraft_voice_system", {"action": "updater_apply"})
+        if re.search(r"(重启更新|重启完成更新)", t):
+            return ("gamecraft_voice_system", {"action": "updater_restart"})
+        if re.search(r"(最快节点|最快的节点|自动切节点|测速并切换)", t):
+            return ("gamecraft_voice_system", {"action": "proxy_fastest"})
+        if re.search(r"(代理测速|节点测速|测一下延迟|测速节点)", t):
+            return ("gamecraft_voice_system", {"action": "proxy_test_delay"})
+        m_node = re.search(r"(?:切换|切到|换到|改用)\s*(?:代理)?节点(?:到|为)?\s*([^\s，。,.!?！？]{1,30})", t)
+        if m_node:
+            return ("gamecraft_voice_system", {"action": "proxy_select", "node": m_node.group(1).strip()})
+        if re.search(r"(代理状态|当前节点|看看代理|代理节点列表)", t):
+            return ("gamecraft_voice_system", {"action": "proxy_nodes" if "列表" in t else "proxy_status"})
+        if re.search(r"(脚本质检|检查脚本|静态检查|selene)", t, re.I):
+            return ("gamecraft_voice_workspace", {"action": "qa_scripts"})
+        if re.search(r"(模型预检|检查模型|3d\s*质检|模型质检)", t, re.I):
+            return ("gamecraft_voice_workspace", {"action": "qa_model"})
+        if re.search(r"(安全压测|防外挂|安全检查|安全质检)", t):
+            return ("gamecraft_voice_workspace", {"action": "qa_security"})
+        if re.search(r"(ui\s*质检|检查\s*ui|多屏质检|屏幕适配检查)", t, re.I):
+            return ("gamecraft_voice_workspace", {"action": "qa_ui"})
+        if re.search(r"(回档|恢复检查点|恢复存档|回到上一个检查点)", t):
+            return ("gamecraft_voice_workspace", {"action": "restore_checkpoint"})
+        if re.search(r"(保存检查点|创建检查点|打个存档|保存存档点)", t):
+            return ("gamecraft_voice_workspace", {"action": "create_checkpoint"})
+        if re.search(r"(查看检查点|检查点列表|有哪些存档)", t):
+            return ("gamecraft_voice_workspace", {"action": "list_checkpoints"})
+        m_proj = re.search(r"(?:切换|打开|换到)\s*项目(?:到|为)?\s*([^\s，。,.!?！？]{1,40})", t)
+        if m_proj:
+            return ("gamecraft_voice_workspace", {"action": "switch_project", "query": m_proj.group(1).strip()})
+        if re.search(r"(项目列表|有哪些项目)", t):
+            return ("gamecraft_voice_workspace", {"action": "list_projects"})
+        if re.search(r"(新建会话|开个新对话|创建新会话)", t):
+            return ("gamecraft_voice_workspace", {"action": "create_session"})
+        m_sess = re.search(r"(?:切换|回到)\s*会话(?:到|为)?\s*([^\s，。,.!?！？]{1,40})", t)
+        if m_sess:
+            return ("gamecraft_voice_workspace", {"action": "switch_session", "query": m_sess.group(1).strip()})
+        if re.search(r"(会话列表|有哪些会话)", t):
+            return ("gamecraft_voice_workspace", {"action": "list_sessions"})
+        if re.search(r"(取消全部|停止全部|清空).{0,4}(worker|后台任务)", t, re.I):
+            return ("gamecraft_voice_workspace", {"action": "cancel_all_workers"})
+        if re.search(r"(查看|列出|看看).{0,4}(worker|后台任务)", t, re.I):
+            return ("gamecraft_voice_workspace", {"action": "list_workers"})
+        if re.search(r"(规则列表|查看规则|有哪些规则)", t):
+            return ("gamecraft_voice_workspace", {"action": "list_rules"})
+        if re.search(r"(查看知识库|知识库状态)", t):
+            return ("gamecraft_voice_workspace", {"action": "get_knowledge"})
+        if re.search(r"(当前模型|什么模型|当前引擎)", t):
+            return ("gamecraft_voice_system", {"action": "model_status"})
+        if re.search(r"(开启|打开|启动).{0,4}(mcp|外网)?隧道", t, re.I):
+            return ("gamecraft_voice_system", {"action": "mcp_start_tunnel"})
+        if re.search(r"(关闭|停止).{0,4}(mcp|外网)?隧道", t, re.I):
+            return ("gamecraft_voice_system", {"action": "mcp_stop_tunnel"})
+        if re.search(r"(mcp状态|隧道状态)", t, re.I):
+            return ("gamecraft_voice_system", {"action": "mcp_status"})
+        return None
+
     def _parse_director_voice_command(self, text: str, *, strict: bool = False) -> dict[str, Any]:
+        t_bm = (text or "").strip()
+        if re.search(r"(保存|存下|记住).{0,12}机位", t_bm):
+            ms = re.search(r"([1-6])\s*号", t_bm)
+            ml = re.search(r"(?:叫|命名为|为)\s*([^\s，。,.!?！？]{1,20})", t_bm)
+            return {"bookmark_action": "save", **({"bookmark_slot": int(ms.group(1))} if ms else {}), **({"bookmark_label": ml.group(1)} if ml else {})}
+        if re.search(r"(切到|切换|回到|飞到|看).{0,6}机位", t_bm) or re.search(r"([1-6])\s*号机位", t_bm):
+            ms = re.search(r"([1-6])\s*号", t_bm)
+            ml = re.search(r"(?:切到|回到|飞到)\s*([^\s，。,.!?！？0-9]{1,20})机位", t_bm)
+            return {"bookmark_action": "goto", **({"bookmark_slot": int(ms.group(1))} if ms else {}), **({"bookmark_label": ml.group(1)} if ml else {})}
+        if re.search(r"(有哪些机位|机位列表|查看机位)", t_bm):
+            return {"bookmark_action": "list"}
         """Parse director-grade camera, live-stream, zen-mode, map-locate & anatomical-region voice commands."""
         t = (text or "").strip()
         tl = t.lower()
@@ -1407,14 +1732,17 @@ class VoiceRealtimeEngine:
                 "parameters": {"type": "object", "properties": {"reason": {"type": "string"}}},
             }
         )
+        _reg = getattr(self, "engine_registry", None) or getattr(getattr(self, "voice_adapter", None), "engine_registry", None)
+        _eng = _reg.get_active() if _reg is not None else None
+        _eng_label = (_eng.display_name if _eng is not None else "3D 游戏引擎")
         system_inst = (
-            "你是 GameCraft 的原生实时游戏开发语音搭档，正在陪伴用户边看实时 3D 实机画面边开发 Roblox/3D 游戏。\n"
+            f"你是 GameCraft 的原生实时游戏开发语音搭档，正在陪伴用户边看实时 3D 实机画面边开发 {_eng_label} 项目。\n"
             "【核心纪律】：\n"
             "1. 默认零模式防打扰：如果你听到用户在打电话、和旁人聊天、或对着观众解说（哪怕提到游戏词汇），立刻静默调用 `voice_noop_ignore`，绝对不要出声打断。\n"
             "2. 用户说出模糊感觉（如不够梦幻、太冷清、想加好玩互动）时，先调用 `gamecraft_voice_explore_intent` 在画布铺出 A/B/C 方案，用 1~2 句自然口语引导用户边看边挑。\n"
             "3. 用户要调光影、改大小、切视图、急停、撤回或确认时，直接调对应 `gamecraft_voice_*` 工具；口播回复严格控制在 1~2 句轻松自然的中文，绝不念文件路径、代码或 JSON。\n"
             "4. 当用户要找大地图里的建筑/部件（如“酒馆里的吧台”）、建模切部位（“开始制作腿部细节/看头部/看背面”）、荧光轮廓选区（“圈出这个/扩大一圈/把1和2合并/清除选区”）、回到刚才那个，或指挥镜头旋转/推拉/360度环绕/进禅模式时，直接调用 `gamecraft_voice_direct_view` 对应参数完成丝滑运镜与选区。"
-            "\n5. 你同时也是 MyCraft 的语音总管：当用户要求操控本软件界面（切换深浅主题 ui.set_theme、瞬间改色调/字体/圆角样式外挂 ui.apply_overlay、开关/删除样式外挂、调整分栏布局 ui.set_layout、开关设置/进化控制台/侧边栏/切换视图/刷新）时，直接调用 `mycraft_voice_control_ui` 实现毫秒级免刷新生效；当用户要求扫描本机模型、授权自进化、改造/升级本软件自身功能或界面、确认/取消升级方案、或撤回上一次自进化改动时，直接调用 `mycraft_voice_evolve`。"
+            "\n5. 你同时也是 MyCraft 的语音总管：当用户要求操控本软件界面（切换深浅主题 ui.set_theme、瞬间改色调/字体/圆角样式外挂 ui.apply_overlay、开关/删除样式外挂、调整分栏布局 ui.set_layout、开关设置/进化控制台/侧边栏/切换视图/刷新）时，直接调用 `gamecraft_voice_control_ui` 实现毫秒级免刷新生效；当用户要求扫描本机模型、授权自进化、改造/升级本软件自身功能或界面、确认/取消升级方案、或撤回上一次自进化改动时，直接调用 `gamecraft_voice_evolve`。\n6. 当用户要求切换项目/会话、创建或回档检查点、执行脚本/3D模型/防外挂安全/多屏UI质检、管理后台 Worker 或增删改规则库/知识库时，直接调用 `gamecraft_voice_workspace`；当用户要求检查/下载/重启软件更新、代理测速或切节点、切换 AI 模型引擎、开关 MCP 外网隧道或中断全部后台操作时，直接调用 `gamecraft_voice_system`。"
         )
         return fn_decls, system_inst
 
@@ -1445,7 +1773,7 @@ class VoiceRealtimeEngine:
                 "generationConfig": {"responseModalities": ["AUDIO"]},
                 "inputAudioTranscription": {},
                 "outputAudioTranscription": {},
-                "systemInstruction": {"parts": [{"text": system_inst}]},
+                "systemInstruction": {"parts": [{"text": system_inst + (("\n\n[跨助手交接上下文]\n" + _h) if (_h := ((getattr(self.voice_adapter, "build_handoff_packet", lambda **_: {})(for_agent="builtin").get("summaryText")) or "")) else "")}]},
                 "tools": [{"functionDeclarations": fn_decls}],
             }
         }
@@ -1800,6 +2128,9 @@ class VoiceRealtimeEngine:
                 await send_ws({"type": "interrupted"})
             in_tr = sc.get("inputTranscription")
             if isinstance(in_tr, dict) and in_tr.get("text"):
+                _slp = match_sleep_word(str(in_tr.get("text") or ""))
+                if _slp and self.get_settings().get("wakeWordEnabled", True):
+                    await send_ws({"type": "sleep_triggered", "reason": "voice_sleep_word", "phrase": _slp})
                 await send_ws(
                     {
                         "type": "transcript",
@@ -2045,6 +2376,28 @@ class VoiceRealtimeEngine:
                 await self._emit_ui({"type": "voice_live_status", "live": self.status()})
                 return
 
+            if self._gate_state == "guarding" and settings.get("wakeWordEnabled", True) and not force_addressed:
+                wm = match_wake_word(clean, settings.get("wakeWords"))
+                if not wm:
+                    self._last_transcript["decision"] = "ignore"
+                    self._last_transcript["gateSource"] = "wake_standby"
+                    await _send({"type": "transcript", **self._last_transcript, "reason": "待机守卫"})
+                    await self._emit_ui({"type": "voice_live_status", "live": self.status()})
+                    return
+                matched_w, remainder = wm
+                await _send({"type": "wake_triggered", "wakeWord": matched_w, "remainder": remainder})
+                if not remainder:
+                    if not await _open_hot_live(opening_utterance="", opening_pcm=b""):
+                        await _set_gate("hot_duplex", _hot_window_for_model(settings.get("liveModel", "")))
+                    await _send({"type": "reply", "spokenSummary": "我在听，请说…", "decision": "execute"})
+                    return
+                clean, force_addressed = remainder, True
+            elif self._gate_state == "hot_duplex" and settings.get("wakeWordEnabled", True):
+                slp = match_sleep_word(clean)
+                if slp:
+                    await _send({"type": "sleep_triggered", "reason": "voice_sleep_word", "phrase": slp})
+                    await _close_hot_live("voice_sleep_word")
+                    return
             verdict = await self.evaluate_ambient_gate(clean, emotion=emotion, force_addressed=force_addressed)
             decision = verdict["decision"]
             self._last_transcript["decision"] = decision

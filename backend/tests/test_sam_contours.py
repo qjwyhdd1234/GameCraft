@@ -39,8 +39,18 @@ def _make_scene_image(path: pathlib.Path) -> pathlib.Path:
 
 
 class TestSamAndStudioRayGridContours(unittest.TestCase):
+    def test_sam_status_when_weights_missing(self) -> None:
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as td:
+            with patch("gas.engines.sam_engine._resolve_sam_model_dir", return_value=pathlib.Path(td)):
+                st = get_sam_status()
+                self.assertFalse(st["weightsReady"])
+                self.assertFalse(st["ready"])
+
     def test_sam_status_and_interactive_refine(self) -> None:
         st = get_sam_status()
+        if not st.get("weightsReady"):
+            self.skipTest("MobileSAM ONNX weights not pre-downloaded in clean environment")
         self.assertTrue(st["onnxruntimeInstalled"])
         self.assertTrue(st["weightsReady"])
         self.assertTrue(st["ready"])
@@ -162,6 +172,8 @@ class TestSamAndStudioRayGridContours(unittest.TestCase):
                 self.assertEqual(r_st.status_code, 200)
                 body = r_st.json()
                 self.assertTrue(body["ok"])
+                if not body.get("weightsReady"):
+                    self.skipTest("MobileSAM ONNX weights not pre-downloaded in clean environment")
                 self.assertTrue(body["ready"])
 
                 # Upload a synthetic image, run local SAM decompose, pick, then refine with +/- points

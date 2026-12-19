@@ -48,7 +48,8 @@ from .models import (
     run_local_cli_turn,
 )
 from .rules import RulesStore
-from .telemetry import TurnMetricsAccumulator
+from .runtime_policy import ReadOnlyToolCache, RuntimePolicyStore, prune_paired_tool_messages
+from .telemetry import AgentUsageLedger, TurnMetricsAccumulator
 from .tools import READ_ONLY_TOOL_NAMES, TOOL_SCHEMAS, LocalToolExecutor, _safe_project_path, get_tool_schemas
 from .feature_builder import (
     archive_step_proof,
@@ -520,6 +521,13 @@ class AgentOrchestrator:
         self.checkpoints = CheckpointManager(db, studio_bridge)
         self.rules_store = RulesStore()
         self._cli_session_state: dict[str, dict[str, Any]] = {}
+        _data_dir = getattr(config_store, 'path', None)
+        _base_data = _data_dir.parent if isinstance(_data_dir, Path) else Path.home() / '.gamecraft'
+        from ..config import bundle_root as _bundle_root
+        _repo_pol = _bundle_root() / 'evolution' / 'agent_runtime_policy.json'
+        self.policy_store = RuntimePolicyStore(_base_data, repo_policy_path=_repo_pol)
+        self.usage_ledger = AgentUsageLedger(_base_data)
+        self._ro_cache = ReadOnlyToolCache()
 
     def _last_session_input_tokens(self, session_id: str) -> int:
         try:
@@ -709,7 +717,8 @@ class AgentOrchestrator:
             return str(res.get("text") or "")
 
         read_only = mode in ("plan", "ask")
-        step_budget = max(4, min(32, int(max_steps or 16)))
+        _dp = self.policy_store.load()
+        step_budget = max(4, min(_dp.max_steps_per_turn, int(max_steps or _dp.max_steps_per_turn)))
         if provider == "gemini_api":
             return await self._run_gemini_loop(
                 api_keys=engine_cfg.get("geminiApiKeys") or [],
@@ -3049,6 +3058,16 @@ class AgentOrchestrator:
             pass
 
         turn_metrics = metrics_acc.finalize()
+        try:
+            _cstats = self._ro_cache.pop_turn_stats()
+            _pol = self.policy_store.load()
+            self.usage_ledger.record_turn(
+                turn_metrics, session_id=session_id, tool_calls=len(tool_events),
+                cache_hits=_cstats['hits'], cache_misses=_cstats['misses'],
+                policy_version=_pol.version,
+            )
+        except Exception:
+            pass
         thinking_joined = "\n".join(t.strip() for t in thinking_sink if t and t.strip()).strip()
         msg_meta: dict[str, Any] = {
             "metrics": turn_metrics,
@@ -3139,16 +3158,38 @@ class AgentOrchestrator:
         can_parallel = len(calls) > 1 and all(
             tname in READ_ONLY_TOOL_NAMES and tname != "ask_user" for _, tname, _ in calls
         )
+        _pol = self.policy_store.load()
+        _tok = getattr(executor, "_ro_cache_turn_token", None)
+        if not _tok:
+            _tok = f"{id(executor)}:{time.monotonic_ns()}"
+            try:
+                setattr(executor, "_ro_cache_turn_token", _tok)
+            except Exception:
+                pass
+        _cache_scope = f"{getattr(executor, 'project_root', '') or ''}::{_tok}"
+        _non_cacheable = frozenset({"ask_user", "read_image", "list_workers", "studio_scene_graph", "studio_capture_snapshot", "studio_audit_scene", "studio_evidence_packet"})
+
         async def _run_one(cid: str, tname: str, targs: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
             detail = _format_tool_detail(tname, targs)
             await emit({"type": "tool_start", "id": cid, "tool": tname, "detail": detail, "args": targs})
             tc0 = time.perf_counter()
-            try:
-                result = await executor.execute(tname, targs)
-                ok = bool(result.get("ok", True))
-            except Exception as exc:
-                result = {"ok": False, "error": str(exc)}
-                ok = False
+            is_ro = tname in READ_ONLY_TOOL_NAMES and tname not in _non_cacheable
+            cached = self._ro_cache.get(tname, targs, ttl_sec=_pol.read_only_cache_ttl_sec, scope=_cache_scope) if (is_ro and _pol.read_only_cache_enabled) else None
+            if cached is not None:
+                result, ok = cached, bool(cached.get("ok", True))
+            else:
+                try:
+                    result = await executor.execute(tname, targs)
+                    ok = bool(result.get("ok", True))
+                    if tname not in READ_ONLY_TOOL_NAMES:
+                        self._ro_cache.invalidate_all()
+                    elif is_ro and ok and _pol.read_only_cache_enabled:
+                        self._ro_cache.put(tname, targs, result, max_entries=_pol.read_only_cache_max_entries, scope=_cache_scope)
+                except Exception as exc:
+                    if tname not in READ_ONLY_TOOL_NAMES:
+                        self._ro_cache.invalidate_all()
+                    result = {"ok": False, "error": str(exc)}
+                    ok = False
             tdur = round(time.perf_counter() - tc0, 2)
             summary = json.dumps(result, ensure_ascii=False)[:240]
             ev_item: dict[str, Any] = {"tool": tname, "ok": ok, "detail": detail, "duration_sec": tdur, "summary": summary}
@@ -3164,29 +3205,37 @@ class AgentOrchestrator:
         return results
 
     @staticmethod
-    def _fold_old_tool_outputs(items: list[dict[str, Any]], *, protocol: str, start_idx: int, keep_recent: int = 6) -> None:
-        cutoff = len(items) - keep_recent
+    def _current_turn_tokens(metrics_acc: TurnMetricsAccumulator | None) -> int:
+        if metrics_acc is None:
+            return 0
+        return int(metrics_acc.uncached_in + metrics_acc.cache_read + metrics_acc.cache_write + metrics_acc.output)
+
+    @staticmethod
+    def _fold_old_tool_outputs(items: list[dict[str, Any]], *, protocol: str, start_idx: int, keep_recent: int = 6, fold_chars: int = 1600, preview_chars: int = 320) -> None:
+        cutoff = len(items) - max(0, int(keep_recent))
+        f_lim = max(1, int(fold_chars))
+        p_lim = max(1, int(preview_chars))
         if cutoff <= start_idx:
             return
         for idx in range(start_idx, cutoff):
             it = items[idx]
             if not isinstance(it, dict):
                 continue
-            if protocol == "openai" and it.get("role") == "tool" and isinstance(it.get("content"), str) and len(it["content"]) > 1600:
-                it["content"] = f"[已折叠较早工具输出] {it['content'][:320]}..."
-            elif protocol == "responses" and it.get("type") == "function_call_output" and isinstance(it.get("output"), str) and len(it["output"]) > 1600:
-                it["output"] = f"[已折叠较早工具输出] {it['output'][:320]}..."
+            if protocol == "openai" and it.get("role") == "tool" and isinstance(it.get("content"), str) and len(it["content"]) > f_lim:
+                it["content"] = f"[已折叠较早工具输出] {it['content'][:p_lim]}..."
+            elif protocol == "responses" and it.get("type") == "function_call_output" and isinstance(it.get("output"), str) and len(it["output"]) > f_lim:
+                it["output"] = f"[已折叠较早工具输出] {it['output'][:p_lim]}..."
             elif protocol == "anthropic" and it.get("role") == "user" and isinstance(it.get("content"), list):
                 for blk in it["content"]:
-                    if isinstance(blk, dict) and blk.get("type") == "tool_result" and isinstance(blk.get("content"), str) and len(blk["content"]) > 1600:
-                        blk["content"] = f"[已折叠较早工具输出] {blk['content'][:320]}..."
+                    if isinstance(blk, dict) and blk.get("type") == "tool_result" and isinstance(blk.get("content"), str) and len(blk["content"]) > f_lim:
+                        blk["content"] = f"[已折叠较早工具输出] {blk['content'][:p_lim]}..."
             elif protocol == "gemini" and it.get("role") == "user" and isinstance(it.get("parts"), list):
                 for pt in it["parts"]:
                     fr = pt.get("functionResponse") if isinstance(pt, dict) else None
                     if isinstance(fr, dict) and isinstance(fr.get("response"), dict):
                         raw = json.dumps(fr["response"], ensure_ascii=False)
-                        if len(raw) > 1600:
-                            fr["response"] = {"result": {"folded": True, "preview": raw[:320]}}
+                        if len(raw) > f_lim:
+                            fr["response"] = {"result": {"folded": True, "preview": raw[:p_lim]}}
 
     async def _run_gemini_loop(
         self,
@@ -3209,6 +3258,9 @@ class AgentOrchestrator:
         workflow_domain: str = "",
         micro_fast: bool = False,
     ) -> str:
+        _pol = self.policy_store.load()
+        model = _pol.resolve_model(model, read_only=read_only, micro_fast=micro_fast)
+        max_steps = min(max_steps, _pol.max_steps_per_turn)
         adapter = GeminiAPIAdapter(api_keys=api_keys, model=model, base_url=base_url)
         contents: list[dict[str, Any]] = []
         for msg in history:
@@ -3220,11 +3272,17 @@ class AgentOrchestrator:
         active_tools = get_tool_schemas(read_only=read_only, allow_studio=executor.allow_studio, workflow_domain=workflow_domain, micro_fast=micro_fast) or None
         final_text = ""
         completed_normally = False
+        budget_tripped = False
         loop_t0 = time.perf_counter()
         for _step in range(max_steps):
-            if _step >= 3:
-                self._fold_old_tool_outputs(contents, protocol="gemini", start_idx=tool_vision_start_idx)
-            resp = await adapter.generate(system_prompt=system_prompt, contents=contents, tools=active_tools)
+            _b_ok, _b_reason = _pol.check_turn_budget(_step + 1, self._current_turn_tokens(metrics_acc))
+            if not _b_ok:
+                budget_tripped = True
+                await emit({"type": "status", "text": f"⚠️ {_b_reason}，已熔断停止后续调用。"})
+                break
+            if _step > 0:
+                self._fold_old_tool_outputs(contents, protocol="gemini", start_idx=tool_vision_start_idx, keep_recent=_pol.keep_recent_messages, fold_chars=_pol.tool_output_fold_chars, preview_chars=_pol.tool_output_preview_chars)
+            resp = await adapter.generate(system_prompt=system_prompt, contents=contents, tools=active_tools, max_429_retries=_pol.max_429_retries)
             if metrics_acc is not None:
                 metrics_acc.add_usage(resp.get("usageMetadata"), source="gemini", model=model)
             # Extract optional thought parts from Gemini response
@@ -3254,13 +3312,16 @@ class AgentOrchestrator:
                 completed_normally = True
                 break
 
-            batch_g = [(f"gem_{_step}_{ci}", str(call["name"]), call.get("args") or {}) for ci, call in enumerate(calls)]
+            batch_g = [(str(call.get("id") or f"gem_{_step}_{ci}"), str(call["name"]), call.get("args") or {}) for ci, call in enumerate(calls)]
             res_g = await self._execute_tool_batch(batch_g, executor=executor, emit=emit, tool_events=tool_events)
             fn_responses: list[dict[str, Any]] = []
-            for (_, tname, _), result in zip(batch_g, res_g):
+            for call, (_, tname, _), result in zip(calls, batch_g, res_g):
                 res_json = json.dumps(result, ensure_ascii=False)
                 gem_res: Any = {"truncated": True, "preview": res_json[:8000]} if len(res_json) > 8000 else result
-                fn_responses.append({"functionResponse": {"name": tname, "response": {"result": gem_res}}})
+                fr_obj: dict[str, Any] = {"name": tname, "response": {"result": gem_res}}
+                if call.get("id"):
+                    fr_obj["id"] = str(call["id"])
+                fn_responses.append({"functionResponse": fr_obj})
             vision_imgs = executor.pop_pending_vision_images()
             if vision_imgs:
                 labels = "、".join(lbl for _, lbl in vision_imgs)
@@ -3294,6 +3355,8 @@ class AgentOrchestrator:
                 _prune_tool_vision_images(contents, protocol="gemini", start_idx=tool_vision_start_idx, keep_latest=2)
         if not completed_normally:
             executor.loop_exhausted = True
+            if budget_tripped or not _pol.check_turn_budget(max_steps + 1, self._current_turn_tokens(metrics_acc))[0]:
+                return final_text
             await emit({"type": "status", "text": f"已达工具步数上限（{max_steps} 步），正在客观汇总已落地改动…"})
             try:
                 contents.append(
@@ -3306,7 +3369,7 @@ class AgentOrchestrator:
                         ],
                     }
                 )
-                wrap_resp = await adapter.generate(system_prompt=system_prompt, contents=contents, tools=None)
+                wrap_resp = await adapter.generate(system_prompt=system_prompt, contents=contents, tools=None, max_429_retries=_pol.max_429_retries)
                 if metrics_acc is not None:
                     metrics_acc.add_usage(wrap_resp.get("usageMetadata"), source="gemini", model=model)
                 wtxt, _, _ = parse_gemini_response(wrap_resp)
@@ -3338,6 +3401,9 @@ class AgentOrchestrator:
         workflow_domain: str = "",
         micro_fast: bool = False,
     ) -> str:
+        _pol = self.policy_store.load()
+        model = _pol.resolve_model(model, read_only=read_only, micro_fast=micro_fast)
+        max_steps = min(max_steps, _pol.max_steps_per_turn)
         adapter = OpenAICompatAdapter(api_key=api_key, base_url=base_url, model=model)
         messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
         for msg in history:
@@ -3348,11 +3414,17 @@ class AgentOrchestrator:
         active_tools = get_tool_schemas(read_only=read_only, allow_studio=executor.allow_studio, workflow_domain=workflow_domain, micro_fast=micro_fast) or None
         final_text = ""
         completed_normally = False
+        budget_tripped = False
         loop_t0 = time.perf_counter()
         for _step in range(max_steps):
-            if _step >= 3:
-                self._fold_old_tool_outputs(messages, protocol="openai", start_idx=tool_vision_start_idx)
-            resp = await adapter.chat(messages=messages, tools=active_tools)
+            _b_ok, _b_reason = _pol.check_turn_budget(_step + 1, self._current_turn_tokens(metrics_acc))
+            if not _b_ok:
+                budget_tripped = True
+                await emit({"type": "status", "text": f"⚠️ {_b_reason}，已熔断停止后续调用。"})
+                break
+            if _step > 0:
+                self._fold_old_tool_outputs(messages, protocol="openai", start_idx=tool_vision_start_idx, keep_recent=_pol.keep_recent_messages, fold_chars=_pol.tool_output_fold_chars, preview_chars=_pol.tool_output_preview_chars)
+            resp = await adapter.chat(messages=messages, tools=active_tools, max_429_retries=_pol.max_429_retries)
             if metrics_acc is not None:
                 metrics_acc.add_usage(resp.get("usage"), source="openai", model=str(resp.get("model") or model))
             choice = (resp.get("choices") or [{}])[0]
@@ -3426,6 +3498,8 @@ class AgentOrchestrator:
                 messages.append({"role": "user", "content": self.steer_broker.format_injection(notes)})
         if not completed_normally:
             executor.loop_exhausted = True
+            if budget_tripped or not _pol.check_turn_budget(max_steps + 1, self._current_turn_tokens(metrics_acc))[0]:
+                return final_text
             await emit({"type": "status", "text": f"已达工具步数上限（{max_steps} 步），正在客观汇总已落地改动…"})
             try:
                 messages.append(
@@ -3434,7 +3508,7 @@ class AgentOrchestrator:
                         "content": "本轮工具调用步数已用尽。请停止调用工具，仅如实汇报【已实际写入落地的改动】与【尚未执行的部分】，严禁把未执行的计划说成已完成。",
                     }
                 )
-                wrap_resp = await adapter.chat(messages=messages, tools=None)
+                wrap_resp = await adapter.chat(messages=messages, tools=None, max_429_retries=_pol.max_429_retries)
                 if metrics_acc is not None:
                     metrics_acc.add_usage(wrap_resp.get("usage"), source="openai", model=str(wrap_resp.get("model") or model))
                 wtxt = str((((wrap_resp.get("choices") or [{}])[0].get("message") or {}).get("content") or "")).strip()
@@ -3466,6 +3540,9 @@ class AgentOrchestrator:
         workflow_domain: str = "",
         micro_fast: bool = False,
     ) -> str:
+        _pol = self.policy_store.load()
+        model = _pol.resolve_model(model, read_only=read_only, micro_fast=micro_fast)
+        max_steps = min(max_steps, _pol.max_steps_per_turn)
         adapter = OpenAIResponsesAdapter(api_key=api_key, base_url=base_url, model=model)
         input_items: list[dict[str, Any]] = []
         for msg in history:
@@ -3478,10 +3555,16 @@ class AgentOrchestrator:
         active_tools = get_tool_schemas(read_only=read_only, allow_studio=executor.allow_studio, workflow_domain=workflow_domain, micro_fast=micro_fast) or None
         final_text = ""
         completed_normally = False
+        budget_tripped = False
         loop_t0 = time.perf_counter()
         for _step in range(max_steps):
-            if _step >= 3:
-                self._fold_old_tool_outputs(input_items, protocol="responses", start_idx=tool_vision_start_idx)
+            _b_ok, _b_reason = _pol.check_turn_budget(_step + 1, self._current_turn_tokens(metrics_acc))
+            if not _b_ok:
+                budget_tripped = True
+                await emit({"type": "status", "text": f"⚠️ {_b_reason}，已熔断停止后续调用。"})
+                break
+            if _step > 0:
+                self._fold_old_tool_outputs(input_items, protocol="responses", start_idx=tool_vision_start_idx, keep_recent=_pol.keep_recent_messages, fold_chars=_pol.tool_output_fold_chars, preview_chars=_pol.tool_output_preview_chars)
             streamed_any = False
 
             async def _on_resp_text(delta: str) -> None:
@@ -3507,6 +3590,7 @@ class AgentOrchestrator:
                     prompt_cache_key=f"dc_{session_id[:28]}" if session_id else "",
                     on_text_delta=_on_resp_text,
                     on_thinking_delta=_on_resp_think,
+                    max_429_retries=_pol.max_429_retries,
                 )
             except LookupError:
                 if _step == 0:
@@ -3546,7 +3630,14 @@ class AgentOrchestrator:
                     if not isinstance(oi, dict):
                         continue
                     oitype = oi.get("type")
-                    if oitype == "function_call":
+                    if oitype == "reasoning":
+                        r_item: dict[str, Any] = {"type": "reasoning", "summary": oi.get("summary") or []}
+                        if oi.get("id"):
+                            r_item["id"] = str(oi["id"])
+                        if oi.get("encrypted_content"):
+                            r_item["encrypted_content"] = oi["encrypted_content"]
+                        input_items.append(r_item)
+                    elif oitype == "function_call":
                         input_items.append(
                             {
                                 "type": "function_call",
@@ -3626,6 +3717,8 @@ class AgentOrchestrator:
                 )
         if not completed_normally:
             executor.loop_exhausted = True
+            if budget_tripped or not _pol.check_turn_budget(max_steps + 1, self._current_turn_tokens(metrics_acc))[0]:
+                return final_text
             await emit({"type": "status", "text": f"已达工具步数上限（{max_steps} 步），正在客观汇总已落地改动…"})
             try:
                 input_items.append(
@@ -3661,6 +3754,7 @@ class AgentOrchestrator:
                     prompt_cache_key=f"dc_{session_id[:28]}" if session_id else "",
                     on_text_delta=_on_wrap_resp_text,
                     on_thinking_delta=_on_wrap_resp_think,
+                    max_429_retries=_pol.max_429_retries,
                 )
                 if metrics_acc is not None:
                     metrics_acc.add_usage(wrap_resp.get("usage"), source="openai", model=str(wrap_resp.get("model") or model))
@@ -3695,6 +3789,9 @@ class AgentOrchestrator:
         workflow_domain: str = "",
         micro_fast: bool = False,
     ) -> str:
+        _pol = self.policy_store.load()
+        model = _pol.resolve_model(model, read_only=read_only, micro_fast=micro_fast)
+        max_steps = min(max_steps, _pol.max_steps_per_turn)
         adapter = AnthropicAPIAdapter(api_key=api_key, base_url=base_url, model=model)
         messages: list[dict[str, Any]] = []
 
@@ -3723,8 +3820,16 @@ class AgentOrchestrator:
         active_tools = get_tool_schemas(read_only=read_only, allow_studio=executor.allow_studio, workflow_domain=workflow_domain, micro_fast=micro_fast) or None
         final_text = ""
         completed_normally = False
+        budget_tripped = False
         loop_t0 = time.perf_counter()
         for _step in range(max_steps):
+            _b_ok, _b_reason = _pol.check_turn_budget(_step + 1, self._current_turn_tokens(metrics_acc))
+            if not _b_ok:
+                budget_tripped = True
+                await emit({"type": "status", "text": f"⚠️ {_b_reason}，已熔断停止后续调用。"})
+                break
+            if _step > 0:
+                self._fold_old_tool_outputs(messages, protocol="anthropic", start_idx=tool_vision_start_idx, keep_recent=_pol.keep_recent_messages, fold_chars=_pol.tool_output_fold_chars, preview_chars=_pol.tool_output_preview_chars)
             streamed_any = False
             streamed_think = False
 
@@ -3751,6 +3856,7 @@ class AgentOrchestrator:
                 stream=True,
                 on_text_delta=_on_ant_text,
                 on_thinking_delta=_on_ant_think,
+                max_429_retries=_pol.max_429_retries,
             )
             if metrics_acc is not None:
                 metrics_acc.add_usage(resp.get("usage"), source="anthropic", model=str(resp.get("model") or model))
@@ -3827,6 +3933,8 @@ class AgentOrchestrator:
                 _prune_tool_vision_images(messages, protocol="anthropic", start_idx=tool_vision_start_idx, keep_latest=2)
         if not completed_normally:
             executor.loop_exhausted = True
+            if budget_tripped or not _pol.check_turn_budget(max_steps + 1, self._current_turn_tokens(metrics_acc))[0]:
+                return final_text
             await emit({"type": "status", "text": f"已达工具步数上限（{max_steps} 步），正在客观汇总已落地改动…"})
             try:
                 _append_anthropic_msg(
@@ -3854,6 +3962,7 @@ class AgentOrchestrator:
                     stream=True,
                     on_text_delta=_on_wrap_ant_text,
                     on_thinking_delta=_on_wrap_ant_think,
+                    max_429_retries=_pol.max_429_retries,
                 )
                 if metrics_acc is not None:
                     metrics_acc.add_usage(wrap_resp.get("usage"), source="anthropic", model=str(wrap_resp.get("model") or model))

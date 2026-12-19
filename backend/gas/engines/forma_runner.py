@@ -125,6 +125,7 @@ def run_sculta_eval(
         cmd.append(script_arg)
 
         from .op_registry import (
+    terminate_process_tree,
             OperationCancelledError,
             is_current_op_cancelled,
             raise_if_cancelled,
@@ -165,19 +166,18 @@ def run_sculta_eval(
         t_err = threading.Thread(target=_drain, args=(proc.stderr, err_chunks), daemon=True)
         t_out.start()
         t_err.start()
+        timed_out = False
         try:
             deadline = time.monotonic() + max(5, int(timeout))
             while proc.poll() is None:
                 if is_current_op_cancelled():
-                    proc.terminate()
-                    try:
-                        proc.wait(timeout=2.0)
-                    except subprocess.TimeoutExpired:
-                        proc.kill()
+                    terminate_process_tree(proc, timeout=2.0)
                     raise OperationCancelledError("Sculta 建模任务已手动停止")
                 if time.monotonic() >= deadline:
-                    proc.kill()
-                    raise subprocess.TimeoutExpired(cmd, timeout)
+                    terminate_process_tree(proc, timeout=2.0)
+                    err_chunks.append(f"\nTimeoutExpired: {engine_name} timed out after {timeout}s")
+                    timed_out = True
+                    break
                 time.sleep(0.08)
             t_out.join(timeout=2.5)
             t_err.join(timeout=2.5)
@@ -191,15 +191,34 @@ def run_sculta_eval(
                     pass
         stdout_txt = "".join(out_chunks)
         stderr_txt = "".join(err_chunks)
+        from .glb_preflight import classify_modeling_error, inspect_glb_preflight
+        expected_outs = [p for p in (resolved_mesh, resolved_png, resolved_svg) if p is not None]
+        glb_summary = None
+        if resolved_mesh and resolved_mesh.is_file() and resolved_mesh.suffix.lower() == ".glb":
+            try:
+                glb_summary = inspect_glb_preflight(resolved_mesh)
+            except Exception:
+                glb_summary = None
+        rc = 124 if timed_out else int(proc.returncode or 0)
+        diag = classify_modeling_error(
+            rc,
+            stdout_txt,
+            stderr_txt,
+            engine=engine_name,
+            expected_outputs=expected_outs or None,
+        )
+        ok_flag = (not timed_out) and rc == 0 and diag.get("errorKind") != "empty_output"
         return {
-            "ok": proc.returncode == 0,
+            "ok": ok_flag,
             "engine": engine_name,
-            "returncode": proc.returncode,
+            "returncode": rc,
             "stdout": stdout_txt[-4000:],
             "stderr": stderr_txt[-2500:],
             "out_mesh": str(resolved_mesh) if resolved_mesh and resolved_mesh.is_file() else None,
             "render_png": str(resolved_png) if resolved_png and resolved_png.is_file() else None,
             "draw_svg": str(resolved_svg) if resolved_svg and resolved_svg.is_file() else None,
+            "glb_preflight": glb_summary,
+            "diagnosis": diag if diag.get("errorKind") else None,
         }
     finally:
         if temp_file:

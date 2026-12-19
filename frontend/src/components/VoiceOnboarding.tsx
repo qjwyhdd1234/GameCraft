@@ -1,24 +1,15 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
+import { concatInt16, OnboardingMicHandle, startOnboardingMic } from "../hooks/onboardingMic";
+import { formatMicError, playSiriChime, WAKE_WORD_PRESETS, WakePresetId } from "../hooks/siriWakeUtils";
+import { VOICE_ONBOARDING_CSS } from "./VoiceOnboarding.styles";
 
 interface FleetExecutor {
-  id: string;
-  kind: string;
-  name: string;
-  role: string;
-  available: boolean;
-  version?: string;
+  id: string; kind: string; name: string; role: string; available: boolean; version?: string;
 }
-
 interface FleetDiscovery {
   executors: FleetExecutor[];
-  availableIds?: string[];
-  authorization: {
-    authorized: boolean;
-    policy: string;
-    allowedExecutors: string[];
-  };
+  authorization: { authorized: boolean; policy: string; allowedExecutors: string[] };
 }
-
 interface Props {
   voiceActive: boolean;
   onToggleVoice: () => void;
@@ -27,97 +18,99 @@ interface Props {
   onToast: (msg: string) => void;
   onComplete: () => void;
 }
+type Phase = "models_gate" | "ext_intro" | "pick_name" | "confirm_name" | "enroll_voiceprint" | "test_wake" | "fleet_auth" | "ready";
 
-const STEP_SCRIPTS = [
-  "欢迎来到工作台。我是你的语音总管，以后除了开发游戏，你随时可以动嘴让我操控界面，甚至让我按你的想法改造和升级这个软件本身。",
-  "我刚刚扫描了你电脑上可用的本地模型与工具。只要你点头授权，我就会在安全快照保护下，调用这些本地引擎为你执行自进化升级。",
-  "全部准备就绪！你现在可以直接开口让我切换色调、打开进化控制台，或者开始打造你的第一个项目。",
-];
-
-function speakGuide(text: string, muted: boolean) {
-  if (muted || typeof window === "undefined" || !("speechSynthesis" in window)) return;
+function speakThen(text: string, muted: boolean, onDone?: () => void) {
+  if (muted || typeof window === "undefined" || !("speechSynthesis" in window)) {
+    if (onDone) window.setTimeout(onDone, 180);
+    return;
+  }
   try {
     window.speechSynthesis.cancel();
-    const utter = new SpeechSynthesisUtterance(text);
-    utter.lang = "zh-CN";
-    utter.rate = 1.06;
-    utter.pitch = 1.0;
-    window.speechSynthesis.speak(utter);
+    const u = new SpeechSynthesisUtterance(text);
+    u.lang = "zh-CN";
+    u.rate = 1.06;
+    u.onend = () => { if (onDone) window.setTimeout(onDone, 260); };
+    u.onerror = () => { if (onDone) window.setTimeout(onDone, 200); };
+    window.speechSynthesis.speak(u);
   } catch {
-    // ignore TTS errors on headless/unsupported engines
+    if (onDone) window.setTimeout(onDone, 180);
   }
 }
 
 export const VoiceOnboarding: React.FC<Props> = ({
-  voiceActive,
-  onToggleVoice,
-  onQuickThemeToggle,
-  onOpenEvolutionConsole,
-  onToast,
-  onComplete,
+  onQuickThemeToggle, onOpenEvolutionConsole, onToast, onComplete,
 }) => {
-  const [step, setStep] = useState<0 | 1 | 2>(0);
+  const [phase, setPhase] = useState<Phase>("models_gate");
   const [muted, setMuted] = useState(false);
-  const [scanning, setScanning] = useState(false);
-  const [authorizing, setAuthorizing] = useState(false);
+  const [exiting, setExiting] = useState(false);
+
+  // Model gate
+  const [dlProgress, setDlProgress] = useState(0);
+  const [dlStage, setDlStage] = useState("正在检查本地语音模型…");
+  const [dlError, setDlError] = useState("");
+
+  // Wake word & voiceprint state
+  const [selectedPreset, setSelectedPreset] = useState<WakePresetId | "custom">("jarvi");
+  const [customName, setCustomName] = useState("");
+  const [displayName, setDisplayName] = useState("贾维");
+  const [enrollRound, setEnrollRound] = useState<1 | 2>(1);
+  const [voiceprintDone, setVoiceprintDone] = useState(false);
+  const [siriFlash, setSiriFlash] = useState(false);
+
+  // Mic & live recognition state
+  const [micLevel, setMicLevel] = useState(0);
+  const [speaking, setSpeaking] = useState(false);
+  const [listening, setListening] = useState(false);
+  const [transcript, setTranscript] = useState("");
+  const [hintMsg, setHintMsg] = useState("");
+  const [micError, setMicError] = useState("");
+  const [extTakeover, setExtTakeover] = useState<string>("");
+
+  // Fleet auth
   const [fleet, setFleet] = useState<FleetDiscovery | null>(null);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [policy, setPolicy] = useState<"tiered" | "confirm_all" | "auto_light">("tiered");
-  const [exiting, setExiting] = useState(false);
+  const [authorizing, setAuthorizing] = useState(false);
 
-  const scanFleet = useCallback(async (force = true) => {
-    setScanning(true);
+  const micRef = useRef<OnboardingMicHandle | null>(null);
+  const phaseRef = useRef<Phase>(phase);
+  const displayNameRef = useRef(displayName);
+  const enrollRoundRef = useRef<1 | 2>(enrollRound);
+  const enrollClipsRef = useRef<Int16Array[]>([]);
+  const busyRef = useRef(false);
+  phaseRef.current = phase;
+  displayNameRef.current = displayName;
+  enrollRoundRef.current = enrollRound;
+
+  const saveWakeConfig = useCallback(async (preset: WakePresetId | "custom", name: string) => {
+    const words = preset === "custom"
+      ? [name, `嘿${name}`, `你好${name}`]
+      : WAKE_WORD_PRESETS[preset].words;
     try {
-      const data: FleetDiscovery = await fetch(`/api/fleet/discover?force=${force ? "true" : "false"}`).then((r) => r.json());
-      setFleet(data);
-      const avail = (data.executors || []).filter((e) => e.available).map((e) => e.id);
-      setSelectedIds((prev) => (prev.length > 0 ? prev : (data.authorization?.allowedExecutors?.length ? data.authorization.allowedExecutors : avail)));
-      if (data.authorization?.policy === "confirm_all" || data.authorization?.policy === "auto_light" || data.authorization?.policy === "tiered") {
-        setPolicy(data.authorization.policy);
-      }
-      return data;
-    } catch {
-      return null;
-    } finally {
-      setScanning(false);
-    }
+      await fetch("/api/voice-live/config", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          wakePreset: preset === "custom" ? "jarvi" : preset,
+          wakeWords: words,
+          wakeWordEnabled: true,
+          engine: "fusion_auto",
+        }),
+      });
+    } catch {}
   }, []);
 
-  // Speak step narration when step changes (unless user already opened live voice mic or muted)
-  useEffect(() => {
-    if (!voiceActive) {
-      speakGuide(STEP_SCRIPTS[step], muted);
-    }
-    return () => {
-      try { window.speechSynthesis?.cancel(); } catch {}
-    };
-  }, [step, muted, voiceActive]);
-
-  // Auto-scan local fleet when entering Step 1 (index 1) + poll for voice-granted authorization
-  useEffect(() => {
-    if (step !== 1) return;
-    scanFleet(true);
-    const iv = window.setInterval(async () => {
-      try {
-        const d: FleetDiscovery = await fetch("/api/fleet/discover?force=false").then((r) => r.json());
-        if (d.authorization?.authorized) {
-          setFleet(d);
-          onToast("🎙 已检测到语音授权成功，进入最后一步");
-          setStep(2);
-        }
-      } catch {}
-    }, 1800);
-    return () => window.clearInterval(iv);
-  }, [step, scanFleet, onToast]);
-
-  const handleFinish = () => {
+  const handleFinish = useCallback(() => {
     try { window.speechSynthesis?.cancel(); } catch {}
+    micRef.current?.stop();
+    micRef.current = null;
     try { localStorage.setItem("mycraft_onboarding_done_v1", "1"); } catch {}
     setExiting(true);
-    window.setTimeout(() => onComplete(), 340);
-  };
+    window.setTimeout(() => onComplete(), 300);
+  }, [onComplete]);
 
-  const handleAuthorize = async () => {
+  const handleAuthorize = useCallback(async () => {
     setAuthorizing(true);
     try {
       const res = await fetch("/api/fleet/authorize", {
@@ -127,217 +120,531 @@ export const VoiceOnboarding: React.FC<Props> = ({
       }).then((r) => r.json());
       if (res.authorized) {
         onToast("🧬 本机自进化引擎已授权就绪");
-        setStep(2);
+        setPhase("ready");
       }
     } catch (err) {
-      onToast(`授权请求失败: ${String(err)}`);
+      onToast(`授权失败: ${String(err)}`);
     } finally {
       setAuthorizing(false);
     }
-  };
+  }, [policy, selectedIds, onToast]);
 
-  const toggleExecutor = (id: string) => {
-    setSelectedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
-  };
+  // Step 0: Check bundled/downloaded local voice models first; auto-download if missing
+  useEffect(() => {
+    if (phase !== "models_gate") return;
+    let alive = true;
+    let kicked = false;
+    const poll = async () => {
+      try {
+        const st = await fetch("/api/voice-live/status").then((r) => r.json());
+        if (!alive) return;
+        const m = st?.models || {};
+        if (m.allReady) {
+          setDlProgress(100);
+          setPhase("pick_name");
+          return;
+        }
+        setDlProgress(Number(m.downloadProgress || 0));
+        setDlStage(m.downloadStage || "正在准备本地语音模型（~190MB）…");
+        setDlError(m.downloadError || "");
+        if (!m.downloading && !m.downloadError && !kicked) {
+          kicked = true;
+          await fetch("/api/voice-live/models/download", { method: "POST" });
+        }
+      } catch {
+        if (alive) setPhase("pick_name");
+      }
+    };
+    void poll();
+    const iv = window.setInterval(() => void poll(), 1200);
+    return () => { alive = false; window.clearInterval(iv); };
+  }, [phase]);
 
+  // Auto-yield onboarding mic whenever an external voice assistant takes over
+  useEffect(() => {
+    let alive = true;
+    const checkExt = async () => {
+      try {
+        const st = await fetch("/api/voice-live/status").then((r) => r.json());
+        if (!alive) return;
+        if (st?.yieldedToExternal) {
+          setExtTakeover(String(st.externalClientName || "外部语音助手"));
+          try { window.speechSynthesis?.cancel(); } catch {}
+          micRef.current?.pause();
+          if (["models_gate", "pick_name", "confirm_name", "enroll_voiceprint", "test_wake"].includes(phaseRef.current)) {
+            setPhase("ext_intro");
+          }
+        } else {
+          setExtTakeover((prev) => { if (prev) micRef.current?.resume(); return ""; });
+        }
+      } catch {}
+    };
+    void checkExt();
+    const iv = window.setInterval(() => void checkExt(), 1500);
+    return () => { alive = false; window.clearInterval(iv); };
+  }, []);
+
+  // Auto-scan local fleet when reaching fleet_auth
+  useEffect(() => {
+    if (phase !== "fleet_auth") return;
+    fetch("/api/fleet/discover?force=true").then((r) => r.json()).then((d: FleetDiscovery) => {
+      setFleet(d);
+      const avail = (d.executors || []).filter((e) => e.available).map((e) => e.id);
+      setSelectedIds(d.authorization?.allowedExecutors?.length ? d.authorization.allowedExecutors : avail);
+    }).catch(() => {});
+  }, [phase]);
+
+  // Poll fleet auth so external voice calling evolve(action="authorize") auto-advances to ready
+  useEffect(() => {
+    if (phase !== "fleet_auth") return;
+    const iv = window.setInterval(async () => {
+      try {
+        const d: FleetDiscovery = await fetch("/api/fleet/discover?force=false").then((r) => r.json());
+        if (d?.authorization?.authorized) { setFleet(d); onToast("🎙 已通过外部语音完成自进化授权"); setPhase("ready"); }
+      } catch {}
+    }, 1500);
+    return () => window.clearInterval(iv);
+  }, [phase, onToast]);
+
+  // Listen for external voice control_ui commands (ui.onboarding_step / next / finish)
+  useEffect(() => {
+    const onCmd = (ev: Event) => {
+      const det = (ev as CustomEvent<{ cmd?: string; step?: string }>).detail || {};
+      if (det.cmd === "finish") { handleFinish(); return; }
+      if (det.cmd === "step" && det.step) {
+        const valid: Phase[] = ["ext_intro", "pick_name", "test_wake", "fleet_auth", "ready"];
+        if (valid.includes(det.step as Phase)) setPhase(det.step as Phase);
+        return;
+      }
+      if (det.cmd === "next") {
+        const cur = phaseRef.current;
+        if (cur === "ext_intro" || cur === "pick_name" || cur === "test_wake") setPhase("fleet_auth");
+        else if (cur === "fleet_auth") setPhase("ready");
+        else if (cur === "ready") handleFinish();
+      }
+    };
+    window.addEventListener("gamecraft:onboarding-cmd", onCmd);
+    return () => window.removeEventListener("gamecraft:onboarding-cmd", onCmd);
+  }, [handleFinish]);
+
+  // Publish live onboarding state + suggested script for external voice hosting
+  useEffect(() => {
+    const availCnt = (fleet?.executors || []).filter((e) => e.available).length;
+    const scripts: Record<Phase, string> = {
+      models_gate: "正在检查 GameCraft 本地语音组件。",
+      ext_intro: "欢迎来到 GameCraft！现在由我直接主持引导：你可以随时让我开发 3D 游戏、调光控镜、操控界面和样式外挂，或者自进化改造软件。准备好就告诉我进入下一步扫描本机工具。",
+      pick_name: "正在设置内置唤醒词。",
+      confirm_name: "正在确认自定义唤醒词。",
+      enroll_voiceprint: "正在录入主人声纹。",
+      test_wake: "正在测试语音唤醒。",
+      fleet_auth: `本机已扫到 ${availCnt} 个可用工具。只要你同意，我就能在安全快照保护下帮你自进化升级，说同意即可授权。`,
+      ready: "全部就绪！随时可以开始打造你的游戏，告诉我进入工作台即可关闭引导。",
+    };
+    void fetch("/api/voice-agent/onboarding-state", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        active: true, step: phase, hostedByExternal: Boolean(extTakeover),
+        suggestedScript: scripts[phase] || "",
+        availableActions: phase === "fleet_auth"
+          ? ["evolve:authorize", "ui.onboarding_next", "ui.onboarding_finish"]
+          : ["ui.onboarding_next", "ui.onboarding_step", "ui.onboarding_finish"],
+      }),
+    }).catch(() => {});
+  }, [phase, extTakeover, fleet]);
+
+  useEffect(() => () => {
+    void fetch("/api/voice-agent/onboarding-state", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ active: false }),
+    }).catch(() => {});
+  }, []);
+
+  const startVoiceprintFor = useCallback(async (preset: WakePresetId | "custom", name: string, initialClip?: Int16Array) => {
+    setSelectedPreset(preset);
+    setDisplayName(name);
+    await saveWakeConfig(preset, name);
+    enrollClipsRef.current = initialClip ? [initialClip] : [];
+    setEnrollRound(1);
+    setVoiceprintDone(false);
+    setHintMsg("");
+    setPhase("enroll_voiceprint");
+  }, [saveWakeConfig]);
+
+  const handleClipReady = useCallback(async (pcm: Int16Array) => {
+    const p = phaseRef.current;
+    if (p === "models_gate" || busyRef.current) return;
+    busyRef.current = true;
+    try {
+      const qs = new URLSearchParams({ phase: p, expected_name: displayNameRef.current });
+      const res = await fetch(`/api/voice-live/onboarding-listen?${qs.toString()}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/octet-stream" },
+        body: new Blob([pcm.buffer as ArrayBuffer]),
+      }).then((r) => r.json());
+      const txt = String(res?.transcript || "").trim();
+      if (txt) setTranscript(txt);
+
+      if (p === "pick_name") {
+        if (res?.matchedPreset) {
+          const pid = res.matchedPreset as WakePresetId;
+          const short = WAKE_WORD_PRESETS[pid].short;
+          setHintMsg(`已选定「${short}」`);
+          await startVoiceprintFor(pid, short, pcm);
+        } else if (res?.extractedWakeWord) {
+          setCustomName(res.extractedWakeWord);
+          setSelectedPreset("custom");
+          enrollClipsRef.current = [pcm];
+          setHintMsg("");
+          setPhase("confirm_name");
+        } else if (res?.rejectReason) {
+          setHintMsg(res.rejectReason);
+          micRef.current?.pause();
+          speakThen(res.rejectReason, muted, () => micRef.current?.resume());
+        }
+      } else if (p === "confirm_name") {
+        if (res?.isConfirm) {
+          const nm = (customName || displayNameRef.current).trim();
+          if (nm) await startVoiceprintFor("custom", nm, enrollClipsRef.current[0]);
+        } else if (res?.isRetry) {
+          setCustomName("");
+          setPhase("pick_name");
+        }
+      } else if (p === "enroll_voiceprint") {
+        enrollClipsRef.current.push(pcm);
+        if (enrollRoundRef.current === 1) {
+          setEnrollRound(2);
+          setHintMsg("第 1 遍录入完成，请再喊最后一遍");
+        } else {
+          setHintMsg("正在生成主人专属声纹…");
+          const merged = concatInt16(enrollClipsRef.current);
+          const er = await fetch("/api/voice-live/voiceprint/enroll", {
+            method: "POST",
+            headers: { "Content-Type": "application/octet-stream" },
+            body: new Blob([merged.buffer as ArrayBuffer]),
+          }).then((r) => r.json());
+          if (er?.ok) {
+            setVoiceprintDone(true);
+            setHintMsg("主人声纹已锁定，以后只认你的声音");
+            playSiriChime("wake");
+            window.setTimeout(() => setPhase("test_wake"), 700);
+          } else {
+            setHintMsg(er?.error || "录音偏短，请再喊一遍试试");
+            enrollClipsRef.current = [];
+            setEnrollRound(1);
+          }
+        }
+      } else if (p === "test_wake") {
+        if (res?.wakeMatched || res?.isNext) {
+          playSiriChime("wake");
+          setSiriFlash(true);
+          setHintMsg(`唤醒成功！「${displayNameRef.current}」随时待命`);
+          window.setTimeout(() => { setSiriFlash(false); setPhase("fleet_auth"); }, 950);
+        }
+      } else if (p === "fleet_auth") {
+        if (res?.isConfirm) await handleAuthorize();
+        else if (res?.isNext) setPhase("ready");
+      } else if (p === "ready") {
+        if (res?.isConfirm || res?.isNext) handleFinish();
+      }
+    } catch {} finally { busyRef.current = false; }
+  }, [customName, handleAuthorize, handleFinish, muted, startVoiceprintFor]);
+
+  const handleClipRef = useRef(handleClipReady);
+  handleClipRef.current = handleClipReady;
+
+  // Mount local VAD mic once models_gate is passed
+  useEffect(() => {
+    if (phase === "models_gate") return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const handle = await startOnboardingMic({
+          onLevel: (lv) => !cancelled && setMicLevel(lv),
+          onSpeakingChange: (sp) => !cancelled && setSpeaking(sp),
+          onClipReady: (pcm) => { if (!cancelled) void handleClipRef.current(pcm); },
+          onError: (m) => !cancelled && setMicError(m),
+        });
+        if (cancelled) { handle.stop(); return; }
+        micRef.current = handle;
+        setListening(true);
+        setMicError("");
+      } catch (e) {
+        if (!cancelled) { setListening(false); setMicError(formatMicError(e)); }
+      }
+    })();
+    return () => {
+      cancelled = true;
+      micRef.current?.stop();
+      micRef.current = null;
+      setListening(false);
+    };
+  }, [phase === "models_gate"]);
+
+  // Speak phase prompt & pause mic during TTS so it never triggers itself
+  useEffect(() => {
+    if (phase === "models_gate" || phase === "ext_intro" || extTakeover) return;
+    let prompt = "";
+    if (phase === "pick_name") {
+      prompt = "你好！我是你的 GameCraft 语音伙伴。开始前，先给我取个名字吧——你可以直接喊贾维、史蒂夫、GameCraft，或者直接说出你想叫我的名字。";
+    } else if (phase === "confirm_name") {
+      prompt = `好呀，以后我就叫${customName}，对吗？如果字不对可以直接改，确认的话说对，接着跟我读两遍把声纹录好。`;
+    } else if (phase === "enroll_voiceprint") {
+      prompt = enrollRound === 1
+        ? `请跟着我喊第一遍：${displayName}`
+        : `很好，请再喊最后一遍：${displayName}`;
+    } else if (phase === "test_wake") {
+      prompt = `名字和声纹都搞定啦！现在试着喊一声「嘿，${displayName}」唤醒我吧。`;
+    } else if (phase === "fleet_auth") {
+      prompt = "我已经扫描了你电脑上可用的本机工具。同意授权我在安全快照保护下帮你自进化升级吗？直接说同意或点确认就行。";
+    } else if (phase === "ready") {
+      prompt = `全部准备就绪！以后随时喊「${displayName}」我就会马上回应你。`;
+    }
+    if (!prompt) return;
+    micRef.current?.pause();
+    speakThen(prompt, muted, () => micRef.current?.resume());
+    return () => { try { window.speechSynthesis?.cancel(); } catch {} };
+  }, [phase, enrollRound, muted]);
+
+  const stepIndex = phase === "models_gate" ? 0
+    : (phase === "pick_name" || phase === "confirm_name" || phase === "enroll_voiceprint") ? 1
+    : phase === "test_wake" ? 2 : phase === "fleet_auth" ? 3 : 4;
   const availableExecutors = (fleet?.executors || []).filter((e) => e.available);
+  const toggleExecutor = (id: string) =>
+    setSelectedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
 
   return (
     <div className={`mc-onb-overlay ${exiting ? "is-exiting" : ""}`}>
-      <style>{`
-        .mc-onb-overlay {
-          position: fixed; inset: 0; z-index: 9995;
-          display: flex; align-items: center; justify-content: center;
-          background: rgba(10, 13, 20, 0.56);
-          backdrop-filter: blur(26px) saturate(1.3);
-          -webkit-backdrop-filter: blur(26px) saturate(1.3);
-          animation: mcOnbFadeIn 380ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
-          transition: opacity 320ms ease, transform 320ms ease;
-        }
-        .mc-onb-overlay.is-exiting { opacity: 0; transform: scale(0.985); pointer-events: none; }
-        @keyframes mcOnbFadeIn { from { opacity: 0; transform: scale(0.985); } to { opacity: 1; transform: scale(1); } }
-        @keyframes mcOrbPulse {
-          0%, 100% { transform: scale(1); box-shadow: 0 0 0 0 rgba(129, 140, 248, 0.45), 0 0 36px rgba(99, 102, 241, 0.45); }
-          50% { transform: scale(1.06); box-shadow: 0 0 0 14px rgba(129, 140, 248, 0), 0 0 46px rgba(56, 189, 248, 0.65); }
-        }
-        .mc-onb-card {
-          width: 600px; max-width: calc(100vw - 32px); max-height: 86vh; overflow-y: auto;
-          border-radius: 22px; padding: 26px 28px 24px;
-          background: rgba(18, 22, 34, 0.90); border: 1px solid rgba(255, 255, 255, 0.12);
-          box-shadow: 0 30px 80px rgba(0, 0, 0, 0.55); color: #f1f5f9;
-        }
-        .mc-onb-orb {
-          width: 62px; height: 62px; border-radius: 999px; flex-shrink: 0;
-          background: radial-gradient(circle at 32% 30%, #93c5fd, #6366f1 55%, #312e81 100%);
-          display: flex; align-items: center; justify-content: center; font-size: 24px;
-          cursor: pointer; border: 1px solid rgba(255,255,255,0.28);
-          animation: mcOrbPulse 2.4s ease-in-out infinite;
-        }
-        .mc-onb-orb.is-live { background: radial-gradient(circle at 32% 30%, #6ee7b7, #0ea5e9 55%, #4f46e5 100%); }
-        .mc-onb-btn {
-          padding: 8px 14px; border-radius: 10px; border: 1px solid rgba(255, 255, 255, 0.14);
-          background: rgba(255, 255, 255, 0.06); color: #e2e8f0; font-size: 13px; cursor: pointer;
-        }
-        .mc-onb-primary {
-          padding: 9px 18px; border-radius: 10px; border: 1px solid rgba(129, 140, 248, 0.65);
-          background: linear-gradient(135deg, #6366f1, #4f46e5); color: #fff; font-size: 13px; font-weight: 600; cursor: pointer;
-        }
-        .mc-onb-primary:disabled { opacity: 0.55; cursor: not-allowed; }
-      
-        [data-theme="light"] .mc-onb-root { background: rgba(241, 245, 249, 0.62); color: #0f172a; }
-        [data-theme="light"] .mc-onb-card { background: rgba(255, 255, 255, 0.92); border: 1px solid rgba(15, 23, 42, 0.12); box-shadow: 0 24px 64px rgba(15, 23, 42, 0.14); color: #0f172a; }
-        [data-theme="light"] .mc-onb-btn { background: rgba(15, 23, 42, 0.05); border-color: rgba(15, 23, 42, 0.14); color: #1e293b; }
-        [data-theme="light"] .mc-onb-card select { background: #f8fafc !important; color: #0f172a !important; border-color: rgba(15, 23, 42, 0.18) !important; }
-      `}</style>
-
+      <style>{VOICE_ONBOARDING_CSS}</style>
       <div className="mc-onb-card">
-        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 20 }}>
-          <div style={{ display: "flex", alignItems: "center", gap: 14 }}>
-            <button
-              className={`mc-onb-orb ${voiceActive ? "is-live" : ""}`}
-              onClick={onToggleVoice}
-              title={voiceActive ? "语音总管正在聆听（点击关闭）" : "点击唤醒实时语音总管"}
-            >
-              {voiceActive ? "🎙️" : "✨"}
-            </button>
-            <div>
-              <div style={{ fontSize: 17, fontWeight: 700, letterSpacing: "0.02em" }}>
-                {step === 0 ? "你好，我是你的语音总管" : step === 1 ? "探测本机模型与授权自进化" : "一切就绪，随时开口"}
-              </div>
-              <div style={{ fontSize: 12, color: "#94a3b8", marginTop: 3 }}>
-                步骤 {step + 1} / 3 · {voiceActive ? "实时语音已开启，可以直接说话交互" : "可点击左侧光球随时语音对话"}
-              </div>
-            </div>
-          </div>
-          <div style={{ display: "flex", gap: 6 }}>
-            <button className="mc-onb-btn" style={{ padding: "5px 10px", fontSize: 12 }} onClick={() => setMuted((m) => !m)}>
-              {muted ? "🔇 静音" : "🔊 播报"}
-            </button>
-            <button className="mc-onb-btn" style={{ padding: "5px 10px", fontSize: 12 }} onClick={handleFinish}>
-              跳过
-            </button>
-          </div>
+        <div className="mc-onb-steps">
+          {[1, 2, 3, 4].map((idx) => (
+            <div key={idx} className={`mc-onb-step-dot ${stepIndex > idx ? "is-done" : stepIndex === idx ? "is-cur" : ""}`} />
+          ))}
         </div>
 
-        {step === 0 && (
-          <div>
-            <div style={{ fontSize: 14, lineHeight: 1.75, color: "#cbd5e1", marginBottom: 18 }}>
-              除了陪你写代码、搭世界，我还拥有这套软件的<strong>专属控制后门</strong>——动动嘴就能让我瞬间切换界面色调、排版、开关面板，甚至在你授权后，按你的想法<strong>亲自改造和升级这个软件本身</strong>。
+        <div style={{ display: "flex", alignItems: "center", gap: 16, marginBottom: 16 }}>
+          <div className={`mc-onb-orb ${siriFlash ? "is-siri" : listening ? "is-listening" : ""}`} title="本地语音引导">
+            {siriFlash ? "✨" : listening ? "🎙" : "🤖"}
+          </div>
+          <div style={{ flex: 1 }}>
+            <div style={{ fontSize: 18, fontWeight: 700 }}>
+              {phase === "models_gate" && "正在准备内置本地语音引擎"}
+              {phase === "ext_intro" && `欢迎来到 GameCraft · 由「${extTakeover || "外部语音助手"}」主持引导`}
+              {phase === "pick_name" && "你好，我是你的 GameCraft 语音伙伴"}
+              {phase === "confirm_name" && `以后我就叫「${customName || "自定义"}」，对吗？`}
+              {phase === "enroll_voiceprint" && `跟读 2 遍「${displayName}」顺便录声纹`}
+              {phase === "test_wake" && `试着喊一声「嘿，${displayName}」`}
+              {phase === "fleet_auth" && "本机工具扫描 & 语音授权自进化"}
+              {phase === "ready" && `全部就绪！「${displayName}」随时待命`}
             </div>
-            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10, marginBottom: 22 }}>
-              <div style={{ padding: 12, borderRadius: 12, background: "rgba(255,255,255,0.04)", border: "1px solid rgba(255,255,255,0.08)" }}>
-                <div style={{ fontWeight: 600, fontSize: 13, marginBottom: 4 }}>⚡ 毫秒级语音控界面</div>
-                <div style={{ fontSize: 12, color: "#94a3b8", marginBottom: 8 }}>切深浅色、注入定制风格、开关任意窗口，免刷新瞬间生效。</div>
-                <button className="mc-onb-btn" style={{ fontSize: 12, padding: "5px 10px" }} onClick={onQuickThemeToggle}>
-                  点我试试瞬间切深/浅色
-                </button>
-              </div>
-              <div style={{ padding: 12, borderRadius: 12, background: "rgba(255,255,255,0.04)", border: "1px solid rgba(255,255,255,0.08)" }}>
-                <div style={{ fontWeight: 600, fontSize: 13, marginBottom: 4 }}>🛡️ 改不死的时光机防线</div>
-                <div style={{ fontSize: 12, color: "#94a3b8" }}>每次自进化前自动打快照，卡死自动回滚并报错，随时可一键撤回。</div>
-              </div>
+            <div style={{ fontSize: 12.5, opacity: 0.72, marginTop: 4 }}>
+              {phase === "models_gate"
+                ? "本地离线模型就绪后立即进入全程语音交互引导"
+                : listening ? (speaking ? "正在听你说话…" : "麦克风已开启，直接开口说话即可交互") : "可点击下方选项或打开麦克风语音交互"}
             </div>
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-              <button className="mc-onb-btn" onClick={onToggleVoice}>
-                {voiceActive ? "🎙️ 正在聆听..." : "🎙️ 唤醒实时语音"}
-              </button>
-              <button className="mc-onb-primary" onClick={() => setStep(1)}>
-                下一步：扫描本机模型 →
-              </button>
-            </div>
+          </div>
+          <button className="mc-onb-btn" onClick={() => setMuted((m) => !m)} title="切换引导播报音">
+            {muted ? "🔇" : "🔊"}
+          </button>
+        </div>
+
+        {extTakeover && (
+          <div style={{ marginBottom: 14, padding: "10px 14px", borderRadius: 12, background: "rgba(56,189,248,0.16)", border: "1px solid rgba(56,189,248,0.5)", fontSize: 13, display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
+            <span>🎙 已由外部语音助手「{extTakeover}」接管，内置引导麦克风已自动让位。</span>
+            <button className="mc-onb-btn primary" onClick={handleFinish}>直接进工作台</button>
           </div>
         )}
 
-        {step === 1 && (
+        {phase === "models_gate" && (
           <div>
-            <div style={{ fontSize: 13, color: "#cbd5e1", lineHeight: 1.65, marginBottom: 12 }}>
-              {scanning
-                ? "正在扫描你电脑上已安装的本地模型与 CLI 执行引擎..."
-                : `已在本机检测到 ${availableExecutors.length} 个可用执行引擎。勾选你允许语音总管调用的引擎，点击下方授权（或直接对语音助手说“我同意授权”）：`}
-            </div>
-            <div style={{ display: "flex", flexDirection: "column", gap: 8, marginBottom: 14, maxHeight: 200, overflowY: "auto" }}>
-              {availableExecutors.length === 0 && !scanning ? (
-                <div style={{ padding: 14, borderRadius: 10, background: "rgba(255,255,255,0.04)", color: "#94a3b8", fontSize: 12 }}>
-                  暂未检测到本机 CLI，你仍可使用界面控制与外挂样式功能，稍后可在 🧬 控制台重新扫描。
+            <div style={{ fontSize: 13.5, opacity: 0.9 }}>{dlStage}</div>
+            <div className="mc-onb-progress"><div style={{ width: `${Math.max(8, dlProgress)}%` }} /></div>
+            <div style={{ fontSize: 12, opacity: 0.65 }}>包含 SenseVoice 中英双语识别 + Silero VAD + 3D-Speaker 声纹模型（全部本地运行）</div>
+            {dlError && (
+              <div className="mc-onb-err">
+                模型下载失败：{dlError}
+                <div style={{ marginTop: 8, display: "flex", gap: 8 }}>
+                  <button className="mc-onb-btn" onClick={() => { setDlError(""); void fetch("/api/voice-live/models/download", { method: "POST" }); }}>重试下载</button>
+                  <button className="mc-onb-btn" onClick={() => setPhase("pick_name")}>先进入引导</button>
                 </div>
-              ) : (
-                availableExecutors.map((ex) => {
-                  const checked = selectedIds.includes(ex.id);
-                  return (
-                    <div
-                      key={ex.id}
-                      onClick={() => toggleExecutor(ex.id)}
-                      style={{
-                        display: "flex", justifyContent: "space-between", alignItems: "center",
-                        padding: "10px 12px", borderRadius: 10, cursor: "pointer",
-                        background: checked ? "rgba(99,102,241,0.16)" : "rgba(255,255,255,0.04)",
-                        border: `1px solid ${checked ? "rgba(129,140,248,0.65)" : "rgba(255,255,255,0.08)"}`,
-                      }}
-                    >
-                      <div>
-                        <div style={{ fontWeight: 600, fontSize: 13 }}>{ex.name} <span style={{ fontSize: 11, color: "#94a3b8", fontWeight: 400 }}>({ex.id})</span></div>
-                        <div style={{ fontSize: 11, color: "#94a3b8", marginTop: 2 }}>{ex.role}</div>
-                      </div>
-                      <span style={{ fontSize: 12, color: checked ? "#a5b4fc" : "#64748b", fontWeight: 600 }}>
-                        {checked ? "✓ 已选" : "点击勾选"}
-                      </span>
-                    </div>
-                  );
-                })
-              )}
-            </div>
-
-            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, marginBottom: 18, padding: "10px 12px", borderRadius: 10, background: "rgba(255,255,255,0.04)" }}>
-              <span style={{ fontSize: 12, color: "#cbd5e1" }}>自进化确认策略</span>
-              <select
-                value={policy}
-                onChange={(e) => setPolicy(e.target.value as "tiered" | "confirm_all" | "auto_light")}
-                style={{ padding: "5px 8px", borderRadius: 8, background: "rgba(0,0,0,0.4)", color: "#f1f5f9", border: "1px solid rgba(255,255,255,0.14)", fontSize: 12 }}
-              >
-                <option value="tiered">分级授权（推荐：轻改直生效 / 重改先确认）</option>
-                <option value="confirm_all">全部修改均需人工确认</option>
-                <option value="auto_light">仅自动执行轻量样式修改</option>
-              </select>
-            </div>
-
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-              <button className="mc-onb-btn" onClick={() => setStep(0)}>← 上一步</button>
-              <div style={{ display: "flex", gap: 8 }}>
-                <button className="mc-onb-btn" onClick={() => setStep(2)}>暂不授权</button>
-                <button className="mc-onb-primary" disabled={authorizing} onClick={handleAuthorize}>
-                  {authorizing ? "正在授权..." : "同意并授权启用自进化"}
-                </button>
               </div>
-            </div>
+            )}
           </div>
         )}
 
-        {step === 2 && (
+        {phase === "ext_intro" && (
           <div>
-            <div style={{ fontSize: 14, color: "#cbd5e1", lineHeight: 1.7, marginBottom: 14 }}>
-              太棒了！现在你可以随时通过顶部语音助手或右上角 <strong>🧬 自进化控制台</strong> 指挥一切。试试先说这几句：
+            <div style={{ fontSize: 13.5, lineHeight: 1.65, opacity: 0.92, marginBottom: 14 }}>
+              已跳过内置唤醒词与声纹设置，接下来全程由你的外部语音助手带你上手并接管操作：
             </div>
-            <div style={{ display: "flex", flexDirection: "column", gap: 8, marginBottom: 20 }}>
-              <div style={{ padding: "10px 12px", borderRadius: 10, background: "rgba(255,255,255,0.04)", border: "1px solid rgba(255,255,255,0.08)", fontSize: 13 }}>
-                🎙️ “把界面色调调成深色 / 浅色，或者加一套圆角风格外挂”
-              </div>
-              <div style={{ padding: "10px 12px", borderRadius: 10, background: "rgba(255,255,255,0.04)", border: "1px solid rgba(255,255,255,0.08)", fontSize: 13 }}>
-                🎙️ “帮我给工作台加一个新功能，改完之前先打快照”
-              </div>
-              <div style={{ padding: "10px 12px", borderRadius: 10, background: "rgba(255,255,255,0.04)", border: "1px solid rgba(255,255,255,0.08)", fontSize: 13 }}>
-                🎙️ “撤回刚才那次修改 / 检查地基有没有无损更新”
-              </div>
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10, marginBottom: 14 }}>
+              <div className="mc-onb-preset"><strong>🎮 3D 游戏开发与控镜</strong><div style={{ fontSize: 12, opacity: 0.72, marginTop: 4 }}>实时看画面、调光照、派发建模与代码任务</div></div>
+              <div className="mc-onb-preset"><strong>🧬 自进化与界面后门</strong><div style={{ fontSize: 12, opacity: 0.72, marginTop: 4 }}>安全快照下升级软件本身、热注样式外挂</div></div>
             </div>
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-              <button className="mc-onb-btn" onClick={() => { handleFinish(); onOpenEvolutionConsole(); }}>
-                先逛逛 🧬 进化控制台
-              </button>
-              <button className="mc-onb-primary" onClick={handleFinish}>
-                进入工作台 →
+            <div style={{ display: "flex", gap: 10 }}>
+              <button className="mc-onb-btn primary" onClick={() => setPhase("fleet_auth")}>下一步：扫描本机工具并授权</button>
+              <button className="mc-onb-btn" onClick={handleFinish}>直接进入工作台</button>
+            </div>
+          </div>
+        )}
+
+        {phase === "pick_name" && (
+          <div>
+            <div style={{ fontSize: 13.5, lineHeight: 1.6, opacity: 0.9 }}>
+              先给我取个名字（唤醒词）吧！直接开口喊下面任一名字，或者直接说你想叫我的自定义名字（比如“叫你小蓝”）：
+            </div>
+            <div className="mc-onb-presets">
+              {(["jarvi", "steve", "gamecraft"] as WakePresetId[]).map((pid) => (
+                <button
+                  key={pid}
+                  className={`mc-onb-preset ${selectedPreset === pid ? "is-active" : ""}`}
+                  onClick={() => void startVoiceprintFor(pid, WAKE_WORD_PRESETS[pid].short)}
+                >
+                  <div style={{ fontWeight: 700, fontSize: 14.5 }}>{WAKE_WORD_PRESETS[pid].label}</div>
+                  <div style={{ fontSize: 11.5, opacity: 0.65, marginTop: 4 }}>
+                    {pid === "jarvi" ? "默认推荐 · 致敬经典" : pid === "steve" ? "方块世界伙伴" : "品牌原声唤醒"}
+                  </div>
+                </button>
+              ))}
+            </div>
+            <div style={{ display: "flex", gap: 8, marginTop: 6 }}>
+              <input
+                className="mc-onb-input"
+                style={{ fontSize: 14, padding: "8px 12px" }}
+                placeholder="也可以直接在这里输入自定义唤醒词…"
+                value={customName}
+                onChange={(e) => setCustomName(e.target.value)}
+              />
+              <button
+                className="mc-onb-btn primary"
+                disabled={customName.trim().length < 2}
+                onClick={() => { setSelectedPreset("custom"); setPhase("confirm_name"); }}
+              >
+                用这个名字
               </button>
             </div>
           </div>
         )}
+
+        {phase === "confirm_name" && (
+          <div>
+            <div style={{ fontSize: 13, opacity: 0.8, marginBottom: 8 }}>如果识别有错字可以直接改，确认请说“对”或点下方按钮：</div>
+            <input className="mc-onb-input" value={customName} onChange={(e) => setCustomName(e.target.value)} />
+            <div style={{ display: "flex", gap: 10, marginTop: 14 }}>
+              <button className="mc-onb-btn primary" disabled={customName.trim().length < 2} onClick={() => void startVoiceprintFor("custom", customName.trim(), enrollClipsRef.current[0])}>
+                确认「{customName.trim() || "..."}」并跟读 2 遍录声纹
+              </button>
+              <button className="mc-onb-btn" onClick={() => { setCustomName(""); setPhase("pick_name"); }}>重说 / 换一个</button>
+            </div>
+          </div>
+        )}
+
+        {phase === "enroll_voiceprint" && (
+          <div style={{ padding: "8px 0" }}>
+            <div style={{ fontSize: 14, marginBottom: 12 }}>
+              {voiceprintDone ? "✅ 主人声纹已锁定！" : `请对着麦克风正常声音喊第 ${enrollRound} 遍：「${displayName}」`}
+            </div>
+            <div style={{ display: "flex", gap: 10, marginBottom: 14 }}>
+              <div className="mc-onb-preset" style={{ flex: 1, borderColor: enrollRound === 2 || voiceprintDone ? "#34d399" : "#818cf8" }}>
+                第 1 遍 {enrollRound === 2 || voiceprintDone ? "✅" : "🎙 录音中…"}
+              </div>
+              <div className="mc-onb-preset" style={{ flex: 1, borderColor: voiceprintDone ? "#34d399" : enrollRound === 2 ? "#818cf8" : "rgba(255,255,255,.12)" }}>
+                第 2 遍 {voiceprintDone ? "✅" : enrollRound === 2 ? "🎙 请再喊一遍" : "⏳ 等待中"}
+              </div>
+            </div>
+            <button className="mc-onb-btn" onClick={() => setPhase("test_wake")}>暂时跳过声纹，直接试喊唤醒</button>
+          </div>
+        )}
+
+        {phase === "test_wake" && (
+          <div style={{ padding: "8px 0" }}>
+            <div style={{ fontSize: 14, lineHeight: 1.6, marginBottom: 14 }}>
+              现在试着喊一声 <strong style={{ color: "#7dd3fc" }}>「嘿，{displayName}」</strong>，听听它的唤醒反馈吧！
+            </div>
+            <div style={{ display: "flex", gap: 10 }}>
+              <button className="mc-onb-btn" onClick={() => setPhase("fleet_auth")}>跳过试喊，进入下一步</button>
+              <button className="mc-onb-btn" onClick={() => setPhase("pick_name")}>重新改名字</button>
+            </div>
+          </div>
+        )}
+
+        {phase === "fleet_auth" && (
+          <div>
+            <div style={{ fontSize: 13.5, opacity: 0.88, marginBottom: 10 }}>
+              已探测到 <strong>{availableExecutors.length}</strong> 个本机可用工具，说一声「同意」或点下方按钮即可授权自进化：
+            </div>
+            <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginBottom: 12 }}>
+              {(fleet?.executors || []).map((ex) => (
+                <button
+                  key={ex.id}
+                  className={`mc-onb-btn ${selectedIds.includes(ex.id) ? "primary" : ""}`}
+                  style={{ opacity: ex.available ? 1 : 0.4 }}
+                  disabled={!ex.available}
+                  onClick={() => toggleExecutor(ex.id)}
+                >
+                  {ex.available ? "✓ " : "✕ "}{ex.name}
+                </button>
+              ))}
+            </div>
+            <div style={{ display: "flex", gap: 8, marginBottom: 12 }}>
+              {(["tiered", "confirm_all", "auto_light"] as const).map((p) => (
+                <button key={p} className={`mc-onb-btn ${policy === p ? "primary" : ""}`} onClick={() => setPolicy(p)}>
+                  {p === "tiered" ? "分级授权（推荐）" : p === "confirm_all" ? "每次确认" : "轻量自动"}
+                </button>
+              ))}
+            </div>
+            <div style={{ display: "flex", gap: 10 }}>
+              <button className="mc-onb-btn primary" disabled={authorizing} onClick={() => void handleAuthorize()}>
+                {authorizing ? "授权中…" : "同意授权并继续"}
+              </button>
+              <button className="mc-onb-btn" onClick={() => setPhase("ready")}>暂不授权，跳过</button>
+            </div>
+          </div>
+        )}
+
+        {phase === "ready" && (
+          <div>
+            <div style={{ fontSize: 14, lineHeight: 1.6, marginBottom: 14 }}>
+              唤醒词已设为 <strong style={{ color: "#7dd3fc" }}>{displayName}</strong>{voiceprintDone ? "（已绑定主人声纹）" : ""}。说一声「进入工作台」或点击下方按钮开始创作！
+            </div>
+            <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
+              <button className="mc-onb-btn primary" onClick={handleFinish}>进入工作台</button>
+              <button className="mc-onb-btn" onClick={onQuickThemeToggle}>切换明暗主题</button>
+              <button className="mc-onb-btn" onClick={() => { handleFinish(); onOpenEvolutionConsole(); }}>打开进化控制台</button>
+            </div>
+          </div>
+        )}
+
+        {phase !== "models_gate" && (
+          <div className="mc-onb-transcript">
+            <div style={{ flex: 1, minWidth: 0 }}>
+              <div style={{ fontSize: 11.5, opacity: 0.6 }}>{hintMsg || (transcript ? "刚才听到：" : "本地 SenseVoice 实时聆听中…")}</div>
+              <div style={{ fontSize: 13.5, fontWeight: 500, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
+                {transcript || "可以直接说话，无需按键"}
+              </div>
+            </div>
+            <div className="mc-onb-bars" aria-hidden="true">
+              {[0.5, 0.85, 1, 0.8, 0.55].map((m, i) => (
+                <span key={i} style={{ height: `${Math.max(4, Math.round((speaking ? Math.max(0.25, micLevel) : 0.12) * 18 * m))}px` }} />
+              ))}
+            </div>
+          </div>
+        )}
+
+        {micError && (
+          <div className="mc-onb-err">
+            {micError}
+            <div style={{ marginTop: 6 }}>
+              <button className="mc-onb-btn" onClick={() => void fetch("/api/system/open-mic-settings", { method: "POST" })}>
+                打开系统麦克风设置
+              </button>
+            </div>
+          </div>
+        )}
+
+        <div style={{ display: "flex", justifyContent: "flex-end", marginTop: 14 }}>
+          <button className="mc-onb-btn" style={{ opacity: 0.65 }} onClick={handleFinish}>跳过引导</button>
+        </div>
       </div>
     </div>
   );

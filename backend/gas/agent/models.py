@@ -34,12 +34,12 @@ def _key_fp(bucket: str, key: str) -> str:
     return f"{bucket}:{key[:6]}:{key[-6:]}:{len(key)}"
 
 
-def _select_ordered_keys(bucket: str, keys: list[str]) -> list[str]:
-    if len(keys) <= 1:
-        return list(keys)
+def _select_ordered_keys(bucket: str, keys: list[str], *, exclude_cooled: bool = True) -> list[str]:
+    if not keys:
+        return []
     now = time.monotonic()
     n = len(keys)
-    start = _KEY_POOL_CURSOR.get(bucket, 0) % n
+    start = _KEY_POOL_CURSOR.get(bucket, 0) % n if n > 1 else 0
     rotated = [keys[(start + i) % n] for i in range(n)]
     healthy: list[str] = []
     cooled: list[tuple[float, str]] = []
@@ -49,8 +49,18 @@ def _select_ordered_keys(bucket: str, keys: list[str]) -> list[str]:
             cooled.append((exp, k))
         else:
             healthy.append(k)
+    if exclude_cooled:
+        return healthy
     cooled.sort(key=lambda x: x[0])
     return healthy + [k for _, k in cooled]
+
+
+def _shortest_cooldown_sec(bucket: str, keys: list[str]) -> float:
+    if not keys:
+        return 0.0
+    now = time.monotonic()
+    rem = [max(0.0, _KEY_COOLDOWNS.get(_key_fp(bucket, k), 0.0) - now) for k in keys]
+    return min(rem) if rem else 0.0
 
 
 def _mark_key_cooldown(bucket: str, key: str, status_code: int, retry_after_hdr: str | None = None) -> float:
@@ -60,7 +70,7 @@ def _mark_key_cooldown(bucket: str, key: str, status_code: int, retry_after_hdr:
             ra = float(retry_after_hdr.strip())
         except ValueError:
             ra = 0.0
-    ttl = max(5.0, min(120.0, ra)) if ra > 0 else (45.0 if status_code == 429 else 15.0)
+    ttl = max(5.0, min(600.0, ra)) if ra > 0 else (45.0 if status_code == 429 else 15.0)
     _KEY_COOLDOWNS[_key_fp(bucket, key)] = time.monotonic() + ttl
     return ttl
 
@@ -443,6 +453,7 @@ class GeminiAPIAdapter:
         contents: list[dict[str, Any]],
         tools: list[dict[str, Any]] | None = None,
         timeout: float = 240.0,
+        max_429_retries: int = 1,
     ) -> dict[str, Any]:
         keys = self._ordered_keys()
         payload: dict[str, Any] = {
@@ -457,11 +468,22 @@ class GeminiAPIAdapter:
         last_err: str = ""
         try:
             bucket = f"gemini:{self.base_url}:{self.model}"
+            max_attempts = max(0, int(max_429_retries)) + 1
             async with create_async_http_client(timeout=httpx.Timeout(timeout, connect=20.0), target_url=self.base_url) as client:
-                for attempt in range(2):
-                    if attempt > 0:
-                        await asyncio.sleep(0.8 * attempt)
-                    for offset, key in enumerate(_select_ordered_keys(bucket, keys)):
+                for attempt in range(max_attempts):
+                    avail = _select_ordered_keys(bucket, keys, exclude_cooled=True)
+                    if not avail:
+                        wait_s = _shortest_cooldown_sec(bucket, keys)
+                        if attempt > 0 or wait_s > 5.0 or max_attempts <= 1:
+                            last_err = last_err or f"All keys in cooldown ({wait_s:.1f}s remaining)"
+                            break
+                        await asyncio.sleep(max(0.05, wait_s))
+                        avail = _select_ordered_keys(bucket, keys, exclude_cooled=True)
+                        if not avail:
+                            break
+                    elif attempt > 0:
+                        await asyncio.sleep(min(4.0, 0.8 * attempt))
+                    for offset, key in enumerate(avail):
                         url = f"{base_prefix}/models/{self.model}:generateContent"
                         resp = await client.post(url, params={"key": key}, json=payload)
                         if resp.status_code == 200:
@@ -501,7 +523,10 @@ def parse_gemini_response(data: dict[str, Any]) -> tuple[str, list[dict[str, Any
             texts.append(part["text"])
         elif isinstance(part.get("functionCall"), dict):
             fc = part["functionCall"]
-            calls.append({"name": fc.get("name"), "args": fc.get("args") or {}})
+            fc_item: dict[str, Any] = {"name": fc.get("name"), "args": fc.get("args") or {}}
+            if fc.get("id"):
+                fc_item["id"] = str(fc["id"])
+            calls.append(fc_item)
     return "\n".join(texts).strip(), calls, content
 
 
@@ -529,6 +554,7 @@ class OpenAICompatAdapter:
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]] | None = None,
         timeout: float = 240.0,
+        max_429_retries: int = 1,
     ) -> dict[str, Any]:
         is_local = any(h in self.base_url for h in ("127.0.0.1", "localhost", "::1"))
         keys = self.api_keys or (["local"] if is_local else [])
@@ -544,11 +570,22 @@ class OpenAICompatAdapter:
         last_err = ""
         try:
             bucket = f"openai_chat:{self.base_url}:{self.model}"
+            max_attempts = max(0, int(max_429_retries)) + 1
             async with create_async_http_client(timeout=httpx.Timeout(timeout, connect=20.0), target_url=self.base_url) as client:
-                for attempt in range(2):
-                    if attempt > 0:
-                        await asyncio.sleep(0.8 * attempt)
-                    for key in _select_ordered_keys(bucket, keys):
+                for attempt in range(max_attempts):
+                    avail = _select_ordered_keys(bucket, keys, exclude_cooled=True)
+                    if not avail:
+                        wait_s = _shortest_cooldown_sec(bucket, keys)
+                        if attempt > 0 or wait_s > 5.0 or max_attempts <= 1:
+                            last_err = last_err or f"All keys in cooldown ({wait_s:.1f}s remaining)"
+                            break
+                        await asyncio.sleep(max(0.05, wait_s))
+                        avail = _select_ordered_keys(bucket, keys, exclude_cooled=True)
+                        if not avail:
+                            break
+                    elif attempt > 0:
+                        await asyncio.sleep(min(4.0, 0.8 * attempt))
+                    for key in avail:
                         headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
                         resp = await client.post(f"{self.base_url}/chat/completions", headers=headers, json=payload)
                         if resp.status_code == 200:
@@ -602,6 +639,7 @@ class OpenAIResponsesAdapter:
         prompt_cache_key: str = "",
         on_text_delta: Callable[[str], Awaitable[None]] | None = None,
         on_thinking_delta: Callable[[str], Awaitable[None]] | None = None,
+        max_429_retries: int = 1,
     ) -> dict[str, Any]:
         is_local = any(h in self.base_url for h in ("127.0.0.1", "localhost", "::1"))
         keys = self.api_keys or (["local"] if is_local else [])
@@ -633,38 +671,33 @@ class OpenAIResponsesAdapter:
         try:
             async with create_async_http_client(timeout=httpx.Timeout(timeout, connect=20.0), target_url=self.base_url) as client:
                 _rb = f"openai_resp:{self.base_url}:{self.model}"
-                for key in _select_ordered_keys(_rb, keys):
-                    headers = {
-                        "Authorization": f"Bearer {key}",
-                        "Content-Type": "application/json",
-                        "Accept": "text/event-stream, application/json",
-                    }
-                    active_payload = dict(payload)
-                    for _compat_try in range(2):
-                        if not stream:
-                            resp = await client.post(f"{self.base_url}/responses", headers=headers, json=active_payload)
-                            if resp.status_code == 200:
-                                return parse_openai_responses_body(resp)
-                            last_err = f"HTTP {resp.status_code}: {resp.text[:400]}"
-                            if (
-                                resp.status_code == 400
-                                and "prompt_cache_key" in active_payload
-                                and ("prompt_cache_key" in last_err.lower() or "unknown" in last_err.lower() or "unrecognized" in last_err.lower())
-                            ):
-                                active_payload.pop("prompt_cache_key", None)
-                                continue
-                            if resp.status_code in (404, 405, 501):
-                                raise LookupError(f"Responses endpoint unavailable ({last_err})")
-                            if resp.status_code in (429, 503, 529):
-                                _mark_key_cooldown(_rb, key, resp.status_code, resp.headers.get("retry-after"))
-                                await asyncio.sleep(0.5)
-                                break
-                            raise RuntimeError(f"OpenAI Responses API error ({last_err})")
-
-                        async with client.stream("POST", f"{self.base_url}/responses", headers=headers, json=active_payload) as resp:
-                            if resp.status_code != 200:
-                                err_body = (await resp.aread()).decode("utf-8", errors="replace")[:400]
-                                last_err = f"HTTP {resp.status_code}: {err_body}"
+                max_attempts = max(0, int(max_429_retries)) + 1
+                for attempt in range(max_attempts):
+                    _avail_r = _select_ordered_keys(_rb, keys, exclude_cooled=True)
+                    if not _avail_r:
+                        wait_s = _shortest_cooldown_sec(_rb, keys)
+                        if attempt > 0 or wait_s > 5.0 or max_attempts <= 1:
+                            last_err = last_err or f"All keys in cooldown ({wait_s:.1f}s remaining)"
+                            break
+                        await asyncio.sleep(max(0.05, wait_s))
+                        _avail_r = _select_ordered_keys(_rb, keys, exclude_cooled=True)
+                        if not _avail_r:
+                            break
+                    elif attempt > 0:
+                        await asyncio.sleep(min(4.0, 0.8 * attempt))
+                    for key in _avail_r:
+                        headers = {
+                            "Authorization": f"Bearer {key}",
+                            "Content-Type": "application/json",
+                            "Accept": "text/event-stream, application/json",
+                        }
+                        active_payload = dict(payload)
+                        for _compat_try in range(2):
+                            if not stream:
+                                resp = await client.post(f"{self.base_url}/responses", headers=headers, json=active_payload)
+                                if resp.status_code == 200:
+                                    return parse_openai_responses_body(resp)
+                                last_err = f"HTTP {resp.status_code}: {resp.text[:400]}"
                                 if (
                                     resp.status_code == 400
                                     and "prompt_cache_key" in active_payload
@@ -680,68 +713,87 @@ class OpenAIResponsesAdapter:
                                     break
                                 raise RuntimeError(f"OpenAI Responses API error ({last_err})")
 
-                            ctype = (resp.headers.get("content-type") or "").lower()
-                            if "application/json" in ctype and "text/event-stream" not in ctype:
-                                raw_bytes = await resp.aread()
-                                try:
-                                    return json.loads(raw_bytes.decode("utf-8", errors="replace"))
-                                except ValueError:
-                                    return {"output": []}
+                            async with client.stream("POST", f"{self.base_url}/responses", headers=headers, json=active_payload) as resp:
+                                if resp.status_code != 200:
+                                    err_body = (await resp.aread()).decode("utf-8", errors="replace")[:400]
+                                    last_err = f"HTTP {resp.status_code}: {err_body}"
+                                    if (
+                                        resp.status_code == 400
+                                        and "prompt_cache_key" in active_payload
+                                        and ("prompt_cache_key" in last_err.lower() or "unknown" in last_err.lower() or "unrecognized" in last_err.lower())
+                                    ):
+                                        active_payload.pop("prompt_cache_key", None)
+                                        continue
+                                    if resp.status_code in (404, 405, 501):
+                                        raise LookupError(f"Responses endpoint unavailable ({last_err})")
+                                    if resp.status_code in (429, 503, 529):
+                                        _mark_key_cooldown(_rb, key, resp.status_code, resp.headers.get("retry-after"))
+                                        await asyncio.sleep(0.5)
+                                        break
+                                    raise RuntimeError(f"OpenAI Responses API error ({last_err})")
 
-                            completed: dict[str, Any] | None = None
-                            deltas: list[str] = []
-                            fn_calls: list[dict[str, Any]] = []
-                            raw_fallback: list[str] = []
-                            async for raw_line in resp.aiter_lines():
-                                s = raw_line.strip()
-                                if not s:
-                                    continue
-                                if not s.startswith("data:") and not s.startswith("event:") and not s.startswith(":"):
-                                    raw_fallback.append(s)
-                                    continue
-                                if not s.startswith("data:"):
-                                    continue
-                                body_s = s[5:].strip()
-                                if not body_s:
-                                    continue
-                                if body_s == "[DONE]":
-                                    break
-                                try:
-                                    ev = json.loads(body_s)
-                                except ValueError:
-                                    continue
-                                if not isinstance(ev, dict):
-                                    continue
-                                etype = str(ev.get("type") or "")
-                                if etype == "response.output_text.delta" and isinstance(ev.get("delta"), str):
-                                    deltas.append(ev["delta"])
-                                    if on_text_delta:
-                                        await on_text_delta(ev["delta"])
-                                elif etype in ("response.reasoning_summary_text.delta", "response.reasoning_text.delta") and isinstance(ev.get("delta"), str):
-                                    if on_thinking_delta:
-                                        await on_thinking_delta(ev["delta"])
-                                elif etype == "response.output_item.done" and isinstance(ev.get("item"), dict):
-                                    if ev["item"].get("type") == "function_call":
-                                        fn_calls.append(ev["item"])
-                                elif etype in ("response.completed", "response.incomplete") and isinstance(ev.get("response"), dict):
-                                    completed = ev["response"]
-                                    break
-                                elif etype in ("response.failed", "error"):
-                                    err_obj = ev.get("error") or (ev.get("response") or {}).get("error") or ev
-                                    raise RuntimeError(f"OpenAI Responses stream error: {str(err_obj)[:300]}")
+                                ctype = (resp.headers.get("content-type") or "").lower()
+                                if "application/json" in ctype and "text/event-stream" not in ctype:
+                                    raw_bytes = await resp.aread()
+                                    try:
+                                        return json.loads(raw_bytes.decode("utf-8", errors="replace"))
+                                    except ValueError:
+                                        return {"output": []}
 
-                            if completed is not None:
-                                return completed
-                            if not deltas and not fn_calls and raw_fallback:
-                                try:
-                                    return json.loads("\n".join(raw_fallback))
-                                except ValueError:
-                                    pass
-                            output: list[dict[str, Any]] = []
-                            if deltas:
-                                output.append({"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "".join(deltas)}]})
-                            output.extend(fn_calls)
-                            return {"output": output}
+                                completed: dict[str, Any] | None = None
+                                deltas: list[str] = []
+                                fn_calls: list[dict[str, Any]] = []
+                                raw_fallback: list[str] = []
+                                async for raw_line in resp.aiter_lines():
+                                    s = raw_line.strip()
+                                    if not s:
+                                        continue
+                                    if not s.startswith("data:") and not s.startswith("event:") and not s.startswith(":"):
+                                        raw_fallback.append(s)
+                                        continue
+                                    if not s.startswith("data:"):
+                                        continue
+                                    body_s = s[5:].strip()
+                                    if not body_s:
+                                        continue
+                                    if body_s == "[DONE]":
+                                        break
+                                    try:
+                                        ev = json.loads(body_s)
+                                    except ValueError:
+                                        continue
+                                    if not isinstance(ev, dict):
+                                        continue
+                                    etype = str(ev.get("type") or "")
+                                    if etype == "response.output_text.delta" and isinstance(ev.get("delta"), str):
+                                        deltas.append(ev["delta"])
+                                        if on_text_delta:
+                                            await on_text_delta(ev["delta"])
+                                    elif etype in ("response.reasoning_summary_text.delta", "response.reasoning_text.delta") and isinstance(ev.get("delta"), str):
+                                        if on_thinking_delta:
+                                            await on_thinking_delta(ev["delta"])
+                                    elif etype == "response.output_item.done" and isinstance(ev.get("item"), dict):
+                                        if ev["item"].get("type") == "function_call":
+                                            fn_calls.append(ev["item"])
+                                    elif etype in ("response.completed", "response.incomplete") and isinstance(ev.get("response"), dict):
+                                        completed = ev["response"]
+                                        break
+                                    elif etype in ("response.failed", "error"):
+                                        err_obj = ev.get("error") or (ev.get("response") or {}).get("error") or ev
+                                        raise RuntimeError(f"OpenAI Responses stream error: {str(err_obj)[:300]}")
+
+                                if completed is not None:
+                                    return completed
+                                if not deltas and not fn_calls and raw_fallback:
+                                    try:
+                                        return json.loads("\n".join(raw_fallback))
+                                    except ValueError:
+                                        pass
+                                output: list[dict[str, Any]] = []
+                                if deltas:
+                                    output.append({"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "".join(deltas)}]})
+                                output.extend(fn_calls)
+                                return {"output": output}
         except httpx.HTTPError as exc:
             raise RuntimeError(format_network_error(exc, self.base_url)) from exc
         raise RuntimeError(f"All API keys exhausted or unavailable: {last_err}")
@@ -856,6 +908,7 @@ class AnthropicAPIAdapter:
         enable_prompt_cache: bool = True,
         on_text_delta: Callable[[str], Awaitable[None]] | None = None,
         on_thinking_delta: Callable[[str], Awaitable[None]] | None = None,
+        max_429_retries: int = 1,
     ) -> dict[str, Any]:
         if not self.api_keys:
             raise ValueError("未配置 Anthropic API Key，请在「设置」中填入或切换 Antigravity CLI 内的 Claude 模型。")
@@ -918,37 +971,38 @@ class AnthropicAPIAdapter:
             async with create_async_http_client(timeout=http_to, target_url=self.base_url) as client:
                 is_official_ant = "api.anthropic.com" in self.base_url.lower()
                 _ab = f"anthropic:{self.base_url}:{self.model}"
-                for key in _select_ordered_keys(_ab, self.api_keys):
-                    headers = {
-                        "x-api-key": key,
-                        "anthropic-version": "2023-06-01",
-                        "Content-Type": "application/json",
-                        "Accept": "text/event-stream, application/json",
-                    }
-                    if not is_official_ant:
-                        headers["Authorization"] = f"Bearer {key}"
-                    use_cache_now = bool(enable_prompt_cache)
-                    for _compat_try in range(2):
-                        payload = _build_ant_payload(use_cache_now)
-                        if not stream:
-                            resp = await client.post(ep, headers=headers, json=payload)
-                            if resp.status_code == 200:
-                                _mark_key_success(_ab, self.api_keys, key)
-                                return resp.json()
-                            last_err = f"HTTP {resp.status_code}: {resp.text[:400]}"
-                            if resp.status_code == 400 and use_cache_now and "cache_control" in last_err.lower():
-                                use_cache_now = False
-                                continue
-                            if resp.status_code in (429, 503, 529):
-                                _mark_key_cooldown(_ab, key, resp.status_code, resp.headers.get("retry-after"))
-                                await asyncio.sleep(0.5)
-                                break
-                            raise RuntimeError(f"Anthropic API error {last_err}")
-
-                        async with client.stream("POST", ep, headers=headers, json=payload) as resp:
-                            if resp.status_code != 200:
-                                err_body = (await resp.aread()).decode("utf-8", errors="replace")[:400]
-                                last_err = f"HTTP {resp.status_code}: {err_body}"
+                max_attempts = max(0, int(max_429_retries)) + 1
+                for attempt in range(max_attempts):
+                    _avail_a = _select_ordered_keys(_ab, self.api_keys, exclude_cooled=True)
+                    if not _avail_a:
+                        wait_s = _shortest_cooldown_sec(_ab, self.api_keys)
+                        if attempt > 0 or wait_s > 5.0 or max_attempts <= 1:
+                            last_err = last_err or f"All keys in cooldown ({wait_s:.1f}s remaining)"
+                            break
+                        await asyncio.sleep(max(0.05, wait_s))
+                        _avail_a = _select_ordered_keys(_ab, self.api_keys, exclude_cooled=True)
+                        if not _avail_a:
+                            break
+                    elif attempt > 0:
+                        await asyncio.sleep(min(4.0, 0.8 * attempt))
+                    for key in _avail_a:
+                        headers = {
+                            "x-api-key": key,
+                            "anthropic-version": "2023-06-01",
+                            "Content-Type": "application/json",
+                            "Accept": "text/event-stream, application/json",
+                        }
+                        if not is_official_ant:
+                            headers["Authorization"] = f"Bearer {key}"
+                        use_cache_now = bool(enable_prompt_cache)
+                        for _compat_try in range(2):
+                            payload = _build_ant_payload(use_cache_now)
+                            if not stream:
+                                resp = await client.post(ep, headers=headers, json=payload)
+                                if resp.status_code == 200:
+                                    _mark_key_success(_ab, self.api_keys, key)
+                                    return resp.json()
+                                last_err = f"HTTP {resp.status_code}: {resp.text[:400]}"
                                 if resp.status_code == 400 and use_cache_now and "cache_control" in last_err.lower():
                                     use_cache_now = False
                                     continue
@@ -958,83 +1012,96 @@ class AnthropicAPIAdapter:
                                     break
                                 raise RuntimeError(f"Anthropic API error {last_err}")
 
-                            ctype = (resp.headers.get("content-type") or "").lower()
-                            if "application/json" in ctype and "text/event-stream" not in ctype:
-                                return json.loads((await resp.aread()).decode("utf-8", errors="replace"))
+                            async with client.stream("POST", ep, headers=headers, json=payload) as resp:
+                                if resp.status_code != 200:
+                                    err_body = (await resp.aread()).decode("utf-8", errors="replace")[:400]
+                                    last_err = f"HTTP {resp.status_code}: {err_body}"
+                                    if resp.status_code == 400 and use_cache_now and "cache_control" in last_err.lower():
+                                        use_cache_now = False
+                                        continue
+                                    if resp.status_code in (429, 503, 529):
+                                        _mark_key_cooldown(_ab, key, resp.status_code, resp.headers.get("retry-after"))
+                                        await asyncio.sleep(0.5)
+                                        break
+                                    raise RuntimeError(f"Anthropic API error {last_err}")
 
-                            blocks_by_idx: dict[int, dict[str, Any]] = {}
-                            tool_json_bufs: dict[int, list[str]] = {}
-                            usage: dict[str, Any] = {}
-                            resp_model = self.model
-                            async for raw_line in resp.aiter_lines():
-                                s = raw_line.strip()
-                                if not s.startswith("data:"):
-                                    continue
-                                body_s = s[5:].strip()
-                                if not body_s or body_s == "[DONE]":
-                                    break
-                                try:
-                                    ev = json.loads(body_s)
-                                except ValueError:
-                                    continue
-                                if not isinstance(ev, dict):
-                                    continue
-                                etype = str(ev.get("type") or "")
-                                if etype == "message_start":
-                                    msg_obj = ev.get("message") if isinstance(ev.get("message"), dict) else {}
-                                    if msg_obj.get("model"):
-                                        resp_model = str(msg_obj["model"])
-                                    if isinstance(msg_obj.get("usage"), dict):
-                                        usage.update(msg_obj["usage"])
-                                elif etype == "content_block_start":
-                                    idx = int(ev.get("index", len(blocks_by_idx)))
-                                    cb = dict(ev.get("content_block") or {})
-                                    if cb.get("type") == "tool_use":
-                                        tool_json_bufs[idx] = []
-                                    blocks_by_idx[idx] = cb
-                                elif etype == "content_block_delta":
-                                    idx = int(ev.get("index", 0))
-                                    delta = ev.get("delta") if isinstance(ev.get("delta"), dict) else {}
-                                    dtype = str(delta.get("type") or "")
-                                    blk = blocks_by_idx.setdefault(idx, {"type": "text", "text": ""})
-                                    if dtype == "text_delta" and isinstance(delta.get("text"), str):
-                                        blk["text"] = str(blk.get("text") or "") + delta["text"]
-                                        if on_text_delta:
-                                            await on_text_delta(delta["text"])
-                                    elif dtype == "thinking_delta" and isinstance(delta.get("thinking"), str):
-                                        blk["thinking"] = str(blk.get("thinking") or "") + delta["thinking"]
-                                        if on_thinking_delta:
-                                            await on_thinking_delta(delta["thinking"])
-                                    elif dtype == "signature_delta" and isinstance(delta.get("signature"), str):
-                                        blk["signature"] = str(blk.get("signature") or "") + delta["signature"]
-                                    elif dtype == "input_json_delta" and isinstance(delta.get("partial_json"), str):
-                                        tool_json_bufs.setdefault(idx, []).append(delta["partial_json"])
-                                elif etype == "content_block_stop":
-                                    idx = int(ev.get("index", 0))
-                                    if idx in tool_json_bufs and idx in blocks_by_idx:
-                                        raw_j = "".join(tool_json_bufs[idx]).strip()
-                                        if raw_j:
-                                            try:
-                                                blocks_by_idx[idx]["input"] = json.loads(raw_j)
-                                            except ValueError:
-                                                blocks_by_idx[idx]["input"] = {}
-                                elif etype == "message_delta":
-                                    if isinstance(ev.get("usage"), dict):
-                                        for uk, uv in ev["usage"].items():
-                                            if uv is None:
-                                                continue
-                                            # Never let a relay's placeholder 0 in message_delta wipe non-zero input/cache tokens from message_start!
-                                            if isinstance(uv, (int, float)) and uv == 0 and uk in usage and (usage.get(uk) or 0) > 0:
-                                                continue
-                                            usage[uk] = uv
-                                elif etype == "message_stop":
-                                    break
-                                elif etype == "error":
-                                    err_obj = ev.get("error") or ev
-                                    raise RuntimeError(f"Anthropic stream error: {str(err_obj)[:300]}")
+                                ctype = (resp.headers.get("content-type") or "").lower()
+                                if "application/json" in ctype and "text/event-stream" not in ctype:
+                                    return json.loads((await resp.aread()).decode("utf-8", errors="replace"))
 
-                            content = [blocks_by_idx[k] for k in sorted(blocks_by_idx.keys())]
-                            return {"model": resp_model, "content": content, "usage": usage}
+                                blocks_by_idx: dict[int, dict[str, Any]] = {}
+                                tool_json_bufs: dict[int, list[str]] = {}
+                                usage: dict[str, Any] = {}
+                                resp_model = self.model
+                                async for raw_line in resp.aiter_lines():
+                                    s = raw_line.strip()
+                                    if not s.startswith("data:"):
+                                        continue
+                                    body_s = s[5:].strip()
+                                    if not body_s or body_s == "[DONE]":
+                                        break
+                                    try:
+                                        ev = json.loads(body_s)
+                                    except ValueError:
+                                        continue
+                                    if not isinstance(ev, dict):
+                                        continue
+                                    etype = str(ev.get("type") or "")
+                                    if etype == "message_start":
+                                        msg_obj = ev.get("message") if isinstance(ev.get("message"), dict) else {}
+                                        if msg_obj.get("model"):
+                                            resp_model = str(msg_obj["model"])
+                                        if isinstance(msg_obj.get("usage"), dict):
+                                            usage.update(msg_obj["usage"])
+                                    elif etype == "content_block_start":
+                                        idx = int(ev.get("index", len(blocks_by_idx)))
+                                        cb = dict(ev.get("content_block") or {})
+                                        if cb.get("type") == "tool_use":
+                                            tool_json_bufs[idx] = []
+                                        blocks_by_idx[idx] = cb
+                                    elif etype == "content_block_delta":
+                                        idx = int(ev.get("index", 0))
+                                        delta = ev.get("delta") if isinstance(ev.get("delta"), dict) else {}
+                                        dtype = str(delta.get("type") or "")
+                                        blk = blocks_by_idx.setdefault(idx, {"type": "text", "text": ""})
+                                        if dtype == "text_delta" and isinstance(delta.get("text"), str):
+                                            blk["text"] = str(blk.get("text") or "") + delta["text"]
+                                            if on_text_delta:
+                                                await on_text_delta(delta["text"])
+                                        elif dtype == "thinking_delta" and isinstance(delta.get("thinking"), str):
+                                            blk["thinking"] = str(blk.get("thinking") or "") + delta["thinking"]
+                                            if on_thinking_delta:
+                                                await on_thinking_delta(delta["thinking"])
+                                        elif dtype == "signature_delta" and isinstance(delta.get("signature"), str):
+                                            blk["signature"] = str(blk.get("signature") or "") + delta["signature"]
+                                        elif dtype == "input_json_delta" and isinstance(delta.get("partial_json"), str):
+                                            tool_json_bufs.setdefault(idx, []).append(delta["partial_json"])
+                                    elif etype == "content_block_stop":
+                                        idx = int(ev.get("index", 0))
+                                        if idx in tool_json_bufs and idx in blocks_by_idx:
+                                            raw_j = "".join(tool_json_bufs[idx]).strip()
+                                            if raw_j:
+                                                try:
+                                                    blocks_by_idx[idx]["input"] = json.loads(raw_j)
+                                                except ValueError:
+                                                    blocks_by_idx[idx]["input"] = {}
+                                    elif etype == "message_delta":
+                                        if isinstance(ev.get("usage"), dict):
+                                            for uk, uv in ev["usage"].items():
+                                                if uv is None:
+                                                    continue
+                                                # Never let a relay's placeholder 0 in message_delta wipe non-zero input/cache tokens from message_start!
+                                                if isinstance(uv, (int, float)) and uv == 0 and uk in usage and (usage.get(uk) or 0) > 0:
+                                                    continue
+                                                usage[uk] = uv
+                                    elif etype == "message_stop":
+                                        break
+                                    elif etype == "error":
+                                        err_obj = ev.get("error") or ev
+                                        raise RuntimeError(f"Anthropic stream error: {str(err_obj)[:300]}")
+
+                                content = [blocks_by_idx[k] for k in sorted(blocks_by_idx.keys())]
+                                return {"model": resp_model, "content": content, "usage": usage}
         except httpx.HTTPError as exc:
             raise RuntimeError(format_network_error(exc, self.base_url)) from exc
         raise RuntimeError(f"All Anthropic API keys exhausted or unavailable: {last_err}")

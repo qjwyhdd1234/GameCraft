@@ -11,6 +11,8 @@ Supports:
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import os
 import json
 import mimetypes
 from pathlib import Path
@@ -259,6 +261,117 @@ async def invoke_open_cloud(
     return {"ok": True, "endpoint": ep, "method": m, "data": res}
 
 
+
+
+class OpenCloudAssetCache:
+    """SHA-256 upload deduplication cache & pending operation ledger (Stage 4)."""
+
+    def __init__(self, cache_dir: Path | None = None) -> None:
+        if cache_dir is None:
+            try:
+                from ..config import SNAPSHOTS_DIR
+                cache_dir = SNAPSHOTS_DIR.parent
+            except Exception:
+                cache_dir = Path.home() / ".gamecraft"
+        self.path = Path(cache_dir) / "open_cloud_assets.json"
+
+    @staticmethod
+    def sha256_file(file_path: Path) -> str:
+        h = hashlib.sha256()
+        with Path(file_path).open("rb") as fh:
+            for chunk in iter(lambda: fh.read(65536), b""):
+                h.update(chunk)
+        return h.hexdigest()
+
+    def _load(self) -> dict[str, Any]:
+        if self.path.is_file():
+            try:
+                data = json.loads(self.path.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    data.setdefault("uploaded", {})
+                    data.setdefault("pending", {})
+                    data.setdefault("operations", {})
+                    return data
+            except Exception:
+                pass
+        return {"uploaded": {}, "pending": {}, "operations": {}}
+
+    def _save(self, data: dict[str, Any]) -> None:
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(tmp, self.path)
+        except Exception:
+            pass
+
+    @staticmethod
+    def _cache_key(sha256: str, scope: str = "") -> str:
+        return f"{scope}:{sha256}" if scope else sha256
+
+    @staticmethod
+    def compute_scope(*, creator_user_id: str = "", creator_group_id: str = "", asset_type: str = "Model") -> str:
+        t = str(asset_type or "Model").strip() or "Model"
+        cg, cu = str(creator_group_id or "").strip(), str(creator_user_id or "").strip()
+        if cg.isdigit(): return f"group:{cg}:{t}"
+        if cu.isdigit(): return f"user:{cu}:{t}"
+        return ""
+
+    def lookup(self, sha256: str, *, scope: str = "") -> dict[str, Any] | None:
+        uploaded = self._load()["uploaded"]
+        entry = uploaded.get(self._cache_key(sha256, scope)) if scope else uploaded.get(sha256)
+        return dict(entry) if isinstance(entry, dict) and entry.get("assetId") else None
+
+    def record_uploaded(self, sha256: str, entry: dict[str, Any], *, operation_id: str = "", scope: str = "") -> None:
+        data = self._load()
+        now = round(time.time(), 3)
+        data["uploaded"][self._cache_key(sha256, scope)] = {**entry, "sha256": sha256, "cacheScope": scope, "uploadedAt": now}
+        if operation_id:
+            prev = data["pending"].pop(operation_id, None) or data["operations"].get(operation_id) or {}
+            data["operations"][operation_id] = {**prev, **entry, "operationId": operation_id, "status": "uploaded", "updatedAt": now}
+        self._save(data)
+
+    def record_pending(self, operation_id: str, meta: dict[str, Any]) -> None:
+        if not operation_id: return
+        data = self._load()
+        now = round(time.time(), 3)
+        rec = {**meta, "operationId": operation_id, "status": "pending", "createdAt": now, "updatedAt": now}
+        data["pending"][operation_id] = rec
+        data["operations"][operation_id] = {**(data["operations"].get(operation_id) or {}), **rec}
+        self._save(data)
+
+    def get_pending(self, operation_id: str) -> dict[str, Any] | None:
+        row = self._load()["pending"].get(operation_id)
+        return dict(row) if isinstance(row, dict) else None
+
+    def get_operation(self, operation_id: str) -> dict[str, Any] | None:
+        d = self._load()
+        row = d["operations"].get(operation_id) or d["pending"].get(operation_id)
+        return dict(row) if isinstance(row, dict) else None
+
+    def mark_operation_failed(self, operation_id: str, error: Any, raw_data: Any = None) -> None:
+        if not operation_id: return
+        data = self._load()
+        prev = data["pending"].pop(operation_id, None) or data["operations"].get(operation_id) or {}
+        data["operations"][operation_id] = {**prev, "operationId": operation_id, "status": "failed", "error": error, "rawData": raw_data, "updatedAt": round(time.time(), 3)}
+        self._save(data)
+
+    def mark_insertion(self, operation_id: str, target_key: str, state: str, result: Any = None) -> None:
+        if not operation_id: return
+        data = self._load()
+        op = dict(data["operations"].get(operation_id) or data["pending"].get(operation_id) or {"operationId": operation_id})
+        ins = dict(op.get("insertions") or {})
+        ins[target_key] = {"state": state, "updatedAt": round(time.time(), 3), "result": result}
+        op["insertions"] = ins
+        if state == "inserted": op["status"] = "inserted"
+        data["operations"][operation_id] = op
+        self._save(data)
+
+    def list_summary(self) -> dict[str, Any]:
+        data = self._load()
+        return {"cachedCount": len(data["uploaded"]), "pending": list(data["pending"].values())}
+
+
 async def upload_and_insert_asset(
     studio_bridge: StudioBridge,
     file_path: Path,
@@ -273,6 +386,9 @@ async def upload_and_insert_asset(
     position: list[float] | None = None,
     poll_timeout_sec: float = 45.0,
     studio_id: str | None = None,
+    skip_preflight: bool = False,
+    force_reupload: bool = False,
+    cache_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Upload a local 3D model / image / audio file via Open Cloud and optionally insert into Studio."""
     abs_path = file_path.resolve()
@@ -292,7 +408,19 @@ async def upload_and_insert_asset(
     name_clean = str(display_name or abs_path.stem).strip()[:50] or "GameCraftAsset"
     desc_clean = str(description or f"Uploaded by GameCraft ({abs_path.name})").strip()[:900]
 
-    # Resolve creator (userId or groupId) from explicit args or live Studio place
+    preflight_report: dict[str, Any] | None = None
+    if ext == ".glb" and not skip_preflight:
+        from .glb_preflight import inspect_glb_preflight
+        preflight_report = await asyncio.to_thread(inspect_glb_preflight, abs_path)
+        if not preflight_report.get("passed"):
+            return {
+                "ok": False,
+                "preflightBlocked": True,
+                "preflight": preflight_report,
+                "error": "上传前 3D 预检未通过: " + "; ".join(preflight_report.get("errors") or []),
+            }
+
+    # Resolve creator (userId or groupId) before cache lookup so cross-account uploads never collide
     creation_context: dict[str, Any] = {}
     if creator_group_id and str(creator_group_id).strip().isdigit():
         creation_context["creator"] = {"groupId": str(creator_group_id).strip()}
@@ -311,10 +439,36 @@ async def upload_and_insert_asset(
                 "placeMeta": meta,
             }
         if c_id > 0:
-            if c_type.lower() == "group":
-                creation_context["creator"] = {"groupId": str(c_id)}
-            else:
-                creation_context["creator"] = {"userId": str(c_id)}
+            creation_context["creator"] = {"groupId": str(c_id)} if c_type.lower() == "group" else {"userId": str(c_id)}
+
+    _cr = creation_context.get("creator") or {}
+    _cr_tag = f"group:{_cr['groupId']}" if _cr.get("groupId") else (f"user:{_cr['userId']}" if _cr.get("userId") else "default")
+    cache_scope = f"{_cr_tag}:{oc_type}"
+
+    asset_cache = OpenCloudAssetCache(cache_dir=cache_dir)
+    file_sha = await asyncio.to_thread(asset_cache.sha256_file, abs_path)
+    if not force_reupload:
+        hit = asset_cache.lookup(file_sha, scope=cache_scope)
+        if hit:
+            cached_id = str(hit["assetId"])
+            out_hit: dict[str, Any] = {
+                "ok": True, "cacheHit": True, "sha256": file_sha,
+                "assetId": cached_id, "assetUri": f"rbxassetid://{cached_id}",
+                "assetType": hit.get("assetType") or oc_type,
+                "displayName": name_clean, "file": str(abs_path),
+                "preflight": preflight_report, "inserted": False,
+            }
+            if insert_into_scene and cached_id:
+                ins_res = await insert_roblox_asset(
+                    studio_bridge, asset_id=cached_id, asset_name=name_clean,
+                    asset_type=default_insert_type, parent_path=parent_path,
+                    position=position, studio_id=studio_id,
+                )
+                out_hit["inserted"] = bool(ins_res.get("ok"))
+                out_hit["insertResult"] = ins_res
+            return out_hit
+
+
 
     req_obj: dict[str, Any] = {
         "assetType": oc_type,
@@ -342,8 +496,13 @@ async def upload_and_insert_asset(
     asset_id = _extract_asset_id(raw_data)
     op_id = _extract_operation_id(raw_data)
 
-    # Poll async operation until Roblox returns final assetId
+    # Persist pending operation immediately before polling
     if not asset_id and op_id:
+        asset_cache.record_pending(op_id, {
+            "sha256": file_sha, "cacheScope": cache_scope, "file": str(abs_path), "displayName": name_clean,
+            "assetType": oc_type, "insertType": default_insert_type,
+            "parentPath": parent_path, "position": position,
+        })
         deadline = time.monotonic() + max(5.0, min(float(poll_timeout_sec), 120.0))
         poll_interval = 1.5
         last_poll: Any = None
@@ -368,16 +527,33 @@ async def upload_and_insert_asset(
                 break
             poll_interval = min(poll_interval * 1.35, 4.0)
         if not asset_id:
+            if isinstance(raw_data, dict) and raw_data.get("error"):
+                asset_cache.mark_operation_failed(op_id, raw_data.get("error"), raw_data)
+                return {"ok": False, "pending": False, "status": "failed", "sha256": file_sha, "operationId": op_id, "error": str(raw_data.get("error")), "data": raw_data}
+            asset_cache.record_pending(op_id, {
+                "sha256": file_sha, "cacheScope": cache_scope, "file": str(abs_path), "displayName": name_clean,
+                "assetType": oc_type, "insertType": default_insert_type,
+                "parentPath": parent_path, "position": position,
+            })
             return {
                 "ok": True,
                 "pending": True,
+                "sha256": file_sha,
                 "operationId": op_id,
                 "message": "资产已提交上传，Roblox 云端仍在处理/审核中，可稍后用 operationId 查询状态。",
                 "lastPoll": last_poll,
             }
 
+    if asset_id:
+        asset_cache.record_uploaded(file_sha, {
+            "assetId": asset_id, "assetUri": f"rbxassetid://{asset_id}",
+            "assetType": oc_type, "displayName": name_clean, "file": str(abs_path),
+        }, operation_id=op_id, scope=cache_scope)
     out: dict[str, Any] = {
         "ok": True,
+        "cacheHit": False,
+        "sha256": file_sha,
+        "preflight": preflight_report,
         "assetId": asset_id,
         "assetUri": f"rbxassetid://{asset_id}" if asset_id else "",
         "assetType": oc_type,
@@ -478,3 +654,70 @@ async def insert_roblox_asset(
         "movedToPosition": moved,
         "data": data,
     }
+
+
+async def resume_pending_operation(
+    studio_bridge: StudioBridge,
+    operation_id: str,
+    *,
+    insert_into_scene: bool = True,
+    studio_id: str | None = None,
+    cache_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Resume polling a previously timed-out Open Cloud upload operation and optionally insert into Studio."""
+    op_id = str(operation_id or "").strip()
+    if not op_id:
+        return {"ok": False, "error": "缺少 operation_id"}
+    cache = OpenCloudAssetCache(cache_dir=cache_dir)
+    meta = cache.get_operation(op_id) or {}
+    has_orig_meta = bool(meta and (meta.get("file") or meta.get("displayName") or meta.get("parentPath") or meta.get("sha256")))
+    poll_res = await invoke_open_cloud(
+        studio_bridge, endpoint=f"/assets/v1/operations/{op_id}", method="GET",
+        scopes=["asset:read"], studio_id=studio_id, timeout=20.0,
+    )
+    if not poll_res.get("ok"):
+        return poll_res
+    pdata = poll_res.get("data")
+    asset_id = _extract_asset_id(pdata)
+    if isinstance(pdata, dict) and pdata.get("error") and (pdata.get("done") or not asset_id):
+        cache.mark_operation_failed(op_id, pdata.get("error"), pdata)
+        return {"ok": False, "pending": False, "status": "failed", "operationId": op_id, "error": str(pdata.get("error")), "data": pdata}
+    if not asset_id:
+        return {"ok": True, "pending": True, "status": "pending", "operationId": op_id, "message": "云端仍在处理中，请稍后重试。", "data": pdata}
+    sha = str(meta.get("sha256") or "")
+    name = str(meta.get("displayName") or op_id)
+    if sha:
+        cache.record_uploaded(sha, {
+            "assetId": asset_id, "assetUri": f"rbxassetid://{asset_id}",
+            "assetType": str(meta.get("assetType") or "Model"),
+            "displayName": name, "file": str(meta.get("file") or ""),
+        }, operation_id=op_id, scope=str(meta.get("cacheScope") or ""))
+    out: dict[str, Any] = {
+        "ok": True, "pending": False, "status": "uploaded", "operationId": op_id,
+        "assetId": asset_id, "assetUri": f"rbxassetid://{asset_id}", "inserted": False,
+    }
+    if insert_into_scene:
+        if not has_orig_meta:
+            out["skippedInsertReason"] = "missing_operation_metadata"
+            return out
+        target_key = f"{studio_id or 'default'}::{meta.get('parentPath') or ''}::{name}"
+        prev_ins = (meta.get("insertions") or {}).get(target_key) or {}
+        if prev_ins.get("state") in ("inserting", "inserted"):
+            out["inserted"] = prev_ins.get("state") == "inserted"
+            out["alreadyInserted"] = True
+            out["status"] = "inserted" if out["inserted"] else "inserting"
+            out["insertResult"] = prev_ins.get("result")
+            return out
+        cache.mark_insertion(op_id, target_key, "inserting")
+        ins_res = await insert_roblox_asset(
+            studio_bridge, asset_id=asset_id, asset_name=name,
+            asset_type=str(meta.get("insertType") or "Model"),
+            parent_path=str(meta.get("parentPath") or ""),
+            position=meta.get("position"), studio_id=studio_id,
+        )
+        ok_ins = bool(ins_res.get("ok"))
+        cache.mark_insertion(op_id, target_key, "inserted" if ok_ins else "insert_failed", ins_res)
+        out["inserted"] = ok_ins
+        out["status"] = "inserted" if ok_ins else "insert_failed"
+        out["insertResult"] = ins_res
+    return out

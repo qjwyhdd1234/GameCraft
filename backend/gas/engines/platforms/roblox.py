@@ -510,10 +510,12 @@ def _run_subprocess_sync(cmd: list[str], cwd: Path, timeout: float = 25.0) -> tu
         _ = deadline
         while proc.poll() is None:
             if is_current_op_cancelled():
-                proc.terminate()
+                from ..op_registry import terminate_process_tree
+                terminate_process_tree(proc, timeout=3.0)
                 raise OperationCancelledError("操作已手动停止")
             if _t.monotonic() >= t_end:
-                proc.kill()
+                from ..op_registry import terminate_process_tree
+                terminate_process_tree(proc, timeout=3.0)
                 raise subprocess.TimeoutExpired(cmd, timeout)
             _t.sleep(0.08)
         out, err = proc.communicate(timeout=2.0)

@@ -73,30 +73,53 @@ def unregister_subprocess(proc: subprocess.Popen[Any]) -> None:
             entry.procs.discard(proc)
 
 
-def _kill_proc_quiet(proc: subprocess.Popen[Any]) -> None:
-    def _do_kill() -> None:
-        try:
-            if proc.poll() is not None:
-                return
-            if os.name == "nt":
-                subprocess.run(
-                    ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    timeout=3.0,
-                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                )
-            else:
-                proc.terminate()
+def terminate_process_tree(proc: Any, *, timeout: float = 3.0) -> bool:
+    """Terminate a process and all its descendants (Windows taskkill /T /F; POSIX terminate->kill)."""
+    if proc is None:
+        return False
+    try:
+        poll_fn = getattr(proc, "poll", None)
+        if callable(poll_fn) and poll_fn() is not None:
+            return False
+        if not callable(poll_fn) and getattr(proc, "returncode", None) is not None:
+            return False
+        pid = getattr(proc, "pid", None)
+        if os.name == "nt" and pid:
+            subprocess.run(
+                ["taskkill", "/PID", str(pid), "/T", "/F"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=max(1.0, float(timeout)),
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            if callable(poll_fn) and poll_fn() is None:
                 try:
                     proc.wait(timeout=0.5)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-        except Exception:
+                except Exception:
+                    pass
+            return True
+        proc.terminate()
+        if callable(poll_fn):
             try:
+                proc.wait(timeout=max(0.2, min(2.0, float(timeout))))
+            except subprocess.TimeoutExpired:
                 proc.kill()
-            except Exception:
-                pass
+                try:
+                    proc.wait(timeout=1.0)
+                except Exception:
+                    pass
+        return True
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        return False
+
+
+def _kill_proc_quiet(proc: subprocess.Popen[Any]) -> None:
+    def _do_kill() -> None:
+        terminate_process_tree(proc, timeout=3.0)
 
     # Offload tree kill onto daemon thread so cancelling never stalls the asyncio event loop
     threading.Thread(target=_do_kill, name="GAS-KillProc", daemon=True).start()

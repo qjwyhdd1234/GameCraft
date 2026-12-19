@@ -11,7 +11,7 @@ from typing import Any
 import uuid
 
 def _resolve_app_data_dir() -> Path:
-    override = os.environ.get("DREAMCRAFT_DATA_DIR")
+    override = os.environ.get("DREAMCRAFT_DATA_DIR") or os.environ.get("GAMECRAFT_DATA_DIR") or os.environ.get("GAME_AGENT_STUDIO_DATA_DIR")
     if override:
         return Path(override).expanduser()
     if sys.platform == "darwin":

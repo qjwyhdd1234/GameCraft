@@ -1,0 +1,7 @@
+{
+  "engine_id": "roblox",
+  "display_name": "Roblox Studio",
+  "version": "1.0.0",
+  "entry_module": "adapter.py",
+  "entry_factory": "create_adapter"
+}

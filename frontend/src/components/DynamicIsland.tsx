@@ -1,3 +1,4 @@
+import { WAKE_WORD_PRESETS, WakePresetId } from "../hooks/siriWakeUtils";
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   ArrowUpCircle,
@@ -526,6 +527,16 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
       : "#10b981";
 
   const builtinListening = Boolean(nativeVoice?.active);
+  const siriStandby = Boolean(nativeVoice?.standby);
+  const siriAwake = Boolean(nativeVoice?.siriAwake);
+  const wakeWordEnabled = voiceLiveStatus?.settings?.wakeWordEnabled !== false;
+  const wakeChimeEnabled = voiceLiveStatus?.settings?.wakeChimeEnabled !== false;
+  const activeWakePreset = (voiceLiveStatus?.settings?.wakePreset || "jarvi") as WakePresetId | "custom";
+  const primaryWakeWord = activeWakePreset in WAKE_WORD_PRESETS ? WAKE_WORD_PRESETS[activeWakePreset as WakePresetId].short : (voiceLiveStatus?.settings?.wakeWords?.[0] || "贾维 / Jarvi");
+  const [wakeWordsDraft, setWakeWordsDraft] = useState((voiceLiveStatus?.settings?.wakeWords || WAKE_WORD_PRESETS.jarvi.words).join(", "));
+  useEffect(() => {
+    if (voiceLiveStatus?.settings?.wakeWords?.length) setWakeWordsDraft(voiceLiveStatus.settings.wakeWords.join(", "));
+  }, [voiceLiveStatus?.settings?.wakeWords?.join(",")]);
   const builtinSpeaking = Boolean(nativeVoice?.aiSpeaking);
   const builtinYielded = Boolean(voiceLiveStatus?.yieldedToExternal || voiceExternal);
   const effEngine: VoiceRealtimeEngineKind = voiceLiveStatus?.settings?.engine || "fusion_auto";
@@ -534,6 +545,18 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
   const lastLiveTr = nativeVoice?.lastTranscript || voiceLiveStatus?.lastTranscript || null;
   const aiLiveText = nativeVoice?.aiTranscript || "";
   const voiceErr = nativeVoice?.error || "";
+  const [captionVisible, setCaptionVisible] = useState(false);
+  const aiStreaming = Boolean(nativeVoice?.aiStreaming);
+  const capsuleBusy = Boolean(isBusy || builtinSpeaking || aiStreaming || nativeVoice?.vadSpeaking || siriAwake);
+  const capsuleText = voiceErr ? `语音提示：${voiceErr}` : aiLiveText ? aiLiveText : lastLiveTr?.text ? `我：${lastLiveTr.text}` : "";
+  const capsuleStage = voiceErr ? "语音异常" : isBusy ? (liveStatus || voiceStatus?.activeJobs?.[0]?.stage || "正在执行任务…") : nativeVoice?.vadSpeaking ? "正在听你说…" : (builtinSpeaking || aiStreaming) ? (voiceLiveStatus?.settings?.ttsEnabled ? "正在语音回复" : "AI 流式回复中") : siriAwake ? "已唤醒 · 说「退下」回待机" : siriStandby ? `待机中 · 喊「${primaryWakeWord}」` : "语音已就绪";
+  useEffect(() => {
+    if (!capsuleText && !isBusy) { setCaptionVisible(false); return; }
+    setCaptionVisible(true);
+    if (capsuleBusy) return;
+    const t = window.setTimeout(() => setCaptionVisible(false), 4000);
+    return () => window.clearTimeout(t);
+  }, [capsuleText, capsuleBusy, isBusy]);
 
   // Compact status text
   const compactText = isBusy
@@ -622,7 +645,7 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
         {/* Single Apple Liquid Glass Dynamic Island Shell */}
         <div
           data-expand-mode={expandMode}
-          className={`di-shell ${open ? "is-open" : ""} ${isBusy ? "is-busy" : ""} ${
+          className={`di-shell ${open ? "is-open" : ""} ${siriAwake ? "is-siri-awake" : siriStandby ? "is-siri-standby" : ""} ${isBusy ? "is-busy" : ""} ${
             attentionCount > 0 && !isBusy ? "is-warn" : ""
           }`}
         >
@@ -984,6 +1007,32 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
                         </div>
                       )}
 
+                      <div className="di-nv-subrow">
+                        <span className="di-nv-lbl">类 Siri 唤醒</span>
+                        <div className="di-nv-chips">
+                          <button type="button" className={wakeWordEnabled ? "active" : ""} onClick={() => onUpdateVoiceLiveConfig?.({ wakeWordEnabled: !wakeWordEnabled })}>{wakeWordEnabled ? "唤醒词待机：开" : "唤醒词待机：关"}</button>
+                          <button type="button" className={wakeChimeEnabled ? "active" : ""} onClick={() => onUpdateVoiceLiveConfig?.({ wakeChimeEnabled: !wakeChimeEnabled })}>{wakeChimeEnabled ? "叮咚提示音：开" : "提示音：关"}</button>
+                          {siriStandby && <button type="button" className="active" onClick={() => nativeVoice?.wakeNow?.()}>立即唤醒</button>}
+                          {siriAwake && wakeWordEnabled && <button type="button" onClick={() => nativeVoice?.enterSleep?.("manual")}>回到待机</button>}
+                          {(siriStandby || siriAwake) && <button type="button" onClick={() => nativeVoice?.stop?.()}>彻底关麦</button>}
+                        </div>
+                      </div>
+                      {wakeWordEnabled && (
+                        <>
+                          <div className="di-nv-subrow">
+                            <span className="di-nv-lbl">唤醒人设</span>
+                            <div className="di-nv-chips">
+                              {(["jarvi", "steve", "gamecraft"] as WakePresetId[]).map((pid) => (
+                                <button key={pid} type="button" className={activeWakePreset === pid ? "active" : ""} onClick={() => { const words = WAKE_WORD_PRESETS[pid].words; setWakeWordsDraft(words.join(", ")); onUpdateVoiceLiveConfig?.({ wakePreset: pid, wakeWords: words }); }}>{WAKE_WORD_PRESETS[pid].label}</button>
+                              ))}
+                            </div>
+                          </div>
+                          <div className="di-nv-subrow">
+                            <span className="di-nv-lbl">唤醒词</span>
+                            <input className="di-nv-wake-input" value={wakeWordsDraft} onChange={(e) => setWakeWordsDraft(e.target.value)} onBlur={() => { const arr = wakeWordsDraft.split(/[,，;；]+/).map((s) => s.trim()).filter(Boolean); if (arr.length) onUpdateVoiceLiveConfig?.({ wakePreset: "custom", wakeWords: arr }); }} onKeyDown={(e) => { if (e.key === "Enter") (e.target as HTMLInputElement).blur(); }} placeholder="贾维, Jarvi, 史蒂夫, Steve, GameCraft" />
+                          </div>
+                        </>
+                      )}
                       {effEngine !== "local_hybrid" && (
                         <div className="di-nv-subrow">
                           <span className="di-nv-lbl">热直通</span>
@@ -1069,35 +1118,24 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
                       )}
 
                       {voiceLiveStatus?.fallbackNotice && (
-                        <div
-                          style={{
-                            fontSize: 10.5,
-                            color: "#fde68a",
-                            background: "rgba(245,158,11,0.14)",
-                            border: "1px solid rgba(245,158,11,0.35)",
-                            borderRadius: 8,
-                            padding: "3px 8px",
-                            marginTop: 4,
-                          }}
-                        >
-                          ⚡ {voiceLiveStatus.fallbackNotice}
-                        </div>
+                        <div className="di-nv-notice">⚡ {voiceLiveStatus.fallbackNotice}</div>
                       )}
 
                       {voiceErr && (
-                        <div
-                          style={{
-                            fontSize: 10.5,
-                            color: "#fecaca",
-                            background: "rgba(244,63,94,0.14)",
-                            border: "1px solid rgba(244,63,94,0.35)",
-                            borderRadius: 8,
-                            padding: "4px 8px",
-                            marginTop: 4,
-                            wordBreak: "break-word",
-                          }}
-                        >
-                          ⚠️ {voiceErr}
+                        <div className="di-nv-error">
+                          <span>⚠️ {voiceErr}</span>
+                          {(/系统|权限|permission|denied|notallowed/i.test(voiceErr)) && (
+                            <button
+                              type="button"
+                              className="di-nv-err-btn"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                fetch("/api/system/open-mic-settings", { method: "POST" }).catch(() => {});
+                              }}
+                            >
+                              打开系统麦克风设置
+                            </button>
+                          )}
                         </div>
                       )}
 
@@ -1532,22 +1570,19 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
             {satellite.icon}
             <span className="mono">{satellite.text}</span>
           </button>
-        ) : !open && (builtinListening || aiLiveText || voiceErr) && (voiceErr || aiLiveText || lastLiveTr?.text) ? (
-          <button
-            type="button"
-            className={`di-satellite kind-voice-caption ${voiceErr ? "kind-warn" : ""}`}
-            onClick={onToggle}
-            title="点击展开查看完整语音字幕"
-          >
-            <Mic size={11} />
-            <span>
-              {voiceErr
-                ? `语音提示：${voiceErr}`
-                : aiLiveText
-                ? aiLiveText
-                : `我：${lastLiveTr?.text}`}
-            </span>
-          </button>
+        ) : !open && (captionVisible || siriAwake) && (capsuleText || isBusy || siriAwake) ? (
+          <div role="button" tabIndex={0} className={`di-voice-capsule ${voiceErr ? "kind-warn" : ""} ${siriAwake ? "is-siri-awake" : ""}`} onClick={onToggle} onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") onToggle(); }} title="点击展开完整灵动岛">
+            <div className="di-vc-top">
+              <span className="di-vc-stage">{siriAwake ? <span className="di-siri-wave"><i/><i/><i/><i/><i/></span> : <Mic size={11} />}<span>{capsuleStage}</span></span>
+              <span className="di-vc-actions">
+                <button type="button" className="di-vc-btn" title={voiceLiveStatus?.settings?.ttsEnabled ? "切回仅文字静音" : "一键开启语音播报"} onClick={(e) => { e.stopPropagation(); onUpdateVoiceLiveConfig?.({ ttsEnabled: !voiceLiveStatus?.settings?.ttsEnabled }); }}>{voiceLiveStatus?.settings?.ttsEnabled ? "🔊" : "🔇"}</button>
+                {(builtinSpeaking || aiStreaming || isBusy) && (
+                  <button type="button" className="di-vc-btn stop" title="打断 / 停止当前输出" onClick={(e) => { e.stopPropagation(); nativeVoice?.bargeIn?.(); }}>⏹</button>
+                )}
+              </span>
+            </div>
+            {capsuleText && <div className="di-vc-body">{capsuleText}</div>}
+          </div>
         ) : null}
       </div>
     </div>
