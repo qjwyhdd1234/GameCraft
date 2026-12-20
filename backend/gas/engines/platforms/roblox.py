@@ -504,23 +504,27 @@ def _run_subprocess_sync(cmd: list[str], cwd: Path, timeout: float = 25.0) -> tu
     proc = subprocess.Popen(cmd, **kwargs)
     register_subprocess(proc)
     try:
-        deadline = os.times().elapsed + timeout if hasattr(os.times(), "elapsed") else None
-        import time as _t
-        t_end = _t.monotonic() + timeout
-        _ = deadline
-        while proc.poll() is None:
-            if is_current_op_cancelled():
+        import time
+        deadline = time.monotonic() + timeout
+        while True:
+            remaining = deadline - time.monotonic()
+            if is_current_op_cancelled() or remaining <= 0:
                 from ..op_registry import terminate_process_tree
                 terminate_process_tree(proc, timeout=3.0)
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(cmd, timeout)
                 raise OperationCancelledError("操作已手动停止")
-            if _t.monotonic() >= t_end:
-                from ..op_registry import terminate_process_tree
-                terminate_process_tree(proc, timeout=3.0)
-                raise subprocess.TimeoutExpired(cmd, timeout)
-            _t.sleep(0.08)
-        out, err = proc.communicate(timeout=2.0)
-        return proc.returncode or 0, out or "", err or ""
+            # A linter can fill both pipes before it exits. Drain while waiting
+            # and retain the cancellation polling interval.
+            try:
+                out, err = proc.communicate(timeout=min(remaining, 0.08))
+                return proc.returncode or 0, out or "", err or ""
+            except subprocess.TimeoutExpired:
+                continue
     finally:
+        for pipe in (proc.stdout, proc.stderr):
+            if pipe:
+                pipe.close()
         unregister_subprocess(proc)
 
 

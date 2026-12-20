@@ -56,6 +56,7 @@ from .proxy import create_async_http_client, resolve_proxy_settings
 from .voice_adapter import ENGINE_NEUTRAL_TOOLS, VOICE_MCP_TOOL_SPECS, VoiceAdapterEngine
 from .voice_intent_engine import sanitize_spoken_summary
 from .voice_navigation import match_navigation
+from .forest import denser, wants_forest
 
 BroadcastFn = Callable[[dict[str, Any]], Awaitable[None]]
 
@@ -258,6 +259,9 @@ _STOP_RE = re.compile(r"(停一下|别改了|先停|急停|全部停止|stop now
 _UNDO_RE = re.compile(r"(撤回|撤销|复原|还原|改回去|恢复原样|undo|revert)", re.IGNORECASE)
 _APPROVE_RE = re.compile(r"(确认执行|放行|允许执行|可以开始|确认修改|approve|confirm execute)", re.IGNORECASE)
 _REJECT_RE = re.compile(r"(算了|取消吧|拒绝|别执行|不要改|reject|cancel execution)", re.IGNORECASE)
+_PROGRESS_RE = re.compile(r"(?:你|现在|目前|刚才的|这个|那个|森林|地图|任务|生成|工作|的|请问|帮我|看一下)*(?:在做吗|做得怎么样了?|进度(?:如何|怎么样|到哪了)?|做到哪(?:里|一步)?了|做好了?吗|做完了?吗|还在做吗|有没有在做|生成好了?吗)[呢啊？?。!！]*")
+_SHORT_PICK = re.compile(r"(?:方案\s*)?([abc])[。！!]*", re.I)
+_EXPLICIT_PICK = re.compile(r"(?:我|那我|我们)?(?:就)?(?:选|选择|用|采用)(?:了)?\s*(?:方案)?\s*(?:[abc]|第[一二三][个套])(?:吧|了)?[。！!]*", re.I)
 _CHOICE_A_RE = re.compile(r"((?:预览|确认|选|preview)\s*a(?![a-z])|方案\s*a|第一个|第一套|切\s*a|option\s*a|first one)", re.IGNORECASE)
 _CHOICE_B_RE = re.compile(r"((?:预览|确认|选|preview)\s*b(?![a-z])|方案\s*b|第二个|第二套|切\s*b|option\s*b|second one)", re.IGNORECASE)
 _CHOICE_C_RE = re.compile(r"((?:预览|确认|选|preview)\s*c(?![a-z])|方案\s*c|第三个|第三套|切\s*c|option\s*c|third one)", re.IGNORECASE)
@@ -1050,6 +1054,14 @@ class VoiceRealtimeEngine:
             return {"decision": "ignore", "confidence": 1.0, "route": "observe", "choice": "none"}
 
         now = time.time()
+        if _PROGRESS_RE.fullmatch(text):
+            return {"decision": "execute", "confidence": 1.0, "route": "progress", "choice": "none", "source": "local_scene"}
+        if wants_forest(text) or denser(text):
+            return {"decision": "execute", "confidence": 1.0, **self._heuristic_route(text), "source": "local_scene"}
+        if _SHORT_PICK.fullmatch(text) or _EXPLICIT_PICK.fullmatch(text) or _COMMIT_RE.search(text) or _PREVIEW_RE.search(text):
+            active = self.voice_adapter.status().get("activeProposal")
+            if isinstance(active, dict) and active.get("brainMode") == "forest" and active.get("status") in ("open", "previewing"):
+                return {"decision": "execute", "confidence": 1.0, **self._heuristic_route(text), "source": "local_scene"}
         if _hearing_check(text):
             return {"decision": "execute", "confidence": 1.0, "route": "hearing_check",
                     "choice": "none", "source": "local_audio_check"}
@@ -1197,6 +1209,17 @@ class VoiceRealtimeEngine:
         return {"decision": "execute", "confidence": 0.85, "route": hr["route"], "choice": hr["choice"], "source": "heuristic"}
 
     def _heuristic_route(self, text: str) -> dict[str, str]:
+        if _PROGRESS_RE.fullmatch(text):
+            return {"route": "progress", "choice": "none"}
+        if wants_forest(text):
+            return {"route": "explore_intent", "choice": "none"}
+        if denser(text):
+            return {"route": "dispatch", "choice": "none"}
+        if match := _SHORT_PICK.fullmatch(text):
+            active = self.voice_adapter.status().get("activeProposal") or {}
+            if active.get("brainMode") == "forest":
+                return {"route": "refine_proposal", "choice": match[1].upper()}
+        text = re.sub(r"选择了?|选了|采用了?|用(?:了)?方案|^(?:我)?用了?(?=\s*[abcABC])", "选", text)
         choice = "none"
         if _CHOICE_A_RE.search(text):
             choice = "A"
@@ -1209,7 +1232,7 @@ class VoiceRealtimeEngine:
             return {"route": "explore_intent", "choice": "none"}
         if _CANCEL_PREVIEW_RE.search(text) or _COMMIT_RE.search(text) or re.search(r"(再|更)(亮|暗|暖|冷)", text):
             active = self.voice_adapter.status().get("activeProposal")
-            if isinstance(active, dict) and active.get("scope") == "object" and active.get("status") in ("ready", "previewing"):
+            if isinstance(active, dict) and (active.get("scope") == "object" or active.get("brainMode") == "forest") and active.get("status") in ("open", "ready", "previewing"):
                 return {"route": "refine_proposal", "choice": choice}
         if _STOP_RE.search(text) or _UNDO_RE.search(text) or _APPROVE_RE.search(text) or _REJECT_RE.search(text):
             return {"route": "steer_or_stop", "choice": choice}
@@ -1217,7 +1240,7 @@ class VoiceRealtimeEngine:
             return {"route": "ui_control", "choice": choice}
         if _CAPABILITY_RE.search(text):
             return {"route": "capability_qa", "choice": choice}
-        if choice != "none" and self.voice_adapter.status().get("activeProposal"):
+        if choice != "none" and (_EXPLICIT_PICK.fullmatch(text) or self.voice_adapter.status().get("activeProposal")):
             return {"route": "refine_proposal", "choice": choice}
         if _VIEW_RE.search(text):
             return {"route": "direct_view", "choice": choice}
@@ -1241,6 +1264,12 @@ class VoiceRealtimeEngine:
         choice = str(gate_verdict.get("choice") or "none")
         text = utterance.strip()
 
+        if (_EXPLICIT_PICK.fullmatch(text) or _SHORT_PICK.fullmatch(text)) and not self.voice_adapter.status().get("activeProposal"):
+            return {"ok": False, "mode": "sync", "spokenSummary": "当前会话没有可选方案，请先提出创作需求。"}
+        if route == "progress" or _PROGRESS_RE.fullmatch(text):
+            return await self.voice_adapter._tool_poll_status({})
+        if re.search(r"(不要|别|先不|不用|不许|不想).{0,6}(选|种|生成|创建|执行|放行|采用|确认|撤销|提交|切换|打开|关掉|改变)", text):
+            return {"ok": True, "mode": "sync", "spokenSummary": "没有执行这条操作。"}
         if route == "accept_suggestion" and self._active_suggestion:
             sug = self._active_suggestion
             self._active_suggestion = None
@@ -1283,9 +1312,10 @@ class VoiceRealtimeEngine:
             )
 
         if route == "refine_proposal":
+            # A bare letter only selects a card. An explicit choice or confirmation submits it.
             if _CANCEL_PREVIEW_RE.search(text):
                 mode = "cancel"
-            elif _COMMIT_RE.search(text) and not re.search(r"别|不要|不确认|不采用|先不|[?？]", text):
+            elif (_COMMIT_RE.search(text) or _EXPLICIT_PICK.fullmatch(text)) and not re.search(r"别|不要|不确认|不采用|先不|[?？]", text):
                 mode = "commit"
             else:
                 mode = "preview" if _PREVIEW_RE.search(text) or choice != "none" else "refine"
@@ -1294,7 +1324,7 @@ class VoiceRealtimeEngine:
                 "gamecraft_voice_refine_or_commit",
                 {
                     "choice": "" if choice == "none" else choice,
-                    "tweaks": text,
+                    "tweaks": "" if _EXPLICIT_PICK.fullmatch(text) else text,
                     "mode": mode,
                     "want_images": want_imgs,
                     "user_confirmed": mode == "commit",
@@ -1795,6 +1825,8 @@ class VoiceRealtimeEngine:
         """Ultra-short deterministic commands (<0.4s local execution, zero cloud Live round-trip!)."""
         route = str(verdict.get("route") or "")
         choice = str(verdict.get("choice") or "none")
+        if route == "progress" or denser(text):
+            return True
         if route == "steer_or_stop" and (_STOP_RE.search(text) or _UNDO_RE.search(text) or _APPROVE_RE.search(text) or _REJECT_RE.search(text)):
             return True
         if self._parse_director_voice_command(text, strict=True):
@@ -1875,6 +1907,8 @@ class VoiceRealtimeEngine:
             f"你是 GameCraft 的原生实时游戏开发语音搭档，正在陪伴用户边看实时 3D 实机画面边开发 {_eng_label} 项目。\n"
             "【核心纪律】：\n"
             "1. 默认零模式防打扰：如果你听到用户在打电话、和旁人聊天、或对着观众解说（哪怕提到游戏词汇），立刻静默调用 `voice_noop_ignore`，绝对不要出声打断。\n"
+            "建造森林、种树用 gamecraft_voice_explore_intent 的 layout，保留原话。明确选 C 用 refine_or_commit 的 commit，先看 C 才用 preview。"
+            "补种用 dispatch。进度查 poll_status。只按实际回执报告已核对的数量、等待确认或失败，禁止把预览或灯光调整说成建造完成。\n"
             "2. 用户说出模糊感觉（如不够梦幻、太冷清、想加好玩互动）时，先调用 `gamecraft_voice_explore_intent` 在画布铺出 A/B/C 方案，用 1~2 句自然口语引导用户边看边挑。\n"
             "3. 用户要调光影、改大小、切视图、急停、撤回或确认时，直接调对应 `gamecraft_voice_*` 工具；口播回复严格控制在 1~2 句轻松自然的中文，绝不念文件路径、代码或 JSON。\n"
             "4. 当用户要找大地图里的建筑/部件（如“酒馆里的吧台”）、建模切部位（“开始制作腿部细节/看头部/看背面”）、荧光轮廓选区（“圈出这个/扩大一圈/把1和2合并/清除选区”）、回到刚才那个，或指挥镜头旋转/推拉/360度环绕/进禅模式时，直接调用 `gamecraft_voice_direct_view` 对应参数完成丝滑运镜与选区。"
@@ -2945,7 +2979,8 @@ class VoiceRealtimeEngine:
                         if data.get("type") in ("voice_awake", "text_sim") and data.get("text"):
                             if self.voice_adapter.external_voice_active():
                                 continue
-                            if _match_local_ui_control(str(data["text"])) or _hearing_check(str(data["text"])):
+                            if (_match_local_ui_control(str(data["text"])) or _hearing_check(str(data["text"]))
+                                    or wants_forest(str(data["text"])) or _PROGRESS_RE.fullmatch(str(data["text"]))):
                                 await self.process_local_utterance(text=str(data["text"]), force_addressed=True, send_ws=_send)
                                 continue
                             sim_text = str(data["text"])

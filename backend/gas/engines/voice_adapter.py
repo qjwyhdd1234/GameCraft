@@ -53,6 +53,8 @@ from .live_tuning import (
     save_evolution_record,
     scan_project_configs,
 )
+from .forest import denser, wants_forest
+from .map_editor import editable_studio_id
 from .op_registry import get_op_registry
 from .spatial_studio import capture_studio_spatial_snapshot
 from .studio_bridge import StudioBridge
@@ -392,6 +394,8 @@ class VoiceAdapterEngine:
         self._ws_subscribers: set[Any] = set()
         self._proposals: dict[str, dict[str, Any]] = {}
         self._active_proposal_id: str = ""
+        self.map_editor = None
+        self._checkpoint_context = None
         self._approvals: dict[str, dict[str, Any]] = {}
         self._human_actions: dict[str, dict[str, Any]] = {}
         self._jobs: dict[str, dict[str, Any]] = {}
@@ -427,6 +431,16 @@ class VoiceAdapterEngine:
         project, session = self._active_project_and_session()
         return [str(project["id"]), str(session)]
 
+    def _visible_context(self):
+        # Reading the status must not create a chat when switching projects.
+        project = self.config_store.get_project(None)
+        pid = str(project["id"])
+        sid = self._get_active_session() if self._get_active_session else ""
+        if not sid:
+            sessions = self.db.list_sessions(pid, limit=1)
+            sid = sessions[0]["id"] if sessions else ""
+        return [pid, str(sid)]
+
     def _voice_cfg(self) -> dict[str, Any]:
         if getattr(self, 'config_store', None) is None: return {}
         cfg = self.config_store.load()
@@ -451,7 +465,8 @@ class VoiceAdapterEngine:
         proj = self.config_store.get_project(None)
         pid = str(proj["id"])
         sid = self._get_active_session() if self._get_active_session else ""
-        if not sid or not self.db.get_session(sid):
+        current = self.db.get_session(sid) if sid else None
+        if not current or str(current.get("project_id", current.get("projectId", pid))) != pid:
             slist = self.db.list_sessions(pid, limit=1)
             if slist:
                 sid = str(slist[0]["id"])
@@ -645,7 +660,8 @@ class VoiceAdapterEngine:
             reverse=True,
         )
         active_prop = getattr(self, '_proposals', {}).get(getattr(self, '_active_proposal_id', ''))
-        if active_prop and active_prop.get("status") == "dismissed":
+        if active_prop and (active_prop.get("status") == "dismissed" or
+                (active_prop.get("projectId") and [active_prop["projectId"], active_prop.get("sessionId")] != self._visible_context())):
             active_prop = None
         pending_approvals = [a for a in getattr(self, '_approvals', {}).values() if a.get("status") == "pending"]
         pending_human = [h for h in self._human_actions.values() if h.get("status") == "pending"]
@@ -981,10 +997,14 @@ class VoiceAdapterEngine:
             return {"ok": False, "mode": "sync", "spokenSummary": "请告诉我你大概想要的感觉或想法。"}
 
         scope = str(params.get("scope") or "auto").strip().lower()
+        forest = wants_forest(utterance)
+        if forest:
+            scope = "layout"
         target_oid = str(params.get("target_object_id") or "").strip()
         target_path_param = str(params.get("target_path") or "").strip()
         target_query = str(params.get("target") or utterance).strip()
-        if scope == "object" or target_oid or target_path_param or (scope == "auto" and "方案" in utterance and LOCAL_LIGHT_TARGET.search(utterance)):
+        if not forest and (scope == "object" or target_oid or target_path_param or
+                (scope == "auto" and "方案" in utterance and LOCAL_LIGHT_TARGET.search(utterance))):
             proj, sid = self._active_project_and_session()
             studios = await self.studio_bridge.list_studios(poll_attempts=1, poll_delay=0.06)
             if len(studios) != 1:
@@ -1032,7 +1052,17 @@ class VoiceAdapterEngine:
         custom_options = params.get("custom_options") if isinstance(params.get("custom_options"), list) else None
 
         proj, sid = self._active_project_and_session()
-        studio_id, current_lighting = await self._read_lighting_safe()
+        if forest:
+            try:
+                studios = await self.studio_bridge.list_studios(poll_attempts=1, poll_delay=0.06)
+            except Exception:
+                studios = []
+            studio_id = editable_studio_id(studios)
+            current_lighting = None
+        else:
+            studio_id, current_lighting = await self._read_lighting_safe()
+        if self._scene_context() != [str(proj["id"]), str(sid)]:
+            return self._refuse("项目或会话已切换，请重新提出需求。")
 
         # Capture brief context summary from recent messages for grounded creative divergence
         recent_msgs = self.db.list_messages(sid, limit=4)
@@ -1052,18 +1082,23 @@ class VoiceAdapterEngine:
         proposal["projectId"] = str(proj["id"])
         proposal["sessionId"] = sid
 
+        if self._scene_context() != [str(proj["id"]), str(sid)]:
+            return self._refuse("项目或会话已切换，请重新提出需求。")
         if studio_id:
             proposal["studioId"] = studio_id
+        elif forest:
+            proposal["outcome"] = "仅展示方案，尚未连接唯一 Studio 工程。连接后请重新生成。"
+            proposal["spokenSummary"] = proposal["outcome"]
 
         self._proposals[proposal["id"]] = proposal
         self._active_proposal_id = proposal["id"]
 
-        target_pane = "spatial" if proposal["scope"] == "atmosphere" else "canvas"
+        target_pane = "spatial" if proposal["scope"] == "atmosphere" or proposal["brainMode"] == "forest" else "canvas"
         await self._emit_ui({"type": "voice_proposal", "proposal": proposal, "focusPane": target_pane})
         await self._push_voice_event("proposal_ready", {"proposal": proposal})
 
         # Optional opt-in background concept thumbnail generation (quota-safe)
-        if want_images and proposal["scope"] != "atmosphere":
+        if want_images and proposal["scope"] != "atmosphere" and proposal["brainMode"] != "forest":
             async def _bg_gen() -> None:
                 async def _on_upd(updated: dict[str, Any]) -> None:
                     await self._emit_ui({"type": "voice_proposal", "proposal": updated})
@@ -1103,15 +1138,54 @@ class VoiceAdapterEngine:
         if not proposal:
             return {"ok": False, "mode": "sync", "spokenSummary": "当前没有打开的方案台，先说说你想要的方向吧。"}
 
+        if pid != self._active_proposal_id or proposal.get("status") in ("dismissed", "cancelled", "undone", "partially_undone"):
+            return self._refuse("方案已失效，请使用最新方案。")
+        if [str(proposal.get("projectId")), str(proposal.get("sessionId"))] != self._scene_context():
+            return self._refuse("项目或会话已切换，请在当前项目重新选择。")
+        if (proposal.get("brainMode") == "forest" and proposal.get("status") == "committed"
+                and params.get("mode") == "refine" and denser(str(params.get("tweaks") or ""))):
+            return await self._add_trees(caller)
+        if proposal.get("status") in ("running", "committed", "awaiting_approval", "unverified") or proposal.get("submitting"):
+            return self._refuse(proposal.get("outcome") or "已受理这套方案，请勿重复提交。")
+        proposal["submitting"] = True
+        try:
+            return await self._apply_choice(proposal, params, caller)
+        finally:
+            proposal.pop("submitting", None)
+
+    @staticmethod
+    def _refuse(message):
+        return {"ok": False, "mode": "sync", "spokenSummary": message}
+
+    async def _apply_choice(self, proposal, params, caller):
         mode = str(params.get("mode") or "preview").strip().lower()
-        choice = str(params.get("choice") or proposal.get("selectedKey") or proposal.get("previewingKey") or "A").strip().upper()
+        choice = str(params.get("choice") or proposal.get("selectedKey") or proposal.get("previewingKey") or ("" if proposal.get("brainMode") == "forest" else "A")).strip().upper()
         tweaks = str(params.get("tweaks") or "").strip()
         want_images = bool(params.get("want_images", False))
         user_confirmed = bool(params.get("user_confirmed", False))
 
         opt = next((o for o in proposal.get("options") or [] if str(o.get("key") or "").upper() == choice), None)
         if mode not in ("commit", "cancel", "preview", "refine") or (not opt and mode != "cancel"):
-            return {"ok": False, "mode": "sync", "spokenSummary": "无法识别方案或动作，请重新选择。"}
+            return self._refuse("请先选择方案 A、B 或 C。" if not choice else "无法识别方案或动作，请重新选择。")
+        if proposal.get("brainMode") == "forest":
+            if mode == "cancel":
+                proposal.update(status="cancelled", outcome="已取消，未种植。")
+                await self._emit_ui({"type": "voice_proposal", "proposal": proposal})
+                return {"ok": True, "mode": "sync", "spokenSummary": proposal["outcome"]}
+            proposal.update(selectedKey=choice, updatedAt=int(time.time()))
+            if mode != "commit":
+                proposal.update(status="previewing", previewingKey=choice,
+                                outcome=f"选中 {choice} · {opt['title']}，尚未种植。说确认执行或点就选这个。")
+                await self._emit_ui({"type": "voice_proposal", "proposal": proposal, "focusPane": "spatial"})
+                return {"ok": True, "mode": "sync", "spokenSummary": proposal["outcome"], "data": {"proposal": proposal}}
+            if not proposal.get("studioId"):
+                return self._refuse("生成方案时未连接唯一 Studio 工程，请连接后重新生成方案。")
+            if tweaks and not re.fullmatch(r"(?:我|就|请|那|用|选|选择|方案|采用|确认|开始|执行|开工|提交|做|这个|第三个|第二个|第一个|第[一二三]套|[abcABC]|[，。！,!.\s])+", tweaks):
+                return self._refuse("这套种植方案无法直接应用额外要求，请重新描述需要的场景。")
+            proposal["previewingKey"] = ""
+            return await self._dispatch_or_gate(
+                instruction=opt["specSummary"], domain="map_level", title=f"种植 {choice} · {opt['title']}",
+                caller=caller, user_confirmed=user_confirmed, proposal=proposal, if_busy="reject")
         if mode == "cancel" and not proposal.get("sceneTxId"):
             return {"ok": False, "mode": "sync", "spokenSummary": "该方案不支持对象预览取消。"}
         if proposal.get("sceneTxId") and [str(proposal["projectId"]), str(proposal["sessionId"])] != self._scene_context():
@@ -1280,6 +1354,10 @@ class VoiceAdapterEngine:
         instruction = str(params.get("instruction") or "").strip()
         if not instruction:
             return {"ok": False, "mode": "sync", "spokenSummary": "请告诉我具体要开发或修改什么内容。"}
+        if wants_forest(instruction):
+            return await self._tool_explore_intent({"utterance": instruction, "scope": "layout"}, caller)
+        if denser(instruction):
+            return await self._add_trees(caller)
         domain = str(params.get("domain") or "auto").strip()
         if_busy = str(params.get("if_busy") or "steer").strip().lower()
         user_confirmed = bool(params.get("user_confirmed", False))
@@ -1310,6 +1388,8 @@ class VoiceAdapterEngine:
 
         # Single-writer coordination: if an async voice job is already running, convert to live steer!
         running_jobs = [j for j in self._jobs.values() if j.get("status") == "running"]
+        if running_jobs and (proposal or if_busy == "reject" or running_jobs[0].get("sessionId") != sid or running_jobs[0].get("forest")):
+            return self._refuse("已有任务在执行，请待任务结束后再提交。")
         if running_jobs and if_busy == "steer":
             note = self.orchestrator.steer_broker.push(sid, instruction)
             await self._emit_ui({"type": "voice_toast", "text": f"🎙 实时插话已注入：{title}"})
@@ -1339,8 +1419,12 @@ class VoiceAdapterEngine:
                 "status": "pending",
                 "createdAt": int(time.time()),
                 "_instruction": instruction,
+                "_context": [str(proj["id"]), str(sid)],
             }
             self._approvals[app_id] = approval
+            if proposal:
+                proposal.update(status="awaiting_approval", outcome="等待确认，尚未执行。")
+                await self._emit_ui({"type": "voice_proposal", "proposal": proposal})
             await self._emit_ui({"type": "voice_approval", "approval": self._public_approval(approval)})
             await self._emit_ui({"type": "voice_status", "voice": self.status()})
             await self._push_voice_event("approval_needed", {"approval": self._public_approval(approval)})
@@ -1367,6 +1451,85 @@ class VoiceAdapterEngine:
     def _public_approval(self, a: dict[str, Any]) -> dict[str, Any]:
         return {k: v for k, v in a.items() if not k.startswith("_")}
 
+    async def _add_trees(self, caller):
+        old = self._proposals.get(self._active_proposal_id) or {}
+        if (old.get("brainMode") != "forest" or old.get("status") != "committed"
+                or [old["projectId"], old["sessionId"]] != self._scene_context()):
+            return self._refuse("当前会话没有可加密的已确认树林。")
+        prop = dict(old, id=f"vp_{uuid.uuid4().hex[:8]}", status="open", extraTrees=True,
+                    previousForest=old["id"], outcome="", batchId="", jobId="", previewingKey="")
+        self._proposals[prop["id"]] = prop
+        self._active_proposal_id = prop["id"]
+        return await self._dispatch_or_gate(instruction="在刚才的区域避开已有树木，补种最多 10 棵。",
+            domain="map_level", title="补种树木", caller=caller, proposal=prop, user_confirmed=True, if_busy="reject")
+
+    @staticmethod
+    def _begin_planting(job):
+        if job.get("cancelRequested"):
+            return False
+        job["writeStarted"] = True
+        return True
+
+    async def _plant_forest(self, prop, title):
+        editor = self.map_editor
+        if not editor or not self._uses_roblox():
+            return self._refuse("请先连接地图工作台和 Roblox Studio。")
+        context = [prop["projectId"], prop["sessionId"]]
+        option = next(o for o in prop["options"] if o["key"] == prop["selectedKey"])
+        job_id = f"vj_{uuid.uuid4().hex[:8]}"
+        job = dict(id=job_id, title=title, domain="map_level", forest=True,
+                   projectId=context[0], sessionId=context[1], startedAt=int(time.time()),
+                   finishedAt=0, status="running", stage="检查地图与种植区域", summary="")
+        self._jobs[job_id] = job
+        prop.update(jobId=job_id, status="running", outcome=job["stage"])
+
+        async def publish():
+            prop["updatedAt"] = int(time.time())
+            await self._emit_ui({"type": "voice_status", "voice": self.status()})
+            if prop["id"] == self._active_proposal_id and self._scene_context() == context:
+                await self._emit_ui({"type": "voice_proposal", "proposal": prop, "focusPane": "spatial"})
+
+        try:
+            await publish()
+            await self._push_voice_event("job_started", {"job": job.copy()})
+            # Map changes are undone by their verified batch. A file checkpoint
+            # is only a preflight backup and must never replace that undo record.
+            previous = self._last_auto_checkpoint_id, self._checkpoint_context
+            cp = await self._create_auto_checkpoint(title)
+            self._last_auto_checkpoint_id, self._checkpoint_context = previous
+            if job.get("cancelRequested"):
+                result = {"ok": False, "status": "cancelled", "error": "已停止，未种植。"}
+            elif not cp or self._scene_context() != context or self._active_proposal_id != prop["id"]:
+                result = {"ok": False, "error": "检查点未建立或项目、方案已改变，未种植。"}
+            else:
+                job["stage"] = prop["outcome"] = "正在种植并逐棵核对树干和树冠"
+                await publish()
+                result = await editor.plant_forest(self.studio_bridge, studio_id=prop["studioId"],
+                    option=option, proposal_id=prop["id"], project_id=context[0], denser=prop.get("extraTrees", False),
+                    context_ok=lambda: self._scene_context() == context and self._active_proposal_id == prop["id"],
+                    before_write=lambda: self._begin_planting(job))
+        except Exception:
+            result = {"ok": False, "status": "unverified", "error": "失去实机回执，请先检查现场，暂勿重复提交。"}
+        ok = result.get("ok") is True
+        if ok:
+            label = "补种" if prop.get("extraTrees") else "种植"
+            skipped = f"跳过 {result['blocked']} 处不适合的地面。" if result.get("blocked") else ""
+            message = f"{option['title']}已{label}并核对 {result['count']} 棵树。{skipped}可撤销本批。"
+            prop.update(status="committed", batchId=result["batchId"], treeCount=result["count"])
+            self._push_tune_baseline("forest", {"batchId": result["batchId"], "proposalId": prop["id"]}, title)
+            self._tune_baselines[-1].update(context=context, proposalId=prop["id"])
+        else:
+            message = result.get("error") or "种植未完成。"
+            prop["status"] = result["status"] if result.get("status") in ("cancelled", "unverified") else "failed"
+        prop.update(outcome=message, spokenSummary=message)
+        job.update(status="done" if ok else prop["status"], stage=message, summary=message, finishedAt=int(time.time()))
+        self._append_voice_timeline_note(context[1], message)
+        await publish()
+        await self._push_voice_event("job_done", {"jobId": job_id, "ok": ok, "spokenSummary": message})
+        await self._emit_ui({"type": "voice_toast", "text": message})
+        return {"ok": ok, "mode": "sync", "spokenSummary": message, "jobId": job_id,
+                "data": {"proposal": prop, "batchId": result.get("batchId"), "count": result.get("count", 0)}}
+
     async def _launch_async_job(
         self,
         *,
@@ -1379,13 +1542,22 @@ class VoiceAdapterEngine:
         proposal: dict[str, Any] | None = None,
         build_steps: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
+        if proposal and proposal.get("brainMode") == "forest":
+            return await self._plant_forest(proposal, title)
         job_id = f"vj_{uuid.uuid4().hex[:8]}"
         if proposal:
-            proposal["status"] = "committed"
+            proposal.update(status="running", outcome="正在创建检查点")
             proposal["jobId"] = job_id
             proposal["updatedAt"] = int(time.time())
             await self._emit_ui({"type": "voice_proposal", "proposal": proposal})
 
+        cp_id = await self._create_auto_checkpoint(f"语音任务前自动备份 · {title[:24]}")
+        if not cp_id or self._scene_context() != [str(proj["id"]), str(session_id)]:
+            reason = "未能创建检查点或项目已切换，任务未启动。"
+            if proposal:
+                proposal.update(status="failed", outcome=reason)
+                await self._emit_ui({"type": "voice_proposal", "proposal": proposal})
+            return self._refuse(reason)
         # Persist build checklist if compiled from a proposal
         if build_steps:
             try:
@@ -1398,9 +1570,6 @@ class VoiceAdapterEngine:
                 )
             except Exception:
                 pass
-
-        # Always create an automatic pre-mutation checkpoint for instant voice undo
-        cp_id = await self._create_auto_checkpoint(f"语音任务前自动备份 · {title[:24]}")
 
         job: dict[str, Any] = {
             "id": job_id,
@@ -1427,6 +1596,9 @@ class VoiceAdapterEngine:
                     label = str(ev.get("text") or ev.get("tool") or ev.get("label") or "").strip()[:48]
                     if label:
                         job["stage"] = label
+                        if proposal:
+                            proposal["outcome"] = label
+                        await self._emit_ui({"type": "voice_status", "voice": self.status()})
                         await self._push_voice_event("job_progress", {"jobId": job_id, "stage": label})
                 await self._emit_ui({"type": "voice_job_event", "jobId": job_id, "event": ev})
 
@@ -1439,7 +1611,11 @@ class VoiceAdapterEngine:
                         workflow_domain=domain if domain != "auto" else None,
                         emit=_on_turn_ev,
                     )
-                reply = str((res or {}).get("reply") or (res or {}).get("content") or "开发任务已完成。")
+                res = res or {}
+                reply = str(res.get("reply") or res.get("content") or (res.get("assistantMessage") or {}).get("content") or "").strip()
+                gate = (res.get("workflow") or {}).get("gate") or {}
+                if res.get("ok") is False or res.get("error") or not reply or gate.get("ok") is False or gate.get("passed") is False:
+                    raise RuntimeError(res.get("error") or "没有可确认的执行结果，请检查运行记录。")
                 job["status"] = "done"
                 job["stage"] = "已完成"
                 job["finishedAt"] = int(time.time())
@@ -1461,6 +1637,10 @@ class VoiceAdapterEngine:
                 job["summary"] = sanitize_spoken_summary(f"任务执行受阻：{exc}")
                 await self._push_voice_event("job_done", {"jobId": job_id, "ok": False, "error": str(exc), "spokenSummary": job["summary"]})
             finally:
+                if proposal:
+                    proposal.update(status="committed" if job["status"] == "done" else job["status"], outcome=job["summary"])
+                    await self._emit_ui({"type": "voice_proposal", "proposal": proposal})
+                await self._emit_ui({"type": "voice_toast", "text": job["summary"]})
                 self._job_tasks.pop(job_id, None)
                 await self._emit_ui({"type": "voice_status", "voice": self.status()})
                 await self._emit_ui({"type": "session_updated", "sessionId": session_id, "projectId": str(proj["id"])})
@@ -1904,6 +2084,8 @@ class VoiceAdapterEngine:
         proj, sid = self._active_project_and_session()
 
         if action == "steer":
+            if not any(j.get("sessionId") == sid and j.get("status") == "running" and not j.get("forest") for j in self._jobs.values()):
+                return self._refuse("当前会话没有可插话的开发任务。")
             if not message:
                 return {"ok": False, "mode": "sync", "spokenSummary": "请告诉我你想插话修改什么。"}
             note = self.orchestrator.steer_broker.push(sid, message)
@@ -1920,6 +2102,15 @@ class VoiceAdapterEngine:
         if action == "stop":
             if self.viewport_stream is not None:
                 self.viewport_stream.stop_turntable()
+            sent = False
+            for job in self._jobs.values():
+                if job.get("forest") and job["status"] == "running":
+                    if job.get("writeStarted"):
+                        sent = True
+                    else:
+                        job["cancelRequested"] = True
+            stopped = ("种植指令已发给 Studio，正在核对结果，完成后可撤销本批。" if sent
+                       else "已发送停止请求，未提交的种植已取消。")
             cancelled = get_op_registry().cancel_all()
             for jid, task in list(self._job_tasks.items()):
                 if not task.done():
@@ -1927,13 +2118,13 @@ class VoiceAdapterEngine:
                 if jid in self._jobs and self._jobs[jid].get("status") == "running":
                     self._jobs[jid]["status"] = "cancelled"
                     self._jobs[jid]["stage"] = "已急停"
-            await self._emit_ui({"type": "voice_toast", "text": "🛑 已按语音指令急停全部活跃任务"})
+            await self._emit_ui({"type": "voice_toast", "text": stopped})
             await self._emit_ui({"type": "voice_status", "voice": self.status()})
             await self._push_voice_event("emergency_stop", {"cancelled": cancelled})
             return {
                 "ok": True,
                 "mode": "sync",
-                "spokenSummary": "已经立刻全部停下来了，没有再继续修改。",
+                "spokenSummary": stopped,
                 "data": {"cancelled": cancelled},
                 "uiProjection": {"pane": "unchanged"},
             }
@@ -1961,9 +2152,13 @@ class VoiceAdapterEngine:
             if self._tune_baselines:
                 return await self._revert_last_tune_baseline()
             if self._last_auto_checkpoint_id:
+                if getattr(self, "_checkpoint_context", None) != self._scene_context():
+                    return self._refuse("检查点属于其他项目或会话，未执行撤销。")
                 cp_id = self._last_auto_checkpoint_id
                 try:
                     res = await self.orchestrator.checkpoints.restore(cp_id, Path(proj["root"]), restore_place=False)
+                    if not res or res.get("ok") is False or res.get("conflicts"):
+                        return self._refuse("恢复未完成，请检查冲突。检查点已保留。")
                     self._last_auto_checkpoint_id = ""
                     await self._emit_ui({"type": "voice_toast", "text": "↩ 已通过语音撤回并恢复最近自动检查点"})
                     return {
@@ -1999,6 +2194,13 @@ class VoiceAdapterEngine:
                 "data": {"approval": self._public_approval(target)},
             }
 
+        prop = self._proposals.get(str(target.get("proposalId") or ""))
+        stale = target.get("_context") != self._scene_context() or (target.get("proposalId") and (
+            not prop or prop["id"] != self._active_proposal_id or prop.get("status") != "awaiting_approval"))
+        if approved and not stale and any(job["status"] == "running" for job in self._jobs.values()):
+            return self._refuse("有任务正在执行，审批已保留。")
+        if stale:
+            approved = False
         target["status"] = "approved" if approved else "rejected"
         target["resolvedAt"] = int(time.time())
         target["resolvedVia"] = via
@@ -2006,7 +2208,11 @@ class VoiceAdapterEngine:
         await self._push_voice_event("approval_resolved", {"approvalId": target["id"], "approved": approved, "via": via})
 
         if not approved:
+            if prop and prop.get("status") == "awaiting_approval":
+                prop.update(status="cancelled", outcome="已取消，未执行。")
             await self._emit_ui({"type": "voice_status", "voice": self.status()})
+            if stale:
+                return self._refuse("项目、会话或方案已经变化，原确认已失效。")
             return {
                 "ok": True,
                 "mode": "sync",
@@ -2015,7 +2221,8 @@ class VoiceAdapterEngine:
             }
 
         proj, sid = self._active_project_and_session()
-        prop = self._proposals.get(str(target.get("proposalId") or ""))
+        if target["_context"] != [str(proj["id"]), str(sid)]:
+            return self._refuse("会话已变化，未执行原任务。")
         return await self._launch_async_job(
             proj=proj,
             session_id=sid,
@@ -2097,9 +2304,21 @@ class VoiceAdapterEngine:
             except asyncio.TimeoutError:
                 events = []
 
-        running = [j for j in self._jobs.values() if j.get("status") == "running"]
-        spoken = "暂时没有新变化。"
-        if events:
+        context = self._visible_context()
+        running = [j for j in self._jobs.values() if j.get("status") == "running"
+                   and [j.get("projectId"), j.get("sessionId")] == context]
+        spoken = "当前没有正在执行的语音任务。"
+        prop = self._proposals.get(self._active_proposal_id) or {}
+        if prop and [prop.get("projectId"), prop.get("sessionId")] != context:
+            prop = {}
+            events = []
+        if running:
+            spoken = f"正在执行{running[0]['title']}，{running[0]['stage']}。"
+        elif prop.get("status") == "awaiting_approval":
+            spoken = "正在等待确认，尚未开始。"
+        elif prop.get("outcome"):
+            spoken = prop["outcome"]
+        elif events:
             last = events[-1]
             if last.get("spokenSummary"):
                 spoken = str(last["spokenSummary"])
@@ -2109,8 +2328,6 @@ class VoiceAdapterEngine:
                 spoken = "用户已完成手操定位并交回控制权。"
             elif last.get("type") == "job_progress":
                 spoken = f"任务进行中：{last.get('stage', '')}。"
-        elif running:
-            spoken = f"任务「{running[0]['title']}」正在进行：{running[0]['stage']}。"
 
         return {
             "ok": True,
@@ -2140,6 +2357,8 @@ class VoiceAdapterEngine:
             raise KeyError("Proposal not found")
 
         act = (action or "").strip().lower()
+        if prop.get("status") == "running":
+            return {"ok": False, "proposal": prop, "result": self._refuse("任务正在执行，请稍后再试。")}
         if act == "dismiss":
             prop["status"] = "dismissed"
             prop["updatedAt"] = int(time.time())
@@ -2149,7 +2368,11 @@ class VoiceAdapterEngine:
             return {"ok": True, "proposal": prop}
 
         if act == "revert":
+            if proposal_id != self._active_proposal_id or not self._tune_baselines or self._tune_baselines[-1].get("proposalId") != proposal_id:
+                return {"ok": False, "proposal": prop, "result": self._refuse("当前撤销记录不属于这个方案。")}
             res = await self._revert_last_tune_baseline()
+            if not res.get("ok") or prop.get("brainMode") == "forest":
+                return {"ok": bool(res.get("ok")), "proposal": prop, "result": res}
             prop["previewingKey"] = ""
             prop["status"] = "open"
             prop["updatedAt"] = int(time.time())
@@ -2249,7 +2472,7 @@ class VoiceAdapterEngine:
                 original = {key: baseline[key] for key in requested if baseline[key] != readback[key]}
                 if original:
                     self._push_tune_baseline("lighting", original, label)
-                    self._tune_baselines[-1].update(studioId=studio_id, expected={key: readback[key] for key in original})
+                    self._tune_baselines[-1].update(proposalId=(proposal or {}).get("id"), studioId=studio_id, expected={key: readback[key] for key in original})
         except Exception:
             return False
         if proposal is not None and proposal.get("beforeFrameUrl"):
@@ -2268,16 +2491,58 @@ class VoiceAdapterEngine:
         return True
 
     def _push_tune_baseline(self, kind: str, state: dict[str, Any], label: str) -> None:
-        self._tune_baselines.append({"kind": kind, "state": dict(state), "label": label, "at": int(time.time())})
+        self._tune_baselines.append({"kind": kind, "state": dict(state), "label": label, "at": int(time.time()), "context": self._scene_context() if getattr(self, "config_store", None) else None})
         if len(self._tune_baselines) > 12:
             self._tune_baselines = self._tune_baselines[-12:]
+
+    @staticmethod
+    def _forest_undo_summary(result):
+        if result.get("status") == "already_undone":
+            return "这批树已经撤销。"
+        preserved = len(result.get("preservedConflicts", []))
+        return (f"已核对本批撤销结果，移除 {len(result.get('removedIds', []))} 棵。"
+                + (f"保留 {preserved} 棵已修改或锁定的树。" if preserved else ""))
+
+    async def reconcile_map_undo(self, result):
+        """Workbench, agent and voice operate on the same verified map batches."""
+        batch_id = result.get("batchId")
+        if not batch_id or not result.get("ok"):
+            return
+        self._tune_baselines[:] = [b for b in self._tune_baselines
+                                   if b["kind"] != "forest" or b["state"]["batchId"] != batch_id]
+        prop = next((p for p in self._proposals.values() if p.get("batchId") == batch_id), None)
+        if not prop or prop.get("status") in ("dismissed", "undone", "partially_undone"):
+            return
+        status = "partially_undone" if result.get("preservedConflicts") else "undone"
+        prop.update(status=status, outcome=self._forest_undo_summary(result))
+        if prop["id"] == self._active_proposal_id:
+            previous = self._proposals.get(prop.get("previousForest"))
+            if previous and previous.get("status") == "committed":
+                self._active_proposal_id = previous["id"]
+            await self._emit_ui({"type": "voice_proposal", "proposal": prop, "focusPane": "spatial"})
+            await self._emit_ui({"type": "voice_status", "voice": self.status()})
 
     async def _revert_last_tune_baseline(self) -> dict[str, Any]:
         if not self._tune_baselines:
             return {"ok": False, "mode": "sync", "spokenSummary": "目前没有可以复原的实时调参记录。"}
+        if self._tune_baselines[-1].get("context") and self._tune_baselines[-1]["context"] != self._scene_context():
+            return self._refuse("当前项目或会话与撤销记录不一致。")
         entry = self._tune_baselines.pop()
         kind = entry["kind"]
         state = entry["state"]
+        if kind == "forest":
+            try:
+                result = await self.map_editor.undo_last_batch(self.studio_bridge, state["batchId"])
+            except Exception:
+                result = {"ok": False, "error": "撤销未能确认，已保留本批记录。"}
+            if not result.get("ok"):
+                self._tune_baselines.append(entry)
+                return self._refuse(result.get("error") or "撤销失败。")
+            # Standalone adapters may have an editor without a UI callback.
+            if not getattr(self.map_editor, "on_undo", None):
+                await self.reconcile_map_undo(result)
+            message = self._forest_undo_summary(result)
+            return {"ok": True, "mode": "sync", "spokenSummary": message, "data": result}
         if kind == "lighting":
             ok = await self._apply_lighting_live(
                 state, label="复原光影", expected_studio=entry["studioId"], expected_state=entry["expected"])
@@ -2353,6 +2618,7 @@ class VoiceAdapterEngine:
             cp_id = str((cp or {}).get("id") or "")
             if cp_id:
                 self._last_auto_checkpoint_id = cp_id
+                self._checkpoint_context = [str(proj["id"]), str(sid)]
             return cp_id
         except Exception:
             return ""

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 
 import { Boxes, RefreshCw, X } from "lucide-react";
 import { EntityInspector } from "./EntityInspector";
@@ -18,13 +18,14 @@ async function apiJson(url: string, init?: RequestInit): Promise<any> {
 export const CreatorWorkbenchPane: React.FC<{
   tab: WorkbenchTab;
   project: string;
+  session?: string;
   pick: { path: string } | null;
   connected: boolean;
   live: boolean;
   onLive: () => void;
   onTabChange: (tab: WorkbenchTab) => void;
   onClose: () => void;
-}> = ({ tab, project, pick, connected, live, onLive, onTabChange, onClose }) => {
+}> = ({ tab, project, session, pick, connected, live, onLive, onTabChange, onClose }) => {
   const [statusMsg, setStatusMsg] = useState<string>("");
   const [lastJson, setLastJson] = useState<string>("");
 
@@ -56,21 +57,58 @@ export const CreatorWorkbenchPane: React.FC<{
   // Tab 5: M4 Creative Card & Adaptive Runs
   const [mustPreserve, setMustPreserve] = useState<string>("雨夜暖光节奏, 三盏营地路灯");
   const [proposal, setProposal] = useState<string>("把场景改成正午晴天强光");
+  const [touches, setTouches] = useState("雨夜暖光节奏");
+  const [savedCard, setSavedCard] = useState<any>(null);
+  const [cardReady, setCardReady] = useState(false);
+  const cardUrl = `/api/m4/creative-card/${encodeURIComponent(project)}`;
+  const commandSession = JSON.stringify([project, session || ""]);
   const [m4Compare, setM4Compare] = useState<any>(null);
   const [m4Runs, setM4Runs] = useState<any[]>([]);
 
+  useEffect(() => {
+    if (tab !== "m4" || !project || cardReady) return;
+    let current = true;
+    apiJson(cardUrl).then(data => {
+      if (!current) return;
+      if (!data?.ok) throw new Error();
+      setSavedCard(data.card);
+      if (data.card) setMustPreserve(data.card.mustPreserve.join("，"));
+      setCardReady(true);
+    }).catch(() => { if (current) setStatusMsg("读取当前项目创意卡失败，请重新打开创意卡。"); });
+    return () => { current = false; };
+  }, [tab, project, cardReady, cardUrl]);
+
+  const actionSequence = useRef(0);
+  useEffect(() => {
+    actionSequence.current++;
+    setStatusMsg("");
+    setLastJson("");
+  }, [tab]);
+
   const runAction = useCallback(async (label: string, fn: () => Promise<any>) => {
+    const request = ++actionSequence.current;
     setStatusMsg(`执行中: ${label}...`);
     try {
       const data = await fn();
+      if (request !== actionSequence.current) return null;
       setLastJson(JSON.stringify(data, null, 2));
       if (data?.ok && (data?.batchId || data?.studioId || data?.replacementId)) {
         const state = await apiJson("/api/map-editor/state").catch(() => null);
+        if (request !== actionSequence.current) return null;
         if (state?.ok) setMapState(state.state ?? state);
       }
-      setStatusMsg(data?.ok === false ? `${label} 被拦截/失败: ${data?.error || data?.message || ""}` : `${label} 完成`);
+      if (data?.ok !== true) {
+        setStatusMsg(`${label} 未完成 · ${data?.error || data?.message || data?.explanation || "未收到成功回执"}`);
+        return null;
+      }
+      const conflicts = data.conflictsWithMustPreserve;
+      setStatusMsg(data.status === "partially_undone" ? `已移除 ${data.removedIds.length} 件，保留 ${data.preservedConflicts.length} 件改动` :
+        Array.isArray(conflicts) ? (conflicts.length ? `涉及保留项 · ${conflicts.join("、")}，请确认后再调整` : "未匹配到保留项，请复核提议") :
+        typeof data.estimatedCount === "number" ? `预计可放置 ${data.estimatedCount} 件，尚未写入` :
+        `${label} 完成`);
       return data;
     } catch (err: any) {
+      if (request !== actionSequence.current) return null;
       setStatusMsg(`${label} 异常: ${err?.message || String(err)}`);
       return null;
     }
@@ -94,15 +132,22 @@ export const CreatorWorkbenchPane: React.FC<{
       if (v?.presets) setVfxPresets(v.presets);
       if (c?.engines) setEngineCaps(c);
       if (cmp?.ok) setM4Compare(cmp);
-      if (r?.runs) setM4Runs(r.runs);
+      if (r?.runs) setM4Runs(r.runs.filter((run: any) => run.projectId === project));
     } catch {
       setStatusMsg("读取数据失败，请刷新重试");
     }
-  }, [tab]);
+  }, [tab, project]);
 
   useEffect(() => {
-    refreshAll();
-  }, [refreshAll]);
+    void refreshAll();
+    const update = () => { if (tab === "map") void refreshAll(); };
+    window.addEventListener("gamecraft-map-updated", update);
+    return () => window.removeEventListener("gamecraft-map-updated", update);
+  }, [refreshAll, project, tab]);
+
+  const batches = (mapState?.batches ?? []).filter((b: any) => !b.meta?.projectId || b.meta.projectId === project);
+  const recentBatch = batches[0];
+  const undoBatch = batches.find((b: any) => b.status === "committed");
 
   const tabs: [WorkbenchTab, string][] = [
     ["entity", "实体配置"], ["map", "地图素材"], ["playable", "可玩样板"],
@@ -141,10 +186,17 @@ export const CreatorWorkbenchPane: React.FC<{
             <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
               <button className="btn btn-primary sm" onClick={() => runAction("生成三盏灯验收场景", () => apiJson("/api/scene-tx/setup-three-lamps", { method: "POST", body: "{}" }))}>生成三盏灯验收场</button>
               <button className="btn btn-primary sm" onClick={() => runAction("生成营地样板", () => apiJson("/api/map-editor/setup-camp", { method: "POST", body: "{}" }))}>生成营地样板</button>
-              <button className="btn btn-ghost sm" onClick={() => runAction("撒点预估", () => apiJson("/api/map-editor/scatter/estimate", { method: "POST", body: JSON.stringify({ assetIds: ["camp_pine_tree"], region: [-40, -40, 40, 40], maxItems: scatterCount, seed: 42 }) }))}>撒点预估 ({scatterCount})</button>
-              <button className="btn btn-ghost sm" onClick={() => runAction("执行区域撒点", () => apiJson("/api/map-editor/scatter/apply", { method: "POST", body: JSON.stringify({ assetIds: ["camp_pine_tree"], region: [-40, -40, 40, 40], maxItems: scatterCount, seed: 42 }) }))}>执行撒点</button>
-              <button className="btn btn-ghost sm" onClick={() => runAction("冲突感知撤销", () => apiJson("/api/map-editor/undo", { method: "POST", body: JSON.stringify({ skipConflicts: true }) }))}>撤销上一批</button>
+              <button className="btn btn-ghost sm" onClick={() => runAction("撒点预估", () => apiJson("/api/map-editor/scatter/estimate", { method: "POST", body: JSON.stringify({ projectId: project, assetIds: ["camp_pine_tree"], region: [-40, -40, 40, 40], maxItems: scatterCount, seed: 42 }) }))}>撒点预估 ({scatterCount})</button>
+              <button className="btn btn-ghost sm" onClick={() => runAction("执行区域撒点", () => apiJson("/api/map-editor/scatter/apply", { method: "POST", body: JSON.stringify({ projectId: project, assetIds: ["camp_pine_tree"], region: [-40, -40, 40, 40], maxItems: scatterCount, seed: 42 }) }))}>执行撒点</button>
+              <button className="btn btn-ghost sm" disabled={!undoBatch} onClick={() => runAction("冲突感知撤销", () => apiJson("/api/map-editor/undo", { method: "POST", body: JSON.stringify({ batchId: undoBatch.batchId, skipConflicts: true }) }))}>撤销上一批</button>
             </div>
+            {recentBatch && (
+              <div className="gc-notice" role="status">
+                {recentBatch.label} · {recentBatch.status === "undone" ? "已撤销" :
+                  recentBatch.status === "partially_undone" ? "部分已撤销，仍有用户改动" :
+                  `已核对 ${recentBatch.objectIds.length} 件`}
+              </div>
+            )}
             <label style={{ fontSize: 12 }}>撒点数量: <input type="range" min={5} max={80} value={scatterCount} onChange={(e) => setScatterCount(Number(e.target.value))} /> {scatterCount}</label>
             <div style={{ fontSize: 12, color: "var(--ink-2)" }}>统一素材库资产数: {assets.length} ｜ 已锁定对象: {Object.keys(mapState?.lockedObjects || {}).length}</div>
             <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
@@ -224,9 +276,9 @@ export const CreatorWorkbenchPane: React.FC<{
               </select>
               <button className="btn btn-ghost sm" onClick={() => runAction("重置 Godot 三盏灯 .tscn", () => apiJson("/api/multi-engine/godot/fixture", { method: "POST", body: "{}" }))}>重置 Godot 三盏灯</button>
               <input value={spokenCmd} onChange={(e) => setSpokenCmd(e.target.value)} style={{ flex: 1, minWidth: 200, background: "#1e293b", color: "#e2e8f0", border: "1px solid rgba(148,163,184,0.25)", borderRadius: 6, padding: "5px 8px", fontSize: 12 }} />
-              <button className="btn btn-primary sm" onClick={() => runAction(`执行 (${targetEngine})`, () => apiJson("/api/multi-engine/execute", { method: "POST", body: JSON.stringify({ engine: targetEngine, utterance: spokenCmd, sessionId: "default" }) }))}>执行口头指令</button>
-              <button className="btn btn-ghost sm" onClick={() => runAction(`撤销 (${targetEngine})`, () => apiJson("/api/multi-engine/execute", { method: "POST", body: JSON.stringify({ engine: targetEngine, utterance: "撤销刚才的移动", sessionId: "default" }) }))}>撤销</button>
-              <button className="btn btn-ghost sm" onClick={() => runAction("测试不支持能力预检", () => apiJson("/api/multi-engine/execute", { method: "POST", body: JSON.stringify({ engine: "godot", utterance: "上传到 Open Cloud", sessionId: "default" }) }))}>测试不支持预检</button>
+              <button className="btn btn-primary sm" onClick={() => runAction(`执行 (${targetEngine})`, () => apiJson("/api/multi-engine/execute", { method: "POST", body: JSON.stringify({ engine: targetEngine, utterance: spokenCmd, sessionId: commandSession }) }))}>执行口头指令</button>
+              <button className="btn btn-ghost sm" onClick={() => runAction(`撤销 (${targetEngine})`, () => apiJson("/api/multi-engine/execute", { method: "POST", body: JSON.stringify({ engine: targetEngine, utterance: "撤销刚才的移动", sessionId: commandSession }) }))}>撤销</button>
+              <button className="btn btn-ghost sm" onClick={() => runAction("测试不支持能力预检", () => apiJson("/api/multi-engine/execute", { method: "POST", body: JSON.stringify({ engine: "godot", utterance: "上传到 Open Cloud", sessionId: commandSession }) }))}>测试不支持预检</button>
             </div>
             {engineCaps?.engines && (
               <div style={{ fontSize: 11, color: "var(--ink-2)" }}>
@@ -239,14 +291,15 @@ export const CreatorWorkbenchPane: React.FC<{
         {tab === "m4" && (
           <div style={{ display: "grid", gap: 10 }}>
             <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
-              <input value={mustPreserve} onChange={(e) => setMustPreserve(e.target.value)} placeholder="必须保留项 (逗号分隔)" style={{ flex: 1, minWidth: 200, background: "#1e293b", color: "#e2e8f0", border: "1px solid rgba(148,163,184,0.25)", borderRadius: 6, padding: "5px 8px", fontSize: 12 }} />
-              <button className="btn btn-primary sm" onClick={() => runAction("保存创意卡", () => apiJson("/api/m4/creative-card", { method: "POST", body: JSON.stringify({ projectId: "rainy_camp", playerRole: "雨夜旅人", coreLoop: "辨光找路 -> 抵达营地", targetEmotion: "先紧张后安心", uniqueRule: "微光辨路", mustPreserve: mustPreserve.split(/[,，]/).map((s) => s.trim()).filter(Boolean) }) }))}>保存创意卡</button>
+              <input disabled={!cardReady} value={mustPreserve} onChange={(e) => setMustPreserve(e.target.value)} placeholder="必须保留项 (逗号分隔)" style={{ flex: 1, minWidth: 200, background: "#1e293b", color: "#e2e8f0", border: "1px solid rgba(148,163,184,0.25)", borderRadius: 6, padding: "5px 8px", fontSize: 12 }} />
+              <button className="btn btn-primary sm" disabled={!cardReady} onClick={() => runAction("保存创意卡", () => apiJson("/api/m4/creative-card", { method: "POST", body: JSON.stringify({ projectId: project, playerRole: "雨夜旅人", coreLoop: "辨光找路 -> 抵达营地", targetEmotion: "先紧张后安心", uniqueRule: "微光辨路", ...savedCard, mustPreserve: mustPreserve.split(/[,，]/).map((s) => s.trim()).filter(Boolean) }) }))}>保存创意卡</button>
             </div>
             <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
               <input value={proposal} onChange={(e) => setProposal(e.target.value)} placeholder="待评审扩展提议" style={{ flex: 1, minWidth: 200, background: "#1e293b", color: "#e2e8f0", border: "1px solid rgba(148,163,184,0.25)", borderRadius: 6, padding: "5px 8px", fontSize: 12 }} />
-              <button className="btn btn-ghost sm" onClick={() => runAction("创意卡冲突评审", () => apiJson("/api/m4/creative-card/rainy_camp/evaluate", { method: "POST", body: JSON.stringify({ proposal, touches: ["雨夜暖光节奏"] }) }))}>评估扩展影响</button>
+              <input value={touches} onChange={e => setTouches(e.target.value)} aria-label="提议涉及的要素" placeholder="提议涉及的要素（逗号分隔）" />
+              <button className="btn btn-ghost sm" disabled={!cardReady || !touches.trim()} onClick={() => runAction("创意卡冲突评审", () => apiJson(`${cardUrl}/evaluate`, { method: "POST", body: JSON.stringify({ proposal, touches: touches.split(/[,，]/).map(s => s.trim()).filter(Boolean) }) }))}>评估扩展影响</button>
               <button className="btn btn-primary sm" onClick={async () => {
-                await runAction("策略推演", () => apiJson("/api/m4/run", { method: "POST", body: JSON.stringify({ projectId: "rainy_camp", modelId: "gemini-pro", taskType: "camp_playable", taskProfile: "clear_new_gameplay", originalSnapshot: { version: "orig" }, modules: [{ name: "lighting", firstPass: true }, { name: "pathfinding", firstPass: false, reworkPass: true }] }) }));
+                await runAction("策略推演", () => apiJson("/api/m4/run", { method: "POST", body: JSON.stringify({ projectId: project, modelId: "gemini-pro", taskType: "camp_playable", taskProfile: "clear_new_gameplay", originalSnapshot: { version: "orig" }, modules: [{ name: "lighting", firstPass: true }, { name: "pathfinding", firstPass: false, reworkPass: true }] }) }));
                 refreshAll();
               }}>模拟局部返工</button>
             </div>

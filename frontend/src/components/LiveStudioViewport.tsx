@@ -652,13 +652,13 @@ export const LiveStudioViewport: React.FC<Props> = ({
             flexDirection: "column",
             alignItems: "center",
             gap: 10,
-            color: "var(--ink-2)",
+            color: "#b9c7dd",
             textAlign: "center",
             padding: 28,
           }}
         >
           <Radio size={28} color="#38bdf8" className={connected ? "spin" : ""} />
-          <div style={{ fontSize: 14, fontWeight: 650, color: "var(--ink)" }}>{backendLabel}</div>
+          <div style={{ fontSize: 14, fontWeight: 650, color: "#f2f6ff" }}>{backendLabel}</div>
           <div style={{ fontSize: 12, maxWidth: 380, lineHeight: 1.6 }}>
             {status?.backend === "macos_capture_unavailable"
               ? "请确认 Studio 窗口已展开，并在 Mac 系统设置的「隐私与安全性」中检查 GameCraft 的屏幕录制权限。"

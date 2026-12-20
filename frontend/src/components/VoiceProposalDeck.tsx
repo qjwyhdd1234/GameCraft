@@ -38,6 +38,12 @@ export const VoiceProposalDeck: React.FC<Props> = ({
   const isAtmo = proposal.scope === "atmosphere" || proposal.options.some((o) => o.canLivePreview);
   const hasCompare = Boolean(proposal.beforeFrameUrl && proposal.afterFrameUrl);
   const isCommitted = proposal.status === "committed";
+  const forest = proposal.brainMode === "forest";
+  const locked = ["running", "committed", "awaiting_approval", "cancelled", "undone", "partially_undone", "unverified"].includes(proposal.status);
+  const stateText: Record<string, string> = {
+    committed: "已执行", running: "执行中", awaiting_approval: "等待确认", cancelled: "已取消",
+    failed: "未完成", unverified: "待核对", undone: "已撤销", partially_undone: "已部分撤销",
+  };
 
   const run = async (
     keyTag: string,
@@ -64,7 +70,7 @@ export const VoiceProposalDeck: React.FC<Props> = ({
           <span className="vp-pulse-dot" />
           <Mic size={12} />
           <span>语音方案台 · {proposal.options.length} 选 1</span>
-          {proposal.previewingKey && <span className="vp-mini-tag">预览 {proposal.previewingKey}</span>}
+          {proposal.previewingKey && <span className="vp-mini-tag">{forest ? "已选" : "预览"} {proposal.previewingKey}</span>}
           <ChevronUp size={13} />
         </button>
       </div>
@@ -84,7 +90,7 @@ export const VoiceProposalDeck: React.FC<Props> = ({
             “{proposal.utterance}”
           </span>
           {proposal.domainLabel && <span className="vp-domain-chip">{proposal.domainLabel}</span>}
-          {isCommitted && <span className="vp-committed-chip">已拍板执行</span>}
+          {stateText[proposal.status] && <span className="vp-committed-chip">{stateText[proposal.status]}</span>}
         </div>
 
         <div className="vp-head-right">
@@ -99,7 +105,7 @@ export const VoiceProposalDeck: React.FC<Props> = ({
               <span>{showCompare ? "收起对比" : "前后对比"}</span>
             </button>
           )}
-          {isAtmo && proposal.previewingKey && (
+          {((isAtmo && proposal.previewingKey) || (forest && isCommitted)) && (
             <button
               type="button"
               className="vp-head-btn"
@@ -108,10 +114,10 @@ export const VoiceProposalDeck: React.FC<Props> = ({
               title="恢复实机试看前原貌"
             >
               {busyKey === "revert" ? <Loader2 size={11} className="spin" /> : <RotateCcw size={11} />}
-              <span>复原</span>
+              <span>{forest ? "撤销本批" : "复原"}</span>
             </button>
           )}
-          {!isAtmo && (
+          {!isAtmo && !forest && !locked && (
             <button
               type="button"
               className="vp-head-btn"
@@ -139,6 +145,7 @@ export const VoiceProposalDeck: React.FC<Props> = ({
             type="button"
             className="vp-icon-btn"
             onClick={() => run("dismiss", "dismiss")}
+            disabled={Boolean(busyKey) || proposal.status === "running"}
             title="关闭方案台"
           >
             <X size={13} />
@@ -182,7 +189,7 @@ export const VoiceProposalDeck: React.FC<Props> = ({
               ) : (
                 <div className="vp-card-ribbon" style={{ background: grad }}>
                   <span className="vp-card-key">{opt.key}</span>
-                  {isPrev && <span className="vp-live-pill">实机预览中</span>}
+                  {isPrev && <span className="vp-live-pill">{forest ? "已选择，尚未种植" : "实机预览中"}</span>}
                 </div>
               )}
 
@@ -205,7 +212,7 @@ export const VoiceProposalDeck: React.FC<Props> = ({
                   <button
                     type="button"
                     className={`vp-btn ${isPrev ? "is-live" : ""}`}
-                    disabled={Boolean(busyKey)}
+                    disabled={Boolean(busyKey) || locked}
                     onClick={() => run(`prev:${opt.key}`, "preview", opt.key)}
                     title={studioConnected ? "立刻在 Roblox Studio 实机试看该光影" : "记录预览方案（Studio 离线）"}
                   >
@@ -220,7 +227,7 @@ export const VoiceProposalDeck: React.FC<Props> = ({
                 <button
                   type="button"
                   className="vp-btn vp-btn-primary"
-                  disabled={Boolean(busyKey)}
+                  disabled={Boolean(busyKey) || locked}
                   onClick={() => run(`commit:${opt.key}`, "commit", opt.key)}
                 >
                   {busyKey === `commit:${opt.key}` ? (
@@ -230,7 +237,7 @@ export const VoiceProposalDeck: React.FC<Props> = ({
                   ) : (
                     <Sparkles size={11} />
                   )}
-                  <span>{isCommitted && isSel ? "已采用" : "就选这个"}</span>
+                  <span>{locked ? (isSel ? stateText[proposal.status] : "未采用") : "就选这个"}</span>
                 </button>
               </div>
             </div>
@@ -238,14 +245,16 @@ export const VoiceProposalDeck: React.FC<Props> = ({
         })}
       </div>
 
-      <div className="vp-foot">
-        <input
+      <div className="vp-foot" role="status">
+        {forest || locked || proposal.status === "failed" ? (
+          <span>{proposal.outcome || proposal.spokenSummary}</span>
+        ) : <><input
           className="vp-tweak-input"
           value={tweakText}
           onChange={(e) => setTweakText(e.target.value)}
           placeholder="可选微调（也可以直接动嘴说），例如：雾淡一半、蘑菇放小溪边…"
         />
-        <span className="vp-foot-tip">可直接说“选 B”或点上方按钮，双方毫秒同步</span>
+        <span className="vp-foot-tip">可直接说“选 B”或点上方按钮</span></>}
       </div>
     </div>
   );

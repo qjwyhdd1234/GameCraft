@@ -11706,9 +11706,9 @@ html.electron-shell .titlebar .no-drag {
 :root[data-theme="light"] .vp-deck {
   background: linear-gradient(
     154deg,
-    rgba(255, 255, 255, 0.48) 0%,
-    rgba(242, 248, 255, 0.30) 55%,
-    rgba(255, 255, 255, 0.46) 100%
+    rgba(255, 255, 255, 0.95) 0%,
+    rgba(242, 248, 255, 0.91) 55%,
+    rgba(255, 255, 255, 0.95) 100%
   );
   border-color: rgba(255, 255, 255, 0.90);
   box-shadow:
@@ -12064,6 +12064,14 @@ html.electron-shell .titlebar .no-drag {
 :root[data-theme="light"] .vp-btn.vp-btn-primary:hover {
   background: linear-gradient(150deg, rgba(67, 114, 255, 1), rgba(88, 92, 238, 0.98));
   color: #ffffff;
+}
+.vp-card .vp-btn:disabled {
+  cursor: default;
+  box-shadow: none;
+}
+.vp-card:not(.is-selected) .vp-btn:disabled {
+  background: rgba(128, 140, 161, 0.16);
+  color: var(--ink-2);
 }
 .vp-foot {
   display: flex;

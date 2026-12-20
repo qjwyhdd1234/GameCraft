@@ -7,7 +7,7 @@ from typing import Any
 
 from ..engines.adaptive_builder import AdaptiveBuildManager
 from ..engines.asset_vfx_workbench import AssetWorkbenchManager, VfxWorkbenchManager
-from ..engines.map_editor import MapEditorEngine, scatter_arguments
+from ..engines.map_editor import MapEditorEngine, scatter_request
 from ..engines.multi_engine_adapter import MultiEngineCommandRouter, check_engine_capability
 from ..engines.playable_template import PlaytestTuningManager
 
@@ -62,7 +62,7 @@ async def _exec_map_editor(action: str, payload: dict[str, Any], data_dir: Path,
     if action == "road":
         return me.register_road_corridor(str(payload.get("id") or payload.get("name") or "road"), list(payload.get("points") or []), float(payload.get("width") or 12.0))
     if action == "scatter_estimate":
-        return me.estimate_scatter(**scatter_arguments(payload))
+        return await scatter_request(me, payload)
     if action == "lock":
         return await me.set_locks(bridge, payload.get("studioId"), list(payload.get("objects") or []), locked=bool(payload.get("locked", True)))
     if action == "place":
@@ -71,7 +71,7 @@ async def _exec_map_editor(action: str, payload: dict[str, Any], data_dir: Path,
                                     locked=bool(payload.get("locked")), snap_to_ground=bool(payload.get("snapToGround", True)),
                                     name=str(payload.get("name") or ""))
     if action == "scatter_apply":
-        return await me.scatter_region(bridge, **scatter_arguments(payload))
+        return await scatter_request(me, payload, apply=True, bridge=bridge)
     if action == "undo":
         return await me.undo_last_batch(bridge, payload.get("batchId"), skip_conflicts=bool(payload.get("skipConflicts", False)))
     if action == "save_preset":

@@ -285,6 +285,44 @@ for _, d in ipairs(ws:GetDescendants()) do
     end
 end
 
+local function growTree(mdl, body, style, px, py, pz, sx, sy, sz, leaf)
+    body.Name = "Trunk"
+    body.Size = Vector3.new(sx * 0.18, sy * 0.70, sz * 0.18)
+    body.Position = Vector3.new(px, py + sy * 0.35, pz)
+    body.Color = Color3.fromRGB(96, 63, 44)
+    body.Material = Enum.Material.Wood
+    local function sphere(name, x, y, z, w, h, color, material)
+        local part = Instance.new("Part")
+        part.Name = name
+        part.Shape = Enum.PartType.Ball
+        part.Anchored = true
+        part.CanCollide = false
+        part.Material = material
+        part.Size = Vector3.new(sx*w, sy*h, sz*w)
+        part.Position = Vector3.new(px+x*sx, py+y*sy, pz+z*sz)
+        part.Color = color
+        part.Parent = mdl
+    end
+    if style == "B" then
+        sphere("Crown",0,0.75,0,1,0.5,leaf,Enum.Material.Grass)
+        sphere("Branch",-0.26,0.62,0.04,0.6,0.28,leaf:Lerp(Color3.new(1,1,0),0.15),Enum.Material.Grass)
+        sphere("Branch",0.26,0.63,-0.04,0.6,0.31,leaf,Enum.Material.Grass)
+    else
+        for j = 0, 2 do
+            sphere(j == 0 and "Crown" or "Needles",0,0.49+j*0.16,0,1-j*0.22,0.38,
+                leaf:Lerp(Color3.new(0.6,1,0.8),j*0.10),Enum.Material.Grass)
+        end
+        if style == "C" then
+            for j = 1, 5 do
+                local angle = j*math.pi*0.4
+                sphere("Glow",0.46*math.cos(angle),0.41+j*0.026,0.46*math.sin(angle),
+                    0.066,0.024,Color3.fromRGB(136,255,218),Enum.Material.Neon)
+            end
+        end
+    end
+end
+
+local blocked = 0
 for _, it in ipairs(items) do
     local oid = tostring(it.objectId or "")
     local layerName = tostring(it.layer or "default")
@@ -305,6 +343,17 @@ for _, it in ipairs(items) do
         rp.FilterType = Enum.RaycastFilterType.Exclude
         rp.FilterDescendantsInstances = {{layerFolder}}
         local hit = ws:Raycast(Vector3.new(px, py + 80, pz), Vector3.new(0, -300, 0), rp)
+        if it.treeStyle then
+            local surface = hit and hit.Instance
+            if not hit or hit.Normal.Y < 0.72 or hit.Material == Enum.Material.Water
+                or (not surface:IsA("Terrain") and (not surface.Anchored or surface:IsA("SpawnLocation")
+                or surface:GetAttribute("GameCraftLocked") or surface.Size.X < sx or surface.Size.Z < sz
+                or not (hit.Material == Enum.Material.Grass or hit.Material == Enum.Material.Ground
+                    or string.find(string.lower(surface.Name), "ground") or surface.Name == "Baseplate"))) then
+                blocked += 1
+                continue
+            end
+        end
         if hit then py = hit.Position.Y end
     end
 
@@ -325,6 +374,9 @@ for _, it in ipairs(items) do
     pcall(function() body.Material = Enum.Material[tostring(it.material or "SmoothPlastic")] end)
     body.Parent = mdl
     mdl.PrimaryPart = body
+    if it.assetId == "camp_pine_tree" then
+        growTree(mdl, body, it.treeStyle or "A", px, py, pz, sx, sy, sz, body.Color)
+    end
 
     if it.hasLight == true then
         local pl = Instance.new("PointLight")
@@ -348,7 +400,7 @@ for _, it in ipairs(items) do
         locked = it.locked == true,
     }})
 end
-return "@@GAS_JSON@@" .. HttpService:JSONEncode({{ok = true, placed = placed}}) .. "@@END_GAS_JSON@@"
+return "@@GAS_JSON@@" .. HttpService:JSONEncode({{ok = true, placed = placed, blocked = blocked}}) .. "@@END_GAS_JSON@@"
 """
 
 
@@ -361,6 +413,32 @@ def scatter_arguments(payload: dict[str, Any]) -> dict[str, Any]:
                 density=float(payload.get("density", 0.012)), min_spacing=float(payload.get("minSpacing", 6)),
                 seed=int(payload.get("seed", 42)), layer=str(payload.get("layer") or "foliage"),
                 extra_keepouts=payload.get("extraKeepouts"))
+
+
+async def scatter_request(editor, payload, *, apply=False, bridge=None):
+    """Reject malformed workbench and agent inputs before accessing Studio."""
+    try:
+        assets = payload.get("assetIds")
+        if assets is not None and (not isinstance(assets, list) or not assets):
+            raise ValueError
+        for field in ("maxItems", "count", "seed"):
+            if field in payload and (isinstance(payload[field], bool)
+                    or int(payload[field]) != float(payload[field])):
+                raise ValueError
+        args = scatter_arguments(payload)
+        if not all(isinstance(a, str) and a.strip() for a in args["asset_ids"]):
+            raise ValueError
+        for zone in args["extra_keepouts"] or []:
+            if not isinstance(zone, dict) or not isinstance(zone.get("pos"), list) or len(zone["pos"]) != 3:
+                raise ValueError
+            if (not all(math.isfinite(x) for x in zone["pos"]) or not math.isfinite(zone.get("radius", 6))
+                    or zone.get("radius", 6) < 0):
+                raise ValueError
+    except (TypeError, ValueError, OverflowError):
+        return {"ok": False, "error": "请检查撒点区域、素材、数量、间距和避让范围。"}
+    if apply:
+        return await editor.scatter_region(bridge, project_id=str(payload.get("projectId") or ""), **args)
+    return editor.estimate_scatter(**args)
 
 
 def _map_snapshot_luau(object_ids: list[str]) -> str:
@@ -382,6 +460,8 @@ local function fingerprint(root)
             table.insert(row, tostring(item.CFrame))
             table.insert(row, item.Transparency)
             table.insert(row, item.CanCollide)
+            table.insert(row, item.Anchored)
+            if item:IsA("Part") then table.insert(row, item.Shape.Name) end
         elseif item:IsA("Light") then
             table.insert(row, item.Color:ToHex())
             table.insert(row, item.Brightness)
@@ -420,6 +500,8 @@ for _, d in ipairs(ws:GetDescendants()) do
                 found[oid] = {{
                     objectId = oid,
                     fingerprint = fingerprint(d),
+                    tree = d:FindFirstChild("Trunk") ~= nil and d:FindFirstChild("Crown") ~= nil,
+                    glowing = d:FindFirstChild("Glow") ~= nil,
                     assetId = tostring(d:GetAttribute("GameCraftAssetId") or ""),
                     name = d.Name,
                     path = d:GetFullName(),
@@ -546,6 +628,13 @@ return "@@GAS_JSON@@" .. HttpService:JSONEncode({ok = true, fixtureRoot = root:G
 """
 
 
+def editable_studio_id(studios) -> str:
+    usable = [s for s in studios if s.get("id") and s.get("mode") != "Unavailable"]
+    if len(usable) == 1 and usable[0].get("mode", "Edit") == "Edit":
+        return str(usable[0]["id"])
+    return ""
+
+
 class MapEditorEngine:
     """Layer/Lock/Group manager + Deterministic Box-Scatter + Conflict-Aware Batch Undo."""
 
@@ -554,6 +643,7 @@ class MapEditorEngine:
         self.path = self.data_dir / "map_editor_state.json"
         self.max_batches = max_batches
         self._undo_lock = asyncio.Lock()
+        self.on_undo = None
         self.library = AssetLibraryStore(self.data_dir)
         self._state = self._load()
 
@@ -630,13 +720,17 @@ class MapEditorEngine:
 
     def estimate_scatter(self, *, region: list[float], asset_ids: list[str], density: float = 0.012, min_spacing: float = 6.0, seed: int = 42, max_items: int = 60, layer: str = "foliage", extra_keepouts: list[dict[str, Any]] | None = None) -> dict[str, Any]:
         self._state = self._load()
-        if len(region) != 4:
+        if not 1 <= max_items <= 500 or not math.isfinite(density) or density <= 0 or not math.isfinite(min_spacing) or min_spacing < 0:
+            return {"ok": False, "error": "请使用有效的密度、间距及 1 到 500 的数量。"}
+        if len(region) != 4 or not all(isinstance(n, (float, int)) and math.isfinite(n) for n in region):
             return {"ok": False, "error": "region must be [x1, z1, x2, z2]"}
         x1, z1, x2, z2 = min(region[0], region[2]), min(region[1], region[3]), max(region[0], region[2]), max(region[1], region[3])
         area = max(0.0, (x2 - x1) * (z2 - z1))
+        if not math.isfinite(area * max(0.0005, density)) or area == 0:
+            return {"ok": False, "error": "布置范围无效，请调整区域或密度。"}
         assets = [a for aid in asset_ids if (a := self.library.get_asset(aid)) is not None]
-        if not assets:
-            return {"ok": False, "error": "No valid assets found in library"}
+        if not assets or len(assets) != len(asset_ids):
+            return {"ok": False, "error": "部分资产不存在，请重新选择。"}
         target_n = min(max_items, max(1, int(round(area * max(0.0005, float(density))))))
         rng = random.Random(int(seed))
         keepouts = list(self._state["lockedObjects"].values()) + list(extra_keepouts or [])
@@ -672,28 +766,56 @@ class MapEditorEngine:
 
     async def _require_studio(self, bridge: Any, expected_studio_id: str = "") -> tuple[str | None, str]:
         studios = await bridge.list_studios(poll_attempts=1, poll_delay=0.06)
-        if len(studios) != 1:
-            return None, f"Expected 1 connected Roblox Studio, found {len(studios)}"
-        sid = str(studios[0]["id"])
+        sid = editable_studio_id(studios)
+        if not sid:
+            return None, "请仅打开一个可编辑的 Studio 工程，结束运行后再试。"
         if expected_studio_id and sid != expected_studio_id:
             return None, f"Connected studio {sid} differs from batch studio {expected_studio_id}"
         return sid, ""
 
-    async def _execute_batch(self, bridge: Any, *, studio_id: str, placements: list[dict[str, Any]], kind: str, label: str, meta: dict[str, Any] | None = None) -> dict[str, Any]:
+    async def _execute_batch(self, bridge: Any, *, studio_id: str, placements: list[dict[str, Any]], kind: str, label: str, meta: dict[str, Any] | None = None, context_ok=None, before_write=None) -> dict[str, Any]:
         if not placements:
             return {"ok": False, "error": "No valid placements to apply"}
         sid, err = await self._require_studio(bridge, studio_id)
         if not sid:
             return {"ok": False, "error": err}
+        if context_ok and not context_ok():
+            return {"ok": False, "error": "项目或会话已切换。"}
+        if before_write and not before_write():
+            return {"ok": False, "status": "cancelled", "error": "已停止，未种植。"}
         res = await bridge.execute_luau(build_place_map_batch_luau(placements), studio_id=sid, timeout=16.0)
         if not isinstance(res, dict) or res.get("ok") is not True:
-            return {"ok": False, "error": str((res or {}).get("error") or "Studio batch placement failed")}
-        oids = [str(p["objectId"]) for p in placements]
+            if not isinstance(res, dict) or not res.get("error"):
+                return {"ok": False, "status": "unverified", "error": "未收到实机写入回执，请核对现场，暂勿重复提交。"}
+            return {"ok": False, "error": str(res["error"])}
+        planned = {str(p["objectId"]): p for p in placements}
+        oids = list(planned)
+        if kind == "forest":
+            placed = res.get("placed")
+            if not isinstance(placed, list) or (not placed and res.get("blocked") != len(planned)):
+                return {"ok": False, "status": "unverified", "error": "种植回执缺失，请核对实机，暂勿重复提交。"}
+            if not placed:
+                return {"ok": False, "status": "blocked", "error": "中心区域未找到合适地面，未种植。"}
+            oids = [p.get("objectId") for p in placed if isinstance(p, dict)]
+            if (len(set(oids)) != len(placed) or not set(oids) <= planned.keys()
+                    or len(oids) + res.get("blocked", 0) != len(planned)):
+                return {"ok": False, "status": "unverified", "error": "种植回执不一致，请检查实机。"}
         rb = await bridge.execute_luau(build_read_map_objects_luau(oids), studio_id=sid, timeout=12.0)
-        objs_map = (rb or {}).get("objects") if isinstance(rb, dict) and rb.get("ok") else {}
-        missing = [oid for oid in oids if oid not in objs_map]
+        objs_map = rb.get("objects") if isinstance(rb, dict) and rb.get("ok") else None
+        if not isinstance(objs_map, dict):
+            return {"ok": False, "status": "unverified", "error": "实机回读未完成，可能已经写入，请先核对现场。"}
+        missing = []
+        for oid in oids:
+            live, item = objs_map.get(oid), planned[oid]
+            if not isinstance(live, dict) or live.get("objectId") != oid or live.get("assetId") != item["assetId"]:
+                missing.append(oid)
+            elif kind == "forest" and (not live.get("tree") or (item["treeStyle"] == "C" and not live.get("glowing"))
+                    or not live.get("fingerprint") or live.get("layer") != "foliage"
+                    or len(live.get("pos") or []) != 3
+                    or any(abs(live["pos"][i] - item["pos"][i]) > 0.1 for i in (0, 2))):
+                missing.append(oid)
         if missing:
-            return {"ok": False, "error": f"Readback missing {len(missing)} objects", "missingObjectIds": missing}
+            return {"ok": False, "status": "unverified", "error": f"有 {len(missing)} 个物件未通过回读，请检查实机，暂勿重复提交。", "missingObjectIds": missing}
         batch = {
             "batchId": f"maptx_{uuid.uuid4().hex[:10]}",
             "studioId": sid,
@@ -708,7 +830,7 @@ class MapEditorEngine:
         self._state = self._load()
         self._state["batches"].append(batch)
         self._save()
-        return {"ok": True, "batchId": batch["batchId"], "count": len(oids), "objects": [objs_map[oid] for oid in oids], "batch": batch}
+        return {"ok": True, "batchId": batch["batchId"], "count": len(oids), "blocked": len(planned) - len(oids), "objects": [objs_map[oid] for oid in oids], "batch": batch}
 
     async def place_asset(self, bridge: Any, *, studio_id: str = "", asset_id: str, pos: list[float], rot_y: float = 0.0, scale: float = 1.0, layer: str = "default", locked: bool = False, snap_to_ground: bool = True, name: str = "") -> dict[str, Any]:
         asset = self.library.get_asset(asset_id)
@@ -729,13 +851,36 @@ class MapEditorEngine:
             self.register_locked_object(oid, pos=out["objects"][0]["pos"], radius=max(float(fp[0]), float(fp[2])) * 0.5 * float(scale), name=item["name"])
         return out
 
-    async def scatter_region(self, bridge: Any, *, studio_id: str = "", region: list[float], asset_ids: list[str], density: float = 0.012, min_spacing: float = 6.0, seed: int = 42, max_items: int = 60, layer: str = "foliage", extra_keepouts: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    async def plant_forest(self, bridge, *, studio_id, option, proposal_id, project_id, denser=False, context_ok, before_write=None):
+        from .forest import REGION
+        async with self._undo_lock:
+            state = self._load()
+            prior = [b for b in state["batches"] if b["studioId"] == studio_id and b["status"] != "undone"]
+            if any(b["meta"].get("proposalId") == proposal_id for b in prior):
+                return {"ok": False, "error": "这批树木已经种植过。"}
+            avoid = [dict(pos=obj["pos"], radius=3.5) for batch in prior
+                     for obj in batch["committedObjects"].values() if obj.get("pos")]
+            seed = int(uuid.uuid4().hex[:7], 16)
+            plan = self.estimate_scatter(
+                region=REGION, asset_ids=["camp_pine_tree"], seed=seed, extra_keepouts=avoid,
+                max_items=10 if denser else option["treeCount"], min_spacing=6 if denser else option["spacing"])
+            if not plan.get("placements"):
+                return {"ok": False, "error": plan.get("error") or "没有可用种植空间，请检查锁定区和道路。"}
+            for item in plan["placements"]:
+                item.update(treeStyle=option["key"], color=option["swatches"][1])
+            if not context_ok():
+                return {"ok": False, "error": "项目或会话已切换。"}
+            return await self._execute_batch(bridge, studio_id=studio_id, placements=plan["placements"],
+                kind="forest", label=option["title"], meta=dict(proposalId=proposal_id, projectId=project_id,
+                seed=seed, region=REGION, choice=option["key"]), context_ok=context_ok, before_write=before_write)
+
+    async def scatter_region(self, bridge: Any, *, studio_id: str = "", project_id: str = "", region: list[float], asset_ids: list[str], density: float = 0.012, min_spacing: float = 6.0, seed: int = 42, max_items: int = 60, layer: str = "foliage", extra_keepouts: list[dict[str, Any]] | None = None) -> dict[str, Any]:
         plan = self.estimate_scatter(region=region, asset_ids=asset_ids, density=density, min_spacing=min_spacing, seed=seed, max_items=max_items, layer=layer, extra_keepouts=extra_keepouts)
         if not plan.get("ok"):
             return plan
         if not plan["placements"]:
             return {"ok": False, "error": "No valid placement spots inside region (blocked by locks/roads/spacing)", "estimate": plan}
-        out = await self._execute_batch(bridge, studio_id=studio_id, placements=plan["placements"], kind="scatter", label=f"框选布景 seed={seed} ({len(plan['placements'])}件)", meta={"seed": seed, "region": plan["region"], "estimatedTriangles": plan["estimatedTriangles"], "performanceTier": plan["performanceTier"]})
+        out = await self._execute_batch(bridge, studio_id=studio_id, placements=plan["placements"], kind="scatter", label=f"框选布景 seed={seed} ({len(plan['placements'])}件)", meta={"projectId": project_id, "seed": seed, "region": plan["region"], "estimatedTriangles": plan["estimatedTriangles"], "performanceTier": plan["performanceTier"]})
         if out.get("ok"):
             out["estimate"] = {k: v for k, v in plan.items() if k != "placements"}
         return out
@@ -778,7 +923,10 @@ class MapEditorEngine:
     async def undo_last_batch(self, bridge: Any, batch_id: str | None = None, *, skip_conflicts: bool = False, force: bool = False) -> dict[str, Any]:
         async with self._undo_lock:
             self._state = self._load()
-            return await self._undo_batch(bridge, batch_id, skip_conflicts, force)
+            result = await self._undo_batch(bridge, batch_id, skip_conflicts, force)
+        if self.on_undo and result.get("ok") and result.get("status") in ("undone", "partially_undone"):
+            await self.on_undo(result)
+        return result
 
     async def _undo_batch(self, bridge, batch_id, skip_conflicts, force):
         batch = self._find_batch(batch_id)

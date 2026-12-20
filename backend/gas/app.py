@@ -3876,8 +3876,10 @@ def create_app(
 
     from .config import APP_DATA_DIR as _MAP_DATA_DIR
     from .agent.creator_workbench_tools import workbench_service
-    from .engines.map_editor import MapEditorEngine, build_camp_fixture_luau, scatter_arguments
+    from .engines.map_editor import MapEditorEngine, build_camp_fixture_luau, scatter_request
     map_editor = workbench_service(MapEditorEngine, _MAP_DATA_DIR)
+    voice_adapter.map_editor = map_editor
+    map_editor.on_undo = voice_adapter.reconcile_map_undo
 
     @app.get("/api/map-editor/state")
     async def api_map_editor_state():
@@ -3931,11 +3933,11 @@ def create_app(
 
     @app.post("/api/map-editor/scatter/estimate")
     async def api_map_editor_scatter_estimate(payload: dict[str, Any]):
-        return map_editor.estimate_scatter(**scatter_arguments(payload))
+        return await scatter_request(map_editor, payload)
 
     @app.post("/api/map-editor/scatter/apply")
     async def api_map_editor_scatter_apply(payload: dict[str, Any]):
-        return await _safe_studio_call(map_editor.scatter_region(bridge, **scatter_arguments(payload)))
+        return await _safe_studio_call(scatter_request(map_editor, payload, apply=True, bridge=bridge))
 
     @app.post("/api/map-editor/undo")
     async def api_map_editor_undo(payload: dict[str, Any] | None = None):
@@ -3999,6 +4001,9 @@ def create_app(
         if payload.get("deployNow") and created.get("ok"):
             dep = await _safe_studio_call(playtest_mgr.deploy_playable(bridge, created["session"]["sessionId"]))
             created["deploy"] = dep
+            if not dep.get("ok"):
+                created.update(ok=False, status="created_not_deployed",
+                               error=dep.get("error") or "已保存样板，部署未成功。")
         return created
 
     @app.post("/api/playable/{session_id}/deploy")
@@ -4165,6 +4170,10 @@ def create_app(
             must_preserve=list(payload.get("mustPreserve") or []),
         )
         return {"ok": True, "card": card}
+
+    @app.get("/api/m4/creative-card/{project_id}")
+    async def api_m4_read_card(project_id: str):
+        return {"ok": True, "card": m4_builder.cards.get_card(project_id)}
 
     @app.post("/api/m4/creative-card/{project_id}/evaluate")
     async def api_m4_eval_card(project_id: str, payload: dict[str, Any]):

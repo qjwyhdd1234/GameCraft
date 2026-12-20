@@ -1165,11 +1165,14 @@ export interface VoiceProposalOption {
 
 export interface VoiceProposal {
   id: string;
+  projectId?: string;
+  sessionId?: string;
   utterance: string;
   scope: string;
   domainId: string;
   domainLabel?: string;
   brainMode?: string;
+  outcome?: string;
   sourceClient?: string;
   status: "open" | "previewing" | "generating_images" | "committed" | "dismissed" | string;
   selectedKey?: string;

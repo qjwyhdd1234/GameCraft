@@ -22,6 +22,7 @@ import time
 from typing import Any, Awaitable, Callable
 import uuid
 
+from .forest import options as forest_options, wants_forest
 from ..agent.domain_workflows import DOMAIN_BY_ID, classify_workflow_domain
 from ..agent.feature_builder import decompose_feature_steps
 from ..config import SNAPSHOTS_DIR, ConfigStore
@@ -37,7 +38,7 @@ from .proxy import create_async_http_client
 # Classification regexes
 # ---------------------------------------------------------------------------
 _ATMO_RE = re.compile(
-    r"(光影|光照|光线|氛围|气氛|天空|天气|雾|起雾|朦胧|通透|色调|配色|滤镜|色温|亮度|太暗|太亮|太干|太闷|发灰|发白|梦幻|童话|宫崎骏|唯美|治愈|清新|温暖|暖一点|冷一点|黄昏|日落|日出|清晨|黎明|正午|夜晚|夜景|星空|月光|蓝调|赛博|霓虹|恐怖|阴森|史诗|戏剧|lighting|atmosphere|fog|mood|sky|sunset|dawn|night|dreamy|cozy|cyberpunk|bright|dark|warm|cool)",
+    r"(光影|灯光|光照|光线|氛围|气氛|天空|天气|雾|起雾|朦胧|通透|色调|配色|滤镜|色温|亮度|太暗|太亮|太干|太闷|发灰|发白|梦幻|童话|宫崎骏|唯美|治愈|清新|温暖|暖一点|冷一点|黄昏|日落|日出|清晨|黎明|正午|夜晚|夜景|星空|月光|蓝调|赛博|霓虹|恐怖|阴森|史诗|戏剧|lighting|atmosphere|fog|mood|sky|sunset|dawn|night|dreamy|cozy|cyberpunk|bright|dark|warm|cool)",
     re.IGNORECASE,
 )
 _GAMEPLAY_RE = re.compile(
@@ -104,9 +105,14 @@ def classify_voice_intent(utterance: str, explicit_scope: str = "auto") -> dict[
     has_layout = bool(_LAYOUT_RE.search(text))
     ambiguous_target = bool(_TARGET_AMBIGUOUS_RE.search(text))
 
+    # A model-supplied mood hint must not discard explicit construction.
+    if wants_forest(text):
+        scope, has_layout = "layout", True
+    elif scope == "atmosphere" and (has_layout or has_asset) and re.search(r"生成|建造|搭建|摆放|布置|新建|种植|创建|放置", text):
+        scope = "layout" if has_layout else "visual_asset"
     if scope == "auto":
         # Pure atmosphere/mood takes the <100ms live Studio preset fast-path
-        if has_atmo and not (has_gameplay or has_asset):
+        if has_atmo and not (has_gameplay or has_asset or has_layout):
             scope = "atmosphere"
         elif has_gameplay:
             scope = "gameplay"
@@ -121,7 +127,7 @@ def classify_voice_intent(utterance: str, explicit_scope: str = "auto") -> dict[
 
     domain_info = classify_workflow_domain(text)
     domain_id = str(domain_info.get("domainId") or "map_level")
-    if scope == "atmosphere":
+    if scope == "atmosphere" or wants_forest(text):
         domain_id = "map_level"
     elif scope == "gameplay" and domain_id == "auto":
         domain_id = "gameplay_system"
@@ -860,7 +866,7 @@ def normalize_external_options(raw_options: list[Any], scope: str) -> list[dict[
             continue
         title = str(raw.get("title") or raw.get("label") or f"方案 {key}").strip()[:22]
         tagline = str(raw.get("tagline") or raw.get("description") or title).strip()[:64]
-        lpatch = raw.get("lightingPatch") if isinstance(raw.get("lightingPatch"), dict) else None
+        lpatch = raw.get("lightingPatch") if scope == "atmosphere" and isinstance(raw.get("lightingPatch"), dict) else None
         swatches = [s for s in (raw.get("swatches") or []) if isinstance(s, str) and s.startswith("#")][:3]
         if len(swatches) < 3:
             swatches = default_swatches[idx % len(default_swatches)]
@@ -900,7 +906,9 @@ async def build_voice_proposal(
     eff_scope = diag["scope"]
     brain_mode = "gamecraft_hybrid"
 
-    if custom_options and isinstance(custom_options, list):
+    if wants_forest(utterance):
+        options, brain_mode = forest_options(), "forest"
+    elif custom_options and isinstance(custom_options, list):
         options = normalize_external_options(custom_options, eff_scope)
         brain_mode = "external_passthrough"
     elif eff_scope == "atmosphere":
@@ -930,7 +938,9 @@ async def build_voice_proposal(
 
     # Concise spoken summary (<= 75 chars)
     labels_spoken = "、".join(f"{o['key']} {o['title']}" for o in options[:3])
-    if eff_scope == "atmosphere":
+    if brain_mode == "forest":
+        spoken = f"地图中心 80 × 80 格，{labels_spoken}。选择后会实际种树，可整批撤销。"
+    elif eff_scope == "atmosphere":
         spoken = sanitize_spoken_summary(
             f"配了三套实机光影并铺在画布底部：{labels_spoken}。告诉我字母就能立刻切到实机试看。"
         )

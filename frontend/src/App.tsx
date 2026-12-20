@@ -428,14 +428,23 @@ export default function App() {
             }
           } else if (ev.type === "voice_proposal" && ev.proposal) {
             const prop: VoiceProposal = ev.proposal;
+            if ((prop.projectId && prop.projectId !== activeProjectIdRef.current) ||
+                (prop.sessionId && prop.sessionId !== activeSessionIdRef.current)) return;
             setActiveVoiceProposal(prop.status === "dismissed" ? null : prop);
             if (ev.focusPane === "spatial" || ev.focusPane === "canvas") {
               setDrawerTab(null);
               setRightTab(ev.focusPane);
               if (rightPaneCollapsed) setRightCollapsedSmooth(false);
             }
+            if (prop.brainMode === "forest" && ev.focusPane === "spatial") {
+              setShowSettings(false);
+              setShowEvolutionConsole(false);
+              setShowMapWizard(false);
+              setCreatorTab("map");
+              window.dispatchEvent(new Event("gamecraft-map-updated"));
+            }
           } else if (ev.type === "voice_approval" && ev.approval) {
-            showToast(`🎙 待确认：${ev.approval.title}（可口头说“确认执行”或点灵动岛放行）`);
+            showToast(`🎙 待确认：${ev.approval.title}（${ev.approval.allowVoiceConfirm === false ? "请在灵动岛点击放行" : "可口头说“确认执行”或点灵动岛放行"}）`);
           } else if (ev.type === "voice_human_action" && ev.humanAction) {
             showToast(`🎙 等待手操：${ev.humanAction.prompt}`);
           } else if (ev.type === "voice_ui_direct" && ev.directive) {
@@ -586,7 +595,7 @@ export default function App() {
 
   useControlPlane({
     uiState: {
-      projectId: activeSession?.id || null,
+      projectId: activeProjectId || null,
       activeView: rightTab,
       theme: document.documentElement.dataset.theme || "dark",
       openPanels: [
@@ -614,6 +623,21 @@ export default function App() {
       if (a === "ui.toast" && pl.message) {
         showToast(String(pl.message));
         return { ok: true };
+      }
+      // Live can send creator destinations as a settings tab or a panel name.
+      const destinations = new Map<string, WorkbenchTab>([
+        ["map", "map"], ["mapeditor", "map"], ["地图编辑器", "map"], ["地图编辑", "map"],
+        ["entity", "entity"], ["entityinspector", "entity"], ["角色配置器", "entity"],
+        ["playable", "playable"], ["workbench", "workbench"], ["vfx", "workbench"],
+        ["multi", "multi"], ["multiengine", "multi"], ["m4", "m4"],
+      ]);
+      const creator = destinations.get(String(a === "ui.toggle_panel" ? pl.panel : pl.tab)
+        .toLowerCase().replace(/[\s_-]/g, ""));
+      if (creator && ["ui.navigate", "ui.open_settings_tab", "ui.toggle_panel"].includes(a)) {
+        if (pl.open !== undefined && typeof pl.open !== "boolean") return { ok: false, error: "面板状态无效" };
+        if (pl.open !== false) showCreator(creator);
+        else if (creatorTab === creator) setCreatorTab(null);
+        return { ok: true, panel: "creator_workbench", tab: creator, open: pl.open !== false };
       }
       if (a === "ui.navigate") {
         if (!["spatial", "canvas", "design", "assets", "tuner"].includes(pl.tab)) {
@@ -838,6 +862,9 @@ export default function App() {
   };
   const activeSessionIdRef = useRef<string>(activeSession?.id || "");
   activeSessionIdRef.current = activeSession?.id || "";
+  useEffect(() => {
+    setCreatorPick(null);
+  }, [activeProjectId, activeSession?.id]);
   const sendingRef = useRef<boolean>(sending);
   sendingRef.current = sending;
   const usagePopoverRef = useRef<HTMLDivElement | null>(null);
@@ -2814,7 +2841,7 @@ export default function App() {
         {creatorTab && (
           <Suspense fallback={<aside className="gc-creator">正在打开创作工作台…</aside>}>
             <CreatorWorkbenchPane key={JSON.stringify([activeProjectId, activeSession?.id])}
-              project={activeProjectId} pick={creatorPick} tab={creatorTab} onTabChange={setCreatorTab}
+              project={activeProjectId} session={activeSession?.id} pick={creatorPick} tab={creatorTab} onTabChange={setCreatorTab}
               connected={studioStatus.connected} live={liveVisible && rightTab === "spatial" && !rightPaneCollapsed}
               onLive={() => {
                 navigateWorkbench("spatial");
@@ -3384,8 +3411,11 @@ export default function App() {
           )}
           </div>
 
-          {activeVoiceProposal && activeVoiceProposal.status !== "dismissed" && (
+          {activeVoiceProposal && activeVoiceProposal.status !== "dismissed" &&
+            (!activeVoiceProposal.projectId || activeVoiceProposal.projectId === activeProjectId) &&
+            (!activeVoiceProposal.sessionId || activeVoiceProposal.sessionId === activeSession?.id) && (
             <VoiceProposalDeck
+              key={activeVoiceProposal.id}
               proposal={activeVoiceProposal}
               studioConnected={studioStatus.connected}
               onAction={async (action, choice, tweaks) => {
@@ -3395,11 +3425,11 @@ export default function App() {
                     choice,
                     tweaks,
                   });
-                  if (action === "dismiss") {
-                    setActiveVoiceProposal(null);
-                  } else if (res?.proposal) {
-                    setActiveVoiceProposal(res.proposal);
-                  }
+                  setActiveVoiceProposal(current => {
+                    if (current?.id !== activeVoiceProposal.id) return current;
+                    if (action === "dismiss" && res?.ok) return null;
+                    return res?.proposal ?? current;
+                  });
                   const msg = res?.result?.spokenSummary;
                   if (msg) showToast(msg);
                 } catch (e: any) {
