@@ -1,20 +1,30 @@
 import React, { useCallback, useEffect, useState } from "react";
 
-export type WorkbenchTab = "map" | "playable" | "workbench" | "multi" | "m4";
+import { Boxes, RefreshCw, X } from "lucide-react";
+import { EntityInspector } from "./EntityInspector";
+
+export type WorkbenchTab = "entity" | "map" | "playable" | "workbench" | "multi" | "m4";
 
 async function apiJson(url: string, init?: RequestInit): Promise<any> {
   const res = await fetch(url, {
     headers: { "Content-Type": "application/json", ...(init?.headers || {}) },
     ...init,
   });
-  return res.json();
+  const data = await res.json();
+  if (!res.ok) throw Error(data.detail || data.error || "请求失败");
+  return data;
 }
 
 export const CreatorWorkbenchPane: React.FC<{
   tab: WorkbenchTab;
+  project: string;
+  pick: { path: string } | null;
+  connected: boolean;
+  live: boolean;
+  onLive: () => void;
   onTabChange: (tab: WorkbenchTab) => void;
   onClose: () => void;
-}> = ({ tab, onTabChange, onClose }) => {
+}> = ({ tab, project, pick, connected, live, onLive, onTabChange, onClose }) => {
   const [statusMsg, setStatusMsg] = useState<string>("");
   const [lastJson, setLastJson] = useState<string>("");
 
@@ -30,6 +40,7 @@ export const CreatorWorkbenchPane: React.FC<{
   const [commitKeys, setCommitKeys] = useState<string[]>(["walkSpeed"]);
 
   // Tab 3: Modeling & Layered VFX
+  const [inspectedId, setInspectedId] = useState("");
   const [targetIds, setTargetIds] = useState("");
   const selectedIds = Array.from(new Set(targetIds.split(/[,，\s]+/).filter(Boolean)));
   const [drafts, setDrafts] = useState<any[]>([]);
@@ -67,14 +78,15 @@ export const CreatorWorkbenchPane: React.FC<{
 
   const refreshAll = useCallback(async () => {
     try {
+      const load = (scope: WorkbenchTab, url: string) => scope === tab ? apiJson(url) : null;
       const [a, s, d, v, c, cmp, r] = await Promise.all([
-        apiJson("/api/map-editor/assets"),
-        apiJson("/api/map-editor/state"),
-        apiJson("/api/workbench/assets"),
-        apiJson("/api/workbench/vfx"),
-        apiJson("/api/multi-engine/capabilities"),
-        apiJson("/api/m4/compare?task_type=camp_playable"),
-        apiJson("/api/m4/runs"),
+        load("map", "/api/map-editor/assets"),
+        load("map", "/api/map-editor/state"),
+        load("workbench", "/api/workbench/assets"),
+        load("workbench", "/api/workbench/vfx"),
+        load("multi", "/api/multi-engine/capabilities"),
+        load("m4", "/api/m4/compare?task_type=camp_playable"),
+        load("m4", "/api/m4/runs"),
       ]);
       if (a?.assets) setAssets(a.assets);
       if (s?.ok) setMapState(s.state ?? s);
@@ -84,56 +96,46 @@ export const CreatorWorkbenchPane: React.FC<{
       if (cmp?.ok) setM4Compare(cmp);
       if (r?.runs) setM4Runs(r.runs);
     } catch {
-      /* ignore initial fetch error */
+      setStatusMsg("读取数据失败，请刷新重试");
     }
-  }, []);
+  }, [tab]);
 
   useEffect(() => {
     refreshAll();
   }, [refreshAll]);
 
-  const tabBtn = (id: WorkbenchTab, label: string) => (
-    <button
-      key={id}
-      onClick={() => onTabChange(id)}
-      aria-pressed={tab === id}
-      style={{
-        padding: "6px 12px",
-        borderRadius: 8,
-        border: "1px solid rgba(255,255,255,0.12)",
-        background: tab === id ? "rgba(99,102,241,0.28)" : "rgba(255,255,255,0.04)",
-        color: "#e2e8f0",
-        cursor: "pointer",
-        fontSize: 12,
-        fontWeight: tab === id ? 600 : 400,
-      }}
-    >
-      {label}
-    </button>
-  );
-
+  const tabs: [WorkbenchTab, string][] = [
+    ["entity", "实体配置"], ["map", "地图素材"], ["playable", "可玩样板"],
+    ["workbench", "建模特效"], ["multi", "多引擎"], ["m4", "创意卡"],
+  ];
   return (
-    <div style={{ position: "fixed", inset: 0, zIndex: 1200, background: "rgba(2,6,23,0.72)", display: "flex", alignItems: "center", justifyContent: "center" }}>
-      <div style={{ width: "min(980px, 94vw)", maxHeight: "88vh", overflow: "auto", background: "#0f172a", color: "#e2e8f0", border: "1px solid rgba(148,163,184,0.25)", borderRadius: 14, padding: 18, boxShadow: "0 24px 64px rgba(0,0,0,0.6)" }}>
-        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 12 }}>
-          <div>
-            <div style={{ fontSize: 16, fontWeight: 700 }}>GameCraft 创作工作台 (M3 / M4)</div>
-            <div style={{ fontSize: 12, color: "#94a3b8" }}>{statusMsg || "已接入第一至第六批后端工作流与安全护栏"}</div>
-          </div>
-          <div style={{ display: "flex", gap: 8 }}>
-            <button onClick={refreshAll} className="btn btn-ghost sm">刷新</button>
-            <button onClick={onClose} className="btn btn-ghost sm">关闭</button>
-          </div>
+    <aside className="gc-creator" aria-label="创作工作台">
+      <header className="gc-row">
+        <Boxes size={17}/><strong>创作工作台</strong>
+        <button onClick={onLive} title="切到实时 3D 并重新探测 Studio">
+          <i className={connected ? "gc-dot ready" : "gc-dot"}/>
+          {connected ? live ? "实机视口" : "查看实机" : "连接实机"}
+        </button>
+        {tab !== "entity" && <button aria-label="刷新工作台" onClick={refreshAll}><RefreshCw size={14}/></button>}
+        <button aria-label="关闭工作台" onClick={onClose}><X size={16}/></button>
+      </header>
+      <nav aria-label="工作台页面">
+        {tabs.map(([key,label]) => <button key={key} aria-pressed={tab===key} onClick={()=>{
+          onTabChange(key); setLastJson(""); setStatusMsg("");
+        }}>{label}</button>)}
+      </nav>
+      <div className="gc-scroll" key="content">
+        <div hidden={tab !== "entity"}>
+          <EntityInspector project={project} pick={pick} connected={connected} onTarget={setInspectedId}/>
         </div>
-
-        <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 14 }}>
-          {tabBtn("map", "1. 地图与素材库")}
-          {tabBtn("playable", "2. 可玩样板与手感")}
-          {tabBtn("workbench", "3. 建模与分层特效")}
-          {tabBtn("multi", "4. 多引擎 (Roblox/Godot)")}
-          {tabBtn("m4", "5. M4 创意卡与构筑")}
-        </div>
-
+        {tab !== "entity" && statusMsg && <div role="status" className="gc-notice">{statusMsg}</div>}
+        {tab === "workbench" && (
+          <div className="gc-notice">
+            <div>{pick ? "当前点选 · " + pick.path : "在实机点选对象，或在实体配置中读取 Studio 当前选择。"}</div>
+            <button disabled={!inspectedId} onClick={()=>setTargetIds(inspectedId)}>使用选中对象的标识</button>
+          </div>
+        )}
+        {tab === "playable" && <div className="gc-notice">这里调整样板的公共手感。单独调整角色，请使用「实体配置」。</div>}
         {tab === "map" && (
           <div style={{ display: "grid", gap: 10 }}>
             <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
@@ -144,7 +146,7 @@ export const CreatorWorkbenchPane: React.FC<{
               <button className="btn btn-ghost sm" onClick={() => runAction("冲突感知撤销", () => apiJson("/api/map-editor/undo", { method: "POST", body: JSON.stringify({ skipConflicts: true }) }))}>撤销上一批</button>
             </div>
             <label style={{ fontSize: 12 }}>撒点数量: <input type="range" min={5} max={80} value={scatterCount} onChange={(e) => setScatterCount(Number(e.target.value))} /> {scatterCount}</label>
-            <div style={{ fontSize: 12, color: "#94a3b8" }}>统一素材库资产数: {assets.length} ｜ 已锁定对象: {Object.keys(mapState?.lockedObjects || {}).length}</div>
+            <div style={{ fontSize: 12, color: "var(--ink-2)" }}>统一素材库资产数: {assets.length} ｜ 已锁定对象: {Object.keys(mapState?.lockedObjects || {}).length}</div>
             <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
               {assets.slice(0, 10).map((a) => (
                 <span key={a.assetId} style={{ padding: "4px 8px", borderRadius: 6, background: "rgba(255,255,255,0.06)", fontSize: 11 }}>{a.name} ({a.category})</span>
@@ -160,7 +162,7 @@ export const CreatorWorkbenchPane: React.FC<{
                 const res = await runAction("创建雨夜找路会话", () => apiJson("/api/playable/create", { method: "POST", body: JSON.stringify({ templateId: "rainy_night_wayfinding", deployNow: false }) }));
                 if (res?.session?.sessionId) setPlaySessionId(res.session.sessionId);
               }}>创建雨夜找路样板</button>
-              <span style={{fontSize: 12, color: "#fcd69b"}}>请使用测试副本。部署会改变场景时间和雾效。</span>
+              <span style={{fontSize: 12, color: "var(--ink-2)"}}>请使用测试副本。部署会改变场景时间和雾效。</span>
               {playSessionId && (
                 <>
                   <button className="btn btn-ghost sm" onClick={() => runAction("部署到 Studio", () => apiJson(`/api/playable/${playSessionId}/deploy`, { method: "POST", body: "{}" }))}>部署到测试场景</button>
@@ -209,7 +211,7 @@ export const CreatorWorkbenchPane: React.FC<{
               }} /></label>
               <button className="btn btn-primary sm" disabled={selectedIds.length !== 1} onClick={() => runAction("挂载到实机挂点", () => apiJson("/api/workbench/vfx/wind_lantern_flame/attach", { method: "POST", body: JSON.stringify({ targetObjectId: selectedIds[0], socketName: "lantern_flame", registerToLibrary: true }) }))}>挂载到所选物件（效果待实机查看）</button>
             </div>
-            <div style={{ fontSize: 12, color: "#94a3b8" }}>资产草稿数: {drafts.length} ｜ 分层特效预设数: {vfxPresets.length}</div>
+            <div style={{ fontSize: 12, color: "var(--ink-2)" }}>资产草稿数: {drafts.length} ｜ 分层特效预设数: {vfxPresets.length}</div>
           </div>
         )}
 
@@ -227,7 +229,7 @@ export const CreatorWorkbenchPane: React.FC<{
               <button className="btn btn-ghost sm" onClick={() => runAction("测试不支持能力预检", () => apiJson("/api/multi-engine/execute", { method: "POST", body: JSON.stringify({ engine: "godot", utterance: "上传到 Open Cloud", sessionId: "default" }) }))}>测试不支持预检</button>
             </div>
             {engineCaps?.engines && (
-              <div style={{ fontSize: 11, color: "#94a3b8" }}>
+              <div style={{ fontSize: 11, color: "var(--ink-2)" }}>
                 能力等同声明: {String(engineCaps.parityClaim)} ｜ Godot 不支持项: {Object.entries(engineCaps.engines.godot || {}).filter(([, v]: any) => v.status === "unsupported").map(([k]) => k).join(", ")}
               </div>
             )}
@@ -248,21 +250,21 @@ export const CreatorWorkbenchPane: React.FC<{
                 refreshAll();
               }}>模拟局部返工</button>
             </div>
-            <div style={{ fontSize: 13, color: "#fcd69b" }}>示例推演只估算时间和费用，不运行模型、不改动工程，也不计入学习样本。</div>
+            <div style={{ fontSize: 13, color: "var(--ink-2)" }}>示例推演只估算时间和费用，不运行模型、不改动工程，也不计入学习样本。</div>
             {m4Compare && (
-              <div style={{ fontSize: 11, color: "#94a3b8" }}>
+              <div style={{ fontSize: 11, color: "var(--ink-2)" }}>
                 同预算推荐策略: <b>{m4Compare.recommendedStrategy}</b> ({m4Compare.reason}) ｜ 历史推演数: {m4Runs.length}
               </div>
             )}
           </div>
         )}
 
-        {lastJson && (
+        {tab !== "entity" && lastJson && (<details><summary>查看操作回执</summary>
           <pre style={{ marginTop: 14, maxHeight: 240, overflow: "auto", padding: 10, borderRadius: 8, background: "rgba(2,6,23,0.85)", border: "1px solid rgba(148,163,184,0.2)", fontSize: 11, color: "#cbd5e1" }}>
             {lastJson}
-          </pre>
+          </pre></details>
         )}
       </div>
-    </div>
+    </aside>
   );
 };

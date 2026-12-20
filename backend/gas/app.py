@@ -126,6 +126,7 @@ from .engines.spatial_studio import (
     verify_studio_gameplay,
 )
 from .engines.studio_bridge import StudioBridge
+from .engines.entity_inspector import EntityInspector
 from .engines.visual_parser import (
     build_hybrid_studio_regions,
     classify_visual_asset,
@@ -943,7 +944,7 @@ def create_app(
         probed = await asyncio.to_thread(_probe_all)
         try:
             studios = await bridge.list_studios(poll_attempts=1, poll_delay=0.15)
-            studio_st: dict[str, Any] = {"ok": True, "connected": len(studios) > 0, "studios": studios}
+            studio_st: dict[str, Any] = {"ok": True, "connected": any(s.get("id") and s.get("mode") != "Unavailable" for s in studios), "studios": studios}
         except Exception as exc:
             studio_st = {"ok": False, "connected": False, "studios": [], "error": str(exc)}
         sam_st = get_sam_status()
@@ -1557,7 +1558,7 @@ def create_app(
     async def studio_status():
         try:
             studios = await bridge.list_studios(poll_attempts=2, poll_delay=0.25)
-            return {"ok": True, "connected": len(studios) > 0, "studios": studios}
+            return {"ok": True, "connected": any(s.get("id") and s.get("mode") != "Unavailable" for s in studios), "studios": studios}
         except Exception as exc:
             return {"ok": False, "connected": False, "studios": [], "error": str(exc)}
 
@@ -3815,6 +3816,12 @@ def create_app(
             return await bridge.list_studios(poll_attempts=1, poll_delay=0.06)
         except Exception:
             return []
+
+    inspector = EntityInspector(bridge, lambda: (cfg_store.get_project(None)["id"], mcp_gateway._active_session_id), viewport_stream)
+
+    @app.post("/api/workbench/entities")
+    async def inspect_entities(payload: dict[str, Any]):
+        return await inspector.handle(payload)
 
     @app.get("/api/scene-tx/list")
     async def api_scene_tx_list(limit: int = 20):

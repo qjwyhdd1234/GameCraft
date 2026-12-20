@@ -1,4 +1,6 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
+
+import { Cpu, History, GitPullRequest, GitFork, GitMerge, Palette, Undo2, RefreshCw, X } from "lucide-react";
 
 interface EvoLogRecord {
   snapshot_id: string;
@@ -31,6 +33,7 @@ interface EvoStatus {
   } | null;
   protectedPaths: string[];
   snapshotCount: number;
+  logs?: EvoLogRecord[];
   recentLogs: EvoLogRecord[];
 }
 
@@ -83,451 +86,251 @@ interface Props {
   onToast: (msg: string) => void;
 }
 
-type TabKey = "snapshots" | "overlays" | "fleet" | "upgrade";
-
-const fmtTime = (ts?: number | null) => {
-  if (!ts) return "—";
-  try {
-    return new Date(ts * 1000).toLocaleString();
-  } catch {
-    return String(ts);
-  }
+type Proposal = {
+  proposal_id: string; title: string; request: string; status: string; tier: string; stage?: string;
+  reason?: string; executor_id?: string; touched_files?: string[]; error?: string;
 };
+const pages = [
+  ["snapshots","进化记录", History], ["proposal","提出修改", GitPullRequest],
+  ["overlays","界面样式", Palette], ["fleet","执行器授权", Cpu], ["upgrade","版本合并", GitMerge],
+] as const;
+type TabKey = typeof pages[number][0];
+const statusNames: Record<string,string> = {
+  pending_confirm:"待确认", pending_verify:"待验证", applied:"已应用", rolled_back:"已撤回",
+  recovery_failed:"恢复未完成", partial_rollback:"部分撤回", failed:"失败", running:"执行中", cancelled:"已取消",
+};
+async function read(url: string, body?: object, method = body ? "POST" : "GET") {
+  const response = await fetch(url, {method, ...(body ? {body: JSON.stringify(body), headers: {"Content-Type":"application/json"}} : {})});
+  const data = await response.json();
+  if (!response.ok || data.ok === false) throw Error(data.error || data.detail || data.reason || data.stage || "操作未完成");
+  return data;
+}
 
-export const EvolutionConsole: React.FC<Props> = ({ onClose, onToast, onReplayOnboarding }) => {
+export const EvolutionConsole: React.FC<Props> = ({onClose, onToast, onReplayOnboarding}) => {
   const [tab, setTab] = useState<TabKey>("snapshots");
-  const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [status, setStatus] = useState<EvoStatus | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
+  const [status, setStatus] = useState<EvoStatus|null>(null);
+  const [proposals, setProposals] = useState<Proposal[]>([]);
+  const [request, setRequest] = useState("");
+  const [paths, setPaths] = useState("");
+  const [fleet, setFleet] = useState<FleetData|null>(null);
   const [overlays, setOverlays] = useState<OverlayEntry[]>([]);
-  const [fleet, setFleet] = useState<FleetData | null>(null);
+  const [css, setCss] = useState("");
+  const [styleTitle, setStyleTitle] = useState("");
   const [targetRef, setTargetRef] = useState("github/main");
-  const [plan, setPlan] = useState<BasePlan | null>(null);
-  const [upgradeResult, setUpgradeResult] = useState<string | null>(null);
+  const [plan, setPlan] = useState<BasePlan|null>(null);
+  const [upgradeResult, setUpgradeResult] = useState("");
+  const epoch = useRef(0);
+  const closeButton = useRef<HTMLButtonElement>(null);
+  const root = useRef<HTMLDivElement>(null);
+  const running = proposals.some(p=>p.status==="running");
+  const report = status?.lastRecoveryReport;
+  const logs = status?.logs ?? status?.recentLogs ?? [];
+  const auth = fleet?.authorization;
 
-  const [showAddOvl, setShowAddOvl] = useState(false);
-  const [newOvlId, setNewOvlId] = useState("");
-  const [newOvlTitle, setNewOvlTitle] = useState("");
-  const [newOvlCss, setNewOvlCss] = useState("/* 示例：微调按钮圆角 */\n.btn { border-radius: 10px; }");
-
-  const loadAll = useCallback(async (forceFleet = false) => {
+  const refresh = useCallback(async (force=false) => {
+    const current = ++epoch.current;
     setLoading(true);
     try {
-      const [sRes, oRes, fRes] = await Promise.all([
-        fetch("/api/evolution/status?limit=30").then((r) => r.json()),
-        fetch("/api/evolution/overlays").then((r) => r.json()),
-        fetch(`/api/fleet/discover?force=${forceFleet ? "true" : "false"}`).then((r) => r.json()),
-      ]);
-      setStatus(sRes);
-      setOverlays(Array.isArray(oRes.overlays) ? oRes.overlays : []);
-      setFleet(fRes);
-    } catch (err) {
-      onToast(`加载进化状态失败: ${String(err)}`);
-    } finally {
-      setLoading(false);
-    }
-  }, [onToast]);
-
-  useEffect(() => {
-    loadAll(false);
-  }, [loadAll]);
-
-  const handleUndo = async () => {
-    setBusy(true);
-    try {
-      const res = await fetch("/api/evolution/undo", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ reason: "控制台一键撤回" }),
-      }).then((r) => r.json());
-      onToast(res.ok ? "已撤回上一次修改" : `撤回未完成，${res.error || res.detail || "无可撤回快照"}`);
-      await loadAll(false);
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleRollback = async (snapshotId: string) => {
-    setBusy(true);
-    try {
-      const res = await fetch("/api/evolution/rollback", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ snapshotId, reason: "控制台手动回滚" }),
-      }).then((r) => r.json());
-      onToast(res.ok ? "已撤回所选修改" : `恢复未完成，${res.detail || res.error || "未知错误"}`);
-      await loadAll(false);
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleToggleOverlay = async (id: string, enabled: boolean) => {
-    setBusy(true);
-    try {
-      await fetch(`/api/evolution/overlays/${encodeURIComponent(id)}/toggle`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ enabled }),
-      });
-      onToast(enabled ? `已启用外挂样式 ${id}` : `已停用外挂样式 ${id}`);
-      await loadAll(false);
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleDeleteOverlay = async (id: string) => {
-    setBusy(true);
-    try {
-      await fetch(`/api/evolution/overlays/${encodeURIComponent(id)}`, { method: "DELETE" });
-      onToast(`已删除外挂样式 ${id}`);
-      await loadAll(false);
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleCreateOverlay = async () => {
-    const cleanId = newOvlId.trim() || `custom-${Date.now().toString(36)}`;
-    setBusy(true);
-    try {
-      const res = await fetch("/api/evolution/overlays", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          id: cleanId,
-          kind: "css",
-          title: newOvlTitle.trim() || cleanId,
-          content: newOvlCss,
-          enabled: true,
-        }),
-      }).then((r) => r.json());
-      if (res.ok) {
-        onToast(`已热注入样式外挂：${cleanId}`);
-        setShowAddOvl(false);
-        setNewOvlId("");
-        setNewOvlTitle("");
-        await loadAll(false);
-      } else {
-        onToast(`保存失败: ${res.detail || "参数无效"}`);
+      if (tab==="snapshots" || tab==="proposal") {
+        const [st,pr] = await Promise.all([read("/api/evolution/status?limit=30"),read("/api/evolution/proposals")]);
+        if (current!==epoch.current) return;
+        setStatus(st); setProposals(pr.proposals || []);
+      } else if (tab==="overlays") {
+        const data = await read("/api/evolution/overlays");
+        if (current===epoch.current) setOverlays(data.overlays || []);
+      } else if (tab==="fleet") {
+        const data = await read("/api/fleet/discover?force="+force);
+        if (current===epoch.current) setFleet(data);
       }
+    } catch (e) {
+      if(current===epoch.current) setError("读取失败 · "+String(e));
     } finally {
-      setBusy(false);
+      if(current===epoch.current) setLoading(false);
     }
-  };
-
-  const updateFleetAuth = async (patch: { authorized?: boolean; policy?: string; allowedExecutors?: string[] }) => {
-    setBusy(true);
+  },[tab]);
+  useEffect(()=>{
+    setError("");
+    void refresh();
+    return ()=>{epoch.current++};
+  },[refresh]);
+  useEffect(()=>{
+    if (!running || busy || !["snapshots","proposal"].includes(tab)) return;
+    const id=window.setInterval(()=>void refresh(),2500);
+    return ()=>window.clearInterval(id);
+  },[running,busy,tab,refresh]);
+  useEffect(()=>{
+    const previous=document.activeElement;
+    closeButton.current?.focus();
+    return ()=>{if(previous instanceof HTMLElement) previous.focus()};
+  },[]);
+  async function act(fn:()=>Promise<unknown>, success:string, fail="操作未完成") {
+    if(busy) return;
+    setBusy(true); setError("");
     try {
-      const res = await fetch("/api/fleet/authorize", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(patch),
-      }).then((r) => r.json());
-      setFleet((prev) => (prev ? { ...prev, authorization: res } : prev));
-      onToast("已更新本机模型授权策略");
+      await fn();
+      onToast(success);
+    } catch(e) {
+      const message=fail+"，"+(e instanceof Error ? e.message : String(e));
+      setError(message);onToast(message);
     } finally {
-      setBusy(false);
+      await refresh();setBusy(false);
     }
-  };
-
-  const handlePlanUpgrade = async () => {
-    setBusy(true);
-    setUpgradeResult(null);
-    try {
-      const res = await fetch("/api/evolution/base/plan", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ targetRef }),
-      }).then((r) => r.json());
-      setPlan(res);
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleRunUpgrade = async () => {
-    setBusy(true);
-    try {
-      const res = await fetch("/api/evolution/base/upgrade", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ targetRef, autoResolveConflicts: true }),
-      }).then((r) => r.json());
-      setUpgradeResult(JSON.stringify(res, null, 2));
-      onToast(res.ok ? "无损地基升级完成" : `升级已安全回滚: ${res.stage || res.error || "请查看报告"}`);
-      await loadAll(false);
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const cardStyle: React.CSSProperties = {
-    padding: "10px 12px",
-    borderRadius: 10,
-    background: "var(--ec-card, rgba(255,255,255,0.04))",
-    border: "1px solid rgba(255,255,255,0.08)",
-    marginBottom: 8,
-  };
-  const btnStyle: React.CSSProperties = {
-    padding: "5px 10px",
-    borderRadius: 8,
-    border: "1px solid rgba(255,255,255,0.14)",
-    background: "var(--ec-btn, rgba(255,255,255,0.06))",
-    color: "#e2e8f0",
-    fontSize: 12,
-    cursor: "pointer",
-  };
-  const primaryBtn: React.CSSProperties = {
-    ...btnStyle,
-    background: "rgba(99,102,241,0.85)",
-    borderColor: "rgba(129,140,248,0.6)",
-    color: "#fff",
-    fontWeight: 600,
-  };
-
-  const tabs: { key: TabKey; label: string }[] = [
-    { key: "snapshots", label: `时光机与日志 (${status?.snapshotCount ?? 0})` },
-    { key: "overlays", label: `样式外挂 (${overlays.length})` },
-    { key: "fleet", label: `本机模型 (${fleet?.executors.filter((e) => e.available).length ?? 0})` },
-    { key: "upgrade", label: "无损地基升级" },
-  ];
-
-  return (
-    <div
-      className="mc-evo-console-backdrop"
-      style={{
-        position: "fixed", inset: 0, zIndex: 9980, background: "var(--ec-backdrop, rgba(6,8,14,0.72))",
-        backdropFilter: "blur(8px)", display: "flex", alignItems: "center", justifyContent: "center",
-      }}
-      onClick={onClose}
-    >
-      <style>{`
-        [data-theme="light"] .mc-evo-console-backdrop { --ec-backdrop: rgba(241,245,249,0.68); --ec-bg: rgba(255,255,255,0.96); --ec-border: rgba(99,102,241,0.25); --ec-fg: #0f172a; --ec-card: rgba(15,23,42,0.04); --ec-btn: rgba(15,23,42,0.06); }
-        [data-theme="light"] .mc-evo-console-backdrop input, [data-theme="light"] .mc-evo-console-backdrop textarea, [data-theme="light"] .mc-evo-console-backdrop select { background: #f8fafc !important; color: #0f172a !important; border-color: rgba(15,23,42,0.18) !important; }
-      `}</style>
-      <div
-        style={{
-          width: 760, maxWidth: "calc(100vw - 32px)", maxHeight: "84vh", borderRadius: 16,
-          background: "var(--ec-bg, rgba(15,19,30,0.97))", border: "1px solid var(--ec-border, rgba(129,140,248,0.28))",
-          boxShadow: "0 24px 64px rgba(0,0,0,0.58)", color: "#e2e8f0",
-          display: "flex", flexDirection: "column", overflow: "hidden", fontSize: 13,
-        }}
-        onClick={(e) => e.stopPropagation()}
-      >
-        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", padding: "14px 18px", borderBottom: "1px solid rgba(255,255,255,0.08)" }}>
-          <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-            <span style={{ fontWeight: 700, fontSize: 15 }}>🧬 MyCraft 自进化控制台</span>
-            {status && (
-              <span style={{ fontSize: 11, color: "#94a3b8", padding: "2px 8px", borderRadius: 99, background: "rgba(255,255,255,0.06)" }}>
-                地基 v{status.baseVersion} · {status.gitHead ? status.gitHead.slice(0, 7) : "无 Git"}
-              </span>
-            )}
-          </div>
-          <div style={{ display: "flex", gap: 8 }}>
-            <button style={btnStyle} disabled={loading} onClick={() => loadAll(true)}>{loading ? "刷新中..." : "刷新"}</button>
-            {onReplayOnboarding && <button style={btnStyle} onClick={() => { onClose(); onReplayOnboarding(); }}>🎓 语音引导</button>}
-            <button style={btnStyle} onClick={onClose}>关闭</button>
-          </div>
+  }
+  const updateAuth=(patch:object)=>act(()=>read("/api/fleet/authorize",patch),"授权策略已更新");
+  const submit=()=>act(async()=>{
+    await read("/api/evolution/propose",{request:request.trim(),touchedFiles:paths.split("\n").map(x=>x.trim()).filter(Boolean),source:"console",autoExecuteIfAllowed:false});
+    setRequest("");setPaths("");
+  },"提案已生成，请核对后确认");
+  const openProposals = proposals.filter(p=>p.status==="pending_confirm" || p.status==="running");
+  const title=pages.find(([key])=>key===tab)![1];
+  const stateBadge=(state:string)=><span className={"gc-badge state-"+state}>{statusNames[state] ?? state}</span>;
+  return <div className="mc-evo-console-backdrop" onMouseDown={e=>{if(e.target===e.currentTarget && !busy)onClose()}}>
+    <div role="dialog" aria-modal="true" aria-label="自进化" className="gc-evo" ref={root} onKeyDown={e=>{
+      if(e.key==="Escape" && !busy){e.stopPropagation();onClose()}
+      if(e.key==="Tab"){
+        const nodes=root.current?.querySelectorAll<HTMLElement>("button:enabled,input:enabled,textarea:enabled,select:enabled,summary");
+        if(!nodes?.length)return;
+        const first=nodes[0],last=nodes[nodes.length-1];
+        if(e.shiftKey && document.activeElement===first){e.preventDefault();last.focus()}
+        if(!e.shiftKey && document.activeElement===last){e.preventDefault();first.focus()}
+      }
+    }}>
+      <nav aria-label="自进化功能">
+        <h2><GitFork size={19}/>自进化</h2>
+        {pages.map(([key,label,Icon])=><button key={key} aria-pressed={key===tab} disabled={busy} onClick={()=>setTab(key)}>
+          <Icon size={15}/>{label}{key==="proposal" && !!openProposals.length && <b>{openProposals.length}</b>}
+        </button>)}
+        <div className="gc-nav-end">
+          {onReplayOnboarding && <button disabled={busy} onClick={()=>{onClose();onReplayOnboarding()}}>重看语音引导</button>}
+          <small>GameCraft {status?.baseVersion && " · "+status.baseVersion}</small>
         </div>
-
-        <div style={{ display: "flex", gap: 6, padding: "10px 18px", borderBottom: "1px solid rgba(255,255,255,0.06)" }}>
-          {tabs.map((t) => (
-            <button
-              key={t.key}
-              onClick={() => setTab(t.key)}
-              style={{
-                ...btnStyle,
-                background: tab === t.key ? "rgba(99,102,241,0.25)" : "transparent",
-                borderColor: tab === t.key ? "rgba(129,140,248,0.65)" : "transparent",
-                color: tab === t.key ? "#c7d2fe" : "#94a3b8",
-                fontWeight: tab === t.key ? 600 : 400,
-              }}
-            >
-              {t.label}
-            </button>
-          ))}
+      </nav>
+      <main>
+        <header className="gc-row">
+          <strong>{title}</strong>
+          {tab!=="upgrade" && <button disabled={loading || busy} onClick={()=>{setError("");void refresh(true)}}><RefreshCw size={13}/>{loading?"读取中":"刷新"}</button>}
+          <button aria-label="关闭自进化" disabled={busy} ref={closeButton} onClick={onClose}><X size={16}/></button>
+        </header>
+        <div className="gc-scroll" key={tab}>
+          {error && <div role="alert" className="gc-error">{error}</div>}
+          {tab==="snapshots" && <>
+            <div className="gc-summary">
+              <div><small>可追踪快照</small><b>{status?.snapshotCount ?? "—"}</b></div>
+              <div><small>受保护路径</small><b>{status?.protectedPaths?.length ?? "—"}</b></div>
+              <div><small>当前状态</small><b>{!status?"正在读取":running?"执行中":status.pendingVerifySnapshotId?"待验证":report?.conflicts?.length?"存在冲突":status.activeSnapshotId?"已应用修改":"基础版本"}</b></div>
+            </div>
+            {report && <div className={report.rolledBack?"gc-notice":"gc-error"}>
+              <b>{report.rolledBack?"已恢复上一版本":"上次恢复报告"}</b> {report.reason}
+              {report.conflicts?.map(x=><div key={x}>已保留当前内容 · {x}</div>)}
+              {report.missingBackups?.map(x=><div key={x}>缺少备份 · {x}</div>)}
+              {report.verifyFailed?.map(x=><div key={x}>校验失败 · {x}</div>)}
+            </div>}
+            <div className="gc-row">
+              <strong>最近修改</strong>
+              <button disabled={busy || !logs.length} onClick={()=>act(()=>read("/api/evolution/undo",{reason:"控制台一键撤回"}),"已撤回上一次修改","撤回未完成")}><Undo2 size={14}/>撤回上一次修改</button>
+            </div>
+            {!logs.length && !loading && !error && <div className="gc-blank">
+              <GitPullRequest size={28}/><b>还没有修改记录</b>
+              <span>提出想让 GameCraft 改进的功能，在执行前检查范围和风险。</span>
+              <button className="gc-primary" onClick={()=>setTab("proposal")}>提出第一项修改</button>
+            </div>}
+            {logs.map((r,i)=><article key={r.snapshot_id+"-"+i}>
+              <div className="gc-row"><strong>{r.title || "未命名修改"}</strong>{stateBadge(r.status)}</div>
+              <small>{r.created_at ? new Date(r.created_at*1000).toLocaleString() : ""} · {r.executor || "本机"} · {r.touched_files?.length || 0} 个文件</small>
+              {r.error && <div className="gc-error">{r.error}</div>}
+              <div className="gc-row"><details><summary>快照详情</summary>{r.snapshot_id}<br/>{r.touched_files?.join(" · ")}</details>
+              <button disabled={busy || !["applied","pending_verify","recovery_failed","partial_rollback"].includes(r.status)}
+                onClick={()=>act(()=>read("/api/evolution/rollback",{snapshotId:r.snapshot_id,reason:"控制台手动回滚"}),"已撤回所选修改","恢复未完成")}>撤回此修改</button></div>
+            </article>)}
+            {!!status?.protectedPaths?.length && <details><summary>保护范围与当前快照</summary>
+              <p>{status.activeSnapshotId || "暂无活动快照"} · {status.gitHead}</p>
+              {status.protectedPaths.map(p=><div key={p}>{p}</div>)}</details>}
+          </>}
+          {tab==="proposal" && <>
+            <label>想改进 GameCraft 的什么功能？
+              <textarea rows={3} value={request} onChange={e=>setRequest(e.target.value)} placeholder="例如，让实机选中的角色在工作台中高亮显示"/>
+            </label>
+            <label>预计涉及的文件（选填，每行一个）
+              <textarea rows={2} value={paths} onChange={e=>setPaths(e.target.value)}/>
+            </label>
+            <div className="gc-row"><small>此处创建的提案需要单独确认。</small><button className="gc-primary" disabled={busy || !request.trim()} onClick={submit}>生成提案</button></div>
+            <strong>提案与执行进度</strong>
+            {!proposals.length && <small>暂无提案。首次使用请先设置执行器授权。</small>}
+            {proposals.map(p=><article key={p.proposal_id}>
+              <div className="gc-row"><strong>{p.title}</strong>{stateBadge(p.status)}</div>
+              <span>{p.request}</span><small>{p.tier==="major"?"重大修改":"轻量修改"} · {p.executor_id} · {p.reason}</small>
+              {!!p.touched_files?.length && <small>{p.touched_files.join(" · ")}</small>}
+              {p.stage && <small>执行阶段 · {p.stage}</small>}
+              {p.error && <div className="gc-error">{p.error}</div>}
+              {p.status==="pending_confirm" && <div className="gc-row">
+                <button disabled={busy} onClick={()=>act(()=>read("/api/evolution/proposals/"+encodeURIComponent(p.proposal_id)+"/cancel",{}),"已取消提案")}>取消提案</button>
+                <button disabled={busy || running} className="gc-primary" onClick={()=>act(()=>read("/api/evolution/proposals/"+encodeURIComponent(p.proposal_id)+"/confirm",{}),"已提交执行，请查看进度")}>确认执行</button>
+              </div>}
+            </article>)}
+          </>}
+          {tab==="overlays" && <>
+            <small>样式只改变本机界面，可以随时停用。</small>
+            <label>名称<input value={styleTitle} placeholder="例如，增大代码字号" onChange={e=>setStyleTitle(e.target.value)}/></label>
+            <label>CSS 样式<textarea rows={4} spellCheck={false} placeholder=".btn { border-radius: 10px; }" value={css} onChange={e=>setCss(e.target.value)}/></label>
+            <button className="gc-primary" disabled={busy || !css.trim() || !styleTitle.trim()} onClick={()=>act(async()=>{
+              await read("/api/evolution/overlays",{id:"custom-"+Date.now().toString(36),kind:"css",title:styleTitle.trim(),content:css,enabled:true});
+              setStyleTitle("");setCss("");
+            },"已保存并启用样式")}>保存并启用</button>
+            <strong>已保存的样式 · {overlays.length}</strong>
+            {overlays.map(item=><article key={item.id} className="gc-row">
+              <strong>{item.title || item.id}</strong>
+              <button aria-pressed={item.enabled} disabled={busy} onClick={()=>act(()=>read("/api/evolution/overlays/"+encodeURIComponent(item.id)+"/toggle",{enabled:!item.enabled}),"样式已更新")}>{item.enabled?"停用":"启用"}</button>
+              <button disabled={busy} onClick={()=>{if(window.confirm("删除此样式？"))void act(()=>read("/api/evolution/overlays/"+encodeURIComponent(item.id),undefined,"DELETE"),"样式已删除")}}>删除</button>
+            </article>)}
+          </>}
+          {tab==="fleet" && (!auth ? <small>{loading?"正在检测本机执行器…":"未取得授权信息"}</small> : <>
+            <div className="gc-row"><strong>允许自进化调用执行器</strong>
+              <button disabled={busy} aria-pressed={auth.authorized} onClick={()=>updateAuth({authorized:!auth.authorized})}>{auth.authorized?"关闭授权":"开启授权"}</button></div>
+            <label>其他入口的确认策略
+              <select value={auth.policy} disabled={busy} onChange={e=>updateAuth({policy:e.target.value})}>
+                <option value="confirm_all">所有修改均需确认</option><option value="tiered">分级确认，轻量修改可自动执行</option>
+                {auth.policy==="autonomous" && <option value="autonomous">自动执行（当前配置）</option>}
+              </select>
+            </label>
+            <small>{auth.allowedExecutors.length ? "仅允许勾选的执行器。取消最后一个勾选时会同时关闭总授权。" : "当前未限制执行器。勾选后，仅允许勾选的执行器。"}云端模型可能产生调用费用。</small>
+            {fleet?.executors.map(ex=><article key={ex.id}>
+              <div className="gc-row"><strong>{ex.name}</strong><small>{ex.available?"已检测":"不可用"}</small>
+                <input type="checkbox" aria-label={"允许调用 "+ex.name} disabled={busy || (!ex.available && !auth.allowedExecutors.includes(ex.id))}
+                  checked={auth.allowedExecutors.includes(ex.id)}
+                  onChange={e=>{
+                    const allowedExecutors=e.target.checked?[...auth.allowedExecutors,ex.id]:auth.allowedExecutors.filter(id=>id!==ex.id);
+                    void updateAuth({allowedExecutors,...(!allowedExecutors.length ? {authorized:false} : {})});
+                  }}/>
+              </div><small>{ex.role} · {ex.id} {ex.version || ""}</small>
+            </article>)}
+          </>)}
+          {tab==="upgrade" && <>
+            <small>预览当前版本和上游分支的差异，核对本机修改后再合并。</small>
+            <label>目标分支<input disabled={busy} value={targetRef} onChange={e=>{setTargetRef(e.target.value);setPlan(null);setUpgradeResult("")}}/></label>
+            <button disabled={busy || !targetRef.trim()} onClick={()=>act(async()=>{
+              setPlan(null);setUpgradeResult("");setPlan(await read("/api/evolution/base/plan",{targetRef:targetRef.trim()}));
+            },"合并预览已更新")}>预览合并影响</button>
+            {plan && <article>
+              <b>本机提交 {plan.userCommits} · 上游提交 {plan.baseCommits}</b>
+              <small>{plan.currentHead?.slice(0,10)} → {plan.targetHead?.slice(0,10)}</small>
+              {plan.workingTreeDirty && <div className="gc-error">有未提交的修改，请先保存。</div>}
+              <span>双方都修改的文件 · {plan.overlappingFiles?.length || 0}</span>
+              {plan.overlappingFiles?.map(x=><small key={x}>{x}</small>)}
+              <button className="gc-primary" disabled={busy || !plan.ok || plan.workingTreeDirty} onClick={()=>{
+                if(window.confirm("将 "+targetRef+" 合并到本机版本？"))void act(async()=>{
+                  setPlan(null);
+                  const result=await read("/api/evolution/base/upgrade",{targetRef:targetRef.trim(),autoResolveConflicts:false});
+                  setUpgradeResult(result.stage || "已合并");
+                },"版本合并完成");
+              }}>确认合并</button>
+            </article>}
+            {upgradeResult && <div className="gc-ok">合并完成 · {upgradeResult}</div>}
+          </>}
         </div>
-
-        <div style={{ padding: "14px 18px", overflowY: "auto", flex: 1 }}>
-          {tab === "snapshots" && (
-            <div>
-              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10 }}>
-                <div style={{ color: "#94a3b8", fontSize: 12 }}>
-                  当前快照：{status?.activeSnapshotId || "地基原始状态"} · 受保护核心文件：{status?.protectedPaths.length ?? 0} 个
-                </div>
-                <button style={primaryBtn} disabled={busy} onClick={handleUndo}>撤回上一次修改</button>
-              </div>
-              {status?.lastRecoveryReport && (
-                <div style={{ ...cardStyle, borderColor: "rgba(248,113,113,0.45)", background: "rgba(248,113,113,0.08)" }}>
-                  <strong>{status.lastRecoveryReport.rolledBack ? "最近一次恢复已完成" : "最近一次恢复未完成"}</strong>
-                  <div style={{ fontSize: 12, marginTop: 4 }}>{status.lastRecoveryReport.reason}</div>
-                  {status.lastRecoveryReport.conflicts?.map(path => <div key={path}>已保留当前内容 · {path}</div>)}
-                  {status.lastRecoveryReport.missingBackups?.map(path => <div key={path}>缺少备份 · {path}</div>)}
-                  {status.lastRecoveryReport.verifyFailed?.map(path => <div key={path}>校验失败 · {path}</div>)}
-                </div>
-              )}
-              {(!status?.recentLogs || status.recentLogs.length === 0) ? (
-                <div style={{ color: "#64748b", padding: "24px 0", textAlign: "center" }}>暂无进化记录。通过语音或提案修改软件后，每次快照都会记录在这里。</div>
-              ) : (
-                status.recentLogs.map((rec) => (
-                  <div key={rec.snapshot_id} style={cardStyle}>
-                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-                      <div>
-                        <span style={{ fontWeight: 600 }}>{rec.title || rec.snapshot_id}</span>
-                        <span style={{ marginLeft: 8, fontSize: 11, padding: "1px 6px", borderRadius: 6, background: rec.tier === "major" ? "rgba(251,146,60,0.2)" : "rgba(52,211,153,0.18)", color: rec.tier === "major" ? "#fdba74" : "#6ee7b7" }}>
-                          {rec.tier} · {rec.status}
-                        </span>
-                      </div>
-                      <button style={btnStyle} disabled={busy || !["applied", "pending_verify", "recovery_failed", "partial_rollback"].includes(rec.status)} onClick={() => handleRollback(rec.snapshot_id)}>撤回此修改</button>
-                    </div>
-                    <div style={{ fontSize: 11, color: "#94a3b8", marginTop: 4 }}>
-                      快照 {rec.snapshot_id} · {fmtTime(rec.created_at)}{rec.executor ? ` · 执行器 ${rec.executor}` : ""}
-                    </div>
-                    {rec.touched_files && rec.touched_files.length > 0 && (
-                      <div style={{ fontSize: 11, color: "#94a3b8", marginTop: 3 }}>涉及文件：{rec.touched_files.join(", ")}</div>
-                    )}
-                    {rec.error && <div style={{ fontSize: 11, color: "#fca5a5", marginTop: 4 }}>错误：{rec.error}</div>}
-                  </div>
-                ))
-              )}
-            </div>
-          )}
-
-          {tab === "overlays" && (
-            <div>
-              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10 }}>
-                <div style={{ color: "#94a3b8", fontSize: 12 }}>样式外挂独立于地基源码，开关即实时热注入，升级地基零冲突。</div>
-                <button style={primaryBtn} onClick={() => setShowAddOvl((v) => !v)}>{showAddOvl ? "收起编辑器" : "+ 新建 CSS 外挂"}</button>
-              </div>
-              {showAddOvl && (
-                <div style={{ ...cardStyle, borderColor: "rgba(129,140,248,0.4)" }}>
-                  <div style={{ display: "flex", gap: 8, marginBottom: 8 }}>
-                    <input value={newOvlId} onChange={(e) => setNewOvlId(e.target.value)} placeholder="ID（如 rounded-ui）" style={{ flex: 1, padding: "6px 8px", borderRadius: 6, border: "1px solid rgba(255,255,255,0.12)", background: "rgba(0,0,0,0.3)", color: "#fff" }} />
-                    <input value={newOvlTitle} onChange={(e) => setNewOvlTitle(e.target.value)} placeholder="名称（如 圆角按钮风格）" style={{ flex: 1, padding: "6px 8px", borderRadius: 6, border: "1px solid rgba(255,255,255,0.12)", background: "rgba(0,0,0,0.3)", color: "#fff" }} />
-                  </div>
-                  <textarea value={newOvlCss} onChange={(e) => setNewOvlCss(e.target.value)} rows={4} style={{ width: "100%", padding: 8, borderRadius: 6, border: "1px solid rgba(255,255,255,0.12)", background: "rgba(0,0,0,0.35)", color: "#c7d2fe", fontFamily: "monospace", fontSize: 12 }} />
-                  <div style={{ display: "flex", justifyContent: "flex-end", marginTop: 8 }}>
-                    <button style={primaryBtn} disabled={busy} onClick={handleCreateOverlay}>保存并立即热注入</button>
-                  </div>
-                </div>
-              )}
-              {overlays.length === 0 ? (
-                <div style={{ color: "#64748b", padding: "24px 0", textAlign: "center" }}>暂无外挂层。</div>
-              ) : (
-                overlays.map((ov) => (
-                  <div key={ov.id} style={{ ...cardStyle, display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                    <div>
-                      <div style={{ fontWeight: 600 }}>{ov.title || ov.id} <span style={{ fontSize: 11, color: "#94a3b8", fontWeight: 400 }}>({ov.id} · {ov.kind})</span></div>
-                      <div style={{ fontSize: 11, color: "#94a3b8", marginTop: 2 }}>更新于 {fmtTime(ov.updatedAt)}</div>
-                    </div>
-                    <div style={{ display: "flex", gap: 6 }}>
-                      <button style={ov.enabled ? primaryBtn : btnStyle} disabled={busy} onClick={() => handleToggleOverlay(ov.id, !ov.enabled)}>
-                        {ov.enabled ? "已启用" : "已停用"}
-                      </button>
-                      <button style={{ ...btnStyle, color: "#fca5a5" }} disabled={busy} onClick={() => handleDeleteOverlay(ov.id)}>删除</button>
-                    </div>
-                  </div>
-                ))
-              )}
-            </div>
-          )}
-
-          {tab === "fleet" && fleet && (
-            <div>
-              <div style={{ ...cardStyle, display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 10 }}>
-                <div>
-                  <div style={{ fontWeight: 600 }}>本机自进化执行总开关</div>
-                  <div style={{ fontSize: 11, color: "#94a3b8" }}>授权后语音助手可调用下方勾选的本机模型/CLI 对软件进行自我升级</div>
-                </div>
-                <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                  <select
-                    value={fleet.authorization.policy}
-                    disabled={busy}
-                    onChange={(e) => updateFleetAuth({ policy: e.target.value })}
-                    style={{ padding: "5px 8px", borderRadius: 8, background: "rgba(0,0,0,0.35)", color: "#e2e8f0", border: "1px solid rgba(255,255,255,0.14)", fontSize: 12 }}
-                  >
-                    <option value="tiered">分级确认（轻改直生效 / 重改弹窗确认）</option>
-                    <option value="confirm_all">全部修改均需人工确认</option>
-                    <option value="auto_light">仅自动执行轻修改</option>
-                  </select>
-                  <button
-                    style={fleet.authorization.authorized ? primaryBtn : btnStyle}
-                    disabled={busy}
-                    onClick={() => updateFleetAuth({ authorized: !fleet.authorization.authorized })}
-                  >
-                    {fleet.authorization.authorized ? "已授权" : "未授权（点击开启）"}
-                  </button>
-                </div>
-              </div>
-
-              {fleet.executors.map((ex) => {
-                const allowed = fleet.authorization.allowedExecutors.includes(ex.id);
-                return (
-                  <div key={ex.id} style={{ ...cardStyle, display: "flex", justifyContent: "space-between", alignItems: "center", opacity: ex.available ? 1 : 0.55 }}>
-                    <div>
-                      <div style={{ fontWeight: 600 }}>
-                        {ex.name} <span style={{ fontSize: 11, color: "#94a3b8", fontWeight: 400 }}>({ex.id})</span>
-                      </div>
-                      <div style={{ fontSize: 11, color: "#94a3b8", marginTop: 2 }}>{ex.role}{ex.version ? ` · ${ex.version}` : ""}</div>
-                    </div>
-                    <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                      <span style={{ fontSize: 11, color: ex.available ? "#6ee7b7" : "#94a3b8" }}>{ex.available ? "已就绪" : "未检测到"}</span>
-                      {ex.available && (
-                        <button
-                          style={allowed ? primaryBtn : btnStyle}
-                          disabled={busy}
-                          onClick={() => {
-                            const next = allowed
-                              ? fleet.authorization.allowedExecutors.filter((x) => x !== ex.id)
-                              : [...fleet.authorization.allowedExecutors, ex.id];
-                            updateFleetAuth({ allowedExecutors: next });
-                          }}
-                        >
-                          {allowed ? "已允许调用" : "允许调用"}
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          )}
-
-          {tab === "upgrade" && (
-            <div>
-              <div style={cardStyle}>
-                <div style={{ fontWeight: 600, marginBottom: 6 }}>三段式无损地基升级</div>
-                <div style={{ fontSize: 12, color: "#94a3b8", marginBottom: 10 }}>
-                  自动执行：1) Git Rebase 合并官方地基 → 2) 冲突时按 IntentSpec 调本机 CLI 重放你的定制意图 → 3) 失败自动安全回滚。
-                </div>
-                <div style={{ display: "flex", gap: 8 }}>
-                  <input value={targetRef} onChange={(e) => setTargetRef(e.target.value)} style={{ flex: 1, padding: "6px 10px", borderRadius: 8, border: "1px solid rgba(255,255,255,0.14)", background: "rgba(0,0,0,0.35)", color: "#fff" }} />
-                  <button style={btnStyle} disabled={busy} onClick={handlePlanUpgrade}>预览升级影响</button>
-                  <button style={primaryBtn} disabled={busy} onClick={handleRunUpgrade}>执行无损升级</button>
-                </div>
-              </div>
-              {plan && (
-                <div style={cardStyle}>
-                  <div style={{ fontWeight: 600, marginBottom: 6 }}>升级预览（风险等级：{plan.riskLevel || "未知"}）</div>
-                  <div style={{ fontSize: 12, color: "#cbd5e1", lineHeight: 1.7 }}>
-                    当前 HEAD：{plan.currentHead || "—"} → 目标：{plan.targetHead || "—"}<br />
-                    地基新增提交：{plan.baseCommits ?? 0} · 本地定制提交：{plan.userCommits ?? 0} · 独立外挂数：{plan.overlayCount ?? 0}<br />
-                    工作区有未提交改动：{plan.workingTreeDirty ? "是（建议先提交或快照）" : "否"}
-                  </div>
-                  {plan.overlappingFiles && plan.overlappingFiles.length > 0 && (
-                    <div style={{ fontSize: 11, color: "#fdba74", marginTop: 6 }}>可能重叠文件：{plan.overlappingFiles.join(", ")}</div>
-                  )}
-                </div>
-              )}
-              {upgradeResult && (
-                <pre style={{ ...cardStyle, fontSize: 11, overflowX: "auto", color: "#c7d2fe", whiteSpace: "pre-wrap" }}>{upgradeResult}</pre>
-              )}
-            </div>
-          )}
-        </div>
-      </div>
+      </main>
     </div>
-  );
+  </div>;
 };

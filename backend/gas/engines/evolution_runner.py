@@ -210,7 +210,9 @@ class EvolutionRunner:
             return {"ok": False, "status": "no_executor", "reason": "当前没有可用且已授权的本机模型或 CLI 执行器"}
 
         policy = auth.get("policy") or "tiered"
-        if policy == "autonomous":
+        if not auto_execute_if_allowed:
+            needs_confirm = True
+        elif policy == "autonomous":
             needs_confirm = False
         elif policy == "confirm_all":
             needs_confirm = True
@@ -236,7 +238,7 @@ class EvolutionRunner:
         if not needs_confirm and auto_execute_if_allowed:
             return await self.confirm(pid, executor_id=chosen, wait=False)
 
-        if self._notify_ui:
+        if self._notify_ui and source != "console":
             await self._notify_ui("ui.evolution_proposal", {"proposal": asdict(prop)})
         return {"ok": True, "status": "pending_confirm", "proposal": asdict(prop)}
 
@@ -469,6 +471,7 @@ class EvolutionRunner:
                         ("backend.tests.test_modeling_open_cloud", "backend/tests/test_modeling_open_cloud.py"),
                         ("backend.tests.test_voice_realtime", "backend/tests/test_voice_realtime.py"),
                         ("backend.tests.test_voice_navigation", "backend/tests/test_voice_navigation.py"),
+                        ("backend.tests.test_entity_inspector", "backend/tests/test_entity_inspector.py"),
                         ("backend.tests.test_voice_session", "backend/tests/test_voice_session.py"),
                         ("backend.tests.test_updater", "backend/tests/test_updater.py"),
                     ) if (self.project_root / rel).is_file()

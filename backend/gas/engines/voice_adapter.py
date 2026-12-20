@@ -248,7 +248,7 @@ VOICE_MCP_TOOL_SPECS: list[dict[str, Any]] = [
                     "enum": ["get_state", "ui.set_theme", "ui.apply_overlay", "ui.toggle_overlay", "ui.remove_overlay", "ui.set_layout", "ui.open_settings_tab", "ui.navigate", "ui.toggle_panel", "ui.set_left_view", "ui.switch_project", "ui.switch_session", "ui.replay_onboarding", "ui.onboarding_step", "ui.onboarding_next", "ui.onboarding_finish", "ui.toast", "ui.reload"],
                     "description": "Control action to execute on the MyCraft app.",
                 },
-                "payload": {"type": "object", "description": "ui.toggle_panel: {panel:'creator_workbench',open:true,tab:'map'|'playable'|'workbench'|'multi'|'m4'}, voice_panel (no mic), sidebar, drawer (diff/files/builds/workflow). ui.navigate: tab spatial/design/assets/tuner. ui.open_settings_tab: tab models/voice/knowledge/viewport/toolchain/workflow/workspaces/system/shortcuts."},
+                "payload": {"type": "object", "description": "ui.toggle_panel: {panel:'creator_workbench',open:true,tab:'entity'|'map'|'playable'|'workbench'|'multi'|'m4'}, voice_panel (no mic), sidebar, drawer (diff/files/builds/workflow). ui.navigate: tab spatial/design/assets/tuner. ui.open_settings_tab: tab models/voice/knowledge/viewport/toolchain/workflow/workspaces/system/shortcuts."},
             },
             "required": ["action"],
         },

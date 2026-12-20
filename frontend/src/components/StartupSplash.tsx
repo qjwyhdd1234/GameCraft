@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 
 interface CubeDef {
   id: number;
@@ -117,9 +117,15 @@ export const StartupSplash: React.FC<Props> = ({ ready, statusText, onFinish }) 
   useEffect(() => {
     if (phase !== "looping" || !ready || loopTicks < 14) return;
     setPhase("exiting");
-    const done = window.setTimeout(() => onFinish(), 420);
+  }, [phase, ready, loopTicks]);
+
+  const finish = useRef(onFinish);
+  finish.current = onFinish;
+  useEffect(() => {
+    if (phase !== "exiting") return;
+    const done = window.setTimeout(() => finish.current(), 420);
     return () => window.clearTimeout(done);
-  }, [phase, ready, loopTicks, onFinish]);
+  }, [phase]);
 
   return (
     <div

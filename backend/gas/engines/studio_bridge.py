@@ -458,6 +458,11 @@ class StudioBridge:
                 if st.get("id") == explicit_id:
                     return explicit_id, st
             raise RuntimeError(f"指定的 Roblox Studio 实例 `{explicit_id}` 已断开或不存在，已中止操作以防误改其他场景。")
+        # Studio may list idle launchers alongside an open place. The live
+        # viewport and the workbench must resolve the same usable instance.
+        studios = [s for s in studios if s.get("id") and s.get("mode") != "Unavailable"]
+        if not studios:
+            raise RuntimeError("请先在 Roblox Studio 打开一个工程。")
         if target_place and len(studios) > 1:
             target = Path(target_place).name.casefold()
             for st in studios:
@@ -495,6 +500,21 @@ class StudioBridge:
             if decoded is None:
                 return "[Luau Error] StudioMCP execute_luau returned isError=true"
         return decoded
+
+    async def capture_edit_viewport(self) -> bytes:
+        """Read only Studio's own 3D view, without a desktop screenshot or disk file."""
+        available = [s for s in await self.list_studios(poll_attempts=1, use_cache_ttl=1.5)
+                     if s.get("id") and s.get("mode") != "Unavailable"]
+        if len(available) != 1 or available[0].get("mode") != "Edit":
+            raise RuntimeError("请只打开一个 Studio 编辑工程")
+        response = await self.call_raw("screen_capture", {
+            "studio_id": available[0]["id"], "capture_id": "GameCraftViewport",
+            "datamodel_type": "Edit",
+        }, timeout=6.0)
+        for item in getattr(response, "content", ()):
+            if isinstance(item, ImageContent):
+                return base64.b64decode(item.data)
+        raise RuntimeError("Studio 未返回当前编辑视口")
 
     async def capture_image(
         self,

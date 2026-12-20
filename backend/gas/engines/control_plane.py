@@ -154,8 +154,8 @@ def register_control_plane_routes(app: FastAPI, hub: ControlPlaneHub) -> None:
 
     @app.get("/api/evolution/status")
     async def api_evolution_status(limit: int = 30):
-        st = hub.watchdog.get_status()
-        st["logs"] = hub.watchdog.list_logs(limit=limit)
+        st = await asyncio.to_thread(hub.watchdog.get_status)
+        st["logs"] = await asyncio.to_thread(hub.watchdog.list_logs, limit=limit)
         return st
 
     @app.post("/api/evolution/classify")
@@ -200,7 +200,7 @@ def register_control_plane_routes(app: FastAPI, hub: ControlPlaneHub) -> None:
 
     @app.get("/api/fleet/discover")
     async def api_fleet_discover(force: bool = False):
-        return hub.fleet.discover(force=force)
+        return await asyncio.to_thread(hub.fleet.discover, force=force)
 
     @app.post("/api/fleet/authorize")
     async def api_fleet_authorize(payload: dict[str, Any]):

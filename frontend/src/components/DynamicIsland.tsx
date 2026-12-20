@@ -2,6 +2,8 @@ import { WAKE_WORD_PRESETS, WakePresetId } from "../hooks/siriWakeUtils";
 import { createPortal } from "react-dom";
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
+  Boxes,
+  GitFork,
   ArrowUpCircle,
   Bell,
   Camera,
@@ -102,6 +104,9 @@ export interface DynamicIslandProps {
   onToggleDrawer: (tab: "diff" | "files" | "builds" | "workflow") => void;
   onOpenWorkers: () => void;
   onOpenCommandPalette: () => void;
+  creatorOpen?: boolean;
+  onOpenCreator?: () => void;
+  onOpenEvolution?: () => void;
   onOpenSettings: (tab?: "models" | "general") => void;
   leftViewMode: "unified" | "gemini_web";
   onToggleWebCompanion: () => void;
@@ -198,6 +203,9 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
   onToggleDrawer,
   onOpenWorkers,
   onOpenCommandPalette,
+  onOpenCreator,
+  onOpenEvolution,
+  creatorOpen,
   onOpenSettings,
   leftViewMode,
   onToggleWebCompanion,
@@ -787,6 +795,16 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
             <div className="di-expand-grid" aria-hidden={!open}>
               <div className="di-expand-clip">
                 <div className="di-stage">
+                  {open && onOpenCreator && onOpenEvolution && (
+                    <nav className="gc-island-tools" aria-label="创作工具">
+                      <button type="button" title="GameCraft 创作工作台" onClick={onOpenCreator}>
+                        <Boxes size={17} /><span>{creatorOpen ? "返回工作台" : "创作工作台"}</span>
+                      </button>
+                      <button type="button" title="GameCraft 自进化控制台" onClick={onOpenEvolution}>
+                        <GitFork size={17} /><span>自进化</span>
+                      </button>
+                    </nav>
+                  )}
                   {/* Live Voice Co-Pilot Banner (when external voice connected or waiting action) */}
                   {(voiceExternal || voicePendingApproval || voicePendingHuman) && (
                     <div className="di-voice-card">

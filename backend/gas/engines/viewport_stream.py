@@ -541,21 +541,24 @@ def detect_studio_3d_crop_rect(
 
 
 def _extract_luau_json(res: Any) -> dict[str, Any] | list[Any] | None:
-    raw = ""
+    # The current Studio bridge already decodes Luau tables. Older adapters
+    # return the JSON string in a wrapper, sometimes with a log prefix.
     if isinstance(res, dict):
-        raw = str(res.get("output") or res.get("result") or res.get("text") or "")
-    elif isinstance(res, str):
-        raw = res
-    if not raw:
-        return None
-    for open_ch, close_ch in (("{", "}"), ("[", "]")):
-        i1 = raw.find(open_ch)
-        i2 = raw.rfind(close_ch)
-        if i1 != -1 and i2 > i1:
-            try:
-                return json.loads(raw[i1 : i2 + 1])
-            except Exception:
-                continue
+        for key in ("output", "result", "return_value", "text"):
+            if key in res and "ok" not in res:
+                res = res[key]
+                break
+    if isinstance(res, (dict, list)):
+        return res
+    if isinstance(res, str):
+        decoder = json.JSONDecoder()
+        for index, char in enumerate(res):
+            if char in "{[":
+                try:
+                    value, _ = decoder.raw_decode(res, index)
+                    return value
+                except ValueError:
+                    continue
     return None
 
 
@@ -625,6 +628,15 @@ class ViewportStreamManager:
         self._bookmarks_file: Path = SNAPSHOTS_DIR.parent / "camera_bookmarks.json"
         self._bookmarks: dict[int, dict[str, Any]] = self._load_bookmarks()
 
+    def follow_workbench_selection(self, entity: dict[str, Any]) -> None:
+        """Let the live projection loop follow Selection after a workbench read."""
+        with self._lock:
+            if self._active_focus.get("fullName") != entity["path"]:
+                self._active_focus = {"fullName": entity["path"], "name": entity["name"],
+                                      "className": entity["className"], "region": "", "regionLabel": ""}
+                self._tracking_boxes = []
+        self.boost_activity(2.0)
+
     def boost_activity(self, duration_sec: float = 3.0) -> None:
         """Temporarily lock stream at full target FPS (e.g. during camera move or AI edit)."""
         with self._lock:
@@ -685,7 +697,7 @@ class ViewportStreamManager:
             }
 
     def _active_crop_locked(self) -> tuple[float, float, float, float]:
-        if self._crop_mode == "full":
+        if self._backend == "studio_preview" or self._crop_mode == "full":
             return (0.0, 0.0, 1.0, 1.0)
         if self._crop_mode == "custom":
             return self._custom_crop
@@ -868,7 +880,7 @@ class ViewportStreamManager:
         now = time.perf_counter()
         with self._lock:
             crop_mode = self._crop_mode
-            need_recalib = crop_mode == "auto" and (now - self._auto_crop_ts > 4.0)
+            need_recalib = self._backend != "studio_preview" and crop_mode == "auto" and (now - self._auto_crop_ts > 4.0)
             vp_size = self._viewport_size
             quality = self._quality
             max_width = self._max_width
@@ -930,6 +942,7 @@ class ViewportStreamManager:
         dt_ms = (time.perf_counter() - t_start) * 1000.0
 
         with self._lock:
+            self._last_error = ""
             self._latest_jpeg = jpg_bytes
             self._frame_id += 1
             self._frame_ts = now
@@ -1090,15 +1103,49 @@ class ViewportStreamManager:
                 interval = 1.0 / max(4, self._effective_fps_locked(time.perf_counter()))
             self._stop_event.wait(max(0.002, interval - (time.perf_counter() - t0)))
 
+    async def _studio_preview_frame(self) -> None:
+        start = time.perf_counter()
+        raw = await self.studio_bridge.capture_edit_viewport()
+        frame = cv2.imdecode(np.frombuffer(raw, dtype=np.uint8), cv2.IMREAD_COLOR)
+        if frame is None or min(frame.shape[:2]) < 64:
+            raise RuntimeError("Studio 视口图像无效")
+        if self._stop_event.is_set():
+            return
+        with self._lock:
+            self._backend = "studio_preview"
+        self._ingest_bgr_frame(frame, start)
+
+    def _preview_when_capture_unavailable(self) -> None:
+        # Dedicated capture thread. Keep a single request in flight and leave
+        # gaps for picks and edits on the shared Studio bridge.
+        with self._lock:
+            self._measured_fps = 0.0
+            self._fps_timestamps.clear()
+        for _ in range(8):
+            with self._lock:
+                if not self._clients or self._stop_event.is_set():
+                    break
+            try:
+                asyncio.run(self._studio_preview_frame())
+            except Exception as exc:
+                with self._lock:
+                    self._backend = "macos_capture_unavailable"
+                    self._latest_jpeg = b""
+                    self._last_error = str(exc)[:140]
+                self._stop_event.wait(1.5)
+                return
+            with self._lock:
+                active = time.perf_counter() < self._boost_until_ts
+            if self._stop_event.wait(0.5 if active else 1.5):
+                return
+        self._stop_event.wait(0.1)
+
     def _run_macos_quartz_session(self, window_id: int) -> None:
         try:
             import Quartz  # type: ignore
         except ImportError:
-            self._stop_event.wait(1.0)
+            self._preview_when_capture_unavailable()
             return
-
-        with self._lock:
-            self._backend = "macos_quartz"
 
         while not self._stop_event.is_set():
             t0 = time.perf_counter()
@@ -1110,7 +1157,7 @@ class ViewportStreamManager:
                     Quartz.kCGWindowImageBoundsIgnoreFraming,
                 )
                 if cg_img is None:
-                    break
+                    raise RuntimeError("Studio window unavailable")
                 w = Quartz.CGImageGetWidth(cg_img)
                 h = Quartz.CGImageGetHeight(cg_img)
                 bpr = Quartz.CGImageGetBytesPerRow(cg_img)
@@ -1118,10 +1165,11 @@ class ViewportStreamManager:
                 raw = Quartz.CGDataProviderCopyData(data_provider)
                 arr = np.frombuffer(raw, dtype=np.uint8).reshape((h, bpr // 4, 4))[:, :w, :]
                 bgr = np.ascontiguousarray(arr[:, :, :3])
-                self._ingest_bgr_frame(bgr, t0)
-            except Exception as exc:
                 with self._lock:
-                    self._last_error = f"mac_err: {exc}"
+                    self._backend = "macos_quartz"
+                self._ingest_bgr_frame(bgr, t0)
+            except Exception:
+                self._preview_when_capture_unavailable()
                 break
 
             with self._lock:
@@ -1450,8 +1498,11 @@ local target = inst
 local p = inst.Parent
 while p and p ~= workspace do
     if p:IsA("Model") then
-        target = p
-        break
+        if target == inst then target = p end
+        if p:FindFirstChildOfClass("Humanoid") then
+            target = p
+            break
+        end
     end
     p = p.Parent
 end
@@ -1551,6 +1602,9 @@ for idx, target in ipairs(items) do
         cf, sz = target:GetBoundingBox()
     elseif target:IsA("BasePart") then
         cf, sz = target.CFrame, target.Size
+    elseif target:IsA("Light") then
+        local holder = target:FindFirstAncestorWhichIsA("BasePart")
+        if holder then cf, sz = holder.CFrame, holder.Size end
     end
     if cf and sz then
         local hx, hy, hz = sz.X * 0.5, sz.Y * 0.5, sz.Z * 0.5
@@ -1587,6 +1641,7 @@ for idx, target in ipairs(items) do
         end
     end
 end
+if #out == 0 then return "[]" end
 return HttpService:JSONEncode(out)
 """
         try:
@@ -2263,8 +2318,8 @@ return HttpService:JSONEncode({{
                         await websocket.send_json({"type": "status", **self.status()})
                     elif mtype == "pick":
                         res = await self.pick_at_uv(
-                            float(msg.get("u") or 0.5),
-                            float(msg.get("v") or 0.5),
+                            float(msg.get("u", 0.5)),
+                            float(msg.get("v", 0.5)),
                         )
                         await websocket.send_json({"type": "pick_ack", **res})
                         await websocket.send_json({"type": "status", **self.status()})
@@ -2299,7 +2354,7 @@ return HttpService:JSONEncode({{
 
         def _wait_next_frame(prev_id: int) -> tuple[int, bytes]:
             with self._frame_cond:
-                if self._frame_id == prev_id and not self._stop_event.is_set():
+                if (self._frame_id == prev_id or not self._latest_jpeg) and not self._stop_event.is_set():
                     self._frame_cond.wait(timeout=0.35)
                 return self._frame_id, self._latest_jpeg
 

@@ -23,7 +23,7 @@ import type { DreamcraftDragItem } from "./dragBridge";
 import { BoardCanvasPane } from "./components/BoardCanvasPane";
 import { BuildsDrawer } from "./components/BuildsDrawer";
 import { ChatPane } from "./components/ChatPane";
-import type { WorkbenchTab } from "./components/CreatorWorkbenchPane";
+import { CreatorWorkbenchPane, type WorkbenchTab } from "./components/CreatorWorkbenchPane";
 import { CockpitAccountPopover } from "./components/CockpitAccountPopover";
 const CommandPalette = lazy(() => import("./components/CommandPalette").then((m) => ({ default: m.CommandPalette })));
 const DiffReviewPane = lazy(() => import("./components/DiffReviewPane").then((m) => ({ default: m.DiffReviewPane })));
@@ -38,7 +38,7 @@ import { PanelToggleIcon } from "./components/PanelToggleIcon";
 import { PopoverMenu } from "./components/PopoverMenu";
 import { ProxyNodePopover } from "./components/ProxyNodePopover";
 import { QuickPeekTunerFloat } from "./components/QuickPeekTunerFloat";
-const SettingsModal = lazy(() => import("./components/SettingsModal").then((m) => ({ default: m.SettingsModal })));
+import { SettingsModal } from "./components/SettingsModal";
 import { Sidebar } from "./components/Sidebar";
 import { SpatialViewport } from "./components/SpatialViewport";
 import { VoiceProposalDeck } from "./components/VoiceProposalDeck";
@@ -48,8 +48,7 @@ import { useNativeVoice } from "./hooks/useNativeVoice";
 import { useControlPlane } from "./hooks/useControlPlane";
 import { EvolutionProposalCard, type EvolutionProposalItem } from "./components/EvolutionProposalCard";
 import { StartupSplash } from "./components/StartupSplash";
-const EvolutionConsole = lazy(() => import("./components/EvolutionConsole").then((m) => ({ default: m.EvolutionConsole })));
-const CreatorWorkbenchPane = lazy(() => import("./components/CreatorWorkbenchPane").then((m) => ({ default: m.CreatorWorkbenchPane })));
+import { EvolutionConsole } from "./components/EvolutionConsole";
 const VoiceOnboarding = lazy(() => import("./components/VoiceOnboarding").then((m) => ({ default: m.VoiceOnboarding })));
 import type {
   AgentMode,
@@ -267,7 +266,13 @@ export default function App() {
   const [toastMsg, setToastMsg] = useState("");
   const [pendingEvoProposal, setPendingEvoProposal] = useState<EvolutionProposalItem | null>(null);
   const [showEvolutionConsole, setShowEvolutionConsole] = useState(false);
+  const [creatorPick, setCreatorPick] = useState<{ path: string } | null>(null);
   const [creatorTab, setCreatorTab] = useState<WorkbenchTab | null>(null);
+  const [creatorLive, setCreatorLive] = useState<boolean | null>(null);
+  const liveVisible = creatorTab ? (creatorLive ?? (studioStatus.connected || liveStreamMode)) : liveStreamMode;
+  useEffect(() => {
+    if (!creatorTab) setCreatorLive(null);
+  }, [creatorTab]);
   const [showSplash, setShowSplash] = useState(true);
   const [showOnboarding, setShowOnboarding] = useState(false);
   const [splashKey, setSplashKey] = useState(0);
@@ -548,8 +553,21 @@ export default function App() {
     onToast: (m) => showToast(m),
   });
 
-  const dismissNavigationOverlays = () => {
-    setCreatorTab(null);
+  const showCreator = (tab: WorkbenchTab) => {
+    setShowAdvancedStatus(false);
+    setShowSettings(false);
+    setShowEvolutionConsole(false);
+    setCmdOpen(false);
+    setShowMapWizard(false);
+    setDrawerTab(null);
+    setRightTab("spatial");
+    if (rightPaneCollapsed) setRightCollapsedSmooth(false);
+    if (!creatorTab) setCreatorPick(null);
+    setCreatorTab(tab);
+  };
+
+  const dismissNavigationOverlays = (keepWorkbench = false) => {
+    if (!keepWorkbench) setCreatorTab(null);
     setShowSettings(false);
     setShowEvolutionConsole(false);
     setShowMapWizard(false);
@@ -605,12 +623,12 @@ export default function App() {
         const { panel, open, tab } = pl;
         if (open !== undefined && typeof open !== "boolean") return { ok: false, error: "面板状态无效" };
         if (panel === "creator_workbench") {
-          if (tab !== undefined && !["map", "playable", "workbench", "multi", "m4"].includes(tab)) {
+          if (tab !== undefined && !["entity", "map", "playable", "workbench", "multi", "m4"].includes(tab)) {
             return { ok: false, error: "未知创作工作台页面" };
           }
           const next = (open ?? (tab !== undefined || !creatorTab)) ? tab ?? creatorTab ?? "map" : null;
-          if (next) dismissNavigationOverlays();
-          setCreatorTab(next);
+          if (next) showCreator(next);
+          else setCreatorTab(null);
           return { ok: true, panel, open: !!next, tab: next };
         }
         if (panel === "drawer") {
@@ -641,7 +659,7 @@ export default function App() {
         if (!target) return { ok: false, error: "未知面板" };
         const next = open ?? !target[0];
         if (next && panel === "settings" && !config) return { ok: false, error: "设置尚未就绪" };
-        if (next) dismissNavigationOverlays();
+        if (next) dismissNavigationOverlays(panel === "settings" || panel === "evolution");
         target[1](next);
         return { ok: true, panel, open: next };
       }
@@ -658,7 +676,7 @@ export default function App() {
       if (a === "ui.open_settings_tab") {
         if (!settingsTabs.includes(pl.tab)) return { ok: false, error: "未知设置页面" };
         if (!config) return { ok: false, error: "设置尚未就绪" };
-        dismissNavigationOverlays();
+        dismissNavigationOverlays(true);
         openSettingsTab(pl.tab);
         return { ok: true, tab: pl.tab };
       }
@@ -862,9 +880,10 @@ export default function App() {
     if (!force && document.hidden) return;
     try {
       const st = await api.getStudioStatus();
+      const studio = st.studios.find(s => s.id && s.mode !== 'Unavailable');
       const next =
-        st.connected && st.studios.length > 0
-          ? { connected: true, label: `Studio 在线 · ${st.studios[0].file || st.studios[0].name || st.studios[0].id}` }
+        st.connected && studio
+          ? { connected: true, label: `Studio 在线 · ${studio.file || studio.name || studio.id}` }
           : { connected: false, label: "Studio 未连接" };
       setStudioStatus((prev) => (prev.connected === next.connected && prev.label === next.label ? prev : next));
     } catch {
@@ -2316,6 +2335,13 @@ export default function App() {
         <div className="topbar-center">
           <DynamicIsland
             open={showAdvancedStatus}
+            creatorOpen={!!creatorTab}
+            onOpenCreator={() => showCreator(creatorTab ?? "entity")}
+            onOpenEvolution={() => {
+              setShowAdvancedStatus(false);
+              setShowSettings(false);
+              setShowEvolutionConsole(true);
+            }}
             onToggle={() => {
               setShowAdvancedStatus((v) => !v);
               setShowProxyPopover(false);
@@ -2718,24 +2744,6 @@ export default function App() {
           </div>
 
           <button
-            className={`btn btn-ghost btn-icon sm ${creatorTab ? "is-open" : ""}`}
-            onClick={() => setCreatorTab((v) => v ? null : "map")}
-            title="GameCraft 创作工作台（地图 / 可玩手感 / 建模特效 / 多引擎 / M4 创意卡）"
-            style={{ fontSize: 14 }}
-          >
-            🛠️
-          </button>
-
-          <button
-            className={`btn btn-ghost btn-icon sm ${showEvolutionConsole ? "is-open" : ""}`}
-            onClick={() => setShowEvolutionConsole((v) => !v)}
-            title="MyCraft 自进化控制台（时光机 / 外挂层 / 本机模型 / 无损升级）"
-            style={{ fontSize: 14 }}
-          >
-            🧬
-          </button>
-
-          <button
             className={`btn btn-ghost btn-icon sm panel-toggle-btn ${!rightPaneCollapsed ? "is-open" : ""}`}
             onClick={() => setRightCollapsedSmooth(!rightPaneCollapsed)}
             title={rightPaneCollapsed ? "展开右侧实机与画布工作区 (Ctrl+])" : "收起右侧工作区 (Ctrl+])"}
@@ -2798,7 +2806,20 @@ export default function App() {
           />
         </div>
 
-        <div className="ide-workspace-split" ref={splitWrapRef}>
+        <div className={creatorTab ? "ide-workspace-split has-creator" : "ide-workspace-split"} ref={splitWrapRef}>
+        {creatorTab && (
+          <Suspense fallback={<aside className="gc-creator">正在打开创作工作台…</aside>}>
+            <CreatorWorkbenchPane key={JSON.stringify([activeProjectId, activeSession?.id])}
+              project={activeProjectId} pick={creatorPick} tab={creatorTab} onTabChange={setCreatorTab}
+              connected={studioStatus.connected} live={liveVisible && rightTab === "spatial" && !rightPaneCollapsed}
+              onLive={() => {
+                navigateWorkbench("spatial");
+                setCreatorLive(true);
+                void refreshStudio(true);
+              }}
+              onClose={() => setCreatorTab(null)} />
+          </Suspense>
+        )}
         {!maximizeWorkbench && (
           <>
             {leftViewMode === "gemini_web" ? (
@@ -3168,8 +3189,12 @@ export default function App() {
               onOpenMapWizard={() => setShowMapWizard(true)}
               onToast={showToast}
               studioConnected={studioStatus.connected}
-              liveStreamMode={liveStreamMode}
-              onToggleLiveStream={() => setLiveStreamMode((v) => !v)}
+              onEntityPicked={creatorTab ? (path) => {
+                setCreatorPick({ path });
+                if (creatorTab !== "workbench") setCreatorTab("entity");
+              } : undefined}
+              liveStreamMode={liveVisible}
+              onToggleLiveStream={() => creatorTab ? setCreatorLive(!liveVisible) : setLiveStreamMode((v) => !v)}
               zenMode={maximizeWorkbench}
               onToggleZenMode={() => setMaximizeWorkbench((v) => !v)}
             />
@@ -3445,27 +3470,29 @@ export default function App() {
       )}
 
       {showSettings && config && (
-        <SettingsModal
-          key={settingsInitTab}
-          config={config}
-          initialTab={settingsInitTab}
-          updaterState={updaterState}
-          onUpdaterStateChange={setUpdaterState}
-          onSaveEngine={handleSaveEngine}
-          onSaveUpdater={handleSaveUpdater}
-          onSaveNetwork={handleSaveNetwork}
-          onSaveTheme={handleSaveTheme}
-          onAddProject={async (root, name) => {
-            const updated = await api.addProject(root, name);
-            setConfig(updated);
-          }}
-          onSwitchProject={async (pid) => {
-            const updated = await api.patchConfig({ activeProjectId: pid });
-            setConfig(updated);
-            showToast(`已切换工作区：${pid}`);
-          }}
-          onClose={() => setShowSettings(false)}
-        />
+        <Suspense fallback={null}>
+          <SettingsModal
+            key={settingsInitTab}
+            config={config}
+            initialTab={settingsInitTab}
+            updaterState={updaterState}
+            onUpdaterStateChange={setUpdaterState}
+            onSaveEngine={handleSaveEngine}
+            onSaveUpdater={handleSaveUpdater}
+            onSaveNetwork={handleSaveNetwork}
+            onSaveTheme={handleSaveTheme}
+            onAddProject={async (root, name) => {
+              const updated = await api.addProject(root, name);
+              setConfig(updated);
+            }}
+            onSwitchProject={async (pid) => {
+              const updated = await api.patchConfig({ activeProjectId: pid });
+              setConfig(updated);
+              showToast(`已切换工作区：${pid}`);
+            }}
+            onClose={() => setShowSettings(false)}
+          />
+        </Suspense>
       )}
 
       {showSplash && (
@@ -3492,23 +3519,20 @@ export default function App() {
             const cur = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
             handleSaveTheme(cur);
           }}
-          onOpenEvolutionConsole={() => setShowEvolutionConsole(true)}
+          onOpenEvolutionConsole={() => { setShowSettings(false); setShowEvolutionConsole(true); }}
           onToast={showToast}
           onComplete={() => setShowOnboarding(false)}
         />
       )}
 
-      {creatorTab && (
-        <Suspense fallback={null}>
-          <CreatorWorkbenchPane tab={creatorTab} onTabChange={setCreatorTab} onClose={() => setCreatorTab(null)} />
-        </Suspense>
-      )}
       {showEvolutionConsole && (
-        <EvolutionConsole
-          onClose={() => setShowEvolutionConsole(false)}
-          onReplayOnboarding={() => setShowOnboarding(true)}
-          onToast={showToast}
-        />
+        <Suspense fallback={null}>
+          <EvolutionConsole
+            onClose={() => setShowEvolutionConsole(false)}
+            onReplayOnboarding={() => setShowOnboarding(true)}
+            onToast={showToast}
+          />
+        </Suspense>
       )}
 
       {pendingEvoProposal && (

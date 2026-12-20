@@ -79,6 +79,7 @@ interface StreamStatus {
 interface Props {
   projectId: string;
   zenMode: boolean;
+  onEntityPicked?: (path: string) => void;
   onToggleZenMode: () => void;
   onSnapshotFrozen: (snap: Snapshot) => void;
   onSendPrompt: (prompt: string) => void;
@@ -89,6 +90,7 @@ export const LiveStudioViewport: React.FC<Props> = ({
   projectId,
   zenMode,
   onToggleZenMode,
+  onEntityPicked,
   onSnapshotFrozen,
   onSendPrompt,
   onToast,
@@ -96,6 +98,8 @@ export const LiveStudioViewport: React.FC<Props> = ({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
+  const onPickRef = useRef(onEntityPicked);
+  onPickRef.current = onEntityPicked;
   const onToastRef = useRef(onToast);
   onToastRef.current = onToast;
 
@@ -186,6 +190,9 @@ export const LiveStudioViewport: React.FC<Props> = ({
             const msg = JSON.parse(ev.data);
             if (msg.type === "status") {
               setStatus(msg as StreamStatus);
+              if (["macos_capture_unavailable", "waiting_studio", "studio_minimized"].includes(msg.backend)) setHasFrame(false);
+            } else if (msg.type === "pick_ack" && msg.ok && msg.pick?.fullName) {
+              onPickRef.current?.(msg.pick.fullName);
             } else if (msg.type === "pick_ack" && !msg.ok && msg.error) {
               if (msg.error !== "MISS") onToastRef.current(`点选提示：${msg.error}`);
             } else if (msg.type === "locate_ack") {
@@ -463,13 +470,18 @@ export const LiveStudioViewport: React.FC<Props> = ({
     sendWs({ type: "camera", action: active ? "turntable_stop" : "turntable_start", yawDeg: 20 });
   };
 
+  const studioPreview = status?.backend === "studio_preview";
   const backendLabel =
     status?.backend === "wgc"
       ? "WGC 硬件零拷贝"
       : status?.backend === "printwindow"
       ? "Win32 后台捕获"
+      : studioPreview
+      ? "Studio 低频预览"
       : status?.backend === "macos_quartz"
       ? "macOS 窗口流"
+      : status?.backend === "macos_capture_unavailable"
+      ? "暂时无法读取 Studio 窗口"
       : status?.backend === "studio_minimized"
       ? "Studio 已最小化（请取消最小化，无需置顶）"
       : status?.backend === "waiting_studio"
@@ -648,7 +660,9 @@ export const LiveStudioViewport: React.FC<Props> = ({
           <Radio size={28} color="#38bdf8" className={connected ? "spin" : ""} />
           <div style={{ fontSize: 14, fontWeight: 650, color: "var(--ink)" }}>{backendLabel}</div>
           <div style={{ fontSize: 12, maxWidth: 380, lineHeight: 1.6 }}>
-            只需保持 Roblox Studio 处于打开状态（藏在 GameCraft 窗口后面即可，不要最小化），系统会自动以 30–60 FPS 后台零拷贝捕获纯净 3D 视口。
+            {status?.backend === "macos_capture_unavailable"
+              ? "请确认 Studio 窗口已展开，并在 Mac 系统设置的「隐私与安全性」中检查 GameCraft 的屏幕录制权限。"
+              : "请在 Roblox Studio 中打开一个工程，保持窗口展开。连接后可在画面中点选角色或物件。"}
           </div>
         </div>
       )}
@@ -690,9 +704,9 @@ export const LiveStudioViewport: React.FC<Props> = ({
               boxShadow: hasFrame ? "0 0 8px #22c55e" : "none",
             }}
           />
-          <strong>LIVE</strong>
+          <strong title={studioPreview ? "当前使用 Studio 编辑视口。要获得更高帧率，请检查 GameCraft 的屏幕录制权限。" : undefined}>{studioPreview ? "预览" : "LIVE"}</strong>
           <span style={{ opacity: 0.75 }}>{backendLabel}</span>
-          {hasFrame && status && (
+          {hasFrame && status && !studioPreview && (
             <>
               <span style={{ opacity: 0.4 }}>·</span>
               <span>
@@ -735,6 +749,7 @@ export const LiveStudioViewport: React.FC<Props> = ({
           zIndex: 10,
         }}
       >
+        {!studioPreview && <>
         <button
           type="button"
           className="btn btn-sm"
@@ -780,6 +795,7 @@ export const LiveStudioViewport: React.FC<Props> = ({
         >
           {(status?.targetFps || 30) >= 50 ? "60P" : "30P"}
         </button>
+        </>}
 
         <button
           type="button"

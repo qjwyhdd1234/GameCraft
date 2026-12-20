@@ -103,6 +103,7 @@ interface Props {
   onOpenMapWizard: () => void;
   onToast: (msg: string) => void;
   studioConnected: boolean;
+  onEntityPicked?: (path: string) => void;
   liveStreamMode?: boolean;
   onToggleLiveStream?: () => void;
   zenMode?: boolean;
@@ -209,6 +210,7 @@ export const SpatialViewport: React.FC<Props> = ({
   onOpenMapWizard,
   onToast,
   studioConnected,
+  onEntityPicked,
   liveStreamMode = false,
   onToggleLiveStream,
   zenMode = false,
@@ -2541,6 +2543,7 @@ export const SpatialViewport: React.FC<Props> = ({
 
             {liveStreamMode ? (
               <LiveStudioViewport
+                onEntityPicked={onEntityPicked}
                 projectId={projectId}
                 zenMode={zenMode}
                 onToggleZenMode={() => onToggleZenMode?.()}

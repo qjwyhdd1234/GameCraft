@@ -514,7 +514,7 @@ export const SettingsModal: React.FC<Props> = ({
     closeTimerRef.current = window.setTimeout(() => {
       closeTimerRef.current = null;
       onCloseRef.current();
-    }, 255);
+    }, 120);
   };
 
   useEffect(
@@ -764,7 +764,7 @@ export const SettingsModal: React.FC<Props> = ({
   };
 
   return (
-    <div className={`modal-backdrop ${closing ? "closing" : ""}`} onClick={requestClose}>
+    <div className={`modal-backdrop gc-settings-backdrop ${closing ? "closing" : ""}`} onClick={requestClose}>
       <div className="settings-dialog" onClick={(e) => e.stopPropagation()}>
         {/* Left Navigation Rail (Grouped Pro Workbench) */}
         <nav className="settings-nav">
