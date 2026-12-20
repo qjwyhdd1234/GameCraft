@@ -59,10 +59,10 @@ function harness({ sr = "local", resumeError, failSetup, respond = () => reply(h
     },
   });
   h.match = module.exports.matchClientWakeWord;
-  h.start = () => module.exports.createStandbyListener({
+  h.start = onWake => module.exports.createStandbyListener({
     getWakeWords: () => [],
     downsample: input => Int16Array.from({ length: input.length / 3 }, (_, i) => input[i * 3] * 32767),
-    onLevel() {}, onWake: text => h.wakes.push(text), onError: message => h.errors.push(message),
+    onLevel() {}, onWake: onWake || (text => h.wakes.push(text)), onError: message => h.errors.push(message),
   });
   h.feed = (amplitude, count) => {
     const samples = new Float32Array(2048).fill(amplitude);
@@ -216,4 +216,39 @@ test("homophones require a supported name and an action", () => {
   assert.equal(match("假为打开设置。", ["史蒂夫"]), null);
   assert.equal(match("假为"), null);
   assert.equal(match("黑甲为主色"), null);
+});
+
+test("wake handoff keeps only follow-up speech without opening another mic", async () => {
+  let resolve, capture;
+  const h = harness({ respond: () => new Promise(r => { resolve = r; }) });
+  const handle = await h.start(() => { capture = handle.take(); });
+  h.say();
+  h.feed(0.02, 5);
+  resolve(reply(hit));
+  await tick();
+  assert.ok(capture);
+  assert.equal(handle.take(), undefined);
+  handle.stop();
+  assert.equal(h.stops, 0);
+  assert.equal(h.closes, 0);
+  assert.equal(h.timer, null);
+  assert.equal(h.aborts, 1);
+  assert.ok(!capture.pending.some(frame => frame.includes(294)));
+  assert.equal(capture.pending.filter(frame => frame.includes(655)).length, 5);
+  h.feed(0.03, 1);
+  assert.ok(capture.pending.at(-1).includes(983));
+  h.feed(0, 120);
+  assert.ok(capture.pending.length <= 71);
+});
+
+test("short Mandarin and bilingual wake names stay within the chosen preset", () => {
+  const { match } = harness();
+  for (const name of ["甲鱼", "驾鱼", "甲ia鱼", "Jia Wei.", "黑甲为"]) {
+    assert.equal(match(name).remainder, "");
+    assert.equal(match(name, ["Steve"]), null);
+  }
+  assert.equal(match("甲鱼汤怎么做"), null);
+  assert.equal(match("Hey, Steve.", ["Steve"]).remainder, "");
+  assert.equal(match("heyte把界面切成暗色。", ["Steve"]).remainder, "把界面切成暗色。");
+  assert.equal(match("heyte", ["Steve"]), null);
 });

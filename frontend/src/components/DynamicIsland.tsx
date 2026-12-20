@@ -562,7 +562,7 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
   const aiStreaming = Boolean(nativeVoice?.aiStreaming);
   const capsuleBusy = Boolean(builtinSpeaking || aiStreaming || nativeVoice?.vadSpeaking || nativeVoice?.waitingForReply);
   const capsuleText = voiceErr ? `语音提示：${voiceErr}` : aiLiveText ? aiLiveText : lastLiveTr?.text ? `我：${lastLiveTr.text}` : nativeVoice?.voiceNotice || "";
-  const capsuleStage = voiceErr ? "语音异常" : isBusy ? (liveStatus || voiceStatus?.activeJobs?.[0]?.stage || "正在执行任务…") : nativeVoice?.vadSpeaking ? "正在听你说…" : (builtinSpeaking || aiStreaming) ? (voiceLiveStatus?.settings?.ttsEnabled ? "正在语音回复" : "AI 流式回复中") : nativeVoice?.waitingForReply ? "正在处理…" : connectingLive ? "正在连接 Live…" : siriAwake ? "已唤醒 · 说「退下」回待机" : siriStandby ? `待机中 · 喊「${primaryWakeWord}」` : "语音已就绪";
+  const capsuleStage = voiceErr ? "语音异常" : isBusy ? (liveStatus || voiceStatus?.activeJobs?.[0]?.stage || "正在执行任务…") : nativeVoice?.vadSpeaking ? "正在听你说…" : (builtinSpeaking || aiStreaming) ? (voiceLiveStatus?.settings?.ttsEnabled ? "正在语音回复" : "AI 流式回复中") : nativeVoice?.waitingForReply ? (lastLiveTr?.text ? "正在处理…" : "正在识别语音…") : connectingLive ? "正在连接 Live…" : siriAwake ? "已唤醒 · 我在听，请说" : siriStandby ? `待机中 · 喊「${primaryWakeWord}」` : "语音已就绪";
   useEffect(() => {
     if (!capsuleText) { setCaptionVisible(false); return; }
     setCaptionVisible(true);
@@ -1000,7 +1000,7 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
                               {nativeVoice.enrollingSec > 0
                                 ? `录音中 ${nativeVoice.enrollingSec}s…`
                                 : voiceLiveStatus?.voiceprintEnrolled
-                                ? "主人声纹已锁"
+                                ? "重录声纹 · 5 秒"
                                 : "5秒录主人声纹"}
                             </span>
                           </button>

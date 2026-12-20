@@ -32,14 +32,23 @@ export async function startOnboardingMic(cb: OnboardingMicCallbacks): Promise<On
   });
   const Ctx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
   const ctx = new Ctx();
+  if (ctx.state === "suspended" || String(ctx.state) === "interrupted") {
+    try { await ctx.resume(); }
+    catch (e) {
+      stream.getTracks().forEach(t => t.stop());
+      void ctx.close();
+      throw e;
+    }
+  }
   const src = ctx.createMediaStreamSource(stream);
-  const proc = ctx.createScriptProcessor(4096, 1, 1);
+  const proc = ctx.createScriptProcessor(2048, 1, 1);
 
   let paused = false;
   let stopped = false;
   let speaking = false;
   let silenceMs = 0;
   let speechMs = 0;
+  let voicedMs = 0;
   let chunks: Int16Array[] = [];
   let preRoll: Int16Array[] = [];
 
@@ -58,7 +67,9 @@ export async function startOnboardingMic(cb: OnboardingMicCallbacks): Promise<On
     silenceMs = 0;
     speechMs = 0;
     cb.onSpeakingChange(false);
-    if (merged.length >= 4800) {
+    const enough = voicedMs >= 120;
+    voicedMs = 0;
+    if (enough && merged.length >= 2400) {
       cb.onClipReady(merged);
     }
   };
@@ -74,7 +85,8 @@ export async function startOnboardingMic(cb: OnboardingMicCallbacks): Promise<On
     const pcm = downsampleTo16kInt16(input, ctx.sampleRate);
     const frameMs = (input.length / ctx.sampleRate) * 1000;
 
-    if (rms >= 0.015) {
+    if (rms >= 0.005) {
+      voicedMs += frameMs;
       if (!speaking) {
         speaking = true;
         cb.onSpeakingChange(true);
@@ -89,19 +101,23 @@ export async function startOnboardingMic(cb: OnboardingMicCallbacks): Promise<On
       chunks.push(pcm);
       silenceMs += frameMs;
       speechMs += frameMs;
-      if (silenceMs >= 850) flush();
+      if (silenceMs >= 420) flush();
     } else {
       preRoll.push(pcm);
-      if (preRoll.length > 2) preRoll.shift();
+      if (preRoll.length > Math.ceil(240 / frameMs)) preRoll.shift();
     }
   };
 
   src.connect(proc);
-  proc.connect(ctx.destination);
+  const silent = ctx.createGain();
+  silent.gain.value = 0;
+  proc.connect(silent);
+  silent.connect(ctx.destination);
 
   return {
     pause: () => {
       paused = true;
+      voicedMs = speechMs = silenceMs = 0;
       speaking = false;
       chunks = [];
       preRoll = [];
@@ -118,6 +134,8 @@ export async function startOnboardingMic(cb: OnboardingMicCallbacks): Promise<On
     stop: () => {
       stopped = true;
       paused = true;
+      proc.onaudioprocess = null;
+      try { silent.disconnect(); } catch {}
       try { proc.disconnect(); } catch {}
       try { src.disconnect(); } catch {}
       try { stream.getTracks().forEach((t) => t.stop()); } catch {}

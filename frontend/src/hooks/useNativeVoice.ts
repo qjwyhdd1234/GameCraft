@@ -79,6 +79,7 @@ export interface NativeVoiceController {
 
 export function useNativeVoice(opts: {
   liveStatus: VoiceLiveStatus | null;
+  onboarding?: boolean;
   onStatusRefresh: () => void;
   onToast: (msg: string) => void;
 }): NativeVoiceController {
@@ -154,7 +155,9 @@ export function useNativeVoice(opts: {
   const liveInputBufRef = useRef<string>("");
   ttsEnabledRef.current = Boolean(liveStatus?.settings?.ttsEnabled);
 
-  suppressedRef.current = Boolean(liveStatus?.yieldedToExternal);
+  const [recordingProfile, setRecordingProfile] = useState(false);
+  const micReserved = !!opts.onboarding || recordingProfile;
+  suppressedRef.current = Boolean(liveStatus?.yieldedToExternal || micReserved);
 
   const stopPlayback = useCallback(() => {
     activeSourcesRef.current.forEach((src) => {
@@ -252,6 +255,7 @@ export function useNativeVoice(opts: {
     sessionGenRef.current += 1;
     stopPlayback();
     try {
+      if (procRef.current) procRef.current.onaudioprocess = null;
       procRef.current?.disconnect();
     } catch {}
     procRef.current = null;
@@ -314,6 +318,14 @@ export function useNativeVoice(opts: {
     };
   }, [stopActiveOnly, stopStandbyOnly]);
 
+  useEffect(() => {
+    if (!micReserved) return;
+    pendingWakeCmdRef.current = "";
+    autoStartedRef.current = false;
+    stopStandbyOnly();
+    stopActiveOnly();
+  }, [micReserved, stopActiveOnly, stopStandbyOnly]);
+
   // Smooth 1s UI countdown while in 20s Gemini 4 Live hot-duplex window
   useEffect(() => {
     if (gateState !== "hot_duplex" || hotRemainingSec <= 0) return;
@@ -343,12 +355,14 @@ export function useNativeVoice(opts: {
 
   const start = useCallback(async () => {
     if (activeRef.current || connectingRef.current) return;
-    stopStandbyOnly();
-    manualStoppedRef.current = false;
+    if (micReserved) return;
     if (suppressedRef.current) {
       onToastRef.current("当前有外部语音软件在线，内置麦已自动退让（断开外部语音即可启用内置麦）");
       return;
     }
+    const handoff = standbyHandleRef.current?.take();
+    stopStandbyOnly();
+    manualStoppedRef.current = false;
     connectingRef.current = true;
     setError("");
     setLastTranscript(null);
@@ -361,7 +375,7 @@ export function useNativeVoice(opts: {
       if (!navigator.mediaDevices?.getUserMedia) {
         throw new Error("当前环境不支持麦克风采集");
       }
-      const stream = await navigator.mediaDevices.getUserMedia({
+      const stream = handoff?.stream ?? await navigator.mediaDevices.getUserMedia({
         audio: {
           echoCancellation: true,
           noiseSuppression: true,
@@ -374,6 +388,10 @@ export function useNativeVoice(opts: {
         return;
       }
       streamRef.current = stream;
+      if (handoff) {
+        audioCtxRef.current = handoff.ctx;
+        procRef.current = handoff.proc;
+      }
 
       const proto = window.location.protocol === "https:" ? "wss" : "ws";
       const ws = new WebSocket(`${proto}://${window.location.host}/ws/voice-live`);
@@ -386,6 +404,9 @@ export function useNativeVoice(opts: {
         setError(reason);
         onToastRef.current(reason);
       };
+      window.setTimeout(() => {
+        if (ws.readyState === WebSocket.CONNECTING) captureError("语音服务连接超时，请点击麦克风重新开启。");
+      }, 5000);
       ws.onopen = () => {
         if (unmountedRef.current || gen !== sessionGenRef.current || wsRef.current !== ws) { try { ws.close(); } catch {} return; }
         setConnecting(false);
@@ -395,7 +416,7 @@ export function useNativeVoice(opts: {
         setGateState(liveStatusRef.current?.settings?.engine === "gemini_live" ? "connecting" : "guarding");
         let ctx: AudioContext;
         try {
-          ctx = new AudioContext();
+          ctx = handoff?.ctx ?? new AudioContext();
           audioCtxRef.current = ctx;
           if (ctx.state === "suspended" || String(ctx.state) === "interrupted") {
             void ctx.resume().catch(() => captureError("音频采集暂停，请点击麦克风重新开启。"));
@@ -411,13 +432,18 @@ export function useNativeVoice(opts: {
         for (const track of stream.getTracks()) {
           track.onended = () => captureError("麦克风已断开，请重新选择输入设备。");
         }
-        const source = ctx.createMediaStreamSource(stream);
-        const proc = ctx.createScriptProcessor(2048, 1, 1);
+        const proc = handoff?.proc ?? ctx.createScriptProcessor(2048, 1, 1);
         procRef.current = proc;
 
         let accum: number[] = [];
         const targetSamples = 1600; // 100ms @ 16kHz
 
+        const sendPcm = (pcm16: Int16Array) => {
+          for (let i = 0; i < pcm16.length; i++) accum.push(pcm16[i]);
+          while (accum.length >= targetSamples && ws.readyState === WebSocket.OPEN) {
+            ws.send(new Int16Array(accum.splice(0, targetSamples)).buffer);
+          }
+        };
         proc.onaudioprocess = (ev) => {
           if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return;
           captured = true;
@@ -455,23 +481,18 @@ export function useNativeVoice(opts: {
             bargeFramesRef.current = 0;
           }
 
-          const pcm16 = downsampleTo16kInt16(input, ctx.sampleRate);
-          for (let i = 0; i < pcm16.length; i++) accum.push(pcm16[i]);
-          while (accum.length >= targetSamples) {
-            const slice = new Int16Array(accum.slice(0, targetSamples));
-            accum = accum.slice(targetSamples);
-            try {
-              wsRef.current.send(slice.buffer);
-            } catch {}
-          }
+          try { sendPcm(downsampleTo16kInt16(input, ctx.sampleRate)); }
+          catch { captureError("麦克风数据发送失败，请重新开启语音。"); }
         };
 
-        source.connect(proc);
-        // Silent sink so ScriptProcessor ticks without echoing raw mic to speakers
-        const gain = ctx.createGain();
-        gain.gain.value = 0;
-        proc.connect(gain);
-        gain.connect(ctx.destination);
+        if (!handoff) {
+          const source = ctx.createMediaStreamSource(stream);
+          const gain = ctx.createGain();
+          gain.gain.value = 0;
+          source.connect(proc);
+          proc.connect(gain);
+          gain.connect(ctx.destination);
+        }
         const pendingCmd = pendingWakeCmdRef.current.trim();
         pendingWakeCmdRef.current = "";
         if (pendingCmd) beginTurn();
@@ -479,6 +500,10 @@ export function useNativeVoice(opts: {
         // before the first audio frame, including when a session starts by tapping.
         ws.send(JSON.stringify({ type: "voice_awake", text: pendingCmd }));
         if (pttDown.current) ws.send(JSON.stringify({ type: "ptt_start" }));
+        if (handoff && !suppressedRef.current && liveStatusRef.current?.settings?.listenMode !== "push_to_talk") {
+          for (const part of handoff.pending) sendPcm(part);
+          handoff.pending.length = 0;
+        }
         onStatusRefreshRef.current();
       };
 
@@ -493,6 +518,17 @@ export function useNativeVoice(opts: {
             setGateState(String(msg.gateState || "guarding"));
             setHotRemainingSec(Number(msg.hotRemainingSec || 0));
           } else if (msg.type === "hot_window_closed") {
+            liveInputBufRef.current = "";
+            aiTurnDoneRef.current = true;
+            aiStreamingRef.current = false;
+            setAiStreaming(false);
+            finishTurn();
+            if (msg.reason === "bystander_voiceprint_detected") {
+              stopPlayback();
+              setAiTranscript("");
+              setLastTranscript(null);
+              setError("声纹未匹配，已停止实时对话。请在灵动岛重录声纹。");
+            }
             setConnectedModel("");
             setGateState("guarding");
             setHotRemainingSec(0);
@@ -503,13 +539,23 @@ export function useNativeVoice(opts: {
               setAiTranscript("");
               setLastTranscript(null);
             } else if (!msg.discarded) beginTurn();
+            else { finishTurn(); setError("语音太短，没听清，请再说一次。"); }
+          } else if (msg.type === "recognized" && msg.text) {
+            setLastTranscript({ speaker: "owner", at: Date.now() / 1000, text: String(msg.text) });
           } else if (msg.type === "transcript") {
             const incoming = String(msg.text || "");
+            const startOfLiveInput = msg.liveInput && (!msg.append || !liveInputBufRef.current);
             liveInputBufRef.current = (msg.append && (msg as any).liveInput ? liveInputBufRef.current + incoming : incoming).slice(-60);
             // Only the backend executes actions. Partial cloud transcripts and
             // bystander speech must not issue duplicate or unconfirmed UI commands.
             if (msg.decision === "ignore" || msg.speaker === "other") {
               finishTurn();
+              if (msg.speaker === "other") {
+                setLastTranscript(null);
+                setError("声纹未匹配，未执行指令。请在灵动岛重录声纹。");
+              } else if (msg.gateSource !== "wake_standby") {
+                setLastTranscript({ ...msg, text: incoming + " · 未识别为指令" });
+              }
               return;
             }
             setError("");
@@ -520,7 +566,10 @@ export function useNativeVoice(opts: {
               void enterSleepRef.current("voice_sleep_word");
               return;
             }
-            if (msg.append && (msg as any).liveInput) {
+            if (startOfLiveInput) {
+              setAiTranscript("");
+              setLastTranscript(msg);
+            } else if (msg.append && msg.liveInput) {
               setLastTranscript((prev) =>
                 prev && (prev as any).liveInput
                   ? { ...prev, ...msg, text: `${prev.text || ""}${incoming}` }
@@ -574,6 +623,7 @@ export function useNativeVoice(opts: {
             aiTurnDoneRef.current = true;
             aiStreamingRef.current = false;
             setAiStreaming(false);
+            finishTurn();
             stopPlayback();
           } else if (msg.type === "gemini_live_connected") {
             setConnectedModel(String(msg.model || ""));
@@ -600,9 +650,9 @@ export function useNativeVoice(opts: {
           } else if (msg.type === "asr_empty") {
             turnStart.current = null;
             setWaitingForReply(false);
-            if (!msg.error) return;
-            setError(String(msg.error));
-            onToastRef.current(String(msg.error));
+            setVadSpeaking(false);
+            setError(String(msg.error || "没听清，请再说一次。"));
+            onToastRef.current(String(msg.error || "没听清，请再说一次。"));
           } else if (msg.type === "error" && (msg.message || msg.error)) {
             const em = String(msg.message || msg.error);
             finishTurn();
@@ -642,17 +692,18 @@ export function useNativeVoice(opts: {
       onToastRef.current(`开启麦克风失败：${msg}`);
       stop();
     }
-  }, [beginTurn, finishTurn, playMp3Base64, playPcm24Base64, stop, stopActiveOnly, stopPlayback]);
+  }, [micReserved, beginTurn, finishTurn, playMp3Base64, playPcm24Base64, stop, stopActiveOnly, stopPlayback]);
 
   const wakeNow = useCallback(async (initialCmd?: string) => {
-    stopStandbyOnly(); manualStoppedRef.current = false;
+    if (suppressedRef.current) return;
+    manualStoppedRef.current = false;
     if (liveStatusRef.current?.settings?.wakeChimeEnabled !== false) playSiriChime("wake");
     pendingWakeCmdRef.current = (initialCmd || "").trim();
     await start();
-  }, [start, stopStandbyOnly]);
+  }, [start]);
 
   const startStandby = useCallback(async () => {
-    if (unmountedRef.current || standbyRef.current || activeRef.current || connectingRef.current || liveStatusRef.current?.yieldedToExternal) return;
+    if (unmountedRef.current || standbyRef.current || activeRef.current || connectingRef.current || suppressedRef.current) return;
     manualStoppedRef.current = false;
     setError("");
     const generation = ++standbyId.current;
@@ -753,7 +804,7 @@ export function useNativeVoice(opts: {
   }, [liveStatus?.settings?.wakeWordEnabled, active, connecting, standby, enterSleep, wakeNow, startStandby, start, stop]);
 
   useEffect(() => {
-    if (manualStoppedRef.current || !liveStatus || liveStatus.yieldedToExternal || active || connecting || standby) return;
+    if (manualStoppedRef.current || !liveStatus || suppressedRef.current || active || connecting || standby) return;
     if (liveStatus.settings?.wakeWordEnabled !== false) {
       autoStartedRef.current = true;
       startStandbyRef.current().catch(() => {});
@@ -762,7 +813,7 @@ export function useNativeVoice(opts: {
     if (autoStartedRef.current || !liveStatus.settings?.hasGeminiKey) return;
     autoStartedRef.current = true;
     start().catch(() => {});
-  }, [liveStatus?.settings?.hasGeminiKey, liveStatus?.settings?.wakeWordEnabled, liveStatus?.yieldedToExternal, active, connecting, standby, start]);
+  }, [micReserved, liveStatus?.settings?.hasGeminiKey, liveStatus?.settings?.wakeWordEnabled, liveStatus?.yieldedToExternal, active, connecting, standby, start]);
 
   // Global Alt+Space hotkey (Push-To-Talk when in push_to_talk mode, quick toggle when inactive)
   useEffect(() => {
@@ -802,11 +853,15 @@ export function useNativeVoice(opts: {
 
   // 5-second Owner Voiceprint Enrollment directly from WebView2 microphone!
   const enrollVoiceprint5s = useCallback(async () => {
-    if (enrollingSec > 0) return;
+    if (enrollingSec > 0 || suppressedRef.current) return;
     if (!liveStatus?.models?.speakerModelReady) {
       onToast("请先点击「下载本地语音模型」下载 3D-Speaker 声纹模型（28MB）");
       return;
     }
+    suppressedRef.current = true;
+    setRecordingProfile(true);
+    stopStandbyOnly();
+    stopActiveOnly();
     let recStream: MediaStream | null = null;
     let recCtx: AudioContext | null = null;
     try {
@@ -814,6 +869,7 @@ export function useNativeVoice(opts: {
         audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 },
       });
       recCtx = new AudioContext();
+      if (recCtx.state === "suspended") await recCtx.resume();
       const src = recCtx.createMediaStreamSource(recStream);
       const proc = recCtx.createScriptProcessor(2048, 1, 1);
       const chunks: Int16Array[] = [];
@@ -856,13 +912,14 @@ export function useNativeVoice(opts: {
       try {
         recCtx?.close();
       } catch {}
+      setRecordingProfile(false);
       recStream?.getTracks().forEach((t) => {
         try {
           t.stop();
         } catch {}
       });
     }
-  }, [enrollingSec, liveStatus?.models?.speakerModelReady, onStatusRefresh, onToast]);
+  }, [enrollingSec, liveStatus?.models?.speakerModelReady, onStatusRefresh, onToast, stopActiveOnly, stopStandbyOnly]);
 
   const bargeIn = useCallback(() => {
     aiStreamingRef.current = false;

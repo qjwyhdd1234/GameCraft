@@ -2,8 +2,8 @@ import { concatInt16 } from "./onboardingMic";
 
 export type WakePresetId = "jarvi" | "steve" | "gamecraft";
 export const WAKE_WORD_PRESETS: Record<WakePresetId, { label: string; short: string; words: string[] }> = {
-  jarvi: { label: "贾维 · Jarvi", short: "贾维 / Jarvi", words: ["贾维", "嘿贾维", "你好贾维", "Jarvi", "Hey Jarvi", "Hi Jarvi"] },
-  steve: { label: "史蒂夫 · Steve", short: "史蒂夫 / Steve", words: ["史蒂夫", "嘿史蒂夫", "你好史蒂夫", "Steve", "Hey Steve", "Hi Steve"] },
+  jarvi: { label: "贾维 · Jarvi", short: "贾维", words: ["贾维", "嘿贾维", "你好贾维", "Jarvi", "Hey Jarvi", "Hi Jarvi"] },
+  steve: { label: "史蒂夫 · Steve", short: "史蒂夫", words: ["史蒂夫", "嘿史蒂夫", "你好史蒂夫", "Steve", "Hey Steve", "Hi Steve"] },
   gamecraft: { label: "GameCraft", short: "GameCraft", words: ["GameCraft", "嘿GameCraft", "Hey GameCraft", "Hi GameCraft", "Game Craft"] },
 };
 export const DEFAULT_WAKE_WORDS = WAKE_WORD_PRESETS.jarvi.words;
@@ -11,7 +11,7 @@ const WAKE_HOMOPHONE_MAP: Record<string, string[]> = {
   "贾维": ["佳维", "家维", "嘉维", "加维", "甲维", "假维", "贾威", "贾伟", "贾卫", "贾唯", "贾微", "贾为"],
   "jarvi": ["jarvy", "jarvee", "jarvie", "javi", "jarvis"],
   "史蒂夫": ["斯蒂夫", "史提夫", "施蒂夫", "史地夫", "世蒂夫", "师蒂夫", "史蒂芙", "斯蒂芙"],
-  "steve": ["steev", "steeve"],
+  "steve": ["steev", "steeve", "stiv"],
 };
 const SLEEP_EXACT = new Set(["停", "停下", "停一下", "停止", "停吧", "停下来", "快停", "快停下", "先停", "先停下", "先停一下", "别说了", "别讲了", "别做了", "别弄了", "别动了", "先别说了", "可以停了", "打住", "住手", "住口", "暂停", "暂停一下", "取消", "算了", "闭嘴", "闭麦", "关麦", "好了", "好了好了", "行了", "行了行了", "可以了", "够了", "退下", "退下吧", "下去吧", "拜拜", "再见", "休息", "休息吧", "先休息", "先这样", "先这样吧", "就这样", "就这样吧", "不用了", "不需要了", "没事了", "没别的事了", "回去吧", "待机", "回待机", "休眠", "关闭语音", "关掉语音", "停止聆听", "停止监听", "结束对话", "结束语音", "晚安", "stop", "stopit", "stopnow", "stoplistening", "halt", "pause", "cancel", "abort", "quit", "exit", "shutup", "quiet", "silence", "enough", "thatsenough", "alldone", "done", "nevermind", "nvm", "dismiss", "standby", "sleep", "gotosleep", "rest", "bye", "byebye", "goodbye", "seeya", "goodnight"]);
 const SLEEP_SUFFIXES: string[] = ["停下", "停一下", "停止", "停吧", "停下来", "别说了", "别讲了", "别做了", "打住", "住手", "暂停", "取消", "算了", "闭嘴", "闭麦", "关麦", "退下", "拜拜", "再见", "休息吧", "先这样", "关闭语音", "关掉语音", "停止聆听", "停止监听", "结束对话", "不用了", "没事了", "回去吧", "回待机", "休眠", "stop", "stopnow", "stoplistening", "cancel", "pause", "sleep", "standby", "dismiss", "bye", "goodbye", "nevermind"];
@@ -24,8 +24,20 @@ export function matchClientWakeWord(text: string, wakeWords?: string[]): { match
   const raw = (text || "").trim();
   if (!raw) return null;
   const list = (wakeWords && wakeWords.length ? wakeWords : DEFAULT_WAKE_WORDS).map((w) => w.trim()).filter(Boolean);
+  if (list.includes("史蒂夫") || list.includes("Steve")) {
+    if (!list.includes("Hey Steve")) list.push("Hey Steve");
+    const joined = raw.match(/^hey[\s,，]*(?:te|stiv|stee?v)[\s,，。!！]*(?=请|帮我|打开|关闭|切换|把界面|你能听|能听)/i);
+    if (joined) return { matched: "Hey Steve", remainder: raw.slice(joined[0].length).trim() };
+  }
+  if ((list.includes("贾维") || list.includes("甲鱼")) &&
+      /^(?:嘿|黑|你好|hey)?(?:甲ia鱼|[甲贾驾][鱼余于]|驾驭|[jx]iayuu?)$/.test(normWakeText(raw))) {
+    return { matched: list.includes("甲鱼") ? "甲鱼" : "贾维", remainder: "" };
+  }
   if (list.includes("贾维")) {
-    const alias = raw.match(/^(?:嘿|黑|你好)?[\s,，]*(?:假为|甲为|佳为|嘉为|家为)[\s,，。!！]*(?=请|帮我|打开|关闭|切换|看看|展开|进入|调出)/);
+    if (/^(?:(?:嘿|黑|你好|hey)?(?:jiawei|xiawei)|(?:嘿|黑|你好|hey)(?:假为|甲为|佳为|嘉为|家为))$/.test(normWakeText(raw))) {
+      return { matched: "贾维", remainder: "" };
+    }
+    const alias = raw.match(/^(?:嘿|黑|你好)?[\s,，]*(?:假为|甲为|佳为|嘉为|家为|甲鱼|贾鱼|驾驭)[\s,，。!！]*(?=请|帮我|打开|关闭|切换|看看|展开|进入|调出|把界面|能听|你能听)/);
     if (alias) return { matched: "贾维", remainder: raw.slice(alias[0].length).trim() };
   }
   const cands: Array<{ nw: string; orig: string }> = [];
@@ -96,7 +108,7 @@ export function formatMicError(e: any): string {
   const name = String(e?.name || "");
   const low = raw.toLowerCase();
   if (low.includes("permission denied by system") || (name === "NotAllowedError" && low.includes("system")))
-    return "系统已禁止麦克风访问（请在 Windows 设置 → 隐私和安全性 → 麦克风中开启）";
+    return "系统已禁止麦克风访问（请在系统隐私设置中允许 GameCraft 使用麦克风）";
   if (name === "NotAllowedError" || name === "PermissionDeniedError" || low.includes("permission denied"))
     return "麦克风权限被拒绝，请在系统隐私设置中允许应用访问麦克风";
   if (name === "NotFoundError" || name === "DevicesNotFoundError")
@@ -106,7 +118,16 @@ export function formatMicError(e: any): string {
   return raw;
 }
 
-export interface StandbyHandle { stop: () => void; }
+export interface WakeCapture {
+  ctx: AudioContext;
+  stream: MediaStream;
+  proc: ScriptProcessorNode;
+  pending: Int16Array[];
+}
+export interface StandbyHandle {
+  stop: () => void;
+  take: () => WakeCapture | undefined;
+}
 
 export async function createStandbyListener(opts: {
   getWakeWords: () => string[];
@@ -132,6 +153,14 @@ export async function createStandbyListener(opts: {
   let probeTimer: ReturnType<typeof setTimeout> | undefined;
   let queued: Int16Array | undefined;
   let chunks: Int16Array[] = [];
+  // Only keep samples *after* the candidate wake clip. Never replay a command
+  // already carried by the text remainder, or unrelated pre-wake audio.
+  let afterProbe: Int16Array[] = [];
+  let afterQueued: Int16Array[] = [];
+  function appendTail(tail: Int16Array[], samples: Int16Array) {
+    tail.push(samples);
+    if (tail.length > Math.ceil(48000 / samples.length)) tail.shift();
+  }
   let lastError = "", lastErrorAt = 0;
 
   function stopRecognition() {
@@ -140,6 +169,20 @@ export async function createStandbyListener(opts: {
     recog = null;
     rec.onresult = rec.onend = rec.onerror = null;
     try { rec.abort ? rec.abort() : rec.stop(); } catch {}
+  }
+
+  function take(): WakeCapture | undefined {
+    if (!alive || !ctx || !proc) return;
+    alive = false;
+    stopRecognition();
+    clearTimeout(probeTimer);
+    request?.abort();
+    const pending = request ? afterProbe : [];
+    queued = undefined;
+    chunks = [];
+    const rate = ctx.sampleRate;
+    proc.onaudioprocess = ev => appendTail(pending, opts.downsample(ev.inputBuffer.getChannelData(0), rate));
+    return { ctx, stream, proc, pending };
   }
 
   function stop() {
@@ -162,8 +205,8 @@ export async function createStandbyListener(opts: {
 
   function wake(remainder: string) {
     if (!alive) return;
-    stop();
-    opts.onWake(remainder);
+    // The session may take ownership synchronously. Otherwise release everything.
+    try { opts.onWake(remainder); } finally { stop(); }
   }
 
   function report(message: string) {
@@ -174,9 +217,10 @@ export async function createStandbyListener(opts: {
     opts.onError?.(message);
   }
 
-  async function probe(pcm: Int16Array) {
+  async function probe(pcm: Int16Array, tail: Int16Array[] = []) {
     // Keep capturing during recognition, with only one pending utterance.
-    if (request) { queued = pcm; return; }
+    if (request) { queued = pcm; afterQueued = []; return; }
+    afterProbe = tail;
     const controller = request = new AbortController();
     probeTimer = setTimeout(() => {
       controller.abort();
@@ -205,7 +249,7 @@ export async function createStandbyListener(opts: {
       request = undefined;
       const next = queued;
       queued = undefined;
-      if (alive && next) void probe(next);
+      if (alive && next) void probe(next, afterQueued);
     }
   }
 
@@ -241,7 +285,10 @@ export async function createStandbyListener(opts: {
         if (!alive) return;
       }
       const frameMs = input.length / rate * 1000;
-      chunks.push(opts.downsample(input, rate));
+      const samples = opts.downsample(input, rate);
+      if (request) appendTail(afterProbe, samples);
+      if (queued) appendTail(afterQueued, samples);
+      chunks.push(samples);
       if (rms >= 0.007) {
         speechMs += frameMs;
         silenceMs = 0;
@@ -297,5 +344,5 @@ export async function createStandbyListener(opts: {
       }
     } catch { stopRecognition(); }
   }
-  return { stop };
+  return { stop, take };
 }

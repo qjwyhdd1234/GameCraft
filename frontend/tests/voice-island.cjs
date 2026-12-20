@@ -125,7 +125,36 @@ async function run() {
     await tracks('initial', 'standby');
     await page.locator('.di-mic-btn').click();
     await page.waitForFunction(() => controller.active);
-    await tracks('wake', 'active');
+    await tracks('wake', 'active', 1);
+    await page.evaluate(() => {
+      socket.receive({ type: 'vad', speaking: false });
+      socket.receive({ type: 'asr_empty', reason: 'voiceprint', error: '声纹未匹配，未执行指令。' });
+    });
+    const compact = page.locator('.di-vc-body');
+    await compact.filter({ hasText: '声纹未匹配' }).waitFor();
+    check('voiceprint rejection clears pending turn', await page.evaluate(() => !controller.waitingForReply));
+    await page.evaluate(() => {
+      socket.receive({ type: 'vad', speaking: true });
+      socket.receive({ type: 'vad', speaking: false });
+      socket.receive({ type: 'recognized', text: '能听到吗' });
+    });
+    await compact.filter({ hasText: '能听到吗' }).waitFor();
+    check('retry shows recognized speech', !(await compact.innerText()).includes('声纹未匹配'));
+    await page.evaluate(() => socket.receive({ type: 'reply', spokenSummary: '能听到。' }));
+    await compact.filter({ hasText: '能听到。' }).waitFor();
+    await page.evaluate(() => {
+      socket.receive({ type: 'transcript', text: '把界面', liveInput: true, append: true, decision: 'execute' });
+      socket.receive({ type: 'transcript', text: '切成暗色', liveInput: true, append: true, decision: 'execute' });
+    });
+    await compact.filter({ hasText: '把界面切成暗色' }).waitFor();
+    check('Live input replaces previous answer', !(await compact.innerText()).includes('能听到。'));
+    await page.evaluate(() => {
+      socket.receive({ type: 'ai_transcript', text: '好的' });
+      socket.receive({ type: 'hot_window_closed', reason: 'bystander_voiceprint_detected' });
+    });
+    await compact.filter({ hasText: '声纹未匹配' }).waitFor();
+    check('Live voiceprint rejection stops pending response',
+      await page.evaluate(() => !controller.aiStreaming && !controller.waitingForReply));
 
     for (const [name, props] of Object.entries({
       plain: {}, diff: { diff: 1 }, voice: { approval: 'voice' }, mcp: { approval: 'mcp' },

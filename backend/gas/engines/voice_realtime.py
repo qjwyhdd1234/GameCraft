@@ -113,9 +113,11 @@ def parse_onboarding_intent(text: str, *, phase: str = "pick_name", expected_nam
     is_next = bool(nt and (nt in _ONB_NEXT or any(k in nt for k in ("下一步","跳过","继续","进入工作台"))))
     wake_matched = False
     if expected_name and raw:
-        exp_cands = next((list(w) for p, w in WAKE_WORD_PRESETS.items() if expected_name.lower() == p or expected_name in w), [expected_name])
-        ne = _norm_wake_text(expected_name)
-        wake_matched = bool(match_wake_word(raw, exp_cands) or (ne and (ne in nt or (nt in ne and len(nt) >= 2))))
+        # Accept either variant, including the bilingual labels sent by older clients.
+        variants = [v.strip().lower() for v in expected_name.split(" / ")]
+        expected = next((words for pid, words in WAKE_WORD_PRESETS.items()
+                         if any(v == pid or v in {w.lower() for w in words} for v in variants)), [expected_name])
+        wake_matched = bool(match_wake_word(raw, expected))
     extracted, reject_reason = ("", "")
     if phase == "pick_name" and raw and not matched_preset and not is_confirm and not is_retry and not is_next:
         extracted, reject_reason = extract_custom_wake_word(raw)
@@ -134,7 +136,7 @@ _WAKE_HOMOPHONE_MAP: dict[str, tuple[str, ...]] = {
     "贾维": ("佳维", "家维", "嘉维", "加维", "甲维", "假维", "贾威", "贾伟", "贾卫", "贾唯", "贾微", "贾为"),
     "jarvi": ("jarvy", "jarvee", "jarvie", "javi", "jarvis"),
     "史蒂夫": ("斯蒂夫", "史提夫", "施蒂夫", "史地夫", "世蒂夫", "师蒂夫", "史蒂芙", "斯蒂芙"),
-    "steve": ("steev", "steeve"),
+    "steve": ("steev", "steeve", "stiv"),
 }
 _SLEEP_EXACT_WORDS = set(["停", "停下", "停一下", "停止", "停吧", "停下来", "快停", "快停下", "先停", "先停下", "先停一下", "别说了", "别讲了", "别做了", "别弄了", "别动了", "先别说了", "可以停了", "打住", "住手", "住口", "暂停", "暂停一下", "取消", "算了", "闭嘴", "闭麦", "关麦", "好了", "好了好了", "行了", "行了行了", "可以了", "够了", "退下", "退下吧", "下去吧", "拜拜", "再见", "休息", "休息吧", "先休息", "先这样", "先这样吧", "就这样", "就这样吧", "不用了", "不需要了", "没事了", "没别的事了", "回去吧", "待机", "回待机", "休眠", "关闭语音", "关掉语音", "停止聆听", "停止监听", "结束对话", "结束语音", "晚安", "stop", "stopit", "stopnow", "stoplistening", "halt", "pause", "cancel", "abort", "quit", "exit", "shutup", "quiet", "silence", "enough", "thatsenough", "alldone", "done", "nevermind", "nvm", "dismiss", "standby", "sleep", "gotosleep", "rest", "bye", "byebye", "goodbye", "seeya", "goodnight"])
 _SLEEP_SUFFIXES = tuple(["停下", "停一下", "停止", "停吧", "停下来", "别说了", "别讲了", "别做了", "打住", "住手", "暂停", "取消", "算了", "闭嘴", "闭麦", "关麦", "退下", "拜拜", "再见", "休息吧", "先这样", "关闭语音", "关掉语音", "停止聆听", "停止监听", "结束对话", "不用了", "没事了", "回去吧", "回待机", "休眠", "stop", "stopnow", "stoplistening", "cancel", "pause", "sleep", "standby", "dismiss", "bye", "goodbye", "nevermind"])
@@ -149,8 +151,24 @@ def match_wake_word(text: str, wake_words: list[str] | None = None) -> tuple[str
     words = [str(w).strip() for w in (wake_words or DEFAULT_WAKE_WORDS) if str(w).strip()] or list(DEFAULT_WAKE_WORDS)
     # SenseVoice may transcribe “嘿贾维” as “黑甲为”. Ambiguous syllables
     # require an explicit action, and must respect the selected wake name.
+    if "史蒂夫" in words or "Steve" in words:
+        if "Hey Steve" not in words:
+            words.append("Hey Steve")
+        # A clipped English wake before Chinese speech must have an explicit command.
+        joined = re.match(r"^hey[\s,，]*(?:te|stiv|stee?v)[\s,，。!！]*(?=请|帮我|打开|关闭|切换|把界面|你能听|能听)", raw, re.I)
+        if joined:
+            return ("Hey Steve", raw[joined.end():].strip())
+    # Short Chinese names can be decoded as pinyin or mixed script. Limit
+    # these aliases to a complete greeting, never a fragment in ordinary speech.
+    if "贾维" in words or "甲鱼" in words:
+        if re.fullmatch(r"(?:嘿|黑|你好|hey)?(?:甲ia鱼|[甲贾驾][鱼余于]|驾驭|[jx]iayuu?)", _norm_wake_text(raw)):
+            return ("甲鱼" if "甲鱼" in words else "贾维", "")
     if "贾维" in words:
-        alias = re.match(r"^(?:嘿|黑|你好)?[\s,，]*(?:假为|甲为|佳为|嘉为|家为)[\s,，。!！]*(?=请|帮我|打开|关闭|切换|看看|展开|进入|调出)", raw)
+        if re.fullmatch(r"(?:嘿|黑|你好|hey)?(?:jiawei|xiawei)", _norm_wake_text(raw)):
+            return ("贾维", "")
+        if re.fullmatch(r"(?:嘿|黑|你好|hey)(?:假为|甲为|佳为|嘉为|家为)", _norm_wake_text(raw)):
+            return ("贾维", "")
+        alias = re.match(r"^(?:嘿|黑|你好)?[\s,，]*(?:假为|甲为|佳为|嘉为|家为|甲鱼|贾鱼|驾驭)[\s,，。!！]*(?=请|帮我|打开|关闭|切换|看看|展开|进入|调出|把界面|能听|你能听)", raw)
         if alias:
             return ("贾维", raw[alias.end():].strip())
     cands: list[tuple[str, str]] = []
@@ -252,6 +270,17 @@ _TUNE_RE = re.compile(
     re.IGNORECASE,
 )
 _VIEW_RE = re.compile(r"(切到画布|看画布|切到实机|看实机|抓拍|拍一张|前后对比|show canvas|show studio|capture)", re.IGNORECASE)
+_HEARING_RE = re.compile(
+    r"(?:喂|你好|在吗)?(?:你|现在|你现在)?(?:能不能|可以|能|有没(?:有)?|还(?:能)?|是否能)?"
+    r"听(?:得|的)?(?:到|见|清楚|清)(?:我(?:的声音|的?话|在?说(?:的)?话|说的)?|声音)?(?:了|的)?(?:吗|嘛|么|没|没有)|"
+    r"canyouhearme(?:now)?", re.I,
+)
+
+
+def _hearing_check(text: str) -> bool:
+    return bool(_HEARING_RE.fullmatch(_norm_wake_text(text)))
+
+
 _CAPABILITY_RE = re.compile(
     r"(你能做什么|你可以做什么|能干什么|能干嘛|有什么功能|怎么用|你是谁|介绍一下|帮我介绍|what can you do|who are you|help me)",
     re.IGNORECASE,
@@ -324,6 +353,26 @@ def _rms_energy(pcm_bytes: bytes) -> float:
         return 0.0
     samples = np.frombuffer(pcm_bytes, dtype=np.int16).astype(np.float32) / 32768.0
     return float(math.sqrt(float(np.mean(samples * samples)) + 1e-12))
+
+
+def _prepare_speech(pcm: bytes) -> tuple[bytes, int]:
+    """Trim quiet edges and apply bounded gain. Count 20 ms of voiced audio per block."""
+    if len(pcm) < 640 or len(pcm) % 2:
+        return b"", 0
+    x = _pcm16_to_float32(pcm)
+    blocks = x[:len(x) // 320 * 320].reshape(-1, 320)
+    levels = np.sqrt(np.mean(blocks ** 2, axis=1))
+    voiced = np.flatnonzero(levels >= max(0.0025, float(levels.max()) * 0.06))
+    if not len(voiced):
+        return b"", 0
+    x = x[max(0, int(voiced[0]) - 5) * 320:(int(voiced[-1]) + 6) * 320]
+    peak = float(np.max(np.abs(x)))
+    gain = min(10.0, max(1.0, 0.65 / max(peak, 1e-6)))
+    return (x * (32768 * gain)).clip(-32768, 32767).astype("<i2").tobytes(), len(voiced) * 20
+
+
+_VOICEPRINT_MISS = "声纹未匹配，未执行指令。请在灵动岛重新录入 5 秒声纹。"
+_UNCLEAR = "没听清，请靠近麦克风再说一次。"
 
 
 def _cosine_sim(a: list[float] | np.ndarray, b: list[float] | np.ndarray) -> float:
@@ -756,15 +805,28 @@ class VoiceRealtimeEngine:
                 "ok": False,
                 "error": "尚未下载本地 3D-Speaker 声纹模型，请先点击「下载本地语音模型」后再录入 5 秒声纹。",
             }
-        emb = await asyncio.to_thread(self._compute_embedding_sync, pcm_bytes)
+        trimmed, voiced_ms = _prepare_speech(pcm_bytes)
+        if voiced_ms < 1600 or len(trimmed) < 64000:
+            return {"ok": False, "error": "有效人声不足，请连续说两句完整的话，避免仅喊名字。"}
+        if not (await asyncio.to_thread(self._transcribe_local_sync, trimmed))[0]:
+            return {"ok": False, "error": "没有识别到清晰语音，原有声纹已保留，请重新录入。"}
+        emb = await asyncio.to_thread(self._compute_embedding_sync, trimmed)
         if not emb:
             return {"ok": False, "error": "录音太短或未检测到清晰人声，请靠近麦克风正常说 3~5 秒。"}
+        # Keep both the previous file and the running verifier intact on failure.
+        tmp = VOICEPRINT_PATH.with_name(f".{VOICEPRINT_PATH.name}.{uuid.uuid4().hex}.tmp")
+        try:
+            VOICEPRINT_PATH.parent.mkdir(parents=True, exist_ok=True)
+            tmp.write_text(json.dumps({"embedding": emb, "enrolledAt": int(time.time()), "dim": len(emb)}), encoding="utf-8")
+            tmp.replace(VOICEPRINT_PATH)
+        except OSError:
+            return {"ok": False, "error": "声纹保存失败，请检查磁盘空间和写入权限。"}
+        finally:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
         self._owner_embedding = emb
-        VOICEPRINT_PATH.parent.mkdir(parents=True, exist_ok=True)
-        VOICEPRINT_PATH.write_text(
-            json.dumps({"embedding": emb, "enrolledAt": int(time.time()), "dim": len(emb)}, ensure_ascii=False),
-            encoding="utf-8",
-        )
         await self._emit_ui({"type": "voice_live_status", "live": self.status()})
         return {"ok": True, "dim": len(emb), "spokenSummary": "主人声纹已录入锁定，现在起闲聊和手机外放都会自动区分。"}
 
@@ -781,9 +843,12 @@ class VoiceRealtimeEngine:
         """Return `(speaker_label, similarity)` where speaker_label is `'owner'` or `'other'`."""
         if not self._owner_embedding:
             return ("owner", 1.0)
-        emb = await asyncio.to_thread(self._compute_embedding_sync, pcm_bytes)
+        trimmed, voiced_ms = _prepare_speech(pcm_bytes)
+        if voiced_ms < 120:
+            return ("unknown", 0.0)
+        emb = await asyncio.to_thread(self._compute_embedding_sync, trimmed)
         if not emb:
-            return ("owner", 0.5)
+            return ("unknown", 0.0)
         sim = _cosine_sim(emb, self._owner_embedding)
         thresh = float(self.get_settings().get("voiceprintThreshold", 0.44))
         return ("owner" if sim >= thresh else "other", round(sim, 3))
@@ -815,16 +880,18 @@ class VoiceRealtimeEngine:
         # Feed trailing silence as well so Silero can reset between utterances.
         vad = self._ensure_silero_vad()
         if vad is None:
-            return rms >= 0.016
+            return rms >= 0.007
         try:
             samples = _pcm16_to_float32(pcm_bytes)
+            if 0.001 <= rms < 0.035:
+                samples = np.clip(samples * min(8.0, 0.035 / rms), -1.0, 1.0)
             vad.accept_waveform(samples.tolist())
             detected = bool(vad.is_speech_detected())
             while not vad.empty():
                 vad.pop()
-            return detected and rms >= 0.008
+            return detected and rms >= 0.0025
         except Exception:
-            return rms >= 0.016
+            return rms >= 0.007
 
     def _ensure_sensevoice(self) -> Any:
         with self._asr_lock:
@@ -855,7 +922,10 @@ class VoiceRealtimeEngine:
         rec = self._ensure_sensevoice()
         if rec is None:
             return ("", "")
-        samples = _pcm16_to_float32(pcm_bytes)
+        trimmed, _ = _prepare_speech(pcm_bytes)
+        if not trimmed:
+            return ("", "")
+        samples = _pcm16_to_float32(trimmed)
         stream = rec.create_stream()
         stream.accept_waveform(16000, samples.tolist())
         rec.decode_stream(stream)
@@ -980,6 +1050,9 @@ class VoiceRealtimeEngine:
             return {"decision": "ignore", "confidence": 1.0, "route": "observe", "choice": "none"}
 
         now = time.time()
+        if _hearing_check(text):
+            return {"decision": "execute", "confidence": 1.0, "route": "hearing_check",
+                    "choice": "none", "source": "local_audio_check"}
         # Instant hot-path for pending silent suggestion affirmation ("嗯 / 调吧")
         if self._active_suggestion and (now - float(self._active_suggestion.get("createdAt") or 0)) <= 7.5:
             if _AFFIRM_RE.match(text):
@@ -1162,6 +1235,8 @@ class VoiceRealtimeEngine:
         utterance: str,
         gate_verdict: dict[str, Any],
     ) -> dict[str, Any]:
+        if _hearing_check(utterance):
+            return {"ok": True, "mode": "sync", "spokenSummary": "能听到，你说的话我收到了。"}
         route = str(gate_verdict.get("route") or "explore_intent")
         choice = str(gate_verdict.get("choice") or "none")
         text = utterance.strip()
@@ -1460,6 +1535,10 @@ class VoiceRealtimeEngine:
         text, _, backend = await self.transcribe_pcm(pcm16, allow_cloud_fallback=allow_fb)
         clean = (text or "").strip()
         wm = match_wake_word(clean, self.get_settings().get("wakeWords")) if clean else None
+        if wm and wm[1] and getattr(self, "_owner_embedding", None):
+            speaker, _ = await self.identify_speaker(pcm16)
+            if speaker != "owner":
+                return {"ok": False, "woke": False, "error": _VOICEPRINT_MISS}
         if not clean and self._last_asr_error:
             return {"ok": False, "woke": False, "error": self._last_asr_error, "asrBackend": backend}
         return {"ok": True, "text": clean, "woke": bool(wm), "wakeWord": wm[0] if wm else "", "remainder": wm[1] if wm else "", "asrBackend": backend, "cloudFallback": allow_fb}
@@ -1469,6 +1548,8 @@ class VoiceRealtimeEngine:
             return {"ok": True, **parse_onboarding_intent("", phase=phase, expected_name=expected_name)}
         allow_fb = bool(self.get_settings().get("onboardingCloudFallback", False))
         text, _, backend = await self.transcribe_pcm(pcm16, allow_cloud_fallback=allow_fb)
+        if not text and self._last_asr_error:
+            return {"ok": False, "error": self._last_asr_error}
         return {"ok": True, "asrBackend": backend, "cloudFallback": allow_fb, **parse_onboarding_intent(text or "", phase=phase, expected_name=expected_name)}
 
     async def handle_live_websocket(self, websocket: Any) -> None:
@@ -1722,7 +1803,7 @@ class VoiceRealtimeEngine:
             return True
         if route == "refine_proposal" and choice != "none" and len(text) <= 18 and not _COMMIT_RE.search(text):
             return True
-        if route in ("capability_qa", "ui_control"):
+        if route in ("capability_qa", "ui_control", "hearing_check"):
             return True
         if route in ("refine_proposal", "explore_intent") and verdict.get("source") == "local_scene":
             return True
@@ -2464,6 +2545,7 @@ class VoiceRealtimeEngine:
                     await _send({"type": "sleep_triggered", "reason": "voice_sleep_word", "phrase": slp})
                     await _close_hot_live("voice_sleep_word")
                     return
+            await _send({"type": "recognized", "text": clean})
             verdict = await self.evaluate_ambient_gate(clean, emotion=emotion, force_addressed=force_addressed)
             decision = verdict["decision"]
             self._last_transcript["decision"] = decision
@@ -2522,14 +2604,14 @@ class VoiceRealtimeEngine:
                 await _send({"type": "yielded", "reason": "external_voice_active"})
                 return
             speaker, sim = await self.identify_speaker(raw)
-            if self._owner_embedding and speaker != "owner" and not force_addressed:
-                await _send({"type": "asr_empty"})
+            if speaker != "owner":
+                await _send({"type": "asr_empty", "reason": "voiceprint", "error": _VOICEPRINT_MISS})
                 return
             text, emotion, _ = await self.transcribe_pcm(raw)
             if text:
                 await _handle_guarded_utterance(text, speaker, sim, emotion, force_addressed, opening_pcm=raw)
             else:
-                await _send({"type": "asr_empty", "error": self._last_asr_error})
+                await _send({"type": "asr_empty", "error": self._last_asr_error or _UNCLEAR})
 
         hot_pre_roll: deque[bytes] = deque(maxlen=4)
         guard_pre_roll: deque[bytes] = deque(maxlen=4)
@@ -2567,7 +2649,7 @@ class VoiceRealtimeEngine:
                                         await _close_hot_live("bystander_voiceprint_detected")
                                         continue
                         now_m = time.monotonic()
-                        if rms >= 0.012:
+                        if rms >= 0.004:
                             chunks_to_send = list(hot_pre_roll) + [raw_bytes]
                             hot_pre_roll.clear()
                             hot_hangover_until = now_m + 0.55
@@ -2692,7 +2774,7 @@ class VoiceRealtimeEngine:
         async def _send(msg: dict[str, Any]) -> None:
             await websocket.send_json(msg)
 
-        pre_roll: deque[bytes] = deque(maxlen=2)
+        pre_roll: deque[bytes] = deque(maxlen=4)
 
         async def _flush_utterance(force_addressed: bool) -> None:
             nonlocal pcm_buf, in_speech, silence_frames, speech_frames
@@ -2708,13 +2790,17 @@ class VoiceRealtimeEngine:
                 return
 
             speaker, sim = await self.identify_speaker(raw)
+            if speaker != "owner":
+                await _send({"type": "asr_empty", "reason": "voiceprint", "error": _VOICEPRINT_MISS})
+                return
             text, emotion, asr_backend = await self.transcribe_pcm(raw)
             if not text:
-                await _send({"type": "asr_empty", "error": self._last_asr_error})
+                await _send({"type": "asr_empty", "error": self._last_asr_error or _UNCLEAR})
                 return
             if speaker == "owner" and settings.get("wakeWordEnabled", True) and match_sleep_word(text) and not _match_local_ui_control(text):
                 await _send({"type": "sleep_triggered", "reason": "voice_sleep_word"})
                 return
+            await _send({"type": "recognized", "text": text})
             await self.process_local_utterance(
                 text=text,
                 speaker=speaker,
@@ -2743,8 +2829,8 @@ class VoiceRealtimeEngine:
                             await _flush_utterance(force_addressed=True)
                     continue
 
-                # 100 ms PCM packets, two packets of pre-roll and 400 ms endpoint silence.
-                if rms >= 0.012:
+                # Same quiet-speech detector and pre-roll as fusion mode.
+                if self._is_speech_chunk(raw_bytes, rms):
                     if not in_speech:
                         for chunk in pre_roll:
                             pcm_buf.extend(chunk)
@@ -2859,7 +2945,7 @@ class VoiceRealtimeEngine:
                         if data.get("type") in ("voice_awake", "text_sim") and data.get("text"):
                             if self.voice_adapter.external_voice_active():
                                 continue
-                            if _match_local_ui_control(str(data["text"])):
+                            if _match_local_ui_control(str(data["text"])) or _hearing_check(str(data["text"])):
                                 await self.process_local_utterance(text=str(data["text"]), force_addressed=True, send_ws=_send)
                                 continue
                             sim_text = str(data["text"])

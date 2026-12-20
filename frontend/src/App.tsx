@@ -274,7 +274,10 @@ export default function App() {
     if (!creatorTab) setCreatorLive(null);
   }, [creatorTab]);
   const [showSplash, setShowSplash] = useState(true);
-  const [showOnboarding, setShowOnboarding] = useState(false);
+  const [showOnboarding, setShowOnboarding] = useState(() => {
+    try { return !localStorage.getItem("mycraft_onboarding_done_v1"); }
+    catch { return false; }
+  });
   const [splashKey, setSplashKey] = useState(0);
   const [splashFallbackReady, setSplashFallbackReady] = useState(false);
   useEffect(() => {
@@ -546,6 +549,7 @@ export default function App() {
   };
 
   const nativeVoice = useNativeVoice({
+    onboarding: showOnboarding,
     liveStatus: voiceLiveStatus,
     onStatusRefresh: () => {
       api.getVoiceLiveStatus().then(setVoiceLiveStatus).catch(() => {});
@@ -3521,7 +3525,9 @@ export default function App() {
           }}
           onOpenEvolutionConsole={() => { setShowSettings(false); setShowEvolutionConsole(true); }}
           onToast={showToast}
-          onComplete={() => setShowOnboarding(false)}
+          onComplete={() => {
+            void api.getVoiceLiveStatus().then(setVoiceLiveStatus).catch(() => {}).finally(() => setShowOnboarding(false));
+          }}
         />
       )}
 

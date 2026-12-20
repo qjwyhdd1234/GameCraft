@@ -20,23 +20,36 @@ interface Props {
 }
 type Phase = "models_gate" | "ext_intro" | "pick_name" | "confirm_name" | "enroll_voiceprint" | "test_wake" | "fleet_auth" | "ready";
 
-function speakThen(text: string, muted: boolean, onDone?: () => void) {
-  if (muted || typeof window === "undefined" || !("speechSynthesis" in window)) {
-    if (onDone) window.setTimeout(onDone, 180);
-    return;
+function speakThen(text: string, muted: boolean, onDone: () => void) {
+  let done = false;
+  let timer = 0;
+  const finish = () => {
+    if (done) return;
+    done = true;
+    window.clearTimeout(timer);
+    timer = window.setTimeout(onDone, muted ? 0 : 220);
+  };
+  if (muted || !window.speechSynthesis) finish();
+  else {
+    try {
+      const u = new SpeechSynthesisUtterance(text);
+      u.lang = "zh-CN";
+      u.rate = 1.06;
+      u.onend = u.onerror = finish;
+      // Some WebViews never signal end or error. Do not leave the mic paused.
+      timer = window.setTimeout(() => { window.speechSynthesis.cancel(); finish(); },
+        Math.min(20000, Math.max(4500, text.length * 340)));
+      window.speechSynthesis.speak(u);
+    } catch { finish(); }
   }
-  try {
-    window.speechSynthesis.cancel();
-    const u = new SpeechSynthesisUtterance(text);
-    u.lang = "zh-CN";
-    u.rate = 1.06;
-    u.onend = () => { if (onDone) window.setTimeout(onDone, 260); };
-    u.onerror = () => { if (onDone) window.setTimeout(onDone, 200); };
-    window.speechSynthesis.speak(u);
-  } catch {
-    if (onDone) window.setTimeout(onDone, 180);
-  }
+  return () => {
+    done = true;
+    window.clearTimeout(timer);
+    try { window.speechSynthesis?.cancel(); } catch {}
+  };
 }
+
+const enrollPhrases = ["今天我想测试一下语音助手的声音", "请听我说话，帮我打开工作台"];
 
 export const VoiceOnboarding: React.FC<Props> = ({
   onQuickThemeToggle, onOpenEvolutionConsole, onToast, onComplete,
@@ -79,6 +92,9 @@ export const VoiceOnboarding: React.FC<Props> = ({
   const enrollRoundRef = useRef<1 | 2>(enrollRound);
   const enrollClipsRef = useRef<Int16Array[]>([]);
   const busyRef = useRef(false);
+  const prompting = useRef(false);
+  const [reading, setReading] = useState(false);
+  const [resolving, setResolving] = useState(false);
   phaseRef.current = phase;
   displayNameRef.current = displayName;
   enrollRoundRef.current = enrollRound;
@@ -88,21 +104,26 @@ export const VoiceOnboarding: React.FC<Props> = ({
       ? [name, `嘿${name}`, `你好${name}`]
       : WAKE_WORD_PRESETS[preset].words;
     try {
-      await fetch("/api/voice-live/config", {
+      const saved = await fetch("/api/voice-live/config", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          wakePreset: preset === "custom" ? "jarvi" : preset,
+          wakePreset: preset,
           wakeWords: words,
           wakeWordEnabled: true,
-          engine: "fusion_auto",
         }),
       });
-    } catch {}
+      if (!saved.ok || !(await saved.json()).ok) throw Error();
+      return true;
+    } catch {
+      setHintMsg("唤醒词保存失败，请重试。");
+      return false;
+    }
   }, []);
 
   const handleFinish = useCallback(() => {
     try { window.speechSynthesis?.cancel(); } catch {}
+    phaseRef.current = "models_gate";
     micRef.current?.stop();
     micRef.current = null;
     try { localStorage.setItem("mycraft_onboarding_done_v1", "1"); } catch {}
@@ -259,11 +280,11 @@ export const VoiceOnboarding: React.FC<Props> = ({
     }).catch(() => {});
   }, []);
 
-  const startVoiceprintFor = useCallback(async (preset: WakePresetId | "custom", name: string, initialClip?: Int16Array) => {
+  const startVoiceprintFor = useCallback(async (preset: WakePresetId | "custom", name: string) => {
     setSelectedPreset(preset);
     setDisplayName(name);
-    await saveWakeConfig(preset, name);
-    enrollClipsRef.current = initialClip ? [initialClip] : [];
+    if (!await saveWakeConfig(preset, name)) return;
+    enrollClipsRef.current = [];
     setEnrollRound(1);
     setVoiceprintDone(false);
     setHintMsg("");
@@ -274,6 +295,7 @@ export const VoiceOnboarding: React.FC<Props> = ({
     const p = phaseRef.current;
     if (p === "models_gate" || busyRef.current) return;
     busyRef.current = true;
+    setResolving(true);
     try {
       const qs = new URLSearchParams({ phase: p, expected_name: displayNameRef.current });
       const res = await fetch(`/api/voice-live/onboarding-listen?${qs.toString()}`, {
@@ -281,39 +303,47 @@ export const VoiceOnboarding: React.FC<Props> = ({
         headers: { "Content-Type": "application/octet-stream" },
         body: new Blob([pcm.buffer as ArrayBuffer]),
       }).then((r) => r.json());
+      if (phaseRef.current !== p || !micRef.current) return;
       const txt = String(res?.transcript || "").trim();
-      if (txt) setTranscript(txt);
+      setTranscript(txt);
+      if (!res?.ok || !txt) {
+        setHintMsg(res?.error || "没听清，请靠近麦克风再说一次。");
+        return;
+      }
+      setHintMsg("");
 
       if (p === "pick_name") {
         if (res?.matchedPreset) {
           const pid = res.matchedPreset as WakePresetId;
           const short = WAKE_WORD_PRESETS[pid].short;
           setHintMsg(`已选定「${short}」`);
-          await startVoiceprintFor(pid, short, pcm);
+          await startVoiceprintFor(pid, short);
         } else if (res?.extractedWakeWord) {
           setCustomName(res.extractedWakeWord);
           setSelectedPreset("custom");
-          enrollClipsRef.current = [pcm];
           setHintMsg("");
           setPhase("confirm_name");
         } else if (res?.rejectReason) {
           setHintMsg(res.rejectReason);
-          micRef.current?.pause();
-          speakThen(res.rejectReason, muted, () => micRef.current?.resume());
         }
       } else if (p === "confirm_name") {
         if (res?.isConfirm) {
           const nm = (customName || displayNameRef.current).trim();
-          if (nm) await startVoiceprintFor("custom", nm, enrollClipsRef.current[0]);
+          if (nm) await startVoiceprintFor("custom", nm);
         } else if (res?.isRetry) {
           setCustomName("");
           setPhase("pick_name");
         }
       } else if (p === "enroll_voiceprint") {
+        if (voiceprintDone) return;
+        if (pcm.length < 20000 || txt.replace(/\s/g, "").length < 5) {
+          setHintMsg("请读完屏幕上的整句话。名字已经选好了，这一步只录声纹。");
+          return;
+        }
         enrollClipsRef.current.push(pcm);
         if (enrollRoundRef.current === 1) {
           setEnrollRound(2);
-          setHintMsg("第 1 遍录入完成，请再喊最后一遍");
+          setHintMsg("已收到第一句，请读下一句");
         } else {
           setHintMsg("正在生成主人专属声纹…");
           const merged = concatInt16(enrollClipsRef.current);
@@ -322,11 +352,12 @@ export const VoiceOnboarding: React.FC<Props> = ({
             headers: { "Content-Type": "application/octet-stream" },
             body: new Blob([merged.buffer as ArrayBuffer]),
           }).then((r) => r.json());
+          if (phaseRef.current !== p || !micRef.current) return;
           if (er?.ok) {
             setVoiceprintDone(true);
-            setHintMsg("主人声纹已锁定，以后只认你的声音");
+            setHintMsg("声纹已保存在本机，可以测试唤醒了");
             playSiriChime("wake");
-            window.setTimeout(() => setPhase("test_wake"), 700);
+            window.setTimeout(() => { if (phaseRef.current === p && micRef.current) setPhase("test_wake"); }, 700);
           } else {
             setHintMsg(er?.error || "录音偏短，请再喊一遍试试");
             enrollClipsRef.current = [];
@@ -334,27 +365,33 @@ export const VoiceOnboarding: React.FC<Props> = ({
           }
         }
       } else if (p === "test_wake") {
-        if (res?.wakeMatched || res?.isNext) {
+        if (res?.wakeMatched) {
           playSiriChime("wake");
           setSiriFlash(true);
           setHintMsg(`唤醒成功！「${displayNameRef.current}」随时待命`);
-          window.setTimeout(() => { setSiriFlash(false); setPhase("fleet_auth"); }, 950);
-        }
+          window.setTimeout(() => {
+            setSiriFlash(false);
+            if (phaseRef.current === p && micRef.current) setPhase("fleet_auth");
+          }, 950);
+        } else if (res?.isNext) setPhase("fleet_auth");
+        else setHintMsg("这次没匹配到唤醒词。请再试「" + displayNameRef.current + "」，也可以重新选名字。");
       } else if (p === "fleet_auth") {
         if (res?.isConfirm) await handleAuthorize();
         else if (res?.isNext) setPhase("ready");
       } else if (p === "ready") {
         if (res?.isConfirm || res?.isNext) handleFinish();
       }
-    } catch {} finally { busyRef.current = false; }
-  }, [customName, handleAuthorize, handleFinish, muted, startVoiceprintFor]);
+    } catch {
+      setHintMsg("本地语音服务没有响应，请重试。");
+    } finally { busyRef.current = false; setResolving(false); }
+  }, [customName, handleAuthorize, handleFinish, voiceprintDone, startVoiceprintFor]);
 
   const handleClipRef = useRef(handleClipReady);
   handleClipRef.current = handleClipReady;
 
   // Mount local VAD mic once models_gate is passed
   useEffect(() => {
-    if (phase === "models_gate") return;
+    if (phase === "models_gate" || extTakeover) return;
     let cancelled = false;
     (async () => {
       try {
@@ -366,6 +403,7 @@ export const VoiceOnboarding: React.FC<Props> = ({
         });
         if (cancelled) { handle.stop(); return; }
         micRef.current = handle;
+        if (prompting.current) handle.pause();
         setListening(true);
         setMicError("");
       } catch (e) {
@@ -378,7 +416,7 @@ export const VoiceOnboarding: React.FC<Props> = ({
       micRef.current = null;
       setListening(false);
     };
-  }, [phase === "models_gate"]);
+  }, [phase === "models_gate", extTakeover]);
 
   // Speak phase prompt & pause mic during TTS so it never triggers itself
   useEffect(() => {
@@ -387,23 +425,27 @@ export const VoiceOnboarding: React.FC<Props> = ({
     if (phase === "pick_name") {
       prompt = "你好！我是你的 GameCraft 语音伙伴。开始前，先给我取个名字吧——你可以直接喊贾维、史蒂夫、GameCraft，或者直接说出你想叫我的名字。";
     } else if (phase === "confirm_name") {
-      prompt = `好呀，以后我就叫${customName}，对吗？如果字不对可以直接改，确认的话说对，接着跟我读两遍把声纹录好。`;
+      prompt = `好呀，以后我就叫${customName}，对吗？如果字不对可以直接改，确认的话说对，接着跟读两句话录入声纹。`;
     } else if (phase === "enroll_voiceprint") {
-      prompt = enrollRound === 1
-        ? `请跟着我喊第一遍：${displayName}`
-        : `很好，请再喊最后一遍：${displayName}`;
+      prompt = "请跟读：" + enrollPhrases[enrollRound - 1];
     } else if (phase === "test_wake") {
-      prompt = `名字和声纹都搞定啦！现在试着喊一声「嘿，${displayName}」唤醒我吧。`;
+      prompt = "请试着喊一声「嘿，" + displayName + "」。";
     } else if (phase === "fleet_auth") {
       prompt = "我已经扫描了你电脑上可用的本机工具。同意授权我在安全快照保护下帮你自进化升级吗？直接说同意或点确认就行。";
     } else if (phase === "ready") {
       prompt = `全部准备就绪！以后随时喊「${displayName}」我就会马上回应你。`;
     }
     if (!prompt) return;
-    micRef.current?.pause();
-    speakThen(prompt, muted, () => micRef.current?.resume());
-    return () => { try { window.speechSynthesis?.cancel(); } catch {} };
-  }, [phase, enrollRound, muted]);
+    prompting.current = !muted;
+    setReading(!muted);
+    if (!muted) micRef.current?.pause();
+    const cancelPrompt = speakThen(prompt, muted, () => {
+      prompting.current = false;
+      setReading(false);
+      micRef.current?.resume();
+    });
+    return () => { prompting.current = false; cancelPrompt(); };
+  }, [phase, enrollRound, muted, extTakeover]);
 
   const stepIndex = phase === "models_gate" ? 0
     : (phase === "pick_name" || phase === "confirm_name" || phase === "enroll_voiceprint") ? 1
@@ -432,7 +474,7 @@ export const VoiceOnboarding: React.FC<Props> = ({
               {phase === "ext_intro" && `欢迎来到 GameCraft · 由「${extTakeover || "外部语音助手"}」主持引导`}
               {phase === "pick_name" && "你好，我是你的 GameCraft 语音伙伴"}
               {phase === "confirm_name" && `以后我就叫「${customName || "自定义"}」，对吗？`}
-              {phase === "enroll_voiceprint" && `跟读 2 遍「${displayName}」顺便录声纹`}
+              {phase === "enroll_voiceprint" && `为「${displayName}」录入两句声纹`}
               {phase === "test_wake" && `试着喊一声「嘿，${displayName}」`}
               {phase === "fleet_auth" && "本机工具扫描 & 语音授权自进化"}
               {phase === "ready" && `全部就绪！「${displayName}」随时待命`}
@@ -440,7 +482,7 @@ export const VoiceOnboarding: React.FC<Props> = ({
             <div style={{ fontSize: 12.5, opacity: 0.72, marginTop: 4 }}>
               {phase === "models_gate"
                 ? "本地离线模型就绪后立即进入全程语音交互引导"
-                : listening ? (speaking ? "正在听你说话…" : "麦克风已开启，直接开口说话即可交互") : "可点击下方选项或打开麦克风语音交互"}
+                : reading ? "正在播放引导，播完即可说话，也可以静音跳过提示" : resolving ? "正在本机识别…" : listening ? (speaking ? "正在听你说话…" : "麦克风已开启，直接开口说话即可交互") : "可点击下方选项或打开麦克风语音交互"}
             </div>
           </div>
           <button className="mc-onb-btn" onClick={() => setMuted((m) => !m)} title="切换引导播报音">
@@ -502,7 +544,7 @@ export const VoiceOnboarding: React.FC<Props> = ({
                 >
                   <div style={{ fontWeight: 700, fontSize: 14.5 }}>{WAKE_WORD_PRESETS[pid].label}</div>
                   <div style={{ fontSize: 11.5, opacity: 0.65, marginTop: 4 }}>
-                    {pid === "jarvi" ? "默认推荐 · 致敬经典" : pid === "steve" ? "方块世界伙伴" : "品牌原声唤醒"}
+                    {pid === "jarvi" ? "也可以喊「甲鱼」" : pid === "steve" ? "方块世界伙伴" : "品牌原声唤醒"}
                   </div>
                 </button>
               ))}
@@ -531,8 +573,8 @@ export const VoiceOnboarding: React.FC<Props> = ({
             <div style={{ fontSize: 13, opacity: 0.8, marginBottom: 8 }}>如果识别有错字可以直接改，确认请说“对”或点下方按钮：</div>
             <input className="mc-onb-input" value={customName} onChange={(e) => setCustomName(e.target.value)} />
             <div style={{ display: "flex", gap: 10, marginTop: 14 }}>
-              <button className="mc-onb-btn primary" disabled={customName.trim().length < 2} onClick={() => void startVoiceprintFor("custom", customName.trim(), enrollClipsRef.current[0])}>
-                确认「{customName.trim() || "..."}」并跟读 2 遍录声纹
+              <button className="mc-onb-btn primary" disabled={customName.trim().length < 2} onClick={() => void startVoiceprintFor("custom", customName.trim())}>
+                确认「{customName.trim() || "..."}」并跟读两句话录声纹
               </button>
               <button className="mc-onb-btn" onClick={() => { setCustomName(""); setPhase("pick_name"); }}>重说 / 换一个</button>
             </div>
@@ -542,14 +584,14 @@ export const VoiceOnboarding: React.FC<Props> = ({
         {phase === "enroll_voiceprint" && (
           <div style={{ padding: "8px 0" }}>
             <div style={{ fontSize: 14, marginBottom: 12 }}>
-              {voiceprintDone ? "✅ 主人声纹已锁定！" : `请对着麦克风正常声音喊第 ${enrollRound} 遍：「${displayName}」`}
+              {voiceprintDone ? "✅ 主人声纹已锁定！" : `请用平时的语速读第 ${enrollRound} 句「${enrollPhrases[enrollRound - 1]}」`}
             </div>
             <div style={{ display: "flex", gap: 10, marginBottom: 14 }}>
               <div className="mc-onb-preset" style={{ flex: 1, borderColor: enrollRound === 2 || voiceprintDone ? "#34d399" : "#818cf8" }}>
-                第 1 遍 {enrollRound === 2 || voiceprintDone ? "✅" : "🎙 录音中…"}
+                第 1 句 {enrollRound === 2 || voiceprintDone ? "✅" : "🎙 录音中…"}
               </div>
               <div className="mc-onb-preset" style={{ flex: 1, borderColor: voiceprintDone ? "#34d399" : enrollRound === 2 ? "#818cf8" : "rgba(255,255,255,.12)" }}>
-                第 2 遍 {voiceprintDone ? "✅" : enrollRound === 2 ? "🎙 请再喊一遍" : "⏳ 等待中"}
+                第 2 句 {voiceprintDone ? "✅" : enrollRound === 2 ? "🎙 请读第二句" : "⏳ 等待中"}
               </div>
             </div>
             <button className="mc-onb-btn" onClick={() => setPhase("test_wake")}>暂时跳过声纹，直接试喊唤醒</button>
@@ -559,7 +601,7 @@ export const VoiceOnboarding: React.FC<Props> = ({
         {phase === "test_wake" && (
           <div style={{ padding: "8px 0" }}>
             <div style={{ fontSize: 14, lineHeight: 1.6, marginBottom: 14 }}>
-              现在试着喊一声 <strong style={{ color: "#7dd3fc" }}>「嘿，{displayName}」</strong>，听听它的唤醒反馈吧！
+              现在试着喊一声 <strong style={{ color: "#7dd3fc" }}>「嘿，{displayName}」</strong>{selectedPreset === "steve" ? " 或 Hey Steve" : selectedPreset === "jarvi" ? " 或 Hey Jarvi" : ""}。
             </div>
             <div style={{ display: "flex", gap: 10 }}>
               <button className="mc-onb-btn" onClick={() => setPhase("fleet_auth")}>跳过试喊，进入下一步</button>

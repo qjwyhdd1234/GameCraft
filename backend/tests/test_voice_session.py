@@ -30,6 +30,104 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(func(ws, config), 2.0)
         return outgoing
 
+    def test_onboarding_and_standby_agree_for_short_names(self):
+        for preset, label, samples in [
+            ("steve", "史蒂夫 / Steve", ["史蒂夫", "Steve.", "Hey, Steve.", "嘿斯蒂夫"]),
+            ("jarvi", "贾维 / Jarvi", ["贾维", "甲鱼", "驾鱼", "甲ia鱼", "Jia Wei.", "黑甲为"]),
+        ]:
+            for sample in samples:
+                with self.subTest(sample=sample):
+                    self.assertEqual(voice.parse_onboarding_intent(sample)["matchedPreset"], preset)
+                    self.assertTrue(voice.parse_onboarding_intent(
+                        sample, phase="test_wake", expected_name=label)["wakeMatched"])
+                    self.assertEqual(voice.match_wake_word(sample, voice.WAKE_WORD_PRESETS[preset])[1], "")
+        for sample in ("甲鱼", "贾维", "天气怎么样"):
+            self.assertFalse(voice.parse_onboarding_intent(
+                sample, phase="test_wake", expected_name="Steve")["wakeMatched"])
+        for sample in ("我喜欢甲鱼", "甲鱼汤怎么做", "驾驭赛车", "假为", "Jia Wei is here"):
+            self.assertIsNone(voice.match_wake_word(sample))
+        self.assertTrue(voice.match_wake_word("驾鱼", ["甲鱼"]))
+
+    async def test_first_question_after_wake_replies_locally_then_changes_theme(self):
+        pcm = [b"\x00\x18" * 1600] * 3 + [bytes(3200)] * 4
+        for mode in ("fusion_auto", "local_hybrid"):
+            self.engine.voice_adapter.call_tool.reset_mock()
+            self.engine._gate_state = "guarding"
+            self.engine.transcribe_pcm = AsyncMock(side_effect=[
+                (text, "", "test") for text in ("能听到吗？", "你能听到我说话吗？", "把界面切成暗色。")
+            ])
+            out = await self.run_bridge(mode, [{"type": "voice_awake"}] + pcm * 3)
+            self.assertEqual([e["text"] for e in out if e["type"] == "recognized"],
+                             ["能听到吗？", "你能听到我说话吗？", "把界面切成暗色。"])
+            replies = [m["spokenSummary"] for m in out if m["type"] == "reply"]
+            self.assertEqual(len(replies), 3, out)
+            self.assertTrue(all("能听到" in r for r in replies[:2]))
+            self.engine.voice_adapter.call_tool.assert_awaited_once()
+            self.assertIn("ui.set_theme", str(self.engine.voice_adapter.call_tool.await_args))
+            self.assertIn("dark", str(self.engine.voice_adapter.call_tool.await_args))
+            self.engine._connect_with_key_rotation.assert_not_called()
+        self.assertIsNone(voice._match_local_ui_control("不要把界面切成暗色"))
+
+    async def test_unverified_voice_has_visible_error_without_transcript_or_execution(self):
+        pcm = [b"\x00\x18" * 1600] * 3 + [bytes(3200)] * 4
+        for mode in ("fusion_auto", "local_hybrid"):
+            for speaker in ("unknown", "other"):
+                self.engine.identify_speaker.return_value = (speaker, 0.0)
+                out = await self.run_bridge(mode, [{"type": "voice_awake"}] + pcm)
+                self.assertTrue(any(e.get("reason") == "voiceprint" and "声纹" in e["error"] for e in out))
+                self.assertFalse(any(m["type"] in {"recognized", "transcript", "reply"} for m in out))
+        self.engine.transcribe_pcm.assert_not_awaited()
+        self.engine._owner_embedding = [1.0]
+        self.engine.transcribe_pcm.return_value = ("贾维打开设置", "", "test")
+        refused = await self.engine.probe_wake_pcm(b"".join(pcm))
+        self.assertFalse(refused["woke"])
+        self.assertIn("声纹", refused["error"])
+        self.engine.voice_adapter.call_tool.assert_not_awaited()
+
+    async def test_island_json_and_onboarding_binary_enroll_identical_pcm(self):
+        import base64
+        import tempfile
+        from pathlib import Path
+        import httpx
+        from backend.gas.app import ConfigStore, StudioDB, create_app
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app = create_app(config_store=ConfigStore(root / "config.json"), db=StudioDB(root / "studio.db"))
+            path = "/api/voice-live/voiceprint/enroll"
+            pcm = b"\x02\x18" * 1600
+            enroll = AsyncMock(return_value={"ok": True})
+            with patch.object(voice.VoiceRealtimeEngine, "enroll_owner_voiceprint", enroll):
+                async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+                    for kwargs in ({"json": {"pcmBase64": base64.b64encode(pcm).decode()}}, {"content": pcm}):
+                        response = await client.post(path, **kwargs)
+                        self.assertEqual(response.status_code, 200, response.text)
+                        enroll.assert_awaited_once_with(pcm)
+                        enroll.reset_mock()
+                    response = await client.post(path, json={"pcmBase64": "???"})
+                    self.assertEqual(response.status_code, 400)
+                    enroll.assert_not_awaited()
+
+    async def test_short_or_failed_reenrollment_preserves_previous_profile(self):
+        import tempfile
+        from pathlib import Path
+        previous = [0.4, 0.5]
+        self.engine._owner_embedding = previous
+        with tempfile.TemporaryDirectory() as tmp:
+            profile = Path(tmp) / "voiceprint.json"
+            profile.write_text("previous")
+            with patch.object(voice, "VOICEPRINT_PATH", profile), \
+                 patch.object(self.engine, "_model_paths", return_value={"speaker": profile}), \
+                 patch.object(self.engine, "_transcribe_local_sync", return_value=("测试", "")), \
+                 patch.object(self.engine, "_compute_embedding_sync", return_value=[0.1, 0.2]):
+                for pcm in (bytes(160000), b"\x00\x18" * 8000 + bytes(144000)):
+                    self.assertFalse((await self.engine.enroll_owner_voiceprint(pcm))["ok"])
+                with patch.object(Path, "replace", side_effect=OSError("disk")):
+                    self.assertFalse((await self.engine.enroll_owner_voiceprint(b"\x00\x18" * 48000))["ok"])
+                self.assertEqual(profile.read_text(), "previous")
+                self.assertEqual(self.engine._owner_embedding, previous)
+                self.assertEqual(list(Path(tmp).iterdir()), [profile])
+
     async def test_wake_remainder_delivered_once_in_both_modes(self):
         for mode in ("fusion_auto", "local_hybrid"):
             self.engine.voice_adapter.call_tool.reset_mock()

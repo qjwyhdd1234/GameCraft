@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 from contextlib import asynccontextmanager
 import json
 from pathlib import Path
@@ -3775,11 +3776,13 @@ def create_app(
         if "application/json" in ct:
             try:
                 body = json.loads(raw.decode("utf-8"))
-                pcm = base64.b64decode(str(body.get("pcmBase64") or ""))
-            except Exception as exc:
-                raise HTTPException(status_code=400, detail=f"Invalid JSON audio: {exc}")
+                pcm = base64.b64decode(body["pcmBase64"], validate=True)
+            except (KeyError, TypeError, ValueError) as exc:
+                raise HTTPException(status_code=400, detail="声纹音频格式不正确，请重新录入。") from exc
         else:
             pcm = raw
+        if not pcm or len(pcm) % 2:
+            raise HTTPException(status_code=400, detail="声纹音频不完整，请重新录入。")
         return await voice_realtime.enroll_owner_voiceprint(pcm)
 
     @app.delete("/api/voice-live/voiceprint")
