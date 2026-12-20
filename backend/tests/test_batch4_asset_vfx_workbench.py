@@ -258,5 +258,15 @@ class TestBatch4AssetVfxWorkbench(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(reused), 2)
 
 
+    def test_studio_mesh_snapshot_luau_and_route(self):
+        from backend.gas.engines.asset_vfx_workbench import build_studio_mesh_snapshot_luau
+        from backend.gas.app import app
+        luau = build_studio_mesh_snapshot_luau(path="Workspace.Tree_01")
+        self.assertIn("Workspace.Tree_01", luau)
+        self.assertIn("BasePart", luau)
+        self.assertIn("Attachment", luau)
+        routes = {getattr(r, "path", "") for r in app.routes}
+        self.assertIn("/api/workbench/studio-mesh-snapshot", routes)
+
 if __name__ == "__main__":
     unittest.main()

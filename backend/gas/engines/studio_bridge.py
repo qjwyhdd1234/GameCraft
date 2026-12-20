@@ -524,11 +524,15 @@ class StudioBridge:
         capture_id: str | None = None,
         camera_position: list[float] | None = None,
         look_at_position: list[float] | None = None,
+        datamodel_type: str | None = None,
     ) -> Path:
-        sid, _ = await self.resolve_studio_id(studio_id)
+        sid, studio_meta = await self.resolve_studio_id(studio_id)
+        mode = str((studio_meta or {}).get("mode") or "").strip().lower()
+        dm = datamodel_type or ("Client" if mode in {"play", "client", "run"} else "Edit")
         args: dict[str, Any] = {
             "studio_id": sid,
             "capture_id": capture_id or f"GAS_{uuid.uuid4().hex[:8]}",
+            "datamodel_type": dm,
         }
         if camera_position and len(camera_position) == 3:
             args["camera_position"] = [float(x) for x in camera_position]
@@ -542,6 +546,17 @@ class StudioBridge:
                 save_to.write_bytes(raw)
                 return save_to
         txt = decode_text_result(res)
+        if datamodel_type is None:
+            alt_dm = "Client" if dm == "Edit" else "Edit"
+            alt_args = dict(args, datamodel_type=alt_dm, capture_id=f"{args['capture_id']}_alt")
+            res2 = await self.call_raw("screen_capture", alt_args, timeout=35.0)
+            for block in getattr(res2, "content", ()):
+                if isinstance(block, ImageContent):
+                    raw = base64.b64decode(block.data)
+                    save_to.parent.mkdir(parents=True, exist_ok=True)
+                    save_to.write_bytes(raw)
+                    return save_to
+            txt = decode_text_result(res2) or txt
         raise RuntimeError(f"screen_capture did not return an image: {txt}")
 
     async def save_place(

@@ -124,3 +124,55 @@ html .gc-settings-backdrop.closing .settings-dialog { animation:gc-panel-in 115m
 @media(prefers-reduced-motion:reduce) {
   .gc-evo,html .gc-settings-backdrop .settings-dialog { animation:none; }
 }
+
+/* === Phase 1: 4 Dedicated Editor Layouts + Full-Screen 3D Render Stage === */
+.ide-workspace-split.has-creator-stage > .workbench-pane { display: none !important; }
+.ide-workspace-split.has-creator-stage > .gc-creator { flex: 1 1 100%; max-width: none; }
+.gc-wb-topbar { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 8px 12px; border-bottom: 1px solid var(--border); flex-wrap: wrap; }
+.gc-wb-brand { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; white-space: nowrap; }
+.gc-wb-primary-tabs { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
+.gc-wb-primary-tabs button { display: inline-flex; align-items: center; gap: 5px; padding: 5px 10px; font-size: 12px; border-radius: 8px; }
+.gc-wb-more-wrap { position: relative; }
+.gc-wb-more-menu { position: absolute; top: calc(100% + 4px); left: 0; z-index: 40; display: grid; gap: 3px; min-width: 120px; padding: 5px; border-radius: 10px; background: var(--bg-panel, #111827); border: 1px solid var(--border); box-shadow: 0 12px 28px rgba(0,0,0,.38); }
+.gc-wb-actions { display: inline-flex; align-items: center; gap: 5px; margin-left: auto; }
+.gc-wb-actions button { display: inline-flex; align-items: center; gap: 4px; padding: 4px 8px; font-size: 11.5px; border-radius: 7px; }
+.gc-wb-status { margin: 6px 12px 0; }
+.gc-layout-map { display: grid; gap: 12px; padding: 12px; }
+.gc-pick-bridge { display: flex; flex-direction: column; gap: 6px; padding: 9px 10px; border-radius: 10px; background: rgba(56,189,248,.1); border: 1px solid rgba(56,189,248,.35); }
+.gc-pick-path { font-size: 12px; font-weight: 600; color: #38bdf8; }
+.gc-pick-btns { display: flex; gap: 6px; flex-wrap: wrap; }
+.gc-map-section { display: grid; gap: 8px; padding: 10px; border-radius: 10px; border: 1px solid var(--border); background: rgba(255,255,255,.02); }
+.gc-map-section h4, .gc-panel-col h4 { margin: 0; font-size: 12px; color: var(--ink-2); display: inline-flex; align-items: center; gap: 5px; }
+.gc-chip-grid { display: flex; flex-wrap: wrap; gap: 5px; }
+.gc-asset-chip { padding: 3px 8px; border-radius: 6px; background: rgba(255,255,255,.06); font-size: 11px; }
+.gc-layout-3col { flex: 1; min-height: 0; display: grid; grid-template-columns: 248px minmax(0, 1fr) 268px; gap: 8px; padding: 8px; }
+.gc-creator.is-voice-minimal .gc-layout-3col { grid-template-columns: minmax(0, 1fr); }
+.gc-layout-vfx { flex: 1; min-height: 0; display: flex; flex-direction: column; padding: 8px; gap: 8px; }
+.gc-layout-vfx-main { flex: 1; min-height: 0; display: grid; grid-template-columns: 276px minmax(0, 1fr); gap: 8px; }
+.gc-creator.is-voice-minimal .gc-layout-vfx-main { grid-template-columns: minmax(0, 1fr); }
+.gc-vfx-layer { display: grid; gap: 5px; padding: 8px; border-radius: 8px; border: 1px solid var(--border); background: rgba(255,255,255,.02); font-size: 12px; }
+.gc-vfx-timeline { display: flex; align-items: center; gap: 6px; padding: 7px 10px; border-radius: 10px; border: 1px solid var(--border); background: rgba(255,255,255,.03); flex-wrap: wrap; }
+.gc-sep { width: 1px; height: 16px; background: var(--border); margin: 0 4px; }
+.gc-layout-entity { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr) 360px; gap: 8px; padding: 8px; }
+.gc-layout-entity[hidden] { display: none; }
+.gc-creator.is-voice-minimal .gc-layout-entity { grid-template-columns: minmax(0, 1fr); }
+.gc-entity-stage-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 10px; border-bottom: 1px solid var(--border); }
+.gc-badge-pill { font-size: 11.5px; font-weight: 600; color: #38bdf8; }
+.gc-panel-col { display: flex; flex-direction: column; gap: 8px; padding: 10px; border-radius: 10px; border: 1px solid var(--border); background: rgba(255,255,255,.02); overflow-y: auto; min-height: 0; }
+.gc-stage-col { display: flex; flex-direction: column; min-height: 0; border-radius: 12px; border: 1px solid var(--border); overflow: hidden; background: #070b14; }
+.gc-tree-list { display: grid; gap: 4px; max-height: 220px; overflow-y: auto; }
+.gc-tree-item { display: flex; align-items: center; gap: 7px; padding: 5px 8px; border-radius: 7px; font-size: 12px; text-align: left; }
+.gc-tree-item small { margin-left: auto; opacity: .65; font-size: 10.5px; }
+.gc-swatch { width: 10px; height: 10px; border-radius: 3px; flex-shrink: 0; border: 1px solid rgba(255,255,255,.25); }
+.gc-slider-row { display: grid; gap: 4px; font-size: 12px; }
+.gc-stage-wrap { position: relative; flex: 1; min-height: 300px; display: flex; flex-direction: column; }
+.gc-stage-canvas { flex: 1; width: 100%; height: 100%; min-height: 280px; }
+.gc-stage-hud-top { position: absolute; top: 8px; left: 10px; right: 10px; z-index: 4; display: flex; align-items: center; justify-content: space-between; gap: 8px; pointer-events: none; }
+.gc-stage-badge { padding: 3px 9px; border-radius: 999px; background: rgba(15,23,42,.78); border: 1px solid rgba(255,255,255,.14); color: #e2e8f0; font-size: 11.5px; pointer-events: auto; }
+.gc-stage-btns { display: inline-flex; gap: 4px; pointer-events: auto; }
+.gc-stage-btns button { padding: 3px 7px; font-size: 11px; border-radius: 6px; background: rgba(15,23,42,.78); color: #e2e8f0; border: 1px solid rgba(255,255,255,.14); }
+.gc-stage-entity-hud { position: absolute; bottom: 10px; left: 10px; z-index: 4; display: grid; gap: 4px; padding: 7px 10px; border-radius: 9px; background: rgba(15,23,42,.82); border: 1px solid rgba(255,255,255,.14); color: #e2e8f0; font-size: 11.5px; min-width: 210px; }
+.gc-stage-hp-bar { height: 6px; border-radius: 999px; background: rgba(255,255,255,.15); overflow: hidden; margin-top: 3px; }
+.gc-stage-hp-bar i { display: block; height: 100%; background: linear-gradient(90deg, #10b981, #34d399); }
+.gc-wb-cmdbar { display: flex; align-items: center; gap: 8px; padding: 8px 12px; border-top: 1px solid var(--border); background: rgba(15,23,42,.45); }
+.gc-wb-cmdbar input { flex: 1; padding: 6px 10px; border-radius: 8px; }

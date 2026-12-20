@@ -5,6 +5,10 @@ type Value = string | number | boolean;
 type Field = { label: string; value: Value; min?: number; max?: number; custom?: boolean };
 type Target = { path: string; name: string; id: string; objectId: string; className: string; character: boolean };
 type Snapshot = { entity: Target & { fields: Record<string, Field> }; token: string; canUndo: boolean };
+export type DraftPreview = {
+  name: string; path?: string; values: Record<string, Value>; dirty: number;
+  fields: Record<string, Field>; blocked: boolean; edit: (values: Record<string, Value>) => void;
+};
 type Profile = { name: string; values: Record<string, Value> };
 
 const template: Record<string, Field> = {
@@ -16,9 +20,12 @@ const template: Record<string, Field> = {
   AutoRotate: { label: "自动朝向", value: true },
 };
 
-export function EntityInspector({ project, pick, connected, onTarget }: {
+export function EntityInspector({ project, pick, connected, onTarget, onDraftChange, externalPatch, applyTrigger }: {
   project: string; pick: { path: string } | null; connected: boolean;
   onTarget: (id: string) => void;
+  onDraftChange?: (preview: DraftPreview) => void;
+  externalPatch?: { seq: number; field: string; value: number } | null;
+  applyTrigger?: number;
 }) {
   const [snap, setSnap] = useState<Snapshot | null>(null);
   const [query, setQuery] = useState("");
@@ -52,6 +59,28 @@ export function EntityInspector({ project, pick, connected, onTarget }: {
   const badHealth = Number(values.Health) > Number(values.MaxHealth);
   const dirty = Object.keys(changes).length;
   const blocked = !!busy || invalid || badHealth;
+  React.useLayoutEffect(() => {
+    onDraftChange?.({
+      name: entity?.name || "标准角色试测体", path: entity?.path, values, dirty, fields,
+      blocked: blocked || !!(pick && !entity) || !!(pick && error && dirty),
+      edit: next => setDraft(prev => ({ ...prev, ...next })),
+    });
+  }, [snap, pick?.path, blocked, error, dirty, JSON.stringify(values)]);
+
+  useEffect(() => {
+    if (!externalPatch) return;
+    setDraft((prev) => ({ ...prev, [externalPatch.field]: externalPatch.value }));
+    setNote(`舞台试测：已将 ${externalPatch.field} 调为 ${externalPatch.value}（未写入实机）`);
+  }, [externalPatch]);
+
+  useEffect(() => {
+    if (!applyTrigger) return;
+    if (snap && dirty > 0 && !blocked) {
+      void request("apply", { changes });
+    } else if (!snap) {
+      setNote("请先在实机或地图里选中一个实体角色后再应用到实机");
+    }
+  }, [applyTrigger]);
 
   async function request(op: string, extra: object = {}) {
     const gen = ++generation.current;

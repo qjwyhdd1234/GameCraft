@@ -353,6 +353,11 @@ if __name__ == "__main__":
     unittest.main()
 
 class TestVoiceWorkspaceAndSystemCoverage(unittest.TestCase):
+    async def _admin_only(self, adapter, group, params):
+        response = await adapter.call_tool("gamecraft_voice_" + group, params)
+        self.assertFalse(response["ok"], params["action"])
+        return await getattr(adapter, "_tool_" + group)(params)
+
     def _make_adapter(self):
         from backend.gas.engines.voice_adapter import VoiceAdapterEngine
         st = {"activeProjectId": "p1", "projects": [{"id": "p1", "name": "SlimeRanch", "root": "E:/tmp/p1", "kind": "roblox"}, {"id": "p2", "name": "SpaceRPG", "root": "E:/tmp/p2", "kind": "roblox"}], "updater": {}, "network": {"clashGroup": "PROXY"}, "voiceAgent": {"enabled": True}}
@@ -397,14 +402,14 @@ class TestVoiceWorkspaceAndSystemCoverage(unittest.TestCase):
             self.assertTrue((await va.call_tool("gamecraft_voice_evolve", {"action": "status"}))["ok"])
             self.assertTrue((await va.call_tool("mycraft_voice_evolve", {"action": "status"}))["ok"])
             self.assertTrue((await va.call_tool("gamecraft_voice_workspace", {"action": "switch_project", "query": "space"}))["ok"] and st["activeProjectId"] == "p2")
-            cs = await va.call_tool("gamecraft_voice_workspace", {"action": "create_session", "title": "UI打磨"})
+            cs = await self._admin_only(va, "workspace", {"action": "create_session", "title": "UI打磨"})
             self.assertTrue(cs["ok"] and cs["session"]["title"] == "UI打磨")
             await va.call_tool("gamecraft_voice_workspace", {"action": "switch_project", "project_id": "p1"})
-            self.assertTrue((await va.call_tool("gamecraft_voice_workspace", {"action": "restore_checkpoint"}))["ok"])
+            self.assertTrue((await self._admin_only(va, "workspace", {"action": "restore_checkpoint"}))["ok"])
             class _Plat:
                 async def check_scripts(self, root, all_files=False): return {"ok": True, "errorCount": 0, "warningCount": 1}
             with patch("backend.gas.engines.platforms.get_platform_adapter", return_value=_Plat()):
-                self.assertIn("0 个错误", (await va.call_tool("gamecraft_voice_workspace", {"action": "qa_scripts"}))["spokenSummary"])
+                self.assertIn("0 个错误", (await self._admin_only(va, "workspace", {"action": "qa_scripts"}))["spokenSummary"])
             class _Upd:
                 async def check(self, _c): return {"currentVersion": "0.10.1", "latestVersion": "0.10.2", "updateAvailable": True}
             with patch("backend.gas.engines.updater.get_update_manager", return_value=_Upd()):
@@ -415,7 +420,7 @@ class TestVoiceWorkspaceAndSystemCoverage(unittest.TestCase):
                 async def test_group_delays(self, grp, timeout_ms=3500): return {"ok": True, "group": grp, "delays": {"HK-01": 140, "JP-Fast": 42}}
                 async def select_node(self, grp, node): return {"ok": True, "group": grp, "node": node}
             with patch("backend.gas.engines.clash_ctl.ClashControllerClient", _Clash):
-                pf = await va.call_tool("gamecraft_voice_system", {"action": "proxy_fastest"})
+                pf = await self._admin_only(va, "system", {"action": "proxy_fastest"})
                 self.assertTrue(pf["ok"] and pf["node"] == "JP-Fast" and pf["delayMs"] == 42)
         asyncio.run(_run())
 
@@ -446,11 +451,11 @@ class TestVoiceWorkspaceAndSystemCoverage(unittest.TestCase):
         va.bind_runtime(worker_manager=_WM())
         async def _run():
             for act in ("rollback", "list_overlays", "base_plan", "base_upgrade"):
-                self.assertTrue((await va.call_tool("gamecraft_voice_evolve", {"action": act, "target_ref": "origin/main"}))["ok"])
+                self.assertTrue((await self._admin_only(va, "evolve", {"action": act, "target_ref": "origin/main"}))["ok"])
             va.evolution_runner.undo_last.assert_awaited_once_with(reason="语音指令指定回滚", snapshot_id="")
-            self.assertTrue((await va.call_tool("gamecraft_voice_workspace", {"action": "spawn_worker", "role": "ui", "prompt": "做背包"}))["ok"])
-            self.assertTrue((await va.call_tool("gamecraft_voice_workspace", {"action": "reply_worker", "answer": "按方案A"}))["ok"])
-            self.assertTrue((await va.call_tool("gamecraft_voice_workspace", {"action": "cancel_all_workers"}))["ok"])
+            self.assertTrue((await self._admin_only(va, "workspace", {"action": "spawn_worker", "role": "ui", "prompt": "做背包"}))["ok"])
+            self.assertTrue((await self._admin_only(va, "workspace", {"action": "reply_worker", "answer": "按方案A"}))["ok"])
+            self.assertTrue((await self._admin_only(va, "workspace", {"action": "cancel_all_workers"}))["ok"])
         asyncio.run(_run())
 
     def test_rules_model_mcp_and_ops(self):
@@ -472,14 +477,14 @@ class TestVoiceWorkspaceAndSystemCoverage(unittest.TestCase):
             async def stop(self, keep_tunnel=False): return {"running": True, "tunnelUrl": ""}
         va.bind_runtime(rules_store=_RS(), mcp_gateway=_GW())
         async def _run():
-            self.assertTrue((await va.call_tool("gamecraft_voice_workspace", {"action": "create_rule", "title": "中文注释", "content": "全部中文"}))["ok"])
-            self.assertTrue((await va.call_tool("gamecraft_voice_workspace", {"action": "toggle_rule", "query": "中文", "enabled": False}))["ok"])
-            self.assertTrue((await va.call_tool("gamecraft_voice_workspace", {"action": "delete_rule", "rule_id": "r1"}))["ok"])
-            self.assertTrue((await va.call_tool("gamecraft_voice_system", {"action": "model_switch", "provider": "claude", "model": "claude-sonnet-4"}))["ok"])
+            self.assertTrue((await self._admin_only(va, "workspace", {"action": "create_rule", "title": "中文注释", "content": "全部中文"}))["ok"])
+            self.assertTrue((await self._admin_only(va, "workspace", {"action": "toggle_rule", "query": "中文", "enabled": False}))["ok"])
+            self.assertTrue((await self._admin_only(va, "workspace", {"action": "delete_rule", "rule_id": "r1"}))["ok"])
+            self.assertTrue((await self._admin_only(va, "system", {"action": "model_switch", "provider": "claude", "model": "claude-sonnet-4"}))["ok"])
             self.assertEqual(st["engine"]["provider"], "cli_claude")
-            self.assertTrue((await va.call_tool("gamecraft_voice_system", {"action": "mcp_start_tunnel"}))["ok"])
-            self.assertTrue((await va.call_tool("gamecraft_voice_system", {"action": "mcp_stop_tunnel"}))["ok"])
-            self.assertTrue((await va.call_tool("gamecraft_voice_system", {"action": "ops_cancel_all"}))["ok"])
+            self.assertTrue((await self._admin_only(va, "system", {"action": "mcp_start_tunnel"}))["ok"])
+            self.assertTrue((await self._admin_only(va, "system", {"action": "mcp_stop_tunnel"}))["ok"])
+            self.assertTrue((await self._admin_only(va, "system", {"action": "ops_cancel_all"}))["ok"])
         asyncio.run(_run())
 
     def test_viewport_fly_and_bookmarks(self):

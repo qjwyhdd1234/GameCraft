@@ -21,6 +21,11 @@ from typing import Any
 
 from ..config import APP_DATA_DIR, bundle_root
 from ..engines.concept_art import detect_concept_art_intent
+from .model_strength import (
+    adapt_skill_markdown_for_strength,
+    format_tool_calling_directive,
+    resolve_model_strength_profile,
+)
 
 KNOWLEDGE_DIR = bundle_root() / "knowledge"
 USER_KNOWLEDGE_OVERRIDE_DIR = APP_DATA_DIR / "knowledge"
@@ -178,7 +183,7 @@ VALID_CONCRETE_DOMAINS: frozenset[str] = frozenset(d["id"] for d in WORKFLOW_DOM
 
 # Domain detection signals
 _CHAR_OUTFIT_RE = re.compile(
-    r"(角色模型|人物模型|敌人模型|怪物模型|生物模型|野兽|巨龙|飞龙|史莱姆|魔像|石魔|树精|异形|触手|蜘蛛怪|骷髅兽|狼人|骑士|守夜人|巡卫|boss|头盔|面甲|面罩|兜帽|肩甲|护喉|护颈|胸甲|背甲|裙甲|臂铠|腿甲|战靴|披风|风衣|长袍|大衣|服饰|服装|衣褶|布料|盔甲|重甲|软装|人型|素体|分部件|分件精雕|逐件精雕|单独精雕|母版锁定|cloth\s*sim|tasset|pauldron|cuirass|helmet|character\s*model|creature|monster)",
+    r"(角色模型|人物模型|敌人模型|怪物模型|生物模型|女角色|男角色|主角|英雄角色|角色设计|npc角色|赛博朋克角色|机甲少女|少女|少年|武士|法师|刺客|战士|野兽|巨龙|飞龙|史莱姆|魔像|石魔|树精|异形|触手|蜘蛛怪|骷髅兽|狼人|骑士|守夜人|巡卫|boss|头盔|面甲|面罩|兜帽|肩甲|护喉|护颈|胸甲|背甲|裙甲|臂铠|腿甲|战靴|披风|风衣|长袍|大衣|服饰|服装|衣褶|布料|盔甲|重甲|软装|人型|素体|人脸|面部|五官|头雕|头发|发型|发束|hair\s*cards|二次元角色|分部件|分件精雕|逐件精雕|单独精雕|母版锁定|cloth\s*sim|tasset|pauldron|cuirass|helmet|character\s*model|creature|monster)",
     re.IGNORECASE,
 )
 _CREATURE_MONSTER_RE = re.compile(
@@ -186,15 +191,15 @@ _CREATURE_MONSTER_RE = re.compile(
     re.IGNORECASE,
 )
 _HUMANOID_OUTFIT_RE = re.compile(
-    r"(人形|人型|人物|主角|玩家|npc|骑士|守夜人|武士|法师|刺客|战士|少女|少年|头盔|面甲|兜帽|肩甲|护喉|胸甲|裙甲|臂铠|战靴|披风|风衣|长袍|大衣|服饰|服装|衣褶|盔甲|重甲|布料|素体|humanoid|knight|armor|outfit|helmet|cloak)",
+    r"(人形|人型|人物|主角|玩家|npc|女角色|男角色|骑士|守夜人|武士|法师|刺客|战士|少女|少年|头盔|面甲|兜帽|肩甲|护喉|胸甲|裙甲|臂铠|战靴|披风|风衣|长袍|大衣|服饰|服装|衣褶|盔甲|重甲|布料|素体|humanoid|knight|armor|outfit|helmet|cloak)",
     re.IGNORECASE,
 )
 _WEAPON_GEAR_RE = re.compile(
-    r"(武器|大剑|长剑|巨剑|长戟|长矛|战斧|盾牌|法杖|弓箭|手枪|步枪|双刀|匕首|镰刀|sword|halberd|shield|staff|axe|weapon)",
+    r"(武器|大剑|长剑|巨剑|能量刀|能量剑|光剑|太刀|武士刀|长刀|战刀|长戟|长矛|战斧|盾牌|法杖|弓箭|手枪|步枪|狙击枪|双刀|匕首|镰刀|sword|katana|lightsaber|energy\s*blade|blaster|halberd|shield|staff|axe|weapon)",
     re.IGNORECASE,
 )
 _SCENE_PROP_RE = re.compile(
-    r"(场景部件|建筑模型|建筑套件|模块化|塔楼|风车|神庙|教堂|钟楼|拱门|石桥|桥梁|房屋|木屋|城墙|柱子|柱础|大门|路灯|灯笼|宝箱|木箱|酒桶|木桶|栅栏|长椅|水井|雕塑|雕像|祭坛|水晶|蘑菇|道具模型|武器模型|大剑|长戟|盾牌|法杖|齿轮|机关模型|传送门|跳板|载具|树木|果树|松树|柏树|柳树|灌木|树冠|草丛|藤蔓|花丛|岩石|山石|巨石|sculta|forma|trim\s*sheet|prop|foliage|modular\s*kit)",
+    r"(场景部件|建筑模型|建筑套件|模块化|塔楼|风车|神庙|教堂|钟楼|拱门|石桥|桥梁|房屋|木屋|城墙|柱子|柱础|大门|路灯|灯笼|宝箱|木箱|酒桶|木桶|栅栏|长椅|水井|雕塑|雕像|祭坛|水晶|蘑菇|道具模型|武器模型|大剑|长剑|能量刀|能量剑|光剑|太刀|武士刀|长刀|战刀|长戟|盾牌|法杖|弓箭|手枪|步枪|狙击枪|匕首|齿轮|机关模型|传送门|跳板|载具|汽车|越野车|卡车|马车|船只|帆船|飞船|战斗机|坦克|机甲|体素|voxel|low-?poly|可破坏|破碎|碎块|树木|果树|松树|柏树|柳树|灌木|树冠|草丛|藤蔓|花丛|岩石|山石|巨石|sculta|forma|trim\s*sheet|prop|foliage|modular\s*kit|vehicle|mech|destructible)",
     re.IGNORECASE,
 )
 _FOLIAGE_SUB_RE = re.compile(
@@ -214,7 +219,7 @@ _GAMEPLAY_RE = re.compile(
     re.IGNORECASE,
 )
 _UI_HUD_RE = re.compile(
-    r"(\bui\b|\bhud\b|界面|弹窗|菜单|按钮|血条|经验条|技能栏|快捷栏|背包界面|商店界面|主菜单|结算界面|排行榜界面|排版|布局|适配|手机端|竖屏|横屏|平板|ipad|iphone|刘海|安全区|screengui|startergui|playergui|udim2|uiscale|resetonspawn|响应式|触控|图标)",
+    r"(\bui\b|\bhud\b|界面|弹窗|菜单|按钮|血条|经验条|技能栏|快捷栏|背包界面|商店界面|主菜单|结算界面|排行榜界面|排版|布局|适配|手机端|竖屏|横屏|平板|ipad|iphone|刘海|安全区|screengui|startergui|playergui|udim2|uiscale|resetonspawn|响应式|触控|图标|无障碍|本地化|多语言|手柄导航|手柄焦点|selectiongroup|preferredinput|formatbykey|autolocalize|scrollingframe|canvasgroup|billboardgui|maxvisiblegraphemes|wcag|xag)",
     re.IGNORECASE,
 )
 _ANIM_VFX_RE = re.compile(
@@ -241,10 +246,993 @@ _AUDIO_CAMERA_FEEL_RE = re.compile(
     r"(音频|音效|音乐|bgm|sfx|混音|声音|音量|soundgroup|闪避|ducking|相机|镜头|第三人称|第一人称|锁敌|fov|手感|打击感|顿帧|hitstop|震屏|跳跃|土狼时间|coyote|输入缓冲|摇杆|手柄|死区)",
     re.IGNORECASE,
 )
+_NEGATED_CLAUSE_RE = re.compile(
+    r"(?:不要|别|不用|无需|不需要|排除|除了|不做|别做|不要做)[^，。！？、；,;.\n]*"
+)
+
+
+def _strip_negated_clauses(text: str) -> str:
+    """Remove explicit negated clauses (e.g. '不要特效/别做动画') while preserving terms like 非人/非PBR/非写实."""
+    return _NEGATED_CLAUSE_RE.sub(" ", text or "")
 _BIG_SYSTEM_RE = re.compile(
     r"(整套|完整|从零|新建|打造|架构|大系统|战斗系统|背包系统|经济系统|商店系统|任务系统|存档系统|主菜单|完整hud|整套ui)",
     re.IGNORECASE,
 )
+
+# 12 deep full-workflow Modeling & Material sub-topic Skills (under knowledge/modeling/)
+MODELING_SUBTOPIC_SKILLS: list[dict[str, Any]] = [
+    {
+        "id": "trees_foliage",
+        "label": "树与自然植被",
+        "file": "modeling/trees_foliage.md",
+        "domains": ("scene_prop_foliage",),
+        "pattern": re.compile(
+            r"(树|乔木|松树|橡树|柏树|柳树|樱花|果树|枯树|古树|灌木|草丛|花草|花丛|藤蔓|蕨类|苔藓|树篱|树冠|树干|叶簇|叶片|植被|foliage|tree|bush|leaf|leaves|canopy|vine|grass)",
+            re.IGNORECASE,
+        ),
+    },
+    {
+        "id": "rocks_terrain_props",
+        "label": "山石、悬崖与地形地貌件",
+        "file": "modeling/rocks_terrain_props.md",
+        "domains": ("scene_prop_foliage",),
+        "pattern": re.compile(
+            r"(山石|岩石|巨石|石头|石块|悬崖|峭壁|礁石|岩板|洞穴石|石柱|碎石|地貌件|rock|cliff|boulder|stone|rubble|crag)",
+            re.IGNORECASE,
+        ),
+    },
+    {
+        "id": "modular_architecture",
+        "label": "模块化建筑与室内外硬表面",
+        "file": "modeling/modular_architecture.md",
+        "domains": ("scene_prop_foliage",),
+        "pattern": re.compile(
+            r"(建筑|模块化|建筑套件|墙体|墙壁|地板|屋顶|屋檐|门窗|立柱|柱子|柱础|楼梯|护栏|廊桥|石桥|桥梁|城墙|塔楼|风车|神庙|教堂|钟楼|拱门|房屋|木屋|室内隔断|硬表面套件|trim\s*sheet|modular|architecture|building|wall|bridge|tower|pillar|archway|roof)",
+            re.IGNORECASE,
+        ),
+    },
+    {
+        "id": "scene_props_mechanisms",
+        "label": "日常场景道具与可交互机关",
+        "file": "modeling/scene_props_mechanisms.md",
+        "domains": ("scene_prop_foliage",),
+        "pattern": re.compile(
+            r"(道具|家具|桌椅|桌子|椅子|路灯|灯笼|火把|宝箱|木箱|货箱|木桶|酒桶|货架|摊位|告示牌|控制台|仪表盘|拉杆|开关|压力板|闸门|陷阱|齿轮|机关|水井|雕塑|雕像|祭坛|长椅|栅栏|prop|chest|barrel|lamp|lantern|lever|mechanism|furniture|console|crate)",
+            re.IGNORECASE,
+        ),
+    },
+    {
+        "id": "weapons_gear",
+        "label": "武器与装备",
+        "file": "modeling/weapons_gear.md",
+        "domains": ("scene_prop_foliage", "character_outfit"),
+        "pattern": re.compile(
+            r"(武器|大剑|长剑|巨剑|单手剑|双手剑|能量刀|能量剑|光剑|太刀|武士刀|长刀|战刀|长戟|长矛|战斧|盾牌|法杖|弓箭|弓弩|手枪|步枪|狙击枪|冲锋枪|霰弹枪|枪械|射线枪|双刀|匕首|镰刀|箭袋|提灯|sword|katana|lightsaber|energy\s*blade|blaster|halberd|shield|staff|axe|gun|rifle|pistol|weapon|dagger|bow|spear)",
+            re.IGNORECASE,
+        ),
+    },
+    {
+        "id": "humanoid_characters_outfits",
+        "label": "人形角色与分层服饰",
+        "file": "modeling/humanoid_characters_outfits.md",
+        "domains": ("character_outfit",),
+        "pattern": re.compile(
+            r"(人形|人型|角色|人物|主角|玩家|npc|骑士|守夜人|巡卫|武士|法师|刺客|战士|头盔|面甲|面罩|兜帽|肩甲|护喉|护颈|胸甲|背甲|裙甲|臂铠|腿甲|战靴|披风|风衣|长袍|大衣|服饰|服装|衣褶|布料|盔甲|重甲|软装|素体|humanoid|character|knight|armor|outfit|helmet|cloak|cloth\s*sim|pauldron|cuirass)",
+            re.IGNORECASE,
+        ),
+    },
+    {
+        "id": "creatures_monsters",
+        "label": "非人生物与怪物",
+        "file": "modeling/creatures_monsters.md",
+        "domains": ("character_outfit",),
+        "pattern": re.compile(
+            r"(非人|四足|野兽|怪兽|怪物|巨兽|巨龙|飞龙|恶龙|龙类|史莱姆|魔像|石魔|树精|虫族|蜘蛛|蝎子|触手|多臂|翼魔|异形|生物体|灵兽|坐骑|狼|熊|虎|狮|蛇|creature|monster|beast|dragon|slime|golem|quadruped|spider)",
+            re.IGNORECASE,
+        ),
+    },
+    {
+        "id": "water_stylized_materials_pbr",
+        "label": "水体、风格化材质与 PBR 烘焙",
+        "file": "modeling/water_stylized_materials_pbr.md",
+        "domains": ("scene_prop_foliage", "character_outfit", "map_level"),
+        "pattern": re.compile(
+            r"(水体|水面|河流|河道|湖泊|海洋|瀑布|水池|水材质|风格化材质|pbr|烘焙|法线贴图|粗糙度|金属度|通道打包|orm|曲率|curvature|ao贴图|贴图锐化|diamond\s*sharpen|alpha:premul|oklab|oklch|water|bake|baking|stylized\s*material|normal\s*map|roughness|channel\s*pack)",
+            re.IGNORECASE,
+        ),
+    },
+    {
+        "id": "vehicles_mechs",
+        "label": "载具与大型机械/机甲",
+        "file": "modeling/vehicles_mechs.md",
+        "domains": ("scene_prop_foliage",),
+        "pattern": re.compile(
+            r"(载具|汽车|轿车|越野车|卡车|马车|火车|船只|帆船|战舰|飞船|战斗机|飞机|坦克|装甲车|机甲|工程机械|车轮|底盘|驾驶舱|炮塔|vehicle|car|truck|ship|spaceship|tank|mech|cockpit|wheel)",
+            re.IGNORECASE,
+        ),
+    },
+    {
+        "id": "faces_hair_eyes",
+        "label": "人脸、毛发与头部专精",
+        "file": "modeling/faces_hair_eyes.md",
+        "domains": ("character_outfit",),
+        "pattern": re.compile(
+            r"(人脸|脸部|面部|五官|头雕|表情拓扑|眼球|虹膜|角膜|眼睑|头发|发型|发束|刘海|毛发|插片发|hair\s*cards|facial\s*loop|face\s*sculpt|eyeball|stylized\s*head|anime\s*head)",
+            re.IGNORECASE,
+        ),
+    },
+    {
+        "id": "stylized_lowpoly_npr_voxel",
+        "label": "非 PBR 艺术风格专线（Low-Poly/三渲二/体素）",
+        "file": "modeling/stylized_lowpoly_npr_voxel.md",
+        "domains": ("scene_prop_foliage", "character_outfit"),
+        "pattern": re.compile(
+            r"(low-?poly|低模色板|调色板\s*uv|色板流|三渲二|二次元|卡通渲染|赛璐璐|描边壳|npr|cel-?shad|toon\s*shad|inverted\s*hull|体素|像素方块|voxel|magicavoxel|greedy\s*mesh|手绘风|hand-?painted)",
+            re.IGNORECASE,
+        ),
+    },
+    {
+        "id": "destructibles_damage_states",
+        "label": "可破坏资产与破碎断面",
+        "file": "modeling/destructibles_damage_states.md",
+        "domains": ("scene_prop_foliage",),
+        "pattern": re.compile(
+            r"(可破坏|破坏态|损毁态|战损态|砸碎|炸碎|破碎|碎块|碎片|断裂|断面|cell\s*fracture|destructible|fracture|shatter|debris|damage\s*state)",
+            re.IGNORECASE,
+        ),
+    },
+]
+
+MODELING_SUBTOPIC_BY_ID: dict[str, dict[str, Any]] = {s["id"]: s for s in MODELING_SUBTOPIC_SKILLS}
+
+
+def list_modeling_subtopic_skills() -> list[dict[str, Any]]:
+    """Return metadata for the 12 deep modeling & material sub-topic Skills."""
+    out: list[dict[str, Any]] = []
+    for s in MODELING_SUBTOPIC_SKILLS:
+        p = KNOWLEDGE_DIR / s["file"]
+        out.append(
+            {
+                "id": s["id"],
+                "label": s["label"],
+                "file": s["file"],
+                "exists": p.is_file(),
+                "sizeBytes": p.stat().st_size if p.is_file() else 0,
+            }
+        )
+    return out
+
+
+def resolve_modeling_subtopics(
+    domain: str,
+    sub_track: str,
+    user_text: str,
+    *,
+    max_skills: int = 2,
+) -> list[dict[str, Any]]:
+    """Select the 1-2 most relevant modeling sub-topic Skills for the current turn."""
+    txt = user_text or ""
+    if domain not in ("character_outfit", "scene_prop_foliage", "map_level"):
+        return []
+
+    if domain == "map_level":
+        water_skill = MODELING_SUBTOPIC_BY_ID["water_stylized_materials_pbr"]
+        if water_skill["pattern"].search(txt):
+            return [water_skill]
+        return []
+
+    scored: list[tuple[int, int, dict[str, Any]]] = []
+    for skill in MODELING_SUBTOPIC_SKILLS:
+        hits = len(skill["pattern"].findall(txt))
+        if hits > 0:
+            affinity = 1 if domain in skill["domains"] else 0
+            scored.append((hits, affinity, skill))
+
+    scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    chosen = [item[2] for item in scored[:max_skills]]
+    if chosen:
+        return chosen
+
+    if domain == "character_outfit":
+        default_id = "creatures_monsters" if sub_track == "creature_monster" else "humanoid_characters_outfits"
+        return [MODELING_SUBTOPIC_BY_ID[default_id]]
+    default_id = "trees_foliage" if sub_track == "foliage_organic" else "scene_props_mechanisms"
+    return [MODELING_SUBTOPIC_BY_ID[default_id]]
+
+
+# 8 deep full-workflow Map & Level Design sub-topic Skills (under knowledge/level_design/)
+LEVEL_DESIGN_SUBTOPIC_SKILLS: list[dict[str, Any]] = [
+    {
+        "id": "blockout_metrics_scale",
+        "label": "白盒尺标、网格与人类尺度",
+        "file": "level_design/blockout_metrics_scale.md",
+        "domains": ("map_level",),
+        "pattern": re.compile(
+            r"(白盒|灰盒|白模关卡|尺标|尺度|比例尺|门宽|走廊宽|层高|台阶高|步高|网格对齐|跳跃距离|metric|metrics|blockout|greybox|graybox|whitebox|grid\s*snap|human\s*scale)",
+            re.IGNORECASE,
+        ),
+    },
+    {
+        "id": "spatial_flow_guiding_pacing",
+        "label": "动线引导、视线构图与节奏控制",
+        "file": "level_design/spatial_flow_guiding_pacing.md",
+        "domains": ("map_level",),
+        "pattern": re.compile(
+            r"(动线|路线|引导|视线|地标|远景|中景|近景|起承转合|节奏|疏密|松紧|迷路|寻路引导|引导线|门框构图|构图|wayfinding|sightline|leading\s*line|weenie|pacing|kishotenketsu|flow|landmark|framing)",
+            re.IGNORECASE,
+        ),
+    },
+    {
+        "id": "terrain_biomes_environment_storytelling",
+        "label": "地形地貌、生态群落与环境叙事",
+        "file": "level_design/terrain_biomes_environment_storytelling.md",
+        "domains": ("map_level",),
+        "pattern": re.compile(
+            r"(地形|地貌|高低差|悬崖|台地|岸线|河谷|峡谷|生态群落|生态簇|群落|植被分布|撒树|撒草|过渡带|环境叙事|废墟故事|战后痕迹|生活痕迹|自动材质|坡度混合|biome|terrain|elevation|environment\s*storytelling|environmental\s*storytelling|auto\s*material|ecotone|foliage\s*cluster)",
+            re.IGNORECASE,
+        ),
+    },
+    {
+        "id": "open_world_hubs_towns",
+        "label": "开放世界、主城枢纽与大世界布局",
+        "file": "level_design/open_world_hubs_towns.md",
+        "domains": ("map_level",),
+        "pattern": re.compile(
+            r"(开放世界|大世界|主城|城镇|村庄|集市|广场|枢纽|据点|兴趣点|三角法则|40秒|探索密度|区域划分|街区|中心城|安全区|open\s*world|hub|town|city|village|poi|point\s*of\s*interest|triangle\s*rule|district)",
+            re.IGNORECASE,
+        ),
+    },
+    {
+        "id": "combat_arenas_stealth_encounters",
+        "label": "战斗竞技场、掩体与潜行遭遇战",
+        "file": "level_design/combat_arenas_stealth_encounters.md",
+        "domains": ("map_level",),
+        "pattern": re.compile(
+            r"(竞技场|战斗区|战斗场地|交战区|遭遇战|掩体|半身掩体|全身掩体|绕后|侧翼|高打低|狙击点|潜行|隐蔽|阴影|视野盲区|巡逻路线|警戒|刷怪点|boss房|boss战场地|arena|cover|flank|stealth|encounter|combat\s*space|chokepoint|sight\s*cone)",
+            re.IGNORECASE,
+        ),
+    },
+    {
+        "id": "dungeons_interiors_verticality",
+        "label": "地牢室内、捷径回环与垂直分层",
+        "file": "level_design/dungeons_interiors_verticality.md",
+        "domains": ("map_level",),
+        "pattern": re.compile(
+            r"(地牢|地下城|迷宫|室内|室内关卡|房间|走廊|锁钥|钥匙门|单向门|捷径|回环|篝火|垂直|立体|多层|楼层|夹层|天桥|梯子|电梯|第三人称室内相机|防卡镜头|dungeon|interior|shortcut|loop|lock\s*and\s*key|verticality|multi-?level|floor|metroidvania|souls-?like)",
+            re.IGNORECASE,
+        ),
+    },
+    {
+        "id": "platforming_obby_puzzles",
+        "label": "平台跳跃、Obby 跑酷与空间解谜",
+        "file": "level_design/platforming_obby_puzzles.md",
+        "domains": ("map_level",),
+        "pattern": re.compile(
+            r"(跑酷|跳跃关卡|平台跳跃|跳台|踏板|移动平台|机关谜题|空间解谜|谜题|解谜|依赖图|检查点|存档点|容错|土狼时间|跳跃缓冲|obby|platformer|platforming|parkour|puzzle|checkpoint|coyote\s*time|jump\s*buffer|jump\s*arc)",
+            re.IGNORECASE,
+        ),
+    },
+    {
+        "id": "pvp_multiplayer_wave_arenas",
+        "label": "多人 PvP 对战、非对称目标与波次防线地图",
+        "file": "level_design/pvp_multiplayer_wave_arenas.md",
+        "domains": ("map_level",),
+        "pattern": re.compile(
+            r"(pvp|多人对战|对战地图|竞技地图|三线图|三线地图|对称地图|非对称|攻防图|推车图|占点图|爆破图|夺旗|撤离图|卡口|出生点|防堵门|重生点|波次防守|波次防线|尸潮|丧尸生存|防守图|塔防地图|风筝回环|three-?lane|symmetr|asymmetr|payload|koth|king\s*of\s*the\s*hill|domination|ctf|spawn\s*camp|spawnlocation|wave\s*defense|horde\s*mode|tower\s*defense|kiting\s*loop|extraction\s*map)",
+            re.IGNORECASE,
+        ),
+    },
+    {
+        "id": "level_optimization_streaming_collision",
+        "label": "关卡性能优化、流式加载、碰撞与寻路",
+        "file": "level_design/level_optimization_streaming_collision.md",
+        "domains": ("map_level", "debug_qa_opt"),
+        "pattern": re.compile(
+            r"(流式加载|流式|streaming|streamingenabled|occlusion|遮挡剔除|hlod|lod|draw\s*call|合批|碰撞体|碰撞盒|canquery|cantouch|cancollide|空气墙|穿墙|卡死|寻路网格|navmesh|pathfinding|pathfindingmodifier|场景优化|地图优化|地图掉帧|关卡优化|world\s*partition|collision\s*fidelity)",
+            re.IGNORECASE,
+        ),
+    },
+]
+
+LEVEL_DESIGN_SUBTOPIC_BY_ID: dict[str, dict[str, Any]] = {s["id"]: s for s in LEVEL_DESIGN_SUBTOPIC_SKILLS}
+
+
+def list_level_design_subtopic_skills() -> list[dict[str, Any]]:
+    """Return metadata for the 9 deep map & level design sub-topic Skills."""
+    out: list[dict[str, Any]] = []
+    for s in LEVEL_DESIGN_SUBTOPIC_SKILLS:
+        p = KNOWLEDGE_DIR / s["file"]
+        out.append(
+            {
+                "id": s["id"],
+                "label": s["label"],
+                "file": s["file"],
+                "exists": p.is_file(),
+                "sizeBytes": p.stat().st_size if p.is_file() else 0,
+            }
+        )
+    return out
+
+
+def resolve_level_design_subtopics(
+    domain: str,
+    user_text: str,
+    *,
+    max_skills: int = 2,
+) -> list[dict[str, Any]]:
+    """Select the 1-2 most relevant map & level design sub-topic Skills for the current turn."""
+    txt = user_text or ""
+    if domain not in ("map_level", "debug_qa_opt"):
+        return []
+
+    if domain == "debug_qa_opt":
+        opt_skill = LEVEL_DESIGN_SUBTOPIC_BY_ID["level_optimization_streaming_collision"]
+        if opt_skill["pattern"].search(txt):
+            return [opt_skill]
+        return []
+
+    scored: list[tuple[int, int, dict[str, Any]]] = []
+    for skill in LEVEL_DESIGN_SUBTOPIC_SKILLS:
+        hits = len(skill["pattern"].findall(txt))
+        if hits > 0:
+            affinity = 1 if domain in skill["domains"] else 0
+            scored.append((hits, affinity, skill))
+
+    scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    chosen = [item[2] for item in scored[:max_skills]]
+    if chosen:
+        return chosen
+
+    return [LEVEL_DESIGN_SUBTOPIC_BY_ID["blockout_metrics_scale"]]
+
+
+# 6 deep full-workflow Lighting, Color, Weather & Atmosphere sub-topic Skills (under knowledge/lighting_atmosphere/)
+LIGHTING_ATMOSPHERE_SUBTOPIC_SKILLS: list[dict[str, Any]] = [
+    {
+        "id": "outdoor_daylight_sky_atmosphere",
+        "label": "户外自然光、天空盒、大气散射与昼夜循环",
+        "file": "lighting_atmosphere/outdoor_daylight_sky_atmosphere.md",
+        "domains": ("map_level",),
+        "pattern": re.compile(
+            r"(户外光|自然光|日光|太阳光|阳光|月光|昼夜|日出|日落|黄昏|黄金时刻|蓝调时刻|正午|夜景|天空|天空盒|云层|大气散射|空气透视|clocktime|skybox|daylight|day-?night|golden\s*hour|sky\s*atmosphere|rayleigh|mie|outdoorambient|daynightconfig)",
+            re.IGNORECASE,
+        ),
+    },
+    {
+        "id": "interior_architectural_lighting",
+        "label": "室内空间、地下城与建筑布光",
+        "file": "lighting_atmosphere/interior_architectural_lighting.md",
+        "domains": ("map_level",),
+        "pattern": re.compile(
+            r"(室内光|室内布光|建筑布光|地牢布光|地下城打光|洞穴打光|漏光|防漏光|体素漏光|实用光源|火把光|壁灯|吊灯|点光源|聚光灯|面光源|反弹光|全局光照|暗部补光|pointlight|spotlight|surfacelight|light\s*leak|motivated\s*lighting|practical\s*light|lumen\s*gi|shadow\s*bias)",
+            re.IGNORECASE,
+        ),
+    },
+    {
+        "id": "color_grading_post_processing_tonemapping",
+        "label": "色彩管理、调色、后处理与 Tone Mapping",
+        "file": "lighting_atmosphere/color_grading_post_processing_tonemapping.md",
+        "domains": ("map_level",),
+        "pattern": re.compile(
+            r"(调色|色彩管理|后处理|曝光|自动曝光|色调映射|泛光|辉光|景深|暗角|色差|滤镜|色温|白平衡|色偏|lut|aces|agx|tonemap|tone\s*map|color\s*grading|post-?process|exposure|ev100|bloom|colorcorrection|depthoffield|exposurecompensation)",
+            re.IGNORECASE,
+        ),
+    },
+    {
+        "id": "weather_fog_volumetrics_mood",
+        "label": "天气系统、雾效、体积光与情绪氛围",
+        "file": "lighting_atmosphere/weather_fog_volumetrics_mood.md",
+        "domains": ("map_level",),
+        "pattern": re.compile(
+            r"(天气|下雨|雨天|暴雨|下雪|暴雪|沙尘暴|阴天|雾效|高度雾|体积雾|体积光|丁达尔|光柱|耶稣光|湿润|水洼|反光湿地|水下光影|水下雾|焦散|氛围|fog|volumetric|god\s*ray|light\s*shaft|sunrays|weather|wetness|caustics|underwater\s*lighting|atmosphere\.?haze)",
+            re.IGNORECASE,
+        ),
+    },
+    {
+        "id": "stylized_anime_lighting_cel_rim",
+        "label": "风格化、二次元与非写实 NPR 光影氛围",
+        "file": "lighting_atmosphere/stylized_anime_lighting_cel_rim.md",
+        "domains": ("map_level", "character_outfit", "scene_prop_foliage"),
+        "pattern": re.compile(
+            r"(二次元光影|风格化光影|赛璐璐光影|卡通光影|吉卜力光影|三渲二光影|非写实光影|轮廓光|边缘光|染色阴影|面部阴影|自定义法线|球形法线|cel\s*shad|npr\s*lighting|anime\s*lighting|stylized\s*lighting|rim\s*light|face\s*sdf|shadow\s*ramp|ghibli\s*lighting)",
+            re.IGNORECASE,
+        ),
+    },
+    {
+        "id": "lighting_performance_shadows_optimization",
+        "label": "光影性能预算、阴影剔除与多端降级",
+        "file": "lighting_atmosphere/lighting_performance_shadows_optimization.md",
+        "domains": ("map_level", "debug_qa_opt"),
+        "pattern": re.compile(
+            r"(光影性能|光影优化|阴影优化|阴影剔除|级联阴影|虚拟阴影|光源重叠|移动端光影|低画质降级|阴影掉帧|castshadow|shadow\s*cascade|csm|vsm|virtual\s*shadow|lumen\s*performance|lightingstyle|prioritizelightingquality|shadow\s*atlas|light\s*limit|stationary\s*light\s*overlap)",
+            re.IGNORECASE,
+        ),
+    },
+]
+
+LIGHTING_ATMOSPHERE_SUBTOPIC_BY_ID: dict[str, dict[str, Any]] = {
+    s["id"]: s for s in LIGHTING_ATMOSPHERE_SUBTOPIC_SKILLS
+}
+
+
+def list_lighting_atmosphere_subtopic_skills() -> list[dict[str, Any]]:
+    """Return metadata for the 6 deep lighting, color, weather & atmosphere sub-topic Skills."""
+    out: list[dict[str, Any]] = []
+    for s in LIGHTING_ATMOSPHERE_SUBTOPIC_SKILLS:
+        p = KNOWLEDGE_DIR / s["file"]
+        out.append(
+            {
+                "id": s["id"],
+                "label": s["label"],
+                "file": s["file"],
+                "exists": p.is_file(),
+                "sizeBytes": p.stat().st_size if p.is_file() else 0,
+            }
+        )
+    return out
+
+
+def resolve_lighting_atmosphere_subtopics(
+    domain: str,
+    user_text: str,
+    *,
+    max_skills: int = 2,
+) -> list[dict[str, Any]]:
+    """Select up to 2 most relevant lighting/color/weather/atmosphere sub-topic Skills when triggered."""
+    txt = user_text or ""
+    if domain not in ("map_level", "debug_qa_opt", "character_outfit", "scene_prop_foliage"):
+        return []
+
+    if domain == "debug_qa_opt":
+        opt_skill = LIGHTING_ATMOSPHERE_SUBTOPIC_BY_ID["lighting_performance_shadows_optimization"]
+        if opt_skill["pattern"].search(txt):
+            return [opt_skill]
+        return []
+
+    if domain in ("character_outfit", "scene_prop_foliage"):
+        npr_skill = LIGHTING_ATMOSPHERE_SUBTOPIC_BY_ID["stylized_anime_lighting_cel_rim"]
+        if npr_skill["pattern"].search(txt):
+            return [npr_skill]
+        return []
+
+    scored: list[tuple[int, int, dict[str, Any]]] = []
+    for skill in LIGHTING_ATMOSPHERE_SUBTOPIC_SKILLS:
+        hits = len(skill["pattern"].findall(txt))
+        if hits > 0:
+            affinity = 1 if domain in skill["domains"] else 0
+            scored.append((hits, affinity, skill))
+
+    scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return [item[2] for item in scored[:max_skills]]
+
+
+# 6 deep full-workflow Gameplay, 3C Feel, Combat, AI, Economy, Networking & Persistence sub-topic Skills (under knowledge/gameplay/)
+GAMEPLAY_SUBTOPIC_SKILLS: list[dict[str, Any]] = [
+    {
+        "id": "character_movement_camera_3c_feel",
+        "label": "3C 操控手感、角色移动、跳跃与相机控制",
+        "file": "gameplay/character_movement_camera_3c_feel.md",
+        "domains": ("gameplay_system",),
+        "pattern": re.compile(
+            r"(3c|操控手感|移动手感|跳跃手感|土狼时间|输入缓冲|边角纠正|下落重力|可变跳高|二段跳|墙跳|冲刺手感|弹簧臂|相机防穿墙|锁敌镜头|前进预瞄|摇杆死区|controllermanager|coyote\s*time|jump\s*buffer|corner\s*correction|bindtorenderstep|contextactionservice|inputcontext|inputaction|spring\s*arm|lock-?on\s*camera|camera\s*feel)",
+            re.IGNORECASE,
+        ),
+    },
+    {
+        "id": "combat_state_machines_hitboxes_juice",
+        "label": "战斗状态机、判定盒、连招窗口与打击反馈",
+        "file": "gameplay/combat_state_machines_hitboxes_juice.md",
+        "domains": ("gameplay_system", "animation_vfx"),
+        "pattern": re.compile(
+            r"(战斗系统|战斗状态机|前摇|活跃帧|后摇|取消窗口|连招|连击|伤害递减|无敌帧|闪避帧|弹反|格挡|韧性|硬直|判定盒|受击盒|扫掠判定|防穿透|单次去重|打击感|顿帧|震屏|击退|闪白|hitbox|hurtbox|i-?frames?|parry|hitstop|hitlag|trauma|screen\s*shake|blockcast|spherecast|shapecast|startup|recovery|poise|stagger)",
+            re.IGNORECASE,
+        ),
+    },
+    {
+        "id": "enemy_ai_fsm_behavior_pathfinding",
+        "label": "敌人 AI 状态机、行为树、感知与寻路协同",
+        "file": "gameplay/enemy_ai_fsm_behavior_pathfinding.md",
+        "domains": ("gameplay_system", "debug_qa_opt"),
+        "pattern": re.compile(
+            r"(敌人ai|怪物ai|npc\s*ai|ai寻路|状态机|分层状态机|行为树|效用ai|黑板|攻击令牌|围攻|交战槽位|仇恨|警戒半径|脱战|回位|前摇预警|寻路服务|巡逻|boss\s*ai|fsm|hfsm|behavior\s*tree|utility\s*ai|blackboard|attack\s*token|telegraph|leash|aggro|pathfindingservice|pathfindingmodifier|pathfindinglink|computeasync)",
+            re.IGNORECASE,
+        ),
+    },
+    {
+        "id": "economy_progression_loot_configs",
+        "label": "经济数值、掉落成长曲线、任务与可热调配置表",
+        "file": "gameplay/economy_progression_loot_configs.md",
+        "domains": ("gameplay_system",),
+        "pattern": re.compile(
+            r"(经济系统|货币|金币|商店|商城|购买|交易税|产消|通胀|回收|经验曲线|升级曲线|成长曲线|掉落表|加权掉落|概率|保底|伪随机|任务系统|任务依赖|配置表|热调|configservice|livetuning|深冻结|faucet|sink|xp\s*curve|loot\s*table|pity|prd|quest\s*dag|table\.freeze)",
+            re.IGNORECASE,
+        ),
+    },
+    {
+        "id": "multiplayer_server_authority_anticheat",
+        "label": "多人联机同步、服务端权威与防外挂校验",
+        "file": "gameplay/multiplayer_server_authority_anticheat.md",
+        "domains": ("gameplay_system", "debug_qa_opt"),
+        "pattern": re.compile(
+            r"(多人联机|联机同步|服务端权威|客户端预测|回滚|对账|实体插值|延迟补偿|防外挂|安全校验|恶意包|频控|限流|参数校验|网络归属权|remoteevent|remotefunction|unreliableremoteevent|invokeclient|setnetworkowner|network\s*ownership|server\s*authority|anti-?cheat|reconciliation|interpolation|lag\s*compensation|math\.isfinite|utf8\.len)",
+            re.IGNORECASE,
+        ),
+    },
+    {
+        "id": "persistence_datastore_session_locking",
+        "label": "存档系统、DataStore 会话锁、事务与热更新容错",
+        "file": "gameplay/persistence_datastore_session_locking.md",
+        "domains": ("gameplay_system", "debug_qa_opt"),
+        "pattern": re.compile(
+            r"(存档|读档|持久化|会话锁|防复制|刷物品|版本迁移|优雅关服|指数退避|datastore|datastoreservice|updateasync|setasync|bindtoclose|profileservice|profilestore|memorystoreservice|session\s*lock|schema\s*version|reconcile|usecache)",
+            re.IGNORECASE,
+        ),
+    },
+]
+
+GAMEPLAY_SUBTOPIC_BY_ID: dict[str, dict[str, Any]] = {s["id"]: s for s in GAMEPLAY_SUBTOPIC_SKILLS}
+
+
+def list_gameplay_subtopic_skills() -> list[dict[str, Any]]:
+    """Return metadata for the 6 deep gameplay sub-topic Skills."""
+    out: list[dict[str, Any]] = []
+    for s in GAMEPLAY_SUBTOPIC_SKILLS:
+        p = KNOWLEDGE_DIR / s["file"]
+        out.append(
+            {
+                "id": s["id"],
+                "label": s["label"],
+                "file": s["file"],
+                "exists": p.is_file(),
+                "sizeBytes": p.stat().st_size if p.is_file() else 0,
+            }
+        )
+    return out
+
+
+def resolve_gameplay_subtopics(
+    domain: str,
+    user_text: str,
+    *,
+    max_skills: int = 2,
+) -> list[dict[str, Any]]:
+    """Select up to 2 most relevant gameplay sub-topic Skills when triggered."""
+    txt = user_text or ""
+    if domain not in ("gameplay_system", "animation_vfx", "debug_qa_opt"):
+        return []
+
+    if domain == "animation_vfx":
+        combat_skill = GAMEPLAY_SUBTOPIC_BY_ID["combat_state_machines_hitboxes_juice"]
+        if combat_skill["pattern"].search(txt):
+            return [combat_skill]
+        return []
+
+    scored: list[tuple[int, int, dict[str, Any]]] = []
+    for skill in GAMEPLAY_SUBTOPIC_SKILLS:
+        if domain == "debug_qa_opt" and domain not in skill["domains"]:
+            continue
+        hits = len(skill["pattern"].findall(txt))
+        if hits > 0:
+            affinity = 1 if domain in skill["domains"] else 0
+            scored.append((hits, affinity, skill))
+
+    scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    chosen = [item[2] for item in scored[:max_skills]]
+    if chosen:
+        return chosen
+
+    if domain == "gameplay_system":
+        return [GAMEPLAY_SUBTOPIC_BY_ID["multiplayer_server_authority_anticheat"]]
+    return []
+
+
+# 6 deep full-workflow Rigging, Character Animation & Particle VFX sub-topic Skills (under knowledge/animation_vfx/)
+ANIMATION_VFX_SUBTOPIC_SKILLS: list[dict[str, Any]] = [
+    {
+        "id": "rigging_skinning_weights_motor6d",
+        "label": "骨骼绑定、蒙皮权重、SkinnedMesh 与 Motor6D/非人骨架",
+        "file": "animation_vfx/rigging_skinning_weights_motor6d.md",
+        "domains": ("animation_vfx", "character_outfit"),
+        "pattern": re.compile(
+            r"(骨骼|绑骨|骨架|蒙皮|权重|非人骨架|机械骨架|刚体权重|平滑权重|4骨骼|叶骨|armature|skinnedmesh|motor6d|animationconstraint|avatarjointupgrade|bone\.transform|transformedworldcframe|limit\s*total|auto\s*normalize|bind\s*pose|leaf\s*bones|rigging|skinning|r15\+)",
+            re.IGNORECASE,
+        ),
+    },
+    {
+        "id": "locomotion_combat_animation_blending",
+        "label": "步态循环、动作状态混合、AnimationPriority 与事件标记",
+        "file": "animation_vfx/locomotion_combat_animation_blending.md",
+        "domains": ("animation_vfx",),
+        "pattern": re.compile(
+            r"(步态|走路循环|跑步循环|滑步|动作混合|状态混合|上半身混合|动画层级|优先级|事件标记|关键帧标记|脚部ik|逆向动力学|locomotion|foot\s*slid|animationpriority|animationtrack|animator|getmarkerreachedsignal|keyframemarker|ikcontrol|adjustweight|adjustspeed|fadetime|action4|action3|action2|blend\s*mask)",
+            re.IGNORECASE,
+        ),
+    },
+    {
+        "id": "physics_ragdoll_secondary_motion",
+        "label": "布娃娃 Ragdoll、物理惯性、布料头发次级运动与关节限位",
+        "file": "animation_vfx/physics_ragdoll_secondary_motion.md",
+        "domains": ("animation_vfx",),
+        "pattern": re.compile(
+            r"(布娃娃|击飞倒地|关节限位|锥角|扭转限位|物理惯性|次级运动|弹簧骨|披风飘动|头发物理|尾巴物理|布料模拟|自碰撞抖动|ragdoll|ballsocketconstraint|nocollisionconstraint|rigidconstraint|requiresneck|platformstand|humanoidstatetype\.physics|upperangle|twistlimits|spring\s*bone|jiggle\s*bone|secondary\s*motion|half-?life)",
+            re.IGNORECASE,
+        ),
+    },
+    {
+        "id": "vfx_particles_flipbooks_trails_beams",
+        "label": "技能特效三层结构、ParticleEmitter、刀光 Trail/Beam 与序列帧 Flipbook",
+        "file": "animation_vfx/vfx_particles_flipbooks_trails_beams.md",
+        "domains": ("animation_vfx",),
+        "pattern": re.compile(
+            r"(技能特效|三层结构|粒子特效|粒子发射器|序列帧|刀光|剑气|拖尾|光束|射线特效|快入慢出|particleemitter|flipbook|grid2x2|grid4x4|grid8x8|flipbooklayout|flipbookmode|lightemission|lightinfluence|trail|beam|curvesize|texturemode|emit\()",
+            re.IGNORECASE,
+        ),
+    },
+    {
+        "id": "stylized_shader_vfx_materials_decals",
+        "label": "风格化特效材质、溶解/能量盾、水波地面印记与高亮反馈",
+        "file": "animation_vfx/stylized_shader_vfx_materials_decals.md",
+        "domains": ("animation_vfx",),
+        "pattern": re.compile(
+            r"(风格化特效|特效材质|溶解|能量盾|护盾|水波纹|地面印记|焦痕|裂纹|受击闪白|高亮反馈|轮廓高亮|uv滚屏|纹理滚动|自发光遮罩|highlight|adornee|depthmode|surfaceappearance|emissivemask|emissivestrength|decal|offsetstudsu|bloomeffect|dissolve|fresnel|hit-?flash)",
+            re.IGNORECASE,
+        ),
+    },
+    {
+        "id": "vfx_animation_performance_pooling",
+        "label": "动画与特效性能预算、粒子过绘剔除、对象池与跨端降级",
+        "file": "animation_vfx/vfx_animation_performance_pooling.md",
+        "domains": ("animation_vfx", "debug_qa_opt"),
+        "pattern": re.compile(
+            r"(粒子过绘|透明过绘|填充率|特效性能|动画性能|对象池|视距剔除|特效掉帧|跨端降级|256轨|轨道泄漏|overdraw|fill-?rate|partcache|object\s*pool|cframe\s*park|debris:additem|timescale|savedqualitylevel|fastcluster|stepanimation|gettrackbyanimationid|256\s*tracks|vfx\s*budget)",
+            re.IGNORECASE,
+        ),
+    },
+]
+
+ANIMATION_VFX_SUBTOPIC_BY_ID: dict[str, dict[str, Any]] = {s["id"]: s for s in ANIMATION_VFX_SUBTOPIC_SKILLS}
+
+
+def list_animation_vfx_subtopic_skills() -> list[dict[str, Any]]:
+    """Return metadata for the 6 deep rigging, animation & VFX sub-topic Skills."""
+    out: list[dict[str, Any]] = []
+    for s in ANIMATION_VFX_SUBTOPIC_SKILLS:
+        p = KNOWLEDGE_DIR / s["file"]
+        out.append(
+            {
+                "id": s["id"],
+                "label": s["label"],
+                "file": s["file"],
+                "exists": p.is_file(),
+                "sizeBytes": p.stat().st_size if p.is_file() else 0,
+            }
+        )
+    return out
+
+
+def resolve_animation_vfx_subtopics(
+    domain: str,
+    sub_track: str,
+    user_text: str,
+    *,
+    max_skills: int = 2,
+) -> list[dict[str, Any]]:
+    """Select up to 2 most relevant animation & VFX sub-topic Skills when triggered."""
+    txt = user_text or ""
+    if domain not in ("animation_vfx", "character_outfit", "debug_qa_opt"):
+        return []
+
+    if domain == "character_outfit":
+        rig_skill = ANIMATION_VFX_SUBTOPIC_BY_ID["rigging_skinning_weights_motor6d"]
+        if rig_skill["pattern"].search(txt):
+            return [rig_skill]
+        return []
+
+    if domain == "debug_qa_opt":
+        perf_skill = ANIMATION_VFX_SUBTOPIC_BY_ID["vfx_animation_performance_pooling"]
+        if perf_skill["pattern"].search(txt):
+            return [perf_skill]
+        return []
+
+    scored: list[tuple[int, int, dict[str, Any]]] = []
+    for skill in ANIMATION_VFX_SUBTOPIC_SKILLS:
+        hits = len(skill["pattern"].findall(txt))
+        if hits > 0:
+            affinity = 1 if domain in skill["domains"] else 0
+            scored.append((hits, affinity, skill))
+
+    scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    chosen = [item[2] for item in scored[:max_skills]]
+    if chosen:
+        return chosen
+
+    default_id = (
+        "vfx_particles_flipbooks_trails_beams"
+        if sub_track == "vfx_juice"
+        else "locomotion_combat_animation_blending"
+    )
+    return [ANIMATION_VFX_SUBTOPIC_BY_ID[default_id]]
+
+
+# 6 deep full-workflow Game UI/UX, Multi-Screen & Juice sub-topic Skills (under knowledge/ui_hud/)
+UI_HUD_SUBTOPIC_SKILLS: list[dict[str, Any]] = [
+    {
+        "id": "hud_information_architecture_clarity",
+        "label": "战斗 HUD 信息架构、首屏可读性与视觉动线",
+        "file": "ui_hud/hud_information_architecture_clarity.md",
+        "domains": ("ui_hud",),
+        "pattern": re.compile(
+            r"(战斗\s*hud|hud\s*架构|信息架构|首屏可读|视觉动线|叙事ui|空间血条|头顶血条|准星|受击方向|低血晕影|状态栏|screengui|displayorder|resetonspawn|zindexbehavior|billboardgui|setcoreguienabled|coreguitype|diegetic|non-?diegetic|meta\s*ui)",
+            re.IGNORECASE,
+        ),
+    },
+    {
+        "id": "responsive_multiscreen_safearea_layout",
+        "label": "四端响应式布局、刘海安全区与多分辨率适配",
+        "file": "ui_hud/responsive_multiscreen_safearea_layout.md",
+        "domains": ("ui_hud",),
+        "pattern": re.compile(
+            r"(四端|响应式|刘海|灵动岛|安全区|多分辨率|横竖屏|竖屏|横屏|手机端适配|平板适配|触控热区|拇指区|文字截断|screeninsets|coreuisafeinsets|devicesafeinsets|getguiinset|ignoreguiinset|udim2|anchorpoint|uiscale|uiaspectratioconstraint|uisizeconstraint|uitextsizeconstraint|textscaled|uiflexitem|jumpbutton)",
+            re.IGNORECASE,
+        ),
+    },
+    {
+        "id": "ui_juice_microinteractions_feedback",
+        "label": "UI 微交互 Juice、数值跳动、延迟扣血残影与动效曲线",
+        "file": "ui_hud/ui_juice_microinteractions_feedback.md",
+        "domains": ("ui_hud",),
+        "pattern": re.compile(
+            r"(微交互|ui\s*juice|按钮微弹|悬停动效|数值跳动|金币滚动|扣血残影|延迟扣血|回血预览|低血脉冲|进度条扫光|缓动曲线|轻提示|toast|tweenservice|tweeninfo|easingstyle|uigradient|uistroke|uicorner|damage\s*trail|ghost\s*bar|rolling\s*counter)",
+            re.IGNORECASE,
+        ),
+    },
+    {
+        "id": "inventory_shop_dialog_modals_ux",
+        "label": "背包网格、商店弹窗、对话系统与防穿透状态机",
+        "file": "ui_hud/inventory_shop_dialog_modals_ux.md",
+        "domains": ("ui_hud",),
+        "pattern": re.compile(
+            r"(背包界面|背包网格|商店弹窗|二次确认|物品对比|对话系统|打字机|防穿透|点击穿透|模态栈|第一人称解锁鼠标|滚动列表|scrollingframe|automaticcanvassize|absolutecontentsize|verticalscrollbarinset|maxvisiblegraphemes|utf8\.graphemes|guibutton\.modal|lockfirstperson|proximityprompt|modal\s*stack|typewriter)",
+            re.IGNORECASE,
+        ),
+    },
+    {
+        "id": "gamepad_touch_accessibility_localization",
+        "label": "键鼠/触屏/手柄多端输入适配、无障碍与本地化",
+        "file": "ui_hud/gamepad_touch_accessibility_localization.md",
+        "domains": ("ui_hud",),
+        "pattern": re.compile(
+            r"(手柄导航|手柄焦点|三端输入|无障碍|色盲|对比度|字幕|减弱动效|本地化|多语言|文本膨胀|翻译|preferredinput|touchenabled|selectiongroup|selectionbehavior|selectedobject|nextselection|preferredtransparency|preferredtextsize|reducedmotionenabled|localizationservice|autolocalize|formatbykey|wcag|xag)",
+            re.IGNORECASE,
+        ),
+    },
+    {
+        "id": "ui_rendering_performance_state_management",
+        "label": "UI 渲染性能、CanvasGroup 显存预算、Draw Call 与状态驱动架构",
+        "file": "ui_hud/ui_rendering_performance_state_management.md",
+        "domains": ("ui_hud", "debug_qa_opt"),
+        "pattern": re.compile(
+            r"(ui\s*性能|ui\s*渲染|ui\s*卡顿|ui\s*优化|离屏纹理|显存预算|虚拟化滚动|槽位池|布局重排|状态驱动|连接泄漏|canvasgroup|renderuitexture|updateuilayouts|imagerectoffset|maxdistance|surfacegui|react-?lua|fusion|destroying|virtualiz|ui\s*pool|ui\s*reflow)",
+            re.IGNORECASE,
+        ),
+    },
+]
+
+UI_HUD_SUBTOPIC_BY_ID: dict[str, dict[str, Any]] = {s["id"]: s for s in UI_HUD_SUBTOPIC_SKILLS}
+
+
+def list_ui_hud_subtopic_skills() -> list[dict[str, Any]]:
+    """Return metadata for the 6 deep game UI/UX sub-topic Skills."""
+    out: list[dict[str, Any]] = []
+    for s in UI_HUD_SUBTOPIC_SKILLS:
+        p = KNOWLEDGE_DIR / s["file"]
+        out.append(
+            {
+                "id": s["id"],
+                "label": s["label"],
+                "file": s["file"],
+                "exists": p.is_file(),
+                "sizeBytes": p.stat().st_size if p.is_file() else 0,
+            }
+        )
+    return out
+
+
+def resolve_ui_hud_subtopics(
+    domain: str,
+    user_text: str,
+    *,
+    max_skills: int = 2,
+) -> list[dict[str, Any]]:
+    """Select up to 2 most relevant UI/UX sub-topic Skills when triggered."""
+    txt = user_text or ""
+    if domain not in ("ui_hud", "debug_qa_opt"):
+        return []
+
+    if domain == "debug_qa_opt":
+        perf_skill = UI_HUD_SUBTOPIC_BY_ID["ui_rendering_performance_state_management"]
+        if perf_skill["pattern"].search(txt):
+            return [perf_skill]
+        return []
+
+    scored: list[tuple[int, int, dict[str, Any]]] = []
+    for skill in UI_HUD_SUBTOPIC_SKILLS:
+        hits = len(skill["pattern"].findall(txt))
+        if hits > 0:
+            affinity = 1 if domain in skill["domains"] else 0
+            scored.append((hits, affinity, skill))
+
+    scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    chosen = [item[2] for item in scored[:max_skills]]
+    if chosen:
+        return chosen
+
+    return [UI_HUD_SUBTOPIC_BY_ID["responsive_multiscreen_safearea_layout"]]
+
+
+# 6 deep full-workflow Game Audio, Mixing & Spatial Sound sub-topic Skills (under knowledge/audio/)
+AUDIO_SUBTOPIC_SKILLS: list[dict[str, Any]] = [
+    {
+        "id": "audio_architecture_buses_loudness_mixing",
+        "label": "音频母线架构、响度标准（LUFS）与动态混音/闪避",
+        "file": "audio/audio_architecture_buses_loudness_mixing.md",
+        "domains": ("gameplay_system", "ui_hud", "debug_qa_opt"),
+        "pattern": re.compile(
+            r"(母线|总线|音频架构|混音|响度|lufs|lkfs|dbtp|侧链|闪避|ducking|sidechain|高通|频段让位|eq\s*carving|hdr\s*audio|audiofader|audiocompressor|audioequalizer|audiodeviceoutput|soundgroup|aswg-r001|bs\.1770)",
+            re.IGNORECASE,
+        ),
+    },
+    {
+        "id": "combat_foley_sfx_layering_variation",
+        "label": "战斗打击音效、拟音三层叠加与反疲劳变体设计",
+        "file": "audio/combat_foley_sfx_layering_variation.md",
+        "domains": ("gameplay_system", "animation_vfx", "ui_hud"),
+        "pattern": re.compile(
+            r"(打击音效|战斗音效|战斗打击.*音效|分层音效|拟音|foley|三层叠加|瞬态|反疲劳|机枪效应|洗牌袋|轮播变体|脚步声|地面材质音效|连击音高|ui\s*音效|ui\s*sfx|shuffle-?bag|round-?robin|machine-?gun|playbackspeed|audiopitchshifter|pitchshiftsoundeffect|floormaterial)",
+            re.IGNORECASE,
+        ),
+    },
+    {
+        "id": "spatial_3d_audio_attenuation_occlusion_reverb",
+        "label": "3D 空间声场、距离衰减曲线、遮挡与环境混响",
+        "file": "audio/spatial_3d_audio_attenuation_occlusion_reverb.md",
+        "domains": ("map_level", "gameplay_system", "debug_qa_opt"),
+        "pattern": re.compile(
+            r"(空间音频|3d\s*音频|3d\s*声场|距离衰减|衰减曲线|隔墙|遮挡|阻挡|低通滤波|声学模拟|环境混响|区域混响|多普勒|听者定位|audioemitter|audiolistener|audioreverb|audiofilter|acousticsimulationenabled|audiocancollide|setdistanceattenuation|rolloffmode|inversetapered|ambientreverb|reverbsoundeffect|dopplerscale|occlusion|obstruction)",
+            re.IGNORECASE,
+        ),
+    },
+    {
+        "id": "adaptive_interactive_music_bgm_systems",
+        "label": "自适应动态配乐、垂直分层与水平无缝切段",
+        "file": "audio/adaptive_interactive_music_bgm_systems.md",
+        "domains": ("gameplay_system", "map_level"),
+        "pattern": re.compile(
+            r"(动态配乐|自适应音乐|动态\s*bgm|垂直分层|水平切段|多轨分茎|等功率|交叉淡化|节拍切段|无缝循环|战斗切歌|过门|adaptive\s*music|vertical\s*layer|horizontal\s*re-?sequenc|equal-?power|crossfade|stinger|loopregion|playbackregion|getmixertime|respectfilteringenabled)",
+            re.IGNORECASE,
+        ),
+    },
+    {
+        "id": "ambient_soundscapes_weather_environmental_audio",
+        "label": "环境声景、天气动态声场与世界沉浸感",
+        "file": "audio/ambient_soundscapes_weather_environmental_audio.md",
+        "domains": ("map_level", "gameplay_system"),
+        "pattern": re.compile(
+            r"(环境声景|环境音|底噪|房间底噪|鸟鸣|虫鸣|河流声|瀑布声|伪样条|天气声场|雨声|雷声|声速延迟|室内躲雨|室内外低通|soundscape|ambience|room\s*tone|volumetricaudio|getpartboundsinbox|thunder\s*delay)",
+            re.IGNORECASE,
+        ),
+    },
+    {
+        "id": "audio_performance_voice_budget_streaming_memory",
+        "label": "音频性能预算、复音上限、对象池与客户端防爆音",
+        "file": "audio/audio_performance_voice_budget_streaming_memory.md",
+        "domains": ("gameplay_system", "debug_qa_opt"),
+        "pattern": re.compile(
+            r"(音频性能|音频优化|音频卡顿|复音|声道上限|声音窃取|音频对象池|防爆音|削波|限幅器|音频预加载|私有音频|音频权限|voice\s*budget|voice\s*stealing|audiolimiter|compressorsoundeffect|preloadasync|playonremove|isready|audio\s*privacy|clipping|rolloffmaxdistance)",
+            re.IGNORECASE,
+        ),
+    },
+]
+
+AUDIO_SUBTOPIC_BY_ID: dict[str, dict[str, Any]] = {s["id"]: s for s in AUDIO_SUBTOPIC_SKILLS}
+
+
+def list_audio_subtopic_skills() -> list[dict[str, Any]]:
+    """Return metadata for the 6 deep game audio, mixing & spatial sound sub-topic Skills."""
+    out: list[dict[str, Any]] = []
+    for s in AUDIO_SUBTOPIC_SKILLS:
+        p = KNOWLEDGE_DIR / s["file"]
+        out.append(
+            {
+                "id": s["id"],
+                "label": s["label"],
+                "file": s["file"],
+                "exists": p.is_file(),
+                "sizeBytes": p.stat().st_size if p.is_file() else 0,
+            }
+        )
+    return out
+
+
+def resolve_audio_subtopics(
+    domain: str,
+    user_text: str,
+    *,
+    max_skills: int = 2,
+) -> list[dict[str, Any]]:
+    """Select up to 2 most relevant audio sub-topic Skills when audio intent is explicitly present."""
+    txt = user_text or ""
+    if domain not in ("gameplay_system", "map_level", "animation_vfx", "ui_hud", "debug_qa_opt"):
+        return []
+
+    scored: list[tuple[int, int, dict[str, Any]]] = []
+    for skill in AUDIO_SUBTOPIC_SKILLS:
+        if domain == "debug_qa_opt" and domain not in skill["domains"]:
+            continue
+        hits = len(skill["pattern"].findall(txt))
+        if hits > 0:
+            affinity = 1 if domain in skill["domains"] else 0
+            scored.append((hits, affinity, skill))
+
+    scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return [item[2] for item in scored[:max_skills]]
+
+
+def select_turn_subtopic_skills(
+    domain: str,
+    sub_track: str,
+    user_text: str,
+    *,
+    max_total: int = 3,
+) -> dict[str, list[dict[str, Any]]]:
+    """Select and globally cap cross-cluster sub-topic Skills (<= max_total per turn) to prevent prompt bloat."""
+    txt = _strip_negated_clauses(user_text)
+    raw_groups: list[tuple[str, list[dict[str, Any]]]] = [
+        ("modeling", resolve_modeling_subtopics(domain, sub_track, txt)),
+        ("level_design", resolve_level_design_subtopics(domain, txt)),
+        ("lighting_atmosphere", resolve_lighting_atmosphere_subtopics(domain, txt)),
+        ("gameplay", resolve_gameplay_subtopics(domain, txt)),
+        ("animation_vfx", resolve_animation_vfx_subtopics(domain, sub_track, txt)),
+        ("ui_hud", resolve_ui_hud_subtopics(domain, txt)),
+        ("audio", resolve_audio_subtopics(domain, txt, max_skills=max_total)),
+    ]
+
+    # Zero-hit fallback items (e.g. default anti-cheat or blockout) should ONLY survive
+    # when NO cluster matched any explicit keyword in user_text.
+    has_any_explicit_hit = any(
+        len(item["pattern"].findall(txt)) > 0
+        for _, items in raw_groups
+        for item in items
+    )
+    if has_any_explicit_hit:
+        filtered_groups: list[tuple[str, list[dict[str, Any]]]] = []
+        for cluster_name, items in raw_groups:
+            explicit_items = [it for it in items if len(it["pattern"].findall(txt)) > 0]
+            filtered_groups.append((cluster_name, explicit_items))
+        raw_groups = filtered_groups
+
+    total = sum(len(items) for _, items in raw_groups)
+    if total <= max_total:
+        return {k: items for k, items in raw_groups}
+
+    ranked: list[tuple[int, int, str, dict[str, Any]]] = []
+    for cluster_name, items in raw_groups:
+        for item in items:
+            hits = len(item["pattern"].findall(txt))
+            affinity = 1 if domain in item.get("domains", ()) else 0
+            ranked.append((hits, affinity, cluster_name, item))
+    ranked.sort(key=lambda r: (r[0], r[1]), reverse=True)
+
+    out: dict[str, list[dict[str, Any]]] = {k: [] for k, _ in raw_groups}
+    seen_files: set[str] = set()
+    for _, _, cluster_name, item in ranked:
+        if len(seen_files) >= max_total:
+            break
+        if item["file"] in seen_files:
+            continue
+        seen_files.add(item["file"])
+        out[cluster_name].append(item)
+    return out
 
 
 def list_workflow_domains() -> list[dict[str, Any]]:
@@ -342,7 +1330,7 @@ def classify_workflow_domain(
             "secondaryDomains": [],
         }
 
-    txt = (user_text or "").strip()
+    txt = _strip_negated_clauses(user_text).strip()
     scores: dict[str, float] = {d: 0.0 for d in VALID_CONCRETE_DOMAINS}
 
     def _hits(pat: re.Pattern[str]) -> int:
@@ -954,37 +1942,60 @@ def build_domain_stage_plan(
     return [{"index": idx, "status": "pending", **st} for idx, st in enumerate(stages, start=1)]
 
 
-def build_stage_execution_footer(domain_info: dict[str, Any], stage: dict[str, Any]) -> str:
-    """Build a domain- & stage-aware execution footer (never leaks map-only commands into Blender/Code/ReadOnly stages!)."""
+def build_stage_execution_footer(
+    domain_info: dict[str, Any],
+    stage: dict[str, Any],
+    *,
+    strength_profile: dict[str, Any] | None = None,
+) -> str:
+    """Build a domain-, stage-, and model-strength-aware execution footer."""
     dom = str(domain_info.get("domain") or "gameplay_system")
     st_id = str(stage.get("id") or "")
     is_readonly_or_plan = bool(stage.get("readOnlyOrPlanning")) or st_id in ("stage_0_concept", "repro_evidence", "scope_decision")
+    ro_steps = int((strength_profile or {}).get("readonlyMaxSteps") or 10)
+    st_steps = int((strength_profile or {}).get("stageMaxSteps") or 14)
+    tier = str((strength_profile or {}).get("tier") or "S3")
+    is_probe = bool((strength_profile or {}).get("explorationProbe"))
+    if tier == "S1_S2":
+        pace_note = "\n- 轻量模型稳健约束：每次只执行 1 个聚焦子改动并立即回读核验，优先调用确定性工具/黄金代码片段。"
+    elif tier == "S5_PLUS":
+        probe_suffix = "（当前为受控试探回合，一次通过将固化 S5+，若返工将自动回落）" if is_probe else ""
+        pace_note = (
+            f"\n- S5+ 质变自主模式{probe_suffix}：已开放动态阶段折叠与全工具面，可直接跨阶段一次性直出完成核心构造与调优；但终验硬门禁绝不跳过或降级。"
+        )
+    elif tier == "S4":
+        probe_suffix = "（当前为受控试探回合）" if is_probe else ""
+        pace_note = f"\n- 强模型快车道（S4）{probe_suffix}：可合并相邻探测与批量修改提升效率，但终验硬门禁绝不省略。"
+    else:
+        pace_note = ""
 
     if st_id == "stage_0_concept":
         return (
-            "本阶段执行铁律（预算 10 步 · 视觉锚点单次直出与用户审图阶段）：\n"
+            f"本阶段执行铁律（预算 {ro_steps} 步 · 视觉锚点单次直出与用户审图阶段）：\n"
             "1. 优先调 `generate_concept_art`（或 Antigravity CLI 内置 `image-generator`），**每个视角严格只生成 1 次**（子代理 Prompt 首行必写 `STRICT: Call generate_image ONCE only. Do NOT generate v2/v3`，最多 2 并发防 429），严禁 AI 私自重画烧额度，也严禁在用户确认前抢先开雕或建图。\n"
             "2. 拿到首版图立刻落盘并拼四视角总览推到画布，**效果图质检交由用户决定**，立即调 `ask_user`（或输出 `dreamcraft-choice`）请用户选择「全部选用，按此图开做」「指定某视角修改」「我先自己拖图」。"
         )
     if is_readonly_or_plan:
         return (
-            "本阶段执行铁律（预算 10 步 · 只读取证/规划拍板阶段）：\n"
+            f"本阶段执行铁律（预算 {ro_steps} 步 · 只读取证/规划拍板阶段）：\n"
             "1. 本阶段专注只读诊断或方案拆解，**严禁提前盲改代码或场景**；用最少次数查询工具一次拿全证据。\n"
             "2. 清晰列出根因或按工种拆解的依赖清单；涉及方向/风险抉择时调 `ask_user` 请用户拍板。"
         )
     if dom in ("character_outfit", "scene_prop_foliage"):
         return (
-            "本阶段执行铁律（预算 14 步 · 3D 建模专精阶段）：\n"
+            f"本阶段执行铁律（预算 {st_steps} 步 · 3D 建模专精阶段）：\n"
             "1. 禁止重复读取 AGENTS.md / MODELING_PIPELINE.md；直接用 `blender_run` / `sculta_eval` + `model_part_sculpt` 落地真实几何与材质改动，严禁空改或只写口头计划。\n"
             "2. 导出 `.glb/.fbx` 后必调 `qa_check_model(deep_audit=True)` 干净回读，并产出多角度四视图 / `compare_sheet` 左右对照图核验；需导入 Roblox Studio 时可直接调 `roblox_open_cloud_upload_asset` 经 Open Cloud 自动上传并入场（免手点 Import 弹窗）。\n"
             "3. 角色/怪物逐件精雕锁母版节点必须调 `ask_user` 请用户拍板锁定后再进入下一件。"
+            + pace_note
         )
     if dom == "map_level":
         return (
-            "本阶段执行铁律（预算 14 步 · 地图关卡专精阶段）：\n"
+            f"本阶段执行铁律（预算 {st_steps} 步 · 地图关卡专精阶段）：\n"
             "1. 禁止重复读取 AGENTS.md / MODELING_PIPELINE.md；先用 1 次 `studio_scene_graph(render_contour=True)` 获取 AABB/高程等高线/多层垂直表面，再合并为 1–2 个 `studio_apply_scene_patch` 事务一次性落地（5 点贴地/陡坡石基/三级生态簇/道路净空避让）。\n"
             "2. 严禁只做只读探测或口头计划就交卷；改完调 `studio_capture_snapshot(multi_angle=True)` 联拍 4 视角核验，回复末尾附 1 行关键地标/海拔坐标供下阶段复用。\n"
             "3. 仅遇必须由用户拍板的阻塞分歧时调 `ask_user`。"
+            + pace_note
         )
     if dom in ("gameplay_system", "ui_hud"):
         verify_hint = (
@@ -993,29 +2004,40 @@ def build_stage_execution_footer(domain_info: dict[str, Any], stage: dict[str, A
             else "改完跑 `qa_check_scripts` + `qa_check_security` + 带本轮业务断言的 `studio_verify_gameplay`。"
         )
         return (
-            "本阶段执行铁律（预算 14 步 · 脚本与界面工程阶段）：\n"
+            f"本阶段执行铁律（预算 {st_steps} 步 · 脚本与界面工程阶段）：\n"
             "1. 禁止重复读取冗余规则文档；直接通过 `read_file` → `write_file`/`edit_file` → `studio_sync_script` 落地真实代码（数值收口标准 Config 表，ModuleScript 热更注意 `:Clone()`）。\n"
             f"2. 严禁只输出口头设计计划不写代码；{verify_hint}\n"
             "3. 仅遇大系统方向或接口分歧时调 `ask_user`。"
+            + pace_note
         )
     if dom == "animation_vfx":
         return (
-            "本阶段执行铁律（预算 14 步 · 骨骼动作与特效阶段）：\n"
+            f"本阶段执行铁律（预算 {st_steps} 步 · 骨骼动作与特效阶段）：\n"
             "1. 直接落地真实骨架/动画关键帧/粒子 VFX 改动，将判定点绑至 `KeyframeMarker`、临时特效接对象池/`Debris`、调参收口 Config。\n"
             "2. 验收阶段必调 `studio_capture_motion_preview(dual_angle=True)` 输出双机位 8 帧 WebP + 2×4 分解条图（离线 Blender 亦必出多帧分解图，严禁静图或 `.html` 上画布）。"
+            + pace_note
         )
     return (
-        "本阶段执行铁律（预算 14 步）：\n"
+        f"本阶段执行铁律（预算 {st_steps} 步）：\n"
         "1. 禁止重复读取 AGENTS.md 等静态规则文档；合并探测与写入步骤直接落地实际改动，严禁仅口头承诺「我会做…」。\n"
         "2. 改动完成后按所属工种运行对应专项质检与实机验收，并在末尾给出简洁的验证结果摘要。"
+        + pace_note
     )
 
 
-def build_domain_workflow_prompt(domain_info: dict[str, Any], *, user_text: str = "") -> str:
-    """Build dynamic per-turn workflow directive + domain-specific playbook (zero KV-cache bloat on static prefix)."""
+def build_domain_workflow_prompt(
+    domain_info: dict[str, Any],
+    *,
+    user_text: str = "",
+    model_name: str = "",
+    effort: str = "",
+    strength_profile: dict[str, Any] | None = None,
+) -> str:
+    """Build dynamic per-turn workflow directive + model-strength-adapted playbooks."""
     dom = str(domain_info.get("domain") or "gameplay_system")
     meta = DOMAIN_BY_ID.get(dom) or DOMAIN_BY_ID["gameplay_system"]
     sub = str(domain_info.get("subTrack") or _resolve_sub_track(dom, user_text))
+    profile = strength_profile or resolve_model_strength_profile(model_name, dom, effort=effort)
 
     boundary_notes: dict[str, str] = {
         "character_outfit": (
@@ -1044,6 +2066,7 @@ def build_domain_workflow_prompt(domain_info: dict[str, Any], *, user_text: str 
         f"=== 【本轮智能工作流路由：{meta['icon']} {meta['label']}（{dom}{('/' + sub) if sub else ''}）】 ===",
         f"- 路由说明：{domain_info.get('reason') or meta['desc']}",
         f"- 工种边界铁律：{boundary_notes.get(dom, meta['desc'])}",
+        format_tool_calling_directive(profile, dom),
     ]
     if meta.get("preferredTools"):
         lines.append("- 本工作流优先工具链：" + " → ".join(f"`{t}`" for t in meta["preferredTools"]))
@@ -1054,7 +2077,64 @@ def build_domain_workflow_prompt(domain_info: dict[str, Any], *, user_text: str 
             lines.append(f"- 伴随关联工种：{'、'.join(sec_lbls)}（主次分明，先守住主工种门禁再衔接）")
 
     playbook_files = list(meta.get("playbookFiles") or [])
-    if _AUDIO_CAMERA_FEEL_RE.search(user_text or ""):
+    selected_subtopics = select_turn_subtopic_skills(dom, sub, user_text, max_total=3)
+    modeling_subtopics = selected_subtopics["modeling"]
+    if modeling_subtopics:
+        lines.append(
+            "- 本轮精准挂载专项建模 Skill："
+            + "、".join(f"{s['label']}（`{s['file']}`）" for s in modeling_subtopics)
+        )
+        for s in modeling_subtopics:
+            playbook_files.append(s["file"])
+    level_design_subtopics = selected_subtopics["level_design"]
+    if level_design_subtopics:
+        lines.append(
+            "- 本轮精准挂载专项关卡 Skill："
+            + "、".join(f"{s['label']}（`{s['file']}`）" for s in level_design_subtopics)
+        )
+        for s in level_design_subtopics:
+            playbook_files.append(s["file"])
+    lighting_subtopics = selected_subtopics["lighting_atmosphere"]
+    if lighting_subtopics:
+        lines.append(
+            "- 本轮精准挂载专项光影氛围 Skill："
+            + "、".join(f"{s['label']}（`{s['file']}`）" for s in lighting_subtopics)
+        )
+        for s in lighting_subtopics:
+            playbook_files.append(s["file"])
+    gameplay_subtopics = selected_subtopics["gameplay"]
+    if gameplay_subtopics:
+        lines.append(
+            "- 本轮精准挂载专项玩法 Skill："
+            + "、".join(f"{s['label']}（`{s['file']}`）" for s in gameplay_subtopics)
+        )
+        for s in gameplay_subtopics:
+            playbook_files.append(s["file"])
+    animation_vfx_subtopics = selected_subtopics["animation_vfx"]
+    if animation_vfx_subtopics:
+        lines.append(
+            "- 本轮精准挂载专项动作特效 Skill："
+            + "、".join(f"{s['label']}（`{s['file']}`）" for s in animation_vfx_subtopics)
+        )
+        for s in animation_vfx_subtopics:
+            playbook_files.append(s["file"])
+    ui_hud_subtopics = selected_subtopics["ui_hud"]
+    if ui_hud_subtopics:
+        lines.append(
+            "- 本轮精准挂载专项 UI/UX Skill："
+            + "、".join(f"{s['label']}（`{s['file']}`）" for s in ui_hud_subtopics)
+        )
+        for s in ui_hud_subtopics:
+            playbook_files.append(s["file"])
+    audio_subtopics = selected_subtopics["audio"]
+    if audio_subtopics:
+        lines.append(
+            "- 本轮精准挂载专项音频 Skill："
+            + "、".join(f"{s['label']}（`{s['file']}`）" for s in audio_subtopics)
+        )
+        for s in audio_subtopics:
+            playbook_files.append(s["file"])
+    if _AUDIO_CAMERA_FEEL_RE.search(_strip_negated_clauses(user_text or "")):
         playbook_files.append("audio_camera_feel_experience.md")
 
     seen_files: set[str] = set()
@@ -1064,6 +2144,7 @@ def build_domain_workflow_prompt(domain_info: dict[str, Any], *, user_text: str 
         seen_files.add(fname)
         txt = _read_knowledge_file(fname)
         if txt:
+            txt = adapt_skill_markdown_for_strength(txt, profile)
             lines.append("")
             lines.append(txt)
 

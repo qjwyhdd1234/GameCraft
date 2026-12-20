@@ -1723,18 +1723,23 @@ async def run_local_cli_turn(
     stderr_chunks: list[bytes] = []
 
     async def _read_stderr() -> None:
+        nonlocal last_activity_ts
         if not proc.stderr:
             return
         while True:
             chunk = await proc.stderr.read(65536)
             if not chunk:
                 break
+            last_activity_ts = time.perf_counter()
             if sum(len(c) for c in stderr_chunks) < 256 * 1024:
                 stderr_chunks.append(chunk)
 
     eff_req = max(15, int(timeout or 360))
-    idle_timeout = min(eff_req, 300) if eff_req < 180 else max(180, min(eff_req, 300))
-    hard_cap = eff_req if eff_req < 180 else max(eff_req * 2, 720)
+    idle_timeout = min(eff_req, 300) if eff_req < 180 else max(300, min(eff_req, 480))
+    # Full Agent tasks (eff_req >= 180) must NOT be killed by an arbitrary total wall-clock cap
+    # while still actively outputting/working; only short bounded helper calls (<180s) keep a hard cap.
+    hard_cap: int | None = eff_req if eff_req < 180 else None
+    last_heartbeat_min = 0
     timeout_reason = ""
     last_brain_mtime = time.time() - 0.5
     seen_brain_imgs: set[str] = set()
@@ -1771,17 +1776,23 @@ async def run_local_cli_turn(
                                     "text": f"🎨 后台生图子代理已产出：{im_p.name}（继续等待收尾…）",
                                 }
                             )
+                nonlocal last_heartbeat_min
                 has_subagent = any(t.get("tool") == "invoke_subagent" for t in tool_events)
-                eff_idle = max(idle_timeout, 360) if (has_subagent and eff_req >= 180) else idle_timeout
-                eff_cap = max(hard_cap, 960) if (has_subagent and eff_req >= 180) else hard_cap
+                eff_idle = max(idle_timeout, 480) if (eff_req >= 180) else idle_timeout
+                if has_subagent and eff_req >= 180:
+                    eff_idle = max(eff_idle, 600)
                 now = time.perf_counter()
                 idle_sec = now - last_activity_ts
                 total_sec = now - t0
+                elapsed_min = int(total_sec // 60)
+                if eff_req >= 180 and elapsed_min >= 5 and elapsed_min - last_heartbeat_min >= 3:
+                    last_heartbeat_min = elapsed_min
+                    await _emit({"type": "status", "text": f"⏳ 任务仍在持续推进中（已运行 {elapsed_min} 分钟），不设总时长强杀；如需中止可随时点停止。"})
                 if idle_sec > eff_idle:
-                    timeout_reason = f"连续无输出超过 {eff_idle}s"
+                    timeout_reason = f"连续无任何输出超过 {eff_idle}s（疑似卡死）"
                     raise asyncio.TimeoutError(timeout_reason)
-                if total_sec > eff_cap:
-                    timeout_reason = f"总耗时超过 {eff_cap}s"
+                if hard_cap is not None and total_sec > hard_cap:
+                    timeout_reason = f"总耗时超过 {hard_cap}s"
                     raise asyncio.TimeoutError(timeout_reason)
             # Propagate any real non-cancellation error from reader tasks cleanly
             for t in (t_out, t_err):

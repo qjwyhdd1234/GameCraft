@@ -31,7 +31,7 @@ function fixtures() {
   window.writes = [];
   window.bodies = {};
   window.answers = data;
-  data['/api/map-editor/scatter/estimate'] = { ok: true, estimatedCount: 22 };
+  data['/api/map-editor/scatter/estimate'] = { ok: true, estimatedCount: 22, placements: [{ objectId: 'p1', name: '松树', pos: [0, 0, 0] }] };
   data['/api/map-editor/scatter/apply'] = { ok: false, error: '实机回读未完成' };
   data['/api/m4/creative-card/fixture'] = { ok: true, card: { mustPreserve: ['林间蓝光'], playerRole: '向导' } };
   data['/api/m4/creative-card'] = { ok: true };
@@ -81,13 +81,13 @@ async function run() {
     }
     await page.addScriptTag({ content: bundle });
     await page.waitForFunction(() => window.ui && !document.querySelector('.mc-splash-overlay'));
-    async function send(action, payload, ok = true) {
-      const result = await page.evaluate(async ({ action, payload }) => {
+    async function send(action, payload, ok = true, source = 'voice') {
+      const result = await page.evaluate(async ({ action, payload, source }) => {
         window.ack = null;
-        await control.onmessage({ data: JSON.stringify({ type: 'control_cmd', source: 'voice', commandId: 'test', action, payload }) });
+        await control.onmessage({ data: JSON.stringify({ type: 'control_cmd', source, commandId: 'test', action, payload }) });
         return window.ack;
-      }, { action, payload });
-      console.log(action, JSON.stringify(payload), JSON.stringify(result));
+      }, { action, payload, source });
+      console.log(action, result?.ok, result?.error || result?.title || '');
       assert.equal(result?.ok, ok);
       return result;
     }
@@ -95,7 +95,59 @@ async function run() {
       if (process.env.NAV_EVIDENCE) await page.screenshot({ path: path.join(process.env.NAV_EVIDENCE, name + '.png'), animations: 'disabled' });
     };
     const settings = tab => send('ui.open_settings_tab', { tab });
-    const map = page.getByRole('button', { name: '生成营地样板' });
+    if (process.env.STAGE_AGENT_ONLY) {
+      const snapshot = () => send('agent.stage_snapshot', {}, true, 'editor_agent');
+      await send('ui.toggle_panel', { panel: 'creator_workbench', open: true, tab: 'workbench' });
+      await page.locator('.gc-stage-col canvas').waitFor();
+      await page.waitForFunction(() => window.bodies['/api/workbench/context']?.stageFrameJpegB64);
+      const original = await snapshot();
+      assert.equal(original.session, 'chat-1');
+      assert.equal(original.project, 'fixture');
+      assert.equal(original.parts[1].name, 'CanopyLower');
+      const parts = original.parts.map((part, index) => index === 1 ? { ...part, color: '#aa3366' } : part);
+      const update = { revision: original.revision, parts };
+      for (const action of ['model_edit_part', 'model_add_part', 'model_set_parts', 'model_scale', 'model_tint', 'apply_to_live', 'entity_draft_patch']) {
+        await send('ui.workbench_action', { action, parts }, false);
+      }
+      await send('agent.stage_apply', update, false);
+      assert.deepEqual(await snapshot(), original);
+      const after = await send('agent.stage_apply', update, true, 'editor_agent');
+      assert.deepEqual(after.parts, parts);
+      assert.notEqual(after.revision, original.revision);
+      await send('agent.stage_apply', update, false, 'editor_agent');
+      await page.getByText('撤销 Agent 预览修改').click();
+      await page.waitForFunction(() => window.bodies['/api/workbench/context']?.stageParts[1]?.color === '#2d6a4f');
+      assert.deepEqual((await snapshot()).parts, original.parts);
+      await send('ui.navigate', { tab: 'map' });
+      await page.locator('.gc-stage-col canvas').waitFor({state: 'detached'});
+      await send('agent.stage_apply', update, false, 'editor_agent');
+      for (const [editor, change] of [
+        ['vfx', { 'core.color': '#0099ff', 'sparks.rate': 60 }],
+        ['entity', { WalkSpeed: 32, JumpHeight: 14 }],
+        ['map', { maxItems: 2 }],
+      ]) {
+        await send('ui.toggle_panel', { panel: 'creator_workbench', open: true, tab: editor });
+        await page.getByRole('button', { name: {vfx:'特效编辑器',entity:'实体角色配置器',map:'地图编辑器'}[editor], pressed:true }).first().waitFor();
+        if (editor === 'map') await page.locator('.gc-asset-chip').first().waitFor();
+        const initial = await snapshot();
+        assert.equal(initial.editor, editor);
+        const draft = { editor, revision: initial.revision, values: { ...initial.values, ...change } };
+        if (editor === 'map') draft.placements = [1,2].map(index => ({objectId: 'tree'+index, pos:[index*8,0,4]}));
+        await send('agent.stage_apply', draft, false);
+        const applied = await send('agent.stage_apply', draft, true, 'editor_agent');
+        assert.deepEqual(applied.values, draft.values);
+        if (editor === 'map') assert.equal(await page.locator('svg[aria-label="地图落点预览"] circle').count(), 2);
+        if (editor === 'entity') assert.match(await page.locator('.gc-stage-stats').innerText(), /移速 32.*14.0/);
+        if (editor === 'vfx') assert.equal(await page.locator('.gc-vfx-layer input[type=color]').first().inputValue(), '#0099ff');
+        await send('agent.stage_apply', draft, false, 'editor_agent');
+        await page.getByText('撤销 Agent 预览修改').click();
+        assert.deepEqual((await snapshot()).values, initial.values);
+      }
+      assert.deepEqual(errors, []);
+      console.log('PASS stage agent, direct mutation refusals, revision conflict, render, undo and navigation');
+      return;
+    }
+    const map = page.getByRole('button', { name: '预览撒点' });
     await page.waitForFunction(() => writes.some(([, url]) => url === '/api/mcp-gateway/active-session'));
     const baseline = await page.evaluate(() => writes);
     assert.ok(baseline.every(([method, path]) => method === 'POST' && path === '/api/mcp-gateway/active-session'));
@@ -103,13 +155,13 @@ async function run() {
     await page.locator('.settings-nav-item.active').filter({ hasText: '语音' }).waitFor();
     await settings('map_editor');
     await map.click({ trial: true });
-    await page.getByText(/统一素材库资产数: 1.*已锁定对象: 1/).waitFor();
+    await page.getByText(/素材库（1）与批次撤销（0）/).waitFor();
     await shot('map');
     await send('ui.open_settings_tab', { tab: 'unknown_page' }, false);
     await map.click({ trial: true });
-    for (const [tab, name] of [['entity_inspector','实体配置'], ['playable','可玩样板'], ['vfx','建模特效'], ['multi_engine','多引擎'], ['m4','创意卡'], ['map-editor','地图素材']]) {
+    for (const [tab, name] of [['entity_inspector','实体角色配置器'], ['playable','可玩样板'], ['vfx','特效编辑器'], ['multi_engine','多引擎'], ['m4','M4 创意卡'], ['map-editor','地图编辑器']]) {
       await send('ui.navigate', { tab });
-      await page.getByRole('navigation', { name: '工作台页面' }).getByRole('button', { name, pressed: true }).waitFor();
+      await page.getByRole('navigation', { name: '核心编辑器' }).getByRole('button', { name, pressed: true }).waitFor();
     }
     await send('ui.toggle_panel', { panel: 'map_editor', open: false });
     assert.equal(await page.locator('.gc-creator').count(), 0);
@@ -119,11 +171,11 @@ async function run() {
     await settings('map');
     await map.click({ trial: true });
     assert.deepEqual(await page.evaluate(() => writes), baseline);
-    await page.getByRole('button', {name: /撒点预估/}).click();
+    await page.getByRole('button', {name: /预览撒点/}).click();
     await page.getByText('预计可放置 22 件，尚未写入').waitFor();
-    await page.getByRole('button', {name: '执行撒点'}).click();
-    await page.getByText(/执行区域撒点 未完成.*实机回读未完成/).waitFor();
-    assert.equal(await page.getByText('撤销上一批').isDisabled(), true);
+    await page.getByRole('button', {name: '写入 Studio'}).click();
+    await page.getByText(/提交撒点批次 未完成.*实机回读未完成/).waitFor();
+    assert.equal(await page.getByText('整批撤销').isDisabled(), true);
     await send('ui.navigate', {tab: 'm4'});
     await page.waitForFunction(() => [...document.querySelectorAll('input')].some(x=>x.value==='林间蓝光'));
     await page.getByText('保存创意卡').click();
@@ -160,7 +212,7 @@ async function run() {
     assert.equal(await page.getByText(/涉及保留项.*林间蓝光/).count(), 0);
     assert.equal(await page.getByText('未采用').count(), 2);
     await shot('confirmed');
-    await page.getByText('撤销上一批').click();
+    await page.getByText('整批撤销').click();
     assert.equal(await page.evaluate(()=>bodies['/api/map-editor/undo'].batchId),'trees');
     console.log('PASS map estimate, refusal, project card, stale session, progress, locked deck, map refresh and targeted undo');
     assert.deepEqual(errors, []);

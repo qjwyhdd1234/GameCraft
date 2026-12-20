@@ -17,6 +17,8 @@ def wants_forest(text: str) -> bool:
     # Keep purely aesthetic requests and edits to a single existing tree separate.
     if re.search(r"(氛围|灯光|光照|光影|光线|滤镜|背景色|亮度|有雾|雾气|色调|味道|风格|感觉|lighting|mood)", text, re.I):
         return False
+    if re.search(r"(建模|模型|草稿|单棵|这棵|这个树|这棵树|森林树|经验库|细化|重做这|修改这|stageTitle|workbench)", text, re.I):
+        return False
     if re.fullmatch(r"(?:我想要|想要|要)?(?:一片)?(?:森林|树林|松林)[。！!]*", text):
         return True
     # "在森林里造桥" describes a location, not a request for another forest.

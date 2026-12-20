@@ -203,6 +203,69 @@ def index_local_skills(force: bool = False) -> dict[str, Path]:
     return found
 
 
+def _list_modeling_subtopic_skills() -> list[dict[str, Any]]:
+    try:
+        from .domain_workflows import list_modeling_subtopic_skills
+
+        return list_modeling_subtopic_skills()
+    except Exception:
+        return []
+
+
+def _list_level_design_subtopic_skills() -> list[dict[str, Any]]:
+    try:
+        from .domain_workflows import list_level_design_subtopic_skills
+
+        return list_level_design_subtopic_skills()
+    except Exception:
+        return []
+
+
+def _list_lighting_atmosphere_subtopic_skills() -> list[dict[str, Any]]:
+    try:
+        from .domain_workflows import list_lighting_atmosphere_subtopic_skills
+
+        return list_lighting_atmosphere_subtopic_skills()
+    except Exception:
+        return []
+
+
+def _list_gameplay_subtopic_skills() -> list[dict[str, Any]]:
+    try:
+        from .domain_workflows import list_gameplay_subtopic_skills
+
+        return list_gameplay_subtopic_skills()
+    except Exception:
+        return []
+
+
+def _list_animation_vfx_subtopic_skills() -> list[dict[str, Any]]:
+    try:
+        from .domain_workflows import list_animation_vfx_subtopic_skills
+
+        return list_animation_vfx_subtopic_skills()
+    except Exception:
+        return []
+
+
+def _list_ui_hud_subtopic_skills() -> list[dict[str, Any]]:
+    try:
+        from .domain_workflows import list_ui_hud_subtopic_skills
+
+        return list_ui_hud_subtopic_skills()
+    except Exception:
+        return []
+
+
+def _list_audio_subtopic_skills() -> list[dict[str, Any]]:
+    try:
+        from .domain_workflows import list_audio_subtopic_skills
+
+        return list_audio_subtopic_skills()
+    except Exception:
+        return []
+
+
 def read_knowledge_bundle() -> dict[str, Any]:
     """Return all editable permanent experience playbooks & local skills index summary."""
     _ensure_user_memory()
@@ -243,6 +306,13 @@ def read_knowledge_bundle() -> dict[str, Any]:
         "userMemoryPath": str(USER_MEMORY_PATH),
         "localSkillsCount": len(skills),
         "localSkillNamesSample": sorted(skills.keys())[:40],
+        "modelingSubtopicSkills": _list_modeling_subtopic_skills(),
+        "levelDesignSubtopicSkills": _list_level_design_subtopic_skills(),
+        "lightingAtmosphereSubtopicSkills": _list_lighting_atmosphere_subtopic_skills(),
+        "gameplaySubtopicSkills": _list_gameplay_subtopic_skills(),
+        "animationVfxSubtopicSkills": _list_animation_vfx_subtopic_skills(),
+        "uiHudSubtopicSkills": _list_ui_hud_subtopic_skills(),
+        "audioSubtopicSkills": _list_audio_subtopic_skills(),
     }
 
 
@@ -424,6 +494,9 @@ def build_split_experience_injection(
     is_cli_provider: bool = False,
     enabled: bool = True,
     domain_info: dict[str, Any] | None = None,
+    model_name: str = "",
+    effort: str = "",
+    strength_profile: dict[str, Any] | None = None,
 ) -> tuple[str, str]:
     """Return `(stable_system_block, dynamic_turn_block)` so static knowledge stays KV-cacheable while domain playbooks route cleanly."""
     if not enabled:
@@ -449,7 +522,13 @@ def build_split_experience_injection(
         user_text,
         has_picks=bool(has_model_pick or has_scene_pick),
     )
-    dom_block = build_domain_workflow_prompt(dom_info, user_text=user_text)
+    dom_block = build_domain_workflow_prompt(
+        dom_info,
+        user_text=user_text,
+        model_name=model_name,
+        effort=effort,
+        strength_profile=strength_profile,
+    )
     if dom_block:
         dynamic_sections.append(dom_block)
 

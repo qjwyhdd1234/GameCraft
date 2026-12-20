@@ -869,6 +869,8 @@ def get_tool_schemas(
     micro_fast: bool = False,
 ) -> list[dict[str, Any]]:
     """Return filtered tool schemas respecting read-only mode, Studio isolation, lane, and workflow domain."""
+    if workflow_domain == "editor_plan" and read_only and not allow_studio:
+        return []
     base = READ_ONLY_TOOL_SCHEMAS if read_only else TOOL_SCHEMAS
     excluded: set[str] = set()
     if not allow_studio:

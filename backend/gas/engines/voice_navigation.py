@@ -3,16 +3,17 @@ import re
 import unicodedata
 
 _COMMAND = re.compile(
-    r"(?:请|麻烦)?(?:帮我|给我|替我|带我)?"
+    r"(?:请|麻烦)?(?:帮我|给我|替我|带我)?(?:专门|直接|先|再)?"
     r"(打开|开启|展开|进入|切换到|切到|切换|回到|切回|显示|查看|看看|看下|调出|前往|去|关闭|关掉|收起|隐藏|退出)"
-    r"(?:一下)?(.+?)(?:页面|界面|页)?(?:吧|一下|好吗)?[。.!?]*"
+    r"(?:一下)?(?:那个|这个)?(.+?)(?:页面|界面|页)?(?:吧|一下|看看|好吗)?[。.!?]*"
 )
 
 _CREATOR = {
-    "entity": ("实体", "实体编辑器", "实体配置器", "角色配置器", "角色数据配置器", "实体数据编辑器", "角色编辑器", "角色属性", "角色数据", "属性编辑器"),
+    "entity": ("实体角色配置器", "实体", "实体编辑器", "实体配置器", "角色配置器", "角色数据配置器", "实体数据编辑器", "角色编辑器", "角色属性", "角色数据", "属性编辑器"),
     "map": ("创作", "地图", "地图编辑", "地图编辑器", "地图编辑页面", "地图工作台", "地图编辑工具", "mapeditor", "地图与素材库", "地图素材库"),
     "playable": ("可玩样板", "可玩样板与手感", "可玩手感", "手感调试"),
-    "workbench": ("建模", "建模与分层特效", "建模特效", "分层特效", "特效"),
+    "workbench": ("建模", "建模画面", "建模编辑", "建模编辑器", "建模工具", "3d建模", "资产建模", "模型编辑", "模型编辑器", "建模与分层特效", "建模特效", "资产与特效"),
+    "vfx": ("特效", "特效画面", "特效编辑", "特效编辑器", "分层特效", "特效工作台", "粒子特效", "粒子编辑器"),
     "multi": ("多引擎", "多引擎适配"),
     "m4": ("m4", "m4创意卡", "m4创意卡与构筑", "创意卡"),
 }
@@ -43,37 +44,93 @@ _DRAWERS = {
 }
 _VIEWS = {
     "spatial": ("画面", "实机", "实机画面", "实时画面", "实机视口", "视口", "3d视口", "空间画布"),
-    "design": ("画布", "设计画布", "设计", "设计图"),
-    "assets": ("资产", "资产库", "素材库", "3d资产", "模型库", "资产画布"),
+    "design": ("画板", "设计画板", "创作画板", "灵感画板", "白板", "画布", "设计画布", "设计", "设计图", "canvas"),
+    "assets": ("资产", "资产库", "素材库", "3d资产", "模型库", "资产画布", "资产画板"),
     "tuner": ("调参台", "实时调参台", "实时调参"),
 }
 
 
+
+VOICE_UI_ACTIONS = {"get_state", "ui.set_theme", "ui.set_layout", "ui.open_settings_tab", "ui.navigate",
+                    "ui.toggle_panel", "ui.workbench_action", "ui.set_left_view", "ui.switch_project",
+                    "ui.switch_session", "ui.replay_onboarding", "ui.onboarding_step", "ui.onboarding_next",
+                    "ui.onboarding_finish", "ui.replay_splash"}
+VOICE_VIEW_ACTIONS = {"camera", "wireframe", "sockets", "split_live", "manual_panels", "manual_cmd",
+                      "vfx_play", "vfx_speed", "vfx_backdrop", "vfx_on_prop", "model_select_part",
+                      "entity_jump", "load_studio_target"}
+CONTENT_REQUEST = re.compile(r"代码|脚本|编程|逻辑|修复|重构|编写|写回|应用到实机|替换回实机|改造|创建|生成|添加|新增|删除|重做|细化|制作|建造|修改|改成|改为|调整|调到|调成|变成|变大|变小|放大一点|缩小一点|树冠|树干|树枝|这棵|移速|跳跃高度|血量|模型变|模型染色|重置大小|重置缩放|变出|调为|设为|加快|加密|降低|提高|火星|焰心|烟雾层|移动速度|生命上限")
+
+_WB_EXACT = (
+    (("顶视", "俯视", "从上看"), {"action": "camera", "preset": "top"}),
+    (("前视", "正面看", "正视"), {"action": "camera", "preset": "front"}),
+    (("侧视", "侧面看"), {"action": "camera", "preset": "side"}),
+    (("透视", "默认视角", "复位视角", "重置视角"), {"action": "camera", "preset": "persp"}),
+    (("暂停特效", "停止特效", "特效暂停"), {"action": "vfx_play", "value": False}),
+    (("播放特效", "继续特效", "特效播放"), {"action": "vfx_play", "value": True}),
+    (("慢放", "0.5倍速", "半速"), {"action": "vfx_speed", "value": 0.5}),
+    (("二倍速", "2倍速", "快放"), {"action": "vfx_speed", "value": 2}),
+    (("正常速度", "原速", "1倍速"), {"action": "vfx_speed", "value": 1}),
+    (("暗夜背景", "夜景背景", "切到暗夜", "暗夜环境"), {"action": "vfx_backdrop", "value": "night"}),
+    (("黄昏背景", "切到黄昏", "黄昏环境"), {"action": "vfx_backdrop", "value": "dusk"}),
+    (("白天背景", "切到白天", "白天环境"), {"action": "vfx_backdrop", "value": "day"}),
+    (("孤立看特效", "单独看特效"), {"action": "vfx_on_prop", "value": False}),
+    (("挂在模型上看", "挂到模型上看", "挂在模型上"), {"action": "vfx_on_prop", "value": True}),
+    (("试跳", "测试跳跃", "跳一下"), {"action": "entity_jump"}),
+)
+
+def match_workbench_action(u: str) -> tuple[str, dict] | None:
+    if CONTENT_REQUEST.search(u):
+        return None
+    for keys, payload in _WB_EXACT:
+        if any(k in u for k in keys):
+            return "ui.workbench_action", dict(payload)
+    off = any(k in u for k in ("关", "隐藏", "收起", "退出", "取消"))
+    if "线框" in u:
+        return "ui.workbench_action", {"action": "wireframe", "value": False if off else True}
+    if "挂点" in u:
+        return "ui.workbench_action", {"action": "sockets", "value": not off}
+    if any(k in u for k in ("实机对比", "分屏对比", "对比实机")):
+        return "ui.workbench_action", {"action": "split_live", "value": not off}
+    if "手动面板" in u:
+        return "ui.workbench_action", {"action": "manual_panels", "value": not off}
+    if any(k in u for k in ("手动指令", "指令栏", "文字指令")):
+        return "ui.workbench_action", {"action": "manual_cmd", "value": not off}
+    return None
+
+
 def match_navigation(text: str) -> tuple[str, dict] | None:
     utterance = re.sub(r"\s+", "", unicodedata.normalize("NFKC", text or "").lower())
+    wb_hit = match_workbench_action(utterance)
+    if wb_hit:
+        return wb_hit
     match = _COMMAND.fullmatch(utterance)
     if not match:
         return None
-    verb, target = match.groups()
+    verb, raw_target = match.groups()
     opening = verb not in ("关闭", "关掉", "收起", "隐藏", "退出")
-    for panel, names in _PANELS.items():
-        if target in names:
-            return "ui.toggle_panel", {"panel": panel, "open": opening}
-    for tab, names in _CREATOR.items():
-        if target.removesuffix("工作台") in names and target != "创作":
-            return "ui.toggle_panel", {"panel": "creator_workbench", "open": opening, "tab": tab}
-    for tab, names in _DRAWERS.items():
-        if target in names:
-            return "ui.toggle_panel", {"panel": "drawer", "open": opening, "tab": tab}
-    if target in ("网页伴侣", "gemini网页", "gemini网页伴侣"):
-        return "ui.set_left_view", {"mode": "gemini_web" if opening else "unified"}
+    stripped = re.sub(r"(?:画面|视图|窗口|面板|标签|模式)$", "", raw_target)
+    cands = [raw_target] + ([stripped] if stripped and stripped != raw_target else [])
+    for target in cands:
+        for panel, names in _PANELS.items():
+            if target in names:
+                return "ui.toggle_panel", {"panel": panel, "open": opening}
+        for tab, names in _CREATOR.items():
+            if target.removesuffix("工作台") in names and target != "创作":
+                return "ui.toggle_panel", {"panel": "creator_workbench", "open": opening, "tab": tab}
+        for tab, names in _DRAWERS.items():
+            if target in names:
+                return "ui.toggle_panel", {"panel": "drawer", "open": opening, "tab": tab}
+        if target in ("网页伴侣", "gemini网页", "gemini网页伴侣"):
+            return "ui.set_left_view", {"mode": "gemini_web" if opening else "unified"}
     if not opening:
         return None
-    if target in ("统一对话", "主对话", "对话", "聊天"):
-        return "ui.set_left_view", {"mode": "unified"}
-    for tab, names in _VIEWS.items():
-        if target in names:
-            return "ui.navigate", {"tab": tab}
+    for target in cands:
+        if target in ("统一对话", "主对话", "对话", "聊天"):
+            return "ui.set_left_view", {"mode": "unified"}
+        for tab, names in _VIEWS.items():
+            if target in names:
+                return "ui.navigate", {"tab": tab}
+    target = raw_target
     # Bare “打开语音” is not a request to navigate, and must never toggle the mic.
     section = re.sub(r"^设置(?:里|中)?的?|设置$", "", target)
     if section == target and target in ("语音", "实时语音", "项目", "代理", "更新"):

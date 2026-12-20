@@ -19,13 +19,14 @@ from .live_tuning import (
 
 _ORDINAL_MAP: dict[str, int] = {
     "第一": 1, "第1": 1, "1号": 1, "一号": 1, "最左": 1, "左一": 1, "first": 1,
-    "第二": 2, "第2": 2, "2号": 2, "二号": 2, "中间": 2, "正中": 2, "左二": 2, "second": 2,
+    "第二": 2, "第2": 2, "2号": 2, "二号": 2, "左二": 2, "second": 2,
     "第三": 3, "第3": 3, "3号": 3, "三号": 3, "左三": 3, "third": 3,
     "第四": 4, "第4": 4, "4号": 4, "四号": 4, "fourth": 4,
     "第五": 5, "第5": 5, "5号": 5, "五号": 5, "fifth": 5,
     "最右": -1, "右一": -1, "最后一": -1, "last": -1,
     "右数第二": -2, "倒数第二": -2, "右二": -2,
 }
+_MIDDLE_TOKENS = ("中间", "正中", "居中", "middle", "center")
 _LAMP_KW = ("灯", "lamp", "light", "吊灯", "台灯", "路灯", "壁灯", "射灯")
 _BAR_KW = ("吧台", "bar", "酒台", "柜台")
 
@@ -42,6 +43,11 @@ def parse_ordinal_index(text: str) -> int | None:
         return int(m.group(1))
     m2 = re.search(r"第\s*(\d+)\s*[盏个座把台块棵张]", low)
     return int(m2.group(1)) if m2 else None
+
+
+def is_middle_selector(text: str) -> bool:
+    low = (text or "").strip().lower()
+    return bool(low) and any(tok in low for tok in _MIDDLE_TOKENS)
 
 
 def _natural_sort_key(obj: dict[str, Any]) -> tuple[Any, ...]:
@@ -102,28 +108,35 @@ def resolve_scene_target(
             rank = (named, obj.get("className") == "Model", len(str(obj.get("path", ""))))
             if emitter not in lights or lights[emitter][0] < rank:
                 lights[emitter] = (rank, obj)
-        pool = [obj for _, obj in lights.values()]
+        pool = [obj for _, obj in lights.values()] or [
+            obj for obj in pool if any(k in str(obj.get("name") or "").lower() for k in _LAMP_KW)
+        ]
     if len(pool) == len(objects) and not any(k in low for k in (*_LAMP_KW, *_BAR_KW)):
         sub = [o for o in pool if low in str(o.get("name") or "").lower() or low in str(o.get("path") or "").lower()]
         pool = sub
 
     if not pool:
         return {"ok": False, "ambiguous": False, "error": f"No objects matched '{q}'", "candidates": []}
-    if len(pool) == 1 and parse_ordinal_index(q) is None:
+    ordinal = parse_ordinal_index(q)
+    wants_middle = is_middle_selector(q)
+    if len(pool) == 1 and ordinal is None and not wants_middle:
         return {"ok": True, "target": pool[0], "matchedBy": "semanticUnique"}
 
-    ordinal = parse_ordinal_index(q)
     ordered = sorted(pool, key=_natural_sort_key)
-    if ordinal is not None:
+    if ordinal is not None or wants_middle:
         if any(isinstance(o.get("viewport"), list) and len(o["viewport"]) >= 3 and not o["viewport"][2] for o in ordered):
             return {"ok": False, "ambiguous": True, "error": "部分候选不在画面内，请先点选目标。"}
         if not all(isinstance(o.get("viewport"), list) or isinstance(o.get("pos"), list) for o in ordered):
             return {"ok": False, "ambiguous": True, "error": f"Spatial coordinates missing for ordinal '{q}'", "candidates": [o.get("path") for o in ordered]}
-        if 1 <= ordinal <= len(ordered):
-            return {"ok": True, "target": ordered[ordinal - 1], "matchedBy": "spatialOrdinal", "orderedPaths": [o.get("path") for o in ordered]}
-        if ordinal < 0 and abs(ordinal) <= len(ordered):
-            return {"ok": True, "target": ordered[ordinal], "matchedBy": "spatialOrdinal", "orderedPaths": [o.get("path") for o in ordered]}
-        return {"ok": False, "ambiguous": False, "error": f"Ordinal {ordinal} out of range ({len(ordered)})", "candidates": [o.get("path") for o in ordered]}
+        if ordinal is not None:
+            if 1 <= ordinal <= len(ordered):
+                return {"ok": True, "target": ordered[ordinal - 1], "matchedBy": "spatialOrdinal", "orderedPaths": [o.get("path") for o in ordered]}
+            if ordinal < 0 and abs(ordinal) <= len(ordered):
+                return {"ok": True, "target": ordered[ordinal], "matchedBy": "spatialOrdinal", "orderedPaths": [o.get("path") for o in ordered]}
+            return {"ok": False, "ambiguous": False, "error": f"Ordinal {ordinal} out of range ({len(ordered)})", "candidates": [o.get("path") for o in ordered]}
+        if len(ordered) >= 3 and len(ordered) % 2 == 1:
+            return {"ok": True, "target": ordered[len(ordered) // 2], "matchedBy": "spatialMiddle", "orderedPaths": [o.get("path") for o in ordered]}
+        return {"ok": False, "ambiguous": True, "error": f"候选数量为 {len(ordered)}，没有唯一正中目标，请先点选或说明第几个。", "candidates": [o.get("path") for o in ordered]}
     return {"ok": False, "ambiguous": True, "error": f"Ambiguous target '{q}' ({len(ordered)})", "candidates": [o.get("path") for o in ordered]}
 
 

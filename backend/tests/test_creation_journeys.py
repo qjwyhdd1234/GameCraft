@@ -55,6 +55,12 @@ class CreationTests(unittest.IsolatedAsyncioTestCase):
                              list_sessions=lambda p, **kw: [{"id": "new-session"}])
         self.cp = AsyncMock(return_value={"id": "before"})
         self.orch = SimpleNamespace(checkpoints=SimpleNamespace(create=self.cp, restore=AsyncMock()), run_turn=AsyncMock())
+        def plan(session, prompt):
+            request = json.loads(prompt.splitlines()[-1])
+            option = request["option"]
+            return json.dumps({"choice": option["key"], "maxItems": 10 if request["补种"] else option["treeCount"],
+                               "minSpacing": 6 if request["补种"] else option["spacing"]})
+        self.orch.plan_editor_task = AsyncMock(side_effect=plan)
         with patch.object(adapter, "APP_DATA_DIR", self.root):
             self.va = adapter.VoiceAdapterEngine(db=db, config_store=cfg, studio_bridge=self.studio,
                                                  orchestrator=self.orch, broadcast=AsyncMock(),
@@ -63,10 +69,236 @@ class CreationTests(unittest.IsolatedAsyncioTestCase):
         self.me.on_undo = self.va.reconcile_map_undo
         self.voice = VoiceRealtimeEngine.__new__(VoiceRealtimeEngine)
         self.voice.voice_adapter = self.va
+        self.voice._live_user_turn_buf = []
+        self.voice._live_ai_turn_buf = []
+        self.voice._live_turn_tools = []
+        self.voice._append_voice_log = lambda event: None
 
     async def say(self, text):
         verdict = self.voice._heuristic_route(text)
         return await self.voice.execute_routed_utterance(text, verdict)
+
+    def open_stage(self):
+        self.policy = "copilot_auto"
+        stage = dict(ok=True, revision="one", project="demo", session="first", title="示例 · 萤光森林树",
+                     selectedPartName="Canopy", parts=[{"name": "Trunk", "color": "#333333"},
+                                                     {"name": "Canopy", "color": "#22aa44"}])
+        async def handle(action, payload, source, wait_ack):
+            self.assertTrue(wait_ack)
+            if action.startswith("ui."):
+                self.assertEqual(source, "voice")
+                return {"ok": True, "result": {"ok": True}}
+            self.assertEqual(source, "editor_agent")
+            if action == "agent.stage_apply":
+                if payload["revision"] != stage["revision"]:
+                    return {"ok": False, "error": "stale"}
+                stage.update(revision="two", parts=payload["parts"])
+            else:
+                self.assertEqual(action, "agent.stage_snapshot")
+            return {"ok": True, "result": dict(stage)}
+        self.va.control_plane = SimpleNamespace(ui_state={"openPanels": ["creator_workbench:workbench"]},
+                                                dispatch_command=AsyncMock(side_effect=handle))
+        self.orch.plan_editor_task = AsyncMock(return_value='{"edits":[{"index":1,"name":"Canopy","color":"#ffffff"}]}')
+        return stage
+
+    async def test_stage_agent_uses_visible_parts_only_and_keeps_ui_separate(self):
+        stage = self.open_stage()
+        self.assertTrue((await self.say("打开建模编辑器"))["ok"])
+        for name in ("地图编辑器", "建模编辑器", "特效编辑器", "实体角色配置器"):
+            result = await self.va.call_tool("gamecraft_voice_dispatch", {"instruction": "打开" + name})
+            self.assertTrue(result["ok"], result)
+            self.assertEqual(result["mode"], "sync")
+        self.orch.plan_editor_task.assert_not_awaited()
+        text = "打开建模编辑器，然后把这棵树的树冠改成白色"
+        response = await self.say(text)
+        self.assertEqual(response["mode"], "async_job", response)
+        await self.va._job_tasks[response["jobId"]]
+        self.assertEqual(self.va._jobs[response["jobId"]]["status"], "done")
+        self.assertEqual([part["color"] for part in stage["parts"]], ["#333333", "#ffffff"])
+        prompt = self.orch.plan_editor_task.await_args.args[1]
+        self.assertIn(text, prompt)
+        self.assertIn('"selectedPartName": "Canopy"', prompt)
+        self.orch.run_turn.assert_not_awaited()
+        self.assertEqual(self.studio.writes, 0)
+        self.cp.assert_not_awaited()
+
+    async def test_stage_rejects_changed_selection_before_or_after_approval(self):
+        stage = self.open_stage()
+        self.policy = "strict_ask"
+        response = await self.say("把树冠改成白色")
+        self.assertEqual(response["mode"], "awaiting_approval")
+        stage.update(revision="other", selectedPartName="Trunk")
+        self.assertFalse((await self.va.resolve_approval())["ok"])
+        self.orch.plan_editor_task.assert_not_awaited()
+        self.policy = "copilot_auto"
+        async def late(session, prompt):
+            stage.update(revision="newer")
+            return '{"edits":[{"index":1,"name":"Canopy","color":"#ffffff"}]}'
+        self.orch.plan_editor_task.side_effect = late
+        response = await self.say("把树冠改成白色")
+        await self.va._job_tasks[response["jobId"]]
+        self.assertEqual(self.va._jobs[response["jobId"]]["status"], "failed")
+        self.assertEqual(stage["parts"][1]["color"], "#22aa44")
+
+    async def test_agent_stage_must_receive_real_edits_and_render_ack(self):
+        stage = self.open_stage()
+        for plan in ("马上就做", '{"edits":[]}', '{"edits":[{"index":0,"name":"Canopy","remove":true}]}',
+                     '{"edits":[{"index":0,"name":"Trunk","size":[1,-1,1]}]}',
+                     '{"edits":[{"index":1,"name":"Canopy","color":"#22aa44"}]}'):
+            self.orch.plan_editor_task.return_value = plan
+            response = await self.say("模型变大一点")
+            await self.va._job_tasks[response["jobId"]]
+            self.assertEqual(self.va._jobs[response["jobId"]]["status"], "failed", plan)
+            self.assertEqual(stage["revision"], "one")
+        self.orch.plan_editor_task.return_value = '{"edits":[{"index":1,"name":"Canopy","color":"#ffffff"}]}'
+        self.va.control_plane.dispatch_command.side_effect = [dict(ok=True, result=stage)] * 2 + [dict(ok=True, result={"ok": True})]
+        response = await self.say("把树冠改成白色")
+        await self.va._job_tasks[response["jobId"]]
+        self.assertNotEqual(self.va._jobs[response["jobId"]]["status"], "done")
+
+    async def test_voice_opens_and_renders_each_draft_without_writing_studio(self):
+        for editor, utterance, values, patch in [
+            ("vfx", "打开特效编辑器，然后把焰心改成蓝色", {"core.color": "#ff0000"}, {"core.color": "#0000ff"}),
+            ("entity", "打开实体角色配置器，然后把移速设为32", {"WalkSpeed": 16}, {"WalkSpeed": 32}),
+            ("map", "打开地图编辑器，生成一片森林", {"maxItems": 24, "assetIds": ["camp_pine_tree"],
+                                             "seed": 42, "minSpacing": 6}, {"maxItems": 12}),
+        ]:
+            stage = self.open_stage()
+            stage.update(editor=editor, values=values, fields={"WalkSpeed": {"min": 0, "max": 500}})
+            stage.pop("parts")
+            events = []
+
+            async def handle(action, payload, source, wait_ack):
+                events.append(action)
+                if action == "ui.toggle_panel":
+                    self.assertEqual(payload["tab"], editor)
+                    return {"ok": True, "result": {"ok": True}}
+                self.assertEqual(source, "editor_agent")
+                self.assertEqual(payload["editor"], editor)
+                if action == "agent.stage_apply":
+                    self.assertEqual(payload["revision"], stage["revision"])
+                    stage.update(payload)
+                    stage["revision"] = "two"
+                return {"ok": True, "result": dict(stage)}
+
+            self.va.control_plane.dispatch_command.side_effect = handle
+            self.orch.plan_editor_task.return_value = json.dumps({"patch": patch})
+            response = await self.say(utterance)
+            self.assertEqual(response["mode"], "async_job", response)
+            await self.va._job_tasks[response["jobId"]]
+            job = self.va._jobs[response["jobId"]]
+            self.assertEqual(job["status"], "done", job)
+            self.assertEqual(events, ["ui.toggle_panel", "agent.stage_snapshot", "agent.stage_snapshot", "agent.stage_apply"])
+            self.assertEqual(stage["values"], {**values, **patch})
+            if editor == "map":
+                self.assertEqual(len(stage["placements"]), 12)
+            self.orch.run_turn.assert_not_awaited()
+            self.assertEqual(self.studio.writes, 0)
+
+    async def test_changed_layout_must_not_be_sent_to_studio(self):
+        from backend.gas.engines.map_editor import scatter_request
+
+        request = {"region": [-40, -40, 40, 40], "maxItems": 8, "seed": 42, "density": 0.02}
+        preview = await scatter_request(self.me, request)
+        self.assertEqual(len(preview["placements"]), 8)
+        request.update(expectedPlacements=preview["placements"], seed=99)
+        result = await scatter_request(self.me, request, apply=True, bridge=self.studio)
+        self.assertFalse(result["ok"])
+        self.assertEqual(self.studio.writes, 0)
+
+    async def test_mid_plan_correction_displaces_old_result(self):
+        stage = self.open_stage()
+        started, release = asyncio.Event(), asyncio.Event()
+        async def delayed(session, prompt):
+            if not started.is_set():
+                started.set()
+                await release.wait()
+                return '{"edits":[{"index":1,"name":"Canopy","color":"#ffffff"}]}'
+            self.assertIn("换成蓝色", prompt)
+            return '{"edits":[{"index":1,"name":"Canopy","color":"#0000ff"}]}'
+        self.orch.plan_editor_task.side_effect = delayed
+        response = await self.say("树冠改成白色")
+        await asyncio.wait_for(started.wait(), 2)
+        correction = await self.say("换成蓝色")
+        self.assertTrue(correction["data"]["steered"], correction)
+        await asyncio.wait_for(self.va._job_tasks[response["jobId"]], 2)
+        self.assertEqual(stage["parts"][1]["color"], "#0000ff")
+        self.assertEqual(sum(call.args[0] == "agent.stage_apply" for call in
+                             self.va.control_plane.dispatch_command.await_args_list), 1)
+
+    async def test_preview_steps_keep_order_and_validate_before_first_frame(self):
+        stage = self.open_stage()
+        frames = []
+        original = self.va.control_plane.dispatch_command.side_effect
+
+        async def record(action, payload, source, wait_ack):
+            response = await original(action, payload, source, wait_ack)
+            if action == "agent.stage_apply":
+                frames.append(stage["parts"])
+                stage["revision"] = str(len(frames))
+                response["result"] = dict(stage)
+            return response
+
+        self.va.control_plane.dispatch_command.side_effect = record
+        first = {"edits": [{"index": 1, "name": "Canopy", "color": "#ffffff"}]}
+        for index in (99, 0):
+            second = {"edits": [{"index": index, "name": "Trunk", "color": "#112233"}]}
+            self.orch.plan_editor_task.return_value = json.dumps({"steps": [first, second]})
+            response = await self.say("树冠改成白色，再调深树干")
+            await self.va._job_tasks[response["jobId"]]
+            if index == 99:
+                self.assertEqual(frames, [])
+        self.assertEqual([[part["color"] for part in frame] for frame in frames],
+                         [["#333333", "#ffffff"], ["#112233", "#ffffff"]])
+
+    async def test_safe_correction_requires_approval_and_rechecks_revision(self):
+        stage = self.open_stage()
+        started = asyncio.Event()
+        async def delayed(session, prompt):
+            if not started.is_set():
+                started.set()
+                await asyncio.Event().wait()
+            return '{"edits":[{"index":1,"name":"Canopy","color":"#0000ff"}]}'
+        self.orch.plan_editor_task.side_effect = delayed
+        self.policy = "copilot_safe"
+        self.assertEqual((await self.say("树冠改成白色"))["mode"], "awaiting_approval")
+        response = await self.va.resolve_approval()
+        await asyncio.wait_for(started.wait(), 2)
+        self.assertEqual((await self.say("换成蓝色"))["mode"], "awaiting_approval")
+        self.assertEqual(self.orch.plan_editor_task.await_count, 1)
+        self.assertTrue((await self.va.resolve_approval())["data"]["steered"])
+        await asyncio.wait_for(self.va._job_tasks[response["jobId"]], 2)
+        self.assertEqual(stage["parts"][1]["color"], "#0000ff")
+
+    async def test_code_routes_to_background_even_while_modeling(self):
+        self.open_stage()
+        text = "写一个控制这棵树摇摆的脚本"
+        self.orch.run_turn.return_value = {"reply": "脚本已修改", "workflow": {"changesRecorded": True}}
+        response = await self.say(text)
+        await self.va._job_tasks[response["jobId"]]
+        self.assertEqual(self.orch.run_turn.await_args.kwargs["user_text"], text)
+        self.assertEqual(self.orch.run_turn.await_args.kwargs["mode"], "agent")
+        self.orch.plan_editor_task.assert_not_awaited()
+
+    async def test_voice_tools_cannot_inject_stage_writes_or_approve_themselves(self):
+        self.open_stage()
+        self.policy = "copilot_safe"
+        for alias in ("gamecraft_voice_control_ui", "mycraft_voice_control_ui", "gamecraft_app_control"):
+            for action in ("model_edit_part", "model_set_parts", "apply_to_live", "entity_draft_patch", "model_scale"):
+                response = await self.va.call_tool(alias, {"action": "ui.workbench_action", "payload": {"action": action}})
+                self.assertFalse(response["ok"])
+            self.assertFalse((await self.va.call_tool(alias, {"action": "agent.stage_apply"}))["ok"])
+        self.va.control_plane.dispatch_command.assert_not_awaited()
+        response = await self.va.call_tool("gamecraft_voice_dispatch", {"instruction": "修改树冠", "user_confirmed": True})
+        self.assertEqual(response["mode"], "awaiting_approval")
+        self.assertNotIn("_stage", self.va.status()["pendingApprovals"][0])
+        self.assertFalse((await self.va.resolve_approval(approval_id="stale"))["ok"])
+        self.assertIn("等待确认", (await self.say("现在做到哪了？"))["spokenSummary"])
+        self.orch.plan_editor_task.assert_not_awaited()
+        tools, prompt = self.voice._build_live_tools_and_prompt()
+        self.assertIn("gamecraft_voice_dispatch", prompt)
+        for forbidden in ("model_edit_part", "gamecraft_voice_tune_live", "gamecraft_voice_evolve", "apply_to_live"):
+            self.assertNotIn(forbidden, json.dumps(tools) + prompt)
 
     async def propose(self):
         result = await self.va._tool_explore_intent({"utterance": "帮我把这片地图变成一片森林",
@@ -96,6 +328,7 @@ class CreationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(p["status"], "committed")
         self.assertEqual(p["selectedKey"], "C")
         self.assertEqual(p["treeCount"], 36)
+        self.orch.plan_editor_task.assert_awaited_once()
         self.assertEqual(len(self.studio.objects), 37)
         self.assertIn("36 棵", (await self.say("现在做到哪了？"))["spokenSummary"])
         self.assertFalse((await self.say("我选 C"))["ok"])
@@ -300,6 +533,7 @@ class CreationTests(unittest.IsolatedAsyncioTestCase):
     async def test_async_result_uses_assistant_message_and_checks_gate(self):
         for payload, expected in [
             ({}, "failed"), ({"ok":False, "reply":"失败"}, "failed"),
+            ({"assistantMessage":{"content":"我现在开始做。"}, "workflow":{"gate":{"passed":True,"required":"none"}}}, "unverified"),
             ({"assistantMessage":{"content":"已尝试"}, "workflow":{"gate":{"passed":False}}}, "failed"),
             ({"assistantMessage":{"content":"已核对桥梁"}, "workflow":{"gate":{"passed":True}}}, "done")
         ]:

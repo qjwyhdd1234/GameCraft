@@ -148,6 +148,19 @@ class AssetLibraryStore:
                 if isinstance(raw, dict):
                     raw.setdefault("customAssets", [])
                     raw.setdefault("presets", [])
+                    deduped: list[dict[str, Any]] = []
+                    seen_ids: dict[str, int] = {}
+                    for item in raw.get("customAssets") or []:
+                        if not isinstance(item, dict):
+                            continue
+                        aid = str(item.get("assetId") or "").strip()
+                        if aid and aid in seen_ids:
+                            deduped[seen_ids[aid]] = item
+                        else:
+                            if aid:
+                                seen_ids[aid] = len(deduped)
+                            deduped.append(item)
+                    raw["customAssets"] = deduped
                     return raw
             except Exception:
                 pass
@@ -180,15 +193,17 @@ class AssetLibraryStore:
         return out
 
     def register_asset(self, asset: dict[str, Any]) -> dict[str, Any]:
-        """Register or deduplicate (by sha256 or cloudAssetId) a local/Open Cloud asset."""
+        """Register or deduplicate (by assetId, sha256, or cloudAssetId) a local/Open Cloud/workbench asset."""
         sha = str(asset.get("sha256") or "").strip().lower()
         cloud_id = str(asset.get("cloudAssetId") or "").strip()
+        requested_aid = str(asset.get("assetId") or "").strip()
         for existing in self._state["customAssets"]:
             if sha and str(existing.get("sha256") or "").lower() == sha:
                 return {"ok": True, "deduplicated": True, "asset": dict(existing)}
             if cloud_id and str(existing.get("cloudAssetId") or "") == cloud_id:
                 return {"ok": True, "deduplicated": True, "asset": dict(existing)}
-        aid = str(asset.get("assetId") or f"asset_{uuid.uuid4().hex[:10]}")
+        aid = requested_aid or f"asset_{uuid.uuid4().hex[:10]}"
+        now = int(time.time())
         entry = {
             "assetId": aid,
             "name": str(asset.get("name") or aid),
@@ -204,8 +219,16 @@ class AssetLibraryStore:
             "color": str(asset.get("color") or "#a8b2bd"),
             "material": str(asset.get("material") or "SmoothPlastic"),
             "tags": list(asset.get("tags") or []),
-            "createdAt": int(time.time()),
+            "createdAt": now,
         }
+        if requested_aid:
+            for idx, existing in enumerate(self._state["customAssets"]):
+                if str(existing.get("assetId") or "").strip() == requested_aid:
+                    entry["createdAt"] = existing.get("createdAt", now)
+                    entry["updatedAt"] = now
+                    self._state["customAssets"][idx] = entry
+                    self._save()
+                    return {"ok": True, "deduplicated": True, "updated": True, "asset": dict(entry)}
         self._state["customAssets"].append(entry)
         self._save()
         return {"ok": True, "deduplicated": False, "asset": dict(entry)}
@@ -437,6 +460,10 @@ async def scatter_request(editor, payload, *, apply=False, bridge=None):
     except (TypeError, ValueError, OverflowError):
         return {"ok": False, "error": "请检查撒点区域、素材、数量、间距和避让范围。"}
     if apply:
+        if "expectedPlacements" in payload:
+            preview = editor.estimate_scatter(**args)
+            if not preview.get("placements") or preview["placements"] != payload["expectedPlacements"]:
+                return {"ok": False, "error": "落点已变化，请重新预览后再写入。"}
         return await editor.scatter_region(bridge, project_id=str(payload.get("projectId") or ""), **args)
     return editor.estimate_scatter(**args)
 

@@ -149,6 +149,19 @@ export function useNativeVoice(opts: {
   const aiStreamingRef = useRef<boolean>(false);
   const suppressedRef = useRef<boolean>(false);
   const aiTurnDoneRef = useRef<boolean>(false);
+  const aiChunkBufRef = useRef<string>("");
+  const aiChunkTimerRef = useRef<number | null>(null);
+  const clearAiChunkBuf = useCallback(() => {
+    if (aiChunkTimerRef.current !== null) { window.clearTimeout(aiChunkTimerRef.current); aiChunkTimerRef.current = null; }
+    aiChunkBufRef.current = "";
+  }, []);
+  const flushAiChunkBuf = useCallback(() => {
+    if (aiChunkTimerRef.current !== null) { window.clearTimeout(aiChunkTimerRef.current); aiChunkTimerRef.current = null; }
+    const pending = aiChunkBufRef.current;
+    if (!pending) return;
+    aiChunkBufRef.current = "";
+    setAiTranscript((prev) => prev + pending);
+  }, []);
   const ttsEnabledRef = useRef<boolean>(false);
   const autoStartedRef = useRef<boolean>(false);
   const manualStoppedRef = useRef<boolean>(false);
@@ -561,9 +574,13 @@ export function useNativeVoice(opts: {
             setError("");
             if (msg.decision === "suggest") finishTurn();
             else if (turnStart.current === null) beginTurn();
-            if (msg.liveInput && liveStatusRef.current?.settings?.wakeWordEnabled !== false &&
-                matchClientSleepWord(liveInputBufRef.current)) {
-              void enterSleepRef.current("voice_sleep_word");
+            if (msg.liveInput && matchClientSleepWord(liveInputBufRef.current)) {
+              if (liveStatusRef.current?.settings?.wakeWordEnabled !== false) {
+                void enterSleepRef.current("voice_sleep_word");
+              } else {
+                stop();
+                onToastRef.current("已退出实时语音对话");
+              }
               return;
             }
             if (startOfLiveInput) {
@@ -582,28 +599,29 @@ export function useNativeVoice(opts: {
                 setAiTranscript("");
               }
             }
+          } else if (msg.type === "tool_executed") {
+            const summary = String(msg.result?.spokenSummary || "").trim();
+            if (summary && !aiStreamingRef.current) { clearAiChunkBuf(); finishTurn(); setError(""); setAiTranscript(summary); }
           } else if (msg.type === "ai_transcript") {
             const chunk = String(msg.text || "");
             if (chunk) {
-              finishTurn();
-              liveInputBufRef.current = "";
-              aiStreamingRef.current = true;
-              setAiStreaming(true);
-              setError("");
-              if (!msg.append || aiTurnDoneRef.current) {
-                aiTurnDoneRef.current = false;
-                setAiTranscript(chunk);
-              } else {
-                setAiTranscript((prev) => prev + chunk);
+              finishTurn(); liveInputBufRef.current = ""; aiStreamingRef.current = true; setAiStreaming(true); setError("");
+              if (!msg.append || aiTurnDoneRef.current) { clearAiChunkBuf(); aiTurnDoneRef.current = false; setAiTranscript(chunk); }
+              else {
+                aiChunkBufRef.current += chunk;
+                if (aiChunkBufRef.current.length >= 10 || /[，。！？；：、\n,.!?;:]$/.test(aiChunkBufRef.current)) flushAiChunkBuf();
+                else if (aiChunkTimerRef.current === null) aiChunkTimerRef.current = window.setTimeout(flushAiChunkBuf, 160);
               }
             }
           } else if (msg.type === "ai_transcript_done") {
+            flushAiChunkBuf();
             finishTurn();
             liveInputBufRef.current = "";
             aiTurnDoneRef.current = true;
             aiStreamingRef.current = false;
             setAiStreaming(false);
           } else if (msg.type === "reply") {
+            clearAiChunkBuf();
             finishTurn();
             aiStreamingRef.current = false;
             setAiStreaming(false);
@@ -619,6 +637,7 @@ export function useNativeVoice(opts: {
             setHotRemainingSec(20);
             if (ttsEnabledRef.current) playPcm24Base64(String(msg.data));
           } else if (msg.type === "interrupted") {
+            clearAiChunkBuf();
             liveInputBufRef.current = "";
             aiTurnDoneRef.current = true;
             aiStreamingRef.current = false;
@@ -639,7 +658,12 @@ export function useNativeVoice(opts: {
           } else if (msg.type === "wake_triggered") {
             if (liveStatusRef.current?.settings?.wakeChimeEnabled !== false) playSiriChime("wake");
           } else if (msg.type === "sleep_triggered") {
-            if (liveStatusRef.current?.settings?.wakeWordEnabled !== false) enterSleepRef.current(String(msg.reason || "voice_sleep_word")).catch(() => {});
+            if (liveStatusRef.current?.settings?.wakeWordEnabled !== false) {
+              enterSleepRef.current(String(msg.reason || "voice_sleep_word")).catch(() => {});
+            } else {
+              stop();
+              onToastRef.current("已退出实时语音对话");
+            }
           } else if (msg.type === "live_fallback" && msg.message) {
             if (msg.model === "local_hybrid") {
               setConnectedModel("");
@@ -734,9 +758,12 @@ export function useNativeVoice(opts: {
   }, [stopStandbyOnly, wakeNow]);
   startStandbyRef.current = startStandby;
 
-  const enterSleep = useCallback(async (_reason?: string) => {
+  const enterSleep = useCallback(async (reason?: string) => {
     if (liveStatusRef.current?.settings?.wakeChimeEnabled !== false) playSiriChime("sleep");
+    setLastTranscript(null);
+    setAiTranscript("");
     stopActiveOnly();
+    if (reason === "voice_sleep_word") onToastRef.current("已退出对话，回到唤醒词待机");
     if (sleepTimerRef.current !== null) { window.clearTimeout(sleepTimerRef.current); sleepTimerRef.current = null; }
     if (liveStatusRef.current?.settings?.wakeWordEnabled !== false && !manualStoppedRef.current && !liveStatusRef.current?.yieldedToExternal) {
       sleepTimerRef.current = window.setTimeout(() => {

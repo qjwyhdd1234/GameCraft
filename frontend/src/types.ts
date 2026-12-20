@@ -1241,7 +1241,7 @@ export interface VoiceAgentStatus {
   activeProposal: VoiceProposal | null;
   pendingApprovals: VoiceApprovalItem[];
   pendingHumanActions: VoiceHumanActionItem[];
-  activeJobs: Array<{ id: string; title: string; stage: string; status: string }>;
+  activeJobs: Array<{ id: string; title: string; stage: string; status: string; editor?: string; sessionId?: string; projectId?: string }>;
   recentCalls: VoiceRecentCall[];
   hasUndoBaseline: boolean;
   cursor: number;

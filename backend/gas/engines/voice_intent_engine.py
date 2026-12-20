@@ -712,6 +712,7 @@ async def _try_fast_llm_options(
     domain_id: str,
     project_name: str,
     context_summary: str,
+    avoid_titles: list[str] | None = None,
 ) -> list[dict[str, Any]] | None:
     """Best-effort <4s lightweight JSON call to the user's configured direct API provider."""
     cfg = cfg_store.load()
@@ -725,7 +726,7 @@ async def _try_fast_llm_options(
     oai = providers.get("openai") or {}
     gem_key = eng_gem_keys[0] if eng_gem_keys else str(gem.get("apiKey") or "").strip()
     if eng_gem_keys and not gem.get("baseUrl"):
-        gem = {**gem, "baseUrl": str(eng.get("geminiBaseUrl") or "https://generativelanguage.googleapis.com"), "fastModel": "gemini-2.5-flash-lite"}
+        gem = {**gem, "baseUrl": str(eng.get("geminiBaseUrl") or "https://generativelanguage.googleapis.com"), "fastModel": "gemini-3.5-flash-lite"}
     oai_key = str(eng.get("openaiApiKey") or oai.get("apiKey") or "").strip()
 
     if not gem_key and not oai_key:
@@ -744,36 +745,45 @@ async def _try_fast_llm_options(
     if not gem_key and not oai_key:
         return None
 
+    avoid_line = f"\n严禁重复或雷同以下旧方案：{'、'.join(avoid_titles[-12:])}。必须给全新维度！" if avoid_titles else ""
     sys_prompt = (
-        "你是 GameCraft 游戏开发创意策划助手。用户输入了一个比较模糊的想法，请结合当前游戏工程上下文，"
-        "严格输出 JSON（不要 markdown 代码块），包含键 options（长度恰好 3，key 分别为 A、B、C）。"
+        "你是 GameCraft 高创意游戏美术与关卡策划总监。请把脑洞彻底打开，给出风格、造型、材质、氛围跨度极大且互不雷同的方案！"
+        "严格输出 JSON（不要 markdown 代码块），包含键 options（长度 4 到 5，key 依次为 A、B、C、D、E）。"
+        "每个 option 必须在视觉剪影、文化/时代灵感、材质质感或奇幻机制上彻底拉开差距，拒绝千篇一律的套话。"
         "每个 option 含：key, title(<=10字), tagline(<=28字自然口语), highlights(3个<=10字要点数组), "
-        "swatches(3个#rrggbb色值), specSummary(<=80字可执行游戏开发规格), estimatedSec(15到90整数)。"
+        "swatches(3个#rrggbb色值), specSummary(<=90字可执行游戏开发规格), estimatedSec(15到90整数)。"
     )
     user_prompt = (
         f"项目：{project_name}\n意图类型：{scope}（工种：{domain_id}）\n"
-        f"当前上下文：{context_summary[:380]}\n用户原话：{utterance[:260]}"
+        f"当前上下文：{context_summary[:420]}\n用户原话：{utterance[:260]}{avoid_line}"
     )
 
     try:
-        async with create_async_http_client(network_cfg=net_cfg, timeout=4.2) as client:
+        async with create_async_http_client(network_cfg=net_cfg, timeout=12.0) as client:
             raw_text = ""
             if gem_key:
                 base = str(gem.get("baseUrl") or "https://generativelanguage.googleapis.com").rstrip("/")
-                model = str(gem.get("fastModel") or "gemini-2.5-flash")
-                url = f"{base}/v1beta/models/{model}:generateContent"
-                resp = await client.post(
-                    url,
-                    params={"key": gem_key},
-                    json={
-                        "contents": [{"role": "user", "parts": [{"text": f"{sys_prompt}\n\n{user_prompt}"}]}],
-                        "generationConfig": {"temperature": 0.65, "responseMimeType": "application/json"},
-                    },
-                )
-                if resp.status_code == 200:
-                    data = resp.json()
-                    parts = (((data.get("candidates") or [{}])[0]).get("content") or {}).get("parts") or []
-                    raw_text = "".join(str(p.get("text") or "") for p in parts if isinstance(p, dict))
+                pref = str(gem.get("fastModel") or "gemini-3.5-flash-lite").strip()
+                cand_models = []
+                for _m in (pref, "gemini-3.5-flash-lite", "gemini-3-flash-preview", "gemini-2.5-flash"):
+                    if _m and _m not in cand_models:
+                        cand_models.append(_m)
+                for model in cand_models:
+                    url = f"{base}/v1beta/models/{model}:generateContent"
+                    resp = await client.post(
+                        url,
+                        params={"key": gem_key},
+                        json={
+                            "contents": [{"role": "user", "parts": [{"text": f"{sys_prompt}\n\n{user_prompt}"}]}],
+                            "generationConfig": {"temperature": 0.95, "responseMimeType": "application/json"},
+                        },
+                    )
+                    if resp.status_code == 200:
+                        data = resp.json()
+                        parts = (((data.get("candidates") or [{}])[0]).get("content") or {}).get("parts") or []
+                        raw_text = "".join(str(p.get("text") or "") for p in parts if isinstance(p, dict) and not p.get("thought"))
+                        if raw_text:
+                            break
             elif oai_key:
                 base = str(oai.get("baseUrl") or "https://api.openai.com/v1").rstrip("/")
                 if not base.endswith("/v1"):
@@ -784,7 +794,7 @@ async def _try_fast_llm_options(
                     headers={"Authorization": f"Bearer {oai_key}"},
                     json={
                         "model": model,
-                        "temperature": 0.65,
+                        "temperature": 0.95,
                         "response_format": {"type": "json_object"},
                         "messages": [
                             {"role": "system", "content": sys_prompt},
@@ -806,9 +816,9 @@ async def _try_fast_llm_options(
             opts_raw = parsed.get("options") if isinstance(parsed, dict) else None
             if not isinstance(opts_raw, list) or len(opts_raw) < 2:
                 return None
-            keys = ["A", "B", "C", "D"]
+            keys = ["A", "B", "C", "D", "E"]
             out: list[dict[str, Any]] = []
-            for idx, item in enumerate(opts_raw[:3]):
+            for idx, item in enumerate(opts_raw[:5]):
                 if not isinstance(item, dict) or not str(item.get("title") or "").strip():
                     continue
                 swatches = [s for s in (item.get("swatches") or []) if isinstance(s, str) and s.startswith("#")][:3]
@@ -900,13 +910,15 @@ async def build_voice_proposal(
     current_lighting: dict[str, Any] | None = None,
     custom_options: list[Any] | None = None,
     source_client: str = "voice",
+    avoid_titles: list[str] | None = None,
+    in_modeling_editor: bool = False,
 ) -> dict[str, Any]:
     """Create a complete VoiceProposal deck (supports both external passthrough and hybrid GameCraft brain)."""
     diag = classify_voice_intent(utterance, explicit_scope=scope)
     eff_scope = diag["scope"]
     brain_mode = "gamecraft_hybrid"
 
-    if wants_forest(utterance):
+    if wants_forest(utterance) and not in_modeling_editor:
         options, brain_mode = forest_options(), "forest"
     elif custom_options and isinstance(custom_options, list):
         options = normalize_external_options(custom_options, eff_scope)
@@ -922,6 +934,7 @@ async def build_voice_proposal(
             domain_id=diag["domainId"],
             project_name=project_name,
             context_summary=context_summary,
+            avoid_titles=avoid_titles,
         )
         if llm_opts:
             options = llm_opts
@@ -937,7 +950,7 @@ async def build_voice_proposal(
     now = int(time.time())
 
     # Concise spoken summary (<= 75 chars)
-    labels_spoken = "、".join(f"{o['key']} {o['title']}" for o in options[:3])
+    labels_spoken = "、".join(f"{o['key']} {o['title']}" for o in options[:5])
     if brain_mode == "forest":
         spoken = f"地图中心 80 × 80 格，{labels_spoken}。选择后会实际种树，可整批撤销。"
     elif eff_scope == "atmosphere":
@@ -946,7 +959,7 @@ async def build_voice_proposal(
         )
     else:
         spoken = sanitize_spoken_summary(
-            f"整理了三个方向铺在画布底部：{labels_spoken}。你可以直接选字母，或者让我先画图看看。"
+            f"整理了 {len(options)} 个不同方向铺在画布底部：{labels_spoken}。你可以直接选字母，或者说换一批。"
         )
 
     return {

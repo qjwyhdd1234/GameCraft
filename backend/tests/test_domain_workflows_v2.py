@@ -813,6 +813,42 @@ class DomainWorkflowsV2Tests(unittest.TestCase):
         self.assertEqual(errs, [])
         self.assertEqual(warns, [])
 
+    def test_17_colloquial_routing_zero_hit_fallback_and_full_code_coverage(self) -> None:
+        from gas.agent.domain_workflows import select_turn_subtopic_skills
+
+        # 1) Colloquial character + weapon prompt routes to character_outfit and mounts humanoid + weapons skills
+        prompt_char = "帮我做一个赛博朋克女角色和一把能量刀"
+        dom_char = classify_workflow_domain(prompt_char)
+        self.assertEqual(dom_char["domain"], "character_outfit")
+        self.assertEqual(dom_char["subTrack"], "humanoid_outfit")
+        picked_char = select_turn_subtopic_skills(dom_char["domain"], dom_char["subTrack"], prompt_char, max_total=3)
+        keys_char = [f"{cluster}:{s['id']}" for cluster, items in picked_char.items() for s in items]
+        self.assertIn("modeling:humanoid_characters_outfits", keys_char)
+        self.assertIn("modeling:weapons_gear", keys_char)
+
+        # 2) Pure 3-topic audio prompt mounts 3 audio skills without 0-hit gameplay fallback hijacking a slot
+        prompt_audio = "搭建游戏音频总线、战斗打击分层音效和室内外低通遮挡混响"
+        dom_audio = classify_workflow_domain(prompt_audio)
+        picked_audio = select_turn_subtopic_skills(dom_audio["domain"], dom_audio["subTrack"], prompt_audio, max_total=3)
+        keys_audio = [f"{cluster}:{s['id']}" for cluster, items in picked_audio.items() for s in items]
+        self.assertEqual(len(keys_audio), 3)
+        self.assertTrue(all(k.startswith("audio:") for k in keys_audio), keys_audio)
+        self.assertNotIn("gameplay:multiplayer_server_authority_anticheat", keys_audio)
+
+        # 3) All 51 sub-topic skills across all 7 clusters contain runnable code fences
+        knowledge_root = BACKEND_ROOT.parent / "knowledge"
+        clusters = ("modeling", "level_design", "lighting_atmosphere", "gameplay", "animation_vfx", "ui_hud", "audio")
+        skill_files = []
+        missing_code = []
+        for c in clusters:
+            for md in sorted((knowledge_root / c).glob("*.md")):
+                skill_files.append(md)
+                text = md.read_text(encoding="utf-8")
+                if "```" not in text:
+                    missing_code.append(f"{c}/{md.name}")
+        self.assertEqual(len(skill_files), 51)
+        self.assertEqual(missing_code, [])
+
 
 if __name__ == "__main__":
     unittest.main()

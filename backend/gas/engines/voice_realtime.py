@@ -53,15 +53,16 @@ import websockets
 
 from ..config import APP_DATA_DIR, ConfigStore
 from .proxy import create_async_http_client, resolve_proxy_settings
-from .voice_adapter import ENGINE_NEUTRAL_TOOLS, VOICE_MCP_TOOL_SPECS, VoiceAdapterEngine
+from .voice_adapter import ENGINE_NEUTRAL_TOOLS, VOICE_MCP_INSTRUCTIONS, VOICE_MCP_TOOL_SPECS, VoiceAdapterEngine
 from .voice_intent_engine import sanitize_spoken_summary
-from .voice_navigation import match_navigation
+from .voice_navigation import CONTENT_REQUEST, match_navigation
 from .forest import denser, wants_forest
 
 BroadcastFn = Callable[[dict[str, Any]], Awaitable[None]]
 
 VOICE_MODELS_DIR = APP_DATA_DIR / "models" / "voice"
 VOICEPRINT_PATH = APP_DATA_DIR / "voiceprint_owner.json"
+VOICE_TRANSCRIPT_LOG_PATH = APP_DATA_DIR / "logs" / "voice_live_transcript.jsonl"
 _SENSEVOICE_HF_BASE = "https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/main"
 
 def _bundled_voice_models_dir() -> Path | None:
@@ -136,11 +137,11 @@ DEFAULT_WAKE_WORDS = list(WAKE_WORD_PRESETS[DEFAULT_WAKE_PRESET])
 _WAKE_HOMOPHONE_MAP: dict[str, tuple[str, ...]] = {
     "贾维": ("佳维", "家维", "嘉维", "加维", "甲维", "假维", "贾威", "贾伟", "贾卫", "贾唯", "贾微", "贾为"),
     "jarvi": ("jarvy", "jarvee", "jarvie", "javi", "jarvis"),
-    "史蒂夫": ("斯蒂夫", "史提夫", "施蒂夫", "史地夫", "世蒂夫", "师蒂夫", "史蒂芙", "斯蒂芙"),
-    "steve": ("steev", "steeve", "stiv"),
+    "史蒂夫": ("斯蒂夫", "史提夫", "施蒂夫", "史地夫", "世蒂夫", "师蒂夫", "史蒂芙", "斯蒂芙", "是蒂夫", "石蒂夫", "司蒂夫", "时蒂夫", "史迪夫", "斯迪夫", "史弟夫", "斯提夫", "斯地夫", "狮蒂夫"),
+    "steve": ("steev", "steeve", "stiv", "stev", "steef", "stieve", "steave"),
 }
-_SLEEP_EXACT_WORDS = set(["停", "停下", "停一下", "停止", "停吧", "停下来", "快停", "快停下", "先停", "先停下", "先停一下", "别说了", "别讲了", "别做了", "别弄了", "别动了", "先别说了", "可以停了", "打住", "住手", "住口", "暂停", "暂停一下", "取消", "算了", "闭嘴", "闭麦", "关麦", "好了", "好了好了", "行了", "行了行了", "可以了", "够了", "退下", "退下吧", "下去吧", "拜拜", "再见", "休息", "休息吧", "先休息", "先这样", "先这样吧", "就这样", "就这样吧", "不用了", "不需要了", "没事了", "没别的事了", "回去吧", "待机", "回待机", "休眠", "关闭语音", "关掉语音", "停止聆听", "停止监听", "结束对话", "结束语音", "晚安", "stop", "stopit", "stopnow", "stoplistening", "halt", "pause", "cancel", "abort", "quit", "exit", "shutup", "quiet", "silence", "enough", "thatsenough", "alldone", "done", "nevermind", "nvm", "dismiss", "standby", "sleep", "gotosleep", "rest", "bye", "byebye", "goodbye", "seeya", "goodnight"])
-_SLEEP_SUFFIXES = tuple(["停下", "停一下", "停止", "停吧", "停下来", "别说了", "别讲了", "别做了", "打住", "住手", "暂停", "取消", "算了", "闭嘴", "闭麦", "关麦", "退下", "拜拜", "再见", "休息吧", "先这样", "关闭语音", "关掉语音", "停止聆听", "停止监听", "结束对话", "不用了", "没事了", "回去吧", "回待机", "休眠", "stop", "stopnow", "stoplistening", "cancel", "pause", "sleep", "standby", "dismiss", "bye", "goodbye", "nevermind"])
+_SLEEP_EXACT_WORDS = set(["停", "停下", "停一下", "停止", "停吧", "停下来", "快停", "快停下", "先停", "先停下", "先停一下", "别说了", "别讲了", "别做了", "别弄了", "别动了", "先别说了", "可以停了", "打住", "住手", "住口", "暂停", "暂停一下", "取消", "算了", "闭嘴", "闭麦", "关麦", "好了", "好了好了", "行了", "行了行了", "可以了", "够了", "退出", "退出吧", "退出了", "先退出", "退出语音", "退出对话", "退出监听", "退出聆听", "退出助手", "退出语音助手", "帮我退出", "关闭语音助手", "关掉语音助手", "结束", "结束了", "结束吧", "先结束", "先退下", "先待机", "回待机吧", "进入待机", "进入休眠", "退下", "退下吧", "下去吧", "拜拜", "再见", "休息", "休息吧", "先休息", "先这样", "先这样吧", "就这样", "就这样吧", "不用了", "不需要了", "没事了", "没别的事了", "回去吧", "待机", "回待机", "休眠", "关闭语音", "关掉语音", "停止聆听", "停止监听", "结束对话", "结束语音", "晚安", "stop", "stopit", "stopnow", "stoplistening", "halt", "pause", "cancel", "abort", "quit", "exit", "shutup", "quiet", "silence", "enough", "thatsenough", "alldone", "done", "nevermind", "nvm", "dismiss", "standby", "sleep", "gotosleep", "rest", "bye", "byebye", "goodbye", "seeya", "goodnight"])
+_SLEEP_SUFFIXES = tuple(["停下", "停一下", "停止", "停吧", "停下来", "别说了", "别讲了", "别做了", "打住", "住手", "暂停", "取消", "算了", "闭嘴", "闭麦", "关麦", "退出", "退出吧", "退出了", "退出语音", "退出对话", "退出监听", "退出聆听", "退出助手", "结束语音", "进入待机", "进入休眠", "退下", "拜拜", "再见", "休息吧", "先这样", "关闭语音", "关掉语音", "停止聆听", "停止监听", "结束对话", "不用了", "没事了", "回去吧", "回待机", "休眠", "stop", "stopnow", "stoplistening", "cancel", "pause", "sleep", "standby", "dismiss", "bye", "goodbye", "nevermind"])
 
 def _norm_wake_text(text: str) -> str:
     return re.sub(r"[\s,，。！？!?、;；:：'“”‘’\-_.~～\"]+", "", (text or "").strip().lower())
@@ -298,6 +299,8 @@ def _match_local_ui_control(text: str) -> tuple[str, dict[str, Any]] | None:
     hit = match_navigation(t)
     if hit:
         return hit
+    if CONTENT_REQUEST.search(t) and not re.search(r"(?:软件界面|界面|主题|深色模式|暗色模式|浅色模式)", t):
+        return None
     if re.search(r"(别|不要|不用|不许|不能|不想|先不|不需要|并非).{0,5}(打开|关|切|改|进入|展开|显示|收起)", t):
         return None
     if re.search(r"(打开|开启|恢复).{0,4}(语音播报|播报|朗读|语音回复|声音)|^(开声|读出来|说话吧)$", t):
@@ -366,12 +369,12 @@ def _prepare_speech(pcm: bytes) -> tuple[bytes, int]:
     x = _pcm16_to_float32(pcm)
     blocks = x[:len(x) // 320 * 320].reshape(-1, 320)
     levels = np.sqrt(np.mean(blocks ** 2, axis=1))
-    voiced = np.flatnonzero(levels >= max(0.0025, float(levels.max()) * 0.06))
+    voiced = np.flatnonzero(levels >= max(0.0010, float(levels.max()) * 0.05))
     if not len(voiced):
         return b"", 0
-    x = x[max(0, int(voiced[0]) - 5) * 320:(int(voiced[-1]) + 6) * 320]
+    x = x[max(0, int(voiced[0]) - 6) * 320:(int(voiced[-1]) + 7) * 320]
     peak = float(np.max(np.abs(x)))
-    gain = min(10.0, max(1.0, 0.65 / max(peak, 1e-6)))
+    gain = min(24.0, max(1.0, 0.72 / max(peak, 1e-6)))
     return (x * (32768 * gain)).clip(-32768, 32767).astype("<i2").tobytes(), len(voiced) * 20
 
 
@@ -522,7 +525,16 @@ class VoiceRealtimeEngine:
         self._fallback_notice_ts: float = 0.0
         self._last_vision_push_ts: float = 0.0
         self._last_vision_frame_id: int = 0
+        self._wb_stage_frame_jpeg: bytes = b""
+        self._wb_stage_frame_id: int = 0
+        self._wb_stage_frame_ts: float = 0.0
+        self._wb_stage_editor: str = ""
         self._live_transcript_sources: dict[str, str] = {}
+        self._transcript_log_ring: deque[dict[str, Any]] = deque(maxlen=200)
+        self._live_user_turn_buf: list[str] = []
+        self._live_ai_turn_buf: list[str] = []
+        self._live_turn_model: str = ""
+        self._live_turn_tools: list[str] = []
 
     # ------------------------------------------------------------------
     # Persistent Settings & Model Discovery
@@ -1230,6 +1242,8 @@ class VoiceRealtimeEngine:
 
         if _OBJECT_IDEA_RE.search(text) and not _STOP_RE.search(text):
             return {"route": "explore_intent", "choice": "none"}
+        if _APPROVE_RE.search(text) and choice == "none" and self.voice_adapter.status().get("pendingApprovals"):
+            return {"route": "steer_or_stop", "choice": "none"}
         if _CANCEL_PREVIEW_RE.search(text) or _COMMIT_RE.search(text) or re.search(r"(再|更)(亮|暗|暖|冷)", text):
             active = self.voice_adapter.status().get("activeProposal")
             if isinstance(active, dict) and (active.get("scope") == "object" or active.get("brainMode") == "forest") and active.get("status") in ("open", "ready", "previewing"):
@@ -1250,6 +1264,36 @@ class VoiceRealtimeEngine:
             return {"route": "explore_intent", "choice": choice}
         return {"route": "dispatch", "choice": choice}
 
+    async def _maybe_handle_stop_instead_of_sleep(self, text: str, send_ws: Any) -> bool:
+        """If an explicit stop/cancel phrase arrives while jobs or approvals are active, stop them instead of sleeping."""
+        raw = str(text or "").strip()
+        norm = _norm_wake_text(raw)
+        is_stop_phrase = bool(_STOP_RE.search(raw)) or norm in {
+            "停", "停下", "停止", "停一下", "快停", "快停下", "先停", "先停下", "先停一下",
+            "别做了", "别弄了", "取消", "算了", "stop", "stopnow", "cancel", "abort",
+        }
+        if not is_stop_phrase:
+            return False
+        st = self.voice_adapter.status()
+        has_active_jobs = bool(st.get("activeJobs"))
+        has_pending = bool(st.get("pendingApprovals"))
+        if not has_active_jobs and not has_pending:
+            return False
+        action = "stop" if has_active_jobs else "reject"
+        res = await self.voice_adapter.call_tool(
+            "gamecraft_voice_steer_or_stop",
+            {"action": action},
+            client_name="GameCraft 内置语音",
+            transport="ws",
+            client_id="builtin:island",
+        )
+        await send_ws({
+            "type": "reply",
+            "spokenSummary": str(res.get("spokenSummary") or "已停止当前任务。"),
+            "result": res,
+        })
+        return True
+
     # ------------------------------------------------------------------
     # Execute Routed Intent -> VoiceAdapter 9 Primitives
     # ------------------------------------------------------------------
@@ -1268,7 +1312,7 @@ class VoiceRealtimeEngine:
             return {"ok": False, "mode": "sync", "spokenSummary": "当前会话没有可选方案，请先提出创作需求。"}
         if route == "progress" or _PROGRESS_RE.fullmatch(text):
             return await self.voice_adapter._tool_poll_status({})
-        if re.search(r"(不要|别|先不|不用|不许|不想).{0,6}(选|种|生成|创建|执行|放行|采用|确认|撤销|提交|切换|打开|关掉|改变)", text):
+        if re.search(r"(不要|别|先不|不用|不许|不想).{0,6}(选|种|生成|创建|执行|放行|采用|确认|撤销|提交|切换|打开|关掉|改|删|添加|写|调|做)", text):
             return {"ok": True, "mode": "sync", "spokenSummary": "没有执行这条操作。"}
         if route == "accept_suggestion" and self._active_suggestion:
             sug = self._active_suggestion
@@ -1284,8 +1328,7 @@ class VoiceRealtimeEngine:
                 "ok": True,
                 "mode": "sync",
                 "spokenSummary": (
-                    "我是 GameCraft 语音助手：可以动嘴帮你实时调光影氛围、抓拍或切换 Studio 实机和画布、"
-                    "框选建模部位、生成 A/B/C 方案，也能直接派发写代码、建图和自进化任务。"
+                    "我是 GameCraft 语音助手，负责打开界面、切换视角和查询进度。建模、写代码和修改场景由后台 Agent 执行。"
                 ),
             }
 
@@ -1334,8 +1377,12 @@ class VoiceRealtimeEngine:
                 client_id="builtin:island",
             )
 
+        compound = re.match(r"^(?:请|先|帮我|给我)*(?:打开|进入|切到|切换到)(?:(?:建模|模型|地图|特效|角色)编辑器|(?:实体)?角色配置器)[，,。\s]*(?:然后|并且|并|再)?(.+)$", text)
+        if compound and not match_navigation(text):
+            return await self.voice_adapter.call_tool("gamecraft_voice_dispatch", {"instruction": text},
+                                                      client_name="GameCraft 内置语音", transport="ws", client_id="builtin:island")
         ws_sys_hit = self._match_local_workspace_or_system(text)
-        if ws_sys_hit:
+        if ws_sys_hit and ws_sys_hit[1].get("action") in ("switch_project", "switch_session", "model_status", "updater_status", "updater_check"):
             t_name, t_params = ws_sys_hit
             return await self.voice_adapter.call_tool(t_name, t_params, client_name="GameCraft 内置语音", transport="ws", client_id="builtin:island")
 
@@ -1350,10 +1397,10 @@ class VoiceRealtimeEngine:
                 return {"ok": True, "mode": "sync", "spokenSummary": "已打开语音播报。" if en else "已切回仅文字静音模式。"}
             return await self.voice_adapter.call_tool("gamecraft_voice_control_ui", {"action": ui_action, "payload": ui_payload}, client_name="GameCraft 内置语音", transport="ws", client_id="builtin:island")
 
-        if route == "tune_live":
+        if CONTENT_REQUEST.search(text) or route in ("tune_live", "explore_intent"):
             return await self.voice_adapter.call_tool(
-                "gamecraft_voice_tune_live",
-                {"category": "lighting", "action": "delta", "tweaks": text},
+                "gamecraft_voice_dispatch",
+                {"instruction": text},
                 client_name="GameCraft 内置语音",
                 transport="ws",
                 client_id="builtin:island",
@@ -1380,20 +1427,9 @@ class VoiceRealtimeEngine:
                 client_id="builtin:island",
             )
 
-        if route == "dispatch":
-            return await self.voice_adapter.call_tool(
-                "gamecraft_voice_dispatch",
-                {"instruction": text, "user_confirmed": False},
-                client_name="GameCraft 内置语音",
-                transport="ws",
-                client_id="builtin:island",
-            )
-
-        # Default: explore_intent (safe, visual, fast A/B/C divergence!)
-        want_imgs = bool(re.search(r"(画图|效果图|出图|概念图|画几张)", text))
         return await self.voice_adapter.call_tool(
-            "gamecraft_voice_explore_intent",
-            {"utterance": text, "want_images": want_imgs, "scope": "object" if _OBJECT_IDEA_RE.search(text) else "auto"},
+            "gamecraft_voice_dispatch",
+            {"instruction": text},
             client_name="GameCraft 内置语音",
             transport="ws",
             client_id="builtin:island",
@@ -1561,11 +1597,12 @@ class VoiceRealtimeEngine:
     async def probe_wake_pcm(self, pcm16: bytes) -> dict[str, Any]:
         if not pcm16 or len(pcm16) < 4800:
             return {"ok": True, "text": "", "woke": False, "wakeWord": "", "remainder": ""}
-        allow_fb = bool(self.get_settings().get("wakeCloudFallback", False))
+        settings = self.get_settings()
+        allow_fb = bool(settings.get("wakeCloudFallback", False))
         text, _, backend = await self.transcribe_pcm(pcm16, allow_cloud_fallback=allow_fb)
         clean = (text or "").strip()
-        wm = match_wake_word(clean, self.get_settings().get("wakeWords")) if clean else None
-        if wm and wm[1] and getattr(self, "_owner_embedding", None):
+        wm = match_wake_word(clean, settings.get("wakeWords")) if clean else None
+        if wm and wm[1] and settings.get("engine") != "gemini_live" and getattr(self, "_owner_embedding", None):
             speaker, _ = await self.identify_speaker(pcm16)
             if speaker != "owner":
                 return {"ok": False, "woke": False, "error": _VOICEPRINT_MISS}
@@ -1825,7 +1862,7 @@ class VoiceRealtimeEngine:
         """Ultra-short deterministic commands (<0.4s local execution, zero cloud Live round-trip!)."""
         route = str(verdict.get("route") or "")
         choice = str(verdict.get("choice") or "none")
-        if route == "progress" or denser(text):
+        if route == "progress" or denser(text) or CONTENT_REQUEST.search(text):
             return True
         if route == "steer_or_stop" and (_STOP_RE.search(text) or _UNDO_RE.search(text) or _APPROVE_RE.search(text) or _REJECT_RE.search(text)):
             return True
@@ -1902,18 +1939,11 @@ class VoiceRealtimeEngine:
         _eng_label = (_eng.display_name if _eng is not None else "3D 游戏引擎")
         if _eng is not None and _eng.engine_id != "roblox":
             available = [decl for decl in fn_decls if decl["name"] in ENGINE_NEUTRAL_TOOLS or decl["name"] == "voice_noop_ignore"]
-            return available, f"当前引擎为{_eng_label}，仅支持列出的工具。实机编辑暂未接入，请勿声称已修改场景。"
-        system_inst = (
-            f"你是 GameCraft 的原生实时游戏开发语音搭档，正在陪伴用户边看实时 3D 实机画面边开发 {_eng_label} 项目。\n"
-            "【核心纪律】：\n"
-            "1. 默认零模式防打扰：如果你听到用户在打电话、和旁人聊天、或对着观众解说（哪怕提到游戏词汇），立刻静默调用 `voice_noop_ignore`，绝对不要出声打断。\n"
-            "建造森林、种树用 gamecraft_voice_explore_intent 的 layout，保留原话。明确选 C 用 refine_or_commit 的 commit，先看 C 才用 preview。"
-            "补种用 dispatch。进度查 poll_status。只按实际回执报告已核对的数量、等待确认或失败，禁止把预览或灯光调整说成建造完成。\n"
-            "2. 用户说出模糊感觉（如不够梦幻、太冷清、想加好玩互动）时，先调用 `gamecraft_voice_explore_intent` 在画布铺出 A/B/C 方案，用 1~2 句自然口语引导用户边看边挑。\n"
-            "3. 用户要调光影、改大小、切视图、急停、撤回或确认时，直接调对应 `gamecraft_voice_*` 工具；口播回复严格控制在 1~2 句轻松自然的中文，绝不念文件路径、代码或 JSON。\n"
-            "4. 当用户要找大地图里的建筑/部件（如“酒馆里的吧台”）、建模切部位（“开始制作腿部细节/看头部/看背面”）、荧光轮廓选区（“圈出这个/扩大一圈/把1和2合并/清除选区”）、回到刚才那个，或指挥镜头旋转/推拉/360度环绕/进禅模式时，直接调用 `gamecraft_voice_direct_view` 对应参数完成丝滑运镜与选区。"
-            "\n5. 你同时也是 GameCraft 的语音总管：当用户要求操控本软件界面（切换深浅主题 ui.set_theme、瞬间改色调/字体/圆角样式外挂 ui.apply_overlay、开关/删除样式外挂、调整分栏布局 ui.set_layout、开关设置/进化控制台/侧边栏/切换视图/刷新）时，直接调用 `gamecraft_voice_control_ui`，等待返回成功后再确认。打开地图编辑器或建模工作台使用 ui.toggle_panel，payload 中 panel=creator_workbench，open=true，tab 分别为 map 或 workbench。打开语音设置使用 ui.open_settings_tab，tab=voice。不要把应用内导航当成需要系统权限的操作。当用户要求扫描本机模型、授权自进化、改造/升级本软件自身功能或界面、确认/取消升级方案、或撤回上一次自进化改动时，直接调用 `gamecraft_voice_evolve`。\n6. 当用户要求切换项目/会话、创建或回档检查点、执行脚本/3D模型/防外挂安全/多屏UI质检、管理后台 Worker 或增删改规则库/知识库时，直接调用 `gamecraft_voice_workspace`；当用户要求检查/下载/重启软件更新、代理测速或切节点、切换 AI 模型引擎、开关 MCP 外网隧道或中断全部后台操作时，直接调用 `gamecraft_voice_system`。"
-        )
+            return available, VOICE_MCP_INSTRUCTIONS + f"当前引擎为{_eng_label}，仅支持列出的工具。实机编辑暂未接入，请勿声称已修改场景。"
+        system_inst = (VOICE_MCP_INSTRUCTIONS +
+            "旁人闲聊时调用 voice_noop_ignore。画面里的树、树冠、当前模型、角色属性和特效都交给后台 Agent。"
+            "不自行改动，不把建模预览当作地图，不擅自写回实机。打开地图或特效编辑器分别用 tab=map 或 vfx。"
+            "进度查 gamecraft_voice_poll_status。只用一句简短中文反馈，任务已提交不代表完成。")
         return fn_decls, system_inst
 
     def _build_gemini_live_setup(
@@ -2093,6 +2123,15 @@ class VoiceRealtimeEngine:
             pass
         return None
 
+    def update_workbench_stage_frame(self, jpeg_bytes: bytes, *, editor: str = "") -> int:
+        if not jpeg_bytes:
+            return self._wb_stage_frame_id
+        self._wb_stage_frame_jpeg = jpeg_bytes
+        self._wb_stage_frame_id += 1
+        self._wb_stage_frame_ts = time.monotonic()
+        self._wb_stage_editor = editor or self._wb_stage_editor
+        return self._wb_stage_frame_id
+
     async def _maybe_push_live_viewport_frame(
         self,
         ws_live: Any,
@@ -2101,23 +2140,39 @@ class VoiceRealtimeEngine:
         *,
         force: bool = False,
     ) -> None:
-        """Event-driven low-TPM 3D viewport frame push (0ms memory reuse from ViewportStreamManager)."""
+        """Event-driven low-TPM 3D frame push: uses active Editor 3D Stage frame when in workbench/vfx/entity, else Studio viewport."""
         if not settings.get("visionFeedEnabled", True):
             return
-        vs = getattr(self.voice_adapter, "viewport_stream", None)
-        if vs is None:
-            return
         now = time.monotonic()
-        if not force and (now - self._last_vision_push_ts < 2.5):
+        if not force and (now - self._last_vision_push_ts < 2.0):
             return
-        st = vs.status()
-        fid = int(st.get("frameId") or 0)
-        if not force and fid == self._last_vision_frame_id:
-            return
-        got = vs.get_latest_frame_jpeg(max_width=640)
-        if not got:
-            return
-        b64 = base64.b64encode(got[0]).decode("ascii")
+
+        # Prefer active Creator Workbench 3D Stage frame when user is inside Modeling/VFX/Entity editor
+        cp = getattr(self.voice_adapter, "control_plane", None)
+        wb_ctx = (cp.ui_state.get("creatorWorkbench") if cp and isinstance(cp.ui_state, dict) else None) or {}
+        use_wb = (
+            bool(wb_ctx.get("open"))
+            and str(wb_ctx.get("activeEditor") or "") in ("workbench", "vfx", "entity")
+            and bool(self._wb_stage_frame_jpeg)
+            and (now - self._wb_stage_frame_ts < 120.0)
+        )
+        if use_wb:
+            fid = 1_000_000 + self._wb_stage_frame_id
+            if not force and fid == self._last_vision_frame_id:
+                return
+            b64 = base64.b64encode(self._wb_stage_frame_jpeg).decode("ascii")
+        else:
+            vs = getattr(self.voice_adapter, "viewport_stream", None)
+            if vs is None:
+                return
+            st = vs.status()
+            fid = int(st.get("frameId") or 0)
+            if not force and fid == self._last_vision_frame_id:
+                return
+            got = vs.get_latest_frame_jpeg(max_width=640)
+            if not got:
+                return
+            b64 = base64.b64encode(got[0]).decode("ascii")
         try:
             if proto == "interactions":
                 await ws_live.send(
@@ -2207,6 +2262,64 @@ class VoiceRealtimeEngine:
         await self._emit_ui({"type": "voice_live_status", "live": self.status()})
         return res
 
+    @staticmethod
+    def _compact_log_args(args: Any) -> dict[str, Any]:
+        if not isinstance(args, dict):
+            return {}
+        out: dict[str, Any] = {}
+        for k, v in list(args.items())[:16]:
+            if isinstance(v, str) and len(v) > 160:
+                out[str(k)] = v[:160] + "…"
+            elif isinstance(v, (dict, list)):
+                s = json.dumps(v, ensure_ascii=False)
+                out[str(k)] = (s[:200] + "…") if len(s) > 200 else v
+            else:
+                out[str(k)] = v
+        return out
+
+    def _append_voice_log(self, entry: dict[str, Any]) -> None:
+        rec = {"ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "epoch": round(time.time(), 3), **entry}
+        self._transcript_log_ring.append(rec)
+        try:
+            VOICE_TRANSCRIPT_LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+            with VOICE_TRANSCRIPT_LOG_PATH.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        except Exception:
+            pass
+
+    def _flush_live_user_buf(self, model: str = "") -> None:
+        txt = "".join(self._live_user_turn_buf).strip()
+        self._live_user_turn_buf.clear()
+        if txt:
+            self._append_voice_log({"role": "user", "text": txt, "model": model or self._live_turn_model})
+
+    def _flush_live_ai_buf(self, model: str = "") -> None:
+        txt = "".join(self._live_ai_turn_buf).strip()
+        self._live_ai_turn_buf.clear()
+        tools = list(self._live_turn_tools)
+        self._live_turn_tools.clear()
+        if txt:
+            self._append_voice_log({"role": "assistant", "text": txt, "model": model or self._live_turn_model})
+            exec_tools = {"gamecraft_voice_dispatch", "gamecraft_voice_refine_or_commit", "gamecraft_voice_steer_or_stop"}
+            if not (set(tools) & exec_tools) and re.search(r"已(?:为你|为您)?(?:分派|派发|提交|启动|开始).{0,14}(?:任务|重建|制作|修改|生成|建模)", txt):
+                self._append_voice_log({"role": "system", "event": "fake_dispatch_detected", "text": txt, "tools": tools})
+                try:
+                    asyncio.create_task(self._emit_ui({"type": "voice_toast", "text": "⚠️ 语音助手只口头说已派发但未真正调工具，请说「立刻派发执行」或用手动指令框发送"}))
+                except Exception:
+                    pass
+
+    def get_recent_transcript_log(self, limit: int = 80) -> list[dict[str, Any]]:
+        n = max(1, min(int(limit or 80), 400))
+        if VOICE_TRANSCRIPT_LOG_PATH.is_file():
+            try:
+                lines = VOICE_TRANSCRIPT_LOG_PATH.read_text(encoding="utf-8", errors="replace").splitlines()[-n:]
+                out = [json.loads(ln) for ln in lines if ln.strip()]
+                if out:
+                    return out
+            except Exception:
+                pass
+        return list(self._transcript_log_ring)[-n:]
+
     async def _handle_live_upstream_payload(
         self,
         payload: dict[str, Any],
@@ -2247,18 +2360,25 @@ class VoiceRealtimeEngine:
             if txt_delta:
                 tid = str(payload.get("transcript_id") or "")
                 src = self._live_transcript_sources.get(tid, "model")
+                self._live_turn_model = active_model
                 if src == "user":
+                    self._live_user_turn_buf.append(txt_delta)
                     await send_ws(
                         {"type": "transcript", "speaker": "owner", "text": txt_delta, "decision": "execute", "liveInput": True, "append": True}
                     )
                 else:
+                    self._flush_live_user_buf(active_model)
+                    self._live_ai_turn_buf.append(txt_delta)
                     if refresh_hot:
                         self._hot_until = time.monotonic() + _hot_window_for_model(active_model)
                     await send_ws({"type": "ai_transcript", "text": txt_delta, "append": True, "model": active_model})
             return
         if ev_type == "output.transcript.end":
             tid = str(payload.get("transcript_id") or "")
-            if self._live_transcript_sources.get(tid, "model") != "user":
+            if self._live_transcript_sources.get(tid, "model") == "user":
+                self._flush_live_user_buf(active_model)
+            else:
+                self._flush_live_ai_buf(active_model)
                 await send_ws({"type": "ai_transcript_done"})
             return
         if ev_type in ("output.text.delta", "output.text", "output.audio_transcript.delta", "output.audio_transcript"):
@@ -2279,6 +2399,8 @@ class VoiceRealtimeEngine:
             await send_ws({"type": "interrupted"})
             return
         if ev_type in ("turn.complete", "output.done", "output.audio.end"):
+            self._flush_live_user_buf(active_model)
+            self._flush_live_ai_buf(active_model)
             await send_ws({"type": "ai_transcript_done"})
             return
         if ev_type == "interaction.status_update" and payload.get("status") == "completed":
@@ -2297,6 +2419,14 @@ class VoiceRealtimeEngine:
             res = await self.voice_adapter.call_tool(fc_name, fc_args, client_name=client_name, transport="ws", client_id=client_id)
             res.pop("_mcpImageBase64", None)
             res.pop("_mcpImageMime", None)
+            self._flush_live_user_buf(active_model)
+            if res.get("ok") or res.get("mode") == "awaiting_approval":
+                self._live_turn_tools.append(fc_name)
+            self._append_voice_log({
+                "role": "tool", "tool": fc_name, "args": self._compact_log_args(fc_args),
+                "ok": bool(res.get("ok")), "spokenSummary": str(res.get("spokenSummary") or ""),
+                "error": str(res.get("error") or ""), "model": active_model,
+            })
             await ws_live.send(json.dumps({"event_type": "function_result", "call_id": fc_id, "result": res}))
             await send_ws({"type": "tool_executed", "tool": fc_name, "result": res})
             await self._maybe_push_live_viewport_frame(ws_live, proto, settings, force=True)
@@ -2308,9 +2438,21 @@ class VoiceRealtimeEngine:
                 await send_ws({"type": "interrupted"})
             in_tr = sc.get("inputTranscription")
             if isinstance(in_tr, dict) and in_tr.get("text"):
-                _slp = match_sleep_word(str(in_tr.get("text") or ""))
-                if _slp and self.get_settings().get("wakeWordEnabled", True):
+                self._live_turn_model = active_model
+                self._live_user_turn_buf.append(str(in_tr["text"]))
+                _accum_user = "".join(self._live_user_turn_buf).strip()
+                _slp = match_sleep_word(_accum_user) or match_sleep_word(str(in_tr.get("text") or ""))
+                if _slp:
+                    self._flush_live_user_buf(active_model)
+                    if await self._maybe_handle_stop_instead_of_sleep(_accum_user or str(in_tr.get("text") or ""), send_ws):
+                        return
+                    self._append_voice_log({"role": "system", "event": "sleep_triggered", "phrase": _slp, "model": active_model})
                     await send_ws({"type": "sleep_triggered", "reason": "voice_sleep_word", "phrase": _slp})
+                    try:
+                        await ws_live.close()
+                    except Exception:
+                        pass
+                    return
                 await send_ws(
                     {
                         "type": "transcript",
@@ -2325,6 +2467,9 @@ class VoiceRealtimeEngine:
             has_out_tr = False
             if isinstance(out_tr, dict) and out_tr.get("text"):
                 has_out_tr = True
+                self._live_turn_model = active_model
+                self._flush_live_user_buf(active_model)
+                self._live_ai_turn_buf.append(str(out_tr["text"]))
                 if refresh_hot:
                     self._hot_until = time.monotonic() + _hot_window_for_model(active_model)
                 await send_ws({"type": "ai_transcript", "text": str(out_tr["text"]), "append": True, "model": active_model})
@@ -2345,6 +2490,8 @@ class VoiceRealtimeEngine:
                             self._hot_until = time.monotonic() + _hot_window_for_model(active_model)
                         await send_ws({"type": "ai_transcript", "text": str(part["text"]), "append": True, "model": active_model})
             if sc.get("turnComplete") or sc.get("generationComplete"):
+                self._flush_live_user_buf(active_model)
+                self._flush_live_ai_buf(active_model)
                 await send_ws({"type": "ai_transcript_done"})
 
         tc = payload.get("toolCall")
@@ -2363,6 +2510,14 @@ class VoiceRealtimeEngine:
                 res = await self.voice_adapter.call_tool(fc_name, fc_args, client_name=client_name, transport="ws", client_id=client_id)
                 res.pop("_mcpImageBase64", None)
                 res.pop("_mcpImageMime", None)
+                self._flush_live_user_buf(active_model)
+                if res.get("ok") or res.get("mode") == "awaiting_approval":
+                    self._live_turn_tools.append(fc_name)
+                self._append_voice_log({
+                    "role": "tool", "tool": fc_name, "args": self._compact_log_args(fc_args),
+                    "ok": bool(res.get("ok")), "spokenSummary": str(res.get("spokenSummary") or ""),
+                    "error": str(res.get("error") or ""), "model": active_model,
+                })
                 fresps.append({"id": fc_id, "name": fc_name, "response": res})
                 await send_ws({"type": "tool_executed", "tool": fc_name, "result": res})
             if fresps:
@@ -2576,6 +2731,8 @@ class VoiceRealtimeEngine:
             elif (client_awake or self._gate_state == "hot_duplex") and settings.get("wakeWordEnabled", True):
                 slp = match_sleep_word(clean)
                 if slp:
+                    if await self._maybe_handle_stop_instead_of_sleep(clean, _send):
+                        return
                     await _send({"type": "sleep_triggered", "reason": "voice_sleep_word", "phrase": slp})
                     await _close_hot_live("voice_sleep_word")
                     return
@@ -2832,6 +2989,8 @@ class VoiceRealtimeEngine:
                 await _send({"type": "asr_empty", "error": self._last_asr_error or _UNCLEAR})
                 return
             if speaker == "owner" and settings.get("wakeWordEnabled", True) and match_sleep_word(text) and not _match_local_ui_control(text):
+                if await self._maybe_handle_stop_instead_of_sleep(text, _send):
+                    return
                 await _send({"type": "sleep_triggered", "reason": "voice_sleep_word"})
                 return
             await _send({"type": "recognized", "text": text})

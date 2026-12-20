@@ -1,15 +1,17 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
+import { flushSync } from "react-dom";
+import { Boxes, ChevronDown, Keyboard, Layers, Map as MapIcon, PanelLeft, Play, Pause, RefreshCw, Send, Sparkles, UserRound, X } from "lucide-react";
+import { EntityInspector, type DraftPreview } from "./EntityInspector";
+import { DEMO_LANTERN_PARTS, DEMO_TREE_PARTS, RenderStage3D, type EntityStageState, type StagePart, type StageSocket, type VfxStageState } from "./RenderStage3D";
 
-import { Boxes, RefreshCw, X } from "lucide-react";
-import { EntityInspector } from "./EntityInspector";
-
-export type WorkbenchTab = "entity" | "map" | "playable" | "workbench" | "multi" | "m4";
+export type WorkbenchTab = "entity" | "map" | "playable" | "workbench" | "vfx" | "multi" | "m4";
+export const STAGE_TABS: WorkbenchTab[] = ["workbench", "vfx", "entity"];
+export type StageAgent = (action: string, payload: Record<string, any>) => Promise<Record<string, any>>;
+export const viewActions = new Set(["camera", "wireframe", "sockets", "manual_panels", "manual_cmd", "split_live",
+  "vfx_play", "vfx_speed", "vfx_backdrop", "vfx_on_prop", "model_select_part", "entity_jump", "load_studio_target"]);
 
 async function apiJson(url: string, init?: RequestInit): Promise<any> {
-  const res = await fetch(url, {
-    headers: { "Content-Type": "application/json", ...(init?.headers || {}) },
-    ...init,
-  });
+  const res = await fetch(url, { headers: { "Content-Type": "application/json", ...(init?.headers || {}) }, ...init });
   const data = await res.json();
   if (!res.ok) throw Error(data.detail || data.error || "请求失败");
   return data;
@@ -22,41 +24,211 @@ export const CreatorWorkbenchPane: React.FC<{
   pick: { path: string } | null;
   connected: boolean;
   live: boolean;
+  splitLive?: boolean;
+  onToggleSplitLive?: () => void;
   onLive: () => void;
   onTabChange: (tab: WorkbenchTab) => void;
+  onSendCommand?: (text: string) => Promise<string>;
+  agentRef: React.RefObject<StageAgent | null>;
+  agentJob?: { title: string; stage: string };
+  commandEvent?: { seq: number; action: string; payload: Record<string, any> } | null;
   onClose: () => void;
-}> = ({ tab, project, session, pick, connected, live, onLive, onTabChange, onClose }) => {
-  const [statusMsg, setStatusMsg] = useState<string>("");
-  const [lastJson, setLastJson] = useState<string>("");
+}> = ({ tab, project, session, pick, connected, live, splitLive, onToggleSplitLive, onLive, onTabChange, onSendCommand, commandEvent, onClose, agentRef, agentJob }) => {
+  const [statusMsg, setStatusMsg] = useState("");
+  const [lastJson, setLastJson] = useState("");
+  const [showManualPanels, setShowManualPanels] = useState(true);
+  const [showCmdBar, setShowCmdBar] = useState(false);
+  const [cmdInput, setCmdInput] = useState("");
+  const [cmdSending, setCmdSending] = useState(false);
+  const [moreOpen, setMoreOpen] = useState(false);
 
-  // Tab 1: Map & Library
   const [assets, setAssets] = useState<any[]>([]);
   const [mapState, setMapState] = useState<any>(null);
-  const [scatterCount, setScatterCount] = useState<number>(24);
-
-  // Tab 2: Playable & Feel Tuning
-  const [playSessionId, setPlaySessionId] = useState<string>("");
-  const [walkSpeed, setWalkSpeed] = useState<number>(16);
-  const [jumpPower, setJumpPower] = useState<number>(50);
+  const [layout, setLayout] = useState({ maxItems: 24, minSpacing: 6, seed: 42, assetIds: ["camp_pine_tree"] });
+  const [placements, setPlacements] = useState<any[]>([]);
+  const mapPayload = { ...layout, region: [-40, -40, 40, 40], density: 0.02, projectId: project };
+  const mapView = useRef<SVGSVGElement>(null);
+  const [entityDraft, setEntityDraft] = useState<DraftPreview>();
+  const [undoDraft, setUndoDraft] = useState<{ revision: string; restore: () => void; jobId?: string }>();
+  const renderedDraft = useRef<object | null>(null);
+  const [playSessionId, setPlaySessionId] = useState("");
+  const [walkSpeed, setWalkSpeed] = useState(16);
+  const [jumpPower, setJumpPower] = useState(50);
   const [commitKeys, setCommitKeys] = useState<string[]>(["walkSpeed"]);
-
-  // Tab 3: Modeling & Layered VFX
   const [inspectedId, setInspectedId] = useState("");
   const [targetIds, setTargetIds] = useState("");
   const selectedIds = Array.from(new Set(targetIds.split(/[,，\s]+/).filter(Boolean)));
   const [drafts, setDrafts] = useState<any[]>([]);
-  const [vfxPresets, setVfxPresets] = useState<any[]>([]);
-  const [smokeOpacity, setSmokeOpacity] = useState<number>(0.45);
   const [replaceScope, setReplaceScope] = useState<"instance_only" | "selected_references">("instance_only");
+  const [stageParts, setStageParts] = useState<StagePart[]>(DEMO_TREE_PARTS);
+  const [stageSockets, setStageSockets] = useState<StageSocket[]>([{ name: "lantern_flame", offset: [0, 5.2, 0] }]);
+  const [stageTitle, setStageTitle] = useState("示例模型 · 萤光森林树");
+  const [loadedTarget, setLoadedTarget] = useState<{ objectId: string; path: string; name: string; className: string; isSingleMesh: boolean; partCount: number; totalPartCount?: number; truncated?: boolean; hasDuplicateNames?: boolean; pivot?: number[] } | null>(null);
+  const [loadError, setLoadError] = useState("");
+  const [targetReplacements, setTargetReplacements] = useState<Record<string, string>>({});
+  const [selectedPartName, setSelectedPartName] = useState("");
+  const [scaleXYZ, setScaleXYZ] = useState<[number, number, number]>([1, 1, 1]);
+  const [tintHex, setTintHex] = useState("");
+  const [vfxPresets, setVfxPresets] = useState<any[]>([]);
+  const [vfxState, setVfxState] = useState<VfxStageState>({
+    playing: true, speed: 1, backdrop: "night", showProp: true,
+    layers: {
+      core: { enabled: true, intensity: 1.0, color: "#ff9e2c" },
+      sparks: { enabled: true, rate: 28, color: "#fde047" },
+      smoke: { enabled: true, opacity: 0.45, color: "#94a3b8" },
+      light: { enabled: true, range: 14, color: "#fbbf24" },
+    },
+  });
+  const [entityStage, setEntityStage] = useState<EntityStageState>({
+    name: "标准角色试测体", walkSpeed: 16, jumpPower: 50, jumpHeight: 7.2,
+    health: 100, maxHealth: 100, transparency: 0, lightRange: 0, autoRotate: true,
+  });
+  const [entityDirty, setEntityDirty] = useState(0);
+  const [entityJumpTick, setEntityJumpTick] = useState(0);
+  const rendered = useRef<StagePart[] | null>(null);
+  const [previous, setPrevious] = useState<{ before: StagePart[]; after: StagePart[]; selection: string; tint: string; jobId?: string } | null>(null);
+  const [loadingModel, setLoadingModel] = useState(false);
+  const loadId = useRef(0);
+  const revision = React.useMemo(() => crypto.randomUUID(), [tab, project, session, stageParts, selectedPartName, stageTitle, loadedTarget, stageSockets, scaleXYZ, tintHex, pick?.path, loadingModel, loadError]);
+  React.useLayoutEffect(() => {
+    if (tab !== "workbench") return;
+    const handle: StageAgent = async (action, payload) => {
+      if (payload.editor && payload.editor !== tab) return { ok: false, error: "编辑器已切换。", loading: true };
+      if (loadingModel) return { ok: false, error: "正在载入选中的模型，请稍后再试。", loading: true };
+      if (loadError) return { ok: false, error: loadError };
+      if (action === "agent.stage_snapshot") {
+        const readyBy = performance.now() + 2500;
+        while (rendered.current !== stageParts && agentRef.current === handle && performance.now() < readyBy) {
+          await new Promise(resolve => setTimeout(resolve, 30));
+        }
+        if (agentRef.current !== handle) return { ok: false, error: "建模目标已切换，请重试。" };
+        if (rendered.current !== stageParts) return { ok: false, error: "建模画面还在加载，请稍后重试。" };
+        const parts = stageParts.map(part => tintHex && (!selectedPartName || selectedPartName === part.name) ? { ...part, color: tintHex } : part);
+        return {
+          ok: true, revision, project, session, title: stageTitle, parts, selectedPartName, scaleXYZ, sockets: stageSockets,
+          objectId: loadedTarget?.objectId || "", path: loadedTarget?.path || "",
+          targetObjectId: loadedTarget?.objectId || "", targetPath: loadedTarget?.path || "",
+          className: loadedTarget?.className || "", isSingleMesh: Boolean(loadedTarget?.isSingleMesh),
+          truncated: Boolean(loadedTarget?.truncated), hasDuplicateNames: Boolean(loadedTarget?.hasDuplicateNames),
+        };
+      }
+      const parts: StagePart[] = payload.parts;
+      const reqOid = typeof payload.targetObjectId === "string" ? payload.targetObjectId : "";
+      const reqPath = typeof payload.targetPath === "string" ? payload.targetPath : "";
+      if ((reqOid && reqOid !== (loadedTarget?.objectId || "")) || (reqPath && reqPath !== (loadedTarget?.path || ""))) {
+        return { ok: false, error: "建模目标已切换，未覆盖当前模型。" };
+      }
+      if (action !== "agent.stage_apply" || payload.revision !== revision || !Array.isArray(parts) || !parts.length || parts.length > 256) {
+        return { ok: false, error: "当前模型或选区已变化，未覆盖你的修改。" };
+      }
+      const applyJobId = typeof payload.jobId === "string" && payload.jobId ? payload.jobId : undefined;
+      flushSync(() => {
+        setPrevious((prev) =>
+          applyJobId && prev?.jobId === applyJobId
+            ? { ...prev, after: parts }
+            : { before: stageParts, after: parts, selection: selectedPartName, tint: tintHex, jobId: applyJobId }
+        );
+        setStageParts(parts);
+        setTintHex("");
+        if (!parts.some(part => part.name === selectedPartName)) setSelectedPartName("");
+        setStatusMsg("正在核对后台 Agent 的建模预览…");
+      });
+      const deadline = performance.now() + 3000;
+      while (rendered.current !== parts && agentRef.current && performance.now() < deadline) {
+        await new Promise(resolve => setTimeout(resolve, 30));
+      }
+      const actual = await agentRef.current?.("agent.stage_snapshot", {});
+      if (rendered.current !== parts || !actual?.ok) return { ok: false, error: "画面已切换或渲染未确认，请检查预览。" };
+      setStatusMsg("后台 Agent 已更新建模预览 · 未写入实机");
+      return actual;
+    };
+    agentRef.current = handle;
+    return () => { agentRef.current = null; };
+  }, [agentRef, revision]);
+  const draftRevision = React.useMemo(() => crypto.randomUUID(), [
+    tab, project, session, pick?.path, tab === "vfx" && vfxState, tab === "entity" && entityDraft,
+    tab === "map" && layout, tab === "map" && placements, tab === "map" && assets,
+  ]);
+  React.useLayoutEffect(() => {
+    if (!["entity", "map", "vfx"].includes(tab)) return;
+    const handle: StageAgent = async (action, payload) => {
+      if (payload.editor && payload.editor !== tab) return { ok: false, error: "编辑器已切换。", loading: true };
+      const base = { ok: true, editor: tab, project, session, revision: draftRevision };
+      if (action === "agent.stage_snapshot") {
+        const deadline = performance.now() + 2000;
+        if (tab === "map") {
+          if (!assets.length) return { ok: false, error: "素材库还未加载，请稍后重试。", loading: true };
+          if (placements.length && mapView.current?.childElementCount !== placements.length) {
+            return { ok: false, error: "地图落点未显示。" };
+          }
+          return { ...base, title: "地图布局", values: layout, placements,
+            assets: Object.fromEntries(assets.map(item => [item.assetId || item.id, item.name || item.id])) };
+        }
+        const expected = tab === "vfx" ? vfxState : entityStage;
+        while (agentRef.current === handle && renderedDraft.current !== expected && performance.now() < deadline) {
+          await new Promise(resolve => setTimeout(resolve, 25));
+        }
+        if (agentRef.current !== handle || renderedDraft.current !== expected) {
+          return { ok: false, error: "目标变化或尚未完成渲染。" };
+        }
+        if (tab === "vfx") {
+          const values = Object.fromEntries(Object.entries(vfxState.layers).flatMap(([layer, props]) =>
+            Object.entries(props).map(([key, value]) => [layer + "." + key, value])));
+          return { ...base, title: "风灯特效", values };
+        }
+        if (!entityDraft || entityDraft.blocked) return { ok: false, error: "请检查角色选择和草稿数值。" };
+        const fields = Object.fromEntries(Object.entries(entityDraft.fields).filter(([, field]) =>
+          typeof field.value === "number" || typeof field.value === "boolean"));
+        const values = Object.fromEntries(Object.keys(fields).map(key => [key, entityDraft.values[key]]));
+        return { ...base, title: entityDraft.name, path: entityDraft.path, fields, values };
+      }
+      if (action !== "agent.stage_apply" || payload.editor !== tab || payload.revision !== draftRevision || !payload.values) {
+        return { ok: false, error: "目标或草稿已变化，未覆盖修改。" };
+      }
+      let restore: () => void;
+      if (tab === "map") {
+        if (!Array.isArray(payload.placements) || !payload.placements.length || payload.placements.length > 120) {
+          return { ok: false, error: "缺少有效的地图落点。" };
+        }
+        restore = () => { setLayout(layout); setPlacements(placements); };
+        flushSync(() => { setLayout(payload.values); setPlacements(payload.placements); });
+      } else if (tab === "vfx") {
+        const layers = structuredClone(vfxState.layers);
+        for (const [layer, fields] of Object.entries(layers)) {
+          for (const key of Object.keys(fields)) {
+            const value = payload.values[layer + "." + key];
+            if (typeof value !== typeof Reflect.get(fields, key)) return { ok: false, error: "特效参数不匹配。" };
+            Reflect.set(fields, key, value);
+          }
+        }
+        restore = () => setVfxState(vfxState);
+        flushSync(() => setVfxState({ ...vfxState, layers }));
+      } else {
+        if (!entityDraft || entityDraft.blocked) return { ok: false, error: "角色未就绪。" };
+        restore = () => entityDraft.edit(entityDraft.values);
+        flushSync(() => entityDraft.edit(payload.values));
+      }
+      const actual = await agentRef.current?.("agent.stage_snapshot", { editor: tab });
+      if (!actual?.ok || actual.revision === draftRevision) return { ok: false, error: "未确认画面更新，请检查草稿。" };
+      const applyJobId = typeof payload.jobId === "string" && payload.jobId ? payload.jobId : undefined;
+      setUndoDraft((prev) =>
+        applyJobId && prev?.jobId === applyJobId
+          ? { revision: actual.revision, restore: prev.restore, jobId: applyJobId }
+          : { revision: actual.revision, restore, jobId: applyJobId }
+      );
+      setStatusMsg("后台 Agent 已更新" + actual.title + "预览 · 未写入实机");
+      return actual;
+    };
+    agentRef.current = handle;
+    return () => { agentRef.current = null; };
+  }, [agentRef, draftRevision]);
 
-  // Tab 4: Multi-Engine
+  const lastAutoPulledRef = React.useRef<string>("");
   const [engineCaps, setEngineCaps] = useState<any>(null);
   const [targetEngine, setTargetEngine] = useState<"godot" | "roblox">("godot");
-  const [spokenCmd, setSpokenCmd] = useState<string>("把中间那盏灯往右移2米");
-
-  // Tab 5: M4 Creative Card & Adaptive Runs
-  const [mustPreserve, setMustPreserve] = useState<string>("雨夜暖光节奏, 三盏营地路灯");
-  const [proposal, setProposal] = useState<string>("把场景改成正午晴天强光");
+  const [spokenCmd, setSpokenCmd] = useState("把中间那盏灯往右移2米");
+  const [mustPreserve, setMustPreserve] = useState("雨夜暖光节奏, 三盏营地路灯");
+  const [proposal, setProposal] = useState("把场景改成正午晴天强光");
   const [touches, setTouches] = useState("雨夜暖光节奏");
   const [savedCard, setSavedCard] = useState<any>(null);
   const [cardReady, setCardReady] = useState(false);
@@ -64,67 +236,140 @@ export const CreatorWorkbenchPane: React.FC<{
   const commandSession = JSON.stringify([project, session || ""]);
   const [m4Compare, setM4Compare] = useState<any>(null);
   const [m4Runs, setM4Runs] = useState<any[]>([]);
-
   useEffect(() => {
     if (tab !== "m4" || !project || cardReady) return;
-    let current = true;
-    apiJson(cardUrl).then(data => {
-      if (!current) return;
-      if (!data?.ok) throw new Error();
-      setSavedCard(data.card);
-      if (data.card) setMustPreserve(data.card.mustPreserve.join("，"));
+    let cur = true;
+    apiJson(cardUrl).then((d) => {
+      if (!cur || !d?.ok) return;
+      setSavedCard(d.card);
+      if (d.card) setMustPreserve(d.card.mustPreserve.join("，"));
       setCardReady(true);
-    }).catch(() => { if (current) setStatusMsg("读取当前项目创意卡失败，请重新打开创意卡。"); });
-    return () => { current = false; };
+    }).catch(() => { if (cur) setStatusMsg("读取当前项目创意卡失败"); });
+    return () => { cur = false; };
   }, [tab, project, cardReady, cardUrl]);
 
-  const actionSequence = useRef(0);
-  useEffect(() => {
-    actionSequence.current++;
-    setStatusMsg("");
-    setLastJson("");
-  }, [tab]);
+  const actionSeq = useRef(0);
+  useEffect(() => { actionSeq.current++; setStatusMsg(""); setLastJson(""); setMoreOpen(false); }, [tab]);
 
   const runAction = useCallback(async (label: string, fn: () => Promise<any>) => {
-    const request = ++actionSequence.current;
+    const req = ++actionSeq.current;
     setStatusMsg(`执行中: ${label}...`);
     try {
       const data = await fn();
-      if (request !== actionSequence.current) return null;
+      if (req !== actionSeq.current) return null;
       setLastJson(JSON.stringify(data, null, 2));
       if (data?.ok && (data?.batchId || data?.studioId || data?.replacementId)) {
-        const state = await apiJson("/api/map-editor/state").catch(() => null);
-        if (request !== actionSequence.current) return null;
-        if (state?.ok) setMapState(state.state ?? state);
+        const st = await apiJson("/api/map-editor/state").catch(() => null);
+        if (req === actionSeq.current && st?.ok) setMapState(st.state ?? st);
       }
       if (data?.ok !== true) {
-        setStatusMsg(`${label} 未完成 · ${data?.error || data?.message || data?.explanation || "未收到成功回执"}`);
+        setStatusMsg(`${label} 未完成 · ${data?.error || data?.message || "未收到成功回执"}`);
         return null;
       }
-      const conflicts = data.conflictsWithMustPreserve;
-      setStatusMsg(data.status === "partially_undone" ? `已移除 ${data.removedIds.length} 件，保留 ${data.preservedConflicts.length} 件改动` :
-        Array.isArray(conflicts) ? (conflicts.length ? `涉及保留项 · ${conflicts.join("、")}，请确认后再调整` : "未匹配到保留项，请复核提议") :
-        typeof data.estimatedCount === "number" ? `预计可放置 ${data.estimatedCount} 件，尚未写入` :
-        `${label} 完成`);
+      setStatusMsg(data.status === "partially_undone"
+        ? `已移除 ${data.removedIds.length} 件，保留 ${data.preservedConflicts.length} 件改动`
+        : typeof data.estimatedCount === "number" ? `预计可放置 ${data.estimatedCount} 件，尚未写入` : `${label} 完成`);
       return data;
-    } catch (err: any) {
-      if (request !== actionSequence.current) return null;
-      setStatusMsg(`${label} 异常: ${err?.message || String(err)}`);
+    } catch (e: any) {
+      if (req === actionSeq.current) setStatusMsg(`${label} 异常: ${e?.message || String(e)}`);
       return null;
     }
   }, []);
+  const pullStudioSnapshot = useCallback(async (path?: string, objectId?: string, useSelection = false) => {
+    const request = ++loadId.current;
+    setLoadingModel(true);
+    setLoadError("");
+    setLoadedTarget(null);
+    setSelectedPartName("");
+    const body = useSelection
+      ? { path: "", objectId: "", useSelection: true, assignId: true }
+      : { path: path || pick?.path || "", objectId: objectId || inspectedId || "", useSelection: false, assignId: true };
+    const res = await runAction("拉取 Studio 3D 几何快照", () =>
+      apiJson("/api/workbench/studio-mesh-snapshot", {
+        method: "POST",
+        body: JSON.stringify(body),
+      })
+    );
+    if (request !== loadId.current) return;
+    setLoadingModel(false);
+    if (res?.ok && Array.isArray(res.parts) && res.parts.length) {
+      setStageParts(res.parts);
+      setStageSockets(Array.isArray(res.sockets) ? res.sockets : []);
+      setScaleXYZ([1, 1, 1]); setTintHex(""); setPrevious(null);
+      setStageTitle(String(res.name || "Studio 模型"));
+      setLoadedTarget({
+        objectId: String(res.objectId || ""),
+        path: String(res.path || ""),
+        name: String(res.name || ""),
+        className: String(res.className || ""),
+        isSingleMesh: Boolean(res.isSingleMesh),
+        partCount: Number(res.partCount || res.parts.length),
+        totalPartCount: Number(res.totalPartCount || res.partCount || res.parts.length),
+        truncated: Boolean(res.truncated),
+        hasDuplicateNames: Boolean(res.hasDuplicateNames),
+        pivot: Array.isArray(res.pivot) ? res.pivot : undefined,
+      });
+      setSelectedPartName("");
+      setLoadError("");
+      if (res.objectId) setTargetIds(String(res.objectId));
+    } else {
+      setLoadedTarget(null);
+      setTargetIds("");
+      setLoadError(String(res?.error || "目标模型载入失败，已清空旧目标以防误写回。"));
+    }
+  }, [pick?.path, inspectedId, runAction]);
+
+  useEffect(() => {
+    if (!connected || !pick?.path || (tab !== "workbench" && tab !== "vfx")) return;
+    const key = `${tab}:${pick.path}`;
+    if (lastAutoPulledRef.current === key) return;
+    lastAutoPulledRef.current = key;
+    void pullStudioSnapshot(pick.path);
+  }, [tab, pick?.path, connected, pullStudioSnapshot]);
+
+  useEffect(() => {
+    if (!commandEvent) return;
+    const { action, payload } = commandEvent;
+    if (!viewActions.has(action)) return;
+    if (action === "manual_panels") {
+      setShowManualPanels((v) => (typeof payload.value === "boolean" ? payload.value : !v));
+      setStatusMsg(payload.value === false ? "已隐藏手动面板" : "已显示手动面板");
+    } else if (action === "manual_cmd") {
+      setShowCmdBar((v) => (typeof payload.value === "boolean" ? payload.value : !v));
+      setStatusMsg(payload.value === false ? "已收起手动指令栏" : "已打开手动指令栏");
+    } else if (action === "vfx_play") {
+      setVfxState((v) => ({ ...v, playing: Boolean(payload.value) }));
+      setStatusMsg(payload.value ? "特效舞台：已继续播放" : "特效舞台：已暂停");
+    } else if (action === "vfx_speed") {
+      const sp = Number(payload.value) || 1;
+      setVfxState((v) => ({ ...v, speed: sp }));
+      setStatusMsg(`特效舞台：${sp}x 倍速`);
+    } else if (action === "vfx_backdrop") {
+      const bd = payload.value === "dusk" || payload.value === "day" ? payload.value : "night";
+      setVfxState((v) => ({ ...v, backdrop: bd }));
+      setStatusMsg(`特效舞台：已切换环境背景`);
+    } else if (action === "vfx_on_prop") {
+      setVfxState((v) => ({ ...v, showProp: Boolean(payload.value) }));
+      setStatusMsg(payload.value ? "特效舞台：挂在模型上预览" : "特效舞台：孤立预览");
+    } else if (action === "model_select_part") {
+      const nm = String(payload.name || payload.partName || "").trim();
+      setSelectedPartName(nm); setStatusMsg(nm ? `建模舞台：已选中部件「${nm}」` : "建模舞台：已取消选中");
+    } else if (action === "load_studio_target") {
+      void pullStudioSnapshot(String(payload.path || ""), String(payload.objectId || ""), Boolean(payload.useSelection));
+    } else if (action === "entity_jump") {
+      setEntityJumpTick((n) => n + 1);
+      setStatusMsg("实体舞台：正在试跳预览");
+    }
+  }, [commandEvent, pullStudioSnapshot]);
 
   const refreshAll = useCallback(async () => {
     try {
-      const load = (scope: WorkbenchTab, url: string) => scope === tab ? apiJson(url) : null;
+      const load = (scope: WorkbenchTab[], url: string) => scope.includes(tab) ? apiJson(url) : null;
       const [a, s, d, v, c, cmp, r] = await Promise.all([
-        load("map", "/api/map-editor/assets"),
-        load("map", "/api/map-editor/state"),
-        load("workbench", "/api/workbench/assets"),
-        load("workbench", "/api/workbench/vfx"),
-        load("multi", "/api/multi-engine/capabilities"),
-        load("m4", "/api/m4/compare?task_type=camp_playable"),
-        load("m4", "/api/m4/runs"),
+        load(["map"], "/api/map-editor/assets"), load(["map"], "/api/map-editor/state"),
+        load(["workbench"], "/api/workbench/assets"), load(["vfx", "workbench"], "/api/workbench/vfx"),
+        load(["multi"], "/api/multi-engine/capabilities"), load(["m4"], "/api/m4/compare?task_type=camp_playable"),
+        load(["m4"], "/api/m4/runs"),
       ]);
       if (a?.assets) setAssets(a.assets);
       if (s?.ok) setMapState(s.state ?? s);
@@ -133,191 +378,421 @@ export const CreatorWorkbenchPane: React.FC<{
       if (c?.engines) setEngineCaps(c);
       if (cmp?.ok) setM4Compare(cmp);
       if (r?.runs) setM4Runs(r.runs.filter((run: any) => run.projectId === project));
-    } catch {
-      setStatusMsg("读取数据失败，请刷新重试");
-    }
+    } catch { setStatusMsg("读取数据失败，请刷新重试"); }
   }, [tab, project]);
 
   useEffect(() => {
     void refreshAll();
-    const update = () => { if (tab === "map") void refreshAll(); };
-    window.addEventListener("gamecraft-map-updated", update);
-    return () => window.removeEventListener("gamecraft-map-updated", update);
+    const upd = () => { if (tab === "map") void refreshAll(); };
+    window.addEventListener("gamecraft-map-updated", upd);
+    return () => window.removeEventListener("gamecraft-map-updated", upd);
   }, [refreshAll, project, tab]);
+
+  const buildWbContext = useCallback((frameB64?: string) => ({
+    open: true,
+    activeEditor: tab,
+    project,
+    stageTitle,
+    stageParts: stageParts.slice(0, 40).map((pt) => ({
+      name: pt.name, shape: pt.shape, size: pt.size, pos: pt.pos, color: pt.color,
+    })),
+    selectedPartName,
+    scaleXYZ,
+    tintHex,
+    sockets: stageSockets.map((s) => s.name),
+    draftCount: drafts.length,
+    vfx: vfxState,
+    entity: { name: entityStage.name, walkSpeed: entityStage.walkSpeed, jumpPower: entityStage.jumpPower, health: entityStage.health, maxHealth: entityStage.maxHealth, dirty: entityDirty },
+    map: { assetCount: assets.length, batchCount: (mapState?.batches ?? []).length },
+    ...(frameB64 ? { stageFrameJpegB64: frameB64 } : {}),
+  }), [tab, project, stageTitle, stageParts, selectedPartName, scaleXYZ, tintHex, stageSockets, drafts.length, vfxState, entityStage, entityDirty, assets.length, mapState]);
+
+  useEffect(() => {
+    void apiJson("/api/workbench/context", { method: "POST", body: JSON.stringify(buildWbContext()) }).catch(() => {});
+  }, [buildWbContext]);
+
+  useEffect(() => {
+    return () => {
+      void apiJson("/api/workbench/context", { method: "POST", body: JSON.stringify({ open: false, activeEditor: "" }) }).catch(() => {});
+    };
+  }, []);
+
+  const handleStageFrame = useCallback((jpegDataUrl: string) => {
+    void apiJson("/api/workbench/context", { method: "POST", body: JSON.stringify(buildWbContext(jpegDataUrl)) }).catch(() => {});
+  }, [buildWbContext]);
+
+  const handleSendManualCmd = async () => {
+    const t = cmdInput.trim();
+    if (!t || cmdSending) return;
+    setCmdSending(true);
+    try {
+      if (!onSendCommand) throw new Error("指令通道未连接");
+      const message = await onSendCommand(t);
+      setCmdInput("");
+      setStatusMsg(message);
+    } catch (error) {
+      setStatusMsg(error instanceof Error ? error.message : "发送失败，请重试。");
+    } finally { setCmdSending(false); }
+  };
 
   const batches = (mapState?.batches ?? []).filter((b: any) => !b.meta?.projectId || b.meta.projectId === project);
   const recentBatch = batches[0];
   const undoBatch = batches.find((b: any) => b.status === "committed");
+  const isStageTab = STAGE_TABS.includes(tab);
+  const moreTabs: [WorkbenchTab, string][] = [["playable", "可玩样板"], ["multi", "多引擎"], ["m4", "M4 创意卡"]];
 
-  const tabs: [WorkbenchTab, string][] = [
-    ["entity", "实体配置"], ["map", "地图素材"], ["playable", "可玩样板"],
-    ["workbench", "建模特效"], ["multi", "多引擎"], ["m4", "创意卡"],
-  ];
   return (
-    <aside className="gc-creator" aria-label="创作工作台">
-      <header className="gc-row">
-        <Boxes size={17}/><strong>创作工作台</strong>
-        <button onClick={onLive} title="切到实时 3D 并重新探测 Studio">
-          <i className={connected ? "gc-dot ready" : "gc-dot"}/>
-          {connected ? live ? "实机视口" : "查看实机" : "连接实机"}
-        </button>
-        {tab !== "entity" && <button aria-label="刷新工作台" onClick={refreshAll}><RefreshCw size={14}/></button>}
-        <button aria-label="关闭工作台" onClick={onClose}><X size={16}/></button>
-      </header>
-      <nav aria-label="工作台页面">
-        {tabs.map(([key,label]) => <button key={key} aria-pressed={tab===key} onClick={()=>{
-          onTabChange(key); setLastJson(""); setStatusMsg("");
-        }}>{label}</button>)}
-      </nav>
-      <div className="gc-scroll" key="content">
-        <div hidden={tab !== "entity"}>
-          <EntityInspector project={project} pick={pick} connected={connected} onTarget={setInspectedId}/>
+    <aside className={`gc-creator ${isStageTab ? "is-stage-mode" : ""} ${!showManualPanels ? "is-voice-minimal" : ""}`} aria-label="创作工作台">
+      <header className="gc-wb-topbar">
+        <div className="gc-wb-brand"><Boxes size={16} /><strong>创作工作台</strong></div>
+        <nav className="gc-wb-primary-tabs" aria-label="核心编辑器">
+          <button type="button" aria-pressed={tab === "map"} onClick={() => onTabChange("map")}><MapIcon size={13} /><span>地图编辑器</span></button>
+          <button type="button" aria-pressed={tab === "workbench"} onClick={() => onTabChange("workbench")}><Boxes size={13} /><span>建模编辑器</span></button>
+          <button type="button" aria-pressed={tab === "vfx"} onClick={() => onTabChange("vfx")}><Sparkles size={13} /><span>特效编辑器</span></button>
+          <button type="button" aria-pressed={tab === "entity"} onClick={() => onTabChange("entity")}><UserRound size={13} /><span>实体角色配置器</span></button>
+          <div className="gc-wb-more-wrap">
+            <button type="button" aria-pressed={["playable", "multi", "m4"].includes(tab)} onClick={() => setMoreOpen((v) => !v)}>
+              <span>{moreTabs.find(([k]) => k === tab)?.[1] || "更多"}</span><ChevronDown size={12} />
+            </button>
+            {moreOpen && (
+              <div className="gc-wb-more-menu">
+                {moreTabs.map(([k, lbl]) => (
+                  <button key={k} type="button" aria-pressed={tab === k} onClick={() => { onTabChange(k); setMoreOpen(false); }}>{lbl}</button>
+                ))}
+              </div>
+            )}
+          </div>
+        </nav>
+        <div className="gc-wb-actions">
+          <button type="button" aria-pressed={showManualPanels} onClick={() => setShowManualPanels((v) => !v)} title="展开/收起手动面板"><PanelLeft size={13} /><span>手动面板</span></button>
+          <button type="button" aria-pressed={showCmdBar} onClick={() => setShowCmdBar((v) => !v)} title="展开/收起手动指令输入框"><Keyboard size={13} /><span>手动指令</span></button>
+          {isStageTab && onToggleSplitLive ? (
+            <button type="button" aria-pressed={Boolean(splitLive)} onClick={onToggleSplitLive}>
+              <i className={connected ? "gc-dot ready" : "gc-dot"} /><span>{splitLive ? "仅看渲染舞台" : "实机对比"}</span>
+            </button>
+          ) : (
+            <button type="button" onClick={onLive}>
+              <i className={connected ? "gc-dot ready" : "gc-dot"} /><span>{connected ? (live ? "实机地图" : "查看实机") : "连接实机"}</span>
+            </button>
+          )}
+          <button type="button" aria-label="刷新工作台" onClick={refreshAll}><RefreshCw size={13} /></button>
+          <button type="button" aria-label="关闭工作台" onClick={onClose}><X size={15} /></button>
         </div>
-        {tab !== "entity" && statusMsg && <div role="status" className="gc-notice">{statusMsg}</div>}
-        {tab === "workbench" && (
-          <div className="gc-notice">
-            <div>{pick ? "当前点选 · " + pick.path : "在实机点选对象，或在实体配置中读取 Studio 当前选择。"}</div>
-            <button disabled={!inspectedId} onClick={()=>setTargetIds(inspectedId)}>使用选中对象的标识</button>
-          </div>
-        )}
-        {tab === "playable" && <div className="gc-notice">这里调整样板的公共手感。单独调整角色，请使用「实体配置」。</div>}
-        {tab === "map" && (
-          <div style={{ display: "grid", gap: 10 }}>
-            <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-              <button className="btn btn-primary sm" onClick={() => runAction("生成三盏灯验收场景", () => apiJson("/api/scene-tx/setup-three-lamps", { method: "POST", body: "{}" }))}>生成三盏灯验收场</button>
-              <button className="btn btn-primary sm" onClick={() => runAction("生成营地样板", () => apiJson("/api/map-editor/setup-camp", { method: "POST", body: "{}" }))}>生成营地样板</button>
-              <button className="btn btn-ghost sm" onClick={() => runAction("撒点预估", () => apiJson("/api/map-editor/scatter/estimate", { method: "POST", body: JSON.stringify({ projectId: project, assetIds: ["camp_pine_tree"], region: [-40, -40, 40, 40], maxItems: scatterCount, seed: 42 }) }))}>撒点预估 ({scatterCount})</button>
-              <button className="btn btn-ghost sm" onClick={() => runAction("执行区域撒点", () => apiJson("/api/map-editor/scatter/apply", { method: "POST", body: JSON.stringify({ projectId: project, assetIds: ["camp_pine_tree"], region: [-40, -40, 40, 40], maxItems: scatterCount, seed: 42 }) }))}>执行撒点</button>
-              <button className="btn btn-ghost sm" disabled={!undoBatch} onClick={() => runAction("冲突感知撤销", () => apiJson("/api/map-editor/undo", { method: "POST", body: JSON.stringify({ batchId: undoBatch.batchId, skipConflicts: true }) }))}>撤销上一批</button>
-            </div>
-            {recentBatch && (
-              <div className="gc-notice" role="status">
-                {recentBatch.label} · {recentBatch.status === "undone" ? "已撤销" :
-                  recentBatch.status === "partially_undone" ? "部分已撤销，仍有用户改动" :
-                  `已核对 ${recentBatch.objectIds.length} 件`}
+      </header>
+      {agentJob ? <div role="status" className="gc-notice gc-wb-status"><progress aria-label="制作中" /> {agentJob.stage} · {agentJob.title}</div>
+        : statusMsg && <div role="status" className="gc-notice gc-wb-status">{statusMsg}</div>}
+      {undoDraft?.revision === draftRevision && <button className="btn btn-ghost sm" onClick={() => {
+        undoDraft.restore(); setUndoDraft(undefined); setStatusMsg("已撤销上一步预览修改");
+      }}>撤销 Agent 预览修改</button>}
+      {tab === "map" && (
+        <div className="gc-scroll gc-layout-map">
+          {pick && (
+            <div className="gc-pick-bridge">
+              <span className="gc-pick-path" title={pick.path}>已点选 · {pick.path.split(".").pop()}</span>
+              <div className="gc-pick-btns">
+                <button type="button" onClick={() => { onTabChange("workbench"); void pullStudioSnapshot(pick.path); }}>去建模修改</button>
+                <button type="button" onClick={() => { onTabChange("vfx"); void pullStudioSnapshot(pick.path); }}>加特效</button>
+                <button type="button" onClick={() => onTabChange("entity")}>改实体数据</button>
               </div>
-            )}
-            <label style={{ fontSize: 12 }}>撒点数量: <input type="range" min={5} max={80} value={scatterCount} onChange={(e) => setScatterCount(Number(e.target.value))} /> {scatterCount}</label>
-            <div style={{ fontSize: 12, color: "var(--ink-2)" }}>统一素材库资产数: {assets.length} ｜ 已锁定对象: {Object.keys(mapState?.lockedObjects || {}).length}</div>
-            <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-              {assets.slice(0, 10).map((a) => (
-                <span key={a.assetId} style={{ padding: "4px 8px", borderRadius: 6, background: "rgba(255,255,255,0.06)", fontSize: 11 }}>{a.name} ({a.category})</span>
-              ))}
+            </div>
+          )}
+          {placements.length > 0 && <section className="gc-map-section">
+            <h4>俯视草稿 · {placements.length} 个落点 · 间距 ≥ {layout.minSpacing}</h4>
+            <svg ref={mapView} viewBox="-42 -42 84 84" role="img" aria-label="地图落点预览"
+              style={{ width: "100%", height: 200, background: "var(--tool-tint)", borderRadius: 12 }}>
+              {placements.map(item => <circle key={item.objectId} cx={item.pos[0]} cy={item.pos[2]} r={1.5}
+                fill={item.color || "#3b936b"} stroke="currentColor" strokeWidth={0.18}><title>{item.name}</title></circle>)}
+            </svg>
+          </section>}
+          <div className="gc-map-section">
+            <h4>撒点与植树工具（80×80 · 道路/坡度/锁定避让）</h4>
+            <div className="gc-row">
+              <label style={{ fontSize: 12 }}>目标数量 <input type="number" min={1} max={120} value={layout.maxItems} onChange={event => {
+                setLayout({ ...layout, maxItems: Math.max(1, Math.min(120, Math.round(Number(event.target.value) || 1))) });
+                setPlacements([]);
+              }} style={{ width: 64 }} /></label>
+              <button className="btn btn-primary sm" onClick={async () => {
+                const preview = await runAction("预览营地撒点", () => apiJson("/api/map-editor/scatter/estimate", { method: "POST", body: JSON.stringify(mapPayload) }));
+                if (preview?.placements) setPlacements(preview.placements);
+              }}>预览撒点</button>
+              <button className="btn btn-ghost sm" disabled={!placements.length || !!agentJob} onClick={() => runAction("提交撒点批次", () => apiJson("/api/map-editor/scatter/apply", { method: "POST", body: JSON.stringify({ ...mapPayload, expectedPlacements: placements }) }))}>写入 Studio</button>
             </div>
           </div>
-        )}
-
-        {tab === "playable" && (
-          <div style={{ display: "grid", gap: 10 }}>
-            <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-              <button className="btn btn-primary sm" onClick={async () => {
-                const res = await runAction("创建雨夜找路会话", () => apiJson("/api/playable/create", { method: "POST", body: JSON.stringify({ templateId: "rainy_night_wayfinding", deployNow: false }) }));
-                if (res?.session?.sessionId) setPlaySessionId(res.session.sessionId);
-              }}>创建雨夜找路样板</button>
-              <span style={{fontSize: 12, color: "var(--ink-2)"}}>请使用测试副本。部署会改变场景时间和雾效。</span>
-              {playSessionId && (
-                <>
-                  <button className="btn btn-ghost sm" onClick={() => runAction("部署到 Studio", () => apiJson(`/api/playable/${playSessionId}/deploy`, { method: "POST", body: "{}" }))}>部署到测试场景</button>
-                  <button className="btn btn-ghost sm" onClick={() => runAction("切换手感: 稳重", () => apiJson(`/api/playable/${playSessionId}/variant`, { method: "POST", body: JSON.stringify({ variant: "grounded" }) }))}>方案A 稳重</button>
-                  <button className="btn btn-ghost sm" onClick={() => runAction("切换手感: 灵敏", () => apiJson(`/api/playable/${playSessionId}/variant`, { method: "POST", body: JSON.stringify({ variant: "responsive" }) }))}>方案B 灵敏</button>
-                  <button className="btn btn-ghost sm" onClick={() => runAction("选择性写回", () => apiJson(`/api/playable/${playSessionId}/commit`, { method: "POST", body: JSON.stringify({ keys: commitKeys }) }))}>仅写回选中项 ({commitKeys.join(",")})</button>
-                  <button className="btn btn-ghost sm" onClick={() => runAction("放弃未写回调参", () => apiJson(`/api/playable/${playSessionId}/discard`, { method: "POST", body: "{}" }))}>放弃未写回</button>
-                </>
+          <div className="gc-map-section">
+            <h4>素材库（{assets.length}）与批次撤销（{batches.length}）</h4>
+            <div className="gc-chip-grid">
+              {assets.slice(0, 12).map((a: any) => <span key={a.assetId} className="gc-asset-chip">{a.name} ({a.category})</span>)}
+            </div>
+            <div className="gc-row" style={{ marginTop: 8 }}>
+              <button className="btn btn-ghost sm" disabled={!undoBatch} onClick={() => runAction("整批撤销", () => apiJson("/api/map-editor/undo", { method: "POST", body: JSON.stringify({ batchId: undoBatch?.batchId || "", projectId: project }) }))}>整批撤销</button>
+              <button className="btn btn-ghost sm" disabled={!undoBatch} onClick={() => runAction("跳过冲突撤销", () => apiJson("/api/map-editor/undo", { method: "POST", body: JSON.stringify({ batchId: undoBatch?.batchId || "", projectId: project, skipConflicts: true }) }))}>跳过冲突撤销</button>
+            </div>
+            {recentBatch && <div style={{ fontSize: 11, color: "var(--ink-2)" }}>最近批次：{recentBatch.batchId} · {recentBatch.status}（{recentBatch.objectIds?.length || 0} 物件）</div>}
+          </div>
+        </div>
+      )}
+      {tab === "workbench" && (
+        <div className="gc-layout-3col">
+          {showManualPanels && (
+            <section className="gc-panel-col">
+              <h4>部件大纲与资产</h4>
+              <div className="gc-row">
+                <button className="btn btn-primary sm" onClick={() => pullStudioSnapshot("", "", true)}>拉取 Studio 选中</button>
+                {([ ["森林树", "萤光森林树", DEMO_TREE_PARTS], ["风灯", "铁艺风灯", DEMO_LANTERN_PARTS] ] as const).map(([label, title, parts]) => (
+                  <button key={label} className="btn btn-ghost sm" disabled={loadingModel} onClick={() => {
+                    setStageParts(parts); setStageTitle(`示例 · ${title}`); setLoadedTarget(null); setLoadError(""); setSelectedPartName("");
+                    setPrevious(null); setScaleXYZ([1, 1, 1]); setTintHex(""); setTargetIds("");
+                    setStageSockets(label === "风灯" ? [{ name: "lantern_flame", offset: [0, 5.2, 0] }] : []);
+                  }}>{label}</button>
+                ))}
+              </div>
+              {loadError && (
+                <div className="gc-notice" style={{ fontSize: 11 }}>{loadError}</div>
               )}
-            </div>
-            <div style={{ display: "flex", gap: 16, flexWrap: "wrap", fontSize: 12 }}>
-              <label>步速 WalkSpeed ({walkSpeed}): <input type="range" min={8} max={32} value={walkSpeed} onChange={(e) => {
-                const v = Number(e.target.value); setWalkSpeed(v);
-                if (playSessionId) runAction("热调步速", () => apiJson(`/api/playable/${playSessionId}/tune`, { method: "POST", body: JSON.stringify({ patch: { walkSpeed: v } }) }));
-              }} /></label>
-              <label>跳跃 JumpPower ({jumpPower}): <input type="range" min={25} max={80} value={jumpPower} onChange={(e) => {
-                const v = Number(e.target.value); setJumpPower(v);
-                if (playSessionId) runAction("热调跳跃", () => apiJson(`/api/playable/${playSessionId}/tune`, { method: "POST", body: JSON.stringify({ patch: { jumpPower: v } }) }));
-              }} /></label>
-              <label><input type="checkbox" checked={commitKeys.includes("walkSpeed")} onChange={(e) => setCommitKeys(e.target.checked ? [...new Set([...commitKeys, "walkSpeed"])] : commitKeys.filter((k) => k !== "walkSpeed"))} /> 写回步速</label>
-              <label><input type="checkbox" checked={commitKeys.includes("jumpPower")} onChange={(e) => setCommitKeys(e.target.checked ? [...new Set([...commitKeys, "jumpPower"])] : commitKeys.filter((k) => k !== "jumpPower"))} /> 写回跳跃</label>
-            </div>
-          </div>
-        )}
-
-        {tab === "workbench" && (
-          <div style={{ display: "grid", gap: 10 }}>
-            <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
-              <button className="btn btn-primary sm" onClick={async () => {
-                await runAction("创建铁艺路灯草稿", () => apiJson("/api/workbench/assets/draft", { method: "POST", body: JSON.stringify({ name: "IronStormLantern", category: "lighting", dimensions: [1.4, 2.8, 1.4], vfxSockets: [{ name: "lantern_flame", offset: [0, 1.1, 0] }] }) }));
-                refreshAll();
-              }}>新建路灯草稿 (含挂点)</button>
-              <input aria-label="目标物件 ID" value={targetIds} onChange={e => setTargetIds(e.target.value)} placeholder="物件 ID，多个用逗号分隔" style={{ minWidth: 215, padding: 6 }} />
-              <select value={replaceScope} onChange={(e) => setReplaceScope(e.target.value as any)} style={{ background: "#1e293b", color: "#e2e8f0", borderRadius: 6, padding: "4px 8px", fontSize: 12 }}>
-                <option value="instance_only">仅替换当前实例 (instance_only)</option>
-                <option value="selected_references">替换选中引用 (selected_references)</option>
-              </select>
-              <button className="btn btn-ghost sm" disabled={!drafts.length || !selectedIds.length || (replaceScope === "instance_only" && selectedIds.length !== 1)} onClick={() => runAction("原地替换", () => apiJson("/api/workbench/assets/replace-in-place", { method: "POST", body: JSON.stringify({ targetObjectIds: selectedIds, draftId: drafts[drafts.length - 1]?.draftId, scope: replaceScope, registerToLibrary: true }) }))}>原地替换并入库</button>
-              <button className="btn btn-ghost sm" onClick={() => runAction("回滚替换", () => apiJson("/api/workbench/assets/rollback", { method: "POST", body: "{}" }))}>回滚上一版</button>
-            </div>
-            <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center", fontSize: 12 }}>
-              <button className="btn btn-ghost sm" onClick={() => runAction("离线近似预览", () => apiJson("/api/workbench/vfx/wind_lantern_flame/preview", { method: "POST", body: "{}" }))}>离线近似预览 (approximate_preview)</button>
-              <label>单层调节·烟雾透明度 ({smokeOpacity}): <input type="range" min={0.05} max={1} step={0.05} value={smokeOpacity} onChange={(e) => {
-                const v = Number(e.target.value); setSmokeOpacity(v);
-                runAction("隔离调整烟雾层", () => apiJson("/api/workbench/vfx/wind_lantern_flame/layer/layer_smoke", { method: "POST", body: JSON.stringify({ patch: { params: { opacity: v } } }) }));
-              }} /></label>
-              <button className="btn btn-primary sm" disabled={selectedIds.length !== 1} onClick={() => runAction("挂载到实机挂点", () => apiJson("/api/workbench/vfx/wind_lantern_flame/attach", { method: "POST", body: JSON.stringify({ targetObjectId: selectedIds[0], socketName: "lantern_flame", registerToLibrary: true }) }))}>挂载到所选物件（效果待实机查看）</button>
-            </div>
-            <div style={{ fontSize: 12, color: "var(--ink-2)" }}>资产草稿数: {drafts.length} ｜ 分层特效预设数: {vfxPresets.length}</div>
-          </div>
-        )}
-
-        {tab === "multi" && (
-          <div style={{ display: "grid", gap: 10 }}>
-            <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
-              <select value={targetEngine} onChange={(e) => setTargetEngine(e.target.value as any)} style={{ background: "#1e293b", color: "#e2e8f0", borderRadius: 6, padding: "4px 8px", fontSize: 12 }}>
-                <option value="godot">Godot 4 (.tscn)</option>
-                <option value="roblox">Roblox Studio</option>
-              </select>
-              <button className="btn btn-ghost sm" onClick={() => runAction("重置 Godot 三盏灯 .tscn", () => apiJson("/api/multi-engine/godot/fixture", { method: "POST", body: "{}" }))}>重置 Godot 三盏灯</button>
-              <input value={spokenCmd} onChange={(e) => setSpokenCmd(e.target.value)} style={{ flex: 1, minWidth: 200, background: "#1e293b", color: "#e2e8f0", border: "1px solid rgba(148,163,184,0.25)", borderRadius: 6, padding: "5px 8px", fontSize: 12 }} />
-              <button className="btn btn-primary sm" onClick={() => runAction(`执行 (${targetEngine})`, () => apiJson("/api/multi-engine/execute", { method: "POST", body: JSON.stringify({ engine: targetEngine, utterance: spokenCmd, sessionId: commandSession }) }))}>执行口头指令</button>
-              <button className="btn btn-ghost sm" onClick={() => runAction(`撤销 (${targetEngine})`, () => apiJson("/api/multi-engine/execute", { method: "POST", body: JSON.stringify({ engine: targetEngine, utterance: "撤销刚才的移动", sessionId: commandSession }) }))}>撤销</button>
-              <button className="btn btn-ghost sm" onClick={() => runAction("测试不支持能力预检", () => apiJson("/api/multi-engine/execute", { method: "POST", body: JSON.stringify({ engine: "godot", utterance: "上传到 Open Cloud", sessionId: commandSession }) }))}>测试不支持预检</button>
-            </div>
-            {engineCaps?.engines && (
-              <div style={{ fontSize: 11, color: "var(--ink-2)" }}>
-                能力等同声明: {String(engineCaps.parityClaim)} ｜ Godot 不支持项: {Object.entries(engineCaps.engines.godot || {}).filter(([, v]: any) => v.status === "unsupported").map(([k]) => k).join(", ")}
+              {loadedTarget && (
+                <div className="gc-notice" style={{ fontSize: 11 }}>
+                  {loadedTarget.truncated
+                    ? `只读预览（${loadedTarget.name} · 共 ${loadedTarget.totalPartCount || loadedTarget.partCount} 部件，超过 64 截断）：已禁止写回实机`
+                    : loadedTarget.hasDuplicateNames
+                      ? `只读预览（${loadedTarget.name} · 存在同名部件）：已禁止按名称原位写回`
+                      : loadedTarget.isSingleMesh
+                        ? `单一 MeshPart（${loadedTarget.name}）：仅支持整体缩放/染色或整件替换，不支持拆分局部部件`
+                        : `多部件 ${loadedTarget.className}（${loadedTarget.name} · ${stageParts.length} 部件）：支持单部件精修并原位放回`}
+                </div>
+              )}
+              <div className="gc-tree-list">
+                {stageParts.map((pt) => (
+                  <button key={pt.name} type="button" className="gc-tree-item" aria-pressed={selectedPartName === pt.name} onClick={() => setSelectedPartName((cur) => cur === pt.name ? "" : pt.name)}>
+                    <span className="gc-swatch" style={{ background: pt.color }} /><span>{pt.name}</span><small>{pt.shape}</small>
+                  </button>
+                ))}
               </div>
-            )}
-          </div>
-        )}
-
-        {tab === "m4" && (
-          <div style={{ display: "grid", gap: 10 }}>
-            <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
-              <input disabled={!cardReady} value={mustPreserve} onChange={(e) => setMustPreserve(e.target.value)} placeholder="必须保留项 (逗号分隔)" style={{ flex: 1, minWidth: 200, background: "#1e293b", color: "#e2e8f0", border: "1px solid rgba(148,163,184,0.25)", borderRadius: 6, padding: "5px 8px", fontSize: 12 }} />
-              <button className="btn btn-primary sm" disabled={!cardReady} onClick={() => runAction("保存创意卡", () => apiJson("/api/m4/creative-card", { method: "POST", body: JSON.stringify({ projectId: project, playerRole: "雨夜旅人", coreLoop: "辨光找路 -> 抵达营地", targetEmotion: "先紧张后安心", uniqueRule: "微光辨路", ...savedCard, mustPreserve: mustPreserve.split(/[,，]/).map((s) => s.trim()).filter(Boolean) }) }))}>保存创意卡</button>
-            </div>
-            <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
-              <input value={proposal} onChange={(e) => setProposal(e.target.value)} placeholder="待评审扩展提议" style={{ flex: 1, minWidth: 200, background: "#1e293b", color: "#e2e8f0", border: "1px solid rgba(148,163,184,0.25)", borderRadius: 6, padding: "5px 8px", fontSize: 12 }} />
-              <input value={touches} onChange={e => setTouches(e.target.value)} aria-label="提议涉及的要素" placeholder="提议涉及的要素（逗号分隔）" />
-              <button className="btn btn-ghost sm" disabled={!cardReady || !touches.trim()} onClick={() => runAction("创意卡冲突评审", () => apiJson(`${cardUrl}/evaluate`, { method: "POST", body: JSON.stringify({ proposal, touches: touches.split(/[,，]/).map(s => s.trim()).filter(Boolean) }) }))}>评估扩展影响</button>
-              <button className="btn btn-primary sm" onClick={async () => {
-                await runAction("策略推演", () => apiJson("/api/m4/run", { method: "POST", body: JSON.stringify({ projectId: project, modelId: "gemini-pro", taskType: "camp_playable", taskProfile: "clear_new_gameplay", originalSnapshot: { version: "orig" }, modules: [{ name: "lighting", firstPass: true }, { name: "pathfinding", firstPass: false, reworkPass: true }] }) }));
-                refreshAll();
-              }}>模拟局部返工</button>
-            </div>
-            <div style={{ fontSize: 13, color: "var(--ink-2)" }}>示例推演只估算时间和费用，不运行模型、不改动工程，也不计入学习样本。</div>
-            {m4Compare && (
-              <div style={{ fontSize: 11, color: "var(--ink-2)" }}>
-                同预算推荐策略: <b>{m4Compare.recommendedStrategy}</b> ({m4Compare.reason}) ｜ 历史推演数: {m4Runs.length}
+              <h4>挂点 ({stageSockets.length}) · 草稿 ({drafts.length})</h4>
+              <div className="gc-chip-grid">{stageSockets.map((sk) => <span key={sk.name} className="gc-asset-chip">● {sk.name}</span>)}</div>
+              <button className="btn btn-ghost sm" onClick={async () => { await runAction("新建模型草稿", () => apiJson("/api/workbench/assets/draft", { method: "POST", body: JSON.stringify({ name: loadedTarget?.name || stageTitle.split(" ")[0] || "CustomAsset", category: "prop", dimensions: scaleXYZ, scaleXYZ, tintHex, parts: stageParts, loadedTarget, vfxSockets: stageSockets }) })); refreshAll(); }}>保存为草稿</button>
+            </section>
+          )}
+          <section className="gc-stage-col">
+            {previous?.after === stageParts && !tintHex && <button className="btn btn-ghost sm" onClick={() => {
+              setStageParts(previous.before); setSelectedPartName(previous.selection); setTintHex(previous.tint);
+              setPrevious(null); setStatusMsg("已撤销上次 Agent 预览修改");
+            }}>撤销 Agent 预览修改</button>}
+            <RenderStage3D mode="modeling" title={loadedTarget ? `${loadedTarget.name} (${stageParts.length} 部件)` : stageTitle} parts={stageParts} sockets={stageSockets} selectedPartName={selectedPartName} onSelectPart={setSelectedPartName} scaleVec={scaleXYZ} tintHex={tintHex || undefined} stageCommand={commandEvent} onFrameCaptured={handleStageFrame} onRendered={parts => { rendered.current = parts; }} />
+          </section>
+          {showManualPanels && (
+            <section className="gc-panel-col">
+              <h4>造型精修（先试测，再替换）</h4>
+              <label className="gc-slider-row"><span>宽度 X ({scaleXYZ[0].toFixed(2)})</span><input type="range" min={0.4} max={2.2} step={0.05} value={scaleXYZ[0]} onChange={(e) => setScaleXYZ([Number(e.target.value), scaleXYZ[1], scaleXYZ[2]])} /></label>
+              <label className="gc-slider-row"><span>高度 Y ({scaleXYZ[1].toFixed(2)})</span><input type="range" min={0.4} max={2.2} step={0.05} value={scaleXYZ[1]} onChange={(e) => setScaleXYZ([scaleXYZ[0], Number(e.target.value), scaleXYZ[2]])} /></label>
+              <label className="gc-slider-row"><span>纵深 Z ({scaleXYZ[2].toFixed(2)})</span><input type="range" min={0.4} max={2.2} step={0.05} value={scaleXYZ[2]} onChange={(e) => setScaleXYZ([scaleXYZ[0], scaleXYZ[1], Number(e.target.value)])} /></label>
+              <label className="gc-slider-row"><span>部件/整体染色</span><input type="color" value={tintHex || "#52b788"} onChange={(e) => setTintHex(e.target.value)} /><button type="button" onClick={() => setTintHex("")}>还原</button></label>
+              <h4>同步回 Studio 实机</h4>
+              <input aria-label="目标物件 ID" value={targetIds} onChange={(e) => setTargetIds(e.target.value)} placeholder="Studio 物件 ID（可逗号分隔）" />
+              <select value={replaceScope} onChange={(e) => setReplaceScope(e.target.value as any)}>
+                <option value="instance_only">仅替换当前物件</option>
+                <option value="selected_references">替换选中同类</option>
+              </select>
+              <div className="gc-row">
+                {(() => {
+                  const targetKey = loadedTarget ? (loadedTarget.objectId || loadedTarget.path) : "";
+                  const activeReplacementId = targetKey ? (targetReplacements[targetKey] || "") : "";
+                  const blockedReadOnly = loadingModel || Boolean(loadError) || Boolean(loadedTarget?.truncated) || Boolean(loadedTarget?.hasDuplicateNames);
+                  return (
+                    <>
+                      <button className="btn btn-primary sm" disabled={blockedReadOnly || (!(loadedTarget && replaceScope === "instance_only") && (!drafts.length || !selectedIds.length))} onClick={async () => {
+                        if (loadedTarget && replaceScope === "instance_only") {
+                          const res = await runAction("多部件原位写回实机", () => apiJson("/api/workbench/assets/apply-stage-parts", {
+                            method: "POST",
+                            body: JSON.stringify({
+                              targetObjectId: loadedTarget.objectId || selectedIds[0] || "",
+                              targetPath: loadedTarget.path || "",
+                              parts: stageParts,
+                              sockets: stageSockets,
+                              scaleXYZ,
+                              tintHex,
+                              selectedPartName,
+                              scope: "instance_only",
+                              registerToLibrary: true,
+                              assetName: loadedTarget.name || stageTitle,
+                            }),
+                          }));
+                          if (res?.ok && res.replacementId && targetKey) {
+                            setTargetReplacements((prev) => ({ ...prev, [targetKey]: String(res.replacementId) }));
+                          }
+                        } else {
+                          const res = await runAction("原地替换回实机", () => apiJson("/api/workbench/assets/replace-in-place", {
+                            method: "POST",
+                            body: JSON.stringify({ targetObjectIds: selectedIds, draftId: drafts[drafts.length - 1]?.draftId, scope: replaceScope, registerToLibrary: true }),
+                          }));
+                          if (res?.ok && res.replacementId && targetKey) {
+                            setTargetReplacements((prev) => ({ ...prev, [targetKey]: String(res.replacementId) }));
+                          }
+                        }
+                      }}>应用并替换回实机</button>
+                      <button className="btn btn-ghost sm" disabled={loadingModel || (Boolean(loadedTarget) && !activeReplacementId)} onClick={async () => {
+                        const body = loadedTarget
+                          ? { replacementId: activeReplacementId, targetObjectId: loadedTarget.objectId || "", targetPath: loadedTarget.path || "" }
+                          : {};
+                        const res = await runAction("回滚上一版", () => apiJson("/api/workbench/assets/rollback", { method: "POST", body: JSON.stringify(body) }));
+                        if (res?.ok && targetKey) {
+                          setTargetReplacements((prev) => {
+                            const next = { ...prev };
+                            delete next[targetKey];
+                            return next;
+                          });
+                        }
+                      }}>回滚</button>
+                    </>
+                  );
+                })()}
               </div>
+            </section>
+          )}
+        </div>
+      )}
+      {tab === "vfx" && (
+        <div className="gc-layout-vfx">
+          <div className="gc-layout-vfx-main">
+            {showManualPanels && (
+              <section className="gc-panel-col">
+                <h4><Layers size={13} /> 分层特效栈（{vfxPresets.length || 1} 套预设）</h4>
+                <div className="gc-vfx-layer">
+                  <label><input type="checkbox" checked={vfxState.layers.core.enabled} onChange={(e) => setVfxState((s) => ({ ...s, layers: { ...s.layers, core: { ...s.layers.core, enabled: e.target.checked } } }))} /> 核心焰心</label>
+                  <input type="color" value={vfxState.layers.core.color} onChange={(e) => setVfxState((s) => ({ ...s, layers: { ...s.layers, core: { ...s.layers.core, color: e.target.value } } }))} />
+                  <input type="range" min={0.4} max={2.0} step={0.1} value={vfxState.layers.core.intensity} onChange={(e) => setVfxState((s) => ({ ...s, layers: { ...s.layers, core: { ...s.layers.core, intensity: Number(e.target.value) } } }))} />
+                </div>
+                <div className="gc-vfx-layer">
+                  <label><input type="checkbox" checked={vfxState.layers.sparks.enabled} onChange={(e) => setVfxState((s) => ({ ...s, layers: { ...s.layers, sparks: { ...s.layers.sparks, enabled: e.target.checked } } }))} /> 飘散火星</label>
+                  <input type="color" value={vfxState.layers.sparks.color} onChange={(e) => setVfxState((s) => ({ ...s, layers: { ...s.layers, sparks: { ...s.layers.sparks, color: e.target.value } } }))} />
+                  <input type="range" min={8} max={70} step={2} value={vfxState.layers.sparks.rate} onChange={(e) => setVfxState((s) => ({ ...s, layers: { ...s.layers, sparks: { ...s.layers.sparks, rate: Number(e.target.value) } } }))} />
+                </div>
+                <div className="gc-vfx-layer">
+                  <label><input type="checkbox" checked={vfxState.layers.smoke.enabled} onChange={(e) => setVfxState((s) => ({ ...s, layers: { ...s.layers, smoke: { ...s.layers.smoke, enabled: e.target.checked } } }))} /> 轻烟层 ({vfxState.layers.smoke.opacity.toFixed(2)})</label>
+                  <input type="range" min={0.05} max={1} step={0.05} value={vfxState.layers.smoke.opacity} onChange={(e) => {
+                    const v = Number(e.target.value);
+                    setVfxState((s) => ({ ...s, layers: { ...s.layers, smoke: { ...s.layers.smoke, opacity: v } } }));
+                    void runAction("隔离调整烟雾层", () => apiJson("/api/workbench/vfx/wind_lantern_flame/layer/layer_smoke", { method: "POST", body: JSON.stringify({ patch: { params: { opacity: v } } }) }));
+                  }} />
+                </div>
+                <div className="gc-vfx-layer">
+                  <label><input type="checkbox" checked={vfxState.layers.light.enabled} onChange={(e) => setVfxState((s) => ({ ...s, layers: { ...s.layers, light: { ...s.layers.light, enabled: e.target.checked } } }))} /> 暖光晕 ({vfxState.layers.light.range}m)</label>
+                  <input type="range" min={4} max={32} step={1} value={vfxState.layers.light.range} onChange={(e) => setVfxState((s) => ({ ...s, layers: { ...s.layers, light: { ...s.layers.light, range: Number(e.target.value) } } }))} />
+                </div>
+                <h4>挂载到 Studio 实机</h4>
+                <input aria-label="目标物件 ID" value={targetIds} onChange={(e) => setTargetIds(e.target.value)} placeholder="输入目标物件 ID" />
+                <button className="btn btn-primary sm" disabled={selectedIds.length !== 1} onClick={() => runAction("挂载到实机挂点", () => apiJson("/api/workbench/vfx/wind_lantern_flame/attach", { method: "POST", body: JSON.stringify({ targetObjectId: selectedIds[0], socketName: "lantern_flame", registerToLibrary: true, layers: vfxState.layers }) }))}>应用并挂载到实机</button>
+              </section>
             )}
+            <section className="gc-stage-col">
+              <RenderStage3D mode="vfx" title="特效渲染舞台 · 风灯火焰分层粒子" vfx={vfxState} onRendered={() => { renderedDraft.current = vfxState; }} stageCommand={commandEvent} onFrameCaptured={handleStageFrame} />
+            </section>
           </div>
-        )}
+          <footer className="gc-vfx-timeline">
+            <button type="button" onClick={() => setVfxState((s) => ({ ...s, playing: !s.playing }))}>{vfxState.playing ? <Pause size={13} /> : <Play size={13} />}<span>{vfxState.playing ? "暂停" : "播放"}</span></button>
+            {[0.5, 1, 2].map((sp) => <button key={sp} type="button" aria-pressed={vfxState.speed === sp} onClick={() => setVfxState((s) => ({ ...s, speed: sp }))}>{sp}x</button>)}
+            <span className="gc-sep" />
+            {([["night", "暗夜"], ["dusk", "黄昏"], ["day", "白天"]] as const).map(([bd, lbl]) => <button key={bd} type="button" aria-pressed={vfxState.backdrop === bd} onClick={() => setVfxState((s) => ({ ...s, backdrop: bd }))}>{lbl}</button>)}
+            <button type="button" aria-pressed={vfxState.showProp} onClick={() => setVfxState((s) => ({ ...s, showProp: !s.showProp }))}>{vfxState.showProp ? "挂在模型上看" : "孤立看特效"}</button>
+          </footer>
+        </div>
+      )}
 
-        {tab !== "entity" && lastJson && (<details><summary>查看操作回执</summary>
-          <pre style={{ marginTop: 14, maxHeight: 240, overflow: "auto", padding: 10, borderRadius: 8, background: "rgba(2,6,23,0.85)", border: "1px solid rgba(148,163,184,0.2)", fontSize: 11, color: "#cbd5e1" }}>
-            {lastJson}
-          </pre></details>
-        )}
+      <div className="gc-layout-entity" hidden={tab !== "entity"}>
+        <section className="gc-stage-col">
+          <div className="gc-entity-stage-bar">
+            <span className="gc-badge-pill">{entityDirty > 0 ? `试测草稿中（${entityDirty} 项待应用，尚未改实机）` : "实时 3D 数值试测舞台"}</span>
+            <div className="gc-row">
+              <button type="button" className="btn btn-primary sm" onClick={() => setEntityJumpTick((n) => n + 1)}>试跳预览</button>
+              <button type="button" className="btn btn-ghost sm" onClick={() => pullStudioSnapshot("", "", true)}>拉取实机造型</button>
+            </div>
+          </div>
+          {tab === "entity" && <RenderStage3D mode="entity" title={`实体试测 · ${entityStage.name}`} entity={entityStage} onRendered={() => { renderedDraft.current = entityStage; }} jumpTrigger={entityJumpTick} stageCommand={commandEvent} onFrameCaptured={handleStageFrame} />}
+        </section>
+        <section hidden={!showManualPanels} className="gc-panel-col gc-entity-inspector-col">
+            <EntityInspector project={project} pick={pick} connected={connected} onTarget={setInspectedId} onDraftChange={(p) => {
+              setEntityDraft(p);
+              setEntityDirty(p.dirty);
+              setEntityStage({
+                name: p.name,
+                walkSpeed: Number(p.values.WalkSpeed ?? 16),
+                jumpPower: Number(p.values.JumpPower ?? 50),
+                jumpHeight: Number(p.values.JumpHeight ?? 7.2),
+                health: Number(p.values.Health ?? 100),
+                maxHealth: Number(p.values.MaxHealth ?? 100),
+                transparency: Number(p.values.Transparency ?? 0),
+                lightRange: Number(p.values.Range ?? 0),
+                autoRotate: Boolean(p.values.AutoRotate ?? true),
+              });
+            }} />
+          </section>
       </div>
+
+      {["playable", "multi", "m4"].includes(tab) && (
+        <div className="gc-scroll">
+          {tab === "playable" && (
+            <div style={{ display: "grid", gap: 10 }}>
+              <div className="gc-notice">这里调整样板的公共手感。单独调整角色，请使用「实体角色配置器」。</div>
+              <div className="gc-row" style={{ flexWrap: "wrap" }}>
+                <button className="btn btn-primary sm" onClick={async () => { const res = await runAction("创建雨夜找路会话", () => apiJson("/api/playable/create", { method: "POST", body: JSON.stringify({ templateId: "rainy_night_wayfinding", deployNow: false }) })); if (res?.session?.sessionId) setPlaySessionId(res.session.sessionId); }}>创建雨夜找路样板</button>
+                {playSessionId && (
+                  <>
+                    <button className="btn btn-ghost sm" onClick={() => runAction("部署到 Studio", () => apiJson(`/api/playable/${playSessionId}/deploy`, { method: "POST", body: "{}" }))}>部署到测试场景</button>
+                    <button className="btn btn-ghost sm" onClick={() => runAction("切换手感: 稳重", () => apiJson(`/api/playable/${playSessionId}/variant`, { method: "POST", body: JSON.stringify({ variant: "grounded" }) }))}>方案A 稳重</button>
+                    <button className="btn btn-ghost sm" onClick={() => runAction("切换手感: 灵敏", () => apiJson(`/api/playable/${playSessionId}/variant`, { method: "POST", body: JSON.stringify({ variant: "responsive" }) }))}>方案B 灵敏</button>
+                    <button className="btn btn-ghost sm" onClick={() => runAction("选择性写回", () => apiJson(`/api/playable/${playSessionId}/commit`, { method: "POST", body: JSON.stringify({ keys: commitKeys }) }))}>仅写回选中项</button>
+                  </>
+                )}
+              </div>
+              <div className="gc-row" style={{ flexWrap: "wrap", fontSize: 12 }}>
+                <label>步速 ({walkSpeed}) <input type="range" min={8} max={32} value={walkSpeed} onChange={(e) => { const v = Number(e.target.value); setWalkSpeed(v); if (playSessionId) runAction("热调步速", () => apiJson(`/api/playable/${playSessionId}/tune`, { method: "POST", body: JSON.stringify({ patch: { walkSpeed: v } }) })); }} /></label>
+                <label>跳跃 ({jumpPower}) <input type="range" min={25} max={80} value={jumpPower} onChange={(e) => { const v = Number(e.target.value); setJumpPower(v); if (playSessionId) runAction("热调跳跃", () => apiJson(`/api/playable/${playSessionId}/tune`, { method: "POST", body: JSON.stringify({ patch: { jumpPower: v } }) })); }} /></label>
+              </div>
+            </div>
+          )}
+          {tab === "multi" && (
+            <div style={{ display: "grid", gap: 10 }}>
+              <div className="gc-row" style={{ flexWrap: "wrap" }}>
+                <select value={targetEngine} onChange={(e) => setTargetEngine(e.target.value as any)}><option value="godot">Godot 4 (.tscn)</option><option value="roblox">Roblox Studio</option></select>
+                <input value={spokenCmd} onChange={(e) => setSpokenCmd(e.target.value)} style={{ flex: 1, minWidth: 180 }} />
+                <button className="btn btn-primary sm" onClick={() => runAction("执行跨引擎命令", () => apiJson("/api/multi-engine/execute", { method: "POST", body: JSON.stringify({ engine: targetEngine, utterance: spokenCmd, sessionId: commandSession }) }))}>执行</button>
+                <button className="btn btn-ghost sm" onClick={() => runAction("撤销命令", () => apiJson("/api/multi-engine/execute", { method: "POST", body: JSON.stringify({ engine: targetEngine, utterance: "撤销", sessionId: commandSession }) }))}>撤销</button>
+              </div>
+              {engineCaps && <div style={{ fontSize: 12, color: "var(--ink-2)" }}>能力对齐声明 parityClaim={String(engineCaps.parityClaim)}</div>}
+            </div>
+          )}
+          {tab === "m4" && (
+            <div style={{ display: "grid", gap: 10 }}>
+              <div className="gc-row" style={{ flexWrap: "wrap" }}>
+                <input value={mustPreserve} onChange={(e) => setMustPreserve(e.target.value)} placeholder="必须保留项" style={{ flex: 1 }} />
+                <button className="btn btn-primary sm" onClick={async () => { const res = await runAction("保存创意卡", () => apiJson("/api/m4/creative-card", { method: "POST", body: JSON.stringify({ projectId: project, playerRole: savedCard?.playerRole || "营地探索者", coreLoop: savedCard?.coreLoop || "雨夜点亮营地路灯并探索", targetEmotion: savedCard?.targetEmotion || "温暖与微悬疑", uniqueRule: savedCard?.uniqueRule || "保留雨夜暖光节奏", mustPreserve: mustPreserve.split(/[,，]/).map((s) => s.trim()).filter(Boolean) }) })); if (res?.card) setSavedCard(res.card); }}>保存创意卡</button>
+                <button className="btn btn-ghost sm" onClick={async () => { await runAction("预算受限试构", () => apiJson("/api/m4/run", { method: "POST", body: JSON.stringify({ taskType: "camp_playable", projectId: project, budgetSeconds: 180, budgetUsd: 1.5, moduleName: "lighting" }) })); refreshAll(); }}>发起试构</button>
+              </div>
+              <div className="gc-row" style={{ flexWrap: "wrap" }}>
+                <input value={proposal} onChange={(e) => setProposal(e.target.value)} placeholder="冲突检测提议" style={{ flex: 1 }} />
+                <input value={touches} onChange={(e) => setTouches(e.target.value)} placeholder="涉及要素" style={{ flex: 1 }} />
+                <button className="btn btn-ghost sm" onClick={() => runAction("冲突检测", () => apiJson(`/api/m4/creative-card/${encodeURIComponent(project)}/evaluate`, { method: "POST", body: JSON.stringify({ proposal, touches: touches.split(/[,，]/).map((s) => s.trim()).filter(Boolean) }) }))}>冲突检测</button>
+              </div>
+              <div style={{ fontSize: 12, color: "var(--ink-2)" }}>已保存创意卡：{savedCard?.coreLoop || savedCard?.playerRole || savedCard?.title || "未保存"} ｜ 同预算对比：{m4Compare?.samples || 0} 条 ｜ 试构记录：{m4Runs.length}</div>
+            </div>
+          )}
+          {lastJson && <details style={{ marginTop: 8 }}><summary>回执详情</summary><pre>{lastJson}</pre></details>}
+        </div>
+      )}
+
+      {showCmdBar && (
+        <div className="gc-wb-cmdbar">
+          <Keyboard size={14} />
+          <input
+            value={cmdInput}
+            onChange={(e) => setCmdInput(e.target.value)}
+            onKeyDown={(e) => { if (e.key === "Enter") void handleSendManualCmd(); }}
+            placeholder="手动输入指令（语音优先，也可在此直接打字发指令，如：把树冠调蓬松一点 / 移速改成 24）"
+          />
+          <button type="button" className="btn btn-primary sm" disabled={cmdSending || !cmdInput.trim()} onClick={() => void handleSendManualCmd()}>
+            <Send size={12} /><span>{cmdSending ? "发送中…" : "发送"}</span>
+          </button>
+        </div>
+      )}
     </aside>
   );
 };

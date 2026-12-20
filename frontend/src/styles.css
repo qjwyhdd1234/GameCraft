@@ -13610,3 +13610,53 @@ html.is-macos .qpt-err-badge {
   background: rgba(15, 23, 42, 0.04);
   color: #0f172a;
 }
+
+
+/* Unified Inline Dynamic Island Voice Display (no separate box below the island) */
+.di-shell.has-voice-inline:not(.is-open) {
+  --di-r: 20px;
+  width: min(420px, calc(100vw - 32px));
+}
+.di-shell.has-voice-inline:not(.is-open):hover {
+  width: min(428px, calc(100vw - 32px));
+}
+.di-shell.has-voice-inline.is-voice-long:not(.is-open),
+.di-shell.has-voice-inline.is-voice-long:not(.is-open):hover {
+  width: min(540px, calc(100vw - 24px));
+}
+.di-shell.has-voice-inline.is-voice-xl:not(.is-open),
+.di-shell.has-voice-inline.is-voice-xl:not(.is-open):hover {
+  width: min(620px, calc(100vw - 24px));
+}
+.di-shell.has-voice-inline.is-voice-warn:not(.is-open) {
+  border-color: rgba(251, 113, 133, 0.72);
+}
+.di-inline-voice {
+  padding: 2px 12px 9px;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  cursor: pointer;
+  text-align: left;
+}
+:root[data-theme="light"] .di-inline-voice {
+  border-top-color: rgba(15, 23, 42, 0.08);
+}
+.di-inline-voice .di-vc-body {
+  display: block;
+  -webkit-line-clamp: unset;
+  max-height: 148px;
+  overflow-y: auto;
+  font-size: 12.5px;
+  line-height: 1.48;
+  white-space: pre-wrap;
+  word-break: break-word;
+  color: rgba(248, 250, 252, 0.96);
+}
+:root[data-theme="light"] .di-inline-voice .di-vc-body {
+  color: #0f172a;
+}
+.di-inline-voice.kind-warn .di-vc-body {
+  color: #ffe4e6;
+}
+:root[data-theme="light"] .di-inline-voice.kind-warn .di-vc-body {
+  color: #9f1239;
+}

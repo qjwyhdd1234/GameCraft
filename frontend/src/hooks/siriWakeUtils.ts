@@ -10,11 +10,11 @@ export const DEFAULT_WAKE_WORDS = WAKE_WORD_PRESETS.jarvi.words;
 const WAKE_HOMOPHONE_MAP: Record<string, string[]> = {
   "贾维": ["佳维", "家维", "嘉维", "加维", "甲维", "假维", "贾威", "贾伟", "贾卫", "贾唯", "贾微", "贾为"],
   "jarvi": ["jarvy", "jarvee", "jarvie", "javi", "jarvis"],
-  "史蒂夫": ["斯蒂夫", "史提夫", "施蒂夫", "史地夫", "世蒂夫", "师蒂夫", "史蒂芙", "斯蒂芙"],
-  "steve": ["steev", "steeve", "stiv"],
+  "史蒂夫": ["斯蒂夫", "史提夫", "施蒂夫", "史地夫", "世蒂夫", "师蒂夫", "史蒂芙", "斯蒂芙", "是蒂夫", "石蒂夫", "司蒂夫", "时蒂夫", "史迪夫", "斯迪夫", "史弟夫", "斯提夫", "斯地夫", "狮蒂夫"],
+  "steve": ["steev", "steeve", "stiv", "stev", "steef", "stieve", "steave"],
 };
-const SLEEP_EXACT = new Set(["停", "停下", "停一下", "停止", "停吧", "停下来", "快停", "快停下", "先停", "先停下", "先停一下", "别说了", "别讲了", "别做了", "别弄了", "别动了", "先别说了", "可以停了", "打住", "住手", "住口", "暂停", "暂停一下", "取消", "算了", "闭嘴", "闭麦", "关麦", "好了", "好了好了", "行了", "行了行了", "可以了", "够了", "退下", "退下吧", "下去吧", "拜拜", "再见", "休息", "休息吧", "先休息", "先这样", "先这样吧", "就这样", "就这样吧", "不用了", "不需要了", "没事了", "没别的事了", "回去吧", "待机", "回待机", "休眠", "关闭语音", "关掉语音", "停止聆听", "停止监听", "结束对话", "结束语音", "晚安", "stop", "stopit", "stopnow", "stoplistening", "halt", "pause", "cancel", "abort", "quit", "exit", "shutup", "quiet", "silence", "enough", "thatsenough", "alldone", "done", "nevermind", "nvm", "dismiss", "standby", "sleep", "gotosleep", "rest", "bye", "byebye", "goodbye", "seeya", "goodnight"]);
-const SLEEP_SUFFIXES: string[] = ["停下", "停一下", "停止", "停吧", "停下来", "别说了", "别讲了", "别做了", "打住", "住手", "暂停", "取消", "算了", "闭嘴", "闭麦", "关麦", "退下", "拜拜", "再见", "休息吧", "先这样", "关闭语音", "关掉语音", "停止聆听", "停止监听", "结束对话", "不用了", "没事了", "回去吧", "回待机", "休眠", "stop", "stopnow", "stoplistening", "cancel", "pause", "sleep", "standby", "dismiss", "bye", "goodbye", "nevermind"];
+const SLEEP_EXACT = new Set(["停", "停下", "停一下", "停止", "停吧", "停下来", "快停", "快停下", "先停", "先停下", "先停一下", "别说了", "别讲了", "别做了", "别弄了", "别动了", "先别说了", "可以停了", "打住", "住手", "住口", "暂停", "暂停一下", "取消", "算了", "闭嘴", "闭麦", "关麦", "好了", "好了好了", "行了", "行了行了", "可以了", "够了", "退出", "退出吧", "退出了", "先退出", "退出语音", "退出对话", "退出监听", "退出聆听", "退出助手", "退出语音助手", "帮我退出", "关闭语音助手", "关掉语音助手", "结束", "结束了", "结束吧", "先结束", "先退下", "先待机", "回待机吧", "进入待机", "进入休眠", "退下", "退下吧", "下去吧", "拜拜", "再见", "休息", "休息吧", "先休息", "先这样", "先这样吧", "就这样", "就这样吧", "不用了", "不需要了", "没事了", "没别的事了", "回去吧", "待机", "回待机", "休眠", "关闭语音", "关掉语音", "停止聆听", "停止监听", "结束对话", "结束语音", "晚安", "stop", "stopit", "stopnow", "stoplistening", "halt", "pause", "cancel", "abort", "quit", "exit", "shutup", "quiet", "silence", "enough", "thatsenough", "alldone", "done", "nevermind", "nvm", "dismiss", "standby", "sleep", "gotosleep", "rest", "bye", "byebye", "goodbye", "seeya", "goodnight"]);
+const SLEEP_SUFFIXES: string[] = ["停下", "停一下", "停止", "停吧", "停下来", "别说了", "别讲了", "别做了", "打住", "住手", "暂停", "取消", "算了", "闭嘴", "闭麦", "关麦", "退出", "退出吧", "退出了", "退出语音", "退出对话", "退出监听", "退出聆听", "退出助手", "结束语音", "进入待机", "进入休眠", "退下", "拜拜", "再见", "休息吧", "先这样", "关闭语音", "关掉语音", "停止聆听", "停止监听", "结束对话", "不用了", "没事了", "回去吧", "回待机", "休眠", "stop", "stopnow", "stoplistening", "cancel", "pause", "sleep", "standby", "dismiss", "bye", "goodbye", "nevermind"];
 
 export function normWakeText(t: string): string {
   return (t || "").trim().toLowerCase().replace(/[\s,，。！？!?、;；:："'“”‘’\-_.~～]+/g, "");
@@ -271,7 +271,7 @@ export async function createStandbyListener(opts: {
     gain.gain.value = 0;
 
     // Always run local VAD. Some WebViews expose SR but never emit results or errors.
-    let speechMs = 0, silenceMs = 0, clipMs = 0, lastEmit = 0;
+    let speechMs = 0, silenceMs = 0, clipMs = 0, lastEmit = 0, noiseFloor = 0.0012;
     proc.onaudioprocess = (ev) => {
       if (!alive) return;
       const input = ev.inputBuffer.getChannelData(0);
@@ -281,7 +281,7 @@ export async function createStandbyListener(opts: {
       const now = performance.now();
       if (now - lastEmit >= 180) {
         lastEmit = now;
-        opts.onLevel(Math.min(1, rms * 14));
+        opts.onLevel(Math.min(1, rms * 18));
         if (!alive) return;
       }
       const frameMs = input.length / rate * 1000;
@@ -289,20 +289,23 @@ export async function createStandbyListener(opts: {
       if (request) appendTail(afterProbe, samples);
       if (queued) appendTail(afterQueued, samples);
       chunks.push(samples);
-      if (rms >= 0.007) {
+      const startThresh = Math.min(0.0065, Math.max(0.0020, noiseFloor * 2.4));
+      const holdThresh = startThresh * 0.72;
+      if (speechMs > 0 ? rms >= holdThresh : rms >= startThresh) {
         speechMs += frameMs;
         silenceMs = 0;
       } else if (!speechMs) {
         // Keep a short lead-in for quiet initial consonants.
-        if (chunks.length > Math.ceil(240 / frameMs)) chunks.shift();
+        noiseFloor = Math.min(0.0045, Math.max(0.0005, noiseFloor * 0.94 + rms * 0.06));
+        if (chunks.length > Math.ceil(340 / frameMs)) chunks.shift();
         return;
       } else {
         silenceMs += frameMs;
       }
       clipMs += frameMs;
-      if (silenceMs < 340 && clipMs < 6000) return;
+      if (silenceMs < 380 && clipMs < 6000) return;
       // Flush long speech intact instead of discarding its wake word.
-      if (speechMs >= 120) void probe(concatInt16(chunks));
+      if (speechMs >= 100) void probe(concatInt16(chunks));
       chunks = [];
       speechMs = silenceMs = clipMs = 0;
     };

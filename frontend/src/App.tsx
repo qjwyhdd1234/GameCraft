@@ -23,7 +23,7 @@ import type { DreamcraftDragItem } from "./dragBridge";
 import { BoardCanvasPane } from "./components/BoardCanvasPane";
 import { BuildsDrawer } from "./components/BuildsDrawer";
 import { ChatPane } from "./components/ChatPane";
-import { CreatorWorkbenchPane, type WorkbenchTab } from "./components/CreatorWorkbenchPane";
+import { CreatorWorkbenchPane, STAGE_TABS, viewActions, type StageAgent, type WorkbenchTab } from "./components/CreatorWorkbenchPane";
 import { CockpitAccountPopover } from "./components/CockpitAccountPopover";
 const CommandPalette = lazy(() => import("./components/CommandPalette").then((m) => ({ default: m.CommandPalette })));
 const DiffReviewPane = lazy(() => import("./components/DiffReviewPane").then((m) => ({ default: m.DiffReviewPane })));
@@ -268,6 +268,9 @@ export default function App() {
   const [showEvolutionConsole, setShowEvolutionConsole] = useState(false);
   const [creatorPick, setCreatorPick] = useState<{ path: string } | null>(null);
   const [creatorTab, setCreatorTab] = useState<WorkbenchTab | null>(null);
+  const [creatorSplitLive, setCreatorSplitLive] = useState(false);
+  const [workbenchCmd, setWorkbenchCmd] = useState<{ seq: number; action: string; payload: Record<string, any> } | null>(null);
+  const editorAgent = useRef<StageAgent | null>(null);
   const [creatorLive, setCreatorLive] = useState<boolean | null>(null);
   const liveVisible = creatorTab ? (creatorLive ?? (studioStatus.connected || liveStreamMode)) : liveStreamMode;
   useEffect(() => {
@@ -626,9 +629,13 @@ export default function App() {
       }
       // Live can send creator destinations as a settings tab or a panel name.
       const destinations = new Map<string, WorkbenchTab>([
-        ["map", "map"], ["mapeditor", "map"], ["地图编辑器", "map"], ["地图编辑", "map"],
-        ["entity", "entity"], ["entityinspector", "entity"], ["角色配置器", "entity"],
-        ["playable", "playable"], ["workbench", "workbench"], ["vfx", "workbench"],
+        ["map", "map"], ["mapeditor", "map"], ["地图", "map"], ["地图页", "map"], ["地图编辑器", "map"], ["地图编辑", "map"], ["地图工作台", "map"],
+        ["entity", "entity"], ["entityinspector", "entity"], ["entityeditor", "entity"], ["character", "entity"], ["charactereditor", "entity"],
+        ["实体角色配置器", "entity"], ["实体配置器", "entity"], ["角色编辑器", "entity"], ["角色配置器", "entity"], ["角色页", "entity"],
+        ["playable", "playable"], ["workbench", "workbench"], ["vfx", "vfx"], ["vfxeditor", "vfx"],
+        ["特效", "vfx"], ["特效页", "vfx"], ["特效编辑器", "vfx"], ["粒子编辑器", "vfx"], ["分层特效", "vfx"],
+        ["modeling", "workbench"], ["model", "workbench"], ["modeleditor", "workbench"], ["建模", "workbench"], ["建模页", "workbench"],
+        ["建模画面", "workbench"], ["建模编辑器", "workbench"], ["模型编辑器", "workbench"], ["建模工作台", "workbench"], ["资产建模", "workbench"],
         ["multi", "multi"], ["multiengine", "multi"], ["m4", "m4"],
       ]);
       const creator = destinations.get(String(a === "ui.toggle_panel" ? pl.panel : pl.tab)
@@ -640,18 +647,27 @@ export default function App() {
         return { ok: true, panel: "creator_workbench", tab: creator, open: pl.open !== false };
       }
       if (a === "ui.navigate") {
-        if (!["spatial", "canvas", "design", "assets", "tuner"].includes(pl.tab)) {
+        const navAlias: Record<string, "spatial" | "design" | "assets" | "tuner"> = {
+          spatial: "spatial", "实机": "spatial", "实机画面": "spatial", "视口": "spatial",
+          canvas: "design", design: "design", board: "design", whiteboard: "design",
+          "画板": "design", "设计画板": "design", "创作画板": "design", "画布": "design", "设计画布": "design",
+          assets: "assets", "资产": "assets", "素材库": "assets",
+          tuner: "tuner", "调参": "tuner", "调参台": "tuner",
+        };
+        const rawTab = String(pl.tab || "").trim().toLowerCase();
+        const resolved = navAlias[rawTab];
+        if (!resolved) {
           return { ok: false, error: "未知画面" };
         }
         dismissNavigationOverlays();
-        navigateWorkbench(pl.tab === "canvas" ? "design" : pl.tab);
-        return { ok: true, tab: pl.tab };
+        navigateWorkbench(resolved);
+        return { ok: true, tab: resolved };
       }
       if (a === "ui.toggle_panel") {
         const { panel, open, tab } = pl;
         if (open !== undefined && typeof open !== "boolean") return { ok: false, error: "面板状态无效" };
         if (panel === "creator_workbench") {
-          if (tab !== undefined && !["entity", "map", "playable", "workbench", "multi", "m4"].includes(tab)) {
+          if (tab !== undefined && !["entity", "map", "playable", "workbench", "vfx", "multi", "m4"].includes(tab)) {
             return { ok: false, error: "未知创作工作台页面" };
           }
           const next = (open ?? (tab !== undefined || !creatorTab)) ? tab ?? creatorTab ?? "map" : null;
@@ -690,6 +706,36 @@ export default function App() {
         if (next) dismissNavigationOverlays(panel === "settings" || panel === "evolution");
         target[1](next);
         return { ok: true, panel, open: next };
+      }
+      if (a === "agent.stage_snapshot" || a === "agent.stage_apply") {
+        if (cmd.source !== "editor_agent" || showSettings || showEvolutionConsole) {
+          return { ok: false, error: "请先切到目标工作台画面。" };
+        }
+        const deadline = performance.now() + 1200;
+        while (true) {
+          const result = await editorAgent.current?.(a, pl);
+          if (a !== "agent.stage_snapshot" || (result && !result.loading) || performance.now() >= deadline) {
+            return result ?? { ok: false, error: "工作台未就绪。" };
+          }
+          await new Promise(resolve => setTimeout(resolve, 40));
+        }
+      }
+      if (a === "ui.workbench_action") {
+        const act = String(pl.action || "");
+        if (!viewActions.has(act)) return { ok: false, error: "内容修改只能交给后台 Agent。" };
+        if (act === "split_live") {
+          const on = typeof pl.value === "boolean" ? pl.value : !creatorSplitLive;
+          setCreatorSplitLive(on);
+          if (on) { navigateWorkbench("spatial"); setCreatorLive(true); }
+          return { ok: true, action: act, value: on };
+        }
+        // Auto-open appropriate editor tab if needed
+        if (act === "load_studio_target") showCreator("workbench");
+        else if (act.startsWith("vfx_") && creatorTab !== "vfx") showCreator("vfx");
+        else if (act === "entity_jump" && creatorTab !== "entity") showCreator("entity");
+        else if (!creatorTab) showCreator("workbench");
+        setWorkbenchCmd({ seq: Date.now() + Math.random(), action: act, payload: pl });
+        return { ok: true, action: act };
       }
       if (a === "ui.set_theme" && (pl.theme === "dark" || pl.theme === "light" || pl.theme === "system")) {
         await handleSaveTheme(pl.theme);
@@ -2837,18 +2883,25 @@ export default function App() {
           />
         </div>
 
-        <div className={creatorTab ? "ide-workspace-split has-creator" : "ide-workspace-split"} ref={splitWrapRef}>
+        <div className={creatorTab ? `ide-workspace-split has-creator ${STAGE_TABS.includes(creatorTab) && !creatorSplitLive ? "has-creator-stage" : ""}` : "ide-workspace-split"} ref={splitWrapRef}>
         {creatorTab && (
           <Suspense fallback={<aside className="gc-creator">正在打开创作工作台…</aside>}>
             <CreatorWorkbenchPane key={JSON.stringify([activeProjectId, activeSession?.id])}
               project={activeProjectId} session={activeSession?.id} pick={creatorPick} tab={creatorTab} onTabChange={setCreatorTab}
               connected={studioStatus.connected} live={liveVisible && rightTab === "spatial" && !rightPaneCollapsed}
-              onLive={() => {
-                navigateWorkbench("spatial");
-                setCreatorLive(true);
-                void refreshStudio(true);
+              splitLive={creatorSplitLive}
+              commandEvent={workbenchCmd} agentRef={editorAgent}
+              agentJob={voiceStatus?.activeJobs?.find(job => job.editor === creatorTab && job.sessionId === activeSession?.id && job.projectId === activeProjectId)}
+              onToggleSplitLive={() => setCreatorSplitLive((prev) => { const n = !prev; if (n) { navigateWorkbench("spatial"); setCreatorLive(true); } return n; })}
+              onSendCommand={async (text) => {
+                const response = await fetch("/api/voice-live/simulate", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ text, forceAddressed: true }) });
+                if (!response.ok) throw new Error(`指令发送失败 (${response.status})`);
+                const receipt = await response.json();
+                if (!receipt.result?.ok) throw new Error(receipt.spokenSummary || "未执行指令，请检查目标。");
+                return receipt.spokenSummary || "已收到回执";
               }}
-              onClose={() => setCreatorTab(null)} />
+              onLive={() => { navigateWorkbench("spatial"); setCreatorLive(true); void refreshStudio(true); }}
+              onClose={() => { setCreatorTab(null); setCreatorSplitLive(false); }} />
           </Suspense>
         )}
         {!maximizeWorkbench && (

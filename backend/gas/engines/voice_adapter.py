@@ -31,6 +31,8 @@ from typing import Any, Awaitable, Callable
 import uuid
 
 from ..agent.feature_builder import upsert_feature_plan
+from ..agent.editor_tasks import EDITORS, edit_stage, read_stage, execute_forest_task
+from .voice_navigation import VOICE_UI_ACTIONS, VOICE_VIEW_ACTIONS, match_navigation
 from ..config import APP_DATA_DIR, SNAPSHOTS_DIR, ConfigStore
 from ..db import StudioDB
 from .scene_transaction import (
@@ -75,13 +77,9 @@ VALID_POLICIES = ("copilot_safe", "copilot_auto", "strict_ask")
 # Ultra-Lean 9-Tool Voice MCP Schema (< 2.5k tokens total!)
 # ---------------------------------------------------------------------------
 VOICE_MCP_INSTRUCTIONS = (
-    "You are connected directly to **GameCraft AI-Native Voice Control Port**. "
-    "CRITICAL RULES: "
-    "1) NEVER click, type, or simulate mouse actions inside the GameCraft window—use these 9 semantic tools exclusively. "
-    "2) Start by calling `gamecraft_voice_observe` once to ground yourself in the active project, Studio state, and proposals. "
-    "3) When the user speaks vaguely ('不够梦幻', '想加点好玩互动'), ALWAYS call `gamecraft_voice_explore_intent` first to present 2-3 visual/live-preview options on Canvas instead of guessing and editing blindly. "
-    "4) Every response includes `spokenSummary`: speak it naturally in 1-2 short sentences; NEVER read file paths, IDs, or JSON aloud. "
-    "5) Heavy tasks return immediately with `jobId`; use `gamecraft_voice_poll_status` to receive progress or human clicks."
+    "你只负责界面导航、查看状态和转达请求。打开建模编辑器使用 ui.toggle_panel，panel=creator_workbench，tab=workbench。"
+    "所有编辑、建模、写代码和内容生成必须调用 gamecraft_voice_dispatch，instruction 保留用户原话，禁止代写代码或构造部件参数。"
+    "组合指令先打开页面，再派发编辑。地图森林方案选择用 gamecraft_voice_refine_or_commit。只按回执说明待确认、执行中、失败或完成。"
 )
 
 VOICE_MCP_TOOL_SPECS: list[dict[str, Any]] = [
@@ -98,25 +96,8 @@ VOICE_MCP_TOOL_SPECS: list[dict[str, Any]] = [
         },
     },
     {
-        "name": "gamecraft_voice_explore_intent",
-        "description": "Turn a vague spoken idea into 2-3 concrete options projected onto GameCraft Canvas (atmosphere presets <1s live-previewable; gameplay/visual cards with optional on-demand images). Also supports passing external `custom_options`.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "utterance": {"type": "string", "description": "User's raw spoken request or feeling."},
-                "scope": {"type": "string", "enum": ["auto", "atmosphere", "gameplay", "visual_asset", "layout", "object"], "default": "auto"},
-                "target_object_id": {"type": "string"},
-                "target_path": {"type": "string"},
-                "want_images": {"type": "boolean", "default": False, "description": "Only set true if user asked to generate concept images."},
-                "custom_options": {"type": "array", "items": {"type": "object"}, "description": "Optional external A/B/C options to render directly on Canvas."},
-                "client_name": {"type": "string"},
-            },
-            "required": ["utterance"],
-        },
-    },
-    {
         "name": "gamecraft_voice_refine_or_commit",
-        "description": "Preview an option live in Studio, refine with spoken tweaks (or generate concept images), or commit the selected option to execute.",
+        "description": "Select a map proposal card or submit the selected card to the background Agent after explicit user confirmation.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -138,28 +119,9 @@ VOICE_MCP_TOOL_SPECS: list[dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "instruction": {"type": "string", "description": "Clear concrete dev instruction."},
-                "domain": {"type": "string", "default": "auto"},
-                "if_busy": {"type": "string", "enum": ["steer", "queue"], "default": "steer"},
-                "user_confirmed": {"type": "boolean", "default": False},
                 "client_name": {"type": "string"},
             },
             "required": ["instruction"],
-        },
-    },
-    {
-        "name": "gamecraft_voice_tune_live",
-        "description": "Real-time Studio lighting, object transform/scale/grounding, UI or Luau Config tuning with relative spoken deltas and instant undo baseline.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "category": {"type": "string", "enum": ["lighting", "object", "config", "ui"], "default": "lighting"},
-                "action": {"type": "string", "enum": ["set", "delta", "preset", "revert"], "default": "set"},
-                "target": {"type": "string", "description": "Preset name, Workspace object name/path, or Config key."},
-                "tweaks": {"type": "string", "description": "Natural spoken delta, e.g. '暖一点，雾淡一半'."},
-                "params": {"type": "object", "description": "Explicit parameter patch (clockTime, brightness, scale_mult, snap_ground, value, etc.)."},
-                "client_name": {"type": "string"},
-            },
-            "required": ["category", "action"],
         },
     },
     {
@@ -241,64 +203,16 @@ VOICE_MCP_TOOL_SPECS: list[dict[str, Any]] = [
     },
     {
         "name": "gamecraft_voice_control_ui",
-        "description": "MyCraft Voice Master backdoor: inspect live app UI state or directly control any panel, view, sidebar, settings, toast, or reload without clicking.",
+        "description": "Inspect or navigate the UI only. For all edits use gamecraft_voice_dispatch.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["get_state", "ui.set_theme", "ui.apply_overlay", "ui.toggle_overlay", "ui.remove_overlay", "ui.set_layout", "ui.open_settings_tab", "ui.navigate", "ui.toggle_panel", "ui.set_left_view", "ui.switch_project", "ui.switch_session", "ui.replay_onboarding", "ui.onboarding_step", "ui.onboarding_next", "ui.onboarding_finish", "ui.toast", "ui.reload"],
+                    "enum": sorted(VOICE_UI_ACTIONS),
                     "description": "Control action to execute on the MyCraft app.",
                 },
-                "payload": {"type": "object", "description": "ui.toggle_panel: {panel:'creator_workbench',open:true,tab:'entity'|'map'|'playable'|'workbench'|'multi'|'m4'}, voice_panel (no mic), sidebar, drawer (diff/files/builds/workflow). ui.navigate: tab spatial/design/assets/tuner. ui.open_settings_tab: tab models/voice/knowledge/viewport/toolchain/workflow/workspaces/system/shortcuts."},
-            },
-            "required": ["action"],
-        },
-    },
-    {
-        "name": "gamecraft_voice_evolve",
-        "description": "MyCraft L3 self-evolution master tool: discover local models/CLIs, grant user authorization, propose/confirm/cancel self-modifications, check watchdog status, or undo the last change.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "action": {
-                    "type": "string",
-                    "enum": ["fleet_discover", "authorize", "propose", "confirm", "cancel", "undo", "rollback", "status", "list_overlays", "base_plan", "base_upgrade"],
-                },
-                "request": {"type": "string", "description": "User's self-evolution request when action='propose'."},
-                "title": {"type": "string"},
-                "touched_files": {"type": "array", "items": {"type": "string"}},
-                "proposal_id": {"type": "string"},
-                "policy": {"type": "string", "enum": ["tiered", "confirm_all", "autonomous"]},
-                "allowed_executors": {"type": "array", "items": {"type": "string"}},
-                "snapshot_id": {"type": "string"},
-                "target_ref": {"type": "string"},
-            },
-            "required": ["action"],
-        },
-    },
-    {
-        "name": "gamecraft_voice_workspace",
-        "description": "Manage projects, sessions, checkpoints/rollback, and QA audits (scripts, 3D models, anti-cheat security, multi-screen UI) by voice.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "action": {"type": "string", "enum": ["list_projects", "switch_project", "list_sessions", "switch_session", "create_session", "list_checkpoints", "create_checkpoint", "restore_checkpoint", "qa_scripts", "qa_model", "qa_security", "qa_ui", "list_workers", "spawn_worker", "reply_worker", "cancel_worker", "cancel_all_workers", "list_rules", "create_rule", "toggle_rule", "delete_rule", "get_knowledge", "update_knowledge"]},
-                "project_id": {"type": "string"}, "session_id": {"type": "string"}, "checkpoint_id": {"type": "string"},
-                "query": {"type": "string"}, "title": {"type": "string"}, "label": {"type": "string"},
-                "path": {"type": "string"}, "all_files": {"type": "boolean"}, "restore_place": {"type": "boolean"}, "worker_id": {"type": "string"}, "role": {"type": "string"}, "prompt": {"type": "string"}, "answer": {"type": "string"}, "rule_id": {"type": "string"}, "content": {"type": "string"}, "scope": {"type": "string"}, "enabled": {"type": "boolean"}, "field": {"type": "string"},
-            },
-            "required": ["action"],
-        },
-    },
-    {
-        "name": "gamecraft_voice_system",
-        "description": "Control GameCraft software updates (status/check/apply/cancel/restart) and local Clash/Mihomo proxy nodes (status/list/delay-test/select/auto-fastest).",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "action": {"type": "string", "enum": ["updater_status", "updater_check", "updater_apply", "updater_cancel", "updater_restart", "proxy_status", "proxy_nodes", "proxy_test_delay", "proxy_select", "proxy_fastest", "model_status", "model_switch", "mcp_status", "mcp_start_tunnel", "mcp_stop_tunnel", "ops_cancel_all", "engine_list", "engine_status", "engine_switch"]},
-                "group": {"type": "string"}, "node": {"type": "string"}, "timeout_ms": {"type": "integer"}, "include_prerelease": {"type": "boolean"}, "provider": {"type": "string"}, "model": {"type": "string"}, "tunnel_mode": {"type": "string"},
+                "payload": {"type": "object", "description": "ui.toggle_panel: panel=creator_workbench, open=true, tab=map/workbench/entity/vfx. ui.workbench_action: action=" + ",".join(sorted(VOICE_VIEW_ACTIONS))},
             },
             "required": ["action"],
         },
@@ -308,7 +222,7 @@ VOICE_MCP_TOOL_SPECS: list[dict[str, Any]] = [
 
 ENGINE_NEUTRAL_TOOLS = {
     "gamecraft_voice_observe", "gamecraft_voice_poll_status", "gamecraft_voice_request_human",
-    "gamecraft_voice_control_ui", "gamecraft_voice_evolve", "gamecraft_voice_system",
+    "gamecraft_voice_control_ui", "gamecraft_voice_dispatch", "gamecraft_voice_steer_or_stop",
 }
 
 
@@ -394,12 +308,14 @@ class VoiceAdapterEngine:
         self._ws_subscribers: set[Any] = set()
         self._proposals: dict[str, dict[str, Any]] = {}
         self._active_proposal_id: str = ""
+        self._seen_proposal_titles: list[str] = []
         self.map_editor = None
         self._checkpoint_context = None
         self._approvals: dict[str, dict[str, Any]] = {}
         self._human_actions: dict[str, dict[str, Any]] = {}
         self._jobs: dict[str, dict[str, Any]] = {}
         self._job_tasks: dict[str, asyncio.Task[Any]] = {}
+        self._editor_steering = {}
         self._recent_calls: deque[dict[str, Any]] = deque(maxlen=24)
         self._handoff_turns: deque[dict[str, Any]] = deque(maxlen=16)
         self._onboarding_state: dict[str, Any] = {"active": False, "step": "", "hostedByExternal": False, "suggestedScript": "", "availableActions": []}
@@ -663,7 +579,8 @@ class VoiceAdapterEngine:
         if active_prop and (active_prop.get("status") == "dismissed" or
                 (active_prop.get("projectId") and [active_prop["projectId"], active_prop.get("sessionId")] != self._visible_context())):
             active_prop = None
-        pending_approvals = [a for a in getattr(self, '_approvals', {}).values() if a.get("status") == "pending"]
+        pending_approvals = [self._public_approval(item) for item in getattr(self, '_approvals', {}).values()
+                             if item.get("status") == "pending" and item.get("_context") == self._visible_context()]
         pending_human = [h for h in self._human_actions.values() if h.get("status") == "pending"]
         active_jobs = [j for j in self._jobs.values() if j.get("status") == "running"]
         ext_active = any(not c["builtin"] for c in clients)
@@ -724,14 +641,7 @@ class VoiceAdapterEngine:
             indent=2,
             ensure_ascii=False,
         )
-        anti_click_prompt = (
-            "【GameCraft · 语音直控专用协作协议】\n"
-            "1. 检测到用户正在使用 GameCraft 或开发 Roblox/3D 游戏时，禁止在 GameCraft 窗口内模拟鼠标点击、拖拽或打字，全部改用 `gamecraft_voice_*` 工具直连操作。\n"
-            "2. 首次交互先调 `gamecraft_voice_observe` 获取当前项目、实机状态与可调参数。\n"
-            "3. 用户表达模糊感受（如“不够梦幻”“想加点好玩的”“太冷清”）时，务必先调 `gamecraft_voice_explore_intent` 在画布弹出 A/B/C 方案供边看边挑，不要闷头盲改。\n"
-            "4. 每次工具返回都自带 `spokenSummary`，请直接用 1~2 句自然口语播报，切勿念出文件路径、JSON 或代码名。\n"
-            "5. 用户说“确认/执行/就这样”时调 `gamecraft_voice_steer_or_stop(action='approve')` 或带 `user_confirmed=true`；说“停/算了/撤回”立刻调 `action='stop'` 或 `action='undo'`。"
-        )
+        anti_click_prompt = VOICE_MCP_INSTRUCTIONS
         return {
             "mcpRunning": mcp_running,
             "voiceMcpUrl": voice_mcp_url,
@@ -770,29 +680,36 @@ class VoiceAdapterEngine:
                 result = {"ok": False, "mode": "sync", "spokenSummary": "此操作尚未接入当前引擎，未执行。"}
             elif tool_name == "gamecraft_voice_observe":
                 result = await self._tool_observe(params)
-            elif tool_name == "gamecraft_voice_explore_intent":
-                result = await self._tool_explore_intent(params, caller)
+            elif tool_name in ("gamecraft_voice_explore_intent", "gamecraft_voice_tune_live", "gamecraft_voice_dispatch"):
+                instruction = params.get("instruction") or params.get("utterance") or params.get("tweaks")
+                result = await self._tool_dispatch({"instruction": instruction, "if_busy": "reject"}, caller)
             elif tool_name == "gamecraft_voice_refine_or_commit":
-                result = await self._tool_refine_or_commit(params, caller)
-            elif tool_name == "gamecraft_voice_dispatch":
-                result = await self._tool_dispatch(params, caller)
-            elif tool_name == "gamecraft_voice_tune_live":
-                result = await self._tool_tune_live(params, caller)
+                active = self._proposals.get(self._active_proposal_id) or {}
+                if active.get("brainMode") != "forest":
+                    result = self._refuse("没有可提交的地图方案，请把修改要求交给后台 Agent。")
+                else:
+                    result = await self._tool_refine_or_commit(params, caller)
             elif tool_name == "gamecraft_voice_direct_view":
                 result = await self._tool_direct_view(params)
             elif tool_name == "gamecraft_voice_steer_or_stop":
-                result = await self._tool_steer_or_stop(params, caller)
+                action = str(params.get("action") or "").strip().lower()
+                if action == "undo" and (self._modeling_open() or not self._tune_baselines or self._tune_baselines[-1].get("kind") != "forest"):
+                    result = self._refuse("请在建模预览或工作台中点击对应的撤销按钮，未回滚项目。")
+                elif action not in ("approve", "reject", "stop", "steer", "undo"):
+                    result = self._refuse("语音不能直接执行此操作。")
+                else:
+                    result = await self._tool_steer_or_stop(params, caller)
             elif tool_name == "gamecraft_voice_request_human":
                 result = await self._tool_request_human(params, caller)
             elif tool_name == "gamecraft_voice_poll_status":
                 result = await self._tool_poll_status(params)
             elif tool_name in ("gamecraft_voice_control_ui", "mycraft_voice_control_ui", "gamecraft_app_control"):
                 result = await self._tool_control_ui(params)
-            elif tool_name in ("gamecraft_voice_evolve", "mycraft_voice_evolve"):
+            elif tool_name in ("gamecraft_voice_evolve", "mycraft_voice_evolve") and params.get("action") == "status":
                 result = await self._tool_evolve(params)
-            elif tool_name == "gamecraft_voice_workspace":
+            elif tool_name == "gamecraft_voice_workspace" and params.get("action") in ("switch_project", "switch_session"):
                 result = await self._tool_workspace(params)
-            elif tool_name == "gamecraft_voice_system":
+            elif tool_name == "gamecraft_voice_system" and params.get("action") in ("model_status", "updater_status", "updater_check"):
                 result = await self._tool_system(params)
             else:
                 result = {
@@ -822,12 +739,19 @@ class VoiceAdapterEngine:
         result["latencyMs"] = latency_ms
 
         if tool_name != "gamecraft_voice_poll_status":
+            compact_args = {
+                str(k): (v[:120] + "…" if isinstance(v, str) and len(v) > 120 else v)
+                for k, v in list(params.items())[:10]
+                if k not in ("pcmBase64", "imageBase64")
+            }
             self._recent_calls.append(
                 {
                     "id": f"vc_{uuid.uuid4().hex[:6]}",
                     "tool": tool_name,
+                    "args": compact_args,
                     "client": caller,
                     "ok": bool(result.get("ok")),
+                    "error": str(result.get("error") or ""),
                     "latencyMs": latency_ms,
                     "spokenSummary": result["spokenSummary"],
                     "at": int(time.time()),
@@ -953,11 +877,29 @@ class VoiceAdapterEngine:
             "topTunableKeys": top_keys,
             "handoffContext": self.build_handoff_packet(for_agent="external"),
             "onboardingState": self.get_onboarding_state(),
+            "creatorWorkbench": (
+                self.control_plane.ui_state.get("creatorWorkbench")
+                if getattr(self, "control_plane", None) and isinstance(self.control_plane.ui_state, dict)
+                else None
+            ),
         }
         if detail == "full":
             data["activeOps"] = active_ops
             data["hasUndoBaseline"] = bool(self._tune_baselines or self._last_auto_checkpoint_id)
 
+        wb = data.get("creatorWorkbench")
+        if isinstance(wb, dict) and wb.get("open"):
+            ed = str(wb.get("activeEditor") or "")
+            ed_label = {"map": "地图编辑器", "workbench": "建模编辑器", "vfx": "特效编辑器", "entity": "实体角色配置器"}.get(ed, ed or "创作工作台")
+            extra = f"当前打开了{ed_label}"
+            if ed == "workbench" and wb.get("stageTitle"):
+                parts = wb.get("stageParts") or []
+                extra += f"，舞台展示「{wb['stageTitle']}」（共 {len(parts)} 个部件）"
+            elif ed == "vfx" and isinstance(wb.get("vfx"), dict):
+                extra += f"，特效播放中={bool(wb['vfx'].get('playing'))}"
+            elif ed == "entity" and isinstance(wb.get("entity"), dict):
+                extra += f"，当前角色「{wb['entity'].get('name') or '实体'}」"
+            spoken = f"{spoken.rstrip('。')}；{extra}。"
         out: dict[str, Any] = {
             "ok": True,
             "mode": "sync",
@@ -1069,6 +1011,18 @@ class VoiceAdapterEngine:
         ctx_bits = [str(m.get("content") or "")[:90] for m in recent_msgs if m.get("content")]
         context_summary = " | ".join(ctx_bits[-3:])
 
+        cp = getattr(self, "control_plane", None)
+        wb_ctx = (cp.ui_state.get("creatorWorkbench") if cp and isinstance(cp.ui_state, dict) else None) or {}
+        in_mod = bool(wb_ctx.get("open")) and str(wb_ctx.get("activeEditor") or "") == "workbench"
+        if in_mod and wb_ctx.get("stageTitle"):
+            context_summary = f"建模编辑器当前展示：{wb_ctx['stageTitle']} | {context_summary}"
+        if self._active_proposal_id:
+            old_p = self._proposals.get(self._active_proposal_id)
+            if isinstance(old_p, dict):
+                old_p["status"] = "dismissed"
+            self._active_proposal_id = ""
+            await self._emit_ui({"type": "voice_proposal", "proposal": None})
+
         proposal = await build_voice_proposal(
             cfg_store=self.config_store,
             utterance=utterance,
@@ -1078,7 +1032,14 @@ class VoiceAdapterEngine:
             current_lighting=current_lighting,
             custom_options=custom_options,
             source_client=caller,
+            avoid_titles=list(self._seen_proposal_titles),
+            in_modeling_editor=in_mod,
         )
+        for _o in proposal.get("options") or []:
+            _t = str(_o.get("title") or "").strip()
+            if _t and _t not in self._seen_proposal_titles:
+                self._seen_proposal_titles.append(_t)
+        self._seen_proposal_titles = self._seen_proposal_titles[-24:]
         proposal["projectId"] = str(proj["id"])
         proposal["sessionId"] = sid
 
@@ -1145,6 +1106,15 @@ class VoiceAdapterEngine:
         if (proposal.get("brainMode") == "forest" and proposal.get("status") == "committed"
                 and params.get("mode") == "refine" and denser(str(params.get("tweaks") or ""))):
             return await self._add_trees(caller)
+        if (proposal.get("status") == "awaiting_approval"
+                and str(params.get("mode") or "").strip().lower() == "commit"
+                and bool(params.get("user_confirmed", False))):
+            pending = next(
+                (a for a in self._approvals.values() if a.get("proposalId") == pid and a.get("status") == "pending"),
+                None,
+            )
+            if pending:
+                return await self.resolve_approval(approval_id=str(pending["id"]), approved=True, via="voice")
         if proposal.get("status") in ("running", "committed", "awaiting_approval", "unverified") or proposal.get("submitting"):
             return self._refuse(proposal.get("outcome") or "已受理这套方案，请勿重复提交。")
         proposal["submitting"] = True
@@ -1350,14 +1320,180 @@ class VoiceAdapterEngine:
     # ------------------------------------------------------------------
     # 4) gamecraft_voice_dispatch
     # ------------------------------------------------------------------
+    def _visible_editor(self):
+        state = getattr(getattr(self, "control_plane", None), "ui_state", {}) or {}
+        context = state.get("creatorWorkbench") or {}
+        for editor in EDITORS:
+            if f"creator_workbench:{editor}" in (state.get("openPanels") or []):
+                return editor
+        if context.get("open") and context.get("activeEditor") in EDITORS:
+            return context["activeEditor"]
+        return None
+
+    def _modeling_open(self):
+        return self._visible_editor() in ("workbench", "vfx", "entity")
+
+    @staticmethod
+    def _instruction_wants_modeling_edit(instruction: str) -> bool:
+        """Distinguish pure transfer requests ('拉到/放到建模编辑器') from transfer + edit requests."""
+        cleaned = re.sub(
+            r"(?:带到|拉到|拉进|放到|放进|拿到|拖到|导入|载入|加载|移到|送到).{0,10}(?:建模|模型编辑器)",
+            " ",
+            instruction or "",
+        )
+        cleaned = re.sub(r"(?:带到|拉到|拉进|放到|放进|拿到|拖到|导入|载入|加载|移到|送到)", " ", cleaned)
+        return bool(
+            re.search(
+                r"改|调|修|换|拉长|拉宽|拉高|拉扁|拉大|拉小|拉伸|缩|放大|放小|放宽|放高|加|减|变|涂|染|薄|厚|宽|窄|高|矮|圆|尖|扁|亮|暗|色|灯罩|底座|立柱|树冠|树干|重做|精修|优化",
+                cleaned,
+            )
+        )
+
+    async def _maybe_transfer_map_target_to_modeling(
+        self, instruction: str
+    ) -> tuple[bool, dict[str, Any] | None, bool, dict[str, str] | None]:
+        """Detect map-object-to-modeling transfer requests, pin the Studio target, and load it into the Modeling Editor.
+
+        Returns (handled_transfer, early_return_or_error, should_continue_stage_edit, expected_target).
+        """
+        has_transfer_verb = bool(re.search(
+            r"(?:带到|拉到|拉进|放到|放进|拿到|拖到|导入|载入|加载|移到|送到).{0,10}(?:建模|模型编辑器)|(?:地图里|地图上|场景里).{0,12}(?:建模|模型编辑器)|Workspace\.",
+            instruction,
+        ))
+        if not has_transfer_verb:
+            return False, None, False, None
+        if not self._uses_roblox():
+            return True, self._refuse("当前引擎尚未接入地图物件带入建模编辑器。"), False, None
+        if not self.control_plane:
+            return True, self._refuse("工作台未连接，无法把地图物件带入建模编辑器。"), False, None
+        studios = await self.studio_bridge.list_studios(poll_attempts=1, poll_delay=0.06)
+        if len(studios) != 1:
+            return True, self._refuse("请先连接唯一的 Roblox Studio 场景。"), False, None
+        wants_selection = bool(re.search(r"当前选中|已选中|选好的|选中的对象|选中的模型|选中的物体|当前选择", instruction))
+        if wants_selection:
+            opened = await self._tool_control_ui({"action": "ui.toggle_panel", "payload": {
+                "panel": "creator_workbench", "open": True, "tab": "workbench"}})
+            if not opened.get("ok"):
+                return True, opened, False, None
+            loaded = await self._tool_control_ui({"action": "ui.workbench_action", "payload": {
+                "action": "load_studio_target", "useSelection": True, "path": "", "objectId": ""}})
+            if not loaded.get("ok"):
+                return True, loaded, False, None
+            if not self._instruction_wants_modeling_edit(instruction):
+                return True, {
+                    "ok": True,
+                    "mode": "sync",
+                    "spokenSummary": "已把 Studio 当前选中对象载入建模编辑器，可以直接说想精修哪个部件。",
+                    "data": {"useSelection": True},
+                    "uiProjection": {"pane": "spatial"},
+                }, False, None
+            loaded_target = {
+                "objectId": str((loaded.get("data") or {}).get("targetObjectId") or ""),
+                "path": str((loaded.get("data") or {}).get("targetPath") or ""),
+            }
+            return True, None, True, loaded_target
+        studio_id = str(studios[0]["id"])
+        luau = build_list_studio_objects_luau(query="", limit=60, assign_ids=False)
+        found = await self.studio_bridge.execute_luau(luau, studio_id=studio_id, timeout=8.0)
+        objs = list(found.get("objects") or []) if isinstance(found, dict) and found.get("ok", True) else []
+        if isinstance(found, dict) and found.get("truncated"):
+            return True, self._refuse("场景候选物件过多，请先在地图画面点选具体物件后再进入建模编辑器。"), False, None
+        resolved = resolve_scene_target(objs, instruction)
+        if not resolved.get("ok"):
+            return True, {
+                "ok": False,
+                "mode": "sync",
+                "spokenSummary": "地图目标不唯一或未找到，请先确认具体物件后再带入建模编辑器。",
+                "data": resolved,
+            }, False, None
+        pinned = await self._pin_scene_object(studio_id, resolved["target"])
+        if not pinned:
+            return True, self._refuse("无法锁定该地图物件，请先在 Studio 中确认目标。"), False, None
+        opened = await self._tool_control_ui({"action": "ui.toggle_panel", "payload": {
+            "panel": "creator_workbench", "open": True, "tab": "workbench"}})
+        if not opened.get("ok"):
+            return True, opened, False, None
+        loaded = await self._tool_control_ui({"action": "ui.workbench_action", "payload": {
+            "action": "load_studio_target", "path": pinned.get("path") or "", "objectId": pinned.get("objectId") or ""}})
+        if not loaded.get("ok"):
+            return True, loaded, False, None
+        if not self._instruction_wants_modeling_edit(instruction):
+            return True, {
+                "ok": True,
+                "mode": "sync",
+                "spokenSummary": f"已把「{pinned.get('name') or '目标物件'}」载入建模编辑器，可以直接说想精修哪个部件。",
+                "data": {"target": pinned},
+                "uiProjection": {"pane": "spatial"},
+            }, False, None
+        return True, None, True, {
+            "objectId": str(pinned.get("objectId") or ""),
+            "path": str(pinned.get("path") or ""),
+        }
+
     async def _tool_dispatch(self, params: dict[str, Any], caller: str) -> dict[str, Any]:
         instruction = str(params.get("instruction") or "").strip()
         if not instruction:
             return {"ok": False, "mode": "sync", "spokenSummary": "请告诉我具体要开发或修改什么内容。"}
-        if wants_forest(instruction):
+        transferred, early_res, continue_stage_edit, expected_target = await self._maybe_transfer_map_target_to_modeling(instruction)
+        if transferred and early_res is not None:
+            return early_res
+        if not transferred:
+            navigation = match_navigation(instruction)
+            if navigation and navigation[1].get("panel") == "creator_workbench":
+                return await self._tool_control_ui({"action": navigation[0], "payload": navigation[1]})
+        stage = None
+        explicit_code = re.search(r"代码|脚本|编程|逻辑|重构|插件|\b(?:luau|python|typescript)\b", instruction, re.I)
+        explicit_stage = re.search(r"建模编辑器|建模舞台|当前模型|这棵树|树冠|树干|选中部件|画面里.{0,6}模型", instruction)
+        if not explicit_code and re.search(r"应用到实机|写回实机|替换回实机|确认应用", instruction):
+            return self._refuse("语音不能直接写回实机，请先在工作台核对目标和草稿。")
+        visible = self._visible_editor()
+        target = "workbench" if continue_stage_edit else None
+        if not target:
+            for editor, pattern in (("map", "地图编辑器|地图上|地图里|地图场景|地图预览|山谷营地|营地地图|营地场景|散点布局"), ("vfx", "特效编辑器|粒子编辑器|火星|焰心|烟雾层"),
+                                    ("entity", "实体角色配置器|角色编辑器|角色配置器|移速|移动速度|跳跃高度|跳跃力度|血量|生命上限"),
+                                    ("workbench", "模型编辑器|建模编辑器")):
+                if re.search(pattern, instruction):
+                    target = editor
+                    break
+        if explicit_stage and not target:
+            target = "workbench"
+        if not target and wants_forest(instruction) and self.control_plane:
+            target = "map"
+        if not target and re.search("特效|火焰|粒子|光晕", instruction):
+            target = "vfx"
+        if not target and re.search("角色属性|角色数据|生命值|跳高", instruction):
+            target = "entity"
+        if not target and re.search("建模|模型草稿|做.{0,10}模型", instruction):
+            target = "workbench"
+        if not explicit_code and self.control_plane and (target or visible) and not (
+                wants_forest(instruction) and re.search("方案|选项", instruction)):
+            if target and target != visible and not continue_stage_edit:
+                opened = await self._tool_control_ui({"action": "ui.toggle_panel", "payload": {
+                    "panel": "creator_workbench", "open": True, "tab": target}})
+                if not opened.get("ok"):
+                    return opened
+            stage = await read_stage(self.control_plane, self._scene_context(), target or visible)
+            if continue_stage_edit and expected_target:
+                exp_oid = str(expected_target.get("objectId") or "").strip()
+                exp_path = str(expected_target.get("path") or "").strip()
+                got_oid = str(stage.get("targetObjectId") or stage.get("objectId") or "").strip()
+                got_path = str(stage.get("targetPath") or stage.get("path") or "").strip()
+                if (exp_oid and got_oid != exp_oid) or (exp_path and got_path != exp_path):
+                    return self._refuse("建模编辑器当前载入目标与地图锁定物件不一致，已取消本次编辑，请先确认载入完成。")
+        elif not explicit_code and target and not wants_forest(instruction):
+            return self._refuse("工作台未连接，未开始制作。")
+        elif wants_forest(instruction) and not explicit_code:
             return await self._tool_explore_intent({"utterance": instruction, "scope": "layout"}, caller)
-        if denser(instruction):
+        elif denser(instruction):
             return await self._add_trees(caller)
+        if self._active_proposal_id:
+            old_p = self._proposals.get(self._active_proposal_id)
+            if isinstance(old_p, dict):
+                if old_p.get("status") in ("running", "awaiting_approval"):
+                    return self._refuse("请先处理正在执行或等待确认的方案。")
+                old_p["status"] = "dismissed"
+            self._active_proposal_id = ""
+            await self._emit_ui({"type": "voice_proposal", "proposal": None})
         domain = str(params.get("domain") or "auto").strip()
         if_busy = str(params.get("if_busy") or "steer").strip().lower()
         user_confirmed = bool(params.get("user_confirmed", False))
@@ -1369,7 +1505,24 @@ class VoiceAdapterEngine:
             caller=caller,
             user_confirmed=user_confirmed,
             if_busy=if_busy,
+            stage=stage,
         )
+
+    async def _adjust_preview(self, active, stage, instruction):
+        pending = self._editor_steering.get(active["id"])
+        if (active["status"] != "running" or not pending or pending["revision"] != stage["revision"]
+                or active["editor"] != stage.get("editor", "workbench")
+                or [active["projectId"], active["sessionId"]] != self._scene_context()):
+            return self._refuse("任务或预览已改变，未追加旧指令。")
+        if len(pending["notes"]) >= 12:
+            return self._refuse("本轮调整过多，请先停止再重新提交。")
+        pending["notes"].append(instruction)
+        if pending.get("planning"):
+            pending["planning"].cancel()
+        active["stage"] = "已收到调整，等待后台重新规划"
+        await self._emit_ui({"type": "voice_status", "voice": self.status()})
+        return {"ok": True, "mode": "sync", "spokenSummary": "已追加到当前预览，旧方案未执行的部分将丢弃。",
+                "data": {"steered": True, "activeJobId": active["id"]}}
 
     async def _dispatch_or_gate(
         self,
@@ -1382,15 +1535,27 @@ class VoiceAdapterEngine:
         proposal: dict[str, Any] | None = None,
         build_steps: list[dict[str, Any]] | None = None,
         if_busy: str = "steer",
+        stage: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         proj, sid = self._active_project_and_session()
         policy = self.get_policy()
 
         # Single-writer coordination: if an async voice job is already running, convert to live steer!
         running_jobs = [j for j in self._jobs.values() if j.get("status") == "running"]
-        if running_jobs and (proposal or if_busy == "reject" or running_jobs[0].get("sessionId") != sid or running_jobs[0].get("forest")):
+        if stage and [stage["project"], stage["session"]] != [str(proj["id"]), str(sid)]:
+            return self._refuse("编辑目标已变化，未开始。")
+        adjust_job = ""
+        if stage and running_jobs and running_jobs[0].get("stageEdit"):
+            active = running_jobs[0]
+            pending = self._editor_steering.get(active["id"])
+            if not pending or pending["revision"] != stage["revision"] or active["editor"] != stage.get("editor", "workbench"):
+                return self._refuse("目标已改变，请先停止旧任务。")
+            if policy == "copilot_auto":
+                return await self._adjust_preview(active, stage, instruction)
+            adjust_job = active["id"]
+        if running_jobs and not adjust_job and (stage or proposal or if_busy == "reject" or running_jobs[0].get("sessionId") != sid or running_jobs[0].get("forest") or running_jobs[0].get("stageEdit")):
             return self._refuse("已有任务在执行，请待任务结束后再提交。")
-        if running_jobs and if_busy == "steer":
+        if running_jobs and not adjust_job and if_busy == "steer":
             note = self.orchestrator.steer_broker.push(sid, instruction)
             await self._emit_ui({"type": "voice_toast", "text": f"🎙 实时插话已注入：{title}"})
             await self._push_voice_event("steer_injected", {"sessionId": sid, "note": note})
@@ -1404,7 +1569,7 @@ class VoiceAdapterEngine:
 
         # Policy gate (Full Voice Confirmation enabled per user preference + mandatory auto-checkpoint!)
         needs_confirm = (policy == "strict_ask") or (policy == "copilot_safe" and not user_confirmed)
-        if needs_confirm:
+        if needs_confirm or adjust_job:
             allow_voice_confirm = policy != "strict_ask"
             app_id = f"va_{uuid.uuid4().hex[:8]}"
             approval = {
@@ -1419,6 +1584,8 @@ class VoiceAdapterEngine:
                 "status": "pending",
                 "createdAt": int(time.time()),
                 "_instruction": instruction,
+                "_stage": stage,
+                "_adjustJob": adjust_job,
                 "_context": [str(proj["id"]), str(sid)],
             }
             self._approvals[app_id] = approval
@@ -1432,7 +1599,7 @@ class VoiceAdapterEngine:
             return {
                 "ok": True,
                 "mode": "awaiting_approval",
-                "spokenSummary": f"准备开始「{title}」，写前会自动存好检查点。{hint}",
+                "spokenSummary": f"等待确认：交给后台 Agent {'修改预览' if stage else '执行'}「{title}」。{hint}",
                 "data": {"approval": self._public_approval(approval)},
                 "uiProjection": {"pane": "unchanged", "approvalId": app_id},
             }
@@ -1446,6 +1613,7 @@ class VoiceAdapterEngine:
             caller=caller,
             proposal=proposal,
             build_steps=build_steps,
+            stage=stage,
         )
 
     def _public_approval(self, a: dict[str, Any]) -> dict[str, Any]:
@@ -1504,7 +1672,7 @@ class VoiceAdapterEngine:
             else:
                 job["stage"] = prop["outcome"] = "正在种植并逐棵核对树干和树冠"
                 await publish()
-                result = await editor.plant_forest(self.studio_bridge, studio_id=prop["studioId"],
+                result = await execute_forest_task(self.orchestrator, context[1], editor, self.studio_bridge, studio_id=prop["studioId"],
                     option=option, proposal_id=prop["id"], project_id=context[0], denser=prop.get("extraTrees", False),
                     context_ok=lambda: self._scene_context() == context and self._active_proposal_id == prop["id"],
                     before_write=lambda: self._begin_planting(job))
@@ -1541,6 +1709,7 @@ class VoiceAdapterEngine:
         caller: str,
         proposal: dict[str, Any] | None = None,
         build_steps: list[dict[str, Any]] | None = None,
+        stage: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         if proposal and proposal.get("brainMode") == "forest":
             return await self._plant_forest(proposal, title)
@@ -1551,8 +1720,15 @@ class VoiceAdapterEngine:
             proposal["updatedAt"] = int(time.time())
             await self._emit_ui({"type": "voice_proposal", "proposal": proposal})
 
-        cp_id = await self._create_auto_checkpoint(f"语音任务前自动备份 · {title[:24]}")
-        if not cp_id or self._scene_context() != [str(proj["id"]), str(session_id)]:
+        if stage:
+            try:
+                actual = await read_stage(self.control_plane, self._scene_context(), stage.get("editor", "workbench"))
+            except ValueError as exc:
+                return self._refuse(str(exc))
+            if actual != stage:
+                return self._refuse("画面或选中部件已改变，请重新发出指令。")
+        cp_id = "" if stage else await self._create_auto_checkpoint(f"语音任务前自动备份 · {title[:24]}")
+        if (not stage and not cp_id) or self._scene_context() != [str(proj["id"]), str(session_id)]:
             reason = "未能创建检查点或项目已切换，任务未启动。"
             if proposal:
                 proposal.update(status="failed", outcome=reason)
@@ -1579,12 +1755,18 @@ class VoiceAdapterEngine:
             "sessionId": session_id,
             "projectId": str(proj["id"]),
             "checkpointId": cp_id,
+            "stageEdit": bool(stage),
             "status": "running",
-            "stage": "启动中",
+            "stage": "后台 Agent 已读取当前草稿" if stage else "后台 Agent 启动中",
             "startedAt": int(time.time()),
             "finishedAt": 0,
             "summary": "",
         }
+        if stage:
+            if any(active["status"] == "running" for active in self._jobs.values()):
+                return self._refuse("已有任务在执行，未重复提交。")
+            job["editor"] = stage.get("editor", "workbench")
+            self._editor_steering[job_id] = {"revision": stage["revision"], "notes": []}
         self._jobs[job_id] = job
         await self._emit_ui({"type": "voice_status", "voice": self.status()})
         await self._push_voice_event("job_started", {"job": job})
@@ -1604,7 +1786,11 @@ class VoiceAdapterEngine:
 
             try:
                 async with get_op_registry().track(job_id, label=f"🎙 {title}"):
-                    res = await self.orchestrator.run_turn(
+                    res = await edit_stage(
+                        self.orchestrator, self.control_plane, stage, instruction, self._scene_context,
+                        progress=_on_turn_ev, steering=self._editor_steering[job_id], map_editor=self.map_editor,
+                        job_id=job_id,
+                    ) if stage else await self.orchestrator.run_turn(
                         session_id=session_id,
                         user_text=instruction,
                         mode="agent",
@@ -1616,6 +1802,12 @@ class VoiceAdapterEngine:
                 gate = (res.get("workflow") or {}).get("gate") or {}
                 if res.get("ok") is False or res.get("error") or not reply or gate.get("ok") is False or gate.get("passed") is False:
                     raise RuntimeError(res.get("error") or "没有可确认的执行结果，请检查运行记录。")
+                if not stage and not (res.get("workflow") or {}).get("changesRecorded") and (
+                        gate.get("passed") is not True or gate.get("required") == "none"):
+                    job.update(status="unverified", stage="尚未核实修改", finishedAt=int(time.time()),
+                               summary="后台 Agent 已回复，但没有可核对的修改记录。请查看会话。")
+                    await self._push_voice_event("job_done", {"jobId": job_id, "ok": False, "spokenSummary": job["summary"]})
+                    return
                 job["status"] = "done"
                 job["stage"] = "已完成"
                 job["finishedAt"] = int(time.time())
@@ -1642,6 +1834,7 @@ class VoiceAdapterEngine:
                     await self._emit_ui({"type": "voice_proposal", "proposal": proposal})
                 await self._emit_ui({"type": "voice_toast", "text": job["summary"]})
                 self._job_tasks.pop(job_id, None)
+                self._editor_steering.pop(job_id, None)
                 await self._emit_ui({"type": "voice_status", "voice": self.status()})
                 await self._emit_ui({"type": "session_updated", "sessionId": session_id, "projectId": str(proj["id"])})
 
@@ -1652,7 +1845,7 @@ class VoiceAdapterEngine:
             "ok": True,
             "mode": "async_job",
             "jobId": job_id,
-            "spokenSummary": f"已存好备份并开始执行「{title}」，你可以继续跟我聊，做完立刻通知你。",
+            "spokenSummary": f"已提交后台 Agent：{title}。正在处理，尚未完成。",
             "data": {"job": job},
             "uiProjection": {"pane": "unchanged"},
         }
@@ -1875,6 +2068,9 @@ class VoiceAdapterEngine:
         turntable = params.get("turntable")
         locate_query = str(params.get("locate_query") or "").strip()
         focus_region = str(params.get("focus_region") or "").strip()
+        if not locate_query and focus_region:
+            locate_query = focus_region
+            focus_region = ""
         candidate_index = params.get("candidate_index")
         segment_action = str(params.get("segment_action") or "").strip().lower()
         merge_indices = params.get("merge_indices") if isinstance(params.get("merge_indices"), list) else None
@@ -2060,10 +2256,19 @@ class VoiceAdapterEngine:
             bits.append("抓拍了最新实机画面")
         if show_compare is True:
             bits.append("打开了前后对比拉杆")
-        spoken = "，".join(bits) + "。" if bits else "已同步更新画布视角。"
+        failed_res = next(
+            (r for r in (segment_res, locate_res, camera_res) if isinstance(r, dict) and r.get("ok") is False),
+            None,
+        )
+        action_ok = failed_res is None
+        fail_err = str(failed_res.get("error") or "") if isinstance(failed_res, dict) else ""
+        if not action_ok and fail_err and not any(fail_err in b for b in bits):
+            bits.append(fail_err)
+        spoken = "，".join(bits) + "。" if bits else ("已同步更新画布视角。" if action_ok else "视角或定位操作失败。")
         return {
-            "ok": True,
+            "ok": action_ok,
             "mode": "sync",
+            **({"error": fail_err or "direct_view_failed"} if not action_ok else {}),
             "spokenSummary": spoken,
             "data": {
                 "directive": directive,
@@ -2084,7 +2289,10 @@ class VoiceAdapterEngine:
         proj, sid = self._active_project_and_session()
 
         if action == "steer":
-            if not any(j.get("sessionId") == sid and j.get("status") == "running" and not j.get("forest") for j in self._jobs.values()):
+            if any(job.get("sessionId") == sid and job.get("stageEdit") and job.get("status") == "running"
+                   for job in self._jobs.values()):
+                return await self._tool_dispatch({"instruction": message}, caller)
+            if not any(j.get("sessionId") == sid and j.get("status") == "running" and not j.get("forest") and not j.get("stageEdit") for j in self._jobs.values()):
                 return self._refuse("当前会话没有可插话的开发任务。")
             if not message:
                 return {"ok": False, "mode": "sync", "spokenSummary": "请告诉我你想插话修改什么。"}
@@ -2102,30 +2310,55 @@ class VoiceAdapterEngine:
         if action == "stop":
             if self.viewport_stream is not None:
                 self.viewport_stream.stop_turntable()
+            for st in list(self._editor_steering.values()):
+                st["cancelled"] = True
+                planning = st.get("planning")
+                if planning and not planning.done():
+                    planning.cancel()
+            had_forest = False
             sent = False
+            had_other = False
             for job in self._jobs.values():
-                if job.get("forest") and job["status"] == "running":
+                if job.get("status") != "running":
+                    continue
+                if job.get("forest"):
+                    had_forest = True
                     if job.get("writeStarted"):
                         sent = True
                     else:
                         job["cancelRequested"] = True
-            stopped = ("种植指令已发给 Studio，正在核对结果，完成后可撤销本批。" if sent
-                       else "已发送停止请求，未提交的种植已取消。")
+                else:
+                    had_other = True
             cancelled = get_op_registry().cancel_all()
             for jid, task in list(self._job_tasks.items()):
                 if not task.done():
                     task.cancel()
                 if jid in self._jobs and self._jobs[jid].get("status") == "running":
                     self._jobs[jid]["status"] = "cancelled"
-                    self._jobs[jid]["stage"] = "已急停"
+                    self._jobs[jid]["stage"] = "已取消"
+            rejected_approvals = 0
+            if not had_forest and not had_other:
+                for app_id, app in list(self._approvals.items()):
+                    if app.get("status") == "pending":
+                        await self.resolve_approval(approval_id=app_id, approved=False, via="voice")
+                        rejected_approvals += 1
+            if had_forest:
+                stopped = ("种植指令已发给 Studio，正在核对结果，完成后可撤销本批。" if sent
+                           else "已发送停止请求，未提交的种植已取消。")
+            elif had_other:
+                stopped = "已停止当前后台任务，后续预览步骤已取消。"
+            elif rejected_approvals:
+                stopped = "已取消等待确认的操作。"
+            else:
+                stopped = "当前没有运行中的后台任务。"
             await self._emit_ui({"type": "voice_toast", "text": stopped})
             await self._emit_ui({"type": "voice_status", "voice": self.status()})
-            await self._push_voice_event("emergency_stop", {"cancelled": cancelled})
+            await self._push_voice_event("emergency_stop", {"cancelled": cancelled, "rejectedApprovals": rejected_approvals})
             return {
                 "ok": True,
                 "mode": "sync",
                 "spokenSummary": stopped,
-                "data": {"cancelled": cancelled},
+                "data": {"cancelled": cancelled, "rejectedApprovals": rejected_approvals},
                 "uiProjection": {"pane": "unchanged"},
             }
 
@@ -2180,9 +2413,11 @@ class VoiceAdapterEngine:
 
     async def resolve_approval(self, *, approval_id: str = "", approved: bool = True, via: str = "ui") -> dict[str, Any]:
         target = self._approvals.get(approval_id) if approval_id else None
-        if target is None:
-            pending = [a for a in self._approvals.values() if a.get("status") == "pending"]
-            target = pending[-1] if pending else None
+        if not approval_id:
+            pending = [item for item in self._approvals.values() if item.get("status") == "pending"]
+            if len(pending) > 1:
+                return self._refuse("有多项操作等待确认，请在灵动岛点选具体任务。")
+            target = pending[0] if pending else None
         if not target or target.get("status") != "pending":
             return {"ok": False, "mode": "sync", "spokenSummary": "当前没有等待确认的操作。"}
 
@@ -2197,7 +2432,8 @@ class VoiceAdapterEngine:
         prop = self._proposals.get(str(target.get("proposalId") or ""))
         stale = target.get("_context") != self._scene_context() or (target.get("proposalId") and (
             not prop or prop["id"] != self._active_proposal_id or prop.get("status") != "awaiting_approval"))
-        if approved and not stale and any(job["status"] == "running" for job in self._jobs.values()):
+        adjust_job = target.get("_adjustJob")
+        if approved and not stale and not adjust_job and any(job["status"] == "running" for job in self._jobs.values()):
             return self._refuse("有任务正在执行，审批已保留。")
         if stale:
             approved = False
@@ -2223,6 +2459,17 @@ class VoiceAdapterEngine:
         proj, sid = self._active_project_and_session()
         if target["_context"] != [str(proj["id"]), str(sid)]:
             return self._refuse("会话已变化，未执行原任务。")
+        if adjust_job:
+            active = self._jobs.get(adjust_job)
+            if not active or active["status"] != "running":
+                return self._refuse("原任务已结束，请基于最新画面重新提出调整。")
+            try:
+                actual = await read_stage(self.control_plane, self._scene_context(), active["editor"])
+            except ValueError as exc:
+                return self._refuse(str(exc))
+            if actual != target["_stage"]:
+                return self._refuse("草稿已改变，未追加旧指令。")
+            return await self._adjust_preview(active, actual, target["_instruction"])
         return await self._launch_async_job(
             proj=proj,
             session_id=sid,
@@ -2232,6 +2479,7 @@ class VoiceAdapterEngine:
             caller=str(target.get("caller") or "voice"),
             proposal=prop,
             build_steps=target.get("buildSteps") or None,
+            stage=target.get("_stage"),
         )
 
     # ------------------------------------------------------------------
@@ -2314,6 +2562,8 @@ class VoiceAdapterEngine:
             events = []
         if running:
             spoken = f"正在执行{running[0]['title']}，{running[0]['stage']}。"
+        elif any(item.get("_context") == context and item.get("status") == "pending" for item in self._approvals.values()):
+            spoken = "正在等待确认，后台 Agent 尚未开始。"
         elif prop.get("status") == "awaiting_approval":
             spoken = "正在等待确认，尚未开始。"
         elif prop.get("outcome"):
@@ -2660,14 +2910,25 @@ class VoiceAdapterEngine:
         self.engine_registry = engine_registry
 
     async def _confirmed_ui(self, action: str, payload: dict[str, Any]) -> dict[str, Any]:
+        if not action:
+            return {"ok": False, "mode": "sync", "error": "missing_action", "spokenSummary": "缺少要执行的界面操作指令。"}
         res = await self.control_plane.dispatch_command(action, payload, wait_ack=True, source="voice")
         ack = res.get("result")
         ok = (res.get("ok") is True and not res.get("ackTimeout")
               and isinstance(ack, dict) and ack.get("ok") is True)
         error = res.get("error") or (ack.get("error") if isinstance(ack, dict) else None)
+        if ok:
+            detail = str(ack.get("spokenSummary") or ack.get("message") or "").strip() if isinstance(ack, dict) else ""
+            if not detail:
+                sub = str(payload.get("view") or payload.get("pane") or payload.get("tab") or payload.get("action") or "").strip()
+                detail = f"已为你完成界面操作 {action}" + (f"（{sub}）" if sub else "") + "。"
+            spoken = detail
+        else:
+            spoken = f"界面操作未确认（{action}）：{error or '未收到有效回执'}"
         return {
             "ok": ok, "mode": "sync", "result": res,
-            "spokenSummary": "已为你完成界面操作。" if ok else f"界面操作未确认：{error or '未收到有效回执'}",
+            **({"error": str(error or "ui_ack_failed")} if not ok else {}),
+            "spokenSummary": spoken,
         }
 
     async def _tool_control_ui(self, params: dict[str, Any]) -> dict[str, Any]:
@@ -2676,6 +2937,10 @@ class VoiceAdapterEngine:
             return {"ok": False, "mode": "sync", "spokenSummary": "控制平面尚未就绪。"}
         action = str(params.get("action") or "").strip()
         payload = params.get("payload") if isinstance(params.get("payload"), dict) else {}
+        if action not in VOICE_UI_ACTIONS or (action == "ui.workbench_action" and str(payload.get("action")) not in VOICE_VIEW_ACTIONS):
+            return self._refuse("语音只操作界面，请使用 gamecraft_voice_dispatch 将用户原话交给后台 Agent。")
+        if not action:
+            return {"ok": False, "mode": "sync", "error": "missing_action", "spokenSummary": "未指定界面操作，未执行。"}
         if action == "get_state":
             st = cp.get_full_state(scan_fleet=False)
             st["onboarding"] = self.get_onboarding_state()
@@ -2684,29 +2949,6 @@ class VoiceAdapterEngine:
                 "ok": True, "mode": "sync", "state": st,
                 "spokenSummary": f"当前视图是 {ui.get('activeView') or '主界面'}，控制通道{'已连接' if ui.get('connected') else '未连接'}。",
             }
-        if action in ("ui.apply_overlay", "ui.toggle_overlay", "ui.remove_overlay"):
-            mgr = getattr(self, "overlay_manager", None)
-            if mgr is None:
-                return {"ok": False, "mode": "sync", "spokenSummary": "样式外挂管理器尚未就绪。"}
-            oid = str(payload.get("id") or "voice-style").strip()
-            try:
-                if action == "ui.apply_overlay":
-                    entry = mgr.save_overlay(overlay_id=oid, kind="css", content=str(payload.get("css") or payload.get("content") or ""), title=str(payload.get("title") or oid), enabled=bool(payload.get("enabled", True)))
-                    summary = f"已瞬间应用样式外挂「{entry.get('title') or oid}」。"
-                elif action == "ui.toggle_overlay":
-                    en = bool(payload.get("enabled", True))
-                    entry = mgr.toggle_overlay(oid, en)
-                    summary = f"已{'启用' if en else '停用'}样式外挂「{oid}」。"
-                else:
-                    entry = mgr.delete_overlay(oid)
-                    summary = f"已移除样式外挂「{oid}」。"
-                confirmed = await self._confirmed_ui("ui.reload_overlays", {})
-                if not confirmed["ok"]:
-                    return confirmed
-                key = "result" if action == "ui.remove_overlay" else "overlay"
-                return {"ok": True, "mode": "sync", key: entry, "spokenSummary": summary}
-            except Exception as exc:
-                return {"ok": False, "mode": "sync", "spokenSummary": f"样式外挂操作失败：{exc}"}
         return await self._confirmed_ui(action, payload)
 
     async def _tool_evolve(self, params: dict[str, Any]) -> dict[str, Any]:

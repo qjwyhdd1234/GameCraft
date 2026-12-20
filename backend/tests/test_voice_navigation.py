@@ -32,6 +32,10 @@ class NavigationTests(unittest.TestCase):
         self.assertEqual(match_navigation("展开灵动岛"), ("ui.toggle_panel", {"panel": "voice_panel", "open": True}))
         self.assertEqual(match_navigation("收起语音面板"), ("ui.toggle_panel", {"panel": "voice_panel", "open": False}))
         self.assertEqual(match_navigation("看看实时画面"), ("ui.navigate", {"tab": "spatial"}))
+        for phrase in ("打开建模画面", "帮我专门打开那个建模画面", "打开建模", "进入建模编辑器"):
+            self.assertEqual(match_navigation(phrase), ("ui.toggle_panel", {"panel": "creator_workbench", "open": True, "tab": "workbench"}))
+        for phrase in ("切换到画板", "切到画板", "打开画板", "回到设计画板", "打开那个画板画面"):
+            self.assertEqual(match_navigation(phrase), ("ui.navigate", {"tab": "design"}))
         self.assertEqual(match_navigation("打开文件列表"), ("ui.toggle_panel", {"panel": "drawer", "open": True, "tab": "files"}))
         for other in ("别打开设置", "他刚才打开地图编辑器", "打开语音", "打开地图并删除", "切换到未知界面"):
             self.assertIsNone(match_navigation(other))
@@ -67,3 +71,31 @@ class AcknowledgementTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(result["ok"])
         self.assertTrue(result["ackTimeout"])
         self.assertFalse(hub._pending_acks)
+
+    def test_vfx_editor_routes_to_vfx_tab(self):
+        for phrase in ("打开特效编辑器", "切换到粒子特效", "打开特效画面"):
+            self.assertEqual(
+                match_navigation(phrase),
+                ("ui.toggle_panel", {"panel": "creator_workbench", "open": True, "tab": "vfx"}),
+                phrase,
+            )
+
+    def test_workbench_stage_voice_actions(self):
+        cases = [
+            ("切到顶视图", ("ui.workbench_action", {"action": "camera", "preset": "top"})),
+            ("打开线框", ("ui.workbench_action", {"action": "wireframe", "value": True})),
+            ("关闭挂点", ("ui.workbench_action", {"action": "sockets", "value": False})),
+            ("开启实机对比", ("ui.workbench_action", {"action": "split_live", "value": True})),
+            ("隐藏手动面板", ("ui.workbench_action", {"action": "manual_panels", "value": False})),
+            ("打开手动指令", ("ui.workbench_action", {"action": "manual_cmd", "value": True})),
+            ("暂停特效", ("ui.workbench_action", {"action": "vfx_play", "value": False})),
+            ("慢放", ("ui.workbench_action", {"action": "vfx_speed", "value": 0.5})),
+            ("切到黄昏背景", ("ui.workbench_action", {"action": "vfx_backdrop", "value": "dusk"})),
+            ("孤立看特效", ("ui.workbench_action", {"action": "vfx_on_prop", "value": False})),
+            ("试跳一下", ("ui.workbench_action", {"action": "entity_jump"})),
+            ("把移速调到24", None), ("把跳跃高度改成12.5", None),
+            ("模型变大一点", None), ("应用到实机", None),
+        ]
+        for phrase, expected in cases:
+            with self.subTest(phrase=phrase):
+                self.assertEqual(match_navigation(phrase), expected)

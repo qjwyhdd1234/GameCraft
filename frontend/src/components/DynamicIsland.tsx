@@ -661,9 +661,7 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
         {/* Single Apple Liquid Glass Dynamic Island Shell */}
         <div
           data-expand-mode={expandMode}
-          className={`di-shell ${open ? "is-open" : ""} ${siriAwake ? "is-siri-awake" : siriStandby ? "is-siri-standby" : ""} ${isBusy ? "is-busy" : ""} ${
-            attentionCount > 0 && !isBusy ? "is-warn" : ""
-          }`}
+          className={`di-shell ${open ? "is-open" : ""} ${siriAwake || builtinSpeaking || aiStreaming || nativeVoice?.vadSpeaking ? "is-siri-awake" : siriStandby ? "is-siri-standby" : ""} ${isBusy ? "is-busy" : ""} ${showCaption ? "has-voice-inline" : ""} ${showCaption && capsuleText.length > 24 ? "is-voice-long" : ""} ${showCaption && capsuleText.length > 68 ? "is-voice-xl" : ""} ${showCaption && voiceErr ? "is-voice-warn" : ""} ${attentionCount > 0 && !isBusy ? "is-warn" : ""}`}
         >
           {/* GPU-lightweight aurora ring (mounted ONLY when busy or alert) */}
           {(isBusy || attentionCount > 0) && <div className="di-aurora" aria-hidden="true" />}
@@ -698,7 +696,9 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
               }
             >
               <div className="di-bar-hit">
-                {isBusy ? (
+                {!open && showCaption && (siriAwake || builtinSpeaking || aiStreaming || nativeVoice?.vadSpeaking) ? (
+                  <span className="di-siri-wave" aria-hidden="true"><i /><i /><i /><i /><i /></span>
+                ) : isBusy ? (
                   <span className="di-wave" aria-hidden="true">
                     <i />
                     <i />
@@ -716,7 +716,7 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
                   {!open && (voiceExternal || voicePendingApproval || voicePendingHuman || voiceActiveJobs > 0) && (
                     <Mic size={11} style={{ marginRight: 4, verticalAlign: "-1.5px", color: "#10b981", flexShrink: 0 }} />
                   )}
-                  {open ? (isBusy ? compactText : "GameCraft") : compactText}
+                  {open ? (isBusy ? compactText : "GameCraft") : showCaption ? capsuleStage : compactText}
                 </span>
 
                 {isBusy && <span className="di-bar-timer mono">{fmtElapsed(elapsedSec)}</span>}
@@ -776,6 +776,14 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
                 </button>
               )}
 
+              {!open && showCaption && (
+                <span className="di-vc-actions">
+                  <button type="button" className="di-vc-btn" title={voiceLiveStatus?.settings?.ttsEnabled ? "切回仅文字静音" : "一键开启语音播报"} onClick={(e) => { e.stopPropagation(); onUpdateVoiceLiveConfig?.({ ttsEnabled: !voiceLiveStatus?.settings?.ttsEnabled }); }}>{voiceLiveStatus?.settings?.ttsEnabled ? "🔊" : "🔇"}</button>
+                  {(builtinSpeaking || aiStreaming || isBusy) && (
+                    <button type="button" className="di-vc-btn stop" title="打断 / 停止当前输出" onClick={(e) => { e.stopPropagation(); nativeVoice?.bargeIn?.(); }}>⏹</button>
+                  )}
+                </span>
+              )}
               {open && (
                 <button
                   type="button"
@@ -790,6 +798,12 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
                 </button>
               )}
             </div>
+
+            {showCaption && capsuleText && (
+              <div className={`di-inline-voice ${voiceErr ? "kind-warn" : ""}`} role="button" tabIndex={0} aria-label="查看语音回复" onClick={onToggle} onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") onToggle(); }} title="点击展开完整灵动岛">
+                <div className="di-vc-body" role="status" aria-live="polite">{capsuleText}</div>
+              </div>
+            )}
 
             {/* Zero-Reflow Fixed-Width Expanding Stage */}
             <div className="di-expand-grid" aria-hidden={!open}>
@@ -1598,20 +1612,6 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
             {satellite.icon}
             <span className="mono">{satellite.text}</span>
           </button>
-        ) : null}
-        {showCaption ? (
-          <div role="button" tabIndex={0} aria-label="查看语音回复" className={`di-voice-capsule ${voiceErr ? "kind-warn" : ""} ${siriAwake ? "is-siri-awake" : ""}`} onClick={onToggle} onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") onToggle(); }} title="点击展开完整灵动岛">
-            <div className="di-vc-top">
-              <span className="di-vc-stage">{siriAwake ? <span className="di-siri-wave"><i/><i/><i/><i/><i/></span> : <Mic size={11} />}<span>{capsuleStage}</span></span>
-              <span className="di-vc-actions">
-                <button type="button" className="di-vc-btn" title={voiceLiveStatus?.settings?.ttsEnabled ? "切回仅文字静音" : "一键开启语音播报"} onClick={(e) => { e.stopPropagation(); onUpdateVoiceLiveConfig?.({ ttsEnabled: !voiceLiveStatus?.settings?.ttsEnabled }); }}>{voiceLiveStatus?.settings?.ttsEnabled ? "🔊" : "🔇"}</button>
-                {(builtinSpeaking || aiStreaming || isBusy) && (
-                  <button type="button" className="di-vc-btn stop" title="打断 / 停止当前输出" onClick={(e) => { e.stopPropagation(); nativeVoice?.bargeIn?.(); }}>⏹</button>
-                )}
-              </span>
-            </div>
-            {capsuleText && <div className="di-vc-body" role="status" aria-live="polite">{capsuleText}</div>}
-          </div>
         ) : null}
       </div>
     </div>,

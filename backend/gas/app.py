@@ -3756,6 +3756,11 @@ def create_app(
     async def api_voice_live_status():
         return {"ok": True, **voice_realtime.status()}
 
+    @app.get("/api/voice-live/transcript")
+    async def api_voice_live_transcript(limit: int = 80):
+        from .engines.voice_realtime import VOICE_TRANSCRIPT_LOG_PATH
+        return {"ok": True, "path": str(VOICE_TRANSCRIPT_LOG_PATH), "entries": voice_realtime.get_recent_transcript_log(limit=limit)}
+
     @app.post("/api/voice-live/config")
     async def api_voice_live_config(payload: dict[str, Any]):
         st = await voice_realtime.update_settings(payload or {})
@@ -3794,6 +3799,7 @@ def create_app(
         return await voice_realtime.accept_active_suggestion(suggestion_id)
 
     @app.post("/api/voice-live/simulate")
+    @app.post("/api/voice-live/utterance")
     async def api_voice_live_simulate(payload: dict[str, Any]):
         """Simulate a spoken turn (owner or bystander) through the real Zero-Mode Decision-2 Gate."""
         return await voice_realtime.process_local_utterance(
@@ -4042,6 +4048,28 @@ def create_app(
     asset_workbench = workbench_service(AssetWorkbenchManager, _MAP_DATA_DIR)
     vfx_workbench = workbench_service(VfxWorkbenchManager, _MAP_DATA_DIR)
 
+    @app.post("/api/workbench/context")
+    async def api_workbench_context(payload: dict[str, Any]):
+        data = dict(payload or {})
+        frame_b64 = str(data.pop("stageFrameJpegB64", "") or "").strip()
+        if frame_b64.startswith("data:"):
+            frame_b64 = frame_b64.split(",", 1)[-1]
+        data["updatedAt"] = time.time()
+        cp = getattr(voice_adapter, "control_plane", None)
+        if cp is not None and isinstance(cp.ui_state, dict):
+            cp.ui_state["creatorWorkbench"] = data
+        frame_id = 0
+        if frame_b64:
+            try:
+                raw_jpeg = base64.b64decode(frame_b64)
+                if raw_jpeg:
+                    frame_id = voice_realtime.update_workbench_stage_frame(
+                        raw_jpeg, editor=str(data.get("activeEditor") or "")
+                    )
+            except Exception:
+                pass
+        return {"ok": True, "frameId": frame_id}
+
     @app.get("/api/workbench/assets")
     async def api_workbench_list_assets():
         return {"ok": True, "drafts": asset_workbench.list_drafts()}
@@ -4058,6 +4086,10 @@ def create_app(
             uv_verified=bool(payload.get("uvVerified", True)),
             vfx_sockets=list(payload.get("vfxSockets") or []),
             tags=list(payload.get("tags") or []),
+            parts=payload.get("parts") if isinstance(payload.get("parts"), list) else None,
+            scale_xyz=payload.get("scaleXYZ") if isinstance(payload.get("scaleXYZ"), list) else None,
+            tint_hex=str(payload.get("tintHex") or ""),
+            loaded_target=payload.get("loadedTarget") if isinstance(payload.get("loadedTarget"), dict) else None,
         )
         return {"ok": True, "draft": draft}
 
@@ -4078,8 +4110,10 @@ def create_app(
     async def api_workbench_rollback(payload: dict[str, Any]):
         return await _safe_studio_call(
             asset_workbench.rollback_replacement(
-            bridge,
-            replacement_id=payload.get("replacementId"),
+                bridge,
+                replacement_id=payload.get("replacementId"),
+                target_object_id=payload.get("targetObjectId"),
+                target_path=payload.get("targetPath"),
             )
         )
 
@@ -4116,8 +4150,50 @@ def create_app(
             register_to_library=bool(payload.get("registerToLibrary", False)),
             asset_name=payload.get("assetName"),
             library=map_editor.library,
+            layers=payload.get("layers"),
             )
         )
+
+    @app.post("/api/workbench/assets/apply-stage-parts")
+    async def api_workbench_apply_stage_parts(payload: dict[str, Any]):
+        return await _safe_studio_call(
+            asset_workbench.apply_stage_parts_in_place(
+                bridge,
+                target_object_id=str(payload.get("targetObjectId") or ""),
+                target_path=str(payload.get("targetPath") or ""),
+                parts=list(payload.get("parts") or []),
+                sockets=list(payload.get("sockets") or []),
+                scale_xyz=payload.get("scaleXYZ") if isinstance(payload.get("scaleXYZ"), list) else None,
+                tint_hex=str(payload.get("tintHex") or ""),
+                selected_part_name=str(payload.get("selectedPartName") or ""),
+                scope=str(payload.get("scope") or "instance_only"),
+                register_to_library=bool(payload.get("registerToLibrary", False)),
+                library=map_editor.library,
+            )
+        )
+
+    @app.post("/api/workbench/studio-mesh-snapshot")
+    async def api_workbench_studio_mesh_snapshot(payload: dict[str, Any]):
+        from .engines.asset_vfx_workbench import _extract_bridge_json, _single_studio, build_studio_mesh_snapshot_luau
+        use_selection = bool(payload.get("useSelection", False))
+        req_path = "" if use_selection else str(payload.get("path") or "").strip()
+        req_oid = "" if use_selection else str(payload.get("objectId") or "").strip()
+        assign_id = bool(payload.get("assignId", True if use_selection else bool(req_path or req_oid)))
+        luau = build_studio_mesh_snapshot_luau(
+            path=req_path,
+            object_id=req_oid,
+            assign_id=assign_id,
+        )
+        async def _run():
+            sid = await _single_studio(bridge)
+            if not sid:
+                return {"ok": False, "error": "请先连接唯一的 Studio。"}
+            res = await bridge.execute_luau(luau, studio_id=sid)
+            parsed = _extract_bridge_json(res)
+            if parsed is not None:
+                return parsed
+            return res if isinstance(res, dict) else {"ok": False, "error": "studio_snapshot_failed"}
+        return await _safe_studio_call(_run())
 
     from .engines.multi_engine_adapter import MultiEngineCommandRouter, check_engine_capability
     multi_engine_router = MultiEngineCommandRouter(_MAP_DATA_DIR, roblox_bridge=bridge)

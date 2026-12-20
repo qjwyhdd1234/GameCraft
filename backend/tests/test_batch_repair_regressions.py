@@ -97,16 +97,25 @@ class ReleaseTests(unittest.IsolatedAsyncioTestCase):
         async def say(text):
             return await voice.execute_routed_utterance(text, voice._heuristic_route(text))
 
-        opened = await say("把吧台上方第二盏灯调暖一点，给我三个方案")
+        instruction = "把吧台上方第二盏灯调暖一点，给我三个方案"
+        adapter._tool_dispatch = AsyncMock(return_value={"ok": True, "mode": "async_job", "jobId": "agent"})
+        delegated = await say(instruction)
+        self.assertEqual(delegated["jobId"], "agent")
+        self.assertEqual(adapter._tool_dispatch.await_args.args[0]["instruction"], instruction)
+        self.assertEqual(self.bridge.apply_count, 0)
+        opened = await adapter._tool_explore_intent({"utterance": instruction, "scope": "object"}, "test")
         self.assertTrue(opened["ok"])
-        self.assertTrue((await say("预览 B"))["ok"])
-        self.assertTrue((await say("再亮一点"))["ok"])
+        self.assertFalse((await say("预览 B"))["ok"])
+        self.assertEqual(self.bridge.apply_count, 0)
+        self.assertTrue((await adapter._tool_refine_or_commit({"mode":"preview", "choice":"B"}, "test"))["ok"])
+        self.assertTrue((await adapter._tool_refine_or_commit({"mode":"refine", "tweaks":"再亮一点"}, "test"))["ok"])
         prop = adapter.status()["activeProposal"]
         self.assertEqual(prop["status"], "previewing")
         self.assertEqual(self.target["light"]["brightness"], 2.88)
         self.assertFalse((await adapter._tool_refine_or_commit({"mode":"commit", "choice":"Z"}, "test"))["ok"])
         adapter._active_project_and_session = lambda: ({"id": "other"}, "other")
         self.assertFalse((await say("确认提交"))["ok"])
+        self.assertFalse((await adapter._tool_refine_or_commit({"mode":"commit", "choice":"B"}, "test"))["ok"])
         self.assertEqual(self.bridge.apply_count, 2)
 
     async def test_map_manual_edit_and_delete_checks(self):

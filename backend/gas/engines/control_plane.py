@@ -105,6 +105,8 @@ def register_control_plane_routes(app: FastAPI, hub: ControlPlaneHub) -> None:
     @app.post("/api/control/command")
     async def api_control_command(payload: dict[str, Any]):
         action = str(payload.get("action") or "").strip()
+        if action.startswith("agent.") or payload.get("source") == "editor_agent":
+            raise HTTPException(status_code=403, detail="Reserved editor command")
         if not action:
             raise HTTPException(status_code=400, detail="Missing action")
         return await hub.dispatch_command(
