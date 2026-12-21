@@ -20,6 +20,7 @@ ENGINE_CAPABILITIES: Dict[str, Dict[str, Dict[str, Any]]] = {
         "vfx_socket_attach": {"status": "supported", "note": "Attachment socket mounting for ParticleEmitter/PointLight/Trail."},
         "open_cloud_upload": {"status": "supported", "note": "Roblox Open Cloud asset upload & dedup."},
         "playable_luau_deploy": {"status": "supported", "note": "Luau playable core-loop template deployment."},
+        "place_asset": {"status": "supported", "note": "Live Studio asset placement via MapEditorManager / Roblox Studio bridge."},
     },
     "godot": {
         "select_object": {"status": "supported", "note": "Godot 4 Node3D lookup via metadata/GameCraftObjectId or name."},
@@ -41,6 +42,11 @@ ENGINE_CAPABILITIES: Dict[str, Dict[str, Dict[str, Any]]] = {
             "status": "unsupported",
             "note": "Luau playable template cannot run in Godot (requires GDScript).",
             "alternative": "Use Roblox for Luau playable templates; GDScript templates are scheduled for M4.",
+        },
+        "place_asset": {
+            "status": "partial",
+            "note": "Local .tscn node instantiation supported via scene patch; no live editor viewport drag-drop.",
+            "alternative": "Use Roblox Studio for live interactive placement, or apply .tscn patches in Godot.",
         },
     },
 }

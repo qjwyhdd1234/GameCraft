@@ -20,11 +20,11 @@ import {
 } from "lucide-react";
 import { api, CancelableOp, isAbortError } from "./api";
 import type { DreamcraftDragItem } from "./dragBridge";
-import { BoardCanvasPane } from "./components/BoardCanvasPane";
-import { BuildsDrawer } from "./components/BuildsDrawer";
+const BoardCanvasPane = lazy(() => import("./components/BoardCanvasPane").then((m) => ({ default: m.BoardCanvasPane })));
+const BuildsDrawer = lazy(() => import("./components/BuildsDrawer").then((m) => ({ default: m.BuildsDrawer })));
 import { ChatPane } from "./components/ChatPane";
 import { CreatorWorkbenchPane, STAGE_TABS, viewActions, type StageAgent, type WorkbenchTab } from "./components/CreatorWorkbenchPane";
-import { CockpitAccountPopover } from "./components/CockpitAccountPopover";
+const CockpitAccountPopover = lazy(() => import("./components/CockpitAccountPopover").then((m) => ({ default: m.CockpitAccountPopover })));
 const CommandPalette = lazy(() => import("./components/CommandPalette").then((m) => ({ default: m.CommandPalette })));
 const DiffReviewPane = lazy(() => import("./components/DiffReviewPane").then((m) => ({ default: m.DiffReviewPane })));
 import { DynamicIsland } from "./components/DynamicIsland";
@@ -32,23 +32,23 @@ const FileExplorerPane = lazy(() => import("./components/FileExplorerPane").then
 import { GameCraftMark } from "./components/GameCraftMark";
 const GeminiWebPane = lazy(() => import("./components/GeminiWebPane").then((m) => ({ default: m.GeminiWebPane })));
 const MapBuilderWizard = lazy(() => import("./components/MapBuilderWizard").then((m) => ({ default: m.MapBuilderWizard })));
-import { McpGatewayPopover } from "./components/McpGatewayPopover";
+const McpGatewayPopover = lazy(() => import("./components/McpGatewayPopover").then((m) => ({ default: m.McpGatewayPopover })));
 const ModelViewer3D = lazy(() => import("./components/ModelViewer3D").then((m) => ({ default: m.ModelViewer3D })));
 import { PanelToggleIcon } from "./components/PanelToggleIcon";
 import { PopoverMenu } from "./components/PopoverMenu";
-import { ProxyNodePopover } from "./components/ProxyNodePopover";
-import { QuickPeekTunerFloat } from "./components/QuickPeekTunerFloat";
-import { SettingsModal } from "./components/SettingsModal";
+const ProxyNodePopover = lazy(() => import("./components/ProxyNodePopover").then((m) => ({ default: m.ProxyNodePopover })));
+const QuickPeekTunerFloat = lazy(() => import("./components/QuickPeekTunerFloat").then((m) => ({ default: m.QuickPeekTunerFloat })));
+const SettingsModal = lazy(() => import("./components/SettingsModal").then((m) => ({ default: m.SettingsModal })));
 import { Sidebar } from "./components/Sidebar";
-import { SpatialViewport } from "./components/SpatialViewport";
+const SpatialViewport = lazy(() => import("./components/SpatialViewport").then((m) => ({ default: m.SpatialViewport })));
 import { VoiceProposalDeck } from "./components/VoiceProposalDeck";
-import { WorkerFleetPopover } from "./components/WorkerFleetPopover";
-import { WorkflowRunDrawer } from "./components/WorkflowRunDrawer";
+const WorkerFleetPopover = lazy(() => import("./components/WorkerFleetPopover").then((m) => ({ default: m.WorkerFleetPopover })));
+const WorkflowRunDrawer = lazy(() => import("./components/WorkflowRunDrawer").then((m) => ({ default: m.WorkflowRunDrawer })));
 import { useNativeVoice } from "./hooks/useNativeVoice";
 import { useControlPlane } from "./hooks/useControlPlane";
 import { EvolutionProposalCard, type EvolutionProposalItem } from "./components/EvolutionProposalCard";
 import { StartupSplash } from "./components/StartupSplash";
-import { EvolutionConsole } from "./components/EvolutionConsole";
+const EvolutionConsole = lazy(() => import("./components/EvolutionConsole").then((m) => ({ default: m.EvolutionConsole })));
 const VoiceOnboarding = lazy(() => import("./components/VoiceOnboarding").then((m) => ({ default: m.VoiceOnboarding })));
 import type {
   AgentMode,
