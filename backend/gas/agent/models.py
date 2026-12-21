@@ -63,6 +63,23 @@ def _shortest_cooldown_sec(bucket: str, keys: list[str]) -> float:
     return min(rem) if rem else 0.0
 
 
+async def _await_cooldown_keys(bucket: str, keys: list[str], wait_s: float) -> list[str]:
+    """Wait until at least one cooled key expires, tolerating coarse timer ticks (e.g. Windows 15.6ms)."""
+    deadline = time.monotonic() + max(0.05, wait_s) + 0.25
+    sleep_for = max(0.05, wait_s + 0.03)
+    while True:
+        await asyncio.sleep(sleep_for)
+        avail = _select_ordered_keys(bucket, keys, exclude_cooled=True)
+        if avail:
+            return avail
+        rem = _shortest_cooldown_sec(bucket, keys)
+        if rem <= 0.0:
+            return _select_ordered_keys(bucket, keys, exclude_cooled=True)
+        if time.monotonic() >= deadline or rem > 0.25:
+            return []
+        sleep_for = max(0.02, rem + 0.02)
+
+
 def _mark_key_cooldown(bucket: str, key: str, status_code: int, retry_after_hdr: str | None = None) -> float:
     ra = 0.0
     if retry_after_hdr:
@@ -477,9 +494,9 @@ class GeminiAPIAdapter:
                         if attempt > 0 or wait_s > 5.0 or max_attempts <= 1:
                             last_err = last_err or f"All keys in cooldown ({wait_s:.1f}s remaining)"
                             break
-                        await asyncio.sleep(max(0.05, wait_s))
-                        avail = _select_ordered_keys(bucket, keys, exclude_cooled=True)
+                        avail = await _await_cooldown_keys(bucket, keys, wait_s)
                         if not avail:
+                            last_err = last_err or f"All keys in cooldown ({_shortest_cooldown_sec(bucket, keys):.1f}s remaining)"
                             break
                     elif attempt > 0:
                         await asyncio.sleep(min(4.0, 0.8 * attempt))
@@ -635,9 +652,9 @@ class OpenAICompatAdapter:
                         if attempt > 0 or wait_s > 5.0 or max_attempts <= 1:
                             last_err = last_err or f"All keys in cooldown ({wait_s:.1f}s remaining)"
                             break
-                        await asyncio.sleep(max(0.05, wait_s))
-                        avail = _select_ordered_keys(bucket, keys, exclude_cooled=True)
+                        avail = await _await_cooldown_keys(bucket, keys, wait_s)
                         if not avail:
+                            last_err = last_err or f"All keys in cooldown ({_shortest_cooldown_sec(bucket, keys):.1f}s remaining)"
                             break
                     elif attempt > 0:
                         await asyncio.sleep(min(4.0, 0.8 * attempt))
@@ -735,9 +752,9 @@ class OpenAIResponsesAdapter:
                         if attempt > 0 or wait_s > 5.0 or max_attempts <= 1:
                             last_err = last_err or f"All keys in cooldown ({wait_s:.1f}s remaining)"
                             break
-                        await asyncio.sleep(max(0.05, wait_s))
-                        _avail_r = _select_ordered_keys(_rb, keys, exclude_cooled=True)
+                        _avail_r = await _await_cooldown_keys(_rb, keys, wait_s)
                         if not _avail_r:
+                            last_err = last_err or f"All keys in cooldown ({_shortest_cooldown_sec(_rb, keys):.1f}s remaining)"
                             break
                     elif attempt > 0:
                         await asyncio.sleep(min(4.0, 0.8 * attempt))
@@ -1035,9 +1052,9 @@ class AnthropicAPIAdapter:
                         if attempt > 0 or wait_s > 5.0 or max_attempts <= 1:
                             last_err = last_err or f"All keys in cooldown ({wait_s:.1f}s remaining)"
                             break
-                        await asyncio.sleep(max(0.05, wait_s))
-                        _avail_a = _select_ordered_keys(_ab, self.api_keys, exclude_cooled=True)
+                        _avail_a = await _await_cooldown_keys(_ab, self.api_keys, wait_s)
                         if not _avail_a:
+                            last_err = last_err or f"All keys in cooldown ({_shortest_cooldown_sec(_ab, self.api_keys):.1f}s remaining)"
                             break
                     elif attempt > 0:
                         await asyncio.sleep(min(4.0, 0.8 * attempt))

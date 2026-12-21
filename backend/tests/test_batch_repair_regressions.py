@@ -36,7 +36,7 @@ class ReleaseTests(unittest.IsolatedAsyncioTestCase):
 
     def test_version(self):
         manifest = Path(__file__).resolve().parents[2] / "version.json"
-        self.assertEqual(__version__, json.loads(manifest.read_text())["version"])
+        self.assertEqual(__version__, json.loads(manifest.read_text(encoding="utf-8"))["version"])
 
     def test_wrong_ordinal(self):
         first = self.bridge.objects["gc_test_bar_lamp_1"]
