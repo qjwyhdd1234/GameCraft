@@ -1,9 +1,9 @@
 # GameCraft 开发纪要与思想碰撞沉淀（2026-12-21）
 
 - **仓库**：`/Users/yanjinghou/Downloads/dreamcraft-studio`（远端 `github`：`https://github.com/qjwyhdd1234/GameCraft.git`）
-- **分支与已推送区间**：`main`（`5595520` ~ `9a0c86d` 共 12 个提交已推送；后续 `0.10.6` 基线为 `46cbc40`）
-- **当前本机状态（v0.10.7）**：**仅本地修改与安装，暂未提交/推送 GitHub**
-- **桌面端打包状态**：`dist/GameCraft.app` 已重打包并同步至 `/Applications/GameCraft.app`（`0.10.7`），通过 `codesign --verify --deep --strict` 校验；`.dmg` 步骤因 `hdiutil: create failed - 设备未配置` 未生成
+- **分支与已推送区间**：`main` 已推进至 `9c88ec3`（含 `46cbc40`、`d27611f`、`9c88ec3`），`github` 远端与本地 `v0.10.7` 标签已对齐 `9c88ec3`
+- **当前本机状态（v0.10.7）**：已提交推送并完成全身体检闭环与 `test_04` 本地 TCP 鉴权复核（45/45 全通过）
+- **桌面端打包状态**：`dist/GameCraft.app` 已按 `9c88ec3` 重打包并同步至 `/Applications/GameCraft.app`（`0.10.7`，`Dec 22 00:08:55`），通过 `codesign --verify --deep --strict` 与二进制一致性校验
 
 ---
 
@@ -81,7 +81,7 @@
 
 ---
 
-### 阶段 4：v0.10.6（`46cbc40`）复审与 v0.10.7 两批修复（本地未推送）
+### 阶段 4：v0.10.6（`46cbc40`）复审、v0.10.7 全身体检闭环与发布（`d27611f` / `9c88ec3`）
 
 Codex 对 `0.10.6`（`46cbc40`）完成真实安装版前后端联调复审后（471/471 后端基础回归全过，但在真实交互中复现了语音假完成、保护约束绕过、复合指令丢后半句、高风险快捷指令未等待确认、旧检查点未二次确认、M4 冲突字段不一致等问题），随即推进了 **v0.10.7 Batch 1（`#01`–`#08`）与 Batch 2（`#09`–`#16`）** 全部修补：
 
@@ -107,32 +107,42 @@ Codex 对 `0.10.6`（`46cbc40`）完成真实安装版前后端联调复审后�
    - **旧检查点恢复二次确认**（`frontend/src/api.ts`、`WorkflowRunDrawer.tsx`、`App.tsx`）：
      - `restoreCheckpoint` 增加 `confirm_legacy?: boolean`；遇 `legacy_checkpoint_root_unverified` 时弹窗 `window.confirm`，用户确认后再携带 `confirm_legacy: true` 重试。
 
-3. **新增测试与本地打包**
-   - 新增 `backend/tests/test_audit_0107_batch1.py`、`backend/tests/test_audit_0107_batch2.py`（7 项测试）、`frontend/src/components/__tests__/CreatorWorkbenchPane.audit0107.test.tsx`（2 项测试）。
-   - `version.json` 升至 `0.10.7`，执行 `bash macos/build_mac_app.sh` 完成 PyInstaller 构建与签名，并将 `dist/GameCraft.app` 同步至 `/Applications/GameCraft.app`（`Info.plist`、`Contents/Resources/version.json`、`frontend/dist`、主程序二进制与签名均已校验一致）。
+3. **全身体检闭环与 `d27611f` / `9c88ec3` 发布**
+   - 针对 `GameCraft-0.10.7-全身体检报告.md` 给出的 2 项 P0 与 21 项 P1，`d27611f` 集中完成放行项收口（42 个文件，+6473 / -713）：
+     - **P0 安全阻断清零**：全站 WebSocket `Origin` + 本地启动随机 Token 校验（拦截 CSWSH）、`/ws/events` 与 MCP 状态脱敏 secret URL、HTTP `Host` 白名单防 DNS Rebinding、收紧 CORS、`mask_for_ui` 对 API Key 脱敏。
+     - **语音与跨通道门禁统一**：`voice_realtime.py` 将 7 个内容预览动作改派 `gamecraft_voice_dispatch`；`control_plane.py` `/api/control/command` 接入统一门禁；扩展高风险/复合句/四编辑器保护约束正则，`transfer_combo` 门禁前移。
+     - **恢复、并发与越界防护**：检查点恢复失败返回 `409` 且前端校验 `res.ok`；`ConfigStore` 加 `RLock` 且未知项目 ID 返回 `None`；`AssetWorkbench`/`VfxWorkbench` 原子写 + `RLock`；补齐 `blender_runner` 路径穿越、`/api/workspace/search` 符号链接、`StudioBridge` `isError` 及 `map_editor` Luau 注入修复。
+     - **工作台、Agent 与 CI**：M4 创意卡三按钮接入真实后端持久化；修复连发 `model_add_part` 闭包丢件与 `load_studio_target` 假 `ok:true`；补齐文件工具类型校验、截断/非对象 JSON 工具参数防错、`_execute_tool_batch` 无 `ok` 键判定；3 处 GitHub Actions CI 移除不存在的 `backend/requirements.txt`。
+   - 新增 `backend/tests/test_audit_0107_p0_security.py`、`test_audit_0107_agent_ci.py`、`test_audit_0107_batch1.py`、`test_audit_0107_batch2.py`（共 45 项，含本地 TCP 鉴权 `test_04` 实测通过）及前端 `CreatorWorkbenchPane.audit0107.test.tsx`（前端 Vitest 合计 20/20）。
+   - 紧随其后提交 `9c88ec3` 修复 Release Workflow 中的 Windows UTF-8 读取与 429 重试测试失败（`backend/gas/agent/models.py`、`backend/tests/test_batch_repair_regressions.py`），并将 `v0.10.7` 标签对齐至 `9c88ec3` 推送至 `github`。
+   - 本机已按 `9c88ec3` 重打包 `dist/GameCraft.app` 并同步至 `/Applications/GameCraft.app` 通过签名与二进制校验；GitHub Actions `Run #14` 中 `build-windows-x64` 已成功产出 `release-windows-x64`（172 MB），`build-macos-arm64` 因托管 macOS arm64 Runner 容量受限排队 15m 超时，已通过重推 `v0.10.7` 标签重新触发双端构建发布。
+   - 体检报告 B 组体验与架构债（`RenderStage3D` WebGL 生命周期拆分、建模写回字段级 diff 补丁、PBR 实机同步与 VFX 失败实机清理回滚、`model_strength.py` 跨档/反弹调优、技能路由 2 漏 1 误、3 处日志轮转与静默 `except` 清理、`EngineAdapter` 面向 Godot 契约解耦）留待 `0.10.8+` 推进。
 
 ---
 
 ## 三、验收与测试结果对比
 
-| 检查项 | v0.10.5 (`9a0c86d`) | v0.10.6 复审 (`46cbc40`) | v0.10.7 当前（本地） |
+| 检查项 | v0.10.5 (`9a0c86d`) | v0.10.6 复审 (`46cbc40`) | v0.10.7 最终发布（`9c88ec3`） |
 | --- | --- | --- | --- |
-| 后端全量回归 | 435/435（专项 93/93） | 471/471 ✅ | **485/485 ✅**（其中 2 项需补齐 `/opt/homebrew/bin` 与 `~/.local/bin` PATH 后通过，14/14 OK） |
-| v0.10.6/0.10.7 审计专项 | — | 7/7 ✅ | **21/21 ✅**（0.879s） |
-| 前端 Vitest | 14/14 ✅ | 17/17 ✅ | **19/19 ✅**（4 个测试文件） |
+| 后端全量回归 | 435/435（专项 93/93） | 471/471 ✅ | **485/485 ✅**（含路径补齐项） |
+| v0.10.7 审计专项（4 份测试集） | — | 7/7 ✅ | **45/45 ✅**（含 `test_04` 本地 TCP 鉴权 0.754s 通过） |
+| 前端 Vitest | 14/14 ✅ | 17/17 ✅ | **20/20 ✅**（4 个测试文件） |
 | TypeScript + Vite 构建 | 0 报错 | 通过 ✅ | **0 报错**（1.76s） |
 | Codex 约束复测脚本 `constraints.py` | — | 部分绕过 | **12/12 拦截 ✅**（`不变/不要动/别改` 覆盖四编辑器，`apply calls 0`） |
 | Codex 语音复测脚本 `voice.py` | — | 4 场景假完成/绕过 | **已验证拦截 ✅**（复合/约束绕开快捷路径、高风险进 `awaiting_approval`、无选区镜像返回 `needs_clarification`、直调 `control_ui` 拒绝） |
 | 完整界面导航测试 `navigation.cjs` | — | 失败 | 环境缺少全局 `playwright` 模块，未跑通 |
-| macOS 应用打包与签名 | 通过 | 通过 | **通过 ✅**（`.dmg` 步骤因 `hdiutil: 设备未配置` 失败） |
-| GitHub 远端推送 | 已推送至 `9a0c86d` | — | **暂未推送**（按约定仅本地安装供复测） |
+| macOS 本地应用打包与签名 | 通过 | 通过 | **通过 ✅**（按 `9c88ec3` 同步至 `/Applications/GameCraft.app` 并通过 `codesign`） |
+| GitHub 远端推送与 CI | 已推送至 `9a0c86d` | 已推送 | **已推送 `9c88ec3` + 重推 `v0.10.7` 触发构建 ✅** |
 
 ---
 
-## 四、已提交清单（`5595520` ~ `9a0c86d`）
+## 四、已提交清单（`5595520` ~ `9c88ec3`）
 
 | Commit | 时间（+0800） | 提交说明 | 变更规模 |
 | --- | --- | --- | --- |
+| `9c88ec3` | 2026-12-21 23:48 | `fix(ci): resolve Windows UTF-8 read & 429 retry test failure in release workflow` | 2 files, +26 / -9 |
+| `d27611f` | 2026-12-21 23:40 | `release(v0.10.7): harden local HTTP/WS auth, multi-channel voice gates, recovery integrity, workbench/bridge fixes & CI` | 42 files, +6473 / -713 |
+| `46cbc40` | 2026-12-21 20:43 | `fix(audit): v0.10.6 batch 2 — 4-editor preserve guards, deterministic voice jobs, version diagnostic, VFX status parity & knowledge routing` | — |
 | `9a0c86d` | 2026-12-21 18:17 | `fix(intent): guard confirm_high_risk in orchestrator prompt block & expand Chinese incremental edit verbs` | 2 files, +28 / -2 |
 | `17f6a05` | 2026-12-21 18:10 | `feat(workbench): wire global gamecraft-workbench-undo event to active editor undo stack` | 2 files, +72 / -1 |
 | `23c1627` | 2026-12-21 17:25 | `feat(agent): inject Intent Resolution guidance into orchestrator turn context` | 5 files, +92 |
@@ -222,6 +232,6 @@ Codex 对 `0.10.6`（`46cbc40`）完成真实安装版前后端联调复审后�
 
 ## 六、待确认与下一步可选方向
 
-1. **复测并推送 `v0.10.7`**：在安装版 `/Applications/GameCraft.app` 实机体验后，提交当前 `0.10.7` 改动并推送到 `github/main`（必要时排查 `hdiutil` `.dmg` 打包环境）。
-2. **启动 AI 动作工作台第 0–1 批**：落地真实短视频驱动标准人偶 + R15 三已知姿势桥接实验（P0）。
-3. **补齐知识库与路由治理**：继续蒸馏 3D 建模及其他领域真实人类开发者教材，完善 `5+1` 技能树与精准召回。
+1. **确认 `v0.10.7` Release 双端附件落盘**：待重推 `v0.10.7` 触发的 GitHub Actions 构建完成后，核对 Release 页面已挂上 macOS 与 Windows 安装包（并在后续提交升级 CI 的 Node.js 24 兼容 Action 版本）。
+2. **开启 `0.10.8` 体检 B 组体验与架构债收口**：拆分 `RenderStage3D` WebGL 生命周期、建模写回字段级 diff、PBR 实机同步与 VFX 失败清理、`model_strength.py` 调优、技能路由 2 漏 1 误与 `EngineAdapter` 解耦。
+3. **启动 AI 动作工作台第 0–1 批**：落地真实短视频驱动标准人偶 + R15 三已知姿势桥接实验（P0）。
