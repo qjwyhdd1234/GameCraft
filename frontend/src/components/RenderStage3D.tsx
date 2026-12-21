@@ -351,7 +351,26 @@ export const RenderStage3D: React.FC<{
     return () => {
       cancelAnimationFrame(raf); ro.disconnect();
       renderer.domElement.removeEventListener("pointerdown", onPointerDown);
+      scene.traverse((obj) => {
+        const mesh = obj as THREE.Mesh;
+        if (mesh.geometry && typeof mesh.geometry.dispose === "function") {
+          mesh.geometry.dispose();
+        }
+        const mats = Array.isArray(mesh.material) ? mesh.material : mesh.material ? [mesh.material] : [];
+        for (const mat of mats) {
+          if (!mat) continue;
+          const m = mat as unknown as Record<string, unknown>;
+          for (const key of ["map", "normalMap", "roughnessMap", "metalnessMap", "emissiveMap", "aoMap", "alphaMap"]) {
+            const tex = m[key] as { dispose?: () => void } | undefined;
+            if (tex && typeof tex.dispose === "function") tex.dispose();
+          }
+          if (typeof mat.dispose === "function") mat.dispose();
+        }
+      });
       controls.dispose(); renderer.dispose();
+      if (renderer.domElement.parentNode) {
+        renderer.domElement.parentNode.removeChild(renderer.domElement);
+      }
     };
   }, [mode, parts, sockets, selectedPartName, scaleVec[0], scaleVec[1], scaleVec[2], tintHex, wireframe, showSockets, walkTest, vfx, entity]);
 

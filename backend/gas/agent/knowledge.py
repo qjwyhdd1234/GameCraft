@@ -425,6 +425,14 @@ def _compact_project_context(project_root: Path, engine_kind: str) -> str:
     return "\n".join(lines)
 
 
+def _kw_matches_text(kw: str, text: str) -> bool:
+    if not kw or not text:
+        return False
+    if kw.isascii():
+        return bool(re.search(rf"(?<![a-z0-9_]){re.escape(kw)}(?![a-z0-9_])", text))
+    return kw in text
+
+
 def _match_skill_snippets(
     user_text: str,
     engine_kind: str = "generic",
@@ -433,7 +441,9 @@ def _match_skill_snippets(
     max_chars_per_skill: int = 1100,
 ) -> list[tuple[str, str]]:
     """Dynamically pick up to 2 most relevant local SKILL.md excerpts tailored to task + detected engine."""
-    q = (user_text or "").lower()
+    from .domain_workflows import _strip_negated_clauses
+
+    q = _strip_negated_clauses(user_text or "").lower()
     skills_idx = index_local_skills()
     if not skills_idx or not q:
         return []
@@ -442,26 +452,26 @@ def _match_skill_snippets(
 
     # 1. Engine-aware skills first when relevant keywords appear
     eb = ENGINE_BONUS_SKILLS.get(engine_kind) or {}
-    if any(k in q for k in ("ui", "hud", "界面", "按钮", "菜单", "弹窗")):
+    if any(_kw_matches_text(k, q) for k in ("ui", "hud", "界面", "按钮", "菜单", "弹窗")):
         for sn in eb.get("ui", []):
             if sn in skills_idx and sn not in chosen:
                 chosen.append(sn)
-    if any(k in q for k in ("脚本", "代码", "bug", "报错", "修复", "系统", "逻辑", "script", "client", "server", "remote")):
+    if any(_kw_matches_text(k, q) for k in ("脚本", "代码", "bug", "报错", "修复", "系统", "逻辑", "script", "client", "server", "remote")):
         for sn in eb.get("script", []):
             if sn in skills_idx and sn not in chosen:
                 chosen.append(sn)
-    if any(k in q for k in ("存档", "保存", "datastore")):
+    if any(_kw_matches_text(k, q) for k in ("存档", "保存", "datastore")):
         for sn in eb.get("save", []):
             if sn in skills_idx and sn not in chosen:
                 chosen.append(sn)
-    if any(k in q for k in ("地图", "场景", "碰撞", "物理", "地形", "射线")):
+    if any(_kw_matches_text(k, q) for k in ("地图", "场景", "碰撞", "物理", "地形", "射线")):
         for sn in eb.get("map", []) + eb.get("physics", []):
             if sn in skills_idx and sn not in chosen:
                 chosen.append(sn)
 
     # 2. General cross-engine skills
     for keywords, skill_names in GENERAL_SKILL_ROUTES:
-        if any(kw in q for kw in keywords):
+        if any(_kw_matches_text(kw, q) for kw in keywords):
             for sn in skill_names:
                 if sn in skills_idx and sn not in chosen:
                     chosen.append(sn)

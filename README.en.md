@@ -155,7 +155,7 @@ python -m pip install -e ./backend
 python dreamcraft_entry.py
 ```
 
-The frontend uses React, TypeScript, and Three.js. The [desktop entry point](backend/gas/desktop.py) loads the UI through PyWebView. [FastAPI](backend/gas/app.py) connects the [agent](backend/gas/agent/orchestrator.py), [editor tasks](backend/gas/agent/editor_tasks.py), and [engine tools](backend/gas/engines). Desktop releases use [PyInstaller](GameCraft.spec).
+The frontend uses React, TypeScript, and Three.js. The [desktop entry point](backend/gas/desktop.py) loads the UI through PyWebView. [FastAPI](backend/gas/app.py) connects the [agent](backend/gas/agent/orchestrator.py), [editor tasks](backend/gas/agent/editor_tasks.py), and [engine tools](backend/gas/engines). Desktop releases are packaged via [macos/build_mac_app.sh](macos/build_mac_app.sh) and [.github/workflows/release.yml](.github/workflows/release.yml).
 
 Run `npm run typecheck` inside `frontend`. From the repository root, install the test runner with `python -m pip install pytest` and run `python -m pytest backend/tests`. Some integrations require additional models, tools, or an engine environment.
 

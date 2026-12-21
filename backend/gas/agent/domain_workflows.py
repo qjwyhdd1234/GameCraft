@@ -1702,6 +1702,8 @@ def classify_workflow_domain(
 
     ranked = sorted(scores.items(), key=lambda kv: kv[1], reverse=True)
     top_domain, top_score = ranked[0]
+    neg_constraints = extract_negative_constraints(user_text)
+    low_conf_default = False
     if top_score < 1.0:
         if mode == "plan":
             top_domain = "design_orchestration"
@@ -1709,11 +1711,17 @@ def classify_workflow_domain(
             top_domain = "map_level"
         else:
             top_domain = "gameplay_system"
+            low_conf_default = True
 
     secondary = [d for d, sc in ranked[1:4] if sc >= 2.8 and d != top_domain]
     meta = DOMAIN_BY_ID[top_domain]
     sub_track = _resolve_sub_track(top_domain, txt)
     sub_hint = _sub_track_display_hint(sub_track)
+    skip_workflow_prompt = False
+    if low_conf_default and not neg_constraints:
+        matched_subtopics = select_turn_subtopic_skills(top_domain, sub_track, user_text, max_total=1)
+        if not any(matched_subtopics.values()):
+            skip_workflow_prompt = True
 
     return {
         "requestedDomain": "auto",
@@ -1724,9 +1732,11 @@ def classify_workflow_domain(
         "subTrack": sub_track,
         "domainLocked": False,
         "autoDetected": True,
-        "reason": f"自动识别为 {meta['icon']} {meta['label']}{sub_hint}",
+        "topScore": round(float(top_score), 3),
+        "skipWorkflowPrompt": skip_workflow_prompt,
+        "reason": "闲聊或无明确工种信号，已跳过重型工作流注入" if skip_workflow_prompt else f"自动识别为 {meta['icon']} {meta['label']}{sub_hint}",
         "secondaryDomains": secondary,
-        "negativeConstraints": extract_negative_constraints(user_text),
+        "negativeConstraints": neg_constraints,
     }
 
 
@@ -2289,6 +2299,8 @@ def build_domain_workflow_prompt(
     compact_cards: bool = True,
 ) -> str:
     """Build dynamic per-turn workflow directive + model-strength-adapted playbooks."""
+    if domain_info.get("skipWorkflowPrompt") and not domain_info.get("domainLocked"):
+        return ""
     dom = str(domain_info.get("domain") or "gameplay_system")
     meta = DOMAIN_BY_ID.get(dom) or DOMAIN_BY_ID["gameplay_system"]
     sub = str(domain_info.get("subTrack") or _resolve_sub_track(dom, user_text))

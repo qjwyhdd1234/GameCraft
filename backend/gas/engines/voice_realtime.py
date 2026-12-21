@@ -2826,7 +2826,6 @@ class VoiceRealtimeEngine:
                     # HOT DUPLEX WINDOW -> Zero-lag direct PCM streaming straight to Gemini 4 Live!
                     if self._gate_state == "hot_duplex" and gws is not None:
                         if rms >= 0.015:
-                            self._hot_until = time.monotonic() + _hot_window_for_model(gws_model)
                             await self._maybe_push_live_viewport_frame(gws, gws_proto, settings)
                             # Background bystander check if owner voiceprint enrolled
                             if self._owner_embedding:
@@ -2835,10 +2834,14 @@ class VoiceRealtimeEngine:
                                     probe = bytes(hot_spk_buf)
                                     hot_spk_buf.clear()
                                     spk, _ = await self.identify_speaker(probe)
-                                    if spk != "owner":
+                                    if spk == "owner":
+                                        self._hot_until = time.monotonic() + _hot_window_for_model(gws_model)
+                                    elif spk == "other":
                                         # Bystander/phone interrupted -> immediately retract gate!
                                         await _close_hot_live("bystander_voiceprint_detected")
                                         continue
+                            else:
+                                self._hot_until = time.monotonic() + _hot_window_for_model(gws_model)
                         now_m = time.monotonic()
                         if rms >= 0.004:
                             chunks_to_send = list(hot_pre_roll) + [raw_bytes]
@@ -2928,7 +2931,7 @@ class VoiceRealtimeEngine:
                     speaker = str(data.get("speaker") or "owner")
                     sim_text = str(data.get("text") or "")
                     if self._gate_state == "hot_duplex" and gws is not None:
-                        if speaker != "owner":
+                        if speaker == "other":
                             self._record_context("other", sim_text, "NEUTRAL")
                             await _close_hot_live("bystander_voiceprint_detected")
                             await _send({"type": "transcript", "speaker": "other", "text": sim_text, "decision": "ignore", "reason": "旁人介入已自动收闸"})

@@ -1,7 +1,7 @@
 # GameCraft 跨会话同步交接文档（SYNC_HANDOFF）
 
 > 更新时间：2026-12-17  
-> 仓库目录：`E:\wb\game-agent-studio`（GitHub：`https://github.com/qjwyhdd1234/GameCraft`）  
+> 仓库目录：`<repo-root>`（GitHub：`https://github.com/qjwyhdd1234/GameCraft`）  
 > 基线提交：`5eac9d0`（`v1.0.9`），以下新增改动均在当前工作区已验证并打包部署至本机 Windows 运行目录，尚未 `git commit`。
 
 ---

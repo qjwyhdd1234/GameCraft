@@ -1,7 +1,7 @@
 # GameCraft 专项 Skill 知识库评估、路由修复与全量升级纪要
 
 - **日期**：2026-12-20
-- **项目路径**：`/Users/yanjinghou/Downloads/dreamcraft-studio`
+- **项目路径**：`<repo-root>`
 - **运行环境**：macOS Apple Silicon（arm64），Python 虚拟环境 `.venv-mac/bin/python`
 - **核心目标**：完成 7 大领域 51 个专项 Skill 的质量评估与实机路由诊断，修复两项高频路由缺陷，为早期缺少代码模板的 14 个 Skill 补齐可运行黄金代码与 Roblox 官方文档出处，并通过全套回归测试与 `GameCraft.app` 重打包验收。
 

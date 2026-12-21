@@ -9,10 +9,31 @@ from typing import Any
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-try:
-    import cv2  # type: ignore
-except ImportError:  # pragma: no cover
-    cv2 = None  # type: ignore
+class _LazyOptionalCv2:
+    _mod: Any = None
+    _loaded: bool = False
+
+    def _ensure(self) -> Any:
+        if not self._loaded:
+            self._loaded = True
+            try:
+                import cv2 as _cv2  # type: ignore
+                self._mod = _cv2
+            except ImportError:
+                self._mod = None
+        return self._mod
+
+    def __getattr__(self, item: str) -> Any:
+        mod = self._ensure()
+        if mod is None:
+            raise ImportError("Module 'cv2' is not installed")
+        return getattr(mod, item)
+
+    def __bool__(self) -> bool:
+        return self._ensure() is not None
+
+
+cv2: Any = _LazyOptionalCv2()
 
 TERRAIN_MAP_HINTS = (
     "map", "sector", "island", "terrain", "playtest", "world", "meadow", "homestead",
@@ -187,7 +208,7 @@ def _mask_to_polygons(
     total = float(max(1, w * h))
     bin_mask = ((mask > 0).astype(np.uint8)) * 255
 
-    if cv2 is not None:
+    if cv2:
         contours, _ = cv2.findContours(bin_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
         scored: list[tuple[float, np.ndarray]] = []
         for cnt in contours:
@@ -267,7 +288,7 @@ def _mask_to_polygons(
 
 def _clean_binary_mask(mask: np.ndarray, *, kernel_close: int = 5, kernel_open: int = 3) -> np.ndarray:
     """Smooth jagged mask edges and remove speckle noise."""
-    if cv2 is None:
+    if not cv2:
         return mask
     out = ((mask > 0).astype(np.uint8)) * 255
     if kernel_close >= 3:
@@ -281,7 +302,7 @@ def _clean_binary_mask(mask: np.ndarray, *, kernel_close: int = 5, kernel_open: 
 
 def _keep_primary_components(mask: np.ndarray, *, anchor_xy: tuple[int, int] | None = None, min_ratio: float = 0.14) -> np.ndarray:
     """Keep the main foreground connected component(s), preferring the one touching anchor_xy."""
-    if cv2 is None:
+    if not cv2:
         return mask
     bin_m = (mask > 0).astype(np.uint8)
     n_labels, labels, stats, _ = cv2.connectedComponentsWithStats(bin_m, connectivity=8)
@@ -333,7 +354,7 @@ def fit_region_contour(
     cat = (category or "").lower()
 
     # Path A: Live Studio 3D multi-part Z-buffered prior mask -> edge-snapped GrabCut
-    if prior_mask is not None and cv2 is not None:
+    if prior_mask is not None and cv2:
         pm = ((prior_mask > 0).astype(np.uint8)) * 255
         prior_area = int(np.count_nonzero(pm))
         if prior_area >= 24:
@@ -388,7 +409,7 @@ def fit_region_contour(
     bw = max(4, x2 - x1)
     bh = max(4, y2 - y1)
 
-    if cv2 is None or bw < 8 or bh < 8:
+    if not cv2 or bw < 8 or bh < 8:
         return _box_fallback_polygon(box), box, [round((u1 + u2) * 0.5, 4), round((v1 + v2) * 0.5, 4)]
 
     # Special skyline contour hugging for sky / atmosphere bands
@@ -501,7 +522,7 @@ def _build_zbuffer_masks_from_studio_objects(
     h: int,
 ) -> dict[str, np.ndarray]:
     """Rasterize Studio 3D projected multi-part hulls far-to-near to produce occlusion-accurate object masks."""
-    if cv2 is None or not objects:
+    if not cv2 or not objects:
         return {}
     label_canvas = np.zeros((h, w), dtype=np.int32)
     indexed: list[tuple[int, dict[str, Any]]] = []
@@ -546,7 +567,7 @@ def _build_raygrid_masks_from_studio_payload(
     h: int,
 ) -> tuple[dict[str, np.ndarray], list[dict[str, Any]]]:
     """Decode Studio's compact RLE adaptive raycast ID buffer into occlusion-exact per-instance masks."""
-    if cv2 is None or not isinstance(ray_grid, dict):
+    if not cv2 or not isinstance(ray_grid, dict):
         return {}, []
     gw = int(ray_grid.get("w") or 0)
     gh = int(ray_grid.get("h") or 0)
@@ -836,7 +857,7 @@ def segment_object_at_point(
         if polys:
             return {"polygons": polys, "box": tight_box, "centroid": centroid, "engine": "opencv_grabcut"}
 
-    if cv2 is None:
+    if not cv2:
         r = 0.06
         b = [max(0.0, u - r), max(0.0, v - r), min(1.0, u + r), min(1.0, v + r)]
         return {"polygons": _box_fallback_polygon(b), "box": b, "centroid": [round(u, 4), round(v, 4)]}
@@ -932,7 +953,7 @@ def fallback_local_regions(image_path: Path, content_kind: str = "terrain_map") 
     bgr = _load_bgr_work(image_path, max_side=360)
     h, w = bgr.shape[:2]
 
-    if cv2 is None:
+    if not cv2:
         return []
 
     smooth = cv2.bilateralFilter(bgr, d=9, sigmaColor=52, sigmaSpace=52)

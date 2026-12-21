@@ -1090,20 +1090,23 @@ class AssetWorkbenchManager:
             "emissiveStrength": 0.0,
             "robloxMaterial": "SmoothPlastic",
         })
-        if base_color:
-            cur["baseColor"] = str(base_color)
-        if metallic is not None:
-            cur["metallic"] = max(0.0, min(1.0, float(metallic)))
-        if roughness is not None:
-            cur["roughness"] = max(0.0, min(1.0, float(roughness)))
-        if normal_strength is not None:
-            cur["normalStrength"] = max(0.0, min(2.0, float(normal_strength)))
-        if emissive_color:
-            cur["emissiveColor"] = str(emissive_color)
-        if emissive_strength is not None:
-            cur["emissiveStrength"] = max(0.0, min(10.0, float(emissive_strength)))
-        if roblox_material:
-            cur["robloxMaterial"] = str(roblox_material)
+        try:
+            if base_color:
+                cur["baseColor"] = str(base_color)
+            if metallic is not None:
+                cur["metallic"] = max(0.0, min(1.0, float(metallic)))
+            if roughness is not None:
+                cur["roughness"] = max(0.0, min(1.0, float(roughness)))
+            if normal_strength is not None:
+                cur["normalStrength"] = max(0.0, min(2.0, float(normal_strength)))
+            if emissive_color:
+                cur["emissiveColor"] = str(emissive_color)
+            if emissive_strength is not None:
+                cur["emissiveStrength"] = max(0.0, min(10.0, float(emissive_strength)))
+            if roblox_material:
+                cur["robloxMaterial"] = str(roblox_material)
+        except (TypeError, ValueError):
+            return {"ok": False, "error": "invalid numeric field in material profile"}
         cur["updatedAt"] = _now_iso()
         draft["materials"][material_id] = cur
         if material_id == "primary" and base_color:
@@ -1167,6 +1170,10 @@ class AssetWorkbenchManager:
         if draft.get("versionLocked"):
             return {"ok": False, "error": "version_locked", "message": "资产已锁定，请先解锁再编辑骨骼与挂点。"}
         rig = draft["rig"]
+        if bones is not None and (not isinstance(bones, list) or any(not isinstance(b, dict) for b in bones)):
+            return {"ok": False, "error": "bones must be a list of bone objects"}
+        if sockets is not None and (not isinstance(sockets, list) or any(not isinstance(s, dict) for s in sockets)):
+            return {"ok": False, "error": "sockets must be a list of socket objects"}
         if rig_type:
             rig["rigType"] = str(rig_type)
         if bones is not None:
@@ -1185,24 +1192,75 @@ class AssetWorkbenchManager:
             return {"ok": False, "error": f"draft not found: {draft_id}"}
         self._ensure_draft_meta(draft)
         rig = draft["rig"]
-        bones = rig.get("bones") or []
-        sockets = rig.get("sockets") or draft.get("vfxSockets") or []
+        raw_bones = rig.get("bones") or []
+        raw_sockets = rig.get("sockets") or draft.get("vfxSockets") or []
         errors: List[str] = []
         warnings: List[str] = []
+        if not isinstance(raw_bones, list):
+            errors.append("invalid_bones_type")
+            bones: List[Dict[str, Any]] = []
+        else:
+            bones = []
+            for b in raw_bones:
+                if not isinstance(b, dict):
+                    errors.append("invalid_bone_entry")
+                else:
+                    bones.append(b)
+        if not isinstance(raw_sockets, list):
+            errors.append("invalid_sockets_type")
+            sockets: List[Dict[str, Any]] = []
+        else:
+            sockets = []
+            for s in raw_sockets:
+                if not isinstance(s, dict):
+                    errors.append("invalid_socket_entry")
+                else:
+                    sockets.append(s)
         bone_names = set()
+        parent_map: Dict[str, str] = {}
         for b in bones:
             bname = str(b.get("name") or "").strip()
             if not bname:
                 errors.append("bone_missing_name")
             elif bname in bone_names:
                 errors.append(f"duplicate_bone:{bname}")
-            bone_names.add(bname)
+            else:
+                bone_names.add(bname)
+                parent_map[bname] = str(b.get("parent") or "").strip()
         for b in bones:
+            bname = str(b.get("name") or "").strip()
             parent = str(b.get("parent") or "").strip()
             if parent and parent not in bone_names:
-                errors.append(f"missing_parent_bone:{b.get('name')}->{parent}")
-            if parent and parent == b.get("name"):
-                errors.append(f"self_parent_cycle:{parent}")
+                errors.append(f"missing_parent_bone:{bname}->{parent}")
+        # 3-color DFS cycle detection (self-loops, 2-node A->B->A, and multi-node cycles)
+        color: Dict[str, int] = {}
+        reported_cycles: set[str] = set()
+        for start in sorted(bone_names):
+            if color.get(start, 0) != 0:
+                continue
+            path: List[str] = []
+            path_idx: Dict[str, int] = {}
+            cur = start
+            while cur and cur in bone_names:
+                st = color.get(cur, 0)
+                if st == 2:
+                    break
+                if st == 1:
+                    cyc_nodes = path[path_idx[cur]:] + [cur]
+                    cyc_key = "->".join(sorted(set(cyc_nodes)))
+                    if cyc_key not in reported_cycles:
+                        reported_cycles.add(cyc_key)
+                        if len(cyc_nodes) == 2 and cyc_nodes[0] == cyc_nodes[1]:
+                            errors.append(f"self_parent_cycle:{cur}")
+                        else:
+                            errors.append(f"bone_hierarchy_cycle:{'->'.join(cyc_nodes)}")
+                    break
+                color[cur] = 1
+                path_idx[cur] = len(path)
+                path.append(cur)
+                cur = parent_map.get(cur, "")
+            for node in path:
+                color[node] = 2
         if rig.get("rigType") in ("R15", "CustomSkinned", "VehicleRig", "MechanicalRig") and not bones:
             warnings.append(f"rigType {rig.get('rigType')} has no explicit bone hierarchy yet")
         seen_sock = set()
@@ -1608,11 +1666,17 @@ class VfxWorkbenchManager:
         if not preset:
             return {"ok": False, "error": f"vfx preset not found: {vfx_id}"}
         self._ensure_preset_meta(preset)
-        dur = max(0.1, float(duration_sec))
+        try:
+            dur = max(0.1, float(duration_sec))
+            fps_val = max(10, min(120, int(fps)))
+        except (TypeError, ValueError):
+            return {"ok": False, "error": "invalid numeric field in timeline config"}
+        if phases is not None and (not isinstance(phases, list) or any(not isinstance(ph, dict) for ph in phases)):
+            return {"ok": False, "error": "phases must be a list of objects"}
         tl = preset["timeline"]
         tl["durationSec"] = dur
         tl["loop"] = bool(loop)
-        tl["fps"] = max(10, min(120, int(fps)))
+        tl["fps"] = fps_val
         if phases is not None:
             tl["phases"] = copy.deepcopy(phases)
         else:
@@ -1642,8 +1706,13 @@ class VfxWorkbenchManager:
         if action_type not in VALID_TIMELINE_CUE_TYPES:
             return {"ok": False, "error": f"invalid cue action_type: {action_type}", "valid": sorted(VALID_TIMELINE_CUE_TYPES)}
         self._ensure_preset_meta(preset)
+        if params is not None and not isinstance(params, dict):
+            return {"ok": False, "error": "cue params must be an object"}
         tl = preset["timeline"]
-        t = max(0.0, min(float(tl["durationSec"]), float(time_sec)))
+        try:
+            t = max(0.0, min(float(tl["durationSec"]), float(time_sec)))
+        except (TypeError, ValueError):
+            return {"ok": False, "error": "invalid time_sec value"}
         resolved_phase = phase
         if not resolved_phase:
             for ph in tl.get("phases") or []:
@@ -1719,15 +1788,23 @@ class VfxWorkbenchManager:
         if event_type not in VALID_VFX_EVENT_TYPES:
             return {"ok": False, "error": f"invalid event_type: {event_type}", "valid": sorted(VALID_VFX_EVENT_TYPES)}
         self._ensure_preset_meta(preset)
+        if conditions is not None and not isinstance(conditions, dict):
+            return {"ok": False, "error": "conditions must be an object"}
+        try:
+            cd_val = max(0.0, float(cooldown_sec))
+            pool_val = max(1, int(pool_size))
+            clean_val = max(0.2, float(auto_cleanup_sec))
+        except (TypeError, ValueError):
+            return {"ok": False, "error": "invalid numeric field in event binding"}
         binding = {
             "bindingId": f"bind_{uuid.uuid4().hex[:6]}",
             "vfxId": vfx_id,
             "eventType": event_type,
             "sourceTag": str(source_tag or ""),
             "socketName": str(socket_name or "Socket_VFX"),
-            "cooldownSec": max(0.0, float(cooldown_sec)),
-            "poolSize": max(1, int(pool_size)),
-            "autoCleanupSec": max(0.2, float(auto_cleanup_sec)),
+            "cooldownSec": cd_val,
+            "poolSize": pool_val,
+            "autoCleanupSec": clean_val,
             "conditions": copy.deepcopy(conditions or {}),
             "createdAt": _now_iso(),
         }
@@ -1840,8 +1917,18 @@ class VfxWorkbenchManager:
         light_count = 0
         for ly in layers:
             p = ly.get("params") or {}
+            if not isinstance(p, dict):
+                p = {}
             if ly.get("type") == "particle":
-                est_particles += float(p.get("rate", 10.0)) * float(p.get("lifetime", 1.0))
+                try:
+                    rate = max(0.0, float(p.get("rate", 10.0)))
+                except (TypeError, ValueError):
+                    rate = 0.0
+                try:
+                    lifetime = max(0.0, float(p.get("lifetime", 1.0)))
+                except (TypeError, ValueError):
+                    lifetime = 0.0
+                est_particles += rate * lifetime
             elif ly.get("type") == "light":
                 light_count += 1
         plat = str(target_platform or "mobile").lower()

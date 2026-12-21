@@ -347,7 +347,7 @@ class EvolutionWatchdog:
             if not rel or rel in seen:
                 continue
             src_f = (self.project_root / rel).resolve()
-            if not str(src_f).startswith(str(self.project_root)):
+            if not src_f.is_relative_to(self.project_root):
                 continue
             existed = src_f.is_file()
             sha = ""
@@ -451,7 +451,7 @@ class EvolutionWatchdog:
         manifest_files: list[dict[str, Any]] = []
         for rel in norm_files:
             src = (self.project_root / rel).resolve()
-            if not str(src).startswith(str(self.project_root)):
+            if not src.is_relative_to(self.project_root):
                 raise PermissionError(f"Path escapes project root: {rel}")
             existed = src.is_file()
             sha = ""
@@ -590,7 +590,7 @@ def resolve_evolution_source_root(fallback_root: Path, data_dir: Path, configure
                 cands.append(Path(saved))
         except Exception:
             pass
-    cands.extend([Path(r"E:\wb\game-agent-studio"), Path.home() / "game-agent-studio"])
+    cands.append(Path.home() / "game-agent-studio")
     for cand in cands:
         try:
             rc = cand.resolve()

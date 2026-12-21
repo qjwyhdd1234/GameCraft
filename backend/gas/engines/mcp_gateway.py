@@ -34,7 +34,6 @@ from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response
 from starlette.routing import Route
-import uvicorn
 
 from .. import __version__
 from ..config import APP_DATA_DIR, SNAPSHOTS_DIR, ConfigStore
@@ -1294,8 +1293,8 @@ def copy_handoff_to_os_clipboard(image_path: str = "", text: str = "", *, copy_m
                 copied_image = bool(pb.setData_forType_(ns_data, AppKit.NSPasteboardTypePNG))
             except Exception:
                 try:
-                    script = f'set the clipboard to (read (POSIX file "{str(img_p)}") as «class PNGf»)'
-                    cp = subprocess.run(["osascript", "-e", script], capture_output=True, timeout=6)
+                    script = 'on run argv\nset the clipboard to (read (POSIX file (item 1 of argv)) as «class PNGf»)\nend run'
+                    cp = subprocess.run(["osascript", "-e", script, "--", str(img_p)], capture_output=True, timeout=6)
                     copied_image = cp.returncode == 0
                 except Exception:
                     copied_image = False
@@ -1458,7 +1457,7 @@ class DreamcraftMcpGateway:
         self.tunnel = CloudflaredManager(state_path=tunnel_state_path, log_path=tunnel_log_path)
         self._secret: str = ensure_gateway_secret()
         self._oauth_state_path: Path = oauth_state_path or _OAUTH_STATE_FILE
-        self._server: uvicorn.Server | None = None
+        self._server: Any = None
         self._server_task: asyncio.Task[Any] | None = None
         self._port: int = 47891
         self._running: bool = False
@@ -1608,6 +1607,7 @@ class DreamcraftMcpGateway:
         if not self._running:
             self._port = _pick_free_port(desired_port)
             asgi = self._build_asgi_app()
+            import uvicorn
             u_cfg = uvicorn.Config(
                 asgi,
                 host="127.0.0.1",
@@ -1902,7 +1902,7 @@ class DreamcraftMcpGateway:
             "Access-Control-Allow-Headers": "Content-Type, Accept, Authorization, Mcp-Session-Id, MCP-Protocol-Version",
             "Access-Control-Expose-Headers": "Mcp-Session-Id",
         }
-        if req_origin in allowed or req_origin.startswith("https://gemini.google.com"):
+        if req_origin in allowed:
             hdrs["Access-Control-Allow-Origin"] = req_origin
             hdrs["Vary"] = "Origin"
         return hdrs

@@ -33,8 +33,20 @@ import threading
 import time
 from typing import Any
 
-import cv2
 import numpy as np
+
+
+class _LazyCv2:
+    _mod: Any = None
+
+    def __getattr__(self, name: str) -> Any:
+        if self._mod is None:
+            import cv2 as _cv2
+            self._mod = _cv2
+        return getattr(self._mod, name)
+
+
+cv2: Any = _LazyCv2()
 
 from ..config import SNAPSHOTS_DIR
 from .studio_bridge import StudioBridge

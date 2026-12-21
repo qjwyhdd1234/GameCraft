@@ -1769,7 +1769,7 @@ export const SettingsModal: React.FC<Props> = ({
                   <input
                     className="input"
                     style={{ flex: 2 }}
-                    placeholder="导入新项目目录（如 C:\Users\Administrator\AI Games\my-game）"
+                    placeholder="导入新项目目录（如 ~/AI Games/my-game）"
                     value={newProjRoot}
                     onChange={(e) => setNewProjRoot(e.target.value)}
                   />

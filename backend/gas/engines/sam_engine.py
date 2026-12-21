@@ -29,15 +29,34 @@ from PIL import Image
 
 from ..config import APP_DATA_DIR, bundle_root
 
-try:
-    import cv2  # type: ignore
-except ImportError:  # pragma: no cover
-    cv2 = None  # type: ignore
+class _LazyOptionalModule:
+    def __init__(self, mod_name: str):
+        self._mod_name = mod_name
+        self._mod: Any = None
+        self._loaded = False
 
-try:
-    import onnxruntime as ort  # type: ignore
-except ImportError:  # pragma: no cover
-    ort = None  # type: ignore
+    def _ensure(self) -> Any:
+        if not self._loaded:
+            self._loaded = True
+            try:
+                import importlib
+                self._mod = importlib.import_module(self._mod_name)
+            except ImportError:
+                self._mod = None
+        return self._mod
+
+    def __getattr__(self, item: str) -> Any:
+        mod = self._ensure()
+        if mod is None:
+            raise ImportError(f"Module '{self._mod_name}' is not installed")
+        return getattr(mod, item)
+
+    def __bool__(self) -> bool:
+        return self._ensure() is not None
+
+
+cv2: Any = _LazyOptionalModule("cv2")
+ort: Any = _LazyOptionalModule("onnxruntime")
 
 
 SAM_MODELS_DIR = APP_DATA_DIR / "models" / "mobilesam"
@@ -62,7 +81,7 @@ _EMBED_CACHE: OrderedDict[tuple[str, int, int], dict[str, Any]] = OrderedDict()
 
 
 def _preferred_providers() -> list[str]:
-    if ort is None:
+    if not ort:
         return []
     avail = set(ort.get_available_providers())
     if sys.platform == "darwin":
@@ -111,7 +130,8 @@ def get_sam_status() -> dict[str, Any]:
     model_dir = _resolve_sam_model_dir()
     enc = model_dir / ENCODER_FILENAME
     dec = model_dir / DECODER_FILENAME
-    ort_ok = ort is not None
+    import importlib.util
+    ort_ok = importlib.util.find_spec("onnxruntime") is not None
     weights_ok = (
         enc.is_file()
         and enc.stat().st_size > 1_000_000
@@ -216,7 +236,7 @@ def ensure_sam_weights() -> dict[str, Any]:
 
 def _ensure_sessions() -> tuple[Any, Any, str] | None:
     global _ENCODER_SESS, _DECODER_SESS, _ACTIVE_PROVIDER, _INIT_ERROR
-    if ort is None:
+    if not ort:
         _INIT_ERROR = "onnxruntime not installed"
         return None
     model_dir = _resolve_sam_model_dir()
@@ -475,7 +495,7 @@ def _clean_sam_mask(
     pos_points: list[tuple[float, float]] | None = None,
     keep_multi_components: bool = False,
 ) -> np.ndarray:
-    if cv2 is None:
+    if not cv2:
         return mask
     out = ((mask > 0).astype(np.uint8)) * 255
     kc = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
@@ -596,7 +616,7 @@ def refine_prior_mask_with_sam(
     from .visual_parser import _mask_to_polygons
 
     entry = _encode_image_cached(image_path)
-    if entry is None or cv2 is None:
+    if entry is None or not cv2:
         return None
 
     wh, ww = int(entry["work_h"]), int(entry["work_w"])
@@ -680,7 +700,7 @@ def auto_segment_image_with_sam(
     from .visual_parser import _mask_to_polygons, _name_organic_region
 
     entry = _encode_image_cached(image_path)
-    if entry is None or cv2 is None:
+    if entry is None or not cv2:
         return []
 
     bgr = entry["bgr"]

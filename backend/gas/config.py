@@ -81,8 +81,8 @@ def _default_projects() -> list[dict[str, str]]:
             _add(d.name, title, d, kind)
 
     if sys.platform == "win32":
-        _scan_games_root(Path(r"C:\Users\Administrator\AI Games"))
-        _add("wb", "wb (主工作区 / 建模工具链)", Path(r"E:\wb"), "roblox")
+        _scan_games_root(Path.home() / "AI Games")
+        _scan_games_root(Path.home() / "Documents" / "Roblox")
     else:
         _scan_games_root(Path.home() / "AI Games")
         _scan_games_root(Path.home() / "Documents" / "Roblox")
@@ -95,7 +95,8 @@ def _default_projects() -> list[dict[str, str]]:
 
 def _default_custom_providers() -> list[dict[str, Any]]:
     providers: list[dict[str, Any]] = []
-    if Path(r"E:\wb\ccswitch-genex-bridge").is_dir():
+    bridge_dir = Path(os.environ.get("CCSWITCH_BRIDGE_DIR") or (Path.home() / "ccswitch-genex-bridge"))
+    if bridge_dir.is_dir():
         providers.append(
             {
                 "id": "ccswitch_bridge",

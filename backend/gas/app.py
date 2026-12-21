@@ -4312,19 +4312,28 @@ def create_app(
 
     @app.post("/api/workbench/vfx/{vfx_id}/timeline")
     async def api_workbench_vfx_timeline(vfx_id: str, payload: dict[str, Any]):
+        try:
+            duration_sec = float(payload.get("durationSec", 2.0))
+            fps = int(payload.get("fps", 30))
+        except (TypeError, ValueError):
+            return JSONResponse({"ok": False, "error": "invalid numeric field in timeline payload"}, status_code=400)
         return vfx_workbench.configure_timeline(
             vfx_id,
-            duration_sec=float(payload.get("durationSec", 2.0)),
+            duration_sec=duration_sec,
             loop=bool(payload.get("loop", True)),
-            fps=int(payload.get("fps", 30)),
+            fps=fps,
             phases=payload.get("phases"),
         )
 
     @app.post("/api/workbench/vfx/{vfx_id}/timeline/cue")
     async def api_workbench_vfx_timeline_cue(vfx_id: str, payload: dict[str, Any]):
+        try:
+            time_sec = float(payload.get("timeSec", 0.0))
+        except (TypeError, ValueError):
+            return JSONResponse({"ok": False, "error": "invalid timeSec value"}, status_code=400)
         return vfx_workbench.add_timeline_cue(
             vfx_id,
-            time_sec=float(payload.get("timeSec", 0.0)),
+            time_sec=time_sec,
             action_type=str(payload.get("actionType") or "emit"),
             layer_id=str(payload.get("layerId") or ""),
             params=payload.get("params"),
@@ -4338,14 +4347,20 @@ def create_app(
 
     @app.post("/api/workbench/vfx/{vfx_id}/events/bind")
     async def api_workbench_vfx_bind_event(vfx_id: str, payload: dict[str, Any]):
+        try:
+            cooldown_sec = float(payload.get("cooldownSec", 0.0))
+            pool_size = int(payload.get("poolSize", 8))
+            auto_cleanup_sec = float(payload.get("autoCleanupSec", 3.0))
+        except (TypeError, ValueError):
+            return JSONResponse({"ok": False, "error": "invalid numeric field in event binding payload"}, status_code=400)
         return vfx_workbench.bind_event_trigger(
             vfx_id,
             event_type=str(payload.get("eventType") or "OnHit"),
             source_tag=str(payload.get("sourceTag") or ""),
             socket_name=str(payload.get("socketName") or "Socket_VFX"),
-            cooldown_sec=float(payload.get("cooldownSec", 0.0)),
-            pool_size=int(payload.get("poolSize", 8)),
-            auto_cleanup_sec=float(payload.get("autoCleanupSec", 3.0)),
+            cooldown_sec=cooldown_sec,
+            pool_size=pool_size,
+            auto_cleanup_sec=auto_cleanup_sec,
             conditions=payload.get("conditions"),
         )
 
@@ -4981,7 +4996,7 @@ def create_app(
         async def serve_asset(asset_path: str):
             base = (_active_dist_dir() / "assets").resolve()
             cur = (base / asset_path).resolve()
-            if str(cur).startswith(str(base)) and cur.is_file():
+            if (cur == base or base in cur.parents) and cur.is_file():
                 return FileResponse(str(cur))
             raise HTTPException(status_code=404, detail="Asset not found")
 
