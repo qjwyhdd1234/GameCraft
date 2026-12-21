@@ -451,6 +451,7 @@ for _, it in ipairs(items) do
     mdl:SetAttribute("GameCraftAssetId", tostring(it.assetId or ""))
     mdl:SetAttribute("GameCraftLayer", layerName)
     mdl:SetAttribute("GameCraftLocked", it.locked == true)
+    mdl:SetAttribute("GameCraftBaseRotY", tonumber(it.rotY) or 0)
     if it.proceduralType and tostring(it.proceduralType) ~= "" then
         mdl:SetAttribute("GameCraftProceduralType", tostring(it.proceduralType))
     end
@@ -464,6 +465,7 @@ for _, it in ipairs(items) do
             local part = Instance.new(shp == "wedge" and "WedgePart" or "Part")
             part.Name = tostring(pt.name or ("Part_" .. tostring(pidx)))
             part.Anchored = true
+            part:SetAttribute("GameCraftManaged", true)
             local pPos = pt.pos or {{0, 0, 0}}
             local pSz = pt.size or {{1, 1, 1}}
             local pRot = pt.rot or {{0, 0, 0}}
@@ -884,7 +886,10 @@ class MapEditorEngine:
                 {k: v for k, v in b.items() if k not in ("frozenItems", "frozenAssetDefs", "frozenInstances")}
                 for b in reversed(self._state["batches"][-20:])
             ],
-            "terrainHistory": list(reversed((self._state.get("terrainHistory") or [])[-20:])),
+            "terrainHistory": [
+                {k: v for k, v in t.items() if k != "voxelSnapshot"}
+                for t in reversed((self._state.get("terrainHistory") or [])[-20:])
+            ],
             "activeAtmosphere": self._state.get("activeAtmosphere"),
             "redoCount": len(self._state.get("redoStack") or []),
             "presetCount": len(self.library.list_presets()),
@@ -1305,6 +1310,132 @@ VALID_TERRAIN_MATERIALS = frozenset(
 )
 
 
+TERRAIN_SNAPSHOT_MAX_VOXELS = 16384
+
+
+def _terrain_op_region(op_spec: dict[str, Any]) -> tuple[list[int], list[int], int]:
+    """Compute 4-stud grid-aligned Region3 min/max bounds and voxel count for a terrain op."""
+    op = str(op_spec.get("op") or "raise")
+    c = op_spec.get("center") or [0.0, 0.0, 0.0]
+    cx, cy, cz = float(c[0]), float(c[1]), float(c[2])
+    radius = max(2.0, min(200.0, float(op_spec.get("radius") or 16.0)))
+    height = abs(float(op_spec.get("height") or 8.0))
+    if op == "carve_path":
+        pts = op_spec.get("points") or [[cx - radius, cz], [cx + radius, cz]]
+        width = max(4.0, float(op_spec.get("width") or 10.0))
+        xs = [float(pt[0]) for pt in pts]
+        zs = [float(pt[-1]) for pt in pts]
+        pad = width + 4.0
+        min_v = [min(xs) - pad, cy - 8.0, min(zs) - pad]
+        max_v = [max(xs) + pad, cy + 12.0, max(zs) + pad]
+    elif op == "paint_biome":
+        min_v = [cx - radius - 4.0, cy - 16.0, cz - radius - 4.0]
+        max_v = [cx + radius + 4.0, cy + 16.0, cz + radius + 4.0]
+    elif op == "flatten":
+        min_v = [cx - radius - 4.0, cy - 8.0, cz - radius - 4.0]
+        max_v = [cx + radius + 4.0, cy + max(4.0, height) + 8.0, cz + radius + 4.0]
+    elif op == "smooth":
+        h = max(4.0, height)
+        min_v = [cx - radius - 4.0, cy - h - 4.0, cz - radius - 4.0]
+        max_v = [cx + radius + 4.0, cy + h + 4.0, cz + radius + 4.0]
+    else:
+        top_y = cy + height * 0.3 + radius + 4.0
+        min_v = [cx - radius - 4.0, cy - radius - 4.0, cz - radius - 4.0]
+        max_v = [cx + radius + 4.0, top_y, cz + radius + 4.0]
+    rmin = [int(math.floor(v / 4.0) * 4) for v in min_v]
+    rmax = [int(math.ceil(v / 4.0) * 4) for v in max_v]
+    for idx in range(3):
+        if rmax[idx] <= rmin[idx]:
+            rmax[idx] = rmin[idx] + 4
+    voxels = ((rmax[0] - rmin[0]) // 4) * ((rmax[1] - rmin[1]) // 4) * ((rmax[2] - rmin[2]) // 4)
+    return rmin, rmax, int(voxels)
+
+
+def build_read_terrain_voxels_luau(region_min: list[int], region_max: list[int]) -> str:
+    """Capture RLE-compressed Terrain:ReadVoxels snapshot for lossless undo."""
+    x1, y1, z1 = [int(v) for v in region_min]
+    x2, y2, z2 = [int(v) for v in region_max]
+    return (
+        'local HttpService = game:GetService("HttpService")\n'
+        "local Terrain = workspace.Terrain\n"
+        f"local r = Region3.new(Vector3.new({x1}, {y1}, {z1}), Vector3.new({x2}, {y2}, {z2})):ExpandToGrid(4)\n"
+        "local ok, mats, occs = pcall(function() return Terrain:ReadVoxels(r, 4) end)\n"
+        'if not ok then return "@@GAS_JSON@@" .. HttpService:JSONEncode({ok = false, error = "read_voxels_failed"}) .. "@@END_GAS_JSON@@" end\n'
+        "local sz = mats.Size\n"
+        "local palette, pmap, runs = {}, {}, {}\n"
+        "local curM, curO, curC = nil, nil, 0\n"
+        "for x = 1, sz.X do\n"
+        "  for y = 1, sz.Y do\n"
+        "    for z = 1, sz.Z do\n"
+        "      local mname = mats[x][y][z].Name\n"
+        "      local mid = pmap[mname]\n"
+        "      if not mid then table.insert(palette, mname); mid = #palette; pmap[mname] = mid end\n"
+        "      local oi = math.floor((tonumber(occs[x][y][z]) or 0) * 1000 + 0.5)\n"
+        "      if mid == curM and oi == curO then\n"
+        "        curC = curC + 1\n"
+        "      else\n"
+        "        if curC > 0 then table.insert(runs, {curM, curO, curC}) end\n"
+        "        curM, curO, curC = mid, oi, 1\n"
+        "      end\n"
+        "    end\n"
+        "  end\n"
+        "end\n"
+        "if curC > 0 then table.insert(runs, {curM, curO, curC}) end\n"
+        f'return "@@GAS_JSON@@" .. HttpService:JSONEncode({{ok = true, min = {{{x1}, {y1}, {z1}}}, max = {{{x2}, {y2}, {z2}}}, size = {{sz.X, sz.Y, sz.Z}}, resolution = 4, palette = palette, runs = runs}}) .. "@@END_GAS_JSON@@"\n'
+    )
+
+
+def build_write_terrain_voxels_luau(snapshot: dict[str, Any]) -> str:
+    """Restore an RLE-compressed Terrain:ReadVoxels snapshot via Terrain:WriteVoxels."""
+    rmin = snapshot.get("min") or [0, 0, 0]
+    rmax = snapshot.get("max") or [4, 4, 4]
+    payload_json = json.dumps(
+        {
+            "min": [int(v) for v in rmin],
+            "max": [int(v) for v in rmax],
+            "size": [int(v) for v in (snapshot.get("size") or [1, 1, 1])],
+            "palette": list(snapshot.get("palette") or ["Air"]),
+            "runs": list(snapshot.get("runs") or []),
+        },
+        separators=(",", ":"),
+    )
+    return (
+        'local HttpService = game:GetService("HttpService")\n'
+        "local Terrain = workspace.Terrain\n"
+        f"local snap = HttpService:JSONDecode({json.dumps(payload_json)})\n"
+        "local r = Region3.new(Vector3.new(snap.min[1], snap.min[2], snap.min[3]), Vector3.new(snap.max[1], snap.max[2], snap.max[3])):ExpandToGrid(4)\n"
+        "local ok, mats, occs = pcall(function() return Terrain:ReadVoxels(r, 4) end)\n"
+        'if not ok then return "@@GAS_JSON@@" .. HttpService:JSONEncode({ok = false, error = "read_voxels_failed"}) .. "@@END_GAS_JSON@@" end\n'
+        "local sz = mats.Size\n"
+        "local matEnums = {}\n"
+        "for i, name in ipairs(snap.palette or {}) do\n"
+        "  local okM, em = pcall(function() return Enum.Material[tostring(name)] end)\n"
+        "  matEnums[i] = (okM and em) or Enum.Material.Air\n"
+        "end\n"
+        "local runIdx, runLeft = 1, 0\n"
+        "local curMat, curOcc = Enum.Material.Air, 0\n"
+        "for x = 1, sz.X do\n"
+        "  for y = 1, sz.Y do\n"
+        "    for z = 1, sz.Z do\n"
+        "      while runLeft <= 0 and runIdx <= #(snap.runs or {}) do\n"
+        "        local rn = snap.runs[runIdx]\n"
+        "        runIdx = runIdx + 1\n"
+        "        curMat = matEnums[tonumber(rn[1]) or 1] or Enum.Material.Air\n"
+        "        curOcc = (tonumber(rn[2]) or 0) / 1000\n"
+        "        runLeft = tonumber(rn[3]) or 0\n"
+        "      end\n"
+        "      mats[x][y][z] = curMat\n"
+        "      occs[x][y][z] = curOcc\n"
+        "      runLeft = runLeft - 1\n"
+        "    end\n"
+        "  end\n"
+        "end\n"
+        "local wok, werr = pcall(function() Terrain:WriteVoxels(r, 4, mats, occs) end)\n"
+        'if not wok then return "@@GAS_JSON@@" .. HttpService:JSONEncode({ok = false, error = tostring(werr)}) .. "@@END_GAS_JSON@@" end\n'
+        'return "@@GAS_JSON@@" .. HttpService:JSONEncode({ok = true, restored = true, size = {sz.X, sz.Y, sz.Z}}) .. "@@END_GAS_JSON@@"\n'
+    )
+
+
 def build_terrain_sculpt_luau(op_spec: dict[str, Any], *, revert: bool = False) -> str:
     """Generate Roblox Studio Terrain sculpt Luau for raise/lower/flatten/smooth/paint_biome/carve_path."""
     op = str(op_spec.get("op") or "raise")
@@ -1317,6 +1448,8 @@ def build_terrain_sculpt_luau(op_spec: dict[str, Any], *, revert: bool = False) 
         mat = "Grass"
     orig_op = op
     if revert:
+        if op_spec.get("voxelSnapshot"):
+            return build_write_terrain_voxels_luau(op_spec["voxelSnapshot"])
         if op in NON_REVERSIBLE_TERRAIN_OPS:
             raise ValueError(f"terrain op {op} is not safely reversible without a voxel snapshot")
         if op == "raise":
@@ -1326,65 +1459,76 @@ def build_terrain_sculpt_luau(op_spec: dict[str, Any], *, revert: bool = False) 
         elif op == "paint_biome":
             mat = str(op_spec.get("previousMaterial") or "Grass")
 
+    hdr = 'local HttpService = game:GetService("HttpService")\nlocal Terrain = workspace.Terrain\n'
     if op == "carve_path":
         pts = op_spec.get("points") or [[cx - radius, cz], [cx + radius, cz]]
         width = max(4.0, float(op_spec.get("width") or 10.0))
         pts_lua = ", ".join(f"Vector3.new({float(pt[0]):.2f}, {cy:.2f}, {float(pt[-1]):.2f})" for pt in pts)
         return (
-            "local Terrain = workspace.Terrain\n"
-            f"local pts = {{{pts_lua}}}\n"
-            f"local w = {width:.2f}\n"
-            "for i = 1, #pts - 1 do\n"
-            "  local a, b = pts[i], pts[i+1]\n"
-            "  local mid = (a + b) * 0.5\n"
-            "  local len = math.max(2, (b - a).Magnitude)\n"
-            "  local cf = CFrame.lookAt(mid, b)\n"
-            "  Terrain:FillBlock(cf * CFrame.new(0, 3, 0), Vector3.new(w, 6, len), Enum.Material.Air)\n"
-            f"  Terrain:FillBlock(cf * CFrame.new(0, -1.5, 0), Vector3.new(w, 3, len), Enum.Material.{mat})\n"
-            "end\n"
-            'return {ok = true, op = "carve_path", segments = math.max(0, #pts - 1)}\n'
+            hdr
+            + f"local pts = {{{pts_lua}}}\n"
+            + f"local w = {width:.2f}\n"
+            + "local segs = 0\n"
+            + "for i = 1, #pts - 1 do\n"
+            + "  local a, b = pts[i], pts[i+1]\n"
+            + "  if (b - a).Magnitude >= 0.001 then\n"
+            + "    local mid = (a + b) * 0.5\n"
+            + "    local len = math.max(2, (b - a).Magnitude)\n"
+            + "    local cf = CFrame.lookAt(mid, b)\n"
+            + "    Terrain:FillBlock(cf * CFrame.new(0, 3, 0), Vector3.new(w, 6, len), Enum.Material.Air)\n"
+            + f"    Terrain:FillBlock(cf * CFrame.new(0, -1.5, 0), Vector3.new(w, 3, len), Enum.Material.{mat})\n"
+            + "    segs = segs + 1\n"
+            + "  end\n"
+            + "end\n"
+            + 'return "@@GAS_JSON@@" .. HttpService:JSONEncode({ok = true, op = "carve_path", segments = segs}) .. "@@END_GAS_JSON@@"\n'
         )
     if op == "flatten":
         return (
-            "local Terrain = workspace.Terrain\n"
-            f"local cf = CFrame.new({cx:.2f}, {cy:.2f}, {cz:.2f})\n"
-            f"Terrain:FillBlock(cf * CFrame.new(0, {abs(height)*0.5:.2f}, 0), Vector3.new({radius*2:.2f}, {max(4.0, abs(height)):.2f}, {radius*2:.2f}), Enum.Material.Air)\n"
-            f"Terrain:FillBlock(cf * CFrame.new(0, -2, 0), Vector3.new({radius*2:.2f}, 4, {radius*2:.2f}), Enum.Material.{mat})\n"
-            'return {ok = true, op = "flatten"}\n'
+            hdr
+            + f"local cf = CFrame.new({cx:.2f}, {cy:.2f}, {cz:.2f})\n"
+            + f"Terrain:FillBlock(cf * CFrame.new(0, {abs(height)*0.5:.2f}, 0), Vector3.new({radius*2:.2f}, {max(4.0, abs(height)):.2f}, {radius*2:.2f}), Enum.Material.Air)\n"
+            + f"Terrain:FillBlock(cf * CFrame.new(0, -2, 0), Vector3.new({radius*2:.2f}, 4, {radius*2:.2f}), Enum.Material.{mat})\n"
+            + 'return "@@GAS_JSON@@" .. HttpService:JSONEncode({ok = true, op = "flatten"}) .. "@@END_GAS_JSON@@"\n'
         )
     if op == "paint_biome":
         return (
-            "local Terrain = workspace.Terrain\n"
-            f"local r = Region3.new(Vector3.new({cx-radius:.2f}, {cy-12:.2f}, {cz-radius:.2f}), Vector3.new({cx+radius:.2f}, {cy+12:.2f}, {cz+radius:.2f})):ExpandToGrid(4)\n"
-            f"Terrain:ReplaceMaterial(r, 4, Enum.Material.Grass, Enum.Material.{mat})\n"
-            f"Terrain:ReplaceMaterial(r, 4, Enum.Material.Ground, Enum.Material.{mat})\n"
-            f'return {{ok = true, op = "paint_biome", material = "{mat}"}}\n'
+            hdr
+            + f"local r = Region3.new(Vector3.new({cx-radius:.2f}, {cy-12:.2f}, {cz-radius:.2f}), Vector3.new({cx+radius:.2f}, {cy+12:.2f}, {cz+radius:.2f})):ExpandToGrid(4)\n"
+            + f"Terrain:ReplaceMaterial(r, 4, Enum.Material.Grass, Enum.Material.{mat})\n"
+            + f"Terrain:ReplaceMaterial(r, 4, Enum.Material.Ground, Enum.Material.{mat})\n"
+            + f'return "@@GAS_JSON@@" .. HttpService:JSONEncode({{ok = true, op = "paint_biome", material = "{mat}"}}) .. "@@END_GAS_JSON@@"\n'
         )
     if op == "smooth":
         return (
-            "local Terrain = workspace.Terrain\n"
-            f"local r = Region3.new(Vector3.new({cx-radius:.2f}, {cy-abs(height):.2f}, {cz-radius:.2f}), Vector3.new({cx+radius:.2f}, {cy+abs(height):.2f}, {cz+radius:.2f})):ExpandToGrid(4)\n"
-            "local ok, mats, occs = pcall(function() return Terrain:ReadVoxels(r, 4) end)\n"
-            'if not ok then return {ok = false, op = "smooth", error = "read_voxels_failed"} end\n'
-            "local sz = occs.Size\n"
-            "for x = 2, sz.X - 1 do for y = 2, sz.Y - 1 do for z = 2, sz.Z - 1 do\n"
-            "  occs[x][y][z] = (occs[x][y][z] * 2 + occs[x-1][y][z] + occs[x+1][y][z] + occs[x][y][z-1] + occs[x][y][z+1]) / 6\n"
-            "end end end\n"
-            "Terrain:WriteVoxels(r, 4, mats, occs)\n"
-            'return {ok = true, op = "smooth"}\n'
+            hdr
+            + f"local r = Region3.new(Vector3.new({cx-radius:.2f}, {cy-abs(height):.2f}, {cz-radius:.2f}), Vector3.new({cx+radius:.2f}, {cy+abs(height):.2f}, {cz+radius:.2f})):ExpandToGrid(4)\n"
+            + "local ok, mats, occs = pcall(function() return Terrain:ReadVoxels(r, 4) end)\n"
+            + 'if not ok then return "@@GAS_JSON@@" .. HttpService:JSONEncode({ok = false, op = "smooth", error = "read_voxels_failed"}) .. "@@END_GAS_JSON@@" end\n'
+            + "local sz = occs.Size\n"
+            + "local nextOccs = {}\n"
+            + "for x = 2, sz.X - 1 do nextOccs[x] = {}\n"
+            + "  for y = 2, sz.Y - 1 do nextOccs[x][y] = {}\n"
+            + "    for z = 2, sz.Z - 1 do\n"
+            + "      nextOccs[x][y][z] = (occs[x][y][z] * 2 + occs[x-1][y][z] + occs[x+1][y][z] + occs[x][y][z-1] + occs[x][y][z+1]) / 6\n"
+            + "    end\n"
+            + "  end\n"
+            + "end\n"
+            + "for x = 2, sz.X - 1 do for y = 2, sz.Y - 1 do for z = 2, sz.Z - 1 do occs[x][y][z] = nextOccs[x][y][z] end end end\n"
+            + "Terrain:WriteVoxels(r, 4, mats, occs)\n"
+            + 'return "@@GAS_JSON@@" .. HttpService:JSONEncode({ok = true, op = "smooth"}) .. "@@END_GAS_JSON@@"\n'
         )
     if op == "lower":
         target_y = (cy + abs(height) * 0.3) if (revert and orig_op == "raise") else cy
         return (
-            "local Terrain = workspace.Terrain\n"
-            f"Terrain:FillBall(Vector3.new({cx:.2f}, {target_y:.2f}, {cz:.2f}), {radius:.2f}, Enum.Material.Air)\n"
-            'return {ok = true, op = "lower"}\n'
+            hdr
+            + f"Terrain:FillBall(Vector3.new({cx:.2f}, {target_y:.2f}, {cz:.2f}), {radius:.2f}, Enum.Material.Air)\n"
+            + 'return "@@GAS_JSON@@" .. HttpService:JSONEncode({ok = true, op = "lower"}) .. "@@END_GAS_JSON@@"\n'
         )
     target_y = cy if (revert and orig_op == "lower") else (cy + abs(height) * 0.3)
     return (
-        "local Terrain = workspace.Terrain\n"
-        f"Terrain:FillBall(Vector3.new({cx:.2f}, {target_y:.2f}, {cz:.2f}), {radius:.2f}, Enum.Material.{mat})\n"
-        f'return {{ok = true, op = "{op}", material = "{mat}"}}\n'
+        hdr
+        + f"Terrain:FillBall(Vector3.new({cx:.2f}, {target_y:.2f}, {cz:.2f}), {radius:.2f}, Enum.Material.{mat})\n"
+        + f'return "@@GAS_JSON@@" .. HttpService:JSONEncode({{ok = true, op = "{op}", material = "{mat}"}}) .. "@@END_GAS_JSON@@"\n'
     )
 
 
@@ -1395,6 +1539,7 @@ def build_apply_atmosphere_luau(preset: dict[str, Any]) -> str:
     fc = preset.get("fogColor") or [196, 218, 240]
     gs = "true" if preset.get("globalShadows", True) else "false"
     return (
+        'local HttpService = game:GetService("HttpService")\n'
         'local Lighting = game:GetService("Lighting")\n'
         f"Lighting.ClockTime = {float(preset.get('clockTime', 14.0)):.2f}\n"
         f"Lighting.Brightness = {float(preset.get('brightness', 2.0)):.2f}\n"
@@ -1405,7 +1550,7 @@ def build_apply_atmosphere_luau(preset: dict[str, Any]) -> str:
         'local atmo = Lighting:FindFirstChildOfClass("Atmosphere") or Instance.new("Atmosphere", Lighting)\n'
         f"atmo.Density = {float(preset.get('fogDensity', 0.25)):.3f}\n"
         f"atmo.Color = Color3.fromRGB({int(fc[0])}, {int(fc[1])}, {int(fc[2])})\n"
-        f'return {{ok = true, preset = "{preset.get("id", "custom")}"}}\n'
+        f'return "@@GAS_JSON@@" .. HttpService:JSONEncode({{ok = true, preset = "{preset.get("id", "custom")}"}}) .. "@@END_GAS_JSON@@"\n'
     )
 
 
@@ -1458,6 +1603,32 @@ async def _map_engine_sculpt_terrain(
     if bridge is not None:
         sid, _err = await self._require_studio(bridge, "")
         if sid:
+            # Capture lossless RLE Terrain:ReadVoxels snapshot before mutating terrain
+            rmin, rmax, voxel_count = _terrain_op_region(rec)
+            if voxel_count <= TERRAIN_SNAPSHOT_MAX_VOXELS:
+                try:
+                    snap_res = await bridge.execute_luau(
+                        build_read_terrain_voxels_luau(rmin, rmax),
+                        studio_id=sid,
+                        timeout=12.0,
+                    )
+                    if (
+                        isinstance(snap_res, dict)
+                        and snap_res.get("ok") is True
+                        and isinstance(snap_res.get("runs"), list)
+                        and isinstance(snap_res.get("palette"), list)
+                    ):
+                        rec["voxelSnapshot"] = {
+                            "min": snap_res.get("min") or rmin,
+                            "max": snap_res.get("max") or rmax,
+                            "size": snap_res.get("size") or [1, 1, 1],
+                            "resolution": int(snap_res.get("resolution") or 4),
+                            "palette": snap_res["palette"],
+                            "runs": snap_res["runs"],
+                        }
+                        rec["reversible"] = True
+                except Exception:
+                    rec["reversible"] = False
             res = await bridge.execute_luau(luau, studio_id=sid, timeout=12.0)
             studio_applied = bool(isinstance(res, dict) and res.get("ok") is True)
             if studio_applied:
@@ -1466,6 +1637,8 @@ async def _map_engine_sculpt_terrain(
                 rec["status"] = "committed"
             else:
                 rec["status"] = "failed"
+                rec.pop("voxelSnapshot", None)
+                rec["reversible"] = False
                 err_msg = str((res or {}).get("error") or "实机地形雕刻失败")
                 self._state = self._load()
                 self._state.setdefault("terrainHistory", []).append(rec)
@@ -1476,7 +1649,8 @@ async def _map_engine_sculpt_terrain(
     self._state = self._load()
     self._state.setdefault("terrainHistory", []).append(rec)
     self._save()
-    return {"ok": True, "terrainOp": rec, "studioApplied": studio_applied, "luau": luau}
+    public_rec = {k: v for k, v in rec.items() if k != "voxelSnapshot"}
+    return {"ok": True, "terrainOp": public_rec, "studioApplied": studio_applied, "luau": luau}
 
 
 async def _map_engine_undo_terrain(
@@ -1521,20 +1695,20 @@ async def _map_engine_undo_terrain(
             "studioApplied": False,
             "error": f"地形操作 {target.get('op')} 缺少体素快照，已阻止不安全的实机撤销。",
         }
-    luau = build_terrain_sculpt_luau(target, revert=True)
-    res = await bridge.execute_luau(luau, studio_id=sid, timeout=12.0)
+    luau = build_write_terrain_voxels_luau(target["voxelSnapshot"])
+    res = await bridge.execute_luau(luau, studio_id=sid, timeout=15.0)
     studio_applied = bool(isinstance(res, dict) and res.get("ok") is True)
     if not studio_applied:
         return {
             "ok": False,
             "opId": target["opId"],
             "studioApplied": False,
-            "error": "实机地形撤销失败，未修改本地记录状态。",
+            "error": "实机地形体素快照恢复失败，未修改本地记录状态。",
         }
     target["status"] = "undone"
     target["undoneAt"] = int(time.time())
     self._save()
-    return {"ok": True, "opId": target["opId"], "status": "undone", "studioApplied": True}
+    return {"ok": True, "opId": target["opId"], "status": "undone", "studioApplied": True, "restoredViaSnapshot": True}
 
 
 def _map_engine_validate_spatial_layout(
@@ -1711,11 +1885,14 @@ async def _map_engine_undo_batches(
             self._state = self._load()
             b = self._find_batch(bid)
             if b and b.get("status") != "undone":
-                b["status"] = "undone"
-                b["undoneAt"] = int(time.time())
-                self._state.setdefault("redoStack", []).append(bid)
-                self._save()
-                res = {"ok": True, "status": "undone", "batchId": bid, "offline": True}
+                if b.get("studioId"):
+                    res = {"ok": False, "status": "offline_disconnected", "batchId": bid, "error": "Studio 未连接，无法撤销已写入实机的批次。"}
+                else:
+                    b["status"] = "undone"
+                    b["undoneAt"] = int(time.time())
+                    self._state.setdefault("redoStack", []).append(bid)
+                    self._save()
+                    res = {"ok": True, "status": "undone", "batchId": bid, "offline": True}
             else:
                 res = {"ok": False, "status": "none", "batchId": bid}
         else:
@@ -1796,6 +1973,9 @@ async def _map_engine_redo_last_batch(self: MapEditorEngine, bridge: Any) -> dic
         objs_map = rb.get("objects") if isinstance(rb, dict) and rb.get("ok") else None
         if not isinstance(objs_map, dict) or any(oid not in objs_map for oid in oids):
             return {"ok": False, "batchId": bid, "status": "unverified", "error": "重做后实机回读未通过，已保留重做记录。", "studioApplied": False}
+        committed = b.setdefault("committedObjects", {})
+        for oid in oids:
+            committed[oid] = objs_map[oid]
     stack.pop()
     b["status"] = "committed" if (bridge is None or studio_applied) else "undone"
     b.pop("undoneAt", None)

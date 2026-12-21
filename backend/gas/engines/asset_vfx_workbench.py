@@ -128,7 +128,12 @@ for _,job in ipairs(jobs) do
     local updatedWithParts = false
     if type(d.parts) == "table" and #d.parts > 0 and obj:IsA("Model") then
         updatedWithParts = true
-        local baseCF = CFrame.new(cf.Position)
+        local okBB, bcf, bsz = pcall(function() return obj:GetBoundingBox() end)
+        local basePos = (okBB and bcf and bsz) and Vector3.new(bcf.Position.X, bcf.Position.Y - bsz.Y * 0.5, bcf.Position.Z) or cf.Position
+        local _, yaw, _ = cf:ToOrientation()
+        local attrYaw = obj:GetAttribute("GameCraftBaseRotY")
+        local baseYaw = (type(attrYaw) == "number") and math.rad(attrYaw) or yaw
+        local baseCF = CFrame.new(basePos) * CFrame.Angles(0, baseYaw, 0)
         local keepNames = {}
         local existing = {}
         for _, child in ipairs(obj:GetChildren()) do
@@ -158,6 +163,11 @@ for _,job in ipairs(jobs) do
             local pw = math.max(0.05, tonumber(pSz[1]) or 1)
             local ph = math.max(0.05, tonumber(pSz[2]) or 1)
             local pd = math.max(0.05, tonumber(pSz[3]) or 1)
+            if shp ~= "cone" then
+                local oldMesh = part:FindFirstChildOfClass("SpecialMesh")
+                if oldMesh and part:GetAttribute("GameCraftShape") == "cone" then oldMesh:Destroy() end
+                if part:GetAttribute("GameCraftShape") == "cone" then part:SetAttribute("GameCraftShape", nil) end
+            end
             if shp == "ball" then
                 if part:IsA("Part") then part.Shape = Enum.PartType.Ball end
                 part.Size = Vector3.new(pw, ph, pd)

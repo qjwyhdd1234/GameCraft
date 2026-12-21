@@ -62,7 +62,7 @@ function makeFetchMock(captured: CapturedCall[]) {
         ok: true,
         draft: { draftId: "tree-1", versionId: "ver_tree_1", name: "ParametricPine", proceduralType: "tree" },
         recipe: { species: "pine", trunkHeight: 9.5, trunkRadius: 0.48, trunkCurve: 0.18, lodLevel: 0, seed: 42 },
-        activeLod: { level: 0, label: "LOD0", estimatedTris: 2000, robloxCompliant: true, strategy: "full" },
+        activeLod: { level: 0, label: "LOD0", estimatedTris: 2000, actualPreviewTris: 444, robloxCompliant: true, strategy: "full" },
         parts: [{ name: "Trunk", shape: "cylinder", pos: [0, 4, 0], size: [0.8, 8, 0.8], color: "#5c4033" }],
         sockets: [{ name: "Socket_Canopy", offset: [0, 6, 0] }],
       });
@@ -201,5 +201,75 @@ describe("CreatorWorkbenchPane 5595520 Re-Audit Behavioral Baseline (P0-01 / P2-
       staleWrites,
       `Re-pulled lamp submitted stale tree-1 draft on selected_references: ${JSON.stringify(staleWrites)}`
     ).toHaveLength(0);
+  });
+
+  it("v0.10.5 P1-08: displays actualPreviewTris instead of inflated estimatedTris", async () => {
+    const agentRef = React.createRef<any>();
+    render(
+      <CreatorWorkbenchPane
+        tab="workbench"
+        project="project-A"
+        session="sess-1"
+        pick={null}
+        connected={true}
+        live={false}
+        onLive={() => {}}
+        onTabChange={() => {}}
+        agentRef={agentRef}
+        onClose={() => {}}
+      />
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "森林树" }));
+    await waitFor(() => expect(captured.some((c) => c.url.includes("/tree/configure"))).toBe(true));
+    await waitFor(() => expect(screen.getByText(/预览 444 面/)).toBeTruthy());
+  });
+
+  it("v0.10.5 P1-05: treeUpdating disables promote/writeback while in-flight and recovers cleanly on error", async () => {
+    let rejectTree!: (e: any) => void;
+    let firstTree = true;
+    const baseMock = makeFetchMock(captured);
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes("/api/workbench/assets/tree/configure") && !firstTree) {
+        return new Promise<Response>((_, rej) => {
+          rejectTree = rej;
+        });
+      }
+      if (url.includes("/api/workbench/assets/tree/configure")) {
+        firstTree = false;
+      }
+      return baseMock(input, init);
+    }) as any;
+
+    const agentRef = React.createRef<any>();
+    render(
+      <CreatorWorkbenchPane
+        tab="workbench"
+        project="project-A"
+        session="sess-1"
+        pick={null}
+        connected={true}
+        live={false}
+        onLive={() => {}}
+        onTabChange={() => {}}
+        agentRef={agentRef}
+        onClose={() => {}}
+      />
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "森林树" }));
+    await waitFor(() => expect(screen.getByText(/预览 444 面/)).toBeTruthy());
+
+    // Trigger a second tree update (species switch or LOD) that hangs then fails
+    const lodBtn = screen.getByRole("button", { name: "LOD2" });
+    fireEvent.click(lodBtn);
+
+    const promoteBtn = screen.getByRole("button", { name: "入库投放地图" });
+    await waitFor(() => expect(promoteBtn.hasAttribute("disabled")).toBe(true));
+
+    // Reject the in-flight request -> buttons MUST recover (not stay stuck disabled)
+    rejectTree(new Error("network_error"));
+    await waitFor(() => expect(promoteBtn.hasAttribute("disabled")).toBe(false));
   });
 });

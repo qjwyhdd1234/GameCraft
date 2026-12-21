@@ -134,6 +134,20 @@ class RecordingStudio:
                 })
             return {"ok": True, "replaced": replaced, "blocked": [], "missing": []}
 
+        # Terrain ReadVoxels RLE snapshot
+        if "Terrain:ReadVoxels(r, 4)" in script and "palette = palette" in script:
+            return {
+                "ok": True,
+                "min": [-20, -20, -20],
+                "max": [20, 20, 20],
+                "size": [10, 10, 10],
+                "resolution": 4,
+                "palette": ["Air", "Grass"],
+                "runs": [[1, 0, 500], [2, 1000, 500]],
+            }
+        # Terrain WriteVoxels snapshot restore
+        if "Terrain:WriteVoxels(r, 4, mats, occs)" in script and "restored = true" in script:
+            return {"ok": True, "restored": True, "size": [10, 10, 10]}
         return {"ok": True}
 
 
@@ -366,13 +380,72 @@ class TestAuditF2b3f74V0105(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("frozenInstances", b)
             self.assertNotIn("frozenItems", b)
 
-    async def test_p1_07_terrain_ops_honestly_report_non_reversible(self) -> None:
+    async def test_p1_07_terrain_voxel_snapshot_undo_and_protocol(self) -> None:
+        from gas.engines.map_editor import (
+            build_apply_atmosphere_luau,
+            build_place_map_batch_luau,
+            build_terrain_sculpt_luau,
+        )
         bridge = RecordingStudio("studio-A")
         me = workbench_service(MapEditorEngine, self.data_dir)
+        # 1. Normal brush ops capture RLE voxelSnapshot -> reversible=True -> undo restores via WriteVoxels
         for op in ("raise", "lower", "paint_biome", "flatten", "smooth", "carve_path"):
             res = await me.sculpt_terrain(bridge, op=op, center=[0, 0, 0], radius=10, height=4, material="Rock")
             self.assertTrue(res["ok"])
-            self.assertFalse(res["terrainOp"]["reversible"], f"{op} must report reversible=False without voxelSnapshot")
+            self.assertTrue(res["terrainOp"]["reversible"], f"{op} should be reversible when voxelSnapshot is captured")
+            self.assertNotIn("voxelSnapshot", res["terrainOp"])
+            self.assertIn("@@GAS_JSON@@", res["luau"])
+            undo = await me.undo_terrain_op(bridge, res["terrainOp"]["opId"])
+            self.assertTrue(undo["ok"], undo)
+            self.assertTrue(undo.get("restoredViaSnapshot"))
+
+        # 2. Oversized region skips snapshot -> honestly reports reversible=False and blocks unsafe undo
+        big = await me.sculpt_terrain(bridge, op="flatten", center=[0, 0, 0], radius=180, height=20, material="Rock")
+        self.assertTrue(big["ok"])
+        self.assertFalse(big["terrainOp"]["reversible"])
+        big_undo = await me.undo_terrain_op(bridge, big["terrainOp"]["opId"])
+        self.assertFalse(big_undo["ok"])
+        self.assertIn("缺少体素快照", big_undo["error"])
+
+        # 3. snapshot_state strips voxelSnapshot from terrainHistory
+        snap = me.snapshot_state()
+        for t in snap["terrainHistory"]:
+            self.assertNotIn("voxelSnapshot", t)
+
+        # 4. Atmosphere & terrain Luau protocol + carve_path zero-length guard + smooth double-buffer
+        atmo_luau = build_apply_atmosphere_luau({"id": "rainy_night"})
+        self.assertIn("@@GAS_JSON@@", atmo_luau)
+        carve_luau = build_terrain_sculpt_luau({"op": "carve_path", "points": [[0, 0], [0, 0], [10, 0]]})
+        self.assertIn("Magnitude >= 0.001", carve_luau)
+        smooth_luau = build_terrain_sculpt_luau({"op": "smooth", "radius": 8, "height": 4})
+        self.assertIn("nextOccs", smooth_luau)
+
+        # 5. Placed multi-part models tag GameCraftManaged + GameCraftBaseRotY; replace_in_place preserves base & yaw
+        place_luau = build_place_map_batch_luau([{"objectId": "o1", "assetId": "t1", "pos": [0, 0, 0], "rotY": 45, "parts": [{"name": "Trunk", "shape": "cylinder", "size": [1, 6, 1], "pos": [0, 3, 0]}]}])
+        self.assertIn('GameCraftManaged', place_luau)
+        self.assertIn('GameCraftBaseRotY', place_luau)
+        rep_luau = build_replace_in_place_luau(
+            target_object_ids=["o1"],
+            asset_name="t1",
+            asset_version_id="v2",
+            dimensions=[4, 8, 4],
+            parts=[{"name": "Trunk", "shape": "block", "size": [1, 8, 1], "pos": [0, 4, 0]}],
+        )
+        self.assertIn("GetBoundingBox", rep_luau)
+        self.assertIn("GameCraftBaseRotY", rep_luau)
+        self.assertIn("oldMesh:Destroy()", rep_luau)
+
+    async def test_p1_10_offline_undo_batches_refuses_studio_committed_batch(self) -> None:
+        bridge = RecordingStudio("studio-A")
+        me = workbench_service(MapEditorEngine, self.data_dir)
+        res = await me.scatter_region(
+            bridge, studio_id="studio-A", region=[-20, -20, 20, 20],
+            asset_ids=["camp_pine_tree"], max_items=1, min_spacing=6, seed=5,
+        )
+        self.assertTrue(res["ok"])
+        off = await me.undo_batches(None, batch_ids=[res["batchId"]])
+        self.assertFalse(off["ok"])
+        self.assertEqual(off["results"][0]["status"], "offline_disconnected")
 
     async def test_p1_08_actual_preview_tris_used_in_promote_and_scatter(self) -> None:
         awb = workbench_service(AssetWorkbenchManager, self.data_dir)

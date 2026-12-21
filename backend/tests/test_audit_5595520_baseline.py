@@ -66,7 +66,7 @@ class SwitchableStudioDouble:
 
     async def execute_luau(self, script: str, studio_id: str = "", timeout: float = 10.0) -> dict[str, Any]:
         effective_studio = studio_id or self.studio_id or ""
-        is_read = "objects=found" in script
+        is_read = "objects=found" in script or ("Terrain:ReadVoxels(r, 4)" in script and "palette = palette" in script)
         kind = "read" if is_read else "write"
         self.calls.append({"studio_id": effective_studio, "kind": kind, "script": script})
         self.destinations.append((effective_studio, kind))
