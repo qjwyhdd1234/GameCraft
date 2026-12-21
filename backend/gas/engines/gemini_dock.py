@@ -70,8 +70,11 @@ def find_native_browser() -> tuple[str, str]:
             ("Microsoft Edge", Path(pf) / "Microsoft" / "Edge" / "Application" / "msedge.exe"),
         ]
         for label, p in candidates:
-            if p.is_file():
-                return label, str(p)
+            try:
+                if p.is_file():
+                    return label, str(p)
+            except OSError:
+                continue
         for label, name in (("Google Chrome", "chrome"), ("Microsoft Edge", "msedge")):
             found = shutil.which(name)
             if found:
@@ -83,8 +86,11 @@ def find_native_browser() -> tuple[str, str]:
             ("Google Chrome", Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")),
             ("Microsoft Edge", Path("/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge")),
         ):
-            if p.is_file():
-                return label, str(p)
+            try:
+                if p.is_file():
+                    return label, str(p)
+            except OSError:
+                continue
         return "", ""
 
     for label, name in (("Google Chrome", "google-chrome"), ("Chromium", "chromium"), ("Microsoft Edge", "microsoft-edge")):
