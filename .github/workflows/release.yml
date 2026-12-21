@@ -1,0 +1,229 @@
+name: Release GameCraft (macOS Apple Silicon + Windows x64)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: 'Release tag name (e.g. v0.10.3)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos-arm64:
+    runs-on: macos-15
+    timeout-minutes: 40
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Build frontend
+        run: |
+          npm --prefix frontend ci
+          npm --prefix frontend run build
+
+      - name: Download MobileSAM ONNX weights
+        run: |
+          mkdir -p models/mobilesam
+          curl -fSL "https://huggingface.co/Acly/MobileSAM/resolve/main/mobile_sam_image_encoder.onnx" \
+            -o models/mobilesam/mobile_sam_image_encoder.onnx
+          curl -fSL "https://huggingface.co/Acly/MobileSAM/resolve/main/sam_mask_decoder_multi.onnx" \
+            -o models/mobilesam/sam_mask_decoder_multi.onnx
+
+      - name: Build native GameCraft.app, .dmg and .zip
+        run: |
+          chmod +x macos/build_mac_app.sh
+          bash macos/build_mac_app.sh
+          VER="$(python3 -c 'import json; print(json.load(open("version.json", encoding="utf-8"))["version"])')"
+          ARCH="$(uname -m)"
+          cp -f "dist/GameCraft-macOS-${ARCH}.dmg" "dist/GameCraft-${VER}-macOS-${ARCH}.dmg"
+          ditto -c -k --sequesterRsrc --keepParent "dist/GameCraft.app" "dist/GameCraft-${VER}-macOS-${ARCH}.zip"
+          ls -lh "dist/GameCraft-${VER}-macOS-${ARCH}.dmg" "dist/GameCraft-${VER}-macOS-${ARCH}.zip"
+
+      - name: Upload macOS ARM64 release assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-macos-arm64
+          path: |
+            dist/GameCraft-*-macOS-*.dmg
+            dist/GameCraft-*-macOS-*.zip
+          retention-days: 30
+
+  build-windows-x64:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Build frontend
+        run: |
+          npm --prefix frontend ci
+          npm --prefix frontend run build
+
+      - name: Install Python dependencies & PyInstaller
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip wheel setuptools
+          pip install -e ./backend "pyinstaller>=6.10"
+          try { pip install sherpa-onnx } catch { Write-Host "sherpa-onnx optional install skipped" }
+
+      - name: Download MobileSAM ONNX weights
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "models/mobilesam" | Out-Null
+          Invoke-WebRequest -Uri "https://huggingface.co/Acly/MobileSAM/resolve/main/mobile_sam_image_encoder.onnx" -OutFile "models/mobilesam/mobile_sam_image_encoder.onnx"
+          Invoke-WebRequest -Uri "https://huggingface.co/Acly/MobileSAM/resolve/main/sam_mask_decoder_multi.onnx" -OutFile "models/mobilesam/sam_mask_decoder_multi.onnx"
+
+      - name: Build Windows GameCraft.exe & zip
+        shell: pwsh
+        run: |
+          $ver = python -c 'import json; print(json.load(open("version.json", encoding="utf-8"))["version"])'
+          $argsList = @(
+            "-m", "PyInstaller",
+            "--noconfirm",
+            "--clean",
+            "--windowed",
+            "--onedir",
+            "--name", "GameCraft",
+            "--paths", "backend",
+            "--icon", "assets/gamecraft_app.ico",
+            "--add-data", "frontend/dist;frontend/dist",
+            "--add-data", "knowledge;knowledge",
+            "--add-data", "assets;assets",
+            "--add-data", "version.json;.",
+            "--add-data", "evolution/agent_runtime_policy.json;evolution",
+            "--add-data", "models/mobilesam;models/mobilesam",
+            "--collect-all", "onnxruntime",
+            "--collect-all", "certifi",
+            "--collect-submodules", "webview",
+            "--collect-submodules", "mcp.client",
+            "--collect-submodules", "mcp.shared",
+            "--collect-submodules", "uvicorn",
+            "--collect-submodules", "websockets",
+            "--hidden-import", "socksio",
+            "--hidden-import", "multipart",
+            "--hidden-import", "cv2",
+            "--hidden-import", "PIL",
+            "--hidden-import", "sqlite3",
+            "--hidden-import", "edge_tts",
+            "--hidden-import", "gas.voice_mcp_stdio",
+            "--hidden-import", "gas.engines.voice_adapter",
+            "--hidden-import", "gas.engines.voice_intent_engine",
+            "--hidden-import", "gas.engines.voice_realtime",
+            "--hidden-import", "gas.engines.cockpit_tools",
+            "--hidden-import", "gas.engines.open_cloud",
+            "--hidden-import", "gas.engines.viewport_stream",
+            "--hidden-import", "gas.engines.evolution_watchdog",
+            "--hidden-import", "gas.engines.local_fleet",
+            "--hidden-import", "gas.engines.control_plane",
+            "--hidden-import", "gas.engines.evolution_runner",
+            "--hidden-import", "gas.engines.overlay_loader",
+            "--hidden-import", "gas.engines.base_upgrader",
+            "--hidden-import", "gas.engines.scene_transaction",
+            "--hidden-import", "gas.engines.map_editor",
+            "--hidden-import", "gas.engines.playable_template",
+            "--hidden-import", "gas.engines.asset_vfx_workbench",
+            "--hidden-import", "gas.engines.multi_engine_adapter",
+            "--hidden-import", "gas.engines.adaptive_builder",
+            "--hidden-import", "gas.agent.creator_workbench_tools",
+            "--hidden-import", "gas.agent.editor_tasks",
+            "--hidden-import", "gas.agent.model_strength",
+            "--exclude-module", "mcp.cli",
+            "--exclude-module", "typer",
+            "--exclude-module", "pytest",
+            "--exclude-module", "tkinter"
+          )
+          $hasSherpa = python -c "import importlib.util; print('1' if importlib.util.find_spec('sherpa_onnx') else '0')"
+          if ($hasSherpa -eq "1") {
+            $argsList += @("--collect-all", "sherpa_onnx")
+          }
+          $argsList += "dreamcraft_entry.py"
+          & python @argsList
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $zipPath = "dist/GameCraft-$ver-win64.zip"
+          if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
+          Compress-Archive -Path "dist/GameCraft" -DestinationPath $zipPath -CompressionLevel Optimal
+          Get-Item $zipPath | Select-Object Name, Length
+
+      - name: Upload Windows x64 release asset
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows-x64
+          path: dist/GameCraft-*-win64.zip
+          retention-days: 30
+
+  publish-release:
+    needs: [build-macos-arm64, build-windows-x64]
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v') || inputs.tag_name != ''
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download built release assets
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Prepare release notes
+        id: meta
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          else
+            TAG="${{ inputs.tag_name }}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          python3 - <<'PY'
+          import json
+          data = json.load(open("version.json", encoding="utf-8"))
+          notes = data.get("notes", "")
+          ver = data.get("version", "")
+          body = f"""## GameCraft {ver}
+
+{notes}
+
+### 安装包说明
+- **macOS (Apple Silicon M1–M4)**：`GameCraft-{ver}-macOS-arm64.dmg`（或 `GameCraft-{ver}-macOS-arm64.zip` 解压直接拖入「应用程序」）
+- **Windows (x64)**：`GameCraft-{ver}-win64.zip`（解压后运行 `GameCraft/GameCraft.exe`）
+"""
+          open("RELEASE_NOTES.md", "w", encoding="utf-8").write(body)
+          PY
+          ls -lh release-assets/
+
+      - name: Publish GitHub Release (macOS + Windows)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: GameCraft ${{ steps.meta.outputs.tag }}
+          body_path: RELEASE_NOTES.md
+          files: |
+            release-assets/*

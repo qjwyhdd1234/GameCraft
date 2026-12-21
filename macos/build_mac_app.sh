@@ -201,6 +201,8 @@ fi
   --hidden-import gas.engines.multi_engine_adapter \
   --hidden-import gas.engines.adaptive_builder \
   --hidden-import gas.agent.creator_workbench_tools \
+  --hidden-import gas.agent.editor_tasks \
+  --hidden-import gas.agent.model_strength \
   --hidden-import Quartz \
   --hidden-import edge_tts \
   --exclude-module mcp.cli \
