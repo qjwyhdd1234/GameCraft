@@ -1500,6 +1500,7 @@ class VoiceAdapterEngine:
                     locked_objects=locked_objects,
                     is_local_ui_action=True,
                 )
+                await self._emit_ui({"type": "voice_intent_resolution", "resolution": intent_res})
                 ui_res.setdefault("data", {})["intentResolution"] = intent_res
                 return ui_res
         stage = None
@@ -1566,6 +1567,7 @@ class VoiceAdapterEngine:
             must_preserve=must_preserve,
             locked_objects=locked_objects,
         )
+        await self._emit_ui({"type": "voice_intent_resolution", "resolution": intent_res})
         return await self._dispatch_or_gate(
             instruction=instruction,
             domain=domain,
@@ -1657,6 +1659,7 @@ class VoiceAdapterEngine:
                 "_instruction": instruction,
                 "_stage": stage,
                 "_adjustJob": adjust_job,
+                "intentResolution": intent_resolution,
                 "_context": [str(proj["id"]), str(sid)],
                 "_intentResolution": intent_resolution,
             }

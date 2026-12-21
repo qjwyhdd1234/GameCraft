@@ -61,6 +61,7 @@ import type {
   EffortLevel,
   EngineConfig,
   GenexState,
+  IntentResolution,
   LiveToolItem,
   MapDirectorState,
   McpGatewayStatus,
@@ -314,6 +315,8 @@ export default function App() {
   const [liveGate, setLiveGate] = useState<{ status: string; kind: string; detail: string } | null>(null);
   const [liveCritic, setLiveCritic] = useState<{ score?: number; pass?: boolean; summary?: string } | null>(null);
   const [liveSteers, setLiveSteers] = useState<string[]>([]);
+  const [liveIntentResolution, setLiveIntentResolution] = useState<IntentResolution | null>(null);
+  const [voiceIntentResolution, setVoiceIntentResolution] = useState<IntentResolution | null>(null);
   const [workflowRefreshTick, setWorkflowRefreshTick] = useState(0);
   const [queuedPrompts, setQueuedPrompts] = useState<string[]>([]);
 
@@ -446,7 +449,12 @@ export default function App() {
               setCreatorTab("map");
               window.dispatchEvent(new Event("gamecraft-map-updated"));
             }
+          } else if (ev.type === "voice_intent_resolution" && ev.resolution) {
+            setVoiceIntentResolution(ev.resolution as IntentResolution);
           } else if (ev.type === "voice_approval" && ev.approval) {
+            if (ev.approval.intentResolution) {
+              setVoiceIntentResolution(ev.approval.intentResolution as IntentResolution);
+            }
             showToast(`🎙 待确认：${ev.approval.title}（${ev.approval.allowVoiceConfirm === false ? "请在灵动岛点击放行" : "可口头说“确认执行”或点灵动岛放行"}）`);
           } else if (ev.type === "voice_human_action" && ev.humanAction) {
             showToast(`🎙 等待手操：${ev.humanAction.prompt}`);
@@ -1404,7 +1412,9 @@ export default function App() {
       try {
         const data = JSON.parse(ev.data);
         const curPid = activeProjectIdRef.current;
-        if (data.type === "status") {
+        if (data.type === "intent_resolution" && data.resolution) {
+          setLiveIntentResolution(data.resolution as IntentResolution);
+        } else if (data.type === "status") {
           setLiveStatus(data.text || "");
         } else if (data.type === "thinking") {
           if (data.delta) {
@@ -1791,6 +1801,9 @@ export default function App() {
           throw new Error(res?.detail || `HTTP ${resp.status}`);
         }
         if (op.cancelled) return;
+        if (res.intentResolution) {
+          setLiveIntentResolution(res.intentResolution as IntentResolution);
+        }
         if (res.snapshot && activeProjectIdRef.current === reqProjectId) {
           setSnapshots((prev) => [res.snapshot, ...prev.filter((s) => s.id !== res.snapshot.id)]);
           setActiveSnapshot(res.snapshot);
@@ -2454,6 +2467,27 @@ export default function App() {
             voiceLiveStatus={voiceLiveStatus}
             voiceLiveSuggestion={voiceLiveSuggestion}
             nativeVoice={nativeVoice}
+            voiceIntentResolution={voiceIntentResolution}
+            onDismissVoiceIntent={() => setVoiceIntentResolution(null)}
+            onUndoLatestIntent={async () => {
+              const latestCp = [...messages]
+                .reverse()
+                .flatMap((m) => [...(m.tool_events || [])].reverse())
+                .find((e) => e.checkpoint_id)?.checkpoint_id;
+              if (latestCp) {
+                try {
+                  const r = await api.restoreCheckpoint(latestCp, { project_id: activeProjectId, restore_place: false });
+                  refreshWorkspaceAfterRestore();
+                  showToast(r.notes?.[0] || "已一键撤回本轮修改");
+                  return;
+                } catch (e: any) {
+                  showToast(`撤回失败：${e?.message || String(e)}`);
+                  return;
+                }
+              }
+              window.dispatchEvent(new CustomEvent("gamecraft-workbench-undo"));
+              showToast("已发送工作台撤回指令");
+            }}
             onUpdateVoiceLiveConfig={async (patch) => {
               try {
                 const next = await api.updateVoiceLiveConfig(patch);
@@ -3130,6 +3164,27 @@ export default function App() {
                 restorePickInViewport(pick, focused || [], true).catch(() => {});
               }}
               onStop={handleStopTurn}
+              liveIntentResolution={liveIntentResolution}
+              onDismissIntentResolution={() => setLiveIntentResolution(null)}
+              onUndoLatestIntent={async () => {
+                const latestCp = [...messages]
+                  .reverse()
+                  .flatMap((m) => [...(m.tool_events || [])].reverse())
+                  .find((e) => e.checkpoint_id)?.checkpoint_id;
+                if (latestCp) {
+                  try {
+                    const r = await api.restoreCheckpoint(latestCp, { project_id: activeProjectId, restore_place: false });
+                    refreshWorkspaceAfterRestore();
+                    showToast(r.notes?.[0] || "已一键撤回本轮修改");
+                    return;
+                  } catch (e: any) {
+                    showToast(`撤回失败：${e?.message || String(e)}`);
+                    return;
+                  }
+                }
+                window.dispatchEvent(new CustomEvent("gamecraft-workbench-undo"));
+                showToast("已发送工作台撤回指令");
+              }}
               onUndoCheckpoint={async (cpId) => {
                 try {
                   const res = await api.restoreCheckpoint(cpId, { project_id: activeProjectId, restore_place: false });

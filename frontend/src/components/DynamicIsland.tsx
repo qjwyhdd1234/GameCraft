@@ -37,6 +37,7 @@ import {
   X,
 } from "lucide-react";
 import type {
+  IntentResolution,
   McpGatewayStatus,
   NetworkProxyStatus,
   Snapshot,
@@ -53,6 +54,7 @@ import type {
 } from "../types";
 import type { NativeVoiceController } from "../hooks/useNativeVoice";
 import { GameCraftMark } from "./GameCraftMark";
+import { IntentResolutionBanner } from "./IntentResolutionBanner";
 
 export interface DynamicIslandProps {
   open: boolean;
@@ -80,6 +82,9 @@ export interface DynamicIslandProps {
   voiceLiveStatus?: VoiceLiveStatus | null;
   voiceLiveSuggestion?: VoiceLiveSuggestion | null;
   nativeVoice?: NativeVoiceController;
+  voiceIntentResolution?: IntentResolution | null;
+  onDismissVoiceIntent?: () => void;
+  onUndoLatestIntent?: () => void;
   onResolveVoiceApproval?: (approvalId: string, approved: boolean) => void;
   onCompleteVoiceHuman?: (actionId: string) => void;
   onSetVoicePolicy?: (policy: VoiceSafetyPolicy) => void;
@@ -182,6 +187,9 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
   voiceLiveStatus,
   voiceLiveSuggestion,
   nativeVoice,
+  voiceIntentResolution = null,
+  onDismissVoiceIntent,
+  onUndoLatestIntent,
   onResolveVoiceApproval,
   onCompleteVoiceHuman,
   onSetVoicePolicy,
@@ -858,29 +866,50 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
                         </div>
                       </div>
 
-                      {voicePendingApproval && (
-                        <div className="di-voice-alert">
-                          <div className="di-voice-alert-txt">
-                            <strong>待确认：{voicePendingApproval.title}</strong>
-                            <span>可口头说“确认执行”或点右侧放行（自动建备份）</span>
+                      {voicePendingApproval && (() => {
+                        const ir = voicePendingApproval.intentResolution;
+                        const isConflict = ir?.strategy === "confirm_constraint_conflict";
+                        const targets = (ir?.constraintConflicts || []).map((c) => c.target).filter(Boolean);
+                        return (
+                          <div className="di-voice-alert">
+                            <div className="di-voice-alert-txt">
+                              <strong>
+                                {isConflict ? "保护冲突：" : "待确认："}
+                                {voicePendingApproval.title}
+                              </strong>
+                              <span>
+                                {isConflict
+                                  ? `涉及受保护对象（${targets.join("、") || "保护约束"}），确认后将解除保护并自动建备份`
+                                  : "可口头说“确认执行”或点右侧放行（自动建备份）"}
+                              </span>
+                            </div>
+                            <div className="di-voice-alert-btns">
+                              <button
+                                type="button"
+                                className="ok"
+                                onClick={() => onResolveVoiceApproval?.(voicePendingApproval.id, true)}
+                              >
+                                <Check size={11} /> {isConflict ? "解除保护放行" : "放行"}
+                              </button>
+                              <button
+                                type="button"
+                                className="no"
+                                onClick={() => onResolveVoiceApproval?.(voicePendingApproval.id, false)}
+                              >
+                                {isConflict ? "保留取消" : "拒绝"}
+                              </button>
+                            </div>
                           </div>
-                          <div className="di-voice-alert-btns">
-                            <button
-                              type="button"
-                              className="ok"
-                              onClick={() => onResolveVoiceApproval?.(voicePendingApproval.id, true)}
-                            >
-                              <Check size={11} /> 放行
-                            </button>
-                            <button
-                              type="button"
-                              className="no"
-                              onClick={() => onResolveVoiceApproval?.(voicePendingApproval.id, false)}
-                            >
-                              拒绝
-                            </button>
-                          </div>
-                        </div>
+                        );
+                      })()}
+
+                      {!voicePendingApproval && voiceIntentResolution && (
+                        <IntentResolutionBanner
+                          resolution={voiceIntentResolution}
+                          variant="island"
+                          onUndo={() => onUndoLatestIntent?.()}
+                          onDismiss={onDismissVoiceIntent}
+                        />
                       )}
 
                       {voicePendingHuman && (

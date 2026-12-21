@@ -1188,6 +1188,42 @@ export interface VoiceProposal {
   updatedAt: number;
 }
 
+export interface IntentConstraintItem {
+  target: string;
+  kind: string;
+  raw: string;
+}
+
+export interface IntentConflictItem {
+  target: string;
+  source: string;
+  reason: string;
+}
+
+export interface IntentResolution {
+  ok: boolean;
+  strategy:
+    | "confirm_constraint_conflict"
+    | "confirm_high_risk"
+    | "execute_local_preview"
+    | "clarify_target"
+    | "execute_preview_with_assumption"
+    | "execute_with_checkpoint"
+    | string;
+  riskLevel: "low" | "medium" | "high" | string;
+  uncertainty: "clear" | "creative_open" | "target_ambiguous" | string;
+  errorClass: "creative_preview" | "deterministic_engineering" | string;
+  reversible: boolean;
+  undoMechanism: string;
+  activeEditor?: string;
+  selectedPart?: string;
+  targetResolved?: boolean;
+  extractedConstraints?: IntentConstraintItem[];
+  constraintConflicts?: IntentConflictItem[];
+  spokenPlan: string;
+  systemHint?: string;
+}
+
 export interface VoiceApprovalItem {
   id: string;
   title: string;
@@ -1198,6 +1234,7 @@ export interface VoiceApprovalItem {
   allowVoiceConfirm: boolean;
   status: "pending" | "approved" | "rejected" | string;
   createdAt: number;
+  intentResolution?: IntentResolution | null;
 }
 
 export interface VoiceHumanActionItem {

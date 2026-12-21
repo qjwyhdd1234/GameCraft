@@ -55,6 +55,7 @@ import type {
   ChatMessage,
   DecisionCardData,
   EffortLevel,
+  IntentResolution,
   LiveToolItem,
   ModelCatalogGroup,
   SearchFileItem,
@@ -67,6 +68,7 @@ import type {
   WorkflowSpeed,
   WorkflowStage,
 } from "../types";
+import { IntentResolutionBanner } from "./IntentResolutionBanner";
 
 interface Props {
   projectId: string;
@@ -139,6 +141,9 @@ interface Props {
   onInspectPick?: (pick: SpatialPick, focusedPartPaths?: string[]) => void;
   onStop: () => void;
   onUndoCheckpoint?: (checkpointId: string) => Promise<void> | void;
+  liveIntentResolution?: IntentResolution | null;
+  onDismissIntentResolution?: () => void;
+  onUndoLatestIntent?: () => void;
   onSwitchToGeminiWeb?: () => void;
   onOpenDiff?: () => void;
   onOpenFilePath?: (filePath: string) => void;
@@ -763,6 +768,9 @@ export const ChatPane: React.FC<Props> = ({
   onInspectPick,
   onStop,
   onUndoCheckpoint,
+  liveIntentResolution = null,
+  onDismissIntentResolution,
+  onUndoLatestIntent,
   onSwitchToGeminiWeb,
   onOpenDiff,
   onOpenFilePath,
@@ -2488,6 +2496,25 @@ export const ChatPane: React.FC<Props> = ({
               </button>
             ))}
           </div>
+        )}
+
+        {liveIntentResolution && (
+          <IntentResolutionBanner
+            resolution={liveIntentResolution}
+            variant="chat"
+            onUndo={() => onUndoLatestIntent?.()}
+            onOverrideProtection={(targets) => {
+              onDismissIntentResolution?.();
+              const label = targets.length > 0 ? `「${targets.join("、")}」` : "受保护对象";
+              onSend(`确认解除保护，允许修改${label}并继续执行`);
+            }}
+            onKeepProtected={(targets) => {
+              onDismissIntentResolution?.();
+              const label = targets.length > 0 ? `「${targets.join("、")}」` : "受保护对象";
+              onSend(`保留${label}不动，只调整其他部分`);
+            }}
+            onDismiss={onDismissIntentResolution}
+          />
         )}
 
         {queuedPrompts.length > 0 && (
