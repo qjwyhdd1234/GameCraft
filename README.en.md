@@ -6,6 +6,8 @@
 
 <p align="center"><a href="https://github.com/qjwyhdd1234/GameCraft/releases/download/v0.10.3/GameCraft-0.10.3-win64.zip"><strong>Windows x64 ↓</strong></a> &nbsp; · &nbsp; <a href="https://github.com/qjwyhdd1234/GameCraft/releases/download/v0.10.3/GameCraft-0.10.3-macOS-arm64.dmg"><strong>macOS arm64 ↓</strong></a><br/><sub><a href="https://github.com/qjwyhdd1234/GameCraft/releases/tag/v0.10.3">v0.10.3</a> &nbsp; / &nbsp; <a href="https://github.com/qjwyhdd1234/GameCraft/releases/latest">Latest release</a> &nbsp; / &nbsp; <a href="LICENSE">MITNC-1.0 (No Claude)</a></sub></p>
 
+<p align="center"><a href="LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.0-red.svg" alt="License: MITNC-1.0" /></a></p>
+
 > I want to make a game about finding your way through the rain at night. You can hear the camp before you can see it. When you finally light the fire, you realize you’ve been walking in circles.
 
 You already know where the player is going, what will guide them, and how the last moment should feel. The scripts, the placement of the sound source, and the interaction that lights the fire can come later.

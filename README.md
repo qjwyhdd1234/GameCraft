@@ -6,6 +6,8 @@
 
 <p align="center"><a href="https://github.com/qjwyhdd1234/GameCraft/releases/download/v0.10.3/GameCraft-0.10.3-win64.zip"><strong>Windows x64 ↓</strong></a> &nbsp; · &nbsp; <a href="https://github.com/qjwyhdd1234/GameCraft/releases/download/v0.10.3/GameCraft-0.10.3-macOS-arm64.dmg"><strong>macOS arm64 ↓</strong></a><br/><sub><a href="https://github.com/qjwyhdd1234/GameCraft/releases/tag/v0.10.3">v0.10.3</a> &nbsp; / &nbsp; <a href="https://github.com/qjwyhdd1234/GameCraft/releases/latest">最新发布</a> &nbsp; / &nbsp; <a href="LICENSE">MITNC-1.0（No Claude）</a></sub></p>
 
+<p align="center"><a href="LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.0-red.svg" alt="License: MITNC-1.0" /></a></p>
+
 > 我想做一个雨夜里找路的游戏。玩家一开始看不见营地，只能听见远处的声音。等他终于点着火，才发现自己刚才绕了一大圈。
 
 你已经想好了玩家要去哪儿、靠什么找到路、最后一刻会有什么感受。至于怎样写脚本、摆放声源、让火堆响应玩家，可以等到动手时再解决。
