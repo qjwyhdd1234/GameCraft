@@ -21,12 +21,17 @@ class GardenStudio(_FakeRobloxCampStudioBridge):
     damage = ""
 
     async def execute_luau(self, luau, studio_id=None, timeout=16.0):
-        if "local items = HttpService:JSONDecode(" in luau:
+        if "local assetDefs = HttpService:JSONDecode(" in luau or "local items = HttpService:JSONDecode(" in luau:
             self.writes += 1
             if self.damage == "blocked":
                 return {"ok": True, "placed": [], "blocked": 36}
             result = await super().execute_luau(luau, studio_id, timeout)
-            items = json.loads(json.loads(re.search(r'local items = HttpService:JSONDecode\(("(?:[^"\\]|\\.)*")\)', luau)[1]))
+            if "local assetDefs = HttpService:JSONDecode(" in luau:
+                defs = json.loads(json.loads(re.search(r'local assetDefs = HttpService:JSONDecode\(("(?:[^"\\]|\\.)*")\)', luau)[1]))
+                insts = json.loads(json.loads(re.search(r'local instances = HttpService:JSONDecode\(("(?:[^"\\]|\\.)*")\)', luau)[1]))
+                items = [{**dict(defs.get(str(inst.get("defKey") or "")) or {}), **inst} for inst in insts]
+            else:
+                items = json.loads(json.loads(re.search(r'local items = HttpService:JSONDecode\(("(?:[^"\\]|\\.)*")\)', luau)[1]))
             for item in items:
                 self.objects[item["objectId"]].update(tree=True, glowing=item.get("treeStyle") == "C", fingerprint="tree")
             return result

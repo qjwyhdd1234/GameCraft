@@ -38,9 +38,23 @@ class _FakeRobloxCampStudioBridge:
         return list(self.connected_studios)
 
     async def execute_luau(self, luau: str, studio_id: str | None = None, timeout: float = 16.0) -> dict:
-        if "local items = HttpService:JSONDecode(" in luau:
+        if "local assetDefs = HttpService:JSONDecode(" in luau and "local instances = HttpService:JSONDecode(" in luau:
+            m_defs = re.search(r'local assetDefs = HttpService:JSONDecode\(("(?:[^"\\]|\\.)*")\)', luau)
+            m_inst = re.search(r'local instances = HttpService:JSONDecode\(("(?:[^"\\]|\\.)*")\)', luau)
+            defs = json.loads(json.loads(m_defs.group(1))) if m_defs else {}
+            insts = json.loads(json.loads(m_inst.group(1))) if m_inst else []
+            items = []
+            for inst in insts:
+                merged = dict(defs.get(str(inst.get("defKey") or "")) or {})
+                merged.update(inst)
+                items.append(merged)
+            m = True
+        elif "local items = HttpService:JSONDecode(" in luau:
             m = re.search(r'local items = HttpService:JSONDecode\(("(?:[^"\\]|\\.)*")\)', luau)
             items = json.loads(json.loads(m.group(1))) if m else []
+        else:
+            m = None
+        if m:
             placed = []
             for it in items:
                 oid = str(it["objectId"])

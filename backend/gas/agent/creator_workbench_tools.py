@@ -270,7 +270,7 @@ async def _exec_asset_vfx(name: str, action: str, args: dict[str, Any], payload:
     if action == "clone_preset":
         return vw.clone_vfx_preset(vid, new_name=str(payload.get("newName") or ""), target_scene=str(payload.get("targetScene") or ""))
     if action == "batch_attach":
-        return vw.batch_attach_vfx(vid, list(payload.get("targets") or []), library=workbench_service(MapEditorEngine, data_dir).library)
+        return await vw.batch_attach_vfx(vid, list(payload.get("targets") or []), studio=bridge, library=workbench_service(MapEditorEngine, data_dir).library)
     if action == "audit_budget":
         return vw.audit_vfx_budget(vid, target_platform=str(payload.get("targetPlatform") or "mobile"))
     return {"ok": False, "error": f"unknown vfx_workbench_action: {action}"}

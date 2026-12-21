@@ -279,9 +279,9 @@ def _segment_part(
 
 
 _PRIMITIVE_TRIS: Dict[str, int] = {
-    "cylinder": 48,
-    "cone": 32,
-    "ball": 96,
+    "cylinder": 80,
+    "cone": 40,
+    "ball": 660,
     "block": 12,
     "wedge": 12,
 }
@@ -501,9 +501,15 @@ def parse_tree_voice_patch(utterance: str, current_recipe: Optional[Dict[str, An
         ("willow", ("垂柳", "柳树", "willow")),
         ("winter_dead", ("冬树", "枯树", "落叶树", "光秃", "光杆", "dead tree", "winter tree")),
     ]
-    clauses = re.split(
-        r"[，,。；;！!？?\n]+|(?:但是|但|不过|而不是|而非|而是|反而|\bbut\b|\bhowever\b|\binstead\b)",
+    text_clean = re.sub(
+        r"(?:而不是|而非|不是|instead\s+of|rather\s+than)\s*[^，,。；;！!？?\n]+",
+        "",
         text,
+        flags=re.IGNORECASE,
+    )
+    clauses = re.split(
+        r"[，,。；;！!？?\n]+|(?:但是|但|不过|而是|反而|\bbut\b|\bhowever\b|\binstead\b)",
+        text_clean,
         flags=re.IGNORECASE,
     )
     neg_re = re.compile(

@@ -631,7 +631,9 @@ class CreationFlowManager:
             for s in sockets:
                 if str(s.get("name") or "") == socket_name:
                     s["attachedVfxId"] = vfx_id
-        asset_wb.configure_rig_and_sockets(draft_id, sockets=sockets)
+        res_cfg = asset_wb.configure_rig_and_sockets(draft_id, sockets=sockets)
+        if not res_cfg.get("ok"):
+            return res_cfg
 
         linked_oids = list(self._state.get("draftToMapObjects", {}).get(draft_id) or [])
         synced_oids: List[str] = []

@@ -148,12 +148,17 @@ def build_replace_in_place_luau(
     *, target_object_ids: List[str], asset_name: str, asset_version_id: str, dimensions: List[float],
     color_hex: str = "#c8a97e", origin_anchor: str = "bottom_center", collision_mode: str = "box",
     vfx_sockets: Optional[List[Dict[str, Any]]] = None, scope: str = "instance_only",
+    parts: Optional[List[Dict[str, Any]]] = None, procedural_type: str = "",
+    tree_recipe: Optional[Dict[str, Any]] = None,
 ) -> str:
     return _asset_command({"ids": list(dict.fromkeys(target_object_ids)), "draft": {
         "assetName": asset_name, "versionId": asset_version_id, "dimensions": dimensions,
         "colorHex": color_hex, "originAnchor": origin_anchor, "collisionMode": collision_mode,
         "canCollide": collision_mode != "none", "scope": scope,
         "sockets": {s["name"]: {"offset": s.get("offset", [0, 0, 0])} for s in vfx_sockets or []},
+        "parts": copy.deepcopy(parts) if parts else None,
+        "proceduralType": str(procedural_type or ""),
+        "treeRecipe": copy.deepcopy(tree_recipe) if tree_recipe else None,
     }})
 
 
@@ -584,6 +589,9 @@ class AssetWorkbenchManager:
             collision_mode=draft["collisionMode"],
             vfx_sockets=draft["vfxSockets"],
             scope=scope,
+            parts=draft.get("parts") or None,
+            procedural_type=str(draft.get("proceduralType") or ""),
+            tree_recipe=draft.get("treeRecipe"),
         )
         sid = await _single_studio(bridge)
         if not sid:

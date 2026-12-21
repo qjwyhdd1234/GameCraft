@@ -222,7 +222,7 @@ class AssetLibraryStore:
             "tags": list(asset.get("tags") or []),
             "createdAt": now,
         }
-        for opt_key in ("proceduralType", "treeRecipe", "parts", "lodSummary", "seed", "metadata", "vfxSockets", "dimensions"):
+        for opt_key in ("proceduralType", "treeRecipe", "parts", "lodSummary", "seed", "metadata", "vfxSockets", "dimensions", "draftId", "versionId"):
             if opt_key in asset and asset[opt_key] is not None:
                 entry[opt_key] = asset[opt_key]
         if requested_aid:
@@ -279,6 +279,24 @@ class AssetLibraryStore:
 
 def build_place_map_batch_luau(placements: list[dict[str, Any]], container_name: str = "__GAS_MAP_WORLD__") -> str:
     """Create a batch of map objects with stable GameCraftObjectId, Layer, AssetId, snap-to-ground, and optional Light."""
+    import hashlib
+    shared_fields = (
+        "parts", "vfxSockets", "footprint", "color", "material",
+        "hasLight", "lightColor", "lightBrightness", "lightRange",
+        "proceduralType", "treeStyle",
+    )
+    asset_defs: dict[str, dict[str, Any]] = {}
+    compact_instances: list[dict[str, Any]] = []
+    for it in placements:
+        shared = {k: it[k] for k in shared_fields if k in it and it[k] is not None}
+        sig = hashlib.sha1(json.dumps(shared, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()[:10]
+        aid = str(it.get("assetId") or "item")
+        def_key = f"{aid}:{sig}"
+        if def_key not in asset_defs:
+            asset_defs[def_key] = shared
+        inst = {k: v for k, v in it.items() if k not in shared_fields}
+        inst["defKey"] = def_key
+        compact_instances.append(inst)
     return f"""
 local HttpService = game:GetService("HttpService")
 local ws = workspace
@@ -289,7 +307,18 @@ if not root then
     root.Name = rootName
     root.Parent = ws
 end
-local items = HttpService:JSONDecode({json.dumps(json.dumps(placements))})
+local assetDefs = HttpService:JSONDecode({json.dumps(json.dumps(asset_defs))})
+local instances = HttpService:JSONDecode({json.dumps(json.dumps(compact_instances))})
+local items = {{}}
+for _, inst in ipairs(instances) do
+    local def = assetDefs[tostring(inst.defKey or "")]
+    if type(def) == "table" then
+        for k, v in pairs(def) do
+            if inst[k] == nil then inst[k] = v end
+        end
+    end
+    table.insert(items, inst)
+end
 local placed = {{}}
 
 local function hexToColor3(hex)
@@ -424,9 +453,14 @@ for _, it in ipairs(items) do
                 part.Size = Vector3.new(ph, pw, pd)
                 localCF = localCF * CFrame.Angles(0, 0, math.rad(90))
             elseif shp == "cone" then
-                part.Shape = Enum.PartType.Cylinder
-                part.Size = Vector3.new(ph, pw, pd)
-                localCF = localCF * CFrame.Angles(0, 0, math.rad(90))
+                part.Shape = Enum.PartType.Block
+                part.Size = Vector3.new(pw, ph, pd)
+                part:SetAttribute("GameCraftShape", "cone")
+                local mesh = Instance.new("SpecialMesh")
+                mesh.MeshType = Enum.MeshType.FileMesh
+                mesh.MeshId = "rbxassetid://1033714"
+                mesh.Scale = Vector3.new(pw * 0.5, ph * 0.5, pd * 0.5)
+                mesh.Parent = part
             else
                 if part:IsA("Part") then part.Shape = Enum.PartType.Block end
                 part.Size = Vector3.new(pw, ph, pd)
@@ -522,13 +556,49 @@ async def scatter_request(editor, payload, *, apply=False, bridge=None):
                 raise ValueError
     except (TypeError, ValueError, OverflowError):
         return {"ok": False, "error": "请检查撒点区域、素材、数量、间距和避让范围。"}
+    req_project_id = str(payload.get("projectId") or "")
     if apply:
+        plan_id = str(payload.get("planId") or "").strip()
+        if plan_id:
+            saved_plan = (editor._load().get("scatterPlans") or {}).get(plan_id)
+            if not saved_plan:
+                return {"ok": False, "error": "预览计划已失效，请重新预览撒点后再写入。"}
+            if str(saved_plan.get("projectId") or "") != req_project_id:
+                return {"ok": False, "error": "项目已切换，请重新预览撒点后再写入。"}
+            expected_sid = str(saved_plan.get("studioId") or "")
+            if bridge is not None and expected_sid:
+                studios = await bridge.list_studios(poll_attempts=1, poll_delay=0.06)
+                live_sid = editable_studio_id(studios)
+                if not live_sid or live_sid != expected_sid:
+                    return {"ok": False, "error": "工程已切换，请重新预览撒点后再写入。"}
         if "expectedPlacements" in payload:
             preview = editor.estimate_scatter(**args)
             if not preview.get("placements") or preview["placements"] != payload["expectedPlacements"]:
                 return {"ok": False, "error": "落点已变化，请重新预览后再写入。"}
-        return await editor.scatter_region(bridge, project_id=str(payload.get("projectId") or ""), **args)
-    return editor.estimate_scatter(**args)
+        return await editor.scatter_region(bridge, project_id=req_project_id, **args)
+    plan = editor.estimate_scatter(**args)
+    if plan.get("ok"):
+        sid = ""
+        if bridge is not None:
+            studios = await bridge.list_studios(poll_attempts=1, poll_delay=0.06)
+            sid = editable_studio_id(studios) or ""
+        plan_id = f"plan_{uuid.uuid4().hex[:10]}"
+        editor._state = editor._load()
+        plans = editor._state.setdefault("scatterPlans", {})
+        plans[plan_id] = {
+            "planId": plan_id,
+            "projectId": req_project_id,
+            "studioId": sid,
+            "placements": plan.get("placements") or [],
+            "createdAt": int(time.time()),
+        }
+        if len(plans) > 50:
+            oldest = sorted(plans.items(), key=lambda kv: kv[1].get("createdAt", 0))[: len(plans) - 50]
+            for k, _ in oldest:
+                plans.pop(k, None)
+        editor._save()
+        plan["planId"] = plan_id
+    return plan
 
 
 def _map_snapshot_luau(object_ids: list[str]) -> str:
@@ -935,6 +1005,7 @@ class MapEditorEngine:
             "status": "committed",
             "objectIds": oids,
             "committedObjects": {oid: objs_map[oid] for oid in oids},
+            "frozenItems": json.loads(json.dumps(placements)),
             "meta": dict(meta or {}),
             "createdAt": int(time.time()),
         }
@@ -1337,6 +1408,11 @@ async def _map_engine_sculpt_terrain(
                 rec["status"] = "committed"
             else:
                 rec["status"] = "failed"
+                err_msg = str((res or {}).get("error") or "实机地形雕刻失败")
+                self._state = self._load()
+                self._state.setdefault("terrainHistory", []).append(rec)
+                self._save()
+                return {"ok": False, "error": err_msg, "terrainOp": rec, "studioApplied": False, "luau": luau}
         else:
             rec["status"] = "planned_offline"
     self._state = self._load()
@@ -1365,13 +1441,6 @@ async def _map_engine_undo_terrain(
         target["undoneAt"] = int(time.time())
         self._save()
         return {"ok": True, "opId": target["opId"], "status": "undone", "studioApplied": False, "offlineOnly": True}
-    if str(target.get("op") or "") in NON_REVERSIBLE_TERRAIN_OPS:
-        return {
-            "ok": False,
-            "opId": target["opId"],
-            "studioApplied": False,
-            "error": f"地形操作 {target.get('op')} 缺少体素快照，已阻止不安全的实机撤销。",
-        }
     if bridge is None:
         return {
             "ok": False,
@@ -1386,6 +1455,13 @@ async def _map_engine_undo_terrain(
             "opId": target["opId"],
             "studioApplied": False,
             "error": err or "目标 Studio 工程不匹配，已阻止跨工程地形撤销。",
+        }
+    if not target.get("voxelSnapshot"):
+        return {
+            "ok": False,
+            "opId": target["opId"],
+            "studioApplied": False,
+            "error": f"地形操作 {target.get('op')} 缺少体素快照，已阻止不安全的实机撤销。",
         }
     luau = build_terrain_sculpt_luau(target, revert=True)
     res = await bridge.execute_luau(luau, studio_id=sid, timeout=12.0)
@@ -1613,35 +1689,38 @@ async def _map_engine_redo_last_batch(self: MapEditorEngine, bridge: Any) -> dic
         stack.pop()
         self._save()
         return {"ok": False, "error": f"找不到批次 {bid}"}
-    placements = []
-    for oid, obj in (b.get("committedObjects") or {}).items():
-        aid = obj.get("assetId") or "camp_tent"
-        lib_asset = self.library.get_asset(aid) or {}
-        pl = {
-            "objectId": oid,
-            "assetId": aid,
-            "name": obj.get("name") or oid,
-            "pos": obj.get("pos") or [0, 0, 0],
-            "rotY": float(obj.get("rotY") or 0),
-            "scale": float(obj.get("scale") or 1),
-            "layer": obj.get("layer") or "default",
-            "locked": bool(obj.get("locked", False)),
-            "snapToGround": True,
-            "footprint": list(lib_asset.get("footprint") or [4, 4, 4]),
-            "color": lib_asset.get("color", "#cccccc"),
-            "material": lib_asset.get("material", "SmoothPlastic"),
-            "hasLight": bool(lib_asset.get("hasLight", False)),
-            "lightColor": lib_asset.get("lightColor"),
-            "lightBrightness": lib_asset.get("lightBrightness"),
-            "lightRange": lib_asset.get("lightRange"),
-        }
-        if lib_asset.get("parts"):
-            pl["parts"] = lib_asset["parts"]
-        if lib_asset.get("proceduralType"):
-            pl["proceduralType"] = lib_asset["proceduralType"]
-        if lib_asset.get("vfxSockets"):
-            pl["vfxSockets"] = lib_asset["vfxSockets"]
-        placements.append(pl)
+    if b.get("frozenItems"):
+        placements = json.loads(json.dumps(b["frozenItems"]))
+    else:
+        placements = []
+        for oid, obj in (b.get("committedObjects") or {}).items():
+            aid = obj.get("assetId") or "camp_tent"
+            lib_asset = self.library.get_asset(aid) or {}
+            pl = {
+                "objectId": oid,
+                "assetId": aid,
+                "name": obj.get("name") or oid,
+                "pos": obj.get("pos") or [0, 0, 0],
+                "rotY": float(obj.get("rotY") or 0),
+                "scale": float(obj.get("scale") or 1),
+                "layer": obj.get("layer") or "default",
+                "locked": bool(obj.get("locked", False)),
+                "snapToGround": True,
+                "footprint": list(lib_asset.get("footprint") or [4, 4, 4]),
+                "color": lib_asset.get("color", "#cccccc"),
+                "material": lib_asset.get("material", "SmoothPlastic"),
+                "hasLight": bool(lib_asset.get("hasLight", False)),
+                "lightColor": lib_asset.get("lightColor"),
+                "lightBrightness": lib_asset.get("lightBrightness"),
+                "lightRange": lib_asset.get("lightRange"),
+            }
+            if lib_asset.get("parts"):
+                pl["parts"] = lib_asset["parts"]
+            if lib_asset.get("proceduralType"):
+                pl["proceduralType"] = lib_asset["proceduralType"]
+            if lib_asset.get("vfxSockets"):
+                pl["vfxSockets"] = lib_asset["vfxSockets"]
+            placements.append(pl)
     studio_applied = False
     if bridge is not None and placements:
         sid, err = await self._require_studio(bridge, str(b.get("studioId") or ""))

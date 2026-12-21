@@ -62,7 +62,8 @@ class TestWorkbenchV0103Final(unittest.TestCase):
         op_id = res_sculpt["terrainOp"]["opId"]
 
         res_undo_t = asyncio.run(me.undo_terrain_op(self.bridge, op_id))
-        self.assertTrue(res_undo_t["ok"])
+        self.assertFalse(res_undo_t["ok"])
+        self.assertIn("体素快照", res_undo_t.get("error", ""))
 
         # Atmosphere preset
         res_atmo = asyncio.run(me.apply_atmosphere_preset(self.bridge, "rainy_night", overrides={"fogDensity": 0.45}))

@@ -42,10 +42,23 @@ class RecordingStudioDouble:
         if self.next_fail:
             self.next_fail = False
             return {"ok": False, "error": "simulated_studio_failure"}
-        # 1. Placement script: decode embedded JSON items array
-        m_place = re.search(r'local items = HttpService:JSONDecode\(("[^"]*(?:\\.[^"]*)*")\)', script)
-        if m_place:
-            raw_items = json.loads(json.loads(m_place.group(1)))
+        # 1. Placement script: decode embedded JSON items array (or deduplicated assetDefs + instances)
+        raw_items = None
+        m_defs = re.search(r'local assetDefs = HttpService:JSONDecode\(("[^"]*(?:\\.[^"]*)*")\)', script)
+        m_inst = re.search(r'local instances = HttpService:JSONDecode\(("[^"]*(?:\\.[^"]*)*")\)', script)
+        if m_defs and m_inst:
+            defs = json.loads(json.loads(m_defs.group(1)))
+            insts = json.loads(json.loads(m_inst.group(1)))
+            raw_items = []
+            for inst in insts:
+                merged = dict(defs.get(str(inst.get("defKey") or "")) or {})
+                merged.update(inst)
+                raw_items.append(merged)
+        else:
+            m_place = re.search(r'local items = HttpService:JSONDecode\(("[^"]*(?:\\.[^"]*)*")\)', script)
+            if m_place:
+                raw_items = json.loads(json.loads(m_place.group(1)))
+        if raw_items is not None:
             placed = []
             for it in raw_items:
                 oid = str(it["objectId"])

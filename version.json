@@ -1,7 +1,7 @@
 {
-  "version": "0.10.3",
+  "version": "0.10.4",
   "repo": "https://github.com/qjwyhdd1234/GameCraft",
   "branch": "main",
-  "publishedAt": "2026-12-20",
-  "notes": "GameCraft 0.10.3 完整版。新增 7 大领域 51 个子主题实战经验 Skill 与模型强度自适应（S1–S5+）路由/裁剪机制；修复自进化假晋级与返工追踪、地图转建模目标锁定与中间选择器、「>64 部件截断保护 / 严苛回读 / 定向回滚」、否定句路由误触发等 Codex 审计 P0/P1 问题；并包含 0.10.3 全部场景预览、工作台、灵动岛与语音操控修复。"
+  "publishedAt": "2026-12-21",
+  "notes": "GameCraft 0.10.4 创作流程可靠性修复版。全面修复 5595520 复审全部 13 项问题（3 P0 / 8 P1 / 2 P2）：彻底移除末尾草稿回退并绑定统一 EditingContext、地图撒点预览服务端 planId 跨工程隔离绑定、地形撤销禁止无快照盲填、register->preview->apply 双向资产关联、cone/cylinder 几何分离与 replace_in_place 携带 parts/treeRecipe、redo 冻结快照重放、Agent VFX 批量挂载异步修复、attach_vfx_and_sync 锁定早退、LOD0 三角面数精确对齐 Three.js、语音对比否定句修复、build_place_map_batch_luau 资产去重压缩与前端 Vitest 真实组件测试基线。"
 }

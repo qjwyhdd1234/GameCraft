@@ -3939,11 +3939,34 @@ def create_app(
 
     @app.post("/api/map-editor/scatter/estimate")
     async def api_map_editor_scatter_estimate(payload: dict[str, Any]):
-        return await scatter_request(map_editor, payload)
+        live_b = bridge if (bridge is not None and (not callable(getattr(bridge, "has_live_connection", None)) or bridge.has_live_connection())) else None
+        return await scatter_request(map_editor, payload, bridge=live_b)
 
     @app.post("/api/map-editor/scatter/apply")
     async def api_map_editor_scatter_apply(payload: dict[str, Any]):
-        return await _safe_studio_call(scatter_request(map_editor, payload, apply=True, bridge=bridge))
+        res = await _safe_studio_call(scatter_request(map_editor, payload, apply=True, bridge=bridge))
+        if isinstance(res, dict) and res.get("ok"):
+            linked = False
+            for obj in (res.get("objects") or []):
+                if not isinstance(obj, dict):
+                    continue
+                oid = str(obj.get("objectId") or "")
+                aid = str(obj.get("assetId") or "")
+                if not oid or not aid:
+                    continue
+                lib_asset = map_editor.library.get_asset(aid)
+                if not lib_asset:
+                    continue
+                draft_id = str(lib_asset.get("draftId") or (lib_asset.get("metadata") or {}).get("draftId") or "")
+                if draft_id:
+                    d_list = creation_flow._state.setdefault("draftToMapObjects", {}).setdefault(draft_id, [])
+                    if oid not in d_list:
+                        d_list.append(oid)
+                    creation_flow._state.setdefault("mapObjectToDraft", {})[oid] = draft_id
+                    linked = True
+            if linked:
+                creation_flow._save()
+        return res
 
     @app.post("/api/map-editor/undo")
     async def api_map_editor_undo(payload: dict[str, Any] | None = None):

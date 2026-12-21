@@ -58,6 +58,7 @@ export const CreatorWorkbenchPane: React.FC<{
   const [mapState, setMapState] = useState<any>(null);
   const [layout, setLayout] = useState({ maxItems: 24, minSpacing: 6, seed: 42, assetIds: ["camp_pine_tree"] });
   const [placements, setPlacements] = useState<any[]>([]);
+  const [scatterPlanId, setScatterPlanId] = useState<string>("");
   const mapPayload = { ...layout, region: [-40, -40, 40, 40], density: 0.02, projectId: project };
   const mapView = useRef<SVGSVGElement>(null);
   const [entityDraft, setEntityDraft] = useState<DraftPreview>();
@@ -673,20 +674,26 @@ export const CreatorWorkbenchPane: React.FC<{
               <label style={{ fontSize: 12 }}>目标数量 <input type="number" min={1} max={120} value={layout.maxItems} onChange={event => {
                 setLayout({ ...layout, maxItems: Math.max(1, Math.min(120, Math.round(Number(event.target.value) || 1))) });
                 setPlacements([]);
+                setScatterPlanId("");
               }} style={{ width: 58 }} /></label>
               <label style={{ fontSize: 12 }}>最小间距 <input type="number" min={2} max={30} value={layout.minSpacing} onChange={event => {
                 setLayout({ ...layout, minSpacing: Math.max(2, Math.min(30, Number(event.target.value) || 6)) });
                 setPlacements([]);
+                setScatterPlanId("");
               }} style={{ width: 52 }} /></label>
               <label style={{ fontSize: 12 }}>Seed <input type="number" value={layout.seed} onChange={event => {
                 setLayout({ ...layout, seed: Math.round(Number(event.target.value) || 1) });
                 setPlacements([]);
+                setScatterPlanId("");
               }} style={{ width: 58 }} /></label>
               <button className="btn btn-primary sm" onClick={async () => {
                 const preview = await runAction("预览营地撒点", () => apiJson("/api/map-editor/scatter/estimate", { method: "POST", body: JSON.stringify(mapPayload) }));
-                if (preview?.placements) setPlacements(preview.placements);
+                if (preview?.placements) {
+                  setPlacements(preview.placements);
+                  setScatterPlanId(String(preview.planId || ""));
+                }
               }}>预览撒点</button>
-              <button className="btn btn-ghost sm" disabled={!placements.length || !!agentJob} onClick={() => runAction("提交撒点批次", () => apiJson("/api/map-editor/scatter/apply", { method: "POST", body: JSON.stringify({ ...mapPayload, expectedPlacements: placements }) }))}>写入 Studio</button>
+              <button className="btn btn-ghost sm" disabled={!placements.length || !!agentJob} onClick={() => runAction("提交撒点批次", () => apiJson("/api/map-editor/scatter/apply", { method: "POST", body: JSON.stringify({ ...mapPayload, expectedPlacements: placements, planId: scatterPlanId || undefined }) }))}>写入 Studio</button>
             </div>
             <div style={{ fontSize: 11, color: "var(--ink-2)", marginTop: 6 }}>选择撒播资产（含建模编辑器调好入库的参数化树）：</div>
             <div className="gc-row" style={{ flexWrap: "wrap", gap: 5, marginTop: 4 }}>
@@ -705,6 +712,7 @@ export const CreatorWorkbenchPane: React.FC<{
                         : [...layout.assetIds, aid];
                       setLayout({ ...layout, assetIds: nextIds });
                       setPlacements([]);
+                      setScatterPlanId("");
                     }}
                   >{a.proceduralType === "tree" ? `🌲 ${a.name}` : a.name}</button>
                 );
@@ -911,7 +919,7 @@ export const CreatorWorkbenchPane: React.FC<{
                   const blockedReadOnly = loadingModel || Boolean(loadError) || Boolean(loadedTarget?.truncated) || Boolean(loadedTarget?.hasDuplicateNames);
                   return (
                     <>
-                      <button className="btn btn-primary sm" disabled={blockedReadOnly || editingCtx.projectId !== project || (!(loadedTarget && editingCtx.source === "studio" && replaceScope === "instance_only") && (!drafts.length || !selectedIds.length))} onClick={async () => {
+                      <button className="btn btn-primary sm" disabled={blockedReadOnly || editingCtx.projectId !== project || (!(loadedTarget && editingCtx.source === "studio" && replaceScope === "instance_only") && (!(editingCtx.source === "draft" && editingCtx.activeDraftId) || !selectedIds.length))} onClick={async () => {
                         if (loadedTarget && editingCtx.source === "studio" && replaceScope === "instance_only") {
                           const res = await runAction("多部件原位写回实机", () => apiJson("/api/workbench/assets/apply-stage-parts", {
                             method: "POST",
@@ -934,7 +942,7 @@ export const CreatorWorkbenchPane: React.FC<{
                         } else {
                           const res = await runAction("原地替换回实机", () => apiJson("/api/workbench/assets/replace-in-place", {
                             method: "POST",
-                            body: JSON.stringify({ targetObjectIds: selectedIds, draftId: drafts[drafts.length - 1]?.draftId, scope: replaceScope, registerToLibrary: true }),
+                            body: JSON.stringify({ targetObjectIds: selectedIds, draftId: editingCtx.source === "draft" ? (editingCtx.activeDraftId || "") : "", scope: replaceScope, registerToLibrary: true }),
                           }));
                           if (res?.ok && res.replacementId && targetKey) {
                             setTargetReplacements((prev) => ({ ...prev, [targetKey]: String(res.replacementId) }));
@@ -973,7 +981,7 @@ export const CreatorWorkbenchPane: React.FC<{
                   </select>
                 </div>
                 {(() => {
-                  const activeDraftId = drafts[drafts.length - 1]?.draftId || "";
+                  const activeDraftId = editingCtx.source === "draft" ? (editingCtx.activeDraftId || "") : "";
                   return (
                     <div className="gc-row" style={{ flexWrap: "wrap", gap: 6 }}>
                       <button className="btn btn-ghost sm" disabled={!activeDraftId} onClick={() => runAction("应用 PBR 材质", () => apiJson(`/api/workbench/assets/${activeDraftId}/material`, { method: "POST", body: JSON.stringify({ presetId: selectedMatPreset }) }))}>应用 PBR</button>
