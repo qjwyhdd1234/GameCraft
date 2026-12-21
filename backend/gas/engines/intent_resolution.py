@@ -351,3 +351,29 @@ def format_resolution_guidance(resolution: dict[str, Any]) -> str:
         )
 
     return " ".join(parts).strip()
+
+
+def build_intent_turn_block(resolution: dict[str, Any] | None) -> str:
+    """Format a compact per-turn prompt guidance block for orchestrator injection.
+
+    Returns an empty string when no actionable hint is present so routine turns
+    incur zero prompt overhead.
+    """
+    if not isinstance(resolution, dict):
+        return ""
+    hint = str(resolution.get("systemHint") or format_resolution_guidance(resolution) or "").strip()
+    if not hint:
+        return ""
+    strategy = str(resolution.get("strategy") or "unknown")
+    risk = str(resolution.get("riskLevel") or "low")
+    reversible = "是" if resolution.get("reversible", True) else "否"
+    lines = [
+        "=== 本轮意图决策与交互策略 ===",
+        f"- 决策策略: {strategy}（风险: {risk} / 可撤销: {reversible}）",
+        f"- 执行要求: {hint}",
+    ]
+    spoken_plan = str(resolution.get("spokenPlan") or "").strip()
+    if spoken_plan and strategy in ("execute_preview_with_assumption", "confirm_constraint_conflict", "clarify_target"):
+        lines.append(f"- 建议开场口径: {spoken_plan}")
+    return "\n".join(lines)
+

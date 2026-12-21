@@ -1719,6 +1719,7 @@ def create_app(
                 provider_override=req.provider,
                 model_override=req.model,
                 effort_override=req.effort,
+                intent_resolution=intent_res,
             )
             res["intentResolution"] = intent_res
             res["snapshot"] = _decorate_snapshot(res.get("snapshot"))
@@ -1780,6 +1781,7 @@ def create_app(
                     provider_override=raw.get("provider"),
                     model_override=raw.get("model"),
                     effort_override=raw.get("effort"),
+                    intent_resolution=intent_res,
                     emit=_send,
                 )
                 # If a live steering note arrived during the tail of a CLI turn, continue seamlessly

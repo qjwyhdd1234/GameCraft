@@ -7,6 +7,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 from gas.engines.intent_resolution import (
+    build_intent_turn_block,
     check_constraint_conflicts,
     extract_constraints,
     format_resolution_guidance,
@@ -288,6 +289,60 @@ class TestAppIntentResolveRoute(unittest.TestCase):
         )
         self.assertTrue(res_conflict["ok"])
         self.assertEqual(res_conflict["resolution"]["strategy"], "confirm_constraint_conflict")
+
+
+class TestOrchestratorIntentPromptInjection(unittest.TestCase):
+    def test_build_intent_turn_block_for_creative_conflict_and_routine(self) -> None:
+        creative = resolve_intent("帮我做一个有点神秘感的魔法森林", workbench_ctx={"activeEditor": "map"})
+        block = build_intent_turn_block(creative)
+        self.assertIn("=== 本轮意图决策与交互策略 ===", block)
+        self.assertIn("execute_preview_with_assumption", block)
+        self.assertIn("1-2句说明首版假设后直接执行", block)
+        self.assertIn("建议开场口径", block)
+
+        conflict = resolve_intent("把主城堡拆掉", must_preserve=["主城堡"])
+        cblock = build_intent_turn_block(conflict)
+        self.assertIn("硬约束冲突", cblock)
+        self.assertIn("主城堡", cblock)
+
+        # Routine clear edit without constraints produces zero prompt overhead
+        routine = resolve_intent("给角色帽子改成深蓝色", workbench_ctx={"activeEditor": "model", "selectedPart": "Hat"})
+        self.assertEqual(build_intent_turn_block(routine), "")
+
+    def test_orchestrator_run_turn_signature_accepts_intent_resolution(self) -> None:
+        import inspect
+        from gas.agent.orchestrator import AgentOrchestrator
+
+        sig = inspect.signature(AgentOrchestrator.run_turn)
+        self.assertIn("intent_resolution", sig.parameters)
+        self.assertIsNone(sig.parameters["intent_resolution"].default)
+
+    def test_voice_adapter_forwards_intent_resolution_to_orchestrator(self) -> None:
+        helper = TestVoiceAdapterIntentIntegration()
+        adapter = helper._make_adapter(policy="copilot_auto")
+        adapter._create_auto_checkpoint = AsyncMock(return_value="cp_test")  # type: ignore[method-assign]
+
+        async def _run() -> dict[str, Any]:
+            proj = {"id": "proj_test", "name": "Test"}
+            ir = resolve_intent("帮我做一个有点神秘感的魔法森林", workbench_ctx={"activeEditor": "map"})
+            res = await adapter._launch_async_job(
+                proj=proj,
+                session_id="sess_test",
+                instruction="帮我做一个有点神秘感的魔法森林",
+                domain="map_level",
+                title="魔法森林",
+                caller="voice",
+                intent_resolution=ir,
+            )
+            for task in list(adapter._job_tasks.values()):
+                await task
+            return res
+
+        asyncio.run(_run())
+        adapter.orchestrator.run_turn.assert_awaited()
+        kwargs = adapter.orchestrator.run_turn.await_args.kwargs
+        self.assertIsInstance(kwargs.get("intent_resolution"), dict)
+        self.assertEqual(kwargs["intent_resolution"]["strategy"], "execute_preview_with_assumption")
 
 
 if __name__ == "__main__":

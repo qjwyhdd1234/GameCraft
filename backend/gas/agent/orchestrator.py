@@ -1509,6 +1509,7 @@ class AgentOrchestrator:
         effort_override: str | None = None,
         project_root_override: Path | None = None,
         system_prompt_extra: str = "",
+        intent_resolution: dict[str, Any] | None = None,
         allow_studio: bool = True,
         emit: ProgressCallback | None = None,
     ) -> dict[str, Any]:
@@ -1548,6 +1549,7 @@ class AgentOrchestrator:
                 effort_override=effort_override,
                 project_root_override=project_root_override,
                 system_prompt_extra=system_prompt_extra,
+                intent_resolution=intent_resolution,
                 allow_studio=allow_studio,
                 emit=emit,
                 _diag_ctx=diag_ctx,
@@ -1621,6 +1623,7 @@ class AgentOrchestrator:
         effort_override: str | None = None,
         project_root_override: Path | None = None,
         system_prompt_extra: str = "",
+        intent_resolution: dict[str, Any] | None = None,
         allow_studio: bool = True,
         emit: ProgressCallback | None = None,
         _diag_ctx: dict[str, Any] | None = None,
@@ -2067,6 +2070,11 @@ class AgentOrchestrator:
         if system_prompt_extra and system_prompt_extra.strip():
             sys_parts.append(system_prompt_extra.strip())
         active_system_prompt = "\n\n".join(sys_parts)
+        if intent_resolution:
+            from ..engines.intent_resolution import build_intent_turn_block
+            intent_block = build_intent_turn_block(intent_resolution)
+            if intent_block:
+                dynamic_turn_blocks.append(intent_block)
         if dynamic_turn_blocks:
             enriched_prompt = "\n\n".join(dynamic_turn_blocks) + "\n\n=== 本轮用户指令 ===\n" + enriched_prompt
 

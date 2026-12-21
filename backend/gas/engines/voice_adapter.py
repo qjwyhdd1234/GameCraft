@@ -1880,6 +1880,7 @@ class VoiceAdapterEngine:
                         user_text=instruction,
                         mode="agent",
                         workflow_domain=domain if domain != "auto" else None,
+                        intent_resolution=intent_resolution,
                         emit=_on_turn_ev,
                     )
                 res = res or {}
