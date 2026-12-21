@@ -64,6 +64,43 @@ jobs:
             dist/GameCraft-*-macOS-*.zip
           retention-days: 30
 
+      - name: Prepare macOS release notes
+        id: meta
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.tag_name != ''
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          else
+            TAG="${{ inputs.tag_name }}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          python3 - <<'PY'
+          import json
+          data = json.load(open("version.json", encoding="utf-8"))
+          notes = data.get("notes", "")
+          ver = data.get("version", "")
+          body = f"""## GameCraft {ver}
+
+{notes}
+
+### 安装包说明
+- **macOS (Apple Silicon M1–M4)**：`GameCraft-{ver}-macOS-arm64.dmg`（或 `GameCraft-{ver}-macOS-arm64.zip` 解压直接拖入「应用程序」）
+- **Windows (x64)**：`GameCraft-{ver}-win64.zip`（解压后运行 `GameCraft/GameCraft.exe`）
+"""
+          open("RELEASE_NOTES.md", "w", encoding="utf-8").write(body)
+          PY
+
+      - name: Publish macOS assets to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.tag_name != ''
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: GameCraft ${{ steps.meta.outputs.tag }}
+          body_path: RELEASE_NOTES.md
+          files: |
+            dist/GameCraft-*-macOS-*.dmg
+            dist/GameCraft-*-macOS-*.zip
+
   build-windows-x64:
     runs-on: windows-latest
     timeout-minutes: 40
@@ -91,7 +128,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip wheel setuptools
           pip install -e ./backend "pyinstaller>=6.10"
-          try { pip install sherpa-onnx } catch { Write-Host "sherpa-onnx optional install skipped" }
+          pip install sherpa-onnx; $LASTEXITCODE = 0
 
       - name: Download MobileSAM ONNX weights
         shell: pwsh
@@ -179,51 +216,11 @@ jobs:
           path: dist/GameCraft-*-win64.zip
           retention-days: 30
 
-  publish-release:
-    needs: [build-macos-arm64, build-windows-x64]
-    runs-on: ubuntu-latest
-    if: startsWith(github.ref, 'refs/tags/v') || inputs.tag_name != ''
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Download built release assets
-        uses: actions/download-artifact@v4
-        with:
-          path: release-assets
-          merge-multiple: true
-
-      - name: Prepare release notes
-        id: meta
-        run: |
-          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            TAG="${GITHUB_REF_NAME}"
-          else
-            TAG="${{ inputs.tag_name }}"
-          fi
-          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
-          python3 - <<'PY'
-          import json
-          data = json.load(open("version.json", encoding="utf-8"))
-          notes = data.get("notes", "")
-          ver = data.get("version", "")
-          body = f"""## GameCraft {ver}
-
-{notes}
-
-### 安装包说明
-- **macOS (Apple Silicon M1–M4)**：`GameCraft-{ver}-macOS-arm64.dmg`（或 `GameCraft-{ver}-macOS-arm64.zip` 解压直接拖入「应用程序」）
-- **Windows (x64)**：`GameCraft-{ver}-win64.zip`（解压后运行 `GameCraft/GameCraft.exe`）
-"""
-          open("RELEASE_NOTES.md", "w", encoding="utf-8").write(body)
-          PY
-          ls -lh release-assets/
-
-      - name: Publish GitHub Release (macOS + Windows)
+      - name: Publish Windows asset to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.tag_name != ''
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ steps.meta.outputs.tag }}
-          name: GameCraft ${{ steps.meta.outputs.tag }}
-          body_path: RELEASE_NOTES.md
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || inputs.tag_name }}
+          name: GameCraft ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || inputs.tag_name }}
           files: |
-            release-assets/*
+            dist/GameCraft-*-win64.zip
