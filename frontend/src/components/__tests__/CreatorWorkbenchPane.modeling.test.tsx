@@ -244,4 +244,84 @@ describe("Modeling Editor Phase 1 Creation Experience", () => {
     fireEvent.click(screen.getByRole("button", { name: "撤销" }));
     expect((screen.getByLabelText("部件位置X") as HTMLInputElement).value).not.toBe("3.5");
   });
+
+  it("Phase 3: executes voice commandEvent actions and publishes enriched live context to /api/workbench/context", async () => {
+    const fetchMock = makeMockFetch();
+    globalThis.fetch = fetchMock as any;
+    const agentRef = React.createRef<any>();
+    const baseProps = {
+      tab: "workbench" as const,
+      project: "proj-model-p3",
+      session: "sess-m5",
+      pick: null,
+      connected: false,
+      live: false,
+      onLive: () => {},
+      onTabChange: () => {},
+      agentRef,
+      onClose: () => {},
+    };
+
+    const { rerender } = render(<CreatorWorkbenchPane {...baseProps} commandEvent={null} />);
+    const stage = screen.getByTestId("mock-stage-3d");
+
+    // 1. Voice command: generate cabin prop preset (8 parts, 2 sockets)
+    rerender(
+      <CreatorWorkbenchPane
+        {...baseProps}
+        commandEvent={{ seq: 1, action: "model_prop_preset", payload: { preset: "cabin" } }}
+      />
+    );
+    expect(Number(stage.getAttribute("data-part-count"))).toBe(8);
+    expect(screen.getByText(/挂点 \(2\)/)).toBeTruthy();
+
+    // 2. Voice command: apply cyber_neon palette
+    rerender(
+      <CreatorWorkbenchPane
+        {...baseProps}
+        commandEvent={{ seq: 2, action: "model_palette", payload: { palette: "cyber_neon" } }}
+      />
+    );
+    expect(stage.getAttribute("data-first-color")).toBe("#1e293b");
+
+    // 3. Voice command: add wedge part (9 parts)
+    rerender(
+      <CreatorWorkbenchPane
+        {...baseProps}
+        commandEvent={{ seq: 3, action: "model_add_part", payload: { shape: "wedge" } }}
+      />
+    );
+    expect(Number(stage.getAttribute("data-part-count"))).toBe(9);
+
+    // 4. Voice command: add socket (3 sockets)
+    rerender(
+      <CreatorWorkbenchPane
+        {...baseProps}
+        commandEvent={{ seq: 4, action: "model_add_socket", payload: {} }}
+      />
+    );
+    expect(screen.getByText(/挂点 \(3\)/)).toBeTruthy();
+
+    // 5. Voice command: undo restores 2 sockets
+    rerender(
+      <CreatorWorkbenchPane
+        {...baseProps}
+        commandEvent={{ seq: 5, action: "model_undo", payload: {} }}
+      />
+    );
+    expect(screen.getByText(/挂点 \(2\)/)).toBeTruthy();
+
+    // 6. Verify /api/workbench/context received enriched modeling fields
+    await waitFor(() => {
+      const ctxCalls = fetchMock.mock.calls.filter(([u]) => String(u).includes("/api/workbench/context"));
+      expect(ctxCalls.length).toBeGreaterThan(0);
+      const lastBody = JSON.parse(String(ctxCalls[ctxCalls.length - 1][1]?.body || "{}"));
+      expect(lastBody.activePropPreset).toBe("cabin");
+      expect(lastBody.editingSource).toBe("demo");
+      expect(typeof lastBody.undoCount).toBe("number");
+      expect(lastBody.undoCount).toBeGreaterThanOrEqual(2);
+      expect(lastBody.selectedPart).toBeTruthy();
+      expect(lastBody.selectedPart.shape).toBe("wedge");
+    });
+  });
 });

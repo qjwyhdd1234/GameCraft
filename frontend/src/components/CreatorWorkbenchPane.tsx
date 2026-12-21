@@ -19,8 +19,14 @@ export interface EditingContext {
 }
 export const STAGE_TABS: WorkbenchTab[] = ["workbench", "vfx", "entity"];
 export type StageAgent = (action: string, payload: Record<string, any>) => Promise<Record<string, any>>;
-export const viewActions = new Set(["camera", "wireframe", "sockets", "manual_panels", "manual_cmd", "split_live",
-  "vfx_play", "vfx_speed", "vfx_backdrop", "vfx_on_prop", "model_select_part", "entity_jump", "load_studio_target"]);
+export const viewActions = new Set([
+  "camera", "wireframe", "sockets", "manual_panels", "manual_cmd", "split_live",
+  "vfx_play", "vfx_speed", "vfx_backdrop", "vfx_on_prop", "model_select_part",
+  "entity_jump", "load_studio_target",
+  "gizmo", "model_add_part", "model_prop_preset", "model_palette",
+  "model_ground_snap", "model_duplicate_part", "model_mirror_part",
+  "model_undo", "model_redo", "model_add_socket",
+]);
 
 async function apiJson(url: string, init?: RequestInit): Promise<any> {
   const res = await fetch(url, { headers: { "Content-Type": "application/json", ...(init?.headers || {}) }, ...init });
@@ -440,6 +446,8 @@ export const CreatorWorkbenchPane: React.FC<{
     void pullStudioSnapshot(pick.path);
   }, [tab, pick?.path, connected, pullStudioSnapshot]);
 
+  const commandHandlersRef = useRef<{[k: string]: (...args: any[]) => void}>({});
+
   useEffect(() => {
     if (!commandEvent) return;
     const { action, payload } = commandEvent;
@@ -467,6 +475,32 @@ export const CreatorWorkbenchPane: React.FC<{
     } else if (action === "model_select_part") {
       const nm = String(payload.name || payload.partName || "").trim();
       setSelectedPartName(nm); setStatusMsg(nm ? `建模舞台：已选中部件「${nm}」` : "建模舞台：已取消选中");
+    } else if (action === "gizmo") {
+      const labels: Record<string, string> = { translate: "移动操柄", rotate: "旋转操柄", scale: "缩放操柄", off: "已关闭操柄" };
+      const m = String(payload.mode || "off");
+      setStatusMsg(`建模舞台：${labels[m] || m}`);
+    } else if (action === "model_add_part") {
+      const rawShape = String(payload.shape || "").toLowerCase();
+      const valid = ["block", "ball", "cylinder", "cone", "wedge"].includes(rawShape) ? rawShape : undefined;
+      commandHandlersRef.current.addPart?.(valid);
+    } else if (action === "model_prop_preset") {
+      const pid = String(payload.preset || "").trim();
+      if (pid) commandHandlersRef.current.applyPropPreset?.(pid, payload.params);
+    } else if (action === "model_palette") {
+      const pal = String(payload.palette || "").trim();
+      if (pal) commandHandlersRef.current.applyPalette?.(pal);
+    } else if (action === "model_ground_snap") {
+      commandHandlersRef.current.groundSnap?.();
+    } else if (action === "model_duplicate_part") {
+      commandHandlersRef.current.duplicatePart?.();
+    } else if (action === "model_mirror_part") {
+      commandHandlersRef.current.mirrorPartX?.();
+    } else if (action === "model_add_socket") {
+      commandHandlersRef.current.addSocket?.();
+    } else if (action === "model_undo") {
+      commandHandlersRef.current.undoModelEdit?.();
+    } else if (action === "model_redo") {
+      commandHandlersRef.current.redoModelEdit?.();
     } else if (action === "load_studio_target") {
       void pullStudioSnapshot(String(payload.path || ""), String(payload.objectId || ""), Boolean(payload.useSelection));
     } else if (action === "entity_jump") {
@@ -501,24 +535,43 @@ export const CreatorWorkbenchPane: React.FC<{
     return () => window.removeEventListener("gamecraft-map-updated", upd);
   }, [refreshAll, project, tab]);
 
-  const buildWbContext = useCallback((frameB64?: string) => ({
-    open: true,
-    activeEditor: tab,
-    project,
-    stageTitle,
-    stageParts: stageParts.slice(0, 40).map((pt) => ({
-      name: pt.name, shape: pt.shape, size: pt.size, pos: pt.pos, color: pt.color,
-    })),
-    selectedPartName,
-    scaleXYZ,
-    tintHex,
-    sockets: stageSockets.map((s) => s.name),
-    draftCount: drafts.length,
-    vfx: vfxState,
-    entity: { name: entityStage.name, walkSpeed: entityStage.walkSpeed, jumpPower: entityStage.jumpPower, health: entityStage.health, maxHealth: entityStage.maxHealth, dirty: entityDirty },
-    map: { assetCount: assets.length, batchCount: (mapState?.batches ?? []).length },
-    ...(frameB64 ? { stageFrameJpegB64: frameB64 } : {}),
-  }), [tab, project, stageTitle, stageParts, selectedPartName, scaleXYZ, tintHex, stageSockets, drafts.length, vfxState, entityStage, entityDirty, assets.length, mapState]);
+  const buildWbContext = useCallback((frameB64?: string) => {
+    const curPart = stageParts.find((p) => p.name === selectedPartName) || null;
+    return {
+      open: true,
+      activeEditor: tab,
+      project,
+      stageTitle,
+      stageParts: stageParts.slice(0, 40).map((pt) => ({
+        name: pt.name, shape: pt.shape, size: pt.size, pos: pt.pos, color: pt.color,
+      })),
+      selectedPartName,
+      selectedPart: curPart ? {
+        name: curPart.name,
+        shape: curPart.shape || "block",
+        pos: curPart.pos,
+        size: curPart.size,
+        rot: curPart.rot || [0, 0, 0],
+        color: curPart.color,
+        material: curPart.material || "SmoothPlastic",
+        transparency: curPart.transparency ?? 0,
+      } : null,
+      activePropPreset: activePropPreset || null,
+      propParams: activePropPreset ? propParams : {},
+      undoCount: modelUndoStack.length,
+      redoCount: modelRedoStack.length,
+      editingSource: editingCtx.source,
+      activeDraftId: editingCtx.activeDraftId,
+      scaleXYZ,
+      tintHex,
+      sockets: stageSockets.map((s) => s.name),
+      draftCount: drafts.length,
+      vfx: vfxState,
+      entity: { name: entityStage.name, walkSpeed: entityStage.walkSpeed, jumpPower: entityStage.jumpPower, health: entityStage.health, maxHealth: entityStage.maxHealth, dirty: entityDirty },
+      map: { assetCount: assets.length, batchCount: (mapState?.batches ?? []).length },
+      ...(frameB64 ? { stageFrameJpegB64: frameB64 } : {}),
+    };
+  }, [tab, project, stageTitle, stageParts, selectedPartName, activePropPreset, propParams, modelUndoStack.length, modelRedoStack.length, editingCtx.source, editingCtx.activeDraftId, scaleXYZ, tintHex, stageSockets, drafts.length, vfxState, entityStage, entityDirty, assets.length, mapState]);
 
   useEffect(() => {
     void apiJson("/api/workbench/context", { method: "POST", body: JSON.stringify(buildWbContext()) }).catch(() => {});
@@ -642,15 +695,16 @@ export const CreatorWorkbenchPane: React.FC<{
     setStatusMsg("已重做建模操作");
   };
 
-  const handleAddPart = () => {
+  const handleAddPart = (shapeOverride?: "block" | "ball" | "cylinder" | "cone" | "wedge") => {
+    const shape = shapeOverride || newPartShape;
     const shapeLabel: Record<string, string> = { block: "Block", ball: "Sphere", cylinder: "Cylinder", cone: "Cone", wedge: "Wedge" };
-    const name = uniquePartName(shapeLabel[newPartShape] || "Part", stageParts);
+    const name = uniquePartName(shapeLabel[shape] || "Part", stageParts);
     const anchorY = selectedPart ? Number((selectedPart.pos[1] + selectedPart.size[1] * 0.5 + 0.6).toFixed(2)) : 0.6;
     const anchorX = selectedPart ? selectedPart.pos[0] : 0;
     const anchorZ = selectedPart ? selectedPart.pos[2] : 0;
     const nextPart: StagePart = {
       name,
-      shape: newPartShape,
+      shape,
       pos: [anchorX, anchorY, anchorZ],
       size: [1.2, 1.2, 1.2],
       color: "#60a5fa",
@@ -773,6 +827,18 @@ export const CreatorWorkbenchPane: React.FC<{
     if (!pal) return;
     const next = applyColorPaletteToParts(stageParts, paletteId);
     commitStageEdit(next, { status: `已应用配色板：${pal.label}` });
+  };
+
+  commandHandlersRef.current = {
+    addPart: (shape?: "block" | "ball" | "cylinder" | "cone" | "wedge") => handleAddPart(shape),
+    applyPropPreset: (presetId: PropPresetId, params?: Record<string, number>) => handleApplyPropPreset(presetId, params),
+    applyPalette: (paletteId: PaletteId) => handleApplyPalette(paletteId),
+    groundSnap: () => handleGroundSnap(),
+    duplicatePart: () => handleDuplicatePart(),
+    mirrorPartX: () => handleMirrorPartX(),
+    addSocket: () => handleAddSocket(),
+    undoModelEdit: () => undoModelEdit(),
+    redoModelEdit: () => redoModelEdit(),
   };
 
   const batches = (mapState?.batches ?? []).filter((b: any) => !b.meta?.projectId || b.meta.projectId === project);
@@ -1001,7 +1067,7 @@ export const CreatorWorkbenchPane: React.FC<{
                   <option value="cone">圆锥</option>
                   <option value="wedge">楔形</option>
                 </select>
-                <button type="button" className="btn btn-ghost sm" onClick={handleAddPart}>+ 部件</button>
+                <button type="button" className="btn btn-ghost sm" onClick={() => handleAddPart()}>+ 部件</button>
                 <button type="button" className="btn btn-ghost sm" disabled={!selectedPart} onClick={handleDuplicatePart}>复制</button>
                 <button type="button" className="btn btn-ghost sm" disabled={!selectedPart} onClick={handleMirrorPartX}>X镜像</button>
                 <button type="button" className="btn btn-ghost sm" onClick={handleGroundSnap}>贴地</button>

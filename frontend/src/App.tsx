@@ -731,6 +731,7 @@ export default function App() {
         }
         // Auto-open appropriate editor tab if needed
         if (act === "load_studio_target") showCreator("workbench");
+        else if ((act.startsWith("model_") || act === "gizmo") && creatorTab !== "workbench") showCreator("workbench");
         else if (act.startsWith("vfx_") && creatorTab !== "vfx") showCreator("vfx");
         else if (act === "entity_jump" && creatorTab !== "entity") showCreator("entity");
         else if (!creatorTab) showCreator("workbench");

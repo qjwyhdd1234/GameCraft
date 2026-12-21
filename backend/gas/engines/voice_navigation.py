@@ -55,16 +55,58 @@ VOICE_UI_ACTIONS = {"get_state", "ui.set_theme", "ui.set_layout", "ui.open_setti
                     "ui.toggle_panel", "ui.workbench_action", "ui.set_left_view", "ui.switch_project",
                     "ui.switch_session", "ui.replay_onboarding", "ui.onboarding_step", "ui.onboarding_next",
                     "ui.onboarding_finish", "ui.replay_splash"}
-VOICE_VIEW_ACTIONS = {"camera", "wireframe", "sockets", "split_live", "manual_panels", "manual_cmd",
-                      "vfx_play", "vfx_speed", "vfx_backdrop", "vfx_on_prop", "model_select_part",
-                      "entity_jump", "load_studio_target"}
+VOICE_VIEW_ACTIONS = {
+    "camera", "wireframe", "sockets", "split_live", "manual_panels", "manual_cmd",
+    "vfx_play", "vfx_speed", "vfx_backdrop", "vfx_on_prop", "model_select_part",
+    "entity_jump", "load_studio_target",
+    "gizmo", "model_add_part", "model_prop_preset", "model_palette",
+    "model_ground_snap", "model_duplicate_part", "model_mirror_part",
+    "model_undo", "model_redo", "model_add_socket",
+}
 CONTENT_REQUEST = re.compile(r"代码|脚本|编程|逻辑|修复|重构|编写|写回|应用到实机|替换回实机|改造|创建|生成|添加|新增|删除|重做|细化|制作|建造|修改|改成|改为|调整|调到|调成|变成|变大|变小|放大一点|缩小一点|树冠|树干|树枝|这棵|移速|跳跃高度|血量|模型变|模型染色|重置大小|重置缩放|变出|调为|设为|加快|加密|降低|提高|火星|焰心|烟雾层|移动速度|生命上限")
+
+_HARD_AGENT_GUARD = re.compile(
+    r"代码|脚本|编程|逻辑|修复|重构|编写|写回|应用到实机|替换回实机|树冠|树干|树枝|这棵|移速|跳跃高度|血量|火星|焰心|烟雾层|移动速度|生命上限|studio"
+)
+_LOCAL_NEGATION = re.compile(r"别|不要|不用|不想|禁止")
+
+_MODEL_LOCAL_EXACT = (
+    # 3D Gizmo modes (deterministic local preview manipulation)
+    (("移动操柄", "平移操柄", "切到移动", "移动模式"), {"action": "gizmo", "mode": "translate"}),
+    (("旋转操柄", "切到旋转", "旋转模式"), {"action": "gizmo", "mode": "rotate"}),
+    (("缩放操柄", "切到缩放", "缩放模式"), {"action": "gizmo", "mode": "scale"}),
+    (("关闭操柄", "隐藏操柄", "取消操柄", "退出操柄"), {"action": "gizmo", "mode": "off"}),
+    # Non-tree parametric prop presets (reversible local stage templates)
+    (("营地木屋", "来个木屋", "生成木屋", "建个木屋", "木屋预设"), {"action": "model_prop_preset", "preset": "cabin"}),
+    (("木栅栏", "栅栏预设", "生成栅栏", "来排栅栏"), {"action": "model_prop_preset", "preset": "fence"}),
+    (("营地篝火", "来个篝火", "生成篝火", "篝火预设"), {"action": "model_prop_preset", "preset": "campfire"}),
+    (("铁艺路灯", "生成路灯", "来个路灯", "路灯预设"), {"action": "model_prop_preset", "preset": "streetlamp"}),
+    (("岩石堆", "石头堆", "生成岩石", "来堆石头", "岩石预设"), {"action": "model_prop_preset", "preset": "boulder"}),
+    # One-click color palettes (reversible local preview recolor)
+    (("写实营地配色", "营地配色", "换成营地色"), {"action": "model_palette", "palette": "camp_warm"}),
+    (("魔法森林配色", "魔幻森林配色", "魔法配色"), {"action": "model_palette", "palette": "magic_forest"}),
+    (("赛博霓虹配色", "赛博配色", "霓虹配色"), {"action": "model_palette", "palette": "cyber_neon"}),
+    (("雪原遗迹配色", "雪原配色", "冰原配色"), {"action": "model_palette", "palette": "snow_ruin"}),
+    # Direct modeling primitive creation & helpers (all backed by 30-step undo stack)
+    (("加个方块", "新增方块", "添加方块", "来个方块"), {"action": "model_add_part", "shape": "block"}),
+    (("加个球体", "加个球", "新增球体", "添加球体", "来个球"), {"action": "model_add_part", "shape": "ball"}),
+    (("加个圆柱", "新增圆柱", "添加圆柱", "来个圆柱"), {"action": "model_add_part", "shape": "cylinder"}),
+    (("加个圆锥", "新增圆锥", "添加圆锥", "来个圆锥"), {"action": "model_add_part", "shape": "cone"}),
+    (("加个楔形", "加个斜坡", "新增楔形", "添加楔形", "来个斜坡"), {"action": "model_add_part", "shape": "wedge"}),
+    (("部件贴地", "模型贴地", "贴地对齐", "落到地面"), {"action": "model_ground_snap"}),
+    (("复制当前部件", "复制部件", "复制这个部件"), {"action": "model_duplicate_part"}),
+    (("x轴镜像", "镜像当前部件", "镜像部件", "左右镜像"), {"action": "model_mirror_part"}),
+    (("加个挂点", "新增挂点", "添加挂点"), {"action": "model_add_socket"}),
+    (("撤销建模", "撤销上一步建模", "建模撤销"), {"action": "model_undo"}),
+    (("重做建模", "重做上一步建模", "建模重做"), {"action": "model_redo"}),
+)
 
 _WB_EXACT = (
     (("顶视", "俯视", "从上看"), {"action": "camera", "preset": "top"}),
     (("前视", "正面看", "正视"), {"action": "camera", "preset": "front"}),
     (("侧视", "侧面看"), {"action": "camera", "preset": "side"}),
     (("透视", "默认视角", "复位视角", "重置视角"), {"action": "camera", "preset": "persp"}),
+    (("适配视角", "居中适配", "聚焦模型", "适配模型"), {"action": "camera", "preset": "fit"}),
     (("暂停特效", "停止特效", "特效暂停"), {"action": "vfx_play", "value": False}),
     (("播放特效", "继续特效", "特效播放"), {"action": "vfx_play", "value": True}),
     (("慢放", "0.5倍速", "半速"), {"action": "vfx_speed", "value": 0.5}),
@@ -78,7 +120,20 @@ _WB_EXACT = (
     (("试跳", "测试跳跃", "跳一下"), {"action": "entity_jump"}),
 )
 
+
+def _match_local_modeling_preview(u: str) -> tuple[str, dict] | None:
+    if _HARD_AGENT_GUARD.search(u) or _LOCAL_NEGATION.search(u):
+        return None
+    for keys, payload in _MODEL_LOCAL_EXACT:
+        if any(k in u for k in keys):
+            return "ui.workbench_action", dict(payload)
+    return None
+
+
 def match_workbench_action(u: str) -> tuple[str, dict] | None:
+    local_hit = _match_local_modeling_preview(u)
+    if local_hit:
+        return local_hit
     if CONTENT_REQUEST.search(u):
         return None
     for keys, payload in _WB_EXACT:
