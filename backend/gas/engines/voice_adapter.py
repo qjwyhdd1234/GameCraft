@@ -33,6 +33,7 @@ import uuid
 from ..agent.feature_builder import upsert_feature_plan
 from ..agent.editor_tasks import EDITORS, edit_stage, read_stage, execute_forest_task
 from .voice_navigation import VOICE_UI_ACTIONS, VOICE_VIEW_ACTIONS, match_navigation
+from .intent_resolution import resolve_intent
 from ..config import APP_DATA_DIR, SNAPSHOTS_DIR, ConfigStore
 from ..db import StudioDB
 from .scene_transaction import (
@@ -310,6 +311,7 @@ class VoiceAdapterEngine:
         self._active_proposal_id: str = ""
         self._seen_proposal_titles: list[str] = []
         self.map_editor = None
+        self.m4_builder: Any = None
         self._checkpoint_context = None
         self._approvals: dict[str, dict[str, Any]] = {}
         self._human_actions: dict[str, dict[str, Any]] = {}
@@ -1430,6 +1432,53 @@ class VoiceAdapterEngine:
             "path": str(pinned.get("path") or ""),
         }
 
+    def _collect_intent_context(self) -> tuple[dict[str, Any], list[str], list[str]]:
+        wb_ctx: dict[str, Any] = {}
+        if self.control_plane and isinstance(getattr(self.control_plane, "ui_state", None), dict):
+            raw_wb = self.control_plane.ui_state.get("creatorWorkbench")
+            if isinstance(raw_wb, dict):
+                wb_ctx = raw_wb
+        must_preserve: list[str] = []
+        m4 = getattr(self, "m4_builder", None)
+        if m4 is not None and getattr(m4, "cards", None) is not None:
+            pid = "default"
+            try:
+                proj = self.config_store.get_project(None) or {}
+                pid = str(proj.get("id") or "default")
+            except Exception:
+                pid = "default"
+            try:
+                card = m4.cards.get_card(pid) or m4.cards.get_card("default") or {}
+                if isinstance(card, dict):
+                    must_preserve = [str(x).strip() for x in (card.get("mustPreserve") or []) if str(x).strip()]
+            except Exception:
+                must_preserve = []
+        locked_objects: list[str] = []
+        me = getattr(self, "map_editor", None)
+        if me is not None and hasattr(me, "snapshot_state"):
+            try:
+                snap = me.snapshot_state() or {}
+                raw_locked = snap.get("lockedObjects") or {}
+                if isinstance(raw_locked, dict):
+                    for key, val in raw_locked.items():
+                        if isinstance(val, dict):
+                            name = str(val.get("name") or val.get("objectId") or key or "").strip()
+                        else:
+                            name = str(val or key or "").strip()
+                        if name:
+                            locked_objects.append(name)
+                elif isinstance(raw_locked, list):
+                    for item in raw_locked:
+                        if isinstance(item, dict):
+                            name = str(item.get("name") or item.get("objectId") or "").strip()
+                        else:
+                            name = str(item or "").strip()
+                        if name:
+                            locked_objects.append(name)
+            except Exception:
+                locked_objects = []
+        return wb_ctx, must_preserve, locked_objects
+
     async def _tool_dispatch(self, params: dict[str, Any], caller: str) -> dict[str, Any]:
         instruction = str(params.get("instruction") or "").strip()
         if not instruction:
@@ -1441,6 +1490,18 @@ class VoiceAdapterEngine:
             navigation = match_navigation(instruction)
             if navigation and navigation[1].get("panel") == "creator_workbench":
                 return await self._tool_control_ui({"action": navigation[0], "payload": navigation[1]})
+            if navigation and navigation[0] == "ui.workbench_action" and str(navigation[1].get("action")) in VOICE_VIEW_ACTIONS and self.control_plane:
+                ui_res = await self._tool_control_ui({"action": navigation[0], "payload": navigation[1]})
+                wb_ctx, must_preserve, locked_objects = self._collect_intent_context()
+                intent_res = resolve_intent(
+                    instruction,
+                    workbench_ctx=wb_ctx,
+                    must_preserve=must_preserve,
+                    locked_objects=locked_objects,
+                    is_local_ui_action=True,
+                )
+                ui_res.setdefault("data", {})["intentResolution"] = intent_res
+                return ui_res
         stage = None
         explicit_code = re.search(r"代码|脚本|编程|逻辑|重构|插件|\b(?:luau|python|typescript)\b", instruction, re.I)
         explicit_stage = re.search(r"建模编辑器|建模舞台|当前模型|这棵树|树冠|树干|选中部件|画面里.{0,6}模型", instruction)
@@ -1498,6 +1559,13 @@ class VoiceAdapterEngine:
         if_busy = str(params.get("if_busy") or "steer").strip().lower()
         user_confirmed = bool(params.get("user_confirmed", False))
         short_title = instruction.splitlines()[0][:28]
+        wb_ctx, must_preserve, locked_objects = self._collect_intent_context()
+        intent_res = resolve_intent(
+            instruction,
+            workbench_ctx=wb_ctx,
+            must_preserve=must_preserve,
+            locked_objects=locked_objects,
+        )
         return await self._dispatch_or_gate(
             instruction=instruction,
             domain=domain,
@@ -1506,6 +1574,7 @@ class VoiceAdapterEngine:
             user_confirmed=user_confirmed,
             if_busy=if_busy,
             stage=stage,
+            intent_resolution=intent_res,
         )
 
     async def _adjust_preview(self, active, stage, instruction):
@@ -1536,6 +1605,7 @@ class VoiceAdapterEngine:
         build_steps: list[dict[str, Any]] | None = None,
         if_busy: str = "steer",
         stage: dict[str, Any] | None = None,
+        intent_resolution: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         proj, sid = self._active_project_and_session()
         policy = self.get_policy()
@@ -1568,7 +1638,8 @@ class VoiceAdapterEngine:
             }
 
         # Policy gate (Full Voice Confirmation enabled per user preference + mandatory auto-checkpoint!)
-        needs_confirm = (policy == "strict_ask") or (policy == "copilot_safe" and not user_confirmed)
+        has_conflict = bool(isinstance(intent_resolution, dict) and intent_resolution.get("strategy") == "confirm_constraint_conflict")
+        needs_confirm = (policy == "strict_ask") or (policy == "copilot_safe" and not user_confirmed) or (has_conflict and not user_confirmed)
         if needs_confirm or adjust_job:
             allow_voice_confirm = policy != "strict_ask"
             app_id = f"va_{uuid.uuid4().hex[:8]}"
@@ -1587,6 +1658,7 @@ class VoiceAdapterEngine:
                 "_stage": stage,
                 "_adjustJob": adjust_job,
                 "_context": [str(proj["id"]), str(sid)],
+                "_intentResolution": intent_resolution,
             }
             self._approvals[app_id] = approval
             if proposal:
@@ -1596,11 +1668,19 @@ class VoiceAdapterEngine:
             await self._emit_ui({"type": "voice_status", "voice": self.status()})
             await self._push_voice_event("approval_needed", {"approval": self._public_approval(approval)})
             hint = "说一声确认执行，或者点灵动岛放行就行。" if allow_voice_confirm else "请在灵动岛点击放行确认。"
+            spoken_summary = (
+                str((intent_resolution or {}).get("spokenPlan") or f"检测到保护约束冲突，等待确认：{title}")
+                if has_conflict
+                else f"等待确认：交给后台 Agent {'修改预览' if stage else '执行'}「{title}」。{hint}"
+            )
+            data_payload: dict[str, Any] = {"approval": self._public_approval(approval)}
+            if intent_resolution is not None:
+                data_payload["intentResolution"] = intent_resolution
             return {
                 "ok": True,
                 "mode": "awaiting_approval",
-                "spokenSummary": f"等待确认：交给后台 Agent {'修改预览' if stage else '执行'}「{title}」。{hint}",
-                "data": {"approval": self._public_approval(approval)},
+                "spokenSummary": spoken_summary,
+                "data": data_payload,
                 "uiProjection": {"pane": "unchanged", "approvalId": app_id},
             }
 
@@ -1614,6 +1694,7 @@ class VoiceAdapterEngine:
             proposal=proposal,
             build_steps=build_steps,
             stage=stage,
+            intent_resolution=intent_resolution,
         )
 
     def _public_approval(self, a: dict[str, Any]) -> dict[str, Any]:
@@ -1710,6 +1791,7 @@ class VoiceAdapterEngine:
         proposal: dict[str, Any] | None = None,
         build_steps: list[dict[str, Any]] | None = None,
         stage: dict[str, Any] | None = None,
+        intent_resolution: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         if proposal and proposal.get("brainMode") == "forest":
             return await self._plant_forest(proposal, title)
@@ -1846,7 +1928,7 @@ class VoiceAdapterEngine:
             "mode": "async_job",
             "jobId": job_id,
             "spokenSummary": f"已提交后台 Agent：{title}。正在处理，尚未完成。",
-            "data": {"job": job},
+            "data": {"job": job, **({"intentResolution": intent_resolution} if intent_resolution is not None else {})},
             "uiProjection": {"pane": "unchanged"},
         }
 
@@ -2480,6 +2562,7 @@ class VoiceAdapterEngine:
             proposal=prop,
             build_steps=target.get("buildSteps") or None,
             stage=target.get("_stage"),
+            intent_resolution=target.get("_intentResolution"),
         )
 
     # ------------------------------------------------------------------

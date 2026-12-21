@@ -1,0 +1,353 @@
+"""Deterministic Intent Resolution Engine (轻意图决策与低代价纠偏层).
+
+Design principles:
+- Allow creative uncertainty while keeping engineering execution deterministic.
+- Never interrogate the user with a questionnaire for open-ended creative prompts:
+  state a concise first-pass assumption, execute a reversible preview, and support
+  one-click / natural-language undo and refinement.
+- Strictly gate hard constraint conflicts (explicit "不要动X", M4 mustPreserve,
+  locked objects), high-risk operations (Studio writeback, bulk clear/delete),
+  and unresolved deictic target references ("把那边改宽" with no active selection).
+- Zero extra LLM round-trips on the hot path.
+"""
+
+from __future__ import annotations
+
+import re
+from typing import Any
+
+# Negative / preservation constraint extraction patterns
+_FORBID_ZH_RE = re.compile(
+    r"(?:不要|别|勿|请勿|切勿|不能|千万别|千万不要)"
+    r"(?:去)?(?:动|改|修改|删|删除|移除|碰|破坏|替换|覆盖|影响|变)"
+    r"(?:到|掉|了)?\s*([^，。！？；,;!?\n]{1,24})"
+)
+_PRESERVE_ZH_RE = re.compile(
+    r"(?:保留|保持|维持|不动)"
+    r"(?:原有|原来|当前|现在|原本)?(?:的)?\s*([^，。！？；,;!?\n]{1,24})"
+)
+_FORBID_EN_RE = re.compile(
+    r"\b(?:don't|do not|never)\s+(?:touch|change|modify|delete|remove|overwrite|alter)\s+"
+    r"(?:the\s+)?([a-zA-Z0-9_\- ]{2,28})",
+    re.IGNORECASE,
+)
+_PRESERVE_EN_RE = re.compile(
+    r"\b(?:keep|preserve|leave)\s+(?:the\s+)?([a-zA-Z0-9_\- ]{2,28})",
+    re.IGNORECASE,
+)
+
+# Trailing Chinese filler / clause boundary cleanup
+_TRAILING_PARTICLES_RE = re.compile(
+    r"(?:不变|原样|不要变|就行|即可|就好|吧|啊|呀|呢|啦|了|的|和|与|但是|但|不过|然后|并且|而且)+$"
+)
+_LEADING_PARTICLES_RE = re.compile(r"^(?:把|将|这[个棵座间条辆只盏块栋]?|那[个棵座间条辆只盏块栋]?|原有|原来|当前|现在|的)+")
+
+# High-risk engineering patterns
+_STUDIO_WRITEBACK_RE = re.compile(
+    r"(?:应用到实机|写回实机|替换回实机|确认应用|发布到实机|同步到实机|覆盖实机|"
+    r"(?:应用到|写回|同步到|发布到|覆盖)\s*studio|"
+    r"apply\s+to\s+studio|write\s*back\s+to\s+studio)",
+    re.IGNORECASE,
+)
+_BULK_DESTRUCTIVE_RE = re.compile(
+    r"(?:清空全部|全部删除|删除所有|删掉所有|清空(?:整个)?场景|清空(?:整个)?地图|重置整个|销毁全部|全部清空|"
+    r"clear\s+all|delete\s+all|remove\s+all|reset\s+everything|wipe\s+scene)",
+    re.IGNORECASE,
+)
+
+# Mutating verbs for constraint-conflict checking
+_MUTATE_VERB_RE = re.compile(
+    r"(?:删|删除|删掉|移除|清空|拆|拆掉|拆了|改|修改|改成|替换|覆盖|重做|重生成|"
+    r"移动|挪|挪走|换掉|去掉|抹掉|推平|铲平|调整|放大|缩小|旋转|拉高|拉宽|改宽|改窄|改色|涂|"
+    r"delete|remove|clear|replace|modify|change|move|destroy|overwrite|resize|scale|rotate|recolor)",
+    re.IGNORECASE,
+)
+
+# Deictic pronouns indicating an external target reference
+_DEICTIC_RE = re.compile(
+    r"(?:那边|那儿|那里|这边|这儿|这里|那个|这个|它们|它|这几个|那几个|"
+    r"\bthat\s+one\b|\bthis\s+one\b|\bover\s+there\b|\bit\b)",
+    re.IGNORECASE,
+)
+
+# Concrete object/scene nouns that resolve a target even when a deictic word is present
+_CONCRETE_TARGET_RE = re.compile(
+    r"(?:树|红枫|橡树|松树|樱花|灯|路灯|灯罩|房子|屋|建筑|墙|门|窗|桥|路|小路|河|小溪|湖|"
+    r"山|地形|草|花|蘑菇|石头|岩石|木箱|箱子|车|船|塔|城堡|森林|村庄|小镇|角色|怪物|人物|"
+    r"特效|雾|光|月光|晨光|雨|火|粒子|天空|材质|模型|节点|"
+    r"\btree\b|\bhouse\b|\blamp\b|\broad\b|\briver\b|\bbridge\b|\brock\b|\bwall\b|\bdoor\b|\bforest\b|\bvfx\b)",
+    re.IGNORECASE,
+)
+
+# Open-ended creative generation / mood / aesthetic adjustment indicators
+_CREATIVE_OPEN_RE = re.compile(
+    r"(?:帮我做|做一个|建一个|生成一个|打造|营造|设计一个|想要|来个|弄个|"
+    r"风格|氛围|感觉|意境|气质|色调|画风|魔法|童话|神秘|温暖|阴森|梦幻|赛博|古风|废土|写实|卡通|"
+    r"森林|小镇|村庄|城堡|夜景|雨夜|晨光|月光|废墟|秘境|更温暖|更神秘|更有氛围|更梦幻|像童话|"
+    r"make\s+a|create\s+a|build\s+a|magical|cozy|moody|fairy\s*tale|atmosphere|vibe)",
+    re.IGNORECASE,
+)
+
+
+def _clean_target(raw: str) -> str:
+    text = str(raw or "").strip()
+    text = re.split(r"[，。！？；,;!?\n]|(?:但是|不过|然后|并且|而且|只改|只调|只动)", text, maxsplit=1)[0]
+    text = _LEADING_PARTICLES_RE.sub("", text).strip()
+    text = _TRAILING_PARTICLES_RE.sub("", text).strip()
+    return text
+
+
+def extract_constraints(text: str) -> list[dict[str, str]]:
+    """Extract explicit negative / preservation constraints from an utterance."""
+    raw = str(text or "").strip()
+    if not raw:
+        return []
+
+    found: list[dict[str, str]] = []
+    seen: set[str] = set()
+
+    def _add(target_raw: str, kind: str, matched: str) -> None:
+        cleaned = _clean_target(target_raw)
+        if not cleaned or len(cleaned) < 1:
+            return
+        # Skip purely generic pronouns
+        if cleaned in {"它", "这个", "那个", "这边", "那边", "原样", "不变", "it", "this", "that"}:
+            return
+        key = f"{kind}:{cleaned.lower()}"
+        if key in seen:
+            return
+        seen.add(key)
+        found.append({"target": cleaned, "kind": kind, "raw": matched.strip()})
+
+    for m in _FORBID_ZH_RE.finditer(raw):
+        _add(m.group(1), "forbid_modify", m.group(0))
+    for m in _PRESERVE_ZH_RE.finditer(raw):
+        _add(m.group(1), "preserve", m.group(0))
+    for m in _FORBID_EN_RE.finditer(raw):
+        _add(m.group(1), "forbid_modify", m.group(0))
+    for m in _PRESERVE_EN_RE.finditer(raw):
+        _add(m.group(1), "preserve", m.group(0))
+
+    return found
+
+
+def _strip_constraint_clauses(text: str) -> str:
+    """Remove self-declared negative/preservation clauses so they do not self-conflict."""
+    stripped = _FORBID_ZH_RE.sub(" ", text)
+    stripped = _PRESERVE_ZH_RE.sub(" ", stripped)
+    stripped = _FORBID_EN_RE.sub(" ", stripped)
+    stripped = _PRESERVE_EN_RE.sub(" ", stripped)
+    return stripped
+
+
+def check_constraint_conflicts(
+    text: str,
+    *,
+    must_preserve: list[str] | None = None,
+    locked_objects: list[str] | None = None,
+    explicit_constraints: list[str] | None = None,
+) -> list[dict[str, str]]:
+    """Detect whether mutating verbs in `text` target any protected or locked item."""
+    raw = str(text or "").strip()
+    if not raw:
+        return []
+
+    action_text = _strip_constraint_clauses(raw)
+    if not _MUTATE_VERB_RE.search(action_text):
+        return []
+
+    action_lower = action_text.lower()
+    conflicts: list[dict[str, str]] = []
+    seen: set[str] = set()
+
+    def _scan(items: list[str] | None, source: str) -> None:
+        if not items:
+            return
+        for item in items:
+            name = str(item or "").strip()
+            if not name:
+                continue
+            # Require at least 2 chars for ASCII words to avoid noisy single-letter hits
+            if name.isascii() and len(name) < 2:
+                continue
+            key = name.lower()
+            if key in seen:
+                continue
+            if key in action_lower:
+                seen.add(key)
+                conflicts.append(
+                    {
+                        "target": name,
+                        "source": source,
+                        "reason": f"操作涉及受保护对象「{name}」（来源：{source}）",
+                    }
+                )
+
+    _scan(must_preserve, "mustPreserve")
+    _scan(locked_objects, "lockedObject")
+    _scan(explicit_constraints, "explicitConstraint")
+    return conflicts
+
+
+def resolve_intent(
+    text: str,
+    *,
+    workbench_ctx: dict[str, Any] | None = None,
+    has_pick: bool = False,
+    focused_part_paths: list[str] | None = None,
+    must_preserve: list[str] | None = None,
+    locked_objects: list[str] | None = None,
+    explicit_constraints: list[str] | None = None,
+    is_local_ui_action: bool = False,
+) -> dict[str, Any]:
+    """Classify an utterance and choose an execution strategy with zero LLM calls."""
+    raw = str(text or "").strip()
+    ctx = workbench_ctx if isinstance(workbench_ctx, dict) else {}
+
+    extracted = extract_constraints(raw)
+    conflicts = check_constraint_conflicts(
+        raw,
+        must_preserve=must_preserve,
+        locked_objects=locked_objects,
+        explicit_constraints=explicit_constraints,
+    )
+
+    selected_part = str(ctx.get("selectedPart") or ctx.get("selected_part") or "").strip()
+    active_editor = str(ctx.get("activeEditor") or ctx.get("active_editor") or "").strip()
+    has_target = bool(
+        has_pick
+        or (focused_part_paths and len(focused_part_paths) > 0)
+        or selected_part
+    )
+
+    is_studio_writeback = bool(_STUDIO_WRITEBACK_RE.search(raw))
+    is_bulk_destructive = bool(_BULK_DESTRUCTIVE_RE.search(raw))
+    has_deictic = bool(_DEICTIC_RE.search(raw))
+    has_concrete_noun = bool(_CONCRETE_TARGET_RE.search(raw))
+    is_mutating = bool(_MUTATE_VERB_RE.search(_strip_constraint_clauses(raw)))
+    is_creative_open = bool(_CREATIVE_OPEN_RE.search(raw))
+
+    preserve_names = [c["target"] for c in extracted]
+    preserve_suffix = (
+        f"同时严格保留「{'、'.join(preserve_names[:3])}」不动，"
+        if preserve_names
+        else ""
+    )
+
+    # 1. Hard constraint conflict — always gate
+    if conflicts:
+        conflict_names = "、".join(c["target"] for c in conflicts[:3])
+        strategy = "confirm_constraint_conflict"
+        risk_level = "high"
+        uncertainty = "clear"
+        error_class = "deterministic_engineering"
+        reversible = True
+        undo_mechanism = "snapshot_undo"
+        spoken_plan = (
+            f"这个操作会改动受保护的对象（{conflict_names}），按保护规则不会直接执行。"
+            "请确认是否解除保护并继续，或者告诉我保留它只改其他部分。"
+        )
+    # 2. High-risk Studio writeback or bulk clear/delete — always gate
+    elif is_studio_writeback or is_bulk_destructive:
+        strategy = "confirm_high_risk"
+        risk_level = "high"
+        uncertainty = "clear"
+        error_class = "deterministic_engineering"
+        reversible = not is_studio_writeback
+        undo_mechanism = "studio_checkpoint" if is_studio_writeback else "snapshot_undo"
+        if is_studio_writeback:
+            spoken_plan = "实机写回会直接更新 Roblox Studio 场景，请先确认预览效果后再执行写回。"
+        else:
+            spoken_plan = "这是大范围清空或删除操作，确认后我会先保存快照再执行，确保可以一键撤销。"
+    # 3. Deterministic local UI / modeling preview action — execute directly
+    elif is_local_ui_action:
+        strategy = "execute_local_preview"
+        risk_level = "low"
+        uncertainty = "clear"
+        error_class = "deterministic_engineering"
+        reversible = True
+        undo_mechanism = "editor_undo"
+        spoken_plan = "已直接执行本地预览操作，随时可以撤销。"
+    # 4. Unresolved deictic edit target ("把那边改宽一点" without selection/pick/noun)
+    elif has_deictic and is_mutating and not has_target and not has_concrete_noun:
+        strategy = "clarify_target"
+        risk_level = "medium"
+        uncertainty = "target_ambiguous"
+        error_class = "deterministic_engineering"
+        reversible = True
+        undo_mechanism = "editor_undo"
+        spoken_plan = "我还没看到你选中的具体对象，先点选目标或说出它的名字，我立刻帮你改。"
+    # 5. Open-ended creative request — execute reversible first pass without interrogating
+    elif is_creative_open:
+        strategy = "execute_preview_with_assumption"
+        risk_level = "low"
+        uncertainty = "creative_open"
+        error_class = "creative_preview"
+        reversible = True
+        undo_mechanism = "snapshot_undo"
+        spoken_plan = (
+            f"我先按一个清晰的首版方案直接生成可预览效果，{preserve_suffix}"
+            "做完后不满意可以随时调整或一键撤销。"
+        )
+    # 6. Standard clear edit — execute with checkpoint
+    else:
+        strategy = "execute_with_checkpoint"
+        risk_level = "low"
+        uncertainty = "clear"
+        error_class = "creative_preview"
+        reversible = True
+        undo_mechanism = "snapshot_undo"
+        spoken_plan = (
+            f"好的，我直接在预览工作台推进，{preserve_suffix}"
+            "每一步都支持撤销。"
+        )
+
+    resolution: dict[str, Any] = {
+        "ok": True,
+        "strategy": strategy,
+        "riskLevel": risk_level,
+        "uncertainty": uncertainty,
+        "errorClass": error_class,
+        "reversible": reversible,
+        "undoMechanism": undo_mechanism,
+        "activeEditor": active_editor,
+        "selectedPart": selected_part,
+        "targetResolved": has_target or has_concrete_noun or not has_deictic,
+        "extractedConstraints": extracted,
+        "constraintConflicts": conflicts,
+        "spokenPlan": spoken_plan,
+        "systemHint": "",
+    }
+    resolution["systemHint"] = format_resolution_guidance(resolution)
+    return resolution
+
+
+def format_resolution_guidance(resolution: dict[str, Any]) -> str:
+    """Produce a compact Chinese guidance note for prompt/agent injection."""
+    if not isinstance(resolution, dict):
+        return ""
+
+    parts: list[str] = []
+    strategy = str(resolution.get("strategy") or "")
+    conflicts = resolution.get("constraintConflicts") or []
+    extracted = resolution.get("extractedConstraints") or []
+
+    if conflicts:
+        targets = "、".join(str(c.get("target") or "") for c in conflicts if c.get("target"))
+        parts.append(
+            f"[硬约束冲突] 本次请求触及受保护对象（{targets}），未经用户明确确认不得修改这些对象。"
+        )
+    if extracted:
+        targets = "、".join(str(c.get("target") or "") for c in extracted if c.get("target"))
+        parts.append(f"[本轮保护约束] 严格保留以下对象/特征不动：{targets}。")
+    if strategy == "execute_preview_with_assumption":
+        parts.append(
+            "[创意先做再调] 这是一个开放创意需求，不要反问一串参数确认；"
+            "用1-2句说明首版假设后直接执行可撤销预览，让用户看实时画面再迭代。"
+        )
+    elif strategy == "clarify_target":
+        parts.append(
+            "[目标待确认] 用户使用了指代词但当前无选中对象，先简短确认目标对象再执行修改，避免改错对象。"
+        )
+
+    return " ".join(parts).strip()

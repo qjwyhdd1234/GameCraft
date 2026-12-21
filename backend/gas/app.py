@@ -110,6 +110,7 @@ from .engines.usage_tracker import collect_usage_snapshot
 from .engines.updater import get_update_manager
 from .engines.viewport_stream import ViewportStreamManager
 from .engines.voice_adapter import VoiceAdapterEngine
+from .engines.intent_resolution import resolve_intent
 from .engines.voice_realtime import VoiceRealtimeEngine
 from .engines.proxy import apply_system_proxy_to_env, format_network_error, resolve_proxy_settings
 from .engines.clash_ctl import ClashControllerClient
@@ -1613,11 +1614,98 @@ def create_app(
             m["picks"] = picks_out
         return {"messages": msgs}
 
+    def _resolve_live_intent(
+        text: str,
+        *,
+        project_id: str | None = None,
+        pick_ids: list[str] | None = None,
+        focused_part_paths: list[str] | None = None,
+        explicit_constraints: list[str] | None = None,
+        extra_must_preserve: list[str] | None = None,
+        extra_locked: list[str] | None = None,
+        wb_override: dict[str, Any] | None = None,
+        is_local_ui_action: bool = False,
+    ) -> dict[str, Any]:
+        wb_ctx: dict[str, Any] = dict(wb_override) if isinstance(wb_override, dict) else {}
+        if not wb_ctx:
+            cp = getattr(voice_adapter, "control_plane", None)
+            if cp is not None and isinstance(getattr(cp, "ui_state", None), dict):
+                raw_wb = cp.ui_state.get("creatorWorkbench")
+                if isinstance(raw_wb, dict):
+                    wb_ctx = dict(raw_wb)
+        must_preserve: list[str] = [str(x).strip() for x in (extra_must_preserve or []) if str(x).strip()]
+        m4 = getattr(voice_adapter, "m4_builder", None)
+        if m4 is not None and getattr(m4, "cards", None) is not None:
+            pid = str(project_id or "").strip()
+            if not pid:
+                try:
+                    pid = str((cfg.get_project(None) or {}).get("id") or "default")
+                except Exception:
+                    pid = "default"
+            try:
+                card = m4.cards.get_card(pid) or m4.cards.get_card("default") or {}
+                if isinstance(card, dict):
+                    for item in (card.get("mustPreserve") or []):
+                        s = str(item).strip()
+                        if s and s not in must_preserve:
+                            must_preserve.append(s)
+            except Exception:
+                pass
+        locked_objects: list[str] = [str(x).strip() for x in (extra_locked or []) if str(x).strip()]
+        me = getattr(voice_adapter, "map_editor", None)
+        if me is not None and hasattr(me, "snapshot_state"):
+            try:
+                snap = me.snapshot_state() or {}
+                raw_locked = snap.get("lockedObjects") or {}
+                if isinstance(raw_locked, dict):
+                    for key, val in raw_locked.items():
+                        name = str(val.get("name") or val.get("objectId") or key or "").strip() if isinstance(val, dict) else str(val or key or "").strip()
+                        if name and name not in locked_objects:
+                            locked_objects.append(name)
+                elif isinstance(raw_locked, list):
+                    for item in raw_locked:
+                        name = str(item.get("name") or item.get("objectId") or "").strip() if isinstance(item, dict) else str(item or "").strip()
+                        if name and name not in locked_objects:
+                            locked_objects.append(name)
+            except Exception:
+                pass
+        return resolve_intent(
+            text,
+            workbench_ctx=wb_ctx,
+            has_pick=bool(pick_ids),
+            focused_part_paths=focused_part_paths,
+            must_preserve=must_preserve,
+            locked_objects=locked_objects,
+            explicit_constraints=explicit_constraints,
+            is_local_ui_action=is_local_ui_action,
+        )
+
+    @app.post("/api/intent/resolve")
+    async def resolve_intent_endpoint(payload: dict[str, Any]):
+        text = str(payload.get("message") or payload.get("text") or "").strip()
+        res = _resolve_live_intent(
+            text,
+            project_id=payload.get("projectId"),
+            pick_ids=list(payload.get("pickIds") or []),
+            focused_part_paths=list(payload.get("focusedPartPaths") or []),
+            explicit_constraints=list(payload.get("explicitConstraints") or []),
+            extra_must_preserve=list(payload.get("mustPreserve") or []),
+            extra_locked=list(payload.get("lockedObjects") or []),
+            wb_override=payload.get("workbenchContext") if isinstance(payload.get("workbenchContext"), dict) else None,
+            is_local_ui_action=bool(payload.get("isLocalUiAction", False)),
+        )
+        return {"ok": True, "resolution": res}
+
     @app.post("/api/chat/turn")
     async def chat_turn(req: ChatTurnReq):
         if orchestrator is None:
             raise HTTPException(status_code=503, detail=f"Agent unavailable (degraded): {getattr(app.state, 'orchestrator_error', 'uninitialized')}")
         try:
+            intent_res = _resolve_live_intent(
+                req.message,
+                pick_ids=req.pick_ids,
+                focused_part_paths=req.focused_part_paths,
+            )
             res = await orchestrator.run_turn(
                 session_id=req.session_id,
                 user_text=req.message,
@@ -1632,6 +1720,7 @@ def create_app(
                 model_override=req.model,
                 effort_override=req.effort,
             )
+            res["intentResolution"] = intent_res
             res["snapshot"] = _decorate_snapshot(res.get("snapshot"))
             return res
         except Exception as exc:
@@ -1672,6 +1761,12 @@ def create_app(
                 await websocket.send_json(ev)
 
             try:
+                intent_res = _resolve_live_intent(
+                    str(raw.get("message") or "").strip(),
+                    pick_ids=list(raw.get("pick_ids") or []),
+                    focused_part_paths=list(raw.get("focused_part_paths") or []),
+                )
+                await _send({"type": "intent_resolution", "resolution": intent_res})
                 await orchestrator.run_turn(
                     session_id=session_id,
                     user_text=str(raw.get("message") or "").strip(),
@@ -4568,6 +4663,7 @@ def create_app(
 
     from .engines.adaptive_builder import AdaptiveBuildManager
     m4_builder = workbench_service(AdaptiveBuildManager, _MAP_DATA_DIR)
+    voice_adapter.m4_builder = m4_builder
 
     @app.post("/api/m4/creative-card")
     async def api_m4_upsert_card(payload: dict[str, Any]):
