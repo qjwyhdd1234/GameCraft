@@ -501,10 +501,17 @@ def parse_tree_voice_patch(utterance: str, current_recipe: Optional[Dict[str, An
         ("willow", ("垂柳", "柳树", "willow")),
         ("winter_dead", ("冬树", "枯树", "落叶树", "光秃", "光杆", "dead tree", "winter tree")),
     ]
+    # Preserve affirmed target in contrastive "不是 X 而是 Y" / "不是 X，是 Y" BEFORE negation stripping
+    text_clean = re.sub(
+        r"不是\s*[^，,。；;！!？?\n]{1,12}?\s*(?:而是|[，,]\s*是|要)\s*",
+        "",
+        text,
+        flags=re.IGNORECASE,
+    )
     text_clean = re.sub(
         r"(?:而不是|而非|不是|instead\s+of|rather\s+than)\s*[^，,。；;！!？?\n]+",
         "",
-        text,
+        text_clean,
         flags=re.IGNORECASE,
     )
     clauses = re.split(

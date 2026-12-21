@@ -1,7 +1,7 @@
 {
-  "version": "0.10.4",
+  "version": "0.10.5",
   "repo": "https://github.com/qjwyhdd1234/GameCraft",
   "branch": "main",
   "publishedAt": "2026-12-21",
-  "notes": "GameCraft 0.10.4 创作流程可靠性修复版。全面修复 5595520 复审全部 13 项问题（3 P0 / 8 P1 / 2 P2）：彻底移除末尾草稿回退并绑定统一 EditingContext、地图撒点预览服务端 planId 跨工程隔离绑定、地形撤销禁止无快照盲填、register->preview->apply 双向资产关联、cone/cylinder 几何分离与 replace_in_place 携带 parts/treeRecipe、redo 冻结快照重放、Agent VFX 批量挂载异步修复、attach_vfx_and_sync 锁定早退、LOD0 三角面数精确对齐 Three.js、语音对比否定句修复、build_place_map_batch_luau 资产去重压缩与前端 Vitest 真实组件测试基线。"
+  "notes": "统一 Agent/手动/语音操作计划与工程身份校验、跨工程副本写回拦截、多部件原位 diff 精修、保留特效挂点、部分撤销精确重做、紧凑计划存储、前端竞态修复与 CI 回归门禁。"
 }

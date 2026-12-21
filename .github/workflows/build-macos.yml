@@ -26,9 +26,19 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Build frontend
+      - name: Verify frontend typecheck & UI tests
         run: |
           npm --prefix frontend ci
+          npm --prefix frontend run typecheck
+          npm --prefix frontend run test:ui
+
+      - name: Verify backend regression suite
+        run: |
+          python3 -m pip install -r backend/requirements.txt
+          GAMECRAFT_DATA_DIR=/tmp/gc_ci_data PYTHONPATH=backend python3 -m unittest discover -s backend/tests -p "test_*.py"
+
+      - name: Build frontend
+        run: |
           npm --prefix frontend run build
 
       - name: Download MobileSAM ONNX weights

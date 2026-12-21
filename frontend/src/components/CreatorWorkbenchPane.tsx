@@ -101,6 +101,7 @@ export const CreatorWorkbenchPane: React.FC<{
   const rendered = useRef<StagePart[] | null>(null);
   const [previous, setPrevious] = useState<{ before: StagePart[]; after: StagePart[]; selection: string; tint: string; jobId?: string } | null>(null);
   const [loadingModel, setLoadingModel] = useState(false);
+  const [treeUpdating, setTreeUpdating] = useState(false);
   const [mapCatalog, setMapCatalog] = useState<any>(null);
   const [assetCatalog, setAssetCatalog] = useState<any>(null);
   const [vfxCatalog, setVfxCatalog] = useState<any>(null);
@@ -376,14 +377,18 @@ export const CreatorWorkbenchPane: React.FC<{
     const body = useSelection
       ? { path: "", objectId: "", useSelection: true, assignId: true }
       : { path: path || pick?.path || "", objectId: objectId || inspectedId || "", useSelection: false, assignId: true };
-    const res = await runAction("拉取 Studio 3D 几何快照", () =>
-      apiJson("/api/workbench/studio-mesh-snapshot", {
-        method: "POST",
-        body: JSON.stringify(body),
-      })
-    );
+    let res: any = null;
+    try {
+      res = await runAction("拉取 Studio 3D 几何快照", () =>
+        apiJson("/api/workbench/studio-mesh-snapshot", {
+          method: "POST",
+          body: JSON.stringify(body),
+        })
+      );
+    } finally {
+      if (request === loadId.current) setLoadingModel(false);
+    }
     if (request !== loadId.current || reqRev !== editingRevisionRef.current) return;
-    setLoadingModel(false);
     if (res?.ok && Array.isArray(res.parts) && res.parts.length) {
       setStageParts(res.parts);
       setStageSockets(Array.isArray(res.sockets) ? res.sockets : []);
@@ -537,13 +542,21 @@ export const CreatorWorkbenchPane: React.FC<{
 
   const applyTreeConfig = useCallback(async (label: string, payload: Record<string, any>) => {
     const reqRev = bumpEditingContext({ source: "draft", targetObjectId: null });
+    const reqLoadId = ++loadId.current;
+    setLoadingModel(false);
+    setTreeUpdating(true);
     setLoadedTarget(null);
     setTargetIds("");
     setLoadError("");
-    const res = await runAction(label, () => apiJson("/api/workbench/assets/tree/configure", {
-      method: "POST",
-      body: JSON.stringify({ draftId: treeDraftId || undefined, ...payload }),
-    }));
+    let res: any = null;
+    try {
+      res = await runAction(label, () => apiJson("/api/workbench/assets/tree/configure", {
+        method: "POST",
+        body: JSON.stringify({ draftId: treeDraftId || undefined, ...payload }),
+      }));
+    } finally {
+      if (reqLoadId === loadId.current) setTreeUpdating(false);
+    }
     if (reqRev !== editingRevisionRef.current) return null;
     if (res?.ok && res.draft) {
       const d = res.draft;
@@ -882,11 +895,11 @@ export const CreatorWorkbenchPane: React.FC<{
                 <button
                   type="button"
                   className="btn btn-primary sm"
-                  disabled={!treeDraftId || editingCtx.source !== "draft" || editingCtx.activeDraftId !== treeDraftId}
+                  disabled={!treeDraftId || treeUpdating || loadingModel || editingCtx.source !== "draft" || editingCtx.activeDraftId !== treeDraftId}
                   onClick={async () => {
                     const res = await runAction("参数化树入库并前往地图撒树", () => apiJson("/api/workbench/flow/promote-to-map", {
                       method: "POST",
-                      body: JSON.stringify({ draftId: treeDraftId, mode: "register" }),
+                      body: JSON.stringify({ draftId: treeDraftId, draftVersionId: editingCtx.draftVersionId || undefined, mode: "register" }),
                     }));
                     if (res?.ok && res.assetId) {
                       setLayout((prev) => ({ ...prev, assetIds: [String(res.assetId)] }));
@@ -898,7 +911,7 @@ export const CreatorWorkbenchPane: React.FC<{
               </div>
               {treeActiveLod && (
                 <div style={{ fontSize: 11, color: "var(--ink-2)", marginBottom: 8 }}>
-                  {treeActiveLod.label} · 估算 {treeActiveLod.estimatedTris} 面（Roblox ≤ 20,000 {treeActiveLod.robloxCompliant ? "✓" : "!"}）· {treeActiveLod.strategy}
+                  {treeActiveLod.label} · 预览 {treeActiveLod.actualPreviewTris ?? treeActiveLod.estimatedTris} 面（Roblox ≤ 20,000 {treeActiveLod.robloxCompliant ? "✓" : "!"}）· {treeActiveLod.strategy}
                 </div>
               )}
               <h4>造型精修（先试测，再替换）</h4>
@@ -989,14 +1002,14 @@ export const CreatorWorkbenchPane: React.FC<{
                       <button className="btn btn-ghost sm" disabled={!activeDraftId} onClick={() => runAction("切换版本锁定", () => apiJson(`/api/workbench/assets/${activeDraftId}/versions/lock`, { method: "POST", body: JSON.stringify({ locked: true, reason: "工作台手动保护" }) }))}>版本锁定</button>
                       <button className="btn btn-ghost sm" disabled={!activeDraftId} onClick={() => runAction("校验骨骼与挂点", () => apiJson(`/api/workbench/assets/${activeDraftId}/rig/validate`))}>骨骼校验</button>
                       <button className="btn btn-ghost sm" disabled={!activeDraftId} onClick={() => runAction("导出往返资产包", () => apiJson(`/api/workbench/assets/${activeDraftId}/export`))}>导出往返包</button>
-                      <button className="btn btn-primary sm" disabled={!activeDraftId} onClick={async () => {
-                        await runAction("入库并投放地图", () => apiJson("/api/workbench/flow/promote-to-map", { method: "POST", body: JSON.stringify({ draftId: activeDraftId, mode: "place", position: [0, 0, 0] }) }));
+                      <button className="btn btn-primary sm" disabled={!activeDraftId || treeUpdating || loadingModel} onClick={async () => {
+                        await runAction("入库并投放地图", () => apiJson("/api/workbench/flow/promote-to-map", { method: "POST", body: JSON.stringify({ draftId: activeDraftId, draftVersionId: editingCtx.draftVersionId || undefined, mode: "place", position: [0, 0, 0] }) }));
                       }}>入库投放地图</button>
-                      <button className="btn btn-ghost sm" disabled={!activeDraftId} onClick={async () => {
-                        await runAction("入库并撒播成林", () => apiJson("/api/workbench/flow/promote-to-map", { method: "POST", body: JSON.stringify({ draftId: activeDraftId, mode: "scatter", maxItems: 8, minSpacing: 6 }) }));
+                      <button className="btn btn-ghost sm" disabled={!activeDraftId || treeUpdating || loadingModel} onClick={async () => {
+                        await runAction("入库并撒播成林", () => apiJson("/api/workbench/flow/promote-to-map", { method: "POST", body: JSON.stringify({ draftId: activeDraftId, draftVersionId: editingCtx.draftVersionId || undefined, mode: "scatter", maxItems: 8, minSpacing: 6 }) }));
                       }}>撒播进地图</button>
-                      <button className="btn btn-ghost sm" disabled={!activeDraftId} onClick={async () => {
-                        await runAction("精修原位写回地图", () => apiJson("/api/workbench/flow/writeback", { method: "POST", body: JSON.stringify({ draftId: activeDraftId, scope: "single" }) }));
+                      <button className="btn btn-ghost sm" disabled={!activeDraftId || treeUpdating || loadingModel} onClick={async () => {
+                        await runAction("精修原位写回地图", () => apiJson("/api/workbench/flow/writeback", { method: "POST", body: JSON.stringify({ draftId: activeDraftId, draftVersionId: editingCtx.draftVersionId || undefined, scope: "single" }) }));
                       }}>写回地图</button>
                       <button className="btn btn-ghost sm" disabled={!activeDraftId} onClick={async () => {
                         const res = await runAction("资产质量审计", () => apiJson(`/api/workbench/assets/${activeDraftId}/audit`));

@@ -277,26 +277,58 @@ class AssetLibraryStore:
         return None
 
 
-def build_place_map_batch_luau(placements: list[dict[str, Any]], container_name: str = "__GAS_MAP_WORLD__") -> str:
-    """Create a batch of map objects with stable GameCraftObjectId, Layer, AssetId, snap-to-ground, and optional Light."""
-    import hashlib
-    shared_fields = (
-        "parts", "vfxSockets", "footprint", "color", "material",
-        "hasLight", "lightColor", "lightBrightness", "lightRange",
-        "proceduralType", "treeStyle",
-    )
+_SHARED_PLACEMENT_FIELDS = (
+    "parts", "vfxSockets", "footprint", "color", "material",
+    "hasLight", "lightColor", "lightBrightness", "lightRange",
+    "proceduralType", "treeStyle",
+)
+SCATTER_PLAN_TTL_SECONDS = 1800
+SCATTER_PLAN_MAX_KEEP = 20
+
+
+def _compact_placements(placements: list[dict[str, Any]]) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]]]:
+    """Deduplicate shared geometry/visual fields across instances for both Luau and disk persistence."""
     asset_defs: dict[str, dict[str, Any]] = {}
     compact_instances: list[dict[str, Any]] = []
     for it in placements:
-        shared = {k: it[k] for k in shared_fields if k in it and it[k] is not None}
+        shared = {k: it[k] for k in _SHARED_PLACEMENT_FIELDS if k in it and it[k] is not None}
         sig = hashlib.sha1(json.dumps(shared, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()[:10]
         aid = str(it.get("assetId") or "item")
         def_key = f"{aid}:{sig}"
         if def_key not in asset_defs:
             asset_defs[def_key] = shared
-        inst = {k: v for k, v in it.items() if k not in shared_fields}
+        inst = {k: v for k, v in it.items() if k not in _SHARED_PLACEMENT_FIELDS}
         inst["defKey"] = def_key
         compact_instances.append(inst)
+    return asset_defs, compact_instances
+
+
+def _expand_placements(asset_defs: dict[str, Any], instances: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for inst in instances:
+        merged = dict(asset_defs.get(str(inst.get("defKey") or "")) or {})
+        merged.update(inst)
+        merged.pop("defKey", None)
+        out.append(json.loads(json.dumps(merged)))
+    return out
+
+
+def _normalize_scatter_params(args: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "region": [round(float(x), 3) for x in (args.get("region") or [])],
+        "assetIds": [str(a) for a in (args.get("asset_ids") or [])],
+        "density": round(float(args.get("density", 0.012)), 6),
+        "minSpacing": round(float(args.get("min_spacing", 6.0)), 3),
+        "seed": int(args.get("seed", 42)),
+        "maxItems": int(args.get("max_items", 60)),
+        "layer": str(args.get("layer") or "foliage"),
+        "extraKeepouts": json.loads(json.dumps(args.get("extra_keepouts") or [])),
+    }
+
+
+def build_place_map_batch_luau(placements: list[dict[str, Any]], container_name: str = "__GAS_MAP_WORLD__") -> str:
+    """Create a batch of map objects with stable GameCraftObjectId, Layer, AssetId, snap-to-ground, and optional Light."""
+    asset_defs, compact_instances = _compact_placements(placements)
     return f"""
 local HttpService = game:GetService("HttpService")
 local ws = workspace
@@ -557,25 +589,34 @@ async def scatter_request(editor, payload, *, apply=False, bridge=None):
     except (TypeError, ValueError, OverflowError):
         return {"ok": False, "error": "请检查撒点区域、素材、数量、间距和避让范围。"}
     req_project_id = str(payload.get("projectId") or "")
+    now_ts = int(time.time())
+    req_params = _normalize_scatter_params(args)
     if apply:
         plan_id = str(payload.get("planId") or "").strip()
+        expected_sid = ""
         if plan_id:
             saved_plan = (editor._load().get("scatterPlans") or {}).get(plan_id)
             if not saved_plan:
                 return {"ok": False, "error": "预览计划已失效，请重新预览撒点后再写入。"}
+            if saved_plan.get("expiresAt") and now_ts > int(saved_plan["expiresAt"]):
+                return {"ok": False, "error": "预览计划已过期，请重新预览撒点后再写入。"}
             if str(saved_plan.get("projectId") or "") != req_project_id:
                 return {"ok": False, "error": "项目已切换，请重新预览撒点后再写入。"}
+            if saved_plan.get("params") and saved_plan["params"] != req_params:
+                return {"ok": False, "error": "撒点参数已改变，请重新预览后再写入。"}
             expected_sid = str(saved_plan.get("studioId") or "")
-            if bridge is not None and expected_sid:
+            if bridge is not None:
                 studios = await bridge.list_studios(poll_attempts=1, poll_delay=0.06)
                 live_sid = editable_studio_id(studios)
+                if not expected_sid:
+                    return {"ok": False, "error": "离线预览计划尚未绑定目标工程，请重新预览确认目标后再写入。"}
                 if not live_sid or live_sid != expected_sid:
                     return {"ok": False, "error": "工程已切换，请重新预览撒点后再写入。"}
         if "expectedPlacements" in payload:
             preview = editor.estimate_scatter(**args)
             if not preview.get("placements") or preview["placements"] != payload["expectedPlacements"]:
                 return {"ok": False, "error": "落点已变化，请重新预览后再写入。"}
-        return await editor.scatter_region(bridge, project_id=req_project_id, **args)
+        return await editor.scatter_region(bridge, studio_id=expected_sid, project_id=req_project_id, **args)
     plan = editor.estimate_scatter(**args)
     if plan.get("ok"):
         sid = ""
@@ -583,21 +624,29 @@ async def scatter_request(editor, payload, *, apply=False, bridge=None):
             studios = await bridge.list_studios(poll_attempts=1, poll_delay=0.06)
             sid = editable_studio_id(studios) or ""
         plan_id = f"plan_{uuid.uuid4().hex[:10]}"
+        asset_defs, compact_insts = _compact_placements(plan.get("placements") or [])
         editor._state = editor._load()
         plans = editor._state.setdefault("scatterPlans", {})
+        # Prune expired entries first
+        for pk in [k for k, v in plans.items() if v.get("expiresAt") and now_ts > int(v["expiresAt"])]:
+            plans.pop(pk, None)
         plans[plan_id] = {
             "planId": plan_id,
             "projectId": req_project_id,
             "studioId": sid,
-            "placements": plan.get("placements") or [],
-            "createdAt": int(time.time()),
+            "params": req_params,
+            "assetDefs": asset_defs,
+            "instances": compact_insts,
+            "createdAt": now_ts,
+            "expiresAt": now_ts + SCATTER_PLAN_TTL_SECONDS,
         }
-        if len(plans) > 50:
-            oldest = sorted(plans.items(), key=lambda kv: kv[1].get("createdAt", 0))[: len(plans) - 50]
+        if len(plans) > SCATTER_PLAN_MAX_KEEP:
+            oldest = sorted(plans.items(), key=lambda kv: kv[1].get("createdAt", 0))[: len(plans) - SCATTER_PLAN_MAX_KEEP]
             for k, _ in oldest:
                 plans.pop(k, None)
         editor._save()
         plan["planId"] = plan_id
+        plan["studioId"] = sid
     return plan
 
 
@@ -831,7 +880,10 @@ class MapEditorEngine:
             "lockedObjects": dict(self._state["lockedObjects"]),
             "groups": dict(self._state["groups"]),
             "roadCorridors": list(self._state["roadCorridors"]),
-            "batches": list(reversed(self._state["batches"][-20:])),
+            "batches": [
+                {k: v for k, v in b.items() if k not in ("frozenItems", "frozenAssetDefs", "frozenInstances")}
+                for b in reversed(self._state["batches"][-20:])
+            ],
             "terrainHistory": list(reversed((self._state.get("terrainHistory") or [])[-20:])),
             "activeAtmosphere": self._state.get("activeAtmosphere"),
             "redoCount": len(self._state.get("redoStack") or []),
@@ -930,7 +982,7 @@ class MapEditorEngine:
                 "objectId": f"gc_map_{seed}_{reg_tag}_{idx:03d}", "assetId": asset["assetId"], "name": f"{asset['name']}_{idx:02d}",
                 "pos": [px, 0.0, pz], "rotY": round(rng.uniform(0.0, 360.0), 1), "scale": round(rng.uniform(0.88, 1.16), 3),
                 "layer": layer, "locked": False, "snapToGround": True, "footprint": list(fp),
-                "triangles": int(asset.get("triangles") or 120), "color": asset.get("color", "#274c37"),
+                "triangles": int((asset.get("activeLod") or {}).get("actualPreviewTris") or asset.get("triangles") or 120), "color": asset.get("color", "#274c37"),
                 "material": asset.get("material", "Grass"), "hasLight": bool(asset.get("hasLight", False)),
                 "lightColor": asset.get("lightColor"), "lightBrightness": asset.get("lightBrightness"), "lightRange": asset.get("lightRange"),
             }
@@ -1005,7 +1057,8 @@ class MapEditorEngine:
             "status": "committed",
             "objectIds": oids,
             "committedObjects": {oid: objs_map[oid] for oid in oids},
-            "frozenItems": json.loads(json.dumps(placements)),
+            "frozenAssetDefs": _compact_placements(placements)[0],
+            "frozenInstances": _compact_placements(placements)[1],
             "meta": dict(meta or {}),
             "createdAt": int(time.time()),
         }
@@ -1174,7 +1227,12 @@ class MapEditorEngine:
         if not batch:
             return {"ok": False, "status": "unverified", "error": "地图记录已变动。"}
         batch["status"] = "partially_undone" if conflicts else "undone"
+        batch["removedIds"] = list(removable)
+        batch["preservedConflicts"] = list(conflicts)
         batch["undoneAt"] = int(time.time())
+        stack = self._state.setdefault("redoStack", [])
+        if not stack or stack[-1] != batch["batchId"]:
+            stack.append(batch["batchId"])
         self._save()
         return {"ok": True, "status": batch["status"], "batchId": batch["batchId"], "removedIds": removable, "preservedConflicts": conflicts}
 
@@ -1392,7 +1450,7 @@ async def _map_engine_sculpt_terrain(
         "status": "planned_offline",
         "studioApplied": False,
         "studioId": "",
-        "reversible": op_l not in NON_REVERSIBLE_TERRAIN_OPS,
+        "reversible": False,
         "createdAt": int(time.time()),
     }
     luau = build_terrain_sculpt_luau(rec)
@@ -1662,10 +1720,6 @@ async def _map_engine_undo_batches(
                 res = {"ok": False, "status": "none", "batchId": bid}
         else:
             res = await self.undo_last_batch(bridge, bid, skip_conflicts=skip_conflicts, force=force)
-            if res.get("ok") and res.get("status") in ("undone", "partially_undone"):
-                self._state = self._load()
-                self._state.setdefault("redoStack", []).append(bid)
-                self._save()
         results.append(res)
         if res.get("ok"):
             undone_ids.append(bid)
@@ -1689,7 +1743,9 @@ async def _map_engine_redo_last_batch(self: MapEditorEngine, bridge: Any) -> dic
         stack.pop()
         self._save()
         return {"ok": False, "error": f"找不到批次 {bid}"}
-    if b.get("frozenItems"):
+    if b.get("frozenAssetDefs") and b.get("frozenInstances"):
+        placements = _expand_placements(b["frozenAssetDefs"], b["frozenInstances"])
+    elif b.get("frozenItems"):
         placements = json.loads(json.dumps(b["frozenItems"]))
     else:
         placements = []
@@ -1721,6 +1777,10 @@ async def _map_engine_redo_last_batch(self: MapEditorEngine, bridge: Any) -> dic
             if lib_asset.get("vfxSockets"):
                 pl["vfxSockets"] = lib_asset["vfxSockets"]
             placements.append(pl)
+    # On partial undo, replay ONLY objects that were actually removed to prevent object_exists collisions
+    if b.get("removedIds"):
+        removed_set = {str(x) for x in b["removedIds"]}
+        placements = [p for p in placements if str(p.get("objectId") or "") in removed_set]
     studio_applied = False
     if bridge is not None and placements:
         sid, err = await self._require_studio(bridge, str(b.get("studioId") or ""))
@@ -1730,9 +1790,17 @@ async def _map_engine_redo_last_batch(self: MapEditorEngine, bridge: Any) -> dic
         studio_applied = bool(isinstance(res, dict) and res.get("ok") is True)
         if not studio_applied:
             return {"ok": False, "batchId": bid, "error": str((res or {}).get("error") or "实机重做失败"), "studioApplied": False}
+        # Readback verification before popping redoStack
+        oids = [str(p["objectId"]) for p in placements]
+        rb = await bridge.execute_luau(build_read_map_objects_luau(oids), studio_id=sid, timeout=12.0)
+        objs_map = rb.get("objects") if isinstance(rb, dict) and rb.get("ok") else None
+        if not isinstance(objs_map, dict) or any(oid not in objs_map for oid in oids):
+            return {"ok": False, "batchId": bid, "status": "unverified", "error": "重做后实机回读未通过，已保留重做记录。", "studioApplied": False}
     stack.pop()
     b["status"] = "committed" if (bridge is None or studio_applied) else "undone"
     b.pop("undoneAt", None)
+    b.pop("removedIds", None)
+    b.pop("preservedConflicts", None)
     self._save()
     return {"ok": True, "batchId": bid, "status": "redone", "restoredCount": len(placements), "studioApplied": studio_applied}
 

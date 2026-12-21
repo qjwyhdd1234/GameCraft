@@ -116,14 +116,96 @@ for _,id in ipairs(edit.ids) do
     end
 end
 if edit.restore and (#blocked>0 or #missing>0) then return result({ok=false,error="conflict"}) end
+local function hexColor(hex)
+    local ok, col = pcall(function() return Color3.fromHex(tostring(hex or "#c8a97e")) end)
+    if ok and col then return col end
+    return Color3.fromRGB(200, 169, 126)
+end
 for _,job in ipairs(jobs) do
     local d,p,obj = job.data,job.p,job.obj
     local cf = p.CFrame
-    p.Size=Vector3.new(table.unpack(d.dimensions))
-    p.CFrame=cf
-    p.Color=Color3.fromHex(d.colorHex)
-    p.CanCollide=d.canCollide
+    local addedParts, updatedParts, removedParts = 0, 0, 0
+    local updatedWithParts = false
+    if type(d.parts) == "table" and #d.parts > 0 and obj:IsA("Model") then
+        updatedWithParts = true
+        local baseCF = CFrame.new(cf.Position)
+        local keepNames = {}
+        local existing = {}
+        for _, child in ipairs(obj:GetChildren()) do
+            if child:IsA("BasePart") then existing[child.Name] = child end
+        end
+        for idx, pt in ipairs(d.parts) do
+            local pname = tostring(pt.name or ("Part_" .. tostring(idx)))
+            keepNames[pname] = true
+            local shp = string.lower(tostring(pt.shape or "block"))
+            local part = existing[pname]
+            local isNew = (part == nil)
+            if isNew then
+                part = Instance.new(shp == "wedge" and "WedgePart" or "Part")
+                part.Name = pname
+                part.Anchored = true
+                part:SetAttribute("GameCraftManaged", true)
+                part.Parent = obj
+                addedParts = addedParts + 1
+            else
+                updatedParts = updatedParts + 1
+            end
+            local pPos = pt.pos or {0, 0, 0}
+            local pSz = pt.size or {1, 1, 1}
+            local pRot = pt.rot or {0, 0, 0}
+            local localCF = CFrame.new(tonumber(pPos[1]) or 0, tonumber(pPos[2]) or 0, tonumber(pPos[3]) or 0)
+                * CFrame.Angles(tonumber(pRot[1]) or 0, tonumber(pRot[2]) or 0, tonumber(pRot[3]) or 0)
+            local pw = math.max(0.05, tonumber(pSz[1]) or 1)
+            local ph = math.max(0.05, tonumber(pSz[2]) or 1)
+            local pd = math.max(0.05, tonumber(pSz[3]) or 1)
+            if shp == "ball" then
+                if part:IsA("Part") then part.Shape = Enum.PartType.Ball end
+                part.Size = Vector3.new(pw, ph, pd)
+            elseif shp == "cylinder" then
+                if part:IsA("Part") then part.Shape = Enum.PartType.Cylinder end
+                part.Size = Vector3.new(ph, pw, pd)
+                localCF = localCF * CFrame.Angles(0, 0, math.rad(90))
+            elseif shp == "cone" then
+                if part:IsA("Part") then part.Shape = Enum.PartType.Block end
+                part.Size = Vector3.new(pw, ph, pd)
+                part:SetAttribute("GameCraftShape", "cone")
+                local mesh = part:FindFirstChildOfClass("SpecialMesh") or Instance.new("SpecialMesh")
+                mesh.MeshType = Enum.MeshType.FileMesh
+                mesh.MeshId = "rbxassetid://1033714"
+                mesh.Scale = Vector3.new(pw * 0.5, ph * 0.5, pd * 0.5)
+                mesh.Parent = part
+            else
+                if part:IsA("Part") then part.Shape = Enum.PartType.Block end
+                part.Size = Vector3.new(pw, ph, pd)
+            end
+            part.CFrame = baseCF * localCF
+            part.Color = hexColor(pt.color or d.colorHex)
+            part.CanCollide = (pt.canCollide ~= nil) and (pt.canCollide == true) or d.canCollide
+            pcall(function() part.Material = Enum.Material[tostring(pt.material or "SmoothPlastic")] end)
+            if idx == 1 then
+                obj.PrimaryPart = part
+                p = part
+            end
+        end
+        for ename, epart in pairs(existing) do
+            if not keepNames[ename] and epart:GetAttribute("GameCraftManaged") == true then
+                epart:Destroy()
+                removedParts = removedParts + 1
+            end
+        end
+    else
+        p.Size=Vector3.new(table.unpack(d.dimensions))
+        p.CFrame=cf
+        p.Color=hexColor(d.colorHex)
+        p.CanCollide=d.canCollide
+    end
     for key,attr in pairs(keys) do obj:SetAttribute(attr,d[key]) end
+    if d.proceduralType and tostring(d.proceduralType) ~= "" then
+        obj:SetAttribute("GameCraftProceduralType", tostring(d.proceduralType))
+    end
+    if type(d.treeRecipe) == "table" then
+        pcall(function() obj:SetAttribute("GameCraftTreeRecipe", HttpService:JSONEncode(d.treeRecipe)) end)
+    end
     for name,socket in pairs(d.sockets) do
         local a=p:FindFirstChild(name)
         if not socket then
@@ -138,7 +220,9 @@ for _,job in ipairs(jobs) do
     local after=snapshot(obj,p,job.id,d.sockets)
     if not after or (edit.restore and not equal(after,d)) then return result({ok=false,error="restore_mismatch"}) end
     table.insert(replaced,{objectId=job.id,assetName=after.assetName,versionId=after.versionId,
-        pos=after.pos,layer=after.layer,previous=job.prev,after=after})
+        pos=after.pos,layer=after.layer,previous=job.prev,after=after,
+        updatedWithParts=updatedWithParts,addedParts=addedParts,updatedParts=updatedParts,
+        removedParts=removedParts,partCount=updatedWithParts and #d.parts or 1})
 end
 return result({ok=true,replaced=replaced,blocked=blocked,missing=missing})
 """
@@ -567,6 +651,7 @@ class AssetWorkbenchManager:
         scope: str = "instance_only",
         register_to_library: bool = False,
         library: Any = None,
+        expected_studio_id: str = "",
     ) -> Dict[str, Any]:
         if scope not in VALID_REPLACE_SCOPES:
             return {"ok": False, "error": f"invalid scope: {scope}"}
@@ -596,6 +681,8 @@ class AssetWorkbenchManager:
         sid = await _single_studio(bridge)
         if not sid:
             return {"ok": False, "error": "请先连接唯一的 Studio。"}
+        if expected_studio_id and sid != expected_studio_id:
+            return {"ok": False, "error": f"工程已切换（期望 {expected_studio_id}，当前 {sid}），已阻止跨工程写回。"}
         raw = await bridge.execute_luau(luau, studio_id=sid)
         parsed = _extract_bridge_json(raw) or {}
         if not parsed.get("ok"):
@@ -1488,7 +1575,46 @@ class AssetWorkbenchManager:
             stored["dimensions"] = gen["dimensions"]
             stored["colorHex"] = str(primary_col)
             stored["parts"] = gen["parts"]
-            stored["vfxSockets"] = gen["sockets"]
+            # Preserve user-attached VFX bindings and custom sockets across geometry regeneration
+            existing_bindings: Dict[str, Dict[str, Any]] = {}
+            for src_list in (stored.get("vfxSockets") or [], (stored.get("rig") or {}).get("sockets") or []):
+                if not isinstance(src_list, list):
+                    continue
+                for sk in src_list:
+                    if not isinstance(sk, dict) or not sk.get("name"):
+                        continue
+                    sname = str(sk["name"])
+                    prev = existing_bindings.setdefault(sname, {})
+                    for k, v in sk.items():
+                        if k not in ("offset", "name") and v is not None:
+                            prev[k] = copy.deepcopy(v)
+                    if sk.get("userCustom"):
+                        prev["userCustom"] = True
+                        if "offset" in sk:
+                            prev["offset"] = copy.deepcopy(sk["offset"])
+            merged_sockets: List[Dict[str, Any]] = []
+            seen_names: set[str] = set()
+            for gsk in gen["sockets"]:
+                if not isinstance(gsk, dict) or not gsk.get("name"):
+                    continue
+                sname = str(gsk["name"])
+                seen_names.add(sname)
+                merged = copy.deepcopy(gsk)
+                extra = existing_bindings.get(sname) or {}
+                for k, v in extra.items():
+                    if k == "offset" and not extra.get("userCustom"):
+                        continue
+                    merged[k] = copy.deepcopy(v)
+                merged_sockets.append(merged)
+            for sname, extra in existing_bindings.items():
+                if sname not in seen_names and extra:
+                    entry = copy.deepcopy(extra)
+                    entry["name"] = sname
+                    merged_sockets.append(entry)
+            stored["vfxSockets"] = merged_sockets
+            self._ensure_draft_meta(stored)
+            stored["rig"]["sockets"] = copy.deepcopy(merged_sockets)
+            stored["versionId"] = f"v_{uuid.uuid4().hex[:8]}"
             stored["tags"] = list(dict.fromkeys([*(stored.get("tags") or []), "vegetation", "parametric_tree", norm["species"], norm["season"]]))
 
         stored["proceduralType"] = "tree"

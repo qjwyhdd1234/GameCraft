@@ -3946,26 +3946,8 @@ def create_app(
     async def api_map_editor_scatter_apply(payload: dict[str, Any]):
         res = await _safe_studio_call(scatter_request(map_editor, payload, apply=True, bridge=bridge))
         if isinstance(res, dict) and res.get("ok"):
-            linked = False
-            for obj in (res.get("objects") or []):
-                if not isinstance(obj, dict):
-                    continue
-                oid = str(obj.get("objectId") or "")
-                aid = str(obj.get("assetId") or "")
-                if not oid or not aid:
-                    continue
-                lib_asset = map_editor.library.get_asset(aid)
-                if not lib_asset:
-                    continue
-                draft_id = str(lib_asset.get("draftId") or (lib_asset.get("metadata") or {}).get("draftId") or "")
-                if draft_id:
-                    d_list = creation_flow._state.setdefault("draftToMapObjects", {}).setdefault(draft_id, [])
-                    if oid not in d_list:
-                        d_list.append(oid)
-                    creation_flow._state.setdefault("mapObjectToDraft", {})[oid] = draft_id
-                    linked = True
-            if linked:
-                creation_flow._save()
+            from .engines.creation_flow import link_placed_map_objects
+            link_placed_map_objects(creation_flow, map_editor, res, project_id=str(payload.get("projectId") or ""))
         return res
 
     @app.post("/api/map-editor/undo")

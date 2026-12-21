@@ -263,7 +263,7 @@ class CreationFlowManager:
             "dimensions": copy.deepcopy(draft.get("dimensions") or [2.0, 2.0, 2.0]),
             "footprint": copy.deepcopy(draft.get("dimensions") or [2.0, 2.0, 2.0]),
             "size": copy.deepcopy(draft.get("dimensions") or [2.0, 2.0, 2.0]),
-            "triangles": int((draft.get("activeLod") or {}).get("estimatedTris") or draft.get("triangles") or 200),
+            "triangles": int((draft.get("activeLod") or {}).get("actualPreviewTris") or (draft.get("activeLod") or {}).get("estimatedTris") or draft.get("triangles") or 200),
             "color": draft.get("colorHex") or "#c8a97e",
             "colorHex": draft.get("colorHex") or "#c8a97e",
             "originAnchor": draft.get("originAnchor") or "bottom_center",
@@ -379,13 +379,23 @@ class CreationFlowManager:
                 placed_ids.append(oid)
                 map_result = {"ok": True, "mode": "offline_place", "objectId": oid, "pos": [float(x) for x in pos]}
 
-        # Record bidirectional links
+        # Record bidirectional links + full instanceRefs with studio/version identity
+        bound_studio_id = str((map_result.get("batch") or {}).get("studioId") or map_result.get("studioId") or "")
         d2m = self._state.setdefault("draftToMapObjects", {}).setdefault(draft_id, [])
         m2d = self._state.setdefault("mapObjectToDraft", {})
+        irefs = self._state.setdefault("instanceRefs", {})
         for oid in placed_ids:
             if oid not in d2m:
                 d2m.append(oid)
             m2d[oid] = draft_id
+            irefs[oid] = {
+                "objectId": oid,
+                "draftId": draft_id,
+                "assetId": asset_id,
+                "assetVersionId": str(draft.get("versionId") or ""),
+                "studioId": bound_studio_id,
+                "projectId": str((map_result.get("batch") or {}).get("meta", {}).get("projectId") or ""),
+            }
 
         flow = self._ensure_active_flow("standalone_prop_asset")
         if draft_id not in flow["links"]["draftIds"]:
@@ -555,6 +565,23 @@ class CreationFlowManager:
         targets = linked[:1] if wb_scope == "instance_only" else linked
 
         if bridge is not None:
+            # Guard against cross-project copy writeback (same objectId in Studio B copied from A)
+            irefs = self._state.get("instanceRefs") or {}
+            studios = await bridge.list_studios(poll_attempts=1, poll_delay=0.06)
+            live_sid = str(studios[0]["id"]) if len(studios) == 1 else ""
+            if not live_sid:
+                return {"ok": False, "error": "请先连接唯一的 Studio。", "targetObjectIds": targets}
+            for oid in targets:
+                ref = irefs.get(oid) or {}
+                expected_sid = str(ref.get("studioId") or "")
+                if expected_sid and expected_sid != live_sid:
+                    return {
+                        "ok": False,
+                        "error": f"物件 {oid} 属于工程 {expected_sid}，当前连接工程为 {live_sid}，已阻止跨工程写回。",
+                        "targetObjectIds": targets,
+                        "expectedStudioId": expected_sid,
+                        "liveStudioId": live_sid,
+                    }
             res = await asset_wb.replace_in_place(
                 bridge,
                 target_object_ids=targets,
@@ -562,6 +589,7 @@ class CreationFlowManager:
                 scope=wb_scope,
                 register_to_library=True,
                 library=map_editor.library,
+                expected_studio_id=live_sid,
             )
         else:
             # Offline in-place writeback preserving map transform (pos/rotY/scale)
@@ -576,12 +604,21 @@ class CreationFlowManager:
                     cur["updatedAt"] = _now_iso()
                     updated.append(oid)
             map_editor._save()
-            res = {
-                "ok": True,
-                "mode": "offline_writeback",
-                "updatedObjectIds": updated,
-                "preservedTransforms": True,
-            }
+            if not updated:
+                res = {
+                    "ok": False,
+                    "mode": "offline_disconnected",
+                    "error": "当前未连接 Studio，且没有可离线更新的目标物件。",
+                    "updatedObjectIds": [],
+                    "preservedTransforms": True,
+                }
+            else:
+                res = {
+                    "ok": True,
+                    "mode": "offline_writeback",
+                    "updatedObjectIds": updated,
+                    "preservedTransforms": True,
+                }
 
         flow = self._ensure_active_flow("local_refinement")
         flow["history"].append({
@@ -680,3 +717,47 @@ class CreationFlowManager:
             "batchResult": batch_res,
             "flowId": flow["flowId"],
         }
+
+
+def link_placed_map_objects(
+    creation_flow: "CreationFlowManager",
+    map_editor: Any,
+    result: Dict[str, Any],
+    *,
+    project_id: str = "",
+) -> int:
+    """Shared helper linking placed/scattered map objects back to their source draft & studio identity."""
+    if not isinstance(result, dict) or not result.get("ok"):
+        return 0
+    batch = result.get("batch") or {}
+    bound_studio_id = str(batch.get("studioId") or result.get("studioId") or "")
+    bound_project_id = str(project_id or (batch.get("meta") or {}).get("projectId") or "")
+    linked_count = 0
+    for obj in (result.get("objects") or []):
+        if not isinstance(obj, dict):
+            continue
+        oid = str(obj.get("objectId") or "")
+        aid = str(obj.get("assetId") or "")
+        if not oid or not aid:
+            continue
+        lib_asset = map_editor.library.get_asset(aid)
+        if not lib_asset:
+            continue
+        draft_id = str(lib_asset.get("draftId") or (lib_asset.get("metadata") or {}).get("draftId") or "")
+        if draft_id:
+            d_list = creation_flow._state.setdefault("draftToMapObjects", {}).setdefault(draft_id, [])
+            if oid not in d_list:
+                d_list.append(oid)
+            creation_flow._state.setdefault("mapObjectToDraft", {})[oid] = draft_id
+            creation_flow._state.setdefault("instanceRefs", {})[oid] = {
+                "objectId": oid,
+                "draftId": draft_id,
+                "assetId": aid,
+                "assetVersionId": str(lib_asset.get("versionId") or ""),
+                "studioId": bound_studio_id,
+                "projectId": bound_project_id,
+            }
+            linked_count += 1
+    if linked_count:
+        creation_flow._save()
+    return linked_count
