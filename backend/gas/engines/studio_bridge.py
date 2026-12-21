@@ -206,6 +206,13 @@ class StudioBridge:
         self._cached_studios: tuple[float, list[dict[str, Any]]] = (0.0, [])
         self._op_lock: asyncio.Lock | None = None
 
+    def has_live_connection(self) -> bool:
+        return bool(
+            self._session is not None
+            and self._session_owner_task is not None
+            and not self._session_owner_task.done()
+        )
+
     def _ensure_worker_loop(self) -> asyncio.AbstractEventLoop:
         with self._thread_lock:
             if self._closing:

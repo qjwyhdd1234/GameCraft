@@ -261,7 +261,9 @@ class CreationFlowManager:
             "draftId": draft_id,
             "proceduralType": draft.get("proceduralType") or "",
             "dimensions": copy.deepcopy(draft.get("dimensions") or [2.0, 2.0, 2.0]),
+            "footprint": copy.deepcopy(draft.get("dimensions") or [2.0, 2.0, 2.0]),
             "size": copy.deepcopy(draft.get("dimensions") or [2.0, 2.0, 2.0]),
+            "triangles": int((draft.get("activeLod") or {}).get("estimatedTris") or draft.get("triangles") or 200),
             "color": draft.get("colorHex") or "#c8a97e",
             "colorHex": draft.get("colorHex") or "#c8a97e",
             "originAnchor": draft.get("originAnchor") or "bottom_center",
@@ -280,7 +282,9 @@ class CreationFlowManager:
         placed_ids: List[str] = []
         map_result: Dict[str, Any] = {}
 
-        if mode_norm == "scatter":
+        if mode_norm == "register":
+            map_result = {"ok": True, "mode": "register", "assetId": asset_id}
+        elif mode_norm == "scatter":
             reg = region if (isinstance(region, list) and len(region) == 4) else [-30.0, -30.0, 30.0, 30.0]
             if bridge is not None:
                 map_result = await map_editor.scatter_region(
@@ -292,10 +296,19 @@ class CreationFlowManager:
                     max_items=int(max_items),
                     layer=str(layer or "foliage"),
                 )
-                for item in map_result.get("placed") or map_result.get("items") or []:
+                for item in (
+                    map_result.get("objects")
+                    or map_result.get("placed")
+                    or map_result.get("items")
+                    or []
+                ):
                     oid = str(item.get("objectId") or item.get("id") or "")
-                    if oid:
+                    if oid and oid not in placed_ids:
                         placed_ids.append(oid)
+                for oid in map_result.get("objectIds") or []:
+                    soid = str(oid or "")
+                    if soid and soid not in placed_ids:
+                        placed_ids.append(soid)
             else:
                 # Offline deterministic scatter preview + state tracking
                 est = map_editor.estimate_scatter(
@@ -334,9 +347,21 @@ class CreationFlowManager:
                     layer=str(layer or "default"),
                     name=str(asset_record["name"]),
                 )
-                oid = str(map_result.get("objectId") or (map_result.get("object") or {}).get("objectId") or "")
-                if oid:
-                    placed_ids.append(oid)
+                for cand in (
+                    map_result.get("objectId"),
+                    (map_result.get("object") or {}).get("objectId"),
+                ):
+                    soid = str(cand or "")
+                    if soid and soid not in placed_ids:
+                        placed_ids.append(soid)
+                for item in map_result.get("objects") or map_result.get("placed") or []:
+                    soid = str(item.get("objectId") or item.get("id") or "")
+                    if soid and soid not in placed_ids:
+                        placed_ids.append(soid)
+                for oid in map_result.get("objectIds") or []:
+                    soid = str(oid or "")
+                    if soid and soid not in placed_ids:
+                        placed_ids.append(soid)
             else:
                 oid = f"obj_{uuid.uuid4().hex[:8]}"
                 map_editor._state.setdefault("objects", {})[oid] = {
@@ -400,7 +425,14 @@ class CreationFlowManager:
     ) -> Dict[str, Any]:
         """Pull an existing placed map object into the modeling workbench for lossless refinement."""
         snap = map_editor.snapshot_state()
-        objs = snap.get("objects") or getattr(map_editor, "_state", {}).get("objects") or {}
+        raw_state = getattr(map_editor, "_state", {}) or {}
+        objs = dict(snap.get("objects") or raw_state.get("objects") or {})
+        for b in raw_state.get("batches") or []:
+            if b.get("status") == "undone":
+                continue
+            for b_oid, b_obj in (b.get("committedObjects") or {}).items():
+                if b_oid not in objs and isinstance(b_obj, dict):
+                    objs[b_oid] = b_obj
         obj = objs.get(object_id)
         if not obj:
             # Allow lookup by display name as fallback
@@ -511,7 +543,14 @@ class CreationFlowManager:
                 "message": "目标地图物件处于锁定状态，请先解锁再写回。",
             }
 
-        scope_map = {"single": "instance_only", "selected": "selected", "all": "all_instances"}
+        scope_map = {
+            "single": "instance_only",
+            "instance_only": "instance_only",
+            "selected": "selected_references",
+            "selected_references": "selected_references",
+            "all": "selected_references",
+            "all_instances": "selected_references",
+        }
         wb_scope = scope_map.get(str(scope or "single").lower(), "instance_only")
         targets = linked[:1] if wb_scope == "instance_only" else linked
 
@@ -596,10 +635,19 @@ class CreationFlowManager:
 
         linked_oids = list(self._state.get("draftToMapObjects", {}).get(draft_id) or [])
         synced_oids: List[str] = []
+        planned_oids: List[str] = []
+        batch_res: Dict[str, Any] = {"ok": True, "studioApplied": False, "results": []}
         if propagate_to_map and linked_oids:
             targets = [{"objectId": oid, "socketName": socket_name} for oid in linked_oids]
-            vfx_wb.batch_attach_vfx(vfx_id, targets, studio=bridge, library=map_editor.library)
-            synced_oids = linked_oids
+            batch_res = await vfx_wb.batch_attach_vfx(vfx_id, targets, studio=bridge, library=map_editor.library)
+            for item in batch_res.get("results") or []:
+                oid = str(item.get("objectId") or "")
+                if not oid or not item.get("ok"):
+                    continue
+                if item.get("studioApplied"):
+                    synced_oids.append(oid)
+                else:
+                    planned_oids.append(oid)
 
         flow = self._ensure_active_flow("standalone_prop_asset")
         if vfx_id not in flow["links"]["vfxIds"]:
@@ -612,16 +660,21 @@ class CreationFlowManager:
             "draftId": draft_id,
             "socketName": socket_name,
             "syncedMapObjects": synced_oids,
+            "plannedMapObjects": planned_oids,
+            "studioApplied": bool(batch_res.get("studioApplied", False)),
             "at": _now_iso(),
         })
         flow["updatedAt"] = _now_iso()
         self._save()
 
         return {
-            "ok": True,
+            "ok": bool(batch_res.get("ok", True)),
+            "studioApplied": bool(batch_res.get("studioApplied", False)),
             "vfxId": vfx_id,
             "draftId": draft_id,
             "socketName": socket_name,
             "syncedMapObjectIds": synced_oids,
+            "plannedMapObjectIds": planned_oids,
+            "batchResult": batch_res,
             "flowId": flow["flowId"],
         }

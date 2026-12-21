@@ -99,7 +99,14 @@ def parse_version(raw: str) -> tuple[tuple[int, ...], int, str]:
         nums = [0]
     while len(nums) < 3:
         nums.append(0)
-    return (tuple(nums), 0 if pre else 1, pre.lower())
+    tag = pre.lower()
+    if not tag:
+        stage = 1
+    elif re.match(r"^(?:alpha|beta|rc|dev|pre|preview|nightly|canary)(?:[.\-_0-9]|$)", tag):
+        stage = 0
+    else:
+        stage = 2
+    return (tuple(nums), stage, tag)
 
 
 def is_newer_version(remote_ver: str, local_ver: str = __version__) -> bool:

@@ -51,15 +51,17 @@ class TestMacOSPackaging(unittest.TestCase):
         with mock.patch.object(sys, "platform", "darwin"):
             import os
 
-            old = os.environ.pop("DREAMCRAFT_DATA_DIR", None)
+            env_keys = ("DREAMCRAFT_DATA_DIR", "GAMECRAFT_DATA_DIR", "GAME_AGENT_STUDIO_DATA_DIR")
+            saved = {k: os.environ.pop(k, None) for k in env_keys}
             try:
                 resolved = _resolve_app_data_dir()
                 self.assertTrue(
                     str(resolved).replace("\\", "/").endswith("Library/Application Support/GameAgentStudio")
                 )
             finally:
-                if old is not None:
-                    os.environ["DREAMCRAFT_DATA_DIR"] = old
+                for k, v in saved.items():
+                    if v is not None:
+                        os.environ[k] = v
 
 
 if __name__ == "__main__":

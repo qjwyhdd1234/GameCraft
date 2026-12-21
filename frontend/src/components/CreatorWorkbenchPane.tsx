@@ -5,6 +5,17 @@ import { EntityInspector, type DraftPreview } from "./EntityInspector";
 import { DEMO_LANTERN_PARTS, DEMO_TREE_PARTS, RenderStage3D, type EntityStageState, type StagePart, type StageSocket, type VfxStageState } from "./RenderStage3D";
 
 export type WorkbenchTab = "entity" | "map" | "playable" | "workbench" | "vfx" | "multi" | "m4";
+export type EditingSource = "demo" | "draft" | "studio" | "library";
+export interface EditingContext {
+  projectId: string;
+  sessionId: string;
+  editorId: WorkbenchTab;
+  source: EditingSource;
+  activeDraftId: string | null;
+  draftVersionId: string | null;
+  targetObjectId: string | null;
+  revision: number;
+}
 export const STAGE_TABS: WorkbenchTab[] = ["workbench", "vfx", "entity"];
 export type StageAgent = (action: string, payload: Record<string, any>) => Promise<Record<string, any>>;
 export const viewActions = new Set(["camera", "wireframe", "sockets", "manual_panels", "manual_cmd", "split_live",
@@ -99,6 +110,38 @@ export const CreatorWorkbenchPane: React.FC<{
   const [selectedModelSubcat, setSelectedModelSubcat] = useState<string>("props");
   const [selectedMatPreset, setSelectedMatPreset] = useState<string>("brushed_steel");
   const [assetAudit, setAssetAudit] = useState<any>(null);
+  const editingRevisionRef = useRef(0);
+  const [editingCtx, setEditingCtx] = useState<EditingContext>({
+    projectId: project,
+    sessionId: session || "",
+    editorId: tab,
+    source: "demo",
+    activeDraftId: null,
+    draftVersionId: null,
+    targetObjectId: null,
+    revision: 0,
+  });
+  const bumpEditingContext = useCallback((patch: Partial<EditingContext>) => {
+    const nextRev = ++editingRevisionRef.current;
+    setEditingCtx((prev) => ({
+      ...prev,
+      projectId: project,
+      sessionId: session || "",
+      editorId: tab,
+      ...patch,
+      revision: nextRev,
+    }));
+    return nextRev;
+  }, [project, session, tab]);
+  const [treePresets, setTreePresets] = useState<Array<{ id: string; label: string }>>([
+    { id: "pine", label: "古松" },
+    { id: "oak", label: "橡树" },
+    { id: "maple", label: "红枫" },
+    { id: "sakura", label: "绯樱" },
+    { id: "birch", label: "白桦" },
+    { id: "willow", label: "垂柳" },
+    { id: "winter_dead", label: "冬树" },
+  ]);
   const [treeDraftId, setTreeDraftId] = useState<string>("");
   const [treeRecipe, setTreeRecipe] = useState<Record<string, any>>({
     species: "pine", trunkHeight: 9.5, trunkRadius: 0.48, trunkCurve: 0.18,
@@ -116,8 +159,23 @@ export const CreatorWorkbenchPane: React.FC<{
       apiJson("/api/map-editor/catalog").then((r) => { if (r?.ok) setMapCatalog(r); }).catch(() => {}),
       apiJson("/api/workbench/assets/catalog").then((r) => { if (r?.ok) setAssetCatalog(r); }).catch(() => {}),
       apiJson("/api/workbench/vfx/catalog").then((r) => { if (r?.ok) setVfxCatalog(r); }).catch(() => {}),
+      apiJson("/api/workbench/assets/tree/presets").then((r) => {
+        if (r?.ok && Array.isArray(r.presets) && r.presets.length) {
+          setTreePresets(r.presets.map((p: any) => ({ id: String(p.id || p.species), label: String(p.label || p.id) })));
+        }
+      }).catch(() => {}),
     ]);
   }, []);
+  useEffect(() => {
+    bumpEditingContext({ source: "demo", activeDraftId: null, draftVersionId: null, targetObjectId: null });
+    setLoadedTarget(null);
+    setTargetIds("");
+    setTreeDraftId("");
+    setLoadError("");
+    setSelectedPartName("");
+    setPrevious(null);
+    setTargetReplacements({});
+  }, [project, session]);
   const loadId = useRef(0);
   const revision = React.useMemo(() => crypto.randomUUID(), [tab, project, session, stageParts, selectedPartName, stageTitle, loadedTarget, stageSockets, scaleXYZ, tintHex, pick?.path, loadingModel, loadError]);
   React.useLayoutEffect(() => {
@@ -307,9 +365,12 @@ export const CreatorWorkbenchPane: React.FC<{
   }, []);
   const pullStudioSnapshot = useCallback(async (path?: string, objectId?: string, useSelection = false) => {
     const request = ++loadId.current;
+    const reqRev = bumpEditingContext({ source: "studio", activeDraftId: null, draftVersionId: null, targetObjectId: null });
     setLoadingModel(true);
     setLoadError("");
     setLoadedTarget(null);
+    setTargetIds("");
+    setTreeDraftId("");
     setSelectedPartName("");
     const body = useSelection
       ? { path: "", objectId: "", useSelection: true, assignId: true }
@@ -320,7 +381,7 @@ export const CreatorWorkbenchPane: React.FC<{
         body: JSON.stringify(body),
       })
     );
-    if (request !== loadId.current) return;
+    if (request !== loadId.current || reqRev !== editingRevisionRef.current) return;
     setLoadingModel(false);
     if (res?.ok && Array.isArray(res.parts) && res.parts.length) {
       setStageParts(res.parts);
@@ -342,12 +403,20 @@ export const CreatorWorkbenchPane: React.FC<{
       setSelectedPartName("");
       setLoadError("");
       if (res.objectId) setTargetIds(String(res.objectId));
+      setEditingCtx((prev) => ({
+        ...prev,
+        source: "studio",
+        activeDraftId: null,
+        draftVersionId: null,
+        targetObjectId: String(res.objectId || "") || null,
+      }));
     } else {
       setLoadedTarget(null);
       setTargetIds("");
+      setEditingCtx((prev) => ({ ...prev, source: "demo", targetObjectId: null }));
       setLoadError(String(res?.error || "目标模型载入失败，已清空旧目标以防误写回。"));
     }
-  }, [pick?.path, inspectedId, runAction]);
+  }, [pick?.path, inspectedId, runAction, bumpEditingContext]);
 
   useEffect(() => {
     if (!connected || !pick?.path || (tab !== "workbench" && tab !== "vfx")) return;
@@ -466,13 +535,26 @@ export const CreatorWorkbenchPane: React.FC<{
   };
 
   const applyTreeConfig = useCallback(async (label: string, payload: Record<string, any>) => {
+    const reqRev = bumpEditingContext({ source: "draft", targetObjectId: null });
+    setLoadedTarget(null);
+    setTargetIds("");
+    setLoadError("");
     const res = await runAction(label, () => apiJson("/api/workbench/assets/tree/configure", {
       method: "POST",
       body: JSON.stringify({ draftId: treeDraftId || undefined, ...payload }),
     }));
+    if (reqRev !== editingRevisionRef.current) return null;
     if (res?.ok && res.draft) {
       const d = res.draft;
-      setTreeDraftId(String(d.draftId || ""));
+      const nextDraftId = String(d.draftId || "");
+      setTreeDraftId(nextDraftId);
+      setEditingCtx((prev) => ({
+        ...prev,
+        source: "draft",
+        activeDraftId: nextDraftId || null,
+        draftVersionId: d.versionId ? String(d.versionId) : null,
+        targetObjectId: null,
+      }));
       if (res.recipe) setTreeRecipe(res.recipe);
       if (res.activeLod) setTreeActiveLod(res.activeLod);
       if (Array.isArray(res.parts) && res.parts.length) {
@@ -492,7 +574,7 @@ export const CreatorWorkbenchPane: React.FC<{
       if (res.voiceSummary) setStatusMsg(`语音调参完成：${res.voiceSummary}`);
     }
     return res;
-  }, [runAction, treeDraftId]);
+  }, [runAction, treeDraftId, bumpEditingContext]);
 
   const batches = (mapState?.batches ?? []).filter((b: any) => !b.meta?.projectId || b.meta.projectId === project);
   const recentBatch = batches[0];
@@ -699,8 +781,9 @@ export const CreatorWorkbenchPane: React.FC<{
                 <button className="btn btn-primary sm" onClick={() => pullStudioSnapshot("", "", true)}>拉取 Studio 选中</button>
                 <button className="btn btn-ghost sm" disabled={loadingModel} onClick={() => void applyTreeConfig("载入参数化森林树", { species: treeRecipe.species || "pine", recipe: treeRecipe })}>森林树</button>
                 <button className="btn btn-ghost sm" disabled={loadingModel} onClick={() => {
+                  bumpEditingContext({ source: "demo", activeDraftId: null, draftVersionId: null, targetObjectId: null });
                   setStageParts(DEMO_LANTERN_PARTS); setStageTitle("示例 · 铁艺风灯"); setLoadedTarget(null); setLoadError(""); setSelectedPartName("");
-                  setPrevious(null); setScaleXYZ([1, 1, 1]); setTintHex(""); setTargetIds("");
+                  setTreeDraftId(""); setPrevious(null); setScaleXYZ([1, 1, 1]); setTintHex(""); setTargetIds("");
                   setStageSockets([{ name: "lantern_flame", offset: [0, 5.2, 0] }]);
                 }}>风灯</button>
               </div>
@@ -741,10 +824,7 @@ export const CreatorWorkbenchPane: React.FC<{
             <section className="gc-panel-col">
               <h4>参数化树木调参（原生建模 · 5级LOD · 语音）</h4>
               <div className="gc-row" style={{ flexWrap: "wrap", gap: 4, marginBottom: 6 }}>
-                {([
-                  ["pine", "古松"], ["oak", "橡树"], ["maple", "红枫"], ["sakura", "绯樱"],
-                  ["birch", "白桦"], ["willow", "垂柳"], ["winter_dead", "冬树"],
-                ] as const).map(([spId, spLabel]) => (
+                {treePresets.map(({ id: spId, label: spLabel }) => (
                   <button
                     key={spId}
                     type="button"
@@ -774,19 +854,19 @@ export const CreatorWorkbenchPane: React.FC<{
                   onClick={() => void applyTreeConfig("语音实时调树", { voiceUtterance: treeVoiceInput.trim() }).then((r) => { if (r?.ok) setTreeVoiceInput(""); })}
                 >调树</button>
               </div>
-              <label className="gc-slider-row"><span>树高 ({Number(treeRecipe.trunkHeight || 9.5).toFixed(1)}m)</span><input type="range" min={3} max={20} step={0.5} value={Number(treeRecipe.trunkHeight || 9.5)} onChange={(e) => { const v = Number(e.target.value); setTreeRecipe((r) => ({ ...r, trunkHeight: v })); void applyTreeConfig("调整树高", { recipe: { trunkHeight: v } }); }} /></label>
-              <label className="gc-slider-row"><span>树干粗细 ({Number(treeRecipe.trunkRadius || 0.48).toFixed(2)})</span><input type="range" min={0.18} max={1.2} step={0.04} value={Number(treeRecipe.trunkRadius || 0.48)} onChange={(e) => { const v = Number(e.target.value); setTreeRecipe((r) => ({ ...r, trunkRadius: v })); void applyTreeConfig("调整树干粗细", { recipe: { trunkRadius: v } }); }} /></label>
-              <label className="gc-slider-row"><span>树干弯曲 ({Number(treeRecipe.trunkCurve || 0.18).toFixed(2)})</span><input type="range" min={0} max={1} step={0.05} value={Number(treeRecipe.trunkCurve || 0.18)} onChange={(e) => { const v = Number(e.target.value); setTreeRecipe((r) => ({ ...r, trunkCurve: v })); void applyTreeConfig("调整弯曲度", { recipe: { trunkCurve: v } }); }} /></label>
-              <label className="gc-slider-row"><span>起枝高度 ({Math.round(Number(treeRecipe.branchStartRatio || 0.38) * 100)}%)</span><input type="range" min={0.2} max={0.72} step={0.04} value={Number(treeRecipe.branchStartRatio || 0.38)} onChange={(e) => { const v = Number(e.target.value); setTreeRecipe((r) => ({ ...r, branchStartRatio: v })); void applyTreeConfig("调整起枝高度", { recipe: { branchStartRatio: v } }); }} /></label>
-              <label className="gc-slider-row"><span>分枝夹角 ({Math.round(Number(treeRecipe.branchAngleDeg || 58))}°)</span><input type="range" min={20} max={75} step={2} value={Number(treeRecipe.branchAngleDeg || 58)} onChange={(e) => { const v = Number(e.target.value); setTreeRecipe((r) => ({ ...r, branchAngleDeg: v })); void applyTreeConfig("调整分枝角", { recipe: { branchAngleDeg: v } }); }} /></label>
-              <label className="gc-slider-row"><span>冠幅舒展 ({Number(treeRecipe.canopySpread || 1.05).toFixed(2)})</span><input type="range" min={0.6} max={1.9} step={0.05} value={Number(treeRecipe.canopySpread || 1.05)} onChange={(e) => { const v = Number(e.target.value); setTreeRecipe((r) => ({ ...r, canopySpread: v })); void applyTreeConfig("调整冠幅", { recipe: { canopySpread: v } }); }} /></label>
+              <label className="gc-slider-row"><span>树高 ({Number(treeRecipe.trunkHeight ?? 9.5).toFixed(1)}m)</span><input type="range" min={3} max={20} step={0.5} value={Number(treeRecipe.trunkHeight ?? 9.5)} onChange={(e) => { const v = Number(e.target.value); setTreeRecipe((r) => ({ ...r, trunkHeight: v })); void applyTreeConfig("调整树高", { recipe: { trunkHeight: v } }); }} /></label>
+              <label className="gc-slider-row"><span>树干粗细 ({Number(treeRecipe.trunkRadius ?? 0.48).toFixed(2)})</span><input type="range" min={0.18} max={1.2} step={0.04} value={Number(treeRecipe.trunkRadius ?? 0.48)} onChange={(e) => { const v = Number(e.target.value); setTreeRecipe((r) => ({ ...r, trunkRadius: v })); void applyTreeConfig("调整树干粗细", { recipe: { trunkRadius: v } }); }} /></label>
+              <label className="gc-slider-row"><span>树干弯曲 ({Number(treeRecipe.trunkCurve ?? 0.18).toFixed(2)})</span><input type="range" min={0} max={1} step={0.05} value={Number(treeRecipe.trunkCurve ?? 0.18)} onChange={(e) => { const v = Number(e.target.value); setTreeRecipe((r) => ({ ...r, trunkCurve: v })); void applyTreeConfig("调整弯曲度", { recipe: { trunkCurve: v } }); }} /></label>
+              <label className="gc-slider-row"><span>起枝高度 ({Math.round(Number(treeRecipe.branchStartRatio ?? 0.38) * 100)}%)</span><input type="range" min={0.2} max={0.72} step={0.04} value={Number(treeRecipe.branchStartRatio ?? 0.38)} onChange={(e) => { const v = Number(e.target.value); setTreeRecipe((r) => ({ ...r, branchStartRatio: v })); void applyTreeConfig("调整起枝高度", { recipe: { branchStartRatio: v } }); }} /></label>
+              <label className="gc-slider-row"><span>分枝夹角 ({Math.round(Number(treeRecipe.branchAngleDeg ?? 58))}°)</span><input type="range" min={20} max={75} step={2} value={Number(treeRecipe.branchAngleDeg ?? 58)} onChange={(e) => { const v = Number(e.target.value); setTreeRecipe((r) => ({ ...r, branchAngleDeg: v })); void applyTreeConfig("调整分枝角", { recipe: { branchAngleDeg: v } }); }} /></label>
+              <label className="gc-slider-row"><span>冠幅舒展 ({Number(treeRecipe.canopySpread ?? 1.05).toFixed(2)})</span><input type="range" min={0.6} max={1.9} step={0.05} value={Number(treeRecipe.canopySpread ?? 1.05)} onChange={(e) => { const v = Number(e.target.value); setTreeRecipe((r) => ({ ...r, canopySpread: v })); void applyTreeConfig("调整冠幅", { recipe: { canopySpread: v } }); }} /></label>
               <label className="gc-slider-row"><span>叶簇密度 ({Number(treeRecipe.canopyDensity ?? 1.0).toFixed(2)})</span><input type="range" min={0} max={1.5} step={0.05} value={Number(treeRecipe.canopyDensity ?? 1.0)} onChange={(e) => { const v = Number(e.target.value); setTreeRecipe((r) => ({ ...r, canopyDensity: v })); void applyTreeConfig("调整叶簇密度", { recipe: { canopyDensity: v } }); }} /></label>
               <div className="gc-row" style={{ flexWrap: "wrap", gap: 4, marginTop: 4, marginBottom: 6 }}>
                 {[0, 1, 2, 3, 4].map((lv) => (
                   <button
                     key={lv}
                     type="button"
-                    className={Number(treeRecipe.lodLevel || 0) === lv ? "btn btn-primary sm" : "btn btn-ghost sm"}
+                    className={Number(treeRecipe.lodLevel ?? 0) === lv ? "btn btn-primary sm" : "btn btn-ghost sm"}
                     onClick={() => void applyTreeConfig(`切换 LOD${lv}`, { lodLevel: lv })}
                   >LOD{lv}</button>
                 ))}
@@ -794,11 +874,11 @@ export const CreatorWorkbenchPane: React.FC<{
                 <button
                   type="button"
                   className="btn btn-primary sm"
-                  disabled={!treeDraftId}
+                  disabled={!treeDraftId || editingCtx.source !== "draft" || editingCtx.activeDraftId !== treeDraftId}
                   onClick={async () => {
                     const res = await runAction("参数化树入库并前往地图撒树", () => apiJson("/api/workbench/flow/promote-to-map", {
                       method: "POST",
-                      body: JSON.stringify({ draftId: treeDraftId, mode: "place", position: [0, 0, 0] }),
+                      body: JSON.stringify({ draftId: treeDraftId, mode: "register" }),
                     }));
                     if (res?.ok && res.assetId) {
                       setLayout((prev) => ({ ...prev, assetIds: [String(res.assetId)] }));
@@ -831,8 +911,8 @@ export const CreatorWorkbenchPane: React.FC<{
                   const blockedReadOnly = loadingModel || Boolean(loadError) || Boolean(loadedTarget?.truncated) || Boolean(loadedTarget?.hasDuplicateNames);
                   return (
                     <>
-                      <button className="btn btn-primary sm" disabled={blockedReadOnly || (!(loadedTarget && replaceScope === "instance_only") && (!drafts.length || !selectedIds.length))} onClick={async () => {
-                        if (loadedTarget && replaceScope === "instance_only") {
+                      <button className="btn btn-primary sm" disabled={blockedReadOnly || editingCtx.projectId !== project || (!(loadedTarget && editingCtx.source === "studio" && replaceScope === "instance_only") && (!drafts.length || !selectedIds.length))} onClick={async () => {
+                        if (loadedTarget && editingCtx.source === "studio" && replaceScope === "instance_only") {
                           const res = await runAction("多部件原位写回实机", () => apiJson("/api/workbench/assets/apply-stage-parts", {
                             method: "POST",
                             body: JSON.stringify({

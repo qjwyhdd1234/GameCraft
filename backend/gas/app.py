@@ -4398,9 +4398,16 @@ def create_app(
         body = payload or {}
         return vfx_workbench.clone_vfx_preset(vfx_id, new_name=str(body.get("newName") or ""), target_scene=str(body.get("targetScene") or ""))
 
+    def _live_flow_bridge():
+        if bridge is None:
+            return None
+        if hasattr(bridge, "has_live_connection"):
+            return bridge if bridge.has_live_connection() else None
+        return bridge
+
     @app.post("/api/workbench/vfx/{vfx_id}/batch-attach")
     async def api_workbench_vfx_batch_attach(vfx_id: str, payload: dict[str, Any]):
-        return vfx_workbench.batch_attach_vfx(vfx_id, list(payload.get("targets") or []), library=map_editor.library)
+        return await vfx_workbench.batch_attach_vfx(vfx_id, list(payload.get("targets") or []), studio=_live_flow_bridge(), library=map_editor.library)
 
     @app.get("/api/workbench/vfx/{vfx_id}/audit")
     async def api_workbench_vfx_audit(vfx_id: str, platform: str = "mobile"):
@@ -4433,7 +4440,7 @@ def create_app(
             draft_id=str(payload.get("draftId") or ""),
             map_editor=map_editor,
             asset_wb=asset_workbench,
-            bridge=studio_bridge if studio_bridge.has_live_connection() else None,
+            bridge=_live_flow_bridge(),
             mode=str(payload.get("mode") or "place"),
             position=payload.get("position"),
             region=payload.get("region"),
@@ -4458,7 +4465,7 @@ def create_app(
             draft_id=str(payload.get("draftId") or ""),
             map_editor=map_editor,
             asset_wb=asset_workbench,
-            bridge=studio_bridge if studio_bridge.has_live_connection() else None,
+            bridge=_live_flow_bridge(),
             scope=str(payload.get("scope") or "single"),
             target_object_ids=payload.get("targetObjectIds"),
         )
@@ -4473,7 +4480,7 @@ def create_app(
             vfx_wb=vfx_workbench,
             asset_wb=asset_workbench,
             map_editor=map_editor,
-            bridge=studio_bridge if studio_bridge.has_live_connection() else None,
+            bridge=_live_flow_bridge(),
         )
 
     @app.post("/api/workbench/assets/apply-stage-parts")

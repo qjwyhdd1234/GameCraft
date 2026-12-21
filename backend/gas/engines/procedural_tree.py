@@ -278,16 +278,34 @@ def _segment_part(
     }
 
 
-def _estimate_lod_table(recipe: Dict[str, Any], lod0_part_count: int) -> List[Dict[str, Any]]:
-    """5-level LOD budget table aligned with Roblox's 20,000-tri hard cap per MeshPart."""
-    # Rough triangle budget per generated primitive at full detail vs reduced LOD
-    base_tris = min(ROBLOX_MAX_TRIS - 1200, max(640, lod0_part_count * 260))
+_PRIMITIVE_TRIS: Dict[str, int] = {
+    "cylinder": 48,
+    "cone": 32,
+    "ball": 96,
+    "block": 12,
+    "wedge": 12,
+}
+
+
+def _count_parts_tris(parts: List[Dict[str, Any]]) -> int:
+    return sum(_PRIMITIVE_TRIS.get(str(p.get("shape") or "block").lower(), 24) for p in parts)
+
+
+def _estimate_lod_table(recipe: Dict[str, Any], lod0_parts_or_count: Any) -> List[Dict[str, Any]]:
+    """5-level LOD budget table computed from real primitive geometry (honest Roblox 20k-tri check)."""
+    if isinstance(lod0_parts_or_count, list):
+        base_tris = max(12, _count_parts_tris(lod0_parts_or_count))
+    else:
+        base_tris = max(64, int(lod0_parts_or_count) * 48)
+    l1 = max(24, int(round(base_tris * 0.68)))
+    l2 = max(16, int(round(base_tris * 0.38)))
+    l3 = max(12, int(round(base_tris * 0.14)))
     return [
         {"lod": 0, "label": "LOD0 完整模型", "strategy": "完整树干 + 递归分枝 + 全部末端叶簇", "estimatedTris": base_tris, "robloxCompliant": base_tris <= ROBLOX_MAX_TRIS},
-        {"lod": 1, "label": "LOD1 去内叶", "strategy": "剔除树冠内部遮挡叶簇，保留外轮廓", "estimatedTris": max(320, int(base_tris * 0.68)), "robloxCompliant": True},
-        {"lod": 2, "label": "LOD2 简叶簇", "strategy": "合并末端叶簇为大块体积叶团", "estimatedTris": max(160, int(base_tris * 0.38)), "robloxCompliant": True},
-        {"lod": 3, "label": "LOD3 简枝干", "strategy": "仅保留主干与一级主枝 + 顶部大冠体", "estimatedTris": max(64, int(base_tris * 0.14)), "robloxCompliant": True},
-        {"lod": 4, "label": "LOD4 2面片公告牌", "strategy": "正交双面片 Billboard（极远景造林专用）", "estimatedTris": 4, "robloxCompliant": True},
+        {"lod": 1, "label": "LOD1 去内叶", "strategy": "剔除树冠内部遮挡叶簇，保留外轮廓", "estimatedTris": l1, "robloxCompliant": l1 <= ROBLOX_MAX_TRIS},
+        {"lod": 2, "label": "LOD2 简叶簇", "strategy": "合并末端叶簇为大块体积叶团", "estimatedTris": l2, "robloxCompliant": l2 <= ROBLOX_MAX_TRIS},
+        {"lod": 3, "label": "LOD3 简枝干", "strategy": "仅保留主干与一级主枝 + 顶部大冠体", "estimatedTris": l3, "robloxCompliant": l3 <= ROBLOX_MAX_TRIS},
+        {"lod": 4, "label": "LOD4 2面片公告牌", "strategy": "正交双面片 Billboard（极远景造林专用）", "estimatedTris": 4, "meshExportTris": 4, "previewBoxTris": 24, "robloxCompliant": 4 <= ROBLOX_MAX_TRIS},
     ]
 
 
@@ -449,7 +467,9 @@ def generate_tree_parts(recipe_in: Dict[str, Any]) -> Dict[str, Any]:
     max_x = max((abs(p["pos"][0]) + p["size"][0] * 0.5 for p in parts), default=2.0) * 2.0
     max_y = max((p["pos"][1] + p["size"][1] * 0.5 for p in parts), default=h)
     max_z = max((abs(p["pos"][2]) + p["size"][2] * 0.5 for p in parts), default=2.0) * 2.0
-    lod_table = _estimate_lod_table(r, len(parts))
+    lod_table = _estimate_lod_table(r, parts if lod == 0 else max(len(parts), 12))
+    active_lod = dict(lod_table[lod])
+    active_lod["actualPreviewTris"] = _count_parts_tris(parts)
 
     return {
         "recipe": r,
@@ -457,7 +477,7 @@ def generate_tree_parts(recipe_in: Dict[str, Any]) -> Dict[str, Any]:
         "sockets": sockets,
         "dimensions": [round(max_x, 2), round(max_y, 2), round(max_z, 2)],
         "lodSummary": lod_table,
-        "activeLod": lod_table[lod],
+        "activeLod": active_lod,
     }
 
 
@@ -481,7 +501,24 @@ def parse_tree_voice_patch(utterance: str, current_recipe: Optional[Dict[str, An
         ("willow", ("垂柳", "柳树", "willow")),
         ("winter_dead", ("冬树", "枯树", "落叶树", "光秃", "光杆", "dead tree", "winter tree")),
     ]
-    low = text.lower()
+    clauses = re.split(
+        r"[，,。；;！!？?\n]+|(?:但是|但|不过|而不是|而非|而是|反而|\bbut\b|\bhowever\b|\binstead\b)",
+        text,
+        flags=re.IGNORECASE,
+    )
+    neg_re = re.compile(
+        r"(?:不要|别用|别|不用|不必|不是|取消|切勿|无需|千万别|\bdon'?t\b|\bdo\s+not\b|\bnot\b|\bno\b|\bavoid\b|\bnever\b|\bwithout\b)",
+        flags=re.IGNORECASE,
+    )
+    positive_clauses = [c.strip() for c in clauses if c.strip() and not neg_re.search(c)]
+    low = " ".join(positive_clauses).lower()
+    if not low:
+        return {
+            "ok": False,
+            "error": "negated_or_no_tree_param_matched",
+            "patch": {},
+            "summary": "检测到否定指令且无有效正向调整项，保持当前参数不变。",
+        }
     for sp_id, kws in species_map:
         if any(k in low for k in kws):
             preset = copy.deepcopy(TREE_SPECIES_PRESETS[sp_id])

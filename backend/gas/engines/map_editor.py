@@ -11,6 +11,7 @@ Implements:
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -221,7 +222,7 @@ class AssetLibraryStore:
             "tags": list(asset.get("tags") or []),
             "createdAt": now,
         }
-        for opt_key in ("proceduralType", "treeRecipe", "parts", "lodSummary", "seed", "metadata"):
+        for opt_key in ("proceduralType", "treeRecipe", "parts", "lodSummary", "seed", "metadata", "vfxSockets", "dimensions"):
             if opt_key in asset and asset[opt_key] is not None:
                 entry[opt_key] = asset[opt_key]
         if requested_aid:
@@ -389,19 +390,78 @@ for _, it in ipairs(items) do
     mdl:SetAttribute("GameCraftAssetId", tostring(it.assetId or ""))
     mdl:SetAttribute("GameCraftLayer", layerName)
     mdl:SetAttribute("GameCraftLocked", it.locked == true)
+    if it.proceduralType and tostring(it.proceduralType) ~= "" then
+        mdl:SetAttribute("GameCraftProceduralType", tostring(it.proceduralType))
+    end
     mdl.Parent = layerFolder
 
-    local body = Instance.new("Part")
-    body.Name = "Body"
-    body.Anchored = true
-    body.Size = Vector3.new(sx, sy, sz)
-    body.CFrame = CFrame.new(px, py + sy * 0.5, pz) * CFrame.Angles(0, math.rad(tonumber(it.rotY) or 0), 0)
-    body.Color = hexToColor3(it.color)
-    pcall(function() body.Material = Enum.Material[tostring(it.material or "SmoothPlastic")] end)
-    body.Parent = mdl
-    mdl.PrimaryPart = body
-    if it.assetId == "camp_pine_tree" then
-        growTree(mdl, body, it.treeStyle or "A", px, py, pz, sx, sy, sz, body.Color)
+    local body = nil
+    if type(it.parts) == "table" and #it.parts > 0 then
+        local baseCF = CFrame.new(px, py, pz) * CFrame.Angles(0, math.rad(tonumber(it.rotY) or 0), 0)
+        for pidx, pt in ipairs(it.parts) do
+            local shp = string.lower(tostring(pt.shape or "block"))
+            local part = Instance.new(shp == "wedge" and "WedgePart" or "Part")
+            part.Name = tostring(pt.name or ("Part_" .. tostring(pidx)))
+            part.Anchored = true
+            local pPos = pt.pos or {{0, 0, 0}}
+            local pSz = pt.size or {{1, 1, 1}}
+            local pRot = pt.rot or {{0, 0, 0}}
+            local lx = (tonumber(pPos[1]) or 0) * sc
+            local ly = (tonumber(pPos[2]) or 0) * sc
+            local lz = (tonumber(pPos[3]) or 0) * sc
+            local pw = math.max(0.05, (tonumber(pSz[1]) or 1) * sc)
+            local ph = math.max(0.05, (tonumber(pSz[2]) or 1) * sc)
+            local pd = math.max(0.05, (tonumber(pSz[3]) or 1) * sc)
+            local rx = tonumber(pRot[1]) or 0
+            local ry = tonumber(pRot[2]) or 0
+            local rz = tonumber(pRot[3]) or 0
+            local localCF = CFrame.new(lx, ly, lz) * CFrame.Angles(rx, ry, rz)
+            if shp == "ball" then
+                part.Shape = Enum.PartType.Ball
+                part.Size = Vector3.new(pw, ph, pd)
+            elseif shp == "cylinder" then
+                part.Shape = Enum.PartType.Cylinder
+                part.Size = Vector3.new(ph, pw, pd)
+                localCF = localCF * CFrame.Angles(0, 0, math.rad(90))
+            elseif shp == "cone" then
+                part.Shape = Enum.PartType.Cylinder
+                part.Size = Vector3.new(ph, pw, pd)
+                localCF = localCF * CFrame.Angles(0, 0, math.rad(90))
+            else
+                if part:IsA("Part") then part.Shape = Enum.PartType.Block end
+                part.Size = Vector3.new(pw, ph, pd)
+            end
+            part.CFrame = baseCF * localCF
+            part.Color = hexToColor3(pt.color or it.color)
+            pcall(function() part.Material = Enum.Material[tostring(pt.material or it.material or "SmoothPlastic")] end)
+            part.Parent = mdl
+            if not body then
+                body = part
+                mdl.PrimaryPart = part
+            end
+        end
+        if body and type(it.vfxSockets) == "table" then
+            for _, sk in ipairs(it.vfxSockets) do
+                local att = Instance.new("Attachment")
+                att.Name = tostring(sk.name or "Socket_VFX")
+                local off = sk.offset or {{0, 0, 0}}
+                att.Position = Vector3.new((tonumber(off[1]) or 0) * sc, (tonumber(off[2]) or 0) * sc, (tonumber(off[3]) or 0) * sc)
+                att.Parent = body
+            end
+        end
+    else
+        body = Instance.new("Part")
+        body.Name = "Body"
+        body.Anchored = true
+        body.Size = Vector3.new(sx, sy, sz)
+        body.CFrame = CFrame.new(px, py + sy * 0.5, pz) * CFrame.Angles(0, math.rad(tonumber(it.rotY) or 0), 0)
+        body.Color = hexToColor3(it.color)
+        pcall(function() body.Material = Enum.Material[tostring(it.material or "SmoothPlastic")] end)
+        body.Parent = mdl
+        mdl.PrimaryPart = body
+        if it.assetId == "camp_pine_tree" then
+            growTree(mdl, body, it.treeStyle or "A", px, py, pz, sx, sy, sz, body.Color)
+        end
     end
 
     if it.hasLight == true then
@@ -778,6 +838,7 @@ class MapEditorEngine:
         rng = random.Random(int(seed))
         keepouts = list(self._state["lockedObjects"].values()) + list(extra_keepouts or [])
         corridors = list(self._state["roadCorridors"])
+        reg_tag = hashlib.sha1(f"{x1:.2f},{z1:.2f},{x2:.2f},{z2:.2f}|{','.join(sorted(asset_ids))}|{layer}".encode("utf-8")).hexdigest()[:6]
         placed, skipped_locked, skipped_road = [], 0, 0
         for _ in range(target_n * 24):
             if len(placed) >= target_n:
@@ -795,14 +856,21 @@ class MapEditorEngine:
             if any(math.hypot(px - it["pos"][0], pz - it["pos"][2]) < float(min_spacing) for it in placed):
                 continue
             idx = len(placed) + 1
-            placed.append({
-                "objectId": f"gc_map_{seed}_{idx:03d}", "assetId": asset["assetId"], "name": f"{asset['name']}_{idx:02d}",
+            item_entry = {
+                "objectId": f"gc_map_{seed}_{reg_tag}_{idx:03d}", "assetId": asset["assetId"], "name": f"{asset['name']}_{idx:02d}",
                 "pos": [px, 0.0, pz], "rotY": round(rng.uniform(0.0, 360.0), 1), "scale": round(rng.uniform(0.88, 1.16), 3),
                 "layer": layer, "locked": False, "snapToGround": True, "footprint": list(fp),
                 "triangles": int(asset.get("triangles") or 120), "color": asset.get("color", "#274c37"),
                 "material": asset.get("material", "Grass"), "hasLight": bool(asset.get("hasLight", False)),
                 "lightColor": asset.get("lightColor"), "lightBrightness": asset.get("lightBrightness"), "lightRange": asset.get("lightRange"),
-            })
+            }
+            if asset.get("parts"):
+                item_entry["parts"] = asset["parts"]
+            if asset.get("proceduralType"):
+                item_entry["proceduralType"] = asset["proceduralType"]
+            if asset.get("vfxSockets"):
+                item_entry["vfxSockets"] = asset["vfxSockets"]
+            placed.append(item_entry)
         total_tris = sum(int(it["triangles"]) for it in placed)
         tier = "low" if total_tris <= 8000 else ("medium" if total_tris <= 25000 else "high")
         return {"ok": True, "seed": int(seed), "region": [x1, z1, x2, z2], "estimatedCount": len(placed), "estimatedTriangles": total_tris, "performanceTier": tier, "skippedByLocked": skipped_locked, "skippedByRoad": skipped_road, "placements": placed}
@@ -888,6 +956,12 @@ class MapEditorEngine:
             "material": asset.get("material", "SmoothPlastic"), "hasLight": bool(asset.get("hasLight", False)),
             "lightColor": asset.get("lightColor"), "lightBrightness": asset.get("lightBrightness"), "lightRange": asset.get("lightRange"),
         }
+        if asset.get("parts"):
+            item["parts"] = asset["parts"]
+        if asset.get("proceduralType"):
+            item["proceduralType"] = asset["proceduralType"]
+        if asset.get("vfxSockets"):
+            item["vfxSockets"] = asset["vfxSockets"]
         out = await self._execute_batch(bridge, studio_id=studio_id, placements=[item], kind="place_asset", label=f"放置 {item['name']}")
         if out.get("ok") and locked:
             fp = item["footprint"]
@@ -941,7 +1015,7 @@ class MapEditorEngine:
             if not asset:
                 continue
             ox, oy, oz = [float(v) for v in it["offset"]]
-            placements.append({
+            pre_item = {
                 "objectId": f"gc_pre_{uuid.uuid4().hex[:8]}_{idx}", "assetId": asset["assetId"], "name": it.get("name") or asset["name"],
                 "pos": [round(ax + ox * ca - oz * sa, 2), round(ay + oy, 2), round(az + ox * sa + oz * ca, 2)],
                 "rotY": round((float(it.get("rotY") or 0.0) + float(rot_y)) % 360.0, 2), "scale": float(it.get("scale") or 1.0),
@@ -949,7 +1023,14 @@ class MapEditorEngine:
                 "footprint": list(asset.get("footprint") or [4, 4, 4]), "color": asset.get("color", "#cccccc"),
                 "material": asset.get("material", "SmoothPlastic"), "hasLight": bool(asset.get("hasLight", False)),
                 "lightColor": asset.get("lightColor"), "lightBrightness": asset.get("lightBrightness"), "lightRange": asset.get("lightRange"),
-            })
+            }
+            if asset.get("parts"):
+                pre_item["parts"] = asset["parts"]
+            if asset.get("proceduralType"):
+                pre_item["proceduralType"] = asset["proceduralType"]
+            if asset.get("vfxSockets"):
+                pre_item["vfxSockets"] = asset["vfxSockets"]
+            placements.append(pre_item)
         return await self._execute_batch(bridge, studio_id=studio_id, placements=placements, kind="preset", label=f"放置组合「{preset['name']}」", meta={"presetId": preset_id, "anchorPos": anchor_pos})
 
     def _find_batch(self, batch_id: str | None = None) -> dict[str, Any] | None:
@@ -1089,6 +1170,7 @@ ATMOSPHERE_PRESETS: dict[str, dict[str, Any]] = {
 }
 
 VALID_TERRAIN_OPS = frozenset({"raise", "lower", "flatten", "smooth", "paint_biome", "carve_path"})
+NON_REVERSIBLE_TERRAIN_OPS = frozenset({"flatten", "carve_path", "smooth"})
 VALID_TERRAIN_MATERIALS = frozenset(
     {"Grass", "Rock", "Sand", "Snow", "Mud", "Ground", "Water", "Basalt", "Cobblestone", "Slate", "Asphalt", "Ice", "Air"}
 )
@@ -1104,7 +1186,10 @@ def build_terrain_sculpt_luau(op_spec: dict[str, Any], *, revert: bool = False) 
     mat = str(op_spec.get("material") or "Grass")
     if mat not in VALID_TERRAIN_MATERIALS:
         mat = "Grass"
+    orig_op = op
     if revert:
+        if op in NON_REVERSIBLE_TERRAIN_OPS:
+            raise ValueError(f"terrain op {op} is not safely reversible without a voxel snapshot")
         if op == "raise":
             op = "lower"
         elif op == "lower":
@@ -1146,15 +1231,30 @@ def build_terrain_sculpt_luau(op_spec: dict[str, Any], *, revert: bool = False) 
             f"Terrain:ReplaceMaterial(r, 4, Enum.Material.Ground, Enum.Material.{mat})\n"
             f'return {{ok = true, op = "paint_biome", material = "{mat}"}}\n'
         )
-    if op == "lower":
+    if op == "smooth":
         return (
             "local Terrain = workspace.Terrain\n"
-            f"Terrain:FillBall(Vector3.new({cx:.2f}, {cy:.2f}, {cz:.2f}), {radius:.2f}, Enum.Material.Air)\n"
+            f"local r = Region3.new(Vector3.new({cx-radius:.2f}, {cy-abs(height):.2f}, {cz-radius:.2f}), Vector3.new({cx+radius:.2f}, {cy+abs(height):.2f}, {cz+radius:.2f})):ExpandToGrid(4)\n"
+            "local ok, mats, occs = pcall(function() return Terrain:ReadVoxels(r, 4) end)\n"
+            'if not ok then return {ok = false, op = "smooth", error = "read_voxels_failed"} end\n'
+            "local sz = occs.Size\n"
+            "for x = 2, sz.X - 1 do for y = 2, sz.Y - 1 do for z = 2, sz.Z - 1 do\n"
+            "  occs[x][y][z] = (occs[x][y][z] * 2 + occs[x-1][y][z] + occs[x+1][y][z] + occs[x][y][z-1] + occs[x][y][z+1]) / 6\n"
+            "end end end\n"
+            "Terrain:WriteVoxels(r, 4, mats, occs)\n"
+            'return {ok = true, op = "smooth"}\n'
+        )
+    if op == "lower":
+        target_y = (cy + abs(height) * 0.3) if (revert and orig_op == "raise") else cy
+        return (
+            "local Terrain = workspace.Terrain\n"
+            f"Terrain:FillBall(Vector3.new({cx:.2f}, {target_y:.2f}, {cz:.2f}), {radius:.2f}, Enum.Material.Air)\n"
             'return {ok = true, op = "lower"}\n'
         )
+    target_y = cy if (revert and orig_op == "lower") else (cy + abs(height) * 0.3)
     return (
         "local Terrain = workspace.Terrain\n"
-        f"Terrain:FillBall(Vector3.new({cx:.2f}, {cy + abs(height)*0.3:.2f}, {cz:.2f}), {radius:.2f}, Enum.Material.{mat})\n"
+        f"Terrain:FillBall(Vector3.new({cx:.2f}, {target_y:.2f}, {cz:.2f}), {radius:.2f}, Enum.Material.{mat})\n"
         f'return {{ok = true, op = "{op}", material = "{mat}"}}\n'
     )
 
@@ -1218,7 +1318,10 @@ async def _map_engine_sculpt_terrain(
         "points": points or [],
         "width": float(width),
         "label": label or f"地形{op_l}",
-        "status": "committed",
+        "status": "planned_offline",
+        "studioApplied": False,
+        "studioId": "",
+        "reversible": op_l not in NON_REVERSIBLE_TERRAIN_OPS,
         "createdAt": int(time.time()),
     }
     luau = build_terrain_sculpt_luau(rec)
@@ -1228,7 +1331,14 @@ async def _map_engine_sculpt_terrain(
         if sid:
             res = await bridge.execute_luau(luau, studio_id=sid, timeout=12.0)
             studio_applied = bool(isinstance(res, dict) and res.get("ok") is True)
-            rec["studioId"] = sid
+            if studio_applied:
+                rec["studioId"] = sid
+                rec["studioApplied"] = True
+                rec["status"] = "committed"
+            else:
+                rec["status"] = "failed"
+        else:
+            rec["status"] = "planned_offline"
     self._state = self._load()
     self._state.setdefault("terrainHistory", []).append(rec)
     self._save()
@@ -1249,17 +1359,48 @@ async def _map_engine_undo_terrain(
             break
     if not target:
         return {"ok": False, "error": "没有可撤回的地形编辑记录。"}
+    was_studio_applied = bool(target.get("studioApplied")) and target.get("status") == "committed" and bool(target.get("studioId"))
+    if not was_studio_applied:
+        target["status"] = "undone"
+        target["undoneAt"] = int(time.time())
+        self._save()
+        return {"ok": True, "opId": target["opId"], "status": "undone", "studioApplied": False, "offlineOnly": True}
+    if str(target.get("op") or "") in NON_REVERSIBLE_TERRAIN_OPS:
+        return {
+            "ok": False,
+            "opId": target["opId"],
+            "studioApplied": False,
+            "error": f"地形操作 {target.get('op')} 缺少体素快照，已阻止不安全的实机撤销。",
+        }
+    if bridge is None:
+        return {
+            "ok": False,
+            "opId": target["opId"],
+            "studioApplied": False,
+            "error": "Studio 未连接，无法撤销已写入实机的地形操作。",
+        }
+    sid, err = await self._require_studio(bridge, str(target.get("studioId") or ""))
+    if not sid:
+        return {
+            "ok": False,
+            "opId": target["opId"],
+            "studioApplied": False,
+            "error": err or "目标 Studio 工程不匹配，已阻止跨工程地形撤销。",
+        }
     luau = build_terrain_sculpt_luau(target, revert=True)
-    studio_applied = False
-    if bridge is not None:
-        sid, _err = await self._require_studio(bridge, str(target.get("studioId") or ""))
-        if sid:
-            res = await bridge.execute_luau(luau, studio_id=sid, timeout=12.0)
-            studio_applied = bool(isinstance(res, dict) and res.get("ok") is True)
+    res = await bridge.execute_luau(luau, studio_id=sid, timeout=12.0)
+    studio_applied = bool(isinstance(res, dict) and res.get("ok") is True)
+    if not studio_applied:
+        return {
+            "ok": False,
+            "opId": target["opId"],
+            "studioApplied": False,
+            "error": "实机地形撤销失败，未修改本地记录状态。",
+        }
     target["status"] = "undone"
     target["undoneAt"] = int(time.time())
     self._save()
-    return {"ok": True, "opId": target["opId"], "status": "undone", "studioApplied": studio_applied}
+    return {"ok": True, "opId": target["opId"], "status": "undone", "studioApplied": True}
 
 
 def _map_engine_validate_spatial_layout(
@@ -1466,31 +1607,54 @@ async def _map_engine_redo_last_batch(self: MapEditorEngine, bridge: Any) -> dic
     stack = self._state.setdefault("redoStack", [])
     if not stack:
         return {"ok": False, "error": "没有可重做的已撤回批次。"}
-    bid = stack.pop()
+    bid = stack[-1]
     b = self._find_batch(bid)
     if not b:
+        stack.pop()
         self._save()
         return {"ok": False, "error": f"找不到批次 {bid}"}
     placements = []
     for oid, obj in (b.get("committedObjects") or {}).items():
-        placements.append({
-            "assetId": obj.get("assetId") or "camp_tent",
+        aid = obj.get("assetId") or "camp_tent"
+        lib_asset = self.library.get_asset(aid) or {}
+        pl = {
+            "objectId": oid,
+            "assetId": aid,
             "name": obj.get("name") or oid,
             "pos": obj.get("pos") or [0, 0, 0],
             "rotY": float(obj.get("rotY") or 0),
             "scale": float(obj.get("scale") or 1),
             "layer": obj.get("layer") or "default",
+            "locked": bool(obj.get("locked", False)),
             "snapToGround": True,
-        })
-    b["status"] = "committed"
-    b.pop("undoneAt", None)
-    self._save()
+            "footprint": list(lib_asset.get("footprint") or [4, 4, 4]),
+            "color": lib_asset.get("color", "#cccccc"),
+            "material": lib_asset.get("material", "SmoothPlastic"),
+            "hasLight": bool(lib_asset.get("hasLight", False)),
+            "lightColor": lib_asset.get("lightColor"),
+            "lightBrightness": lib_asset.get("lightBrightness"),
+            "lightRange": lib_asset.get("lightRange"),
+        }
+        if lib_asset.get("parts"):
+            pl["parts"] = lib_asset["parts"]
+        if lib_asset.get("proceduralType"):
+            pl["proceduralType"] = lib_asset["proceduralType"]
+        if lib_asset.get("vfxSockets"):
+            pl["vfxSockets"] = lib_asset["vfxSockets"]
+        placements.append(pl)
     studio_applied = False
     if bridge is not None and placements:
-        sid, _err = await self._require_studio(bridge, str(b.get("studioId") or ""))
-        if sid:
-            res = await bridge.execute_luau(build_place_map_batch_luau(bid, placements), studio_id=sid, timeout=15.0)
-            studio_applied = bool(isinstance(res, dict) and res.get("ok") is True)
+        sid, err = await self._require_studio(bridge, str(b.get("studioId") or ""))
+        if not sid:
+            return {"ok": False, "batchId": bid, "error": err or "Studio 未连接或工程不匹配，未执行重做。", "studioApplied": False}
+        res = await bridge.execute_luau(build_place_map_batch_luau(placements), studio_id=sid, timeout=15.0)
+        studio_applied = bool(isinstance(res, dict) and res.get("ok") is True)
+        if not studio_applied:
+            return {"ok": False, "batchId": bid, "error": str((res or {}).get("error") or "实机重做失败"), "studioApplied": False}
+    stack.pop()
+    b["status"] = "committed" if (bridge is None or studio_applied) else "undone"
+    b.pop("undoneAt", None)
+    self._save()
     return {"ok": True, "batchId": bid, "status": "redone", "restoredCount": len(placements), "studioApplied": studio_applied}
 
 

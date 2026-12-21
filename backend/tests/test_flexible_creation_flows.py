@@ -171,7 +171,9 @@ class TestFlexibleCreationFlows(unittest.TestCase):
                 )
             )
             self.assertTrue(sync_res["ok"])
-            self.assertIn(oid, sync_res["syncedMapObjectIds"])
+            self.assertFalse(sync_res["studioApplied"])
+            self.assertEqual(sync_res["syncedMapObjectIds"], [])
+            self.assertIn(oid, sync_res["plannedMapObjectIds"])
 
             # 8. Retroactively bind concept art URL to flow
             bound = cf.bind_concept_to_flow(concept_urls=["docs/design/concepts/pine_v1.png"], target_draft_id=did)

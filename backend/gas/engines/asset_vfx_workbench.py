@@ -962,6 +962,11 @@ class AssetWorkbenchManager:
                 "rig": copy.deepcopy(draft.get("rig") or {}),
                 "vfxSockets": copy.deepcopy(draft.get("vfxSockets") or []),
                 "damageStates": copy.deepcopy(draft.get("damageStates") or []),
+                "proceduralType": draft.get("proceduralType"),
+                "treeRecipe": copy.deepcopy(draft.get("treeRecipe")),
+                "lodSummary": copy.deepcopy(draft.get("lodSummary") or []),
+                "activeLod": copy.deepcopy(draft.get("activeLod")),
+                "tags": copy.deepcopy(draft.get("tags") or []),
             },
         }
         draft["versions"].append(snapshot)
@@ -2004,7 +2009,7 @@ class VfxWorkbenchManager:
         self._save()
         return {"ok": True, "sourceVfxId": vfx_id, "vfxId": new_id, "preset": copy.deepcopy(cloned)}
 
-    def batch_attach_vfx(
+    async def batch_attach_vfx(
         self,
         vfx_id: str,
         targets: List[Dict[str, Any]],
@@ -2020,13 +2025,45 @@ class VfxWorkbenchManager:
             oid = str(t.get("objectId") or "")
             sock = str(t.get("socketName") or "Socket_VFX")
             if studio is not None and oid:
-                res = self.attach_vfx_to_socket(studio, vfx_id=vfx_id, target_object_id=oid, socket_name=sock, library=library)
-                results.append({"objectId": oid, "socketName": sock, "ok": bool(res.get("ok")), "mount": res.get("mount"), "error": res.get("error")})
+                res = await self.attach_vfx_to_socket(studio, vfx_id=vfx_id, target_object_id=oid, socket_name=sock, library=library)
+                applied = bool(res.get("ok"))
+                results.append({
+                    "objectId": oid,
+                    "socketName": sock,
+                    "ok": applied,
+                    "studioApplied": applied,
+                    "status": "committed" if applied else "failed",
+                    "mount": res.get("mount"),
+                    "error": res.get("error"),
+                })
             else:
                 luau = build_attach_vfx_luau(target_object_id=oid or "target", socket_name=sock, vfx_id=vfx_id, vfx_name=preset["name"], layers=preset["layers"])
-                results.append({"objectId": oid, "socketName": sock, "ok": True, "mode": "offline_plan", "luauLength": len(luau)})
+                results.append({
+                    "objectId": oid,
+                    "socketName": sock,
+                    "ok": True,
+                    "studioApplied": False,
+                    "status": "planned_offline",
+                    "mode": "offline_plan",
+                    "luauLength": len(luau),
+                })
         ok_cnt = sum(1 for r in results if r.get("ok"))
-        return {"ok": ok_cnt == len(results), "vfxId": vfx_id, "totalTargets": len(results), "succeeded": ok_cnt, "results": results}
+        applied_cnt = sum(1 for r in results if r.get("studioApplied"))
+        status = (
+            "committed"
+            if (studio is not None and results and applied_cnt == len(results))
+            else ("planned_offline" if studio is None else "partial_or_failed")
+        )
+        return {
+            "ok": ok_cnt == len(results),
+            "studioApplied": bool(studio is not None and applied_cnt > 0),
+            "status": status,
+            "vfxId": vfx_id,
+            "totalTargets": len(results),
+            "succeeded": ok_cnt,
+            "appliedCount": applied_cnt,
+            "results": results,
+        }
 
     def audit_vfx_budget(self, vfx_id: str, *, target_platform: str = "mobile") -> Dict[str, Any]:
         preset = self._state.get("presets", {}).get(vfx_id)

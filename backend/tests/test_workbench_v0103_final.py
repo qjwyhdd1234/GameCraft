@@ -230,7 +230,7 @@ class TestWorkbenchV0103Final(unittest.TestCase):
         self.assertTrue(cloned["ok"])
         self.assertEqual(cloned["preset"]["targetScene"], "boss_arena")
 
-        batch = vw.batch_attach_vfx(vid, [{"objectId": "torch_1", "socketName": "top"}, {"objectId": "torch_2", "socketName": "top"}])
+        batch = asyncio.run(vw.batch_attach_vfx(vid, [{"objectId": "torch_1", "socketName": "top"}, {"objectId": "torch_2", "socketName": "top"}]))
         self.assertTrue(batch["ok"])
         self.assertEqual(batch["succeeded"], 2)
 

@@ -4,7 +4,7 @@
 
 <p align="center"><strong>GameCraft · 和 AI 一起做游戏的源码可获取桌面工作台</strong></p>
 
-<p align="center"><a href="https://github.com/qjwyhdd1234/GameCraft/releases/download/v0.10.3/GameCraft-0.10.3-win64.zip"><strong>Windows x64 ↓</strong></a> &nbsp; · &nbsp; <a href="https://github.com/qjwyhdd1234/GameCraft/releases/download/v0.10.3/GameCraft-0.10.3-macOS-arm64.dmg"><strong>macOS arm64 ↓</strong></a><br/><sub><a href="https://github.com/qjwyhdd1234/GameCraft/releases/tag/v0.10.3">v0.10.3</a> &nbsp; / &nbsp; <a href="https://github.com/qjwyhdd1234/GameCraft/releases/latest">最新发布</a> &nbsp; / &nbsp; <a href="LICENSE">MITNC-1.0（No Claude）</a></sub></p>
+<p align="center"><a href="https://github.com/qjwyhdd1234/GameCraft/releases/latest"><strong>Windows x64 ↓</strong></a> &nbsp; · &nbsp; <a href="https://github.com/qjwyhdd1234/GameCraft/releases/latest"><strong>macOS arm64 ↓</strong></a><br/><sub><a href="https://github.com/qjwyhdd1234/GameCraft/releases/latest">v0.10.3</a> &nbsp; / &nbsp; <a href="https://github.com/qjwyhdd1234/GameCraft/releases/latest">最新发布</a> &nbsp; / &nbsp; <a href="LICENSE">MITNC-1.0（No Claude）</a></sub></p>
 
 <p align="center"><a href="LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.0-red.svg" alt="License: MITNC-1.0" /></a></p>
 
@@ -108,7 +108,7 @@
 <a id="start"></a>
 ## 开始使用
 
-1. **安装桌面端。** Windows x64 解压完整 ZIP，运行 `GameCraft/GameCraft.exe`。Apple Silicon Mac 打开 DMG，将应用拖进「应用程序」，也可下载 [macOS ZIP](https://github.com/qjwyhdd1234/GameCraft/releases/download/v0.10.3/GameCraft-0.10.3-macOS-arm64.zip)。
+1. **安装桌面端。** Windows x64 解压完整 ZIP，运行 `GameCraft/GameCraft.exe`。Apple Silicon Mac 打开 DMG，将应用拖进「应用程序」，也可下载 [macOS ZIP](https://github.com/qjwyhdd1234/GameCraft/releases/latest)。
 2. **先试本地预览。** 展开灵动岛，打开「创作工作台 → 建模编辑器 → 森林树」。选中 `CanopyLower`，用「部件/整体染色」给下层树冠换色。观察树干，再按「还原」。这一步无需连接 Studio 或调用付费模型。
 3. **接入 AI。** 在设置中选择已安装并登录的 CLI，或配置模型 API。第一次可以要求「只读查看这个项目，告诉我玩家从哪里出生」，对照工具记录检查结果。
 4. **连接真实项目。** 用 Roblox Studio 打开测试副本，启用 Studio MCP，保持窗口展开。在 GameCraft 确认连接和目标项目，先抓取快照，再试一次小范围修改。
