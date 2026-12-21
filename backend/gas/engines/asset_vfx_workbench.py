@@ -361,7 +361,7 @@ def _normalize_vfx_layers_input(raw_layers: Any) -> List[Dict[str, Any]]:
                 if val.get("range") is not None:
                     params["range"] = float(val["range"])
             else:
-                for pk in ("rate", "speed", "lifetime", "size", "opacity"):
+                for pk in ("rate", "speed", "lifetime", "size", "opacity", "intensity"):
                     if val.get(pk) is not None:
                         params[pk] = float(val[pk])
                 if val.get("color"):
@@ -744,6 +744,21 @@ class AssetWorkbenchManager:
             "libraryEntry": lib_entry,
         }
 
+    def record_studio_baseline(self, snap: Dict[str, Any]) -> None:
+        if not isinstance(snap, dict) or not snap.get("ok"):
+            return
+        baselines = self._state.setdefault("studioBaselines", {})
+        oid = str(snap.get("objectId") or "").strip()
+        path = str(snap.get("path") or "").strip()
+        entry = {
+            "pivot": copy.deepcopy(snap.get("pivot") or []),
+            "parts": copy.deepcopy(snap.get("parts") or []),
+        }
+        if oid:
+            baselines[f"oid:{oid}"] = entry
+        if path:
+            baselines[f"path:{path}"] = entry
+
     async def apply_stage_parts_in_place(
         self,
         bridge: Any,
@@ -759,6 +774,8 @@ class AssetWorkbenchManager:
         register_to_library: bool = False,
         asset_name: str = "",
         library: Any = None,
+        expected_snapshot: Optional[Dict[str, Any]] = None,
+        allow_delete_unlisted: bool = False,
     ) -> Dict[str, Any]:
         if scope != "instance_only":
             return {"ok": False, "error": "单物件多部件精修仅支持 instance_only（仅替换当前实例，不影响同款物件）。"}
@@ -838,8 +855,36 @@ class AssetWorkbenchManager:
         sid = await _single_studio(bridge)
         if not sid:
             return {"ok": False, "error": "请先连接唯一的 Studio。"}
+        baselines = self._state.get("studioBaselines") or {}
+        eff_expected = expected_snapshot or baselines.get(f"oid:{oid}") or baselines.get(f"path:{tpath}")
+        # Pre-write sibling check: do not silently destroy unlisted Studio parts unless explicitly allowed
+        if not allow_delete_unlisted:
+            try:
+                pre_luau = build_studio_mesh_snapshot_luau(path=tpath, object_id=oid, assign_id=False)
+                pre_raw = await bridge.execute_luau(pre_luau, studio_id=sid)
+                pre_snap = _extract_bridge_json(pre_raw) or {}
+                if pre_snap.get("ok") and isinstance(pre_snap.get("parts"), list):
+                    if pre_snap.get("isSingleMesh") and len(baked_parts) > 1:
+                        return {
+                            "ok": False,
+                            "error": "当前目标是单一 MeshPart，不支持拆分为多部件局部写回，请改用整体缩放/染色或替换整件模型。",
+                            "raw": pre_snap,
+                        }
+                    unlisted = [
+                        str(p.get("name") or "")
+                        for p in pre_snap["parts"]
+                        if isinstance(p, dict) and str(p.get("name") or "") and str(p.get("name") or "") not in seen_part_names
+                    ]
+                    if unlisted:
+                        return {
+                            "ok": False,
+                            "error": f"实机目标存在工作台未载入的新增部件（{'、'.join(unlisted[:4])}），为避免覆盖人工修改已拒绝写回。",
+                            "unlistedParts": unlisted,
+                        }
+            except Exception:
+                pass
         version_id = f"ver_{uuid.uuid4().hex[:8]}"
-        luau = _stage_parts_command({
+        cmd_payload: Dict[str, Any] = {
             "objectId": oid,
             "path": tpath,
             "parts": baked_parts,
@@ -847,11 +892,16 @@ class AssetWorkbenchManager:
             "versionId": version_id,
             "scope": scope,
             "restore": False,
-        })
+        }
+        if isinstance(eff_expected, dict) and eff_expected.get("parts"):
+            cmd_payload["expected"] = eff_expected
+        luau = _stage_parts_command(cmd_payload)
         raw = await bridge.execute_luau(luau, studio_id=sid)
         parsed = _extract_bridge_json(raw) or {}
         if not parsed.get("ok"):
             err = parsed.get("error") or "studio_stage_parts_apply_failed"
+            if err == "conflict":
+                return {"ok": False, "error": "实机目标在载入后已被修改，为避免覆盖人工改动已阻止写回，请先重新同步实机快照。", "raw": parsed}
             if err == "single_mesh_split_unsupported":
                 return {"ok": False, "error": "当前目标是单一 MeshPart，不支持拆分为多部件局部写回，请改用整体缩放/染色或替换整件模型。", "raw": parsed}
             if err == "part_count_exceeds_limit":
@@ -867,29 +917,53 @@ class AssetWorkbenchManager:
             return {"ok": False, "error": "未验证原位坐标保持或回读结果不完整。", "raw": parsed}
         resolved_oid = str(after_snap.get("objectId") or oid)
         resolved_path = str(after_snap.get("path") or tpath)
+        readback_err = ""
         if oid and after_snap.get("objectId") and str(after_snap.get("objectId")) != oid:
-            return {"ok": False, "error": "回读校验失败：写回目标物件 ID 与请求不一致。", "raw": parsed}
-        if not oid and tpath and after_snap.get("path") and str(after_snap.get("path")) != tpath:
-            return {"ok": False, "error": "回读校验失败：写回目标路径与请求不一致。", "raw": parsed}
-        after_by_name = {str(p.get("name")): p for p in (after_snap.get("parts") or []) if isinstance(p, dict)}
-        for bp in baked_parts:
-            ap = after_by_name.get(bp["name"])
-            if not ap:
-                return {"ok": False, "error": f"回读校验失败：缺少部件 {bp['name']}。", "raw": parsed}
-            asize = ap.get("size") or []
-            if len(asize) != 3 or any(abs(float(asize[i]) - bp["size"][i]) > 0.02 for i in range(3)):
-                return {"ok": False, "error": f"回读校验失败：部件 {bp['name']} 尺寸未对齐。", "raw": parsed}
-            apos = ap.get("pos")
-            if isinstance(apos, (list, tuple)) and len(apos) == 3:
-                if any(abs(float(apos[i]) - bp["pos"][i]) > 0.05 for i in range(3)):
-                    return {"ok": False, "error": f"回读校验失败：部件 {bp['name']} 位置未对齐。", "raw": parsed}
-            if str(ap.get("color") or "").lower() != bp["color"].lower():
-                return {"ok": False, "error": f"回读校验失败：部件 {bp['name']} 颜色未对齐。", "raw": parsed}
-            if "transparency" in ap and abs(float(ap.get("transparency") or 0.0) - float(bp["transparency"])) > 0.02:
-                return {"ok": False, "error": f"回读校验失败：部件 {bp['name']} 透明度未对齐。", "raw": parsed}
-            if bp["shape"] in ("block", "ball", "cylinder", "wedge") and ap.get("shape"):
-                if str(ap.get("shape") or "block") != bp["shape"]:
-                    return {"ok": False, "error": f"回读校验失败：部件 {bp['name']} 形状未对齐。", "raw": parsed}
+            readback_err = "回读校验失败：写回目标物件 ID 与请求不一致。"
+        elif not oid and tpath and after_snap.get("path") and str(after_snap.get("path")) != tpath:
+            readback_err = "回读校验失败：写回目标路径与请求不一致。"
+        if not readback_err:
+            after_by_name = {str(p.get("name")): p for p in (after_snap.get("parts") or []) if isinstance(p, dict)}
+            for bp in baked_parts:
+                ap = after_by_name.get(bp["name"])
+                if not ap:
+                    readback_err = f"回读校验失败：缺少部件 {bp['name']}。"
+                    break
+                asize = ap.get("size") or []
+                if len(asize) != 3 or any(abs(float(asize[i]) - bp["size"][i]) > 0.02 for i in range(3)):
+                    readback_err = f"回读校验失败：部件 {bp['name']} 尺寸未对齐。"
+                    break
+                apos = ap.get("pos")
+                if isinstance(apos, (list, tuple)) and len(apos) == 3:
+                    if any(abs(float(apos[i]) - bp["pos"][i]) > 0.05 for i in range(3)):
+                        readback_err = f"回读校验失败：部件 {bp['name']} 位置未对齐。"
+                        break
+                if str(ap.get("color") or "").lower() != bp["color"].lower():
+                    readback_err = f"回读校验失败：部件 {bp['name']} 颜色未对齐。"
+                    break
+                if "transparency" in ap and abs(float(ap.get("transparency") or 0.0) - float(bp["transparency"])) > 0.02:
+                    readback_err = f"回读校验失败：部件 {bp['name']} 透明度未对齐。"
+                    break
+                if bp["shape"] in ("block", "ball", "cylinder", "wedge") and ap.get("shape"):
+                    if str(ap.get("shape") or "block") != bp["shape"]:
+                        readback_err = f"回读校验失败：部件 {bp['name']} 形状未对齐。"
+                        break
+        if readback_err:
+            # Auto-rollback to previous snapshot so failed readback leaves Studio clean
+            try:
+                rb_luau = _stage_parts_command({
+                    "objectId": resolved_oid,
+                    "path": resolved_path,
+                    "parts": prev_snap.get("parts") or [],
+                    "sockets": prev_snap.get("sockets") or [],
+                    "versionId": f"rb_{version_id}",
+                    "scope": scope,
+                    "restore": True,
+                })
+                await bridge.execute_luau(rb_luau, studio_id=sid)
+            except Exception:
+                pass
+            return {"ok": False, "error": readback_err, "rolledBack": True, "raw": parsed}
         stage_diff = _compute_stage_parts_diff(prev_snap, after_snap)
         rep_id = f"rep_{uuid.uuid4().hex[:8]}"
         record = {
@@ -1855,15 +1929,22 @@ class VfxWorkbenchManager:
             pr = req_ly.get("params") or {}
             if req_ly.get("type") == "light":
                 req_b = pr.get("brightness", pr.get("intensity"))
-                if req_b is not None and mnt.get("brightness") is not None and abs(float(mnt["brightness"]) - float(req_b)) > 0.1:
-                    return {"ok": False, "error": "mount_readback_mismatch", "detail": f"{req_ly['layerId']}.brightness"}
-                if pr.get("range") is not None and mnt.get("range") is not None and abs(float(mnt["range"]) - float(pr["range"])) > 0.2:
-                    return {"ok": False, "error": "mount_readback_mismatch", "detail": f"{req_ly['layerId']}.range"}
+                if req_b is not None:
+                    if mnt.get("brightness") is None or abs(float(mnt["brightness"]) - float(req_b)) > 0.1:
+                        return {"ok": False, "error": "mount_readback_mismatch", "detail": f"{req_ly['layerId']}.brightness"}
+                if pr.get("range") is not None:
+                    if mnt.get("range") is None or abs(float(mnt["range"]) - float(pr["range"])) > 0.2:
+                        return {"ok": False, "error": "mount_readback_mismatch", "detail": f"{req_ly['layerId']}.range"}
             elif req_ly.get("type", "particle") == "particle":
-                if pr.get("rate") is not None and mnt.get("rate") is not None and abs(float(mnt["rate"]) - float(pr["rate"])) > 0.5:
-                    return {"ok": False, "error": "mount_readback_mismatch", "detail": f"{req_ly['layerId']}.rate"}
-            if pr.get("color") and mnt.get("color") and str(mnt["color"]).lower() != str(pr["color"]).lower():
-                return {"ok": False, "error": "mount_readback_mismatch", "detail": f"{req_ly['layerId']}.color"}
+                if pr.get("rate") is not None:
+                    if mnt.get("rate") is None or abs(float(mnt["rate"]) - float(pr["rate"])) > 0.5:
+                        return {"ok": False, "error": "mount_readback_mismatch", "detail": f"{req_ly['layerId']}.rate"}
+                if pr.get("opacity") is not None:
+                    if mnt.get("opacity") is None or abs(float(mnt["opacity"]) - float(pr["opacity"])) > 0.05:
+                        return {"ok": False, "error": "mount_readback_mismatch", "detail": f"{req_ly['layerId']}.opacity"}
+            if pr.get("color"):
+                if not mnt.get("color") or str(mnt["color"]).lower() != str(pr["color"]).lower():
+                    return {"ok": False, "error": "mount_readback_mismatch", "detail": f"{req_ly['layerId']}.color"}
         mount = {
             "mountId": f"mnt_{uuid.uuid4().hex[:8]}",
             "vfxId": vfx_id,

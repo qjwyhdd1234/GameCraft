@@ -355,4 +355,57 @@ describe("Modeling Editor Phase 1 Creation Experience", () => {
       expect(screen.getByText(/已撤销上一步建模操作/)).toBeTruthy();
     });
   });
+
+  it("P0-2/P0-3: consumes commandEvent once across tab switches, isolates VFX/Map globalUndo, and restores preset title/target", async () => {
+    const baseProps = {
+      project: "proj_audit",
+      session: "sess_audit",
+      pick: null,
+      connected: false,
+      live: false,
+      onLive: () => {},
+      agentRef: { current: null },
+      onTabChange: () => {},
+      onClose: () => {},
+    };
+    const { rerender } = render(<CreatorWorkbenchPane {...baseProps} tab="workbench" />);
+    const stage = screen.getByTestId("mock-stage-3d");
+    const initialCount = Number(stage.getAttribute("data-part-count"));
+
+    // 1. Add a part via commandEvent (seq: 10)
+    const addCmd = { seq: 10, action: "model_add_part", payload: { shape: "ball" } };
+    rerender(<CreatorWorkbenchPane {...baseProps} tab="workbench" commandEvent={addCmd} />);
+    expect(Number(screen.getByTestId("mock-stage-3d").getAttribute("data-part-count"))).toBe(initialCount + 1);
+
+    // 2. Switch to VFX tab and dispatch globalUndo — must NOT mutate modeling stack!
+    rerender(<CreatorWorkbenchPane {...baseProps} tab="vfx" commandEvent={addCmd} />);
+    window.dispatchEvent(new CustomEvent("gamecraft-workbench-undo"));
+
+    // 3. Switch back to workbench with same stale commandEvent — must NOT re-add part!
+    rerender(<CreatorWorkbenchPane {...baseProps} tab="workbench" commandEvent={addCmd} />);
+    expect(Number(screen.getByTestId("mock-stage-3d").getAttribute("data-part-count"))).toBe(initialCount + 1);
+
+    // 4. Switch to Map tab with empty batches/terrain and dispatch globalUndo — zero /undo network writes!
+    const fetchSpy = globalThis.fetch as any;
+    const undoCallsBefore = (fetchSpy?.mock?.calls || []).filter(([u]: any[]) => String(u).includes("/undo")).length;
+    rerender(<CreatorWorkbenchPane {...baseProps} tab="map" commandEvent={addCmd} />);
+    window.dispatchEvent(new CustomEvent("gamecraft-workbench-undo"));
+    const undoCallsAfter = (fetchSpy?.mock?.calls || []).filter(([u]: any[]) => String(u).includes("/undo")).length;
+    expect(undoCallsAfter).toBe(undoCallsBefore);
+
+    // 5. Switch back to workbench, apply cabin preset, then globalUndo — restores title + part count!
+    rerender(<CreatorWorkbenchPane {...baseProps} tab="workbench" commandEvent={addCmd} />);
+    rerender(
+      <CreatorWorkbenchPane
+        {...baseProps}
+        tab="workbench"
+        commandEvent={{ seq: 11, action: "model_prop_preset", payload: { preset: "cabin" } }}
+      />
+    );
+    expect(Number(screen.getByTestId("mock-stage-3d").getAttribute("data-part-count"))).toBeGreaterThan(initialCount + 1);
+    window.dispatchEvent(new CustomEvent("gamecraft-workbench-undo"));
+    await waitFor(() => {
+      expect(Number(screen.getByTestId("mock-stage-3d").getAttribute("data-part-count"))).toBe(initialCount + 1);
+    });
+  });
 });

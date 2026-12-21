@@ -1605,41 +1605,82 @@ async def _map_engine_sculpt_terrain(
         if sid:
             # Capture lossless RLE Terrain:ReadVoxels snapshot before mutating terrain
             rmin, rmax, voxel_count = _terrain_op_region(rec)
-            if voxel_count <= TERRAIN_SNAPSHOT_MAX_VOXELS:
-                try:
-                    snap_res = await bridge.execute_luau(
-                        build_read_terrain_voxels_luau(rmin, rmax),
-                        studio_id=sid,
-                        timeout=12.0,
-                    )
-                    if (
-                        isinstance(snap_res, dict)
-                        and snap_res.get("ok") is True
-                        and isinstance(snap_res.get("runs"), list)
-                        and isinstance(snap_res.get("palette"), list)
-                    ):
-                        rec["voxelSnapshot"] = {
-                            "min": snap_res.get("min") or rmin,
-                            "max": snap_res.get("max") or rmax,
-                            "size": snap_res.get("size") or [1, 1, 1],
-                            "resolution": int(snap_res.get("resolution") or 4),
-                            "palette": snap_res["palette"],
-                            "runs": snap_res["runs"],
-                        }
-                        rec["reversible"] = True
-                except Exception:
-                    rec["reversible"] = False
-            res = await bridge.execute_luau(luau, studio_id=sid, timeout=12.0)
+            rec["regionMin"] = rmin
+            rec["regionMax"] = rmax
+            if voxel_count > TERRAIN_SNAPSHOT_MAX_VOXELS:
+                rec["status"] = "rejected_too_large"
+                rec["reversible"] = False
+                rec["studioApplied"] = False
+                self._state = self._load()
+                self._state.setdefault("terrainHistory", []).append(rec)
+                self._save()
+                return {
+                    "ok": False,
+                    "error": "terrain_region_too_large",
+                    "terrainOp": rec,
+                    "studioApplied": False,
+                    "luau": luau,
+                }
+            snap_ok = False
+            snap_err = ""
+            try:
+                snap_res = await bridge.execute_luau(
+                    build_read_terrain_voxels_luau(rmin, rmax),
+                    studio_id=sid,
+                    timeout=12.0,
+                )
+                if (
+                    isinstance(snap_res, dict)
+                    and snap_res.get("ok") is True
+                    and isinstance(snap_res.get("runs"), list)
+                    and len(snap_res["runs"]) > 0
+                    and isinstance(snap_res.get("palette"), list)
+                    and len(snap_res["palette"]) > 0
+                ):
+                    rec["voxelSnapshot"] = {
+                        "min": snap_res.get("min") or rmin,
+                        "max": snap_res.get("max") or rmax,
+                        "size": snap_res.get("size") or [1, 1, 1],
+                        "resolution": int(snap_res.get("resolution") or 4),
+                        "palette": snap_res["palette"],
+                        "runs": snap_res["runs"],
+                    }
+                    rec["reversible"] = True
+                    snap_ok = True
+                else:
+                    snap_err = str((snap_res or {}).get("error") or "empty_or_invalid_voxel_snapshot")
+            except Exception as exc:
+                snap_err = str(exc) or "snapshot_exception"
+            if not snap_ok:
+                rec["status"] = "snapshot_failed"
+                rec["reversible"] = False
+                rec["studioApplied"] = False
+                rec.pop("voxelSnapshot", None)
+                self._state = self._load()
+                self._state.setdefault("terrainHistory", []).append(rec)
+                self._save()
+                return {
+                    "ok": False,
+                    "error": f"terrain_snapshot_required: {snap_err}",
+                    "terrainOp": rec,
+                    "studioApplied": False,
+                    "luau": luau,
+                }
+            try:
+                res = await bridge.execute_luau(luau, studio_id=sid, timeout=12.0)
+            except Exception as exc:
+                res = {"ok": False, "error": str(exc) or "terrain_apply_exception"}
             studio_applied = bool(isinstance(res, dict) and res.get("ok") is True)
             if studio_applied:
                 rec["studioId"] = sid
                 rec["studioApplied"] = True
                 rec["status"] = "committed"
             else:
-                rec["status"] = "failed"
+                rec["status"] = "uncertain"
                 rec.pop("voxelSnapshot", None)
                 rec["reversible"] = False
-                err_msg = str((res or {}).get("error") or "实机地形雕刻失败")
+                rec["studioApplied"] = False
+                err_msg = str((res or {}).get("error") or "实机地形雕刻响应异常")
                 self._state = self._load()
                 self._state.setdefault("terrainHistory", []).append(rec)
                 self._save()
@@ -1653,6 +1694,22 @@ async def _map_engine_sculpt_terrain(
     return {"ok": True, "terrainOp": public_rec, "studioApplied": studio_applied, "luau": luau}
 
 
+def _terrain_regions_overlap(a_min: list[float], a_max: list[float], b_min: list[float], b_max: list[float]) -> bool:
+    if len(a_min) != 3 or len(a_max) != 3 or len(b_min) != 3 or len(b_max) != 3:
+        return True
+    return all(float(a_min[i]) < float(b_max[i]) and float(b_min[i]) < float(a_max[i]) for i in range(3))
+
+
+def _terrain_rec_bounds(rec: dict[str, Any]) -> tuple[list[float], list[float]]:
+    vs = rec.get("voxelSnapshot")
+    if isinstance(vs, dict) and vs.get("min") and vs.get("max"):
+        return list(vs["min"]), list(vs["max"])
+    if rec.get("regionMin") and rec.get("regionMax"):
+        return list(rec["regionMin"]), list(rec["regionMax"])
+    rmin, rmax, _ = _terrain_op_region(rec)
+    return rmin, rmax
+
+
 async def _map_engine_undo_terrain(
     self: MapEditorEngine,
     bridge: Any,
@@ -1661,13 +1718,24 @@ async def _map_engine_undo_terrain(
     self._state = self._load()
     hist = self._state.setdefault("terrainHistory", [])
     target = None
-    for item in reversed(hist):
+    target_idx = -1
+    for idx in range(len(hist) - 1, -1, -1):
+        item = hist[idx]
         if item.get("status") != "undone" and (not op_id or item.get("opId") == op_id):
             target = item
+            target_idx = idx
             break
     if not target:
         return {"ok": False, "error": "没有可撤回的地形编辑记录。"}
-    was_studio_applied = bool(target.get("studioApplied")) and target.get("status") == "committed" and bool(target.get("studioId"))
+    t_status = str(target.get("status") or "")
+    if t_status in ("uncertain", "failed", "snapshot_failed", "rejected_too_large"):
+        return {
+            "ok": False,
+            "opId": target["opId"],
+            "studioApplied": False,
+            "error": f"terrain_op_not_reversible:{t_status}",
+        }
+    was_studio_applied = bool(target.get("studioApplied")) and t_status == "committed" and bool(target.get("studioId"))
     if not was_studio_applied:
         target["status"] = "undone"
         target["undoneAt"] = int(time.time())
@@ -1695,6 +1763,18 @@ async def _map_engine_undo_terrain(
             "studioApplied": False,
             "error": f"地形操作 {target.get('op')} 缺少体素快照，已阻止不安全的实机撤销。",
         }
+    # Reject out-of-order undo if any later active committed op overlaps this region
+    t_min, t_max = _terrain_rec_bounds(target)
+    for later in hist[target_idx + 1:]:
+        if later.get("status") == "committed" and later.get("studioApplied"):
+            l_min, l_max = _terrain_rec_bounds(later)
+            if _terrain_regions_overlap(t_min, t_max, l_min, l_max):
+                return {
+                    "ok": False,
+                    "opId": target["opId"],
+                    "studioApplied": False,
+                    "error": "overlap_conflict",
+                }
     luau = build_write_terrain_voxels_luau(target["voxelSnapshot"])
     res = await bridge.execute_luau(luau, studio_id=sid, timeout=15.0)
     studio_applied = bool(isinstance(res, dict) and res.get("ok") is True)

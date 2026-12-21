@@ -38,7 +38,7 @@ function fixtures() {
   data['/api/m4/creative-card/fixture/evaluate'] = { ok: true, conflictsWithMustPreserve: ['林间蓝光'] };
   window.fetch = async (url, opts = {}) => {
     const key = new URL(url, location.href).pathname;
-    if (opts.method && opts.method !== 'GET' && key !== '/api/control/heartbeat') writes.push([opts.method, key]);
+    if (opts.method && opts.method !== 'GET' && key !== '/api/control/heartbeat' && key !== '/api/workbench/context') writes.push([opts.method, key]);
     if (opts.body) bodies[key] = JSON.parse(opts.body);
     if (key.endsWith('.css')) return new Response('');
     return Response.json(data[key] ?? { steps: [], messages: [], models: [], snapshots: [] });

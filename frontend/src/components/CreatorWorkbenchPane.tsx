@@ -82,8 +82,24 @@ export const CreatorWorkbenchPane: React.FC<{
   const [replaceScope, setReplaceScope] = useState<"instance_only" | "selected_references">("instance_only");
   const [stageParts, setStageParts] = useState<StagePart[]>(DEMO_TREE_PARTS);
   const [stageSockets, setStageSockets] = useState<StageSocket[]>([{ name: "lantern_flame", offset: [0, 5.2, 0] }]);
+  type LoadedTargetInfo = { objectId: string; path: string; name: string; className: string; isSingleMesh: boolean; partCount: number; totalPartCount?: number; truncated?: boolean; hasDuplicateNames?: boolean; pivot?: number[] } | null;
+  type ModelUndoSnapshot = {
+    parts: StagePart[];
+    sockets: StageSocket[];
+    selected: string;
+    title: string;
+    loadedTarget: LoadedTargetInfo;
+    editingCtx: EditingContext;
+    targetIds: string;
+    scaleXYZ: [number, number, number];
+    tintHex: string;
+    activePropPreset: PropPresetId | "";
+    propParams: Record<string, number>;
+    treeDraftId: string;
+    jobId?: string;
+  };
   const [stageTitle, setStageTitle] = useState("示例模型 · 萤光森林树");
-  const [loadedTarget, setLoadedTarget] = useState<{ objectId: string; path: string; name: string; className: string; isSingleMesh: boolean; partCount: number; totalPartCount?: number; truncated?: boolean; hasDuplicateNames?: boolean; pivot?: number[] } | null>(null);
+  const [loadedTarget, setLoadedTarget] = useState<LoadedTargetInfo>(null);
   const [loadError, setLoadError] = useState("");
   const [targetReplacements, setTargetReplacements] = useState<Record<string, string>>({});
   const [selectedPartName, setSelectedPartName] = useState("");
@@ -107,8 +123,8 @@ export const CreatorWorkbenchPane: React.FC<{
   const [entityJumpTick, setEntityJumpTick] = useState(0);
   const rendered = useRef<StagePart[] | null>(null);
   const [previous, setPrevious] = useState<{ before: StagePart[]; after: StagePart[]; selection: string; tint: string; jobId?: string } | null>(null);
-  const [modelUndoStack, setModelUndoStack] = useState<Array<{ parts: StagePart[]; sockets: StageSocket[]; selected: string }>>([]);
-  const [modelRedoStack, setModelRedoStack] = useState<Array<{ parts: StagePart[]; sockets: StageSocket[]; selected: string }>>([]);
+  const [modelUndoStack, setModelUndoStack] = useState<ModelUndoSnapshot[]>([]);
+  const [modelRedoStack, setModelRedoStack] = useState<ModelUndoSnapshot[]>([]);
   const [newPartShape, setNewPartShape] = useState<"block" | "ball" | "cylinder" | "cone" | "wedge">("block");
   const [activePropPreset, setActivePropPreset] = useState<PropPresetId | "">("");
   const [propParams, setPropParams] = useState<Record<string, number>>({});
@@ -226,12 +242,33 @@ export const CreatorWorkbenchPane: React.FC<{
         return { ok: false, error: "当前模型或选区已变化，未覆盖你的修改。" };
       }
       const applyJobId = typeof payload.jobId === "string" && payload.jobId ? payload.jobId : undefined;
+      const preAgentSnap: ModelUndoSnapshot = {
+        parts: stageParts,
+        sockets: stageSockets,
+        selected: selectedPartName,
+        title: stageTitle,
+        loadedTarget,
+        editingCtx,
+        targetIds,
+        scaleXYZ,
+        tintHex,
+        activePropPreset,
+        propParams,
+        treeDraftId,
+        jobId: applyJobId,
+      };
       flushSync(() => {
         setPrevious((prev) =>
           applyJobId && prev?.jobId === applyJobId
             ? { ...prev, after: parts }
             : { before: stageParts, after: parts, selection: selectedPartName, tint: tintHex, jobId: applyJobId }
         );
+        setModelUndoStack((stack) => {
+          const top = stack[stack.length - 1];
+          if (applyJobId && top?.jobId === applyJobId) return stack;
+          return [...stack.slice(-29), preAgentSnap];
+        });
+        setModelRedoStack([]);
         setStageParts(parts);
         setTintHex("");
         if (!parts.some(part => part.name === selectedPartName)) setSelectedPartName("");
@@ -447,9 +484,11 @@ export const CreatorWorkbenchPane: React.FC<{
   }, [tab, pick?.path, connected, pullStudioSnapshot]);
 
   const commandHandlersRef = useRef<{[k: string]: (...args: any[]) => void}>({});
+  const consumedCommandSeqRef = useRef<number>(0);
 
   useEffect(() => {
-    if (!commandEvent) return;
+    if (!commandEvent || commandEvent.seq === consumedCommandSeqRef.current) return;
+    consumedCommandSeqRef.current = commandEvent.seq;
     const { action, payload } = commandEvent;
     if (!viewActions.has(action)) return;
     if (action === "manual_panels") {
@@ -669,8 +708,40 @@ export const CreatorWorkbenchPane: React.FC<{
     return `${clean}_${idx}`;
   };
 
-  const commitStageEdit = (nextParts: StagePart[], opts?: { sockets?: StageSocket[]; selected?: string; status?: string }) => {
-    setModelUndoStack((prev) => [...prev.slice(-29), { parts: stageParts, sockets: stageSockets, selected: selectedPartName }]);
+  const captureModelSnapshot = (): ModelUndoSnapshot => ({
+    parts: stageParts,
+    sockets: stageSockets,
+    selected: selectedPartName,
+    title: stageTitle,
+    loadedTarget,
+    editingCtx,
+    targetIds,
+    scaleXYZ,
+    tintHex,
+    activePropPreset,
+    propParams,
+    treeDraftId,
+  });
+
+  const restoreModelSnapshot = (snap: ModelUndoSnapshot) => {
+    setStageParts(snap.parts);
+    setStageSockets(snap.sockets);
+    setSelectedPartName(snap.selected);
+    setStageTitle(snap.title);
+    setLoadedTarget(snap.loadedTarget);
+    setEditingCtx(snap.editingCtx);
+    setTargetIds(snap.targetIds);
+    setScaleXYZ(snap.scaleXYZ);
+    setTintHex(snap.tintHex);
+    setActivePropPreset(snap.activePropPreset);
+    setPropParams(snap.propParams);
+    setTreeDraftId(snap.treeDraftId);
+    setLoadError("");
+  };
+
+  const commitStageEdit = (nextParts: StagePart[], opts?: { sockets?: StageSocket[]; selected?: string; status?: string; preSnapshot?: ModelUndoSnapshot }) => {
+    const snap = opts?.preSnapshot ?? captureModelSnapshot();
+    setModelUndoStack((prev) => [...prev.slice(-29), snap]);
     setModelRedoStack([]);
     setStageParts(nextParts);
     if (opts?.sockets) setStageSockets(opts.sockets);
@@ -681,22 +752,21 @@ export const CreatorWorkbenchPane: React.FC<{
   const undoModelEdit = () => {
     if (!modelUndoStack.length) return;
     const prev = modelUndoStack[modelUndoStack.length - 1];
+    const currentSnap = captureModelSnapshot();
     setModelUndoStack((s) => s.slice(0, -1));
-    setModelRedoStack((r) => [...r.slice(-29), { parts: stageParts, sockets: stageSockets, selected: selectedPartName }]);
-    setStageParts(prev.parts);
-    setStageSockets(prev.sockets);
-    setSelectedPartName(prev.selected);
+    setModelRedoStack((r) => [...r.slice(-29), currentSnap]);
+    restoreModelSnapshot(prev);
+    if (prev.jobId && previous?.jobId === prev.jobId) setPrevious(null);
     setStatusMsg("已撤销上一步建模操作");
   };
 
   const redoModelEdit = () => {
     if (!modelRedoStack.length) return;
     const next = modelRedoStack[modelRedoStack.length - 1];
+    const currentSnap = captureModelSnapshot();
     setModelRedoStack((r) => r.slice(0, -1));
-    setModelUndoStack((s) => [...s.slice(-29), { parts: stageParts, sockets: stageSockets, selected: selectedPartName }]);
-    setStageParts(next.parts);
-    setStageSockets(next.sockets);
-    setSelectedPartName(next.selected);
+    setModelUndoStack((s) => [...s.slice(-29), currentSnap]);
+    restoreModelSnapshot(next);
     setStatusMsg("已重做建模操作");
   };
 
@@ -809,6 +879,7 @@ export const CreatorWorkbenchPane: React.FC<{
   };
 
   const handleApplyPropPreset = (presetId: PropPresetId, nextParams?: Record<string, number>) => {
+    const preSnap = captureModelSnapshot();
     const meta = PROP_PRESETS.find((p) => p.id === presetId) || PROP_PRESETS[0];
     const merged = nextParams ? { ...meta.defaults, ...nextParams } : { ...meta.defaults };
     const built = generateParametricProp(presetId, merged);
@@ -824,7 +895,7 @@ export const CreatorWorkbenchPane: React.FC<{
     setPropParams(merged);
     setSelectedModelSubcat(built.category);
     setStageTitle(built.title);
-    commitStageEdit(built.parts, { sockets: built.sockets, selected: "", status: `已生成${built.title}（${built.parts.length} 部件）` });
+    commitStageEdit(built.parts, { sockets: built.sockets, selected: "", status: `已生成${built.title}（${built.parts.length} 部件）`, preSnapshot: preSnap });
   };
 
   const handleApplyPalette = (paletteId: PaletteId) => {
@@ -849,18 +920,42 @@ export const CreatorWorkbenchPane: React.FC<{
   const batches = (mapState?.batches ?? []).filter((b: any) => !b.meta?.projectId || b.meta.projectId === project);
   const recentBatch = batches[0];
   const undoBatch = batches.find((b: any) => b.status === "committed");
+  const terrainHistoryList = Array.isArray(mapState?.terrainHistory) ? mapState.terrainHistory : [];
+  const undoTerrainOp = [...terrainHistoryList].reverse().find((t: any) => t?.status === "committed" && t?.reversible);
   commandHandlersRef.current.globalUndo = () => {
-    if (undoDraft && undoDraft.revision === draftRevision) {
-      undoDraft.restore();
-      setUndoDraft(undefined);
-      setStatusMsg("已撤销上一步预览修改");
+    if (tab === "workbench") {
+      if (modelUndoStack.length > 0) {
+        undoModelEdit();
+        return;
+      }
+      if (previous) {
+        setStageParts(previous.before);
+        setSelectedPartName(previous.selection);
+        setTintHex(previous.tint);
+        setPrevious(null);
+        setStatusMsg("已撤销 Agent 预览修改");
+        return;
+      }
+      setStatusMsg("当前建模工作台没有可撤销的操作");
       return;
     }
-    if (tab === "workbench" && modelUndoStack.length > 0) {
-      undoModelEdit();
+    if (tab === "vfx" || tab === "entity") {
+      if (undoDraft && undoDraft.revision === draftRevision) {
+        undoDraft.restore();
+        setUndoDraft(undefined);
+        setStatusMsg("已撤销上一步预览修改");
+        return;
+      }
+      setStatusMsg("当前工作台没有可撤销的操作");
       return;
     }
     if (tab === "map") {
+      if (undoDraft && undoDraft.revision === draftRevision) {
+        undoDraft.restore();
+        setUndoDraft(undefined);
+        setStatusMsg("已撤销上一步地图预览修改");
+        return;
+      }
       if (undoBatch) {
         void runAction("整批撤销", () =>
           apiJson("/api/map-editor/undo", {
@@ -868,18 +963,18 @@ export const CreatorWorkbenchPane: React.FC<{
             body: JSON.stringify({ batchId: undoBatch.batchId || "", projectId: project }),
           }),
         );
-      } else {
+        return;
+      }
+      if (undoTerrainOp) {
         void runAction("撤销地形操作", () =>
           apiJson("/api/map-editor/terrain/undo", {
             method: "POST",
-            body: JSON.stringify({}),
+            body: JSON.stringify({ opId: undoTerrainOp.opId }),
           }),
         );
+        return;
       }
-      return;
-    }
-    if (modelUndoStack.length > 0) {
-      undoModelEdit();
+      setStatusMsg("当前地图没有可撤销的记录");
       return;
     }
     setStatusMsg("当前工作台没有可撤销的操作");

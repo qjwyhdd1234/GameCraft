@@ -1640,8 +1640,20 @@ class VoiceAdapterEngine:
             }
 
         # Policy gate (Full Voice Confirmation enabled per user preference + mandatory auto-checkpoint!)
-        has_conflict = bool(isinstance(intent_resolution, dict) and intent_resolution.get("strategy") == "confirm_constraint_conflict")
-        needs_confirm = (policy == "strict_ask") or (policy == "copilot_safe" and not user_confirmed) or (has_conflict and not user_confirmed)
+        strategy = str((intent_resolution or {}).get("strategy") or "")
+        if strategy == "clarify_target" and not user_confirmed:
+            spoken = str((intent_resolution or {}).get("spokenPlan") or "请先选中或指明要修改的具体对象。")
+            await self._emit_ui({"type": "voice_toast", "text": f"🎙 {spoken}"})
+            return {
+                "ok": False,
+                "mode": "sync",
+                "status": "needs_clarification",
+                "needsClarification": True,
+                "spokenSummary": spoken,
+                "data": {"gated": True, "needsClarification": True, "intentResolution": intent_resolution},
+            }
+        is_hard_gate = strategy in ("confirm_constraint_conflict", "confirm_high_risk")
+        needs_confirm = (policy == "strict_ask") or (policy == "copilot_safe" and not user_confirmed) or (is_hard_gate and not user_confirmed)
         if needs_confirm or adjust_job:
             allow_voice_confirm = policy != "strict_ask"
             app_id = f"va_{uuid.uuid4().hex[:8]}"
@@ -1672,8 +1684,8 @@ class VoiceAdapterEngine:
             await self._push_voice_event("approval_needed", {"approval": self._public_approval(approval)})
             hint = "说一声确认执行，或者点灵动岛放行就行。" if allow_voice_confirm else "请在灵动岛点击放行确认。"
             spoken_summary = (
-                str((intent_resolution or {}).get("spokenPlan") or f"检测到保护约束冲突，等待确认：{title}")
-                if has_conflict
+                str((intent_resolution or {}).get("spokenPlan") or f"检测到高风险或保护约束冲突，等待确认：{title}")
+                if is_hard_gate
                 else f"等待确认：交给后台 Agent {'修改预览' if stage else '执行'}「{title}」。{hint}"
             )
             data_payload: dict[str, Any] = {"approval": self._public_approval(approval)}

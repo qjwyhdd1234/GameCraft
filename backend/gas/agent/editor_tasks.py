@@ -209,11 +209,98 @@ def check_unsupported_workbench_request(snapshot, instruction, adjustments=None)
     return None
 
 
+_BILINGUAL_PART_ALIASES: dict[str, tuple[str, ...]] = {
+    "树干": ("trunk", "stem", "bark", "log"),
+    "树冠": ("canopy", "foliage", "crown", "leaves", "leaf"),
+    "树枝": ("branch", "limb", "twig"),
+    "灯罩": ("shade", "lampshade", "hood"),
+    "灯杆": ("pole", "post", "pillar"),
+    "底座": ("base", "stand", "pedestal", "foot"),
+    "屋顶": ("roof", "gable", "eave"),
+    "墙": ("wall",),
+    "门": ("door", "gate"),
+    "窗": ("window",),
+    "房子": ("house", "cabin", "building", "hut"),
+    "火焰": ("flame", "fire", "core"),
+    "火星": ("spark", "sparks", "ember"),
+    "烟雾": ("smoke",),
+}
+
+
+def _part_matches_constraint(part_name: str, constraint_target: str) -> bool:
+    pname = str(part_name or "").strip().lower()
+    ct = str(constraint_target or "").strip().lower()
+    if not pname or not ct:
+        return False
+    if ct in pname or pname in ct:
+        return True
+    for zh_key, en_aliases in _BILINGUAL_PART_ALIASES.items():
+        if zh_key in ct or ct in zh_key:
+            if any(alias in pname for alias in en_aliases):
+                return True
+        if any(alias == ct or alias in ct for alias in en_aliases):
+            if zh_key in pname or any(alias in pname for alias in en_aliases):
+                return True
+    return False
+
+
+def _validate_workbench_constraints_before_apply(
+    old_parts: list,
+    new_parts: list,
+    constraints: list,
+) -> str | None:
+    if not constraints or not isinstance(old_parts, list):
+        return None
+    new_by_name = {
+        str(p.get("name") or "").strip(): p
+        for p in (new_parts if isinstance(new_parts, list) else [])
+        if isinstance(p, dict) and str(p.get("name") or "").strip()
+    }
+    compare_fields = ("size", "pos", "rot", "color", "transparency", "shape")
+    for op in old_parts:
+        if not isinstance(op, dict):
+            continue
+        pname = str(op.get("name") or "").strip()
+        if not pname:
+            continue
+        matched_target = next(
+            (c["target"] for c in constraints if _part_matches_constraint(pname, c.get("target", ""))),
+            None,
+        )
+        if not matched_target:
+            continue
+        np = new_by_name.get(pname)
+        if np is None:
+            return f"规划方案试图删除受保护部件「{pname}」（约束：保留「{matched_target}」），已拦截写回。"
+        for field in compare_fields:
+            ov = op.get(field)
+            nv = np.get(field)
+            if field == "color":
+                if str(ov or "").lower() != str(nv or "").lower():
+                    return f"规划方案改动了受保护部件「{pname}」的 {field}（约束：保留「{matched_target}」），已拦截写回。"
+            elif ov != nv:
+                return f"规划方案改动了受保护部件「{pname}」的 {field}（约束：保留「{matched_target}」），已拦截写回。"
+    return None
+
+
 async def edit_stage(orchestrator, control, snapshot, instruction, current_context, *, progress, steering, map_editor, job_id=""):
+    from ..engines.intent_resolution import extract_constraints, resolve_intent
+
     editor = snapshot.get("editor", "workbench")
     label = EDITORS[editor]
     locked_target_oid = str(snapshot.get("targetObjectId") or snapshot.get("objectId") or "").strip()
     locked_target_path = str(snapshot.get("targetPath") or snapshot.get("path") or "").strip()
+
+    # Deterministic intent gate before any LLM planning call
+    sel_part = str(snapshot.get("selectedPartName") or snapshot.get("selectedPart") or "").strip()
+    entry_intent = resolve_intent(
+        instruction,
+        workbench_ctx={"open": True, "activeEditor": editor, "selectedPart": sel_part},
+    )
+    entry_strategy = str(entry_intent.get("strategy") or "")
+    if entry_strategy in ("clarify_target", "confirm_high_risk", "confirm_constraint_conflict"):
+        raise ValueError(str(entry_intent.get("spokenPlan") or "意图校验未通过，请先确认或明确目标后再执行。"))
+
     if editor == "workbench":
         unsupported = check_unsupported_workbench_request(snapshot, instruction, steering.get("notes"))
         if unsupported:
@@ -256,10 +343,20 @@ async def edit_stage(orchestrator, control, snapshot, instruction, current_conte
         steps = plan.get("steps", [plan])
         if not isinstance(steps, list) or not 1 <= len(steps) <= 6 or not all(isinstance(step, dict) for step in steps):
             raise ValueError("预览步骤无效。")
+        combined_text = "；".join([str(instruction or ""), *[str(n) for n in (steering.get("notes") or [])]])
+        active_constraints = extract_constraints(combined_text)
         compiled = []
         state = snapshot
         for step in steps:
             update = _compile(editor, state, step, map_editor)
+            if editor == "workbench" and active_constraints and "parts" in update:
+                violation = _validate_workbench_constraints_before_apply(
+                    state.get("parts") or [],
+                    update.get("parts") or [],
+                    active_constraints,
+                )
+                if violation:
+                    raise ValueError(violation)
             compiled.append(update)
             state = {**state, **update}
         for number, update in enumerate(compiled, 1):

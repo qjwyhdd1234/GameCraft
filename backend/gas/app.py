@@ -248,6 +248,7 @@ class Model3DPickReq(BaseModel):
 class ChatTurnReq(BaseModel):
     session_id: str
     message: str
+    project_id: str | None = None
     pick_ids: list[str] = Field(default_factory=list)
     focused_part_paths: list[str] = Field(default_factory=list)
     mentioned_files: list[str] = Field(default_factory=list)
@@ -258,6 +259,7 @@ class ChatTurnReq(BaseModel):
     provider: str | None = None
     model: str | None = None
     effort: str | None = None
+    user_confirmed: bool = False
 
 
 class BuildPlanReq(BaseModel):
@@ -1626,22 +1628,28 @@ def create_app(
         wb_override: dict[str, Any] | None = None,
         is_local_ui_action: bool = False,
     ) -> dict[str, Any]:
+        pid = str(project_id or "").strip()
+        if not pid:
+            try:
+                pid = str((cfg_store.get_project(None) or {}).get("id") or "default")
+            except Exception:
+                pid = "default"
         wb_ctx: dict[str, Any] = dict(wb_override) if isinstance(wb_override, dict) else {}
         if not wb_ctx:
             cp = getattr(voice_adapter, "control_plane", None)
             if cp is not None and isinstance(getattr(cp, "ui_state", None), dict):
-                raw_wb = cp.ui_state.get("creatorWorkbench")
-                if isinstance(raw_wb, dict):
-                    wb_ctx = dict(raw_wb)
+                by_proj = cp.ui_state.get("creatorWorkbenchByProject")
+                if isinstance(by_proj, dict) and pid and pid in by_proj and isinstance(by_proj[pid], dict):
+                    wb_ctx = dict(by_proj[pid])
+                else:
+                    raw_wb = cp.ui_state.get("creatorWorkbench")
+                    if isinstance(raw_wb, dict):
+                        raw_proj = str(raw_wb.get("project") or raw_wb.get("projectId") or "").strip()
+                        if not raw_proj or not pid or raw_proj == pid:
+                            wb_ctx = dict(raw_wb)
         must_preserve: list[str] = [str(x).strip() for x in (extra_must_preserve or []) if str(x).strip()]
         m4 = getattr(voice_adapter, "m4_builder", None)
         if m4 is not None and getattr(m4, "cards", None) is not None:
-            pid = str(project_id or "").strip()
-            if not pid:
-                try:
-                    pid = str((cfg.get_project(None) or {}).get("id") or "default")
-                except Exception:
-                    pid = "default"
             try:
                 card = m4.cards.get_card(pid) or m4.cards.get_card("default") or {}
                 if isinstance(card, dict):
@@ -1701,11 +1709,25 @@ def create_app(
         if orchestrator is None:
             raise HTTPException(status_code=503, detail=f"Agent unavailable (degraded): {getattr(app.state, 'orchestrator_error', 'uninitialized')}")
         try:
+            sess = store_db.get_session(req.session_id)
+            eff_project_id = req.project_id or (sess.get("project_id") if isinstance(sess, dict) else None)
             intent_res = _resolve_live_intent(
                 req.message,
+                project_id=eff_project_id,
                 pick_ids=req.pick_ids,
                 focused_part_paths=req.focused_part_paths,
             )
+            strategy = str(intent_res.get("strategy") or "")
+            if strategy in ("confirm_high_risk", "confirm_constraint_conflict", "clarify_target") and not req.user_confirmed:
+                return {
+                    "ok": False,
+                    "gated": True,
+                    "requiresConfirmation": strategy in ("confirm_high_risk", "confirm_constraint_conflict"),
+                    "needsClarification": strategy == "clarify_target",
+                    "reply": str(intent_res.get("spokenPlan") or "请先确认或明确目标后再执行。"),
+                    "intentResolution": intent_res,
+                    "snapshot": None,
+                }
             res = await orchestrator.run_turn(
                 session_id=req.session_id,
                 user_text=req.message,
@@ -1762,12 +1784,27 @@ def create_app(
                 await websocket.send_json(ev)
 
             try:
+                sess = store_db.get_session(session_id)
+                eff_pid = raw.get("project_id") or (sess.get("project_id") if isinstance(sess, dict) else None)
                 intent_res = _resolve_live_intent(
                     str(raw.get("message") or "").strip(),
+                    project_id=eff_pid,
                     pick_ids=list(raw.get("pick_ids") or []),
                     focused_part_paths=list(raw.get("focused_part_paths") or []),
                 )
                 await _send({"type": "intent_resolution", "resolution": intent_res})
+                strategy = str(intent_res.get("strategy") or "")
+                if strategy in ("confirm_high_risk", "confirm_constraint_conflict", "clarify_target") and not bool(raw.get("user_confirmed", False)):
+                    await _send({
+                        "type": "done",
+                        "ok": False,
+                        "gated": True,
+                        "requiresConfirmation": strategy in ("confirm_high_risk", "confirm_constraint_conflict"),
+                        "needsClarification": strategy == "clarify_target",
+                        "reply": str(intent_res.get("spokenPlan") or "请先确认或明确目标后再执行。"),
+                        "intentResolution": intent_res,
+                    })
+                    return
                 await orchestrator.run_turn(
                     session_id=session_id,
                     user_text=str(raw.get("message") or "").strip(),
@@ -1918,7 +1955,22 @@ def create_app(
         cp = store_db.get_checkpoint(checkpoint_id)
         if not cp:
             raise HTTPException(status_code=404, detail="Checkpoint not found")
-        proj = cfg_store.get_project(req.project_id or cp["project_id"])
+        cp_pid = str(cp.get("project_id") or "").strip()
+        req_pid = str(req.project_id or "").strip()
+        if req_pid and cp_pid and req_pid != cp_pid:
+            raise HTTPException(status_code=409, detail=f"checkpoint_project_mismatch: checkpoint belongs to {cp_pid}, cannot restore into {req_pid}")
+        proj = cfg_store.get_project(req_pid or cp_pid)
+        if cp_pid and str(proj.get("id") or "").strip() != cp_pid:
+            raise HTTPException(status_code=409, detail=f"checkpoint_project_mismatch: resolved project {proj.get('id')} != {cp_pid}")
+        cp_root = str((cp.get("meta") or {}).get("projectRoot") or "").strip()
+        if cp_root:
+            try:
+                if Path(proj["root"]).resolve() != Path(cp_root).resolve():
+                    raise HTTPException(status_code=409, detail="checkpoint_project_root_mismatch")
+            except HTTPException:
+                raise
+            except Exception:
+                pass
         res = await orchestrator.checkpoints.restore(
             checkpoint_id,
             Path(proj["root"]),
@@ -4235,6 +4287,11 @@ def create_app(
         cp = getattr(voice_adapter, "control_plane", None)
         if cp is not None and isinstance(cp.ui_state, dict):
             cp.ui_state["creatorWorkbench"] = data
+            proj_key = str(data.get("project") or data.get("projectId") or "").strip()
+            if proj_key:
+                by_proj = cp.ui_state.setdefault("creatorWorkbenchByProject", {})
+                if isinstance(by_proj, dict):
+                    by_proj[proj_key] = data
         frame_id = 0
         if frame_b64:
             try:
@@ -4622,6 +4679,8 @@ def create_app(
             res = await bridge.execute_luau(luau, studio_id=sid)
             parsed = _extract_bridge_json(res)
             if parsed is not None:
+                if parsed.get("ok") and hasattr(asset_workbench, "record_studio_baseline"):
+                    asset_workbench.record_studio_baseline(parsed)
                 return parsed
             return res if isinstance(res, dict) else {"ok": False, "error": "studio_snapshot_failed"}
         return await _safe_studio_call(_run())

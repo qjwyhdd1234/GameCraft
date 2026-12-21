@@ -22,12 +22,20 @@ _FORBID_ZH_RE = re.compile(
     r"(?:去)?(?:动|改|修改|删|删除|移除|碰|破坏|替换|覆盖|影响|变)"
     r"(?:到|掉|了)?\s*([^，。！？；,;!?\n]{1,24})"
 )
+_FORBID_BLOCK_ZH_RE = re.compile(
+    r"(?:(?:不要|别|勿|请勿|切勿|不能|千万别|千万不要)(?:去)?(?:挡住|挡着|遮挡|遮住|堵住|占用|盖住|压住|侵入)|"
+    r"(?:避开|绕开|让开))"
+    r"\s*([^，。！？；,;!?\n]{1,24})"
+)
 _PRESERVE_ZH_RE = re.compile(
     r"(?:保留|保持|维持|不动)"
     r"(?:原有|原来|当前|现在|原本)?(?:的)?\s*([^，。！？；,;!?\n]{1,24})"
 )
+_UNCHANGED_ZH_RE = re.compile(
+    r"(?:^|[，。！？；,;!?、\s])([^，。！？；,;!?、\s]{1,16}?)(?:保持不变|维持不变|保持原样|维持原样|不要变|别变|不变)(?=[，。！？；,;!?\n]|$)"
+)
 _FORBID_EN_RE = re.compile(
-    r"\b(?:don't|do not|never)\s+(?:touch|change|modify|delete|remove|overwrite|alter)\s+"
+    r"\b(?:don't|do not|never)\s+(?:touch|change|modify|delete|remove|overwrite|alter|block)\s+"
     r"(?:the\s+)?([a-zA-Z0-9_\- ]{2,28})",
     re.IGNORECASE,
 )
@@ -40,7 +48,24 @@ _PRESERVE_EN_RE = re.compile(
 _TRAILING_PARTICLES_RE = re.compile(
     r"(?:不变|原样|不要变|就行|即可|就好|吧|啊|呀|呢|啦|了|的|和|与|但是|但|不过|然后|并且|而且)+$"
 )
-_LEADING_PARTICLES_RE = re.compile(r"^(?:把|将|这[个棵座间条辆只盏块栋]?|那[个棵座间条辆只盏块栋]?|原有|原来|当前|现在|的)+")
+_LEADING_PARTICLES_RE = re.compile(
+    r"^(?:但是|但|不过|同时|并且|而且|而|把|将|这[个棵座间条辆只盏块栋]?|那[个棵座间条辆只盏块栋]?|原有|原来|当前|现在|的)+"
+)
+
+# Negated high-risk clauses (e.g. "先不要写回实机，只看预览", "别清空场景，先给我看看")
+_NEGATED_HIGH_RISK_RE = re.compile(
+    r"(?:先不要|不要|别|暂不|先不|无需|不用|切勿|请勿)(?:去)?"
+    r"(?:应用到实机|写回实机|替换回实机|确认应用|发布到实机|同步到实机|覆盖实机|"
+    r"(?:应用到|写回|同步到|发布到|覆盖)\s*studio|"
+    r"清空(?:整个)?(?:场景|地图|舞台|工作台|项目|工程|全部|所有)|"
+    r"全部删除|删除所有|删掉所有|全部清空|清空全部|删除|删掉|"
+    r"apply\s+to\s+studio|write\s*back\s+to\s+studio|clear\s+all|delete\s+all|wipe\s+scene)",
+    re.IGNORECASE,
+)
+_PREVIEW_ONLY_RE = re.compile(
+    r"(?:只看预览|仅看预览|先看预览|先预览|只做预览|先给我看看|先看看效果|先看看|preview\s+only)",
+    re.IGNORECASE,
+)
 
 # High-risk engineering patterns
 _STUDIO_WRITEBACK_RE = re.compile(
@@ -50,7 +75,11 @@ _STUDIO_WRITEBACK_RE = re.compile(
     re.IGNORECASE,
 )
 _BULK_DESTRUCTIVE_RE = re.compile(
-    r"(?:清空全部|全部删除|删除所有|删掉所有|清空(?:整个)?场景|清空(?:整个)?地图|重置整个|销毁全部|全部清空|"
+    r"(?:清空全部|全部删除|删除所有|删掉所有|"
+    r"清空(?:整个)?(?:场景|地图|舞台|工作台|项目|工程)|"
+    r"重置整个|销毁全部|全部清空|"
+    r"(?:删除|删掉|移除|销毁|清除)[^，。！？；,;!?\n]{0,12}(?:所有|全部)|"
+    r"(?:把|将)?[^，。！？；,;!?\n]{0,16}(?:全部|所有|统统|全都)(?:删掉|删除|清空|移除|清掉|换掉|替换|重建|推平|销毁)|"
     r"clear\s+all|delete\s+all|remove\s+all|reset\s+everything|wipe\s+scene)",
     re.IGNORECASE,
 )
@@ -76,7 +105,7 @@ _DEICTIC_RE = re.compile(
 _CONCRETE_TARGET_RE = re.compile(
     r"(?:树|红枫|橡树|松树|樱花|灯|路灯|灯罩|房子|屋|建筑|墙|门|窗|桥|路|小路|河|小溪|湖|"
     r"山|地形|草|花|蘑菇|石头|岩石|木箱|箱子|车|船|塔|城堡|森林|村庄|小镇|角色|怪物|人物|"
-    r"特效|雾|光|月光|晨光|雨|火|粒子|天空|材质|模型|节点|"
+    r"特效|雾|光|月光|晨光|雨|火|粒子|天空|材质|模型|节点|树冠|树干|方块|木屋|"
     r"\btree\b|\bhouse\b|\blamp\b|\broad\b|\briver\b|\bbridge\b|\brock\b|\bwall\b|\bdoor\b|\bforest\b|\bvfx\b)",
     re.IGNORECASE,
 )
@@ -113,7 +142,7 @@ def extract_constraints(text: str) -> list[dict[str, str]]:
         if not cleaned or len(cleaned) < 1:
             return
         # Skip purely generic pronouns
-        if cleaned in {"它", "这个", "那个", "这边", "那边", "原样", "不变", "it", "this", "that"}:
+        if cleaned in {"它", "这个", "那个", "这边", "那边", "原样", "不变", "实机", "场景", "地图", "it", "this", "that"}:
             return
         key = f"{kind}:{cleaned.lower()}"
         if key in seen:
@@ -123,7 +152,11 @@ def extract_constraints(text: str) -> list[dict[str, str]]:
 
     for m in _FORBID_ZH_RE.finditer(raw):
         _add(m.group(1), "forbid_modify", m.group(0))
+    for m in _FORBID_BLOCK_ZH_RE.finditer(raw):
+        _add(m.group(1), "forbid_block", m.group(0))
     for m in _PRESERVE_ZH_RE.finditer(raw):
+        _add(m.group(1), "preserve", m.group(0))
+    for m in _UNCHANGED_ZH_RE.finditer(raw):
         _add(m.group(1), "preserve", m.group(0))
     for m in _FORBID_EN_RE.finditer(raw):
         _add(m.group(1), "forbid_modify", m.group(0))
@@ -136,7 +169,9 @@ def extract_constraints(text: str) -> list[dict[str, str]]:
 def _strip_constraint_clauses(text: str) -> str:
     """Remove self-declared negative/preservation clauses so they do not self-conflict."""
     stripped = _FORBID_ZH_RE.sub(" ", text)
+    stripped = _FORBID_BLOCK_ZH_RE.sub(" ", stripped)
     stripped = _PRESERVE_ZH_RE.sub(" ", stripped)
+    stripped = _UNCHANGED_ZH_RE.sub(" ", stripped)
     stripped = _FORBID_EN_RE.sub(" ", stripped)
     stripped = _PRESERVE_EN_RE.sub(" ", stripped)
     return stripped
@@ -191,6 +226,17 @@ def check_constraint_conflicts(
     return conflicts
 
 
+def _extract_selected_part_name(ctx: dict[str, Any]) -> str:
+    if ctx.get("open") is False:
+        return ""
+    raw_sel = ctx.get("selectedPart")
+    if raw_sel is None:
+        raw_sel = ctx.get("selected_part")
+    if isinstance(raw_sel, dict):
+        return str(raw_sel.get("name") or raw_sel.get("partName") or raw_sel.get("id") or "").strip()
+    return str(raw_sel or "").strip()
+
+
 def resolve_intent(
     text: str,
     *,
@@ -207,26 +253,36 @@ def resolve_intent(
     ctx = workbench_ctx if isinstance(workbench_ctx, dict) else {}
 
     extracted = extract_constraints(raw)
+    combined_explicit = list(explicit_constraints or [])
+    for c in extracted:
+        t = c.get("target")
+        if t and t not in combined_explicit:
+            combined_explicit.append(t)
+
     conflicts = check_constraint_conflicts(
         raw,
         must_preserve=must_preserve,
         locked_objects=locked_objects,
-        explicit_constraints=explicit_constraints,
+        explicit_constraints=combined_explicit,
     )
 
-    selected_part = str(ctx.get("selectedPart") or ctx.get("selected_part") or "").strip()
-    active_editor = str(ctx.get("activeEditor") or ctx.get("active_editor") or "").strip()
+    wb_open = ctx.get("open") is not False
+    selected_part = _extract_selected_part_name(ctx)
+    active_editor = str(ctx.get("activeEditor") or ctx.get("active_editor") or "").strip() if wb_open else ""
     has_target = bool(
         has_pick
         or (focused_part_paths and len(focused_part_paths) > 0)
         or selected_part
     )
 
-    is_studio_writeback = bool(_STUDIO_WRITEBACK_RE.search(raw))
-    is_bulk_destructive = bool(_BULK_DESTRUCTIVE_RE.search(raw))
+    has_negated_high_risk = bool(_NEGATED_HIGH_RISK_RE.search(raw))
+    effective_for_risk = _NEGATED_HIGH_RISK_RE.sub(" ", raw)
+    is_studio_writeback = bool(_STUDIO_WRITEBACK_RE.search(effective_for_risk))
+    is_bulk_destructive = bool(_BULK_DESTRUCTIVE_RE.search(effective_for_risk))
+    is_preview_only = bool(_PREVIEW_ONLY_RE.search(raw))
     has_deictic = bool(_DEICTIC_RE.search(raw))
     has_concrete_noun = bool(_CONCRETE_TARGET_RE.search(raw))
-    is_mutating = bool(_MUTATE_VERB_RE.search(_strip_constraint_clauses(raw)))
+    is_mutating = bool(_MUTATE_VERB_RE.search(_strip_constraint_clauses(effective_for_risk)))
     is_creative_open = bool(_CREATIVE_OPEN_RE.search(raw))
 
     preserve_names = [c["target"] for c in extracted]
@@ -261,8 +317,8 @@ def resolve_intent(
             spoken_plan = "实机写回会直接更新 Roblox Studio 场景，请先确认预览效果后再执行写回。"
         else:
             spoken_plan = "这是大范围清空或删除操作，确认后我会先保存快照再执行，确保可以一键撤销。"
-    # 3. Deterministic local UI / modeling preview action — execute directly
-    elif is_local_ui_action:
+    # 3. Deterministic local UI / modeling preview action or explicit preview-only negation — execute directly
+    elif is_local_ui_action or (has_negated_high_risk and is_preview_only):
         strategy = "execute_local_preview"
         risk_level = "low"
         uncertainty = "clear"

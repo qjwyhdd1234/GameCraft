@@ -730,7 +730,7 @@ export default function App() {
       }
       if (a === "ui.workbench_action") {
         const act = String(pl.action || "");
-        if (!viewActions.has(act)) return { ok: false, error: "内容修改只能交给后台 Agent。" };
+        if (!viewActions.has(act) || (act === "model_add_part" && Array.isArray(pl.parts))) return { ok: false, error: "内容修改只能交给后台 Agent。" };
         if (act === "split_live") {
           const on = typeof pl.value === "boolean" ? pl.value : !creatorSplitLive;
           setCreatorSplitLive(on);
@@ -2470,10 +2470,13 @@ export default function App() {
             voiceIntentResolution={voiceIntentResolution}
             onDismissVoiceIntent={() => setVoiceIntentResolution(null)}
             onUndoLatestIntent={async () => {
-              const latestCp = [...messages]
-                .reverse()
-                .flatMap((m) => [...(m.tool_events || [])].reverse())
-                .find((e) => e.checkpoint_id)?.checkpoint_id;
+              if (creatorLive) {
+                window.dispatchEvent(new CustomEvent("gamecraft-workbench-undo"));
+                showToast("已发送工作台撤回指令");
+                return;
+              }
+              const lastMsg = [...messages].reverse().find((m) => m.role === "assistant");
+              const latestCp = [...(lastMsg?.tool_events || [])].reverse().find((e) => e.checkpoint_id)?.checkpoint_id;
               if (latestCp) {
                 try {
                   const r = await api.restoreCheckpoint(latestCp, { project_id: activeProjectId, restore_place: false });
@@ -3167,10 +3170,13 @@ export default function App() {
               liveIntentResolution={liveIntentResolution}
               onDismissIntentResolution={() => setLiveIntentResolution(null)}
               onUndoLatestIntent={async () => {
-                const latestCp = [...messages]
-                  .reverse()
-                  .flatMap((m) => [...(m.tool_events || [])].reverse())
-                  .find((e) => e.checkpoint_id)?.checkpoint_id;
+                if (creatorLive) {
+                  window.dispatchEvent(new CustomEvent("gamecraft-workbench-undo"));
+                  showToast("已发送工作台撤回指令");
+                  return;
+                }
+                const lastMsg = [...messages].reverse().find((m) => m.role === "assistant");
+                const latestCp = [...(lastMsg?.tool_events || [])].reverse().find((e) => e.checkpoint_id)?.checkpoint_id;
                 if (latestCp) {
                   try {
                     const r = await api.restoreCheckpoint(latestCp, { project_id: activeProjectId, restore_place: false });
