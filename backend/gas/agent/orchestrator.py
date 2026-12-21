@@ -50,7 +50,7 @@ from .models import (
 from .rules import RulesStore
 from .runtime_policy import ReadOnlyToolCache, RuntimePolicyStore, prune_paired_tool_messages
 from .telemetry import AgentUsageLedger, TurnMetricsAccumulator
-from .tools import READ_ONLY_TOOL_NAMES, TOOL_SCHEMAS, LocalToolExecutor, _safe_project_path, get_tool_schemas
+from .tools import READ_ONLY_TOOL_NAMES, TOOL_SCHEMAS, LocalToolExecutor, _safe_project_path, estimate_tool_schemas_tokens, get_tool_schemas
 from .feature_builder import (
     archive_step_proof,
     build_steps_to_workflow_stages,
@@ -60,7 +60,7 @@ from .feature_builder import (
     update_build_step,
     upsert_feature_plan,
 )
-from .domain_workflows import build_stage_execution_footer, classify_workflow_domain
+from .domain_workflows import compute_workflow_routing_telemetry, build_stage_execution_footer, classify_workflow_domain
 from .model_strength import collapse_stages_for_strength, record_turn_outcome_to_ledger, resolve_model_strength_profile
 from .workflow import (
     CheckpointManager,
@@ -631,6 +631,7 @@ class AgentOrchestrator:
         max_steps: int = 16,
         resume_prompt_text: str = "",
         workflow_domain: str = "",
+        strength_profile: dict[str, Any] | None = None,
     ) -> str:
         """Unified provider execution supporting CLI and all 4 native API protocols."""
         session = self.db.get_session(session_id) or {}
@@ -768,6 +769,7 @@ class AgentOrchestrator:
                 thinking_sink=thinking_sink,
                 max_steps=step_budget,
                 workflow_domain=workflow_domain,
+                strength_profile=strength_profile,
                 micro_fast=micro_fast,
             )
         if provider == "openai_compat":
@@ -788,6 +790,7 @@ class AgentOrchestrator:
                 thinking_sink=thinking_sink,
                 max_steps=step_budget,
                 workflow_domain=workflow_domain,
+                strength_profile=strength_profile,
                 micro_fast=micro_fast,
             )
         if provider.startswith("ccswitch:"):
@@ -814,6 +817,7 @@ class AgentOrchestrator:
                     thinking_sink=thinking_sink,
                     max_steps=step_budget,
                     workflow_domain=workflow_domain,
+                    strength_profile=strength_profile,
                     micro_fast=micro_fast,
                 )
             if proto == "gemini":
@@ -834,6 +838,7 @@ class AgentOrchestrator:
                     thinking_sink=thinking_sink,
                     max_steps=step_budget,
                     workflow_domain=workflow_domain,
+                    strength_profile=strength_profile,
                     micro_fast=micro_fast,
                 )
             if proto == "openai_responses":
@@ -854,6 +859,7 @@ class AgentOrchestrator:
                     thinking_sink=thinking_sink,
                     max_steps=step_budget,
                     workflow_domain=workflow_domain,
+                    strength_profile=strength_profile,
                     micro_fast=micro_fast,
                 )
             return await self._run_openai_loop(
@@ -873,6 +879,7 @@ class AgentOrchestrator:
                 thinking_sink=thinking_sink,
                 max_steps=step_budget,
                 workflow_domain=workflow_domain,
+                strength_profile=strength_profile,
                 micro_fast=micro_fast,
             )
         if provider.startswith("custom:"):
@@ -900,6 +907,7 @@ class AgentOrchestrator:
                     thinking_sink=thinking_sink,
                     max_steps=step_budget,
                     workflow_domain=workflow_domain,
+                    strength_profile=strength_profile,
                     micro_fast=micro_fast,
                 )
             if proto == "gemini":
@@ -921,6 +929,7 @@ class AgentOrchestrator:
                     thinking_sink=thinking_sink,
                     max_steps=step_budget,
                     workflow_domain=workflow_domain,
+                    strength_profile=strength_profile,
                     micro_fast=micro_fast,
                 )
             if proto == "openai_responses":
@@ -941,6 +950,7 @@ class AgentOrchestrator:
                     thinking_sink=thinking_sink,
                     max_steps=step_budget,
                     workflow_domain=workflow_domain,
+                    strength_profile=strength_profile,
                     micro_fast=micro_fast,
                 )
             return await self._run_openai_loop(
@@ -960,6 +970,7 @@ class AgentOrchestrator:
                 thinking_sink=thinking_sink,
                 max_steps=step_budget,
                 workflow_domain=workflow_domain,
+                strength_profile=strength_profile,
                 micro_fast=micro_fast,
             )
         raise ValueError(f"Unsupported provider: {provider}")
@@ -2001,11 +2012,21 @@ class AgentOrchestrator:
         else:
             has_model_pick = any((p.get("anchor") or {}).get("kind") == "model_3d" or (p.get("anchor") or {}).get("isolatedFrom") for p in picks)
             has_scene_pick = any((p.get("anchor") or {}).get("kind") == "roblox_studio" for p in picks)
-            strength_profile = resolve_model_strength_profile(
+            _turn_pol = self.policy_store.load()
+            actual_model_name = _turn_pol.resolve_model(
                 model_name,
+                read_only=(mode in ("plan", "ask")),
+                micro_fast=bool(locals().get("is_micro_fast", False)),
+            ) if model_name else model_name
+            from .knowledge import detect_project_engine as _detect_eng
+            actual_engine_name = _detect_eng(project_root, str(project.get("kind") or ""))
+            strength_profile = resolve_model_strength_profile(
+                actual_model_name,
                 str(domain_info.get("domain") or "gameplay_system"),
                 effort=effort,
                 allow_auto_promote=bool(engine_cfg.get("allowAutoModelPromote", False)),
+                provider=provider,
+                engine=actual_engine_name,
             )
             stable_exp_block, dynamic_exp_block = build_split_experience_injection(
                 project_root,
@@ -2016,10 +2037,25 @@ class AgentOrchestrator:
                 is_cli_provider=is_cli_prov,
                 enabled=bool(engine_cfg.get("autoInjectExperience", True)),
                 domain_info=domain_info,
-                model_name=model_name,
+                model_name=actual_model_name,
                 effort=effort,
                 strength_profile=strength_profile,
             )
+            routing_telemetry = compute_workflow_routing_telemetry(
+                domain_info,
+                user_text=user_text,
+                prompt_text=dynamic_exp_block,
+                compact_cards=True,
+            )
+            _active_tool_schemas_est = get_tool_schemas(
+                read_only=(mode in ("plan", "ask")),
+                allow_studio=executor.allow_studio,
+                workflow_domain=str(domain_info.get("domain") or ""),
+                micro_fast=bool(locals().get("is_micro_fast", False)),
+                strength_profile=strength_profile,
+            )
+            routing_telemetry["toolTokens"] = estimate_tool_schemas_tokens(_active_tool_schemas_est)
+            routing_telemetry["toolCount"] = len(_active_tool_schemas_est)
             mem_block = build_session_memory_prompt(self.db, session_id)
             # Keep API system prompt 100% immutable (SYSTEM_PROMPT only) so KV-cache never busts
             sys_parts = [SYSTEM_PROMPT]
@@ -2572,6 +2608,7 @@ class AgentOrchestrator:
                     max_steps=stage_step_cap,
                     resume_prompt_text=stage_resume_prompt,
                     workflow_domain=str(domain_info.get("domain") or ""),
+                    strength_profile=locals().get("strength_profile"),
                 )
 
                 # Check if model raised a structured decision card (via ask_user tool or dreamcraft-choice fence)
@@ -2883,6 +2920,7 @@ class AgentOrchestrator:
                 max_steps=6 if (is_micro_fast or is_quick_qa) else (10 if mode != "agent" else int((locals().get("strength_profile") or {}).get("fastMaxSteps") or 12)),
                 resume_prompt_text=lean_user_prompt,
                 workflow_domain=str(domain_info.get("domain") or ""),
+                strength_profile=locals().get("strength_profile"),
             )
             cli_timed_out_now = bool(getattr(executor, "cli_timed_out", False))
             pure_concept_turn = bool(concept_intent["wantsConceptArt"] or concept_intent["wantsAngleExpand"])
@@ -3198,11 +3236,25 @@ class AgentOrchestrator:
             compact_threshold=wf["autoCompactMessages"],
         )
 
+        _post_pol = self.policy_store.load()
+        _actual_model = locals().get("actual_model_name") or (
+            _post_pol.resolve_model(
+                model_name,
+                read_only=(mode in ("plan", "ask")),
+                micro_fast=bool(locals().get("is_micro_fast", False) or locals().get("is_quick_qa", False)),
+            )
+            if model_name
+            else model_name
+        )
+        _actual_engine = locals().get("actual_engine_name") or str(project.get("kind") or "roblox")
+        _routing_tel = locals().get("routing_telemetry") or {}
         active_strength = locals().get("strength_profile") or resolve_model_strength_profile(
-            model_name,
+            _actual_model,
             str(domain_info.get("domain") or "gameplay_system"),
             effort=effort,
             allow_auto_promote=bool(engine_cfg.get("allowAutoModelPromote", False)),
+            provider=provider,
+            engine=_actual_engine,
         )
         if active_speed == "continuous":
             verified_gates = turn_verified_gates
@@ -3244,13 +3296,19 @@ class AgentOrchestrator:
                 else str(active_strength.get("toolStrategy") or "balanced_scaffold")
             )
             record_turn_outcome_to_ledger(
-                model_name=model_name,
+                model_name=_actual_model,
                 domain=str(domain_info.get("domain") or "gameplay_system"),
                 strategy=recorded_strategy,
                 first_pass=gate_passed and reworks == 0,
                 final_pass=gate_passed,
                 rework_count=reworks,
                 duration_sec=dur_sec,
+                provider=provider,
+                engine=_actual_engine,
+                skill_ids=list(_routing_tel.get("skillIds") or []),
+                skill_mode=str(_routing_tel.get("skillMode") or ""),
+                experience_tokens=int(_routing_tel.get("experienceTokens") or 0),
+                tool_tokens=int(_routing_tel.get("toolTokens") or 0),
             )
         wf_meta = {
             "speed": active_speed,
@@ -3261,7 +3319,11 @@ class AgentOrchestrator:
             "critic": last_critic,
             "checkpoint": last_checkpoint,
             "memoryCompacted": bool(mem_res.get("compactedNow")),
+            "routingTelemetry": _routing_tel,
             "modelStrength": {
+                "actualModel": _actual_model,
+                "provider": provider,
+                "engine": _actual_engine,
                 "tier": active_strength["tier"],
                 "label": active_strength["label"],
                 "dimension": active_strength.get("dimension"),
@@ -3405,6 +3467,7 @@ class AgentOrchestrator:
         thinking_sink: list[str] | None = None,
         max_steps: int = 16,
         workflow_domain: str = "",
+        strength_profile: dict[str, Any] | None = None,
         micro_fast: bool = False,
     ) -> str:
         _pol = self.policy_store.load()
@@ -3418,7 +3481,7 @@ class AgentOrchestrator:
         contents.append({"role": "user", "parts": build_gemini_user_parts(enriched_prompt, attached_images)})
         tool_vision_start_idx = len(contents)
 
-        active_tools = get_tool_schemas(read_only=read_only, allow_studio=executor.allow_studio, workflow_domain=workflow_domain, micro_fast=micro_fast) or None
+        active_tools = get_tool_schemas(read_only=read_only, allow_studio=executor.allow_studio, workflow_domain=workflow_domain, micro_fast=micro_fast, strength_profile=strength_profile) or None
         final_text = ""
         completed_normally = False
         budget_tripped = False
@@ -3548,6 +3611,7 @@ class AgentOrchestrator:
         thinking_sink: list[str] | None = None,
         max_steps: int = 16,
         workflow_domain: str = "",
+        strength_profile: dict[str, Any] | None = None,
         micro_fast: bool = False,
     ) -> str:
         _pol = self.policy_store.load()
@@ -3560,7 +3624,7 @@ class AgentOrchestrator:
         messages.append({"role": "user", "content": build_openai_user_content(enriched_prompt, attached_images)})
         tool_vision_start_idx = len(messages)
 
-        active_tools = get_tool_schemas(read_only=read_only, allow_studio=executor.allow_studio, workflow_domain=workflow_domain, micro_fast=micro_fast) or None
+        active_tools = get_tool_schemas(read_only=read_only, allow_studio=executor.allow_studio, workflow_domain=workflow_domain, micro_fast=micro_fast, strength_profile=strength_profile) or None
         final_text = ""
         completed_normally = False
         budget_tripped = False
@@ -3687,6 +3751,7 @@ class AgentOrchestrator:
         thinking_sink: list[str] | None = None,
         max_steps: int = 16,
         workflow_domain: str = "",
+        strength_profile: dict[str, Any] | None = None,
         micro_fast: bool = False,
     ) -> str:
         _pol = self.policy_store.load()
@@ -3701,7 +3766,7 @@ class AgentOrchestrator:
         input_items.append({"role": "user", "content": build_responses_user_content(enriched_prompt, attached_images)})
         tool_vision_start_idx = len(input_items)
 
-        active_tools = get_tool_schemas(read_only=read_only, allow_studio=executor.allow_studio, workflow_domain=workflow_domain, micro_fast=micro_fast) or None
+        active_tools = get_tool_schemas(read_only=read_only, allow_studio=executor.allow_studio, workflow_domain=workflow_domain, micro_fast=micro_fast, strength_profile=strength_profile) or None
         final_text = ""
         completed_normally = False
         budget_tripped = False
@@ -3936,6 +4001,7 @@ class AgentOrchestrator:
         thinking_sink: list[str] | None = None,
         max_steps: int = 16,
         workflow_domain: str = "",
+        strength_profile: dict[str, Any] | None = None,
         micro_fast: bool = False,
     ) -> str:
         _pol = self.policy_store.load()
@@ -3966,7 +4032,7 @@ class AgentOrchestrator:
         _append_anthropic_msg("user", build_anthropic_user_content(enriched_prompt, attached_images))
         tool_vision_start_idx = len(messages)
 
-        active_tools = get_tool_schemas(read_only=read_only, allow_studio=executor.allow_studio, workflow_domain=workflow_domain, micro_fast=micro_fast) or None
+        active_tools = get_tool_schemas(read_only=read_only, allow_studio=executor.allow_studio, workflow_domain=workflow_domain, micro_fast=micro_fast, strength_profile=strength_profile) or None
         final_text = ""
         completed_normally = False
         budget_tripped = False

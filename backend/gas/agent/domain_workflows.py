@@ -247,12 +247,27 @@ _AUDIO_CAMERA_FEEL_RE = re.compile(
     re.IGNORECASE,
 )
 _NEGATED_CLAUSE_RE = re.compile(
-    r"(?:不要|别|不用|无需|不需要|排除|除了|不做|别做|不要做)[^，。！？、；,;.\n]*"
+    r"(?:不要做|不要|别做|别搞|别加|别用|别写|别调|别动|别|不用|无需|不需要|排除|除了|不做|不加|不改|别改)"
+    r"(?:(?!(?:只做|只要|只改|只需|只需要|只调|只修|只看|只保留|但是|但要|但|而是|改为|改成|换成|改做|重点做|优先做|"
+    r"[，。！？、；,;.\n]|\s+(?=[只但而改换把帮给做加调修建画写优让请要]))).)*"
 )
 
 
+def extract_negative_constraints(text: str) -> list[str]:
+    """Extract explicit user prohibitions (including punctuation-free voice dictation)."""
+    raw = text or ""
+    out: list[str] = []
+    seen: set[str] = set()
+    for m in _NEGATED_CLAUSE_RE.finditer(raw):
+        frag = m.group(0).strip()
+        if len(frag) >= 2 and frag not in seen:
+            seen.add(frag)
+            out.append(frag)
+    return out
+
+
 def _strip_negated_clauses(text: str) -> str:
-    """Remove explicit negated clauses (e.g. '不要特效/别做动画') while preserving terms like 非人/非PBR/非写实."""
+    """Remove explicit negated clauses (e.g. '不要特效只要灯光') while preserving terms like 非人/非PBR/非写实."""
     return _NEGATED_CLAUSE_RE.sub(" ", text or "")
 _BIG_SYSTEM_RE = re.compile(
     r"(整套|完整|从零|新建|打造|架构|大系统|战斗系统|背包系统|经济系统|商店系统|任务系统|存档系统|主菜单|完整hud|整套ui)",
@@ -821,8 +836,6 @@ def resolve_gameplay_subtopics(
     if chosen:
         return chosen
 
-    if domain == "gameplay_system":
-        return [GAMEPLAY_SUBTOPIC_BY_ID["multiplayer_server_authority_anticheat"]]
     return []
 
 
@@ -1178,6 +1191,233 @@ def resolve_audio_subtopics(
     return [item[2] for item in scored[:max_skills]]
 
 
+_COLLOQUIAL_SKILL_PATTERNS: dict[str, re.Pattern[str]] = {
+    # --- Modeling (12) ---
+    "trees_foliage": re.compile(
+        r"(大树|小树|松树|樱花树|枯树|棕榈树|灌木|草丛|树林|森林|树干|树冠|树枝|树叶|藤蔓|花草|植物|竹林|落叶|花坛)",
+        re.IGNORECASE,
+    ),
+    "rocks_terrain_props": re.compile(
+        r"(石头|岩石|巨石|山石|悬崖|峭壁|山崖|山体|礁石|碎石|石柱|溶洞石|钟乳石|山洞口|坡道石|地貌)",
+        re.IGNORECASE,
+    ),
+    "modular_architecture": re.compile(
+        r"(房子|房屋|屋子|城堡|酒馆|塔楼|神庙|宫殿|小屋|木屋|民居|高楼|写字楼|城墙|走廊|拱门|楼梯|屋顶|窗户|门框|大厅|室内房间|建筑|街区)",
+        re.IGNORECASE,
+    ),
+    "scene_props_mechanisms": re.compile(
+        r"(宝箱|箱子|木桶|桌子|椅子|路灯|篝火|火把|栅栏|长椅|货架|铁门|拉杆|机关|陷阱|压力板|吊桥|传送门|电梯|齿轮门|开关|摆件|家具|道具)",
+        re.IGNORECASE,
+    ),
+    "weapons_gear": re.compile(
+        r"(大剑|长剑|宝剑|太刀|武士刀|匕首|战斧|长枪|法杖|弓箭|手枪|步枪|狙击枪|霰弹枪|盾牌|头盔|护盾|背包装备|武器|枪械|刀剑)",
+        re.IGNORECASE,
+    ),
+    "humanoid_characters_outfits": re.compile(
+        r"(主角|人物|人形角色|NPC|骑士|法师|战士|刺客|少女|少年|盔甲|铠甲|披风|斗篷|外套|裙子|长袍|衣服|服饰|套装|装扮|角色模型)",
+        re.IGNORECASE,
+    ),
+    "creatures_monsters": re.compile(
+        r"(怪物|巨龙|恶龙|BOSS|boss|野兽|恶狼|蜘蛛|史莱姆|哥布林|僵尸|丧尸|骷髅|触手|四足|恐龙|异形|魔兽|怪兽|宠物生物)",
+        re.IGNORECASE,
+    ),
+    "water_stylized_materials_pbr": re.compile(
+        r"(水面|河流|湖泊|池塘|大海|海浪|瀑布|溪流|水潭|泳池|岩浆|玻璃材质|金属质感|木纹|砖墙材质|贴图|材质球|反光|粗糙度|波光)",
+        re.IGNORECASE,
+    ),
+    "vehicles_mechs": re.compile(
+        r"(越野车|跑车|汽车|卡车|警车|坦克|装甲车|摩托车|机车|飞机|直升机|飞船|战舰|小船|快艇|火车|机甲|机器人|车轮|轮胎|底盘|载具)",
+        re.IGNORECASE,
+    ),
+    "faces_hair_eyes": re.compile(
+        r"(捏脸|五官|脸部|面部|眼睛|瞳孔|眼神|发型|头发|刘海|马尾|长发|胡子|眉毛|表情|嘴巴|头部|脸型)",
+        re.IGNORECASE,
+    ),
+    "stylized_lowpoly_npr_voxel": re.compile(
+        r"(低多边形|低模|方块风|像素块|体素|我的世界风|卡通风|二次元风格|手绘风|赛璐璐|三渲二|描边|极简几何|折纸风)",
+        re.IGNORECASE,
+    ),
+    "destructibles_damage_states": re.compile(
+        r"(打碎|砸碎|击碎|炸碎|破碎|碎裂|坍塌|倒塌|爆破|可破坏|木箱碎|玻璃碎|墙壁打穿|裂纹|残骸|碎片|战损)",
+        re.IGNORECASE,
+    ),
+    # --- Level Design (9) ---
+    "blockout_metrics_scale": re.compile(
+        r"(白盒|灰盒|粗模|比例尺|尺寸规范|门多宽|跳多高|台阶高度|走廊宽度|尺度|占位块|先搭框架|先拉白模)",
+        re.IGNORECASE,
+    ),
+    "spatial_flow_guiding_pacing": re.compile(
+        r"(迷路|找不到路|引导玩家|动线|路线引导|视线引导|地标|一眼看到|一眼认出|节奏|松紧节奏|探索方向|指路)",
+        re.IGNORECASE,
+    ),
+    "terrain_biomes_environment_storytelling": re.compile(
+        r"(生态区|地形过渡|雪山|沙漠|沼泽|草原|废墟|战场遗迹|环境叙事|讲故事的场景|地貌分区|群落|植被分布)",
+        re.IGNORECASE,
+    ),
+    "open_world_hubs_towns": re.compile(
+        r"(主城|小镇|村庄|集市|广场|大世界|开放世界|枢纽|安全区|中心城|城镇布局|商业街|出生点城镇)",
+        re.IGNORECASE,
+    ),
+    "combat_arenas_stealth_encounters": re.compile(
+        r"(打架场地|战斗场地|Boss房|竞技场|掩体|躲掩体|潜行|暗杀|绕后|伏击|遭遇战|刷怪房|交火区)",
+        re.IGNORECASE,
+    ),
+    "dungeons_interiors_verticality": re.compile(
+        r"(地下城|地牢|迷宫|古墓|下水道|捷径|单向门|绕回起点|上下多层|立体空间|垂直落差|室内关卡|密室)",
+        re.IGNORECASE,
+    ),
+    "platforming_obby_puzzles": re.compile(
+        r"(跑酷|跳跳乐|跳台|平台跳跃|移动平台|机关解谜|推箱子|踩踏板|激光阵|障碍赛|关卡谜题|存档点跑酷)",
+        re.IGNORECASE,
+    ),
+    "pvp_multiplayer_wave_arenas": re.compile(
+        r"(对战地图|红蓝对抗|占点|夺旗|推车|大逃杀|缩圈|吃鸡地图|塔防路线|守波次|尸潮|多人对抗|对称地图)",
+        re.IGNORECASE,
+    ),
+    "level_optimization_streaming_collision": re.compile(
+        r"(地图卡顿|掉帧|加载慢|远处看不见|空气墙|卡墙|穿墙|寻路卡住|怪物过不去|碰撞体积|流式加载|大地图优化)",
+        re.IGNORECASE,
+    ),
+    # --- Lighting & Atmosphere (6) ---
+    "outdoor_daylight_sky_atmosphere": re.compile(
+        r"(白天|黄昏|日落|日出|傍晚|夜晚|黑夜|星空|昼夜交替|太阳光|阳光|天空盒|蓝天白云|户外光|室外光)",
+        re.IGNORECASE,
+    ),
+    "interior_architectural_lighting": re.compile(
+        r"(室内灯光|房间灯光|走廊灯|台灯|吊灯|壁灯|火把光|手电筒|地牢太黑|房间太暗|补光|灯调暖|调亮|暖光|冷光)",
+        re.IGNORECASE,
+    ),
+    "color_grading_post_processing_tonemapping": re.compile(
+        r"(发灰|泛白|过曝|太刺眼|偏色|调色|滤镜|电影感|赛博朋克色调|暗角|景深|泛光|辉光|画面发闷|对比度|饱和度)",
+        re.IGNORECASE,
+    ),
+    "weather_fog_volumetrics_mood": re.compile(
+        r"(下雨|暴雨|下雪|暴雪|起雾|大雾|迷雾|沙尘暴|雷电|打雷|丁达尔|耶稣光|体积光|光束|恐怖氛围|阴森|天气系统)",
+        re.IGNORECASE,
+    ),
+    "stylized_anime_lighting_cel_rim": re.compile(
+        r"(二次元光影|卡通光照|动漫感|轮廓光|边缘光|赛璐璐光影|清新明亮|童话风灯光|非写实光|手绘光影)",
+        re.IGNORECASE,
+    ),
+    "lighting_performance_shadows_optimization": re.compile(
+        r"(阴影卡顿|灯光掉帧|手机太卡|阴影闪烁|光源太多|阴影距离|低配画质|关阴影|光照性能|开灯卡)",
+        re.IGNORECASE,
+    ),
+    # --- Gameplay (6) ---
+    "character_movement_camera_3c_feel": re.compile(
+        r"(移动手感|转身生硬|跑步|冲刺|翻滚|闪避|滑铲|二段跳|攀爬|镜头跟随|视角卡顿|穿墙镜头|镜头拉近|锁敌视角|操控手感|角色手感|按键延迟)",
+        re.IGNORECASE,
+    ),
+    "combat_state_machines_hitboxes_juice": re.compile(
+        r"(普攻|连招|轻重击|格挡|弹反|招架|霸体|硬直|受击|击飞|击退|打中判定|砍不到|判定框|打击感|顿帧|震屏|技能释放|冷却CD|战斗系统)",
+        re.IGNORECASE,
+    ),
+    "enemy_ai_fsm_behavior_pathfinding": re.compile(
+        r"(小怪AI|敌人AI|怪物追人|巡逻|仇恨|警戒|视野发现|脱战回血|绕障寻路|Boss招式|怪物发呆|敌人太蠢|自动寻路|追击)",
+        re.IGNORECASE,
+    ),
+    "economy_progression_loot_configs": re.compile(
+        r"(金币|钻石|货币|商店买东西|物价|通胀|掉率|抽卡|开箱|保底|升级经验|数值曲线|战力膨胀|成长曲线|任务奖励|数值表|掉落表)",
+        re.IGNORECASE,
+    ),
+    "multiplayer_server_authority_anticheat": re.compile(
+        r"(外挂|作弊|刷钱|刷装备|穿墙挂|飞天挂|加速挂|改数据|多人同步|延迟补偿|服务端校验|防作弊|联机不同步|瞬移挂)",
+        re.IGNORECASE,
+    ),
+    "persistence_datastore_session_locking": re.compile(
+        r"(存档|读档|丢档|回档|数据丢失|切服丢装备|复制装备|保存进度|云存档|玩家数据保存|离线保存|自动保存)",
+        re.IGNORECASE,
+    ),
+    # --- Animation & VFX (6) ---
+    "rigging_skinning_weights_motor6d": re.compile(
+        r"(绑骨|骨骼|骨架|蒙皮|权重|穿模变形|关节拧巴|武器绑手|拿武器|四足骨架|翅膀骨骼|尾巴骨骼|倒挂骨骼)",
+        re.IGNORECASE,
+    ),
+    "locomotion_combat_animation_blending": re.compile(
+        r"(待机动作|走路动作|跑步动画|攻击动作|挥剑动画|动作衔接|动作生硬|滑步|切换动画|上半身动作|融合过渡|关键帧事件)",
+        re.IGNORECASE,
+    ),
+    "physics_ragdoll_secondary_motion": re.compile(
+        r"(布娃娃|倒地物理|尸体软倒|披风飘动|头发飘|裙摆飘|绳子晃动|挂件晃动|惯性摆动|物理晃动|次级运动)",
+        re.IGNORECASE,
+    ),
+    "vfx_particles_flipbooks_trails_beams": re.compile(
+        r"(刀光|剑气|拖尾|火焰|爆炸|火花|烟雾|闪电|激光束|魔法阵|技能特效|粒子特效|冲击波|治愈光效|落叶粒子|火球)",
+        re.IGNORECASE,
+    ),
+    "stylized_shader_vfx_materials_decals": re.compile(
+        r"(溶解消失|能量护盾|护盾波纹|受击闪白|高亮描边|脚印|血迹|弹孔|地面裂痕|水波纹|贴花|发光材质|传送门漩涡)",
+        re.IGNORECASE,
+    ),
+    "vfx_animation_performance_pooling": re.compile(
+        r"(放技能卡顿|粒子太多|特效掉帧|满屏特效卡|对象池|特效不销毁|内存泄漏|手机特效卡|同屏特效优化)",
+        re.IGNORECASE,
+    ),
+    # --- UI/HUD (6) ---
+    "hud_information_architecture_clarity": re.compile(
+        r"(血条|蓝条|体力条|小地图|任务追踪|准星|技能栏|伤害飘字|连击数|主界面HUD|画面太乱|看不清血量|信息层级)",
+        re.IGNORECASE,
+    ),
+    "responsive_multiscreen_safearea_layout": re.compile(
+        r"(刘海屏|灵动岛|手机挡住|平板错位|宽屏拉伸|分辨率适配|屏幕适配|按钮变形|UI跑偏|安全区|横竖屏|多端适配)",
+        re.IGNORECASE,
+    ),
+    "ui_juice_microinteractions_feedback": re.compile(
+        r"(按钮回弹|按下缩小|弹窗动效|缓动|血条延迟|残影掉血|数字滚动|领奖弹窗|红点提示|微交互|按钮反馈|点击手感)",
+        re.IGNORECASE,
+    ),
+    "inventory_shop_dialog_modals_ux": re.compile(
+        r"(背包|物品栏|装备栏|拖拽道具|商店界面|商城|购买确认|NPC对话|对话框|弹窗穿透|点穿地图|二级弹窗|任务面板|设置面板)",
+        re.IGNORECASE,
+    ),
+    "gamepad_touch_accessibility_localization": re.compile(
+        r"(手柄操作|手柄焦点|触屏按钮|摇杆太小|色盲模式|字体太小|多语言|英文翻译|本地化|字太长爆框|无障碍|键盘导航)",
+        re.IGNORECASE,
+    ),
+    "ui_rendering_performance_state_management": re.compile(
+        r"(打开背包卡|列表滑动卡|UI掉帧|渲染批次|界面内存高|列表几百项|虚拟列表|界面重绘卡|CanvasGroup|UI性能)",
+        re.IGNORECASE,
+    ),
+    # --- Audio (6) ---
+    "audio_architecture_buses_loudness_mixing": re.compile(
+        r"(音量太大|声音太吵|背景音盖过|混音|音量分组|设置调音量|总音量|语音闪避|压低背景音乐|响度统一|炸耳)",
+        re.IGNORECASE,
+    ),
+    "combat_foley_sfx_layering_variation": re.compile(
+        r"(脚步声|挥剑声|砍中声音|打击音效|开枪声|爆炸声|按钮点击声|音效单调|声音重复|拟音|受击声|升级音效)",
+        re.IGNORECASE,
+    ),
+    "spatial_3d_audio_attenuation_occlusion_reverb": re.compile(
+        r"(隔着墙|隔墙|闷一点|闷声|声音从哪来|辨位|听声辨位|远处声音|距离衰减|回声|回音|山洞回音|大厅混响|空间音效|3D音效|立体声定位)",
+        re.IGNORECASE,
+    ),
+    "adaptive_interactive_music_bgm_systems": re.compile(
+        r"(背景音乐|BGM|bgm|进战斗切歌|Boss战音乐|音乐切换生硬|动态配乐|紧张音乐|配乐过渡|节拍切段)",
+        re.IGNORECASE,
+    ),
+    "ambient_soundscapes_weather_environmental_audio": re.compile(
+        r"(环境音|风声|雨声|鸟叫|虫鸣|海浪声|流水声|森林声音|城市嘈杂|恐怖环境声|白噪音|天气声音|氛围音)",
+        re.IGNORECASE,
+    ),
+    "audio_performance_voice_budget_streaming_memory": re.compile(
+        r"(爆音|破音|滋滋声|声音截断|音效播不出来|同时播太多|音频卡顿|音频内存|复音上限|声音消失)",
+        re.IGNORECASE,
+    ),
+}
+
+
+def _all_subtopic_clusters() -> list[tuple[str, list[dict[str, Any]]]]:
+    return [
+        ("modeling", MODELING_SUBTOPIC_SKILLS),
+        ("level_design", LEVEL_DESIGN_SUBTOPIC_SKILLS),
+        ("lighting_atmosphere", LIGHTING_ATMOSPHERE_SUBTOPIC_SKILLS),
+        ("gameplay", GAMEPLAY_SUBTOPIC_SKILLS),
+        ("animation_vfx", ANIMATION_VFX_SUBTOPIC_SKILLS),
+        ("ui_hud", UI_HUD_SUBTOPIC_SKILLS),
+        ("audio", AUDIO_SUBTOPIC_SKILLS),
+    ]
+
+
 def select_turn_subtopic_skills(
     domain: str,
     sub_track: str,
@@ -1185,8 +1425,48 @@ def select_turn_subtopic_skills(
     *,
     max_total: int = 3,
 ) -> dict[str, list[dict[str, Any]]]:
-    """Select and globally cap cross-cluster sub-topic Skills (<= max_total per turn) to prevent prompt bloat."""
+    """Cross-domain joint recall & re-rank across ALL 51 Skills (<= max_total per turn).
+
+    Fixes v0.10.3 Step-1 lock-in: evaluates all 7 clusters jointly with both technical
+    and colloquial Chinese patterns before ranking, eliminating blind anti-cheat fallbacks.
+    """
     txt = _strip_negated_clauses(user_text)
+    clusters = _all_subtopic_clusters()
+    out: dict[str, list[dict[str, Any]]] = {k: [] for k, _ in clusters}
+
+    ranked: list[tuple[int, int, int, str, dict[str, Any]]] = []
+    for cluster_name, skills in clusters:
+        for item in skills:
+            tech_hits = len(item["pattern"].findall(txt))
+            cpat = _COLLOQUIAL_SKILL_PATTERNS.get(item["id"])
+            colloq_hits = len(cpat.findall(txt)) if cpat is not None else 0
+            if tech_hits <= 0 and colloq_hits <= 0:
+                continue
+            score = tech_hits * 2 + colloq_hits * 2
+            affinity = 1 if domain in item.get("domains", ()) else 0
+            # Small bonus when sub_track directly aligns
+            if sub_track == "creature_monster" and item["id"] == "creatures_monsters":
+                score += 1
+            elif sub_track == "foliage_organic" and item["id"] in ("trees_foliage", "rocks_terrain_props"):
+                score += 1
+            elif sub_track == "vfx_juice" and item["id"].startswith("vfx_"):
+                score += 1
+            ranked.append((score, tech_hits, affinity, cluster_name, item))
+
+    if ranked:
+        ranked.sort(key=lambda r: (r[0], r[1], r[2]), reverse=True)
+        seen_files: set[str] = set()
+        for _, _, _, cluster_name, item in ranked:
+            if len(seen_files) >= max_total:
+                break
+            if item["file"] in seen_files:
+                continue
+            seen_files.add(item["file"])
+            out[cluster_name].append(item)
+        return out
+
+    # Only when ZERO explicit/colloquial keywords matched across all 51 Skills,
+    # fall back to lightweight domain defaults (no blind anti-cheat fallback).
     raw_groups: list[tuple[str, list[dict[str, Any]]]] = [
         ("modeling", resolve_modeling_subtopics(domain, sub_track, txt)),
         ("level_design", resolve_level_design_subtopics(domain, txt)),
@@ -1196,42 +1476,15 @@ def select_turn_subtopic_skills(
         ("ui_hud", resolve_ui_hud_subtopics(domain, txt)),
         ("audio", resolve_audio_subtopics(domain, txt, max_skills=max_total)),
     ]
-
-    # Zero-hit fallback items (e.g. default anti-cheat or blockout) should ONLY survive
-    # when NO cluster matched any explicit keyword in user_text.
-    has_any_explicit_hit = any(
-        len(item["pattern"].findall(txt)) > 0
-        for _, items in raw_groups
-        for item in items
-    )
-    if has_any_explicit_hit:
-        filtered_groups: list[tuple[str, list[dict[str, Any]]]] = []
-        for cluster_name, items in raw_groups:
-            explicit_items = [it for it in items if len(it["pattern"].findall(txt)) > 0]
-            filtered_groups.append((cluster_name, explicit_items))
-        raw_groups = filtered_groups
-
-    total = sum(len(items) for _, items in raw_groups)
-    if total <= max_total:
-        return {k: items for k, items in raw_groups}
-
-    ranked: list[tuple[int, int, str, dict[str, Any]]] = []
+    seen_files = set()
     for cluster_name, items in raw_groups:
         for item in items:
-            hits = len(item["pattern"].findall(txt))
-            affinity = 1 if domain in item.get("domains", ()) else 0
-            ranked.append((hits, affinity, cluster_name, item))
-    ranked.sort(key=lambda r: (r[0], r[1]), reverse=True)
-
-    out: dict[str, list[dict[str, Any]]] = {k: [] for k, _ in raw_groups}
-    seen_files: set[str] = set()
-    for _, _, cluster_name, item in ranked:
-        if len(seen_files) >= max_total:
-            break
-        if item["file"] in seen_files:
-            continue
-        seen_files.add(item["file"])
-        out[cluster_name].append(item)
+            if len(seen_files) >= max_total:
+                break
+            if item["file"] in seen_files:
+                continue
+            seen_files.add(item["file"])
+            out[cluster_name].append(item)
     return out
 
 
@@ -1473,6 +1726,7 @@ def classify_workflow_domain(
         "autoDetected": True,
         "reason": f"自动识别为 {meta['icon']} {meta['label']}{sub_hint}",
         "secondaryDomains": secondary,
+        "negativeConstraints": extract_negative_constraints(user_text),
     }
 
 
@@ -2032,6 +2286,7 @@ def build_domain_workflow_prompt(
     model_name: str = "",
     effort: str = "",
     strength_profile: dict[str, Any] | None = None,
+    compact_cards: bool = True,
 ) -> str:
     """Build dynamic per-turn workflow directive + model-strength-adapted playbooks."""
     dom = str(domain_info.get("domain") or "gameplay_system")
@@ -2075,6 +2330,9 @@ def build_domain_workflow_prompt(
         sec_lbls = [f"{DOMAIN_BY_ID[d]['icon']}{DOMAIN_BY_ID[d]['shortLabel']}" for d in sec if d in DOMAIN_BY_ID]
         if sec_lbls:
             lines.append(f"- 伴随关联工种：{'、'.join(sec_lbls)}（主次分明，先守住主工种门禁再衔接）")
+    neg_constraints = domain_info.get("negativeConstraints") or extract_negative_constraints(user_text)
+    if neg_constraints:
+        lines.append(f"- 本轮明确排除项（严禁触碰或附带生成）：{'；'.join(neg_constraints)}")
 
     playbook_files = list(meta.get("playbookFiles") or [])
     selected_subtopics = select_turn_subtopic_skills(dom, sub, user_text, max_total=3)
@@ -2137,15 +2395,61 @@ def build_domain_workflow_prompt(
     if _AUDIO_CAMERA_FEEL_RE.search(_strip_negated_clauses(user_text or "")):
         playbook_files.append("audio_camera_feel_experience.md")
 
+    subtopic_file_to_id: dict[str, str] = {}
+    for _cname, _items in selected_subtopics.items():
+        for _it in _items:
+            subtopic_file_to_id[_it["file"]] = _it["id"]
+
+    from .knowledge import build_compact_skill_card
+
+    tier = str(profile.get("tier") or "S3")
     seen_files: set[str] = set()
     for fname in playbook_files:
         if fname in seen_files:
             continue
         seen_files.add(fname)
         txt = _read_knowledge_file(fname)
-        if txt:
+        if not txt:
+            continue
+        if compact_cards and fname in subtopic_file_to_id:
+            txt = build_compact_skill_card(
+                txt,
+                skill_id=subtopic_file_to_id[fname],
+                tier=tier,
+            )
+        else:
             txt = adapt_skill_markdown_for_strength(txt, profile)
+        if txt:
             lines.append("")
             lines.append(txt)
 
     return "\n".join(lines)
+
+
+def compute_workflow_routing_telemetry(
+    domain_info: dict[str, Any],
+    *,
+    user_text: str = "",
+    prompt_text: str = "",
+    compact_cards: bool = True,
+) -> dict[str, Any]:
+    """Compute structured routing & token telemetry for wf_meta and ModelExperienceLedger."""
+    from .knowledge import estimate_tokens
+
+    dom = str(domain_info.get("domain") or "gameplay_system")
+    sub = str(domain_info.get("subTrack") or _resolve_sub_track(dom, user_text))
+    selected = select_turn_subtopic_skills(dom, sub, user_text, max_total=3)
+    skill_ids: list[str] = []
+    skill_clusters: list[str] = []
+    for cname, items in selected.items():
+        for it in items:
+            skill_ids.append(it["id"])
+            if cname not in skill_clusters:
+                skill_clusters.append(cname)
+    return {
+        "skillIds": skill_ids,
+        "skillClusters": skill_clusters,
+        "skillMode": "compact_card" if compact_cards else "full_markdown",
+        "experienceTokens": estimate_tokens(prompt_text),
+        "negativeConstraints": domain_info.get("negativeConstraints") or extract_negative_constraints(user_text),
+    }

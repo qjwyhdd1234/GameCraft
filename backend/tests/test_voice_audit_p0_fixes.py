@@ -211,7 +211,7 @@ class TestVoiceAuditP0Fixes(unittest.TestCase):
         adapter.studio_bridge.execute_luau = AsyncMock()
         adapter._tool_control_ui = AsyncMock(return_value={"ok": True})
 
-        handled, early_res, cont = asyncio.run(
+        handled, early_res, cont, _locked_target = asyncio.run(
             adapter._maybe_transfer_map_target_to_modeling("把当前选中的对象载入建模编辑器")
         )
         self.assertTrue(handled)

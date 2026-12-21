@@ -92,13 +92,14 @@ _QUICK_TWEAK_RE = re.compile(
     re.IGNORECASE,
 )
 _MICRO_OP_RE = re.compile(
-    r"(删掉|删除|移除|去掉|干掉|清掉|隐藏|藏起来|显示|取消隐藏|移动|移到|移一下|挪一下|挪动|挪高|挪低|挪到|往左|往右|往前|往后|往上|往下|平移|旋转|转动|转一下|放大|缩小|缩放|改色|改颜色|改个颜色|换个颜色|改透明|改材质|重命名|改名|复制一个|贴地|落位|调大|调小)",
+    r"(删掉|删除|移除|去掉|干掉|清掉|隐藏|藏起来|显示|取消隐藏|移动|移到|移一下|挪一下|挪动|挪高|挪低|挪到|往左|往右|往前|往后|往上|往下|平移|旋转|转一下|放大|缩小|缩放|改色|改颜色|改个颜色|换个颜色|改透明|改材质|重命名|改名|复制一个|贴地|落位|调大|调小|调暖|调冷|调亮|调暗)",
     re.IGNORECASE,
 )
 _MICRO_BLOCKER_RE = re.compile(
-    r"(建图|搭建|整张|全图|批量|从零|从头|重做|新建|生成|脚本|系统|UI|HUD|玩法|Playtest|动画|动作|特效|粒子|效果图|概念图|精修|精雕|建模|重构|全流程|所有板块|全部|视角|多角度|多视角|截图|截屏|实机|联拍|补拍|板块|对比|审计|体检|质检|安全|防外挂)",
+    r"(建图|搭建|整张|全图|批量|从零|从头|重做|新建|生成|制作|打造|编写|实现|开发|设计一个|做一个|做一棵|做一只|建一辆|建一个|造一个|脚本|系统|UI|HUD|玩法|Playtest|动画|动作|特效|粒子|效果图|概念图|精修|精雕|建模|角色|载具|越野车|车轮|镜头|相机|手感|转身|按钮|弹窗|弹出|提示|回弹|按下|松开|界面|背包|商店|血条|音效|音乐|bgm|调色|泛光|地下城|关卡|跑酷|战斗|连招|技能|存档|联机|怪物|敌人|寻路|布娃娃|骨骼|权重|绑骨|重构|全流程|所有板块|全部|视角|多角度|多视角|截图|截屏|实机|联拍|补拍|板块|对比|审计|体检|质检|安全|防外挂)",
     re.IGNORECASE,
 )
+_MICRO_MULTI_CLAUSE_RE = re.compile(r"[，,；;。]")
 _MULTI_STEP_LIST_RE = re.compile(r"(?:^|\s)[1-9][\.、\)][\s\S]*?(?:^|\s)[2-9][\.、\)]", re.MULTILINE)
 _NEEDS_USER_RE = re.compile(
     r"(需要你确认|请你确认|等你拍板|请告诉我|请提供|授权权限|NEEDS_YOU|无法继续.*等待)",
@@ -141,6 +142,8 @@ def is_micro_fast_task(
     if not txt or len(txt) > 85:
         return False
     if _CONTINUOUS_EXPLICIT_RE.search(txt) or _MULTI_STEP_LIST_RE.search(txt) or _MICRO_BLOCKER_RE.search(txt):
+        return False
+    if len(_MICRO_MULTI_CLAUSE_RE.findall(txt)) >= 2:
         return False
     if _MICRO_OP_RE.search(txt):
         return True

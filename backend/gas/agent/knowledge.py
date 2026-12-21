@@ -634,3 +634,296 @@ def build_experience_injection(
             sections.append("=== 建议优先参考的本地 Skills ===\n" + ", ".join(sn for sn, _ in matched))
 
     return "\n\n".join(sections)
+
+
+# ---------------------------------------------------------------------------
+# v0.10.5: Skill Summarization (Compact Skill Cards) & On-Demand Section Loader
+# ---------------------------------------------------------------------------
+
+_CJK_CHAR_RE = re.compile(r"[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]")
+_FENCE_BLOCK_RE = re.compile(r"```[^\n]*\n.*?```", re.DOTALL)
+_SEC_VERIFICATION_RE = re.compile(
+    r"(?:^##\s*(?:五、|5[\.、\s])|验收|红线|反例|自检|Verification|Redline)",
+    re.IGNORECASE,
+)
+_SEC_SOURCES_RE = re.compile(
+    r"(?:^##\s*(?:六、|6[\.、\s])|参考来源|参考资料|出处|References|Sources)",
+    re.IGNORECASE,
+)
+
+
+def estimate_tokens(text: str) -> int:
+    """Fast, zero-dependency token estimator calibrated to o200k_base for mixed CN/EN/code."""
+    if not text:
+        return 0
+    cjk = len(_CJK_CHAR_RE.findall(text))
+    other = len(text) - cjk
+    return max(1, int(round(cjk * 0.72 + other / 3.7)))
+
+
+def parse_skill_sections(md_text: str) -> dict[str, Any]:
+    """Parse a 5+1 section Skill markdown file into structured sections."""
+    lines = (md_text or "").splitlines()
+    title = ""
+    preamble_lines: list[str] = []
+    sections: list[dict[str, Any]] = []
+    cur: dict[str, Any] | None = None
+
+    for line in lines:
+        stripped = line.strip()
+        if not title and stripped.startswith("# ") and not stripped.startswith("## "):
+            title = stripped
+            continue
+        if stripped.startswith("## "):
+            if cur is not None:
+                cur["body"] = "\n".join(cur["lines"]).strip()
+                del cur["lines"]
+                sections.append(cur)
+            idx = len(sections) + 1
+            is_ver = bool(_SEC_VERIFICATION_RE.search(stripped))
+            is_src = bool(_SEC_SOURCES_RE.search(stripped)) and not is_ver
+            cur = {
+                "index": idx,
+                "heading": stripped,
+                "lines": [],
+                "is_verification": is_ver,
+                "is_sources": is_src,
+            }
+            continue
+        if cur is None:
+            preamble_lines.append(line)
+        else:
+            cur["lines"].append(line)
+
+    if cur is not None:
+        cur["body"] = "\n".join(cur["lines"]).strip()
+        del cur["lines"]
+        sections.append(cur)
+
+    return {
+        "title": title,
+        "preamble": "\n".join(preamble_lines).strip(),
+        "sections": sections,
+    }
+
+
+def _extract_compact_bullets(body: str, *, max_bullets: int = 4, max_line_chars: int = 135) -> list[str]:
+    """Extract concise non-code bullet/rule lines from a skill section body."""
+    no_code = _FENCE_BLOCK_RE.sub("", body or "")
+    out: list[str] = []
+    for raw in no_code.splitlines():
+        s = raw.strip()
+        if not s:
+            continue
+        if s.startswith("```") or s.startswith("|---") or s.startswith("---"):
+            continue
+        if s.startswith("### "):
+            # Keep subheading only as brief context if we still have room
+            if len(out) < max_bullets:
+                out.append(s[:80])
+            continue
+        if s.startswith(("- ", "* ", "• ")) or re.match(r"^\d+[\.、\)]\s+", s):
+            cleaned = re.sub(r"\s+", " ", s)
+            if len(cleaned) > max_line_chars:
+                cleaned = cleaned[: max_line_chars - 1].rstrip() + "…"
+            out.append(cleaned)
+        elif not out and not s.startswith("|") and len(s) >= 8:
+            cleaned = re.sub(r"\s+", " ", s)
+            if len(cleaned) > max_line_chars:
+                cleaned = cleaned[: max_line_chars - 1].rstrip() + "…"
+            out.append(f"- {cleaned}")
+        if len(out) >= max_bullets:
+            break
+    return out
+
+
+def build_compact_skill_card(
+    md_text: str,
+    *,
+    skill_id: str = "",
+    tier: str = "S3",
+    max_bullets_per_section: int | None = None,
+) -> str:
+    """Build a low-token structured Skill Card for prompt injection.
+
+    Guarantees:
+    - Never alters the full Markdown file on disk.
+    - Strips verbose code templates & Section 6 source links from initial prompt.
+    - ALWAYS preserves Section 5 verification / redline rules verbatim.
+    - Appends a 1-line lazy-load index for `read_skill_section`.
+    """
+    raw = (md_text or "").strip()
+    if not raw:
+        return ""
+    tier_u = (tier or "S3").upper()
+    if max_bullets_per_section is None:
+        if tier_u == "S5_PLUS":
+            max_bullets_per_section = 2
+        elif tier_u == "S4":
+            max_bullets_per_section = 3
+        else:
+            max_bullets_per_section = 4
+
+    parsed = parse_skill_sections(raw)
+    out_parts: list[str] = []
+    if parsed["title"]:
+        out_parts.append(parsed["title"])
+    if parsed["preamble"]:
+        pre_lines = [ln.strip() for ln in parsed["preamble"].splitlines() if ln.strip()][:2]
+        if pre_lines:
+            pre_text = " ".join(pre_lines)
+            if len(pre_text) > 180:
+                pre_text = pre_text[:179] + "…"
+            out_parts.append(pre_text)
+
+    toc_entries: list[str] = []
+    has_code_blocks = bool(_FENCE_BLOCK_RE.search(raw))
+
+    for sec in parsed["sections"]:
+        if sec["is_sources"]:
+            continue
+        heading = sec["heading"]
+        idx = sec["index"]
+        short_h = heading.lstrip("#").strip()
+        if sec["is_verification"]:
+            # ALWAYS preserve Section 5 verification redlines verbatim
+            ver_body = sec["body"].strip()
+            out_parts.append(f"{heading}\n{ver_body}" if ver_body else heading)
+            continue
+        toc_entries.append(f"{idx}:{short_h[:24]}")
+        if tier_u == "S5_PLUS" and idx not in (1, 2):
+            # S5_PLUS keeps ultra-compact checklist for later sections
+            bullets = _extract_compact_bullets(sec["body"], max_bullets=1, max_line_chars=110)
+        else:
+            bullets = _extract_compact_bullets(
+                sec["body"],
+                max_bullets=max_bullets_per_section,
+                max_line_chars=130,
+            )
+        if bullets:
+            out_parts.append(heading + "\n" + "\n".join(bullets))
+        else:
+            out_parts.append(heading)
+
+    if skill_id:
+        code_hint = " 或 section='code' 读取完整代码模板" if has_code_blocks else ""
+        toc_str = " | ".join(toc_entries)
+        out_parts.append(
+            f"[按需展开] 如需完整参数表/源码模板，调用 `read_skill_section(skill_id=\"{skill_id}\", section=\"1..4\"|\"code\"|\"full\")`{code_hint}。目录: {toc_str}"
+        )
+
+    return "\n\n".join(p for p in out_parts if p).strip()
+
+
+def _resolve_skill_file_path(skill_id: str) -> Path | None:
+    """Locate a Skill Markdown file by skill_id, stem, or relative knowledge path."""
+    sid = (skill_id or "").strip().replace("\\", "/").lstrip("/")
+    if not sid or ".." in sid:
+        return None
+    candidates: list[Path] = []
+    if sid.endswith(".md"):
+        candidates.append(KNOWLEDGE_DIR / sid)
+    else:
+        candidates.append(KNOWLEDGE_DIR / f"{sid}.md")
+        for sub in (
+            "modeling_subtopics",
+            "level_design_subtopics",
+            "lighting_atmosphere_subtopics",
+            "gameplay_subtopics",
+            "animation_vfx_subtopics",
+            "ui_hud_subtopics",
+            "audio_subtopics",
+        ):
+            candidates.append(KNOWLEDGE_DIR / sub / f"{sid}.md")
+
+    for c in candidates:
+        active = _active_exp_path(c)
+        if active.is_file():
+            return active
+
+    # Fallback: scan knowledge/**/*.md for stem match
+    target_stem = Path(sid).stem.lower()
+    if KNOWLEDGE_DIR.is_dir():
+        for p in sorted(KNOWLEDGE_DIR.rglob("*.md")):
+            if p.stem.lower() == target_stem:
+                return _active_exp_path(p)
+    return None
+
+
+def load_skill_section(
+    skill_id: str,
+    section: str = "full",
+    *,
+    max_chars: int = 14000,
+) -> dict[str, Any]:
+    """On-demand lazy loader for full Skill sections or code templates."""
+    path = _resolve_skill_file_path(skill_id)
+    if path is None or not path.is_file():
+        return {"ok": False, "error": f"Skill not found: {skill_id}"}
+    raw = path.read_text(encoding="utf-8")
+    parsed = parse_skill_sections(raw)
+    avail = [
+        {"index": s["index"], "heading": s["heading"]}
+        for s in parsed["sections"]
+        if not s["is_sources"]
+    ]
+    sec_req = (section or "full").strip().lower()
+
+    if sec_req in ("full", "all", "*"):
+        # Strip Section 6 sources even on full load
+        parts = [parsed["title"]] if parsed["title"] else []
+        if parsed["preamble"]:
+            parts.append(parsed["preamble"])
+        for s in parsed["sections"]:
+            if not s["is_sources"]:
+                parts.append(f"{s['heading']}\n{s['body']}".strip())
+        content = "\n\n".join(parts)
+    elif sec_req == "code":
+        blocks: list[str] = []
+        for s in parsed["sections"]:
+            if s["is_sources"]:
+                continue
+            found = _FENCE_BLOCK_RE.findall(s["body"])
+            if found:
+                blocks.append(f"{s['heading']}\n" + "\n\n".join(found))
+        content = "\n\n".join(blocks) if blocks else "(此 Skill 无代码块)"
+    elif sec_req.isdigit():
+        idx = int(sec_req)
+        matched = [s for s in parsed["sections"] if s["index"] == idx and not s["is_sources"]]
+        if not matched:
+            return {
+                "ok": False,
+                "error": f"Section {idx} not found in {skill_id}",
+                "availableSections": avail,
+            }
+        s = matched[0]
+        content = f"{s['heading']}\n{s['body']}".strip()
+    else:
+        matched = [
+            s for s in parsed["sections"]
+            if not s["is_sources"] and sec_req in s["heading"].lower()
+        ]
+        if not matched:
+            return {
+                "ok": False,
+                "error": f"No section matching '{section}' in {skill_id}",
+                "availableSections": avail,
+            }
+        content = "\n\n".join(f"{s['heading']}\n{s['body']}".strip() for s in matched)
+
+    truncated = False
+    if len(content) > max_chars:
+        content = content[:max_chars] + "\n...[truncated]"
+        truncated = True
+
+    rel_name = str(path.relative_to(KNOWLEDGE_DIR)) if path.is_relative_to(KNOWLEDGE_DIR) else path.name
+    return {
+        "ok": True,
+        "skillId": Path(skill_id).stem,
+        "file": rel_name,
+        "section": section,
+        "availableSections": avail,
+        "truncated": truncated,
+        "estimatedTokens": estimate_tokens(content),
+        "content": content,
+    }

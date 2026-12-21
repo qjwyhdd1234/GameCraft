@@ -110,6 +110,8 @@ class CreativeCardManager:
 class ModelExperienceLedger:
     """Tracks per-model, per-dimension, per-taskType outcomes for offline strategy comparison."""
 
+    MAX_LEDGER_RECORDS = 2000
+
     def __init__(self, data_dir: Path) -> None:
         self.path = Path(data_dir) / "model_experience_ledger.json"
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -140,6 +142,12 @@ class ModelExperienceLedger:
         rework_count: int,
         duration_sec: float,
         cost_usd: float,
+        provider: str = "",
+        engine: str = "",
+        skill_ids: Optional[List[str]] = None,
+        skill_mode: str = "",
+        experience_tokens: int = 0,
+        tool_tokens: int = 0,
     ) -> Dict[str, Any]:
         if dimension not in VALID_DIMENSIONS:
             raise ValueError(f"invalid dimension: {dimension}")
@@ -147,6 +155,8 @@ class ModelExperienceLedger:
             "source": "verified",
             "recordId": f"exp_{uuid.uuid4().hex[:8]}",
             "modelId": model_id,
+            "provider": (provider or "").strip(),
+            "engine": (engine or "").strip(),
             "dimension": dimension,
             "taskType": task_type,
             "strategy": strategy,
@@ -155,9 +165,16 @@ class ModelExperienceLedger:
             "reworkCount": int(rework_count),
             "durationSec": round(float(duration_sec), 3),
             "costUsd": round(float(cost_usd), 4),
+            "skillIds": list(skill_ids or []),
+            "skillMode": (skill_mode or "").strip(),
+            "experienceTokens": int(experience_tokens or 0),
+            "toolTokens": int(tool_tokens or 0),
             "createdAt": _now_iso(),
         }
-        self._state.setdefault("records", []).append(rec)
+        records = self._state.setdefault("records", [])
+        records.append(rec)
+        if len(records) > self.MAX_LEDGER_RECORDS:
+            self._state["records"] = records[-self.MAX_LEDGER_RECORDS :]
         self._save()
         return copy.deepcopy(rec)
 
@@ -168,13 +185,20 @@ class ModelExperienceLedger:
         dimension: Optional[str] = None,
         task_type: Optional[str] = None,
         strategy: Optional[str] = None,
+        provider: Optional[str] = None,
+        engine: Optional[str] = None,
     ) -> Dict[str, Any]:
+        prov_f = (provider or "").strip()
+        eng_f = (engine or "").strip()
         recs = [
             r for r in self._state.get("records", [])
-            if r.get("source") == "verified" and (not model_id or r["modelId"] == model_id)
-            and (not dimension or r["dimension"] == dimension)
-            and (not task_type or r["taskType"] == task_type)
-            and (not strategy or r["strategy"] == strategy)
+            if r.get("source") == "verified"
+            and (not model_id or r.get("modelId") == model_id)
+            and (not dimension or r.get("dimension") == dimension)
+            and (not task_type or r.get("taskType") == task_type)
+            and (not strategy or r.get("strategy") == strategy)
+            and (not prov_f or (r.get("provider") or "") == prov_f)
+            and (not eng_f or (r.get("engine") or "") == eng_f)
         ]
         n = len(recs)
         if n == 0:

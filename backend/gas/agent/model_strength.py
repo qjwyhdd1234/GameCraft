@@ -141,13 +141,23 @@ def _recent_dimension_records(
     model_id: str,
     dimension: str,
     limit: int = 5,
+    *,
+    task_type: str = "",
+    provider: str = "",
+    engine: str = "",
 ) -> list[dict[str, Any]]:
+    tt = (task_type or "").strip()
+    prov = (provider or "").strip()
+    eng = (engine or "").strip()
     recs = [
         r
         for r in (getattr(ledger, "_state", {}) or {}).get("records", [])
         if r.get("source") == "verified"
         and r.get("modelId") == model_id
         and r.get("dimension") == dimension
+        and (not tt or r.get("taskType") == tt)
+        and (not prov or (r.get("provider") or "") == prov)
+        and (not eng or (r.get("engine") or "") == eng)
     ]
     return recs[-limit:]
 
@@ -159,8 +169,11 @@ def _resolve_dimension_tier(
     dimension: str,
     ledger: ModelExperienceLedger | None,
     allow_auto_promote: bool = True,
+    task_type: str = "",
+    provider: str = "",
+    engine: str = "",
 ) -> dict[str, Any]:
-    """Resolve one capability dimension (`code` / `spatial` / `visual` / `tool_use`) independently."""
+    """Resolve one capability dimension (`code` / `spatial` / `visual` / `tool_use`) with optional taskType/provider/engine isolation."""
     effective_tier = base_tier
     exploration_probe = False
     reason = "按模型基准档位匹配"
@@ -180,8 +193,22 @@ def _resolve_dimension_tier(
             "stats": stats,
         }
 
-    stats = ledger.summarize(model_id=model_id, dimension=dimension)
-    recent = _recent_dimension_records(ledger, model_id, dimension, limit=5)
+    stats = ledger.summarize(
+        model_id=model_id,
+        dimension=dimension,
+        task_type=task_type or None,
+        provider=provider or None,
+        engine=engine or None,
+    )
+    recent = _recent_dimension_records(
+        ledger,
+        model_id,
+        dimension,
+        limit=5,
+        task_type=task_type,
+        provider=provider,
+        engine=engine,
+    )
     samples = int(stats.get("samples") or 0)
     first_pass = float(stats.get("firstPassRate") or 0.0)
     final_pass = float(stats.get("finalPassRate") or 0.0)
@@ -259,6 +286,9 @@ def resolve_capability_matrix(
     effort: str = "",
     ledger_dir: Path | None = None,
     allow_auto_promote: bool = True,
+    task_type: str = "",
+    provider: str = "",
+    engine: str = "",
 ) -> dict[str, dict[str, Any]]:
     """Resolve independent strength tiers across all 4 capability dimensions (`code`, `spatial`, `visual`, `tool_use`)."""
     base_tier = infer_base_model_tier(model_name, effort=effort)
@@ -276,6 +306,9 @@ def resolve_capability_matrix(
             dimension=dim,
             ledger=ledger,
             allow_auto_promote=allow_auto_promote,
+            task_type=task_type,
+            provider=provider,
+            engine=engine,
         )
         for dim in VALID_DIMENSIONS
     }
@@ -288,36 +321,56 @@ def resolve_model_strength_profile(
     effort: str = "",
     ledger_dir: Path | None = None,
     allow_auto_promote: bool = True,
+    provider: str = "",
+    engine: str = "",
 ) -> dict[str, Any]:
-    """Resolve active model strength profile for the current domain using per-dimension verified ledger + exploration probe."""
+    """Resolve active model strength profile scoped strictly by (model, provider, dimension, taskType, engine)."""
     base_tier = infer_base_model_tier(model_name, effort=effort)
     clean_model = (model_name or "").strip()
+    clean_provider = (provider or "").strip()
+    clean_engine = (engine or "").strip()
     dim = DOMAIN_TO_LEDGER_DIMENSION.get(domain, "tool_use")
     matrix = resolve_capability_matrix(
         clean_model,
         effort=effort,
         ledger_dir=ledger_dir,
         allow_auto_promote=allow_auto_promote,
+        provider=clean_provider,
+        engine=clean_engine,
     )
-    dim_res = matrix.get(dim) or {
-        "dimension": dim,
-        "tier": base_tier,
-        "explorationProbe": False,
-        "reason": "按模型基准档位匹配",
-        "stats": {"samples": 0, "firstPassRate": 0.0, "finalPassRate": 0.0, "avgReworks": 0.0},
-    }
+    # Fine-grained taskType isolation so passes in gameplay_system never promote untested ui_hud
+    ledger: ModelExperienceLedger | None = None
+    if clean_model:
+        try:
+            ledger = ModelExperienceLedger(ledger_dir or _default_ledger_dir())
+        except Exception:
+            ledger = None
+    dim_res = _resolve_dimension_tier(
+        base_tier=base_tier,
+        model_id=clean_model,
+        dimension=dim,
+        ledger=ledger,
+        allow_auto_promote=allow_auto_promote,
+        task_type=domain,
+        provider=clean_provider,
+        engine=clean_engine,
+    )
     effective_tier = str(dim_res["tier"])
     spec = dict(_TIER_SPECS[effective_tier])
+    cap_mat = {d: info["tier"] for d, info in matrix.items()}
+    cap_mat[dim] = effective_tier
     spec.update(
         {
             "modelName": clean_model,
+            "provider": clean_provider,
+            "engine": clean_engine,
             "baseTier": base_tier,
             "domain": domain,
             "dimension": dim,
             "explorationProbe": bool(dim_res.get("explorationProbe")),
             "adjustmentReason": str(dim_res.get("reason") or "按模型基准档位匹配"),
             "ledgerStats": dim_res.get("stats") or {},
-            "capabilityMatrix": {d: info["tier"] for d, info in matrix.items()},
+            "capabilityMatrix": cap_mat,
         }
     )
     return spec
@@ -455,6 +508,12 @@ def record_turn_outcome_to_ledger(
     duration_sec: float,
     cost_usd: float = 0.0,
     ledger_dir: Path | None = None,
+    provider: str = "",
+    engine: str = "",
+    skill_ids: list[str] | None = None,
+    skill_mode: str = "",
+    experience_tokens: int = 0,
+    tool_tokens: int = 0,
 ) -> dict[str, Any] | None:
     """Persist real verified turn outcome into `ModelExperienceLedger` (never raises)."""
     clean_model = (model_name or "").strip()
@@ -473,6 +532,12 @@ def record_turn_outcome_to_ledger(
             rework_count=max(0, int(rework_count)),
             duration_sec=max(0.0, float(duration_sec)),
             cost_usd=max(0.0, float(cost_usd)),
+            provider=provider,
+            engine=engine,
+            skill_ids=skill_ids,
+            skill_mode=skill_mode,
+            experience_tokens=experience_tokens,
+            tool_tokens=tool_tokens,
         )
     except Exception:
         return None

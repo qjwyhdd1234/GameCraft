@@ -753,6 +753,7 @@ READ_ONLY_TOOL_NAMES: frozenset[str] = frozenset(
         "find_reference_art",
         "roblox_search_asset",
         "ask_user",
+        "read_skill_section",
     }
 )
 
@@ -777,6 +778,30 @@ STUDIO_TOOL_NAMES: frozenset[str] = frozenset(
         "qa_check_ui",
     }
 )
+
+_READ_SKILL_SECTION_SCHEMA: dict[str, Any] = {
+    "name": "read_skill_section",
+    "description": (
+        "按需读取本地专项经验 Skill 的指定章节、参数表或完整代码模板（配合精简 Skill 卡片延迟加载，"
+        "避免首轮把大段代码模板塞满上下文）。"
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "skill_id": {
+                "type": "string",
+                "description": "Skill ID 或文件名（如 audio_spatial_occlusion_reverb 或 modeling_vehicle_hard_surface）。",
+            },
+            "section": {
+                "type": "string",
+                "description": "要读取的章节：'1'..'5'、'code'（仅代码模板）、'full'（全文不含出处）或章节标题关键词。默认 'code'。",
+            },
+        },
+        "required": ["skill_id"],
+    },
+}
+
+TOOL_SCHEMAS.append(_READ_SKILL_SECTION_SCHEMA)
 
 from .creator_workbench_tools import (
     CREATOR_WORKBENCH_TOOL_NAMES,
@@ -861,14 +886,61 @@ _DOMAIN_EXCLUDED_TOOLS: dict[str, frozenset[str]] = {
 }
 
 
+_BATCH_MUTATION_TOOLS: frozenset[str] = frozenset(
+    {
+        "studio_apply_scene_patch",
+    }
+)
+
+_VERIFY_STAGE_EXCLUDED_TOOLS: frozenset[str] = frozenset(
+    {
+        "model_part_sculpt",
+        "blender_run",
+        "generate_concept_art",
+        "find_reference_art",
+        "roblox_open_cloud_upload_asset",
+        "roblox_open_cloud_invoke",
+        "roblox_insert_asset",
+        "desktop_ui_control",
+    }
+)
+
+_AUDIO_UI_EXCLUDED_WORKBENCH_TOOLS: frozenset[str] = frozenset(
+    {
+        "model_part_sculpt",
+        "blender_run",
+        "sculta_eval",
+        "inspect_glb",
+        "generate_concept_art",
+        "find_reference_art",
+        "desktop_ui_control",
+        "roblox_open_cloud_upload_asset",
+        "roblox_open_cloud_invoke",
+        "map_editor_action",
+        "asset_workbench_action",
+        "vfx_workbench_action",
+    }
+)
+
+
+def estimate_tool_schemas_tokens(schemas: list[dict[str, Any]]) -> int:
+    """Estimate approximate prompt tokens consumed by a list of tool schemas."""
+    if not schemas:
+        return 0
+    from .knowledge import estimate_tokens
+    return estimate_tokens(json.dumps(schemas, ensure_ascii=False))
+
+
 def get_tool_schemas(
     *,
     read_only: bool = False,
     allow_studio: bool = True,
     workflow_domain: str = "",
     micro_fast: bool = False,
+    strength_profile: dict[str, Any] | None = None,
+    task_stage: str = "",
 ) -> list[dict[str, Any]]:
-    """Return filtered tool schemas respecting read-only mode, Studio isolation, lane, and workflow domain."""
+    """Return filtered tool schemas respecting read-only mode, Studio isolation, lane, domain, strength, and stage."""
     if workflow_domain == "editor_plan" and read_only and not allow_studio:
         return []
     base = READ_ONLY_TOOL_SCHEMAS if read_only else TOOL_SCHEMAS
@@ -879,8 +951,20 @@ def get_tool_schemas(
         excluded.update(_MICRO_FAST_EXCLUDED_TOOLS)
     else:
         dom = (workflow_domain or "").strip().lower()
-        if dom and dom not in ("auto", "design_orchestration") and dom in _DOMAIN_EXCLUDED_TOOLS:
-            excluded.update(_DOMAIN_EXCLUDED_TOOLS[dom])
+        if dom and dom not in ("auto", "design_orchestration"):
+            if dom in _DOMAIN_EXCLUDED_TOOLS:
+                excluded.update(_DOMAIN_EXCLUDED_TOOLS[dom])
+            if dom in ("ui_hud", "audio_camera_feel", "gameplay_system", "debug_qa_opt"):
+                excluded.update(_AUDIO_UI_EXCLUDED_WORKBENCH_TOOLS)
+            elif dom == "lighting_atmosphere":
+                excluded.update({"model_part_sculpt", "blender_run", "sculta_eval", "inspect_glb", "asset_workbench_action"})
+    if strength_profile and isinstance(strength_profile, dict):
+        if strength_profile.get("allowBatchMutations") is False:
+            excluded.update(_BATCH_MUTATION_TOOLS)
+    stage_l = (task_stage or "").strip().lower()
+    if stage_l in ("verify", "audit", "qa", "inspect"):
+        excluded.update(_VERIFY_STAGE_EXCLUDED_TOOLS)
+    excluded.discard("read_skill_section")
     if not excluded:
         return list(base)
     return [t for t in base if t["name"] not in excluded]
@@ -2099,6 +2183,12 @@ class LocalToolExecutor:
                 "options": opts,
             }
             return {"ok": True, "awaitingUser": True, "decision": self.pending_decision}
+
+        if name == "read_skill_section":
+            from .knowledge import load_skill_section
+            sid = str(args.get("skill_id") or "").strip()
+            sec = str(args.get("section") or "code").strip()
+            return load_skill_section(sid, sec)
 
         if name in CREATOR_WORKBENCH_TOOL_NAMES:
             from ..config import APP_DATA_DIR as _CWT_DATA_DIR
