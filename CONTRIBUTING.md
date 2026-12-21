@@ -33,4 +33,4 @@
 
 ## License
 
-By submitting a contribution, you agree that it will be licensed under the **Apache License 2.0** (`LICENSE`).
+By submitting a contribution, you agree that it will be licensed under the **MIT + NO CLAUDE License (`MITNC-1.0` / `LicenseRef-MITNC-1.0`)** (`LICENSE`). Earlier releases published prior to the switch remain available under their original Apache License 2.0 terms.

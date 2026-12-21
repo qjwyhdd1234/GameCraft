@@ -2,9 +2,9 @@
 
 <p align="center"><a href="README.md">简体中文</a> &nbsp; / &nbsp; <strong>English</strong></p>
 
-<p align="center"><strong>GameCraft · An open-source desktop workspace for making games with AI</strong></p>
+<p align="center"><strong>GameCraft · A source-available desktop workspace for making games with AI</strong></p>
 
-<p align="center"><a href="https://github.com/qjwyhdd1234/GameCraft/releases/download/v0.10.3/GameCraft-0.10.3-win64.zip"><strong>Windows x64 ↓</strong></a> &nbsp; · &nbsp; <a href="https://github.com/qjwyhdd1234/GameCraft/releases/download/v0.10.3/GameCraft-0.10.3-macOS-arm64.dmg"><strong>macOS arm64 ↓</strong></a><br/><sub><a href="https://github.com/qjwyhdd1234/GameCraft/releases/tag/v0.10.3">v0.10.3</a> &nbsp; / &nbsp; <a href="https://github.com/qjwyhdd1234/GameCraft/releases/latest">Latest release</a> &nbsp; / &nbsp; <a href="LICENSE">Apache-2.0</a></sub></p>
+<p align="center"><a href="https://github.com/qjwyhdd1234/GameCraft/releases/download/v0.10.3/GameCraft-0.10.3-win64.zip"><strong>Windows x64 ↓</strong></a> &nbsp; · &nbsp; <a href="https://github.com/qjwyhdd1234/GameCraft/releases/download/v0.10.3/GameCraft-0.10.3-macOS-arm64.dmg"><strong>macOS arm64 ↓</strong></a><br/><sub><a href="https://github.com/qjwyhdd1234/GameCraft/releases/tag/v0.10.3">v0.10.3</a> &nbsp; / &nbsp; <a href="https://github.com/qjwyhdd1234/GameCraft/releases/latest">Latest release</a> &nbsp; / &nbsp; <a href="LICENSE">MITNC-1.0 (No Claude)</a></sub></p>
 
 > I want to make a game about finding your way through the rain at night. You can hear the camp before you can see it. When you finally light the fire, you realize you’ve been walking in circles.
 
@@ -163,4 +163,4 @@ Run `npm run typecheck` inside `frontend`. From the repository root, install the
 
 If a change misses the mark, tell us **what you wanted the player to experience, what you asked for, and what happened**. Include your version, platform, and reproduction steps so we can trace the issue to interpretation, execution, or verification.
 
-[Discuss workflows](https://github.com/qjwyhdd1234/GameCraft/discussions) · [Report an issue](https://github.com/qjwyhdd1234/GameCraft/issues/new/choose) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Changelog](CHANGELOG.md) · [Apache-2.0](LICENSE)
+[Discuss workflows](https://github.com/qjwyhdd1234/GameCraft/discussions) · [Report an issue](https://github.com/qjwyhdd1234/GameCraft/issues/new/choose) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Changelog](CHANGELOG.md) · [MITNC-1.0](LICENSE)

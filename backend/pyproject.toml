@@ -6,6 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "game-agent-studio"
 version = "0.10.3"
 description = "Local Game-Dev AI Agent Desktop Studio with Visual-to-3D Spatial Grounding for Roblox Studio, Blender 5.2, and Forma"
+license = "LicenseRef-MITNC-1.0"
 requires-python = ">=3.11"
 dependencies = [
     "fastapi>=0.115,<1",

@@ -2,9 +2,9 @@
 
 <p align="center"><strong>简体中文</strong> &nbsp; / &nbsp; <a href="README.en.md">English</a></p>
 
-<p align="center"><strong>GameCraft · 和 AI 一起做游戏的开源桌面工作台</strong></p>
+<p align="center"><strong>GameCraft · 和 AI 一起做游戏的源码可获取桌面工作台</strong></p>
 
-<p align="center"><a href="https://github.com/qjwyhdd1234/GameCraft/releases/download/v0.10.3/GameCraft-0.10.3-win64.zip"><strong>Windows x64 ↓</strong></a> &nbsp; · &nbsp; <a href="https://github.com/qjwyhdd1234/GameCraft/releases/download/v0.10.3/GameCraft-0.10.3-macOS-arm64.dmg"><strong>macOS arm64 ↓</strong></a><br/><sub><a href="https://github.com/qjwyhdd1234/GameCraft/releases/tag/v0.10.3">v0.10.3</a> &nbsp; / &nbsp; <a href="https://github.com/qjwyhdd1234/GameCraft/releases/latest">最新发布</a> &nbsp; / &nbsp; <a href="LICENSE">Apache-2.0</a></sub></p>
+<p align="center"><a href="https://github.com/qjwyhdd1234/GameCraft/releases/download/v0.10.3/GameCraft-0.10.3-win64.zip"><strong>Windows x64 ↓</strong></a> &nbsp; · &nbsp; <a href="https://github.com/qjwyhdd1234/GameCraft/releases/download/v0.10.3/GameCraft-0.10.3-macOS-arm64.dmg"><strong>macOS arm64 ↓</strong></a><br/><sub><a href="https://github.com/qjwyhdd1234/GameCraft/releases/tag/v0.10.3">v0.10.3</a> &nbsp; / &nbsp; <a href="https://github.com/qjwyhdd1234/GameCraft/releases/latest">最新发布</a> &nbsp; / &nbsp; <a href="LICENSE">MITNC-1.0（No Claude）</a></sub></p>
 
 > 我想做一个雨夜里找路的游戏。玩家一开始看不见营地，只能听见远处的声音。等他终于点着火，才发现自己刚才绕了一大圈。
 
@@ -163,4 +163,4 @@ python dreamcraft_entry.py
 
 如果一次修改偏离了你的想法，请告诉我们**原本想让玩家体验什么、你发出了什么指令、实际发生了什么**。附上版本、平台和可复现步骤，方便我们判断问题出在理解、执行还是结果检查。
 
-[讨论创作方法](https://github.com/qjwyhdd1234/GameCraft/discussions) · [报告问题](https://github.com/qjwyhdd1234/GameCraft/issues/new/choose) · [贡献指南](CONTRIBUTING.md) · [安全反馈](SECURITY.md) · [更新记录](CHANGELOG.md) · [Apache-2.0](LICENSE)
+[讨论创作方法](https://github.com/qjwyhdd1234/GameCraft/discussions) · [报告问题](https://github.com/qjwyhdd1234/GameCraft/issues/new/choose) · [贡献指南](CONTRIBUTING.md) · [安全反馈](SECURITY.md) · [更新记录](CHANGELOG.md) · [MITNC-1.0](LICENSE)
