@@ -502,10 +502,23 @@ class StudioBridge:
         res = await self.call_raw("execute_luau", args, timeout=timeout)
         decoded = decode_text_result(res)
         if getattr(res, "isError", False):
-            if isinstance(decoded, str) and not decoded.startswith("[Luau Error]"):
-                return f"[Luau Error] {decoded}"
+            if isinstance(decoded, str):
+                return decoded if decoded.startswith("[Luau Error]") else f"[Luau Error] {decoded}"
             if decoded is None:
                 return "[Luau Error] StudioMCP execute_luau returned isError=true"
+            if isinstance(decoded, dict):
+                err_detail = str(
+                    decoded.get("error")
+                    or decoded.get("message")
+                    or json.dumps(decoded, ensure_ascii=False)
+                )
+                return {
+                    "ok": False,
+                    "isError": True,
+                    "error": err_detail if err_detail.startswith("[Luau Error]") else f"[Luau Error] {err_detail}",
+                    "raw": decoded,
+                }
+            return f"[Luau Error] {decoded}"
         return decoded
 
     async def capture_edit_viewport(self) -> bytes:
@@ -731,6 +744,9 @@ def decode_text_result(result: Any) -> Any:
         parsed = json.loads(joined)
         # StudioMCP execute_luau sometimes wraps return string inside {"output": "..."} or {"result": "..."}
         if isinstance(parsed, dict):
+            # Preserve explicit outer error envelopes instead of unwrapping an inner {"ok": true}
+            if parsed.get("ok") is False or parsed.get("isError") is True:
+                return parsed
             for key in ("result", "output", "return_value"):
                 val = parsed.get(key)
                 if isinstance(val, str) and val.strip().startswith(("{", "[")):
@@ -740,11 +756,19 @@ def decode_text_result(result: Any) -> Any:
                         pass
         return parsed
     except ValueError:
-        # Handle trailing/leading log lines around a JSON marker if present.
-        m = re.search(r"@@GAS_JSON@@(.*)@@END_GAS_JSON@@", joined, flags=re.DOTALL)
-        if m:
-            try:
-                return json.loads(m.group(1).strip())
-            except ValueError:
-                pass
+        # Handle trailing/leading log lines or multiple JSON markers non-greedily (prefer last valid marker block).
+        if "@@GAS_JSON@@" in joined and "@@END_GAS_JSON@@" in joined:
+            search_end = len(joined)
+            while True:
+                start_tag = joined.rfind("@@GAS_JSON@@", 0, search_end)
+                if start_tag == -1:
+                    break
+                start = start_tag + len("@@GAS_JSON@@")
+                end = joined.find("@@END_GAS_JSON@@", start)
+                if end != -1:
+                    try:
+                        return json.loads(joined[start:end].strip())
+                    except ValueError:
+                        pass
+                search_end = start_tag
         return joined

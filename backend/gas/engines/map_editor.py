@@ -858,24 +858,81 @@ class MapEditorEngine:
         self.library = AssetLibraryStore(self.data_dir)
         self._state = self._load()
 
+    @staticmethod
+    def _backfill_legacy_op_seq(raw: dict[str, Any]) -> None:
+        batches = [b for b in (raw.get("batches") or []) if isinstance(b, dict)]
+        terrains = [t for t in (raw.get("terrainHistory") or []) if isinstance(t, dict)]
+
+        def _has_seq(item: dict[str, Any]) -> bool:
+            v = item.get("opSeq")
+            return isinstance(v, int) and not isinstance(v, bool) and v > 0
+
+        legacy: list[tuple[int, int, int, dict[str, Any]]] = []
+        for idx, b in enumerate(batches):
+            if not _has_seq(b):
+                legacy.append((int(b.get("createdAt") or 0), 0, idx, b))
+        for idx, t in enumerate(terrains):
+            if not _has_seq(t):
+                legacy.append((int(t.get("createdAt") or 0), 1, idx, t))
+
+        if legacy:
+            legacy.sort(key=lambda row: (row[0], row[1], row[2]))
+            shift = len(legacy)
+            for item in batches + terrains:
+                if _has_seq(item):
+                    item["opSeq"] = int(item["opSeq"]) + shift
+            for seq_num, (_ts, _kind, _idx, item) in enumerate(legacy, start=1):
+                item["opSeq"] = seq_num
+
+        max_seq = int(raw.get("opSeqCounter") or 0)
+        for item in batches + terrains:
+            if _has_seq(item):
+                max_seq = max(max_seq, int(item["opSeq"]))
+        raw["opSeqCounter"] = max_seq
+
     def _load(self) -> dict[str, Any]:
         if self.path.exists():
             try:
                 raw = json.loads(self.path.read_text(encoding="utf-8"))
                 if isinstance(raw, dict):
-                    for k, v in (("lockedObjects", {}), ("layers", ["default", "structures", "lighting", "foliage", "props"]), ("layerSettings", {}), ("groups", {}), ("roadCorridors", []), ("batches", []), ("terrainHistory", []), ("activeAtmosphere", None), ("redoStack", [])):
+                    for k, v in (("lockedObjects", {}), ("layers", ["default", "structures", "lighting", "foliage", "props"]), ("layerSettings", {}), ("groups", {}), ("roadCorridors", []), ("batches", []), ("terrainHistory", []), ("activeAtmosphere", None), ("redoStack", []), ("opSeqCounter", 0)):
                         raw.setdefault(k, v)
+                    self._backfill_legacy_op_seq(raw)
                     return raw
             except Exception:
                 pass
-        return {"version": 1, "lockedObjects": {}, "layers": ["default", "structures", "lighting", "foliage", "props"], "layerSettings": {}, "groups": {}, "roadCorridors": [], "batches": [], "terrainHistory": [], "activeAtmosphere": None, "redoStack": []}
+        return {"version": 1, "lockedObjects": {}, "layers": ["default", "structures", "lighting", "foliage", "props"], "layerSettings": {}, "groups": {}, "roadCorridors": [], "batches": [], "terrainHistory": [], "activeAtmosphere": None, "redoStack": [], "opSeqCounter": 0}
+
+    def _next_op_seq(self) -> int:
+        cur = int(self._state.get("opSeqCounter") or 0)
+        for b in self._state.get("batches") or []:
+            if isinstance(b, dict):
+                cur = max(cur, int(b.get("opSeq") or 0))
+        for t in self._state.get("terrainHistory") or []:
+            if isinstance(t, dict):
+                cur = max(cur, int(t.get("opSeq") or 0))
+        cur += 1
+        self._state["opSeqCounter"] = cur
+        return cur
 
     def _save(self) -> None:
         self._state["batches"] = self._state["batches"][-self.max_batches:]
         _atomic_write_json(self.path, self._state)
 
-    def snapshot_state(self) -> dict[str, Any]:
+    def snapshot_state(self, project_id: str = "") -> dict[str, Any]:
         self._state = self._load()
+        pid = str(project_id or "").strip()
+        batches_src = self._state["batches"]
+        terrain_src = self._state.get("terrainHistory") or []
+        if pid:
+            batches_src = [
+                b for b in batches_src
+                if str(b.get("projectId") or (b.get("meta") or {}).get("projectId") or "") in ("", pid)
+            ]
+            terrain_src = [
+                t for t in terrain_src
+                if str(t.get("projectId") or "") in ("", pid)
+            ]
         return {
             "layers": list(self._state["layers"]),
             "layerSettings": dict(self._state.get("layerSettings") or {}),
@@ -884,11 +941,11 @@ class MapEditorEngine:
             "roadCorridors": list(self._state["roadCorridors"]),
             "batches": [
                 {k: v for k, v in b.items() if k not in ("frozenItems", "frozenAssetDefs", "frozenInstances")}
-                for b in reversed(self._state["batches"][-20:])
+                for b in reversed(batches_src[-20:])
             ],
             "terrainHistory": [
                 {k: v for k, v in t.items() if k != "voxelSnapshot"}
-                for t in reversed((self._state.get("terrainHistory") or [])[-20:])
+                for t in reversed(terrain_src[-20:])
             ],
             "activeAtmosphere": self._state.get("activeAtmosphere"),
             "redoCount": len(self._state.get("redoStack") or []),
@@ -1040,6 +1097,8 @@ class MapEditorEngine:
                 return {"ok": False, "status": "unverified", "error": "种植回执不一致，请检查实机。"}
         rb = await bridge.execute_luau(build_read_map_objects_luau(oids), studio_id=sid, timeout=12.0)
         objs_map = rb.get("objects") if isinstance(rb, dict) and rb.get("ok") else None
+        if objs_map == []:  # HttpService encodes an empty Lua table as an array.
+            objs_map = {}
         if not isinstance(objs_map, dict):
             return {"ok": False, "status": "unverified", "error": "实机回读未完成，可能已经写入，请先核对现场。"}
         missing = []
@@ -1068,6 +1127,7 @@ class MapEditorEngine:
             "createdAt": int(time.time()),
         }
         self._state = self._load()
+        batch["opSeq"] = self._next_op_seq()
         self._state["batches"].append(batch)
         self._save()
         return {"ok": True, "batchId": batch["batchId"], "count": len(oids), "blocked": len(planned) - len(oids), "objects": [objs_map[oid] for oid in oids], "batch": batch}
@@ -1437,16 +1497,43 @@ def build_write_terrain_voxels_luau(snapshot: dict[str, Any]) -> str:
     )
 
 
+def _escape_luau_literal(val: Any) -> str:
+    """Safely quote a Python string as a valid Luau double-quoted string literal."""
+    s = "" if val is None else str(val)
+    out: list[str] = ['"']
+    for ch in s:
+        code = ord(ch)
+        if ch == "\\":
+            out.append("\\\\")
+        elif ch == '"':
+            out.append('\\"')
+        elif ch == "\n":
+            out.append("\\n")
+        elif ch == "\r":
+            out.append("\\r")
+        elif ch == "\t":
+            out.append("\\t")
+        elif code < 32 or code == 127:
+            out.append(f"\\{code:03d}")
+        else:
+            out.append(ch)
+    out.append('"')
+    return "".join(out)
+
+
 def build_terrain_sculpt_luau(op_spec: dict[str, Any], *, revert: bool = False) -> str:
     """Generate Roblox Studio Terrain sculpt Luau for raise/lower/flatten/smooth/paint_biome/carve_path."""
-    op = str(op_spec.get("op") or "raise")
+    op = str(op_spec.get("op") or "raise").strip().lower()
+    if op not in VALID_TERRAIN_OPS:
+        raise ValueError(f"invalid terrain op: {op_spec.get('op')!r}")
     c = op_spec.get("center") or [0.0, 0.0, 0.0]
     cx, cy, cz = float(c[0]), float(c[1]), float(c[2])
     radius = max(2.0, min(200.0, float(op_spec.get("radius") or 16.0)))
     height = float(op_spec.get("height") or 8.0)
-    mat = str(op_spec.get("material") or "Grass")
+    raw_mat = op_spec.get("material")
+    mat = "Grass" if raw_mat is None or raw_mat == "" else str(raw_mat)
     if mat not in VALID_TERRAIN_MATERIALS:
-        mat = "Grass"
+        raise ValueError(f"invalid terrain material: {raw_mat!r}")
     orig_op = op
     if revert:
         if op_spec.get("voxelSnapshot"):
@@ -1458,8 +1545,13 @@ def build_terrain_sculpt_luau(op_spec: dict[str, Any], *, revert: bool = False) 
         elif op == "lower":
             op = "raise"
         elif op == "paint_biome":
-            mat = str(op_spec.get("previousMaterial") or "Grass")
+            raw_prev = op_spec.get("previousMaterial")
+            mat = "Grass" if raw_prev is None or raw_prev == "" else str(raw_prev)
+            if mat not in VALID_TERRAIN_MATERIALS:
+                raise ValueError(f"invalid previousMaterial: {raw_prev!r}")
 
+    mat_lit = _escape_luau_literal(mat)
+    op_lit = _escape_luau_literal(op)
     hdr = 'local HttpService = game:GetService("HttpService")\nlocal Terrain = workspace.Terrain\n'
     if op == "carve_path":
         pts = op_spec.get("points") or [[cx - radius, cz], [cx + radius, cz]]
@@ -1497,7 +1589,7 @@ def build_terrain_sculpt_luau(op_spec: dict[str, Any], *, revert: bool = False) 
             + f"local r = Region3.new(Vector3.new({cx-radius:.2f}, {cy-12:.2f}, {cz-radius:.2f}), Vector3.new({cx+radius:.2f}, {cy+12:.2f}, {cz+radius:.2f})):ExpandToGrid(4)\n"
             + f"Terrain:ReplaceMaterial(r, 4, Enum.Material.Grass, Enum.Material.{mat})\n"
             + f"Terrain:ReplaceMaterial(r, 4, Enum.Material.Ground, Enum.Material.{mat})\n"
-            + f'return "@@GAS_JSON@@" .. HttpService:JSONEncode({{ok = true, op = "paint_biome", material = "{mat}"}}) .. "@@END_GAS_JSON@@"\n'
+            + f'return "@@GAS_JSON@@" .. HttpService:JSONEncode({{ok = true, op = "paint_biome", material = {mat_lit}}}) .. "@@END_GAS_JSON@@"\n'
         )
     if op == "smooth":
         return (
@@ -1529,7 +1621,7 @@ def build_terrain_sculpt_luau(op_spec: dict[str, Any], *, revert: bool = False) 
     return (
         hdr
         + f"Terrain:FillBall(Vector3.new({cx:.2f}, {target_y:.2f}, {cz:.2f}), {radius:.2f}, Enum.Material.{mat})\n"
-        + f'return "@@GAS_JSON@@" .. HttpService:JSONEncode({{ok = true, op = "{op}", material = "{mat}"}}) .. "@@END_GAS_JSON@@"\n'
+        + f'return "@@GAS_JSON@@" .. HttpService:JSONEncode({{ok = true, op = {op_lit}, material = {mat_lit}}}) .. "@@END_GAS_JSON@@"\n'
     )
 
 
@@ -1539,6 +1631,7 @@ def build_apply_atmosphere_luau(preset: dict[str, Any]) -> str:
     oamb = preset.get("outdoorAmbient") or [135, 150, 170]
     fc = preset.get("fogColor") or [196, 218, 240]
     gs = "true" if preset.get("globalShadows", True) else "false"
+    preset_id_lit = _escape_luau_literal(str(preset.get("id", "custom")))
     return (
         'local HttpService = game:GetService("HttpService")\n'
         'local Lighting = game:GetService("Lighting")\n'
@@ -1551,7 +1644,7 @@ def build_apply_atmosphere_luau(preset: dict[str, Any]) -> str:
         'local atmo = Lighting:FindFirstChildOfClass("Atmosphere") or Instance.new("Atmosphere", Lighting)\n'
         f"atmo.Density = {float(preset.get('fogDensity', 0.25)):.3f}\n"
         f"atmo.Color = Color3.fromRGB({int(fc[0])}, {int(fc[1])}, {int(fc[2])})\n"
-        f'return "@@GAS_JSON@@" .. HttpService:JSONEncode({{ok = true, preset = "{preset.get("id", "custom")}"}}) .. "@@END_GAS_JSON@@"\n'
+        f'return "@@GAS_JSON@@" .. HttpService:JSONEncode({{ok = true, preset = {preset_id_lit}}}) .. "@@END_GAS_JSON@@"\n'
     )
 
 
@@ -1575,7 +1668,7 @@ def _validate_terrain_voxel_snapshot(
     if not isinstance(snap_res, dict) or snap_res.get("ok") is not True:
         return False, str((snap_res or {}).get("error") or "snapshot_not_ok")
     res_val = snap_res.get("resolution")
-    if res_val is None or int(res_val) != 4:
+    if not isinstance(res_val, int) or isinstance(res_val, bool) or res_val != 4:
         return False, f"invalid_resolution:{res_val}"
     rmin = snap_res.get("min")
     rmax = snap_res.get("max")
@@ -1642,6 +1735,7 @@ async def _map_engine_sculpt_terrain(
     points: list[list[float]] | None = None,
     width: float = 10.0,
     label: str = "",
+    project_id: str = "",
 ) -> dict[str, Any]:
     op_l = (op or "raise").strip().lower()
     if op_l not in VALID_TERRAIN_OPS:
@@ -1658,6 +1752,7 @@ async def _map_engine_sculpt_terrain(
         "points": points or [],
         "width": float(width),
         "label": label or f"地形{op_l}",
+        "projectId": str(project_id or ""),
         "status": "planned_offline",
         "studioApplied": False,
         "studioId": "",
@@ -1678,6 +1773,7 @@ async def _map_engine_sculpt_terrain(
                 rec["reversible"] = False
                 rec["studioApplied"] = False
                 self._state = self._load()
+                rec["opSeq"] = self._next_op_seq()
                 self._state.setdefault("terrainHistory", []).append(rec)
                 self._save()
                 return {
@@ -1717,6 +1813,7 @@ async def _map_engine_sculpt_terrain(
                 rec["studioApplied"] = False
                 rec.pop("voxelSnapshot", None)
                 self._state = self._load()
+                rec["opSeq"] = self._next_op_seq()
                 self._state.setdefault("terrainHistory", []).append(rec)
                 self._save()
                 return {
@@ -1742,12 +1839,14 @@ async def _map_engine_sculpt_terrain(
                 rec["studioApplied"] = False
                 err_msg = str((res or {}).get("error") or "实机地形雕刻响应异常")
                 self._state = self._load()
+                rec["opSeq"] = self._next_op_seq()
                 self._state.setdefault("terrainHistory", []).append(rec)
                 self._save()
                 return {"ok": False, "error": err_msg, "terrainOp": rec, "studioApplied": False, "luau": luau}
         else:
             rec["status"] = "planned_offline"
     self._state = self._load()
+    rec["opSeq"] = self._next_op_seq()
     self._state.setdefault("terrainHistory", []).append(rec)
     self._save()
     public_rec = {k: v for k, v in rec.items() if k != "voxelSnapshot"}
@@ -1774,14 +1873,34 @@ async def _map_engine_undo_terrain(
     self: MapEditorEngine,
     bridge: Any,
     op_id: str | None = None,
+    *,
+    project_id: str = "",
 ) -> dict[str, Any]:
     self._state = self._load()
     hist = self._state.setdefault("terrainHistory", [])
+    pid = str(project_id or "").strip()
     target = None
     target_idx = -1
     for idx in range(len(hist) - 1, -1, -1):
         item = hist[idx]
-        if item.get("status") != "undone" and (not op_id or item.get("opId") == op_id):
+        if item.get("status") == "undone":
+            continue
+        if op_id:
+            if item.get("opId") == op_id:
+                item_pid = str(item.get("projectId") or "").strip()
+                if pid and item_pid and item_pid != pid:
+                    return {
+                        "ok": False,
+                        "opId": op_id,
+                        "studioApplied": False,
+                        "error": "project_mismatch",
+                    }
+                target = item
+                target_idx = idx
+                break
+        else:
+            if pid and str(item.get("projectId") or "").strip() != pid:
+                continue
             target = item
             target_idx = idx
             break
@@ -2111,6 +2230,8 @@ async def _map_engine_redo_last_batch(self: MapEditorEngine, bridge: Any) -> dic
         oids = [str(p["objectId"]) for p in placements]
         rb = await bridge.execute_luau(build_read_map_objects_luau(oids), studio_id=sid, timeout=12.0)
         objs_map = rb.get("objects") if isinstance(rb, dict) and rb.get("ok") else None
+        if objs_map == []:  # HttpService encodes an empty Lua table as an array.
+            objs_map = {}
         if not isinstance(objs_map, dict) or any(oid not in objs_map for oid in oids):
             return {"ok": False, "batchId": bid, "status": "unverified", "error": "重做后实机回读未通过，已保留重做记录。", "studioApplied": False}
         committed = b.setdefault("committedObjects", {})

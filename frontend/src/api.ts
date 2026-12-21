@@ -55,6 +55,35 @@ export interface ReqControl {
   opId?: string;
 }
 
+export function getLocalAuthToken(): string {
+  if (typeof document === "undefined") return "";
+  try {
+    const meta = document.querySelector('meta[name="gc-auth-token"]')?.getAttribute("content");
+    if (meta && meta.trim()) return meta.trim();
+  } catch {}
+  try {
+    const match = document.cookie.match(/(?:^|;\s*)gc_token=([^;]+)/);
+    if (match && match[1]) return decodeURIComponent(match[1]).trim();
+  } catch {}
+  return "";
+}
+
+export function withWsAuthToken(url: string): string {
+  const token = getLocalAuthToken();
+  if (!token) return url;
+  if (/[?&]token=/.test(url)) return url;
+  const sep = url.includes("?") ? "&" : "?";
+  return `${url}${sep}token=${encodeURIComponent(token)}`;
+}
+
+export function getAuthHeaders(extra?: Record<string, string>): Record<string, string> {
+  const token = getLocalAuthToken();
+  return {
+    ...(token ? { "X-GameCraft-Token": token } : {}),
+    ...(extra || {}),
+  };
+}
+
 export class CancelableOp {
   readonly id: string;
   readonly label: string;
@@ -92,7 +121,10 @@ export class CancelableOp {
       this.ac.abort();
     } catch {}
     if (this._started && !this._finished) {
-      fetch(`/api/ops/${encodeURIComponent(this.id)}/cancel`, { method: "POST" }).catch(() => {});
+      fetch(`/api/ops/${encodeURIComponent(this.id)}/cancel`, {
+        method: "POST",
+        headers: getAuthHeaders(),
+      }).catch(() => {});
     }
   }
 }
@@ -110,9 +142,11 @@ function withCtrl(ctrl?: ReqControl): RequestInit & { opId?: string } {
 
 async function req<T>(url: string, init?: RequestInit & { opId?: string; timeoutMs?: number }): Promise<T> {
   const { opId, timeoutMs, ...rest } = init || {};
+  const token = getLocalAuthToken();
   const headers: Record<string, string> = {
     ...(rest.body !== undefined ? { "Content-Type": "application/json" } : {}),
     ...(opId ? { "X-Dreamcraft-Op-Id": opId } : {}),
+    ...(token ? { "X-GameCraft-Token": token } : {}),
     ...((rest.headers as Record<string, string>) || {}),
   };
   let timer: number | null = null;
@@ -537,8 +571,8 @@ export const api = {
       body: JSON.stringify(payload),
       ...withCtrl(ctrl),
     }),
-  restoreCheckpoint: (checkpointId: string, payload: { project_id?: string; restore_place?: boolean } = {}, ctrl?: ReqControl) =>
-    req<{ ok: boolean; checkpoint: WorkflowCheckpoint; restoredFiles: string[]; notes: string[] }>(
+  restoreCheckpoint: (checkpointId: string, payload: { project_id?: string; restore_place?: boolean; confirm_legacy?: boolean } = {}, ctrl?: ReqControl) =>
+    req<{ ok: boolean; error?: string; checkpoint: WorkflowCheckpoint; restoredFiles: string[]; notes: string[] }>(
       `/api/checkpoints/${encodeURIComponent(checkpointId)}/restore`,
       { method: "POST", body: JSON.stringify(payload), ...withCtrl(ctrl) }
     ),
@@ -983,4 +1017,28 @@ export const api = {
       body: JSON.stringify({ projectId, title }),
     }),
   getToolchainStatus: () => req<Record<string, any>>("/api/toolchain/status"),
+  submitM4CreativeCardDecision: (
+    projectId: string,
+    body: {
+      decision: "keep" | "update" | "branch";
+      proposalSummary?: string;
+      conflicts?: string[];
+      updatedCard?: any;
+      branchName?: string;
+    }
+  ) =>
+    req<{
+      ok: boolean;
+      error?: string;
+      decision?: string;
+      decisionRecord?: any;
+      card?: any;
+      branch?: any;
+      branchProjectId?: string;
+      message?: string;
+      note?: string;
+    }>(`/api/m4/creative-card/${encodeURIComponent(projectId)}/decision`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
 };

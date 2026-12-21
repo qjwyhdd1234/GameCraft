@@ -3,6 +3,7 @@ import { flushSync } from "react-dom";
 import { Boxes, ChevronDown, Keyboard, Layers, Map as MapIcon, PanelLeft, Play, Pause, RefreshCw, Send, Sparkles, UserRound, X } from "lucide-react";
 import { EntityInspector, type DraftPreview } from "./EntityInspector";
 import { DEMO_LANTERN_PARTS, DEMO_TREE_PARTS, RenderStage3D, type EntityStageState, type StagePart, type StageSocket, type VfxStageState } from "./RenderStage3D";
+import { api, getAuthHeaders } from "../api";
 import { COLOR_PALETTES, PROP_PRESETS, applyColorPaletteToParts, generateParametricProp, type PaletteId, type PropPresetId } from "./parametricProps";
 
 export type WorkbenchTab = "entity" | "map" | "playable" | "workbench" | "vfx" | "multi" | "m4";
@@ -29,7 +30,10 @@ export const viewActions = new Set([
 ]);
 
 async function apiJson(url: string, init?: RequestInit): Promise<any> {
-  const res = await fetch(url, { headers: { "Content-Type": "application/json", ...(init?.headers || {}) }, ...init });
+  const res = await fetch(url, {
+    ...init,
+    headers: getAuthHeaders({ "Content-Type": "application/json", ...((init?.headers as Record<string, string>) || {}) }),
+  });
   const data = await res.json();
   if (!res.ok) throw Error(data.detail || data.error || "请求失败");
   return data;
@@ -48,11 +52,13 @@ export const CreatorWorkbenchPane: React.FC<{
   onTabChange: (tab: WorkbenchTab) => void;
   onSendCommand?: (text: string) => Promise<string>;
   agentRef: React.RefObject<StageAgent | null>;
+  workbenchActionRef?: React.RefObject<((action: string, payload: Record<string, any>) => Promise<Record<string, any>>) | null>;
   agentJob?: { title: string; stage: string };
   commandEvent?: { seq: number; action: string; payload: Record<string, any> } | null;
   onClose: () => void;
-}> = ({ tab, project, session, pick, connected, live, splitLive, onToggleSplitLive, onLive, onTabChange, onSendCommand, commandEvent, onClose, agentRef, agentJob }) => {
+}> = ({ tab, project, session, pick, connected, live, splitLive, onToggleSplitLive, onLive, onTabChange, onSendCommand, commandEvent, onClose, agentRef, workbenchActionRef, agentJob }) => {
   const [statusMsg, setStatusMsg] = useState("");
+  const [localStageCmd, setLocalStageCmd] = useState<{ seq: number; action: string; payload: Record<string, any> } | null>(null);
   const [lastJson, setLastJson] = useState("");
   const [showManualPanels, setShowManualPanels] = useState(true);
   const [showCmdBar, setShowCmdBar] = useState(false);
@@ -82,7 +88,7 @@ export const CreatorWorkbenchPane: React.FC<{
   const [replaceScope, setReplaceScope] = useState<"instance_only" | "selected_references">("instance_only");
   const [stageParts, setStageParts] = useState<StagePart[]>(DEMO_TREE_PARTS);
   const [stageSockets, setStageSockets] = useState<StageSocket[]>([{ name: "lantern_flame", offset: [0, 5.2, 0] }]);
-  type LoadedTargetInfo = { objectId: string; path: string; name: string; className: string; isSingleMesh: boolean; partCount: number; totalPartCount?: number; truncated?: boolean; hasDuplicateNames?: boolean; pivot?: number[] } | null;
+  type LoadedTargetInfo = { objectId: string; path: string; name: string; className: string; isSingleMesh: boolean; partCount: number; totalPartCount?: number; truncated?: boolean; hasDuplicateNames?: boolean; pivot?: number[]; baselineVersionId?: string; studioId?: string } | null;
   type ModelUndoSnapshot = {
     parts: StagePart[];
     sockets: StageSocket[];
@@ -151,9 +157,107 @@ export const CreatorWorkbenchPane: React.FC<{
     targetObjectId: null,
     revision: 0,
   });
+  const stagePartsRef = useRef<StagePart[]>(stageParts);
+  const stageSocketsRef = useRef<StageSocket[]>(stageSockets);
+  const selectedPartNameRef = useRef<string>(selectedPartName);
+  const stageTitleRef = useRef<string>(stageTitle);
+  const loadedTargetRef = useRef<LoadedTargetInfo>(loadedTarget);
+  const editingCtxRef = useRef<EditingContext>(editingCtx);
+  const targetIdsRef = useRef<string>(targetIds);
+  const scaleXYZRef = useRef<[number, number, number]>(scaleXYZ);
+  const tintHexRef = useRef<string>(tintHex);
+  const activePropPresetRef = useRef<PropPresetId | "">(activePropPreset);
+  const propParamsRef = useRef<Record<string, number>>(propParams);
+  const treeDraftIdRef = useRef<string>("");
+  const modelUndoStackRef = useRef<ModelUndoSnapshot[]>(modelUndoStack);
+  const modelRedoStackRef = useRef<ModelUndoSnapshot[]>(modelRedoStack);
+  const previousRef = useRef(previous);
+
+  useEffect(() => { stagePartsRef.current = stageParts; }, [stageParts]);
+  useEffect(() => { stageSocketsRef.current = stageSockets; }, [stageSockets]);
+  useEffect(() => { selectedPartNameRef.current = selectedPartName; }, [selectedPartName]);
+  useEffect(() => { stageTitleRef.current = stageTitle; }, [stageTitle]);
+  useEffect(() => { loadedTargetRef.current = loadedTarget; }, [loadedTarget]);
+  useEffect(() => { editingCtxRef.current = editingCtx; }, [editingCtx]);
+  useEffect(() => { targetIdsRef.current = targetIds; }, [targetIds]);
+  useEffect(() => { scaleXYZRef.current = scaleXYZ; }, [scaleXYZ]);
+  useEffect(() => { tintHexRef.current = tintHex; }, [tintHex]);
+  useEffect(() => { activePropPresetRef.current = activePropPreset; }, [activePropPreset]);
+  useEffect(() => { propParamsRef.current = propParams; }, [propParams]);
+  useEffect(() => { modelUndoStackRef.current = modelUndoStack; }, [modelUndoStack]);
+  useEffect(() => { modelRedoStackRef.current = modelRedoStack; }, [modelRedoStack]);
+  useEffect(() => { previousRef.current = previous; }, [previous]);
+
+  const setStagePartsSync = useCallback((next: StagePart[]) => {
+    stagePartsRef.current = next;
+    setStageParts(next);
+  }, []);
+  const setStageSocketsSync = useCallback((next: StageSocket[]) => {
+    stageSocketsRef.current = next;
+    setStageSockets(next);
+  }, []);
+  const setSelectedPartNameSync = useCallback((next: string | ((cur: string) => string)) => {
+    const resolved = typeof next === "function" ? next(selectedPartNameRef.current) : next;
+    selectedPartNameRef.current = resolved;
+    setSelectedPartName(resolved);
+  }, []);
+  const setStageTitleSync = useCallback((next: string) => {
+    stageTitleRef.current = next;
+    setStageTitle(next);
+  }, []);
+  const setLoadedTargetSync = useCallback((next: LoadedTargetInfo | ((prev: LoadedTargetInfo) => LoadedTargetInfo)) => {
+    const resolved = typeof next === "function" ? next(loadedTargetRef.current) : next;
+    loadedTargetRef.current = resolved;
+    setLoadedTarget(resolved);
+  }, []);
+  const setTargetIdsSync = useCallback((next: string) => {
+    targetIdsRef.current = next;
+    setTargetIds(next);
+  }, []);
+  const setScaleXYZSync = useCallback((next: [number, number, number]) => {
+    scaleXYZRef.current = next;
+    setScaleXYZ(next);
+  }, []);
+  const setTintHexSync = useCallback((next: string) => {
+    tintHexRef.current = next;
+    setTintHex(next);
+  }, []);
+  const setActivePropPresetSync = useCallback((next: PropPresetId | "") => {
+    activePropPresetRef.current = next;
+    setActivePropPreset(next);
+  }, []);
+  const setPropParamsSync = useCallback((next: Record<string, number>) => {
+    propParamsRef.current = next;
+    setPropParams(next);
+  }, []);
+  const setTreeDraftIdSync = useCallback((next: string) => {
+    treeDraftIdRef.current = next;
+    setTreeDraftId(next);
+  }, []);
+  const setModelUndoStackSync = useCallback((next: ModelUndoSnapshot[] | ((prev: ModelUndoSnapshot[]) => ModelUndoSnapshot[])) => {
+    const resolved = typeof next === "function" ? next(modelUndoStackRef.current) : next;
+    modelUndoStackRef.current = resolved;
+    setModelUndoStack(resolved);
+  }, []);
+  const setModelRedoStackSync = useCallback((next: ModelUndoSnapshot[] | ((prev: ModelUndoSnapshot[]) => ModelUndoSnapshot[])) => {
+    const resolved = typeof next === "function" ? next(modelRedoStackRef.current) : next;
+    modelRedoStackRef.current = resolved;
+    setModelRedoStack(resolved);
+  }, []);
+  const setPreviousSync = useCallback((next: typeof previous | ((prev: typeof previous) => typeof previous)) => {
+    const resolved = typeof next === "function" ? next(previousRef.current) : next;
+    previousRef.current = resolved;
+    setPrevious(resolved);
+  }, []);
+  const setEditingCtxSync = useCallback((next: EditingContext | ((prev: EditingContext) => EditingContext)) => {
+    const resolved = typeof next === "function" ? next(editingCtxRef.current) : next;
+    editingCtxRef.current = resolved;
+    setEditingCtx(resolved);
+  }, []);
+
   const bumpEditingContext = useCallback((patch: Partial<EditingContext>) => {
     const nextRev = ++editingRevisionRef.current;
-    setEditingCtx((prev) => ({
+    setEditingCtxSync((prev) => ({
       ...prev,
       projectId: project,
       sessionId: session || "",
@@ -162,7 +266,7 @@ export const CreatorWorkbenchPane: React.FC<{
       revision: nextRev,
     }));
     return nextRev;
-  }, [project, session, tab]);
+  }, [project, session, tab, setEditingCtxSync]);
   const [treePresets, setTreePresets] = useState<Array<{ id: string; label: string }>>([
     { id: "pine", label: "古松" },
     { id: "oak", label: "橡树" },
@@ -173,6 +277,7 @@ export const CreatorWorkbenchPane: React.FC<{
     { id: "winter_dead", label: "冬树" },
   ]);
   const [treeDraftId, setTreeDraftId] = useState<string>("");
+  useEffect(() => { treeDraftIdRef.current = treeDraftId; }, [treeDraftId]);
   const [treeRecipe, setTreeRecipe] = useState<Record<string, any>>({
     species: "pine", trunkHeight: 9.5, trunkRadius: 0.48, trunkCurve: 0.18,
     branchStartRatio: 0.38, branchAngleDeg: 58, canopySpread: 1.05, canopyDensity: 1.0,
@@ -198,15 +303,18 @@ export const CreatorWorkbenchPane: React.FC<{
   }, []);
   useEffect(() => {
     bumpEditingContext({ source: "demo", activeDraftId: null, draftVersionId: null, targetObjectId: null });
-    setLoadedTarget(null);
-    setTargetIds("");
-    setTreeDraftId("");
+    setLoadedTargetSync(null);
+    setTargetIdsSync("");
+    setTreeDraftIdSync("");
     setLoadError("");
-    setSelectedPartName("");
-    setPrevious(null);
-    setModelUndoStack([]);
-    setModelRedoStack([]);
+    setSelectedPartNameSync("");
+    setPreviousSync(null);
+    setModelUndoStackSync([]);
+    setModelRedoStackSync([]);
     setTargetReplacements({});
+    setM4DecisionNote("");
+    setM4DecisionError("");
+    setM4DecisionBusy("");
   }, [project, session]);
   const loadId = useRef(0);
   const revision = React.useMemo(() => crypto.randomUUID(), [tab, project, session, stageParts, selectedPartName, stageTitle, loadedTarget, stageSockets, scaleXYZ, tintHex, pick?.path, loadingModel, loadError]);
@@ -258,20 +366,20 @@ export const CreatorWorkbenchPane: React.FC<{
         jobId: applyJobId,
       };
       flushSync(() => {
-        setPrevious((prev) =>
+        setPreviousSync((prev) =>
           applyJobId && prev?.jobId === applyJobId
             ? { ...prev, after: parts }
             : { before: stageParts, after: parts, selection: selectedPartName, tint: tintHex, jobId: applyJobId }
         );
-        setModelUndoStack((stack) => {
+        setModelUndoStackSync((stack) => {
           const top = stack[stack.length - 1];
           if (applyJobId && top?.jobId === applyJobId) return stack;
           return [...stack.slice(-29), preAgentSnap];
         });
-        setModelRedoStack([]);
-        setStageParts(parts);
-        setTintHex("");
-        if (!parts.some(part => part.name === selectedPartName)) setSelectedPartName("");
+        setModelRedoStackSync([]);
+        setStagePartsSync(parts);
+        setTintHexSync("");
+        if (!parts.some(part => part.name === selectedPartName)) setSelectedPartNameSync("");
         setStatusMsg("正在核对后台 Agent 的建模预览…");
       });
       const deadline = performance.now() + 3000;
@@ -378,6 +486,9 @@ export const CreatorWorkbenchPane: React.FC<{
   const [m4Compare, setM4Compare] = useState<any>(null);
   const [m4Runs, setM4Runs] = useState<any[]>([]);
   const [m4EvalResult, setM4EvalResult] = useState<any>(null);
+  const [m4DecisionNote, setM4DecisionNote] = useState("");
+  const [m4DecisionError, setM4DecisionError] = useState("");
+  const [m4DecisionBusy, setM4DecisionBusy] = useState("");
   const projectRef = useRef(project);
   projectRef.current = project;
   useEffect(() => {
@@ -402,7 +513,7 @@ export const CreatorWorkbenchPane: React.FC<{
       const data = await fn();
       if (req !== actionSeq.current) return null;
       setLastJson(JSON.stringify(data, null, 2));
-      if (data?.ok && (data?.batchId || data?.studioId || data?.replacementId)) {
+      if (data?.ok && (data?.batchId || data?.studioId || data?.replacementId || data?.opId || data?.terrainOp)) {
         const st = await apiJson("/api/map-editor/state").catch(() => null);
         if (req === actionSeq.current && st?.ok) setMapState(st.state ?? st);
       }
@@ -419,37 +530,48 @@ export const CreatorWorkbenchPane: React.FC<{
       return null;
     }
   }, []);
-  const pullStudioSnapshot = useCallback(async (path?: string, objectId?: string, useSelection = false) => {
+  const pullStudioSnapshot = useCallback(async (path?: string, objectId?: string, useSelection = false): Promise<{ ok: boolean; error?: string; objectId?: string; partCount?: number }> => {
     const request = ++loadId.current;
     const reqRev = bumpEditingContext({ source: "studio", activeDraftId: null, draftVersionId: null, targetObjectId: null });
     setLoadingModel(true);
     setLoadError("");
-    setLoadedTarget(null);
-    setTargetIds("");
-    setTreeDraftId("");
-    setSelectedPartName("");
+    setLoadedTargetSync(null);
+    setTargetIdsSync("");
+    setTreeDraftIdSync("");
+    setSelectedPartNameSync("");
     const body = useSelection
       ? { path: "", objectId: "", useSelection: true, assignId: true }
       : { path: path || pick?.path || "", objectId: objectId || inspectedId || "", useSelection: false, assignId: true };
     let res: any = null;
+    let rawError = "";
     try {
-      res = await runAction("拉取 Studio 3D 几何快照", () =>
-        apiJson("/api/workbench/studio-mesh-snapshot", {
-          method: "POST",
-          body: JSON.stringify(body),
-        })
-      );
+      res = await runAction("拉取 Studio 3D 几何快照", async () => {
+        try {
+          const data = await apiJson("/api/workbench/studio-mesh-snapshot", {
+            method: "POST",
+            body: JSON.stringify(body),
+          });
+          if (data?.ok !== true) rawError = String(data?.error || data?.message || "target_load_failed");
+          return data;
+        } catch (err: any) {
+          rawError = err?.message || String(err);
+          throw err;
+        }
+      });
     } finally {
       if (request === loadId.current) setLoadingModel(false);
     }
-    if (request !== loadId.current || reqRev !== editingRevisionRef.current) return;
+    if (request !== loadId.current || reqRev !== editingRevisionRef.current) {
+      return { ok: false, error: "load_superseded" };
+    }
     if (res?.ok && Array.isArray(res.parts) && res.parts.length) {
-      setStageParts(res.parts);
-      setStageSockets(Array.isArray(res.sockets) ? res.sockets : []);
-      setScaleXYZ([1, 1, 1]); setTintHex(""); setPrevious(null); setModelUndoStack([]); setModelRedoStack([]);
-      setStageTitle(String(res.name || "Studio 模型"));
-      setLoadedTarget({
-        objectId: String(res.objectId || ""),
+      const nextOid = String(res.objectId || "");
+      setStagePartsSync(res.parts);
+      setStageSocketsSync(Array.isArray(res.sockets) ? res.sockets : []);
+      setScaleXYZSync([1, 1, 1]); setTintHexSync(""); setPreviousSync(null); setModelUndoStackSync([]); setModelRedoStackSync([]);
+      setStageTitleSync(String(res.name || "Studio 模型"));
+      setLoadedTargetSync({
+        objectId: nextOid,
         path: String(res.path || ""),
         name: String(res.name || ""),
         className: String(res.className || ""),
@@ -459,24 +581,29 @@ export const CreatorWorkbenchPane: React.FC<{
         truncated: Boolean(res.truncated),
         hasDuplicateNames: Boolean(res.hasDuplicateNames),
         pivot: Array.isArray(res.pivot) ? res.pivot : undefined,
+        baselineVersionId: res.baselineVersionId ? String(res.baselineVersionId) : undefined,
+        studioId: res.studioId ? String(res.studioId) : undefined,
       });
-      setSelectedPartName("");
+      setSelectedPartNameSync("");
       setLoadError("");
-      if (res.objectId) setTargetIds(String(res.objectId));
-      setEditingCtx((prev) => ({
+      if (nextOid) setTargetIdsSync(nextOid);
+      setEditingCtxSync((prev) => ({
         ...prev,
         source: "studio",
         activeDraftId: null,
         draftVersionId: null,
-        targetObjectId: String(res.objectId || "") || null,
+        targetObjectId: nextOid || null,
       }));
+      return { ok: true, objectId: nextOid, partCount: res.parts.length };
     } else {
-      setLoadedTarget(null);
-      setTargetIds("");
-      setEditingCtx((prev) => ({ ...prev, source: "demo", targetObjectId: null }));
-      setLoadError(String(res?.error || "目标模型载入失败，已清空旧目标以防误写回。"));
+      const errMsg = String(res?.error || rawError || "target_load_failed");
+      setLoadedTargetSync(null);
+      setTargetIdsSync("");
+      setEditingCtxSync((prev) => ({ ...prev, source: "demo", targetObjectId: null }));
+      setLoadError(String(res?.error || rawError || "目标模型载入失败，已清空旧目标以防误写回。"));
+      return { ok: false, error: errMsg };
     }
-  }, [pick?.path, inspectedId, runAction, bumpEditingContext]);
+  }, [pick?.path, inspectedId, runAction, bumpEditingContext, setLoadedTargetSync, setTargetIdsSync, setTreeDraftIdSync, setSelectedPartNameSync, setStagePartsSync, setStageSocketsSync, setScaleXYZSync, setTintHexSync, setPreviousSync, setModelUndoStackSync, setModelRedoStackSync, setStageTitleSync, setEditingCtxSync]);
 
   useEffect(() => {
     if (!connected || !pick?.path || (tab !== "workbench" && tab !== "vfx")) return;
@@ -486,7 +613,7 @@ export const CreatorWorkbenchPane: React.FC<{
     void pullStudioSnapshot(pick.path);
   }, [tab, pick?.path, connected, pullStudioSnapshot]);
 
-  const commandHandlersRef = useRef<{[k: string]: (...args: any[]) => void}>({});
+  const commandHandlersRef = useRef<{[k: string]: (...args: any[]) => any}>({});
   const consumedCommandSeqRef = useRef<number>(0);
 
   useEffect(() => {
@@ -516,7 +643,7 @@ export const CreatorWorkbenchPane: React.FC<{
       setStatusMsg(payload.value ? "特效舞台：挂在模型上预览" : "特效舞台：孤立预览");
     } else if (action === "model_select_part") {
       const nm = String(payload.name || payload.partName || "").trim();
-      setSelectedPartName(nm); setStatusMsg(nm ? `建模舞台：已选中部件「${nm}」` : "建模舞台：已取消选中");
+      setSelectedPartNameSync(nm); setStatusMsg(nm ? `建模舞台：已选中部件「${nm}」` : "建模舞台：已取消选中");
     } else if (action === "gizmo") {
       const labels: Record<string, string> = { translate: "移动操柄", rotate: "旋转操柄", scale: "缩放操柄", off: "已关闭操柄" };
       const m = String(payload.mode || "off");
@@ -653,8 +780,8 @@ export const CreatorWorkbenchPane: React.FC<{
     const reqLoadId = ++loadId.current;
     setLoadingModel(false);
     setTreeUpdating(true);
-    setLoadedTarget(null);
-    setTargetIds("");
+    setLoadedTargetSync(null);
+    setTargetIdsSync("");
     setLoadError("");
     let res: any = null;
     try {
@@ -669,8 +796,8 @@ export const CreatorWorkbenchPane: React.FC<{
     if (res?.ok && res.draft) {
       const d = res.draft;
       const nextDraftId = String(d.draftId || "");
-      setTreeDraftId(nextDraftId);
-      setEditingCtx((prev) => ({
+      setTreeDraftIdSync(nextDraftId);
+      setEditingCtxSync((prev) => ({
         ...prev,
         source: "draft",
         activeDraftId: nextDraftId || null,
@@ -680,16 +807,16 @@ export const CreatorWorkbenchPane: React.FC<{
       if (res.recipe) setTreeRecipe(res.recipe);
       if (res.activeLod) setTreeActiveLod(res.activeLod);
       if (Array.isArray(res.parts) && res.parts.length) {
-        setStageParts(res.parts);
-        setStageSockets(Array.isArray(res.sockets) ? res.sockets : []);
-        setStageTitle(String(d.name || "参数化树木"));
-        setLoadedTarget(null);
+        setStagePartsSync(res.parts);
+        setStageSocketsSync(Array.isArray(res.sockets) ? res.sockets : []);
+        setStageTitleSync(String(d.name || "参数化树木"));
+        setLoadedTargetSync(null);
         setLoadError("");
-        setSelectedPartName("");
-        setScaleXYZ([1, 1, 1]);
-        setTintHex("");
-        setModelUndoStack([]);
-        setModelRedoStack([]);
+        setSelectedPartNameSync("");
+        setScaleXYZSync([1, 1, 1]);
+        setTintHexSync("");
+        setModelUndoStackSync([]);
+        setModelRedoStackSync([]);
       }
       setDrafts((prev) => {
         const rest = prev.filter((item: any) => item.draftId !== d.draftId);
@@ -712,74 +839,85 @@ export const CreatorWorkbenchPane: React.FC<{
   };
 
   const captureModelSnapshot = (): ModelUndoSnapshot => ({
-    parts: stageParts,
-    sockets: stageSockets,
-    selected: selectedPartName,
-    title: stageTitle,
-    loadedTarget,
-    editingCtx,
-    targetIds,
-    scaleXYZ,
-    tintHex,
-    activePropPreset,
-    propParams,
-    treeDraftId,
+    parts: stagePartsRef.current,
+    sockets: stageSocketsRef.current,
+    selected: selectedPartNameRef.current,
+    title: stageTitleRef.current,
+    loadedTarget: loadedTargetRef.current,
+    editingCtx: editingCtxRef.current,
+    targetIds: targetIdsRef.current,
+    scaleXYZ: scaleXYZRef.current,
+    tintHex: tintHexRef.current,
+    activePropPreset: activePropPresetRef.current,
+    propParams: propParamsRef.current,
+    treeDraftId: treeDraftIdRef.current,
   });
 
   const restoreModelSnapshot = (snap: ModelUndoSnapshot) => {
-    setStageParts(snap.parts);
-    setStageSockets(snap.sockets);
-    setSelectedPartName(snap.selected);
-    setStageTitle(snap.title);
-    setLoadedTarget(snap.loadedTarget);
-    setEditingCtx(snap.editingCtx);
-    setTargetIds(snap.targetIds);
-    setScaleXYZ(snap.scaleXYZ);
-    setTintHex(snap.tintHex);
-    setActivePropPreset(snap.activePropPreset);
-    setPropParams(snap.propParams);
-    setTreeDraftId(snap.treeDraftId);
+    setStagePartsSync(snap.parts);
+    setStageSocketsSync(snap.sockets);
+    setSelectedPartNameSync(snap.selected);
+    setStageTitleSync(snap.title);
+    setLoadedTargetSync(snap.loadedTarget);
+    setEditingCtxSync(snap.editingCtx);
+    setTargetIdsSync(snap.targetIds);
+    setScaleXYZSync(snap.scaleXYZ);
+    setTintHexSync(snap.tintHex);
+    setActivePropPresetSync(snap.activePropPreset);
+    setPropParamsSync(snap.propParams);
+    setTreeDraftIdSync(snap.treeDraftId);
     setLoadError("");
   };
 
   const commitStageEdit = (nextParts: StagePart[], opts?: { sockets?: StageSocket[]; selected?: string; status?: string; preSnapshot?: ModelUndoSnapshot }) => {
     const snap = opts?.preSnapshot ?? captureModelSnapshot();
-    setModelUndoStack((prev) => [...prev.slice(-29), snap]);
-    setModelRedoStack([]);
-    setStageParts(nextParts);
-    if (opts?.sockets) setStageSockets(opts.sockets);
-    if (opts?.selected !== undefined) setSelectedPartName(opts.selected);
+    setModelUndoStackSync((prev) => [...prev.slice(-29), snap]);
+    setModelRedoStackSync([]);
+    setStagePartsSync(nextParts);
+    if (opts?.sockets) setStageSocketsSync(opts.sockets);
+    if (opts?.selected !== undefined) setSelectedPartNameSync(opts.selected);
     if (opts?.status) setStatusMsg(opts.status);
   };
 
   const undoModelEdit = () => {
-    if (!modelUndoStack.length) return;
-    const prev = modelUndoStack[modelUndoStack.length - 1];
+    const undoStack = modelUndoStackRef.current;
+    if (!undoStack.length) {
+      return { ok: false, mutated: false, error: "当前没有可撤销的建模操作。", spokenSummary: "当前没有可撤销的建模操作。", partCount: stagePartsRef.current.length, selectedPartName: selectedPartNameRef.current };
+    }
+    const prev = undoStack[undoStack.length - 1];
     const currentSnap = captureModelSnapshot();
-    setModelUndoStack((s) => s.slice(0, -1));
-    setModelRedoStack((r) => [...r.slice(-29), currentSnap]);
+    setModelUndoStackSync((s) => s.slice(0, -1));
+    setModelRedoStackSync((r) => [...r.slice(-29), currentSnap]);
     restoreModelSnapshot(prev);
-    if (prev.jobId && previous?.jobId === prev.jobId) setPrevious(null);
+    if (prev.jobId && previousRef.current?.jobId === prev.jobId) setPreviousSync(null);
     setStatusMsg("已撤销上一步建模操作");
+    return { ok: true, mutated: true, spokenSummary: "已撤销上一步建模操作。", partCount: prev.parts.length, selectedPartName: prev.selected };
   };
 
   const redoModelEdit = () => {
-    if (!modelRedoStack.length) return;
-    const next = modelRedoStack[modelRedoStack.length - 1];
+    const redoStack = modelRedoStackRef.current;
+    if (!redoStack.length) {
+      return { ok: false, mutated: false, error: "当前没有可重做的建模操作。", spokenSummary: "当前没有可重做的建模操作。", partCount: stagePartsRef.current.length, selectedPartName: selectedPartNameRef.current };
+    }
+    const next = redoStack[redoStack.length - 1];
     const currentSnap = captureModelSnapshot();
-    setModelRedoStack((r) => r.slice(0, -1));
-    setModelUndoStack((s) => [...s.slice(-29), currentSnap]);
+    setModelRedoStackSync((r) => r.slice(0, -1));
+    setModelUndoStackSync((s) => [...s.slice(-29), currentSnap]);
     restoreModelSnapshot(next);
     setStatusMsg("已重做建模操作");
+    return { ok: true, mutated: true, spokenSummary: "已重做建模操作。", partCount: next.parts.length, selectedPartName: next.selected };
   };
 
   const handleAddPart = (shapeOverride?: "block" | "ball" | "cylinder" | "cone" | "wedge") => {
+    const curParts = stagePartsRef.current;
+    const curSelName = selectedPartNameRef.current;
+    const curSel = curParts.find((p) => p.name === curSelName) || null;
     const shape = shapeOverride || newPartShape;
     const shapeLabel: Record<string, string> = { block: "Block", ball: "Sphere", cylinder: "Cylinder", cone: "Cone", wedge: "Wedge" };
-    const name = uniquePartName(shapeLabel[shape] || "Part", stageParts);
-    const anchorY = selectedPart ? Number((selectedPart.pos[1] + selectedPart.size[1] * 0.5 + 0.6).toFixed(2)) : 0.6;
-    const anchorX = selectedPart ? selectedPart.pos[0] : 0;
-    const anchorZ = selectedPart ? selectedPart.pos[2] : 0;
+    const name = uniquePartName(shapeLabel[shape] || "Part", curParts);
+    const anchorY = curSel ? Number((curSel.pos[1] + curSel.size[1] * 0.5 + 0.6).toFixed(2)) : 0.6;
+    const anchorX = curSel ? curSel.pos[0] : 0;
+    const anchorZ = curSel ? curSel.pos[2] : 0;
     const nextPart: StagePart = {
       name,
       shape,
@@ -789,95 +927,142 @@ export const CreatorWorkbenchPane: React.FC<{
       material: "SmoothPlastic",
       transparency: 0,
     };
-    commitStageEdit([...stageParts, nextPart], { selected: name, status: `已新增部件「${name}」` });
+    const nextParts = [...curParts, nextPart];
+    commitStageEdit(nextParts, { selected: name, status: `已新增部件「${name}」` });
+    return { ok: true, mutated: true, spokenSummary: `已新增部件「${name}」。`, partCount: nextParts.length, selectedPartName: name };
   };
 
   const handleDuplicatePart = () => {
-    if (!selectedPart) return;
-    const name = uniquePartName(`${selectedPart.name}_Copy`, stageParts);
+    const curParts = stagePartsRef.current;
+    const curSelName = selectedPartNameRef.current;
+    const curSel = curParts.find((p) => p.name === curSelName) || null;
+    if (!curSel) {
+      const msg = "你还没有选中需要复制的部件，请先点选一个部件，或者告诉我要复制哪个部分。";
+      setStatusMsg(msg);
+      return { ok: false, mutated: false, needsClarification: true, error: msg, spokenSummary: msg, partCount: curParts.length, selectedPartName: "" };
+    }
+    const name = uniquePartName(`${curSel.name}_Copy`, curParts);
     const clone: StagePart = {
-      ...selectedPart,
+      ...curSel,
       name,
-      pos: [Number((selectedPart.pos[0] + 0.8).toFixed(2)), selectedPart.pos[1], selectedPart.pos[2]],
-      size: [...selectedPart.size] as [number, number, number],
-      rot: selectedPart.rot ? ([...selectedPart.rot] as [number, number, number]) : undefined,
+      pos: [Number((curSel.pos[0] + 0.8).toFixed(2)), curSel.pos[1], curSel.pos[2]],
+      size: [...curSel.size] as [number, number, number],
+      rot: curSel.rot ? ([...curSel.rot] as [number, number, number]) : undefined,
     };
-    commitStageEdit([...stageParts, clone], { selected: name, status: `已复制部件「${name}」` });
+    const nextParts = [...curParts, clone];
+    commitStageEdit(nextParts, { selected: name, status: `已复制部件「${name}」` });
+    return { ok: true, mutated: true, spokenSummary: `已复制部件「${name}」。`, partCount: nextParts.length, selectedPartName: name };
   };
 
   const handleMirrorPartX = () => {
-    if (!selectedPart) return;
-    const name = uniquePartName(`${selectedPart.name}_Mirror`, stageParts);
-    const mx = Number((-selectedPart.pos[0]).toFixed(2));
+    const curParts = stagePartsRef.current;
+    const curSelName = selectedPartNameRef.current;
+    const curSel = curParts.find((p) => p.name === curSelName) || null;
+    if (!curSel) {
+      const msg = "你还没有选中需要镜像的部件，请先点选一个部件，或者告诉我要镜像哪个部分。";
+      setStatusMsg(msg);
+      return { ok: false, mutated: false, needsClarification: true, error: msg, spokenSummary: msg, partCount: curParts.length, selectedPartName: "" };
+    }
+    const name = uniquePartName(`${curSel.name}_Mirror`, curParts);
+    const mx = Number((-curSel.pos[0]).toFixed(2));
     const mirrored: StagePart = {
-      ...selectedPart,
+      ...curSel,
       name,
-      pos: [mx === selectedPart.pos[0] ? Number((mx + 1.0).toFixed(2)) : mx, selectedPart.pos[1], selectedPart.pos[2]],
-      size: [...selectedPart.size] as [number, number, number],
-      rot: selectedPart.rot ? ([selectedPart.rot[0], -selectedPart.rot[1], -selectedPart.rot[2]] as [number, number, number]) : undefined,
+      pos: [mx === curSel.pos[0] ? Number((mx + 1.0).toFixed(2)) : mx, curSel.pos[1], curSel.pos[2]],
+      size: [...curSel.size] as [number, number, number],
+      rot: curSel.rot ? ([curSel.rot[0], -curSel.rot[1], -curSel.rot[2]] as [number, number, number]) : undefined,
     };
-    commitStageEdit([...stageParts, mirrored], { selected: name, status: `已 X 轴镜像生成「${name}」` });
+    const nextParts = [...curParts, mirrored];
+    commitStageEdit(nextParts, { selected: name, status: `已 X 轴镜像生成「${name}」` });
+    return { ok: true, mutated: true, spokenSummary: `已 X 轴镜像生成「${name}」。`, partCount: nextParts.length, selectedPartName: name };
   };
 
   const handleGroundSnap = () => {
-    if (selectedPart) {
-      const snappedY = Number((Math.abs(selectedPart.size[1]) * 0.5).toFixed(2));
-      const next = stageParts.map((p) => (p.name === selectedPart.name ? { ...p, pos: [p.pos[0], snappedY, p.pos[2]] as [number, number, number] } : p));
-      commitStageEdit(next, { status: `已将部件「${selectedPart.name}」贴地对齐 (Y=0)` });
-      return;
+    const curParts = stagePartsRef.current;
+    const curSelName = selectedPartNameRef.current;
+    if (!curParts.length) {
+      return { ok: false, mutated: false, error: "当前舞台没有可贴地的部件。", spokenSummary: "当前舞台没有可贴地的部件。", partCount: 0, selectedPartName: "" };
+    }
+    const curSel = curParts.find((p) => p.name === curSelName) || null;
+    if (curSel) {
+      const snappedY = Number((Math.abs(curSel.size[1]) * 0.5).toFixed(2));
+      if (Math.abs(curSel.pos[1] - snappedY) < 0.001) {
+        return { ok: false, mutated: false, error: `部件「${curSel.name}」已经贴地，无需调整。`, spokenSummary: `部件「${curSel.name}」已经贴地，无需调整。`, partCount: curParts.length, selectedPartName: curSel.name };
+      }
+      const next = curParts.map((p) => (p.name === curSel.name ? { ...p, pos: [p.pos[0], snappedY, p.pos[2]] as [number, number, number] } : p));
+      commitStageEdit(next, { status: `已将部件「${curSel.name}」贴地对齐 (Y=0)` });
+      return { ok: true, mutated: true, spokenSummary: `已将部件「${curSel.name}」贴地对齐。`, partCount: next.length, selectedPartName: curSel.name };
     }
     let minY = Infinity;
-    for (const p of stageParts) minY = Math.min(minY, p.pos[1] - Math.abs(p.size[1]) * 0.5);
-    if (!Number.isFinite(minY) || Math.abs(minY) < 0.001) return;
-    const next = stageParts.map((p) => ({ ...p, pos: [p.pos[0], Number((p.pos[1] - minY).toFixed(2)), p.pos[2]] as [number, number, number] }));
+    for (const p of curParts) minY = Math.min(minY, p.pos[1] - Math.abs(p.size[1]) * 0.5);
+    if (!Number.isFinite(minY) || Math.abs(minY) < 0.001) {
+      return { ok: false, mutated: false, error: "当前模型已经贴地，无需调整。", spokenSummary: "当前模型已经贴地，无需调整。", partCount: curParts.length, selectedPartName: curSelName };
+    }
+    const next = curParts.map((p) => ({ ...p, pos: [p.pos[0], Number((p.pos[1] - minY).toFixed(2)), p.pos[2]] as [number, number, number] }));
+    const changed = next.some((p, idx) => Math.abs(p.pos[1] - curParts[idx].pos[1]) >= 0.001);
+    if (!changed) {
+      return { ok: false, mutated: false, error: "当前模型已经贴地，无需调整。", spokenSummary: "当前模型已经贴地，无需调整。", partCount: curParts.length, selectedPartName: curSelName };
+    }
     commitStageEdit(next, { status: `已将整体模型贴地对齐 (偏移 ${(-minY).toFixed(2)}m)` });
+    return { ok: true, mutated: true, spokenSummary: "已将整体模型贴地对齐。", partCount: next.length, selectedPartName: curSelName };
   };
 
   const handleDeletePart = () => {
-    if (!selectedPart || stageParts.length <= 1) return;
-    const removed = selectedPart.name;
-    const next = stageParts.filter((p) => p.name !== removed);
+    const curParts = stagePartsRef.current;
+    const curSel = curParts.find((p) => p.name === selectedPartNameRef.current) || null;
+    if (!curSel || curParts.length <= 1) return;
+    const removed = curSel.name;
+    const next = curParts.filter((p) => p.name !== removed);
     commitStageEdit(next, { selected: "", status: `已删除部件「${removed}」` });
   };
 
   const handleUpdateSelectedPart = (patch: Partial<StagePart>) => {
-    if (!selectedPart) return;
+    const curParts = stagePartsRef.current;
+    const curSel = curParts.find((p) => p.name === selectedPartNameRef.current) || null;
+    if (!curSel) return;
     if (patch.name !== undefined) {
       const trimmed = patch.name.trim();
-      if (!trimmed || (trimmed !== selectedPart.name && stageParts.some((p) => p.name === trimmed))) return;
-      const next = stageParts.map((p) => (p.name === selectedPart.name ? { ...p, ...patch, name: trimmed } : p));
+      if (!trimmed || (trimmed !== curSel.name && curParts.some((p) => p.name === trimmed))) return;
+      const next = curParts.map((p) => (p.name === curSel.name ? { ...p, ...patch, name: trimmed } : p));
       commitStageEdit(next, { selected: trimmed });
       return;
     }
-    const next = stageParts.map((p) => (p.name === selectedPart.name ? { ...p, ...patch } : p));
+    const next = curParts.map((p) => (p.name === curSel.name ? { ...p, ...patch } : p));
     commitStageEdit(next);
   };
 
   const handleAddSocket = () => {
-    const existing = new Set(stageSockets.map((s) => s.name));
-    let idx = stageSockets.length + 1;
+    const curParts = stagePartsRef.current;
+    const curSockets = stageSocketsRef.current;
+    const curSelName = selectedPartNameRef.current;
+    const curSel = curParts.find((p) => p.name === curSelName) || null;
+    const existing = new Set(curSockets.map((s) => s.name));
+    let idx = curSockets.length + 1;
     while (existing.has(`Socket_${idx}`)) idx += 1;
     const name = `Socket_${idx}`;
     let offset: [number, number, number] = [0, 3, 0];
-    if (selectedPart) {
-      offset = [selectedPart.pos[0], Number((selectedPart.pos[1] + Math.abs(selectedPart.size[1]) * 0.5).toFixed(2)), selectedPart.pos[2]];
-    } else if (stageParts.length) {
-      const maxY = Math.max(...stageParts.map((p) => p.pos[1] + Math.abs(p.size[1]) * 0.5));
+    if (curSel) {
+      offset = [curSel.pos[0], Number((curSel.pos[1] + Math.abs(curSel.size[1]) * 0.5).toFixed(2)), curSel.pos[2]];
+    } else if (curParts.length) {
+      const maxY = Math.max(...curParts.map((p) => p.pos[1] + Math.abs(p.size[1]) * 0.5));
       offset = [0, Number(maxY.toFixed(2)), 0];
     }
-    commitStageEdit(stageParts, { sockets: [...stageSockets, { name, offset }], status: `已新增挂点「${name}」` });
+    commitStageEdit(curParts, { sockets: [...curSockets, { name, offset }], status: `已新增挂点「${name}」` });
+    return { ok: true, mutated: true, spokenSummary: `已新增挂点「${name}」。`, partCount: curParts.length, selectedPartName: curSelName };
   };
 
   const handleRemoveSocket = (name: string) => {
-    const nextSockets = stageSockets.filter((s) => s.name !== name);
-    commitStageEdit(stageParts, { sockets: nextSockets, status: `已移除挂点「${name}」` });
+    const curParts = stagePartsRef.current;
+    const nextSockets = stageSocketsRef.current.filter((s) => s.name !== name);
+    commitStageEdit(curParts, { sockets: nextSockets, status: `已移除挂点「${name}」` });
   };
 
   const handleTransformPart = (
     name: string,
     patch: { pos: [number, number, number]; size: [number, number, number]; rot: [number, number, number] }
   ) => {
-    const next = stageParts.map((p) => (p.name === name ? { ...p, ...patch } : p));
+    const curParts = stagePartsRef.current;
+    const next = curParts.map((p) => (p.name === name ? { ...p, ...patch } : p));
     commitStageEdit(next, { status: `已通过 3D 操柄调整部件「${name}」` });
   };
 
@@ -887,25 +1072,34 @@ export const CreatorWorkbenchPane: React.FC<{
     const merged = nextParams ? { ...meta.defaults, ...nextParams } : { ...meta.defaults };
     const built = generateParametricProp(presetId, merged);
     bumpEditingContext({ source: "demo", activeDraftId: null, draftVersionId: null, targetObjectId: null });
-    setLoadedTarget(null);
+    setLoadedTargetSync(null);
     setLoadError("");
-    setTreeDraftId("");
-    setPrevious(null);
-    setTargetIds("");
-    setScaleXYZ([1, 1, 1]);
-    setTintHex("");
-    setActivePropPreset(presetId);
-    setPropParams(merged);
+    setTreeDraftIdSync("");
+    setPreviousSync(null);
+    setTargetIdsSync("");
+    setScaleXYZSync([1, 1, 1]);
+    setTintHexSync("");
+    setActivePropPresetSync(presetId);
+    setPropParamsSync(merged);
     setSelectedModelSubcat(built.category);
-    setStageTitle(built.title);
+    setStageTitleSync(built.title);
     commitStageEdit(built.parts, { sockets: built.sockets, selected: "", status: `已生成${built.title}（${built.parts.length} 部件）`, preSnapshot: preSnap });
+    return { ok: true, mutated: true, spokenSummary: `已生成${built.title}（${built.parts.length} 个部件）。`, partCount: built.parts.length, selectedPartName: "" };
   };
 
   const handleApplyPalette = (paletteId: PaletteId) => {
+    const curParts = stagePartsRef.current;
+    const curSelName = selectedPartNameRef.current;
     const pal = COLOR_PALETTES.find((c) => c.id === paletteId);
-    if (!pal) return;
-    const next = applyColorPaletteToParts(stageParts, paletteId);
+    if (!pal) return { ok: false, mutated: false, error: `未找到配色板 ${paletteId}`, partCount: curParts.length, selectedPartName: curSelName };
+    if (!curParts.length) return { ok: false, mutated: false, error: "当前舞台没有可配色的部件。", partCount: 0, selectedPartName: curSelName };
+    const next = applyColorPaletteToParts(curParts, paletteId);
+    const changed = next.some((p, i) => String(p.color || "").toLowerCase() !== String(curParts[i]?.color || "").toLowerCase());
+    if (!changed) {
+      return { ok: false, mutated: false, error: `当前已使用「${pal.label}」配色，无需重复应用。`, spokenSummary: `当前已使用「${pal.label}」配色。`, partCount: curParts.length, selectedPartName: curSelName };
+    }
     commitStageEdit(next, { status: `已应用配色板：${pal.label}` });
+    return { ok: true, mutated: true, spokenSummary: `已应用配色板：${pal.label}。`, partCount: next.length, selectedPartName: curSelName };
   };
 
   commandHandlersRef.current = {
@@ -919,6 +1113,93 @@ export const CreatorWorkbenchPane: React.FC<{
     undoModelEdit: () => undoModelEdit(),
     redoModelEdit: () => redoModelEdit(),
   };
+
+  if (workbenchActionRef) {
+    workbenchActionRef.current = async (action: string, payload: Record<string, any>) => {
+      if (!viewActions.has(action)) return { ok: false, error: "不支持的工作台动作。" };
+      if (action === "manual_panels") {
+        setShowManualPanels((v) => (typeof payload.value === "boolean" ? payload.value : !v));
+        setStatusMsg(payload.value === false ? "已隐藏手动面板" : "已显示手动面板");
+        return { ok: true, action };
+      }
+      if (action === "manual_cmd") {
+        setShowCmdBar((v) => (typeof payload.value === "boolean" ? payload.value : !v));
+        setStatusMsg(payload.value === false ? "已收起手动指令栏" : "已打开手动指令栏");
+        return { ok: true, action };
+      }
+      if (action === "vfx_play") {
+        setVfxState((v) => ({ ...v, playing: Boolean(payload.value) }));
+        setStatusMsg(payload.value ? "特效舞台：已继续播放" : "特效舞台：已暂停");
+        return { ok: true, action };
+      }
+      if (action === "vfx_speed") {
+        const sp = Number(payload.value) || 1;
+        setVfxState((v) => ({ ...v, speed: sp }));
+        setStatusMsg(`特效舞台：${sp}x 倍速`);
+        return { ok: true, action };
+      }
+      if (action === "vfx_backdrop") {
+        const bd = payload.value === "dusk" || payload.value === "day" ? payload.value : "night";
+        setVfxState((v) => ({ ...v, backdrop: bd }));
+        setStatusMsg("特效舞台：已切换环境背景");
+        return { ok: true, action };
+      }
+      if (action === "vfx_on_prop") {
+        setVfxState((v) => ({ ...v, showProp: Boolean(payload.value) }));
+        setStatusMsg(payload.value ? "特效舞台：挂在模型上预览" : "特效舞台：孤立预览");
+        return { ok: true, action };
+      }
+      if (action === "model_select_part") {
+        const nm = String(payload.name || payload.partName || "").trim();
+        setSelectedPartNameSync(nm);
+        setStatusMsg(nm ? `建模舞台：已选中部件「${nm}」` : "建模舞台：已取消选中");
+        return { ok: true, action, selectedPartName: nm };
+      }
+      if (action === "camera" || action === "wireframe" || action === "sockets" || action === "gizmo") {
+        if (action === "gizmo") {
+          const labels: Record<string, string> = { translate: "移动操柄", rotate: "旋转操柄", scale: "缩放操柄", off: "已关闭操柄" };
+          const m = String(payload.mode || "off");
+          setStatusMsg(`建模舞台：${labels[m] || m}`);
+        }
+        setLocalStageCmd({ seq: Date.now() + Math.random(), action, payload });
+        return { ok: true, action };
+      }
+      if (action === "model_add_part") {
+        const rawShape = String(payload.shape || "").toLowerCase();
+        const valid = ["block", "ball", "cylinder", "cone", "wedge"].includes(rawShape) ? (rawShape as any) : undefined;
+        return handleAddPart(valid);
+      }
+      if (action === "model_prop_preset") {
+        const pid = String(payload.preset || "").trim() as PropPresetId;
+        if (!pid) return { ok: false, mutated: false, error: "缺少道具预设名称。" };
+        return handleApplyPropPreset(pid, payload.params);
+      }
+      if (action === "model_palette") {
+        const pal = String(payload.palette || "").trim() as PaletteId;
+        if (!pal) return { ok: false, mutated: false, error: "缺少配色板名称。" };
+        return handleApplyPalette(pal);
+      }
+      if (action === "model_ground_snap") return handleGroundSnap();
+      if (action === "model_duplicate_part") return handleDuplicatePart();
+      if (action === "model_mirror_part") return handleMirrorPartX();
+      if (action === "model_add_socket") return handleAddSocket();
+      if (action === "model_undo") return undoModelEdit();
+      if (action === "model_redo") return redoModelEdit();
+      if (action === "load_studio_target") {
+        const snapRes = await pullStudioSnapshot(String(payload.path || ""), String(payload.objectId || ""), Boolean(payload.useSelection));
+        return { ...snapRes, action };
+      }
+      if (action === "entity_jump") {
+        setEntityJumpTick((n) => n + 1);
+        setStatusMsg("实体舞台：正在试跳预览");
+        return { ok: true, action };
+      }
+      return { ok: true, action };
+    };
+  }
+  useEffect(() => () => {
+    if (workbenchActionRef) workbenchActionRef.current = null;
+  }, [workbenchActionRef]);
 
   const batches = (mapState?.batches ?? []).filter((b: any) => !b.meta?.projectId || b.meta.projectId === project);
   const recentBatch = batches[0];
@@ -960,12 +1241,38 @@ export const CreatorWorkbenchPane: React.FC<{
         setStatusMsg("已撤销上一步地图预览修改");
         return;
       }
-      const opOrder = (item: any) => Number(item?.opSeq ?? item?.createdAt ?? 0);
-      const latestBatchCandidate = recentBatch && recentBatch.status !== "undone" ? recentBatch : null;
-      const latestTerrainCandidate = latestTerrainOp && latestTerrainOp.status !== "undone" ? latestTerrainOp : null;
+      const parseOpSeq = (item: any): number => {
+        const n = Number(item?.opSeq);
+        return Number.isFinite(n) && n > 0 ? n : 0;
+      };
+      const parseCreatedAt = (item: any): number => {
+        const raw = item?.createdAt;
+        if (typeof raw === "number" && Number.isFinite(raw)) return raw;
+        const n = Number(raw);
+        if (Number.isFinite(n)) return n;
+        const ts = typeof raw === "string" ? Date.parse(raw) : NaN;
+        return Number.isFinite(ts) ? ts / 1000 : 0;
+      };
+      const compareOps = (a: any, b: any): number => {
+        const aSeq = parseOpSeq(a);
+        const bSeq = parseOpSeq(b);
+        if (aSeq > 0 && bSeq > 0) {
+          if (aSeq !== bSeq) return aSeq - bSeq;
+          return parseCreatedAt(a) - parseCreatedAt(b);
+        }
+        if (aSeq > 0) return 1;
+        if (bSeq > 0) return -1;
+        return parseCreatedAt(a) - parseCreatedAt(b);
+      };
+      const pickLatestOp = (list: any[]) =>
+        list
+          .filter((item: any) => item && item.status !== "undone")
+          .reduce<any>((best, cur) => (!best || compareOps(cur, best) > 0 ? cur : best), null);
+      const latestBatchCandidate = pickLatestOp(batches);
+      const latestTerrainCandidate = pickLatestOp(terrainHistoryList);
       const pickTerrain = Boolean(
         latestTerrainCandidate && (
-          !latestBatchCandidate || opOrder(latestTerrainCandidate) >= opOrder(latestBatchCandidate)
+          !latestBatchCandidate || compareOps(latestTerrainCandidate, latestBatchCandidate) >= 0
         ),
       );
       if (pickTerrain && latestTerrainCandidate) {
@@ -1147,7 +1454,24 @@ export const CreatorWorkbenchPane: React.FC<{
               <button className="btn btn-ghost sm" disabled={!undoBatch} onClick={() => runAction("整批撤销", () => apiJson("/api/map-editor/undo", { method: "POST", body: JSON.stringify({ batchId: undoBatch?.batchId || "", projectId: project }) }))}>整批撤销</button>
               <button className="btn btn-ghost sm" disabled={!undoBatch} onClick={() => runAction("跳过冲突撤销", () => apiJson("/api/map-editor/undo", { method: "POST", body: JSON.stringify({ batchId: undoBatch?.batchId || "", projectId: project, skipConflicts: true }) }))}>跳过冲突撤销</button>
             </div>
-            {recentBatch && <div style={{ fontSize: 11, color: "var(--ink-2)" }}>最近批次：{recentBatch.batchId} · {recentBatch.status}（{recentBatch.objectIds?.length || 0} 物件）</div>}
+            {recentBatch && (() => {
+              const statusLabels: Record<string, string> = {
+                committed: "已核对",
+                partially_undone: "部分撤销",
+                undone: "已撤销",
+                uncertain: "待核对",
+                failed: "失败",
+                pending: "待提交",
+              };
+              const label = recentBatch.label || recentBatch.batchId || "未命名批次";
+              const st = statusLabels[String(recentBatch.status || "")] || String(recentBatch.status || "未知");
+              const count = Array.isArray(recentBatch.objectIds) ? recentBatch.objectIds.length : 0;
+              return (
+                <div style={{ fontSize: 11, color: "var(--ink-2)" }}>
+                  最近批次：{label} · {st} {count} 件
+                </div>
+              );
+            })()}
             <div className="gc-row" style={{ marginTop: 6 }}>
               <button className="btn btn-ghost sm" disabled={!undoBatch} onClick={() => runAction("批量撤销(2步)", () => apiJson("/api/map-editor/undo-batches", { method: "POST", body: JSON.stringify({ count: 2, skipConflicts: true }) }))}>批量撤销</button>
               <button className="btn btn-ghost sm" onClick={() => runAction("重做上一批次", () => apiJson("/api/map-editor/redo", { method: "POST" }))}>重做批次</button>
@@ -1209,9 +1533,9 @@ export const CreatorWorkbenchPane: React.FC<{
                 <button className="btn btn-ghost sm" disabled={loadingModel} onClick={() => void applyTreeConfig("载入参数化森林树", { species: treeRecipe.species || "pine", recipe: treeRecipe })}>森林树</button>
                 <button className="btn btn-ghost sm" disabled={loadingModel} onClick={() => {
                   bumpEditingContext({ source: "demo", activeDraftId: null, draftVersionId: null, targetObjectId: null });
-                  setStageParts(DEMO_LANTERN_PARTS); setStageTitle("示例 · 铁艺风灯"); setLoadedTarget(null); setLoadError(""); setSelectedPartName("");
-                  setTreeDraftId(""); setPrevious(null); setModelUndoStack([]); setModelRedoStack([]); setScaleXYZ([1, 1, 1]); setTintHex(""); setTargetIds("");
-                  setStageSockets([{ name: "lantern_flame", offset: [0, 5.2, 0] }]);
+                  setStagePartsSync(DEMO_LANTERN_PARTS); setStageTitleSync("示例 · 铁艺风灯"); setLoadedTargetSync(null); setLoadError(""); setSelectedPartNameSync("");
+                  setTreeDraftIdSync(""); setPreviousSync(null); setModelUndoStackSync([]); setModelRedoStackSync([]); setScaleXYZSync([1, 1, 1]); setTintHexSync(""); setTargetIdsSync("");
+                  setStageSocketsSync([{ name: "lantern_flame", offset: [0, 5.2, 0] }]);
                 }}>风灯</button>
               </div>
               <div className="gc-row" style={{ flexWrap: "wrap", gap: 4, marginTop: 6 }} aria-label="部件快速编辑工具栏">
@@ -1246,7 +1570,7 @@ export const CreatorWorkbenchPane: React.FC<{
               )}
               <div className="gc-tree-list">
                 {stageParts.map((pt) => (
-                  <button key={pt.name} type="button" className="gc-tree-item" aria-pressed={selectedPartName === pt.name} onClick={() => setSelectedPartName((cur) => cur === pt.name ? "" : pt.name)}>
+                  <button key={pt.name} type="button" className="gc-tree-item" aria-pressed={selectedPartName === pt.name} onClick={() => setSelectedPartNameSync((cur) => cur === pt.name ? "" : pt.name)}>
                     <span className="gc-swatch" style={{ background: pt.color }} /><span>{pt.name}</span><small>{pt.shape}</small>
                   </button>
                 ))}
@@ -1284,10 +1608,10 @@ export const CreatorWorkbenchPane: React.FC<{
                   return;
                 }
               }
-              setStageParts(previous.before); setSelectedPartName(previous.selection); setTintHex(previous.tint);
-              setPrevious(null); setStatusMsg("已撤销上次 Agent 预览修改");
+              setStagePartsSync(previous.before); setSelectedPartNameSync(previous.selection); setTintHexSync(previous.tint);
+              setPreviousSync(null); setStatusMsg("已撤销上次 Agent 预览修改");
             }}>撤销 Agent 预览修改</button>}
-            <RenderStage3D mode="modeling" title={loadedTarget ? `${loadedTarget.name} (${stageParts.length} 部件)` : stageTitle} parts={stageParts} sockets={stageSockets} selectedPartName={selectedPartName} onSelectPart={setSelectedPartName} onTransformPart={handleTransformPart} scaleVec={scaleXYZ} tintHex={tintHex || undefined} stageCommand={commandEvent} onFrameCaptured={handleStageFrame} onRendered={parts => { rendered.current = parts; }} />
+            <RenderStage3D mode="modeling" title={loadedTarget ? `${loadedTarget.name} (${stageParts.length} 部件)` : stageTitle} parts={stageParts} sockets={stageSockets} selectedPartName={selectedPartName} onSelectPart={setSelectedPartNameSync} onTransformPart={handleTransformPart} scaleVec={scaleXYZ} tintHex={tintHex || undefined} stageCommand={localStageCmd ?? commandEvent} onFrameCaptured={handleStageFrame} onRendered={parts => { rendered.current = parts; }} />
           </section>
           {showManualPanels && (
             <section className="gc-panel-col">
@@ -1506,15 +1830,30 @@ export const CreatorWorkbenchPane: React.FC<{
                               scope: "instance_only",
                               registerToLibrary: true,
                               assetName: loadedTarget.name || stageTitle,
+                              baselineVersionId: loadedTarget.baselineVersionId || undefined,
+                              expectedStudioId: loadedTarget.studioId || undefined,
                             }),
                           }));
                           if (res?.ok && res.replacementId && targetKey) {
                             setTargetReplacements((prev) => ({ ...prev, [targetKey]: String(res.replacementId) }));
                           }
+                          if (res?.ok && res.baselineVersionId) {
+                            setLoadedTarget((prev) => prev ? {
+                              ...prev,
+                              baselineVersionId: String(res.baselineVersionId),
+                              studioId: res.studioId ? String(res.studioId) : prev.studioId,
+                            } : prev);
+                          }
                         } else {
                           const res = await runAction("原地替换回实机", () => apiJson("/api/workbench/assets/replace-in-place", {
                             method: "POST",
-                            body: JSON.stringify({ targetObjectIds: selectedIds, draftId: editingCtx.source === "draft" ? (editingCtx.activeDraftId || "") : "", scope: replaceScope, registerToLibrary: true }),
+                            body: JSON.stringify({
+                              targetObjectIds: selectedIds,
+                              draftId: editingCtx.source === "draft" ? (editingCtx.activeDraftId || "") : "",
+                              scope: replaceScope,
+                              registerToLibrary: true,
+                              expectedStudioId: loadedTarget?.studioId || undefined,
+                            }),
                           }));
                           if (res?.ok && res.replacementId && targetKey) {
                             setTargetReplacements((prev) => ({ ...prev, [targetKey]: String(res.replacementId) }));
@@ -1662,7 +2001,7 @@ export const CreatorWorkbenchPane: React.FC<{
               </section>
             )}
             <section className="gc-stage-col">
-              <RenderStage3D mode="vfx" title="特效渲染舞台 · 风灯火焰分层粒子" vfx={vfxState} onRendered={() => { renderedDraft.current = vfxState; }} stageCommand={commandEvent} onFrameCaptured={handleStageFrame} />
+              <RenderStage3D mode="vfx" title="特效渲染舞台 · 风灯火焰分层粒子" vfx={vfxState} onRendered={() => { renderedDraft.current = vfxState; }} stageCommand={localStageCmd ?? commandEvent} onFrameCaptured={handleStageFrame} />
             </section>
           </div>
           <footer className="gc-vfx-timeline">
@@ -1684,7 +2023,7 @@ export const CreatorWorkbenchPane: React.FC<{
               <button type="button" className="btn btn-ghost sm" onClick={() => pullStudioSnapshot("", "", true)}>拉取实机造型</button>
             </div>
           </div>
-          {tab === "entity" && <RenderStage3D mode="entity" title={`实体试测 · ${entityStage.name}`} entity={entityStage} onRendered={() => { renderedDraft.current = entityStage; }} jumpTrigger={entityJumpTick} stageCommand={commandEvent} onFrameCaptured={handleStageFrame} />}
+          {tab === "entity" && <RenderStage3D mode="entity" title={`实体试测 · ${entityStage.name}`} entity={entityStage} onRendered={() => { renderedDraft.current = entityStage; }} jumpTrigger={entityJumpTick} stageCommand={localStageCmd ?? commandEvent} onFrameCaptured={handleStageFrame} />}
         </section>
         <section hidden={!showManualPanels} className="gc-panel-col gc-entity-inspector-col">
             <EntityInspector project={project} pick={pick} connected={connected} onTarget={setInspectedId} onDraftChange={(p) => {
@@ -1748,14 +2087,134 @@ export const CreatorWorkbenchPane: React.FC<{
               <div className="gc-row" style={{ flexWrap: "wrap" }}>
                 <input value={proposal} onChange={(e) => setProposal(e.target.value)} placeholder="冲突检测提议" style={{ flex: 1 }} />
                 <input aria-label="提议涉及的要素" value={touches} onChange={(e) => setTouches(e.target.value)} placeholder="涉及要素" style={{ flex: 1 }} />
-                <button className="btn btn-ghost sm" title="冲突检测" onClick={async () => { const res = await runAction("冲突检测", () => apiJson(`/api/m4/creative-card/${encodeURIComponent(project)}/evaluate`, { method: "POST", body: JSON.stringify({ proposal, touches: touches.split(/[,，]/).map((s) => s.trim()).filter(Boolean) }) })); if (res) setM4EvalResult(res); }}>评估扩展影响</button>
+                <button className="btn btn-ghost sm" title="冲突检测" onClick={async () => { setM4DecisionNote(""); setM4DecisionError(""); const res = await runAction("冲突检测", () => apiJson(`/api/m4/creative-card/${encodeURIComponent(project)}/evaluate`, { method: "POST", body: JSON.stringify({ proposal, touches: touches.split(/[,，]/).map((s) => s.trim()).filter(Boolean) }) })); if (res) setM4EvalResult(res); }}>评估扩展影响</button>
               </div>
               {m4EvalResult && (() => {
-                const conflicts: string[] = Array.isArray(m4EvalResult.conflicts) ? m4EvalResult.conflicts : (Array.isArray(m4EvalResult.preservedConflicts) ? m4EvalResult.preservedConflicts : []);
-                if (!conflicts.length && !m4EvalResult.warning) return null;
+                const localizeM4Text = (raw: string): string => {
+                  const trimmed = raw.trim();
+                  if (!trimmed) return "";
+                  if (/^No direct conflict with mustPreserve items;?\s*review against uniqueRule before applying\.?$/i.test(trimmed)) {
+                    return "未发现与保留项的直接冲突；应用前请对照核心特色规则再确认。";
+                  }
+                  return trimmed
+                    .replace(/\bmustPreserve\b/g, "保留项")
+                    .replace(/\buniqueRule\b/g, "核心特色规则");
+                };
+                const conflicts: string[] = Array.isArray(m4EvalResult.conflictsWithMustPreserve)
+                  ? m4EvalResult.conflictsWithMustPreserve
+                  : Array.isArray(m4EvalResult.conflicts)
+                  ? m4EvalResult.conflicts
+                  : Array.isArray(m4EvalResult.preservedConflicts)
+                  ? m4EvalResult.preservedConflicts
+                  : [];
+                const rawImpact = String(m4EvalResult.impactSummary || "").trim();
+                const isRedundantEnglishConflict = conflicts.length > 0 && /^Proposal touches preserved elements:/i.test(rawImpact);
+                const impactSummary = isRedundantEnglishConflict ? "" : localizeM4Text(rawImpact);
+                const warning = localizeM4Text(String(m4EvalResult.warning || "").trim());
+                const decisions: string[] = Array.isArray(m4EvalResult.allowedDecisions) ? m4EvalResult.allowedDecisions : [];
+                const decisionLabels: Record<string, string> = { keep: "保留原设定", update: "更新创意卡", branch: "创建新分支" };
+                const hasAlert = conflicts.length > 0 || Boolean(warning);
+                if (!hasAlert && !impactSummary) return null;
+                const handleM4Decision = async (d: string) => {
+                  const decisionKey = (d === "keep" || d === "update" || d === "branch" ? d : "keep") as "keep" | "update" | "branch";
+                  setM4DecisionBusy(d);
+                  setM4DecisionError("");
+                  setM4DecisionNote("");
+                  try {
+                    const mustPreserveList = mustPreserve.split(/[,，]/).map((s) => s.trim()).filter(Boolean);
+                    const payload: {
+                      decision: "keep" | "update" | "branch";
+                      proposalSummary?: string;
+                      conflicts?: string[];
+                      updatedCard?: any;
+                      branchName?: string;
+                    } = {
+                      decision: decisionKey,
+                      proposalSummary: proposal,
+                      conflicts,
+                    };
+                    if (decisionKey === "update") {
+                      payload.updatedCard = {
+                        ...(savedCard || {}),
+                        projectId: project,
+                        playerRole: savedCard?.playerRole || "营地探索者",
+                        coreLoop: savedCard?.coreLoop || "雨夜点亮营地路灯并探索",
+                        targetEmotion: savedCard?.targetEmotion || "温暖与微悬疑",
+                        uniqueRule: savedCard?.uniqueRule || "保留雨夜暖光节奏",
+                        mustPreserve: mustPreserveList,
+                      };
+                    } else if (decisionKey === "branch") {
+                      payload.branchName = `${project}_branch_${Date.now().toString(36).slice(-4)}`;
+                    }
+                    const res = await api.submitM4CreativeCardDecision(project, payload);
+                    if (!res || res.ok === false) {
+                      const errText = res?.error || "后端未确认处理结果";
+                      setM4DecisionError(`提交决策失败：${errText}`);
+                      setStatusMsg(`创意卡决策未完成 · ${errText}`);
+                      return;
+                    }
+                    setLastJson(JSON.stringify(res, null, 2));
+                    if (res.card) {
+                      setSavedCard(res.card);
+                      if (Array.isArray(res.card.mustPreserve)) {
+                        setMustPreserve(res.card.mustPreserve.join("，"));
+                      }
+                    }
+                    const branchRef = res.branch?.name || res.branch?.id || res.branchProjectId || "";
+                    const noteText =
+                      res.message ||
+                      res.note ||
+                      `已选择处理方式：${decisionLabels[d] || d}${branchRef ? `（${branchRef}）` : ""}`;
+                    setM4DecisionNote(noteText);
+                    setStatusMsg(noteText);
+                  } catch (err: any) {
+                    const errText = err?.message || String(err);
+                    setM4DecisionError(`提交决策失败：${errText}`);
+                    setStatusMsg(`创意卡决策异常：${errText}`);
+                  } finally {
+                    setM4DecisionBusy("");
+                  }
+                };
                 return (
-                  <div role="alert" style={{ fontSize: 12, padding: "6px 8px", borderRadius: 6, background: "rgba(245, 158, 11, 0.14)", border: "1px solid rgba(245, 158, 11, 0.35)", color: "var(--ink-1)" }}>
-                    {conflicts.length > 0 ? `涉及保留项：${conflicts.join("、")}（本次调整可能影响已声明保留的要素）` : String(m4EvalResult.warning)}
+                  <div
+                    role={hasAlert ? "alert" : "status"}
+                    style={{
+                      fontSize: 12,
+                      padding: "8px 10px",
+                      borderRadius: 6,
+                      background: hasAlert ? "rgba(245, 158, 11, 0.14)" : "rgba(148, 163, 184, 0.12)",
+                      border: hasAlert ? "1px solid rgba(245, 158, 11, 0.35)" : "1px solid rgba(148, 163, 184, 0.28)",
+                      color: "var(--ink-1)",
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 6,
+                    }}
+                  >
+                    <div>
+                      {conflicts.length > 0
+                        ? `涉及保留项：${conflicts.join("、")}（本次调整可能影响已声明保留的要素）`
+                        : warning || impactSummary}
+                    </div>
+                    {impactSummary && conflicts.length > 0 && (
+                      <div style={{ fontSize: 11.5, color: "var(--ink-2)" }}>{impactSummary}</div>
+                    )}
+                    {decisions.length > 0 && (
+                      <div className="gc-row" style={{ flexWrap: "wrap", gap: 6 }}>
+                        {decisions.map((d) => (
+                          <button
+                            key={d}
+                            type="button"
+                            className="btn btn-ghost sm"
+                            disabled={m4DecisionBusy !== ""}
+                            onClick={() => void handleM4Decision(d)}
+                          >
+                            {m4DecisionBusy === d ? `提交中…` : (decisionLabels[d] || d)}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                    {m4DecisionError && <div style={{ fontSize: 11.5, color: "var(--danger, #f87171)" }}>{m4DecisionError}</div>}
+                    {m4DecisionNote && <div style={{ fontSize: 11.5, color: "var(--accent)" }}>{m4DecisionNote}</div>}
                   </div>
                 );
               })()}

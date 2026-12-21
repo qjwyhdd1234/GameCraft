@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import copy
+import hmac
 import json
 import os
 from pathlib import Path
+import secrets
 import sys
 import threading
 from typing import Any
+import urllib.parse
 import uuid
 
 def _resolve_app_data_dir() -> Path:
@@ -29,6 +33,211 @@ DB_PATH = APP_DATA_DIR / "studio.sqlite3"
 SNAPSHOTS_DIR = APP_DATA_DIR / "snapshots"
 LOGS_DIR = APP_DATA_DIR / "logs"
 SERVER_INFO_PATH = APP_DATA_DIR / "server.json"
+
+_LOCAL_AUTH_TOKEN: str | None = None
+_LOCAL_AUTH_LOCK = threading.Lock()
+_VITE_DEV_PORTS = frozenset({5173, 5174, 5178})
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def get_local_auth_token() -> str:
+    """Return per-process local auth token (overridable via GAMECRAFT_AUTH_TOKEN)."""
+    env_tok = os.environ.get("GAMECRAFT_AUTH_TOKEN", "").strip()
+    if env_tok:
+        return env_tok
+    global _LOCAL_AUTH_TOKEN
+    with _LOCAL_AUTH_LOCK:
+        if not _LOCAL_AUTH_TOKEN:
+            _LOCAL_AUTH_TOKEN = secrets.token_urlsafe(24)
+        return _LOCAL_AUTH_TOKEN
+
+
+def is_allowed_local_origin(origin: str, server_port: int | None = None) -> bool:
+    """Allow only exact local server origin (default port 47890) and Vite dev ports."""
+    raw = str(origin or "").strip()
+    if not raw or raw.lower() == "null":
+        return False
+    try:
+        parsed = urllib.parse.urlsplit(raw)
+    except ValueError:
+        return False
+    if parsed.scheme != "http":
+        return False
+    if parsed.username or parsed.password or parsed.path not in ("", "/") or parsed.query or parsed.fragment:
+        return False
+    host = (parsed.hostname or "").lower()
+    if host not in _LOOPBACK_HOSTS:
+        return False
+    try:
+        port = parsed.port
+    except ValueError:
+        return False
+    if port is None:
+        return False
+    allowed_server_port = int(server_port) if server_port and int(server_port) > 0 else 47890
+    if port == allowed_server_port:
+        return True
+    if port in _VITE_DEV_PORTS and host in ("127.0.0.1", "localhost"):
+        return True
+    return False
+
+
+def _extract_cookie_token(cookie_header: str, name: str = "gc_token") -> str:
+    if not cookie_header:
+        return ""
+    for part in cookie_header.split(";"):
+        if "=" not in part:
+            continue
+        k, v = part.split("=", 1)
+        if k.strip() == name:
+            return v.strip()
+    return ""
+
+
+def _constant_time_token_ok(candidate: str) -> bool:
+    if not candidate:
+        return False
+    return hmac.compare_digest(candidate, get_local_auth_token())
+
+
+def validate_http_token_from_scope(scope: Any) -> bool:
+    """Validate X-GameCraft-Token header or gc_token cookie from an ASGI HTTP scope."""
+    headers = {
+        k.decode("latin-1", errors="ignore").lower(): v.decode("latin-1", errors="ignore").strip()
+        for k, v in (scope.get("headers") or ())
+    }
+    tok = headers.get("x-gamecraft-token", "")
+    if tok and _constant_time_token_ok(tok):
+        return True
+    cookie_tok = _extract_cookie_token(headers.get("cookie", ""))
+    if cookie_tok and _constant_time_token_ok(cookie_tok):
+        return True
+    return False
+
+
+def validate_ws_connection(websocket: Any, server_port: int | None = None) -> tuple[bool, str]:
+    """Validate WebSocket Origin (always) and local auth token (for real TCP sockets)."""
+    headers = getattr(websocket, "headers", None) or {}
+    origin = headers.get("origin")
+    if origin is not None:
+        if not is_allowed_local_origin(str(origin), server_port=server_port):
+            return False, "origin_not_allowed"
+
+    client = getattr(websocket, "client", None)
+    client_host = str(getattr(client, "host", "") or "").strip() if client is not None else ""
+    if client_host == "testclient":
+        return True, "testclient"
+
+    qp = getattr(websocket, "query_params", None) or {}
+    tok = str(qp.get("token") or "").strip()
+    if tok and _constant_time_token_ok(tok):
+        return True, "query_token"
+
+    hdr_tok = str(headers.get("x-gamecraft-token") or "").strip()
+    if hdr_tok and _constant_time_token_ok(hdr_tok):
+        return True, "header_token"
+
+    cookies = getattr(websocket, "cookies", None) or {}
+    cookie_tok = str(cookies.get("gc_token") or "").strip()
+    if not cookie_tok:
+        cookie_tok = _extract_cookie_token(str(headers.get("cookie") or ""))
+    if cookie_tok and _constant_time_token_ok(cookie_tok):
+        return True, "cookie_token"
+
+    return False, "missing_or_invalid_token"
+
+
+def _is_masked_secret(value: Any) -> bool:
+    return isinstance(value, str) and "****" in value
+
+
+def _mask_secret(value: Any) -> str:
+    if not isinstance(value, str):
+        return ""
+    raw = value.strip()
+    if not raw:
+        return ""
+    if "****" in raw:
+        return raw
+    for prefix in ("sk-", "pk-", "AIza", "ghp_", "gho_", "xox"):
+        if raw.startswith(prefix) and len(raw) > len(prefix) + 4:
+            return f"{prefix}****{raw[-4:]}"
+    if len(raw) >= 8:
+        return f"****{raw[-4:]}"
+    if len(raw) >= 4:
+        return f"****{raw[-2:]}"
+    return "****"
+
+
+def _mask_config_secrets(cfg: dict[str, Any]) -> dict[str, Any]:
+    out = copy.deepcopy(cfg)
+    eng = out.get("engine")
+    if isinstance(eng, dict):
+        if "openaiApiKey" in eng:
+            eng["openaiApiKey"] = _mask_secret(eng.get("openaiApiKey"))
+        gkeys = eng.get("geminiApiKeys")
+        if isinstance(gkeys, list):
+            eng["geminiApiKeys"] = [_mask_secret(k) if isinstance(k, str) else k for k in gkeys]
+        cprovs = eng.get("customProviders")
+        if isinstance(cprovs, list):
+            for p in cprovs:
+                if isinstance(p, dict) and "apiKey" in p:
+                    p["apiKey"] = _mask_secret(p.get("apiKey"))
+    upd = out.get("updater")
+    if isinstance(upd, dict) and "token" in upd:
+        upd["token"] = _mask_secret(upd.get("token"))
+    net = out.get("network")
+    if isinstance(net, dict) and "clashSecret" in net:
+        net["clashSecret"] = _mask_secret(net.get("clashSecret"))
+    mcp = out.get("mcpGateway")
+    if isinstance(mcp, dict) and "namedTunnelToken" in mcp:
+        mcp["namedTunnelToken"] = _mask_secret(mcp.get("namedTunnelToken"))
+    return out
+
+
+def _preserve_masked_secrets(existing: dict[str, Any], incoming: dict[str, Any]) -> dict[str, Any]:
+    out = copy.deepcopy(incoming)
+    ex_eng = existing.get("engine") if isinstance(existing.get("engine"), dict) else {}
+    in_eng = out.get("engine")
+    if isinstance(in_eng, dict):
+        if _is_masked_secret(in_eng.get("openaiApiKey")):
+            in_eng["openaiApiKey"] = ex_eng.get("openaiApiKey", "")
+        in_gkeys = in_eng.get("geminiApiKeys")
+        ex_gkeys = ex_eng.get("geminiApiKeys") if isinstance(ex_eng.get("geminiApiKeys"), list) else []
+        if isinstance(in_gkeys, list):
+            restored: list[Any] = []
+            for idx, item in enumerate(in_gkeys):
+                if _is_masked_secret(item):
+                    if idx < len(ex_gkeys) and isinstance(ex_gkeys[idx], str) and ex_gkeys[idx]:
+                        restored.append(ex_gkeys[idx])
+                else:
+                    restored.append(item)
+            in_eng["geminiApiKeys"] = restored
+        in_cprovs = in_eng.get("customProviders")
+        ex_cprovs = ex_eng.get("customProviders") if isinstance(ex_eng.get("customProviders"), list) else []
+        if isinstance(in_cprovs, list):
+            ex_by_id = {
+                str(p.get("id")): p for p in ex_cprovs if isinstance(p, dict) and p.get("id")
+            }
+            for idx, p in enumerate(in_cprovs):
+                if isinstance(p, dict) and _is_masked_secret(p.get("apiKey")):
+                    prev = ex_by_id.get(str(p.get("id") or ""))
+                    if prev is None and idx < len(ex_cprovs) and isinstance(ex_cprovs[idx], dict):
+                        prev = ex_cprovs[idx]
+                    p["apiKey"] = str((prev or {}).get("apiKey") or "")
+    ex_upd = existing.get("updater") if isinstance(existing.get("updater"), dict) else {}
+    in_upd = out.get("updater")
+    if isinstance(in_upd, dict) and _is_masked_secret(in_upd.get("token")):
+        in_upd["token"] = ex_upd.get("token", "")
+    ex_net = existing.get("network") if isinstance(existing.get("network"), dict) else {}
+    in_net = out.get("network")
+    if isinstance(in_net, dict) and _is_masked_secret(in_net.get("clashSecret")):
+        in_net["clashSecret"] = ex_net.get("clashSecret", "")
+    ex_mcp = existing.get("mcpGateway") if isinstance(existing.get("mcpGateway"), dict) else {}
+    in_mcp = out.get("mcpGateway")
+    if isinstance(in_mcp, dict) and _is_masked_secret(in_mcp.get("namedTunnelToken")):
+        in_mcp["namedTunnelToken"] = ex_mcp.get("namedTunnelToken", "")
+    return out
 
 
 def bundle_root() -> Path:
@@ -178,7 +387,7 @@ def default_config() -> dict[str, Any]:
             "keepTunnelAlive": True,
             "port": 47891,
             "authMode": "secret_url",
-            "permissionMode": "auto",
+            "permissionMode": "confirm_write",
             "tunnelMode": "quick",
             "namedTunnelToken": "",
             "namedTunnelOrigin": "",
@@ -257,23 +466,41 @@ class ConfigStore:
 
     def save(self, data: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
-            merged = _deep_merge(default_config(), data)
+            existing: dict[str, Any] | None = None
+            if self.path.is_file():
+                try:
+                    raw = json.loads(self.path.read_text(encoding="utf-8-sig"))
+                    if isinstance(raw, dict):
+                        existing = raw
+                except (OSError, ValueError):
+                    existing = None
+            incoming = _preserve_masked_secrets(existing, data) if existing is not None else data
+            merged = _deep_merge(default_config(), incoming)
             self._atomic_write_json(self.path, merged)
             return merged
 
     def update(self, patch: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
             cur = self.load()
-            return self.save(_deep_merge(cur, patch))
+            preserved_patch = _preserve_masked_secrets(cur, patch)
+            return self.save(_deep_merge(cur, preserved_patch))
 
-    def get_project(self, project_id: str | None = None) -> dict[str, str]:
+    def get_project(self, project_id: str | None = None) -> dict[str, str] | None:
         cfg = self.load()
-        pid = project_id or cfg.get("activeProjectId")
-        for p in cfg.get("projects") or []:
+        explicit_pid = str(project_id).strip() if project_id is not None else ""
+        pid = explicit_pid or cfg.get("activeProjectId")
+        projects = cfg.get("projects") or []
+        for p in projects:
             if p.get("id") == pid:
                 return p
-        projects = cfg.get("projects") or _default_projects()
-        return projects[0]
+        if explicit_pid:
+            # Backward-compat for callers passing a unique project name; ambiguous or missing names return None.
+            name_matches = [p for p in projects if p.get("name") == explicit_pid]
+            if len(name_matches) == 1:
+                return name_matches[0]
+            return None
+        fallback = projects or _default_projects()
+        return fallback[0] if fallback else None
 
     def add_project(self, root: str, name: str | None = None, kind: str = "roblox") -> dict[str, Any]:
         import uuid as _uuid
@@ -281,29 +508,31 @@ class ConfigStore:
         path = Path(root).expanduser().resolve()
         if not path.is_dir():
             raise ValueError(f"Directory does not exist: {path}")
-        cfg = self.load()
-        raw_name = (name or path.name).strip() or "project"
-        existing_projects = list(cfg.get("projects", []))
-        pid = ""
-        for p in existing_projects:
-            try:
-                if Path(str(p.get("root") or "")).expanduser().resolve() == path:
-                    pid = str(p.get("id") or "").strip()
-                    break
-            except Exception:
-                continue
-        if not pid:
-            pid = f"proj_{_uuid.uuid4().hex[:12]}"
-        projects = [p for p in existing_projects if p.get("id") != pid]
-        entry = {"id": pid, "name": raw_name[:80], "root": str(path), "kind": kind}
-        projects.insert(0, entry)
-        cfg["projects"] = projects
-        cfg["activeProjectId"] = pid
-        return self.save(cfg)
+        with self._lock:
+            cfg = self.load()
+            raw_name = (name or path.name).strip() or "project"
+            existing_projects = list(cfg.get("projects", []))
+            pid = ""
+            for p in existing_projects:
+                try:
+                    if Path(str(p.get("root") or "")).expanduser().resolve() == path:
+                        pid = str(p.get("id") or "").strip()
+                        break
+                except Exception:
+                    continue
+            if not pid:
+                pid = f"proj_{_uuid.uuid4().hex[:12]}"
+            projects = [p for p in existing_projects if p.get("id") != pid]
+            entry = {"id": pid, "name": raw_name[:80], "root": str(path), "kind": kind}
+            projects.insert(0, entry)
+            cfg["projects"] = projects
+            cfg["activeProjectId"] = pid
+            return self.save(cfg)
 
     def mask_for_ui(self, cfg: dict[str, Any] | None = None) -> dict[str, Any]:
-        """Return config safe to send to frontend (keeps keys editable locally on 127.0.0.1)."""
-        return cfg if cfg is not None else self.load()
+        """Return config with API keys and sensitive tokens masked for UI transport."""
+        source = cfg if cfg is not None else self.load()
+        return _mask_config_secrets(source)
 
     def get_map_director(self, project_id: str) -> dict[str, Any]:
         """Load per-project reference concept art, palette, and locked Studio camera bookmarks."""

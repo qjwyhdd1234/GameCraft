@@ -1556,7 +1556,15 @@ class DreamcraftMcpGateway:
             return f"{base}/mcp"
         return f"{base}/mcp/{self._secret}"
 
-    def status(self) -> dict[str, Any]:
+    def _mask_endpoint_url(self, url: str) -> str:
+        raw = str(url or "")
+        if not raw:
+            return ""
+        if self._secret and self._secret in raw:
+            return raw.replace(self._secret, "<redacted>")
+        return raw
+
+    def status(self, *, include_secrets: bool = False) -> dict[str, Any]:
         cfg = self._cfg()
         t_st = self.tunnel.status()
         auth_mode = str(cfg.get("authMode") or "secret_url")
@@ -1572,21 +1580,31 @@ class DreamcraftMcpGateway:
             for k, v in self._approvals.items()
             if not v.get("resolved")
         ]
+        local_url = self._mcp_endpoint_url(f"http://127.0.0.1:{self._port}")
+        voice_url = f"http://127.0.0.1:{self._port}/mcp-voice/{self._secret}"
+        public_url = self._mcp_endpoint_url(t_st["origin"]) if t_st.get("running") and t_st.get("origin") else ""
+        active_url = self._mcp_endpoint_url(origin)
+        if not include_secrets:
+            local_url = self._mask_endpoint_url(local_url)
+            voice_url = self._mask_endpoint_url(voice_url)
+            public_url = self._mask_endpoint_url(public_url)
+            active_url = self._mask_endpoint_url(active_url)
         return {
             "running": self._running,
             "port": self._port,
             "autoStart": bool(cfg.get("autoStart", False)),
             "keepTunnelAlive": bool(cfg.get("keepTunnelAlive", True)),
             "authMode": auth_mode,
-            "permissionMode": str(cfg.get("permissionMode") or "auto"),
+            "permissionMode": str(cfg.get("permissionMode") or "confirm_write"),
             "tunnelMode": str(cfg.get("tunnelMode") or "quick"),
             "namedTunnelOrigin": str(cfg.get("namedTunnelOrigin") or ""),
             "hasNamedTunnelToken": bool(str(cfg.get("namedTunnelToken") or "").strip()),
+            "hasSecretUrl": auth_mode != "oauth" and bool(self._secret),
             "autoWatchDownloads": bool(cfg.get("autoWatchDownloads", True)),
-            "localEndpointUrl": self._mcp_endpoint_url(f"http://127.0.0.1:{self._port}"),
-            "voiceLocalEndpointUrl": f"http://127.0.0.1:{self._port}/mcp-voice/{self._secret}",
-            "publicEndpointUrl": self._mcp_endpoint_url(t_st["origin"]) if t_st.get("running") and t_st.get("origin") else "",
-            "activeEndpointUrl": self._mcp_endpoint_url(origin),
+            "localEndpointUrl": local_url,
+            "voiceLocalEndpointUrl": voice_url,
+            "publicEndpointUrl": public_url,
+            "activeEndpointUrl": active_url,
             "tunnel": t_st,
             "pendingApprovals": pending,
             "recentCalls": self._recent_calls[-12:],
@@ -2420,7 +2438,7 @@ class DreamcraftMcpGateway:
             return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": f"Unknown tool: {tool_name}"}}
 
         # Permission boundary check
-        perm_mode = str(self._cfg().get("permissionMode") or "auto")
+        perm_mode = str(self._cfg().get("permissionMode") or "confirm_write")
         needs_confirm = tool_name in _MUTATING_MCP_TOOLS
         if tool_name == "dreamcraft_execute_luau" and not _is_mutating_luau(str(args.get("script") or "")):
             needs_confirm = False

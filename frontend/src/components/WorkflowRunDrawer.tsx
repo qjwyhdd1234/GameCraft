@@ -118,8 +118,28 @@ export const WorkflowRunDrawer: React.FC<Props> = ({
     opRef.current = op;
     setBusyAction(`restore:${cpId}`);
     try {
-      const res = await api.restoreCheckpoint(cpId, { project_id: projectId, restore_place: restorePlace }, op.control);
+      let res: any;
+      try {
+        res = await api.restoreCheckpoint(cpId, { project_id: projectId, restore_place: restorePlace }, op.control);
+      } catch (err: any) {
+        if (op.cancelled || isAbortError(err)) return;
+        const msg = String(err?.message || err);
+        if (msg.includes("legacy_checkpoint_root_unverified")) {
+          const ok = typeof window !== "undefined" && window.confirm("该旧存档点缺少工程目录记录，是否确认仍要恢复到当前项目？");
+          if (!ok) {
+            onToast("已取消恢复旧存档点");
+            return;
+          }
+          res = await api.restoreCheckpoint(cpId, { project_id: projectId, restore_place: restorePlace, confirm_legacy: true }, op.control);
+        } else {
+          throw err;
+        }
+      }
       if (op.cancelled) return;
+      if (!res || res.ok === false) {
+        onToast(`回滚失败：${res?.error || res?.notes?.[0] || "恢复检查点失败"}`);
+        return;
+      }
       await load();
       onRefreshDiff?.();
       onToast(res.notes?.[0] || `已回滚至存档点 ${cpId}`);

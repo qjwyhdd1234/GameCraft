@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -19,6 +20,7 @@ import re
 import shutil
 import socket
 import subprocess
+import tempfile
 from typing import Any
 from urllib.parse import urlparse
 import uuid
@@ -435,13 +437,56 @@ class CheckpointManager:
         snapshot_id: str = "",
         save_studio: bool = True,
     ) -> dict[str, Any]:
+        def _sha256_file(path: Path) -> str:
+            h = hashlib.sha256()
+            with path.open("rb") as fh:
+                for chunk in iter(lambda: fh.read(65536), b""):
+                    h.update(chunk)
+            return h.hexdigest()
+
+        def _atomic_copy_file(src: Path, dst: Path) -> None:
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp_name = tempfile.mkstemp(prefix=f".{dst.name}.", suffix=".tmp", dir=str(dst.parent))
+            tmp_path = Path(tmp_name)
+            try:
+                with os.fdopen(fd, "wb") as out_f, src.open("rb") as in_f:
+                    shutil.copyfileobj(in_f, out_f, length=65536)
+                    out_f.flush()
+                    os.fsync(out_f.fileno())
+                try:
+                    shutil.copystat(src, tmp_path)
+                except OSError:
+                    pass
+                os.replace(tmp_path, dst)
+            except BaseException:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise
+
         cp_id = f"cp_{uuid.uuid4().hex[:10]}"
         cp_dir = self._safe_project_dir(project_id) / cp_id
         git_head = ""
         git_stash_ref = ""
         backed_files: list[str] = []
+        manifest: list[dict[str, Any]] = []
+        skipped_files: list[dict[str, str]] = []
+        skipped_count = 0
+        truncated = False
         place_backup = ""
         studio_saved = False
+        max_backed_files = 400
+        max_file_bytes = 512 * 1024
+        max_skipped_recorded = 500
+
+        def _record_skip(rel_path: str, reason: str) -> None:
+            nonlocal skipped_count, truncated
+            skipped_count += 1
+            if reason in ("too_large", "over_limit"):
+                truncated = True
+            if len(skipped_files) < max_skipped_recorded:
+                skipped_files.append({"path": rel_path, "reason": reason})
 
         ok_repo, _ = await asyncio.to_thread(_run_git, project_root, ["rev-parse", "--is-inside-work-tree"])
         if ok_repo:
@@ -455,31 +500,108 @@ class CheckpointManager:
             if ok_s and stash_out:
                 git_stash_ref = stash_out
 
-            # Also copy small dirty/untracked files (<= 512KB, up to 40) so untracked files can also be restored
-            ok_st, st_out = await asyncio.to_thread(_run_git, project_root, ["-c", "core.quotepath=false", "status", "--porcelain"])
+            # Copy dirty & recursively enumerated untracked files (-uall) so nested untracked files can also be restored
+            ok_st, st_out = await asyncio.to_thread(
+                _run_git, project_root, ["-c", "core.quotepath=false", "status", "--porcelain", "-uall"]
+            )
             if ok_st and st_out:
                 def _copy_dirty_files() -> list[str]:
                     copied: list[str] = []
                     files_dir = cp_dir / "files"
                     root_res = project_root.resolve()
-                    for line in st_out.splitlines()[:40]:
+                    for line in st_out.splitlines():
                         if len(line) < 4:
                             continue
                         rel = line[3:].strip().strip('"')
                         if " -> " in rel:
                             rel = rel.split(" -> ", 1)[1].strip().strip('"')
-                        src_p = (project_root / rel).resolve()
+                        raw_src = project_root / rel
                         try:
-                            if src_p.is_file() and root_res in src_p.parents and src_p.stat().st_size <= 512 * 1024:
-                                dst = files_dir / rel
-                                dst.parent.mkdir(parents=True, exist_ok=True)
-                                shutil.copy2(src_p, dst)
-                                copied.append(rel)
+                            if raw_src.is_symlink():
+                                _record_skip(rel, "symlink")
+                                continue
+                            src_p = raw_src.resolve()
+                            if root_res not in src_p.parents:
+                                _record_skip(rel, "symlink")
+                                continue
+                            if not src_p.is_file():
+                                continue
+                            sz = src_p.stat().st_size
+                            if sz > max_file_bytes:
+                                _record_skip(rel, "too_large")
+                                continue
+                            if len(copied) >= max_backed_files:
+                                _record_skip(rel, "over_limit")
+                                continue
+                            dst = files_dir / rel
+                            dst.parent.mkdir(parents=True, exist_ok=True)
+                            shutil.copy2(src_p, dst)
+                            digest = _sha256_file(dst)
+                            copied.append(rel)
+                            manifest.append({"path": rel, "size": sz, "sha256": digest})
                         except OSError:
-                            pass
+                            _record_skip(rel, "read_error")
                     return copied
 
                 backed_files = await asyncio.to_thread(_copy_dirty_files)
+        else:
+            # Non-Git ("plain") project: back up project files so restore is real and verifiable
+            def _copy_plain_project_files() -> list[str]:
+                copied: list[str] = []
+                files_dir = cp_dir / "files"
+                root_res = project_root.resolve()
+                skip_dirs = {".git", "node_modules", "__pycache__", ".venv", ".venv-mac", "dist", "build", ".genex-cache"}
+                for dirpath, dirnames, filenames in os.walk(root_res, followlinks=False):
+                    kept_dirs: list[str] = []
+                    for d in sorted(dirnames):
+                        if d in skip_dirs:
+                            continue
+                        dp = Path(dirpath) / d
+                        if dp.is_symlink():
+                            try:
+                                _record_skip(dp.relative_to(root_res).as_posix(), "symlink")
+                            except ValueError:
+                                pass
+                            continue
+                        kept_dirs.append(d)
+                    dirnames[:] = kept_dirs
+                    for fname in sorted(filenames):
+                        low = fname.lower()
+                        if low.endswith((".rbxl", ".rbxlx")):
+                            continue
+                        raw_src = Path(dirpath) / fname
+                        try:
+                            rel = raw_src.relative_to(root_res).as_posix()
+                        except ValueError:
+                            continue
+                        try:
+                            if raw_src.is_symlink():
+                                _record_skip(rel, "symlink")
+                                continue
+                            src_p = raw_src.resolve()
+                            if root_res not in src_p.parents:
+                                _record_skip(rel, "symlink")
+                                continue
+                            if not src_p.is_file():
+                                continue
+                            sz = src_p.stat().st_size
+                            if sz > max_file_bytes:
+                                _record_skip(rel, "too_large")
+                                continue
+                            if len(copied) >= max_backed_files:
+                                _record_skip(rel, "over_limit")
+                                continue
+                            dst = files_dir / rel
+                            dst.parent.mkdir(parents=True, exist_ok=True)
+                            shutil.copy2(src_p, dst)
+                            digest = _sha256_file(dst)
+                            copied.append(rel)
+                            manifest.append({"path": rel, "size": sz, "sha256": digest})
+                        except OSError:
+                            _record_skip(rel, "read_error")
+                return copied
+
+            backed_files = await asyncio.to_thread(_copy_plain_project_files)
 
         # Save live Roblox Studio place + lightweight backup of .rbxl/.rbxlx (<= 80MB, keep newest 5)
         studio_save_error = ""
@@ -539,6 +661,11 @@ class CheckpointManager:
             meta={
                 "backedFiles": backed_files,
                 "backedFileCount": len(backed_files),
+                "manifest": manifest,
+                "skippedFiles": skipped_files,
+                "skippedFileCount": skipped_count,
+                "truncated": truncated,
+                "backupMode": "git" if ok_repo else "plain_files",
                 "placeBackup": place_backup,
                 "isGitRepo": ok_repo,
                 "studioSaveError": studio_save_error,
@@ -577,45 +704,228 @@ class CheckpointManager:
         cp = self.db.get_checkpoint(checkpoint_id)
         if not cp:
             raise ValueError(f"Checkpoint not found: {checkpoint_id}")
-        cp_root = str((cp.get("meta") or {}).get("projectRoot") or "").strip()
+        cp_meta = cp.get("meta") if isinstance(cp.get("meta"), dict) else {}
+        cp_root = str(cp_meta.get("projectRoot") or "").strip()
         if cp_root and Path(cp_root).resolve() != project_root.resolve():
             raise ValueError(f"checkpoint_project_root_mismatch: {cp_root} != {project_root.resolve()}")
         restored: list[str] = []
         notes: list[str] = []
+        git_restored = False
+
+        def _sha256_file(path: Path) -> str:
+            h = hashlib.sha256()
+            with path.open("rb") as fh:
+                for chunk in iter(lambda: fh.read(65536), b""):
+                    h.update(chunk)
+            return h.hexdigest()
+
+        def _atomic_copy_file(src: Path, dst: Path) -> None:
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp_name = tempfile.mkstemp(prefix=f".{dst.name}.", suffix=".tmp", dir=str(dst.parent))
+            tmp_path = Path(tmp_name)
+            try:
+                with os.fdopen(fd, "wb") as out_f, src.open("rb") as in_f:
+                    shutil.copyfileobj(in_f, out_f, length=65536)
+                    out_f.flush()
+                    os.fsync(out_f.fileno())
+                try:
+                    shutil.copystat(src, tmp_path)
+                except OSError:
+                    pass
+                os.replace(tmp_path, dst)
+            except BaseException:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise
+
+        bdir = Path(cp["backup_dir"]) if cp.get("backup_dir") else None
+        froot = (bdir / "files") if bdir else None
+        raw_manifest = cp_meta.get("manifest")
+        manifest_entries = [m for m in raw_manifest if isinstance(m, dict) and m.get("path")] if isinstance(raw_manifest, list) else []
+        backed_list = [str(p) for p in (cp_meta.get("backedFiles") or []) if p]
+
+        missing_files: list[str] = []
+        corrupted_files: list[dict[str, Any]] = []
+        verified_pairs: list[tuple[Path, str]] = []
+
+        # Verify ALL backed files against manifest BEFORE mutating project_root
+        if manifest_entries:
+            froot_res = froot.resolve() if (froot and froot.is_dir()) else None
+            for entry in manifest_entries:
+                rel = str(entry.get("path") or "")
+                expected_size = entry.get("size")
+                expected_sha = str(entry.get("sha256") or "")
+                if not froot_res or not froot:
+                    missing_files.append(rel)
+                    continue
+                src = froot / rel
+                if not src.exists() and not src.is_symlink():
+                    missing_files.append(rel)
+                    continue
+                if src.is_symlink():
+                    corrupted_files.append({"path": rel, "reason": "symlink"})
+                    continue
+                try:
+                    src_res = src.resolve()
+                except OSError:
+                    corrupted_files.append({"path": rel, "reason": "resolve_error"})
+                    continue
+                if froot_res not in src_res.parents or not src_res.is_file():
+                    corrupted_files.append({"path": rel, "reason": "outside_backup_root"})
+                    continue
+                try:
+                    actual_size = src_res.stat().st_size
+                    if expected_size is not None and actual_size != int(expected_size):
+                        corrupted_files.append({
+                            "path": rel,
+                            "reason": "size_mismatch",
+                            "expectedSize": int(expected_size),
+                            "actualSize": actual_size,
+                        })
+                        continue
+                    actual_sha = await asyncio.to_thread(_sha256_file, src_res)
+                    if expected_sha and actual_sha != expected_sha:
+                        corrupted_files.append({
+                            "path": rel,
+                            "reason": "sha256_mismatch",
+                            "expectedSha256": expected_sha,
+                            "actualSha256": actual_sha,
+                        })
+                        continue
+                    verified_pairs.append((src_res, rel))
+                except OSError as exc:
+                    corrupted_files.append({"path": rel, "reason": "read_error", "detail": str(exc)[:120]})
+        elif backed_list:
+            froot_res = froot.resolve() if (froot and froot.is_dir()) else None
+            for rel in backed_list:
+                if not froot_res or not froot:
+                    missing_files.append(rel)
+                    continue
+                src = froot / rel
+                if not src.exists() and not src.is_symlink():
+                    missing_files.append(rel)
+                    continue
+                if src.is_symlink():
+                    corrupted_files.append({"path": rel, "reason": "symlink"})
+                    continue
+                src_res = src.resolve()
+                if froot_res not in src_res.parents or not src_res.is_file():
+                    corrupted_files.append({"path": rel, "reason": "outside_backup_root"})
+                    continue
+                verified_pairs.append((src_res, rel))
+        elif froot and froot.is_dir():
+            froot_res = froot.resolve()
+            for f in froot.rglob("*"):
+                if f.is_symlink():
+                    continue
+                try:
+                    f_res = f.resolve()
+                except OSError:
+                    continue
+                if froot_res not in f_res.parents or not f_res.is_file():
+                    continue
+                rel = f.relative_to(froot).as_posix()
+                verified_pairs.append((f_res, rel))
+
+        if missing_files or corrupted_files:
+            integrity_status = "partial" if verified_pairs else ("corrupt" if corrupted_files else "missing")
+            err_code = "backup_corrupted" if corrupted_files else "backup_files_missing"
+            notes.append(
+                f"备份完整性校验失败（{integrity_status}）：缺失 {len(missing_files)} 个，损坏/篡改 {len(corrupted_files)} 个，已中止恢复以免损坏工程。"
+            )
+            return {
+                "ok": False,
+                "error": err_code,
+                "integrityStatus": integrity_status,
+                "detail": f"备份文件校验未通过（缺失 {len(missing_files)}，损坏 {len(corrupted_files)}），已中止恢复。",
+                "missingFiles": missing_files,
+                "corruptedFiles": corrupted_files,
+                "checkpoint": cp,
+                "restoredFiles": [],
+                "notes": notes,
+            }
 
         ref = str(cp.get("git_stash_ref") or cp.get("git_head") or "").strip()
         if ref:
             ok_chk, out = await asyncio.to_thread(_run_git, project_root, ["checkout", ref, "--", "."], 15.0)
             if ok_chk:
+                git_restored = True
                 notes.append(f"已将 Git 工作区跟踪文件恢复到存档点 {ref[:8]}")
             else:
-                notes.append(f"Git 恢复提示：{out[:160]}")
+                notes.append(f"Git 恢复失败：{out[:160]}")
+                return {
+                    "ok": False,
+                    "error": "git_restore_failed",
+                    "detail": out[:200] or "git checkout failed",
+                    "checkpoint": cp,
+                    "restoredFiles": restored,
+                    "notes": notes,
+                }
 
-        bdir = Path(cp["backup_dir"]) if cp.get("backup_dir") else None
-        if bdir and (bdir / "files").is_dir():
-            froot = bdir / "files"
-            for f in froot.rglob("*"):
-                if not f.is_file():
-                    continue
-                rel = f.relative_to(froot).as_posix()
-                dst = (project_root / rel).resolve()
-                if project_root.resolve() in dst.parents:
-                    dst.parent.mkdir(parents=True, exist_ok=True)
-                    await asyncio.to_thread(shutil.copy2, f, dst)
-                    restored.append(rel)
+        proj_res = project_root.resolve()
+        for src_res, rel in verified_pairs:
+            raw_dst = project_root / rel
+            if raw_dst.is_symlink():
+                notes.append(f"已跳过工程内符号链接目标：{rel}")
+                continue
+            dst = raw_dst.resolve()
+            if proj_res not in dst.parents:
+                continue
+            await asyncio.to_thread(_atomic_copy_file, src_res, dst)
+            restored.append(rel)
 
         if restore_place and bdir and (bdir / "place").is_dir():
-            for pf in (bdir / "place").iterdir():
-                if pf.is_file():
-                    dst = (project_root / pf.name).resolve()
-                    await asyncio.to_thread(shutil.copy2, pf, dst)
+            pdir = bdir / "place"
+            pdir_res = pdir.resolve()
+            for pf in pdir.iterdir():
+                if pf.is_symlink():
+                    continue
+                pf_res = pf.resolve()
+                if pdir_res not in pf_res.parents or not pf_res.is_file():
+                    continue
+                raw_dst = project_root / pf.name
+                if raw_dst.is_symlink():
+                    continue
+                dst = raw_dst.resolve()
+                if proj_res in dst.parents:
+                    await asyncio.to_thread(_atomic_copy_file, pf_res, dst)
                     restored.append(pf.name)
                     notes.append(f"已还原场景文件 {pf.name}（请在 Roblox Studio 中重新打开以加载）")
 
+        expected_backed = int(cp_meta.get("backedFileCount") or len(manifest_entries) or len(backed_list))
+        if expected_backed > 0 and not restored:
+            return {
+                "ok": False,
+                "error": "backup_files_missing",
+                "integrityStatus": "missing",
+                "detail": "存档点记录的备份文件目录不存在或已缺失，未能恢复任何文件。",
+                "missingFiles": backed_list or [m.get("path", "") for m in manifest_entries],
+                "corruptedFiles": [],
+                "checkpoint": cp,
+                "restoredFiles": [],
+                "notes": notes,
+            }
+        if not git_restored and not restored:
+            return {
+                "ok": False,
+                "error": "no_restorable_backup",
+                "integrityStatus": "missing",
+                "detail": "该存档点没有可恢复的 Git 快照或文件备份，无法确认恢复成功。",
+                "checkpoint": cp,
+                "restoredFiles": [],
+                "notes": notes,
+            }
+
         return {
             "ok": True,
+            "integrityStatus": "complete",
+            "truncated": bool(cp_meta.get("truncated")),
+            "skippedFiles": list(cp_meta.get("skippedFiles") or []),
             "checkpoint": cp,
             "restoredFiles": restored,
+            "gitRestored": git_restored,
             "notes": notes,
         }
 

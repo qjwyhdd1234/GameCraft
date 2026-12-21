@@ -34,7 +34,7 @@ jobs:
 
       - name: Verify backend regression suite
         run: |
-          python3 -m pip install -r backend/requirements.txt
+          python3 -m pip install -e ./backend
           GAMECRAFT_DATA_DIR=/tmp/gc_ci_data PYTHONPATH=backend python3 -m unittest discover -s backend/tests -p "test_*.py"
 
       - name: Build frontend
@@ -49,27 +49,54 @@ jobs:
           curl -fSL "https://huggingface.co/Acly/MobileSAM/resolve/main/sam_mask_decoder_multi.onnx" \
             -o models/mobilesam/sam_mask_decoder_multi.onnx
 
-      - name: Build native .app and .dmg
+      - name: Build native GameCraft.app, .dmg and .zip
         run: |
           chmod +x macos/build_mac_app.sh
           bash macos/build_mac_app.sh
           VER="$(python3 -c 'import json; print(json.load(open("version.json", encoding="utf-8"))["version"])')"
           ARCH="$(uname -m)"
           cp -f "dist/GameCraft-macOS-${ARCH}.dmg" "dist/GameCraft-${VER}-macOS-${ARCH}.dmg"
+          ditto -c -k --sequesterRsrc --keepParent "dist/GameCraft.app" "dist/GameCraft-${VER}-macOS-${ARCH}.zip"
+          ls -lh "dist/GameCraft-${VER}-macOS-${ARCH}.dmg" "dist/GameCraft-${VER}-macOS-${ARCH}.zip"
 
-      - name: Upload macOS ARM64 DMG artifact
+      - name: Upload macOS ARM64 release assets
         uses: actions/upload-artifact@v4
         with:
           name: gamecraft-macos-arm64
           path: |
             dist/GameCraft-*-macOS-*.dmg
+            dist/GameCraft-*-macOS-*.zip
             dist/GameCraft-macOS-*.dmg
           retention-days: 30
 
-      - name: Publish DMG to GitHub Release (on v* tag)
+      - name: Prepare macOS release notes
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          python3 -c '
+          import json
+          data = json.load(open("version.json", encoding="utf-8"))
+          notes = data.get("notes", "")
+          ver = data.get("version", "")
+          lines = [
+              f"## GameCraft {ver}",
+              "",
+              notes,
+              "",
+              "### 安装包说明",
+              f"- **macOS (Apple Silicon M1-M4)**：`GameCraft-{ver}-macOS-arm64.dmg`（或 `GameCraft-{ver}-macOS-arm64.zip` 解压后拖入「应用程序」）",
+              f"- **Windows (x64)**：`GameCraft-{ver}-win64.zip`（解压后运行 `GameCraft/GameCraft.exe`）",
+              "",
+          ]
+          open("RELEASE_NOTES.md", "w", encoding="utf-8").write("\n".join(lines))
+          '
+
+      - name: Publish macOS assets to GitHub Release (on v* tag)
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ github.ref_name }}
+          name: GameCraft ${{ github.ref_name }}
+          body_path: RELEASE_NOTES.md
           files: |
             dist/GameCraft-*-macOS-*.dmg
+            dist/GameCraft-*-macOS-*.zip

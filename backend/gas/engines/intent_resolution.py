@@ -18,12 +18,20 @@ from typing import Any
 
 # Negative / preservation constraint extraction patterns
 _FORBID_ZH_RE = re.compile(
-    r"(?:不要|别|勿|请勿|切勿|不能|千万别|千万不要)"
-    r"(?:去)?(?:动|改|修改|删|删除|移除|碰|破坏|替换|覆盖|影响|变)"
+    r"(?:不要|别|勿|请勿|切勿|不能|千万别|千万不要|禁止|严禁|不准|不允许)"
+    r"(?:去)?(修改|删除|移除|破坏|替换|覆盖|影响|销毁|动|改|删|碰|变)"
     r"(?:到|掉|了)?\s*([^，。！？；,;!?\n]{1,24})"
 )
+_FORBID_BA_ZH_RE = re.compile(
+    r"(?:不要|别|勿|请勿|切勿|不能|千万别|千万不要|禁止|严禁|不准|不允许)"
+    r"(?:去)?(?:把|将)\s*([^，。！？；,;!?\n]{1,20}?)\s*"
+    r"(修改|删除|移除|破坏|替换|覆盖|影响|销毁|改|动|删|碰|变)(?:了|掉|到)?(?=[，。！？；,;!?\n\s]|$)"
+)
+_LOCK_ZH_RE = re.compile(
+    r"(?:锁定|锁住|锁死|固定住?)\s*([^，。！？；,;!?\n]{1,24})"
+)
 _FORBID_BLOCK_ZH_RE = re.compile(
-    r"(?:(?:不要|别|勿|请勿|切勿|不能|千万别|千万不要)(?:去)?(?:挡住|挡着|遮挡|遮住|堵住|占用|盖住|压住|侵入)|"
+    r"(?:(?:不要|别|勿|请勿|切勿|不能|千万别|千万不要|禁止|严禁|不准|不允许)(?:去)?(?:挡住|挡着|遮挡|遮住|堵住|占用|盖住|压住|侵入)|"
     r"(?:避开|绕开|让开))"
     r"\s*([^，。！？；,;!?\n]{1,24})"
 )
@@ -34,13 +42,22 @@ _PRESERVE_ZH_RE = re.compile(
 _UNCHANGED_ZH_RE = re.compile(
     r"(?:^|[，。！？；,;!?、\s])([^，。！？；,;!?、\s]{1,16}?)(?:保持不变|维持不变|保持原样|维持原样|不要变|别变|不变)(?=[，。！？；,;!?\n]|$)"
 )
+_ONLY_MODIFY_ZH_RE = re.compile(
+    r"(?:只|仅|仅仅)(?:改|修改|调整|调|动|变动|更新|编辑)\s*([^，。！？；,;!?\n]{1,24})"
+)
 _FORBID_EN_RE = re.compile(
-    r"\b(?:don't|do not|never)\s+(?:touch|change|modify|delete|remove|overwrite|alter|block)\s+"
-    r"(?:the\s+)?([a-zA-Z0-9_\- ]{2,28})",
+    r"\b(?:don't|do not|never)\s+(touch|change|modify|delete|remove|overwrite|alter|block|move)\s+"
+    r"(?:(?:the|a|an)\s+)?([a-zA-Z0-9_\u4e00-\u9fff\- ]{1,28})",
     re.IGNORECASE,
 )
 _PRESERVE_EN_RE = re.compile(
-    r"\b(?:keep|preserve|leave)\s+(?:the\s+)?([a-zA-Z0-9_\- ]{2,28})",
+    r"\b(?:keep|preserve|leave|lock)\s+"
+    r"(?:(?:the|a|an)\s+)?([a-zA-Z0-9_\u4e00-\u9fff\- ]{1,28})",
+    re.IGNORECASE,
+)
+_ONLY_MODIFY_EN_RE = re.compile(
+    r"\bonly\s+(?:change|modify|edit|adjust|update|paint|recolor|scale|move)\s+"
+    r"(?:(?:the|a|an)\s+)?([a-zA-Z0-9_\u4e00-\u9fff\- ]{1,28})",
     re.IGNORECASE,
 )
 
@@ -51,6 +68,13 @@ _TRAILING_PARTICLES_RE = re.compile(
 _LEADING_PARTICLES_RE = re.compile(
     r"^(?:但是|但|不过|同时|并且|而且|而|把|将|这[个棵座间条辆只盏块栋]?|那[个棵座间条辆只盏块栋]?|原有|原来|当前|现在|的)+"
 )
+_LEADING_EN_ARTICLE_RE = re.compile(r"^(?:the|a|an)\s+", re.IGNORECASE)
+_TRAILING_EN_CLAUSE_RE = re.compile(r"\s+(?:and|but|then|or|only|unchanged|intact|as\s+is)\b.*$", re.IGNORECASE)
+_ONLY_PROP_SUFFIX_RE = re.compile(
+    r"(?:的)?(?:颜色|色彩|大小|尺寸|高度|宽度|长度|位置|角度|旋转|透明度|形状|材质|发射率|数值|值|属性|\s+(?:color|size|pos|position|rot|rotation|opacity|rate|scale))$",
+    re.IGNORECASE,
+)
+_ONLY_VALUE_CLAUSE_RE = re.compile(r"(?:改成|改为|调成|调为|调到|变成|变为|设为|为|成|到|\s+(?:to|into|as)\b).*$", re.IGNORECASE)
 
 # Negated high-risk clauses (e.g. "先不要写回实机，只看预览", "别清空场景，先给我看看")
 _NEGATED_HIGH_RISK_RE = re.compile(
@@ -75,12 +99,15 @@ _STUDIO_WRITEBACK_RE = re.compile(
     re.IGNORECASE,
 )
 _BULK_DESTRUCTIVE_RE = re.compile(
-    r"(?:清空全部|全部删除|删除所有|删掉所有|"
-    r"清空(?:整个)?(?:场景|地图|舞台|工作台|项目|工程)|"
-    r"重置整个|销毁全部|全部清空|"
-    r"(?:删除|删掉|移除|销毁|清除)[^，。！？；,;!?\n]{0,12}(?:所有|全部)|"
-    r"(?:把|将)?[^，。！？；,;!?\n]{0,16}(?:全部|所有|统统|全都)(?:删掉|删除|清空|移除|清掉|换掉|替换|重建|推平|销毁)|"
-    r"clear\s+all|delete\s+all|remove\s+all|reset\s+everything|wipe\s+scene)",
+    r"(?:清空全部|全部删除|删除所有|删掉所有|全清空|全清掉|全删掉|全删了|全清了|"
+    r"清空(?:一下|下)?(?:整个)?(?:场景|地图|舞台|工作台|项目|工程)|"
+    r"(?:场景|地图|舞台|工作台|项目|工程)[^，。！？；,;!?\n]{0,8}(?:全清|全删|清空|清掉|删光|抹掉|推平|铲平|摧毁|重置)|"
+    r"重置(?:一下|下)?整个(?:场景|地图|舞台|工作台|项目|工程)?|"
+    r"(?:销毁|摧毁|抹掉|抹除|推平|铲平|清除|清掉|清空|删光|删掉|删除)(?:一下|下)?(?:整个|所有|全部)(?:场景|地图|舞台|工作台|项目|工程|建筑|东西|模型|物件|对象)?|"
+    r"(?:删除|删掉|移除|销毁|摧毁|清除|清掉|抹掉|推平|铲平)[^，。！？；,;!?\n]{0,12}(?:所有|全部)|"
+    r"(?:把|将)?[^，。！？；,;!?\n]{0,16}(?:全部|所有|统统|全都|全|都)(?:删掉|删除|清空|移除|清掉|清了|删了|删光|抹掉|换掉|替换|重建|推平|销毁|摧毁)|"
+    r"(?:clear|delete|remove|wipe|reset|destroy|erase)\s+(?:all|everything|(?:the\s+)?(?:whole|entire)\s+(?:scene|map|stage|world|project|workspace))|"
+    r"wipe\s+scene)",
     re.IGNORECASE,
 )
 
@@ -90,14 +117,15 @@ _MUTATE_VERB_RE = re.compile(
     r"移动|挪|挪走|换掉|去掉|抹掉|推平|铲平|调整|调大|调小|调高|调低|调亮|调暗|"
     r"放大|缩小|变大|变小|变高|变低|变亮|变暗|改大|改小|改高|改低|改亮|改暗|"
     r"旋转|拉高|拉宽|拉长|缩短|加宽|加高|改宽|改窄|改色|涂|"
-    r"delete|remove|clear|replace|modify|change|move|destroy|overwrite|resize|scale|rotate|recolor)",
+    r"delete|remove|clear|replace|modify|change|move|destroy|overwrite|resize|scale|rotate|recolor|"
+    r"mirror|duplicate|make|brighten|darken|widen|shorten|lengthen|enlarge|shrink|flip)",
     re.IGNORECASE,
 )
 
 # Deictic pronouns indicating an external target reference
 _DEICTIC_RE = re.compile(
     r"(?:那边|那儿|那里|这边|这儿|这里|那个|这个|它们|它|这几个|那几个|"
-    r"\bthat\s+one\b|\bthis\s+one\b|\bover\s+there\b|\bit\b)",
+    r"\bthat\s+one\b|\bthis\s+one\b|\bover\s+there\b|\bit\b|\bthis\b|\bthat\b|\bpart\b|\bselected\b|\bcurrent\b)",
     re.IGNORECASE,
 )
 
@@ -120,16 +148,29 @@ _CREATIVE_OPEN_RE = re.compile(
 )
 
 
-def _clean_target(raw: str) -> str:
+def _clean_target(raw: str, *, is_only_modify: bool = False) -> str:
     text = str(raw or "").strip()
-    text = re.split(r"[，。！？；,;!?\n]|(?:但是|不过|然后|并且|而且|只改|只调|只动)", text, maxsplit=1)[0]
+    if is_only_modify:
+        text = re.split(r"[，。！？；,;!?\n]|(?:但是|不过|然后|并且|而且)", text, maxsplit=1)[0]
+        text = _ONLY_VALUE_CLAUSE_RE.sub("", text).strip()
+        text = _ONLY_PROP_SUFFIX_RE.sub("", text).strip()
+    else:
+        text = re.split(r"[，。！？；,;!?\n]|(?:但是|不过|然后|并且|而且|只改|只调|只动|仅改|仅修改)", text, maxsplit=1)[0]
+    text = _LEADING_EN_ARTICLE_RE.sub("", text).strip()
     text = _LEADING_PARTICLES_RE.sub("", text).strip()
-    text = _TRAILING_PARTICLES_RE.sub("", text).strip()
+    text = _TRAILING_EN_CLAUSE_RE.sub("", text).strip()
+    if text not in {"别的", "其他的", "其它的"}:
+        text = _TRAILING_PARTICLES_RE.sub("", text).strip()
     return text
 
 
+def _is_delete_verb(verb: str) -> bool:
+    v = (verb or "").lower()
+    return v in {"删", "删除", "移除", "销毁", "delete", "remove"}
+
+
 def extract_constraints(text: str) -> list[dict[str, str]]:
-    """Extract explicit negative / preservation constraints from an utterance."""
+    """Extract explicit negative / preservation / only-modify constraints from an utterance."""
     raw = str(text or "").strip()
     if not raw:
         return []
@@ -137,12 +178,12 @@ def extract_constraints(text: str) -> list[dict[str, str]]:
     found: list[dict[str, str]] = []
     seen: set[str] = set()
 
-    def _add(target_raw: str, kind: str, matched: str) -> None:
-        cleaned = _clean_target(target_raw)
+    def _add(target_raw: str, kind: str, matched: str, *, is_only_modify: bool = False) -> None:
+        cleaned = _clean_target(target_raw, is_only_modify=is_only_modify)
         if not cleaned or len(cleaned) < 1:
             return
-        # Skip purely generic pronouns
-        if cleaned in {"它", "这个", "那个", "这边", "那边", "原样", "不变", "实机", "场景", "地图", "it", "this", "that"}:
+        # Skip purely generic pronouns / articles
+        if cleaned.lower() in {"它", "这个", "那个", "这边", "那边", "原样", "不变", "实机", "场景", "地图", "it", "this", "that", "the", "a", "an"}:
             return
         key = f"{kind}:{cleaned.lower()}"
         if key in seen:
@@ -151,17 +192,28 @@ def extract_constraints(text: str) -> list[dict[str, str]]:
         found.append({"target": cleaned, "kind": kind, "raw": matched.strip()})
 
     for m in _FORBID_ZH_RE.finditer(raw):
-        _add(m.group(1), "forbid_modify", m.group(0))
+        kind = "forbid_delete" if _is_delete_verb(m.group(1)) else "forbid_modify"
+        _add(m.group(2), kind, m.group(0))
+    for m in _FORBID_BA_ZH_RE.finditer(raw):
+        kind = "forbid_delete" if _is_delete_verb(m.group(2)) else "forbid_modify"
+        _add(m.group(1), kind, m.group(0))
+    for m in _LOCK_ZH_RE.finditer(raw):
+        _add(m.group(1), "preserve", m.group(0))
     for m in _FORBID_BLOCK_ZH_RE.finditer(raw):
         _add(m.group(1), "forbid_block", m.group(0))
     for m in _PRESERVE_ZH_RE.finditer(raw):
         _add(m.group(1), "preserve", m.group(0))
     for m in _UNCHANGED_ZH_RE.finditer(raw):
         _add(m.group(1), "preserve", m.group(0))
+    for m in _ONLY_MODIFY_ZH_RE.finditer(raw):
+        _add(m.group(1), "only_modify", m.group(0), is_only_modify=True)
     for m in _FORBID_EN_RE.finditer(raw):
-        _add(m.group(1), "forbid_modify", m.group(0))
+        kind = "forbid_delete" if _is_delete_verb(m.group(1)) else "forbid_modify"
+        _add(m.group(2), kind, m.group(0))
     for m in _PRESERVE_EN_RE.finditer(raw):
         _add(m.group(1), "preserve", m.group(0))
+    for m in _ONLY_MODIFY_EN_RE.finditer(raw):
+        _add(m.group(1), "only_modify", m.group(0), is_only_modify=True)
 
     return found
 
@@ -169,6 +221,8 @@ def extract_constraints(text: str) -> list[dict[str, str]]:
 def _strip_constraint_clauses(text: str) -> str:
     """Remove self-declared negative/preservation clauses so they do not self-conflict."""
     stripped = _FORBID_ZH_RE.sub(" ", text)
+    stripped = _FORBID_BA_ZH_RE.sub(" ", stripped)
+    stripped = _LOCK_ZH_RE.sub(" ", stripped)
     stripped = _FORBID_BLOCK_ZH_RE.sub(" ", stripped)
     stripped = _PRESERVE_ZH_RE.sub(" ", stripped)
     stripped = _UNCHANGED_ZH_RE.sub(" ", stripped)
@@ -255,8 +309,10 @@ def resolve_intent(
     extracted = extract_constraints(raw)
     combined_explicit = list(explicit_constraints or [])
     for c in extracted:
+        if c.get("kind") == "only_modify":
+            continue
         t = c.get("target")
-        if t and t not in combined_explicit:
+        if t and t not in {"别的", "其他", "其它", "其余"} and t not in combined_explicit:
             combined_explicit.append(t)
 
     conflicts = check_constraint_conflicts(
@@ -268,6 +324,14 @@ def resolve_intent(
 
     wb_open = ctx.get("open") is not False
     selected_part = _extract_selected_part_name(ctx)
+    stage_parts = ctx.get("stageParts")
+    if selected_part and isinstance(stage_parts, list) and len(stage_parts) > 0:
+        stage_names = {
+            str(p.get("name") or "").strip() if isinstance(p, dict) else str(p or "").strip()
+            for p in stage_parts
+        }
+        if selected_part not in stage_names:
+            selected_part = ""
     active_editor = str(ctx.get("activeEditor") or ctx.get("active_editor") or "").strip() if wb_open else ""
     has_target = bool(
         has_pick

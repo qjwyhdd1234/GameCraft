@@ -174,7 +174,7 @@ class VoiceDeterministicJobHandoffTests(unittest.IsolatedAsyncioTestCase):
         adapter.pushed_events = []
 
         adapter._maybe_transfer_map_target_to_modeling = lambda _i: _async_return((False, None, False, None))
-        adapter._collect_intent_context = lambda: ({"editor": "workbench"}, [], [])
+        adapter._collect_intent_context = lambda: ({"open": True, "editor": "workbench", "selectedPart": "Trunk"}, [], [])
         adapter._active_project_and_session = lambda: ({"id": "proj_1"}, "sess_1")
         adapter.status = lambda: {"activeJobs": [j for j in adapter._jobs.values() if j.get("status") == "running"]}
         adapter._emit_ui = lambda ev: _async_append(adapter.emitted_ui, ev)

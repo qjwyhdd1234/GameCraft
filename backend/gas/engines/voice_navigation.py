@@ -68,12 +68,28 @@ VOICE_CONTENT_PREVIEW_ACTIONS = {
     "model_ground_snap", "model_duplicate_part", "model_mirror_part",
     "model_add_socket",
 }
+VOICE_GUARDED_WORKBENCH_ACTIONS = {
+    "model_undo", "model_redo", "load_studio_target",
+}
+VOICE_MUTATING_WORKBENCH_ACTIONS = VOICE_CONTENT_PREVIEW_ACTIONS | VOICE_GUARDED_WORKBENCH_ACTIONS
+VOICE_PURE_VIEW_ACTIONS = VOICE_VIEW_ACTIONS - VOICE_MUTATING_WORKBENCH_ACTIONS
 CONTENT_REQUEST = re.compile(r"代码|脚本|编程|逻辑|修复|重构|编写|写回|应用到实机|替换回实机|改造|创建|生成|添加|新增|删除|重做|细化|制作|建造|修改|改成|改为|调整|调到|调成|变成|变大|变小|放大一点|缩小一点|树冠|树干|树枝|这棵|移速|跳跃高度|血量|模型变|模型染色|重置大小|重置缩放|变出|调为|设为|加快|加密|降低|提高|火星|焰心|烟雾层|移动速度|生命上限")
 
 _HARD_AGENT_GUARD = re.compile(
     r"代码|脚本|编程|逻辑|修复|重构|编写|写回|应用到实机|替换回实机|树冠|树干|树枝|这棵|移速|跳跃高度|血量|火星|焰心|烟雾层|移动速度|生命上限|studio"
 )
-_LOCAL_NEGATION = re.compile(r"别|不要|不用|不想|禁止")
+_LOCAL_NEGATION = re.compile(r"别|不要|不用|不想|禁止|严禁|不准")
+_INTERROGATIVE_RE = re.compile(r"(?:怎么|如何|为什么|为何|能否|能不能|可不可以|是否|[？?]|吗$)")
+_LOCAL_COMPOUND_OR_CONSTRAINT = re.compile(
+    r"然后|接着|再把|并且|同时|并把|并改|并调|并[加放做建切挪涂删清]|"
+    r"顺便|顺手|顺道|再[加放做建改调挪涂切]|把它|以及|(?<![一-龥])并(?=[加放做建改调挪涂把])|"
+    r"改成|改为|调成|调为|变为|变成|染成|"
+    r"保留|不变|别动|不要动|别改|不要改|锁定|清空|重置|删除全部|全部删除|除了|但是|不过|"
+    r"[，,；;。！!？?（(）)\n]"
+)
+_LOCAL_PREFIX_RE = re.compile(r"^(?:麻烦|请|帮我|给我|替我|先)+")
+_LOCAL_SUFFIX_RE = re.compile(r"(?:吧|一下|下|啊|呢|呀|了)+$")
+_LOCAL_VERB_PREFIX_RE = re.compile(r"^(?:切到|切换到|切为|设为|打开|开启|调成|换成)")
 
 _MODEL_LOCAL_EXACT = (
     # 3D Gizmo modes (deterministic local preview manipulation)
@@ -126,43 +142,97 @@ _WB_EXACT = (
 )
 
 
-def _match_local_modeling_preview(u: str) -> tuple[str, dict] | None:
-    if _HARD_AGENT_GUARD.search(u) or _LOCAL_NEGATION.search(u):
+def _normalize_single_utterance(raw_u: str) -> str | None:
+    stripped = (raw_u or "").strip()
+    if not stripped:
         return None
-    for keys, payload in _MODEL_LOCAL_EXACT:
-        if any(k in u for k in keys):
-            return "ui.workbench_action", dict(payload)
+    core = re.sub(r"[。.!?！？]+$", "", stripped).strip()
+    if not core:
+        return None
+    if re.search(r"[\s\n]+", core):
+        return None
+    if _INTERROGATIVE_RE.search(stripped) or _LOCAL_NEGATION.search(core) or _LOCAL_COMPOUND_OR_CONSTRAINT.search(core):
+        return None
+    return core
+
+
+def _exact_lookup(core: str, table: tuple[tuple[tuple[str, ...], dict], ...], *, strip_view_suffix: bool = False) -> dict | None:
+    candidates = [core]
+    c1 = _LOCAL_PREFIX_RE.sub("", core).strip()
+    c2 = _LOCAL_SUFFIX_RE.sub("", c1).strip()
+    for c in (c1, c2):
+        if c and c not in candidates:
+            candidates.append(c)
+        cv = _LOCAL_VERB_PREFIX_RE.sub("", c).strip()
+        if cv and cv not in candidates:
+            candidates.append(cv)
+        if strip_view_suffix:
+            for base in list(candidates):
+                b2 = re.sub(r"(?:视角|模式|图)$", "", base).strip()
+                if b2 and b2 not in candidates:
+                    candidates.append(b2)
+    for keys, payload in table:
+        if any(cand in keys for cand in candidates):
+            return dict(payload)
+    return None
+
+
+_WB_TOGGLE_RE = re.compile(
+    r"^(?:麻烦|请|帮我|给我|替我|先)*"
+    r"(打开|开启|显示|展开|切到|切换到|关闭|关掉|隐藏|收起|退出|取消)?"
+    r"(?:一下)?"
+    r"(线框|挂点|实机对比|分屏对比|对比实机|手动面板|手动指令|指令栏|文字指令)"
+    r"(?:模式|面板|显示|栏)?(?:吧|一下|下|啊|呢|呀|了)*$"
+)
+
+
+def _match_local_modeling_preview(u: str) -> tuple[str, dict] | None:
+    u_core = _normalize_single_utterance(u)
+    if not u_core or _HARD_AGENT_GUARD.search(u_core):
+        return None
+    payload = _exact_lookup(u_core, _MODEL_LOCAL_EXACT)
+    if payload:
+        return "ui.workbench_action", payload
     return None
 
 
 def match_workbench_action(u: str) -> tuple[str, dict] | None:
-    local_hit = _match_local_modeling_preview(u)
+    u_core = _normalize_single_utterance(u)
+    if not u_core:
+        return None
+    local_hit = _match_local_modeling_preview(u_core)
     if local_hit:
         return local_hit
-    if CONTENT_REQUEST.search(u):
+    if CONTENT_REQUEST.search(u_core):
         return None
-    for keys, payload in _WB_EXACT:
-        if any(k in u for k in keys):
-            return "ui.workbench_action", dict(payload)
-    off = any(k in u for k in ("关", "隐藏", "收起", "退出", "取消"))
-    if "线框" in u:
-        return "ui.workbench_action", {"action": "wireframe", "value": False if off else True}
-    if "挂点" in u:
-        return "ui.workbench_action", {"action": "sockets", "value": not off}
-    if any(k in u for k in ("实机对比", "分屏对比", "对比实机")):
-        return "ui.workbench_action", {"action": "split_live", "value": not off}
-    if "手动面板" in u:
-        return "ui.workbench_action", {"action": "manual_panels", "value": not off}
-    if any(k in u for k in ("手动指令", "指令栏", "文字指令")):
-        return "ui.workbench_action", {"action": "manual_cmd", "value": not off}
+    payload = _exact_lookup(u_core, _WB_EXACT, strip_view_suffix=True)
+    if payload:
+        return "ui.workbench_action", payload
+    tm = _WB_TOGGLE_RE.fullmatch(u_core)
+    if tm:
+        verb, target = tm.groups()
+        off = verb in ("关闭", "关掉", "隐藏", "收起", "退出", "取消")
+        if target == "线框":
+            return "ui.workbench_action", {"action": "wireframe", "value": not off}
+        if target == "挂点":
+            return "ui.workbench_action", {"action": "sockets", "value": not off}
+        if target in ("实机对比", "分屏对比", "对比实机"):
+            return "ui.workbench_action", {"action": "split_live", "value": not off}
+        if target == "手动面板":
+            return "ui.workbench_action", {"action": "manual_panels", "value": not off}
+        if target in ("手动指令", "指令栏", "文字指令"):
+            return "ui.workbench_action", {"action": "manual_cmd", "value": not off}
     return None
 
 
 def match_navigation(text: str) -> tuple[str, dict] | None:
-    utterance = re.sub(r"\s+", "", unicodedata.normalize("NFKC", text or "").lower())
-    wb_hit = match_workbench_action(utterance)
+    raw_norm = unicodedata.normalize("NFKC", (text or "").strip()).lower()
+    wb_hit = match_workbench_action(raw_norm)
     if wb_hit:
         return wb_hit
+    utterance = re.sub(r"\s+", "", raw_norm)
+    if _INTERROGATIVE_RE.search(raw_norm) or _LOCAL_COMPOUND_OR_CONSTRAINT.search(re.sub(r"[。.!?！？]+$", "", raw_norm)):
+        return None
     match = _COMMAND.fullmatch(utterance)
     if not match:
         return None

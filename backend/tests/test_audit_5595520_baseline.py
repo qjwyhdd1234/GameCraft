@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -578,12 +579,25 @@ for (const p of parts) {
 }
 console.log(JSON.stringify({ tris }));
 """
+        node_bin = shutil.which("node")
+        if not node_bin:
+            for candidate in (
+                Path("/opt/homebrew/bin/node"),
+                Path("/usr/local/bin/node"),
+                Path.home() / ".local" / "bin" / "node",
+            ):
+                if candidate.is_file():
+                    node_bin = str(candidate)
+                    break
+        if not node_bin:
+            self.skipTest("node runtime not found on PATH or standard install locations")
         proc = subprocess.run(
-            ["node", "--input-type=module", "-e", node_script, json.dumps(tree["parts"])],
+            [node_bin, "--input-type=module", "-e", node_script, json.dumps(tree["parts"])],
             cwd=str(REPO_ROOT / "frontend"),
             capture_output=True,
             text=True,
             check=True,
+            timeout=15,
         )
         actual_three_tris = int(json.loads(proc.stdout.strip())["tris"])
         self.assertEqual(

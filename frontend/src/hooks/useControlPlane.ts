@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { getAuthHeaders, withWsAuthToken } from "../api";
 
 export interface ControlCommand {
   commandId: string;
@@ -33,7 +34,10 @@ interface UseControlPlaneOptions {
 
 async function syncEvolutionOverlayCss() {
   try {
-    const res = await fetch(`/api/evolution/overlays/combined.css?t=${Date.now()}`, { cache: "no-store" });
+    const res = await fetch(`/api/evolution/overlays/combined.css?t=${Date.now()}`, {
+      cache: "no-store",
+      headers: getAuthHeaders(),
+    });
     if (!res.ok) return;
     const css = await res.text();
     let el = document.getElementById("mycraft-evolution-overlay") as HTMLStyleElement | null;
@@ -62,7 +66,7 @@ export function useControlPlane({ uiState, onCommand, onRecoveryNotice }: UseCon
     const timer = window.setTimeout(() => {
       fetch("/api/control/heartbeat", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: getAuthHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({
           snapshotId: document.querySelector<HTMLMetaElement>('meta[name="gamecraft-snapshot"]')?.content,
           clientInfo: { userAgent: navigator.userAgent.slice(0, 120), href: window.location.pathname },
@@ -79,7 +83,7 @@ export function useControlPlane({ uiState, onCommand, onRecoveryNotice }: UseCon
     const connect = () => {
       if (closed) return;
       const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-      const ws = new WebSocket(`${proto}//${window.location.host}/ws/control`);
+      const ws = new WebSocket(withWsAuthToken(`${proto}//${window.location.host}/ws/control`));
       wsRef.current = ws;
       ws.onopen = () => {
         retryMs = 1500;
@@ -99,7 +103,7 @@ export function useControlPlane({ uiState, onCommand, onRecoveryNotice }: UseCon
           await syncEvolutionOverlayCss();
           if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "cmd_ack", commandId: msg.commandId, result: { ok: true } }));
         } else if (msg.type === "control_cmd" && msg.action) {
-          let result: Record<string, any> = { ok: true };
+          let result: Record<string, any> = { ok: false, error: "no_command_ack" };
           try {
             const out = await onCommandRef.current({
               commandId: String(msg.commandId || ""),
@@ -154,7 +158,7 @@ export function useControlPlane({ uiState, onCommand, onRecoveryNotice }: UseCon
 
   const dismissRecoveryReport = async () => {
     setRecoveryReport(null);
-    await fetch("/api/evolution/recovery/ack", { method: "POST" }).catch(() => {});
+    await fetch("/api/evolution/recovery/ack", { method: "POST", headers: getAuthHeaders() }).catch(() => {});
   };
 
   return { connected, recoveryReport, dismissRecoveryReport };

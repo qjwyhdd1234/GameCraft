@@ -1290,6 +1290,72 @@ class LocalToolExecutor:
             pass
         return record
 
+    @staticmethod
+    def _validate_tool_args(name: str, args: Any) -> dict[str, Any] | None:
+        if not isinstance(args, dict):
+            return {
+                "ok": False,
+                "error": f"invalid_argument_type: `{name}` expected dict arguments, got {type(args).__name__}",
+            }
+
+        def _req_non_empty_str(key: str) -> dict[str, Any] | None:
+            if key not in args:
+                return {
+                    "ok": False,
+                    "error": f"invalid_argument_type: `{name}.{key}` must be a non-empty string, got missing",
+                }
+            val = args[key]
+            if not isinstance(val, str) or not val.strip():
+                return {
+                    "ok": False,
+                    "error": f"invalid_argument_type: `{name}.{key}` must be a non-empty string, got {type(val).__name__}",
+                }
+            return None
+
+        def _req_str(key: str) -> dict[str, Any] | None:
+            if key not in args:
+                return {
+                    "ok": False,
+                    "error": f"invalid_argument_type: `{name}.{key}` must be a string, got missing",
+                }
+            val = args[key]
+            if not isinstance(val, str):
+                return {
+                    "ok": False,
+                    "error": f"invalid_argument_type: `{name}.{key}` must be a string, got {type(val).__name__}",
+                }
+            return None
+
+        def _opt_str(key: str) -> dict[str, Any] | None:
+            if key in args and args[key] is not None and not isinstance(args[key], str):
+                return {
+                    "ok": False,
+                    "error": f"invalid_argument_type: `{name}.{key}` must be a string, got {type(args[key]).__name__}",
+                }
+            return None
+
+        if name == "list_files":
+            return _opt_str("path")
+        if name == "read_file":
+            return _req_non_empty_str("path")
+        if name == "read_image":
+            return _req_non_empty_str("path") or _opt_str("label")
+        if name == "write_file":
+            return _req_non_empty_str("path") or _req_str("content")
+        if name == "edit_file":
+            return _req_non_empty_str("path") or _req_str("target") or _req_str("replacement")
+        if name == "studio_sync_script":
+            return (
+                _req_non_empty_str("local_path")
+                or _req_non_empty_str("target_container")
+                or _req_non_empty_str("instance_type")
+            )
+        if name in ("sculta_eval", "forma_eval"):
+            return _opt_str("out_mesh") or _opt_str("render_png")
+        if name == "blender_run":
+            return _opt_str("script_path") or _opt_str("blend_file")
+        return None
+
     async def execute(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
         if self.read_only and name not in READ_ONLY_TOOL_NAMES:
             return {
@@ -1301,6 +1367,9 @@ class LocalToolExecutor:
                 "ok": False,
                 "error": f"当前后台隔离/只读角色禁止操作 Roblox Studio（已拦截 `{name}`），请仅在本地工作区完成任务。",
             }
+        arg_err = self._validate_tool_args(name, args)
+        if arg_err is not None:
+            return arg_err
         try:
             res = await self._execute_inner(name, args)
         except Exception as exc:
@@ -1317,7 +1386,7 @@ class LocalToolExecutor:
 
     async def _execute_inner(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
         if name == "list_files":
-            p = _safe_project_path(self.project_root, str(args.get("path") or "."))
+            p = _safe_project_path(self.project_root, args.get("path") or ".")
             if not p.is_dir():
                 return {"ok": False, "error": f"Not a directory: {p}"}
             items = []
@@ -1333,7 +1402,7 @@ class LocalToolExecutor:
             return {"ok": True, "path": str(p), "items": items}
 
         if name == "read_file":
-            p = _safe_project_path(self.project_root, str(args["path"]))
+            p = _safe_project_path(self.project_root, args["path"])
             raw_bytes = p.read_bytes()
             truncated_bytes = len(raw_bytes) > 512_000
             lines = raw_bytes[:512_000].decode("utf-8", errors="replace").splitlines()
@@ -1345,8 +1414,8 @@ class LocalToolExecutor:
             return {"ok": True, "path": str(p), "totalLines": len(lines), "truncated": truncated_bytes, "content": snippet}
 
         if name == "read_image":
-            p = _safe_image_path(self.project_root, str(args["path"]))
-            lbl = str(args.get("label") or p.name).strip()
+            p = _safe_image_path(self.project_root, args["path"])
+            lbl = (args.get("label") or p.name).strip()
             self._queue_vision_image(p, lbl)
             dims = None
             try:
@@ -1365,21 +1434,21 @@ class LocalToolExecutor:
             }
 
         if name == "write_file":
-            p = _safe_project_path(self.project_root, str(args["path"]))
+            p = _safe_project_path(self.project_root, args["path"])
             p.parent.mkdir(parents=True, exist_ok=True)
-            content_s = str(args["content"])
+            content_s = args["content"]
             p.write_text(content_s, encoding="utf-8")
             rel_s = p.relative_to(self.project_root).as_posix()
             self._track_script_file(rel_s, content_s)
             return {"ok": True, "path": str(p), "bytes": p.stat().st_size}
 
         if name == "edit_file":
-            p = _safe_project_path(self.project_root, str(args["path"]))
+            p = _safe_project_path(self.project_root, args["path"])
             text = p.read_text(encoding="utf-8-sig")
-            target = str(args["target"])
+            target = args["target"]
             if target not in text:
                 return {"ok": False, "error": "Target text not found in file."}
-            updated = text.replace(target, str(args["replacement"]), 1)
+            updated = text.replace(target, args["replacement"], 1)
             tmp_p = p.with_name(f".{p.name}.{uuid.uuid4().hex[:6]}.tmp")
             tmp_p.write_text(updated, encoding="utf-8")
             tmp_p.replace(p)

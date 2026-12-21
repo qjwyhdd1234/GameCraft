@@ -14,7 +14,7 @@ import {
   ZoomIn,
   ZoomOut,
 } from "lucide-react";
-import { api } from "../api";
+import { api, withWsAuthToken } from "../api";
 import type { Snapshot } from "../types";
 
 interface TrackingBox {
@@ -173,7 +173,7 @@ export const LiveStudioViewport: React.FC<Props> = ({
         try { prev.onopen = null; prev.onmessage = null; prev.onclose = null; prev.onerror = null; prev.close(); } catch {}
       }
       const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-      const ws = new WebSocket(`${proto}//${window.location.host}/ws/viewport-stream`);
+      const ws = new WebSocket(withWsAuthToken(`${proto}//${window.location.host}/ws/viewport-stream`));
       ws.binaryType = "blob";
       wsRef.current = ws;
 

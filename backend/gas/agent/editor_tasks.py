@@ -218,6 +218,7 @@ _BILINGUAL_PART_ALIASES: dict[str, tuple[str, ...]] = {
     "树干": ("trunk", "stem", "bark", "log"),
     "树冠": ("canopy", "foliage", "crown", "leaves", "leaf"),
     "树枝": ("branch", "limb", "twig"),
+    "灯笼": ("lantern", "lamp", "light"),
     "灯罩": ("shade", "lampshade", "hood"),
     "灯杆": ("pole", "post", "pillar"),
     "底座": ("base", "stand", "pedestal", "foot"),
@@ -256,6 +257,15 @@ def _validate_workbench_constraints_before_apply(
 ) -> str | None:
     if not constraints or not isinstance(old_parts, list):
         return None
+    preserve_constraints = [
+        c for c in constraints
+        if isinstance(c, dict) and c.get("kind") in ("preserve", "forbid_modify", "forbid_delete", "locked") and str(c.get("target") or "").strip()
+    ]
+    only_targets = [
+        str(c.get("target") or "").strip()
+        for c in constraints
+        if isinstance(c, dict) and c.get("kind") == "only_modify" and str(c.get("target") or "").strip()
+    ]
     new_by_name = {
         str(p.get("name") or "").strip(): p
         for p in (new_parts if isinstance(new_parts, list) else [])
@@ -269,22 +279,26 @@ def _validate_workbench_constraints_before_apply(
         if not pname:
             continue
         matched_target = next(
-            (c["target"] for c in constraints if _part_matches_constraint(pname, c.get("target", ""))),
+            (c["target"] for c in preserve_constraints if _part_matches_constraint(pname, c.get("target", ""))),
             None,
         )
-        if not matched_target:
+        blocked_reason = f"约束：保留「{matched_target}」" if matched_target else ""
+        if not matched_target and only_targets:
+            if not any(_part_matches_constraint(pname, ot) for ot in only_targets):
+                blocked_reason = f"约束：仅修改「{'、'.join(only_targets)}」"
+        if not blocked_reason:
             continue
         np = new_by_name.get(pname)
         if np is None:
-            return f"规划方案试图删除受保护部件「{pname}」（约束：保留「{matched_target}」），已拦截写回。"
+            return f"规划方案试图删除受保护部件「{pname}」（{blocked_reason}），已拦截写回。"
         for field in compare_fields:
             ov = op.get(field)
             nv = np.get(field)
             if field == "color":
                 if str(ov or "").lower() != str(nv or "").lower():
-                    return f"规划方案改动了受保护部件「{pname}」的 {field}（约束：保留「{matched_target}」），已拦截写回。"
+                    return f"规划方案改动了受保护部件「{pname}」的 {field}（{blocked_reason}），已拦截写回。"
             elif ov != nv:
-                return f"规划方案改动了受保护部件「{pname}」的 {field}（约束：保留「{matched_target}」），已拦截写回。"
+                return f"规划方案改动了受保护部件「{pname}」的 {field}（{blocked_reason}），已拦截写回。"
     return None
 
 
@@ -321,6 +335,32 @@ def _norm_val(val):
     return val
 
 
+def _resolve_editor_keys_for_target(editor: str, target: str, all_keys: list) -> list:
+    tlow = str(target or "").strip().lower()
+    if not tlow:
+        return []
+    matched: list = []
+    if editor == "vfx":
+        for aliases, prefix in _VFX_PROTECT_PREFIXES:
+            if any(a in tlow for a in aliases):
+                matched.extend(k for k in all_keys if str(k).startswith(prefix))
+        if not matched:
+            matched.extend(k for k in all_keys if tlow in str(k).lower())
+    elif editor == "entity":
+        for aliases, keys in _ENTITY_PROTECT_KEYS:
+            if any(a in tlow for a in aliases):
+                matched.extend(k for k in keys if k in all_keys)
+        if not matched:
+            matched.extend(k for k in all_keys if tlow in str(k).lower())
+    elif editor == "map":
+        for aliases, keys in _MAP_PROTECT_KEYS:
+            if any(a in tlow for a in aliases):
+                matched.extend(k for k in keys if k in all_keys)
+        if not matched:
+            matched.extend(k for k in all_keys if tlow in str(k).lower())
+    return list(dict.fromkeys(matched))
+
+
 def _validate_values_constraints_before_apply(
     editor: str,
     old_values: dict,
@@ -332,37 +372,33 @@ def _validate_values_constraints_before_apply(
     preserve_targets = [
         str(c.get("target") or "").strip()
         for c in constraints
-        if isinstance(c, dict) and c.get("kind") == "preserve" and str(c.get("target") or "").strip()
+        if isinstance(c, dict) and c.get("kind") in ("preserve", "forbid_modify", "forbid_delete", "locked") and str(c.get("target") or "").strip()
     ]
-    if not preserve_targets:
+    only_targets = [
+        str(c.get("target") or "").strip()
+        for c in constraints
+        if isinstance(c, dict) and c.get("kind") == "only_modify" and str(c.get("target") or "").strip()
+    ]
+    if not preserve_targets and not only_targets:
         return None
     all_keys = list(dict.fromkeys([*old_values.keys(), *new_values.keys()]))
     for target in preserve_targets:
-        tlow = target.lower()
-        protected_keys: list[str] = []
-        if editor == "vfx":
-            for aliases, prefix in _VFX_PROTECT_PREFIXES:
-                if any(a in tlow for a in aliases):
-                    protected_keys.extend(k for k in all_keys if str(k).startswith(prefix))
-            if not protected_keys:
-                protected_keys.extend(k for k in all_keys if tlow in str(k).lower())
-        elif editor == "entity":
-            for aliases, keys in _ENTITY_PROTECT_KEYS:
-                if any(a in tlow for a in aliases):
-                    protected_keys.extend(k for k in keys if k in all_keys)
-            if not protected_keys:
-                protected_keys.extend(k for k in all_keys if tlow in str(k).lower())
-        elif editor == "map":
-            for aliases, keys in _MAP_PROTECT_KEYS:
-                if any(a in tlow for a in aliases):
-                    protected_keys.extend(k for k in keys if k in all_keys)
-            if not protected_keys:
-                protected_keys.extend(k for k in all_keys if tlow in str(k).lower())
-        for key in dict.fromkeys(protected_keys):
+        for key in _resolve_editor_keys_for_target(editor, target, all_keys):
             ov = _norm_val(old_values.get(key))
             nv = _norm_val(new_values.get(key))
             if ov != nv:
                 return f"规划方案改动了受保护参数「{key}」（约束：保留「{target}」），已拦截写回。"
+    if only_targets:
+        allowed_keys: set = set()
+        for target in only_targets:
+            allowed_keys.update(_resolve_editor_keys_for_target(editor, target, all_keys))
+        for key in all_keys:
+            if key in allowed_keys:
+                continue
+            ov = _norm_val(old_values.get(key))
+            nv = _norm_val(new_values.get(key))
+            if ov != nv:
+                return f"规划方案改动了白名单外受保护参数「{key}」（约束：仅修改「{'、'.join(only_targets)}」），已拦截写回。"
     return None
 
 
@@ -454,6 +490,24 @@ async def edit_stage(orchestrator, control, snapshot, instruction, current_conte
                     raise ValueError(violation)
             compiled.append(update)
             state = {**state, **update}
+        if active_constraints:
+            if editor == "workbench":
+                final_violation = _validate_workbench_constraints_before_apply(
+                    snapshot.get("parts") or [],
+                    state.get("parts") or [],
+                    active_constraints,
+                )
+            elif editor in ("vfx", "entity", "map"):
+                final_violation = _validate_values_constraints_before_apply(
+                    editor,
+                    snapshot.get("values") or {},
+                    state.get("values") or {},
+                    active_constraints,
+                )
+            else:
+                final_violation = None
+            if final_violation:
+                raise ValueError(final_violation)
         for number, update in enumerate(compiled, 1):
             if steering.get("cancelled"):
                 raise asyncio.CancelledError("stage_edit_cancelled")

@@ -150,7 +150,8 @@ class TestWorkbenchV0103Final(unittest.TestCase):
         mat = aw.apply_material_preset(did, "brushed_steel")
         self.assertTrue(mat["ok"])
         self.assertEqual(mat["material"]["robloxMaterial"], "Metal")
-        self.assertIn("GC_BRIDGE_JSON", mat["luau"])
+        self.assertIn("@@GAS_JSON@@", mat["luau"])
+        self.assertIn("@@END_GAS_JSON@@", mat["luau"])
 
         # Configure rig & sockets + validate
         rig = aw.configure_rig_and_sockets(

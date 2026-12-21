@@ -1,13 +1,87 @@
 """Batch 4: Modeling Workbench & Layered VFX Editor."""
 from __future__ import annotations
 
+import asyncio
 import copy
 import hashlib
 import json
+import logging
+import math
+import os
+import re
+import tempfile
+import threading
 import time
 import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+
+logger = logging.getLogger(__name__)
+_HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
+
+
+def _is_finite_number(val: Any) -> bool:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return False
+    return math.isfinite(float(val))
+
+
+def _atomic_write_json(path: Path, data: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _load_json_or_backup(path: Path, default: Dict[str, Any]) -> Dict[str, Any]:
+    if not path.exists():
+        return copy.deepcopy(default)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            return data
+        raise ValueError(f"Expected JSON object in {path.name}, got {type(data).__name__}")
+    except Exception as exc:
+        ts = int(time.time())
+        backup = path.with_name(f"{path.name}.corrupt.{ts}")
+        if backup.exists():
+            backup = path.with_name(f"{path.name}.corrupt.{ts}.{uuid.uuid4().hex[:6]}")
+        try:
+            os.replace(path, backup)
+            logger.warning("Corrupt JSON in %s backed up to %s: %s", path, backup, exc)
+        except OSError as move_exc:
+            logger.warning("Corrupt JSON in %s (backup failed: %s): %s", path, move_exc, exc)
+        return copy.deepcopy(default)
+
+
+def _validate_finite_vfx_value(val: Any, field_name: str) -> Optional[str]:
+    if isinstance(val, bool):
+        return None
+    if isinstance(val, float) and not math.isfinite(val):
+        return f"non_finite_numeric_value:{field_name}"
+    if isinstance(val, dict):
+        for k, v in val.items():
+            err = _validate_finite_vfx_value(v, f"{field_name}.{k}" if field_name else str(k))
+            if err:
+                return err
+    elif isinstance(val, (list, tuple)):
+        for i, v in enumerate(val):
+            err = _validate_finite_vfx_value(v, f"{field_name}[{i}]")
+            if err:
+                return err
+    return None
 
 def _extract_bridge_json(raw: Any) -> Optional[Dict[str, Any]]:
     if isinstance(raw, dict):
@@ -18,6 +92,8 @@ def _extract_bridge_json(raw: Any) -> Optional[Dict[str, Any]]:
             or "parts" in raw
             or "after" in raw
             or "pivotPreserved" in raw
+            or "removed" in raw
+            or "updatedParts" in raw
         ) and "output" not in raw:
             return raw
         text = str(raw.get("output") or raw.get("stdout") or "")
@@ -264,7 +340,14 @@ async def _single_studio(bridge):
 def _vec_close(a: Any, b: Any, eps: float = 0.005) -> bool:
     if not isinstance(a, (list, tuple)) or not isinstance(b, (list, tuple)) or len(a) != len(b):
         return False
-    return all(abs(float(a[i]) - float(b[i])) <= eps for i in range(len(a)))
+    try:
+        vals_a = [float(x) for x in a]
+        vals_b = [float(x) for x in b]
+    except (TypeError, ValueError):
+        return False
+    if not all(math.isfinite(x) for x in vals_a) or not all(math.isfinite(x) for x in vals_b):
+        return False
+    return all(abs(vals_a[i] - vals_b[i]) <= eps for i in range(len(a)))
 
 
 def _compute_stage_parts_diff(prev_snap: Dict[str, Any], after_snap: Dict[str, Any]) -> Dict[str, Any]:
@@ -389,7 +472,7 @@ def build_attach_vfx_luau(
     vfx_name: str,
     layers: List[Dict[str, Any]],
 ) -> str:
-    layers_j = _lua_str(json.dumps(layers, ensure_ascii=False))
+    layers_j = _lua_str(json.dumps(layers, ensure_ascii=False, allow_nan=False))
     oid_s, sk_s = _lua_str(target_object_id), _lua_str(socket_name)
     vid_s, vn_s = _lua_str(vfx_id), _lua_str(vfx_name)
     return "\n".join([
@@ -474,23 +557,53 @@ VALID_TIMELINE_CUE_TYPES = {"emit", "light_pulse", "shader_param", "camera_shake
 VALID_VFX_EVENT_TYPES = {"KeyframeMarker", "OnHit", "OnCast", "OnDeath", "OnDestroy", "OnWeatherChange", "OnFootstep"}
 
 
+def build_remove_vfx_luau(
+    *,
+    target_object_id: str,
+    socket_name: str,
+    vfx_id: str,
+) -> str:
+    oid_s, sk_s, vid_s = _lua_str(target_object_id), _lua_str(socket_name), _lua_str(vfx_id)
+    return "\n".join([
+        'local HttpService = game:GetService("HttpService")',
+        'local function fp(i) if i:IsA("BasePart") then return i end if i:IsA("Model") then return i.PrimaryPart or i:FindFirstChildWhichIsA("BasePart", true) end end',
+        'local function result(v) return "@@GAS_JSON@@" .. HttpService:JSONEncode(v) .. "@@END_GAS_JSON@@" end',
+        "local target = nil",
+        f'for _, inst in ipairs(workspace:GetDescendants()) do if inst:GetAttribute("GameCraftObjectId") == {oid_s} then target = inst break end end',
+        'if not target then return result({ok=false, error="target_not_found"}) end',
+        "local part = fp(target)",
+        'if not part then return result({ok=false, error="no_basepart"}) end',
+        f'local att = part:FindFirstChild({sk_s})',
+        'if not (att and att:IsA("Attachment")) then return result({ok=true, removed=0}) end',
+        "local removed = 0",
+        f'for _, c in ipairs(att:GetChildren()) do if c:GetAttribute("GameCraftVfxId") == {vid_s} then c:Destroy(); removed = removed + 1 end end',
+        f'return result({{ok=true, removed=removed, targetObjectId={oid_s}, socketName={sk_s}, vfxId={vid_s}}})',
+    ])
+
+
 def build_apply_material_luau(object_id: str, material_profile: Dict[str, Any], target_part: str = "") -> str:
     """Generate Luau snippet to apply PBR / Roblox Material updates to a target Model or BasePart."""
     oid = _lua_str(object_id)
     part_filter = _lua_str(target_part)
     mat_name = _lua_str(str(material_profile.get("robloxMaterial") or "SmoothPlastic"))
-    color_hex = str(material_profile.get("baseColor") or "#c8a97e").lstrip("#")
-    if len(color_hex) != 6:
-        color_hex = "c8a97e"
+    raw_hex = str(material_profile.get("baseColor") or "#c8a97e").strip()
+    if not _HEX_COLOR_RE.match(raw_hex):
+        raw_hex = "#c8a97e"
+    color_hex = raw_hex.lstrip("#")
     r = int(color_hex[0:2], 16)
     g = int(color_hex[2:4], 16)
     b = int(color_hex[4:6], 16)
     roughness = float(material_profile.get("roughness", 0.5))
     metallic = float(material_profile.get("metallic", 0.0))
+    if not math.isfinite(roughness):
+        roughness = 0.5
+    if not math.isfinite(metallic):
+        metallic = 0.0
     return (
         "local HS=game:GetService('HttpService'); "
+        "local function result(t) return '@@GAS_JSON@@'..HS:JSONEncode(t)..'@@END_GAS_JSON@@' end; "
         "local function f(root, id) for _,d in ipairs(root:GetDescendants()) do if d:GetAttribute('GameCraftObjectId')==id then return d end end return nil end; "
-        f"local tgt=f(workspace, {oid}); if not tgt then print('GC_BRIDGE_JSON:'..HS:JSONEncode({{ok=false,error='target_not_found'}})) return end; "
+        f"local tgt=f(workspace, {oid}); if not tgt then return result({{ok=false,error='target_not_found'}}) end; "
         f"local pf={part_filter}; local updated=0; "
         f"local matEnum=Enum.Material[{mat_name}] or Enum.Material.SmoothPlastic; "
         f"local col=Color3.fromRGB({r},{g},{b}); "
@@ -499,7 +612,7 @@ def build_apply_material_luau(object_id: str, material_profile: Dict[str, Any], 
         "p.Material=matEnum; p.Color=col; "
         f"p:SetAttribute('GC_Roughness', {roughness:.3f}); p:SetAttribute('GC_Metallic', {metallic:.3f}); "
         "updated=updated+1 end end; "
-        "print('GC_BRIDGE_JSON:'..HS:JSONEncode({ok=true,updatedParts=updated}))"
+        "return result({ok=true,updatedParts=updated})"
     )
 
 
@@ -545,22 +658,18 @@ class AssetWorkbenchManager:
     """Modeling workbench: preflight validation, scoped in-place replacement & rollback."""
 
     def __init__(self, data_dir: Path) -> None:
+        self._lock = threading.RLock()
         self.path = Path(data_dir) / "asset_workbench.json"
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._state = self._load()
 
     def _load(self) -> Dict[str, Any]:
-        if self.path.exists():
-            try:
-                data = json.loads(self.path.read_text(encoding="utf-8"))
-                if isinstance(data, dict):
-                    return data
-            except Exception:
-                pass
-        return {"drafts": {}, "replacements": []}
+        with self._lock:
+            return _load_json_or_backup(self.path, {"drafts": {}, "replacements": []})
 
     def _save(self) -> None:
-        self.path.write_text(json.dumps(self._state, ensure_ascii=False, indent=2), encoding="utf-8")
+        with self._lock:
+            _atomic_write_json(self.path, self._state)
 
     @staticmethod
     def preflight_asset(
@@ -641,9 +750,10 @@ class AssetWorkbenchManager:
             "status": "ready" if preflight["ok"] else "needs_fix",
             "createdAt": _now_iso(),
         }
-        self._state.setdefault("drafts", {})[draft_id] = draft
-        self._save()
-        return copy.deepcopy(draft)
+        with self._lock:
+            self._state.setdefault("drafts", {})[draft_id] = draft
+            self._save()
+            return copy.deepcopy(draft)
 
     def list_drafts(self) -> List[Dict[str, Any]]:
         return [copy.deepcopy(d) for d in self._state.get("drafts", {}).values()]
@@ -744,38 +854,196 @@ class AssetWorkbenchManager:
             "libraryEntry": lib_entry,
         }
 
-    def record_studio_baseline(self, snap: Dict[str, Any], *, from_writeback: bool = False) -> str:
+    @staticmethod
+    def _part_field_differs(p1: Dict[str, Any], p2: Dict[str, Any], field: str) -> bool:
+        if field == "color":
+            return str(p1.get("color") or "").lower() != str(p2.get("color") or "").lower()
+        if field == "size":
+            return not _vec_close(p1.get("size"), p2.get("size"), 0.02)
+        if field == "pos":
+            return not _vec_close(p1.get("pos"), p2.get("pos"), 0.05)
+        if field == "rot":
+            return not _vec_close(p1.get("rot"), p2.get("rot"), 0.02)
+        if field == "transparency":
+            try:
+                t1 = float(p1.get("transparency", 0.0) or 0.0)
+                t2 = float(p2.get("transparency", 0.0) or 0.0)
+            except (TypeError, ValueError):
+                return True
+            if not (math.isfinite(t1) and math.isfinite(t2)):
+                return True
+            return abs(t1 - t2) > 0.02
+        if field == "shape":
+            return str(p1.get("shape") or "block") != str(p2.get("shape") or "block")
+        if field == "material":
+            return str(p1.get("material") or "") != str(p2.get("material") or "")
+        if field == "parent":
+            return str(p1.get("parent") or "") != str(p2.get("parent") or "")
+        return False
+
+    @classmethod
+    def _part_changed_fields(cls, p1: Dict[str, Any], p2: Dict[str, Any]) -> List[str]:
+        return [
+            fld for fld in ("color", "size", "pos", "rot", "transparency", "shape", "material", "parent")
+            if cls._part_field_differs(p1, p2, fld)
+        ]
+
+    @classmethod
+    def _snapshot_parts_match(cls, expected_snap: Any, actual_snap: Any) -> bool:
+        if not isinstance(expected_snap, dict) or not isinstance(actual_snap, dict):
+            return False
+        exp_oid = str(expected_snap.get("objectId") or "").strip()
+        if exp_oid and str(actual_snap.get("objectId") or "").strip() != exp_oid:
+            return False
+        exp_path = str(expected_snap.get("path") or "").strip()
+        if exp_path and str(actual_snap.get("path") or "").strip() != exp_path:
+            return False
+        exp_pivot = expected_snap.get("pivot")
+        if isinstance(exp_pivot, (list, tuple)) and len(exp_pivot) > 0:
+            if not _vec_close(exp_pivot, actual_snap.get("pivot"), 0.02):
+                return False
+        exp_sockets = expected_snap.get("sockets")
+        if isinstance(exp_sockets, list):
+            act_sockets = actual_snap.get("sockets")
+            if not isinstance(act_sockets, list) or len(exp_sockets) != len(act_sockets):
+                return False
+            act_sock_by_name = {
+                str(s.get("name") or ""): s
+                for s in act_sockets
+                if isinstance(s, dict) and s.get("name")
+            }
+            for es in exp_sockets:
+                if not isinstance(es, dict):
+                    return False
+                sname = str(es.get("name") or "")
+                a_s = act_sock_by_name.get(sname)
+                if not a_s:
+                    return False
+                if isinstance(es.get("offset"), (list, tuple)) and not _vec_close(es.get("offset"), a_s.get("offset"), 0.02):
+                    return False
+        exp_parts = expected_snap.get("parts")
+        act_parts = actual_snap.get("parts")
+        if not isinstance(exp_parts, list) or not isinstance(act_parts, list) or len(exp_parts) != len(act_parts):
+            return False
+        act_by_name = {str(p.get("name") or ""): p for p in act_parts if isinstance(p, dict) and p.get("name")}
+        for ep in exp_parts:
+            if not isinstance(ep, dict):
+                return False
+            pname = str(ep.get("name") or "")
+            ap = act_by_name.get(pname)
+            if not ap:
+                return False
+            if cls._part_changed_fields(ep, ap):
+                return False
+        return True
+
+    def record_studio_baseline(
+        self,
+        snap: Dict[str, Any],
+        *,
+        studio_id: str = "",
+        from_writeback: bool = False,
+        previous_parts: Optional[List[Dict[str, Any]]] = None,
+    ) -> str:
         if not isinstance(snap, dict) or not snap.get("ok"):
             return ""
-        baselines = self._state.setdefault("studioBaselines", {})
-        oid = str(snap.get("objectId") or "").strip()
-        path = str(snap.get("path") or "").strip()
-        new_parts = copy.deepcopy(snap.get("parts") or [])
-        ver_id = f"bl_{uuid.uuid4().hex[:10]}"
-        prev_entry = baselines.get(f"oid:{oid}") or baselines.get(f"path:{path}")
-        drift_parts: Dict[str, Dict[str, Any]] = {}
-        if not from_writeback and isinstance(prev_entry, dict):
-            # Preserve earlier external drift so a later reload never silently authorizes an older stale draft
-            drift_parts = copy.deepcopy(prev_entry.get("externalDriftParts") or {})
-            prev_by_name = {str(p.get("name") or ""): p for p in (prev_entry.get("parts") or []) if isinstance(p, dict) and p.get("name")}
-            for np in new_parts:
-                if not isinstance(np, dict):
-                    continue
-                pname = str(np.get("name") or "")
-                op = prev_by_name.get(pname)
-                if op and (str(op.get("color") or "").lower() != str(np.get("color") or "").lower() or op.get("size") != np.get("size") or op.get("pos") != np.get("pos")):
-                    drift_parts[pname] = {"before": copy.deepcopy(op), "current": copy.deepcopy(np)}
-        entry = {
-            "baselineVersionId": ver_id,
-            "pivot": copy.deepcopy(snap.get("pivot") or []),
-            "parts": new_parts,
-            "externalDriftParts": drift_parts,
-        }
-        if oid:
-            baselines[f"oid:{oid}"] = entry
-        if path:
-            baselines[f"path:{path}"] = entry
-        return ver_id
+        with self._lock:
+            baselines = self._state.setdefault("studioBaselines", {})
+            oid = str(snap.get("objectId") or "").strip()
+            path = str(snap.get("path") or "").strip()
+            new_parts = copy.deepcopy(snap.get("parts") or [])
+            new_names = {str(p.get("name") or "") for p in new_parts if isinstance(p, dict) and p.get("name")}
+            ver_id = f"bl_{uuid.uuid4().hex[:10]}"
+            prev_entry = baselines.get(f"oid:{oid}") or baselines.get(f"path:{path}")
+            drift_parts: Dict[str, Dict[str, Any]] = {}
+            writeback_drift_parts: Dict[str, Dict[str, Any]] = {}
+            structural_drift: Dict[str, Any] = {}
+            if from_writeback:
+                prev_source = previous_parts if isinstance(previous_parts, list) else (prev_entry.get("parts") if isinstance(prev_entry, dict) else [])
+                prev_by_name = {str(p.get("name") or ""): p for p in (prev_source or []) if isinstance(p, dict) and p.get("name")}
+                if isinstance(prev_entry, dict):
+                    writeback_drift_parts = copy.deepcopy(prev_entry.get("writebackDriftParts") or {})
+                    structural_drift = copy.deepcopy(prev_entry.get("structuralDrift") or {})
+                for np in new_parts:
+                    if not isinstance(np, dict):
+                        continue
+                    pname = str(np.get("name") or "")
+                    op = prev_by_name.get(pname)
+                    if not op:
+                        continue
+                    changed = self._part_changed_fields(op, np)
+                    if changed:
+                        existing = writeback_drift_parts.get(pname)
+                        if isinstance(existing, dict) and isinstance(existing.get("before"), dict):
+                            prev_fields = list(existing.get("changedFields") or [])
+                            writeback_drift_parts[pname] = {
+                                "before": existing["before"],
+                                "current": copy.deepcopy(np),
+                                "changedFields": sorted(set(prev_fields) | set(changed)),
+                            }
+                        else:
+                            writeback_drift_parts[pname] = {
+                                "before": copy.deepcopy(op),
+                                "current": copy.deepcopy(np),
+                                "changedFields": changed,
+                            }
+            elif isinstance(prev_entry, dict):
+                # Preserve earlier external drift so a later reload never silently authorizes an older stale draft
+                drift_parts = copy.deepcopy(prev_entry.get("externalDriftParts") or {})
+                structural_drift = copy.deepcopy(prev_entry.get("structuralDrift") or {})
+                prev_by_name = {str(p.get("name") or ""): p for p in (prev_entry.get("parts") or []) if isinstance(p, dict) and p.get("name")}
+                prev_names = set(prev_by_name.keys())
+                added_names = sorted(new_names - prev_names)
+                removed_names = sorted(prev_names - new_names)
+                if added_names or removed_names:
+                    prev_added = list(structural_drift.get("addedParts") or [])
+                    prev_removed = list(structural_drift.get("removedParts") or [])
+                    structural_drift["addedParts"] = sorted(set(prev_added) | set(added_names))
+                    structural_drift["removedParts"] = sorted(set(prev_removed) | set(removed_names))
+                prev_path = str(prev_entry.get("path") or "").strip()
+                if prev_path and path and prev_path != path:
+                    structural_drift["pathChanged"] = True
+                    structural_drift["prevPath"] = prev_path
+                    structural_drift["currentPath"] = path
+                for np in new_parts:
+                    if not isinstance(np, dict):
+                        continue
+                    pname = str(np.get("name") or "")
+                    op = prev_by_name.get(pname)
+                    if not op:
+                        continue
+                    changed = self._part_changed_fields(op, np)
+                    if changed:
+                        existing = drift_parts.get(pname)
+                        if isinstance(existing, dict) and isinstance(existing.get("before"), dict):
+                            prev_fields = list(existing.get("changedFields") or [])
+                            drift_parts[pname] = {
+                                "before": existing["before"],
+                                "current": copy.deepcopy(np),
+                                "changedFields": sorted(set(prev_fields) | set(changed)),
+                            }
+                        else:
+                            drift_parts[pname] = {
+                                "before": copy.deepcopy(op),
+                                "current": copy.deepcopy(np),
+                                "changedFields": changed,
+                            }
+            entry = {
+                "baselineVersionId": ver_id,
+                "studioId": str(studio_id or snap.get("studioId") or ""),
+                "path": path,
+                "pivot": copy.deepcopy(snap.get("pivot") or []),
+                "parts": new_parts,
+                "externalDriftParts": drift_parts,
+                "writebackDriftParts": writeback_drift_parts,
+                "structuralDrift": structural_drift,
+            }
+            if oid:
+                baselines[f"oid:{oid}"] = entry
+            if path:
+                baselines[f"path:{path}"] = entry
+            self._save()
+            return ver_id
 
     async def apply_stage_parts_in_place(
         self,
@@ -794,6 +1062,8 @@ class AssetWorkbenchManager:
         library: Any = None,
         expected_snapshot: Optional[Dict[str, Any]] = None,
         allow_delete_unlisted: bool = False,
+        baseline_version_id: str = "",
+        expected_studio_id: str = "",
     ) -> Dict[str, Any]:
         if scope != "instance_only":
             return {"ok": False, "error": "单物件多部件精修仅支持 instance_only（仅替换当前实例，不影响同款物件）。"}
@@ -809,11 +1079,16 @@ class AssetWorkbenchManager:
             return {"ok": False, "error": "部件数量超过 64 上限，暂不支持原位写回。"}
         sx, sy, sz = 1.0, 1.0, 1.0
         if isinstance(scale_xyz, (list, tuple)) and len(scale_xyz) == 3:
-            sx, sy, sz = (float(scale_xyz[0]), float(scale_xyz[1]), float(scale_xyz[2]))
+            try:
+                sx, sy, sz = (float(scale_xyz[0]), float(scale_xyz[1]), float(scale_xyz[2]))
+            except (TypeError, ValueError):
+                return {"ok": False, "error": "缩放比例必须为有效数字。"}
+            if not (math.isfinite(sx) and math.isfinite(sy) and math.isfinite(sz)):
+                return {"ok": False, "error": "缩放比例不能为 NaN 或 Inf。"}
             if min(sx, sy, sz) <= 0.05 or max(sx, sy, sz) > 20.0:
                 return {"ok": False, "error": "缩放比例超出允许范围 (0.05..20)。"}
         tint = str(tint_hex or "").strip().lower()
-        if tint and (not tint.startswith("#") or len(tint) != 7):
+        if tint and not _HEX_COLOR_RE.match(tint):
             return {"ok": False, "error": f"无效的染色十六进制值: {tint}"}
         sel = str(selected_part_name or "").strip()
         baked_parts: List[Dict[str, Any]] = []
@@ -832,33 +1107,55 @@ class AssetWorkbenchManager:
             raw_rot = pt.get("rot") or [0.0, 0.0, 0.0]
             if not isinstance(raw_size, (list, tuple)) or len(raw_size) != 3:
                 return {"ok": False, "error": f"部件 {pname} 缺少有效尺寸。"}
+            if not isinstance(raw_pos, (list, tuple)) or len(raw_pos) != 3:
+                return {"ok": False, "error": f"部件 {pname} 缺少有效位置。"}
+            if not isinstance(raw_rot, (list, tuple)) or len(raw_rot) != 3:
+                return {"ok": False, "error": f"部件 {pname} 缺少有效旋转。"}
+            try:
+                sz_raw_f = [float(raw_size[i]) for i in range(3)]
+                pos_raw_f = [float(raw_pos[i]) for i in range(3)]
+                rot_raw_f = [float(raw_rot[i]) for i in range(3)]
+                trans_raw_f = float(pt.get("transparency", 0.0) or 0.0)
+            except (TypeError, ValueError):
+                return {"ok": False, "error": f"部件 {pname} 含无效数值字段。"}
+            if not all(math.isfinite(v) for v in (*sz_raw_f, *pos_raw_f, *rot_raw_f, trans_raw_f)):
+                return {"ok": False, "error": f"部件 {pname} 数值字段不能为 NaN 或 Inf。"}
             sz_baked = [
-                round(float(raw_size[0]) * sx, 4),
-                round(float(raw_size[1]) * sy, 4),
-                round(float(raw_size[2]) * sz, 4),
+                round(sz_raw_f[0] * sx, 4),
+                round(sz_raw_f[1] * sy, 4),
+                round(sz_raw_f[2] * sz, 4),
             ]
             if any(v <= 0.02 or v > 500.0 for v in sz_baked):
                 return {"ok": False, "error": f"部件 {pname} 尺寸超出允许范围 (0.02..500)。"}
             pos_baked = [
-                round(float(raw_pos[0]) * sx, 4),
-                round(float(raw_pos[1]) * sy, 4),
-                round(float(raw_pos[2]) * sz, 4),
+                round(pos_raw_f[0] * sx, 4),
+                round(pos_raw_f[1] * sy, 4),
+                round(pos_raw_f[2] * sz, 4),
             ]
-            rot_baked = [round(float(raw_rot[0]), 5), round(float(raw_rot[1]), 5), round(float(raw_rot[2]), 5)]
-            col = str(pt.get("color") or "#c8a97e").strip().lower()
+            rot_baked = [round(rot_raw_f[0], 5), round(rot_raw_f[1], 5), round(rot_raw_f[2], 5)]
+            raw_col = pt.get("color")
+            if raw_col is not None and str(raw_col).strip() != "":
+                col = str(raw_col).strip().lower()
+                if not _HEX_COLOR_RE.match(col):
+                    return {"ok": False, "error": f"部件 {pname} 颜色十六进制值无效: {col}"}
+            else:
+                col = "#c8a97e"
             if tint and (not sel or sel == pname):
                 col = tint
-            if not col.startswith("#") or len(col) != 7:
-                col = "#c8a97e"
-            baked_parts.append({
+            baked_item: Dict[str, Any] = {
                 "name": pname,
                 "size": sz_baked,
                 "pos": pos_baked,
                 "rot": rot_baked,
                 "color": col,
-                "transparency": max(0.0, min(1.0, float(pt.get("transparency", 0.0) or 0.0))),
+                "transparency": max(0.0, min(1.0, trans_raw_f)),
                 "shape": str(pt.get("shape") or "block"),
-            })
+            }
+            if pt.get("material"):
+                baked_item["material"] = str(pt["material"])
+            if pt.get("parent"):
+                baked_item["parent"] = str(pt["parent"])
+            baked_parts.append(baked_item)
         baked_sockets: List[Dict[str, Any]] = []
         for sk in (sockets or []):
             if not isinstance(sk, dict):
@@ -866,33 +1163,93 @@ class AssetWorkbenchManager:
             sname = str(sk.get("name") or "").strip()
             off = sk.get("offset") or [0.0, 0.0, 0.0]
             if sname and isinstance(off, (list, tuple)) and len(off) == 3:
+                try:
+                    off_f = [float(off[i]) for i in range(3)]
+                except (TypeError, ValueError):
+                    return {"ok": False, "error": f"挂点 {sname} 偏移值无效。"}
+                if not all(math.isfinite(v) for v in off_f):
+                    return {"ok": False, "error": f"挂点 {sname} 偏移值不能为 NaN 或 Inf。"}
                 baked_sockets.append({
                     "name": sname,
-                    "offset": [round(float(off[0]) * sx, 4), round(float(off[1]) * sy, 4), round(float(off[2]) * sz, 4)],
+                    "offset": [round(off_f[0] * sx, 4), round(off_f[1] * sy, 4), round(off_f[2] * sz, 4)],
                 })
         sid = await _single_studio(bridge)
         if not sid:
             return {"ok": False, "error": "请先连接唯一的 Studio。"}
+        if expected_studio_id and sid != str(expected_studio_id).strip():
+            return {
+                "ok": False,
+                "error": "studio_mismatch",
+                "message": f"当前连接的 Studio（{sid}）与载入快照时的 Studio（{expected_studio_id}）不一致，已阻止跨工程写回。",
+            }
         baselines = self._state.get("studioBaselines") or {}
         stored_baseline = baselines.get(f"oid:{oid}") or baselines.get(f"path:{tpath}")
+        if isinstance(stored_baseline, dict) and stored_baseline.get("studioId") and str(stored_baseline["studioId"]) != sid:
+            return {
+                "ok": False,
+                "error": "studio_mismatch",
+                "message": f"当前连接的 Studio（{sid}）与基线快照所属 Studio（{stored_baseline['studioId']}）不一致，已阻止跨工程写回。",
+            }
+        if (
+            baseline_version_id
+            and isinstance(stored_baseline, dict)
+            and stored_baseline.get("baselineVersionId")
+            and str(baseline_version_id).strip() != str(stored_baseline["baselineVersionId"])
+        ):
+            return {
+                "ok": False,
+                "error": "baseline_version_mismatch",
+                "message": "当前草稿基线版本已过期，实机对象已更新或重新载入，请先同步最新快照后再写回。",
+            }
         eff_expected = expected_snapshot or stored_baseline
-        # Reject stale draft that reverts a part changed externally between reloads
-        if expected_snapshot is None and isinstance(stored_baseline, dict) and stored_baseline.get("externalDriftParts"):
-            drift_map = stored_baseline["externalDriftParts"]
-            for bp in baked_parts:
-                dinfo = drift_map.get(bp["name"])
-                if not isinstance(dinfo, dict):
-                    continue
-                old_p = dinfo.get("before") or {}
-                cur_p = dinfo.get("current") or {}
-                if (
-                    str(bp.get("color") or "").lower() == str(old_p.get("color") or "").lower()
-                    and str(bp.get("color") or "").lower() != str(cur_p.get("color") or "").lower()
-                ):
-                    return {
-                        "ok": False,
-                        "error": f"实机部件 {bp['name']} 在重载前已被人工修改，当前草稿基于旧基线，为避免覆盖人工改动已阻止写回。",
-                    }
+        # Reject stale draft that reverts a part changed externally between reloads, or reverts a prior writeback without a matching baselineVersionId
+        if expected_snapshot is None and isinstance(stored_baseline, dict):
+            drift_sources = []
+            if stored_baseline.get("externalDriftParts"):
+                drift_sources.append(("external", stored_baseline["externalDriftParts"]))
+            if not baseline_version_id and stored_baseline.get("writebackDriftParts"):
+                drift_sources.append(("writeback", stored_baseline["writebackDriftParts"]))
+            for kind, drift_map in drift_sources:
+                for bp in baked_parts:
+                    dinfo = drift_map.get(bp["name"])
+                    if not isinstance(dinfo, dict):
+                        continue
+                    old_p = dinfo.get("before") or {}
+                    cur_p = dinfo.get("current") or {}
+                    fields_to_check = dinfo.get("changedFields") or ("color", "size", "pos", "rot", "transparency", "shape", "material", "parent")
+                    for fld in fields_to_check:
+                        if (
+                            self._part_field_differs(old_p, cur_p, fld)
+                            and not self._part_field_differs(bp, old_p, fld)
+                            and self._part_field_differs(bp, cur_p, fld)
+                        ):
+                            if kind == "writeback":
+                                return {
+                                    "ok": False,
+                                    "error": "baseline_version_mismatch",
+                                    "message": f"部件 {bp['name']}（{fld}）将回退上一次已写回的改动，当前草稿基于旧基线，请先同步最新快照后再写回。",
+                                }
+                            return {
+                                "ok": False,
+                                "error": f"实机部件 {bp['name']} 在重载前已被人工修改（{fld}），当前草稿基于旧基线，为避免覆盖人工改动已阻止写回。",
+                            }
+            s_drift = stored_baseline.get("structuralDrift")
+            if not str(baseline_version_id or "").strip() and isinstance(s_drift, dict) and (
+                s_drift.get("addedParts") or s_drift.get("removedParts") or s_drift.get("pathChanged")
+            ):
+                return {
+                    "ok": False,
+                    "error": "baseline_version_mismatch",
+                    "message": "实机目标结构（部件增删/重命名或父路径）已发生变更，当前草稿未携带最新 baselineVersionId，已阻止写回。",
+                    "structuralDrift": copy.deepcopy(s_drift),
+                }
+            # Enforce optimistic lock whenever a studio baseline exists (blocks third-value stale-draft overwrites)
+            if stored_baseline.get("baselineVersionId") and not str(baseline_version_id or "").strip():
+                return {
+                    "ok": False,
+                    "error": "baseline_version_mismatch",
+                    "message": "实机对象已有同步基线，缺少 baselineVersionId，请先同步最新快照后再提交写回。",
+                }
         # Pre-write sibling check: do not silently destroy unlisted Studio parts unless explicitly allowed
         if not allow_delete_unlisted:
             try:
@@ -917,8 +1274,11 @@ class AssetWorkbenchManager:
                             "error": f"实机目标存在工作台未载入的新增部件（{'、'.join(unlisted[:4])}），为避免覆盖人工修改已拒绝写回。",
                             "unlistedParts": unlisted,
                         }
-            except Exception:
-                pass
+            except Exception as exc:
+                return {
+                    "ok": False,
+                    "error": f"写回前实机快照预检失败，已阻止覆盖: {exc}",
+                }
         version_id = f"ver_{uuid.uuid4().hex[:8]}"
         cmd_payload: Dict[str, Any] = {
             "objectId": oid,
@@ -965,27 +1325,38 @@ class AssetWorkbenchManager:
                 if not ap:
                     readback_err = f"回读校验失败：缺少部件 {bp['name']}。"
                     break
-                asize = ap.get("size") or []
-                if len(asize) != 3 or any(abs(float(asize[i]) - bp["size"][i]) > 0.02 for i in range(3)):
+                asize = ap.get("size")
+                if not _vec_close(asize, bp["size"], 0.02):
                     readback_err = f"回读校验失败：部件 {bp['name']} 尺寸未对齐。"
                     break
                 apos = ap.get("pos")
-                if isinstance(apos, (list, tuple)) and len(apos) == 3:
-                    if any(abs(float(apos[i]) - bp["pos"][i]) > 0.05 for i in range(3)):
-                        readback_err = f"回读校验失败：部件 {bp['name']} 位置未对齐。"
-                        break
+                if not isinstance(apos, (list, tuple)) or len(apos) != 3 or not _vec_close(apos, bp["pos"], 0.05):
+                    readback_err = f"回读校验失败：部件 {bp['name']} 位置缺失或未对齐。"
+                    break
+                arot = ap.get("rot")
+                if not isinstance(arot, (list, tuple)) or len(arot) != 3 or not _vec_close(arot, bp["rot"], 0.02):
+                    readback_err = f"回读校验失败：部件 {bp['name']} 旋转缺失或未对齐。"
+                    break
                 if str(ap.get("color") or "").lower() != bp["color"].lower():
                     readback_err = f"回读校验失败：部件 {bp['name']} 颜色未对齐。"
                     break
-                if "transparency" in ap and abs(float(ap.get("transparency") or 0.0) - float(bp["transparency"])) > 0.02:
+                if "transparency" not in ap or ap.get("transparency") is None:
+                    readback_err = f"回读校验失败：部件 {bp['name']} 透明度缺失。"
+                    break
+                try:
+                    atrans = float(ap.get("transparency"))
+                except (TypeError, ValueError):
+                    atrans = math.nan
+                if not math.isfinite(atrans) or abs(atrans - float(bp["transparency"])) > 0.02:
                     readback_err = f"回读校验失败：部件 {bp['name']} 透明度未对齐。"
                     break
-                if bp["shape"] in ("block", "ball", "cylinder", "wedge") and ap.get("shape"):
-                    if str(ap.get("shape") or "block") != bp["shape"]:
-                        readback_err = f"回读校验失败：部件 {bp['name']} 形状未对齐。"
+                if bp["shape"] in ("block", "ball", "cylinder", "wedge"):
+                    ashape = ap.get("shape")
+                    if not ashape or str(ashape) != bp["shape"]:
+                        readback_err = f"回读校验失败：部件 {bp['name']} 形状缺失或未对齐。"
                         break
         if readback_err:
-            # Auto-rollback to previous snapshot and honestly report rollback verification status
+            # Auto-rollback to previous snapshot and persist recovery record honestly even on rollback failure/timeout/mismatch
             rolled_back = False
             rollback_status = "rollback_failed"
             rb_error = ""
@@ -1002,16 +1373,45 @@ class AssetWorkbenchManager:
                 rb_raw = await bridge.execute_luau(rb_luau, studio_id=sid)
                 rb_parsed = _extract_bridge_json(rb_raw) or {}
                 if rb_parsed.get("ok") is True:
-                    rolled_back = True
-                    rollback_status = "restored"
+                    if self._snapshot_parts_match(prev_snap, rb_parsed.get("after")):
+                        rolled_back = True
+                        rollback_status = "restored"
+                    else:
+                        rolled_back = False
+                        rollback_status = "rollback_mismatch"
+                        rb_error = "rollback_after_mismatch"
                 else:
                     rb_error = str(rb_parsed.get("error") or "rollback_rejected")
                     rollback_status = "rollback_failed"
             except Exception as exc:
                 rb_error = str(exc) or "rollback_timeout"
                 rollback_status = "unverified"
+            rep_id = f"rep_{uuid.uuid4().hex[:8]}"
+            recovery_record = {
+                "replacementId": rep_id,
+                "kind": "stage_parts",
+                "versionId": version_id,
+                "scope": scope,
+                "targetObjectId": resolved_oid,
+                "targetPath": resolved_path,
+                "targetObjectIds": [resolved_oid] if resolved_oid else [],
+                "studioId": sid,
+                "previous": copy.deepcopy(prev_snap),
+                "after": copy.deepcopy(after_snap),
+                "pivotPreserved": bool(parsed.get("pivotPreserved")),
+                "status": "restored" if rolled_back else rollback_status,
+                "rolledBack": rolled_back,
+                "rollbackStatus": rollback_status,
+                "rollbackError": rb_error,
+                "readbackError": readback_err,
+                "createdAt": _now_iso(),
+            }
+            with self._lock:
+                self._state.setdefault("replacements", []).append(recovery_record)
+                self._save()
             return {
                 "ok": False,
+                "replacementId": rep_id,
                 "error": readback_err,
                 "rolledBack": rolled_back,
                 "rollbackStatus": rollback_status,
@@ -1019,7 +1419,12 @@ class AssetWorkbenchManager:
                 "raw": parsed,
             }
         # Advance stored baseline after verified writeback so consecutive tweaks succeed
-        self.record_studio_baseline({**after_snap, "ok": True, "objectId": resolved_oid, "path": resolved_path}, from_writeback=True)
+        new_baseline_ver = self.record_studio_baseline(
+            {**after_snap, "ok": True, "objectId": resolved_oid, "path": resolved_path},
+            studio_id=sid,
+            from_writeback=True,
+            previous_parts=prev_snap.get("parts") if isinstance(prev_snap, dict) else None,
+        )
         stage_diff = _compute_stage_parts_diff(prev_snap, after_snap)
         rep_id = f"rep_{uuid.uuid4().hex[:8]}"
         record = {
@@ -1038,8 +1443,9 @@ class AssetWorkbenchManager:
             "rolledBack": False,
             "createdAt": _now_iso(),
         }
-        self._state.setdefault("replacements", []).append(record)
-        self._save()
+        with self._lock:
+            self._state.setdefault("replacements", []).append(record)
+            self._save()
         lib_entry = None
         if register_to_library and library is not None:
             lib_entry = library.register_asset({
@@ -1057,6 +1463,8 @@ class AssetWorkbenchManager:
             "scope": scope,
             "targetObjectId": resolved_oid,
             "targetPath": resolved_path,
+            "studioId": sid,
+            "baselineVersionId": new_baseline_ver,
             "pivotPreserved": True,
             "previous": prev_snap,
             "after": after_snap,
@@ -1332,36 +1740,127 @@ class AssetWorkbenchManager:
         })
         try:
             if base_color:
-                cur["baseColor"] = str(base_color)
+                bc = str(base_color).strip()
+                if not _HEX_COLOR_RE.match(bc):
+                    return {"ok": False, "error": f"invalid base_color hex: {bc}"}
+                cur["baseColor"] = bc
             if metallic is not None:
-                cur["metallic"] = max(0.0, min(1.0, float(metallic)))
+                m_val = float(metallic)
+                if not math.isfinite(m_val):
+                    return {"ok": False, "error": "invalid numeric field in material profile"}
+                cur["metallic"] = max(0.0, min(1.0, m_val))
             if roughness is not None:
-                cur["roughness"] = max(0.0, min(1.0, float(roughness)))
+                r_val = float(roughness)
+                if not math.isfinite(r_val):
+                    return {"ok": False, "error": "invalid numeric field in material profile"}
+                cur["roughness"] = max(0.0, min(1.0, r_val))
             if normal_strength is not None:
-                cur["normalStrength"] = max(0.0, min(2.0, float(normal_strength)))
+                n_val = float(normal_strength)
+                if not math.isfinite(n_val):
+                    return {"ok": False, "error": "invalid numeric field in material profile"}
+                cur["normalStrength"] = max(0.0, min(2.0, n_val))
             if emissive_color:
-                cur["emissiveColor"] = str(emissive_color)
+                ec = str(emissive_color).strip()
+                if not _HEX_COLOR_RE.match(ec):
+                    return {"ok": False, "error": f"invalid emissive_color hex: {ec}"}
+                cur["emissiveColor"] = ec
             if emissive_strength is not None:
-                cur["emissiveStrength"] = max(0.0, min(10.0, float(emissive_strength)))
+                e_val = float(emissive_strength)
+                if not math.isfinite(e_val):
+                    return {"ok": False, "error": "invalid numeric field in material profile"}
+                cur["emissiveStrength"] = max(0.0, min(10.0, e_val))
             if roblox_material:
                 cur["robloxMaterial"] = str(roblox_material)
         except (TypeError, ValueError):
             return {"ok": False, "error": "invalid numeric field in material profile"}
         cur["updatedAt"] = _now_iso()
-        draft["materials"][material_id] = cur
-        if material_id == "primary" and base_color:
-            draft["colorHex"] = str(base_color)
-        self._save()
+        with self._lock:
+            draft["materials"][material_id] = cur
+            if material_id == "primary" and base_color:
+                draft["colorHex"] = str(base_color).strip()
+            self._save()
         luau = build_apply_material_luau(object_id or draft_id, cur, target_part=target_part)
         live_applied = False
+        live_sync_error = ""
         if studio is not None and object_id:
-            try:
-                res = studio.run_script(luau)
-                parsed = _extract_bridge_json(res if isinstance(res, dict) else {"raw": str(res)})
-                live_applied = bool(parsed.get("ok"))
-            except Exception:
-                live_applied = False
-        return {"ok": True, "draftId": draft_id, "materialId": material_id, "material": copy.deepcopy(cur), "luau": luau, "liveApplied": live_applied}
+            exec_fn = getattr(studio, "execute_luau", None)
+            if not callable(exec_fn):
+                live_sync_error = "studio_bridge_missing_execute_luau"
+            else:
+                try:
+                    res = exec_fn(luau)
+                    if asyncio.iscoroutine(res):
+                        try:
+                            asyncio.get_running_loop()
+                        except RuntimeError:
+                            res = asyncio.run(res)
+                        else:
+                            res.close()
+                            live_sync_error = "async_bridge_requires_await_update_material_profile_async"
+                            res = None
+                    if res is not None:
+                        parsed = _extract_bridge_json(res)
+                        if isinstance(parsed, dict) and parsed.get("ok") is True:
+                            live_applied = True
+                        else:
+                            live_sync_error = str((parsed or {}).get("error") or "material_live_sync_failed")
+                except Exception as exc:
+                    live_applied = False
+                    live_sync_error = str(exc) or "material_live_sync_exception"
+        out: Dict[str, Any] = {
+            "ok": True,
+            "draftId": draft_id,
+            "materialId": material_id,
+            "material": copy.deepcopy(cur),
+            "luau": luau,
+            "liveApplied": live_applied,
+        }
+        if live_sync_error:
+            out["liveSyncError"] = live_sync_error
+        return out
+
+    async def update_material_profile_async(
+        self,
+        draft_id: str,
+        *,
+        studio: Any = None,
+        object_id: str = "",
+        target_part: str = "",
+        **kwargs: Any,
+    ) -> Dict[str, Any]:
+        """Async variant that awaits bridge.execute_luau for live PBR material sync."""
+        res = self.update_material_profile(
+            draft_id,
+            target_part=target_part,
+            studio=None,
+            object_id=object_id,
+            **kwargs,
+        )
+        if not res.get("ok") or studio is None or not object_id:
+            return res
+        exec_fn = getattr(studio, "execute_luau", None)
+        if not callable(exec_fn):
+            res["liveApplied"] = False
+            res["liveSyncError"] = "studio_bridge_missing_execute_luau"
+            return res
+        try:
+            sid = await _single_studio(studio) if hasattr(studio, "list_studios") else ""
+            raw = (
+                await exec_fn(res["luau"], studio_id=sid)
+                if sid
+                else await exec_fn(res["luau"])
+            )
+            parsed = _extract_bridge_json(raw)
+            if isinstance(parsed, dict) and parsed.get("ok") is True:
+                res["liveApplied"] = True
+                res["updatedParts"] = parsed.get("updatedParts")
+            else:
+                res["liveApplied"] = False
+                res["liveSyncError"] = str((parsed or {}).get("error") or "material_live_sync_failed")
+        except Exception as exc:
+            res["liveApplied"] = False
+            res["liveSyncError"] = str(exc) or "material_live_sync_exception"
+        return res
 
     def apply_material_preset(
         self,
@@ -1832,6 +2331,7 @@ class VfxWorkbenchManager:
     """Layered VFX editor: isolated layer edits, socket attach, explicit preview fidelity."""
 
     def __init__(self, data_dir: Path) -> None:
+        self._lock = threading.RLock()
         self.path = Path(data_dir) / "vfx_workbench.json"
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._state = self._load()
@@ -1840,17 +2340,12 @@ class VfxWorkbenchManager:
             self._save()
 
     def _load(self) -> Dict[str, Any]:
-        if self.path.exists():
-            try:
-                data = json.loads(self.path.read_text(encoding="utf-8"))
-                if isinstance(data, dict):
-                    return data
-            except Exception:
-                pass
-        return {"presets": {}, "mounts": []}
+        with self._lock:
+            return _load_json_or_backup(self.path, {"presets": {}, "mounts": []})
 
     def _save(self) -> None:
-        self.path.write_text(json.dumps(self._state, ensure_ascii=False, indent=2), encoding="utf-8")
+        with self._lock:
+            _atomic_write_json(self.path, self._state)
 
     def list_presets(self) -> List[Dict[str, Any]]:
         return [copy.deepcopy(p) for p in self._state.get("presets", {}).values()]
@@ -1873,16 +2368,23 @@ class VfxWorkbenchManager:
             ltype = str(raw.get("type") or "particle")
             if ltype not in VALID_VFX_LAYER_TYPES:
                 raise ValueError(f"invalid vfx layer type: {ltype}")
+            delay_val = float(raw.get("delaySec", 0.0))
+            if not math.isfinite(delay_val):
+                raise ValueError(f"non_finite_delaySec:{ltype}")
+            params_copy = copy.deepcopy(raw.get("params") or {})
+            p_err = _validate_finite_vfx_value(params_copy, f"layers[{idx}].params")
+            if p_err:
+                raise ValueError(p_err)
             normalized.append({
                 "layerId": str(raw.get("layerId") or f"layer_{idx + 1}"),
                 "name": str(raw.get("name") or f"Layer {idx + 1}"),
                 "type": ltype,
                 "enabled": bool(raw.get("enabled", True)),
-                "delaySec": float(raw.get("delaySec", 0.0)),
+                "delaySec": delay_val,
                 "loop": bool(raw.get("loop", True)),
                 "trigger": str(raw.get("trigger") or "always"),
                 "windSensitive": bool(raw.get("windSensitive", False)),
-                "params": copy.deepcopy(raw.get("params") or {}),
+                "params": params_copy,
                 "keyframes": copy.deepcopy(raw.get("keyframes") or []),
                 "revision": 1,
             })
@@ -1923,6 +2425,20 @@ class VfxWorkbenchManager:
                 break
         if target is None:
             return {"ok": False, "error": f"layer not found: {layer_id}"}
+        if "delaySec" in patch:
+            try:
+                if not math.isfinite(float(patch["delaySec"])):
+                    return {"ok": False, "error": "non_finite_numeric_value:delaySec"}
+            except (TypeError, ValueError):
+                return {"ok": False, "error": "invalid_numeric_value:delaySec"}
+        if isinstance(patch.get("params"), dict):
+            p_err = _validate_finite_vfx_value(patch["params"], "params")
+            if p_err:
+                return {"ok": False, "error": p_err}
+        if "keyframes" in patch:
+            kf_err = _validate_finite_vfx_value(patch["keyframes"], "keyframes")
+            if kf_err:
+                return {"ok": False, "error": kf_err}
         for key in ("enabled", "delaySec", "loop", "trigger", "windSensitive", "keyframes", "name"):
             if key in patch:
                 target[key] = copy.deepcopy(patch[key])
@@ -1955,6 +2471,10 @@ class VfxWorkbenchManager:
         effective_layers = _normalize_vfx_layers_input(layers) if layers is not None else list(preset["layers"])
         if not effective_layers:
             effective_layers = list(preset["layers"])
+        for idx, ly in enumerate(effective_layers):
+            val_err = _validate_finite_vfx_value(ly, f"layers[{idx}]")
+            if val_err:
+                return {"ok": False, "error": val_err}
         luau = build_attach_vfx_luau(
             target_object_id=target_object_id,
             socket_name=socket_name,
@@ -1971,34 +2491,72 @@ class VfxWorkbenchManager:
             return {"ok": False, "error": parsed.get("error") or "attach_vfx_failed", "raw": parsed}
         enabled_layers = [ly for ly in effective_layers if ly.get("enabled", True)]
         mounted_layers = list(parsed.get("mountedLayers") or [])
+        mismatch_detail = ""
         if (parsed.get("targetObjectId") != target_object_id or parsed.get("socketName") != socket_name
                 or parsed.get("vfxId") != vfx_id or
                 [m.get("layerId") for m in mounted_layers] !=
                 [ly["layerId"] for ly in enabled_layers]):
-            return {"ok": False, "error": "mount_readback_mismatch"}
-        for req_ly, mnt in zip(enabled_layers, mounted_layers):
-            pr = req_ly.get("params") or {}
-            if req_ly.get("type") == "light":
-                req_b = pr.get("brightness", pr.get("intensity"))
-                if req_b is not None:
-                    if mnt.get("brightness") is None or abs(float(mnt["brightness"]) - float(req_b)) > 0.1:
-                        return {"ok": False, "error": "mount_readback_mismatch", "detail": f"{req_ly['layerId']}.brightness"}
-                if pr.get("range") is not None:
-                    if mnt.get("range") is None or abs(float(mnt["range"]) - float(pr["range"])) > 0.2:
-                        return {"ok": False, "error": "mount_readback_mismatch", "detail": f"{req_ly['layerId']}.range"}
-            elif req_ly.get("type", "particle") == "particle":
-                if pr.get("rate") is not None:
-                    if mnt.get("rate") is None or abs(float(mnt["rate"]) - float(pr["rate"])) > 0.5:
-                        return {"ok": False, "error": "mount_readback_mismatch", "detail": f"{req_ly['layerId']}.rate"}
-                if pr.get("opacity") is not None:
-                    if mnt.get("opacity") is None or abs(float(mnt["opacity"]) - float(pr["opacity"])) > 0.05:
-                        return {"ok": False, "error": "mount_readback_mismatch", "detail": f"{req_ly['layerId']}.opacity"}
-                if pr.get("intensity") is not None:
-                    if mnt.get("intensity") is None or abs(float(mnt["intensity"]) - float(pr["intensity"])) > 0.1:
-                        return {"ok": False, "error": "mount_readback_mismatch", "detail": f"{req_ly['layerId']}.intensity"}
-            if pr.get("color"):
-                if not mnt.get("color") or str(mnt["color"]).lower() != str(pr["color"]).lower():
-                    return {"ok": False, "error": "mount_readback_mismatch", "detail": f"{req_ly['layerId']}.color"}
+            mismatch_detail = "mount_target_or_layer_mismatch"
+        else:
+            for req_ly, mnt in zip(enabled_layers, mounted_layers):
+                pr = req_ly.get("params") or {}
+                if req_ly.get("type") == "light":
+                    req_b = pr.get("brightness", pr.get("intensity"))
+                    if req_b is not None:
+                        if mnt.get("brightness") is None or abs(float(mnt["brightness"]) - float(req_b)) > 0.1:
+                            mismatch_detail = f"{req_ly['layerId']}.brightness"
+                            break
+                    if pr.get("range") is not None:
+                        if mnt.get("range") is None or abs(float(mnt["range"]) - float(pr["range"])) > 0.2:
+                            mismatch_detail = f"{req_ly['layerId']}.range"
+                            break
+                elif req_ly.get("type", "particle") == "particle":
+                    if pr.get("rate") is not None:
+                        if mnt.get("rate") is None or abs(float(mnt["rate"]) - float(pr["rate"])) > 0.5:
+                            mismatch_detail = f"{req_ly['layerId']}.rate"
+                            break
+                    if pr.get("opacity") is not None:
+                        if mnt.get("opacity") is None or abs(float(mnt["opacity"]) - float(pr["opacity"])) > 0.05:
+                            mismatch_detail = f"{req_ly['layerId']}.opacity"
+                            break
+                    if pr.get("intensity") is not None:
+                        if mnt.get("intensity") is None or abs(float(mnt["intensity"]) - float(pr["intensity"])) > 0.1:
+                            mismatch_detail = f"{req_ly['layerId']}.intensity"
+                            break
+                if pr.get("color"):
+                    if not mnt.get("color") or str(mnt["color"]).lower() != str(pr["color"]).lower():
+                        mismatch_detail = f"{req_ly['layerId']}.color"
+                        break
+        if mismatch_detail:
+            # Clean up the mismatched VFX instance in Studio and report rollback status honestly
+            rolled_back = False
+            rb_err = ""
+            rb_socket = str(parsed.get("socketName") or socket_name)
+            rb_target = str(parsed.get("targetObjectId") or target_object_id)
+            rb_luau = build_remove_vfx_luau(
+                target_object_id=rb_target,
+                socket_name=rb_socket,
+                vfx_id=vfx_id,
+            )
+            try:
+                rb_raw = await bridge.execute_luau(rb_luau, studio_id=sid)
+                rb_parsed = _extract_bridge_json(rb_raw) or {}
+                if rb_parsed.get("ok") is True:
+                    rolled_back = True
+                else:
+                    rb_err = str(rb_parsed.get("error") or "vfx_rollback_rejected")
+            except Exception as exc:
+                rb_err = str(exc) or "vfx_rollback_exception"
+            fail_res: Dict[str, Any] = {
+                "ok": False,
+                "error": "mount_readback_mismatch",
+                "rolledBack": rolled_back,
+                "rollbackStatus": "removed" if rolled_back else "rollback_failed",
+                "rollbackError": rb_err,
+            }
+            if mismatch_detail != "mount_target_or_layer_mismatch":
+                fail_res["detail"] = mismatch_detail
+            return fail_res
         preview_only_fields = (
             [k for k in ("backdrop", "playbackSpeed", "playing", "onProp") if k in layers]
             if isinstance(layers, dict)
@@ -2088,7 +2646,10 @@ class VfxWorkbenchManager:
             return {"ok": False, "error": f"vfx preset not found: {vfx_id}"}
         self._ensure_preset_meta(preset)
         try:
-            dur = max(0.1, float(duration_sec))
+            dur_raw = float(duration_sec)
+            if not math.isfinite(dur_raw):
+                return {"ok": False, "error": "non_finite_numeric_value:durationSec"}
+            dur = max(0.1, dur_raw)
             fps_val = max(10, min(120, int(fps)))
         except (TypeError, ValueError):
             return {"ok": False, "error": "invalid numeric field in timeline config"}
@@ -2131,7 +2692,10 @@ class VfxWorkbenchManager:
             return {"ok": False, "error": "cue params must be an object"}
         tl = preset["timeline"]
         try:
-            t = max(0.0, min(float(tl["durationSec"]), float(time_sec)))
+            t_raw = float(time_sec)
+            if not math.isfinite(t_raw):
+                return {"ok": False, "error": "non_finite_numeric_value:timeSec"}
+            t = max(0.0, min(float(tl["durationSec"]), t_raw))
         except (TypeError, ValueError):
             return {"ok": False, "error": "invalid time_sec value"}
         resolved_phase = phase
@@ -2212,9 +2776,13 @@ class VfxWorkbenchManager:
         if conditions is not None and not isinstance(conditions, dict):
             return {"ok": False, "error": "conditions must be an object"}
         try:
-            cd_val = max(0.0, float(cooldown_sec))
+            cd_raw = float(cooldown_sec)
+            clean_raw = float(auto_cleanup_sec)
+            if not (math.isfinite(cd_raw) and math.isfinite(clean_raw)):
+                return {"ok": False, "error": "non_finite_numeric_value:eventBinding"}
+            cd_val = max(0.0, cd_raw)
             pool_val = max(1, int(pool_size))
-            clean_val = max(0.2, float(auto_cleanup_sec))
+            clean_val = max(0.2, clean_raw)
         except (TypeError, ValueError):
             return {"ok": False, "error": "invalid numeric field in event binding"}
         binding = {
@@ -2374,13 +2942,19 @@ class VfxWorkbenchManager:
                 p = {}
             if ly.get("type") == "particle":
                 try:
-                    rate = max(0.0, float(p.get("rate", 10.0)))
+                    raw_rate = float(p.get("rate", 10.0))
                 except (TypeError, ValueError):
-                    rate = 0.0
+                    raw_rate = 0.0
+                if not math.isfinite(raw_rate):
+                    return {"ok": False, "vfxId": vfx_id, "error": f"non_finite_vfx_param:{ly.get('layerId')}.rate"}
+                rate = max(0.0, raw_rate)
                 try:
-                    lifetime = max(0.0, float(p.get("lifetime", 1.0)))
+                    raw_life = float(p.get("lifetime", 1.0))
                 except (TypeError, ValueError):
-                    lifetime = 0.0
+                    raw_life = 0.0
+                if not math.isfinite(raw_life):
+                    return {"ok": False, "vfxId": vfx_id, "error": f"non_finite_vfx_param:{ly.get('layerId')}.lifetime"}
+                lifetime = max(0.0, raw_life)
                 est_particles += rate * lifetime
             elif ly.get("type") == "light":
                 light_count += 1
@@ -2416,7 +2990,7 @@ def _stage_parts_command(spec: dict[str, Any]) -> str:
     """Single non-yielding Luau call to apply or surgically rollback per-part modeling edits in-place while preserving exact world pivot and Y-up cylinder parity."""
     return (
         'local HttpService = game:GetService("HttpService")\n'
-        + "local edit = HttpService:JSONDecode(" + _lua_str(json.dumps(spec, ensure_ascii=False)) + ")\n"
+        + "local edit = HttpService:JSONDecode(" + _lua_str(json.dumps(spec, ensure_ascii=False, allow_nan=False)) + ")\n"
         + """
 local function result(t)
     return "@@GAS_JSON@@" .. HttpService:JSONEncode(t) .. "@@END_GAS_JSON@@"

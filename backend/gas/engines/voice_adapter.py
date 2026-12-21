@@ -32,8 +32,15 @@ import uuid
 
 from ..agent.feature_builder import upsert_feature_plan
 from ..agent.editor_tasks import EDITORS, edit_stage, read_stage, execute_forest_task
-from .voice_navigation import VOICE_CONTENT_PREVIEW_ACTIONS, VOICE_UI_ACTIONS, VOICE_VIEW_ACTIONS, match_navigation
-from .intent_resolution import resolve_intent
+from .voice_navigation import (
+    VOICE_CONTENT_PREVIEW_ACTIONS,
+    VOICE_MUTATING_WORKBENCH_ACTIONS,
+    VOICE_PURE_VIEW_ACTIONS,
+    VOICE_UI_ACTIONS,
+    VOICE_VIEW_ACTIONS,
+    match_navigation,
+)
+from .intent_resolution import _extract_selected_part_name, resolve_intent
 from ..config import APP_DATA_DIR, SNAPSHOTS_DIR, ConfigStore
 from ..db import StudioDB
 from .scene_transaction import (
@@ -213,7 +220,7 @@ VOICE_MCP_TOOL_SPECS: list[dict[str, Any]] = [
                     "enum": sorted(VOICE_UI_ACTIONS),
                     "description": "Control action to execute on the MyCraft app.",
                 },
-                "payload": {"type": "object", "description": "ui.toggle_panel: panel=creator_workbench, open=true, tab=map/workbench/entity/vfx. ui.workbench_action: action=" + ",".join(sorted(VOICE_VIEW_ACTIONS))},
+                "payload": {"type": "object", "description": "ui.toggle_panel: panel=creator_workbench, open=true, tab=map/workbench/entity/vfx. ui.workbench_action: action=" + ",".join(sorted(VOICE_PURE_VIEW_ACTIONS))},
             },
             "required": ["action"],
         },
@@ -1377,8 +1384,11 @@ class VoiceAdapterEngine:
                 "panel": "creator_workbench", "open": True, "tab": "workbench"}})
             if not opened.get("ok"):
                 return True, opened, False, None
-            loaded = await self._tool_control_ui({"action": "ui.workbench_action", "payload": {
-                "action": "load_studio_target", "useSelection": True, "path": "", "objectId": ""}})
+            load_payload = {"action": "load_studio_target", "useSelection": True, "path": "", "objectId": ""}
+            if "_tool_control_ui" in self.__dict__:
+                loaded = await self._tool_control_ui({"action": "ui.workbench_action", "payload": load_payload})
+            else:
+                loaded = await self._confirmed_ui("ui.workbench_action", load_payload)
             if not loaded.get("ok"):
                 return True, loaded, False, None
             if not self._instruction_wants_modeling_edit(instruction):
@@ -1415,8 +1425,11 @@ class VoiceAdapterEngine:
             "panel": "creator_workbench", "open": True, "tab": "workbench"}})
         if not opened.get("ok"):
             return True, opened, False, None
-        loaded = await self._tool_control_ui({"action": "ui.workbench_action", "payload": {
-            "action": "load_studio_target", "path": pinned.get("path") or "", "objectId": pinned.get("objectId") or ""}})
+        load_payload = {"action": "load_studio_target", "path": pinned.get("path") or "", "objectId": pinned.get("objectId") or ""}
+        if "_tool_control_ui" in self.__dict__:
+            loaded = await self._tool_control_ui({"action": "ui.workbench_action", "payload": load_payload})
+        else:
+            loaded = await self._confirmed_ui("ui.workbench_action", load_payload)
         if not loaded.get("ok"):
             return True, loaded, False, None
         if not self._instruction_wants_modeling_edit(instruction):
@@ -1510,37 +1523,110 @@ class VoiceAdapterEngine:
         self._jobs[job_id] = job
         await self._emit_ui({"type": "voice_status", "voice": self.status()})
         await self._push_voice_event("job_started", {"job": dict(job)})
-        ui_res = await self._tool_control_ui({"action": "ui.workbench_action", "payload": payload})
-        ok = bool(ui_res.get("ok"))
+        action_name = str(payload.get("action") or "")
+        if action_name in ("model_mirror_part", "model_duplicate_part"):
+            wb_ctx = self._collect_intent_context()[0]
+            wb_open = wb_ctx.get("open") is not False
+            sel = _extract_selected_part_name(wb_ctx) if wb_open else ""
+            stage_parts = wb_ctx.get("stageParts")
+            if sel and isinstance(stage_parts, list) and len(stage_parts) > 0:
+                part_names = {
+                    str(p.get("name") or "").strip() if isinstance(p, dict) else str(p or "").strip()
+                    for p in stage_parts
+                }
+                if sel not in part_names:
+                    sel = ""
+            if not wb_open or not sel:
+                msg = (
+                    "建模工作台当前未打开，请先打开工作台并选中需要操作的部件。"
+                    if not wb_open
+                    else "你还没有选中需要操作的部件，请先点选一个部件，或者告诉我要操作哪个部分。"
+                )
+                job["finishedAt"] = int(time.time())
+                job["status"] = "needs_clarification"
+                job["stage"] = "需要明确目标"
+                job["summary"] = msg
+                await self._emit_ui({"type": "voice_status", "voice": self.status()})
+                await self._push_voice_event(
+                    "job_done",
+                    {"jobId": job_id, "ok": False, "needsClarification": True, "spokenSummary": msg, "job": dict(job)},
+                )
+                return {
+                    "ok": False,
+                    "mode": "sync",
+                    "status": "needs_clarification",
+                    "needsClarification": True,
+                    "jobId": job_id,
+                    "spokenSummary": msg,
+                    "data": {"job": dict(job), "deterministic": True, "needsClarification": True, "intentResolution": intent_res},
+                }
+        if "_tool_control_ui" in self.__dict__:
+            ui_res = await self._tool_control_ui({"action": "ui.workbench_action", "payload": payload})
+        else:
+            ui_res = await self._confirmed_ui("ui.workbench_action", payload)
+        raw_res = ui_res.get("result")
+        ack = raw_res.get("result") if isinstance(raw_res, dict) else None
+        needs_clar = bool(ui_res.get("needsClarification")) or (isinstance(ack, dict) and bool(ack.get("needsClarification")))
+        not_mutated = isinstance(ack, dict) and (ack.get("mutated") is False or ack.get("ok") is False)
+        ok = bool(ui_res.get("ok")) and not needs_clar and not not_mutated
         job["finishedAt"] = int(time.time())
-        job["status"] = "done" if ok else "failed"
-        job["stage"] = "已完成" if ok else "执行失败"
+        job["status"] = "done" if ok else ("needs_clarification" if needs_clar else "failed")
+        job["stage"] = "已完成" if ok else ("需要明确目标" if needs_clar else "执行失败")
         job["summary"] = str(ui_res.get("spokenSummary") or ui_res.get("error") or instruction)
         await self._emit_ui({"type": "voice_status", "voice": self.status()})
-        await self._push_voice_event("job_done", {"job": dict(job)})
+        await self._push_voice_event(
+            "job_done",
+            {"jobId": job_id, "ok": ok, **({"needsClarification": True} if needs_clar else {}), "spokenSummary": job["summary"], "job": dict(job)},
+        )
         if ok and sid:
             self._append_voice_timeline_note(str(sid), f"🎙 语音建模动作：{instruction}")
         merged_data = dict(ui_res.get("data") or {})
         merged_data["job"] = dict(job)
         merged_data["deterministic"] = True
         merged_data["intentResolution"] = intent_res
-        return {**ui_res, "jobId": job_id, "data": merged_data}
+        if needs_clar:
+            merged_data["needsClarification"] = True
+        return {
+            **ui_res,
+            "ok": ok,
+            **({"status": "needs_clarification", "needsClarification": True} if needs_clar else {}),
+            "jobId": job_id,
+            "data": merged_data,
+        }
 
     async def _tool_dispatch(self, params: dict[str, Any], caller: str) -> dict[str, Any]:
         instruction = str(params.get("instruction") or "").strip()
         if not instruction:
             return {"ok": False, "mode": "sync", "spokenSummary": "请告诉我具体要开发或修改什么内容。"}
+        # Early hard gate BEFORE any transfer / Studio Luau query / UI side effects
+        user_confirmed = bool(params.get("user_confirmed", False))
+        pre_wb, pre_preserve, pre_locked = self._collect_intent_context()
+        pre_intent = resolve_intent(
+            instruction,
+            workbench_ctx=pre_wb,
+            must_preserve=pre_preserve,
+            locked_objects=pre_locked,
+        )
+        if not user_confirmed and pre_intent.get("strategy") in ("confirm_high_risk", "confirm_constraint_conflict"):
+            await self._emit_ui({"type": "voice_intent_resolution", "resolution": pre_intent})
+            return await self._dispatch_or_gate(
+                instruction=instruction,
+                domain=str(params.get("domain") or "auto").strip(),
+                title=instruction.splitlines()[0][:28],
+                caller=caller,
+                user_confirmed=False,
+                if_busy=str(params.get("if_busy") or "steer").strip().lower(),
+                intent_resolution=pre_intent,
+            )
         transferred, early_res, continue_stage_edit, expected_target = await self._maybe_transfer_map_target_to_modeling(instruction)
         if transferred and early_res is not None:
             return early_res
         if not transferred:
             navigation = match_navigation(instruction)
-            if navigation and navigation[1].get("panel") == "creator_workbench":
-                return await self._tool_control_ui({"action": navigation[0], "payload": navigation[1]})
-            if navigation and navigation[0] == "ui.workbench_action" and str(navigation[1].get("action")) in VOICE_VIEW_ACTIONS and self.control_plane:
-                action_name = str(navigation[1].get("action") or "")
+            if navigation:
+                action_name = str(navigation[1].get("action") or "") if navigation[0] == "ui.workbench_action" else ""
+                is_content_action = action_name in VOICE_MUTATING_WORKBENCH_ACTIONS
                 wb_ctx, must_preserve, locked_objects = self._collect_intent_context()
-                is_content_action = action_name in VOICE_CONTENT_PREVIEW_ACTIONS
                 intent_res = resolve_intent(
                     instruction,
                     workbench_ctx=wb_ctx,
@@ -1548,12 +1634,28 @@ class VoiceAdapterEngine:
                     locked_objects=locked_objects,
                     is_local_ui_action=not is_content_action,
                 )
-                await self._emit_ui({"type": "voice_intent_resolution", "resolution": intent_res})
-                if is_content_action:
-                    return await self._run_deterministic_stage_job(navigation[1], instruction, caller, intent_res)
-                ui_res = await self._tool_control_ui({"action": navigation[0], "payload": navigation[1]})
-                ui_res.setdefault("data", {})["intentResolution"] = intent_res
-                return ui_res
+                if intent_res.get("strategy") in ("confirm_high_risk", "confirm_constraint_conflict"):
+                    await self._emit_ui({"type": "voice_intent_resolution", "resolution": intent_res})
+                    return await self._dispatch_or_gate(
+                        instruction=instruction,
+                        domain=str(params.get("domain") or "auto").strip(),
+                        title=instruction.splitlines()[0][:28],
+                        caller=caller,
+                        user_confirmed=user_confirmed,
+                        if_busy=str(params.get("if_busy") or "steer").strip().lower(),
+                        intent_resolution=intent_res,
+                    )
+                if navigation[1].get("panel") == "creator_workbench":
+                    ui_res = await self._tool_control_ui({"action": navigation[0], "payload": navigation[1]})
+                    ui_res.setdefault("data", {})["intentResolution"] = intent_res
+                    return ui_res
+                if navigation[0] == "ui.workbench_action" and action_name in VOICE_VIEW_ACTIONS and self.control_plane:
+                    await self._emit_ui({"type": "voice_intent_resolution", "resolution": intent_res})
+                    if is_content_action:
+                        return await self._run_deterministic_stage_job(navigation[1], instruction, caller, intent_res)
+                    ui_res = await self._tool_control_ui({"action": navigation[0], "payload": navigation[1]})
+                    ui_res.setdefault("data", {})["intentResolution"] = intent_res
+                    return ui_res
         stage = None
         explicit_code = re.search(r"代码|脚本|编程|逻辑|重构|插件|\b(?:luau|python|typescript)\b", instruction, re.I)
         explicit_stage = re.search(r"建模编辑器|建模舞台|当前模型|这棵树|树冠|树干|选中部件|画面里.{0,6}模型", instruction)
@@ -1580,6 +1682,25 @@ class VoiceAdapterEngine:
             target = "workbench"
         if not explicit_code and self.control_plane and (target or visible) and not (
                 wants_forest(instruction) and re.search("方案|选项", instruction)):
+            if not bool(params.get("user_confirmed", False)):
+                pre_wb, pre_preserve, pre_locked = self._collect_intent_context()
+                pre_intent = resolve_intent(
+                    instruction,
+                    workbench_ctx=pre_wb,
+                    must_preserve=pre_preserve,
+                    locked_objects=pre_locked,
+                )
+                if pre_intent.get("strategy") in ("confirm_high_risk", "confirm_constraint_conflict", "clarify_target"):
+                    await self._emit_ui({"type": "voice_intent_resolution", "resolution": pre_intent})
+                    return await self._dispatch_or_gate(
+                        instruction=instruction,
+                        domain=str(params.get("domain") or "auto").strip(),
+                        title=instruction.splitlines()[0][:28],
+                        caller=caller,
+                        user_confirmed=False,
+                        if_busy=str(params.get("if_busy") or "steer").strip().lower(),
+                        intent_resolution=pre_intent,
+                    )
             if target and target != visible and not continue_stage_edit:
                 opened = await self._tool_control_ui({"action": "ui.toggle_panel", "payload": {
                     "panel": "creator_workbench", "open": True, "tab": target}})
@@ -3066,20 +3187,25 @@ class VoiceAdapterEngine:
             return {"ok": False, "mode": "sync", "error": "missing_action", "spokenSummary": "缺少要执行的界面操作指令。"}
         res = await self.control_plane.dispatch_command(action, payload, wait_ack=True, source="voice")
         ack = res.get("result")
+        needs_clar = isinstance(ack, dict) and bool(ack.get("needsClarification"))
+        requires_mutated = action == "ui.workbench_action" and str(payload.get("action") or "").strip() in VOICE_CONTENT_PREVIEW_ACTIONS
+        not_mutated = isinstance(ack, dict) and (ack.get("mutated") is False or (requires_mutated and ack.get("mutated") is not True))
         ok = (res.get("ok") is True and not res.get("ackTimeout")
-              and isinstance(ack, dict) and ack.get("ok") is True)
+              and isinstance(ack, dict) and ack.get("ok") is True
+              and not needs_clar and not not_mutated)
         error = res.get("error") or (ack.get("error") if isinstance(ack, dict) else None)
+        ack_spoken = str(ack.get("spokenSummary") or ack.get("message") or "").strip() if isinstance(ack, dict) else ""
         if ok:
-            detail = str(ack.get("spokenSummary") or ack.get("message") or "").strip() if isinstance(ack, dict) else ""
-            if not detail:
+            if not ack_spoken:
                 sub = str(payload.get("view") or payload.get("pane") or payload.get("tab") or payload.get("action") or "").strip()
-                detail = f"已为你完成界面操作 {action}" + (f"（{sub}）" if sub else "") + "。"
-            spoken = detail
+                ack_spoken = f"已为你完成界面操作 {action}" + (f"（{sub}）" if sub else "") + "。"
+            spoken = ack_spoken
         else:
-            spoken = f"界面操作未确认（{action}）：{error or '未收到有效回执'}"
+            spoken = ack_spoken or f"界面操作未确认（{action}）：{error or '未收到有效回执'}"
         return {
             "ok": ok, "mode": "sync", "result": res,
-            **({"error": str(error or "ui_ack_failed")} if not ok else {}),
+            **({"status": "needs_clarification", "needsClarification": True} if needs_clar else {}),
+            **({"error": str(error or ("needs_clarification" if needs_clar else "ui_ack_failed"))} if not ok else {}),
             "spokenSummary": spoken,
         }
 
@@ -3089,7 +3215,10 @@ class VoiceAdapterEngine:
             return {"ok": False, "mode": "sync", "spokenSummary": "控制平面尚未就绪。"}
         action = str(params.get("action") or "").strip()
         payload = params.get("payload") if isinstance(params.get("payload"), dict) else {}
-        if action not in VOICE_UI_ACTIONS or (action == "ui.workbench_action" and str(payload.get("action")) not in VOICE_VIEW_ACTIONS):
+        sub_action = str(payload.get("action") or "").strip()
+        if action == "ui.workbench_action" and sub_action in VOICE_MUTATING_WORKBENCH_ACTIONS:
+            return self._refuse("建模内容修改请通过 gamecraft_voice_dispatch 走后台任务执行，不能绕过任务通道直接修改预览。")
+        if action not in VOICE_UI_ACTIONS or (action == "ui.workbench_action" and sub_action not in VOICE_PURE_VIEW_ACTIONS):
             return self._refuse("语音只操作界面，请使用 gamecraft_voice_dispatch 将用户原话交给后台 Agent。")
         if not action:
             return {"ok": False, "mode": "sync", "error": "missing_action", "spokenSummary": "未指定界面操作，未执行。"}

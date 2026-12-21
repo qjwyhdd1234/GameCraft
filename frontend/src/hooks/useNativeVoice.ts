@@ -1,6 +1,6 @@
 import { createStandbyListener, DEFAULT_WAKE_WORDS, formatMicError, matchClientSleepWord, playSiriChime, StandbyHandle } from "./siriWakeUtils";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { api } from "../api";
+import { api, withWsAuthToken } from "../api";
 import type { VoiceLiveStatus, VoiceLiveTranscript } from "../types";
 
 function downsampleTo16kInt16(input: Float32Array, inRate: number): Int16Array {
@@ -407,7 +407,7 @@ export function useNativeVoice(opts: {
       }
 
       const proto = window.location.protocol === "https:" ? "wss" : "ws";
-      const ws = new WebSocket(`${proto}://${window.location.host}/ws/voice-live`);
+      const ws = new WebSocket(withWsAuthToken(`${proto}://${window.location.host}/ws/voice-live`));
       ws.binaryType = "arraybuffer";
       wsRef.current = ws;
 

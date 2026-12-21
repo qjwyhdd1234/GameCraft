@@ -510,20 +510,76 @@ def build_gemini_user_parts(text: str, image_paths: list[Path] | None = None) ->
     return parts
 
 
+TOOL_ARG_PARSE_ERROR_KEY = "_arg_parse_error"
+
+
+def parse_tool_arguments_json(raw: Any) -> dict[str, Any]:
+    """Safely parse tool argument JSON into a dict, attaching a structured error marker on failure.
+
+    Never silently coerces malformed, truncated, or non-object JSON into ``{}``.
+    """
+    if raw is None:
+        return {}
+    if isinstance(raw, dict):
+        return raw
+    if not isinstance(raw, str):
+        return {
+            TOOL_ARG_PARSE_ERROR_KEY: f"Expected JSON object string or dict, got {type(raw).__name__}",
+        }
+    text = raw.strip()
+    if not text:
+        return {}
+    try:
+        parsed = json.loads(text)
+    except ValueError as exc:
+        return {
+            TOOL_ARG_PARSE_ERROR_KEY: f"JSON parse error: {exc}",
+            "_raw_arguments_preview": text[:240],
+        }
+    if not isinstance(parsed, dict):
+        return {
+            TOOL_ARG_PARSE_ERROR_KEY: f"Expected JSON object (dict), got {type(parsed).__name__}",
+            "_raw_arguments_preview": text[:240],
+        }
+    return parsed
+
+
 def parse_gemini_response(data: dict[str, Any]) -> tuple[str, list[dict[str, Any]], dict[str, Any]]:
     """Extract (text, function_calls, raw_model_content) from Gemini generateContent JSON."""
-    cands = data.get("candidates") or []
-    if not cands:
+    if not isinstance(data, dict):
         return "", [], {"role": "model", "parts": []}
-    content = cands[0].get("content") or {"role": "model", "parts": []}
+    cands = data.get("candidates") or []
+    if not isinstance(cands, list) or not cands:
+        return "", [], {"role": "model", "parts": []}
+    first_cand = cands[0] if isinstance(cands[0], dict) else {}
+    raw_content = first_cand.get("content")
+    content = raw_content if isinstance(raw_content, dict) else {"role": "model", "parts": []}
+    raw_parts = content.get("parts") or []
+    if not isinstance(raw_parts, list):
+        raw_parts = []
     texts: list[str] = []
     calls: list[dict[str, Any]] = []
-    for part in content.get("parts") or []:
+    for part in raw_parts:
+        if not isinstance(part, dict):
+            continue
         if isinstance(part.get("text"), str) and not part.get("thought"):
             texts.append(part["text"])
         elif isinstance(part.get("functionCall"), dict):
             fc = part["functionCall"]
-            fc_item: dict[str, Any] = {"name": fc.get("name"), "args": fc.get("args") or {}}
+            fc_name = fc.get("name")
+            if not isinstance(fc_name, str) or not fc_name.strip():
+                continue
+            raw_args = fc.get("args")
+            if raw_args is None:
+                fc_args: dict[str, Any] = {}
+            elif isinstance(raw_args, dict):
+                fc_args = raw_args
+            else:
+                fc_args = {
+                    TOOL_ARG_PARSE_ERROR_KEY: f"Expected functionCall.args object (dict), got {type(raw_args).__name__}",
+                    "_raw_arguments_preview": str(raw_args)[:240],
+                }
+            fc_item: dict[str, Any] = {"name": fc_name.strip(), "args": fc_args}
             if fc.get("id"):
                 fc_item["id"] = str(fc["id"])
             calls.append(fc_item)
@@ -1079,12 +1135,9 @@ class AnthropicAPIAdapter:
                                     elif etype == "content_block_stop":
                                         idx = int(ev.get("index", 0))
                                         if idx in tool_json_bufs and idx in blocks_by_idx:
-                                            raw_j = "".join(tool_json_bufs[idx]).strip()
+                                            raw_j = "".join(tool_json_bufs.pop(idx)).strip()
                                             if raw_j:
-                                                try:
-                                                    blocks_by_idx[idx]["input"] = json.loads(raw_j)
-                                                except ValueError:
-                                                    blocks_by_idx[idx]["input"] = {}
+                                                blocks_by_idx[idx]["input"] = parse_tool_arguments_json(raw_j)
                                     elif etype == "message_delta":
                                         if isinstance(ev.get("usage"), dict):
                                             for uk, uv in ev["usage"].items():
@@ -1100,6 +1153,11 @@ class AnthropicAPIAdapter:
                                         err_obj = ev.get("error") or ev
                                         raise RuntimeError(f"Anthropic stream error: {str(err_obj)[:300]}")
 
+                                for idx, pending_chunks in tool_json_bufs.items():
+                                    if idx in blocks_by_idx and pending_chunks:
+                                        raw_j = "".join(pending_chunks).strip()
+                                        if raw_j:
+                                            blocks_by_idx[idx]["input"] = parse_tool_arguments_json(raw_j)
                                 content = [blocks_by_idx[k] for k in sorted(blocks_by_idx.keys())]
                                 return {"model": resp_model, "content": content, "usage": usage}
         except httpx.HTTPError as exc:

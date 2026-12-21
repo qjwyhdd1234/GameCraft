@@ -18,7 +18,7 @@ import {
   Square,
   X,
 } from "lucide-react";
-import { api, CancelableOp, isAbortError } from "./api";
+import { api, CancelableOp, getAuthHeaders, isAbortError, withWsAuthToken } from "./api";
 import type { DreamcraftDragItem } from "./dragBridge";
 const BoardCanvasPane = lazy(() => import("./components/BoardCanvasPane").then((m) => ({ default: m.BoardCanvasPane })));
 const BuildsDrawer = lazy(() => import("./components/BuildsDrawer").then((m) => ({ default: m.BuildsDrawer })));
@@ -274,6 +274,20 @@ export default function App() {
   const [creatorSplitLive, setCreatorSplitLive] = useState(false);
   const [workbenchCmd, setWorkbenchCmd] = useState<{ seq: number; action: string; payload: Record<string, any> } | null>(null);
   const editorAgent = useRef<StageAgent | null>(null);
+  const workbenchActionRef = useRef<((action: string, payload: Record<string, any>) => Promise<Record<string, any>>) | null>(null);
+  const restoreCheckpointWithLegacyConfirm = async (cpId: string, restorePlace = false) => {
+    try {
+      return await api.restoreCheckpoint(cpId, { project_id: activeProjectId, restore_place: restorePlace });
+    } catch (err: any) {
+      const msg = String(err?.message || err);
+      if (msg.includes("legacy_checkpoint_root_unverified")) {
+        const ok = typeof window !== "undefined" && window.confirm("该旧存档点缺少工程目录记录，是否确认仍要恢复到当前项目？");
+        if (!ok) return { cancelled: true } as any;
+        return await api.restoreCheckpoint(cpId, { project_id: activeProjectId, restore_place: restorePlace, confirm_legacy: true });
+      }
+      throw err;
+    }
+  };
   const [creatorLive, setCreatorLive] = useState<boolean | null>(null);
   const liveVisible = creatorTab ? (creatorLive ?? (studioStatus.connected || liveStreamMode)) : liveStreamMode;
   useEffect(() => {
@@ -392,7 +406,7 @@ export default function App() {
       if (closed) return;
       const proto = window.location.protocol === "https:" ? "wss" : "ws";
       try {
-        ws = new WebSocket(`${proto}://${window.location.host}/ws/events`);
+        ws = new WebSocket(withWsAuthToken(`${proto}://${window.location.host}/ws/events`));
       } catch {
         return;
       }
@@ -748,8 +762,14 @@ export default function App() {
         else if (act.startsWith("vfx_") && creatorTab !== "vfx") showCreator("vfx");
         else if (act === "entity_jump" && creatorTab !== "entity") showCreator("entity");
         else if (!creatorTab) showCreator("workbench");
-        setWorkbenchCmd({ seq: Date.now() + Math.random(), action: act, payload: pl });
-        return { ok: true, action: act };
+        for (let i = 0; i < 40; i++) {
+          if (workbenchActionRef.current) break;
+          await new Promise((resolve) => setTimeout(resolve, 30));
+        }
+        if (workbenchActionRef.current) {
+          return await workbenchActionRef.current(act, pl);
+        }
+        return { ok: false, error: "建模工作台尚未就绪。" };
       }
       if (a === "ui.set_theme" && (pl.theme === "dark" || pl.theme === "light" || pl.theme === "system")) {
         await handleSaveTheme(pl.theme);
@@ -1420,7 +1440,7 @@ export default function App() {
       wsRef.current = null;
     }
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
-    const ws = new WebSocket(`${proto}//${location.host}/ws/chat/${sessId}`);
+    const ws = new WebSocket(withWsAuthToken(`${proto}//${location.host}/ws/chat/${sessId}`));
     ws.onopen = () => {
       wsBackoffRef.current = 1500;
     };
@@ -1805,10 +1825,10 @@ export default function App() {
       try {
         const resp = await fetch("/api/chat/turn", {
           method: "POST",
-          headers: {
+          headers: getAuthHeaders({
             "Content-Type": "application/json",
             "X-Dreamcraft-Op-Id": op.id,
-          },
+          }),
           signal: op.signal,
           body: JSON.stringify({ session_id: reqSessionId, ...payload }),
         });
@@ -2496,7 +2516,15 @@ export default function App() {
               const latestCp = [...(lastMsg?.tool_events || [])].reverse().find((e) => e.checkpoint_id)?.checkpoint_id;
               if (latestCp) {
                 try {
-                  const r = await api.restoreCheckpoint(latestCp, { project_id: activeProjectId, restore_place: false });
+                  const r = await restoreCheckpointWithLegacyConfirm(latestCp, false);
+                  if (r?.cancelled) {
+                    showToast("已取消恢复旧存档点");
+                    return;
+                  }
+                  if (!r || r.ok === false) {
+                    showToast(`撤回失败：${(r as any)?.error || r?.notes?.[0] || "恢复检查点失败"}`);
+                    return;
+                  }
                   refreshWorkspaceAfterRestore();
                   showToast(r.notes?.[0] || "已一键撤回本轮修改");
                   return;
@@ -2982,11 +3010,11 @@ export default function App() {
               project={activeProjectId} session={activeSession?.id} pick={creatorPick} tab={creatorTab} onTabChange={setCreatorTab}
               connected={studioStatus.connected} live={liveVisible && rightTab === "spatial" && !rightPaneCollapsed}
               splitLive={creatorSplitLive}
-              commandEvent={workbenchCmd} agentRef={editorAgent}
+              commandEvent={workbenchCmd} agentRef={editorAgent} workbenchActionRef={workbenchActionRef}
               agentJob={voiceStatus?.activeJobs?.find(job => job.editor === creatorTab && job.sessionId === activeSession?.id && job.projectId === activeProjectId)}
               onToggleSplitLive={() => setCreatorSplitLive((prev) => { const n = !prev; if (n) { navigateWorkbench("spatial"); setCreatorLive(true); } return n; })}
               onSendCommand={async (text) => {
-                const response = await fetch("/api/voice-live/simulate", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ text, forceAddressed: true }) });
+                const response = await fetch("/api/voice-live/simulate", { method: "POST", headers: getAuthHeaders({ "Content-Type": "application/json" }), body: JSON.stringify({ text, forceAddressed: true }) });
                 if (!response.ok) throw new Error(`指令发送失败 (${response.status})`);
                 const receipt = await response.json();
                 if (!receipt.result?.ok) throw new Error(receipt.spokenSummary || "未执行指令，请检查目标。");
@@ -3233,7 +3261,15 @@ export default function App() {
                 const latestCp = [...(lastMsg?.tool_events || [])].reverse().find((e) => e.checkpoint_id)?.checkpoint_id;
                 if (latestCp) {
                   try {
-                    const r = await api.restoreCheckpoint(latestCp, { project_id: activeProjectId, restore_place: false });
+                    const r = await restoreCheckpointWithLegacyConfirm(latestCp, false);
+                    if (r?.cancelled) {
+                      showToast("已取消恢复旧存档点");
+                      return;
+                    }
+                    if (!r || r.ok === false) {
+                      showToast(`撤回失败：${(r as any)?.error || r?.notes?.[0] || "恢复检查点失败"}`);
+                      return;
+                    }
                     refreshWorkspaceAfterRestore();
                     showToast(r.notes?.[0] || "已一键撤回本轮修改");
                     return;
@@ -3247,7 +3283,15 @@ export default function App() {
               }}
               onUndoCheckpoint={async (cpId) => {
                 try {
-                  const res = await api.restoreCheckpoint(cpId, { project_id: activeProjectId, restore_place: false });
+                  const res = await restoreCheckpointWithLegacyConfirm(cpId, false);
+                  if (res?.cancelled) {
+                    showToast("已取消恢复旧存档点");
+                    return;
+                  }
+                  if (!res || res.ok === false) {
+                    showToast(`撤回失败：${(res as any)?.error || res?.notes?.[0] || "恢复检查点失败"}`);
+                    return;
+                  }
                   refreshWorkspaceAfterRestore();
                   showToast(res.notes?.[0] || "已一键撤回本轮修改");
                 } catch (e: any) {
@@ -3745,12 +3789,12 @@ export default function App() {
           proposal={pendingEvoProposal}
           onConfirm={async (id) => {
             setPendingEvoProposal(null);
-            await fetch(`/api/evolution/proposals/${encodeURIComponent(id)}/confirm`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+            await fetch(`/api/evolution/proposals/${encodeURIComponent(id)}/confirm`, { method: "POST", headers: getAuthHeaders({ "Content-Type": "application/json" }), body: "{}" });
             showToast("🧬 已打好快照并开始执行自进化...");
           }}
           onCancel={async (id) => {
             setPendingEvoProposal(null);
-            await fetch(`/api/evolution/proposals/${encodeURIComponent(id)}/cancel`, { method: "POST" });
+            await fetch(`/api/evolution/proposals/${encodeURIComponent(id)}/cancel`, { method: "POST", headers: getAuthHeaders() });
             showToast("已取消该自进化方案");
           }}
         />

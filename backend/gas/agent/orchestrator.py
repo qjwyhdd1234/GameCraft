@@ -37,6 +37,7 @@ from .models import (
     GeminiAPIAdapter,
     OpenAICompatAdapter,
     OpenAIResponsesAdapter,
+    TOOL_ARG_PARSE_ERROR_KEY,
     _format_tool_detail,
     build_anthropic_user_content,
     build_gemini_user_parts,
@@ -45,6 +46,7 @@ from .models import (
     decompose_snapshot_with_vlm,
     extract_responses_output,
     parse_gemini_response,
+    parse_tool_arguments_json,
     run_local_cli_turn,
 )
 from .rules import RulesStore
@@ -3392,23 +3394,49 @@ class AgentOrchestrator:
             detail = _format_tool_detail(tname, targs)
             await emit({"type": "tool_start", "id": cid, "tool": tname, "detail": detail, "args": targs})
             tc0 = time.perf_counter()
-            is_ro = tname in READ_ONLY_TOOL_NAMES and tname not in _non_cacheable
-            cached = self._ro_cache.get(tname, targs, ttl_sec=_pol.read_only_cache_ttl_sec, scope=_cache_scope) if (is_ro and _pol.read_only_cache_enabled) else None
-            if cached is not None:
-                result, ok = cached, bool(cached.get("ok", True))
+            if isinstance(targs, dict) and targs.get(TOOL_ARG_PARSE_ERROR_KEY):
+                result: dict[str, Any] = {
+                    "ok": False,
+                    "error": "invalid_tool_arguments_json",
+                    "detail": str(targs.get(TOOL_ARG_PARSE_ERROR_KEY)),
+                }
+                if "_raw_arguments_preview" in targs:
+                    result["rawPreview"] = str(targs["_raw_arguments_preview"])[:240]
+                ok = False
+            elif not isinstance(targs, dict):
+                result = {
+                    "ok": False,
+                    "error": "invalid_tool_arguments_json",
+                    "detail": f"Expected dict tool arguments, got {type(targs).__name__}",
+                }
+                ok = False
             else:
-                try:
-                    result = await executor.execute(tname, targs)
-                    ok = bool(result.get("ok", True))
-                    if tname not in READ_ONLY_TOOL_NAMES:
-                        self._ro_cache.invalidate_all()
-                    elif is_ro and ok and _pol.read_only_cache_enabled:
-                        self._ro_cache.put(tname, targs, result, max_entries=_pol.read_only_cache_max_entries, scope=_cache_scope)
-                except Exception as exc:
-                    if tname not in READ_ONLY_TOOL_NAMES:
-                        self._ro_cache.invalidate_all()
-                    result = {"ok": False, "error": str(exc)}
-                    ok = False
+                is_ro = tname in READ_ONLY_TOOL_NAMES and tname not in _non_cacheable
+                cached = self._ro_cache.get(tname, targs, ttl_sec=_pol.read_only_cache_ttl_sec, scope=_cache_scope) if (is_ro and _pol.read_only_cache_enabled) else None
+                if cached is not None:
+                    result = cached
+                    ok = bool(cached.get("ok")) if "ok" in cached else not bool(cached.get("error"))
+                else:
+                    try:
+                        result = await executor.execute(tname, targs)
+                        if isinstance(result, dict):
+                            ok = bool(result.get("ok")) if "ok" in result else not bool(result.get("error"))
+                        else:
+                            result = {
+                                "ok": False,
+                                "error": f"invalid_tool_result_type: expected dict, got {type(result).__name__}",
+                                "raw": str(result)[:240],
+                            }
+                            ok = False
+                        if tname not in READ_ONLY_TOOL_NAMES:
+                            self._ro_cache.invalidate_all()
+                        elif is_ro and isinstance(result, dict) and result.get("ok") is True and _pol.read_only_cache_enabled:
+                            self._ro_cache.put(tname, targs, result, max_entries=_pol.read_only_cache_max_entries, scope=_cache_scope)
+                    except Exception as exc:
+                        if tname not in READ_ONLY_TOOL_NAMES:
+                            self._ro_cache.invalidate_all()
+                        result = {"ok": False, "error": str(exc)}
+                        ok = False
             tdur = round(time.perf_counter() - tc0, 2)
             summary = json.dumps(result, ensure_ascii=False)[:240]
             ev_item: dict[str, Any] = {"tool": tname, "ok": ok, "detail": detail, "duration_sec": tdur, "summary": summary}
@@ -3532,7 +3560,14 @@ class AgentOrchestrator:
                 completed_normally = True
                 break
 
-            batch_g = [(str(call.get("id") or f"gem_{_step}_{ci}"), str(call["name"]), call.get("args") or {}) for ci, call in enumerate(calls)]
+            batch_g = [
+                (
+                    str(call.get("id") or f"gem_{_step}_{ci}"),
+                    str(call["name"]),
+                    call["args"] if ("args" in call and call["args"] is not None) else {},
+                )
+                for ci, call in enumerate(calls)
+            ]
             res_g = await self._execute_tool_batch(batch_g, executor=executor, emit=emit, tool_events=tool_events)
             fn_responses: list[dict[str, Any]] = []
             for call, (_, tname, _), result in zip(calls, batch_g, res_g):
@@ -3675,13 +3710,11 @@ class AgentOrchestrator:
                 break
             batch_o: list[tuple[str, str, dict[str, Any]]] = []
             for ci, tc in enumerate(tool_calls):
-                fn = tc.get("function") or {}
+                fn = tc.get("function") if isinstance(tc, dict) and isinstance(tc.get("function"), dict) else {}
                 tname = str(fn.get("name") or "")
-                try:
-                    targs = json.loads(fn.get("arguments") or "{}")
-                except ValueError:
-                    targs = {}
-                batch_o.append((str(tc.get("id") or f"oai_{_step}_{ci}"), tname, targs))
+                targs = parse_tool_arguments_json(fn.get("arguments"))
+                cid = str(tc.get("id") or f"oai_{_step}_{ci}") if isinstance(tc, dict) else f"oai_{_step}_{ci}"
+                batch_o.append((cid, tname, targs))
             res_o = await self._execute_tool_batch(batch_o, executor=executor, emit=emit, tool_events=tool_events)
             for tc, (_, tname, _), result in zip(tool_calls, batch_o, res_o):
                 messages.append({"role": "tool", "tool_call_id": tc.get("id") or tname, "content": json.dumps(result, ensure_ascii=False)[:12000]})
@@ -3892,10 +3925,7 @@ class AgentOrchestrator:
             batch_r: list[tuple[str, str, dict[str, Any]]] = []
             for ci, call in enumerate(calls):
                 tname = str(call.get("name") or "")
-                try:
-                    targs = json.loads(call.get("arguments") or "{}")
-                except ValueError:
-                    targs = {}
+                targs = parse_tool_arguments_json(call.get("arguments"))
                 batch_r.append((str(call.get("call_id") or f"resp_{_step}_{ci}"), tname, targs))
             res_r = await self._execute_tool_batch(batch_r, executor=executor, emit=emit, tool_events=tool_events)
             for call, (_, tname, _), result in zip(calls, batch_r, res_r):
@@ -4117,7 +4147,16 @@ class AgentOrchestrator:
                         continue
                 completed_normally = True
                 break
-            batch_a = [(str(tu.get("id") or f"ant_{_step}_{ci}"), str(tu.get("name") or ""), tu.get("input") or {}) for ci, tu in enumerate(tool_uses)]
+            batch_a: list[tuple[str, str, dict[str, Any]]] = []
+            for ci, tu in enumerate(tool_uses):
+                raw_in = tu.get("input")
+                if raw_in is None:
+                    targs_a: dict[str, Any] = {}
+                elif isinstance(raw_in, dict):
+                    targs_a = raw_in
+                else:
+                    targs_a = {TOOL_ARG_PARSE_ERROR_KEY: f"Expected object input, got {type(raw_in).__name__}"}
+                batch_a.append((str(tu.get("id") or f"ant_{_step}_{ci}"), str(tu.get("name") or ""), targs_a))
             res_a = await self._execute_tool_batch(batch_a, executor=executor, emit=emit, tool_events=tool_events)
             tool_results: list[dict[str, Any]] = [
                 {"type": "tool_result", "tool_use_id": tu.get("id") or tname, "content": json.dumps(result, ensure_ascii=False)[:12000]}

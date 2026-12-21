@@ -179,6 +179,19 @@ def _gas_export_spatial_meta(meta_path):
 '''
 
 
+def _resolve_contained_path(project_root: Path, raw_path: str) -> Path:
+    """Resolve raw_path inside project_root and reject traversal or symlink escapes."""
+    root_res = project_root.resolve()
+    candidate = Path(raw_path)
+    if candidate.is_absolute():
+        resolved = candidate.resolve()
+    else:
+        resolved = (root_res / candidate).resolve()
+    if resolved != root_res and root_res not in resolved.parents:
+        raise PermissionError(f"Path escapes project root: {raw_path}")
+    return resolved
+
+
 def run_blender_script(
     project_root: Path,
     *,
@@ -204,16 +217,14 @@ def run_blender_script(
         meta_file.unlink(missing_ok=True)
     try:
         if script_path:
-            target = (project_root / script_path).resolve()
+            target = _resolve_contained_path(project_root, script_path)
             if target.is_file():
                 script_text = target.read_text(encoding="utf-8")
             elif code:
                 # Tolerate models passing both inline `code` and a target `script_path` before creating the file
                 try:
-                    root_res = project_root.resolve()
-                    if target == root_res or root_res in target.parents:
-                        target.parent.mkdir(parents=True, exist_ok=True)
-                        target.write_text(code, encoding="utf-8")
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_text(code, encoding="utf-8")
                 except OSError:
                     pass
                 script_text = code
@@ -236,7 +247,7 @@ def run_blender_script(
 
         cmd = [blender, "-b"]
         if blend_file:
-            bf = (project_root / blend_file).resolve()
+            bf = _resolve_contained_path(project_root, blend_file)
             cmd.append(str(bf))
         if factory_startup:
             cmd.append("--factory-startup")

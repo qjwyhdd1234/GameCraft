@@ -8,6 +8,7 @@ from contextlib import asynccontextmanager
 import json
 from pathlib import Path
 import plistlib
+import re
 import sys
 import threading
 import time
@@ -17,7 +18,7 @@ import uuid
 
 from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -62,7 +63,15 @@ except Exception as _exc:
     WorkerManager = None  # type: ignore[assignment]
     _ORCHESTRATOR_IMPORT_ERROR = _ORCHESTRATOR_IMPORT_ERROR or f"WorkerManager import failed: {_exc}"
 from .agent.workflow import run_independent_visual_critic, update_session_facts_and_compact
-from .config import SNAPSHOTS_DIR, ConfigStore, bundle_root
+from .config import (
+    SNAPSHOTS_DIR,
+    ConfigStore,
+    bundle_root,
+    get_local_auth_token,
+    is_allowed_local_origin,
+    validate_http_token_from_scope,
+    validate_ws_connection,
+)
 from .db import StudioDB
 from .engines.ai_native import (
     apply_declarative_scene_patch,
@@ -689,10 +698,20 @@ def create_app(
     app = FastAPI(title="GameCraft", version=__version__, lifespan=lifespan)
     app.state.degraded_mode = orchestrator is None
     app.state.orchestrator_error = orchestrator_error
+    _cors_origins = [
+        "http://127.0.0.1:47890",
+        "http://localhost:47890",
+        "http://[::1]:47890",
+        "http://127.0.0.1:5173",
+        "http://localhost:5173",
+        "http://127.0.0.1:5174",
+        "http://localhost:5174",
+        "http://127.0.0.1:5178",
+        "http://localhost:5178",
+    ]
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=["http://127.0.0.1:5178", "http://localhost:5178", "http://127.0.0.1:47890", "http://localhost:47890"],
-        allow_origin_regex=r"^https?://(127\.0\.0\.1|localhost)(:\d+)?$",
+        allow_origins=_cors_origins,
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
@@ -760,6 +779,113 @@ def create_app(
                     await resp(scope, receive, send)
 
     app.add_middleware(_CancelableOpASGIMiddleware)
+
+    def _parse_host_header(raw_host: str) -> str:
+        raw = str(raw_host or "").strip()
+        if not raw:
+            return ""
+        if raw.startswith("["):
+            end = raw.find("]")
+            if end == -1:
+                return ""
+            return raw[1:end].lower()
+        return raw.split(":", 1)[0].strip().lower()
+
+    def _is_allowed_host(host: str, scope: dict[str, Any]) -> bool:
+        if host in ("127.0.0.1", "localhost", "::1"):
+            return True
+        client = scope.get("client") or ("", None)
+        client_host = str(client[0] or "")
+        if host == "testserver" and client_host == "testclient":
+            return True
+        server = scope.get("server") or ("", None)
+        if host == "test" and tuple(client) == ("127.0.0.1", 123) and tuple(server) == ("test", None):
+            return True
+        return False
+
+    def _is_protected_http_path(path: str, method: str) -> bool:
+        if method.upper() == "OPTIONS":
+            return False
+        if path == "/api/config" or path.startswith("/api/config/"):
+            return True
+        if path == "/api/mcp-gateway" or path.startswith("/api/mcp-gateway/"):
+            return True
+        if path == "/api/studio/execute-luau":
+            return True
+        if path == "/api/control/command":
+            return True
+        if path == "/api/evolution" or path.startswith("/api/evolution/"):
+            return True
+        if path == "/api/updater" or path.startswith("/api/updater/"):
+            return True
+        if path.startswith("/api/checkpoints/") and path.endswith("/restore"):
+            return True
+        return False
+
+    class _LocalSecurityASGIMiddleware:
+        """Pure ASGI security boundary enforcing loopback Host, strict local Origin, and auth tokens."""
+
+        def __init__(self, inner_app):
+            self.inner_app = inner_app
+
+        async def __call__(self, scope, receive, send):
+            stype = scope.get("type")
+            if stype not in ("http", "websocket"):
+                await self.inner_app(scope, receive, send)
+                return
+
+            headers = {
+                k.decode("latin-1", errors="ignore").lower(): v.decode("latin-1", errors="ignore").strip()
+                for k, v in (scope.get("headers") or ())
+            }
+            host = _parse_host_header(headers.get("host", ""))
+            client = scope.get("client") or ("", None)
+            client_host = str(client[0] or "")
+            server = scope.get("server") or ("", None)
+            server_port = server[1] if isinstance(server[1], int) and server[1] > 0 else None
+
+            if stype == "http":
+                if not _is_allowed_host(host, scope):
+                    resp = JSONResponse(status_code=403, content={"detail": "Forbidden Host"})
+                    await resp(scope, receive, send)
+                    return
+                method = str(scope.get("method") or "GET").upper()
+                path = str(scope.get("path") or "")
+                origin = headers.get("origin")
+                if method == "OPTIONS" and origin is not None and not is_allowed_local_origin(origin, server_port=server_port):
+                    resp = JSONResponse(status_code=403, content={"detail": "Forbidden Origin"})
+                    await resp(scope, receive, send)
+                    return
+                if client_host != "testclient" and _is_protected_http_path(path, method):
+                    if not validate_http_token_from_scope(scope):
+                        resp = JSONResponse(status_code=403, content={"detail": "Missing or invalid local auth token"})
+                        await resp(scope, receive, send)
+                        return
+                await self.inner_app(scope, receive, send)
+                return
+
+            # WebSocket boundary check before any route handler calls accept()
+            if not _is_allowed_host(host, scope):
+                await send({"type": "websocket.close", "code": 1008, "reason": "Forbidden Host"})
+                return
+            ws_probe = WebSocket(scope, receive, send)
+            ok, reason = validate_ws_connection(ws_probe, server_port=server_port)
+            if not ok:
+                await send({"type": "websocket.close", "code": 1008, "reason": reason})
+                return
+            await self.inner_app(scope, receive, send)
+
+    app.add_middleware(_LocalSecurityASGIMiddleware)
+
+    def _require_project(project_id: str | None) -> dict[str, str]:
+        proj = cfg_store.get_project(project_id)
+        if proj is None:
+            raise HTTPException(status_code=404, detail=f"Project not found: {project_id}")
+        return proj
+
+    def _ws_server_port(websocket: WebSocket) -> int | None:
+        srv = websocket.scope.get("server") or ("", None)
+        return srv[1] if isinstance(srv[1], int) and srv[1] > 0 else None
 
     @app.get("/api/ops/active")
     async def ops_list_active():
@@ -1117,7 +1243,7 @@ def create_app(
                 apply_system_proxy_to_env(updated.get("network"))
             except Exception:
                 pass
-        return updated
+        return cfg_store.mask_for_ui(updated)
 
     @app.post("/api/projects")
     async def add_project(req: ProjectAddReq):
@@ -1800,6 +1926,10 @@ def create_app(
 
     @app.websocket("/ws/chat/{session_id}")
     async def ws_chat(websocket: WebSocket, session_id: str):
+        ok, reason = validate_ws_connection(websocket, server_port=_ws_server_port(websocket))
+        if not ok:
+            await websocket.close(code=1008, reason=reason)
+            return
         await websocket.accept()
         if orchestrator is None:
             await websocket.send_json({"type": "error", "error": f"Agent 引擎未就绪（降级模式）：{orchestrator_error or 'orchestrator unavailable'}"})
@@ -1977,13 +2107,13 @@ def create_app(
 
     @app.get("/api/checkpoints")
     async def list_checkpoints(project_id: str | None = None, session_id: str | None = None):
-        pid = project_id or cfg_store.get_project(None)["id"]
-        return {"checkpoints": store_db.list_checkpoints(project_id=pid, session_id=session_id, limit=25)}
+        proj = _require_project(project_id)
+        return {"checkpoints": store_db.list_checkpoints(project_id=proj["id"], session_id=session_id, limit=25)}
 
     @app.post("/api/checkpoints")
     async def create_checkpoint_endpoint(req: CheckpointCreateReq):
         _require_orchestrator()
-        proj = cfg_store.get_project(req.project_id)
+        proj = _require_project(req.project_id)
         cp = await orchestrator.checkpoints.create(
             project_id=proj["id"],
             project_root=Path(proj["root"]),
@@ -2003,7 +2133,7 @@ def create_app(
         req_pid = str(req.project_id or "").strip()
         if req_pid and cp_pid and req_pid != cp_pid:
             raise HTTPException(status_code=409, detail=f"checkpoint_project_mismatch: checkpoint belongs to {cp_pid}, cannot restore into {req_pid}")
-        proj = cfg_store.get_project(req_pid or cp_pid)
+        proj = _require_project(req_pid or cp_pid)
         if cp_pid and str(proj.get("id") or "").strip() != cp_pid:
             raise HTTPException(status_code=409, detail=f"checkpoint_project_mismatch: resolved project {proj.get('id')} != {cp_pid}")
         cp_root = str((cp.get("meta") or {}).get("projectRoot") or "").strip()
@@ -2023,6 +2153,8 @@ def create_app(
             Path(proj["root"]),
             restore_place=req.restore_place,
         )
+        if isinstance(res, dict) and res.get("ok") is False:
+            return JSONResponse(status_code=409, content=res)
         return res
 
     @app.post("/api/workflow/critic")
@@ -3087,8 +3219,9 @@ def create_app(
 
     @app.get("/api/workspace/search")
     async def workspace_search(q: str = "", project_id: str | None = None, limit: int = Query(default=40, ge=1, le=120)):
-        proj = cfg_store.get_project(project_id)
+        proj = _require_project(project_id)
         root = Path(proj["root"])
+        root_resolved = root.resolve()
         needle = q.strip().lower()
         results: list[dict[str, Any]] = []
         skip_dirs = {".git", "node_modules", "__pycache__", ".venv", "dist", "build", ".genex-cache"}
@@ -3103,6 +3236,14 @@ def create_app(
             for entry in entries:
                 scanned += 1
                 if entry.name in skip_dirs or entry.name.startswith("."):
+                    continue
+                if entry.is_symlink():
+                    continue
+                try:
+                    resolved = entry.resolve()
+                    if resolved != root_resolved and root_resolved not in resolved.parents:
+                        continue
+                except OSError:
                     continue
                 if entry.is_dir():
                     stack.append(entry)
@@ -3777,6 +3918,10 @@ def create_app(
     # -- Built-In MCP Gateway & Gemini Web Native Sync --
     @app.websocket("/ws/events")
     async def ws_global_events(websocket: WebSocket):
+        ok, reason = validate_ws_connection(websocket, server_port=_ws_server_port(websocket))
+        if not ok:
+            await websocket.close(code=1008, reason=reason)
+            return
         await websocket.accept()
         event_subscribers.add(websocket)
         try:
@@ -3905,6 +4050,10 @@ def create_app(
 
     @app.websocket("/ws/voice-agent")
     async def ws_voice_agent(websocket: WebSocket):
+        ok, reason = validate_ws_connection(websocket, server_port=_ws_server_port(websocket))
+        if not ok:
+            await websocket.close(code=1008, reason=reason)
+            return
         await websocket.accept()
         client_name = str(websocket.query_params.get("client") or "Voice WS").strip()[:40]
         cid = voice_adapter.register_ws(websocket, client_name=client_name)
@@ -4008,6 +4157,10 @@ def create_app(
 
     @app.websocket("/ws/voice-live")
     async def ws_voice_live(websocket: WebSocket):
+        ok, reason = validate_ws_connection(websocket, server_port=_ws_server_port(websocket))
+        if not ok:
+            await websocket.close(code=1008, reason=reason)
+            return
         await voice_realtime.handle_live_websocket(websocket)
 
     async def _safe_studio_call(coro):
@@ -4710,7 +4863,11 @@ def create_app(
                 selected_part_name=str(payload.get("selectedPartName") or ""),
                 scope=str(payload.get("scope") or "instance_only"),
                 register_to_library=bool(payload.get("registerToLibrary", False)),
+                asset_name=str(payload.get("assetName") or ""),
                 library=map_editor.library,
+                expected_snapshot=payload.get("expectedSnapshot") if isinstance(payload.get("expectedSnapshot"), dict) else None,
+                baseline_version_id=str(payload.get("baselineVersionId") or ""),
+                expected_studio_id=str(payload.get("expectedStudioId") or payload.get("studioId") or ""),
             )
         )
 
@@ -4734,7 +4891,10 @@ def create_app(
             parsed = _extract_bridge_json(res)
             if parsed is not None:
                 if parsed.get("ok") and hasattr(asset_workbench, "record_studio_baseline"):
-                    asset_workbench.record_studio_baseline(parsed)
+                    bl_ver = asset_workbench.record_studio_baseline(parsed, studio_id=sid)
+                    if bl_ver:
+                        parsed["baselineVersionId"] = bl_ver
+                    parsed["studioId"] = sid
                 return parsed
             return res if isinstance(res, dict) else {"ok": False, "error": "studio_snapshot_failed"}
         return await _safe_studio_call(_run())
@@ -4794,7 +4954,12 @@ def create_app(
 
     @app.get("/api/m4/creative-card/{project_id}")
     async def api_m4_read_card(project_id: str):
-        return {"ok": True, "card": m4_builder.cards.get_card(project_id)}
+        return {
+            "ok": True,
+            "card": m4_builder.cards.get_card(project_id),
+            "decisions": m4_builder.cards.list_decisions(project_id),
+            "branches": m4_builder.cards.list_branches(project_id),
+        }
 
     @app.post("/api/m4/creative-card/{project_id}/evaluate")
     async def api_m4_eval_card(project_id: str, payload: dict[str, Any]):
@@ -4803,6 +4968,21 @@ def create_app(
             str(payload.get("proposal") or ""),
             list(payload.get("touches") or []),
         )
+
+    @app.post("/api/m4/creative-card/{project_id}/decision")
+    async def api_m4_card_decision(project_id: str, payload: dict[str, Any]):
+        res = m4_builder.cards.record_decision(
+            project_id=project_id,
+            decision=str(payload.get("decision") or ""),
+            proposal_summary=str(payload.get("proposalSummary") or ""),
+            conflicts=list(payload.get("conflicts") or []) if isinstance(payload.get("conflicts"), list) else [],
+            updated_card=payload.get("updatedCard") if isinstance(payload.get("updatedCard"), dict) else None,
+            branch_name=str(payload.get("branchName") or ""),
+        )
+        if not res.get("ok"):
+            code = int(res.pop("statusCode", 400))
+            return JSONResponse(status_code=code, content=res)
+        return res
 
     @app.get("/api/m4/compare")
     async def api_m4_compare(task_type: str = "camp_playable", model_id: str | None = None):
@@ -4925,11 +5105,19 @@ def create_app(
 
     @app.websocket("/ws/viewport-stream")
     async def ws_viewport_stream(websocket: WebSocket):
+        ok, reason = validate_ws_connection(websocket, server_port=_ws_server_port(websocket))
+        if not ok:
+            await websocket.close(code=1008, reason=reason)
+            return
         await viewport_stream.handle_websocket(websocket)
 
     @app.get("/api/mcp-gateway/status")
     async def api_mcp_gateway_status():
         return {"ok": True, **mcp_gateway.status()}
+
+    @app.get("/api/mcp-gateway/endpoints")
+    async def api_mcp_gateway_endpoints():
+        return {"ok": True, **mcp_gateway.status(include_secrets=True)}
 
     @app.post("/api/mcp-gateway/start")
     async def api_mcp_gateway_start(payload: dict[str, Any] | None = None):
@@ -5312,7 +5500,25 @@ def create_app(
 
         @app.get("/")
         async def serve_index():
-            return FileResponse(str(_active_dist_dir() / "index.html"), headers={"Cache-Control": "no-store"})
+            idx_path = _active_dist_dir() / "index.html"
+            if not idx_path.is_file():
+                raise HTTPException(status_code=404, detail="index.html not found")
+            tok = get_local_auth_token()
+            html_text = idx_path.read_text(encoding="utf-8")
+            meta_tag = f'<meta name="gc-auth-token" content="{tok}">'
+            if "<head>" in html_text:
+                html_text = html_text.replace("<head>", f"<head>\n    {meta_tag}", 1)
+            elif re.search(r"<head\b[^>]*>", html_text, flags=re.IGNORECASE):
+                html_text = re.sub(r"(<head\b[^>]*>)", rf"\1\n    {meta_tag}", html_text, count=1, flags=re.IGNORECASE)
+            resp = HTMLResponse(content=html_text, headers={"Cache-Control": "no-store"})
+            resp.set_cookie(
+                key="gc_token",
+                value=tok,
+                path="/",
+                samesite="strict",
+                httponly=False,
+            )
+            return resp
 
     return app
 

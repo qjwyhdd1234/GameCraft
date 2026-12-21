@@ -6,6 +6,8 @@ from __future__ import annotations
 import copy
 import json
 import math
+import os
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -44,6 +46,7 @@ class CreativeCardManager:
     def __init__(self, data_dir: Path) -> None:
         self.path = Path(data_dir) / "creative_cards.json"
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
         self._state = self._load()
 
     def _load(self) -> Dict[str, Any]:
@@ -51,13 +54,30 @@ class CreativeCardManager:
             try:
                 data = json.loads(self.path.read_text(encoding="utf-8"))
                 if isinstance(data, dict):
+                    data.setdefault("cards", {})
+                    data.setdefault("decisions", {})
+                    data.setdefault("branches", {})
                     return data
             except Exception:
                 pass
-        return {"cards": {}}
+        return {"cards": {}, "decisions": {}, "branches": {}}
 
     def _save(self) -> None:
-        self.path.write_text(json.dumps(self._state, ensure_ascii=False, indent=2), encoding="utf-8")
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_name(f"{self.path.name}.{uuid.uuid4().hex[:8]}.tmp")
+        payload = json.dumps(self._state, ensure_ascii=False, indent=2)
+        try:
+            with open(tmp, "w", encoding="utf-8") as fh:
+                fh.write(payload)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, self.path)
+        except Exception:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
 
     def upsert_card(
         self,
@@ -69,22 +89,104 @@ class CreativeCardManager:
         unique_rule: str,
         must_preserve: List[str],
     ) -> Dict[str, Any]:
-        card = {
-            "projectId": project_id,
-            "playerRole": player_role,
-            "coreLoop": core_loop,
-            "targetEmotion": target_emotion,
-            "uniqueRule": unique_rule,
-            "mustPreserve": list(must_preserve or []),
-            "updatedAt": _now_iso(),
-        }
-        self._state.setdefault("cards", {})[project_id] = card
-        self._save()
-        return copy.deepcopy(card)
+        with self._lock:
+            card = {
+                "projectId": project_id,
+                "playerRole": player_role,
+                "coreLoop": core_loop,
+                "targetEmotion": target_emotion,
+                "uniqueRule": unique_rule,
+                "mustPreserve": list(must_preserve or []),
+                "updatedAt": _now_iso(),
+            }
+            self._state.setdefault("cards", {})[project_id] = card
+            self._save()
+            return copy.deepcopy(card)
 
     def get_card(self, project_id: str) -> Optional[Dict[str, Any]]:
-        c = self._state.get("cards", {}).get(project_id)
-        return copy.deepcopy(c) if c else None
+        with self._lock:
+            c = self._state.get("cards", {}).get(project_id)
+            return copy.deepcopy(c) if c else None
+
+    def list_decisions(self, project_id: str) -> List[Dict[str, Any]]:
+        with self._lock:
+            return copy.deepcopy(self._state.get("decisions", {}).get(project_id, []))
+
+    def list_branches(self, project_id: str) -> List[Dict[str, Any]]:
+        with self._lock:
+            return copy.deepcopy(self._state.get("branches", {}).get(project_id, []))
+
+    def record_decision(
+        self,
+        *,
+        project_id: str,
+        decision: str,
+        proposal_summary: str = "",
+        conflicts: Optional[List[str]] = None,
+        updated_card: Optional[Dict[str, Any]] = None,
+        branch_name: str = "",
+    ) -> Dict[str, Any]:
+        dec = str(decision or "").strip().lower()
+        if dec not in ("keep", "update", "branch"):
+            return {"ok": False, "error": f"invalid_decision:{decision}", "statusCode": 400}
+        with self._lock:
+            cards = self._state.setdefault("cards", {})
+            card = cards.get(project_id)
+            if not card:
+                return {"ok": False, "error": f"creative_card_not_found:{project_id}", "statusCode": 404}
+            record: Dict[str, Any] = {
+                "id": f"dec_{uuid.uuid4().hex[:8]}",
+                "decision": dec,
+                "at": _now_iso(),
+                "proposalSummary": str(proposal_summary or "").strip(),
+                "conflicts": [str(c) for c in (conflicts or [])],
+            }
+            branch: Optional[Dict[str, Any]] = None
+            allowed_fields = ("playerRole", "coreLoop", "targetEmotion", "uniqueRule", "mustPreserve")
+            if dec == "update" and isinstance(updated_card, dict):
+                for key in allowed_fields:
+                    if key in updated_card:
+                        if key == "mustPreserve":
+                            card[key] = [str(x) for x in (updated_card[key] or [])]
+                        else:
+                            card[key] = str(updated_card[key] or "")
+                card["updatedAt"] = _now_iso()
+            elif dec == "branch":
+                branch_id = f"branch_{uuid.uuid4().hex[:8]}"
+                b_card = copy.deepcopy(card)
+                if isinstance(updated_card, dict):
+                    for key in allowed_fields:
+                        if key in updated_card:
+                            if key == "mustPreserve":
+                                b_card[key] = [str(x) for x in (updated_card[key] or [])]
+                            else:
+                                b_card[key] = str(updated_card[key] or "")
+                b_card["updatedAt"] = _now_iso()
+                branch = {
+                    "id": branch_id,
+                    "projectId": project_id,
+                    "name": str(branch_name or "").strip() or f"创意分支 {record['id'][-4:]}",
+                    "createdAt": _now_iso(),
+                    "sourceDecisionId": record["id"],
+                    "proposalSummary": record["proposalSummary"],
+                    "card": b_card,
+                }
+                self._state.setdefault("branches", {}).setdefault(project_id, []).append(branch)
+                record["branchId"] = branch_id
+
+            card["lastDecision"] = copy.deepcopy(record)
+            self._state.setdefault("decisions", {}).setdefault(project_id, []).append(record)
+            self._save()
+            result: Dict[str, Any] = {
+                "ok": True,
+                "decision": dec,
+                "projectId": project_id,
+                "record": copy.deepcopy(record),
+                "card": copy.deepcopy(card),
+            }
+            if branch is not None:
+                result["branch"] = copy.deepcopy(branch)
+            return result
 
     def evaluate_expansion(self, project_id: str, proposal: str, touches: List[str]) -> Dict[str, Any]:
         card = self.get_card(project_id)

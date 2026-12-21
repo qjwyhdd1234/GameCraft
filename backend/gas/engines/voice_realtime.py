@@ -55,7 +55,7 @@ from ..config import APP_DATA_DIR, ConfigStore
 from .proxy import create_async_http_client, resolve_proxy_settings
 from .voice_adapter import ENGINE_NEUTRAL_TOOLS, VOICE_MCP_INSTRUCTIONS, VOICE_MCP_TOOL_SPECS, VoiceAdapterEngine
 from .voice_intent_engine import sanitize_spoken_summary
-from .voice_navigation import CONTENT_REQUEST, match_navigation
+from .voice_navigation import CONTENT_REQUEST, VOICE_MUTATING_WORKBENCH_ACTIONS, match_navigation
 from .forest import denser, wants_forest
 
 BroadcastFn = Callable[[dict[str, Any]], Awaitable[None]]
@@ -298,6 +298,12 @@ def _match_local_ui_control(text: str) -> tuple[str, dict[str, Any]] | None:
         return None
     hit = match_navigation(t)
     if hit:
+        h_action, h_payload = hit
+        if (
+            h_action == "ui.workbench_action"
+            and str((h_payload or {}).get("action") or "").strip() in VOICE_MUTATING_WORKBENCH_ACTIONS
+        ):
+            return None
         return hit
     if CONTENT_REQUEST.search(t) and not re.search(r"(?:软件界面|界面|主题|深色模式|暗色模式|浅色模式)", t):
         return None
@@ -1108,6 +1114,13 @@ class VoiceRealtimeEngine:
         if not _BYSTANDER_HINT_RE.search(text):
             if _match_local_ui_control(text):
                 return {"decision": "execute", "confidence": 0.97, "route": "ui_control", "choice": "none", "source": "local_fast_ui"}
+            nav_hit = match_navigation(text)
+            if (
+                nav_hit
+                and nav_hit[0] == "ui.workbench_action"
+                and str((nav_hit[1] or {}).get("action") or "").strip() in VOICE_MUTATING_WORKBENCH_ACTIONS
+            ):
+                return {"decision": "execute", "confidence": 0.97, "route": "dispatch", "choice": "none", "source": "local_fast_dispatch"}
             if _CAPABILITY_RE.search(text):
                 return {"decision": "execute", "confidence": 0.95, "route": "capability_qa", "choice": "none", "source": "local_fast_qa"}
 
@@ -1395,6 +1408,17 @@ class VoiceRealtimeEngine:
                 en = bool(ui_payload.get("enabled"))
                 await self.update_settings({"ttsEnabled": en})
                 return {"ok": True, "mode": "sync", "spokenSummary": "已打开语音播报。" if en else "已切回仅文字静音模式。"}
+            if (
+                ui_action == "ui.workbench_action"
+                and str(ui_payload.get("action") or "").strip() in VOICE_MUTATING_WORKBENCH_ACTIONS
+            ):
+                return await self.voice_adapter.call_tool(
+                    "gamecraft_voice_dispatch",
+                    {"instruction": text},
+                    client_name="GameCraft 内置语音",
+                    transport="ws",
+                    client_id="builtin:island",
+                )
             return await self.voice_adapter.call_tool("gamecraft_voice_control_ui", {"action": ui_action, "payload": ui_payload}, client_name="GameCraft 内置语音", transport="ws", client_id="builtin:island")
 
         if CONTENT_REQUEST.search(text) or route in ("tune_live", "explore_intent"):

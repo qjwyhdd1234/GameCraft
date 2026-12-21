@@ -52,7 +52,7 @@ else:
 import uvicorn
 
 from .app import create_app
-from .config import APP_DATA_DIR, SERVER_INFO_PATH, bundle_root
+from .config import APP_DATA_DIR, SERVER_INFO_PATH, bundle_root, get_local_auth_token
 
 
 def _ensure_macos_path() -> None:
@@ -814,10 +814,26 @@ def main(argv: list[str] | None = None) -> None:
     APP_DATA_DIR.mkdir(parents=True, exist_ok=True)
     _my_pid = _os.getpid()
     try:
-        SERVER_INFO_PATH.write_text(
-            _json.dumps({"url": f"http://127.0.0.1:{port}", "port": port, "pid": _my_pid, "startedAt": int(time.time())}),
-            encoding="utf-8",
-        )
+        info_payload = {
+            "url": f"http://127.0.0.1:{port}",
+            "port": port,
+            "pid": _my_pid,
+            "startedAt": int(time.time()),
+            "token": get_local_auth_token(),
+        }
+        tmp_info = SERVER_INFO_PATH.with_name(f"{SERVER_INFO_PATH.name}.{_my_pid}.tmp")
+        tmp_info.write_text(_json.dumps(info_payload), encoding="utf-8")
+        if _os.name != "nt":
+            try:
+                _os.chmod(tmp_info, 0o600)
+            except OSError:
+                pass
+        tmp_info.replace(SERVER_INFO_PATH)
+        if _os.name != "nt":
+            try:
+                _os.chmod(SERVER_INFO_PATH, 0o600)
+            except OSError:
+                pass
     except OSError:
         pass
 

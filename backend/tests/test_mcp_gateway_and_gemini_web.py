@@ -53,6 +53,8 @@ class McpGatewayAndGeminiWebTests(unittest.TestCase):
 
             cfg = ConfigStore(root / "config.json")
             cfg.add_project(str(proj_dir), name="MyGame", kind="roblox")
+            # Default permissionMode is now "confirm_write"; opt into "auto" for this unattended tool reflow test.
+            cfg.update({"mcpGateway": {"permissionMode": "auto"}})
             db = StudioDB(root / "studio.sqlite3")
             sess = db.create_session("MyGame", title="东湾地图制作", provider="cli_agy")
             events: list[dict] = []

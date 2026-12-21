@@ -38,6 +38,20 @@ def discover_server_url(explicit_url: str = "") -> str:
     return "http://127.0.0.1:47890"
 
 
+def discover_server_token() -> str:
+    env_tok = os.environ.get("GAMECRAFT_AUTH_TOKEN", "").strip()
+    if env_tok:
+        return env_tok
+    if SERVER_INFO_PATH.is_file():
+        try:
+            data = json.loads(SERVER_INFO_PATH.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and data.get("token"):
+                return str(data["token"]).strip()
+        except (OSError, ValueError):
+            pass
+    return ""
+
+
 def _http_json(
     base_url: str,
     method: str,
@@ -49,6 +63,9 @@ def _http_json(
     url = f"{base_url}{path}"
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload is not None else None
     headers = {"Accept": "application/json"}
+    tok = discover_server_token()
+    if tok:
+        headers["X-GameCraft-Token"] = tok
     if body is not None:
         headers["Content-Type"] = "application/json"
     req = urllib.request.Request(url, data=body, headers=headers, method=method.upper())

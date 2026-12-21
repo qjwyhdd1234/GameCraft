@@ -7,6 +7,28 @@ from fastapi import FastAPI, HTTPException, Response, WebSocket, WebSocketDiscon
 
 from gas.engines.evolution_watchdog import EvolutionWatchdog, IntentSpec, classify_change_risk
 from gas.engines.local_fleet import LocalFleetManager
+from gas.engines.voice_navigation import VOICE_MUTATING_WORKBENCH_ACTIONS
+
+
+def _validate_control_ws(ws: WebSocket) -> tuple[bool, str]:
+    try:
+        from gas.config import validate_ws_connection
+        port = None
+        try:
+            scope_server = ws.scope.get("server")
+            if scope_server and len(scope_server) >= 2 and scope_server[1]:
+                port = int(scope_server[1])
+        except Exception:
+            port = None
+        return validate_ws_connection(ws, server_port=port)
+    except ImportError:
+        origin = (ws.headers.get("origin") or "").strip()
+        if origin:
+            from urllib.parse import urlparse
+            parsed = urlparse(origin)
+            if parsed.scheme not in ("http", "https") or parsed.hostname not in ("127.0.0.1", "localhost", "::1"):
+                return False, "forbidden_origin"
+        return True, "fallback_ok"
 
 
 class ControlPlaneHub:
@@ -105,13 +127,19 @@ def register_control_plane_routes(app: FastAPI, hub: ControlPlaneHub) -> None:
     @app.post("/api/control/command")
     async def api_control_command(payload: dict[str, Any]):
         action = str(payload.get("action") or "").strip()
+        sub_payload = payload.get("payload") if isinstance(payload.get("payload"), dict) else {}
         if action.startswith("agent.") or payload.get("source") == "editor_agent":
             raise HTTPException(status_code=403, detail="Reserved editor command")
         if not action:
             raise HTTPException(status_code=400, detail="Missing action")
+        if action == "ui.workbench_action" and str(sub_payload.get("action") or "").strip() in VOICE_MUTATING_WORKBENCH_ACTIONS:
+            raise HTTPException(
+                status_code=403,
+                detail="内容变更类工作台动作不能直接通过 /api/control/command 调用，请使用 gamecraft_voice_dispatch 或统一任务通道。",
+            )
         return await hub.dispatch_command(
             action=action,
-            payload=payload.get("payload") if isinstance(payload.get("payload"), dict) else {},
+            payload=sub_payload,
             wait_ack=bool(payload.get("waitAck", True)),
             timeout=float(payload.get("timeout", 5.0)),
             source=str(payload.get("source") or "voice"),
@@ -143,6 +171,10 @@ def register_control_plane_routes(app: FastAPI, hub: ControlPlaneHub) -> None:
 
     @app.websocket("/ws/control")
     async def ws_control_plane(ws: WebSocket):
+        ok, reason = _validate_control_ws(ws)
+        if not ok:
+            await ws.close(code=1008, reason=reason)
+            return
         await hub.connect(ws)
         try:
             while True:

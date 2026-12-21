@@ -25,6 +25,7 @@ class TestEvolutionPhase2(unittest.TestCase):
             _, _, fm, runner = self._setup(tmp)
             self.assertEqual(asyncio.run(runner.propose("微调圆角", ["frontend/src/styles.css"]))["status"], "needs_authorization")
             fm.update_authorization(authorized=True, policy="tiered")
+            runner.pick_executor = lambda *a, **k: "cli:mock"
             self.assertEqual(asyncio.run(runner.propose("改执行器", ["backend/gas/engines/evolution_runner.py"]))["status"], "blocked")
             r_maj = asyncio.run(runner.propose("新增后端 API 路由并重构", ["backend/gas/app.py", "frontend/src/App.tsx"]))
             self.assertEqual(r_maj["status"], "pending_confirm")
