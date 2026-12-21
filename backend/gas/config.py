@@ -276,17 +276,25 @@ class ConfigStore:
         return projects[0]
 
     def add_project(self, root: str, name: str | None = None, kind: str = "roblox") -> dict[str, Any]:
-        import re as _re
+        import uuid as _uuid
 
         path = Path(root).expanduser().resolve()
         if not path.is_dir():
             raise ValueError(f"Directory does not exist: {path}")
         cfg = self.load()
         raw_name = (name or path.name).strip() or "project"
-        pid = _re.sub(r"[^0-9A-Za-z._\-\u4e00-\u9fff]+", "_", raw_name).strip("._-") or "project"
-        if ".." in pid:
-            pid = pid.replace("..", "_")
-        projects = [p for p in cfg.get("projects", []) if p.get("id") != pid]
+        existing_projects = list(cfg.get("projects", []))
+        pid = ""
+        for p in existing_projects:
+            try:
+                if Path(str(p.get("root") or "")).expanduser().resolve() == path:
+                    pid = str(p.get("id") or "").strip()
+                    break
+            except Exception:
+                continue
+        if not pid:
+            pid = f"proj_{_uuid.uuid4().hex[:12]}"
+        projects = [p for p in existing_projects if p.get("id") != pid]
         entry = {"id": pid, "name": raw_name[:80], "root": str(path), "kind": kind}
         projects.insert(0, entry)
         cfg["projects"] = projects

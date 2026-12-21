@@ -94,7 +94,7 @@ class TestVoiceAuditP0Fixes(unittest.TestCase):
         studio_bridge.list_studios = AsyncMock(return_value=[{"id": "st1"}])
         studio_bridge.execute_luau = AsyncMock(return_value={
             "ok": True,
-            "output": '@@GAS_JSON@@{"ok":true,"targetObjectId":"obj_lamp","socketName":"lantern_flame","socketPath":"Workspace.QALamp.Shade.lantern_flame","vfxId":"wind_lantern_flame","mountedLayers":[{"layerId":"layer_core","name":"核心火焰","type":"particle","className":"ParticleEmitter","enabled":true,"color":"#33aaff"},{"layerId":"layer_sparks","name":"火星层","type":"particle","className":"ParticleEmitter","enabled":true,"rate":42,"color":"#ffee55"},{"layerId":"layer_light","name":"随风火光","type":"light","className":"PointLight","enabled":true,"range":22,"color":"#66ccff"}],"previewFidelity":"live_engine_verified"}@@END_GAS_JSON@@',
+            "output": '@@GAS_JSON@@{"ok":true,"targetObjectId":"obj_lamp","socketName":"lantern_flame","socketPath":"Workspace.QALamp.Shade.lantern_flame","vfxId":"wind_lantern_flame","mountedLayers":[{"layerId":"layer_core","name":"核心火焰","type":"particle","className":"ParticleEmitter","enabled":true,"intensity":1.6,"color":"#33aaff"},{"layerId":"layer_sparks","name":"火星层","type":"particle","className":"ParticleEmitter","enabled":true,"rate":42,"color":"#ffee55"},{"layerId":"layer_light","name":"随风火光","type":"light","className":"PointLight","enabled":true,"range":22,"brightness":2.5,"color":"#66ccff"}],"previewFidelity":"live_engine_verified"}@@END_GAS_JSON@@',
         })
 
         from gas.engines.map_editor import AssetLibraryStore

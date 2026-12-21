@@ -162,7 +162,8 @@ class TestAudit0105TerrainModelAndVfx(unittest.IsolatedAsyncioTestCase):
                         if case == "snapshot_error":
                             return {"ok": False, "error": "no snapshot"}
                         low, high, vol = _terrain_op_region({"op": "raise", "center": [0, 0, 0], "radius": 18, "height": 6})
-                        return {"ok": True, "min": low, "max": high, "size": [1, 1, 1], "palette": ["Air"], "runs": [] if case == "empty_rle" else [[1, 0, vol]]}
+                        sz = [max(1, (high[i] - low[i]) // 4) for i in range(3)]
+                        return {"ok": True, "min": low, "max": high, "size": sz, "resolution": 4, "palette": ["Air"], "runs": [] if case == "empty_rle" else [[1, 0, vol]]}
                     calls.append("sculpt")
                     if case == "apply_response_lost":
                         return {"ok": False, "error": "timeout"}

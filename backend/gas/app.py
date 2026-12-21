@@ -311,6 +311,7 @@ class CheckpointCreateReq(BaseModel):
 class CheckpointRestoreReq(BaseModel):
     project_id: str | None = None
     restore_place: bool = False
+    confirm_legacy: bool = False
 
 
 class VisualCriticReq(BaseModel):
@@ -1963,14 +1964,17 @@ def create_app(
         if cp_pid and str(proj.get("id") or "").strip() != cp_pid:
             raise HTTPException(status_code=409, detail=f"checkpoint_project_mismatch: resolved project {proj.get('id')} != {cp_pid}")
         cp_root = str((cp.get("meta") or {}).get("projectRoot") or "").strip()
-        if cp_root:
+        if not cp_root:
+            if not req.confirm_legacy:
+                raise HTTPException(status_code=409, detail="legacy_checkpoint_root_unverified: 旧检查点缺少工程目录记录，请核对后显式确认恢复")
+        else:
             try:
                 if Path(proj["root"]).resolve() != Path(cp_root).resolve():
                     raise HTTPException(status_code=409, detail="checkpoint_project_root_mismatch")
             except HTTPException:
                 raise
             except Exception:
-                pass
+                raise HTTPException(status_code=409, detail="checkpoint_project_root_unverifiable")
         res = await orchestrator.checkpoints.restore(
             checkpoint_id,
             Path(proj["root"]),
@@ -4283,15 +4287,22 @@ def create_app(
         frame_b64 = str(data.pop("stageFrameJpegB64", "") or "").strip()
         if frame_b64.startswith("data:"):
             frame_b64 = frame_b64.split(",", 1)[-1]
+        if data.get("open") is False:
+            data["selectedPart"] = ""
+            data["selectedPartName"] = ""
         data["updatedAt"] = time.time()
         cp = getattr(voice_adapter, "control_plane", None)
         if cp is not None and isinstance(cp.ui_state, dict):
             cp.ui_state["creatorWorkbench"] = data
             proj_key = str(data.get("project") or data.get("projectId") or "").strip()
-            if proj_key:
-                by_proj = cp.ui_state.setdefault("creatorWorkbenchByProject", {})
-                if isinstance(by_proj, dict):
+            by_proj = cp.ui_state.setdefault("creatorWorkbenchByProject", {})
+            if isinstance(by_proj, dict):
+                if proj_key:
                     by_proj[proj_key] = data
+                elif data.get("open") is False:
+                    for k, prev in list(by_proj.items()):
+                        if isinstance(prev, dict) and prev.get("open") is not False:
+                            by_proj[k] = {**prev, **data, "project": k, "open": False, "selectedPart": "", "selectedPartName": ""}
         frame_id = 0
         if frame_b64:
             try:

@@ -77,7 +77,18 @@ class _FakeRobloxWorkbenchBridge:
             obj = self.objects.get(oid)
             if not obj:
                 return {"ok": True, "output": json.dumps({"ok": False, "error": "target_not_found"})}
-            mounted = [{"layerId": ly["layerId"], "name": ly["name"], "type": ly["type"]} for ly in layers if ly.get("enabled", True)]
+            mounted = []
+            for ly in layers:
+                if not ly.get("enabled", True):
+                    continue
+                pr = ly.get("params") or {}
+                item = {"layerId": ly["layerId"], "name": ly["name"], "type": ly["type"]}
+                for k in ("color", "rate", "opacity", "brightness", "range", "intensity"):
+                    if k in pr:
+                        item[k] = pr[k]
+                if ly.get("type") == "light" and "brightness" not in item and "intensity" in pr:
+                    item["brightness"] = pr["intensity"]
+                mounted.append(item)
             obj["sockets"][sk] = mounted
             return {"ok": True, "output": json.dumps({"ok": True, "targetObjectId": oid, "socketName": sk, "vfxId": vid, "mountedLayers": mounted, "previewFidelity": "live_engine_verified"})}
 

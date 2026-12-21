@@ -744,20 +744,38 @@ class AssetWorkbenchManager:
             "libraryEntry": lib_entry,
         }
 
-    def record_studio_baseline(self, snap: Dict[str, Any]) -> None:
+    def record_studio_baseline(self, snap: Dict[str, Any], *, from_writeback: bool = False) -> str:
         if not isinstance(snap, dict) or not snap.get("ok"):
-            return
+            return ""
         baselines = self._state.setdefault("studioBaselines", {})
         oid = str(snap.get("objectId") or "").strip()
         path = str(snap.get("path") or "").strip()
+        new_parts = copy.deepcopy(snap.get("parts") or [])
+        ver_id = f"bl_{uuid.uuid4().hex[:10]}"
+        prev_entry = baselines.get(f"oid:{oid}") or baselines.get(f"path:{path}")
+        drift_parts: Dict[str, Dict[str, Any]] = {}
+        if not from_writeback and isinstance(prev_entry, dict):
+            # Preserve earlier external drift so a later reload never silently authorizes an older stale draft
+            drift_parts = copy.deepcopy(prev_entry.get("externalDriftParts") or {})
+            prev_by_name = {str(p.get("name") or ""): p for p in (prev_entry.get("parts") or []) if isinstance(p, dict) and p.get("name")}
+            for np in new_parts:
+                if not isinstance(np, dict):
+                    continue
+                pname = str(np.get("name") or "")
+                op = prev_by_name.get(pname)
+                if op and (str(op.get("color") or "").lower() != str(np.get("color") or "").lower() or op.get("size") != np.get("size") or op.get("pos") != np.get("pos")):
+                    drift_parts[pname] = {"before": copy.deepcopy(op), "current": copy.deepcopy(np)}
         entry = {
+            "baselineVersionId": ver_id,
             "pivot": copy.deepcopy(snap.get("pivot") or []),
-            "parts": copy.deepcopy(snap.get("parts") or []),
+            "parts": new_parts,
+            "externalDriftParts": drift_parts,
         }
         if oid:
             baselines[f"oid:{oid}"] = entry
         if path:
             baselines[f"path:{path}"] = entry
+        return ver_id
 
     async def apply_stage_parts_in_place(
         self,
@@ -856,7 +874,25 @@ class AssetWorkbenchManager:
         if not sid:
             return {"ok": False, "error": "请先连接唯一的 Studio。"}
         baselines = self._state.get("studioBaselines") or {}
-        eff_expected = expected_snapshot or baselines.get(f"oid:{oid}") or baselines.get(f"path:{tpath}")
+        stored_baseline = baselines.get(f"oid:{oid}") or baselines.get(f"path:{tpath}")
+        eff_expected = expected_snapshot or stored_baseline
+        # Reject stale draft that reverts a part changed externally between reloads
+        if expected_snapshot is None and isinstance(stored_baseline, dict) and stored_baseline.get("externalDriftParts"):
+            drift_map = stored_baseline["externalDriftParts"]
+            for bp in baked_parts:
+                dinfo = drift_map.get(bp["name"])
+                if not isinstance(dinfo, dict):
+                    continue
+                old_p = dinfo.get("before") or {}
+                cur_p = dinfo.get("current") or {}
+                if (
+                    str(bp.get("color") or "").lower() == str(old_p.get("color") or "").lower()
+                    and str(bp.get("color") or "").lower() != str(cur_p.get("color") or "").lower()
+                ):
+                    return {
+                        "ok": False,
+                        "error": f"实机部件 {bp['name']} 在重载前已被人工修改，当前草稿基于旧基线，为避免覆盖人工改动已阻止写回。",
+                    }
         # Pre-write sibling check: do not silently destroy unlisted Studio parts unless explicitly allowed
         if not allow_delete_unlisted:
             try:
@@ -949,7 +985,10 @@ class AssetWorkbenchManager:
                         readback_err = f"回读校验失败：部件 {bp['name']} 形状未对齐。"
                         break
         if readback_err:
-            # Auto-rollback to previous snapshot so failed readback leaves Studio clean
+            # Auto-rollback to previous snapshot and honestly report rollback verification status
+            rolled_back = False
+            rollback_status = "rollback_failed"
+            rb_error = ""
             try:
                 rb_luau = _stage_parts_command({
                     "objectId": resolved_oid,
@@ -960,10 +999,27 @@ class AssetWorkbenchManager:
                     "scope": scope,
                     "restore": True,
                 })
-                await bridge.execute_luau(rb_luau, studio_id=sid)
-            except Exception:
-                pass
-            return {"ok": False, "error": readback_err, "rolledBack": True, "raw": parsed}
+                rb_raw = await bridge.execute_luau(rb_luau, studio_id=sid)
+                rb_parsed = _extract_bridge_json(rb_raw) or {}
+                if rb_parsed.get("ok") is True:
+                    rolled_back = True
+                    rollback_status = "restored"
+                else:
+                    rb_error = str(rb_parsed.get("error") or "rollback_rejected")
+                    rollback_status = "rollback_failed"
+            except Exception as exc:
+                rb_error = str(exc) or "rollback_timeout"
+                rollback_status = "unverified"
+            return {
+                "ok": False,
+                "error": readback_err,
+                "rolledBack": rolled_back,
+                "rollbackStatus": rollback_status,
+                "rollbackError": rb_error,
+                "raw": parsed,
+            }
+        # Advance stored baseline after verified writeback so consecutive tweaks succeed
+        self.record_studio_baseline({**after_snap, "ok": True, "objectId": resolved_oid, "path": resolved_path}, from_writeback=True)
         stage_diff = _compute_stage_parts_diff(prev_snap, after_snap)
         rep_id = f"rep_{uuid.uuid4().hex[:8]}"
         record = {
@@ -1899,11 +1955,6 @@ class VfxWorkbenchManager:
         effective_layers = _normalize_vfx_layers_input(layers) if layers is not None else list(preset["layers"])
         if not effective_layers:
             effective_layers = list(preset["layers"])
-        else:
-            stored = self._state.get("presets", {}).get(vfx_id)
-            if isinstance(stored, dict) and layers is not None:
-                stored["layers"] = copy.deepcopy(effective_layers)
-                self._save()
         luau = build_attach_vfx_luau(
             target_object_id=target_object_id,
             socket_name=socket_name,
@@ -1942,6 +1993,9 @@ class VfxWorkbenchManager:
                 if pr.get("opacity") is not None:
                     if mnt.get("opacity") is None or abs(float(mnt["opacity"]) - float(pr["opacity"])) > 0.05:
                         return {"ok": False, "error": "mount_readback_mismatch", "detail": f"{req_ly['layerId']}.opacity"}
+                if pr.get("intensity") is not None:
+                    if mnt.get("intensity") is None or abs(float(mnt["intensity"]) - float(pr["intensity"])) > 0.1:
+                        return {"ok": False, "error": "mount_readback_mismatch", "detail": f"{req_ly['layerId']}.intensity"}
             if pr.get("color"):
                 if not mnt.get("color") or str(mnt["color"]).lower() != str(pr["color"]).lower():
                     return {"ok": False, "error": "mount_readback_mismatch", "detail": f"{req_ly['layerId']}.color"}
@@ -1956,6 +2010,10 @@ class VfxWorkbenchManager:
             "verifiedScope": "mounted_layers", "renderVerified": False,
             "createdAt": _now_iso(),
         }
+        if layers is not None:
+            stored = self._state.get("presets", {}).get(vfx_id)
+            if isinstance(stored, dict):
+                stored["layers"] = copy.deepcopy(effective_layers)
         self._state.setdefault("mounts", []).append(mount)
         self._save()
         lib_entry = None

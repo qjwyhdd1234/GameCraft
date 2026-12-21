@@ -113,9 +113,28 @@ class RecordingStudioDouble:
             oid_v = json.loads(m_oid.group(1)) if m_oid else ""
             sk_v = json.loads(m_sk.group(1)) if m_sk else ""
             vid_v = json.loads(m_vid.group(1)) if m_vid else ""
-            mounted = [{"layerId": ly["layerId"], "name": ly.get("name", ""), "type": ly.get("type", "particle"), "enabled": True} for ly in layers if ly.get("enabled", True)]
+            mounted = []
+            for ly in layers:
+                if not ly.get("enabled", True):
+                    continue
+                pr = ly.get("params") or {}
+                item = {"layerId": ly["layerId"], "name": ly.get("name", ""), "type": ly.get("type", "particle"), "enabled": True}
+                for k in ("color", "rate", "opacity", "brightness", "range", "intensity"):
+                    if k in pr:
+                        item[k] = pr[k]
+                if ly.get("type") == "light" and "brightness" not in item and "intensity" in pr:
+                    item["brightness"] = pr["intensity"]
+                mounted.append(item)
             return {"ok": True, "targetObjectId": oid_v, "socketName": sk_v, "socketPath": f"Workspace.{oid_v}.{sk_v}", "vfxId": vid_v, "mountedLayers": mounted}
-        # 6. Generic Luau (terrain, etc.)
+        # 6. Terrain ReadVoxels snapshot command
+        if "Terrain:ReadVoxels" in script and "palette = palette" in script:
+            m_mm = re.search(r"min\s*=\s*\{([^}]+)\},\s*max\s*=\s*\{([^}]+)\}", script)
+            if m_mm:
+                rmin = [int(float(x.strip())) for x in m_mm.group(1).split(",")]
+                rmax = [int(float(x.strip())) for x in m_mm.group(2).split(",")]
+                sz = [max(1, (rmax[i] - rmin[i]) // 4) for i in range(3)]
+                return {"ok": True, "min": rmin, "max": rmax, "size": sz, "resolution": 4, "palette": ["Air"], "runs": [[1, 0, sz[0] * sz[1] * sz[2]]]}
+        # 7. Generic Luau (terrain, etc.)
         payload = {"ok": True, "applied": True, "replaced": [], "removed": [], "restored": []}
         return {"ok": True, "output": f"GC_BRIDGE_JSON:{json.dumps(payload)}", **payload}
 
@@ -169,14 +188,14 @@ class TestAudit47bb63aFixes(unittest.TestCase):
         self.assertIn("studio_proj_a", res_cross["error"])
         self.assertEqual(len(proj_b.calls), 0)
 
-        # 4. Non-reversible ops (flatten / carve_path / smooth) refuse unsafe live undo
-        for bad_op in ("flatten", "carve_path", "smooth"):
-            r = asyncio.run(me.sculpt_terrain(proj_a, op=bad_op, center=[0, 0, 0], radius=10, height=4))
+        # 4. Ops with valid RLE voxelSnapshot are reversible via WriteVoxels; missing snapshot refuses sculpt & undo
+        for op_name in ("flatten", "carve_path", "smooth"):
+            r = asyncio.run(me.sculpt_terrain(proj_a, op=op_name, center=[0, 0, 0], radius=10, height=4))
             self.assertTrue(r["ok"])
-            self.assertFalse(r["terrainOp"]["reversible"])
+            self.assertTrue(r["terrainOp"]["reversible"])
             u = asyncio.run(me.undo_terrain_op(proj_a, r["terrainOp"]["opId"]))
-            self.assertFalse(u["ok"])
-            self.assertIn("缺少体素快照", u["error"])
+            self.assertTrue(u["ok"])
+            self.assertTrue(u.get("restoredViaSnapshot"))
 
         # 5. smooth uses ReadVoxels/WriteVoxels rather than FillBall
         smooth_luau = build_terrain_sculpt_luau({"op": "smooth", "center": [0, 0, 0], "radius": 10, "height": 4})

@@ -542,6 +542,8 @@ class CheckpointManager:
                 "placeBackup": place_backup,
                 "isGitRepo": ok_repo,
                 "studioSaveError": studio_save_error,
+                "projectRoot": str(project_root.resolve()),
+                "projectIdentity": str(project_id or "").strip(),
             },
         )
 
@@ -575,6 +577,9 @@ class CheckpointManager:
         cp = self.db.get_checkpoint(checkpoint_id)
         if not cp:
             raise ValueError(f"Checkpoint not found: {checkpoint_id}")
+        cp_root = str((cp.get("meta") or {}).get("projectRoot") or "").strip()
+        if cp_root and Path(cp_root).resolve() != project_root.resolve():
+            raise ValueError(f"checkpoint_project_root_mismatch: {cp_root} != {project_root.resolve()}")
         restored: list[str] = []
         notes: list[str] = []
 

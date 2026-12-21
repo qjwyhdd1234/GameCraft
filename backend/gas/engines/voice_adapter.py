@@ -1807,6 +1807,7 @@ class VoiceAdapterEngine:
         build_steps: list[dict[str, Any]] | None = None,
         stage: dict[str, Any] | None = None,
         intent_resolution: dict[str, Any] | None = None,
+        user_confirmed: bool = False,
     ) -> dict[str, Any]:
         if proposal and proposal.get("brainMode") == "forest":
             return await self._plant_forest(proposal, title)
@@ -1863,7 +1864,7 @@ class VoiceAdapterEngine:
             if any(active["status"] == "running" for active in self._jobs.values()):
                 return self._refuse("已有任务在执行，未重复提交。")
             job["editor"] = stage.get("editor", "workbench")
-            self._editor_steering[job_id] = {"revision": stage["revision"], "notes": []}
+            self._editor_steering[job_id] = {"revision": stage["revision"], "notes": [], "user_confirmed": bool(user_confirmed)}
         self._jobs[job_id] = job
         await self._emit_ui({"type": "voice_status", "voice": self.status()})
         await self._push_voice_event("job_started", {"job": job})
@@ -2579,6 +2580,7 @@ class VoiceAdapterEngine:
             build_steps=target.get("buildSteps") or None,
             stage=target.get("_stage"),
             intent_resolution=target.get("_intentResolution"),
+            user_confirmed=True,
         )
 
     # ------------------------------------------------------------------

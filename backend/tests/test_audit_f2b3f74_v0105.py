@@ -136,6 +136,22 @@ class RecordingStudio:
 
         # Terrain ReadVoxels RLE snapshot
         if "Terrain:ReadVoxels(r, 4)" in script and "palette = palette" in script:
+            m_mm = re.search(r"min\s*=\s*\{([^}]+)\},\s*max\s*=\s*\{([^}]+)\}", script)
+            if m_mm:
+                rmin = [int(float(x.strip())) for x in m_mm.group(1).split(",")]
+                rmax = [int(float(x.strip())) for x in m_mm.group(2).split(",")]
+                sz = [max(1, (rmax[i] - rmin[i]) // 4) for i in range(3)]
+                vol = sz[0] * sz[1] * sz[2]
+                half = vol // 2
+                return {
+                    "ok": True,
+                    "min": rmin,
+                    "max": rmax,
+                    "size": sz,
+                    "resolution": 4,
+                    "palette": ["Air", "Grass"],
+                    "runs": [[1, 0, half], [2, 1000, vol - half]] if half > 0 else [[1, 0, vol]],
+                }
             return {
                 "ok": True,
                 "min": [-20, -20, -20],
@@ -399,13 +415,14 @@ class TestAuditF2b3f74V0105(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(undo["ok"], undo)
             self.assertTrue(undo.get("restoredViaSnapshot"))
 
-        # 2. Oversized region skips snapshot -> honestly reports reversible=False and blocks unsafe undo
+        # 2. Oversized region refuses sculpt upfront -> honestly reports reversible=False and blocks unsafe undo
         big = await me.sculpt_terrain(bridge, op="flatten", center=[0, 0, 0], radius=180, height=20, material="Rock")
-        self.assertTrue(big["ok"])
+        self.assertFalse(big["ok"])
+        self.assertEqual(big["error"], "terrain_region_too_large")
         self.assertFalse(big["terrainOp"]["reversible"])
         big_undo = await me.undo_terrain_op(bridge, big["terrainOp"]["opId"])
         self.assertFalse(big_undo["ok"])
-        self.assertIn("缺少体素快照", big_undo["error"])
+        self.assertIn("terrain_op_not_reversible", big_undo["error"])
 
         # 3. snapshot_state strips voxelSnapshot from terrainHistory
         snap = me.snapshot_state()

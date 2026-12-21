@@ -127,6 +127,15 @@ class SwitchableStudioDouble:
 
         # 3. Readback snapshot script
         if is_read:
+            if "Terrain:ReadVoxels(r, 4)" in script and "palette = palette" in script:
+                if getattr(self, "fail_voxel_snapshot", False):
+                    return {"ok": False, "error": "simulated_snapshot_failure"}
+                m_mm = re.search(r"min\s*=\s*\{([^}]+)\},\s*max\s*=\s*\{([^}]+)\}", script)
+                if m_mm:
+                    rmin = [int(float(x.strip())) for x in m_mm.group(1).split(",")]
+                    rmax = [int(float(x.strip())) for x in m_mm.group(2).split(",")]
+                    sz = [max(1, (rmax[i] - rmin[i]) // 4) for i in range(3)]
+                    return {"ok": True, "min": rmin, "max": rmax, "size": sz, "resolution": 4, "palette": ["Air"], "runs": [[1, 0, sz[0] * sz[1] * sz[2]]]}
             m_ids = re.search(r'HttpService:JSONDecode\(("[^"]*(?:\\.[^"]*)*")\)', script)
             wanted = json.loads(json.loads(m_ids.group(1))) if m_ids else []
             found = {
@@ -181,11 +190,18 @@ class SwitchableStudioDouble:
             oid_v = json.loads(m_oid.group(1)) if m_oid else ""
             sk_v = json.loads(m_sk.group(1)) if m_sk else ""
             vid_v = json.loads(m_vid.group(1)) if m_vid else ""
-            mounted = [
-                {"layerId": ly["layerId"], "name": ly.get("name", ""), "type": ly.get("type", "particle"), "enabled": True}
-                for ly in layers
-                if ly.get("enabled", True)
-            ]
+            mounted = []
+            for ly in layers:
+                if not ly.get("enabled", True):
+                    continue
+                pr = ly.get("params") or {}
+                item = {"layerId": ly["layerId"], "name": ly.get("name", ""), "type": ly.get("type", "particle"), "enabled": True}
+                for k in ("color", "rate", "opacity", "brightness", "range", "intensity"):
+                    if k in pr:
+                        item[k] = pr[k]
+                if ly.get("type") == "light" and "brightness" not in item and "intensity" in pr:
+                    item["brightness"] = pr["intensity"]
+                mounted.append(item)
             return {
                 "ok": True,
                 "targetObjectId": oid_v,
@@ -276,24 +292,31 @@ class TestAudit5595520Baseline(unittest.TestCase):
         refused = asyncio.run(me.sculpt_terrain(studio, op="raise", center=[0, 0, 0], radius=16, height=8))
         self.assertFalse(refused.get("ok"), f"Bridge rejection must fail outer ok, got {refused}")
 
-        # 2. Forward raise without pre-write voxel snapshot must NOT emit destructive FillBall(Air) on undo
+        # 2a. Missing/failed pre-write voxel snapshot must refuse sculpt upfront and refuse undo
+        studio.fail_voxel_snapshot = True
+        no_snap = asyncio.run(me.sculpt_terrain(studio, op="raise", center=[0, 0, 0], radius=16, height=8))
+        studio.fail_voxel_snapshot = False
+        self.assertFalse(no_snap.get("ok"))
+        self.assertFalse(no_snap["terrainOp"]["reversible"])
+        undo_no_snap = asyncio.run(me.undo_terrain_op(studio, no_snap["terrainOp"]["opId"]))
+        self.assertFalse(undo_no_snap.get("ok"))
+
+        # 2b. Forward raise with valid pre-write voxel snapshot restores via WriteVoxels (never FillBall(Air))
         ok_raise = asyncio.run(me.sculpt_terrain(studio, op="raise", center=[0, 0, 0], radius=16, height=8))
         self.assertTrue(ok_raise.get("ok"))
+        self.assertTrue(ok_raise["terrainOp"]["reversible"])
         op_id = ok_raise["terrainOp"]["opId"]
         studio.calls.clear()
 
         undo_res = asyncio.run(me.undo_terrain_op(studio, op_id))
+        self.assertTrue(undo_res.get("ok"), undo_res)
         emitted_scripts = "\n".join(c["script"] for c in studio.calls)
+        self.assertIn("WriteVoxels", emitted_scripts)
         self.assertNotIn(
-            "Enum.Material.Air",
+            "FillBall",
             emitted_scripts,
-            "Terrain undo must never blindly FillBall(Air) without a pre-write voxel snapshot",
+            "Terrain undo must restore via WriteVoxels snapshot instead of destructive FillBall(Air)",
         )
-        if not ok_raise["terrainOp"].get("voxelSnapshot"):
-            self.assertFalse(
-                undo_res.get("ok"),
-                f"Without a pre-write voxel snapshot, automatic terrain undo must be refused: {undo_res}",
-            )
 
     # ------------------------------------------------------------------
     # P1-01: Two-step register -> map preview -> apply preserves draft link

@@ -192,10 +192,15 @@ _SINGLE_MESH_SPLIT_RE = re.compile(
 )
 
 
+_UNSUPPORTED_SCENE_CLEAR_RE = re.compile(r"(?:清空|重置|删除全部|全部删除).{0,6}(?:整个)?(?:场景|地图|世界|工程)", re.I)
+
+
 def check_unsupported_workbench_request(snapshot, instruction, adjustments=None):
     combined = " ".join([str(instruction or ""), *[str(x) for x in (adjustments or [])]]).strip()
     if not combined:
         return None
+    if _UNSUPPORTED_SCENE_CLEAR_RE.search(combined):
+        return "当前建模编辑器仅修改单个模型预览，不支持清空整个场景；如需清理场景请关闭建模预览或在主对话中操作。"
     if _UNSUPPORTED_UV_BAKE.search(combined):
         return (
             "当前建模编辑器暂不支持 UV 展开/编辑、手绘贴图或法线/PBR 贴图烘焙；"
@@ -291,6 +296,11 @@ async def edit_stage(orchestrator, control, snapshot, instruction, current_conte
     locked_target_oid = str(snapshot.get("targetObjectId") or snapshot.get("objectId") or "").strip()
     locked_target_path = str(snapshot.get("targetPath") or snapshot.get("path") or "").strip()
 
+    if editor == "workbench":
+        unsupported = check_unsupported_workbench_request(snapshot, instruction, steering.get("notes"))
+        if unsupported:
+            raise ValueError(unsupported)
+
     # Deterministic intent gate before any LLM planning call
     sel_part = str(snapshot.get("selectedPartName") or snapshot.get("selectedPart") or "").strip()
     entry_intent = resolve_intent(
@@ -298,13 +308,11 @@ async def edit_stage(orchestrator, control, snapshot, instruction, current_conte
         workbench_ctx={"open": True, "activeEditor": editor, "selectedPart": sel_part},
     )
     entry_strategy = str(entry_intent.get("strategy") or "")
-    if entry_strategy in ("clarify_target", "confirm_high_risk", "confirm_constraint_conflict"):
+    user_confirmed = bool((steering or {}).get("user_confirmed"))
+    if entry_strategy == "clarify_target" or (
+        entry_strategy in ("confirm_high_risk", "confirm_constraint_conflict") and not user_confirmed
+    ):
         raise ValueError(str(entry_intent.get("spokenPlan") or "意图校验未通过，请先确认或明确目标后再执行。"))
-
-    if editor == "workbench":
-        unsupported = check_unsupported_workbench_request(snapshot, instruction, steering.get("notes"))
-        if unsupported:
-            raise ValueError(unsupported)
     rules = {
         "workbench": '每步格式 {"edits":[{"index":0,"name":"原部件名","size":[1,2,1]}]}。索引从0开始，必须和原名匹配，每步每个部件至多一次。支持 size/pos/rot 三维数组（旋转用弧度）、color (#RRGGBB)、transparency (0-1)、shape (block/ball/cylinder/cone/wedge)。删除用 remove:true。新增用 index:"new" 并给出唯一 name、shape、pos、size、color。',
         "vfx": '每步格式 {"patch":{"core.color":"#55aaff"}}。颜色为 #RRGGBB，enabled 为布尔值。数值范围：' + str(VFX_LIMITS),

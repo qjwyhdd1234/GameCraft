@@ -377,6 +377,9 @@ export const CreatorWorkbenchPane: React.FC<{
   const commandSession = JSON.stringify([project, session || ""]);
   const [m4Compare, setM4Compare] = useState<any>(null);
   const [m4Runs, setM4Runs] = useState<any[]>([]);
+  const [m4EvalResult, setM4EvalResult] = useState<any>(null);
+  const projectRef = useRef(project);
+  projectRef.current = project;
   useEffect(() => {
     if (tab !== "m4" || !project || cardReady) return;
     let cur = true;
@@ -623,7 +626,7 @@ export const CreatorWorkbenchPane: React.FC<{
 
   useEffect(() => {
     return () => {
-      void apiJson("/api/workbench/context", { method: "POST", body: JSON.stringify({ open: false, activeEditor: "" }) }).catch(() => {});
+      void apiJson("/api/workbench/context", { method: "POST", body: JSON.stringify({ open: false, activeEditor: "", project: projectRef.current, selectedPart: "" }) }).catch(() => {});
     };
   }, []);
 
@@ -921,7 +924,8 @@ export const CreatorWorkbenchPane: React.FC<{
   const recentBatch = batches[0];
   const undoBatch = batches.find((b: any) => b.status === "committed");
   const terrainHistoryList = Array.isArray(mapState?.terrainHistory) ? mapState.terrainHistory : [];
-  const undoTerrainOp = [...terrainHistoryList].reverse().find((t: any) => t?.status === "committed" && t?.reversible);
+  const latestTerrainOp = terrainHistoryList[0];
+  const undoTerrainOp = terrainHistoryList.find((t: any) => t?.status === "committed" && t?.reversible);
   commandHandlersRef.current.globalUndo = () => {
     if (tab === "workbench") {
       if (modelUndoStack.length > 0) {
@@ -956,20 +960,36 @@ export const CreatorWorkbenchPane: React.FC<{
         setStatusMsg("已撤销上一步地图预览修改");
         return;
       }
-      if (undoBatch) {
-        void runAction("整批撤销", () =>
-          apiJson("/api/map-editor/undo", {
+      const opOrder = (item: any) => Number(item?.opSeq ?? item?.createdAt ?? 0);
+      const latestBatchCandidate = recentBatch && recentBatch.status !== "undone" ? recentBatch : null;
+      const latestTerrainCandidate = latestTerrainOp && latestTerrainOp.status !== "undone" ? latestTerrainOp : null;
+      const pickTerrain = Boolean(
+        latestTerrainCandidate && (
+          !latestBatchCandidate || opOrder(latestTerrainCandidate) >= opOrder(latestBatchCandidate)
+        ),
+      );
+      if (pickTerrain && latestTerrainCandidate) {
+        if (latestTerrainCandidate.status !== "committed" || !latestTerrainCandidate.reversible) {
+          setStatusMsg(`最近一次地形操作（${latestTerrainCandidate.label || latestTerrainCandidate.opId}）状态为 ${latestTerrainCandidate.status || "不可撤"}，已停止自动撤销，未回退更早操作。`);
+          return;
+        }
+        void runAction("撤销地形操作", () =>
+          apiJson("/api/map-editor/terrain/undo", {
             method: "POST",
-            body: JSON.stringify({ batchId: undoBatch.batchId || "", projectId: project }),
+            body: JSON.stringify({ opId: latestTerrainCandidate.opId }),
           }),
         );
         return;
       }
-      if (undoTerrainOp) {
-        void runAction("撤销地形操作", () =>
-          apiJson("/api/map-editor/terrain/undo", {
+      if (latestBatchCandidate) {
+        if (latestBatchCandidate.status !== "committed") {
+          setStatusMsg(`最近一次地图批次（${latestBatchCandidate.label || latestBatchCandidate.batchId}）不可撤销，已停止自动撤销，未回退更早操作。`);
+          return;
+        }
+        void runAction("整批撤销", () =>
+          apiJson("/api/map-editor/undo", {
             method: "POST",
-            body: JSON.stringify({ opId: undoTerrainOp.opId }),
+            body: JSON.stringify({ batchId: latestBatchCandidate.batchId || "", projectId: project }),
           }),
         );
         return;
@@ -1255,6 +1275,15 @@ export const CreatorWorkbenchPane: React.FC<{
           )}
           <section className="gc-stage-col">
             {previous?.after === stageParts && !tintHex && <button className="btn btn-ghost sm" onClick={() => {
+              if (modelUndoStack.length > 0) {
+                const top = modelUndoStack[modelUndoStack.length - 1];
+                if (top.parts === previous.before || (previous.jobId && top.jobId === previous.jobId)) {
+                  undoModelEdit();
+                  setPrevious(null);
+                  setStatusMsg("已撤销上次 Agent 预览修改");
+                  return;
+                }
+              }
               setStageParts(previous.before); setSelectedPartName(previous.selection); setTintHex(previous.tint);
               setPrevious(null); setStatusMsg("已撤销上次 Agent 预览修改");
             }}>撤销 Agent 预览修改</button>}
@@ -1718,9 +1747,18 @@ export const CreatorWorkbenchPane: React.FC<{
               </div>
               <div className="gc-row" style={{ flexWrap: "wrap" }}>
                 <input value={proposal} onChange={(e) => setProposal(e.target.value)} placeholder="冲突检测提议" style={{ flex: 1 }} />
-                <input value={touches} onChange={(e) => setTouches(e.target.value)} placeholder="涉及要素" style={{ flex: 1 }} />
-                <button className="btn btn-ghost sm" onClick={() => runAction("冲突检测", () => apiJson(`/api/m4/creative-card/${encodeURIComponent(project)}/evaluate`, { method: "POST", body: JSON.stringify({ proposal, touches: touches.split(/[,，]/).map((s) => s.trim()).filter(Boolean) }) }))}>冲突检测</button>
+                <input aria-label="提议涉及的要素" value={touches} onChange={(e) => setTouches(e.target.value)} placeholder="涉及要素" style={{ flex: 1 }} />
+                <button className="btn btn-ghost sm" title="冲突检测" onClick={async () => { const res = await runAction("冲突检测", () => apiJson(`/api/m4/creative-card/${encodeURIComponent(project)}/evaluate`, { method: "POST", body: JSON.stringify({ proposal, touches: touches.split(/[,，]/).map((s) => s.trim()).filter(Boolean) }) })); if (res) setM4EvalResult(res); }}>评估扩展影响</button>
               </div>
+              {m4EvalResult && (() => {
+                const conflicts: string[] = Array.isArray(m4EvalResult.conflicts) ? m4EvalResult.conflicts : (Array.isArray(m4EvalResult.preservedConflicts) ? m4EvalResult.preservedConflicts : []);
+                if (!conflicts.length && !m4EvalResult.warning) return null;
+                return (
+                  <div role="alert" style={{ fontSize: 12, padding: "6px 8px", borderRadius: 6, background: "rgba(245, 158, 11, 0.14)", border: "1px solid rgba(245, 158, 11, 0.35)", color: "var(--ink-1)" }}>
+                    {conflicts.length > 0 ? `涉及保留项：${conflicts.join("、")}（本次调整可能影响已声明保留的要素）` : String(m4EvalResult.warning)}
+                  </div>
+                );
+              })()}
               <div style={{ fontSize: 12, color: "var(--ink-2)" }}>已保存创意卡：{savedCard?.coreLoop || savedCard?.playerRole || savedCard?.title || "未保存"} ｜ 同预算对比：{m4Compare?.samples || 0} 条 ｜ 试构记录：{m4Runs.length}</div>
             </div>
           )}

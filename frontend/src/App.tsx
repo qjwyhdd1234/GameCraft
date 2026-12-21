@@ -275,7 +275,10 @@ export default function App() {
   const [creatorLive, setCreatorLive] = useState<boolean | null>(null);
   const liveVisible = creatorTab ? (creatorLive ?? (studioStatus.connected || liveStreamMode)) : liveStreamMode;
   useEffect(() => {
-    if (!creatorTab) setCreatorLive(null);
+    if (!creatorTab) {
+      setCreatorLive(null);
+      setWorkbenchCmd(null);
+    }
   }, [creatorTab]);
   const [showSplash, setShowSplash] = useState(true);
   const [showOnboarding, setShowOnboarding] = useState(() => {

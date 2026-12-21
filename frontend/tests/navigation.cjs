@@ -178,7 +178,7 @@ async function run() {
     assert.equal(await page.getByText('整批撤销').isDisabled(), true);
     await send('ui.navigate', {tab: 'm4'});
     await page.waitForFunction(() => [...document.querySelectorAll('input')].some(x=>x.value==='林间蓝光'));
-    await page.getByText('保存创意卡').click();
+    await page.getByRole('button', { name: '保存创意卡' }).click();
     await page.getByLabel('提议涉及的要素').fill('蓝光');
     await page.getByText('评估扩展影响').click();
     await page.getByText(/涉及保留项.*林间蓝光/).waitFor();

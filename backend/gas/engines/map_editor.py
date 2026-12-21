@@ -1424,6 +1424,7 @@ def build_write_terrain_voxels_luau(snapshot: dict[str, Any]) -> str:
         "        curOcc = (tonumber(rn[2]) or 0) / 1000\n"
         "        runLeft = tonumber(rn[3]) or 0\n"
         "      end\n"
+        "      if runLeft <= 0 then return \"@@GAS_JSON@@\" .. HttpService:JSONEncode({ok = false, error = \"truncated_rle_runs\"}) .. \"@@END_GAS_JSON@@\" end\n"
         "      mats[x][y][z] = curMat\n"
         "      occs[x][y][z] = curOcc\n"
         "      runLeft = runLeft - 1\n"
@@ -1564,6 +1565,71 @@ def _map_engine_get_catalog(self: MapEditorEngine) -> dict[str, Any]:
     }
 
 
+def _validate_terrain_voxel_snapshot(
+    snap_res: Any,
+    expected_min: list[int],
+    expected_max: list[int],
+    expected_volume: int,
+) -> tuple[bool, str]:
+    """Validate completeness and structural integrity of a ReadVoxels RLE snapshot before sculpting."""
+    if not isinstance(snap_res, dict) or snap_res.get("ok") is not True:
+        return False, str((snap_res or {}).get("error") or "snapshot_not_ok")
+    res_val = snap_res.get("resolution")
+    if res_val is None or int(res_val) != 4:
+        return False, f"invalid_resolution:{res_val}"
+    rmin = snap_res.get("min")
+    rmax = snap_res.get("max")
+    if (
+        not isinstance(rmin, (list, tuple)) or len(rmin) != 3
+        or not isinstance(rmax, (list, tuple)) or len(rmax) != 3
+    ):
+        return False, "missing_region_bounds"
+    try:
+        imin = [int(v) for v in rmin]
+        imax = [int(v) for v in rmax]
+    except (TypeError, ValueError):
+        return False, "invalid_region_bounds"
+    if imin != [int(v) for v in expected_min] or imax != [int(v) for v in expected_max]:
+        return False, "region_bounds_mismatch"
+    sz = snap_res.get("size")
+    if not isinstance(sz, (list, tuple)) or len(sz) != 3:
+        return False, "missing_voxel_size"
+    try:
+        sx, sy, sz_z = int(sz[0]), int(sz[1]), int(sz[2])
+    except (TypeError, ValueError):
+        return False, "invalid_voxel_size"
+    if sx <= 0 or sy <= 0 or sz_z <= 0:
+        return False, "non_positive_voxel_size"
+    exp_size = [max(1, (imax[i] - imin[i]) // 4) for i in range(3)]
+    if [sx, sy, sz_z] != exp_size:
+        return False, f"voxel_size_mismatch:{[sx, sy, sz_z]}!={exp_size}"
+    total_expected = sx * sy * sz_z
+    if total_expected != expected_volume or total_expected > TERRAIN_SNAPSHOT_MAX_VOXELS:
+        return False, f"voxel_volume_mismatch:{total_expected}!={expected_volume}"
+    palette = snap_res.get("palette")
+    if not isinstance(palette, list) or len(palette) == 0 or not all(isinstance(m, str) and m for m in palette):
+        return False, "invalid_palette"
+    runs = snap_res.get("runs")
+    if not isinstance(runs, list) or len(runs) == 0:
+        return False, "empty_rle_runs"
+    total_run_voxels = 0
+    pal_len = len(palette)
+    for rn in runs:
+        if not isinstance(rn, (list, tuple)) or len(rn) != 3:
+            return False, "malformed_rle_run"
+        mat_idx, occ, cnt = rn[0], rn[1], rn[2]
+        if not isinstance(mat_idx, int) or isinstance(mat_idx, bool) or mat_idx < 1 or mat_idx > pal_len:
+            return False, f"material_index_out_of_range:{mat_idx}"
+        if not isinstance(occ, (int, float)) or isinstance(occ, bool) or occ < 0 or occ > 1000:
+            return False, f"invalid_occupancy:{occ}"
+        if not isinstance(cnt, int) or isinstance(cnt, bool) or cnt <= 0:
+            return False, f"invalid_run_count:{cnt}"
+        total_run_voxels += cnt
+    if total_run_voxels != total_expected:
+        return False, f"rle_voxel_count_mismatch:{total_run_voxels}!={total_expected}"
+    return True, ""
+
+
 async def _map_engine_sculpt_terrain(
     self: MapEditorEngine,
     bridge: Any,
@@ -1629,26 +1695,20 @@ async def _map_engine_sculpt_terrain(
                     studio_id=sid,
                     timeout=12.0,
                 )
-                if (
-                    isinstance(snap_res, dict)
-                    and snap_res.get("ok") is True
-                    and isinstance(snap_res.get("runs"), list)
-                    and len(snap_res["runs"]) > 0
-                    and isinstance(snap_res.get("palette"), list)
-                    and len(snap_res["palette"]) > 0
-                ):
+                valid_snap, v_err = _validate_terrain_voxel_snapshot(snap_res, rmin, rmax, voxel_count)
+                if valid_snap:
                     rec["voxelSnapshot"] = {
-                        "min": snap_res.get("min") or rmin,
-                        "max": snap_res.get("max") or rmax,
-                        "size": snap_res.get("size") or [1, 1, 1],
+                        "min": [int(v) for v in snap_res["min"]],
+                        "max": [int(v) for v in snap_res["max"]],
+                        "size": [int(v) for v in snap_res["size"]],
                         "resolution": int(snap_res.get("resolution") or 4),
-                        "palette": snap_res["palette"],
-                        "runs": snap_res["runs"],
+                        "palette": list(snap_res["palette"]),
+                        "runs": list(snap_res["runs"]),
                     }
                     rec["reversible"] = True
                     snap_ok = True
                 else:
-                    snap_err = str((snap_res or {}).get("error") or "empty_or_invalid_voxel_snapshot")
+                    snap_err = v_err or str((snap_res or {}).get("error") or "empty_or_invalid_voxel_snapshot")
             except Exception as exc:
                 snap_err = str(exc) or "snapshot_exception"
             if not snap_ok:

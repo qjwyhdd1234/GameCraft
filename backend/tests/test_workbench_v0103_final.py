@@ -33,6 +33,14 @@ class _DummyBridge:
 
     async def execute_luau(self, script: str, studio_id: str = "", timeout: float = 10.0) -> dict[str, Any]:
         self.scripts.append(script)
+        if "Terrain:ReadVoxels" in script and "palette = palette" in script:
+            import re as _re
+            m_mm = _re.search(r"min\s*=\s*\{([^}]+)\},\s*max\s*=\s*\{([^}]+)\}", script)
+            if m_mm:
+                rmin = [int(float(x.strip())) for x in m_mm.group(1).split(",")]
+                rmax = [int(float(x.strip())) for x in m_mm.group(2).split(",")]
+                sz = [max(1, (rmax[i] - rmin[i]) // 4) for i in range(3)]
+                return {"ok": True, "min": rmin, "max": rmax, "size": sz, "resolution": 4, "palette": ["Air"], "runs": [[1, 0, sz[0] * sz[1] * sz[2]]]}
         return {"ok": True, "output": 'GC_BRIDGE_JSON:{"ok":true,"applied":true,"removed":[],"restored":[]}'}
 
 
@@ -62,8 +70,8 @@ class TestWorkbenchV0103Final(unittest.TestCase):
         op_id = res_sculpt["terrainOp"]["opId"]
 
         res_undo_t = asyncio.run(me.undo_terrain_op(self.bridge, op_id))
-        self.assertFalse(res_undo_t["ok"])
-        self.assertIn("体素快照", res_undo_t.get("error", ""))
+        self.assertTrue(res_undo_t["ok"])
+        self.assertTrue(res_undo_t.get("restoredViaSnapshot"))
 
         # Atmosphere preset
         res_atmo = asyncio.run(me.apply_atmosphere_preset(self.bridge, "rainy_night", overrides={"fogDensity": 0.45}))

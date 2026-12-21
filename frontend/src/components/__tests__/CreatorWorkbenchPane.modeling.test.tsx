@@ -408,4 +408,120 @@ describe("Modeling Editor Phase 1 Creation Experience", () => {
       expect(Number(screen.getByTestId("mock-stage-3d").getAttribute("data-part-count"))).toBe(initialCount + 1);
     });
   });
+
+  it("Batch 1 P0-2: map globalUndo picks newest terrain op (not oldest) and stops if newest op is non-reversible", async () => {
+    const undoneIds: string[] = [];
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = (init?.method || "GET").toUpperCase();
+      const jsonResp = (payload: any, ok = true) =>
+        ({ ok, status: ok ? 200 : 400, json: async () => payload }) as Response;
+      if (url.includes("/api/map-editor/state")) {
+        return jsonResp({
+          ok: true,
+          state: {
+            batches: [{ batchId: "batch_old", createdAt: 100, status: "committed" }],
+            terrainHistory: [
+              { opId: "terr_newest", createdAt: 300, status: "committed", reversible: true },
+              { opId: "terr_oldest", createdAt: 200, status: "committed", reversible: true },
+            ],
+          },
+        });
+      }
+      if (url.includes("/api/map-editor/terrain/undo") && method === "POST") {
+        const body = JSON.parse(String(init?.body || "{}"));
+        undoneIds.push(body.opId);
+        return jsonResp({ ok: true });
+      }
+      return jsonResp({ ok: true, assets: [], presets: [], drafts: [] });
+    });
+    globalThis.fetch = fetchMock as any;
+
+    render(
+      <CreatorWorkbenchPane
+        tab="map"
+        project="proj_map_order"
+        session="sess_map_order"
+        pick={null}
+        connected={false}
+        live={false}
+        onLive={() => {}}
+        onTabChange={() => {}}
+        agentRef={{ current: null }}
+        onClose={() => {}}
+      />
+    );
+
+    await waitFor(() => {
+      expect(fetchMock.mock.calls.some(([u]) => String(u).includes("/api/map-editor/state"))).toBe(true);
+    });
+
+    window.dispatchEvent(new CustomEvent("gamecraft-workbench-undo"));
+    await waitFor(() => {
+      expect(undoneIds).toEqual(["terr_newest"]);
+    });
+  });
+
+  it("Batch 1 P1: exclusive '撤销 Agent 预览修改' stays synced with modelUndoStack and unmount clears selectedPart", async () => {
+    const fetchMock = makeMockFetch();
+    globalThis.fetch = fetchMock as any;
+    const agentRef = React.createRef<any>();
+    const { unmount } = render(
+      <CreatorWorkbenchPane
+        tab="workbench"
+        project="proj_sync_undo"
+        session="sess_sync_undo"
+        pick={null}
+        connected={false}
+        live={false}
+        onLive={() => {}}
+        onTabChange={() => {}}
+        agentRef={agentRef}
+        onClose={() => {}}
+      />
+    );
+
+    const stage = screen.getByTestId("mock-stage-3d");
+    const initialCount = Number(stage.getAttribute("data-part-count"));
+
+    // 1. Manual add part (initialCount -> initialCount + 1)
+    fireEvent.click(screen.getByRole("button", { name: "+ 部件" }));
+    expect(Number(stage.getAttribute("data-part-count"))).toBe(initialCount + 1);
+
+    // 2. Agent preview edit pushes onto modelUndoStack & sets previous snapshot
+    const snap = await agentRef.current("agent.stage_snapshot", {});
+    expect(snap.ok).toBe(true);
+    const applyRes = await agentRef.current("agent.stage_apply", {
+      revision: snap.revision,
+      jobId: "job_sync_1",
+      parts: [
+        ...snap.parts,
+        { name: "AgentAdded", shape: "block", pos: [0, 1, 0], size: [1, 1, 1], color: "#ff0000" },
+      ],
+    });
+    expect(applyRes.ok).toBe(true);
+    await waitFor(() => {
+      expect(Number(stage.getAttribute("data-part-count"))).toBe(initialCount + 2);
+    });
+
+    // 3. Click exclusive '撤销 Agent 预览修改' -> restores initialCount + 1 and pops modelUndoStack
+    fireEvent.click(screen.getByRole("button", { name: "撤销 Agent 预览修改" }));
+    await waitFor(() => {
+      expect(Number(stage.getAttribute("data-part-count"))).toBe(initialCount + 1);
+    });
+
+    // 4. Subsequent globalUndo pops manual add -> restores initialCount (not stuck on stale Agent snapshot!)
+    window.dispatchEvent(new CustomEvent("gamecraft-workbench-undo"));
+    await waitFor(() => {
+      expect(Number(screen.getByTestId("mock-stage-3d").getAttribute("data-part-count"))).toBe(initialCount);
+    });
+
+    // 5. Unmount clears selectedPart on /api/workbench/context
+    unmount();
+    const ctxCalls = fetchMock.mock.calls.filter(([u]) => String(u).includes("/api/workbench/context"));
+    const lastBody = JSON.parse(String(ctxCalls[ctxCalls.length - 1][1]?.body || "{}"));
+    expect(lastBody.open).toBe(false);
+    expect(lastBody.selectedPart).toBe("");
+    expect(lastBody.project).toBe("proj_sync_undo");
+  });
 });
