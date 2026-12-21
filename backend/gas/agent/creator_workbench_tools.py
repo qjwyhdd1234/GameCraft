@@ -7,6 +7,7 @@ from typing import Any
 
 from ..engines.adaptive_builder import AdaptiveBuildManager
 from ..engines.asset_vfx_workbench import AssetWorkbenchManager, VfxWorkbenchManager
+from ..engines.creation_flow import CreationFlowManager
 from ..engines.map_editor import MapEditorEngine, scatter_request
 from ..engines.multi_engine_adapter import MultiEngineCommandRouter, check_engine_capability
 from ..engines.playable_template import PlaytestTuningManager
@@ -40,6 +41,11 @@ CREATOR_WORKBENCH_TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "name": "m4_adaptive_action",
         "description": "M4 creative card, strategy comparison & time-boxed build: upsert_card, evaluate_expansion, compare_strategies, run_build, rollback_run.",
+        "parameters": {"type": "object", "properties": {"action": {"type": "string"}, "payload": {"type": "object"}}, "required": ["action"]},
+    },
+    {
+        "name": "creation_flow_action",
+        "description": "Flexible non-linear creation flow & bidirectional cross-workbench handoff: catalog, state, start_flow, promote_to_map, extract_from_map, writeback_to_map, attach_vfx_sync, bind_concept.",
         "parameters": {"type": "object", "properties": {"action": {"type": "string"}, "payload": {"type": "object"}}, "required": ["action"]},
     },
 ]
@@ -298,6 +304,73 @@ async def execute_creator_workbench_tool(
             if action == "rollback_run":
                 return m4.rollback_to_original(str(payload.get("runId") or ""))
             return {"ok": False, "error": f"unknown m4_adaptive_action: {action}"}
+        if name == "creation_flow_action":
+            cf = workbench_service(CreationFlowManager, data_dir)
+            me = workbench_service(MapEditorEngine, data_dir)
+            aw = workbench_service(AssetWorkbenchManager, data_dir)
+            vw = workbench_service(VfxWorkbenchManager, data_dir)
+            if action == "catalog":
+                return cf.get_catalog()
+            if action == "state":
+                return cf.get_state(str(payload.get("flowId") or ""))
+            if action == "start_flow":
+                return cf.start_flow(
+                    entry_mode=str(payload.get("entryMode") or "direct_3d_map"),
+                    prompt=str(payload.get("prompt") or ""),
+                    domain=str(payload.get("domain") or ""),
+                    recipe=payload.get("recipe"),
+                    seed=payload.get("seed"),
+                    reference_images=payload.get("referenceImages"),
+                )
+            if action == "promote_to_map":
+                return await cf.promote_asset_to_map(
+                    draft_id=str(payload.get("draftId") or ""),
+                    map_editor=me,
+                    asset_wb=aw,
+                    bridge=studio_bridge,
+                    mode=str(payload.get("mode") or "place"),
+                    position=payload.get("position"),
+                    region=payload.get("region"),
+                    max_items=int(payload.get("maxItems", 12)),
+                    min_spacing=float(payload.get("minSpacing", 6.0)),
+                    seed=int(payload.get("seed", 42)),
+                    layer=str(payload.get("layer") or "default"),
+                    recipe=payload.get("recipe"),
+                )
+            if action == "extract_from_map":
+                return cf.extract_map_object_to_workbench(
+                    object_id=str(payload.get("objectId") or ""),
+                    map_editor=me,
+                    asset_wb=aw,
+                )
+            if action == "writeback_to_map":
+                return await cf.writeback_draft_to_map(
+                    draft_id=str(payload.get("draftId") or ""),
+                    map_editor=me,
+                    asset_wb=aw,
+                    bridge=studio_bridge,
+                    scope=str(payload.get("scope") or "single"),
+                    target_object_ids=payload.get("targetObjectIds"),
+                )
+            if action == "attach_vfx_sync":
+                return await cf.attach_vfx_and_sync(
+                    vfx_id=str(payload.get("vfxId") or ""),
+                    draft_id=str(payload.get("draftId") or ""),
+                    socket_name=str(payload.get("socketName") or "Socket_VFX"),
+                    propagate_to_map=bool(payload.get("propagateToMap", True)),
+                    vfx_wb=vw,
+                    asset_wb=aw,
+                    map_editor=me,
+                    bridge=studio_bridge,
+                )
+            if action == "bind_concept":
+                return cf.bind_concept_to_flow(
+                    flow_id=str(payload.get("flowId") or ""),
+                    concept_urls=payload.get("conceptUrls"),
+                    target_draft_id=str(payload.get("targetDraftId") or ""),
+                    target_map_zone=str(payload.get("targetMapZone") or ""),
+                )
+            return {"ok": False, "error": f"unknown creation_flow_action: {action}"}
         return {"ok": False, "error": f"unknown creator workbench tool: {name}"}
     except Exception as exc:
         return {"ok": False, "error": "creator_workbench_tool_error", "detail": str(exc)}

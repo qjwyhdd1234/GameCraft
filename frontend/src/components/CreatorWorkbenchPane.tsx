@@ -41,6 +41,7 @@ export const CreatorWorkbenchPane: React.FC<{
   const [cmdInput, setCmdInput] = useState("");
   const [cmdSending, setCmdSending] = useState(false);
   const [moreOpen, setMoreOpen] = useState(false);
+  const [activeFlowMode, setActiveFlowMode] = useState<string>("direct_3d_map");
 
   const [assets, setAssets] = useState<any[]>([]);
   const [mapState, setMapState] = useState<any>(null);
@@ -500,6 +501,28 @@ export const CreatorWorkbenchPane: React.FC<{
           <button type="button" aria-label="关闭工作台" onClick={onClose}><X size={15} /></button>
         </div>
       </header>
+      <div className="gc-row" style={{ padding: "6px 12px", gap: 6, flexWrap: "wrap", borderBottom: "1px solid var(--border-subtle, rgba(255,255,255,0.08))", alignItems: "center" }} aria-label="非强制线性创作流入口">
+        <span style={{ fontSize: 11, opacity: 0.72 }}>创作入口：</span>
+        {([
+          ["concept_first", "效果图先行", "map"],
+          ["direct_3d_map", "直出 3D 地图", "map"],
+          ["standalone_prop_asset", "单件部件", "workbench"],
+          ["standalone_character", "角色模型", "workbench"],
+          ["local_refinement", "局部精修", "workbench"],
+        ] as const).map(([modeId, label, targetTab]) => (
+          <button
+            key={modeId}
+            type="button"
+            className={activeFlowMode === modeId ? "btn btn-primary sm" : "btn btn-ghost sm"}
+            aria-pressed={activeFlowMode === modeId}
+            onClick={async () => {
+              setActiveFlowMode(modeId);
+              onTabChange(targetTab);
+              await runAction(`切换创作入口：${label}`, () => apiJson("/api/workbench/flow/start", { method: "POST", body: JSON.stringify({ entryMode: modeId }) }));
+            }}
+          >{label}</button>
+        ))}
+      </div>
       {agentJob ? <div role="status" className="gc-notice gc-wb-status"><progress aria-label="制作中" /> {agentJob.stage} · {agentJob.title}</div>
         : statusMsg && <div role="status" className="gc-notice gc-wb-status">{statusMsg}</div>}
       {undoDraft?.revision === draftRevision && <button className="btn btn-ghost sm" onClick={() => {
@@ -738,6 +761,15 @@ export const CreatorWorkbenchPane: React.FC<{
                       <button className="btn btn-ghost sm" disabled={!activeDraftId} onClick={() => runAction("切换版本锁定", () => apiJson(`/api/workbench/assets/${activeDraftId}/versions/lock`, { method: "POST", body: JSON.stringify({ locked: true, reason: "工作台手动保护" }) }))}>版本锁定</button>
                       <button className="btn btn-ghost sm" disabled={!activeDraftId} onClick={() => runAction("校验骨骼与挂点", () => apiJson(`/api/workbench/assets/${activeDraftId}/rig/validate`))}>骨骼校验</button>
                       <button className="btn btn-ghost sm" disabled={!activeDraftId} onClick={() => runAction("导出往返资产包", () => apiJson(`/api/workbench/assets/${activeDraftId}/export`))}>导出往返包</button>
+                      <button className="btn btn-primary sm" disabled={!activeDraftId} onClick={async () => {
+                        await runAction("入库并投放地图", () => apiJson("/api/workbench/flow/promote-to-map", { method: "POST", body: JSON.stringify({ draftId: activeDraftId, mode: "place", position: [0, 0, 0] }) }));
+                      }}>入库投放地图</button>
+                      <button className="btn btn-ghost sm" disabled={!activeDraftId} onClick={async () => {
+                        await runAction("入库并撒播成林", () => apiJson("/api/workbench/flow/promote-to-map", { method: "POST", body: JSON.stringify({ draftId: activeDraftId, mode: "scatter", maxItems: 8, minSpacing: 6 }) }));
+                      }}>撒播进地图</button>
+                      <button className="btn btn-ghost sm" disabled={!activeDraftId} onClick={async () => {
+                        await runAction("精修原位写回地图", () => apiJson("/api/workbench/flow/writeback", { method: "POST", body: JSON.stringify({ draftId: activeDraftId, scope: "single" }) }));
+                      }}>写回地图</button>
                       <button className="btn btn-ghost sm" disabled={!activeDraftId} onClick={async () => {
                         const res = await runAction("资产质量审计", () => apiJson(`/api/workbench/assets/${activeDraftId}/audit`));
                         if (res?.score !== undefined) setAssetAudit(res);

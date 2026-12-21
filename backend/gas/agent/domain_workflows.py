@@ -1734,10 +1734,59 @@ def classify_workflow_domain(
         "autoDetected": True,
         "topScore": round(float(top_score), 3),
         "skipWorkflowPrompt": skip_workflow_prompt,
+        "creationEntryMode": classify_creation_entry_mode(
+            user_text,
+            top_domain,
+            has_reference=has_reference,
+            has_picks=has_picks,
+        ),
         "reason": "闲聊或无明确工种信号，已跳过重型工作流注入" if skip_workflow_prompt else f"自动识别为 {meta['icon']} {meta['label']}{sub_hint}",
         "secondaryDomains": secondary,
         "negativeConstraints": neg_constraints,
     }
+
+
+_DIRECT_3D_SKIP_CONCEPT_RE = re.compile(
+    r"(?:不用|不要|跳过|免|别先|不需要|省去).{0,8}(?:效果图|示意图|概念图|三视图|画图|2d图)"
+    r"|(?:直接|先直接|马上|立刻).{0,6}(?:出|做|建|搭|生成|看|来)(?:一个|个|张|棵|栋|套)?(?:3d|三维|白模|地图|场景|树|建筑|道具|模型|角色)"
+    r"|先(?:做|搭|建|出)(?:一个|个|张)?(?:3d|地图|场景|白模|模型|树|建筑|角色).{0,8}(?:看看|看一下|预览)"
+    r"|(?:skip|no|without)\s+(?:concept|2d|reference)\s*(?:art|image)?"
+    r"|direct\s+3d",
+    re.I,
+)
+
+_LOCAL_REFINEMENT_RE = re.compile(
+    r"(?:拉进|导入|抽到|送进).{0,6}(?:建模|工作台|精修)"
+    r"|(?:原位写回|写回地图|局部改造|局部精修|换树种|换材质|改这棵|改这个|选中这个|把这[个棵栋盏])",
+    re.I,
+)
+
+
+def classify_creation_entry_mode(
+    user_text: str,
+    domain: str,
+    *,
+    has_reference: bool = False,
+    has_picks: bool = False,
+    wants_concept_art: bool = False,
+    is_minor_tweak: bool = False,
+) -> str:
+    """Classify which of the 5 non-linear creation flow entry points the turn enters from."""
+    txt = (user_text or "").strip()
+    if wants_concept_art:
+        return "concept_first"
+    if is_minor_tweak or (has_picks and _LOCAL_REFINEMENT_RE.search(txt)) or _LOCAL_REFINEMENT_RE.search(txt):
+        return "local_refinement"
+    direct_3d = bool(_DIRECT_3D_SKIP_CONCEPT_RE.search(txt))
+    if domain == "map_level":
+        return "direct_3d_map" if (direct_3d or has_reference) else "concept_first"
+    if domain == "scene_prop_foliage":
+        return "standalone_prop_asset"
+    if domain == "character_outfit":
+        return "standalone_character"
+    if has_picks:
+        return "local_refinement"
+    return "direct_3d_map" if direct_3d else "concept_first"
 
 
 def _should_insert_stage_0(
@@ -1749,14 +1798,23 @@ def _should_insert_stage_0(
     wants_concept_art: bool = False,
     wants_angle_expand: bool = False,
     is_minor_tweak: bool = False,
+    has_picks: bool = False,
 ) -> tuple[bool, str]:
-    """Decide whether Stage 0 (native multi-angle concept art generation/expansion + user lock) is required."""
+    """Decide whether Stage 0 (native multi-angle concept art generation/expansion + user lock) is required.
+
+    Supports non-linear creation flows: explicit direct-3D requests or local refinement bypass Stage 0.
+    """
     if wants_concept_art:
         if wants_angle_expand and has_reference:
             return True, "expand_angles"
         return True, "generate_fresh"
     if is_minor_tweak:
         return False, ""
+    txt = user_text or ""
+    if _DIRECT_3D_SKIP_CONCEPT_RE.search(txt):
+        return False, "direct_3d_bypass"
+    if _LOCAL_REFINEMENT_RE.search(txt) or (has_picks and domain in ("map_level", "scene_prop_foliage", "character_outfit")):
+        return False, "local_refinement_bypass"
     if domain in ("character_outfit", "scene_prop_foliage"):
         if not has_reference:
             return True, "missing_ref"
@@ -1766,7 +1824,7 @@ def _should_insert_stage_0(
             return True, "missing_ref"
         return False, ""
     if domain == "ui_hud":
-        if not has_reference and _BIG_SYSTEM_RE.search(user_text or ""):
+        if not has_reference and _BIG_SYSTEM_RE.search(txt):
             return True, "missing_ui_ref"
         return False, ""
     return False, ""
@@ -1841,6 +1899,7 @@ def build_domain_stage_plan(
         wants_concept_art=w_gen,
         wants_angle_expand=w_exp,
         is_minor_tweak=m_twk,
+        has_picks=has_picks,
     )
     if need_s0:
         stages.append(_build_stage_0_def(dom, sub, s0_reason))
@@ -2329,9 +2388,18 @@ def build_domain_workflow_prompt(
         "design_orchestration": "本轮走【方案定调与跨领域总控流】：先按工种拆分清晰子任务、锁定跨资产风格/明度基准并调 `ask_user` 让用户拍板，再按域分流或派发隔离 Worker 并行联调交付。",
     }
 
+    entry_mode = str(domain_info.get("creationEntryMode") or classify_creation_entry_mode(user_text, dom))
+    entry_hints = {
+        "concept_first": "效果图先行（可选，拍板后再建图/建模）",
+        "direct_3d_map": "免示意图直出 3D 地图（已跳过 Stage 0 硬门禁，直接出可看可改 3D 初版场景）",
+        "standalone_prop_asset": "单件部件独立切入（可先独立做单件 3D，完成后用 `creation_flow_action(action='promote_to_map')` 入库并投放/撒播进地图）",
+        "standalone_character": "角色/生物独立切入（独立建模型与挂点，可随时入库并投放任意地图）",
+        "local_refinement": "地图局部精修（用 `creation_flow_action(action='extract_from_map')` 拉进工作台精修，再用 `writeback_to_map` 原位写回）",
+    }
     lines: list[str] = [
         f"=== 【本轮智能工作流路由：{meta['icon']} {meta['label']}（{dom}{('/' + sub) if sub else ''}）】 ===",
         f"- 路由说明：{domain_info.get('reason') or meta['desc']}",
+        f"- 非强制线性创作流入口（`{entry_mode}`）：{entry_hints.get(entry_mode, '')}",
         f"- 工种边界铁律：{boundary_notes.get(dom, meta['desc'])}",
         format_tool_calling_directive(profile, dom),
     ]

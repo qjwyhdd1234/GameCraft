@@ -4118,8 +4118,10 @@ def create_app(
 
 
     from .engines.asset_vfx_workbench import AssetWorkbenchManager, VfxWorkbenchManager
+    from .engines.creation_flow import CreationFlowManager
     asset_workbench = workbench_service(AssetWorkbenchManager, _MAP_DATA_DIR)
     vfx_workbench = workbench_service(VfxWorkbenchManager, _MAP_DATA_DIR)
+    creation_flow = workbench_service(CreationFlowManager, _MAP_DATA_DIR)
 
     @app.post("/api/workbench/context")
     async def api_workbench_context(payload: dict[str, Any]):
@@ -4388,6 +4390,76 @@ def create_app(
     @app.get("/api/workbench/vfx/{vfx_id}/audit")
     async def api_workbench_vfx_audit(vfx_id: str, platform: str = "mobile"):
         return vfx_workbench.audit_vfx_budget(vfx_id, target_platform=platform)
+
+    @app.get("/api/workbench/flow/state")
+    async def api_workbench_flow_state(flow_id: str = ""):
+        return creation_flow.get_state(flow_id)
+
+    @app.post("/api/workbench/flow/start")
+    async def api_workbench_flow_start(payload: dict[str, Any]):
+        return creation_flow.start_flow(
+            entry_mode=str(payload.get("entryMode") or "direct_3d_map"),
+            prompt=str(payload.get("prompt") or ""),
+            domain=str(payload.get("domain") or ""),
+            recipe=payload.get("recipe"),
+            seed=payload.get("seed"),
+            reference_images=payload.get("referenceImages"),
+        )
+
+    @app.post("/api/workbench/flow/promote-to-map")
+    async def api_workbench_flow_promote_to_map(payload: dict[str, Any]):
+        try:
+            max_items = int(payload.get("maxItems", 12))
+            min_spacing = float(payload.get("minSpacing", 6.0))
+            seed = int(payload.get("seed", 42))
+        except (TypeError, ValueError):
+            return JSONResponse({"ok": False, "error": "invalid numeric field in promote-to-map payload"}, status_code=400)
+        return await creation_flow.promote_asset_to_map(
+            draft_id=str(payload.get("draftId") or ""),
+            map_editor=map_editor,
+            asset_wb=asset_workbench,
+            bridge=studio_bridge if studio_bridge.has_live_connection() else None,
+            mode=str(payload.get("mode") or "place"),
+            position=payload.get("position"),
+            region=payload.get("region"),
+            max_items=max_items,
+            min_spacing=min_spacing,
+            seed=seed,
+            layer=str(payload.get("layer") or "default"),
+            recipe=payload.get("recipe"),
+        )
+
+    @app.post("/api/workbench/flow/extract-from-map")
+    async def api_workbench_flow_extract_from_map(payload: dict[str, Any]):
+        return creation_flow.extract_map_object_to_workbench(
+            object_id=str(payload.get("objectId") or ""),
+            map_editor=map_editor,
+            asset_wb=asset_workbench,
+        )
+
+    @app.post("/api/workbench/flow/writeback")
+    async def api_workbench_flow_writeback(payload: dict[str, Any]):
+        return await creation_flow.writeback_draft_to_map(
+            draft_id=str(payload.get("draftId") or ""),
+            map_editor=map_editor,
+            asset_wb=asset_workbench,
+            bridge=studio_bridge if studio_bridge.has_live_connection() else None,
+            scope=str(payload.get("scope") or "single"),
+            target_object_ids=payload.get("targetObjectIds"),
+        )
+
+    @app.post("/api/workbench/flow/attach-vfx")
+    async def api_workbench_flow_attach_vfx(payload: dict[str, Any]):
+        return await creation_flow.attach_vfx_and_sync(
+            vfx_id=str(payload.get("vfxId") or ""),
+            draft_id=str(payload.get("draftId") or ""),
+            socket_name=str(payload.get("socketName") or "Socket_VFX"),
+            propagate_to_map=bool(payload.get("propagateToMap", True)),
+            vfx_wb=vfx_workbench,
+            asset_wb=asset_workbench,
+            map_editor=map_editor,
+            bridge=studio_bridge if studio_bridge.has_live_connection() else None,
+        )
 
     @app.post("/api/workbench/assets/apply-stage-parts")
     async def api_workbench_apply_stage_parts(payload: dict[str, Any]):
