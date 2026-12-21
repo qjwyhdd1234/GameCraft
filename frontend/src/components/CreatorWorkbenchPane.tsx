@@ -531,8 +531,13 @@ export const CreatorWorkbenchPane: React.FC<{
   useEffect(() => {
     void refreshAll();
     const upd = () => { if (tab === "map") void refreshAll(); };
+    const onWbUndo = () => { commandHandlersRef.current.globalUndo?.(); };
     window.addEventListener("gamecraft-map-updated", upd);
-    return () => window.removeEventListener("gamecraft-map-updated", upd);
+    window.addEventListener("gamecraft-workbench-undo", onWbUndo);
+    return () => {
+      window.removeEventListener("gamecraft-map-updated", upd);
+      window.removeEventListener("gamecraft-workbench-undo", onWbUndo);
+    };
   }, [refreshAll, project, tab]);
 
   const buildWbContext = useCallback((frameB64?: string) => {
@@ -844,6 +849,41 @@ export const CreatorWorkbenchPane: React.FC<{
   const batches = (mapState?.batches ?? []).filter((b: any) => !b.meta?.projectId || b.meta.projectId === project);
   const recentBatch = batches[0];
   const undoBatch = batches.find((b: any) => b.status === "committed");
+  commandHandlersRef.current.globalUndo = () => {
+    if (undoDraft && undoDraft.revision === draftRevision) {
+      undoDraft.restore();
+      setUndoDraft(undefined);
+      setStatusMsg("已撤销上一步预览修改");
+      return;
+    }
+    if (tab === "workbench" && modelUndoStack.length > 0) {
+      undoModelEdit();
+      return;
+    }
+    if (tab === "map") {
+      if (undoBatch) {
+        void runAction("整批撤销", () =>
+          apiJson("/api/map-editor/undo", {
+            method: "POST",
+            body: JSON.stringify({ batchId: undoBatch.batchId || "", projectId: project }),
+          }),
+        );
+      } else {
+        void runAction("撤销地形操作", () =>
+          apiJson("/api/map-editor/terrain/undo", {
+            method: "POST",
+            body: JSON.stringify({}),
+          }),
+        );
+      }
+      return;
+    }
+    if (modelUndoStack.length > 0) {
+      undoModelEdit();
+      return;
+    }
+    setStatusMsg("当前工作台没有可撤销的操作");
+  };
   const isStageTab = STAGE_TABS.includes(tab);
   const moreTabs: [WorkbenchTab, string][] = [["playable", "可玩样板"], ["multi", "多引擎"], ["m4", "M4 创意卡"]];
 

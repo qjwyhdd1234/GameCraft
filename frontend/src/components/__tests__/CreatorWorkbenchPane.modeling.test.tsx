@@ -324,4 +324,35 @@ describe("Modeling Editor Phase 1 Creation Experience", () => {
       expect(lastBody.selectedPart.shape).toBe("wedge");
     });
   });
+
+  it("handles global gamecraft-workbench-undo event directly on active modeling undo stack", async () => {
+    const baseProps = {
+      tab: "workbench" as const,
+      project: "proj_undo",
+      session: "sess_undo",
+      pick: null,
+      connected: false,
+      live: false,
+      onLive: () => {},
+      agentRef: { current: null },
+      onTabChange: () => {},
+      onClose: () => {},
+    };
+    const { rerender } = render(<CreatorWorkbenchPane {...baseProps} />);
+
+    // Add a part via commandEvent so modelUndoStack has an entry
+    rerender(
+      <CreatorWorkbenchPane
+        {...baseProps}
+        commandEvent={{ seq: 1, action: "model_add_part", payload: { shape: "block" } }}
+      />
+    );
+
+    // Dispatch global event (same event emitted by ChatPane / DynamicIsland one-click undo)
+    window.dispatchEvent(new CustomEvent("gamecraft-workbench-undo"));
+
+    await waitFor(() => {
+      expect(screen.getByText(/已撤销上一步建模操作/)).toBeTruthy();
+    });
+  });
 });
