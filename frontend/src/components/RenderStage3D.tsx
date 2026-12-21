@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
+import { TransformControls } from "three/examples/jsm/controls/TransformControls.js";
 
 export interface StagePart {
   name: string;
@@ -117,6 +118,7 @@ export const RenderStage3D: React.FC<{
   sockets?: StageSocket[];
   selectedPartName?: string;
   onSelectPart?: (name: string) => void;
+  onTransformPart?: (name: string, patch: { pos: [number, number, number]; size: [number, number, number]; rot: [number, number, number] }) => void;
   onFrameCaptured?: (jpegDataUrl: string) => void;
   scaleVec?: [number, number, number];
   tintHex?: string;
@@ -125,7 +127,7 @@ export const RenderStage3D: React.FC<{
   jumpTrigger?: number;
   stageCommand?: { seq: number; action: string; payload: Record<string, any> } | null;
 }> = ({
-  mode, title, parts, sockets = [], selectedPartName, onSelectPart, onFrameCaptured, onRendered,
+  mode, title, parts, sockets = [], selectedPartName, onSelectPart, onTransformPart, onFrameCaptured, onRendered,
   scaleVec = [1, 1, 1], tintHex, vfx, entity, jumpTrigger = 0, stageCommand,
 }) => {
   const hostRef = useRef<HTMLDivElement | null>(null);
@@ -134,10 +136,28 @@ export const RenderStage3D: React.FC<{
   const subjectRef = useRef<THREE.Group | null>(null);
   const [wireframe, setWireframe] = useState(false);
   const [showSockets, setShowSockets] = useState(true);
+  const [gizmoMode, setGizmoMode] = useState<"translate" | "rotate" | "scale" | "off">("translate");
   const [walkTest, setWalkTest] = useState(true);
   const jumpStartRef = useRef<number>(0);
   const onFrameCapturedRef = useRef(onFrameCaptured);
   onFrameCapturedRef.current = onFrameCaptured;
+  const onTransformPartRef = useRef(onTransformPart);
+  onTransformPartRef.current = onTransformPart;
+
+  useEffect(() => {
+    if (mode !== "modeling") return;
+    const onKeyDown = (ev: KeyboardEvent) => {
+      const tag = (ev.target as HTMLElement | null)?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || ev.metaKey || ev.ctrlKey || ev.altKey) return;
+      const k = ev.key.toLowerCase();
+      if (k === "w") setGizmoMode("translate");
+      else if (k === "e") setGizmoMode("rotate");
+      else if (k === "r") setGizmoMode("scale");
+      else if (k === "escape") setGizmoMode("off");
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [mode]);
 
   const fitCamera = () => {
     const cam = camRef.current, ctrl = ctrlRef.current, group = subjectRef.current;
@@ -175,6 +195,9 @@ export const RenderStage3D: React.FC<{
       setWireframe((prev) => (typeof payload.value === "boolean" ? payload.value : !prev));
     } else if (action === "sockets") {
       setShowSockets((prev) => (typeof payload.value === "boolean" ? payload.value : !prev));
+    } else if (action === "gizmo") {
+      const m = payload.mode;
+      if (m === "translate" || m === "rotate" || m === "scale" || m === "off") setGizmoMode(m);
     } else if (action === "entity_jump") {
       jumpStartRef.current = performance.now();
     }
@@ -335,9 +358,42 @@ export const RenderStage3D: React.FC<{
       scene.add(ruler);
     }
 
+    let transformControls: TransformControls | null = null;
+    let transformHelper: THREE.Object3D | null = null;
+    if (mode === "modeling" && gizmoMode !== "off" && selectedPartName) {
+      const selectedMesh = meshes.find((m) => m.name === selectedPartName);
+      if (selectedMesh) {
+        const tc = new TransformControls(camera, renderer.domElement);
+        tc.setMode(gizmoMode);
+        tc.setSize(0.85);
+        tc.attach(selectedMesh);
+        const helper = tc.getHelper();
+        scene.add(helper);
+        tc.addEventListener("dragging-changed", (ev: any) => {
+          const dragging = Boolean(ev?.value);
+          controls.enabled = !dragging;
+          if (!dragging && onTransformPartRef.current) {
+            const r2 = (n: number) => Number(n.toFixed(2));
+            onTransformPartRef.current(selectedPartName, {
+              pos: [r2(selectedMesh.position.x), r2(selectedMesh.position.y), r2(selectedMesh.position.z)],
+              size: [
+                Math.max(0.05, r2(Math.abs(selectedMesh.scale.x))),
+                Math.max(0.05, r2(Math.abs(selectedMesh.scale.y))),
+                Math.max(0.05, r2(Math.abs(selectedMesh.scale.z))),
+              ],
+              rot: [r2(selectedMesh.rotation.x), r2(selectedMesh.rotation.y), r2(selectedMesh.rotation.z)],
+            });
+          }
+        });
+        transformControls = tc;
+        transformHelper = helper;
+      }
+    }
+
     const raycaster = new THREE.Raycaster();
     const onPointerDown = (ev: PointerEvent) => {
       if (!onSelectPart || !meshes.length) return;
+      if (transformControls && (transformControls.dragging || transformControls.axis)) return;
       const rect = renderer.domElement.getBoundingClientRect();
       const ndc = new THREE.Vector2(((ev.clientX - rect.left) / rect.width) * 2 - 1, -((ev.clientY - rect.top) / rect.height) * 2 + 1);
       raycaster.setFromCamera(ndc, camera);
@@ -411,6 +467,11 @@ export const RenderStage3D: React.FC<{
     return () => {
       cancelAnimationFrame(raf); ro.disconnect();
       renderer.domElement.removeEventListener("pointerdown", onPointerDown);
+      if (transformControls) {
+        transformControls.detach();
+        if (transformHelper) scene.remove(transformHelper);
+        transformControls.dispose();
+      }
       scene.traverse((obj) => {
         const mesh = obj as THREE.Mesh;
         if (mesh.geometry && typeof mesh.geometry.dispose === "function") {
@@ -432,7 +493,7 @@ export const RenderStage3D: React.FC<{
         renderer.domElement.parentNode.removeChild(renderer.domElement);
       }
     };
-  }, [mode, parts, sockets, selectedPartName, scaleVec[0], scaleVec[1], scaleVec[2], tintHex, wireframe, showSockets, walkTest, vfx, entity]);
+  }, [mode, parts, sockets, selectedPartName, scaleVec[0], scaleVec[1], scaleVec[2], tintHex, wireframe, showSockets, gizmoMode, walkTest, vfx, entity]);
 
   const modelingStats = React.useMemo(() => {
     if (mode !== "modeling") return null;
@@ -465,8 +526,15 @@ export const RenderStage3D: React.FC<{
           <button type="button" onClick={() => setView("side")}>侧视</button>
           <button type="button" onClick={() => setView("top")}>顶视</button>
           <button type="button" onClick={fitCamera} title="根据当前模型包围盒自动居中适配镜头">适配</button>
-          {mode === "modeling" && <button type="button" aria-pressed={wireframe} onClick={() => setWireframe((v) => !v)}>线框</button>}
-          {mode === "modeling" && <button type="button" aria-pressed={showSockets} onClick={() => setShowSockets((v) => !v)}>挂点</button>}
+          {mode === "modeling" && (
+            <>
+              <button type="button" aria-pressed={gizmoMode === "translate"} onClick={() => setGizmoMode((m) => (m === "translate" ? "off" : "translate"))} title="移动操柄 (W)">移动</button>
+              <button type="button" aria-pressed={gizmoMode === "rotate"} onClick={() => setGizmoMode((m) => (m === "rotate" ? "off" : "rotate"))} title="旋转操柄 (E)">旋转</button>
+              <button type="button" aria-pressed={gizmoMode === "scale"} onClick={() => setGizmoMode((m) => (m === "scale" ? "off" : "scale"))} title="缩放操柄 (R)">缩放</button>
+              <button type="button" aria-pressed={wireframe} onClick={() => setWireframe((v) => !v)}>线框</button>
+              <button type="button" aria-pressed={showSockets} onClick={() => setShowSockets((v) => !v)}>挂点</button>
+            </>
+          )}
           {mode === "entity" && <button type="button" aria-pressed={walkTest} onClick={() => setWalkTest((v) => !v)}>{walkTest ? "暂停步伐" : "步伐试测"}</button>}
         </div>
       </div>

@@ -20,8 +20,28 @@ vi.mock("../RenderStage3D", async () => {
       }, [props.parts]);
       return React.createElement(
         "div",
-        { "data-testid": "mock-stage-3d", "data-part-count": String((props.parts || []).length) },
-        props.title || "stage"
+        {
+          "data-testid": "mock-stage-3d",
+          "data-part-count": String((props.parts || []).length),
+          "data-first-color": String(props.parts?.[0]?.color || ""),
+        },
+        props.title || "stage",
+        props.onTransformPart && props.selectedPartName
+          ? React.createElement(
+              "button",
+              {
+                type: "button",
+                "data-testid": "mock-gizmo-drag",
+                onClick: () =>
+                  props.onTransformPart(props.selectedPartName, {
+                    pos: [3.5, 2.0, -1.5],
+                    size: [1.5, 2.5, 1.5],
+                    rot: [0, 0.78, 0],
+                  }),
+              },
+              "模拟Gizmo拖拽"
+            )
+          : null
       );
     },
   };
@@ -174,5 +194,54 @@ describe("Modeling Editor Phase 1 Creation Experience", () => {
     expect(estimatePartTriangles({ name: "W", shape: "wedge", pos: [0, 0, 0], size: [1, 1, 1], color: "#fff" })).toBe(8);
     expect(estimatePartTriangles({ name: "B", shape: "block", pos: [0, 0, 0], size: [1, 1, 1], color: "#fff" })).toBe(12);
     expect(estimatePartTriangles({ name: "S", shape: "ball", pos: [0, 0, 0], size: [1, 1, 1], color: "#fff" })).toBe(704);
+  });
+
+  it("Phase 2: supports 3D Gizmo drag transform with undo and non-tree parametric prop presets + palettes", () => {
+    const agentRef = React.createRef<any>();
+    render(
+      <CreatorWorkbenchPane
+        tab="workbench"
+        project="proj-model-p2"
+        session="sess-m4"
+        pick={null}
+        connected={false}
+        live={false}
+        onLive={() => {}}
+        onTabChange={() => {}}
+        agentRef={agentRef}
+        onClose={() => {}}
+      />
+    );
+
+    const stage = screen.getByTestId("mock-stage-3d");
+
+    // 1. Switch to parametric cabin prop preset -> 8 parts + 2 sockets
+    fireEvent.click(screen.getByRole("button", { name: "营地木屋" }));
+    expect(Number(stage.getAttribute("data-part-count"))).toBe(8);
+    expect(screen.getByText(/挂点 \(2\)/)).toBeTruthy();
+
+    // 2. Switch to parametric fence preset -> 4 segments = 5 posts + 2 rails = 7 parts
+    fireEvent.click(screen.getByRole("button", { name: "木栅栏" }));
+    expect(Number(stage.getAttribute("data-part-count"))).toBe(7);
+
+    // Adjust segments slider from 4 to 6 -> 7 posts + 2 rails = 9 parts
+    fireEvent.change(screen.getByLabelText("木栅栏-节数"), { target: { value: "6" } });
+    expect(Number(stage.getAttribute("data-part-count"))).toBe(9);
+
+    // 3. Apply one-click cyber_neon palette and verify color updates & undo restores it
+    const beforeColor = stage.getAttribute("data-first-color");
+    fireEvent.click(screen.getByRole("button", { name: "赛博霓虹" }));
+    expect(stage.getAttribute("data-first-color")).toBe("#1e293b");
+    fireEvent.click(screen.getByRole("button", { name: "撤销" }));
+    expect(stage.getAttribute("data-first-color")).toBe(beforeColor);
+
+    // 4. Select Post_1 and simulate 3D Gizmo drag -> updates pos/size & supports undo
+    fireEvent.click(screen.getByRole("button", { name: /Post_1/ }));
+    fireEvent.click(screen.getByTestId("mock-gizmo-drag"));
+    expect((screen.getByLabelText("部件位置X") as HTMLInputElement).value).toBe("3.5");
+    expect((screen.getByLabelText("部件尺寸H") as HTMLInputElement).value).toBe("2.5");
+
+    fireEvent.click(screen.getByRole("button", { name: "撤销" }));
+    expect((screen.getByLabelText("部件位置X") as HTMLInputElement).value).not.toBe("3.5");
   });
 });

@@ -3,6 +3,7 @@ import { flushSync } from "react-dom";
 import { Boxes, ChevronDown, Keyboard, Layers, Map as MapIcon, PanelLeft, Play, Pause, RefreshCw, Send, Sparkles, UserRound, X } from "lucide-react";
 import { EntityInspector, type DraftPreview } from "./EntityInspector";
 import { DEMO_LANTERN_PARTS, DEMO_TREE_PARTS, RenderStage3D, type EntityStageState, type StagePart, type StageSocket, type VfxStageState } from "./RenderStage3D";
+import { COLOR_PALETTES, PROP_PRESETS, applyColorPaletteToParts, generateParametricProp, type PaletteId, type PropPresetId } from "./parametricProps";
 
 export type WorkbenchTab = "entity" | "map" | "playable" | "workbench" | "vfx" | "multi" | "m4";
 export type EditingSource = "demo" | "draft" | "studio" | "library";
@@ -103,6 +104,8 @@ export const CreatorWorkbenchPane: React.FC<{
   const [modelUndoStack, setModelUndoStack] = useState<Array<{ parts: StagePart[]; sockets: StageSocket[]; selected: string }>>([]);
   const [modelRedoStack, setModelRedoStack] = useState<Array<{ parts: StagePart[]; sockets: StageSocket[]; selected: string }>>([]);
   const [newPartShape, setNewPartShape] = useState<"block" | "ball" | "cylinder" | "cone" | "wedge">("block");
+  const [activePropPreset, setActivePropPreset] = useState<PropPresetId | "">("");
+  const [propParams, setPropParams] = useState<Record<string, number>>({});
   const [loadingModel, setLoadingModel] = useState(false);
   const [treeUpdating, setTreeUpdating] = useState(false);
   const [mapCatalog, setMapCatalog] = useState<any>(null);
@@ -738,6 +741,40 @@ export const CreatorWorkbenchPane: React.FC<{
     commitStageEdit(stageParts, { sockets: nextSockets, status: `已移除挂点「${name}」` });
   };
 
+  const handleTransformPart = (
+    name: string,
+    patch: { pos: [number, number, number]; size: [number, number, number]; rot: [number, number, number] }
+  ) => {
+    const next = stageParts.map((p) => (p.name === name ? { ...p, ...patch } : p));
+    commitStageEdit(next, { status: `已通过 3D 操柄调整部件「${name}」` });
+  };
+
+  const handleApplyPropPreset = (presetId: PropPresetId, nextParams?: Record<string, number>) => {
+    const meta = PROP_PRESETS.find((p) => p.id === presetId) || PROP_PRESETS[0];
+    const merged = nextParams ? { ...meta.defaults, ...nextParams } : { ...meta.defaults };
+    const built = generateParametricProp(presetId, merged);
+    bumpEditingContext({ source: "demo", activeDraftId: null, draftVersionId: null, targetObjectId: null });
+    setLoadedTarget(null);
+    setLoadError("");
+    setTreeDraftId("");
+    setPrevious(null);
+    setTargetIds("");
+    setScaleXYZ([1, 1, 1]);
+    setTintHex("");
+    setActivePropPreset(presetId);
+    setPropParams(merged);
+    setSelectedModelSubcat(built.category);
+    setStageTitle(built.title);
+    commitStageEdit(built.parts, { sockets: built.sockets, selected: "", status: `已生成${built.title}（${built.parts.length} 部件）` });
+  };
+
+  const handleApplyPalette = (paletteId: PaletteId) => {
+    const pal = COLOR_PALETTES.find((c) => c.id === paletteId);
+    if (!pal) return;
+    const next = applyColorPaletteToParts(stageParts, paletteId);
+    commitStageEdit(next, { status: `已应用配色板：${pal.label}` });
+  };
+
   const batches = (mapState?.batches ?? []).filter((b: any) => !b.meta?.projectId || b.meta.projectId === project);
   const recentBatch = batches[0];
   const undoBatch = batches.find((b: any) => b.status === "committed");
@@ -1020,10 +1057,61 @@ export const CreatorWorkbenchPane: React.FC<{
               setStageParts(previous.before); setSelectedPartName(previous.selection); setTintHex(previous.tint);
               setPrevious(null); setStatusMsg("已撤销上次 Agent 预览修改");
             }}>撤销 Agent 预览修改</button>}
-            <RenderStage3D mode="modeling" title={loadedTarget ? `${loadedTarget.name} (${stageParts.length} 部件)` : stageTitle} parts={stageParts} sockets={stageSockets} selectedPartName={selectedPartName} onSelectPart={setSelectedPartName} scaleVec={scaleXYZ} tintHex={tintHex || undefined} stageCommand={commandEvent} onFrameCaptured={handleStageFrame} onRendered={parts => { rendered.current = parts; }} />
+            <RenderStage3D mode="modeling" title={loadedTarget ? `${loadedTarget.name} (${stageParts.length} 部件)` : stageTitle} parts={stageParts} sockets={stageSockets} selectedPartName={selectedPartName} onSelectPart={setSelectedPartName} onTransformPart={handleTransformPart} scaleVec={scaleXYZ} tintHex={tintHex || undefined} stageCommand={commandEvent} onFrameCaptured={handleStageFrame} onRendered={parts => { rendered.current = parts; }} />
           </section>
           {showManualPanels && (
             <section className="gc-panel-col">
+              <h4>参数化道具预设 &amp; 一键配色</h4>
+              <div className="gc-row" style={{ flexWrap: "wrap", gap: 4, marginBottom: 6 }} aria-label="参数化道具预设">
+                {PROP_PRESETS.map((preset) => (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    className={activePropPreset === preset.id ? "btn btn-primary sm" : "btn btn-ghost sm"}
+                    aria-pressed={activePropPreset === preset.id}
+                    onClick={() => handleApplyPropPreset(preset.id)}
+                  >{preset.label}</button>
+                ))}
+              </div>
+              {activePropPreset && (() => {
+                const meta = PROP_PRESETS.find((p) => p.id === activePropPreset);
+                if (!meta) return null;
+                return (
+                  <div style={{ marginBottom: 8 }} aria-label="参数化道具滑块">
+                    {meta.params.map((def) => {
+                      const val = propParams[def.key] ?? meta.defaults[def.key];
+                      return (
+                        <label key={def.key} className="gc-slider-row">
+                          <span>{def.label} ({def.step < 1 ? Number(val).toFixed(def.step < 0.1 ? 2 : 1) : Math.round(val)}{def.unit || ""})</span>
+                          <input
+                            aria-label={`${meta.label}-${def.label}`}
+                            type="range"
+                            min={def.min}
+                            max={def.max}
+                            step={def.step}
+                            value={val}
+                            onChange={(e) => {
+                              const next = { ...propParams, [def.key]: Number(e.target.value) };
+                              handleApplyPropPreset(activePropPreset, next);
+                            }}
+                          />
+                        </label>
+                      );
+                    })}
+                  </div>
+                );
+              })()}
+              <div className="gc-row" style={{ flexWrap: "wrap", gap: 4, marginBottom: 10 }} aria-label="一键配色板">
+                <span style={{ fontSize: 11, opacity: 0.75, alignSelf: "center" }}>配色：</span>
+                {COLOR_PALETTES.map((pal) => (
+                  <button
+                    key={pal.id}
+                    type="button"
+                    className="btn btn-ghost sm"
+                    onClick={() => handleApplyPalette(pal.id)}
+                  >{pal.label}</button>
+                ))}
+              </div>
               <h4>参数化树木调参（原生建模 · 5级LOD · 语音）</h4>
               <div className="gc-row" style={{ flexWrap: "wrap", gap: 4, marginBottom: 6 }}>
                 {treePresets.map(({ id: spId, label: spLabel }) => (
