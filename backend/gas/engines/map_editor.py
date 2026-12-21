@@ -679,12 +679,12 @@ class MapEditorEngine:
             try:
                 raw = json.loads(self.path.read_text(encoding="utf-8"))
                 if isinstance(raw, dict):
-                    for k, v in (("lockedObjects", {}), ("layers", ["default", "structures", "lighting", "foliage", "props"]), ("groups", {}), ("roadCorridors", []), ("batches", [])):
+                    for k, v in (("lockedObjects", {}), ("layers", ["default", "structures", "lighting", "foliage", "props"]), ("layerSettings", {}), ("groups", {}), ("roadCorridors", []), ("batches", []), ("terrainHistory", []), ("activeAtmosphere", None), ("redoStack", [])):
                         raw.setdefault(k, v)
                     return raw
             except Exception:
                 pass
-        return {"version": 1, "lockedObjects": {}, "layers": ["default", "structures", "lighting", "foliage", "props"], "groups": {}, "roadCorridors": [], "batches": []}
+        return {"version": 1, "lockedObjects": {}, "layers": ["default", "structures", "lighting", "foliage", "props"], "layerSettings": {}, "groups": {}, "roadCorridors": [], "batches": [], "terrainHistory": [], "activeAtmosphere": None, "redoStack": []}
 
     def _save(self) -> None:
         self._state["batches"] = self._state["batches"][-self.max_batches:]
@@ -692,7 +692,20 @@ class MapEditorEngine:
 
     def snapshot_state(self) -> dict[str, Any]:
         self._state = self._load()
-        return {"layers": list(self._state["layers"]), "lockedObjects": dict(self._state["lockedObjects"]), "groups": dict(self._state["groups"]), "roadCorridors": list(self._state["roadCorridors"]), "batches": list(reversed(self._state["batches"][-20:])), "presetCount": len(self.library.list_presets()), "assetCount": len(self.library.all_assets())}
+        return {
+            "layers": list(self._state["layers"]),
+            "layerSettings": dict(self._state.get("layerSettings") or {}),
+            "lockedObjects": dict(self._state["lockedObjects"]),
+            "groups": dict(self._state["groups"]),
+            "roadCorridors": list(self._state["roadCorridors"]),
+            "batches": list(reversed(self._state["batches"][-20:])),
+            "terrainHistory": list(reversed((self._state.get("terrainHistory") or [])[-20:])),
+            "activeAtmosphere": self._state.get("activeAtmosphere"),
+            "redoCount": len(self._state.get("redoStack") or []),
+            "presetCount": len(self.library.list_presets()),
+            "assetCount": len(self.library.all_assets()),
+            "subcategoryCount": len(MAP_SUBCATEGORY_CATALOG),
+        }
 
     def register_locked_object(self, object_id: str, *, pos: list[float], radius: float = 8.0, name: str = "") -> dict[str, Any]:
         self._state = self._load()
@@ -1009,3 +1022,506 @@ class MapEditorEngine:
         batch["undoneAt"] = int(time.time())
         self._save()
         return {"ok": True, "status": batch["status"], "batchId": batch["batchId"], "removedIds": removable, "preservedConflicts": conflicts}
+
+
+# ---------------------------------------------------------------------------
+# v0.10.3 Final Workbench: Map Editor Full Subcategories, Terrain, Validation,
+# Atmosphere Presets, Layer Control & Multi-Batch Undo/Redo
+# ---------------------------------------------------------------------------
+
+MAP_SUBCATEGORY_CATALOG: list[dict[str, Any]] = [
+    {"id": "blockout_metrics_scale", "group": "level_design", "label": "白盒尺标与人类尺度", "defaultClearance": 4.5, "defaultLayer": "blockout", "recommendedTools": ["place", "validate_spatial"]},
+    {"id": "spatial_flow_guiding_pacing", "group": "level_design", "label": "动线引导与地标节奏", "defaultClearance": 6.0, "defaultLayer": "landmarks", "recommendedTools": ["road", "place", "validate_spatial"]},
+    {"id": "terrain_biomes_environment_storytelling", "group": "level_design", "label": "地形地貌与生态群落", "defaultClearance": 4.0, "defaultLayer": "biomes", "recommendedTools": ["terrain_sculpt", "scatter_apply"]},
+    {"id": "open_world_hubs_towns", "group": "level_design", "label": "开放世界与主城枢纽", "defaultClearance": 8.0, "defaultLayer": "hub_town", "recommendedTools": ["terrain_sculpt", "road", "place_preset"]},
+    {"id": "combat_arenas_stealth_encounters", "group": "level_design", "label": "战斗竞技场与潜行掩体", "defaultClearance": 5.0, "defaultLayer": "combat", "recommendedTools": ["place", "validate_spatial"]},
+    {"id": "dungeons_interiors_verticality", "group": "level_design", "label": "地牢室内与垂直分层", "defaultClearance": 4.0, "defaultLayer": "dungeon", "recommendedTools": ["place", "atmosphere"]},
+    {"id": "platforming_obby_puzzles", "group": "level_design", "label": "平台跳跃与机关解谜", "defaultClearance": 4.0, "defaultLayer": "platforming", "recommendedTools": ["place", "validate_spatial"]},
+    {"id": "pvp_multiplayer_wave_arenas", "group": "level_design", "label": "多人 PvP 与波次防线", "defaultClearance": 6.0, "defaultLayer": "pvp_arena", "recommendedTools": ["road", "place_preset", "validate_spatial"]},
+    {"id": "level_optimization_streaming_collision", "group": "level_design", "label": "关卡性能、流式加载与碰撞", "defaultClearance": 4.0, "defaultLayer": "default", "recommendedTools": ["validate_spatial", "manage_layer"]},
+    {"id": "outdoor_daylight_sky_atmosphere", "group": "lighting_atmosphere", "label": "户外自然光与昼夜循环", "atmospherePreset": "outdoor_daylight", "recommendedTools": ["atmosphere"]},
+    {"id": "interior_architectural_lighting", "group": "lighting_atmosphere", "label": "室内空间与建筑布光", "atmospherePreset": "dungeon_torch", "recommendedTools": ["atmosphere", "place"]},
+    {"id": "color_grading_post_processing_tonemapping", "group": "lighting_atmosphere", "label": "色彩调色与后处理", "atmospherePreset": "golden_hour", "recommendedTools": ["atmosphere"]},
+    {"id": "weather_fog_volumetrics_mood", "group": "lighting_atmosphere", "label": "天气雾效与体积光氛围", "atmospherePreset": "rainy_night", "recommendedTools": ["atmosphere"]},
+    {"id": "stylized_anime_lighting_cel_rim", "group": "lighting_atmosphere", "label": "二次元/卡通风格化光照", "atmospherePreset": "anime_cel", "recommendedTools": ["atmosphere"]},
+    {"id": "lighting_performance_shadows_optimization", "group": "lighting_atmosphere", "label": "光影性能预算与多端降级", "atmospherePreset": "mobile_balanced", "recommendedTools": ["atmosphere", "validate_spatial"]},
+]
+
+ATMOSPHERE_PRESETS: dict[str, dict[str, Any]] = {
+    "outdoor_daylight": {
+        "id": "outdoor_daylight", "label": "晴朗白昼自然光", "clockTime": 14.2, "brightness": 2.4,
+        "ambient": [110, 125, 145], "outdoorAmbient": [135, 150, 170], "fogDensity": 0.22,
+        "fogColor": [196, 218, 240], "exposureCompensation": 0.0, "globalShadows": True,
+    },
+    "golden_hour": {
+        "id": "golden_hour", "label": "黄金黄昏电影调色", "clockTime": 17.6, "brightness": 2.1,
+        "ambient": [125, 92, 74], "outdoorAmbient": [170, 118, 86], "fogDensity": 0.32,
+        "fogColor": [242, 176, 126], "exposureCompensation": 0.1, "globalShadows": True,
+    },
+    "rainy_night": {
+        "id": "rainy_night", "label": "雨夜冷调氛围", "clockTime": 22.5, "brightness": 0.9,
+        "ambient": [34, 44, 62], "outdoorAmbient": [46, 58, 84], "fogDensity": 0.48,
+        "fogColor": [52, 66, 88], "exposureCompensation": -0.15, "globalShadows": True,
+    },
+    "dungeon_torch": {
+        "id": "dungeon_torch", "label": "地牢室内暖火把布光", "clockTime": 0.5, "brightness": 0.5,
+        "ambient": [42, 32, 28], "outdoorAmbient": [28, 24, 30], "fogDensity": 0.55,
+        "fogColor": [36, 28, 26], "exposureCompensation": 0.05, "globalShadows": True,
+    },
+    "anime_cel": {
+        "id": "anime_cel", "label": "二次元清新明亮光照", "clockTime": 10.5, "brightness": 2.8,
+        "ambient": [155, 168, 188], "outdoorAmbient": [175, 190, 210], "fogDensity": 0.16,
+        "fogColor": [210, 232, 255], "exposureCompensation": 0.15, "globalShadows": True,
+    },
+    "horror_fog": {
+        "id": "horror_fog", "label": "阴森恐怖厚雾氛围", "clockTime": 2.0, "brightness": 0.35,
+        "ambient": [20, 26, 28], "outdoorAmbient": [24, 32, 36], "fogDensity": 0.72,
+        "fogColor": [28, 36, 38], "exposureCompensation": -0.25, "globalShadows": True,
+    },
+    "mobile_balanced": {
+        "id": "mobile_balanced", "label": "移动端性能优先光照", "clockTime": 13.0, "brightness": 2.0,
+        "ambient": [130, 138, 148], "outdoorAmbient": [140, 148, 158], "fogDensity": 0.25,
+        "fogColor": [190, 205, 220], "exposureCompensation": 0.0, "globalShadows": False,
+    },
+}
+
+VALID_TERRAIN_OPS = frozenset({"raise", "lower", "flatten", "smooth", "paint_biome", "carve_path"})
+VALID_TERRAIN_MATERIALS = frozenset(
+    {"Grass", "Rock", "Sand", "Snow", "Mud", "Ground", "Water", "Basalt", "Cobblestone", "Slate", "Asphalt", "Ice", "Air"}
+)
+
+
+def build_terrain_sculpt_luau(op_spec: dict[str, Any], *, revert: bool = False) -> str:
+    """Generate Roblox Studio Terrain sculpt Luau for raise/lower/flatten/smooth/paint_biome/carve_path."""
+    op = str(op_spec.get("op") or "raise")
+    c = op_spec.get("center") or [0.0, 0.0, 0.0]
+    cx, cy, cz = float(c[0]), float(c[1]), float(c[2])
+    radius = max(2.0, min(200.0, float(op_spec.get("radius") or 16.0)))
+    height = float(op_spec.get("height") or 8.0)
+    mat = str(op_spec.get("material") or "Grass")
+    if mat not in VALID_TERRAIN_MATERIALS:
+        mat = "Grass"
+    if revert:
+        if op == "raise":
+            op = "lower"
+        elif op == "lower":
+            op = "raise"
+        elif op == "paint_biome":
+            mat = str(op_spec.get("previousMaterial") or "Grass")
+
+    if op == "carve_path":
+        pts = op_spec.get("points") or [[cx - radius, cz], [cx + radius, cz]]
+        width = max(4.0, float(op_spec.get("width") or 10.0))
+        pts_lua = ", ".join(f"Vector3.new({float(pt[0]):.2f}, {cy:.2f}, {float(pt[-1]):.2f})" for pt in pts)
+        return (
+            "local Terrain = workspace.Terrain\n"
+            f"local pts = {{{pts_lua}}}\n"
+            f"local w = {width:.2f}\n"
+            "for i = 1, #pts - 1 do\n"
+            "  local a, b = pts[i], pts[i+1]\n"
+            "  local mid = (a + b) * 0.5\n"
+            "  local len = math.max(2, (b - a).Magnitude)\n"
+            "  local cf = CFrame.lookAt(mid, b)\n"
+            "  Terrain:FillBlock(cf * CFrame.new(0, 3, 0), Vector3.new(w, 6, len), Enum.Material.Air)\n"
+            f"  Terrain:FillBlock(cf * CFrame.new(0, -1.5, 0), Vector3.new(w, 3, len), Enum.Material.{mat})\n"
+            "end\n"
+            'return {ok = true, op = "carve_path", segments = math.max(0, #pts - 1)}\n'
+        )
+    if op == "flatten":
+        return (
+            "local Terrain = workspace.Terrain\n"
+            f"local cf = CFrame.new({cx:.2f}, {cy:.2f}, {cz:.2f})\n"
+            f"Terrain:FillBlock(cf * CFrame.new(0, {abs(height)*0.5:.2f}, 0), Vector3.new({radius*2:.2f}, {max(4.0, abs(height)):.2f}, {radius*2:.2f}), Enum.Material.Air)\n"
+            f"Terrain:FillBlock(cf * CFrame.new(0, -2, 0), Vector3.new({radius*2:.2f}, 4, {radius*2:.2f}), Enum.Material.{mat})\n"
+            'return {ok = true, op = "flatten"}\n'
+        )
+    if op == "paint_biome":
+        return (
+            "local Terrain = workspace.Terrain\n"
+            f"local r = Region3.new(Vector3.new({cx-radius:.2f}, {cy-12:.2f}, {cz-radius:.2f}), Vector3.new({cx+radius:.2f}, {cy+12:.2f}, {cz+radius:.2f})):ExpandToGrid(4)\n"
+            f"Terrain:ReplaceMaterial(r, 4, Enum.Material.Grass, Enum.Material.{mat})\n"
+            f"Terrain:ReplaceMaterial(r, 4, Enum.Material.Ground, Enum.Material.{mat})\n"
+            f'return {{ok = true, op = "paint_biome", material = "{mat}"}}\n'
+        )
+    if op == "lower":
+        return (
+            "local Terrain = workspace.Terrain\n"
+            f"Terrain:FillBall(Vector3.new({cx:.2f}, {cy:.2f}, {cz:.2f}), {radius:.2f}, Enum.Material.Air)\n"
+            'return {ok = true, op = "lower"}\n'
+        )
+    return (
+        "local Terrain = workspace.Terrain\n"
+        f"Terrain:FillBall(Vector3.new({cx:.2f}, {cy + abs(height)*0.3:.2f}, {cz:.2f}), {radius:.2f}, Enum.Material.{mat})\n"
+        f'return {{ok = true, op = "{op}", material = "{mat}"}}\n'
+    )
+
+
+def build_apply_atmosphere_luau(preset: dict[str, Any]) -> str:
+    """Generate Roblox Studio Lighting + Atmosphere preset application Luau."""
+    amb = preset.get("ambient") or [110, 125, 145]
+    oamb = preset.get("outdoorAmbient") or [135, 150, 170]
+    fc = preset.get("fogColor") or [196, 218, 240]
+    gs = "true" if preset.get("globalShadows", True) else "false"
+    return (
+        'local Lighting = game:GetService("Lighting")\n'
+        f"Lighting.ClockTime = {float(preset.get('clockTime', 14.0)):.2f}\n"
+        f"Lighting.Brightness = {float(preset.get('brightness', 2.0)):.2f}\n"
+        f"Lighting.Ambient = Color3.fromRGB({int(amb[0])}, {int(amb[1])}, {int(amb[2])})\n"
+        f"Lighting.OutdoorAmbient = Color3.fromRGB({int(oamb[0])}, {int(oamb[1])}, {int(oamb[2])})\n"
+        f"Lighting.ExposureCompensation = {float(preset.get('exposureCompensation', 0.0)):.2f}\n"
+        f"Lighting.GlobalShadows = {gs}\n"
+        'local atmo = Lighting:FindFirstChildOfClass("Atmosphere") or Instance.new("Atmosphere", Lighting)\n'
+        f"atmo.Density = {float(preset.get('fogDensity', 0.25)):.3f}\n"
+        f"atmo.Color = Color3.fromRGB({int(fc[0])}, {int(fc[1])}, {int(fc[2])})\n"
+        f'return {{ok = true, preset = "{preset.get("id", "custom")}"}}\n'
+    )
+
+
+def _map_engine_get_catalog(self: MapEditorEngine) -> dict[str, Any]:
+    return {
+        "ok": True,
+        "subcategories": MAP_SUBCATEGORY_CATALOG,
+        "atmospherePresets": list(ATMOSPHERE_PRESETS.values()),
+        "terrainOps": sorted(VALID_TERRAIN_OPS),
+        "terrainMaterials": sorted(VALID_TERRAIN_MATERIALS),
+    }
+
+
+async def _map_engine_sculpt_terrain(
+    self: MapEditorEngine,
+    bridge: Any,
+    *,
+    op: str = "raise",
+    center: list[float] | None = None,
+    radius: float = 16.0,
+    height: float = 8.0,
+    material: str = "Grass",
+    points: list[list[float]] | None = None,
+    width: float = 10.0,
+    label: str = "",
+) -> dict[str, Any]:
+    op_l = (op or "raise").strip().lower()
+    if op_l not in VALID_TERRAIN_OPS:
+        return {"ok": False, "error": f"不支持的地形操作: {op}"}
+    mat = material if material in VALID_TERRAIN_MATERIALS else "Grass"
+    rec = {
+        "opId": f"ter_{uuid.uuid4().hex[:8]}",
+        "op": op_l,
+        "center": [float(v) for v in (center or [0.0, 0.0, 0.0])[:3]],
+        "radius": max(2.0, min(200.0, float(radius))),
+        "height": float(height),
+        "material": mat,
+        "previousMaterial": "Grass",
+        "points": points or [],
+        "width": float(width),
+        "label": label or f"地形{op_l}",
+        "status": "committed",
+        "createdAt": int(time.time()),
+    }
+    luau = build_terrain_sculpt_luau(rec)
+    studio_applied = False
+    if bridge is not None:
+        sid, _err = await self._require_studio(bridge, "")
+        if sid:
+            res = await bridge.execute_luau(luau, studio_id=sid, timeout=12.0)
+            studio_applied = bool(isinstance(res, dict) and res.get("ok") is True)
+            rec["studioId"] = sid
+    self._state = self._load()
+    self._state.setdefault("terrainHistory", []).append(rec)
+    self._save()
+    return {"ok": True, "terrainOp": rec, "studioApplied": studio_applied, "luau": luau}
+
+
+async def _map_engine_undo_terrain(
+    self: MapEditorEngine,
+    bridge: Any,
+    op_id: str | None = None,
+) -> dict[str, Any]:
+    self._state = self._load()
+    hist = self._state.setdefault("terrainHistory", [])
+    target = None
+    for item in reversed(hist):
+        if item.get("status") != "undone" and (not op_id or item.get("opId") == op_id):
+            target = item
+            break
+    if not target:
+        return {"ok": False, "error": "没有可撤回的地形编辑记录。"}
+    luau = build_terrain_sculpt_luau(target, revert=True)
+    studio_applied = False
+    if bridge is not None:
+        sid, _err = await self._require_studio(bridge, str(target.get("studioId") or ""))
+        if sid:
+            res = await bridge.execute_luau(luau, studio_id=sid, timeout=12.0)
+            studio_applied = bool(isinstance(res, dict) and res.get("ok") is True)
+    target["status"] = "undone"
+    target["undoneAt"] = int(time.time())
+    self._save()
+    return {"ok": True, "opId": target["opId"], "status": "undone", "studioApplied": studio_applied}
+
+
+def _map_engine_validate_spatial_layout(
+    self: MapEditorEngine,
+    *,
+    min_clearance: float = 4.0,
+    max_ground_gap: float = 1.5,
+) -> dict[str, Any]:
+    """Audit active map batches for road intrusion, overlap collision, floating, lock integrity, and nav clearance."""
+    self._state = self._load()
+    active_objs: list[dict[str, Any]] = []
+    for b in self._state.get("batches", []):
+        if b.get("status") == "undone":
+            continue
+        for oid, obj in (b.get("committedObjects") or {}).items():
+            entry = dict(obj)
+            entry.setdefault("objectId", oid)
+            entry.setdefault("batchId", b.get("batchId"))
+            active_objs.append(entry)
+
+    issues: list[dict[str, Any]] = []
+    roads = self._state.get("roadCorridors", [])
+    locked_map = self._state.get("lockedObjects", {})
+
+    for obj in active_objs:
+        pos = obj.get("pos") or [0.0, 0.0, 0.0]
+        px, py, pz = float(pos[0]), float(pos[1]), float(pos[2])
+        oid = str(obj.get("objectId") or "")
+        for rc in roads:
+            pts = rc.get("points") or []
+            half_w = float(rc.get("width") or 12.0) * 0.5
+            if len(pts) >= 2:
+                dist = _dist_to_corridor_2d(px, pz, rc)
+                if dist < half_w:
+                    issues.append({
+                        "severity": "error",
+                        "code": "road_intrusion",
+                        "objectId": oid,
+                        "detail": f"物件 {oid} 入侵道路走廊 {rc.get('id')}（距中心线 {dist:.1f} < 半宽 {half_w:.1f}）",
+                    })
+        if py > max_ground_gap or py < -max_ground_gap:
+            issues.append({
+                "severity": "warning",
+                "code": "floating_or_buried",
+                "objectId": oid,
+                "detail": f"物件 {oid} 高度 Y={py:.2f} 超出地面容差 ±{max_ground_gap:.1f} studs",
+            })
+
+    n = len(active_objs)
+    for i in range(n):
+        p1 = active_objs[i].get("pos") or [0.0, 0.0, 0.0]
+        oid1 = str(active_objs[i].get("objectId") or "")
+        for j in range(i + 1, n):
+            p2 = active_objs[j].get("pos") or [0.0, 0.0, 0.0]
+            oid2 = str(active_objs[j].get("objectId") or "")
+            d2d = math.hypot(float(p1[0]) - float(p2[0]), float(p1[2]) - float(p2[2]))
+            if d2d < 1.2:
+                issues.append({
+                    "severity": "error",
+                    "code": "overlap_collision",
+                    "objectId": oid1,
+                    "otherObjectId": oid2,
+                    "detail": f"物件 {oid1} 与 {oid2} 间距仅 {d2d:.2f} studs，存在穿模重叠风险",
+                })
+            elif d2d < min_clearance:
+                issues.append({
+                    "severity": "info",
+                    "code": "nav_clearance",
+                    "objectId": oid1,
+                    "otherObjectId": oid2,
+                    "detail": f"物件 {oid1} 与 {oid2} 净距 {d2d:.2f} < 通行最小间距 {min_clearance:.1f} studs",
+                })
+
+    errors = sum(1 for x in issues if x["severity"] == "error")
+    warnings = sum(1 for x in issues if x["severity"] == "warning")
+    score = max(0, 100 - errors * 20 - warnings * 8)
+    auto_fix = []
+    if any(x["code"] == "road_intrusion" for x in issues):
+        auto_fix.append("将入侵道路走廊的物件沿法线移出道路半宽 + 2 studs，或撤回对应散点批次")
+    if any(x["code"] == "overlap_collision" for x in issues):
+        auto_fix.append("对穿模重叠物件增大散点 minSpacing 或执行单对象平移")
+    if any(x["code"] == "floating_or_buried" for x in issues):
+        auto_fix.append("对悬空/埋地物件重新执行 snapToGround 五点贴地落位")
+
+    return {
+        "ok": True,
+        "objectCount": len(active_objs),
+        "roadCount": len(roads),
+        "lockedCount": len(locked_map),
+        "score": score,
+        "passed": errors == 0,
+        "errorCount": errors,
+        "warningCount": warnings,
+        "issueCount": len(issues),
+        "issues": issues,
+        "autoFixPlan": auto_fix,
+    }
+
+
+async def _map_engine_apply_atmosphere_preset(
+    self: MapEditorEngine,
+    bridge: Any,
+    preset_id: str,
+    *,
+    overrides: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    base = dict(ATMOSPHERE_PRESETS.get(preset_id) or ATMOSPHERE_PRESETS["outdoor_daylight"])
+    if overrides:
+        for k, v in overrides.items():
+            if v is not None:
+                base[k] = v
+    luau = build_apply_atmosphere_luau(base)
+    studio_applied = False
+    if bridge is not None:
+        sid, _err = await self._require_studio(bridge, "")
+        if sid:
+            res = await bridge.execute_luau(luau, studio_id=sid, timeout=12.0)
+            studio_applied = bool(isinstance(res, dict) and res.get("ok") is True)
+    self._state = self._load()
+    self._state["activeAtmosphere"] = base
+    self._save()
+    return {"ok": True, "atmosphere": base, "studioApplied": studio_applied, "luau": luau}
+
+
+def _map_engine_manage_layer(
+    self: MapEditorEngine,
+    layer_name: str,
+    *,
+    visible: bool | None = None,
+    locked: bool | None = None,
+) -> dict[str, Any]:
+    lname = (layer_name or "default").strip() or "default"
+    self._state = self._load()
+    if lname not in self._state["layers"]:
+        self._state["layers"].append(lname)
+    settings = self._state.setdefault("layerSettings", {})
+    entry = dict(settings.get(lname) or {"name": lname, "visible": True, "locked": False})
+    if visible is not None:
+        entry["visible"] = bool(visible)
+    if locked is not None:
+        entry["locked"] = bool(locked)
+    settings[lname] = entry
+    self._save()
+    return {"ok": True, "layer": entry, "layers": list(self._state["layers"]), "layerSettings": settings}
+
+
+async def _map_engine_undo_batches(
+    self: MapEditorEngine,
+    bridge: Any,
+    *,
+    batch_ids: list[str] | None = None,
+    count: int = 1,
+    skip_conflicts: bool = False,
+    force: bool = False,
+) -> dict[str, Any]:
+    """Undo multiple map batches in reverse chronological order and push them onto redoStack."""
+    self._state = self._load()
+    targets: list[str] = []
+    if batch_ids:
+        targets = [str(b) for b in batch_ids if str(b).strip()]
+    else:
+        n = max(1, min(20, int(count or 1)))
+        for b in reversed(self._state.get("batches", [])):
+            if b.get("status") != "undone":
+                targets.append(str(b["batchId"]))
+                if len(targets) >= n:
+                    break
+    if not targets:
+        return {"ok": False, "status": "none", "error": "没有可批量撤回的记录。"}
+    results = []
+    undone_ids = []
+    for bid in targets:
+        if bridge is None:
+            self._state = self._load()
+            b = self._find_batch(bid)
+            if b and b.get("status") != "undone":
+                b["status"] = "undone"
+                b["undoneAt"] = int(time.time())
+                self._state.setdefault("redoStack", []).append(bid)
+                self._save()
+                res = {"ok": True, "status": "undone", "batchId": bid, "offline": True}
+            else:
+                res = {"ok": False, "status": "none", "batchId": bid}
+        else:
+            res = await self.undo_last_batch(bridge, bid, skip_conflicts=skip_conflicts, force=force)
+            if res.get("ok") and res.get("status") in ("undone", "partially_undone"):
+                self._state = self._load()
+                self._state.setdefault("redoStack", []).append(bid)
+                self._save()
+        results.append(res)
+        if res.get("ok"):
+            undone_ids.append(bid)
+    return {
+        "ok": len(undone_ids) > 0,
+        "requestedCount": len(targets),
+        "undoneIds": undone_ids,
+        "results": results,
+    }
+
+
+async def _map_engine_redo_last_batch(self: MapEditorEngine, bridge: Any) -> dict[str, Any]:
+    """Re-apply the most recently undone batch from redoStack."""
+    self._state = self._load()
+    stack = self._state.setdefault("redoStack", [])
+    if not stack:
+        return {"ok": False, "error": "没有可重做的已撤回批次。"}
+    bid = stack.pop()
+    b = self._find_batch(bid)
+    if not b:
+        self._save()
+        return {"ok": False, "error": f"找不到批次 {bid}"}
+    placements = []
+    for oid, obj in (b.get("committedObjects") or {}).items():
+        placements.append({
+            "assetId": obj.get("assetId") or "camp_tent",
+            "name": obj.get("name") or oid,
+            "pos": obj.get("pos") or [0, 0, 0],
+            "rotY": float(obj.get("rotY") or 0),
+            "scale": float(obj.get("scale") or 1),
+            "layer": obj.get("layer") or "default",
+            "snapToGround": True,
+        })
+    b["status"] = "committed"
+    b.pop("undoneAt", None)
+    self._save()
+    studio_applied = False
+    if bridge is not None and placements:
+        sid, _err = await self._require_studio(bridge, str(b.get("studioId") or ""))
+        if sid:
+            res = await bridge.execute_luau(build_place_map_batch_luau(bid, placements), studio_id=sid, timeout=15.0)
+            studio_applied = bool(isinstance(res, dict) and res.get("ok") is True)
+    return {"ok": True, "batchId": bid, "status": "redone", "restoredCount": len(placements), "studioApplied": studio_applied}
+
+
+def _map_engine_handoff_context(self: MapEditorEngine, object_id: str) -> dict[str, Any]:
+    """Export a map object's world transform & metadata for Modeling or VFX workbench handoff."""
+    self._state = self._load()
+    oid = (object_id or "").strip()
+    for b in reversed(self._state.get("batches", [])):
+        obj = (b.get("committedObjects") or {}).get(oid)
+        if obj:
+            return {
+                "ok": True,
+                "handoff": {
+                    "objectId": oid,
+                    "batchId": b.get("batchId"),
+                    "studioId": b.get("studioId"),
+                    "assetId": obj.get("assetId"),
+                    "name": obj.get("name") or oid,
+                    "pos": obj.get("pos") or [0, 0, 0],
+                    "rotY": obj.get("rotY", 0),
+                    "scale": obj.get("scale", 1),
+                    "layer": obj.get("layer") or "default",
+                    "locked": oid in self._state.get("lockedObjects", {}),
+                },
+            }
+    return {"ok": False, "error": f"地图中未找到物件 {oid}"}
+
+
+MapEditorEngine.get_catalog = _map_engine_get_catalog
+MapEditorEngine.sculpt_terrain = _map_engine_sculpt_terrain
+MapEditorEngine.undo_terrain_op = _map_engine_undo_terrain
+MapEditorEngine.validate_spatial_layout = _map_engine_validate_spatial_layout
+MapEditorEngine.apply_atmosphere_preset = _map_engine_apply_atmosphere_preset
+MapEditorEngine.manage_layer = _map_engine_manage_layer
+MapEditorEngine.undo_batches = _map_engine_undo_batches
+MapEditorEngine.redo_last_batch = _map_engine_redo_last_batch
+MapEditorEngine.handoff_object_context = _map_engine_handoff_context

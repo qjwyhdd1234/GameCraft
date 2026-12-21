@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import time
 import uuid
@@ -332,6 +333,113 @@ def build_attach_vfx_luau(
         "end",
         f'return result({{ok=true, targetObjectId={oid_s}, socketName={sk_s}, socketPath=att:GetFullName(), vfxId={vid_s}, mountedLayers=mounted, previewFidelity="live_engine_verified"}})',
     ])
+
+
+
+MODELING_SUBCATEGORY_CATALOG: List[Dict[str, Any]] = [
+    {"id": "character", "domain": "modeling_material", "label": "角色与类人模型", "rigDefault": "R15", "collisionDefault": "hull", "recommendedSockets": ["Socket_RightHand", "Socket_LeftHand", "Socket_Head", "Socket_Root"]},
+    {"id": "creature", "domain": "modeling_material", "label": "怪物与生物", "rigDefault": "CustomSkinned", "collisionDefault": "hull", "recommendedSockets": ["Socket_Mouth", "Socket_Weakpoint", "Socket_Root"]},
+    {"id": "weapon", "domain": "modeling_material", "label": "武器与工具", "rigDefault": "None", "collisionDefault": "box", "recommendedSockets": ["Socket_Grip", "Socket_Muzzle", "Socket_BladeTip", "Socket_VFX"]},
+    {"id": "vegetation", "domain": "modeling_material", "label": "植被与自然", "rigDefault": "None", "collisionDefault": "cylinder", "recommendedSockets": ["Socket_Canopy", "Socket_TrunkBase"]},
+    {"id": "architecture", "domain": "modeling_material", "label": "建筑与模块化构件", "rigDefault": "None", "collisionDefault": "box", "recommendedSockets": ["Socket_Doorway", "Socket_RoofLight", "Socket_SnapA", "Socket_SnapB"]},
+    {"id": "vehicle", "domain": "modeling_material", "label": "车辆与载具", "rigDefault": "VehicleRig", "collisionDefault": "hull", "recommendedSockets": ["Socket_DriverSeat", "Socket_Exhaust", "Socket_HeadlightL", "Socket_HeadlightR"]},
+    {"id": "mechanism", "domain": "modeling_material", "label": "机关与交互道具", "rigDefault": "MechanicalRig", "collisionDefault": "box", "recommendedSockets": ["Socket_Trigger", "Socket_Hinge", "Socket_VFX"]},
+    {"id": "water_surface", "domain": "modeling_material", "label": "水面与流体材质", "rigDefault": "None", "collisionDefault": "none", "recommendedSockets": ["Socket_RippleCenter", "Socket_FoamEdge"]},
+    {"id": "props", "domain": "modeling_material", "label": "通用场景道具", "rigDefault": "None", "collisionDefault": "box", "recommendedSockets": ["Socket_Top", "Socket_VFX"]},
+    {"id": "pbr_material", "domain": "modeling_material", "label": "PBR 材质与贴图", "rigDefault": "None", "collisionDefault": "box", "recommendedSockets": ["Socket_Preview"]},
+    {"id": "rig_animation", "domain": "modeling_material", "label": "骨骼绑定与挂点", "rigDefault": "R15", "collisionDefault": "hull", "recommendedSockets": ["Socket_Root", "Socket_Weapon", "Socket_Back"]},
+    {"id": "damage_lod", "domain": "modeling_material", "label": "破损状态与 LOD 优化", "rigDefault": "None", "collisionDefault": "box", "recommendedSockets": ["Socket_FractureCore", "Socket_Debris"]},
+]
+
+PBR_MATERIAL_PRESETS: Dict[str, Dict[str, Any]] = {
+    "brushed_steel": {"label": "拉丝金属", "baseColor": "#a8b2bd", "metallic": 0.92, "roughness": 0.28, "normalStrength": 0.35, "emissiveColor": "#000000", "emissiveStrength": 0.0, "robloxMaterial": "Metal"},
+    "weathered_wood": {"label": "风化旧木", "baseColor": "#7c5838", "metallic": 0.0, "roughness": 0.78, "normalStrength": 0.65, "emissiveColor": "#000000", "emissiveStrength": 0.0, "robloxMaterial": "WoodPlanks"},
+    "mossy_stone": {"label": "青苔古石", "baseColor": "#6f776c", "metallic": 0.02, "roughness": 0.86, "normalStrength": 0.75, "emissiveColor": "#000000", "emissiveStrength": 0.0, "robloxMaterial": "Cobblestone"},
+    "neon_emissive": {"label": "赛博霓虹发光", "baseColor": "#2ee8ff", "metallic": 0.1, "roughness": 0.18, "normalStrength": 0.1, "emissiveColor": "#2ee8ff", "emissiveStrength": 2.4, "robloxMaterial": "Neon"},
+    "stylized_clay": {"label": "风格化黏土", "baseColor": "#d9a773", "metallic": 0.0, "roughness": 0.68, "normalStrength": 0.2, "emissiveColor": "#000000", "emissiveStrength": 0.0, "robloxMaterial": "SmoothPlastic"},
+    "clear_water": {"label": "清澈水面", "baseColor": "#3ca6c9", "metallic": 0.05, "roughness": 0.08, "normalStrength": 0.45, "emissiveColor": "#000000", "emissiveStrength": 0.0, "robloxMaterial": "Glass"},
+    "worn_leather": {"label": "做旧皮革", "baseColor": "#5b3b28", "metallic": 0.0, "roughness": 0.62, "normalStrength": 0.55, "emissiveColor": "#000000", "emissiveStrength": 0.0, "robloxMaterial": "Fabric"},
+    "matte_concrete": {"label": "哑光混凝土", "baseColor": "#8b8f94", "metallic": 0.0, "roughness": 0.9, "normalStrength": 0.5, "emissiveColor": "#000000", "emissiveStrength": 0.0, "robloxMaterial": "Concrete"},
+}
+
+VFX_SUBCATEGORY_CATALOG: List[Dict[str, Any]] = [
+    {"id": "rigging_skindef", "domain": "animation_vfx", "label": "骨骼绑定与蒙皮", "recommendedTrigger": "KeyframeMarker", "budgetTier": "medium"},
+    {"id": "action_blending", "domain": "animation_vfx", "label": "动作混合与状态机", "recommendedTrigger": "OnCast", "budgetTier": "low"},
+    {"id": "ragdoll_physics", "domain": "animation_vfx", "label": "布娃娃与物理反馈", "recommendedTrigger": "OnDeath", "budgetTier": "medium"},
+    {"id": "particle_vfx", "domain": "animation_vfx", "label": "粒子与体积特效", "recommendedTrigger": "OnHit", "budgetTier": "high"},
+    {"id": "shader_material_fx", "domain": "animation_vfx", "label": "材质溶解与着色器特效", "recommendedTrigger": "OnDestroy", "budgetTier": "medium"},
+    {"id": "vfx_performance", "domain": "animation_vfx", "label": "特效性能预算与分级降级", "recommendedTrigger": "OnWeatherChange", "budgetTier": "low"},
+]
+
+VALID_TIMELINE_CUE_TYPES = {"emit", "light_pulse", "shader_param", "camera_shake", "hitstop", "sfx_cue"}
+VALID_VFX_EVENT_TYPES = {"KeyframeMarker", "OnHit", "OnCast", "OnDeath", "OnDestroy", "OnWeatherChange", "OnFootstep"}
+
+
+def build_apply_material_luau(object_id: str, material_profile: Dict[str, Any], target_part: str = "") -> str:
+    """Generate Luau snippet to apply PBR / Roblox Material updates to a target Model or BasePart."""
+    oid = _lua_str(object_id)
+    part_filter = _lua_str(target_part)
+    mat_name = _lua_str(str(material_profile.get("robloxMaterial") or "SmoothPlastic"))
+    color_hex = str(material_profile.get("baseColor") or "#c8a97e").lstrip("#")
+    if len(color_hex) != 6:
+        color_hex = "c8a97e"
+    r = int(color_hex[0:2], 16)
+    g = int(color_hex[2:4], 16)
+    b = int(color_hex[4:6], 16)
+    roughness = float(material_profile.get("roughness", 0.5))
+    metallic = float(material_profile.get("metallic", 0.0))
+    return (
+        "local HS=game:GetService('HttpService'); "
+        "local function f(root, id) for _,d in ipairs(root:GetDescendants()) do if d:GetAttribute('GameCraftObjectId')==id then return d end end return nil end; "
+        f"local tgt=f(workspace, {oid}); if not tgt then print('GC_BRIDGE_JSON:'..HS:JSONEncode({{ok=false,error='target_not_found'}})) return end; "
+        f"local pf={part_filter}; local updated=0; "
+        f"local matEnum=Enum.Material[{mat_name}] or Enum.Material.SmoothPlastic; "
+        f"local col=Color3.fromRGB({r},{g},{b}); "
+        "local list=tgt:IsA('BasePart') and {tgt} or tgt:GetDescendants(); "
+        "for _,p in ipairs(list) do if p:IsA('BasePart') and (pf=='' or p.Name==pf) then "
+        "p.Material=matEnum; p.Color=col; "
+        f"p:SetAttribute('GC_Roughness', {roughness:.3f}); p:SetAttribute('GC_Metallic', {metallic:.3f}); "
+        "updated=updated+1 end end; "
+        "print('GC_BRIDGE_JSON:'..HS:JSONEncode({ok=true,updatedParts=updated}))"
+    )
+
+
+def build_vfx_event_binding_luau(preset: Dict[str, Any], binding: Dict[str, Any]) -> str:
+    """Generate pooled Roblox Luau runtime script for an event-driven VFX binding."""
+    vid = _lua_str(str(preset.get("vfxId") or "vfx"))
+    ev = _lua_str(str(binding.get("eventType") or "OnHit"))
+    sock = _lua_str(str(binding.get("socketName") or "Socket_VFX"))
+    tag = _lua_str(str(binding.get("sourceTag") or ""))
+    cooldown = max(0.0, float(binding.get("cooldownSec", 0.0)))
+    pool_size = max(1, int(binding.get("poolSize", 8)))
+    cleanup = max(0.2, float(binding.get("autoCleanupSec", 3.0)))
+    return (
+        "-- Auto-generated by GameCraft VFX Workbench (Pooled Event Binding)\n"
+        f"local VFX_ID = {vid}\n"
+        f"local EVENT_TYPE = {ev}\n"
+        f"local SOCKET_NAME = {sock}\n"
+        f"local SOURCE_TAG = {tag}\n"
+        f"local COOLDOWN_SEC = {cooldown:.3f}\n"
+        f"local POOL_SIZE = {pool_size}\n"
+        f"local AUTO_CLEANUP_SEC = {cleanup:.3f}\n"
+        "local CollectionService = game:GetService('CollectionService')\n"
+        "local lastFired = 0\n"
+        "local pool = {}\n"
+        "local function triggerVfxAt(targetModel)\n"
+        "    local now = os.clock()\n"
+        "    if (now - lastFired) < COOLDOWN_SEC then return false end\n"
+        "    lastFired = now\n"
+        "    local socket = targetModel and targetModel:FindFirstChild(SOCKET_NAME, true) or targetModel\n"
+        "    if not socket then return false end\n"
+        "    if #pool >= POOL_SIZE then table.remove(pool, 1) end\n"
+        "    table.insert(pool, {socket = socket, startedAt = now, vfxId = VFX_ID, eventType = EVENT_TYPE})\n"
+        "    task.delay(AUTO_CLEANUP_SEC, function()\n"
+        "        for i, item in ipairs(pool) do if item.startedAt == now then table.remove(pool, i) break end end\n"
+        "    end)\n"
+        "    return true\n"
+        "end\n"
+        "return {vfxId = VFX_ID, eventType = EVENT_TYPE, sourceTag = SOURCE_TAG, trigger = triggerVfxAt}\n"
+    )
 
 
 class AssetWorkbenchManager:
@@ -812,6 +920,408 @@ class AssetWorkbenchManager:
         return {"ok": True, "replacementId": target_rec["replacementId"], "restored": restored}
 
 
+
+    def get_catalog(self) -> Dict[str, Any]:
+        return {
+            "ok": True,
+            "subcategories": copy.deepcopy(MODELING_SUBCATEGORY_CATALOG),
+            "materialPresets": {k: copy.deepcopy(v) for k, v in PBR_MATERIAL_PRESETS.items()},
+            "totalSubcategories": len(MODELING_SUBCATEGORY_CATALOG),
+        }
+
+    def _ensure_draft_meta(self, draft: Dict[str, Any]) -> None:
+        draft.setdefault("versions", [])
+        draft.setdefault("versionLocked", False)
+        draft.setdefault("versionLockReason", "")
+        draft.setdefault("materials", {})
+        draft.setdefault("rig", {"rigType": "None", "bones": [], "sockets": copy.deepcopy(draft.get("vfxSockets") or [])})
+        draft.setdefault("damageStates", [])
+
+    def save_version(self, draft_id: str, *, label: str = "", note: str = "", author: str = "user") -> Dict[str, Any]:
+        draft = self._state.get("drafts", {}).get(draft_id)
+        if not draft:
+            return {"ok": False, "error": f"draft not found: {draft_id}"}
+        self._ensure_draft_meta(draft)
+        ver_num = len(draft["versions"]) + 1
+        vid = f"v{ver_num}_{uuid.uuid4().hex[:6]}"
+        snapshot = {
+            "versionId": vid,
+            "versionNumber": ver_num,
+            "label": str(label or f"v{ver_num}"),
+            "note": str(note or ""),
+            "author": str(author or "user"),
+            "savedAt": _now_iso(),
+            "state": {
+                "name": draft.get("name"),
+                "category": draft.get("category"),
+                "dimensions": copy.deepcopy(draft.get("dimensions")),
+                "colorHex": draft.get("colorHex"),
+                "scaleXYZ": copy.deepcopy(draft.get("scaleXYZ")),
+                "parts": copy.deepcopy(draft.get("parts") or []),
+                "materials": copy.deepcopy(draft.get("materials") or {}),
+                "rig": copy.deepcopy(draft.get("rig") or {}),
+                "vfxSockets": copy.deepcopy(draft.get("vfxSockets") or []),
+                "damageStates": copy.deepcopy(draft.get("damageStates") or []),
+            },
+        }
+        draft["versions"].append(snapshot)
+        draft["versionId"] = vid
+        self._save()
+        return {"ok": True, "draftId": draft_id, "version": copy.deepcopy(snapshot), "totalVersions": len(draft["versions"])}
+
+    def list_versions(self, draft_id: str) -> Dict[str, Any]:
+        draft = self._state.get("drafts", {}).get(draft_id)
+        if not draft:
+            return {"ok": False, "error": f"draft not found: {draft_id}"}
+        self._ensure_draft_meta(draft)
+        items = [
+            {
+                "versionId": v["versionId"],
+                "versionNumber": v["versionNumber"],
+                "label": v["label"],
+                "note": v["note"],
+                "author": v["author"],
+                "savedAt": v["savedAt"],
+                "partCount": len((v.get("state") or {}).get("parts") or []),
+                "materialCount": len((v.get("state") or {}).get("materials") or {}),
+            }
+            for v in draft["versions"]
+        ]
+        return {
+            "ok": True,
+            "draftId": draft_id,
+            "currentVersionId": draft.get("versionId"),
+            "versionLocked": bool(draft.get("versionLocked")),
+            "versionLockReason": str(draft.get("versionLockReason") or ""),
+            "versions": items,
+        }
+
+    def set_version_lock(self, draft_id: str, locked: bool, reason: str = "") -> Dict[str, Any]:
+        draft = self._state.get("drafts", {}).get(draft_id)
+        if not draft:
+            return {"ok": False, "error": f"draft not found: {draft_id}"}
+        self._ensure_draft_meta(draft)
+        draft["versionLocked"] = bool(locked)
+        draft["versionLockReason"] = str(reason or "") if locked else ""
+        draft["updatedAt"] = _now_iso()
+        self._save()
+        return {
+            "ok": True,
+            "draftId": draft_id,
+            "versionLocked": draft["versionLocked"],
+            "versionLockReason": draft["versionLockReason"],
+        }
+
+    def restore_version(self, draft_id: str, version_id: str, *, force: bool = False) -> Dict[str, Any]:
+        draft = self._state.get("drafts", {}).get(draft_id)
+        if not draft:
+            return {"ok": False, "error": f"draft not found: {draft_id}"}
+        self._ensure_draft_meta(draft)
+        if draft.get("versionLocked") and not force:
+            return {
+                "ok": False,
+                "error": "version_locked",
+                "message": f"资产已开启版本保护锁定（{draft.get('versionLockReason') or '已锁定'}），请先解锁或传入 force=True。",
+            }
+        target = next((v for v in draft["versions"] if v["versionId"] == version_id), None)
+        if not target:
+            return {"ok": False, "error": f"version not found: {version_id}"}
+        st = copy.deepcopy(target["state"])
+        for k, val in st.items():
+            draft[k] = val
+        draft["versionId"] = version_id
+        draft["restoredAt"] = _now_iso()
+        self._save()
+        return {"ok": True, "draftId": draft_id, "restoredVersionId": version_id, "draft": copy.deepcopy(draft)}
+
+    def diff_versions(self, draft_id: str, from_version_id: str, to_version_id: str) -> Dict[str, Any]:
+        draft = self._state.get("drafts", {}).get(draft_id)
+        if not draft:
+            return {"ok": False, "error": f"draft not found: {draft_id}"}
+        self._ensure_draft_meta(draft)
+        v1 = next((v for v in draft["versions"] if v["versionId"] == from_version_id), None)
+        v2 = next((v for v in draft["versions"] if v["versionId"] == to_version_id), None)
+        if not v1 or not v2:
+            return {"ok": False, "error": "version_not_found"}
+        s1, s2 = v1["state"], v2["state"]
+        changes: List[Dict[str, Any]] = []
+        for field in ("name", "category", "dimensions", "colorHex", "scaleXYZ"):
+            if s1.get(field) != s2.get(field):
+                changes.append({"field": field, "from": s1.get(field), "to": s2.get(field)})
+        if len(s1.get("parts") or []) != len(s2.get("parts") or []) or s1.get("parts") != s2.get("parts"):
+            changes.append({"field": "parts", "fromCount": len(s1.get("parts") or []), "toCount": len(s2.get("parts") or [])})
+        if s1.get("materials") != s2.get("materials"):
+            changes.append({"field": "materials", "fromKeys": sorted((s1.get("materials") or {}).keys()), "toKeys": sorted((s2.get("materials") or {}).keys())})
+        if s1.get("rig") != s2.get("rig"):
+            changes.append({"field": "rig", "fromType": (s1.get("rig") or {}).get("rigType"), "toType": (s2.get("rig") or {}).get("rigType")})
+        if s1.get("damageStates") != s2.get("damageStates"):
+            changes.append({"field": "damageStates", "fromCount": len(s1.get("damageStates") or []), "toCount": len(s2.get("damageStates") or [])})
+        return {"ok": True, "draftId": draft_id, "fromVersionId": from_version_id, "toVersionId": to_version_id, "changedFields": [c["field"] for c in changes], "changes": changes}
+
+    def update_material_profile(
+        self,
+        draft_id: str,
+        *,
+        material_id: str = "primary",
+        base_color: str = "",
+        metallic: Optional[float] = None,
+        roughness: Optional[float] = None,
+        normal_strength: Optional[float] = None,
+        emissive_color: str = "",
+        emissive_strength: Optional[float] = None,
+        roblox_material: str = "",
+        target_part: str = "",
+        studio: Any = None,
+        object_id: str = "",
+    ) -> Dict[str, Any]:
+        draft = self._state.get("drafts", {}).get(draft_id)
+        if not draft:
+            return {"ok": False, "error": f"draft not found: {draft_id}"}
+        self._ensure_draft_meta(draft)
+        if draft.get("versionLocked"):
+            return {"ok": False, "error": "version_locked", "message": "资产处于版本锁定状态，请先解锁再修改材质。"}
+        cur = copy.deepcopy(draft["materials"].get(material_id) or {
+            "materialId": material_id,
+            "baseColor": draft.get("colorHex") or "#c8a97e",
+            "metallic": 0.0,
+            "roughness": 0.5,
+            "normalStrength": 0.3,
+            "emissiveColor": "#000000",
+            "emissiveStrength": 0.0,
+            "robloxMaterial": "SmoothPlastic",
+        })
+        if base_color:
+            cur["baseColor"] = str(base_color)
+        if metallic is not None:
+            cur["metallic"] = max(0.0, min(1.0, float(metallic)))
+        if roughness is not None:
+            cur["roughness"] = max(0.0, min(1.0, float(roughness)))
+        if normal_strength is not None:
+            cur["normalStrength"] = max(0.0, min(2.0, float(normal_strength)))
+        if emissive_color:
+            cur["emissiveColor"] = str(emissive_color)
+        if emissive_strength is not None:
+            cur["emissiveStrength"] = max(0.0, min(10.0, float(emissive_strength)))
+        if roblox_material:
+            cur["robloxMaterial"] = str(roblox_material)
+        cur["updatedAt"] = _now_iso()
+        draft["materials"][material_id] = cur
+        if material_id == "primary" and base_color:
+            draft["colorHex"] = str(base_color)
+        self._save()
+        luau = build_apply_material_luau(object_id or draft_id, cur, target_part=target_part)
+        live_applied = False
+        if studio is not None and object_id:
+            try:
+                res = studio.run_script(luau)
+                parsed = _extract_bridge_json(res if isinstance(res, dict) else {"raw": str(res)})
+                live_applied = bool(parsed.get("ok"))
+            except Exception:
+                live_applied = False
+        return {"ok": True, "draftId": draft_id, "materialId": material_id, "material": copy.deepcopy(cur), "luau": luau, "liveApplied": live_applied}
+
+    def apply_material_preset(
+        self,
+        draft_id: str,
+        preset_id: str,
+        *,
+        material_id: str = "primary",
+        target_part: str = "",
+        studio: Any = None,
+        object_id: str = "",
+    ) -> Dict[str, Any]:
+        preset = PBR_MATERIAL_PRESETS.get(preset_id)
+        if not preset:
+            return {"ok": False, "error": f"unknown material preset: {preset_id}", "available": sorted(PBR_MATERIAL_PRESETS.keys())}
+        res = self.update_material_profile(
+            draft_id,
+            material_id=material_id,
+            base_color=preset["baseColor"],
+            metallic=preset["metallic"],
+            roughness=preset["roughness"],
+            normal_strength=preset["normalStrength"],
+            emissive_color=preset["emissiveColor"],
+            emissive_strength=preset["emissiveStrength"],
+            roblox_material=preset["robloxMaterial"],
+            target_part=target_part,
+            studio=studio,
+            object_id=object_id,
+        )
+        if res.get("ok"):
+            res["presetId"] = preset_id
+            res["presetLabel"] = preset["label"]
+        return res
+
+    def configure_rig_and_sockets(
+        self,
+        draft_id: str,
+        *,
+        rig_type: str = "",
+        bones: Optional[List[Dict[str, Any]]] = None,
+        sockets: Optional[List[Dict[str, Any]]] = None,
+    ) -> Dict[str, Any]:
+        draft = self._state.get("drafts", {}).get(draft_id)
+        if not draft:
+            return {"ok": False, "error": f"draft not found: {draft_id}"}
+        self._ensure_draft_meta(draft)
+        if draft.get("versionLocked"):
+            return {"ok": False, "error": "version_locked", "message": "资产已锁定，请先解锁再编辑骨骼与挂点。"}
+        rig = draft["rig"]
+        if rig_type:
+            rig["rigType"] = str(rig_type)
+        if bones is not None:
+            rig["bones"] = copy.deepcopy(bones)
+        if sockets is not None:
+            rig["sockets"] = copy.deepcopy(sockets)
+            draft["vfxSockets"] = copy.deepcopy(sockets)
+        rig["updatedAt"] = _now_iso()
+        self._save()
+        validation = self.validate_rig_integrity(draft_id)
+        return {"ok": True, "draftId": draft_id, "rig": copy.deepcopy(rig), "validation": validation}
+
+    def validate_rig_integrity(self, draft_id: str) -> Dict[str, Any]:
+        draft = self._state.get("drafts", {}).get(draft_id)
+        if not draft:
+            return {"ok": False, "error": f"draft not found: {draft_id}"}
+        self._ensure_draft_meta(draft)
+        rig = draft["rig"]
+        bones = rig.get("bones") or []
+        sockets = rig.get("sockets") or draft.get("vfxSockets") or []
+        errors: List[str] = []
+        warnings: List[str] = []
+        bone_names = set()
+        for b in bones:
+            bname = str(b.get("name") or "").strip()
+            if not bname:
+                errors.append("bone_missing_name")
+            elif bname in bone_names:
+                errors.append(f"duplicate_bone:{bname}")
+            bone_names.add(bname)
+        for b in bones:
+            parent = str(b.get("parent") or "").strip()
+            if parent and parent not in bone_names:
+                errors.append(f"missing_parent_bone:{b.get('name')}->{parent}")
+            if parent and parent == b.get("name"):
+                errors.append(f"self_parent_cycle:{parent}")
+        if rig.get("rigType") in ("R15", "CustomSkinned", "VehicleRig", "MechanicalRig") and not bones:
+            warnings.append(f"rigType {rig.get('rigType')} has no explicit bone hierarchy yet")
+        seen_sock = set()
+        for s in sockets:
+            sname = str(s.get("name") or "").strip()
+            if not sname:
+                errors.append("socket_missing_name")
+            elif sname in seen_sock:
+                errors.append(f"duplicate_socket:{sname}")
+            seen_sock.add(sname)
+            attach_bone = str(s.get("bone") or "").strip()
+            if attach_bone and bone_names and attach_bone not in bone_names:
+                warnings.append(f"socket_bone_not_found:{sname}->{attach_bone}")
+        return {
+            "ok": len(errors) == 0,
+            "draftId": draft_id,
+            "rigType": rig.get("rigType") or "None",
+            "boneCount": len(bones),
+            "socketCount": len(sockets),
+            "errors": errors,
+            "warnings": warnings,
+        }
+
+    def configure_damage_states(self, draft_id: str, states: List[Dict[str, Any]]) -> Dict[str, Any]:
+        draft = self._state.get("drafts", {}).get(draft_id)
+        if not draft:
+            return {"ok": False, "error": f"draft not found: {draft_id}"}
+        self._ensure_draft_meta(draft)
+        if draft.get("versionLocked"):
+            return {"ok": False, "error": "version_locked", "message": "资产已锁定，请先解锁再配置破损状态。"}
+        normalized: List[Dict[str, Any]] = []
+        for idx, st in enumerate(states or []):
+            normalized.append({
+                "stateId": str(st.get("stateId") or f"dmg_{idx + 1}"),
+                "label": str(st.get("label") or f"阶段 {idx + 1}"),
+                "hpThreshold": max(0.0, min(1.0, float(st.get("hpThreshold", 0.5)))),
+                "vfxId": str(st.get("vfxId") or ""),
+                "materialOverride": str(st.get("materialOverride") or ""),
+                "detachParts": list(st.get("detachParts") or []),
+            })
+        normalized.sort(key=lambda x: x["hpThreshold"], reverse=True)
+        draft["damageStates"] = normalized
+        self._save()
+        return {"ok": True, "draftId": draft_id, "damageStates": copy.deepcopy(normalized)}
+
+    def export_roundtrip_package(self, draft_id: str, *, fmt: str = "json_bundle", include_versions: bool = True) -> Dict[str, Any]:
+        draft = self._state.get("drafts", {}).get(draft_id)
+        if not draft:
+            return {"ok": False, "error": f"draft not found: {draft_id}"}
+        self._ensure_draft_meta(draft)
+        payload = copy.deepcopy(draft)
+        if not include_versions:
+            payload["versions"] = []
+        checksum = hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()[:16]
+        return {
+            "ok": True,
+            "schemaVersion": "gamecraft.asset_roundtrip.v1",
+            "format": str(fmt or "json_bundle"),
+            "exportedAt": _now_iso(),
+            "checksum": checksum,
+            "draft": payload,
+        }
+
+    def import_roundtrip_package(self, package: Dict[str, Any], *, overwrite_draft_id: str = "") -> Dict[str, Any]:
+        if not isinstance(package, dict) or not isinstance(package.get("draft"), dict):
+            return {"ok": False, "error": "invalid_roundtrip_package"}
+        incoming = copy.deepcopy(package["draft"])
+        target_id = str(overwrite_draft_id or incoming.get("draftId") or f"draft_{uuid.uuid4().hex[:8]}")
+        existing = self._state.get("drafts", {}).get(target_id)
+        if existing and existing.get("versionLocked"):
+            return {"ok": False, "error": "version_locked", "message": f"目标草稿 {target_id} 已锁定，拒绝覆盖导入。"}
+        incoming["draftId"] = target_id
+        incoming["importedAt"] = _now_iso()
+        self._ensure_draft_meta(incoming)
+        self._state.setdefault("drafts", {})[target_id] = incoming
+        self._save()
+        return {"ok": True, "draftId": target_id, "checksum": package.get("checksum", ""), "draft": copy.deepcopy(incoming)}
+
+    def audit_asset_quality(self, draft_id: str) -> Dict[str, Any]:
+        draft = self._state.get("drafts", {}).get(draft_id)
+        if not draft:
+            return {"ok": False, "error": f"draft not found: {draft_id}"}
+        self._ensure_draft_meta(draft)
+        preflight = self.preflight_asset(
+            dimensions=draft.get("dimensions") or [1, 1, 1],
+            origin_anchor=draft.get("originAnchor") or "bottom_center",
+            collision_mode=draft.get("collisionMode") or "box",
+            uv_verified=bool(draft.get("uvVerified", True)),
+            vfx_sockets=draft.get("vfxSockets") or [],
+        )
+        rig_check = self.validate_rig_integrity(draft_id)
+        issues: List[Dict[str, Any]] = []
+        for e in preflight.get("errors") or []:
+            issues.append({"severity": "error", "code": "preflight", "message": e})
+        for w in preflight.get("warnings") or []:
+            issues.append({"severity": "warning", "code": "preflight", "message": w})
+        for e in rig_check.get("errors") or []:
+            issues.append({"severity": "error", "code": "rig", "message": e})
+        for w in rig_check.get("warnings") or []:
+            issues.append({"severity": "warning", "code": "rig", "message": w})
+        if not draft.get("materials"):
+            issues.append({"severity": "info", "code": "material", "message": "尚未配置 PBR 材质参数，将使用基础颜色。"})
+        if not draft.get("versions"):
+            issues.append({"severity": "info", "code": "versioning", "message": "尚未保存版本快照，建议修改前保存基线版本。"})
+        err_cnt = sum(1 for i in issues if i["severity"] == "error")
+        warn_cnt = sum(1 for i in issues if i["severity"] == "warning")
+        score = max(0, 100 - err_cnt * 25 - warn_cnt * 8)
+        return {
+            "ok": err_cnt == 0,
+            "draftId": draft_id,
+            "score": score,
+            "errorCount": err_cnt,
+            "warningCount": warn_cnt,
+            "issues": issues,
+            "preflight": preflight,
+            "rigValidation": rig_check,
+        }
+
+
 DEFAULT_WIND_LANTERN_VFX: Dict[str, Any] = {
     "vfxId": "wind_lantern_flame",
     "name": "随风晃动的灯笼火光",
@@ -1058,6 +1568,307 @@ class VfxWorkbenchManager:
             "previewFidelity": "live_engine_verified",
             "verifiedScope": "mounted_layers", "renderVerified": False,
             "libraryEntry": lib_entry,
+        }
+
+
+
+    def get_catalog(self) -> Dict[str, Any]:
+        return {
+            "ok": True,
+            "subcategories": copy.deepcopy(VFX_SUBCATEGORY_CATALOG),
+            "validCueTypes": sorted(VALID_TIMELINE_CUE_TYPES),
+            "validEventTypes": sorted(VALID_VFX_EVENT_TYPES),
+            "totalSubcategories": len(VFX_SUBCATEGORY_CATALOG),
+        }
+
+    def _ensure_preset_meta(self, preset: Dict[str, Any]) -> None:
+        preset.setdefault("timeline", {
+            "durationSec": 2.0,
+            "loop": True,
+            "fps": 30,
+            "phases": [
+                {"name": "anticipation", "startSec": 0.0, "endSec": 0.4},
+                {"name": "impact", "startSec": 0.4, "endSec": 1.1},
+                {"name": "afterglow", "startSec": 1.1, "endSec": 2.0},
+            ],
+            "cues": [],
+        })
+        preset.setdefault("eventBindings", [])
+
+    def configure_timeline(
+        self,
+        vfx_id: str,
+        *,
+        duration_sec: float = 2.0,
+        loop: bool = True,
+        fps: int = 30,
+        phases: Optional[List[Dict[str, Any]]] = None,
+    ) -> Dict[str, Any]:
+        preset = self._state.get("presets", {}).get(vfx_id)
+        if not preset:
+            return {"ok": False, "error": f"vfx preset not found: {vfx_id}"}
+        self._ensure_preset_meta(preset)
+        dur = max(0.1, float(duration_sec))
+        tl = preset["timeline"]
+        tl["durationSec"] = dur
+        tl["loop"] = bool(loop)
+        tl["fps"] = max(10, min(120, int(fps)))
+        if phases is not None:
+            tl["phases"] = copy.deepcopy(phases)
+        else:
+            tl["phases"] = [
+                {"name": "anticipation", "startSec": 0.0, "endSec": round(dur * 0.2, 3)},
+                {"name": "impact", "startSec": round(dur * 0.2, 3), "endSec": round(dur * 0.55, 3)},
+                {"name": "afterglow", "startSec": round(dur * 0.55, 3), "endSec": round(dur, 3)},
+            ]
+        tl["updatedAt"] = _now_iso()
+        self._save()
+        return {"ok": True, "vfxId": vfx_id, "timeline": copy.deepcopy(tl)}
+
+    def add_timeline_cue(
+        self,
+        vfx_id: str,
+        *,
+        time_sec: float,
+        action_type: str,
+        layer_id: str = "",
+        params: Optional[Dict[str, Any]] = None,
+        phase: str = "",
+        label: str = "",
+    ) -> Dict[str, Any]:
+        preset = self._state.get("presets", {}).get(vfx_id)
+        if not preset:
+            return {"ok": False, "error": f"vfx preset not found: {vfx_id}"}
+        if action_type not in VALID_TIMELINE_CUE_TYPES:
+            return {"ok": False, "error": f"invalid cue action_type: {action_type}", "valid": sorted(VALID_TIMELINE_CUE_TYPES)}
+        self._ensure_preset_meta(preset)
+        tl = preset["timeline"]
+        t = max(0.0, min(float(tl["durationSec"]), float(time_sec)))
+        resolved_phase = phase
+        if not resolved_phase:
+            for ph in tl.get("phases") or []:
+                if float(ph.get("startSec", 0.0)) <= t <= float(ph.get("endSec", tl["durationSec"])):
+                    resolved_phase = str(ph.get("name") or "")
+                    break
+        cue = {
+            "cueId": f"cue_{uuid.uuid4().hex[:6]}",
+            "timeSec": round(t, 3),
+            "actionType": action_type,
+            "layerId": str(layer_id or ""),
+            "phase": resolved_phase or "impact",
+            "label": str(label or f"{action_type}@{t:.2f}s"),
+            "params": copy.deepcopy(params or {}),
+        }
+        tl.setdefault("cues", []).append(cue)
+        tl["cues"].sort(key=lambda c: c["timeSec"])
+        self._save()
+        return {"ok": True, "vfxId": vfx_id, "cue": copy.deepcopy(cue), "cueCount": len(tl["cues"])}
+
+    def preview_timeline_frames(self, vfx_id: str, *, sample_count: int = 8) -> Dict[str, Any]:
+        preset = self._state.get("presets", {}).get(vfx_id)
+        if not preset:
+            return {"ok": False, "error": f"vfx preset not found: {vfx_id}"}
+        self._ensure_preset_meta(preset)
+        tl = preset["timeline"]
+        dur = max(0.1, float(tl.get("durationSec", 2.0)))
+        n = max(2, min(60, int(sample_count)))
+        cues = tl.get("cues") or []
+        layers = [ly for ly in preset.get("layers") or [] if ly.get("enabled", True)]
+        frames: List[Dict[str, Any]] = []
+        step = dur / (n - 1)
+        for i in range(n):
+            t = round(i * step, 3)
+            active_layers = [ly["layerId"] for ly in layers if float(ly.get("delaySec", 0.0)) <= t]
+            phase_name = "afterglow"
+            for ph in tl.get("phases") or []:
+                if float(ph.get("startSec", 0.0)) <= t <= float(ph.get("endSec", dur)):
+                    phase_name = str(ph.get("name") or phase_name)
+                    break
+            triggered_cues = [c["cueId"] for c in cues if abs(float(c["timeSec"]) - t) <= step * 0.55]
+            frames.append({
+                "frameIndex": i,
+                "timeSec": t,
+                "phase": phase_name,
+                "activeLayers": active_layers,
+                "triggeredCues": triggered_cues,
+            })
+        return {
+            "ok": True,
+            "vfxId": vfx_id,
+            "durationSec": dur,
+            "fps": tl.get("fps", 30),
+            "sampleCount": n,
+            "frames": frames,
+        }
+
+    def bind_event_trigger(
+        self,
+        vfx_id: str,
+        *,
+        event_type: str,
+        source_tag: str = "",
+        socket_name: str = "Socket_VFX",
+        cooldown_sec: float = 0.0,
+        pool_size: int = 8,
+        auto_cleanup_sec: float = 3.0,
+        conditions: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        preset = self._state.get("presets", {}).get(vfx_id)
+        if not preset:
+            return {"ok": False, "error": f"vfx preset not found: {vfx_id}"}
+        if event_type not in VALID_VFX_EVENT_TYPES:
+            return {"ok": False, "error": f"invalid event_type: {event_type}", "valid": sorted(VALID_VFX_EVENT_TYPES)}
+        self._ensure_preset_meta(preset)
+        binding = {
+            "bindingId": f"bind_{uuid.uuid4().hex[:6]}",
+            "vfxId": vfx_id,
+            "eventType": event_type,
+            "sourceTag": str(source_tag or ""),
+            "socketName": str(socket_name or "Socket_VFX"),
+            "cooldownSec": max(0.0, float(cooldown_sec)),
+            "poolSize": max(1, int(pool_size)),
+            "autoCleanupSec": max(0.2, float(auto_cleanup_sec)),
+            "conditions": copy.deepcopy(conditions or {}),
+            "createdAt": _now_iso(),
+        }
+        preset["eventBindings"].append(binding)
+        self._save()
+        luau = build_vfx_event_binding_luau(preset, binding)
+        return {"ok": True, "vfxId": vfx_id, "binding": copy.deepcopy(binding), "luau": luau}
+
+    def list_event_bindings(self, vfx_id: str = "") -> Dict[str, Any]:
+        if vfx_id:
+            preset = self._state.get("presets", {}).get(vfx_id)
+            if not preset:
+                return {"ok": False, "error": f"vfx preset not found: {vfx_id}"}
+            self._ensure_preset_meta(preset)
+            return {"ok": True, "vfxId": vfx_id, "bindings": copy.deepcopy(preset["eventBindings"])}
+        all_bindings: List[Dict[str, Any]] = []
+        for p in self._state.get("presets", {}).values():
+            for b in p.get("eventBindings") or []:
+                all_bindings.append(copy.deepcopy(b))
+        return {"ok": True, "bindings": all_bindings}
+
+    def build_event_binding_luau(self, vfx_id: str, binding_id: str = "") -> Dict[str, Any]:
+        preset = self._state.get("presets", {}).get(vfx_id)
+        if not preset:
+            return {"ok": False, "error": f"vfx preset not found: {vfx_id}"}
+        self._ensure_preset_meta(preset)
+        bindings = preset["eventBindings"]
+        if not bindings:
+            return {"ok": False, "error": "no_event_bindings"}
+        target = next((b for b in bindings if b["bindingId"] == binding_id), bindings[-1]) if binding_id else bindings[-1]
+        return {"ok": True, "vfxId": vfx_id, "bindingId": target["bindingId"], "luau": build_vfx_event_binding_luau(preset, target)}
+
+    def export_vfx_bundle(self, vfx_id: str, *, include_bindings: bool = True) -> Dict[str, Any]:
+        preset = self._state.get("presets", {}).get(vfx_id)
+        if not preset:
+            return {"ok": False, "error": f"vfx preset not found: {vfx_id}"}
+        self._ensure_preset_meta(preset)
+        payload = copy.deepcopy(preset)
+        if not include_bindings:
+            payload["eventBindings"] = []
+        checksum = hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()[:16]
+        return {
+            "ok": True,
+            "schemaVersion": "gamecraft.vfx_bundle.v1",
+            "exportedAt": _now_iso(),
+            "checksum": checksum,
+            "preset": payload,
+        }
+
+    def import_vfx_bundle(self, bundle: Dict[str, Any], *, new_vfx_id: str = "", new_name: str = "") -> Dict[str, Any]:
+        if not isinstance(bundle, dict) or not isinstance(bundle.get("preset"), dict):
+            return {"ok": False, "error": "invalid_vfx_bundle"}
+        incoming = copy.deepcopy(bundle["preset"])
+        vid = str(new_vfx_id or incoming.get("vfxId") or f"vfx_{uuid.uuid4().hex[:8]}")
+        incoming["vfxId"] = vid
+        if new_name:
+            incoming["name"] = str(new_name)
+        incoming["importedAt"] = _now_iso()
+        self._ensure_preset_meta(incoming)
+        self._state.setdefault("presets", {})[vid] = incoming
+        self._save()
+        return {"ok": True, "vfxId": vid, "preset": copy.deepcopy(incoming)}
+
+    def clone_vfx_preset(self, vfx_id: str, *, new_name: str = "", target_scene: str = "") -> Dict[str, Any]:
+        preset = self._state.get("presets", {}).get(vfx_id)
+        if not preset:
+            return {"ok": False, "error": f"vfx preset not found: {vfx_id}"}
+        cloned = copy.deepcopy(preset)
+        new_id = f"vfx_{uuid.uuid4().hex[:8]}"
+        cloned["vfxId"] = new_id
+        cloned["name"] = str(new_name or f"{preset['name']} (副本)")
+        cloned["clonedFrom"] = vfx_id
+        if target_scene:
+            cloned["targetScene"] = str(target_scene)
+        cloned["createdAt"] = _now_iso()
+        self._state.setdefault("presets", {})[new_id] = cloned
+        self._save()
+        return {"ok": True, "sourceVfxId": vfx_id, "vfxId": new_id, "preset": copy.deepcopy(cloned)}
+
+    def batch_attach_vfx(
+        self,
+        vfx_id: str,
+        targets: List[Dict[str, Any]],
+        *,
+        studio: Any = None,
+        library: Any = None,
+    ) -> Dict[str, Any]:
+        preset = self.get_preset(vfx_id)
+        if not preset:
+            return {"ok": False, "error": f"vfx preset not found: {vfx_id}"}
+        results: List[Dict[str, Any]] = []
+        for t in targets or []:
+            oid = str(t.get("objectId") or "")
+            sock = str(t.get("socketName") or "Socket_VFX")
+            if studio is not None and oid:
+                res = self.attach_vfx_to_socket(studio, vfx_id=vfx_id, target_object_id=oid, socket_name=sock, library=library)
+                results.append({"objectId": oid, "socketName": sock, "ok": bool(res.get("ok")), "mount": res.get("mount"), "error": res.get("error")})
+            else:
+                luau = build_attach_vfx_luau(target_object_id=oid or "target", socket_name=sock, vfx_id=vfx_id, vfx_name=preset["name"], layers=preset["layers"])
+                results.append({"objectId": oid, "socketName": sock, "ok": True, "mode": "offline_plan", "luauLength": len(luau)})
+        ok_cnt = sum(1 for r in results if r.get("ok"))
+        return {"ok": ok_cnt == len(results), "vfxId": vfx_id, "totalTargets": len(results), "succeeded": ok_cnt, "results": results}
+
+    def audit_vfx_budget(self, vfx_id: str, *, target_platform: str = "mobile") -> Dict[str, Any]:
+        preset = self._state.get("presets", {}).get(vfx_id)
+        if not preset:
+            return {"ok": False, "error": f"vfx preset not found: {vfx_id}"}
+        layers = [ly for ly in preset.get("layers") or [] if ly.get("enabled", True)]
+        est_particles = 0.0
+        light_count = 0
+        for ly in layers:
+            p = ly.get("params") or {}
+            if ly.get("type") == "particle":
+                est_particles += float(p.get("rate", 10.0)) * float(p.get("lifetime", 1.0))
+            elif ly.get("type") == "light":
+                light_count += 1
+        plat = str(target_platform or "mobile").lower()
+        max_particles = 40.0 if plat == "mobile" else (120.0 if plat == "desktop" else 80.0)
+        max_lights = 1 if plat == "mobile" else 3
+        warnings: List[str] = []
+        downgrade_plan: List[Dict[str, Any]] = []
+        if est_particles > max_particles:
+            ratio = round(max_particles / max(est_particles, 1.0), 2)
+            warnings.append(f"估算同屏粒子数 {est_particles:.1f} 超出 {plat} 预算上限 {max_particles:.0f}")
+            downgrade_plan.append({"action": "scale_particle_rate", "factor": ratio, "reason": "降低发射率以防止移动端掉帧"})
+        if light_count > max_lights:
+            warnings.append(f"动态光源层数 {light_count} 超出 {plat} 建议上限 {max_lights}")
+            downgrade_plan.append({"action": "disable_secondary_lights", "keepMax": max_lights, "reason": "减少实时阴影与光照开销"})
+        score = max(0, 100 - len(warnings) * 25)
+        return {
+            "ok": len(warnings) == 0,
+            "vfxId": vfx_id,
+            "targetPlatform": plat,
+            "activeLayerCount": len(layers),
+            "estimatedActiveParticles": round(est_particles, 1),
+            "particleBudget": max_particles,
+            "dynamicLightCount": light_count,
+            "lightBudget": max_lights,
+            "score": score,
+            "warnings": warnings,
+            "downgradePlan": downgrade_plan,
         }
 
 

@@ -14,7 +14,7 @@ from ..engines.playable_template import PlaytestTuningManager
 CREATOR_WORKBENCH_TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "name": "map_editor_action",
-        "description": "Map editor & asset library: state, search_assets, lock, road, place, scatter_estimate, scatter_apply, undo, save_preset, place_preset.",
+        "description": "Map editor & asset library: catalog, state, search_assets, lock, road, place, scatter_estimate, scatter_apply, undo, undo_batches, redo, save_preset, place_preset, sculpt_terrain, undo_terrain, validate_spatial, apply_atmosphere, manage_layer, handoff_context.",
         "parameters": {"type": "object", "properties": {"action": {"type": "string"}, "payload": {"type": "object"}}, "required": ["action"]},
     },
     {
@@ -24,12 +24,12 @@ CREATOR_WORKBENCH_TOOL_SCHEMAS: list[dict[str, Any]] = [
     },
     {
         "name": "asset_workbench_action",
-        "description": "Modeling workbench: list_drafts, create_draft, replace_in_place, rollback.",
+        "description": "Modeling workbench: catalog, list_drafts, create_draft, replace_in_place, rollback, save_version, list_versions, restore_version, diff_versions, set_version_lock, update_material, apply_material_preset, configure_rig, validate_rig, configure_damage_states, export_roundtrip, import_roundtrip, audit_quality.",
         "parameters": {"type": "object", "properties": {"action": {"type": "string"}, "payload": {"type": "object"}}, "required": ["action"]},
     },
     {
         "name": "vfx_workbench_action",
-        "description": "Layered VFX editor: list_presets, preview_offline, update_layer, attach_to_socket.",
+        "description": "Layered VFX editor: catalog, list_presets, create_preset, preview_offline, update_layer, attach_to_socket, configure_timeline, add_timeline_cue, preview_timeline, bind_event, list_event_bindings, build_event_luau, export_bundle, import_bundle, clone_preset, batch_attach, audit_budget.",
         "parameters": {"type": "object", "properties": {"action": {"type": "string"}, "vfx_id": {"type": "string"}, "layer_id": {"type": "string"}, "payload": {"type": "object"}}, "required": ["action"]},
     },
     {
@@ -78,6 +78,51 @@ async def _exec_map_editor(action: str, payload: dict[str, Any], data_dir: Path,
         return me.library.save_preset(str(payload.get("name") or "camp_preset"), list(payload.get("items") or []), list(payload.get("tags") or []))
     if action == "place_preset":
         return await me.place_preset(bridge, preset_id=str(payload.get("presetId") or ""), anchor_pos=list(payload.get("anchorPos") or [0, 0, 0]))
+    if action == "catalog":
+        return me.get_catalog()
+    if action == "sculpt_terrain":
+        return await me.sculpt_terrain(
+            bridge,
+            op=str(payload.get("op") or "raise"),
+            center=payload.get("center"),
+            radius=float(payload.get("radius", 16.0)),
+            height=float(payload.get("height", 8.0)),
+            material=str(payload.get("material") or "Grass"),
+            points=payload.get("points"),
+            width=float(payload.get("width", 10.0)),
+            label=str(payload.get("label") or ""),
+        )
+    if action == "undo_terrain":
+        return await me.undo_terrain_op(bridge, payload.get("opId"))
+    if action == "validate_spatial":
+        return me.validate_spatial_layout(
+            min_clearance=float(payload.get("minClearance", 4.0)),
+            max_ground_gap=float(payload.get("maxGroundGap", 1.5)),
+        )
+    if action == "apply_atmosphere":
+        return await me.apply_atmosphere_preset(
+            bridge,
+            str(payload.get("presetId") or "rainy_night_camp"),
+            overrides=payload.get("overrides"),
+        )
+    if action == "manage_layer":
+        return me.manage_layer(
+            str(payload.get("layerName") or "default"),
+            visible=payload.get("visible"),
+            locked=payload.get("locked"),
+        )
+    if action == "undo_batches":
+        return await me.undo_batches(
+            bridge,
+            batch_ids=payload.get("batchIds"),
+            count=int(payload.get("count", 1)),
+            skip_conflicts=bool(payload.get("skipConflicts", False)),
+            force=bool(payload.get("force", False)),
+        )
+    if action == "redo":
+        return await me.redo_last_batch(bridge)
+    if action == "handoff_context":
+        return me.handoff_object_context(str(payload.get("objectId") or ""))
     return {"ok": False, "error": f"unknown map_editor_action: {action}"}
 
 
@@ -113,6 +158,57 @@ async def _exec_asset_vfx(name: str, action: str, args: dict[str, Any], payload:
             return await aw.replace_in_place(bridge, target_object_ids=list(payload.get("targetObjectIds") or []), draft_id=str(payload.get("draftId") or ""), scope=str(payload.get("scope") or "instance_only"), register_to_library=bool(payload.get("registerToLibrary", False)), library=workbench_service(MapEditorEngine, data_dir).library)
         if action == "rollback":
             return await aw.rollback_replacement(bridge, replacement_id=payload.get("replacementId"))
+        if action == "catalog":
+            return aw.get_catalog()
+        if action == "save_version":
+            return aw.save_version(str(payload.get("draftId") or ""), label=str(payload.get("label") or ""), note=str(payload.get("note") or ""), author=str(payload.get("author") or "user"))
+        if action == "list_versions":
+            return aw.list_versions(str(payload.get("draftId") or ""))
+        if action == "restore_version":
+            return aw.restore_version(str(payload.get("draftId") or ""), str(payload.get("versionId") or ""), force=bool(payload.get("force", False)))
+        if action == "diff_versions":
+            return aw.diff_versions(str(payload.get("draftId") or ""), str(payload.get("fromVersionId") or ""), str(payload.get("toVersionId") or ""))
+        if action == "set_version_lock":
+            return aw.set_version_lock(str(payload.get("draftId") or ""), bool(payload.get("locked", True)), reason=str(payload.get("reason") or ""))
+        if action == "update_material":
+            return aw.update_material_profile(
+                str(payload.get("draftId") or ""),
+                material_id=str(payload.get("materialId") or "primary"),
+                base_color=str(payload.get("baseColor") or ""),
+                metallic=payload.get("metallic"),
+                roughness=payload.get("roughness"),
+                normal_strength=payload.get("normalStrength"),
+                emissive_color=str(payload.get("emissiveColor") or ""),
+                emissive_strength=payload.get("emissiveStrength"),
+                roblox_material=str(payload.get("robloxMaterial") or ""),
+                target_part=str(payload.get("targetPart") or ""),
+                object_id=str(payload.get("objectId") or ""),
+            )
+        if action == "apply_material_preset":
+            return aw.apply_material_preset(
+                str(payload.get("draftId") or ""),
+                str(payload.get("presetId") or "brushed_steel"),
+                material_id=str(payload.get("materialId") or "primary"),
+                target_part=str(payload.get("targetPart") or ""),
+                object_id=str(payload.get("objectId") or ""),
+            )
+        if action == "configure_rig":
+            return aw.configure_rig_and_sockets(
+                str(payload.get("draftId") or ""),
+                rig_type=str(payload.get("rigType") or ""),
+                bones=payload.get("bones"),
+                sockets=payload.get("sockets"),
+            )
+        if action == "validate_rig":
+            return aw.validate_rig_integrity(str(payload.get("draftId") or ""))
+        if action == "configure_damage_states":
+            return aw.configure_damage_states(str(payload.get("draftId") or ""), list(payload.get("states") or []))
+        if action == "export_roundtrip":
+            return aw.export_roundtrip_package(str(payload.get("draftId") or ""), fmt=str(payload.get("format") or "json_bundle"), include_versions=bool(payload.get("includeVersions", True)))
+        if action == "import_roundtrip":
+            return aw.import_roundtrip_package(dict(payload.get("package") or {}), overwrite_draft_id=str(payload.get("overwriteDraftId") or ""))
+        if action == "audit_quality":
+            return aw.audit_asset_quality(str(payload.get("draftId") or ""))
         return {"ok": False, "error": f"unknown asset_workbench_action: {action}"}
     vw = workbench_service(VfxWorkbenchManager, data_dir)
     vid = str(args.get("vfx_id") or payload.get("vfxId") or "wind_lantern_flame")
@@ -125,6 +221,41 @@ async def _exec_asset_vfx(name: str, action: str, args: dict[str, Any], payload:
         return vw.update_vfx_layer(vid, lid, dict(payload.get("patch") or payload))
     if action == "attach_to_socket":
         return await vw.attach_vfx_to_socket(bridge, vfx_id=vid, target_object_id=str(payload.get("targetObjectId") or ""), socket_name=str(payload.get("socketName") or "lantern_flame"), register_to_library=bool(payload.get("registerToLibrary", False)), asset_name=payload.get("assetName"), library=workbench_service(MapEditorEngine, data_dir).library)
+    if action == "catalog":
+        return vw.get_catalog()
+    if action == "create_preset":
+        return {"ok": True, "preset": vw.create_vfx_preset(name=str(payload.get("name") or "Custom VFX"), layers=list(payload.get("layers") or []), description=str(payload.get("description") or ""), vfx_id=payload.get("vfxId"))}
+    if action == "configure_timeline":
+        return vw.configure_timeline(vid, duration_sec=float(payload.get("durationSec", 2.0)), loop=bool(payload.get("loop", True)), fps=int(payload.get("fps", 30)), phases=payload.get("phases"))
+    if action == "add_timeline_cue":
+        return vw.add_timeline_cue(vid, time_sec=float(payload.get("timeSec", 0.0)), action_type=str(payload.get("actionType") or "emit"), layer_id=str(payload.get("layerId") or ""), params=payload.get("params"), phase=str(payload.get("phase") or ""), label=str(payload.get("label") or ""))
+    if action == "preview_timeline":
+        return vw.preview_timeline_frames(vid, sample_count=int(payload.get("sampleCount", 8)))
+    if action == "bind_event":
+        return vw.bind_event_trigger(
+            vid,
+            event_type=str(payload.get("eventType") or "OnHit"),
+            source_tag=str(payload.get("sourceTag") or ""),
+            socket_name=str(payload.get("socketName") or "Socket_VFX"),
+            cooldown_sec=float(payload.get("cooldownSec", 0.0)),
+            pool_size=int(payload.get("poolSize", 8)),
+            auto_cleanup_sec=float(payload.get("autoCleanupSec", 3.0)),
+            conditions=payload.get("conditions"),
+        )
+    if action == "list_event_bindings":
+        return vw.list_event_bindings(str(payload.get("vfxId") or ""))
+    if action == "build_event_luau":
+        return vw.build_event_binding_luau(vid, binding_id=str(payload.get("bindingId") or ""))
+    if action == "export_bundle":
+        return vw.export_vfx_bundle(vid, include_bindings=bool(payload.get("includeBindings", True)))
+    if action == "import_bundle":
+        return vw.import_vfx_bundle(dict(payload.get("bundle") or {}), new_vfx_id=str(payload.get("newVfxId") or ""), new_name=str(payload.get("newName") or ""))
+    if action == "clone_preset":
+        return vw.clone_vfx_preset(vid, new_name=str(payload.get("newName") or ""), target_scene=str(payload.get("targetScene") or ""))
+    if action == "batch_attach":
+        return vw.batch_attach_vfx(vid, list(payload.get("targets") or []), library=workbench_service(MapEditorEngine, data_dir).library)
+    if action == "audit_budget":
+        return vw.audit_vfx_budget(vid, target_platform=str(payload.get("targetPlatform") or "mobile"))
     return {"ok": False, "error": f"unknown vfx_workbench_action: {action}"}
 
 

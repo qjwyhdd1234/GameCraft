@@ -784,6 +784,8 @@ def build_compact_skill_card(
             continue
         heading = sec["heading"]
         idx = sec["index"]
+        if tier_u in ("S4", "S5_PLUS") and (idx == 4 or "S1–S3" in heading or "S1-S3" in heading or "避坑要点" in heading):
+            continue
         short_h = heading.lstrip("#").strip()
         if sec["is_verification"]:
             # ALWAYS preserve Section 5 verification redlines verbatim

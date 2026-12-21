@@ -3977,6 +3977,79 @@ def create_app(
             )
         )
 
+
+    @app.get("/api/map-editor/catalog")
+    async def api_map_editor_catalog():
+        return map_editor.get_catalog()
+
+    @app.post("/api/map-editor/terrain/sculpt")
+    async def api_map_editor_terrain_sculpt(payload: dict[str, Any]):
+        return await _safe_studio_call(
+            map_editor.sculpt_terrain(
+                bridge,
+                op=str(payload.get("op") or "raise"),
+                center=payload.get("center"),
+                radius=float(payload.get("radius", 16.0)),
+                height=float(payload.get("height", 8.0)),
+                material=str(payload.get("material") or "Grass"),
+                points=payload.get("points"),
+                width=float(payload.get("width", 10.0)),
+                label=str(payload.get("label") or ""),
+            )
+        )
+
+    @app.post("/api/map-editor/terrain/undo")
+    async def api_map_editor_terrain_undo(payload: dict[str, Any] | None = None):
+        body = payload or {}
+        return await _safe_studio_call(map_editor.undo_terrain_op(bridge, body.get("opId")))
+
+    @app.post("/api/map-editor/validate-spatial")
+    async def api_map_editor_validate_spatial(payload: dict[str, Any] | None = None):
+        body = payload or {}
+        return map_editor.validate_spatial_layout(
+            min_clearance=float(body.get("minClearance", 4.0)),
+            max_ground_gap=float(body.get("maxGroundGap", 1.5)),
+        )
+
+    @app.post("/api/map-editor/atmosphere")
+    async def api_map_editor_atmosphere(payload: dict[str, Any]):
+        return await _safe_studio_call(
+            map_editor.apply_atmosphere_preset(
+                bridge,
+                str(payload.get("presetId") or "rainy_night_camp"),
+                overrides=payload.get("overrides"),
+            )
+        )
+
+    @app.post("/api/map-editor/layers/manage")
+    async def api_map_editor_manage_layer(payload: dict[str, Any]):
+        return map_editor.manage_layer(
+            str(payload.get("layerName") or "default"),
+            visible=payload.get("visible"),
+            locked=payload.get("locked"),
+        )
+
+    @app.post("/api/map-editor/undo-batches")
+    async def api_map_editor_undo_batches(payload: dict[str, Any] | None = None):
+        body = payload or {}
+        return await _safe_studio_call(
+            map_editor.undo_batches(
+                bridge,
+                batch_ids=body.get("batchIds"),
+                count=int(body.get("count", 1)),
+                skip_conflicts=bool(body.get("skipConflicts", False)),
+                force=bool(body.get("force", False)),
+            )
+        )
+
+    @app.post("/api/map-editor/redo")
+    async def api_map_editor_redo():
+        return await _safe_studio_call(map_editor.redo_last_batch(bridge))
+
+    @app.get("/api/map-editor/handoff/{object_id}")
+    async def api_map_editor_handoff(object_id: str):
+        return map_editor.handoff_object_context(object_id)
+
     from .engines.playable_template import (
         FEEL_VARIANTS,
         PlaytestTuningManager,
@@ -4153,6 +4226,153 @@ def create_app(
             layers=payload.get("layers"),
             )
         )
+
+
+    @app.get("/api/workbench/assets/catalog")
+    async def api_workbench_assets_catalog():
+        return asset_workbench.get_catalog()
+
+    @app.post("/api/workbench/assets/{draft_id}/versions/save")
+    async def api_workbench_asset_save_version(draft_id: str, payload: dict[str, Any] | None = None):
+        body = payload or {}
+        return asset_workbench.save_version(draft_id, label=str(body.get("label") or ""), note=str(body.get("note") or ""), author=str(body.get("author") or "user"))
+
+    @app.get("/api/workbench/assets/{draft_id}/versions")
+    async def api_workbench_asset_list_versions(draft_id: str):
+        return asset_workbench.list_versions(draft_id)
+
+    @app.post("/api/workbench/assets/{draft_id}/versions/restore")
+    async def api_workbench_asset_restore_version(draft_id: str, payload: dict[str, Any]):
+        return asset_workbench.restore_version(draft_id, str(payload.get("versionId") or ""), force=bool(payload.get("force", False)))
+
+    @app.post("/api/workbench/assets/{draft_id}/versions/diff")
+    async def api_workbench_asset_diff_versions(draft_id: str, payload: dict[str, Any]):
+        return asset_workbench.diff_versions(draft_id, str(payload.get("fromVersionId") or ""), str(payload.get("toVersionId") or ""))
+
+    @app.post("/api/workbench/assets/{draft_id}/versions/lock")
+    async def api_workbench_asset_lock_version(draft_id: str, payload: dict[str, Any]):
+        return asset_workbench.set_version_lock(draft_id, bool(payload.get("locked", True)), reason=str(payload.get("reason") or ""))
+
+    @app.post("/api/workbench/assets/{draft_id}/material")
+    async def api_workbench_asset_update_material(draft_id: str, payload: dict[str, Any]):
+        if payload.get("presetId"):
+            return asset_workbench.apply_material_preset(
+                draft_id,
+                str(payload.get("presetId")),
+                material_id=str(payload.get("materialId") or "primary"),
+                target_part=str(payload.get("targetPart") or ""),
+                object_id=str(payload.get("objectId") or ""),
+            )
+        return asset_workbench.update_material_profile(
+            draft_id,
+            material_id=str(payload.get("materialId") or "primary"),
+            base_color=str(payload.get("baseColor") or ""),
+            metallic=payload.get("metallic"),
+            roughness=payload.get("roughness"),
+            normal_strength=payload.get("normalStrength"),
+            emissive_color=str(payload.get("emissiveColor") or ""),
+            emissive_strength=payload.get("emissiveStrength"),
+            roblox_material=str(payload.get("robloxMaterial") or ""),
+            target_part=str(payload.get("targetPart") or ""),
+            object_id=str(payload.get("objectId") or ""),
+        )
+
+    @app.post("/api/workbench/assets/{draft_id}/rig")
+    async def api_workbench_asset_configure_rig(draft_id: str, payload: dict[str, Any]):
+        return asset_workbench.configure_rig_and_sockets(
+            draft_id,
+            rig_type=str(payload.get("rigType") or ""),
+            bones=payload.get("bones"),
+            sockets=payload.get("sockets"),
+        )
+
+    @app.get("/api/workbench/assets/{draft_id}/rig/validate")
+    async def api_workbench_asset_validate_rig(draft_id: str):
+        return asset_workbench.validate_rig_integrity(draft_id)
+
+    @app.post("/api/workbench/assets/{draft_id}/damage-states")
+    async def api_workbench_asset_damage_states(draft_id: str, payload: dict[str, Any]):
+        return asset_workbench.configure_damage_states(draft_id, list(payload.get("states") or []))
+
+    @app.get("/api/workbench/assets/{draft_id}/export")
+    async def api_workbench_asset_export(draft_id: str, fmt: str = "json_bundle", include_versions: bool = True):
+        return asset_workbench.export_roundtrip_package(draft_id, fmt=fmt, include_versions=include_versions)
+
+    @app.post("/api/workbench/assets/import")
+    async def api_workbench_asset_import(payload: dict[str, Any]):
+        return asset_workbench.import_roundtrip_package(dict(payload.get("package") or payload), overwrite_draft_id=str(payload.get("overwriteDraftId") or ""))
+
+    @app.get("/api/workbench/assets/{draft_id}/audit")
+    async def api_workbench_asset_audit(draft_id: str):
+        return asset_workbench.audit_asset_quality(draft_id)
+
+    @app.get("/api/workbench/vfx/catalog")
+    async def api_workbench_vfx_catalog():
+        return vfx_workbench.get_catalog()
+
+    @app.post("/api/workbench/vfx/{vfx_id}/timeline")
+    async def api_workbench_vfx_timeline(vfx_id: str, payload: dict[str, Any]):
+        return vfx_workbench.configure_timeline(
+            vfx_id,
+            duration_sec=float(payload.get("durationSec", 2.0)),
+            loop=bool(payload.get("loop", True)),
+            fps=int(payload.get("fps", 30)),
+            phases=payload.get("phases"),
+        )
+
+    @app.post("/api/workbench/vfx/{vfx_id}/timeline/cue")
+    async def api_workbench_vfx_timeline_cue(vfx_id: str, payload: dict[str, Any]):
+        return vfx_workbench.add_timeline_cue(
+            vfx_id,
+            time_sec=float(payload.get("timeSec", 0.0)),
+            action_type=str(payload.get("actionType") or "emit"),
+            layer_id=str(payload.get("layerId") or ""),
+            params=payload.get("params"),
+            phase=str(payload.get("phase") or ""),
+            label=str(payload.get("label") or ""),
+        )
+
+    @app.get("/api/workbench/vfx/{vfx_id}/timeline/preview")
+    async def api_workbench_vfx_timeline_preview(vfx_id: str, sample_count: int = 8):
+        return vfx_workbench.preview_timeline_frames(vfx_id, sample_count=sample_count)
+
+    @app.post("/api/workbench/vfx/{vfx_id}/events/bind")
+    async def api_workbench_vfx_bind_event(vfx_id: str, payload: dict[str, Any]):
+        return vfx_workbench.bind_event_trigger(
+            vfx_id,
+            event_type=str(payload.get("eventType") or "OnHit"),
+            source_tag=str(payload.get("sourceTag") or ""),
+            socket_name=str(payload.get("socketName") or "Socket_VFX"),
+            cooldown_sec=float(payload.get("cooldownSec", 0.0)),
+            pool_size=int(payload.get("poolSize", 8)),
+            auto_cleanup_sec=float(payload.get("autoCleanupSec", 3.0)),
+            conditions=payload.get("conditions"),
+        )
+
+    @app.get("/api/workbench/vfx/{vfx_id}/events")
+    async def api_workbench_vfx_list_events(vfx_id: str):
+        return vfx_workbench.list_event_bindings(vfx_id)
+
+    @app.get("/api/workbench/vfx/{vfx_id}/export")
+    async def api_workbench_vfx_export(vfx_id: str, include_bindings: bool = True):
+        return vfx_workbench.export_vfx_bundle(vfx_id, include_bindings=include_bindings)
+
+    @app.post("/api/workbench/vfx/import")
+    async def api_workbench_vfx_import(payload: dict[str, Any]):
+        return vfx_workbench.import_vfx_bundle(dict(payload.get("bundle") or payload), new_vfx_id=str(payload.get("newVfxId") or ""), new_name=str(payload.get("newName") or ""))
+
+    @app.post("/api/workbench/vfx/{vfx_id}/clone")
+    async def api_workbench_vfx_clone(vfx_id: str, payload: dict[str, Any] | None = None):
+        body = payload or {}
+        return vfx_workbench.clone_vfx_preset(vfx_id, new_name=str(body.get("newName") or ""), target_scene=str(body.get("targetScene") or ""))
+
+    @app.post("/api/workbench/vfx/{vfx_id}/batch-attach")
+    async def api_workbench_vfx_batch_attach(vfx_id: str, payload: dict[str, Any]):
+        return vfx_workbench.batch_attach_vfx(vfx_id, list(payload.get("targets") or []), library=map_editor.library)
+
+    @app.get("/api/workbench/vfx/{vfx_id}/audit")
+    async def api_workbench_vfx_audit(vfx_id: str, platform: str = "mobile"):
+        return vfx_workbench.audit_vfx_budget(vfx_id, target_platform=platform)
 
     @app.post("/api/workbench/assets/apply-stage-parts")
     async def api_workbench_apply_stage_parts(payload: dict[str, Any]):

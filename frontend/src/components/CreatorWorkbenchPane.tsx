@@ -88,6 +88,27 @@ export const CreatorWorkbenchPane: React.FC<{
   const rendered = useRef<StagePart[] | null>(null);
   const [previous, setPrevious] = useState<{ before: StagePart[]; after: StagePart[]; selection: string; tint: string; jobId?: string } | null>(null);
   const [loadingModel, setLoadingModel] = useState(false);
+  const [mapCatalog, setMapCatalog] = useState<any>(null);
+  const [assetCatalog, setAssetCatalog] = useState<any>(null);
+  const [vfxCatalog, setVfxCatalog] = useState<any>(null);
+  const [terrainOp, setTerrainOp] = useState<string>("raise");
+  const [terrainMat, setTerrainMat] = useState<string>("Grass");
+  const [spatialAudit, setSpatialAudit] = useState<any>(null);
+  const [selectedAtmo, setSelectedAtmo] = useState<string>("rainy_night");
+  const [selectedModelSubcat, setSelectedModelSubcat] = useState<string>("props");
+  const [selectedMatPreset, setSelectedMatPreset] = useState<string>("brushed_steel");
+  const [assetAudit, setAssetAudit] = useState<any>(null);
+  const [vfxEventType, setVfxEventType] = useState<string>("OnHit");
+  const [vfxCueType, setVfxCueType] = useState<string>("emit");
+  const [vfxBudgetAudit, setVfxBudgetAudit] = useState<any>(null);
+  const [vfxTimelinePreview, setVfxTimelinePreview] = useState<any>(null);
+  useEffect(() => {
+    void Promise.all([
+      apiJson("/api/map-editor/catalog").then((r) => { if (r?.ok) setMapCatalog(r); }).catch(() => {}),
+      apiJson("/api/workbench/assets/catalog").then((r) => { if (r?.ok) setAssetCatalog(r); }).catch(() => {}),
+      apiJson("/api/workbench/vfx/catalog").then((r) => { if (r?.ok) setVfxCatalog(r); }).catch(() => {}),
+    ]);
+  }, []);
   const loadId = useRef(0);
   const revision = React.useMemo(() => crypto.randomUUID(), [tab, project, session, stageParts, selectedPartName, stageTitle, loadedTarget, stageSockets, scaleXYZ, tintHex, pick?.path, loadingModel, loadError]);
   React.useLayoutEffect(() => {
@@ -528,6 +549,54 @@ export const CreatorWorkbenchPane: React.FC<{
               <button className="btn btn-ghost sm" disabled={!undoBatch} onClick={() => runAction("跳过冲突撤销", () => apiJson("/api/map-editor/undo", { method: "POST", body: JSON.stringify({ batchId: undoBatch?.batchId || "", projectId: project, skipConflicts: true }) }))}>跳过冲突撤销</button>
             </div>
             {recentBatch && <div style={{ fontSize: 11, color: "var(--ink-2)" }}>最近批次：{recentBatch.batchId} · {recentBatch.status}（{recentBatch.objectIds?.length || 0} 物件）</div>}
+            <div className="gc-row" style={{ marginTop: 6 }}>
+              <button className="btn btn-ghost sm" disabled={!undoBatch} onClick={() => runAction("批量撤销(2步)", () => apiJson("/api/map-editor/undo-batches", { method: "POST", body: JSON.stringify({ count: 2, skipConflicts: true }) }))}>批量撤销</button>
+              <button className="btn btn-ghost sm" onClick={() => runAction("重做上一批次", () => apiJson("/api/map-editor/redo", { method: "POST" }))}>重做批次</button>
+            </div>
+          </div>
+          <div className="gc-map-section">
+            <h4>地形雕刻与空间验证（15 项关卡/光照小分类）</h4>
+            {mapCatalog?.subcategories && (
+              <div className="gc-chip-grid" style={{ marginBottom: 8 }}>
+                {mapCatalog.subcategories.map((sc: any) => <span key={sc.id} className="gc-asset-chip">{sc.label}</span>)}
+              </div>
+            )}
+            <div className="gc-row" style={{ flexWrap: "wrap", gap: 6 }}>
+              <select aria-label="地形笔刷" value={terrainOp} onChange={(e) => setTerrainOp(e.target.value)}>
+                <option value="raise">抬升地形</option>
+                <option value="lower">下凹/挖坑</option>
+                <option value="flatten">平整台地</option>
+                <option value="smooth">平滑过渡</option>
+                <option value="paint_biome">生态地表绘制</option>
+                <option value="carve_path">雕刻道路</option>
+              </select>
+              <select aria-label="地表材质" value={terrainMat} onChange={(e) => setTerrainMat(e.target.value)}>
+                <option value="Grass">Grass</option>
+                <option value="Rock">Rock</option>
+                <option value="Sand">Sand</option>
+                <option value="Snow">Snow</option>
+                <option value="Mud">Mud</option>
+                <option value="Cobblestone">Cobblestone</option>
+              </select>
+              <button className="btn btn-primary sm" onClick={() => runAction("执行地形雕刻", () => apiJson("/api/map-editor/terrain/sculpt", { method: "POST", body: JSON.stringify({ op: terrainOp, center: [0, 0, 0], radius: 18, height: 6, material: terrainMat }) }))}>执行雕刻</button>
+              <button className="btn btn-ghost sm" onClick={() => runAction("撤销地形操作", () => apiJson("/api/map-editor/terrain/undo", { method: "POST", body: JSON.stringify({}) }))}>撤销地形</button>
+              <button className="btn btn-ghost sm" onClick={async () => {
+                const res = await runAction("空间布局验证", () => apiJson("/api/map-editor/validate-spatial", { method: "POST", body: JSON.stringify({}) }));
+                if (res?.ok !== undefined) setSpatialAudit(res);
+              }}>空间验证</button>
+            </div>
+            {spatialAudit && <div style={{ fontSize: 11, color: "var(--ink-2)", marginTop: 6 }}>空间健康分：{spatialAudit.score}/100 · 问题数：{spatialAudit.issueCount ?? (spatialAudit.issues?.length || 0)}</div>}
+          </div>
+          <div className="gc-map-section">
+            <h4>灯光与氛围预设</h4>
+            <div className="gc-row" style={{ flexWrap: "wrap", gap: 6 }}>
+              <select aria-label="氛围预设" value={selectedAtmo} onChange={(e) => setSelectedAtmo(e.target.value)}>
+                {Object.entries(mapCatalog?.atmospherePresets || { rainy_night_camp: { label: "雨夜营地" }, sunlit_meadow: { label: "晴日草地" }, cyberpunk_neon: { label: "赛博霓虹" } }).map(([k, v]: any) => (
+                  <option key={k} value={k}>{v.label || k}</option>
+                ))}
+              </select>
+              <button className="btn btn-primary sm" onClick={() => runAction("应用氛围预设", () => apiJson("/api/map-editor/atmosphere", { method: "POST", body: JSON.stringify({ presetId: selectedAtmo }) }))}>应用光照氛围</button>
+            </div>
           </div>
         </div>
       )}
@@ -646,6 +715,38 @@ export const CreatorWorkbenchPane: React.FC<{
                   );
                 })()}
               </div>
+              <div style={{ marginTop: 12, borderTop: "1px solid var(--line)", paddingTop: 10 }}>
+                <h4>高级建模：12 小分类 / PBR 材质 / 骨骼 / 版本保护 / 往返</h4>
+                <div className="gc-row" style={{ flexWrap: "wrap", gap: 6, marginBottom: 6 }}>
+                  <select aria-label="建模小分类" value={selectedModelSubcat} onChange={(e) => setSelectedModelSubcat(e.target.value)}>
+                    {(assetCatalog?.subcategories || [{ id: "props", label: "通用场景道具" }]).map((sc: any) => (
+                      <option key={sc.id} value={sc.id}>{sc.label}</option>
+                    ))}
+                  </select>
+                  <select aria-label="PBR材质预设" value={selectedMatPreset} onChange={(e) => setSelectedMatPreset(e.target.value)}>
+                    {Object.entries(assetCatalog?.materialPresets || { brushed_steel: { label: "拉丝金属" } }).map(([k, v]: any) => (
+                      <option key={k} value={k}>{v.label || k}</option>
+                    ))}
+                  </select>
+                </div>
+                {(() => {
+                  const activeDraftId = drafts[drafts.length - 1]?.draftId || "";
+                  return (
+                    <div className="gc-row" style={{ flexWrap: "wrap", gap: 6 }}>
+                      <button className="btn btn-ghost sm" disabled={!activeDraftId} onClick={() => runAction("应用 PBR 材质", () => apiJson(`/api/workbench/assets/${activeDraftId}/material`, { method: "POST", body: JSON.stringify({ presetId: selectedMatPreset }) }))}>应用 PBR</button>
+                      <button className="btn btn-ghost sm" disabled={!activeDraftId} onClick={() => runAction("保存版本快照", () => apiJson(`/api/workbench/assets/${activeDraftId}/versions/save`, { method: "POST", body: JSON.stringify({ label: `snapshot_${selectedModelSubcat}` }) }))}>保存快照</button>
+                      <button className="btn btn-ghost sm" disabled={!activeDraftId} onClick={() => runAction("切换版本锁定", () => apiJson(`/api/workbench/assets/${activeDraftId}/versions/lock`, { method: "POST", body: JSON.stringify({ locked: true, reason: "工作台手动保护" }) }))}>版本锁定</button>
+                      <button className="btn btn-ghost sm" disabled={!activeDraftId} onClick={() => runAction("校验骨骼与挂点", () => apiJson(`/api/workbench/assets/${activeDraftId}/rig/validate`))}>骨骼校验</button>
+                      <button className="btn btn-ghost sm" disabled={!activeDraftId} onClick={() => runAction("导出往返资产包", () => apiJson(`/api/workbench/assets/${activeDraftId}/export`))}>导出往返包</button>
+                      <button className="btn btn-ghost sm" disabled={!activeDraftId} onClick={async () => {
+                        const res = await runAction("资产质量审计", () => apiJson(`/api/workbench/assets/${activeDraftId}/audit`));
+                        if (res?.score !== undefined) setAssetAudit(res);
+                      }}>质量审计</button>
+                    </div>
+                  );
+                })()}
+                {assetAudit && <div style={{ fontSize: 11, color: "var(--ink-2)", marginTop: 6 }}>资产质量分：{assetAudit.score}/100 · 错误 {assetAudit.errorCount} / 警告 {assetAudit.warningCount}</div>}
+              </div>
             </section>
           )}
         </div>
@@ -681,6 +782,51 @@ export const CreatorWorkbenchPane: React.FC<{
                 <h4>挂载到 Studio 实机</h4>
                 <input aria-label="目标物件 ID" value={targetIds} onChange={(e) => setTargetIds(e.target.value)} placeholder="输入目标物件 ID" />
                 <button className="btn btn-primary sm" disabled={selectedIds.length !== 1} onClick={() => runAction("挂载到实机挂点", () => apiJson("/api/workbench/vfx/wind_lantern_flame/attach", { method: "POST", body: JSON.stringify({ targetObjectId: selectedIds[0], socketName: "lantern_flame", registerToLibrary: true, layers: vfxState.layers }) }))}>应用并挂载到实机</button>
+                <div style={{ marginTop: 12, borderTop: "1px solid var(--line)", paddingTop: 10 }}>
+                  <h4>时间轴 / 事件联动 / 跨场景复用 / 性能预算</h4>
+                  {vfxCatalog?.subcategories && (
+                    <div className="gc-chip-grid" style={{ marginBottom: 6 }}>
+                      {vfxCatalog.subcategories.map((sc: any) => <span key={sc.id} className="gc-asset-chip">{sc.label}</span>)}
+                    </div>
+                  )}
+                  <div className="gc-row" style={{ flexWrap: "wrap", gap: 6, marginBottom: 6 }}>
+                    <select aria-label="时间轴Cue类型" value={vfxCueType} onChange={(e) => setVfxCueType(e.target.value)}>
+                      <option value="emit">emit (发射)</option>
+                      <option value="light_pulse">light_pulse (光脉冲)</option>
+                      <option value="shader_param">shader_param (材质参数)</option>
+                      <option value="camera_shake">camera_shake (震屏)</option>
+                      <option value="hitstop">hitstop (顿帧)</option>
+                      <option value="sfx_cue">sfx_cue (音效触发)</option>
+                    </select>
+                    <button className="btn btn-ghost sm" onClick={() => runAction("添加时间轴Cue", () => apiJson("/api/workbench/vfx/wind_lantern_flame/timeline/cue", { method: "POST", body: JSON.stringify({ timeSec: 0.45, actionType: vfxCueType, layerId: "layer_sparks" }) }))}>加时间轴Cue</button>
+                    <button className="btn btn-ghost sm" onClick={async () => {
+                      const res = await runAction("时间轴帧采样", () => apiJson("/api/workbench/vfx/wind_lantern_flame/timeline/preview?sample_count=6"));
+                      if (res?.frames) setVfxTimelinePreview(res);
+                    }}>帧预览</button>
+                  </div>
+                  <div className="gc-row" style={{ flexWrap: "wrap", gap: 6, marginBottom: 6 }}>
+                    <select aria-label="事件触发类型" value={vfxEventType} onChange={(e) => setVfxEventType(e.target.value)}>
+                      <option value="KeyframeMarker">KeyframeMarker</option>
+                      <option value="OnHit">OnHit</option>
+                      <option value="OnCast">OnCast</option>
+                      <option value="OnDeath">OnDeath</option>
+                      <option value="OnDestroy">OnDestroy</option>
+                      <option value="OnWeatherChange">OnWeatherChange</option>
+                      <option value="OnFootstep">OnFootstep</option>
+                    </select>
+                    <button className="btn btn-ghost sm" onClick={() => runAction("绑定事件触发器", () => apiJson("/api/workbench/vfx/wind_lantern_flame/events/bind", { method: "POST", body: JSON.stringify({ eventType: vfxEventType, socketName: "lantern_flame", poolSize: 8 }) }))}>绑定事件</button>
+                  </div>
+                  <div className="gc-row" style={{ flexWrap: "wrap", gap: 6 }}>
+                    <button className="btn btn-ghost sm" onClick={() => runAction("跨场景克隆预设", () => apiJson("/api/workbench/vfx/wind_lantern_flame/clone", { method: "POST", body: JSON.stringify({ targetScene: "dungeon_boss" }) }))}>跨场景克隆</button>
+                    <button className="btn btn-ghost sm" onClick={() => runAction("导出特效复用包", () => apiJson("/api/workbench/vfx/wind_lantern_flame/export"))}>导出复用包</button>
+                    <button className="btn btn-ghost sm" onClick={async () => {
+                      const res = await runAction("移动端性能预算审计", () => apiJson("/api/workbench/vfx/wind_lantern_flame/audit?platform=mobile"));
+                      if (res?.score !== undefined) setVfxBudgetAudit(res);
+                    }}>预算审计</button>
+                  </div>
+                  {vfxTimelinePreview && <div style={{ fontSize: 11, color: "var(--ink-2)", marginTop: 4 }}>时间轴：{vfxTimelinePreview.durationSec}s · {vfxTimelinePreview.sampleCount} 采样帧</div>}
+                  {vfxBudgetAudit && <div style={{ fontSize: 11, color: "var(--ink-2)", marginTop: 4 }}>预算评分：{vfxBudgetAudit.score}/100 · 估算粒子 {vfxBudgetAudit.estimatedActiveParticles}/{vfxBudgetAudit.particleBudget}</div>}
+                </div>
               </section>
             )}
             <section className="gc-stage-col">
