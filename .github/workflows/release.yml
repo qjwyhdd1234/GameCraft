@@ -74,21 +74,23 @@ jobs:
             TAG="${{ inputs.tag_name }}"
           fi
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
-          python3 - <<'PY'
+          python3 -c '
           import json
           data = json.load(open("version.json", encoding="utf-8"))
           notes = data.get("notes", "")
           ver = data.get("version", "")
-          body = f"""## GameCraft {ver}
-
-{notes}
-
-### 安装包说明
-- **macOS (Apple Silicon M1–M4)**：`GameCraft-{ver}-macOS-arm64.dmg`（或 `GameCraft-{ver}-macOS-arm64.zip` 解压直接拖入「应用程序」）
-- **Windows (x64)**：`GameCraft-{ver}-win64.zip`（解压后运行 `GameCraft/GameCraft.exe`）
-"""
-          open("RELEASE_NOTES.md", "w", encoding="utf-8").write(body)
-          PY
+          lines = [
+              f"## GameCraft {ver}",
+              "",
+              notes,
+              "",
+              "### 安装包说明",
+              f"- **macOS (Apple Silicon M1-M4)**：`GameCraft-{ver}-macOS-arm64.dmg`（或 `GameCraft-{ver}-macOS-arm64.zip` 解压后拖入「应用程序」）",
+              f"- **Windows (x64)**：`GameCraft-{ver}-win64.zip`（解压后运行 `GameCraft/GameCraft.exe`）",
+              "",
+          ]
+          open("RELEASE_NOTES.md", "w", encoding="utf-8").write("\n".join(lines))
+          '
 
       - name: Publish macOS assets to GitHub Release
         if: startsWith(github.ref, 'refs/tags/v') || inputs.tag_name != ''
@@ -216,11 +218,23 @@ jobs:
           path: dist/GameCraft-*-win64.zip
           retention-days: 30
 
+      - name: Resolve Windows release tag
+        id: win_meta
+        shell: pwsh
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.tag_name != ''
+        run: |
+          if ($env:GITHUB_REF -like "refs/tags/v*") {
+            $tag = $env:GITHUB_REF_NAME
+          } else {
+            $tag = "${{ inputs.tag_name }}"
+          }
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
       - name: Publish Windows asset to GitHub Release
         if: startsWith(github.ref, 'refs/tags/v') || inputs.tag_name != ''
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || inputs.tag_name }}
-          name: GameCraft ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || inputs.tag_name }}
+          tag_name: ${{ steps.win_meta.outputs.tag }}
+          name: GameCraft ${{ steps.win_meta.outputs.tag }}
           files: |
             dist/GameCraft-*-win64.zip
