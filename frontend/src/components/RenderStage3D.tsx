@@ -70,11 +70,42 @@ export const DEMO_CHARACTER_PARTS: StagePart[] = [
   { name: "Head", shape: "ball", pos: [0, 4.6, 0], size: [1.15, 1.15, 1.15], color: "#fde68a" },
 ];
 
+function makeWedgeGeometry(): THREE.BufferGeometry {
+  const LBF = [-0.5, -0.5, -0.5];
+  const RBF = [0.5, -0.5, -0.5];
+  const LBB = [-0.5, -0.5, 0.5];
+  const RBB = [0.5, -0.5, 0.5];
+  const LTB = [-0.5, 0.5, 0.5];
+  const RTB = [0.5, 0.5, 0.5];
+  const positions = new Float32Array([
+    ...LBF, ...RBF, ...RBB,
+    ...LBF, ...RBB, ...LBB,
+    ...LBB, ...RBB, ...RTB,
+    ...LBB, ...RTB, ...LTB,
+    ...LBF, ...RTB, ...RBF,
+    ...LBF, ...LTB, ...RTB,
+    ...LBF, ...LBB, ...LTB,
+    ...RBF, ...RTB, ...RBB,
+  ]);
+  const g = new THREE.BufferGeometry();
+  g.setAttribute("position", new THREE.BufferAttribute(positions, 3));
+  g.computeVertexNormals();
+  return g;
+}
+
+export function estimatePartTriangles(p: StagePart): number {
+  if (p.shape === "ball" || p.shape === "sphere") return 22 * 16 * 2;
+  if (p.shape === "cylinder") return 20 * 4;
+  if (p.shape === "cone") return 20 * 2;
+  if (p.shape === "wedge") return 8;
+  return 12;
+}
+
 function makeGeom(p: StagePart): THREE.BufferGeometry {
-  const [sx, sy, sz] = p.size;
   if (p.shape === "ball" || p.shape === "sphere") return new THREE.SphereGeometry(0.5, 22, 16);
   if (p.shape === "cylinder") return new THREE.CylinderGeometry(0.5, 0.5, 1, 20);
   if (p.shape === "cone") return new THREE.ConeGeometry(0.5, 1, 20);
+  if (p.shape === "wedge") return makeWedgeGeometry();
   return new THREE.BoxGeometry(1, 1, 1);
 }
 
@@ -100,12 +131,34 @@ export const RenderStage3D: React.FC<{
   const hostRef = useRef<HTMLDivElement | null>(null);
   const camRef = useRef<THREE.PerspectiveCamera | null>(null);
   const ctrlRef = useRef<OrbitControls | null>(null);
+  const subjectRef = useRef<THREE.Group | null>(null);
   const [wireframe, setWireframe] = useState(false);
   const [showSockets, setShowSockets] = useState(true);
   const [walkTest, setWalkTest] = useState(true);
   const jumpStartRef = useRef<number>(0);
   const onFrameCapturedRef = useRef(onFrameCaptured);
   onFrameCapturedRef.current = onFrameCaptured;
+
+  const fitCamera = () => {
+    const cam = camRef.current, ctrl = ctrlRef.current, group = subjectRef.current;
+    if (!cam || !ctrl || !group) return;
+    const box = new THREE.Box3().setFromObject(group);
+    if (box.isEmpty()) {
+      ctrl.target.set(0, 3.0, 0);
+      cam.position.set(8.5, 6.2, 9.5);
+      ctrl.update();
+      return;
+    }
+    const center = box.getCenter(new THREE.Vector3());
+    const size = box.getSize(new THREE.Vector3());
+    const radius = Math.max(0.9, size.length() * 0.5);
+    const fovRad = THREE.MathUtils.degToRad(cam.fov || 42);
+    const dist = Math.max(3.2, (radius / Math.sin(fovRad / 2)) * 1.18);
+    const dir = new THREE.Vector3(0.74, 0.52, 0.86).normalize();
+    ctrl.target.copy(center);
+    cam.position.copy(center).addScaledVector(dir, dist);
+    ctrl.update();
+  };
 
   useEffect(() => {
     if (jumpTrigger > 0) jumpStartRef.current = performance.now();
@@ -116,7 +169,8 @@ export const RenderStage3D: React.FC<{
     const { action, payload } = stageCommand;
     if (action === "camera") {
       const preset = payload.preset === "persp" ? "iso" : payload.preset;
-      if (preset === "iso" || preset === "front" || preset === "side" || preset === "top") setView(preset);
+      if (preset === "fit") fitCamera();
+      else if (preset === "iso" || preset === "front" || preset === "side" || preset === "top") setView(preset);
     } else if (action === "wireframe") {
       setWireframe((prev) => (typeof payload.value === "boolean" ? payload.value : !prev));
     } else if (action === "sockets") {
@@ -129,11 +183,16 @@ export const RenderStage3D: React.FC<{
   const setView = (preset: "iso" | "front" | "side" | "top") => {
     const cam = camRef.current, ctrl = ctrlRef.current;
     if (!cam || !ctrl) return;
-    ctrl.target.set(0, 3.0, 0);
-    if (preset === "iso") cam.position.set(8.5, 6.2, 9.5);
-    if (preset === "front") cam.position.set(0, 3.4, 12.5);
-    if (preset === "side") cam.position.set(12.5, 3.4, 0);
-    if (preset === "top") cam.position.set(0, 15.5, 0.01);
+    const group = subjectRef.current;
+    const box = group ? new THREE.Box3().setFromObject(group) : null;
+    const center = box && !box.isEmpty() ? box.getCenter(new THREE.Vector3()) : new THREE.Vector3(0, 3.0, 0);
+    const size = box && !box.isEmpty() ? box.getSize(new THREE.Vector3()) : new THREE.Vector3(6, 6, 6);
+    const dist = Math.max(7.5, size.length() * 1.45);
+    ctrl.target.copy(center);
+    if (preset === "iso") cam.position.set(center.x + dist * 0.65, center.y + dist * 0.45, center.z + dist * 0.72);
+    if (preset === "front") cam.position.set(center.x, center.y + 0.3, center.z + dist);
+    if (preset === "side") cam.position.set(center.x + dist, center.y + 0.3, center.z);
+    if (preset === "top") cam.position.set(center.x, center.y + dist * 1.2, center.z + 0.01);
     ctrl.update();
   };
 
@@ -175,6 +234,7 @@ export const RenderStage3D: React.FC<{
     scene.add(grid);
 
     const subjectGroup = new THREE.Group();
+    subjectRef.current = subjectGroup;
     scene.add(subjectGroup);
     const activeParts = parts && parts.length > 0
       ? parts
@@ -374,6 +434,26 @@ export const RenderStage3D: React.FC<{
     };
   }, [mode, parts, sockets, selectedPartName, scaleVec[0], scaleVec[1], scaleVec[2], tintHex, wireframe, showSockets, walkTest, vfx, entity]);
 
+  const modelingStats = React.useMemo(() => {
+    if (mode !== "modeling") return null;
+    const active = parts && parts.length > 0 ? parts : DEMO_TREE_PARTS;
+    let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity, minZ = Infinity, maxZ = -Infinity;
+    let tris = 0;
+    for (const p of active) {
+      const hx = Math.abs(p.size[0] || 0) * 0.5;
+      const hy = Math.abs(p.size[1] || 0) * 0.5;
+      const hz = Math.abs(p.size[2] || 0) * 0.5;
+      minX = Math.min(minX, p.pos[0] - hx); maxX = Math.max(maxX, p.pos[0] + hx);
+      minY = Math.min(minY, p.pos[1] - hy); maxY = Math.max(maxY, p.pos[1] + hy);
+      minZ = Math.min(minZ, p.pos[2] - hz); maxZ = Math.max(maxZ, p.pos[2] + hz);
+      tris += estimatePartTriangles(p);
+    }
+    const w = Number.isFinite(minX) ? Math.max(0, (maxX - minX) * scaleVec[0]) : 0;
+    const h = Number.isFinite(minY) ? Math.max(0, (maxY - minY) * scaleVec[1]) : 0;
+    const d = Number.isFinite(minZ) ? Math.max(0, (maxZ - minZ) * scaleVec[2]) : 0;
+    return { count: active.length, w, h, d, tris };
+  }, [mode, parts, scaleVec[0], scaleVec[1], scaleVec[2]]);
+
   const hpPct = entity && entity.maxHealth > 0 ? Math.max(0, Math.min(100, (entity.health / entity.maxHealth) * 100)) : 100;
   return (
     <div className="gc-stage-wrap">
@@ -384,11 +464,18 @@ export const RenderStage3D: React.FC<{
           <button type="button" onClick={() => setView("front")}>前视</button>
           <button type="button" onClick={() => setView("side")}>侧视</button>
           <button type="button" onClick={() => setView("top")}>顶视</button>
+          <button type="button" onClick={fitCamera} title="根据当前模型包围盒自动居中适配镜头">适配</button>
           {mode === "modeling" && <button type="button" aria-pressed={wireframe} onClick={() => setWireframe((v) => !v)}>线框</button>}
           {mode === "modeling" && <button type="button" aria-pressed={showSockets} onClick={() => setShowSockets((v) => !v)}>挂点</button>}
           {mode === "entity" && <button type="button" aria-pressed={walkTest} onClick={() => setWalkTest((v) => !v)}>{walkTest ? "暂停步伐" : "步伐试测"}</button>}
         </div>
       </div>
+      {mode === "modeling" && modelingStats && (
+        <div className="gc-stage-entity-hud" style={{ display: "flex", justifyContent: "space-between", gap: 8, fontSize: 11 }}>
+          <span>{modelingStats.count} 部件 · 尺寸 {modelingStats.w.toFixed(1)}×{modelingStats.h.toFixed(1)}×{modelingStats.d.toFixed(1)}m · 约 {modelingStats.tris} 面</span>
+          <span>{selectedPartName ? `已选：${selectedPartName}` : "点击部件或大纲精修"}</span>
+        </div>
+      )}
       {mode === "entity" && entity && (
         <div className="gc-stage-entity-hud">
           <div className="gc-stage-hp"><span>{entity.name} · HP {Math.round(entity.health)}/{Math.round(entity.maxHealth)}</span><div className="gc-stage-hp-bar"><i style={{ width: `${hpPct}%` }} /></div></div>

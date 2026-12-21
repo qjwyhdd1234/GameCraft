@@ -1,0 +1,178 @@
+/**
+ * Behavioral UI tests for Modeling Editor Phase 1 Upgrade:
+ * - Add / Duplicate / Mirror-X / Ground-Snap / Delete part operations (with >=1 part guard)
+ * - Direct Single-Part Inspector (name, shape, color, material, transparency, pos, size, rot)
+ * - Manual Undo / Redo history stack
+ * - Dynamic VFX socket add / remove
+ * - Save Draft binding newly created draftId into editingCtx
+ */
+import React from "react";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { render, screen, fireEvent, waitFor, cleanup } from "@testing-library/react";
+
+vi.mock("../RenderStage3D", async () => {
+  const actual = await vi.importActual<typeof import("../RenderStage3D")>("../RenderStage3D");
+  return {
+    ...actual,
+    RenderStage3D: (props: any) => {
+      React.useEffect(() => {
+        if (props.onRendered) props.onRendered(props.parts || []);
+      }, [props.parts]);
+      return React.createElement(
+        "div",
+        { "data-testid": "mock-stage-3d", "data-part-count": String((props.parts || []).length) },
+        props.title || "stage"
+      );
+    },
+  };
+});
+
+import { CreatorWorkbenchPane } from "../CreatorWorkbenchPane";
+import { estimatePartTriangles } from "../RenderStage3D";
+
+function makeMockFetch() {
+  return vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    const method = (init?.method || "GET").toUpperCase();
+    const jsonResp = (payload: any, ok = true) =>
+      ({ ok, status: ok ? 200 : 400, json: async () => payload }) as Response;
+
+    if (url.includes("/api/workbench/assets/draft") && method === "POST") {
+      return jsonResp({
+        ok: true,
+        draft: { draftId: "draft_custom_1", versionId: "ver_1", name: "CustomProp" },
+      });
+    }
+    if (url.includes("/api/workbench/assets/tree/presets")) {
+      return jsonResp({ ok: true, presets: [{ id: "pine", label: "古松" }] });
+    }
+    if (url.includes("/api/workbench/assets") && method === "GET") {
+      return jsonResp({ ok: true, drafts: [] });
+    }
+    return jsonResp({ ok: true, assets: [], presets: [], state: { batches: [] } });
+  });
+}
+
+describe("Modeling Editor Phase 1 Creation Experience", () => {
+  const origFetch = globalThis.fetch;
+
+  beforeEach(() => {
+    globalThis.fetch = makeMockFetch() as any;
+  });
+
+  afterEach(() => {
+    cleanup();
+    globalThis.fetch = origFetch;
+  });
+
+  it("supports add part, single-part inspector edits, duplicate, mirror-X, ground-snap, delete, and undo/redo", async () => {
+    const agentRef = React.createRef<any>();
+    render(
+      <CreatorWorkbenchPane
+        tab="workbench"
+        project="proj-model"
+        session="sess-m1"
+        pick={null}
+        connected={false}
+        live={false}
+        onLive={() => {}}
+        onTabChange={() => {}}
+        agentRef={agentRef}
+        onClose={() => {}}
+      />
+    );
+
+    const stage = screen.getByTestId("mock-stage-3d");
+    const initialCount = Number(stage.getAttribute("data-part-count"));
+    expect(initialCount).toBeGreaterThan(1);
+
+    // 1. Choose wedge shape and add a new part
+    fireEvent.change(screen.getByLabelText("新增部件形状"), { target: { value: "wedge" } });
+    fireEvent.click(screen.getByRole("button", { name: "+ 部件" }));
+    expect(Number(stage.getAttribute("data-part-count"))).toBe(initialCount + 1);
+    expect(screen.getByLabelText("单部件精修面板")).toBeTruthy();
+
+    // 2. Edit part size H to 2.4, material to Neon, and snap to ground (Y should become 1.2)
+    fireEvent.change(screen.getByLabelText("部件尺寸H"), { target: { value: "2.4" } });
+    fireEvent.change(screen.getByLabelText("部件材质"), { target: { value: "Neon" } });
+    expect((screen.getByLabelText("部件材质") as HTMLSelectElement).value).toBe("Neon");
+
+    fireEvent.click(screen.getByRole("button", { name: "贴地" }));
+    expect((screen.getByLabelText("部件位置Y") as HTMLInputElement).value).toBe("1.2");
+
+    // 3. Duplicate and Mirror-X
+    fireEvent.click(screen.getByRole("button", { name: "复制" }));
+    expect(Number(stage.getAttribute("data-part-count"))).toBe(initialCount + 2);
+    fireEvent.click(screen.getByRole("button", { name: "X镜像" }));
+    expect(Number(stage.getAttribute("data-part-count"))).toBe(initialCount + 3);
+
+    // 4. Delete mirrored part
+    fireEvent.click(screen.getByRole("button", { name: "删除" }));
+    expect(Number(stage.getAttribute("data-part-count"))).toBe(initialCount + 2);
+
+    // 5. Undo brings mirrored part back; Redo deletes it again
+    fireEvent.click(screen.getByRole("button", { name: "撤销" }));
+    expect(Number(stage.getAttribute("data-part-count"))).toBe(initialCount + 3);
+    fireEvent.click(screen.getByRole("button", { name: "重做" }));
+    expect(Number(stage.getAttribute("data-part-count"))).toBe(initialCount + 2);
+  });
+
+  it("supports adding and removing VFX sockets with undo support", () => {
+    const agentRef = React.createRef<any>();
+    render(
+      <CreatorWorkbenchPane
+        tab="workbench"
+        project="proj-model"
+        session="sess-m2"
+        pick={null}
+        connected={false}
+        live={false}
+        onLive={() => {}}
+        onTabChange={() => {}}
+        agentRef={agentRef}
+        onClose={() => {}}
+      />
+    );
+
+    expect(screen.getByText(/挂点 \(1\)/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "+ 挂点" }));
+    expect(screen.getByText(/挂点 \(2\)/)).toBeTruthy();
+
+    fireEvent.click(screen.getByLabelText("移除挂点 Socket_2"));
+    expect(screen.getByText(/挂点 \(1\)/)).toBeTruthy();
+
+    // Undo restores Socket_2
+    fireEvent.click(screen.getByRole("button", { name: "撤销" }));
+    expect(screen.getByText(/挂点 \(2\)/)).toBeTruthy();
+  });
+
+  it("binds newly saved draftId into editingCtx so quality audit and promote-to-map unlock immediately", async () => {
+    const agentRef = React.createRef<any>();
+    render(
+      <CreatorWorkbenchPane
+        tab="workbench"
+        project="proj-model"
+        session="sess-m3"
+        pick={null}
+        connected={false}
+        live={false}
+        onLive={() => {}}
+        onTabChange={() => {}}
+        agentRef={agentRef}
+        onClose={() => {}}
+      />
+    );
+
+    const auditBtn = screen.getByRole("button", { name: "质量审计" });
+    expect(auditBtn.hasAttribute("disabled")).toBe(true);
+
+    fireEvent.click(screen.getByRole("button", { name: "保存为草稿" }));
+    await waitFor(() => expect(auditBtn.hasAttribute("disabled")).toBe(false));
+  });
+
+  it("estimates triangle counts accurately for wedge and other primitives", () => {
+    expect(estimatePartTriangles({ name: "W", shape: "wedge", pos: [0, 0, 0], size: [1, 1, 1], color: "#fff" })).toBe(8);
+    expect(estimatePartTriangles({ name: "B", shape: "block", pos: [0, 0, 0], size: [1, 1, 1], color: "#fff" })).toBe(12);
+    expect(estimatePartTriangles({ name: "S", shape: "ball", pos: [0, 0, 0], size: [1, 1, 1], color: "#fff" })).toBe(704);
+  });
+});

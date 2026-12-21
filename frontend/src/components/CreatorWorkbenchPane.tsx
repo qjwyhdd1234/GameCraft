@@ -100,6 +100,9 @@ export const CreatorWorkbenchPane: React.FC<{
   const [entityJumpTick, setEntityJumpTick] = useState(0);
   const rendered = useRef<StagePart[] | null>(null);
   const [previous, setPrevious] = useState<{ before: StagePart[]; after: StagePart[]; selection: string; tint: string; jobId?: string } | null>(null);
+  const [modelUndoStack, setModelUndoStack] = useState<Array<{ parts: StagePart[]; sockets: StageSocket[]; selected: string }>>([]);
+  const [modelRedoStack, setModelRedoStack] = useState<Array<{ parts: StagePart[]; sockets: StageSocket[]; selected: string }>>([]);
+  const [newPartShape, setNewPartShape] = useState<"block" | "ball" | "cylinder" | "cone" | "wedge">("block");
   const [loadingModel, setLoadingModel] = useState(false);
   const [treeUpdating, setTreeUpdating] = useState(false);
   const [mapCatalog, setMapCatalog] = useState<any>(null);
@@ -176,6 +179,8 @@ export const CreatorWorkbenchPane: React.FC<{
     setLoadError("");
     setSelectedPartName("");
     setPrevious(null);
+    setModelUndoStack([]);
+    setModelRedoStack([]);
     setTargetReplacements({});
   }, [project, session]);
   const loadId = useRef(0);
@@ -392,7 +397,7 @@ export const CreatorWorkbenchPane: React.FC<{
     if (res?.ok && Array.isArray(res.parts) && res.parts.length) {
       setStageParts(res.parts);
       setStageSockets(Array.isArray(res.sockets) ? res.sockets : []);
-      setScaleXYZ([1, 1, 1]); setTintHex(""); setPrevious(null);
+      setScaleXYZ([1, 1, 1]); setTintHex(""); setPrevious(null); setModelUndoStack([]); setModelRedoStack([]);
       setStageTitle(String(res.name || "Studio 模型"));
       setLoadedTarget({
         objectId: String(res.objectId || ""),
@@ -580,6 +585,8 @@ export const CreatorWorkbenchPane: React.FC<{
         setSelectedPartName("");
         setScaleXYZ([1, 1, 1]);
         setTintHex("");
+        setModelUndoStack([]);
+        setModelRedoStack([]);
       }
       setDrafts((prev) => {
         const rest = prev.filter((item: any) => item.draftId !== d.draftId);
@@ -589,6 +596,147 @@ export const CreatorWorkbenchPane: React.FC<{
     }
     return res;
   }, [runAction, treeDraftId, bumpEditingContext]);
+
+  const selectedPart = stageParts.find((p) => p.name === selectedPartName) || null;
+
+  const uniquePartName = (base: string, existing: StagePart[]) => {
+    const clean = (base || "Part").trim().replace(/\s+/g, "_") || "Part";
+    const names = new Set(existing.map((p) => p.name));
+    if (!names.has(clean)) return clean;
+    let idx = 1;
+    while (names.has(`${clean}_${idx}`)) idx += 1;
+    return `${clean}_${idx}`;
+  };
+
+  const commitStageEdit = (nextParts: StagePart[], opts?: { sockets?: StageSocket[]; selected?: string; status?: string }) => {
+    setModelUndoStack((prev) => [...prev.slice(-29), { parts: stageParts, sockets: stageSockets, selected: selectedPartName }]);
+    setModelRedoStack([]);
+    setStageParts(nextParts);
+    if (opts?.sockets) setStageSockets(opts.sockets);
+    if (opts?.selected !== undefined) setSelectedPartName(opts.selected);
+    if (opts?.status) setStatusMsg(opts.status);
+  };
+
+  const undoModelEdit = () => {
+    if (!modelUndoStack.length) return;
+    const prev = modelUndoStack[modelUndoStack.length - 1];
+    setModelUndoStack((s) => s.slice(0, -1));
+    setModelRedoStack((r) => [...r.slice(-29), { parts: stageParts, sockets: stageSockets, selected: selectedPartName }]);
+    setStageParts(prev.parts);
+    setStageSockets(prev.sockets);
+    setSelectedPartName(prev.selected);
+    setStatusMsg("已撤销上一步建模操作");
+  };
+
+  const redoModelEdit = () => {
+    if (!modelRedoStack.length) return;
+    const next = modelRedoStack[modelRedoStack.length - 1];
+    setModelRedoStack((r) => r.slice(0, -1));
+    setModelUndoStack((s) => [...s.slice(-29), { parts: stageParts, sockets: stageSockets, selected: selectedPartName }]);
+    setStageParts(next.parts);
+    setStageSockets(next.sockets);
+    setSelectedPartName(next.selected);
+    setStatusMsg("已重做建模操作");
+  };
+
+  const handleAddPart = () => {
+    const shapeLabel: Record<string, string> = { block: "Block", ball: "Sphere", cylinder: "Cylinder", cone: "Cone", wedge: "Wedge" };
+    const name = uniquePartName(shapeLabel[newPartShape] || "Part", stageParts);
+    const anchorY = selectedPart ? Number((selectedPart.pos[1] + selectedPart.size[1] * 0.5 + 0.6).toFixed(2)) : 0.6;
+    const anchorX = selectedPart ? selectedPart.pos[0] : 0;
+    const anchorZ = selectedPart ? selectedPart.pos[2] : 0;
+    const nextPart: StagePart = {
+      name,
+      shape: newPartShape,
+      pos: [anchorX, anchorY, anchorZ],
+      size: [1.2, 1.2, 1.2],
+      color: "#60a5fa",
+      material: "SmoothPlastic",
+      transparency: 0,
+    };
+    commitStageEdit([...stageParts, nextPart], { selected: name, status: `已新增部件「${name}」` });
+  };
+
+  const handleDuplicatePart = () => {
+    if (!selectedPart) return;
+    const name = uniquePartName(`${selectedPart.name}_Copy`, stageParts);
+    const clone: StagePart = {
+      ...selectedPart,
+      name,
+      pos: [Number((selectedPart.pos[0] + 0.8).toFixed(2)), selectedPart.pos[1], selectedPart.pos[2]],
+      size: [...selectedPart.size] as [number, number, number],
+      rot: selectedPart.rot ? ([...selectedPart.rot] as [number, number, number]) : undefined,
+    };
+    commitStageEdit([...stageParts, clone], { selected: name, status: `已复制部件「${name}」` });
+  };
+
+  const handleMirrorPartX = () => {
+    if (!selectedPart) return;
+    const name = uniquePartName(`${selectedPart.name}_Mirror`, stageParts);
+    const mx = Number((-selectedPart.pos[0]).toFixed(2));
+    const mirrored: StagePart = {
+      ...selectedPart,
+      name,
+      pos: [mx === selectedPart.pos[0] ? Number((mx + 1.0).toFixed(2)) : mx, selectedPart.pos[1], selectedPart.pos[2]],
+      size: [...selectedPart.size] as [number, number, number],
+      rot: selectedPart.rot ? ([selectedPart.rot[0], -selectedPart.rot[1], -selectedPart.rot[2]] as [number, number, number]) : undefined,
+    };
+    commitStageEdit([...stageParts, mirrored], { selected: name, status: `已 X 轴镜像生成「${name}」` });
+  };
+
+  const handleGroundSnap = () => {
+    if (selectedPart) {
+      const snappedY = Number((Math.abs(selectedPart.size[1]) * 0.5).toFixed(2));
+      const next = stageParts.map((p) => (p.name === selectedPart.name ? { ...p, pos: [p.pos[0], snappedY, p.pos[2]] as [number, number, number] } : p));
+      commitStageEdit(next, { status: `已将部件「${selectedPart.name}」贴地对齐 (Y=0)` });
+      return;
+    }
+    let minY = Infinity;
+    for (const p of stageParts) minY = Math.min(minY, p.pos[1] - Math.abs(p.size[1]) * 0.5);
+    if (!Number.isFinite(minY) || Math.abs(minY) < 0.001) return;
+    const next = stageParts.map((p) => ({ ...p, pos: [p.pos[0], Number((p.pos[1] - minY).toFixed(2)), p.pos[2]] as [number, number, number] }));
+    commitStageEdit(next, { status: `已将整体模型贴地对齐 (偏移 ${(-minY).toFixed(2)}m)` });
+  };
+
+  const handleDeletePart = () => {
+    if (!selectedPart || stageParts.length <= 1) return;
+    const removed = selectedPart.name;
+    const next = stageParts.filter((p) => p.name !== removed);
+    commitStageEdit(next, { selected: "", status: `已删除部件「${removed}」` });
+  };
+
+  const handleUpdateSelectedPart = (patch: Partial<StagePart>) => {
+    if (!selectedPart) return;
+    if (patch.name !== undefined) {
+      const trimmed = patch.name.trim();
+      if (!trimmed || (trimmed !== selectedPart.name && stageParts.some((p) => p.name === trimmed))) return;
+      const next = stageParts.map((p) => (p.name === selectedPart.name ? { ...p, ...patch, name: trimmed } : p));
+      commitStageEdit(next, { selected: trimmed });
+      return;
+    }
+    const next = stageParts.map((p) => (p.name === selectedPart.name ? { ...p, ...patch } : p));
+    commitStageEdit(next);
+  };
+
+  const handleAddSocket = () => {
+    const existing = new Set(stageSockets.map((s) => s.name));
+    let idx = stageSockets.length + 1;
+    while (existing.has(`Socket_${idx}`)) idx += 1;
+    const name = `Socket_${idx}`;
+    let offset: [number, number, number] = [0, 3, 0];
+    if (selectedPart) {
+      offset = [selectedPart.pos[0], Number((selectedPart.pos[1] + Math.abs(selectedPart.size[1]) * 0.5).toFixed(2)), selectedPart.pos[2]];
+    } else if (stageParts.length) {
+      const maxY = Math.max(...stageParts.map((p) => p.pos[1] + Math.abs(p.size[1]) * 0.5));
+      offset = [0, Number(maxY.toFixed(2)), 0];
+    }
+    commitStageEdit(stageParts, { sockets: [...stageSockets, { name, offset }], status: `已新增挂点「${name}」` });
+  };
+
+  const handleRemoveSocket = (name: string) => {
+    const nextSockets = stageSockets.filter((s) => s.name !== name);
+    commitStageEdit(stageParts, { sockets: nextSockets, status: `已移除挂点「${name}」` });
+  };
 
   const batches = (mapState?.batches ?? []).filter((b: any) => !b.meta?.projectId || b.meta.projectId === project);
   const recentBatch = batches[0];
@@ -804,9 +952,25 @@ export const CreatorWorkbenchPane: React.FC<{
                 <button className="btn btn-ghost sm" disabled={loadingModel} onClick={() => {
                   bumpEditingContext({ source: "demo", activeDraftId: null, draftVersionId: null, targetObjectId: null });
                   setStageParts(DEMO_LANTERN_PARTS); setStageTitle("示例 · 铁艺风灯"); setLoadedTarget(null); setLoadError(""); setSelectedPartName("");
-                  setTreeDraftId(""); setPrevious(null); setScaleXYZ([1, 1, 1]); setTintHex(""); setTargetIds("");
+                  setTreeDraftId(""); setPrevious(null); setModelUndoStack([]); setModelRedoStack([]); setScaleXYZ([1, 1, 1]); setTintHex(""); setTargetIds("");
                   setStageSockets([{ name: "lantern_flame", offset: [0, 5.2, 0] }]);
                 }}>风灯</button>
+              </div>
+              <div className="gc-row" style={{ flexWrap: "wrap", gap: 4, marginTop: 6 }} aria-label="部件快速编辑工具栏">
+                <select aria-label="新增部件形状" value={newPartShape} onChange={(e) => setNewPartShape(e.target.value as any)} style={{ fontSize: 11 }}>
+                  <option value="block">方块</option>
+                  <option value="ball">球体</option>
+                  <option value="cylinder">圆柱</option>
+                  <option value="cone">圆锥</option>
+                  <option value="wedge">楔形</option>
+                </select>
+                <button type="button" className="btn btn-ghost sm" onClick={handleAddPart}>+ 部件</button>
+                <button type="button" className="btn btn-ghost sm" disabled={!selectedPart} onClick={handleDuplicatePart}>复制</button>
+                <button type="button" className="btn btn-ghost sm" disabled={!selectedPart} onClick={handleMirrorPartX}>X镜像</button>
+                <button type="button" className="btn btn-ghost sm" onClick={handleGroundSnap}>贴地</button>
+                <button type="button" className="btn btn-ghost sm" disabled={!selectedPart || stageParts.length <= 1} onClick={handleDeletePart}>删除</button>
+                <button type="button" className="btn btn-ghost sm" disabled={!modelUndoStack.length} onClick={undoModelEdit}>撤销</button>
+                <button type="button" className="btn btn-ghost sm" disabled={!modelRedoStack.length} onClick={redoModelEdit}>重做</button>
               </div>
               {loadError && (
                 <div className="gc-notice" style={{ fontSize: 11 }}>{loadError}</div>
@@ -829,9 +993,26 @@ export const CreatorWorkbenchPane: React.FC<{
                   </button>
                 ))}
               </div>
-              <h4>挂点 ({stageSockets.length}) · 草稿 ({drafts.length})</h4>
-              <div className="gc-chip-grid">{stageSockets.map((sk) => <span key={sk.name} className="gc-asset-chip">● {sk.name}</span>)}</div>
-              <button className="btn btn-ghost sm" onClick={async () => { await runAction("新建模型草稿", () => apiJson("/api/workbench/assets/draft", { method: "POST", body: JSON.stringify({ name: loadedTarget?.name || stageTitle.split(" ")[0] || "CustomAsset", category: "prop", dimensions: scaleXYZ, scaleXYZ, tintHex, parts: stageParts, loadedTarget, vfxSockets: stageSockets }) })); refreshAll(); }}>保存为草稿</button>
+              <div className="gc-row" style={{ justifyContent: "space-between", alignItems: "center" }}>
+                <h4 style={{ margin: 0 }}>挂点 ({stageSockets.length}) · 草稿 ({drafts.length})</h4>
+                <button type="button" className="btn btn-ghost sm" onClick={handleAddSocket}>+ 挂点</button>
+              </div>
+              <div className="gc-chip-grid">
+                {stageSockets.map((sk) => (
+                  <span key={sk.name} className="gc-asset-chip" style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                    ● {sk.name}
+                    <button type="button" aria-label={`移除挂点 ${sk.name}`} onClick={() => handleRemoveSocket(sk.name)} style={{ border: "none", background: "transparent", color: "inherit", cursor: "pointer", padding: "0 2px", fontSize: 11 }}>×</button>
+                  </span>
+                ))}
+              </div>
+              <button className="btn btn-ghost sm" onClick={async () => {
+                const res = await runAction("新建模型草稿", () => apiJson("/api/workbench/assets/draft", { method: "POST", body: JSON.stringify({ name: loadedTarget?.name || stageTitle.split(" ")[0] || "CustomAsset", category: selectedModelSubcat || "prop", dimensions: scaleXYZ, scaleXYZ, tintHex, parts: stageParts, loadedTarget, vfxSockets: stageSockets }) }));
+                if (res?.ok && res.draft?.draftId) {
+                  bumpEditingContext({ source: "draft", activeDraftId: String(res.draft.draftId), draftVersionId: res.draft.versionId ? String(res.draft.versionId) : null, targetObjectId: null });
+                  setLoadedTarget(null);
+                }
+                refreshAll();
+              }}>保存为草稿</button>
             </section>
           )}
           <section className="gc-stage-col">
@@ -913,6 +1094,66 @@ export const CreatorWorkbenchPane: React.FC<{
                 <div style={{ fontSize: 11, color: "var(--ink-2)", marginBottom: 8 }}>
                   {treeActiveLod.label} · 预览 {treeActiveLod.actualPreviewTris ?? treeActiveLod.estimatedTris} 面（Roblox ≤ 20,000 {treeActiveLod.robloxCompliant ? "✓" : "!"}）· {treeActiveLod.strategy}
                 </div>
+              )}
+              {selectedPart ? (
+                <div style={{ border: "1px solid var(--line, rgba(255,255,255,0.1))", borderRadius: 8, padding: 8, marginBottom: 10 }} aria-label="单部件精修面板">
+                  <h4 style={{ marginTop: 0 }}>单部件精修 · {selectedPart.name}</h4>
+                  <div className="gc-row" style={{ gap: 6, marginBottom: 6 }}>
+                    <label style={{ fontSize: 11, flex: 1 }}>名称 <input aria-label="部件名称" value={selectedPart.name} onChange={(e) => handleUpdateSelectedPart({ name: e.target.value })} style={{ width: "100%" }} /></label>
+                    <label style={{ fontSize: 11 }}>形状
+                      <select aria-label="部件形状" value={selectedPart.shape || "block"} onChange={(e) => handleUpdateSelectedPart({ shape: e.target.value })}>
+                        <option value="block">方块</option>
+                        <option value="ball">球体</option>
+                        <option value="cylinder">圆柱</option>
+                        <option value="cone">圆锥</option>
+                        <option value="wedge">楔形</option>
+                      </select>
+                    </label>
+                  </div>
+                  <div className="gc-row" style={{ gap: 6, marginBottom: 6, alignItems: "center" }}>
+                    <label style={{ fontSize: 11 }}>颜色 <input aria-label="部件颜色" type="color" value={selectedPart.color || "#94a3b8"} onChange={(e) => handleUpdateSelectedPart({ color: e.target.value })} /></label>
+                    <label style={{ fontSize: 11, flex: 1 }}>材质
+                      <select aria-label="部件材质" value={selectedPart.material || "SmoothPlastic"} onChange={(e) => handleUpdateSelectedPart({ material: e.target.value })} style={{ width: "100%" }}>
+                        {["SmoothPlastic", "Plastic", "Wood", "WoodPlanks", "Metal", "Slate", "Concrete", "Neon", "Glass", "Grass", "Fabric"].map((m) => (
+                          <option key={m} value={m}>{m}</option>
+                        ))}
+                      </select>
+                    </label>
+                  </div>
+                  <label className="gc-slider-row"><span>透明度 ({(selectedPart.transparency ?? 0).toFixed(2)})</span><input aria-label="部件透明度" type="range" min={0} max={0.95} step={0.05} value={selectedPart.transparency ?? 0} onChange={(e) => handleUpdateSelectedPart({ transparency: Number(e.target.value) })} /></label>
+                  <div style={{ fontSize: 11, opacity: 0.8, marginTop: 4 }}>位置 (X / Y / Z)</div>
+                  <div className="gc-row" style={{ gap: 4, marginBottom: 4 }}>
+                    {(["X", "Y", "Z"] as const).map((axis, i) => (
+                      <input key={axis} aria-label={`部件位置${axis}`} type="number" step={0.1} value={Number((selectedPart.pos[i] ?? 0).toFixed(2))} onChange={(e) => {
+                        const nextPos: [number, number, number] = [...selectedPart.pos] as [number, number, number];
+                        nextPos[i] = Number(e.target.value) || 0;
+                        handleUpdateSelectedPart({ pos: nextPos });
+                      }} style={{ width: "32%" }} />
+                    ))}
+                  </div>
+                  <div style={{ fontSize: 11, opacity: 0.8 }}>尺寸 (W / H / D)</div>
+                  <div className="gc-row" style={{ gap: 4, marginBottom: 4 }}>
+                    {(["W", "H", "D"] as const).map((dim, i) => (
+                      <input key={dim} aria-label={`部件尺寸${dim}`} type="number" min={0.05} step={0.1} value={Number((selectedPart.size[i] ?? 1).toFixed(2))} onChange={(e) => {
+                        const nextSize: [number, number, number] = [...selectedPart.size] as [number, number, number];
+                        nextSize[i] = Math.max(0.05, Number(e.target.value) || 0.05);
+                        handleUpdateSelectedPart({ size: nextSize });
+                      }} style={{ width: "32%" }} />
+                    ))}
+                  </div>
+                  <div style={{ fontSize: 11, opacity: 0.8 }}>旋转角度 (RX / RY / RZ°)</div>
+                  <div className="gc-row" style={{ gap: 4 }}>
+                    {(["RX", "RY", "RZ"] as const).map((rotAxis, i) => (
+                      <input key={rotAxis} aria-label={`部件旋转${rotAxis}`} type="number" step={5} value={Math.round(((selectedPart.rot?.[i] ?? 0) * 180) / Math.PI)} onChange={(e) => {
+                        const cur = selectedPart.rot ? [...selectedPart.rot] : [0, 0, 0];
+                        cur[i] = ((Number(e.target.value) || 0) * Math.PI) / 180;
+                        handleUpdateSelectedPart({ rot: cur as [number, number, number] });
+                      }} style={{ width: "32%" }} />
+                    ))}
+                  </div>
+                </div>
+              ) : (
+                <div style={{ fontSize: 11, color: "var(--ink-2)", marginBottom: 8 }}>提示：点击左侧部件大纲或 3D 舞台中的部件，即可精修单个部件的位置、尺寸、旋转、形状与材质。</div>
               )}
               <h4>造型精修（先试测，再替换）</h4>
               <label className="gc-slider-row"><span>宽度 X ({scaleXYZ[0].toFixed(2)})</span><input type="range" min={0.4} max={2.2} step={0.05} value={scaleXYZ[0]} onChange={(e) => setScaleXYZ([Number(e.target.value), scaleXYZ[1], scaleXYZ[2]])} /></label>
