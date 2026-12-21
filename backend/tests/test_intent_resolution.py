@@ -309,6 +309,21 @@ class TestOrchestratorIntentPromptInjection(unittest.TestCase):
         routine = resolve_intent("给角色帽子改成深蓝色", workbench_ctx={"activeEditor": "model", "selectedPart": "Hat"})
         self.assertEqual(build_intent_turn_block(routine), "")
 
+        # High-risk destructive/writeback prompt must inject confirmation guard for chat orchestrator
+        high_risk = resolve_intent("清空整个地图并删除所有模型")
+        hblock = build_intent_turn_block(high_risk)
+        self.assertIn("高风险操作待确认", hblock)
+        self.assertIn("confirm_high_risk", hblock)
+        self.assertIn("建议开场口径", hblock)
+
+    def test_deictic_incremental_verbs_trigger_clarify_target_without_selection(self) -> None:
+        res = resolve_intent("把这个调大一点", workbench_ctx={"activeEditor": "workbench", "selectedPart": ""})
+        self.assertEqual(res["strategy"], "clarify_target")
+        self.assertFalse(res["targetResolved"])
+        res_selected = resolve_intent("把这个调大一点", workbench_ctx={"activeEditor": "workbench", "selectedPart": "Roof"})
+        self.assertNotEqual(res_selected["strategy"], "clarify_target")
+        self.assertTrue(res_selected["targetResolved"])
+
     def test_orchestrator_run_turn_signature_accepts_intent_resolution(self) -> None:
         import inspect
         from gas.agent.orchestrator import AgentOrchestrator

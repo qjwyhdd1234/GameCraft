@@ -58,7 +58,9 @@ _BULK_DESTRUCTIVE_RE = re.compile(
 # Mutating verbs for constraint-conflict checking
 _MUTATE_VERB_RE = re.compile(
     r"(?:删|删除|删掉|移除|清空|拆|拆掉|拆了|改|修改|改成|替换|覆盖|重做|重生成|"
-    r"移动|挪|挪走|换掉|去掉|抹掉|推平|铲平|调整|放大|缩小|旋转|拉高|拉宽|改宽|改窄|改色|涂|"
+    r"移动|挪|挪走|换掉|去掉|抹掉|推平|铲平|调整|调大|调小|调高|调低|调亮|调暗|"
+    r"放大|缩小|变大|变小|变高|变低|变亮|变暗|改大|改小|改高|改低|改亮|改暗|"
+    r"旋转|拉高|拉宽|拉长|缩短|加宽|加高|改宽|改窄|改色|涂|"
     r"delete|remove|clear|replace|modify|change|move|destroy|overwrite|resize|scale|rotate|recolor)",
     re.IGNORECASE,
 )
@@ -349,6 +351,10 @@ def format_resolution_guidance(resolution: dict[str, Any]) -> str:
         parts.append(
             "[目标待确认] 用户使用了指代词但当前无选中对象，先简短确认目标对象再执行修改，避免改错对象。"
         )
+    elif strategy == "confirm_high_risk":
+        parts.append(
+            "[高风险操作待确认] 本次请求涉及实机写回或大范围清空/删除，务必先向用户简短说明影响范围并确认后再执行，执行前先保存快照以便一键撤销。"
+        )
 
     return " ".join(parts).strip()
 
@@ -373,7 +379,12 @@ def build_intent_turn_block(resolution: dict[str, Any] | None) -> str:
         f"- 执行要求: {hint}",
     ]
     spoken_plan = str(resolution.get("spokenPlan") or "").strip()
-    if spoken_plan and strategy in ("execute_preview_with_assumption", "confirm_constraint_conflict", "clarify_target"):
+    if spoken_plan and strategy in (
+        "execute_preview_with_assumption",
+        "confirm_constraint_conflict",
+        "confirm_high_risk",
+        "clarify_target",
+    ):
         lines.append(f"- 建议开场口径: {spoken_plan}")
     return "\n".join(lines)
 
