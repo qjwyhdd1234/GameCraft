@@ -25,7 +25,7 @@ CREATOR_WORKBENCH_TOOL_SCHEMAS: list[dict[str, Any]] = [
     },
     {
         "name": "asset_workbench_action",
-        "description": "Modeling workbench: catalog, list_drafts, create_draft, replace_in_place, rollback, save_version, list_versions, restore_version, diff_versions, set_version_lock, update_material, apply_material_preset, configure_rig, validate_rig, configure_damage_states, export_roundtrip, import_roundtrip, audit_quality.",
+        "description": "Modeling workbench: catalog, list_drafts, create_draft, replace_in_place, rollback, save_version, list_versions, restore_version, diff_versions, set_version_lock, update_material, apply_material_preset, configure_rig, validate_rig, configure_damage_states, export_roundtrip, import_roundtrip, audit_quality, tree_presets, configure_tree, voice_tune_tree.",
         "parameters": {"type": "object", "properties": {"action": {"type": "string"}, "payload": {"type": "object"}}, "required": ["action"]},
     },
     {
@@ -215,6 +215,17 @@ async def _exec_asset_vfx(name: str, action: str, args: dict[str, Any], payload:
             return aw.import_roundtrip_package(dict(payload.get("package") or {}), overwrite_draft_id=str(payload.get("overwriteDraftId") or ""))
         if action == "audit_quality":
             return aw.audit_asset_quality(str(payload.get("draftId") or ""))
+        if action == "tree_presets":
+            return aw.list_tree_presets()
+        if action in ("configure_tree", "voice_tune_tree"):
+            return aw.configure_parametric_tree(
+                draft_id=str(payload.get("draftId") or ""),
+                name=str(payload.get("name") or ""),
+                species=str(payload.get("species") or ""),
+                recipe_patch=payload.get("recipe") if isinstance(payload.get("recipe"), dict) else None,
+                voice_utterance=str(payload.get("voiceUtterance") or payload.get("utterance") or ""),
+                lod_level=payload.get("lodLevel"),
+            )
         return {"ok": False, "error": f"unknown asset_workbench_action: {action}"}
     vw = workbench_service(VfxWorkbenchManager, data_dir)
     vid = str(args.get("vfx_id") or payload.get("vfxId") or "wind_lantern_flame")

@@ -250,6 +250,8 @@ class CreationFlowManager:
             return {"ok": False, "error": f"draft not found: {draft_id}"}
 
         asset_id = f"wb_{draft_id}"
+        merged_recipe = copy.deepcopy(recipe or draft.get("treeRecipe") or {})
+        effective_seed = int(merged_recipe.get("seed", seed)) if isinstance(merged_recipe, dict) else int(seed)
         asset_record = {
             "id": asset_id,
             "assetId": asset_id,
@@ -257,13 +259,19 @@ class CreationFlowManager:
             "category": draft.get("category") or "props",
             "source": "asset_workbench",
             "draftId": draft_id,
+            "proceduralType": draft.get("proceduralType") or "",
             "dimensions": copy.deepcopy(draft.get("dimensions") or [2.0, 2.0, 2.0]),
+            "size": copy.deepcopy(draft.get("dimensions") or [2.0, 2.0, 2.0]),
+            "color": draft.get("colorHex") or "#c8a97e",
             "colorHex": draft.get("colorHex") or "#c8a97e",
             "originAnchor": draft.get("originAnchor") or "bottom_center",
             "vfxSockets": copy.deepcopy(draft.get("vfxSockets") or []),
+            "parts": copy.deepcopy(draft.get("parts") or []),
+            "lodSummary": copy.deepcopy(draft.get("lodSummary") or []),
             "tags": list(dict.fromkeys([*(draft.get("tags") or []), "workbench", "promoted"])),
-            "recipe": copy.deepcopy(recipe or {}),
-            "seed": int(seed),
+            "recipe": merged_recipe,
+            "treeRecipe": copy.deepcopy(draft.get("treeRecipe")) if draft.get("treeRecipe") else None,
+            "seed": effective_seed,
         }
         registered = map_editor.library.register_asset(asset_record)
         self._state.setdefault("draftToAsset", {})[draft_id] = asset_id

@@ -1379,6 +1379,126 @@ class AssetWorkbenchManager:
             "rigValidation": rig_check,
         }
 
+    def list_tree_presets(self) -> Dict[str, Any]:
+        from .procedural_tree import TREE_SPECIES_PRESETS
+        return {
+            "ok": True,
+            "presets": [copy.deepcopy(v) for v in TREE_SPECIES_PRESETS.values()],
+        }
+
+    def configure_parametric_tree(
+        self,
+        *,
+        draft_id: str = "",
+        name: str = "",
+        species: str = "",
+        recipe_patch: Optional[Dict[str, Any]] = None,
+        voice_utterance: str = "",
+        lod_level: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Native Modeling Workbench parametric tree creation & real-time slider/voice tuning."""
+        from .procedural_tree import (
+            TREE_SPECIES_PRESETS,
+            generate_tree_parts,
+            normalize_tree_recipe,
+            parse_tree_voice_patch,
+        )
+
+        existing = self._state.get("drafts", {}).get(draft_id) if draft_id else None
+        if draft_id and not existing:
+            return {"ok": False, "error": f"draft not found: {draft_id}"}
+        if existing and existing.get("versionLocked"):
+            return {"ok": False, "error": "version_locked", "message": "该树木资产已开启版本锁定，请先解锁再调参。"}
+
+        base_recipe = copy.deepcopy((existing or {}).get("treeRecipe") or {})
+        if species and species in TREE_SPECIES_PRESETS and not base_recipe:
+            base_recipe = copy.deepcopy(TREE_SPECIES_PRESETS[species])
+        elif species and species in TREE_SPECIES_PRESETS and species != base_recipe.get("species"):
+            # Explicit species switch resets base preset before applying overrides
+            base_recipe = copy.deepcopy(TREE_SPECIES_PRESETS[species])
+
+        voice_summary = ""
+        changed_fields: List[str] = []
+        if voice_utterance and str(voice_utterance).strip():
+            parsed = parse_tree_voice_patch(str(voice_utterance), base_recipe)
+            if not parsed.get("ok"):
+                return {
+                    "ok": False,
+                    "error": parsed.get("error") or "no_tree_param_matched",
+                    "message": parsed.get("summary") or "未识别到具体树木参数调整指令。",
+                }
+            base_recipe.update(parsed["patch"])
+            voice_summary = str(parsed.get("summary") or "")
+            changed_fields = list(parsed.get("changedFields") or [])
+
+        if isinstance(recipe_patch, dict):
+            for k, v in recipe_patch.items():
+                if v is not None:
+                    base_recipe[k] = copy.deepcopy(v)
+                    if k not in changed_fields:
+                        changed_fields.append(k)
+
+        if lod_level is not None:
+            try:
+                base_recipe["lodLevel"] = int(lod_level)
+                if "lodLevel" not in changed_fields:
+                    changed_fields.append("lodLevel")
+            except (TypeError, ValueError):
+                return {"ok": False, "error": "invalid lodLevel"}
+
+        norm = normalize_tree_recipe(base_recipe, species=str(base_recipe.get("species") or species or "pine"))
+        gen = generate_tree_parts(norm)
+        sp_meta = TREE_SPECIES_PRESETS.get(norm["species"], {})
+        resolved_name = str(name or (existing or {}).get("name") or f"参数化{sp_meta.get('label', '树木').split('/')[0].strip()}")
+        primary_col = (norm.get("foliageColors") or [norm["barkColor"]])[0] if norm.get("canopyDensity", 0) > 0.05 else norm["barkColor"]
+
+        if existing is None:
+            created = self.create_asset_draft(
+                name=resolved_name,
+                category="vegetation",
+                dimensions=gen["dimensions"],
+                color_hex=str(primary_col),
+                origin_anchor="bottom_center",
+                collision_mode="box",
+                uv_verified=True,
+                vfx_sockets=gen["sockets"],
+                tags=["vegetation", "parametric_tree", norm["species"], norm["season"]],
+                parts=gen["parts"],
+            )
+            did = created["draftId"]
+            stored = self._state["drafts"][did]
+        else:
+            did = draft_id
+            stored = existing
+            stored["name"] = resolved_name
+            stored["category"] = "vegetation"
+            stored["dimensions"] = gen["dimensions"]
+            stored["colorHex"] = str(primary_col)
+            stored["parts"] = gen["parts"]
+            stored["vfxSockets"] = gen["sockets"]
+            stored["tags"] = list(dict.fromkeys([*(stored.get("tags") or []), "vegetation", "parametric_tree", norm["species"], norm["season"]]))
+
+        stored["proceduralType"] = "tree"
+        stored["treeRecipe"] = gen["recipe"]
+        stored["lodSummary"] = gen["lodSummary"]
+        stored["activeLod"] = gen["activeLod"]
+        stored["updatedAt"] = _now_iso()
+        self._save()
+
+        return {
+            "ok": True,
+            "draftId": did,
+            "draft": copy.deepcopy(stored),
+            "recipe": gen["recipe"],
+            "parts": gen["parts"],
+            "sockets": gen["sockets"],
+            "dimensions": gen["dimensions"],
+            "lodSummary": gen["lodSummary"],
+            "activeLod": gen["activeLod"],
+            "changedFields": changed_fields,
+            "voiceSummary": voice_summary,
+        }
+
 
 DEFAULT_WIND_LANTERN_VFX: Dict[str, Any] = {
     "vfxId": "wind_lantern_flame",

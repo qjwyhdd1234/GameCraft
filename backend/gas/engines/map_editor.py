@@ -221,6 +221,9 @@ class AssetLibraryStore:
             "tags": list(asset.get("tags") or []),
             "createdAt": now,
         }
+        for opt_key in ("proceduralType", "treeRecipe", "parts", "lodSummary", "seed", "metadata"):
+            if opt_key in asset and asset[opt_key] is not None:
+                entry[opt_key] = asset[opt_key]
         if requested_aid:
             for idx, existing in enumerate(self._state["customAssets"]):
                 if str(existing.get("assetId") or "").strip() == requested_aid:

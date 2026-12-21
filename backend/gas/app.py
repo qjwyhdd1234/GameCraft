@@ -4308,6 +4308,21 @@ def create_app(
     async def api_workbench_asset_audit(draft_id: str):
         return asset_workbench.audit_asset_quality(draft_id)
 
+    @app.get("/api/workbench/assets/tree/presets")
+    async def api_workbench_tree_presets():
+        return asset_workbench.list_tree_presets()
+
+    @app.post("/api/workbench/assets/tree/configure")
+    async def api_workbench_tree_configure(payload: dict[str, Any]):
+        return asset_workbench.configure_parametric_tree(
+            draft_id=str(payload.get("draftId") or ""),
+            name=str(payload.get("name") or ""),
+            species=str(payload.get("species") or ""),
+            recipe_patch=payload.get("recipe") if isinstance(payload.get("recipe"), dict) else None,
+            voice_utterance=str(payload.get("voiceUtterance") or payload.get("utterance") or ""),
+            lod_level=payload.get("lodLevel"),
+        )
+
     @app.get("/api/workbench/vfx/catalog")
     async def api_workbench_vfx_catalog():
         return vfx_workbench.get_catalog()

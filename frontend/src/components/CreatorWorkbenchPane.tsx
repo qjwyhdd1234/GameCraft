@@ -99,6 +99,14 @@ export const CreatorWorkbenchPane: React.FC<{
   const [selectedModelSubcat, setSelectedModelSubcat] = useState<string>("props");
   const [selectedMatPreset, setSelectedMatPreset] = useState<string>("brushed_steel");
   const [assetAudit, setAssetAudit] = useState<any>(null);
+  const [treeDraftId, setTreeDraftId] = useState<string>("");
+  const [treeRecipe, setTreeRecipe] = useState<Record<string, any>>({
+    species: "pine", trunkHeight: 9.5, trunkRadius: 0.48, trunkCurve: 0.18,
+    branchStartRatio: 0.38, branchAngleDeg: 58, canopySpread: 1.05, canopyDensity: 1.0,
+    seed: 42, lodLevel: 0,
+  });
+  const [treeActiveLod, setTreeActiveLod] = useState<any>(null);
+  const [treeVoiceInput, setTreeVoiceInput] = useState<string>("");
   const [vfxEventType, setVfxEventType] = useState<string>("OnHit");
   const [vfxCueType, setVfxCueType] = useState<string>("emit");
   const [vfxBudgetAudit, setVfxBudgetAudit] = useState<any>(null);
@@ -457,6 +465,35 @@ export const CreatorWorkbenchPane: React.FC<{
     } finally { setCmdSending(false); }
   };
 
+  const applyTreeConfig = useCallback(async (label: string, payload: Record<string, any>) => {
+    const res = await runAction(label, () => apiJson("/api/workbench/assets/tree/configure", {
+      method: "POST",
+      body: JSON.stringify({ draftId: treeDraftId || undefined, ...payload }),
+    }));
+    if (res?.ok && res.draft) {
+      const d = res.draft;
+      setTreeDraftId(String(d.draftId || ""));
+      if (res.recipe) setTreeRecipe(res.recipe);
+      if (res.activeLod) setTreeActiveLod(res.activeLod);
+      if (Array.isArray(res.parts) && res.parts.length) {
+        setStageParts(res.parts);
+        setStageSockets(Array.isArray(res.sockets) ? res.sockets : []);
+        setStageTitle(String(d.name || "参数化树木"));
+        setLoadedTarget(null);
+        setLoadError("");
+        setSelectedPartName("");
+        setScaleXYZ([1, 1, 1]);
+        setTintHex("");
+      }
+      setDrafts((prev) => {
+        const rest = prev.filter((item: any) => item.draftId !== d.draftId);
+        return [...rest, d];
+      });
+      if (res.voiceSummary) setStatusMsg(`语音调参完成：${res.voiceSummary}`);
+    }
+    return res;
+  }, [runAction, treeDraftId]);
+
   const batches = (mapState?.batches ?? []).filter((b: any) => !b.meta?.projectId || b.meta.projectId === project);
   const recentBatch = batches[0];
   const undoBatch = batches.find((b: any) => b.status === "committed");
@@ -550,16 +587,46 @@ export const CreatorWorkbenchPane: React.FC<{
           </section>}
           <div className="gc-map-section">
             <h4>撒点与植树工具（80×80 · 道路/坡度/锁定避让）</h4>
-            <div className="gc-row">
+            <div className="gc-row" style={{ flexWrap: "wrap", gap: 6 }}>
               <label style={{ fontSize: 12 }}>目标数量 <input type="number" min={1} max={120} value={layout.maxItems} onChange={event => {
                 setLayout({ ...layout, maxItems: Math.max(1, Math.min(120, Math.round(Number(event.target.value) || 1))) });
                 setPlacements([]);
-              }} style={{ width: 64 }} /></label>
+              }} style={{ width: 58 }} /></label>
+              <label style={{ fontSize: 12 }}>最小间距 <input type="number" min={2} max={30} value={layout.minSpacing} onChange={event => {
+                setLayout({ ...layout, minSpacing: Math.max(2, Math.min(30, Number(event.target.value) || 6)) });
+                setPlacements([]);
+              }} style={{ width: 52 }} /></label>
+              <label style={{ fontSize: 12 }}>Seed <input type="number" value={layout.seed} onChange={event => {
+                setLayout({ ...layout, seed: Math.round(Number(event.target.value) || 1) });
+                setPlacements([]);
+              }} style={{ width: 58 }} /></label>
               <button className="btn btn-primary sm" onClick={async () => {
                 const preview = await runAction("预览营地撒点", () => apiJson("/api/map-editor/scatter/estimate", { method: "POST", body: JSON.stringify(mapPayload) }));
                 if (preview?.placements) setPlacements(preview.placements);
               }}>预览撒点</button>
               <button className="btn btn-ghost sm" disabled={!placements.length || !!agentJob} onClick={() => runAction("提交撒点批次", () => apiJson("/api/map-editor/scatter/apply", { method: "POST", body: JSON.stringify({ ...mapPayload, expectedPlacements: placements }) }))}>写入 Studio</button>
+            </div>
+            <div style={{ fontSize: 11, color: "var(--ink-2)", marginTop: 6 }}>选择撒播资产（含建模编辑器调好入库的参数化树）：</div>
+            <div className="gc-row" style={{ flexWrap: "wrap", gap: 5, marginTop: 4 }}>
+              {assets.slice(0, 16).map((a: any) => {
+                const aid = String(a.assetId || a.id || "");
+                const active = layout.assetIds.includes(aid);
+                return (
+                  <button
+                    key={aid}
+                    type="button"
+                    className={active ? "btn btn-primary sm" : "btn btn-ghost sm"}
+                    aria-pressed={active}
+                    onClick={() => {
+                      const nextIds = active
+                        ? (layout.assetIds.length > 1 ? layout.assetIds.filter((id) => id !== aid) : layout.assetIds)
+                        : [...layout.assetIds, aid];
+                      setLayout({ ...layout, assetIds: nextIds });
+                      setPlacements([]);
+                    }}
+                  >{a.proceduralType === "tree" ? `🌲 ${a.name}` : a.name}</button>
+                );
+              })}
             </div>
           </div>
           <div className="gc-map-section">
@@ -630,13 +697,12 @@ export const CreatorWorkbenchPane: React.FC<{
               <h4>部件大纲与资产</h4>
               <div className="gc-row">
                 <button className="btn btn-primary sm" onClick={() => pullStudioSnapshot("", "", true)}>拉取 Studio 选中</button>
-                {([ ["森林树", "萤光森林树", DEMO_TREE_PARTS], ["风灯", "铁艺风灯", DEMO_LANTERN_PARTS] ] as const).map(([label, title, parts]) => (
-                  <button key={label} className="btn btn-ghost sm" disabled={loadingModel} onClick={() => {
-                    setStageParts(parts); setStageTitle(`示例 · ${title}`); setLoadedTarget(null); setLoadError(""); setSelectedPartName("");
-                    setPrevious(null); setScaleXYZ([1, 1, 1]); setTintHex(""); setTargetIds("");
-                    setStageSockets(label === "风灯" ? [{ name: "lantern_flame", offset: [0, 5.2, 0] }] : []);
-                  }}>{label}</button>
-                ))}
+                <button className="btn btn-ghost sm" disabled={loadingModel} onClick={() => void applyTreeConfig("载入参数化森林树", { species: treeRecipe.species || "pine", recipe: treeRecipe })}>森林树</button>
+                <button className="btn btn-ghost sm" disabled={loadingModel} onClick={() => {
+                  setStageParts(DEMO_LANTERN_PARTS); setStageTitle("示例 · 铁艺风灯"); setLoadedTarget(null); setLoadError(""); setSelectedPartName("");
+                  setPrevious(null); setScaleXYZ([1, 1, 1]); setTintHex(""); setTargetIds("");
+                  setStageSockets([{ name: "lantern_flame", offset: [0, 5.2, 0] }]);
+                }}>风灯</button>
               </div>
               {loadError && (
                 <div className="gc-notice" style={{ fontSize: 11 }}>{loadError}</div>
@@ -673,6 +739,80 @@ export const CreatorWorkbenchPane: React.FC<{
           </section>
           {showManualPanels && (
             <section className="gc-panel-col">
+              <h4>参数化树木调参（原生建模 · 5级LOD · 语音）</h4>
+              <div className="gc-row" style={{ flexWrap: "wrap", gap: 4, marginBottom: 6 }}>
+                {([
+                  ["pine", "古松"], ["oak", "橡树"], ["maple", "红枫"], ["sakura", "绯樱"],
+                  ["birch", "白桦"], ["willow", "垂柳"], ["winter_dead", "冬树"],
+                ] as const).map(([spId, spLabel]) => (
+                  <button
+                    key={spId}
+                    type="button"
+                    className={treeRecipe.species === spId && treeDraftId ? "btn btn-primary sm" : "btn btn-ghost sm"}
+                    aria-pressed={treeRecipe.species === spId && Boolean(treeDraftId)}
+                    onClick={() => void applyTreeConfig(`切换树种：${spLabel}`, { species: spId })}
+                  >{spLabel}</button>
+                ))}
+              </div>
+              <div className="gc-row" style={{ gap: 4, marginBottom: 6 }}>
+                <input
+                  aria-label="语音或自然语言树木调参"
+                  value={treeVoiceInput}
+                  onChange={(e) => setTreeVoiceInput(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && treeVoiceInput.trim()) {
+                      void applyTreeConfig("语音实时调树", { voiceUtterance: treeVoiceInput.trim() }).then((r) => { if (r?.ok) setTreeVoiceInput(""); });
+                    }
+                  }}
+                  placeholder="口语调树：树冠撑开一点、换红枫、再高2米"
+                  style={{ flex: 1, minWidth: 120 }}
+                />
+                <button
+                  type="button"
+                  className="btn btn-primary sm"
+                  disabled={!treeVoiceInput.trim()}
+                  onClick={() => void applyTreeConfig("语音实时调树", { voiceUtterance: treeVoiceInput.trim() }).then((r) => { if (r?.ok) setTreeVoiceInput(""); })}
+                >调树</button>
+              </div>
+              <label className="gc-slider-row"><span>树高 ({Number(treeRecipe.trunkHeight || 9.5).toFixed(1)}m)</span><input type="range" min={3} max={20} step={0.5} value={Number(treeRecipe.trunkHeight || 9.5)} onChange={(e) => { const v = Number(e.target.value); setTreeRecipe((r) => ({ ...r, trunkHeight: v })); void applyTreeConfig("调整树高", { recipe: { trunkHeight: v } }); }} /></label>
+              <label className="gc-slider-row"><span>树干粗细 ({Number(treeRecipe.trunkRadius || 0.48).toFixed(2)})</span><input type="range" min={0.18} max={1.2} step={0.04} value={Number(treeRecipe.trunkRadius || 0.48)} onChange={(e) => { const v = Number(e.target.value); setTreeRecipe((r) => ({ ...r, trunkRadius: v })); void applyTreeConfig("调整树干粗细", { recipe: { trunkRadius: v } }); }} /></label>
+              <label className="gc-slider-row"><span>树干弯曲 ({Number(treeRecipe.trunkCurve || 0.18).toFixed(2)})</span><input type="range" min={0} max={1} step={0.05} value={Number(treeRecipe.trunkCurve || 0.18)} onChange={(e) => { const v = Number(e.target.value); setTreeRecipe((r) => ({ ...r, trunkCurve: v })); void applyTreeConfig("调整弯曲度", { recipe: { trunkCurve: v } }); }} /></label>
+              <label className="gc-slider-row"><span>起枝高度 ({Math.round(Number(treeRecipe.branchStartRatio || 0.38) * 100)}%)</span><input type="range" min={0.2} max={0.72} step={0.04} value={Number(treeRecipe.branchStartRatio || 0.38)} onChange={(e) => { const v = Number(e.target.value); setTreeRecipe((r) => ({ ...r, branchStartRatio: v })); void applyTreeConfig("调整起枝高度", { recipe: { branchStartRatio: v } }); }} /></label>
+              <label className="gc-slider-row"><span>分枝夹角 ({Math.round(Number(treeRecipe.branchAngleDeg || 58))}°)</span><input type="range" min={20} max={75} step={2} value={Number(treeRecipe.branchAngleDeg || 58)} onChange={(e) => { const v = Number(e.target.value); setTreeRecipe((r) => ({ ...r, branchAngleDeg: v })); void applyTreeConfig("调整分枝角", { recipe: { branchAngleDeg: v } }); }} /></label>
+              <label className="gc-slider-row"><span>冠幅舒展 ({Number(treeRecipe.canopySpread || 1.05).toFixed(2)})</span><input type="range" min={0.6} max={1.9} step={0.05} value={Number(treeRecipe.canopySpread || 1.05)} onChange={(e) => { const v = Number(e.target.value); setTreeRecipe((r) => ({ ...r, canopySpread: v })); void applyTreeConfig("调整冠幅", { recipe: { canopySpread: v } }); }} /></label>
+              <label className="gc-slider-row"><span>叶簇密度 ({Number(treeRecipe.canopyDensity ?? 1.0).toFixed(2)})</span><input type="range" min={0} max={1.5} step={0.05} value={Number(treeRecipe.canopyDensity ?? 1.0)} onChange={(e) => { const v = Number(e.target.value); setTreeRecipe((r) => ({ ...r, canopyDensity: v })); void applyTreeConfig("调整叶簇密度", { recipe: { canopyDensity: v } }); }} /></label>
+              <div className="gc-row" style={{ flexWrap: "wrap", gap: 4, marginTop: 4, marginBottom: 6 }}>
+                {[0, 1, 2, 3, 4].map((lv) => (
+                  <button
+                    key={lv}
+                    type="button"
+                    className={Number(treeRecipe.lodLevel || 0) === lv ? "btn btn-primary sm" : "btn btn-ghost sm"}
+                    onClick={() => void applyTreeConfig(`切换 LOD${lv}`, { lodLevel: lv })}
+                  >LOD{lv}</button>
+                ))}
+                <button type="button" className="btn btn-ghost sm" onClick={() => void applyTreeConfig("随机新种子", { recipe: { seed: Math.floor(Math.random() * 9000) + 100 } })}>换种子 #{treeRecipe.seed}</button>
+                <button
+                  type="button"
+                  className="btn btn-primary sm"
+                  disabled={!treeDraftId}
+                  onClick={async () => {
+                    const res = await runAction("参数化树入库并前往地图撒树", () => apiJson("/api/workbench/flow/promote-to-map", {
+                      method: "POST",
+                      body: JSON.stringify({ draftId: treeDraftId, mode: "place", position: [0, 0, 0] }),
+                    }));
+                    if (res?.ok && res.assetId) {
+                      setLayout((prev) => ({ ...prev, assetIds: [String(res.assetId)] }));
+                      setPlacements([]);
+                      onTabChange("map");
+                    }
+                  }}
+                >入库去地图撒树</button>
+              </div>
+              {treeActiveLod && (
+                <div style={{ fontSize: 11, color: "var(--ink-2)", marginBottom: 8 }}>
+                  {treeActiveLod.label} · 估算 {treeActiveLod.estimatedTris} 面（Roblox ≤ 20,000 {treeActiveLod.robloxCompliant ? "✓" : "!"}）· {treeActiveLod.strategy}
+                </div>
+              )}
               <h4>造型精修（先试测，再替换）</h4>
               <label className="gc-slider-row"><span>宽度 X ({scaleXYZ[0].toFixed(2)})</span><input type="range" min={0.4} max={2.2} step={0.05} value={scaleXYZ[0]} onChange={(e) => setScaleXYZ([Number(e.target.value), scaleXYZ[1], scaleXYZ[2]])} /></label>
               <label className="gc-slider-row"><span>高度 Y ({scaleXYZ[1].toFixed(2)})</span><input type="range" min={0.4} max={2.2} step={0.05} value={scaleXYZ[1]} onChange={(e) => setScaleXYZ([scaleXYZ[0], Number(e.target.value), scaleXYZ[2]])} /></label>
