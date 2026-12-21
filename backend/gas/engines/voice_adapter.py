@@ -32,7 +32,7 @@ import uuid
 
 from ..agent.feature_builder import upsert_feature_plan
 from ..agent.editor_tasks import EDITORS, edit_stage, read_stage, execute_forest_task
-from .voice_navigation import VOICE_UI_ACTIONS, VOICE_VIEW_ACTIONS, match_navigation
+from .voice_navigation import VOICE_CONTENT_PREVIEW_ACTIONS, VOICE_UI_ACTIONS, VOICE_VIEW_ACTIONS, match_navigation
 from .intent_resolution import resolve_intent
 from ..config import APP_DATA_DIR, SNAPSHOTS_DIR, ConfigStore
 from ..db import StudioDB
@@ -1479,6 +1479,53 @@ class VoiceAdapterEngine:
                 locked_objects = []
         return wb_ctx, must_preserve, locked_objects
 
+    async def _run_deterministic_stage_job(
+        self,
+        payload: dict[str, Any],
+        instruction: str,
+        caller: str,
+        intent_res: dict[str, Any],
+    ) -> dict[str, Any]:
+        if any(active.get("status") == "running" for active in self._jobs.values()):
+            return self._refuse("已有任务在执行，未重复提交。")
+        proj, sid = self._active_project_and_session()
+        job_id = f"vj_{uuid.uuid4().hex[:8]}"
+        job = {
+            "id": job_id,
+            "title": instruction[:60],
+            "domain": "workbench_modeling",
+            "stageEdit": True,
+            "deterministic": True,
+            "editor": "workbench",
+            "action": str(payload.get("action") or ""),
+            "caller": caller,
+            "projectId": str((proj or {}).get("id") or ""),
+            "sessionId": str(sid or ""),
+            "startedAt": int(time.time()),
+            "finishedAt": 0,
+            "status": "running",
+            "stage": "正在执行确定性建模舞台动作",
+            "summary": "",
+        }
+        self._jobs[job_id] = job
+        await self._emit_ui({"type": "voice_status", "voice": self.status()})
+        await self._push_voice_event("job_started", {"job": dict(job)})
+        ui_res = await self._tool_control_ui({"action": "ui.workbench_action", "payload": payload})
+        ok = bool(ui_res.get("ok"))
+        job["finishedAt"] = int(time.time())
+        job["status"] = "done" if ok else "failed"
+        job["stage"] = "已完成" if ok else "执行失败"
+        job["summary"] = str(ui_res.get("spokenSummary") or ui_res.get("error") or instruction)
+        await self._emit_ui({"type": "voice_status", "voice": self.status()})
+        await self._push_voice_event("job_done", {"job": dict(job)})
+        if ok and sid:
+            self._append_voice_timeline_note(str(sid), f"🎙 语音建模动作：{instruction}")
+        merged_data = dict(ui_res.get("data") or {})
+        merged_data["job"] = dict(job)
+        merged_data["deterministic"] = True
+        merged_data["intentResolution"] = intent_res
+        return {**ui_res, "jobId": job_id, "data": merged_data}
+
     async def _tool_dispatch(self, params: dict[str, Any], caller: str) -> dict[str, Any]:
         instruction = str(params.get("instruction") or "").strip()
         if not instruction:
@@ -1491,16 +1538,20 @@ class VoiceAdapterEngine:
             if navigation and navigation[1].get("panel") == "creator_workbench":
                 return await self._tool_control_ui({"action": navigation[0], "payload": navigation[1]})
             if navigation and navigation[0] == "ui.workbench_action" and str(navigation[1].get("action")) in VOICE_VIEW_ACTIONS and self.control_plane:
-                ui_res = await self._tool_control_ui({"action": navigation[0], "payload": navigation[1]})
+                action_name = str(navigation[1].get("action") or "")
                 wb_ctx, must_preserve, locked_objects = self._collect_intent_context()
+                is_content_action = action_name in VOICE_CONTENT_PREVIEW_ACTIONS
                 intent_res = resolve_intent(
                     instruction,
                     workbench_ctx=wb_ctx,
                     must_preserve=must_preserve,
                     locked_objects=locked_objects,
-                    is_local_ui_action=True,
+                    is_local_ui_action=not is_content_action,
                 )
                 await self._emit_ui({"type": "voice_intent_resolution", "resolution": intent_res})
+                if is_content_action:
+                    return await self._run_deterministic_stage_job(navigation[1], instruction, caller, intent_res)
+                ui_res = await self._tool_control_ui({"action": navigation[0], "payload": navigation[1]})
                 ui_res.setdefault("data", {})["intentResolution"] = intent_res
                 return ui_res
         stage = None

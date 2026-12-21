@@ -63,6 +63,11 @@ VOICE_VIEW_ACTIONS = {
     "model_ground_snap", "model_duplicate_part", "model_mirror_part",
     "model_undo", "model_redo", "model_add_socket",
 }
+VOICE_CONTENT_PREVIEW_ACTIONS = {
+    "model_add_part", "model_prop_preset", "model_palette",
+    "model_ground_snap", "model_duplicate_part", "model_mirror_part",
+    "model_add_socket",
+}
 CONTENT_REQUEST = re.compile(r"代码|脚本|编程|逻辑|修复|重构|编写|写回|应用到实机|替换回实机|改造|创建|生成|添加|新增|删除|重做|细化|制作|建造|修改|改成|改为|调整|调到|调成|变成|变大|变小|放大一点|缩小一点|树冠|树干|树枝|这棵|移速|跳跃高度|血量|模型变|模型染色|重置大小|重置缩放|变出|调为|设为|加快|加密|降低|提高|火星|焰心|烟雾层|移动速度|生命上限")
 
 _HARD_AGENT_GUARD = re.compile(

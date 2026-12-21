@@ -288,6 +288,84 @@ def _validate_workbench_constraints_before_apply(
     return None
 
 
+_VFX_PROTECT_PREFIXES = (
+    (("烟雾", "烟雾层", "smoke"), "smoke."),
+    (("火星", "火花", "spark", "sparks"), "sparks."),
+    (("核心", "焰心", "火焰", "火芯", "core"), "core."),
+    (("灯光", "火光", "光源", "光晕", "light"), "light."),
+)
+
+_ENTITY_PROTECT_KEYS = (
+    (("跳跃高度", "跳高", "跳跃", "jumpheight", "jumppower", "jump"), ("JumpHeight", "JumpPower")),
+    (("移速", "移动速度", "跑速", "速度", "walkspeed", "speed"), ("WalkSpeed",)),
+    (("生命上限", "最大生命", "血量上限", "maxhealth"), ("MaxHealth",)),
+    (("血量", "生命值", "当前生命", "health"), ("Health",)),
+)
+
+_MAP_PROTECT_KEYS = (
+    (("种子", "随机种子", "seed"), ("seed",)),
+    (("间距", "最小间距", "minspacing", "spacing"), ("minSpacing",)),
+    (("数量", "棵数", "最大数量", "maxitems", "count"), ("maxItems",)),
+    (("素材", "资产", "assetids", "assets"), ("assetIds",)),
+)
+
+
+def _norm_val(val):
+    if isinstance(val, str):
+        s = val.strip()
+        if s.startswith("#"):
+            return s.lower()
+        return s
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        return round(float(val), 4)
+    return val
+
+
+def _validate_values_constraints_before_apply(
+    editor: str,
+    old_values: dict,
+    new_values: dict,
+    constraints: list,
+) -> str | None:
+    if not constraints or not isinstance(old_values, dict) or not isinstance(new_values, dict):
+        return None
+    preserve_targets = [
+        str(c.get("target") or "").strip()
+        for c in constraints
+        if isinstance(c, dict) and c.get("kind") == "preserve" and str(c.get("target") or "").strip()
+    ]
+    if not preserve_targets:
+        return None
+    all_keys = list(dict.fromkeys([*old_values.keys(), *new_values.keys()]))
+    for target in preserve_targets:
+        tlow = target.lower()
+        protected_keys: list[str] = []
+        if editor == "vfx":
+            for aliases, prefix in _VFX_PROTECT_PREFIXES:
+                if any(a in tlow for a in aliases):
+                    protected_keys.extend(k for k in all_keys if str(k).startswith(prefix))
+            if not protected_keys:
+                protected_keys.extend(k for k in all_keys if tlow in str(k).lower())
+        elif editor == "entity":
+            for aliases, keys in _ENTITY_PROTECT_KEYS:
+                if any(a in tlow for a in aliases):
+                    protected_keys.extend(k for k in keys if k in all_keys)
+            if not protected_keys:
+                protected_keys.extend(k for k in all_keys if tlow in str(k).lower())
+        elif editor == "map":
+            for aliases, keys in _MAP_PROTECT_KEYS:
+                if any(a in tlow for a in aliases):
+                    protected_keys.extend(k for k in keys if k in all_keys)
+            if not protected_keys:
+                protected_keys.extend(k for k in all_keys if tlow in str(k).lower())
+        for key in dict.fromkeys(protected_keys):
+            ov = _norm_val(old_values.get(key))
+            nv = _norm_val(new_values.get(key))
+            if ov != nv:
+                return f"规划方案改动了受保护参数「{key}」（约束：保留「{target}」），已拦截写回。"
+    return None
+
+
 async def edit_stage(orchestrator, control, snapshot, instruction, current_context, *, progress, steering, map_editor, job_id=""):
     from ..engines.intent_resolution import extract_constraints, resolve_intent
 
@@ -361,6 +439,15 @@ async def edit_stage(orchestrator, control, snapshot, instruction, current_conte
                 violation = _validate_workbench_constraints_before_apply(
                     state.get("parts") or [],
                     update.get("parts") or [],
+                    active_constraints,
+                )
+                if violation:
+                    raise ValueError(violation)
+            elif editor in ("vfx", "entity", "map") and active_constraints and "values" in update:
+                violation = _validate_values_constraints_before_apply(
+                    editor,
+                    state.get("values") or {},
+                    update.get("values") or {},
                     active_constraints,
                 )
                 if violation:

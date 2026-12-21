@@ -415,7 +415,7 @@ def build_attach_vfx_luau(
         "    local node = nil",
         '    if lt == "light" then node = Instance.new("PointLight"); node.Enabled = true; node.Brightness = tonumber(pr.brightness or pr.intensity) or 2; node.Range = tonumber(pr.range) or 14; if pr.color and tostring(pr.color) ~= "" then node.Color = Color3.fromHex(tostring(pr.color)) end',
         '    elseif lt == "trail" then node = Instance.new("Trail"); node.Enabled = true; if pr.color and tostring(pr.color) ~= "" then node.Color = ColorSequence.new(Color3.fromHex(tostring(pr.color))) end',
-        '    else node = Instance.new("ParticleEmitter"); node.Enabled = true; node.Rate = tonumber(pr.rate) or 10; node.Lifetime = NumberRange.new(tonumber(pr.lifetime) or 1); node.Speed = NumberRange.new(tonumber(pr.speed) or 1); node.Size = NumberSequence.new(tonumber(pr.size) or 0.3); node.Transparency = NumberSequence.new(1 - math.clamp(tonumber(pr.opacity) or 1, 0, 1)); if pr.color and tostring(pr.color) ~= "" then node.Color = ColorSequence.new(Color3.fromHex(tostring(pr.color))) end; node.WindAffectsDrag = ly.windSensitive == true; node.Drag = ly.windSensitive and 1 or 0 end',
+        '    else node = Instance.new("ParticleEmitter"); node.Enabled = true; node.Rate = tonumber(pr.rate) or 10; node.Lifetime = NumberRange.new(tonumber(pr.lifetime) or 1); node.Speed = NumberRange.new(tonumber(pr.speed) or 1); node.Size = NumberSequence.new(tonumber(pr.size) or 0.3); node.Transparency = NumberSequence.new(1 - math.clamp(tonumber(pr.opacity) or 1, 0, 1)); if pr.color and tostring(pr.color) ~= "" then node.Color = ColorSequence.new(Color3.fromHex(tostring(pr.color))) end; node.WindAffectsDrag = ly.windSensitive == true; node.Drag = ly.windSensitive and 1 or 0; if pr.intensity ~= nil then node:SetAttribute("GameCraftVfxIntensity", tonumber(pr.intensity)) end end',
         '    node.Name = tostring(ly.name or ly.layerId or "layer")',
         f'    node:SetAttribute("GameCraftVfxId", {vid_s}); node:SetAttribute("GameCraftVfxName", {vn_s})',
         '    node:SetAttribute("GameCraftVfxLayerId", tostring(ly.layerId or ""))',
@@ -425,7 +425,7 @@ def build_attach_vfx_luau(
         '    node:SetAttribute("GameCraftWindSensitive", ly.windSensitive == true)',
         "    node.Parent = att",
         '    local rec = {layerId=ly.layerId, name=node.Name, type=lt, className=node.ClassName, enabled=node.Enabled, socketName=att.Name, socketPath=att:GetFullName()}',
-        '    if node:IsA("ParticleEmitter") then rec.rate = node.Rate; rec.color = hexOf(node.Color.Keypoints[1].Value); rec.opacity = math.floor((1 - node.Transparency.Keypoints[1].Value)*1000+0.5)/1000',
+        '    if node:IsA("ParticleEmitter") then rec.rate = node.Rate; rec.color = hexOf(node.Color.Keypoints[1].Value); rec.opacity = math.floor((1 - node.Transparency.Keypoints[1].Value)*1000+0.5)/1000; local iv = node:GetAttribute("GameCraftVfxIntensity"); if iv ~= nil then rec.intensity = tonumber(iv) end',
         '    elseif node:IsA("PointLight") then rec.brightness = node.Brightness; rec.range = node.Range; rec.color = hexOf(node.Color) end',
         "    table.insert(mounted, rec)",
         "  end",
@@ -1999,6 +1999,11 @@ class VfxWorkbenchManager:
             if pr.get("color"):
                 if not mnt.get("color") or str(mnt["color"]).lower() != str(pr["color"]).lower():
                     return {"ok": False, "error": "mount_readback_mismatch", "detail": f"{req_ly['layerId']}.color"}
+        preview_only_fields = (
+            [k for k in ("backdrop", "playbackSpeed", "playing", "onProp") if k in layers]
+            if isinstance(layers, dict)
+            else []
+        )
         mount = {
             "mountId": f"mnt_{uuid.uuid4().hex[:8]}",
             "vfxId": vfx_id,
@@ -2008,6 +2013,10 @@ class VfxWorkbenchManager:
             "mountedLayers": mounted_layers,
             "previewFidelity": "live_engine_verified",
             "verifiedScope": "mounted_layers", "renderVerified": False,
+            "previewStatus": "approximate_preview",
+            "mountStatus": "mounted",
+            "readbackStatus": "verified",
+            "previewOnlyFields": preview_only_fields,
             "createdAt": _now_iso(),
         }
         if layers is not None:
@@ -2033,6 +2042,10 @@ class VfxWorkbenchManager:
             "mount": mount,
             "previewFidelity": "live_engine_verified",
             "verifiedScope": "mounted_layers", "renderVerified": False,
+            "previewStatus": "approximate_preview",
+            "mountStatus": "mounted",
+            "readbackStatus": "verified",
+            "previewOnlyFields": preview_only_fields,
             "libraryEntry": lib_entry,
         }
 

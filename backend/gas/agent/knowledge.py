@@ -82,8 +82,12 @@ GENERAL_SKILL_ROUTES: list[tuple[tuple[str, ...], list[str]]] = [
         ["level-design", "blender-environment-kits", "blender-time-of-day"],
     ),
     (
-        ("特效", "vfx", "粒子", "手感", "打击感", "震屏", "shader", "着色器"),
+        ("特效", "vfx", "粒子", "火星", "发射率", "烟雾", "焰心", "手感", "打击感", "震屏", "shader", "着色器"),
         ["game-feel", "shader-programming"],
+    ),
+    (
+        ("移速", "移动速度", "跳跃高度", "跳高", "walkspeed", "jumpheight"),
+        ["game-feel"],
     ),
     (
         ("优化", "卡顿", "掉帧", "内存", "lod", "面数", "draw call", "性能"),

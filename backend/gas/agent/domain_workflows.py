@@ -215,7 +215,7 @@ _MAP_STRONG_RE = re.compile(
     re.IGNORECASE,
 )
 _GAMEPLAY_RE = re.compile(
-    r"(玩法|系统|机制|战斗|攻击|伤害|血量|技能|背包|库存|装备系统|商店|购买|经济|金币|货币|任务|剧情|对话|存档|datastore|排行榜|联机|同步|服务端|客户端|remote|remoteevent|remotefunction|script|localscript|modulescript|luau|重生|掉落|刷新|ai寻路|状态机|行为树|playtest)",
+    r"(玩法|系统|机制|战斗|攻击|伤害|血量|生命上限|移速|移动速度|跳跃高度|跳高|跳跃力度|walkspeed|jumpheight|jumppower|maxhealth|技能|背包|库存|装备系统|商店|购买|经济|金币|货币|任务|剧情|对话|存档|datastore|排行榜|联机|同步|服务端|客户端|remote|remoteevent|remotefunction|script|localscript|modulescript|luau|重生|掉落|刷新|ai寻路|状态机|行为树|playtest)",
     re.IGNORECASE,
 )
 _UI_HUD_RE = re.compile(
@@ -223,11 +223,11 @@ _UI_HUD_RE = re.compile(
     re.IGNORECASE,
 )
 _ANIM_VFX_RE = re.compile(
-    r"(骨骼|绑骨|蒙皮|权重|骨架|armature|skinnedmesh|motor6d|动作|动画|摆动|旋转动画|步态|走路|跑步|待机|idle|walk|run|挥砍|连招|重斩|格挡|受击|硬直|布娃娃|ragdoll|nla|keyframe|外八字|滑步|穿胸|穿模动画|特效|vfx|粒子|刀光|火焰|光效|打击感|顿帧|震屏|shader|着色器)",
+    r"(骨骼|绑骨|蒙皮|权重|骨架|armature|skinnedmesh|motor6d|动作|动画|摆动|旋转动画|步态|走路|跑步|待机|idle|walk|run|挥砍|连招|重斩|格挡|受击|硬直|布娃娃|ragdoll|nla|keyframe|外八字|滑步|穿胸|穿模动画|特效|vfx|粒子|火星|火花|发射率|烟雾层|焰心|核心火焰|刀光|火焰|光效|打击感|顿帧|震屏|shader|着色器)",
     re.IGNORECASE,
 )
 _VFX_SUB_RE = re.compile(
-    r"(特效|vfx|粒子|particle|刀光|trail|beam|火焰|雷电|烟雾|光效|残影|技能特效|爆发|打击感|顿帧|hitstop|震屏|shader|着色器)",
+    r"(特效|vfx|粒子|particle|火星|火花|发射率|烟雾层|焰心|核心火焰|刀光|trail|beam|火焰|雷电|烟雾|光效|残影|技能特效|爆发|打击感|顿帧|hitstop|震屏|shader|着色器)",
     re.IGNORECASE,
 )
 _RIG_SUB_RE = re.compile(
@@ -729,7 +729,7 @@ GAMEPLAY_SUBTOPIC_SKILLS: list[dict[str, Any]] = [
         "file": "gameplay/character_movement_camera_3c_feel.md",
         "domains": ("gameplay_system",),
         "pattern": re.compile(
-            r"(3c|操控手感|移动手感|跳跃手感|土狼时间|输入缓冲|边角纠正|下落重力|可变跳高|二段跳|墙跳|冲刺手感|弹簧臂|相机防穿墙|锁敌镜头|前进预瞄|摇杆死区|controllermanager|coyote\s*time|jump\s*buffer|corner\s*correction|bindtorenderstep|contextactionservice|inputcontext|inputaction|spring\s*arm|lock-?on\s*camera|camera\s*feel)",
+            r"(3c|操控手感|移动手感|跳跃手感|移速|移动速度|跳跃高度|跳高|跳跃力度|walkspeed|jumpheight|jumppower|土狼时间|输入缓冲|边角纠正|下落重力|可变跳高|二段跳|墙跳|冲刺手感|弹簧臂|相机防穿墙|锁敌镜头|前进预瞄|摇杆死区|controllermanager|coyote\s*time|jump\s*buffer|corner\s*correction|bindtorenderstep|contextactionservice|inputcontext|inputaction|spring\s*arm|lock-?on\s*camera|camera\s*feel)",
             re.IGNORECASE,
         ),
     },
@@ -877,7 +877,7 @@ ANIMATION_VFX_SUBTOPIC_SKILLS: list[dict[str, Any]] = [
         "file": "animation_vfx/vfx_particles_flipbooks_trails_beams.md",
         "domains": ("animation_vfx",),
         "pattern": re.compile(
-            r"(技能特效|三层结构|粒子特效|粒子发射器|序列帧|刀光|剑气|拖尾|光束|射线特效|快入慢出|particleemitter|flipbook|grid2x2|grid4x4|grid8x8|flipbooklayout|flipbookmode|lightemission|lightinfluence|trail|beam|curvesize|texturemode|emit\()",
+            r"(技能特效|三层结构|粒子特效|粒子发射器|火星|火花|发射率|烟雾层|焰心|核心火焰|序列帧|刀光|剑气|拖尾|光束|射线特效|快入慢出|particleemitter|flipbook|grid2x2|grid4x4|grid8x8|flipbooklayout|flipbookmode|lightemission|lightinfluence|trail|beam|curvesize|texturemode|emit\()",
             re.IGNORECASE,
         ),
     },
@@ -1305,7 +1305,7 @@ _COLLOQUIAL_SKILL_PATTERNS: dict[str, re.Pattern[str]] = {
     ),
     # --- Gameplay (6) ---
     "character_movement_camera_3c_feel": re.compile(
-        r"(移动手感|转身生硬|跑步|冲刺|翻滚|闪避|滑铲|二段跳|攀爬|镜头跟随|视角卡顿|穿墙镜头|镜头拉近|锁敌视角|操控手感|角色手感|按键延迟)",
+        r"(移动手感|移速|移动速度|跳跃高度|跳高|跳跃力度|转身生硬|跑步|冲刺|翻滚|闪避|滑铲|二段跳|攀爬|镜头跟随|视角卡顿|穿墙镜头|镜头拉近|锁敌视角|操控手感|角色手感|按键延迟)",
         re.IGNORECASE,
     ),
     "combat_state_machines_hitboxes_juice": re.compile(
@@ -1342,7 +1342,7 @@ _COLLOQUIAL_SKILL_PATTERNS: dict[str, re.Pattern[str]] = {
         re.IGNORECASE,
     ),
     "vfx_particles_flipbooks_trails_beams": re.compile(
-        r"(刀光|剑气|拖尾|火焰|爆炸|火花|烟雾|闪电|激光束|魔法阵|技能特效|粒子特效|冲击波|治愈光效|落叶粒子|火球)",
+        r"(刀光|剑气|拖尾|火焰|爆炸|火星|火花|发射率|烟雾|烟雾层|焰心|核心火焰|闪电|激光束|魔法阵|技能特效|粒子特效|冲击波|治愈光效|落叶粒子|火球)",
         re.IGNORECASE,
     ),
     "stylized_shader_vfx_materials_decals": re.compile(

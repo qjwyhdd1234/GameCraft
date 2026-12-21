@@ -7,6 +7,8 @@ import base64
 from contextlib import asynccontextmanager
 import json
 from pathlib import Path
+import plistlib
+import sys
 import threading
 import time
 from typing import Any
@@ -796,6 +798,46 @@ def create_app(
                 res["playtestStopped"] = False
         return res
 
+    def _version_mismatch_info() -> dict[str, Any]:
+        disk_ver = ""
+        for cand in (bundle_root() / "version.json", Path(__file__).resolve().parents[2] / "version.json"):
+            try:
+                if cand.is_file():
+                    data = json.loads(cand.read_text(encoding="utf-8"))
+                    disk_ver = str(data.get("version") or "").strip()
+                    if disk_ver:
+                        break
+            except Exception:
+                continue
+        installed_ver = ""
+        if sys.platform == "darwin":
+            plist_path = Path("/Applications/GameCraft.app/Contents/Info.plist")
+            try:
+                if plist_path.is_file():
+                    with plist_path.open("rb") as fh:
+                        pl = plistlib.load(fh)
+                    installed_ver = str(pl.get("CFBundleShortVersionString") or "").strip()
+            except Exception:
+                installed_ver = ""
+        mismatch = bool(
+            (disk_ver and disk_ver != __version__)
+            or (installed_ver and installed_ver != __version__)
+        )
+        target_ver = installed_ver or disk_ver
+        diag = ""
+        if mismatch:
+            diag = (
+                f"当前运行的后端服务为 {__version__}，检测到已安装/磁盘版本为 {target_ver}，"
+                "请完全退出并重启 GameCraft 以生效最新修复。"
+            )
+        return {
+            "diskVersion": disk_ver or None,
+            "installedAppVersion": installed_ver or None,
+            "versionMismatch": mismatch,
+            "restartRecommended": mismatch,
+            "versionDiagnostic": diag or None,
+        }
+
     @app.get("/api/health")
     async def health():
         degraded = bool(getattr(app.state, "degraded_mode", False))
@@ -806,6 +848,7 @@ def create_app(
             "version": __version__,
             "degradedMode": degraded,
             "orchestratorError": getattr(app.state, "orchestrator_error", None),
+            **_version_mismatch_info(),
         }
 
     @app.get("/api/agent/runtime-policy")

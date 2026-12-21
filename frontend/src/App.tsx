@@ -242,6 +242,8 @@ export default function App() {
   const [showSettings, setShowSettings] = useState(false);
   const [settingsInitTab, setSettingsInitTab] = useState<SettingsTab>("models");
   const [updaterState, setUpdaterState] = useState<UpdaterState | null>(null);
+  const [versionNotice, setVersionNotice] = useState<{ running: string; target: string; diagnostic: string } | null>(null);
+  const [versionNoticeDismissed, setVersionNoticeDismissed] = useState(false);
   const [proxyStatus, setProxyStatus] = useState<NetworkProxyStatus | null>(null);
   const [showProxyPopover, setShowProxyPopover] = useState(false);
   const [leftViewMode, setLeftViewMode] = useState<"unified" | "gemini_web">("unified");
@@ -1032,6 +1034,18 @@ export default function App() {
         setWorkflowSpeed(ds);
       }
     }).catch(() => {});
+    fetch("/api/health")
+      .then((r) => r.json())
+      .then((d) => {
+        if (d?.versionMismatch || d?.restartRecommended) {
+          setVersionNotice({
+            running: String(d.version || ""),
+            target: String(d.installedAppVersion || d.diskVersion || ""),
+            diagnostic: String(d.versionDiagnostic || ""),
+          });
+        }
+      })
+      .catch(() => {});
     refreshCatalog(false);
     refreshStudio();
     refreshProxyStatus();
@@ -2898,6 +2912,43 @@ export default function App() {
           )}
         </div>
       </header>
+
+      {versionNotice && !versionNoticeDismissed && (
+        <div
+          role="status"
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: "12px",
+            padding: "6px 14px",
+            fontSize: "12px",
+            background: "rgba(245, 158, 11, 0.14)",
+            borderBottom: "1px solid rgba(245, 158, 11, 0.35)",
+            color: "var(--text-primary, #f8fafc)",
+          }}
+        >
+          <span>
+            ⚠️ {versionNotice.diagnostic || `当前运行版本 ${versionNotice.running}，已安装版本 ${versionNotice.target}，建议保存后完全退出并重启 GameCraft。`}
+          </span>
+          <button
+            type="button"
+            onClick={() => setVersionNoticeDismissed(true)}
+            aria-label="关闭版本提醒"
+            style={{
+              background: "transparent",
+              border: "none",
+              color: "inherit",
+              cursor: "pointer",
+              fontSize: "14px",
+              lineHeight: 1,
+              padding: "2px 6px",
+            }}
+          >
+            ×
+          </button>
+        </div>
+      )}
 
       {/* 3-Column IDE Workspace */}
       <div className={`ide-body ${draggingSplit ? "is-splitting" : ""}`} ref={splitBodyRef}>
