@@ -1,0 +1,30 @@
+name: 功能建议 / Feature Request
+description: 提出新能力、工作流改进或引擎适配需求
+title: "[Feat]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: 想解决什么问题？ / Problem
+      description: 描述你当前在游戏开发中遇到的痛点或低效步骤。
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 期望方案 / Proposed Solution
+      description: 你理想中的交互方式或能力边界。
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: 所属模块 / Area
+      options:
+        - 实时 3D 视口 / MobileSAM 空间锚定
+        - 实时语音 / 灵动岛
+        - Roblox Studio / Open Cloud
+        - Blender / Forma 3D 管线
+        - 多模型 / MCP 网关
+        - 打包 / 自动更新 / 文档

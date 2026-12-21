@@ -1,0 +1,43 @@
+name: Bug 反馈 / Bug Report
+description: 反馈崩溃、连接异常、界面问题或功能回归
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: 问题简述 / Summary
+      description: 清晰描述发生了什么，以及你期望看到的结果。
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: 操作系统 / OS
+      options:
+        - Windows 11 (x64)
+        - Windows 10 (x64)
+        - macOS Apple Silicon (M1–M4)
+        - macOS Intel / Other
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: GameCraft 版本 / Version
+      placeholder: v0.10.3
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤 / Steps to Reproduce
+      placeholder: |
+        1. 打开 ...
+        2. 点击 ...
+        3. 出现报错 ...
+  - type: textarea
+    id: logs
+    attributes:
+      label: 相关日志或截图 / Logs or Screenshots
+      description: 务必先删除日志中的任何 API Key 或个人 Token！

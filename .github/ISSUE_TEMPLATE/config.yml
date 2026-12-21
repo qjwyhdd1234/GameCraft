@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: 下载最新版本 / Latest Release
+    url: https://github.com/qjwyhdd1234/GameCraft/releases/latest
+    about: 反馈前请先确认是否已在最新版本 (v0.10.3+) 复现
