@@ -155,6 +155,87 @@ class TestGitCodeUpdater(unittest.TestCase):
                 "https://github.com/qjwyhdd1234/GameCraft",
             )
 
+    def test_r2_revision_comparison_and_tag_matching(self) -> None:
+        self.assertTrue(is_newer_version("0.10.9-r2", "0.10.9"))
+        self.assertFalse(is_newer_version("0.10.9-r2", "0.10.9-r2"))
+        self.assertFalse(is_newer_version("v0.10.9-r2", "0.10.9-r2"))
+        self.assertFalse(is_newer_version("0.10.9-r2", "v0.10.9-r2"))
+        self.assertTrue(is_newer_version("0.10.10", "0.10.9-r2"))
+        self.assertFalse(is_newer_version("0.10.9-r2", "0.10.10"))
+        self.assertFalse(is_newer_version("0.10.9", "0.10.9-r2"))
+
+        fake_release = {
+            "tag_name": "v0.10.9-r2",
+            "name": "GameCraft v0.10.9-r2",
+            "body": "r2 release",
+            "draft": False,
+            "prerelease": False,
+            "published_at": "2026-12-22T00:00:00Z",
+            "html_url": "https://github.com/qjwyhdd1234/GameCraft/releases/tag/v0.10.9-r2",
+            "assets": [
+                {
+                    "name": "GameCraft-0.10.9-r2-win64.zip",
+                    "size": 1000,
+                    "browser_download_url": "https://github.com/qjwyhdd1234/GameCraft/releases/download/v0.10.9-r2/GameCraft-0.10.9-r2-win64.zip",
+                },
+                {
+                    "name": "GameCraft-0.10.9-r2-macOS-arm64.dmg",
+                    "size": 2000,
+                    "browser_download_url": "https://github.com/qjwyhdd1234/GameCraft/releases/download/v0.10.9-r2/GameCraft-0.10.9-r2-macOS-arm64.dmg",
+                },
+            ],
+        }
+
+        class _MockClient:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            async def get(self, url, **kwargs):
+                if "releases/latest" in url:
+                    return _FakeResponse(200, fake_release)
+                return _FakeResponse(404, {})
+
+        with mock.patch("gas.engines.updater.create_async_http_client", return_value=_MockClient()):
+            with mock.patch("gas.engines.updater.__version__", "0.10.9"):
+                res_old = asyncio.run(check_for_updates(repo_url="https://github.com/qjwyhdd1234/GameCraft"))
+                self.assertTrue(res_old["ok"])
+                self.assertEqual(res_old["latestVersion"], "0.10.9-r2")
+                self.assertTrue(res_old["hasUpdate"])
+            with mock.patch("gas.engines.updater.__version__", "0.10.9-r2"):
+                res_same = asyncio.run(check_for_updates(repo_url="https://github.com/qjwyhdd1234/GameCraft"))
+                self.assertTrue(res_same["ok"])
+                self.assertEqual(res_same["latestVersion"], "0.10.9-r2")
+                self.assertFalse(res_same["hasUpdate"])
+
+    def test_version_manifests_unified_for_r2(self) -> None:
+        import json
+        import tomllib
+        from pathlib import Path
+        from packaging.version import Version
+        from gas import __version__
+
+        root = Path(__file__).resolve().parents[2]
+        vj = json.loads((root / "version.json").read_text(encoding="utf-8"))
+        fe = json.loads((root / "frontend" / "package.json").read_text(encoding="utf-8"))
+        el = json.loads((root / "electron" / "package.json").read_text(encoding="utf-8"))
+        py = tomllib.loads((root / "backend" / "pyproject.toml").read_text(encoding="utf-8"))
+
+        ver = vj["version"]
+        self.assertEqual(ver, "0.10.9-r2")
+        self.assertEqual(__version__, ver)
+        self.assertEqual(fe["version"], ver)
+        self.assertEqual(el["version"], ver)
+        py_ver = py["project"]["version"]
+        self.assertEqual(Version(py_ver), Version(ver))
+        self.assertEqual(py_ver, "0.10.9.post2")
+        self.assertTrue(Version("0.10.9") < Version(py_ver) < Version("0.10.10"))
+
 
 if __name__ == "__main__":
     unittest.main()

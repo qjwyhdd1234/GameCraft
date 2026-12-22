@@ -58,6 +58,47 @@ class TestMacOSPackaging(unittest.TestCase):
             (base / "GameCraft" / "config.json").write_text("{}")
             self.assertEqual(desktop_data_dir(), base / "GameCraft")
 
+    def test_build_mac_app_plist_version_encoding(self) -> None:
+        script = (REPO_ROOT / "macos" / "build_mac_app.sh").read_text(encoding="utf-8")
+        self.assertIn("CFBundleShortVersionString string $APP_VER", script)
+        self.assertIn("CFBundleVersion string $APP_BUILD_VER", script)
+        self.assertNotIn("echo '1.0.9'", script)
+        self.assertIn("0.10.9-r2", script)
+        self.assertIn("[语音资源]", script)
+        self.assertIn(":models/voice\"", script)
+
+    def test_release_workflow_strict_and_draft_first(self) -> None:
+        import yaml
+
+        rel_path = REPO_ROOT / ".github" / "workflows" / "release.yml"
+        mac_path = REPO_ROOT / ".github" / "workflows" / "build-macos.yml"
+        rel_data = yaml.safe_load(rel_path.read_text(encoding="utf-8"))
+        mac_data = yaml.safe_load(mac_path.read_text(encoding="utf-8"))
+
+        pub = rel_data["jobs"]["publish-release"]
+        pub_if = str(pub.get("if") or "")
+        self.assertIn("needs.build-macos-arm64.result == 'success'", pub_if)
+        self.assertIn("needs.build-windows-x64.result == 'success'", pub_if)
+        self.assertNotIn("|| needs.build-windows-x64.result == 'success'", pub_if)
+        self.assertIn("&&", pub_if)
+
+        rel_text = rel_path.read_text(encoding="utf-8")
+        self.assertIn("draft: true", rel_text)
+        self.assertIn("prerelease: false", rel_text)
+        self.assertIn("fail_on_unmatched_files: true", rel_text)
+        self.assertIn("sha256sum -c SHA256SUMS.txt", rel_text)
+        self.assertIn("GameCraft-{ver}-macOS-arm64.dmg", rel_text)
+        self.assertIn("GameCraft-{ver}-macOS-arm64.zip", rel_text)
+        self.assertIn("GameCraft-{ver}-win64.zip", rel_text)
+        self.assertIn("voice_models", rel_text)
+        self.assertIn("50962009761", rel_text)
+
+        mac_text = mac_path.read_text(encoding="utf-8")
+        self.assertIn("draft: true", mac_text)
+        self.assertIn("fail_on_unmatched_files: true", mac_text)
+        self.assertIn("voice_models", mac_text)
+        self.assertIn("shasum -a 256 -c SHA256SUMS.txt", mac_text)
+
 
 if __name__ == "__main__":
     unittest.main()

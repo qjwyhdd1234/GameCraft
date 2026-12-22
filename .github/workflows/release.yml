@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: 'Release tag name (e.g. v0.10.3)'
+        description: 'Release tag name (e.g. v0.10.9-r2). Leave empty to build both platforms as candidate artifacts without publishing.'
         required: false
         default: ''
 
@@ -16,6 +16,10 @@ permissions:
 
 jobs:
   build-macos-arm64:
+    # Note: In run 50962009761, macos-latest cancelled with 0 steps after 15m queue timeout:
+    # "The job was not acquired by Runner of type hosted even after multiple attempts"
+    # ("Due to capacity constraints, jobs targeting macOS arm64 runners may experience longer queue times.")
+    # Do not publish partial releases when macOS runner acquisition fails (enforced by strict AND below).
     runs-on: macos-latest
     timeout-minutes: 40
     steps:
@@ -63,11 +67,15 @@ jobs:
           bash macos/build_mac_app.sh
           VER="$(python3 -c 'import json; print(json.load(open("version.json", encoding="utf-8"))["version"])')"
           ARCH="$(uname -m)"
-          if [ -f "dist/GameCraft-macOS-${ARCH}.dmg" ]; then
-            cp -f "dist/GameCraft-macOS-${ARCH}.dmg" "dist/GameCraft-${VER}-macOS-${ARCH}.dmg"
+          if [ "$ARCH" != "arm64" ]; then
+            echo "::error::Expected arm64 macOS runner, got ${ARCH}"
+            exit 1
           fi
+          test -f "dist/GameCraft-macOS-${ARCH}.dmg"
+          test -d "dist/GameCraft.app"
+          cp -f "dist/GameCraft-macOS-${ARCH}.dmg" "dist/GameCraft-${VER}-macOS-${ARCH}.dmg"
           ditto -c -k --sequesterRsrc --keepParent "dist/GameCraft.app" "dist/GameCraft-${VER}-macOS-${ARCH}.zip"
-          ls -lh dist/GameCraft-${VER}-macOS-${ARCH}.*
+          ls -lh "dist/GameCraft-${VER}-macOS-${ARCH}.dmg" "dist/GameCraft-${VER}-macOS-${ARCH}.zip"
 
       - name: Generate macOS provenance manifest & checksums
         env:
@@ -75,15 +83,37 @@ jobs:
           BUILD_RUN_ID: ${{ github.run_id }}
         run: |
           python3 -c '
-          import datetime, glob, hashlib, json, os, platform
+          import datetime, hashlib, importlib.util, json, os, platform, subprocess
           ver = json.load(open("version.json", encoding="utf-8"))["version"]
           arch = platform.machine()
           built_at = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
           commit_sha = os.environ.get("BUILD_COMMIT_SHA", "")
           run_id = os.environ.get("BUILD_RUN_ID", "")
-          files = sorted(set(glob.glob(f"dist/GameCraft-{ver}-macOS-*.dmg") + glob.glob(f"dist/GameCraft-{ver}-macOS-*.zip")))
-          if not files:
-              raise SystemExit("No macOS release artifacts found for provenance manifest")
+          expected_names = [
+              f"GameCraft-{ver}-macOS-arm64.dmg",
+              f"GameCraft-{ver}-macOS-arm64.zip",
+          ]
+          files = [os.path.join("dist", n) for n in expected_names]
+          missing = [fp for fp in files if not os.path.isfile(fp) or os.path.getsize(fp) <= 0]
+          if missing:
+              raise SystemExit(f"Missing or empty macOS release artifacts: {missing}")
+
+          sensevoice_dir = "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17"
+          voice_expected = [
+              "silero_vad.onnx",
+              "3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx",
+              f"{sensevoice_dir}/model.int8.onnx",
+              f"{sensevoice_dir}/tokens.txt",
+          ]
+          voice_present = [m for m in voice_expected if os.path.isfile(os.path.join("models/voice", m))]
+          voice_missing = [m for m in voice_expected if m not in voice_present]
+          venv_py = os.path.join(".venv-mac", "bin", "python")
+          if os.path.isfile(venv_py):
+              rc = subprocess.run([venv_py, "-c", "import sherpa_onnx"], capture_output=True).returncode
+              sherpa_bundled = (rc == 0)
+          else:
+              sherpa_bundled = importlib.util.find_spec("sherpa_onnx") is not None
+
           artifacts = []
           sums = []
           for fp in files:
@@ -108,6 +138,13 @@ jobs:
               "platform": "macos",
               "arch": arch,
               "built_at": built_at,
+              "voice_models": {
+                  "bundled": len(voice_missing) == 0,
+                  "source": "bundled" if len(voice_missing) == 0 else "on_demand_download",
+                  "files_present": voice_present,
+                  "files_missing": voice_missing,
+                  "sherpa_onnx_bundled": sherpa_bundled,
+              },
               "artifacts": artifacts,
           }
           with open(f"dist/build-manifest-macos-{arch}.json", "w", encoding="utf-8") as mf:
@@ -116,6 +153,7 @@ jobs:
               sf.write("\n".join(sums) + "\n")
           print(json.dumps(manifest, indent=2, ensure_ascii=False))
           '
+          (cd dist && shasum -a 256 -c SHA256SUMS-macos-arm64.txt)
 
       - name: Upload macOS ARM64 release assets
         uses: actions/upload-artifact@v4
@@ -171,7 +209,11 @@ jobs:
         run: |
           python -m pip install --upgrade pip wheel setuptools
           pip install -e ./backend "pyinstaller>=6.10"
-          pip install sherpa-onnx; $LASTEXITCODE = 0
+          pip install sherpa-onnx
+          if ($LASTEXITCODE -ne 0) {
+            Write-Warning "sherpa-onnx installation failed on Windows runner; voice runtime will report sherpaInstalled=false."
+            $global:LASTEXITCODE = 0
+          }
 
       - name: Download MobileSAM ONNX weights
         shell: pwsh
@@ -264,32 +306,41 @@ jobs:
           BUILD_RUN_ID: ${{ github.run_id }}
         run: |
           python -c '
-          import datetime, glob, hashlib, json, os
+          import datetime, hashlib, importlib.util, json, os
           ver = json.load(open("version.json", encoding="utf-8"))["version"]
           arch = "x64"
           built_at = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
           commit_sha = os.environ.get("BUILD_COMMIT_SHA", "")
           run_id = os.environ.get("BUILD_RUN_ID", "")
-          files = sorted(glob.glob(f"dist/GameCraft-{ver}-win64.zip"))
-          if not files:
-              raise SystemExit("No Windows release artifacts found for provenance manifest")
-          artifacts = []
-          sums = []
-          for fp in files:
-              h = hashlib.sha256()
-              with open(fp, "rb") as f:
-                  for chunk in iter(lambda: f.read(1024 * 1024), b""):
-                      h.update(chunk)
-              digest = h.hexdigest()
-              name = os.path.basename(fp)
-              artifacts.append({
-                  "name": name,
-                  "platform": "windows",
-                  "arch": arch,
-                  "size": os.path.getsize(fp),
-                  "sha256": digest,
-              })
-              sums.append(f"{digest}  {name}")
+          expected_name = f"GameCraft-{ver}-win64.zip"
+          fp = os.path.join("dist", expected_name)
+          if not os.path.isfile(fp) or os.path.getsize(fp) <= 0:
+              raise SystemExit(f"Missing or empty Windows release artifact: {fp}")
+
+          sensevoice_dir = "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17"
+          voice_expected = [
+              "silero_vad.onnx",
+              "3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx",
+              f"{sensevoice_dir}/model.int8.onnx",
+              f"{sensevoice_dir}/tokens.txt",
+          ]
+          voice_present = [m for m in voice_expected if os.path.isfile(os.path.join("models/voice", m))]
+          voice_missing = [m for m in voice_expected if m not in voice_present]
+          sherpa_bundled = importlib.util.find_spec("sherpa_onnx") is not None
+
+          h = hashlib.sha256()
+          with open(fp, "rb") as f:
+              for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                  h.update(chunk)
+          digest = h.hexdigest()
+          artifacts = [{
+              "name": expected_name,
+              "platform": "windows",
+              "arch": arch,
+              "size": os.path.getsize(fp),
+              "sha256": digest,
+          }]
+          sums = [f"{digest}  {expected_name}"]
           manifest = {
               "version": ver,
               "commit_sha": commit_sha,
@@ -297,12 +348,24 @@ jobs:
               "platform": "windows",
               "arch": arch,
               "built_at": built_at,
+              "voice_models": {
+                  "bundled": len(voice_missing) == 0,
+                  "source": "bundled" if len(voice_missing) == 0 else "on_demand_download",
+                  "files_present": voice_present,
+                  "files_missing": voice_missing,
+                  "sherpa_onnx_bundled": sherpa_bundled,
+              },
               "artifacts": artifacts,
           }
           with open("dist/build-manifest-windows-x64.json", "w", encoding="utf-8") as mf:
               json.dump(manifest, mf, indent=2, ensure_ascii=False)
-          with open("dist/SHA256SUMS-windows-x64.txt", "w", encoding="utf-8") as sf:
+          sums_path = "dist/SHA256SUMS-windows-x64.txt"
+          with open(sums_path, "w", encoding="utf-8") as sf:
               sf.write("\n".join(sums) + "\n")
+          # Verify written checksum immediately
+          line_sha, line_name = open(sums_path, encoding="utf-8").read().strip().split("  ", 1)
+          if line_sha != digest or line_name != expected_name:
+              raise SystemExit("Windows SHA256SUMS verification failed")
           print(json.dumps(manifest, indent=2, ensure_ascii=False))
           '
 
@@ -322,7 +385,8 @@ jobs:
     if: >-
       always() &&
       (startsWith(github.ref, 'refs/tags/v') || inputs.tag_name != '') &&
-      (needs.build-macos-arm64.result == 'success' || needs.build-windows-x64.result == 'success')
+      needs.build-macos-arm64.result == 'success' &&
+      needs.build-windows-x64.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -335,20 +399,18 @@ jobs:
         run: mkdir -p release-assets
 
       - name: Download macOS ARM64 release assets
-        if: needs.build-macos-arm64.result == 'success'
         uses: actions/download-artifact@v4
         with:
           name: release-macos-arm64
           path: release-assets
 
       - name: Download Windows x64 release asset
-        if: needs.build-windows-x64.result == 'success'
         uses: actions/download-artifact@v4
         with:
           name: release-windows-x64
           path: release-assets
 
-      - name: Prepare release notes, provenance & tag
+      - name: Verify required artifacts, SHA-256 & prepare release metadata
         id: meta
         env:
           MAC_RESULT: ${{ needs.build-macos-arm64.result }}
@@ -362,44 +424,86 @@ jobs:
             TAG="${{ inputs.tag_name }}"
           fi
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          VER="$(python3 -c 'import json; print(json.load(open("version.json", encoding="utf-8"))["version"])')"
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
           RELEASE_TAG="${TAG}" python3 -c '
           import datetime, glob, hashlib, json, os
           data = json.load(open("version.json", encoding="utf-8"))
           notes = data.get("notes", "")
-          ver = data.get("version", "")
-          tag = os.environ.get("RELEASE_TAG", "")
+          ver = str(data.get("version", "")).strip()
+          tag = os.environ.get("RELEASE_TAG", "").strip()
           commit_sha = os.environ.get("BUILD_COMMIT_SHA", "")
           run_id = os.environ.get("BUILD_RUN_ID", "")
           built_at = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
           mac_status = os.environ.get("MAC_RESULT", "unknown")
           win_status = os.environ.get("WIN_RESULT", "unknown")
 
-          if tag and tag != f"v{ver}":
-              print(f"::warning::Release tag {tag} differs from version.json version v{ver}")
+          if mac_status != "success" or win_status != "success":
+              raise SystemExit(f"Both platforms must succeed before publishing (macos={mac_status}, windows={win_status})")
+          if not ver:
+              raise SystemExit("version.json is missing version field")
+          if not tag or tag != f"v{ver}":
+              raise SystemExit(f"Release tag ({tag!r}) must strictly match version.json (v{ver})")
+
+          required_files = [
+              f"GameCraft-{ver}-macOS-arm64.dmg",
+              f"GameCraft-{ver}-macOS-arm64.zip",
+              f"GameCraft-{ver}-win64.zip",
+          ]
+          missing_req = [
+              n for n in required_files
+              if not os.path.isfile(os.path.join("release-assets", n))
+              or os.path.getsize(os.path.join("release-assets", n)) <= 0
+          ]
+          if missing_req:
+              raise SystemExit(f"Missing or empty required release artifacts: {missing_req}")
+
+          # Verify per-platform checksum files first
+          platform_sum_map = {}
+          sum_files = sorted(glob.glob("release-assets/SHA256SUMS-*.txt"))
+          if not sum_files:
+              raise SystemExit("Missing per-platform SHA256SUMS-*.txt files")
+          for sp in sum_files:
+              for raw_line in open(sp, encoding="utf-8"):
+                  line = raw_line.strip()
+                  if not line:
+                      continue
+                  parts = line.split(None, 1)
+                  if len(parts) != 2:
+                      raise SystemExit(f"Malformed checksum line in {sp}: {raw_line!r}")
+                  platform_sum_map[parts[1].strip()] = parts[0].strip()
 
           platforms = {}
           artifacts = []
           sums = []
-          for mp in sorted(glob.glob("release-assets/build-manifest-*.json")):
+          seen_names = set()
+          manifest_paths = sorted(glob.glob("release-assets/build-manifest-*.json"))
+          if not manifest_paths:
+              raise SystemExit("Missing per-platform build-manifest-*.json files")
+          for mp in manifest_paths:
               pm = json.load(open(mp, encoding="utf-8"))
               plat = pm.get("platform", "unknown")
+              pm_ver = pm.get("version")
+              if pm_ver != ver:
+                  raise SystemExit(f"Manifest version mismatch in {mp}: {pm_ver} != {ver}")
               platforms[plat] = pm
               for art in pm.get("artifacts", []):
                   name = art.get("name", "")
                   fp = os.path.join("release-assets", name)
-                  if os.path.isfile(fp):
-                      h = hashlib.sha256()
-                      with open(fp, "rb") as f:
-                          for chunk in iter(lambda: f.read(1024 * 1024), b""):
-                              h.update(chunk)
-                      digest = h.hexdigest()
-                      size = os.path.getsize(fp)
-                      expected_sha = art.get("sha256", "")
-                      if expected_sha and expected_sha != digest:
-                          raise SystemExit(f"SHA-256 mismatch for {name}: manifest={expected_sha} actual={digest}")
-                  else:
-                      digest = art.get("sha256", "")
-                      size = art.get("size", 0)
+                  if not os.path.isfile(fp) or os.path.getsize(fp) <= 0:
+                      raise SystemExit(f"Missing or empty artifact listed in {mp}: {name}")
+                  h = hashlib.sha256()
+                  with open(fp, "rb") as f:
+                      for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                          h.update(chunk)
+                  digest = h.hexdigest()
+                  size = os.path.getsize(fp)
+                  expected_sha = str(art.get("sha256", "")).strip()
+                  if not expected_sha or expected_sha != digest:
+                      raise SystemExit(f"SHA-256 mismatch for {name}: manifest={expected_sha} actual={digest}")
+                  if platform_sum_map.get(name) != digest:
+                      raise SystemExit(f"SHA-256 mismatch for {name}: SHA256SUMS={platform_sum_map.get(name)} actual={digest}")
+                  seen_names.add(name)
                   artifacts.append({
                       "name": name,
                       "platform": plat,
@@ -411,6 +515,14 @@ jobs:
                       "built_at": pm.get("built_at", built_at),
                   })
                   sums.append(f"{digest}  {name}")
+
+          missing_from_manifest = [n for n in required_files if n not in seen_names]
+          if missing_from_manifest:
+              raise SystemExit(f"Required release artifacts absent from build manifests: {missing_from_manifest}")
+
+          for req_plat in ("macos", "windows"):
+              if req_plat not in platforms:
+                  raise SystemExit(f"Missing build manifest for platform: {req_plat}")
 
           combined = {
               "version": ver,
@@ -424,7 +536,7 @@ jobs:
           with open("release-assets/build-manifest.json", "w", encoding="utf-8") as mf:
               json.dump(combined, mf, indent=2, ensure_ascii=False)
           with open("release-assets/SHA256SUMS.txt", "w", encoding="utf-8") as sf:
-              sf.write(("\n".join(sums) + "\n") if sums else "")
+              sf.write("\n".join(sums) + "\n")
 
           lines = [
               f"## GameCraft {ver}",
@@ -432,38 +544,38 @@ jobs:
               notes,
               "",
               "### 安装包说明",
-          ]
-          if mac_status == "success":
-              lines.append(f"- **macOS (Apple Silicon M1-M4)**：`GameCraft-{ver}-macOS-arm64.dmg`（或 `GameCraft-{ver}-macOS-arm64.zip` 解压后拖入「应用程序」）")
-          else:
-              lines.append(f"- **macOS (Apple Silicon M1-M4)**：本轮 CI 构建未成功（状态：`{mac_status}`），暂未附带 macOS 安装包")
-          if win_status == "success":
-              lines.append(f"- **Windows (x64)**：`GameCraft-{ver}-win64.zip`（解压后运行 `GameCraft/GameCraft.exe`）")
-          else:
-              lines.append(f"- **Windows (x64)**：本轮 CI 构建未成功（状态：`{win_status}`），暂未附带 Windows 安装包")
-          lines.extend([
+              f"- **macOS (Apple Silicon M1-M4)**：`GameCraft-{ver}-macOS-arm64.dmg`（或 `GameCraft-{ver}-macOS-arm64.zip` 解压后拖入「应用程序」）",
+              f"- **Windows (x64)**：`GameCraft-{ver}-win64.zip`（解压后运行 `GameCraft/GameCraft.exe`）",
               "",
               "### 构建溯源 (Build Provenance)",
               f"- **Commit SHA**: `{commit_sha}`",
               f"- **Workflow Run ID**: `{run_id}`",
               f"- **Generated At (UTC)**: `{built_at}`",
               "",
+              "| 文件 | 平台/架构 | 大小 (Bytes) | SHA-256 |",
+              "|---|---|---:|---|",
+          ]
+          for a in artifacts:
+              a_name = a["name"]
+              a_plat = a["platform"]
+              a_arch = a["arch"]
+              a_size = a["size"]
+              a_sha = a["sha256"]
+              lines.append(f"| `{a_name}` | `{a_plat}/{a_arch}` | {a_size:,} | `{a_sha}` |")
+          lines.append("")
+          mac_voice_src = (platforms.get("macos", {}).get("voice_models") or {}).get("source", "unknown")
+          win_voice_src = (platforms.get("windows", {}).get("voice_models") or {}).get("source", "unknown")
+          lines.extend([
+              "### 语音模型来源 (Voice Resources)",
+              f"- macOS: `{mac_voice_src}`",
+              f"- Windows: `{win_voice_src}`",
+              "",
           ])
-          if artifacts:
-              lines.extend([
-                  "| 文件 | 平台/架构 | 大小 (Bytes) | SHA-256 |",
-                  "|---|---|---:|---|",
-              ])
-              for a in artifacts:
-                  a_name = a["name"]
-                  a_plat = a["platform"]
-                  a_arch = a["arch"]
-                  a_size = a["size"]
-                  a_sha = a["sha256"]
-                  lines.append(f"| `{a_name}` | `{a_plat}/{a_arch}` | {a_size:,} | `{a_sha}` |")
-              lines.append("")
           open("RELEASE_NOTES.md", "w", encoding="utf-8").write("\n".join(lines))
           '
+          test -s release-assets/build-manifest.json
+          test -s release-assets/SHA256SUMS.txt
+          (cd release-assets && sha256sum -c SHA256SUMS.txt)
           ls -lh release-assets
 
       - name: Diagnose existing release state
@@ -472,9 +584,9 @@ jobs:
           TAG: ${{ steps.meta.outputs.tag }}
         run: |
           echo "event=${GITHUB_EVENT_NAME} actor=${GITHUB_ACTOR} ref=${GITHUB_REF} sha=${GITHUB_SHA} tag=${TAG}"
-          gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}" --jq '{id,tag_name,target_commitish,author:.author.login,immutable,draft,published_at}' || echo "No existing release for ${TAG} (will create fresh release)"
+          gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}" --jq '{id,tag_name,target_commitish,author:.author.login,immutable,draft,published_at}' || echo "No existing published release for ${TAG} (will create/update draft release)"
 
-      - name: Publish GitHub Release
+      - name: Upload draft GitHub Release with verified assets
         uses: softprops/action-gh-release@v2
         env:
           GITHUB_TOKEN: ${{ github.token }}
@@ -483,10 +595,71 @@ jobs:
           target_commitish: ${{ github.sha }}
           name: GameCraft ${{ steps.meta.outputs.tag }}
           body_path: RELEASE_NOTES.md
-          fail_on_unmatched_files: false
+          draft: true
+          prerelease: false
+          fail_on_unmatched_files: true
           files: |
             release-assets/GameCraft-*-macOS-*.dmg
             release-assets/GameCraft-*-macOS-*.zip
             release-assets/GameCraft-*-win64.zip
             release-assets/build-manifest.json
             release-assets/SHA256SUMS.txt
+
+      - name: Verify draft release assets and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          VER: ${{ steps.meta.outputs.version }}
+        run: |
+          python3 -c '
+          import json, os, subprocess
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          tag = os.environ["TAG"]
+          ver = os.environ["VER"]
+          required = {
+              f"GameCraft-{ver}-macOS-arm64.dmg",
+              f"GameCraft-{ver}-macOS-arm64.zip",
+              f"GameCraft-{ver}-win64.zip",
+              "build-manifest.json",
+              "SHA256SUMS.txt",
+          }
+
+          raw = subprocess.check_output(
+              ["gh", "api", f"repos/{repo}/releases?per_page=30"],
+              text=True,
+          )
+          releases = json.loads(raw)
+          target = next((r for r in releases if r.get("tag_name") == tag), None)
+          if not target:
+              raise SystemExit(f"Draft release not found for tag {tag}")
+          assets = {a["name"]: a for a in target.get("assets", [])}
+          missing = sorted(required - set(assets.keys()))
+          if missing:
+              raise SystemExit(f"Aborting publish; draft release {tag} is missing assets: {missing}")
+          bad = [
+              (n, assets[n].get("size"), assets[n].get("state"))
+              for n in sorted(required)
+              if int(assets[n].get("size") or 0) <= 0 or assets[n].get("state") != "uploaded"
+          ]
+          if bad:
+              raise SystemExit(f"Aborting publish; invalid draft asset state/size: {bad}")
+
+          rid = target["id"]
+          subprocess.check_call([
+              "gh", "api", "-X", "PATCH",
+              f"repos/{repo}/releases/{rid}",
+              "-F", "draft=false",
+              "-F", "prerelease=false",
+          ])
+          pub_raw = subprocess.check_output(
+              ["gh", "api", f"repos/{repo}/releases/tags/{tag}"],
+              text=True,
+          )
+          pub = json.loads(pub_raw)
+          pub_draft = pub.get("draft")
+          pub_pre = pub.get("prerelease")
+          if pub_draft or pub_pre:
+              raise SystemExit(f"Published release state unexpected: draft={pub_draft} prerelease={pub_pre}")
+          print(f"Published {tag} (id={rid}) with verified assets: {sorted(required)}")
+          '

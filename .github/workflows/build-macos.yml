@@ -1,7 +1,8 @@
 name: Build macOS Apple Silicon (.app & .dmg)
 
-# macOS Apple Silicon .dmg builds are now built locally on Mac via macos/build_mac_app.sh.
-# Kept as manual workflow_dispatch only so pushing tags never triggers Intel cloud builds.
+# Manual macOS Apple Silicon ARM64 build workflow (runs-on: macos-latest).
+# Note: In run 50962009761, macos-latest cancelled with 0 steps after 15m queue timeout due to
+# GitHub-hosted macOS arm64 runner capacity constraints. Full dual-platform releases use release.yml.
 on:
   workflow_dispatch:
 
@@ -57,6 +58,12 @@ jobs:
           bash macos/build_mac_app.sh
           VER="$(python3 -c 'import json; print(json.load(open("version.json", encoding="utf-8"))["version"])')"
           ARCH="$(uname -m)"
+          if [ "$ARCH" != "arm64" ]; then
+            echo "::error::Expected arm64 macOS runner, got ${ARCH}"
+            exit 1
+          fi
+          test -f "dist/GameCraft-macOS-${ARCH}.dmg"
+          test -d "dist/GameCraft.app"
           cp -f "dist/GameCraft-macOS-${ARCH}.dmg" "dist/GameCraft-${VER}-macOS-${ARCH}.dmg"
           ditto -c -k --sequesterRsrc --keepParent "dist/GameCraft.app" "dist/GameCraft-${VER}-macOS-${ARCH}.zip"
           ls -lh "dist/GameCraft-${VER}-macOS-${ARCH}.dmg" "dist/GameCraft-${VER}-macOS-${ARCH}.zip"
@@ -67,13 +74,37 @@ jobs:
           BUILD_RUN_ID: ${{ github.run_id }}
         run: |
           python3 -c '
-          import datetime, glob, hashlib, json, os, platform
+          import datetime, hashlib, importlib.util, json, os, platform, subprocess
           ver = json.load(open("version.json", encoding="utf-8"))["version"]
           arch = platform.machine()
           built_at = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
           commit_sha = os.environ.get("BUILD_COMMIT_SHA", "")
           run_id = os.environ.get("BUILD_RUN_ID", "")
-          files = sorted(set(glob.glob(f"dist/GameCraft-{ver}-macOS-*.dmg") + glob.glob(f"dist/GameCraft-{ver}-macOS-*.zip")))
+          expected_names = [
+              f"GameCraft-{ver}-macOS-arm64.dmg",
+              f"GameCraft-{ver}-macOS-arm64.zip",
+          ]
+          files = [os.path.join("dist", n) for n in expected_names]
+          missing = [fp for fp in files if not os.path.isfile(fp) or os.path.getsize(fp) <= 0]
+          if missing:
+              raise SystemExit(f"Missing or empty macOS release artifacts: {missing}")
+
+          sensevoice_dir = "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17"
+          voice_expected = [
+              "silero_vad.onnx",
+              "3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx",
+              f"{sensevoice_dir}/model.int8.onnx",
+              f"{sensevoice_dir}/tokens.txt",
+          ]
+          voice_present = [m for m in voice_expected if os.path.isfile(os.path.join("models/voice", m))]
+          voice_missing = [m for m in voice_expected if m not in voice_present]
+          venv_py = os.path.join(".venv-mac", "bin", "python")
+          if os.path.isfile(venv_py):
+              rc = subprocess.run([venv_py, "-c", "import sherpa_onnx"], capture_output=True).returncode
+              sherpa_bundled = (rc == 0)
+          else:
+              sherpa_bundled = importlib.util.find_spec("sherpa_onnx") is not None
+
           artifacts = []
           sums = []
           for fp in files:
@@ -98,14 +129,22 @@ jobs:
               "platform": "macos",
               "arch": arch,
               "built_at": built_at,
+              "voice_models": {
+                  "bundled": len(voice_missing) == 0,
+                  "source": "bundled" if len(voice_missing) == 0 else "on_demand_download",
+                  "files_present": voice_present,
+                  "files_missing": voice_missing,
+                  "sherpa_onnx_bundled": sherpa_bundled,
+              },
               "artifacts": artifacts,
           }
           with open("dist/build-manifest.json", "w", encoding="utf-8") as mf:
               json.dump(manifest, mf, indent=2, ensure_ascii=False)
           with open("dist/SHA256SUMS.txt", "w", encoding="utf-8") as sf:
-              sf.write(("\n".join(sums) + "\n") if sums else "")
+              sf.write("\n".join(sums) + "\n")
           print(json.dumps(manifest, indent=2, ensure_ascii=False))
           '
+          (cd dist && shasum -a 256 -c SHA256SUMS.txt)
 
       - name: Upload macOS ARM64 release assets
         uses: actions/upload-artifact@v4
@@ -117,6 +156,7 @@ jobs:
             dist/GameCraft-macOS-*.dmg
             dist/build-manifest.json
             dist/SHA256SUMS.txt
+          if-no-files-found: error
           retention-days: 30
 
       - name: Prepare macOS release notes
@@ -141,7 +181,6 @@ jobs:
               "",
               "### 安装包说明",
               f"- **macOS (Apple Silicon M1-M4)**：`GameCraft-{ver}-macOS-arm64.dmg`（或 `GameCraft-{ver}-macOS-arm64.zip` 解压后拖入「应用程序」）",
-              f"- **Windows (x64)**：`GameCraft-{ver}-win64.zip`（解压后运行 `GameCraft/GameCraft.exe`）",
               "",
               "### 构建溯源 (Build Provenance)",
               f"- **Commit SHA**: `{commit_sha}`",
@@ -166,7 +205,7 @@ jobs:
           open("RELEASE_NOTES.md", "w", encoding="utf-8").write("\n".join(lines))
           '
 
-      - name: Publish macOS assets to GitHub Release (on v* tag)
+      - name: Upload macOS candidate assets to draft GitHub Release (on v* tag)
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         env:
@@ -176,6 +215,9 @@ jobs:
           target_commitish: ${{ github.sha }}
           name: GameCraft ${{ github.ref_name }}
           body_path: RELEASE_NOTES.md
+          draft: true
+          prerelease: false
+          fail_on_unmatched_files: true
           files: |
             dist/GameCraft-*-macOS-*.dmg
             dist/GameCraft-*-macOS-*.zip

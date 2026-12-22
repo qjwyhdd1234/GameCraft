@@ -1,6 +1,6 @@
 {
   "name": "gamecraft-ui",
-  "version": "0.1.0",
+  "version": "0.10.9-r2",
   "private": true,
   "type": "module",
   "scripts": {

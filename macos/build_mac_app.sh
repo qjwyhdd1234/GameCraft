@@ -134,12 +134,28 @@ if [[ -f "$ROOT_DIR/evolution/agent_runtime_policy.json" ]]; then
   ADD_DATA_ARGS+=(--add-data "$ROOT_DIR/evolution/agent_runtime_policy.json:evolution")
 fi
 SENSEVOICE="sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17"
+VOICE_BUNDLED=0
+VOICE_MISSING=()
 for model in silero_vad.onnx 3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx \
              "$SENSEVOICE/model.int8.onnx" "$SENSEVOICE/tokens.txt"; do
   if [[ -f "$ROOT_DIR/models/voice/$model" ]]; then
-    ADD_DATA_ARGS+=(--add-data "$ROOT_DIR/models/voice/$model:models/voice/$(dirname "$model")")
+    MODEL_DIR="$(dirname "$model")"
+    if [[ "$MODEL_DIR" == "." ]]; then
+      ADD_DATA_ARGS+=(--add-data "$ROOT_DIR/models/voice/$model:models/voice")
+    else
+      ADD_DATA_ARGS+=(--add-data "$ROOT_DIR/models/voice/$model:models/voice/$MODEL_DIR")
+    fi
+    VOICE_BUNDLED=$((VOICE_BUNDLED + 1))
+  else
+    VOICE_MISSING+=("$model")
   fi
 done
+if [[ "$VOICE_BUNDLED" -eq 4 ]]; then
+  echo "  [语音资源] 已随包内置全部 4 个本地语音模型文件 (models/voice/)。"
+else
+  echo "  [语音资源] 已随包内置 ${VOICE_BUNDLED}/4 个文件；缺失: ${VOICE_MISSING[*]}"
+  echo "             运行时将从官方 k2-fsa/sherpa-onnx Release 源按需下载至应用数据目录。"
+fi
 if [[ -f "$ROOT_DIR/models/mobilesam/mobile_sam_image_encoder.onnx" ]]; then
   ADD_DATA_ARGS+=(--add-data "$ROOT_DIR/models/mobilesam:models/mobilesam")
 fi
@@ -224,9 +240,24 @@ if [[ -f "$PLIST" ]]; then
   /usr/libexec/PlistBuddy -c "Add :NSHighResolutionCapable bool true" "$PLIST"
   /usr/libexec/PlistBuddy -c "Delete :CFBundleDisplayName" "$PLIST" >/dev/null 2>&1 || true
   /usr/libexec/PlistBuddy -c "Add :CFBundleDisplayName string GameCraft" "$PLIST"
-  APP_VER="$("$VENV_PY" -c "import json; print(json.load(open('$ROOT_DIR/version.json', encoding='utf-8')).get('version', '1.0.9'))" 2>/dev/null || echo '1.0.9')"
+  APP_VER="$("$VENV_PY" -c "import json; print(json.load(open('$ROOT_DIR/version.json', encoding='utf-8')).get('version', '0.10.9-r2'))" 2>/dev/null || echo '0.10.9-r2')"
+  APP_BUILD_VER="$("$VENV_PY" -c "
+import re, sys
+v = sys.argv[1].strip().lstrip('vV')
+m = re.match(r'^(\d+(?:\.\d+){0,2})(?:[-.]r(\d+))?', v, flags=re.I)
+if m:
+    base = m.group(1)
+    rev = m.group(2)
+    print(f'{base}.{rev}' if rev else base)
+else:
+    nums = re.findall(r'\d+', v)
+    print('.'.join(nums[:4]) if nums else '0.10.9')
+" "$APP_VER")"
+  echo "  Info.plist 版本: CFBundleShortVersionString=$APP_VER | CFBundleVersion=$APP_BUILD_VER"
   /usr/libexec/PlistBuddy -c "Delete :CFBundleShortVersionString" "$PLIST" >/dev/null 2>&1 || true
   /usr/libexec/PlistBuddy -c "Add :CFBundleShortVersionString string $APP_VER" "$PLIST"
+  /usr/libexec/PlistBuddy -c "Delete :CFBundleVersion" "$PLIST" >/dev/null 2>&1 || true
+  /usr/libexec/PlistBuddy -c "Add :CFBundleVersion string $APP_BUILD_VER" "$PLIST"
   /usr/libexec/PlistBuddy -c "Delete :LSMinimumSystemVersion" "$PLIST" >/dev/null 2>&1 || true
   /usr/libexec/PlistBuddy -c "Add :LSMinimumSystemVersion string 13.0" "$PLIST"
   /usr/libexec/PlistBuddy -c "Delete :NSLocalNetworkUsageDescription" "$PLIST" >/dev/null 2>&1 || true
