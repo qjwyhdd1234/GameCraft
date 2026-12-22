@@ -73,6 +73,7 @@ import type {
   Session,
   Snapshot,
   SpatialPick,
+  TurnDeliverable,
   UpdaterConfig,
   UpdaterState,
   VoiceAgentStatus,
@@ -333,7 +334,10 @@ export default function App() {
     domainLocked?: boolean;
   } | null>(null);
   const [liveGate, setLiveGate] = useState<{ status: string; kind: string; detail: string } | null>(null);
-  const [liveCritic, setLiveCritic] = useState<{ score?: number; pass?: boolean; summary?: string } | null>(null);
+  const [activeDeliverable, setActiveDeliverable] = useState<TurnDeliverable | null>(null);
+  const activeDeliverableRef = useRef<TurnDeliverable | null>(null);
+  activeDeliverableRef.current = activeDeliverable;
+  const [liveCritic, setLiveCritic] = useState<{ skipped?: boolean; score?: number; pass?: boolean; summary?: string } | null>(null);
   const [liveSteers, setLiveSteers] = useState<string[]>([]);
   const [liveIntentResolution, setLiveIntentResolution] = useState<IntentResolution | null>(null);
   const [voiceIntentResolution, setVoiceIntentResolution] = useState<IntentResolution | null>(null);
@@ -1622,6 +1626,26 @@ export default function App() {
             updatedAt: data.builds.updatedAt ?? prev.updatedAt,
             steps: data.builds.steps || prev.steps,
           }));
+        } else if (data.type === "deliverable_ready" && data.deliverable) {
+          const deliv = data.deliverable as TurnDeliverable;
+          setActiveDeliverable(deliv);
+          if (deliv.status === "ready") {
+            const primary = String(deliv.primaryAsset || "");
+            const isGlb = /\.(glb|gltf)$/i.test(primary);
+            if (isGlb) {
+              const curPath = active3dModelPathRef.current;
+              const shouldAutoShow = !curPath || curPath === primary || deliv.targetPanel === "modeling_editor";
+              if (shouldAutoShow) {
+                setActive3dModelPath(primary);
+                setModelReloadTick((t) => t + 1);
+                setRightTab("canvas");
+                if (rightPaneCollapsed) setRightCollapsedSmooth(false);
+              }
+              refreshModels(curPid);
+            } else if (deliv.draftId && deliv.targetPanel === "modeling_editor") {
+              setCreatorTab("workbench");
+            }
+          }
         } else if (data.type === "done") {
           // Commit finished assistant message synchronously BEFORE resetLive so the reply never blank-flashes!
           if (data.intentResolution || data.operationReceipt) {
@@ -1639,13 +1663,32 @@ export default function App() {
             setLiveIntentResolution((prev) => (prev ? { ...prev, operationReceipt: null } : prev));
           }
           if (data.message && data.message.id) {
+            const msgDeliverable = (data.deliverable || data.message?.meta?.deliverable) as TurnDeliverable | undefined;
+            const mergedMeta = msgDeliverable
+              ? { ...(data.message.meta || {}), deliverable: msgDeliverable }
+              : data.message.meta;
+            const baseMsg = mergedMeta ? { ...data.message, meta: mergedMeta } : data.message;
             const doneMsg: ChatMessage = data.snapshot
-              ? { ...data.message, snapshot: data.snapshot }
-              : data.message;
+              ? { ...baseMsg, snapshot: data.snapshot }
+              : baseMsg;
             setMessages((prev) => {
               const filtered = prev.filter((m) => m.id !== doneMsg.id);
               return [...filtered, doneMsg];
             });
+            if (msgDeliverable && msgDeliverable.status === "ready") {
+              setActiveDeliverable(msgDeliverable);
+              const primary = String(msgDeliverable.primaryAsset || "");
+              if (/\.(glb|gltf)$/i.test(primary)) {
+                const curPath = active3dModelPathRef.current;
+                if (!curPath || curPath === primary || msgDeliverable.targetPanel === "modeling_editor") {
+                  setActive3dModelPath(primary);
+                  setModelReloadTick((t) => t + 1);
+                  setRightTab("canvas");
+                  if (rightPaneCollapsed) setRightCollapsedSmooth(false);
+                }
+                refreshModels(curPid);
+              }
+            }
           }
           resetLive();
           setWorkflowRefreshTick((n) => n + 1);
@@ -3506,6 +3549,54 @@ export default function App() {
                 setDrawerTab("files");
                 const base = fp.split(/[\\/]/).pop() || fp;
                 showToast(`已打开文件面板并复制路径：${base}`);
+              }}
+              onInspectDeliverable3D={(d) => {
+                if (d.primaryAsset && /\.(glb|gltf)$/i.test(d.primaryAsset)) {
+                  setActive3dModelPath(d.primaryAsset);
+                  setModelReloadTick((t) => t + 1);
+                  setRightTab("canvas");
+                  if (rightPaneCollapsed) setRightCollapsedSmooth(false);
+                  showToast(`已打开 3D 旋转预览：${d.name}`);
+                } else if (d.draftId) {
+                  setActiveDeliverable(d);
+                  showCreator("workbench");
+                  showToast(`已打开参数化草稿：${d.name}`);
+                } else if (d.primaryAsset) {
+                  navigator.clipboard?.writeText(d.primaryAsset).catch(() => {});
+                  if (rightPaneCollapsed) setRightCollapsedSmooth(false);
+                  setDrawerTab("files");
+                }
+              }}
+              onOpenDeliverableWorkbench={(d) => {
+                setActiveDeliverable(d);
+                showCreator("workbench");
+                if (d.draftId) {
+                  showToast(`已在建模工作台加载可编辑草稿：${d.name}`);
+                } else if (d.primaryAsset) {
+                  showToast(`已打开建模工作台，可继续改款或精修：${d.name}`);
+                }
+              }}
+              onPlaceDeliverableInStudio={(d) => {
+                const ref = d.draftId
+                  ? `草稿 ${d.draftId}`
+                  : d.primaryAsset || d.name;
+                dispatchTurn(`把刚才生成的「${d.name}」（${ref}）放到当前 Roblox Studio 场景中。`);
+              }}
+              onRefineDeliverable={(d) => {
+                const ref = d.draftId ? `草稿 ${d.draftId}` : d.primaryAsset || d.name;
+                dispatchTurn(`基于刚才生成的「${d.name}」（${ref}）继续改款或精修，保留当前可用预览。`);
+              }}
+              onExportDeliverable={(d) => {
+                if (d.draftId) {
+                  setActiveDeliverable(d);
+                  showCreator("workbench");
+                  showToast(`请在建模工作台点击「导出往返包」导出 ${d.name}`);
+                } else if (d.primaryAsset) {
+                  navigator.clipboard?.writeText(d.primaryAsset).catch(() => {});
+                  if (rightPaneCollapsed) setRightCollapsedSmooth(false);
+                  setDrawerTab("files");
+                  showToast(`已定位成品文件并复制路径：${d.primaryAsset}`);
+                }
               }}
               onToast={showToast}
             />

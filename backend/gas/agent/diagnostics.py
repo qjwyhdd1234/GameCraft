@@ -59,6 +59,55 @@ def _fmt_sec(val: Any) -> str:
     return f"{m}m {s}s"
 
 
+def _compute_tool_wall_union_sec(tool_events: list[dict[str, Any]]) -> tuple[float, bool]:
+    """Return (union_wall_sec, used_intervals) merging overlapping tool start/end spans."""
+    intervals: list[tuple[float, float]] = []
+    raw_sum = 0.0
+    for te in tool_events:
+        if not isinstance(te, dict):
+            continue
+        s = te.get("start_sec")
+        e = te.get("end_sec")
+        if isinstance(s, (int, float)) and isinstance(e, (int, float)) and e >= s:
+            intervals.append((float(s), float(e)))
+        elif isinstance(te.get("duration_sec"), (int, float)) and float(te["duration_sec"]) > 0:
+            raw_sum += float(te["duration_sec"])
+    if not intervals:
+        return round(raw_sum, 2), False
+    intervals.sort(key=lambda pair: (pair[0], pair[1]))
+    cur_s, cur_e = intervals[0]
+    total = 0.0
+    for ns, ne in intervals[1:]:
+        if ns <= cur_e:
+            if ne > cur_e:
+                cur_e = ne
+        else:
+            total += cur_e - cur_s
+            cur_s, cur_e = ns, ne
+    total += cur_e - cur_s
+    return round(total, 2), True
+
+
+def _split_tool_failures(tool_events: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    recovered: list[dict[str, Any]] = []
+    final_failed: list[dict[str, Any]] = []
+    for idx, te in enumerate(tool_events):
+        if not isinstance(te, dict) or te.get("ok") is not False:
+            continue
+        tname = str(te.get("tool") or "")
+        later_ok = any(
+            isinstance(later, dict)
+            and str(later.get("tool") or "") == tname
+            and later.get("ok") is True
+            for later in tool_events[idx + 1 :]
+        )
+        if later_ok:
+            recovered.append(te)
+        else:
+            final_failed.append(te)
+    return recovered, final_failed
+
+
 def analyze_turn_diagnostics(record: dict[str, Any]) -> list[dict[str, str]]:
     """Run fast local rule-based diagnostics (0 LLM calls, <0.2ms) to flag bugs & speed bottlenecks."""
     findings: list[dict[str, str]] = []
@@ -99,18 +148,31 @@ def analyze_turn_diagnostics(record: dict[str, Any]) -> list[dict[str, str]]:
             }
         )
 
-    failed_tools = [t for t in tool_events if isinstance(t, dict) and t.get("ok") is False]
-    if failed_tools:
+    recovered_failures, final_failed_tools = _split_tool_failures(tool_events)
+    if final_failed_tools:
         sample = "; ".join(
             f"{t.get('tool', '?')}: {str(t.get('error') or t.get('summary') or '')[:120]}"
-            for t in failed_tools[:4]
+            for t in final_failed_tools[:4]
         )
         findings.append(
             {
                 "severity": "P1",
                 "code": "tool_failures",
-                "title": f"共 {len(failed_tools)} 次工具调用失败",
+                "title": f"共 {len(final_failed_tools)} 次工具最终失败",
                 "detail": sample,
+            }
+        )
+    if recovered_failures:
+        sample_rec = "; ".join(
+            f"{t.get('tool', '?')}: {str(t.get('error') or t.get('summary') or '')[:100]}"
+            for t in recovered_failures[:4]
+        )
+        findings.append(
+            {
+                "severity": "P2",
+                "code": "recovered_tool_failures",
+                "title": f"共 {len(recovered_failures)} 次工具报错已自动恢复",
+                "detail": sample_rec,
             }
         )
 
@@ -168,6 +230,10 @@ def analyze_turn_diagnostics(record: dict[str, Any]) -> list[dict[str, str]]:
             }
         )
 
+    union_sec = metrics.get("toolWallUnionSec")
+    used_union = isinstance(union_sec, (int, float))
+    if not used_union:
+        union_sec, used_union = _compute_tool_wall_union_sec(tool_events)
     slow_tools = sorted(
         [t for t in tool_events if isinstance(t, dict) and float(t.get("duration_sec") or 0.0) >= 15.0],
         key=lambda x: float(x.get("duration_sec") or 0.0),
@@ -175,12 +241,13 @@ def analyze_turn_diagnostics(record: dict[str, Any]) -> list[dict[str, str]]:
     )
     if slow_tools:
         top = "、".join(f"{t.get('tool')}({_fmt_sec(t.get('duration_sec'))})" for t in slow_tools[:4])
+        span_note = f"；并行并集壁钟 {_fmt_sec(union_sec)}" if used_union else ""
         findings.append(
             {
                 "severity": "P2",
                 "code": "slow_tools",
                 "title": f"存在 {len(slow_tools)} 次慢工具调用（≥15s）",
-                "detail": top,
+                "detail": f"{top}{span_note}",
             }
         )
 
@@ -196,14 +263,41 @@ def analyze_turn_diagnostics(record: dict[str, Any]) -> list[dict[str, str]]:
         )
 
     total_tok = int(metrics.get("totalTokens") or 0)
-    in_tok = int(metrics.get("inputTokens") or 0)
-    if in_tok >= 500_000:
+    in_tok = int(metrics.get("cumulativeInputTokens") or metrics.get("inputTokens") or 0)
+    peak_single_in = int(metrics.get("peakSingleInputTokens") or 0)
+    cur_ctx_in = int(metrics.get("currentContextTokens") or 0)
+    ctx_check = max(peak_single_in, cur_ctx_in)
+    if ctx_check >= 150_000:
+        findings.append(
+            {
+                "severity": "P2",
+                "code": "cli_session_bloat",
+                "title": f"单次模型上下文输入过大（峰值 {peak_single_in or cur_ctx_in:,} tokens）",
+                "detail": "单次请求上下文累积过长会拖慢思考与推高消耗，下轮将自动轮换轻量化新会话。",
+            }
+        )
+    elif ctx_check == 0 and in_tok >= 500_000:
+        # Backward-compat only when single-call context metrics are unavailable
         findings.append(
             {
                 "severity": "P2",
                 "code": "cli_session_bloat",
                 "title": f"单轮上下文输入过大（{in_tok:,} tokens）",
-                "detail": "历史会话累积过长会拖慢思考与推高消耗，下轮将自动轮换轻量化新会话。",
+                "detail": "未采集单次上下文峰值，仅按累计输入估算，建议检查会话长度。",
+            }
+        )
+    if in_tok >= 800_000:
+        findings.append(
+            {
+                "severity": "P2",
+                "code": "high_cumulative_input",
+                "title": f"单轮累计输入偏高（{in_tok:,} tokens）",
+                "detail": (
+                    f"单轮内多步模型响应累计输入偏高，非历史会话过长"
+                    f"（峰值单次 {peak_single_in:,} / 当前上下文 {cur_ctx_in:,} tokens）。"
+                    if ctx_check > 0
+                    else "单轮内多步模型响应累计输入偏高，非历史会话过长。"
+                ),
             }
         )
     cache_pct = float(metrics.get("cacheHitPct") or 0.0)
@@ -252,6 +346,26 @@ def render_turn_report_md(record: dict[str, Any]) -> str:
 
     cost_val = metrics.get("costUsd")
     cost_str = f"${cost_val:.4f}" if isinstance(cost_val, (int, float)) else "-"
+    outer_cli = metrics.get("outerCliCalls")
+    inner_llm = metrics.get("innerLlmCalls")
+    llm_label = (
+        f"外层 CLI `{outer_cli}` 次 / 内部模型 `{inner_llm}` 次"
+        if (outer_cli is not None or inner_llm is not None)
+        else f"LLM `{metrics.get('llmCalls', 0)}` 次"
+    )
+    recovered_failures, final_failed_tools = _split_tool_failures(tool_events)
+    union_sec = metrics.get("toolWallUnionSec")
+    if not isinstance(union_sec, (int, float)):
+        union_sec, _ = _compute_tool_wall_union_sec(tool_events)
+    in_tok_val = int(metrics.get("cumulativeInputTokens") or metrics.get("inputTokens") or 0)
+    peak_in_val = int(metrics.get("peakSingleInputTokens") or 0)
+    cur_ctx_val = int(metrics.get("currentContextTokens") or 0)
+    ctx_suffix = (
+        f"（峰值单次 `{peak_in_val:,}` / 当前 `{cur_ctx_val:,}`）"
+        if (peak_in_val > 0 or cur_ctx_val > 0)
+        else ""
+    )
+    first_prev = metrics.get("firstPreviewSec")
     lines: list[str] = [
         f"# GameCraft · 单轮运行诊断报告 (`{record.get('turnId', '')}`)",
         "",
@@ -267,9 +381,9 @@ def render_turn_report_md(record: dict[str, Any]) -> str:
         + f" · 寻图 `{record.get('refSourceTier') or 'none'}`"
         + (f" (`{record.get('refRel')}`)" if record.get("refRel") else "")
         + " |",
-        f"| 耗时 / 首字 | `{_fmt_sec(metrics.get('durationSec'))}` / `{_fmt_sec(metrics.get('ttftSec')) if metrics.get('ttftSec') is not None else '-'}` |",
-        f"| Token / 缓存 / 费用 | 总 `{int(metrics.get('totalTokens') or 0):,}`（↑`{int(metrics.get('inputTokens') or 0):,}` ↓`{int(metrics.get('outputTokens') or 0):,}`）· 缓存 `{metrics.get('cacheHitPct', 0)}%` · 估算 `{cost_str}` |",
-        f"| LLM / 工具次数 | LLM `{metrics.get('llmCalls', 0)}` 次 · 工具 `{len(tool_events)}` 次（失败 `{sum(1 for t in tool_events if not t.get('ok', True))}` 次） |",
+        f"| 耗时 / 首字 / 首预览 | `{_fmt_sec(metrics.get('durationSec'))}` / `{_fmt_sec(metrics.get('ttftSec')) if metrics.get('ttftSec') is not None else '-'}` / `{_fmt_sec(first_prev) if first_prev is not None else '-'}` |",
+        f"| Token / 缓存 / 费用 | 总 `{int(metrics.get('totalTokens') or 0):,}`（累计↑`{in_tok_val:,}`{ctx_suffix} ↓`{int(metrics.get('outputTokens') or 0):,}`）· 缓存 `{metrics.get('cacheHitPct', 0)}%` · 估算 `{cost_str}` |",
+        f"| LLM / 工具次数 | {llm_label} · 工具 `{len(tool_events)}` 次（并集壁钟 `{_fmt_sec(union_sec)}` · 已恢复 `{len(recovered_failures)}` · 最终失败 `{len(final_failed_tools)}`） |",
         "",
         "## 用户指令",
         f"> {str(record.get('userText') or '').strip()[:360]}",
@@ -304,6 +418,10 @@ def render_turn_report_md(record: dict[str, Any]) -> str:
         if critic and not critic.get("skipped", True):
             lines.append(
                 f"- 冷眼评审 (`{critic.get('reviewer', '')}`): `{critic.get('score', '-')}/10` · `pass={critic.get('pass')}` · `hasReference={critic.get('hasReference')}` · {critic.get('summary', '')}"
+            )
+        elif critic and critic.get("skipped", True):
+            lines.append(
+                f"- 独立视觉评审已跳过（{critic.get('reason') or critic.get('summary') or '未执行评审'}）"
             )
 
     if tool_events:
@@ -378,6 +496,10 @@ def record_turn_diagnostic(
             "duration_sec": te.get("duration_sec"),
             "summary": str(te.get("summary") or "")[:360],
         }
+        if isinstance(te.get("start_sec"), (int, float)):
+            item["start_sec"] = round(float(te["start_sec"]), 2)
+        if isinstance(te.get("end_sec"), (int, float)):
+            item["end_sec"] = round(float(te["end_sec"]), 2)
         if te.get("error"):
             item["error"] = str(te.get("error"))[:1500]
         clean_tools.append(item)

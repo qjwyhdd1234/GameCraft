@@ -934,6 +934,46 @@ class CheckpointManager:
 # ---------------------------------------------------------------------------
 # 1. Hard Finish Gate Evaluator
 # ---------------------------------------------------------------------------
+_STUDIO_PLACE_INTENT_RE = re.compile(
+    r"(放到|放进|放入|摆到|摆进|摆在|摆放|撒点|撒树|撒草|投放|写入|部署|放).*?(地图|场景|关卡|studio|roblox|world|workspace)"
+    r"|(?:放进|放入|放到|摆进|摆到)\s*(?:地图|场景|studio|关卡|游戏里?)"
+    r"|(?:在地图|在场景|在关卡|在\s*studio)\s*(?:里|中)?(?:放|摆|加|建|种|铺|生成|创建)",
+    re.IGNORECASE,
+)
+_LOCAL_MODEL_CREATION_RE = re.compile(
+    r"(建模|模型|白模|glb|fbx|obj|blend|mesh|树|木屋|房子|建筑|雕塑|武器|道具|角色|怪物|骑士|椅子|桌子|箱子|石头|岩石|灯笼|提灯|汽车|船|剑|盾)",
+    re.IGNORECASE,
+)
+_PURE_MODEL_ACTION_RE = re.compile(
+    r"(做一[个棵栋座把台件只套]|做[个棵栋座把台件只套]|建一[个棵栋座]|生成一?[个棵栋座]|制作一?[个棵栋座]|捏一?[个只]|雕刻|建模|出个?\s*3d|做一个?\s*模型|模型的?)",
+    re.IGNORECASE,
+)
+
+
+def infer_delivery_target(
+    user_text: str,
+    workflow_domain: str = "",
+    has_picks: bool = False,
+) -> str:
+    """Classify turn deliverable destination: local_model | studio_scene | both | other."""
+    txt = str(user_text or "").strip()
+    dom = str(workflow_domain or "").strip().lower()
+    if has_picks:
+        return "studio_scene"
+    wants_studio_place = bool(_STUDIO_PLACE_INTENT_RE.search(txt))
+    is_model_domain = dom in ("character_outfit", "scene_prop_foliage")
+    wants_model = is_model_domain or bool(_LOCAL_MODEL_CREATION_RE.search(txt) and _PURE_MODEL_ACTION_RE.search(txt))
+    if wants_model and wants_studio_place:
+        return "both"
+    if wants_model and not wants_studio_place and dom not in ("map_level", "gameplay_system", "ui_hud", "debug_qa_opt"):
+        return "local_model"
+    if dom == "map_level" or wants_studio_place:
+        return "studio_scene"
+    if dom in ("gameplay_system", "ui_hud", "animation_vfx", "debug_qa_opt"):
+        return "studio_scene"
+    return "other"
+
+
 def infer_verification_contract(
     user_text: str,
     *,
@@ -1066,9 +1106,18 @@ async def evaluate_hard_finish_gate(
     allow_studio: bool = True,
     require_mutation: bool = False,
     stage_title: str = "",
+    delivery_target: str = "",
+    deliverable: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Enforce code-level verification gate; auto-run missing checks when Studio is online."""
     req = contract.get("required") or "none"
+    eff_delivery = str(delivery_target or "").strip().lower()
+    if eff_delivery not in ("local_model", "studio_scene", "both", "other"):
+        eff_delivery = infer_delivery_target(
+            user_text,
+            workflow_domain=str(getattr(executor, "turn_workflow_domain", "") or ""),
+            has_picks=bool(picks),
+        )
     if allow_studio and getattr(executor, "studio_disconnected", False):
         disc_err = str(getattr(executor, "studio_disconnect_error", "") or "连接中断")[:180]
         return {
@@ -1364,7 +1413,47 @@ async def evaluate_hard_finish_gate(
             evidence_kind = "motion_preview"
 
     elif req == "visual":
-        if not executor.visual_verified and not sig.get("visual_verified"):
+        if eff_delivery in ("local_model", "both"):
+            deliv = deliverable if isinstance(deliverable, dict) else getattr(executor, "turn_deliverable", None)
+            deliv_ok = isinstance(deliv, dict) and deliv.get("status") == "ready"
+            has_valid_model = bool(
+                deliv_ok and (
+                    deliv.get("primaryAsset")
+                    or deliv.get("draftId")
+                    or int(deliv.get("meshCount") or 0) > 0
+                    or int(deliv.get("partCount") or 0) > 0
+                )
+            )
+            has_preview = bool(
+                deliv_ok and (
+                    deliv.get("previewType") == "interactive_3d"
+                    or bool(deliv.get("previewImage"))
+                    or bool(deliv.get("previewImageUrl"))
+                )
+            )
+            if not has_valid_model:
+                err_detail = str((deliv or {}).get("error") or "").strip() if isinstance(deliv, dict) else ""
+                defects.append(
+                    "本地建模交付缺少本轮可解析的模型产物（GLB 或参数化草稿）"
+                    + (f"：{err_detail}" if err_detail else "")
+                    + "，严禁以空白 Studio 视口截图替代模型交付。"
+                )
+            elif not has_preview:
+                defects.append("本地建模产物已生成，但缺少可展示的模型预览图或交互 3D 预览。")
+            else:
+                evidence_kind = "local_model_deliverable"
+
+            if eff_delivery == "both":
+                placed = bool(
+                    (isinstance(deliv, dict) and deliv.get("placedInStudio"))
+                    or getattr(executor, "studio_mutation_confirmed", False)
+                    or getattr(executor, "studio_mutated", False)
+                )
+                if not placed:
+                    defects.append("用户要求同时放入场景/Studio，但本轮尚未确认实机投放成功。")
+                else:
+                    evidence_kind = "local_model_and_studio"
+        elif not executor.visual_verified and not sig.get("visual_verified"):
             if studio_online:
                 has_spatial_fallback = bool(
                     getattr(executor, "spatial_readback_verified", False)
@@ -1414,7 +1503,10 @@ async def evaluate_hard_finish_gate(
     return {
         "passed": passed,
         "required": req,
+        "deliveryTarget": eff_delivery,
         "evidenceKind": evidence_kind,
+        "criticDisplayStatus": "not_run",
+        "visualReviewed": False,
         "detail": "硬验收通过" if passed else f"门禁拦截（{len(defects)} 项待修复）",
         "defects": defects,
         "reworkPrompt": rework_prompt,

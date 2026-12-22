@@ -63,6 +63,7 @@ import type {
   Session,
   Snapshot,
   SpatialPick,
+  TurnDeliverable,
   ToolEventItem,
   TurnMetrics,
   WorkflowDomainId,
@@ -110,7 +111,7 @@ interface Props {
     domainLocked?: boolean;
   } | null;
   liveGate?: { status: string; kind: string; detail: string } | null;
-  liveCritic?: { score?: number; pass?: boolean; summary?: string } | null;
+  liveCritic?: { skipped?: boolean; score?: number; pass?: boolean; summary?: string } | null;
   liveSteers?: string[];
   queuedPrompts?: string[];
   onQueuePrompt?: (text: string) => void;
@@ -153,6 +154,11 @@ interface Props {
   onSwitchToGeminiWeb?: () => void;
   onOpenDiff?: () => void;
   onOpenFilePath?: (filePath: string) => void;
+  onInspectDeliverable3D?: (d: TurnDeliverable) => void;
+  onOpenDeliverableWorkbench?: (d: TurnDeliverable) => void;
+  onPlaceDeliverableInStudio?: (d: TurnDeliverable) => void;
+  onRefineDeliverable?: (d: TurnDeliverable) => void;
+  onExportDeliverable?: (d: TurnDeliverable) => void;
   onToast: (msg: string) => void;
 }
 
@@ -781,6 +787,11 @@ export const ChatPane: React.FC<Props> = ({
   onSwitchToGeminiWeb,
   onOpenDiff,
   onOpenFilePath,
+  onInspectDeliverable3D,
+  onOpenDeliverableWorkbench,
+  onPlaceDeliverableInStudio,
+  onRefineDeliverable,
+  onExportDeliverable,
   onToast,
 }) => {
   const [input, setInput] = useState("");
@@ -1924,6 +1935,111 @@ export const ChatPane: React.FC<Props> = ({
             >
               {m.meta?.thinking && <ThinkingBlock text={m.meta.thinking} />}
 
+              {m.meta?.deliverable && (() => {
+                const d = m.meta.deliverable!;
+                const isInvalid = d.status === "invalid_model" || d.status === "failed";
+                const isEditableDraft = Boolean(d.draftId);
+                const criticInfo = m.meta?.workflow?.critic;
+                const criticSkipped = Boolean(
+                  criticInfo?.skipped === true || m.meta?.workflow?.criticDisplayStatus === "skipped"
+                );
+                const previewSrc = d.previewImageUrl || d.previewImage || "";
+                const statsParts: string[] = [];
+                if (typeof d.meshCount === "number" && d.meshCount > 0) statsParts.push(`${d.meshCount} 网格`);
+                if (typeof d.triCount === "number" && d.triCount > 0) statsParts.push(`${d.triCount.toLocaleString()} 面`);
+                if (typeof d.partCount === "number" && d.partCount > 0) statsParts.push(`${d.partCount} 部件`);
+                return (
+                  <div
+                    className={`dc-deliverable-card ${isInvalid ? "is-invalid" : "is-ready"}`}
+                    data-testid="deliverable-card"
+                    style={{
+                      border: `1px solid ${isInvalid ? "rgba(248,113,113,0.45)" : "rgba(56,189,248,0.35)"}`,
+                      background: isInvalid ? "rgba(248,113,113,0.08)" : "rgba(15,23,42,0.45)",
+                      borderRadius: 10,
+                      padding: 10,
+                      marginBottom: 8,
+                      display: "grid",
+                      gap: 8,
+                    }}
+                  >
+                    <div style={{ display: "flex", gap: 10, alignItems: "center" }}>
+                      {previewSrc && (
+                        <img
+                          src={previewSrc}
+                          alt={`${d.name} 预览`}
+                          style={{ width: 76, height: 58, objectFit: "cover", borderRadius: 6, flexShrink: 0 }}
+                        />
+                      )}
+                      <div style={{ minWidth: 0, flex: 1, display: "grid", gap: 4 }}>
+                        <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                          <strong style={{ fontSize: 13 }}>{d.name}</strong>
+                          {!isInvalid && (
+                            <span className="gc-asset-chip" style={{ fontSize: 10 }}>
+                              {d.previewType === "interactive_3d" ? "3D 交互预览" : "图片预览"}
+                            </span>
+                          )}
+                          {isEditableDraft && (
+                            <span className="gc-asset-chip" style={{ fontSize: 10 }}>
+                              参数化可编辑草稿
+                            </span>
+                          )}
+                          <span className="gc-asset-chip" style={{ fontSize: 10 }}>
+                            {d.placedInStudio ? "已投放 Studio" : "未投放 Studio"}
+                          </span>
+                          {criticSkipped && (
+                            <span className="gc-asset-chip" data-testid="critic-skipped-badge" style={{ fontSize: 10 }}>
+                              独立评审跳过
+                            </span>
+                          )}
+                        </div>
+                        {statsParts.length > 0 && (
+                          <div style={{ fontSize: 11, opacity: 0.78 }}>{statsParts.join(" · ")}</div>
+                        )}
+                        {isInvalid && (
+                          <div role="alert" style={{ fontSize: 11.5, color: "#fca5a5" }}>
+                            模型预览不可用：{d.error || "资产损坏或无法解析"}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                    <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                      {!isInvalid && (
+                        <button
+                          type="button"
+                          className="btn btn-primary btn-sm"
+                          onClick={() => (onInspectDeliverable3D ? onInspectDeliverable3D(d) : onOpenDeliverableWorkbench?.(d))}
+                        >
+                          3D 旋转查看
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-sm"
+                        onClick={() => (onRefineDeliverable ? onRefineDeliverable(d) : onSend(`继续精修「${d.name}」`))}
+                      >
+                        改款 / 精修
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-sm"
+                        onClick={() => (onExportDeliverable ? onExportDeliverable(d) : d.primaryAsset && onOpenFilePath?.(d.primaryAsset))}
+                      >
+                        导出
+                      </button>
+                      {!isInvalid && !d.placedInStudio && (
+                        <button
+                          type="button"
+                          className="btn btn-ghost btn-sm"
+                          onClick={() => (onPlaceDeliverableInStudio ? onPlaceDeliverableInStudio(d) : onSend(`把「${d.name}」放到 Studio 场景中`))}
+                        >
+                          主动投放 Studio
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })()}
+
               {m.tool_events && m.tool_events.length > 0 && (
                 <ToolTimeline
                   events={m.tool_events}
@@ -2205,7 +2321,7 @@ export const ChatPane: React.FC<Props> = ({
           const hasMetaLine = Boolean(
             (liveRoute && (liveRoute.domainShortLabel || routeText)) ||
               liveGate ||
-              (liveCritic && liveCritic.score !== undefined) ||
+              (liveCritic && (liveCritic.skipped || liveCritic.score !== undefined)) ||
               liveSteers.length > 0
           );
 
@@ -2258,7 +2374,15 @@ export const ChatPane: React.FC<Props> = ({
                         </span>
                       </>
                     )}
-                    {liveCritic && liveCritic.score !== undefined && (
+                    {liveCritic && liveCritic.skipped ? (
+                      <>
+                        <span className="dc-meta-sep">·</span>
+                        <span className="dc-meta-item" data-testid="live-critic-skipped">
+                          <span className="dc-meta-dot" />
+                          独立评审跳过
+                        </span>
+                      </>
+                    ) : liveCritic && liveCritic.score !== undefined && (
                       <>
                         <span className="dc-meta-sep">·</span>
                         <span className="dc-meta-item">

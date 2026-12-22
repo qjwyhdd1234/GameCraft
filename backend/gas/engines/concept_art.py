@@ -361,6 +361,19 @@ def _score_candidate(
     return round(score, 3)
 
 
+def _is_skipped_scan_dir(name: str) -> bool:
+    low = (name or "").lower()
+    if low in (
+        ".git", "node_modules", "__pycache__", "dist", "dist_local",
+        "inspections", "proof", "picks", "textures", "pbr", "baked", "renders",
+        ".venv", "venv", "build", "outputs", "crashes", "fp-browser-manager", ".tmp",
+    ):
+        return True
+    if low.startswith("tmp_") or re.match(r"^202\d-\d{2}-\d{2}", low):
+        return True
+    return False
+
+
 def discover_reference_images(
     *,
     db: Any,
@@ -573,7 +586,7 @@ def discover_reference_images(
             return
         stack: list[tuple[Path, int]] = [(base, 0)]
         visited = 0
-        while stack and visited < 240:
+        while stack and visited < 160:
             cur, depth = stack.pop()
             try:
                 entries = sorted(cur.iterdir(), key=lambda p: p.name.lower())
@@ -581,11 +594,10 @@ def discover_reference_images(
                 continue
             for entry in entries:
                 visited += 1
+                if visited >= 160:
+                    return
                 if entry.is_dir():
-                    if depth < max_depth and entry.name.lower() not in (
-                        ".git", "node_modules", "__pycache__", "dist", "dist_local",
-                        "inspections", "proof", "picks", "textures", "pbr", "baked", "renders",
-                    ):
+                    if depth < max_depth and not _is_skipped_scan_dir(entry.name):
                         stack.append((entry, depth + 1))
                 elif entry.is_file() and entry.suffix.lower() in _IMAGE_EXTS:
                     if _is_noise_image(entry):

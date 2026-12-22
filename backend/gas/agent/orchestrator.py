@@ -74,6 +74,7 @@ from .workflow import (
     evaluate_critic_stall,
     evaluate_hard_finish_gate,
     get_workflow_config,
+    infer_delivery_target,
     infer_verification_contract,
     resolve_execution_speed,
     run_independent_visual_critic,
@@ -467,19 +468,60 @@ _CLI_ROTATE_FULL_BYTES = 110_000
 _CLI_ROTATE_LINES = 40
 
 
+_FAST_TREE_MATCH_RE = re.compile(
+    r"(树|橡树|枫树|红枫|松树|樱花|柳树|棕榈|桦树)",
+    re.IGNORECASE,
+)
+_FAST_TREE_CREATE_RE = re.compile(
+    r"(做|建|生成|来一棵|造|捏|出个?)",
+    re.IGNORECASE,
+)
+_FAST_TREE_COMPLEX_RE = re.compile(
+    r"(写实|高模|pbr|blender|贴图|近景|精修|六视图|雕|放入|放到|放进|摆放|场景|地图|studio|photoreal|realistic)",
+    re.IGNORECASE,
+)
+_FAST_TREE_SPECIES_MAP: tuple[tuple[str, str], ...] = (
+    ("红枫", "maple"),
+    ("枫树", "maple"),
+    ("松树", "pine"),
+    ("樱花", "sakura"),
+    ("柳树", "willow"),
+    ("棕榈", "palm"),
+    ("桦树", "birch"),
+    ("橡树", "oak"),
+)
+
+
+def match_fast_parametric_tree_request(user_text: str) -> str | None:
+    """Return parametric tree species key if prompt is a plain tree-creation request eligible for <1s draft."""
+    txt = str(user_text or "").strip()
+    if not txt or len(txt) > 90:
+        return None
+    if not (_FAST_TREE_MATCH_RE.search(txt) and _FAST_TREE_CREATE_RE.search(txt)):
+        return None
+    if _FAST_TREE_COMPLEX_RE.search(txt):
+        return None
+    for kw, sp in _FAST_TREE_SPECIES_MAP:
+        if kw in txt:
+            return sp
+    return "oak"
+
+
 def inspect_cli_conversation_bloat(
     provider: str,
     cli_conversation_id: str,
     *,
     last_input_tokens: int = 0,
+    peak_single_input_tokens: int = 0,
     brain_root: Path | None = None,
 ) -> tuple[bool, str]:
-    """Detect bloated CLI resume sessions so we auto-rotate with a compact handoff summary instead of burning >1M tokens."""
+    """Detect bloated CLI resume sessions using single-call peak context (never cumulative multi-step sums!)."""
     cid = (cli_conversation_id or "").strip()
     if not cid:
         return False, ""
-    if int(last_input_tokens or 0) >= _CLI_ROTATE_INPUT_TOKENS:
-        return True, f"上轮输入 {int(last_input_tokens):,} tokens ≥ {_CLI_ROTATE_INPUT_TOKENS:,}"
+    effective_single_in = int(peak_single_input_tokens or 0) or int(last_input_tokens or 0)
+    if effective_single_in >= _CLI_ROTATE_INPUT_TOKENS:
+        return True, f"单次峰值输入 {effective_single_in:,} tokens ≥ {_CLI_ROTATE_INPUT_TOKENS:,}"
     if provider == "cli_agy":
         broot = brain_root if brain_root is not None else (Path.home() / ".gemini" / "antigravity-cli" / "brain")
         log_dir = broot / cid / ".system_generated" / "logs"
@@ -552,6 +594,245 @@ def recover_agy_brain_images(
         except OSError:
             continue
     return rescued
+
+
+_PBR_TEXTURE_MAP_RE = re.compile(
+    r"(?:_BaseColor|_Albedo|_Diffuse|_Normal|_Roughness|_Metallic|_AO|_ORM|_Height|_Emissive|_Mask)\.(?:png|jpg|jpeg|webp)$",
+    re.IGNORECASE,
+)
+_PREVIEW_IMAGE_PRIORITY_RE = re.compile(
+    r"(?:review_sheet|turntable|six_view|6view|hero|preview|sheet|front)",
+    re.IGNORECASE,
+)
+_SKIP_SCAN_DIRS = frozenset({".git", "node_modules", "__pycache__", "textures", "tex", ".tmp", "venv"})
+
+
+def _inspect_glb_quick(glb_path: Path) -> tuple[bool, int, int, str]:
+    """Validate GLB header & JSON chunk, returning (valid, mesh_count, tri_count, error)."""
+    import struct as _struct
+
+    try:
+        raw = glb_path.read_bytes()
+    except OSError as exc:
+        return False, 0, 0, f"无法读取模型文件：{exc}"
+    if len(raw) < 20:
+        return False, 0, 0, "GLB 文件过小或已损坏（<20 bytes）"
+    magic, version, total_len = _struct.unpack_from("<4sII", raw, 0)
+    if magic != b"glTF":
+        return False, 0, 0, "GLB 文件头魔数无效（非 glTF 二进制）"
+    if version != 2:
+        return False, 0, 0, f"不支持的 GLB 版本：{version}"
+    if total_len > len(raw):
+        return False, 0, 0, "GLB 文件内容被截断"
+    chunk_len, chunk_type = _struct.unpack_from("<II", raw, 12)
+    if chunk_type != 0x4E4F534A or 20 + chunk_len > len(raw):
+        return False, 0, 0, "GLB JSON chunk 缺失或已损坏"
+    try:
+        gltf = json.loads(raw[20 : 20 + chunk_len].decode("utf-8"))
+    except Exception as exc:
+        return False, 0, 0, f"GLB JSON 解析失败：{exc}"
+    meshes = gltf.get("meshes") or []
+    accessors = gltf.get("accessors") or []
+    tri_count = 0
+    for mesh in meshes:
+        if not isinstance(mesh, dict):
+            continue
+        for prim in mesh.get("primitives") or []:
+            if not isinstance(prim, dict):
+                continue
+            mode = int(prim.get("mode", 4))
+            if mode != 4:
+                continue
+            idx_acc = prim.get("indices")
+            if isinstance(idx_acc, int) and 0 <= idx_acc < len(accessors):
+                tri_count += int(accessors[idx_acc].get("count") or 0) // 3
+            else:
+                pos_acc = (prim.get("attributes") or {}).get("POSITION")
+                if isinstance(pos_acc, int) and 0 <= pos_acc < len(accessors):
+                    tri_count += int(accessors[pos_acc].get("count") or 0) // 3
+    if not meshes:
+        return False, 0, 0, "GLB 未包含任何有效网格"
+    return True, len(meshes), tri_count, ""
+
+
+def _file_fresh_ts(fp: Path) -> float:
+    st = fp.stat()
+    return max(st.st_mtime, st.st_ctime) if sys.platform == "win32" else st.st_mtime
+
+
+def _is_preview_image_candidate(fp: Path) -> bool:
+    if not fp.is_file() or fp.suffix.lower() not in (".png", ".jpg", ".jpeg", ".webp"):
+        return False
+    if _PBR_TEXTURE_MAP_RE.search(fp.name):
+        return False
+    low_parts = {p.lower() for p in fp.parts[:-1]}
+    if low_parts & _SKIP_SCAN_DIRS:
+        return False
+    return True
+
+
+def _pick_best_preview_image(candidates: list[Path]) -> Path | None:
+    if not candidates:
+        return None
+    def _rank(p: Path) -> tuple[int, float]:
+        prio = 1 if _PREVIEW_IMAGE_PRIORITY_RE.search(p.stem) else 0
+        try:
+            ts = _file_fresh_ts(p)
+        except OSError:
+            ts = 0.0
+        return (prio, ts)
+    return max(candidates, key=_rank)
+
+
+def discover_turn_model_deliverable(
+    project_root: Path,
+    turn_started_ts: float,
+    *,
+    turn_id: str,
+    session_id: str,
+    explicit_model_paths: list[str] | None = None,
+    explicit_draft: dict[str, Any] | None = None,
+    subject: str = "",
+    placed_in_studio: bool = False,
+) -> dict[str, Any] | None:
+    """Discover and validate the current turn's 3D model deliverable (GLB or parametric draft)."""
+    root = project_root.resolve()
+    # 1) Prefer explicit parametric draft produced this turn (fast tree / prop first-preview)
+    if isinstance(explicit_draft, dict) and (explicit_draft.get("draftId") or explicit_draft.get("id")):
+        draft_id = str(explicit_draft.get("draftId") or explicit_draft.get("id") or "")
+        version_id = str(explicit_draft.get("versionId") or explicit_draft.get("draftVersionId") or "")
+        parts = explicit_draft.get("parts") if isinstance(explicit_draft.get("parts"), list) else []
+        part_count = int(explicit_draft.get("partCount") or len(parts) or 0)
+        name = str(explicit_draft.get("name") or subject or draft_id).strip()[:64]
+        return {
+            "turnId": turn_id,
+            "sessionId": session_id,
+            "type": "model_3d",
+            "name": name,
+            "status": "ready" if (part_count > 0 or explicit_draft.get("primaryAsset")) else "invalid_model",
+            "primaryAsset": str(explicit_draft.get("primaryAsset") or ""),
+            "primaryAssetAbs": str(explicit_draft.get("primaryAssetAbs") or ""),
+            "sourceAsset": str(explicit_draft.get("sourceAsset") or ""),
+            "previewType": "interactive_3d",
+            "previewImage": str(explicit_draft.get("previewImage") or ""),
+            "previewImageRel": str(explicit_draft.get("previewImageRel") or ""),
+            "targetPanel": "modeling_editor",
+            "placedInStudio": bool(placed_in_studio),
+            "meshCount": int(explicit_draft.get("meshCount") or 0),
+            "triCount": int(explicit_draft.get("triCount") or 0),
+            "partCount": part_count,
+            "draftId": draft_id,
+            "draftVersionId": version_id,
+        }
+
+    # 2) Collect current-turn .glb/.gltf/.blend and review-sheet preview images
+    glb_files: list[Path] = []
+    source_files: list[Path] = []
+    preview_imgs: list[Path] = []
+
+    for mp in explicit_model_paths or []:
+        raw_p = Path(str(mp))
+        cand = raw_p if raw_p.is_absolute() else (root / raw_p)
+        if not cand.is_file():
+            continue
+        suf = cand.suffix.lower()
+        if suf in (".glb", ".gltf"):
+            glb_files.append(cand.resolve())
+        elif suf in (".blend", ".fbx", ".obj"):
+            source_files.append(cand.resolve())
+
+    for sub_d in ("assets/models", "assets/exported", "docs/design", "docs/proof"):
+        dp = root / sub_d
+        if not dp.is_dir():
+            continue
+        try:
+            for fp in dp.rglob("*"):
+                if not fp.is_file():
+                    continue
+                low_parts = {p.lower() for p in fp.relative_to(dp).parts[:-1]}
+                if low_parts & _SKIP_SCAN_DIRS:
+                    continue
+                try:
+                    if _file_fresh_ts(fp) < turn_started_ts:
+                        continue
+                except OSError:
+                    continue
+                suf = fp.suffix.lower()
+                if suf in (".glb", ".gltf"):
+                    rfp = fp.resolve()
+                    if rfp not in glb_files:
+                        glb_files.append(rfp)
+                elif suf in (".blend", ".fbx", ".obj"):
+                    rfp = fp.resolve()
+                    if rfp not in source_files:
+                        source_files.append(rfp)
+                elif _is_preview_image_candidate(fp):
+                    preview_imgs.append(fp.resolve())
+        except OSError:
+            continue
+
+    if not glb_files and not source_files:
+        return None
+
+    glb_files.sort(key=lambda p: _file_fresh_ts(p), reverse=True)
+    source_files.sort(key=lambda p: _file_fresh_ts(p), reverse=True)
+    primary = glb_files[0] if glb_files else source_files[0]
+    try:
+        primary_rel = primary.relative_to(root).as_posix()
+    except ValueError:
+        primary_rel = str(primary).replace("\\", "/")
+
+    # Prefer preview images inside the same directory as the primary model
+    same_dir_imgs = [p for p in preview_imgs if p.parent == primary.parent]
+    chosen_preview = _pick_best_preview_image(same_dir_imgs) or _pick_best_preview_image(preview_imgs)
+    preview_abs = str(chosen_preview) if chosen_preview else ""
+    preview_rel = ""
+    if chosen_preview:
+        try:
+            preview_rel = chosen_preview.relative_to(root).as_posix()
+        except ValueError:
+            preview_rel = chosen_preview.name
+
+    source_rel = ""
+    if source_files:
+        try:
+            source_rel = source_files[0].relative_to(root).as_posix()
+        except ValueError:
+            source_rel = str(source_files[0]).replace("\\", "/")
+
+    status = "ready"
+    preview_type = "interactive_3d"
+    mesh_count = 0
+    tri_count = 0
+    err_msg = ""
+    if primary.suffix.lower() == ".glb":
+        ok_glb, mesh_count, tri_count, err_msg = _inspect_glb_quick(primary)
+        if not ok_glb:
+            status = "invalid_model"
+            preview_type = "image_only" if preview_abs else "image_only"
+    else:
+        preview_type = "image_only"
+
+    out: dict[str, Any] = {
+        "turnId": turn_id,
+        "sessionId": session_id,
+        "type": "model_3d",
+        "name": (subject or primary.stem).strip()[:64],
+        "status": status,
+        "primaryAsset": primary_rel,
+        "primaryAssetAbs": str(primary),
+        "sourceAsset": source_rel,
+        "previewType": preview_type,
+        "previewImage": preview_abs,
+        "previewImageRel": preview_rel,
+        "targetPanel": "modeling_editor",
+        "placedInStudio": bool(placed_in_studio),
+        "meshCount": mesh_count,
+        "triCount": tri_count,
+    }
+    if err_msg:
+        out["error"] = err_msg
+    return out
 
 
 class AgentOrchestrator:
@@ -690,11 +971,24 @@ class AgentOrchestrator:
             use_cli_cid = raw_cli_cid
             rotation_handoff = ""
             if raw_cli_cid:
-                last_in_tok = self._last_session_input_tokens(session_id)
+                last_peak_tok = 0
+                try:
+                    last_msgs = self.db.list_messages(session_id)
+                    for _lm in reversed(last_msgs):
+                        _lm_meta = _lm.get("meta") if isinstance(_lm.get("meta"), dict) else {}
+                        _lmet = _lm_meta.get("metrics") if isinstance(_lm_meta.get("metrics"), dict) else {}
+                        _pk = int(_lmet.get("peakSingleInputTokens") or _lmet.get("currentContextTokens") or 0)
+                        if _pk > 0:
+                            last_peak_tok = _pk
+                            break
+                except Exception:
+                    last_peak_tok = 0
+                last_in_tok = last_peak_tok if last_peak_tok > 0 else self._last_session_input_tokens(session_id)
                 should_rot, rot_reason = inspect_cli_conversation_bloat(
                     provider,
                     raw_cli_cid,
                     last_input_tokens=last_in_tok,
+                    peak_single_input_tokens=last_peak_tok,
                 )
                 if should_rot:
                     use_cli_cid = ""
@@ -791,6 +1085,26 @@ class AgentOrchestrator:
                     source=str(res.get("usage_source") or provider),
                     model=str(res.get("resolved_model") or model_name or ""),
                 )
+            cli_diag = getattr(executor, "cli_runtime_metrics", None)
+            if not isinstance(cli_diag, dict):
+                cli_diag = {}
+            for _mk in (
+                "process_spawn_sec",
+                "cli_first_input_sec",
+                "first_status_sec",
+                "ttft_sec",
+                "first_preview_sec",
+                "outer_cli_calls",
+                "inner_llm_calls",
+                "peak_single_input_tokens",
+                "current_context_tokens",
+                "tool_wall_union_sec",
+                "recovered_failure_count",
+                "final_failed_tool_count",
+            ):
+                if _mk in res and res.get(_mk) is not None:
+                    cli_diag[_mk] = res.get(_mk)
+            setattr(executor, "cli_runtime_metrics", cli_diag)
             return str(res.get("text") or "")
 
         read_only = mode in ("plan", "ask")
@@ -1158,7 +1472,8 @@ class AgentOrchestrator:
             )
             if fallback_payloads:
                 ca0 = fallback_payloads[-1]
-                saved_by_kind["concept"] = self.db.create_snapshot(
+                # Preserve exact session_id and avoid blank-source overwrite on model review renders
+                saved_by_kind["concept"] = self.db.get_snapshot(ca0["snapshot_id"]) or self.db.create_snapshot(
                     snapshot_id=ca0["snapshot_id"],
                     project_id=project_id,
                     session_id=session_id,
@@ -1260,6 +1575,11 @@ class AgentOrchestrator:
 
         # 1) Hard Finish Gate
         if wf["hardFinishGate"]:
+            delivery_target = infer_delivery_target(
+                user_text,
+                workflow_domain=workflow_domain,
+                has_picks=bool(picks),
+            )
             contract = infer_verification_contract(
                 user_text,
                 mode=mode,
@@ -1270,6 +1590,21 @@ class AgentOrchestrator:
                 stage_gate_kind=stage_gate_kind,
                 workflow_domain=workflow_domain,
             )
+            if delivery_target == "local_model" and not getattr(executor, "turn_deliverable", None):
+                try:
+                    _d_found = discover_turn_model_deliverable(
+                        project_root,
+                        float(getattr(executor, "turn_started_ts", 0.0) or 0.0),
+                        turn_id=str(getattr(executor, "evolution_run_id", "") or f"turn_{uuid.uuid4().hex[:8]}"),
+                        session_id=session_id,
+                        explicit_model_paths=list(getattr(executor, "touched_model_paths", None) or []),
+                        subject=user_text.strip()[:24],
+                        placed_in_studio=bool(executor.studio_mutated),
+                    )
+                    if _d_found is not None:
+                        executor.turn_deliverable = _d_found
+                except Exception:
+                    pass
             if contract["required"] != "none":
                 rework_count = 0
                 for attempt in range(max_retries + 1):
@@ -1297,6 +1632,8 @@ class AgentOrchestrator:
                         allow_studio=executor.allow_studio,
                         require_mutation=require_mutation,
                         stage_title=stage_title,
+                        delivery_target=delivery_target,
+                        deliverable=getattr(executor, "turn_deliverable", None),
                     )
                     if gate_verdict["passed"]:
                         tool_events.append(
@@ -1464,6 +1801,8 @@ class AgentOrchestrator:
                 gate_verdict["gateError"] = gate_verdict.get("gateError") or err_txt
                 gate_verdict["criticStatus"] = "rate_limited" if is_rl else "provider_error"
             if not critic_verdict.get("skipped"):
+                critic_verdict["criticDisplayStatus"] = "reviewed"
+                critic_verdict["visualReviewed"] = True
                 sess_mem = self.db.get_session_memory(session_id) or {}
                 prior_critic_hist = list(((sess_mem.get("facts") or {}).get("criticHistory") or []))
                 stall = evaluate_critic_stall(prior_critic_hist, critic_verdict)
@@ -1594,6 +1933,12 @@ class AgentOrchestrator:
                                     executor.visual_verified = True
                             except Exception:
                                 pass
+
+            else:
+                critic_verdict["criticDisplayStatus"] = "skipped"
+                critic_verdict["visualReviewed"] = False
+                gate_verdict["criticDisplayStatus"] = "skipped"
+                gate_verdict["visualReviewed"] = False
 
         return reply_text, gate_verdict, critic_verdict
 
@@ -1755,6 +2100,7 @@ class AgentOrchestrator:
         project_root = Path(project_root_override).resolve() if project_root_override is not None else Path(project["root"])
 
         turn_started_ts = time.time() - 0.5
+        turn_id = f"turn_{uuid.uuid4().hex[:10]}"
         picks = [p for pid in (pick_ids or []) if (p := self.db.get_pick(pid))]
         user_msg_meta: dict[str, Any] = {}
         if focused_part_paths:
@@ -2036,6 +2382,14 @@ class AgentOrchestrator:
             evolution_title=user_text.strip()[:48],
             user_text=user_text,
         )
+        executor.turn_started_ts = turn_started_ts
+        executor.turn_id = turn_id
+        executor.turn_deliverable = None
+        delivery_target = infer_delivery_target(
+            user_text,
+            workflow_domain=str(domain_info.get("domain") or ""),
+            has_picks=bool(picks),
+        )
         # Seed baseline Before frame immediately from parent snapshot (0ms, enables Before/After split compare even for CLI turns!)
         if picks and picks[0].get("snapshot_id"):
             executor.seed_before_frame(
@@ -2216,6 +2570,19 @@ class AgentOrchestrator:
                     "- 本轮含明确保留约束：修改前先调用 `creation_flow_action({\"action\": \"inspect_instance_spatial\"})` 获取精确部件名；严禁宽泛子串匹配（如用 `Canopy` 误改 `CanopyLower`）；若返回 `preservationViolations`，必须立即把误改部件恢复至原始值。"
                 )
             dynamic_turn_blocks.append("=== 实机安全与工作台优先 ===\n" + "\n".join(_safety_bullets))
+        if (
+            mode == "agent"
+            and not is_quick_qa
+            and not is_micro_fast
+            and delivery_target in ("local_model", "both")
+            and re.search(r"(树|木|灌木|tree|oak|pine|birch|maple)", user_text or "", re.IGNORECASE)
+            and not re.search(r"(写实|近景|电影级|影视级|精雕|精修|pbr|高模|blender|photoreal|realistic)", user_text or "", re.IGNORECASE)
+        ):
+            dynamic_turn_blocks.append(
+                "=== 参数化树快速首屏交付 ===\n"
+                "- 普通树/树木建模请求未明确要求写实/近景/PBR/精修时，先调用 `asset_workbench_action(action='tree_presets')` 与 `asset_workbench_action(action='configure_tree', payload={...})` 快速产出可编辑轮廓与参数化草稿。\n"
+                "- 禁止每轮从零重写整套 Blender 树生成器；禁止阻塞基础交付等待六视图；用户明确要求写实或精修时再进入 Blender 精制流程。"
+            )
         if dynamic_turn_blocks:
             enriched_prompt = "\n\n".join(dynamic_turn_blocks) + "\n\n=== 本轮用户指令 ===\n" + enriched_prompt
 
@@ -2276,6 +2643,104 @@ class AgentOrchestrator:
         # PATH -1: DIRECT 0-TOKEN MULTI-ANGLE LIVE STUDIO CAPTURE (多视角/其他三视角实机截图 3s 直出)
         # =====================================================================
         handled_micro_direct = False
+        handled_fast_tree = False
+        setup_done_sec = round(max(0.0, time.time() - turn_started_ts), 3)
+        fast_tree_species = (
+            match_fast_parametric_tree_request(user_text)
+            if (mode == "agent" and active_speed == "fast" and delivery_target == "local_model" and not picks and not mentioned_files)
+            else None
+        )
+        if fast_tree_species:
+            try:
+                from ..config import APP_DATA_DIR as _FT_DATA_DIR
+                from ..engines.asset_vfx_workbench import AssetWorkbenchManager as _FT_AWM
+
+                await _emit({"type": "status", "text": "正在生成可编辑树木首版预览…"})
+                ft_t0 = time.perf_counter()
+                awm = _FT_AWM(_FT_DATA_DIR)
+                tree_res = awm.configure_parametric_tree(
+                    name=f"{fast_tree_species.title()} Tree Draft",
+                    species=fast_tree_species,
+                )
+                ft_draft = tree_res.get("draft") if isinstance(tree_res, dict) and isinstance(tree_res.get("draft"), dict) else None
+                if tree_res.get("ok") and ft_draft is not None:
+                    ft_dur = round(time.perf_counter() - ft_t0, 3)
+                    ft_parts = ft_draft.get("parts") if isinstance(ft_draft.get("parts"), list) else []
+                    ft_deliverable: dict[str, Any] = {
+                        "turnId": turn_id,
+                        "sessionId": session_id,
+                        "type": "model_3d",
+                        "name": str(ft_draft.get("name") or f"{fast_tree_species} tree"),
+                        "status": "ready",
+                        "primaryAsset": "",
+                        "primaryAssetAbs": "",
+                        "sourceAsset": "",
+                        "previewType": "interactive_3d",
+                        "previewImage": "",
+                        "previewImageRel": "",
+                        "targetPanel": "modeling_editor",
+                        "placedInStudio": False,
+                        "meshCount": 0,
+                        "triCount": 0,
+                        "partCount": len(ft_parts),
+                        "parts": ft_parts,
+                        "draftId": str(ft_draft.get("id") or ft_draft.get("draftId") or ""),
+                        "draftVersionId": str(ft_draft.get("versionId") or ft_draft.get("activeVersionId") or "v1"),
+                    }
+                    executor.turn_deliverable = ft_deliverable
+                    turn_deliverable = ft_deliverable
+                    executor.model_touched = True
+                    handled_fast_tree = True
+                    handled_micro_direct = True
+                    active_lane = "micro_direct"
+                    metrics_acc.lane = "micro_direct"
+                    metrics_acc.provider = "workbench_direct"
+                    metrics_acc.set_model(f"参数化树直出 ({fast_tree_species})")
+                    setattr(
+                        executor,
+                        "cli_runtime_metrics",
+                        {
+                            "first_status_sec": setup_done_sec,
+                            "first_preview_sec": round(setup_done_sec + ft_dur, 3),
+                            "outer_cli_calls": 0,
+                            "inner_llm_calls": 0,
+                        },
+                    )
+                    tool_events.append(
+                        {
+                            "tool": "asset_workbench_action:configure_tree",
+                            "ok": True,
+                            "detail": f"species={fast_tree_species}",
+                            "duration_sec": ft_dur,
+                            "summary": f"已生成可编辑参数化树草稿 {ft_deliverable['draftId']}（{len(ft_parts)} 个部件）",
+                        }
+                    )
+                    await _emit({"type": "deliverable_ready", "deliverable": ft_deliverable})
+                    reply_text = (
+                        f"已为你秒级生成可编辑的 **{ft_deliverable['name']}** 首版草稿（树种：`{fast_tree_species}`，共 `{len(ft_parts)}` 个部件，耗时 `{ft_dur:.2f}s`）。\n\n"
+                        "- **直接调整**：可在建模工作台拖动参数滑块或切换树种（橡树 / 枫树 / 松树 / 樱花 / 柳树 / 棕榈 / 桦树）。\n"
+                        "- **升级精修**：需要写实/近景/PBR 贴图时，点击「改款 / 精修」或直接说明「升级为 Blender 高模精修」。\n"
+                        "- **投放场景**：预览满意后点击「主动投放 Studio」即可放入当前场景。"
+                    )
+                    last_gate = {
+                        "passed": True,
+                        "required": "visual",
+                        "deliveryTarget": "local_model",
+                        "evidenceKind": "local_model_deliverable",
+                        "criticDisplayStatus": "skipped",
+                        "visualReviewed": False,
+                        "defects": [],
+                        "reworkCount": 0,
+                        "detail": "参数化树首版草稿已生成并可交互预览",
+                    }
+                    last_critic = {
+                        "skipped": True,
+                        "reason": "fast_parametric_draft",
+                        "criticDisplayStatus": "skipped",
+                        "visualReviewed": False,
+                    }
+            except Exception:
+                handled_fast_tree = False
         _ma_angle_re = re.compile(r"((其他|其它|另外|其余|多|四|4|三|3).{0,6}(视角|角度)|联拍|补拍|多角度|多视角)")
         _ma_live_re = re.compile(r"(实机|截图|截屏|拍图|画面|镜头|snapshot|capture)", re.IGNORECASE)
         _ma_blocker_re = re.compile(r"(效果图|概念图|原画|三视图|建图|搭建|重做|重构|精修|精雕|建模|优化光影|修改|脚本|玩法|UI|HUD|动画|特效)", re.IGNORECASE)
@@ -3223,12 +3688,12 @@ class AgentOrchestrator:
         ):
             try:
                 newest_imgs: list[Path] = []
-                for sub_d in ("docs/design", "docs/proof", "assets/exported"):
+                for sub_d in ("assets/models", "docs/design", "docs/proof", "assets/exported"):
                     dp = project_root / sub_d
                     if not dp.is_dir():
                         continue
                     for fp in dp.rglob("*"):
-                        if not fp.is_file() or fp.suffix.lower() not in (".png", ".jpg", ".jpeg", ".webp"):
+                        if not _is_preview_image_candidate(fp):
                             continue
                         st = fp.stat()
                         # On Windows Copy-Item preserves old mtime while updating st_ctime on the new copy
@@ -3269,6 +3734,32 @@ class AgentOrchestrator:
             except OSError:
                 pass
 
+        # Discover structured current-turn 3D model deliverable (P1-2)
+        turn_deliverable: dict[str, Any] | None = getattr(executor, "turn_deliverable", None)
+        if turn_deliverable is None and delivery_target in ("local_model", "both"):
+            try:
+                turn_deliverable = discover_turn_model_deliverable(
+                    project_root,
+                    turn_started_ts,
+                    turn_id=turn_id,
+                    session_id=session_id,
+                    explicit_model_paths=list(getattr(executor, "touched_model_paths", None) or []),
+                    subject=user_text.strip()[:24],
+                    placed_in_studio=bool(executor.studio_mutated),
+                )
+                executor.turn_deliverable = turn_deliverable
+            except Exception:
+                turn_deliverable = None
+
+        # Never let a blank Studio snapshot overwrite a local_model turn's deliverable preview
+        if delivery_target == "local_model" and turn_deliverable is not None and not executor.studio_touched:
+            executor.latest_snapshot_payload = None
+            if turn_deliverable.get("previewImage"):
+                _pimg = Path(str(turn_deliverable["previewImage"]))
+                if _pimg.is_file():
+                    executor.latest_render_path = _pimg
+                    executor.latest_visual_kind = "concept"
+
         # Attach final snapshot (or fallback auto-capture if gate didn't capture one yet)
         attached_snapshot_id, attached_snapshot = self._persist_executor_snapshot(
             executor=executor,
@@ -3279,6 +3770,10 @@ class AgentOrchestrator:
         if not attached_snapshot and active_speed == "continuous" and last_stage_snap:
             attached_snapshot = last_stage_snap
             attached_snapshot_id = str(last_stage_snap.get("id") or "")
+        if turn_deliverable is not None:
+            if attached_snapshot_id and not turn_deliverable.get("previewImageUrl"):
+                turn_deliverable["previewImageUrl"] = f"/api/snapshots/{attached_snapshot_id}/image"
+            await _emit({"type": "deliverable_ready", "deliverable": turn_deliverable})
         restore_cam = ref_cam
         if not restore_cam and parent_snap_id:
             parent_snap = self.db.get_snapshot(parent_snap_id)
@@ -3290,6 +3785,7 @@ class AgentOrchestrator:
             and allow_studio
             and active_decision_card is None
             and mode == "agent"
+            and delivery_target != "local_model"
             and not getattr(executor, "cli_timed_out", False)
             and not ((concept_intent["wantsConceptArt"] or concept_intent["wantsAngleExpand"]) and not executor.studio_touched)
             and engine_cfg.get("autoCaptureAfterEdit", True)
@@ -3352,6 +3848,30 @@ class AgentOrchestrator:
             pass
 
         turn_metrics = metrics_acc.finalize()
+        cli_rt = getattr(executor, "cli_runtime_metrics", None)
+        if isinstance(cli_rt, dict):
+            turn_metrics["phaseTimings"] = {
+                "setupDoneSec": setup_done_sec,
+                "processSpawnSec": cli_rt.get("process_spawn_sec"),
+                "cliFirstInputSec": cli_rt.get("cli_first_input_sec"),
+                "firstStatusSec": cli_rt.get("first_status_sec"),
+                "ttftSec": cli_rt.get("ttft_sec"),
+                "firstPreviewSec": cli_rt.get("first_preview_sec"),
+                "doneSec": round(max(0.0, time.time() - turn_started_ts), 3),
+            }
+            for _dst_k, _src_k in (
+                ("outerCliCalls", "outer_cli_calls"),
+                ("innerLlmCalls", "inner_llm_calls"),
+                ("peakSingleInputTokens", "peak_single_input_tokens"),
+                ("currentContextTokens", "current_context_tokens"),
+                ("toolWallUnionSec", "tool_wall_union_sec"),
+                ("recoveredFailureCount", "recovered_failure_count"),
+                ("finalFailedToolCount", "final_failed_tool_count"),
+            ):
+                if cli_rt.get(_src_k) is not None:
+                    turn_metrics[_dst_k] = cli_rt[_src_k]
+        if handled_fast_tree:
+            turn_metrics["handledFastTree"] = True
         try:
             _cstats = self._ro_cache.pop_turn_stats()
             _pol = self.policy_store.load()
@@ -3377,6 +3897,8 @@ class AgentOrchestrator:
             msg_meta["thinking"] = thinking_joined[:4000]
         if active_decision_card is not None:
             msg_meta["decision"] = active_decision_card
+        if turn_deliverable is not None:
+            msg_meta["deliverable"] = turn_deliverable
 
         assistant_msg = self.db.add_message(
             session_id,

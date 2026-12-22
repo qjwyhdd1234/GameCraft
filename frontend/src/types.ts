@@ -607,6 +607,29 @@ export interface TurnMetrics {
   pricingRate?: { model: string; input: number; cache: number; output: number } | null;
 }
 
+export interface TurnDeliverable {
+  turnId?: string;
+  sessionId?: string;
+  type: "model_3d" | "vfx" | "scene" | "image" | string;
+  name: string;
+  status: "ready" | "invalid_model" | "failed" | string;
+  primaryAsset?: string;
+  primaryAssetAbs?: string;
+  sourceAsset?: string;
+  previewType?: "interactive_3d" | "image_only" | string;
+  previewImage?: string;
+  previewImageRel?: string;
+  previewImageUrl?: string;
+  targetPanel?: string;
+  placedInStudio?: boolean;
+  meshCount?: number;
+  triCount?: number;
+  partCount?: number;
+  draftId?: string;
+  draftVersionId?: string;
+  error?: string;
+}
+
 export interface MessageMeta {
   metrics?: TurnMetrics;
   thinking?: string;
@@ -617,6 +640,14 @@ export interface MessageMeta {
   mentionedFiles?: string[];
   source?: string;
   toolCount?: number;
+  deliverable?: TurnDeliverable;
+  deliveryTarget?: string;
+  workflow?: {
+    critic?: { skipped?: boolean; score?: number; pass?: boolean; summary?: string; reason?: string };
+    criticDisplayStatus?: "skipped" | "passed" | "warn" | string;
+    visualReviewed?: boolean;
+    [k: string]: any;
+  };
 }
 
 export interface DecisionOption {

@@ -1356,6 +1356,153 @@ def scan_agy_brain_activity(
     return newest, [fp for _, fp in new_imgs_pairs]
 
 
+_NONZERO_EXIT_RE = re.compile(
+    r"(?:Command exited with code\s+([1-9]\d*)|Exit code:\s*([1-9]\d*)|Traceback \(most recent call last\):|\b(?:AttributeError|SyntaxError|NameError|TypeError|RuntimeError|ModuleNotFoundError):)",
+    flags=re.IGNORECASE,
+)
+
+
+def _detect_command_failure_in_output(text: str) -> str:
+    """Return a concise failure tag when tool output reports a non-zero exit code or traceback."""
+    s = str(text or "")
+    if not s:
+        return ""
+    m = _NONZERO_EXIT_RE.search(s)
+    if not m:
+        return ""
+    code = m.group(1) or m.group(2)
+    if code:
+        return f"exit_code_{code}"
+    return m.group(0).strip()[:60]
+
+
+def compute_tool_wall_union_sec(tool_events: list[dict[str, Any]]) -> float:
+    """Merge overlapping [start_sec, end_sec] tool intervals into true union wall-clock duration.
+
+    Falls back to sequential sum only when no events carry valid start_sec/end_sec timestamps.
+    """
+    intervals: list[tuple[float, float]] = []
+    has_any_interval = False
+    fallback_sum = 0.0
+    for te in (tool_events or []):
+        if not isinstance(te, dict):
+            continue
+        s = te.get("start_sec")
+        e = te.get("end_sec")
+        if isinstance(s, (int, float)) and isinstance(e, (int, float)) and e >= s:
+            intervals.append((float(s), float(e)))
+            has_any_interval = True
+        elif isinstance(te.get("duration_sec"), (int, float)) and float(te["duration_sec"]) > 0:
+            fallback_sum += float(te["duration_sec"])
+    if not has_any_interval:
+        return round(fallback_sum, 2)
+    intervals.sort(key=lambda pair: (pair[0], pair[1]))
+    cur_s, cur_e = intervals[0]
+    total = 0.0
+    for ns, ne in intervals[1:]:
+        if ns <= cur_e:
+            if ne > cur_e:
+                cur_e = ne
+        else:
+            total += cur_e - cur_s
+            cur_s, cur_e = ns, ne
+    total += cur_e - cur_s
+    return round(total, 2)
+
+
+def classify_tool_failure_recovery(tool_events: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Split failed tool calls into recoveredFailures vs finalFailedTools.
+
+    A failure is considered recovered when a subsequent call to the same tool name
+    (or same base command family) succeeded later in the same turn.
+    """
+    recovered: list[dict[str, Any]] = []
+    final_failed: list[dict[str, Any]] = []
+    n = len(tool_events or [])
+    for idx, te in enumerate(tool_events or []):
+        if not isinstance(te, dict) or te.get("ok") is not False:
+            continue
+        tname = str(te.get("tool") or "")
+        later_ok = any(
+            isinstance(later, dict)
+            and str(later.get("tool") or "") == tname
+            and later.get("ok") is True
+            for later in tool_events[idx + 1 : n]
+        )
+        if later_ok:
+            recovered.append(te)
+        else:
+            final_failed.append(te)
+    return recovered, final_failed
+
+
+def inspect_agy_transcript_metrics(
+    conversation_id: str,
+    *,
+    brain_root: Path | None = None,
+) -> dict[str, int]:
+    """Read optional inner PLANNER_RESPONSE count and single-call input token peaks from agy transcript."""
+    cid = (conversation_id or "").strip()
+    if not cid:
+        return {}
+    broot = brain_root if brain_root is not None else (Path.home() / ".gemini" / "antigravity-cli" / "brain")
+    tpath = broot / cid / ".system_generated" / "logs" / "transcript.jsonl"
+    if not tpath.is_file():
+        return {}
+    inner_calls = 0
+    peak_in = 0
+    last_in = 0
+    try:
+        with tpath.open("r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                if not line.strip():
+                    continue
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(row, dict):
+                    continue
+                rtype = str(row.get("type") or row.get("step_type") or "").upper()
+                if "PLANNER_RESPONSE" in rtype:
+                    inner_calls += 1
+                usage = row.get("usage") if isinstance(row.get("usage"), dict) else None
+                if usage:
+                    cnt = _parse_single_call_input_tokens(usage)
+                    if cnt > 0:
+                        last_in = cnt
+                        if cnt > peak_in:
+                            peak_in = cnt
+    except OSError:
+        return {}
+    return {
+        "inner_llm_calls": inner_calls,
+        "peak_single_input_tokens": peak_in,
+        "current_context_tokens": last_in,
+    }
+
+
+def _parse_single_call_input_tokens(usage_obj: dict[str, Any]) -> int:
+    if not isinstance(usage_obj, dict):
+        return 0
+    inp = usage_obj.get("input_tokens") or usage_obj.get("prompt_tokens") or usage_obj.get("promptTokenCount") or 0
+    cached = (
+        usage_obj.get("cache_read_input_tokens")
+        or usage_obj.get("cached_tokens")
+        or usage_obj.get("cachedContentTokenCount")
+        or 0
+    )
+    try:
+        v = int(inp or 0)
+        c = int(cached or 0)
+    except (TypeError, ValueError):
+        return 0
+    # Avoid double-counting if input_tokens already includes cached tokens
+    if usage_obj.get("input_includes_cached"):
+        return v
+    return v + c if (c > 0 and v < c * 10 and "cache_read_input_tokens" in usage_obj) else max(v, 0)
+
+
 async def run_local_cli_turn(
     provider: str,
     prompt: str,
@@ -1492,6 +1639,7 @@ async def run_local_cli_turn(
     else:
         kwargs["start_new_session"] = True
 
+    t_spawn_0 = time.perf_counter()
     proc = await asyncio.create_subprocess_exec(
         *cmd,
         cwd=str(project_root),
@@ -1502,6 +1650,7 @@ async def run_local_cli_turn(
         env=build_subprocess_env(),
         **kwargs,
     )
+    spawn_elapsed = round(time.perf_counter() - t_spawn_0, 2)
     if stdin_payload is not None and proc.stdin is not None:
         try:
             proc.stdin.write(stdin_payload)
@@ -1534,6 +1683,14 @@ async def run_local_cli_turn(
                 pass
 
     t0 = time.perf_counter()
+    process_spawn_sec = spawn_elapsed
+    cli_first_input_sec: float | None = None
+    first_status_sec: float | None = None
+    first_preview_sec: float | None = None
+    inner_llm_calls = 0
+    seen_planner_steps: set[int] = set()
+    peak_single_input_tokens = 0
+    current_context_tokens = 0
     last_activity_ts = t0
     ttft_sec: float | None = None
     resolved_model = model or ""
@@ -1550,14 +1707,34 @@ async def run_local_cli_turn(
     last_tool_error = ""
     result_error = ""
 
+    def _record_single_usage(u: Any) -> None:
+        nonlocal peak_single_input_tokens, current_context_tokens
+        if not isinstance(u, dict):
+            return
+        cnt = _parse_single_call_input_tokens(u)
+        if cnt > 0:
+            current_context_tokens = cnt
+            if cnt > peak_single_input_tokens:
+                peak_single_input_tokens = cnt
+
+    def _record_preview_if_needed(text_hint: str) -> None:
+        nonlocal first_preview_sec
+        if first_preview_sec is None and re.search(
+            r"(?:review_sheet|turntable|hero\.png|\.glb\b|\.gltf\b|preview\.png|deliverable)",
+            str(text_hint or ""),
+            flags=re.IGNORECASE,
+        ):
+            first_preview_sec = round(time.perf_counter() - t0, 2)
+
     async def _read_stdout():
-        nonlocal final_response, found_cid, usage_info, denied_actions, last_tool_error, result_error, ttft_sec, resolved_model, last_activity_ts
+        nonlocal final_response, found_cid, usage_info, denied_actions, last_tool_error, result_error, ttft_sec, resolved_model, last_activity_ts, cli_first_input_sec, first_status_sec, inner_llm_calls
         assert proc.stdout is not None
         while True:
             raw = await proc.stdout.readline()
             if not raw:
                 break
-            last_activity_ts = time.perf_counter()
+            now_ev = time.perf_counter()
+            last_activity_ts = now_ev
             line = raw.decode("utf-8", errors="replace").strip()
             if not line:
                 continue
@@ -1587,25 +1764,40 @@ async def run_local_cli_turn(
                     detail = _format_tool_detail(tname, tinfo.get("parameters"))
                     delta = su.get("text_delta")
                     think_delta = su.get("thinking_delta") or su.get("thought_delta")
+                    if stype == "user_input" and cli_first_input_sec is None:
+                        cli_first_input_sec = round(now_ev - t0, 2)
+                    if stype in ("agent_response", "planner_response") and sidx not in seen_planner_steps:
+                        seen_planner_steps.add(sidx)
+                        inner_llm_calls += 1
+                    if isinstance(su.get("usage"), dict):
+                        _record_single_usage(su["usage"])
                     if isinstance(think_delta, str) and think_delta:
+                        if first_status_sec is None:
+                            first_status_sec = round(now_ev - t0, 2)
                         if ttft_sec is None:
-                            ttft_sec = round(time.perf_counter() - t0, 2)
+                            ttft_sec = round(now_ev - t0, 2)
                         thinking_chunks.append(think_delta)
                         await _emit({"type": "thinking", "delta": think_delta})
                     if stype in ("thinking", "thought", "planner_thought") and isinstance(delta, str) and delta:
+                        if first_status_sec is None:
+                            first_status_sec = round(now_ev - t0, 2)
                         if ttft_sec is None:
-                            ttft_sec = round(time.perf_counter() - t0, 2)
+                            ttft_sec = round(now_ev - t0, 2)
                         thinking_chunks.append(delta)
                         await _emit({"type": "thinking", "delta": delta})
                     elif stype == "agent_response" and isinstance(delta, str) and delta:
+                        if first_status_sec is None:
+                            first_status_sec = round(now_ev - t0, 2)
                         if ttft_sec is None:
-                            ttft_sec = round(time.perf_counter() - t0, 2)
+                            ttft_sec = round(now_ev - t0, 2)
                         streamed_chunks.append(delta)
                         await _emit({"type": "token", "delta": delta})
-                    elif stype and stype not in ("user_input", "agent_response", "thinking", "thought", "planner_thought"):
+                    elif stype and stype not in ("user_input", "agent_response", "planner_response", "thinking", "thought", "planner_thought"):
                         step_id = f"agy_{sidx}"
                         if state == "ACTIVE" and sidx not in seen_tools:
-                            seen_tools[sidx] = time.perf_counter()
+                            seen_tools[sidx] = now_ev
+                            if first_status_sec is None:
+                                first_status_sec = round(now_ev - t0, 2)
                             await _emit({"type": "tool_start", "id": step_id, "tool": tname, "detail": detail})
                         elif state in ("DONE", "ERROR", "FAILED", "CANCELLED"):
                             raw_err = su.get("error") or tinfo.get("error")
@@ -1614,24 +1806,40 @@ async def run_local_cli_turn(
                                 err_msg = str(raw_err.get("message") or raw_err.get("type") or "")
                             elif raw_err:
                                 err_msg = str(raw_err)
+                            full_out = str(tinfo.get("output") or su.get("summary") or err_msg or "")
+                            cmd_fail = _detect_command_failure_in_output(full_out)
+                            if cmd_fail and not err_msg:
+                                err_msg = cmd_fail
                             ok_step = state == "DONE" and not err_msg
                             if err_msg:
                                 last_tool_error = err_msg.splitlines()[0][:220]
+                            st_start = seen_tools.get(sidx)
+                            start_offset = round(st_start - t0, 2) if st_start is not None else None
+                            end_offset = round(now_ev - t0, 2)
                             raw_dur = su.get("duration_seconds")
                             if isinstance(raw_dur, (int, float)):
                                 step_dur = round(float(raw_dur), 2)
-                            elif sidx in seen_tools:
-                                step_dur = round(time.perf_counter() - seen_tools[sidx], 2)
+                                if start_offset is None:
+                                    start_offset = round(max(0.0, end_offset - step_dur), 2)
+                            elif st_start is not None:
+                                step_dur = round(now_ev - st_start, 2)
                             else:
                                 step_dur = None
                             out_preview = str(su.get("summary") or err_msg or tinfo.get("output") or "")[:240]
-                            tool_events.append({
+                            if ok_step:
+                                _record_preview_if_needed(detail + " " + full_out[:400])
+                            ev_rec: dict[str, Any] = {
                                 "tool": tname,
                                 "ok": ok_step,
                                 "detail": detail,
                                 "duration_sec": step_dur,
+                                "start_sec": start_offset,
+                                "end_sec": end_offset,
                                 "summary": out_preview,
-                            })
+                            }
+                            if not ok_step and err_msg:
+                                ev_rec["error"] = err_msg[:300]
+                            tool_events.append(ev_rec)
                             await _emit({
                                 "type": "tool_end",
                                 "id": step_id,
@@ -1649,6 +1857,8 @@ async def run_local_cli_turn(
                         final_response = res["response"].strip()
                     if isinstance(res.get("usage"), dict):
                         usage_info = res["usage"]
+                        if peak_single_input_tokens == 0:
+                            _record_single_usage(res["usage"])
                     if isinstance(res.get("denied_actions"), list):
                         denied_actions = [a for a in res["denied_actions"] if isinstance(a, dict)]
                     if res.get("error"):
@@ -1684,17 +1894,27 @@ async def run_local_cli_turn(
                 elif etype == "item.completed" and itype in ("command_execution", "mcp_tool_call", "file_change"):
                     tname = str(item.get("tool") or itype)[:48]
                     detail = str(item.get("command") or item.get("path") or "")[:96]
-                    ok_flag = item.get("exit_code", 0) == 0 and item.get("status") != "failed"
+                    raw_out_c = str(item.get("aggregated_output") or "")
+                    cmd_fail_c = _detect_command_failure_in_output(raw_out_c)
+                    exit_code_c = item.get("exit_code", 0)
+                    ok_flag = exit_code_c == 0 and item.get("status") != "failed" and not cmd_fail_c
                     st0 = codex_tool_starts.pop(item_id or tname, None)
-                    step_dur = round(time.perf_counter() - st0, 2) if st0 else None
-                    out_preview = str(item.get("aggregated_output") or "")[:200]
-                    tool_events.append({
+                    step_dur = round(now_ev - st0, 2) if st0 else None
+                    out_preview = raw_out_c[:200]
+                    ev_c: dict[str, Any] = {
                         "tool": tname,
                         "ok": ok_flag,
                         "detail": detail,
                         "duration_sec": step_dur,
+                        "start_sec": round(st0 - t0, 2) if st0 is not None else None,
+                        "end_sec": round(now_ev - t0, 2),
                         "summary": out_preview,
-                    })
+                    }
+                    if not ok_flag:
+                        ev_c["error"] = (f"exit_code_{exit_code_c}" if exit_code_c not in (0, None) else cmd_fail_c or "failed")[:240]
+                    tool_events.append(ev_c)
+                    if ok_flag:
+                        _record_preview_if_needed(detail + " " + raw_out_c[:400])
                     await _emit({
                         "type": "tool_end",
                         "id": item_id or tname,
@@ -2013,6 +2233,16 @@ async def run_local_cli_turn(
         if m_cid:
             found_cid = m_cid.group(1)
 
+    if provider == "cli_agy" and found_cid:
+        t_metrics = inspect_agy_transcript_metrics(found_cid)
+        if t_metrics.get("inner_llm_calls", 0) > inner_llm_calls:
+            inner_llm_calls = int(t_metrics["inner_llm_calls"])
+        if t_metrics.get("peak_single_input_tokens", 0) > peak_single_input_tokens:
+            peak_single_input_tokens = int(t_metrics["peak_single_input_tokens"])
+        if t_metrics.get("current_context_tokens", 0) > 0:
+            current_context_tokens = int(t_metrics["current_context_tokens"])
+    recovered_failures, final_failed_tools = classify_tool_failure_recovery(tool_events)
+    tool_wall_union_sec = compute_tool_wall_union_sec(tool_events)
     return {
         "ok": ok_result,
         "text": text,
@@ -2020,6 +2250,17 @@ async def run_local_cli_turn(
         "cli_conversation_id": found_cid,
         "resolved_model": resolved_model,
         "ttft_sec": ttft_sec,
+        "process_spawn_sec": process_spawn_sec,
+        "cli_first_input_sec": cli_first_input_sec,
+        "first_status_sec": first_status_sec,
+        "first_preview_sec": first_preview_sec,
+        "outer_cli_calls": 1,
+        "inner_llm_calls": inner_llm_calls or 1,
+        "peak_single_input_tokens": peak_single_input_tokens,
+        "current_context_tokens": current_context_tokens,
+        "tool_wall_union_sec": tool_wall_union_sec,
+        "recovered_failure_count": len(recovered_failures),
+        "final_failed_tool_count": len(final_failed_tools),
         "thinking_text": "".join(thinking_chunks).strip(),
         "tool_events": tool_events,
         "denied_actions": denied_actions,
