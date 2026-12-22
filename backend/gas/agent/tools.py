@@ -234,6 +234,105 @@ def _detect_silent_noop_mutation(res: Any) -> tuple[bool | None, str]:
     return None, ""
 
 
+def _classify_workbench_mutation(name: str, action: str, args: dict[str, Any], res: Any) -> dict[str, Any]:
+    """Classify a creator workbench tool execution into canonical mutation receipt states.
+
+    Canonical states:
+    - read_only
+    - offline_draft
+    - confirmed_studio_mutation
+    - no_op
+    - failed
+    - unknown
+    - partial
+    """
+    act = str(action or "").strip().lower()
+    payload = args.get("payload") if isinstance(args.get("payload"), dict) else {}
+    res_d = res if isinstance(res, dict) else {}
+    ok = bool(res_d.get("ok"))
+    err_str = str(res_d.get("error") or "").strip().lower()
+
+    _READ_ONLY_ACTIONS: dict[str, frozenset[str]] = {
+        "map_editor_action": frozenset({"state", "catalog", "search_assets", "scatter_estimate", "inspect_terrain_region", "find_buildable_areas", "spatial_probe", "validate_spatial", "handoff_context"}),
+        "playable_loop_action": frozenset({"templates", "observe"}),
+        "asset_workbench_action": frozenset({"list_drafts", "catalog", "get_manual_overlay", "list_versions", "diff_versions", "validate_rig", "audit_quality", "tree_presets", "export_roundtrip"}),
+        "vfx_workbench_action": frozenset({"list_presets", "preview_offline", "list_mounts", "catalog", "preview_timeline", "list_event_bindings", "build_event_luau", "export_bundle", "audit_budget"}),
+        "multi_engine_command": frozenset({"capabilities", "check"}),
+        "m4_adaptive_action": frozenset({"compare_strategies"}),
+        "creation_flow_action": frozenset({"catalog", "state", "world_state_snapshot", "inspect_instance_spatial", "verify_instance_constraints", "instance_edit_history"}),
+    }
+    _OFFLINE_DRAFT_ACTIONS: dict[str, frozenset[str]] = {
+        "map_editor_action": frozenset({"road", "save_preset", "manage_layer"}),
+        "playable_loop_action": frozenset({"create", "discard"}),
+        "asset_workbench_action": frozenset({"create_draft", "save_version", "set_manual_overlay", "clear_manual_overlay", "generate_parametric_prop", "restore_version", "set_version_lock", "update_material", "apply_material_preset", "configure_rig", "configure_damage_states", "import_roundtrip", "configure_tree", "voice_tune_tree"}),
+        "vfx_workbench_action": frozenset({"update_layer", "create_preset", "configure_timeline", "add_timeline_cue", "bind_event", "import_bundle", "clone_preset"}),
+        "multi_engine_command": frozenset({"godot_fixture"}),
+        "m4_adaptive_action": frozenset({"upsert_card", "evaluate_expansion", "run_build", "rollback_run"}),
+        "creation_flow_action": frozenset({"start_flow", "extract_from_map", "bind_concept", "rebind_studio_session"}),
+    }
+
+    if act in _READ_ONLY_ACTIONS.get(name, frozenset()):
+        return {"outcome": "read_only", "studioAttempted": False, "studioConfirmed": False, "reason": ""}
+
+    if act in _OFFLINE_DRAFT_ACTIONS.get(name, frozenset()):
+        return {"outcome": "offline_draft" if ok else "failed", "studioAttempted": False, "studioConfirmed": False, "reason": err_str}
+
+    if name == "multi_engine_command" and act == "execute_spoken":
+        eng = str(args.get("engine") or payload.get("engine") or res_d.get("engine") or "").strip().lower()
+        if eng and eng != "roblox":
+            return {"outcome": "offline_draft" if ok else "failed", "studioAttempted": False, "studioConfirmed": False, "reason": err_str}
+
+    if not ok:
+        if "unknown" in err_str or res_d.get("executionUnknown") is True or str(res_d.get("status") or "").lower() == "unknown":
+            return {"outcome": "unknown", "studioAttempted": True, "studioConfirmed": False, "reason": err_str or "execution_unknown"}
+        if any(k in err_str for k in ("no_op", "noop", "nothing_to_undo", "no_changes")):
+            return {"outcome": "no_op", "studioAttempted": False, "studioConfirmed": False, "reason": err_str}
+        return {"outcome": "failed", "studioAttempted": True, "studioConfirmed": False, "reason": err_str or str(res_d.get("message") or "workbench_action_failed")[:120]}
+
+    status_low = str(res_d.get("status") or "").strip().lower()
+    if status_low == "unknown" or res_d.get("executionUnknown") is True:
+        return {"outcome": "unknown", "studioAttempted": True, "studioConfirmed": False, "reason": "execution_unknown"}
+    if res_d.get("partial") is True or status_low == "partial" or (res_d.get("failed") and res_d.get("applied")):
+        return {"outcome": "partial", "studioAttempted": True, "studioConfirmed": False, "reason": "partial_studio_mutation"}
+    if res_d.get("readbackVerified") is False:
+        return {"outcome": "unknown", "studioAttempted": True, "studioConfirmed": False, "reason": "readback_unverified"}
+    if res_d.get("mutationVerified") is False:
+        return {"outcome": "failed", "studioAttempted": True, "studioConfirmed": False, "reason": str(res_d.get("warning") or "mutation_unverified")}
+
+    if res_d.get("offlineOnly") is True or res_d.get("syncedToStudio") is False:
+        return {"outcome": "offline_draft", "studioAttempted": False, "studioConfirmed": False, "reason": ""}
+    if name == "creation_flow_action" and act == "writeback_to_map" and not (
+        res_d.get("readbackVerified") is True
+        or res_d.get("applied")
+        or res_d.get("replacement")
+        or res_d.get("synced") is True
+        or res_d.get("studioApplied") is True
+    ):
+        return {"outcome": "offline_draft", "studioAttempted": False, "studioConfirmed": False, "reason": ""}
+    if name == "creation_flow_action" and act == "promote_to_map" and res_d.get("placement") is None and not res_d.get("applied"):
+        return {"outcome": "offline_draft", "studioAttempted": False, "studioConfirmed": False, "reason": ""}
+
+    if (
+        res_d.get("noOp") is True
+        or res_d.get("changedCount") == 0
+        or (isinstance(res_d.get("restored"), list) and len(res_d.get("restored")) == 0 and res_d.get("readbackVerified") is not True and not res_d.get("rolledBack"))
+    ):
+        return {"outcome": "no_op", "studioAttempted": False, "studioConfirmed": False, "reason": "no_changes"}
+
+    _STUDIO_MUTATING_ACTIONS: dict[str, frozenset[str]] = {
+        "map_editor_action": frozenset({"lock", "place", "scatter_apply", "undo", "undo_batches", "redo", "place_preset", "sculpt_terrain", "undo_terrain", "apply_atmosphere"}),
+        "playable_loop_action": frozenset({"deploy", "tune", "variant", "commit", "recover"}),
+        "asset_workbench_action": frozenset({"replace_in_place", "rollback"}),
+        "vfx_workbench_action": frozenset({"attach_to_socket", "set_mount_enabled", "detach_mount", "batch_attach"}),
+        "multi_engine_command": frozenset({"execute_spoken"}),
+        "creation_flow_action": frozenset({"promote_to_map", "writeback_to_map", "undo_instance_edit", "attach_vfx_sync"}),
+    }
+    if act in _STUDIO_MUTATING_ACTIONS.get(name, frozenset()):
+        return {"outcome": "confirmed_studio_mutation", "studioAttempted": True, "studioConfirmed": True, "reason": ""}
+
+    return {"outcome": "read_only", "studioAttempted": False, "studioConfirmed": False, "reason": ""}
+
+
 def _detect_luau_error(res: Any) -> str | None:
     """Detect Roblox Studio Luau runtime/syntax errors hidden inside execute_luau string outputs."""
     if isinstance(res, dict):
@@ -3102,8 +3201,27 @@ class LocalToolExecutor:
                 data_dir=_CWT_DATA_DIR,
                 studio_bridge=self.studio_bridge,
             )
-            if res.get("ok") and name in ("map_editor_action", "playable_loop_action", "asset_workbench_action", "vfx_workbench_action"):
+            action_name = str(args.get("action") or "").strip().lower()
+            receipt = _classify_workbench_mutation(name, action_name, args, res)
+            outcome = receipt["outcome"]
+            if isinstance(res, dict):
+                res = dict(res)
+                res.setdefault("mutationOutcome", outcome)
+                res.setdefault("mutationAttempted", receipt["studioAttempted"])
+                res.setdefault("mutationConfirmed", receipt["studioConfirmed"])
+            if outcome == "confirmed_studio_mutation":
                 self.studio_touched = True
+                self.studio_mutation_attempted = True
+                self.studio_mutated = True
+                self.studio_mutation_confirmed = True
+                self.studio_last_mutation_failed = False
+                self.visual_verified = False
+            elif outcome in ("failed", "unknown", "partial") and receipt["studioAttempted"]:
+                self.studio_touched = True
+                self.studio_mutation_attempted = True
+                self.studio_last_mutation_failed = True
+                reason = receipt["reason"] or f"{name}:{action_name}:{outcome}"
+                self.studio_failed_mutations.append(str(reason)[:160])
             return res
 
         return {"ok": False, "error": f"Unknown tool: {name}"}

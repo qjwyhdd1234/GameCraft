@@ -199,7 +199,7 @@ class TestR27CrossRestartRebind(unittest.IsolatedAsyncioTestCase):
 
         # 5. Different projectId -> skipped, not rebound
         studio.place_file = "C:\\tmp\\123.rbxl"
-        r_proj = await cf2.rebind_studio_session(bridge=studio, asset_wb=aw2, vfx_wb=vw2, confirm_rebind=True, expected_place_file="123.rbxl", project_id="proj_OTHER")
+        r_proj = await cf2.rebind_studio_session(bridge=studio, asset_wb=aw2, vfx_wb=vw2, confirm_rebind=True, expected_place_file="C:\\tmp\\123.rbxl", project_id="proj_OTHER")
         self.assertTrue(r_proj["ok"])
         self.assertEqual(r_proj["reboundInstanceRefIds"], [])
         self.assertEqual(r_proj["reboundReplacementIds"], [])
@@ -223,7 +223,7 @@ class TestR27CrossRestartRebind(unittest.IsolatedAsyncioTestCase):
             asset_wb=aw2,
             vfx_wb=vw2,
             confirm_rebind=True,
-            expected_place_file="123.rbxl",
+            expected_place_file="C:\\tmp\\123.rbxl",
             project_id="proj_A",
         )
         self.assertTrue(rb_res["ok"])
@@ -272,7 +272,7 @@ class TestR27CrossRestartRebind(unittest.IsolatedAsyncioTestCase):
             bridge=studio,
             expected_project_id="proj_A",
             confirm_rebind=True,
-            expected_place_file="123.rbxl",
+            expected_place_file="C:\\tmp\\123.rbxl",
         )
         self.assertFalse(undo_res["ok"])
         self.assertEqual(undo_res["error"], "manual_edit_conflict")

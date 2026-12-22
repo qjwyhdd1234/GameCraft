@@ -1168,39 +1168,38 @@ async def evaluate_hard_finish_gate(
         except Exception:
             pass
 
-    # 0.5) Guard against empty-mutation or explicitly-failed-mutation continuous stages
+    # 0.5) Guard against explicitly-failed Studio mutations (EVEN when require_mutation=False!)
+    # AND empty-mutation continuous stages (when require_mutation=True).
     last_mut_failed = bool(getattr(executor, "studio_last_mutation_failed", False))
-    if require_mutation:
-        did_mutate = bool(
-            getattr(executor, "studio_mutation_confirmed", False)
-            or getattr(executor, "studio_mutated", False)
-            or getattr(executor, "code_touched_files", None)
-            or getattr(executor, "model_touched", False)
-            or sig.get("studio_touched")
-            or sig.get("code_touched")
-            or sig.get("model_touched")
-        )
+    did_mutate = bool(
+        getattr(executor, "studio_mutation_confirmed", False)
+        or getattr(executor, "studio_mutated", False)
+        or getattr(executor, "code_touched_files", None)
+        or getattr(executor, "model_touched", False)
+        or sig.get("studio_touched")
+        or sig.get("code_touched")
+        or sig.get("model_touched")
+    )
+    if last_mut_failed:
+        fail_reasons = ", ".join(str(x) for x in (getattr(executor, "studio_failed_mutations", None) or [])[-3:])
         if not did_mutate:
-            if last_mut_failed:
-                fail_reasons = ", ".join(str(x) for x in (getattr(executor, "studio_failed_mutations", None) or [])[-3:])
-                defects.append(
-                    f"本阶段「{stage_title or '构建阶段'}」尝试写入 Studio 但执行明确失败或未确认生效"
-                    + (f"（原因：{fail_reasons}）" if fail_reasons else "")
-                    + "。截图证据不能抵消写入失败，请修复目标定位并重新确认真实回读结果。"
-                )
-            else:
-                exhausted_hint = "（工具调用步数已用满仍未落盘改动）" if getattr(executor, "loop_exhausted", False) else ""
-                defects.append(
-                    f"本阶段「{stage_title or '构建阶段'}」仅完成了只读探测或改动前拍照{exhausted_hint}，未对 Studio 场景或项目文件执行任何实际修改。"
-                    "严禁仅口头承诺「我会做…」，请立刻直接执行实际写入修改，改完后再按对齐机位重新拍改后对比图。"
-                )
-        elif last_mut_failed:
-            fail_reasons = ", ".join(str(x) for x in (getattr(executor, "studio_failed_mutations", None) or [])[-3:])
+            defects.append(
+                f"本阶段「{stage_title or '构建阶段'}」尝试写入 Studio 但执行明确失败或未确认生效"
+                + (f"（原因：{fail_reasons}）" if fail_reasons else "")
+                + "。截图证据不能抵消写入失败，请修复目标定位并重新确认真实回读结果。"
+            )
+        else:
             defects.append(
                 f"本阶段「{stage_title or '构建阶段'}」最近一次 Studio 写入未确认生效"
                 + (f"（原因：{fail_reasons}）" if fail_reasons else "")
                 + "；此前已确认的写入已保留，但须修复最近一次失败或读回确认后方可交卷。"
             )
+    elif require_mutation and not did_mutate:
+        exhausted_hint = "（工具调用步数已用满仍未落盘改动）" if getattr(executor, "loop_exhausted", False) else ""
+        defects.append(
+            f"本阶段「{stage_title or '构建阶段'}」仅完成了只读探测或改动前拍照{exhausted_hint}，未对 Studio 场景或项目文件执行任何实际修改。"
+            "严禁仅口头承诺「我会做…」，请立刻直接执行实际写入修改，改完后再按对齐机位重新拍改后对比图。"
+        )
 
     if not allow_studio:
         passed = len(defects) == 0

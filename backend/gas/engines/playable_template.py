@@ -147,9 +147,15 @@ local cf = root:FindFirstChild("CampfireGoal")
 local pit = cf and cf:FindFirstChild("FirePit")
 if pit then
     local snd = pit:FindFirstChild("AudioBeacon")
-    if snd and patch.beaconRange ~= nil then snd.RollOffMaxDistance = tonumber(patch.beaconRange) or snd.RollOffMaxDistance end
+    if snd and patch.beaconRange ~= nil then
+        snd.RollOffMaxDistance = tonumber(patch.beaconRange) or snd.RollOffMaxDistance
+        snd:SetAttribute("GameCraftOrigRollOffMaxDistance", snd.RollOffMaxDistance)
+    end
     local lt = pit:FindFirstChild("CampfireLight")
-    if lt and patch.campfireBrightness ~= nil then lt.Brightness = tonumber(patch.campfireBrightness) or lt.Brightness end
+    if lt and patch.campfireBrightness ~= nil then
+        lt.Brightness = tonumber(patch.campfireBrightness) or lt.Brightness
+        lt:SetAttribute("GameCraftOrigBrightness", lt.Brightness)
+    end
 end
 return "@@GAS_JSON@@" .. HttpService:JSONEncode({{ok = true, applied = patch}}) .. "@@END_GAS_JSON@@"
 """
@@ -515,36 +521,107 @@ def build_recover_playtest_luau(
         '      end\n'
         '      return table.concat(parts, "/")\n'
         '    end\n'
+        '    local function vecNear(a, b)\n'
+        '      return typeof(a) == "Vector3" and typeof(b) == "Vector3" and (a - b).Magnitude <= 0.01\n'
+        '    end\n'
+        '    local function angNear(a, b)\n'
+        '      local d = math.abs(((a - b + 180) % 360) - 180)\n'
+        '      return d <= 0.1\n'
+        '    end\n'
+        '    local function rotNear(a, b)\n'
+        '      return typeof(a) == "Vector3" and typeof(b) == "Vector3"\n'
+        '        and angNear(a.X, b.X) and angNear(a.Y, b.Y) and angNear(a.Z, b.Z)\n'
+        '    end\n'
+        '    local function color3Near(a, b)\n'
+        '      return typeof(a) == "Color3" and typeof(b) == "Color3"\n'
+        '        and math.abs(a.R - b.R) <= 0.01\n'
+        '        and math.abs(a.G - b.G) <= 0.01\n'
+        '        and math.abs(a.B - b.B) <= 0.01\n'
+        '    end\n'
+        '    local function scalarNear(a, b)\n'
+        '      return type(a) == "number" and type(b) == "number" and math.abs(a - b) <= 0.01\n'
+        '    end\n'
         '    local descConflicts = {}\n'
+        '    local seenPaths = {}\n'
         '    if type(root.GetDescendants) == "function" then\n'
         '      for _, desc in ipairs(root:GetDescendants()) do\n'
         '        local rp = relPath(desc)\n'
+        '        local seenCount = (seenPaths[rp] or 0) + 1\n'
+        '        seenPaths[rp] = seenCount\n'
         '        local expCls = expectedPaths[rp]\n'
+        '        local dManaged = desc:GetAttribute("GameCraftPlayableManaged")\n'
         '        local dOwner = tostring(desc:GetAttribute("GameCraftPlayableSessionId") or "")\n'
+        '        local dNodeId = tostring(desc:GetAttribute("GameCraftPlayableNodeId") or "")\n'
         '        local dManual = (desc:GetAttribute("GameCraftUserModified") == true) or (desc:GetAttribute("GameCraftManualEdit") == true)\n'
-        '        local dModified = false\n'
+        '        local modifiedFields = {}\n'
         '        if dManual then\n'
-        '          dModified = true\n'
-        '        elseif desc:IsA("BasePart") then\n'
+        '          table.insert(modifiedFields, "manual_flag")\n'
+        '        end\n'
+        '        if desc:IsA("BasePart") then\n'
+        '          local oPos = desc:GetAttribute("GameCraftOrigPos")\n'
+        '          local oRot = desc:GetAttribute("GameCraftOrigRot")\n'
         '          local oSize = desc:GetAttribute("GameCraftOrigSize")\n'
         '          local oColor = desc:GetAttribute("GameCraftOrigColor")\n'
-        '          if typeof(oSize) == "Vector3" and (desc.Size - oSize).Magnitude > 0.01 then dModified = true end\n'
-        '          if typeof(oColor) == "Color3" and (math.abs(desc.Color.R - oColor.R) > 0.01 or math.abs(desc.Color.G - oColor.G) > 0.01 or math.abs(desc.Color.B - oColor.B) > 0.01) then dModified = true end\n'
+        '          local oMat = desc:GetAttribute("GameCraftOrigMaterial")\n'
+        '          local oTrans = desc:GetAttribute("GameCraftOrigTransparency")\n'
+        '          local oAnch = desc:GetAttribute("GameCraftOrigAnchored")\n'
+        '          local oColl = desc:GetAttribute("GameCraftOrigCanCollide")\n'
+        '          if oPos ~= nil and not vecNear(desc.Position, oPos) then table.insert(modifiedFields, "Position") end\n'
+        '          if oRot ~= nil and not rotNear(desc.Orientation, oRot) then table.insert(modifiedFields, "Orientation") end\n'
+        '          if oSize ~= nil and not vecNear(desc.Size, oSize) then table.insert(modifiedFields, "Size") end\n'
+        '          if oColor ~= nil and not color3Near(desc.Color, oColor) then table.insert(modifiedFields, "Color") end\n'
+        '          if oMat ~= nil and tostring(desc.Material.Name) ~= tostring(oMat) then table.insert(modifiedFields, "Material") end\n'
+        '          if oTrans ~= nil and not scalarNear(desc.Transparency, oTrans) then table.insert(modifiedFields, "Transparency") end\n'
+        '          if oAnch ~= nil and desc.Anchored ~= oAnch then table.insert(modifiedFields, "Anchored") end\n'
+        '          if oColl ~= nil and desc.CanCollide ~= oColl then table.insert(modifiedFields, "CanCollide") end\n'
+        '        elseif desc:IsA("PointLight") then\n'
+        '          local oColor = desc:GetAttribute("GameCraftOrigColor")\n'
+        '          local oBri = desc:GetAttribute("GameCraftOrigBrightness")\n'
+        '          local oRange = desc:GetAttribute("GameCraftOrigRange")\n'
+        '          if oColor ~= nil and not color3Near(desc.Color, oColor) then table.insert(modifiedFields, "Color") end\n'
+        '          if oBri ~= nil and not scalarNear(desc.Brightness, oBri) then table.insert(modifiedFields, "Brightness") end\n'
+        '          if oRange ~= nil and not scalarNear(desc.Range, oRange) then table.insert(modifiedFields, "Range") end\n'
+        '        elseif desc:IsA("Sound") then\n'
+        '          local oSid = desc:GetAttribute("GameCraftOrigSoundId")\n'
+        '          local oVol = desc:GetAttribute("GameCraftOrigVolume")\n'
+        '          local oRoll = desc:GetAttribute("GameCraftOrigRollOffMaxDistance")\n'
+        '          if oSid ~= nil and tostring(desc.SoundId) ~= tostring(oSid) then table.insert(modifiedFields, "SoundId") end\n'
+        '          if oVol ~= nil and not scalarNear(desc.Volume, oVol) then table.insert(modifiedFields, "Volume") end\n'
+        '          if oRoll ~= nil and not scalarNear(desc.RollOffMaxDistance, oRoll) then table.insert(modifiedFields, "RollOffMaxDistance") end\n'
+        '        elseif desc:IsA("ProximityPrompt") then\n'
+        '          local oAct = desc:GetAttribute("GameCraftOrigActionText")\n'
+        '          local oHold = desc:GetAttribute("GameCraftOrigHoldDuration")\n'
+        '          local oDist = desc:GetAttribute("GameCraftOrigMaxActivationDistance")\n'
+        '          if oAct ~= nil and tostring(desc.ActionText) ~= tostring(oAct) then table.insert(modifiedFields, "ActionText") end\n'
+        '          if oHold ~= nil and not scalarNear(desc.HoldDuration, oHold) then table.insert(modifiedFields, "HoldDuration") end\n'
+        '          if oDist ~= nil and not scalarNear(desc.MaxActivationDistance, oDist) then table.insert(modifiedFields, "MaxActivationDistance") end\n'
         '        end\n'
         '        if expCls == nil then\n'
         '          local rec = {target = "Workspace.__GAS_PLAYABLE_RAINY_CAMP__/" .. rp, reason = "user_added_descendant", className = desc.ClassName}\n'
+        '          table.insert(descConflicts, rec)\n'
+        '          table.insert(preservedConflicts, rec)\n'
+        '        elseif seenCount > 1 then\n'
+        '          local rec = {target = "Workspace.__GAS_PLAYABLE_RAINY_CAMP__/" .. rp, reason = "duplicate_managed_descendant", className = desc.ClassName, count = seenCount}\n'
         '          table.insert(descConflicts, rec)\n'
         '          table.insert(preservedConflicts, rec)\n'
         '        elseif desc.ClassName ~= expCls then\n'
         '          local rec = {target = "Workspace.__GAS_PLAYABLE_RAINY_CAMP__/" .. rp, reason = "descendant_class_changed", expectedClass = expCls, className = desc.ClassName}\n'
         '          table.insert(descConflicts, rec)\n'
         '          table.insert(preservedConflicts, rec)\n'
-        '        elseif dOwner ~= "" and dOwner ~= sid then\n'
+        '        elseif dManaged ~= true or dOwner == "" then\n'
+        '          local rec = {target = "Workspace.__GAS_PLAYABLE_RAINY_CAMP__/" .. rp, reason = "unproven_descendant_owner", managed = (dManaged == true), owner = dOwner}\n'
+        '          table.insert(descConflicts, rec)\n'
+        '          table.insert(preservedConflicts, rec)\n'
+        '        elseif dOwner ~= sid then\n'
         '          local rec = {target = "Workspace.__GAS_PLAYABLE_RAINY_CAMP__/" .. rp, reason = "descendant_ownership_mismatch", owner = dOwner}\n'
         '          table.insert(descConflicts, rec)\n'
         '          table.insert(preservedConflicts, rec)\n'
-        '        elseif dModified then\n'
-        '          local rec = {target = "Workspace.__GAS_PLAYABLE_RAINY_CAMP__/" .. rp, reason = "descendant_modified"}\n'
+        '        elseif dNodeId ~= "" and dNodeId ~= rp then\n'
+        '          local rec = {target = "Workspace.__GAS_PLAYABLE_RAINY_CAMP__/" .. rp, reason = "descendant_node_id_mismatch", expectedNodeId = dNodeId, actualPath = rp}\n'
+        '          table.insert(descConflicts, rec)\n'
+        '          table.insert(preservedConflicts, rec)\n'
+        '        elseif #modifiedFields > 0 then\n'
+        '          local rec = {target = "Workspace.__GAS_PLAYABLE_RAINY_CAMP__/" .. rp, reason = "descendant_modified", fields = modifiedFields}\n'
         '          table.insert(descConflicts, rec)\n'
         '          table.insert(preservedConflicts, rec)\n'
         '        end\n'
@@ -712,9 +789,13 @@ if old then
     oldView:SetAttribute("GameCraftPlayableOpId", opId)
     oldView:SetAttribute("GameCraftPlayableRevision", rev)
     old.WayfindingSpawn.Position = Vector3.new({float(sp[0])}, {float(sp[1])}, {float(sp[2])})
+    old.WayfindingSpawn:SetAttribute("GameCraftOrigPos", old.WayfindingSpawn.Position)
     pit.Position = Vector3.new({float(cp[0])}, {float(cp[1])}, {float(cp[2])})
+    pit:SetAttribute("GameCraftOrigPos", pit.Position)
     pit.AudioBeacon.RollOffMaxDistance = root:GetAttribute("beaconRange")
+    pit.AudioBeacon:SetAttribute("GameCraftOrigRollOffMaxDistance", pit.AudioBeacon.RollOffMaxDistance)
     pit.CampfireLight.Brightness = root:GetAttribute("campfireBrightness")
+    pit.CampfireLight:SetAttribute("GameCraftOrigBrightness", pit.CampfireLight.Brightness)
     Lighting.FogEnd = root:GetAttribute("fogEnd")
     return "@@GAS_JSON@@" .. HttpService:JSONEncode({{ok=true,root=root:GetFullName(),updated=true,postDeployLighting=snapLighting(),ownedRootName=rootName,ownedScripts={{scrName,viewName}},opId=opId,revision=rev}}) .. "@@END_GAS_JSON@@"
 end
@@ -732,8 +813,15 @@ ground.Color = Color3.fromRGB(36, 48, 38)
 ground.Material = Enum.Material.Grass
 ground:SetAttribute("GameCraftPlayableSessionId", sid)
 ground:SetAttribute("GameCraftPlayableManaged", true)
+ground:SetAttribute("GameCraftPlayableNodeId", "PlayableGround")
+ground:SetAttribute("GameCraftOrigPos", ground.Position)
+ground:SetAttribute("GameCraftOrigRot", ground.Orientation)
 ground:SetAttribute("GameCraftOrigSize", ground.Size)
 ground:SetAttribute("GameCraftOrigColor", ground.Color)
+ground:SetAttribute("GameCraftOrigMaterial", ground.Material.Name)
+ground:SetAttribute("GameCraftOrigTransparency", ground.Transparency)
+ground:SetAttribute("GameCraftOrigAnchored", ground.Anchored)
+ground:SetAttribute("GameCraftOrigCanCollide", ground.CanCollide)
 ground.Parent = root
 local spawn = Instance.new("SpawnLocation")
 spawn.Name = "WayfindingSpawn"
@@ -743,8 +831,15 @@ spawn.Position = Vector3.new({float(sp[0])}, {float(sp[1])}, {float(sp[2])})
 spawn.Neutral = true
 spawn:SetAttribute("GameCraftPlayableSessionId", sid)
 spawn:SetAttribute("GameCraftPlayableManaged", true)
+spawn:SetAttribute("GameCraftPlayableNodeId", "WayfindingSpawn")
+spawn:SetAttribute("GameCraftOrigPos", spawn.Position)
+spawn:SetAttribute("GameCraftOrigRot", spawn.Orientation)
 spawn:SetAttribute("GameCraftOrigSize", spawn.Size)
 spawn:SetAttribute("GameCraftOrigColor", spawn.Color)
+spawn:SetAttribute("GameCraftOrigMaterial", spawn.Material.Name)
+spawn:SetAttribute("GameCraftOrigTransparency", spawn.Transparency)
+spawn:SetAttribute("GameCraftOrigAnchored", spawn.Anchored)
+spawn:SetAttribute("GameCraftOrigCanCollide", spawn.CanCollide)
 spawn.Parent = root
 local campfire = Instance.new("Model")
 campfire.Name = "CampfireGoal"
@@ -752,6 +847,7 @@ campfire:SetAttribute("GameCraftObjectId", "gc_playable_campfire")
 campfire:SetAttribute("Lit", false)
 campfire:SetAttribute("GameCraftPlayableSessionId", sid)
 campfire:SetAttribute("GameCraftPlayableManaged", true)
+campfire:SetAttribute("GameCraftPlayableNodeId", "CampfireGoal")
 campfire.Parent = root
 local pit = Instance.new("Part")
 pit.Name = "FirePit"
@@ -762,8 +858,15 @@ pit.Color = Color3.fromRGB(72, 58, 48)
 pit.Material = Enum.Material.Rock
 pit:SetAttribute("GameCraftPlayableSessionId", sid)
 pit:SetAttribute("GameCraftPlayableManaged", true)
+pit:SetAttribute("GameCraftPlayableNodeId", "CampfireGoal/FirePit")
+pit:SetAttribute("GameCraftOrigPos", pit.Position)
+pit:SetAttribute("GameCraftOrigRot", pit.Orientation)
 pit:SetAttribute("GameCraftOrigSize", pit.Size)
 pit:SetAttribute("GameCraftOrigColor", pit.Color)
+pit:SetAttribute("GameCraftOrigMaterial", pit.Material.Name)
+pit:SetAttribute("GameCraftOrigTransparency", pit.Transparency)
+pit:SetAttribute("GameCraftOrigAnchored", pit.Anchored)
+pit:SetAttribute("GameCraftOrigCanCollide", pit.CanCollide)
 pit.Parent = campfire
 campfire.PrimaryPart = pit
 local beacon = Instance.new("Sound")
@@ -776,6 +879,10 @@ beacon.Volume = 0.65
 beacon.RollOffMaxDistance = {float(cfg['beaconRange'])}
 beacon:SetAttribute("GameCraftPlayableSessionId", sid)
 beacon:SetAttribute("GameCraftPlayableManaged", true)
+beacon:SetAttribute("GameCraftPlayableNodeId", "CampfireGoal/FirePit/AudioBeacon")
+beacon:SetAttribute("GameCraftOrigSoundId", beacon.SoundId)
+beacon:SetAttribute("GameCraftOrigVolume", beacon.Volume)
+beacon:SetAttribute("GameCraftOrigRollOffMaxDistance", beacon.RollOffMaxDistance)
 beacon.Parent = pit
 local fireLight = Instance.new("PointLight")
 fireLight.Name = "CampfireLight"
@@ -785,12 +892,17 @@ fireLight.Range = 28
 fireLight.Enabled = false
 fireLight:SetAttribute("GameCraftPlayableSessionId", sid)
 fireLight:SetAttribute("GameCraftPlayableManaged", true)
+fireLight:SetAttribute("GameCraftPlayableNodeId", "CampfireGoal/FirePit/CampfireLight")
+fireLight:SetAttribute("GameCraftOrigColor", fireLight.Color)
+fireLight:SetAttribute("GameCraftOrigBrightness", fireLight.Brightness)
+fireLight:SetAttribute("GameCraftOrigRange", fireLight.Range)
 fireLight.Parent = pit
 local fireFx = Instance.new("Fire")
 fireFx.Name = "CampfireFlame"
 fireFx.Enabled = false
 fireFx:SetAttribute("GameCraftPlayableSessionId", sid)
 fireFx:SetAttribute("GameCraftPlayableManaged", true)
+fireFx:SetAttribute("GameCraftPlayableNodeId", "CampfireGoal/FirePit/CampfireFlame")
 fireFx.Parent = pit
 local prompt = Instance.new("ProximityPrompt")
 prompt.Name = "LightCampfirePrompt"
@@ -800,6 +912,10 @@ prompt.HoldDuration = 0.4
 prompt.MaxActivationDistance = 12
 prompt:SetAttribute("GameCraftPlayableSessionId", sid)
 prompt:SetAttribute("GameCraftPlayableManaged", true)
+prompt:SetAttribute("GameCraftPlayableNodeId", "CampfireGoal/FirePit/LightCampfirePrompt")
+prompt:SetAttribute("GameCraftOrigActionText", prompt.ActionText)
+prompt:SetAttribute("GameCraftOrigHoldDuration", prompt.HoldDuration)
+prompt:SetAttribute("GameCraftOrigMaxActivationDistance", prompt.MaxActivationDistance)
 prompt.Parent = pit
 local scr = Instance.new("Script")
 scr.Name = scrName

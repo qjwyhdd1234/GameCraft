@@ -1263,7 +1263,7 @@ class AgentOrchestrator:
             contract = infer_verification_contract(
                 user_text,
                 mode=mode,
-                studio_touched=executor.studio_mutated,
+                studio_touched=bool(executor.studio_mutated or getattr(executor, "studio_last_mutation_failed", False)),
                 code_touched_files=executor.code_touched_files,
                 model_touched=executor.model_touched,
                 has_picks=bool(picks),
@@ -3151,12 +3151,15 @@ class AgentOrchestrator:
                 if executor.pending_decision is not None:
                     active_decision_card = executor.pending_decision
 
-        # Auto-save Studio place ONLY after real mutations (never after read-only probes/captures!)
+        # Auto-save Studio place ONLY after confirmed real mutations (never after read-only/offline/failed probes!)
         already_saved = bool(active_speed == "continuous" and saved_after_last_mutation)
+        confirmed_studio_change = bool(
+            getattr(executor, "studio_mutation_confirmed", False) or executor.studio_mutated
+        )
         if (
             mode == "agent"
             and allow_studio
-            and executor.studio_mutated
+            and confirmed_studio_change
             and not getattr(executor, "cli_timed_out", False)
             and not executor.studio_disconnected
             and not already_saved
@@ -3428,7 +3431,10 @@ class AgentOrchestrator:
             gate_passed = turn_all_gates_passed
             reworks = turn_total_reworks
             has_real_mutation = turn_any_mutation or bool(
-                executor.code_touched_files or executor.studio_mutated or executor.studio_touched or executor.model_touched
+                executor.code_touched_files
+                or getattr(executor, "studio_mutation_confirmed", False)
+                or executor.studio_mutated
+                or executor.model_touched
             )
         else:
             verified_gates = (
@@ -3439,7 +3445,10 @@ class AgentOrchestrator:
             gate_passed = bool(last_gate.get("passed", True)) if isinstance(last_gate, dict) else False
             reworks = int(last_gate.get("reworkCount") or 0) if isinstance(last_gate, dict) else 0
             has_real_mutation = bool(
-                executor.code_touched_files or executor.studio_mutated or executor.studio_touched or executor.model_touched
+                executor.code_touched_files
+                or getattr(executor, "studio_mutation_confirmed", False)
+                or executor.studio_mutated
+                or executor.model_touched
             )
         turn_aborted_or_paused = (
             bool(paused_reason)
@@ -3479,9 +3488,21 @@ class AgentOrchestrator:
             )
         wf_meta = {
             "speed": active_speed,
-            "changesRecorded": bool(executor.code_touched_files or executor.studio_mutated),
-            "mutationAttempted": bool(getattr(executor, "studio_mutation_attempted", False) or executor.code_touched_files or executor.studio_mutated),
-            "mutationConfirmed": bool(getattr(executor, "studio_mutation_confirmed", False) or executor.code_touched_files or executor.studio_mutated),
+            "changesRecorded": bool(
+                executor.code_touched_files
+                or getattr(executor, "studio_mutation_confirmed", False)
+                or executor.studio_mutated
+            ),
+            "mutationAttempted": bool(
+                getattr(executor, "studio_mutation_attempted", False)
+                or executor.code_touched_files
+                or executor.studio_mutated
+            ),
+            "mutationConfirmed": bool(
+                getattr(executor, "studio_mutation_confirmed", False)
+                or executor.code_touched_files
+                or executor.studio_mutated
+            ),
             "mutationFailed": bool(getattr(executor, "studio_last_mutation_failed", False)),
             "requestedSpeed": requested_speed,
             "route": route,

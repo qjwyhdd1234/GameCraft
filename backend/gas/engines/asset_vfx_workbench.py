@@ -365,6 +365,61 @@ async def _single_studio_info(bridge) -> tuple[str, str]:
     return str(st["id"]), place_file
 
 
+def _norm_place_path(raw: str) -> str:
+    """Normalize a place path preserving directory hierarchy (never collapses to basename!)."""
+    txt = str(raw or "").strip()
+    if not txt:
+        return ""
+    norm = txt.replace("\\", "/")
+    norm = re.sub(r"/+", "/", norm)
+    # Remove trailing slash unless root
+    if len(norm) > 1 and norm.endswith("/"):
+        norm = norm[:-1]
+    return norm.casefold()
+
+
+def _is_full_place_path(raw: str) -> bool:
+    txt = str(raw or "").strip()
+    if not txt:
+        return False
+    return ("/" in txt) or ("\\" in txt) or bool(re.match(r"^[A-Za-z]:", txt))
+
+
+def _compare_place_identity(
+    expected_raw: str,
+    live_raw: str,
+    *,
+    allow_unverified_basename: bool = False,
+) -> tuple[bool, str]:
+    """Compare recorded/expected place identity against live Studio place string.
+
+    Returns (ok, error_code).
+    - Full path vs full path: requires exact normalized full path match (rejects same-name copy in another folder).
+    - Full path vs bare filename: rejects as `place_identity_unverified` unless `allow_unverified_basename=True` AND basenames match.
+    - Bare filename vs full path: rejects as `place_identity_unverified` unless `allow_unverified_basename=True` AND basenames match.
+    - Bare filename vs bare filename: requires exact casefold match.
+    """
+    exp = str(expected_raw or "").strip()
+    live = str(live_raw or "").strip()
+    if not exp:
+        return True, ""
+    if not live:
+        return False, "place_identity_unverified"
+    exp_full = _is_full_place_path(exp)
+    live_full = _is_full_place_path(live)
+    exp_norm = _norm_place_path(exp)
+    live_norm = _norm_place_path(live)
+    if exp_full and live_full:
+        return (exp_norm == live_norm), ("" if exp_norm == live_norm else "place_file_mismatch")
+    if exp_full != live_full:
+        exp_base = exp_norm.rsplit("/", 1)[-1]
+        live_base = live_norm.rsplit("/", 1)[-1]
+        if allow_unverified_basename and exp_base == live_base:
+            return True, ""
+        return False, ("place_identity_unverified" if exp_base == live_base else "place_file_mismatch")
+    return (exp_norm == live_norm), ("" if exp_norm == live_norm else "place_file_mismatch")
+
+
 def _norm_place_basename(raw: str) -> str:
     txt = str(raw or "").strip()
     if not txt:
@@ -442,7 +497,11 @@ async def validate_studio_target_refs(
         ref_sid = str(ref.get("studioId") or "").strip()
         if ref_sid and ref_sid != live_sid:
             ref_place = str(ref.get("placeFile") or "").strip()
-            same_place = bool(ref_place and live_place_file and _norm_place_basename(ref_place) == _norm_place_basename(live_place_file))
+            same_place_ok, same_place_err = (
+                _compare_place_identity(ref_place, live_place_file)
+                if (ref_place and live_place_file)
+                else (False, "place_identity_unverified")
+            )
             return {
                 "ok": False,
                 "error": "cross_project_target_mismatch",
@@ -453,7 +512,8 @@ async def validate_studio_target_refs(
                 "liveStudioId": live_sid,
                 "recordedPlaceFile": ref_place,
                 "livePlaceFile": live_place_file,
-                "samePlaceFile": same_place,
+                "samePlaceFile": same_place_ok,
+                "placeIdentityError": same_place_err,
                 "rebindRequired": True,
                 "targetObjectIds": oids,
             }
@@ -1991,7 +2051,11 @@ class AssetWorkbenchManager:
         sid, live_place_file = await _single_studio_info(bridge)
         rec_sid = str(target_rec.get("studioId") or "")
         rec_place = str(target_rec.get("placeFile") or "")
-        same_place = bool(rec_place and live_place_file and _norm_place_basename(rec_place) == _norm_place_basename(live_place_file))
+        same_place, same_place_err = (
+            _compare_place_identity(rec_place, live_place_file)
+            if (rec_place and live_place_file)
+            else (False, "place_identity_unverified")
+        )
         if target_rec.get("kind") == "stage_parts":
             previous = target_rec.get("previous")
             expected = target_rec.get("after")
@@ -2005,6 +2069,7 @@ class AssetWorkbenchManager:
                     "recordedPlaceFile": rec_place,
                     "livePlaceFile": live_place_file,
                     "samePlaceFile": same_place,
+                    "placeIdentityError": same_place_err,
                     "recovery": _make_recovery(
                         stage="validate_undo_studio",
                         preserved="目标实例与所有人工修改已保留",
@@ -2087,20 +2152,90 @@ class AssetWorkbenchManager:
         self._save()
         return {"ok": True, "replacementId": target_rec["replacementId"], "restored": restored}
 
+    def _plan_rebind_replacements(
+        self,
+        *,
+        live_sid: str,
+        live_place: str,
+        project_id: str = "",
+        old_studio_id: str = "",
+        target_object_ids: Optional[List[str]] = None,
+        allow_unverified_basename: bool = False,
+    ) -> tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+        """Stage immutable rebind changes for replacement records without mutating state."""
+        exp_pid = str(project_id or "").strip()
+        filter_old = str(old_studio_id or "").strip()
+        target_set = {str(x).strip() for x in (target_object_ids or []) if str(x).strip()}
+        plan: List[Dict[str, Any]] = []
+        skipped: List[Dict[str, Any]] = []
+        for idx, rec in enumerate(self._state.get("replacements") or []):
+            if not isinstance(rec, dict) or rec.get("rolledBack"):
+                continue
+            if target_set:
+                rec_oids = {str(x).strip() for x in (rec.get("targetObjectIds") or []) if str(x).strip()}
+                if rec.get("targetObjectId"):
+                    rec_oids.add(str(rec.get("targetObjectId")).strip())
+                if not (rec_oids & target_set):
+                    continue
+            rec_sid = str(rec.get("studioId") or "").strip()
+            if filter_old and rec_sid != filter_old:
+                continue
+            if rec_sid == live_sid:
+                continue
+            rec_pid = str(rec.get("projectId") or "").strip()
+            if exp_pid and rec_pid and rec_pid != exp_pid:
+                skipped.append({
+                    "replacementId": rec.get("replacementId"),
+                    "reason": "project_mismatch",
+                    "recordedProjectId": rec_pid,
+                })
+                continue
+            rec_place = str(rec.get("placeFile") or "").strip()
+            if rec_place:
+                ok_place, place_err = _compare_place_identity(
+                    rec_place,
+                    live_place,
+                    allow_unverified_basename=allow_unverified_basename,
+                )
+                if not ok_place:
+                    skipped.append({
+                        "replacementId": rec.get("replacementId"),
+                        "reason": place_err,
+                        "recordedPlaceFile": rec_place,
+                        "livePlaceFile": live_place,
+                    })
+                    continue
+            plan.append({
+                "index": idx,
+                "replacementId": str(rec.get("replacementId") or ""),
+                "oldStudioId": rec_sid,
+                "newStudioId": live_sid,
+                "newPlaceFile": live_place,
+            })
+        return plan, skipped
+
     async def rebind_studio_session(
         self,
         bridge: Any,
         *,
-        confirm_rebind: bool = False,
+        confirm_rebind: Any = False,
         expected_place_file: str = "",
         project_id: str = "",
         old_studio_id: str = "",
+        target_object_ids: Optional[List[str]] = None,
+        allow_unverified_basename: bool = False,
     ) -> Dict[str, Any]:
         """Explicitly rebind un-rolled-back replacement records to a reopened Studio session.
 
-        NEVER runs automatically. Requires confirm_rebind=True, single connected Edit Studio,
-        and matching place basename when expected_place_file or record.placeFile is present.
+        NEVER runs automatically. Requires strict JSON boolean confirm_rebind is True,
+        single connected Edit Studio, and full-path place match (never collapses distinct dirs to basename).
         """
+        if not isinstance(confirm_rebind, bool):
+            return {
+                "ok": False,
+                "error": "invalid_confirm_rebind_type",
+                "message": "confirmRebind 必须是 JSON 布尔值 true（拒绝字符串或数字）。",
+            }
         if confirm_rebind is not True:
             return {
                 "ok": False,
@@ -2119,62 +2254,53 @@ class AssetWorkbenchManager:
             return {"ok": False, "error": "studio_not_edit_mode", "message": f"需要 Edit 模式（当前 {mode}）。"}
         live_sid = str(st["id"])
         live_place = str(st.get("file") or st.get("placeName") or st.get("name") or "").strip()
-        live_base = _norm_place_basename(live_place)
         exp_place = str(expected_place_file or "").strip()
-        exp_base = _norm_place_basename(exp_place)
-        if exp_base and (not live_base or exp_base != live_base):
-            return {
-                "ok": False,
-                "error": "place_file_mismatch",
-                "message": f"工程文件不匹配（期望 {exp_place}，当前 {live_place}），已拒绝重绑。",
-                "expectedPlaceFile": exp_place,
-                "livePlaceFile": live_place,
-                "liveStudioId": live_sid,
-            }
-        exp_pid = str(project_id or "").strip()
-        filter_old = str(old_studio_id or "").strip()
+        if exp_place:
+            ok_exp, exp_err = _compare_place_identity(
+                exp_place,
+                live_place,
+                allow_unverified_basename=allow_unverified_basename,
+            )
+            if not ok_exp:
+                return {
+                    "ok": False,
+                    "error": exp_err,
+                    "message": f"工程文件身份校验失败（{exp_err}：期望 {exp_place}，当前 {live_place}），已拒绝重绑。",
+                    "expectedPlaceFile": exp_place,
+                    "livePlaceFile": live_place,
+                    "liveStudioId": live_sid,
+                }
+        plan, skipped = self._plan_rebind_replacements(
+            live_sid=live_sid,
+            live_place=live_place,
+            project_id=project_id,
+            old_studio_id=old_studio_id,
+            target_object_ids=target_object_ids,
+            allow_unverified_basename=allow_unverified_basename,
+        )
         rebound_ids: List[str] = []
-        skipped: List[Dict[str, Any]] = []
-        with self._lock:
-            for rec in (self._state.get("replacements") or []):
-                if not isinstance(rec, dict) or rec.get("rolledBack"):
-                    continue
-                rec_sid = str(rec.get("studioId") or "").strip()
-                if filter_old and rec_sid != filter_old:
-                    continue
-                if rec_sid == live_sid:
-                    if not rec.get("placeFile") and live_place:
-                        rec["placeFile"] = live_place
-                    continue
-                rec_pid = str(rec.get("projectId") or "").strip()
-                if exp_pid and rec_pid and rec_pid != exp_pid:
-                    skipped.append({
-                        "replacementId": rec.get("replacementId"),
-                        "reason": "project_mismatch",
-                        "recordedProjectId": rec_pid,
-                    })
-                    continue
-                rec_place = str(rec.get("placeFile") or "").strip()
-                rec_base = _norm_place_basename(rec_place)
-                if rec_base and live_base and rec_base != live_base:
-                    skipped.append({
-                        "replacementId": rec.get("replacementId"),
-                        "reason": "place_file_mismatch",
-                        "recordedPlaceFile": rec_place,
-                        "livePlaceFile": live_place,
-                    })
-                    continue
-                if rec_sid:
-                    prev_list = rec.setdefault("previousStudioIds", [])
-                    if rec_sid not in prev_list:
-                        prev_list.append(rec_sid)
-                rec["studioId"] = live_sid
-                if live_place:
-                    rec["placeFile"] = live_place
-                rec["reboundAt"] = _now_iso()
-                rebound_ids.append(str(rec.get("replacementId") or ""))
-            if rebound_ids:
-                self._save()
+        now_s = _now_iso()
+        if plan:
+            with self._lock:
+                backup = copy.deepcopy(self._state)
+                try:
+                    reps = self._state.get("replacements") or []
+                    for item in plan:
+                        rec = reps[item["index"]]
+                        old_s = item["oldStudioId"]
+                        if old_s:
+                            prev_list = rec.setdefault("previousStudioIds", [])
+                            if old_s not in prev_list:
+                                prev_list.append(old_s)
+                        rec["studioId"] = item["newStudioId"]
+                        if item["newPlaceFile"]:
+                            rec["placeFile"] = item["newPlaceFile"]
+                        rec["reboundAt"] = now_s
+                        rebound_ids.append(item["replacementId"])
+                    self._save()
+                except Exception:
+                    self._state = backup
+                    raise
         return {
             "ok": True,
             "liveStudioId": live_sid,

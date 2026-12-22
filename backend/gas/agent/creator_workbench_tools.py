@@ -551,6 +551,13 @@ async def execute_creator_workbench_tool(
                     idempotency_key=str(payload.get("idempotencyKey") or ""),
                 )
             if action == "undo_instance_edit":
+                raw_confirm = payload.get("confirmRebind", False)
+                if not isinstance(raw_confirm, bool):
+                    return {
+                        "ok": False,
+                        "error": "invalid_confirm_rebind_type",
+                        "message": "confirmRebind 必须是 JSON 布尔值 true（拒绝字符串或数字）。",
+                    }
                 return await cf.undo_instance_edit(
                     object_id=str(payload.get("objectId") or ""),
                     asset_wb=aw,
@@ -558,19 +565,29 @@ async def execute_creator_workbench_tool(
                     bridge=studio_bridge,
                     expected_studio_id=str(payload.get("expectedStudioId") or payload.get("studioId") or ""),
                     expected_project_id=str(payload.get("projectId") or payload.get("expectedProjectId") or ""),
-                    confirm_rebind=bool(payload.get("confirmRebind", False)),
+                    confirm_rebind=raw_confirm,
                     expected_place_file=str(payload.get("expectedPlaceFile") or ""),
                     vfx_wb=vw,
                 )
             if action == "rebind_studio_session":
+                raw_confirm = payload.get("confirmRebind", False)
+                if not isinstance(raw_confirm, bool):
+                    return {
+                        "ok": False,
+                        "error": "invalid_confirm_rebind_type",
+                        "message": "confirmRebind 必须是 JSON 布尔值 true（拒绝字符串或数字）。",
+                    }
+                raw_target_ids = payload.get("targetObjectIds")
+                target_ids = [str(x) for x in raw_target_ids] if isinstance(raw_target_ids, list) else None
                 return await cf.rebind_studio_session(
                     bridge=studio_bridge,
                     asset_wb=aw,
                     vfx_wb=vw,
-                    confirm_rebind=bool(payload.get("confirmRebind", False)),
+                    confirm_rebind=raw_confirm,
                     expected_place_file=str(payload.get("expectedPlaceFile") or ""),
                     project_id=str(payload.get("projectId") or payload.get("expectedProjectId") or ""),
                     old_studio_id=str(payload.get("oldStudioId") or ""),
+                    target_object_ids=target_ids,
                 )
             if action == "attach_vfx_sync":
                 return await cf.attach_vfx_and_sync(
