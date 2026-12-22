@@ -275,7 +275,26 @@ class TestB1B2OfflineProjectsAndConfirmationClosure(unittest.TestCase):
 
                 async def run_turn(self, **kwargs: Any) -> dict[str, Any]:
                     calls.append(dict(kwargs))
-                    return {"assistantMessage": {"id": "m1", "tool_events": []}, "snapshot": None, "workflow": {}}
+                    ir = kwargs.get("intent_resolution") or {}
+                    is_clarify = ir.get("strategy") == "clarify_target"
+                    status = "waiting_user" if is_clarify else "completed"
+                    from gas.engines.intent_resolution import build_operation_receipt
+                    rec = build_operation_receipt(
+                        project_id="proj_a",
+                        session_id=kwargs["session_id"],
+                        status=status,
+                        mutated=False,
+                        reason="clarify_target" if is_clarify else "",
+                    )
+                    return {
+                        "ok": True,
+                        "status": status,
+                        "reply": ir.get("spokenPlan") or "请先明确目标对象。" if is_clarify else "done",
+                        "assistantMessage": {"id": "m1", "tool_events": []},
+                        "snapshot": None,
+                        "workflow": {"status": status},
+                        "operationReceipt": rec,
+                    }
 
             cp = _MockControlPlane({"creatorWorkbench": {"projectId": "proj_a", "activeEditor": "map", "selectedPart": "HouseA", "draftVersionId": "D1"}})
             with patch("gas.app.AgentOrchestrator", _FakeOrch):
@@ -321,7 +340,7 @@ class TestB1B2OfflineProjectsAndConfirmationClosure(unittest.TestCase):
             self.assertEqual(len(calls), 0)
             restore_mock.assert_not_called()
 
-            # 4) Unresolved deictic ("把那边改宽") asks for clarification with 0 mutations & 0 undo handles
+            # 4) Unresolved deictic ("把那边改宽") routes to Agent clarify (waiting_user) with 0 mutations & 0 undo handles
             cp.ui_state["creatorWorkbench"]["selectedPart"] = ""
             r_clar = client.post(
                 "/api/chat/turn",
@@ -329,9 +348,13 @@ class TestB1B2OfflineProjectsAndConfirmationClosure(unittest.TestCase):
                 json={"session_id": sess["id"], "project_id": "proj_a", "message": "把那边改宽一点"},
             )
             self.assertEqual(r_clar.status_code, 200)
-            self.assertTrue(r_clar.json()["needsClarification"])
-            self.assertFalse(can_undo_receipt(r_clar.json()["operationReceipt"]))
-            self.assertEqual(len(calls), 0)
+            clar_body = r_clar.json()
+            self.assertEqual(clar_body["intentResolution"]["strategy"], "clarify_target")
+            self.assertEqual(clar_body["status"], "waiting_user")
+            self.assertFalse(clar_body["operationReceipt"]["mutated"])
+            self.assertFalse(can_undo_receipt(clar_body["operationReceipt"]))
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(calls[0]["intent_resolution"]["strategy"], "clarify_target")
 
 
 if __name__ == "__main__":

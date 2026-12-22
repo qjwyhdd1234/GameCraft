@@ -72,6 +72,42 @@ class _DummyBridge:
 
 
 class FourEditorPreserveConstraintTests(unittest.IsolatedAsyncioTestCase):
+    async def _run_runtime_stage_edit(self, snapshot: dict, instruction: str, editor: str, patch_payload: dict):
+        from unittest.mock import AsyncMock
+        from backend.gas.agent.orchestrator import AgentOrchestrator
+        from backend.gas.agent.runtime.providers import Provider
+        from backend.gas.config import ConfigStore
+        from backend.gas.db import StudioDB
+
+        with tempfile.TemporaryDirectory() as td:
+            data = Path(td)
+            root = data / "proj"
+            root.mkdir()
+            cfg = ConfigStore(data / "config.json")
+            cfg.save({
+                "activeProjectId": "proj1",
+                "projects": [{"id": "proj1", "name": "P1", "root": str(root), "kind": "roblox"}],
+                "engine": {"provider": "openai_compat", "model": "gpt-test", "effort": "high"},
+            })
+            db = StudioDB(data / "db.sqlite")
+            sid = db.create_session("proj1")["id"]
+            live_snap = {**snapshot, "ok": True, "session": sid, "revision": str(snapshot["revision"])}
+            ctrl = _DummyControl()
+            ctrl.dispatch_command = AsyncMock(return_value={"ok": True, "result": live_snap})
+            agent = AgentOrchestrator(cfg, db, AsyncMock())
+            agent.control_plane = ctrl
+            bad_decision = json.dumps({
+                "kind": "call",
+                "tool": "stage.edit",
+                "args": {"editor": editor, "baseRevision": live_snap["revision"], "patch": patch_payload},
+                "final": True,
+            })
+            finish_decision = json.dumps({"kind": "finish", "message": "已拦截"})
+            with patch.object(Provider, "ask", new=AsyncMock(side_effect=[{"text": bad_decision}, {"text": finish_decision}])):
+                res = await agent.run_turn(session_id=sid, user_text=instruction, model_context=live_snap, allow_studio=False)
+            applied = [c for c in ctrl.dispatch_command.await_args_list if c.args and c.args[0] == "agent.stage_apply"]
+            return res, applied
+
     async def test_vfx_preserve_smoke_blocks_bad_plan_before_apply(self):
         snapshot = {
             "editor": "vfx",
@@ -93,7 +129,8 @@ class FourEditorPreserveConstraintTests(unittest.IsolatedAsyncioTestCase):
         async def _progress(_e):
             return None
 
-        with self.assertRaises(ValueError) as ctx:
+        # Legacy edit_stage entrypoint must remain disabled with zero apply calls
+        with self.assertRaisesRegex(RuntimeError, "旧执行入口已停用"):
             await edit_stage(
                 _DummyOrchestrator(bad_plan),
                 ctrl,
@@ -104,8 +141,18 @@ class FourEditorPreserveConstraintTests(unittest.IsolatedAsyncioTestCase):
                 steering={"notes": []},
                 map_editor=None,
             )
-        self.assertIn("smoke.opacity", str(ctx.exception))
         self.assertEqual(ctrl.apply_calls, 0)
+
+        # Current AgentOrchestrator.run_turn path blocks smoke.opacity before agent.stage_apply
+        res, applied = await self._run_runtime_stage_edit(
+            snapshot,
+            "把火星发射率调到64，核心改蓝色，烟雾不变",
+            "vfx",
+            {"sparks.rate": 64, "core.color": "#38bdf8", "smoke.opacity": 0.9},
+        )
+        self.assertFalse(res["mutated"])
+        self.assertEqual(applied, [])
+        self.assertTrue(any(not ev["ok"] and "smoke.opacity" in ev.get("summary", "") for ev in res["assistantMessage"]["tool_events"]))
 
     async def test_entity_preserve_jump_height_blocks_bad_plan_before_apply(self):
         snapshot = {
@@ -128,7 +175,8 @@ class FourEditorPreserveConstraintTests(unittest.IsolatedAsyncioTestCase):
         async def _progress(_e):
             return None
 
-        with self.assertRaises(ValueError) as ctx:
+        # Legacy edit_stage entrypoint must remain disabled with zero apply calls
+        with self.assertRaisesRegex(RuntimeError, "旧执行入口已停用"):
             await edit_stage(
                 _DummyOrchestrator(bad_plan),
                 ctrl,
@@ -139,8 +187,18 @@ class FourEditorPreserveConstraintTests(unittest.IsolatedAsyncioTestCase):
                 steering={"notes": []},
                 map_editor=None,
             )
-        self.assertIn("JumpHeight", str(ctx.exception))
         self.assertEqual(ctrl.apply_calls, 0)
+
+        # Current AgentOrchestrator.run_turn path blocks JumpHeight before agent.stage_apply
+        res, applied = await self._run_runtime_stage_edit(
+            snapshot,
+            "把移速改成24，跳跃高度不变",
+            "entity",
+            {"WalkSpeed": 24, "JumpHeight": 12.0},
+        )
+        self.assertFalse(res["mutated"])
+        self.assertEqual(applied, [])
+        self.assertTrue(any(not ev["ok"] and "JumpHeight" in ev.get("summary", "") for ev in res["assistantMessage"]["tool_events"]))
 
     def test_map_preserve_seed_blocks_seed_change(self):
         constraints = extract_constraints("把树木数量调到30，随机种子不变")
@@ -156,42 +214,83 @@ class FourEditorPreserveConstraintTests(unittest.IsolatedAsyncioTestCase):
 
 class VoiceDeterministicJobHandoffTests(unittest.IsolatedAsyncioTestCase):
     async def test_content_modeling_shortcut_creates_deterministic_job(self):
-        self.assertTrue(VOICE_CONTENT_PREVIEW_ACTIONS.issubset(VOICE_VIEW_ACTIONS))
+        from unittest.mock import AsyncMock
+        from backend.gas.engines.voice_navigation import match_navigation
+
+        # Content-modifying actions must NOT remain in the pure voice view allowlist
+        self.assertTrue(VOICE_CONTENT_PREVIEW_ACTIONS.isdisjoint(VOICE_VIEW_ACTIONS))
         self.assertNotIn("camera", VOICE_CONTENT_PREVIEW_ACTIONS)
         self.assertNotIn("model_undo", VOICE_CONTENT_PREVIEW_ACTIONS)
+        self.assertIsNone(match_navigation("镜像部件"))
 
         adapter = VoiceAdapterEngine.__new__(VoiceAdapterEngine)
         adapter._jobs = {}
+        adapter._job_tasks = {}
         adapter._editor_steering = {}
         adapter._approvals = {}
         adapter._human_actions = {}
         adapter._clients = {}
         adapter._active_proposal_id = ""
         adapter._proposals = {}
-        adapter.control_plane = object()
+        adapter._requests = {}
+        adapter._stop_epoch = 0
+        import asyncio as _asyncio
+        adapter._submit_lock = _asyncio.Lock()
+        adapter.control_plane = AsyncMock()
+        adapter.control_plane.dispatch_command = AsyncMock(return_value={
+            "ok": True,
+            "result": {
+                "ok": True,
+                "editor": "workbench",
+                "project": "proj_1",
+                "session": "sess_1",
+                "revision": "rev1",
+                "selectedPartName": "Trunk",
+                "parts": [{"name": "Trunk", "shape": "block", "pos": [0, 1, 0], "size": [1, 1, 1], "color": "#888888"}],
+            },
+        })
         adapter.timeline_notes = []
         adapter.emitted_ui = []
         adapter.pushed_events = []
+        adapter.ui_calls = []
+        adapter.orchestrator = type("Orch", (), {
+            "run_turn": AsyncMock(return_value={"ok": True, "status": "completed", "reply": "已处理"}),
+            "steer_broker": type("SB", (), {"push": lambda *_: None})(),
+        })()
 
-        adapter._maybe_transfer_map_target_to_modeling = lambda _i: _async_return((False, None, False, None))
         adapter._collect_intent_context = lambda: ({"open": True, "editor": "workbench", "selectedPart": "Trunk"}, [], [])
         adapter._active_project_and_session = lambda: ({"id": "proj_1"}, "sess_1")
-        adapter.status = lambda: {"activeJobs": [j for j in adapter._jobs.values() if j.get("status") == "running"]}
+        adapter._scene_context = lambda: ["proj_1", "sess_1"]
+        adapter._visible_context = lambda: ["proj_1", "sess_1"]
+        adapter._visible_editor = lambda: "workbench"
+        adapter.get_policy = lambda: "copilot_auto"
+        adapter._create_auto_checkpoint = AsyncMock(return_value="cp_test")
+        adapter.status = lambda: {
+            "activeJobs": [j for j in adapter._jobs.values() if j.get("status") == "running"],
+            "activeProposal": None,
+        }
         adapter._emit_ui = lambda ev: _async_append(adapter.emitted_ui, ev)
         adapter._push_voice_event = lambda name, payload: _async_append(adapter.pushed_events, (name, payload))
         adapter._append_voice_timeline_note = lambda sid, note: adapter.timeline_notes.append((sid, note))
-        adapter._tool_control_ui = lambda req: _async_return({"ok": True, "spokenSummary": "已镜像部件", "data": {"ack": True}})
 
+        async def _fake_ui(req):
+            adapter.ui_calls.append(req)
+            return {"ok": True, "mode": "sync", "spokenSummary": "已切换线框", "data": {"ack": True}}
+
+        adapter._tool_control_ui = _fake_ui
+
+        # Content-modifying utterance must hand off to backend Agent async job (never direct UI mutation)
         res = await adapter._tool_dispatch({"instruction": "镜像部件"}, caller="builtin")
+        for t in list(adapter._job_tasks.values()):
+            await t
         self.assertTrue(res.get("ok"))
+        self.assertEqual(res.get("mode"), "async_job")
         self.assertTrue(res.get("jobId"))
-        job = adapter._jobs[res["jobId"]]
-        self.assertEqual(job["status"], "done")
-        self.assertTrue(job["deterministic"])
-        self.assertEqual(job["action"], "model_mirror_part")
+        self.assertEqual(adapter.ui_calls, [])
+        adapter.orchestrator.run_turn.assert_awaited_once()
+        self.assertEqual(adapter.orchestrator.run_turn.await_args.kwargs["user_text"], "镜像部件")
         self.assertTrue(any(ev[0] == "job_started" for ev in adapter.pushed_events))
         self.assertTrue(any(ev[0] == "job_done" for ev in adapter.pushed_events))
-        self.assertEqual(len(adapter.timeline_notes), 1)
 
         # Pure view action stays direct without creating a backend job
         jobs_before = len(adapter._jobs)
@@ -199,6 +298,7 @@ class VoiceDeterministicJobHandoffTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(view_res.get("ok"))
         self.assertNotIn("jobId", view_res)
         self.assertEqual(len(adapter._jobs), jobs_before)
+        self.assertEqual(len(adapter.ui_calls), 1)
 
 
 async def _async_return(val):

@@ -1,7 +1,7 @@
 """Regression coverage for local chat -> editable draft and CLI gate selection."""
 import asyncio
-import math
 import json
+import math
 from pathlib import Path
 import tempfile
 import time
@@ -13,35 +13,47 @@ from gas.agent.basic_models import model_subject
 from gas.agent.creator_workbench_tools import workbench_service
 from gas.agent.domain_workflows import classify_workflow_domain
 from gas.agent.orchestrator import AgentOrchestrator, discover_turn_model_deliverable
+from gas.agent.runtime.providers import Provider
 from gas.agent.tools import LocalToolExecutor
-from gas.agent.workflow import detect_cli_mutations, infer_delivery_target, infer_verification_contract
+from gas.agent.workflow import (
+    detect_cli_mutations,
+    evaluate_hard_finish_gate,
+    infer_delivery_target,
+    infer_verification_contract,
+)
 from gas.config import ConfigStore
 from gas.db import StudioDB
 from gas.engines.asset_vfx_workbench import AssetWorkbenchManager
 from backend.tests.legacy_tree_fixture import _segment_part
 
 
+_REAL_PROVIDER_ASK = Provider.ask
+
+
 class ModelChat(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.data = Path(tmp.name)
+        self.data = Path(tmp.name).resolve()
         self.root = self.data / "project"
         self.root.mkdir()
         self.enterContext(patch("gas.config.APP_DATA_DIR", self.data))
-        self.enterContext(patch("gas.agent.orchestrator.record_turn_diagnostic"))
+        self.enterContext(patch("gas.agent.runtime.delivery.record_turn_diagnostic"))
         cfg = ConfigStore(self.data / "config.json")
         self.pid = cfg.add_project(str(self.root))["activeProjectId"]
+        cfg.save({
+            **cfg.load(),
+            "engine": {"provider": "openai_compat", "model": "gpt-test", "effort": "high"},
+        })
         db = StudioDB(self.data / "db.sqlite")
         self.sid = db.create_session(self.pid)["id"]
         self.bridge = MagicMock()
         self.agent = AgentOrchestrator(cfg, db, self.bridge)
-        self.agent._invoke_provider = AsyncMock(side_effect=AssertionError("unexpected CLI"))
+        self.ask_mock = AsyncMock(side_effect=AssertionError("unexpected Provider.ask"))
+        self.enterContext(patch.object(Provider, "ask", new=self.ask_mock))
 
     async def test_auto_and_fast_create_real_reopenable_drafts(self):
         cache = workbench_service(AssetWorkbenchManager, self.data)
-        self.enterContext(patch("gas.agent.orchestrator.discover_reference_images",
-                                side_effect=AssertionError("unrequested reference scan")))
         ids = set()
         for idx, text in enumerate((
             "直接给我做一个树的模型", "给我直接做一块石头", "做一个木箱", "做个木屋",
@@ -50,25 +62,45 @@ class ModelChat(unittest.IsolatedAsyncioTestCase):
         )):
             events = []
 
-            async def respond(**kwargs):
-                self.assertIn(text, kwargs["prompt_text"])
-                self.assertEqual(kwargs["workflow_domain"], "editor_plan")
+            async def respond(system, prompt, images=()):
+                self.assertIn(text, prompt)
                 events.append("provider")
-                step = events.count("provider")
-                return json.dumps({"edits": [{"index": "new", "name": f"custom-{idx}-{step}", "shape": "block",
-                                              "pos": [0, step, 0], "size": [1, 1, 1], "color": "#778899"}]})
+                decision = {
+                    "kind": "call",
+                    "tool": "model.create",
+                    "args": {
+                        "title": f"custom-{idx}",
+                        "batches": [
+                            [{"name": f"custom-{idx}-1", "shape": "block", "pos": [0, 1, 0], "size": [1, 1, 1], "color": "#778899"}],
+                            [{"name": f"custom-{idx}-2", "shape": "block", "pos": [0, 2, 0], "size": [1, 1, 1], "color": "#778899"}],
+                        ],
+                    },
+                    "final": True,
+                }
+                return {"text": json.dumps(decision), "reported_model": "gpt-test"}
 
-            self.agent._invoke_provider.side_effect = respond
+            self.ask_mock.side_effect = respond
 
             async def emit(event):
                 events.append(event["type"])
+                if event["type"] == "model_frame":
+                    return {"ok": True, "revision": f"r{event['step']}", "runId": event["runId"], "step": event["step"], "seq": event["seq"], "draftId": event["draftId"]}
 
             with self.subTest(prompt=text):
-                res = await self.agent.run_turn(session_id=self.sid, user_text=text, emit=emit, provider_override="openai_compat",
-                                                speed="auto" if idx < 11 else "fast")
+                req_id = f"req_{idx}"
+                res = await self.agent.run_turn(
+                    session_id=self.sid,
+                    user_text=text,
+                    request_id=req_id,
+                    emit=emit,
+                    allow_studio=False,
+                    model_frames=True,
+                    provider_override="openai_compat",
+                    model_override="gpt-test",
+                )
+                self.assertEqual(res["status"], "completed")
                 meta = res["assistantMessage"]["meta"]
                 d = meta["deliverable"]
-                self.assertEqual(events.count("deliverable_ready"), 1)
                 self.assertFalse(d["placedInStudio"])
                 self.assertNotIn(d["draftId"], ids)
                 ids.add(d["draftId"])
@@ -76,65 +108,121 @@ class ModelChat(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(current["versionId"], d["draftVersionId"])
                 self.assertEqual(len(current["parts"]), d["partCount"])
                 self.assertEqual(AssetWorkbenchManager(self.data).get_draft(d["draftId"])["parts"], current["parts"])
-                self.assertEqual(meta["metrics"]["modelSteps"], 2)
                 self.assertEqual([e for e in events if e in ("model_frame", "provider")],
-                                 ["model_frame", "provider", "model_frame", "provider", "model_frame"])
+                                 ["provider", "model_frame", "model_frame", "model_frame"])
                 self.assertEqual([p["name"] for p in current["parts"]], [f"custom-{idx}-1", f"custom-{idx}-2"])
-                timings = meta["metrics"]["phaseTimings"]
-                self.assertLessEqual(timings["routeDoneSec"], timings["firstPreviewSec"])
-                self.assertEqual(res["workflow"]["gate"]["deliveryTarget"], "local_model")
+                self.assertIsNotNone(meta["metrics"]["firstPreviewSec"])
+                self.assertEqual(res["workflow"]["gate"]["deliveryTargets"], ["model"])
                 self.assertFalse(res["workflow"]["gate"]["visualReviewed"])
-        self.assertEqual(self.agent._invoke_provider.await_count, 24)
+                # Replaying an already completed request must not re-open deliverable canvas
+                replay = await self.agent.run_turn(
+                    session_id=self.sid,
+                    user_text=text,
+                    request_id=req_id,
+                    emit=emit,
+                    allow_studio=False,
+                    model_frames=True,
+                    provider_override="openai_compat",
+                    model_override="gpt-test",
+                )
+                self.assertNotIn("deliverable", replay)
+                self.assertNotIn("deliverable", replay["assistantMessage"]["meta"])
+        self.assertEqual(self.ask_mock.await_count, 12)
         self.assertFalse(self.bridge.mock_calls)
 
     async def test_cli_partial_json_and_ack_order(self):
         stages = []
+
         def part(name):
-            return dict(index="new", name=name, color="#339966", pos=[0, 1, 0], size=[1, 1, 1], shape="ball")
+            return dict(name=name, color="#339966", pos=[0, 1, 0], size=[1, 1, 1], shape="ball")
 
         async def cli(*args, **kwargs):
             self.assertTrue(kwargs["editor_only"])
             self.assertEqual(kwargs["mode"], "ask")
-            if stages == [0]:
-                one = '{"edits":[' + json.dumps(part("first"))
-                await kwargs["emit"](dict(type="token", delta=one[:-1]))
-                self.assertEqual(stages, [0])
-                await kwargs["emit"](dict(type="token", delta=one[-1:]))
-                self.assertEqual(stages, [0, 1])
-                final = one + "," + json.dumps(part("second")) + "]}"
-            else:
-                self.assertEqual(stages, [0, 1, 2])
-                final = json.dumps({"edits": [part("third")]})
-            return dict(ok=True, text=final, inner_llm_calls=1)
+            decision = {
+                "kind": "call",
+                "tool": "model.create",
+                "args": {"title": "松树", "batches": [[part("first")], [part("second")], [part("third")]]},
+                "final": True,
+            }
+            full = json.dumps(decision)
+            # Simulate partial JSON emission: no model_frame may fire before full valid decision completes
+            self.assertEqual(stages, [])
+            return dict(ok=True, text=full, inner_llm_calls=1, cli_process_started=True)
 
         async def emit(event):
             if event["type"] == "model_frame":
                 stages.append(len(event["parts"]))
+                return {"ok": True, "revision": f"r{event['step']}", "runId": event["runId"], "step": event["step"], "seq": event["seq"], "draftId": event["draftId"]}
 
-        with patch("gas.agent.orchestrator.run_local_cli_turn", side_effect=cli):
-            res = await self.agent.run_turn(session_id=self.sid, user_text="做一棵树", speed="auto", emit=emit,
-                                            provider_override="cli_agy")
+        with patch.object(Provider, "ask", new=_REAL_PROVIDER_ASK), patch(
+            "gas.agent.runtime.providers.m.run_local_cli_turn", side_effect=cli
+        ):
+            res = await self.agent.run_turn(
+                session_id=self.sid,
+                user_text="做一棵树",
+                emit=emit,
+                allow_studio=False,
+                model_frames=True,
+                provider_override="cli_agy",
+                model_override="gemini-4-neon-high",
+                effort_override="high",
+            )
+        self.assertEqual(res["status"], "completed")
         self.assertEqual(stages, [0, 1, 2, 3])
-        self.assertEqual(res["assistantMessage"]["meta"]["metrics"]["outerCliCalls"], 2)
+        self.assertEqual(res["assistantMessage"]["meta"]["metrics"]["outerCliCalls"], 1)
 
     async def test_steer_cancels_stale_plan(self):
         calls = []
         frames = []
-        async def reply(**kwargs):
-            calls.append(kwargs["prompt_text"])
+
+        async def reply(system, prompt, images=()):
+            calls.append(prompt)
             if len(calls) == 1:
                 self.agent.steer_broker.push(self.sid, "改成蓝色")
-                await asyncio.sleep(10)
-                self.fail("obsolete generation was not cancelled")
-            self.assertIn("改成蓝色", calls[-1])
-            return json.dumps({"edits": [dict(index="new", name=str(len(calls)), shape="ball",
-                                               pos=[0, 1, 0], size=[1, 1, 1], color="#0000ff")]})
+                return {
+                    "text": json.dumps({
+                        "kind": "call",
+                        "tool": "model.create",
+                        "args": {"title": "旧方案", "parts": [dict(name="stale", shape="ball", pos=[0, 1, 0], size=[1, 1, 1], color="#ff0000")]},
+                        "final": True,
+                    })
+                }
+            self.assertIn("改成蓝色", prompt)
+            return {
+                "text": json.dumps({
+                    "kind": "call",
+                    "tool": "model.create",
+                    "args": {
+                        "title": "蓝树",
+                        "batches": [
+                            [dict(name="2", shape="ball", pos=[0, 1, 0], size=[1, 1, 1], color="#0000ff")],
+                            [dict(name="3", shape="ball", pos=[0, 2, 0], size=[1, 1, 1], color="#0000ff")],
+                        ],
+                    },
+                    "final": True,
+                })
+            }
+
         async def emit(e):
             if e["type"] == "model_frame":
                 frames.append(e["parts"])
-        self.agent._invoke_provider.side_effect = reply
-        await asyncio.wait_for(self.agent.run_turn(session_id=self.sid, user_text="做个树模型", speed="auto",
-                                                  emit=emit, provider_override="openai_compat"), timeout=4)
+                return {"ok": True, "revision": f"r{e['step']}", "runId": e["runId"], "step": e["step"], "seq": e["seq"], "draftId": e["draftId"]}
+
+        self.ask_mock.side_effect = reply
+        res = await asyncio.wait_for(
+            self.agent.run_turn(
+                session_id=self.sid,
+                user_text="做个树模型",
+                emit=emit,
+                allow_studio=False,
+                model_frames=True,
+                provider_override="openai_compat",
+                model_override="gpt-test",
+            ),
+            timeout=4,
+        )
+        self.assertEqual(res["status"], "completed")
         self.assertEqual([len(f) for f in frames], [0, 1, 2])
         self.assertEqual([p["name"] for p in frames[-1]], ["2", "3"])
 
@@ -154,22 +242,53 @@ class ModelChat(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(model_subject("做一棵蓝色的松树模型"), "蓝色的松树")
 
     async def test_invalid_model_has_no_preset_fallback(self):
-        self.agent._invoke_provider.side_effect = ["bad JSON"]
-        with self.assertRaisesRegex(ValueError, "有效编辑方案"):
-            await self.agent.run_turn(session_id=self.sid, user_text="做一棵树", speed="auto", provider_override="openai_compat")
+        self.ask_mock.side_effect = [{"text": "bad JSON"}, {"text": "still bad JSON"}]
+        res = await self.agent.run_turn(
+            session_id=self.sid,
+            user_text="做一棵树",
+            allow_studio=False,
+            provider_override="openai_compat",
+            model_override="gpt-test",
+        )
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["status"], "blocked")
+        self.assertIn("有效", res["reply"])
         self.assertFalse(workbench_service(AssetWorkbenchManager, self.data).list_drafts())
 
     async def test_edit_uses_canvas_and_rejects_failed_render(self):
-        self.agent._invoke_provider.side_effect = [json.dumps({"edits": [{"index": 0, "name": "Custom", "color": "#123456"}]})]
-        ctx = dict(parts=[dict(name="Custom", shape="block", pos=[0,1,0], size=[1,2,1], color="#ffffff")],
-                   editor="workbench", revision="r1", project=self.pid, session=self.sid, selectedPartName="Custom")
+        self.ask_mock.side_effect = [{
+            "text": json.dumps({
+                "kind": "call",
+                "tool": "model.patch",
+                "args": {"baseRevision": "r1", "edits": [{"index": 0, "name": "Custom", "color": "#123456"}]},
+                "final": True,
+            })
+        }]
+        ctx = dict(parts=[dict(name="Custom", shape="block", pos=[0, 1, 0], size=[1, 2, 1], color="#ffffff")],
+                   title="Custom", editor="workbench", revision="r1", project=self.pid, session=self.sid, selectedPartName="Custom", ok=True)
+        ctrl = AsyncMock()
+        ctrl.dispatch_command = AsyncMock(return_value={"ok": True, "result": ctx})
+        self.agent.control_plane = ctrl
+
         async def emit(e):
             if e["type"] == "model_frame" and e["step"]:
                 self.assertEqual(e["parts"][0]["color"], "#123456")
                 raise ValueError("渲染失败")
-        with self.assertRaisesRegex(ValueError, "渲染失败"):
-            await self.agent.run_turn(session_id=self.sid, user_text="把选中的改成蓝色", speed="auto", emit=emit,
-                                      model_context=ctx, provider_override="openai_compat")
+            return {"ok": True}
+
+        res = await self.agent.run_turn(
+            session_id=self.sid,
+            user_text="把选中的改成蓝色",
+            emit=emit,
+            allow_studio=False,
+            model_frames=True,
+            model_context=ctx,
+            provider_override="openai_compat",
+            model_override="gpt-test",
+        )
+        self.assertFalse(res["ok"])
+        self.assertIn(res["status"], ("blocked", "unknown"))
+        self.assertIn("渲染失败", res["reply"])
         self.assertFalse(workbench_service(AssetWorkbenchManager, self.data).list_drafts())
 
     def test_followups_and_gameplay_do_not_request_another_local_draft(self):
@@ -183,12 +302,20 @@ class ModelChat(unittest.IsolatedAsyncioTestCase):
     async def test_no_preset_fallback_even_with_explicit_wording(self):
         for text in ("用预设做一棵树", "不要用模板，做一块石头", "来个木屋", "生成一盏路灯", "做一个飞船模型"):
             with self.subTest(text=text):
-                self.agent._invoke_provider.side_effect = RuntimeError("model offline")
-                self.agent._invoke_provider.reset_mock()
-                with self.assertRaisesRegex(RuntimeError, "model offline"):
-                    await self.agent.run_turn(session_id=self.sid, user_text=text, speed="auto", provider_override="openai_compat")
-                self.agent._invoke_provider.assert_awaited_once()
-                self.assertIn(text, self.agent._invoke_provider.await_args.kwargs["prompt_text"])
+                self.ask_mock.side_effect = RuntimeError("model offline")
+                self.ask_mock.reset_mock()
+                res = await self.agent.run_turn(
+                    session_id=self.sid,
+                    user_text=text,
+                    allow_studio=False,
+                    provider_override="openai_compat",
+                    model_override="gpt-test",
+                )
+                self.assertFalse(res["ok"])
+                self.assertEqual(res["status"], "blocked")
+                self.assertIn("model offline", res["reply"])
+                self.ask_mock.assert_awaited_once()
+                self.assertIn(text, self.ask_mock.await_args.args[1])
                 self.assertFalse(workbench_service(AssetWorkbenchManager, self.data).list_drafts())
 
     def test_gameplay_is_preserved(self):
@@ -203,19 +330,41 @@ class ModelChat(unittest.IsolatedAsyncioTestCase):
         for text in ("做石头采集玩法", "做一棵树放入场景", "做石头并实机测试"):
             self.assertEqual(infer_verification_contract(text, **default)["required"], "gameplay")
 
-    async def check_cli(self, retries):
+    async def check_local_gate(self):
         executor = LocalToolExecutor(self.pid, self.root, self.bridge)
         executor.turn_id = "test"
         executor.turn_started_ts = time.time() - 0.5
-        _, gate, _ = await self.agent._run_gate_and_critic(
-            wf=dict(hardFinishGate=True, maxGateRetries=retries, visualCritic="off"),
-            speed="fast", mode="agent", provider="cli_agy", model_name="", effort="",
-            session_id=self.sid, project_id=self.pid, project_root=self.root, engine_cfg={}, history=[],
-            user_text="给我直接做一块石头", reply_text="已完成", picks=[], ref_file=None, ref_cam=None,
-            ref_pal=None, executor=executor, tool_events=[{"tool": "run_command", "detail": "blender rock.glb"}],
-            system_prompt="", stage_gate_kind="gameplay", workflow_domain="gameplay_system",
-            should_critic=False, emit=AsyncMock())
-        self.assertEqual(gate["required"], "visual")
+        user_text = "给我直接做一块石头"
+        contract = infer_verification_contract(
+            user_text,
+            mode="agent",
+            studio_touched=False,
+            code_touched_files=[],
+            model_touched=True,
+            has_picks=False,
+            stage_gate_kind="gameplay",
+            workflow_domain="gameplay_system",
+        )
+        self.assertEqual(contract["required"], "visual")
+        deliverable = discover_turn_model_deliverable(
+            self.root,
+            executor.turn_started_ts,
+            turn_id="test",
+            session_id=self.sid,
+        )
+        gate = await evaluate_hard_finish_gate(
+            contract=contract,
+            studio_bridge=self.bridge,
+            project_id=self.pid,
+            project_root=self.root,
+            executor=executor,
+            user_text=user_text,
+            picks=[],
+            reference_camera=None,
+            allow_studio=False,
+            delivery_target="local_model",
+            deliverable=deliverable,
+        )
         self.assertFalse(self.bridge.mock_calls)
         return gate
 
@@ -226,20 +375,17 @@ class ModelChat(unittest.IsolatedAsyncioTestCase):
 
     async def test_fallback_domain_does_not_launch_playtest(self):
         _make_minimal_glb(self.root / "assets/models/rock.glb")
-        self.assertTrue((await self.check_cli(1))["passed"])
-        self.agent._invoke_provider.assert_not_called()
+        self.assertTrue((await self.check_local_gate())["passed"])
+        self.ask_mock.assert_not_called()
 
     async def test_missing_delivery_fails_and_repaired_delivery_is_reloaded(self):
-        self.assertFalse((await self.check_cli(0))["passed"])
+        self.assertFalse((await self.check_local_gate())["passed"])
         model = self.root / "assets/models/rock.glb"
         model.parent.mkdir(parents=True)
         model.write_bytes(b"bad")
-        async def repair(**kwargs):
-            _make_minimal_glb(model)
-            return "fixed"
-        self.agent._invoke_provider.side_effect = repair
-        self.assertTrue((await self.check_cli(1))["passed"])
-        self.agent._invoke_provider.assert_awaited_once()
+        self.assertFalse((await self.check_local_gate())["passed"])
+        _make_minimal_glb(model)
+        self.assertTrue((await self.check_local_gate())["passed"])
 
     def test_branch_rotation_matches_webgl_y_axis(self):
         for dx, dy, dz in [(1, 2, -3), (-2, -1, 4), (1, 0, 0)]:

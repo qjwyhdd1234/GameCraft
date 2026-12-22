@@ -86,10 +86,26 @@ class HealthCheckupRegressionTests(unittest.TestCase):
                 }
             )
         )
-        res = asyncio.run(execute_direct_studio_micro_op(bridge, spec))  # type: ignore[arg-type]
-        self.assertTrue(bridge.called_execute_luau)
-        self.assertTrue(res["ok"])
-        self.assertEqual(len(res["succeeded"]), 1)
+        # Legacy direct micro-op entrypoint must remain disabled with zero Studio writes
+        with self.assertRaisesRegex(RuntimeError, "旧执行入口已停用"):
+            asyncio.run(execute_direct_studio_micro_op(bridge, spec))  # type: ignore[arg-type]
+        self.assertFalse(bridge.called_execute_luau)
+
+        # Current runtime scene bridge also escapes long brackets safely via _luau_long_quote
+        from gas.agent.runtime.scene import _execute as scene_execute
+
+        captured_scripts: list[str] = []
+
+        class _CapturingBridge:
+            async def execute_luau(self, script: str, **_kwargs):
+                captured_scripts.append(script)
+                return {"ok": True, "request": "mismatch"}
+
+        with self.assertRaises(ValueError):
+            asyncio.run(scene_execute(_CapturingBridge(), "sid_1", {"op": "bind", "note": spec["targets"][0]}))
+        self.assertEqual(len(captured_scripts), 1)
+        self.assertIn("[===[", captured_scripts[0])
+        self.assertIn("]===]", captured_scripts[0])
 
     def test_proxy_managed_env_no_self_poisoning_and_no_proxy_matching(self):
         saved_env = {k: os.environ.get(k) for k in proxy_mod._PROXY_ENV_KEYS}

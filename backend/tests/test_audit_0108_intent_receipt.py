@@ -215,6 +215,7 @@ class TestChatTurnAndWsConfirmationFlow(unittest.TestCase):
         async def _fake_run_turn(**kwargs: Any) -> dict[str, Any]:
             calls.append(dict(kwargs))
             is_qa = "介绍" in str(kwargs.get("user_text") or "")
+            missing_rec = "MISSING_RECEIPT_TEST" in str(kwargs.get("user_text") or "")
             tool_events = (
                 [{"tool": "read_file", "ok": True, "summary": "read"}]
                 if is_qa
@@ -233,14 +234,31 @@ class TestChatTurnAndWsConfirmationFlow(unittest.TestCase):
                 "created_at": "2026-12-22T00:00:00Z",
             }
             wf = {"checkpoint": None if is_qa else {"id": f"cp_turn_{len(calls)}"}}
+            extra_receipt = {} if missing_rec else {
+                "operationReceipt": build_operation_receipt(
+                    project_id="proj_a",
+                    session_id=kwargs["session_id"],
+                    status="committed" if not is_qa else "completed",
+                    mutated=not is_qa,
+                    checkpoint_id=None if is_qa else f"cp_turn_{len(calls)}",
+                    undo_kind="none" if is_qa else "checkpoint",
+                )
+            }
             emit = kwargs.get("emit")
             if emit is not None:
-                await emit({"type": "done", "message": assistant_msg, "snapshot": None, "workflow": wf})
+                await emit({
+                    "type": "done",
+                    "message": assistant_msg,
+                    "snapshot": None,
+                    "workflow": wf,
+                    **extra_receipt,
+                })
             return {
                 "assistantMessage": assistant_msg,
                 "message": assistant_msg,
                 "snapshot": None,
                 "workflow": wf,
+                **extra_receipt,
             }
 
         from unittest.mock import patch
@@ -349,6 +367,18 @@ class TestChatTurnAndWsConfirmationFlow(unittest.TestCase):
             self.assertEqual(r3.status_code, 409)
             self.assertEqual(r3.json()["error"], "confirmation_already_used")
             self.assertEqual(len(calls), 1)
+
+            # 4) If run_turn omits operationReceipt, /api/chat/turn MUST refuse to fabricate committed/undo
+            r_no_rec = client.post(
+                "/api/chat/turn",
+                headers=headers,
+                json={"session_id": sess["id"], "project_id": "proj_a", "message": "MISSING_RECEIPT_TEST"},
+            )
+            self.assertEqual(r_no_rec.status_code, 200)
+            bad_rec = r_no_rec.json()["operationReceipt"]
+            self.assertEqual(bad_rec["status"], "failed")
+            self.assertFalse(bad_rec["mutated"])
+            self.assertFalse(can_undo_receipt(bad_rec))
 
     def test_constraint_conflict_confirm_preserve_cancel_and_ws_roundtrip(self) -> None:
         with tempfile.TemporaryDirectory() as td:

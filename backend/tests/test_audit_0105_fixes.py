@@ -59,6 +59,10 @@ class TestAudit0105IntentAndIsolation(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(r_closed["selectedPart"], "")
 
     async def test_editor_tasks_entry_gate_and_bilingual_constraint_validator(self) -> None:
+        from unittest.mock import patch
+        from backend.gas.agent.orchestrator import AgentOrchestrator
+        from backend.gas.agent.runtime.providers import Provider
+
         orch = AsyncMock()
         orch.plan_editor_task.return_value = json.dumps({
             "edits": [{"index": 0, "name": "Trunk", "color": "#ffffff"}]
@@ -76,16 +80,54 @@ class TestAudit0105IntentAndIsolation(unittest.IsolatedAsyncioTestCase):
                 {"name": "Canopy", "shape": "ball", "pos": [0, 3, 0], "size": [3, 3, 3], "color": "#228833"},
             ],
         }
-        # Unresolved deictic blocked before LLM planning
-        with self.assertRaises(ValueError):
+        # 1) Legacy edit_stage entrypoint must remain disabled with zero side effects
+        with self.assertRaisesRegex(RuntimeError, "旧执行入口已停用"):
             await editor_tasks.edit_stage(orch, control, dict(snap), "把这个调大一点", lambda: ["p1", "s1"], progress=AsyncMock(), steering={"notes": []}, map_editor=None)
         self.assertEqual(orch.plan_editor_task.await_count, 0)
-
-        # Bilingual constraint ("不要动树干") intercepts LLM edit to "Trunk" before stage_apply
-        with self.assertRaises(ValueError) as ctx:
-            await editor_tasks.edit_stage(orch, control, dict(snap), "树冠改白，不要动树干", lambda: ["p1", "s1"], progress=AsyncMock(), steering={"notes": []}, map_editor=None)
-        self.assertIn("Trunk", str(ctx.exception))
         self.assertEqual(control.dispatch_command.await_count, 0)
+
+        # 2) Bilingual constraint validator still intercepts Trunk edits directly
+        bilingual = extract_constraints("树冠改白，不要动树干")
+        direct_err = editor_tasks._validate_workbench_constraints_before_apply(
+            snap["parts"],
+            [{"name": "Trunk", "shape": "cylinder", "pos": [0, 1, 0], "size": [1, 2, 1], "color": "#ffffff"}, snap["parts"][1]],
+            bilingual,
+        )
+        self.assertIsNotNone(direct_err)
+        self.assertIn("Trunk", direct_err or "")
+
+        # 3) Current AgentOrchestrator.run_turn path enforces bilingual preserve constraint before stage_apply
+        with tempfile.TemporaryDirectory() as td:
+            data = Path(td)
+            root = data / "proj"
+            root.mkdir()
+            cfg = ConfigStore(data / "config.json")
+            cfg.save({
+                "activeProjectId": "p1",
+                "projects": [{"id": "p1", "name": "P1", "root": str(root), "kind": "roblox"}],
+                "engine": {"provider": "openai_compat", "model": "gpt-test", "effort": "high"},
+            })
+            db = StudioDB(data / "db.sqlite")
+            db.create_session("p1")
+            sid = db.list_sessions("p1")[0]["id"]
+            live_snap = {**copy.deepcopy(snap), "ok": True, "session": sid}
+            ctrl = AsyncMock()
+            ctrl.dispatch_command = AsyncMock(return_value={"ok": True, "result": live_snap})
+            agent = AgentOrchestrator(cfg, db, AsyncMock())
+            agent.control_plane = ctrl
+            bad_plan = json.dumps({
+                "kind": "call",
+                "tool": "stage.edit",
+                "args": {"editor": "workbench", "baseRevision": "rev1", "edits": [{"index": 0, "name": "Trunk", "color": "#ffffff"}]},
+                "final": True,
+            })
+            with patch.object(Provider, "ask", new=AsyncMock(side_effect=[{"text": bad_plan}, {"text": json.dumps({"kind": "finish", "message": "已拦截"})}])):
+                res = await agent.run_turn(session_id=sid, user_text="树冠改白，不要动树干", model_context=live_snap, allow_studio=False)
+            self.assertFalse(res["mutated"])
+            applied = [c for c in ctrl.dispatch_command.await_args_list if c.args and c.args[0] == "agent.stage_apply"]
+            self.assertEqual(applied, [])
+            tool_events = res["assistantMessage"]["tool_events"]
+            self.assertTrue(any(not ev["ok"] and "Trunk" in ev.get("summary", "") for ev in tool_events))
 
     def test_cross_project_checkpoint_restore_and_chat_hard_gate(self) -> None:
         with tempfile.TemporaryDirectory() as td:

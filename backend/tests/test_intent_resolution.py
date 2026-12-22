@@ -205,8 +205,10 @@ class TestVoiceAdapterIntentIntegration(unittest.TestCase):
         adapter = self._make_adapter(policy="copilot_auto")
         res = asyncio.run(adapter._tool_dispatch({"instruction": "切到正视图"}, caller="voice"))
         self.assertTrue(res.get("ok"))
-        ir = (res.get("data") or {}).get("intentResolution")
-        self.assertIsInstance(ir, dict)
+        self.assertEqual(res.get("mode"), "sync")
+        self.assertNotIn("jobId", res)
+        adapter.orchestrator.run_turn.assert_not_awaited()
+        ir = resolve_intent("切到正视图", is_local_ui_action=True)
         self.assertEqual(ir["strategy"], "execute_local_preview")
 
     def test_copilot_auto_gates_when_m4_must_preserve_conflicts(self) -> None:
@@ -240,7 +242,10 @@ class TestVoiceAdapterIntentIntegration(unittest.TestCase):
     def test_creative_open_prompt_launches_directly_with_assumption_in_copilot_auto(self) -> None:
         adapter = self._make_adapter(policy="copilot_auto")
 
-        async def _run() -> dict[str, Any]:
+        async def _run() -> tuple[dict[str, Any], dict[str, Any]]:
+            # Without a ready checkpoint, voice handoff must refuse safely (no fake async job)
+            refused = await adapter._tool_dispatch({"instruction": "帮我做一个有点神秘感的魔法森林"}, caller="voice")
+            adapter._create_auto_checkpoint = AsyncMock(return_value="cp_test")  # type: ignore[method-assign]
             res = await adapter._tool_dispatch({"instruction": "帮我做一个有点神秘感的魔法森林"}, caller="voice")
             for task in list(adapter._job_tasks.values()):
                 task.cancel()
@@ -248,9 +253,11 @@ class TestVoiceAdapterIntentIntegration(unittest.TestCase):
                     await task
                 except BaseException:
                     pass
-            return res
+            return refused, res
 
-        res = asyncio.run(_run())
+        refused, res = asyncio.run(_run())
+        self.assertFalse(refused.get("ok"))
+        self.assertEqual(refused.get("mode"), "sync")
         self.assertEqual(res.get("mode"), "async_job")
         ir = (res.get("data") or {}).get("intentResolution")
         self.assertIsInstance(ir, dict)
@@ -329,25 +336,30 @@ class TestOrchestratorIntentPromptInjection(unittest.TestCase):
         from gas.agent.orchestrator import AgentOrchestrator
 
         sig = inspect.signature(AgentOrchestrator.run_turn)
-        self.assertIn("intent_resolution", sig.parameters)
-        self.assertIsNone(sig.parameters["intent_resolution"].default)
+        accepts_kw = "intent_resolution" in sig.parameters or any(
+            p.kind is inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        )
+        self.assertTrue(accepts_kw, f"run_turn signature must accept intent_resolution: {sig}")
+        bound = sig.bind_partial(object(), session_id="s1", user_text="hi", intent_resolution=None)
+        self.assertIn("intent_resolution", bound.arguments.get("options", bound.arguments))
 
     def test_voice_adapter_forwards_intent_resolution_to_orchestrator(self) -> None:
         helper = TestVoiceAdapterIntentIntegration()
         adapter = helper._make_adapter(policy="copilot_auto")
         adapter._create_auto_checkpoint = AsyncMock(return_value="cp_test")  # type: ignore[method-assign]
+        adapter._scene_context = lambda: ["proj_test", "sess_test"]  # type: ignore[method-assign]
 
         async def _run() -> dict[str, Any]:
-            proj = {"id": "proj_test", "name": "Test"}
             ir = resolve_intent("帮我做一个有点神秘感的魔法森林", workbench_ctx={"activeEditor": "map"})
             res = await adapter._launch_async_job(
-                proj=proj,
-                session_id="sess_test",
                 instruction="帮我做一个有点神秘感的魔法森林",
-                domain="map_level",
                 title="魔法森林",
                 caller="voice",
-                intent_resolution=ir,
+                context=["proj_test", "sess_test"],
+                stage=None,
+                resolution=ir,
+                adjust="",
+                epoch=adapter._stop_epoch,
             )
             for task in list(adapter._job_tasks.values()):
                 await task
@@ -358,6 +370,7 @@ class TestOrchestratorIntentPromptInjection(unittest.TestCase):
         kwargs = adapter.orchestrator.run_turn.await_args.kwargs
         self.assertIsInstance(kwargs.get("intent_resolution"), dict)
         self.assertEqual(kwargs["intent_resolution"]["strategy"], "execute_preview_with_assumption")
+        self.assertFalse(kwargs["intent_resolution"]["userConfirmed"])
 
 
 if __name__ == "__main__":

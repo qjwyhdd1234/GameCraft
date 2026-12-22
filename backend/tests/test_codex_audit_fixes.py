@@ -117,11 +117,18 @@ class TestP02TargetBindingAndMiddleSelector(unittest.TestCase):
         self.assertTrue(res2["ambiguous"])
 
     def test_transfer_only_verbs_do_not_trigger_wants_edit(self) -> None:
-        self.assertFalse(VoiceAdapterEngine._instruction_wants_modeling_edit("把地图里这盏灯拉到建模编辑器"))
-        self.assertFalse(VoiceAdapterEngine._instruction_wants_modeling_edit("把这棵树放到模型编辑器里"))
-        self.assertFalse(VoiceAdapterEngine._instruction_wants_modeling_edit("把当前选中对象导入建模编辑器"))
-        self.assertTrue(VoiceAdapterEngine._instruction_wants_modeling_edit("把地图里这盏灯拉到建模编辑器，顺便把灯罩调亮"))
-        self.assertTrue(VoiceAdapterEngine._instruction_wants_modeling_edit("把这棵树放到模型编辑器然后把树干拉高"))
+        from backend.gas.engines.voice_navigation import match_navigation
+
+        # Voice no longer classifies modeling edit verbs directly; raw utterances forward to backend Agent.
+        self.assertFalse(hasattr(VoiceAdapterEngine, "_instruction_wants_modeling_edit"))
+        for phrase in (
+            "把地图里这盏灯拉到建模编辑器",
+            "把这棵树放到模型编辑器里",
+            "把当前选中对象导入建模编辑器",
+            "把地图里这盏灯拉到建模编辑器，顺便把灯罩调亮",
+            "把这棵树放到模型编辑器然后把树干拉高",
+        ):
+            self.assertIsNone(match_navigation(phrase), phrase)
 
     def test_read_stage_blocks_loading_failed_and_truncated(self) -> None:
         async def _run() -> None:
@@ -204,7 +211,8 @@ class TestP02TargetBindingAndMiddleSelector(unittest.TestCase):
                     }
                 ],
             }
-            with self.assertRaises(ValueError):
+            # 1) Legacy edit_stage entrypoint must remain disabled with zero dispatches
+            with self.assertRaisesRegex(RuntimeError, "旧执行入口已停用"):
                 await edit_stage(
                     orch,
                     ctrl,
@@ -215,6 +223,67 @@ class TestP02TargetBindingAndMiddleSelector(unittest.TestCase):
                     steering={"notes": []},
                     map_editor=None,
                 )
+            self.assertEqual(ctrl.dispatch_command.await_count, 0)
+
+            # 2) Current AgentOrchestrator.run_turn path rejects mismatched targetObjectId/targetPath readback
+            from pathlib import Path
+            from unittest.mock import patch
+            from backend.gas.agent.orchestrator import AgentOrchestrator
+            from backend.gas.agent.runtime.providers import Provider
+            from backend.gas.config import ConfigStore
+            from backend.gas.db import StudioDB
+
+            with tempfile.TemporaryDirectory() as td:
+                data = Path(td)
+                root = data / "proj"
+                root.mkdir()
+                cfg = ConfigStore(data / "config.json")
+                cfg.save({
+                    "activeProjectId": "p1",
+                    "projects": [{"id": "p1", "name": "P1", "root": str(root), "kind": "roblox"}],
+                    "engine": {"provider": "openai_compat", "model": "gpt-test", "effort": "high"},
+                })
+                db = StudioDB(data / "db.sqlite")
+                sid = db.create_session("p1")["id"]
+                live_snap = {**snapshot, "session": sid}
+                bad_receipt = {
+                    **live_snap,
+                    "revision": "rev2",
+                    "targetObjectId": "obj_B_wrong",
+                    "targetPath": "Workspace.LampB",
+                    "parts": [
+                        {
+                            "name": "Shade",
+                            "shape": "block",
+                            "pos": [0, 0, 0],
+                            "rot": [0, 0, 0],
+                            "size": [1, 1, 1],
+                            "color": "#ffaa00",
+                            "transparency": 0,
+                        }
+                    ],
+                }
+                rt_ctrl = MagicMock()
+
+                async def _dispatch(cmd, payload=None, **_kwargs):
+                    if cmd == "agent.stage_apply":
+                        return {"ok": True, "result": bad_receipt}
+                    return {"ok": True, "result": live_snap}
+
+                rt_ctrl.dispatch_command = AsyncMock(side_effect=_dispatch)
+                agent = AgentOrchestrator(cfg, db, MagicMock())
+                agent.control_plane = rt_ctrl
+                decision = json.dumps({
+                    "kind": "call",
+                    "tool": "stage.edit",
+                    "args": {"editor": "workbench", "baseRevision": "rev1", "edits": [{"index": 0, "name": "Shade", "color": "#ffaa00"}]},
+                    "final": True,
+                })
+                with patch.object(Provider, "ask", new=AsyncMock(return_value={"text": decision})):
+                    res = await agent.run_turn(session_id=sid, user_text="把灯罩改成暖色", model_context=live_snap, allow_studio=False)
+                self.assertEqual(res["status"], "unknown")
+                self.assertFalse(res["ok"])
+                self.assertFalse(res["operationReceipt"]["undoToken"])
 
         asyncio.run(_run())
 
