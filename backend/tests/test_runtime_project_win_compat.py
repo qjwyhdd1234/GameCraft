@@ -85,8 +85,38 @@ class TestRuntimeProjectWinCompat(unittest.TestCase):
                 )
                 self.assertFalse(conflict_id["ok"])
 
-                # 4. List + Read + Check
-                l_res = asyncio.run(proj_mod.invoke(None, "project.list", {"path": "src"}, _ctx(root, data)))
+                # 4. List + Read + Check (also simulate Windows DirEntry.stat() returning st_nlink=0)
+                orig_scandir = proj_mod.os.scandir
+
+                def _fake_scandir(target):
+                    ctx = orig_scandir(target)
+
+                    class _WrapEntry:
+                        def __init__(self, e):
+                            self._e = e
+                            self.name = e.name
+                            self.path = e.path
+
+                        def stat(self, *, follow_symlinks=True):
+                            st = self._e.stat(follow_symlinks=follow_symlinks)
+                            return types.SimpleNamespace(
+                                st_mode=st.st_mode,
+                                st_nlink=0,
+                                st_size=st.st_size,
+                            )
+
+                    class _WrapCtx:
+                        def __enter__(self_inner):
+                            it = ctx.__enter__()
+                            return (_WrapEntry(e) for e in it)
+
+                        def __exit__(self_inner, *exc):
+                            return ctx.__exit__(*exc)
+
+                    return _WrapCtx()
+
+                with patch.object(proj_mod.os, "scandir", side_effect=_fake_scandir):
+                    l_res = asyncio.run(proj_mod.invoke(None, "project.list", {"path": "src"}, _ctx(root, data)))
                 self.assertTrue(l_res["ok"], l_res)
                 self.assertEqual(l_res["entries"], [{"path": "src/demo.lua", "type": "file"}])
 
@@ -220,7 +250,11 @@ class TestRuntimeProjectWinCompat(unittest.TestCase):
                 def _fake_lstat(p):
                     st = orig_lstat(p)
                     if Path(p) == real_file:
-                        return types.SimpleNamespace(st_mode=st.st_mode, st_file_attributes=0x0400)
+                        return types.SimpleNamespace(
+                            st_mode=st.st_mode,
+                            st_file_attributes=0x0400,
+                            st_reparse_tag=0,
+                        )
                     return st
 
                 with patch.object(proj_mod.os, "lstat", side_effect=_fake_lstat):

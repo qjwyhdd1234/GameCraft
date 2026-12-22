@@ -234,7 +234,8 @@ def _list(directory, parts):
                 continue
             if not use_posix and _is_reparse_or_link(Path(item.path)):
                 continue
-            info = item.stat(follow_symlinks=False)
+            # Windows DirEntry.stat() returns st_nlink=0 from FindFirstFileW; os.lstat() gets the real link count.
+            info = item.stat(follow_symlinks=False) if use_posix else os.lstat(item.path)
             if stat.S_ISDIR(info.st_mode):
                 kind = "directory"
             elif (
