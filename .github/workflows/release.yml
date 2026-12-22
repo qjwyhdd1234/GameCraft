@@ -16,7 +16,7 @@ permissions:
 
 jobs:
   build-macos-arm64:
-    runs-on: macos-15
+    runs-on: macos-latest
     timeout-minutes: 40
     steps:
       - name: Checkout repository
@@ -61,9 +61,11 @@ jobs:
           bash macos/build_mac_app.sh
           VER="$(python3 -c 'import json; print(json.load(open("version.json", encoding="utf-8"))["version"])')"
           ARCH="$(uname -m)"
-          cp -f "dist/GameCraft-macOS-${ARCH}.dmg" "dist/GameCraft-${VER}-macOS-${ARCH}.dmg"
+          if [ -f "dist/GameCraft-macOS-${ARCH}.dmg" ]; then
+            cp -f "dist/GameCraft-macOS-${ARCH}.dmg" "dist/GameCraft-${VER}-macOS-${ARCH}.dmg"
+          fi
           ditto -c -k --sequesterRsrc --keepParent "dist/GameCraft.app" "dist/GameCraft-${VER}-macOS-${ARCH}.zip"
-          ls -lh "dist/GameCraft-${VER}-macOS-${ARCH}.dmg" "dist/GameCraft-${VER}-macOS-${ARCH}.zip"
+          ls -lh dist/GameCraft-${VER}-macOS-${ARCH}.*
 
       - name: Upload macOS ARM64 release assets
         uses: actions/upload-artifact@v4
@@ -72,6 +74,7 @@ jobs:
           path: |
             dist/GameCraft-*-macOS-*.dmg
             dist/GameCraft-*-macOS-*.zip
+          if-no-files-found: error
           retention-days: 30
 
   build-windows-x64:
@@ -204,7 +207,10 @@ jobs:
 
   publish-release:
     needs: [build-macos-arm64, build-windows-x64]
-    if: startsWith(github.ref, 'refs/tags/v') || inputs.tag_name != ''
+    if: >-
+      always() &&
+      (startsWith(github.ref, 'refs/tags/v') || inputs.tag_name != '') &&
+      (needs.build-macos-arm64.result == 'success' || needs.build-windows-x64.result == 'success')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -213,13 +219,18 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Prepare release assets directory
+        run: mkdir -p release-assets
+
       - name: Download macOS ARM64 release assets
+        if: needs.build-macos-arm64.result == 'success'
         uses: actions/download-artifact@v4
         with:
           name: release-macos-arm64
           path: release-assets
 
       - name: Download Windows x64 release asset
+        if: needs.build-windows-x64.result == 'success'
         uses: actions/download-artifact@v4
         with:
           name: release-windows-x64
@@ -227,6 +238,9 @@ jobs:
 
       - name: Prepare release notes & tag
         id: meta
+        env:
+          MAC_RESULT: ${{ needs.build-macos-arm64.result }}
+          WIN_RESULT: ${{ needs.build-windows-x64.result }}
         run: |
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             TAG="${GITHUB_REF_NAME}"
@@ -235,20 +249,28 @@ jobs:
           fi
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           python3 -c '
-          import json
+          import json, os
           data = json.load(open("version.json", encoding="utf-8"))
           notes = data.get("notes", "")
           ver = data.get("version", "")
+          mac_status = os.environ.get("MAC_RESULT", "unknown")
+          win_status = os.environ.get("WIN_RESULT", "unknown")
           lines = [
               f"## GameCraft {ver}",
               "",
               notes,
               "",
               "### 安装包说明",
-              f"- **macOS (Apple Silicon M1-M4)**：`GameCraft-{ver}-macOS-arm64.dmg`（或 `GameCraft-{ver}-macOS-arm64.zip` 解压后拖入「应用程序」）",
-              f"- **Windows (x64)**：`GameCraft-{ver}-win64.zip`（解压后运行 `GameCraft/GameCraft.exe`）",
-              "",
           ]
+          if mac_status == "success":
+              lines.append(f"- **macOS (Apple Silicon M1-M4)**：`GameCraft-{ver}-macOS-arm64.dmg`（或 `GameCraft-{ver}-macOS-arm64.zip` 解压后拖入「应用程序」）")
+          else:
+              lines.append(f"- **macOS (Apple Silicon M1-M4)**：本轮 CI 构建未成功（状态：`{mac_status}`），暂未附带 macOS 安装包")
+          if win_status == "success":
+              lines.append(f"- **Windows (x64)**：`GameCraft-{ver}-win64.zip`（解压后运行 `GameCraft/GameCraft.exe`）")
+          else:
+              lines.append(f"- **Windows (x64)**：本轮 CI 构建未成功（状态：`{win_status}`），暂未附带 Windows 安装包")
+          lines.append("")
           open("RELEASE_NOTES.md", "w", encoding="utf-8").write("\n".join(lines))
           '
           ls -lh release-assets
@@ -259,6 +281,7 @@ jobs:
           tag_name: ${{ steps.meta.outputs.tag }}
           name: GameCraft ${{ steps.meta.outputs.tag }}
           body_path: RELEASE_NOTES.md
+          fail_on_unmatched_files: false
           files: |
             release-assets/GameCraft-*-macOS-*.dmg
             release-assets/GameCraft-*-macOS-*.zip

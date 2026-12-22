@@ -404,6 +404,11 @@ class TestP121CIWorkflows(unittest.TestCase):
         jobs = rel_data["jobs"]
         self.assertIn("publish-release", jobs)
         self.assertEqual(set(jobs["publish-release"]["needs"]), {"build-macos-arm64", "build-windows-x64"})
+        self.assertNotEqual(jobs["build-macos-arm64"].get("runs-on"), "macos-15")
+        pub_if = str(jobs["publish-release"].get("if") or "")
+        self.assertIn("always()", pub_if)
+        self.assertIn("needs.build-macos-arm64.result == 'success'", pub_if)
+        self.assertIn("needs.build-windows-x64.result == 'success'", pub_if)
         pub_text = json.dumps(jobs["publish-release"], ensure_ascii=False)
         self.assertIn("release-macos-arm64", pub_text)
         self.assertIn("release-windows-x64", pub_text)
@@ -422,6 +427,7 @@ class TestP121CIWorkflows(unittest.TestCase):
 
         mac_raw = mac_path.read_text(encoding="utf-8")
         mac_data = yaml.safe_load(mac_raw)
+        self.assertNotEqual(mac_data["jobs"]["build-macos-arm64"].get("runs-on"), "macos-15")
         mac_job_text = json.dumps(mac_data["jobs"]["build-macos-arm64"], ensure_ascii=False)
         self.assertIn("python3 -m pip install -e ./backend", mac_job_text)
         self.assertIn("ditto -c -k", mac_job_text)
