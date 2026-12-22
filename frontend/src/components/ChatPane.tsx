@@ -56,6 +56,7 @@ import type {
   DecisionCardData,
   EffortLevel,
   IntentResolution,
+  OperationReceipt,
   LiveToolItem,
   ModelCatalogGroup,
   SearchFileItem,
@@ -143,7 +144,12 @@ interface Props {
   onUndoCheckpoint?: (checkpointId: string) => Promise<void> | void;
   liveIntentResolution?: IntentResolution | null;
   onDismissIntentResolution?: () => void;
-  onUndoLatestIntent?: () => void;
+  onUndoLatestIntent?: (receipt?: OperationReceipt) => void;
+  onConfirmPendingIntent?: (
+    pendingOperationId: string,
+    decision: "confirm" | "preserve" | "cancel",
+    targets: string[]
+  ) => void;
   onSwitchToGeminiWeb?: () => void;
   onOpenDiff?: () => void;
   onOpenFilePath?: (filePath: string) => void;
@@ -771,6 +777,7 @@ export const ChatPane: React.FC<Props> = ({
   liveIntentResolution = null,
   onDismissIntentResolution,
   onUndoLatestIntent,
+  onConfirmPendingIntent,
   onSwitchToGeminiWeb,
   onOpenDiff,
   onOpenFilePath,
@@ -2502,16 +2509,9 @@ export const ChatPane: React.FC<Props> = ({
           <IntentResolutionBanner
             resolution={liveIntentResolution}
             variant="chat"
-            onUndo={() => onUndoLatestIntent?.()}
-            onOverrideProtection={(targets) => {
-              onDismissIntentResolution?.();
-              const label = targets.length > 0 ? `「${targets.join("、")}」` : "受保护对象";
-              onSend(`确认解除保护，允许修改${label}并继续执行`);
-            }}
-            onKeepProtected={(targets) => {
-              onDismissIntentResolution?.();
-              const label = targets.length > 0 ? `「${targets.join("、")}」` : "受保护对象";
-              onSend(`保留${label}不动，只调整其他部分`);
+            onUndo={(receipt) => onUndoLatestIntent?.(receipt)}
+            onConfirmPending={(pendingOperationId, decision, targets) => {
+              onConfirmPendingIntent?.(pendingOperationId, decision, targets);
             }}
             onDismiss={onDismissIntentResolution}
           />

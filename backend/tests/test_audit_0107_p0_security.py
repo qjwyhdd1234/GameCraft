@@ -55,8 +55,15 @@ class Audit0107P0SecurityTests(unittest.TestCase):
         self.assertTrue(len(tok1) >= 24)
         self.assertEqual(tok1, tok2)
 
-        with patch.dict(os.environ, {"GAMECRAFT_AUTH_TOKEN": "override-token-xyz"}):
+        prev_auth_token = os.environ.get("GAMECRAFT_AUTH_TOKEN")
+        try:
+            os.environ["GAMECRAFT_AUTH_TOKEN"] = "override-token-xyz"
             self.assertEqual(get_local_auth_token(), "override-token-xyz")
+        finally:
+            if prev_auth_token is None:
+                os.environ.pop("GAMECRAFT_AUTH_TOKEN", None)
+            else:
+                os.environ["GAMECRAFT_AUTH_TOKEN"] = prev_auth_token
 
         # Allowed origins
         self.assertTrue(is_allowed_local_origin("http://127.0.0.1:47890"))
@@ -298,43 +305,44 @@ class Audit0107P0SecurityTests(unittest.TestCase):
             th.start()
             try:
                 base = f"http://127.0.0.1:{port}"
-                for _ in range(80):
-                    try:
-                        r = httpx.get(f"{base}/api/health", timeout=0.5)
-                        if r.status_code in (200, 404):
-                            break
-                    except Exception:
-                        time.sleep(0.05)
+                with httpx.Client(trust_env=False) as http:
+                    for _ in range(80):
+                        try:
+                            r = http.get(f"{base}/api/health", timeout=0.5)
+                            if r.status_code in (200, 404):
+                                break
+                        except Exception:
+                            time.sleep(0.05)
 
-                # Unauthenticated protected HTTP endpoints rejected with 403
-                for method, path in [
-                    ("GET", "/api/config"),
-                    ("PATCH", "/api/config"),
-                    ("GET", "/api/mcp-gateway/status"),
-                    ("GET", "/api/mcp-gateway/endpoints"),
-                    ("POST", "/api/studio/execute-luau"),
-                    ("POST", "/api/control/command"),
-                    ("GET", "/api/evolution/status"),
-                    ("GET", "/api/updater/status"),
-                    ("POST", "/api/checkpoints/cp1/restore"),
-                ]:
-                    kwargs = {"json": {}} if method in ("POST", "PATCH") else {}
-                    resp = httpx.request(method, f"{base}{path}", timeout=3.0, **kwargs)
-                    self.assertEqual(resp.status_code, 403, f"{method} {path} should require token")
+                    # Unauthenticated protected HTTP endpoints rejected with 403
+                    for method, path in [
+                        ("GET", "/api/config"),
+                        ("PATCH", "/api/config"),
+                        ("GET", "/api/mcp-gateway/status"),
+                        ("GET", "/api/mcp-gateway/endpoints"),
+                        ("POST", "/api/studio/execute-luau"),
+                        ("POST", "/api/control/command"),
+                        ("GET", "/api/evolution/status"),
+                        ("GET", "/api/updater/status"),
+                        ("POST", "/api/checkpoints/cp1/restore"),
+                    ]:
+                        kwargs = {"json": {}} if method in ("POST", "PATCH") else {}
+                        resp = http.request(method, f"{base}{path}", timeout=3.0, **kwargs)
+                        self.assertEqual(resp.status_code, 403, f"{method} {path} should require token")
 
-                # Host: test or evil host rejected on real TCP socket
-                self.assertEqual(httpx.get(f"{base}/api/config", headers={"Host": "evil.attacker.example"}).status_code, 403)
-                self.assertEqual(httpx.get(f"{base}/api/config", headers={"Host": "test"}).status_code, 403)
+                    # Host: test or evil host rejected on real TCP socket
+                    self.assertEqual(http.get(f"{base}/api/config", headers={"Host": "evil.attacker.example"}).status_code, 403)
+                    self.assertEqual(http.get(f"{base}/api/config", headers={"Host": "test"}).status_code, 403)
 
-                # Valid token via header and cookie succeeds AND config is still masked
-                tok = get_local_auth_token()
-                r_hdr = httpx.get(f"{base}/api/config", headers={"X-GameCraft-Token": tok}, timeout=3.0)
-                self.assertEqual(r_hdr.status_code, 200)
-                self.assertEqual(r_hdr.json()["engine"]["openaiApiKey"], "sk-****8888")
+                    # Valid token via header and cookie succeeds AND config is still masked
+                    tok = get_local_auth_token()
+                    r_hdr = http.get(f"{base}/api/config", headers={"X-GameCraft-Token": tok}, timeout=3.0)
+                    self.assertEqual(r_hdr.status_code, 200)
+                    self.assertEqual(r_hdr.json()["engine"]["openaiApiKey"], "sk-****8888")
 
-                r_ck = httpx.get(f"{base}/api/mcp-gateway/status", cookies={"gc_token": tok}, timeout=3.0)
-                self.assertEqual(r_ck.status_code, 200)
-                self.assertIn("<redacted>", r_ck.json()["localEndpointUrl"])
+                    r_ck = http.get(f"{base}/api/mcp-gateway/status", cookies={"gc_token": tok}, timeout=3.0)
+                    self.assertEqual(r_ck.status_code, 200)
+                    self.assertIn("<redacted>", r_ck.json()["localEndpointUrl"])
 
                 # CLI reads server.json token and sends X-GameCraft-Token
                 srv_json = root / "server.json"

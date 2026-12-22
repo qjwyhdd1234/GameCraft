@@ -200,6 +200,11 @@ fi
   --hidden-import gas.engines.asset_vfx_workbench \
   --hidden-import gas.engines.multi_engine_adapter \
   --hidden-import gas.engines.adaptive_builder \
+  --hidden-import gas.engines.intent_resolution \
+  --hidden-import gas.engines.creation_flow \
+  --hidden-import gas.engines.procedural_tree \
+  --hidden-import gas.engines.entity_inspector \
+  --hidden-import gas.engines.forest \
   --hidden-import gas.agent.creator_workbench_tools \
   --hidden-import gas.agent.editor_tasks \
   --hidden-import gas.agent.model_strength \

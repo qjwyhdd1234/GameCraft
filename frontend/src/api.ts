@@ -22,6 +22,7 @@ import type {
   ModelCatalogGroup,
   ModelInfo,
   NetworkProxyStatus,
+  OperationReceipt,
   ProxyNodesResponse,
   QaModelReport,
   QaScriptReport,
@@ -1017,6 +1018,25 @@ export const api = {
       body: JSON.stringify({ projectId, title }),
     }),
   getToolchainStatus: () => req<Record<string, any>>("/api/toolchain/status"),
+  confirmIntentOperation: (payload: {
+    pendingOperationId: string;
+    decision: "confirm" | "preserve" | "cancel";
+    sessionId?: string;
+    projectId?: string;
+  }) =>
+    req<{
+      ok: boolean;
+      cancelled?: boolean;
+      error?: string;
+      message?: string;
+      intentResolution?: Record<string, any> | null;
+      operationReceipt?: OperationReceipt | null;
+      reply?: string;
+      snapshot?: Snapshot | null;
+    }>("/api/intent/confirm", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
   submitM4CreativeCardDecision: (
     projectId: string,
     body: {

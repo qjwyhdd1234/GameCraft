@@ -62,6 +62,7 @@ import type {
   EngineConfig,
   GenexState,
   IntentResolution,
+  OperationReceipt,
   LiveToolItem,
   MapDirectorState,
   McpGatewayStatus,
@@ -1420,6 +1421,7 @@ export default function App() {
     chatHttpOpRef.current?.cancel();
     chatHttpOpRef.current = null;
     wsBackoffRef.current = 1500;
+    setLiveIntentResolution(null);
     resetLiveState();
     api.listMessages(sessId).then((res) => {
       if (!cancelled) setMessages(res.messages || []);
@@ -1622,6 +1624,20 @@ export default function App() {
           }));
         } else if (data.type === "done") {
           // Commit finished assistant message synchronously BEFORE resetLive so the reply never blank-flashes!
+          if (data.intentResolution || data.operationReceipt) {
+            setLiveIntentResolution((prev) => {
+              const base = (data.intentResolution || prev || null) as IntentResolution | null;
+              if (!base) return null;
+              const nextReceipt = (data.operationReceipt ?? data.intentResolution?.operationReceipt ?? null) as OperationReceipt | null;
+              return {
+                ...base,
+                operationReceipt: nextReceipt,
+              };
+            });
+          } else {
+            // Legacy/unknown done payload without an operationReceipt must never stay undoable
+            setLiveIntentResolution((prev) => (prev ? { ...prev, operationReceipt: null } : prev));
+          }
           if (data.message && data.message.id) {
             const doneMsg: ChatMessage = data.snapshot
               ? { ...data.message, snapshot: data.snapshot }
@@ -1679,9 +1695,39 @@ export default function App() {
           }
         } else if (data.type === "cancelled") {
           resetLive();
+          setLiveIntentResolution((prev) => {
+            if (!prev) return null;
+            const rec = (data.operationReceipt as OperationReceipt | undefined) ?? {
+              operationId: prev.operationReceipt?.operationId || "",
+              turnId: prev.operationReceipt?.turnId || "",
+              projectId: activeProjectIdRef.current || "",
+              sessionId: sessId,
+              status: "cancelled",
+              mutated: false,
+              checkpointId: null,
+              undoToken: null,
+              undoKind: "none",
+            };
+            return { ...prev, pendingOperationId: null, operationReceipt: rec };
+          });
           showToast("已立即终止本轮生成与子进程");
         } else if (data.type === "error") {
           resetLive();
+          setLiveIntentResolution((prev) => {
+            if (!prev) return null;
+            const rec = (data.operationReceipt as OperationReceipt | undefined) ?? {
+              operationId: prev.operationReceipt?.operationId || "",
+              turnId: prev.operationReceipt?.turnId || "",
+              projectId: activeProjectIdRef.current || "",
+              sessionId: sessId,
+              status: "failed",
+              mutated: false,
+              checkpointId: null,
+              undoToken: null,
+              undoKind: "none",
+            };
+            return { ...prev, pendingOperationId: null, operationReceipt: rec };
+          });
           setMessages((prev) => [
             ...prev,
             {
@@ -1798,6 +1844,7 @@ export default function App() {
     setLiveGate(null);
     setLiveCritic(null);
     setLiveSteers([]);
+    setLiveIntentResolution(null);
     if (maximizeWorkbench) setMaximizeWorkbench(false);
 
     const payload = {
@@ -1838,8 +1885,13 @@ export default function App() {
           throw new Error(res?.detail || `HTTP ${resp.status}`);
         }
         if (op.cancelled) return;
-        if (res.intentResolution) {
-          setLiveIntentResolution(res.intentResolution as IntentResolution);
+        if (res.intentResolution || res.operationReceipt) {
+          setLiveIntentResolution((prev) => {
+            const base = (res.intentResolution || prev || null) as IntentResolution | null;
+            if (!base) return null;
+            const nextReceipt = (res.operationReceipt ?? res.intentResolution?.operationReceipt ?? null) as OperationReceipt | null;
+            return { ...base, operationReceipt: nextReceipt };
+          });
         }
         if (res.snapshot && activeProjectIdRef.current === reqProjectId) {
           setSnapshots((prev) => [res.snapshot, ...prev.filter((s) => s.id !== res.snapshot.id)]);
@@ -1859,6 +1911,204 @@ export default function App() {
       } finally {
         if (chatHttpOpRef.current === op) chatHttpOpRef.current = null;
         if (activeSessionIdRef.current === reqSessionId) {
+          sendingRef.current = false;
+          setSending(false);
+          setLiveStatus("");
+        }
+      }
+    }
+  };
+
+  const executeReceiptUndo = async (
+    resolution: IntentResolution | null | undefined,
+    receiptArg?: OperationReceipt | null
+  ) => {
+    const receipt = receiptArg ?? resolution?.operationReceipt ?? null;
+    if (!receipt || receipt.status !== "committed" || receipt.mutated !== true) {
+      showToast("本轮尚未产生可撤回的已提交修改");
+      return;
+    }
+    if (receipt.projectId && activeProjectIdRef.current && receipt.projectId !== activeProjectIdRef.current) {
+      showToast("撤回句柄与当前项目不匹配，已阻止误撤");
+      return;
+    }
+    if (receipt.sessionId && activeSessionIdRef.current && receipt.sessionId !== activeSessionIdRef.current) {
+      showToast("撤回句柄与当前会话不匹配，已阻止误撤");
+      return;
+    }
+    const cpId = String(receipt.checkpointId || "").trim();
+    const hasToken = Boolean(String(receipt.undoToken || "").trim());
+    if (!cpId && !hasToken) {
+      showToast("本轮缺少绑定撤回句柄，无法执行一键撤回");
+      return;
+    }
+    if (cpId && receipt.undoKind !== "workbench_undo") {
+      try {
+        const r = await restoreCheckpointWithLegacyConfirm(cpId, false);
+        if (r?.cancelled) {
+          showToast("已取消恢复本轮存档点");
+          return;
+        }
+        if (!r || r.ok === false) {
+          showToast(`撤回失败：${(r as any)?.error || r?.notes?.[0] || "恢复检查点失败"}`);
+          return;
+        }
+        refreshWorkspaceAfterRestore();
+        setLiveIntentResolution((prev) =>
+          prev?.operationReceipt?.operationId === receipt.operationId ? null : prev
+        );
+        setVoiceIntentResolution((prev) =>
+          prev?.operationReceipt?.operationId === receipt.operationId ? null : prev
+        );
+        showToast(r.notes?.[0] || "已一键撤回本轮修改");
+        return;
+      } catch (e: any) {
+        showToast(`撤回失败：${e?.message || String(e)}`);
+        return;
+      }
+    }
+    if (receipt.undoKind === "workbench_undo" && hasToken) {
+      window.dispatchEvent(
+        new CustomEvent("gamecraft-workbench-undo", {
+          detail: {
+            operationId: receipt.operationId,
+            turnId: receipt.turnId,
+            undoToken: receipt.undoToken,
+          },
+        })
+      );
+      showToast("已发送本轮工作台撤回指令");
+      return;
+    }
+    showToast("本轮缺少绑定撤回句柄，无法执行一键撤回");
+  };
+
+  const confirmPendingIntent = async (
+    pendingOperationId: string,
+    decision: "confirm" | "preserve" | "cancel",
+    _targets: string[] = []
+  ) => {
+    if (!activeSession || !pendingOperationId) {
+      showToast("缺少待确认操作标识，请重新发起请求");
+      return;
+    }
+    const reqSessionId = activeSession.id;
+    const reqProjectId = activeProjectId;
+    if (decision === "cancel") {
+      try {
+        const res = await api.confirmIntentOperation({
+          pendingOperationId,
+          decision: "cancel",
+          sessionId: reqSessionId,
+          projectId: reqProjectId,
+        });
+        setLiveIntentResolution((prev) =>
+          prev && (prev.pendingOperationId === pendingOperationId || prev.operationReceipt?.pendingOperationId === pendingOperationId)
+            ? {
+                ...prev,
+                pendingOperationId: null,
+                operationReceipt: res.operationReceipt ?? {
+                  operationId: prev.operationReceipt?.operationId || "",
+                  turnId: prev.operationReceipt?.turnId || "",
+                  projectId: reqProjectId,
+                  sessionId: reqSessionId,
+                  status: "cancelled",
+                  mutated: false,
+                  checkpointId: null,
+                  undoToken: null,
+                  undoKind: "none",
+                },
+              }
+            : prev
+        );
+        showToast("已取消该待确认操作");
+      } catch (e: any) {
+        showToast(`取消失败：${e?.message || String(e)}`);
+      }
+      return;
+    }
+    if (sendingRef.current) {
+      showToast("当前任务执行中，请稍后再确认");
+      return;
+    }
+    sendingRef.current = true;
+    setSending(true);
+    setLiveStatus(decision === "confirm" ? "正在按原请求继续执行…" : "正在保留受保护对象并执行其他部分…");
+    setLiveText("");
+    setLiveTools([]);
+    setLiveStages([]);
+    setLiveRoute(null);
+    setLiveGate(null);
+    setLiveCritic(null);
+    setLiveSteers([]);
+
+    const payload = {
+      message: "",
+      pending_operation_id: pendingOperationId,
+      confirmation_decision: decision,
+      project_id: reqProjectId,
+      mode: agentMode,
+      speed: workflowSpeed,
+      workflow_domain: workflowDomain,
+      provider: config?.engine.provider,
+      model: config?.engine.model || "",
+      effort: config?.engine.effort || "high",
+    };
+
+    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+      wsRef.current.send(JSON.stringify(payload));
+    } else {
+      chatHttpOpRef.current?.cancel();
+      const op = new CancelableOp("确认继续执行");
+      chatHttpOpRef.current = op;
+      try {
+        const resp = await fetch("/api/chat/turn", {
+          method: "POST",
+          headers: getAuthHeaders({
+            "Content-Type": "application/json",
+            "X-Dreamcraft-Op-Id": op.id,
+          }),
+          signal: op.signal,
+          body: JSON.stringify({ session_id: reqSessionId, ...payload }),
+        });
+        if (resp.status === 499) return;
+        const res = await resp.json().catch(() => ({}));
+        if (!resp.ok) {
+          if (res?.operationReceipt) {
+            setLiveIntentResolution((prev) =>
+              prev ? { ...prev, pendingOperationId: null, operationReceipt: res.operationReceipt } : prev
+            );
+          }
+          throw new Error(res?.message || res?.detail || `HTTP ${resp.status}`);
+        }
+        if (op.cancelled) return;
+        if (res.intentResolution || res.operationReceipt) {
+          setLiveIntentResolution((prev) => {
+            const base = (res.intentResolution || prev || null) as IntentResolution | null;
+            if (!base) return null;
+            return {
+              ...base,
+              operationReceipt: res.operationReceipt ?? res.intentResolution?.operationReceipt ?? null,
+            };
+          });
+        }
+        if (res.snapshot && activeProjectIdRef.current === reqProjectId) {
+          setSnapshots((prev) => [res.snapshot, ...prev.filter((s) => s.id !== res.snapshot.id)]);
+          setActiveSnapshot(res.snapshot);
+        }
+        if (activeSessionIdRef.current === reqSessionId) {
+          const refreshed = await api.listMessages(reqSessionId);
+          if (activeSessionIdRef.current === reqSessionId) {
+            setMessages(refreshed.messages || []);
+          }
+        }
+      } catch (e: any) {
+        if (op.cancelled || isAbortError(e)) return;
+        showToast(`确认执行失败：${e?.message || String(e)}`);
+      } finally {
+        if (chatHttpOpRef.current === op) chatHttpOpRef.current = null;
+        if (activeSessionIdRef.current === reqSessionId) {
+          sendingRef.current = false;
           setSending(false);
           setLiveStatus("");
         }
@@ -2507,34 +2757,7 @@ export default function App() {
             voiceIntentResolution={voiceIntentResolution}
             onDismissVoiceIntent={() => setVoiceIntentResolution(null)}
             onUndoLatestIntent={async () => {
-              if (creatorLive) {
-                window.dispatchEvent(new CustomEvent("gamecraft-workbench-undo"));
-                showToast("已发送工作台撤回指令");
-                return;
-              }
-              const lastMsg = [...messages].reverse().find((m) => m.role === "assistant");
-              const latestCp = [...(lastMsg?.tool_events || [])].reverse().find((e) => e.checkpoint_id)?.checkpoint_id;
-              if (latestCp) {
-                try {
-                  const r = await restoreCheckpointWithLegacyConfirm(latestCp, false);
-                  if (r?.cancelled) {
-                    showToast("已取消恢复旧存档点");
-                    return;
-                  }
-                  if (!r || r.ok === false) {
-                    showToast(`撤回失败：${(r as any)?.error || r?.notes?.[0] || "恢复检查点失败"}`);
-                    return;
-                  }
-                  refreshWorkspaceAfterRestore();
-                  showToast(r.notes?.[0] || "已一键撤回本轮修改");
-                  return;
-                } catch (e: any) {
-                  showToast(`撤回失败：${e?.message || String(e)}`);
-                  return;
-                }
-              }
-              window.dispatchEvent(new CustomEvent("gamecraft-workbench-undo"));
-              showToast("已发送工作台撤回指令");
+              await executeReceiptUndo(voiceIntentResolution);
             }}
             onUpdateVoiceLiveConfig={async (patch) => {
               try {
@@ -3251,36 +3474,10 @@ export default function App() {
               onStop={handleStopTurn}
               liveIntentResolution={liveIntentResolution}
               onDismissIntentResolution={() => setLiveIntentResolution(null)}
-              onUndoLatestIntent={async () => {
-                if (creatorLive) {
-                  window.dispatchEvent(new CustomEvent("gamecraft-workbench-undo"));
-                  showToast("已发送工作台撤回指令");
-                  return;
-                }
-                const lastMsg = [...messages].reverse().find((m) => m.role === "assistant");
-                const latestCp = [...(lastMsg?.tool_events || [])].reverse().find((e) => e.checkpoint_id)?.checkpoint_id;
-                if (latestCp) {
-                  try {
-                    const r = await restoreCheckpointWithLegacyConfirm(latestCp, false);
-                    if (r?.cancelled) {
-                      showToast("已取消恢复旧存档点");
-                      return;
-                    }
-                    if (!r || r.ok === false) {
-                      showToast(`撤回失败：${(r as any)?.error || r?.notes?.[0] || "恢复检查点失败"}`);
-                      return;
-                    }
-                    refreshWorkspaceAfterRestore();
-                    showToast(r.notes?.[0] || "已一键撤回本轮修改");
-                    return;
-                  } catch (e: any) {
-                    showToast(`撤回失败：${e?.message || String(e)}`);
-                    return;
-                  }
-                }
-                window.dispatchEvent(new CustomEvent("gamecraft-workbench-undo"));
-                showToast("已发送工作台撤回指令");
+              onUndoLatestIntent={async (receipt) => {
+                await executeReceiptUndo(liveIntentResolution, receipt);
               }}
+              onConfirmPendingIntent={confirmPendingIntent}
               onUndoCheckpoint={async (cpId) => {
                 try {
                   const res = await restoreCheckpointWithLegacyConfirm(cpId, false);

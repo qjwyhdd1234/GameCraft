@@ -1200,6 +1200,30 @@ export interface IntentConflictItem {
   reason: string;
 }
 
+export type OperationReceiptStatus =
+  | "executing"
+  | "awaiting_confirmation"
+  | "needs_clarification"
+  | "committed"
+  | "cancelled"
+  | "failed"
+  | "no_op";
+
+export interface OperationReceipt {
+  operationId: string;
+  turnId: string;
+  projectId: string;
+  sessionId: string;
+  status: OperationReceiptStatus | string;
+  mutated: boolean;
+  checkpointId?: string | null;
+  undoToken?: string | null;
+  undoKind?: "checkpoint" | "workbench_undo" | "none" | string;
+  pendingOperationId?: string | null;
+  reason?: string;
+  createdAt?: string;
+}
+
 export interface IntentResolution {
   ok: boolean;
   strategy:
@@ -1222,6 +1246,11 @@ export interface IntentResolution {
   constraintConflicts?: IntentConflictItem[];
   spokenPlan: string;
   systemHint?: string;
+  pendingOperationId?: string | null;
+  confirmedByUser?: boolean;
+  confirmationDecision?: "confirm" | "preserve" | "cancel" | string | null;
+  overriddenTargets?: string[];
+  operationReceipt?: OperationReceipt | null;
 }
 
 export interface VoiceApprovalItem {

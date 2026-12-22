@@ -41,7 +41,9 @@ jobs:
       - name: Verify backend regression suite
         run: |
           python3 -m pip install -e ./backend
-          GAMECRAFT_DATA_DIR=/tmp/gc_ci_data PYTHONPATH=backend python3 -m unittest discover -s backend/tests -p "test_*.py"
+          CI_DATA_DIR="${RUNNER_TEMP:-/tmp}/gc_ci_data"
+          mkdir -p "$CI_DATA_DIR"
+          GAMECRAFT_DATA_DIR="$CI_DATA_DIR" DREAMCRAFT_DATA_DIR="$CI_DATA_DIR" GAME_AGENT_STUDIO_DATA_DIR="$CI_DATA_DIR" PYTHONPATH=backend python3 -m unittest discover -s backend/tests -p "test_*.py"
 
       - name: Build frontend
         run: |
@@ -67,6 +69,54 @@ jobs:
           ditto -c -k --sequesterRsrc --keepParent "dist/GameCraft.app" "dist/GameCraft-${VER}-macOS-${ARCH}.zip"
           ls -lh dist/GameCraft-${VER}-macOS-${ARCH}.*
 
+      - name: Generate macOS provenance manifest & checksums
+        env:
+          BUILD_COMMIT_SHA: ${{ github.sha }}
+          BUILD_RUN_ID: ${{ github.run_id }}
+        run: |
+          python3 -c '
+          import datetime, glob, hashlib, json, os, platform
+          ver = json.load(open("version.json", encoding="utf-8"))["version"]
+          arch = platform.machine()
+          built_at = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+          commit_sha = os.environ.get("BUILD_COMMIT_SHA", "")
+          run_id = os.environ.get("BUILD_RUN_ID", "")
+          files = sorted(set(glob.glob(f"dist/GameCraft-{ver}-macOS-*.dmg") + glob.glob(f"dist/GameCraft-{ver}-macOS-*.zip")))
+          if not files:
+              raise SystemExit("No macOS release artifacts found for provenance manifest")
+          artifacts = []
+          sums = []
+          for fp in files:
+              h = hashlib.sha256()
+              with open(fp, "rb") as f:
+                  for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                      h.update(chunk)
+              digest = h.hexdigest()
+              name = os.path.basename(fp)
+              artifacts.append({
+                  "name": name,
+                  "platform": "macos",
+                  "arch": arch,
+                  "size": os.path.getsize(fp),
+                  "sha256": digest,
+              })
+              sums.append(f"{digest}  {name}")
+          manifest = {
+              "version": ver,
+              "commit_sha": commit_sha,
+              "run_id": run_id,
+              "platform": "macos",
+              "arch": arch,
+              "built_at": built_at,
+              "artifacts": artifacts,
+          }
+          with open(f"dist/build-manifest-macos-{arch}.json", "w", encoding="utf-8") as mf:
+              json.dump(manifest, mf, indent=2, ensure_ascii=False)
+          with open(f"dist/SHA256SUMS-macos-{arch}.txt", "w", encoding="utf-8") as sf:
+              sf.write("\n".join(sums) + "\n")
+          print(json.dumps(manifest, indent=2, ensure_ascii=False))
+          '
+
       - name: Upload macOS ARM64 release assets
         uses: actions/upload-artifact@v4
         with:
@@ -74,6 +124,8 @@ jobs:
           path: |
             dist/GameCraft-*-macOS-*.dmg
             dist/GameCraft-*-macOS-*.zip
+            dist/build-manifest-macos-*.json
+            dist/SHA256SUMS-macos-*.txt
           if-no-files-found: error
           retention-days: 30
 
@@ -104,7 +156,11 @@ jobs:
         shell: pwsh
         run: |
           python -m pip install -e ./backend
-          $env:GAMECRAFT_DATA_DIR = Join-Path $env:RUNNER_TEMP "gc_ci_data"
+          $ciData = Join-Path $env:RUNNER_TEMP "gc_ci_data"
+          New-Item -ItemType Directory -Force -Path $ciData | Out-Null
+          $env:GAMECRAFT_DATA_DIR = $ciData
+          $env:DREAMCRAFT_DATA_DIR = $ciData
+          $env:GAME_AGENT_STUDIO_DATA_DIR = $ciData
           $env:PYTHONPATH = "backend"
           python -m unittest discover -s backend/tests -p "test_*.py"
 
@@ -177,6 +233,11 @@ jobs:
             "--hidden-import", "gas.engines.asset_vfx_workbench",
             "--hidden-import", "gas.engines.multi_engine_adapter",
             "--hidden-import", "gas.engines.adaptive_builder",
+            "--hidden-import", "gas.engines.intent_resolution",
+            "--hidden-import", "gas.engines.creation_flow",
+            "--hidden-import", "gas.engines.procedural_tree",
+            "--hidden-import", "gas.engines.entity_inspector",
+            "--hidden-import", "gas.engines.forest",
             "--hidden-import", "gas.agent.creator_workbench_tools",
             "--hidden-import", "gas.agent.editor_tasks",
             "--hidden-import", "gas.agent.model_strength",
@@ -198,11 +259,64 @@ jobs:
           Compress-Archive -Path "dist/GameCraft" -DestinationPath $zipPath -CompressionLevel Optimal
           Get-Item $zipPath | Select-Object Name, Length
 
+      - name: Generate Windows provenance manifest & checksums
+        shell: pwsh
+        env:
+          BUILD_COMMIT_SHA: ${{ github.sha }}
+          BUILD_RUN_ID: ${{ github.run_id }}
+        run: |
+          python -c '
+          import datetime, glob, hashlib, json, os
+          ver = json.load(open("version.json", encoding="utf-8"))["version"]
+          arch = "x64"
+          built_at = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+          commit_sha = os.environ.get("BUILD_COMMIT_SHA", "")
+          run_id = os.environ.get("BUILD_RUN_ID", "")
+          files = sorted(glob.glob(f"dist/GameCraft-{ver}-win64.zip"))
+          if not files:
+              raise SystemExit("No Windows release artifacts found for provenance manifest")
+          artifacts = []
+          sums = []
+          for fp in files:
+              h = hashlib.sha256()
+              with open(fp, "rb") as f:
+                  for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                      h.update(chunk)
+              digest = h.hexdigest()
+              name = os.path.basename(fp)
+              artifacts.append({
+                  "name": name,
+                  "platform": "windows",
+                  "arch": arch,
+                  "size": os.path.getsize(fp),
+                  "sha256": digest,
+              })
+              sums.append(f"{digest}  {name}")
+          manifest = {
+              "version": ver,
+              "commit_sha": commit_sha,
+              "run_id": run_id,
+              "platform": "windows",
+              "arch": arch,
+              "built_at": built_at,
+              "artifacts": artifacts,
+          }
+          with open("dist/build-manifest-windows-x64.json", "w", encoding="utf-8") as mf:
+              json.dump(manifest, mf, indent=2, ensure_ascii=False)
+          with open("dist/SHA256SUMS-windows-x64.txt", "w", encoding="utf-8") as sf:
+              sf.write("\n".join(sums) + "\n")
+          print(json.dumps(manifest, indent=2, ensure_ascii=False))
+          '
+
       - name: Upload Windows x64 release asset
         uses: actions/upload-artifact@v4
         with:
           name: release-windows-x64
-          path: dist/GameCraft-*-win64.zip
+          path: |
+            dist/GameCraft-*-win64.zip
+            dist/build-manifest-windows-x64.json
+            dist/SHA256SUMS-windows-x64.txt
+          if-no-files-found: error
           retention-days: 30
 
   publish-release:
@@ -236,11 +350,13 @@ jobs:
           name: release-windows-x64
           path: release-assets
 
-      - name: Prepare release notes & tag
+      - name: Prepare release notes, provenance & tag
         id: meta
         env:
           MAC_RESULT: ${{ needs.build-macos-arm64.result }}
           WIN_RESULT: ${{ needs.build-windows-x64.result }}
+          BUILD_COMMIT_SHA: ${{ github.sha }}
+          BUILD_RUN_ID: ${{ github.run_id }}
         run: |
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             TAG="${GITHUB_REF_NAME}"
@@ -248,13 +364,70 @@ jobs:
             TAG="${{ inputs.tag_name }}"
           fi
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
-          python3 -c '
-          import json, os
+          RELEASE_TAG="${TAG}" python3 -c '
+          import datetime, glob, hashlib, json, os
           data = json.load(open("version.json", encoding="utf-8"))
           notes = data.get("notes", "")
           ver = data.get("version", "")
+          tag = os.environ.get("RELEASE_TAG", "")
+          commit_sha = os.environ.get("BUILD_COMMIT_SHA", "")
+          run_id = os.environ.get("BUILD_RUN_ID", "")
+          built_at = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
           mac_status = os.environ.get("MAC_RESULT", "unknown")
           win_status = os.environ.get("WIN_RESULT", "unknown")
+
+          if tag and tag != f"v{ver}":
+              print(f"::warning::Release tag {tag} differs from version.json version v{ver}")
+
+          platforms = {}
+          artifacts = []
+          sums = []
+          for mp in sorted(glob.glob("release-assets/build-manifest-*.json")):
+              pm = json.load(open(mp, encoding="utf-8"))
+              plat = pm.get("platform", "unknown")
+              platforms[plat] = pm
+              for art in pm.get("artifacts", []):
+                  name = art.get("name", "")
+                  fp = os.path.join("release-assets", name)
+                  if os.path.isfile(fp):
+                      h = hashlib.sha256()
+                      with open(fp, "rb") as f:
+                          for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                              h.update(chunk)
+                      digest = h.hexdigest()
+                      size = os.path.getsize(fp)
+                      expected_sha = art.get("sha256", "")
+                      if expected_sha and expected_sha != digest:
+                          raise SystemExit(f"SHA-256 mismatch for {name}: manifest={expected_sha} actual={digest}")
+                  else:
+                      digest = art.get("sha256", "")
+                      size = art.get("size", 0)
+                  artifacts.append({
+                      "name": name,
+                      "platform": plat,
+                      "arch": art.get("arch", pm.get("arch", "")),
+                      "size": size,
+                      "sha256": digest,
+                      "commit_sha": pm.get("commit_sha", commit_sha),
+                      "run_id": pm.get("run_id", run_id),
+                      "built_at": pm.get("built_at", built_at),
+                  })
+                  sums.append(f"{digest}  {name}")
+
+          combined = {
+              "version": ver,
+              "tag": tag,
+              "commit_sha": commit_sha,
+              "run_id": run_id,
+              "built_at": built_at,
+              "platforms": platforms,
+              "artifacts": artifacts,
+          }
+          with open("release-assets/build-manifest.json", "w", encoding="utf-8") as mf:
+              json.dump(combined, mf, indent=2, ensure_ascii=False)
+          with open("release-assets/SHA256SUMS.txt", "w", encoding="utf-8") as sf:
+              sf.write(("\n".join(sums) + "\n") if sums else "")
+
           lines = [
               f"## GameCraft {ver}",
               "",
@@ -270,15 +443,46 @@ jobs:
               lines.append(f"- **Windows (x64)**：`GameCraft-{ver}-win64.zip`（解压后运行 `GameCraft/GameCraft.exe`）")
           else:
               lines.append(f"- **Windows (x64)**：本轮 CI 构建未成功（状态：`{win_status}`），暂未附带 Windows 安装包")
-          lines.append("")
+          lines.extend([
+              "",
+              "### 构建溯源 (Build Provenance)",
+              f"- **Commit SHA**: `{commit_sha}`",
+              f"- **Workflow Run ID**: `{run_id}`",
+              f"- **Generated At (UTC)**: `{built_at}`",
+              "",
+          ])
+          if artifacts:
+              lines.extend([
+                  "| 文件 | 平台/架构 | 大小 (Bytes) | SHA-256 |",
+                  "|---|---|---:|---|",
+              ])
+              for a in artifacts:
+                  a_name = a["name"]
+                  a_plat = a["platform"]
+                  a_arch = a["arch"]
+                  a_size = a["size"]
+                  a_sha = a["sha256"]
+                  lines.append(f"| `{a_name}` | `{a_plat}/{a_arch}` | {a_size:,} | `{a_sha}` |")
+              lines.append("")
           open("RELEASE_NOTES.md", "w", encoding="utf-8").write("\n".join(lines))
           '
           ls -lh release-assets
 
+      - name: Diagnose existing release state
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          echo "event=${GITHUB_EVENT_NAME} actor=${GITHUB_ACTOR} ref=${GITHUB_REF} sha=${GITHUB_SHA} tag=${TAG}"
+          gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}" --jq '{id,tag_name,target_commitish,author:.author.login,immutable,draft,published_at}' || echo "No existing release for ${TAG} (will create fresh release)"
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         with:
           tag_name: ${{ steps.meta.outputs.tag }}
+          target_commitish: ${{ github.sha }}
           name: GameCraft ${{ steps.meta.outputs.tag }}
           body_path: RELEASE_NOTES.md
           fail_on_unmatched_files: false
@@ -286,3 +490,5 @@ jobs:
             release-assets/GameCraft-*-macOS-*.dmg
             release-assets/GameCraft-*-macOS-*.zip
             release-assets/GameCraft-*-win64.zip
+            release-assets/build-manifest.json
+            release-assets/SHA256SUMS.txt

@@ -1,7 +1,7 @@
 {
-  "version": "0.10.7",
+  "version": "0.10.8",
   "repo": "https://github.com/qjwyhdd1234/GameCraft",
   "branch": "main",
-  "publishedAt": "2026-12-21",
-  "notes": "修复非 Git 检查点递归备份与失败诚实回执、建模 6 字段漂移检测与 Studio 目标绑定、自动回滚终态核验、地图统一单调操作序号；修复语音复合/高风险/无选区防假完成、control_ui 禁止绕过任务通道、四编辑器统一保护约束与终态核验、M4 创意卡冲突契约及旧检查点二次确认恢复。"
+  "publishedAt": "2026-12-22",
+  "notes": "修复 3 个 P0、6 个 P1 和 2 个 P2：引入本轮 OperationReceipt 安全撤回（禁止待确认/取消/未改动回合触发历史检查点恢复）与服务端单次可续接确认计划；为特效挂载/同步增加与普通写回一致的跨工程目标校验，防止写入副本工程；地形体素撤销改为 before/after 三方比对以保护手工修改；资产库采用不可变 assetVersionId 与冻结 scatter planId，支持轻量提交（去掉冗余 expectedPlacements 上传）并同步撤销/重做 instanceRefs 活动状态；工作台支持未保存手工部件自动持久化与参数重生成叠加层保留；拆分 RenderStage3D 四层 WebGL 生命周期（切换选择不重建上下文）；加固发布 CI 溯源清单/校验和、PyInstaller hidden-import 与 Windows 测试隔离（NO_PROXY ::1 与 GIT_CONFIG_VALUE_0 保护）。"
 }

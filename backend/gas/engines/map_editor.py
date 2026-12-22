@@ -149,6 +149,8 @@ class AssetLibraryStore:
                 if isinstance(raw, dict):
                     raw.setdefault("customAssets", [])
                     raw.setdefault("presets", [])
+                    raw.setdefault("revisions", {})
+                    raw.setdefault("assetVersions", {})
                     deduped: list[dict[str, Any]] = []
                     seen_ids: dict[str, int] = {}
                     for item in raw.get("customAssets") or []:
@@ -165,13 +167,56 @@ class AssetLibraryStore:
                     return raw
             except Exception:
                 pass
-        return {"version": 1, "customAssets": [], "presets": []}
+        return {"version": 1, "customAssets": [], "presets": [], "revisions": {}, "assetVersions": {}}
+
+    @staticmethod
+    def _compute_asset_version_id(entry: dict[str, Any]) -> str:
+        """Compute an immutable content-addressed assetVersionId for an asset revision."""
+        aid = str(entry.get("assetId") or "asset")
+        sig_payload = {
+            "assetId": aid,
+            "name": entry.get("name"),
+            "category": entry.get("category"),
+            "source": entry.get("source"),
+            "draftId": entry.get("draftId") or "",
+            "draftVersionId": entry.get("draftVersionId") or "",
+            "dimensions": entry.get("dimensions"),
+            "footprint": entry.get("footprint"),
+            "triangles": entry.get("triangles"),
+            "color": entry.get("color"),
+            "material": entry.get("material"),
+            "hasLight": entry.get("hasLight"),
+            "proceduralType": entry.get("proceduralType"),
+            "treeRecipe": entry.get("treeRecipe"),
+            "parts": entry.get("parts"),
+            "vfxSockets": entry.get("vfxSockets"),
+            "lodSummary": entry.get("lodSummary"),
+            "seed": entry.get("seed"),
+            "metadata": entry.get("metadata"),
+        }
+        digest = hashlib.sha256(
+            json.dumps(sig_payload, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()[:12]
+        return f"av_{digest}"
+
+    @staticmethod
+    def _ensure_asset_version_fields(item: dict[str, Any], *, builtin: bool = False) -> dict[str, Any]:
+        out = dict(item)
+        aid = str(out.get("assetId") or "asset")
+        av_id = str(out.get("assetVersionId") or out.get("versionId") or "").strip()
+        if not av_id:
+            av_id = f"builtin_{aid}_v1" if builtin else AssetLibraryStore._compute_asset_version_id(out)
+        out["assetVersionId"] = av_id
+        out.setdefault("versionId", av_id)
+        return out
 
     def _save(self) -> None:
         _atomic_write_json(self.path, self._state)
 
     def all_assets(self) -> list[dict[str, Any]]:
-        return [dict(a) for a in BUILTIN_MAP_ASSETS] + [dict(a) for a in self._state["customAssets"]]
+        builtins = [self._ensure_asset_version_fields(a, builtin=True) for a in BUILTIN_MAP_ASSETS]
+        customs = [self._ensure_asset_version_fields(a, builtin=False) for a in self._state["customAssets"]]
+        return builtins + customs
 
     def get_asset(self, asset_id: str) -> dict[str, Any] | None:
         aid = (asset_id or "").strip()
@@ -179,6 +224,25 @@ class AssetLibraryStore:
             if a.get("assetId") == aid:
                 return a
         return None
+
+    def get_asset_version(self, asset_version_id: str) -> dict[str, Any] | None:
+        """Retrieve an immutable historical asset revision by assetVersionId."""
+        avid = (asset_version_id or "").strip()
+        if not avid:
+            return None
+        revs = self._state.get("revisions") or {}
+        if avid in revs:
+            return json.loads(json.dumps(revs[avid]))
+        for a in self.all_assets():
+            if a.get("assetVersionId") == avid or a.get("versionId") == avid:
+                return json.loads(json.dumps(a))
+        return None
+
+    def list_asset_versions(self, asset_id: str) -> list[dict[str, Any]]:
+        aid = (asset_id or "").strip()
+        revs = self._state.get("revisions") or {}
+        ids = (self._state.get("assetVersions") or {}).get(aid) or []
+        return [json.loads(json.dumps(revs[avid])) for avid in ids if avid in revs]
 
     def search_assets(self, query: str = "", category: str = "") -> list[dict[str, Any]]:
         q, cat = (query or "").strip().lower(), (category or "").strip().lower()
@@ -194,17 +258,18 @@ class AssetLibraryStore:
         return out
 
     def register_asset(self, asset: dict[str, Any]) -> dict[str, Any]:
-        """Register or deduplicate (by assetId, sha256, or cloudAssetId) a local/Open Cloud/workbench asset."""
+        """Register an asset with an immutable content-addressed assetVersionId (deduped by sha256/cloudAssetId)."""
         sha = str(asset.get("sha256") or "").strip().lower()
         cloud_id = str(asset.get("cloudAssetId") or "").strip()
         requested_aid = str(asset.get("assetId") or "").strip()
         for existing in self._state["customAssets"]:
             if sha and str(existing.get("sha256") or "").lower() == sha:
-                return {"ok": True, "deduplicated": True, "asset": dict(existing)}
+                return {"ok": True, "deduplicated": True, "asset": self._ensure_asset_version_fields(existing)}
             if cloud_id and str(existing.get("cloudAssetId") or "") == cloud_id:
-                return {"ok": True, "deduplicated": True, "asset": dict(existing)}
+                return {"ok": True, "deduplicated": True, "asset": self._ensure_asset_version_fields(existing)}
         aid = requested_aid or f"asset_{uuid.uuid4().hex[:10]}"
         now = int(time.time())
+        draft_ver = str(asset.get("draftVersionId") or asset.get("versionId") or "").strip()
         entry = {
             "assetId": aid,
             "name": str(asset.get("name") or aid),
@@ -222,20 +287,41 @@ class AssetLibraryStore:
             "tags": list(asset.get("tags") or []),
             "createdAt": now,
         }
-        for opt_key in ("proceduralType", "treeRecipe", "parts", "lodSummary", "seed", "metadata", "vfxSockets", "dimensions", "draftId", "versionId"):
+        for opt_key in ("proceduralType", "treeRecipe", "parts", "lodSummary", "seed", "metadata", "vfxSockets", "dimensions", "draftId"):
             if opt_key in asset and asset[opt_key] is not None:
-                entry[opt_key] = asset[opt_key]
+                entry[opt_key] = json.loads(json.dumps(asset[opt_key]))
+        if draft_ver:
+            entry["draftVersionId"] = draft_ver
+        av_id = str(asset.get("assetVersionId") or "").strip() or self._compute_asset_version_id(entry)
+        entry["assetVersionId"] = av_id
+        entry["versionId"] = av_id
+
+        # Persist immutable revision snapshot (never mutate existing revision entry)
+        revs = self._state.setdefault("revisions", {})
+        if av_id not in revs:
+            revs[av_id] = json.loads(json.dumps(entry))
+        ver_list = self._state.setdefault("assetVersions", {}).setdefault(aid, [])
+        if av_id not in ver_list:
+            ver_list.append(av_id)
+
         if requested_aid:
             for idx, existing in enumerate(self._state["customAssets"]):
                 if str(existing.get("assetId") or "").strip() == requested_aid:
+                    same_rev = str(existing.get("assetVersionId") or "") == av_id
                     entry["createdAt"] = existing.get("createdAt", now)
                     entry["updatedAt"] = now
                     self._state["customAssets"][idx] = entry
                     self._save()
-                    return {"ok": True, "deduplicated": True, "updated": True, "asset": dict(entry)}
+                    return {
+                        "ok": True,
+                        "deduplicated": same_rev,
+                        "updated": not same_rev,
+                        "assetVersionId": av_id,
+                        "asset": dict(entry),
+                    }
         self._state["customAssets"].append(entry)
         self._save()
-        return {"ok": True, "deduplicated": False, "asset": dict(entry)}
+        return {"ok": True, "deduplicated": False, "assetVersionId": av_id, "asset": dict(entry)}
 
     def save_preset(self, name: str, items: list[dict[str, Any]], tags: list[str] | None = None) -> dict[str, Any]:
         if not items:
@@ -280,10 +366,22 @@ class AssetLibraryStore:
 _SHARED_PLACEMENT_FIELDS = (
     "parts", "vfxSockets", "footprint", "color", "material",
     "hasLight", "lightColor", "lightBrightness", "lightRange",
-    "proceduralType", "treeStyle",
+    "proceduralType", "treeStyle", "assetVersionId", "draftId",
 )
 SCATTER_PLAN_TTL_SECONDS = 1800
 SCATTER_PLAN_MAX_KEEP = 20
+
+
+def _strip_shared_nones(placements: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for it in placements:
+        if not isinstance(it, dict):
+            continue
+        out.append({
+            k: v for k, v in it.items()
+            if not (k in _SHARED_PLACEMENT_FIELDS and v is None)
+        })
+    return out
 
 
 def _compact_placements(placements: list[dict[str, Any]]) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]]]:
@@ -449,6 +547,9 @@ for _, it in ipairs(items) do
     mdl.Name = tostring(it.name or it.assetId or "MapItem")
     mdl:SetAttribute("GameCraftObjectId", oid)
     mdl:SetAttribute("GameCraftAssetId", tostring(it.assetId or ""))
+    if it.assetVersionId and tostring(it.assetVersionId) ~= "" then
+        mdl:SetAttribute("GameCraftAssetVersionId", tostring(it.assetVersionId))
+    end
     mdl:SetAttribute("GameCraftLayer", layerName)
     mdl:SetAttribute("GameCraftLocked", it.locked == true)
     mdl:SetAttribute("GameCraftBaseRotY", tonumber(it.rotY) or 0)
@@ -570,16 +671,47 @@ def scatter_arguments(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 async def scatter_request(editor, payload, *, apply=False, bridge=None):
-    """Reject malformed workbench and agent inputs before accessing Studio."""
+    """Reject malformed workbench and agent inputs before accessing Studio.
+
+    When ``apply=True`` and ``planId`` is provided, execution uses the frozen
+    geometry and immutable ``assetVersionId`` snapshot persisted at preview time
+    (preventing silent draft/LOD swaps between preview and commit, and enabling
+    lightweight ``{planId, projectId}`` commits without re-uploading placements).
+    """
+    req_project_id = str(payload.get("projectId") or "")
+    now_ts = int(time.time())
+    plan_id = str(payload.get("planId") or "").strip() if apply else ""
+    saved_plan: dict[str, Any] | None = None
+    expected_sid = ""
+
+    if apply and plan_id:
+        saved_plan = (editor._load().get("scatterPlans") or {}).get(plan_id)
+        if not saved_plan:
+            return {"ok": False, "error": "预览计划已失效，请重新预览撒点后再写入。"}
+        if saved_plan.get("expiresAt") and now_ts > int(saved_plan["expiresAt"]):
+            return {"ok": False, "error": "预览计划已过期，请重新预览撒点后再写入。"}
+        if str(saved_plan.get("projectId") or "") != req_project_id:
+            return {"ok": False, "error": "项目已切换，请重新预览撒点后再写入。"}
+
+    # Allow lightweight {planId, projectId} submit by defaulting missing args from saved_plan.params
+    effective_payload = payload
+    if apply and saved_plan and isinstance(saved_plan.get("params"), dict):
+        sp = saved_plan["params"]
+        if not any(k in payload for k in ("region", "bounds", "assetIds", "assetId")):
+            effective_payload = {
+                **sp,
+                **payload,
+            }
+
     try:
-        assets = payload.get("assetIds")
+        assets = effective_payload.get("assetIds")
         if assets is not None and (not isinstance(assets, list) or not assets):
             raise ValueError
         for field in ("maxItems", "count", "seed"):
-            if field in payload and (isinstance(payload[field], bool)
-                    or int(payload[field]) != float(payload[field])):
+            if field in effective_payload and (isinstance(effective_payload[field], bool)
+                    or int(effective_payload[field]) != float(effective_payload[field])):
                 raise ValueError
-        args = scatter_arguments(payload)
+        args = scatter_arguments(effective_payload)
         if not all(isinstance(a, str) and a.strip() for a in args["asset_ids"]):
             raise ValueError
         for zone in args["extra_keepouts"] or []:
@@ -590,20 +722,10 @@ async def scatter_request(editor, payload, *, apply=False, bridge=None):
                 raise ValueError
     except (TypeError, ValueError, OverflowError):
         return {"ok": False, "error": "请检查撒点区域、素材、数量、间距和避让范围。"}
-    req_project_id = str(payload.get("projectId") or "")
-    now_ts = int(time.time())
+
     req_params = _normalize_scatter_params(args)
     if apply:
-        plan_id = str(payload.get("planId") or "").strip()
-        expected_sid = ""
-        if plan_id:
-            saved_plan = (editor._load().get("scatterPlans") or {}).get(plan_id)
-            if not saved_plan:
-                return {"ok": False, "error": "预览计划已失效，请重新预览撒点后再写入。"}
-            if saved_plan.get("expiresAt") and now_ts > int(saved_plan["expiresAt"]):
-                return {"ok": False, "error": "预览计划已过期，请重新预览撒点后再写入。"}
-            if str(saved_plan.get("projectId") or "") != req_project_id:
-                return {"ok": False, "error": "项目已切换，请重新预览撒点后再写入。"}
+        if saved_plan is not None:
             if saved_plan.get("params") and saved_plan["params"] != req_params:
                 return {"ok": False, "error": "撒点参数已改变，请重新预览后再写入。"}
             expected_sid = str(saved_plan.get("studioId") or "")
@@ -614,6 +736,49 @@ async def scatter_request(editor, payload, *, apply=False, bridge=None):
                     return {"ok": False, "error": "离线预览计划尚未绑定目标工程，请重新预览确认目标后再写入。"}
                 if not live_sid or live_sid != expected_sid:
                     return {"ok": False, "error": "工程已切换，请重新预览撒点后再写入。"}
+            if saved_plan.get("assetDefs") and saved_plan.get("instances"):
+                frozen_placements = _expand_placements(saved_plan["assetDefs"], saved_plan["instances"])
+                if not frozen_placements:
+                    return {"ok": False, "error": "预览计划落点为空，请重新预览后再写入。"}
+                if "expectedPlacements" in payload:
+                    exp_pl = payload["expectedPlacements"]
+                    if not isinstance(exp_pl, list) or _strip_shared_nones(exp_pl) != _strip_shared_nones(frozen_placements):
+                        return {"ok": False, "error": "落点已变化，请重新预览后再写入。"}
+                # Reject if current asset version explicitly passed does not match plan digest/versions
+                req_versions = payload.get("assetVersions")
+                if isinstance(req_versions, dict) and saved_plan.get("assetVersions"):
+                    if req_versions != saved_plan["assetVersions"]:
+                        return {"ok": False, "error": "资产版本已变化，请重新预览后再写入。"}
+                plan_meta = {
+                    "projectId": req_project_id,
+                    "planId": plan_id,
+                    "seed": req_params["seed"],
+                    "region": req_params["region"],
+                    "assetVersions": dict(saved_plan.get("assetVersions") or {}),
+                    "estimatedTriangles": sum(int(it.get("triangles") or 120) for it in frozen_placements),
+                }
+                total_tris = plan_meta["estimatedTriangles"]
+                plan_meta["performanceTier"] = "low" if total_tris <= 8000 else ("medium" if total_tris <= 25000 else "high")
+                out = await editor._execute_batch(
+                    bridge,
+                    studio_id=expected_sid,
+                    placements=frozen_placements,
+                    kind="scatter",
+                    label=f"框选布景 seed={req_params['seed']} ({len(frozen_placements)}件)",
+                    meta=plan_meta,
+                )
+                if out.get("ok"):
+                    out["planId"] = plan_id
+                    out["assetVersions"] = dict(saved_plan.get("assetVersions") or {})
+                    out["estimate"] = {
+                        "ok": True,
+                        "seed": req_params["seed"],
+                        "region": req_params["region"],
+                        "estimatedCount": len(frozen_placements),
+                        "estimatedTriangles": total_tris,
+                        "performanceTier": plan_meta["performanceTier"],
+                    }
+                return out
         if "expectedPlacements" in payload:
             preview = editor.estimate_scatter(**args)
             if not preview.get("placements") or preview["placements"] != payload["expectedPlacements"]:
@@ -627,6 +792,10 @@ async def scatter_request(editor, payload, *, apply=False, bridge=None):
             sid = editable_studio_id(studios) or ""
         plan_id = f"plan_{uuid.uuid4().hex[:10]}"
         asset_defs, compact_insts = _compact_placements(plan.get("placements") or [])
+        asset_versions = {
+            aid: str((editor.library.get_asset(aid) or {}).get("assetVersionId") or (editor.library.get_asset(aid) or {}).get("versionId") or f"av_{aid}_v1")
+            for aid in args["asset_ids"]
+        }
         editor._state = editor._load()
         plans = editor._state.setdefault("scatterPlans", {})
         # Prune expired entries first
@@ -637,6 +806,7 @@ async def scatter_request(editor, payload, *, apply=False, bridge=None):
             "projectId": req_project_id,
             "studioId": sid,
             "params": req_params,
+            "assetVersions": asset_versions,
             "assetDefs": asset_defs,
             "instances": compact_insts,
             "createdAt": now_ts,
@@ -649,6 +819,7 @@ async def scatter_request(editor, payload, *, apply=False, bridge=None):
         editor._save()
         plan["planId"] = plan_id
         plan["studioId"] = sid
+        plan["assetVersions"] = asset_versions
     return plan
 
 
@@ -714,6 +885,7 @@ for _, d in ipairs(ws:GetDescendants()) do
                     tree = d:FindFirstChild("Trunk") ~= nil and d:FindFirstChild("Crown") ~= nil,
                     glowing = d:FindFirstChild("Glow") ~= nil,
                     assetId = tostring(d:GetAttribute("GameCraftAssetId") or ""),
+                    assetVersionId = (d:GetAttribute("GameCraftAssetVersionId") and tostring(d:GetAttribute("GameCraftAssetVersionId")) or nil),
                     name = d.Name,
                     path = d:GetFullName(),
                     pos = {{math.floor(cf.Position.X*100+0.5)/100, math.floor(baseY*100+0.5)/100, math.floor(cf.Position.Z*100+0.5)/100}},
@@ -855,8 +1027,63 @@ class MapEditorEngine:
         self.max_batches = max_batches
         self._undo_lock = asyncio.Lock()
         self.on_undo = None
+        self.on_redo = None
         self.library = AssetLibraryStore(self.data_dir)
         self._state = self._load()
+
+    def _sync_creation_flow_lifecycle(
+        self,
+        *,
+        removed_ids: list[str] | None = None,
+        restored_ids: list[str] | None = None,
+        batch_id: str = "",
+    ) -> None:
+        """Keep creation_flows.json instanceRefs lifecycle status synced with undo/redo."""
+        rem = [str(x).strip() for x in (removed_ids or []) if str(x).strip()]
+        res = [str(x).strip() for x in (restored_ids or []) if str(x).strip()]
+        if not rem and not res:
+            return
+        flow_path = self.data_dir / "creation_flows.json"
+        if not flow_path.is_file():
+            return
+        try:
+            raw = json.loads(flow_path.read_text(encoding="utf-8"))
+        except Exception:
+            return
+        if not isinstance(raw, dict):
+            return
+        irefs = raw.setdefault("instanceRefs", {})
+        m2d = raw.get("mapObjectToDraft") or {}
+        now_s = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        changed = False
+        for oid in rem:
+            ref = irefs.get(oid)
+            if not isinstance(ref, dict):
+                draft_id = str(m2d.get(oid) or "")
+                if not draft_id:
+                    continue
+                ref = {"objectId": oid, "draftId": draft_id}
+                irefs[oid] = ref
+            ref["status"] = "removed"
+            ref["statusUpdatedAt"] = now_s
+            if batch_id:
+                ref["lastBatchId"] = str(batch_id)
+            changed = True
+        for oid in res:
+            ref = irefs.get(oid)
+            if not isinstance(ref, dict):
+                draft_id = str(m2d.get(oid) or "")
+                if not draft_id:
+                    continue
+                ref = {"objectId": oid, "draftId": draft_id}
+                irefs[oid] = ref
+            ref["status"] = "restored"
+            ref["statusUpdatedAt"] = now_s
+            if batch_id:
+                ref["lastBatchId"] = str(batch_id)
+            changed = True
+        if changed:
+            _atomic_write_json(flow_path, raw)
 
     @staticmethod
     def _backfill_legacy_op_seq(raw: dict[str, Any]) -> None:
@@ -944,7 +1171,7 @@ class MapEditorEngine:
                 for b in reversed(batches_src[-20:])
             ],
             "terrainHistory": [
-                {k: v for k, v in t.items() if k != "voxelSnapshot"}
+                {k: v for k, v in t.items() if k not in ("voxelSnapshot", "afterVoxelSnapshot")}
                 for t in reversed(terrain_src[-20:])
             ],
             "activeAtmosphere": self._state.get("activeAtmosphere"),
@@ -1041,13 +1268,17 @@ class MapEditorEngine:
                 continue
             idx = len(placed) + 1
             item_entry = {
-                "objectId": f"gc_map_{seed}_{reg_tag}_{idx:03d}", "assetId": asset["assetId"], "name": f"{asset['name']}_{idx:02d}",
+                "objectId": f"gc_map_{seed}_{reg_tag}_{idx:03d}", "assetId": asset["assetId"],
+                "assetVersionId": str(asset.get("assetVersionId") or asset.get("versionId") or f"av_{asset['assetId']}_v1"),
+                "name": f"{asset['name']}_{idx:02d}",
                 "pos": [px, 0.0, pz], "rotY": round(rng.uniform(0.0, 360.0), 1), "scale": round(rng.uniform(0.88, 1.16), 3),
                 "layer": layer, "locked": False, "snapToGround": True, "footprint": list(fp),
                 "triangles": int((asset.get("activeLod") or {}).get("actualPreviewTris") or asset.get("triangles") or 120), "color": asset.get("color", "#274c37"),
                 "material": asset.get("material", "Grass"), "hasLight": bool(asset.get("hasLight", False)),
                 "lightColor": asset.get("lightColor"), "lightBrightness": asset.get("lightBrightness"), "lightRange": asset.get("lightRange"),
             }
+            if asset.get("draftId"):
+                item_entry["draftId"] = asset["draftId"]
             if asset.get("parts"):
                 item_entry["parts"] = asset["parts"]
             if asset.get("proceduralType"):
@@ -1113,6 +1344,13 @@ class MapEditorEngine:
                 missing.append(oid)
         if missing:
             return {"ok": False, "status": "unverified", "error": f"有 {len(missing)} 个物件未通过回读，请检查实机，暂勿重复提交。", "missingObjectIds": missing}
+        committed_map: dict[str, dict[str, Any]] = {}
+        for oid in oids:
+            obj_copy = dict(objs_map[oid])
+            pl_av = planned[oid].get("assetVersionId")
+            if pl_av and not obj_copy.get("assetVersionId"):
+                obj_copy["assetVersionId"] = str(pl_av)
+            committed_map[oid] = obj_copy
         batch = {
             "batchId": f"maptx_{uuid.uuid4().hex[:10]}",
             "studioId": sid,
@@ -1120,7 +1358,7 @@ class MapEditorEngine:
             "label": label,
             "status": "committed",
             "objectIds": oids,
-            "committedObjects": {oid: objs_map[oid] for oid in oids},
+            "committedObjects": committed_map,
             "frozenAssetDefs": _compact_placements(placements)[0],
             "frozenInstances": _compact_placements(placements)[1],
             "meta": dict(meta or {}),
@@ -1130,7 +1368,7 @@ class MapEditorEngine:
         batch["opSeq"] = self._next_op_seq()
         self._state["batches"].append(batch)
         self._save()
-        return {"ok": True, "batchId": batch["batchId"], "count": len(oids), "blocked": len(planned) - len(oids), "objects": [objs_map[oid] for oid in oids], "batch": batch}
+        return {"ok": True, "batchId": batch["batchId"], "count": len(oids), "blocked": len(planned) - len(oids), "objects": [committed_map[oid] for oid in oids], "batch": batch}
 
     async def place_asset(self, bridge: Any, *, studio_id: str = "", asset_id: str, pos: list[float], rot_y: float = 0.0, scale: float = 1.0, layer: str = "default", locked: bool = False, snap_to_ground: bool = True, name: str = "") -> dict[str, Any]:
         asset = self.library.get_asset(asset_id)
@@ -1267,7 +1505,12 @@ class MapEditorEngine:
                 conflicts.append({"objectId": oid, "reason": "locked", "name": live.get("name")})
                 continue
             orig = committed_map.get(oid) or {}
-            changed = [k for k in set(orig) | set(live) if k != "locked" and orig.get(k) != live.get(k)]
+            changed = [
+                k for k in set(orig) | set(live)
+                if k != "locked"
+                and not (k == "assetVersionId" and k not in live)
+                and orig.get(k) != live.get(k)
+            ]
             if not orig or live.get("objectId") != oid or (changed and not force):
                 conflicts.append({"objectId": oid, "reason": "manual_edit", "fields": sorted(changed)})
                 continue
@@ -1299,6 +1542,7 @@ class MapEditorEngine:
         if not stack or stack[-1] != batch["batchId"]:
             stack.append(batch["batchId"])
         self._save()
+        self._sync_creation_flow_lifecycle(removed_ids=list(removable), batch_id=batch["batchId"])
         return {"ok": True, "status": batch["status"], "batchId": batch["batchId"], "removedIds": removable, "preservedConflicts": conflicts}
 
 
@@ -1445,11 +1689,142 @@ def build_read_terrain_voxels_luau(region_min: list[int], region_max: list[int])
     )
 
 
-def build_write_terrain_voxels_luau(snapshot: dict[str, Any]) -> str:
-    """Restore an RLE-compressed Terrain:ReadVoxels snapshot via Terrain:WriteVoxels."""
+def _decode_rle_voxels(snapshot: dict[str, Any]) -> list[tuple[str, int]]:
+    palette = list(snapshot.get("palette") or ["Air"])
+    out: list[tuple[str, int]] = []
+    for rn in snapshot.get("runs") or []:
+        mat_idx, occ_i, cnt = int(rn[0]), int(rn[1]), int(rn[2])
+        mat_name = str(palette[mat_idx - 1]) if 1 <= mat_idx <= len(palette) else "Air"
+        out.extend([(mat_name, occ_i)] * cnt)
+    return out
+
+
+def compute_three_way_voxel_merge(
+    before_snap: dict[str, Any],
+    after_snap: dict[str, Any],
+    current_snap: dict[str, Any],
+    *,
+    max_conflict_samples: int = 32,
+) -> dict[str, Any]:
+    """3-way terrain voxel undo merge preserving manual Studio edits.
+
+    For each voxel coordinate ``(x, y, z)``:
+    - If ``before == after`` (untouched by this brush, e.g. bbox edge outside sphere radius):
+      always preserve ``current``.
+    - Else if ``current == after`` (still matches post-brush state):
+      safely restore ``before``.
+    - Else if ``current == before`` (already matches pre-brush state):
+      no-op.
+    - Else (manual edit in Studio after this brush):
+      preserve ``current`` and record conflict details.
+    """
+    sx, sy, sz = [int(v) for v in (before_snap.get("size") or [1, 1, 1])]
+    rmin = [int(v) for v in (before_snap.get("min") or [0, 0, 0])]
+    bef = _decode_rle_voxels(before_snap)
+    aft = _decode_rle_voxels(after_snap)
+    cur = _decode_rle_voxels(current_snap)
+    total = sx * sy * sz
+    if len(bef) != total or len(aft) != total or len(cur) != total:
+        return {"ok": False, "error": "rle_length_mismatch"}
+    merged: list[tuple[str, int]] = []
+    restored = 0
+    already = 0
+    skipped_untouched = 0
+    conflicts = 0
+    samples: list[dict[str, Any]] = []
+    cmin: list[int] | None = None
+    cmax: list[int] | None = None
+    idx = 0
+    for x in range(1, sx + 1):
+        for y in range(1, sy + 1):
+            for z in range(1, sz + 1):
+                bm, bo = bef[idx]
+                am, ao = aft[idx]
+                cm, co = cur[idx]
+                idx += 1
+                if bm == am and abs(bo - ao) <= 1:
+                    merged.append((cm, co))
+                    skipped_untouched += 1
+                elif cm == am and abs(co - ao) <= 1:
+                    merged.append((bm, bo))
+                    restored += 1
+                elif cm == bm and abs(co - bo) <= 1:
+                    merged.append((cm, co))
+                    already += 1
+                else:
+                    merged.append((cm, co))
+                    conflicts += 1
+                    wx, wy, wz = rmin[0] + (x - 1) * 4, rmin[1] + (y - 1) * 4, rmin[2] + (z - 1) * 4
+                    if cmin is None or cmax is None:
+                        cmin = [wx, wy, wz]
+                        cmax = [wx + 4, wy + 4, wz + 4]
+                    else:
+                        cmin = [min(cmin[0], wx), min(cmin[1], wy), min(cmin[2], wz)]
+                        cmax = [max(cmax[0], wx + 4), max(cmax[1], wy + 4), max(cmax[2], wz + 4)]
+                    if len(samples) < max_conflict_samples:
+                        samples.append({
+                            "coord": [x, y, z],
+                            "worldPos": [wx, wy, wz],
+                            "before": [bm, bo],
+                            "after": [am, ao],
+                            "current": [cm, co],
+                        })
+    # Re-encode merged RLE
+    palette: list[str] = []
+    pmap: dict[str, int] = {}
+    runs: list[list[int]] = []
+    cur_m = cur_o = None
+    cur_c = 0
+    for mn, oi in merged:
+        mid = pmap.get(mn)
+        if mid is None:
+            palette.append(mn)
+            mid = len(palette)
+            pmap[mn] = mid
+        if mid == cur_m and oi == cur_o:
+            cur_c += 1
+        else:
+            if cur_c > 0 and cur_m is not None and cur_o is not None:
+                runs.append([cur_m, cur_o, cur_c])
+            cur_m, cur_o, cur_c = mid, oi, 1
+    if cur_c > 0 and cur_m is not None and cur_o is not None:
+        runs.append([cur_m, cur_o, cur_c])
+    status = "conflict" if (conflicts > 0 and restored == 0) else ("partially_undone" if conflicts > 0 else "undone")
+    return {
+        "ok": status != "conflict",
+        "status": status,
+        "restoredCount": restored,
+        "alreadyRestoredCount": already,
+        "skippedUntouchedCount": skipped_untouched,
+        "conflictCount": conflicts,
+        "conflicts": samples,
+        "conflictBounds": {"min": cmin, "max": cmax} if cmin and cmax else None,
+        "mergedSnapshot": {
+            "min": list(before_snap["min"]),
+            "max": list(before_snap["max"]),
+            "size": [sx, sy, sz],
+            "resolution": 4,
+            "palette": palette,
+            "runs": runs,
+        },
+    }
+
+
+def build_write_terrain_voxels_luau(
+    snapshot: dict[str, Any],
+    after_snapshot: dict[str, Any] | None = None,
+) -> str:
+    """Restore an RLE-compressed Terrain snapshot via 3-way comparison protecting manual Studio edits.
+
+    When ``after_snapshot`` is supplied (standard path since v0.10.8), every voxel is compared:
+    - ``before == after`` (untouched bbox cell): preserve ``current``.
+    - ``current == after``: restore ``before``.
+    - ``current == before``: no-op.
+    - Otherwise (manual user edit): preserve ``current`` and report conflict details.
+    """
     rmin = snapshot.get("min") or [0, 0, 0]
     rmax = snapshot.get("max") or [4, 4, 4]
-    payload_json = json.dumps(
+    before_json = json.dumps(
         {
             "min": [int(v) for v in rmin],
             "max": [int(v) for v in rmax],
@@ -1459,10 +1834,90 @@ def build_write_terrain_voxels_luau(snapshot: dict[str, Any]) -> str:
         },
         separators=(",", ":"),
     )
+    if after_snapshot is not None:
+        after_json = json.dumps(
+            {
+                "min": [int(v) for v in (after_snapshot.get("min") or rmin)],
+                "max": [int(v) for v in (after_snapshot.get("max") or rmax)],
+                "size": [int(v) for v in (after_snapshot.get("size") or snapshot.get("size") or [1, 1, 1])],
+                "palette": list(after_snapshot.get("palette") or ["Air"]),
+                "runs": list(after_snapshot.get("runs") or []),
+            },
+            separators=(",", ":"),
+        )
+        return (
+            'local HttpService = game:GetService("HttpService")\n'
+            "local Terrain = workspace.Terrain\n"
+            f"local beforeSnap = HttpService:JSONDecode({json.dumps(before_json)})\n"
+            f"local afterSnap = HttpService:JSONDecode({json.dumps(after_json)})\n"
+            "local r = Region3.new(Vector3.new(beforeSnap.min[1], beforeSnap.min[2], beforeSnap.min[3]), Vector3.new(beforeSnap.max[1], beforeSnap.max[2], beforeSnap.max[3])):ExpandToGrid(4)\n"
+            "local ok, mats, occs = pcall(function() return Terrain:ReadVoxels(r, 4) end)\n"
+            'if not ok then return "@@GAS_JSON@@" .. HttpService:JSONEncode({ok = false, error = "read_voxels_failed"}) .. "@@END_GAS_JSON@@" end\n'
+            "local sz = mats.Size\n"
+            "local function makeReader(sn)\n"
+            "  local enums = {}\n"
+            "  for i, name in ipairs(sn.palette or {}) do\n"
+            "    local okM, em = pcall(function() return Enum.Material[tostring(name)] end)\n"
+            "    enums[i] = (okM and em) or Enum.Material.Air\n"
+            "  end\n"
+            "  local idx, left, mat, matName, occI = 1, 0, Enum.Material.Air, 'Air', 0\n"
+            "  return function()\n"
+            "    while left <= 0 and idx <= #(sn.runs or {}) do\n"
+            "      local rn = sn.runs[idx]; idx = idx + 1\n"
+            "      local mi = tonumber(rn[1]) or 1\n"
+            "      mat = enums[mi] or Enum.Material.Air\n"
+            "      matName = tostring((sn.palette or {})[mi] or 'Air')\n"
+            "      occI = tonumber(rn[2]) or 0\n"
+            "      left = tonumber(rn[3]) or 0\n"
+            "    end\n"
+            "    if left <= 0 then return nil end\n"
+            "    left = left - 1\n"
+            "    return mat, matName, occI\n"
+            "  end\n"
+            "end\n"
+            "local nextBefore = makeReader(beforeSnap)\n"
+            "local nextAfter = makeReader(afterSnap)\n"
+            "local restoredCount, alreadyRestoredCount, skippedUntouchedCount, conflictCount = 0, 0, 0, 0\n"
+            "local conflicts = {}\n"
+            "local cmin, cmax = nil, nil\n"
+            "for x = 1, sz.X do\n"
+            "  for y = 1, sz.Y do\n"
+            "    for z = 1, sz.Z do\n"
+            "      local bMat, bName, bOccI = nextBefore()\n"
+            "      local aMat, aName, aOccI = nextAfter()\n"
+            '      if not bMat or not aMat then return "@@GAS_JSON@@" .. HttpService:JSONEncode({ok = false, error = "truncated_rle_runs"}) .. "@@END_GAS_JSON@@" end\n'
+            "      local cName = mats[x][y][z].Name\n"
+            "      local cOccI = math.floor((tonumber(occs[x][y][z]) or 0) * 1000 + 0.5)\n"
+            "      if bName == aName and math.abs(bOccI - aOccI) <= 1 then\n"
+            "        skippedUntouchedCount = skippedUntouchedCount + 1\n"
+            "      elseif cName == aName and math.abs(cOccI - aOccI) <= 1 then\n"
+            "        mats[x][y][z] = bMat\n"
+            "        occs[x][y][z] = bOccI / 1000\n"
+            "        restoredCount = restoredCount + 1\n"
+            "      elseif cName == bName and math.abs(cOccI - bOccI) <= 1 then\n"
+            "        alreadyRestoredCount = alreadyRestoredCount + 1\n"
+            "      else\n"
+            "        conflictCount = conflictCount + 1\n"
+            "        local wx, wy, wz = beforeSnap.min[1] + (x - 1) * 4, beforeSnap.min[2] + (y - 1) * 4, beforeSnap.min[3] + (z - 1) * 4\n"
+            "        if not cmin then cmin = {wx, wy, wz}; cmax = {wx + 4, wy + 4, wz + 4}\n"
+            "        else cmin = {math.min(cmin[1], wx), math.min(cmin[2], wy), math.min(cmin[3], wz)}; cmax = {math.max(cmax[1], wx + 4), math.max(cmax[2], wy + 4), math.max(cmax[3], wz + 4)} end\n"
+            "        if #conflicts < 32 then table.insert(conflicts, {coord = {x, y, z}, worldPos = {wx, wy, wz}, before = {bName, bOccI}, after = {aName, aOccI}, current = {cName, cOccI}}) end\n"
+            "      end\n"
+            "    end\n"
+            "  end\n"
+            "end\n"
+            "if restoredCount > 0 then\n"
+            "  local wok, werr = pcall(function() Terrain:WriteVoxels(r, 4, mats, occs) end)\n"
+            '  if not wok then return "@@GAS_JSON@@" .. HttpService:JSONEncode({ok = false, error = tostring(werr)}) .. "@@END_GAS_JSON@@" end\n'
+            "end\n"
+            "local status = (conflictCount > 0 and restoredCount == 0) and 'conflict' or ((conflictCount > 0) and 'partially_undone' or 'undone')\n"
+            "local bounds = cmin and {min = cmin, max = cmax} or nil\n"
+            'return "@@GAS_JSON@@" .. HttpService:JSONEncode({ok = (status ~= "conflict"), restored = (conflictCount == 0), partial = (conflictCount > 0 and restoredCount > 0), status = status, restoredCount = restoredCount, alreadyRestoredCount = alreadyRestoredCount, skippedUntouchedCount = skippedUntouchedCount, conflictCount = conflictCount, conflicts = conflicts, conflictBounds = bounds, size = {sz.X, sz.Y, sz.Z}}) .. "@@END_GAS_JSON@@"\n'
+        )
     return (
         'local HttpService = game:GetService("HttpService")\n'
         "local Terrain = workspace.Terrain\n"
-        f"local snap = HttpService:JSONDecode({json.dumps(payload_json)})\n"
+        f"local snap = HttpService:JSONDecode({json.dumps(before_json)})\n"
         "local r = Region3.new(Vector3.new(snap.min[1], snap.min[2], snap.min[3]), Vector3.new(snap.max[1], snap.max[2], snap.max[3])):ExpandToGrid(4)\n"
         "local ok, mats, occs = pcall(function() return Terrain:ReadVoxels(r, 4) end)\n"
         'if not ok then return "@@GAS_JSON@@" .. HttpService:JSONEncode({ok = false, error = "read_voxels_failed"}) .. "@@END_GAS_JSON@@" end\n'
@@ -1831,10 +2286,41 @@ async def _map_engine_sculpt_terrain(
             if studio_applied:
                 rec["studioId"] = sid
                 rec["studioApplied"] = True
-                rec["status"] = "committed"
+                # Capture post-brush RLE voxel snapshot for 3-way undo conflict detection
+                after_ok = False
+                after_err = ""
+                try:
+                    after_res = await bridge.execute_luau(
+                        build_read_terrain_voxels_luau(rmin, rmax),
+                        studio_id=sid,
+                        timeout=12.0,
+                    )
+                    valid_after, a_err = _validate_terrain_voxel_snapshot(after_res, rmin, rmax, voxel_count)
+                    if valid_after:
+                        rec["afterVoxelSnapshot"] = {
+                            "min": [int(v) for v in after_res["min"]],
+                            "max": [int(v) for v in after_res["max"]],
+                            "size": [int(v) for v in after_res["size"]],
+                            "resolution": int(after_res.get("resolution") or 4),
+                            "palette": list(after_res["palette"]),
+                            "runs": list(after_res["runs"]),
+                        }
+                        after_ok = True
+                    else:
+                        after_err = a_err or "invalid_after_voxel_snapshot"
+                except Exception as exc:
+                    after_err = str(exc) or "after_snapshot_exception"
+                if after_ok:
+                    rec["status"] = "committed"
+                    rec["reversible"] = True
+                else:
+                    rec["status"] = "committed"
+                    rec["reversible"] = False
+                    rec["afterSnapshotError"] = after_err
             else:
                 rec["status"] = "uncertain"
                 rec.pop("voxelSnapshot", None)
+                rec.pop("afterVoxelSnapshot", None)
                 rec["reversible"] = False
                 rec["studioApplied"] = False
                 err_msg = str((res or {}).get("error") or "实机地形雕刻响应异常")
@@ -1849,7 +2335,7 @@ async def _map_engine_sculpt_terrain(
     rec["opSeq"] = self._next_op_seq()
     self._state.setdefault("terrainHistory", []).append(rec)
     self._save()
-    public_rec = {k: v for k, v in rec.items() if k != "voxelSnapshot"}
+    public_rec = {k: v for k, v in rec.items() if k not in ("voxelSnapshot", "afterVoxelSnapshot")}
     return {"ok": True, "terrainOp": public_rec, "studioApplied": studio_applied, "luau": luau}
 
 
@@ -1942,6 +2428,14 @@ async def _map_engine_undo_terrain(
             "studioApplied": False,
             "error": f"地形操作 {target.get('op')} 缺少体素快照，已阻止不安全的实机撤销。",
         }
+    if not target.get("afterVoxelSnapshot"):
+        return {
+            "ok": False,
+            "opId": target["opId"],
+            "studioApplied": False,
+            "error": "missing_after_voxel_snapshot",
+            "message": f"地形操作 {target.get('op')} 缺少写后体素快照，无法安全执行三方冲突检测，已阻止覆盖手动编辑。",
+        }
     # Reject out-of-order undo if any later active committed op overlaps this region
     t_min, t_max = _terrain_rec_bounds(target)
     for later in hist[target_idx + 1:]:
@@ -1954,20 +2448,76 @@ async def _map_engine_undo_terrain(
                     "studioApplied": False,
                     "error": "overlap_conflict",
                 }
-    luau = build_write_terrain_voxels_luau(target["voxelSnapshot"])
+    luau = build_write_terrain_voxels_luau(target["voxelSnapshot"], target["afterVoxelSnapshot"])
     res = await bridge.execute_luau(luau, studio_id=sid, timeout=15.0)
-    studio_applied = bool(isinstance(res, dict) and res.get("ok") is True)
-    if not studio_applied:
+    if not isinstance(res, dict):
         return {
             "ok": False,
             "opId": target["opId"],
             "studioApplied": False,
             "error": "实机地形体素快照恢复失败，未修改本地记录状态。",
         }
-    target["status"] = "undone"
+    conflict_count = int(res.get("conflictCount") or 0)
+    restored_count = int(res.get("restoredCount") or 0)
+    skipped_untouched = int(res.get("skippedUntouchedCount") or 0)
+    conflicts = list(res.get("conflicts") or [])
+    conflict_bounds = res.get("conflictBounds")
+    res_status = str(res.get("status") or "")
+    if res_status == "conflict" or (not res.get("ok") and conflict_count > 0):
+        return {
+            "ok": False,
+            "opId": target["opId"],
+            "status": "conflict",
+            "error": "manual_terrain_conflict",
+            "message": f"检测到 {conflict_count} 个体素在 Studio 中被手动修改，已全部保留且未覆盖。",
+            "studioApplied": False,
+            "restoredViaSnapshot": False,
+            "restoredCount": restored_count,
+            "conflictCount": conflict_count,
+            "skippedUntouchedCount": skipped_untouched,
+            "conflicts": conflicts,
+            "conflictBounds": conflict_bounds,
+        }
+    if res.get("ok") is not True:
+        return {
+            "ok": False,
+            "opId": target["opId"],
+            "studioApplied": False,
+            "error": str(res.get("error") or "实机地形体素快照恢复失败，未修改本地记录状态。"),
+        }
+    # Post-undo readback verification
+    readback_verified = False
+    try:
+        rmin_i = [int(v) for v in t_min]
+        rmax_i = [int(v) for v in t_max]
+        vol = max(1, (rmax_i[0] - rmin_i[0]) // 4) * max(1, (rmax_i[1] - rmin_i[1]) // 4) * max(1, (rmax_i[2] - rmin_i[2]) // 4)
+        rb_res = await bridge.execute_luau(build_read_terrain_voxels_luau(rmin_i, rmax_i), studio_id=sid, timeout=12.0)
+        rb_ok, _ = _validate_terrain_voxel_snapshot(rb_res, rmin_i, rmax_i, vol)
+        readback_verified = bool(rb_ok)
+    except Exception:
+        readback_verified = False
+    final_status = "partially_undone" if conflict_count > 0 else "undone"
+    target["status"] = final_status
     target["undoneAt"] = int(time.time())
+    if conflict_count > 0:
+        target["conflictCount"] = conflict_count
+        target["conflicts"] = conflicts
+        if conflict_bounds:
+            target["conflictBounds"] = conflict_bounds
     self._save()
-    return {"ok": True, "opId": target["opId"], "status": "undone", "studioApplied": True, "restoredViaSnapshot": True}
+    return {
+        "ok": True,
+        "opId": target["opId"],
+        "status": final_status,
+        "studioApplied": True,
+        "restoredViaSnapshot": True,
+        "restoredCount": restored_count,
+        "conflictCount": conflict_count,
+        "skippedUntouchedCount": skipped_untouched,
+        "conflicts": conflicts,
+        "conflictBounds": conflict_bounds,
+        "readbackVerified": readback_verified,
+    }
 
 
 def _map_engine_validate_spatial_layout(
@@ -2151,6 +2701,7 @@ async def _map_engine_undo_batches(
                     b["undoneAt"] = int(time.time())
                     self._state.setdefault("redoStack", []).append(bid)
                     self._save()
+                    self._sync_creation_flow_lifecycle(removed_ids=list(b.get("objectIds") or []), batch_id=bid)
                     res = {"ok": True, "status": "undone", "batchId": bid, "offline": True}
             else:
                 res = {"ok": False, "status": "none", "batchId": bid}
@@ -2237,13 +2788,20 @@ async def _map_engine_redo_last_batch(self: MapEditorEngine, bridge: Any) -> dic
         committed = b.setdefault("committedObjects", {})
         for oid in oids:
             committed[oid] = objs_map[oid]
+        restored_oids = list(oids)
+    else:
+        restored_oids = [str(p["objectId"]) for p in placements]
     stack.pop()
     b["status"] = "committed" if (bridge is None or studio_applied) else "undone"
     b.pop("undoneAt", None)
     b.pop("removedIds", None)
     b.pop("preservedConflicts", None)
     self._save()
-    return {"ok": True, "batchId": bid, "status": "redone", "restoredCount": len(placements), "studioApplied": studio_applied}
+    if restored_oids and (bridge is None or studio_applied):
+        self._sync_creation_flow_lifecycle(restored_ids=restored_oids, batch_id=bid)
+    if self.on_redo and (bridge is None or studio_applied):
+        await self.on_redo({"ok": True, "batchId": bid, "status": "redone", "restoredIds": restored_oids})
+    return {"ok": True, "batchId": bid, "status": "redone", "restoredCount": len(placements), "restoredIds": restored_oids, "studioApplied": studio_applied}
 
 
 def _map_engine_handoff_context(self: MapEditorEngine, object_id: str) -> dict[str, Any]:

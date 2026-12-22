@@ -65,10 +65,21 @@ function fixtures() {
 }
 
 async function run() {
-  const browser = await chromium.launch({ headless: true, executablePath: process.env.HEADLESS_SHELL || undefined });
+  const timeoutMs = Number(process.env.NAV_TIMEOUT_MS) > 0 ? Number(process.env.NAV_TIMEOUT_MS) : 15000;
+  const launchArgs = [
+    '--use-gl=angle',
+    '--use-angle=swiftshader',
+    '--enable-unsafe-swiftshader',
+    '--ignore-gpu-blocklist',
+  ];
+  const browser = await chromium.launch({
+    headless: true,
+    executablePath: process.env.HEADLESS_SHELL || undefined,
+    args: launchArgs,
+  });
   try {
     const page = await browser.newPage({ offline: true, serviceWorkers: 'block', viewport: { width: 1440, height: 900 } });
-    page.setDefaultTimeout(5500);
+    page.setDefaultTimeout(timeoutMs);
     const errors = [];
     page.on('pageerror', err => { errors.push(err.message); console.error(err.stack); });
     await page.route('**/*', route => route.request().url() === 'https://fixture.invalid/'

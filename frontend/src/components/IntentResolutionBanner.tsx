@@ -1,11 +1,26 @@
 import React from "react";
 import { AlertTriangle, Check, RotateCcw, ShieldAlert, Sparkles, Target, X } from "lucide-react";
-import type { IntentResolution } from "../types";
+import type { IntentResolution, OperationReceipt } from "../types";
+
+export function canUndoIntentResolution(resolution: IntentResolution | null | undefined): boolean {
+  const receipt = resolution?.operationReceipt;
+  if (!receipt) return false;
+  if (receipt.status !== "committed") return false;
+  if (receipt.mutated !== true) return false;
+  const hasCheckpoint = Boolean(receipt.checkpointId && receipt.checkpointId.trim());
+  const hasToken = Boolean(receipt.undoToken && receipt.undoToken.trim());
+  return hasCheckpoint || hasToken;
+}
 
 export interface IntentResolutionBannerProps {
   resolution: IntentResolution | null | undefined;
   variant?: "chat" | "island";
-  onUndo?: () => void;
+  onUndo?: (receipt: OperationReceipt) => void;
+  onConfirmPending?: (
+    pendingOperationId: string,
+    decision: "confirm" | "preserve" | "cancel",
+    targets: string[]
+  ) => void;
   onOverrideProtection?: (targets: string[]) => void;
   onKeepProtected?: (targets: string[]) => void;
   onDismiss?: () => void;
@@ -15,6 +30,7 @@ export const IntentResolutionBanner: React.FC<IntentResolutionBannerProps> = ({
   resolution,
   variant = "chat",
   onUndo,
+  onConfirmPending,
   onOverrideProtection,
   onKeepProtected,
   onDismiss,
@@ -22,16 +38,44 @@ export const IntentResolutionBanner: React.FC<IntentResolutionBannerProps> = ({
   if (!resolution || !resolution.strategy) return null;
 
   const strategy = resolution.strategy;
+  const receipt = resolution.operationReceipt ?? null;
+  const receiptStatus = String(receipt?.status || "");
+  const pendingOpId = String(resolution.pendingOperationId || receipt?.pendingOperationId || "").trim();
   const conflicts = resolution.constraintConflicts || [];
   const conflictTargets = conflicts.map((c) => c.target).filter(Boolean);
   const extracted = resolution.extractedConstraints || [];
-  const isConflict = strategy === "confirm_constraint_conflict";
-  const isHighRisk = strategy === "confirm_high_risk";
+  const isConflict = strategy === "confirm_constraint_conflict" && !resolution.confirmedByUser;
+  const isHighRisk = strategy === "confirm_high_risk" && !resolution.confirmedByUser;
   const isClarify = strategy === "clarify_target";
   const isCreative = strategy === "execute_preview_with_assumption";
   const isLocalPreview = strategy === "execute_local_preview";
+  const isGatedPending =
+    (isConflict || isHighRisk) &&
+    receiptStatus !== "cancelled" &&
+    receiptStatus !== "failed" &&
+    receiptStatus !== "committed" &&
+    receiptStatus !== "executing";
+  const showUndo = !isConflict && !isHighRisk && !isClarify && Boolean(onUndo) && canUndoIntentResolution(resolution);
 
-  const tone = isConflict
+  const tone = receiptStatus === "cancelled"
+    ? {
+        bg: "rgba(148, 163, 184, 0.10)",
+        border: "rgba(148, 163, 184, 0.30)",
+        accent: "#cbd5e1",
+        badgeBg: "rgba(148, 163, 184, 0.18)",
+        label: "已取消",
+        icon: <X size={13} />,
+      }
+    : receiptStatus === "failed"
+    ? {
+        bg: "rgba(239, 68, 68, 0.10)",
+        border: "rgba(239, 68, 68, 0.32)",
+        accent: "#f87171",
+        badgeBg: "rgba(239, 68, 68, 0.18)",
+        label: "未完成 · 未修改",
+        icon: <AlertTriangle size={13} />,
+      }
+    : isConflict
     ? {
         bg: "rgba(245, 158, 11, 0.12)",
         border: "rgba(245, 158, 11, 0.38)",
@@ -64,7 +108,7 @@ export const IntentResolutionBanner: React.FC<IntentResolutionBannerProps> = ({
         border: "rgba(139, 92, 246, 0.34)",
         accent: "#a78bfa",
         badgeBg: "rgba(139, 92, 246, 0.2)",
-        label: "首版假设 · 可撤销",
+        label: showUndo ? "首版假设 · 可撤销" : "首版假设",
         icon: <Sparkles size={13} />,
       }
     : {
@@ -72,16 +116,33 @@ export const IntentResolutionBanner: React.FC<IntentResolutionBannerProps> = ({
         border: "rgba(34, 197, 94, 0.3)",
         accent: "#4ade80",
         badgeBg: "rgba(34, 197, 94, 0.18)",
-        label: isLocalPreview ? "本地预览 · 可撤销" : "检查点执行 · 可撤销",
+        label: isLocalPreview
+          ? showUndo ? "本地预览 · 可撤销" : "本地预览"
+          : showUndo ? "检查点执行 · 可撤销" : "检查点执行",
         icon: <Check size={13} />,
       };
 
   const compact = variant === "island";
 
+  const handleConfirm = (decision: "confirm" | "preserve" | "cancel") => {
+    if (pendingOpId && onConfirmPending) {
+      onConfirmPending(pendingOpId, decision, conflictTargets);
+      return;
+    }
+    if (decision === "confirm" && onOverrideProtection) {
+      onOverrideProtection(conflictTargets);
+    } else if (decision === "preserve" && onKeepProtected) {
+      onKeepProtected(conflictTargets);
+    } else if (decision === "cancel" && onDismiss) {
+      onDismiss();
+    }
+  };
+
   return (
     <div
       data-testid={`intent-banner-${variant}`}
       data-strategy={strategy}
+      data-receipt-status={receiptStatus || "none"}
       style={{
         display: "flex",
         flexDirection: "column",
@@ -153,14 +214,20 @@ export const IntentResolutionBanner: React.FC<IntentResolutionBannerProps> = ({
         </div>
       )}
 
+      {isGatedPending && !pendingOpId && !onOverrideProtection && !onKeepProtected && (
+        <div style={{ color: "var(--ink-3, #9ca3af)", fontSize: 11 }}>
+          待确认计划标识缺失，请重新发起请求。
+        </div>
+      )}
+
       <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-        {isConflict && (
+        {isGatedPending && isConflict && (
           <>
-            {onOverrideProtection && (
+            {((pendingOpId && onConfirmPending) || onOverrideProtection) && (
               <button
                 type="button"
                 data-testid="intent-btn-override"
-                onClick={() => onOverrideProtection(conflictTargets)}
+                onClick={() => handleConfirm("confirm")}
                 style={{
                   display: "inline-flex",
                   alignItems: "center",
@@ -178,11 +245,11 @@ export const IntentResolutionBanner: React.FC<IntentResolutionBannerProps> = ({
                 <Check size={11} /> 解除保护继续
               </button>
             )}
-            {onKeepProtected && (
+            {((pendingOpId && onConfirmPending) || onKeepProtected) && (
               <button
                 type="button"
                 data-testid="intent-btn-keep"
-                onClick={() => onKeepProtected(conflictTargets)}
+                onClick={() => handleConfirm("preserve")}
                 style={{
                   display: "inline-flex",
                   alignItems: "center",
@@ -200,14 +267,85 @@ export const IntentResolutionBanner: React.FC<IntentResolutionBannerProps> = ({
                 保留对象只改其他
               </button>
             )}
+            {((pendingOpId && onConfirmPending) || onDismiss) && (
+              <button
+                type="button"
+                data-testid="intent-btn-cancel"
+                onClick={() => handleConfirm("cancel")}
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 4,
+                  padding: "3px 9px",
+                  borderRadius: 6,
+                  border: "1px solid rgba(255, 255, 255, 0.14)",
+                  background: "transparent",
+                  color: "var(--ink-3, #9ca3af)",
+                  fontSize: 11,
+                  fontWeight: 500,
+                  cursor: "pointer",
+                }}
+              >
+                取消
+              </button>
+            )}
           </>
         )}
 
-        {!isConflict && !isClarify && resolution.reversible && onUndo && (
+        {isGatedPending && isHighRisk && (
+          <>
+            {pendingOpId && onConfirmPending && (
+              <button
+                type="button"
+                data-testid="intent-btn-confirm-high-risk"
+                onClick={() => handleConfirm("confirm")}
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 4,
+                  padding: "3px 9px",
+                  borderRadius: 6,
+                  border: "1px solid rgba(239, 68, 68, 0.55)",
+                  background: "rgba(239, 68, 68, 0.24)",
+                  color: "#fee2e2",
+                  fontSize: 11,
+                  fontWeight: 600,
+                  cursor: "pointer",
+                }}
+              >
+                <Check size={11} /> 确认继续执行
+              </button>
+            )}
+            {((pendingOpId && onConfirmPending) || onDismiss) && (
+              <button
+                type="button"
+                data-testid="intent-btn-cancel"
+                onClick={() => handleConfirm("cancel")}
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 4,
+                  padding: "3px 9px",
+                  borderRadius: 6,
+                  border: "1px solid rgba(255, 255, 255, 0.14)",
+                  background: "transparent",
+                  color: "var(--ink-3, #9ca3af)",
+                  fontSize: 11,
+                  fontWeight: 500,
+                  cursor: "pointer",
+                }}
+              >
+                取消
+              </button>
+            )}
+          </>
+        )}
+
+        {showUndo && receipt && (
           <button
             type="button"
             data-testid="intent-btn-undo"
-            onClick={onUndo}
+            onClick={() => onUndo?.(receipt)}
             style={{
               display: "inline-flex",
               alignItems: "center",

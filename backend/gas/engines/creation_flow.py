@@ -75,7 +75,20 @@ class CreationFlowManager:
         self.data_dir = Path(data_dir)
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.state_path = self.data_dir / "creation_flows.json"
+        self._state_sig: tuple[int, int] = (0, 0)
         self._state: Dict[str, Any] = self._load()
+
+    def _file_sig(self) -> tuple[int, int]:
+        try:
+            st = self.state_path.stat()
+            return (int(st.st_mtime_ns), int(st.st_size))
+        except OSError:
+            return (0, 0)
+
+    def _reload_if_changed(self) -> None:
+        sig = self._file_sig()
+        if sig != (0, 0) and sig != self._state_sig:
+            self._state = self._load()
 
     def _load(self) -> Dict[str, Any]:
         if self.state_path.is_file():
@@ -87,22 +100,104 @@ class CreationFlowManager:
                     raw.setdefault("draftToAsset", {})
                     raw.setdefault("draftToMapObjects", {})
                     raw.setdefault("mapObjectToDraft", {})
+                    raw.setdefault("instanceRefs", {})
+                    self._state_sig = self._file_sig()
                     return raw
             except Exception:
                 pass
+        self._state_sig = (0, 0)
         return {
             "activeFlowId": "",
             "flows": {},
             "draftToAsset": {},
             "draftToMapObjects": {},
             "mapObjectToDraft": {},
+            "instanceRefs": {},
         }
 
     def _save(self) -> None:
-        self.state_path.write_text(
+        tmp = self.state_path.with_suffix(self.state_path.suffix + ".tmp")
+        tmp.write_text(
             json.dumps(self._state, ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
+        tmp.replace(self.state_path)
+        self._state_sig = self._file_sig()
+
+    def mark_instances_status(
+        self,
+        object_ids: List[str],
+        status: str,
+        *,
+        batch_id: str = "",
+    ) -> int:
+        """Update lifecycle status (active / removed / restored) on instanceRefs without deleting history."""
+        if status not in ("active", "removed", "restored"):
+            raise ValueError(f"invalid instanceRef status: {status!r}")
+        self._reload_if_changed()
+        irefs = self._state.setdefault("instanceRefs", {})
+        changed = 0
+        now_s = _now_iso()
+        for raw_oid in object_ids or []:
+            oid = str(raw_oid or "").strip()
+            if not oid:
+                continue
+            ref = irefs.get(oid)
+            if not isinstance(ref, dict):
+                draft_id = str((self._state.get("mapObjectToDraft") or {}).get(oid) or "")
+                if not draft_id:
+                    continue
+                ref = {"objectId": oid, "draftId": draft_id}
+                irefs[oid] = ref
+            ref["status"] = status
+            ref["statusUpdatedAt"] = now_s
+            if batch_id:
+                ref["lastBatchId"] = str(batch_id)
+            changed += 1
+        if changed:
+            self._save()
+        return changed
+
+    def get_active_object_ids(
+        self,
+        draft_id: str = "",
+        object_ids: Optional[List[str]] = None,
+    ) -> List[str]:
+        """Return only object IDs whose lifecycle status is active or restored (excludes removed)."""
+        self._reload_if_changed()
+        irefs = self._state.get("instanceRefs") or {}
+        if object_ids is not None:
+            candidates = list(object_ids)
+        elif draft_id:
+            candidates = list((self._state.get("draftToMapObjects") or {}).get(draft_id) or [])
+        else:
+            candidates = list(irefs.keys())
+        out: List[str] = []
+        for raw_oid in candidates:
+            oid = str(raw_oid or "").strip()
+            if not oid:
+                continue
+            ref = irefs.get(oid)
+            if isinstance(ref, dict) and ref.get("status") == "removed":
+                continue
+            if oid not in out:
+                out.append(oid)
+        return out
+
+    def active_instance_refs(self, draft_id: str = "") -> Dict[str, Dict[str, Any]]:
+        """Return deep copy of active/restored instanceRefs (optionally scoped to a draftId)."""
+        self._reload_if_changed()
+        irefs = self._state.get("instanceRefs") or {}
+        out: Dict[str, Dict[str, Any]] = {}
+        for oid, ref in irefs.items():
+            if not isinstance(ref, dict):
+                continue
+            if ref.get("status") == "removed":
+                continue
+            if draft_id and str(ref.get("draftId") or "") != draft_id:
+                continue
+            out[oid] = copy.deepcopy(ref)
+        return out
 
     def get_catalog(self) -> Dict[str, Any]:
         return {
@@ -174,6 +269,7 @@ class CreationFlowManager:
         return {"ok": True, "flow": copy.deepcopy(flow)}
 
     def get_state(self, flow_id: str = "") -> Dict[str, Any]:
+        self._reload_if_changed()
         flows = self._state.get("flows") or {}
         fid = str(flow_id or self._state.get("activeFlowId") or "")
         active = copy.deepcopy(flows.get(fid)) if fid in flows else None
@@ -192,6 +288,7 @@ class CreationFlowManager:
                 "draftToAsset": copy.deepcopy(self._state.get("draftToAsset") or {}),
                 "draftToMapObjects": copy.deepcopy(self._state.get("draftToMapObjects") or {}),
                 "mapObjectToDraft": copy.deepcopy(self._state.get("mapObjectToDraft") or {}),
+                "instanceRefs": copy.deepcopy(self._state.get("instanceRefs") or {}),
             },
         }
 
@@ -243,11 +340,25 @@ class CreationFlowManager:
         seed: int = 42,
         layer: str = "default",
         recipe: Optional[Dict[str, Any]] = None,
+        draft_version_id: str = "",
     ) -> Dict[str, Any]:
         """Promote a standalone modeling draft into the shared Asset Library and place/scatter it on the map."""
+        self._reload_if_changed()
         draft = asset_wb.get_draft(draft_id)
         if not draft:
             return {"ok": False, "error": f"draft not found: {draft_id}"}
+
+        current_draft_ver = str(draft.get("versionId") or "").strip()
+        expected_draft_ver = str(draft_version_id or "").strip()
+        if expected_draft_ver and current_draft_ver and expected_draft_ver != current_draft_ver:
+            return {
+                "ok": False,
+                "error": "stale_draft_version",
+                "message": f"草稿版本已过期（提交 {expected_draft_ver}，当前 {current_draft_ver}），请刷新预览后再注册/投放。",
+                "draftId": draft_id,
+                "expectedDraftVersionId": expected_draft_ver,
+                "currentDraftVersionId": current_draft_ver,
+            }
 
         asset_id = f"wb_{draft_id}"
         merged_recipe = copy.deepcopy(recipe or draft.get("treeRecipe") or {})
@@ -259,6 +370,8 @@ class CreationFlowManager:
             "category": draft.get("category") or "props",
             "source": "asset_workbench",
             "draftId": draft_id,
+            "draftVersionId": current_draft_ver,
+            "versionId": current_draft_ver,
             "proceduralType": draft.get("proceduralType") or "",
             "dimensions": copy.deepcopy(draft.get("dimensions") or [2.0, 2.0, 2.0]),
             "footprint": copy.deepcopy(draft.get("dimensions") or [2.0, 2.0, 2.0]),
@@ -276,6 +389,8 @@ class CreationFlowManager:
             "seed": effective_seed,
         }
         registered = map_editor.library.register_asset(asset_record)
+        reg_asset = (registered.get("asset") if isinstance(registered, dict) else None) or {}
+        immutable_asset_ver = str(reg_asset.get("assetVersionId") or reg_asset.get("versionId") or f"av_{asset_id}_v1")
         self._state.setdefault("draftToAsset", {})[draft_id] = asset_id
 
         mode_norm = str(mode or "place").strip().lower()
@@ -379,11 +494,12 @@ class CreationFlowManager:
                 placed_ids.append(oid)
                 map_result = {"ok": True, "mode": "offline_place", "objectId": oid, "pos": [float(x) for x in pos]}
 
-        # Record bidirectional links + full instanceRefs with studio/version identity
+        # Record bidirectional links + full instanceRefs with studio/version/lifecycle identity
         bound_studio_id = str((map_result.get("batch") or {}).get("studioId") or map_result.get("studioId") or "")
         d2m = self._state.setdefault("draftToMapObjects", {}).setdefault(draft_id, [])
         m2d = self._state.setdefault("mapObjectToDraft", {})
         irefs = self._state.setdefault("instanceRefs", {})
+        now_s = _now_iso()
         for oid in placed_ids:
             if oid not in d2m:
                 d2m.append(oid)
@@ -391,10 +507,13 @@ class CreationFlowManager:
             irefs[oid] = {
                 "objectId": oid,
                 "draftId": draft_id,
+                "draftVersionId": current_draft_ver,
                 "assetId": asset_id,
-                "assetVersionId": str(draft.get("versionId") or ""),
+                "assetVersionId": immutable_asset_ver,
                 "studioId": bound_studio_id,
                 "projectId": str((map_result.get("batch") or {}).get("meta", {}).get("projectId") or ""),
+                "status": "active",
+                "statusUpdatedAt": now_s,
             }
 
         flow = self._ensure_active_flow("standalone_prop_asset")
@@ -409,17 +528,21 @@ class CreationFlowManager:
             "action": "promote_to_map",
             "mode": mode_norm,
             "draftId": draft_id,
+            "draftVersionId": current_draft_ver,
             "assetId": asset_id,
+            "assetVersionId": immutable_asset_ver,
             "placedCount": len(placed_ids),
-            "at": _now_iso(),
+            "at": now_s,
         })
-        flow["updatedAt"] = _now_iso()
+        flow["updatedAt"] = now_s
         self._save()
 
         return {
             "ok": bool(map_result.get("ok", True)),
             "draftId": draft_id,
+            "draftVersionId": current_draft_ver,
             "assetId": asset_id,
+            "assetVersionId": immutable_asset_ver,
             "registeredAsset": registered,
             "placedObjectIds": placed_ids,
             "mapResult": map_result,
@@ -434,6 +557,7 @@ class CreationFlowManager:
         asset_wb: Any,
     ) -> Dict[str, Any]:
         """Pull an existing placed map object into the modeling workbench for lossless refinement."""
+        self._reload_if_changed()
         snap = map_editor.snapshot_state()
         raw_state = getattr(map_editor, "_state", {}) or {}
         objs = dict(snap.get("objects") or raw_state.get("objects") or {})
@@ -523,19 +647,52 @@ class CreationFlowManager:
         bridge: Any = None,
         scope: str = "single",
         target_object_ids: Optional[List[str]] = None,
+        draft_version_id: str = "",
+        expected_studio_id: str = "",
+        expected_project_id: str = "",
     ) -> Dict[str, Any]:
-        """Write a refined workbench draft back to its linked map instance(s) in-place, honoring locks."""
+        """Write a refined workbench draft back to its linked active map instance(s) in-place, honoring locks."""
+        from .asset_vfx_workbench import validate_studio_target_refs
+
+        self._reload_if_changed()
         draft = asset_wb.get_draft(draft_id)
         if not draft:
             return {"ok": False, "error": f"draft not found: {draft_id}"}
 
-        linked = list(target_object_ids or self._state.get("draftToMapObjects", {}).get(draft_id) or [])
+        current_draft_ver = str(draft.get("versionId") or "").strip()
+        expected_draft_ver = str(draft_version_id or "").strip()
+        if expected_draft_ver and current_draft_ver and expected_draft_ver != current_draft_ver:
+            return {
+                "ok": False,
+                "error": "stale_draft_version",
+                "message": f"草稿版本已过期（提交 {expected_draft_ver}，当前 {current_draft_ver}），请刷新后再写回。",
+                "draftId": draft_id,
+                "expectedDraftVersionId": expected_draft_ver,
+                "currentDraftVersionId": current_draft_ver,
+            }
+
+        irefs = self._state.get("instanceRefs") or {}
+        if target_object_ids:
+            linked = list(target_object_ids)
+            removed_targets = [
+                oid for oid in linked
+                if isinstance(irefs.get(oid), dict) and irefs[oid].get("status") == "removed"
+            ]
+            if removed_targets:
+                return {
+                    "ok": False,
+                    "error": "target_instance_removed",
+                    "removedObjectIds": removed_targets,
+                    "message": "目标地图物件已被撤回移除，无法写回。",
+                }
+        else:
+            linked = self.get_active_object_ids(draft_id=draft_id)
         if not linked and isinstance(draft.get("loadedTarget"), dict):
             lt_oid = str(draft["loadedTarget"].get("objectId") or "")
-            if lt_oid:
+            if lt_oid and not (isinstance(irefs.get(lt_oid), dict) and irefs[lt_oid].get("status") == "removed"):
                 linked = [lt_oid]
         if not linked:
-            return {"ok": False, "error": f"no linked map objects for draft: {draft_id}"}
+            return {"ok": False, "error": f"no active linked map objects for draft: {draft_id}"}
 
         # Respect map object lock protection (both lockedObjects registry and object flag)
         snap = map_editor.snapshot_state()
@@ -565,23 +722,23 @@ class CreationFlowManager:
         targets = linked[:1] if wb_scope == "instance_only" else linked
 
         if bridge is not None:
-            # Guard against cross-project copy writeback (same objectId in Studio B copied from A)
-            irefs = self._state.get("instanceRefs") or {}
-            studios = await bridge.list_studios(poll_attempts=1, poll_delay=0.06)
-            live_sid = str(studios[0]["id"]) if len(studios) == 1 else ""
-            if not live_sid:
-                return {"ok": False, "error": "请先连接唯一的 Studio。", "targetObjectIds": targets}
-            for oid in targets:
-                ref = irefs.get(oid) or {}
-                expected_sid = str(ref.get("studioId") or "")
-                if expected_sid and expected_sid != live_sid:
-                    return {
-                        "ok": False,
-                        "error": f"物件 {oid} 属于工程 {expected_sid}，当前连接工程为 {live_sid}，已阻止跨工程写回。",
-                        "targetObjectIds": targets,
-                        "expectedStudioId": expected_sid,
-                        "liveStudioId": live_sid,
-                    }
+            guard = await validate_studio_target_refs(
+                targets,
+                bridge=bridge,
+                instance_refs=irefs,
+                expected_studio_id=expected_studio_id,
+                expected_project_id=expected_project_id,
+            )
+            if not guard.get("ok"):
+                return {
+                    "ok": False,
+                    "error": guard.get("message") or guard.get("error"),
+                    "errorCode": guard.get("error"),
+                    "targetObjectIds": targets,
+                    "expectedStudioId": guard.get("expectedStudioId"),
+                    "liveStudioId": guard.get("liveStudioId"),
+                }
+            live_sid = str(guard["liveStudioId"])
             res = await asset_wb.replace_in_place(
                 bridge,
                 target_object_ids=targets,
@@ -600,7 +757,7 @@ class CreationFlowManager:
                     cur["name"] = draft.get("name") or cur.get("name")
                     cur["colorHex"] = draft.get("colorHex") or cur.get("colorHex")
                     cur["draftId"] = draft_id
-                    cur["draftVersionId"] = draft.get("versionId") or ""
+                    cur["draftVersionId"] = current_draft_ver
                     cur["updatedAt"] = _now_iso()
                     updated.append(oid)
             map_editor._save()
@@ -624,6 +781,7 @@ class CreationFlowManager:
         flow["history"].append({
             "action": "writeback_to_map",
             "draftId": draft_id,
+            "draftVersionId": current_draft_ver,
             "scope": wb_scope,
             "targetObjectIds": targets,
             "at": _now_iso(),
@@ -634,6 +792,7 @@ class CreationFlowManager:
         return {
             "ok": bool(res.get("ok", True)),
             "draftId": draft_id,
+            "draftVersionId": current_draft_ver,
             "scope": wb_scope,
             "targetObjectIds": targets,
             "result": res,
@@ -651,8 +810,13 @@ class CreationFlowManager:
         asset_wb: Any,
         map_editor: Any,
         bridge: Any = None,
+        expected_studio_id: str = "",
+        expected_project_id: str = "",
     ) -> Dict[str, Any]:
-        """Attach a VFX preset to a draft's socket and optionally sync it to linked map instances."""
+        """Attach a VFX preset to a draft's socket and optionally sync it to active linked map instances."""
+        from .asset_vfx_workbench import validate_studio_target_refs
+
+        self._reload_if_changed()
         draft = asset_wb.get_draft(draft_id)
         if not draft:
             return {"ok": False, "error": f"draft not found: {draft_id}"}
@@ -660,7 +824,42 @@ class CreationFlowManager:
         if not preset:
             return {"ok": False, "error": f"vfx preset not found: {vfx_id}"}
 
-        # Ensure socket exists on draft
+        # Resolve active targets ONLY (skip removed refs from undo)
+        all_linked = list(self._state.get("draftToMapObjects", {}).get(draft_id) or [])
+        irefs = self._state.get("instanceRefs") or {}
+        linked_oids = self.get_active_object_ids(draft_id=draft_id, object_ids=all_linked)
+        skipped_inactive = [oid for oid in all_linked if oid not in linked_oids]
+
+        # Validate ALL target instanceRefs project ownership BEFORE mutating draft or writing to Studio
+        locked_sid = str(expected_studio_id or "").strip()
+        if propagate_to_map and bridge is not None and linked_oids:
+            guard = await validate_studio_target_refs(
+                linked_oids,
+                bridge=bridge,
+                instance_refs=irefs,
+                expected_studio_id=locked_sid,
+                expected_project_id=expected_project_id,
+            )
+            if not guard.get("ok"):
+                return {
+                    "ok": False,
+                    "studioApplied": False,
+                    "status": "blocked_cross_project",
+                    "error": guard.get("message") or guard.get("error"),
+                    "errorCode": guard.get("error"),
+                    "expectedStudioId": guard.get("expectedStudioId"),
+                    "liveStudioId": guard.get("liveStudioId"),
+                    "vfxId": vfx_id,
+                    "draftId": draft_id,
+                    "socketName": socket_name,
+                    "targetObjectIds": linked_oids,
+                    "syncedMapObjectIds": [],
+                    "plannedMapObjectIds": [],
+                    "skippedInactiveObjectIds": skipped_inactive,
+                }
+            locked_sid = str(guard["expectedStudioId"])
+
+        # Ensure socket exists on draft (only after target validation passed)
         sockets = list(draft.get("vfxSockets") or [])
         if not any(str(s.get("name") or "") == socket_name for s in sockets):
             sockets.append({"name": socket_name, "offset": [0.0, 1.0, 0.0], "attachedVfxId": vfx_id})
@@ -672,13 +871,20 @@ class CreationFlowManager:
         if not res_cfg.get("ok"):
             return res_cfg
 
-        linked_oids = list(self._state.get("draftToMapObjects", {}).get(draft_id) or [])
         synced_oids: List[str] = []
         planned_oids: List[str] = []
         batch_res: Dict[str, Any] = {"ok": True, "studioApplied": False, "results": []}
         if propagate_to_map and linked_oids:
             targets = [{"objectId": oid, "socketName": socket_name} for oid in linked_oids]
-            batch_res = await vfx_wb.batch_attach_vfx(vfx_id, targets, studio=bridge, library=map_editor.library)
+            batch_res = await vfx_wb.batch_attach_vfx(
+                vfx_id,
+                targets,
+                studio=bridge,
+                library=map_editor.library,
+                expected_studio_id=locked_sid,
+                expected_project_id=expected_project_id,
+                instance_refs=irefs,
+            )
             for item in batch_res.get("results") or []:
                 oid = str(item.get("objectId") or "")
                 if not oid or not item.get("ok"):
@@ -700,13 +906,14 @@ class CreationFlowManager:
             "socketName": socket_name,
             "syncedMapObjects": synced_oids,
             "plannedMapObjects": planned_oids,
+            "skippedInactiveObjects": skipped_inactive,
             "studioApplied": bool(batch_res.get("studioApplied", False)),
             "at": _now_iso(),
         })
         flow["updatedAt"] = _now_iso()
         self._save()
 
-        return {
+        out: Dict[str, Any] = {
             "ok": bool(batch_res.get("ok", True)),
             "studioApplied": bool(batch_res.get("studioApplied", False)),
             "vfxId": vfx_id,
@@ -714,9 +921,14 @@ class CreationFlowManager:
             "socketName": socket_name,
             "syncedMapObjectIds": synced_oids,
             "plannedMapObjectIds": planned_oids,
+            "skippedInactiveObjectIds": skipped_inactive,
             "batchResult": batch_res,
             "flowId": flow["flowId"],
         }
+        if not out["ok"] and batch_res.get("error"):
+            out["error"] = batch_res["error"]
+            out["errorCode"] = batch_res.get("errorCode")
+        return out
 
 
 def link_placed_map_objects(
@@ -726,13 +938,17 @@ def link_placed_map_objects(
     *,
     project_id: str = "",
 ) -> int:
-    """Shared helper linking placed/scattered map objects back to their source draft & studio identity."""
+    """Shared helper linking placed/scattered map objects back to their source draft, version & studio identity."""
     if not isinstance(result, dict) or not result.get("ok"):
         return 0
+    creation_flow._reload_if_changed()
     batch = result.get("batch") or {}
     bound_studio_id = str(batch.get("studioId") or result.get("studioId") or "")
-    bound_project_id = str(project_id or (batch.get("meta") or {}).get("projectId") or "")
+    batch_meta = batch.get("meta") or {}
+    bound_project_id = str(project_id or batch_meta.get("projectId") or "")
+    plan_versions = batch_meta.get("assetVersions") if isinstance(batch_meta.get("assetVersions"), dict) else {}
     linked_count = 0
+    now_s = _now_iso()
     for obj in (result.get("objects") or []):
         if not isinstance(obj, dict):
             continue
@@ -745,6 +961,14 @@ def link_placed_map_objects(
             continue
         draft_id = str(lib_asset.get("draftId") or (lib_asset.get("metadata") or {}).get("draftId") or "")
         if draft_id:
+            av_id = str(
+                obj.get("assetVersionId")
+                or plan_versions.get(aid)
+                or lib_asset.get("assetVersionId")
+                or lib_asset.get("versionId")
+                or f"av_{aid}_v1"
+            )
+            draft_ver = str(lib_asset.get("draftVersionId") or "")
             d_list = creation_flow._state.setdefault("draftToMapObjects", {}).setdefault(draft_id, [])
             if oid not in d_list:
                 d_list.append(oid)
@@ -752,10 +976,13 @@ def link_placed_map_objects(
             creation_flow._state.setdefault("instanceRefs", {})[oid] = {
                 "objectId": oid,
                 "draftId": draft_id,
+                "draftVersionId": draft_ver,
                 "assetId": aid,
-                "assetVersionId": str(lib_asset.get("versionId") or ""),
+                "assetVersionId": av_id,
                 "studioId": bound_studio_id,
                 "projectId": bound_project_id,
+                "status": "active",
+                "statusUpdatedAt": now_s,
             }
             linked_count += 1
     if linked_count:

@@ -13,7 +13,15 @@ Design principles:
 
 from __future__ import annotations
 
+import hashlib
+import json
+import os
 import re
+import threading
+import time
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 # Negative / preservation constraint extraction patterns
@@ -507,4 +515,385 @@ def build_intent_turn_block(resolution: dict[str, Any] | None) -> str:
     ):
         lines.append(f"- 建议开场口径: {spoken_plan}")
     return "\n".join(lines)
+
+
+# -----------------------------------------------------------------------------
+# P0-01: Turn-scoped OperationReceipt Contract
+# -----------------------------------------------------------------------------
+
+_VALID_RECEIPT_STATUSES = frozenset(
+    {
+        "executing",
+        "awaiting_confirmation",
+        "needs_clarification",
+        "committed",
+        "cancelled",
+        "failed",
+        "no_op",
+    }
+)
+
+
+def build_operation_receipt(
+    *,
+    project_id: str,
+    session_id: str,
+    status: str,
+    mutated: bool = False,
+    operation_id: str | None = None,
+    turn_id: str | None = None,
+    checkpoint_id: str | None = None,
+    undo_token: str | None = None,
+    undo_kind: str | None = None,
+    pending_operation_id: str | None = None,
+    reason: str = "",
+) -> dict[str, Any]:
+    """Construct a strict turn-scoped OperationReceipt.
+
+    Invariants:
+    - Undo handles (`checkpointId`, `undoToken`) are ONLY emitted when
+      `status == "committed"` AND `mutated is True`.
+    - Gated, clarified, cancelled, failed, executing, or non-mutating turns
+      NEVER expose an undo handle even if an earlier turn had a checkpoint.
+    """
+    norm_status = str(status or "failed").strip().lower()
+    if norm_status not in _VALID_RECEIPT_STATUSES:
+        norm_status = "failed"
+    op_id = str(operation_id or f"op_{uuid.uuid4().hex[:16]}").strip()
+    t_id = str(turn_id or f"turn_{uuid.uuid4().hex[:12]}").strip()
+    p_id = str(project_id or "").strip()
+    s_id = str(session_id or "").strip()
+
+    is_undoable = norm_status == "committed" and bool(mutated)
+    eff_cp = str(checkpoint_id or "").strip() if is_undoable else ""
+    eff_kind = str(undo_kind or "").strip() if is_undoable else "none"
+    if is_undoable:
+        if eff_cp and not eff_kind:
+            eff_kind = "checkpoint"
+        elif not eff_kind:
+            eff_kind = "none"
+        eff_token = str(undo_token or "").strip()
+        if not eff_token and (eff_cp or eff_kind == "workbench_undo"):
+            eff_token = f"undo:{op_id}:{t_id}:{eff_cp or 'wb'}"
+        if not eff_cp and eff_kind != "workbench_undo":
+            eff_token = ""
+            eff_kind = "none"
+    else:
+        eff_cp = ""
+        eff_token = ""
+        eff_kind = "none"
+
+    return {
+        "operationId": op_id,
+        "turnId": t_id,
+        "projectId": p_id,
+        "sessionId": s_id,
+        "status": norm_status,
+        "mutated": bool(mutated) if norm_status == "committed" else False,
+        "checkpointId": eff_cp or None,
+        "undoToken": eff_token or None,
+        "undoKind": eff_kind,
+        "pendingOperationId": str(pending_operation_id or "").strip() or None,
+        "reason": str(reason or "").strip(),
+        "createdAt": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+def can_undo_receipt(receipt: dict[str, Any] | None) -> bool:
+    """Return True iff the receipt permits turn-level undo."""
+    if not isinstance(receipt, dict):
+        return False
+    if receipt.get("status") != "committed" or receipt.get("mutated") is not True:
+        return False
+    cp = str(receipt.get("checkpointId") or "").strip()
+    tok = str(receipt.get("undoToken") or "").strip()
+    return bool(cp or tok)
+
+
+# -----------------------------------------------------------------------------
+# P1-04: Server-side Resumable Pending Confirmation Store
+# -----------------------------------------------------------------------------
+
+
+def compute_confirmation_fingerprint(
+    *,
+    project_id: str,
+    session_id: str,
+    strategy: str,
+    original_message: str,
+    pick_ids: list[str] | None = None,
+    focused_part_paths: list[str] | None = None,
+    mentioned_files: list[str] | None = None,
+    conflict_targets: list[str] | None = None,
+    must_preserve: list[str] | None = None,
+    locked_objects: list[str] | None = None,
+    target_version: str = "",
+) -> str:
+    """Compute a deterministic fingerprint binding a confirmation to its exact context."""
+    payload = {
+        "projectId": str(project_id or "").strip(),
+        "sessionId": str(session_id or "").strip(),
+        "strategy": str(strategy or "").strip(),
+        "originalMessage": str(original_message or "").strip(),
+        "pickIds": [str(x).strip() for x in (pick_ids or []) if str(x).strip()],
+        "focusedPartPaths": [str(x).strip() for x in (focused_part_paths or []) if str(x).strip()],
+        "mentionedFiles": [str(x).strip() for x in (mentioned_files or []) if str(x).strip()],
+        "conflictTargets": sorted({str(x).strip().lower() for x in (conflict_targets or []) if str(x).strip()}),
+        "mustPreserve": sorted({str(x).strip().lower() for x in (must_preserve or []) if str(x).strip()}),
+        "lockedObjects": sorted({str(x).strip().lower() for x in (locked_objects or []) if str(x).strip()}),
+        "targetVersion": str(target_version or "").strip(),
+    }
+    raw = json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+_CONFIRM_ERROR_MESSAGES = {
+    "pending_operation_not_found": "未找到对应的待确认计划，请重新发起请求。",
+    "confirmation_already_used": "该确认已使用过，请勿重复提交。",
+    "confirmation_already_cancelled": "该待确认操作已取消，请重新发起请求。",
+    "confirmation_expired": "待确认操作已过期，请重新发起请求。",
+    "confirmation_project_mismatch": "当前项目与待确认计划所属项目不一致，已拒绝执行。",
+    "confirmation_session_mismatch": "当前会话与待确认计划所属会话不一致，已拒绝执行。",
+    "confirmation_stale_target_changed": "目标对象、保护规则或场景版本已变化，旧确认已失效，请重新发起请求。",
+    "invalid_confirmation_decision": "不支持的确认决策类型。",
+}
+
+
+class PendingOperationStore:
+    """Thread-safe, TTL-enforced, single-use store for gated confirmation plans.
+
+    Optionally persists plans atomically to a JSON file so confirmations remain
+    inspectable across restarts while expired/consumed entries are pruned.
+    """
+
+    DEFAULT_TTL_SEC = 600.0
+    MAX_RECORDS = 200
+
+    def __init__(self, store_path: Path | str | None = None, *, ttl_sec: float = DEFAULT_TTL_SEC) -> None:
+        self._path = Path(store_path) if store_path else None
+        self._ttl_sec = max(1.0, float(ttl_sec))
+        self._lock = threading.RLock()
+        self._records: dict[str, dict[str, Any]] = {}
+        self._load()
+
+    def _load(self) -> None:
+        if not self._path or not self._path.is_file():
+            return
+        try:
+            data = json.loads(self._path.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and isinstance(data.get("records"), dict):
+                self._records = {
+                    str(k): dict(v)
+                    for k, v in data["records"].items()
+                    if isinstance(v, dict)
+                }
+        except Exception:
+            self._records = {}
+
+    def _save(self) -> None:
+        if not self._path:
+            return
+        try:
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self._path.with_suffix(self._path.suffix + f".{os.getpid()}.{threading.get_ident()}.tmp")
+            payload = {"version": 1, "records": self._records}
+            tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(tmp, self._path)
+        except Exception:
+            pass
+
+    def _prune_locked(self, now: float) -> None:
+        # Mark expired pending entries so replay/late confirm reports expiry clearly up to retention window
+        drop_before = now - max(self._ttl_sec * 4.0, 3600.0)
+        to_delete: list[str] = []
+        for key, rec in self._records.items():
+            if rec.get("status") == "pending" and float(rec.get("expiresAt") or 0.0) < now:
+                rec["status"] = "expired"
+                rec["resolvedAt"] = rec.get("resolvedAt") or now
+            if rec.get("status") != "pending" and float(rec.get("resolvedAt") or rec.get("createdAt") or 0.0) < drop_before:
+                to_delete.append(key)
+        for key in to_delete:
+            self._records.pop(key, None)
+        if len(self._records) > self.MAX_RECORDS:
+            ordered = sorted(
+                self._records.items(),
+                key=lambda kv: float(kv[1].get("createdAt") or 0.0),
+            )
+            for key, _ in ordered[: len(self._records) - self.MAX_RECORDS]:
+                self._records.pop(key, None)
+
+    def create(
+        self,
+        *,
+        project_id: str,
+        session_id: str,
+        strategy: str,
+        original_message: str,
+        intent_resolution: dict[str, Any],
+        operation_id: str | None = None,
+        turn_id: str | None = None,
+        pick_ids: list[str] | None = None,
+        focused_part_paths: list[str] | None = None,
+        mentioned_files: list[str] | None = None,
+        mode: str = "agent",
+        speed: str | None = None,
+        workflow_domain: str | None = None,
+        feature_build: dict[str, Any] | None = None,
+        provider: str | None = None,
+        model: str | None = None,
+        effort: str | None = None,
+        must_preserve: list[str] | None = None,
+        locked_objects: list[str] | None = None,
+        target_version: str = "",
+        ttl_sec: float | None = None,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        ts = time.time() if now is None else float(now)
+        ttl = self._ttl_sec if ttl_sec is None else max(0.01, float(ttl_sec))
+        pend_id = f"pend_{uuid.uuid4().hex[:16]}"
+        op_id = str(operation_id or f"op_{uuid.uuid4().hex[:16]}").strip()
+        t_id = str(turn_id or f"turn_{uuid.uuid4().hex[:12]}").strip()
+        conflicts = intent_resolution.get("constraintConflicts") or []
+        conflict_targets = [str(c.get("target") or "").strip() for c in conflicts if isinstance(c, dict) and str(c.get("target") or "").strip()]
+        p_ids = [str(x).strip() for x in (pick_ids or []) if str(x).strip()]
+        f_parts = [str(x).strip() for x in (focused_part_paths or []) if str(x).strip()]
+        m_files = [str(x).strip() for x in (mentioned_files or []) if str(x).strip()]
+        m_preserve = [str(x).strip() for x in (must_preserve or []) if str(x).strip()]
+        l_objs = [str(x).strip() for x in (locked_objects or []) if str(x).strip()]
+        fp = compute_confirmation_fingerprint(
+            project_id=project_id,
+            session_id=session_id,
+            strategy=strategy,
+            original_message=original_message,
+            pick_ids=p_ids,
+            focused_part_paths=f_parts,
+            mentioned_files=m_files,
+            conflict_targets=conflict_targets,
+            must_preserve=m_preserve,
+            locked_objects=l_objs,
+            target_version=target_version,
+        )
+        record: dict[str, Any] = {
+            "pendingOperationId": pend_id,
+            "operationId": op_id,
+            "turnId": t_id,
+            "projectId": str(project_id or "").strip(),
+            "sessionId": str(session_id or "").strip(),
+            "strategy": str(strategy or "").strip(),
+            "originalMessage": str(original_message or "").strip(),
+            "pickIds": p_ids,
+            "focusedPartPaths": f_parts,
+            "mentionedFiles": m_files,
+            "mode": str(mode or "agent"),
+            "speed": speed,
+            "workflowDomain": workflow_domain,
+            "featureBuild": dict(feature_build) if isinstance(feature_build, dict) else None,
+            "provider": provider,
+            "model": model,
+            "effort": effort,
+            "conflictTargets": conflict_targets,
+            "mustPreserve": m_preserve,
+            "lockedObjects": l_objs,
+            "extractedConstraints": list(intent_resolution.get("extractedConstraints") or []),
+            "intentResolution": dict(intent_resolution),
+            "targetVersion": str(target_version or "").strip(),
+            "fingerprint": fp,
+            "status": "pending",
+            "decision": None,
+            "createdAt": ts,
+            "expiresAt": ts + ttl,
+            "resolvedAt": None,
+        }
+        with self._lock:
+            self._prune_locked(ts)
+            self._records[pend_id] = record
+            self._save()
+        return dict(record)
+
+    def get(self, pending_operation_id: str) -> dict[str, Any] | None:
+        key = str(pending_operation_id or "").strip()
+        if not key:
+            return None
+        with self._lock:
+            rec = self._records.get(key)
+            return dict(rec) if rec is not None else None
+
+    def consume(
+        self,
+        pending_operation_id: str,
+        *,
+        decision: str,
+        project_id: str | None = None,
+        session_id: str | None = None,
+        current_must_preserve: list[str] | None = None,
+        current_locked_objects: list[str] | None = None,
+        current_target_version: str | None = None,
+        now: float | None = None,
+    ) -> tuple[dict[str, Any] | None, str | None, str]:
+        """Atomically validate and consume a pending confirmation plan (single-use).
+
+        Returns `(plan_copy, error_code, human_message)`.
+        """
+        key = str(pending_operation_id or "").strip()
+        norm_decision = str(decision or "").strip().lower()
+        if norm_decision not in ("confirm", "preserve", "cancel"):
+            return None, "invalid_confirmation_decision", _CONFIRM_ERROR_MESSAGES["invalid_confirmation_decision"]
+        ts = time.time() if now is None else float(now)
+
+        with self._lock:
+            self._prune_locked(ts)
+            rec = self._records.get(key)
+            if rec is None:
+                return None, "pending_operation_not_found", _CONFIRM_ERROR_MESSAGES["pending_operation_not_found"]
+
+            # Enforce project & session ownership before state transitions
+            req_pid = str(project_id or "").strip()
+            if req_pid and rec.get("projectId") and req_pid != rec.get("projectId"):
+                return None, "confirmation_project_mismatch", _CONFIRM_ERROR_MESSAGES["confirmation_project_mismatch"]
+            req_sid = str(session_id or "").strip()
+            if req_sid and rec.get("sessionId") and req_sid != rec.get("sessionId"):
+                return None, "confirmation_session_mismatch", _CONFIRM_ERROR_MESSAGES["confirmation_session_mismatch"]
+
+            status = str(rec.get("status") or "")
+            if status == "consumed":
+                return None, "confirmation_already_used", _CONFIRM_ERROR_MESSAGES["confirmation_already_used"]
+            if status == "cancelled":
+                return None, "confirmation_already_cancelled", _CONFIRM_ERROR_MESSAGES["confirmation_already_cancelled"]
+            if status == "expired" or float(rec.get("expiresAt") or 0.0) < ts:
+                rec["status"] = "expired"
+                rec["resolvedAt"] = rec.get("resolvedAt") or ts
+                self._save()
+                return None, "confirmation_expired", _CONFIRM_ERROR_MESSAGES["confirmation_expired"]
+
+            # For confirm / preserve execution, verify target/constraint/version fingerprint has not drifted
+            if norm_decision in ("confirm", "preserve"):
+                eff_preserve = rec.get("mustPreserve") if current_must_preserve is None else current_must_preserve
+                eff_locked = rec.get("lockedObjects") if current_locked_objects is None else current_locked_objects
+                eff_version = rec.get("targetVersion") if current_target_version is None else current_target_version
+                expected_fp = compute_confirmation_fingerprint(
+                    project_id=rec["projectId"],
+                    session_id=rec["sessionId"],
+                    strategy=rec["strategy"],
+                    original_message=rec["originalMessage"],
+                    pick_ids=rec.get("pickIds") or [],
+                    focused_part_paths=rec.get("focusedPartPaths") or [],
+                    mentioned_files=rec.get("mentionedFiles") or [],
+                    conflict_targets=rec.get("conflictTargets") or [],
+                    must_preserve=eff_preserve,
+                    locked_objects=eff_locked,
+                    target_version=str(eff_version or ""),
+                )
+                if expected_fp != rec.get("fingerprint"):
+                    return (
+                        None,
+                        "confirmation_stale_target_changed",
+                        _CONFIRM_ERROR_MESSAGES["confirmation_stale_target_changed"],
+                    )
+
+            rec["status"] = "cancelled" if norm_decision == "cancel" else "consumed"
+            rec["decision"] = norm_decision
+            rec["resolvedAt"] = ts
+            self._save()
+            return dict(rec), None, ""
+
 

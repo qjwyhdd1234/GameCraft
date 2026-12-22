@@ -337,6 +337,92 @@ async def _single_studio(bridge):
     return str(studios[0]["id"]) if len(studios) == 1 else ""
 
 
+async def validate_studio_target_refs(
+    target_object_ids: List[str],
+    *,
+    bridge: Any,
+    instance_refs: Optional[Dict[str, Any]] = None,
+    expected_studio_id: str = "",
+    expected_project_id: str = "",
+    active_only: bool = True,
+) -> Dict[str, Any]:
+    """Shared ResolveTarget -> ValidateTarget -> Execute guard for Studio writes.
+
+    Verifies that exactly one Studio is connected, matches ``expected_studio_id``,
+    and that EVERY target object's recorded ``instanceRefs`` studio/project matches
+    the currently connected Studio BEFORE any draft mutation or Studio write occurs.
+    """
+    oids = [str(oid or "").strip() for oid in (target_object_ids or []) if str(oid or "").strip()]
+    if bridge is None:
+        return {
+            "ok": False,
+            "error": "studio_unavailable",
+            "message": "请先连接唯一的 Studio。",
+            "targetObjectIds": oids,
+        }
+    studios = await bridge.list_studios(poll_attempts=1, poll_delay=0.06)
+    usable = [s for s in (studios or []) if isinstance(s, dict) and s.get("id") and s.get("mode") != "Unavailable"]
+    live_sid = str(usable[0]["id"]) if len(usable) == 1 else ""
+    if not live_sid:
+        return {
+            "ok": False,
+            "error": "studio_unavailable",
+            "message": "请先连接唯一的 Studio。",
+            "targetObjectIds": oids,
+        }
+    exp_sid = str(expected_studio_id or "").strip()
+    if exp_sid and live_sid != exp_sid:
+        return {
+            "ok": False,
+            "error": "studio_mismatch",
+            "message": f"工程已切换（期望 {exp_sid}，当前 {live_sid}），已阻止跨工程操作。",
+            "expectedStudioId": exp_sid,
+            "liveStudioId": live_sid,
+            "targetObjectIds": oids,
+        }
+    exp_pid = str(expected_project_id or "").strip()
+    refs = instance_refs if isinstance(instance_refs, dict) else {}
+    for oid in oids:
+        ref = refs.get(oid) if isinstance(refs.get(oid), dict) else {}
+        if active_only and ref.get("status") == "removed":
+            return {
+                "ok": False,
+                "error": "target_instance_removed",
+                "message": f"物件 {oid} 已被撤回移除，无法对其执行写回或挂载。",
+                "objectId": oid,
+                "targetObjectIds": oids,
+            }
+        ref_sid = str(ref.get("studioId") or "").strip()
+        if ref_sid and ref_sid != live_sid:
+            return {
+                "ok": False,
+                "error": "cross_project_target_mismatch",
+                "message": f"物件 {oid} 属于工程 {ref_sid}，当前连接工程为 {live_sid}，已阻止跨工程操作。",
+                "objectId": oid,
+                "expectedStudioId": ref_sid,
+                "liveStudioId": live_sid,
+                "targetObjectIds": oids,
+            }
+        ref_pid = str(ref.get("projectId") or "").strip()
+        if exp_pid and ref_pid and ref_pid != exp_pid:
+            return {
+                "ok": False,
+                "error": "project_mismatch",
+                "message": f"物件 {oid} 属于项目 {ref_pid}，当前项目为 {exp_pid}，已阻止跨项目操作。",
+                "objectId": oid,
+                "expectedProjectId": ref_pid,
+                "liveProjectId": exp_pid,
+                "targetObjectIds": oids,
+            }
+    return {
+        "ok": True,
+        "liveStudioId": live_sid,
+        "expectedStudioId": exp_sid or live_sid,
+        "expectedProjectId": exp_pid,
+        "targetObjectIds": oids,
+    }
+
+
 def _vec_close(a: Any, b: Any, eps: float = 0.005) -> bool:
     if not isinstance(a, (list, tuple)) or not isinstance(b, (list, tuple)) or len(a) != len(b):
         return False
@@ -1580,11 +1666,67 @@ class AssetWorkbenchManager:
         draft.setdefault("rig", {"rigType": "None", "bones": [], "sockets": copy.deepcopy(draft.get("vfxSockets") or [])})
         draft.setdefault("damageStates", [])
 
-    def save_version(self, draft_id: str, *, label: str = "", note: str = "", author: str = "user") -> Dict[str, Any]:
+    def save_version(
+        self,
+        draft_id: str,
+        *,
+        label: str = "",
+        note: str = "",
+        author: str = "user",
+        parts: Optional[List[Dict[str, Any]]] = None,
+        scale_xyz: Optional[List[float]] = None,
+        tint_hex: str = "",
+        vfx_sockets: Optional[List[Dict[str, Any]]] = None,
+        expected_version_id: str = "",
+    ) -> Dict[str, Any]:
         draft = self._state.get("drafts", {}).get(draft_id)
         if not draft:
             return {"ok": False, "error": f"draft not found: {draft_id}"}
         self._ensure_draft_meta(draft)
+        cur_vid = str(draft.get("versionId") or "").strip()
+        exp_vid = str(expected_version_id or "").strip()
+        if exp_vid and cur_vid and exp_vid != cur_vid:
+            return {
+                "ok": False,
+                "error": "stale_draft_version",
+                "message": f"草稿版本已变化（期望 {exp_vid}，当前 {cur_vid}），请刷新后再保存。",
+                "draftId": draft_id,
+                "expectedVersionId": exp_vid,
+                "currentVersionId": cur_vid,
+            }
+        has_mutation = (
+            parts is not None
+            or scale_xyz is not None
+            or bool(str(tint_hex or "").strip())
+            or vfx_sockets is not None
+        )
+        if has_mutation and draft.get("versionLocked"):
+            return {
+                "ok": False,
+                "error": "version_locked",
+                "message": draft.get("versionLockReason") or "草稿版本已锁定，无法保存修改。",
+            }
+        if parts is not None:
+            if not isinstance(parts, list):
+                return {"ok": False, "error": "parts must be a list"}
+            draft["parts"] = copy.deepcopy(parts)
+        if scale_xyz is not None:
+            if not isinstance(scale_xyz, list) or len(scale_xyz) != 3:
+                return {"ok": False, "error": "scaleXYZ must be a 3-number list"}
+            try:
+                sx, sy, sz = [float(v) for v in scale_xyz]
+            except (TypeError, ValueError):
+                return {"ok": False, "error": "scaleXYZ values must be numeric"}
+            if not all(math.isfinite(v) and v > 0 for v in (sx, sy, sz)):
+                return {"ok": False, "error": "scaleXYZ values must be finite positive numbers"}
+            draft["scaleXYZ"] = [sx, sy, sz]
+        if str(tint_hex or "").strip():
+            draft["colorHex"] = str(tint_hex).strip()
+        if vfx_sockets is not None:
+            if not isinstance(vfx_sockets, list):
+                return {"ok": False, "error": "vfxSockets must be a list"}
+            draft["vfxSockets"] = copy.deepcopy(vfx_sockets)
+            draft.setdefault("rig", {"rigType": "None", "bones": [], "sockets": []})["sockets"] = copy.deepcopy(vfx_sockets)
         ver_num = len(draft["versions"]) + 1
         vid = f"v{ver_num}_{uuid.uuid4().hex[:6]}"
         snapshot = {
@@ -1615,7 +1757,14 @@ class AssetWorkbenchManager:
         draft["versions"].append(snapshot)
         draft["versionId"] = vid
         self._save()
-        return {"ok": True, "draftId": draft_id, "version": copy.deepcopy(snapshot), "totalVersions": len(draft["versions"])}
+        return {
+            "ok": True,
+            "draftId": draft_id,
+            "versionId": vid,
+            "version": copy.deepcopy(snapshot),
+            "totalVersions": len(draft["versions"]),
+            "draft": copy.deepcopy(draft),
+        }
 
     def list_versions(self, draft_id: str) -> Dict[str, Any]:
         draft = self._state.get("drafts", {}).get(draft_id)
@@ -2464,6 +2613,9 @@ class VfxWorkbenchManager:
         asset_name: Optional[str] = None,
         library: Any = None,
         layers: Any = None,
+        expected_studio_id: str = "",
+        expected_project_id: str = "",
+        instance_refs: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         preset = self.get_preset(vfx_id)
         if not preset:
@@ -2475,6 +2627,16 @@ class VfxWorkbenchManager:
             val_err = _validate_finite_vfx_value(ly, f"layers[{idx}]")
             if val_err:
                 return {"ok": False, "error": val_err}
+        guard = await validate_studio_target_refs(
+            [target_object_id],
+            bridge=bridge,
+            instance_refs=instance_refs,
+            expected_studio_id=expected_studio_id,
+            expected_project_id=expected_project_id,
+        )
+        if not guard.get("ok"):
+            return guard
+        sid = str(guard["liveStudioId"])
         luau = build_attach_vfx_luau(
             target_object_id=target_object_id,
             socket_name=socket_name,
@@ -2482,9 +2644,6 @@ class VfxWorkbenchManager:
             vfx_name=preset["name"],
             layers=effective_layers,
         )
-        sid = await _single_studio(bridge)
-        if not sid:
-            return {"ok": False, "error": "请先连接唯一的 Studio。"}
         raw = await bridge.execute_luau(luau, studio_id=sid)
         parsed = _extract_bridge_json(raw) or {}
         if not parsed.get("ok"):
@@ -2880,17 +3039,66 @@ class VfxWorkbenchManager:
         *,
         studio: Any = None,
         library: Any = None,
+        expected_studio_id: str = "",
+        expected_project_id: str = "",
+        instance_refs: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         preset = self.get_preset(vfx_id)
         if not preset:
             return {"ok": False, "error": f"vfx preset not found: {vfx_id}"}
+        target_list = list(targets or [])
+        locked_sid = str(expected_studio_id or "").strip()
+        if studio is not None and target_list:
+            live_oids = [str(t.get("objectId") or "").strip() for t in target_list if str(t.get("objectId") or "").strip()]
+            guard = await validate_studio_target_refs(
+                live_oids,
+                bridge=studio,
+                instance_refs=instance_refs,
+                expected_studio_id=locked_sid,
+                expected_project_id=expected_project_id,
+            )
+            if not guard.get("ok"):
+                return {
+                    "ok": False,
+                    "studioApplied": False,
+                    "status": "blocked_cross_project",
+                    "error": guard.get("message") or guard.get("error"),
+                    "errorCode": guard.get("error"),
+                    "expectedStudioId": guard.get("expectedStudioId"),
+                    "liveStudioId": guard.get("liveStudioId"),
+                    "vfxId": vfx_id,
+                    "totalTargets": len(target_list),
+                    "succeeded": 0,
+                    "appliedCount": 0,
+                    "completedObjectIds": [],
+                    "remainingObjectIds": live_oids,
+                    "results": [],
+                }
+            locked_sid = str(guard["expectedStudioId"])
+        halt_codes = {"studio_unavailable", "studio_mismatch", "cross_project_target_mismatch", "project_mismatch"}
         results: List[Dict[str, Any]] = []
-        for t in targets or []:
+        completed_oids: List[str] = []
+        remaining_oids: List[str] = []
+        halted = False
+        halt_error = ""
+        halt_code = ""
+        for idx, t in enumerate(target_list):
             oid = str(t.get("objectId") or "")
             sock = str(t.get("socketName") or "Socket_VFX")
             if studio is not None and oid:
-                res = await self.attach_vfx_to_socket(studio, vfx_id=vfx_id, target_object_id=oid, socket_name=sock, library=library)
+                res = await self.attach_vfx_to_socket(
+                    studio,
+                    vfx_id=vfx_id,
+                    target_object_id=oid,
+                    socket_name=sock,
+                    library=library,
+                    expected_studio_id=locked_sid,
+                    expected_project_id=expected_project_id,
+                    instance_refs=instance_refs,
+                )
                 applied = bool(res.get("ok"))
+                if applied:
+                    completed_oids.append(oid)
                 results.append({
                     "objectId": oid,
                     "socketName": sock,
@@ -2899,7 +3107,18 @@ class VfxWorkbenchManager:
                     "status": "committed" if applied else "failed",
                     "mount": res.get("mount"),
                     "error": res.get("error"),
+                    "message": res.get("message"),
                 })
+                if not applied and str(res.get("error") or "") in halt_codes:
+                    halted = True
+                    halt_code = str(res.get("error") or "")
+                    halt_error = str(res.get("message") or res.get("error") or "")
+                    remaining_oids = [
+                        str(rem.get("objectId") or "")
+                        for rem in target_list[idx + 1:]
+                        if str(rem.get("objectId") or "")
+                    ]
+                    break
             else:
                 luau = build_attach_vfx_luau(target_object_id=oid or "target", socket_name=sock, vfx_id=vfx_id, vfx_name=preset["name"], layers=preset["layers"])
                 results.append({
@@ -2914,20 +3133,31 @@ class VfxWorkbenchManager:
         ok_cnt = sum(1 for r in results if r.get("ok"))
         applied_cnt = sum(1 for r in results if r.get("studioApplied"))
         status = (
-            "committed"
-            if (studio is not None and results and applied_cnt == len(results))
-            else ("planned_offline" if studio is None else "partial_or_failed")
+            "halted_studio_mismatch"
+            if halted
+            else (
+                "committed"
+                if (studio is not None and results and applied_cnt == len(target_list))
+                else ("planned_offline" if studio is None else "partial_or_failed")
+            )
         )
-        return {
-            "ok": ok_cnt == len(results),
+        out: Dict[str, Any] = {
+            "ok": (not halted) and (ok_cnt == len(target_list)),
             "studioApplied": bool(studio is not None and applied_cnt > 0),
             "status": status,
             "vfxId": vfx_id,
-            "totalTargets": len(results),
+            "totalTargets": len(target_list),
             "succeeded": ok_cnt,
             "appliedCount": applied_cnt,
+            "completedObjectIds": completed_oids,
+            "remainingObjectIds": remaining_oids,
+            "halted": halted,
             "results": results,
         }
+        if halt_error:
+            out["error"] = halt_error
+            out["errorCode"] = halt_code
+        return out
 
     def audit_vfx_budget(self, vfx_id: str, *, target_platform: str = "mobile") -> Dict[str, Any]:
         preset = self._state.get("presets", {}).get(vfx_id)

@@ -35,7 +35,9 @@ jobs:
       - name: Verify backend regression suite
         run: |
           python3 -m pip install -e ./backend
-          GAMECRAFT_DATA_DIR=/tmp/gc_ci_data PYTHONPATH=backend python3 -m unittest discover -s backend/tests -p "test_*.py"
+          CI_DATA_DIR="${RUNNER_TEMP:-/tmp}/gc_ci_data"
+          mkdir -p "$CI_DATA_DIR"
+          GAMECRAFT_DATA_DIR="$CI_DATA_DIR" DREAMCRAFT_DATA_DIR="$CI_DATA_DIR" GAME_AGENT_STUDIO_DATA_DIR="$CI_DATA_DIR" PYTHONPATH=backend python3 -m unittest discover -s backend/tests -p "test_*.py"
 
       - name: Build frontend
         run: |
@@ -59,6 +61,52 @@ jobs:
           ditto -c -k --sequesterRsrc --keepParent "dist/GameCraft.app" "dist/GameCraft-${VER}-macOS-${ARCH}.zip"
           ls -lh "dist/GameCraft-${VER}-macOS-${ARCH}.dmg" "dist/GameCraft-${VER}-macOS-${ARCH}.zip"
 
+      - name: Generate macOS provenance manifest & checksums
+        env:
+          BUILD_COMMIT_SHA: ${{ github.sha }}
+          BUILD_RUN_ID: ${{ github.run_id }}
+        run: |
+          python3 -c '
+          import datetime, glob, hashlib, json, os, platform
+          ver = json.load(open("version.json", encoding="utf-8"))["version"]
+          arch = platform.machine()
+          built_at = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+          commit_sha = os.environ.get("BUILD_COMMIT_SHA", "")
+          run_id = os.environ.get("BUILD_RUN_ID", "")
+          files = sorted(set(glob.glob(f"dist/GameCraft-{ver}-macOS-*.dmg") + glob.glob(f"dist/GameCraft-{ver}-macOS-*.zip")))
+          artifacts = []
+          sums = []
+          for fp in files:
+              h = hashlib.sha256()
+              with open(fp, "rb") as f:
+                  for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                      h.update(chunk)
+              digest = h.hexdigest()
+              name = os.path.basename(fp)
+              artifacts.append({
+                  "name": name,
+                  "platform": "macos",
+                  "arch": arch,
+                  "size": os.path.getsize(fp),
+                  "sha256": digest,
+              })
+              sums.append(f"{digest}  {name}")
+          manifest = {
+              "version": ver,
+              "commit_sha": commit_sha,
+              "run_id": run_id,
+              "platform": "macos",
+              "arch": arch,
+              "built_at": built_at,
+              "artifacts": artifacts,
+          }
+          with open("dist/build-manifest.json", "w", encoding="utf-8") as mf:
+              json.dump(manifest, mf, indent=2, ensure_ascii=False)
+          with open("dist/SHA256SUMS.txt", "w", encoding="utf-8") as sf:
+              sf.write(("\n".join(sums) + "\n") if sums else "")
+          print(json.dumps(manifest, indent=2, ensure_ascii=False))
+          '
+
       - name: Upload macOS ARM64 release assets
         uses: actions/upload-artifact@v4
         with:
@@ -67,16 +115,25 @@ jobs:
             dist/GameCraft-*-macOS-*.dmg
             dist/GameCraft-*-macOS-*.zip
             dist/GameCraft-macOS-*.dmg
+            dist/build-manifest.json
+            dist/SHA256SUMS.txt
           retention-days: 30
 
       - name: Prepare macOS release notes
         if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          BUILD_COMMIT_SHA: ${{ github.sha }}
+          BUILD_RUN_ID: ${{ github.run_id }}
         run: |
           python3 -c '
-          import json
+          import json, os
           data = json.load(open("version.json", encoding="utf-8"))
           notes = data.get("notes", "")
           ver = data.get("version", "")
+          commit_sha = os.environ.get("BUILD_COMMIT_SHA", "")
+          run_id = os.environ.get("BUILD_RUN_ID", "")
+          manifest = json.load(open("dist/build-manifest.json", encoding="utf-8")) if os.path.isfile("dist/build-manifest.json") else {}
+          built_at = manifest.get("built_at", "")
           lines = [
               f"## GameCraft {ver}",
               "",
@@ -86,17 +143,41 @@ jobs:
               f"- **macOS (Apple Silicon M1-M4)**：`GameCraft-{ver}-macOS-arm64.dmg`（或 `GameCraft-{ver}-macOS-arm64.zip` 解压后拖入「应用程序」）",
               f"- **Windows (x64)**：`GameCraft-{ver}-win64.zip`（解压后运行 `GameCraft/GameCraft.exe`）",
               "",
+              "### 构建溯源 (Build Provenance)",
+              f"- **Commit SHA**: `{commit_sha}`",
+              f"- **Workflow Run ID**: `{run_id}`",
+              f"- **Built At (UTC)**: `{built_at}`",
+              "",
           ]
+          artifacts = manifest.get("artifacts", [])
+          if artifacts:
+              lines.extend([
+                  "| 文件 | 平台/架构 | 大小 (Bytes) | SHA-256 |",
+                  "|---|---|---:|---|",
+              ])
+              for a in artifacts:
+                  a_name = a["name"]
+                  a_plat = a["platform"]
+                  a_arch = a["arch"]
+                  a_size = a["size"]
+                  a_sha = a["sha256"]
+                  lines.append(f"| `{a_name}` | `{a_plat}/{a_arch}` | {a_size:,} | `{a_sha}` |")
+              lines.append("")
           open("RELEASE_NOTES.md", "w", encoding="utf-8").write("\n".join(lines))
           '
 
       - name: Publish macOS assets to GitHub Release (on v* tag)
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         with:
           tag_name: ${{ github.ref_name }}
+          target_commitish: ${{ github.sha }}
           name: GameCraft ${{ github.ref_name }}
           body_path: RELEASE_NOTES.md
           files: |
             dist/GameCraft-*-macOS-*.dmg
             dist/GameCraft-*-macOS-*.zip
+            dist/build-manifest.json
+            dist/SHA256SUMS.txt
