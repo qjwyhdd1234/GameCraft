@@ -580,24 +580,70 @@ def build_attach_vfx_luau(
     vfx_id: str,
     vfx_name: str,
     layers: List[Dict[str, Any]],
+    attach_part_name: str = "",
+    local_offset: Optional[List[float]] = None,
 ) -> str:
     layers_j = _lua_str(json.dumps(layers, ensure_ascii=False, allow_nan=False))
     oid_s, sk_s = _lua_str(target_object_id), _lua_str(socket_name)
     vid_s, vn_s = _lua_str(vfx_id), _lua_str(vfx_name)
+    part_s = _lua_str(str(attach_part_name or "").strip())
+    off_vec = None
+    if isinstance(local_offset, (list, tuple)) and len(local_offset) == 3:
+        try:
+            vals = [float(x) for x in local_offset]
+            if all(math.isfinite(x) for x in vals):
+                off_vec = vals
+        except (TypeError, ValueError):
+            off_vec = None
+    off_lua = f"Vector3.new({off_vec[0]}, {off_vec[1]}, {off_vec[2]})" if off_vec is not None else "nil"
     return "\n".join([
         'local HttpService = game:GetService("HttpService")',
         f"local layers = HttpService:JSONDecode({layers_j})",
         'local function fp(i) if i:IsA("BasePart") then return i end if i:IsA("Model") then return i.PrimaryPart or i:FindFirstChildWhichIsA("BasePart", true) end end',
         'local function hexOf(c) return string.format("#%02x%02x%02x", math.floor(c.R*255+0.5), math.floor(c.G*255+0.5), math.floor(c.B*255+0.5)) end',
+        'local function r3(v) return {math.floor(v.X*1000+0.5)/1000, math.floor(v.Y*1000+0.5)/1000, math.floor(v.Z*1000+0.5)/1000} end',
         'local function result(v) return "@@GAS_JSON@@" .. HttpService:JSONEncode(v) .. "@@END_GAS_JSON@@" end',
+        'local function isDoorSocket(n) local l = string.lower(tostring(n or "")) return string.find(l, "door", 1, true) ~= nil or string.find(l, "entrance", 1, true) ~= nil or string.find(l, "lantern", 1, true) ~= nil or string.find(tostring(n or ""), "门", 1, true) ~= nil end',
+        'local function findDoorPart(t) for _, d in ipairs(t:GetDescendants()) do if d:IsA("BasePart") then local l = string.lower(d.Name); if string.find(l, "door", 1, true) ~= nil or string.find(l, "entrance", 1, true) ~= nil or string.find(d.Name, "门", 1, true) ~= nil then return d end end end return nil end',
         "local target = nil",
         f'for _, inst in ipairs(workspace:GetDescendants()) do if inst:GetAttribute("GameCraftObjectId") == {oid_s} then if target then return result({{ok=false,error="duplicate_id"}}) end; target = inst end end',
         'if not target then return result({ok=false, error="target_not_found"}) end',
         "local part = fp(target)",
         'if not part then return result({ok=false, error="no_basepart"}) end',
         'if target:GetAttribute("GameCraftLocked") or part:GetAttribute("GameCraftLocked") then return result({ok=false,error="locked"}) end',
-        f'local att = part:FindFirstChild({sk_s})',
-        f'if not (att and att:IsA("Attachment")) then att = Instance.new("Attachment"); att.Name = {sk_s}; att.Parent = part end',
+        f"local reqPartName = {part_s}",
+        f"local explicitOffset = {off_lua}",
+        f'local att = target:FindFirstChild({sk_s}, true)',
+        'if att and not att:IsA("Attachment") then att = nil end',
+        'local attachPart = (att and att.Parent and att.Parent:IsA("BasePart")) and att.Parent or nil',
+        'if not att then',
+        '  local autoDoor = false',
+        '  if reqPartName ~= "" then',
+        '    local foundP = target:FindFirstChild(reqPartName, true)',
+        '    if foundP and foundP:IsA("BasePart") then attachPart = foundP end',
+        '  elseif isDoorSocket(' + sk_s + ') then',
+        '    local doorP = findDoorPart(target)',
+        '    if doorP then attachPart = doorP; autoDoor = true end',
+        '  end',
+        '  if not attachPart then attachPart = part end',
+        '  att = Instance.new("Attachment")',
+        f'  att.Name = {sk_s}',
+        '  -- Parent FIRST before setting local Position / WorldPosition (prevents double-offset bug)',
+        '  att.Parent = attachPart',
+        '  if explicitOffset ~= nil then',
+        '    att.Position = explicitOffset',
+        '  elseif autoDoor then',
+        '    local okB, bcf = pcall(function() return target:IsA("Model") and target:GetBoundingBox() or attachPart.CFrame end)',
+        '    local centerPos = (okB and bcf) and bcf.Position or attachPart.Position',
+        '    local rel = Vector3.new(attachPart.Position.X - centerPos.X, 0, attachPart.Position.Z - centerPos.Z)',
+        '    local outWorld = (rel.Magnitude > 0.05) and rel.Unit or Vector3.new(attachPart.CFrame.LookVector.X, 0, attachPart.CFrame.LookVector.Z).Unit',
+        '    local outLocal = attachPart.CFrame:VectorToObjectSpace(outWorld)',
+        '    local halfDepth = math.min(attachPart.Size.X, attachPart.Size.Z) * 0.5',
+        '    att.Position = outLocal * (halfDepth + 0.75) + Vector3.new(0, attachPart.Size.Y * 0.35, 0)',
+        '  end',
+        'elseif explicitOffset ~= nil then',
+        '  att.Position = explicitOffset',
+        'end',
         f'for _, c in ipairs(att:GetChildren()) do if c:GetAttribute("GameCraftVfxId") == {vid_s} then c:Destroy() end end',
         "local mounted = {}",
         "for _, ly in ipairs(layers) do",
@@ -622,7 +668,11 @@ def build_attach_vfx_luau(
         "    table.insert(mounted, rec)",
         "  end",
         "end",
-        f'return result({{ok=true, targetObjectId={oid_s}, socketName={sk_s}, socketPath=att:GetFullName(), vfxId={vid_s}, mountedLayers=mounted, previewFidelity="live_engine_verified"}})',
+        'local okP, piv = pcall(function() return target:IsA("Model") and target:GetPivot() or part.CFrame end)',
+        'local pivotCF = (okP and piv) or part.CFrame',
+        'local lightCount = 0',
+        'for _, desc in ipairs(target:GetDescendants()) do if desc:IsA("Light") then lightCount = lightCount + 1 end end',
+        f'return result({{ok=true, targetObjectId={oid_s}, socketName={sk_s}, socketPath=att:GetFullName(), parentPartName=(att.Parent and att.Parent.Name or ""), socketWorldPos=r3(att.WorldPosition), socketLocalPos=r3(pivotCF:PointToObjectSpace(att.WorldPosition)), lightCount=lightCount, vfxId={vid_s}, mountedLayers=mounted, previewFidelity="live_engine_verified"}})',
     ])
 
 
@@ -682,7 +732,8 @@ def build_remove_vfx_luau(
         'if not target then return result({ok=false, error="target_not_found"}) end',
         "local part = fp(target)",
         'if not part then return result({ok=false, error="no_basepart"}) end',
-        f'local att = part:FindFirstChild({sk_s})',
+        f'local att = target:FindFirstChild({sk_s}, true)',
+        f'if not (att and att:IsA("Attachment")) then att = part:FindFirstChild({sk_s}) end',
         'if not (att and att:IsA("Attachment")) then return result({ok=true, removed=0}) end',
         "local removed = 0",
         f'for _, c in ipairs(att:GetChildren()) do if c:GetAttribute("GameCraftVfxId") == {vid_s} then c:Destroy(); removed = removed + 1 end end',
@@ -709,7 +760,8 @@ def build_set_vfx_enabled_luau(
         "local part = fp(target)",
         'if not part then return result({ok=false, error="no_basepart"}) end',
         'if target:GetAttribute("GameCraftLocked") or part:GetAttribute("GameCraftLocked") then return result({ok=false, error="locked"}) end',
-        f'local att = part:FindFirstChild({sk_s})',
+        f'local att = target:FindFirstChild({sk_s}, true)',
+        f'if not (att and att:IsA("Attachment")) then att = part:FindFirstChild({sk_s}) end',
         'if not (att and att:IsA("Attachment")) then return result({ok=false, error="socket_not_found"}) end',
         "local updated = 0",
         "local states = {}",
@@ -3260,6 +3312,8 @@ class VfxWorkbenchManager:
         expected_studio_id: str = "",
         expected_project_id: str = "",
         instance_refs: Optional[Dict[str, Any]] = None,
+        attach_part_name: str = "",
+        local_offset: Optional[List[float]] = None,
     ) -> Dict[str, Any]:
         preset = self.get_preset(vfx_id)
         if not preset:
@@ -3287,6 +3341,8 @@ class VfxWorkbenchManager:
             vfx_id=vfx_id,
             vfx_name=preset["name"],
             layers=effective_layers,
+            attach_part_name=attach_part_name,
+            local_offset=local_offset,
         )
         raw = await bridge.execute_luau(luau, studio_id=sid)
         parsed = _extract_bridge_json(raw) or {}

@@ -913,6 +913,159 @@ def build_read_map_objects_luau(object_ids: list[str]) -> str:
     return _map_snapshot_luau(object_ids) + 'return "@@GAS_JSON@@" .. HttpService:JSONEncode({ok=true,objects=found}) .. "@@END_GAS_JSON@@"'
 
 
+def build_inspect_instance_spatial_luau(object_ids: list[str] | None = None) -> str:
+    """Read live spatial geometry, doorways, parts, sockets, and lights for target objects (EN-C04 / MP-C08)."""
+    ids_list = [str(x).strip() for x in (object_ids or []) if str(x).strip()]
+    return f"""
+local HttpService = game:GetService("HttpService")
+local ws = workspace
+local reqIds = HttpService:JSONDecode({json.dumps(json.dumps(ids_list))})
+local wanted = {{}}
+local filterAll = (#reqIds == 0)
+for _, id in ipairs(reqIds) do wanted[id] = true end
+local function r3(v)
+    return {{math.floor(v.X*1000+0.5)/1000, math.floor(v.Y*1000+0.5)/1000, math.floor(v.Z*1000+0.5)/1000}}
+end
+local function hexOf(c)
+    return string.format("#%02x%02x%02x", math.floor(c.R*255+0.5), math.floor(c.G*255+0.5), math.floor(c.B*255+0.5))
+end
+local function isDoorName(name)
+    local low = string.lower(tostring(name or ""))
+    return string.find(low, "door", 1, true) ~= nil
+        or string.find(low, "entrance", 1, true) ~= nil
+        or string.find(low, "gate", 1, true) ~= nil
+        or string.find(tostring(name or ""), "门", 1, true) ~= nil
+        or string.find(tostring(name or ""), "入口", 1, true) ~= nil
+end
+local objects = {{}}
+for _, d in ipairs(ws:GetDescendants()) do
+    if d:IsA("Model") or d:IsA("BasePart") then
+        local oid = d:GetAttribute("GameCraftObjectId")
+        if type(oid) == "string" and oid ~= "" and (filterAll or wanted[oid]) then
+            local pivotCF, bcf, bsz
+            if d:IsA("Model") then
+                local okP, pcf = pcall(function() return d:GetPivot() end)
+                local okB, cf0, sz0 = pcall(function() return d:GetBoundingBox() end)
+                pivotCF = (okP and pcf) or (okB and cf0) or CFrame.new()
+                bcf = (okB and cf0) or pivotCF
+                bsz = (okB and sz0) or Vector3.new(1, 1, 1)
+            else
+                pivotCF, bcf, bsz = d.CFrame, d.CFrame, d.Size
+            end
+            local _, ry, _ = pivotCF:ToOrientation()
+            local parts, doorways, sockets, lights = {{}}, {{}}, {{}}, {{}}
+            local function scanPart(p)
+                local wPos = p.Position
+                local lPos = pivotCF:PointToObjectSpace(wPos)
+                local fwd = p.CFrame.LookVector
+                local isDoor = isDoorName(p.Name)
+                table.insert(parts, {{
+                    name = p.Name,
+                    className = p.ClassName,
+                    color = hexOf(p.Color),
+                    material = p.Material.Name,
+                    transparency = math.floor(p.Transparency*1000+0.5)/1000,
+                    size = r3(p.Size),
+                    worldPos = r3(wPos),
+                    localPos = r3(lPos),
+                    forward = r3(fwd),
+                    isDoorway = isDoor,
+                }})
+                if isDoor then
+                    local rel = Vector3.new(wPos.X - bcf.Position.X, 0, wPos.Z - bcf.Position.Z)
+                    local outN
+                    if rel.Magnitude > 0.05 then
+                        outN = rel.Unit
+                    else
+                        local fFlat = Vector3.new(fwd.X, 0, fwd.Z)
+                        outN = (fFlat.Magnitude > 0.05) and fFlat.Unit or Vector3.new(0, 0, -1)
+                    end
+                    local outLocal = pivotCF:VectorToObjectSpace(outN)
+                    local halfDepth = math.min(p.Size.X, p.Size.Z) * 0.5
+                    local recWorld = wPos + outN * (halfDepth + 0.8) + Vector3.new(0, p.Size.Y * 0.35, 0)
+                    local recLocal = pivotCF:PointToObjectSpace(recWorld)
+                    table.insert(doorways, {{
+                        name = p.Name,
+                        worldPos = r3(wPos),
+                        localPos = r3(lPos),
+                        size = r3(p.Size),
+                        outwardNormal = r3(outN),
+                        outwardLocalNormal = r3(outLocal),
+                        clearanceWidth = math.floor(math.max(p.Size.X, p.Size.Z)*1000+0.5)/1000,
+                        clearanceHeight = math.floor(p.Size.Y*1000+0.5)/1000,
+                        recommendedLanternWorldPos = r3(recWorld),
+                        recommendedLanternLocalPos = r3(recLocal),
+                    }})
+                end
+            end
+            if d:IsA("BasePart") then scanPart(d) end
+            for _, desc in ipairs(d:GetDescendants()) do
+                if desc:IsA("BasePart") then
+                    scanPart(desc)
+                elseif desc:IsA("Attachment") then
+                    local wPos = desc.WorldPosition
+                    local lPos = pivotCF:PointToObjectSpace(wPos)
+                    table.insert(sockets, {{
+                        name = desc.Name,
+                        parentPart = desc.Parent and desc.Parent.Name or "",
+                        partLocalPos = r3(desc.Position),
+                        localPos = r3(lPos),
+                        worldPos = r3(wPos),
+                    }})
+                elseif desc:IsA("Light") then
+                    local par = desc.Parent
+                    local wPos = nil
+                    if par and par:IsA("Attachment") then
+                        wPos = par.WorldPosition
+                    elseif par and par:IsA("BasePart") then
+                        wPos = par.Position
+                    end
+                    local lPos = wPos and pivotCF:PointToObjectSpace(wPos) or nil
+                    local lRange = nil
+                    local okR, rv = pcall(function() return desc.Range end)
+                    if okR then lRange = rv end
+                    table.insert(lights, {{
+                        name = desc.Name,
+                        className = desc.ClassName,
+                        parentName = par and par.Name or "",
+                        parentClass = par and par.ClassName or "",
+                        parentPath = par and par:GetFullName() or "",
+                        color = hexOf(desc.Color),
+                        brightness = desc.Brightness,
+                        range = lRange,
+                        enabled = desc.Enabled == true,
+                        worldPos = wPos and r3(wPos) or nil,
+                        localPos = lPos and r3(lPos) or nil,
+                        attachedInsideTarget = true,
+                    }})
+                end
+            end
+            objects[oid] = {{
+                objectId = oid,
+                name = d.Name,
+                path = d:GetFullName(),
+                locked = d:GetAttribute("GameCraftLocked") == true,
+                assetId = tostring(d:GetAttribute("GameCraftAssetId") or ""),
+                assetVersionId = tostring(d:GetAttribute("GameCraftAssetVersionId") or ""),
+                pivot = r3(pivotCF.Position),
+                rotY = math.floor(math.deg(ry)*100+0.5)/100,
+                bboxCenter = r3(bcf.Position),
+                bboxSize = r3(bsz),
+                forward = r3(pivotCF.LookVector),
+                right = r3(pivotCF.RightVector),
+                up = r3(pivotCF.UpVector),
+                parts = parts,
+                doorways = doorways,
+                sockets = sockets,
+                lights = lights,
+            }}
+        end
+    end
+end
+return "@@GAS_JSON@@" .. HttpService:JSONEncode({{ok = true, objects = objects}}) .. "@@END_GAS_JSON@@"
+"""
+
+
 def build_delete_map_objects_luau(object_ids: list[str], expected: dict[str, Any]) -> str:
     return _map_snapshot_luau(object_ids) + f"""
 local expected = HttpService:JSONDecode({json.dumps(json.dumps(expected))})

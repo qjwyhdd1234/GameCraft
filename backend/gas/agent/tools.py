@@ -2106,9 +2106,13 @@ class LocalToolExecutor:
                 archived_path = self._archive_mutating_luau(script_src)
                 await self._maybe_capture_live_studio_step(f"场景修改 #{len(self.evolution_steps)}")
                 mutation_verified, noop_warning = _detect_silent_noop_mutation(res)
+                has_wp_bug = any("world_position_before_parent" in w for w in static_warnings)
                 if console_fail:
                     mutation_verified = False
                     noop_warning = "console_warning_failure"
+                elif has_wp_bug:
+                    mutation_verified = False
+                    noop_warning = "spatial_offset_bug_world_position_before_parent"
                 if mutation_verified is False:
                     mutation_confirmed = False
                     self.studio_last_mutation_failed = True
@@ -2135,6 +2139,11 @@ class LocalToolExecutor:
                             "console_warning_failure: captured Studio console warn() indicates a target was not found or failed; "
                             "do NOT claim the change succeeded or guess revert colors — fix the lookup and read back live Studio values."
                         )
+                    elif has_wp_bug:
+                        warnings.append(
+                            "spatial_offset_bug_world_position_before_parent: Attachment.WorldPosition was set before .Parent; "
+                            "re-parent first and set local .Position or use vfx_workbench_action('attach_to_socket') so the light sits at the doorway."
+                        )
                     else:
                         warnings.append(
                             "no_confirmed_mutations: script returned zero/nil/not-found mutation evidence; "
@@ -2142,6 +2151,21 @@ class LocalToolExecutor:
                         )
                 elif mutation_verified is True:
                     out["mutationVerified"] = True
+                # Guard raw Luau color reverts that lack exact recorded before/original history
+                is_revert_luau = bool(
+                    re.search(r"(?:revert|restore|还原|恢复|改回|原来|原本)", script_src, flags=re.IGNORECASE)
+                    and re.search(r"\.\s*Color\s*=\s*Color3\.", script_src)
+                )
+                has_before_evidence = isinstance(res, dict) and any(
+                    k in res and res.get(k) for k in ("before", "original", "originalColor", "previous", "previousColor")
+                )
+                if is_revert_luau and not has_before_evidence:
+                    out["exactRevertHistoryMissing"] = True
+                    warnings.append(
+                        "exact_revert_history_missing: raw Luau revert has no recorded before/original value; "
+                        "query creation_flow_action('instance_edit_history') or use creation_flow_action('undo_instance_edit'), "
+                        "and do NOT claim exact restoration from an approximated RGB value."
+                    )
             elif console_fail:
                 out["consoleWarningFailure"] = True
                 warnings.append(

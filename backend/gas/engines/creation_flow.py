@@ -14,10 +14,11 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 
 def _now_iso() -> str:
@@ -982,9 +983,10 @@ class CreationFlowManager:
         bridge: Any = None,
         project_id: str = "",
         target_object_ids: Optional[List[str]] = None,
+        include_geometry: bool = False,
     ) -> Dict[str, Any]:
         """Unified World-State Readback strictly separating engineFacts, computed, and constraints."""
-        from .map_editor import build_read_map_objects_luau, editable_studio_id
+        from .map_editor import build_inspect_instance_spatial_luau, build_read_map_objects_luau, editable_studio_id
 
         self._reload_if_changed()
         if hasattr(asset_wb, "reload_state"):
@@ -1039,6 +1041,17 @@ class CreationFlowManager:
                             engine_facts["unverified"] = False
                     else:
                         engine_facts["unverified"] = False
+                    if include_geometry:
+                        sp_rb = await bridge.execute_luau(
+                            build_inspect_instance_spatial_luau(probe_ids),
+                            studio_id=live_sid,
+                            timeout=10.0,
+                        )
+                        sp_objs = sp_rb.get("objects") if isinstance(sp_rb, dict) and sp_rb.get("ok") else None
+                        if sp_objs == []:
+                            sp_objs = {}
+                        if isinstance(sp_objs, dict):
+                            engine_facts["spatial"] = sp_objs
             except Exception as exc:
                 engine_facts["error"] = str(exc) or "studio_readback_failed"
 
@@ -1304,6 +1317,474 @@ class CreationFlowManager:
                 next_actions=["返回原 Studio 工程核对已完成项后继续"],
             )
         return out
+
+    async def inspect_instance_spatial(
+        self,
+        *,
+        bridge: Any = None,
+        target_object_ids: Optional[List[str]] = None,
+        project_id: str = "",
+    ) -> Dict[str, Any]:
+        """Query live Studio spatial geometry, doorways, parts, sockets & lights (EN-C04 / MP-C08)."""
+        from .map_editor import build_inspect_instance_spatial_luau, editable_studio_id
+
+        self._reload_if_changed()
+        req_ids = [str(x).strip() for x in (target_object_ids or []) if str(x).strip()]
+        if bridge is None:
+            return {
+                "ok": False,
+                "error": "studio_disconnected",
+                "objects": {},
+                "checkedObjectIds": req_ids,
+            }
+        try:
+            studios = await bridge.list_studios(poll_attempts=1, poll_delay=0.05)
+            live_sid = editable_studio_id(studios)
+            if not live_sid:
+                return {
+                    "ok": False,
+                    "error": "no_editable_studio",
+                    "objects": {},
+                    "checkedObjectIds": req_ids,
+                }
+            rb = await bridge.execute_luau(
+                build_inspect_instance_spatial_luau(req_ids),
+                studio_id=live_sid,
+                timeout=10.0,
+            )
+        except Exception as exc:
+            return {
+                "ok": False,
+                "error": f"spatial_inspect_failed: {type(exc).__name__}: {exc}",
+                "objects": {},
+                "checkedObjectIds": req_ids,
+            }
+        objs = rb.get("objects") if isinstance(rb, dict) and rb.get("ok") else None
+        if objs == []:
+            objs = {}
+        if not isinstance(objs, dict):
+            return {
+                "ok": False,
+                "error": "spatial_inspect_invalid_readback",
+                "objects": {},
+                "checkedObjectIds": req_ids,
+            }
+        irefs = self._state.get("instanceRefs") or {}
+        linked_meta = {
+            oid: copy.deepcopy(irefs[oid])
+            for oid in objs
+            if isinstance(irefs.get(oid), dict)
+        }
+        return {
+            "ok": True,
+            "studioId": live_sid,
+            "projectId": str(project_id or ""),
+            "objectCount": len(objs),
+            "objects": objs,
+            "instanceRefs": linked_meta,
+            "envelope": build_operation_envelope(
+                project_id=str(project_id or ""),
+                engine_session_id=live_sid,
+                target_ids=sorted(objs.keys()),
+                operation_id=f"op_sp_{uuid.uuid4().hex[:8]}",
+            ),
+        }
+
+    async def verify_instance_constraints(
+        self,
+        *,
+        bridge: Any = None,
+        target_object_id: str = "",
+        constraints: Optional[Dict[str, Any]] = None,
+        baseline_objects: Optional[Dict[str, Dict[str, Any]]] = None,
+        other_object_ids: Optional[List[str]] = None,
+        project_id: str = "",
+    ) -> Dict[str, Any]:
+        """Deterministically verify doorway lighting, exact revert colors, and untouched constraints against live Studio."""
+        tid = str(target_object_id or "").strip()
+        if not tid:
+            return {"ok": False, "passed": False, "error": "missing_target_object_id", "defects": ["missing_target_object_id"]}
+        probe_ids = list(dict.fromkeys([tid, *(str(x).strip() for x in (other_object_ids or []) if str(x).strip())]))
+        insp = await self.inspect_instance_spatial(bridge=bridge, target_object_ids=probe_ids, project_id=project_id)
+        if not insp.get("ok"):
+            return {
+                "ok": False,
+                "passed": False,
+                "error": insp.get("error") or "spatial_inspect_failed",
+                "defects": [str(insp.get("error") or "spatial_inspect_failed")],
+            }
+        live_objs = insp.get("objects") or {}
+        live_target = live_objs.get(tid)
+        if not isinstance(live_target, dict):
+            return {
+                "ok": False,
+                "passed": False,
+                "error": f"target_not_found_in_studio:{tid}",
+                "defects": [f"target_not_found_in_studio:{tid}"],
+            }
+        base_map = baseline_objects if isinstance(baseline_objects, dict) else {}
+        verdict = evaluate_instance_intent_constraints(
+            live_target,
+            constraints or {},
+            baseline_obj=base_map.get(tid),
+            other_objects=live_objs,
+            baseline_other_objects=base_map,
+        )
+        verdict["studioId"] = insp.get("studioId") or ""
+        verdict["targetObjectId"] = tid
+        verdict["liveObject"] = live_target
+        return verdict
+
+    def get_instance_edit_history(
+        self,
+        *,
+        object_id: str = "",
+        asset_wb: Any = None,
+        limit: int = 20,
+    ) -> Dict[str, Any]:
+        """Return exact persisted before/after property history so reverts never guess original values (EN-C02 / IN-C04)."""
+        self._reload_if_changed()
+        if asset_wb is not None and hasattr(asset_wb, "reload_state"):
+            asset_wb.reload_state()
+        oid = str(object_id or "").strip()
+        entries: List[Dict[str, Any]] = []
+        if asset_wb is not None:
+            for rec in (asset_wb._state.get("replacements") or []):
+                if not isinstance(rec, dict):
+                    continue
+                rec_oids = set(rec.get("targetObjectIds") or [])
+                if rec.get("targetObjectId"):
+                    rec_oids.add(str(rec.get("targetObjectId")))
+                if oid and oid not in rec_oids:
+                    continue
+                prev_parts = {
+                    str(p.get("name")): p
+                    for p in ((rec.get("previous") or {}).get("parts") or [])
+                    if isinstance(p, dict) and p.get("name")
+                }
+                after_parts = {
+                    str(p.get("name")): p
+                    for p in ((rec.get("after") or {}).get("parts") or [])
+                    if isinstance(p, dict) and p.get("name")
+                }
+                part_diffs: List[Dict[str, Any]] = []
+                for mp in ((rec.get("diff") or {}).get("modifiedParts") or []):
+                    if not isinstance(mp, dict):
+                        continue
+                    pname = str(mp.get("name") or "")
+                    flds = list(mp.get("fields") or [])
+                    before_vals = {fk: (prev_parts.get(pname) or {}).get(fk) for fk in flds}
+                    after_vals = {fk: (after_parts.get(pname) or {}).get(fk) for fk in flds}
+                    part_diffs.append({"part": pname, "fields": flds, "before": before_vals, "after": after_vals})
+                entries.append({
+                    "source": "asset_workbench",
+                    "replacementId": str(rec.get("replacementId") or ""),
+                    "targetObjectId": str(rec.get("targetObjectId") or ""),
+                    "targetPath": str(rec.get("targetPath") or ""),
+                    "mode": str(rec.get("mode") or rec.get("kind") or ""),
+                    "rolledBack": bool(rec.get("rolledBack", False)),
+                    "createdAt": str(rec.get("createdAt") or ""),
+                    "partDiffs": part_diffs,
+                    "hasExactBefore": bool(prev_parts),
+                })
+        for raw_rec in (self._state.get("rawEditHistory") or []):
+            if not isinstance(raw_rec, dict):
+                continue
+            if oid and str(raw_rec.get("targetObjectId") or "") != oid:
+                continue
+            entries.append(copy.deepcopy(raw_rec))
+        entries = list(reversed(entries[-max(1, int(limit or 20)):]))
+        return {
+            "ok": True,
+            "objectId": oid,
+            "count": len(entries),
+            "hasExactHistory": any(bool(e.get("hasExactBefore")) for e in entries),
+            "entries": entries,
+        }
+
+    def record_raw_edit_history(
+        self,
+        *,
+        target_object_id: str = "",
+        target_path: str = "",
+        before: Optional[Dict[str, Any]] = None,
+        after: Optional[Dict[str, Any]] = None,
+        summary: str = "",
+    ) -> Dict[str, Any]:
+        """Persist structured before/after facts captured from a raw Luau edit."""
+        self._reload_if_changed()
+        rec = {
+            "source": "raw_luau",
+            "entryId": f"raw_{uuid.uuid4().hex[:8]}",
+            "targetObjectId": str(target_object_id or ""),
+            "targetPath": str(target_path or ""),
+            "before": copy.deepcopy(before or {}),
+            "after": copy.deepcopy(after or {}),
+            "hasExactBefore": bool(before),
+            "summary": str(summary or ""),
+            "createdAt": _now_iso(),
+        }
+        hist = self._state.setdefault("rawEditHistory", [])
+        hist.append(rec)
+        if len(hist) > 100:
+            self._state["rawEditHistory"] = hist[-100:]
+        self._save()
+        return {"ok": True, "entry": rec}
+
+
+def _parse_hex_rgb(hex_str: str) -> Optional[Tuple[int, int, int]]:
+    s = str(hex_str or "").strip().lower()
+    if len(s) == 7 and s.startswith("#"):
+        try:
+            return (int(s[1:3], 16), int(s[3:5], 16), int(s[5:7], 16))
+        except ValueError:
+            return None
+    return None
+
+
+def _dist3(a: Any, b: Any) -> Optional[float]:
+    if not (isinstance(a, (list, tuple)) and isinstance(b, (list, tuple)) and len(a) == 3 and len(b) == 3):
+        return None
+    try:
+        dx = float(a[0]) - float(b[0])
+        dy = float(a[1]) - float(b[1])
+        dz = float(a[2]) - float(b[2])
+        return math.sqrt(dx * dx + dy * dy + dz * dz)
+    except (TypeError, ValueError):
+        return None
+
+
+def evaluate_instance_intent_constraints(
+    live_obj: Dict[str, Any],
+    constraints: Dict[str, Any],
+    *,
+    baseline_obj: Optional[Dict[str, Any]] = None,
+    other_objects: Optional[Dict[str, Dict[str, Any]]] = None,
+    baseline_other_objects: Optional[Dict[str, Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """Deterministic geometry & exact-property verifier for J05 / TR-C04 / MP-C08 / EN-C02 / FX-C03.
+
+    Rejects:
+    - Lantern lights placed far from the doorway (e.g. -18 X world_position_before_parent bug)
+    - Duplicate or missing lights, back-wall lights, or local offset drift after move/90-deg rotation
+    - Approximate hex colors when exact revert is required (#96c8ff != #93c5fd)
+    - Any unintended modification to preserved parts or untouched sibling objects
+    """
+    checks: List[Dict[str, Any]] = []
+    defects: List[str] = []
+
+    live_parts = {
+        str(p.get("name")): p
+        for p in (live_obj.get("parts") or [])
+        if isinstance(p, dict) and p.get("name")
+    }
+    base_parts = {
+        str(p.get("name")): p
+        for p in ((baseline_obj or {}).get("parts") or [])
+        if isinstance(p, dict) and p.get("name")
+    }
+
+    # 1. Exact part colors (zero tolerance for explicit revert / hard constraints)
+    exact_colors = constraints.get("exactPartColors")
+    if isinstance(exact_colors, dict):
+        for pname, exp_hex in exact_colors.items():
+            p = live_parts.get(str(pname))
+            if not p:
+                defects.append(f"exact_part_missing:{pname}")
+                checks.append({"kind": "exact_color", "part": pname, "passed": False, "reason": "part_missing"})
+                continue
+            actual_hex = str(p.get("color") or "").strip().lower()
+            want_hex = str(exp_hex or "").strip().lower()
+            ok = bool(want_hex) and actual_hex == want_hex
+            rec: Dict[str, Any] = {
+                "kind": "exact_color",
+                "part": pname,
+                "expected": want_hex,
+                "actual": actual_hex,
+                "passed": ok,
+            }
+            if not ok:
+                a_rgb = _parse_hex_rgb(actual_hex)
+                w_rgb = _parse_hex_rgb(want_hex)
+                if a_rgb and w_rgb:
+                    rec["channelDelta"] = [abs(a_rgb[i] - w_rgb[i]) for i in range(3)]
+                defects.append(f"exact_color_mismatch:{pname}:expected={want_hex}:actual={actual_hex}")
+            checks.append(rec)
+
+    # 2. Approximate part colors (explicitly opted-in for natural-language aesthetic colors only)
+    approx_colors = constraints.get("approximatePartColors")
+    if isinstance(approx_colors, dict):
+        for pname, spec in approx_colors.items():
+            p = live_parts.get(str(pname))
+            if not p:
+                defects.append(f"approx_part_missing:{pname}")
+                checks.append({"kind": "approx_color", "part": pname, "passed": False, "reason": "part_missing"})
+                continue
+            want_hex = str(spec.get("target") if isinstance(spec, dict) else spec).strip().lower()
+            max_delta = int(spec.get("maxChannelDelta", 35)) if isinstance(spec, dict) else 35
+            actual_hex = str(p.get("color") or "").strip().lower()
+            a_rgb = _parse_hex_rgb(actual_hex)
+            w_rgb = _parse_hex_rgb(want_hex)
+            if not (a_rgb and w_rgb):
+                ok = actual_hex == want_hex
+                deltas = None
+            else:
+                deltas = [abs(a_rgb[i] - w_rgb[i]) for i in range(3)]
+                ok = max(deltas) <= max_delta
+            checks.append({
+                "kind": "approx_color",
+                "part": pname,
+                "expected": want_hex,
+                "actual": actual_hex,
+                "maxChannelDelta": max_delta,
+                "channelDelta": deltas,
+                "passed": ok,
+            })
+            if not ok:
+                defects.append(f"approx_color_mismatch:{pname}:expected={want_hex}:actual={actual_hex}")
+
+    # 3. Preserved parts (compared strictly against baseline_obj)
+    preserved = constraints.get("preservedParts")
+    if isinstance(preserved, list) and base_parts:
+        for pname in preserved:
+            lp = live_parts.get(str(pname))
+            bp = base_parts.get(str(pname))
+            if not lp or not bp:
+                defects.append(f"preserved_part_missing:{pname}")
+                checks.append({"kind": "preserved_part", "part": pname, "passed": False, "reason": "part_missing"})
+                continue
+            color_ok = str(lp.get("color") or "").lower() == str(bp.get("color") or "").lower()
+            size_d = _dist3(lp.get("size"), bp.get("size"))
+            size_ok = size_d is None or size_d <= 0.05
+            ok = color_ok and size_ok
+            checks.append({
+                "kind": "preserved_part",
+                "part": pname,
+                "passed": ok,
+                "expectedColor": bp.get("color"),
+                "actualColor": lp.get("color"),
+                "sizeDelta": size_d,
+            })
+            if not ok:
+                defects.append(f"preserved_part_changed:{pname}")
+
+    # 4. Doorway light placement geometry check (MP-C08 / TR-C04 / FX-C03)
+    door_cfg = constraints.get("doorwayLight")
+    if isinstance(door_cfg, dict):
+        lights = [l for l in (live_obj.get("lights") or []) if isinstance(l, dict)]
+        doorways = [d for d in (live_obj.get("doorways") or []) if isinstance(d, dict)]
+        exp_count = door_cfg.get("expectedLightCount")
+        if exp_count is not None:
+            cnt_ok = len(lights) == int(exp_count)
+            checks.append({"kind": "light_count", "expected": int(exp_count), "actual": len(lights), "passed": cnt_ok})
+            if not cnt_ok:
+                defects.append(f"light_count_mismatch:expected={int(exp_count)}:actual={len(lights)}")
+        target_door = None
+        door_name = str(door_cfg.get("doorPartName") or "").strip()
+        if door_name:
+            target_door = next((d for d in doorways if str(d.get("name")) == door_name), None)
+        elif doorways:
+            target_door = doorways[0]
+        max_dist = float(door_cfg.get("maxDistanceToDoor", 6.0))
+        req_front = bool(door_cfg.get("requireFrontSide", True))
+        req_inside = bool(door_cfg.get("requireParentedInsideTarget", True))
+        exp_local = door_cfg.get("expectedLocalPos")
+        local_tol = float(door_cfg.get("localPosTolerance", 0.25))
+        if not lights and (exp_count is None or int(exp_count) > 0):
+            defects.append("doorway_light_missing")
+            checks.append({"kind": "doorway_light", "passed": False, "reason": "no_light_found"})
+        for idx, lt in enumerate(lights):
+            if req_inside and not lt.get("attachedInsideTarget", False):
+                defects.append(f"light_not_parented_inside_target:{lt.get('name', idx)}")
+                checks.append({"kind": "light_parenting", "light": lt.get("name"), "passed": False})
+            wpos = lt.get("worldPos")
+            lpos = lt.get("localPos")
+            if target_door is not None and isinstance(wpos, list) and len(wpos) == 3:
+                d_door = _dist3(wpos, target_door.get("worldPos"))
+                dist_ok = d_door is not None and d_door <= max_dist
+                checks.append({
+                    "kind": "doorway_distance",
+                    "light": lt.get("name"),
+                    "door": target_door.get("name"),
+                    "distance": round(d_door, 3) if d_door is not None else None,
+                    "maxDistance": max_dist,
+                    "passed": dist_ok,
+                })
+                if not dist_ok:
+                    defects.append(
+                        f"light_too_far_from_doorway:{lt.get('name')}:dist={round(d_door, 2) if d_door is not None else 'unknown'}>max={max_dist}"
+                    )
+                if req_front and isinstance(target_door.get("outwardNormal"), list) and len(target_door["outwardNormal"]) == 3:
+                    dw = target_door.get("worldPos") or [0, 0, 0]
+                    on = target_door["outwardNormal"]
+                    dot = (
+                        (float(wpos[0]) - float(dw[0])) * float(on[0])
+                        + (float(wpos[2]) - float(dw[2])) * float(on[2])
+                    )
+                    front_ok = dot >= -0.35
+                    checks.append({
+                        "kind": "doorway_front_side",
+                        "light": lt.get("name"),
+                        "outwardDot": round(dot, 3),
+                        "passed": front_ok,
+                    })
+                    if not front_ok:
+                        defects.append(f"light_behind_doorway:{lt.get('name')}:outwardDot={round(dot, 3)}")
+            if isinstance(exp_local, (list, tuple)) and len(exp_local) == 3 and isinstance(lpos, list) and len(lpos) == 3:
+                ld = _dist3(lpos, exp_local)
+                loc_ok = ld is not None and ld <= local_tol
+                checks.append({
+                    "kind": "light_local_invariance",
+                    "light": lt.get("name"),
+                    "expectedLocalPos": list(exp_local),
+                    "actualLocalPos": lpos,
+                    "delta": round(ld, 4) if ld is not None else None,
+                    "tolerance": local_tol,
+                    "passed": loc_ok,
+                })
+                if not loc_ok:
+                    defects.append(f"light_local_drift:{lt.get('name')}:delta={round(ld, 3) if ld is not None else 'unknown'}")
+
+    # 5. Untouched sibling objects (e.g. House B)
+    untouched = constraints.get("untouchedObjectIds")
+    if isinstance(untouched, list) and isinstance(other_objects, dict) and isinstance(baseline_other_objects, dict):
+        for oid in untouched:
+            lo = other_objects.get(str(oid))
+            bo = baseline_other_objects.get(str(oid))
+            if not isinstance(lo, dict) or not isinstance(bo, dict):
+                defects.append(f"untouched_object_missing:{oid}")
+                checks.append({"kind": "untouched_object", "objectId": oid, "passed": False, "reason": "missing"})
+                continue
+            lo_parts = {str(p.get("name")): p for p in (lo.get("parts") or []) if isinstance(p, dict)}
+            bo_parts = {str(p.get("name")): p for p in (bo.get("parts") or []) if isinstance(p, dict)}
+            part_diffs = [
+                pn for pn, bp in bo_parts.items()
+                if pn not in lo_parts or str(lo_parts[pn].get("color") or "").lower() != str(bp.get("color") or "").lower()
+            ]
+            lights_ok = len(lo.get("lights") or []) == len(bo.get("lights") or [])
+            piv_d = _dist3(lo.get("pivot"), bo.get("pivot"))
+            piv_ok = piv_d is None or piv_d <= 0.05
+            ok = (len(part_diffs) == 0) and lights_ok and piv_ok
+            checks.append({
+                "kind": "untouched_object",
+                "objectId": oid,
+                "partDiffs": part_diffs,
+                "lightsOk": lights_ok,
+                "pivotDelta": piv_d,
+                "passed": ok,
+            })
+            if not ok:
+                defects.append(f"untouched_object_modified:{oid}")
+
+    passed = len(defects) == 0
+    return {
+        "ok": True,
+        "passed": passed,
+        "checkCount": len(checks),
+        "checks": checks,
+        "defects": defects,
+        "summary": "all_constraints_verified" if passed else f"failed_{len(defects)}_constraints",
+    }
 
 
 def build_operation_envelope(

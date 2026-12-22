@@ -45,7 +45,7 @@ CREATOR_WORKBENCH_TOOL_SCHEMAS: list[dict[str, Any]] = [
     },
     {
         "name": "creation_flow_action",
-        "description": "Flexible non-linear creation flow & bidirectional cross-workbench handoff: catalog, state, world_state_snapshot, start_flow, promote_to_map, extract_from_map, writeback_to_map, undo_instance_edit, attach_vfx_sync, bind_concept.",
+        "description": "Flexible non-linear creation flow & bidirectional cross-workbench handoff: catalog, state, world_state_snapshot, inspect_instance_spatial, verify_instance_constraints, instance_edit_history, start_flow, promote_to_map, extract_from_map, writeback_to_map, undo_instance_edit, attach_vfx_sync, bind_concept.",
         "parameters": {"type": "object", "properties": {"action": {"type": "string"}, "payload": {"type": "object"}}, "required": ["action"]},
     },
 ]
@@ -340,6 +340,8 @@ async def _exec_asset_vfx(name: str, action: str, args: dict[str, Any], payload:
             expected_studio_id=str(payload.get("expectedStudioId") or payload.get("studioId") or ""),
             expected_project_id=str(payload.get("projectId") or payload.get("expectedProjectId") or ""),
             instance_refs=payload.get("instanceRefs") if isinstance(payload.get("instanceRefs"), dict) else cf._state.get("instanceRefs"),
+            attach_part_name=str(payload.get("attachPartName") or ""),
+            local_offset=payload.get("localOffset") if isinstance(payload.get("localOffset"), list) else None,
         )
     if action == "list_mounts":
         vw.reload_state()
@@ -480,6 +482,28 @@ async def execute_creator_workbench_tool(
                     bridge=studio_bridge,
                     project_id=str(payload.get("projectId") or ""),
                     target_object_ids=payload.get("targetObjectIds"),
+                    include_geometry=bool(payload.get("includeGeometry", False)),
+                )
+            if action == "inspect_instance_spatial":
+                return await cf.inspect_instance_spatial(
+                    bridge=studio_bridge,
+                    target_object_ids=payload.get("targetObjectIds"),
+                    project_id=str(payload.get("projectId") or ""),
+                )
+            if action == "verify_instance_constraints":
+                return await cf.verify_instance_constraints(
+                    bridge=studio_bridge,
+                    target_object_id=str(payload.get("targetObjectId") or ""),
+                    constraints=payload.get("constraints") if isinstance(payload.get("constraints"), dict) else {},
+                    baseline_objects=payload.get("baselineObjects") if isinstance(payload.get("baselineObjects"), dict) else None,
+                    other_object_ids=payload.get("otherObjectIds") if isinstance(payload.get("otherObjectIds"), list) else None,
+                    project_id=str(payload.get("projectId") or ""),
+                )
+            if action == "instance_edit_history":
+                return cf.get_instance_edit_history(
+                    object_id=str(payload.get("objectId") or ""),
+                    asset_wb=aw,
+                    limit=int(payload.get("limit", 20)),
                 )
             if action == "start_flow":
                 return cf.start_flow(
