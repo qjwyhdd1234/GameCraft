@@ -23,7 +23,7 @@ function fixtures() {
     '/api/sessions': { sessions: [{ id: 'chat-1', title: 'QA', project_id: project.id }] },
     '/api/genex/state': { board: { places: {}, picks: {}, notes: [], stickies: [] }, designItems: [], assetItems: [] },
     '/api/studio/status': { connected: false, studios: [] },
-    '/api/map-editor/assets': { assets: [{ id: 'pine' }] },
+    '/api/map-editor/assets': { assets: [{ id: 'pine', name: '我的松树' }] },
     '/api/map-editor/state': { ok: true, state: { lockedObjects: { pine: true } } },
     '/api/evolution/status': { baseVersion: '0.10.3', recentLogs: [] },
     '/api/evolution/overlays/combined.css': '',
@@ -31,7 +31,7 @@ function fixtures() {
   window.writes = [];
   window.bodies = {};
   window.answers = data;
-  data['/api/map-editor/scatter/estimate'] = { ok: true, estimatedCount: 22, placements: [{ objectId: 'p1', name: '松树', pos: [0, 0, 0] }] };
+  data['/api/map-editor/scatter/estimate'] = { ok: true, estimatedCount: 22, planId: 'test-plan', assetVersions: {pine:'v1'}, placements: [{ objectId: 'p1', name: '松树', pos: [0, 0, 0] }] };
   data['/api/map-editor/scatter/apply'] = { ok: false, error: '实机回读未完成' };
   data['/api/m4/creative-card/fixture'] = { ok: true, card: { mustPreserve: ['林间蓝光'], playerRole: '向导' } };
   data['/api/m4/creative-card'] = { ok: true };
@@ -91,7 +91,7 @@ async function run() {
       await page.addStyleTag({ content: fs.readFileSync(path.join(frontend, 'src', file), 'utf8') });
     }
     await page.addScriptTag({ content: bundle });
-    await page.waitForFunction(() => window.ui && !document.querySelector('.mc-splash-overlay'));
+    await page.waitForFunction(() => window.ui && document.querySelector('.composer-input') && !document.querySelector('.mc-splash-overlay'));
     async function send(action, payload, ok = true, source = 'voice') {
       const result = await page.evaluate(async ({ action, payload, source }) => {
         window.ack = null;
@@ -111,6 +111,12 @@ async function run() {
       await send('ui.toggle_panel', { panel: 'creator_workbench', open: true, tab: 'workbench' });
       await page.locator('.gc-stage-col canvas').waitFor();
       await page.waitForFunction(() => window.bodies['/api/workbench/context']?.stageFrameJpegB64);
+      const blank = await snapshot();
+      assert.deepEqual(blank.parts, []);
+      await send('agent.stage_apply', {revision:blank.revision, parts:[
+        {name:'Trunk',shape:'cylinder',pos:[0,2,0],size:[1,4,1],color:'#5c4033'},
+        {name:'CanopyLower',shape:'ball',pos:[0,4,0],size:[3,3,3],color:'#2d6a4f'}
+      ]},true,'editor_agent');
       const original = await snapshot();
       assert.equal(original.session, 'chat-1');
       assert.equal(original.project, 'fixture');
@@ -130,10 +136,12 @@ async function run() {
       await page.waitForFunction(() => window.bodies['/api/workbench/context']?.stageParts[1]?.color === '#2d6a4f');
       assert.deepEqual((await snapshot()).parts, original.parts);
       await send('ui.navigate', { tab: 'map' });
-      await page.locator('.gc-stage-col canvas').waitFor({state: 'detached'});
+      // Keep the camera and WebGL context across tab switches without showing a second editor.
+      await page.locator('.gc-stage-col canvas').waitFor({state: 'hidden'});
+      assert.equal(await page.locator('.gc-stage-col canvas').count(), 1);
       await send('agent.stage_apply', update, false, 'editor_agent');
       for (const [editor, change] of [
-        ['vfx', { 'core.color': '#0099ff', 'sparks.rate': 60 }],
+        ['vfx', { 'core.enabled': true, 'core.color': '#0099ff', 'core.intensity': 1.1, 'sparks.enabled':true, 'sparks.color':'#112233', 'sparks.rate': 60 }],
         ['entity', { WalkSpeed: 32, JumpHeight: 14 }],
         ['map', { maxItems: 2 }],
       ]) {
@@ -142,6 +150,7 @@ async function run() {
         if (editor === 'map') await page.locator('.gc-asset-chip').first().waitFor();
         const initial = await snapshot();
         assert.equal(initial.editor, editor);
+        if (editor === 'vfx') assert.equal(Object.entries(initial.values).some(([k,v])=>k.endsWith('.enabled') && v),false);
         const draft = { editor, revision: initial.revision, values: { ...initial.values, ...change } };
         if (editor === 'map') draft.placements = [1,2].map(index => ({objectId: 'tree'+index, pos:[index*8,0,4]}));
         await send('agent.stage_apply', draft, false);
@@ -165,11 +174,11 @@ async function run() {
     await settings('voice');
     await page.locator('.settings-nav-item.active').filter({ hasText: '语音' }).waitFor();
     await settings('map_editor');
-    await map.click({ trial: true });
+    assert.equal(await map.isDisabled(), true);
     await page.getByText(/素材库（1）与批次撤销（0）/).waitFor();
     await shot('map');
     await send('ui.open_settings_tab', { tab: 'unknown_page' }, false);
-    await map.click({ trial: true });
+    assert.equal(await map.isDisabled(), true);
     for (const [tab, name] of [['entity_inspector','实体角色配置器'], ['playable','可玩样板'], ['vfx','特效编辑器'], ['multi_engine','多引擎'], ['m4','M4 创意卡'], ['map-editor','地图编辑器']]) {
       await send('ui.navigate', { tab });
       await page.getByRole('navigation', { name: '核心编辑器' }).getByRole('button', { name, pressed: true }).waitFor();
@@ -177,15 +186,18 @@ async function run() {
     await send('ui.toggle_panel', { panel: 'map_editor', open: false });
     assert.equal(await page.locator('.gc-creator').count(), 0);
     await send('ui.toggle_panel', { panel: 'map_editor', open: true });
-    await map.click({ trial: true });
+    assert.equal(await map.isDisabled(), true);
     await send('ui.toggle_panel', { panel: 'evolution', open: true });
     await settings('map');
-    await map.click({ trial: true });
+    assert.equal(await map.isDisabled(), true);
     assert.deepEqual(await page.evaluate(() => writes), baseline);
-    await page.getByRole('button', {name: /预览撒点/}).click();
+    await page.getByRole('button', {name:'我的松树', pressed: false}).click();
+    await map.click();
     await page.getByText('预计可放置 22 件，尚未写入').waitFor();
     await page.getByRole('button', {name: '写入 Studio'}).click();
-    await page.getByText(/提交撒点批次 未完成.*实机回读未完成/).waitFor();
+    assert.deepEqual(await page.evaluate(() => bodies['/api/map-editor/scatter/apply']),
+      {planId:'test-plan', projectId:'fixture', assetVersions:{pine:'v1'}});
+    await page.locator('.gc-wb-status').filter({hasText:/提交撒点批次 未完成.*实机回读未完成/}).waitFor();
     assert.equal(await page.getByText('整批撤销').isDisabled(), true);
     await send('ui.navigate', {tab: 'm4'});
     await page.waitForFunction(() => [...document.querySelectorAll('input')].some(x=>x.value==='林间蓝光'));

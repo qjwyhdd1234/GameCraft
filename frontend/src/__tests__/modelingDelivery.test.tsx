@@ -146,7 +146,7 @@ describe("Modeling Deliverable Card & Honest Critic Display (R2.10 Track C)", ()
     expect(screen.queryByRole("button", { name: "主动投放 Studio" })).toBeNull();
   });
 
-  it("shows editable parametric draft badge and hides place button when already placed", () => {
+  it("shows editable model draft badge and hides place button when already placed", () => {
     const draftDeliverable: TurnDeliverable = {
       type: "model_3d",
       name: "ParametricPine",
@@ -161,7 +161,7 @@ describe("Modeling Deliverable Card & Honest Critic Display (R2.10 Track C)", ()
     renderChatWith([makeAssistantMessage(draftDeliverable)]);
 
     const card = screen.getByTestId("deliverable-card");
-    expect(card.textContent).toContain("参数化可编辑草稿");
+    expect(card.textContent).toContain("可编辑模型草稿");
     expect(card.textContent).toContain("31 部件");
     expect(card.textContent).toContain("已投放 Studio");
     expect(screen.queryByRole("button", { name: "主动投放 Studio" })).toBeNull();

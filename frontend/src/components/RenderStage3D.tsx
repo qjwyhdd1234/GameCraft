@@ -45,23 +45,6 @@ export interface EntityStageState {
   autoRotate: boolean;
 }
 
-export const DEMO_TREE_PARTS: StagePart[] = [
-  { name: "Trunk", shape: "cylinder", pos: [0, 2.2, 0], size: [1.1, 4.4, 1.1], color: "#5c4033" },
-  { name: "CanopyLower", shape: "ball", pos: [0, 4.8, 0], size: [4.2, 3.0, 4.2], color: "#2d6a4f" },
-  { name: "CanopyMid", shape: "ball", pos: [0.2, 6.4, -0.1], size: [3.2, 2.5, 3.2], color: "#40916c" },
-  { name: "CanopyTop", shape: "ball", pos: [-0.1, 7.8, 0.1], size: [2.0, 1.8, 2.0], color: "#52b788" },
-  { name: "GlowFruit_1", shape: "ball", pos: [1.5, 4.5, 0.9], size: [0.45, 0.45, 0.45], color: "#fde047" },
-  { name: "GlowFruit_2", shape: "ball", pos: [-1.2, 5.6, 1.0], size: [0.42, 0.42, 0.42], color: "#7dd3fc" },
-];
-
-export const DEMO_LANTERN_PARTS: StagePart[] = [
-  { name: "PostBase", shape: "cylinder", pos: [0, 0.25, 0], size: [1.1, 0.5, 1.1], color: "#334155" },
-  { name: "PostShaft", shape: "cylinder", pos: [0, 2.6, 0], size: [0.32, 4.6, 0.32], color: "#1e293b" },
-  { name: "LanternHousing", shape: "block", pos: [0, 5.1, 0], size: [0.95, 1.15, 0.95], color: "#0f172a" },
-  { name: "LanternGlass", shape: "block", pos: [0, 5.1, 0], size: [0.76, 0.85, 0.76], color: "#fef08a", transparency: 0.25 },
-  { name: "LanternCap", shape: "wedge", pos: [0, 5.85, 0], size: [1.1, 0.45, 1.1], color: "#1e293b" },
-];
-
 export const DEMO_CHARACTER_PARTS: StagePart[] = [
   { name: "LeftLeg", shape: "block", pos: [-0.45, 1.0, 0], size: [0.7, 2.0, 0.7], color: "#1d4ed8" },
   { name: "RightLeg", shape: "block", pos: [0.45, 1.0, 0], size: [0.7, 2.0, 0.7], color: "#1d4ed8" },
@@ -92,6 +75,25 @@ function makeWedgeGeometry(): THREE.BufferGeometry {
   g.setAttribute("position", new THREE.BufferAttribute(positions, 3));
   g.computeVertexNormals();
   return g;
+}
+
+// A rotated wedge lacks two corners of its bounding box. Including those
+// corners makes the reported dimensions of a faceted model too large.
+export function partBounds(p: StagePart): [number, number, number, number, number, number] {
+  const [x, y, z] = p.size.map(n => Math.abs(n) * 0.5);
+  const m = new THREE.Matrix4().makeRotationFromEuler(new THREE.Euler(...(p.rot ?? [0, 0, 0]))).elements;
+  const limits = (i: number): [number, number] => {
+    const dx = Math.abs(m[i]) * x, dy = m[i+4] * y, dz = m[i+8] * z;
+    if (p.shape === "wedge") {
+      const yz = [-dy-dz, -dy+dz, dy+dz];
+      return [p.pos[i] - dx + Math.min(...yz), p.pos[i] + dx + Math.max(...yz)];
+    }
+    const radius = p.shape === "ball" || p.shape === "sphere" ? Math.hypot(dx, dy, dz)
+      : p.shape === "cylinder" ? Math.hypot(dx, dz) + Math.abs(dy)
+      : dx + Math.abs(dy) + Math.abs(dz);
+    return [p.pos[i] - radius, p.pos[i] + radius];
+  };
+  return [...limits(0), ...limits(1), ...limits(2)];
 }
 
 export function estimatePartTriangles(p: StagePart): number {
@@ -134,10 +136,10 @@ function resolveActiveParts(
   parts: StagePart[] | undefined,
   vfxShowProp: boolean | undefined
 ): StagePart[] {
+  if (mode === "vfx") return vfxShowProp ? parts ?? [] : [];
   if (parts && parts.length > 0) return parts;
   if (mode === "entity") return DEMO_CHARACTER_PARTS;
-  if (mode === "vfx") return vfxShowProp !== false ? DEMO_LANTERN_PARTS : [];
-  return DEMO_TREE_PARTS;
+  return parts ?? [];
 }
 
 interface VfxSceneObjects {
@@ -151,7 +153,10 @@ interface VfxSceneObjects {
 export const RenderStage3D: React.FC<{
   mode: "modeling" | "vfx" | "entity";
   title?: string;
+  fitOnLoad?: number;
+  active?: boolean;
   parts?: StagePart[];
+  emptyMessage?: string;
   onRendered?: (parts: StagePart[]) => void;
   sockets?: StageSocket[];
   selectedPartName?: string;
@@ -165,10 +170,12 @@ export const RenderStage3D: React.FC<{
   jumpTrigger?: number;
   stageCommand?: { seq: number; action: string; payload: Record<string, any> } | null;
 }> = ({
-  mode, title, parts, sockets = [], selectedPartName, onSelectPart, onTransformPart, onFrameCaptured, onRendered,
+  mode, title, emptyMessage, fitOnLoad, active = true, parts, sockets = [], selectedPartName, onSelectPart, onTransformPart, onFrameCaptured, onRendered,
   scaleVec = [1, 1, 1], tintHex, vfx, entity, jumpTrigger = 0, stageCommand,
 }) => {
   const hostRef = useRef<HTMLDivElement | null>(null);
+  const activeRef = useRef(active);
+  activeRef.current = active;
   const sceneRef = useRef<THREE.Scene | null>(null);
   const camRef = useRef<THREE.PerspectiveCamera | null>(null);
   const rendererRef = useRef<THREE.WebGLRenderer | null>(null);
@@ -190,7 +197,7 @@ export const RenderStage3D: React.FC<{
   const pendingFirstFrameRef = useRef<{ pending: boolean; parts: StagePart[] }>({ pending: false, parts: [] });
 
   const [wireframe, setWireframe] = useState(false);
-  const [showSockets, setShowSockets] = useState(true);
+  const [showSockets, setShowSockets] = useState(false);
   const [gizmoMode, setGizmoMode] = useState<"translate" | "rotate" | "scale" | "off">("translate");
   const [walkTest, setWalkTest] = useState(true);
   const [geometryRev, setGeometryRev] = useState(0);
@@ -225,11 +232,10 @@ export const RenderStage3D: React.FC<{
     [mode, parts, vfx?.showProp]
   );
 
-  // Always mark pendingFirstFrame when the activeParts reference changes so
-  // callers waiting on onRendered(parts) receive confirmation matching the ref.
+  // Parameter-only changes also need a fresh frame acknowledgement.
   useEffect(() => {
     pendingFirstFrameRef.current = { pending: true, parts: activeParts };
-  }, [activeParts]);
+  }, [activeParts, vfx, entity, active]);
 
   const partGeometryKey = useMemo(
     () =>
@@ -250,7 +256,7 @@ export const RenderStage3D: React.FC<{
   );
 
   const socketsKey = useMemo(
-    () => JSON.stringify(sockets.length ? sockets : [{ name: "lantern_flame", offset: [0, 5.2, 0] }]),
+    () => JSON.stringify(sockets),
     [sockets]
   );
 
@@ -285,9 +291,10 @@ export const RenderStage3D: React.FC<{
   }, [mode]);
 
   const fitCamera = () => {
-    const cam = camRef.current, ctrl = ctrlRef.current, group = subjectRef.current;
+    const cam = camRef.current, ctrl = ctrlRef.current, group = partMeshGroupRef.current;
     if (!cam || !ctrl || !group) return;
-    const box = new THREE.Box3().setFromObject(group);
+    group.updateWorldMatrix(true, true);
+    const box = new THREE.Box3().setFromObject(group, true);
     if (box.isEmpty()) {
       ctrl.target.set(0, 3.0, 0);
       cam.position.set(8.5, 6.2, 9.5);
@@ -295,11 +302,23 @@ export const RenderStage3D: React.FC<{
       return;
     }
     const center = box.getCenter(new THREE.Vector3());
-    const size = box.getSize(new THREE.Vector3());
-    const radius = Math.max(0.9, size.length() * 0.5);
-    const fovRad = THREE.MathUtils.degToRad(cam.fov || 42);
-    const dist = Math.max(3.2, (radius / Math.sin(fovRad / 2)) * 1.18);
-    const dir = new THREE.Vector3(0.74, 0.52, 0.86).normalize();
+    const dir = new THREE.Vector3(0.74, 0.52, -0.86).normalize();
+    const right = new THREE.Vector3().crossVectors(cam.up, dir).normalize();
+    const up = new THREE.Vector3().crossVectors(dir, right);
+    const tan = Math.tan(THREE.MathUtils.degToRad(cam.fov / 2));
+    // Fit mesh vertices to both axes, with room for the stage controls.
+    let dist = 1;
+    const v = new THREE.Vector3();
+    for (const mesh of meshesRef.current) {
+      const positions = mesh.geometry.getAttribute("position");
+      for (let i = 0; i < positions.count; i++) {
+        v.fromBufferAttribute(positions, i).applyMatrix4(mesh.matrixWorld).sub(center);
+        const extent = Math.max(Math.abs(v.dot(up)) / 0.76, Math.abs(v.dot(right)) / (0.86 * cam.aspect));
+        dist = Math.max(dist, v.dot(dir) + extent / tan);
+      }
+    }
+    cam.far = Math.max(200, dist + box.getSize(v).length());
+    cam.updateProjectionMatrix();
     ctrl.target.copy(center);
     cam.position.copy(center).addScaledVector(dir, dist);
     ctrl.update();
@@ -312,7 +331,7 @@ export const RenderStage3D: React.FC<{
   const setView = (preset: "iso" | "front" | "side" | "top") => {
     const cam = camRef.current, ctrl = ctrlRef.current;
     if (!cam || !ctrl) return;
-    const group = subjectRef.current;
+    const group = partMeshGroupRef.current;
     const box = group ? new THREE.Box3().setFromObject(group) : null;
     const center = box && !box.isEmpty() ? box.getCenter(new THREE.Vector3()) : new THREE.Vector3(0, 3.0, 0);
     const size = box && !box.isEmpty() ? box.getSize(new THREE.Vector3()) : new THREE.Vector3(6, 6, 6);
@@ -449,9 +468,15 @@ export const RenderStage3D: React.FC<{
     renderer.domElement.addEventListener("pointerdown", onPointerDown);
 
     const ro = new ResizeObserver(() => {
+      if (!el.clientWidth || !el.clientHeight) return;
       const nw = Math.max(el.clientWidth, 240);
       const nh = Math.max(el.clientHeight, 220);
+      const oldAspect = camera.aspect;
       camera.aspect = nw / nh;
+      if (modeRef.current === "modeling" && camera.aspect !== oldAspect) {
+        const ratio = Math.min(1, oldAspect) / Math.min(1, camera.aspect);
+        camera.position.sub(controls.target).multiplyScalar(ratio).add(controls.target);
+      }
       camera.updateProjectionMatrix();
       renderer.setSize(nw, nh);
     });
@@ -519,8 +544,8 @@ export const RenderStage3D: React.FC<{
       ? (vfx?.backdrop === "day" ? 0xcbd5e1 : vfx?.backdrop === "dusk" ? 0x1e1b4b : 0x070b14)
       : 0x0b101c;
     scene.background = new THREE.Color(bgHex);
-    amb.intensity = mode === "vfx" && vfx?.backdrop === "night" ? 0.25 : 0.72;
-    key.intensity = mode === "vfx" && vfx?.backdrop === "night" ? 0.45 : 1.15;
+    amb.intensity = mode === "modeling" ? 1.15 : mode === "vfx" && vfx?.backdrop === "night" ? 0.25 : 0.72;
+    key.intensity = mode === "modeling" ? 1.55 : mode === "vfx" && vfx?.backdrop === "night" ? 0.45 : 1.15;
     if (subjectGroup && mode !== "entity") {
       subjectGroup.position.y = 0;
       subjectGroup.rotation.y = 0;
@@ -583,8 +608,7 @@ export const RenderStage3D: React.FC<{
     disposeObject3D(socketGroup);
     socketGroup.clear();
     if (mode === "modeling") {
-      const sockList = sockets.length ? sockets : [{ name: "lantern_flame", offset: [0, 5.2, 0] as [number, number, number] }];
-      for (const sk of sockList) {
+      for (const sk of sockets) {
         const sMesh = new THREE.Mesh(new THREE.SphereGeometry(0.24, 14, 12), new THREE.MeshBasicMaterial({ color: 0xf59e0b }));
         sMesh.name = `socket:${sk.name}`;
         sMesh.position.set(sk.offset[0], sk.offset[1], sk.offset[2]);
@@ -593,13 +617,19 @@ export const RenderStage3D: React.FC<{
     }
   }, [mode, socketsKey]);
 
+  // Keep user orbit and zoom on edits. Only reframe when loading a different asset.
+  useEffect(() => {
+    if (mode === "modeling" && fitOnLoad) fitCamera();
+  }, [mode, fitOnLoad]);
+
   useEffect(() => {
     const vfxGroup = vfxGroupRef.current;
     if (!vfxGroup) return;
     disposeObject3D(vfxGroup);
     vfxGroup.clear();
 
-    const anchorY = vfx?.showProp !== false ? 5.15 : 2.6;
+    const anchorY = mode === "vfx" && activeParts.length
+      ? Math.max(...activeParts.map(part => part.pos[1] + part.size[1] / 2)) : 2.6;
     let core: THREE.Mesh | null = null;
     let sparks: THREE.Points | null = null;
     let smoke: THREE.Points | null = null;
@@ -647,7 +677,7 @@ export const RenderStage3D: React.FC<{
       }
     }
     vfxObjectsRef.current = { core, sparks, smoke, light, anchorY };
-  }, [mode, vfxLayersKey]);
+  }, [mode, vfxLayersKey, activeParts]);
 
   useEffect(() => {
     const entityOverlayGroup = entityOverlayGroupRef.current;
@@ -755,6 +785,7 @@ export const RenderStage3D: React.FC<{
 
     const tick = (now: number) => {
       raf = requestAnimationFrame(tick);
+      if (!activeRef.current) return;
       const renderer = rendererRef.current;
       const scene = sceneRef.current;
       const camera = camRef.current;
@@ -833,16 +864,15 @@ export const RenderStage3D: React.FC<{
 
   const modelingStats = useMemo(() => {
     if (mode !== "modeling") return null;
-    const active = parts && parts.length > 0 ? parts : DEMO_TREE_PARTS;
+    if (!parts?.length) return null;
+    const active = parts;
     let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity, minZ = Infinity, maxZ = -Infinity;
     let tris = 0;
     for (const p of active) {
-      const hx = Math.abs(p.size[0] || 0) * 0.5;
-      const hy = Math.abs(p.size[1] || 0) * 0.5;
-      const hz = Math.abs(p.size[2] || 0) * 0.5;
-      minX = Math.min(minX, p.pos[0] - hx); maxX = Math.max(maxX, p.pos[0] + hx);
-      minY = Math.min(minY, p.pos[1] - hy); maxY = Math.max(maxY, p.pos[1] + hy);
-      minZ = Math.min(minZ, p.pos[2] - hz); maxZ = Math.max(maxZ, p.pos[2] + hz);
+      const [x0, x1, y0, y1, z0, z1] = partBounds(p);
+      minX = Math.min(minX, x0); maxX = Math.max(maxX, x1);
+      minY = Math.min(minY, y0); maxY = Math.max(maxY, y1);
+      minZ = Math.min(minZ, z0); maxZ = Math.max(maxZ, z1);
       tris += estimatePartTriangles(p);
     }
     const w = Number.isFinite(minX) ? Math.max(0, (maxX - minX) * scaleVec[0]) : 0;
@@ -874,6 +904,9 @@ export const RenderStage3D: React.FC<{
           {mode === "entity" && <button type="button" aria-pressed={walkTest} onClick={() => setWalkTest((v) => !v)}>{walkTest ? "暂停步伐" : "步伐试测"}</button>}
         </div>
       </div>
+      {mode === "modeling" && !activeParts.length && (
+        <div className="gc-empty-model" role="status">{emptyMessage || "在对话中描述模型，生成的部件会逐步出现在这里"}</div>
+      )}
       {mode === "modeling" && modelingStats && (
         <div className="gc-stage-entity-hud" style={{ display: "flex", justifyContent: "space-between", gap: 8, fontSize: 11 }}>
           <span>{modelingStats.count} 部件 · 尺寸 {modelingStats.w.toFixed(1)}×{modelingStats.h.toFixed(1)}×{modelingStats.d.toFixed(1)}m · 约 {modelingStats.tris} 面</span>

@@ -142,9 +142,6 @@ function makeR1MockFetch(captured: CallRec[]) {
         playing: true,
       });
     }
-    if (url.includes("/api/workbench/assets/tree/presets")) {
-      return jsonResp({ ok: true, presets: [{ id: "pine", label: "古松" }] });
-    }
     return jsonResp({ ok: true, assets: [], drafts: [], presets: [], state: { batches: [] } });
   });
 }
@@ -167,48 +164,28 @@ describe("Foundation Round 1 UI Closure (J05 / J06 / MD04 / MD08 / FX04 / Sec 05
     window.localStorage.clear();
   });
 
-  it("MD04/MD08: preserves manual roof color override and added part across same-preset cabin regeneration, and warns on preset switch with undo recovery", () => {
-    render(
-      <CreatorWorkbenchPane
-        tab="workbench"
-        project="proj-r1-md"
-        session="s1"
-        pick={null}
-        connected={false}
-        live={false}
-        onLive={() => {}}
-        onTabChange={() => {}}
-        agentRef={React.createRef()}
-        onClose={() => {}}
-      />
-    );
-
-    // 1. Generate cabin (8 parts)
-    fireEvent.click(screen.getByRole("button", { name: "营地木屋" }));
-    expect(screen.getByTestId("mock-stage-modeling").getAttribute("data-part-count")).toBe("8");
-
-    // 2. Manually add part -> 9 parts
-    fireEvent.click(screen.getByRole("button", { name: "+ 部件" }));
-    expect(screen.getByTestId("mock-stage-modeling").getAttribute("data-part-count")).toBe("9");
-
-    // 3. Manually change RoofFront color to blue (#2563eb)
-    fireEvent.click(screen.getByRole("button", { name: /RoofFront/ }));
-    fireEvent.change(screen.getByLabelText("部件颜色"), { target: { value: "#2563eb" } });
-    expect(screen.getByTestId("mock-stage-modeling").getAttribute("data-roof-color")).toBe("#2563eb");
-
-    // 4. Adjust cabin width slider (same preset regeneration) -> MUST preserve blue roof + manual part!
-    fireEvent.change(screen.getByLabelText("营地木屋-屋宽"), { target: { value: "7.2" } });
-    const stage = screen.getByTestId("mock-stage-modeling");
-    expect(stage.getAttribute("data-part-count")).toBe("9");
+  it("MD04/MD08: protects a modified roof and an added part when another draft arrives", async () => {
+    const base = makeR1MockFetch(captured);
+    globalThis.fetch = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).endsWith("/assets/a/draft")) return Promise.resolve(Response.json({ok:true,draft:{
+        draftId:"a",versionId:"v1",name:"House",parts:[{name:"RoofFront",shape:"wedge",color:"#bb3311",size:[1,1,1],pos:[0,1,0]}]
+      }}));
+      return base(input,init);
+    }) as any;
+    const pane = (id:string) => <CreatorWorkbenchPane tab="workbench" project="proj-r1-md" session="s1"
+      pick={null} connected={false} live={false} onLive={()=>{}} onTabChange={()=>{}} agentRef={React.createRef()}
+      onClose={()=>{}} draftRequest={{draftId:id} as any} />;
+    const {rerender}=render(pane("a"));
+    await screen.findByRole("button",{name:/RoofFront/});
+    fireEvent.click(screen.getByRole("button",{name:"+ 部件"}));
+    fireEvent.click(screen.getByRole("button",{name:/RoofFront/}));
+    fireEvent.change(screen.getByLabelText("部件颜色"),{target:{value:"#2563eb"}});
+    rerender(pane("b"));
+    const stage=screen.getByTestId("mock-stage-modeling");
+    expect(stage.getAttribute("data-part-count")).toBe("2");
     expect(stage.getAttribute("data-roof-color")).toBe("#2563eb");
-
-    // 5. Switch to fence preset -> explicit status warning + Undo recovers cabin with 9 parts & blue roof
-    fireEvent.click(screen.getByRole("button", { name: "木栅栏" }));
-    expect(screen.getByRole("status").textContent).toContain("上一模型的未保存手工层可通过「撤销」恢复");
-
-    fireEvent.click(screen.getByRole("button", { name: "撤销" }));
-    expect(screen.getByTestId("mock-stage-modeling").getAttribute("data-part-count")).toBe("9");
-    expect(screen.getByTestId("mock-stage-modeling").getAttribute("data-roof-color")).toBe("#2563eb");
+    fireEvent.click(screen.getByRole("button",{name:"撤销"}));
+    expect(stage.getAttribute("data-roof-color")).toBe("#bb3311");
   });
 
   it("Sec 05.1/05.3 & J05 Step 2/6: distinguishes draft save vs Studio verified apply, shows Ctrl+S hint, and guards duplicate clicks", async () => {
@@ -240,10 +217,11 @@ describe("Foundation Round 1 UI Closure (J05 / J06 / MD04 / MD08 / FX04 / Sec 05
       />
     );
 
-    // Demo starts in 本地草案 / 已生成
+    // Demo starts in 本地草案 / 待创建
     expect(screen.getByTestId("wb-scope-badge").textContent).toContain("本地草案");
-    expect(screen.getByTestId("wb-lifecycle-badge").textContent).toContain("已生成");
+    expect(screen.getByTestId("wb-lifecycle-badge").textContent).toContain("待创建");
 
+    fireEvent.click(screen.getByRole("button", { name: "+ 部件" }));
     // Save draft -> 素材版本 / 已保存 (explicitly NOT claiming Studio project saved)
     fireEvent.click(screen.getByRole("button", { name: /保存为草稿/ }));
     await waitFor(() => {
@@ -291,10 +269,13 @@ describe("Foundation Round 1 UI Closure (J05 / J06 / MD04 / MD08 / FX04 / Sec 05
     );
 
     await waitFor(() => {
-      expect(screen.getByLabelText("特效预设").textContent).toContain("烟囱轻烟");
+      expect(screen.getByLabelText("已保存的特效").textContent).toContain("烟囱轻烟");
     });
 
-    fireEvent.change(screen.getByLabelText("特效预设"), { target: { value: "smoke_plume" } });
+    expect(screen.getByLabelText("已保存的特效").textContent).not.toContain("风灯火焰");
+    expect(screen.getByRole("button", { name: "保存当前特效" }).hasAttribute("disabled")).toBe(true);
+    expect(screen.getByRole("button", { name: "应用并挂载到实机" }).hasAttribute("disabled")).toBe(true);
+    fireEvent.change(screen.getByLabelText("已保存的特效"), { target: { value: "smoke_plume" } });
     fireEvent.change(screen.getByLabelText("特效挂点名称"), { target: { value: "chimney_top" } });
     fireEvent.change(screen.getByLabelText("目标物件 ID"), { target: { value: "house_a" } });
 

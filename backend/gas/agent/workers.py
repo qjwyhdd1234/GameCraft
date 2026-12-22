@@ -692,7 +692,12 @@ class WorkerManager:
                 self._cleanup_sandbox_dir(wk)
                 wk["sandboxPath"] = ""
 
-        if wk["status"] != "needs_you":
+        wk["runtimeRunId"] = res.get("runId")
+        if not res.get("ok") or res.get("status") == "waiting_user":
+            wk["status"] = "needs_you" if res.get("status") == "waiting_user" else "failed"
+            wk["statusText"] = reply_txt[:220] or "任务未完成，请核对运行记录。"
+            wk["question"] = reply_txt[:260]
+        elif wk["status"] != "needs_you":
             tail = reply_txt[-260:]
             if _NEEDS_YOU_RE.search(tail) and ("?" in tail or "？" in tail or "请选择" in tail or "NEEDS_YOU" in reply_txt):
                 wk["status"] = "needs_you"

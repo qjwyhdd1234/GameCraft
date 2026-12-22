@@ -12,11 +12,25 @@ from unittest.mock import AsyncMock
 
 from backend.gas.engines.scene_transaction import (
     SceneTransactionManager,
-    build_object_warm_lamp_options,
     build_three_lamps_fixture_luau,
     resolve_scene_target,
 )
 from backend.gas.engines.voice_adapter import VoiceAdapterEngine
+
+
+def build_object_warm_lamp_options(target_snapshot: dict[str, Any], utterance: str = "") -> list[dict[str, Any]]:
+    light = target_snapshot.get("light") if isinstance(target_snapshot.get("light"), dict) else {}
+    base_br = float(light.get("brightness") if light.get("brightness") is not None else 2.0)
+    base_rng = float(light.get("range") if light.get("range") is not None else 18.0)
+    name = str(target_snapshot.get("name") or "目标灯具")
+    return [
+        {"key": "A", "title": "暖白柔光", "tagline": f"给「{name}」换成柔和暖白（3200K），自然提暖", "canLivePreview": True,
+         "objectPatch": {"lightColor": "#ffe2bd", "lightBrightness": round(max(0.4, min(15.0, base_br * 1.05)), 2), "lightRange": round(max(6.0, min(60.0, base_rng)), 1), "lightEnabled": True}},
+        {"key": "B", "title": "琥珀微醺", "tagline": f"给「{name}」调成吧台琥珀暖金（2700K），氛围更聚焦", "canLivePreview": True,
+         "objectPatch": {"lightColor": "#ffb86c", "lightBrightness": round(max(0.4, min(15.0, base_br * 1.15)), 2), "lightRange": round(max(6.0, min(60.0, base_rng * 1.08)), 1), "lightEnabled": True}},
+        {"key": "C", "title": "烛光暖橘", "tagline": f"给「{name}」调成浓郁烛光暖橘（2200K），明暗反差更强", "canLivePreview": True,
+         "objectPatch": {"lightColor": "#ff9248", "lightBrightness": round(max(0.4, min(15.0, base_br * 1.25)), 2), "lightRange": round(max(6.0, min(60.0, base_rng * 0.92)), 1), "lightEnabled": True}},
+    ]
 
 
 class _FakeRobloxLampStudioBridge:
@@ -192,6 +206,13 @@ class TestBatch1ThreeLampsAcceptance(unittest.TestCase):
         adapter = VoiceAdapterEngine.__new__(VoiceAdapterEngine)
         adapter.studio_bridge = self.bridge
         adapter.config_store = None
+        async def mock_planner(sid, prompt):
+            target = json.loads(prompt.splitlines()[-1])["current"]
+            options = build_object_warm_lamp_options(target)
+            for opt in options:
+                opt.update(specSummary=opt["tagline"], swatches=["#334455","#cc4400","#ffffff"])
+            return json.dumps({"options":options})
+        adapter.orchestrator = SimpleNamespace(plan_editor_task=AsyncMock(side_effect=mock_planner))
         adapter.db = SimpleNamespace(add_message=lambda *a, **k: None, list_messages=lambda *a, **k: [])
         adapter._proposals = {}
         adapter._active_proposal_id = ""

@@ -586,28 +586,36 @@ export interface LiveToolItem {
 }
 
 export interface TurnMetrics {
-  provider: string;
-  model: string;
-  effort?: string;
+  outerCliCalls?: number | null;
+  provider?: string;
+  model?: string | null;
+  requestedModel?: string | null;
+  reportedModel?: string | null;
+  requestedEffort?: string | null;
+  effectiveEffort?: string | null;
+  effort?: string | null;
+  attempts?: number | unknown[] | null;
+  validResponses?: number | null;
   lane?: "micro_direct" | "micro_fast" | "fast" | "continuous" | string;
-  durationSec: number;
+  durationSec?: number | null;
   ttftSec?: number | null;
-  llmCalls?: number;
-  uncachedInputTokens: number;
-  cacheReadTokens: number;
-  cacheWriteTokens?: number;
-  inputTokens: number;
-  outputTokens: number;
-  thinkingTokens: number;
-  totalTokens: number;
-  cacheHitPct: number;
-  costUsd: number | null;
+  llmCalls?: number | null;
+  uncachedInputTokens?: number | null;
+  cacheReadTokens?: number | null;
+  cacheWriteTokens?: number | null;
+  inputTokens?: number | null;
+  outputTokens?: number | null;
+  thinkingTokens?: number | null;
+  totalTokens?: number | null;
+  cacheHitPct?: number | null;
+  costUsd?: number | null;
   cacheSavedUsd?: number;
   pricingMatched?: boolean;
   pricingRate?: { model: string; input: number; cache: number; output: number } | null;
 }
 
 export interface TurnDeliverable {
+  previewBound?: boolean;
   turnId?: string;
   sessionId?: string;
   type: "model_3d" | "vfx" | "scene" | "image" | string;
@@ -631,6 +639,7 @@ export interface TurnDeliverable {
 }
 
 export interface MessageMeta {
+  operationReceipt?: OperationReceipt | null;
   metrics?: TurnMetrics;
   thinking?: string;
   lane?: string;
@@ -643,6 +652,9 @@ export interface MessageMeta {
   deliverable?: TurnDeliverable;
   deliveryTarget?: string;
   workflow?: {
+    runId?: string;
+    status?: string;
+    metrics?: TurnMetrics;
     critic?: { skipped?: boolean; score?: number; pass?: boolean; summary?: string; reason?: string };
     criticDisplayStatus?: "skipped" | "passed" | "warn" | string;
     visualReviewed?: boolean;
@@ -1236,6 +1248,9 @@ export type OperationReceiptStatus =
   | "awaiting_confirmation"
   | "needs_clarification"
   | "committed"
+  | "partial"
+  | "unknown"
+  | "undone"
   | "cancelled"
   | "failed"
   | "no_op";
@@ -1246,10 +1261,11 @@ export interface OperationReceipt {
   projectId: string;
   sessionId: string;
   status: OperationReceiptStatus | string;
-  mutated: boolean;
+  mutated: boolean | null;
+  summary?: string;
   checkpointId?: string | null;
   undoToken?: string | null;
-  undoKind?: "checkpoint" | "workbench_undo" | "none" | string;
+  undoKind?: "runtime" | "checkpoint" | "workbench_undo" | "none" | string;
   pendingOperationId?: string | null;
   reason?: string;
   createdAt?: string;

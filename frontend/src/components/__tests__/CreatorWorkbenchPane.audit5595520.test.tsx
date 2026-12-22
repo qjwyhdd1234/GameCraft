@@ -1,6 +1,6 @@
 /**
  * Behavioral UI regression baseline for GameCraft 5595520 (v0.10.3-fix) re-audit:
- * - P0-01: Switching from Studio lamp -> parametric tree -> lantern demo (or re-pulling lamp)
+ * - P0-01: Switching from Studio lamp -> saved tree -> saved lantern (or re-pulling lamp)
  *          MUST NOT submit stale `tree-1` draft on any generic action button.
  * - P2-01: Replaces static source-string checks with real React component clicks,
  *          fetch interception, out-of-order async responses, and 0-miswrite assertions.
@@ -57,18 +57,12 @@ function makeFetchMock(captured: CapturedCall[]) {
         sockets: [{ name: "lantern_flame", offset: [0, 4.5, 0] }],
       });
     }
-    if (url.includes("/api/workbench/assets/tree/configure")) {
-      return jsonResp({
-        ok: true,
-        draft: { draftId: "tree-1", versionId: "ver_tree_1", name: "ParametricPine", proceduralType: "tree" },
-        recipe: { species: "pine", trunkHeight: 9.5, trunkRadius: 0.48, trunkCurve: 0.18, lodLevel: 0, seed: 42 },
-        activeLod: { level: 0, label: "LOD0", estimatedTris: 2000, actualPreviewTris: 444, robloxCompliant: true, strategy: "full" },
-        parts: [{ name: "Trunk", shape: "cylinder", pos: [0, 4, 0], size: [0.8, 8, 0.8], color: "#5c4033" }],
-        sockets: [{ name: "Socket_Canopy", offset: [0, 6, 0] }],
-      });
-    }
-    if (url.includes("/api/workbench/assets/tree/presets")) {
-      return jsonResp({ ok: true, presets: [{ id: "pine", label: "古松" }, { id: "maple", label: "红枫" }] });
+    if (url.endsWith("/assets/tree-1/draft") || url.endsWith("/assets/lamp-1/draft")) {
+      const tree = url.includes("tree-1");
+      return jsonResp({ok:true, draft:{
+        draftId:tree ? "tree-1" : "lamp-1", versionId:"ver_1", name:tree ? "SavedTree" : "SavedLamp",
+        parts:[{name:tree ? "Trunk" : "Post",shape:"cylinder",pos:[0,4,0],size:[0.8,8,0.8],color:"#5c4033"}]
+      }});
     }
     if (url.includes("/api/workbench/assets")) {
       if (method === "GET") return jsonResp({ ok: true, drafts: [] });
@@ -95,35 +89,17 @@ describe("CreatorWorkbenchPane 5595520 Re-Audit Behavioral Baseline (P0-01 / P2-
     globalThis.fetch = origFetch;
   });
 
-  it("P0-01: switching lamp -> forest tree -> lantern demo must NEVER submit stale tree-1 on generic buttons", async () => {
-    const agentRef = React.createRef<any>();
-    render(
-      <CreatorWorkbenchPane
-        tab="workbench"
-        project="project-A"
-        session="sess-1"
-        pick={null}
-        connected={true}
-        live={false}
-        onLive={() => {}}
-        onTabChange={() => {}}
-        agentRef={agentRef}
-        onClose={() => {}}
-      />
-    );
+  const pane = (id?: string) => <CreatorWorkbenchPane tab="workbench" project="project-A" session="sess-1"
+    pick={null} connected={true} live={false} onLive={()=>{}} onTabChange={()=>{}}
+    agentRef={React.createRef()} onClose={()=>{}} draftRequest={id ? {draftId:id} as any : null} />;
 
-    // 1. Pull Studio selected lamp (previous-lamp)
-    fireEvent.click(screen.getByRole("button", { name: "拉取 Studio 选中" }));
-    await waitFor(() => expect(captured.some((c) => c.url.includes("studio-mesh-snapshot"))).toBe(true));
+  it("switches between saved models without submitting a stale tree draft", async () => {
+    const {rerender} = render(pane("tree-1"));
+    await screen.findByText("SavedTree");
+    rerender(pane("lamp-1"));
+    await screen.findByText("SavedLamp");
 
-    // 2. Create parametric forest tree (tree-1)
-    fireEvent.click(screen.getByRole("button", { name: "森林树" }));
-    await waitFor(() => expect(captured.some((c) => c.url.includes("/tree/configure"))).toBe(true));
-
-    // 3. Switch back to lantern demo preview
-    fireEvent.click(screen.getByRole("button", { name: "风灯" }));
-
-    // Clear log and try clicking all generic action buttons while lantern demo is shown
+    // Clear log and try clicking all generic action buttons while saved lantern is shown
     captured.length = 0;
 
     for (const label of ["入库投放地图", "撒播进地图", "写回地图"]) {
@@ -154,30 +130,13 @@ describe("CreatorWorkbenchPane 5595520 Re-Audit Behavioral Baseline (P0-01 / P2-
 
     expect(
       staleTreeWrites,
-      `Stale tree-1 draft was submitted while lantern demo was active: ${JSON.stringify(staleTreeWrites)}`
+      `Stale tree-1 draft was submitted while saved lantern was active: ${JSON.stringify(staleTreeWrites)}`
     ).toHaveLength(0);
   });
 
-  it("P0-01b: re-pulling Studio lamp and selecting '替换选中同类' must NEVER submit stale tree-1", async () => {
-    const agentRef = React.createRef<any>();
-    render(
-      <CreatorWorkbenchPane
-        tab="workbench"
-        project="project-A"
-        session="sess-1"
-        pick={null}
-        connected={true}
-        live={false}
-        onLive={() => {}}
-        onTabChange={() => {}}
-        agentRef={agentRef}
-        onClose={() => {}}
-      />
-    );
-
-    // 1. Create forest tree (tree-1)
-    fireEvent.click(screen.getByRole("button", { name: "森林树" }));
-    await waitFor(() => expect(captured.some((c) => c.url.includes("/tree/configure"))).toBe(true));
+  it("re-pulling a Studio lamp never submits stale tree-1", async () => {
+    render(pane("tree-1"));
+    await screen.findByText("SavedTree");
 
     // 2. Re-pull Studio lamp (previous-lamp)
     fireEvent.click(screen.getByRole("button", { name: "拉取 Studio 选中" }));
@@ -203,73 +162,28 @@ describe("CreatorWorkbenchPane 5595520 Re-Audit Behavioral Baseline (P0-01 / P2-
     ).toHaveLength(0);
   });
 
-  it("v0.10.5 P1-08: displays actualPreviewTris instead of inflated estimatedTris", async () => {
-    const agentRef = React.createRef<any>();
-    render(
-      <CreatorWorkbenchPane
-        tab="workbench"
-        project="project-A"
-        session="sess-1"
-        pick={null}
-        connected={true}
-        live={false}
-        onLive={() => {}}
-        onTabChange={() => {}}
-        agentRef={agentRef}
-        onClose={() => {}}
-      />
-    );
-
-    fireEvent.click(screen.getByRole("button", { name: "森林树" }));
-    await waitFor(() => expect(captured.some((c) => c.url.includes("/tree/configure"))).toBe(true));
-    await waitFor(() => expect(screen.getByText(/预览 444 面/)).toBeTruthy());
+  it("does not fetch preset catalogs or preload an example", async () => {
+    render(pane());
+    await screen.findByText("空白画布");
+    expect(captured.some(c=>c.url.includes("/tree/") || c.url.includes("parametric-prop"))).toBe(false);
+    expect(screen.queryByLabelText("PBR材质预设")).toBeNull();
   });
 
-  it("v0.10.5 P1-05: treeUpdating disables promote/writeback while in-flight and recovers cleanly on error", async () => {
-    let rejectTree!: (e: any) => void;
-    let firstTree = true;
-    const baseMock = makeFetchMock(captured);
-    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = String(input);
-      if (url.includes("/api/workbench/assets/tree/configure") && !firstTree) {
-        return new Promise<Response>((_, rej) => {
-          rejectTree = rej;
-        });
-      }
-      if (url.includes("/api/workbench/assets/tree/configure")) {
-        firstTree = false;
-      }
-      return baseMock(input, init);
+  it("blocks map writeback until a pending draft switch resolves and recovers on failure", async () => {
+    let rejectLoad!: (e: Error) => void;
+    const base = makeFetchMock(captured);
+    globalThis.fetch = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).endsWith("/assets/lamp-1/draft")) return new Promise<Response>((_,reject)=>{rejectLoad=reject;});
+      return base(input,init);
     }) as any;
-
-    const agentRef = React.createRef<any>();
-    render(
-      <CreatorWorkbenchPane
-        tab="workbench"
-        project="project-A"
-        session="sess-1"
-        pick={null}
-        connected={true}
-        live={false}
-        onLive={() => {}}
-        onTabChange={() => {}}
-        agentRef={agentRef}
-        onClose={() => {}}
-      />
-    );
-
-    fireEvent.click(screen.getByRole("button", { name: "森林树" }));
-    await waitFor(() => expect(screen.getByText(/预览 444 面/)).toBeTruthy());
-
-    // Trigger a second tree update (species switch or LOD) that hangs then fails
-    const lodBtn = screen.getByRole("button", { name: "LOD2" });
-    fireEvent.click(lodBtn);
-
-    const promoteBtn = screen.getByRole("button", { name: "入库投放地图" });
-    await waitFor(() => expect(promoteBtn.hasAttribute("disabled")).toBe(true));
-
-    // Reject the in-flight request -> buttons MUST recover (not stay stuck disabled)
-    rejectTree(new Error("network_error"));
-    await waitFor(() => expect(promoteBtn.hasAttribute("disabled")).toBe(false));
+    const {rerender} = render(pane("tree-1"));
+    await screen.findByText("SavedTree");
+    const promote = screen.getByRole("button",{name:"入库投放地图"});
+    expect(promote.hasAttribute("disabled")).toBe(false);
+    rerender(pane("lamp-1"));
+    await waitFor(()=>expect(promote.hasAttribute("disabled")).toBe(true));
+    rejectLoad(new Error("network_error"));
+    await waitFor(()=>expect(promote.hasAttribute("disabled")).toBe(false));
+    expect(screen.getByText("SavedTree")).toBeTruthy();
   });
 });

@@ -8,6 +8,8 @@ from contextlib import asynccontextmanager
 import json
 from pathlib import Path
 import plistlib
+import os
+import subprocess
 import re
 import sys
 import threading
@@ -42,6 +44,7 @@ from .agent.models import (
     decompose_snapshot_with_vlm,
     discover_agy_models,
     discover_claude_models,
+    check_codex_login,
     discover_codex_models,
     discover_gemini_cli_models,
     find_agy_bin,
@@ -282,6 +285,8 @@ class Model3DPickReq(BaseModel):
 
 
 class ChatTurnReq(BaseModel):
+    request_id: str | None = None
+    model_context: dict[str, Any] | None = None
     session_id: str
     message: str
     project_id: str | None = None
@@ -642,6 +647,8 @@ def create_app(
         checkpoint_mgr=getattr(orchestrator, "checkpoints", None),
         broadcast=_broadcast_event,
     )
+    if orchestrator is not None:
+        orchestrator.get_active_session = lambda: mcp_gateway._active_session_id
     viewport_stream = ViewportStreamManager(bridge)
     voice_adapter = VoiceAdapterEngine(
         db=store_db,
@@ -1386,15 +1393,18 @@ def create_app(
         # 2. Codex CLI
         codex_ready = True
         try:
-            find_codex_bin(eng.get("codexBin") or "")
-        except FileNotFoundError:
+            exe = find_codex_bin(eng.get("codexBin") or "")
+            await asyncio.to_thread(check_codex_login, exe)
+        except (FileNotFoundError, RuntimeError) as exc:
             codex_ready = False
+            codex_reason = str(exc)
         groups.append(
             {
                 "provider": "cli_codex",
                 "name": "Codex CLI（本机配置 · 支持原图输入与续接）",
                 "badge": "CLI",
                 "ready": codex_ready,
+                "reason": "" if codex_ready else codex_reason,
                 "supportsEffort": True,
                 "models": discover_codex_models(),
             }
@@ -2004,49 +2014,11 @@ def create_app(
         turn_id: str | None = None,
     ) -> dict[str, Any]:
         res = turn_result if isinstance(turn_result, dict) else {}
-        if res.get("ok") is False:
-            return build_operation_receipt(
-                project_id=project_id,
-                session_id=session_id,
-                operation_id=operation_id,
-                turn_id=turn_id,
-                status="failed",
-                mutated=False,
-                reason=str(res.get("error") or res.get("reply") or "turn_failed"),
-            )
-        wf_meta = res.get("workflow") if isinstance(res.get("workflow"), dict) else {}
-        msg = res.get("assistantMessage") or res.get("message") or {}
-        tool_events = msg.get("tool_events") if isinstance(msg, dict) and isinstance(msg.get("tool_events"), list) else []
-        turn_cp = ""
-        wf_cp = wf_meta.get("checkpoint")
-        if isinstance(wf_cp, dict):
-            turn_cp = str(wf_cp.get("id") or "").strip()
-        if not turn_cp:
-            for ev in reversed(tool_events):
-                if isinstance(ev, dict) and ev.get("ok") is not False and str(ev.get("checkpoint_id") or "").strip():
-                    turn_cp = str(ev["checkpoint_id"]).strip()
-                    break
-        if isinstance(res.get("mutated"), bool):
-            mutated = res["mutated"]
-        elif isinstance(wf_meta.get("mutated"), bool):
-            mutated = wf_meta["mutated"]
-        else:
-            mutated = any(
-                isinstance(ev, dict)
-                and ev.get("ok") is True
-                and str(ev.get("tool") or "").strip() not in _NON_MUTATING_TOOL_NAMES
-                for ev in tool_events
-            )
-        return build_operation_receipt(
-            project_id=project_id,
-            session_id=session_id,
-            operation_id=operation_id,
-            turn_id=turn_id,
-            status="committed",
-            mutated=mutated,
-            checkpoint_id=turn_cp if (mutated and turn_cp) else None,
-            undo_kind="checkpoint" if (mutated and turn_cp) else "none",
-        )
+        receipt = res.get("operationReceipt")
+        if isinstance(receipt, dict) and receipt.get("projectId")==project_id and receipt.get("sessionId")==session_id:
+            return receipt
+        return build_operation_receipt(project_id=project_id,session_id=session_id,
+            operation_id=operation_id,turn_id=turn_id,status="failed",mutated=False,reason="缺少可验证的执行回执")
 
     def _prepare_resumed_plan_execution(
         pending_operation_id: str,
@@ -2217,7 +2189,7 @@ def create_app(
         try:
             res = await orchestrator.run_turn(
                 session_id=plan["sessionId"],
-                user_text=exec_message,
+                user_text=exec_message,request_id=plan["operationId"],
                 pick_ids=list(plan.get("pickIds") or []),
                 focused_part_paths=list(plan.get("focusedPartPaths") or []),
                 mentioned_files=list(plan.get("mentionedFiles") or []),
@@ -2310,7 +2282,7 @@ def create_app(
                     }
                 res = await orchestrator.run_turn(
                     session_id=plan["sessionId"],
-                    user_text=exec_message,
+                    user_text=exec_message,request_id=plan["operationId"],
                     pick_ids=list(plan.get("pickIds") or []),
                     focused_part_paths=list(plan.get("focusedPartPaths") or []),
                     mentioned_files=list(plan.get("mentionedFiles") or []),
@@ -2390,26 +2362,6 @@ def create_app(
                     "operationReceipt": receipt,
                     "snapshot": None,
                 }
-            if strategy == "clarify_target":
-                receipt = build_operation_receipt(
-                    project_id=pid,
-                    session_id=req.session_id,
-                    status="needs_clarification",
-                    mutated=False,
-                    reason=strategy,
-                )
-                intent_res["operationReceipt"] = receipt
-                return {
-                    "ok": False,
-                    "gated": True,
-                    "requiresConfirmation": False,
-                    "needsClarification": True,
-                    "reply": str(intent_res.get("spokenPlan") or "请先明确目标后再执行。"),
-                    "intentResolution": intent_res,
-                    "operationReceipt": receipt,
-                    "snapshot": None,
-                }
-
             turn_op_receipt = build_operation_receipt(
                 project_id=pid,
                 session_id=req.session_id,
@@ -2418,8 +2370,9 @@ def create_app(
             )
             intent_res["operationReceipt"] = turn_op_receipt
             res = await orchestrator.run_turn(
-                session_id=req.session_id,
+                session_id=req.session_id, request_id=req.request_id, project_id=req.project_id,
                 user_text=req.message,
+                model_context=req.model_context,
                 pick_ids=req.pick_ids,
                 focused_part_paths=req.focused_part_paths,
                 mentioned_files=req.mentioned_files,
@@ -2452,6 +2405,31 @@ def create_app(
             raise HTTPException(status_code=503, detail=f"Agent 引擎未就绪（降级模式）：{orchestrator_error or 'orchestrator unavailable'}")
         return orchestrator
 
+    @app.post("/api/agent/undo")
+    async def runtime_undo(payload: dict[str, Any]):
+        try:
+            return await _require_orchestrator().undo_turn(payload.get("projectId"),payload.get("sessionId"),payload.get("undoToken"))
+        except (ValueError,RuntimeError) as error:
+            return {"ok":False,"error":str(error)}
+
+    @app.post("/api/agent/runs/{run_id}/reconcile")
+    async def reconcile_run(run_id: str, payload: dict[str, Any]):
+        from .agent.runtime.transactions import reconcile
+        try:
+            return await reconcile(_require_orchestrator(),payload.get("projectId"),payload.get("sessionId"),run_id)
+        except (ValueError,RuntimeError) as exc:
+            raise HTTPException(status_code=409,detail=str(exc))
+
+    @app.get("/api/agent/runs/{run_id}")
+    async def runtime_run(run_id: str, projectId: str, sessionId: str, after: int = 0):
+        runtime = _require_orchestrator()
+        try:
+            row = runtime.journal.lookup(sessionId,projectId,run_id)
+        except ValueError as error:
+            raise HTTPException(status_code=404,detail=str(error))
+        return {"runId":run_id,"status":row["state"],"events":runtime.journal.events(run_id,after),
+                "result":json.loads(row["response"]) if row["response"] else None}
+
     @app.websocket("/ws/chat/{session_id}")
     async def ws_chat(websocket: WebSocket, session_id: str):
         ok, reason = validate_ws_connection(websocket, server_port=_ws_server_port(websocket))
@@ -2465,6 +2443,7 @@ def create_app(
             return
         active_task: asyncio.Task[Any] | None = None
         turn_seq = 0
+        model_frames: dict[str, asyncio.Future] = {}
 
         async def _stop_active() -> None:
             nonlocal active_task
@@ -2487,6 +2466,19 @@ def create_app(
                 if my_seq != turn_seq:
                     return
                 ev_type = ev.get("type")
+                if ev_type == "model_frame" and raw.get("model_frames") is True:
+                    frame_id = uuid.uuid4().hex
+                    ack = model_frames[frame_id] = asyncio.get_running_loop().create_future()
+                    try:
+                        await websocket.send_json({**ev, "frameId": frame_id})
+                        reply = await asyncio.wait_for(ack, timeout=12)
+                        if reply.get("ok") is not True:
+                            raise ValueError(reply.get("error") or "画布未确认，已停止建模。")
+                    except asyncio.TimeoutError:
+                        raise ValueError("画布回读超时，已停止建模。") from None
+                    finally:
+                        model_frames.pop(frame_id, None)
+                    return reply
                 if ev_type == "done" and "operationReceipt" not in ev and active_pid:
                     receipt = _build_turn_receipt(
                         ev,
@@ -2523,7 +2515,7 @@ def create_app(
                     ev = {**ev, "operationReceipt": receipt}
                 if ev.get("snapshot"):
                     ev = {**ev, "snapshot": _decorate_snapshot(ev["snapshot"])}
-                await websocket.send_json(ev)
+                await websocket.send_json({**ev,"request_id":raw.get("request_id") or ev.get("request_id")})
 
             try:
                 sess = store_db.get_session(session_id)
@@ -2583,7 +2575,7 @@ def create_app(
                     await _send({"type": "intent_resolution", "resolution": resumed_intent})
                     await orchestrator.run_turn(
                         session_id=session_id,
-                        user_text=exec_message,
+                        user_text=exec_message,request_id=plan["operationId"],model_frames=raw.get("model_frames") is True,
                         pick_ids=list(plan.get("pickIds") or []),
                         focused_part_paths=list(plan.get("focusedPartPaths") or []),
                         mentioned_files=list(plan.get("mentionedFiles") or []),
@@ -2662,30 +2654,6 @@ def create_app(
                             "operationReceipt": receipt,
                         })
                         return
-                    if strategy == "clarify_target":
-                        receipt = build_operation_receipt(
-                            project_id=pid,
-                            session_id=session_id,
-                            status="needs_clarification",
-                            mutated=False,
-                            reason=strategy,
-                        )
-                        intent_res["operationReceipt"] = receipt
-                        active_op_id = receipt["operationId"]
-                        active_turn_id = receipt["turnId"]
-                        active_intent_res = intent_res
-                        await _send({"type": "intent_resolution", "resolution": intent_res})
-                        await _send({
-                            "type": "done",
-                            "ok": False,
-                            "gated": True,
-                            "requiresConfirmation": False,
-                            "needsClarification": True,
-                            "reply": str(intent_res.get("spokenPlan") or "请先明确目标后再执行。"),
-                            "intentResolution": intent_res,
-                            "operationReceipt": receipt,
-                        })
-                        return
                     exec_receipt = build_operation_receipt(
                         project_id=pid,
                         session_id=session_id,
@@ -2699,7 +2667,8 @@ def create_app(
                     await _send({"type": "intent_resolution", "resolution": intent_res})
                     await orchestrator.run_turn(
                         session_id=session_id,
-                        user_text=msg_text,
+                        user_text=msg_text, request_id=raw.get("request_id"),project_id=raw.get("project_id"),
+                        model_frames=raw.get("model_frames") is True, model_context=raw.get("model_context") if isinstance(raw.get("model_context"), dict) else None,
                         pick_ids=pick_ids,
                         focused_part_paths=focused_parts,
                         mentioned_files=mentioned_files,
@@ -2772,6 +2741,11 @@ def create_app(
                 if not isinstance(raw, dict):
                     continue
                 rtype = raw.get("type")
+                if rtype == "model_frame_ack":
+                    ack = model_frames.get(str(raw.get("frameId")))
+                    if ack and not ack.done():
+                        ack.set_result(raw)
+                    continue
                 if rtype == "cancel":
                     orchestrator.steer_broker.clear(session_id)
                     await _stop_active()
@@ -5059,6 +5033,12 @@ def create_app(
     @app.post("/api/map-editor/undo")
     async def api_map_editor_undo(payload: dict[str, Any] | None = None):
         body = payload or {}
+        if body.get("projectId") and body.get("batchId"):
+            pid = body["projectId"]
+            batch = next((b for b in map_editor.snapshot_state(pid)["batches"]
+                          if b["batchId"] == body["batchId"]), None)
+            if cfg_store.load().get("activeProjectId") != pid or not batch:
+                return {"ok": False, "error": "项目已切换或批次失效，未撤销。"}
         return await _safe_studio_call(
             map_editor.undo_last_batch(
             bridge,
@@ -5320,13 +5300,30 @@ def create_app(
     async def api_workbench_list_assets():
         return {"ok": True, "drafts": asset_workbench.list_drafts()}
 
+    @app.get("/api/workbench/assets/{draft_id}/draft")
+    async def api_workbench_get_draft(draft_id: str):
+        draft = asset_workbench.get_draft(draft_id)
+        if draft is None:
+            raise HTTPException(status_code=404, detail="草稿不存在或已移除")
+        return {"ok": True, "draft": draft}
+
     @app.post("/api/workbench/assets/draft")
     async def api_workbench_create_draft(payload: dict[str, Any]):
+        from .agent.editor_tasks import _valid_field
+        parts = payload.get("parts")
+        if (any(k in payload for k in ("presetId", "propPresetId", "treeRecipe", "paletteId"))
+                or not isinstance(parts, list) or not parts or not all(
+                    isinstance(p, dict) and p.get("name") and _valid_field("size", p.get("size"))
+                    and _valid_field("pos", p.get("pos")) for p in parts)):
+            raise HTTPException(status_code=422, detail="请提交实际模型部件。")
+        dims = payload.get("dimensions") or [
+            max(p["pos"][i] + p["size"][i]/2 for p in parts) - min(p["pos"][i] - p["size"][i]/2 for p in parts)
+            for i in range(3)]
         draft = asset_workbench.create_asset_draft(
             name=str(payload.get("name") or "Untitled Asset"),
             category=str(payload.get("category") or "props"),
-            dimensions=list(payload.get("dimensions") or [2.0, 2.0, 2.0]),
-            color_hex=str(payload.get("colorHex") or "#c8a97e"),
+            dimensions=list(dims),
+            color_hex=str(payload.get("colorHex") or parts[0].get("color") or "#c8a97e"),
             origin_anchor=str(payload.get("originAnchor") or "bottom_center"),
             collision_mode=str(payload.get("collisionMode") or "box"),
             uv_verified=bool(payload.get("uvVerified", True)),
@@ -5442,13 +5439,7 @@ def create_app(
     @app.post("/api/workbench/assets/{draft_id}/material")
     async def api_workbench_asset_update_material(draft_id: str, payload: dict[str, Any]):
         if payload.get("presetId"):
-            return asset_workbench.apply_material_preset(
-                draft_id,
-                str(payload.get("presetId")),
-                material_id=str(payload.get("materialId") or "primary"),
-                target_part=str(payload.get("targetPart") or ""),
-                object_id=str(payload.get("objectId") or ""),
-            )
+            raise HTTPException(status_code=422, detail="请提交具体材质参数。")
         return asset_workbench.update_material_profile(
             draft_id,
             material_id=str(payload.get("materialId") or "primary"),
@@ -5491,21 +5482,6 @@ def create_app(
     @app.get("/api/workbench/assets/{draft_id}/audit")
     async def api_workbench_asset_audit(draft_id: str):
         return asset_workbench.audit_asset_quality(draft_id)
-
-    @app.get("/api/workbench/assets/tree/presets")
-    async def api_workbench_tree_presets():
-        return asset_workbench.list_tree_presets()
-
-    @app.post("/api/workbench/assets/tree/configure")
-    async def api_workbench_tree_configure(payload: dict[str, Any]):
-        return asset_workbench.configure_parametric_tree(
-            draft_id=str(payload.get("draftId") or ""),
-            name=str(payload.get("name") or ""),
-            species=str(payload.get("species") or ""),
-            recipe_patch=payload.get("recipe") if isinstance(payload.get("recipe"), dict) else None,
-            voice_utterance=str(payload.get("voiceUtterance") or payload.get("utterance") or ""),
-            lod_level=payload.get("lodLevel"),
-        )
 
     @app.get("/api/workbench/vfx/catalog")
     async def api_workbench_vfx_catalog():
@@ -5765,16 +5741,6 @@ def create_app(
     @app.delete("/api/workbench/assets/{draft_id}/manual-overlay")
     async def api_workbench_delete_manual_overlay(draft_id: str):
         return asset_workbench.clear_manual_overlay(draft_id)
-
-    @app.post("/api/workbench/assets/parametric-prop")
-    async def api_workbench_generate_parametric_prop(payload: dict[str, Any]):
-        return asset_workbench.generate_parametric_prop_draft(
-            preset_id=str(payload.get("presetId") or "cabin"),
-            params=payload.get("params") if isinstance(payload.get("params"), dict) else None,
-            draft_id=str(payload.get("draftId") or ""),
-            name=str(payload.get("name") or ""),
-            palette_id=str(payload.get("paletteId") or ""),
-        )
 
     @app.post("/api/workbench/assets/apply-stage-parts")
     async def api_workbench_apply_stage_parts(payload: dict[str, Any]):
@@ -6374,6 +6340,8 @@ def create_app(
         runtime_dist_dir=_runtime_dist_dir,
     )
     app.state.control_plane = _control_plane
+    if orchestrator is not None:
+        orchestrator.control_plane = _control_plane
     app.state.evolution_watchdog = _evo_watchdog
     from .engines.overlay_loader import OverlayManager
     from .engines.base_upgrader import BaseUpgrader

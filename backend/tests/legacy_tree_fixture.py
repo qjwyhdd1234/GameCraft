@@ -1,13 +1,4 @@
-"""Parametric Tree Generator & Voice Real-Time Tuner (native to Modeling Workbench).
-
-Implements the 5-step procedural tree pipeline:
-  1. Trunk: tapered cylinder segments with root flare, smooth axial curve, and bark tone/roughness.
-  2. Branches: 1-3 level recursive branching (count, start height ratio, angle, taper).
-  3. Leaves: parametric leaf profile (aspect ratio, serration, species shape).
-  4. Terminal Foliage: clustered foliage mounted only on terminal branch tips with seeded color variance.
-  5. Recipe + Seed + 5-level LOD (LOD0 full -> LOD1 no inner -> LOD2 simplified clusters ->
-     LOD3 bare trunk/main branches -> LOD4 2-card billboard), strictly under Roblox's 20,000-tri limit.
-"""
+"""Test-only legacy asset builder for old draft reload, versioning and placement tests."""
 from __future__ import annotations
 
 import copy
@@ -260,12 +251,9 @@ def _segment_part(
     length = max(0.15, math.sqrt(dx * dx + dy * dy + dz * dz))
     mid = [round((p0[0] + p1[0]) * 0.5, 3), round((p0[1] + p1[1]) * 0.5, 3), round((p0[2] + p1[2]) * 0.5, 3)]
     # Compute Euler angles aligning Y-up cylinder along (dx, dy, dz)
-    horiz = math.sqrt(dx * dx + dz * dz)
-    rx = math.atan2(dz, max(1e-4, dy)) if abs(dz) > 1e-4 else 0.0
-    rz = -math.atan2(dx, max(1e-4, dy)) if abs(dx) > 1e-4 else 0.0
-    if horiz > 1e-4 and dy <= 0.05:
-        rx = math.copysign(math.pi * 0.45, dz) if abs(dz) >= abs(dx) else 0.0
-        rz = -math.copysign(math.pi * 0.45, dx) if abs(dx) > abs(dz) else 0.0
+    # For XYZ Euler rotation, the local Y axis becomes (-sin z, cos x cos z, sin x cos z).
+    rx = math.atan2(dz, dy)
+    rz = -math.atan2(dx, math.hypot(dy, dz))
     diam = round(max(0.08, radius * 2.0), 3)
     return {
         "name": name,
@@ -449,6 +437,8 @@ def generate_tree_parts(recipe_in: Dict[str, Any]) -> Dict[str, Any]:
             if leaf_idx >= max_leaf_parts:
                 break
             c_scale = base_sz * (0.72 + 0.36 * density) * rng.uniform(0.86, 1.16)
+            if leaf_shape == "broad" and r["species"] == "oak":
+                c_scale *= 1.45
             w_sz = round(max(0.7, c_scale * (1.15 if lod >= 2 else 1.0)), 3)
             h_sz = round(max(0.6, c_scale * y_scale_factor), 3)
             col = colors[leaf_idx % len(colors)]
@@ -651,4 +641,156 @@ def parse_tree_voice_patch(utterance: str, current_recipe: Optional[Dict[str, An
         "patch": patch,
         "changedFields": sorted(patch.keys()),
         "summary": "；".join(notes),
+    }
+
+import uuid
+from gas.engines.asset_vfx_workbench import _now_iso
+
+def legacy_tree(
+    self,
+    *,
+    draft_id: str = "",
+    name: str = "",
+    species: str = "",
+    recipe_patch: Optional[Dict[str, Any]] = None,
+    voice_utterance: str = "",
+    lod_level: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Native Modeling Workbench parametric tree creation & real-time slider/voice tuning."""
+    existing = self._state.get("drafts", {}).get(draft_id) if draft_id else None
+    if draft_id and not existing:
+        return {"ok": False, "error": f"draft not found: {draft_id}"}
+    if existing and existing.get("versionLocked"):
+        return {"ok": False, "error": "version_locked", "message": "该树木资产已开启版本锁定，请先解锁再调参。"}
+
+    base_recipe = copy.deepcopy((existing or {}).get("treeRecipe") or {})
+    if species and species in TREE_SPECIES_PRESETS and not base_recipe:
+        base_recipe = copy.deepcopy(TREE_SPECIES_PRESETS[species])
+    elif species and species in TREE_SPECIES_PRESETS and species != base_recipe.get("species"):
+        # Explicit species switch resets base preset before applying overrides
+        base_recipe = copy.deepcopy(TREE_SPECIES_PRESETS[species])
+
+    voice_summary = ""
+    changed_fields: List[str] = []
+    if voice_utterance and str(voice_utterance).strip():
+        parsed = parse_tree_voice_patch(str(voice_utterance), base_recipe)
+        if not parsed.get("ok"):
+            return {
+                "ok": False,
+                "error": parsed.get("error") or "no_tree_param_matched",
+                "message": parsed.get("summary") or "未识别到具体树木参数调整指令。",
+            }
+        base_recipe.update(parsed["patch"])
+        voice_summary = str(parsed.get("summary") or "")
+        changed_fields = list(parsed.get("changedFields") or [])
+
+    if isinstance(recipe_patch, dict):
+        for k, v in recipe_patch.items():
+            if v is not None:
+                base_recipe[k] = copy.deepcopy(v)
+                if k not in changed_fields:
+                    changed_fields.append(k)
+
+    if lod_level is not None:
+        try:
+            base_recipe["lodLevel"] = int(lod_level)
+            if "lodLevel" not in changed_fields:
+                changed_fields.append("lodLevel")
+        except (TypeError, ValueError):
+            return {"ok": False, "error": "invalid lodLevel"}
+
+    norm = normalize_tree_recipe(base_recipe, species=str(base_recipe.get("species") or species or "pine"))
+    gen = generate_tree_parts(norm)
+    sp_meta = TREE_SPECIES_PRESETS.get(norm["species"], {})
+    resolved_name = str(name or (existing or {}).get("name") or f"参数化{sp_meta.get('label', '树木').split('/')[0].strip()}")
+    primary_col = (norm.get("foliageColors") or [norm["barkColor"]])[0] if norm.get("canopyDensity", 0) > 0.05 else norm["barkColor"]
+
+    if existing is None:
+        created = self.create_asset_draft(
+            name=resolved_name,
+            category="vegetation",
+            dimensions=gen["dimensions"],
+            color_hex=str(primary_col),
+            origin_anchor="bottom_center",
+            collision_mode="box",
+            uv_verified=True,
+            vfx_sockets=gen["sockets"],
+            tags=["vegetation", "parametric_tree", norm["species"], norm["season"]],
+            parts=gen["parts"],
+        )
+        did = created["draftId"]
+        stored = self._state["drafts"][did]
+    else:
+        did = draft_id
+        stored = existing
+        stored["name"] = resolved_name
+        stored["category"] = "vegetation"
+        stored["dimensions"] = gen["dimensions"]
+        stored["colorHex"] = str(primary_col)
+        stored["parts"] = gen["parts"]
+        # Preserve user-attached VFX bindings and custom sockets across geometry regeneration
+        existing_bindings: Dict[str, Dict[str, Any]] = {}
+        for src_list in (stored.get("vfxSockets") or [], (stored.get("rig") or {}).get("sockets") or []):
+            if not isinstance(src_list, list):
+                continue
+            for sk in src_list:
+                if not isinstance(sk, dict) or not sk.get("name"):
+                    continue
+                sname = str(sk["name"])
+                prev = existing_bindings.setdefault(sname, {})
+                for k, v in sk.items():
+                    if k not in ("offset", "name") and v is not None:
+                        prev[k] = copy.deepcopy(v)
+                if sk.get("userCustom"):
+                    prev["userCustom"] = True
+                    if "offset" in sk:
+                        prev["offset"] = copy.deepcopy(sk["offset"])
+        merged_sockets: List[Dict[str, Any]] = []
+        seen_names: set[str] = set()
+        for gsk in gen["sockets"]:
+            if not isinstance(gsk, dict) or not gsk.get("name"):
+                continue
+            sname = str(gsk["name"])
+            seen_names.add(sname)
+            merged = copy.deepcopy(gsk)
+            extra = existing_bindings.get(sname) or {}
+            for k, v in extra.items():
+                if k == "offset" and not extra.get("userCustom"):
+                    continue
+                merged[k] = copy.deepcopy(v)
+            merged_sockets.append(merged)
+        for sname, extra in existing_bindings.items():
+            if sname not in seen_names and extra:
+                entry = copy.deepcopy(extra)
+                entry["name"] = sname
+                merged_sockets.append(entry)
+        stored["vfxSockets"] = merged_sockets
+        self._ensure_draft_meta(stored)
+        stored["rig"]["sockets"] = copy.deepcopy(merged_sockets)
+        stored["versionId"] = f"v_{uuid.uuid4().hex[:8]}"
+        stored["tags"] = list(dict.fromkeys([*(stored.get("tags") or []), "vegetation", "parametric_tree", norm["species"], norm["season"]]))
+
+    stored["proceduralType"] = "tree"
+    stored["treeRecipe"] = gen["recipe"]
+    stored["lodSummary"] = gen["lodSummary"]
+    stored["activeLod"] = gen["activeLod"]
+    # Automatically merge server-side ManualPartOverlay so manual edits survive AI/LOD regeneration
+    merged_parts = self._apply_manual_overlay_to_parts(gen["parts"], stored.get("manualOverlay"))
+    stored["parts"] = merged_parts
+    stored["updatedAt"] = _now_iso()
+    self._save()
+
+    return {
+        "ok": True,
+        "draftId": did,
+        "draft": copy.deepcopy(stored),
+        "recipe": gen["recipe"],
+        "parts": copy.deepcopy(merged_parts),
+        "sockets": gen["sockets"],
+        "dimensions": gen["dimensions"],
+        "lodSummary": gen["lodSummary"],
+        "activeLod": gen["activeLod"],
+        "changedFields": changed_fields,
+        "voiceSummary": voice_summary,
+        "manualOverlayApplied": bool(self._has_overlay_entries(stored.get("manualOverlay"))),
     }

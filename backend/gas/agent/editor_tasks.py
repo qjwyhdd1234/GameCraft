@@ -1,4 +1,3 @@
-import asyncio
 import json
 import math
 import re
@@ -80,25 +79,49 @@ def apply_part_edits(parts, plan):
     return result
 
 
-async def execute_forest_task(orchestrator, session, editor, bridge, *, option, denser, **transaction):
-    expected = {"choice": option["key"], "maxItems": 10 if denser else option["treeCount"],
-                "minSpacing": 6 if denser else option["spacing"]}
-    prompt = ("根据已选择的地图方案编译种植参数。仅返回 JSON，字段 choice（方案字母）、maxItems（最多棵数）、"
-              "minSpacing（最小间距）。补种时固定为最多 10 棵、间距 6。不得改选、扩大范围或更改数量。\n"
-              + json.dumps({"option": option, "补种": denser}, ensure_ascii=False))
-    try:
-        plan = _response(await orchestrator.plan_editor_task(session, prompt))
-    except Exception:
-        return {"ok": False, "error": "后台 Agent 未能生成种植计划，未修改地图。"}
-    if plan != expected or not transaction["context_ok"]():
-        return {"ok": False, "error": "后台方案与确认内容或目标不符，未种植。"}
-    return await editor.plant_forest(bridge, option=option, denser=denser, **transaction)
+def _generated_asset(raw, name, *, glowing=None):
+    """Validate model geometry without saving a library entry during preview."""
+    from ..engines.map_editor import AssetLibraryStore
+
+    if not isinstance(raw, list) or not 1 <= len(raw) <= 32 or not all(isinstance(p, dict) for p in raw):
+        raise ValueError("缺少模型生成的有效部件。")
+    parts = apply_part_edits([], {"edits": [{**p, "index": "new"} for p in raw]})
+    if any(p.get("transparency", 0) >= 1 or min(p["size"]) < 0.05 or
+           any(abs(x) + size / 2 > 32 for x, size in zip(p["pos"], p["size"])) for p in parts):
+        raise ValueError("素材包含不可见或超出范围的部件。")
+    by_name = {p["name"]: p for p in parts}
+    if glowing is not None:
+        trunk = by_name.get("Trunk")
+        if not trunk or "Crown" not in by_name or (glowing != ("Glow" in by_name)):
+            raise ValueError("缺少方案要求的树干、树冠或发光部件。")
+        if (trunk["shape"] not in ("block", "cylinder") or any(trunk.get("rot", [])) or
+                abs(trunk["pos"][0]) > 0.01 or abs(trunk["pos"][2]) > 0.01 or
+                abs(trunk["pos"][1] - trunk["size"][1] / 2) > 0.02):
+            raise ValueError("树干未直立在地面原点。")
+        if "Glow" in by_name:
+            by_name["Glow"]["material"] = "Neon"
+        parts = [trunk] + [p for p in parts if p is not trunk]
+    footprint = [max(abs(p["pos"][i]) + p["size"][i] / 2 for p in parts) * (1 if i == 1 else 2)
+                 for i in range(3)]
+    asset = {"name": name, "parts": parts, "footprint": footprint, "triangles": 100 * len(parts),
+             "color": by_name.get("Crown", parts[0])["color"], "material": "SmoothPlastic"}
+    asset["assetId"] = "generated_" + AssetLibraryStore._compute_asset_version_id(asset)
+    return AssetLibraryStore._ensure_asset_version_fields(asset)
+
+
+_PART_SCHEMA = ("parts 为原创部件数组，1 到 32 项，每项含唯一 name、shape (block/ball/cylinder/wedge)、"
+                "pos 中心坐标、size 尺寸（三维数组）、color (#RRGGBB)。Y 向上，地面 y=0，单轴范围 ±32。")
+
+
+async def execute_forest_task(orchestrator, session, editor, bridge, *, option, denser, instruction="", **transaction):
+    """Retired legacy entry. Only the host runtime may commit a model decision."""
+    raise RuntimeError("旧执行入口已停用，请通过 AgentOrchestrator.run_turn 提交。")
 
 
 async def stage_command(control, action, payload):
     if not control:
         raise ValueError("建模编辑器未连接，未执行。")
-    response = await control.dispatch_command(action, payload, source="editor_agent", wait_ack=True)
+    response = await control.dispatch_command(action, payload, source="editor_agent", wait_ack=True,timeout=15 if payload.get("refineId") else 6)
     result = response.get("result") or {}
     if response.get("ok") is not True or result.get("ok") is not True or response.get("ackTimeout"):
         raise ValueError(result.get("error") or "未收到工作台画面回执，请检查当前预览。")
@@ -123,8 +146,8 @@ async def read_stage(control, context, editor="workbench"):
         if snapshot.get("truncated"):
             raise ValueError("当前模型部件超过 64 个已被截断，为避免覆盖未载入部件已禁止编辑。")
         parts = snapshot.get("parts")
-        if not isinstance(parts, list) or not 1 <= len(parts) <= 256:
-            raise ValueError("模型为空或超过 256 个部件。")
+        if not isinstance(parts, list) or len(parts) > 256:
+            raise ValueError("模型部件格式有误或超过 256 个部件。")
     elif editor not in EDITORS or not isinstance(snapshot.get("values"), dict) or not snapshot["values"]:
         raise ValueError("未取得可编辑的草稿。")
     return snapshot
@@ -156,6 +179,14 @@ def _checked_values(editor, snapshot, patch):
         if not bounds or type(value) not in (int, float) or not bounds[0] <= value <= bounds[1]:
             raise ValueError("后台方案字段类型或范围不正确。")
     values.update(patch)
+    if editor == "vfx":
+        for layer in ("core", "sparks", "smoke", "light"):
+            enabled = layer + ".enabled"
+            if values.get(enabled) is False and any(k.startswith(layer + ".") and k != enabled for k in patch):
+                raise ValueError("调整未启用的特效层时，后台方案须明确启用该层。")
+            if values.get(enabled) is True and snapshot["values"].get(enabled) is False:
+                if any(k.startswith(layer + ".") and k not in patch for k in values):
+                    raise ValueError("请提供新特效层的颜色和参数，未套用默认效果。")
     if values.get("Health", 0) > values.get("MaxHealth", float("inf")):
         raise ValueError("生命值不能超过上限。")
     if values == snapshot["values"] and not (editor == "map" and not snapshot.get("placements")):
@@ -166,14 +197,30 @@ def _checked_values(editor, snapshot, patch):
 def _compile(editor, snapshot, plan, map_editor):
     if editor == "workbench":
         return {"parts": apply_part_edits(snapshot["parts"], plan)}
+    generated = None
+    if editor == "map" and "parts" in plan:
+        generated = _generated_asset(plan["parts"], "原创地图素材")
+        plan = {k: v for k, v in plan.items() if k != "parts"}
+        if not isinstance(plan.get("patch"), dict) or "assetIds" in plan["patch"]:
+            raise ValueError("生成新素材时不能混用已有资产编号。")
+        plan["patch"] = {**plan["patch"], "assetIds": [generated["assetId"]]}
+        snapshot = {**snapshot, "assets": {generated["assetId"]: generated["name"]}}
     if set(plan) != {"patch"}:
         raise ValueError("编辑方案格式不正确。")
     values = _checked_values(editor, snapshot, plan["patch"])
     result = {"values": values}
     if editor == "map":
+        from .creator_workbench_tools import _BUILTIN_ASSET_IDS
+        ids = values["assetIds"]
+        if not ids or any(a in _BUILTIN_ASSET_IDS for a in ids):
+            raise ValueError("请生成原创部件或选择已入库的作品。")
+        if not generated and len(ids) == 1 and ids[0].startswith("generated_"):
+            previous = next((item for item in snapshot.get("placements", []) if item["assetId"] == ids[0]), None)
+            if previous:
+                generated = _generated_asset(previous.get("parts"), "原创地图素材")
         layout = map_editor.estimate_scatter(region=[-40, -40, 40, 40], asset_ids=values["assetIds"],
                                              seed=values["seed"], min_spacing=values["minSpacing"],
-                                             max_items=values["maxItems"], density=0.02)
+                                             max_items=values["maxItems"], density=0.02, generated_asset=generated)
         if not layout.get("ok") or not layout.get("placements"):
             raise ValueError("当前范围内没有可用落点。")
         result["placements"] = layout["placements"]
@@ -403,146 +450,5 @@ def _validate_values_constraints_before_apply(
 
 
 async def edit_stage(orchestrator, control, snapshot, instruction, current_context, *, progress, steering, map_editor, job_id=""):
-    from ..engines.intent_resolution import extract_constraints, resolve_intent
-
-    editor = snapshot.get("editor", "workbench")
-    label = EDITORS[editor]
-    locked_target_oid = str(snapshot.get("targetObjectId") or snapshot.get("objectId") or "").strip()
-    locked_target_path = str(snapshot.get("targetPath") or snapshot.get("path") or "").strip()
-
-    if editor == "workbench":
-        unsupported = check_unsupported_workbench_request(snapshot, instruction, steering.get("notes"))
-        if unsupported:
-            raise ValueError(unsupported)
-
-    # Deterministic intent gate before any LLM planning call
-    sel_part = str(snapshot.get("selectedPartName") or snapshot.get("selectedPart") or "").strip()
-    entry_intent = resolve_intent(
-        instruction,
-        workbench_ctx={"open": True, "activeEditor": editor, "selectedPart": sel_part},
-    )
-    entry_strategy = str(entry_intent.get("strategy") or "")
-    user_confirmed = bool((steering or {}).get("user_confirmed"))
-    if entry_strategy == "clarify_target" or (
-        entry_strategy in ("confirm_high_risk", "confirm_constraint_conflict") and not user_confirmed
-    ):
-        raise ValueError(str(entry_intent.get("spokenPlan") or "意图校验未通过，请先确认或明确目标后再执行。"))
-    rules = {
-        "workbench": '每步格式 {"edits":[{"index":0,"name":"原部件名","size":[1,2,1]}]}。索引从0开始，必须和原名匹配，每步每个部件至多一次。支持 size/pos/rot 三维数组（旋转用弧度）、color (#RRGGBB)、transparency (0-1)、shape (block/ball/cylinder/cone/wedge)。删除用 remove:true。新增用 index:"new" 并给出唯一 name、shape、pos、size、color。',
-        "vfx": '每步格式 {"patch":{"core.color":"#55aaff"}}。颜色为 #RRGGBB，enabled 为布尔值。数值范围：' + str(VFX_LIMITS),
-        "entity": '每步格式 {"patch":{"WalkSpeed":24}}。只修改 fields 中现有属性并遵守其范围；不得将试测体当成指定实机角色。',
-        "map": '每步格式 {"patch":{"assetIds":["camp_pine_tree"],"maxItems":30,"minSpacing":6,"seed":42}}。只用 assets 中素材，在80×80区域布局，不支持地形雕刻/水体/多区域精确分块；超出能力请返回 {"error":"说明原因"}。数量与种子为整数。范围：' + str(MAP_LIMITS),
-    }
-    while True:
-        if steering.get("cancelled"):
-            raise asyncio.CancelledError("stage_edit_cancelled")
-        turn = len(steering["notes"])
-        await progress({"type": "stage", "text": f"后台 Agent 正在{'调整' if turn else '设计'}{label}预览"})
-        model = {key: value for key, value in snapshot.items() if key not in ("placements", "project", "session", "revision")}
-        prompt = (f"修改当前{label}预览，只输出 JSON。简单任务直接返回一步；多项修改按制作顺序返回 "
-                  '{"steps":[第一步,第二步]}，最多6步，逐步基于上一步结果，只列变化。追加要求优先，不重复已完成的修改。'
-                  + rules[editor] + ' 无法表达则返回 {"error":"原因"}。\n'
-                  + json.dumps({"instruction": instruction, "adjustments": steering["notes"], "model": model},
-                               ensure_ascii=False, allow_nan=False))
-        if steering.get("cancelled"):
-            raise asyncio.CancelledError("stage_edit_cancelled")
-        if len(steering["notes"]) != turn:
-            continue
-        steering["planning"] = asyncio.create_task(orchestrator.plan_editor_task(snapshot["session"], prompt))
-        try:
-            response = await steering["planning"]
-        except asyncio.CancelledError:
-            if steering.get("cancelled") or asyncio.current_task().cancelling() or len(steering["notes"]) == turn:
-                raise
-            continue
-        finally:
-            steering.pop("planning", None)
-        if steering.get("cancelled"):
-            raise asyncio.CancelledError("stage_edit_cancelled")
-        if len(steering["notes"]) != turn:
-            continue
-        plan = _response(response, editor=editor)
-        steps = plan.get("steps", [plan])
-        if not isinstance(steps, list) or not 1 <= len(steps) <= 6 or not all(isinstance(step, dict) for step in steps):
-            raise ValueError("预览步骤无效。")
-        combined_text = "；".join([str(instruction or ""), *[str(n) for n in (steering.get("notes") or [])]])
-        active_constraints = extract_constraints(combined_text)
-        compiled = []
-        state = snapshot
-        for step in steps:
-            update = _compile(editor, state, step, map_editor)
-            if editor == "workbench" and active_constraints and "parts" in update:
-                violation = _validate_workbench_constraints_before_apply(
-                    state.get("parts") or [],
-                    update.get("parts") or [],
-                    active_constraints,
-                )
-                if violation:
-                    raise ValueError(violation)
-            elif editor in ("vfx", "entity", "map") and active_constraints and "values" in update:
-                violation = _validate_values_constraints_before_apply(
-                    editor,
-                    state.get("values") or {},
-                    update.get("values") or {},
-                    active_constraints,
-                )
-                if violation:
-                    raise ValueError(violation)
-            compiled.append(update)
-            state = {**state, **update}
-        if active_constraints:
-            if editor == "workbench":
-                final_violation = _validate_workbench_constraints_before_apply(
-                    snapshot.get("parts") or [],
-                    state.get("parts") or [],
-                    active_constraints,
-                )
-            elif editor in ("vfx", "entity", "map"):
-                final_violation = _validate_values_constraints_before_apply(
-                    editor,
-                    snapshot.get("values") or {},
-                    state.get("values") or {},
-                    active_constraints,
-                )
-            else:
-                final_violation = None
-            if final_violation:
-                raise ValueError(final_violation)
-        for number, update in enumerate(compiled, 1):
-            if steering.get("cancelled"):
-                raise asyncio.CancelledError("stage_edit_cancelled")
-            await progress({"type": "stage", "text": f"{label} · 正在渲染并核对 {number}/{len(steps)}"})
-            if steering.get("cancelled"):
-                raise asyncio.CancelledError("stage_edit_cancelled")
-            if len(steering["notes"]) != turn:
-                break
-            if current_context() != [snapshot["project"], snapshot["session"]]:
-                raise ValueError("工程或会话已切换，已丢弃旧方案。")
-            apply_payload = {"revision": snapshot["revision"], "editor": editor, **update}
-            if locked_target_oid:
-                apply_payload["targetObjectId"] = locked_target_oid
-            if locked_target_path:
-                apply_payload["targetPath"] = locked_target_path
-            if job_id:
-                apply_payload["jobId"] = job_id
-            result = await stage_command(control, "agent.stage_apply", apply_payload)
-            if steering.get("cancelled"):
-                raise asyncio.CancelledError("stage_edit_cancelled")
-            res_oid = str(result.get("targetObjectId") or result.get("objectId") or "").strip()
-            res_path = str(result.get("targetPath") or result.get("path") or "").strip()
-            if (not result.get("revision") or result["revision"] == snapshot["revision"]
-                    or result.get("editor", "workbench") != editor
-                    or [result.get("project"), result.get("session")] != current_context()
-                    or (locked_target_oid and res_oid != locked_target_oid)
-                    or (locked_target_path and res_path != locked_target_path)
-                    or any(result.get(key) != value for key, value in update.items())):
-                raise ValueError("预览回读与方案不符或目标已切换，已停止后续步骤，请检查画面。")
-            snapshot = result
-            steering["revision"] = snapshot["revision"]
-            if number < len(steps):
-                await asyncio.sleep(0.35)
-        if steering.get("cancelled"):
-            raise asyncio.CancelledError("stage_edit_cancelled")
-        if len(steering["notes"]) == turn:
-            break
-    return {"reply": f"后台 Agent 已更新「{snapshot['title']}」预览，未写入实机。"}
+    """Retired legacy entry. Only the host runtime may commit a model decision."""
+    raise RuntimeError("旧执行入口已停用，请通过 AgentOrchestrator.run_turn 提交。")

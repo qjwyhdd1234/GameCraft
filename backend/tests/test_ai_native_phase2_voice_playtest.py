@@ -171,7 +171,7 @@ class TestPhase2Batch2VoicePlaytestAndRoutes(unittest.TestCase):
             self.assertTrue(r_ws["backendDirect"])
             self.assertIn("engineFacts", r_ws["data"])
 
-            # 2) Direct generate_parametric_prop via _run_backend_direct_workbench_action creates real draft
+            # 2) Direct generate_parametric_prop must be unavailable even via direct dispatch
             r_prop = asyncio.run(
                 va._run_backend_direct_workbench_action(
                     "generate_parametric_prop",
@@ -179,8 +179,8 @@ class TestPhase2Batch2VoicePlaytestAndRoutes(unittest.TestCase):
                     data_dir=Path(td),
                 )
             )
-            self.assertTrue(r_prop["ok"], r_prop)
-            self.assertTrue(r_prop["data"]["draftId"])
+            self.assertFalse(r_prop["ok"], r_prop)
+            self.assertIn("unsupported_backend_direct_action", r_prop["error"])
 
             # 3) High-risk voice dispatch MUST still gate (never bypassed by backend-direct parity!)
             r_gate = asyncio.run(va._tool_dispatch({"instruction": "清空整个场景"}, caller="voice"))

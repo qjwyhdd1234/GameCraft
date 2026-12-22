@@ -200,7 +200,6 @@ fi
   --hidden-import gas.engines.adaptive_builder \
   --hidden-import gas.engines.intent_resolution \
   --hidden-import gas.engines.creation_flow \
-  --hidden-import gas.engines.procedural_tree \
   --hidden-import gas.engines.entity_inspector \
   --hidden-import gas.engines.forest \
   --hidden-import gas.agent.creator_workbench_tools \

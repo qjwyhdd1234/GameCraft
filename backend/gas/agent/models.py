@@ -153,8 +153,11 @@ def _posix_bin_candidates(name: str) -> list[str]:
 
 
 def find_agy_bin(custom: str = "") -> str:
-    if custom and os.path.isfile(custom):
-        return custom
+    if custom:
+        path = Path(custom).expanduser()
+        if path.is_file() and os.access(path, os.X_OK):
+            return str(path.absolute())
+        raise FileNotFoundError("设置中的 agy CLI 路径无效。")
     cands = [
         shutil.which("agy"),
         shutil.which("agy.EXE"),
@@ -170,18 +173,22 @@ def find_agy_bin(custom: str = "") -> str:
 
 
 def find_codex_bin(custom: str = "") -> str:
-    if custom and os.path.isfile(custom):
-        return custom
+    if custom:
+        path = Path(custom).expanduser()
+        if path.is_file() and os.access(path, os.X_OK):
+            return str(path.absolute())
+        raise FileNotFoundError("设置中的 Codex CLI 路径无效，请重新选择可执行文件。")
     cands = [
         shutil.which("codex"),
         shutil.which("codex.exe"),
         str(Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "OpenAI" / "Codex" / "bin" / "codex.exe") if os.name == "nt" else "",
         *_posix_bin_candidates("codex"),
+        "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
     ]
     for cand in cands:
-        if cand and os.path.isfile(cand):
+        if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
             return cand
-    raise FileNotFoundError("Codex CLI (codex) not found. Configure path in Settings or switch model channel.")
+    raise FileNotFoundError("未找到 Codex CLI，请在设置中选择本机 Codex 可执行文件。")
 
 
 def find_claude_bin(custom: str = "") -> str:
@@ -297,41 +304,114 @@ async def discover_agy_models(agy_bin: str = "", force: bool = False) -> list[di
     return models or _AGY_MODELS_CACHE[1]
 
 
+def _codex_home() -> Path:
+    return Path(os.environ.get("CODEX_HOME") or "~/.codex").expanduser()
+
+
+def codex_default_model() -> str:
+    try:
+        import tomllib
+        with (_codex_home() / "config.toml").open("rb") as f:
+            return str(tomllib.load(f).get("model") or "").strip()
+    except (OSError, ValueError, ImportError):
+        return ""
+
+
 def discover_codex_models() -> list[dict[str, str]]:
-    out: list[dict[str, str]] = []
-    seen: set[str] = set()
-    codex_dir = Path.home() / ".codex"
-
-    cat = codex_dir / "cc-switch-model-catalog.json"
-    if cat.is_file():
+    # A cache can lag behind the account. Never silently replace an explicit model.
+    models = {}
+    default = codex_default_model()
+    if default:
+        models[default] = f"{default} (默认)"
+    for name in ("models_cache.json", "cc-switch-model-catalog.json"):
         try:
-            data = json.loads(cat.read_text(encoding="utf-8", errors="replace"))
-            for m in data.get("models") or []:
-                slug = str(m.get("slug") or m.get("id") or "").strip()
-                name = str(m.get("display_name") or slug).strip()
-                if slug and slug not in seen:
-                    seen.add(slug)
-                    out.append({"id": slug, "label": name})
+            data = json.loads((_codex_home() / name).read_text(encoding="utf-8"))
         except (OSError, ValueError):
-            pass
+            continue
+        if not isinstance(data, dict) or not isinstance(data.get("models"), list):
+            continue
+        for item in data["models"]:
+            if not isinstance(item, dict) or item.get("visibility", "list") != "list":
+                continue
+            slug = str(item.get("slug") or item.get("id") or "").strip()
+            if slug:
+                models.setdefault(slug, str(item.get("display_name") or slug))
+    return [{"id": k, "label": v} for k, v in models.items()]
 
-    cfg = codex_dir / "config.toml"
-    if cfg.is_file():
-        try:
-            txt = cfg.read_text(encoding="utf-8", errors="replace")
-            m = re.search(r'^\s*model\s*=\s*"([^"]+)"', txt, re.MULTILINE)
-            if m and m.group(1) not in seen:
-                seen.add(m.group(1))
-                out.insert(0, {"id": m.group(1), "label": f"{m.group(1)} (默认)"})
-        except OSError:
-            pass
 
-    if not out:
-        out = [
-            {"id": "gpt-5.4", "label": "GPT-5.4"},
-            {"id": "o3", "label": "o3"},
-        ]
-    return out
+def check_codex_login(exe: str) -> None:
+    try:
+        status = subprocess.run([exe, "login", "status"], stdin=subprocess.DEVNULL,
+                                capture_output=True, timeout=6, env=build_subprocess_env(),
+                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError("检查 Codex 登录状态超时，请稍后重试。") from exc
+    except OSError as exc:
+        raise RuntimeError("无法启动 Codex CLI，请检查可执行文件路径。") from exc
+    if status.returncode:
+        if b"unexpected argument" in status.stderr or b"unrecognized subcommand" in status.stderr:
+            raise RuntimeError("Codex CLI 不支持登录检查，请更新 CLI。")
+        raise RuntimeError("本机 Codex 登录不可用，请运行 codex login 后重试。")
+
+
+def _codex_failure(detail: str) -> str:
+    for pattern, tip in (
+        (r"quota|429|rate.limit|usage.limit|credits|resource_exhausted", "额度用尽或请求受限，请检查用量后重试。"),
+        (r"model.*(?:not found|not supported|does not exist|unavailable|unsupported|not available)|invalid.model|model_not_found", "当前账号无法使用所选模型，请检查模型名称和权限。"),
+        (r"unauthorized|401|forbidden|403|login|sign in|refresh.token", "登录失效或无权限，请运行 codex login 并检查账号。"),
+        (r"unexpected argument|unrecognized subcommand|unknown option|invalid value", "CLI 参数不兼容，请检查 Codex 版本和推理强度。"),
+        (r"timeout|timed out|connect|network|stream disconnected|dns|certificate", "网络连接失败或超时，请检查网络和代理。"),
+    ):
+        if re.search(pattern, detail, re.I):
+            return "Codex " + tip
+    return "Codex CLI 未成功返回，请检查本机 Codex 配置和服务状态。"
+
+
+def _cli_failure(provider: str, detail: str) -> str:
+    if provider == "cli_codex":
+        return _codex_failure(detail)
+    name = {"cli_agy": "Antigravity (agy)", "cli_claude": "Claude", "cli_gemini": "Gemini"}.get(provider, "CLI")
+    for pattern, message in (
+        (r"quota|429|rate.limit|usage.limit|credits|resource.exhausted", "额度用尽或请求受限，请检查用量。"),
+        (r"effort|conflicts with|unknown flag|invalid value|unknown option", "不支持指定参数，请核对推理强度和 CLI 版本。"),
+        (r"invalid.model|unknown.model|model.*(?:not.found|unsupported|unavailable|not.available|not.supported|does.not.exist)", "所选模型不可用，请核对模型名称和权限。"),
+        (r"auth|401|403|forbidden|login|sign.in|permission.denied|credential", "登录失效或无权限，请检查账号。"),
+        (r"timeout|timed.out|deadline.exceeded|connect|network|dns|certificate", "网络连接失败或超时。"),
+        (r"cancel", "请求已取消。"),
+    ):
+        if re.search(pattern, detail, re.I):
+            return f"{name} {message}"
+    return f"{name} 未成功返回，请检查 CLI 配置和服务状态。"
+
+
+def codex_exec_args(exe: str, model: str, effort: str, mode: str, resume: str = "",
+                    editor_only: bool = False, images: list[Path] | None = None) -> list[str]:
+    sandbox = "read-only" if editor_only or mode in ("plan", "ask") else "workspace-write"
+    args = [exe, "exec", "--sandbox", sandbox]
+    if resume:
+        args.append("resume")
+    args.extend(["--json", "--skip-git-repo-check"])
+    if editor_only:
+        if resume:
+            raise ValueError("只读规划不能续接会话。")
+        if images and (len(images) > 4 or not all(img.is_file() for img in images)):
+            raise ValueError("Codex 规划最多支持四张有效图片。")
+        args.extend(["--ephemeral", "--ignore-user-config", "--ignore-rules", "--no-subagents"])
+    if model:
+        if model.startswith("-") or re.search(r"\s", model):
+            raise ValueError("Codex 模型名称无效，请重新选择。")
+        args.extend(["-m", model])
+    if effort:
+        if effort not in ("none", "minimal", "low", "medium", "high", "xhigh", "max"):
+            raise ValueError("Codex 推理强度无效。")
+        args.extend(["-c", f'model_reasoning_effort="{effort}"'])
+    for img in (images or [])[:4]:
+        if img.is_file():
+            args.extend(["-i", str(img)])
+    if resume:
+        args.append(resume)
+    args.append("-")
+    return args
 
 
 async def probe_remote_provider(
@@ -445,12 +525,50 @@ def _sanitize_gemini_tools(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return decls
 
 
+def _explicit_model(model: str) -> str:
+    if not model or not model.strip():
+        raise ValueError("请明确选择模型。")
+    return model.strip()
+
+
+def _checked_response(data: Any) -> dict[str, Any]:
+    """HTTP 200 may still carry a provider error, blocked output or a partial answer."""
+    if not isinstance(data, dict) or not data:
+        raise RuntimeError("模型服务未返回有效对象。")
+    if (data.get("error") or data.get("type") == "error"
+            or data.get("status") in ("error", "failed", "incomplete", "cancelled", "canceled", "in_progress")
+            or data.get("stop_reason") in ("max_tokens", "refusal", "model_context_window_exceeded")
+            or (data.get("promptFeedback") or {}).get("blockReason")):
+        raise RuntimeError(_provider_error(data))
+    for choice in data.get("choices") or data.get("candidates") or []:
+        if choice.get("error") or choice.get("finish_reason") in ("error", "length", "content_filter") or (
+            choice.get("finishReason") and choice["finishReason"] != "STOP"
+        ):
+            raise RuntimeError(_provider_error(choice))
+    return data
+
+
+def _provider_error(detail: Any) -> str:
+    # Avoid propagating response bodies, prompts or API keys into reports.
+    for pattern, reason in (
+        (r"quota|rate.limit|429|resource.exhausted", "额度不足或请求受限"),
+        (r"401|403|api.key|unauthorized|forbidden|permission", "认证失败或权限不足"),
+        (r"model.not.found|unknown.model|invalid.model|model.*not.available", "所选模型不可用"),
+        (r"effort|thinkinglevel|unsupported.parameter", "所选参数不受支持"),
+        (r"max.tokens|length|incomplete", "返回内容不完整"),
+        (r"safety|blocked|refusal|content.filter", "请求被拒绝"),
+    ):
+        if re.search(pattern, str(detail), re.I):
+            return "模型服务错误，" + reason + "。"
+    return "模型服务报告错误或未完成响应。"
+
+
 class GeminiAPIAdapter:
     """Direct Google Gemini API adapter with multi-key quota rotation."""
 
     def __init__(self, api_keys: list[str], model: str = "gemini-2.5-pro", base_url: str = "https://generativelanguage.googleapis.com"):
         self.api_keys = [k.strip() for k in api_keys if k and k.strip()]
-        self.model = model.strip() or "gemini-2.5-pro"
+        self.model = _explicit_model(model)
         self.base_url = (base_url or "https://generativelanguage.googleapis.com").rstrip("/")
         self._key_idx = 0
 
@@ -470,7 +588,8 @@ class GeminiAPIAdapter:
         contents: list[dict[str, Any]],
         tools: list[dict[str, Any]] | None = None,
         timeout: float = 240.0,
-        max_429_retries: int = 1,
+        max_429_retries: int = 0,
+        effort: str = "",
     ) -> dict[str, Any]:
         keys = self._ordered_keys()
         payload: dict[str, Any] = {
@@ -478,6 +597,8 @@ class GeminiAPIAdapter:
             "contents": contents,
             "generationConfig": {"temperature": 0.35},
         }
+        if effort:
+            payload["generationConfig"]["thinkingConfig"] = {"thinkingLevel": effort.upper()}
         if tools:
             payload["tools"] = [{"functionDeclarations": _sanitize_gemini_tools(tools)}]
 
@@ -486,8 +607,6 @@ class GeminiAPIAdapter:
         try:
             bucket = f"gemini:{self.base_url}:{self.model}"
             max_attempts = max(0, int(max_429_retries)) + 1
-            max_503_retries = 2
-            transient_503_used = 0
             async with create_async_http_client(timeout=httpx.Timeout(timeout, connect=20.0), target_url=self.base_url) as client:
                 attempt = 0
                 while attempt < max_attempts:
@@ -504,14 +623,14 @@ class GeminiAPIAdapter:
                     elif attempt > 0:
                         await asyncio.sleep(min(4.0, 0.8 * attempt))
                     saw_transient_503 = False
-                    for offset, key in enumerate(avail):
+                    for offset, key in enumerate(avail if max_attempts > 1 else avail[:1]):
                         url = f"{base_prefix}/models/{self.model}:generateContent"
                         resp = await client.post(url, params={"key": key}, json=payload)
                         if resp.status_code == 200:
                             self._key_idx = (self._key_idx + offset) % max(1, len(keys))
                             _mark_key_success(bucket, keys, key)
-                            return resp.json()
-                        last_err = f"HTTP {resp.status_code}: {resp.text[:400]}"
+                            return _checked_response(resp.json())
+                        last_err = f"HTTP {resp.status_code}: {_provider_error(resp.text)}"
                         if resp.status_code in (503, 529):
                             saw_transient_503 = True
                             continue
@@ -519,13 +638,8 @@ class GeminiAPIAdapter:
                             _mark_key_cooldown(bucket, key, resp.status_code, resp.headers.get("retry-after"))
                             continue
                         raise RuntimeError(f"Gemini API error ({last_err})")
-                    if saw_transient_503 and transient_503_used < max_503_retries:
-                        transient_503_used += 1
-                        await asyncio.sleep(min(3.0, 0.8 * (2 ** (transient_503_used - 1))))
-                        # Transient 503 gets bounded extra retry without cooling out a healthy single key
-                        continue
                     if saw_transient_503:
-                        for key in avail:
+                        for key in avail if max_attempts > 1 else avail[:1]:
                             _mark_key_cooldown(bucket, key, 503, None)
                     attempt += 1
         except httpx.HTTPError as exc:
@@ -635,7 +749,7 @@ class OpenAICompatAdapter:
         if not re.search(r"/v\d+[a-z0-9_-]*$", base, flags=re.I):
             base = f"{base}/v1"
         self.base_url = base
-        self.model = model.strip() or "gpt-4.1"
+        self.model = _explicit_model(model)
 
     async def chat(
         self,
@@ -643,7 +757,8 @@ class OpenAICompatAdapter:
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]] | None = None,
         timeout: float = 240.0,
-        max_429_retries: int = 1,
+        max_429_retries: int = 0,
+        effort: str = "",
     ) -> dict[str, Any]:
         is_local = any(h in self.base_url for h in ("127.0.0.1", "localhost", "::1"))
         keys = self.api_keys or (["local"] if is_local else [])
@@ -651,6 +766,8 @@ class OpenAICompatAdapter:
             raise ValueError("未配置该模型的 API Key，请在「设置」中填入或切换其他模型通道。")
 
         payload: dict[str, Any] = {"model": self.model, "messages": messages}
+        if effort:
+            payload["reasoning_effort"] = effort
         if not _NO_TEMP_MODEL_RE.search(self.model):
             payload["temperature"] = 0.35
         if tools:
@@ -679,8 +796,8 @@ class OpenAICompatAdapter:
                         resp = await client.post(f"{self.base_url}/chat/completions", headers=headers, json=payload)
                         if resp.status_code == 200:
                             _mark_key_success(bucket, keys, key)
-                            return resp.json()
-                        last_err = f"HTTP {resp.status_code}: {resp.text[:400]}"
+                            return _checked_response(resp.json())
+                        last_err = f"HTTP {resp.status_code}: {_provider_error(resp.text)}"
                         if resp.status_code in (429, 503, 529):
                             _mark_key_cooldown(bucket, key, resp.status_code, resp.headers.get("retry-after"))
                             continue
@@ -715,7 +832,7 @@ class OpenAIResponsesAdapter:
         if not re.search(r"/v\d+[a-z0-9_-]*$", raw_base, flags=re.I):
             raw_base = f"{raw_base}/v1"
         self.base_url = raw_base
-        self.model = model.strip() or "gpt-4.1"
+        self.model = _explicit_model(model)
 
     async def respond(
         self,
@@ -728,7 +845,8 @@ class OpenAIResponsesAdapter:
         prompt_cache_key: str = "",
         on_text_delta: Callable[[str], Awaitable[None]] | None = None,
         on_thinking_delta: Callable[[str], Awaitable[None]] | None = None,
-        max_429_retries: int = 1,
+        max_429_retries: int = 0,
+        effort: str = "",
     ) -> dict[str, Any]:
         is_local = any(h in self.base_url for h in ("127.0.0.1", "localhost", "::1"))
         keys = self.api_keys or (["local"] if is_local else [])
@@ -741,6 +859,8 @@ class OpenAIResponsesAdapter:
             "input": input_items,
             "store": False,
         }
+        if effort:
+            payload["reasoning"] = {"effort": effort}
         if prompt_cache_key:
             payload["prompt_cache_key"] = prompt_cache_key[:64]
         if stream:
@@ -774,115 +894,45 @@ class OpenAIResponsesAdapter:
                             break
                     elif attempt > 0:
                         await asyncio.sleep(min(4.0, 0.8 * attempt))
-                    for key in _avail_r:
+                    for key in _avail_r if max_attempts > 1 else _avail_r[:1]:
                         headers = {
                             "Authorization": f"Bearer {key}",
                             "Content-Type": "application/json",
                             "Accept": "text/event-stream, application/json",
                         }
-                        active_payload = dict(payload)
-                        for _compat_try in range(2):
-                            if not stream:
-                                resp = await client.post(f"{self.base_url}/responses", headers=headers, json=active_payload)
-                                if resp.status_code == 200:
-                                    return parse_openai_responses_body(resp)
-                                last_err = f"HTTP {resp.status_code}: {resp.text[:400]}"
-                                if (
-                                    resp.status_code == 400
-                                    and "prompt_cache_key" in active_payload
-                                    and ("prompt_cache_key" in last_err.lower() or "unknown" in last_err.lower() or "unrecognized" in last_err.lower())
-                                ):
-                                    active_payload.pop("prompt_cache_key", None)
-                                    continue
-                                if resp.status_code in (404, 405, 501):
-                                    raise LookupError(f"Responses endpoint unavailable ({last_err})")
+                        if not stream:
+                            resp = await client.post(f"{self.base_url}/responses", headers=headers, json=payload)
+                            if resp.status_code == 200:
+                                return parse_openai_responses_body(resp)
+                            last_err = f"HTTP {resp.status_code}: {_provider_error(resp.text)}"
+                            if resp.status_code in (429, 503, 529):
+                                _mark_key_cooldown(_rb, key, resp.status_code, resp.headers.get("retry-after"))
+                                continue
+                            raise RuntimeError(f"OpenAI Responses API error ({last_err})")
+
+                        async with client.stream("POST", f"{self.base_url}/responses", headers=headers, json=payload) as resp:
+                            if resp.status_code != 200:
+                                last_err = f"HTTP {resp.status_code}: {_provider_error(await resp.aread())}"
                                 if resp.status_code in (429, 503, 529):
                                     _mark_key_cooldown(_rb, key, resp.status_code, resp.headers.get("retry-after"))
-                                    await asyncio.sleep(0.5)
-                                    break
+                                    continue
                                 raise RuntimeError(f"OpenAI Responses API error ({last_err})")
 
-                            async with client.stream("POST", f"{self.base_url}/responses", headers=headers, json=active_payload) as resp:
-                                if resp.status_code != 200:
-                                    err_body = (await resp.aread()).decode("utf-8", errors="replace")[:400]
-                                    last_err = f"HTTP {resp.status_code}: {err_body}"
-                                    if (
-                                        resp.status_code == 400
-                                        and "prompt_cache_key" in active_payload
-                                        and ("prompt_cache_key" in last_err.lower() or "unknown" in last_err.lower() or "unrecognized" in last_err.lower())
-                                    ):
-                                        active_payload.pop("prompt_cache_key", None)
-                                        continue
-                                    if resp.status_code in (404, 405, 501):
-                                        raise LookupError(f"Responses endpoint unavailable ({last_err})")
-                                    if resp.status_code in (429, 503, 529):
-                                        _mark_key_cooldown(_rb, key, resp.status_code, resp.headers.get("retry-after"))
-                                        await asyncio.sleep(0.5)
-                                        break
-                                    raise RuntimeError(f"OpenAI Responses API error ({last_err})")
-
-                                ctype = (resp.headers.get("content-type") or "").lower()
-                                if "application/json" in ctype and "text/event-stream" not in ctype:
-                                    raw_bytes = await resp.aread()
-                                    try:
-                                        return json.loads(raw_bytes.decode("utf-8", errors="replace"))
-                                    except ValueError:
-                                        return {"output": []}
-
-                                completed: dict[str, Any] | None = None
-                                deltas: list[str] = []
-                                fn_calls: list[dict[str, Any]] = []
-                                raw_fallback: list[str] = []
-                                async for raw_line in resp.aiter_lines():
-                                    s = raw_line.strip()
-                                    if not s:
-                                        continue
-                                    if not s.startswith("data:") and not s.startswith("event:") and not s.startswith(":"):
-                                        raw_fallback.append(s)
-                                        continue
-                                    if not s.startswith("data:"):
-                                        continue
-                                    body_s = s[5:].strip()
-                                    if not body_s:
-                                        continue
-                                    if body_s == "[DONE]":
-                                        break
-                                    try:
-                                        ev = json.loads(body_s)
-                                    except ValueError:
-                                        continue
-                                    if not isinstance(ev, dict):
-                                        continue
-                                    etype = str(ev.get("type") or "")
-                                    if etype == "response.output_text.delta" and isinstance(ev.get("delta"), str):
-                                        deltas.append(ev["delta"])
-                                        if on_text_delta:
-                                            await on_text_delta(ev["delta"])
-                                    elif etype in ("response.reasoning_summary_text.delta", "response.reasoning_text.delta") and isinstance(ev.get("delta"), str):
-                                        if on_thinking_delta:
-                                            await on_thinking_delta(ev["delta"])
-                                    elif etype == "response.output_item.done" and isinstance(ev.get("item"), dict):
-                                        if ev["item"].get("type") == "function_call":
-                                            fn_calls.append(ev["item"])
-                                    elif etype in ("response.completed", "response.incomplete") and isinstance(ev.get("response"), dict):
-                                        completed = ev["response"]
-                                        break
-                                    elif etype in ("response.failed", "error"):
-                                        err_obj = ev.get("error") or (ev.get("response") or {}).get("error") or ev
-                                        raise RuntimeError(f"OpenAI Responses stream error: {str(err_obj)[:300]}")
-
-                                if completed is not None:
-                                    return completed
-                                if not deltas and not fn_calls and raw_fallback:
-                                    try:
-                                        return json.loads("\n".join(raw_fallback))
-                                    except ValueError:
-                                        pass
-                                output: list[dict[str, Any]] = []
-                                if deltas:
-                                    output.append({"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "".join(deltas)}]})
-                                output.extend(fn_calls)
-                                return {"output": output}
+                            ctype = (resp.headers.get("content-type") or "").lower()
+                            if "application/json" in ctype and "text/event-stream" not in ctype:
+                                return _checked_response(json.loads(await resp.aread()))
+                            async for raw_line in resp.aiter_lines():
+                                if not raw_line.startswith("data:"):
+                                    continue
+                                body = raw_line[5:].strip()
+                                if not body or body == "[DONE]":
+                                    continue
+                                event = _response_event(body)
+                                if event.get("type") == "response.completed":
+                                    return _checked_response(event.get("response"))
+                                if event.get("type") == "response.output_text.delta" and on_text_delta:
+                                    await on_text_delta(event["delta"])
+                            raise RuntimeError("Responses 数据流缺少完成事件。")
         except httpx.HTTPError as exc:
             raise RuntimeError(format_network_error(exc, self.base_url)) from exc
         raise RuntimeError(f"All API keys exhausted or unavailable: {last_err}")
@@ -898,52 +948,26 @@ def build_responses_user_content(text: str, image_paths: list[Path] | None = Non
     return parts
 
 
-def parse_openai_responses_body(resp: httpx.Response) -> dict[str, Any]:
-    """Parse either JSON response or SSE text/event-stream returned by /v1/responses relays."""
-    ctype = (resp.headers.get("content-type") or "").lower()
-    raw_txt = resp.text or ""
-    if "text/event-stream" in ctype or raw_txt.lstrip().startswith("event:") or raw_txt.lstrip().startswith("data:"):
-        completed: dict[str, Any] | None = None
-        deltas: list[str] = []
-        fn_calls: list[dict[str, Any]] = []
-        for line in raw_txt.splitlines():
-            s = line.strip()
-            if not s.startswith("data:"):
-                continue
-            body_s = s[5:].strip()
-            if not body_s or body_s == "[DONE]":
-                continue
-            try:
-                ev = json.loads(body_s)
-            except ValueError:
-                continue
-            if not isinstance(ev, dict):
-                continue
-            etype = str(ev.get("type") or "")
-            if etype == "response.output_text.delta" and isinstance(ev.get("delta"), str):
-                deltas.append(ev["delta"])
-            elif etype == "response.completed" and isinstance(ev.get("response"), dict):
-                completed = ev["response"]
-            elif etype == "response.failed":
-                err_obj = (ev.get("response") or {}).get("error") or ev.get("error") or ev
-                raise RuntimeError(f"Responses stream failed: {str(err_obj)[:300]}")
-            elif etype == "error":
-                raise RuntimeError(f"Responses stream error: {str(ev.get('error') or ev)[:300]}")
-            elif etype == "response.output_item.done" and isinstance(ev.get("item"), dict):
-                if ev["item"].get("type") == "function_call":
-                    fn_calls.append(ev["item"])
-        if completed is not None:
-            return completed
-        output: list[dict[str, Any]] = []
-        if deltas:
-            output.append({"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "".join(deltas)}]})
-        output.extend(fn_calls)
-        return {"output": output}
+def _response_event(body: str) -> dict[str, Any]:
+    event = _checked_response(json.loads(body))
+    if event.get("type") in ("response.failed", "response.incomplete", "response.cancelled"):
+        raise RuntimeError(_provider_error(event))
+    return event
 
-    try:
-        return resp.json()
-    except ValueError:
-        return {"output": [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": raw_txt}]}]}
+
+def parse_openai_responses_body(resp: httpx.Response) -> dict[str, Any]:
+    """Only terminal responses can authorize host decisions."""
+    ctype = (resp.headers.get("content-type") or "").lower()
+    if "text/event-stream" in ctype or resp.text.lstrip().startswith(("event:", "data:")):
+        for line in resp.text.splitlines():
+            if line.startswith("data:"):
+                body = line[5:].strip()
+                if body and body != "[DONE]":
+                    event = _response_event(body)
+                    if event.get("type") == "response.completed":
+                        return _checked_response(event.get("response"))
+        raise RuntimeError("Responses 数据流缺少完成事件。")
+    return _checked_response(resp.json())
 
 
 def extract_responses_output(data: dict[str, Any]) -> tuple[str, list[dict[str, Any]], list[dict[str, Any]]]:
@@ -983,7 +1007,7 @@ class AnthropicAPIAdapter:
         self.api_keys = [k.strip() for k in re.split(r"[\r\n,]+", api_key or "") if k.strip()]
         self.api_key = self.api_keys[0] if self.api_keys else ""
         self.base_url = (base_url or "https://api.anthropic.com").rstrip("/")
-        self.model = model.strip() or "claude-sonnet-4-5"
+        self.model = _explicit_model(model)
 
     async def messages(
         self,
@@ -997,7 +1021,8 @@ class AnthropicAPIAdapter:
         enable_prompt_cache: bool = True,
         on_text_delta: Callable[[str], Awaitable[None]] | None = None,
         on_thinking_delta: Callable[[str], Awaitable[None]] | None = None,
-        max_429_retries: int = 1,
+        max_429_retries: int = 0,
+        effort: str = "",
     ) -> dict[str, Any]:
         if not self.api_keys:
             raise ValueError("未配置 Anthropic API Key，请在「设置」中填入或切换 Antigravity CLI 内的 Claude 模型。")
@@ -1038,6 +1063,8 @@ class AnthropicAPIAdapter:
                 "system": sys_val,
                 "messages": msg_out,
             }
+            if effort:
+                pl["output_config"] = {"effort": effort}
             if stream:
                 pl["stream"] = True
             if tools:
@@ -1074,7 +1101,7 @@ class AnthropicAPIAdapter:
                             break
                     elif attempt > 0:
                         await asyncio.sleep(min(4.0, 0.8 * attempt))
-                    for key in _avail_a:
+                    for key in _avail_a if max_attempts > 1 else _avail_a[:1]:
                         headers = {
                             "x-api-key": key,
                             "anthropic-version": "2023-06-01",
@@ -1083,116 +1110,104 @@ class AnthropicAPIAdapter:
                         }
                         if not is_official_ant:
                             headers["Authorization"] = f"Bearer {key}"
-                        use_cache_now = bool(enable_prompt_cache)
-                        for _compat_try in range(2):
-                            payload = _build_ant_payload(use_cache_now)
-                            if not stream:
-                                resp = await client.post(ep, headers=headers, json=payload)
-                                if resp.status_code == 200:
-                                    _mark_key_success(_ab, self.api_keys, key)
-                                    return resp.json()
-                                last_err = f"HTTP {resp.status_code}: {resp.text[:400]}"
-                                if resp.status_code == 400 and use_cache_now and "cache_control" in last_err.lower():
-                                    use_cache_now = False
-                                    continue
+                        payload = _build_ant_payload(enable_prompt_cache)
+                        if not stream:
+                            resp = await client.post(ep, headers=headers, json=payload)
+                            if resp.status_code == 200:
+                                _mark_key_success(_ab, self.api_keys, key)
+                                return _checked_response(resp.json())
+                            last_err = f"HTTP {resp.status_code}: {_provider_error(resp.text)}"
+                            if resp.status_code in (429, 503, 529):
+                                _mark_key_cooldown(_ab, key, resp.status_code, resp.headers.get("retry-after"))
+                                continue
+                            raise RuntimeError(f"Anthropic API error {last_err}")
+
+                        async with client.stream("POST", ep, headers=headers, json=payload) as resp:
+                            if resp.status_code != 200:
+                                err_body = (await resp.aread()).decode("utf-8", errors="replace")[:400]
+                                last_err = f"HTTP {resp.status_code}: {_provider_error(err_body)}"
                                 if resp.status_code in (429, 503, 529):
                                     _mark_key_cooldown(_ab, key, resp.status_code, resp.headers.get("retry-after"))
-                                    await asyncio.sleep(0.5)
-                                    break
+                                    continue
                                 raise RuntimeError(f"Anthropic API error {last_err}")
 
-                            async with client.stream("POST", ep, headers=headers, json=payload) as resp:
-                                if resp.status_code != 200:
-                                    err_body = (await resp.aread()).decode("utf-8", errors="replace")[:400]
-                                    last_err = f"HTTP {resp.status_code}: {err_body}"
-                                    if resp.status_code == 400 and use_cache_now and "cache_control" in last_err.lower():
-                                        use_cache_now = False
-                                        continue
-                                    if resp.status_code in (429, 503, 529):
-                                        _mark_key_cooldown(_ab, key, resp.status_code, resp.headers.get("retry-after"))
-                                        await asyncio.sleep(0.5)
-                                        break
-                                    raise RuntimeError(f"Anthropic API error {last_err}")
+                            ctype = (resp.headers.get("content-type") or "").lower()
+                            if "application/json" in ctype and "text/event-stream" not in ctype:
+                                return _checked_response(json.loads(await resp.aread()))
 
-                                ctype = (resp.headers.get("content-type") or "").lower()
-                                if "application/json" in ctype and "text/event-stream" not in ctype:
-                                    return json.loads((await resp.aread()).decode("utf-8", errors="replace"))
-
-                                blocks_by_idx: dict[int, dict[str, Any]] = {}
-                                tool_json_bufs: dict[int, list[str]] = {}
-                                usage: dict[str, Any] = {}
-                                resp_model = self.model
-                                async for raw_line in resp.aiter_lines():
-                                    s = raw_line.strip()
-                                    if not s.startswith("data:"):
-                                        continue
-                                    body_s = s[5:].strip()
-                                    if not body_s or body_s == "[DONE]":
-                                        break
-                                    try:
-                                        ev = json.loads(body_s)
-                                    except ValueError:
-                                        continue
-                                    if not isinstance(ev, dict):
-                                        continue
-                                    etype = str(ev.get("type") or "")
-                                    if etype == "message_start":
-                                        msg_obj = ev.get("message") if isinstance(ev.get("message"), dict) else {}
-                                        if msg_obj.get("model"):
-                                            resp_model = str(msg_obj["model"])
-                                        if isinstance(msg_obj.get("usage"), dict):
-                                            usage.update(msg_obj["usage"])
-                                    elif etype == "content_block_start":
-                                        idx = int(ev.get("index", len(blocks_by_idx)))
-                                        cb = dict(ev.get("content_block") or {})
-                                        if cb.get("type") == "tool_use":
-                                            tool_json_bufs[idx] = []
-                                        blocks_by_idx[idx] = cb
-                                    elif etype == "content_block_delta":
-                                        idx = int(ev.get("index", 0))
-                                        delta = ev.get("delta") if isinstance(ev.get("delta"), dict) else {}
-                                        dtype = str(delta.get("type") or "")
-                                        blk = blocks_by_idx.setdefault(idx, {"type": "text", "text": ""})
-                                        if dtype == "text_delta" and isinstance(delta.get("text"), str):
-                                            blk["text"] = str(blk.get("text") or "") + delta["text"]
-                                            if on_text_delta:
-                                                await on_text_delta(delta["text"])
-                                        elif dtype == "thinking_delta" and isinstance(delta.get("thinking"), str):
-                                            blk["thinking"] = str(blk.get("thinking") or "") + delta["thinking"]
-                                            if on_thinking_delta:
-                                                await on_thinking_delta(delta["thinking"])
-                                        elif dtype == "signature_delta" and isinstance(delta.get("signature"), str):
-                                            blk["signature"] = str(blk.get("signature") or "") + delta["signature"]
-                                        elif dtype == "input_json_delta" and isinstance(delta.get("partial_json"), str):
-                                            tool_json_bufs.setdefault(idx, []).append(delta["partial_json"])
-                                    elif etype == "content_block_stop":
-                                        idx = int(ev.get("index", 0))
-                                        if idx in tool_json_bufs and idx in blocks_by_idx:
-                                            raw_j = "".join(tool_json_bufs.pop(idx)).strip()
-                                            if raw_j:
-                                                blocks_by_idx[idx]["input"] = parse_tool_arguments_json(raw_j)
-                                    elif etype == "message_delta":
-                                        if isinstance(ev.get("usage"), dict):
-                                            for uk, uv in ev["usage"].items():
-                                                if uv is None:
-                                                    continue
-                                                # Never let a relay's placeholder 0 in message_delta wipe non-zero input/cache tokens from message_start!
-                                                if isinstance(uv, (int, float)) and uv == 0 and uk in usage and (usage.get(uk) or 0) > 0:
-                                                    continue
-                                                usage[uk] = uv
-                                    elif etype == "message_stop":
-                                        break
-                                    elif etype == "error":
-                                        err_obj = ev.get("error") or ev
-                                        raise RuntimeError(f"Anthropic stream error: {str(err_obj)[:300]}")
-
-                                for idx, pending_chunks in tool_json_bufs.items():
-                                    if idx in blocks_by_idx and pending_chunks:
-                                        raw_j = "".join(pending_chunks).strip()
+                            blocks_by_idx: dict[int, dict[str, Any]] = {}
+                            tool_json_bufs: dict[int, list[str]] = {}
+                            usage: dict[str, Any] = {}
+                            resp_model = None
+                            stopped = False
+                            async for raw_line in resp.aiter_lines():
+                                s = raw_line.strip()
+                                if not s.startswith("data:"):
+                                    continue
+                                body_s = s[5:].strip()
+                                if not body_s or body_s == "[DONE]":
+                                    break
+                                try:
+                                    ev = json.loads(body_s)
+                                except ValueError as exc:
+                                    raise RuntimeError("Anthropic 数据流格式错误。") from exc
+                                if not isinstance(ev, dict):
+                                    continue
+                                etype = str(ev.get("type") or "")
+                                if etype == "message_start":
+                                    msg_obj = ev.get("message") if isinstance(ev.get("message"), dict) else {}
+                                    if msg_obj.get("model"):
+                                        resp_model = str(msg_obj["model"])
+                                    if isinstance(msg_obj.get("usage"), dict):
+                                        usage.update(msg_obj["usage"])
+                                elif etype == "content_block_start":
+                                    idx = int(ev.get("index", len(blocks_by_idx)))
+                                    cb = dict(ev.get("content_block") or {})
+                                    if cb.get("type") == "tool_use":
+                                        tool_json_bufs[idx] = []
+                                    blocks_by_idx[idx] = cb
+                                elif etype == "content_block_delta":
+                                    idx = int(ev.get("index", 0))
+                                    delta = ev.get("delta") if isinstance(ev.get("delta"), dict) else {}
+                                    dtype = str(delta.get("type") or "")
+                                    blk = blocks_by_idx.setdefault(idx, {"type": "text", "text": ""})
+                                    if dtype == "text_delta" and isinstance(delta.get("text"), str):
+                                        blk["text"] = str(blk.get("text") or "") + delta["text"]
+                                        if on_text_delta:
+                                            await on_text_delta(delta["text"])
+                                    elif dtype == "thinking_delta" and isinstance(delta.get("thinking"), str):
+                                        blk["thinking"] = str(blk.get("thinking") or "") + delta["thinking"]
+                                    elif dtype == "signature_delta" and isinstance(delta.get("signature"), str):
+                                        blk["signature"] = str(blk.get("signature") or "") + delta["signature"]
+                                    elif dtype == "input_json_delta" and isinstance(delta.get("partial_json"), str):
+                                        tool_json_bufs.setdefault(idx, []).append(delta["partial_json"])
+                                elif etype == "content_block_stop":
+                                    idx = int(ev.get("index", 0))
+                                    if idx in tool_json_bufs and idx in blocks_by_idx:
+                                        raw_j = "".join(tool_json_bufs.pop(idx)).strip()
                                         if raw_j:
                                             blocks_by_idx[idx]["input"] = parse_tool_arguments_json(raw_j)
-                                content = [blocks_by_idx[k] for k in sorted(blocks_by_idx.keys())]
-                                return {"model": resp_model, "content": content, "usage": usage}
+                                elif etype == "message_delta":
+                                    _checked_response(ev.get("delta") or {"type": "message_delta"})
+                                    if isinstance(ev.get("usage"), dict):
+                                        for uk, uv in ev["usage"].items():
+                                            if uv is None:
+                                                continue
+                                            # Never let a relay's placeholder 0 in message_delta wipe non-zero input/cache tokens from message_start!
+                                            if isinstance(uv, (int, float)) and uv == 0 and uk in usage and (usage.get(uk) or 0) > 0:
+                                                continue
+                                            usage[uk] = uv
+                                elif etype == "message_stop":
+                                    stopped = True
+                                    break
+                                elif etype == "error":
+                                    err_obj = ev.get("error") or ev
+                                    raise RuntimeError(_provider_error(err_obj))
+
+                            if not stopped or tool_json_bufs:
+                                raise RuntimeError("Anthropic 数据流未完成。")
+                            content = [blocks_by_idx[k] for k in sorted(blocks_by_idx)]
+                            return {"model": resp_model, "content": content, "usage": usage or None}
         except httpx.HTTPError as exc:
             raise RuntimeError(format_network_error(exc, self.base_url)) from exc
         raise RuntimeError(f"All Anthropic API keys exhausted or unavailable: {last_err}")
@@ -1261,21 +1276,17 @@ _AGY_MODEL_EFFORT_SUFFIX_RE = re.compile(r"^(.*)-(none|low|medium|high|xhigh|max
 
 
 def _resolve_agy_model_and_effort(model: str, effort: str, *, micro_fast: bool = False) -> tuple[str, str]:
-    """Avoid passing conflicting --effort when agy model ID already embeds an effort suffix; downgrade on fast lanes."""
-    m_clean = (model or "").strip()
-    e_clean = (effort or "").strip().lower()
-    if "orchestrator" in m_clean.lower():
-        return m_clean, ""
-    m = _AGY_MODEL_EFFORT_SUFFIX_RE.match(m_clean) if m_clean else None
-    if m:
-        base = m.group(1)
-        if micro_fast:
-            # Fast lanes (micro_fast / quick_qa) downgrade suffixed agy models to -low for 2-3x latency win
-            return f"{base}-low", ""
-        return m_clean, ""
-    if micro_fast:
-        return m_clean, "low"
-    return m_clean, e_clean if e_clean in ("none", "low", "medium", "high", "xhigh", "max") else ""
+    """A suffixed model already specifies effort. Speed never changes either value."""
+    model = model.strip()
+    effort = effort.strip()
+    if effort and effort not in ("none", "low", "medium", "high", "xhigh", "max"):
+        raise ValueError("agy 推理强度无效。")
+    match = _AGY_MODEL_EFFORT_SUFFIX_RE.fullmatch(model)
+    if match:
+        if effort and match.group(2).lower() != effort:
+            raise ValueError("agy 模型后缀和请求的推理强度冲突，未发送请求。")
+        return model, ""
+    return model, effort
 
 
 def _format_tool_detail(tool_name: str, params: Any) -> str:
@@ -1360,6 +1371,13 @@ _NONZERO_EXIT_RE = re.compile(
     r"(?:Command exited with code\s+([1-9]\d*)|Exit code:\s*([1-9]\d*)|Traceback \(most recent call last\):|\b(?:AttributeError|SyntaxError|NameError|TypeError|RuntimeError|ModuleNotFoundError):)",
     flags=re.IGNORECASE,
 )
+
+
+def _studio_connection_blocked(command: str, output: str) -> bool:
+    # Only match an actual local bridge failure. Never retry a possibly committed write.
+    return bool(re.search(r"dreamcraft|gamecraft.+--cli|/api/studio/", command, re.I)
+                and re.search(r"无法连接 GameCraft 本地服务|(?:127\.0\.0\.1|localhost).{0,150}"
+                              r"(?:operation not permitted|permission denied|connection refused)", output, re.I))
 
 
 def _detect_command_failure_in_output(text: str) -> str:
@@ -1503,6 +1521,29 @@ def _parse_single_call_input_tokens(usage_obj: dict[str, Any]) -> int:
     return v + c if (c > 0 and v < c * 10 and "cache_read_input_tokens" in usage_obj) else max(v, 0)
 
 
+def _planner_tool_attempt(provider: str, ev: dict[str, Any]) -> bool:
+    """Only allow conversation bookkeeping, reasoning and text in the planner stream."""
+    if ev.get("tool_name") or ev.get("tool_info") or ev.get("tool_calls"):
+        return True
+    if provider == "cli_agy":
+        event = ev.get("event")
+        if event == "step_update":
+            step = ev.get("step_update") or {}
+            return bool(step.get("tool_info") or step.get("tool_name") or step.get("tool_calls")
+                        or step.get("step_type") not in {
+                            "user_input", "system_message", "agent_response", "planner_response",
+                            "thinking", "thought", "planner_thought", "error",
+                        })
+        if event == "result":
+            result = ev.get("result") or {}
+            return bool(result.get("denied_actions") or result.get("tool_calls") or result.get("tool_events"))
+        return event not in ("init", "error", "failed")
+    event = ev.get("type")
+    if event in ("item.started", "item.updated", "item.completed", "message"):
+        return (ev.get("item") or {}).get("type") not in ("agent_message", "reasoning", "error")
+    return event not in ("thread.started", "turn.started", "turn.completed", "turn.failed", "error")
+
+
 async def run_local_cli_turn(
     provider: str,
     prompt: str,
@@ -1518,37 +1559,81 @@ async def run_local_cli_turn(
     emit: ProgressCallback | None = None,
     timeout: int = 360,
     fresh_prompt: str = "",
+    editor_only: bool = False,
 ) -> dict[str, Any]:
-    """Execute a turn using locally logged-in Antigravity (agy.EXE) or Codex CLI with live streaming & cancel-kill."""
+    """Run a single CLI attempt. An editor planner has no delegated tool authority."""
+    model, effort = model.strip(), effort.strip()
+    result: dict[str, Any] = {
+        "ok": False, "text": "", "attempt_id": uuid.uuid4().hex,
+        "requested_model": model, "requested_effort": effort,
+        "resolved_model": None, "reported_model": None, "effective_effort": None,
+        "provider_request_id": None, "cli_process_started": False, "outer_cli_calls": 0,
+        "inner_llm_calls": None, "usage": None, "usage_source": provider,
+        "tool_events": [], "cli_conversation_id": "", "stderr": "",
+    }
+    if not project_root.is_dir():
+        raise ValueError("当前工程目录已失效，请重新选择工程并新建对话。")
+    try:
+        if editor_only:
+            if provider not in ("cli_agy", "cli_codex"):
+                raise ValueError("该 CLI 尚未启用隔离规划。")
+            if cli_conversation_id or (attached_images and provider != "cli_codex") or any(project_root.iterdir()):
+                raise ValueError("只读规划需要独立空目录，不允许续接会话或挂载文件。")
+            if not model or model.lower() == "auto":
+                raise ValueError("请先明确选择规划模型。")
+            if provider == "cli_agy" and prompt.lstrip().startswith("/"):
+                raise ValueError("只读规划禁止斜杠命令。")
+            mode = "plan"
+        if model.startswith("-") or re.search(r"\s", model):
+            raise ValueError("CLI 模型名称无效。")
+        if provider == "cli_codex":
+            model = model or codex_default_model()
+        if provider in ("cli_gemini", "cli_claude") and effort:
+            raise ValueError("当前 CLI 适配器不支持指定推理强度，未发送请求。")
+        result.update(await _execute_cli(
+            provider, prompt, project_root, engine_cfg, model, effort, mode, attached_images,
+            cli_conversation_id, micro_fast, emit, timeout, editor_only, result,
+        ))
+    except (ValueError, OSError, RuntimeError) as exc:
+        message = "CLI 无法启动，请检查程序路径和执行权限。" if isinstance(exc, OSError) and not isinstance(exc, FileNotFoundError) else str(exc)
+        result.update(ok=False, error=message, text=message)
+    return result
+
+
+async def _execute_cli(
+    provider: str, prompt: str, project_root: Path, engine_cfg: dict[str, Any],
+    model: str, effort: str, mode: str, attached_images: list[Path] | None,
+    cli_conversation_id: str, micro_fast: bool, emit: ProgressCallback | None,
+    timeout: int, editor_only: bool, attempt: dict[str, Any],
+) -> dict[str, Any]:
     async def _emit(ev: dict[str, Any]) -> None:
         if emit:
             await emit(ev)
 
-    extra_dirs = _collect_extra_cli_dirs(project_root, attached_images)
-    prompt_temp_file: Path | None = None
+    if provider == "cli_codex":
+        codex_exe = find_codex_bin(engine_cfg.get("codexBin") or "")
+        await asyncio.to_thread(check_codex_login, codex_exe)
+    extra_dirs = [] if editor_only or mode in ("plan", "ask") or provider == "cli_codex" else _collect_extra_cli_dirs(project_root, attached_images)
     stdin_payload: bytes | None = None
 
     def _build_cli_cmd(use_resume_id: str) -> list[str]:
-        nonlocal prompt_temp_file, stdin_payload
+        nonlocal stdin_payload
         stdin_payload = None
         if provider == "cli_agy":
             exe = find_agy_bin(engine_cfg.get("agyBin") or "")
             agy_mode = "plan" if mode in ("plan", "ask") else "accept-edits"
             eff_model, eff_flag = _resolve_agy_model_and_effort(model, effort, micro_fast=micro_fast)
-            cli_prompt = prompt
-            # Avoid Windows CreateProcessW (32KB) and cmd.exe (.cmd 8KB) argv limits
-            argv_limit = 6500 if (os.name == "nt" and exe.lower().endswith((".cmd", ".bat"))) else 22000
-            if len(cli_prompt) > argv_limit:
-                pdir = SNAPSHOTS_DIR / "_cli_prompts"
-                pdir.mkdir(parents=True, exist_ok=True)
-                prompt_temp_file = pdir / f"agy_prompt_{uuid.uuid4().hex[:10]}.md"
-                prompt_temp_file.write_text(cli_prompt, encoding="utf-8")
-                cli_prompt = f"Read and execute all instructions in the UTF-8 file: {prompt_temp_file}"
-            c = [exe, "-p", cli_prompt, "--mode", agy_mode, "--output-format", "stream-json"]
-            if mode not in ("plan", "ask"):
+            # Pass the actual prompt, never instructions to open a file outside the sandbox.
+            c = [exe, "-p", prompt, "--mode", agy_mode, "--output-format", "stream-json"]
+            if agy_mode == "plan":
+                # --disable-slash-commands also disables --mode plan in agy.
+                c.append("--sandbox")
+                if editor_only:
+                    c.append("--no-server")
+            else:
                 c.append("--dangerously-skip-permissions")
-            if micro_fast:
-                c.append("--disable-slash-commands")
+                if micro_fast:
+                    c.append("--disable-slash-commands")
             for d in extra_dirs:
                 c.extend(["--add-dir", d])
             if eff_model:
@@ -1559,40 +1644,8 @@ async def run_local_cli_turn(
                 c.extend(["--resume", use_resume_id])
             return c
         if provider == "cli_codex":
-            exe = find_codex_bin(engine_cfg.get("codexBin") or "")
-            use_stdin = len(prompt) > 6500 or (os.name == "nt" and exe.lower().endswith((".cmd", ".bat")))
-            if use_stdin:
-                stdin_payload = prompt.encode("utf-8")
-            prompt_arg = "-" if use_stdin else prompt
-            if use_resume_id:
-                c = [exe, "exec", "resume", "--json"]
-                if mode not in ("plan", "ask"):
-                    c.append("--full-auto")
-                if model:
-                    c.extend(["-m", model])
-                if effort in ("low", "medium", "high", "xhigh"):
-                    c.extend(["-c", f"model_reasoning_effort={effort}"])
-                for img in (attached_images or [])[:4]:
-                    if img.is_file():
-                        c.extend(["-i", str(img)])
-                c.extend([use_resume_id, prompt_arg])
-                return c
-            c = [exe, "exec", "--json"]
-            if mode in ("plan", "ask"):
-                c.extend(["--sandbox", "read-only"])
-            else:
-                c.append("--full-auto")
-            for d in extra_dirs:
-                c.extend(["--add-dir", d])
-            if model:
-                c.extend(["-m", model])
-            if effort in ("low", "medium", "high", "xhigh"):
-                c.extend(["-c", f"model_reasoning_effort={effort}"])
-            for img in (attached_images or [])[:4]:
-                if img.is_file():
-                    c.extend(["-i", str(img)])
-            c.append(prompt_arg)
-            return c
+            stdin_payload = prompt.encode("utf-8")
+            return codex_exec_args(codex_exe, model, effort, mode, use_resume_id, editor_only, attached_images)
         if provider == "cli_claude":
             exe = find_claude_bin(engine_cfg.get("claudeBin") or "")
             perm = "plan" if mode in ("plan", "ask") else "bypassPermissions"
@@ -1639,6 +1692,12 @@ async def run_local_cli_turn(
     else:
         kwargs["start_new_session"] = True
 
+    env = build_subprocess_env()
+    if editor_only:
+        env["PWD"] = str(project_root.resolve())
+        for key in list(env):
+            if key in ("OLDPWD", "INIT_CWD", "CODEX_THREAD_ID") or key.startswith(("GAMECRAFT_", "GAS_", "ROBLOX_")):
+                env.pop(key)
     t_spawn_0 = time.perf_counter()
     proc = await asyncio.create_subprocess_exec(
         *cmd,
@@ -1647,21 +1706,23 @@ async def run_local_cli_turn(
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
         limit=8 * 1024 * 1024,
-        env=build_subprocess_env(),
+        env=env,
         **kwargs,
     )
     spawn_elapsed = round(time.perf_counter() - t_spawn_0, 2)
-    if stdin_payload is not None and proc.stdin is not None:
-        try:
-            proc.stdin.write(stdin_payload)
-            await proc.stdin.drain()
-        except Exception:
-            pass
-        finally:
+    suffix = _AGY_MODEL_EFFORT_SUFFIX_RE.fullmatch(model) if provider == "cli_agy" else None
+    attempt.update(cli_process_started=True, outer_cli_calls=1, process_spawn_sec=spawn_elapsed,
+                   resolved_model=model or None, effective_effort=effort or (suffix.group(2) if suffix else None))
+
+    async def _send_prompt() -> None:
+        if stdin_payload is not None and proc.stdin is not None:
             try:
+                proc.stdin.write(stdin_payload)
+                await proc.stdin.drain()
+            except (BrokenPipeError, ConnectionResetError):
+                pass  # collect the provider's terminal failure from stderr
+            finally:
                 proc.stdin.close()
-            except Exception:
-                pass
 
     def _terminate_proc_tree() -> None:
         if proc.returncode is not None:
@@ -1687,20 +1748,17 @@ async def run_local_cli_turn(
     cli_first_input_sec: float | None = None
     first_status_sec: float | None = None
     first_preview_sec: float | None = None
-    inner_llm_calls = 0
-    seen_planner_steps: set[int] = set()
     peak_single_input_tokens = 0
     current_context_tokens = 0
     last_activity_ts = t0
     ttft_sec: float | None = None
-    resolved_model = model or ""
     streamed_chunks: list[str] = []
-    thinking_chunks: list[str] = []
     final_response = ""
     found_cid = cli_conversation_id
     usage_info: dict[str, Any] = {}
     tool_events: list[dict[str, Any]] = []
-    raw_lines: list[str] = []
+    completed = False
+    invalid_output = False
     seen_tools: dict[int, float] = {}
     codex_tool_starts: dict[str, float] = {}
     denied_actions: list[dict[str, Any]] = []
@@ -1727,7 +1785,7 @@ async def run_local_cli_turn(
             first_preview_sec = round(time.perf_counter() - t0, 2)
 
     async def _read_stdout():
-        nonlocal final_response, found_cid, usage_info, denied_actions, last_tool_error, result_error, ttft_sec, resolved_model, last_activity_ts, cli_first_input_sec, first_status_sec, inner_llm_calls
+        nonlocal final_response, found_cid, usage_info, denied_actions, last_tool_error, result_error, ttft_sec, completed, invalid_output, last_activity_ts, cli_first_input_sec, first_status_sec
         assert proc.stdout is not None
         while True:
             raw = await proc.stdout.readline()
@@ -1738,18 +1796,33 @@ async def run_local_cli_turn(
             line = raw.decode("utf-8", errors="replace").strip()
             if not line:
                 continue
-            raw_lines.append(line)
             try:
                 ev = json.loads(line)
             except ValueError:
+                invalid_output = True
                 continue
+            if not isinstance(ev, dict):
+                invalid_output = True
+                continue
+            event = ev.get("event") or ev.get("type")
+            if ev.get("request_id"):
+                attempt["provider_request_id"] = str(ev["request_id"])
+            if event in ("error", "turn.failed", "failed") or ev.get("error") or ev.get("is_error"):
+                result_error = str(ev.get("error") or ev.get("message") or event or "error")[:500]
+            if editor_only and _planner_tool_attempt(provider, ev):
+                attempt["planner_tool_attempted"] = True
+                raise RuntimeError("只读规划期间 CLI 尝试调用内部工具，已停止并丢弃回复。")
 
             if provider == "cli_agy":
                 ev_type = ev.get("event")
                 if ev_type == "init":
                     init_obj = ev.get("init") if isinstance(ev.get("init"), dict) else {}
                     if init_obj.get("model"):
-                        resolved_model = str(init_obj["model"])
+                        attempt["resolved_model"] = str(init_obj["model"])
+                        if model and attempt["resolved_model"] != model:
+                            raise RuntimeError("agy 初始化模型与指定模型不一致，已停止。")
+                    if editor_only and init_obj.get("permission_mode") not in (None, "request-review", "plan"):
+                        raise RuntimeError("agy 未进入受限权限模式，已停止。")
                     if ev.get("conversation_id"):
                         found_cid = str(ev["conversation_id"])
                 elif ev_type == "step_update":
@@ -1763,36 +1836,23 @@ async def run_local_cli_turn(
                     tname = str(su.get("tool_name") or tinfo.get("name") or stype)
                     detail = _format_tool_detail(tname, tinfo.get("parameters"))
                     delta = su.get("text_delta")
-                    think_delta = su.get("thinking_delta") or su.get("thought_delta")
+                    if state.upper() in ("ERROR", "FAILED", "CANCELLED", "CANCELED") or su.get("error") or stype == "error":
+                        if editor_only or not tinfo:
+                            result_error = str(su.get("error") or su.get("summary") or state or "error")[:500]
+                    if stype in ("agent_response", "planner_response") and su.get("model"):
+                        attempt["reported_model"] = str(su["model"])
                     if stype == "user_input" and cli_first_input_sec is None:
                         cli_first_input_sec = round(now_ev - t0, 2)
-                    if stype in ("agent_response", "planner_response") and sidx not in seen_planner_steps:
-                        seen_planner_steps.add(sidx)
-                        inner_llm_calls += 1
                     if isinstance(su.get("usage"), dict):
                         _record_single_usage(su["usage"])
-                    if isinstance(think_delta, str) and think_delta:
-                        if first_status_sec is None:
-                            first_status_sec = round(now_ev - t0, 2)
-                        if ttft_sec is None:
-                            ttft_sec = round(now_ev - t0, 2)
-                        thinking_chunks.append(think_delta)
-                        await _emit({"type": "thinking", "delta": think_delta})
-                    if stype in ("thinking", "thought", "planner_thought") and isinstance(delta, str) and delta:
-                        if first_status_sec is None:
-                            first_status_sec = round(now_ev - t0, 2)
-                        if ttft_sec is None:
-                            ttft_sec = round(now_ev - t0, 2)
-                        thinking_chunks.append(delta)
-                        await _emit({"type": "thinking", "delta": delta})
-                    elif stype == "agent_response" and isinstance(delta, str) and delta:
+                    if stype == "agent_response" and isinstance(delta, str) and delta:
                         if first_status_sec is None:
                             first_status_sec = round(now_ev - t0, 2)
                         if ttft_sec is None:
                             ttft_sec = round(now_ev - t0, 2)
                         streamed_chunks.append(delta)
                         await _emit({"type": "token", "delta": delta})
-                    elif stype and stype not in ("user_input", "agent_response", "planner_response", "thinking", "thought", "planner_thought"):
+                    elif stype and stype not in ("user_input", "system_message", "error", "agent_response", "planner_response", "thinking", "thought", "planner_thought"):
                         step_id = f"agy_{sidx}"
                         if state == "ACTIVE" and sidx not in seen_tools:
                             seen_tools[sidx] = now_ev
@@ -1851,6 +1911,17 @@ async def run_local_cli_turn(
                             })
                 elif ev_type == "result":
                     res = ev.get("result") or {}
+                    completed = str(res.get("status") or "").upper() == "SUCCESS"
+                    if not completed or res.get("is_error"):
+                        result_error = str(res.get("error") or res.get("message") or res.get("response") or res.get("status") or "error")[:500]
+                    if res.get("request_id"):
+                        attempt["provider_request_id"] = str(res["request_id"])
+                    if res.get("model"):
+                        attempt["reported_model"] = str(res["model"])
+                    # num_turns and step counts are not provider inference counts.
+                    calls = res.get("llm_calls")
+                    if type(calls) is int and calls >= 0:
+                        attempt["inner_llm_calls"] = calls
                     if res.get("conversation_id"):
                         found_cid = str(res["conversation_id"])
                     if isinstance(res.get("response"), str) and res["response"].strip():
@@ -1868,22 +1939,22 @@ async def run_local_cli_turn(
                 if ev.get("thread_id"):
                     found_cid = str(ev["thread_id"])
                 if ev.get("model"):
-                    resolved_model = str(ev["model"])
+                    if etype in ("init", "system", "thread.started", "turn.started"):
+                        attempt["resolved_model"] = str(ev["model"])
+                    else:
+                        attempt["reported_model"] = str(ev["model"])
                 item = ev.get("item") if isinstance(ev.get("item"), dict) else {}
                 itype = str(item.get("type") or "")
                 item_id = str(item.get("id") or "")
-                if etype in ("item.completed", "message") and itype == "reasoning":
-                    rtxt = str(item.get("text") or "")
-                    if rtxt:
-                        if ttft_sec is None:
-                            ttft_sec = round(time.perf_counter() - t0, 2)
-                        thinking_chunks.append(rtxt + "\n")
-                        await _emit({"type": "thinking", "delta": rtxt + "\n"})
+                if itype == "error":
+                    result_error = str(item.get("message") or "error")[:500]
                 elif etype in ("item.completed", "message") and itype == "agent_message":
                     txt = str(item.get("text") or "")
                     if txt:
                         if ttft_sec is None:
                             ttft_sec = round(time.perf_counter() - t0, 2)
+                        if editor_only:
+                            final_response = txt.strip()
                         streamed_chunks.append(txt)
                         await _emit({"type": "token", "delta": txt})
                 elif etype == "item.started" and itype in ("command_execution", "mcp_tool_call", "file_change"):
@@ -1895,7 +1966,8 @@ async def run_local_cli_turn(
                     tname = str(item.get("tool") or itype)[:48]
                     detail = str(item.get("command") or item.get("path") or "")[:96]
                     raw_out_c = str(item.get("aggregated_output") or "")
-                    cmd_fail_c = _detect_command_failure_in_output(raw_out_c)
+                    blocked = _studio_connection_blocked(str(item.get("command") or ""), raw_out_c)
+                    cmd_fail_c = "studio_connection_blocked" if blocked else _detect_command_failure_in_output(raw_out_c)
                     exit_code_c = item.get("exit_code", 0)
                     ok_flag = exit_code_c == 0 and item.get("status") != "failed" and not cmd_fail_c
                     st0 = codex_tool_starts.pop(item_id or tname, None)
@@ -1924,8 +1996,13 @@ async def run_local_cli_turn(
                         "duration_sec": step_dur,
                         "summary": out_preview,
                     })
-                elif etype == "turn.completed" and isinstance(ev.get("usage"), dict):
-                    usage_info = ev["usage"]
+                    if blocked:
+                        raise RuntimeError("Codex 无法连接 GameCraft 本地 Studio 服务，已停止，未确认实机写入。请先核对当前场景。")
+                elif etype == "turn.completed":
+                    completed = True
+                    if isinstance(ev.get("usage"), dict):
+                        usage_info = ev["usage"]
+                        _record_single_usage(usage_info)
                 elif etype in ("turn.failed", "error"):
                     err_obj = ev.get("error") if isinstance(ev.get("error"), dict) else {}
                     msg_e = str(err_obj.get("message") or ev.get("message") or ev.get("error") or "")
@@ -1936,22 +2013,19 @@ async def run_local_cli_turn(
                 if ev.get("session_id"):
                     found_cid = str(ev["session_id"])
                 if ev.get("model"):
-                    resolved_model = str(ev["model"])
+                    if etype in ("init", "system", "thread.started", "turn.started"):
+                        attempt["resolved_model"] = str(ev["model"])
+                    else:
+                        attempt["reported_model"] = str(ev["model"])
                 if etype == "assistant":
                     msg = ev.get("message") if isinstance(ev.get("message"), dict) else {}
                     if msg.get("model"):
-                        resolved_model = str(msg["model"])
+                        attempt["reported_model"] = str(msg["model"])
                     for blk in msg.get("content") or []:
                         if not isinstance(blk, dict):
                             continue
                         btype = blk.get("type")
-                        if btype == "thinking" and blk.get("thinking"):
-                            tht = str(blk["thinking"])
-                            if ttft_sec is None:
-                                ttft_sec = round(time.perf_counter() - t0, 2)
-                            thinking_chunks.append(tht)
-                            await _emit({"type": "thinking", "delta": tht})
-                        elif btype == "text" and blk.get("text"):
+                        if btype == "text" and blk.get("text"):
                             txt = str(blk["text"])
                             if ttft_sec is None:
                                 ttft_sec = round(time.perf_counter() - t0, 2)
@@ -1966,7 +2040,8 @@ async def run_local_cli_turn(
                             tool_events.append({"tool": tname, "ok": True, "detail": detail, "summary": summary})
                             await _emit({"type": "tool_end", "id": bid, "tool": tname, "ok": True, "detail": detail, "summary": summary})
                 elif etype == "result":
-                    if ev.get("is_error"):
+                    completed = ev.get("subtype", "success") == "success"
+                    if ev.get("is_error") or not completed:
                         result_error = str(ev.get("result") or ev.get("error") or "Claude CLI execution failed")[:240]
                     elif isinstance(ev.get("result"), str) and ev["result"].strip():
                         final_response = ev["result"].strip()
@@ -1977,7 +2052,10 @@ async def run_local_cli_turn(
                 if ev.get("session_id"):
                     found_cid = str(ev["session_id"])
                 if ev.get("model"):
-                    resolved_model = str(ev["model"])
+                    if etype in ("init", "system", "thread.started", "turn.started"):
+                        attempt["resolved_model"] = str(ev["model"])
+                    else:
+                        attempt["reported_model"] = str(ev["model"])
                 if etype == "message":
                     role_g = str(ev.get("role") or "")
                     content_g = ev.get("content")
@@ -2023,7 +2101,8 @@ async def run_local_cli_turn(
                     result_error = msg_e[:240]
                 elif etype == "result":
                     st_res = str(ev.get("status") or "success").lower()
-                    if st_res == "error":
+                    completed = st_res == "success"
+                    if not completed:
                         err_o = ev.get("error") if isinstance(ev.get("error"), dict) else {}
                         result_error = str(err_o.get("message") or ev.get("error") or "Gemini CLI failed")[:240]
                     if isinstance(ev.get("stats"), dict):
@@ -2049,7 +2128,7 @@ async def run_local_cli_turn(
     idle_timeout = min(eff_req, 300) if eff_req < 180 else max(300, min(eff_req, 480))
     # Full Agent tasks (eff_req >= 180) must NOT be killed by an arbitrary total wall-clock cap
     # while still actively outputting/working; only short bounded helper calls (<180s) keep a hard cap.
-    hard_cap: int | None = eff_req if eff_req < 180 else None
+    hard_cap: int | None = eff_req if editor_only or eff_req < 180 else None
     last_heartbeat_min = 0
     timeout_reason = ""
     last_brain_mtime = time.time() - 0.5
@@ -2059,18 +2138,18 @@ async def run_local_cli_turn(
         nonlocal timeout_reason, last_activity_ts, last_brain_mtime
         t_out = asyncio.create_task(_read_stdout())
         t_err = asyncio.create_task(_read_stderr())
-        tasks = {t_out, t_err}
+        tasks = {t_out, t_err, asyncio.create_task(_send_prompt()), asyncio.create_task(proc.wait())}
         try:
-            while not (t_out.done() and t_err.done()):
-                pending = {t for t in tasks if not t.done()}
+            pending = tasks.copy()
+            while pending:
+                done, pending = await asyncio.wait(pending, timeout=2.0, return_when=asyncio.FIRST_COMPLETED)
+                for task in done:
+                    task.result()
                 if not pending:
-                    break
-                await asyncio.wait(pending, timeout=2.0, return_when=asyncio.ALL_COMPLETED)
-                if t_out.done() and t_err.done():
                     break
                 # While agy waits for background subagents (e.g. image-generator), parent stdout stays silent
                 # even though subagents actively write images into ~/.gemini/antigravity-cli/brain/<cid>/!
-                if provider == "cli_agy" and found_cid:
+                if provider == "cli_agy" and found_cid and not editor_only:
                     try:
                         newest_mt, fresh_imgs = scan_agy_brain_activity(found_cid, last_brain_mtime)
                     except OSError:
@@ -2105,18 +2184,11 @@ async def run_local_cli_turn(
                 if hard_cap is not None and total_sec > hard_cap:
                     timeout_reason = f"总耗时超过 {hard_cap}s"
                     raise asyncio.TimeoutError(timeout_reason)
-            # Propagate any real non-cancellation error from reader tasks cleanly
-            for t in (t_out, t_err):
-                if t.done() and not t.cancelled():
-                    exc = t.exception()
-                    if exc is not None:
-                        raise exc
         finally:
-            for t in (t_out, t_err):
-                if not t.done():
-                    t.cancel()
-            # Always retrieve CancelledError / exceptions so Python never logs `_GatheringFuture exception was never retrieved`
-            await asyncio.gather(t_out, t_err, return_exceptions=True)
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     try:
         await _run_with_activity_watchdog()
@@ -2145,126 +2217,54 @@ async def run_local_cli_turn(
             "stderr": "timeout",
             "cli_conversation_id": found_cid,
             "tool_events": tool_events,
-            "usage": usage_info,
+            "usage": usage_info or None,
             "duration_sec": round(time.perf_counter() - t0, 2),
         }
     finally:
         if proc.returncode is None:
             await asyncio.to_thread(_terminate_proc_tree)
-        if prompt_temp_file is not None:
-            try:
-                prompt_temp_file.unlink(missing_ok=True)
-            except OSError:
-                pass
 
-    stderr_bytes = b"".join(stderr_chunks)
-
-    stderr_text = stderr_bytes.decode("utf-8", errors="replace").strip()
-    if (
-        provider == "cli_agy"
-        and rc != 0
-        and effort
-        and not final_response
-        and not streamed_chunks
-        and "--effort is not supported" in stderr_text
-    ):
-        return await run_local_cli_turn(
-            provider,
-            prompt,
-            project_root,
-            engine_cfg=engine_cfg,
-            model=model,
-            effort="",
-            mode=mode,
-            attached_images=attached_images,
-            cli_conversation_id=cli_conversation_id,
-            micro_fast=micro_fast,
-            emit=emit,
-            timeout=timeout,
-            fresh_prompt=fresh_prompt,
-        )
-    _non_session_err = bool(
-        re.search(r"(invalid model|quota|429|resource_exhausted|unauthorized|401|forbidden|403|conflicts with)", stderr_text, re.I)
-    )
-    if rc != 0 and cli_conversation_id and not final_response and not streamed_chunks and not _non_session_err:
-        # Stale/expired CLI session id -> fall back cleanly to a fresh session turn using full fresh_prompt!
-        return await run_local_cli_turn(
-            provider,
-            fresh_prompt or prompt,
-            project_root,
-            engine_cfg=engine_cfg,
-            model=model,
-            effort=effort,
-            mode=mode,
-            attached_images=attached_images,
-            cli_conversation_id="",
-            micro_fast=micro_fast,
-            emit=emit,
-            timeout=timeout,
-        )
-    non_json_lines = [ln for ln in raw_lines if not (ln.startswith("{") and ln.endswith("}"))]
+    stderr_text = b"".join(stderr_chunks).decode("utf-8", errors="replace").strip()
     text = final_response or "".join(streamed_chunks).strip()
-    ok_result = rc == 0
-    if not text:
-        if denied_actions:
-            names = "、".join(
-                str(a.get("display_name") or a.get("action") or "未授权工具")
-                for a in denied_actions
-            )
-            detail = f"\n详情：{last_tool_error}" if last_tool_error else ""
-            text = (
-                f"Antigravity CLI 执行被权限策略拦截（{names}），本轮未生成回复。{detail}\n"
-                "提示：截图目录已纳入 `--add-dir` 工作区范围；若涉及其他外部路径或受限命令，请调整目标或点击重试。"
-            )
-            ok_result = False
-        elif result_error or last_tool_error:
-            text = f"CLI 工具调用异常：{result_error or last_tool_error}"
-            ok_result = False
-        elif non_json_lines:
-            text = "\n".join(non_json_lines[-8:]).strip()
-        elif stderr_text:
-            text = stderr_text
-            ok_result = False
+    reported = attempt["reported_model"]
+    mismatch = model and model != "auto" and (
+        attempt["resolved_model"] != model or (reported and reported != model)
+    )
+    ok_result = bool(rc == 0 and completed and text and not result_error and not denied_actions
+                     and not mismatch and not (editor_only and invalid_output))
+    if not ok_result:
+        detail = result_error + " " + stderr_text
+        if result_error or rc:
+            text = _cli_failure(provider, detail)
+        elif mismatch:
+            text = "CLI 返回的模型与指定模型不一致，已丢弃回复。"
+        elif denied_actions:
+            text = "CLI 工具请求被拒绝，已停止。"
         else:
-            text = "(CLI 本轮未返回文本回复，可点击重试)"
-            ok_result = False
-    if not found_cid:
-        m_cid = re.search(r"conversation[_ -]?id[:=]\s*([a-f0-9-]{8,64})", "\n".join(raw_lines) + "\n" + stderr_text, re.IGNORECASE)
-        if m_cid:
-            found_cid = m_cid.group(1)
-
-    if provider == "cli_agy" and found_cid:
-        t_metrics = inspect_agy_transcript_metrics(found_cid)
-        if t_metrics.get("inner_llm_calls", 0) > inner_llm_calls:
-            inner_llm_calls = int(t_metrics["inner_llm_calls"])
-        if t_metrics.get("peak_single_input_tokens", 0) > peak_single_input_tokens:
-            peak_single_input_tokens = int(t_metrics["peak_single_input_tokens"])
-        if t_metrics.get("current_context_tokens", 0) > 0:
-            current_context_tokens = int(t_metrics["current_context_tokens"])
+            text = "CLI 未返回完整有效的模型回复，已停止。"
     recovered_failures, final_failed_tools = classify_tool_failure_recovery(tool_events)
     tool_wall_union_sec = compute_tool_wall_union_sec(tool_events)
     return {
         "ok": ok_result,
         "text": text,
-        "stderr": stderr_text,
+        "error": None if ok_result else text,
+        "stderr": "" if editor_only else stderr_text,
         "cli_conversation_id": found_cid,
-        "resolved_model": resolved_model,
         "ttft_sec": ttft_sec,
         "process_spawn_sec": process_spawn_sec,
         "cli_first_input_sec": cli_first_input_sec,
         "first_status_sec": first_status_sec,
         "first_preview_sec": first_preview_sec,
         "outer_cli_calls": 1,
-        "inner_llm_calls": inner_llm_calls or 1,
         "peak_single_input_tokens": peak_single_input_tokens,
         "current_context_tokens": current_context_tokens,
         "tool_wall_union_sec": tool_wall_union_sec,
         "recovered_failure_count": len(recovered_failures),
         "final_failed_tool_count": len(final_failed_tools),
-        "thinking_text": "".join(thinking_chunks).strip(),
+        "thinking_text": "",
         "tool_events": tool_events,
         "denied_actions": denied_actions,
-        "usage": usage_info,
+        "usage": usage_info or None,
         "usage_source": provider,
         "duration_sec": round(time.perf_counter() - t0, 2),
     }

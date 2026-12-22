@@ -6,11 +6,6 @@ import { CreatorWorkbenchPane } from "../CreatorWorkbenchPane";
 const submitM4DecisionMock = vi.fn();
 
 vi.mock("../RenderStage3D", () => ({
-  DEMO_TREE_PARTS: [
-    { name: "Trunk", shape: "cylinder", pos: [0, 1.5, 0], size: [0.8, 3, 0.8], color: "#6b4423", material: "Wood" },
-    { name: "Canopy", shape: "ball", pos: [0, 3.6, 0], size: [2.8, 2.2, 2.8], color: "#2d6a4f", material: "Grass" },
-  ],
-  DEMO_LANTERN_PARTS: [],
   RenderStage3D: (props: any) => <div data-testid="render-stage" data-mode={props.mode} data-count={props.parts?.length ?? 0} />,
 }));
 
@@ -228,7 +223,7 @@ describe("CreatorWorkbenchPane v0.10.7 Release-Gate fixes", () => {
     expect(emptyRes.ok).toBe(false);
     expect(emptyRes.mutated).toBe(false);
     expect(emptyRes.needsClarification).toBe(true);
-    expect(emptyRes.partCount).toBe(2);
+    expect(emptyRes.partCount).toBe(0);
 
     // Rapid back-to-back model_add_part in the same tick must NOT drop the first part
     let addBlock: any;
@@ -241,13 +236,13 @@ describe("CreatorWorkbenchPane v0.10.7 Release-Gate fixes", () => {
     });
     expect(addBlock.ok).toBe(true);
     expect(addBlock.mutated).toBe(true);
-    expect(addBlock.partCount).toBe(3);
+    expect(addBlock.partCount).toBe(1);
     expect(addBall.ok).toBe(true);
     expect(addBall.mutated).toBe(true);
-    expect(addBall.partCount).toBe(4);
+    expect(addBall.partCount).toBe(2);
 
     await waitFor(() => {
-      expect(screen.getByTestId("render-stage").getAttribute("data-count")).toBe("4");
+      expect(screen.getByTestId("render-stage").getAttribute("data-count")).toBe("2");
     });
 
     // First ground snap moves stacked Sphere to Y=0.6 (mutated: true); second is a no-op (mutated: false)
@@ -268,7 +263,7 @@ describe("CreatorWorkbenchPane v0.10.7 Release-Gate fixes", () => {
     });
     expect(mirrorRes.ok).toBe(true);
     expect(mirrorRes.mutated).toBe(true);
-    expect(mirrorRes.partCount).toBe(5);
+    expect(mirrorRes.partCount).toBe(3);
 
     // load_studio_target must propagate backend failure honestly
     let loadRes: any;

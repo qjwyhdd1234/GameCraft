@@ -24,11 +24,12 @@ import unittest
 from pathlib import Path
 from typing import Any
 
+from backend.tests.legacy_tree_fixture import legacy_tree
 from gas.agent.creator_workbench_tools import _exec_map_editor, workbench_service
 from gas.engines.asset_vfx_workbench import AssetWorkbenchManager, build_replace_in_place_luau
 from gas.engines.creation_flow import CreationFlowManager
 from gas.engines.map_editor import MapEditorEngine, SCATTER_PLAN_MAX_KEEP, scatter_request
-from gas.engines.procedural_tree import parse_tree_voice_patch
+from backend.tests.legacy_tree_fixture import parse_tree_voice_patch
 
 
 class RecordingStudio:
@@ -179,10 +180,12 @@ class TestAuditF2b3f74V0105(unittest.IsolatedAsyncioTestCase):
 
     async def test_p0_01_agent_scatter_binds_studio_and_rejects_tampering(self) -> None:
         bridge = RecordingStudio("studio-A")
+        asset = workbench_service(MapEditorEngine, self.data_dir).library.register_asset({
+            "name":"Fresh", "parts":[dict(name="Leaf", shape="ball", size=[1,1,1], pos=[0,1,0], color="#119922")]})
         payload = {
             "projectId": "proj-A",
             "region": [-30, -30, 30, 30],
-            "assetIds": ["camp_pine_tree"],
+            "assetIds": [asset["asset"]["assetId"]],
             "maxItems": 2,
             "minSpacing": 8,
             "seed": 11,
@@ -235,7 +238,7 @@ class TestAuditF2b3f74V0105(unittest.IsolatedAsyncioTestCase):
         me = workbench_service(MapEditorEngine, self.data_dir)
         cf = workbench_service(CreationFlowManager, self.data_dir)
 
-        tree = awb.configure_parametric_tree(species="maple", name="红枫A", recipe_patch={"trunkHeight": 8.0})
+        tree = legacy_tree(awb, species="maple", name="红枫A", recipe_patch={"trunkHeight": 8.0})
         did = tree["draftId"]
         promo = await cf.promote_asset_to_map(
             draft_id=did,
@@ -296,7 +299,7 @@ class TestAuditF2b3f74V0105(unittest.IsolatedAsyncioTestCase):
         me = workbench_service(MapEditorEngine, self.data_dir)
         cf = workbench_service(CreationFlowManager, self.data_dir)
 
-        tree = awb.configure_parametric_tree(species="maple", name="红枫Agent", recipe_patch={"trunkHeight": 9.0})
+        tree = legacy_tree(awb, species="maple", name="红枫Agent", recipe_patch={"trunkHeight": 9.0})
         did = tree["draftId"]
         reg = await cf.promote_asset_to_map(
             draft_id=did,
@@ -355,7 +358,7 @@ class TestAuditF2b3f74V0105(unittest.IsolatedAsyncioTestCase):
 
     def test_p1_04_configure_parametric_tree_preserves_vfx_bindings_and_bumps_version(self) -> None:
         awb = workbench_service(AssetWorkbenchManager, self.data_dir)
-        created = awb.configure_parametric_tree(species="maple", name="带特效红枫", recipe_patch={"trunkHeight": 8.0})
+        created = legacy_tree(awb, species="maple", name="带特效红枫", recipe_patch={"trunkHeight": 8.0})
         did = created["draftId"]
         old_ver = created["draft"]["versionId"]
         sockets = list(created["sockets"])
@@ -363,7 +366,7 @@ class TestAuditF2b3f74V0105(unittest.IsolatedAsyncioTestCase):
         rig_res = awb.configure_rig_and_sockets(did, sockets=sockets)
         self.assertTrue(rig_res["ok"])
 
-        updated = awb.configure_parametric_tree(draft_id=did, recipe_patch={"trunkHeight": 12.0})
+        updated = legacy_tree(awb, draft_id=did, recipe_patch={"trunkHeight": 12.0})
         self.assertTrue(updated["ok"])
         self.assertNotEqual(updated["draft"]["versionId"], old_ver)
         reloaded = awb.get_draft(did)
@@ -378,7 +381,7 @@ class TestAuditF2b3f74V0105(unittest.IsolatedAsyncioTestCase):
         awb = workbench_service(AssetWorkbenchManager, self.data_dir)
         me = workbench_service(MapEditorEngine, self.data_dir)
         cf = workbench_service(CreationFlowManager, self.data_dir)
-        tree = awb.configure_parametric_tree(species="maple", name="重红枫", recipe_patch={"trunkHeight": 10.0})
+        tree = legacy_tree(awb, species="maple", name="重红枫", recipe_patch={"trunkHeight": 10.0})
         reg = await cf.promote_asset_to_map(draft_id=tree["draftId"], mode="register", asset_wb=awb, map_editor=me)
         aid = reg["assetId"]
         for i in range(SCATTER_PLAN_MAX_KEEP + 3):
@@ -468,7 +471,7 @@ class TestAuditF2b3f74V0105(unittest.IsolatedAsyncioTestCase):
         awb = workbench_service(AssetWorkbenchManager, self.data_dir)
         me = workbench_service(MapEditorEngine, self.data_dir)
         cf = workbench_service(CreationFlowManager, self.data_dir)
-        tree = awb.configure_parametric_tree(species="maple", name="LOD树", recipe_patch={"trunkHeight": 9.0}, lod_level=2)
+        tree = legacy_tree(awb, species="maple", name="LOD树", recipe_patch={"trunkHeight": 9.0}, lod_level=2)
         actual_tris = tree["activeLod"]["actualPreviewTris"]
         reg = await cf.promote_asset_to_map(draft_id=tree["draftId"], mode="register", asset_wb=awb, map_editor=me)
         self.assertEqual(reg["registeredAsset"]["asset"]["triangles"], actual_tris)

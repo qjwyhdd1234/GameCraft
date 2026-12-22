@@ -70,6 +70,7 @@ import type {
   WorkflowSpeed,
   WorkflowStage,
 } from "../types";
+import { statusLabel } from "../runtimeChat";
 import { IntentResolutionBanner } from "./IntentResolutionBanner";
 
 interface Props {
@@ -143,7 +144,7 @@ interface Props {
   onInspectPick?: (pick: SpatialPick, focusedPartPaths?: string[]) => void;
   onStop: () => void;
   onUndoCheckpoint?: (checkpointId: string) => Promise<void> | void;
-  liveIntentResolution?: IntentResolution | null;
+  liveIntentResolution?: Partial<IntentResolution> | null;
   onDismissIntentResolution?: () => void;
   onUndoLatestIntent?: (receipt?: OperationReceipt) => void;
   onConfirmPendingIntent?: (
@@ -633,14 +634,22 @@ function extractChangedFiles(events?: ToolEventItem[]): string[] {
   return out;
 }
 
-function formatModelBadge(model: string): string {
-  const m = (model || "").trim();
-  if (!m) return "Model";
-  return m.replace(/^models\//i, "");
+function modelSummary(metrics: TurnMetrics) {
+  const requested = metrics.requestedModel || metrics.model;
+  const reported = metrics.reportedModel?.trim();
+  const effort = metrics.effectiveEffort || metrics.effort;
+  return [
+    metrics.provider ? providerShortLabel(metrics.provider) : "通道未知",
+    requested && "请求模型 " + requested,
+    reported && reported !== "unknown" ? "服务端报告 " + reported : "服务端未报告模型",
+    effort && "推理强度 " + effort,
+    metrics.requestedEffort && metrics.requestedEffort !== effort && "请求强度 " + metrics.requestedEffort,
+  ].filter(Boolean).join(" · ");
 }
 
 function MessageTelemetryBar({ metrics, rulesApplied }: { metrics: TurnMetrics; rulesApplied?: string[] }) {
-  const hasTokens = metrics.totalTokens > 0 || metrics.inputTokens > 0 || metrics.outputTokens > 0;
+  const attempts = Array.isArray(metrics.attempts) ? metrics.attempts.length : metrics.attempts;
+  const hasTokens = metrics.totalTokens != null || metrics.inputTokens != null || metrics.outputTokens != null;
   const costStr = fmtUsd(metrics.costUsd);
   const savedStr = metrics.cacheSavedUsd && metrics.cacheSavedUsd > 0.00005 ? fmtUsd(metrics.cacheSavedUsd) : "";
   const laneLabel =
@@ -658,42 +667,30 @@ function MessageTelemetryBar({ metrics, rulesApplied }: { metrics: TurnMetrics; 
 
   return (
     <div className="ag-telemetry">
-      <span
-        className="ag-tel-chip"
-        title={`通道：${providerShortLabel(metrics.provider)} (${metrics.provider})${metrics.effort ? ` · 推理强度：${metrics.effort}` : ""}`}
-      >
-        {formatModelBadge(metrics.model)}
+      <span className="ag-tel-chip" title={metrics.provider} style={{ whiteSpace: "normal", height: "auto", overflowWrap: "anywhere" }}>
+        {modelSummary(metrics)}
       </span>
-
-      {hasTokens && (
-        <span
-          className="ag-tel-item mono"
-          title={
-            metrics.cacheReadTokens > 0
-              ? `提示词缓存命中 ${metrics.cacheReadTokens.toLocaleString()} tok（命中率 ${metrics.cacheHitPct}%）${savedStr ? ` · 节省 ≈ ${savedStr}` : ""}`
-              : "本轮未命中缓存（首次请求或缓存未复用）"
-          }
-        >
+      {attempts != null && <span>尝试 {attempts} 次</span>}
+      {metrics.validResponses != null && <span>有效响应 {metrics.validResponses} 次</span>}
+      {metrics.outerCliCalls != null && <span>CLI 调用 {metrics.outerCliCalls} 次</span>}
+      {metrics.cacheHitPct != null && (
+        <span className="ag-tel-item mono" title={savedStr ? "节省 ≈ " + savedStr : undefined}>
           缓存 {metrics.cacheHitPct}%
         </span>
       )}
-
       {hasTokens && (
-        <span
-          className="ag-tel-item mono"
-          title={`总计 ${metrics.totalTokens.toLocaleString()} tok（新输入 ${metrics.uncachedInputTokens.toLocaleString()} + 缓存读取 ${metrics.cacheReadTokens.toLocaleString()} + 输出 ${metrics.outputTokens.toLocaleString()}${metrics.thinkingTokens ? `，含思考 ${metrics.thinkingTokens.toLocaleString()}` : ""}）`}
-        >
-          输入 {fmtTokens(metrics.inputTokens)} / 输出 {fmtTokens(metrics.outputTokens)}
-          {metrics.thinkingTokens > 0 ? ` · 思 ${fmtTokens(metrics.thinkingTokens)}` : ""}
+        <span className="ag-tel-item mono">
+          {metrics.totalTokens != null && "总计 " + fmtTokens(metrics.totalTokens)}
+          {metrics.inputTokens != null && " 输入 " + fmtTokens(metrics.inputTokens)}
+          {metrics.outputTokens != null && " 输出 " + fmtTokens(metrics.outputTokens)}
+          {(metrics.thinkingTokens ?? 0) > 0 && " 思 " + fmtTokens(metrics.thinkingTokens)}
         </span>
       )}
-
-      <span
-        className="ag-tel-item mono"
-        title={metrics.ttftSec != null ? `总耗时 ${fmtDuration(metrics.durationSec)} · 首字延迟 ${fmtDuration(metrics.ttftSec)}` : `总耗时 ${fmtDuration(metrics.durationSec)}`}
-      >
-        {fmtDuration(metrics.durationSec)}
-      </span>
+      {metrics.durationSec != null && (
+        <span className="ag-tel-item mono" title={metrics.ttftSec != null ? "首字延迟 " + fmtDuration(metrics.ttftSec) : undefined}>
+          {fmtDuration(metrics.durationSec)}
+        </span>
+      )}
 
       {costStr && (
         <span className="ag-tel-item mono" title={rateTip}>
@@ -1240,13 +1237,6 @@ export const ChatPane: React.FC<Props> = ({
   const submit = (forceQueue = false) => {
     const trimmed = input.trim();
     if (!trimmed) return;
-    const buildArgMatch = trimmed.match(/^\/build\s+(.+)$/i);
-    if (buildArgMatch) {
-      setInput("");
-      setPopupKind("none");
-      onQuickAction("builds", buildArgMatch[1].trim());
-      return;
-    }
     const exactSlash = SLASH_COMMANDS.find((c) => c.cmd === trimmed);
     if (exactSlash) {
       selectSlash(exactSlash);
@@ -1257,16 +1247,16 @@ export const ChatPane: React.FC<Props> = ({
     setPopupKind("none");
     if (sending) {
       if (!forceQueue && onSteerLive) {
-        onSteerLive(trimmed);
+        onSteerLive(input);
         return;
       }
       if (onQueuePrompt) {
-        onQueuePrompt(trimmed);
+        onQueuePrompt(input);
         onToast("已加入待发送队列，当前轮完成后自动执行");
       }
       return;
     }
-    onSend(trimmed);
+    onSend(input);
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
@@ -1349,13 +1339,13 @@ export const ChatPane: React.FC<Props> = ({
         }
       }
       if (!md) {
-        const met = m.meta?.metrics;
+        const met = m.meta?.metrics ?? m.meta?.workflow?.metrics;
         const tools = m.tool_events || [];
         const failed = tools.filter((t) => !t.ok);
         md = [
           `# GameCraft · 历史轮次摘要 (${m.id})`,
-          `- 模型：${met ? `${met.provider} / ${met.model}` : "未知"}`,
-          met ? `- 耗时：${fmtDuration(met.durationSec)} · Token：${met.totalTokens} · 缓存：${met.cacheHitPct}% · 估算：${fmtUsd(met.costUsd) || "-"}` : "",
+          `- 模型：${met ? modelSummary(met) : "未知"}`,
+          met ? `- 耗时：${met.durationSec == null ? "-" : fmtDuration(met.durationSec)} · Token：${met.totalTokens ?? "-"} · 缓存：${met.cacheHitPct == null ? "-" : met.cacheHitPct + "%"} · 估算：${fmtUsd(met.costUsd) || "-"}` : "",
           `- 工具调用：${tools.length} 次（失败 ${failed.length} 次）`,
           ...failed.slice(0, 6).map((f) => `  - 失败 \`${f.tool}\`：${f.summary || f.detail || ""}`),
         ]
@@ -1954,7 +1944,7 @@ export const ChatPane: React.FC<Props> = ({
                     data-testid="deliverable-card"
                     style={{
                       border: `1px solid ${isInvalid ? "rgba(248,113,113,0.45)" : "rgba(56,189,248,0.35)"}`,
-                      background: isInvalid ? "rgba(248,113,113,0.08)" : "rgba(15,23,42,0.45)",
+                      background: isInvalid ? "rgba(248,113,113,0.08)" : "rgba(56,189,248,0.08)",
                       borderRadius: 10,
                       padding: 10,
                       marginBottom: 8,
@@ -1980,7 +1970,7 @@ export const ChatPane: React.FC<Props> = ({
                           )}
                           {isEditableDraft && (
                             <span className="gc-asset-chip" style={{ fontSize: 10 }}>
-                              参数化可编辑草稿
+                              可编辑模型草稿
                             </span>
                           )}
                           <span className="gc-asset-chip" style={{ fontSize: 10 }}>
@@ -2199,8 +2189,11 @@ export const ChatPane: React.FC<Props> = ({
 
               <div className="ag-msg-footer">
                 <div className="ag-msg-footer-left">
-                  {m.meta?.metrics ? (
-                    <MessageTelemetryBar metrics={m.meta.metrics} rulesApplied={m.meta.rulesApplied} />
+                  {m.meta?.workflow?.status && (
+                    <span className="ag-tel-item" title={m.meta.workflow.runId}>{statusLabel(m.meta.workflow.status)}</span>
+                  )}
+                  {m.meta?.metrics || m.meta?.workflow?.metrics ? (
+                    <MessageTelemetryBar metrics={m.meta.metrics ?? m.meta.workflow!.metrics!} rulesApplied={m.meta.rulesApplied} />
                   ) : (
                     <span className="ag-tel-item mono">{m.created_at?.slice(11, 16)}</span>
                   )}
@@ -2308,7 +2301,9 @@ export const ChatPane: React.FC<Props> = ({
           const visibleLiveTools = hiddenLiveCount > 0 ? liveTools.slice(-5) : liveTools;
           const hasRailContent = liveStages.length > 0 || Boolean(liveThinking) || liveTools.length > 0;
           const routeText = liveRoute
-            ? liveRoute.lane === "micro_direct"
+            ? liveRoute.lane === "model_build"
+              ? "分步建模"
+              : liveRoute.lane === "micro_direct"
               ? "极速直达"
               : liveRoute.microFast
               ? "极速微操"

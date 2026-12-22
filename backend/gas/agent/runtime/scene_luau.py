@@ -1,0 +1,300 @@
+"""Fixed Edit-only program. The caller supplies a JSON-decoded local named q."""
+
+SCRIPT = r"""
+local http = game:GetService("HttpService")
+local function reply(value)
+    value.request = q.request
+    return "@@GAS_JSON@@" .. http:JSONEncode(value) .. "@@END_GAS_JSON@@"
+end
+local function fail(message)
+    return reply({ok=false, error=message})
+end
+local function debugId(o)
+    local ok, id = pcall(function() return o:GetDebugId(32) end)
+    return ok and id or ""
+end
+local function oid(o)
+    local id = o:GetAttribute("GameCraftObjectId")
+    if type(id) == "string" and id ~= "" then return id end
+    local d = debugId(o)
+    return d ~= "" and ("debug:" .. d) or ""
+end
+local function same(a,b)
+    if type(a) ~= type(b) then return false end
+    if type(a) == "number" then return math.abs(a-b) < 0.0000001 end
+    if type(a) ~= "table" then return a == b end
+    for k,v in pairs(a) do if not same(v,b[k]) then return false end end
+    for k in pairs(b) do if a[k] == nil then return false end end
+    return true
+end
+if not game:GetService("RunService"):IsEdit() then return fail("Studio is not in Edit mode") end
+local identity = {workspace=debugId(workspace),place=tostring(game.PlaceId),
+    universe=tostring(game.GameId),version=tostring(game.PlaceVersion)}
+local selected = game:GetService("Selection"):Get()
+local selection = {}
+for _,o in ipairs(selected) do
+    table.insert(selection, http:JSONEncode({o:GetFullName(),oid(o),debugId(o)}))
+end
+table.sort(selection)
+if q.op == "bind" then return reply({ok=true,identity=identity,selection=selection}) end
+if not same(q.identity,identity) then return fail("Studio identity changed") end
+if q.selection and not same(q.selection,selection) then return fail("Studio selection changed") end
+
+local function vec(v) return {v.X,v.Y,v.Z} end
+local function rgb(v) return {v.R,v.G,v.B} end
+local function metadata(o)
+    local a = {o.ClassName,o.Name,debugId(o),tostring(o.Archivable)}
+    for k,v in pairs(o:GetAttributes()) do
+        if k ~= "GameCraftSceneRevision" then
+            table.insert(a,http:JSONEncode({k,typeof(v),tostring(v)}))
+        end
+    end
+    for _,tag in ipairs(o:GetTags()) do table.insert(a,"tag:"..tag) end
+    table.sort(a)
+    return a
+end
+local function locked(o)
+    while o do
+        if o:GetAttribute("GameCraftLocked") or (o:IsA("BasePart") and o.Locked) then return true end
+        if o == workspace then return false end
+        o = o.Parent
+    end
+    return true
+end
+local function describe(p)
+    local x,y,z = p.CFrame:ToEulerAnglesXYZ()
+    local row = {id=oid(p),path=p:GetFullName(),name=p.Name,className=p.ClassName,
+        parent=oid(p.Parent),meta=metadata(p),locked=locked(p),position=vec(p.Position),
+        frame={p.CFrame:GetComponents()},rotation={math.deg(x),math.deg(y),math.deg(z)},
+        size=vec(p.Size),shape=p:IsA("Part") and p.Shape.Name or p.ClassName,
+        color="#"..p.Color:ToHex(),rgb=rgb(p.Color),material=p.Material.Name,
+        variant=p.MaterialVariant,transparency=p.Transparency,reflectance=p.Reflectance,
+        anchored=p.Anchored,canCollide=p.CanCollide,canTouch=p.CanTouch,canQuery=p.CanQuery,
+        castShadow=p.CastShadow,collisionGroup=p.CollisionGroup,massless=p.Massless,
+        pivot={p.PivotOffset:GetComponents()},physics=tostring(p.CustomPhysicalProperties),
+        revision=p:GetAttribute("GameCraftSceneRevision") or "",children={}}
+    for _,child in ipairs(p:GetChildren()) do
+        local item = metadata(child)
+        if child:IsA("PointLight") then
+            local light = {color="#"..child.Color:ToHex(),brightness=child.Brightness,range=child.Range,
+                shadows=child.Shadows,enabled=child.Enabled}
+            row.light=light
+            table.insert(item,http:JSONEncode({light.color,light.brightness,light.range,light.shadows,light.enabled}))
+        end
+        table.insert(row.children,http:JSONEncode(item))
+    end
+    table.sort(row.children)
+    return row
+end
+
+-- Index only requested keys. Never resolve a duplicate by traversal order.
+local s = q.scope
+local roots, wanted, paths, seen = {}, {}, {}, {}
+if s.modelId then wanted[s.modelId]=true end
+for _,id in ipairs(s.ids or {}) do wanted[id]=true end
+for _,pick in ipairs(s.picks or {}) do paths[pick.path]=true end
+if next(wanted) or next(paths) then
+    for _,o in ipairs(workspace:GetDescendants()) do
+        if next(paths) then
+            local path=o:GetFullName()
+            if paths[path] then
+                if paths[path] ~= true then return fail("Ambiguous pick path") end
+                paths[path]=o
+            end
+        end
+        if next(wanted) then
+            local id=o:GetAttribute("GameCraftObjectId")
+            if s.debug or (id and wanted[id]) then
+                id=oid(o)
+                if wanted[id] then
+                    if seen[id] then return fail("Duplicate object id") end
+                    seen[id]=o
+                end
+            end
+        end
+    end
+end
+local model = s.modelId and seen[s.modelId]
+local state = {parts={},roots={}}
+if s.modelId then
+    if model then
+        if not model:IsA("Model") or model.Parent ~= workspace or
+            model:GetAttribute("GameCraftSceneBatch") ~= s.modelId then return fail("Model identity conflict") end
+        roots={model}
+        state.model={id=s.modelId,name=model.Name,meta=metadata(model),locked=locked(model),
+            count=#model:GetDescendants(),primary=model.PrimaryPart and oid(model.PrimaryPart) or "",
+            scale=model:GetScale(),streaming=model.ModelStreamingMode.Name}
+    end
+elseif s.ids then
+    for _,id in ipairs(s.ids) do
+        if not seen[id] then return fail("Missing target") end
+        table.insert(roots,seen[id])
+    end
+elseif s.picks then
+    for _,pick in ipairs(s.picks) do
+        local o=paths[pick.path]
+        if o == true or (pick.className and pick.className ~= o.ClassName)
+            or (pick.id and pick.id ~= oid(o)) then return fail("Pick changed") end
+        table.insert(roots,o)
+    end
+else
+    roots=selected
+end
+local objects = {}
+for _,root in ipairs(roots) do
+    if not root:IsDescendantOf(workspace) then return fail("Select Workspace objects") end
+    table.insert(state.roots,http:JSONEncode({root:GetFullName(),oid(root),debugId(root)}))
+    local items = root:IsA("BasePart") and {root} or root:GetDescendants()
+    for _,p in ipairs(items) do
+        if p:IsA("BasePart") and not p:IsA("Terrain") then
+            local id=oid(p)
+            if id == "" then return fail("No stable part id available") end
+            if objects[id] and objects[id] ~= p then return fail("Ambiguous part id") end
+            if not objects[id] then
+                if #state.parts >= q.limit then return fail("Select fewer parts") end
+                objects[id]=p
+                table.insert(state.parts,describe(p))
+            end
+        end
+    end
+end
+table.sort(state.roots)
+table.sort(state.parts,function(a,b) return a.id < b.id end)
+if q.op == "read" then
+    local cam=workspace.CurrentCamera
+    return reply({ok=true,state=state,focus=cam and vec(cam.Focus.Position)})
+end
+
+local function rotation(v)
+    return CFrame.Angles(math.rad(v[1]),math.rad(v[2]),math.rad(v[3]))
+end
+local function matches(p,v)
+    if v.position and (p.Position-Vector3.new(unpack(v.position))).Magnitude > 0.00001 then return false end
+    if v.rotation then
+        local a,b=p.CFrame,rotation(v.rotation)
+        if (a.RightVector-b.RightVector).Magnitude > 0.00001 or
+            (a.UpVector-b.UpVector).Magnitude > 0.00001 then return false end
+    end
+    if v.size and (p.Size-Vector3.new(unpack(v.size))).Magnitude > 0.00001 then return false end
+    if v.color and p.Color:ToHex():lower() ~= v.color:sub(2):lower() then return false end
+    if v.material and p.Material.Name ~= v.material then return false end
+    if v.transparency and math.abs(p.Transparency-v.transparency) > 0.000001 then return false end
+    return v.canCollide == nil or p.CanCollide == v.canCollide
+end
+local function apply(p,v,restore)
+    if v.size then p.Size=Vector3.new(unpack(restore and restore.size or v.size)) end
+    if v.position or v.rotation then
+        if restore then p.CFrame=CFrame.new(unpack(restore.frame))
+        else
+            local pos=v.position and Vector3.new(unpack(v.position)) or p.Position
+            local rot=v.rotation and rotation(v.rotation) or p.CFrame.Rotation
+            p.CFrame=CFrame.new(pos)*rot
+        end
+    end
+    if v.color then p.Color=restore and Color3.new(unpack(restore.rgb)) or Color3.fromHex(v.color) end
+    if v.material then p.Material=Enum.Material[restore and restore.material or v.material] end
+    if v.transparency then p.Transparency=restore and restore.transparency or v.transparency end
+    if v.canCollide ~= nil then
+        if restore then p.CanCollide=restore.canCollide else p.CanCollide=v.canCollide end
+    end
+end
+local function created()
+    if not model or state.model.name ~= q.name or #state.parts ~= #q.parts or state.model.locked then return false end
+    local count=0
+    for i,v in ipairs(q.parts) do
+        local p=objects[s.modelId.."_"..i]
+        if not p or p.Parent ~= model or p.ClassName ~= "Part" or p.Name ~= v.name
+            or not p.Anchored or locked(p) or p.Shape.Name ~= (v.shape or "Block")
+            or not matches(p,v) or #p:GetChildren() ~= (v.light and 1 or 0) then return false end
+        count=count+1
+        if v.light then
+            local l=p:FindFirstChildOfClass("PointLight")
+            if not l or not l.Enabled or l.Color:ToHex():lower() ~= v.light.color:sub(2):lower()
+                or math.abs(l.Brightness-v.light.brightness)>0.00001 or math.abs(l.Range-v.light.range)>0.00001 then
+                return false
+            end
+            count=count+1
+        end
+    end
+    return state.model.count == count
+end
+if q.op == "verify" then
+    local valid=true
+    if q.action == "create" then valid=created()
+    elseif q.action == "remove" then valid=not model
+    else
+        for _,c in ipairs(q.changes) do
+            local p=objects[c.id]
+            if not p or (q.action=="patch" and
+                (p:GetAttribute("GameCraftSceneRevision") ~= q.token or not matches(p,c.set))) then valid=false end
+        end
+    end
+    return reply({ok=true,state=state,matched=valid})
+end
+if q.op ~= "write" or not same(state,q.before) then return fail("Scene changed before write") end
+if q.action == "create" then
+    if model or locked(workspace) then return fail("Creation conflict") end
+    model=Instance.new("Model")
+    model.Name=q.name
+    model:SetAttribute("GameCraftObjectId",s.modelId)
+    model:SetAttribute("GameCraftSceneBatch",s.modelId)
+    local ok=pcall(function()
+        for i,v in ipairs(q.parts) do
+            local p=Instance.new("Part")
+            p.Name=v.name
+            p.Anchored=true
+            p.Shape=Enum.PartType[v.shape or "Block"]
+            p:SetAttribute("GameCraftObjectId",s.modelId.."_"..i)
+            apply(p,v)
+            if v.light then
+                local l=Instance.new("PointLight")
+                l.Color=Color3.fromHex(v.light.color)
+                l.Brightness=v.light.brightness
+                l.Range=v.light.range
+                l.Parent=p
+            end
+            assert(matches(p,v))
+            p.Parent=model
+        end
+    end)
+    if not ok then model:Destroy() return fail("Invalid part properties or material") end
+    model.Parent=workspace
+elseif q.action == "remove" then
+    if not model or locked(model) then return fail("Model locked or missing") end
+    for _,p in pairs(objects) do
+        if locked(p) or #p:GetJoints()>0 then return fail("Locked or connected part") end
+    end
+    model:Destroy()
+elseif q.action == "patch" or q.action == "restore" then
+    local originals={}
+    for _,c in ipairs(q.changes) do
+        local p=objects[c.id]
+        if not p or locked(p) or #p:GetJoints()>0 then return fail("Missing, locked or connected part") end
+        if c.set.material and p.MaterialVariant ~= "" then return fail("Custom material variant") end
+        if q.action=="patch" and matches(p,c.set) then return fail("Omit unchanged parts") end
+        originals[c.id]=describe(p)
+    end
+    local function change(c,old)
+        local p=objects[c.id]
+        apply(p,c.set,old)
+        if old then
+            p:SetAttribute("GameCraftSceneRevision",old.revision ~= "" and old.revision or nil)
+        else
+            assert(matches(p,c.set))
+            p:SetAttribute("GameCraftSceneRevision",q.token)
+        end
+    end
+    local ok=pcall(function()
+        for _,c in ipairs(q.changes) do change(c,c.restore) end
+    end)
+    if not ok then
+        local restored=pcall(function()
+            for _,c in ipairs(q.changes) do change(c,originals[c.id]) end
+            for _,c in ipairs(q.changes) do assert(same(describe(objects[c.id]),originals[c.id])) end
+        end)
+        if restored then return fail("Patch rejected and rolled back") end
+        return reply({ok=true,uncertain=true})
+    end
+else return fail("Unknown operation") end
+return reply({ok=true,sent=true})
+"""

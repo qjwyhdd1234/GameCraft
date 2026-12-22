@@ -205,7 +205,8 @@ class TestAiNativePhase2Batch2(unittest.IsolatedAsyncioTestCase):
 
         cab = await execute_creator_workbench_tool(
             "asset_workbench_action",
-            {"action": "generate_parametric_prop", "payload": {"presetId": "cabin"}},
+            {"action": "create_draft", "payload": {"name": "Building", "parts": [
+                dict(name="Wall", shape="block", pos=[0, 1, 0], size=[2, 2, 1], color="#987654")]}},
             data_dir=self.data_dir,
             studio_bridge=studio,
         )
@@ -293,12 +294,8 @@ class TestAiNativePhase2Batch2(unittest.IsolatedAsyncioTestCase):
 
     async def test_playtest_safe_recovery_preserves_user_objects_and_lighting(self) -> None:
         studio = _P2B2StudioDouble("studio-A")
-        created = await execute_creator_workbench_tool(
-            "playable_loop_action",
-            {"action": "create", "payload": {"idea": "test wayfinding"}},
-            data_dir=self.data_dir,
-            studio_bridge=studio,
-        )
+        # An existing session created manually in the playable editor can still be recovered.
+        created = PlaytestTuningManager(self.data_dir).create_session(idea="test wayfinding")
         self.assertTrue(created["ok"])
         sid = created["session"]["sessionId"]
 

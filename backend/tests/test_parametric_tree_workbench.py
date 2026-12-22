@@ -6,11 +6,12 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from backend.tests.legacy_tree_fixture import legacy_tree
 from gas.agent.creator_workbench_tools import execute_creator_workbench_tool
 from gas.engines.asset_vfx_workbench import AssetWorkbenchManager
 from gas.engines.creation_flow import CreationFlowManager
 from gas.engines.map_editor import MapEditorEngine
-from gas.engines.procedural_tree import (
+from backend.tests.legacy_tree_fixture import (
     ROBLOX_MAX_TRIS,
     TREE_SPECIES_PRESETS,
     generate_tree_parts,
@@ -71,13 +72,13 @@ class ParametricTreeWorkbenchTests(unittest.TestCase):
         self.assertNotEqual(parsed3["patch"]["seed"], patch["seed"])
 
     def test_modeling_workbench_native_configure_and_version_lock(self) -> None:
-        res1 = self.asset_wb.configure_parametric_tree(species="sakura", name="绯樱示范树")
+        res1 = legacy_tree(self.asset_wb, species="sakura", name="绯樱示范树")
         self.assertTrue(res1["ok"])
         did = res1["draft"]["draftId"]
         self.assertEqual(res1["draft"]["proceduralType"], "tree")
         self.assertEqual(res1["recipe"]["species"], "sakura")
 
-        res2 = self.asset_wb.configure_parametric_tree(
+        res2 = legacy_tree(self.asset_wb,
             draft_id=did,
             voice_utterance="树冠撑开一点，再高2米，切换到 LOD1",
         )
@@ -88,12 +89,12 @@ class ParametricTreeWorkbenchTests(unittest.TestCase):
 
         lock_res = self.asset_wb.set_version_lock(did, locked=True, reason="定稿保护")
         self.assertTrue(lock_res["ok"])
-        blocked = self.asset_wb.configure_parametric_tree(draft_id=did, recipe_patch={"trunkHeight": 15.0})
+        blocked = legacy_tree(self.asset_wb, draft_id=did, recipe_patch={"trunkHeight": 15.0})
         self.assertFalse(blocked["ok"])
         self.assertEqual(blocked["error"], "version_locked")
 
     def test_end_to_end_modeling_tree_to_map_editor_scatter(self) -> None:
-        res = self.asset_wb.configure_parametric_tree(
+        res = legacy_tree(self.asset_wb,
             species="maple",
             name="深秋红枫",
             voice_utterance="树冠撑开一点，树高11米",
@@ -133,42 +134,11 @@ class ParametricTreeWorkbenchTests(unittest.TestCase):
         self.assertTrue(all(p["assetId"] == asset_id for p in est["placements"]))
 
     def test_agent_tool_tree_actions(self) -> None:
-        presets = asyncio.run(
-            execute_creator_workbench_tool(
-                "asset_workbench_action",
-                {"action": "tree_presets"},
-                data_dir=self.data_dir,
-            )
-        )
-        self.assertTrue(presets["ok"])
-        self.assertEqual(len(presets["presets"]), 7)
-
-        created = asyncio.run(
-            execute_creator_workbench_tool(
-                "asset_workbench_action",
-                {
-                    "action": "configure_tree",
-                    "payload": {"species": "birch", "name": "白桦林木", "recipe": {"trunkHeight": 12.0}},
-                },
-                data_dir=self.data_dir,
-            )
-        )
-        self.assertTrue(created["ok"])
-        did = created["draft"]["draftId"]
-
-        tuned = asyncio.run(
-            execute_creator_workbench_tool(
-                "asset_workbench_action",
-                {
-                    "action": "voice_tune_tree",
-                    "payload": {"draftId": did, "utterance": "弯一点、切换秋叶、LOD3"},
-                },
-                data_dir=self.data_dir,
-            )
-        )
-        self.assertTrue(tuned["ok"])
-        self.assertEqual(tuned["recipe"]["season"], "autumn")
-        self.assertEqual(tuned["recipe"]["lodLevel"], 3)
+        for action in ("tree_presets", "configure_tree", "voice_tune_tree", "apply_material_preset"):
+            res = asyncio.run(execute_creator_workbench_tool(
+                "asset_workbench_action", {"action": action, "payload": {"species": "pine"}}, data_dir=self.data_dir))
+            self.assertFalse(res["ok"], action)
+        self.assertFalse(self.asset_wb.list_drafts())
 
 
 if __name__ == "__main__":

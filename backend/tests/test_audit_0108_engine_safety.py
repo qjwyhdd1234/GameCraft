@@ -22,6 +22,7 @@ import unittest
 from pathlib import Path
 from typing import Any
 
+from backend.tests.legacy_tree_fixture import legacy_tree
 from gas.engines.asset_vfx_workbench import AssetWorkbenchManager, VfxWorkbenchManager
 from gas.engines.creation_flow import CreationFlowManager, link_placed_map_objects
 from gas.engines.map_editor import (
@@ -334,7 +335,7 @@ class TestAudit0108EngineSafety(unittest.IsolatedAsyncioTestCase):
         me = MapEditorEngine(self.data_dir)
         cf = CreationFlowManager(self.data_dir)
 
-        tree = awb.configure_parametric_tree(species="maple", name="红枫_P002")
+        tree = legacy_tree(awb, species="maple", name="红枫_P002")
         did = tree["draftId"]
         promo = await cf.promote_asset_to_map(
             draft_id=did, map_editor=me, asset_wb=awb, bridge=studio,
@@ -508,7 +509,7 @@ class TestAudit0108EngineSafety(unittest.IsolatedAsyncioTestCase):
         me = MapEditorEngine(self.data_dir)
         cf = CreationFlowManager(self.data_dir)
 
-        tree = awb.configure_parametric_tree(species="maple", name="红枫_v1", lod_level=0)
+        tree = legacy_tree(awb, species="maple", name="红枫_v1", lod_level=0)
         did = tree["draftId"]
         old_draft_ver = tree["draft"]["versionId"]
         orig_parts = len(tree["parts"])
@@ -540,7 +541,7 @@ class TestAudit0108EngineSafety(unittest.IsolatedAsyncioTestCase):
         plan_id = pre["planId"]
 
         # Mutate draft to LOD4 (2 parts) and try registering with STALE draftVersionId -> REJECTED!
-        changed = awb.configure_parametric_tree(draft_id=did, species="winter_dead", lod_level=4)
+        changed = legacy_tree(awb, draft_id=did, species="winter_dead", lod_level=4)
         new_draft_ver = changed["draft"]["versionId"]
         self.assertNotEqual(old_draft_ver, new_draft_ver)
 
@@ -606,7 +607,7 @@ class TestAudit0108EngineSafety(unittest.IsolatedAsyncioTestCase):
     # ------------------------------------------------------------------
     def test_p1_06_save_version_persists_manual_parts_and_checks_version(self) -> None:
         awb = AssetWorkbenchManager(self.data_dir)
-        tree = awb.configure_parametric_tree(species="maple", name="手动加部件测试", lod_level=4)
+        tree = legacy_tree(awb, species="maple", name="手动加部件测试", lod_level=4)
         did = tree["draftId"]
         v1 = tree["draft"]["versionId"]
         manual_parts = list(tree["parts"]) + [
@@ -636,7 +637,7 @@ class TestAudit0108EngineSafety(unittest.IsolatedAsyncioTestCase):
         me = MapEditorEngine(self.data_dir)
         cf = CreationFlowManager(self.data_dir)
 
-        tree = awb.configure_parametric_tree(species="maple", name="生命周期测试树")
+        tree = legacy_tree(awb, species="maple", name="生命周期测试树")
         did = tree["draftId"]
         promo = await cf.promote_asset_to_map(
             draft_id=did, map_editor=me, asset_wb=awb, bridge=studio,

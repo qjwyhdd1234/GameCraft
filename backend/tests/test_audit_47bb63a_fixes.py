@@ -11,12 +11,13 @@ from typing import Any
 
 from fastapi.testclient import TestClient
 
+from backend.tests.legacy_tree_fixture import legacy_tree
 from gas.app import create_app
 from gas.config import ConfigStore
 from gas.db import StudioDB
 from gas.engines.asset_vfx_workbench import AssetWorkbenchManager
 from gas.engines.map_editor import MapEditorEngine, build_place_map_batch_luau, build_terrain_sculpt_luau
-from gas.engines.procedural_tree import generate_tree_parts, normalize_tree_recipe, parse_tree_voice_patch
+from backend.tests.legacy_tree_fixture import generate_tree_parts, normalize_tree_recipe, parse_tree_voice_patch
 from gas.engines.updater import is_newer_version, parse_version
 
 
@@ -218,21 +219,16 @@ class TestAudit47bb63aFixes(unittest.TestCase):
         app = create_app(config_store=cfg_store, db=db, studio_bridge=studio)
         client = TestClient(app)
 
-        # 1. Tree presets endpoint works
-        r_pre = client.get("/api/workbench/assets/tree/presets")
-        self.assertEqual(r_pre.status_code, 200)
-        self.assertGreaterEqual(len(r_pre.json().get("presets") or []), 7)
-
-        # 2. Configure parametric pine tree
-        r_cfg = client.post(
-            "/api/workbench/assets/tree/configure",
-            json={"species": "pine", "name": "L2_Pine", "recipe": {"trunkHeight": 10.0, "branchCount": 5}},
-        )
+        self.assertEqual(client.get("/api/workbench/assets/tree/presets").status_code, 404)
+        for path in ("tree/configure", "parametric-prop"):
+            self.assertIn(client.post("/api/workbench/assets/" + path, json={}).status_code, (404, 405))
+        parts = generate_tree_parts(normalize_tree_recipe({"trunkHeight": 10.0}, species="pine"))["parts"]
+        r_cfg = client.post("/api/workbench/assets/draft", json={"name": "L2_Pine", "parts": parts})
         self.assertEqual(r_cfg.status_code, 200)
         draft = r_cfg.json()["draft"]
         draft_id = draft["draftId"]
-        self.assertEqual(draft["proceduralType"], "tree")
-        self.assertGreater(len(draft["parts"]), 3)
+        self.assertEqual(draft["parts"], parts)
+        self.assertGreater(len(parts), 3)
 
         # 3. Promote to map in scatter mode -> must NOT 500, and must send multi-part Luau
         studio.calls.clear()
@@ -295,11 +291,11 @@ class TestAudit47bb63aFixes(unittest.TestCase):
     # ------------------------------------------------------------------
     def test_p1_04_tree_version_restore_preserves_recipe(self) -> None:
         aw = AssetWorkbenchManager(self.data_dir)
-        r1 = aw.configure_parametric_tree(species="oak", name="VersionedTree", recipe_patch={"trunkHeight": 7.0})
+        r1 = legacy_tree(aw, species="oak", name="VersionedTree", recipe_patch={"trunkHeight": 7.0})
         did = r1["draft"]["draftId"]
         v1 = aw.save_version(did, label="v1_oak")["version"]["versionId"]
 
-        aw.configure_parametric_tree(draft_id=did, species="pine", recipe_patch={"trunkHeight": 14.0})
+        legacy_tree(aw, draft_id=did, species="pine", recipe_patch={"trunkHeight": 14.0})
         self.assertEqual(aw.get_draft(did)["treeRecipe"]["species"], "pine")
         self.assertEqual(aw.get_draft(did)["treeRecipe"]["trunkHeight"], 14.0)
 
@@ -406,10 +402,9 @@ class TestAudit47bb63aFixes(unittest.TestCase):
         ).read_text(encoding="utf-8")
         self.assertIn("interface EditingContext", tsx)
         self.assertIn("editingRevisionRef", tsx)
-        self.assertIn('mode: "register"', tsx)
-        self.assertIn("/api/workbench/assets/tree/presets", tsx)
-        self.assertIn("treeRecipe.trunkCurve ?? 0.18", tsx)
-        self.assertNotIn("treeRecipe.trunkCurve || 0.18", tsx)
+        self.assertNotIn("/api/workbench/assets/tree/presets", tsx)
+        self.assertNotIn("treeRecipe.trunkCurve", tsx)
+        self.assertNotIn("generateParametricProp", tsx)
 
     # ------------------------------------------------------------------
     # P1-02: Multi-part Luau generator includes parts & Attachment sockets

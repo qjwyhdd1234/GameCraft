@@ -1,7 +1,7 @@
 """Phase 2 Batch 1 AI-Native regression suite.
 
 Drives the ENTIRE J05 8-step core loop, server-side ManualPartOverlay,
-backend parametric prop generator (all 5 presets), unified world-state readback,
+backend rejection of legacy prop generators, unified world-state readback,
 spatial queries (inspect_terrain_region / find_buildable_areas), and unified
 operation envelopes 100% headlessly via execute_creator_workbench_tool(...)
 with ZERO UI open.
@@ -213,8 +213,13 @@ class TestAiNativePhase2Tools(unittest.IsolatedAsyncioTestCase):
     async def test_headless_agent_only_j05_and_manual_overlay_persistence(self) -> None:
         studio = _HeadlessStudioDouble("studio-A")
 
-        # 1. Generate parametric cabin headlessly (NO UI)
-        cab = await self._call("asset_workbench_action", "generate_parametric_prop", {"presetId": "cabin", "params": {"width": 6.4}})
+        # Geometry must come from the tool caller.
+        cab = await self._call("asset_workbench_action", "create_draft", {
+            "name": "TestHouse", "parts": [
+                dict(name="RoofFront", shape="wedge", size=[6, 2, 4], pos=[0, 5, 0], color="#883322"),
+                dict(name="WindowLeft", shape="block", size=[1, 1, .2], pos=[-1, 2, 0], color="#fef08a"),
+                dict(name="Walls", shape="block", size=[5, 4, 3], pos=[0, 2, 0], color="#663311")],
+            "vfxSockets": [{"name": "ChimneySmoke", "offset": [0, 5, 0]}]})
         self.assertTrue(cab["ok"])
         did = cab["draftId"]
         self.assertTrue(any(p["name"] == "RoofFront" for p in cab["parts"]))
@@ -234,13 +239,8 @@ class TestAiNativePhase2Tools(unittest.IsolatedAsyncioTestCase):
         )
         self.assertTrue(ov["ok"] and ov["hasChanges"])
 
-        # 3. Regenerate cabin with new width -> manual blue roof & CustomBell MUST survive!
-        regen = await self._call(
-            "asset_workbench_action",
-            "generate_parametric_prop",
-            {"draftId": did, "presetId": "cabin", "params": {"width": 8.0}},
-        )
-        self.assertTrue(regen["ok"] and regen["manualOverlayApplied"])
+        # The manually edited geometry must be used without re-generating the house.
+        regen = ov
         by_name = {p["name"]: p for p in regen["parts"]}
         self.assertEqual(by_name["RoofFront"]["color"], "#2563eb")
         self.assertIn("CustomBell", by_name)
@@ -280,10 +280,13 @@ class TestAiNativePhase2Tools(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(lock_b["ok"])
 
         # 6. Attach smoke VFX ONLY to House A (draftId optional, instance_only!)
+        effect = await self._call("vfx_workbench_action", "create_effect", {
+            "layers": [{"type": "particle", "params": {"rate": 11}}]})
+        self.assertTrue(effect["ok"], effect)
         vfx = await self._call(
             "creation_flow_action",
             "attach_vfx_sync",
-            {"vfxId": "wind_lantern_flame", "socketName": "ChimneySmoke", "scope": "instance_only", "targetObjectIds": [oid_a], "propagateToMap": True, "projectId": "proj_p2"},
+            {"vfxId": effect["vfxId"], "socketName": "ChimneySmoke", "scope": "instance_only", "targetObjectIds": [oid_a], "propagateToMap": True, "projectId": "proj_p2"},
             studio=studio,
         )
         self.assertTrue(vfx["ok"])
@@ -296,9 +299,9 @@ class TestAiNativePhase2Tools(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(mounts["mounts"]), 1)
         self.assertEqual(mounts["mounts"][0]["playbackState"], "playing")
 
-        stopped = await self._call("vfx_workbench_action", "set_mount_enabled", {"targetObjectId": oid_a, "socketName": "ChimneySmoke", "enabled": False}, vfx_id="wind_lantern_flame", studio=studio)
+        stopped = await self._call("vfx_workbench_action", "set_mount_enabled", {"targetObjectId": oid_a, "socketName": "ChimneySmoke", "enabled": False}, vfx_id=effect["vfxId"], studio=studio)
         self.assertTrue(stopped["ok"] and stopped["playbackState"] == "stopped")
-        played = await self._call("vfx_workbench_action", "set_mount_enabled", {"targetObjectId": oid_a, "socketName": "ChimneySmoke", "enabled": True}, vfx_id="wind_lantern_flame", studio=studio)
+        played = await self._call("vfx_workbench_action", "set_mount_enabled", {"targetObjectId": oid_a, "socketName": "ChimneySmoke", "enabled": True}, vfx_id=effect["vfxId"], studio=studio)
         self.assertTrue(played["ok"] and played["playbackState"] == "playing")
 
         # 7. Move House A manually in Studio, then surgical window patch + idempotency
@@ -353,11 +356,33 @@ class TestAiNativePhase2Tools(unittest.IsolatedAsyncioTestCase):
         # Locked B untouched
         self.assertEqual(studio.part_color(oid_b, "WindowLeft"), "#fef08a")
 
-    async def test_all_5_prop_presets_and_spatial_queries(self) -> None:
+    async def test_no_agent_content_defaults(self):
+        for tool, action, payload in [
+            ("map_editor_action", "place", {}),
+            ("map_editor_action", "place", {"assetId": "camp_tent"}),
+            ("map_editor_action", "scatter_estimate", {"region": [0,0,10,10]}),
+            ("map_editor_action", "scatter_estimate", {"region": [0,0,10,10], "assetId":"camp_pine_tree"}),
+            ("map_editor_action", "place_preset", {"presetId":"camp"}),
+            ("map_editor_action", "apply_atmosphere", {}),
+            ("playable_loop_action", "create", {}),
+            ("vfx_workbench_action", "preview_offline", {}),
+            ("vfx_workbench_action", "preview_offline", {"vfxId":"wind_lantern_flame"}),
+            ("vfx_workbench_action", "create_effect", {"layers":[{}]}),
+            ("vfx_workbench_action", "clone_preset", {"vfxId":"wind_lantern_flame"}),
+        ]:
+            with self.subTest(tool=tool, action=action, payload=payload):
+                self.assertFalse((await self._call(tool, action, payload))["ok"])
+        self.assertEqual((await self._call("map_editor_action", "search_assets"))["assets"], [])
+        self.assertEqual((await self._call("vfx_workbench_action", "list_effects"))["effects"], [])
+
+    async def test_no_prop_presets_and_spatial_queries(self) -> None:
         for pid in ("cabin", "fence", "campfire", "streetlamp", "boulder"):
             res = await self._call("asset_workbench_action", "generate_parametric_prop", {"presetId": pid})
-            self.assertTrue(res["ok"], pid)
-            self.assertGreaterEqual(len(res["parts"]), 3, pid)
+            self.assertFalse(res["ok"], pid)
+        for payload in ({}, {"name": "Empty"}, {"parts": []}, {"parts": [{"name": "Fake"}]}, {"presetId": "cabin"}):
+            rejected = await self._call("asset_workbench_action", "create_draft", payload)
+            self.assertFalse(rejected["ok"])
+        self.assertFalse((await self._call("asset_workbench_action", "list_drafts", {}))["drafts"])
 
         # Register road + locked keepout -> find_buildable_areas avoids both
         await self._call("map_editor_action", "road", {"id": "main_road", "points": [[-40, 0], [40, 0]], "width": 12})

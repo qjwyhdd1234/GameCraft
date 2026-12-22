@@ -314,6 +314,7 @@ class TurnMetricsAccumulator:
 
     def __init__(self, *, provider: str, model: str = "", effort: str = "", lane: str = "fast") -> None:
         self.provider = provider
+        self.requested_model = model
         self.model = model
         self.effort = effort
         self.lane = lane
@@ -325,6 +326,10 @@ class TurnMetricsAccumulator:
         self.output = 0
         self.thinking = 0
         self.llm_calls = 0
+        self.attempts: list[dict[str, Any]] = []
+        self.usage_reports = 0
+        self.total_tokens = 0
+        self._unpriced = False
         self._cost_usd_acc = 0.0
         self._cache_saved_acc = 0.0
         self._any_pricing_matched = False
@@ -339,33 +344,82 @@ class TurnMetricsAccumulator:
         if self.ttft_sec is None and sec is not None and sec >= 0:
             self.ttft_sec = round(float(sec), 2)
 
-    def add_usage(self, raw_usage: dict[str, Any] | None, *, source: str = "generic", model: str = "") -> None:
+    def add_cli_result(self, result: dict[str, Any]) -> None:
+        """Record a terminal CLI attempt exactly once, including startup failures."""
+        self.record_ttft(result.get("ttft_sec"))
+        self.add_usage(
+            result.get("usage"), source=result.get("usage_source") or self.provider,
+            model=result.get("resolved_model") or "", reported_model=result.get("reported_model"),
+            effective_effort=result.get("effective_effort"), responded=bool(result.get("ok")),
+            cli_process_started=result.get("cli_process_started"),
+            inner_llm_calls=result.get("inner_llm_calls"), attempt_id=result.get("attempt_id"),
+            provider_request_id=result.get("provider_request_id"),
+        )
+
+    def add_usage(
+        self, raw_usage: dict[str, Any] | None, *, source: str = "generic", model: str = "",
+        reported_model: str | None = None, effective_effort: str | None = None,
+        responded: bool = True, cli_process_started: bool | None = None,
+        inner_llm_calls: int | None = None, attempt_id: str | None = None,
+        provider_request_id: str | None = None,
+    ) -> None:
+        """One adapter outcome per call. Token availability is independent of success."""
+        raw = raw_usage if isinstance(raw_usage, dict) else {}
+        if source == "gemini_api" or "promptTokenCount" in raw:
+            source = "gemini"
+        elif "cache_read_input_tokens" in raw or "cache_creation_input_tokens" in raw:
+            source = "anthropic"
         if model:
             self.set_model(model)
-        norm = normalize_usage(raw_usage, source=source)
-        if norm["totalTokens"] > 0 or norm["thinkingTokens"] > 0:
-            self.llm_calls += 1
+        norm = normalize_usage(raw, source=source)
+        # Providers may explicitly report zero. Empty or unrelated stats are unknown.
+        has_usage = any(
+            isinstance(raw.get(key), (int, float)) and not isinstance(raw[key], bool) and raw[key] >= 0
+            for key in ("input_tokens", "output_tokens", "prompt_tokens", "completion_tokens",
+                        "total_tokens", "promptTokenCount", "candidatesTokenCount", "totalTokenCount",
+                        "thinking_tokens", "thoughtsTokenCount", "input", "output")
+        )
+        total = raw.get("total_tokens", raw.get("totalTokenCount"))
+        if isinstance(total, int) and total >= 0:
+            norm["totalTokens"] = total
+        self.llm_calls += 1
+        self.attempts.append({
+            "attemptId": attempt_id, "providerRequestId": provider_request_id,
+            "requestedModel": self.requested_model or None, "effectiveModel": model or None,
+            "reportedModel": reported_model or None, "requestedEffort": self.effort or None,
+            "effectiveEffort": effective_effort or None, "cliProcessStarted": cli_process_started,
+            "innerLlmCalls": inner_llm_calls, "responded": responded,
+            "usage": norm if has_usage else None,
+        })
+        if not has_usage:
+            return
+        self.usage_reports += 1
+        self.total_tokens += norm["totalTokens"]
         self.uncached_in += norm["uncachedInputTokens"]
         self.cache_read += norm["cacheReadTokens"]
         self.cache_write += norm["cacheWriteTokens"]
         self.output += norm["outputTokens"]
         self.thinking += norm["thinkingTokens"]
-        if norm["totalTokens"] > 0 and self.lane != "micro_direct":
-            call_model = (model or self.model or "").strip()
+        if norm["totalTokens"] != norm["inputTokens"] + norm["outputTokens"]:
+            self._unpriced = True
+        else:
+            call_model = (reported_model or model or self.requested_model or "").strip()
             c = estimate_cost_usd(call_model, norm)
             self._has_per_call_cost = True
             self._cost_usd_acc += float(c.get("costUsd") or 0.0)
             self._cache_saved_acc += float(c.get("cacheSavedUsd") or 0.0)
-            if c.get("pricingMatched"):
+            if not c.get("pricingMatched"):
+                self._unpriced = True
+            else:
                 self._any_pricing_matched = True
                 self._last_rate = c.get("rate")
 
     def finalize(self, *, duration_sec: float | None = None) -> dict[str, Any]:
         dur = round(duration_sec if duration_sec is not None else (time.perf_counter() - self.t0), 2)
         total_in = self.uncached_in + self.cache_read + self.cache_write
-        total_tok = total_in + self.output
+        total_tok = self.total_tokens
         cache_hit_pct = round((self.cache_read / total_in) * 100.0, 1) if total_in > 0 else 0.0
-        usage_dict = {
+        usage_dict: dict[str, int | None] = {
             "uncachedInputTokens": self.uncached_in,
             "cacheReadTokens": self.cache_read,
             "cacheWriteTokens": self.cache_write,
@@ -374,9 +428,9 @@ class TurnMetricsAccumulator:
             "thinkingTokens": self.thinking,
             "totalTokens": total_tok,
         }
-        if self.lane == "micro_direct":
-            cost_info = {"costUsd": 0.0, "cacheSavedUsd": 0.0, "pricingMatched": True, "rate": None}
-        elif self._has_per_call_cost:
+        if not self.usage_reports:
+            usage_dict = dict.fromkeys(usage_dict)
+        if self._has_per_call_cost and not self._unpriced and self.usage_reports == self.llm_calls:
             cost_info = {
                 "costUsd": round(self._cost_usd_acc, 6),
                 "cacheSavedUsd": round(self._cache_saved_acc, 6),
@@ -384,7 +438,13 @@ class TurnMetricsAccumulator:
                 "rate": self._last_rate,
             }
         else:
-            cost_info = estimate_cost_usd(self.model, usage_dict)
+            cost_info = {"costUsd": None, "cacheSavedUsd": None, "pricingMatched": False, "rate": None}
+        last = self.attempts[-1] if self.attempts else {}
+
+        def count_known(key: str) -> int | None:
+            if not self.attempts or any(row[key] is None for row in self.attempts):
+                return None
+            return sum(row[key] for row in self.attempts)
         return {
             "provider": self.provider,
             "model": self.model or self.provider,
@@ -392,9 +452,21 @@ class TurnMetricsAccumulator:
             "lane": self.lane,
             "durationSec": dur,
             "ttftSec": self.ttft_sec,
+            "requestedModel": self.requested_model or None,
+            "effectiveModel": last.get("effectiveModel"),
+            "reportedModel": last.get("reportedModel"),
+            "requestedEffort": self.effort or None,
+            "effectiveEffort": last.get("effectiveEffort"),
+            "modelAttempts": list(self.attempts),
             "llmCalls": self.llm_calls,
+            "modelRequests": self.llm_calls,
+            "modelResponses": sum(row["responded"] for row in self.attempts),
+            "usageReports": self.usage_reports,
+            "outerCliCalls": count_known("cliProcessStarted"),
+            "innerLlmCalls": count_known("innerLlmCalls"),
+            "usage": usage_dict if self.usage_reports else None,
             **usage_dict,
-            "cacheHitPct": cache_hit_pct,
+            "cacheHitPct": cache_hit_pct if total_in else None,
             "costUsd": cost_info["costUsd"],
             "cacheSavedUsd": cost_info["cacheSavedUsd"],
             "pricingMatched": cost_info["pricingMatched"],
@@ -417,9 +489,16 @@ class AgentUsageLedger:
         m = metrics if isinstance(metrics, dict) else {}
         usage = m.get("usage") if isinstance(m.get("usage"), dict) else {}
         cost = m.get("cost") if isinstance(m.get("cost"), dict) else {}
-        in_tok = int(usage.get("inputTokens") or usage.get("input_tokens") or m.get("inputTokens") or m.get("input_tokens") or 0)
-        out_tok = int(usage.get("outputTokens") or usage.get("output_tokens") or m.get("outputTokens") or m.get("output_tokens") or 0)
-        tot_tok = int(usage.get("totalTokens") or usage.get("total_tokens") or m.get("totalTokens") or m.get("total_tokens") or (in_tok + out_tok))
+
+        def value(*keys: str) -> Any:
+            return next((obj[k] for obj in (usage, cost, m) for k in keys if obj.get(k) is not None), None)
+
+        in_tok = value("inputTokens", "input_tokens")
+        out_tok = value("outputTokens", "output_tokens")
+        tot_tok = value("totalTokens", "total_tokens")
+        if tot_tok is None and in_tok is not None and out_tok is not None:
+            tot_tok = int(in_tok) + int(out_tok)
+        amount = value("totalUsd", "total_usd", "costUsd", "cost_usd")
         row = {
             "ts": round(time.time(), 3), "sessionId": str(session_id or ""),
             "provider": str(m.get("provider") or ""), "model": str(m.get("model") or ""),
@@ -427,7 +506,10 @@ class AgentUsageLedger:
             "durationSec": round(float(m.get("durationSec") or m.get("duration_sec") or 0.0), 3),
             "ttftSec": m.get("ttftSec"), "inputTokens": in_tok, "outputTokens": out_tok,
             "totalTokens": tot_tok,
-            "costUsd": round(float(cost.get("totalUsd") or cost.get("total_usd") or cost.get("costUsd") or m.get("costUsd") or m.get("cost_usd") or 0.0), 6),
+            "costUsd": round(float(amount), 6) if amount is not None else None,
+            **{k: m.get(k) for k in ("requestedModel", "effectiveModel", "reportedModel",
+                                     "requestedEffort", "effectiveEffort", "modelRequests",
+                                     "modelResponses", "usageReports", "outerCliCalls", "innerLlmCalls")},
             "toolCalls": int(tool_calls), "cacheHits": int(cache_hits), "cacheMisses": int(cache_misses),
             "retries": int(retries), "errorCode": str(error_code or ""), "policyVersion": int(policy_version),
         }
@@ -475,7 +557,9 @@ class AgentUsageLedger:
             }
         n = len(rows)
         tot_dur = sum(float(r.get("durationSec") or 0.0) for r in rows)
-        tot_tok = sum(int(r.get("totalTokens") or 0) for r in rows)
+        token_rows = [r for r in rows if r.get("totalTokens") is not None]
+        cost_rows = [r for r in rows if r.get("costUsd") is not None]
+        tot_tok = sum(int(r["totalTokens"]) for r in token_rows)
         tot_cost = sum(float(r.get("costUsd") or 0.0) for r in rows)
         hits = sum(int(r.get("cacheHits") or 0) for r in rows)
         misses = sum(int(r.get("cacheMisses") or 0) for r in rows)
@@ -486,12 +570,17 @@ class AgentUsageLedger:
             mk = str(r.get("model") or "unknown")
             bm = by_model.setdefault(mk, {"turns": 0, "tokens": 0, "costUsd": 0.0})
             bm["turns"] += 1
-            bm["tokens"] += int(r.get("totalTokens") or 0)
-            bm["costUsd"] = round(bm["costUsd"] + float(r.get("costUsd") or 0.0), 6)
+            for key, field in (("tokens", "totalTokens"), ("costUsd", "costUsd")):
+                if r.get(field) is None or bm[key] is None:
+                    bm[key] = None
+                else:
+                    bm[key] = round(bm[key] + r[field], 6)
         return {
             "turnCount": n, "avgDurationSec": round(tot_dur / n, 3),
-            "totalTokens": tot_tok, "avgTokensPerTurn": int(round(tot_tok / n)),
-            "totalCostUsd": round(tot_cost, 6), "cacheHits": hits, "cacheMisses": misses,
+            "totalTokens": tot_tok if len(token_rows) == n else None,
+            "avgTokensPerTurn": int(round(tot_tok / n)) if len(token_rows) == n else None,
+            "totalCostUsd": round(tot_cost, 6) if len(cost_rows) == n else None,
+            "turnsWithUsage": len(token_rows), "turnsWithCost": len(cost_rows), "cacheHits": hits, "cacheMisses": misses,
             "cacheHitRate": round(hits / (hits + misses), 4) if (hits + misses) > 0 else 0.0,
             "totalRetries": retries, "errorCount": errs, "byModel": by_model,
         }

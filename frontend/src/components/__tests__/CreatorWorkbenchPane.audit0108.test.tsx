@@ -57,16 +57,12 @@ function makeTreeFetchMock(captured: CapturedCall[], serverOverlays: Record<stri
       }
     }
 
-    if (url.includes("/api/workbench/assets/tree/configure")) {
-      const lod = body?.lodLevel ?? 0;
-      return jsonResp({
-        ok: true,
-        draft: { draftId: "tree-1", versionId: `v1-lod${lod}`, name: "PineTree", proceduralType: "tree" },
-        recipe: { species: "pine", trunkHeight: 9.5, trunkRadius: 0.48, trunkCurve: 0.18, lodLevel: lod, seed: 42 },
-        activeLod: { level: lod, label: `LOD${lod}`, estimatedTris: 120, actualPreviewTris: 12, robloxCompliant: true, strategy: "base" },
-        parts: [{ name: "Bodyblock", shape: "block", pos: [0, 2, 0], size: [1, 4, 1], color: "#5c4033" }],
-        sockets: [{ name: "Socket_Canopy", offset: [0, 4, 0] }],
-      });
+    if (url.endsWith("/assets/tree-1/draft")) {
+      return jsonResp({ok: true, draft: {
+        draftId: "tree-1", versionId: "v1-lod0", name: "PineTree", proceduralType: "tree",
+        parts: [{name: "Bodyblock", shape: "block", pos: [0,2,0], size: [1,4,1], color: "#5c4033"}],
+        vfxSockets: [{name: "Socket_Canopy", offset: [0,4,0]}],
+      }});
     }
     if (url.includes("/versions/save") && method === "POST") {
       versionCounter += 1;
@@ -105,9 +101,6 @@ function makeTreeFetchMock(captured: CapturedCall[], serverOverlays: Record<stri
     }
     if (url.includes("/api/workbench/assets/") && url.includes("/export")) {
       return jsonResp({ ok: true, bundle: { parts: [] } });
-    }
-    if (url.includes("/api/workbench/assets/tree/presets")) {
-      return jsonResp({ ok: true, presets: [{ id: "pine", label: "古松" }] });
     }
     if (url.includes("/api/map-editor/assets")) {
       return jsonResp({
@@ -167,7 +160,7 @@ describe("CreatorWorkbenchPane v0.10.8 (P1-06 manual overlay/autosave & P2-11 pl
   it("P1-06: auto-persists manually added part via /versions/save (preserving draftId) BEFORE promote-to-map", async () => {
     render(
       <CreatorWorkbenchPane
-        tab="workbench"
+        tab="workbench" draftRequest={{draftId:"tree-1"} as any}
         project="proj-p106-a"
         session="sess-1"
         pick={null}
@@ -181,7 +174,6 @@ describe("CreatorWorkbenchPane v0.10.8 (P1-06 manual overlay/autosave & P2-11 pl
     );
 
     // 1. Load 1-part parametric tree draft (tree-1, v1-lod0)
-    fireEvent.click(screen.getByRole("button", { name: "森林树" }));
     await waitFor(() => {
       expect(screen.getByTestId("mock-stage-3d").getAttribute("data-part-count")).toBe("1");
     });
@@ -219,7 +211,7 @@ describe("CreatorWorkbenchPane v0.10.8 (P1-06 manual overlay/autosave & P2-11 pl
   it("P1-06: auto-persists dirty manual edits via /versions/save BEFORE writeback, preserving draftId and passing projectId", async () => {
     render(
       <CreatorWorkbenchPane
-        tab="workbench"
+        tab="workbench" draftRequest={{draftId:"tree-1"} as any}
         project="proj-p106-wb"
         session="sess-wb"
         pick={null}
@@ -232,7 +224,6 @@ describe("CreatorWorkbenchPane v0.10.8 (P1-06 manual overlay/autosave & P2-11 pl
       />
     );
 
-    fireEvent.click(screen.getByRole("button", { name: "森林树" }));
     await waitFor(() => expect(screen.getByTestId("mock-stage-3d").getAttribute("data-part-count")).toBe("1"));
 
     fireEvent.click(screen.getByRole("button", { name: "+ 部件" }));
@@ -264,7 +255,7 @@ describe("CreatorWorkbenchPane v0.10.8 (P1-06 manual overlay/autosave & P2-11 pl
 
     render(
       <CreatorWorkbenchPane
-        tab="workbench"
+        tab="workbench" draftRequest={{draftId:"tree-1"} as any}
         project="proj-p106-fail"
         session="sess-2"
         pick={null}
@@ -277,7 +268,6 @@ describe("CreatorWorkbenchPane v0.10.8 (P1-06 manual overlay/autosave & P2-11 pl
       />
     );
 
-    fireEvent.click(screen.getByRole("button", { name: "森林树" }));
     await waitFor(() => expect(screen.getByTestId("mock-stage-3d").getAttribute("data-part-count")).toBe("1"));
 
     fireEvent.click(screen.getByRole("button", { name: "+ 部件" }));
@@ -291,10 +281,10 @@ describe("CreatorWorkbenchPane v0.10.8 (P1-06 manual overlay/autosave & P2-11 pl
     expect(screen.getByTestId("stage-dirty-indicator")).toBeTruthy();
   });
 
-  it("P1-06: preserves manual added/edited part overlays across LOD4 regeneration, undo, and component remount (reload)", async () => {
+  it("P1-06: preserves manual added/edited part overlays across a manual edit, undo, and component remount (reload)", async () => {
     const first = render(
       <CreatorWorkbenchPane
-        tab="workbench"
+        tab="workbench" draftRequest={{draftId:"tree-1"} as any}
         project="proj-p106-ov"
         session="sess-3"
         pick={null}
@@ -307,7 +297,6 @@ describe("CreatorWorkbenchPane v0.10.8 (P1-06 manual overlay/autosave & P2-11 pl
       />
     );
 
-    fireEvent.click(screen.getByRole("button", { name: "森林树" }));
     await waitFor(() => expect(screen.getByTestId("mock-stage-3d").getAttribute("data-part-count")).toBe("1"));
 
     fireEvent.click(screen.getByRole("button", { name: "+ 部件" }));
@@ -316,17 +305,7 @@ describe("CreatorWorkbenchPane v0.10.8 (P1-06 manual overlay/autosave & P2-11 pl
     fireEvent.click(screen.getByRole("button", { name: /Bodyblock/ }));
     fireEvent.change(screen.getByLabelText("部件材质"), { target: { value: "Neon" } });
 
-    fireEvent.click(screen.getByRole("button", { name: "LOD4" }));
-    await waitFor(() => {
-      expect(captured.some((c) => c.url.includes("/tree/configure") && c.body?.lodLevel === 4)).toBe(true);
-    });
-    await waitFor(() => {
-      const stage = screen.getByTestId("mock-stage-3d");
-      expect(stage.getAttribute("data-part-count")).toBe("2");
-      expect(stage.getAttribute("data-part-names")).toBe("Bodyblock,Block");
-    });
-
-    // Base part override (Neon) and selection survive LOD4 regeneration
+    expect(screen.queryByText("LOD4")).toBeNull();
     expect((screen.getByLabelText("部件材质") as HTMLSelectElement).value).toBe("Neon");
 
     fireEvent.click(screen.getByRole("button", { name: "撤销" }));
@@ -335,7 +314,7 @@ describe("CreatorWorkbenchPane v0.10.8 (P1-06 manual overlay/autosave & P2-11 pl
     first.unmount();
     render(
       <CreatorWorkbenchPane
-        tab="workbench"
+        tab="workbench" draftRequest={{draftId:"tree-1"} as any}
         project="proj-p106-ov"
         session="sess-3-reloaded"
         pick={null}
@@ -347,7 +326,6 @@ describe("CreatorWorkbenchPane v0.10.8 (P1-06 manual overlay/autosave & P2-11 pl
         onClose={() => {}}
       />
     );
-    fireEvent.click(screen.getByRole("button", { name: "森林树" }));
     await waitFor(() => {
       const stage = screen.getByTestId("mock-stage-3d");
       expect(stage.getAttribute("data-part-count")).toBe("2");
@@ -358,7 +336,7 @@ describe("CreatorWorkbenchPane v0.10.8 (P1-06 manual overlay/autosave & P2-11 pl
   it("P1-06: auto-persists dirty edits via /versions/save before export", async () => {
     render(
       <CreatorWorkbenchPane
-        tab="workbench"
+        tab="workbench" draftRequest={{draftId:"tree-1"} as any}
         project="proj-p106-exp"
         session="sess-4"
         pick={null}
@@ -371,7 +349,6 @@ describe("CreatorWorkbenchPane v0.10.8 (P1-06 manual overlay/autosave & P2-11 pl
       />
     );
 
-    fireEvent.click(screen.getByRole("button", { name: "森林树" }));
     await waitFor(() => expect(screen.getByTestId("mock-stage-3d").getAttribute("data-part-count")).toBe("1"));
 
     fireEvent.click(screen.getByRole("button", { name: "+ 部件" }));
@@ -404,6 +381,8 @@ describe("CreatorWorkbenchPane v0.10.8 (P1-06 manual overlay/autosave & P2-11 pl
       />
     );
 
+    expect(screen.getByRole("button", { name: "预览撒点" }).hasAttribute("disabled")).toBe(true);
+    fireEvent.click(await screen.findByRole("button", { name: /RedMaple/, pressed: false }));
     fireEvent.click(screen.getByRole("button", { name: "预览撒点" }));
     await waitFor(() => {
       expect(screen.getByRole("button", { name: "写入 Studio" }).hasAttribute("disabled")).toBe(false);
@@ -433,7 +412,7 @@ describe("CreatorWorkbenchPane v0.10.8 (P1-06 manual overlay/autosave & P2-11 pl
     // 1. Mount, load tree, add manual part -> debounced PUT syncs to server
     const first = render(
       <CreatorWorkbenchPane
-        tab="workbench"
+        tab="workbench" draftRequest={{draftId:"tree-1"} as any}
         project="proj-p2-srv"
         session="sess-srv-1"
         pick={null}
@@ -445,7 +424,6 @@ describe("CreatorWorkbenchPane v0.10.8 (P1-06 manual overlay/autosave & P2-11 pl
         onClose={() => {}}
       />
     );
-    fireEvent.click(screen.getByRole("button", { name: "森林树" }));
     await waitFor(() => expect(screen.getByTestId("mock-stage-3d").getAttribute("data-part-count")).toBe("1"));
 
     fireEvent.click(screen.getByRole("button", { name: "+ 部件" }));
@@ -459,9 +437,10 @@ describe("CreatorWorkbenchPane v0.10.8 (P1-06 manual overlay/autosave & P2-11 pl
     window.localStorage.clear();
 
     // 3. Remount & reload same tree -> overlay MUST come back from GET /manual-overlay!
+    captured.length = 0;
     render(
       <CreatorWorkbenchPane
-        tab="workbench"
+        tab="workbench" draftRequest={{draftId:"tree-1"} as any}
         project="proj-p2-srv"
         session="sess-srv-2"
         pick={null}
@@ -473,8 +452,6 @@ describe("CreatorWorkbenchPane v0.10.8 (P1-06 manual overlay/autosave & P2-11 pl
         onClose={() => {}}
       />
     );
-    captured.length = 0;
-    fireEvent.click(screen.getByRole("button", { name: "森林树" }));
 
     await waitFor(() => {
       expect(captured.some((c) => c.url.includes("/api/workbench/assets/tree-1/manual-overlay") && c.method === "GET")).toBe(true);

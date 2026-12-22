@@ -18,6 +18,7 @@ import {
   Square,
   X,
 } from "lucide-react";
+import { canUndoReceipt, chatResult, type ChatResult } from "./runtimeChat";
 import { api, CancelableOp, getAuthHeaders, isAbortError, withWsAuthToken } from "./api";
 import type { DreamcraftDragItem } from "./dragBridge";
 const BoardCanvasPane = lazy(() => import("./components/BoardCanvasPane").then((m) => ({ default: m.BoardCanvasPane })));
@@ -334,15 +335,24 @@ export default function App() {
     domainLocked?: boolean;
   } | null>(null);
   const [liveGate, setLiveGate] = useState<{ status: string; kind: string; detail: string } | null>(null);
-  const [activeDeliverable, setActiveDeliverable] = useState<TurnDeliverable | null>(null);
-  const activeDeliverableRef = useRef<TurnDeliverable | null>(null);
-  activeDeliverableRef.current = activeDeliverable;
+  const [modelChat, setModelChat] = useState(false);
+  const [modelCanvasOnly, setModelCanvasOnly] = useState(false);
+  const liveBuild = useRef<{ turnId: string; revision: string; step: number } | null>(null);
+  useEffect(() => {
+    setModelChat(!!creatorTab && (creatorTab === "map" || STAGE_TABS.includes(creatorTab)));
+    if (creatorTab !== "workbench") setModelCanvasOnly(false);
+  }, [creatorTab]);
+  const [draftRequest, setDraftRequest] = useState<TurnDeliverable | null>(null);
+  const lastDelivery = useRef<string>("");
+
   const [liveCritic, setLiveCritic] = useState<{ skipped?: boolean; score?: number; pass?: boolean; summary?: string } | null>(null);
   const [liveSteers, setLiveSteers] = useState<string[]>([]);
-  const [liveIntentResolution, setLiveIntentResolution] = useState<IntentResolution | null>(null);
+  const [liveIntentResolution, setLiveIntentResolution] = useState<Partial<IntentResolution> | null>(null);
   const [voiceIntentResolution, setVoiceIntentResolution] = useState<IntentResolution | null>(null);
   const [workflowRefreshTick, setWorkflowRefreshTick] = useState(0);
-  const [queuedPrompts, setQueuedPrompts] = useState<string[]>([]);
+  const [queuedPrompts, setQueuedPrompts] = useState<Array<{
+    text: string; sessionId: string; projectId: string; send: () => Promise<void>;
+  }>>([]);
 
   const [workers, setWorkers] = useState<WorkerTask[]>([]);
   const [needsYouCount, setNeedsYouCount] = useState(0);
@@ -371,6 +381,8 @@ export default function App() {
   });
 
   const wsRef = useRef<WebSocket | null>(null);
+  const currentRequest = useRef<string | null>(null);
+  const pendingUndo = useRef(new Set<string>());
   const chatHttpOpRef = useRef<CancelableOp | null>(null);
   const [wsReconnectTick, setWsReconnectTick] = useState(0);
   const toastTimerRef = useRef<number | null>(null);
@@ -516,7 +528,7 @@ export default function App() {
             showToast(String(ev.text));
           } else if (ev.type === "session_updated" && ev.sessionId) {
             if (ev.sessionId === activeSessionRef.current?.id) {
-              api.listMessages(ev.sessionId).then((r) => setMessages(r.messages || [])).catch(() => {});
+              refreshChatHistory(ev.sessionId);
             }
           } else if (ev.type === "mcp_approval_request") {
             if (ev.gateway) setMcpGatewayStatus(ev.gateway);
@@ -611,7 +623,21 @@ export default function App() {
     setRightTab("spatial");
     if (rightPaneCollapsed) setRightCollapsedSmooth(false);
     if (!creatorTab) setCreatorPick(null);
+    if (tab === "workbench") {
+      setModelCanvasOnly(false);
+      setModelChat(true);
+      setRightTab("canvas");
+    }
     setCreatorTab(tab);
+  };
+
+  const openChatDraft = (d: TurnDeliverable) => {
+    if (!d.draftId || d.status !== "ready" || (d.sessionId && d.sessionId !== activeSessionIdRef.current)) return;
+    setCreatorPick(null);
+    setCreatorSplitLive(false);
+    setModelChat(true);
+    setDraftRequest({ ...d });
+    setCreatorTab("workbench");
   };
 
   const dismissNavigationOverlays = (keepWorkbench = false) => {
@@ -739,7 +765,7 @@ export default function App() {
         target[1](next);
         return { ok: true, panel, open: next };
       }
-      if (a === "agent.stage_snapshot" || a === "agent.stage_apply") {
+      if (a === "agent.stage_snapshot" || a === "agent.stage_apply" || a === "agent.bind_draft" || a === "agent.restore_build") {
         if (cmd.source !== "editor_agent" || showSettings || showEvolutionConsole) {
           return { ok: false, error: "请先切到目标工作台画面。" };
         }
@@ -754,7 +780,7 @@ export default function App() {
       }
       if (a === "ui.workbench_action") {
         const act = String(pl.action || "");
-        if (!viewActions.has(act) || (act === "model_add_part" && Array.isArray(pl.parts))) return { ok: false, error: "内容修改只能交给后台 Agent。" };
+        if (!viewActions.has(act)) return { ok: false, error: "内容修改只能交给后台 Agent。" };
         if (act === "split_live") {
           const on = typeof pl.value === "boolean" ? pl.value : !creatorSplitLive;
           setCreatorSplitLive(on);
@@ -762,8 +788,7 @@ export default function App() {
           return { ok: true, action: act, value: on };
         }
         // Auto-open appropriate editor tab if needed
-        if (act === "load_studio_target") showCreator("workbench");
-        else if ((act.startsWith("model_") || act === "gizmo") && creatorTab !== "workbench") showCreator("workbench");
+        if ((act.startsWith("model_") || act === "gizmo") && creatorTab !== "workbench") showCreator("workbench");
         else if (act.startsWith("vfx_") && creatorTab !== "vfx") showCreator("vfx");
         else if (act === "entity_jump" && creatorTab !== "entity") showCreator("entity");
         else if (!creatorTab) showCreator("workbench");
@@ -946,6 +971,12 @@ export default function App() {
     }
   };
   const activeSessionIdRef = useRef<string>(activeSession?.id || "");
+  useEffect(() => {
+    setDraftRequest(null);
+    setModelChat(!!creatorTab && (creatorTab === "map" || STAGE_TABS.includes(creatorTab)));
+    liveBuild.current = null;
+    lastDelivery.current = "";
+  }, [activeSession?.id, activeProjectId]);
   activeSessionIdRef.current = activeSession?.id || "";
   useEffect(() => {
     setCreatorPick(null);
@@ -1389,11 +1420,14 @@ export default function App() {
     if (!sending && queuedPrompts.length > 0 && activeSession && config) {
       const [nextPrompt, ...rest] = queuedPrompts;
       setQueuedPrompts(rest);
-      dispatchTurn(nextPrompt, [], []);
+      if (nextPrompt.sessionId === activeSession.id && nextPrompt.projectId === activeProjectId) {
+        void nextPrompt.send();
+      }
     }
   }, [sending, queuedPrompts.length, activeSession?.id]);
 
   const resetLiveState = () => {
+    currentRequest.current = null;
     tokenBufRef.current = "";
     if (tokenRafRef.current !== null) {
       window.clearTimeout(tokenRafRef.current);
@@ -1417,29 +1451,79 @@ export default function App() {
     setLiveSteers([]);
   };
 
+  const historyVersion = useRef(0);
+  const refreshChatHistory = (sessionId: string) => {
+    const version = ++historyVersion.current;
+    api.listMessages(sessionId).then(({ messages = [] }) => {
+      if (version !== historyVersion.current || sessionId !== activeSessionIdRef.current) return;
+      setMessages(prev => {
+        // History can lag the terminal event or omit an unsuccessful assistant reply.
+        const local = new Map(prev.filter(m => m.session_id === sessionId).map(m => [m.id, m]));
+        const merged = messages.map(m => {
+          const prior = local.get(m.id);
+          local.delete(m.id);
+          if (!prior?.meta?.workflow && !prior?.meta?.operationReceipt) return m;
+          return { ...m, meta: { ...m.meta, ...prior.meta } };
+        });
+        for (const m of local.values()) {
+          if (m.role === "assistant" && (m.meta?.workflow || m.meta?.operationReceipt)) merged.push(m);
+          if (m.id.startsWith("local_") && (sendingRef.current || !messages.some(item =>
+            item.role === "user" && item.content === m.content))) merged.push(m);
+        }
+        return merged;
+      });
+    }).catch(() => {});
+  };
+
   // Load messages & reset live state ONLY when activeSession changes (NOT on every WS reconnect tick!)
   useEffect(() => {
     if (!activeSession) return;
-    let cancelled = false;
     const sessId = activeSession.id;
     chatHttpOpRef.current?.cancel();
     chatHttpOpRef.current = null;
     wsBackoffRef.current = 1500;
     setLiveIntentResolution(null);
     resetLiveState();
-    api.listMessages(sessId).then((res) => {
-      if (!cancelled) setMessages(res.messages || []);
-    }).catch(() => {});
-    return () => {
-      cancelled = true;
-    };
+    refreshChatHistory(sessId);
   }, [activeSession?.id]);
+
+  // WS ready, final message and HTTP fallback share one delivery per turn.
+  const presentDelivery = (d: TurnDeliverable | undefined, sessId: string, pid: string) => {
+    if (!d || d.status !== "ready" || sessId !== activeSessionIdRef.current ||
+        pid !== activeProjectIdRef.current || (d.sessionId && d.sessionId !== sessId)) return;
+    if (d.turnId && lastDelivery.current === d.turnId) return;
+    lastDelivery.current = d.turnId || "";
+    const primary = d.primaryAsset || "";
+    if (d.draftId && d.targetPanel === "modeling_editor") {
+      const build = liveBuild.current;
+      if (build && build.turnId === d.turnId) {
+        liveBuild.current = null;
+        if (d.previewBound) return;
+        const bound = editorAgent.current?.("agent.bind_draft", {
+          editor: "workbench", jobId: d.turnId, revision: build.revision,
+          draftId: d.draftId, versionId: d.draftVersionId,
+        });
+        if (bound) void bound.then(r => { if (!r.ok) showToast(r.error || "模型已另存为草稿"); });
+        else showToast("模型已另存为草稿");
+        return;
+      }
+      openChatDraft(d);
+    } else if (/\.(glb|gltf)$/i.test(primary)) {
+      const cur = active3dModelPathRef.current;
+      if (!cur || cur === primary || d.targetPanel === "modeling_editor") {
+        setActive3dModelPath(primary);
+        setModelReloadTick(t => t + 1);
+        setRightTab("canvas");
+        if (rightPaneCollapsed) setRightCollapsedSmooth(false);
+      }
+      refreshModels(pid);
+    }
+  };
 
   useEffect(() => {
     if (!activeSession) return;
     let cancelled = false;
     const sessId = activeSession.id;
-    const resetLive = resetLiveState;
 
     if (wsRef.current) {
       wsRef.current.close();
@@ -1449,16 +1533,75 @@ export default function App() {
     const ws = new WebSocket(withWsAuthToken(`${proto}//${location.host}/ws/chat/${sessId}`));
     ws.onopen = () => {
       wsBackoffRef.current = 1500;
+      if (wsReconnectTick && !sendingRef.current) refreshChatHistory(sessId);
     };
     ws.onmessage = (ev) => {
       if (cancelled) return;
       try {
         const data = JSON.parse(ev.data);
         const curPid = activeProjectIdRef.current;
-        if (data.type === "intent_resolution" && data.resolution) {
+        const eventRequest = data.request_id || data.requestId;
+        if (sessId !== activeSessionIdRef.current) return;
+        if (data.type !== "model_frame" && ((eventRequest && eventRequest !== currentRequest.current)
+            || (data.projectId && data.projectId !== curPid) || (data.sessionId && data.sessionId !== sessId))) return;
+        if (data.type === "model_frame" && data.frameId) {
+          const request = currentRequest.current;
+          const turnId = data.turnId || data.runId;
+          const current = () => !cancelled && ws.readyState === WebSocket.OPEN &&
+            request && currentRequest.current === request && (!eventRequest || request === eventRequest) &&
+            data.projectId === activeProjectIdRef.current && data.sessionId === activeSessionIdRef.current;
+          const acknowledge = (ok: boolean, error?: string) => {
+            if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({
+              type: "model_frame_ack", frameId: data.frameId, request_id: eventRequest || request,
+              runId: data.runId, turnId, step: data.step, seq: data.seq, draftId: data.draftId,
+              revision: ok ? liveBuild.current?.revision : undefined, ok, error,
+            }));
+          };
+          void (async () => {
+            if (!current() || !turnId) throw Error("工程、会话或任务已切换。");
+            if (data.step === 0) {
+              if (liveBuild.current && liveBuild.current.turnId === turnId && liveBuild.current.step > 0) throw Error("收到过期的画布帧。");
+              setCreatorTab("workbench");
+              setCreatorSplitLive(false);
+              setDrawerTab(null);
+              setRightTab("canvas");
+              setModelChat(true);
+              setMaximizeWorkbench(false);
+              const deadline = performance.now() + 5500;
+              while (current() && performance.now() < deadline) {
+                const snap = await editorAgent.current?.("agent.stage_snapshot", {editor: "workbench"});
+                if (snap?.ok && current() && snap.project === curPid && snap.session === sessId) {
+                  if (data.baseRevision && data.baseRevision !== snap.revision) throw Error("模型已更改，请重新发送。");
+                  if (!data.editing && snap.dirty) throw Error("请先保存当前模型。");
+                  liveBuild.current = { turnId, revision: snap.revision, step: 0 };
+                  acknowledge(true);
+                  return;
+                }
+                if (snap && !snap.loading && !snap.ok) throw Error(snap.error);
+                await new Promise(resolve => setTimeout(resolve, 40));
+              }
+              throw Error("建模画布未就绪，请重新打开工作台。");
+            }
+            const build = liveBuild.current;
+            if (!build || build.turnId !== turnId || data.step !== build.step + 1) throw Error("建模任务已切换。");
+            const result = await editorAgent.current?.("agent.stage_apply", {
+              editor: "workbench", revision: build.revision, jobId: build.turnId,
+              parts: data.parts, editing: data.editing, beginBuild: data.step === 1,
+              buildTitle: data.title, label: data.label,
+            });
+            if (!current() || liveBuild.current !== build || !result?.ok || !result.revision || result.project !== curPid || result.session !== sessId ||
+                JSON.stringify(result.parts) !== JSON.stringify(data.parts)) {
+              throw Error(result?.error || "画布已更改或未确认，已停止生成。");
+            }
+            build.revision = result.revision;
+            build.step = data.step;
+            acknowledge(true);
+          })().catch(e => acknowledge(false, String(e.message)));
+        } else if (data.type === "intent_resolution" && data.resolution) {
           setLiveIntentResolution(data.resolution as IntentResolution);
-        } else if (data.type === "status") {
-          setLiveStatus(data.text || "");
+        } else if (data.type === "status" || data.type === "progress") {
+          const progress = data.text || data.message || data.summary || data.stage || data.phase;
+          if (typeof progress === "string" && progress) setLiveStatus(progress);
         } else if (data.type === "thinking") {
           if (data.delta) {
             thinkingBufRef.current += String(data.delta);
@@ -1553,6 +1696,7 @@ export default function App() {
             refreshModels(curPid);
           }
         } else if (data.type === "workflow_route") {
+          setLiveStatus(data.reason || "工作流已选择，正在准备执行…");
           setLiveRoute({
             requested: data.requested || "auto",
             resolved: data.resolved || "fast",
@@ -1627,74 +1771,9 @@ export default function App() {
             steps: data.builds.steps || prev.steps,
           }));
         } else if (data.type === "deliverable_ready" && data.deliverable) {
-          const deliv = data.deliverable as TurnDeliverable;
-          setActiveDeliverable(deliv);
-          if (deliv.status === "ready") {
-            const primary = String(deliv.primaryAsset || "");
-            const isGlb = /\.(glb|gltf)$/i.test(primary);
-            if (isGlb) {
-              const curPath = active3dModelPathRef.current;
-              const shouldAutoShow = !curPath || curPath === primary || deliv.targetPanel === "modeling_editor";
-              if (shouldAutoShow) {
-                setActive3dModelPath(primary);
-                setModelReloadTick((t) => t + 1);
-                setRightTab("canvas");
-                if (rightPaneCollapsed) setRightCollapsedSmooth(false);
-              }
-              refreshModels(curPid);
-            } else if (deliv.draftId && deliv.targetPanel === "modeling_editor") {
-              setCreatorTab("workbench");
-            }
-          }
-        } else if (data.type === "done") {
-          // Commit finished assistant message synchronously BEFORE resetLive so the reply never blank-flashes!
-          if (data.intentResolution || data.operationReceipt) {
-            setLiveIntentResolution((prev) => {
-              const base = (data.intentResolution || prev || null) as IntentResolution | null;
-              if (!base) return null;
-              const nextReceipt = (data.operationReceipt ?? data.intentResolution?.operationReceipt ?? null) as OperationReceipt | null;
-              return {
-                ...base,
-                operationReceipt: nextReceipt,
-              };
-            });
-          } else {
-            // Legacy/unknown done payload without an operationReceipt must never stay undoable
-            setLiveIntentResolution((prev) => (prev ? { ...prev, operationReceipt: null } : prev));
-          }
-          if (data.message && data.message.id) {
-            const msgDeliverable = (data.deliverable || data.message?.meta?.deliverable) as TurnDeliverable | undefined;
-            const mergedMeta = msgDeliverable
-              ? { ...(data.message.meta || {}), deliverable: msgDeliverable }
-              : data.message.meta;
-            const baseMsg = mergedMeta ? { ...data.message, meta: mergedMeta } : data.message;
-            const doneMsg: ChatMessage = data.snapshot
-              ? { ...baseMsg, snapshot: data.snapshot }
-              : baseMsg;
-            setMessages((prev) => {
-              const filtered = prev.filter((m) => m.id !== doneMsg.id);
-              return [...filtered, doneMsg];
-            });
-            if (msgDeliverable && msgDeliverable.status === "ready") {
-              setActiveDeliverable(msgDeliverable);
-              const primary = String(msgDeliverable.primaryAsset || "");
-              if (/\.(glb|gltf)$/i.test(primary)) {
-                const curPath = active3dModelPathRef.current;
-                if (!curPath || curPath === primary || msgDeliverable.targetPanel === "modeling_editor") {
-                  setActive3dModelPath(primary);
-                  setModelReloadTick((t) => t + 1);
-                  setRightTab("canvas");
-                  if (rightPaneCollapsed) setRightCollapsedSmooth(false);
-                }
-                refreshModels(curPid);
-              }
-            }
-          }
-          resetLive();
-          setWorkflowRefreshTick((n) => n + 1);
-          api.listMessages(sessId).then((res) => {
-            if (!cancelled) setMessages(res.messages || []);
-          }).catch(() => {});
+          presentDelivery(data.deliverable, sessId, curPid);
+        } else if (["done", "partial", "unknown", "cancelled", "error"].includes(data.type)) {
+          finishChat(data, sessId, curPid);
           api.listSessions(curPid).then((r) => {
             if (cancelled) return;
             const list = r.sessions || [];
@@ -1736,53 +1815,6 @@ export default function App() {
               navigateWorkbench("spatial");
             }
           }
-        } else if (data.type === "cancelled") {
-          resetLive();
-          setLiveIntentResolution((prev) => {
-            if (!prev) return null;
-            const rec = (data.operationReceipt as OperationReceipt | undefined) ?? {
-              operationId: prev.operationReceipt?.operationId || "",
-              turnId: prev.operationReceipt?.turnId || "",
-              projectId: activeProjectIdRef.current || "",
-              sessionId: sessId,
-              status: "cancelled",
-              mutated: false,
-              checkpointId: null,
-              undoToken: null,
-              undoKind: "none",
-            };
-            return { ...prev, pendingOperationId: null, operationReceipt: rec };
-          });
-          showToast("已立即终止本轮生成与子进程");
-        } else if (data.type === "error") {
-          resetLive();
-          setLiveIntentResolution((prev) => {
-            if (!prev) return null;
-            const rec = (data.operationReceipt as OperationReceipt | undefined) ?? {
-              operationId: prev.operationReceipt?.operationId || "",
-              turnId: prev.operationReceipt?.turnId || "",
-              projectId: activeProjectIdRef.current || "",
-              sessionId: sessId,
-              status: "failed",
-              mutated: false,
-              checkpointId: null,
-              undoToken: null,
-              undoKind: "none",
-            };
-            return { ...prev, pendingOperationId: null, operationReceipt: rec };
-          });
-          setMessages((prev) => [
-            ...prev,
-            {
-              id: `err_${Date.now()}`,
-              session_id: sessId,
-              role: "assistant",
-              content: `执行出错：${data.error}`,
-              tool_events: [],
-              pick_ids: [],
-              created_at: new Date().toISOString(),
-            },
-          ]);
         }
       } catch {}
     };
@@ -1792,13 +1824,9 @@ export default function App() {
     let reconnectTimer: number | null = null;
     ws.onclose = () => {
       if (!cancelled) {
-        const httpActive = Boolean(chatHttpOpRef.current);
-        const wasSending = sendingRef.current && !httpActive;
-        if (!httpActive) {
-          sendingRef.current = false;
-          setSending(false);
+        if (sendingRef.current && !chatHttpOpRef.current) {
+          finishChat({ type: "unknown", reply: "连接已断开，执行结果未知。请先核对已发出的修改。" }, sessId, activeProjectIdRef.current);
         }
-        if (wasSending) showToast("与本地服务连接短暂断开，正在自动重连…");
         const delay = wsBackoffRef.current;
         wsBackoffRef.current = Math.min(15000, Math.round(delay * 1.8));
         const scheduleReconnect = () => {
@@ -1834,140 +1862,152 @@ export default function App() {
     };
   }, [activeSession?.id, wsReconnectTick]);
 
+  const finishChat = (data: ChatResult, sessionId: string, projectId: string) => {
+    if (sessionId !== activeSessionIdRef.current || projectId !== activeProjectIdRef.current) return;
+    const { message, receipt, deliverable } = chatResult(data, sessionId);
+    const status = message?.meta?.workflow?.status;
+    setLiveIntentResolution(prev => {
+      const base = data.intentResolution || prev;
+      if (!receipt) return base ? { ...base, operationReceipt: null } : null;
+      if (!base || receipt.undoKind === "runtime") return { strategy: "runtime", operationReceipt: receipt };
+      return { ...base, operationReceipt: receipt, pendingOperationId: receipt.pendingOperationId ?? null };
+    });
+    if (message) setMessages(prev => [...prev.filter(m => m.id !== message.id), message]);
+    presentDelivery(deliverable, sessionId, projectId);
+    if (liveBuild.current?.step && !deliverable) showToast("画布保留未保存的预览。");
+    liveBuild.current = null;
+    resetLiveState();
+    if (status === "unknown" || receipt?.status === "unknown") setQueuedPrompts([]);
+    setWorkflowRefreshTick(n => n + 1);
+    refreshChatHistory(sessionId);
+  };
+
+  const sendChat = async (payload: { request_id: string; project_id: string; session_id: string; message: string }) => {
+    const { session_id: sessionId, project_id: projectId, request_id: requestId } = payload;
+    currentRequest.current = requestId;
+    const ws = wsRef.current;
+    if (ws?.readyState === WebSocket.OPEN) {
+      try {
+        ws.send(JSON.stringify({ ...payload, model_frames: true }));
+      } catch {
+        finishChat({ type: "unknown", reply: "发送中断，请核对任务状态。" }, sessionId, projectId);
+      }
+      return;
+    }
+    const op = new CancelableOp("对话执行");
+    chatHttpOpRef.current = op;
+    const { signal, opId } = op.control;
+    try {
+      const resp = await fetch("/api/chat/turn", {
+        method: "POST",
+        headers: getAuthHeaders({ "Content-Type": "application/json", "X-Dreamcraft-Op-Id": opId! }),
+        signal, body: JSON.stringify(payload),
+      });
+      const result: ChatResult = await resp.json().catch(() => ({}));
+      if (op.cancelled || currentRequest.current !== requestId) return;
+      if (!resp.ok || !result) {
+        finishChat({ ...result, ok: false, type: resp.status === 499 ? "cancelled" : "error",
+          detail: result?.detail || `HTTP ${resp.status}` }, sessionId, projectId);
+        return;
+      }
+      finishChat(result, sessionId, projectId);
+      if (result.snapshot) {
+        const snapshot = result.snapshot;
+        setSnapshots(prev => [snapshot, ...prev.filter(s => s.id !== snapshot.id)]);
+        setActiveSnapshot(snapshot);
+      }
+    } catch (e) {
+      if (!op.cancelled && currentRequest.current === requestId) {
+        finishChat({ type: "unknown", reply: "未能确认执行结果，请先核对修改。" + String(e) }, sessionId, projectId);
+      }
+    } finally {
+      op.finish();
+      if (chatHttpOpRef.current === op) chatHttpOpRef.current = null;
+    }
+  };
+
   const dispatchTurn = async (
     text: string,
     picksOverride?: AttachedPickDraft[],
     filesOverride?: string[],
     featureBuild?: { action: "plan_and_run" | "resume" | "run_step"; goal?: string; stepId?: string; mode?: "append" | "replace_pending" }
   ) => {
-    if (!activeSession || !config) return;
+    if (!activeSession || !config || activeSession.project_id !== activeProjectId) {
+      showToast("请先选择当前工程的会话");
+      return;
+    }
+    const sessionId = activeSession.id;
+    const projectId = activeProjectId;
+    const requestId = crypto.randomUUID();
+    const picks = picksOverride ?? attachedPicks;
+    const files = filesOverride ?? mentionedFiles;
+    const pickIds = picks.map(p => p.pick.id);
+    const focusedPartPaths = picks.flatMap(p => p.focusedPartPaths);
+    const needsModel = creatorTab && (creatorTab === "map" || STAGE_TABS.includes(creatorTab)) && agentMode === "agent";
+    const snapshot = needsModel
+      ? editorAgent.current?.("agent.stage_snapshot", { editor: creatorTab }).catch(() => undefined)
+      : undefined;
+    if (!picksOverride) setAttachedPicks([]);
+    if (!filesOverride) setMentionedFiles([]);
+
+    // Capture the original selection, model and editor revision even for queued turns.
+    const send = async () => {
+      currentRequest.current = requestId;
+      sendingRef.current = true;
+      setSending(true);
+      setLiveStatus(needsModel ? "正在读取当前画布…" : "正在发送请求…");
+      setLiveIntentResolution(null);
+      if (maximizeWorkbench) setMaximizeWorkbench(false);
+      liveBuild.current = null;
+      const optimistic: ChatMessage = {
+        id: "local_" + requestId, session_id: sessionId, role: "user", content: text,
+        tool_events: [], pick_ids: pickIds, picks: picks.map(p => p.pick),
+        meta: { focusedPartPaths, mentionedFiles: files },
+        created_at: new Date().toISOString(),
+      };
+      setMessages(prev => [...prev, optimistic]);
+      const modelContext = await snapshot;
+      if (sessionId !== activeSessionIdRef.current || projectId !== activeProjectIdRef.current ||
+          currentRequest.current !== requestId) return;
+      if (needsModel && (!modelContext?.ok || modelContext.project !== projectId || modelContext.session !== sessionId)) {
+        resetLiveState();
+        showToast(modelContext?.error || "工作台尚未就绪或目标已切换，请核对后重试。");
+        return;
+      }
+      setLiveStatus("已发送，等待后台响应…");
+      const payload = {
+        request_id: requestId,
+        session_id: sessionId,
+        project_id: projectId,
+        model_context: modelContext,
+        message: text,
+        pick_ids: pickIds,
+        focused_part_paths: focusedPartPaths,
+        mentioned_files: files,
+        mode: agentMode,
+        speed: featureBuild ? "continuous" : workflowSpeed,
+        workflow_domain: workflowDomain,
+        feature_build: featureBuild,
+        provider: config.engine.provider,
+        model: config.engine.model || "",
+        effort: config.engine.effort || "high",
+      };
+      await sendChat(payload);
+    };
     if (sendingRef.current) {
-      setQueuedPrompts((prev) => [...prev, text]);
+      setQueuedPrompts(prev => [...prev, { text, sessionId, projectId, send }]);
       showToast("当前任务执行中，已加入待发送队列");
       return;
     }
-    sendingRef.current = true;
-    const usePicks = picksOverride ?? attachedPicks;
-    const useFiles = filesOverride ?? mentionedFiles;
-    const pickIds = usePicks.map((p) => p.pick.id);
-    const focusedPartPaths = usePicks.flatMap((p) => p.focusedPartPaths);
-
-    const optimistic: ChatMessage = {
-      id: `local_${Date.now()}`,
-      session_id: activeSession.id,
-      role: "user",
-      content: text,
-      tool_events: [],
-      pick_ids: pickIds,
-      picks: usePicks.map((a) => a.pick),
-      meta:
-        focusedPartPaths.length > 0 || useFiles.length > 0
-          ? {
-              ...(focusedPartPaths.length > 0 ? { focusedPartPaths } : {}),
-              ...(useFiles.length > 0 ? { mentionedFiles: useFiles } : {}),
-            }
-          : undefined,
-      created_at: new Date().toISOString(),
-    };
-    setMessages((prev) => [...prev, optimistic]);
-    if (!picksOverride) setAttachedPicks([]);
-    if (!filesOverride) setMentionedFiles([]);
-    setSending(true);
-    setLiveStatus(
-      workflowSpeed === "continuous"
-        ? "启动持续多阶段流程…"
-        : workflowSpeed === "auto"
-        ? "自动评估任务复杂度…"
-        : "连接模型引擎…"
-    );
-    setLiveText("");
-    setLiveTools([]);
-    setLiveStages([]);
-    setLiveRoute(null);
-    setLiveGate(null);
-    setLiveCritic(null);
-    setLiveSteers([]);
-    setLiveIntentResolution(null);
-    if (maximizeWorkbench) setMaximizeWorkbench(false);
-
-    const payload = {
-      message: text,
-      pick_ids: pickIds,
-      focused_part_paths: focusedPartPaths,
-      mentioned_files: useFiles,
-      mode: agentMode,
-      speed: featureBuild ? "continuous" : workflowSpeed,
-      workflow_domain: workflowDomain,
-      feature_build: featureBuild || undefined,
-      provider: config.engine.provider,
-      model: config.engine.model || "",
-      effort: config.engine.effort || "high",
-    };
-
-    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-      wsRef.current.send(JSON.stringify(payload));
-    } else {
-      const reqSessionId = activeSession.id;
-      const reqProjectId = activeProjectId;
-      chatHttpOpRef.current?.cancel();
-      const op = new CancelableOp("对话执行");
-      chatHttpOpRef.current = op;
-      try {
-        const resp = await fetch("/api/chat/turn", {
-          method: "POST",
-          headers: getAuthHeaders({
-            "Content-Type": "application/json",
-            "X-Dreamcraft-Op-Id": op.id,
-          }),
-          signal: op.signal,
-          body: JSON.stringify({ session_id: reqSessionId, ...payload }),
-        });
-        if (resp.status === 499) return;
-        const res = await resp.json().catch(() => ({}));
-        if (!resp.ok) {
-          throw new Error(res?.detail || `HTTP ${resp.status}`);
-        }
-        if (op.cancelled) return;
-        if (res.intentResolution || res.operationReceipt) {
-          setLiveIntentResolution((prev) => {
-            const base = (res.intentResolution || prev || null) as IntentResolution | null;
-            if (!base) return null;
-            const nextReceipt = (res.operationReceipt ?? res.intentResolution?.operationReceipt ?? null) as OperationReceipt | null;
-            return { ...base, operationReceipt: nextReceipt };
-          });
-        }
-        if (res.snapshot && activeProjectIdRef.current === reqProjectId) {
-          setSnapshots((prev) => [res.snapshot, ...prev.filter((s) => s.id !== res.snapshot.id)]);
-          setActiveSnapshot(res.snapshot);
-        }
-        if (activeSessionIdRef.current === reqSessionId) {
-          const refreshed = await api.listMessages(reqSessionId);
-          if (activeSessionIdRef.current === reqSessionId) {
-            setMessages(refreshed.messages || []);
-          }
-        }
-      } catch (e: any) {
-        if (op.cancelled || isAbortError(e)) return;
-        if (activeSessionIdRef.current === reqSessionId) {
-          showToast(`发送失败：${e?.message || String(e)}`);
-        }
-      } finally {
-        if (chatHttpOpRef.current === op) chatHttpOpRef.current = null;
-        if (activeSessionIdRef.current === reqSessionId) {
-          sendingRef.current = false;
-          setSending(false);
-          setLiveStatus("");
-        }
-      }
-    }
+    await send();
   };
 
   const executeReceiptUndo = async (
-    resolution: IntentResolution | null | undefined,
+    resolution: Partial<IntentResolution> | null | undefined,
     receiptArg?: OperationReceipt | null
   ) => {
     const receipt = receiptArg ?? resolution?.operationReceipt ?? null;
-    if (!receipt || receipt.status !== "committed" || receipt.mutated !== true) {
+    if (!receipt || !canUndoReceipt(receipt)) {
       showToast("本轮尚未产生可撤回的已提交修改");
       return;
     }
@@ -1983,6 +2023,56 @@ export default function App() {
     const hasToken = Boolean(String(receipt.undoToken || "").trim());
     if (!cpId && !hasToken) {
       showToast("本轮缺少绑定撤回句柄，无法执行一键撤回");
+      return;
+    }
+    if (receipt.undoKind === "runtime") {
+      const { projectId, sessionId, undoToken } = receipt;
+      if (!undoToken || projectId !== activeProjectIdRef.current || sessionId !== activeSessionIdRef.current) {
+        showToast("工程、会话或撤回凭据不匹配，已阻止撤回");
+        return;
+      }
+      if (pendingUndo.current.has(undoToken)) return;
+      pendingUndo.current.add(undoToken);
+      try {
+        const result = await api.undoRuntime({ sessionId, projectId, undoToken });
+        if (result.ok !== true) {
+          showToast(result.error || result.summary || "撤回未确认，请核对现场");
+          return;
+        }
+        setLiveIntentResolution(prev => prev?.operationReceipt?.undoToken === undoToken ? null : prev);
+        setVoiceIntentResolution(prev => prev?.operationReceipt?.undoToken === undoToken ? null : prev);
+        if (sessionId === activeSessionIdRef.current && projectId === activeProjectIdRef.current) {
+          refreshWorkspaceAfterRestore();
+          setMessages(prev => prev.map(m => m.meta?.operationReceipt?.undoToken === undoToken
+            ? { ...m, meta: { ...m.meta, operationReceipt: { ...m.meta.operationReceipt, status: "undone", undoToken: null } } }
+            : m));
+        }
+        showToast(result.summary || "已撤回本轮修改");
+      } catch (error) {
+        showToast("撤回未确认，请核对现场。" + String(error));
+      } finally {
+        pendingUndo.current.delete(undoToken);
+      }
+      return;
+    }
+    if (receipt.undoKind === "map_batch" && hasToken) {
+      const batchId = receipt.undoToken!;
+      if (!receipt.projectId || receipt.projectId !== activeProjectIdRef.current ||
+          !receipt.sessionId || receipt.sessionId !== activeSessionIdRef.current) {
+        showToast("当前项目或会话已切换，未撤销地图修改");
+        return;
+      }
+      try {
+        const result = await api.undoMapBatch(batchId, receipt.projectId);
+        if (!result.ok || result.batchId !== batchId || !["undone", "already_undone"].includes(result.status || "")) {
+          showToast(result.error || "地图撤销未确认，请检查现场");
+          return;
+        }
+        setLiveIntentResolution(prev => prev?.operationReceipt?.operationId === receipt.operationId ? null : prev);
+        showToast("已撤销并核对本批地图修改");
+      } catch (error) {
+        showToast(String(error));
+      }
       return;
     }
     if (cpId && receipt.undoKind !== "workbench_undo") {
@@ -2087,6 +2177,8 @@ export default function App() {
 
     const payload = {
       message: "",
+      request_id: crypto.randomUUID(),
+      session_id: reqSessionId,
       pending_operation_id: pendingOperationId,
       confirmation_decision: decision,
       project_id: reqProjectId,
@@ -2098,65 +2190,7 @@ export default function App() {
       effort: config?.engine.effort || "high",
     };
 
-    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-      wsRef.current.send(JSON.stringify(payload));
-    } else {
-      chatHttpOpRef.current?.cancel();
-      const op = new CancelableOp("确认继续执行");
-      chatHttpOpRef.current = op;
-      try {
-        const resp = await fetch("/api/chat/turn", {
-          method: "POST",
-          headers: getAuthHeaders({
-            "Content-Type": "application/json",
-            "X-Dreamcraft-Op-Id": op.id,
-          }),
-          signal: op.signal,
-          body: JSON.stringify({ session_id: reqSessionId, ...payload }),
-        });
-        if (resp.status === 499) return;
-        const res = await resp.json().catch(() => ({}));
-        if (!resp.ok) {
-          if (res?.operationReceipt) {
-            setLiveIntentResolution((prev) =>
-              prev ? { ...prev, pendingOperationId: null, operationReceipt: res.operationReceipt } : prev
-            );
-          }
-          throw new Error(res?.message || res?.detail || `HTTP ${resp.status}`);
-        }
-        if (op.cancelled) return;
-        if (res.intentResolution || res.operationReceipt) {
-          setLiveIntentResolution((prev) => {
-            const base = (res.intentResolution || prev || null) as IntentResolution | null;
-            if (!base) return null;
-            return {
-              ...base,
-              operationReceipt: res.operationReceipt ?? res.intentResolution?.operationReceipt ?? null,
-            };
-          });
-        }
-        if (res.snapshot && activeProjectIdRef.current === reqProjectId) {
-          setSnapshots((prev) => [res.snapshot, ...prev.filter((s) => s.id !== res.snapshot.id)]);
-          setActiveSnapshot(res.snapshot);
-        }
-        if (activeSessionIdRef.current === reqSessionId) {
-          const refreshed = await api.listMessages(reqSessionId);
-          if (activeSessionIdRef.current === reqSessionId) {
-            setMessages(refreshed.messages || []);
-          }
-        }
-      } catch (e: any) {
-        if (op.cancelled || isAbortError(e)) return;
-        showToast(`确认执行失败：${e?.message || String(e)}`);
-      } finally {
-        if (chatHttpOpRef.current === op) chatHttpOpRef.current = null;
-        if (activeSessionIdRef.current === reqSessionId) {
-          sendingRef.current = false;
-          setSending(false);
-          setLiveStatus("");
-        }
-      }
-    }
+    await sendChat(payload);
   };
 
   const buildDraftsFromMessage = (userMsg: ChatMessage): AttachedPickDraft[] => {
@@ -2228,29 +2262,29 @@ export default function App() {
   };
 
   const handleStopTurn = () => {
+    if (!activeSession || !sendingRef.current) return;
     if (chatHttpOpRef.current) {
       chatHttpOpRef.current.cancel();
       chatHttpOpRef.current = null;
-      setSending(false);
-      setLiveStatus("");
-      showToast("已手动停止当前对话任务");
+    } else if (wsRef.current?.readyState === WebSocket.OPEN) {
+      wsRef.current.send(JSON.stringify({ type: "cancel", request_id: currentRequest.current }));
+      setLiveStatus("已请求停止，等待后台核对已发出的修改…");
       return;
     }
-    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-      wsRef.current.send(JSON.stringify({ type: "cancel" }));
-    } else {
-      setSending(false);
-      setLiveStatus("");
-    }
+    finishChat({ type: "unknown", reply: "已停止等待，执行结果尚未确认，请核对已发出的修改。" },
+      activeSession.id, activeProjectId);
   };
 
   const handleSteerLive = async (text: string) => {
     if (!activeSession || !text.trim()) return;
-    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+    if (attachedPicks.length || mentionedFiles.length) return dispatchTurn(text);
+    const requestId = crypto.randomUUID();
+    if (!chatHttpOpRef.current && wsRef.current?.readyState === WebSocket.OPEN) {
       wsRef.current.send(
         JSON.stringify({
           type: "steer",
-          message: text.trim(),
+          request_id: requestId,
+          message: text,
           mode: agentMode,
           speed: workflowSpeed,
           provider: config?.engine.provider,
@@ -2261,8 +2295,8 @@ export default function App() {
       return;
     }
     try {
-      await api.steerSession(activeSession.id, text.trim());
-      setLiveSteers((prev) => [...prev, text.trim()]);
+      await api.steerSession(activeSession.id, text, requestId);
+      setLiveSteers((prev) => [...prev, text]);
       showToast("已发送实时插话纠偏");
     } catch (e: any) {
       showToast(`插话失败：${e?.message || String(e)}`);
@@ -3108,7 +3142,10 @@ export default function App() {
                   role="tab"
                   aria-selected={!drawerTab && rightTab === "spatial"}
                   className={`tb-rtab ${!drawerTab && rightTab === "spatial" ? "active" : ""}`}
-                  onClick={() => navigateWorkbench("spatial")}
+                  onClick={() => {
+                    if (creatorTab === "workbench") { setCreatorSplitLive(true); setCreatorLive(true); }
+                    navigateWorkbench("spatial");
+                  }}
                   title="Roblox Studio 实机视口与指哪改哪"
                 >
                   <Crosshair size={12} /> 实机
@@ -3121,6 +3158,11 @@ export default function App() {
                   onClick={() => {
                     setDrawerTab(null);
                     setRightTab("canvas");
+                    if (creatorTab === "workbench") {
+                      setCreatorSplitLive(false);
+                      setModelChat(true);
+                      setModelCanvasOnly(true);
+                    }
                   }}
                   title="无限设计画布、3D 资产与实时调参台"
                 >
@@ -3269,25 +3311,37 @@ export default function App() {
           />
         </div>
 
-        <div className={creatorTab ? `ide-workspace-split has-creator ${STAGE_TABS.includes(creatorTab) && !creatorSplitLive ? "has-creator-stage" : ""}` : "ide-workspace-split"} ref={splitWrapRef}>
+        <div className={creatorTab ? `ide-workspace-split has-creator ${modelChat && !creatorSplitLive ? "has-model-chat" : ""} ${STAGE_TABS.includes(creatorTab) && !creatorSplitLive ? "has-creator-stage" : ""}` : "ide-workspace-split"} ref={splitWrapRef}>
         {creatorTab && (
           <Suspense fallback={<aside className="gc-creator">正在打开创作工作台…</aside>}>
             <CreatorWorkbenchPane key={JSON.stringify([activeProjectId, activeSession?.id])}
               project={activeProjectId} session={activeSession?.id} pick={creatorPick} tab={creatorTab} onTabChange={setCreatorTab}
               connected={studioStatus.connected} live={liveVisible && rightTab === "spatial" && !rightPaneCollapsed}
               splitLive={creatorSplitLive}
+              modelChat={modelChat && !creatorSplitLive}
+              canvasOnly={creatorTab === "workbench" && modelCanvasOnly}
+              onReturnToEditor={() => setModelCanvasOnly(false)}
+              onToggleChat={!maximizeWorkbench && leftViewMode !== "gemini_web" ? () => {
+                setModelChat(!modelChat || creatorSplitLive);
+                setCreatorSplitLive(false);
+              } : undefined}
+              modelProgress={sending ? liveStatus : undefined}
+              draftRequest={draftRequest}
+              onDraftHandled={(d) => setDraftRequest(current => current === d ? null : current)}
               commandEvent={workbenchCmd} agentRef={editorAgent} workbenchActionRef={workbenchActionRef}
               agentJob={voiceStatus?.activeJobs?.find(job => job.editor === creatorTab && job.sessionId === activeSession?.id && job.projectId === activeProjectId)}
               onToggleSplitLive={() => setCreatorSplitLive((prev) => { const n = !prev; if (n) { navigateWorkbench("spatial"); setCreatorLive(true); } return n; })}
               onSendCommand={async (text) => {
-                const response = await fetch("/api/voice-live/simulate", { method: "POST", headers: getAuthHeaders({ "Content-Type": "application/json" }), body: JSON.stringify({ text, forceAddressed: true }) });
-                if (!response.ok) throw new Error(`指令发送失败 (${response.status})`);
-                const receipt = await response.json();
-                if (!receipt.result?.ok) throw new Error(receipt.spokenSummary || "未执行指令，请检查目标。");
-                return receipt.spokenSummary || "已收到回执";
+                if (creatorTab && (creatorTab === "map" || STAGE_TABS.includes(creatorTab))) {
+                  setModelChat(true);
+                  setCreatorSplitLive(false);
+                }
+                if (sendingRef.current) await handleSteerLive(text);
+                else await dispatchTurn(text);
+                return "请在对话中查看后台进度";
               }}
               onLive={() => { navigateWorkbench("spatial"); setCreatorLive(true); void refreshStudio(true); }}
-              onClose={() => { setCreatorTab(null); setCreatorSplitLive(false); }} />
+              onClose={() => { setCreatorTab(null); setCreatorSplitLive(false); setModelChat(false); setDraftRequest(null); }} />
           </Suspense>
         )}
         {!maximizeWorkbench && (
@@ -3372,8 +3426,8 @@ export default function App() {
               liveGate={liveGate}
               liveCritic={liveCritic}
               liveSteers={liveSteers}
-              queuedPrompts={queuedPrompts}
-              onQueuePrompt={(q) => setQueuedPrompts((prev) => [...prev, q])}
+              queuedPrompts={queuedPrompts.map(q => q.text)}
+              onQueuePrompt={dispatchTurn}
               onSteerLive={handleSteerLive}
               onRemoveQueued={(idx) => setQueuedPrompts((prev) => prev.filter((_, i) => i !== idx))}
               onSelectModel={(p, m) => {
@@ -3489,16 +3543,8 @@ export default function App() {
                 } else if (action === "journal") {
                   setDrawerTab("workflow");
                 } else if (action === "builds") {
-                  if (prompt && prompt.trim()) {
-                    const g = prompt.trim();
-                    if (/^(resume|继续|续建)$/i.test(g)) {
-                      dispatchTurn("【断点续建】从构建清单中当前未完成项起持续推进并完成实机验收", [], mentionedFiles, { action: "resume" });
-                    } else {
-                      dispatchTurn(`【功能构建】${g}`, [], mentionedFiles, { action: "plan_and_run", goal: g });
-                    }
-                  } else {
-                    setDrawerTab("builds");
-                  }
+                  if (prompt?.trim()) dispatchTurn(prompt);
+                  else setDrawerTab("builds");
                 } else if (action === "new") {
                   handleCreateSession();
                 } else if (action === "status") {
@@ -3558,9 +3604,7 @@ export default function App() {
                   if (rightPaneCollapsed) setRightCollapsedSmooth(false);
                   showToast(`已打开 3D 旋转预览：${d.name}`);
                 } else if (d.draftId) {
-                  setActiveDeliverable(d);
-                  showCreator("workbench");
-                  showToast(`已打开参数化草稿：${d.name}`);
+                  openChatDraft(d);
                 } else if (d.primaryAsset) {
                   navigator.clipboard?.writeText(d.primaryAsset).catch(() => {});
                   if (rightPaneCollapsed) setRightCollapsedSmooth(false);
@@ -3568,11 +3612,10 @@ export default function App() {
                 }
               }}
               onOpenDeliverableWorkbench={(d) => {
-                setActiveDeliverable(d);
-                showCreator("workbench");
                 if (d.draftId) {
-                  showToast(`已在建模工作台加载可编辑草稿：${d.name}`);
+                  openChatDraft(d);
                 } else if (d.primaryAsset) {
+                  showCreator("workbench");
                   showToast(`已打开建模工作台，可继续改款或精修：${d.name}`);
                 }
               }}
@@ -3588,8 +3631,7 @@ export default function App() {
               }}
               onExportDeliverable={(d) => {
                 if (d.draftId) {
-                  setActiveDeliverable(d);
-                  showCreator("workbench");
+                  openChatDraft(d);
                   showToast(`请在建模工作台点击「导出往返包」导出 ${d.name}`);
                 } else if (d.primaryAsset) {
                   navigator.clipboard?.writeText(d.primaryAsset).catch(() => {});
@@ -3869,7 +3911,7 @@ export default function App() {
                   }
                   return;
                 }
-                dispatchTurn(`【功能构建】${goal}`, [], mentionedFiles, { action: "plan_and_run", goal });
+                dispatchTurn(goal, undefined, mentionedFiles, { action: "plan_and_run", goal });
               }}
               onResumeBuild={() => {
                 dispatchTurn("【断点续建】从构建清单中当前未完成项起持续推进并完成实机验收", [], mentionedFiles, { action: "resume" });

@@ -16,6 +16,14 @@ from backend.gas.engines.voice_realtime import VoiceRealtimeEngine
 from backend.tests.test_batch2_map_editor import _FakeRobloxCampStudioBridge
 
 
+def generated_parts():
+    return [
+        dict(name="Trunk", shape="cylinder", size=[1,4,1], pos=[0,2,0], color="#57340b"),
+        dict(name="Crown", shape="ball", size=[3,3,3], pos=[0,4,0], color="#056413"),
+        dict(name="Glow", shape="ball", size=[1,1,1], pos=[1,4,1], color="#ffe101"),
+    ]
+
+
 class GardenStudio(_FakeRobloxCampStudioBridge):
     writes = 0
     damage = ""
@@ -33,7 +41,9 @@ class GardenStudio(_FakeRobloxCampStudioBridge):
             else:
                 items = json.loads(json.loads(re.search(r'local items = HttpService:JSONDecode\(("(?:[^"\\]|\\.)*")\)', luau)[1]))
             for item in items:
-                self.objects[item["objectId"]].update(tree=True, glowing=item.get("treeStyle") == "C", fingerprint="tree")
+                parts = {p["name"]: p for p in item.get("parts", [])}
+                self.objects[item["objectId"]].update(tree={"Trunk","Crown"} <= parts.keys(),
+                    glowing=parts.get("Glow", {}).get("material") == "Neon", fingerprint="tree")
             return result
         result = await super().execute_luau(luau, studio_id, timeout)
         if "objects" in result and self.damage:
@@ -62,8 +72,14 @@ class CreationTests(unittest.IsolatedAsyncioTestCase):
         self.orch = SimpleNamespace(checkpoints=SimpleNamespace(create=self.cp, restore=AsyncMock()), run_turn=AsyncMock())
         def plan(session, prompt):
             request = json.loads(prompt.splitlines()[-1])
+            if request.get("task") == "propose":
+                return json.dumps({"options": [
+                    dict(title=title, tagline=title+" 林地", specSummary=title+" 按要求设计",
+                         swatches=["#443322","#7f8822","#aa9988"], glowing=glow, treeCount=count, spacing=spacing)
+                    for title, count, spacing, glow in [
+                        ("雾中树",16,10,False), ("彩叶林",26,8,False), ("紫色灯笼果",36,7,True)]]})
             option = request["option"]
-            return json.dumps({"choice": option["key"], "maxItems": 10 if request["补种"] else option["treeCount"],
+            return json.dumps({"parts": generated_parts()[:3 if option["glowing"] else 2], "choice": option["key"], "maxItems": 10 if request["补种"] else option["treeCount"],
                                "minSpacing": 6 if request["补种"] else option["spacing"]})
         self.orch.plan_editor_task = AsyncMock(side_effect=plan)
         with patch.object(adapter, "APP_DATA_DIR", self.root):
@@ -165,7 +181,7 @@ class CreationTests(unittest.IsolatedAsyncioTestCase):
         for editor, utterance, values, patch in [
             ("vfx", "打开特效编辑器，然后把焰心改成蓝色", {"core.color": "#ff0000"}, {"core.color": "#0000ff"}),
             ("entity", "打开实体角色配置器，然后把移速设为32", {"WalkSpeed": 16}, {"WalkSpeed": 32}),
-            ("map", "打开地图编辑器，生成一片森林", {"maxItems": 24, "assetIds": ["camp_pine_tree"],
+            ("map", "打开地图编辑器，生成一片森林", {"maxItems": 24, "assetIds": [],
                                              "seed": 42, "minSpacing": 6}, {"maxItems": 12}),
         ]:
             stage = self.open_stage()
@@ -187,13 +203,18 @@ class CreationTests(unittest.IsolatedAsyncioTestCase):
                 return {"ok": True, "result": dict(stage)}
 
             self.va.control_plane.dispatch_command.side_effect = handle
-            self.orch.plan_editor_task.return_value = json.dumps({"patch": patch})
+            self.orch.plan_editor_task.return_value = json.dumps(
+                {"patch": patch, "parts": generated_parts()} if editor == "map" else {"patch": patch})
             response = await self.say(utterance)
             self.assertEqual(response["mode"], "async_job", response)
             await self.va._job_tasks[response["jobId"]]
             job = self.va._jobs[response["jobId"]]
             self.assertEqual(job["status"], "done", job)
             self.assertEqual(events, ["ui.toggle_panel", "agent.stage_snapshot", "agent.stage_snapshot", "agent.stage_apply"])
+            if editor == "map":
+                patch["assetIds"] = [stage["placements"][0]["assetId"]]
+                self.assertTrue(patch["assetIds"][0].startswith("generated_"))
+                self.assertEqual(stage["placements"][0]["parts"], generated_parts())
             self.assertEqual(stage["values"], {**values, **patch})
             if editor == "map":
                 self.assertEqual(len(stage["placements"]), 12)
@@ -203,7 +224,7 @@ class CreationTests(unittest.IsolatedAsyncioTestCase):
     async def test_changed_layout_must_not_be_sent_to_studio(self):
         from backend.gas.engines.map_editor import scatter_request
 
-        request = {"region": [-40, -40, 40, 40], "maxItems": 8, "seed": 42, "density": 0.02}
+        request = {"assetIds":["camp_pine_tree"], "region": [-40, -40, 40, 40], "maxItems": 8, "seed": 42, "density": 0.02}
         preview = await scatter_request(self.me, request)
         self.assertEqual(len(preview["placements"]), 8)
         request.update(expectedPlacements=preview["placements"], seed=99)
@@ -324,6 +345,78 @@ class CreationTests(unittest.IsolatedAsyncioTestCase):
         for raw in ("生成一座桥", "布置一条道路", "创建一个蘑菇模型"):
             self.assertNotEqual(classify_voice_intent(raw, "atmosphere")["scope"], "atmosphere")
 
+    async def test_proposal_failure_never_uses_stock_forest(self):
+        self.orch.plan_editor_task.side_effect = [RuntimeError("offline"), "{}", '{"options":[]}']
+        for _ in range(3):
+            response = await self.va._tool_explore_intent({"utterance":"做一片森林"}, "Live")
+            self.assertFalse(response["ok"])
+            self.assertFalse(self.va.status().get("activeProposal"))
+        self.assertEqual(self.studio.writes, 0)
+
+    async def test_third_option_has_no_hardcoded_glow_or_density(self):
+        original = self.orch.plan_editor_task.side_effect
+        def planner(session, prompt):
+            data = json.loads(original(session, prompt))
+            if "options" in data:
+                data["options"][2].update(title="冬日白桦", glowing=False, treeCount=9, spacing=11)
+            return json.dumps(data)
+        self.orch.plan_editor_task.side_effect = planner
+        prop = await self.propose()
+        self.assertEqual(prop["options"][2]["title"], "冬日白桦")
+        result = await self.say("我选 C")
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["data"]["count"], 9)
+        self.assertFalse(any(o.get("glowing") for o in self.studio.objects.values()))
+
+    async def test_proposal_scope_and_model_only_lighting(self):
+        from gas.engines.voice_intent_engine import build_voice_proposal, compile_proposal_to_spec
+        opts = [dict(title=str(i), tagline="动作", specSummary="制作", swatches=["#111111"]*3,
+                     lightingPatch={"brightness":i}) for i in range(1,4)]
+        planner = AsyncMock(return_value=json.dumps({"options":opts}))
+        p = await build_voice_proposal(planner=planner, utterance="把灯光调亮", scope="atmosphere")
+        self.assertEqual(compile_proposal_to_spec(p, "B")["lightingPatch"], {"brightness":2})
+        with self.assertRaises(ValueError):
+            compile_proposal_to_spec(p, "Z")
+        opts[1]["lightingPatch"] = {"brightness":200}
+        planner.return_value = json.dumps({"options":opts})
+        with self.assertRaises(ValueError):
+            await build_voice_proposal(planner=planner, utterance="把灯光调亮", scope="atmosphere")
+        p = await build_voice_proposal(planner=planner, utterance="设计一个木屋模型", scope="visual_asset")
+        self.assertTrue(all("lightingPatch" not in opt for opt in p["options"]))
+
+    def test_new_vfx_layers_require_complete_model_parameters(self):
+        from gas.agent.editor_tasks import _checked_values
+        state = {"values":{"core.enabled":False, "core.color":"#ff9022", "core.intensity":1.0}}
+        for patch in ({"core.enabled":True}, {"core.color":"#117799"}):
+            with self.assertRaises(ValueError):
+                _checked_values("vfx", state, patch)
+        patch = {"core.enabled":True, "core.color":"#117799", "core.intensity":1.5}
+        self.assertEqual(_checked_values("vfx", state, patch), patch)
+
+    async def test_no_implicit_forest_when_model_only_returns_numbers(self):
+        await self.propose()
+        self.orch.plan_editor_task.side_effect = None
+        self.orch.plan_editor_task.return_value = json.dumps({"choice":"C","maxItems":36,"minSpacing":7})
+        self.assertFalse((await self.say("我选 C"))["ok"])
+        self.assertEqual(self.studio.writes, 0)
+
+    async def test_generated_map_preview_roundtrip(self):
+        from gas.agent.editor_tasks import _compile
+        from gas.engines.map_editor import scatter_request
+        state = {"values": {"assetIds": [], "maxItems": 3, "minSpacing": 6, "seed": 11}, "assets": {}}
+        first = _compile("map", state, {"parts":generated_parts(), "patch":{}}, self.me)
+        update = _compile("map", {**state, **first}, {"patch":{"maxItems":4}}, self.me)
+        spec = {**update["values"], "generatedParts": generated_parts(), "region":[-40,-40,40,40], "density":0.02}
+        preview = await scatter_request(self.me, spec, bridge=self.studio)
+        self.assertEqual(preview["placements"], update["placements"])
+        self.assertFalse((await scatter_request(self.me, {**spec, "generatedParts":generated_parts()[:2]}))["ok"])
+        self.assertEqual(self.studio.writes, 0)
+        result = await scatter_request(self.me, {"planId":preview["planId"], "assetVersions":preview["assetVersions"]},
+                                       apply=True, bridge=self.studio)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["count"], 4)
+        self.assertEqual(self.studio.writes, 1)
+
     async def test_live_wrong_scope_choose_c_ask_progress_densify_and_undo_twice(self):
         p = await self.propose()
         self.assertTrue((await self.say("预览 C"))["ok"])
@@ -333,7 +426,10 @@ class CreationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(p["status"], "committed")
         self.assertEqual(p["selectedKey"], "C")
         self.assertEqual(p["treeCount"], 36)
-        self.orch.plan_editor_task.assert_awaited_once()
+        self.assertEqual(self.orch.plan_editor_task.await_count, 2)
+        request = json.loads(self.orch.plan_editor_task.await_args.args[1].splitlines()[-1])
+        self.assertEqual(request["option"]["title"], "紫色灯笼果")
+        self.assertEqual(request["instruction"], p["utterance"])
         self.assertEqual(len(self.studio.objects), 37)
         self.assertIn("36 棵", (await self.say("现在做到哪了？"))["spokenSummary"])
         self.assertFalse((await self.say("我选 C"))["ok"])

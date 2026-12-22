@@ -10,7 +10,7 @@ import unittest
 from gas.agent.orchestrator import (
     discover_turn_model_deliverable,
     inspect_cli_conversation_bloat,
-    match_fast_parametric_tree_request,
+
 )
 from gas.agent.workflow import evaluate_hard_finish_gate, infer_delivery_target
 from gas.engines.asset_vfx_workbench import AssetWorkbenchManager
@@ -193,27 +193,9 @@ class TestR210ModelingDeliveryAndFastTree(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(deliv["draftId"], "draft_tree_1")
             self.assertEqual(deliv["partCount"], 2)
 
-    def test_fast_parametric_tree_match_and_5_run_hot_latency(self) -> None:
-        self.assertEqual(match_fast_parametric_tree_request("给我直接做一个树的建模"), "oak")
-        self.assertEqual(match_fast_parametric_tree_request("做一棵红枫树"), "maple")
-        self.assertEqual(match_fast_parametric_tree_request("建一棵松树"), "pine")
-        self.assertEqual(match_fast_parametric_tree_request("做一棵樱花树"), "sakura")
-        # High-poly / Blender / placement requests must NOT take fast draft shortcut
-        self.assertIsNone(match_fast_parametric_tree_request("做一个写实 PBR 橡树高模"))
-        self.assertIsNone(match_fast_parametric_tree_request("用 Blender 精修一棵树"))
-        self.assertIsNone(match_fast_parametric_tree_request("做一棵树放到地图里"))
-
-        with tempfile.TemporaryDirectory() as td:
-            awm = AssetWorkbenchManager(Path(td))
-            timings: list[float] = []
-            for _ in range(5):
-                t0 = time.perf_counter()
-                res = awm.configure_parametric_tree(name="Oak Draft", species="oak")
-                timings.append(time.perf_counter() - t0)
-                self.assertTrue(res.get("ok"), res)
-                draft = res.get("draft") or {}
-                self.assertTrue(draft.get("id") or draft.get("draftId"))
-            self.assertLess(max(timings), 1.0, f"Fast parametric tree exceeded 1s: {timings}")
+    def test_preset_generators_not_available_to_agent(self) -> None:
+        for method in ("configure_parametric_tree", "generate_parametric_prop_draft", "list_tree_presets"):
+            self.assertFalse(hasattr(AssetWorkbenchManager, method))
 
     def test_bloat_check_uses_peak_single_input_not_cumulative(self) -> None:
         # 1.67M cumulative tokens in a single turn with 108k peak must NOT rotate

@@ -57,14 +57,17 @@ function makeMockFetch() {
     const jsonResp = (payload: any, ok = true) =>
       ({ ok, status: ok ? 200 : 400, json: async () => payload }) as Response;
 
+    if (url.endsWith("/api/workbench/assets/d1/draft") && method === "GET") {
+      return jsonResp({ ok: true, draft: {
+        draftId: "d1", versionId: "v1", name: "参数化岩石",
+        parts: [{ name: "Rock", pos: [0, 1, 0], size: [2, 2, 2], color: "#123456", shape: "block" }],
+      } });
+    }
     if (url.includes("/api/workbench/assets/draft") && method === "POST") {
       return jsonResp({
         ok: true,
         draft: { draftId: "draft_custom_1", versionId: "ver_1", name: "CustomProp" },
       });
-    }
-    if (url.includes("/api/workbench/assets/tree/presets")) {
-      return jsonResp({ ok: true, presets: [{ id: "pine", label: "古松" }] });
     }
     if (url.includes("/api/workbench/assets") && method === "GET") {
       return jsonResp({ ok: true, drafts: [] });
@@ -83,6 +86,23 @@ describe("Modeling Editor Phase 1 Creation Experience", () => {
   afterEach(() => {
     cleanup();
     globalThis.fetch = origFetch;
+  });
+
+  it("loads the exact chat draft and preserves dirty edits on the next delivery", async () => {
+    const handled = vi.fn();
+    const agentRef = React.createRef<any>();
+    const pane = (id: string) => <CreatorWorkbenchPane agentRef={agentRef} tab="workbench" project="p" session="s"
+      pick={null} connected={false} live={false} onLive={() => {}} onTabChange={() => {}} onClose={() => {}}
+      draftRequest={{ draftId: id, draftVersionId: "v1", sessionId: "s" } as any} onDraftHandled={handled} />;
+    const { rerender } = render(pane("d1"));
+    const stage = screen.getByTestId("mock-stage-3d");
+    await waitFor(() => expect(stage.textContent).toContain("参数化岩石"));
+    expect(stage.getAttribute("data-part-count")).toBe("1");
+    fireEvent.click(screen.getByRole("button", { name: "+ 部件" }));
+    rerender(pane("d2"));
+    await waitFor(() => expect(handled).toHaveBeenCalledTimes(2));
+    expect(stage.getAttribute("data-part-count")).toBe("2");
+    expect(screen.getAllByText(/已保留当前编辑/).length).toBeGreaterThan(0);
   });
 
   it("supports add part, single-part inspector edits, duplicate, mirror-X, ground-snap, delete, and undo/redo", async () => {
@@ -104,7 +124,7 @@ describe("Modeling Editor Phase 1 Creation Experience", () => {
 
     const stage = screen.getByTestId("mock-stage-3d");
     const initialCount = Number(stage.getAttribute("data-part-count"));
-    expect(initialCount).toBeGreaterThan(1);
+    expect(initialCount).toBe(0);
 
     // 1. Choose wedge shape and add a new part
     fireEvent.change(screen.getByLabelText("新增部件形状"), { target: { value: "wedge" } });
@@ -154,6 +174,8 @@ describe("Modeling Editor Phase 1 Creation Experience", () => {
       />
     );
 
+    expect(screen.getByText(/挂点 \(0\)/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "+ 挂点" }));
     expect(screen.getByText(/挂点 \(1\)/)).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "+ 挂点" }));
     expect(screen.getByText(/挂点 \(2\)/)).toBeTruthy();
@@ -186,7 +208,9 @@ describe("Modeling Editor Phase 1 Creation Experience", () => {
     const auditBtn = screen.getByRole("button", { name: "质量审计" });
     expect(auditBtn.hasAttribute("disabled")).toBe(true);
 
-    fireEvent.click(screen.getByRole("button", { name: "保存为草稿" }));
+    expect(screen.getByRole("button", { name: "保存为草稿" }).hasAttribute("disabled")).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: "+ 部件" }));
+    fireEvent.click(screen.getByRole("button", { name: /保存为草稿/ }));
     await waitFor(() => expect(auditBtn.hasAttribute("disabled")).toBe(false));
   });
 
@@ -196,7 +220,7 @@ describe("Modeling Editor Phase 1 Creation Experience", () => {
     expect(estimatePartTriangles({ name: "S", shape: "ball", pos: [0, 0, 0], size: [1, 1, 1], color: "#fff" })).toBe(704);
   });
 
-  it("Phase 2: supports 3D Gizmo drag transform with undo and non-tree parametric prop presets + palettes", () => {
+  it("starts empty without predefined models and supports manual color and Gizmo undo", () => {
     const agentRef = React.createRef<any>();
     render(
       <CreatorWorkbenchPane
@@ -215,28 +239,17 @@ describe("Modeling Editor Phase 1 Creation Experience", () => {
 
     const stage = screen.getByTestId("mock-stage-3d");
 
-    // 1. Switch to parametric cabin prop preset -> 8 parts + 2 sockets
-    fireEvent.click(screen.getByRole("button", { name: "营地木屋" }));
-    expect(Number(stage.getAttribute("data-part-count"))).toBe(8);
-    expect(screen.getByText(/挂点 \(2\)/)).toBeTruthy();
-
-    // 2. Switch to parametric fence preset -> 4 segments = 5 posts + 2 rails = 7 parts
-    fireEvent.click(screen.getByRole("button", { name: "木栅栏" }));
-    expect(Number(stage.getAttribute("data-part-count"))).toBe(7);
-
-    // Adjust segments slider from 4 to 6 -> 7 posts + 2 rails = 9 parts
-    fireEvent.change(screen.getByLabelText("木栅栏-节数"), { target: { value: "6" } });
-    expect(Number(stage.getAttribute("data-part-count"))).toBe(9);
-
-    // 3. Apply one-click cyber_neon palette and verify color updates & undo restores it
+    expect(stage.getAttribute("data-part-count")).toBe("0");
+    for (const label of ["森林树", "风灯", "营地木屋", "赛博霓虹", "手动选择树木预设", "手动选择道具预设"]) {
+      expect(screen.queryByText(label)).toBeNull();
+    }
+    fireEvent.click(screen.getByRole("button", { name: "+ 部件" }));
     const beforeColor = stage.getAttribute("data-first-color");
-    fireEvent.click(screen.getByRole("button", { name: "赛博霓虹" }));
+    fireEvent.change(screen.getByLabelText("部件颜色"), { target: { value: "#1e293b" } });
     expect(stage.getAttribute("data-first-color")).toBe("#1e293b");
     fireEvent.click(screen.getByRole("button", { name: "撤销" }));
     expect(stage.getAttribute("data-first-color")).toBe(beforeColor);
 
-    // 4. Select Post_1 and simulate 3D Gizmo drag -> updates pos/size & supports undo
-    fireEvent.click(screen.getByRole("button", { name: /Post_1/ }));
     fireEvent.click(screen.getByTestId("mock-gizmo-drag"));
     expect((screen.getByLabelText("部件位置X") as HTMLInputElement).value).toBe("3.5");
     expect((screen.getByLabelText("部件尺寸H") as HTMLInputElement).value).toBe("2.5");
@@ -265,61 +278,61 @@ describe("Modeling Editor Phase 1 Creation Experience", () => {
     const { rerender } = render(<CreatorWorkbenchPane {...baseProps} commandEvent={null} />);
     const stage = screen.getByTestId("mock-stage-3d");
 
-    // 1. Voice command: generate cabin prop preset (8 parts, 2 sockets)
+    // Obsolete clients must not be able to create geometry or recolor the model.
     rerender(
       <CreatorWorkbenchPane
         {...baseProps}
         commandEvent={{ seq: 1, action: "model_prop_preset", payload: { preset: "cabin" } }}
       />
     );
-    expect(Number(stage.getAttribute("data-part-count"))).toBe(8);
-    expect(screen.getByText(/挂点 \(2\)/)).toBeTruthy();
+    expect(Number(stage.getAttribute("data-part-count"))).toBe(0);
+    expect(screen.getByText(/挂点 \(0\)/)).toBeTruthy();
 
-    // 2. Voice command: apply cyber_neon palette
+
     rerender(
       <CreatorWorkbenchPane
         {...baseProps}
         commandEvent={{ seq: 2, action: "model_palette", payload: { palette: "cyber_neon" } }}
       />
     );
-    expect(stage.getAttribute("data-first-color")).toBe("#1e293b");
+    expect(stage.getAttribute("data-first-color")).toBe("");
 
-    // 3. Voice command: add wedge part (9 parts)
+    // 3. Voice command: add wedge part (1 part)
     rerender(
       <CreatorWorkbenchPane
         {...baseProps}
         commandEvent={{ seq: 3, action: "model_add_part", payload: { shape: "wedge" } }}
       />
     );
-    expect(Number(stage.getAttribute("data-part-count"))).toBe(9);
+    expect(Number(stage.getAttribute("data-part-count"))).toBe(1);
 
-    // 4. Voice command: add socket (3 sockets)
+    // 4. Voice command: add socket (1 socket)
     rerender(
       <CreatorWorkbenchPane
         {...baseProps}
         commandEvent={{ seq: 4, action: "model_add_socket", payload: {} }}
       />
     );
-    expect(screen.getByText(/挂点 \(3\)/)).toBeTruthy();
+    expect(screen.getByText(/挂点 \(1\)/)).toBeTruthy();
 
-    // 5. Voice command: undo restores 2 sockets
+    // 5. Voice command: undo restores 0 sockets
     rerender(
       <CreatorWorkbenchPane
         {...baseProps}
         commandEvent={{ seq: 5, action: "model_undo", payload: {} }}
       />
     );
-    expect(screen.getByText(/挂点 \(2\)/)).toBeTruthy();
+    expect(screen.getByText(/挂点 \(0\)/)).toBeTruthy();
 
     // 6. Verify /api/workbench/context received enriched modeling fields
     await waitFor(() => {
       const ctxCalls = fetchMock.mock.calls.filter(([u]) => String(u).includes("/api/workbench/context"));
       expect(ctxCalls.length).toBeGreaterThan(0);
       const lastBody = JSON.parse(String(ctxCalls[ctxCalls.length - 1][1]?.body || "{}"));
-      expect(lastBody.activePropPreset).toBe("cabin");
+      expect(lastBody.activePropPreset).toBeUndefined();
       expect(lastBody.editingSource).toBe("demo");
       expect(typeof lastBody.undoCount).toBe("number");
-      expect(lastBody.undoCount).toBeGreaterThanOrEqual(2);
+      expect(lastBody.undoCount).toBeGreaterThanOrEqual(1);
       expect(lastBody.selectedPart).toBeTruthy();
       expect(lastBody.selectedPart.shape).toBe("wedge");
     });
@@ -356,7 +369,7 @@ describe("Modeling Editor Phase 1 Creation Experience", () => {
     });
   });
 
-  it("P0-2/P0-3: consumes commandEvent once across tab switches, isolates VFX/Map globalUndo, and restores preset title/target", async () => {
+  it("P0-2/P0-3: consumes commandEvent once across tab switches, isolates VFX/Map globalUndo, and restores original part count", async () => {
     const baseProps = {
       project: "proj_audit",
       session: "sess_audit",
@@ -393,13 +406,13 @@ describe("Modeling Editor Phase 1 Creation Experience", () => {
     const undoCallsAfter = (fetchSpy?.mock?.calls || []).filter(([u]: any[]) => String(u).includes("/undo")).length;
     expect(undoCallsAfter).toBe(undoCallsBefore);
 
-    // 5. Switch back to workbench, apply cabin preset, then globalUndo — restores title + part count!
+    // 5. Switch back to workbench, add a new part, then globalUndo — restores title + part count!
     rerender(<CreatorWorkbenchPane {...baseProps} tab="workbench" commandEvent={addCmd} />);
     rerender(
       <CreatorWorkbenchPane
         {...baseProps}
         tab="workbench"
-        commandEvent={{ seq: 11, action: "model_prop_preset", payload: { preset: "cabin" } }}
+        commandEvent={{ seq: 11, action: "model_add_part", payload: { shape: "ball" } }}
       />
     );
     expect(Number(screen.getByTestId("mock-stage-3d").getAttribute("data-part-count"))).toBeGreaterThan(initialCount + 1);

@@ -109,7 +109,8 @@ class TestR28UnifiedMutationGate(unittest.IsolatedAsyncioTestCase):
                 r_ro = await ex.execute("map_editor_action", {"action": "catalog", "payload": {}})
                 r_draft = await ex.execute(
                     "asset_workbench_action",
-                    {"action": "create_draft", "payload": {"name": "Lantern", "category": "props"}},
+                    {"action": "create_draft", "payload": {"name": "Lantern", "category": "props", "parts": [
+                        dict(name="Light", shape="ball", pos=[0, 1, 0], size=[1, 1, 1], color="#ffffff")]}},
                 )
                 r_snap = await ex.execute("creation_flow_action", {"action": "world_state_snapshot", "payload": {}})
 

@@ -213,6 +213,10 @@ class AssetLibraryStore:
     def _save(self) -> None:
         _atomic_write_json(self.path, self._state)
 
+    def refresh(self) -> None:
+        """Sync assets saved by a separate workbench before resolving an Agent request."""
+        self._state = self._load()
+
     def all_assets(self) -> list[dict[str, Any]]:
         builtins = [self._ensure_asset_version_fields(a, builtin=True) for a in BUILTIN_MAP_ASSETS]
         customs = [self._ensure_asset_version_fields(a, builtin=False) for a in self._state["customAssets"]]
@@ -551,6 +555,7 @@ for _, it in ipairs(items) do
         mdl:SetAttribute("GameCraftAssetVersionId", tostring(it.assetVersionId))
     end
     mdl:SetAttribute("GameCraftLayer", layerName)
+    if it.treeStyle and it.parts then mdl:SetAttribute("GameCraftForest", true) end
     mdl:SetAttribute("GameCraftLocked", it.locked == true)
     mdl:SetAttribute("GameCraftBaseRotY", tonumber(it.rotY) or 0)
     if it.proceduralType and tostring(it.proceduralType) ~= "" then
@@ -580,7 +585,7 @@ for _, it in ipairs(items) do
             local ry = tonumber(pRot[2]) or 0
             local rz = tonumber(pRot[3]) or 0
             local localCF = CFrame.new(lx, ly, lz) * CFrame.Angles(rx, ry, rz)
-            if shp == "ball" then
+            if shp == "ball" or shp == "sphere" then
                 part.Shape = Enum.PartType.Ball
                 part.Size = Vector3.new(pw, ph, pd)
             elseif shp == "cylinder" then
@@ -602,6 +607,7 @@ for _, it in ipairs(items) do
             end
             part.CFrame = baseCF * localCF
             part.Color = hexToColor3(pt.color or it.color)
+            part.Transparency = math.clamp(tonumber(pt.transparency) or 0, 0, 1)
             pcall(function() part.Material = Enum.Material[tostring(pt.material or it.material or "SmoothPlastic")] end)
             part.Parent = mdl
             if not body then
@@ -660,8 +666,8 @@ return "@@GAS_JSON@@" .. HttpService:JSONEncode({{ok = true, placed = placed, bl
 
 
 def scatter_arguments(payload: dict[str, Any]) -> dict[str, Any]:
-    """Use the same parameter names and defaults for HTTP and tool requests."""
-    assets = payload.get("assetIds") or [payload.get("assetId") or "camp_pine_tree"]
+    """Normalize explicit asset references for HTTP and tool requests."""
+    assets = payload.get("assetIds") or [payload.get("assetId")]
     return dict(region=list(payload.get("region") or payload.get("bounds") or []),
                 asset_ids=["camp_pine_tree" if a == "camp_pine" else a for a in assets],
                 max_items=int(payload.get("maxItems", payload.get("count", 60))),
@@ -793,6 +799,16 @@ async def scatter_request(editor, payload, *, apply=False, bridge=None):
             if not preview.get("placements") or preview["placements"] != payload["expectedPlacements"]:
                 return {"ok": False, "error": "落点已变化，请重新预览后再写入。"}
         return await editor.scatter_region(bridge, studio_id=expected_sid, project_id=req_project_id, **args)
+    generated = None
+    if "generatedParts" in payload:
+        from ..agent.editor_tasks import _generated_asset
+        try:
+            generated = _generated_asset(payload["generatedParts"], "原创地图素材")
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
+        if args["asset_ids"] != [generated["assetId"]]:
+            return {"ok": False, "error": "原创部件已改变，请重新生成预览。"}
+        args["generated_asset"] = generated
     plan = editor.estimate_scatter(**args)
     if plan.get("ok"):
         sid = ""
@@ -805,6 +821,8 @@ async def scatter_request(editor, payload, *, apply=False, bridge=None):
             aid: str((editor.library.get_asset(aid) or {}).get("assetVersionId") or (editor.library.get_asset(aid) or {}).get("versionId") or f"av_{aid}_v1")
             for aid in args["asset_ids"]
         }
+        if generated:
+            asset_versions[generated["assetId"]] = generated["assetVersionId"]
         editor._state = editor._load()
         plans = editor._state.setdefault("scatterPlans", {})
         # Prune expired entries first
@@ -888,6 +906,13 @@ for _, d in ipairs(ws:GetDescendants()) do
             if cf and sz then
                 local _, ry, _ = cf:ToOrientation()
                 local baseY = cf.Position.Y - sz.Y * 0.5
+                -- Asymmetric generated crowns can offset the bounding box from the planting point.
+                local trunk = d:FindFirstChild("Trunk")
+                if d:GetAttribute("GameCraftForest") and trunk and trunk:IsA("BasePart") and d:FindFirstChild("Crown") then
+                    cf = trunk.CFrame
+                    baseY = cf.Position.Y - (trunk:IsA("Part") and trunk.Shape == Enum.PartType.Cylinder and trunk.Size.X or trunk.Size.Y) * 0.5
+                    ry = math.rad(tonumber(d:GetAttribute("GameCraftBaseRotY")) or 0)
+                end
                 found[oid] = {{
                     objectId = oid,
                     fingerprint = fingerprint(d),
@@ -1394,7 +1419,8 @@ class MapEditorEngine:
         self._save()
         return {"ok": True, "group": grp}
 
-    def estimate_scatter(self, *, region: list[float], asset_ids: list[str], density: float = 0.012, min_spacing: float = 6.0, seed: int = 42, max_items: int = 60, layer: str = "foliage", extra_keepouts: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    def estimate_scatter(self, *, region: list[float], asset_ids: list[str], density: float = 0.012, min_spacing: float = 6.0, seed: int = 42, max_items: int = 60, layer: str = "foliage", extra_keepouts: list[dict[str, Any]] | None = None,
+                         generated_asset: dict[str, Any] | None = None) -> dict[str, Any]:
         self._state = self._load()
         if not 1 <= max_items <= 500 or not math.isfinite(density) or density <= 0 or not math.isfinite(min_spacing) or min_spacing < 0:
             return {"ok": False, "error": "请使用有效的密度、间距及 1 到 500 的数量。"}
@@ -1404,7 +1430,12 @@ class MapEditorEngine:
         area = max(0.0, (x2 - x1) * (z2 - z1))
         if not math.isfinite(area * max(0.0005, density)) or area == 0:
             return {"ok": False, "error": "布置范围无效，请调整区域或密度。"}
-        assets = [a for aid in asset_ids if (a := self.library.get_asset(aid)) is not None]
+        if generated_asset is not None:
+            if asset_ids != [generated_asset.get("assetId")] or not generated_asset.get("parts"):
+                return {"ok": False, "error": "生成的素材与本次布局不匹配。"}
+            assets = [generated_asset]
+        else:
+            assets = [a for aid in asset_ids if (a := self.library.get_asset(aid)) is not None]
         if not assets or len(assets) != len(asset_ids):
             return {"ok": False, "error": "部分资产不存在，请重新选择。"}
         target_n = min(max_items, max(1, int(round(area * max(0.0005, float(density))))))
@@ -1499,7 +1530,7 @@ class MapEditorEngine:
             live, item = objs_map.get(oid), planned[oid]
             if not isinstance(live, dict) or live.get("objectId") != oid or live.get("assetId") != item["assetId"]:
                 missing.append(oid)
-            elif kind == "forest" and (not live.get("tree") or (item["treeStyle"] == "C" and not live.get("glowing"))
+            elif kind == "forest" and (not live.get("tree") or (bool(item["requiresGlow"]) != bool(live.get("glowing")))
                     or not live.get("fingerprint") or live.get("layer") != "foliage"
                     or len(live.get("pos") or []) != 3
                     or any(abs(live["pos"][i] - item["pos"][i]) > 0.1 for i in (0, 2))):
@@ -1571,8 +1602,32 @@ class MapEditorEngine:
                 self.register_locked_object(oid, pos=out["objects"][0]["pos"], radius=max(float(fp[0]), float(fp[2])) * 0.5 * float(scale), name=item["name"])
         return out
 
-    async def plant_forest(self, bridge, *, studio_id, option, proposal_id, project_id, denser=False, context_ok, before_write=None):
+    async def _probe_forest_sites(self, bridge, studio_id, candidates, count, spacing):
+        # Read all alternatives before writing. Never retry a batch after a lost acknowledgement.
+        probe = build_spatial_probe_luau([p["pos"] for p in candidates], ray_top_y=80, ray_depth=300)
+        raw = await bridge.execute_luau(probe, studio_id=studio_id, timeout=12)
+        samples = raw.get("samples") if isinstance(raw, dict) and raw.get("ok") else None
+        if not isinstance(samples, list) or len(samples) != len(candidates):
+            raise ValueError("地面探测未完成，未种植。")
+        sites = []
+        for p, hit in zip(candidates, samples):
+            surface = str(hit.get("hitName") or "").lower()
+            # The spatial probe calls any managed instance "occluded", including
+            # PlayableGround itself. Recheck real slope, material and locks on placement.
+            ground = surface == "baseplate" or "ground" in surface
+            if (hit.get("hit") and not hit.get("overheadBlocked")
+                    and (not hit.get("occluded") or ground)
+                    and all(math.dist(p["pos"], prior["pos"]) >= spacing for prior in sites)
+                    and hit.get("slopeDeg", 90) <= 43 and hit.get("material") != "Water"
+                    and (hit.get("isTerrain") or hit.get("material") in ("Ground", "Grass")
+                         or ground)):
+                sites.append(p)
+        return sites[:count]
+
+    async def plant_forest(self, bridge, *, studio_id, option, proposal_id, project_id, generated_asset, denser=False, context_ok, before_write=None,
+                           region=None, extra_keepouts=None):
         from .forest import REGION
+        region = list(REGION if region is None else region)
         async with self._undo_lock:
             state = self._load()
             prior = [b for b in state["batches"] if b["studioId"] == studio_id and b["status"] != "undone"]
@@ -1581,18 +1636,24 @@ class MapEditorEngine:
             avoid = [dict(pos=obj["pos"], radius=3.5) for batch in prior
                      for obj in batch["committedObjects"].values() if obj.get("pos")]
             seed = int(uuid.uuid4().hex[:7], 16)
+            count = 10 if denser else option["treeCount"]
+            probe_sites = extra_keepouts is not None
+            spacing = 6 if denser else option["spacing"]
             plan = self.estimate_scatter(
-                region=REGION, asset_ids=["camp_pine_tree"], seed=seed, extra_keepouts=avoid,
-                max_items=10 if denser else option["treeCount"], min_spacing=6 if denser else option["spacing"])
+                region=region, asset_ids=[generated_asset["assetId"]], generated_asset=generated_asset, seed=seed, extra_keepouts=avoid + list(extra_keepouts or []),
+                max_items=min(240, max(64, count * 8)) if probe_sites else count,
+                density=0.04 if probe_sites else 0.012, min_spacing=min(3, spacing) if probe_sites else spacing)
+            if probe_sites and plan.get("placements"):
+                plan["placements"] = await self._probe_forest_sites(bridge, studio_id, plan["placements"], count, spacing)
             if not plan.get("placements"):
                 return {"ok": False, "error": plan.get("error") or "没有可用种植空间，请检查锁定区和道路。"}
             for item in plan["placements"]:
-                item.update(treeStyle=option["key"], color=option["swatches"][1])
+                item.update(treeStyle=option["key"], requiresGlow=option["glowing"])
             if not context_ok():
                 return {"ok": False, "error": "项目或会话已切换。"}
             return await self._execute_batch(bridge, studio_id=studio_id, placements=plan["placements"],
                 kind="forest", label=option["title"], meta=dict(proposalId=proposal_id, projectId=project_id,
-                seed=seed, region=REGION, choice=option["key"]), context_ok=context_ok, before_write=before_write)
+                seed=seed, region=region, choice=option["key"]), context_ok=context_ok, before_write=before_write)
 
     async def scatter_region(self, bridge: Any, *, studio_id: str = "", project_id: str = "", region: list[float], asset_ids: list[str], density: float = 0.012, min_spacing: float = 6.0, seed: int = 42, max_items: int = 60, layer: str = "foliage", extra_keepouts: list[dict[str, Any]] | None = None) -> dict[str, Any]:
         plan = self.estimate_scatter(region=region, asset_ids=asset_ids, density=density, min_spacing=min_spacing, seed=seed, max_items=max_items, layer=layer, extra_keepouts=extra_keepouts)

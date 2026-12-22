@@ -149,7 +149,7 @@ class TestAudit0107Batch2(unittest.TestCase):
                 )
             )
             self.assertFalse(res.get("ok"))
-            self.assertIn("不能绕过任务通道", res.get("spokenSummary", ""))
+            self.assertIn("gamecraftvoicedispatch", res.get("spokenSummary", "").replace("_",""))
         self.assertEqual(cp.calls, [])
 
         # Non-content view action still works via control_ui
@@ -374,12 +374,12 @@ class TestAudit0107Batch2(unittest.TestCase):
         for q in compounds:
             self.assertIsNone(match_navigation(q), f"should not shortcut: {q}")
 
+        self.assertIsNone(match_navigation("来个木屋"))
         valid_singles = [
             "镜像部件。",
             "镜像部件",
             "加个方块",
             "加个方块。",
-            "来个木屋",
             "切到正视图",
             "部件贴地",
             "复制部件",

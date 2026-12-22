@@ -8,29 +8,29 @@ from typing import Any
 from ..engines.adaptive_builder import AdaptiveBuildManager
 from ..engines.asset_vfx_workbench import AssetWorkbenchManager, VfxWorkbenchManager
 from ..engines.creation_flow import CreationFlowManager
-from ..engines.map_editor import MapEditorEngine, scatter_request
+from ..engines.map_editor import BUILTIN_MAP_ASSETS, MapEditorEngine, scatter_request
 from ..engines.multi_engine_adapter import MultiEngineCommandRouter, check_engine_capability
 from ..engines.playable_template import PlaytestTuningManager
 
 CREATOR_WORKBENCH_TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "name": "map_editor_action",
-        "description": "Map editor & asset library: catalog, state, search_assets, lock, road, place, scatter_estimate, scatter_apply, undo, undo_batches, redo, save_preset, place_preset, sculpt_terrain, undo_terrain, inspect_terrain_region, find_buildable_areas, spatial_probe, validate_spatial, apply_atmosphere, manage_layer, handoff_context.",
+        "description": "Map editor & asset library: catalog, state, search_assets, lock, road, place, scatter_estimate, scatter_apply, undo, undo_batches, redo, sculpt_terrain, undo_terrain, inspect_terrain_region, find_buildable_areas, spatial_probe, validate_spatial, manage_layer, handoff_context. Use generated assets only. For new content create_draft with parts and promote_to_map first.",
         "parameters": {"type": "object", "properties": {"action": {"type": "string"}, "payload": {"type": "object"}}, "required": ["action"]},
     },
     {
         "name": "playable_loop_action",
-        "description": "Playable template & live feel tuning: templates, create, deploy, tune, variant, commit, discard, observe, recover.",
+        "description": "Existing playtest sessions only: sessions, deploy, tune, variant, commit, discard, observe, recover.",
         "parameters": {"type": "object", "properties": {"action": {"type": "string"}, "session_id": {"type": "string"}, "payload": {"type": "object"}}, "required": ["action"]},
     },
     {
         "name": "asset_workbench_action",
-        "description": "Modeling workbench: catalog, list_drafts, create_draft, replace_in_place, rollback, save_version, list_versions, restore_version, diff_versions, set_version_lock, set_manual_overlay, get_manual_overlay, clear_manual_overlay, generate_parametric_prop, update_material, apply_material_preset, configure_rig, validate_rig, configure_damage_states, export_roundtrip, import_roundtrip, audit_quality, tree_presets, configure_tree, voice_tune_tree.",
+        "description": "Modeling workbench: catalog, list_drafts, create_draft, replace_in_place, rollback, save_version, list_versions, restore_version, diff_versions, set_version_lock, set_manual_overlay, get_manual_overlay, clear_manual_overlay, update_material, configure_rig, validate_rig, configure_damage_states, export_roundtrip, import_roundtrip, audit_quality. For create_draft design original geometry in payload.parts, a non-empty array of {name, shape, pos, size, color, rot?}. Use block/ball/cylinder/cone/wedge, XYZ arrays, radians, #RRGGBB.",
         "parameters": {"type": "object", "properties": {"action": {"type": "string"}, "payload": {"type": "object"}}, "required": ["action"]},
     },
     {
         "name": "vfx_workbench_action",
-        "description": "Layered VFX editor: catalog, list_presets, create_preset, preview_offline, update_layer, attach_to_socket, list_mounts, set_mount_enabled, detach_mount, configure_timeline, add_timeline_cue, preview_timeline, bind_event, list_event_bindings, build_event_luau, export_bundle, import_bundle, clone_preset, batch_attach, audit_budget.",
+        "description": "Layered VFX editor: catalog, list_effects, create_effect (supply original layers with type and params), preview_offline, update_layer, attach_to_socket, list_mounts, set_mount_enabled, detach_mount, configure_timeline, add_timeline_cue, preview_timeline, bind_event, list_event_bindings, build_event_luau, export_bundle, import_bundle, batch_attach, audit_budget.",
         "parameters": {"type": "object", "properties": {"action": {"type": "string"}, "vfx_id": {"type": "string"}, "layer_id": {"type": "string"}, "payload": {"type": "object"}}, "required": ["action"]},
     },
     {
@@ -59,12 +59,29 @@ def workbench_service(manager: type, data_dir: Path):
     return manager(data_dir)
 
 
+_BUILTIN_ASSET_IDS = frozenset(a["assetId"] for a in BUILTIN_MAP_ASSETS) | {"camp_pine"}
+
+
 async def _exec_map_editor(action: str, payload: dict[str, Any], data_dir: Path, bridge: Any) -> dict[str, Any]:
     me = workbench_service(MapEditorEngine, data_dir)
+    if action in ("place", "scatter_estimate", "scatter_apply", "search_assets"):
+        me.library.refresh()
     if action == "state":
         return {"ok": True, "state": me.snapshot_state()}
     if action == "search_assets":
-        return {"ok": True, "assets": me.library.search_assets(str(payload.get("query") or ""), str(payload.get("category") or ""))}
+        assets = me.library.search_assets(str(payload.get("query") or ""), str(payload.get("category") or ""))
+        return {"ok": True, "assets": [a for a in assets if a["assetId"] not in _BUILTIN_ASSET_IDS]}
+    if action in ("place", "scatter_estimate", "scatter_apply"):
+        ids = [payload.get("assetId")] if action == "place" else payload.get("assetIds", [payload.get("assetId")])
+        frozen = (action == "scatter_apply" and str(payload.get("planId") or "").strip()
+                  and not any(k in payload for k in ("region", "bounds", "assetIds", "assetId")))
+        if frozen:
+            plan = me._load().get("scatterPlans", {}).get(str(payload["planId"]).strip()) or {}
+            ids = (plan.get("params") or {}).get("assetIds")
+        if not isinstance(ids, list) or not ids or any(not isinstance(a, str) or not a.strip() for a in ids):
+            return {"ok": False, "error": "请检查撒点区域、素材、数量、间距和避让范围。" if action != "place" else "请指定已生成的素材。"}
+        if any(a.strip() in _BUILTIN_ASSET_IDS for a in ids):
+            return {"ok": False, "error": "请先生成并入库素材，提供明确的资产编号。"}
     if action == "road":
         return me.register_road_corridor(str(payload.get("id") or payload.get("name") or "road"), list(payload.get("points") or []), float(payload.get("width") or 12.0))
     if action == "scatter_estimate":
@@ -73,7 +90,7 @@ async def _exec_map_editor(action: str, payload: dict[str, Any], data_dir: Path,
     if action == "lock":
         return await me.set_locks(bridge, payload.get("studioId"), list(payload.get("objects") or []), locked=bool(payload.get("locked", True)))
     if action == "place":
-        res = await me.place_asset(bridge, asset_id=str(payload.get("assetId") or "camp_tent"), pos=list(payload.get("pos") or [0, 0, 0]), layer=str(payload.get("layer") or "default"),
+        res = await me.place_asset(bridge, asset_id=payload["assetId"].strip(), pos=list(payload.get("pos") or [0, 0, 0]), layer=str(payload.get("layer") or "default"),
                                    rot_y=float(payload.get("rotY", 0)), scale=float(payload.get("scale", 1)),
                                    locked=bool(payload.get("locked")), snap_to_ground=bool(payload.get("snapToGround", True)),
                                    name=str(payload.get("name") or ""))
@@ -91,17 +108,8 @@ async def _exec_map_editor(action: str, payload: dict[str, Any], data_dir: Path,
         return res
     if action == "undo":
         return await me.undo_last_batch(bridge, payload.get("batchId"), skip_conflicts=bool(payload.get("skipConflicts", False)))
-    if action == "save_preset":
-        return me.library.save_preset(str(payload.get("name") or "camp_preset"), list(payload.get("items") or []), list(payload.get("tags") or []))
-    if action == "place_preset":
-        res = await me.place_preset(bridge, preset_id=str(payload.get("presetId") or ""), anchor_pos=list(payload.get("anchorPos") or [0, 0, 0]))
-        if isinstance(res, dict) and res.get("ok"):
-            from ..engines.creation_flow import CreationFlowManager, link_map_placement_result
-            cf = workbench_service(CreationFlowManager, data_dir)
-            link_map_placement_result(cf, me, res, project_id=str(payload.get("projectId") or ""))
-        return res
     if action == "catalog":
-        return me.get_catalog()
+        return {k: v for k, v in me.get_catalog().items() if k != "atmospherePresets"}
     if action == "sculpt_terrain":
         return await me.sculpt_terrain(
             bridge,
@@ -148,12 +156,6 @@ async def _exec_map_editor(action: str, payload: dict[str, Any], data_dir: Path,
             min_clearance=float(payload.get("minClearance", 4.0)),
             max_ground_gap=float(payload.get("maxGroundGap", 1.5)),
         )
-    if action == "apply_atmosphere":
-        return await me.apply_atmosphere_preset(
-            bridge,
-            str(payload.get("presetId") or "rainy_night_camp"),
-            overrides=payload.get("overrides"),
-        )
     if action == "manage_layer":
         return me.manage_layer(
             str(payload.get("layerName") or "default"),
@@ -177,16 +179,8 @@ async def _exec_map_editor(action: str, payload: dict[str, Any], data_dir: Path,
 
 async def _exec_playable(action: str, sid: str, payload: dict[str, Any], data_dir: Path, bridge: Any) -> dict[str, Any]:
     pm = workbench_service(PlaytestTuningManager, data_dir)
-    if action == "templates":
-        return {"ok": True, "templates": pm.list_templates(), "sessions": pm.list_sessions()}
-    if action == "create":
-        return pm.create_session(
-            template_id=str(payload.get("templateId") or "rainy_night_wayfinding"),
-            idea=str(payload.get("idea") or ""),
-            choices=dict(payload.get("choices") or payload.get("scopingAnswers") or {}),
-            studio_id=str(payload.get("expectedStudioId") or payload.get("studioId") or ""),
-            project_id=str(payload.get("projectId") or ""),
-        )
+    if action == "sessions":
+        return {"ok": True, "sessions": pm.list_sessions()}
     if action == "deploy":
         return await pm.deploy_playable(
             bridge,
@@ -219,8 +213,18 @@ async def _exec_asset_vfx(name: str, action: str, args: dict[str, Any], payload:
         aw = workbench_service(AssetWorkbenchManager, data_dir)
         if action == "list_drafts":
             return {"ok": True, "drafts": aw.list_drafts()}
+        if any(key in payload for key in ("presetId", "preset_id", "propPresetId", "paletteId", "treeRecipe")):
+            return {"ok": False, "error": "请直接提供具体的模型部件或材质数据。"}
         if action == "create_draft":
-            return {"ok": True, "draft": aw.create_asset_draft(name=str(payload.get("name") or "Asset"), category=str(payload.get("category") or "props"), dimensions=list(payload.get("dimensions") or [1.4, 2.8, 1.4]), color_hex=str(payload.get("colorHex") or "#c8a97e"), vfx_sockets=list(payload.get("vfxSockets") or []))}
+            from .basic_models import save_model
+            from .editor_tasks import apply_part_edits
+            parts = payload.get("parts")
+            if not isinstance(parts, list) or not parts or not all(isinstance(p, dict) for p in parts):
+                return {"ok": False, "error": "缺少模型生成的部件，未创建草稿。"}
+            validated = apply_part_edits([], {"edits": [{**p, "index": "new"} for p in parts]})
+            draft = save_model(str(payload.get("name") or "模型"), validated,
+                               {"sockets": payload.get("vfxSockets"), "category": payload.get("category")}, manager=aw)
+            return {"ok": True, "draft": draft, "parts": draft["parts"], "draftId": draft["draftId"]}
         if action == "replace_in_place":
             return await aw.replace_in_place(bridge, target_object_ids=list(payload.get("targetObjectIds") or []), draft_id=str(payload.get("draftId") or ""), scope=str(payload.get("scope") or "instance_only"), register_to_library=bool(payload.get("registerToLibrary", False)), library=workbench_service(MapEditorEngine, data_dir).library)
         if action == "rollback":
@@ -249,14 +253,6 @@ async def _exec_asset_vfx(name: str, action: str, args: dict[str, Any], payload:
             return aw.get_manual_overlay(str(payload.get("draftId") or ""))
         if action == "clear_manual_overlay":
             return aw.clear_manual_overlay(str(payload.get("draftId") or ""))
-        if action == "generate_parametric_prop":
-            return aw.generate_parametric_prop_draft(
-                preset_id=str(payload.get("presetId") or "cabin"),
-                params=payload.get("params") if isinstance(payload.get("params"), dict) else None,
-                draft_id=str(payload.get("draftId") or ""),
-                name=str(payload.get("name") or ""),
-                palette_id=str(payload.get("paletteId") or ""),
-            )
         if action == "list_versions":
             return aw.list_versions(str(payload.get("draftId") or ""))
         if action == "restore_version":
@@ -279,14 +275,6 @@ async def _exec_asset_vfx(name: str, action: str, args: dict[str, Any], payload:
                 target_part=str(payload.get("targetPart") or ""),
                 object_id=str(payload.get("objectId") or ""),
             )
-        if action == "apply_material_preset":
-            return aw.apply_material_preset(
-                str(payload.get("draftId") or ""),
-                str(payload.get("presetId") or "brushed_steel"),
-                material_id=str(payload.get("materialId") or "primary"),
-                target_part=str(payload.get("targetPart") or ""),
-                object_id=str(payload.get("objectId") or ""),
-            )
         if action == "configure_rig":
             return aw.configure_rig_and_sockets(
                 str(payload.get("draftId") or ""),
@@ -304,23 +292,25 @@ async def _exec_asset_vfx(name: str, action: str, args: dict[str, Any], payload:
             return aw.import_roundtrip_package(dict(payload.get("package") or {}), overwrite_draft_id=str(payload.get("overwriteDraftId") or ""))
         if action == "audit_quality":
             return aw.audit_asset_quality(str(payload.get("draftId") or ""))
-        if action == "tree_presets":
-            return aw.list_tree_presets()
-        if action in ("configure_tree", "voice_tune_tree"):
-            return aw.configure_parametric_tree(
-                draft_id=str(payload.get("draftId") or ""),
-                name=str(payload.get("name") or ""),
-                species=str(payload.get("species") or ""),
-                recipe_patch=payload.get("recipe") if isinstance(payload.get("recipe"), dict) else None,
-                voice_utterance=str(payload.get("voiceUtterance") or payload.get("utterance") or ""),
-                lod_level=payload.get("lodLevel"),
-            )
         return {"ok": False, "error": f"unknown asset_workbench_action: {action}"}
     vw = workbench_service(VfxWorkbenchManager, data_dir)
-    vid = str(args.get("vfx_id") or payload.get("vfxId") or "wind_lantern_flame")
+    vid = str(args.get("vfx_id") or payload.get("vfxId") or "").strip()
     lid = str(args.get("layer_id") or payload.get("layerId") or "")
-    if action == "list_presets":
-        return {"ok": True, "presets": vw.list_presets()}
+    if action == "list_effects":
+        return {"ok": True, "effects": [p for p in vw.list_presets() if p.get("vfxId") != "wind_lantern_flame"]}
+    if action == "create_effect":
+        layers = payload.get("layers")
+        if not isinstance(layers, list) or not layers or not all(
+                isinstance(layer, dict) and layer.get("type") and isinstance(layer.get("params"), dict)
+                and layer["params"] for layer in layers):
+            return {"ok": False, "error": "请提供模型生成的特效层及其参数。"}
+        effect = vw.create_vfx_preset(name=str(payload.get("name") or "Custom VFX"), layers=layers,
+                                      description=str(payload.get("description") or ""))
+        return {"ok": True, "effect": effect, "vfxId": effect["vfxId"]}
+    if action not in ("catalog", "list_mounts", "list_event_bindings", "import_bundle") and not vid:
+        return {"ok": False, "error": "未指定特效，请先生成特效或选择已有作品。"}
+    if vid == "wind_lantern_flame" and action not in ("set_mount_enabled", "detach_mount"):
+        return {"ok": False, "error": "请先用 create_effect 提供原创特效层。"}
     if action == "preview_offline":
         return vw.preview_offline(vid)
     if action == "update_layer":
@@ -332,7 +322,7 @@ async def _exec_asset_vfx(name: str, action: str, args: dict[str, Any], payload:
             bridge,
             vfx_id=vid,
             target_object_id=str(payload.get("targetObjectId") or ""),
-            socket_name=str(payload.get("socketName") or "lantern_flame"),
+            socket_name=str(payload.get("socketName") or "Socket_VFX"),
             register_to_library=bool(payload.get("registerToLibrary", False)),
             asset_name=payload.get("assetName"),
             library=workbench_service(MapEditorEngine, data_dir).library,
@@ -380,8 +370,6 @@ async def _exec_asset_vfx(name: str, action: str, args: dict[str, Any], payload:
         )
     if action == "catalog":
         return vw.get_catalog()
-    if action == "create_preset":
-        return {"ok": True, "preset": vw.create_vfx_preset(name=str(payload.get("name") or "Custom VFX"), layers=list(payload.get("layers") or []), description=str(payload.get("description") or ""), vfx_id=payload.get("vfxId"))}
     if action == "configure_timeline":
         return vw.configure_timeline(vid, duration_sec=float(payload.get("durationSec", 2.0)), loop=bool(payload.get("loop", True)), fps=int(payload.get("fps", 30)), phases=payload.get("phases"))
     if action == "add_timeline_cue":
@@ -407,8 +395,6 @@ async def _exec_asset_vfx(name: str, action: str, args: dict[str, Any], payload:
         return vw.export_vfx_bundle(vid, include_bindings=bool(payload.get("includeBindings", True)))
     if action == "import_bundle":
         return vw.import_vfx_bundle(dict(payload.get("bundle") or {}), new_vfx_id=str(payload.get("newVfxId") or ""), new_name=str(payload.get("newName") or ""))
-    if action == "clone_preset":
-        return vw.clone_vfx_preset(vid, new_name=str(payload.get("newName") or ""), target_scene=str(payload.get("targetScene") or ""))
     if action == "batch_attach":
         cf = workbench_service(CreationFlowManager, data_dir)
         cf._reload_if_changed()
@@ -590,6 +576,8 @@ async def execute_creator_workbench_tool(
                     target_object_ids=target_ids,
                 )
             if action == "attach_vfx_sync":
+                if str(payload.get("vfxId") or "").strip() in ("", "wind_lantern_flame"):
+                    return {"ok": False, "error": "请先生成并指定原创特效。"}
                 return await cf.attach_vfx_and_sync(
                     vfx_id=str(payload.get("vfxId") or ""),
                     draft_id=str(payload.get("draftId") or ""),

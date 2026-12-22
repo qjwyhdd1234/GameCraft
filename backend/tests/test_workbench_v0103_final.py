@@ -10,7 +10,6 @@ from typing import Any
 from backend.gas.agent.creator_workbench_tools import execute_creator_workbench_tool
 from backend.gas.engines.asset_vfx_workbench import (
     MODELING_SUBCATEGORY_CATALOG,
-    PBR_MATERIAL_PRESETS,
     VFX_SUBCATEGORY_CATALOG,
     AssetWorkbenchManager,
     VfxWorkbenchManager,
@@ -130,7 +129,7 @@ class TestWorkbenchV0103Final(unittest.TestCase):
         self.assertTrue(cat["ok"])
         self.assertEqual(cat["totalSubcategories"], 12)
         self.assertEqual(len(MODELING_SUBCATEGORY_CATALOG), 12)
-        self.assertGreaterEqual(len(PBR_MATERIAL_PRESETS), 8)
+        self.assertNotIn("materialPresets", cat)
 
         draft = aw.create_asset_draft(
             name="CyberKatana",
@@ -146,8 +145,7 @@ class TestWorkbenchV0103Final(unittest.TestCase):
         self.assertTrue(v1["ok"])
         v1_id = v1["version"]["versionId"]
 
-        # Apply PBR preset
-        mat = aw.apply_material_preset(did, "brushed_steel")
+        mat = aw.update_material_profile(did, metallic=0.84, roughness=0.32, roblox_material="Metal")
         self.assertTrue(mat["ok"])
         self.assertEqual(mat["material"]["robloxMaterial"], "Metal")
         self.assertIn("@@GAS_JSON@@", mat["luau"])

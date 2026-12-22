@@ -12,6 +12,7 @@ from collections import Counter, defaultdict
 from datetime import datetime
 import json
 import os
+import re
 from pathlib import Path
 import sys
 import threading
@@ -52,6 +53,8 @@ def _fmt_sec(val: Any) -> str:
         v = float(val or 0.0)
     except (TypeError, ValueError):
         return "0s"
+    if 0 < v < 0.1:
+        return f"{v * 1000:.1f}ms"
     if v < 60:
         return f"{v:.1f}s" if v < 10 else f"{int(round(v))}s"
     m = int(v // 60)
@@ -106,6 +109,29 @@ def _split_tool_failures(tool_events: list[dict[str, Any]]) -> tuple[list[dict[s
         else:
             final_failed.append(te)
     return recovered, final_failed
+
+
+def _number(value: Any) -> str:
+    return f"{value:,}" if isinstance(value, (int, float)) else "未报告"
+
+
+def _safe_diagnostic(value: Any) -> Any:
+    """Keep credentials and private reasoning out of persisted reports."""
+    if isinstance(value, dict):
+        return {key: _safe_diagnostic(item) for key, item in value.items()
+                if str(key).replace("_", "").lower() not in {
+                    "thinking", "thinkingtext", "thinkingdelta", "reasoning", "reasoningcontent",
+                    "reasoningtext", "thought", "thoughts", "apikey", "authorization", "accesstoken",
+                    "refreshtoken", "password", "secret",
+                }}
+    if isinstance(value, list):
+        return [_safe_diagnostic(item) for item in value]
+    if isinstance(value, str):
+        value = re.sub(r"(?is)<(think|thinking|reasoning)>.*?(?:</\1>|$)", "[已隐藏]", value)
+        value = re.sub(r"(?i)\bBearer\s+[^\s,]+|\b(?:sk-|AIza)[\w-]{12,}", "[已隐藏]", value)
+        return re.sub(r"""(?i)(\b(?:api[_-]?key|key|access_token|password)["']?\s*[:=]\s*["']?)[^\s&"',}]+""",
+                      r"\1[已隐藏]", value)
+    return value
 
 
 def analyze_turn_diagnostics(record: dict[str, Any]) -> list[dict[str, str]]:
@@ -226,7 +252,7 @@ def analyze_turn_diagnostics(record: dict[str, Any]) -> list[dict[str, str]]:
                 "severity": "P1",
                 "code": "slow_turn",
                 "title": f"本轮总耗时偏慢（{_fmt_sec(dur)}）",
-                "detail": f"模式={speed}，工具调用 {len(tool_events)} 次，LLM 请求 {metrics.get('llmCalls', 0)} 次。",
+                "detail": f"模式={speed}，工具调用 {len(tool_events)} 次，LLM 请求 {_number(metrics.get('modelRequests', metrics.get('llmCalls')))} 次。",
             }
         )
 
@@ -301,7 +327,7 @@ def analyze_turn_diagnostics(record: dict[str, Any]) -> list[dict[str, str]]:
             }
         )
     cache_pct = float(metrics.get("cacheHitPct") or 0.0)
-    if total_tok >= 25_000 and cache_pct < 30.0:
+    if metrics.get("cacheHitPct") is not None and total_tok >= 25_000 and cache_pct < 30.0:
         findings.append(
             {
                 "severity": "P2",
@@ -318,7 +344,7 @@ def analyze_turn_diagnostics(record: dict[str, Any]) -> list[dict[str, str]]:
                 "severity": "P2",
                 "code": "high_cost",
                 "title": f"本轮估算消耗偏高（${cost_usd:.2f}）",
-                "detail": f"模型 {metrics.get('model') or record.get('model') or '?'}，LLM 调用 {metrics.get('llmCalls', 0)} 次。",
+                "detail": f"模型 {metrics.get('model') or record.get('model') or '?'}，LLM 调用 {_number(metrics.get('modelRequests', metrics.get('llmCalls')))} 次。",
             }
         )
 
@@ -346,18 +372,24 @@ def render_turn_report_md(record: dict[str, Any]) -> str:
 
     cost_val = metrics.get("costUsd")
     cost_str = f"${cost_val:.4f}" if isinstance(cost_val, (int, float)) else "-"
-    outer_cli = metrics.get("outerCliCalls")
-    inner_llm = metrics.get("innerLlmCalls")
+    requested = metrics.get("requestedModel") or record.get("model") or metrics.get("model") or "未记录"
+    effective = metrics.get("effectiveModel") or "未记录"
+    reported = metrics.get("reportedModel") or "服务端未报告"
+    requests = _number(metrics.get("modelRequests", metrics.get("llmCalls")))
     llm_label = (
-        f"外层 CLI `{outer_cli}` 次 / 内部模型 `{inner_llm}` 次"
-        if (outer_cli is not None or inner_llm is not None)
-        else f"LLM `{metrics.get('llmCalls', 0)}` 次"
+        f"请求 {requests} / 有效响应 {_number(metrics.get('modelResponses'))}"
+        f" / 用量报告 {_number(metrics.get('usageReports'))}"
     )
+    if str(record.get("provider") or metrics.get("provider") or "").startswith("cli_") or metrics.get("outerCliCalls") is not None:
+        llm_label += (f" / CLI 启动 {_number(metrics.get('outerCliCalls'))}"
+                      f" / 内部模型 {_number(metrics.get('innerLlmCalls'))}")
+    cache = metrics.get("cacheHitPct")
+    cache_label = f"{cache}%" if cache is not None else "未报告"
     recovered_failures, final_failed_tools = _split_tool_failures(tool_events)
     union_sec = metrics.get("toolWallUnionSec")
     if not isinstance(union_sec, (int, float)):
         union_sec, _ = _compute_tool_wall_union_sec(tool_events)
-    in_tok_val = int(metrics.get("cumulativeInputTokens") or metrics.get("inputTokens") or 0)
+    in_tok_val = _number(metrics.get("cumulativeInputTokens", metrics.get("inputTokens")))
     peak_in_val = int(metrics.get("peakSingleInputTokens") or 0)
     cur_ctx_val = int(metrics.get("currentContextTokens") or 0)
     ctx_suffix = (
@@ -365,7 +397,10 @@ def render_turn_report_md(record: dict[str, Any]) -> str:
         if (peak_in_val > 0 or cur_ctx_val > 0)
         else ""
     )
-    first_prev = metrics.get("firstPreviewSec")
+    phases = metrics.get("phaseTimings") or {}
+    first_prev = phases.get("firstPreviewSec", metrics.get("firstPreviewSec"))
+    route_sec = phases.get("routeDoneSec")
+    setup_sec = phases.get("setupDoneSec")
     lines: list[str] = [
         f"# GameCraft · 单轮运行诊断报告 (`{record.get('turnId', '')}`)",
         "",
@@ -374,7 +409,9 @@ def render_turn_report_md(record: dict[str, Any]) -> str:
         f"| 时间 / 版本 | `{record.get('timestamp', '')}` · `v{record.get('appVersion', __version__)}` |",
         f"| 结果状态 | `{record.get('status', 'ok')}` |",
         f"| 项目 / 会话 | `{record.get('projectId', '')}` / `{record.get('sessionId', '')}` |",
-        f"| 通道 / 模型 | `{record.get('provider', '')}` / `{metrics.get('model') or record.get('model') or ''}` |",
+        f"| 通道 / 请求模型 | `{record.get('provider') or metrics.get('provider') or '-'}` / `{requested}` |",
+        f"| 实际请求参数 / 服务端模型 | `{effective}` / `{reported}` |",
+        f"| 请求强度 / 实际发出 | `{metrics.get('requestedEffort') or metrics.get('effort') or '未记录'}` / `{metrics.get('effectiveEffort') or '未记录'}` |",
         f"| 模式 / 通道 | `{record.get('mode', '')}` · `{record.get('speed', '')}` · `{record.get('lane', '')}` |",
         f"| 工作流 / 参考图 | `{record.get('workflowDomain') or '-'}`"
         + (f" / `{record.get('subTrack')}`" if record.get("subTrack") else "")
@@ -382,7 +419,8 @@ def render_turn_report_md(record: dict[str, Any]) -> str:
         + (f" (`{record.get('refRel')}`)" if record.get("refRel") else "")
         + " |",
         f"| 耗时 / 首字 / 首预览 | `{_fmt_sec(metrics.get('durationSec'))}` / `{_fmt_sec(metrics.get('ttftSec')) if metrics.get('ttftSec') is not None else '-'}` / `{_fmt_sec(first_prev) if first_prev is not None else '-'}` |",
-        f"| Token / 缓存 / 费用 | 总 `{int(metrics.get('totalTokens') or 0):,}`（累计↑`{in_tok_val:,}`{ctx_suffix} ↓`{int(metrics.get('outputTokens') or 0):,}`）· 缓存 `{metrics.get('cacheHitPct', 0)}%` · 估算 `{cost_str}` |",
+        f"| 路由完成 / 准备完成（自请求起） | `{_fmt_sec(route_sec) if route_sec is not None else '-'}` / `{_fmt_sec(setup_sec) if setup_sec is not None else '-'}` |",
+        f"| Token / 缓存 / 费用 | 总 `{_number(metrics.get('totalTokens'))}`（累计↑`{in_tok_val}`{ctx_suffix} ↓`{_number(metrics.get('outputTokens'))}`）· 缓存 `{cache_label}` · 估算 `{cost_str}` |",
         f"| LLM / 工具次数 | {llm_label} · 工具 `{len(tool_events)}` 次（并集壁钟 `{_fmt_sec(union_sec)}` · 已恢复 `{len(recovered_failures)}` · 最终失败 `{len(final_failed_tools)}`） |",
         "",
         "## 用户指令",
@@ -542,6 +580,7 @@ def record_turn_diagnostic(
         "traceback": (traceback_text or "")[:2800],
         "archivedScripts": list(archived_scripts or [])[-10:],
     }
+    record = _safe_diagnostic(record)
     record["findings"] = analyze_turn_diagnostics(record)
     report_md = render_turn_report_md(record)
 

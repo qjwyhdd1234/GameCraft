@@ -232,8 +232,9 @@ def _strip_constraint_clauses(text: str) -> str:
     stripped = _FORBID_BA_ZH_RE.sub(" ", stripped)
     stripped = _LOCK_ZH_RE.sub(" ", stripped)
     stripped = _FORBID_BLOCK_ZH_RE.sub(" ", stripped)
-    stripped = _PRESERVE_ZH_RE.sub(" ", stripped)
+    # Strip the complete suffix form first so “树干保持不变” cannot leave a dangling “树干”.
     stripped = _UNCHANGED_ZH_RE.sub(" ", stripped)
+    stripped = _PRESERVE_ZH_RE.sub(" ", stripped)
     stripped = _FORBID_EN_RE.sub(" ", stripped)
     stripped = _PRESERVE_EN_RE.sub(" ", stripped)
     return stripped
@@ -429,7 +430,7 @@ def resolve_intent(
         undo_mechanism = "snapshot_undo"
         spoken_plan = (
             f"好的，我直接在预览工作台推进，{preserve_suffix}"
-            "每一步都支持撤销。"
+            "完成后请查看操作结果和可用的撤销方式。"
         )
 
     resolution: dict[str, Any] = {
@@ -575,7 +576,8 @@ def build_operation_receipt(
         eff_token = str(undo_token or "").strip()
         if not eff_token and (eff_cp or eff_kind == "workbench_undo"):
             eff_token = f"undo:{op_id}:{t_id}:{eff_cp or 'wb'}"
-        if not eff_cp and eff_kind != "workbench_undo":
+        map_undo = eff_kind == "map_batch" and re.fullmatch(r"maptx_[0-9a-f]{10}", eff_token)
+        if not eff_cp and eff_kind != "workbench_undo" and not map_undo:
             eff_token = ""
             eff_kind = "none"
     else:

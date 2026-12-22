@@ -1,0 +1,110 @@
+{
+  "kind": "offline_pure_functions",
+  "actualWrites": 0,
+  "onlineRequests": 0,
+  "selectionParsing": [
+    {
+      "text": "不要改成红色",
+      "strategy": "execute_with_checkpoint",
+      "risk": "low",
+      "speed": "fast",
+      "parsedOp": "color"
+    },
+    {
+      "text": "先不要往右移3格",
+      "strategy": "execute_with_checkpoint",
+      "risk": "low",
+      "speed": "fast",
+      "parsedOp": "move_by"
+    },
+    {
+      "text": "不用把它移到(1,2,3)",
+      "strategy": "execute_with_checkpoint",
+      "risk": "low",
+      "speed": "fast",
+      "parsedOp": "move_to"
+    },
+    {
+      "text": "往右移3格可以吗",
+      "strategy": "execute_with_checkpoint",
+      "risk": "low",
+      "speed": "fast",
+      "parsedOp": "move_by"
+    },
+    {
+      "text": "删除这个模型？",
+      "strategy": "execute_with_checkpoint",
+      "risk": "low",
+      "speed": "fast",
+      "parsedOp": "delete"
+    },
+    {
+      "text": "请把它改成红色",
+      "strategy": "execute_with_checkpoint",
+      "risk": "low",
+      "speed": "fast",
+      "parsedOp": "color"
+    }
+  ],
+  "eventInference": {
+    "dreamcraft execute-luau --code \"return 2+2\"": [
+      "studio_touched"
+    ],
+    "echo dreamcraft scene-patch": [
+      "studio_touched"
+    ],
+    "cat sample.luau": [
+      "code_touched"
+    ],
+    "echo snapshot": [
+      "visual_verified"
+    ]
+  },
+  "voiceNavigation": {
+    "打开地图编辑器": [
+      "ui.toggle_panel",
+      {
+        "panel": "creator_workbench",
+        "open": true,
+        "tab": "map"
+      }
+    ],
+    "复制当前部件": [
+      "ui.workbench_action",
+      {
+        "action": "model_duplicate_part"
+      }
+    ]
+  },
+  "editorSubject": {
+    "做一个木桶": "木桶",
+    "做一个日晷": null,
+    "做一个日晷的模型": "日晷",
+    "做一个日晷的模型，铜质": null
+  },
+  "scenePredicate": {
+    "给我把实机画面里的场景变成一片梦幻的童话森林": true,
+    "给我把实机画面里的场景变成一片梦幻的童话村庄": false
+  },
+  "toolSchemas": {
+    "mapCount": 45,
+    "gameplayCount": 35,
+    "onlyInMapVsGameplay": [
+      "asset_workbench_action",
+      "blender_run",
+      "find_reference_art",
+      "generate_concept_art",
+      "inspect_glb",
+      "map_editor_action",
+      "roblox_open_cloud_invoke",
+      "roblox_open_cloud_upload_asset",
+      "sculta_eval",
+      "vfx_workbench_action"
+    ]
+  },
+  "agyMicroFast": {
+    "gemini-4-neon-high": "gemini-4-neon-low",
+    "gemini-helium-high": "gemini-helium-low"
+  },
+  "usageMissingCounter": 0
+}

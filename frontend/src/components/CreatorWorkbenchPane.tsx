@@ -2,9 +2,9 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { Boxes, ChevronDown, Keyboard, Layers, Map as MapIcon, PanelLeft, Play, Pause, RefreshCw, Send, Sparkles, UserRound, X } from "lucide-react";
 import { EntityInspector, type DraftPreview } from "./EntityInspector";
-import { DEMO_LANTERN_PARTS, DEMO_TREE_PARTS, RenderStage3D, type EntityStageState, type StagePart, type StageSocket, type VfxStageState } from "./RenderStage3D";
+import { RenderStage3D, partBounds, type EntityStageState, type StagePart, type StageSocket, type VfxStageState } from "./RenderStage3D";
+import type { TurnDeliverable } from "../types";
 import { api, getAuthHeaders } from "../api";
-import { COLOR_PALETTES, PROP_PRESETS, applyColorPaletteToParts, generateParametricProp, type PaletteId, type PropPresetId } from "./parametricProps";
 
 export type WorkbenchTab = "entity" | "map" | "playable" | "workbench" | "vfx" | "multi" | "m4";
 export type EditingSource = "demo" | "draft" | "studio" | "library";
@@ -23,10 +23,7 @@ export type StageAgent = (action: string, payload: Record<string, any>) => Promi
 export const viewActions = new Set([
   "camera", "wireframe", "sockets", "manual_panels", "manual_cmd", "split_live",
   "vfx_play", "vfx_speed", "vfx_backdrop", "vfx_on_prop", "model_select_part",
-  "entity_jump", "load_studio_target",
-  "gizmo", "model_add_part", "model_prop_preset", "model_palette",
-  "model_ground_snap", "model_duplicate_part", "model_mirror_part",
-  "model_undo", "model_redo", "model_add_socket",
+  "entity_jump", "gizmo",
 ]);
 
 export type WorkbenchScopeLabel = "本地草案" | "素材版本" | "单个实例" | "多个实例" | "实机全局";
@@ -247,12 +244,10 @@ function loadOverlayFromStorage(projectId: string, draftId: string): ManualPartO
 function computePartsDimensions(parts: StagePart[], scale: [number, number, number]): [number, number, number] {
   let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity, minZ = Infinity, maxZ = -Infinity;
   for (const p of parts) {
-    const hx = Math.abs(p.size[0] || 0) * 0.5;
-    const hy = Math.abs(p.size[1] || 0) * 0.5;
-    const hz = Math.abs(p.size[2] || 0) * 0.5;
-    minX = Math.min(minX, p.pos[0] - hx); maxX = Math.max(maxX, p.pos[0] + hx);
-    minY = Math.min(minY, p.pos[1] - hy); maxY = Math.max(maxY, p.pos[1] + hy);
-    minZ = Math.min(minZ, p.pos[2] - hz); maxZ = Math.max(maxZ, p.pos[2] + hz);
+    const [x0, x1, y0, y1, z0, z1] = partBounds(p);
+    minX = Math.min(minX, x0); maxX = Math.max(maxX, x1);
+    minY = Math.min(minY, y0); maxY = Math.max(maxY, y1);
+    minZ = Math.min(minZ, z0); maxZ = Math.max(maxZ, z1);
   }
   if (!Number.isFinite(minX)) {
     return [Math.max(0.1, scale[0]), Math.max(0.1, scale[1]), Math.max(0.1, scale[2])];
@@ -289,26 +284,37 @@ export const CreatorWorkbenchPane: React.FC<{
   agentRef: React.RefObject<StageAgent | null>;
   workbenchActionRef?: React.RefObject<((action: string, payload: Record<string, any>) => Promise<Record<string, any>>) | null>;
   agentJob?: { title: string; stage: string };
+  modelChat?: boolean;
+  modelProgress?: string;
+  canvasOnly?: boolean;
+  onReturnToEditor?: () => void;
+  onToggleChat?: () => void;
+  draftRequest?: TurnDeliverable | null;
+  onDraftHandled?: (request: TurnDeliverable) => void;
   commandEvent?: { seq: number; action: string; payload: Record<string, any> } | null;
   onClose: () => void;
-}> = ({ tab, project, session, pick, connected, live, splitLive, onToggleSplitLive, onLive, onTabChange, onSendCommand, commandEvent, onClose, agentRef, workbenchActionRef, agentJob }) => {
+}> = ({ tab, project, session, pick, connected, live, splitLive, onToggleSplitLive, onLive, onTabChange, onSendCommand, commandEvent, modelChat, modelProgress, canvasOnly, onReturnToEditor, onToggleChat, draftRequest, onDraftHandled, onClose, agentRef, workbenchActionRef, agentJob }) => {
   const [statusMsg, setStatusMsg] = useState("");
   const [localStageCmd, setLocalStageCmd] = useState<{ seq: number; action: string; payload: Record<string, any> } | null>(null);
   const [lastJson, setLastJson] = useState("");
-  const [showManualPanels, setShowManualPanels] = useState(true);
+  const [manualPanels, setShowManualPanels] = useState(true);
+  const showManualPanels = manualPanels && !canvasOnly;
   const [showCmdBar, setShowCmdBar] = useState(false);
   const [cmdInput, setCmdInput] = useState("");
   const [cmdSending, setCmdSending] = useState(false);
   const [moreOpen, setMoreOpen] = useState(false);
-  const [activeFlowMode, setActiveFlowMode] = useState<string>("direct_3d_map");
+  const [activeFlowMode, setActiveFlowMode] = useState<string>(tab === "workbench" ? "standalone_prop_asset" : "direct_3d_map");
 
   const [assets, setAssets] = useState<any[]>([]);
   const [mapState, setMapState] = useState<any>(null);
-  const [layout, setLayout] = useState({ maxItems: 24, minSpacing: 6, seed: 42, assetIds: ["camp_pine_tree"] });
+  const [layout, setLayout] = useState({ maxItems: 24, minSpacing: 6, seed: 42, assetIds: [] as string[] });
   const [placements, setPlacements] = useState<any[]>([]);
   const [scatterPlanId, setScatterPlanId] = useState<string>("");
   const [scatterAssetVersions, setScatterAssetVersions] = useState<Record<string, string> | null>(null);
-  const mapPayload = { ...layout, region: [-40, -40, 40, 40], density: 0.02, projectId: project };
+  const [generatedMapAsset, setGeneratedMapAsset] = useState<{ id: string; parts: any[] }>();
+  const mapPayload = { ...layout,
+    ...(generatedMapAsset && layout.assetIds.length === 1 && layout.assetIds[0] === generatedMapAsset.id
+      ? { generatedParts: generatedMapAsset.parts } : {}), region: [-40, -40, 40, 40], density: 0.02, projectId: project };
   const mapView = useRef<SVGSVGElement>(null);
   const [entityDraft, setEntityDraft] = useState<DraftPreview>();
   const [undoDraft, setUndoDraft] = useState<{ revision: string; restore: () => void; jobId?: string }>();
@@ -329,13 +335,14 @@ export const CreatorWorkbenchPane: React.FC<{
   const [lastFailure, setLastFailure] = useState<ActionFailureInfo | null>(null);
   const actionInFlightRef = useRef<Set<string>>(new Set());
   const [busyKeys, setBusyKeys] = useState<string[]>([]);
-  const [selectedVfxPresetId, setSelectedVfxPresetId] = useState<string>("wind_lantern_flame");
-  const [vfxSocketName, setVfxSocketName] = useState<string>("lantern_flame");
+  const [selectedVfxPresetId, setSelectedVfxPresetId] = useState<string>("");
+  const [vfxSocketName, setVfxSocketName] = useState<string>("Socket_VFX");
   const [vfxAttachScope, setVfxAttachScope] = useState<"instance_only" | "draft_all">("instance_only");
   const [vfxBindings, setVfxBindings] = useState<Record<string, VfxBindingRecord>>({});
   const [lastWritebackInfo, setLastWritebackInfo] = useState<{ objectId: string; replacementId: string } | null>(null);
-  const [stageParts, setStageParts] = useState<StagePart[]>(DEMO_TREE_PARTS);
-  const [stageSockets, setStageSockets] = useState<StageSocket[]>([{ name: "lantern_flame", offset: [0, 5.2, 0] }]);
+  const [modelLoad, setModelLoad] = useState(0);
+  const [stageParts, setStageParts] = useState<StagePart[]>([]);
+  const [stageSockets, setStageSockets] = useState<StageSocket[]>([]);
   type LoadedTargetInfo = { objectId: string; path: string; name: string; className: string; isSingleMesh: boolean; partCount: number; totalPartCount?: number; truncated?: boolean; hasDuplicateNames?: boolean; pivot?: number[]; baselineVersionId?: string; studioId?: string } | null;
   type ModelUndoSnapshot = {
     parts: StagePart[];
@@ -347,15 +354,13 @@ export const CreatorWorkbenchPane: React.FC<{
     targetIds: string;
     scaleXYZ: [number, number, number];
     tintHex: string;
-    activePropPreset: PropPresetId | "";
-    propParams: Record<string, number>;
-    treeDraftId: string;
+    legacyDraftId: string;
     stageDirty?: boolean;
     manualOverlay?: ManualPartOverlay;
     parametricBaseParts?: StagePart[] | null;
     jobId?: string;
   };
-  const [stageTitle, setStageTitle] = useState("示例模型 · 萤光森林树");
+  const [stageTitle, setStageTitle] = useState("空白画布");
   const [loadedTarget, setLoadedTarget] = useState<LoadedTargetInfo>(null);
   const [loadError, setLoadError] = useState("");
   const [targetReplacements, setTargetReplacements] = useState<Record<string, string>>({});
@@ -364,14 +369,21 @@ export const CreatorWorkbenchPane: React.FC<{
   const [tintHex, setTintHex] = useState("");
   const [vfxPresets, setVfxPresets] = useState<any[]>([]);
   const [vfxState, setVfxState] = useState<VfxStageState>({
-    playing: true, speed: 1, backdrop: "night", showProp: true,
+    playing: true, speed: 1, backdrop: "night", showProp: false,
     layers: {
-      core: { enabled: true, intensity: 1.0, color: "#ff9e2c" },
-      sparks: { enabled: true, rate: 28, color: "#fde047" },
-      smoke: { enabled: true, opacity: 0.45, color: "#94a3b8" },
-      light: { enabled: true, range: 14, color: "#fbbf24" },
+      core: { enabled: false, intensity: 1.0, color: "#ff9e2c" },
+      sparks: { enabled: false, rate: 28, color: "#fde047" },
+      smoke: { enabled: false, opacity: 0.45, color: "#94a3b8" },
+      light: { enabled: false, range: 14, color: "#fbbf24" },
     },
   });
+  useEffect(() => {
+    setSelectedVfxPresetId("");
+  }, [vfxState.layers, project]);
+  useEffect(() => {
+    setVfxTimelinePreview(null);
+    setVfxBudgetAudit(null);
+  }, [selectedVfxPresetId]);
   const [entityStage, setEntityStage] = useState<EntityStageState>({
     name: "标准角色试测体", walkSpeed: 16, jumpPower: 50, jumpHeight: 7.2,
     health: 100, maxHealth: 100, transparency: 0, lightRange: 0, autoRotate: true,
@@ -383,19 +395,15 @@ export const CreatorWorkbenchPane: React.FC<{
   const [modelUndoStack, setModelUndoStack] = useState<ModelUndoSnapshot[]>([]);
   const [modelRedoStack, setModelRedoStack] = useState<ModelUndoSnapshot[]>([]);
   const [newPartShape, setNewPartShape] = useState<"block" | "ball" | "cylinder" | "cone" | "wedge">("block");
-  const [activePropPreset, setActivePropPreset] = useState<PropPresetId | "">("");
-  const [propParams, setPropParams] = useState<Record<string, number>>({});
   const [loadingModel, setLoadingModel] = useState(false);
-  const [treeUpdating, setTreeUpdating] = useState(false);
+  const [readingDraft, setReadingDraft] = useState(false);
   const [mapCatalog, setMapCatalog] = useState<any>(null);
   const [assetCatalog, setAssetCatalog] = useState<any>(null);
   const [vfxCatalog, setVfxCatalog] = useState<any>(null);
   const [terrainOp, setTerrainOp] = useState<string>("raise");
   const [terrainMat, setTerrainMat] = useState<string>("Grass");
   const [spatialAudit, setSpatialAudit] = useState<any>(null);
-  const [selectedAtmo, setSelectedAtmo] = useState<string>("rainy_night");
   const [selectedModelSubcat, setSelectedModelSubcat] = useState<string>("props");
-  const [selectedMatPreset, setSelectedMatPreset] = useState<string>("brushed_steel");
   const [assetAudit, setAssetAudit] = useState<any>(null);
   const editingRevisionRef = useRef(0);
   const [editingCtx, setEditingCtx] = useState<EditingContext>({
@@ -417,16 +425,13 @@ export const CreatorWorkbenchPane: React.FC<{
   const targetIdsRef = useRef<string>(targetIds);
   const scaleXYZRef = useRef<[number, number, number]>(scaleXYZ);
   const tintHexRef = useRef<string>(tintHex);
-  const activePropPresetRef = useRef<PropPresetId | "">(activePropPreset);
-  const propParamsRef = useRef<Record<string, number>>(propParams);
-  const treeDraftIdRef = useRef<string>("");
+  const legacyDraftIdRef = useRef<string>("");
   const [stageDirty, setStageDirty] = useState(false);
   const stageDirtyRef = useRef(false);
   const manualOverlayRef = useRef<ManualPartOverlay>(emptyManualOverlay());
   const parametricBasePartsRef = useRef<StagePart[] | null>(null);
   const [persistingDraft, setPersistingDraft] = useState(false);
   const overlaySyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const loadedOverlayDraftRef = useRef<string>("");
   const modelUndoStackRef = useRef<ModelUndoSnapshot[]>(modelUndoStack);
   const modelRedoStackRef = useRef<ModelUndoSnapshot[]>(modelRedoStack);
   const previousRef = useRef(previous);
@@ -440,8 +445,6 @@ export const CreatorWorkbenchPane: React.FC<{
   useEffect(() => { targetIdsRef.current = targetIds; }, [targetIds]);
   useEffect(() => { scaleXYZRef.current = scaleXYZ; }, [scaleXYZ]);
   useEffect(() => { tintHexRef.current = tintHex; }, [tintHex]);
-  useEffect(() => { activePropPresetRef.current = activePropPreset; }, [activePropPreset]);
-  useEffect(() => { propParamsRef.current = propParams; }, [propParams]);
   useEffect(() => { modelUndoStackRef.current = modelUndoStack; }, [modelUndoStack]);
   useEffect(() => { modelRedoStackRef.current = modelRedoStack; }, [modelRedoStack]);
   useEffect(() => { previousRef.current = previous; }, [previous]);
@@ -480,17 +483,9 @@ export const CreatorWorkbenchPane: React.FC<{
     tintHexRef.current = next;
     setTintHex(next);
   }, []);
-  const setActivePropPresetSync = useCallback((next: PropPresetId | "") => {
-    activePropPresetRef.current = next;
-    setActivePropPreset(next);
-  }, []);
-  const setPropParamsSync = useCallback((next: Record<string, number>) => {
-    propParamsRef.current = next;
-    setPropParams(next);
-  }, []);
-  const setTreeDraftIdSync = useCallback((next: string) => {
-    treeDraftIdRef.current = next;
-    setTreeDraftId(next);
+  const setLegacyDraftIdSync = useCallback((next: string) => {
+    legacyDraftIdRef.current = next;
+    setLegacyDraftId(next);
   }, []);
   const setStageDirtySync = useCallback((next: boolean) => {
     stageDirtyRef.current = next;
@@ -543,7 +538,7 @@ export const CreatorWorkbenchPane: React.FC<{
 
   const setManualOverlaySync = useCallback((next: ManualPartOverlay, persistDraftId?: string, opts?: { skipServer?: boolean; immediate?: boolean }) => {
     manualOverlayRef.current = next;
-    const tid = persistDraftId !== undefined ? persistDraftId : (treeDraftIdRef.current || (editingCtxRef.current.source === "draft" ? (editingCtxRef.current.activeDraftId || "") : ""));
+    const tid = persistDraftId !== undefined ? persistDraftId : (legacyDraftIdRef.current || (editingCtxRef.current.source === "draft" ? (editingCtxRef.current.activeDraftId || "") : ""));
     if (tid) {
       persistOverlayToStorage(projectRef.current, tid, next);
       if (!opts?.skipServer) syncOverlayToServer(tid, next, Boolean(opts?.immediate));
@@ -552,7 +547,6 @@ export const CreatorWorkbenchPane: React.FC<{
   const clearParametricOverlay = useCallback(() => {
     parametricBasePartsRef.current = null;
     manualOverlayRef.current = emptyManualOverlay();
-    loadedOverlayDraftRef.current = "";
     if (overlaySyncTimerRef.current) {
       clearTimeout(overlaySyncTimerRef.current);
       overlaySyncTimerRef.current = null;
@@ -591,24 +585,8 @@ export const CreatorWorkbenchPane: React.FC<{
     }));
     return nextRev;
   }, [project, session, tab, setEditingCtxSync]);
-  const [treePresets, setTreePresets] = useState<Array<{ id: string; label: string }>>([
-    { id: "pine", label: "古松" },
-    { id: "oak", label: "橡树" },
-    { id: "maple", label: "红枫" },
-    { id: "sakura", label: "绯樱" },
-    { id: "birch", label: "白桦" },
-    { id: "willow", label: "垂柳" },
-    { id: "winter_dead", label: "冬树" },
-  ]);
-  const [treeDraftId, setTreeDraftId] = useState<string>("");
-  useEffect(() => { treeDraftIdRef.current = treeDraftId; }, [treeDraftId]);
-  const [treeRecipe, setTreeRecipe] = useState<Record<string, any>>({
-    species: "pine", trunkHeight: 9.5, trunkRadius: 0.48, trunkCurve: 0.18,
-    branchStartRatio: 0.38, branchAngleDeg: 58, canopySpread: 1.05, canopyDensity: 1.0,
-    seed: 42, lodLevel: 0,
-  });
-  const [treeActiveLod, setTreeActiveLod] = useState<any>(null);
-  const [treeVoiceInput, setTreeVoiceInput] = useState<string>("");
+  const [legacyDraftId, setLegacyDraftId] = useState<string>("");
+  useEffect(() => { legacyDraftIdRef.current = legacyDraftId; }, [legacyDraftId]);
   const [vfxEventType, setVfxEventType] = useState<string>("OnHit");
   const [vfxCueType, setVfxCueType] = useState<string>("emit");
   const [vfxBudgetAudit, setVfxBudgetAudit] = useState<any>(null);
@@ -618,18 +596,13 @@ export const CreatorWorkbenchPane: React.FC<{
       apiJson("/api/map-editor/catalog").then((r) => { if (r?.ok) setMapCatalog(r); }).catch(() => {}),
       apiJson("/api/workbench/assets/catalog").then((r) => { if (r?.ok) setAssetCatalog(r); }).catch(() => {}),
       apiJson("/api/workbench/vfx/catalog").then((r) => { if (r?.ok) setVfxCatalog(r); }).catch(() => {}),
-      apiJson("/api/workbench/assets/tree/presets").then((r) => {
-        if (r?.ok && Array.isArray(r.presets) && r.presets.length) {
-          setTreePresets(r.presets.map((p: any) => ({ id: String(p.id || p.species), label: String(p.label || p.id) })));
-        }
-      }).catch(() => {}),
     ]);
   }, []);
   useEffect(() => {
     bumpEditingContext({ source: "demo", activeDraftId: null, draftVersionId: null, targetObjectId: null });
     setLoadedTargetSync(null);
     setTargetIdsSync("");
-    setTreeDraftIdSync("");
+    setLegacyDraftIdSync("");
     setStageDirtySync(false);
     clearParametricOverlay();
     setLoadError("");
@@ -643,12 +616,12 @@ export const CreatorWorkbenchPane: React.FC<{
     setM4DecisionBusy("");
   }, [project, session]);
   const loadId = useRef(0);
-  const revision = React.useMemo(() => crypto.randomUUID(), [tab, project, session, stageParts, selectedPartName, stageTitle, loadedTarget, stageSockets, scaleXYZ, tintHex, pick?.path, loadingModel, loadError]);
+  const revision = React.useMemo(() => crypto.randomUUID(), [tab, project, session, stageParts, selectedPartName, stageTitle, loadedTarget, stageSockets, scaleXYZ, tintHex, pick?.path, loadingModel, readingDraft, loadError, editingCtx.revision]);
   React.useLayoutEffect(() => {
     if (tab !== "workbench") return;
     const handle: StageAgent = async (action, payload) => {
       if (payload.editor && payload.editor !== tab) return { ok: false, error: "编辑器已切换。", loading: true };
-      if (loadingModel) return { ok: false, error: "正在载入选中的模型，请稍后再试。", loading: true };
+      if (loadingModel || readingDraft) return { ok: false, error: "正在载入选中的模型，请稍后再试。", loading: true };
       if (loadError) return { ok: false, error: loadError };
       if (action === "agent.stage_snapshot") {
         const readyBy = performance.now() + 2500;
@@ -659,12 +632,37 @@ export const CreatorWorkbenchPane: React.FC<{
         if (rendered.current !== stageParts) return { ok: false, error: "建模画面还在加载，请稍后重试。" };
         const parts = stageParts.map(part => tintHex && (!selectedPartName || selectedPartName === part.name) ? { ...part, color: tintHex } : part);
         return {
-          ok: true, revision, project, session, title: stageTitle, parts, selectedPartName, scaleXYZ, sockets: stageSockets,
+          ok: true, editor: tab, revision, project, session, dirty: stageDirtyRef.current, title: stageTitle, parts, selectedPartName, scaleXYZ, sockets: stageSockets,
+          draftId: editingCtx.activeDraftId, versionId: editingCtx.draftVersionId,
           objectId: loadedTarget?.objectId || "", path: loadedTarget?.path || "",
           targetObjectId: loadedTarget?.objectId || "", targetPath: loadedTarget?.path || "",
           className: loadedTarget?.className || "", isSingleMesh: Boolean(loadedTarget?.isSingleMesh),
           truncated: Boolean(loadedTarget?.truncated), hasDuplicateNames: Boolean(loadedTarget?.hasDuplicateNames),
         };
+      }
+      if (action === "agent.restore_build") {
+        const top = modelUndoStackRef.current.at(-1);
+        if (!top?.jobId || top.jobId !== payload.jobId || payload.revision !== revision ||
+            payload.draftId !== editingCtx.activeDraftId || stageDirtyRef.current) {
+          return {ok:false,error:"目标或编辑记录已改变，保留当前画布。"};
+        }
+        flushSync(() => { undoModelEdit(); });
+        return await agentRef.current?.("agent.stage_snapshot",{editor:"workbench"}) || {ok:false};
+      }
+      if (action === "agent.bind_draft") {
+        const prev = previousRef.current;
+        if (payload.revision !== revision || !prev || !payload.jobId || prev.jobId !== payload.jobId ||
+            prev.after !== stageParts || !payload.draftId || !payload.versionId) {
+          return { ok: false, error: "画布已修改，生成结果已单独保存。" };
+        }
+        flushSync(() => {
+          bumpEditingContext({ source: "draft", activeDraftId: payload.draftId, draftVersionId: payload.versionId, targetObjectId: null });
+          setStageDirtySync(false);
+          setLifecycleState("saved");
+          setStatusMsg("已保存当前模型 · 可选中部件继续对话修改");
+        });
+        void refreshAll();
+        return { ok: true };
       }
       const parts: StagePart[] = payload.parts;
       const reqOid = typeof payload.targetObjectId === "string" ? payload.targetObjectId : "";
@@ -686,9 +684,7 @@ export const CreatorWorkbenchPane: React.FC<{
         targetIds,
         scaleXYZ,
         tintHex,
-        activePropPreset,
-        propParams,
-        treeDraftId,
+        legacyDraftId,
         stageDirty: stageDirtyRef.current,
         manualOverlay: manualOverlayRef.current,
         parametricBaseParts: parametricBasePartsRef.current,
@@ -709,6 +705,23 @@ export const CreatorWorkbenchPane: React.FC<{
           return [...stack.slice(-29), preAgentSnap];
         });
         setModelRedoStackSync([]);
+        if (payload.beginBuild) {
+          clearParametricOverlay();
+          bumpEditingContext({ source: "demo", activeDraftId: null, draftVersionId: null, targetObjectId: null });
+          setLegacyDraftIdSync("");
+          setLoadedTargetSync(null);
+          setTargetIdsSync("");
+          if (!payload.editing) {
+            setStageSocketsSync([]);
+            setSelectedPartNameSync("");
+            setScaleXYZSync([1, 1, 1]);
+          }
+        }
+        if (payload.buildTitle) {
+          setStageTitleSync(payload.buildTitle);
+          setLifecycleState("generated");
+          if (!payload.editing) setModelLoad(n => n + 1);
+        }
         setStagePartsSync(parts);
         setStageDirtySync(true);
         if (parametricBasePartsRef.current) setManualOverlaySync(nextOverlay);
@@ -722,7 +735,7 @@ export const CreatorWorkbenchPane: React.FC<{
       }
       const actual = await agentRef.current?.("agent.stage_snapshot", {});
       if (rendered.current !== parts || !actual?.ok) return { ok: false, error: "画面已切换或渲染未确认，请检查预览。" };
-      setStatusMsg("后台 Agent 已更新建模预览 · 未写入实机");
+      setStatusMsg(payload.buildTitle ? payload.label + " · " + parts.length + " 个部件 · 尚未保存" : "后台 Agent 已更新建模预览 · 未写入实机");
       return actual;
     };
     agentRef.current = handle;
@@ -740,12 +753,12 @@ export const CreatorWorkbenchPane: React.FC<{
       if (action === "agent.stage_snapshot") {
         const deadline = performance.now() + 2000;
         if (tab === "map") {
-          if (!assets.length) return { ok: false, error: "素材库还未加载，请稍后重试。", loading: true };
+
           if (placements.length && mapView.current?.childElementCount !== placements.length) {
             return { ok: false, error: "地图落点未显示。" };
           }
           return { ...base, title: "地图布局", values: layout, placements,
-            assets: Object.fromEntries(assets.map(item => [item.assetId || item.id, item.name || item.id])) };
+            assets: Object.fromEntries(assets.filter(item => item.license !== "builtin" && item.source !== "builtin_primitive").map(item => [item.assetId || item.id, item.name || item.id])) };
         }
         const expected = tab === "vfx" ? vfxState : entityStage;
         while (agentRef.current === handle && renderedDraft.current !== expected && performance.now() < deadline) {
@@ -757,7 +770,7 @@ export const CreatorWorkbenchPane: React.FC<{
         if (tab === "vfx") {
           const values = Object.fromEntries(Object.entries(vfxState.layers).flatMap(([layer, props]) =>
             Object.entries(props).map(([key, value]) => [layer + "." + key, value])));
-          return { ...base, title: "风灯特效", values };
+          return { ...base, title: "分层特效", values };
         }
         if (!entityDraft || entityDraft.blocked) return { ok: false, error: "请检查角色选择和草稿数值。" };
         const fields = Object.fromEntries(Object.entries(entityDraft.fields).filter(([, field]) =>
@@ -770,11 +783,68 @@ export const CreatorWorkbenchPane: React.FC<{
       }
       let restore: () => void;
       if (tab === "map") {
-        if (!Array.isArray(payload.placements) || !payload.placements.length || payload.placements.length > 120) {
+        if (!Array.isArray(payload.placements) || (!payload.placements.length && !payload.restoreEmpty) || payload.placements.length > 120) {
           return { ok: false, error: "缺少有效的地图落点。" };
         }
-        restore = () => { setLayout(layout); setPlacements(placements); };
-        flushSync(() => { setLayout(payload.values); setPlacements(payload.placements); });
+        if (payload.refineId) {
+          const original = placements.find(p => p.objectId === payload.refineId);
+          const changed = payload.placements.find((p: any) => p.objectId === payload.refineId);
+          if (!original?.parts?.length || !changed?.parts?.length || original.locked ||
+              stageDirtyRef.current || loadingModel || readingDraft || pick?.path || !onTabChange) {
+            return { ok: false, error: "请先保存当前建模草稿并取消其他目标的选择。" };
+          }
+          const saved = captureModelSnapshot();
+          const stack = modelUndoStackRef.current, redo = modelRedoStackRef.current;
+          const prior = previousRef.current;
+          flushSync(() => {
+            setLoadedTargetSync(null);
+            bumpEditingContext({ source: "demo", targetObjectId: null, activeDraftId: null, draftVersionId: null });
+            setScaleXYZSync([1,1,1]); setTintHexSync(""); setSelectedPartNameSync("");
+            setStageTitleSync(original.name); setStageSocketsSync([]);
+            setStagePartsSync(original.parts); setModelLoad(v=>v+1);
+            onTabChange("workbench");
+          });
+          const inspect = async (editor: string) => agentRef.current?.("agent.stage_snapshot",{editor});
+          const start = await inspect("workbench");
+          if (!start?.ok || start.project !== project || start.session !== session ||
+              stagePartsRef.current !== original.parts || stageDirtyRef.current) {
+            return {ok:false,error:"建模目标已改变，未回填地图。"};
+          }
+          const preview = await agentRef.current?.("agent.stage_apply", {
+            editor:"workbench",revision:start.revision,parts:changed.parts,jobId:payload.jobId
+          });
+          if (!preview?.ok) return {ok:false,error:"建模画面确认失败，未回填地图。"};
+          await new Promise(resolve=>setTimeout(resolve,450));
+          const latest = await inspect("workbench");
+          if (!latest?.ok || latest.revision !== preview.revision || stagePartsRef.current !== changed.parts) {
+            return {ok:false,error:"建模编辑期间目标发生变化，已保留现场。"};
+          }
+          flushSync(() => {
+            restoreModelSnapshot(saved); setPreviousSync(prior);
+            setModelUndoStackSync(stack); setModelRedoStackSync(redo);
+            onTabChange("map");
+          });
+          const current = await inspect("map");
+          if (!current?.ok || current.project !== project || current.session !== session ||
+              current.placements !== placements || current.values !== layout) {
+            return {ok:false,error:"地图已变化，未覆盖落点。"};
+          }
+          const result = await agentRef.current?.("agent.stage_apply",{
+            ...payload,refineId:undefined,revision:current.revision
+          });
+          return {...result,refined:payload.refineId};
+        }
+        const first = payload.placements.find((p:any)=>payload.values.assetIds.includes(p.assetId));
+        const generated = first?.assetId?.startsWith("generated_") && Array.isArray(first.parts)
+          ? { id: first.assetId as string, parts: first.parts } : undefined;
+        restore = () => {
+          setLayout(layout); setPlacements(placements); setGeneratedMapAsset(generatedMapAsset);
+          setScatterPlanId(""); setScatterAssetVersions(null);
+        };
+        flushSync(() => {
+          setLayout(payload.values); setPlacements(payload.placements); setGeneratedMapAsset(generated);
+          setScatterPlanId(""); setScatterAssetVersions(null);
+        });
       } else if (tab === "vfx") {
         const layers = structuredClone(vfxState.layers);
         for (const [layer, fields] of Object.entries(layers)) {
@@ -955,7 +1025,7 @@ export const CreatorWorkbenchPane: React.FC<{
     setLoadError("");
     setLoadedTargetSync(null);
     setTargetIdsSync("");
-    setTreeDraftIdSync("");
+    setLegacyDraftIdSync("");
     setSelectedPartNameSync("");
     const body = useSelection
       ? { path: "", objectId: "", useSelection: true, assignId: true }
@@ -1023,7 +1093,7 @@ export const CreatorWorkbenchPane: React.FC<{
       setLoadError(String(res?.error || rawError || "目标模型载入失败，已清空旧目标以防误写回。"));
       return { ok: false, error: errMsg };
     }
-  }, [pick?.path, inspectedId, runAction, bumpEditingContext, setLoadedTargetSync, setTargetIdsSync, setTreeDraftIdSync, setSelectedPartNameSync, setStagePartsSync, setStageSocketsSync, setScaleXYZSync, setTintHexSync, setPreviousSync, setModelUndoStackSync, setModelRedoStackSync, setStageTitleSync, setEditingCtxSync]);
+  }, [pick?.path, inspectedId, runAction, bumpEditingContext, setLoadedTargetSync, setTargetIdsSync, setLegacyDraftIdSync, setSelectedPartNameSync, setStagePartsSync, setStageSocketsSync, setScaleXYZSync, setTintHexSync, setPreviousSync, setModelUndoStackSync, setModelRedoStackSync, setStageTitleSync, setEditingCtxSync]);
 
   useEffect(() => {
     if (!connected || !pick?.path || (tab !== "workbench" && tab !== "vfx")) return;
@@ -1032,6 +1102,75 @@ export const CreatorWorkbenchPane: React.FC<{
     lastAutoPulledRef.current = key;
     void pullStudioSnapshot(pick.path);
   }, [tab, pick?.path, connected, pullStudioSnapshot]);
+
+  // Resolve the exact draft from the shared workbench, never the last list entry.
+  useEffect(() => {
+    if (!draftRequest?.draftId || tab !== "workbench" ||
+        (draftRequest.sessionId && draftRequest.sessionId !== session)) return;
+    const request = draftRequest;
+    const draftId = draftRequest.draftId;
+    const rev = editingRevisionRef.current;
+    const before = stagePartsRef.current;
+    const blocked = () => stageDirtyRef.current || actionInFlightRef.current.size > 0 ||
+      editingRevisionRef.current !== rev || stagePartsRef.current !== before;
+    const keep = "已保留当前编辑。请先保存修改或等待操作结束，再从聊天卡片打开新草稿。";
+    if (blocked() || loadingModel || persistingDraft) {
+      setStatusMsg(keep);
+      onDraftHandled?.(request);
+      return;
+    }
+    let cancelled = false;
+    setReadingDraft(true);
+    setStatusMsg("正在读取建模草稿…");
+    void apiJson(`/api/workbench/assets/${encodeURIComponent(draftId)}/draft`).then(async ({ draft: d }) => {
+      if (cancelled) return;
+      if (blocked()) return setStatusMsg(keep);
+      if (!d || d.draftId !== draftId || !Array.isArray(d.parts) || !d.parts.length)
+        throw Error("草稿内容缺失，已保留当前模型。");
+      if (request.draftVersionId && d.versionId !== request.draftVersionId)
+        throw Error("草稿已有新版本，已保留当前模型。请从版本记录查看。");
+      const tree = d.proceduralType === "tree";
+      const legacy = tree || Boolean(d.propPresetId);
+      const base = d.baseParts || d.parts;
+      let overlay = d.manualOverlay || emptyManualOverlay();
+      if (legacy && !isOverlayNonEmpty(overlay)) {
+        const remote = await fetchServerManualOverlay(draftId);
+        if (cancelled || blocked()) return;
+        overlay = remote && isOverlayNonEmpty(remote) ? remote : loadOverlayFromStorage(project, draftId) || overlay;
+      }
+      clearParametricOverlay();
+      bumpEditingContext({ source: "draft", activeDraftId: draftId, draftVersionId: d.versionId, targetObjectId: null });
+      setLegacyDraftIdSync(legacy ? draftId : "");
+      parametricBasePartsRef.current = legacy ? base : null;
+      manualOverlayRef.current = overlay;
+      setLoadedTargetSync(null);
+      setLoadError("");
+      setTargetIdsSync("");
+      setTargetReplacements({});
+      setLastWritebackInfo(null);
+      setSelectedPartNameSync("");
+      setPreviousSync(null);
+      setModelUndoStackSync([]);
+      setModelRedoStackSync([]);
+      setSelectedModelSubcat(d.category || "props");
+      setScaleXYZSync(d.scaleXYZ || [1, 1, 1]);
+      setTintHexSync(d.tintHex || "");
+      setStagePartsSync(legacy && isOverlayNonEmpty(overlay) ? mergePartsWithOverlay(base, overlay) : d.parts);
+      setModelLoad(n => n + 1);
+      setStageSocketsSync(d.vfxSockets || []);
+      setStageTitleSync(d.name);
+      setActiveFlowMode("standalone_prop_asset");
+      setStageDirtySync(legacy && isOverlayNonEmpty(overlay));
+      setLifecycleState("saved");
+      setDrafts(prev => [...prev.filter(item => item.draftId !== draftId), d]);
+      setStatusMsg(`已加载 ${d.name}（${d.parts.length} 个部件）`);
+    }).catch(err => {
+      if (!cancelled) setStatusMsg(`打开草稿失败，${err.message}`);
+    }).finally(() => {
+      if (!cancelled) { setReadingDraft(false); onDraftHandled?.(request); }
+    });
+    return () => { cancelled = true; setReadingDraft(false); };
+  }, [draftRequest, project, session, tab]);
 
   const commandHandlersRef = useRef<{[k: string]: (...args: any[]) => any}>({});
   const consumedCommandSeqRef = useRef<number>(0);
@@ -1068,35 +1207,11 @@ export const CreatorWorkbenchPane: React.FC<{
       const labels: Record<string, string> = { translate: "移动操柄", rotate: "旋转操柄", scale: "缩放操柄", off: "已关闭操柄" };
       const m = String(payload.mode || "off");
       setStatusMsg(`建模舞台：${labels[m] || m}`);
-    } else if (action === "model_add_part") {
-      const rawShape = String(payload.shape || "").toLowerCase();
-      const valid = ["block", "ball", "cylinder", "cone", "wedge"].includes(rawShape) ? rawShape : undefined;
-      commandHandlersRef.current.addPart?.(valid);
-    } else if (action === "model_prop_preset") {
-      const pid = String(payload.preset || "").trim();
-      if (pid) commandHandlersRef.current.applyPropPreset?.(pid, payload.params);
-    } else if (action === "model_palette") {
-      const pal = String(payload.palette || "").trim();
-      if (pal) commandHandlersRef.current.applyPalette?.(pal);
-    } else if (action === "model_ground_snap") {
-      commandHandlersRef.current.groundSnap?.();
-    } else if (action === "model_duplicate_part") {
-      commandHandlersRef.current.duplicatePart?.();
-    } else if (action === "model_mirror_part") {
-      commandHandlersRef.current.mirrorPartX?.();
-    } else if (action === "model_add_socket") {
-      commandHandlersRef.current.addSocket?.();
-    } else if (action === "model_undo") {
-      commandHandlersRef.current.undoModelEdit?.();
-    } else if (action === "model_redo") {
-      commandHandlersRef.current.redoModelEdit?.();
-    } else if (action === "load_studio_target") {
-      void pullStudioSnapshot(String(payload.path || ""), String(payload.objectId || ""), Boolean(payload.useSelection));
     } else if (action === "entity_jump") {
       setEntityJumpTick((n) => n + 1);
       setStatusMsg("实体舞台：正在试跳预览");
     }
-  }, [commandEvent, pullStudioSnapshot]);
+  }, [commandEvent]);
 
   const refreshAll = useCallback(async () => {
     try {
@@ -1108,19 +1223,19 @@ export const CreatorWorkbenchPane: React.FC<{
         load(["multi"], "/api/multi-engine/capabilities"), load(["m4"], "/api/m4/compare?task_type=camp_playable"),
         load(["m4"], "/api/m4/runs"),
       ]);
-      if (a?.assets) setAssets(a.assets);
+      if (a?.assets) setAssets(old => JSON.stringify(old) === JSON.stringify(a.assets) ? old : a.assets);
       if (s?.ok) setMapState(s.state ?? s);
       if (d?.drafts) setDrafts(d.drafts);
-      if (v?.presets) setVfxPresets(v.presets);
+      if (v?.presets) setVfxPresets(v.presets.filter((p: any) => p.vfxId && p.vfxId !== "wind_lantern_flame"));
       if (vm?.ok && Array.isArray(vm.mounts)) {
         const nextBindings: Record<string, VfxBindingRecord> = {};
         for (const m of vm.mounts) {
           const oid = String(m.targetObjectId || "");
-          if (!oid) continue;
+          if (!oid || !m.vfxId) continue;
           const pState = String(m.playbackState || (m.enabled === false ? "stopped" : "playing"));
           nextBindings[oid] = {
             objectId: oid,
-            vfxId: String(m.vfxId || "wind_lantern_flame"),
+            vfxId: String(m.vfxId),
             socketName: String(m.socketName || "Socket_VFX"),
             scope: "instance_only",
             status: m.mountStatus === "detached"
@@ -1159,8 +1274,10 @@ export const CreatorWorkbenchPane: React.FC<{
       activeEditor: tab,
       project,
       stageTitle,
-      stageParts: stageParts.slice(0, 40).map((pt) => ({
-        name: pt.name, shape: pt.shape, size: pt.size, pos: pt.pos, color: pt.color,
+      stagePartCount: stageParts.length,
+      stagePartsTruncated: stageParts.length > 256,
+      stageParts: stageParts.slice(0, 256).map((pt) => ({
+        name: pt.name, shape: pt.shape, size: pt.size, pos: pt.pos, rot: pt.rot, color: pt.color,
       })),
       selectedPartName,
       selectedPart: curPart ? {
@@ -1173,12 +1290,11 @@ export const CreatorWorkbenchPane: React.FC<{
         material: curPart.material || "SmoothPlastic",
         transparency: curPart.transparency ?? 0,
       } : null,
-      activePropPreset: activePropPreset || null,
-      propParams: activePropPreset ? propParams : {},
       undoCount: modelUndoStack.length,
       redoCount: modelRedoStack.length,
       editingSource: editingCtx.source,
       activeDraftId: editingCtx.activeDraftId,
+      draftVersionId: editingCtx.draftVersionId,
       stageDirty,
       scaleXYZ,
       tintHex,
@@ -1189,7 +1305,7 @@ export const CreatorWorkbenchPane: React.FC<{
       map: { assetCount: assets.length, batchCount: (mapState?.batches ?? []).length },
       ...(frameB64 ? { stageFrameJpegB64: frameB64 } : {}),
     };
-  }, [tab, project, stageTitle, stageParts, selectedPartName, activePropPreset, propParams, modelUndoStack.length, modelRedoStack.length, editingCtx.source, editingCtx.activeDraftId, stageDirty, scaleXYZ, tintHex, stageSockets, drafts.length, vfxState, entityStage, entityDirty, assets.length, mapState]);
+  }, [tab, project, stageTitle, stageParts, selectedPartName, modelUndoStack.length, modelRedoStack.length, editingCtx.source, editingCtx.activeDraftId, editingCtx.draftVersionId, stageDirty, scaleXYZ, tintHex, stageSockets, drafts.length, vfxState, entityStage, entityDirty, assets.length, mapState]);
 
   useEffect(() => {
     void apiJson("/api/workbench/context", { method: "POST", body: JSON.stringify(buildWbContext()) }).catch(() => {});
@@ -1206,101 +1322,17 @@ export const CreatorWorkbenchPane: React.FC<{
   }, [buildWbContext]);
 
   const handleSendManualCmd = async () => {
-    const t = cmdInput.trim();
-    if (!t || cmdSending) return;
+    if (!cmdInput.trim() || cmdSending) return;
     setCmdSending(true);
     try {
       if (!onSendCommand) throw new Error("指令通道未连接");
-      const message = await onSendCommand(t);
+      const message = await onSendCommand(cmdInput);
       setCmdInput("");
       setStatusMsg(message);
     } catch (error) {
       setStatusMsg(error instanceof Error ? error.message : "发送失败，请重试。");
     } finally { setCmdSending(false); }
   };
-
-  const applyTreeConfig = useCallback(async (label: string, payload: Record<string, any>) => {
-    const reqRev = bumpEditingContext({ source: "draft", targetObjectId: null });
-    const reqLoadId = ++loadId.current;
-    setLoadingModel(false);
-    setTreeUpdating(true);
-    setLoadedTargetSync(null);
-    setTargetIdsSync("");
-    setLoadError("");
-    let res: any = null;
-    try {
-      res = await runAction(label, () => apiJson("/api/workbench/assets/tree/configure", {
-        method: "POST",
-        body: JSON.stringify({ draftId: treeDraftId || undefined, ...payload }),
-      }));
-    } finally {
-      if (reqLoadId === loadId.current) setTreeUpdating(false);
-    }
-    if (reqRev !== editingRevisionRef.current) return null;
-    if (res?.ok && res.draft) {
-      const d = res.draft;
-      const prevDraftId = treeDraftIdRef.current;
-      const nextDraftId = String(d.draftId || "");
-      const wasTreeLoaded = Boolean(parametricBasePartsRef.current);
-      const preRegenSnap = wasTreeLoaded ? captureModelSnapshot() : null;
-      setTreeDraftIdSync(nextDraftId);
-      setEditingCtxSync((prev) => ({
-        ...prev,
-        source: "draft",
-        activeDraftId: nextDraftId || null,
-        draftVersionId: d.versionId ? String(d.versionId) : null,
-        targetObjectId: null,
-      }));
-      if (res.recipe) setTreeRecipe(res.recipe);
-      if (res.activeLod) setTreeActiveLod(res.activeLod);
-      if (Array.isArray(res.parts) && res.parts.length) {
-        let activeOverlay = manualOverlayRef.current;
-        const shouldLoadRemote = !isOverlayNonEmpty(activeOverlay) && nextDraftId && (prevDraftId !== nextDraftId || loadedOverlayDraftRef.current !== nextDraftId);
-        if (shouldLoadRemote) {
-          loadedOverlayDraftRef.current = nextDraftId;
-          const serverOv = await fetchServerManualOverlay(nextDraftId);
-          if (reqRev !== editingRevisionRef.current) return null;
-          if (serverOv && isOverlayNonEmpty(serverOv)) {
-            activeOverlay = serverOv;
-          } else {
-            const restored = loadOverlayFromStorage(projectRef.current, nextDraftId);
-            if (restored && isOverlayNonEmpty(restored)) activeOverlay = restored;
-          }
-        }
-        const mergedParts = isOverlayNonEmpty(activeOverlay)
-          ? mergePartsWithOverlay(res.parts, activeOverlay)
-          : res.parts;
-        parametricBasePartsRef.current = res.parts;
-        if (isOverlayNonEmpty(activeOverlay)) {
-          setManualOverlaySync(activeOverlay, nextDraftId, { skipServer: Boolean(shouldLoadRemote) });
-          setStageDirtySync(true);
-        } else {
-          setStageDirtySync(false);
-        }
-        if (preRegenSnap) {
-          setModelUndoStackSync((s) => [...s.slice(-29), preRegenSnap]);
-          setModelRedoStackSync([]);
-        } else {
-          setModelUndoStackSync([]);
-          setModelRedoStackSync([]);
-        }
-        setStagePartsSync(mergedParts);
-        setStageSocketsSync(Array.isArray(res.sockets) ? res.sockets : []);
-        setStageTitleSync(String(d.name || "参数化树木"));
-        setLoadedTargetSync(null);
-        setLoadError("");
-        setSelectedPartNameSync((cur) => (cur && mergedParts.some((p: StagePart) => p.name === cur) ? cur : ""));
-        setScaleXYZSync([1, 1, 1]);
-        setTintHexSync("");
-      }
-      setDrafts((prev) => {
-        const rest = prev.filter((item: any) => item.draftId !== d.draftId);
-        return [...rest, d];
-      });
-      if (res.voiceSummary) setStatusMsg(`语音调参完成：${res.voiceSummary}`);
-    }
-    return res;
-  }, [runAction, treeDraftId, bumpEditingContext, fetchServerManualOverlay, setManualOverlaySync]);
 
   const selectedPart = stageParts.find((p) => p.name === selectedPartName) || null;
 
@@ -1323,15 +1355,14 @@ export const CreatorWorkbenchPane: React.FC<{
     targetIds: targetIdsRef.current,
     scaleXYZ: scaleXYZRef.current,
     tintHex: tintHexRef.current,
-    activePropPreset: activePropPresetRef.current,
-    propParams: propParamsRef.current,
-    treeDraftId: treeDraftIdRef.current,
+    legacyDraftId: legacyDraftIdRef.current,
     stageDirty: stageDirtyRef.current,
     manualOverlay: manualOverlayRef.current,
     parametricBaseParts: parametricBasePartsRef.current,
   });
 
   const restoreModelSnapshot = (snap: ModelUndoSnapshot) => {
+    setLifecycleState(snap.editingCtx.activeDraftId && !snap.stageDirty ? "saved" : "generated");
     setStagePartsSync(snap.parts);
     setStageSocketsSync(snap.sockets);
     setSelectedPartNameSync(snap.selected);
@@ -1341,14 +1372,13 @@ export const CreatorWorkbenchPane: React.FC<{
     setTargetIdsSync(snap.targetIds);
     setScaleXYZSync(snap.scaleXYZ);
     setTintHexSync(snap.tintHex);
-    setActivePropPresetSync(snap.activePropPreset);
-    setPropParamsSync(snap.propParams);
-    setTreeDraftIdSync(snap.treeDraftId);
+    setLegacyDraftIdSync(snap.legacyDraftId);
     if (snap.parametricBaseParts !== undefined) {
       parametricBasePartsRef.current = snap.parametricBaseParts;
     }
     if (snap.manualOverlay !== undefined) {
-      setManualOverlaySync(snap.manualOverlay, snap.treeDraftId);
+      if (snap.parametricBaseParts) setManualOverlaySync(snap.manualOverlay, snap.legacyDraftId);
+      else manualOverlayRef.current = snap.manualOverlay;
     }
     if (snap.stageDirty !== undefined) {
       setStageDirtySync(snap.stageDirty);
@@ -1416,14 +1446,14 @@ export const CreatorWorkbenchPane: React.FC<{
             method: "POST",
             body: JSON.stringify({
               name: loadedTargetRef.current?.name || stageTitleRef.current || "CustomAsset",
-              category: selectedModelSubcat || (treeDraftIdRef.current ? "nature" : "prop"),
+              category: selectedModelSubcat || "prop",
               dimensions: dims,
               scaleXYZ: curScale,
               tintHex: curTint,
               parts: effectiveParts,
               loadedTarget: loadedTargetRef.current,
               vfxSockets: curSockets,
-              tags: treeDraftIdRef.current ? ["tree", "manual_overlay"] : ["manual_edit"],
+              tags: ["manual_edit"],
             }),
           })
         );
@@ -1659,75 +1689,6 @@ export const CreatorWorkbenchPane: React.FC<{
     commitStageEdit(next, { status: `已通过 3D 操柄调整部件「${name}」` });
   };
 
-  const handleApplyPropPreset = (presetId: PropPresetId, nextParams?: Record<string, number>) => {
-    const preSnap = captureModelSnapshot();
-    const meta = PROP_PRESETS.find((p) => p.id === presetId) || PROP_PRESETS[0];
-    const merged = nextParams ? { ...meta.defaults, ...nextParams } : { ...meta.defaults };
-    const built = generateParametricProp(presetId, merged);
-    const samePreset = activePropPresetRef.current === presetId && Boolean(parametricBasePartsRef.current);
-    const activeOverlay = samePreset ? manualOverlayRef.current : emptyManualOverlay();
-    const hadManualOnOther = !samePreset && isOverlayNonEmpty(manualOverlayRef.current);
-    const mergedParts = isOverlayNonEmpty(activeOverlay)
-      ? mergePartsWithOverlay(built.parts, activeOverlay)
-      : built.parts;
-
-    bumpEditingContext({ source: "demo", activeDraftId: null, draftVersionId: null, targetObjectId: null });
-    setLoadedTargetSync(null);
-    setLoadError("");
-    setTreeDraftIdSync("");
-    parametricBasePartsRef.current = built.parts;
-    manualOverlayRef.current = activeOverlay;
-    setPreviousSync(null);
-    setTargetIdsSync("");
-    setScaleXYZSync([1, 1, 1]);
-    setTintHexSync("");
-    setActivePropPresetSync(presetId);
-    setPropParamsSync(merged);
-    setSelectedModelSubcat(built.category);
-    setStageTitleSync(built.title);
-    setLifecycleState("generated");
-    const statusText = samePreset && isOverlayNonEmpty(activeOverlay)
-      ? `已重新生成${built.title}（${mergedParts.length} 部件，已保留手工增改层）`
-      : hadManualOnOther
-        ? `已切换到${built.title}（${mergedParts.length} 部件）；上一模型的未保存手工层可通过「撤销」恢复`
-        : `已生成${built.title}（${mergedParts.length} 部件）`;
-    const nextSelected = samePreset && selectedPartNameRef.current && mergedParts.some((p) => p.name === selectedPartNameRef.current)
-      ? selectedPartNameRef.current
-      : "";
-    commitStageEdit(mergedParts, { sockets: built.sockets, selected: nextSelected, status: statusText, preSnapshot: preSnap });
-    if (!samePreset && !hadManualOnOther) {
-      setStageDirtySync(false);
-    }
-    return { ok: true, mutated: true, spokenSummary: statusText, partCount: mergedParts.length, selectedPartName: nextSelected };
-  };
-
-  const handleApplyPalette = (paletteId: PaletteId) => {
-    const curParts = stagePartsRef.current;
-    const curSelName = selectedPartNameRef.current;
-    const pal = COLOR_PALETTES.find((c) => c.id === paletteId);
-    if (!pal) return { ok: false, mutated: false, error: `未找到配色板 ${paletteId}`, partCount: curParts.length, selectedPartName: curSelName };
-    if (!curParts.length) return { ok: false, mutated: false, error: "当前舞台没有可配色的部件。", partCount: 0, selectedPartName: curSelName };
-    const next = applyColorPaletteToParts(curParts, paletteId);
-    const changed = next.some((p, i) => String(p.color || "").toLowerCase() !== String(curParts[i]?.color || "").toLowerCase());
-    if (!changed) {
-      return { ok: false, mutated: false, error: `当前已使用「${pal.label}」配色，无需重复应用。`, spokenSummary: `当前已使用「${pal.label}」配色。`, partCount: curParts.length, selectedPartName: curSelName };
-    }
-    commitStageEdit(next, { status: `已应用配色板：${pal.label}` });
-    return { ok: true, mutated: true, spokenSummary: `已应用配色板：${pal.label}。`, partCount: next.length, selectedPartName: curSelName };
-  };
-
-  commandHandlersRef.current = {
-    addPart: (shape?: "block" | "ball" | "cylinder" | "cone" | "wedge") => handleAddPart(shape),
-    applyPropPreset: (presetId: PropPresetId, params?: Record<string, number>) => handleApplyPropPreset(presetId, params),
-    applyPalette: (paletteId: PaletteId) => handleApplyPalette(paletteId),
-    groundSnap: () => handleGroundSnap(),
-    duplicatePart: () => handleDuplicatePart(),
-    mirrorPartX: () => handleMirrorPartX(),
-    addSocket: () => handleAddSocket(),
-    undoModelEdit: () => undoModelEdit(),
-    redoModelEdit: () => redoModelEdit(),
-  };
-
   if (workbenchActionRef) {
     workbenchActionRef.current = async (action: string, payload: Record<string, any>) => {
       if (!viewActions.has(action)) return { ok: false, error: "不支持的工作台动作。" };
@@ -1777,31 +1738,6 @@ export const CreatorWorkbenchPane: React.FC<{
         }
         setLocalStageCmd({ seq: Date.now() + Math.random(), action, payload });
         return { ok: true, action };
-      }
-      if (action === "model_add_part") {
-        const rawShape = String(payload.shape || "").toLowerCase();
-        const valid = ["block", "ball", "cylinder", "cone", "wedge"].includes(rawShape) ? (rawShape as any) : undefined;
-        return handleAddPart(valid);
-      }
-      if (action === "model_prop_preset") {
-        const pid = String(payload.preset || "").trim() as PropPresetId;
-        if (!pid) return { ok: false, mutated: false, error: "缺少道具预设名称。" };
-        return handleApplyPropPreset(pid, payload.params);
-      }
-      if (action === "model_palette") {
-        const pal = String(payload.palette || "").trim() as PaletteId;
-        if (!pal) return { ok: false, mutated: false, error: "缺少配色板名称。" };
-        return handleApplyPalette(pal);
-      }
-      if (action === "model_ground_snap") return handleGroundSnap();
-      if (action === "model_duplicate_part") return handleDuplicatePart();
-      if (action === "model_mirror_part") return handleMirrorPartX();
-      if (action === "model_add_socket") return handleAddSocket();
-      if (action === "model_undo") return undoModelEdit();
-      if (action === "model_redo") return redoModelEdit();
-      if (action === "load_studio_target") {
-        const snapRes = await pullStudioSnapshot(String(payload.path || ""), String(payload.objectId || ""), Boolean(payload.useSelection));
-        return { ...snapRes, action };
       }
       if (action === "entity_jump") {
         setEntityJumpTick((n) => n + 1);
@@ -1964,7 +1900,9 @@ export const CreatorWorkbenchPane: React.FC<{
           </div>
         </nav>
         <div className="gc-wb-actions">
-          <button type="button" aria-pressed={showManualPanels} onClick={() => setShowManualPanels((v) => !v)} title="展开/收起手动面板"><PanelLeft size={13} /><span>手动面板</span></button>
+          {(isStageTab || tab === "map") && onToggleChat &&
+            <button type="button" aria-pressed={modelChat} onClick={onToggleChat}>{modelChat ? "收起对话" : "展开对话"}</button>}
+          <button type="button" aria-pressed={showManualPanels} onClick={() => { if (canvasOnly) { onReturnToEditor?.(); setShowManualPanels(true); } else setShowManualPanels(v => !v); }} title="展开/收起手动面板"><PanelLeft size={13} /><span>{canvasOnly ? "返回编辑器" : "手动面板"}</span></button>
           <button type="button" aria-pressed={showCmdBar} onClick={() => setShowCmdBar((v) => !v)} title="展开/收起手动指令输入框"><Keyboard size={13} /><span>手动指令</span></button>
           {isStageTab && onToggleSplitLive ? (
             <button type="button" aria-pressed={Boolean(splitLive)} onClick={onToggleSplitLive}>
@@ -2003,7 +1941,7 @@ export const CreatorWorkbenchPane: React.FC<{
       </div>
       <div className="gc-row" style={{ padding: "4px 12px", gap: 8, flexWrap: "wrap", borderBottom: "1px solid var(--border-subtle, rgba(255,255,255,0.06))", alignItems: "center", fontSize: 11 }} aria-label="目标作用域与状态提示">
         <span className="gc-asset-chip" data-testid="wb-scope-badge">作用域：{currentScope}</span>
-        <span className="gc-asset-chip" data-testid="wb-lifecycle-badge">状态：{LIFECYCLE_LABELS[lifecycleState]}</span>
+        <span className="gc-asset-chip" data-testid="wb-lifecycle-badge">状态：{tab === "workbench" && modelProgress ? "制作中" : tab === "workbench" && !stageParts.length ? "待创建" : LIFECYCLE_LABELS[lifecycleState]}</span>
         {editingCtx.activeDraftId && (
           <span style={{ opacity: 0.78 }} data-testid="wb-draft-ref">
             草稿 {editingCtx.activeDraftId}{editingCtx.draftVersionId ? ` @ ${editingCtx.draftVersionId}` : ""}{stageDirty ? "（有未保存修改）" : ""}
@@ -2027,7 +1965,7 @@ export const CreatorWorkbenchPane: React.FC<{
         </div>
       )}
       {agentJob ? <div role="status" className="gc-notice gc-wb-status"><progress aria-label="制作中" /> {agentJob.stage} · {agentJob.title}</div>
-        : statusMsg && <div role="status" className="gc-notice gc-wb-status">{statusMsg}</div>}
+        : (modelProgress || statusMsg) && <div role="status" className="gc-notice gc-wb-status">{modelProgress || statusMsg}</div>}
       {undoDraft?.revision === draftRevision && <button className="btn btn-ghost sm" onClick={() => {
         undoDraft.restore(); setUndoDraft(undefined); setStatusMsg("已撤销上一步预览修改");
       }}>撤销 Agent 预览修改</button>}
@@ -2049,7 +1987,7 @@ export const CreatorWorkbenchPane: React.FC<{
             <svg ref={mapView} viewBox="-42 -42 84 84" role="img" aria-label="地图落点预览"
               style={{ width: "100%", height: 200, background: "var(--tool-tint)", borderRadius: 12 }}>
               {placements.map(item => <circle key={item.objectId} cx={item.pos[0]} cy={item.pos[2]} r={1.5}
-                fill={item.color || "#3b936b"} stroke="currentColor" strokeWidth={0.18}><title>{item.name}</title></circle>)}
+                fill={item.color || "#3b936b"} stroke="currentColor" strokeWidth={0.18}><title>{item.name} · {item.parts?.length ?? 0} 个部件</title></circle>)}
             </svg>
           </section>}
           <div className="gc-map-section">
@@ -2073,7 +2011,7 @@ export const CreatorWorkbenchPane: React.FC<{
                 setScatterPlanId("");
                 setScatterAssetVersions(null);
               }} style={{ width: 58 }} /></label>
-              <button className="btn btn-primary sm" onClick={async () => {
+              <button className="btn btn-primary sm" disabled={!layout.assetIds.length || !!agentJob} onClick={async () => {
                 const preview = await runAction("预览营地撒点", () => apiJson("/api/map-editor/scatter/estimate", { method: "POST", body: JSON.stringify(mapPayload) }));
                 if (preview?.placements) {
                   setPlacements(preview.placements);
@@ -2083,8 +2021,14 @@ export const CreatorWorkbenchPane: React.FC<{
               }}>预览撒点</button>
               <button className="btn btn-ghost sm" disabled={!placements.length || !scatterPlanId || !!agentJob || isActionBusy("scatter-apply")} onClick={() => void runLockedAction("scatter-apply", () => runAction("提交撒点批次", () => apiJson("/api/map-editor/scatter/apply", { method: "POST", body: JSON.stringify({ planId: scatterPlanId, projectId: project, ...(scatterAssetVersions && Object.keys(scatterAssetVersions).length ? { assetVersions: scatterAssetVersions } : {}) }) })))}>写入 Studio</button>
             </div>
-            <div style={{ fontSize: 11, color: "var(--ink-2)", marginTop: 6 }}>选择撒播资产（含建模编辑器调好入库的参数化树）：</div>
+            <div style={{ fontSize: 11, color: "var(--ink-2)", marginTop: 6 }}>选择要撒播的资产</div>
             <div className="gc-row" style={{ flexWrap: "wrap", gap: 5, marginTop: 4 }}>
+              {generatedMapAsset && <button type="button" className="btn btn-ghost sm"
+                aria-pressed={layout.assetIds.includes(generatedMapAsset.id)}
+                onClick={() => {
+                  setLayout({ ...layout, assetIds: [generatedMapAsset.id] });
+                  setPlacements([]); setScatterPlanId(""); setScatterAssetVersions(null);
+                }}>原创素材 · {generatedMapAsset.parts.length} 部件</button>}
               {assets.slice(0, 16).map((a: any) => {
                 const aid = String(a.assetId || a.id || "");
                 const active = layout.assetIds.includes(aid);
@@ -2096,8 +2040,8 @@ export const CreatorWorkbenchPane: React.FC<{
                     aria-pressed={active}
                     onClick={() => {
                       const nextIds = active
-                        ? (layout.assetIds.length > 1 ? layout.assetIds.filter((id) => id !== aid) : layout.assetIds)
-                        : [...layout.assetIds, aid];
+                        ? layout.assetIds.filter((id) => id !== aid)
+                        : [...layout.assetIds.filter(id => id !== generatedMapAsset?.id), aid];
                       setLayout({ ...layout, assetIds: nextIds });
                       setPlacements([]);
                       setScatterPlanId("");
@@ -2173,17 +2117,6 @@ export const CreatorWorkbenchPane: React.FC<{
             </div>
             {spatialAudit && <div style={{ fontSize: 11, color: "var(--ink-2)", marginTop: 6 }}>空间健康分：{spatialAudit.score}/100 · 问题数：{spatialAudit.issueCount ?? (spatialAudit.issues?.length || 0)}</div>}
           </div>
-          <div className="gc-map-section">
-            <h4>灯光与氛围预设</h4>
-            <div className="gc-row" style={{ flexWrap: "wrap", gap: 6 }}>
-              <select aria-label="氛围预设" value={selectedAtmo} onChange={(e) => setSelectedAtmo(e.target.value)}>
-                {Object.entries(mapCatalog?.atmospherePresets || { rainy_night_camp: { label: "雨夜营地" }, sunlit_meadow: { label: "晴日草地" }, cyberpunk_neon: { label: "赛博霓虹" } }).map(([k, v]: any) => (
-                  <option key={k} value={k}>{v.label || k}</option>
-                ))}
-              </select>
-              <button className="btn btn-primary sm" onClick={() => runAction("应用氛围预设", () => apiJson("/api/map-editor/atmosphere", { method: "POST", body: JSON.stringify({ presetId: selectedAtmo }) }))}>应用光照氛围</button>
-            </div>
-          </div>
         </div>
       )}
       {workbenchMounted && (
@@ -2193,13 +2126,6 @@ export const CreatorWorkbenchPane: React.FC<{
               <h4>部件大纲与资产</h4>
               <div className="gc-row">
                 <button className="btn btn-primary sm" onClick={() => pullStudioSnapshot("", "", true)}>拉取 Studio 选中</button>
-                <button className="btn btn-ghost sm" disabled={loadingModel} onClick={() => void applyTreeConfig("载入参数化森林树", { species: treeRecipe.species || "pine", recipe: treeRecipe })}>森林树</button>
-                <button className="btn btn-ghost sm" disabled={loadingModel} onClick={() => {
-                  bumpEditingContext({ source: "demo", activeDraftId: null, draftVersionId: null, targetObjectId: null });
-                  setStagePartsSync(DEMO_LANTERN_PARTS); setStageTitleSync("示例 · 铁艺风灯"); setLoadedTargetSync(null); setLoadError(""); setSelectedPartNameSync("");
-                  setTreeDraftIdSync(""); setStageDirtySync(false); clearParametricOverlay(); setPreviousSync(null); setModelUndoStackSync([]); setModelRedoStackSync([]); setScaleXYZSync([1, 1, 1]); setTintHexSync(""); setTargetIdsSync("");
-                  setStageSocketsSync([{ name: "lantern_flame", offset: [0, 5.2, 0] }]);
-                }}>风灯</button>
               </div>
               <div className="gc-row" style={{ flexWrap: "wrap", gap: 4, marginTop: 6 }} aria-label="部件快速编辑工具栏">
                 <select aria-label="新增部件形状" value={newPartShape} onChange={(e) => setNewPartShape(e.target.value as any)} style={{ fontSize: 11 }}>
@@ -2250,7 +2176,7 @@ export const CreatorWorkbenchPane: React.FC<{
                   </span>
                 ))}
               </div>
-              <button className="btn btn-ghost sm" onClick={async () => {
+              <button className="btn btn-ghost sm" disabled={!stageParts.length} onClick={async () => {
                 const curParts = stagePartsRef.current;
                 const curSel = selectedPartNameRef.current;
                 const curTint = tintHexRef.current;
@@ -2261,7 +2187,8 @@ export const CreatorWorkbenchPane: React.FC<{
                 const dims = computePartsDimensions(effectiveParts, curScale);
                 const res = await runAction("新建模型草稿", () => apiJson("/api/workbench/assets/draft", { method: "POST", body: JSON.stringify({ name: loadedTarget?.name || stageTitle.split(" ")[0] || "CustomAsset", category: selectedModelSubcat || "prop", dimensions: dims, scaleXYZ: curScale, tintHex: curTint, parts: effectiveParts, loadedTarget, vfxSockets: stageSockets }) }));
                 if (res?.ok && res.draft?.draftId) {
-                  if (treeDraftIdRef.current) persistOverlayToStorage(projectRef.current, treeDraftIdRef.current, emptyManualOverlay());
+                  clearParametricOverlay();
+                  setLegacyDraftIdSync("");
                   setStageDirtySync(false);
                   bumpEditingContext({ source: "draft", activeDraftId: String(res.draft.draftId), draftVersionId: res.draft.versionId ? String(res.draft.versionId) : null, targetObjectId: null });
                   setLoadedTarget(null);
@@ -2289,136 +2216,10 @@ export const CreatorWorkbenchPane: React.FC<{
               setStagePartsSync(previous.before); setSelectedPartNameSync(previous.selection); setTintHexSync(previous.tint);
               setPreviousSync(null); setStatusMsg("已撤销上次 Agent 预览修改");
             }}>撤销 Agent 预览修改</button>}
-            <RenderStage3D mode="modeling" title={loadedTarget ? `${loadedTarget.name} (${stageParts.length} 部件)` : stageTitle} parts={stageParts} sockets={stageSockets} selectedPartName={selectedPartName} onSelectPart={setSelectedPartNameSync} onTransformPart={handleTransformPart} scaleVec={scaleXYZ} tintHex={tintHex || undefined} stageCommand={localStageCmd ?? commandEvent} onFrameCaptured={handleStageFrame} onRendered={parts => { rendered.current = parts; }} />
+            <RenderStage3D active={tab === "workbench"} mode="modeling" emptyMessage={modelProgress ? "正在等待后台返回首批部件…" : undefined} fitOnLoad={modelLoad} title={loadedTarget ? `${loadedTarget.name} (${stageParts.length} 部件)` : stageTitle} parts={stageParts} sockets={stageSockets} selectedPartName={selectedPartName} onSelectPart={setSelectedPartNameSync} onTransformPart={handleTransformPart} scaleVec={scaleXYZ} tintHex={tintHex || undefined} stageCommand={localStageCmd ?? commandEvent} onFrameCaptured={handleStageFrame} onRendered={parts => { rendered.current = parts; }} />
           </section>
           {showManualPanels && (
             <section className="gc-panel-col">
-              <h4>参数化道具预设 &amp; 一键配色</h4>
-              <div className="gc-row" style={{ flexWrap: "wrap", gap: 4, marginBottom: 6 }} aria-label="参数化道具预设">
-                {PROP_PRESETS.map((preset) => (
-                  <button
-                    key={preset.id}
-                    type="button"
-                    className={activePropPreset === preset.id ? "btn btn-primary sm" : "btn btn-ghost sm"}
-                    aria-pressed={activePropPreset === preset.id}
-                    onClick={() => handleApplyPropPreset(preset.id)}
-                  >{preset.label}</button>
-                ))}
-              </div>
-              {activePropPreset && (() => {
-                const meta = PROP_PRESETS.find((p) => p.id === activePropPreset);
-                if (!meta) return null;
-                return (
-                  <div style={{ marginBottom: 8 }} aria-label="参数化道具滑块">
-                    {meta.params.map((def) => {
-                      const val = propParams[def.key] ?? meta.defaults[def.key];
-                      return (
-                        <label key={def.key} className="gc-slider-row">
-                          <span>{def.label} ({def.step < 1 ? Number(val).toFixed(def.step < 0.1 ? 2 : 1) : Math.round(val)}{def.unit || ""})</span>
-                          <input
-                            aria-label={`${meta.label}-${def.label}`}
-                            type="range"
-                            min={def.min}
-                            max={def.max}
-                            step={def.step}
-                            value={val}
-                            onChange={(e) => {
-                              const next = { ...propParams, [def.key]: Number(e.target.value) };
-                              handleApplyPropPreset(activePropPreset, next);
-                            }}
-                          />
-                        </label>
-                      );
-                    })}
-                  </div>
-                );
-              })()}
-              <div className="gc-row" style={{ flexWrap: "wrap", gap: 4, marginBottom: 10 }} aria-label="一键配色板">
-                <span style={{ fontSize: 11, opacity: 0.75, alignSelf: "center" }}>配色：</span>
-                {COLOR_PALETTES.map((pal) => (
-                  <button
-                    key={pal.id}
-                    type="button"
-                    className="btn btn-ghost sm"
-                    onClick={() => handleApplyPalette(pal.id)}
-                  >{pal.label}</button>
-                ))}
-              </div>
-              <h4>参数化树木调参（原生建模 · 5级LOD · 语音）</h4>
-              <div className="gc-row" style={{ flexWrap: "wrap", gap: 4, marginBottom: 6 }}>
-                {treePresets.map(({ id: spId, label: spLabel }) => (
-                  <button
-                    key={spId}
-                    type="button"
-                    className={treeRecipe.species === spId && treeDraftId ? "btn btn-primary sm" : "btn btn-ghost sm"}
-                    aria-pressed={treeRecipe.species === spId && Boolean(treeDraftId)}
-                    onClick={() => void applyTreeConfig(`切换树种：${spLabel}`, { species: spId })}
-                  >{spLabel}</button>
-                ))}
-              </div>
-              <div className="gc-row" style={{ gap: 4, marginBottom: 6 }}>
-                <input
-                  aria-label="语音或自然语言树木调参"
-                  value={treeVoiceInput}
-                  onChange={(e) => setTreeVoiceInput(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter" && treeVoiceInput.trim()) {
-                      void applyTreeConfig("语音实时调树", { voiceUtterance: treeVoiceInput.trim() }).then((r) => { if (r?.ok) setTreeVoiceInput(""); });
-                    }
-                  }}
-                  placeholder="口语调树：树冠撑开一点、换红枫、再高2米"
-                  style={{ flex: 1, minWidth: 120 }}
-                />
-                <button
-                  type="button"
-                  className="btn btn-primary sm"
-                  disabled={!treeVoiceInput.trim()}
-                  onClick={() => void applyTreeConfig("语音实时调树", { voiceUtterance: treeVoiceInput.trim() }).then((r) => { if (r?.ok) setTreeVoiceInput(""); })}
-                >调树</button>
-              </div>
-              <label className="gc-slider-row"><span>树高 ({Number(treeRecipe.trunkHeight ?? 9.5).toFixed(1)}m)</span><input type="range" min={3} max={20} step={0.5} value={Number(treeRecipe.trunkHeight ?? 9.5)} onChange={(e) => { const v = Number(e.target.value); setTreeRecipe((r) => ({ ...r, trunkHeight: v })); void applyTreeConfig("调整树高", { recipe: { trunkHeight: v } }); }} /></label>
-              <label className="gc-slider-row"><span>树干粗细 ({Number(treeRecipe.trunkRadius ?? 0.48).toFixed(2)})</span><input type="range" min={0.18} max={1.2} step={0.04} value={Number(treeRecipe.trunkRadius ?? 0.48)} onChange={(e) => { const v = Number(e.target.value); setTreeRecipe((r) => ({ ...r, trunkRadius: v })); void applyTreeConfig("调整树干粗细", { recipe: { trunkRadius: v } }); }} /></label>
-              <label className="gc-slider-row"><span>树干弯曲 ({Number(treeRecipe.trunkCurve ?? 0.18).toFixed(2)})</span><input type="range" min={0} max={1} step={0.05} value={Number(treeRecipe.trunkCurve ?? 0.18)} onChange={(e) => { const v = Number(e.target.value); setTreeRecipe((r) => ({ ...r, trunkCurve: v })); void applyTreeConfig("调整弯曲度", { recipe: { trunkCurve: v } }); }} /></label>
-              <label className="gc-slider-row"><span>起枝高度 ({Math.round(Number(treeRecipe.branchStartRatio ?? 0.38) * 100)}%)</span><input type="range" min={0.2} max={0.72} step={0.04} value={Number(treeRecipe.branchStartRatio ?? 0.38)} onChange={(e) => { const v = Number(e.target.value); setTreeRecipe((r) => ({ ...r, branchStartRatio: v })); void applyTreeConfig("调整起枝高度", { recipe: { branchStartRatio: v } }); }} /></label>
-              <label className="gc-slider-row"><span>分枝夹角 ({Math.round(Number(treeRecipe.branchAngleDeg ?? 58))}°)</span><input type="range" min={20} max={75} step={2} value={Number(treeRecipe.branchAngleDeg ?? 58)} onChange={(e) => { const v = Number(e.target.value); setTreeRecipe((r) => ({ ...r, branchAngleDeg: v })); void applyTreeConfig("调整分枝角", { recipe: { branchAngleDeg: v } }); }} /></label>
-              <label className="gc-slider-row"><span>冠幅舒展 ({Number(treeRecipe.canopySpread ?? 1.05).toFixed(2)})</span><input type="range" min={0.6} max={1.9} step={0.05} value={Number(treeRecipe.canopySpread ?? 1.05)} onChange={(e) => { const v = Number(e.target.value); setTreeRecipe((r) => ({ ...r, canopySpread: v })); void applyTreeConfig("调整冠幅", { recipe: { canopySpread: v } }); }} /></label>
-              <label className="gc-slider-row"><span>叶簇密度 ({Number(treeRecipe.canopyDensity ?? 1.0).toFixed(2)})</span><input type="range" min={0} max={1.5} step={0.05} value={Number(treeRecipe.canopyDensity ?? 1.0)} onChange={(e) => { const v = Number(e.target.value); setTreeRecipe((r) => ({ ...r, canopyDensity: v })); void applyTreeConfig("调整叶簇密度", { recipe: { canopyDensity: v } }); }} /></label>
-              <div className="gc-row" style={{ flexWrap: "wrap", gap: 4, marginTop: 4, marginBottom: 6 }}>
-                {[0, 1, 2, 3, 4].map((lv) => (
-                  <button
-                    key={lv}
-                    type="button"
-                    className={Number(treeRecipe.lodLevel ?? 0) === lv ? "btn btn-primary sm" : "btn btn-ghost sm"}
-                    onClick={() => void applyTreeConfig(`切换 LOD${lv}`, { lodLevel: lv })}
-                  >LOD{lv}</button>
-                ))}
-                <button type="button" className="btn btn-ghost sm" onClick={() => void applyTreeConfig("随机新种子", { recipe: { seed: Math.floor(Math.random() * 9000) + 100 } })}>换种子 #{treeRecipe.seed}</button>
-                <button
-                  type="button"
-                  className="btn btn-primary sm"
-                  disabled={!treeDraftId || treeUpdating || loadingModel || persistingDraft || isActionBusy("promote-tree") || editingCtx.source !== "draft" || editingCtx.activeDraftId !== treeDraftId}
-                  onClick={() => void runLockedAction("promote-tree", async () => {
-                    const saved = await persistDirtyDraftIfNeeded(treeDraftId, { actionLabel: "保存树木手工修改为新草稿版本" });
-                    if (!saved.ok) return;
-                    const res = await runAction("参数化树入库并前往地图撒树", () => apiJson("/api/workbench/flow/promote-to-map", {
-                      method: "POST",
-                      body: JSON.stringify({ draftId: saved.draftId, draftVersionId: saved.draftVersionId || undefined, mode: "register" }),
-                    }));
-                    if (res?.ok && res.assetId) {
-                      setLayout((prev) => ({ ...prev, assetIds: [String(res.assetId)] }));
-                      setPlacements([]);
-                      setScatterPlanId("");
-                      setScatterAssetVersions(null);
-                      onTabChange("map");
-                    }
-                  })}
-                >入库去地图撒树</button>
-              </div>
-              {treeActiveLod && (
-                <div style={{ fontSize: 11, color: "var(--ink-2)", marginBottom: 8 }}>
-                  {treeActiveLod.label} · 预览 {treeActiveLod.actualPreviewTris ?? treeActiveLod.estimatedTris} 面（Roblox ≤ 20,000 {treeActiveLod.robloxCompliant ? "✓" : "!"}）· {treeActiveLod.strategy}
-                </div>
-              )}
               {selectedPart ? (
                 <div style={{ border: "1px solid var(--line, rgba(255,255,255,0.1))", borderRadius: 8, padding: 8, marginBottom: 10 }} aria-label="单部件精修面板">
                   <h4 style={{ marginTop: 0 }}>单部件精修 · {selectedPart.name}</h4>
@@ -2564,16 +2365,11 @@ export const CreatorWorkbenchPane: React.FC<{
                 })()}
               </div>
               <div style={{ marginTop: 12, borderTop: "1px solid var(--line)", paddingTop: 10 }}>
-                <h4>高级建模：12 小分类 / PBR 材质 / 骨骼 / 版本保护 / 往返</h4>
+                <h4>模型分类与版本</h4>
                 <div className="gc-row" style={{ flexWrap: "wrap", gap: 6, marginBottom: 6 }}>
                   <select aria-label="建模小分类" value={selectedModelSubcat} onChange={(e) => setSelectedModelSubcat(e.target.value)}>
                     {(assetCatalog?.subcategories || [{ id: "props", label: "通用场景道具" }]).map((sc: any) => (
                       <option key={sc.id} value={sc.id}>{sc.label}</option>
-                    ))}
-                  </select>
-                  <select aria-label="PBR材质预设" value={selectedMatPreset} onChange={(e) => setSelectedMatPreset(e.target.value)}>
-                    {Object.entries(assetCatalog?.materialPresets || { brushed_steel: { label: "拉丝金属" } }).map(([k, v]: any) => (
-                      <option key={k} value={k}>{v.label || k}</option>
                     ))}
                   </select>
                 </div>
@@ -2581,13 +2377,35 @@ export const CreatorWorkbenchPane: React.FC<{
                   const activeDraftId = editingCtx.source === "draft" ? (editingCtx.activeDraftId || "") : "";
                   return (
                     <div className="gc-row" style={{ flexWrap: "wrap", gap: 6 }}>
-                      <button className="btn btn-ghost sm" disabled={!activeDraftId} onClick={() => runAction("应用 PBR 材质", () => apiJson(`/api/workbench/assets/${activeDraftId}/material`, { method: "POST", body: JSON.stringify({ presetId: selectedMatPreset }) }))}>应用 PBR</button>
+                      <button
+                        type="button"
+                        className="btn btn-primary sm"
+                        disabled={!activeDraftId || readingDraft || loadingModel || persistingDraft || isActionBusy("register-draft")}
+                        onClick={() => void runLockedAction("register-draft", async () => {
+                          const saved = await persistDirtyDraftIfNeeded(activeDraftId, { actionLabel: "保存模型修改为新草稿版本" });
+                          if (!saved.ok) return;
+                          const res = await runAction("模型入库并前往地图", () => apiJson("/api/workbench/flow/promote-to-map", {
+                            method: "POST",
+                            body: JSON.stringify({ draftId: saved.draftId, draftVersionId: saved.draftVersionId || undefined, mode: "register" }),
+                          }));
+                          if (res?.ok && res.assetId) {
+                            setLayout((prev) => ({ ...prev, assetIds: [String(res.assetId)] }));
+                            setPlacements([]);
+                            setScatterPlanId("");
+                            setScatterAssetVersions(null);
+                            onTabChange("map");
+                          }
+                        })}
+                      >入库并前往地图</button>
                       <button className="btn btn-ghost sm" disabled={!activeDraftId || persistingDraft} onClick={async () => {
                         if (stageDirtyRef.current) {
                           await persistDirtyDraftIfNeeded(activeDraftId, { actionLabel: "保存版本快照", versionLabel: `snapshot_${selectedModelSubcat}` });
                           return;
                         }
-                        await runAction("保存版本快照", () => apiJson(`/api/workbench/assets/${encodeURIComponent(activeDraftId)}/versions/save`, { method: "POST", body: JSON.stringify({ label: `snapshot_${selectedModelSubcat}`, expectedVersionId: editingCtxRef.current.draftVersionId || undefined }) }));
+                        const saved = await runAction("保存版本快照", () => apiJson(`/api/workbench/assets/${encodeURIComponent(activeDraftId)}/versions/save`, { method: "POST", body: JSON.stringify({ label: `snapshot_${selectedModelSubcat}`, expectedVersionId: editingCtxRef.current.draftVersionId || undefined }) }));
+                        if (saved?.ok && saved.versionId && editingCtxRef.current.activeDraftId === activeDraftId) {
+                          bumpEditingContext({ draftVersionId: saved.versionId });
+                        }
                       }}>保存快照</button>
                       <button className="btn btn-ghost sm" disabled={!activeDraftId} onClick={() => runAction("切换版本锁定", () => apiJson(`/api/workbench/assets/${activeDraftId}/versions/lock`, { method: "POST", body: JSON.stringify({ locked: true, reason: "工作台手动保护" }) }))}>版本锁定</button>
                       <button className="btn btn-ghost sm" disabled={!activeDraftId} onClick={() => runAction("校验骨骼与挂点", () => apiJson(`/api/workbench/assets/${activeDraftId}/rig/validate`))}>骨骼校验</button>
@@ -2596,17 +2414,17 @@ export const CreatorWorkbenchPane: React.FC<{
                         if (!saved.ok) return;
                         await runAction("导出往返资产包", () => apiJson(`/api/workbench/assets/${saved.draftId}/export`));
                       })}>导出往返包</button>
-                      <button className="btn btn-primary sm" disabled={!activeDraftId || treeUpdating || loadingModel || persistingDraft || isActionBusy("promote-place")} onClick={() => void runLockedAction("promote-place", async () => {
+                      <button className="btn btn-primary sm" disabled={!activeDraftId || readingDraft || loadingModel || persistingDraft || isActionBusy("promote-place")} onClick={() => void runLockedAction("promote-place", async () => {
                         const saved = await persistDirtyDraftIfNeeded(activeDraftId, { actionLabel: "投放前保存本地修改为新草稿版本" });
                         if (!saved.ok) return;
                         await runAction("入库并投放地图", () => apiJson("/api/workbench/flow/promote-to-map", { method: "POST", body: JSON.stringify({ draftId: saved.draftId, draftVersionId: saved.draftVersionId || undefined, mode: "place", position: [0, 0, 0] }) }));
                       })}>入库投放地图</button>
-                      <button className="btn btn-ghost sm" disabled={!activeDraftId || treeUpdating || loadingModel || persistingDraft || isActionBusy("promote-scatter")} onClick={() => void runLockedAction("promote-scatter", async () => {
+                      <button className="btn btn-ghost sm" disabled={!activeDraftId || readingDraft || loadingModel || persistingDraft || isActionBusy("promote-scatter")} onClick={() => void runLockedAction("promote-scatter", async () => {
                         const saved = await persistDirtyDraftIfNeeded(activeDraftId, { actionLabel: "撒播前保存本地修改为新草稿版本" });
                         if (!saved.ok) return;
                         await runAction("入库并撒播成林", () => apiJson("/api/workbench/flow/promote-to-map", { method: "POST", body: JSON.stringify({ draftId: saved.draftId, draftVersionId: saved.draftVersionId || undefined, mode: "scatter", maxItems: 8, minSpacing: 6 }) }));
                       })}>撒播进地图</button>
-                      <button className="btn btn-ghost sm" disabled={!activeDraftId || treeUpdating || loadingModel || persistingDraft || isActionBusy("writeback")} onClick={() => void runLockedAction("writeback", async () => {
+                      <button className="btn btn-ghost sm" disabled={!activeDraftId || readingDraft || loadingModel || persistingDraft || isActionBusy("writeback")} onClick={() => void runLockedAction("writeback", async () => {
                         const saved = await persistDirtyDraftIfNeeded(activeDraftId, { actionLabel: "写回前保存本地修改为新草稿版本" });
                         if (!saved.ok) return;
                         const wbScope = replaceScope === "instance_only" ? "single" : "selected_references";
@@ -2641,7 +2459,7 @@ export const CreatorWorkbenchPane: React.FC<{
           <div className="gc-layout-vfx-main">
             {showManualPanels && (
               <section className="gc-panel-col">
-                <h4><Layers size={13} /> 分层特效栈（{vfxPresets.length || 1} 套预设）</h4>
+                <h4><Layers size={13} /> 分层特效</h4>
                 <div className="gc-vfx-layer">
                   <label><input type="checkbox" checked={vfxState.layers.core.enabled} onChange={(e) => setVfxState((s) => ({ ...s, layers: { ...s.layers, core: { ...s.layers.core, enabled: e.target.checked } } }))} /> 核心焰心</label>
                   <input type="color" value={vfxState.layers.core.color} onChange={(e) => setVfxState((s) => ({ ...s, layers: { ...s.layers, core: { ...s.layers.core, color: e.target.value } } }))} />
@@ -2657,20 +2475,32 @@ export const CreatorWorkbenchPane: React.FC<{
                   <input type="range" min={0.05} max={1} step={0.05} value={vfxState.layers.smoke.opacity} onChange={(e) => {
                     const v = Number(e.target.value);
                     setVfxState((s) => ({ ...s, layers: { ...s.layers, smoke: { ...s.layers.smoke, opacity: v } } }));
-                    void runAction("隔离调整烟雾层", () => apiJson("/api/workbench/vfx/wind_lantern_flame/layer/layer_smoke", { method: "POST", body: JSON.stringify({ patch: { params: { opacity: v } } }) }));
                   }} />
                 </div>
                 <div className="gc-vfx-layer">
                   <label><input type="checkbox" checked={vfxState.layers.light.enabled} onChange={(e) => setVfxState((s) => ({ ...s, layers: { ...s.layers, light: { ...s.layers.light, enabled: e.target.checked } } }))} /> 暖光晕 ({vfxState.layers.light.range}m)</label>
                   <input type="range" min={4} max={32} step={1} value={vfxState.layers.light.range} onChange={(e) => setVfxState((s) => ({ ...s, layers: { ...s.layers, light: { ...s.layers.light, range: Number(e.target.value) } } }))} />
                 </div>
-                <h4>挂载到 Studio 实机</h4>
+                <button type="button" className="btn btn-ghost sm"
+                  disabled={!!agentJob || isActionBusy("save-vfx") || !Object.values(vfxState.layers).some(l => l.enabled)}
+                  onClick={() => void runLockedAction("save-vfx", async () => {
+                    const layers = Object.entries(vfxState.layers).filter(([, layer]) => layer.enabled).map(([id, layer]) => {
+                      const { enabled, ...params } = layer;
+                      return { layerId: "layer_" + id, name: id, type: id === "light" ? "light" : "particle", enabled, params };
+                    });
+                    const data = await runAction("保存当前特效", () => apiJson("/api/workbench/vfx/create", {
+                      method: "POST", body: JSON.stringify({ name: "分层特效 · " + new Date().toLocaleString(), layers }),
+                    }));
+                    if (data?.ok && data.preset?.vfxId) {
+                      setVfxPresets(list => [...list.filter(p => p.vfxId !== data.preset.vfxId), data.preset]);
+                      setSelectedVfxPresetId(data.preset.vfxId);
+                    }
+                  })}>保存当前特效</button>
+                <h4>挂载已保存的特效到 Studio</h4>
                 <div className="gc-row" style={{ gap: 6, flexWrap: "wrap", marginBottom: 6 }}>
-                  <select aria-label="特效预设" value={selectedVfxPresetId} onChange={(e) => setSelectedVfxPresetId(e.target.value)} style={{ flex: 1 }}>
-                    {(vfxPresets.length ? vfxPresets : [{ vfxId: "wind_lantern_flame", name: "风灯火焰" }]).map((p: any) => {
-                      const pid = String(p.vfxId || p.id || "wind_lantern_flame");
-                      return <option key={pid} value={pid}>{p.name || pid}</option>;
-                    })}
+                  <select aria-label="已保存的特效" value={selectedVfxPresetId} onChange={(e) => setSelectedVfxPresetId(e.target.value)} style={{ flex: 1 }}>
+                    <option value="">选择特效作品</option>
+                    {vfxPresets.map((p: any) => <option key={p.vfxId} value={p.vfxId}>{p.name || p.vfxId}</option>)}
                   </select>
                   <select aria-label="特效挂载作用域" value={vfxAttachScope} onChange={(e) => setVfxAttachScope(e.target.value as "instance_only" | "draft_all")}>
                     <option value="instance_only">仅当前实例（不影响同类）</option>
@@ -2683,10 +2513,10 @@ export const CreatorWorkbenchPane: React.FC<{
                 </div>
                 <button
                   className="btn btn-primary sm"
-                  disabled={selectedIds.length !== 1 || isActionBusy("vfx-attach")}
+                  disabled={!selectedVfxPresetId || selectedIds.length !== 1 || isActionBusy("vfx-attach")}
                   onClick={() => void runLockedAction("vfx-attach", async () => {
                     const oid = selectedIds[0];
-                    const sock = vfxSocketName.trim() || "lantern_flame";
+                    const sock = vfxSocketName.trim() || "Socket_VFX";
                     const flowDraftId = editingCtxRef.current.source === "draft" ? (editingCtxRef.current.activeDraftId || "") : "";
                     const targetList = vfxAttachScope === "instance_only" ? [oid] : selectedIds;
                     const res = await runAction("挂载特效到实机挂点", () =>
@@ -2804,8 +2634,8 @@ export const CreatorWorkbenchPane: React.FC<{
                     ))}
                   </div>
                 )}
-                <div style={{ marginTop: 12, borderTop: "1px solid var(--line)", paddingTop: 10 }}>
-                  <h4>时间轴 / 事件联动 / 跨场景复用 / 性能预算</h4>
+                <fieldset disabled={!selectedVfxPresetId} style={{ marginTop: 12, border: 0, padding: 0 }}>
+                  <h4>已选作品 · 时间轴 / 事件联动 / 性能预算</h4>
                   {vfxCatalog?.subcategories && (
                     <div className="gc-chip-grid" style={{ marginBottom: 6 }}>
                       {vfxCatalog.subcategories.map((sc: any) => <span key={sc.id} className="gc-asset-chip">{sc.label}</span>)}
@@ -2820,9 +2650,9 @@ export const CreatorWorkbenchPane: React.FC<{
                       <option value="hitstop">hitstop (顿帧)</option>
                       <option value="sfx_cue">sfx_cue (音效触发)</option>
                     </select>
-                    <button className="btn btn-ghost sm" onClick={() => runAction("添加时间轴Cue", () => apiJson("/api/workbench/vfx/wind_lantern_flame/timeline/cue", { method: "POST", body: JSON.stringify({ timeSec: 0.45, actionType: vfxCueType, layerId: "layer_sparks" }) }))}>加时间轴Cue</button>
+                    <button className="btn btn-ghost sm" onClick={() => runAction("添加时间轴Cue", () => apiJson(`/api/workbench/vfx/${encodeURIComponent(selectedVfxPresetId)}/timeline/cue`, { method: "POST", body: JSON.stringify({ timeSec: 0.45, actionType: vfxCueType, layerId: vfxPresets.find(p => p.vfxId === selectedVfxPresetId)?.layers?.[0]?.layerId }) }))}>加时间轴Cue</button>
                     <button className="btn btn-ghost sm" onClick={async () => {
-                      const res = await runAction("时间轴帧采样", () => apiJson("/api/workbench/vfx/wind_lantern_flame/timeline/preview?sample_count=6"));
+                      const res = await runAction("时间轴帧采样", () => apiJson(`/api/workbench/vfx/${encodeURIComponent(selectedVfxPresetId)}/timeline/preview?sample_count=6`));
                       if (res?.frames) setVfxTimelinePreview(res);
                     }}>帧预览</button>
                   </div>
@@ -2836,23 +2666,22 @@ export const CreatorWorkbenchPane: React.FC<{
                       <option value="OnWeatherChange">OnWeatherChange</option>
                       <option value="OnFootstep">OnFootstep</option>
                     </select>
-                    <button className="btn btn-ghost sm" onClick={() => runAction("绑定事件触发器", () => apiJson("/api/workbench/vfx/wind_lantern_flame/events/bind", { method: "POST", body: JSON.stringify({ eventType: vfxEventType, socketName: "lantern_flame", poolSize: 8 }) }))}>绑定事件</button>
+                    <button className="btn btn-ghost sm" onClick={() => runAction("绑定事件触发器", () => apiJson(`/api/workbench/vfx/${encodeURIComponent(selectedVfxPresetId)}/events/bind`, { method: "POST", body: JSON.stringify({ eventType: vfxEventType, socketName: vfxSocketName.trim() || "Socket_VFX", poolSize: 8 }) }))}>绑定事件</button>
                   </div>
                   <div className="gc-row" style={{ flexWrap: "wrap", gap: 6 }}>
-                    <button className="btn btn-ghost sm" onClick={() => runAction("跨场景克隆预设", () => apiJson("/api/workbench/vfx/wind_lantern_flame/clone", { method: "POST", body: JSON.stringify({ targetScene: "dungeon_boss" }) }))}>跨场景克隆</button>
-                    <button className="btn btn-ghost sm" onClick={() => runAction("导出特效复用包", () => apiJson("/api/workbench/vfx/wind_lantern_flame/export"))}>导出复用包</button>
+                    <button className="btn btn-ghost sm" onClick={() => runAction("导出特效复用包", () => apiJson(`/api/workbench/vfx/${encodeURIComponent(selectedVfxPresetId)}/export`))}>导出复用包</button>
                     <button className="btn btn-ghost sm" onClick={async () => {
-                      const res = await runAction("移动端性能预算审计", () => apiJson("/api/workbench/vfx/wind_lantern_flame/audit?platform=mobile"));
+                      const res = await runAction("移动端性能预算审计", () => apiJson(`/api/workbench/vfx/${encodeURIComponent(selectedVfxPresetId)}/audit?platform=mobile`));
                       if (res?.score !== undefined) setVfxBudgetAudit(res);
                     }}>预算审计</button>
                   </div>
                   {vfxTimelinePreview && <div style={{ fontSize: 11, color: "var(--ink-2)", marginTop: 4 }}>时间轴：{vfxTimelinePreview.durationSec}s · {vfxTimelinePreview.sampleCount} 采样帧</div>}
                   {vfxBudgetAudit && <div style={{ fontSize: 11, color: "var(--ink-2)", marginTop: 4 }}>预算评分：{vfxBudgetAudit.score}/100 · 估算粒子 {vfxBudgetAudit.estimatedActiveParticles}/{vfxBudgetAudit.particleBudget}</div>}
-                </div>
+                </fieldset>
               </section>
             )}
             <section className="gc-stage-col">
-              <RenderStage3D mode="vfx" title="特效渲染舞台 · 风灯火焰分层粒子" vfx={vfxState} onRendered={() => { renderedDraft.current = vfxState; }} stageCommand={localStageCmd ?? commandEvent} onFrameCaptured={handleStageFrame} />
+              <RenderStage3D mode="vfx" parts={stageParts} title="特效渲染舞台 · 当前分层预览" vfx={vfxState} onRendered={() => { renderedDraft.current = vfxState; }} stageCommand={localStageCmd ?? commandEvent} onFrameCaptured={handleStageFrame} />
             </section>
           </div>
           <footer className="gc-vfx-timeline">
@@ -2860,7 +2689,7 @@ export const CreatorWorkbenchPane: React.FC<{
             {[0.5, 1, 2].map((sp) => <button key={sp} type="button" aria-pressed={vfxState.speed === sp} onClick={() => setVfxState((s) => ({ ...s, speed: sp }))}>{sp}x</button>)}
             <span className="gc-sep" />
             {([["night", "暗夜"], ["dusk", "黄昏"], ["day", "白天"]] as const).map(([bd, lbl]) => <button key={bd} type="button" aria-pressed={vfxState.backdrop === bd} onClick={() => setVfxState((s) => ({ ...s, backdrop: bd }))}>{lbl}</button>)}
-            <button type="button" aria-pressed={vfxState.showProp} onClick={() => setVfxState((s) => ({ ...s, showProp: !s.showProp }))}>{vfxState.showProp ? "挂在模型上看" : "孤立看特效"}</button>
+            <button type="button" disabled={!stageParts.length} aria-pressed={vfxState.showProp} onClick={() => setVfxState((s) => ({ ...s, showProp: !s.showProp }))}>{vfxState.showProp ? "隐藏当前模型" : "显示当前模型"}</button>
           </footer>
         </div>
       )}

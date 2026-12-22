@@ -10,7 +10,6 @@ from __future__ import annotations
 import json
 import math
 import re
-import time
 from typing import Any
 
 from ..engines.studio_bridge import StudioBridge, _luau_long_quote
@@ -377,34 +376,5 @@ async def execute_direct_studio_micro_op(
     bridge: StudioBridge,
     spec: dict[str, Any],
 ) -> dict[str, Any]:
-    """Execute a parsed micro-op directly inside connected Roblox Studio."""
-    t0 = time.perf_counter()
-    luau = _build_micro_op_luau(spec)
-    raw = await bridge.execute_luau(luau, timeout=15.0)
-    parsed: dict[str, Any] = {}
-    if isinstance(raw, dict):
-        parsed = raw
-    elif isinstance(raw, str):
-        try:
-            parsed = json.loads(raw)
-        except ValueError:
-            parsed = {"ok": False, "error": raw[:200]}
-    else:
-        parsed = {"ok": False, "error": str(raw)[:200]}
-    dur = round(time.perf_counter() - t0, 2)
-    raw_results = parsed.get("results")
-    results = raw_results if isinstance(raw_results, list) else []
-    fallback_err = raw_results if isinstance(raw_results, str) else ""
-    succeeded = [r for r in results if isinstance(r, dict) and r.get("ok")]
-    failed = [r for r in results if isinstance(r, dict) and not r.get("ok")]
-    return {
-        "ok": bool(parsed.get("ok")) and len(succeeded) > 0 and len(failed) == 0,
-        "op": spec["op"],
-        "label": spec["label"],
-        "targets": spec["targets"],
-        "results": results,
-        "succeeded": succeeded,
-        "failed": failed,
-        "durationSec": dur,
-        "error": parsed.get("error") or fallback_err or (failed[0].get("error") if failed else ""),
-    }
+    """Retired legacy entry. Only the host runtime may commit a model decision."""
+    raise RuntimeError("旧执行入口已停用，请通过 AgentOrchestrator.run_turn 提交。")

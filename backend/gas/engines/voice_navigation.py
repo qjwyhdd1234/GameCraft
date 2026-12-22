@@ -58,13 +58,12 @@ VOICE_UI_ACTIONS = {"get_state", "ui.set_theme", "ui.set_layout", "ui.open_setti
 VOICE_VIEW_ACTIONS = {
     "camera", "wireframe", "sockets", "split_live", "manual_panels", "manual_cmd",
     "vfx_play", "vfx_speed", "vfx_backdrop", "vfx_on_prop", "model_select_part",
-    "entity_jump", "load_studio_target",
-    "gizmo", "model_add_part", "model_prop_preset", "model_palette",
-    "model_ground_snap", "model_duplicate_part", "model_mirror_part",
-    "model_undo", "model_redo", "model_add_socket",
+    "entity_jump", "gizmo",
 }
+# Retained for the independent control-plane deny list. These actions are
+# never eligible for navigation, even when they only affect a draft.
 VOICE_CONTENT_PREVIEW_ACTIONS = {
-    "model_add_part", "model_prop_preset", "model_palette",
+    "model_add_part",
     "model_ground_snap", "model_duplicate_part", "model_mirror_part",
     "model_add_socket",
 }
@@ -72,12 +71,7 @@ VOICE_GUARDED_WORKBENCH_ACTIONS = {
     "model_undo", "model_redo", "load_studio_target",
 }
 VOICE_MUTATING_WORKBENCH_ACTIONS = VOICE_CONTENT_PREVIEW_ACTIONS | VOICE_GUARDED_WORKBENCH_ACTIONS
-VOICE_PURE_VIEW_ACTIONS = VOICE_VIEW_ACTIONS - VOICE_MUTATING_WORKBENCH_ACTIONS
-CONTENT_REQUEST = re.compile(r"代码|脚本|编程|逻辑|修复|重构|编写|写回|应用到实机|替换回实机|改造|创建|生成|添加|新增|删除|重做|细化|制作|建造|修改|改成|改为|调整|调到|调成|变成|变大|变小|放大一点|缩小一点|树冠|树干|树枝|这棵|移速|跳跃高度|血量|模型变|模型染色|重置大小|重置缩放|变出|调为|设为|加快|加密|降低|提高|火星|焰心|烟雾层|移动速度|生命上限")
-
-_HARD_AGENT_GUARD = re.compile(
-    r"代码|脚本|编程|逻辑|修复|重构|编写|写回|应用到实机|替换回实机|树冠|树干|树枝|这棵|移速|跳跃高度|血量|火星|焰心|烟雾层|移动速度|生命上限|studio"
-)
+VOICE_PURE_VIEW_ACTIONS = VOICE_VIEW_ACTIONS
 _LOCAL_NEGATION = re.compile(r"别|不要|不用|不想|禁止|严禁|不准")
 _INTERROGATIVE_RE = re.compile(r"(?:怎么|如何|为什么|为何|能否|能不能|可不可以|是否|[？?]|吗$)")
 _LOCAL_COMPOUND_OR_CONSTRAINT = re.compile(
@@ -97,29 +91,6 @@ _MODEL_LOCAL_EXACT = (
     (("旋转操柄", "切到旋转", "旋转模式"), {"action": "gizmo", "mode": "rotate"}),
     (("缩放操柄", "切到缩放", "缩放模式"), {"action": "gizmo", "mode": "scale"}),
     (("关闭操柄", "隐藏操柄", "取消操柄", "退出操柄"), {"action": "gizmo", "mode": "off"}),
-    # Non-tree parametric prop presets (reversible local stage templates)
-    (("营地木屋", "来个木屋", "生成木屋", "建个木屋", "木屋预设"), {"action": "model_prop_preset", "preset": "cabin"}),
-    (("木栅栏", "栅栏预设", "生成栅栏", "来排栅栏"), {"action": "model_prop_preset", "preset": "fence"}),
-    (("营地篝火", "来个篝火", "生成篝火", "篝火预设"), {"action": "model_prop_preset", "preset": "campfire"}),
-    (("铁艺路灯", "生成路灯", "来个路灯", "路灯预设"), {"action": "model_prop_preset", "preset": "streetlamp"}),
-    (("岩石堆", "石头堆", "生成岩石", "来堆石头", "岩石预设"), {"action": "model_prop_preset", "preset": "boulder"}),
-    # One-click color palettes (reversible local preview recolor)
-    (("写实营地配色", "营地配色", "换成营地色"), {"action": "model_palette", "palette": "camp_warm"}),
-    (("魔法森林配色", "魔幻森林配色", "魔法配色"), {"action": "model_palette", "palette": "magic_forest"}),
-    (("赛博霓虹配色", "赛博配色", "霓虹配色"), {"action": "model_palette", "palette": "cyber_neon"}),
-    (("雪原遗迹配色", "雪原配色", "冰原配色"), {"action": "model_palette", "palette": "snow_ruin"}),
-    # Direct modeling primitive creation & helpers (all backed by 30-step undo stack)
-    (("加个方块", "新增方块", "添加方块", "来个方块"), {"action": "model_add_part", "shape": "block"}),
-    (("加个球体", "加个球", "新增球体", "添加球体", "来个球"), {"action": "model_add_part", "shape": "ball"}),
-    (("加个圆柱", "新增圆柱", "添加圆柱", "来个圆柱"), {"action": "model_add_part", "shape": "cylinder"}),
-    (("加个圆锥", "新增圆锥", "添加圆锥", "来个圆锥"), {"action": "model_add_part", "shape": "cone"}),
-    (("加个楔形", "加个斜坡", "新增楔形", "添加楔形", "来个斜坡"), {"action": "model_add_part", "shape": "wedge"}),
-    (("部件贴地", "模型贴地", "贴地对齐", "落到地面"), {"action": "model_ground_snap"}),
-    (("复制当前部件", "复制部件", "复制这个部件"), {"action": "model_duplicate_part"}),
-    (("x轴镜像", "镜像当前部件", "镜像部件", "左右镜像"), {"action": "model_mirror_part"}),
-    (("加个挂点", "新增挂点", "添加挂点"), {"action": "model_add_socket"}),
-    (("撤销建模", "撤销上一步建模", "建模撤销"), {"action": "model_undo"}),
-    (("重做建模", "重做上一步建模", "建模重做"), {"action": "model_redo"}),
 )
 
 _WB_EXACT = (
@@ -186,25 +157,13 @@ _WB_TOGGLE_RE = re.compile(
 )
 
 
-def _match_local_modeling_preview(u: str) -> tuple[str, dict] | None:
-    u_core = _normalize_single_utterance(u)
-    if not u_core or _HARD_AGENT_GUARD.search(u_core):
-        return None
-    payload = _exact_lookup(u_core, _MODEL_LOCAL_EXACT)
-    if payload:
-        return "ui.workbench_action", payload
-    return None
-
-
 def match_workbench_action(u: str) -> tuple[str, dict] | None:
     u_core = _normalize_single_utterance(u)
     if not u_core:
         return None
-    local_hit = _match_local_modeling_preview(u_core)
-    if local_hit:
-        return local_hit
-    if CONTENT_REQUEST.search(u_core):
-        return None
+    payload = _exact_lookup(u_core, _MODEL_LOCAL_EXACT)
+    if payload:
+        return "ui.workbench_action", payload
     payload = _exact_lookup(u_core, _WB_EXACT, strip_view_suffix=True)
     if payload:
         return "ui.workbench_action", payload
@@ -268,4 +227,19 @@ def match_navigation(text: str) -> tuple[str, dict] | None:
     for tab, names in _SETTINGS.items():
         if section in names:
             return "ui.open_settings_tab", {"tab": tab}
+    return None
+
+
+_EDITOR_PREFIX = re.compile(
+    r"^(?:请|麻烦|先|帮我|给我|替我)*(?:打开|进入|切到|切换到|开启)(?:一下)?"
+    r"((?:建模|模型|地图|特效|粒子|角色|实体)编辑器|(?:实体)?角色配置器)"
+    r"(?=[，,。；;、\s]|然后|并|再|把|帮我|给我)"
+)
+
+
+def match_editor_prefix(text: str) -> str | None:
+    """Identify explicit UI navigation without splitting or rewriting the task."""
+    match = _EDITOR_PREFIX.match(text.strip())
+    if match:
+        return next((tab for tab, names in _CREATOR.items() if match[1] in names), None)
     return None

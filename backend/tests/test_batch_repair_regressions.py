@@ -10,7 +10,8 @@ from backend.gas import __version__
 from backend.gas.agent.creator_workbench_tools import execute_creator_workbench_tool as execute
 from backend.gas.engines.map_editor import MapEditorEngine
 from backend.gas.engines.playable_template import PlaytestTuningManager
-from backend.gas.engines.scene_transaction import build_object_warm_lamp_options, resolve_scene_target
+from backend.gas.engines.scene_transaction import resolve_scene_target
+from backend.tests.test_batch1_scene_transaction import build_object_warm_lamp_options
 from backend.gas.engines.voice_realtime import VoiceRealtimeEngine
 from backend.tests import test_batch1_scene_transaction as lamps
 from backend.tests.test_batch2_map_editor import _FakeRobloxCampStudioBridge
@@ -168,7 +169,9 @@ class ReleaseTests(unittest.IsolatedAsyncioTestCase):
         old.register_road_corridor("road", [[0,0],[5,5]])
         self.assertIn("gc_camp_cabin_1", MapEditorEngine(self.root).snapshot_state()["lockedObjects"])
         await self.call(name, "road", points=[[1,1],[10,1]])
-        args = dict(assetId="camp_pine_tree", bounds=[20,20,60,60], count=4, seed=42)
+        asset = old.library.register_asset({"assetId": "my_tree", "parts": [
+            {"name": "Sprout", "shape": "ball", "size": [2,2,2], "pos": [0,1,0], "color": "#118855"}]})
+        args = dict(assetId=asset["asset"]["assetId"], bounds=[20,20,60,60], count=4, seed=42)
         preview = await self.call(name,"scatter_estimate", **args)
         applied = await self.call(name,"scatter_apply", **args)
         self.assertEqual(preview["estimatedCount"], applied["count"])
@@ -177,8 +180,8 @@ class ReleaseTests(unittest.IsolatedAsyncioTestCase):
     async def test_live_selection(self):
         self.studio = _FakeRobloxPlayableBridge()
         name = "playable_loop_action"
-        await self.call(name, "templates")
-        created = await self.call(name,"create",scopingAnswers={"movementFeel":"grounded"})
+        created = PlaytestTuningManager(self.root).create_session(choices={"movementFeel":"grounded"})
+        await self.call(name, "sessions")
         sid = created["session"]["sessionId"]
         await self.call(name,"deploy",sessionId=sid)
         await self.call(name,"tune",sessionId=sid,patch={"fogEnd":120,"jumpPower":60})

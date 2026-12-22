@@ -33,16 +33,3 @@ def wants_forest(text: str) -> bool:
 
 def denser(text: str) -> bool:
     return bool(_DENSER.fullmatch(re.sub(r"\s+", "", text)))
-
-
-def options():
-    choices = [
-        ("A", "疏朗松林", "分层松冠，林间留白", 16, 10, ["#254f42", "#518c62", "#a9c798"]),
-        ("B", "春日阔叶林", "圆形树冠，嫩绿枝叶", 26, 8, ["#498858", "#84b942", "#c7e990"]),
-        ("C", "萤光密林", "青蓝树冠，枝间点缀荧光果实", 36, 7, ["#134652", "#318f98", "#8affde"]),
-    ]
-    return [dict(key=k, title=title, category="layout", tagline=tag, swatches=palette,
-                 deltas=[f"最多 {n} 棵", f"间距至少 {space} 格", "中心 80 × 80 格"],
-                 canLivePreview=False, treeCount=n, spacing=space,
-                 specSummary=f"{title}，{tag}。地图中心最多 {n} 棵，避让已锁定对象和登记道路。")
-            for k, title, tag, n, space, palette in choices]

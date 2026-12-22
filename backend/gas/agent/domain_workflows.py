@@ -203,7 +203,7 @@ _SCENE_PROP_RE = re.compile(
     re.IGNORECASE,
 )
 _FOLIAGE_SUB_RE = re.compile(
-    r"(树|松树|柏树|柳树|果树|灌木|树冠|树干|叶簇|草丛|藤蔓|花丛|岩石|巨石|山石|植被模型|foliage|tree|bush|rock|boulder)",
+    r"(树|松树|柏树|柳树|果树|灌木|树冠|树干|叶簇|草丛|藤蔓|花丛|石头|石块|岩石|巨石|山石|植被模型|foliage|tree|bush|rock|boulder)",
     re.IGNORECASE,
 )
 _MODEL_ACTION_RE = re.compile(
@@ -1653,6 +1653,8 @@ def classify_workflow_domain(
     h_model = _hits(_MODEL_ACTION_RE)
     h_map = _hits(_MAP_STRONG_RE)
     h_game = _hits(_GAMEPLAY_RE)
+    if re.search(r"(?:采集|拾取|掉落|交互)(?:系统|机制|脚本|玩法)|(?:添加|写|实现).{0,8}脚本", txt):
+        scores["gameplay_system"] += 4.0
     h_ui = _hits(_UI_HUD_RE)
     h_anim = _hits(_ANIM_VFX_RE)
     h_debug = _hits(_DEBUG_QA_RE)

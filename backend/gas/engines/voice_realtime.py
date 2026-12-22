@@ -53,10 +53,9 @@ import websockets
 
 from ..config import APP_DATA_DIR, ConfigStore
 from .proxy import create_async_http_client, resolve_proxy_settings
-from .voice_adapter import ENGINE_NEUTRAL_TOOLS, VOICE_MCP_INSTRUCTIONS, VOICE_MCP_TOOL_SPECS, VoiceAdapterEngine
+from .voice_adapter import CREATIVE_TOOLS, ENGINE_NEUTRAL_TOOLS, VOICE_MCP_INSTRUCTIONS, VOICE_MCP_TOOL_SPECS, VoiceAdapterEngine
 from .voice_intent_engine import sanitize_spoken_summary
-from .voice_navigation import CONTENT_REQUEST, VOICE_MUTATING_WORKBENCH_ACTIONS, match_navigation
-from .forest import denser, wants_forest
+from .voice_navigation import match_navigation
 
 BroadcastFn = Callable[[dict[str, Any]], Awaitable[None]]
 
@@ -256,24 +255,10 @@ _AFFIRM_RE = re.compile(
     r"^(嗯|嗯嗯|好|好的|行|可以|调吧|改吧|做吧|确认|就这个|来吧|yes|yeah|sure|ok|okay|do it|go ahead)[。！!，,\s]*$",
     re.IGNORECASE,
 )
-_STOP_RE = re.compile(r"(停一下|别改了|先停|急停|全部停止|stop now|cancel that|abort)", re.IGNORECASE)
-_UNDO_RE = re.compile(r"(撤回|撤销|复原|还原|改回去|恢复原样|undo|revert)", re.IGNORECASE)
+_STOP_RE = re.compile(r"(停|停下|停止|停一下|别改了|先停|急停|全部停止|取消|stop|stop now|cancel that|abort)", re.IGNORECASE)
 _APPROVE_RE = re.compile(r"(确认执行|放行|允许执行|可以开始|确认修改|approve|confirm execute)", re.IGNORECASE)
 _REJECT_RE = re.compile(r"(算了|取消吧|拒绝|别执行|不要改|reject|cancel execution)", re.IGNORECASE)
-_PROGRESS_RE = re.compile(r"(?:你|现在|目前|刚才的|这个|那个|森林|地图|任务|生成|工作|的|请问|帮我|看一下)*(?:在做吗|做得怎么样了?|进度(?:如何|怎么样|到哪了)?|做到哪(?:里|一步)?了|做好了?吗|做完了?吗|还在做吗|有没有在做|生成好了?吗)[呢啊？?。!！]*")
-_SHORT_PICK = re.compile(r"(?:方案\s*)?([abc])[。！!]*", re.I)
-_EXPLICIT_PICK = re.compile(r"(?:我|那我|我们)?(?:就)?(?:选|选择|用|采用)(?:了)?\s*(?:方案)?\s*(?:[abc]|第[一二三][个套])(?:吧|了)?[。！!]*", re.I)
-_CHOICE_A_RE = re.compile(r"((?:预览|确认|选|preview)\s*a(?![a-z])|方案\s*a|第一个|第一套|切\s*a|option\s*a|first one)", re.IGNORECASE)
-_CHOICE_B_RE = re.compile(r"((?:预览|确认|选|preview)\s*b(?![a-z])|方案\s*b|第二个|第二套|切\s*b|option\s*b|second one)", re.IGNORECASE)
-_CHOICE_C_RE = re.compile(r"((?:预览|确认|选|preview)\s*c(?![a-z])|方案\s*c|第三个|第三套|切\s*c|option\s*c|third one)", re.IGNORECASE)
-_PREVIEW_RE = re.compile(r"(试看|看看效果|预览|切一下|切换看看|preview|try)", re.IGNORECASE)
-_CANCEL_PREVIEW_RE = re.compile(r"取消(预览|方案)?|放弃预览|cancel preview", re.I)
-_OBJECT_IDEA_RE = re.compile(r"(?:盏|台灯|路灯|吊灯|壁灯|lamp).*?(?:方案|方向|看看|选项)", re.I)
-_COMMIT_RE = re.compile(r"(确认(?:方案|提交|落地|[ABC])?|就选|拍板|确认做|开始做|用这个|采用|commit|build it|go with)", re.IGNORECASE)
-_TUNE_RE = re.compile(
-    r"(雾淡|雾浓|亮一点|更亮|暗一点|更暗|暖一点|更暖|冷一点|更冷|晚.*小时|早.*小时|放大|缩小|贴地|鲜艳|泛光|brighter|darker|warmer|cooler|fog)",
-    re.IGNORECASE,
-)
+_PROGRESS_RE = re.compile(r"(?:你|现在|目前|刚才的|这个|那个|任务|生成|工作|的|请问|帮我|看一下)*(?:在做吗|做得怎么样了?|进度(?:如何|怎么样|到哪了)?|做到哪(?:里|一步)?了|做好了?吗|做完了?吗|还在做吗|有没有在做|生成好了?吗)[呢啊？?。!！]*")
 _VIEW_RE = re.compile(r"(切到画布|看画布|切到实机|看实机|抓拍|拍一张|前后对比|show canvas|show studio|capture)", re.IGNORECASE)
 _HEARING_RE = re.compile(
     r"(?:喂|你好|在吗)?(?:你|现在|你现在)?(?:能不能|可以|能|有没(?:有)?|还(?:能)?|是否能)?"
@@ -292,54 +277,67 @@ _CAPABILITY_RE = re.compile(
 )
 _BYSTANDER_HINT_RE = re.compile(r"(兄弟们|家人们|大家看|观众|弹幕|喂.*听得到|晚上吃啥|几点吃饭|待会儿再聊)", re.IGNORECASE)
 
+def _control_action(text: str) -> str:
+    command = text.strip().rstrip("。！! ")
+    for pattern, action in ((_STOP_RE, "stop"), (_APPROVE_RE, "approve"), (_REJECT_RE, "reject")):
+        if pattern.fullmatch(command):
+            return action
+    return ""
+
+
+class _LiveInput:
+    """One upstream connection owns its own transcript and delivery IDs."""
+
+    def __init__(self) -> None:
+        self.fragments: list[str] = []
+        self.original = ""
+        self.request_id = ""
+        self.calls: dict[str, dict[str, Any]] = {}
+
+
 def _match_local_ui_control(text: str) -> tuple[str, dict[str, Any]] | None:
     t = (text or "").strip()
     if not t:
         return None
     hit = match_navigation(t)
     if hit:
-        h_action, h_payload = hit
-        if (
-            h_action == "ui.workbench_action"
-            and str((h_payload or {}).get("action") or "").strip() in VOICE_MUTATING_WORKBENCH_ACTIONS
-        ):
-            return None
         return hit
-    if CONTENT_REQUEST.search(t) and not re.search(r"(?:软件界面|界面|主题|深色模式|暗色模式|浅色模式)", t):
-        return None
+    t = re.sub(r"^(?:麻烦|请|帮我|给我|先)+", "", t).rstrip("。！! ")
     if re.search(r"(别|不要|不用|不许|不能|不想|先不|不需要|并非).{0,5}(打开|关|切|改|进入|展开|显示|收起)", t):
         return None
-    if re.search(r"(打开|开启|恢复).{0,4}(语音播报|播报|朗读|语音回复|声音)|^(开声|读出来|说话吧)$", t):
+    if re.fullmatch(r"(打开|开启|恢复)(?:一下|我的|这个|软件的|左边的)?(语音播报|播报|朗读|语音回复|声音)|^(开声|读出来|说话吧)$", t):
         return ("voice.set_tts", {"enabled": True})
-    if re.search(r"(关闭|关掉|停止).{0,4}(语音播报|播报|朗读|语音回复|声音)|^(静音|仅文字|只看文字|闭嘴|别说话|别读了)$", t):
+    if re.fullmatch(r"(关闭|关掉|停止)(?:一下|我的|这个|软件的|左边的)?(语音播报|播报|朗读|语音回复|声音)|^(静音|仅文字|只看文字|闭嘴|别说话|别读了)$", t):
         return ("voice.set_tts", {"enabled": False})
-    if re.search(r"(关闭|关掉|暂停|停止).{0,4}(语音|麦克风|监听|听写)|^(闭麦|先休息|暂停语音)$", t):
+    if re.fullmatch(r"(关闭|关掉|暂停|停止)(?:一下|我的|这个|软件的|左边的)?(语音|麦克风|监听|听写)|^(闭麦|先休息|暂停语音)$", t):
         return ("voice.stop", {})
-    if re.search(r"(浅色|亮色|白色|白天|日间|light\s*mode)", t, re.I) and re.search(r"(界面|主题|模式|背景|颜色|调成|切|换|变|light)", t, re.I):
-        return ("ui.set_theme", {"theme": "light"})
-    if re.search(r"(深色|暗色|黑色|夜间|黑夜|dark\s*mode)", t, re.I) and re.search(r"(界面|主题|模式|背景|颜色|调成|切|换|变|dark)", t, re.I):
-        return ("ui.set_theme", {"theme": "dark"})
-    if re.search(r"(跟随系统|系统主题|system\s*theme)", t, re.I):
-        return ("ui.set_theme", {"theme": "system"})
-    if re.search(r"(打开|开启|进入|看下|看看).{0,4}(设置|偏好|配置)", t):
+    theme = re.fullmatch(r"(?:把)?(?:软件)?(?:界面|主题|界面主题)?(?:切到|换成|切换到|改成|调成|设为|打开)?"
+                         r"(浅色|亮色|深色|暗色|跟随系统|系统|light|dark|system)\s*(?:主题|模式|界面|theme|mode)", t, re.I)
+    if theme:
+        value = theme[1].lower()
+        return "ui.set_theme", {"theme": "light" if value in ("浅色", "亮色", "light") else
+                                "dark" if value in ("深色", "暗色", "dark") else "system"}
+    if t == "跟随系统":
+        return "ui.set_theme", {"theme": "system"}
+    if re.fullmatch(r"(打开|开启|进入|看下|看看)(?:一下|我的|这个|软件的|左边的)?(设置|偏好|配置)", t):
         return ("ui.toggle_panel", {"panel": "settings", "open": True})
-    if re.search(r"(关闭|关掉|退出).{0,4}(设置|偏好|配置)", t):
+    if re.fullmatch(r"(关闭|关掉|退出)(?:一下|我的|这个|软件的|左边的)?(设置|偏好|配置)", t):
         return ("ui.toggle_panel", {"panel": "settings", "open": False})
-    if re.search(r"(打开|开启|进入|看下|看看).{0,4}(进化控制台|自进化|进化面板)", t):
+    if re.fullmatch(r"(打开|开启|进入|看下|看看)(?:一下|我的|这个|软件的|左边的)?(进化控制台|自进化|进化面板)", t):
         return ("ui.toggle_panel", {"panel": "evolution", "open": True})
-    if re.search(r"(关闭|关掉|退出).{0,4}(进化控制台|自进化|进化面板)", t):
+    if re.fullmatch(r"(关闭|关掉|退出)(?:一下|我的|这个|软件的|左边的)?(进化控制台|自进化|进化面板)", t):
         return ("ui.toggle_panel", {"panel": "evolution", "open": False})
-    if re.search(r"(打开|展开|显示).{0,4}(侧边栏|历史列表|会话列表)", t):
+    if re.fullmatch(r"(打开|展开|显示)(?:一下|我的|这个|软件的|左边的)?(侧边栏|历史列表|会话列表)", t):
         return ("ui.toggle_panel", {"panel": "sidebar", "open": True})
-    if re.search(r"(关闭|关掉|收起|隐藏).{0,4}(侧边栏|历史列表|会话列表)", t):
+    if re.fullmatch(r"(关闭|关掉|收起|隐藏)(?:一下|我的|这个|软件的|左边的)?(侧边栏|历史列表|会话列表)", t):
         return ("ui.toggle_panel", {"panel": "sidebar", "open": False})
-    if re.search(r"(收起|折叠|隐藏|关掉).{0,4}(右侧|右边|右栏|工作台)", t):
+    if re.fullmatch(r"(收起|折叠|隐藏|关掉)(?:一下|我的|这个|软件的|左边的)?(右侧|右边|右栏|工作台)", t):
         return ("ui.set_layout", {"rightPaneCollapsed": True})
-    if re.search(r"(展开|打开|显示).{0,4}(右侧|右边|右栏|工作台)", t):
+    if re.fullmatch(r"(展开|打开|显示)(?:一下|我的|这个|软件的|左边的)?(右侧|右边|右栏|工作台)", t):
         return ("ui.set_layout", {"rightPaneCollapsed": False})
-    if re.search(r"(打开|切到|切换).{0,4}(网页伴侣|Gemini\s*网页)", t, re.I):
+    if re.fullmatch(r"(打开|切到|切换)(?:一下|我的|这个|软件的|左边的)?(网页伴侣|Gemini\s*网页)", t, re.I):
         return ("ui.set_left_view", {"mode": "gemini_web"})
-    if re.search(r"(关闭|关掉|退出).{0,4}(网页伴侣|Gemini\s*网页)|(回到|切回).{0,4}(统一对话|主对话)", t, re.I):
+    if re.fullmatch(r"(关闭|关掉|退出)(?:一下|我的|这个|软件的|左边的)?(网页伴侣|Gemini\s*网页)|(回到|切回)(?:一下|我的|这个|软件的|左边的)?(统一对话|主对话)", t, re.I):
         return ("ui.set_left_view", {"mode": "unified"})
     return None
 
@@ -537,7 +535,6 @@ class VoiceRealtimeEngine:
         self._wb_stage_editor: str = ""
         self._live_transcript_sources: dict[str, str] = {}
         self._transcript_log_ring: deque[dict[str, Any]] = deque(maxlen=200)
-        self._live_user_turn_buf: list[str] = []
         self._live_ai_turn_buf: list[str] = []
         self._live_turn_model: str = ""
         self._live_turn_tools: list[str] = []
@@ -1074,12 +1071,6 @@ class VoiceRealtimeEngine:
         now = time.time()
         if _PROGRESS_RE.fullmatch(text):
             return {"decision": "execute", "confidence": 1.0, "route": "progress", "choice": "none", "source": "local_scene"}
-        if wants_forest(text) or denser(text):
-            return {"decision": "execute", "confidence": 1.0, **self._heuristic_route(text), "source": "local_scene"}
-        if _SHORT_PICK.fullmatch(text) or _EXPLICIT_PICK.fullmatch(text) or _COMMIT_RE.search(text) or _PREVIEW_RE.search(text):
-            active = self.voice_adapter.status().get("activeProposal")
-            if isinstance(active, dict) and active.get("brainMode") == "forest" and active.get("status") in ("open", "previewing"):
-                return {"decision": "execute", "confidence": 1.0, **self._heuristic_route(text), "source": "local_scene"}
         if _hearing_check(text):
             return {"decision": "execute", "confidence": 1.0, "route": "hearing_check",
                     "choice": "none", "source": "local_audio_check"}
@@ -1094,12 +1085,8 @@ class VoiceRealtimeEngine:
                     "source": "hot_suggestion",
                 }
 
-        # Instant hard-stop / undo / choice hot-paths when forced (PTT) or hot-turn
-        if not _BYSTANDER_HINT_RE.search(text) and not re.search(r"(不要|先不|别|不想|不用|不能|是否|能否|[?？])", text):
-            if _OBJECT_IDEA_RE.search(text) or re.fullmatch(r"(?:预览\s*[ABC]|取消预览|再[亮暗暖冷]一点|更[亮暗暖冷]一点|确认提交|撤销(?:刚才的修改)?|停止)[。！! ]*", text, re.I):
-                parsed = self._heuristic_route(text)
-                if parsed["route"] in ("refine_proposal", "explore_intent", "steer_or_stop"):
-                    return {"decision": "execute", "confidence": 0.98, **parsed, "source": "local_scene"}
+        if _control_action(text) and not _BYSTANDER_HINT_RE.search(text):
+            return {"decision": "execute", "confidence": 1.0, "route": "steer_or_stop", "source": "local_control"}
 
         if force_addressed:
             route = self._heuristic_route(text)
@@ -1114,14 +1101,7 @@ class VoiceRealtimeEngine:
         if not _BYSTANDER_HINT_RE.search(text):
             if _match_local_ui_control(text):
                 return {"decision": "execute", "confidence": 0.97, "route": "ui_control", "choice": "none", "source": "local_fast_ui"}
-            nav_hit = match_navigation(text)
-            if (
-                nav_hit
-                and nav_hit[0] == "ui.workbench_action"
-                and str((nav_hit[1] or {}).get("action") or "").strip() in VOICE_MUTATING_WORKBENCH_ACTIONS
-            ):
-                return {"decision": "execute", "confidence": 0.97, "route": "dispatch", "choice": "none", "source": "local_fast_dispatch"}
-            if _CAPABILITY_RE.search(text):
+            if _CAPABILITY_RE.fullmatch(text.rstrip("。？?！! ")):
                 return {"decision": "execute", "confidence": 0.95, "route": "capability_qa", "choice": "none", "source": "local_fast_qa"}
 
         keys, base = _get_all_gemini_keys_and_base(self.config_store)
@@ -1149,28 +1129,6 @@ class VoiceRealtimeEngine:
                             "ignore": "Replying to [旁人/手机外放], phone call conversation, talking to viewers/friends, or unrelated chatter.",
                         },
                     },
-                    "route": {
-                        "type": "choice",
-                        "instructions": "If addressed to GameCraft AI, which primary action best fits?",
-                        "criteria": {
-                            "explore_intent": "Vague/open aesthetic, mood, or gameplay idea needing 2-3 options on Canvas.",
-                            "refine_proposal": "Picking, previewing, tweaking, or committing option A/B/C on an open proposal deck.",
-                            "tune_live": "Direct live adjustment to lighting, fog, warmth, brightness, time of day, object scale/grounding, or config value.",
-                            "direct_view": "Switching between Studio/Canvas view, capturing screenshot, or toggling before/after compare.",
-                            "steer_or_stop": "Stopping, undoing, reverting, approving/rejecting confirmation, or steering a running task.",
-                            "dispatch": "Clear concrete request to build/code/model a specific game feature or asset.",
-                        },
-                    },
-                    "choice_key": {
-                        "type": "choice",
-                        "instructions": "If picking or previewing an option on the proposal deck, which key?",
-                        "criteria": {
-                            "A": "Option A or first option.",
-                            "B": "Option B or second option.",
-                            "C": "Option C or third option.",
-                            "none": "No option key specified.",
-                        },
-                    },
                 },
             }
             net_cfg = self.config_store.load().get("network") or {}
@@ -1190,31 +1148,27 @@ class VoiceRealtimeEngine:
                     if r.status_code == 200:
                         ans = r.json().get("answers") or {}
                         g = ans.get("gate") or {}
-                        rt = ans.get("route") or {}
-                        ck = ans.get("choice_key") or {}
                         probs = g.get("probabilities") or {}
                         p_exec = float(probs.get("execute") or 0.0)
                         p_sugg = float(probs.get("suggest") or 0.0)
                         p_ign = float(probs.get("ignore") or 0.0)
-                        if p_ign >= 0.55 and not (_CAPABILITY_RE.search(text) and p_ign < 0.78):
+                        if p_ign >= 0.55 and not (_CAPABILITY_RE.fullmatch(text.rstrip("。？?！! ")) and p_ign < 0.78):
                             decision = "ignore"
                             conf = p_ign
-                        elif p_exec >= 0.62 or (_CAPABILITY_RE.search(text) and p_exec >= 0.35):
+                        elif p_exec >= 0.62 or (_CAPABILITY_RE.fullmatch(text.rstrip("。？?！! ")) and p_exec >= 0.35):
                             decision = "execute"
-                            conf = max(p_exec, 0.75) if _CAPABILITY_RE.search(text) else p_exec
+                            conf = max(p_exec, 0.75) if _CAPABILITY_RE.fullmatch(text.rstrip("。？?！! ")) else p_exec
                         elif p_sugg + p_exec >= 0.48:
                             decision = "suggest"
                             conf = max(p_sugg, p_exec)
                         else:
                             decision = "ignore"
                             conf = p_ign
-                        route_choice = "capability_qa" if _CAPABILITY_RE.search(text) else str(rt.get("choice") or "explore_intent")
                         return {
                             "decision": decision,
                             "confidence": round(conf, 3),
                             "probabilities": probs,
-                            "route": route_choice,
-                            "choice": str(ck.get("choice") or "none"),
+                            **self._heuristic_route(text),
                             "source": "gemini-decision-2",
                         }
             except Exception:
@@ -1236,46 +1190,13 @@ class VoiceRealtimeEngine:
     def _heuristic_route(self, text: str) -> dict[str, str]:
         if _PROGRESS_RE.fullmatch(text):
             return {"route": "progress", "choice": "none"}
-        if wants_forest(text):
-            return {"route": "explore_intent", "choice": "none"}
-        if denser(text):
-            return {"route": "dispatch", "choice": "none"}
-        if match := _SHORT_PICK.fullmatch(text):
-            active = self.voice_adapter.status().get("activeProposal") or {}
-            if active.get("brainMode") == "forest":
-                return {"route": "refine_proposal", "choice": match[1].upper()}
-        text = re.sub(r"选择了?|选了|采用了?|用(?:了)?方案|^(?:我)?用了?(?=\s*[abcABC])", "选", text)
-        choice = "none"
-        if _CHOICE_A_RE.search(text):
-            choice = "A"
-        elif _CHOICE_B_RE.search(text):
-            choice = "B"
-        elif _CHOICE_C_RE.search(text):
-            choice = "C"
-
-        if _OBJECT_IDEA_RE.search(text) and not _STOP_RE.search(text):
-            return {"route": "explore_intent", "choice": "none"}
-        if _APPROVE_RE.search(text) and choice == "none" and self.voice_adapter.status().get("pendingApprovals"):
+        if _control_action(text):
             return {"route": "steer_or_stop", "choice": "none"}
-        if _CANCEL_PREVIEW_RE.search(text) or _COMMIT_RE.search(text) or re.search(r"(再|更)(亮|暗|暖|冷)", text):
-            active = self.voice_adapter.status().get("activeProposal")
-            if isinstance(active, dict) and (active.get("scope") == "object" or active.get("brainMode") == "forest") and active.get("status") in ("open", "ready", "previewing"):
-                return {"route": "refine_proposal", "choice": choice}
-        if _STOP_RE.search(text) or _UNDO_RE.search(text) or _APPROVE_RE.search(text) or _REJECT_RE.search(text):
-            return {"route": "steer_or_stop", "choice": choice}
         if _match_local_ui_control(text):
-            return {"route": "ui_control", "choice": choice}
-        if _CAPABILITY_RE.search(text):
-            return {"route": "capability_qa", "choice": choice}
-        if choice != "none" and (_EXPLICIT_PICK.fullmatch(text) or self.voice_adapter.status().get("activeProposal")):
-            return {"route": "refine_proposal", "choice": choice}
-        if _VIEW_RE.search(text):
-            return {"route": "direct_view", "choice": choice}
-        if _TUNE_RE.search(text) and not re.search(r"(方案|几个方向|梦幻|宫崎骏|童话|好玩|互动)", text):
-            return {"route": "tune_live", "choice": choice}
-        if re.search(r"(感觉|好像|想要|不够|太干|太闷|冷清|宫崎骏|梦幻|童话|好玩|互动|什么方向|不知道)", text):
-            return {"route": "explore_intent", "choice": choice}
-        return {"route": "dispatch", "choice": choice}
+            return {"route": "ui_control", "choice": "none"}
+        if _CAPABILITY_RE.fullmatch(text.rstrip("。？?！! ")):
+            return {"route": "capability_qa", "choice": "none"}
+        return {"route": "dispatch", "choice": "none"}
 
     async def _maybe_handle_stop_instead_of_sleep(self, text: str, send_ws: Any) -> bool:
         """If an explicit stop/cancel phrase arrives while jobs or approvals are active, stop them instead of sleeping."""
@@ -1317,26 +1238,20 @@ class VoiceRealtimeEngine:
     ) -> dict[str, Any]:
         if _hearing_check(utterance):
             return {"ok": True, "mode": "sync", "spokenSummary": "能听到，你说的话我收到了。"}
-        route = str(gate_verdict.get("route") or "explore_intent")
-        choice = str(gate_verdict.get("choice") or "none")
+        route = str(gate_verdict.get("route") or "dispatch")
         text = utterance.strip()
-
-        if (_EXPLICIT_PICK.fullmatch(text) or _SHORT_PICK.fullmatch(text)) and not self.voice_adapter.status().get("activeProposal"):
-            return {"ok": False, "mode": "sync", "spokenSummary": "当前会话没有可选方案，请先提出创作需求。"}
-        if route == "progress" or _PROGRESS_RE.fullmatch(text):
+        if _PROGRESS_RE.fullmatch(text):
             return await self.voice_adapter._tool_poll_status({})
-        if re.search(r"(不要|别|先不|不用|不许|不想).{0,6}(选|种|生成|创建|执行|放行|采用|确认|撤销|提交|切换|打开|关掉|改|删|添加|写|调|做)", text):
-            return {"ok": True, "mode": "sync", "spokenSummary": "没有执行这条操作。"}
         if route == "accept_suggestion" and self._active_suggestion:
             sug = self._active_suggestion
             self._active_suggestion = None
             await self._emit_ui({"type": "voice_live_suggestion", "suggestion": None})
             return await self.execute_routed_utterance(
                 str(sug.get("utterance") or text),
-                {"route": sug.get("route") or "explore_intent", "choice": sug.get("choice") or "none"},
+                {"route": sug.get("route") or "dispatch", "choice": sug.get("choice") or "none"},
             )
 
-        if route == "capability_qa" or _CAPABILITY_RE.search(text):
+        if route == "capability_qa" or _CAPABILITY_RE.fullmatch(text.rstrip("。？?！! ")):
             return {
                 "ok": True,
                 "mode": "sync",
@@ -1348,52 +1263,13 @@ class VoiceRealtimeEngine:
         # Call VoiceAdapter marked as builtin so it doesn't self-suppress built-in mic!
         self.voice_adapter.touch_client(client_name="GameCraft 内置语音", transport="ws", client_id="builtin:island", builtin=True)
 
-        if route == "steer_or_stop":
-            if _STOP_RE.search(text):
-                act = "stop"
-            elif _UNDO_RE.search(text):
-                act = "undo"
-            elif _APPROVE_RE.search(text):
-                act = "approve"
-            elif _REJECT_RE.search(text):
-                act = "reject"
-            else:
-                act = "steer"
+        action = _control_action(text)
+        if action:
             return await self.voice_adapter.call_tool(
-                "gamecraft_voice_steer_or_stop",
-                {"action": act, "message": text},
-                client_name="GameCraft 内置语音",
-                transport="ws",
-                client_id="builtin:island",
+                "gamecraft_voice_steer_or_stop", {"action": action, "message": text},
+                client_name="GameCraft 内置语音", transport="ws", client_id="builtin:island",
             )
 
-        if route == "refine_proposal":
-            # A bare letter only selects a card. An explicit choice or confirmation submits it.
-            if _CANCEL_PREVIEW_RE.search(text):
-                mode = "cancel"
-            elif (_COMMIT_RE.search(text) or _EXPLICIT_PICK.fullmatch(text)) and not re.search(r"别|不要|不确认|不采用|先不|[?？]", text):
-                mode = "commit"
-            else:
-                mode = "preview" if _PREVIEW_RE.search(text) or choice != "none" else "refine"
-            want_imgs = bool(re.search(r"(画图|效果图|出图|概念图|看看图)", text))
-            return await self.voice_adapter.call_tool(
-                "gamecraft_voice_refine_or_commit",
-                {
-                    "choice": "" if choice == "none" else choice,
-                    "tweaks": "" if _EXPLICIT_PICK.fullmatch(text) else text,
-                    "mode": mode,
-                    "want_images": want_imgs,
-                    "user_confirmed": mode == "commit",
-                },
-                client_name="GameCraft 内置语音",
-                transport="ws",
-                client_id="builtin:island",
-            )
-
-        compound = re.match(r"^(?:请|先|帮我|给我)*(?:打开|进入|切到|切换到)(?:(?:建模|模型|地图|特效|角色)编辑器|(?:实体)?角色配置器)[，,。\s]*(?:然后|并且|并|再)?(.+)$", text)
-        if compound and not match_navigation(text):
-            return await self.voice_adapter.call_tool("gamecraft_voice_dispatch", {"instruction": text},
-                                                      client_name="GameCraft 内置语音", transport="ws", client_id="builtin:island")
         ws_sys_hit = self._match_local_workspace_or_system(text)
         if ws_sys_hit and ws_sys_hit[1].get("action") in ("switch_project", "switch_session", "model_status", "updater_status", "updater_check"):
             t_name, t_params = ws_sys_hit
@@ -1408,39 +1284,8 @@ class VoiceRealtimeEngine:
                 en = bool(ui_payload.get("enabled"))
                 await self.update_settings({"ttsEnabled": en})
                 return {"ok": True, "mode": "sync", "spokenSummary": "已打开语音播报。" if en else "已切回仅文字静音模式。"}
-            if (
-                ui_action == "ui.workbench_action"
-                and str(ui_payload.get("action") or "").strip() in VOICE_MUTATING_WORKBENCH_ACTIONS
-            ):
-                return await self.voice_adapter.call_tool(
-                    "gamecraft_voice_dispatch",
-                    {"instruction": text},
-                    client_name="GameCraft 内置语音",
-                    transport="ws",
-                    client_id="builtin:island",
-                )
             return await self.voice_adapter.call_tool("gamecraft_voice_control_ui", {"action": ui_action, "payload": ui_payload}, client_name="GameCraft 内置语音", transport="ws", client_id="builtin:island")
 
-        if CONTENT_REQUEST.search(text) or route in ("tune_live", "explore_intent"):
-            return await self.voice_adapter.call_tool(
-                "gamecraft_voice_dispatch",
-                {"instruction": text},
-                client_name="GameCraft 内置语音",
-                transport="ws",
-                client_id="builtin:island",
-            )
-
-        if route == "direct_view":
-            dv_params = self._parse_director_voice_command(text)
-            return await self.voice_adapter.call_tool(
-                "gamecraft_voice_direct_view",
-                dv_params,
-                client_name="GameCraft 内置语音",
-                transport="ws",
-                client_id="builtin:island",
-            )
-
-        # Even if ambient gate routed a locate/region utterance to explore/dispatch, intercept pure director moves
         director_hit = self._parse_director_voice_command(text, strict=True)
         if director_hit:
             return await self.voice_adapter.call_tool(
@@ -1527,7 +1372,7 @@ class VoiceRealtimeEngine:
                 "id": f"vs_{uuid.uuid4().hex[:8]}",
                 "label": f"要处理「{short_lbl}」吗？",
                 "utterance": clean,
-                "route": verdict.get("route") or "explore_intent",
+                "route": verdict.get("route") or "dispatch",
                 "choice": verdict.get("choice") or "none",
                 "confidence": verdict.get("confidence", 0.6),
                 "createdAt": time.time(),
@@ -1540,8 +1385,9 @@ class VoiceRealtimeEngine:
             return {"decision": "suggest", "suggestion": sug, "verdict": verdict, "spokenSummary": ""}
 
         # High confidence -> Execute & Speak back via Edge-TTS!
-        self._active_suggestion = None
-        await self._emit_ui({"type": "voice_live_suggestion", "suggestion": None})
+        if verdict.get("route") != "accept_suggestion":
+            self._active_suggestion = None
+            await self._emit_ui({"type": "voice_live_suggestion", "suggestion": None})
         res = await self.execute_routed_utterance(clean, verdict)
         spoken = sanitize_spoken_summary(str(res.get("spokenSummary") or "已处理完成。"))
         self._last_ai_spoke_at = time.time()
@@ -1562,7 +1408,7 @@ class VoiceRealtimeEngine:
         await self._emit_ui({"type": "voice_live_suggestion", "suggestion": None})
         res = await self.execute_routed_utterance(
             str(sug.get("utterance") or ""),
-            {"route": sug.get("route") or "explore_intent", "choice": sug.get("choice") or "none"},
+            {"route": sug.get("route") or "dispatch", "choice": sug.get("choice") or "none"},
         )
         self._last_ai_spoke_at = time.time()
         await self._emit_ui({"type": "voice_live_status", "live": self.status()})
@@ -1685,101 +1531,55 @@ class VoiceRealtimeEngine:
         t = (text or "").strip()
         if not t:
             return None
-        if re.search(r"(检查更新|有没有新版本|检测更新|软件更新|查一下更新)", t):
-            return ("gamecraft_voice_system", {"action": "updater_check"})
-        if re.search(r"(开始更新|下载更新|应用更新|升级软件)", t):
-            return ("gamecraft_voice_system", {"action": "updater_apply"})
-        if re.search(r"(重启更新|重启完成更新)", t):
-            return ("gamecraft_voice_system", {"action": "updater_restart"})
-        if re.search(r"(最快节点|最快的节点|自动切节点|测速并切换)", t):
-            return ("gamecraft_voice_system", {"action": "proxy_fastest"})
-        if re.search(r"(代理测速|节点测速|测一下延迟|测速节点)", t):
-            return ("gamecraft_voice_system", {"action": "proxy_test_delay"})
-        m_node = re.search(r"(?:切换|切到|换到|改用)\s*(?:代理)?节点(?:到|为)?\s*([^\s，。,.!?！？]{1,30})", t)
-        if m_node:
-            return ("gamecraft_voice_system", {"action": "proxy_select", "node": m_node.group(1).strip()})
-        if re.search(r"(代理状态|当前节点|看看代理|代理节点列表)", t):
-            return ("gamecraft_voice_system", {"action": "proxy_nodes" if "列表" in t else "proxy_status"})
-        if re.search(r"(脚本质检|检查脚本|静态检查|selene)", t, re.I):
-            return ("gamecraft_voice_workspace", {"action": "qa_scripts"})
-        if re.search(r"(模型预检|检查模型|3d\s*质检|模型质检)", t, re.I):
-            return ("gamecraft_voice_workspace", {"action": "qa_model"})
-        if re.search(r"(安全压测|防外挂|安全检查|安全质检)", t):
-            return ("gamecraft_voice_workspace", {"action": "qa_security"})
-        if re.search(r"(ui\s*质检|检查\s*ui|多屏质检|屏幕适配检查)", t, re.I):
-            return ("gamecraft_voice_workspace", {"action": "qa_ui"})
-        if re.search(r"(回档|恢复检查点|恢复存档|回到上一个检查点)", t):
-            return ("gamecraft_voice_workspace", {"action": "restore_checkpoint"})
-        if re.search(r"(保存检查点|创建检查点|打个存档|保存存档点)", t):
-            return ("gamecraft_voice_workspace", {"action": "create_checkpoint"})
-        if re.search(r"(查看检查点|检查点列表|有哪些存档)", t):
-            return ("gamecraft_voice_workspace", {"action": "list_checkpoints"})
-        m_proj = re.search(r"(?:切换|打开|换到)\s*项目(?:到|为)?\s*([^\s，。,.!?！？]{1,40})", t)
-        if m_proj:
-            return ("gamecraft_voice_workspace", {"action": "switch_project", "query": m_proj.group(1).strip()})
-        if re.search(r"(项目列表|有哪些项目)", t):
-            return ("gamecraft_voice_workspace", {"action": "list_projects"})
-        if re.search(r"(新建会话|开个新对话|创建新会话)", t):
-            return ("gamecraft_voice_workspace", {"action": "create_session"})
-        m_sess = re.search(r"(?:切换|回到)\s*会话(?:到|为)?\s*([^\s，。,.!?！？]{1,40})", t)
-        if m_sess:
-            return ("gamecraft_voice_workspace", {"action": "switch_session", "query": m_sess.group(1).strip()})
-        if re.search(r"(会话列表|有哪些会话)", t):
-            return ("gamecraft_voice_workspace", {"action": "list_sessions"})
-        if re.search(r"(取消全部|停止全部|清空).{0,4}(worker|后台任务)", t, re.I):
-            return ("gamecraft_voice_workspace", {"action": "cancel_all_workers"})
-        if re.search(r"(查看|列出|看看).{0,4}(worker|后台任务)", t, re.I):
-            return ("gamecraft_voice_workspace", {"action": "list_workers"})
-        if re.search(r"(规则列表|查看规则|有哪些规则)", t):
-            return ("gamecraft_voice_workspace", {"action": "list_rules"})
-        if re.search(r"(查看知识库|知识库状态)", t):
-            return ("gamecraft_voice_workspace", {"action": "get_knowledge"})
-        if re.search(r"(当前模型|什么模型|当前引擎)", t):
-            return ("gamecraft_voice_system", {"action": "model_status"})
-        if re.search(r"(开启|打开|启动).{0,4}(mcp|外网)?隧道", t, re.I):
-            return ("gamecraft_voice_system", {"action": "mcp_start_tunnel"})
-        if re.search(r"(关闭|停止).{0,4}(mcp|外网)?隧道", t, re.I):
-            return ("gamecraft_voice_system", {"action": "mcp_stop_tunnel"})
-        if re.search(r"(mcp状态|隧道状态)", t, re.I):
-            return ("gamecraft_voice_system", {"action": "mcp_status"})
+        t = t.rstrip("。！!？? ")
+        if re.fullmatch(r"检查更新|有没有新版本|检测更新|软件更新|查一下更新", t):
+            return "gamecraft_voice_system", {"action": "updater_check"}
+        if re.fullmatch(r"(?:你用的|你是|现在用的|查看)?(?:当前模型|什么模型|当前引擎)(?:是什么|是哪一个)?", t):
+            return "gamecraft_voice_system", {"action": "model_status"}
+        switch = re.fullmatch(r"(?:切换|打开|换到|回到)(项目|会话)(?:到|为)?\s*([^\s，。,.!?！？]{1,40})", t)
+        if switch and not re.search("然后|并|再|顺便", switch[2]):
+            action = "switch_project" if switch[1] == "项目" else "switch_session"
+            return "gamecraft_voice_workspace", {"action": action, "query": switch[2]}
         return None
 
     def _parse_director_voice_command(self, text: str, *, strict: bool = False) -> dict[str, Any]:
-        t_bm = (text or "").strip()
-        if re.search(r"(保存|存下|记住).{0,12}机位", t_bm):
+        t_bm = (text or "").strip().rstrip(" 。！!")
+        if re.fullmatch(r"[，,。；;\n]|然后|并且|顺便|再把|并把", t_bm):
+            return {}
+        if re.fullmatch(r"(保存|存下|记住).{0,12}机位", t_bm):
             ms = re.search(r"([1-6])\s*号", t_bm)
             ml = re.search(r"(?:叫|命名为|为)\s*([^\s，。,.!?！？]{1,20})", t_bm)
             return {"bookmark_action": "save", **({"bookmark_slot": int(ms.group(1))} if ms else {}), **({"bookmark_label": ml.group(1)} if ml else {})}
-        if re.search(r"(切到|切换|回到|飞到|看).{0,6}机位", t_bm) or re.search(r"([1-6])\s*号机位", t_bm):
+        if re.fullmatch(r"(切到|切换|回到|飞到|看).{0,6}机位", t_bm) or re.search(r"([1-6])\s*号机位", t_bm):
             ms = re.search(r"([1-6])\s*号", t_bm)
             ml = re.search(r"(?:切到|回到|飞到)\s*([^\s，。,.!?！？0-9]{1,20})机位", t_bm)
             return {"bookmark_action": "goto", **({"bookmark_slot": int(ms.group(1))} if ms else {}), **({"bookmark_label": ml.group(1)} if ml else {})}
-        if re.search(r"(有哪些机位|机位列表|查看机位)", t_bm):
+        if re.fullmatch(r"(有哪些机位|机位列表|查看机位)", t_bm):
             return {"bookmark_action": "list"}
         """Parse director-grade camera, live-stream, zen-mode, map-locate & anatomical-region voice commands."""
-        t = (text or "").strip()
+        t = t_bm
         tl = t.lower()
         params: dict[str, Any] = {}
 
-        if re.search(r"(打开|开启|切到|看).*(实时画面|实时流|实时实机|实机流)", t):
+        if re.fullmatch(r"(打开|开启|切到|看).*(实时画面|实时流|实时实机|实机流)", t):
             params["live_stream"] = True
             params["pane"] = "spatial"
             return params
-        if re.search(r"(关闭|关掉|退出).*(实时画面|实时流|实时实机)", t):
+        if re.fullmatch(r"(关闭|关掉|退出).*(实时画面|实时流|实时实机)", t):
             params["live_stream"] = False
             return params
-        if re.search(r"(进|开启|打开|切到)?(禅模式|纯画布|全屏看画面|全屏实机)", t):
+        if re.fullmatch(r"(进|开启|打开|切到)?(禅模式|纯画布|全屏看画面|全屏实机)", t):
             params["zen_mode"] = True
             params["live_stream"] = True
             params["pane"] = "spatial"
             return params
-        if re.search(r"(退出|关闭|取消)(禅模式|全屏|纯画布)", t):
+        if re.fullmatch(r"(退出|关闭|取消)(禅模式|全屏|纯画布)", t):
             params["zen_mode"] = False
             return params
-        if re.search(r"(360|绕着看|转一圈|展台模式|环绕展示|慢慢转)", t):
+        if re.fullmatch(r"(360|绕着看|转一圈|展台模式|环绕展示|慢慢转)", t):
             params["turntable"] = True
             return params
-        if re.search(r"(停下旋转|别转了|停止环绕|定格机位)", t):
+        if re.fullmatch(r"(停下旋转|别转了|停止环绕|定格机位)", t):
             params["turntable"] = False
             return params
 
@@ -1790,37 +1590,37 @@ class VoiceRealtimeEngine:
             return params
 
         # Voice-driven fluorescent contour selection (0-token local MobileSAM!)
-        if re.search(r"(清除选区|取消选区|去掉轮廓|取消高亮|清除轮廓)", t):
+        if re.fullmatch(r"(清除选区|取消选区|去掉轮廓|取消高亮|清除轮廓)", t):
             params["segment_action"] = "clear"
             return params
-        if re.search(r"(扩大选区|扩大一圈|选区大一点|选大一点|再扩一点)", t):
+        if re.fullmatch(r"(扩大选区|扩大一圈|选区大一点|选大一点|再扩一点)", t):
             params["segment_action"] = "expand"
             return params
-        if re.search(r"(缩小选区|收紧一圈|选区小一点|收紧一点|选小一点)", t):
+        if re.fullmatch(r"(缩小选区|收紧一圈|选区小一点|收紧一点|选小一点)", t):
             params["segment_action"] = "shrink"
             return params
-        m_merge = re.search(r"(?:把)?([123])\s*(?:号)?\s*(?:和|与|跟|\+)\s*([123])\s*(?:号)?\s*(?:合并|一起选|合起来)", t)
+        m_merge = re.fullmatch(r"(?:把)?([123])\s*(?:号)?\s*(?:和|与|跟|\+)\s*([123])\s*(?:号)?\s*(?:合并|一起选|合起来)", t)
         if m_merge:
             params["segment_action"] = "merge"
             params["merge_indices"] = [int(m_merge.group(1)), int(m_merge.group(2))]
             return params
-        if re.search(r"(合并选区|加上这个|一起选中)", t):
+        if re.fullmatch(r"(合并选区|加上这个|一起选中)", t):
             params["segment_action"] = "merge"
             return params
-        m_excl = re.search(r"(?:避开|去掉|排除|不要)\s*([123])\s*号", t)
+        m_excl = re.fullmatch(r"(?:避开|去掉|排除|不要)\s*([123])\s*号", t)
         if m_excl:
             params["segment_action"] = "exclude"
             params["candidate_index"] = int(m_excl.group(1))
             return params
-        if re.search(r"(避开旁边|剔除选区|排除这个)", t):
+        if re.fullmatch(r"(避开旁边|剔除选区|排除这个)", t):
             params["segment_action"] = "exclude"
             return params
-        m_seg_num = re.search(r"(?:把)?([123])\s*号?\s*(?:圈出来|轮廓选出来|高亮出来|锁定轮廓)", t)
+        m_seg_num = re.fullmatch(r"(?:把)?([123])\s*号?\s*(?:圈出来|轮廓选出来|高亮出来|锁定轮廓)", t)
         if m_seg_num:
             params["segment_action"] = "select"
             params["candidate_index"] = int(m_seg_num.group(1))
             return params
-        m_seg_obj = re.search(r"(?:把|帮我)?(?:圈出|圈一下|轮廓选中|高亮轮廓|锁定轮廓)\s*(.*)", t)
+        m_seg_obj = re.fullmatch(r"(?:把|帮我)?(?:圈出|圈一下|轮廓选中|高亮轮廓|锁定轮廓)\s*(.*)", t)
         if m_seg_obj:
             params["segment_action"] = "select"
             q_seg = m_seg_obj.group(1).strip(" 。，！？,.!?")
@@ -1829,80 +1629,67 @@ class VoiceRealtimeEngine:
             return params
 
         # Spatial coreference: "回到刚才那个 / 切回上一个"
-        if re.search(r"(回到刚才|看刚才那个|切回上一个|上一个目标|刚才那个)", t) and len(t) <= 16:
+        if re.fullmatch(r"(回到刚才|看刚才那个|切回上一个|上一个目标|刚才那个)", t) and len(t) <= 16:
             params["focus_previous"] = True
             return params
 
         # Orbit / Zoom / Presets
-        if re.search(r"(往右转|向右转|镜头右转|右转一点)", t):
+        if re.fullmatch(r"(往右转|向右转|镜头右转|右转一点)", t):
             params.update({"camera_action": "orbit", "yaw_deg": 32.0})
             return params
-        if re.search(r"(往左转|向左转|镜头左转|左转一点)", t):
+        if re.fullmatch(r"(往左转|向左转|镜头左转|左转一点)", t):
             params.update({"camera_action": "orbit", "yaw_deg": -32.0})
             return params
-        if re.search(r"(拉近|凑近|放大看|近一点|推近)", t):
+        if re.fullmatch(r"(拉近|凑近|放大看|近一点|推近)", t):
             params.update({"camera_action": "zoom", "delta": 10.0})
             return params
-        if re.search(r"(拉远|退后|远一点|看全景)", t):
+        if re.fullmatch(r"(拉远|退后|远一点|看全景)", t):
             params.update({"camera_action": "zoom", "delta": -14.0})
             return params
-        if re.search(r"(俯视|顶视|从上看)", t):
+        if re.fullmatch(r"(俯视|顶视|从上看)", t):
             params["camera_preset"] = "top_down"
             return params
-        if re.search(r"(看全图|整体氛围|鸟瞰|全局视角)", t):
+        if re.fullmatch(r"(看全图|整体氛围|鸟瞰|全局视角)", t):
             params["camera_preset"] = "overview_45"
             return params
-        if re.search(r"(第一人称|玩家视角|走进去看)", t):
+        if re.fullmatch(r"(第一人称|玩家视角|走进去看)", t):
             params["camera_preset"] = "first_person"
             return params
-        if re.search(r"(聚焦选中|居中看|对准选中)", t):
+        if re.fullmatch(r"(聚焦选中|居中看|对准选中)", t):
             params["camera_action"] = "focus_selected"
             return params
 
         # Large-map semantic fly-to ("帮我找到酒馆里的吧台" / "把镜头移到喷泉" / "飞到城堡")
-        m_loc = re.search(r"(?:帮我)?(?:找到|找一下|定位到|把镜头移到|镜头移到|移到|飞到|看看那个|对准)\s*(.+)", t)
+        m_loc = re.fullmatch(r"(?:帮我)?(?:找到|找一下|定位到|把镜头移到|镜头移到|飞到|看看那个|对准)\s*(.+)", t)
         if m_loc:
             q = m_loc.group(1).strip(" 。，！？,.!?")
             if q:
                 params["locate_query"] = q
                 return params
 
-        # Anatomical / structural sub-region auto-focus ("开始制作腿部细节" / "看头部" / "切到背面")
+        # Only explicit camera commands may consume a region reference.
         from .viewport_stream import detect_region_spec
 
         reg = detect_region_spec(t)
-        if reg and re.search(r"(制作|精修|细节|看看|看下|看|切到|移到|转到|聚焦|调整|画|做)", t):
+        if reg and re.fullmatch(r"(?:看看|看下|看|切到|转到|聚焦).{1,12}", t):
             params["focus_region"] = t
             return params
 
-        if strict:
+        if _VIEW_RE.fullmatch(t):
+            if t == "前后对比":
+                return {"show_compare": True}
+        elif strict:
             return {}
 
         pane = "canvas" if "画布" in t or "canvas" in tl else ("spatial" if "实机" in t or "studio" in tl else "")
-        cap = "current" if re.search(r"(抓拍|拍一张|截一张|capture)", t, re.IGNORECASE) else ""
+        cap = "current" if re.fullmatch(r"(抓拍|拍一张|截一张|capture)", t, re.IGNORECASE) else ""
         return {"pane": pane, "capture_preset": cap}
 
     def _is_instant_hot_command(self, text: str, verdict: dict[str, Any]) -> bool:
-        """Ultra-short deterministic commands (<0.4s local execution, zero cloud Live round-trip!)."""
-        route = str(verdict.get("route") or "")
-        choice = str(verdict.get("choice") or "none")
-        if route == "progress" or denser(text) or CONTENT_REQUEST.search(text):
-            return True
-        if route == "steer_or_stop" and (_STOP_RE.search(text) or _UNDO_RE.search(text) or _APPROVE_RE.search(text) or _REJECT_RE.search(text)):
-            return True
-        if self._parse_director_voice_command(text, strict=True):
-            return True
-        if route == "direct_view" and len(text) <= 22:
-            return True
-        if route == "refine_proposal" and choice != "none" and len(text) <= 18 and not _COMMIT_RE.search(text):
-            return True
-        if route in ("capability_qa", "ui_control", "hearing_check"):
-            return True
-        if route in ("refine_proposal", "explore_intent") and verdict.get("source") == "local_scene":
-            return True
-        if route == "accept_suggestion":
-            return True
-        return False
+        # A gated owner instruction already has a transcript. Never send the
+        # same opening audio through a second interpreter for another dispatch.
+        return verdict.get("route") in ("dispatch", "progress", "steer_or_stop", "accept_suggestion",
+                                        "capability_qa", "ui_control", "hearing_check", "direct_view")
 
     def _mark_key_model_limited(self, key_idx: int, model: str, reason: str = "") -> None:
         self._key_cooldowns[(key_idx, model)] = time.monotonic() + RATE_LIMIT_COOLDOWN_SEC
@@ -1965,7 +1752,7 @@ class VoiceRealtimeEngine:
             available = [decl for decl in fn_decls if decl["name"] in ENGINE_NEUTRAL_TOOLS or decl["name"] == "voice_noop_ignore"]
             return available, VOICE_MCP_INSTRUCTIONS + f"当前引擎为{_eng_label}，仅支持列出的工具。实机编辑暂未接入，请勿声称已修改场景。"
         system_inst = (VOICE_MCP_INSTRUCTIONS +
-            "旁人闲聊时调用 voice_noop_ignore。画面里的树、树冠、当前模型、角色属性和特效都交给后台 Agent。"
+            "旁人闲聊时调用 voice_noop_ignore。包括预览在内的创作请求都交给后台 Agent。"
             "不自行改动，不把建模预览当作地图，不擅自写回实机。打开地图或特效编辑器分别用 tab=map 或 vfx。"
             "进度查 gamecraft_voice_poll_status。只用一句简短中文反馈，任务已提交不代表完成。")
         return fn_decls, system_inst
@@ -2311,10 +2098,12 @@ class VoiceRealtimeEngine:
         except Exception:
             pass
 
-    def _flush_live_user_buf(self, model: str = "") -> None:
-        txt = "".join(self._live_user_turn_buf).strip()
-        self._live_user_turn_buf.clear()
+    def _flush_live_user_buf(self, turn: _LiveInput, model: str = "") -> None:
+        txt = "".join(turn.fragments).strip()
+        turn.fragments.clear()
         if txt:
+            turn.original = txt
+            turn.request_id = uuid.uuid4().hex
             self._append_voice_log({"role": "user", "text": txt, "model": model or self._live_turn_model})
 
     def _flush_live_ai_buf(self, model: str = "") -> None:
@@ -2344,6 +2133,42 @@ class VoiceRealtimeEngine:
                 pass
         return list(self._transcript_log_ring)[-n:]
 
+    async def _call_live_tool(self, turn, call_id, name, args, client_name, client_id, model):
+        if call_id and call_id in turn.calls:
+            return turn.calls[call_id]
+        self._flush_live_user_buf(turn, model)
+        original = turn.original
+        action = args.get("action")
+        control = name == "gamecraft_voice_steer_or_stop"
+        if control and action in ("approve", "reject") and _control_action(original) != action:
+            return {"ok": False, "spokenSummary": "请用户明确确认或拒绝本次操作。"}
+        if name in CREATIVE_TOOLS or (control and action in ("steer", "undo")):
+            if not original:
+                return {"ok": False, "spokenSummary": "尚未收到用户原话，未提交任务。"}
+            args = {"instruction": original, "request_id": turn.request_id}
+            if control:
+                args["action"] = action
+            else:
+                name = "gamecraft_voice_dispatch"
+        elif name == "gamecraft_voice_control_ui" and original and action != "get_state":
+            # A Live model may split a compound request into open + edit calls.
+            # Only a complete navigation utterance may take the local UI path.
+            hit = _match_local_ui_control(original)
+            if not hit:
+                name = "gamecraft_voice_dispatch"
+                args = {"instruction": original, "request_id": turn.request_id}
+            else:
+                args = {"action": hit[0], "payload": hit[1]}
+        self.voice_adapter.touch_client(client_name=client_name, transport="ws", client_id=client_id, builtin=True)
+        result = await self.voice_adapter.call_tool(name, args, client_name=client_name, transport="ws", client_id=client_id)
+        result.pop("_mcpImageBase64", None)
+        result.pop("_mcpImageMime", None)
+        if call_id:
+            turn.calls[call_id] = result
+            if len(turn.calls) > 64:
+                del turn.calls[next(iter(turn.calls))]
+        return result
+
     async def _handle_live_upstream_payload(
         self,
         payload: dict[str, Any],
@@ -2356,6 +2181,7 @@ class VoiceRealtimeEngine:
         send_ws: Any,
         client_name: str,
         client_id: str,
+        turn: _LiveInput,
         refresh_hot: bool = False,
     ) -> None:
         ev_type = str(payload.get("event_type") or payload.get("type") or "")
@@ -2386,12 +2212,12 @@ class VoiceRealtimeEngine:
                 src = self._live_transcript_sources.get(tid, "model")
                 self._live_turn_model = active_model
                 if src == "user":
-                    self._live_user_turn_buf.append(txt_delta)
+                    turn.fragments.append(txt_delta)
                     await send_ws(
                         {"type": "transcript", "speaker": "owner", "text": txt_delta, "decision": "execute", "liveInput": True, "append": True}
                     )
                 else:
-                    self._flush_live_user_buf(active_model)
+                    self._flush_live_user_buf(turn, active_model)
                     self._live_ai_turn_buf.append(txt_delta)
                     if refresh_hot:
                         self._hot_until = time.monotonic() + _hot_window_for_model(active_model)
@@ -2400,7 +2226,7 @@ class VoiceRealtimeEngine:
         if ev_type == "output.transcript.end":
             tid = str(payload.get("transcript_id") or "")
             if self._live_transcript_sources.get(tid, "model") == "user":
-                self._flush_live_user_buf(active_model)
+                self._flush_live_user_buf(turn, active_model)
             else:
                 self._flush_live_ai_buf(active_model)
                 await send_ws({"type": "ai_transcript_done"})
@@ -2415,6 +2241,9 @@ class VoiceRealtimeEngine:
         if ev_type in ("input.audio_transcript.delta", "input.audio_transcript", "input.transcript"):
             in_txt = str(payload.get("delta") or payload.get("text") or "")
             if in_txt:
+                if ev_type != "input.audio_transcript.delta":
+                    turn.fragments.clear()
+                turn.fragments.append(in_txt)
                 await send_ws(
                     {"type": "transcript", "speaker": "owner", "text": in_txt, "decision": "execute", "liveInput": True, "append": True}
                 )
@@ -2423,7 +2252,7 @@ class VoiceRealtimeEngine:
             await send_ws({"type": "interrupted"})
             return
         if ev_type in ("turn.complete", "output.done", "output.audio.end"):
-            self._flush_live_user_buf(active_model)
+            self._flush_live_user_buf(turn, active_model)
             self._flush_live_ai_buf(active_model)
             await send_ws({"type": "ai_transcript_done"})
             return
@@ -2439,11 +2268,7 @@ class VoiceRealtimeEngine:
             if fc_name == "voice_noop_ignore":
                 await ws_live.send(json.dumps({"event_type": "function_result", "call_id": fc_id, "result": {"ignored": True}}))
                 return
-            self.voice_adapter.touch_client(client_name=client_name, transport="ws", client_id=client_id, builtin=True)
-            res = await self.voice_adapter.call_tool(fc_name, fc_args, client_name=client_name, transport="ws", client_id=client_id)
-            res.pop("_mcpImageBase64", None)
-            res.pop("_mcpImageMime", None)
-            self._flush_live_user_buf(active_model)
+            res = await self._call_live_tool(turn, fc_id, fc_name, fc_args, client_name, client_id, active_model)
             if res.get("ok") or res.get("mode") == "awaiting_approval":
                 self._live_turn_tools.append(fc_name)
             self._append_voice_log({
@@ -2463,11 +2288,11 @@ class VoiceRealtimeEngine:
             in_tr = sc.get("inputTranscription")
             if isinstance(in_tr, dict) and in_tr.get("text"):
                 self._live_turn_model = active_model
-                self._live_user_turn_buf.append(str(in_tr["text"]))
-                _accum_user = "".join(self._live_user_turn_buf).strip()
+                turn.fragments.append(str(in_tr["text"]))
+                _accum_user = "".join(turn.fragments).strip()
                 _slp = match_sleep_word(_accum_user) or match_sleep_word(str(in_tr.get("text") or ""))
                 if _slp:
-                    self._flush_live_user_buf(active_model)
+                    self._flush_live_user_buf(turn, active_model)
                     if await self._maybe_handle_stop_instead_of_sleep(_accum_user or str(in_tr.get("text") or ""), send_ws):
                         return
                     self._append_voice_log({"role": "system", "event": "sleep_triggered", "phrase": _slp, "model": active_model})
@@ -2492,7 +2317,7 @@ class VoiceRealtimeEngine:
             if isinstance(out_tr, dict) and out_tr.get("text"):
                 has_out_tr = True
                 self._live_turn_model = active_model
-                self._flush_live_user_buf(active_model)
+                self._flush_live_user_buf(turn, active_model)
                 self._live_ai_turn_buf.append(str(out_tr["text"]))
                 if refresh_hot:
                     self._hot_until = time.monotonic() + _hot_window_for_model(active_model)
@@ -2514,7 +2339,7 @@ class VoiceRealtimeEngine:
                             self._hot_until = time.monotonic() + _hot_window_for_model(active_model)
                         await send_ws({"type": "ai_transcript", "text": str(part["text"]), "append": True, "model": active_model})
             if sc.get("turnComplete") or sc.get("generationComplete"):
-                self._flush_live_user_buf(active_model)
+                self._flush_live_user_buf(turn, active_model)
                 self._flush_live_ai_buf(active_model)
                 await send_ws({"type": "ai_transcript_done"})
 
@@ -2530,11 +2355,7 @@ class VoiceRealtimeEngine:
                 if fc_name == "voice_noop_ignore":
                     fresps.append({"id": fc_id, "name": fc_name, "response": {"ignored": True}})
                     continue
-                self.voice_adapter.touch_client(client_name=client_name, transport="ws", client_id=client_id, builtin=True)
-                res = await self.voice_adapter.call_tool(fc_name, fc_args, client_name=client_name, transport="ws", client_id=client_id)
-                res.pop("_mcpImageBase64", None)
-                res.pop("_mcpImageMime", None)
-                self._flush_live_user_buf(active_model)
+                res = await self._call_live_tool(turn, fc_id, fc_name, fc_args, client_name, client_id, active_model)
                 if res.get("ok") or res.get("mode") == "awaiting_approval":
                     self._live_turn_tools.append(fc_name)
                 self._append_voice_log({
@@ -2654,6 +2475,7 @@ class VoiceRealtimeEngine:
             await self._maybe_push_live_viewport_frame(ws_live, proto, settings, force=True)
 
             async def _read_gemini() -> None:
+                turn = _LiveInput()
                 try:
                     async for raw in ws_live:
                         txt = raw.decode("utf-8", errors="replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
@@ -2662,7 +2484,7 @@ class VoiceRealtimeEngine:
                         except ValueError:
                             continue
                         await self._handle_live_upstream_payload(
-                            payload,
+                            payload, turn=turn,
                             ws_live=ws_live,
                             proto=proto,
                             active_model=active_model,
@@ -2778,7 +2600,7 @@ class VoiceRealtimeEngine:
                     "id": f"vs_{uuid.uuid4().hex[:8]}",
                     "label": f"要处理「{short_lbl}」吗？",
                     "utterance": clean,
-                    "route": verdict.get("route") or "explore_intent",
+                    "route": verdict.get("route") or "dispatch",
                     "choice": verdict.get("choice") or "none",
                     "confidence": verdict.get("confidence", 0.6),
                     "createdAt": time.time(),
@@ -2789,9 +2611,9 @@ class VoiceRealtimeEngine:
                 await _send({"type": "suggestion", "suggestion": sug})
                 return
 
-            # Decision == "execute"
-            self._active_suggestion = None
-            await self._emit_ui({"type": "voice_live_suggestion", "suggestion": None})
+            if verdict.get("route") != "accept_suggestion":
+                self._active_suggestion = None
+                await self._emit_ui({"type": "voice_live_suggestion", "suggestion": None})
 
             # Fast Lane (<0.4s local execution for stop / undo / quick pick / view switch)
             if self._is_instant_hot_command(clean, verdict):
@@ -2960,12 +2782,8 @@ class VoiceRealtimeEngine:
                             await _close_hot_live("bystander_voiceprint_detected")
                             await _send({"type": "transcript", "speaker": "other", "text": sim_text, "decision": "ignore", "reason": "旁人介入已自动收闸"})
                         else:
-                            await _send({"type": "transcript", "speaker": "owner", "text": sim_text, "decision": "execute", "gateSource": "hot_text_sim"})
-                            if gws_proto == "interactions":
-                                verdict = await self.evaluate_ambient_gate(sim_text, force_addressed=True)
-                                await self._send_local_spoken_reply(sim_text, verdict, settings, _send, fast_lane=True)
-                            else:
-                                await _open_hot_live(opening_utterance=sim_text)
+                            await self.process_local_utterance(text=sim_text, speaker=speaker,
+                                                               force_addressed=True, send_ws=_send)
                     else:
                         await _handle_guarded_utterance(
                             sim_text,
@@ -3165,26 +2983,17 @@ class VoiceRealtimeEngine:
                         if data.get("type") in ("voice_awake", "text_sim") and data.get("text"):
                             if self.voice_adapter.external_voice_active():
                                 continue
-                            if (_match_local_ui_control(str(data["text"])) or _hearing_check(str(data["text"]))
-                                    or wants_forest(str(data["text"])) or _PROGRESS_RE.fullmatch(str(data["text"]))):
-                                await self.process_local_utterance(text=str(data["text"]), force_addressed=True, send_ws=_send)
-                                continue
-                            sim_text = str(data["text"])
-                            await self._maybe_push_live_viewport_frame(gws, proto, settings, force=True)
-                            await websocket.send_json(
-                                {"type": "transcript", "speaker": "owner", "text": sim_text, "decision": "execute", "gateSource": "live_text_sim"}
+                            await self.process_local_utterance(
+                                text=str(data["text"]), speaker=str(data.get("speaker") or "owner"),
+                                force_addressed=True, send_ws=_send,
                             )
-                            if proto == "bidi":
-                                await self._send_live_text_turn(gws, proto, sim_text)
-                            else:
-                                verdict = await self.evaluate_ambient_gate(sim_text, force_addressed=True)
-                                await self._send_local_spoken_reply(sim_text, verdict, settings, websocket.send_json, fast_lane=True)
                         elif data.get("type") == "barge_in":
                             self._cancel_tts()
                         elif data.get("type") == "ping":
                             await websocket.send_json({"type": "pong"})
 
             async def _gemini_to_client() -> None:
+                turn = _LiveInput()
                 async for raw in gws:
                     txt = raw.decode("utf-8", errors="replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
                     try:
@@ -3192,7 +3001,7 @@ class VoiceRealtimeEngine:
                     except ValueError:
                         continue
                     await self._handle_live_upstream_payload(
-                        payload,
+                        payload, turn=turn,
                         ws_live=gws,
                         proto=proto,
                         active_model=active_model,

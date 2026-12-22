@@ -35,7 +35,7 @@ from gas.db import StudioDB
 from gas.engines.asset_vfx_workbench import AssetWorkbenchManager, VfxWorkbenchManager
 from gas.engines.creation_flow import CreationFlowManager
 from gas.engines.map_editor import MapEditorEngine, build_place_map_batch_luau
-from gas.engines.procedural_tree import generate_tree_parts, normalize_tree_recipe, parse_tree_voice_patch
+from backend.tests.legacy_tree_fixture import generate_tree_parts, normalize_tree_recipe, parse_tree_voice_patch
 from gas.engines.updater import is_newer_version
 
 
@@ -326,11 +326,8 @@ class TestAudit5595520Baseline(unittest.TestCase):
         studio = SwitchableStudioDouble(studio_id="studio-A")
         client = self._make_app_client(studio)
 
-        # 1. Create parametric red maple tree draft
-        cfg = client.post(
-            "/api/workbench/assets/tree/configure",
-            json={"species": "maple", "name": "AutumnMaple", "recipe": {"trunkHeight": 9.0}},
-        )
+        parts = generate_tree_parts(normalize_tree_recipe({"trunkHeight": 9.0}, species="maple"))["parts"]
+        cfg = client.post("/api/workbench/assets/draft", json={"name": "AutumnMaple", "parts": parts})
         self.assertEqual(cfg.status_code, 200)
         draft_id = cfg.json()["draft"]["draftId"]
 
@@ -382,7 +379,7 @@ class TestAudit5595520Baseline(unittest.TestCase):
         self.assertTrue(ext_body.get("ok"))
         self.assertTrue(ext_body.get("reused"), f"Extract lost draft linkage: {ext_body}")
         self.assertEqual(ext_body.get("draftId"), draft_id)
-        self.assertTrue((ext_body.get("draft") or {}).get("treeRecipe"), "Extracted draft lost treeRecipe")
+        self.assertEqual(ext_body["draft"]["parts"], parts)
         self.assertGreater(len((ext_body.get("draft") or {}).get("parts") or []), 0)
 
     # ------------------------------------------------------------------
@@ -416,7 +413,8 @@ class TestAudit5595520Baseline(unittest.TestCase):
         # Writeback of edited red maple must include versioned parts in the replace_in_place payload
         studio = SwitchableStudioDouble(studio_id="studio-A")
         client = self._make_app_client(studio)
-        cfg = client.post("/api/workbench/assets/tree/configure", json={"species": "maple", "name": "MapleWB"})
+        parts = generate_tree_parts(normalize_tree_recipe({"lodLevel": 0}, species="maple"))["parts"]
+        cfg = client.post("/api/workbench/assets/draft", json={"name": "MapleWB", "parts": parts})
         draft_id = cfg.json()["draft"]["draftId"]
         pro = client.post(
             "/api/workbench/flow/promote-to-map",
@@ -424,11 +422,8 @@ class TestAudit5595520Baseline(unittest.TestCase):
         )
         oid = pro.json()["placedObjectIds"][0]
 
-        # Modify tree recipe then write back
-        client.post(
-            "/api/workbench/assets/tree/configure",
-            json={"draftId": draft_id, "recipe": {"trunkHeight": 13.0, "canopySpread": 1.5}},
-        )
+        parts = generate_tree_parts(normalize_tree_recipe({"trunkHeight": 13.0}, species="maple"))["parts"]
+        self.assertTrue(client.post(f"/api/workbench/assets/{draft_id}/versions/save", json={"parts": parts}).json()["ok"])
         studio.last_replace_edit = None
         wb = client.post(
             "/api/workbench/flow/writeback",
@@ -451,9 +446,10 @@ class TestAudit5595520Baseline(unittest.TestCase):
         client = self._make_app_client(studio)
 
         # 1. Create LOD0 red maple (31 parts) and scatter 2 trees
-        cfg = client.post("/api/workbench/assets/tree/configure", json={"species": "maple", "name": "RedoMaple", "lodLevel": 0})
+        parts = generate_tree_parts(normalize_tree_recipe({"lodLevel": 0}, species="maple"))["parts"]
+        cfg = client.post("/api/workbench/assets/draft", json={"name": "RedoMaple", "parts": parts})
         draft_id = cfg.json()["draft"]["draftId"]
-        orig_part_count = len(cfg.json()["parts"])
+        orig_part_count = len(cfg.json()["draft"]["parts"])
         self.assertGreaterEqual(orig_part_count, 20)
 
         pro = client.post(
@@ -469,7 +465,7 @@ class TestAudit5595520Baseline(unittest.TestCase):
         self.assertTrue(undo.json().get("ok"))
 
         # 3. Mutate the same draft to LOD4 (2 parts) and re-register in library
-        client.post("/api/workbench/assets/tree/configure", json={"draftId": draft_id, "lodLevel": 4})
+        client.post(f"/api/workbench/assets/{draft_id}/versions/save", json={"parts": cfg.json()["draft"]["parts"][:2]})
         client.post("/api/workbench/flow/promote-to-map", json={"draftId": draft_id, "mode": "register"})
 
         # 4. Redo MUST restore original 31-part red maple & original scales
@@ -502,6 +498,9 @@ class TestAudit5595520Baseline(unittest.TestCase):
             project_root=self.data_dir,
             studio_bridge=studio,
         )
+        effect = asyncio.run(executor.execute("vfx_workbench_action", {
+            "action": "create_effect", "payload": {"layers": [{"type": "particle", "params": {"rate": 9}}]}}))
+        self.assertTrue(effect.get("ok"), effect)
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always", RuntimeWarning)
             res = asyncio.run(
@@ -509,7 +508,7 @@ class TestAudit5595520Baseline(unittest.TestCase):
                     "vfx_workbench_action",
                     {
                         "action": "batch_attach",
-                        "vfx_id": "wind_lantern_flame",
+                        "vfx_id": effect["vfxId"],
                         "payload": {"targets": [{"objectId": "lamp_01", "socketName": "lantern_flame"}]},
                     },
                 )
@@ -527,7 +526,8 @@ class TestAudit5595520Baseline(unittest.TestCase):
         studio = SwitchableStudioDouble(studio_id="studio-A")
         client = self._make_app_client(studio)
 
-        cfg = client.post("/api/workbench/assets/tree/configure", json={"species": "oak", "name": "LockedOak"})
+        parts = generate_tree_parts(normalize_tree_recipe({"lodLevel": 0}, species="maple"))["parts"]
+        cfg = client.post("/api/workbench/assets/draft", json={"name": "LockedOak", "parts": parts})
         draft_id = cfg.json()["draft"]["draftId"]
         lock_res = client.post(
             f"/api/workbench/assets/{draft_id}/versions/lock",

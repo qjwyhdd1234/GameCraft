@@ -191,6 +191,14 @@ async function req<T>(url: string, init?: RequestInit & { opId?: string; timeout
 }
 
 export const api = {
+  undoRuntime: (payload: { sessionId: string; projectId: string; undoToken: string }) =>
+    req<{ ok: boolean; summary?: string; error?: string }>("/api/agent/undo", {
+      method: "POST", body: JSON.stringify(payload),
+    }),
+  undoMapBatch: (batchId: string, projectId: string) =>
+    req<{ok: boolean; status?: string; error?: string; batchId?: string}>("/api/map-editor/undo", {
+      method: "POST", body: JSON.stringify({ batchId, projectId }),
+    }),
   getConfig: () => req<AppConfig>("/api/config"),
   patchConfig: (patch: Record<string, any>) =>
     req<AppConfig>("/api/config", { method: "PATCH", body: JSON.stringify(patch) }),
@@ -556,10 +564,10 @@ export const api = {
     }),
 
   // Dual-Speed Workflow APIs
-  steerSession: (sessionId: string, message: string) =>
+  steerSession: (sessionId: string, message: string, request_id: string) =>
     req<{ ok: boolean; note: { id: string; text: string; createdAt: string }; pendingCount: number }>(
       `/api/sessions/${encodeURIComponent(sessionId)}/steer`,
-      { method: "POST", body: JSON.stringify({ message }) }
+      { method: "POST", body: JSON.stringify({ message, request_id }) }
     ),
   compactSession: (sessionId: string, ctrl?: ReqControl) =>
     req<{ ok: boolean; memory: SessionMemory }>(`/api/sessions/${encodeURIComponent(sessionId)}/compact`, {

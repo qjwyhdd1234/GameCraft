@@ -937,15 +937,15 @@ class CheckpointManager:
 _STUDIO_PLACE_INTENT_RE = re.compile(
     r"(放到|放进|放入|摆到|摆进|摆在|摆放|撒点|撒树|撒草|投放|写入|部署|放).*?(地图|场景|关卡|studio|roblox|world|workspace)"
     r"|(?:放进|放入|放到|摆进|摆到)\s*(?:地图|场景|studio|关卡|游戏里?)"
-    r"|(?:在地图|在场景|在关卡|在\s*studio)\s*(?:里|中)?(?:放|摆|加|建|种|铺|生成|创建)",
+    r"|(?:在地图|在场景|在关卡|在\s*studio)\s*(?:里|中|上)?(?:放|摆|加|建|种|铺|做|生成|创建)",
     re.IGNORECASE,
 )
 _LOCAL_MODEL_CREATION_RE = re.compile(
-    r"(建模|模型|白模|glb|fbx|obj|blend|mesh|树|木屋|房子|建筑|雕塑|武器|道具|角色|怪物|骑士|椅子|桌子|箱子|石头|岩石|灯笼|提灯|汽车|船|剑|盾)",
+    r"(建模|模型|白模|glb|fbx|obj|blend|mesh|树|木屋|房子|建筑|雕塑|武器|道具|角色|怪物|骑士|椅子|桌子|箱子|木箱|木桶|石头|石块|岩石|巨石|山石|路灯|栅栏|篝火|灯笼|提灯|汽车|船|剑|盾)",
     re.IGNORECASE,
 )
 _PURE_MODEL_ACTION_RE = re.compile(
-    r"(做一[个棵栋座把台件只套]|做[个棵栋座把台件只套]|建一[个棵栋座]|生成一?[个棵栋座]|制作一?[个棵栋座]|捏一?[个只]|雕刻|建模|出个?\s*3d|做一个?\s*模型|模型的?)",
+    r"(做一[个棵栋座把台件只套块堆盏张段]|做[个棵栋座把台件只套]|建一[个棵栋座]|生成一?[个棵栋座]|制作一?[个棵栋座]|捏一?[个只]|雕刻|建模|出个?\s*3d|做一个?\s*模型|模型的?)",
     re.IGNORECASE,
 )
 
@@ -962,7 +962,15 @@ def infer_delivery_target(
         return "studio_scene"
     wants_studio_place = bool(_STUDIO_PLACE_INTENT_RE.search(txt))
     is_model_domain = dom in ("character_outfit", "scene_prop_foliage")
+    if wants_studio_place and re.search(
+        r"^(?:请|帮我|给我|直接)*(?:把|将)?(?:刚才|已有|现有|选中|这个|这棵|这块|当前|上一个).{0,80}(?:放|摆|投放|写入)", txt
+    ):
+        return "studio_scene"
+    if re.search(r"(?:采集|拾取|掉落|交互)(?:系统|机制|脚本|玩法)|(?:添加|写|实现).{0,8}脚本", txt):
+        return "studio_scene"
     wants_model = is_model_domain or bool(_LOCAL_MODEL_CREATION_RE.search(txt) and _PURE_MODEL_ACTION_RE.search(txt))
+    if wants_model and re.search(r"(?:并|再|然后|后|需要|开启|启动|进行).{0,4}(?:实机测试|试玩|playtest)", txt, re.I):
+        return "both"
     if wants_model and wants_studio_place:
         return "both"
     if wants_model and not wants_studio_place and dom not in ("map_level", "gameplay_system", "ui_hud", "debug_qa_opt"):
@@ -985,10 +993,19 @@ def infer_verification_contract(
     stage_gate_kind: str = "",
     workflow_domain: str = "",
     prior_workflow_domain: str = "",
+    cli_script_changed: bool = False,
 ) -> dict[str, str]:
     """Determine mandatory verification evidence for the current turn/stage."""
     if mode in ("plan", "ask"):
         return {"required": "none", "reason": "只读模式无需实机验收"}
+    # A fallback domain alone is never evidence that playable code changed.
+    if (model_touched and not (studio_touched or code_touched_files or has_picks or cli_script_changed)
+            and stage_gate_kind in ("", "auto", "gameplay", "visual")
+            and workflow_domain in ("", "gameplay_system", "scene_prop_foliage", "character_outfit")
+            and not (_GAMEPLAY_RE.search(user_text) or _MOTION_RE.search(user_text)
+                     or _STUDIO_PLACE_INTENT_RE.search(user_text)
+                     or re.search(r"交互|采集|点击|拾取|掉落|技能树|行为树|试玩|实机|地图|场景|luau", user_text, re.I))):
+        return {"required": "visual", "deliveryTarget": "local_model", "reason": "仅生成本地模型，核验本轮模型和预览"}
     if stage_gate_kind in ("none", "visual", "motion", "gameplay", "ui"):
         return {"required": stage_gate_kind, "reason": f"阶段合约指定：{stage_gate_kind}"}
 
@@ -1010,7 +1027,7 @@ def infer_verification_contract(
         if not _is_static_light_only:
             return {"required": "motion", "reason": "涉及模型动作/动画/特效，必须输出多帧动态预览"}
 
-    luau_touched = any(f.lower().endswith((".luau", ".lua")) for f in code_touched_files)
+    luau_touched = cli_script_changed or any(f.lower().endswith((".luau", ".lua")) for f in code_touched_files)
     if workflow_domain == "ui_hud" and (luau_touched or studio_touched) and not re.search(r"(报错|bug|玩法|服务端|存档)", txt, re.IGNORECASE):
         return {"required": "ui", "reason": "涉及 UI/HUD 响应式布局，必须通过四端多屏越界与触控体检"}
 
@@ -1020,6 +1037,8 @@ def infer_verification_contract(
         and re.search(r"(颜色|色彩|改色|换色|改回|恢复原|暖黄|暖色|冷色|蓝色|红色|绿色|黄色|白色|亮度|灯|屋顶|窗户|材质|透明度|位置|移动|缩放)", txt, re.IGNORECASE)
         and not _GAMEPLAY_RE.search(txt)
     )
+    if model_touched and re.search(r"(?:并|再|然后|后|需要|开启|启动|进行).{0,4}(?:实机测试|试玩|playtest)", txt, re.I):
+        return {"required": "gameplay", "reason": "用户要求在生成模型后执行试玩验收"}
     if (workflow_domain == "gameplay_system" and not _is_pure_appearance_edit) or (_GAMEPLAY_RE.search(txt) and (luau_touched or studio_touched)):
         return {"required": "gameplay", "reason": "涉及玩法/UI/交互脚本，必须执行 Playtest 实机验收与 0 报错检查"}
 
@@ -1039,13 +1058,19 @@ def detect_cli_mutations(tool_events: list[dict[str, Any]], reply_text: str) -> 
     events = tool_events or []
     invoked_chunks: list[str] = []
     studio_touched = False
+    script_changed = False
     for e in events:
         tname = str(e.get("tool") or "").strip().lower()
         detail = str(e.get("detail") or "").strip().lower()
+        if e.get("ok") is False or e.get("error"):
+            continue
         invoked_chunks.append(f"{tname} {detail}")
         # Ignore read-only help / directory listing commands even if stdout lists subcommands
         if "--help" in detail or " -h" in detail or tname in ("read_file", "list_files", "update_steps", "system_message"):
             continue
+        if re.search(r"\.luau?\b", detail) and (tname in ("write_file", "edit_file", "apply_patch")
+                or re.search(r">|\b(?:write_text|write_bytes|tee|set-content|out-file)\b", detail)):
+            script_changed = True
         if tname in (
             "studio_execute_luau",
             "studio_apply_scene_patch",
@@ -1071,6 +1096,7 @@ def detect_cli_mutations(tool_events: list[dict[str, Any]], reply_text: str) -> 
     joined_invoked = " ".join(invoked_chunks)
     joined_all = " ".join(
         f"{e.get('tool', '')} {e.get('detail', '')} {e.get('summary', '')}" for e in events
+        if e.get("ok") is not False and not e.get("error")
     ).lower()
     txt = (reply_text or "").lower()
 
@@ -1084,6 +1110,7 @@ def detect_cli_mutations(tool_events: list[dict[str, Any]], reply_text: str) -> 
     return {
         "studio_touched": studio_touched,
         "code_touched": code_touched,
+        "script_changed": script_changed,
         "model_touched": model_touched,
         "motion_verified": motion_verified,
         "gameplay_verified": gameplay_verified,
@@ -1118,7 +1145,10 @@ async def evaluate_hard_finish_gate(
             workflow_domain=str(getattr(executor, "turn_workflow_domain", "") or ""),
             has_picks=bool(picks),
         )
-    if allow_studio and getattr(executor, "studio_disconnected", False):
+    if contract.get("deliveryTarget") == "local_model" and eff_delivery != "both":
+        eff_delivery = "local_model"
+    local_visual = req == "visual" and eff_delivery == "local_model"
+    if allow_studio and not local_visual and getattr(executor, "studio_disconnected", False):
         disc_err = str(getattr(executor, "studio_disconnect_error", "") or "连接中断")[:180]
         return {
             "passed": False,
@@ -1139,7 +1169,7 @@ async def evaluate_hard_finish_gate(
 
     sig = cli_signals or {}
     studios: list[dict[str, Any]] = []
-    if allow_studio:
+    if allow_studio and not local_visual:
         try:
             studios = await studio_bridge.list_studios(poll_attempts=1, poll_delay=0.15)
         except Exception:
@@ -1253,7 +1283,7 @@ async def evaluate_hard_finish_gate(
             "严禁仅口头承诺「我会做…」，请立刻直接执行实际写入修改，改完后再按对齐机位重新拍改后对比图。"
         )
 
-    if not allow_studio:
+    if not allow_studio and not local_visual:
         passed = len(defects) == 0
         rework_prompt = ""
         if not passed:

@@ -1733,8 +1733,10 @@ class DreamcraftMcpGateway:
             else:
                 await asyncio.to_thread(self.tunnel.start_quick, self._port)
 
-        if bool(cfg.get("autoWatchDownloads", True)) and (self._downloads_task is None or self._downloads_task.done()):
-            self._downloads_task = asyncio.create_task(self._watch_downloads_loop(), name="GAS-GeminiDownloadsWatch")
+        # macOS may block directory access on a privacy prompt. Only request
+        # Downloads when the Gemini Web panel is opened, never during Agent boot.
+        if sys.platform != "darwin":
+            self.ensure_downloads_watcher()
 
         st = self.status()
         await self._emit({"type": "mcp_gateway_status", "gateway": st})
@@ -1826,42 +1828,43 @@ class DreamcraftMcpGateway:
     # -----------------------------------------------------------------------
 
     def ensure_downloads_watcher(self) -> None:
+        if not self._cfg().get("autoWatchDownloads", True):
+            return
         if self._downloads_task is None or self._downloads_task.done():
             try:
                 self._downloads_task = asyncio.create_task(self._watch_downloads_loop(), name="GAS-GeminiDlWatch")
             except RuntimeError:
                 pass
 
+    @staticmethod
+    def _download_candidates() -> list[tuple[Path, tuple[str, int], int]]:
+        root = Path.home() / "Downloads"
+        candidates = []
+        for fp in root.iterdir():
+            if fp.suffix.lower() not in _IMAGE_EXTS or not _GEMINI_DL_NAME_RE.search(fp.name):
+                continue
+            try:
+                if fp.is_file() and not fp.is_symlink():
+                    stat = fp.stat()
+                    candidates.append((fp, (str(fp.resolve()), int(stat.st_mtime)), stat.st_size))
+            except OSError:
+                continue
+        return candidates
+
     async def _watch_downloads_loop(self) -> None:
-        dl_dir = Path.home() / "Downloads"
-        if not dl_dir.is_dir():
-            return
-        # Seed existing files so we ONLY auto-ingest images saved AFTER the gateway starts
+        # Seed first. Refusing access must not turn existing images into new imports.
         try:
-            for fp in dl_dir.iterdir():
-                if fp.is_file() and fp.suffix.lower() in _IMAGE_EXTS:
-                    st = fp.stat()
-                    self._seen_downloads.add((str(fp.resolve()), int(st.st_mtime)))
+            initial = await asyncio.to_thread(self._download_candidates)
         except OSError:
-            pass
+            return
+        self._seen_downloads.update(key for _, key, _ in initial)
         while True:
             await asyncio.sleep(2.5)
             try:
-                if not bool(self._cfg().get("autoWatchDownloads", True)):
-                    continue
-                if not dl_dir.is_dir():
-                    continue
-                for fp in dl_dir.iterdir():
-                    if not fp.is_file() or fp.suffix.lower() not in _IMAGE_EXTS:
-                        continue
-                    if not _GEMINI_DL_NAME_RE.search(fp.name):
-                        continue
-                    try:
-                        st = fp.stat()
-                    except OSError:
-                        continue
-                    key = (str(fp.resolve()), int(st.st_mtime))
-                    if key in self._seen_downloads or st.st_size < 2048:
+                if not self._cfg().get("autoWatchDownloads", True):
+                    return
+                for fp, key, size in await asyncio.to_thread(self._download_candidates):
+                    if key in self._seen_downloads or size < 2048:
                         continue
                     # Wait briefly to ensure Chromium finished writing the file
                     await asyncio.sleep(0.45)
@@ -2520,7 +2523,6 @@ class DreamcraftMcpGateway:
             "list_versions",
             "diff_versions",
             "audit_quality",
-            "tree_presets",
             "get_manual_overlay",
             "list_presets",
             "preview_offline",

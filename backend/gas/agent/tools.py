@@ -254,18 +254,18 @@ def _classify_workbench_mutation(name: str, action: str, args: dict[str, Any], r
 
     _READ_ONLY_ACTIONS: dict[str, frozenset[str]] = {
         "map_editor_action": frozenset({"state", "catalog", "search_assets", "scatter_estimate", "inspect_terrain_region", "find_buildable_areas", "spatial_probe", "validate_spatial", "handoff_context"}),
-        "playable_loop_action": frozenset({"templates", "observe"}),
-        "asset_workbench_action": frozenset({"list_drafts", "catalog", "get_manual_overlay", "list_versions", "diff_versions", "validate_rig", "audit_quality", "tree_presets", "export_roundtrip"}),
-        "vfx_workbench_action": frozenset({"list_presets", "preview_offline", "list_mounts", "catalog", "preview_timeline", "list_event_bindings", "build_event_luau", "export_bundle", "audit_budget"}),
+        "playable_loop_action": frozenset({"sessions", "observe"}),
+        "asset_workbench_action": frozenset({"list_drafts", "catalog", "get_manual_overlay", "list_versions", "diff_versions", "validate_rig", "audit_quality", "export_roundtrip"}),
+        "vfx_workbench_action": frozenset({"list_effects", "preview_offline", "list_mounts", "catalog", "preview_timeline", "list_event_bindings", "build_event_luau", "export_bundle", "audit_budget"}),
         "multi_engine_command": frozenset({"capabilities", "check"}),
         "m4_adaptive_action": frozenset({"compare_strategies"}),
         "creation_flow_action": frozenset({"catalog", "state", "world_state_snapshot", "inspect_instance_spatial", "verify_instance_constraints", "instance_edit_history"}),
     }
     _OFFLINE_DRAFT_ACTIONS: dict[str, frozenset[str]] = {
-        "map_editor_action": frozenset({"road", "save_preset", "manage_layer"}),
-        "playable_loop_action": frozenset({"create", "discard"}),
-        "asset_workbench_action": frozenset({"create_draft", "save_version", "set_manual_overlay", "clear_manual_overlay", "generate_parametric_prop", "restore_version", "set_version_lock", "update_material", "apply_material_preset", "configure_rig", "configure_damage_states", "import_roundtrip", "configure_tree", "voice_tune_tree"}),
-        "vfx_workbench_action": frozenset({"update_layer", "create_preset", "configure_timeline", "add_timeline_cue", "bind_event", "import_bundle", "clone_preset"}),
+        "map_editor_action": frozenset({"road", "manage_layer"}),
+        "playable_loop_action": frozenset({"discard"}),
+        "asset_workbench_action": frozenset({"create_draft", "save_version", "set_manual_overlay", "clear_manual_overlay", "restore_version", "set_version_lock", "update_material", "configure_rig", "configure_damage_states", "import_roundtrip"}),
+        "vfx_workbench_action": frozenset({"update_layer", "create_effect", "configure_timeline", "add_timeline_cue", "bind_event", "import_bundle"}),
         "multi_engine_command": frozenset({"godot_fixture"}),
         "m4_adaptive_action": frozenset({"upsert_card", "evaluate_expansion", "run_build", "rollback_run"}),
         "creation_flow_action": frozenset({"start_flow", "extract_from_map", "bind_concept", "rebind_studio_session"}),
@@ -320,7 +320,7 @@ def _classify_workbench_mutation(name: str, action: str, args: dict[str, Any], r
         return {"outcome": "no_op", "studioAttempted": False, "studioConfirmed": False, "reason": "no_changes"}
 
     _STUDIO_MUTATING_ACTIONS: dict[str, frozenset[str]] = {
-        "map_editor_action": frozenset({"lock", "place", "scatter_apply", "undo", "undo_batches", "redo", "place_preset", "sculpt_terrain", "undo_terrain", "apply_atmosphere"}),
+        "map_editor_action": frozenset({"lock", "place", "scatter_apply", "undo", "undo_batches", "redo", "sculpt_terrain", "undo_terrain"}),
         "playable_loop_action": frozenset({"deploy", "tune", "variant", "commit", "recover"}),
         "asset_workbench_action": frozenset({"replace_in_place", "rollback"}),
         "vfx_workbench_action": frozenset({"attach_to_socket", "set_mount_enabled", "detach_mount", "batch_attach"}),
@@ -1644,6 +1644,7 @@ class LocalToolExecutor:
         self.remote_scripts_touched: list[str] = []
         self.touched_model_paths: list[str] = []
         self.model_touched = False
+        self.model_draft: dict[str, Any] | None = None
         self.deep_model_audited = False
         self.security_verified = False
         self.motion_verified = False
@@ -3313,6 +3314,11 @@ class LocalToolExecutor:
                 and res.get("ok")
             ):
                 self.spatial_readback_verified = True
+            if (name == "asset_workbench_action"
+                    and action_name == "create_draft"
+                    and isinstance(res, dict) and res.get("ok") and isinstance(res.get("draft"), dict)):
+                self.model_draft = res["draft"]
+                self.model_touched = True
             receipt = _classify_workbench_mutation(name, action_name, args, res)
             outcome = receipt["outcome"]
             if isinstance(res, dict):

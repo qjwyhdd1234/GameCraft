@@ -9,8 +9,6 @@ class VoiceModelingRoutingTests(unittest.TestCase):
         expected = {
             "gizmo",
             "model_add_part",
-            "model_prop_preset",
-            "model_palette",
             "model_ground_snap",
             "model_duplicate_part",
             "model_mirror_part",
@@ -34,21 +32,9 @@ class VoiceModelingRoutingTests(unittest.TestCase):
             with self.subTest(phrase=phrase):
                 self.assertEqual(match_navigation(phrase), expected)
 
-    def test_prop_presets_and_palettes_routing(self):
-        cases = [
-            ("来个木屋", ("ui.workbench_action", {"action": "model_prop_preset", "preset": "cabin"})),
-            ("生成栅栏", ("ui.workbench_action", {"action": "model_prop_preset", "preset": "fence"})),
-            ("营地篝火", ("ui.workbench_action", {"action": "model_prop_preset", "preset": "campfire"})),
-            ("来个路灯", ("ui.workbench_action", {"action": "model_prop_preset", "preset": "streetlamp"})),
-            ("生成岩石", ("ui.workbench_action", {"action": "model_prop_preset", "preset": "boulder"})),
-            ("营地配色", ("ui.workbench_action", {"action": "model_palette", "palette": "camp_warm"})),
-            ("魔法森林配色", ("ui.workbench_action", {"action": "model_palette", "palette": "magic_forest"})),
-            ("赛博霓虹配色", ("ui.workbench_action", {"action": "model_palette", "palette": "cyber_neon"})),
-            ("雪原配色", ("ui.workbench_action", {"action": "model_palette", "palette": "snow_ruin"})),
-        ]
-        for phrase, expected in cases:
-            with self.subTest(phrase=phrase):
-                self.assertEqual(match_navigation(phrase), expected)
+    def test_creative_prompts_never_select_local_templates(self):
+        for phrase in ("来个木屋", "生成栅栏", "营地篝火", "来个路灯", "生成岩石", "魔法森林配色", "木屋预设"):
+            self.assertIsNone(match_navigation(phrase), phrase)
 
     def test_direct_modeling_helpers_routing(self):
         cases = [

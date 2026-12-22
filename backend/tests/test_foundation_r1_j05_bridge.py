@@ -14,6 +14,7 @@ import unittest
 from pathlib import Path
 from typing import Any
 
+from backend.tests.legacy_tree_fixture import legacy_tree
 from gas.engines.asset_vfx_workbench import AssetWorkbenchManager, VfxWorkbenchManager
 from gas.engines.creation_flow import CreationFlowManager
 from gas.engines.map_editor import MapEditorEngine
@@ -490,7 +491,7 @@ class TestFoundationR1J05Bridge(unittest.IsolatedAsyncioTestCase):
         cf = CreationFlowManager(self.data_dir)
 
         # Second asset check: parametric tree
-        tree = awb.configure_parametric_tree(species="maple", name="红枫_J05", lod_level=2)
+        tree = legacy_tree(awb, species="maple", name="红枫_J05", lod_level=2)
         did = tree["draftId"]
         promo = await cf.promote_asset_to_map(
             draft_id=did, map_editor=me, asset_wb=awb, bridge=studio,

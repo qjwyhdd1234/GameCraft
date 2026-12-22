@@ -1,19 +1,14 @@
 import React from "react";
 import { AlertTriangle, Check, RotateCcw, ShieldAlert, Sparkles, Target, X } from "lucide-react";
+import { canUndoReceipt, statusLabel } from "../runtimeChat";
 import type { IntentResolution, OperationReceipt } from "../types";
 
-export function canUndoIntentResolution(resolution: IntentResolution | null | undefined): boolean {
-  const receipt = resolution?.operationReceipt;
-  if (!receipt) return false;
-  if (receipt.status !== "committed") return false;
-  if (receipt.mutated !== true) return false;
-  const hasCheckpoint = Boolean(receipt.checkpointId && receipt.checkpointId.trim());
-  const hasToken = Boolean(receipt.undoToken && receipt.undoToken.trim());
-  return hasCheckpoint || hasToken;
+export function canUndoIntentResolution(resolution: Partial<IntentResolution> | null | undefined): boolean {
+  return canUndoReceipt(resolution?.operationReceipt);
 }
 
 export interface IntentResolutionBannerProps {
-  resolution: IntentResolution | null | undefined;
+  resolution: Partial<IntentResolution> | null | undefined;
   variant?: "chat" | "island";
   onUndo?: (receipt: OperationReceipt) => void;
   onConfirmPending?: (
@@ -35,9 +30,9 @@ export const IntentResolutionBanner: React.FC<IntentResolutionBannerProps> = ({
   onKeepProtected,
   onDismiss,
 }) => {
-  if (!resolution || !resolution.strategy) return null;
+  if (!resolution?.strategy && !resolution?.operationReceipt) return null;
 
-  const strategy = resolution.strategy;
+  const strategy = resolution.strategy || "runtime";
   const receipt = resolution.operationReceipt ?? null;
   const receiptStatus = String(receipt?.status || "");
   const pendingOpId = String(resolution.pendingOperationId || receipt?.pendingOperationId || "").trim();
@@ -51,19 +46,27 @@ export const IntentResolutionBanner: React.FC<IntentResolutionBannerProps> = ({
   const isLocalPreview = strategy === "execute_local_preview";
   const isGatedPending =
     (isConflict || isHighRisk) &&
-    receiptStatus !== "cancelled" &&
-    receiptStatus !== "failed" &&
-    receiptStatus !== "committed" &&
-    receiptStatus !== "executing";
-  const showUndo = !isConflict && !isHighRisk && !isClarify && Boolean(onUndo) && canUndoIntentResolution(resolution);
+    (!receiptStatus || receiptStatus === "awaiting_confirmation");
+  const showUndo = !isGatedPending && !isClarify && Boolean(onUndo) && canUndoIntentResolution(resolution);
 
-  const tone = receiptStatus === "cancelled"
+  const runtime = strategy === "runtime" || receipt?.undoKind === "runtime";
+  const uncertain = receiptStatus === "unknown" || receiptStatus === "partial";
+  const tone = uncertain
+    ? {
+        bg: "rgba(245, 158, 11, 0.12)",
+        border: "rgba(245, 158, 11, 0.38)",
+        accent: "var(--amber)",
+        badgeBg: "rgba(245, 158, 11, 0.15)",
+        label: statusLabel(receiptStatus),
+        icon: <AlertTriangle size={13} />,
+      }
+    : receiptStatus === "cancelled"
     ? {
         bg: "rgba(148, 163, 184, 0.10)",
         border: "rgba(148, 163, 184, 0.30)",
         accent: "#cbd5e1",
         badgeBg: "rgba(148, 163, 184, 0.18)",
-        label: "已取消",
+        label: receipt?.mutated ? "已取消 · 已有修改" : "已取消",
         icon: <X size={13} />,
       }
     : receiptStatus === "failed"
@@ -72,7 +75,7 @@ export const IntentResolutionBanner: React.FC<IntentResolutionBannerProps> = ({
         border: "rgba(239, 68, 68, 0.32)",
         accent: "#f87171",
         badgeBg: "rgba(239, 68, 68, 0.18)",
-        label: "未完成 · 未修改",
+        label: receipt?.mutated ? "未完成 · 已有修改" : "未完成",
         icon: <AlertTriangle size={13} />,
       }
     : isConflict
@@ -116,7 +119,7 @@ export const IntentResolutionBanner: React.FC<IntentResolutionBannerProps> = ({
         border: "rgba(34, 197, 94, 0.3)",
         accent: "#4ade80",
         badgeBg: "rgba(34, 197, 94, 0.18)",
-        label: isLocalPreview
+        label: runtime ? statusLabel(receiptStatus || "执行中") : isLocalPreview
           ? showUndo ? "本地预览 · 可撤销" : "本地预览"
           : showUndo ? "检查点执行 · 可撤销" : "检查点执行",
         icon: <Check size={13} />,
@@ -208,7 +211,8 @@ export const IntentResolutionBanner: React.FC<IntentResolutionBannerProps> = ({
         )}
       </div>
 
-      {resolution.spokenPlan && (
+      {runtime && (receipt?.summary || receipt?.reason) && <div>{receipt.summary || receipt.reason}</div>}
+      {!runtime && resolution.spokenPlan && (
         <div style={{ color: "var(--ink-2, #d1d5db)", fontSize: compact ? 11 : 11.5 }}>
           {resolution.spokenPlan}
         </div>

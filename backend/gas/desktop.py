@@ -858,13 +858,13 @@ def main(argv: list[str] | None = None) -> None:
     t.start()
 
     url = f"http://127.0.0.1:{port}/"
-    for _ in range(50):
-        if not t.is_alive():
-            break
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-            if s.connect_ex(("127.0.0.1", port)) == 0:
-                break
-        time.sleep(0.1)
+    # On a slow cold start the HTTP listener may come up after WebKit's
+    # first navigation. A refused navigation leaves a blank native window.
+    native_mac = sys.platform == "darwin" and not args.browser
+    deadline = time.monotonic() + (0.8 if native_mac else 5.0)
+    while not server.started and t.is_alive() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    splash = native_mac and not server.started
 
     if args.browser:
         webbrowser.open(url)
@@ -971,9 +971,19 @@ def main(argv: list[str] | None = None) -> None:
         init_dark = _resolve_initial_dark()
         win_api = _DesktopWindowApi()
         win_api._dark = init_dark
+        def startup_page(message: str) -> str:
+            return (
+                '<!doctype html><html lang="zh-CN"><meta charset="utf-8">'
+                '<style>html{color-scheme:light dark}body{margin:0;display:grid;'
+                'place-content:center;text-align:center;height:100vh;'
+                'font:15px -apple-system,sans-serif}p{opacity:.72}</style>'
+                f'<h1>GameCraft</h1><p>{message}</p></html>'
+            )
+
         win = webview.create_window(
             title="GameCraft",
-            url=url,
+            url=None if splash else url,
+            html=startup_page("正在启动本地服务…") if splash else None,
             width=1480,
             height=920,
             min_size=(760, 560),
@@ -1013,6 +1023,24 @@ def main(argv: list[str] | None = None) -> None:
                     AppKit.NSEvent.addLocalMonitorForEventsMatchingMask_handler_(mask_down, _on_mouse_down)
                 except Exception:
                     pass
+
+            if splash:
+                def _navigate_when_ready():
+                    started = time.monotonic()
+                    warned = False
+                    while not win.events.closed.is_set():
+                        if server.started and t.is_alive():
+                            win.load_url(url)
+                            return
+                        if not t.is_alive():
+                            win.load_html(startup_page("本地服务启动失败，请退出并重新打开 GameCraft。"))
+                            return
+                        if not warned and time.monotonic() - started > 45:
+                            win.load_html(startup_page("本地服务仍在启动，请检查系统是否有待处理的提示。"))
+                            warned = True
+                        time.sleep(0.1)
+
+                win.events.shown += _navigate_when_ready
 
             win.events.shown += _mac_setup
             win.events.loaded += lambda: _style_macos_unified_titlebar(win, dark=win_api._dark)

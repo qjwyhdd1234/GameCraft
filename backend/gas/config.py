@@ -10,6 +10,7 @@ from pathlib import Path
 import secrets
 import sys
 import threading
+import tempfile
 from typing import Any
 import urllib.parse
 import uuid
@@ -18,6 +19,17 @@ def _resolve_app_data_dir() -> Path:
     override = os.environ.get("DREAMCRAFT_DATA_DIR") or os.environ.get("GAMECRAFT_DATA_DIR") or os.environ.get("GAME_AGENT_STUDIO_DATA_DIR")
     if override:
         return Path(override).expanduser()
+    # A test process must never initialize or update the desktop registry by default.
+    if "pytest" in sys.modules or sys.argv[0].endswith(("unittest", "unittest/__main__.py", "unittest\\__main__.py")):
+        import atexit
+        isolated = tempfile.TemporaryDirectory(prefix="gamecraft-tests-")
+        atexit.register(isolated.cleanup)
+        os.environ["DREAMCRAFT_DATA_DIR"] = isolated.name
+        return Path(isolated.name)
+    return _desktop_data_dir()
+
+
+def _desktop_data_dir() -> Path:
     if sys.platform == "darwin":
         return Path.home() / "Library" / "Application Support" / "GameAgentStudio"
     if sys.platform == "win32":
@@ -266,7 +278,11 @@ def _default_projects() -> list[dict[str, str]]:
             return
         ug = root_dir / "untitled-game"
         _add("untitled-game", "untitled-game (Roblox 主项目)", ug, "roblox")
-        for d in sorted(root_dir.iterdir(), key=lambda p: p.stat().st_mtime if p.is_dir() else 0, reverse=True):
+        try:
+            children = sorted(root_dir.iterdir(), key=lambda p: p.stat().st_mtime if p.is_dir() else 0, reverse=True)
+        except OSError:
+            return
+        for d in children:
             if not d.is_dir() or d.name == "untitled-game":
                 continue
             title = d.name
@@ -320,8 +336,14 @@ def _default_custom_providers() -> list[dict[str, Any]]:
     return providers
 
 
-def default_config() -> dict[str, Any]:
-    projects = _default_projects()
+def default_config(registry: dict[str, Any] | None = None) -> dict[str, Any]:
+    # Scanning Documents on every config read can block macOS startup on a
+    # privacy prompt. Discover projects only before a registry has been saved.
+    projects = (registry or {}).get("projects")
+    if not isinstance(projects, list) or not projects or not all(
+        isinstance(p, dict) and p.get("id") and p.get("root") for p in projects
+    ):
+        projects = _default_projects()
     return {
         "activeProjectId": projects[0]["id"],
         "projects": projects,
@@ -452,17 +474,17 @@ class ConfigStore:
 
     def load(self) -> dict[str, Any]:
         with self._lock:
-            defaults = default_config()
             if not self.path.is_file():
+                defaults = default_config()
                 self.save(defaults)
                 return defaults
             try:
                 raw = json.loads(self.path.read_text(encoding="utf-8-sig"))
                 if not isinstance(raw, dict):
-                    return defaults
-                return _deep_merge(defaults, raw)
+                    return default_config()
+                return _deep_merge(default_config(raw), raw)
             except (OSError, ValueError):
-                return defaults
+                return default_config()
 
     def save(self, data: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
@@ -475,7 +497,19 @@ class ConfigStore:
                 except (OSError, ValueError):
                     existing = None
             incoming = _preserve_masked_secrets(existing, data) if existing is not None else data
-            merged = _deep_merge(default_config(), incoming)
+            merged = _deep_merge(default_config(incoming), incoming)
+            if self.path.resolve() == (_desktop_data_dir() / "config.json").resolve():
+                # Keep existing historical entries readable, but never activate test fixtures.
+                old = existing or {}
+                active = merged.get("activeProjectId")
+                previous = {(p.get("id"), p.get("root")) for p in old.get("projects") or []}
+                temp_root = Path(tempfile.gettempdir()).resolve()
+                for entry in merged.get("projects") or []:
+                    key = entry.get("id"), entry.get("root")
+                    if key in previous and (key[0] != active or active == old.get("activeProjectId")):
+                        continue
+                    if key[1] and Path(key[1]).expanduser().resolve().is_relative_to(temp_root):
+                        raise ValueError("请把临时工程移到固定目录后再打开。测试请指定 DREAMCRAFT_DATA_DIR。")
             self._atomic_write_json(self.path, merged)
             return merged
 
