@@ -126,7 +126,7 @@ export const VoiceOnboarding: React.FC<Props> = ({
     phaseRef.current = "models_gate";
     micRef.current?.stop();
     micRef.current = null;
-    try { localStorage.setItem("mycraft_onboarding_done_v1", "1"); } catch {}
+    try { localStorage.setItem("gamecraft_onboarding_done_v1", "1"); } catch {}
     setExiting(true);
     window.setTimeout(() => onComplete(), 300);
   }, [onComplete]);

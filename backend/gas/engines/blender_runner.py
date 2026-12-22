@@ -138,7 +138,7 @@ def _run_blender_popen(
 
 
 BLENDER_SPATIAL_HOOK = r'''
-# --- Game Agent Studio automatic object projection metadata helper ---
+# --- GameCraft automatic object projection metadata helper ---
 def _gas_export_spatial_meta(meta_path):
     import json, bpy
     from mathutils import Vector

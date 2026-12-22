@@ -169,7 +169,7 @@ def _download_single_weight(fname: str) -> Path:
     st = resolve_proxy_settings(_load_saved_network_cfg())
     proxy_url = None if st["mode"] == "direct" or not st["effectiveProxy"] else st["effectiveProxy"]
     verify = _build_ssl_verify()
-    headers_base = {"User-Agent": "DreamcraftStudio/1.0"}
+    headers_base = {"User-Agent": "GameCraft/1.0"}
 
     last_err = ""
     for base in MODEL_MIRRORS:

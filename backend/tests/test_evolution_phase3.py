@@ -17,8 +17,8 @@ class TestEvolutionPhase3(unittest.TestCase):
         data = Path(tmp) / "data"
         repo.mkdir()
         _git(repo, "init", "-b", "base")
-        _git(repo, "config", "user.email", "test@mycraft.local")
-        _git(repo, "config", "user.name", "MyCraft Test")
+        _git(repo, "config", "user.email", "test@gamecraft.local")
+        _git(repo, "config", "user.name", "GameCraft Test")
         (repo / "shared.txt").write_text("line1=base\n", encoding="utf-8")
         (repo / "base.txt").write_text("v0.10\n", encoding="utf-8")
         _git(repo, "add", "-A")

@@ -1,4 +1,4 @@
-# 造梦工坊 · 音频性能预算、复音上限、对象池与客户端防爆音（Audio Performance, Voice Budget, Pooling & Anti-Clipping）
+# GameCraft · 音频性能预算、复音上限、对象池与客户端防爆音（Audio Performance, Voice Budget, Pooling & Anti-Clipping）
 
 > 适用场景：高并发战斗与多人混战音频性能优化、复音数限制与声音窃取（Voice Limiting & Stealing）、客户端本地播放与距离剔除、对象池防 GC、`ContentProvider:PreloadAsync` 按需预加载、资产权限防静默与 MicroProfiler `Sound` 尖刺排查。
 

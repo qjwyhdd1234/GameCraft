@@ -1,4 +1,4 @@
-"""Regression tests for Dreamcraft Dual-Speed Workflow Engine (all 5 core mechanisms)."""
+"""Regression tests for GameCraft Dual-Speed Workflow Engine (all 5 core mechanisms)."""
 
 from __future__ import annotations
 
@@ -272,7 +272,7 @@ class WorkflowEngineTests(unittest.TestCase):
     def test_feature_build_pipeline_persistence_resume_and_api(self):
         from gas.cli import build_parser
 
-        # Verify CLI parser exposes `dreamcraft build list|next|plan|step`
+        # Verify CLI parser exposes `gamecraft build list|next|plan|step`
         cli_p = build_parser()
         parsed_cli = cli_p.parse_args(["build", "step", "feat-1", "--status", "done", "--note", "ok"])
         self.assertEqual(parsed_cli.cmd, "build")
@@ -373,7 +373,7 @@ class WorkflowEngineTests(unittest.TestCase):
 
         # 2) Luau generators produce valid ChangeHistoryService & tagged output
         sg_luau = build_scene_graph_luau(focus_center=[10, 5, -20], focus_radius=240, max_objects=50, grid_n=5)
-        self.assertIn("DREAMCRAFT_SCENE_GRAPH:", sg_luau)
+        self.assertIn("GAMECRAFT_SCENE_GRAPH:", sg_luau)
         self.assertIn("openZones", sg_luau)
 
         patch_luau = compile_scene_patch_luau(
@@ -395,7 +395,7 @@ class WorkflowEngineTests(unittest.TestCase):
             }
         )
         self.assertIn("ChangeHistoryService:TryBeginRecording", patch_luau)
-        self.assertIn("DREAMCRAFT_SCENE_PATCH:", patch_luau)
+        self.assertIn("GAMECRAFT_SCENE_PATCH:", patch_luau)
         self.assertIn("scatter_poisson", patch_luau)
 
         # 3) Perceptual Lab Delta-E visual metrics vs reference
@@ -436,8 +436,8 @@ class WorkflowEngineTests(unittest.TestCase):
 
     def test_audit_p0_regressions_fixed(self):
         # 1) _extract_tagged_json unwraps StudioMCP dict wrappers cleanly
-        wrapped = {"output": 'some log\nDREAMCRAFT_SCENE_GRAPH:{"ok": true, "occupiedCount": 4, "occupiedBoxes": []}'}
-        parsed = _extract_tagged_json(wrapped, "DREAMCRAFT_SCENE_GRAPH:")
+        wrapped = {"output": 'some log\nGAMECRAFT_SCENE_GRAPH:{"ok": true, "occupiedCount": 4, "occupiedBoxes": []}'}
+        parsed = _extract_tagged_json(wrapped, "GAMECRAFT_SCENE_GRAPH:")
         self.assertTrue(parsed.get("ok"))
         self.assertEqual(parsed.get("occupiedCount"), 4)
 

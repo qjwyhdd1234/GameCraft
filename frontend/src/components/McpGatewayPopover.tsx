@@ -795,7 +795,7 @@ export const McpGatewayPopover: React.FC<Props> = ({
               {status.recentCalls.slice(-5).reverse().map((c) => (
                 <div key={c.id} className="mcp-recent-item">
                   <CheckCircle2 size={11} color={c.ok ? "var(--green)" : "var(--red)"} />
-                  <span className="mono" style={{ fontSize: 10.5 }}>{c.tool.replace(/^dreamcraft_/, "")}</span>
+                  <span className="mono" style={{ fontSize: 10.5 }}>{c.tool.replace(/^(?:gamecraft|dreamcraft)_/, "")}</span>
                   <span className="mcp-recent-sum">{c.summary}</span>
                 </div>
               ))}

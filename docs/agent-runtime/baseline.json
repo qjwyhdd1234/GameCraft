@@ -47,10 +47,10 @@
     }
   ],
   "eventInference": {
-    "dreamcraft execute-luau --code \"return 2+2\"": [
+    "gamecraft execute-luau --code \"return 2+2\"": [
       "studio_touched"
     ],
-    "echo dreamcraft scene-patch": [
+    "echo gamecraft scene-patch": [
       "studio_touched"
     ],
     "cat sample.luau": [

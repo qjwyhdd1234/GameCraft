@@ -2391,7 +2391,7 @@ def build_stage_execution_footer(
         return (
             f"本阶段执行铁律（预算 {ro_steps} 步 · 视觉锚点单次直出与用户审图阶段）：\n"
             "1. 优先调 `generate_concept_art`（或 Antigravity CLI 内置 `image-generator`），**每个视角严格只生成 1 次**（子代理 Prompt 首行必写 `STRICT: Call generate_image ONCE only. Do NOT generate v2/v3`，最多 2 并发防 429），严禁 AI 私自重画烧额度，也严禁在用户确认前抢先开雕或建图。\n"
-            "2. 拿到首版图立刻落盘并拼四视角总览推到画布，**效果图质检交由用户决定**，立即调 `ask_user`（或输出 `dreamcraft-choice`）请用户选择「全部选用，按此图开做」「指定某视角修改」「我先自己拖图」。"
+            "2. 拿到首版图立刻落盘并拼四视角总览推到画布，**效果图质检交由用户决定**，立即调 `ask_user`（或输出 `gamecraft-choice`）请用户选择「全部选用，按此图开做」「指定某视角修改」「我先自己拖图」。"
         )
     if is_readonly_or_plan:
         return (

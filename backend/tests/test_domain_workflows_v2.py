@@ -404,8 +404,8 @@ class DomainWorkflowsV2Tests(unittest.TestCase):
         ]
         sig_ro = detect_cli_mutations(ro_events, "未挂载 Roblox Studio MCP")
         self.assertFalse(sig_ro["studio_touched"])
-        # Actual dreamcraft execute-luau / scene-patch DOES flag studio_touched
-        mut_events = [{"tool": "run_command", "ok": True, "detail": "dreamcraft execute-luau --code '...'", "summary": "ok"}]
+        # Actual gamecraft execute-luau / scene-patch DOES flag studio_touched
+        mut_events = [{"tool": "run_command", "ok": True, "detail": "gamecraft execute-luau --code '...'", "summary": "ok"}]
         sig_mut = detect_cli_mutations(mut_events, "done")
         self.assertTrue(sig_mut["studio_touched"])
 
@@ -501,13 +501,13 @@ class DomainWorkflowsV2Tests(unittest.TestCase):
         self.assertIn("Enum.CameraType.Custom", place_lua)
 
     def test_11_log_audit_cli_help_no_false_autosave_and_idle_timeout(self) -> None:
-        # Running `dreamcraft --help` outputs `execute-luau, scene-patch` in stdout summary;
+        # Running `gamecraft --help` outputs `execute-luau, scene-patch` in stdout summary;
         # detect_cli_mutations MUST NOT mistake that help text for a Studio mutation!
         help_events = [
             {
                 "tool": "run_command",
-                "detail": "dreamcraft --help; Get-ChildItem docs/design",
-                "summary": "usage: dreamcraft {status,capture,execute-luau,scene-patch,verify-gameplay}",
+                "detail": "gamecraft --help; Get-ChildItem docs/design",
+                "summary": "usage: gamecraft {status,capture,execute-luau,scene-patch,verify-gameplay}",
             },
             {
                 "tool": "read_file",
@@ -522,7 +522,7 @@ class DomainWorkflowsV2Tests(unittest.TestCase):
         mut_events = [
             {
                 "tool": "run_command",
-                "detail": "dreamcraft execute-luau --file @edit.luau",
+                "detail": "gamecraft execute-luau --file @edit.luau",
                 "summary": '{"ok": true}',
             }
         ]
@@ -802,7 +802,7 @@ class DomainWorkflowsV2Tests(unittest.TestCase):
         # 6) Frozen updater refuses to overwrite binary install with raw git source archive zip
         with patch.object(sys, "frozen", True, create=True):
             mode = _determine_apply_mode(
-                "dreamcraft-studio-v1.0.6.zip",
+                "GameCraft-v1.0.6.zip",
                 "https://gitcode.com/foo/bar/archive/refs/tags/v1.0.6.zip",
                 is_source_archive=True,
             )

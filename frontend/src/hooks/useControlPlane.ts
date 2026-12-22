@@ -40,10 +40,10 @@ async function syncEvolutionOverlayCss() {
     });
     if (!res.ok) return;
     const css = await res.text();
-    let el = document.getElementById("mycraft-evolution-overlay") as HTMLStyleElement | null;
+    let el = document.getElementById("gamecraft-evolution-overlay") as HTMLStyleElement | null;
     if (!el) {
       el = document.createElement("style");
-      el.id = "mycraft-evolution-overlay";
+      el.id = "gamecraft-evolution-overlay";
       document.head.appendChild(el);
     }
     el.textContent = css;

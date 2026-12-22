@@ -15,27 +15,21 @@ from typing import Any
 import urllib.parse
 import uuid
 
+from .data_paths import configured_data_dir, desktop_data_dir as _desktop_data_dir
+
+
 def _resolve_app_data_dir() -> Path:
-    override = os.environ.get("DREAMCRAFT_DATA_DIR") or os.environ.get("GAMECRAFT_DATA_DIR") or os.environ.get("GAME_AGENT_STUDIO_DATA_DIR")
+    override = configured_data_dir()
     if override:
-        return Path(override).expanduser()
+        return override
     # A test process must never initialize or update the desktop registry by default.
     if "pytest" in sys.modules or sys.argv[0].endswith(("unittest", "unittest/__main__.py", "unittest\\__main__.py")):
         import atexit
         isolated = tempfile.TemporaryDirectory(prefix="gamecraft-tests-")
         atexit.register(isolated.cleanup)
-        os.environ["DREAMCRAFT_DATA_DIR"] = isolated.name
+        os.environ["GAMECRAFT_DATA_DIR"] = isolated.name
         return Path(isolated.name)
     return _desktop_data_dir()
-
-
-def _desktop_data_dir() -> Path:
-    if sys.platform == "darwin":
-        return Path.home() / "Library" / "Application Support" / "GameAgentStudio"
-    if sys.platform == "win32":
-        return Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "GameAgentStudio"
-    xdg = os.environ.get("XDG_DATA_HOME")
-    return (Path(xdg).expanduser() if xdg else (Path.home() / ".local" / "share")) / "GameAgentStudio"
 
 
 APP_DATA_DIR = _resolve_app_data_dir()
@@ -509,7 +503,7 @@ class ConfigStore:
                     if key in previous and (key[0] != active or active == old.get("activeProjectId")):
                         continue
                     if key[1] and Path(key[1]).expanduser().resolve().is_relative_to(temp_root):
-                        raise ValueError("请把临时工程移到固定目录后再打开。测试请指定 DREAMCRAFT_DATA_DIR。")
+                        raise ValueError("请把临时工程移到固定目录后再打开。测试请指定 GAMECRAFT_DATA_DIR。")
             self._atomic_write_json(self.path, merged)
             return merged
 

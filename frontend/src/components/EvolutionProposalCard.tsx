@@ -59,7 +59,7 @@ export const EvolutionProposalCard: React.FC<Props> = ({ proposal, onConfirm, on
     >
       <style>{`[data-theme="light"] .mc-evo-proposal-card { --mc-ep-bg: rgba(255,255,255,0.95); --mc-ep-fg: #0f172a; --mc-ep-muted: #475569; --mc-ep-sub: rgba(15,23,42,0.05); }`}</style>
       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 8 }}>
-        <span style={{ fontWeight: 600, fontSize: 14 }}>🧬 MyCraft 自进化确认</span>
+        <span style={{ fontWeight: 600, fontSize: 14 }}>🧬 GameCraft 自进化确认</span>
         <span
           style={{
             fontSize: 11,

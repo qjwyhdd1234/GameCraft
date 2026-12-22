@@ -18,7 +18,7 @@ def _now_iso() -> str:
 
 
 class StudioDB:
-    """Lightweight SQLite store for Game Agent Studio."""
+    """Lightweight SQLite store for GameCraft."""
 
     def __init__(self, path: Path | None = None):
         self.path = path or DB_PATH

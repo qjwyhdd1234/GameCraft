@@ -282,7 +282,7 @@ def build_luau_sync_script(entries: list[dict[str, str]]) -> str:
     lines = [
         "local ChangeHistoryService = game:GetService('ChangeHistoryService')",
         "local ScriptEditorService = game:GetService('ScriptEditorService')",
-        "local rec = ChangeHistoryService:TryBeginRecording('GameAgentStudioSync')",
+        "local rec = ChangeHistoryService:TryBeginRecording('GameCraftSync')",
         "local results = {}",
         "local function ensurePath(parts, className)",
         "  local cur = game:GetService(parts[1])",

@@ -1,6 +1,6 @@
 """Lightweight, zero-overhead per-turn diagnostic logging & automatic anomaly analyzer.
 
-Writes structured turn traces to `%LOCALAPPDATA%/GameAgentStudio/logs/` (or platform equivalent):
+Writes structured turn traces to `%LOCALAPPDATA%/GameCraft/logs/` (or platform equivalent):
 - `turns.jsonl` — rotated NDJSON log of the last 200 turns (full errors, timing breakdown, anomalies)
 - `latest_turn_report.md` — concise human & Antigravity-ready Markdown report of the latest turn
 - `latest_turn.json` — machine-readable latest turn snapshot

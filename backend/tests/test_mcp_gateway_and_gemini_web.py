@@ -1,4 +1,4 @@
-"""Tests for Dreamcraft built-in /mcp gateway, Gemini Web sync, cli_gemini, and Electron shell safety."""
+"""Tests for GameCraft built-in /mcp gateway, Gemini Web sync, cli_gemini, and Electron shell safety."""
 
 from __future__ import annotations
 
@@ -23,7 +23,7 @@ from gas.app import create_app
 from gas.config import ConfigStore
 from gas.db import StudioDB
 from gas.engines.mcp_gateway import (
-    DreamcraftMcpGateway,
+    GameCraftMcpGateway,
     build_session_handoff_brief,
     ingest_gemini_web_image,
     is_allowed_google_redirect,
@@ -62,7 +62,7 @@ class McpGatewayAndGeminiWebTests(unittest.TestCase):
             async def _bc(ev):
                 events.append(ev)
 
-            gw = DreamcraftMcpGateway(
+            gw = GameCraftMcpGateway(
                 db=db,
                 config_store=cfg,
                 studio_bridge=_FakeStudioBridge(),
@@ -87,9 +87,18 @@ class McpGatewayAndGeminiWebTests(unittest.TestCase):
             r_list = client.post(ep, json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
             tools = r_list.json()["result"]["tools"]
             names = {t["name"] for t in tools}
-            self.assertIn("dreamcraft_get_session_brief", names)
-            self.assertIn("dreamcraft_studio_capture_multi_angle", names)
-            self.assertIn("dreamcraft_sync_progress", names)
+            self.assertEqual(len(names), len(tools))
+            self.assertTrue(all(name.startswith("gamecraft_") for name in names))
+            for prefix in ("gamecraft", "dreamcraft"):
+                readback = client.post(ep, json={
+                    "jsonrpc": "2.0", "id": 20, "method": "tools/call",
+                    "params": {"name": f"{prefix}_read_file", "arguments": {"path": "src/main.luau"}},
+                }).json()["result"]
+                self.assertFalse(readback.get("isError"))
+                self.assertIn("local speed = 16", str(readback["content"]))
+            self.assertIn("gamecraft_get_session_brief", names)
+            self.assertIn("gamecraft_studio_capture_multi_angle", names)
+            self.assertIn("gamecraft_sync_progress", names)
             by_name = {t["name"]: t for t in tools}
             for t in tools:
                 ann = t.get("annotations")
@@ -98,35 +107,35 @@ class McpGatewayAndGeminiWebTests(unittest.TestCase):
                     self.assertIn(k, ann, f"missing {k} on {t['name']}")
                 self.assertFalse(ann["openWorldHint"])
             for ro_name in (
-                "dreamcraft_get_session_brief",
-                "dreamcraft_list_files",
-                "dreamcraft_read_file",
-                "dreamcraft_search_files",
-                "dreamcraft_studio_status",
-                "dreamcraft_studio_capture",
-                "dreamcraft_studio_capture_multi_angle",
-                "dreamcraft_studio_isolate_inspect",
-                "dreamcraft_mesh_qa",
-                "dreamcraft_live_tune_scan",
+                "gamecraft_get_session_brief",
+                "gamecraft_list_files",
+                "gamecraft_read_file",
+                "gamecraft_search_files",
+                "gamecraft_studio_status",
+                "gamecraft_studio_capture",
+                "gamecraft_studio_capture_multi_angle",
+                "gamecraft_studio_isolate_inspect",
+                "gamecraft_mesh_qa",
+                "gamecraft_live_tune_scan",
             ):
                 self.assertTrue(by_name[ro_name]["annotations"]["readOnlyHint"])
                 self.assertFalse(by_name[ro_name]["annotations"]["destructiveHint"])
-            for wr_name in ("dreamcraft_write_file", "dreamcraft_edit_file", "dreamcraft_execute_luau", "dreamcraft_run_command"):
+            for wr_name in ("gamecraft_write_file", "gamecraft_edit_file", "gamecraft_execute_luau", "gamecraft_run_command"):
                 self.assertFalse(by_name[wr_name]["annotations"]["readOnlyHint"])
 
             # 3) Brief + Read + Search + Write + Edit + Sync progress
-            r_brief = client.post(ep, json={"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "dreamcraft_get_session_brief", "arguments": {}}})
+            r_brief = client.post(ep, json={"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "gamecraft_get_session_brief", "arguments": {}}})
             self.assertFalse(r_brief.json()["result"]["isError"])
             self.assertIn("MyGame", r_brief.json()["result"]["content"][0]["text"])
 
-            r_search = client.post(ep, json={"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "dreamcraft_search_files", "arguments": {"query": "speed"}}})
+            r_search = client.post(ep, json={"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "gamecraft_search_files", "arguments": {"query": "speed"}}})
             self.assertIn("src/main.luau", r_search.json()["result"]["content"][0]["text"])
 
-            r_write = client.post(ep, json={"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "dreamcraft_write_file", "arguments": {"path": "src/new_helper.luau", "content": "return { Ok = true }\n"}}})
+            r_write = client.post(ep, json={"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "gamecraft_write_file", "arguments": {"path": "src/new_helper.luau", "content": "return { Ok = true }\n"}}})
             self.assertFalse(r_write.json()["result"]["isError"])
             self.assertTrue((proj_dir / "src" / "new_helper.luau").is_file())
 
-            r_sync = client.post(ep, json={"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "dreamcraft_sync_progress", "arguments": {"summary": "已完成辅助模块编写", "modified_files": ["src/new_helper.luau"]}}})
+            r_sync = client.post(ep, json={"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "gamecraft_sync_progress", "arguments": {"summary": "已完成辅助模块编写", "modified_files": ["src/new_helper.luau"]}}})
             self.assertFalse(r_sync.json()["result"]["isError"])
 
             # Verify automatic reflow into unified session timeline & shared memory!
@@ -151,7 +160,7 @@ class McpGatewayAndGeminiWebTests(unittest.TestCase):
             db = StudioDB(root / "studio.sqlite3")
             oauth_file = root / "oauth_state.json"
             tunnel_file = root / "tunnel_state.json"
-            gw = DreamcraftMcpGateway(
+            gw = GameCraftMcpGateway(
                 db=db,
                 config_store=cfg,
                 studio_bridge=_FakeStudioBridge(),
@@ -209,7 +218,7 @@ class McpGatewayAndGeminiWebTests(unittest.TestCase):
 
             # Verify OAuth client & tokens survive gateway restart via disk persistence!
             self.assertTrue(oauth_file.is_file())
-            gw2 = DreamcraftMcpGateway(
+            gw2 = GameCraftMcpGateway(
                 db=db,
                 config_store=cfg,
                 studio_bridge=_FakeStudioBridge(),
@@ -247,7 +256,7 @@ class McpGatewayAndGeminiWebTests(unittest.TestCase):
                 self.assertTrue(st_ad["running"])
                 self.assertTrue(st_ad["adopted"])
                 self.assertEqual(st_ad["origin"], "https://persist-demo.trycloudflare.com")
-                # Closing Dreamcraft with keep_daemon=True keeps state file intact for next launch!
+                # Closing GameCraft with keep_daemon=True keeps state file intact for next launch!
                 t_mgr.stop(keep_daemon=True)
                 self.assertTrue(tunnel_file.is_file())
                 # Explicit disconnect clears state file
@@ -357,7 +366,7 @@ class McpGatewayAndGeminiWebTests(unittest.TestCase):
                 from ctypes import wintypes
                 from gas.engines.mcp_gateway import copy_handoff_to_os_clipboard
 
-                sample = "造梦工坊进度同步：续接主线 · Cloud v34 → VFX\n坐标 Vector3(12, 5, -8) ✨"
+                sample = "GameCraft进度同步：续接主线 · Cloud v34 → VFX\n坐标 Vector3(12, 5, -8) ✨"
                 cb = copy_handoff_to_os_clipboard("", sample, copy_mode="text")
                 self.assertTrue(cb["copiedText"])
                 u32 = ctypes.windll.user32

@@ -1,4 +1,4 @@
-# 造梦工坊 · 3D 空间声场、距离衰减曲线、遮挡与环境混响（Spatial 3D Audio, Attenuation, Occlusion & Reverb）
+# GameCraft · 3D 空间声场、距离衰减曲线、遮挡与环境混响（Spatial 3D Audio, Attenuation, Occlusion & Reverb）
 
 > 适用场景：3D 声源空间定位、自定义距离与角度衰减曲线、隔墙低通遮挡（Occlusion vs Obstruction）、Roblox 声学模拟（Acoustic Simulation）、第三人称听者定位与分区域平滑混响切换。
 

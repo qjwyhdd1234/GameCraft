@@ -13,7 +13,7 @@ from gas.agent.domain_workflows import build_domain_workflow_prompt, classify_wo
 from gas.agent.knowledge import _kw_matches_text, _match_skill_snippets
 from gas.engines.asset_vfx_workbench import AssetWorkbenchManager, VfxWorkbenchManager
 from gas.engines.evolution_watchdog import EvolutionWatchdog
-from gas.engines.mcp_gateway import DreamcraftMcpGateway, copy_handoff_to_os_clipboard
+from gas.engines.mcp_gateway import GameCraftMcpGateway, copy_handoff_to_os_clipboard
 
 
 class TestP1AuditFixes(unittest.TestCase):
@@ -25,7 +25,7 @@ class TestP1AuditFixes(unittest.TestCase):
             tmp_path = Path(td)
             cfg = ConfigStore(tmp_path / "config.json")
             db = StudioDB(tmp_path / "studio.db")
-            gw = DreamcraftMcpGateway(
+            gw = GameCraftMcpGateway(
                 config_store=cfg,
                 db=db,
                 studio_bridge=None,  # type: ignore[arg-type]

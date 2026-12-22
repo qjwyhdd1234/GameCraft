@@ -3,8 +3,8 @@ requires = ["setuptools>=69"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "game-agent-studio"
-version = "0.10.3"
+name = "gamecraft"
+version = "0.10.9"
 description = "Local Game-Dev AI Agent Desktop Studio with Visual-to-3D Spatial Grounding for Roblox Studio, Blender 5.2, and Forma"
 license = "LicenseRef-MITNC-1.0"
 requires-python = ">=3.11"
@@ -29,7 +29,8 @@ dependencies = [
 ]
 
 [project.scripts]
-game-agent-studio = "gas.desktop:main"
+gamecraft = "gas.cli:main"
+gamecraft-desktop = "gas.desktop:main"
 
 [tool.setuptools.packages.find]
 where = ["."]

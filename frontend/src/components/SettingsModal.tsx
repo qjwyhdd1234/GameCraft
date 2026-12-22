@@ -69,7 +69,7 @@ const SEARCH_INDEX: Array<{ tab: SettingsTab; title: string; desc: string; keywo
   { tab: "viewport", title: "实时 3D 视口推流参数（WGC）", desc: "15-60 FPS 帧率、JPEG 画质、最大宽度、自动去边栏裁切、闲置降频", keywords: "视口 3d fps 帧率 画质 裁切 wgc viewport 校准" },
   { tab: "viewport", title: "MobileSAM 轮廓与自动抓拍", desc: "本地 ONNX 荧光圈选、改场景自动同机位抓拍、点开自动拆解热区", keywords: "sam mobilesam 抓拍 热区 轮廓 视觉" },
   { tab: "toolchain", title: "Sculta 3D / Blender / Studio Open Cloud 检测", desc: "一键检测 3D 引擎版本、路径与 Roblox Studio MCP 连接状态", keywords: "sculta forma blender studio open cloud 工具链 检测" },
-  { tab: "toolchain", title: "DreamcraftCompanion 辅助插件与 MCP 网关", desc: "开源 Luau 辅助插件安装、MCP 远程网关启停与写入确认策略", keywords: "插件 companion lua mcp 网关 隧道 cli 路径" },
+  { tab: "toolchain", title: "GameCraftCompanion 辅助插件与 MCP 网关", desc: "开源 Luau 辅助插件安装、MCP 远程网关启停与写入确认策略", keywords: "插件 companion lua mcp 网关 隧道 cli 路径" },
   { tab: "workflow", title: "推理强度、运作模式与硬验收门禁", desc: "Low-XHigh 思考强度、自动/快速/持续模式、代码门禁、冷眼视觉评审", keywords: "推理 effort 模式 门禁 返工 评审 critic 存档 压缩 记忆" },
   { tab: "workspaces", title: "工作区项目目录管理", desc: "导入本地游戏目录、快速切换当前激活项目", keywords: "项目 工作区 workspace 目录 切换" },
   { tab: "system", title: "护眼外观主题与布局密度", desc: "跟随系统 / 柔和浅色 / 静谧深色主题与舒适/紧凑界面密度", keywords: "主题 外观 护眼 深色 浅色 theme 密度" },

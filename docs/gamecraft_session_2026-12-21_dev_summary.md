@@ -1,6 +1,6 @@
 # GameCraft 开发纪要与思想碰撞沉淀（2026-12-21）
 
-- **仓库**：`/Users/yanjinghou/Downloads/dreamcraft-studio`（远端 `github`：`https://github.com/qjwyhdd1234/GameCraft.git`）
+- **仓库**：`/Users/yanjinghou/Downloads/GameCraft`（远端 `github`：`https://github.com/qjwyhdd1234/GameCraft.git`）
 - **分支与已推送区间**：`main` 已推进至 `9c88ec3`（含 `46cbc40`、`d27611f`、`9c88ec3`），`github` 远端与本地 `v0.10.7` 标签已对齐 `9c88ec3`
 - **当前本机状态（v0.10.7）**：已提交推送并完成全身体检闭环与 `test_04` 本地 TCP 鉴权复核（45/45 全通过）
 - **桌面端打包状态**：`dist/GameCraft.app` 已按 `9c88ec3` 重打包并同步至 `/Applications/GameCraft.app`（`0.10.7`，`Dec 22 00:08:55`），通过 `codesign --verify --deep --strict` 与二进制一致性校验

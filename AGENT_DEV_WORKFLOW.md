@@ -1,4 +1,4 @@
-# GameCraft (`game-agent-studio`) — Gemini Web 开发手册
+# GameCraft (`gamecraft`) — Gemini Web 开发手册
 
 你正在通过独立进程 `GeminiBridge` 直接开发 **GameCraft 桌面 AI Agent 本体**（根目录 `<repo-root>`）。
 > 子 Agent 委派功能已关闭；请由你本人直接用文件读写、搜索和终端命令分阶段推进，不调用子 Agent，不消耗反重力额度。
@@ -19,12 +19,12 @@
   Set-Location "<repo-root>\frontend"
   npx.cmd tsc --noEmit; npx.cmd vite build
   ```
-- **后端 Python 虚拟环境**：`%LOCALAPPDATA%\GameAgentStudio\venv\Scripts\python.exe`
+- **后端 Python 虚拟环境**：`%LOCALAPPDATA%\GameCraft\venv\Scripts\python.exe`
 - **PyInstaller 重打 `GameCraft.exe` 并热重启**（**绝不杀 `cloudflared` 和 `GeminiBridge` 进程！**）：
   ```powershell
-  & "$env:LOCALAPPDATA\GameAgentStudio\venv\Scripts\python.exe" -m PyInstaller --noconfirm --distpath "<repo-root>\dist_build" --workpath "<repo-root>\build_local" "<repo-root>\.tmp\GameCraft.spec"
+  & "$env:LOCALAPPDATA\GameCraft\venv\Scripts\python.exe" -m PyInstaller --noconfirm --distpath "<repo-root>\dist_build" --workpath "<repo-root>\build_local" "<repo-root>\.tmp\GameCraft.spec"
   Get-Process -Name "GameCraft" -ErrorAction SilentlyContinue | Stop-Process -Force
-  robocopy "<repo-root>\dist_build\GameCraft" "$env:LOCALAPPDATA\GameAgentStudio\app" /MIR /NFL /NDL /NJH /NJS /NP
-  Start-Process -FilePath "$env:LOCALAPPDATA\GameAgentStudio\app\GameCraft.exe" -WorkingDirectory "$env:LOCALAPPDATA\GameAgentStudio\app"
+  robocopy "<repo-root>\dist_build\GameCraft" "$env:LOCALAPPDATA\GameCraft\app" /MIR /NFL /NDL /NJH /NJS /NP
+  Start-Process -FilePath "$env:LOCALAPPDATA\GameCraft\app\GameCraft.exe" -WorkingDirectory "$env:LOCALAPPDATA\GameCraft\app"
   ```
 - **安全红线**：绝不将 API Key / PAT 写入仓库文件或 `.git/config`；Shell 脚本与 workflow 保持纯 LF 行尾。

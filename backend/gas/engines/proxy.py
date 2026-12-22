@@ -425,7 +425,7 @@ def apply_system_proxy_to_env(network_cfg: dict[str, Any] | None = None) -> dict
                 os.environ[k] = v
                 _MANAGED_PROXY_ENV[k] = v
     else:
-        # VPN/system proxy disconnected: remove any stale proxy vars previously written by Dreamcraft
+        # VPN/system proxy disconnected: remove any stale proxy vars previously written by GameCraft
         _clear_managed_proxy_env(None)
     return st
 

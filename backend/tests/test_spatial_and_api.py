@@ -1,4 +1,4 @@
-"""Comprehensive unit and API tests for Game Agent Studio spatial grounding & dual-engine backend."""
+"""Comprehensive unit and API tests for GameCraft spatial grounding & dual-engine backend."""
 
 from __future__ import annotations
 
@@ -677,13 +677,13 @@ class SpatialAndApiTests(unittest.TestCase):
                 'event: response.output_text.delta\n'
                 'data: {"type":"response.output_text.delta","delta":"你好，"}\n\n'
                 'event: response.output_text.delta\n'
-                'data: {"type":"response.output_text.delta","delta":"造梦工坊！"}\n\n'
+                'data: {"type":"response.output_text.delta","delta":"GameCraft！"}\n\n'
                 'data: [DONE]\n'
             )
             fake_resp = httpx.Response(200, headers={"content-type": "text/event-stream"}, content=sse_raw.encode("utf-8"))
             parsed = parse_openai_responses_body(fake_resp)
             text, calls, _ = extract_responses_output(parsed)
-            self.assertEqual(text, "你好，造梦工坊！")
+            self.assertEqual(text, "你好，GameCraft！")
             self.assertEqual(calls, [])
 
             # Verify /api/cc-switch/status, /api/models/catalog, and /api/cc-switch/import
@@ -874,7 +874,7 @@ class SpatialAndApiTests(unittest.TestCase):
             asyncio.run(_run_verify())
 
     def test_orca_ports_diff_usage_workers_cli_and_uia(self):
-        """Verify line-anchored Git diff, Agy usage parser, WorkerFleet Needs-You loop, dreamcraft CLI, and Windows UIA."""
+        """Verify line-anchored Git diff, Agy usage parser, WorkerFleet Needs-You loop, gamecraft CLI, and Windows UIA."""
         import subprocess
         from gas.cli import build_parser
         from gas.engines.desktop_uia import WindowsUiaController
@@ -893,7 +893,7 @@ class SpatialAndApiTests(unittest.TestCase):
         self.assertEqual(rows[0]["status"], "warn")
         self.assertEqual(rows[1]["remainingPct"], 100)
 
-        # 2. dreamcraft CLI subcommand parsing
+        # 2. gamecraft CLI subcommand parsing
         p = build_parser()
         a1 = p.parse_args(["worker", "spawn", "--role", "modeling", "--prompt", "build tower"])
         self.assertEqual((a1.cmd, a1.worker_cmd, a1.role), ("worker", "spawn", "modeling"))

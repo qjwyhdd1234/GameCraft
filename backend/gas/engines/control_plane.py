@@ -1,4 +1,4 @@
-"""MyCraft Phase 1 — Agent-Native Voice Control Plane (Backdoor Bus & Routes)."""
+"""GameCraft Phase 1 — Agent-Native Voice Control Plane (Backdoor Bus & Routes)."""
 from __future__ import annotations
 
 import asyncio, time, uuid

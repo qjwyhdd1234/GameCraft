@@ -127,7 +127,7 @@ def main():
     )
     (data / "config.json").write_text(json.dumps(config))
     env = {k: os.environ[k] for k in ("HOME", "PATH", "USER", "LANG") if k in os.environ}
-    env.update(DREAMCRAFT_DATA_DIR=str(data), TMPDIR=str(data))
+    env.update(GAMECRAFT_DATA_DIR=str(data), TMPDIR=str(data))
     with subprocess.Popen([app, "--server-only", "--port", str(port)], cwd=data, env=env) as proc:
         try:
             with httpx.Client(base_url=f"http://127.0.0.1:{port}", trust_env=False, timeout=10) as client:

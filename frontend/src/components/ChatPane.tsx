@@ -44,7 +44,7 @@ import {
   POINTER_DROP_CHAT_EVENT,
   readNativeCanvasDrag,
   setActiveDragItem,
-  type DreamcraftDragItem,
+  type GameCraftDragItem,
 } from "../dragBridge";
 import { MarkdownRenderer } from "./MarkdownRenderer";
 import { ModelPicker } from "./ModelPicker";
@@ -128,7 +128,7 @@ interface Props {
   onRemovePick: (pickId: string) => void;
   onAddMentionFile: (path: string) => void;
   onRemoveMentionFile: (path: string) => void;
-  onDropCanvasItem?: (item: DreamcraftDragItem) => void;
+  onDropCanvasItem?: (item: GameCraftDragItem) => void;
   onUploadImage: (dataUrl: string, title?: string) => void;
   onOpenSnapshot: (snap: Snapshot) => void;
   activeSnapshot?: Snapshot | null;
@@ -213,28 +213,28 @@ const WORKFLOW_DOMAIN_OPTIONS: Array<{ value: WorkflowDomainId; label: string; s
 
 function describeToolAction(rawTool: string): { label: string; icon: React.ReactNode } {
   const t = (rawTool || "").trim();
-  const low = t.toLowerCase();
-  if (low === "dreamcraft_get_session_brief") return { label: "读取项目与记忆", icon: <FolderOpen size={11} /> };
-  if (low === "dreamcraft_list_files") return { label: "浏览项目目录", icon: <FolderOpen size={11} /> };
-  if (low === "dreamcraft_read_file") return { label: "读取文件", icon: <FileCode2 size={11} /> };
-  if (low === "dreamcraft_search_files") return { label: "搜索代码", icon: <FileCode2 size={11} /> };
-  if (low === "dreamcraft_write_file") return { label: "写入文件", icon: <Pencil size={11} /> };
-  if (low === "dreamcraft_edit_file") return { label: "编辑文件", icon: <Pencil size={11} /> };
-  if (low === "dreamcraft_run_command") return { label: "执行终端命令", icon: <Terminal size={11} /> };
-  if (low === "dreamcraft_studio_status") return { label: "检查 Studio 状态", icon: <Activity size={11} /> };
-  if (low === "dreamcraft_studio_capture") return { label: "抓取实机快照", icon: <Camera size={11} /> };
-  if (low === "dreamcraft_studio_capture_multi_angle") return { label: "四视角实机环拍", icon: <Camera size={11} /> };
-  if (low === "dreamcraft_studio_isolate_inspect") return { label: "单模型四视图检视", icon: <Box size={11} /> };
-  if (low === "dreamcraft_execute_luau") return { label: "执行 Studio Luau", icon: <Terminal size={11} /> };
-  if (low === "dreamcraft_playtest_verify") return { label: "Playtest 实机验证", icon: <Play size={11} /> };
-  if (low === "dreamcraft_studio_save") return { label: "保存 Studio 场景", icon: <Archive size={11} /> };
-  if (low === "dreamcraft_blender_run") return { label: "Blender 建模渲染", icon: <Box size={11} /> };
-  if (low === "dreamcraft_forma_run") return { label: "Forma 3D 建模", icon: <Box size={11} /> };
-  if (low === "dreamcraft_mesh_qa") return { label: "3D 模型质检", icon: <ShieldCheck size={11} /> };
-  if (low === "dreamcraft_live_tune_scan") return { label: "扫描可调参数", icon: <SlidersHorizontal size={11} /> };
-  if (low === "dreamcraft_live_tune_patch") return { label: "微调玩法参数", icon: <SlidersHorizontal size={11} /> };
-  if (low === "dreamcraft_checkpoint_create") return { label: "创建安全存档点", icon: <Archive size={11} /> };
-  if (low === "dreamcraft_sync_progress") return { label: "同步里程碑进度", icon: <Sparkles size={11} /> };
+  const low = t.toLowerCase().replace(/^dreamcraft_/, "gamecraft_");
+  if (low === "gamecraft_get_session_brief") return { label: "读取项目与记忆", icon: <FolderOpen size={11} /> };
+  if (low === "gamecraft_list_files") return { label: "浏览项目目录", icon: <FolderOpen size={11} /> };
+  if (low === "gamecraft_read_file") return { label: "读取文件", icon: <FileCode2 size={11} /> };
+  if (low === "gamecraft_search_files") return { label: "搜索代码", icon: <FileCode2 size={11} /> };
+  if (low === "gamecraft_write_file") return { label: "写入文件", icon: <Pencil size={11} /> };
+  if (low === "gamecraft_edit_file") return { label: "编辑文件", icon: <Pencil size={11} /> };
+  if (low === "gamecraft_run_command") return { label: "执行终端命令", icon: <Terminal size={11} /> };
+  if (low === "gamecraft_studio_status") return { label: "检查 Studio 状态", icon: <Activity size={11} /> };
+  if (low === "gamecraft_studio_capture") return { label: "抓取实机快照", icon: <Camera size={11} /> };
+  if (low === "gamecraft_studio_capture_multi_angle") return { label: "四视角实机环拍", icon: <Camera size={11} /> };
+  if (low === "gamecraft_studio_isolate_inspect") return { label: "单模型四视图检视", icon: <Box size={11} /> };
+  if (low === "gamecraft_execute_luau") return { label: "执行 Studio Luau", icon: <Terminal size={11} /> };
+  if (low === "gamecraft_playtest_verify") return { label: "Playtest 实机验证", icon: <Play size={11} /> };
+  if (low === "gamecraft_studio_save") return { label: "保存 Studio 场景", icon: <Archive size={11} /> };
+  if (low === "gamecraft_blender_run") return { label: "Blender 建模渲染", icon: <Box size={11} /> };
+  if (low === "gamecraft_forma_run") return { label: "Forma 3D 建模", icon: <Box size={11} /> };
+  if (low === "gamecraft_mesh_qa") return { label: "3D 模型质检", icon: <ShieldCheck size={11} /> };
+  if (low === "gamecraft_live_tune_scan") return { label: "扫描可调参数", icon: <SlidersHorizontal size={11} /> };
+  if (low === "gamecraft_live_tune_patch") return { label: "微调玩法参数", icon: <SlidersHorizontal size={11} /> };
+  if (low === "gamecraft_checkpoint_create") return { label: "创建安全存档点", icon: <Archive size={11} /> };
+  if (low === "gamecraft_sync_progress") return { label: "同步里程碑进度", icon: <Sparkles size={11} /> };
   if (low === "model_part_sculpt") return { label: "分部件精雕与母版锁定", icon: <Box size={11} /> };
   if (low === "studio_scene_graph") return { label: "读取场景空间图谱", icon: <Box size={11} /> };
   if (low === "studio_execute_luau") return { label: "执行 Studio 脚本", icon: <Terminal size={11} /> };
@@ -607,15 +607,15 @@ function extractChangedFiles(events?: ToolEventItem[]): string[] {
     "patch_file",
     "multi_edit",
     "replace_file_content",
-    "dreamcraft_write_file",
-    "dreamcraft_edit_file",
-    "dreamcraft_live_tune_patch",
+    "gamecraft_write_file",
+    "gamecraft_edit_file",
+    "gamecraft_live_tune_patch",
     "studio_sync_script",
   ]);
   const seen = new Set<string>();
   const out: string[] = [];
   for (const te of events) {
-    const low = (te.tool || "").trim().toLowerCase();
+    const low = (te.tool || "").trim().toLowerCase().replace(/^dreamcraft_/, "gamecraft_");
     if (!WRITE_TOOLS.has(low)) continue;
     const raw = (te.detail || "").trim();
     if (!raw) continue;
@@ -820,7 +820,7 @@ export const ChatPane: React.FC<Props> = ({
   const [mentionItems, setMentionItems] = useState<SearchFileItem[]>([]);
   const [popupIdx, setPopupIdx] = useState(0);
   const [dragOver, setDragOver] = useState(false);
-  const [pointerDropItem, setPointerDropItem] = useState<DreamcraftDragItem | null>(null);
+  const [pointerDropItem, setPointerDropItem] = useState<GameCraftDragItem | null>(null);
   const [histCursor, setHistCursor] = useState<number>(-1);
   const draftBeforeHistRef = useRef<string>("");
   const dragDepthRef = useRef(0);
@@ -994,11 +994,11 @@ export const ChatPane: React.FC<Props> = ({
 
   useEffect(() => {
     const onDragEv = (e: Event) => {
-      const detail = (e as CustomEvent<DreamcraftDragItem | null>).detail || null;
+      const detail = (e as CustomEvent<GameCraftDragItem | null>).detail || null;
       setPointerDropItem(detail);
     };
     const onDropEv = (e: Event) => {
-      const item = (e as CustomEvent<DreamcraftDragItem>).detail;
+      const item = (e as CustomEvent<GameCraftDragItem>).detail;
       setPointerDropItem(null);
       if (!item) return;
       if (dropCanvasRef.current) {

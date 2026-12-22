@@ -71,7 +71,7 @@ local minX, minY, minZ = 1e9, 1e9, 1e9
 local maxX, maxY, maxZ = -1e9, -1e9, -1e9
 
 local function considerContainer(inst, depth)
-  if inst:IsA("Terrain") or inst:IsA("Camera") or inst.Name == "__GAS_ISOLATE_STAGE__" or inst.Name == "__DreamcraftIsolationStage" then return end
+  if inst:IsA("Terrain") or inst:IsA("Camera") or inst.Name == "__GAS_ISOLATE_STAGE__" or inst.Name == "__GameCraftIsolationStage" or inst.Name == "__DreamcraftIsolationStage" then return end
   if inst:IsA("Folder") and depth < 2 then
     for _, ch in ipairs(inst:GetChildren()) do considerContainer(ch, depth + 1) end
     return
@@ -300,7 +300,7 @@ local result = {{
   openZonesCount = #openZones,
   openZones = openZones,
 }}
-local _payload = "DREAMCRAFT_SCENE_GRAPH:" .. HttpService:JSONEncode(result)
+local _payload = "GAMECRAFT_SCENE_GRAPH:" .. HttpService:JSONEncode(result)
 return _payload
 """
 
@@ -481,7 +481,7 @@ async def export_scene_spatial_graph(
         grid_n=grid_n,
     )
     raw = await studio_bridge.execute_luau(luau, timeout=30.0)
-    parsed = _extract_tagged_json(raw, "DREAMCRAFT_SCENE_GRAPH:")
+    parsed = _extract_tagged_json(raw, "GAMECRAFT_SCENE_GRAPH:")
     if parsed.get("ok") and out_contour_path is not None:
         try:
             saved = await asyncio.to_thread(render_elevation_contour_and_profiles, parsed, out_contour_path)
@@ -513,8 +513,8 @@ local Workspace = game:GetService("Workspace")
 local Terrain = Workspace:FindFirstChildOfClass("Terrain")
 
 local patch = HttpService:JSONDecode([{eq}[{patch_json}]{eq}])
-local label = tostring(patch.label or "Dreamcraft Declarative Scene Patch")
-local rec = ChangeHistoryService:TryBeginRecording("DreamcraftPatch_" .. tostring(os.clock()), label)
+local label = tostring(patch.label or "GameCraft Declarative Scene Patch")
+local rec = ChangeHistoryService:TryBeginRecording("GameCraftPatch_" .. tostring(os.clock()), label)
 
 local stats = {{
   ok = true,
@@ -811,7 +811,7 @@ local okAll, errAll = pcall(function()
     elseif kind == "place_clone" then
       local tpl = resolvePath(op.templatePath)
       if tpl then
-        local parentF = ensureFolder(op.parentFolder or "Workspace.DreamcraftPlaced")
+        local parentF = ensureFolder(op.parentFolder or "Workspace.GameCraftPlaced")
         local boxes = (op.avoidExisting ~= false) and collectOccupiedBoxes(parentF) or {{}}
         local px = tonumber(op.x) or 0
         local pz = tonumber(op.z) or 0
@@ -850,7 +850,7 @@ local okAll, errAll = pcall(function()
       if not heroTpl then
         table.insert(stats.errors, "op[" .. idx .. "] heroTemplatePath not found for scatter_clusters")
       else
-        local parentF = ensureFolder(op.parentFolder or "Workspace.DreamcraftEcoClusters")
+        local parentF = ensureFolder(op.parentFolder or "Workspace.GameCraftEcoClusters")
         if op.clearFolder == true then parentF:ClearAllChildren() end
         local boxes = (op.avoidExisting ~= false) and collectOccupiedBoxes(parentF) or {{}}
         local corridors = op.roadCorridors or patch.roadCorridors
@@ -937,7 +937,7 @@ local okAll, errAll = pcall(function()
       if #tplList == 0 then
         table.insert(stats.errors, "op[" .. idx .. "] no valid templates for scatter_poisson")
       else
-        local parentF = ensureFolder(op.parentFolder or "Workspace.DreamcraftBiomeScatter")
+        local parentF = ensureFolder(op.parentFolder or "Workspace.GameCraftBiomeScatter")
         if op.clearFolder == true then parentF:ClearAllChildren() end
         local boxes = (op.avoidExisting ~= false) and collectOccupiedBoxes(parentF) or {{}}
         local ctr = type(op.center) == "table" and op.center or {{0, 0}}
@@ -1008,7 +1008,7 @@ if not okAll then
 else
   if rec then ChangeHistoryService:FinishRecording(rec, Enum.FinishRecordingOperation.Commit) end
 end
-local _payload = "DREAMCRAFT_SCENE_PATCH:" .. HttpService:JSONEncode(stats)
+local _payload = "GAMECRAFT_SCENE_PATCH:" .. HttpService:JSONEncode(stats)
 return _payload
 """
 
@@ -1019,7 +1019,7 @@ async def apply_declarative_scene_patch(
 ) -> dict[str, Any]:
     luau = compile_scene_patch_luau(patch)
     raw = await studio_bridge.execute_luau(luau, timeout=45.0)
-    return _extract_tagged_json(raw, "DREAMCRAFT_SCENE_PATCH:")
+    return _extract_tagged_json(raw, "GAMECRAFT_SCENE_PATCH:")
 
 
 # ---------------------------------------------------------------------------
@@ -1188,7 +1188,7 @@ local function rayDown(pos, ignoreInst)
 end
 
 for _, child in ipairs(Workspace:GetChildren()) do
-  if not child:IsA("Terrain") and not child:IsA("Camera") and child.Name ~= "__GAS_ISOLATE_STAGE__" and child.Name ~= "__DreamcraftIsolationStage" then
+  if not child:IsA("Terrain") and not child:IsA("Camera") and child.Name ~= "__GAS_ISOLATE_STAGE__" and child.Name ~= "__GameCraftIsolationStage" and child.Name ~= "__DreamcraftIsolationStage" then
     local list = child:IsA("Folder") and child:GetChildren() or {child}
     for _, inst in ipairs(list) do
       if inst:IsA("Model") then
@@ -1239,7 +1239,7 @@ for i = 1, math.min(#topBoxes, 60) do
   if #overlaps >= 12 then break end
 end
 
-local _payload = "DREAMCRAFT_GEOM_ASSERT:" .. HttpService:JSONEncode({
+local _payload = "GAMECRAFT_GEOM_ASSERT:" .. HttpService:JSONEncode({
   ok = true,
   floatingCount = #floating,
   floatingSample = {table.unpack(floating, 1, math.min(10, #floating))},
@@ -1278,7 +1278,7 @@ async def build_ai_evidence_packet(
             studios = await studio_bridge.list_studios(poll_attempts=1, poll_delay=0.1)
             if studios:
                 raw = await studio_bridge.execute_luau(GEOMETRY_ASSERTIONS_LUAU, timeout=25.0)
-                geom = _extract_tagged_json(raw, "DREAMCRAFT_GEOM_ASSERT:")
+                geom = _extract_tagged_json(raw, "GAMECRAFT_GEOM_ASSERT:")
                 packet["geometryAssertions"] = geom
                 if geom.get("floatingCount", 0) > 0:
                     names = ", ".join(x.get("name", "") for x in (geom.get("floatingSample") or [])[:5])

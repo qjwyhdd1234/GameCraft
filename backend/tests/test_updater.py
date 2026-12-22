@@ -35,22 +35,22 @@ class TestGitCodeUpdater(unittest.TestCase):
         self.assertFalse(is_newer_version("0.9.9", "1.0.0"))
 
     def test_parse_repo_url_variants(self) -> None:
-        p1 = parse_repo_url("https://gitcode.com/alice/dreamcraft-studio.git")
+        p1 = parse_repo_url("https://gitcode.com/alice/GameCraft.git")
         assert p1 is not None
         self.assertEqual(p1["provider"], "gitcode")
         self.assertEqual(p1["owner"], "alice")
-        self.assertEqual(p1["repo"], "dreamcraft-studio")
-        self.assertEqual(p1["canonicalUrl"], "https://gitcode.com/alice/dreamcraft-studio")
+        self.assertEqual(p1["repo"], "GameCraft")
+        self.assertEqual(p1["canonicalUrl"], "https://gitcode.com/alice/GameCraft")
 
-        p2 = parse_repo_url("git@gitcode.com:alice/dreamcraft-studio.git")
+        p2 = parse_repo_url("git@gitcode.com:alice/GameCraft.git")
         assert p2 is not None
         self.assertEqual(p2["provider"], "gitcode")
-        self.assertEqual(p2["canonicalUrl"], "https://gitcode.com/alice/dreamcraft-studio")
+        self.assertEqual(p2["canonicalUrl"], "https://gitcode.com/alice/GameCraft")
 
-        p3 = parse_repo_url("alice/dreamcraft-studio")
+        p3 = parse_repo_url("alice/GameCraft")
         assert p3 is not None
         self.assertEqual(p3["provider"], "gitcode")
-        self.assertEqual(p3["canonicalUrl"], "https://gitcode.com/alice/dreamcraft-studio")
+        self.assertEqual(p3["canonicalUrl"], "https://gitcode.com/alice/GameCraft")
 
     def test_select_platform_asset(self) -> None:
         assets = [
@@ -74,17 +74,17 @@ class TestGitCodeUpdater(unittest.TestCase):
             "draft": False,
             "prerelease": False,
             "published_at": "2026-12-15T10:00:00Z",
-            "html_url": "https://gitcode.com/alice/dreamcraft-studio/releases/tag/v1.2.0",
+            "html_url": "https://gitcode.com/alice/GameCraft/releases/tag/v1.2.0",
             "assets": [
                 {
                     "name": "GameCraft-win64.zip",
                     "size": 52428800,
-                    "browser_download_url": "https://gitcode.com/alice/dreamcraft-studio/releases/download/v1.2.0/GameCraft-win64.zip",
+                    "browser_download_url": "https://gitcode.com/alice/GameCraft/releases/download/v1.2.0/GameCraft-win64.zip",
                 },
                 {
                     "name": "GameCraft-macOS-arm64.dmg",
                     "size": 62428800,
-                    "browser_download_url": "https://gitcode.com/alice/dreamcraft-studio/releases/download/v1.2.0/mac.dmg",
+                    "browser_download_url": "https://gitcode.com/alice/GameCraft/releases/download/v1.2.0/mac.dmg",
                 },
             ],
         }
@@ -105,7 +105,7 @@ class TestGitCodeUpdater(unittest.TestCase):
                 return _FakeResponse(404, {})
 
         with mock.patch("gas.engines.updater.create_async_http_client", return_value=_MockClient()):
-            res = asyncio.run(check_for_updates(repo_url="https://gitcode.com/alice/dreamcraft-studio"))
+            res = asyncio.run(check_for_updates(repo_url="https://gitcode.com/alice/GameCraft"))
             self.assertTrue(res["ok"])
             self.assertTrue(res["hasUpdate"])
             self.assertEqual(res["latestVersion"], "1.2.0")
@@ -129,7 +129,7 @@ class TestGitCodeUpdater(unittest.TestCase):
                 return _FakeResponse(404, {})
 
         with mock.patch("gas.engines.updater.create_async_http_client", return_value=_MockClient()):
-            res = asyncio.run(check_for_updates(repo_url="https://gitcode.com/alice/dreamcraft-studio"))
+            res = asyncio.run(check_for_updates(repo_url="https://gitcode.com/alice/GameCraft"))
             self.assertTrue(res["ok"])
             self.assertTrue(res["hasUpdate"])
             self.assertEqual(res["latestVersion"], "9.9.9")

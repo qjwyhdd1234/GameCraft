@@ -1,4 +1,4 @@
-"""MyCraft Phase 3 — Independent Evolution Overlay Layer (Zero-Conflict Base Upgrades)."""
+"""GameCraft Phase 3 — Independent Evolution Overlay Layer (Zero-Conflict Base Upgrades)."""
 from __future__ import annotations
 
 import json, os, re, time

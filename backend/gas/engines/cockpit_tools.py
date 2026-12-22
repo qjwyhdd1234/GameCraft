@@ -1,6 +1,6 @@
 """Documented local WebSocket client adapter for Cockpit Tools (jlcodes99/cockpit-tools).
 
-Allows Dreamcraft Studio to view available Antigravity accounts and trigger account switching
+Allows GameCraft to view available Antigravity accounts and trigger account switching
 via Cockpit Tools' official local WebSocket server (`~/.cockpit_tools/server.json`, default
 port 19528) without ever reading raw OAuth tokens or modifying Antigravity credentials directly.
 """

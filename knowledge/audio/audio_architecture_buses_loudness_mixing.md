@@ -1,4 +1,4 @@
-# 造梦工坊 · 音频母线架构、响度标准与动态混音/闪避（Audio Architecture, Loudness & Dynamic Mixing）
+# GameCraft · 音频母线架构、响度标准与动态混音/闪避（Audio Architecture, Loudness & Dynamic Mixing）
 
 > 适用场景：全游戏音频母线（Bus/Submix）规划、响度标准（LUFS/dBTP）统一、战斗与对话自动闪避（Sidechain Ducking）、频段让位（EQ Carving）与 Roblox 新音频图（`AudioFader`/`AudioCompressor`/`AudioFilter`/`AudioLimiter`/`Wire`）落地。
 

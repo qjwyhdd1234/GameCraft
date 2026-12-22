@@ -22,9 +22,9 @@ class StudioSceneChatTests(unittest.TestCase):
 
     def test_failed_command_does_not_trigger_save_or_fake_evidence(self):
         log = "无法连接 GameCraft 本地服务 (http://127.0.0.1:47890)：[Errno 1] Operation not permitted"
-        self.assertTrue(_studio_connection_blocked("dreamcraft status", log))
+        self.assertTrue(_studio_connection_blocked("gamecraft status", log))
         self.assertFalse(_studio_connection_blocked("cat unrelated.txt", log))
-        event = dict(tool="command_execution", detail="dreamcraft scene-patch", ok=False, summary="dreamcraft capture")
+        event = dict(tool="command_execution", detail="gamecraft scene-patch", ok=False, summary="gamecraft capture")
         res = detect_cli_mutations([event], "已完成")
         self.assertFalse(res["studio_touched"])
         self.assertFalse(res["visual_verified"])

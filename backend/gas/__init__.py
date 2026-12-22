@@ -1,4 +1,4 @@
-"""Game Agent Studio — Local Game-Dev AI Agent with Visual-to-3D Spatial Grounding."""
+"""GameCraft — Local Game-Dev AI Agent with Visual-to-3D Spatial Grounding."""
 
 import json
 from pathlib import Path

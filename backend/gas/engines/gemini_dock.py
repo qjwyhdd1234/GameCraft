@@ -1,13 +1,13 @@
-"""True single-window native Chrome/Chromium host for Gemini Web inside Dreamcraft Studio.
+"""True single-window native Chrome/Chromium host for Gemini Web inside GameCraft.
 
 Instead of an embedded Electron container (which can trigger Google's strict
 ``bg3/boq-bard-web`` CSP restriction), this module embeds a genuine, unmodified
 Google Chrome ``--app`` window (or attaches the user's already-logged-in Gemini
-browser window) pixel-locked directly inside Dreamcraft Studio's left-pane slot:
+browser window) pixel-locked directly inside GameCraft's left-pane slot:
 
 - Single window & single taskbar icon (``GWLP_HWNDPARENT`` owner + ``WS_EX_TOOLWINDOW``)
 - Exact viewport cropping via ``SetWindowRgn`` (zero double titlebar / zero double shadow)
-- 60Hz lockstep tracking when dragging, resizing, maximizing, or minimizing Dreamcraft Studio
+- 60Hz lockstep tracking when dragging, resizing, maximizing, or minimizing GameCraft
 - Instant hide/restore when modals/popovers open or when switching to Unified Chat
 - Clean detach/restore on exit (never kills a user's pre-existing browser window)
 """
@@ -38,7 +38,7 @@ _STATE: dict[str, Any] = {
     "is_tabbed_browser": False,
     "url": DEFAULT_GEMINI_URL,
     "gemini_hwnd": 0,
-    "dreamcraft_hwnd": 0,
+    "gamecraft_hwnd": 0,
     "orig_style": 0,
     "orig_exstyle": 0,
     "orig_owner": 0,
@@ -52,7 +52,7 @@ _STATE: dict[str, Any] = {
     # Legacy side-by-side fallback (macOS / Linux)
     "docked": False,
     "ratio": 0.38,
-    "prev_dreamcraft_rect": None,
+    "prev_gamecraft_rect": None,
 }
 
 
@@ -107,7 +107,7 @@ def compute_split_rects(
     work_h: int,
     ratio: float = 0.38,
 ) -> tuple[tuple[int, int, int, int], tuple[int, int, int, int]]:
-    """Compute pixel-exact (left_gemini, right_dreamcraft) rectangles inside work area."""
+    """Compute pixel-exact (left_gemini, right_gamecraft) rectangles inside work area."""
     r = max(0.28, min(0.55, float(ratio or 0.38)))
     left_w = max(440, min(int(work_w * 0.55), int(round(work_w * r))))
     if work_w - left_w < 640:
@@ -339,7 +339,7 @@ if sys.platform == "win32":
                 return (li, ri, bi, ti)
         return (pl, pr, pb, None)
 
-    def _win32_find_dreamcraft_hwnd() -> int:
+    def _win32_find_gamecraft_hwnd() -> int:
         for hwnd, title, _cls in _win32_enum_windows(visible_only=False):
             if "GameCraft" in title or "Dreamcraft" in title or "造梦工坊" in title:
                 if _user32.IsWindow(hwnd):
@@ -444,9 +444,9 @@ if sys.platform == "win32":
             pass
 
     def _win32_position_embedded_locked() -> bool:
-        """Apply current slot CSS rect + Dreamcraft client origin to the embedded Chrome window."""
+        """Apply current slot CSS rect + GameCraft client origin to the embedded Chrome window."""
         chrome_hwnd = int(_STATE.get("gemini_hwnd") or 0)
-        dc_hwnd = int(_STATE.get("dreamcraft_hwnd") or 0) or _win32_find_dreamcraft_hwnd()
+        dc_hwnd = int(_STATE.get("gamecraft_hwnd") or 0) or _win32_find_gamecraft_hwnd()
         slot = _STATE.get("slot_css")
         if not chrome_hwnd or not _user32.IsWindow(chrome_hwnd):
             _STATE["embedded"] = False
@@ -455,9 +455,9 @@ if sys.platform == "win32":
             return False
         if not dc_hwnd or not _user32.IsWindow(dc_hwnd):
             return False
-        _STATE["dreamcraft_hwnd"] = dc_hwnd
+        _STATE["gamecraft_hwnd"] = dc_hwnd
 
-        # Hide immediately if user switched away, modal is open, or Dreamcraft is minimized/hidden
+        # Hide immediately if user switched away, modal is open, or GameCraft is minimized/hidden
         want_vis = (
             bool(_STATE.get("visible"))
             and bool(slot)
@@ -582,7 +582,7 @@ if sys.platform == "win32":
                     active_vis = bool(_STATE.get("visible"))
                     if active_vis:
                         _win32_position_embedded_locked()
-                # 60Hz when visible so dragging Dreamcraft titlebar moves Chrome in lockstep; 5Hz when hidden
+                # 60Hz when visible so dragging GameCraft titlebar moves Chrome in lockstep; 5Hz when hidden
                 ev.wait(0.016 if active_vis else 0.20)
 
         th = threading.Thread(target=_loop, daemon=True, name="GAS-GeminiEmbedSync")
@@ -1295,7 +1295,7 @@ def sync_embed_bounds(
     url: str = "",
     auto_launch: bool = False,
 ) -> dict[str, Any]:
-    """Pixel-lock the embedded genuine Chrome window onto Dreamcraft Studio's left-pane div."""
+    """Pixel-lock the embedded genuine Chrome window onto GameCraft's left-pane div."""
     if sys.platform == "darwin" and _MAC_COCOA_OK and _mac_cocoa_loop_active():
         target_url = (url or "").strip() or str(_MAC_STATE.get("url") or DEFAULT_GEMINI_URL)
         if not target_url.startswith("https://"):
@@ -1326,9 +1326,9 @@ def sync_embed_bounds(
             _STATE["last_applied_screen"] = None
             return {"ok": True, **embed_status()}
 
-        dc_hwnd = _win32_find_dreamcraft_hwnd()
+        dc_hwnd = _win32_find_gamecraft_hwnd()
         if dc_hwnd:
-            _STATE["dreamcraft_hwnd"] = dc_hwnd
+            _STATE["gamecraft_hwnd"] = dc_hwnd
 
         _STATE["slot_css"] = (float(x), float(y), float(width), float(height), float(dpr or 1.0))
 
@@ -1395,8 +1395,8 @@ def attach_existing_gemini_window(
             else:
                 _user32.PostMessageW(cur_hwnd, _WM_CLOSE, 0, 0)
 
-        dc_hwnd = _win32_find_dreamcraft_hwnd()
-        _STATE["dreamcraft_hwnd"] = dc_hwnd
+        dc_hwnd = _win32_find_gamecraft_hwnd()
+        _STATE["gamecraft_hwnd"] = dc_hwnd
         _STATE["gemini_hwnd"] = cand_hwnd
         _STATE["attached_existing"] = True
         _STATE["is_tabbed_browser"] = is_tabbed
@@ -1445,7 +1445,7 @@ def detach_gemini_embed(*, close_spawned: bool = True) -> dict[str, Any]:
 
 
 def shutdown_gemini_embed() -> None:
-    """Safe teardown on Dreamcraft Studio exit: restore attached browser, close spawned --app."""
+    """Safe teardown on GameCraft exit: restore attached browser, close spawned --app."""
     try:
         detach_gemini_embed(close_spawned=True)
     except Exception:
@@ -1591,7 +1591,7 @@ def open_and_dock_gemini(url: str = "", ratio: float = 0.38) -> dict[str, Any]:
             launched_new = True
             time.sleep(0.95)
 
-        # Snap Chrome Gemini left + Dreamcraft right inside macOS visible screen work area
+        # Snap Chrome Gemini left + GameCraft right inside macOS visible screen work area
         snap_as = f'''
         tell application "Finder" to set dBounds to bounds of window of desktop
         set sx to item 1 of dBounds

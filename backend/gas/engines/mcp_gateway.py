@@ -1,6 +1,6 @@
-"""Native Dreamcraft Studio Built-In MCP Gateway, Cloudflared Tunnel Manager, and Gemini Web Sync Engine.
+"""Native GameCraft Built-In MCP Gateway, Cloudflared Tunnel Manager, and Gemini Web Sync Engine.
 
-Replaces standalone Gemini-Bridge completely by exposing Dreamcraft Studio's native tools
+Replaces standalone Gemini-Bridge completely by exposing GameCraft's native tools
 (Roblox Studio bridge, multi-angle sector orbit, Blender, Forma, SAM spatial context,
 live parameter tuning, checkpoints, and shared session memory) on an ISOLATED loopback
 port (default 127.0.0.1:47891) so the main UI/admin API (47890) is NEVER exposed to
@@ -65,34 +65,34 @@ _GOOGLE_OAUTH_HOSTS = {
     "oauth-redirect-test.googleusercontent.com",
 }
 _MUTATING_MCP_TOOLS = {
-    "dreamcraft_write_file",
-    "dreamcraft_edit_file",
-    "dreamcraft_run_command",
-    "dreamcraft_execute_luau",
-    "dreamcraft_studio_save",
-    "dreamcraft_open_cloud_upload_asset",
-    "dreamcraft_open_cloud_invoke",
-    "dreamcraft_insert_asset",
-    "dreamcraft_blender_run",
-    "dreamcraft_forma_run",
-    "dreamcraft_live_tune_patch",
-    "dreamcraft_checkpoint_create",
-    "dreamcraft_workbench_action",
+    "gamecraft_write_file",
+    "gamecraft_edit_file",
+    "gamecraft_run_command",
+    "gamecraft_execute_luau",
+    "gamecraft_studio_save",
+    "gamecraft_open_cloud_upload_asset",
+    "gamecraft_open_cloud_invoke",
+    "gamecraft_insert_asset",
+    "gamecraft_blender_run",
+    "gamecraft_forma_run",
+    "gamecraft_live_tune_patch",
+    "gamecraft_checkpoint_create",
+    "gamecraft_workbench_action",
 }
 _IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp"}
-_GEMINI_DL_NAME_RE = re.compile(r"(gemini[_ -]?generated|imagen|unnamed|whisk|dreamcraft|^image(?: \(\d+\))?\.(?:png|jpe?g|webp)$)", re.IGNORECASE)
+_GEMINI_DL_NAME_RE = re.compile(r"(gemini[_ -]?generated|imagen|unnamed|whisk|gamecraft|dreamcraft|^image(?: \(\d+\))?\.(?:png|jpe?g|webp)$)", re.IGNORECASE)
 
 MCP_SERVER_INSTRUCTIONS = (
     "You are connected directly to **GameCraft** running on the user's computer. "
-    "ALWAYS start a new or resumed task by calling `dreamcraft_get_session_brief` to read the active game project root, "
+    "ALWAYS start a new or resumed task by calling `gamecraft_get_session_brief` to read the active game project root, "
     "recent unified-chat memory & progress summary, build checklist, latest SAM pixel-contour picks with 3D world coordinates, "
     "and discovered reference concept art. "
-    "Use `dreamcraft_list_files` / `dreamcraft_read_file` / `dreamcraft_search_files` / `dreamcraft_write_file` / `dreamcraft_edit_file` "
-    "for local project files; use `dreamcraft_studio_capture`, `dreamcraft_studio_capture_multi_angle`, "
-    "`dreamcraft_studio_isolate_inspect`, `dreamcraft_execute_luau`, and `dreamcraft_playtest_verify` for Roblox Studio; "
-    "use `dreamcraft_blender_run`, `dreamcraft_forma_run`, and `dreamcraft_mesh_qa` for 3D assets; "
-    "use `dreamcraft_live_tune_scan` / `dreamcraft_live_tune_patch` for gameplay parameter tuning; "
-    "and call `dreamcraft_sync_progress` after finishing a meaningful milestone so the shared timeline & memory stay synced "
+    "Use `gamecraft_list_files` / `gamecraft_read_file` / `gamecraft_search_files` / `gamecraft_write_file` / `gamecraft_edit_file` "
+    "for local project files; use `gamecraft_studio_capture`, `gamecraft_studio_capture_multi_angle`, "
+    "`gamecraft_studio_isolate_inspect`, `gamecraft_execute_luau`, and `gamecraft_playtest_verify` for Roblox Studio; "
+    "use `gamecraft_blender_run`, `gamecraft_forma_run`, and `gamecraft_mesh_qa` for 3D assets; "
+    "use `gamecraft_live_tune_scan` / `gamecraft_live_tune_patch` for gameplay parameter tuning; "
+    "and call `gamecraft_sync_progress` after finishing a meaningful milestone so the shared timeline & memory stay synced "
     "with the user's GameCraft workspace. "
     "Note: If you need to inspect a captured screenshot visually and MCP image blocks are not rendered in your client, "
     "ask the user to click '发给 Gemini 网页' in the right-hand GameCraft Canvas."
@@ -292,7 +292,7 @@ def _terminate_cloudflared_pid(pid: int) -> None:
 class CloudflaredManager:
     """Manages a Cloudflare Quick or Named Tunnel forwarding ONLY to the isolated MCP port.
 
-    Runs ``cloudflared`` detached with file-backed logging so closing & reopening Dreamcraft Studio
+    Runs ``cloudflared`` detached with file-backed logging so closing & reopening GameCraft
     keeps the EXACT same ``trycloudflare.com`` URL and Gemini MCP connection alive with zero re-pairing.
     """
 
@@ -641,9 +641,9 @@ class CloudflaredManager:
 
 MCP_TOOL_SPECS: list[dict[str, Any]] = [
     {
-        "name": "dreamcraft_get_session_brief",
+        "name": "gamecraft_get_session_brief",
         "description": (
-            "Read the active Dreamcraft Studio project root, recent unified-chat memory & work summary, "
+            "Read the active GameCraft project root, recent unified-chat memory & work summary, "
             "build checklist, latest SAM pixel-contour picks (with 3D world coords and part paths), "
             "4-tier reference concept art, and Roblox Studio connection status. Call this FIRST when starting or continuing work."
         ),
@@ -656,7 +656,7 @@ MCP_TOOL_SPECS: list[dict[str, Any]] = [
         },
     },
     {
-        "name": "dreamcraft_list_files",
+        "name": "gamecraft_list_files",
         "description": "List files and subdirectories inside the active game project directory.",
         "inputSchema": {
             "type": "object",
@@ -667,7 +667,7 @@ MCP_TOOL_SPECS: list[dict[str, Any]] = [
         },
     },
     {
-        "name": "dreamcraft_read_file",
+        "name": "gamecraft_read_file",
         "description": "Read a text/code/config file inside the active project with line ranges.",
         "inputSchema": {
             "type": "object",
@@ -680,7 +680,7 @@ MCP_TOOL_SPECS: list[dict[str, Any]] = [
         },
     },
     {
-        "name": "dreamcraft_search_files",
+        "name": "gamecraft_search_files",
         "description": "Search text or regex across source files in the active project.",
         "inputSchema": {
             "type": "object",
@@ -692,7 +692,7 @@ MCP_TOOL_SPECS: list[dict[str, Any]] = [
         },
     },
     {
-        "name": "dreamcraft_write_file",
+        "name": "gamecraft_write_file",
         "description": "Create or overwrite a file inside the active project directory.",
         "inputSchema": {
             "type": "object",
@@ -704,7 +704,7 @@ MCP_TOOL_SPECS: list[dict[str, Any]] = [
         },
     },
     {
-        "name": "dreamcraft_edit_file",
+        "name": "gamecraft_edit_file",
         "description": "Targeted search-and-replace edit on an existing file inside the active project.",
         "inputSchema": {
             "type": "object",
@@ -718,7 +718,7 @@ MCP_TOOL_SPECS: list[dict[str, Any]] = [
         },
     },
     {
-        "name": "dreamcraft_run_command",
+        "name": "gamecraft_run_command",
         "description": "Run a shell command inside the active project directory (bounded timeout).",
         "inputSchema": {
             "type": "object",
@@ -730,13 +730,13 @@ MCP_TOOL_SPECS: list[dict[str, Any]] = [
         },
     },
     {
-        "name": "dreamcraft_studio_status",
+        "name": "gamecraft_studio_status",
         "description": "Check connected Roblox Studio instances and current Edit/Play state.",
         "inputSchema": {"type": "object", "properties": {}},
     },
     {
-        "name": "dreamcraft_studio_capture",
-        "description": "Capture a live Roblox Studio viewport screenshot and sync it onto the Dreamcraft Canvas.",
+        "name": "gamecraft_studio_capture",
+        "description": "Capture a live Roblox Studio viewport screenshot and sync it onto the GameCraft Canvas.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -746,7 +746,7 @@ MCP_TOOL_SPECS: list[dict[str, Any]] = [
         },
     },
     {
-        "name": "dreamcraft_studio_capture_multi_angle",
+        "name": "gamecraft_studio_capture_multi_angle",
         "description": "Capture synchronized multi-angle (4-view orbit) screenshots around a full sector or target model in Roblox Studio and sync all views onto the Canvas.",
         "inputSchema": {
             "type": "object",
@@ -758,7 +758,7 @@ MCP_TOOL_SPECS: list[dict[str, Any]] = [
         },
     },
     {
-        "name": "dreamcraft_studio_isolate_inspect",
+        "name": "gamecraft_studio_isolate_inspect",
         "description": "Isolate a single model in Roblox Studio on a clean neutral stage and render a 4-view inspection sheet.",
         "inputSchema": {
             "type": "object",
@@ -769,7 +769,7 @@ MCP_TOOL_SPECS: list[dict[str, Any]] = [
         },
     },
     {
-        "name": "dreamcraft_execute_luau",
+        "name": "gamecraft_execute_luau",
         "description": "Execute Luau directly in the live connected Roblox Studio session (read or modify scene).",
         "inputSchema": {
             "type": "object",
@@ -781,7 +781,7 @@ MCP_TOOL_SPECS: list[dict[str, Any]] = [
         },
     },
     {
-        "name": "dreamcraft_playtest_verify",
+        "name": "gamecraft_playtest_verify",
         "description": "Boot live Roblox Studio Playtest (Server+Client), run probes, capture frames, check console errors, and sync results to Canvas.",
         "inputSchema": {
             "type": "object",
@@ -793,12 +793,12 @@ MCP_TOOL_SPECS: list[dict[str, Any]] = [
         },
     },
     {
-        "name": "dreamcraft_studio_save",
+        "name": "gamecraft_studio_save",
         "description": "Save the open Roblox Studio place file cleanly.",
         "inputSchema": {"type": "object", "properties": {}},
     },
     {
-        "name": "dreamcraft_open_cloud_upload_asset",
+        "name": "gamecraft_open_cloud_upload_asset",
         "description": (
             "Upload a local 3D model (.glb/.fbx/.rbxm), image, or audio file to Roblox Open Cloud via Studio MCP "
             "(zero API key needed) and optionally insert it directly into the live Roblox Studio scene."
@@ -819,7 +819,7 @@ MCP_TOOL_SPECS: list[dict[str, Any]] = [
         },
     },
     {
-        "name": "dreamcraft_open_cloud_invoke",
+        "name": "gamecraft_open_cloud_invoke",
         "description": (
             "Invoke any Roblox Open Cloud REST endpoint through Studio MCP "
             "(zero API key needed; Studio manages permissions)."
@@ -838,7 +838,7 @@ MCP_TOOL_SPECS: list[dict[str, Any]] = [
         },
     },
     {
-        "name": "dreamcraft_search_asset",
+        "name": "gamecraft_search_asset",
         "description": "Search Roblox user/group/universe inventory or Creator Store assets.",
         "inputSchema": {
             "type": "object",
@@ -850,7 +850,7 @@ MCP_TOOL_SPECS: list[dict[str, Any]] = [
         },
     },
     {
-        "name": "dreamcraft_insert_asset",
+        "name": "gamecraft_insert_asset",
         "description": "Insert an existing Roblox asset by asset_id into the open Roblox Studio scene.",
         "inputSchema": {
             "type": "object",
@@ -865,7 +865,7 @@ MCP_TOOL_SPECS: list[dict[str, Any]] = [
         },
     },
     {
-        "name": "dreamcraft_blender_run",
+        "name": "gamecraft_blender_run",
         "description": "Execute a headless Blender 5.2 Python script in the active project and hot-reload updated 3D models on Canvas.",
         "inputSchema": {
             "type": "object",
@@ -877,7 +877,7 @@ MCP_TOOL_SPECS: list[dict[str, Any]] = [
         },
     },
     {
-        "name": "dreamcraft_forma_run",
+        "name": "gamecraft_forma_run",
         "description": "Run a Forma/Sculta parametric 3D CAD script (.sculta/.json) to build watertight hard-surface meshes.",
         "inputSchema": {
             "type": "object",
@@ -890,7 +890,7 @@ MCP_TOOL_SPECS: list[dict[str, Any]] = [
         },
     },
     {
-        "name": "dreamcraft_mesh_qa",
+        "name": "gamecraft_mesh_qa",
         "description": "Run pre-import QA audit (triangle budget, watertightness, materials, UV/textures) on a project 3D model.",
         "inputSchema": {
             "type": "object",
@@ -901,12 +901,12 @@ MCP_TOOL_SPECS: list[dict[str, Any]] = [
         },
     },
     {
-        "name": "dreamcraft_live_tune_scan",
+        "name": "gamecraft_live_tune_scan",
         "description": "Scan tunable gameplay numeric/boolean/color parameters across Luau config files in the project.",
         "inputSchema": {"type": "object", "properties": {}},
     },
     {
-        "name": "dreamcraft_live_tune_patch",
+        "name": "gamecraft_live_tune_patch",
         "description": "Surgically patch a single tunable gameplay parameter in a Luau config file (preserving formatting and comments).",
         "inputSchema": {
             "type": "object",
@@ -921,7 +921,7 @@ MCP_TOOL_SPECS: list[dict[str, Any]] = [
         },
     },
     {
-        "name": "dreamcraft_checkpoint_create",
+        "name": "gamecraft_checkpoint_create",
         "description": "Create a one-click rollback checkpoint (code + optional Studio save) before risky edits.",
         "inputSchema": {
             "type": "object",
@@ -932,9 +932,9 @@ MCP_TOOL_SPECS: list[dict[str, Any]] = [
         },
     },
     {
-        "name": "dreamcraft_sync_progress",
+        "name": "gamecraft_sync_progress",
         "description": (
-            "Write a milestone summary from Gemini Web directly into Dreamcraft Studio's shared session timeline, "
+            "Write a milestone summary from Gemini Web directly into GameCraft's shared session timeline, "
             "project memory, and optional build step status so switching back to unified chat stays 100% continuous."
         ),
         "inputSchema": {
@@ -948,7 +948,7 @@ MCP_TOOL_SPECS: list[dict[str, Any]] = [
         },
     },
     {
-        "name": "dreamcraft_discover_capabilities",
+        "name": "gamecraft_discover_capabilities",
         "description": (
             "Dynamically inspect GameCraft's registered tools, active engine capabilities, live Studio connection state, "
             "all 51 official Skill clusters, limitations, and safety guardrails."
@@ -962,7 +962,7 @@ MCP_TOOL_SPECS: list[dict[str, Any]] = [
         },
     },
     {
-        "name": "dreamcraft_world_state",
+        "name": "gamecraft_world_state",
         "description": (
             "Read the unified world-state snapshot separating live engine facts, computed instance/mount/draft state, "
             "and protection constraints (read-only)."
@@ -975,7 +975,7 @@ MCP_TOOL_SPECS: list[dict[str, Any]] = [
         },
     },
     {
-        "name": "dreamcraft_skills_catalog",
+        "name": "gamecraft_skills_catalog",
         "description": (
             "Browse, search, or lazy-read GameCraft's 51 official development Skills (read-only)."
         ),
@@ -992,7 +992,7 @@ MCP_TOOL_SPECS: list[dict[str, Any]] = [
         },
     },
     {
-        "name": "dreamcraft_workbench_action",
+        "name": "gamecraft_workbench_action",
         "description": (
             "Execute a GameCraft workbench tool (`map_editor_action`, `asset_workbench_action`, `vfx_workbench_action`, "
             "or `creation_flow_action`) through the same backend contracts used by the UI and local Agent."
@@ -1019,26 +1019,26 @@ MCP_TOOL_SPECS: list[dict[str, Any]] = [
 # Explicit MCP 2025-03-26 ToolAnnotations so clients (e.g. Gemini Web) know read-only
 # inspection/capture tools are safe to run without destructive-action confirmation modals.
 _READONLY_MCP_TOOLS = {
-    "dreamcraft_get_session_brief",
-    "dreamcraft_list_files",
-    "dreamcraft_read_file",
-    "dreamcraft_search_files",
-    "dreamcraft_studio_status",
-    "dreamcraft_studio_capture",
-    "dreamcraft_studio_capture_multi_angle",
-    "dreamcraft_studio_isolate_inspect",
-    "dreamcraft_mesh_qa",
-    "dreamcraft_live_tune_scan",
-    "dreamcraft_search_asset",
-    "dreamcraft_discover_capabilities",
-    "dreamcraft_world_state",
-    "dreamcraft_skills_catalog",
+    "gamecraft_get_session_brief",
+    "gamecraft_list_files",
+    "gamecraft_read_file",
+    "gamecraft_search_files",
+    "gamecraft_studio_status",
+    "gamecraft_studio_capture",
+    "gamecraft_studio_capture_multi_angle",
+    "gamecraft_studio_isolate_inspect",
+    "gamecraft_mesh_qa",
+    "gamecraft_live_tune_scan",
+    "gamecraft_search_asset",
+    "gamecraft_discover_capabilities",
+    "gamecraft_world_state",
+    "gamecraft_skills_catalog",
 }
 _NON_DESTRUCTIVE_MCP_TOOLS = {
-    "dreamcraft_studio_save",
-    "dreamcraft_checkpoint_create",
-    "dreamcraft_sync_progress",
-    "dreamcraft_playtest_verify",
+    "gamecraft_studio_save",
+    "gamecraft_checkpoint_create",
+    "gamecraft_sync_progress",
+    "gamecraft_playtest_verify",
 }
 for _spec in MCP_TOOL_SPECS:
     _tname = str(_spec.get("name") or "")
@@ -1053,7 +1053,7 @@ for _spec in MCP_TOOL_SPECS:
         _spec["annotations"] = {
             "readOnlyHint": False,
             "destructiveHint": False,
-            "idempotentHint": _tname == "dreamcraft_studio_save",
+            "idempotentHint": _tname == "gamecraft_studio_save",
             "openWorldHint": False,
         }
     else:
@@ -1078,7 +1078,7 @@ def build_session_handoff_brief(
     pick_ids: list[str] | None = None,
     extra_note: str = "",
 ) -> dict[str, Any]:
-    """Build a crisp, token-efficient handoff brief + primary image path to send from Dreamcraft to Gemini Web."""
+    """Build a crisp, token-efficient handoff brief + primary image path to send from GameCraft to Gemini Web."""
     from ..agent.feature_builder import load_builds
 
     sess = db.get_session(session_id) if session_id else None
@@ -1165,7 +1165,7 @@ def build_session_handoff_brief(
         parts.append(f"【当前参考效果图】`{disc['primaryRel']}`")
     if extra_note.strip():
         parts.append(f"【本轮补充指令】{extra_note.strip()}")
-    parts.append("（如需读取最新场景/文件或直接修改，请直接调用 GameCraft 内置 MCP 工具，首步可调 `dreamcraft_get_session_brief`。）")
+    parts.append("（如需读取最新场景/文件或直接修改，请直接调用 GameCraft 内置 MCP 工具，首步可调 `gamecraft_get_session_brief`。）")
 
     return {
         "ok": True,
@@ -1504,7 +1504,7 @@ async def ingest_gemini_web_image(
 # Main Built-In MCP Gateway Service
 # ---------------------------------------------------------------------------
 
-class DreamcraftMcpGateway:
+class GameCraftMcpGateway:
     """Isolated loopback Streamable HTTP MCP server + Cloudflared tunnel + live shared-session sync."""
 
     def __init__(
@@ -2472,8 +2472,8 @@ class DreamcraftMcpGateway:
                 "result": {
                     "resources": [
                         {
-                            "uri": "dreamcraft://session/brief",
-                            "name": "Active Dreamcraft Session Brief",
+                            "uri": "gamecraft://session/brief",
+                            "name": "Active GameCraft Session Brief",
                             "mimeType": "text/markdown",
                         }
                     ]
@@ -2481,7 +2481,7 @@ class DreamcraftMcpGateway:
             }
         if method == "resources/read":
             uri = str(params.get("uri") or "")
-            if uri == "dreamcraft://session/brief":
+            if uri in ("gamecraft://session/brief", "dreamcraft://session/brief"):
                 brief = build_session_handoff_brief(self.db, self.config_store, session_id=self._active_session_id)
                 return {
                     "jsonrpc": "2.0",
@@ -2501,12 +2501,15 @@ class DreamcraftMcpGateway:
         return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"Method not found: {method}"}}
 
     # -----------------------------------------------------------------------
-    # Tool Execution -> Real Dreamcraft Engine + Live Canvas Broadcast
+    # Tool Execution -> Real GameCraft Engine + Live Canvas Broadcast
     # -----------------------------------------------------------------------
 
     async def _execute_mcp_tool(self, req_id: Any, tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
         from ..agent.tools import LocalToolExecutor, _is_mutating_luau, _safe_project_path
 
+        # Normalize before lookup, approval checks, dispatch and activity logging.
+        if tool_name.startswith("dreamcraft_"):
+            tool_name = "gamecraft_" + tool_name.removeprefix("dreamcraft_")
         known = {t["name"] for t in MCP_TOOL_SPECS}
         if tool_name not in known:
             return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": f"Unknown tool: {tool_name}"}}
@@ -2535,9 +2538,9 @@ class DreamcraftMcpGateway:
         }
         perm_mode = str(self._cfg().get("permissionMode") or "confirm_write")
         needs_confirm = tool_name in _MUTATING_MCP_TOOLS
-        if tool_name == "dreamcraft_execute_luau" and not _is_mutating_luau(str(args.get("script") or "")):
+        if tool_name == "gamecraft_execute_luau" and not _is_mutating_luau(str(args.get("script") or "")):
             needs_confirm = False
-        elif tool_name == "dreamcraft_workbench_action":
+        elif tool_name == "gamecraft_workbench_action":
             wb_args = args.get("args") if isinstance(args.get("args"), dict) else {}
             wb_action = str(wb_args.get("action") or "").strip().lower()
             if wb_action in _WB_READONLY_ACTIONS:
@@ -2591,21 +2594,21 @@ class DreamcraftMcpGateway:
         touched_files: list[str] = []
 
         try:
-            if tool_name == "dreamcraft_get_session_brief":
+            if tool_name == "gamecraft_get_session_brief":
                 brief = build_session_handoff_brief(self.db, self.config_store, session_id=sid, project_id=pid)
                 studios = await self.studio_bridge.list_studios(poll_attempts=1, poll_delay=0.1)
                 brief["studioConnected"] = bool(studios)
                 brief["studioCount"] = len(studios)
                 out_obj = brief
                 summary = f"同步项目上下文（Studio {'已连' if studios else '未连'}）"
-            elif tool_name == "dreamcraft_list_files":
+            elif tool_name == "gamecraft_list_files":
                 rel_d = str(args.get("rel_dir") or args.get("path") or ".")
                 out_obj = await executor.execute("list_files", {"path": rel_d})
                 summary = f"列目录 {rel_d}"
-            elif tool_name == "dreamcraft_read_file":
+            elif tool_name == "gamecraft_read_file":
                 out_obj = await executor.execute("read_file", args)
                 summary = f"读取 {args.get('path')}"
-            elif tool_name == "dreamcraft_search_files":
+            elif tool_name == "gamecraft_search_files":
                 q = str(args.get("query") or "").strip()
                 base_d = _safe_project_path(root, str(args.get("rel_dir") or "."))
                 matches: list[dict[str, Any]] = []
@@ -2642,11 +2645,11 @@ class DreamcraftMcpGateway:
                                         break
                 out_obj = {"ok": True, "query": q, "matchCount": len(matches), "matches": matches}
                 summary = f"搜索 `{q}`（命中 {len(matches)} 处）"
-            elif tool_name == "dreamcraft_write_file":
+            elif tool_name == "gamecraft_write_file":
                 out_obj = await executor.execute("write_file", args)
                 touched_files.append(str(args.get("path") or ""))
                 summary = f"写入 {args.get('path')}"
-            elif tool_name == "dreamcraft_edit_file":
+            elif tool_name == "gamecraft_edit_file":
                 target_txt = str(args.get("old_text") if "old_text" in args else args.get("target") or "")
                 repl_txt = str(args.get("new_text") if "new_text" in args else args.get("replacement") or "")
                 if bool(args.get("replace_all", False)):
@@ -2667,7 +2670,7 @@ class DreamcraftMcpGateway:
                     )
                 touched_files.append(str(args.get("path") or ""))
                 summary = f"编辑 {args.get('path')}"
-            elif tool_name == "dreamcraft_run_command":
+            elif tool_name == "gamecraft_run_command":
                 cmd_str = str(args.get("command") or "").strip()
                 t_sec = max(5, min(180, int(args.get("timeout_sec") or 60)))
                 if not cmd_str:
@@ -2698,11 +2701,11 @@ class DreamcraftMcpGateway:
 
                     out_obj = await asyncio.to_thread(_run_cmd_sync)
                 summary = f"执行命令 `{cmd_str[:50]}`"
-            elif tool_name == "dreamcraft_studio_status":
+            elif tool_name == "gamecraft_studio_status":
                 studios = await self.studio_bridge.list_studios(poll_attempts=2, poll_delay=0.2)
                 out_obj = {"connected": bool(studios), "studios": studios}
                 summary = f"Studio 状态：{len(studios)} 个连接"
-            elif tool_name == "dreamcraft_studio_capture":
+            elif tool_name == "gamecraft_studio_capture":
                 out_obj = await executor.execute(
                     "studio_capture_snapshot",
                     {
@@ -2712,7 +2715,7 @@ class DreamcraftMcpGateway:
                     },
                 )
                 summary = f"抓取实机快照 ({args.get('camera_preset') or 'current'})"
-            elif tool_name == "dreamcraft_studio_capture_multi_angle":
+            elif tool_name == "gamecraft_studio_capture_multi_angle":
                 out_obj = await executor.execute(
                     "studio_capture_snapshot",
                     {
@@ -2723,37 +2726,37 @@ class DreamcraftMcpGateway:
                     },
                 )
                 summary = f"多视角实机环拍 ({args.get('target_path') or '全板块'})"
-            elif tool_name == "dreamcraft_studio_isolate_inspect":
+            elif tool_name == "gamecraft_studio_isolate_inspect":
                 out_obj = await executor.execute("studio_isolate_render_model", args)
                 summary = f"单模型隔离四视图 ({args.get('target_path') or args.get('query') or ''})"
-            elif tool_name == "dreamcraft_execute_luau":
+            elif tool_name == "gamecraft_execute_luau":
                 out_obj = await executor.execute("studio_execute_luau", args)
                 summary = "执行 Studio Luau" + ("（场景修改）" if executor.studio_mutated else "（只读查询）")
-            elif tool_name == "dreamcraft_playtest_verify":
+            elif tool_name == "gamecraft_playtest_verify":
                 out_obj = await executor.execute("studio_verify_gameplay", args)
                 summary = f"Playtest 验证 ({args.get('test_goal') or '默认'})"
-            elif tool_name == "dreamcraft_studio_save":
+            elif tool_name == "gamecraft_studio_save":
                 out_obj = await executor.execute("studio_save_place", args)
                 summary = "保存 Roblox Studio 场景"
-            elif tool_name == "dreamcraft_open_cloud_upload_asset":
+            elif tool_name == "gamecraft_open_cloud_upload_asset":
                 out_obj = await executor.execute("roblox_open_cloud_upload_asset", args)
                 summary = f"Open Cloud 上传资产 ({args.get('display_name') or args.get('path') or ''})"
-            elif tool_name == "dreamcraft_open_cloud_invoke":
+            elif tool_name == "gamecraft_open_cloud_invoke":
                 out_obj = await executor.execute("roblox_open_cloud_invoke", args)
                 summary = f"Open Cloud {str(args.get('method') or 'GET').upper()} {args.get('endpoint') or ''}"
-            elif tool_name == "dreamcraft_search_asset":
+            elif tool_name == "gamecraft_search_asset":
                 out_obj = await executor.execute("roblox_search_asset", args)
                 summary = f"检索 Roblox 资产 ({args.get('query') or args.get('asset_type') or 'all'})"
-            elif tool_name == "dreamcraft_insert_asset":
+            elif tool_name == "gamecraft_insert_asset":
                 out_obj = await executor.execute("roblox_insert_asset", args)
                 summary = f"插入 Roblox 资产 ({args.get('asset_name') or args.get('asset_id') or ''})"
-            elif tool_name == "dreamcraft_blender_run":
+            elif tool_name == "gamecraft_blender_run":
                 b_args = dict(args)
                 if "inline_code" in b_args and "code" not in b_args:
                     b_args["code"] = b_args.pop("inline_code")
                 out_obj = await executor.execute("blender_run", b_args)
                 summary = f"运行 Blender ({args.get('script_path') or 'inline'})"
-            elif tool_name == "dreamcraft_forma_run":
+            elif tool_name == "gamecraft_forma_run":
                 sp_arg = str(args.get("script_path") or "").strip()
                 code_str = str(args.get("code") or "")
                 if sp_arg and not code_str:
@@ -2767,13 +2770,13 @@ class DreamcraftMcpGateway:
                     },
                 )
                 summary = f"运行 Forma ({sp_arg or 'inline'})"
-            elif tool_name == "dreamcraft_mesh_qa":
+            elif tool_name == "gamecraft_mesh_qa":
                 out_obj = await executor.execute("qa_check_model", args)
                 summary = f"3D 模型安检 ({args.get('path')})"
-            elif tool_name == "dreamcraft_live_tune_scan":
+            elif tool_name == "gamecraft_live_tune_scan":
                 out_obj = await asyncio.to_thread(scan_project_configs, root)
                 summary = f"扫描可调玩法参数 ({len(out_obj) if isinstance(out_obj, list) else 0} 文件)"
-            elif tool_name == "dreamcraft_live_tune_patch":
+            elif tool_name == "gamecraft_live_tune_patch":
                 out_obj = await asyncio.to_thread(
                     patch_luau_config_param,
                     root,
@@ -2785,7 +2788,7 @@ class DreamcraftMcpGateway:
                 )
                 touched_files.append(str(args["file"]))
                 summary = f"微调参数 {args['key']} = {args['value']}"
-            elif tool_name == "dreamcraft_checkpoint_create":
+            elif tool_name == "gamecraft_checkpoint_create":
                 if self.checkpoint_mgr is None:
                     raise RuntimeError("Checkpoint manager unavailable")
                 out_obj = await self.checkpoint_mgr.create(
@@ -2796,13 +2799,13 @@ class DreamcraftMcpGateway:
                     save_studio=bool(args.get("save_studio", False)),
                 )
                 summary = f"创建存档点 {out_obj.get('id', '')}"
-            elif tool_name == "dreamcraft_sync_progress":
+            elif tool_name == "gamecraft_sync_progress":
                 s_txt = str(args.get("summary") or "").strip()
                 mfiles = [str(x) for x in (args.get("modified_files") or []) if x]
                 touched_files.extend(mfiles)
                 summary = s_txt[:180] or "同步阶段进度"
                 out_obj = {"ok": True, "synced": True, "summary": summary}
-            elif tool_name == "dreamcraft_discover_capabilities":
+            elif tool_name == "gamecraft_discover_capabilities":
                 from ..agent.tools import build_capability_manifest
                 studios = await self.studio_bridge.list_studios(poll_attempts=1, poll_delay=0.05)
                 out_obj = build_capability_manifest(
@@ -2814,7 +2817,7 @@ class DreamcraftMcpGateway:
                     allow_studio=True,
                 )
                 summary = f"能力清单（{out_obj['toolCount']} 工具 / {out_obj['availableSkills']} Skill）"
-            elif tool_name == "dreamcraft_skills_catalog":
+            elif tool_name == "gamecraft_skills_catalog":
                 from ..agent.knowledge import list_skills_catalog, load_skill_section, search_skills
                 smode = str(args.get("mode") or "catalog").strip().lower()
                 scluster = str(args.get("cluster") or "").strip()
@@ -2829,7 +2832,7 @@ class DreamcraftMcpGateway:
                 else:
                     out_obj = list_skills_catalog(cluster=scluster, query=squery, limit=int(args.get("limit") or 51))
                     summary = f"浏览 Skill 目录（{out_obj.get('total', 0)} 项）"
-            elif tool_name == "dreamcraft_world_state":
+            elif tool_name == "gamecraft_world_state":
                 from ..agent.creator_workbench_tools import execute_creator_workbench_tool
                 eff_pid = str(args.get("project_id") or pid or "").strip()
                 out_obj = await execute_creator_workbench_tool(
@@ -2839,7 +2842,7 @@ class DreamcraftMcpGateway:
                     studio_bridge=self.studio_bridge,
                 )
                 summary = f"读取统一世界状态（{eff_pid or 'default'}）"
-            elif tool_name == "dreamcraft_workbench_action":
+            elif tool_name == "gamecraft_workbench_action":
                 from ..agent.creator_workbench_tools import execute_creator_workbench_tool
                 allowed_wb = {
                     "map_editor_action",
@@ -2876,7 +2879,7 @@ class DreamcraftMcpGateway:
                 await self._emit({"type": "snapshot_created", "projectId": pid, "sessionId": sid, "snapshot": snap})
 
             # Hot-reload 3D model viewer if Blender/Forma exported a mesh
-            if tool_name in ("dreamcraft_blender_run", "dreamcraft_forma_run") and isinstance(out_obj, dict):
+            if tool_name in ("gamecraft_blender_run", "gamecraft_forma_run") and isinstance(out_obj, dict):
                 mpath = str(out_obj.get("modelPath") or out_obj.get("outMesh") or args.get("out_mesh") or "")
                 if mpath:
                     await self._emit({"type": "model_updated", "projectId": pid, "sessionId": sid, "modelPath": mpath})
@@ -2911,13 +2914,13 @@ class DreamcraftMcpGateway:
         await self._emit({"type": "mcp_tool_end", **rec, "projectId": pid, "sessionId": sid})
 
         # Reflow meaningful actions (mutating, captures, sync_progress, playtest, 3D builds) into unified timeline!
-        if tool_name != "dreamcraft_get_session_brief" and (
+        if tool_name != "gamecraft_get_session_brief" and (
             tool_name in _MUTATING_MCP_TOOLS
-            or tool_name in ("dreamcraft_sync_progress", "dreamcraft_studio_capture", "dreamcraft_studio_capture_multi_angle", "dreamcraft_studio_isolate_inspect", "dreamcraft_playtest_verify")
+            or tool_name in ("gamecraft_sync_progress", "gamecraft_studio_capture", "gamecraft_studio_capture_multi_angle", "gamecraft_studio_isolate_inspect", "gamecraft_playtest_verify")
             or bool(created_snap_id)
         ):
             self._schedule_reflow(rec)
-            if tool_name == "dreamcraft_sync_progress":
+            if tool_name == "gamecraft_sync_progress":
                 await self._flush_reflow_now()
 
         text_payload = json.dumps(out_obj, ensure_ascii=False, default=str)
@@ -2931,3 +2934,7 @@ class DreamcraftMcpGateway:
                 "content": [{"type": "text", "text": text_payload}],
             },
         }
+
+
+# Import compatibility for existing integrations.
+DreamcraftMcpGateway = GameCraftMcpGateway

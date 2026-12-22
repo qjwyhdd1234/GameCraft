@@ -35,7 +35,7 @@ def probe():
                           speed=speed["resolved"], parsedOp=(spec or {}).get("op")))
 
     events = {}
-    for detail in ('dreamcraft execute-luau --code "return 2+2"', 'echo dreamcraft scene-patch',
+    for detail in ('gamecraft execute-luau --code "return 2+2"', 'echo gamecraft scene-patch',
                    'cat sample.luau', 'echo snapshot'):
         flags = detect_cli_mutations([dict(tool="command_execution", ok=True, detail=detail)], "")
         events[detail] = sorted(key for key, value in flags.items() if value)
@@ -64,5 +64,5 @@ def probe():
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="gc-audit-") as scratch:
-        os.environ.update(HOME=scratch, DREAMCRAFT_DATA_DIR=str(Path(scratch) / "data"))
+        os.environ.update(HOME=scratch, GAMECRAFT_DATA_DIR=str(Path(scratch) / "data"))
         print(json.dumps(probe(), ensure_ascii=False, indent=2))

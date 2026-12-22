@@ -11,7 +11,7 @@ Plus Section 06 base skill invariants (51 official skill IDs, example IDs, recal
 
 Safety:
 - Always uses disposable tempfile.TemporaryDirectory() for app/project/DB/state files.
-- Never touches %LOCALAPPDATA%\\GameAgentStudio or real Roblox Studio instances.
+- Never touches %LOCALAPPDATA%\\GameCraft or real Roblox Studio instances.
 - Leaves NO_PROXY intact (uses httpx/TestClient safely without mutating env).
 """
 from __future__ import annotations

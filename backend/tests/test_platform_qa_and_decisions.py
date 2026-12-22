@@ -325,7 +325,7 @@ class TestPlatformQaAndDecisions(unittest.TestCase):
     def test_decision_card_tool_and_text_extractor(self) -> None:
         raw = (
             "我已经分析完两个地形布局方案，请拍板：\n\n"
-            "```dreamcraft-choice\n"
+            "```gamecraft-choice\n"
             "{\n"
             '  "question": "中心广场采用哪种光照氛围？",\n'
             '  "recap": "已完成白模布局与地面贴合",\n'
@@ -339,7 +339,7 @@ class TestPlatformQaAndDecisions(unittest.TestCase):
         )
         cleaned, card = extract_decision_card(raw)
         self.assertIsNotNone(card)
-        self.assertNotIn("dreamcraft-choice", cleaned)
+        self.assertNotIn("gamecraft-choice", cleaned)
         assert card is not None
         self.assertEqual(card["stepLabel"], "美术拍板 1/2")
         self.assertEqual(len(card["options"]), 2)

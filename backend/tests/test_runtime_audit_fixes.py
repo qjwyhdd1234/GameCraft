@@ -73,9 +73,9 @@ class TestRuntimeAuditFixes(unittest.TestCase):
         self.assertIn("return _payload", sg)
         self.assertIn("return _payload", sp)
         self.assertIn("return _payload", ga)
-        self.assertNotIn('print("DREAMCRAFT_SCENE_GRAPH:', sg)
-        self.assertNotIn('print("DREAMCRAFT_SCENE_PATCH:', sp)
-        self.assertNotIn('print("DREAMCRAFT_GEOM_ASSERT:', ga)
+        self.assertNotIn('print("GAMECRAFT_SCENE_GRAPH:', sg)
+        self.assertNotIn('print("GAMECRAFT_SCENE_PATCH:', sp)
+        self.assertNotIn('print("GAMECRAFT_GEOM_ASSERT:', ga)
 
     def test_2_proxy_format_network_error_no_proxy_does_not_crash(self) -> None:
         exc = httpx.ConnectError("Connection refused")
@@ -321,7 +321,7 @@ class TestRuntimeAuditFixes(unittest.TestCase):
                 raise OperationCancelledError("操作已手动停止")
 
             client = TestClient(app)
-            resp = client.get("/api/_test_cancel_raise", headers={"X-Dreamcraft-Op-Id": "op_test_499"})
+            resp = client.get("/api/_test_cancel_raise", headers={"X-GameCraft-Op-Id": "op_test_499"})
             self.assertEqual(resp.status_code, 499)
             self.assertTrue(resp.json()["cancelled"])
 

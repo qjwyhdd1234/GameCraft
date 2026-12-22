@@ -165,7 +165,7 @@ async def install_luau_tools(tools: list[str] | None = None) -> dict[str, Any]:
 
     installed: list[str] = []
     failed: list[dict[str, str]] = []
-    headers = {"Accept": "application/vnd.github+json", "User-Agent": "DreamcraftStudio/1.0"}
+    headers = {"Accept": "application/vnd.github+json", "User-Agent": "GameCraft/1.0"}
 
     async with create_async_http_client(timeout=60.0) as client:
         for name in to_install:

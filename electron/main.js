@@ -18,7 +18,7 @@ const http = require("http");
 const os = require("os");
 const path = require("path");
 
-const BACKEND_PORT = Number(process.env.DREAMCRAFT_PORT || 47890);
+const BACKEND_PORT = Number(process.env.GAMECRAFT_PORT || process.env.DREAMCRAFT_PORT || 47890);
 const BACKEND_URL = `http://127.0.0.1:${BACKEND_PORT}`;
 const DEFAULT_GEMINI_URL = "https://gemini.google.com/app";
 const IMAGE_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp"]);
@@ -28,11 +28,15 @@ if (process.platform === "win32") {
   app.commandLine.appendSwitch("disable-gpu-sandbox");
 }
 
-const LOG_DIR = process.platform === "win32"
-  ? path.join(process.env.LOCALAPPDATA || os.homedir(), "GameAgentStudio")
+const dataBase = process.platform === "win32"
+  ? process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local")
   : process.platform === "darwin"
-  ? path.join(os.homedir(), "Library", "Application Support", "GameAgentStudio")
-  : path.join(os.homedir(), ".local", "share", "GameAgentStudio");
+  ? path.join(os.homedir(), "Library", "Application Support")
+  : process.env.XDG_DATA_HOME || path.join(os.homedir(), ".local", "share");
+const primary = path.join(dataBase, "GameCraft");
+const legacy = path.join(dataBase, "GameAgentStudio");
+const dataRoot = fs.existsSync(path.join(primary, "config.json")) || !fs.existsSync(legacy) ? primary : legacy;
+const LOG_DIR = process.env.GAMECRAFT_DATA_DIR || process.env.DREAMCRAFT_DATA_DIR || process.env.GAME_AGENT_STUDIO_DATA_DIR || dataRoot;
 const SHELL_LOG = path.join(LOG_DIR, "electron_shell.log");
 try {
   fs.mkdirSync(LOG_DIR, { recursive: true });
@@ -126,20 +130,21 @@ async function isBackendHealthy() {
 }
 
 function findBackendCommand() {
-  const repoRoot = process.env.DREAMCRAFT_REPO_ROOT
-    ? path.resolve(process.env.DREAMCRAFT_REPO_ROOT)
+  const configuredRoot = process.env.GAMECRAFT_REPO_ROOT || process.env.DREAMCRAFT_REPO_ROOT;
+  const repoRoot = configuredRoot
+    ? path.resolve(configuredRoot)
     : path.resolve(__dirname, "..");
   if (process.platform === "win32") {
-    const localApp = process.env.LOCALAPPDATA || "";
-    const installedGcExe = localApp ? path.join(localApp, "GameAgentStudio", "app", "GameCraft.exe") : "";
+    const localApp = dataRoot;
+    const installedGcExe = localApp ? path.join(localApp, "app", "GameCraft.exe") : "";
     if (installedGcExe && fs.existsSync(installedGcExe)) {
       return { cmd: installedGcExe, args: ["--server-only", "--port", String(BACKEND_PORT)], cwd: path.dirname(installedGcExe) };
     }
-    const installedExe = localApp ? path.join(localApp, "GameAgentStudio", "app", "造梦工坊.exe") : "";
+    const installedExe = localApp ? path.join(localApp, "app", "造梦工坊.exe") : "";
     if (installedExe && fs.existsSync(installedExe)) {
       return { cmd: installedExe, args: ["--server-only", "--port", String(BACKEND_PORT)], cwd: path.dirname(installedExe) };
     }
-    const venvPy = localApp ? path.join(localApp, "GameAgentStudio", "venv", "Scripts", "python.exe") : "";
+    const venvPy = localApp ? path.join(localApp, "venv", "Scripts", "python.exe") : "";
     const entry = path.join(repoRoot, "gamecraft_entry.py");
     if (venvPy && fs.existsSync(venvPy) && fs.existsSync(entry)) {
       return { cmd: venvPy, args: [entry, "--server-only", "--port", String(BACKEND_PORT)], cwd: repoRoot };
@@ -158,7 +163,7 @@ function findBackendCommand() {
   // macOS / Linux
   const entry = path.join(repoRoot, "gamecraft_entry.py");
   const macVenv = path.join(repoRoot, ".venv-mac", "bin", "python");
-  const localVenv = path.join(os.homedir(), "Library", "Application Support", "GameAgentStudio", "venv", "bin", "python");
+  const localVenv = path.join(dataRoot, "venv", "bin", "python");
   const pyCmd = fs.existsSync(macVenv) ? macVenv : fs.existsSync(localVenv) ? localVenv : "python3";
   return { cmd: pyCmd, args: [entry, "--server-only", "--port", String(BACKEND_PORT)], cwd: repoRoot };
 }
@@ -200,13 +205,13 @@ async function ensureBackendRunning() {
     }
     await new Promise((r) => setTimeout(r, 300));
   }
-  throw new Error("Timed out waiting for Dreamcraft Studio backend on port " + BACKEND_PORT);
+  throw new Error("Timed out waiting for GameCraft backend on port " + BACKEND_PORT);
 }
 
 function buildCleanChromeUA(rawUa) {
   return String(rawUa || "")
     .replace(/\s*Electron\/[\d.]+/gi, "")
-    .replace(/\s*dreamcraft-studio-electron\/[\d.]+/gi, "")
+    .replace(/\s*gamecraft-electron\/[\d.]+/gi, "")
     .trim();
 }
 
@@ -249,7 +254,7 @@ function buildCleanSecChUa() {
 
 function setupGeminiSessionHandlers() {
   const gSess = session.fromPartition("persist:gemini-web");
-  const dlDir = path.join(os.tmpdir(), "dreamcraft-gemini-dl");
+  const dlDir = path.join(os.tmpdir(), "gamecraft-gemini-dl");
   fs.mkdirSync(dlDir, { recursive: true });
 
   // Strip Electron branding from Client Hints (Sec-CH-UA) & User-Agent so Google/Gemini Web behaves identically to Chrome
@@ -425,7 +430,7 @@ function ensureGeminiView() {
     logShell(`Gemini renderer gone: ${JSON.stringify(details || {})}`);
   });
 
-  // Native right-click menu on Gemini Web: 1-click ingest generated image directly onto Dreamcraft Canvas!
+  // Native right-click menu on Gemini Web: 1-click ingest generated image directly onto GameCraft Canvas!
   geminiView.webContents.on("context-menu", (_event, params) => {
     const items = [];
     if (params.mediaType === "image" && params.srcURL) {
@@ -506,8 +511,9 @@ function layoutMainView() {
 let appTray = null;
 
 function resolveAssetFile(names) {
-  const repoRoot = process.env.DREAMCRAFT_REPO_ROOT
-    ? path.resolve(process.env.DREAMCRAFT_REPO_ROOT)
+  const configuredRoot = process.env.GAMECRAFT_REPO_ROOT || process.env.DREAMCRAFT_REPO_ROOT;
+  const repoRoot = configuredRoot
+    ? path.resolve(configuredRoot)
     : path.resolve(__dirname, "..");
   for (const name of names) {
     const p1 = path.join(__dirname, name);
@@ -856,7 +862,7 @@ app.whenReady().then(async () => {
     logShell("Main window created and URL loaded");
   } catch (err) {
     logShell("Startup failed: " + (err && err.stack ? err.stack : String(err)));
-    console.error("[Dreamcraft Electron] Startup failed:", err);
+    console.error("[GameCraft Electron] Startup failed:", err);
     app.quit();
   }
 });

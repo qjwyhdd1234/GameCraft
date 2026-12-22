@@ -42,7 +42,7 @@ using System.Drawing;
 using System.Drawing.Imaging;
 using System.Runtime.InteropServices;
 
-public static class DreamcraftUiaWin32 {
+public static class GameCraftUiaWin32 {
     [StructLayout(LayoutKind.Sequential)]
     public struct RECT { public int Left, Top, Right, Bottom; }
 
@@ -100,8 +100,8 @@ function Handle-Request($req) {
     if ($op -eq "list_apps") {
         $items = @()
         foreach ($p in (Get-Process | Where-Object { $_.MainWindowHandle -ne 0 -and $_.MainWindowTitle -ne "" -and $_.Id -ne $excludePid })) {
-            $r = New-Object DreamcraftUiaWin32+RECT
-            [DreamcraftUiaWin32]::GetWindowRect($p.MainWindowHandle, [ref]$r) | Out-Null
+            $r = New-Object GameCraftUiaWin32+RECT
+            [GameCraftUiaWin32]::GetWindowRect($p.MainWindowHandle, [ref]$r) | Out-Null
             $w = [Math]::Max(0, $r.Right - $r.Left)
             $h = [Math]::Max(0, $r.Bottom - $r.Top)
             if ($w -lt 80 -or $h -lt 50) { continue }
@@ -125,7 +125,7 @@ function Handle-Request($req) {
         $outPath = [string]$req.outPath
         $dir = Split-Path -Parent $outPath
         if ($dir -and -not (Test-Path $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
-        $ok = [DreamcraftUiaWin32]::CaptureWindowPng($proc.MainWindowHandle, $outPath)
+        $ok = [GameCraftUiaWin32]::CaptureWindowPng($proc.MainWindowHandle, $outPath)
         return @{ ok = $ok; pid = $proc.Id; processName = $proc.ProcessName; title = $proc.MainWindowTitle; path = $outPath }
     }
 
@@ -209,11 +209,11 @@ function Handle-Request($req) {
         }
         $rect = $el.Current.BoundingRectangle
         if (-not [double]::IsInfinity($rect.Left) -and $rect.Width -gt 0 -and $rect.Height -gt 0) {
-            [DreamcraftUiaWin32]::SetForegroundWindow($proc.MainWindowHandle) | Out-Null
+            [GameCraftUiaWin32]::SetForegroundWindow($proc.MainWindowHandle) | Out-Null
             Start-Sleep -Milliseconds 90
             $cx = [int]($rect.Left + $rect.Width / 2)
             $cy = [int]($rect.Top + $rect.Height / 2)
-            [DreamcraftUiaWin32]::LeftClick($cx, $cy)
+            [GameCraftUiaWin32]::LeftClick($cx, $cy)
             return @{ ok = $true; method = "MouseClick"; index = $elIdx; point = @($cx, $cy); name = $el.Current.Name }
         }
         return @{ ok = $false; error = "Element $elIdx has no clickable bounds or invoke pattern." }

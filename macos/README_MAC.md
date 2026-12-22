@@ -31,7 +31,7 @@ brew install python@3.12
 
 ## macOS 专属适配清单
 
-- **数据目录**：`~/Library/Application Support/GameAgentStudio`
+- **数据目录**：`~/Library/Application Support/GameCraft`
 - **轮廓识别加速**：`onnxruntime` 自动优先 `CoreMLExecutionProvider`（Apple Neural Engine / GPU），离线加载随包权重。
 - **原生窗口体验**：保留 macOS 原生标题栏与红绿灯控制，支持 `⌘K` / `⌘B` / `⌘\` / `⌘N` 快捷键，自动跟随系统浅色/深色外观。
 - **工具链自动发现**：自动补齐 `/opt/homebrew/bin`、`~/.local/bin` PATH，自动探测 `/Applications/RobloxStudio.app`、`/Applications/Blender.app`、`sculta-3d`、`agy`、`codex`、`claude` 与 `CC Switch` 数据库。

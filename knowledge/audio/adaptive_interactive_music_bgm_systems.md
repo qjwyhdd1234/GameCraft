@@ -1,4 +1,4 @@
-# 造梦工坊 · 自适应动态配乐、垂直分层与水平无缝切段（Adaptive Interactive Music & BGM Systems）
+# GameCraft · 自适应动态配乐、垂直分层与水平无缝切段（Adaptive Interactive Music & BGM Systems）
 
 > 适用场景：探索/潜行/紧张/战斗/Boss 态无缝动态音乐切换、垂直多轨分茎（Vertical Layering）、水平节拍量化切段（Horizontal Re-sequencing）、等功率交叉淡化（Equal-Power Crossfade）与 Roblox `AudioPlayer` 采样级同步调度。
 

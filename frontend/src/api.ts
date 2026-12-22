@@ -148,7 +148,7 @@ async function req<T>(url: string, init?: RequestInit & { opId?: string; timeout
   const token = getLocalAuthToken();
   const headers: Record<string, string> = {
     ...(rest.body !== undefined ? { "Content-Type": "application/json" } : {}),
-    ...(opId ? { "X-Dreamcraft-Op-Id": opId } : {}),
+    ...(opId ? { "X-GameCraft-Op-Id": opId } : {}),
     ...(token ? { "X-GameCraft-Token": token } : {}),
     ...((rest.headers as Record<string, string>) || {}),
   };

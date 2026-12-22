@@ -22,7 +22,7 @@ import {
   POINTER_DROP_CHAT_EVENT,
   readNativeCanvasDrag,
   setActiveDragItem,
-  type DreamcraftDragItem,
+  type GameCraftDragItem,
 } from "../dragBridge";
 import type { McpGatewayStatus, Session } from "../types";
 
@@ -37,7 +37,7 @@ interface Props {
   lastStagedText: string;
   onSwitchToUnified: () => void;
   onExpandRight?: () => void;
-  onDropItemToGemini?: (item: DreamcraftDragItem) => void;
+  onDropItemToGemini?: (item: GameCraftDragItem) => void;
   onSyncTextToGemini: () => void;
   onCopyLastText: () => void;
   onOpenMcpPopover: () => void;
@@ -87,18 +87,18 @@ export const GeminiWebPane: React.FC<Props> = ({
   const [busy, setBusy] = useState(false);
   const [ingestBusy, setIngestBusy] = useState(false);
   const [errorMsg, setErrorMsg] = useState("");
-  const [dragReadyItem, setDragReadyItem] = useState<DreamcraftDragItem | null>(null);
+  const [dragReadyItem, setDragReadyItem] = useState<GameCraftDragItem | null>(null);
   const [dragOver, setDragOver] = useState(false);
 
   // Temporarily park native Chrome HWND whenever the user drags a Canvas/Filmstrip image so WebView2 catches the drop!
   useEffect(() => {
     const onActive = (e: Event) => {
-      const item = (e as CustomEvent<DreamcraftDragItem | null>).detail || null;
+      const item = (e as CustomEvent<GameCraftDragItem | null>).detail || null;
       setDragReadyItem(item);
       if (!item) setDragOver(false);
     };
     const onPtrDrag = (e: Event) => {
-      const item = (e as CustomEvent<DreamcraftDragItem | null>).detail || null;
+      const item = (e as CustomEvent<GameCraftDragItem | null>).detail || null;
       if (item) {
         setDragReadyItem(item);
         setDragOver(true);
@@ -107,7 +107,7 @@ export const GeminiWebPane: React.FC<Props> = ({
       }
     };
     const onPtrDrop = (e: Event) => {
-      const item = (e as CustomEvent<DreamcraftDragItem>).detail;
+      const item = (e as CustomEvent<GameCraftDragItem>).detail;
       setDragReadyItem(null);
       setDragOver(false);
       if (item && dropCbRef.current) {
@@ -220,7 +220,7 @@ export const GeminiWebPane: React.FC<Props> = ({
 
   // Initial status probe + automatic single-window embed on mount
   useEffect(() => {
-    window.dreamcraftShell?.setGeminiBounds({ visible: false, x: 0, y: 0, width: 0, height: 0 });
+    window.gamecraftShell?.setGeminiBounds({ visible: false, x: 0, y: 0, width: 0, height: 0 });
     let cancelled = false;
     (async () => {
       try {

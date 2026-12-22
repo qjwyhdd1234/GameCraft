@@ -22,15 +22,9 @@ def consume_bootstrap(state_path: Path, state: dict[str, Any]) -> bool:
 
 
 def _default_app_data_dir() -> Path:
-    env = os.environ.get("DREAMCRAFT_DATA_DIR") or os.environ.get("GAMECRAFT_DATA_DIR") or os.environ.get("GAME_AGENT_STUDIO_DATA_DIR")
-    if env:
-        return Path(env).expanduser()
-    if sys.platform == "win32":
-        local = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
-        return Path(local) / "GameAgentStudio"
-    if sys.platform == "darwin":
-        return Path.home() / "Library" / "Application Support" / "GameAgentStudio"
-    return Path.home() / ".local" / "share" / "GameAgentStudio"
+    from .data_paths import configured_data_dir, desktop_data_dir
+
+    return configured_data_dir() or desktop_data_dir()
 
 
 def _sha256_file(path: Path) -> str:

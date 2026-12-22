@@ -810,7 +810,7 @@ export const ToolchainTab: React.FC<{
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
               <div style={{ minWidth: 0 }}>
                 <div className="setting-row-title" style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                  <span>DreamcraftCompanion.lua</span>
+                  <span>GameCraftCompanion.lua</span>
                   <span className={`model-badge-mini ${companionSt?.installed ? "on" : ""}`}>
                     {companionSt?.installed
                       ? `已安装 v${companionSt.installedVersion || companionSt.latestVersion}`

@@ -1,6 +1,6 @@
 """Unified backend operation registry for real manual cancellation across all APIs.
 
-Any FastAPI request carrying `X-Dreamcraft-Op-Id: <id>` is tracked automatically.
+Any FastAPI request carrying `X-GameCraft-Op-Id: <id>` is tracked automatically.
 When the user clicks Stop in the UI:
 1. Frontend aborts the `fetch()` via `AbortController` AND fires `POST /api/ops/{id}/cancel`.
 2. `OperationRegistry.cancel(id)` sets the cooperative `cancel_event`, terminates any
@@ -42,7 +42,7 @@ class _OpEntry:
 
 
 _CURRENT_OP: contextvars.ContextVar[_OpEntry | None] = contextvars.ContextVar(
-    "dreamcraft_current_op", default=None
+    "gamecraft_current_op", default=None
 )
 
 

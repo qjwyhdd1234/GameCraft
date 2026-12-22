@@ -20,7 +20,7 @@ import {
 } from "lucide-react";
 import { canUndoReceipt, chatResult, type ChatResult } from "./runtimeChat";
 import { api, CancelableOp, getAuthHeaders, isAbortError, withWsAuthToken } from "./api";
-import type { DreamcraftDragItem } from "./dragBridge";
+import type { GameCraftDragItem } from "./dragBridge";
 const BoardCanvasPane = lazy(() => import("./components/BoardCanvasPane").then((m) => ({ default: m.BoardCanvasPane })));
 const BuildsDrawer = lazy(() => import("./components/BuildsDrawer").then((m) => ({ default: m.BuildsDrawer })));
 import { ChatPane } from "./components/ChatPane";
@@ -301,7 +301,7 @@ export default function App() {
   }, [creatorTab]);
   const [showSplash, setShowSplash] = useState(true);
   const [showOnboarding, setShowOnboarding] = useState(() => {
-    try { return !localStorage.getItem("mycraft_onboarding_done_v1"); }
+    try { return !(localStorage.getItem("gamecraft_onboarding_done_v1") ?? localStorage.getItem("mycraft_onboarding_done_v1")); }
     catch { return false; }
   });
   const [splashKey, setSplashKey] = useState(0);
@@ -573,7 +573,7 @@ export default function App() {
 
   // Electron single-window shell hooks: 1:1 Gemini URL binding + image auto-ingest toast
   useEffect(() => {
-    const shell = window.dreamcraftShell;
+    const shell = window.gamecraftShell;
     if (!shell?.isElectron) return;
     const unsubUrl = shell.onGeminiUrlChanged((url) => {
       if (!/^https:\/\/gemini\.google\.com\/app\/[A-Za-z0-9_-]{6,}/.test(url)) return;
@@ -869,7 +869,7 @@ export default function App() {
       }
       if (a === "ui.onboarding_finish") {
         window.dispatchEvent(new CustomEvent("gamecraft:onboarding-cmd", { detail: { cmd: "finish" } }));
-        try { localStorage.setItem("mycraft_onboarding_done_v1", "1"); } catch {}
+        try { localStorage.setItem("gamecraft_onboarding_done_v1", "1"); } catch {}
         window.setTimeout(() => setShowOnboarding(false), 320);
         return { ok: true };
       }
@@ -940,7 +940,7 @@ export default function App() {
     }
   };
 
-  const handleDropCanvasItemToGemini = (item: DreamcraftDragItem) => {
+  const handleDropCanvasItemToGemini = (item: GameCraftDragItem) => {
     if (!item) return;
     if (item.snapshotId) {
       void handleSendToGeminiWeb({
@@ -1900,7 +1900,7 @@ export default function App() {
     try {
       const resp = await fetch("/api/chat/turn", {
         method: "POST",
-        headers: getAuthHeaders({ "Content-Type": "application/json", "X-Dreamcraft-Op-Id": opId! }),
+        headers: getAuthHeaders({ "Content-Type": "application/json", "X-GameCraft-Op-Id": opId! }),
         signal, body: JSON.stringify(payload),
       });
       const result: ChatResult = await resp.json().catch(() => ({}));
@@ -2415,7 +2415,7 @@ export default function App() {
     showToast("引用快照失败，请重新抓取实机画面");
   };
 
-  const handleDropCanvasItem = async (item: DreamcraftDragItem) => {
+  const handleDropCanvasItem = async (item: GameCraftDragItem) => {
     if (!item) return;
     if (item.kind === "snapshot" && item.snapshotId) {
       try {
@@ -4080,7 +4080,7 @@ export default function App() {
           onFinish={() => {
             setShowSplash(false);
             try {
-              if (!localStorage.getItem("mycraft_onboarding_done_v1")) {
+              if (!(localStorage.getItem("gamecraft_onboarding_done_v1") ?? localStorage.getItem("mycraft_onboarding_done_v1"))) {
                 setShowOnboarding(true);
               }
             } catch {}

@@ -1,4 +1,4 @@
-"""Lightweight open-source Roblox Studio companion plugin (DreamcraftCompanion.lua).
+"""Lightweight open-source Roblox Studio companion plugin (GameCraftCompanion.lua).
 
 Bridges the 3 primitives official StudioMCP.exe does not expose natively:
 1. Human-Edit Yield Heartbeat: detects active human mouse/selection/camera edits in Studio
@@ -18,7 +18,7 @@ import time
 from typing import Any
 
 COMPANION_VERSION = "1.0.0"
-COMPANION_FILENAME = "DreamcraftCompanion.lua"
+COMPANION_FILENAME = "GameCraftCompanion.lua"
 
 _HUMAN_ACTIVITY_LOCK = threading.Lock()
 _HUMAN_ACTIVITY_STATE: dict[str, Any] = {
@@ -65,7 +65,7 @@ def get_human_activity_status(active_window_sec: float = 4.0) -> dict[str, Any]:
 
 def resolve_roblox_plugins_dir() -> Path:
     """Return the local Roblox Studio user Plugins directory on Windows or macOS."""
-    override = os.environ.get("DREAMCRAFT_ROBLOX_PLUGINS_DIR")
+    override = os.environ.get("GAMECRAFT_ROBLOX_PLUGINS_DIR") or os.environ.get("DREAMCRAFT_ROBLOX_PLUGINS_DIR")
     if override:
         return Path(override).expanduser()
     if sys.platform == "win32":
@@ -79,7 +79,7 @@ def resolve_roblox_plugins_dir() -> Path:
 def build_companion_plugin_source(server_port: int = 47890) -> str:
     """Return transparent, open-source single-file Roblox Studio plugin code."""
     return f"""--!strict
--- DreamcraftCompanion.lua (Open-Source Companion Plugin for GameCraft)
+-- GameCraftCompanion.lua (Open-Source Companion Plugin for GameCraft)
 -- Version: {COMPANION_VERSION}
 -- Purpose:
 --   1. Human-Edit Yield Heartbeat (marks non-AI Selection/ChangeHistory activity so AI yields politely)
@@ -98,23 +98,23 @@ end
 
 local PLUGIN_VERSION = "{COMPANION_VERSION}"
 local HEARTBEAT_URL = "http://127.0.0.1:{int(server_port)}/api/studio/companion/heartbeat"
-local OVERLAY_NAME = "__DreamcraftSafeAreaGuide__"
+local OVERLAY_NAME = "__GameCraftSafeAreaGuide__"
 
 local toolbar = plugin:CreateToolbar("GameCraft")
 local btnYield = toolbar:CreateButton(
-    "DreamcraftYield",
+    "GameCraftYield",
     "手操礼让：你在 Studio 手动拖拽或编辑时，自动通知 GameCraft AI 礼让避免抢鼠标",
     "rbxassetid://4458901886",
     "手操礼让: 开"
 )
 local btnGuide = toolbar:CreateButton(
-    "DreamcraftMobileGuide",
+    "GameCraftMobileGuide",
     "在视口叠加不落盘的手机安全区/刘海参考线（循环切换：关 -> 横屏手机 -> 竖屏手机 -> 平板）",
     "rbxassetid://4458901886",
     "手机安全区"
 )
 local btnMpInfo = toolbar:CreateButton(
-    "DreamcraftMpHint",
+    "GameCraftMpHint",
     "在输出窗口打印当前 StarterGui 与公开 Remote 数量，便于多人与多屏体检",
     "rbxassetid://4458901886",
     "多屏/联机速览"
@@ -131,9 +131,9 @@ local function reportHumanActivity(actionName: string)
     lastPingAt = now
 
     pcall(function()
-        workspace:SetAttribute("__DreamcraftPluginVersion", PLUGIN_VERSION)
-        workspace:SetAttribute("__DreamcraftUserActiveAt", os.time())
-        workspace:SetAttribute("__DreamcraftUserAction", actionName)
+        workspace:SetAttribute("__GameCraftPluginVersion", PLUGIN_VERSION)
+        workspace:SetAttribute("__GameCraftUserActiveAt", os.time())
+        workspace:SetAttribute("__GameCraftUserAction", actionName)
     end)
 
     task.spawn(function()
@@ -154,15 +154,15 @@ local function reportHumanActivity(actionName: string)
 end
 
 pcall(function()
-    workspace:SetAttribute("__DreamcraftPluginVersion", PLUGIN_VERSION)
-    workspace:SetAttribute("__DreamcraftYieldEnabled", true)
+    workspace:SetAttribute("__GameCraftPluginVersion", PLUGIN_VERSION)
+    workspace:SetAttribute("__GameCraftYieldEnabled", true)
 end)
 
 btnYield.Click:Connect(function()
     yieldEnabled = not yieldEnabled
     btnYield:SetActive(yieldEnabled)
     pcall(function()
-        workspace:SetAttribute("__DreamcraftYieldEnabled", yieldEnabled)
+        workspace:SetAttribute("__GameCraftYieldEnabled", yieldEnabled)
     end)
     print("[GameCraft] 手操礼让已" .. (yieldEnabled and "开启" or "关闭"))
 end)
@@ -174,7 +174,7 @@ end)
 pcall(function()
     ChangeHistoryService.OnWaypoint:Connect(function(waypointName)
         local w = tostring(waypointName or "")
-        if string.find(w, "Dreamcraft", 1, true) or string.find(w, "GAS", 1, true) then
+        if string.find(w, "GameCraft", 1, true) or string.find(w, "GAS", 1, true) then
             return
         end
         reportHumanActivity("waypoint:" .. string.sub(w, 1, 24))
@@ -267,9 +267,16 @@ end)
 """
 
 
+def _companion_path(plugins_dir: Path) -> Path:
+    # Update an existing plugin in place so Studio never loads two copies.
+    path = plugins_dir / COMPANION_FILENAME
+    legacy = plugins_dir / "DreamcraftCompanion.lua"
+    return legacy if not path.exists() and legacy.is_file() else path
+
+
 def get_companion_status(server_port: int = 47890) -> dict[str, Any]:
     plugins_dir = resolve_roblox_plugins_dir()
-    plugin_path = plugins_dir / COMPANION_FILENAME
+    plugin_path = _companion_path(plugins_dir)
     installed = plugin_path.is_file()
     installed_ver = ""
     if installed:
@@ -297,7 +304,7 @@ def get_companion_status(server_port: int = 47890) -> dict[str, Any]:
 def install_companion_plugin(server_port: int = 47890) -> dict[str, Any]:
     plugins_dir = resolve_roblox_plugins_dir()
     plugins_dir.mkdir(parents=True, exist_ok=True)
-    plugin_path = plugins_dir / COMPANION_FILENAME
+    plugin_path = _companion_path(plugins_dir)
     src = build_companion_plugin_source(server_port)
     tmp = plugin_path.with_suffix(".lua.tmp")
     tmp.write_text(src, encoding="utf-8")
@@ -309,7 +316,7 @@ def install_companion_plugin(server_port: int = 47890) -> dict[str, Any]:
 
 def uninstall_companion_plugin(server_port: int = 47890) -> dict[str, Any]:
     plugins_dir = resolve_roblox_plugins_dir()
-    plugin_path = plugins_dir / COMPANION_FILENAME
+    plugin_path = _companion_path(plugins_dir)
     removed = False
     if plugin_path.is_file():
         plugin_path.unlink()

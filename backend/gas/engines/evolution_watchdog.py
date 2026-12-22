@@ -576,7 +576,7 @@ class EvolutionWatchdog:
 def resolve_evolution_source_root(fallback_root: Path, data_dir: Path, configured_root: str = "") -> Path:
     marker = Path(data_dir) / "evolution" / "source_root.txt"
     cands: list[Path] = []
-    for k in ("MYCRAFT_SOURCE_ROOT", "GAMECRAFT_SOURCE_ROOT"):
+    for k in ("GAMECRAFT_SOURCE_ROOT", "MYCRAFT_SOURCE_ROOT"):
         v = os.environ.get(k, "").strip()
         if v:
             cands.append(Path(v))
@@ -590,7 +590,7 @@ def resolve_evolution_source_root(fallback_root: Path, data_dir: Path, configure
                 cands.append(Path(saved))
         except Exception:
             pass
-    cands.append(Path.home() / "game-agent-studio")
+    cands.extend((Path.home() / "GameCraft", Path.home() / "game-agent-studio"))
     for cand in cands:
         try:
             rc = cand.resolve()

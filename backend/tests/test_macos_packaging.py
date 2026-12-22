@@ -46,22 +46,17 @@ class TestMacOSPackaging(unittest.TestCase):
         self.assertEqual(api.is_frameless(), sys.platform == "win32")
 
     def test_config_darwin_app_data_dir(self) -> None:
-        from gas.config import _resolve_app_data_dir
+        from gas.data_paths import desktop_data_dir
+        import tempfile
 
-        with mock.patch.object(sys, "platform", "darwin"):
-            import os
-
-            env_keys = ("DREAMCRAFT_DATA_DIR", "GAMECRAFT_DATA_DIR", "GAME_AGENT_STUDIO_DATA_DIR")
-            saved = {k: os.environ.pop(k, None) for k in env_keys}
-            try:
-                resolved = _resolve_app_data_dir()
-                self.assertTrue(
-                    str(resolved).replace("\\", "/").endswith("Library/Application Support/GameAgentStudio")
-                )
-            finally:
-                for k, v in saved.items():
-                    if v is not None:
-                        os.environ[k] = v
+        with tempfile.TemporaryDirectory() as home, mock.patch.object(sys, "platform", "darwin"), mock.patch.object(Path, "home", return_value=Path(home)):
+            base = Path(home) / "Library" / "Application Support"
+            self.assertEqual(desktop_data_dir(), base / "GameCraft")
+            (base / "GameAgentStudio").mkdir(parents=True)
+            self.assertEqual(desktop_data_dir(), base / "GameAgentStudio")
+            (base / "GameCraft").mkdir()
+            (base / "GameCraft" / "config.json").write_text("{}")
+            self.assertEqual(desktop_data_dir(), base / "GameCraft")
 
 
 if __name__ == "__main__":

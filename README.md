@@ -188,7 +188,7 @@ GameCraft 正在持续完善目标对象与项目身份核对、创意约束检�
 
 ### 本地数据与外部服务
 
-桌面端在本机运行。默认数据目录为 Windows 的 `%LOCALAPPDATA%\GameAgentStudio` 或 macOS 的 `~/Library/Application Support/GameAgentStudio`。其中可能包含配置、会话、日志和快照。
+桌面端在本机运行。默认数据目录为 Windows 的 `%LOCALAPPDATA%\GameCraft` 或 macOS 的 `~/Library/Application Support/GameCraft`。已有安装会沿用原数据目录，保留配置、会话、日志和快照。
 
 所选 CLI、模型 API、实时语音或云端资产服务可能接收提示词、项目片段、画面、音频或上传的文件。使用私有项目时先检查服务和授权设置。分享日志前移除密钥、令牌、个人路径与未公开素材。
 

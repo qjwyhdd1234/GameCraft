@@ -108,7 +108,9 @@ def build_bundle() -> Path:
             total_files += 1
 
         # Bundle pre-downloaded MobileSAM ONNX weights for 100% offline CoreML startup on M4!
-        local_models = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "GameAgentStudio" / "models" / "mobilesam"
+        local_models = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "GameCraft" / "models" / "mobilesam"
+        if not local_models.is_dir():
+            local_models = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "GameAgentStudio" / "models" / "mobilesam"
         if not local_models.is_dir():
             local_models = ROOT / "models" / "mobilesam"
         bundled_weights = 0

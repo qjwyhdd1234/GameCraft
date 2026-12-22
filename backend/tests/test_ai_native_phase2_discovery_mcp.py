@@ -14,7 +14,7 @@ from gas.agent.tools import LocalToolExecutor, build_capability_manifest
 from gas.app import create_app
 from gas.config import ConfigStore, get_local_auth_token
 from gas.db import StudioDB
-from gas.engines.mcp_gateway import DreamcraftMcpGateway
+from gas.engines.mcp_gateway import GameCraftMcpGateway
 from gas.engines.studio_bridge import StudioBridge
 
 
@@ -97,7 +97,7 @@ class TestPhase2CapabilityDiscoveryAndMcp(unittest.TestCase):
             db = StudioDB(root / "studio.sqlite3")
             sess = db.create_session("Game", title="MCP P2", provider="cli_agy")
 
-            gw = DreamcraftMcpGateway(
+            gw = GameCraftMcpGateway(
                 db=db,
                 config_store=cfg,
                 studio_bridge=_OfflineBridge(),
@@ -112,22 +112,22 @@ class TestPhase2CapabilityDiscoveryAndMcp(unittest.TestCase):
             by_name = {t["name"]: t for t in tools}
 
             for name in (
-                "dreamcraft_discover_capabilities",
-                "dreamcraft_world_state",
-                "dreamcraft_skills_catalog",
-                "dreamcraft_workbench_action",
+                "gamecraft_discover_capabilities",
+                "gamecraft_world_state",
+                "gamecraft_skills_catalog",
+                "gamecraft_workbench_action",
             ):
                 self.assertIn(name, by_name, f"missing MCP tool: {name}")
 
             # Ensure no subagent delegation tool exposed via MCP
-            for bad in ("spawn_worker", "delegate_subagent", "dreamcraft_spawn_worker"):
+            for bad in ("spawn_worker", "delegate_subagent", "gamecraft_spawn_worker"):
                 self.assertNotIn(bad, by_name)
 
             # Read-only annotations verified
-            for ro in ("dreamcraft_discover_capabilities", "dreamcraft_world_state", "dreamcraft_skills_catalog"):
+            for ro in ("gamecraft_discover_capabilities", "gamecraft_world_state", "gamecraft_skills_catalog"):
                 self.assertTrue(by_name[ro]["annotations"]["readOnlyHint"])
                 self.assertFalse(by_name[ro]["annotations"]["destructiveHint"])
-            self.assertFalse(by_name["dreamcraft_workbench_action"]["annotations"]["readOnlyHint"])
+            self.assertFalse(by_name["gamecraft_workbench_action"]["annotations"]["readOnlyHint"])
 
             # Read-only calls work even under confirm_write without blocking on approval
             r_cap = client.post(
@@ -136,7 +136,7 @@ class TestPhase2CapabilityDiscoveryAndMcp(unittest.TestCase):
                     "jsonrpc": "2.0",
                     "id": 2,
                     "method": "tools/call",
-                    "params": {"name": "dreamcraft_discover_capabilities", "arguments": {"query": "map"}},
+                    "params": {"name": "gamecraft_discover_capabilities", "arguments": {"query": "map"}},
                 },
             )
             self.assertFalse(r_cap.json()["result"]["isError"])
@@ -149,7 +149,7 @@ class TestPhase2CapabilityDiscoveryAndMcp(unittest.TestCase):
                     "jsonrpc": "2.0",
                     "id": 3,
                     "method": "tools/call",
-                    "params": {"name": "dreamcraft_skills_catalog", "arguments": {"mode": "search", "query": "给我做一辆车"}},
+                    "params": {"name": "gamecraft_skills_catalog", "arguments": {"mode": "search", "query": "给我做一辆车"}},
                 },
             )
             self.assertFalse(r_sk.json()["result"]["isError"])
@@ -164,7 +164,7 @@ class TestPhase2CapabilityDiscoveryAndMcp(unittest.TestCase):
                     "id": 4,
                     "method": "tools/call",
                     "params": {
-                        "name": "dreamcraft_workbench_action",
+                        "name": "gamecraft_workbench_action",
                         "arguments": {"tool": "asset_workbench_action", "args": {"action": "list_drafts"}},
                     },
                 },
@@ -186,7 +186,7 @@ class TestPhase2CapabilityDiscoveryAndMcp(unittest.TestCase):
                         "id": 5,
                         "method": "tools/call",
                         "params": {
-                            "name": "dreamcraft_workbench_action",
+                            "name": "gamecraft_workbench_action",
                             "arguments": {"tool": "asset_workbench_action", "args": {"action": "create_draft", "name": "Nope"}},
                         },
                     },

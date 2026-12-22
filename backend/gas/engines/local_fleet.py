@@ -1,4 +1,4 @@
-"""MyCraft Phase 1 — Local Model & CLI Execution Fleet Discovery + Authorization Governance."""
+"""GameCraft Phase 1 — Local Model & CLI Execution Fleet Discovery + Authorization Governance."""
 from __future__ import annotations
 
 import json, os, shutil, subprocess, time, urllib.request

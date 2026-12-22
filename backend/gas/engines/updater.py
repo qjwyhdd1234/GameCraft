@@ -248,7 +248,7 @@ def resolve_repo_url(configured_url: str = "") -> str:
 def _build_auth_headers(provider: str, token: str) -> dict[str, str]:
     headers = {
         "Accept": "application/json",
-        "User-Agent": f"DreamcraftStudio/{__version__}",
+        "User-Agent": f"GameCraft/{__version__}",
     }
     tok = (token or "").strip()
     if tok:
@@ -676,7 +676,7 @@ class UpdateManager:
                                 nxt = f"{pu.scheme}://{pu.netloc}{nxt}"
                             # Strip private auth tokens when redirected to third-party OSS/S3 CDN
                             if urlparse(nxt).netloc.lower() != origin_host:
-                                cur_headers = {"User-Agent": cur_headers.get("User-Agent", "DreamcraftStudio-Updater/1.0")}
+                                cur_headers = {"User-Agent": cur_headers.get("User-Agent", "GameCraft-Updater/1.0")}
                             cur_url = nxt
                             continue
                         if resp.status_code != 200:
@@ -847,7 +847,7 @@ class UpdateManager:
         elif apply_mode == "windows_zip" and sys.platform == "win32" and staged_dir is not None and staged_dir.is_dir():
             exe_path = Path(sys.executable).resolve()
             install_dir = exe_path.parent
-            # Locate root containing GameCraft.exe / 造梦工坊.exe inside staged zip; refuse to overwrite binary dir with source zip!
+            # Locate root containing GameCraft.exe or a legacy executable inside staged zip; refuse to overwrite binary dir with source zip!
             src_root: Path | None = None
             target_exe_name = exe_path.name
             for cand_exe in staged_dir.rglob("*.exe"):
@@ -910,7 +910,7 @@ class UpdateManager:
                         "#!/usr/bin/env bash",
                         "set -euo pipefail",
                         f"while kill -0 {pid} 2>/dev/null; do sleep 0.5; done",
-                        'MNT="$(mktemp -d /tmp/dreamcraft_upd.XXXXXX)"',
+                        'MNT="$(mktemp -d /tmp/gamecraft_upd.XXXXXX)"',
                         'cleanup() { hdiutil detach "$MNT" -quiet 2>/dev/null || true; rmdir "$MNT" 2>/dev/null || true; }',
                         "trap cleanup EXIT",
                         f'hdiutil attach {q_dl} -mountpoint "$MNT" -nobrowse -quiet',

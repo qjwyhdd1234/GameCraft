@@ -1,6 +1,6 @@
-"""Dreamcraft Studio Dual-Speed Agent Workflow Engine.
+"""GameCraft Dual-Speed Agent Workflow Engine.
 
-Implements 5 core mechanisms on top of Dreamcraft's spatial-anchor foundation:
+Implements 5 core mechanisms on top of GameCraft's spatial-anchor foundation:
 1. Hard Finish Gate (code-level verification & bounded auto-rework)
 2. Staged Autopilot + Automatic Save-Points (non-destructive Git/file/Studio checkpoints)
 3. Live Mid-Run Steering Broker (real-time instruction injection without aborting)
@@ -496,7 +496,7 @@ class CheckpointManager:
                 git_head = head_out
             # Non-destructive snapshot of tracked working-tree changes
             ok_s, stash_out = await asyncio.to_thread(
-                _run_git, project_root, ["stash", "create", f"dreamcraft-{cp_id}"]
+                _run_git, project_root, ["stash", "create", f"gamecraft-{cp_id}"]
             )
             if ok_s and stash_out:
                 git_stash_ref = stash_out
@@ -1052,7 +1052,7 @@ def detect_cli_mutations(tool_events: list[dict[str, Any]], reply_text: str) -> 
     """Infer what a CLI provider touched/verified from its recorded tool events & summary.
 
     CRITICAL: For `studio_touched`, inspect ONLY actual invoked tool/command strings (`tool` + `detail`)
-    and ignore `--help` / read-only shell output (`summary`) so `dreamcraft --help` NEVER falsely sets
+    and ignore `--help` / read-only shell output (`summary`) so `gamecraft --help` NEVER falsely sets
     `studio_mutated=True` or triggers `studio_auto_save`!
     """
     events = tool_events or []
@@ -1064,6 +1064,7 @@ def detect_cli_mutations(tool_events: list[dict[str, Any]], reply_text: str) -> 
         detail = str(e.get("detail") or "").strip().lower()
         if e.get("ok") is False or e.get("error"):
             continue
+        detail = re.sub(r"\bdreamcraft\b", "gamecraft", detail)
         invoked_chunks.append(f"{tname} {detail}")
         # Ignore read-only help / directory listing commands even if stdout lists subcommands
         if "--help" in detail or " -h" in detail or tname in ("read_file", "list_files", "update_steps", "system_message"):
@@ -1083,8 +1084,8 @@ def detect_cli_mutations(tool_events: list[dict[str, Any]], reply_text: str) -> 
         elif any(
             cmd in detail
             for cmd in (
-                "dreamcraft execute-luau",
-                "dreamcraft scene-patch",
+                "gamecraft execute-luau",
+                "gamecraft scene-patch",
                 "/api/studio/execute-luau",
                 "/api/studio/scene-patch",
                 "studio_execute_luau",
@@ -1105,7 +1106,7 @@ def detect_cli_mutations(tool_events: list[dict[str, Any]], reply_text: str) -> 
     motion_verified = "motion" in joined_invoked or ("webp" in txt and "帧" in txt)
     gameplay_verified = "verify-gameplay" in joined_invoked or "verify_gameplay" in joined_invoked or "playtest" in joined_invoked
     visual_verified = any(
-        k in joined_all for k in ("dreamcraft capture", "studio_capture_snapshot", "isolate", "snapshot", "render_png")
+        k in joined_all for k in ("gamecraft capture", "studio_capture_snapshot", "isolate", "snapshot", "render_png")
     )
     return {
         "studio_touched": studio_touched,

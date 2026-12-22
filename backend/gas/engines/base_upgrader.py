@@ -1,4 +1,4 @@
-"""MyCraft Phase 3 — Three-Stage Lossless Base Upgrade Engine.
+"""GameCraft Phase 3 — Three-Stage Lossless Base Upgrade Engine.
 
 Upgrades the official base version while preserving heavy L3 user customizations:
   Stage 1: Auto-rebase user evolution commits onto the new official base ref.
@@ -124,7 +124,7 @@ class BaseUpgrader:
             return False, f"找不到执行器 {bin_name}"
         intent_text = "\n".join(f"- {i.get('title')}: {i.get('intent')}" for i in intents) or "保留用户自定义功能并融合新地基改动"
         prompt = (
-            f"MyCraft 地基升级到 {target_ref} 时发生合并冲突，请按以下原始改造意图解决冲突并移除所有 Git 冲突标记：\n"
+            f"GameCraft 地基升级到 {target_ref} 时发生合并冲突，请按以下原始改造意图解决冲突并移除所有 Git 冲突标记：\n"
             f"冲突文件: {', '.join(conflict_files)}\n原始改造意图:\n{intent_text}\n"
             f"不要回退新地基改动，同时保留用户定制效果。"
         )

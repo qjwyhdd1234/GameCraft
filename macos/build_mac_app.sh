@@ -84,7 +84,11 @@ print('  ONNX Runtime:', ort.__version__, '| Providers:', ort.get_available_prov
 "
 
 echo "[3/6] 预置 MobileSAM 本地轮廓识别模型..."
-APP_SUPPORT_MODELS="$HOME/Library/Application Support/GameAgentStudio/models/mobilesam"
+APP_SUPPORT_ROOT="$HOME/Library/Application Support/GameCraft"
+if [[ ! -f "$APP_SUPPORT_ROOT/config.json" && -d "$HOME/Library/Application Support/GameAgentStudio" ]]; then
+  APP_SUPPORT_ROOT="$HOME/Library/Application Support/GameAgentStudio"
+fi
+APP_SUPPORT_MODELS="$APP_SUPPORT_ROOT/models/mobilesam"
 if [[ -f "$ROOT_DIR/models/mobilesam/mobile_sam_image_encoder.onnx" && -f "$ROOT_DIR/models/mobilesam/sam_mask_decoder_multi.onnx" ]]; then
   mkdir -p "$APP_SUPPORT_MODELS"
   cp -f "$ROOT_DIR/models/mobilesam/mobile_sam_image_encoder.onnx" "$APP_SUPPORT_MODELS/"
@@ -116,7 +120,7 @@ if [[ ! -f "$ROOT_DIR/assets/gamecraft.icns" && -f "$ROOT_DIR/assets/gamecraft_a
 fi
 
 echo "[5/6] 使用 PyInstaller 构建原生 GameCraft.app..."
-rm -rf "$ROOT_DIR/build" "$ROOT_DIR/dist/造梦工坊" "$ROOT_DIR/dist/造梦工坊.app" "$ROOT_DIR/dist/GameCraft" "$ROOT_DIR/dist/GameCraft.app"
+rm -rf "$ROOT_DIR/build" "$ROOT_DIR/dist/GameCraft" "$ROOT_DIR/dist/GameCraft.app"
 
 ADD_DATA_ARGS=(
   --add-data "$ROOT_DIR/frontend/dist:frontend/dist"

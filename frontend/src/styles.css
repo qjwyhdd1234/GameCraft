@@ -1,5 +1,5 @@
 /* ==========================================================================
-   Game Agent Studio — Cursor / Codex Flagship Charcoal IDE Design System
+   GameCraft — Cursor / Codex Flagship Charcoal IDE Design System
    ========================================================================== */
 
 :root {
@@ -6765,7 +6765,7 @@ body,
   background: rgba(255, 255, 255, 0.18);
 }
 
-/* Interactive Decision Card (ask_user / dreamcraft-choice) */
+/* Interactive Decision Card (ask_user / gamecraft-choice) */
 .decision-card {
   margin-top: 10px;
   padding: 10px 12px;

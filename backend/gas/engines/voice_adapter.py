@@ -156,7 +156,7 @@ VOICE_MCP_TOOL_SPECS: list[dict[str, Any]] = [
                 "action": {
                     "type": "string",
                     "enum": sorted(VOICE_UI_ACTIONS),
-                    "description": "Control action to execute on the MyCraft app.",
+                    "description": "Control action to execute on the GameCraft app.",
                 },
                 "payload": {"type": "object", "description": "ui.toggle_panel: panel=creator_workbench, open=true, tab=map/workbench/entity/vfx. ui.workbench_action: action=" + ",".join(sorted(VOICE_PURE_VIEW_ACTIONS))},
             },

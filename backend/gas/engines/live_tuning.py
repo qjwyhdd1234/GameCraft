@@ -1,4 +1,4 @@
-"""Live Tuning & Quick-Peek Engine for Dreamcraft Studio.
+"""Live Tuning & Quick-Peek Engine for GameCraft.
 
 Provides zero-token, low-latency inspection and real-time parameter tweaking across:
   1. Gameplay & System Config files (`*Config*.luau`, `*Tuning*.luau`, `*Theme*.luau`, `*.json`)

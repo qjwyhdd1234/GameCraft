@@ -1,4 +1,4 @@
-"""FastAPI + WebSocket local backend for Game Agent Studio."""
+"""FastAPI + WebSocket local backend for GameCraft."""
 
 from __future__ import annotations
 
@@ -107,7 +107,7 @@ from .engines.live_tuning import (
     scan_project_configs,
 )
 from .engines.mcp_gateway import (
-    DreamcraftMcpGateway,
+    GameCraftMcpGateway,
     build_session_handoff_brief,
     copy_handoff_to_os_clipboard,
     ingest_gemini_web_image,
@@ -640,7 +640,7 @@ def create_app(
         for ws in dead:
             event_subscribers.discard(ws)
 
-    mcp_gateway = DreamcraftMcpGateway(
+    mcp_gateway = GameCraftMcpGateway(
         db=store_db,
         config_store=cfg_store,
         studio_bridge=bridge,
@@ -769,7 +769,7 @@ def create_app(
         return JSONResponse(status_code=403, content={"detail": str(exc) or "Forbidden path"})
 
     class _CancelableOpASGIMiddleware:
-        """Pure ASGI middleware tracking X-Dreamcraft-Op-Id without Starlette BaseHTTPMiddleware traceback spam."""
+        """Pure ASGI middleware tracking X-GameCraft-Op-Id without Starlette BaseHTTPMiddleware traceback spam."""
 
         def __init__(self, inner_app):
             self.inner_app = inner_app
@@ -784,7 +784,7 @@ def create_app(
                 return
             op_id = ""
             for k, v in scope.get("headers") or ():
-                if k.lower() == b"x-dreamcraft-op-id":
+                if k.lower() in (b"x-gamecraft-op-id", b"x-dreamcraft-op-id"):
                     op_id = v.decode("latin-1", errors="ignore").strip()
                     break
             if not op_id:
@@ -6311,7 +6311,7 @@ def create_app(
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc))
 
-    # MyCraft Phase 1: Immutable Evolution Watchdog, Local Fleet Discovery & Voice Control Plane
+    # GameCraft Phase 1: Immutable Evolution Watchdog, Local Fleet Discovery & Voice Control Plane
     from .engines.control_plane import ControlPlaneHub, register_control_plane_routes
     from .engines.evolution_watchdog import EvolutionWatchdog, resolve_evolution_source_root
     from .engines.local_fleet import LocalFleetManager

@@ -423,7 +423,7 @@ export interface SessionHandoffBrief {
   clipboard?: { copiedImage: boolean; copiedText: boolean };
 }
 
-export interface DreamcraftElectronShell {
+export interface GameCraftElectronShell {
   isElectron: boolean;
   platform: string;
   setGeminiBounds: (bounds: { visible: boolean; x: number; y: number; width: number; height: number }) => void;
@@ -438,7 +438,7 @@ export interface DreamcraftElectronShell {
 
 declare global {
   interface Window {
-    dreamcraftShell?: DreamcraftElectronShell;
+    gamecraftShell?: GameCraftElectronShell;
   }
 }
 

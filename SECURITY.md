@@ -17,6 +17,6 @@ Include:
 
 ## Security Boundaries
 
-- **Never commit secrets**: API keys, GitHub PATs, and OAuth tokens are stored exclusively in local app-data directories (`%LOCALAPPDATA%\GameAgentStudio\` on Windows, `~/Library/Application Support/GameAgentStudio/` on macOS).
+- **Never commit secrets**: API keys, GitHub PATs, and OAuth tokens are stored exclusively in local app-data directories (`%LOCALAPPDATA%\GameCraft\` on Windows, `~/Library/Application Support/GameCraft/` on macOS).
 - Local MCP endpoints bind to `127.0.0.1` by default and require high-entropy secret tokens.
 - High-risk Roblox Open Cloud actions (`DELETE`, publish, monetization writes) require explicit confirmation.

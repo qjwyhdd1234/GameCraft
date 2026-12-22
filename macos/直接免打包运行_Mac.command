@@ -49,7 +49,11 @@ if [[ ! -x "$VENV_DIR/bin/python" ]]; then
 fi
 
 # 同步离线 MobileSAM 权重
-APP_SUPPORT_MODELS="$HOME/Library/Application Support/GameAgentStudio/models/mobilesam"
+APP_SUPPORT_ROOT="$HOME/Library/Application Support/GameCraft"
+if [[ ! -f "$APP_SUPPORT_ROOT/config.json" && -d "$HOME/Library/Application Support/GameAgentStudio" ]]; then
+  APP_SUPPORT_ROOT="$HOME/Library/Application Support/GameAgentStudio"
+fi
+APP_SUPPORT_MODELS="$APP_SUPPORT_ROOT/models/mobilesam"
 if [[ ! -f "$APP_SUPPORT_MODELS/mobile_sam_image_encoder.onnx" && -f "$ROOT_DIR/models/mobilesam/mobile_sam_image_encoder.onnx" ]]; then
   mkdir -p "$APP_SUPPORT_MODELS"
   cp -f "$ROOT_DIR/models/mobilesam/"*.onnx "$APP_SUPPORT_MODELS/"

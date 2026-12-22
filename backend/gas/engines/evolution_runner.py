@@ -1,4 +1,4 @@
-"""MyCraft Phase 2 — L3 Self-Evolution Execution Loop.
+"""GameCraft Phase 2 — L3 Self-Evolution Execution Loop.
 
 Coordinates: authorization check -> risk tiering (light auto-run vs major confirm)
 -> watchdog pre-change snapshot -> local CLI / model execution -> syntax/build verification
@@ -170,7 +170,7 @@ class EvolutionRunner:
         protected = ", ".join(IMMUTABLE_PROTECTED_PATHS)
         hint_files = ", ".join(prop.touched_files) if prop.touched_files else "按需自行定位最小改动文件"
         return (
-            f"你是 MyCraft（原 GameCraft）L3 自进化执行引擎。请直接在当前仓库完成用户需求，遵循最小改动原则。\n"
+            f"你是 GameCraftL3 自进化执行引擎。请直接在当前仓库完成用户需求，遵循最小改动原则。\n"
             f"用户需求: {prop.request}\n"
             f"参考目标文件: {hint_files}\n"
             f"硬性禁止修改以下不可变安全底座文件: {protected}\n"
@@ -427,6 +427,7 @@ class EvolutionRunner:
             self.project_root / ".venv" / "Scripts" / "python.exe",
             self.project_root / "venv" / "Scripts" / "python.exe",
             self.project_root / ".venv" / "bin" / "python",
+            Path(os.environ.get("LOCALAPPDATA", "")) / "GameCraft" / "venv" / "Scripts" / "python.exe",
             Path(os.environ.get("LOCALAPPDATA", "")) / "GameAgentStudio" / "venv" / "Scripts" / "python.exe",
         ]
         for c in candidates:

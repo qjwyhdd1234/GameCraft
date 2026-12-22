@@ -6,8 +6,8 @@ window.addEventListener("DOMContentLoaded", () => {
   document.documentElement.classList.add("electron-shell");
 });
 
-// Expose native Dreamcraft Electron Dual-WebView Shell bridge
-contextBridge.exposeInMainWorld("dreamcraftShell", {
+// Expose native GameCraft Electron Dual-WebView Shell bridge
+contextBridge.exposeInMainWorld("gamecraftShell", {
   isElectron: true,
   platform: process.platform,
   setGeminiBounds: (bounds) => ipcRenderer.send("shell:set-gemini-bounds", bounds),

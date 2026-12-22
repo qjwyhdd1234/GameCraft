@@ -270,8 +270,8 @@ class TestWave2Features(unittest.TestCase):
 
     def test_studio_companion_plugin_install_heartbeat_uninstall(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            prev = os.environ.get("DREAMCRAFT_ROBLOX_PLUGINS_DIR")
-            os.environ["DREAMCRAFT_ROBLOX_PLUGINS_DIR"] = td
+            prev = os.environ.get("GAMECRAFT_ROBLOX_PLUGINS_DIR")
+            os.environ["GAMECRAFT_ROBLOX_PLUGINS_DIR"] = td
             try:
                 st0 = get_companion_status(47890)
                 self.assertFalse(st0["installed"])
@@ -291,9 +291,9 @@ class TestWave2Features(unittest.TestCase):
                 self.assertTrue(st2["removed"])
             finally:
                 if prev is None:
-                    os.environ.pop("DREAMCRAFT_ROBLOX_PLUGINS_DIR", None)
+                    os.environ.pop("GAMECRAFT_ROBLOX_PLUGINS_DIR", None)
                 else:
-                    os.environ["DREAMCRAFT_ROBLOX_PLUGINS_DIR"] = prev
+                    os.environ["GAMECRAFT_ROBLOX_PLUGINS_DIR"] = prev
 
     def test_wave2_api_endpoints_smoke(self) -> None:
         with tempfile.TemporaryDirectory() as td:

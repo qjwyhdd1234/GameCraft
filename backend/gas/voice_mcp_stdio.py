@@ -22,13 +22,9 @@ from typing import Any
 
 
 def _app_data_dir() -> Path:
-    if sys.platform == "win32":
-        base = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
-        return Path(base) / "GameAgentStudio"
-    if sys.platform == "darwin":
-        return Path.home() / "Library" / "Application Support" / "GameAgentStudio"
-    base = os.environ.get("XDG_DATA_HOME") or str(Path.home() / ".local" / "share")
-    return Path(base) / "GameAgentStudio"
+    from .data_paths import configured_data_dir, desktop_data_dir
+
+    return configured_data_dir() or desktop_data_dir()
 
 
 def _discover_voice_mcp_endpoint(explicit_url: str = "") -> tuple[str, str]:

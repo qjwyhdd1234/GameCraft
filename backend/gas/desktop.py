@@ -790,7 +790,7 @@ def main(argv: list[str] | None = None) -> None:
     except Exception:
         pass
     _set_windows_app_id()
-    parser = argparse.ArgumentParser(prog="game-agent-studio")
+    parser = argparse.ArgumentParser(prog="gamecraft-desktop")
     parser.add_argument("--port", type=int, default=47890)
     parser.add_argument("--server-only", action="store_true", help="Run HTTP/WS server without opening desktop window")
     parser.add_argument("--browser", action="store_true", help="Open in default browser instead of WebView2 window")

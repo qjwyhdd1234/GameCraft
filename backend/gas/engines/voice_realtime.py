@@ -1121,7 +1121,7 @@ class VoiceRealtimeEngine:
                         ),
                         "criteria": {
                             "execute": (
-                                "Clearly addressing GameCraft / MyCraft AI: giving a command, edit, choice (A/B/C), "
+                                "Clearly addressing GameCraft AI: giving a command, edit, choice (A/B/C), "
                                 "stop/undo, answering GameCraft AI's question, or asking the assistant a direct question "
                                 "(such as what it can do, how to use it, project status, or help)."
                             ),

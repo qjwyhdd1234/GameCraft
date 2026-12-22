@@ -1375,7 +1375,7 @@ _NONZERO_EXIT_RE = re.compile(
 
 def _studio_connection_blocked(command: str, output: str) -> bool:
     # Only match an actual local bridge failure. Never retry a possibly committed write.
-    return bool(re.search(r"dreamcraft|gamecraft.+--cli|/api/studio/", command, re.I)
+    return bool(re.search(r"\b(?:gamecraft|dreamcraft)(?:\.exe)?[\s\x22\x27]|/api/studio/", command, re.I)
                 and re.search(r"无法连接 GameCraft 本地服务|(?:127\.0\.0\.1|localhost).{0,150}"
                               r"(?:operation not permitted|permission denied|connection refused)", output, re.I))
 

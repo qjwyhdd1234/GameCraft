@@ -43,7 +43,7 @@ jobs:
           python3 -m pip install -e ./backend
           CI_DATA_DIR="${RUNNER_TEMP:-/tmp}/gc_ci_data"
           mkdir -p "$CI_DATA_DIR"
-          GAMECRAFT_DATA_DIR="$CI_DATA_DIR" DREAMCRAFT_DATA_DIR="$CI_DATA_DIR" GAME_AGENT_STUDIO_DATA_DIR="$CI_DATA_DIR" PYTHONPATH=backend python3 -m unittest discover -s backend/tests -p "test_*.py"
+          GAMECRAFT_DATA_DIR="$CI_DATA_DIR" PYTHONPATH=backend python3 -m unittest discover -s backend/tests -p "test_*.py"
 
       - name: Build frontend
         run: |
@@ -159,8 +159,6 @@ jobs:
           $ciData = Join-Path $env:RUNNER_TEMP "gc_ci_data"
           New-Item -ItemType Directory -Force -Path $ciData | Out-Null
           $env:GAMECRAFT_DATA_DIR = $ciData
-          $env:DREAMCRAFT_DATA_DIR = $ciData
-          $env:GAME_AGENT_STUDIO_DATA_DIR = $ciData
           $env:PYTHONPATH = "backend"
           python -m unittest discover -s backend/tests -p "test_*.py"
 

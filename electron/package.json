@@ -1,5 +1,5 @@
 {
-  "name": "dreamcraft-studio-electron",
+  "name": "gamecraft-electron",
   "version": "0.10.0",
   "description": "GameCraft 单窗口双 WebView 原生一体壳（原生同步 Gemini 网页 + GameCraft 工作台）",
   "main": "main.js",

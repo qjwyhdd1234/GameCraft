@@ -1,4 +1,4 @@
-# 造梦工坊 · 战斗打击音效、拟音三层叠加与反疲劳变体设计（Combat & Foley SFX Layering & Variation）
+# GameCraft · 战斗打击音效、拟音三层叠加与反疲劳变体设计（Combat & Foley SFX Layering & Variation）
 
 > 适用场景：近战/远程打击感音效分层、武器挥砍与受击材质反馈、角色脚步地面材质识别（Foley）、UI/连击奖励音效心理声学，以及彻底消除“机枪复读感（Machine-Gun Effect）”的变体系统。
 

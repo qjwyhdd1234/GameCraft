@@ -1,4 +1,4 @@
-"""Part-by-Part Locked Master Sculpting engine for Dreamcraft Studio.
+"""Part-by-Part Locked Master Sculpting engine for GameCraft.
 
 Implements the battle-tested workflow for high-detail characters, armor, and hero assets:
 1. Never rush an entire complex character in one Blender script.

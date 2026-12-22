@@ -144,7 +144,7 @@ Creative misunderstandings happen. You should be able to see what changed and de
 
 GameCraft supports local CLIs and the OpenAI Chat Completions, Responses, Anthropic, and Gemini protocols. Tool use, vision, and voice support vary by provider.
 
-The desktop app runs locally. Settings, sessions, logs, and snapshots can live in `%LOCALAPPDATA%\GameAgentStudio` on Windows or `~/Library/Application Support/GameAgentStudio` on macOS.
+The desktop app runs locally. Settings, sessions, logs, and snapshots can live in `%LOCALAPPDATA%\GameCraft` on Windows or `~/Library/Application Support/GameCraft` on macOS. Existing installations keep their original data directory.
 
 Depending on your setup, external services may receive prompts, project excerpts, images, audio, or uploaded files. Review your provider settings before using private projects. Remove secrets, personal paths, and unpublished assets from logs before sharing them.
 

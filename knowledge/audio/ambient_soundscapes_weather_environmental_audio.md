@@ -1,4 +1,4 @@
-# 造梦工坊 · 环境声景、天气动态声场与世界沉浸感（Ambient Soundscapes, Weather & Environmental Audio）
+# GameCraft · 环境声景、天气动态声场与世界沉浸感（Ambient Soundscapes, Weather & Environmental Audio）
 
 > 适用场景：开放世界与关卡环境底噪（Room Tone / Bed）、随机化 3D 生态点声源（鸟鸣/虫叫/木板吱呀）、河流/海岸伪样条声源、昼夜与雨雪雷暴动态切换及室内外躲雨低通过渡。
 

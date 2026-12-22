@@ -3,7 +3,7 @@ chcp 65001 >nul
 setlocal
 set "REPO_ROOT=%~dp0"
 set "SRC_DIR=%~dp0electron"
-set "RUNTIME_DIR=%LOCALAPPDATA%\GameAgentStudio\electron"
+set "RUNTIME_DIR=%LOCALAPPDATA%\GameCraft\electron"
 if not exist "%RUNTIME_DIR%" mkdir "%RUNTIME_DIR%"
 
 set "NEED_INSTALL=0"
@@ -24,7 +24,7 @@ if exist "%REPO_ROOT%assets\gamecraft_app.ico" (
 
 if not defined ELECTRON_MIRROR set "ELECTRON_MIRROR=https://npmmirror.com/mirrors/electron/"
 if "%NEED_INSTALL%"=="1" (
-  echo [造梦工坊] 正在安装或更新 Electron 单窗口一体壳依赖到 %RUNTIME_DIR% ...
+  echo [GameCraft] 正在安装或更新 Electron 单窗口一体壳依赖到 %RUNTIME_DIR% ...
   pushd "%RUNTIME_DIR%"
   call npm.cmd install --no-audit --no-fund
   if errorlevel 1 (
@@ -36,6 +36,6 @@ if "%NEED_INSTALL%"=="1" (
   popd
 )
 
-set "DREAMCRAFT_REPO_ROOT=%REPO_ROOT%"
+set "GAMECRAFT_REPO_ROOT=%REPO_ROOT%"
 start "" "%RUNTIME_DIR%\node_modules\electron\dist\electron.exe" "%RUNTIME_DIR%"
 endlocal

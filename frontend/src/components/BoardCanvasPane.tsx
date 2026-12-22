@@ -33,7 +33,7 @@ import {
   notifyPointerDropChat,
   setActiveDragItem,
   startNativeCanvasDrag,
-  type DreamcraftDragItem,
+  type GameCraftDragItem,
 } from "../dragBridge";
 import { useDraggablePanel } from "../hooks/useDraggablePanel";
 import { PopoverMenu } from "./PopoverMenu";
@@ -240,7 +240,7 @@ export const BoardCanvasPane: React.FC<Props> = ({
   const panStartRef = useRef<{ mx: number; my: number; cx: number; cy: number } | null>(null);
   const dragCardRef = useRef<{
     path: string;
-    item: DreamcraftDragItem;
+    item: GameCraftDragItem;
     mx: number;
     my: number;
     ox: number;
@@ -255,7 +255,7 @@ export const BoardCanvasPane: React.FC<Props> = ({
   const dockDrag = useDraggablePanel({ storageKey: `board_dock_${kind}`, containerRef: vpRef });
   const tellDrag = useDraggablePanel({ storageKey: `board_tell_${kind}`, containerRef: vpRef });
 
-  const buildDragItem = (item: GenexBoardItem): DreamcraftDragItem => {
+  const buildDragItem = (item: GenexBoardItem): GameCraftDragItem => {
     const isImg = IMG_EXTS.has(item.ext);
     const is3d = MODEL_EXTS.has(item.ext);
     return {

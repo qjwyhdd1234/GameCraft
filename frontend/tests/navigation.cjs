@@ -16,7 +16,7 @@ const bundle = require('esbuild').buildSync({
 }).outputFiles[0].text;
 
 function fixtures() {
-  localStorage.setItem('mycraft_onboarding_done_v1', '1');
+  localStorage.setItem('gamecraft_onboarding_done_v1', '1');
   const project = { id: 'fixture', name: 'QA', root: '/fixture' };
   const data = {
     '/api/config': { activeProjectId: project.id, projects: [project], engine: { geminiApiKeys: [] }, ui: {}, network: {}, updater: {} },

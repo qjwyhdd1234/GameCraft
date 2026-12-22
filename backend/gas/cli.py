@@ -25,7 +25,7 @@ from .config import SERVER_INFO_PATH
 def discover_server_url(explicit_url: str = "") -> str:
     if explicit_url.strip():
         return explicit_url.strip().rstrip("/")
-    env_url = os.environ.get("DREAMCRAFT_URL", "").strip()
+    env_url = os.environ.get("GAMECRAFT_URL", "").strip() or os.environ.get("DREAMCRAFT_URL", "").strip()
     if env_url:
         return env_url.rstrip("/")
     if SERVER_INFO_PATH.is_file():
@@ -101,7 +101,7 @@ def _print_json(data: Any) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="GameCraft Agent CLI")
+    p = argparse.ArgumentParser(prog="gamecraft", description="GameCraft Agent CLI")
     p.add_argument("--url", default="", help="Override GameCraft server URL")
     p.add_argument("--project", default="", help="Optional project_id override")
     sub = p.add_subparsers(dest="cmd", required=True)

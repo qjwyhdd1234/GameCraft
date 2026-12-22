@@ -6,9 +6,9 @@
 
 import type React from "react";
 
-export const DREAMCRAFT_DRAG_MIME = "application/x-dreamcraft-item";
+export const GAMECRAFT_DRAG_MIME = "application/x-gamecraft-item";
 
-export interface DreamcraftDragItem {
+export interface GameCraftDragItem {
   path: string;
   name: string;
   kind: "image" | "model" | "file" | "snapshot";
@@ -17,15 +17,15 @@ export interface DreamcraftDragItem {
   previewUrl?: string;
 }
 
-export const CANVAS_DRAG_ACTIVE_EVENT = "dreamcraft:canvas-drag-active";
-export const POINTER_DRAG_CHAT_EVENT = "dreamcraft:pointer-drag-chat";
-export const POINTER_DROP_CHAT_EVENT = "dreamcraft:pointer-drop-chat";
+export const CANVAS_DRAG_ACTIVE_EVENT = "gamecraft:canvas-drag-active";
+export const POINTER_DRAG_CHAT_EVENT = "gamecraft:pointer-drag-chat";
+export const POINTER_DROP_CHAT_EVENT = "gamecraft:pointer-drop-chat";
 
-export function notifyCanvasDragActive(item: DreamcraftDragItem | null) {
+export function notifyCanvasDragActive(item: GameCraftDragItem | null) {
   window.dispatchEvent(new CustomEvent(CANVAS_DRAG_ACTIVE_EVENT, { detail: item }));
 }
 
-let activeDragItem: DreamcraftDragItem | null = null;
+let activeDragItem: GameCraftDragItem | null = null;
 
 if (typeof window !== "undefined") {
   window.addEventListener("dragend", () => {
@@ -34,31 +34,31 @@ if (typeof window !== "undefined") {
   });
 }
 
-export function setActiveDragItem(item: DreamcraftDragItem | null) {
+export function setActiveDragItem(item: GameCraftDragItem | null) {
   activeDragItem = item;
   if (!item) notifyCanvasDragActive(null);
 }
 
-export function getActiveDragItem(): DreamcraftDragItem | null {
+export function getActiveDragItem(): GameCraftDragItem | null {
   return activeDragItem;
 }
 
-export function startNativeCanvasDrag(e: React.DragEvent, item: DreamcraftDragItem) {
+export function startNativeCanvasDrag(e: React.DragEvent, item: GameCraftDragItem) {
   setActiveDragItem(item);
   notifyCanvasDragActive(item);
   try {
     e.dataTransfer.effectAllowed = "copy";
-    e.dataTransfer.setData(DREAMCRAFT_DRAG_MIME, JSON.stringify(item));
+    e.dataTransfer.setData(GAMECRAFT_DRAG_MIME, JSON.stringify(item));
     e.dataTransfer.setData("text/plain", item.path);
   } catch {}
 }
 
-export function readNativeCanvasDrag(e: React.DragEvent): DreamcraftDragItem | null {
+export function readNativeCanvasDrag(e: React.DragEvent): GameCraftDragItem | null {
   try {
-    const raw = e.dataTransfer?.getData(DREAMCRAFT_DRAG_MIME);
+    const raw = e.dataTransfer?.getData(GAMECRAFT_DRAG_MIME);
     if (raw) {
       const parsed = JSON.parse(raw);
-      if (parsed && typeof parsed.path === "string") return parsed as DreamcraftDragItem;
+      if (parsed && typeof parsed.path === "string") return parsed as GameCraftDragItem;
     }
   } catch {}
   if (e.dataTransfer?.files && e.dataTransfer.files.length > 0) {
@@ -67,11 +67,11 @@ export function readNativeCanvasDrag(e: React.DragEvent): DreamcraftDragItem | n
   return activeDragItem;
 }
 
-export function notifyPointerDragChat(item: DreamcraftDragItem | null) {
+export function notifyPointerDragChat(item: GameCraftDragItem | null) {
   window.dispatchEvent(new CustomEvent(POINTER_DRAG_CHAT_EVENT, { detail: item }));
 }
 
-export function notifyPointerDropChat(item: DreamcraftDragItem) {
+export function notifyPointerDropChat(item: GameCraftDragItem) {
   window.dispatchEvent(new CustomEvent(POINTER_DROP_CHAT_EVENT, { detail: item }));
 }
 
