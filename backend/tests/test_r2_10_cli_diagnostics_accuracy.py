@@ -92,7 +92,9 @@ class TestR210CliDiagnosticsAccuracy(unittest.TestCase):
         })
         self.assertIn("已恢复 `1`", md)
         self.assertIn("最终失败 `1`", md)
-        self.assertIn("外层 CLI `1` 次 / 内部模型 `22` 次", md)
+        self.assertIn("CLI 启动 1 / 内部模型 22", md)
+        self.assertIn("请求 未报告 / 有效响应 未报告 / 用量报告 未报告", md)
+        self.assertIn("工具 `3` 次", md)
 
     def test_cumulative_input_does_not_falsely_blame_session_bloat(self) -> None:
         # Exact turn_68c7ee5560 numbers: cumulative 1,670,058 vs peak/current 108,335

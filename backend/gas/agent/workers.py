@@ -694,9 +694,16 @@ class WorkerManager:
 
         wk["runtimeRunId"] = res.get("runId")
         if not res.get("ok") or res.get("status") == "waiting_user":
-            wk["status"] = "needs_you" if res.get("status") == "waiting_user" else "failed"
-            wk["statusText"] = reply_txt[:220] or "任务未完成，请核对运行记录。"
-            wk["question"] = reply_txt[:260]
+            if res.get("status") == "waiting_user":
+                wk["status"] = "needs_you"
+                wk["statusText"] = reply_txt[:220] or "等待你确认或拍板"
+                wk["question"] = reply_txt[:260]
+                wk["error"] = ""
+            else:
+                wk["status"] = "failed"
+                wk["statusText"] = reply_txt[:220] or "任务未完成，请核对运行记录。"
+                wk["error"] = reply_txt[:260] or "任务未完成"
+                wk["question"] = ""
         elif wk["status"] != "needs_you":
             tail = reply_txt[-260:]
             if _NEEDS_YOU_RE.search(tail) and ("?" in tail or "？" in tail or "请选择" in tail or "NEEDS_YOU" in reply_txt):

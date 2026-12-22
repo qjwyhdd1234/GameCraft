@@ -743,15 +743,23 @@ class DomainWorkflowsV2Tests(unittest.TestCase):
         self.assertFalse(is_quick_qa_task("制作一把中世纪宝剑"))
         self.assertFalse(is_quick_qa_task("给这个板块的效果图出其他3个视角的效果图"))
 
-        # 2) agy fast-lane model resolution downgrades -high to -low, while preserving explicit -high on standard turns
+        # 2) agy resolution preserves explicit suffix/effort on all lanes and rejects conflicting suffix vs effort
         self.assertEqual(
-            _resolve_agy_model_and_effort("gemini-4-neon-high", "low", micro_fast=True),
-            ("gemini-4-neon-low", ""),
+            _resolve_agy_model_and_effort("gemini-4-neon-high", "high", micro_fast=True),
+            ("gemini-4-neon-high", ""),
         )
         self.assertEqual(
             _resolve_agy_model_and_effort("gemini-4-neon-high", "high", micro_fast=False),
             ("gemini-4-neon-high", ""),
         )
+        self.assertEqual(
+            _resolve_agy_model_and_effort("gemini-4-neon-high", "", micro_fast=True),
+            ("gemini-4-neon-high", ""),
+        )
+        with self.assertRaisesRegex(ValueError, "冲突"):
+            _resolve_agy_model_and_effort("gemini-4-neon-high", "low", micro_fast=True)
+        with self.assertRaisesRegex(ValueError, "冲突"):
+            _resolve_agy_model_and_effort("gemini-4-neon-high", "low", micro_fast=False)
 
         # 3) Non-visual debug Q&A does not falsely attach unrelated canvas concept art
         with tempfile.TemporaryDirectory() as td:

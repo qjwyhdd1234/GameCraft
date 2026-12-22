@@ -58,11 +58,21 @@ class TelemetryRulesAndFastLaneTests(unittest.TestCase):
         self.assertEqual(m["cacheHitPct"], 90.0)
         self.assertGreater(m["costUsd"], 0.0)
 
-        # Micro-direct lane reports 0 tokens and $0
+        # Unmetered turn (no provider usage report) must report None, NOT fake 0
         acc_dir = TurnMetricsAccumulator(provider="studio_direct", model="极速直达 (Studio)", lane="micro_direct")
         m_dir = acc_dir.finalize(duration_sec=0.35)
-        self.assertEqual(m_dir["costUsd"], 0.0)
-        self.assertEqual(m_dir["totalTokens"], 0)
+        self.assertIsNone(m_dir["costUsd"])
+        self.assertIsNone(m_dir["totalTokens"])
+        self.assertIsNone(m_dir["usage"])
+        self.assertFalse(m_dir["pricingMatched"])
+
+        # Explicit true-zero usage from a priced provider reports exact 0 tokens and $0.0
+        acc_zero = TurnMetricsAccumulator(provider="cli_agy", model="gemini-4-carbon-low", effort="low", lane="micro_fast")
+        acc_zero.add_usage({"input_tokens": 0, "output_tokens": 0}, source="cli_agy", model="gemini-4-carbon-low")
+        m_zero = acc_zero.finalize(duration_sec=0.35)
+        self.assertEqual(m_zero["costUsd"], 0.0)
+        self.assertEqual(m_zero["totalTokens"], 0)
+        self.assertTrue(m_zero["pricingMatched"])
 
     def test_micro_fast_detection_and_direct_studio_op_parser(self):
         # Simple atomic edits enter micro-fast lane

@@ -80,11 +80,21 @@ class MockStudioBridge:
         self.sample_png = sample_png
         self.executed_scripts: list[str] = []
 
-    async def list_studios(self, poll_attempts: int = 2, poll_delay: float = 0.1):
-        return [{"id": "studio-test-1", "name": "place1.rbxl", "file": "place1.rbxl"}]
+    async def list_studios(self, poll_attempts: int = 2, poll_delay: float = 0.1, *, use_cache_ttl: float = 0.0):
+        return [{"id": "studio-test-1", "name": "place1.rbxl", "file": "place1.rbxl", "mode": "Edit"}]
 
-    async def execute_luau(self, script: str, studio_id: str | None = None, timeout: float = 25.0):
+    async def execute_luau(
+        self,
+        script: str,
+        studio_id: str | None = None,
+        timeout: float = 25.0,
+        *,
+        datamodel_type: str = "Edit",
+        capture_warnings: bool = False,
+    ):
         self.executed_scripts.append(script)
+        if '"op": "bind"' in script or '"op":"bind"' in script:
+            return {"ok": True, "identity": {"placeId": 0, "file": "place1.rbxl"}, "selection": []}
         if "__GAS_ISOLATE_STAGE__" in script and "cleaned = true" in script:
             return {"ok": True, "cleaned": True}
         if "__GAS_ISOLATE_STAGE__" in script and "TurntableDisc" in script:
@@ -348,6 +358,8 @@ class SpatialAndApiTests(unittest.TestCase):
                         "projects": [{"id": "demo_game", "name": "demo_game", "root": str(proj_dir), "kind": "roblox"}],
                         "engine": {
                             "provider": "gemini_api",
+                            "model": "gemini-2.5-pro",
+                            "geminiModel": "gemini-2.5-pro",
                             "geminiApiKeys": ["key-exhausted", "key-good"],
                             "autoCaptureAfterEdit": True,
                             "autoDecomposeSnapshot": False,
@@ -422,7 +434,22 @@ class SpatialAndApiTests(unittest.TestCase):
                             200,
                             json={
                                 "candidates": [
-                                    {"content": {"role": "model", "parts": [{"text": "已按坐标 [10.0, 22.5, 5.2] 压低 RoofPlanks。"}]}}
+                                    {
+                                        "content": {
+                                            "role": "model",
+                                            "parts": [
+                                                {
+                                                    "text": json.dumps(
+                                                        {
+                                                            "kind": "finish",
+                                                            "message": "已按坐标 [10.0, 22.5, 5.2] 压低 RoofPlanks。",
+                                                        },
+                                                        ensure_ascii=False,
+                                                    )
+                                                }
+                                            ],
+                                        }
+                                    }
                                 ]
                             },
                         )
@@ -439,10 +466,12 @@ class SpatialAndApiTests(unittest.TestCase):
                         )
                     self.assertEqual(r_turn.status_code, 200, r_turn.text)
                     body = r_turn.json()
+                    self.assertTrue(body["ok"], body)
                     self.assertEqual(call_keys, ["key-exhausted", "key-good"])
                     self.assertIn("RoofPlanks", body["assistantMessage"]["content"])
-                    self.assertIsNotNone(body["snapshot"])
-                    self.assertEqual(body["snapshot"]["parent_snapshot_id"], snap["id"])
+                    # Current runtime returns no fabricated post-edit snapshot when no mutation occurred
+                    self.assertFalse(body["mutated"])
+                    self.assertIsNone(body["snapshot"])
 
         asyncio.run(_run())
 
@@ -672,12 +701,38 @@ class SpatialAndApiTests(unittest.TestCase):
             self.assertEqual(discovered[1]["protocol"], "anthropic")
             self.assertEqual(discovered[1]["models"], ["claude-opus-5-5"])  # [1M] cleaned
 
-            # Verify SSE /v1/responses parsing
+            # Verify SSE /v1/responses parsing requires explicit terminal completion event
+            sse_truncated = (
+                'event: response.output_text.delta\n'
+                'data: {"type":"response.output_text.delta","delta":"你好，"}\n\n'
+                'event: response.output_text.delta\n'
+                'data: {"type":"response.output_text.delta","delta":"GameCraft！"}\n\n'
+                'data: [DONE]\n'
+            )
+            trunc_resp = httpx.Response(200, headers={"content-type": "text/event-stream"}, content=sse_truncated.encode("utf-8"))
+            with self.assertRaisesRegex(RuntimeError, "缺少完成事件"):
+                parse_openai_responses_body(trunc_resp)
+
+            completed_event = {
+                "type": "response.completed",
+                "response": {
+                    "id": "resp_ok_1",
+                    "status": "completed",
+                    "output": [
+                        {
+                            "type": "message",
+                            "role": "assistant",
+                            "content": [{"type": "output_text", "text": "你好，GameCraft！"}],
+                        }
+                    ],
+                },
+            }
             sse_raw = (
                 'event: response.output_text.delta\n'
                 'data: {"type":"response.output_text.delta","delta":"你好，"}\n\n'
                 'event: response.output_text.delta\n'
                 'data: {"type":"response.output_text.delta","delta":"GameCraft！"}\n\n'
+                f'event: response.completed\ndata: {json.dumps(completed_event, ensure_ascii=False)}\n\n'
                 'data: [DONE]\n'
             )
             fake_resp = httpx.Response(200, headers={"content-type": "text/event-stream"}, content=sse_raw.encode("utf-8"))
@@ -931,9 +986,14 @@ class SpatialAndApiTests(unittest.TestCase):
 
                 async def run_turn(self, *, session_id, user_text, **kwargs):
                     self.calls += 1
-                    txt = "请告诉我你想选哪一种屋顶材质？" if self.calls == 1 else "已按你确认的瓦片材质完成全部导出。"
-                    msg = self.db.add_message(session_id, "assistant", txt)
-                    return {"assistantMessage": msg, "snapshot": None}
+                    if "触发失败" in user_text and self.calls == 1:
+                        msg = self.db.add_message(session_id, "assistant", "模型超时，未完成操作。")
+                        return {"ok": False, "status": "blocked", "assistantMessage": msg, "snapshot": None}
+                    if self.calls == 1:
+                        msg = self.db.add_message(session_id, "assistant", "请告诉我你想选哪一种屋顶材质？")
+                        return {"ok": False, "status": "waiting_user", "assistantMessage": msg, "snapshot": None}
+                    msg = self.db.add_message(session_id, "assistant", "已按你确认的瓦片材质完成全部导出。")
+                    return {"ok": True, "status": "done", "assistantMessage": msg, "snapshot": None}
 
             async def _run_workers_and_api():
                 cfg = ConfigStore(root / "config.json")
@@ -948,6 +1008,8 @@ class SpatialAndApiTests(unittest.TestCase):
                         break
                 cur = wm.get_worker(wk["id"])
                 self.assertEqual(cur["status"], "needs_you")
+                self.assertIn("屋顶材质", cur["question"])
+                self.assertEqual(cur["error"], "")
                 wm.reply(wk["id"], "选薄荷釉瓦")
                 for _ in range(30):
                     await asyncio.sleep(0.05)
@@ -956,6 +1018,28 @@ class SpatialAndApiTests(unittest.TestCase):
                         break
                 cur2 = wm.get_worker(wk["id"])
                 self.assertEqual(cur2["status"], "done")
+
+                # Verify failed turn is clearly distinguished from needs_you, and recovers cleanly on reply
+                wm_fail = WorkerManager(FakeOrch(db), db, cfg)
+                wk_f = wm_fail.spawn(project_id="game_repo", role="modeling", prompt="触发失败的任务")
+                for _ in range(30):
+                    await asyncio.sleep(0.05)
+                    cur_f = wm_fail.get_worker(wk_f["id"])
+                    if cur_f and cur_f["status"] == "failed":
+                        break
+                cur_f = wm_fail.get_worker(wk_f["id"])
+                self.assertEqual(cur_f["status"], "failed")
+                self.assertEqual(cur_f["question"], "")
+                self.assertIn("超时", cur_f["error"])
+                wm_fail.reply(wk_f["id"], "重试一次")
+                for _ in range(30):
+                    await asyncio.sleep(0.05)
+                    cur_rec = wm_fail.get_worker(wk_f["id"])
+                    if cur_rec and cur_rec["status"] == "done":
+                        break
+                cur_rec = wm_fail.get_worker(wk_f["id"])
+                self.assertEqual(cur_rec["status"], "done")
+                self.assertEqual(cur_rec["error"], "")
 
                 # Hook API & Diff API
                 app = create_app(config_store=cfg, db=db, frontend_dist=root / "no_dist")
@@ -1077,13 +1161,19 @@ class SpatialAndApiTests(unittest.TestCase):
         from gas.agent.models import _collect_extra_cli_dirs, _resolve_agy_model_and_effort, run_local_cli_turn
         from gas.config import SNAPSHOTS_DIR
 
-        # Verify model-suffix vs --effort conflict resolution
-        self.assertEqual(_resolve_agy_model_and_effort("gemini-4-neon-high", "low", micro_fast=True), ("gemini-4-neon-low", ""))
-        self.assertEqual(_resolve_agy_model_and_effort("gemini-4-neon-high", "low", micro_fast=False), ("gemini-4-neon-high", ""))
-        self.assertEqual(_resolve_agy_model_and_effort("claude-opus-5-5-high", "high", micro_fast=True), ("claude-opus-5-5-low", ""))
-        self.assertEqual(_resolve_agy_model_and_effort("gemini-pro-orchestrator", "high", micro_fast=False), ("gemini-pro-orchestrator", ""))
-        self.assertEqual(_resolve_agy_model_and_effort("gemini-pro-orchestrator", "high", micro_fast=True), ("gemini-pro-orchestrator", ""))
-        self.assertEqual(_resolve_agy_model_and_effort("gemini-3-pro", "high", micro_fast=True), ("gemini-3-pro", "low"))
+        # Verify model-suffix vs --effort strict conflict checking (no silent downgrade)
+        self.assertEqual(_resolve_agy_model_and_effort("gemini-4-neon-high", "high", micro_fast=True), ("gemini-4-neon-high", ""))
+        self.assertEqual(_resolve_agy_model_and_effort("gemini-4-neon-high", "", micro_fast=False), ("gemini-4-neon-high", ""))
+        self.assertEqual(_resolve_agy_model_and_effort("claude-opus-5-5-high", "high", micro_fast=True), ("claude-opus-5-5-high", ""))
+        with self.assertRaisesRegex(ValueError, "冲突"):
+            _resolve_agy_model_and_effort("gemini-4-neon-high", "low", micro_fast=True)
+        with self.assertRaisesRegex(ValueError, "冲突"):
+            _resolve_agy_model_and_effort("gemini-4-neon-high", "low", micro_fast=False)
+        with self.assertRaisesRegex(ValueError, "冲突"):
+            _resolve_agy_model_and_effort("claude-opus-5-5-high", "low", micro_fast=True)
+        self.assertEqual(_resolve_agy_model_and_effort("gemini-pro-orchestrator", "high", micro_fast=False), ("gemini-pro-orchestrator", "high"))
+        self.assertEqual(_resolve_agy_model_and_effort("gemini-pro-orchestrator", "high", micro_fast=True), ("gemini-pro-orchestrator", "high"))
+        self.assertEqual(_resolve_agy_model_and_effort("gemini-3-pro", "high", micro_fast=True), ("gemini-3-pro", "high"))
 
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -1145,7 +1235,8 @@ class SpatialAndApiTests(unittest.TestCase):
             )
             self.assertFalse(res["ok"])
             self.assertNotIn('{"event":', res["text"])
-            self.assertIn("ReadFile", res["text"])
+            self.assertIn("被拒绝", res["text"])
+            self.assertEqual(res["denied_actions"], [{"action": "read_file", "display_name": "ReadFile"}])
             self.assertEqual(len(res["tool_events"]), 2)
             self.assertEqual(res["tool_events"][0]["tool"], "read_file")
             self.assertFalse(res["tool_events"][0]["ok"])

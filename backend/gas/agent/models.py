@@ -607,6 +607,8 @@ class GeminiAPIAdapter:
         try:
             bucket = f"gemini:{self.base_url}:{self.model}"
             max_attempts = max(0, int(max_429_retries)) + 1
+            max_503_retries = 2
+            transient_503_used = 0
             async with create_async_http_client(timeout=httpx.Timeout(timeout, connect=20.0), target_url=self.base_url) as client:
                 attempt = 0
                 while attempt < max_attempts:
@@ -623,7 +625,7 @@ class GeminiAPIAdapter:
                     elif attempt > 0:
                         await asyncio.sleep(min(4.0, 0.8 * attempt))
                     saw_transient_503 = False
-                    for offset, key in enumerate(avail if max_attempts > 1 else avail[:1]):
+                    for offset, key in enumerate(avail):
                         url = f"{base_prefix}/models/{self.model}:generateContent"
                         resp = await client.post(url, params={"key": key}, json=payload)
                         if resp.status_code == 200:
@@ -638,8 +640,13 @@ class GeminiAPIAdapter:
                             _mark_key_cooldown(bucket, key, resp.status_code, resp.headers.get("retry-after"))
                             continue
                         raise RuntimeError(f"Gemini API error ({last_err})")
+                    if saw_transient_503 and transient_503_used < max_503_retries:
+                        transient_503_used += 1
+                        await asyncio.sleep(min(3.0, 0.8 * (2 ** (transient_503_used - 1))))
+                        # Transient 503 gets bounded extra retry without cooling out a healthy single key
+                        continue
                     if saw_transient_503:
-                        for key in avail if max_attempts > 1 else avail[:1]:
+                        for key in avail:
                             _mark_key_cooldown(bucket, key, 503, None)
                     attempt += 1
         except httpx.HTTPError as exc:
