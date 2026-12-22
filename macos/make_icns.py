@@ -55,8 +55,8 @@ def build_icns(src_png: Path, out_icns: Path) -> None:
 
 def main() -> None:
     root = Path(__file__).resolve().parent.parent
-    src = Path(sys.argv[1]) if len(sys.argv) > 1 else (root / "assets" / "dreamcraft_icon.png")
-    dst = Path(sys.argv[2]) if len(sys.argv) > 2 else (root / "assets" / "dreamcraft.icns")
+    src = Path(sys.argv[1]) if len(sys.argv) > 1 else (root / "assets" / "gamecraft_app.png")
+    dst = Path(sys.argv[2]) if len(sys.argv) > 2 else (root / "assets" / "gamecraft.icns")
     build_icns(src, dst)
     print(f"Generated {dst} ({dst.stat().st_size} bytes)")
 

@@ -140,7 +140,7 @@ function findBackendCommand() {
       return { cmd: installedExe, args: ["--server-only", "--port", String(BACKEND_PORT)], cwd: path.dirname(installedExe) };
     }
     const venvPy = localApp ? path.join(localApp, "GameAgentStudio", "venv", "Scripts", "python.exe") : "";
-    const entry = path.join(repoRoot, "dreamcraft_entry.py");
+    const entry = path.join(repoRoot, "gamecraft_entry.py");
     if (venvPy && fs.existsSync(venvPy) && fs.existsSync(entry)) {
       return { cmd: venvPy, args: [entry, "--server-only", "--port", String(BACKEND_PORT)], cwd: repoRoot };
     }
@@ -156,7 +156,7 @@ function findBackendCommand() {
   }
 
   // macOS / Linux
-  const entry = path.join(repoRoot, "dreamcraft_entry.py");
+  const entry = path.join(repoRoot, "gamecraft_entry.py");
   const macVenv = path.join(repoRoot, ".venv-mac", "bin", "python");
   const localVenv = path.join(os.homedir(), "Library", "Application Support", "GameAgentStudio", "venv", "bin", "python");
   const pyCmd = fs.existsSync(macVenv) ? macVenv : fs.existsSync(localVenv) ? localVenv : "python3";
@@ -522,9 +522,7 @@ function resolveWindowIcon() {
   return resolveAssetFile([
     "gamecraft_app.ico",
     "gamecraft_app.png",
-    "dreamcraft_prism_v2.ico",
-    "dreamcraft.ico",
-    "dreamcraft_icon.png",
+    "app.ico",
   ]);
 }
 

@@ -9,7 +9,7 @@
   - Agent 编排 / 模型 / Worker：`backend/gas/agent/{orchestrator,models,tools,workers}.py`
   - 核心引擎：`backend/gas/engines/{mcp_gateway,voice_adapter,voice_intent_engine,voice_realtime,viewport_stream,gemini_dock,spatial_studio,live_tuning}.py`
 - 前端 React + TypeScript + Vite：`frontend/src/`（`App.tsx`、`components/ChatPane.tsx`、`components/DynamicIsland.tsx`、`components/LiveCanvas.tsx`、`hooks/useNativeVoice.ts`、`styles.css`）
-- 桌面打包：`dreamcraft_entry.py`、`.tmp/GameCraft.spec`、`macos/build_mac_app.sh`、`.github/workflows/build-macos.yml`
+- 桌面打包：`gamecraft_entry.py`、`.tmp/GameCraft.spec`、`macos/build_mac_app.sh`、`.github/workflows/build-macos.yml`
 - 路线图：`docs/VOICE_NATIVE_ROADMAP.md`
 
 ## 2. Windows 验证、编译与安全重启规范

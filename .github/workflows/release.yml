@@ -250,7 +250,7 @@ jobs:
           if ($hasSherpa -eq "1") {
             $argsList += @("--collect-all", "sherpa_onnx")
           }
-          $argsList += "dreamcraft_entry.py"
+          $argsList += "gamecraft_entry.py"
           & python @argsList
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 

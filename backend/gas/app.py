@@ -6400,7 +6400,7 @@ def create_app(
 
     # Serve built frontend SPA & brand icon when available
     root_dir = bundle_root()
-    brand_png = root_dir / "assets" / "dreamcraft_icon.png"
+    brand_png = root_dir / "assets" / "gamecraft_app.png"
 
     @app.get("/icon.png")
     async def serve_brand_icon():

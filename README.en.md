@@ -207,6 +207,8 @@ flowchart LR
 <details>
 <summary>Build from source, explore the architecture, and run tests</summary>
 
+Upgrading an older source checkout? Update any custom shortcuts, launch scripts, or voice MCP stdio configurations to point to `gamecraft_entry.py`.
+
 Install Python 3.11 or later, Node.js, and npm. Activate a dedicated Python virtual environment first.
 
 ```shell
@@ -217,7 +219,7 @@ npm ci
 npm run build
 cd ..
 python -m pip install -e ./backend
-python dreamcraft_entry.py
+python gamecraft_entry.py
 ```
 
 The frontend uses React, TypeScript, and Three.js. The [desktop entry point](backend/gas/desktop.py) loads the UI through PyWebView. [FastAPI](backend/gas/app.py) connects the [agent](backend/gas/agent/orchestrator.py), [editor tasks](backend/gas/agent/editor_tasks.py), and [engine tools](backend/gas/engines). Desktop releases are packaged via [macos/build_mac_app.sh](macos/build_mac_app.sh) and [.github/workflows/release.yml](.github/workflows/release.yml).

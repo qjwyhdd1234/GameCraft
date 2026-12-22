@@ -22,7 +22,7 @@ class _FakeFleet:
 
 class TestEvolutionBatch1(unittest.TestCase):
     def test_immutable_sensitive_and_escape_guards(self) -> None:
-        for req in ("backend/gas/desktop.py", "backend/gas/config.py", "backend/gas/engines/updater.py", "GameCraft.spec"):
+        for req in ("gamecraft_entry.py", "backend/gas/desktop.py", "backend/gas/config.py", "backend/gas/engines/updater.py", "GameCraft.spec"):
             self.assertIn(req, IMMUTABLE_PROTECTED_PATHS)
             self.assertTrue(is_immutable_path(req))
         self.assertTrue(is_immutable_path("backend/gas/engines/../desktop.py"))

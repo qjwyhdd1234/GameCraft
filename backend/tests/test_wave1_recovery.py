@@ -298,7 +298,8 @@ class TestWave1Recovery(unittest.TestCase):
 
         repo = Path(__file__).resolve().parents[2]
         script = (repo / "macos/build_mac_app.sh").read_text(encoding="utf-8")
-        self.assertIn('"$ROOT_DIR/dreamcraft_entry.py"', script)
+        self.assertTrue((repo / "gamecraft_entry.py").is_file())
+        self.assertIn('"$ROOT_DIR/gamecraft_entry.py"', script)
         self.assertIn('--paths "$ROOT_DIR/backend"', script)
         self.assertIn('"$ROOT_DIR/frontend/dist:frontend/dist"', script)
         if sys.platform == "darwin":

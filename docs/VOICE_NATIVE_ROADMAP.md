@@ -22,7 +22,7 @@
 - **通道 B｜本地 HTTP + 实时双向 WebSocket 总线**：`http://127.0.0.1:47890/api/voice-agent/*` + `ws://127.0.0.1:47890/ws/voice-agent`
   - 供自研 Python/Swift/Node 客户端及里程碑 3 内置语音直连，支持事件主动推送（方案就绪、用户手点卡片回执、任务进度、急停广播）。
 - **通道 C｜跨平台 Stdio 桥接**：`GameCraft.exe --voice-mcp-stdio`（及 macOS `GameCraft --voice-mcp-stdio`）
-  - 在 `dreamcraft_entry.py` 顶层毫秒级拦截（纯 stdlib，零 WebView/FastAPI 启动开销），自动读取本机 `mcp_gateway_secret.json`，兼容所有仅支持 stdio 的 MCP 客户端。
+  - 在 `gamecraft_entry.py` 顶层毫秒级拦截（纯 stdlib，零 WebView/FastAPI 启动开销），自动读取本机 `mcp_gateway_secret.json`，兼容所有仅支持 stdio 的 MCP 客户端。
 
 ### 1.2 9 大语音语义原语（快慢双速 + 双轨回包）
 所有接口统一返回双轨结构：`spokenSummary`（1~2 句自然口语 ≤ 70 字，无文件路径/代码/Markdown）+ `spokenChoices` + `uiProjection` + `cursor`。

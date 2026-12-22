@@ -619,7 +619,7 @@ class UpdateManager:
         apply_mode = str(check_res.get("applyMode") or "browser")
         latest_ver = str(check_res.get("latestVersion") or "latest")
         dl_url = str(check_res.get("downloadUrl") or "")
-        asset_name = str(check_res.get("assetName") or f"dreamcraft-{latest_ver}.zip")
+        asset_name = str(check_res.get("assetName") or f"GameCraft-{latest_ver}.zip")
         token = str(cfg.get("token") or "")
         tmp_file: Path | None = None
 
@@ -652,7 +652,7 @@ class UpdateManager:
             if updates_root not in target_dir.parents:
                 raise RuntimeError("更新版本号路径安全校验失败。")
             target_dir.mkdir(parents=True, exist_ok=True)
-            safe_name = re.sub(r"[^\w.\-()\u4e00-\u9fff]+", "_", Path(asset_name).name or f"dreamcraft-{latest_ver}.zip")
+            safe_name = re.sub(r"[^\w.\-()\u4e00-\u9fff]+", "_", Path(asset_name).name or f"GameCraft-{latest_ver}.zip")
             dst_file = target_dir / safe_name
             tmp_file = dst_file.with_suffix(dst_file.suffix + ".part")
 
@@ -818,7 +818,7 @@ class UpdateManager:
 
         if apply_mode == "git_pull":
             repo_root = _source_repo_root()
-            entry = (repo_root / "dreamcraft_entry.py") if repo_root else None
+            entry = (repo_root / "gamecraft_entry.py") if repo_root else None
             if entry and entry.is_file():
                 if sys.platform == "win32":
                     bat = UPDATES_DIR / "relaunch_source.cmd"

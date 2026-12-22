@@ -8,7 +8,7 @@ from typing import Any
 from ..bootstrap_recovery import BOOT_LOOP_THRESHOLD, _atomic_write_json, consume_bootstrap, file_version, restore_snapshot, start_boot
 
 IMMUTABLE_PROTECTED_PATHS: tuple[str, ...] = (
-    "dreamcraft_entry.py",
+    "gamecraft_entry.py",
     "backend/gas/bootstrap_recovery.py",
     "backend/gas/engines/evolution_watchdog.py",
     "backend/gas/engines/local_fleet.py",

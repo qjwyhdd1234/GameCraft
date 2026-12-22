@@ -1,6 +1,6 @@
-"""Dreamcraft Studio (`dreamcraft`) CLI — Orca-inspired reverse control plane for external & CLI agents.
+"""GameCraft CLI — Orca-inspired reverse control plane for external & CLI agents.
 
-Allows any CLI agent (`agy`, `codex`, `claude`) or shell script to drive the running Dreamcraft Studio
+Allows any CLI agent (`agy`, `codex`, `claude`) or shell script to drive the running GameCraft
 desktop instance: anti-occlusion captures, 4-view isolated model renders, 8-frame dynamic motion WebP,
 live Playtest gameplay verification, parallel Worker spawning/status, Windows UIAutomation desktop control,
 Git diff queries, and Orca-style agent hook status pings.
@@ -101,7 +101,7 @@ def _print_json(data: Any) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="dreamcraft", description="GameCraft Agent CLI")
+    p = argparse.ArgumentParser(description="GameCraft Agent CLI")
     p.add_argument("--url", default="", help="Override GameCraft server URL")
     p.add_argument("--project", default="", help="Optional project_id override")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -145,7 +145,7 @@ def build_parser() -> argparse.ArgumentParser:
     gp.add_argument("--no-motion", action="store_true")
     gp.add_argument("--keep-playing", action="store_true")
 
-    wk = sub.add_parser("worker", help="Manage parallel Dreamcraft worker agents")
+    wk = sub.add_parser("worker", help="Manage parallel GameCraft worker agents")
     wk_sub = wk.add_subparsers(dest="worker_cmd", required=True)
     wk_sp = wk_sub.add_parser("spawn", help="Start a parallel specialist worker")
     wk_sp.add_argument("--role", default="modeling", choices=["modeling", "scripting", "map", "qa"])
@@ -183,7 +183,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("diff", help="Inspect git diff summary of active game workspace")
     sub.add_parser("usage", help="Fetch live subscription usage / rate-limit telemetry")
 
-    nt = sub.add_parser("notify", help="Report agent lifecycle hook state to Dreamcraft Studio")
+    nt = sub.add_parser("notify", help="Report agent lifecycle hook state to GameCraft")
     nt.add_argument("--session", default="")
     nt.add_argument("--worker", default="")
     nt.add_argument("--state", required=True, choices=["working", "needs_you", "done", "error"])

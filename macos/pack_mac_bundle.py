@@ -61,8 +61,6 @@ def _add_tree(zf: zipfile.ZipFile, src_dir: Path, dst_rel_root: str) -> int:
 
 def build_bundle() -> Path:
     icns = ROOT / "assets" / "gamecraft.icns"
-    if not icns.is_file():
-        icns = ROOT / "assets" / "dreamcraft.icns"
     if not icns.is_file() or icns.read_bytes()[:4] != b"icns":
         raise RuntimeError(f"Missing or invalid Apple .icns icon: {icns}")
 
@@ -84,7 +82,7 @@ def build_bundle() -> Path:
     total_files = 0
     with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         # Core entrypoint + top-level convenient double-click Mac launchers
-        _add_file(zf, ROOT / "dreamcraft_entry.py", "dreamcraft_entry.py")
+        _add_file(zf, ROOT / "gamecraft_entry.py", "gamecraft_entry.py")
         if (ROOT / "version.json").is_file():
             _add_file(zf, ROOT / "version.json", "version.json")
             total_files += 1

@@ -2,7 +2,7 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-if [[ -f "$SCRIPT_DIR/dreamcraft_entry.py" ]]; then
+if [[ -f "$SCRIPT_DIR/gamecraft_entry.py" ]]; then
   ROOT_DIR="$SCRIPT_DIR"
 else
   ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"

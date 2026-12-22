@@ -18,8 +18,8 @@ if not exist "%RUNTIME_DIR%\package.json" (
 copy /y "%SRC_DIR%\package.json" "%RUNTIME_DIR%\package.json" >nul
 copy /y "%SRC_DIR%\main.js" "%RUNTIME_DIR%\main.js" >nul
 copy /y "%SRC_DIR%\preload.js" "%RUNTIME_DIR%\preload.js" >nul
-if exist "%REPO_ROOT%assets\dreamcraft_prism_v2.ico" (
-  copy /y "%REPO_ROOT%assets\dreamcraft_prism_v2.ico" "%RUNTIME_DIR%\dreamcraft_prism_v2.ico" >nul
+if exist "%REPO_ROOT%assets\gamecraft_app.ico" (
+  copy /y "%REPO_ROOT%assets\gamecraft_app.ico" "%RUNTIME_DIR%\gamecraft_app.ico" >nul
 )
 
 if not defined ELECTRON_MIRROR set "ELECTRON_MIRROR=https://npmmirror.com/mirrors/electron/"

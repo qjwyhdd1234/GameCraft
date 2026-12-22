@@ -622,7 +622,7 @@ class VoiceAdapterEngine:
             stdio_cmd = sys.executable
             stdio_args = ["--voice-mcp-stdio"]
         else:
-            entry = Path(__file__).resolve().parents[3] / "dreamcraft_entry.py"
+            entry = Path(__file__).resolve().parents[3] / "gamecraft_entry.py"
             stdio_cmd = sys.executable
             stdio_args = [str(entry), "--voice-mcp-stdio"]
 

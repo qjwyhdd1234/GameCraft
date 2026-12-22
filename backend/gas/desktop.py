@@ -1020,10 +1020,6 @@ def main(argv: list[str] | None = None) -> None:
         assets_root = bundle_root() / "assets"
         icon_file = assets_root / "gamecraft_app.ico"
         if not icon_file.is_file():
-            icon_file = assets_root / "dreamcraft_prism_v2.ico"
-        if not icon_file.is_file():
-            icon_file = assets_root / "dreamcraft.ico"
-        if not icon_file.is_file():
             icon_file = assets_root / "app.ico"
         tray_icon_file = assets_root / "gamecraft_tray.ico"
         if not tray_icon_file.is_file():

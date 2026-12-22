@@ -2,9 +2,9 @@
 
 Invoked via:
     GameCraft.exe --voice-mcp-stdio
-    python dreamcraft_entry.py --voice-mcp-stdio
+    python gamecraft_entry.py --voice-mcp-stdio
 
-Intercepted in `dreamcraft_entry.py` BEFORE importing uvicorn / FastAPI / WebView so startup
+Intercepted in `gamecraft_entry.py` BEFORE importing uvicorn / FastAPI / WebView so startup
 takes <100ms, uses minimal RAM, works identically on Windows and macOS, and never writes logs
 to stdout (strictly preserving JSON-RPC 2.0 framing for Freefall / Claude / Cursor / Opensky).
 """

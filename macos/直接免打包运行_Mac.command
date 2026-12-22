@@ -3,7 +3,7 @@ set -euo pipefail
 
 # 免打包直接启动 GameCraft（首次自动创建轻量 .venv-mac，后续秒开）
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-if [[ -f "$SCRIPT_DIR/dreamcraft_entry.py" ]]; then
+if [[ -f "$SCRIPT_DIR/gamecraft_entry.py" ]]; then
   ROOT_DIR="$SCRIPT_DIR"
 else
   ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -56,4 +56,4 @@ if [[ ! -f "$APP_SUPPORT_MODELS/mobile_sam_image_encoder.onnx" && -f "$ROOT_DIR/
 fi
 
 echo "[GameCraft] 正在启动原生 macOS 桌面窗口 (Apple CoreML 轮廓引擎就绪)..."
-exec "$VENV_DIR/bin/python" "$ROOT_DIR/dreamcraft_entry.py"
+exec "$VENV_DIR/bin/python" "$ROOT_DIR/gamecraft_entry.py"

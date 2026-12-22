@@ -1,4 +1,4 @@
-"""PyInstaller frozen entry point for GameCraft (Desktop GUI + `dreamcraft` CLI)."""
+"""PyInstaller frozen entry point for GameCraft (desktop GUI and CLI)."""
 
 from __future__ import annotations
 

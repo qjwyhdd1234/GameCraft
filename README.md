@@ -265,6 +265,8 @@ flowchart LR
 <details>
 <summary>技术架构、源码运行与测试</summary>
 
+从旧版源码升级时，请将自定义快捷方式、启动脚本和语音 MCP 的 stdio 配置中的 Python 入口更新为 `gamecraft_entry.py`。
+
 准备 Python 3.11 或更高版本、Node.js 和 npm。建议先激活独立的 Python 虚拟环境。
 
 ```shell
@@ -275,7 +277,7 @@ npm ci
 npm run build
 cd ..
 python -m pip install -e ./backend
-python dreamcraft_entry.py
+python gamecraft_entry.py
 ```
 
 前端使用 React、TypeScript 和 Three.js。[桌面入口](backend/gas/desktop.py)通过 PyWebView 加载界面，[FastAPI 后端](backend/gas/app.py)连接 [Agent](backend/gas/agent/orchestrator.py)、[编辑器任务](backend/gas/agent/editor_tasks.py)和[引擎工具](backend/gas/engines)。[桌面发布工作流](.github/workflows/release.yml)使用 PyInstaller 构建发行包。

@@ -110,7 +110,7 @@ else
   echo "  已检测到预编译 frontend/dist（免 Node.js，直接打包）"
 fi
 
-if [[ ! -f "$ROOT_DIR/assets/gamecraft.icns" && ! -f "$ROOT_DIR/assets/dreamcraft.icns" && -f "$ROOT_DIR/assets/dreamcraft_icon.png" ]]; then
+if [[ ! -f "$ROOT_DIR/assets/gamecraft.icns" && -f "$ROOT_DIR/assets/gamecraft_app.png" ]]; then
   echo "  生成 Apple .icns 图标..."
   "$VENV_PY" "$ROOT_DIR/macos/make_icns.py"
 fi
@@ -143,8 +143,6 @@ fi
 ICON_ARGS=()
 if [[ -f "$ROOT_DIR/assets/gamecraft.icns" ]]; then
   ICON_ARGS+=(--icon "$ROOT_DIR/assets/gamecraft.icns")
-elif [[ -f "$ROOT_DIR/assets/dreamcraft.icns" ]]; then
-  ICON_ARGS+=(--icon "$ROOT_DIR/assets/dreamcraft.icns")
 fi
 
 SHERPA_ARGS=()
@@ -214,7 +212,7 @@ fi
   --exclude-module typer \
   --exclude-module pytest \
   --exclude-module tkinter \
-  "$ROOT_DIR/dreamcraft_entry.py"
+  "$ROOT_DIR/gamecraft_entry.py"
 
 APP_PATH="$ROOT_DIR/dist/GameCraft.app"
 PLIST="$APP_PATH/Contents/Info.plist"
