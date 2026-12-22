@@ -442,11 +442,15 @@ class CreationFlowManager:
                         "objectId": oid,
                         "name": f"{asset_record['name']}_{idx + 1}",
                         "assetId": asset_id,
+                        "assetVersionId": immutable_asset_ver,
                         "draftId": draft_id,
+                        "draftVersionId": current_draft_ver,
                         "pos": pos_val,
                         "rotY": float(pl.get("rotY", 0.0)),
                         "scale": float(pl.get("scale", 1.0)),
                         "layer": str(layer or "foliage"),
+                        "parts": copy.deepcopy(asset_record.get("parts") or []),
+                        "vfxSockets": copy.deepcopy(asset_record.get("vfxSockets") or []),
                         "locked": False,
                     }
                     placed_ids.append(oid)
@@ -483,11 +487,15 @@ class CreationFlowManager:
                     "objectId": oid,
                     "name": str(asset_record["name"]),
                     "assetId": asset_id,
+                    "assetVersionId": immutable_asset_ver,
                     "draftId": draft_id,
+                    "draftVersionId": current_draft_ver,
                     "pos": [float(x) for x in pos],
                     "rotY": 0.0,
                     "scale": 1.0,
                     "layer": str(layer or "default"),
+                    "parts": copy.deepcopy(asset_record.get("parts") or []),
+                    "vfxSockets": copy.deepcopy(asset_record.get("vfxSockets") or []),
                     "locked": False,
                 }
                 map_editor._save()
@@ -547,6 +555,14 @@ class CreationFlowManager:
             "placedObjectIds": placed_ids,
             "mapResult": map_result,
             "flowId": flow["flowId"],
+            "envelope": build_operation_envelope(
+                project_id=str((map_result.get("batch") or {}).get("meta", {}).get("projectId") or ""),
+                engine_session_id=bound_studio_id,
+                target_ids=placed_ids or [asset_id],
+                base_revision=current_draft_ver,
+                operation_id=f"op_promote_{uuid.uuid4().hex[:8]}",
+                generation=1,
+            ),
         }
 
     def extract_map_object_to_workbench(
@@ -579,6 +595,7 @@ class CreationFlowManager:
             return {"ok": False, "error": f"map object not found: {object_id}"}
 
         # If already linked to an existing draft, reuse it instead of duplicating
+        existing_ref = (self._state.get("instanceRefs") or {}).get(object_id) or {}
         existing_draft_id = self._state.get("mapObjectToDraft", {}).get(object_id) or obj.get("draftId") or ""
         if existing_draft_id and asset_wb.get_draft(existing_draft_id):
             draft = asset_wb.get_draft(existing_draft_id)
@@ -588,7 +605,7 @@ class CreationFlowManager:
             lib_asset = map_editor.library.get_asset(asset_id) if hasattr(map_editor.library, "get_asset") and asset_id else None
             dims = (lib_asset or {}).get("dimensions") or [2.0, 3.0, 2.0]
             color = (lib_asset or {}).get("colorHex") or "#c8a97e"
-            sockets = (lib_asset or {}).get("vfxSockets") or []
+            sockets = obj.get("vfxSockets") or (lib_asset or {}).get("vfxSockets") or []
             created = asset_wb.create_asset_draft(
                 name=str(obj.get("name") or object_id),
                 category=str((lib_asset or {}).get("category") or "props"),
@@ -603,6 +620,9 @@ class CreationFlowManager:
                     "rotY": float(obj.get("rotY", 0.0)),
                     "scale": float(obj.get("scale", 1.0)),
                     "assetId": asset_id,
+                    "assetVersionId": str(existing_ref.get("assetVersionId") or obj.get("assetVersionId") or ""),
+                    "studioId": str(existing_ref.get("studioId") or ""),
+                    "projectId": str(existing_ref.get("projectId") or ""),
                 },
             )
             existing_draft_id = created["draftId"]
@@ -635,6 +655,14 @@ class CreationFlowManager:
             "draftId": existing_draft_id,
             "reused": reused,
             "draft": copy.deepcopy(draft),
+            "targetContext": {
+                "objectId": object_id,
+                "draftId": existing_draft_id,
+                "assetVersionId": str(existing_ref.get("assetVersionId") or obj.get("assetVersionId") or ""),
+                "studioId": str(existing_ref.get("studioId") or ""),
+                "projectId": str(existing_ref.get("projectId") or ""),
+                "defaultScope": "instance_only",
+            },
             "flowId": flow["flowId"],
         }
 
@@ -650,9 +678,11 @@ class CreationFlowManager:
         draft_version_id: str = "",
         expected_studio_id: str = "",
         expected_project_id: str = "",
+        part_patches: Optional[List[Dict[str, Any]]] = None,
+        idempotency_key: str = "",
     ) -> Dict[str, Any]:
-        """Write a refined workbench draft back to its linked active map instance(s) in-place, honoring locks."""
-        from .asset_vfx_workbench import validate_studio_target_refs
+        """Write a refined workbench draft or surgical field-level part patch back to active map instance(s)."""
+        from .asset_vfx_workbench import _make_recovery, validate_studio_target_refs
 
         self._reload_if_changed()
         draft = asset_wb.get_draft(draft_id)
@@ -669,6 +699,11 @@ class CreationFlowManager:
                 "draftId": draft_id,
                 "expectedDraftVersionId": expected_draft_ver,
                 "currentDraftVersionId": current_draft_ver,
+                "recovery": _make_recovery(
+                    stage="validate_version",
+                    preserved="目标实例与草稿均未改动",
+                    next_actions=["刷新草稿最新版本后再确认写回"],
+                ),
             }
 
         irefs = self._state.get("instanceRefs") or {}
@@ -684,6 +719,12 @@ class CreationFlowManager:
                     "error": "target_instance_removed",
                     "removedObjectIds": removed_targets,
                     "message": "目标地图物件已被撤回移除，无法写回。",
+                    "recovery": _make_recovery(
+                        stage="resolve_target",
+                        preserved="未写入任何已撤回实例",
+                        not_done=removed_targets,
+                        next_actions=["先重做恢复该实例或重新选定在场实例"],
+                    ),
                 }
         else:
             linked = self.get_active_object_ids(draft_id=draft_id)
@@ -702,14 +743,6 @@ class CreationFlowManager:
             oid for oid in linked
             if oid in locked_registry or (objs.get(oid) or {}).get("locked")
         ]
-        if locked_ids:
-            return {
-                "ok": False,
-                "error": "map_object_locked",
-                "lockedObjectIds": locked_ids,
-                "message": "目标地图物件处于锁定状态，请先解锁再写回。",
-            }
-
         scope_map = {
             "single": "instance_only",
             "instance_only": "instance_only",
@@ -720,6 +753,20 @@ class CreationFlowManager:
         }
         wb_scope = scope_map.get(str(scope or "single").lower(), "instance_only")
         targets = linked[:1] if wb_scope == "instance_only" else linked
+        target_locked = [oid for oid in targets if oid in locked_ids]
+        if target_locked:
+            return {
+                "ok": False,
+                "error": "map_object_locked",
+                "lockedObjectIds": target_locked,
+                "message": "目标地图物件处于锁定状态，请先解锁再写回。",
+                "recovery": _make_recovery(
+                    stage="check_locks",
+                    preserved="锁定物件与其余实例均未被修改",
+                    not_done=target_locked,
+                    next_actions=["先解锁目标物件再写回", "或改选未锁定的实例"],
+                ),
+            }
 
         if bridge is not None:
             guard = await validate_studio_target_refs(
@@ -737,25 +784,55 @@ class CreationFlowManager:
                     "targetObjectIds": targets,
                     "expectedStudioId": guard.get("expectedStudioId"),
                     "liveStudioId": guard.get("liveStudioId"),
+                    "recovery": _make_recovery(
+                        stage="validate_target",
+                        preserved="原工程与其他实例均未修改",
+                        not_done=targets,
+                        next_actions=["切回原 Studio 工程后再写回", "或重新在当前工程选定目标"],
+                    ),
                 }
             live_sid = str(guard["liveStudioId"])
-            res = await asset_wb.replace_in_place(
-                bridge,
-                target_object_ids=targets,
-                draft_id=draft_id,
-                scope=wb_scope,
-                register_to_library=True,
-                library=map_editor.library,
-                expected_studio_id=live_sid,
-            )
+            if part_patches and wb_scope == "instance_only" and hasattr(asset_wb, "patch_instance_parts_in_place"):
+                res = await asset_wb.patch_instance_parts_in_place(
+                    bridge,
+                    target_object_id=targets[0],
+                    patch_parts=part_patches,
+                    expected_studio_id=live_sid,
+                    expected_project_id=expected_project_id,
+                    instance_refs=irefs,
+                    idempotency_key=idempotency_key,
+                    draft_id=draft_id,
+                    draft_version_id=current_draft_ver,
+                )
+            else:
+                res = await asset_wb.replace_in_place(
+                    bridge,
+                    target_object_ids=targets,
+                    draft_id=draft_id,
+                    scope=wb_scope,
+                    register_to_library=True,
+                    library=map_editor.library,
+                    expected_studio_id=live_sid,
+                )
         else:
-            # Offline in-place writeback preserving map transform (pos/rotY/scale)
+            # Offline in-place writeback preserving map transform (pos/rotY/scale) & untouched parts
             updated: List[str] = []
             for oid in targets:
                 cur = map_editor._state.setdefault("objects", {}).get(oid)
                 if cur is not None:
-                    cur["name"] = draft.get("name") or cur.get("name")
-                    cur["colorHex"] = draft.get("colorHex") or cur.get("colorHex")
+                    if part_patches:
+                        cur_parts = cur.setdefault("parts", copy.deepcopy(draft.get("parts") or []))
+                        by_name = {str(p.get("name")): p for p in cur_parts if isinstance(p, dict)}
+                        for pp in part_patches:
+                            pname = str(pp.get("name") or "")
+                            flds = pp.get("fields") if isinstance(pp.get("fields"), dict) else pp
+                            if pname in by_name and isinstance(flds, dict):
+                                for fk, fv in flds.items():
+                                    if fk in ("color", "transparency", "size", "pos", "rot", "shape", "material"):
+                                        by_name[pname][fk] = copy.deepcopy(fv)
+                    else:
+                        cur["name"] = draft.get("name") or cur.get("name")
+                        cur["colorHex"] = draft.get("colorHex") or cur.get("colorHex")
                     cur["draftId"] = draft_id
                     cur["draftVersionId"] = current_draft_ver
                     cur["updatedAt"] = _now_iso()
@@ -768,6 +845,12 @@ class CreationFlowManager:
                     "error": "当前未连接 Studio，且没有可离线更新的目标物件。",
                     "updatedObjectIds": [],
                     "preservedTransforms": True,
+                    "recovery": _make_recovery(
+                        stage="studio_disconnected",
+                        preserved="本地草稿已保留，未发生误写",
+                        not_done=targets,
+                        next_actions=["连接 Studio 后重新执行写回"],
+                    ),
                 }
             else:
                 res = {
@@ -775,6 +858,7 @@ class CreationFlowManager:
                     "mode": "offline_writeback",
                     "updatedObjectIds": updated,
                     "preservedTransforms": True,
+                    "readbackVerified": False,
                 }
 
         flow = self._ensure_active_flow("local_refinement")
@@ -783,20 +867,224 @@ class CreationFlowManager:
             "draftId": draft_id,
             "draftVersionId": current_draft_ver,
             "scope": wb_scope,
+            "patchMode": "patch_diff" if part_patches else "replace",
             "targetObjectIds": targets,
             "at": _now_iso(),
         })
         flow["updatedAt"] = _now_iso()
         self._save()
 
-        return {
+        out: Dict[str, Any] = {
             "ok": bool(res.get("ok", True)),
             "draftId": draft_id,
             "draftVersionId": current_draft_ver,
             "scope": wb_scope,
             "targetObjectIds": targets,
+            "readbackVerified": bool(res.get("readbackVerified", False)),
+            "alreadyExecuted": bool(res.get("alreadyExecuted", False)),
+            "replacementId": res.get("replacementId"),
             "result": res,
             "flowId": flow["flowId"],
+            "envelope": build_operation_envelope(
+                project_id=str(expected_project_id or ""),
+                engine_session_id=str(res.get("studioId") or expected_studio_id or ""),
+                target_ids=targets,
+                base_revision=current_draft_ver,
+                operation_id=str(res.get("replacementId") or f"op_wb_{uuid.uuid4().hex[:8]}"),
+                generation=1,
+            ),
+        }
+        if isinstance(res.get("recovery"), dict):
+            out["recovery"] = res["recovery"]
+        return out
+
+    async def undo_instance_edit(
+        self,
+        *,
+        object_id: str,
+        asset_wb: Any,
+        replacement_id: str = "",
+        bridge: Any = None,
+        expected_studio_id: str = "",
+        expected_project_id: str = "",
+    ) -> Dict[str, Any]:
+        """Safely undo an instance edit via 3-way field-level diff (preserves manual roof & Studio move)."""
+        from .asset_vfx_workbench import _make_recovery, validate_studio_target_refs
+
+        self._reload_if_changed()
+        oid = str(object_id or "").strip()
+        irefs = self._state.get("instanceRefs") or {}
+        if bridge is None:
+            return {
+                "ok": False,
+                "error": "cross_restart_undo_unavailable",
+                "message": "Studio 未连接，无法安全执行跨重启实机撤回；可使用草稿版本历史恢复。",
+                "targetObjectId": oid,
+                "recovery": _make_recovery(
+                    stage="studio_disconnected",
+                    preserved="当前实例与人工修改均未变动",
+                    not_done=[oid] if oid else [],
+                    next_actions=["连接原 Studio 工程后再撤回", "或前往草稿版本历史恢复旧版本"],
+                ),
+            }
+        guard = await validate_studio_target_refs(
+            [oid],
+            bridge=bridge,
+            instance_refs=irefs,
+            expected_studio_id=expected_studio_id,
+            expected_project_id=expected_project_id,
+        )
+        if not guard.get("ok"):
+            return {
+                **guard,
+                "recovery": _make_recovery(
+                    stage="validate_target",
+                    preserved="目标实例未变动",
+                    not_done=[oid],
+                    next_actions=["切回原 Studio 工程后再撤回"],
+                ),
+            }
+        res = await asset_wb.rollback_replacement(
+            bridge,
+            replacement_id=replacement_id or None,
+            target_object_id=oid,
+        )
+        if isinstance(res, dict) and not res.get("ok") and res.get("error") == "no_rollback_target":
+            return {
+                **res,
+                "error": "cross_restart_undo_unavailable",
+                "cause": "no_rollback_target",
+                "envelope": build_operation_envelope(
+                    project_id=str(expected_project_id or ""),
+                    engine_session_id=str(expected_studio_id or ""),
+                    target_ids=[oid] if oid else [],
+                    operation_id=str(replacement_id or f"op_undo_{uuid.uuid4().hex[:8]}"),
+                ),
+            }
+        if isinstance(res, dict):
+            res = {
+                **res,
+                "envelope": build_operation_envelope(
+                    project_id=str(expected_project_id or ""),
+                    engine_session_id=str(expected_studio_id or ""),
+                    target_ids=[oid] if oid else [],
+                    operation_id=str(res.get("replacementId") or replacement_id or f"op_undo_{uuid.uuid4().hex[:8]}"),
+                ),
+            }
+        return res
+
+    async def build_world_state_snapshot(
+        self,
+        *,
+        map_editor: Any,
+        asset_wb: Any,
+        vfx_wb: Any,
+        bridge: Any = None,
+        project_id: str = "",
+        target_object_ids: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        """Unified World-State Readback strictly separating engineFacts, computed, and constraints."""
+        from .map_editor import build_read_map_objects_luau, editable_studio_id
+
+        self._reload_if_changed()
+        if hasattr(asset_wb, "reload_state"):
+            asset_wb.reload_state()
+        if hasattr(vfx_wb, "reload_state"):
+            vfx_wb.reload_state()
+        map_snap = map_editor.snapshot_state(project_id=project_id)
+        irefs = self._state.get("instanceRefs") or {}
+        active_refs = {
+            oid: copy.deepcopy(r)
+            for oid, r in irefs.items()
+            if isinstance(r, dict) and r.get("status") != "removed"
+            and (not project_id or str(r.get("projectId") or "") in ("", project_id))
+        }
+        removed_refs = [
+            oid for oid, r in irefs.items()
+            if isinstance(r, dict) and r.get("status") == "removed"
+        ]
+        # Collect objectIds to probe in Studio
+        probe_ids = list(dict.fromkeys([
+            *(str(x).strip() for x in (target_object_ids or []) if str(x).strip()),
+            *list(active_refs.keys()),
+        ]))
+        for b in (map_editor._state.get("batches") or []):
+            if b.get("status") == "undone":
+                continue
+            for oid in (b.get("objectIds") or []):
+                if oid not in probe_ids:
+                    probe_ids.append(oid)
+
+        engine_facts: Dict[str, Any] = {
+            "connected": False,
+            "studioId": "",
+            "unverified": True,
+            "objects": {},
+            "checkedObjectIds": probe_ids,
+        }
+        if bridge is not None:
+            try:
+                studios = await bridge.list_studios(poll_attempts=1, poll_delay=0.05)
+                live_sid = editable_studio_id(studios)
+                if live_sid:
+                    engine_facts["connected"] = True
+                    engine_facts["studioId"] = live_sid
+                    if probe_ids:
+                        rb = await bridge.execute_luau(build_read_map_objects_luau(probe_ids), studio_id=live_sid, timeout=10.0)
+                        live_objs = rb.get("objects") if isinstance(rb, dict) and rb.get("ok") else None
+                        if live_objs == []:
+                            live_objs = {}
+                        if isinstance(live_objs, dict):
+                            engine_facts["objects"] = live_objs
+                            engine_facts["unverified"] = False
+                    else:
+                        engine_facts["unverified"] = False
+            except Exception as exc:
+                engine_facts["error"] = str(exc) or "studio_readback_failed"
+
+        draft_versions = {
+            did: {
+                "versionId": str(d.get("versionId") or ""),
+                "versionLocked": bool(d.get("versionLocked", False)),
+                "partCount": len(d.get("parts") or []),
+                "hasManualOverlay": bool(
+                    isinstance(d.get("manualOverlay"), dict)
+                    and (d["manualOverlay"].get("added") or d["manualOverlay"].get("overrides") or d["manualOverlay"].get("removed"))
+                ),
+            }
+            for did, d in (asset_wb._state.get("drafts") or {}).items()
+            if isinstance(d, dict)
+        }
+        mounts = vfx_wb.list_mounts(active_only=True) if hasattr(vfx_wb, "list_mounts") else []
+        locked_map = dict(map_snap.get("lockedObjects") or {})
+        return {
+            "ok": True,
+            "projectId": str(project_id or ""),
+            "engineFacts": engine_facts,
+            "computed": {
+                "instanceRefs": active_refs,
+                "activeInstanceCount": len(active_refs),
+                "removedInstanceIds": removed_refs,
+                "removedInstanceCount": len(removed_refs),
+                "draftVersions": draft_versions,
+                "vfxMounts": mounts,
+                "activeVfxMountCount": len(mounts),
+                "terrainOpCount": len(map_snap.get("terrainHistory") or []),
+                "batchCount": len(map_snap.get("batches") or []),
+                "redoCount": int(map_snap.get("redoCount") or 0),
+                "roadCorridors": list(map_snap.get("roadCorridors") or []),
+            },
+            "constraints": {
+                "lockedObjectIds": sorted(locked_map.keys()),
+                "lockedObjects": locked_map,
+                "lockedDraftIds": sorted(did for did, info in draft_versions.items() if info["versionLocked"]),
+            },
+            "envelope": build_operation_envelope(
+                project_id=str(project_id or ""),
+                engine_session_id=str(engine_facts.get("studioId") or ""),
+                target_ids=probe_ids,
+                operation_id=f"op_ws_{uuid.uuid4().hex[:8]}",
+            ),
         }
 
     async def attach_vfx_and_sync(
@@ -812,23 +1100,56 @@ class CreationFlowManager:
         bridge: Any = None,
         expected_studio_id: str = "",
         expected_project_id: str = "",
+        target_object_ids: Optional[List[str]] = None,
+        scope: str = "draft_all",
+        sync_draft_socket: Optional[bool] = None,
     ) -> Dict[str, Any]:
-        """Attach a VFX preset to a draft's socket and optionally sync it to active linked map instances."""
-        from .asset_vfx_workbench import validate_studio_target_refs
+        """Attach a VFX preset to a draft (draft_all) or ONLY specified instance(s) (instance_only)."""
+        from .asset_vfx_workbench import _make_recovery, validate_studio_target_refs
 
         self._reload_if_changed()
-        draft = asset_wb.get_draft(draft_id)
-        if not draft:
+        has_draft = bool(str(draft_id or "").strip())
+        draft = asset_wb.get_draft(draft_id) if has_draft else None
+        if has_draft and not draft:
             return {"ok": False, "error": f"draft not found: {draft_id}"}
         preset = vfx_wb.get_preset(vfx_id)
         if not preset:
             return {"ok": False, "error": f"vfx preset not found: {vfx_id}"}
 
-        # Resolve active targets ONLY (skip removed refs from undo)
-        all_linked = list(self._state.get("draftToMapObjects", {}).get(draft_id) or [])
+        scope_norm = str(scope or ("instance_only" if target_object_ids else "draft_all")).strip().lower()
+        is_single_scope = scope_norm in ("single", "instance_only") or bool(target_object_ids)
+        should_sync_draft = bool(draft is not None) and ((not is_single_scope) if sync_draft_socket is None else bool(sync_draft_socket))
+
         irefs = self._state.get("instanceRefs") or {}
-        linked_oids = self.get_active_object_ids(draft_id=draft_id, object_ids=all_linked)
-        skipped_inactive = [oid for oid in all_linked if oid not in linked_oids]
+        if target_object_ids:
+            all_linked = [str(x).strip() for x in target_object_ids if str(x).strip()]
+            removed_explicit = [
+                oid for oid in all_linked
+                if isinstance(irefs.get(oid), dict) and irefs[oid].get("status") == "removed"
+            ]
+            if removed_explicit:
+                return {
+                    "ok": False,
+                    "studioApplied": False,
+                    "error": "target_instance_removed",
+                    "removedObjectIds": removed_explicit,
+                    "syncedMapObjectIds": [],
+                    "plannedMapObjectIds": [],
+                    "recovery": _make_recovery(
+                        stage="resolve_target",
+                        preserved="未挂载到已撤回实例，草稿未改动",
+                        not_done=removed_explicit,
+                        next_actions=["先重做恢复目标实例或改选在场实例"],
+                    ),
+                }
+            linked_oids = list(dict.fromkeys(all_linked))
+            skipped_inactive: List[str] = []
+        else:
+            all_linked = list(self._state.get("draftToMapObjects", {}).get(draft_id) or [])
+            linked_oids = self.get_active_object_ids(draft_id=draft_id, object_ids=all_linked)
+            skipped_inactive = [oid for oid in all_linked if oid not in linked_oids]
+            if scope_norm in ("single", "instance_only"):
+                linked_oids = linked_oids[:1]
 
         # Validate ALL target instanceRefs project ownership BEFORE mutating draft or writing to Studio
         locked_sid = str(expected_studio_id or "").strip()
@@ -852,24 +1173,34 @@ class CreationFlowManager:
                     "vfxId": vfx_id,
                     "draftId": draft_id,
                     "socketName": socket_name,
+                    "scope": "instance_only" if is_single_scope else "draft_all",
                     "targetObjectIds": linked_oids,
                     "syncedMapObjectIds": [],
                     "plannedMapObjectIds": [],
                     "skippedInactiveObjectIds": skipped_inactive,
+                    "completedObjectIds": [],
+                    "remainingObjectIds": linked_oids,
+                    "recovery": _make_recovery(
+                        stage="validate_target",
+                        preserved="草稿挂点与另一个工程均未改动",
+                        not_done=linked_oids,
+                        next_actions=["切回原 Studio 工程后再挂载特效", "或仅在本地草稿预览"],
+                    ),
                 }
             locked_sid = str(guard["expectedStudioId"])
 
-        # Ensure socket exists on draft (only after target validation passed)
-        sockets = list(draft.get("vfxSockets") or [])
-        if not any(str(s.get("name") or "") == socket_name for s in sockets):
-            sockets.append({"name": socket_name, "offset": [0.0, 1.0, 0.0], "attachedVfxId": vfx_id})
-        else:
-            for s in sockets:
-                if str(s.get("name") or "") == socket_name:
-                    s["attachedVfxId"] = vfx_id
-        res_cfg = asset_wb.configure_rig_and_sockets(draft_id, sockets=sockets)
-        if not res_cfg.get("ok"):
-            return res_cfg
+        # Only mutate the shared draft socket when explicitly scoped to draft_all / requested
+        if should_sync_draft and draft is not None:
+            sockets = list(draft.get("vfxSockets") or [])
+            if not any(str(s.get("name") or "") == socket_name for s in sockets):
+                sockets.append({"name": socket_name, "offset": [0.0, 1.0, 0.0], "attachedVfxId": vfx_id})
+            else:
+                for s in sockets:
+                    if str(s.get("name") or "") == socket_name:
+                        s["attachedVfxId"] = vfx_id
+            res_cfg = asset_wb.configure_rig_and_sockets(draft_id, sockets=sockets)
+            if not res_cfg.get("ok"):
+                return res_cfg
 
         synced_oids: List[str] = []
         planned_oids: List[str] = []
@@ -897,13 +1228,14 @@ class CreationFlowManager:
         flow = self._ensure_active_flow("standalone_prop_asset")
         if vfx_id not in flow["links"]["vfxIds"]:
             flow["links"]["vfxIds"].append(vfx_id)
-        if draft_id not in flow["links"]["draftIds"]:
+        if draft_id and draft_id not in flow["links"]["draftIds"]:
             flow["links"]["draftIds"].append(draft_id)
         flow["history"].append({
             "action": "attach_vfx_sync",
             "vfxId": vfx_id,
             "draftId": draft_id,
             "socketName": socket_name,
+            "scope": "instance_only" if is_single_scope else "draft_all",
             "syncedMapObjects": synced_oids,
             "plannedMapObjects": planned_oids,
             "skippedInactiveObjects": skipped_inactive,
@@ -919,16 +1251,62 @@ class CreationFlowManager:
             "vfxId": vfx_id,
             "draftId": draft_id,
             "socketName": socket_name,
+            "scope": "instance_only" if is_single_scope else "draft_all",
+            "draftSocketUpdated": should_sync_draft,
             "syncedMapObjectIds": synced_oids,
             "plannedMapObjectIds": planned_oids,
             "skippedInactiveObjectIds": skipped_inactive,
+            "completedObjectIds": list(batch_res.get("completedObjectIds") or synced_oids),
+            "remainingObjectIds": list(batch_res.get("remainingObjectIds") or []),
             "batchResult": batch_res,
             "flowId": flow["flowId"],
+            "envelope": build_operation_envelope(
+                project_id=str(expected_project_id or ""),
+                engine_session_id=str(locked_sid or expected_studio_id or ""),
+                target_ids=linked_oids,
+                base_revision=str((draft or {}).get("versionId") or ""),
+                operation_id=f"op_vfx_{uuid.uuid4().hex[:8]}",
+                generation=1,
+            ),
         }
-        if not out["ok"] and batch_res.get("error"):
-            out["error"] = batch_res["error"]
-            out["errorCode"] = batch_res.get("errorCode")
+        if not out["ok"]:
+            if batch_res.get("error"):
+                out["error"] = batch_res["error"]
+                out["errorCode"] = batch_res.get("errorCode")
+            out["recovery"] = _make_recovery(
+                stage="batch_attach_vfx",
+                preserved=(
+                    f"已完成 {len(synced_oids)} 个实例挂载；其余未执行"
+                    if synced_oids
+                    else "未写入其他工程"
+                ),
+                completed_object_ids=synced_oids,
+                not_done=list(out["remainingObjectIds"]),
+                next_actions=["返回原 Studio 工程核对已完成项后继续"],
+            )
         return out
+
+
+def build_operation_envelope(
+    *,
+    project_id: str = "",
+    engine_session_id: str = "",
+    target_ids: Optional[List[str]] = None,
+    base_revision: str = "",
+    plan_id: str = "",
+    operation_id: str = "",
+    generation: int = 1,
+) -> Dict[str, Any]:
+    """Unified lightweight operation envelope shared across UI / Agent / Voice / MCP."""
+    return {
+        "projectId": str(project_id or ""),
+        "engineSessionId": str(engine_session_id or ""),
+        "targetIds": [str(x) for x in (target_ids or []) if str(x)],
+        "baseRevision": str(base_revision or ""),
+        "planId": str(plan_id or ""),
+        "operationId": str(operation_id or f"op_{uuid.uuid4().hex[:10]}"),
+        "generation": int(generation or 1),
+    }
 
 
 def link_placed_map_objects(
@@ -988,3 +1366,14 @@ def link_placed_map_objects(
     if linked_count:
         creation_flow._save()
     return linked_count
+
+
+def link_map_placement_result(
+    creation_flow: "CreationFlowManager",
+    map_editor: Any,
+    result: Dict[str, Any],
+    *,
+    project_id: str = "",
+) -> int:
+    """Shared 1-liner for place / place_preset / scatter_apply across HTTP & Agent."""
+    return link_placed_map_objects(creation_flow, map_editor, result, project_id=project_id)

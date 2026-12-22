@@ -15,22 +15,22 @@ from ..engines.playable_template import PlaytestTuningManager
 CREATOR_WORKBENCH_TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "name": "map_editor_action",
-        "description": "Map editor & asset library: catalog, state, search_assets, lock, road, place, scatter_estimate, scatter_apply, undo, undo_batches, redo, save_preset, place_preset, sculpt_terrain, undo_terrain, validate_spatial, apply_atmosphere, manage_layer, handoff_context.",
+        "description": "Map editor & asset library: catalog, state, search_assets, lock, road, place, scatter_estimate, scatter_apply, undo, undo_batches, redo, save_preset, place_preset, sculpt_terrain, undo_terrain, inspect_terrain_region, find_buildable_areas, spatial_probe, validate_spatial, apply_atmosphere, manage_layer, handoff_context.",
         "parameters": {"type": "object", "properties": {"action": {"type": "string"}, "payload": {"type": "object"}}, "required": ["action"]},
     },
     {
         "name": "playable_loop_action",
-        "description": "Playable template & live feel tuning: templates, create, deploy, tune, variant, commit, discard, observe.",
+        "description": "Playable template & live feel tuning: templates, create, deploy, tune, variant, commit, discard, observe, recover.",
         "parameters": {"type": "object", "properties": {"action": {"type": "string"}, "session_id": {"type": "string"}, "payload": {"type": "object"}}, "required": ["action"]},
     },
     {
         "name": "asset_workbench_action",
-        "description": "Modeling workbench: catalog, list_drafts, create_draft, replace_in_place, rollback, save_version, list_versions, restore_version, diff_versions, set_version_lock, update_material, apply_material_preset, configure_rig, validate_rig, configure_damage_states, export_roundtrip, import_roundtrip, audit_quality, tree_presets, configure_tree, voice_tune_tree.",
+        "description": "Modeling workbench: catalog, list_drafts, create_draft, replace_in_place, rollback, save_version, list_versions, restore_version, diff_versions, set_version_lock, set_manual_overlay, get_manual_overlay, clear_manual_overlay, generate_parametric_prop, update_material, apply_material_preset, configure_rig, validate_rig, configure_damage_states, export_roundtrip, import_roundtrip, audit_quality, tree_presets, configure_tree, voice_tune_tree.",
         "parameters": {"type": "object", "properties": {"action": {"type": "string"}, "payload": {"type": "object"}}, "required": ["action"]},
     },
     {
         "name": "vfx_workbench_action",
-        "description": "Layered VFX editor: catalog, list_presets, create_preset, preview_offline, update_layer, attach_to_socket, configure_timeline, add_timeline_cue, preview_timeline, bind_event, list_event_bindings, build_event_luau, export_bundle, import_bundle, clone_preset, batch_attach, audit_budget.",
+        "description": "Layered VFX editor: catalog, list_presets, create_preset, preview_offline, update_layer, attach_to_socket, list_mounts, set_mount_enabled, detach_mount, configure_timeline, add_timeline_cue, preview_timeline, bind_event, list_event_bindings, build_event_luau, export_bundle, import_bundle, clone_preset, batch_attach, audit_budget.",
         "parameters": {"type": "object", "properties": {"action": {"type": "string"}, "vfx_id": {"type": "string"}, "layer_id": {"type": "string"}, "payload": {"type": "object"}}, "required": ["action"]},
     },
     {
@@ -45,7 +45,7 @@ CREATOR_WORKBENCH_TOOL_SCHEMAS: list[dict[str, Any]] = [
     },
     {
         "name": "creation_flow_action",
-        "description": "Flexible non-linear creation flow & bidirectional cross-workbench handoff: catalog, state, start_flow, promote_to_map, extract_from_map, writeback_to_map, attach_vfx_sync, bind_concept.",
+        "description": "Flexible non-linear creation flow & bidirectional cross-workbench handoff: catalog, state, world_state_snapshot, start_flow, promote_to_map, extract_from_map, writeback_to_map, undo_instance_edit, attach_vfx_sync, bind_concept.",
         "parameters": {"type": "object", "properties": {"action": {"type": "string"}, "payload": {"type": "object"}}, "required": ["action"]},
     },
 ]
@@ -73,10 +73,15 @@ async def _exec_map_editor(action: str, payload: dict[str, Any], data_dir: Path,
     if action == "lock":
         return await me.set_locks(bridge, payload.get("studioId"), list(payload.get("objects") or []), locked=bool(payload.get("locked", True)))
     if action == "place":
-        return await me.place_asset(bridge, asset_id=str(payload.get("assetId") or "camp_tent"), pos=list(payload.get("pos") or [0, 0, 0]), layer=str(payload.get("layer") or "default"),
-                                    rot_y=float(payload.get("rotY", 0)), scale=float(payload.get("scale", 1)),
-                                    locked=bool(payload.get("locked")), snap_to_ground=bool(payload.get("snapToGround", True)),
-                                    name=str(payload.get("name") or ""))
+        res = await me.place_asset(bridge, asset_id=str(payload.get("assetId") or "camp_tent"), pos=list(payload.get("pos") or [0, 0, 0]), layer=str(payload.get("layer") or "default"),
+                                   rot_y=float(payload.get("rotY", 0)), scale=float(payload.get("scale", 1)),
+                                   locked=bool(payload.get("locked")), snap_to_ground=bool(payload.get("snapToGround", True)),
+                                   name=str(payload.get("name") or ""))
+        if isinstance(res, dict) and res.get("ok"):
+            from ..engines.creation_flow import CreationFlowManager, link_map_placement_result
+            cf = workbench_service(CreationFlowManager, data_dir)
+            link_map_placement_result(cf, me, res, project_id=str(payload.get("projectId") or ""))
+        return res
     if action == "scatter_apply":
         res = await scatter_request(me, payload, apply=True, bridge=bridge)
         if isinstance(res, dict) and res.get("ok"):
@@ -89,7 +94,12 @@ async def _exec_map_editor(action: str, payload: dict[str, Any], data_dir: Path,
     if action == "save_preset":
         return me.library.save_preset(str(payload.get("name") or "camp_preset"), list(payload.get("items") or []), list(payload.get("tags") or []))
     if action == "place_preset":
-        return await me.place_preset(bridge, preset_id=str(payload.get("presetId") or ""), anchor_pos=list(payload.get("anchorPos") or [0, 0, 0]))
+        res = await me.place_preset(bridge, preset_id=str(payload.get("presetId") or ""), anchor_pos=list(payload.get("anchorPos") or [0, 0, 0]))
+        if isinstance(res, dict) and res.get("ok"):
+            from ..engines.creation_flow import CreationFlowManager, link_map_placement_result
+            cf = workbench_service(CreationFlowManager, data_dir)
+            link_map_placement_result(cf, me, res, project_id=str(payload.get("projectId") or ""))
+        return res
     if action == "catalog":
         return me.get_catalog()
     if action == "sculpt_terrain":
@@ -105,7 +115,34 @@ async def _exec_map_editor(action: str, payload: dict[str, Any], data_dir: Path,
             label=str(payload.get("label") or ""),
         )
     if action == "undo_terrain":
-        return await me.undo_terrain_op(bridge, payload.get("opId"))
+        return await me.undo_terrain_op(bridge, payload.get("opId"), project_id=str(payload.get("projectId") or ""))
+    if action == "inspect_terrain_region":
+        return me.inspect_terrain_region(
+            region=payload.get("region"),
+            project_id=str(payload.get("projectId") or ""),
+        )
+    if action == "find_buildable_areas":
+        live_b = bridge if (bridge is not None and (not callable(getattr(bridge, "has_live_connection", None)) or bridge.has_live_connection())) else None
+        return await me.find_buildable_areas_live(
+            live_b,
+            center=payload.get("center") or payload.get("near"),
+            search_radius=float(payload.get("searchRadius", 60.0)),
+            min_size=payload.get("minSize"),
+            avoid=payload.get("avoid"),
+            limit=int(payload.get("limit", 5)),
+            step=float(payload.get("step", 8.0)),
+            max_slope=float(payload.get("maxSlope", 15.0)),
+        )
+    if action == "spatial_probe":
+        live_b = bridge if (bridge is not None and (not callable(getattr(bridge, "has_live_connection", None)) or bridge.has_live_connection())) else None
+        return await me.probe_spatial_points(
+            live_b,
+            points=payload.get("points"),
+            los_from=payload.get("losFrom"),
+            los_to=payload.get("losTo"),
+            clearance_height=float(payload.get("clearanceHeight", 8.0)),
+            exclude_object_ids=payload.get("excludeObjectIds"),
+        )
     if action == "validate_spatial":
         return me.validate_spatial_layout(
             min_clearance=float(payload.get("minClearance", 4.0)),
@@ -156,6 +193,8 @@ async def _exec_playable(action: str, sid: str, payload: dict[str, Any], data_di
         return await pm.discard_uncommitted(bridge, sid)
     if action == "observe":
         return pm.record_observation(sid, understood_goal_sec=payload.get("understoodGoalSec"), completed=bool(payload.get("completed", False)), retries=int(payload.get("retries") or 0), notes=str(payload.get("notes") or ""))
+    if action == "recover":
+        return await pm.recover_session(sid, bridge=bridge)
     return {"ok": False, "error": f"unknown playable_loop_action: {action}"}
 
 
@@ -173,7 +212,35 @@ async def _exec_asset_vfx(name: str, action: str, args: dict[str, Any], payload:
         if action == "catalog":
             return aw.get_catalog()
         if action == "save_version":
-            return aw.save_version(str(payload.get("draftId") or ""), label=str(payload.get("label") or ""), note=str(payload.get("note") or ""), author=str(payload.get("author") or "user"))
+            return aw.save_version(
+                str(payload.get("draftId") or ""),
+                label=str(payload.get("label") or ""),
+                note=str(payload.get("note") or ""),
+                author=str(payload.get("author") or "user"),
+                parts=payload.get("parts"),
+                scale_xyz=payload.get("scaleXYZ"),
+                tint_hex=str(payload.get("tintHex") or ""),
+                vfx_sockets=payload.get("vfxSockets"),
+                expected_version_id=str(payload.get("expectedVersionId") or ""),
+            )
+        if action == "set_manual_overlay":
+            return aw.set_manual_overlay(
+                str(payload.get("draftId") or ""),
+                payload.get("overlay") if isinstance(payload.get("overlay"), dict) else payload,
+                merge=bool(payload.get("merge", False)),
+            )
+        if action == "get_manual_overlay":
+            return aw.get_manual_overlay(str(payload.get("draftId") or ""))
+        if action == "clear_manual_overlay":
+            return aw.clear_manual_overlay(str(payload.get("draftId") or ""))
+        if action == "generate_parametric_prop":
+            return aw.generate_parametric_prop_draft(
+                preset_id=str(payload.get("presetId") or "cabin"),
+                params=payload.get("params") if isinstance(payload.get("params"), dict) else None,
+                draft_id=str(payload.get("draftId") or ""),
+                name=str(payload.get("name") or ""),
+                palette_id=str(payload.get("paletteId") or ""),
+            )
         if action == "list_versions":
             return aw.list_versions(str(payload.get("draftId") or ""))
         if action == "restore_version":
@@ -243,7 +310,56 @@ async def _exec_asset_vfx(name: str, action: str, args: dict[str, Any], payload:
     if action == "update_layer":
         return vw.update_vfx_layer(vid, lid, dict(payload.get("patch") or payload))
     if action == "attach_to_socket":
-        return await vw.attach_vfx_to_socket(bridge, vfx_id=vid, target_object_id=str(payload.get("targetObjectId") or ""), socket_name=str(payload.get("socketName") or "lantern_flame"), register_to_library=bool(payload.get("registerToLibrary", False)), asset_name=payload.get("assetName"), library=workbench_service(MapEditorEngine, data_dir).library)
+        cf = workbench_service(CreationFlowManager, data_dir)
+        cf._reload_if_changed()
+        return await vw.attach_vfx_to_socket(
+            bridge,
+            vfx_id=vid,
+            target_object_id=str(payload.get("targetObjectId") or ""),
+            socket_name=str(payload.get("socketName") or "lantern_flame"),
+            register_to_library=bool(payload.get("registerToLibrary", False)),
+            asset_name=payload.get("assetName"),
+            library=workbench_service(MapEditorEngine, data_dir).library,
+            layers=payload.get("layers"),
+            expected_studio_id=str(payload.get("expectedStudioId") or payload.get("studioId") or ""),
+            expected_project_id=str(payload.get("projectId") or payload.get("expectedProjectId") or ""),
+            instance_refs=payload.get("instanceRefs") if isinstance(payload.get("instanceRefs"), dict) else cf._state.get("instanceRefs"),
+        )
+    if action == "list_mounts":
+        vw.reload_state()
+        return {
+            "ok": True,
+            "mounts": vw.list_mounts(
+                target_object_id=str(payload.get("targetObjectId") or ""),
+                vfx_id=str(payload.get("vfxId") or args.get("vfx_id") or ""),
+                active_only=bool(payload.get("activeOnly", True)),
+            ),
+        }
+    if action == "set_mount_enabled":
+        cf = workbench_service(CreationFlowManager, data_dir)
+        cf._reload_if_changed()
+        return await vw.set_vfx_enabled(
+            bridge,
+            vfx_id=vid,
+            target_object_id=str(payload.get("targetObjectId") or ""),
+            socket_name=str(payload.get("socketName") or "Socket_VFX"),
+            enabled=bool(payload.get("enabled", True)),
+            expected_studio_id=str(payload.get("expectedStudioId") or payload.get("studioId") or ""),
+            expected_project_id=str(payload.get("projectId") or payload.get("expectedProjectId") or ""),
+            instance_refs=cf._state.get("instanceRefs"),
+        )
+    if action == "detach_mount":
+        cf = workbench_service(CreationFlowManager, data_dir)
+        cf._reload_if_changed()
+        return await vw.detach_vfx_from_socket(
+            bridge,
+            vfx_id=vid,
+            target_object_id=str(payload.get("targetObjectId") or ""),
+            socket_name=str(payload.get("socketName") or "Socket_VFX"),
+            expected_studio_id=str(payload.get("expectedStudioId") or payload.get("studioId") or ""),
+            expected_project_id=str(payload.get("projectId") or payload.get("expectedProjectId") or ""),
+            instance_refs=cf._state.get("instanceRefs"),
+        )
     if action == "catalog":
         return vw.get_catalog()
     if action == "create_preset":
@@ -276,7 +392,17 @@ async def _exec_asset_vfx(name: str, action: str, args: dict[str, Any], payload:
     if action == "clone_preset":
         return vw.clone_vfx_preset(vid, new_name=str(payload.get("newName") or ""), target_scene=str(payload.get("targetScene") or ""))
     if action == "batch_attach":
-        return await vw.batch_attach_vfx(vid, list(payload.get("targets") or []), studio=bridge, library=workbench_service(MapEditorEngine, data_dir).library)
+        cf = workbench_service(CreationFlowManager, data_dir)
+        cf._reload_if_changed()
+        return await vw.batch_attach_vfx(
+            vid,
+            list(payload.get("targets") or []),
+            studio=bridge,
+            library=workbench_service(MapEditorEngine, data_dir).library,
+            expected_studio_id=str(payload.get("expectedStudioId") or payload.get("studioId") or ""),
+            expected_project_id=str(payload.get("projectId") or payload.get("expectedProjectId") or ""),
+            instance_refs=payload.get("instanceRefs") if isinstance(payload.get("instanceRefs"), dict) else cf._state.get("instanceRefs"),
+        )
     if action == "audit_budget":
         return vw.audit_vfx_budget(vid, target_platform=str(payload.get("targetPlatform") or "mobile"))
     return {"ok": False, "error": f"unknown vfx_workbench_action: {action}"}
@@ -330,6 +456,15 @@ async def execute_creator_workbench_tool(
                 return cf.get_catalog()
             if action == "state":
                 return cf.get_state(str(payload.get("flowId") or ""))
+            if action == "world_state_snapshot":
+                return await cf.build_world_state_snapshot(
+                    map_editor=me,
+                    asset_wb=aw,
+                    vfx_wb=vw,
+                    bridge=studio_bridge,
+                    project_id=str(payload.get("projectId") or ""),
+                    target_object_ids=payload.get("targetObjectIds"),
+                )
             if action == "start_flow":
                 return cf.start_flow(
                     entry_mode=str(payload.get("entryMode") or "direct_3d_map"),
@@ -353,6 +488,7 @@ async def execute_creator_workbench_tool(
                     seed=int(payload.get("seed", 42)),
                     layer=str(payload.get("layer") or "default"),
                     recipe=payload.get("recipe"),
+                    draft_version_id=str(payload.get("draftVersionId") or ""),
                 )
             if action == "extract_from_map":
                 return cf.extract_map_object_to_workbench(
@@ -368,6 +504,20 @@ async def execute_creator_workbench_tool(
                     bridge=studio_bridge,
                     scope=str(payload.get("scope") or "single"),
                     target_object_ids=payload.get("targetObjectIds"),
+                    draft_version_id=str(payload.get("draftVersionId") or ""),
+                    expected_studio_id=str(payload.get("expectedStudioId") or payload.get("studioId") or ""),
+                    expected_project_id=str(payload.get("projectId") or payload.get("expectedProjectId") or ""),
+                    part_patches=payload.get("partPatches"),
+                    idempotency_key=str(payload.get("idempotencyKey") or ""),
+                )
+            if action == "undo_instance_edit":
+                return await cf.undo_instance_edit(
+                    object_id=str(payload.get("objectId") or ""),
+                    asset_wb=aw,
+                    replacement_id=str(payload.get("replacementId") or ""),
+                    bridge=studio_bridge,
+                    expected_studio_id=str(payload.get("expectedStudioId") or payload.get("studioId") or ""),
+                    expected_project_id=str(payload.get("projectId") or payload.get("expectedProjectId") or ""),
                 )
             if action == "attach_vfx_sync":
                 return await cf.attach_vfx_and_sync(
@@ -379,6 +529,11 @@ async def execute_creator_workbench_tool(
                     asset_wb=aw,
                     map_editor=me,
                     bridge=studio_bridge,
+                    expected_studio_id=str(payload.get("expectedStudioId") or payload.get("studioId") or ""),
+                    expected_project_id=str(payload.get("projectId") or payload.get("expectedProjectId") or ""),
+                    target_object_ids=payload.get("targetObjectIds"),
+                    scope=str(payload.get("scope") or "draft_all"),
+                    sync_draft_socket=payload.get("syncDraftSocket"),
                 )
             if action == "bind_concept":
                 return cf.bind_concept_to_flow(

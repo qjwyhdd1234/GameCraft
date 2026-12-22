@@ -290,6 +290,78 @@ update()
 """
 
 
+def build_capture_playtest_baseline_luau() -> str:
+    """Capture non-destructive pre-playtest Studio state before deploying a playable fixture."""
+    return r"""
+local HttpService = game:GetService("HttpService")
+local Lighting = game:GetService("Lighting")
+local sss = game:GetService("ServerScriptService")
+local starter = game:GetService("StarterPlayer").StarterPlayerScripts
+local wsChildren = {}
+for _, c in ipairs(workspace:GetChildren()) do table.insert(wsChildren, c.Name) end
+table.sort(wsChildren)
+return "@@GAS_JSON@@" .. HttpService:JSONEncode({
+    ok = true,
+    wsChildren = wsChildren,
+    hasPlayableRoot = workspace:FindFirstChild("__GAS_PLAYABLE_RAINY_CAMP__") ~= nil,
+    hasServerScript = sss:FindFirstChild("__GAS_RainyCampCore") ~= nil,
+    hasViewScript = starter:FindFirstChild("__GAS_RainyCampView") ~= nil,
+    lighting = {
+        clockTime = Lighting.ClockTime,
+        fogStart = Lighting.FogStart,
+        fogEnd = Lighting.FogEnd,
+        fogColor = {math.floor(Lighting.FogColor.R*255+0.5), math.floor(Lighting.FogColor.G*255+0.5), math.floor(Lighting.FogColor.B*255+0.5)},
+    },
+}) .. "@@END_GAS_JSON@@"
+"""
+
+
+def build_recover_playtest_luau(session_id: str, baseline: dict[str, Any] | None = None) -> str:
+    """Safely remove ONLY this session's temporary playable fixtures and restore Lighting baseline."""
+    bl_json = json.dumps(baseline or {}, separators=(",", ":"))
+    return (
+        'local HttpService = game:GetService("HttpService")\n'
+        'local Lighting = game:GetService("Lighting")\n'
+        'local sss = game:GetService("ServerScriptService")\n'
+        'local starter = game:GetService("StarterPlayer").StarterPlayerScripts\n'
+        f'local sid = {json.dumps(str(session_id or ""))}\n'
+        f'local bl = HttpService:JSONDecode({json.dumps(bl_json)})\n'
+        'local cleaned = {}\n'
+        'local skipped = {}\n'
+        'local root = workspace:FindFirstChild("__GAS_PLAYABLE_RAINY_CAMP__")\n'
+        'if root then\n'
+        '  local rsid = tostring(root:GetAttribute("SessionId") or "")\n'
+        '  if sid == "" or rsid == sid then\n'
+        '    root:Destroy()\n'
+        '    table.insert(cleaned, "Workspace.__GAS_PLAYABLE_RAINY_CAMP__")\n'
+        '  else\n'
+        '    table.insert(skipped, "Workspace.__GAS_PLAYABLE_RAINY_CAMP__:session_mismatch")\n'
+        '  end\n'
+        'end\n'
+        'if #skipped == 0 then\n'
+        '  if not bl.hasServerScript then\n'
+        '    local scr = sss:FindFirstChild("__GAS_RainyCampCore")\n'
+        '    if scr then scr:Destroy(); table.insert(cleaned, "ServerScriptService.__GAS_RainyCampCore") end\n'
+        '  end\n'
+        '  if not bl.hasViewScript then\n'
+        '    local vw = starter:FindFirstChild("__GAS_RainyCampView")\n'
+        '    if vw then vw:Destroy(); table.insert(cleaned, "StarterPlayerScripts.__GAS_RainyCampView") end\n'
+        '  end\n'
+        '  if type(bl.lighting) == "table" then\n'
+        '    local lt = bl.lighting\n'
+        '    if lt.clockTime ~= nil then Lighting.ClockTime = tonumber(lt.clockTime) or Lighting.ClockTime end\n'
+        '    if lt.fogStart ~= nil then Lighting.FogStart = tonumber(lt.fogStart) or Lighting.FogStart end\n'
+        '    if lt.fogEnd ~= nil then Lighting.FogEnd = tonumber(lt.fogEnd) or Lighting.FogEnd end\n'
+        '    if type(lt.fogColor) == "table" and #lt.fogColor == 3 then\n'
+        '      Lighting.FogColor = Color3.fromRGB(tonumber(lt.fogColor[1]) or 128, tonumber(lt.fogColor[2]) or 128, tonumber(lt.fogColor[3]) or 128)\n'
+        '    end\n'
+        '  end\n'
+        'end\n'
+        'local stillHasRoot = workspace:FindFirstChild("__GAS_PLAYABLE_RAINY_CAMP__") ~= nil\n'
+        'return "@@GAS_JSON@@" .. HttpService:JSONEncode({ok = (#skipped == 0), cleaned = cleaned, skipped = skipped, stillHasRoot = stillHasRoot}) .. "@@END_GAS_JSON@@"\n'
+    )
+
+
 def build_rainy_night_wayfinding_luau(params: dict[str, Any], session_id: str = "") -> str:
     """Idempotently build a playable Rainy Night Wayfinding prototype in Roblox Studio."""
     cfg = dict(DEFAULT_RAINY_CAMP_PARAMS)
@@ -482,6 +554,14 @@ class PlaytestTuningManager:
         sid, err = await self._require_studio(bridge, str(sess.get("studioId") or ""))
         if not sid:
             return {"ok": False, "error": err}
+        # Capture pre-playtest baseline snapshot before mutating Studio
+        if not sess.get("prePlaytestBaseline"):
+            try:
+                bl = await bridge.execute_luau(build_capture_playtest_baseline_luau(), studio_id=sid, timeout=8.0)
+                if isinstance(bl, dict) and bl.get("ok") is True:
+                    sess["prePlaytestBaseline"] = bl
+            except Exception:
+                pass
         merged = dict(sess["draftParams"])
         merged.update(sess.get("pendingNextRound") or {})
         res = await bridge.execute_luau(build_rainy_night_wayfinding_luau(merged, session_id), studio_id=sid, timeout=16.0)
@@ -491,9 +571,103 @@ class PlaytestTuningManager:
         sess["draftParams"] = merged
         sess["pendingNextRound"] = {}
         sess["status"] = "deployed"
+        sess["playtestActive"] = True
         sess["updatedAt"] = int(time.time())
         self._save()
-        return {"ok": True, "sessionId": session_id, "studioId": sid, "result": res}
+        from .creation_flow import build_operation_envelope
+        return {
+            "ok": True,
+            "sessionId": session_id,
+            "studioId": sid,
+            "result": res,
+            "hasPrePlaytestBaseline": bool(sess.get("prePlaytestBaseline")),
+            "envelope": build_operation_envelope(
+                engine_session_id=sid,
+                target_ids=["__GAS_PLAYABLE_RAINY_CAMP__"],
+                operation_id=session_id,
+            ),
+        }
+
+    async def recover_session(self, session_id: str, bridge: Any = None) -> dict[str, Any]:
+        """Safely exit & clean up a playable test session without touching any user objects."""
+        from .creation_flow import build_operation_envelope
+
+        sess = self.get_session(session_id)
+        if not sess:
+            return {"ok": False, "error": f"Session not found: {session_id}", "recoveryStatus": "not_found"}
+        if sess.get("status") == "recovered" and not sess.get("playtestActive"):
+            return {
+                "ok": True,
+                "sessionId": session_id,
+                "recoveryStatus": "already_clean",
+                "cleaned": [],
+                "skipped": [],
+                "readbackVerified": True,
+                "envelope": build_operation_envelope(engine_session_id=str(sess.get("studioId") or ""), operation_id=f"recover_{session_id}"),
+            }
+        if bridge is None:
+            return {
+                "ok": False,
+                "sessionId": session_id,
+                "recoveryStatus": "offline_deferred",
+                "error": "Studio 未连接，暂缓实机试玩清理；连接原 Studio 后可再次调用 recover。",
+                "cleaned": [],
+                "skipped": [],
+                "readbackVerified": False,
+                "envelope": build_operation_envelope(engine_session_id=str(sess.get("studioId") or ""), operation_id=f"recover_{session_id}"),
+            }
+        sid, err = await self._require_studio(bridge, str(sess.get("studioId") or ""))
+        if not sid:
+            return {
+                "ok": False,
+                "sessionId": session_id,
+                "recoveryStatus": "offline_deferred",
+                "error": err or "目标 Studio 不匹配或未连接。",
+                "cleaned": [],
+                "skipped": [],
+                "readbackVerified": False,
+                "envelope": build_operation_envelope(engine_session_id=str(sess.get("studioId") or ""), operation_id=f"recover_{session_id}"),
+            }
+        baseline = sess.get("prePlaytestBaseline") or {}
+        res = await bridge.execute_luau(build_recover_playtest_luau(session_id, baseline), studio_id=sid, timeout=12.0)
+        if not isinstance(res, dict):
+            return {
+                "ok": False,
+                "sessionId": session_id,
+                "recoveryStatus": "partial_recovery",
+                "error": "实机清理响应异常，请核对 Studio。",
+                "readbackVerified": False,
+                "envelope": build_operation_envelope(engine_session_id=sid, operation_id=f"recover_{session_id}"),
+            }
+        cleaned = list(res.get("cleaned") or [])
+        skipped = list(res.get("skipped") or [])
+        still_has_root = bool(res.get("stillHasRoot"))
+        if skipped or (still_has_root and not cleaned):
+            status = "partial_recovery" if cleaned else "partial_recovery"
+            ok = False
+        else:
+            status = "recovered" if cleaned else "already_clean"
+            ok = True
+        if ok:
+            sess["status"] = "recovered"
+            sess["playtestActive"] = False
+            sess["recoveredAt"] = int(time.time())
+            sess["updatedAt"] = int(time.time())
+            self._save()
+        return {
+            "ok": ok,
+            "sessionId": session_id,
+            "studioId": sid,
+            "recoveryStatus": status,
+            "cleaned": cleaned,
+            "skipped": skipped,
+            "readbackVerified": bool(ok and not still_has_root),
+            "envelope": build_operation_envelope(
+                engine_session_id=sid,
+                target_ids=cleaned or ["__GAS_PLAYABLE_RAINY_CAMP__"],
+                operation_id=f"recover_{session_id}",
+            ),
+        }
 
     async def tune_live_feel(self, bridge: Any, session_id: str, patch: dict[str, Any]) -> dict[str, Any]:
         sess = self.get_session(session_id)

@@ -404,7 +404,7 @@ class TestAudit0108EngineSafety(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(res_mid["halted"])
         self.assertEqual(res_mid["status"], "halted_studio_mismatch")
         self.assertEqual(res_mid["completedObjectIds"], [oids[0]])
-        self.assertEqual(res_mid["remainingObjectIds"], [oids[2]])
+        self.assertEqual(res_mid["remainingObjectIds"], [oids[1], oids[2]])
         # Ensure ZERO writes ever hit studio-B
         self.assertFalse(any(sid == "studio-B" for sid, kind in studio.destinations if kind == "vfx_write"))
 

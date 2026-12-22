@@ -94,6 +94,8 @@ def _extract_bridge_json(raw: Any) -> Optional[Dict[str, Any]]:
             or "pivotPreserved" in raw
             or "removed" in raw
             or "updatedParts" in raw
+            or "updatedCount" in raw
+            or "states" in raw
         ) and "output" not in raw:
             return raw
         text = str(raw.get("output") or raw.get("stdout") or "")
@@ -124,6 +126,27 @@ VALID_ORIGIN_ANCHORS = ("bottom_center", "center", "pivot_custom")
 VALID_COLLISION_MODES = ("box", "hull", "none")
 VALID_REPLACE_SCOPES = ("instance_only", "selected_references")
 VALID_VFX_LAYER_TYPES = ("particle", "light", "trail", "shockwave")
+
+
+def _make_recovery(
+    *,
+    stage: str,
+    preserved: str = "",
+    not_done: Optional[List[str]] = None,
+    completed_object_ids: Optional[List[str]] = None,
+    next_actions: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    actions = list(next_actions or [])
+    nd = [str(x) for x in (not_done or []) if str(x)]
+    comp = [str(x) for x in (completed_object_ids or []) if str(x)]
+    return {
+        "stage": str(stage),
+        "preserved": str(preserved),
+        "completedObjectIds": comp,
+        "notDone": nd,
+        "nextActions": actions,
+        "nextAction": actions[0] if actions else "",
+    }
 
 
 def _lua_str(val: Any) -> str:
@@ -667,6 +690,35 @@ def build_remove_vfx_luau(
     ])
 
 
+def build_set_vfx_enabled_luau(
+    *,
+    target_object_id: str,
+    socket_name: str,
+    vfx_id: str,
+    enabled: bool,
+) -> str:
+    oid_s, sk_s, vid_s = _lua_str(target_object_id), _lua_str(socket_name), _lua_str(vfx_id)
+    en_lua = "true" if enabled else "false"
+    return "\n".join([
+        'local HttpService = game:GetService("HttpService")',
+        'local function fp(i) if i:IsA("BasePart") then return i end if i:IsA("Model") then return i.PrimaryPart or i:FindFirstChildWhichIsA("BasePart", true) end end',
+        'local function result(v) return "@@GAS_JSON@@" .. HttpService:JSONEncode(v) .. "@@END_GAS_JSON@@" end',
+        "local target = nil",
+        f'for _, inst in ipairs(workspace:GetDescendants()) do if inst:GetAttribute("GameCraftObjectId") == {oid_s} then if target then return result({{ok=false, error="duplicate_id"}}) end; target = inst end end',
+        'if not target then return result({ok=false, error="target_not_found"}) end',
+        "local part = fp(target)",
+        'if not part then return result({ok=false, error="no_basepart"}) end',
+        'if target:GetAttribute("GameCraftLocked") or part:GetAttribute("GameCraftLocked") then return result({ok=false, error="locked"}) end',
+        f'local att = part:FindFirstChild({sk_s})',
+        'if not (att and att:IsA("Attachment")) then return result({ok=false, error="socket_not_found"}) end',
+        "local updated = 0",
+        "local states = {}",
+        f'for _, c in ipairs(att:GetChildren()) do if c:GetAttribute("GameCraftVfxId") == {vid_s} then pcall(function() c.Enabled = {en_lua} end); local okE, curE = pcall(function() return c.Enabled end); if okE then updated = updated + 1; table.insert(states, {{name=c.Name, layerId=tostring(c:GetAttribute("GameCraftVfxLayerId") or ""), enabled=curE == true}}) end end end',
+        f'if updated == 0 then return result({{ok=false, error="vfx_binding_not_found", targetObjectId={oid_s}, socketName={sk_s}, vfxId={vid_s}}}) end',
+        f'return result({{ok=true, targetObjectId={oid_s}, socketName={sk_s}, vfxId={vid_s}, enabled={en_lua}, updatedCount=updated, states=states}})',
+    ])
+
+
 def build_apply_material_luau(object_id: str, material_profile: Dict[str, Any], target_part: str = "") -> str:
     """Generate Luau snippet to apply PBR / Roblox Material updates to a target Model or BasePart."""
     oid = _lua_str(object_id)
@@ -1150,7 +1202,13 @@ class AssetWorkbenchManager:
         allow_delete_unlisted: bool = False,
         baseline_version_id: str = "",
         expected_studio_id: str = "",
+        idempotency_key: str = "",
     ) -> Dict[str, Any]:
+        idem_k = str(idempotency_key or "").strip()
+        if idem_k:
+            cached = (self._state.get("idempotencyReceipts") or {}).get(idem_k)
+            if isinstance(cached, dict):
+                return {**copy.deepcopy(cached), "alreadyExecuted": True}
         if scope != "instance_only":
             return {"ok": False, "error": "单物件多部件精修仅支持 instance_only（仅替换当前实例，不影响同款物件）。"}
         oid = str(target_object_id or "").strip()
@@ -1531,6 +1589,23 @@ class AssetWorkbenchManager:
         }
         with self._lock:
             self._state.setdefault("replacements", []).append(record)
+            if idem_k:
+                receipts = self._state.setdefault("idempotencyReceipts", {})
+                receipts[idem_k] = {
+                    "ok": True,
+                    "replacementId": rep_id,
+                    "kind": "stage_parts",
+                    "scope": scope,
+                    "targetObjectId": resolved_oid,
+                    "targetPath": resolved_path,
+                    "studioId": sid,
+                    "baselineVersionId": new_baseline_ver,
+                    "pivotPreserved": True,
+                    "readbackVerified": True,
+                }
+                if len(receipts) > 100:
+                    for old_k in list(receipts.keys())[: len(receipts) - 100]:
+                        receipts.pop(old_k, None)
             self._save()
         lib_entry = None
         if register_to_library and library is not None:
@@ -1552,11 +1627,227 @@ class AssetWorkbenchManager:
             "studioId": sid,
             "baselineVersionId": new_baseline_ver,
             "pivotPreserved": True,
+            "readbackVerified": True,
+            "alreadyExecuted": False,
             "previous": prev_snap,
             "after": after_snap,
             "diff": stage_diff,
             "libraryEntry": lib_entry,
         }
+
+    def reload_state(self) -> None:
+        with self._lock:
+            self._state = _load_json_or_backup(self.path, {"drafts": {}, "replacements": []})
+
+    async def patch_instance_parts_in_place(
+        self,
+        bridge: Any,
+        *,
+        target_object_id: str,
+        patch_parts: List[Dict[str, Any]],
+        target_path: str = "",
+        expected_studio_id: str = "",
+        expected_project_id: str = "",
+        instance_refs: Optional[Dict[str, Any]] = None,
+        idempotency_key: str = "",
+        draft_id: str = "",
+        draft_version_id: str = "",
+    ) -> Dict[str, Any]:
+        """Surgically patch ONLY specified fields of specified parts on ONE live instance.
+
+        Preserves all unlisted parts (e.g. manual blue roof), preserves VFX Attachments
+        on the instance, preserves the latest manual Studio pivot/position, and enforces
+        lock + cross-project + idempotency checks.
+        """
+        oid = str(target_object_id or "").strip()
+        if not oid:
+            return {
+                "ok": False,
+                "error": "missing_target_object_id",
+                "recovery": _make_recovery(
+                    stage="resolve_target",
+                    preserved="实机与本地草稿均未修改",
+                    next_actions=["先选中一个具有稳定 objectId 的地图实例"],
+                ),
+            }
+        if not isinstance(patch_parts, list) or not patch_parts:
+            return {
+                "ok": False,
+                "error": "empty_part_patches",
+                "recovery": _make_recovery(
+                    stage="validate_patch",
+                    preserved="目标实例未修改",
+                    next_actions=["至少指定一个部件与字段变更"],
+                ),
+            }
+        idem_k = str(idempotency_key or "").strip()
+        if idem_k:
+            with self._lock:
+                cached = (self._state.get("idempotencyReceipts") or {}).get(idem_k)
+            if isinstance(cached, dict):
+                return {**copy.deepcopy(cached), "alreadyExecuted": True}
+
+        sanitized_patches: List[Dict[str, Any]] = []
+        allowed_fields = {"color", "transparency", "size", "pos", "rot", "shape", "material"}
+        for idx, item in enumerate(patch_parts):
+            if not isinstance(item, dict):
+                return {"ok": False, "error": f"invalid_patch_entry:{idx}"}
+            pname = str(item.get("name") or "").strip()
+            raw_fields = item.get("fields") if isinstance(item.get("fields"), dict) else {
+                k: v for k, v in item.items() if k in allowed_fields
+            }
+            if not pname or not raw_fields:
+                return {"ok": False, "error": f"invalid_patch_entry:{idx}"}
+            clean_fields: Dict[str, Any] = {}
+            for fk, fv in raw_fields.items():
+                if fk not in allowed_fields:
+                    continue
+                if fk == "color":
+                    hx = str(fv or "").strip().lower()
+                    if not _HEX_COLOR_RE.match(hx):
+                        return {"ok": False, "error": f"invalid_color:{pname}:{hx}"}
+                    clean_fields["color"] = hx
+                elif fk == "transparency":
+                    tv = float(fv)
+                    if not math.isfinite(tv):
+                        return {"ok": False, "error": f"invalid_transparency:{pname}"}
+                    clean_fields["transparency"] = max(0.0, min(1.0, tv))
+                elif fk in ("size", "pos", "rot"):
+                    if not isinstance(fv, (list, tuple)) or len(fv) != 3:
+                        return {"ok": False, "error": f"invalid_{fk}:{pname}"}
+                    vals = [float(x) for x in fv]
+                    if not all(math.isfinite(x) for x in vals):
+                        return {"ok": False, "error": f"non_finite_{fk}:{pname}"}
+                    if fk == "size" and any(v <= 0.02 or v > 500.0 for v in vals):
+                        return {"ok": False, "error": f"size_out_of_range:{pname}"}
+                    clean_fields[fk] = vals
+                elif fk == "shape":
+                    clean_fields["shape"] = str(fv or "block").strip().lower()
+                elif fk == "material":
+                    clean_fields["material"] = str(fv or "SmoothPlastic").strip()
+            if clean_fields:
+                sanitized_patches.append({"name": pname, "fields": clean_fields})
+        if not sanitized_patches:
+            return {"ok": False, "error": "no_supported_patch_fields"}
+
+        guard = await validate_studio_target_refs(
+            [oid],
+            bridge=bridge,
+            instance_refs=instance_refs,
+            expected_studio_id=expected_studio_id,
+            expected_project_id=expected_project_id,
+        )
+        if not guard.get("ok"):
+            return {
+                **guard,
+                "recovery": _make_recovery(
+                    stage="validate_target",
+                    preserved="原工程与其他实例均未修改",
+                    not_done=[oid],
+                    next_actions=["切回原 Studio 工程后再执行局部写回", "或重新在当前工程选定目标实例"],
+                ),
+            }
+        sid = str(guard["liveStudioId"])
+        version_id = f"patch_{uuid.uuid4().hex[:8]}"
+        luau = _stage_parts_command({
+            "objectId": oid,
+            "path": str(target_path or "").strip(),
+            "patchDiff": sanitized_patches,
+            "versionId": version_id,
+            "scope": "instance_only",
+            "restore": False,
+        })
+        raw = await bridge.execute_luau(luau, studio_id=sid)
+        parsed = _extract_bridge_json(raw) or {}
+        if not parsed.get("ok"):
+            err = str(parsed.get("error") or "patch_parts_failed")
+            return {
+                "ok": False,
+                "error": err,
+                "targetObjectId": oid,
+                "raw": parsed,
+                "recovery": _make_recovery(
+                    stage="apply_patch",
+                    preserved="未修改屋顶、其他部件、特效与位置",
+                    not_done=[oid],
+                    next_actions=["解锁目标实例后重试" if err == "locked" else "重新同步目标快照后重试"],
+                ),
+            }
+        prev_snap = parsed.get("previous")
+        after_snap = parsed.get("after")
+        if not isinstance(prev_snap, dict) or not isinstance(after_snap, dict) or not parsed.get("pivotPreserved"):
+            return {
+                "ok": False,
+                "error": "readback_incomplete",
+                "targetObjectId": oid,
+                "recovery": _make_recovery(
+                    stage="readback_verify",
+                    preserved="请核对目标当前属性",
+                    not_done=[oid],
+                    next_actions=["重新读取目标实例状态确认结果"],
+                ),
+            }
+        # Independent readback verification on patched fields ONLY
+        after_by_name = {str(p.get("name")): p for p in (after_snap.get("parts") or []) if isinstance(p, dict)}
+        for sp in sanitized_patches:
+            ap = after_by_name.get(sp["name"])
+            if not ap:
+                return {"ok": False, "error": f"readback_missing_part:{sp['name']}", "readbackVerified": False}
+            for fk, fv in sp["fields"].items():
+                if fk == "color" and str(ap.get("color") or "").lower() != str(fv).lower():
+                    return {"ok": False, "error": f"readback_mismatch:{sp['name']}.color", "readbackVerified": False}
+                if fk == "transparency" and abs(float(ap.get("transparency", 0.0) or 0.0) - float(fv)) > 0.02:
+                    return {"ok": False, "error": f"readback_mismatch:{sp['name']}.transparency", "readbackVerified": False}
+                if fk in ("size", "pos", "rot") and not _vec_close(ap.get(fk), fv, 0.05):
+                    return {"ok": False, "error": f"readback_mismatch:{sp['name']}.{fk}", "readbackVerified": False}
+
+        stage_diff = _compute_stage_parts_diff(prev_snap, after_snap)
+        rep_id = f"rep_{uuid.uuid4().hex[:8]}"
+        resolved_path = str(after_snap.get("path") or target_path or "")
+        record = {
+            "replacementId": rep_id,
+            "kind": "stage_parts",
+            "mode": "patch_diff",
+            "draftId": str(draft_id or ""),
+            "draftVersionId": str(draft_version_id or ""),
+            "versionId": version_id,
+            "scope": "instance_only",
+            "targetObjectId": oid,
+            "targetPath": resolved_path,
+            "targetObjectIds": [oid],
+            "studioId": sid,
+            "projectId": str(expected_project_id or ""),
+            "previous": prev_snap,
+            "after": after_snap,
+            "diff": stage_diff,
+            "pivotPreserved": True,
+            "rolledBack": False,
+            "createdAt": _now_iso(),
+        }
+        receipt = {
+            "ok": True,
+            "replacementId": rep_id,
+            "kind": "patch_parts",
+            "scope": "instance_only",
+            "targetObjectId": oid,
+            "targetPath": resolved_path,
+            "studioId": sid,
+            "pivotPreserved": True,
+            "readbackVerified": True,
+            "diff": stage_diff,
+            "previous": prev_snap,
+            "after": after_snap,
+        }
+        with self._lock:
+            self._state.setdefault("replacements", []).append(record)
+            if idem_k:
+                receipts = self._state.setdefault("idempotencyReceipts", {})
+                receipts[idem_k] = copy.deepcopy(receipt)
+                if len(receipts) > 100:
+                    for old_k in list(receipts.keys())[: len(receipts) - 100]:
+                        receipts.pop(old_k, None)
+            self._save()
+        return {**receipt, "alreadyExecuted": False}
 
     async def rollback_replacement(
         self,
@@ -1599,7 +1890,16 @@ class AssetWorkbenchManager:
                     target_rec = r
                     break
         if not target_rec:
-            return {"ok": False, "error": "no_rollback_target"}
+            return {
+                "ok": False,
+                "error": "no_rollback_target",
+                "message": "没有找到可撤回的实例修改记录；可使用资产版本历史恢复。",
+                "recovery": _make_recovery(
+                    stage="locate_undo_record",
+                    preserved="当前实例与人工修改均未变动",
+                    next_actions=["前往草稿版本历史执行版本恢复 (versions/restore)", "或先重新同步当前实机状态"],
+                ),
+            }
         if target_rec.get("rolledBack"):
             return {"ok": False, "error": "already_rolled_back", "replacementId": target_rec["replacementId"]}
         sid = await _single_studio(bridge)
@@ -1607,30 +1907,61 @@ class AssetWorkbenchManager:
             previous = target_rec.get("previous")
             expected = target_rec.get("after")
             if not sid or sid != target_rec.get("studioId") or not isinstance(previous, dict) or not isinstance(expected, dict):
-                return {"ok": False, "error": "无法核对原 Studio 或替换记录不完整，已保留现场。"}
+                return {
+                    "ok": False,
+                    "error": "无法核对原 Studio 或替换记录不完整，已保留现场。",
+                    "recovery": _make_recovery(
+                        stage="validate_undo_studio",
+                        preserved="目标实例与所有人工修改已保留",
+                        next_actions=["切回原 Studio 工程后再撤回", "或使用草稿版本历史恢复"],
+                    ),
+                }
             diff = target_rec.get("diff") or _compute_stage_parts_diff(previous, expected)
-            raw = await bridge.execute_luau(_stage_parts_command({
+            touched_transform = bool(diff.get("addedParts") or diff.get("removedParts")) or any(
+                ("pos" in (mp.get("fields") or []) or "rot" in (mp.get("fields") or []))
+                for mp in (diff.get("modifiedParts") or [])
+            )
+            cmd_spec: Dict[str, Any] = {
                 "objectId": target_rec.get("targetObjectId") or "",
                 "path": target_rec.get("targetPath") or "",
                 "pivot": previous.get("pivot"),
-                "expectedPivot": expected.get("pivot"),
                 "parts": previous.get("parts") or [],
                 "sockets": previous.get("sockets") or [],
                 "expected": expected,
                 "restoreDiff": diff,
                 "restore": True,
                 "scope": target_rec.get("scope") or "instance_only",
-            }), studio_id=sid)
+            }
+            if touched_transform:
+                cmd_spec["expectedPivot"] = expected.get("pivot")
+            else:
+                cmd_spec["preservePivot"] = True
+            raw = await bridge.execute_luau(_stage_parts_command(cmd_spec), studio_id=sid)
             parsed = _extract_bridge_json(raw) or {}
             if not parsed.get("ok") or not parsed.get("pivotPreserved"):
-                return {"ok": False, "error": parsed.get("error") or "rollback_readback_failed",
-                        "conflictPart": parsed.get("conflictPart"),
-                        "conflictField": parsed.get("conflictField"),
-                        "message": "目标已变化或恢复结果未确认，请核对人工修改。"}
+                return {
+                    "ok": False,
+                    "error": parsed.get("error") or "rollback_readback_failed",
+                    "conflictPart": parsed.get("conflictPart"),
+                    "conflictField": parsed.get("conflictField"),
+                    "message": "目标已变化或恢复结果未确认，请核对人工修改。",
+                    "recovery": _make_recovery(
+                        stage="rollback_conflict",
+                        preserved="检测到人工修改冲突，已保留当前实机内容",
+                        next_actions=["人工核对冲突部件", "或使用草稿版本历史恢复"],
+                    ),
+                }
             target_rec["rolledBack"] = True
             target_rec["rolledBackAt"] = _now_iso()
             self._save()
-            return {"ok": True, "replacementId": target_rec["replacementId"], "restored": [parsed.get("after")], "pivotPreserved": True}
+            return {
+                "ok": True,
+                "replacementId": target_rec["replacementId"],
+                "restored": [parsed.get("after")],
+                "pivotPreserved": True,
+                "readbackVerified": True,
+                "revertedDiff": diff,
+            }
         previous = {v["objectId"]: v for v in target_rec.get("previousVersions", [])}
         expected = target_rec.get("after") or {}
         if not sid or sid != target_rec.get("studioId") or not previous or previous.keys() != expected.keys():
@@ -1729,6 +2060,13 @@ class AssetWorkbenchManager:
             draft.setdefault("rig", {"rigType": "None", "bones": [], "sockets": []})["sockets"] = copy.deepcopy(vfx_sockets)
         ver_num = len(draft["versions"]) + 1
         vid = f"v{ver_num}_{uuid.uuid4().hex[:6]}"
+        # If draft has a pending manualOverlay, ensure parts reflect it unless explicit parts already passed
+        has_pending_ov = self._has_overlay_entries(draft.get("manualOverlay"))
+        if parts is None and has_pending_ov:
+            draft["parts"] = self._apply_manual_overlay_to_parts(draft.get("parts") or [], draft["manualOverlay"])
+        # Clear pending manualOverlay once explicitly persisted into an immutable draft version
+        if has_mutation or parts is not None or has_pending_ov:
+            draft["manualOverlay"] = {"added": [], "overrides": {}, "removed": []}
         snapshot = {
             "versionId": vid,
             "versionNumber": ver_num,
@@ -2409,6 +2747,9 @@ class AssetWorkbenchManager:
         stored["treeRecipe"] = gen["recipe"]
         stored["lodSummary"] = gen["lodSummary"]
         stored["activeLod"] = gen["activeLod"]
+        # Automatically merge server-side ManualPartOverlay so manual edits survive AI/LOD regeneration
+        merged_parts = self._apply_manual_overlay_to_parts(gen["parts"], stored.get("manualOverlay"))
+        stored["parts"] = merged_parts
         stored["updatedAt"] = _now_iso()
         self._save()
 
@@ -2417,13 +2758,316 @@ class AssetWorkbenchManager:
             "draftId": did,
             "draft": copy.deepcopy(stored),
             "recipe": gen["recipe"],
-            "parts": gen["parts"],
+            "parts": copy.deepcopy(merged_parts),
             "sockets": gen["sockets"],
             "dimensions": gen["dimensions"],
             "lodSummary": gen["lodSummary"],
             "activeLod": gen["activeLod"],
             "changedFields": changed_fields,
             "voiceSummary": voice_summary,
+            "manualOverlayApplied": bool(self._has_overlay_entries(stored.get("manualOverlay"))),
+        }
+
+    # ------------------------------------------------------------------
+    # Phase 2 AI-Native: Server-Side ManualPartOverlay & Parametric Props
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _empty_manual_overlay() -> Dict[str, Any]:
+        return {"added": [], "overrides": {}, "removed": []}
+
+    @staticmethod
+    def _has_overlay_entries(overlay: Any) -> bool:
+        if not isinstance(overlay, dict):
+            return False
+        return bool(overlay.get("added") or overlay.get("overrides") or overlay.get("removed"))
+
+    @staticmethod
+    def _normalize_manual_overlay(raw: Any) -> Dict[str, Any]:
+        src = raw.get("overlay") if (isinstance(raw, dict) and isinstance(raw.get("overlay"), dict)) else raw
+        if not isinstance(src, dict):
+            return {"added": [], "overrides": {}, "removed": []}
+        added = [copy.deepcopy(p) for p in (src.get("added") or []) if isinstance(p, dict) and str(p.get("name") or "").strip()]
+        overrides: Dict[str, Dict[str, Any]] = {}
+        raw_ov = src.get("overrides")
+        if isinstance(raw_ov, dict):
+            for k, v in raw_ov.items():
+                name = str(k or "").strip()
+                if name and isinstance(v, dict):
+                    overrides[name] = copy.deepcopy(v)
+        removed = list(dict.fromkeys(str(x).strip() for x in (src.get("removed") or []) if str(x).strip()))
+        return {"added": added, "overrides": overrides, "removed": removed}
+
+    @staticmethod
+    def _apply_manual_overlay_to_parts(base_parts: List[Dict[str, Any]], overlay: Any) -> List[Dict[str, Any]]:
+        if not isinstance(overlay, dict):
+            return copy.deepcopy(base_parts or [])
+        removed = {str(x).strip() for x in (overlay.get("removed") or []) if str(x).strip()}
+        overrides = overlay.get("overrides") if isinstance(overlay.get("overrides"), dict) else {}
+        added = overlay.get("added") if isinstance(overlay.get("added"), list) else []
+        out: List[Dict[str, Any]] = []
+        seen: set[str] = set()
+        for pt in base_parts or []:
+            if not isinstance(pt, dict):
+                continue
+            pname = str(pt.get("name") or "").strip()
+            if pname and pname in removed:
+                continue
+            merged = copy.deepcopy(pt)
+            if pname and isinstance(overrides.get(pname), dict):
+                merged.update(copy.deepcopy(overrides[pname]))
+            if pname:
+                seen.add(pname)
+            out.append(merged)
+        for ap in added:
+            if not isinstance(ap, dict):
+                continue
+            aname = str(ap.get("name") or "").strip()
+            if not aname or aname in removed:
+                continue
+            if aname in seen:
+                for idx, cur in enumerate(out):
+                    if str(cur.get("name") or "").strip() == aname:
+                        out[idx] = copy.deepcopy(ap)
+                        break
+            else:
+                out.append(copy.deepcopy(ap))
+                seen.add(aname)
+        return out
+
+    def get_manual_overlay(self, draft_id: str) -> Dict[str, Any]:
+        self.reload_state()
+        draft = self._state.get("drafts", {}).get(draft_id)
+        if not draft:
+            return {"ok": False, "error": f"draft not found: {draft_id}"}
+        ov = self._normalize_manual_overlay(draft.get("manualOverlay"))
+        return {"ok": True, "draftId": draft_id, "overlay": ov, "hasChanges": self._has_overlay_entries(ov)}
+
+    def set_manual_overlay(self, draft_id: str, overlay: Any, *, merge: bool = False) -> Dict[str, Any]:
+        self.reload_state()
+        draft = self._state.get("drafts", {}).get(draft_id)
+        if not draft:
+            return {"ok": False, "error": f"draft not found: {draft_id}"}
+        if draft.get("versionLocked"):
+            return {"ok": False, "error": "version_locked", "message": draft.get("versionLockReason") or "草稿版本已锁定，无法修改手工叠加层。"}
+        incoming = self._normalize_manual_overlay(overlay)
+        if merge:
+            cur = self._normalize_manual_overlay(draft.get("manualOverlay"))
+            cur_added = {str(p["name"]): p for p in cur["added"]}
+            for p in incoming["added"]:
+                cur_added[str(p["name"])] = p
+            cur_ov = dict(cur["overrides"])
+            for k, v in incoming["overrides"].items():
+                base_k = dict(cur_ov.get(k) or {})
+                base_k.update(v)
+                cur_ov[k] = base_k
+            cur_rem = list(dict.fromkeys([*cur["removed"], *incoming["removed"]]))
+            # If a removed part is re-added or overridden, un-remove it
+            active_names = set(cur_added.keys()) | set(incoming["overrides"].keys())
+            cur_rem = [r for r in cur_rem if r not in active_names]
+            final_ov = {"added": list(cur_added.values()), "overrides": cur_ov, "removed": cur_rem}
+        else:
+            final_ov = incoming
+        with self._lock:
+            draft["manualOverlay"] = copy.deepcopy(final_ov)
+            base_src = draft.get("baseParts") if isinstance(draft.get("baseParts"), list) else (draft.get("parts") or [])
+            merged_parts = self._apply_manual_overlay_to_parts(base_src, final_ov)
+            draft["parts"] = merged_parts
+            draft["updatedAt"] = _now_iso()
+            self._save()
+        return {
+            "ok": True,
+            "draftId": draft_id,
+            "overlay": copy.deepcopy(final_ov),
+            "hasChanges": self._has_overlay_entries(final_ov),
+            "parts": copy.deepcopy(merged_parts),
+            "draft": copy.deepcopy(draft),
+        }
+
+    def clear_manual_overlay(self, draft_id: str) -> Dict[str, Any]:
+        self.reload_state()
+        draft = self._state.get("drafts", {}).get(draft_id)
+        if not draft:
+            return {"ok": False, "error": f"draft not found: {draft_id}"}
+        empty = self._empty_manual_overlay()
+        with self._lock:
+            draft["manualOverlay"] = empty
+            draft["updatedAt"] = _now_iso()
+            self._save()
+        return {"ok": True, "draftId": draft_id, "overlay": empty, "hasChanges": False}
+
+    def generate_parametric_prop_draft(
+        self,
+        *,
+        preset_id: str = "cabin",
+        params: Optional[Dict[str, Any]] = None,
+        draft_id: str = "",
+        name: str = "",
+        palette_id: str = "",
+    ) -> Dict[str, Any]:
+        """Backend port of parametricProps.ts so AI & UI share ONE source of truth for 5 prop presets."""
+        pid = str(preset_id or "cabin").strip().lower()
+        p_in = params if isinstance(params, dict) else {}
+
+        def _r2(v: float) -> float:
+            return round(float(v), 2)
+
+        def _seeded(seed: int, idx: int) -> float:
+            x = math.sin(seed * 127.1 + idx * 311.7) * 43758.5453
+            return x - math.floor(x)
+
+        presets_meta = {
+            "cabin": {"label": "营地木屋", "category": "architecture", "defaults": {"width": 6.0, "depth": 5.2, "wallHeight": 3.2, "roofHeight": 1.8}},
+            "fence": {"label": "木栅栏", "category": "props", "defaults": {"segments": 4, "length": 8.0, "height": 1.4, "postThickness": 0.24}},
+            "campfire": {"label": "营地篝火", "category": "props", "defaults": {"radius": 1.25, "stoneCount": 8, "logCount": 4}},
+            "streetlamp": {"label": "铁艺路灯", "category": "lighting", "defaults": {"height": 5.2, "armReach": 1.1, "lanternScale": 1.0}},
+            "boulder": {"label": "岩石堆", "category": "nature", "defaults": {"scale": 2.0, "clusterCount": 4, "seed": 17}},
+        }
+        if pid not in presets_meta:
+            return {"ok": False, "error": f"invalid_prop_preset:{pid}", "valid": sorted(presets_meta.keys())}
+        meta = presets_meta[pid]
+        p = {**meta["defaults"], **{k: float(v) for k, v in p_in.items() if isinstance(v, (int, float)) and math.isfinite(float(v))}}
+
+        parts: List[Dict[str, Any]] = []
+        sockets: List[Dict[str, Any]] = []
+        if pid == "cabin":
+            w, d = max(3.2, p["width"]), max(3.2, p["depth"])
+            wh, rh = max(2.0, p["wallHeight"]), max(0.7, p["roofHeight"])
+            bh = 0.4
+            parts = [
+                {"name": "Foundation", "shape": "block", "pos": [0.0, _r2(bh / 2), 0.0], "size": [_r2(w + 0.5), bh, _r2(d + 0.5)], "color": "#475569", "material": "Slate"},
+                {"name": "CabinBody", "shape": "block", "pos": [0.0, _r2(bh + wh / 2), 0.0], "size": [_r2(w), _r2(wh), _r2(d)], "color": "#7c5338", "material": "WoodPlanks"},
+                {"name": "RoofFront", "shape": "wedge", "pos": [0.0, _r2(bh + wh + rh / 2), _r2(-d / 4)], "size": [_r2(w + 0.8), _r2(rh), _r2(d / 2 + 0.35)], "color": "#7f1d1d", "material": "Wood"},
+                {"name": "RoofBack", "shape": "wedge", "pos": [0.0, _r2(bh + wh + rh / 2), _r2(d / 4)], "rot": [0.0, round(math.pi, 5), 0.0], "size": [_r2(w + 0.8), _r2(rh), _r2(d / 2 + 0.35)], "color": "#7f1d1d", "material": "Wood"},
+                {"name": "Door", "shape": "block", "pos": [0.0, _r2(bh + 1.05), _r2(-d / 2 - 0.06)], "size": [1.15, 2.1, 0.14], "color": "#451a03", "material": "Wood"},
+                {"name": "WindowLeft", "shape": "block", "pos": [_r2(-w * 0.28), _r2(bh + wh * 0.56), _r2(-d / 2 - 0.06)], "size": [0.95, 0.9, 0.12], "color": "#fef08a", "material": "Neon"},
+                {"name": "WindowRight", "shape": "block", "pos": [_r2(w * 0.28), _r2(bh + wh * 0.56), _r2(-d / 2 - 0.06)], "size": [0.95, 0.9, 0.12], "color": "#fef08a", "material": "Neon"},
+                {"name": "Chimney", "shape": "block", "pos": [_r2(w * 0.3), _r2(bh + wh + rh * 0.72), _r2(d * 0.18)], "size": [0.75, _r2(rh + 0.9), 0.75], "color": "#334155", "material": "Slate"},
+            ]
+            sockets = [
+                {"name": "ChimneySmoke", "offset": [_r2(w * 0.3), _r2(bh + wh + rh * 1.2 + 0.45), _r2(d * 0.18)]},
+                {"name": "DoorLantern", "offset": [0.85, _r2(bh + 1.95), _r2(-d / 2 - 0.35)]},
+            ]
+            dims = [_r2(w + 0.8), _r2(bh + wh + rh + 0.9), _r2(d + 0.5)]
+        elif pid == "fence":
+            segs = max(2, min(8, round(p["segments"])))
+            length, h, t = max(3.0, p["length"]), max(0.8, p["height"]), max(0.14, p["postThickness"])
+            for i in range(segs + 1):
+                x = _r2(-length / 2 + (length / segs) * i)
+                parts.append({"name": f"Post_{i + 1}", "shape": "block", "pos": [x, _r2(h / 2), 0.0], "size": [_r2(t), _r2(h), _r2(t)], "color": "#6b4f3a", "material": "Wood"})
+            parts.append({"name": "RailTop", "shape": "block", "pos": [0.0, _r2(h * 0.76), 0.0], "size": [_r2(length), _r2(t * 0.65), _r2(t * 0.55)], "color": "#855e42", "material": "WoodPlanks"})
+            parts.append({"name": "RailBottom", "shape": "block", "pos": [0.0, _r2(h * 0.34), 0.0], "size": [_r2(length), _r2(t * 0.65), _r2(t * 0.55)], "color": "#855e42", "material": "WoodPlanks"})
+            sockets = [{"name": "FenceCenter", "offset": [0.0, _r2(h), 0.0]}]
+            dims = [_r2(length), _r2(h), _r2(t)]
+        elif pid == "campfire":
+            rad = max(0.7, p["radius"])
+            stones = max(5, min(12, round(p["stoneCount"])))
+            logs = max(3, min(6, round(p["logCount"])))
+            parts.append({"name": "EmberBed", "shape": "cylinder", "pos": [0.0, 0.1, 0.0], "size": [_r2(rad * 1.3), 0.2, _r2(rad * 1.3)], "color": "#ea580c", "material": "Neon"})
+            for i in range(stones):
+                ang = (i / stones) * math.pi * 2
+                parts.append({"name": f"Stone_{i + 1}", "shape": "ball", "pos": [_r2(math.cos(ang) * rad), 0.24, _r2(math.sin(ang) * rad)], "size": [0.46, 0.34, 0.42], "color": "#475569" if i % 2 == 0 else "#64748b", "material": "Slate"})
+            for i in range(logs):
+                ang = (i / logs) * math.pi
+                parts.append({"name": f"Log_{i + 1}", "shape": "cylinder", "pos": [0.0, _r2(0.24 + i * 0.06), 0.0], "rot": [0.0, round(ang, 5), round(math.pi / 2, 5)], "size": [0.22, _r2(rad * 1.45), 0.22], "color": "#5c4033", "material": "Wood"})
+            sockets = [{"name": "FireFlame", "offset": [0.0, 0.45, 0.0]}, {"name": "FireSmoke", "offset": [0.0, 1.3, 0.0]}]
+            dims = [_r2(rad * 2.4), 0.9, _r2(rad * 2.4)]
+        elif pid == "streetlamp":
+            h, reach, ls = max(3.0, p["height"]), max(0.4, p["armReach"]), max(0.6, p["lanternScale"])
+            parts = [
+                {"name": "BasePlinth", "shape": "cylinder", "pos": [0.0, 0.3, 0.0], "size": [1.0, 0.6, 1.0], "color": "#334155", "material": "Metal"},
+                {"name": "LampPole", "shape": "cylinder", "pos": [0.0, _r2(h / 2), 0.0], "size": [0.26, _r2(h), 0.26], "color": "#1e293b", "material": "Metal"},
+                {"name": "CrossArm", "shape": "block", "pos": [_r2(reach / 2), _r2(h - 0.18), 0.0], "size": [_r2(reach + 0.2), 0.16, 0.16], "color": "#1e293b", "material": "Metal"},
+                {"name": "LanternFrame", "shape": "block", "pos": [_r2(reach), _r2(h - 0.65 * ls), 0.0], "size": [_r2(0.75 * ls), _r2(0.95 * ls), _r2(0.75 * ls)], "color": "#0f172a", "material": "Metal"},
+                {"name": "LanternCore", "shape": "block", "pos": [_r2(reach), _r2(h - 0.65 * ls), 0.0], "size": [_r2(0.56 * ls), _r2(0.7 * ls), _r2(0.56 * ls)], "color": "#fef08a", "material": "Neon", "transparency": 0.15},
+                {"name": "LanternRoof", "shape": "wedge", "pos": [_r2(reach), _r2(h - 0.08 * ls), 0.0], "size": [_r2(0.95 * ls), _r2(0.35 * ls), _r2(0.95 * ls)], "color": "#1e293b", "material": "Metal"},
+            ]
+            sockets = [{"name": "LampGlow", "offset": [_r2(reach), _r2(h - 0.65 * ls), 0.0]}]
+            dims = [_r2(reach + ls), _r2(h), _r2(ls)]
+        else:  # boulder
+            scale = max(1.0, p["scale"])
+            count = max(2, min(6, round(p["clusterCount"])))
+            seed = round(p["seed"])
+            parts.append({"name": "MainRock", "shape": "ball", "pos": [0.0, _r2(scale * 0.36), 0.0], "size": [_r2(scale * 1.15), _r2(scale * 0.78), _r2(scale * 0.96)], "color": "#64748b", "material": "Slate"})
+            for i in range(1, count):
+                ang = (i / max(1, count - 1)) * math.pi * 2 + _seeded(seed, i) * 0.9
+                dist = scale * (0.42 + _seeded(seed, i + 10) * 0.35)
+                sx = scale * (0.45 + _seeded(seed, i + 20) * 0.38)
+                sy = scale * (0.35 + _seeded(seed, i + 30) * 0.34)
+                sz = scale * (0.42 + _seeded(seed, i + 40) * 0.36)
+                parts.append({"name": f"RockChunk_{i}", "shape": "wedge" if i % 2 == 0 else "ball", "pos": [_r2(math.cos(ang) * dist), _r2(sy * 0.45), _r2(math.sin(ang) * dist)], "rot": [0.0, _r2(ang), 0.0], "size": [_r2(sx), _r2(sy), _r2(sz)], "color": "#475569" if i % 2 == 0 else "#94a3b8", "material": "Slate"})
+            sockets = [{"name": "RockTop", "offset": [0.0, _r2(scale * 0.78), 0.0]}]
+            dims = [_r2(scale * 2.0), _r2(scale * 0.9), _r2(scale * 2.0)]
+
+        palettes = {
+            "camp_warm": ("#6b4f3a", "#475569", "#8c3b2b", "#fde047"),
+            "magic_forest": ("#2d5a47", "#3b4252", "#6d28d9", "#67e8f9"),
+            "cyber_neon": ("#1e293b", "#0f172a", "#ec4899", "#22d3ee"),
+            "snow_ruin": ("#cbd5e1", "#64748b", "#334155", "#bae6fd"),
+        }
+        if palette_id and palette_id in palettes:
+            prim, sec, acc, glow = palettes[palette_id]
+            for idx, pt in enumerate(parts):
+                low = f"{pt.get('name', '')} {pt.get('material', '')}".lower()
+                if any(k in low for k in ("glow", "glass", "window", "ember", "flame", "core")) or pt.get("material") == "Neon":
+                    pt["color"] = glow
+                elif any(k in low for k in ("roof", "cap", "canopy", "fruit")):
+                    pt["color"] = acc
+                else:
+                    pt["color"] = prim if idx % 2 == 0 else sec
+
+        base_parts = copy.deepcopy(parts)
+        existing = self._state.get("drafts", {}).get(draft_id) if draft_id else None
+        if draft_id and not existing:
+            return {"ok": False, "error": f"draft not found: {draft_id}"}
+        if existing and existing.get("versionLocked"):
+            return {"ok": False, "error": "version_locked", "message": "资产版本已锁定，请先解锁再重新生成。"}
+
+        resolved_name = str(name or (existing or {}).get("name") or f"参数化 · {meta['label']}")
+        if existing is None:
+            created = self.create_asset_draft(
+                name=resolved_name,
+                category=meta["category"],
+                dimensions=dims,
+                color_hex=str(parts[0]["color"]),
+                origin_anchor="bottom_center",
+                collision_mode="box",
+                uv_verified=True,
+                vfx_sockets=sockets,
+                tags=[meta["category"], "parametric_prop", pid],
+                parts=parts,
+            )
+            did = created["draftId"]
+            stored = self._state["drafts"][did]
+            stored["manualOverlay"] = self._empty_manual_overlay()
+        else:
+            did = draft_id
+            stored = existing
+            stored["name"] = resolved_name
+            stored["category"] = meta["category"]
+            stored["dimensions"] = dims
+            stored["vfxSockets"] = copy.deepcopy(sockets)
+            stored["versionId"] = f"v_{uuid.uuid4().hex[:8]}"
+
+        # Merge server-side manualOverlay so AI/param regeneration NEVER wipes manual edits
+        merged_parts = self._apply_manual_overlay_to_parts(base_parts, stored.get("manualOverlay"))
+        stored["proceduralType"] = f"prop:{pid}"
+        stored["propPresetId"] = pid
+        stored["propParams"] = p
+        stored["baseParts"] = base_parts
+        stored["parts"] = merged_parts
+        stored["updatedAt"] = _now_iso()
+        self._save()
+        return {
+            "ok": True,
+            "draftId": did,
+            "presetId": pid,
+            "params": p,
+            "parts": copy.deepcopy(merged_parts),
+            "sockets": copy.deepcopy(sockets),
+            "dimensions": dims,
+            "manualOverlayApplied": bool(self._has_overlay_entries(stored.get("manualOverlay"))),
+            "draft": copy.deepcopy(stored),
         }
 
 
@@ -2727,6 +3371,10 @@ class VfxWorkbenchManager:
             "targetObjectId": target_object_id,
             "socketName": socket_name,
             "socketPath": parsed.get("socketPath") or "",
+            "studioId": sid,
+            "projectId": str(expected_project_id or ""),
+            "enabled": True,
+            "playbackState": "playing",
             "mountedLayers": mounted_layers,
             "previewFidelity": "live_engine_verified",
             "verifiedScope": "mounted_layers", "renderVerified": False,
@@ -2764,6 +3412,189 @@ class VfxWorkbenchManager:
             "readbackStatus": "verified",
             "previewOnlyFields": preview_only_fields,
             "libraryEntry": lib_entry,
+        }
+
+    def reload_state(self) -> None:
+        with self._lock:
+            self._state = self._load()
+            if "wind_lantern_flame" not in self._state.setdefault("presets", {}):
+                self._state["presets"]["wind_lantern_flame"] = copy.deepcopy(DEFAULT_WIND_LANTERN_VFX)
+
+    def list_mounts(
+        self,
+        *,
+        target_object_id: str = "",
+        vfx_id: str = "",
+        active_only: bool = True,
+    ) -> List[Dict[str, Any]]:
+        oid = str(target_object_id or "").strip()
+        vid = str(vfx_id or "").strip()
+        out: List[Dict[str, Any]] = []
+        for m in self._state.get("mounts") or []:
+            if not isinstance(m, dict):
+                continue
+            if active_only and m.get("mountStatus") == "detached":
+                continue
+            if oid and str(m.get("targetObjectId") or "") != oid:
+                continue
+            if vid and str(m.get("vfxId") or "") != vid:
+                continue
+            entry = copy.deepcopy(m)
+            if not entry.get("playbackState"):
+                if entry.get("mountStatus") == "detached":
+                    entry["playbackState"] = "detached"
+                elif entry.get("enabled", True):
+                    entry["playbackState"] = "playing"
+                else:
+                    entry["playbackState"] = "stopped"
+            out.append(entry)
+        return out
+
+    async def set_vfx_enabled(
+        self,
+        bridge: Any,
+        *,
+        vfx_id: str,
+        target_object_id: str,
+        socket_name: str = "Socket_VFX",
+        enabled: bool = True,
+        expected_studio_id: str = "",
+        expected_project_id: str = "",
+        instance_refs: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Play/stop a mounted VFX on a single Studio instance with target guard & readback."""
+        guard = await validate_studio_target_refs(
+            [target_object_id],
+            bridge=bridge,
+            instance_refs=instance_refs,
+            expected_studio_id=expected_studio_id,
+            expected_project_id=expected_project_id,
+        )
+        if not guard.get("ok"):
+            return {
+                **guard,
+                "recovery": _make_recovery(
+                    stage="validate_target",
+                    preserved="实机特效状态未改动",
+                    not_done=[target_object_id],
+                    next_actions=["切回原 Studio 工程后再切换特效开关"],
+                ),
+            }
+        sid = str(guard["liveStudioId"])
+        raw = await bridge.execute_luau(
+            build_set_vfx_enabled_luau(
+                target_object_id=target_object_id,
+                socket_name=socket_name,
+                vfx_id=vfx_id,
+                enabled=bool(enabled),
+            ),
+            studio_id=sid,
+        )
+        parsed = _extract_bridge_json(raw) or {}
+        if not parsed.get("ok"):
+            return {
+                "ok": False,
+                "error": parsed.get("error") or "set_vfx_enabled_failed",
+                "targetObjectId": target_object_id,
+                "socketName": socket_name,
+                "vfxId": vfx_id,
+                "raw": parsed,
+            }
+        for m in reversed(self._state.get("mounts") or []):
+            if (
+                isinstance(m, dict)
+                and m.get("mountStatus") != "detached"
+                and str(m.get("targetObjectId") or "") == target_object_id
+                and str(m.get("vfxId") or "") == vfx_id
+                and str(m.get("socketName") or "") == socket_name
+            ):
+                m["enabled"] = bool(enabled)
+                m["playbackState"] = "playing" if enabled else "stopped"
+                m["updatedAt"] = _now_iso()
+                break
+        self._save()
+        return {
+            "ok": True,
+            "vfxId": vfx_id,
+            "targetObjectId": target_object_id,
+            "socketName": socket_name,
+            "enabled": bool(enabled),
+            "playbackState": "playing" if enabled else "stopped",
+            "readbackVerified": True,
+            "states": list(parsed.get("states") or []),
+            "studioId": sid,
+        }
+
+    async def detach_vfx_from_socket(
+        self,
+        bridge: Any,
+        *,
+        vfx_id: str,
+        target_object_id: str,
+        socket_name: str = "Socket_VFX",
+        expected_studio_id: str = "",
+        expected_project_id: str = "",
+        instance_refs: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Remove a mounted VFX from a single Studio instance with target guard & readback."""
+        guard = await validate_studio_target_refs(
+            [target_object_id],
+            bridge=bridge,
+            instance_refs=instance_refs,
+            expected_studio_id=expected_studio_id,
+            expected_project_id=expected_project_id,
+        )
+        if not guard.get("ok"):
+            return {
+                **guard,
+                "recovery": _make_recovery(
+                    stage="validate_target",
+                    preserved="原工程特效绑定未改动",
+                    not_done=[target_object_id],
+                    next_actions=["切回原 Studio 工程后再卸载特效"],
+                ),
+            }
+        sid = str(guard["liveStudioId"])
+        raw = await bridge.execute_luau(
+            build_remove_vfx_luau(
+                target_object_id=target_object_id,
+                socket_name=socket_name,
+                vfx_id=vfx_id,
+            ),
+            studio_id=sid,
+        )
+        parsed = _extract_bridge_json(raw) or {}
+        if not parsed.get("ok"):
+            return {
+                "ok": False,
+                "error": parsed.get("error") or "detach_vfx_failed",
+                "targetObjectId": target_object_id,
+                "socketName": socket_name,
+                "vfxId": vfx_id,
+                "raw": parsed,
+            }
+        for m in self._state.get("mounts") or []:
+            if (
+                isinstance(m, dict)
+                and m.get("mountStatus") != "detached"
+                and str(m.get("targetObjectId") or "") == target_object_id
+                and str(m.get("vfxId") or "") == vfx_id
+                and str(m.get("socketName") or "") == socket_name
+            ):
+                m["mountStatus"] = "detached"
+                m["enabled"] = False
+                m["playbackState"] = "detached"
+                m["detachedAt"] = _now_iso()
+        self._save()
+        return {
+            "ok": True,
+            "vfxId": vfx_id,
+            "targetObjectId": target_object_id,
+            "socketName": socket_name,
+            "removed": int(parsed.get("removed") or 0),
+            "mountStatus": "detached",
+            "readbackVerified": True,
+            "studioId": sid,
         }
 
 
@@ -3115,7 +3946,7 @@ class VfxWorkbenchManager:
                     halt_error = str(res.get("message") or res.get("error") or "")
                     remaining_oids = [
                         str(rem.get("objectId") or "")
-                        for rem in target_list[idx + 1:]
+                        for rem in target_list[idx:]
                         if str(rem.get("objectId") or "")
                     ]
                     break
@@ -3344,7 +4175,7 @@ local function fieldMatches(field, curVal, expVal)
 end
 if edit.restoreDiff then
     local diff = edit.restoreDiff
-    if edit.expectedPivot and not vecEq(prev.pivot, edit.expectedPivot, 0.02) then
+    if (not edit.preservePivot) and edit.expectedPivot and not vecEq(prev.pivot, edit.expectedPivot, 0.02) then
         return result({ok=false, error="conflict", conflictField="pivot"})
     end
     local curByName = {}
@@ -3414,6 +4245,38 @@ if edit.restoreDiff then
         end
     end
     if target:IsA("Model") then pcall(function() target:PivotTo(origPivot) end) end
+    local afterPivot = target:IsA("Model") and target:GetPivot() or (target:IsA("BasePart") and target.CFrame or CFrame.new())
+    local pivotPreserved = vecEq({afterPivot:GetComponents()}, origPivotComps, 0.02)
+    local after = capture(target, afterPivot)
+    return result({ok=true, previous=prev, after=after, pivotPreserved=pivotPreserved})
+end
+if type(edit.patchDiff) == "table" and #edit.patchDiff > 0 then
+    -- Surgical field-level patch: ONLY touches specified fields of specified parts.
+    -- Unlisted parts (e.g. manual roof), VFX Attachments, and current live Studio pivot are preserved.
+    for _, sp in ipairs(edit.patchDiff) do
+        local pname = tostring(sp.name or "")
+        local flds = type(sp.fields) == "table" and sp.fields or {}
+        local inst = existingParts[pname]
+        if not inst then return result({ok=false, error="patch_part_not_found", conflictPart=pname}) end
+        if flds.shape or flds.size or flds.pos or flds.rot then
+            local curSh = shapeOf(inst)
+            local rel = origPivot:Inverse() * inst.CFrame
+            local stageRel = (curSh == "cylinder") and (rel * CFrame.Angles(0, 0, math.rad(-90))) or rel
+            local rx, ry, rz = stageRel:ToEulerAnglesXYZ()
+            local curSz = (curSh == "cylinder") and {inst.Size.Y, inst.Size.X, inst.Size.Z} or {inst.Size.X, inst.Size.Y, inst.Size.Z}
+            local effSh = flds.shape or curSh
+            local effSz = flds.size or curSz
+            local effPs = flds.pos or {rel.Position.X, rel.Position.Y, rel.Position.Z}
+            local effRt = flds.rot or {rx, ry, rz}
+            writePartTransform(inst, origPivot, effSh, effSz, effPs, effRt)
+        end
+        if flds.color then inst.Color = Color3.fromHex(tostring(flds.color)) end
+        if flds.transparency ~= nil then inst.Transparency = tonumber(flds.transparency) or 0 end
+        if flds.material then pcall(function() inst.Material = Enum.Material[tostring(flds.material)] end) end
+    end
+    if target:IsA("Model") then pcall(function() target:PivotTo(origPivot) end) end
+    if edit.versionId then target:SetAttribute("GameCraftAssetVersionId", tostring(edit.versionId)) end
+    if edit.scope then target:SetAttribute("GameCraftReplaceScope", tostring(edit.scope)) end
     local afterPivot = target:IsA("Model") and target:GetPivot() or (target:IsA("BasePart") and target.CFrame or CFrame.new())
     local pivotPreserved = vecEq({afterPivot:GetComponents()}, origPivotComps, 0.02)
     local after = capture(target, afterPivot)

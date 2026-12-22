@@ -860,6 +860,14 @@ def create_app(
             return True
         if path.startswith("/api/checkpoints/") and path.endswith("/restore"):
             return True
+        if path == "/api/capabilities" or path.startswith("/api/capabilities/"):
+            return True
+        if path == "/api/workbench/world-state" or path.startswith("/api/workbench/world-state"):
+            return True
+        if path == "/api/map-editor/spatial/probe":
+            return True
+        if path.startswith("/api/playable/") and path.endswith("/recover"):
+            return True
         return False
 
     class _LocalSecurityASGIMiddleware:
@@ -1288,9 +1296,38 @@ def create_app(
     @app.post("/api/projects")
     async def add_project(req: ProjectAddReq):
         try:
-            return cfg_store.add_project(req.root, req.name, req.kind)
+            return cfg_store.mask_for_ui(cfg_store.add_project(req.root, req.name, req.kind))
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.get("/api/skills/catalog")
+    async def api_skills_catalog(cluster: str = "", query: str = "", limit: int = 51):
+        from .agent.knowledge import list_skills_catalog
+
+        return list_skills_catalog(cluster=cluster, query=query, limit=limit)
+
+    @app.get("/api/capabilities")
+    async def api_capabilities(query: str = "", domain: str = "", project_id: str | None = None):
+        from .agent.tools import build_capability_manifest
+
+        proj = cfg_store.get_project(project_id) if project_id else cfg_store.get_project(None)
+        eng_kind = str((proj or {}).get("kind") or "roblox")
+        studio_connected = False
+        studio_count = 0
+        try:
+            studios = await bridge.list_studios(poll_attempts=1, poll_delay=0.05)
+            studio_count = len(studios or [])
+            studio_connected = studio_count > 0
+        except Exception:
+            studio_connected = False
+        return build_capability_manifest(
+            engine=eng_kind,
+            studio_connected=studio_connected,
+            studio_count=studio_count,
+            query=query,
+            domain=domain,
+            allow_studio=True,
+        )
 
     # -- Studio Status --
     @app.get("/api/models/catalog")
@@ -1896,7 +1933,15 @@ def create_app(
             or wb_ctx.get("revision")
             or ""
         )
-        target_version = f"wb={wb_version}|m4={card_version}|map={map_version}"
+        wb_editor = str(wb_ctx.get("activeEditor") or wb_ctx.get("active_editor") or "").strip()
+        raw_sel = wb_ctx.get("selectedPart")
+        if raw_sel is None:
+            raw_sel = wb_ctx.get("selectedObjectId") or wb_ctx.get("selected_part")
+        if isinstance(raw_sel, dict):
+            wb_sel = str(raw_sel.get("id") or raw_sel.get("name") or raw_sel.get("partName") or "").strip()
+        else:
+            wb_sel = str(raw_sel or "").strip()
+        target_version = f"wb={wb_version}|ed={wb_editor}|sel={wb_sel}|m4={card_version}|map={map_version}"
         return pid, wb_ctx, must_preserve, locked_objects, target_version
 
     def _resolve_live_intent(
@@ -4947,19 +4992,23 @@ def create_app(
 
     @app.post("/api/map-editor/place")
     async def api_map_editor_place(payload: dict[str, Any]):
-        return await _safe_studio_call(
+        res = await _safe_studio_call(
             map_editor.place_asset(
-            bridge,
-            asset_id=str(payload.get("assetId") or ""),
-            pos=list(payload.get("pos") or [0, 0, 0]),
-            rot_y=float(payload.get("rotY") or 0.0),
-            scale=float(payload.get("scale") or 1.0),
-            layer=str(payload.get("layer") or "default"),
-            locked=bool(payload.get("locked", False)),
-            snap_to_ground=bool(payload.get("snapToGround", True)),
-            name=str(payload.get("name") or ""),
+                bridge,
+                asset_id=str(payload.get("assetId") or ""),
+                pos=list(payload.get("pos") or [0, 0, 0]),
+                rot_y=float(payload.get("rotY") or 0.0),
+                scale=float(payload.get("scale") or 1.0),
+                layer=str(payload.get("layer") or "default"),
+                locked=bool(payload.get("locked", False)),
+                snap_to_ground=bool(payload.get("snapToGround", True)),
+                name=str(payload.get("name") or ""),
             )
         )
+        if isinstance(res, dict) and res.get("ok"):
+            from .engines.creation_flow import link_map_placement_result
+            link_map_placement_result(creation_flow, map_editor, res, project_id=str(payload.get("projectId") or ""))
+        return res
 
     @app.post("/api/map-editor/scatter/estimate")
     async def api_map_editor_scatter_estimate(payload: dict[str, Any]):
@@ -4996,15 +5045,19 @@ def create_app(
 
     @app.post("/api/map-editor/presets/place")
     async def api_map_editor_place_preset(payload: dict[str, Any]):
-        return await _safe_studio_call(
+        res = await _safe_studio_call(
             map_editor.place_preset(
-            bridge,
-            preset_id=str(payload.get("presetId") or ""),
-            anchor_pos=list(payload.get("anchorPos") or [0, 0, 0]),
-            rot_y=float(payload.get("rotY") or 0.0),
-            snap_to_ground=bool(payload.get("snapToGround", True)),
+                bridge,
+                preset_id=str(payload.get("presetId") or ""),
+                anchor_pos=list(payload.get("anchorPos") or [0, 0, 0]),
+                rot_y=float(payload.get("rotY") or 0.0),
+                snap_to_ground=bool(payload.get("snapToGround", True)),
             )
         )
+        if isinstance(res, dict) and res.get("ok"):
+            from .engines.creation_flow import link_map_placement_result
+            link_map_placement_result(creation_flow, map_editor, res, project_id=str(payload.get("projectId") or ""))
+        return res
 
 
     @app.get("/api/map-editor/catalog")
@@ -5079,6 +5132,44 @@ def create_app(
     async def api_map_editor_handoff(object_id: str):
         return map_editor.handoff_object_context(object_id)
 
+    @app.post("/api/map-editor/terrain/inspect")
+    async def api_map_editor_terrain_inspect(payload: dict[str, Any] | None = None):
+        body = payload or {}
+        return map_editor.inspect_terrain_region(
+            region=body.get("region"),
+            project_id=str(body.get("projectId") or ""),
+        )
+
+    @app.post("/api/map-editor/spatial/find-buildable")
+    async def api_map_editor_find_buildable(payload: dict[str, Any] | None = None):
+        body = payload or {}
+        return await _safe_studio_call(
+            map_editor.find_buildable_areas_live(
+                _live_flow_bridge(),
+                center=body.get("center") or body.get("near"),
+                search_radius=float(body.get("searchRadius", 60.0)),
+                min_size=body.get("minSize"),
+                avoid=body.get("avoid"),
+                limit=int(body.get("limit", 5)),
+                step=float(body.get("step", 8.0)),
+                max_slope=float(body.get("maxSlope", 15.0)),
+            )
+        )
+
+    @app.post("/api/map-editor/spatial/probe")
+    async def api_map_editor_spatial_probe(payload: dict[str, Any] | None = None):
+        body = payload or {}
+        return await _safe_studio_call(
+            map_editor.probe_spatial_points(
+                _live_flow_bridge(),
+                points=body.get("points"),
+                los_from=body.get("losFrom"),
+                los_to=body.get("losTo"),
+                clearance_height=float(body.get("clearanceHeight", 8.0)),
+                exclude_object_ids=body.get("excludeObjectIds"),
+            )
+        )
+
     from .engines.playable_template import (
         FEEL_VARIANTS,
         PlaytestTuningManager,
@@ -5142,6 +5233,12 @@ def create_app(
             completed=bool(payload.get("completed", False)),
             retries=int(payload.get("retries") or 0),
             notes=str(payload.get("notes") or ""),
+        )
+
+    @app.post("/api/playable/{session_id}/recover")
+    async def api_playable_recover(session_id: str):
+        return await _safe_studio_call(
+            playtest_mgr.recover_session(session_id, bridge=_live_flow_bridge())
         )
 
 
@@ -5534,6 +5631,19 @@ def create_app(
             draft_version_id=str(payload.get("draftVersionId") or ""),
             expected_studio_id=str(payload.get("expectedStudioId") or payload.get("studioId") or ""),
             expected_project_id=str(payload.get("projectId") or ""),
+            part_patches=payload.get("partPatches"),
+            idempotency_key=str(payload.get("idempotencyKey") or ""),
+        )
+
+    @app.post("/api/workbench/flow/undo-instance-edit")
+    async def api_workbench_flow_undo_instance_edit(payload: dict[str, Any]):
+        return await creation_flow.undo_instance_edit(
+            object_id=str(payload.get("objectId") or ""),
+            asset_wb=asset_workbench,
+            replacement_id=str(payload.get("replacementId") or ""),
+            bridge=_live_flow_bridge(),
+            expected_studio_id=str(payload.get("expectedStudioId") or payload.get("studioId") or ""),
+            expected_project_id=str(payload.get("projectId") or ""),
         )
 
     @app.post("/api/workbench/flow/attach-vfx")
@@ -5549,6 +5659,88 @@ def create_app(
             bridge=_live_flow_bridge(),
             expected_studio_id=str(payload.get("expectedStudioId") or payload.get("studioId") or ""),
             expected_project_id=str(payload.get("projectId") or ""),
+            target_object_ids=payload.get("targetObjectIds"),
+            scope=str(payload.get("scope") or "draft_all"),
+            sync_draft_socket=payload.get("syncDraftSocket"),
+        )
+
+    @app.get("/api/workbench/vfx/mounts")
+    async def api_workbench_vfx_list_mounts(
+        targetObjectId: str = "",
+        vfxId: str = "",
+        activeOnly: bool = True,
+    ):
+        return {
+            "ok": True,
+            "mounts": vfx_workbench.list_mounts(
+                target_object_id=targetObjectId,
+                vfx_id=vfxId,
+                active_only=activeOnly,
+            ),
+        }
+
+    @app.post("/api/workbench/vfx/{vfx_id}/enabled")
+    async def api_workbench_vfx_set_enabled(vfx_id: str, payload: dict[str, Any]):
+        return await vfx_workbench.set_vfx_enabled(
+            _live_flow_bridge(),
+            vfx_id=vfx_id,
+            target_object_id=str(payload.get("targetObjectId") or ""),
+            socket_name=str(payload.get("socketName") or "Socket_VFX"),
+            enabled=bool(payload.get("enabled", True)),
+            expected_studio_id=str(payload.get("expectedStudioId") or payload.get("studioId") or ""),
+            expected_project_id=str(payload.get("projectId") or ""),
+            instance_refs=creation_flow._state.get("instanceRefs"),
+        )
+
+    @app.post("/api/workbench/vfx/{vfx_id}/detach")
+    async def api_workbench_vfx_detach(vfx_id: str, payload: dict[str, Any]):
+        return await vfx_workbench.detach_vfx_from_socket(
+            _live_flow_bridge(),
+            vfx_id=vfx_id,
+            target_object_id=str(payload.get("targetObjectId") or ""),
+            socket_name=str(payload.get("socketName") or "Socket_VFX"),
+            expected_studio_id=str(payload.get("expectedStudioId") or payload.get("studioId") or ""),
+            expected_project_id=str(payload.get("projectId") or ""),
+            instance_refs=creation_flow._state.get("instanceRefs"),
+        )
+
+    @app.get("/api/workbench/world-state")
+    async def api_workbench_world_state(projectId: str = "", targetObjectIds: str = ""):
+        t_ids = [x.strip() for x in targetObjectIds.split(",") if x.strip()] or None
+        return await creation_flow.build_world_state_snapshot(
+            map_editor=map_editor,
+            asset_wb=asset_workbench,
+            vfx_wb=vfx_workbench,
+            bridge=_live_flow_bridge(),
+            project_id=projectId,
+            target_object_ids=t_ids,
+        )
+
+    @app.get("/api/workbench/assets/{draft_id}/manual-overlay")
+    async def api_workbench_get_manual_overlay(draft_id: str):
+        return asset_workbench.get_manual_overlay(draft_id)
+
+    @app.put("/api/workbench/assets/{draft_id}/manual-overlay")
+    async def api_workbench_put_manual_overlay(draft_id: str, payload: dict[str, Any]):
+        overlay = payload.get("overlay") if isinstance(payload.get("overlay"), dict) else payload
+        return asset_workbench.set_manual_overlay(
+            draft_id,
+            overlay,
+            merge=bool(payload.get("merge", False)),
+        )
+
+    @app.delete("/api/workbench/assets/{draft_id}/manual-overlay")
+    async def api_workbench_delete_manual_overlay(draft_id: str):
+        return asset_workbench.clear_manual_overlay(draft_id)
+
+    @app.post("/api/workbench/assets/parametric-prop")
+    async def api_workbench_generate_parametric_prop(payload: dict[str, Any]):
+        return asset_workbench.generate_parametric_prop_draft(
+            preset_id=str(payload.get("presetId") or "cabin"),
+            params=payload.get("params") if isinstance(payload.get("params"), dict) else None,
+            draft_id=str(payload.get("draftId") or ""),
+            name=str(payload.get("name") or ""),
+            palette_id=str(payload.get("paletteId") or ""),
         )
 
     @app.post("/api/workbench/assets/apply-stage-parts")

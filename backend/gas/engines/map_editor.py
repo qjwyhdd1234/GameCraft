@@ -768,6 +768,7 @@ async def scatter_request(editor, payload, *, apply=False, bridge=None):
                     meta=plan_meta,
                 )
                 if out.get("ok"):
+                    from .creation_flow import build_operation_envelope
                     out["planId"] = plan_id
                     out["assetVersions"] = dict(saved_plan.get("assetVersions") or {})
                     out["estimate"] = {
@@ -778,6 +779,14 @@ async def scatter_request(editor, payload, *, apply=False, bridge=None):
                         "estimatedTriangles": total_tris,
                         "performanceTier": plan_meta["performanceTier"],
                     }
+                    out["envelope"] = build_operation_envelope(
+                        project_id=req_project_id,
+                        engine_session_id=str((out.get("batch") or {}).get("studioId") or expected_sid),
+                        target_ids=[str(o.get("objectId") or "") for o in (out.get("objects") or []) if isinstance(o, dict)],
+                        base_revision=",".join(f"{k}:{v}" for k, v in sorted((saved_plan.get("assetVersions") or {}).items())),
+                        plan_id=plan_id,
+                        operation_id=str(out.get("batchId") or ""),
+                    )
                 return out
         if "expectedPlacements" in payload:
             preview = editor.estimate_scatter(**args)
@@ -1376,13 +1385,18 @@ class MapEditorEngine:
             return {"ok": False, "error": f"Asset not found in library: {asset_id}"}
         oid = f"gc_map_{uuid.uuid4().hex[:10]}"
         item = {
-            "objectId": oid, "assetId": asset["assetId"], "name": name or asset["name"],
+            "objectId": oid,
+            "assetId": asset["assetId"],
+            "assetVersionId": str(asset.get("assetVersionId") or asset.get("versionId") or f"av_{asset['assetId']}_v1"),
+            "name": name or asset["name"],
             "pos": [float(pos[0]), float(pos[1]), float(pos[2])], "rotY": float(rot_y), "scale": float(scale),
             "layer": layer, "locked": bool(locked), "snapToGround": bool(snap_to_ground),
             "footprint": list(asset.get("footprint") or [4, 4, 4]), "color": asset.get("color", "#cccccc"),
             "material": asset.get("material", "SmoothPlastic"), "hasLight": bool(asset.get("hasLight", False)),
             "lightColor": asset.get("lightColor"), "lightBrightness": asset.get("lightBrightness"), "lightRange": asset.get("lightRange"),
         }
+        if asset.get("draftId"):
+            item["draftId"] = asset["draftId"]
         if asset.get("parts"):
             item["parts"] = asset["parts"]
         if asset.get("proceduralType"):
@@ -1390,9 +1404,18 @@ class MapEditorEngine:
         if asset.get("vfxSockets"):
             item["vfxSockets"] = asset["vfxSockets"]
         out = await self._execute_batch(bridge, studio_id=studio_id, placements=[item], kind="place_asset", label=f"放置 {item['name']}")
-        if out.get("ok") and locked:
-            fp = item["footprint"]
-            self.register_locked_object(oid, pos=out["objects"][0]["pos"], radius=max(float(fp[0]), float(fp[2])) * 0.5 * float(scale), name=item["name"])
+        if out.get("ok"):
+            from .creation_flow import build_operation_envelope
+            out["envelope"] = build_operation_envelope(
+                project_id=str((out.get("batch") or {}).get("meta", {}).get("projectId") or ""),
+                engine_session_id=str((out.get("batch") or {}).get("studioId") or studio_id),
+                target_ids=[oid],
+                base_revision=str(item.get("assetVersionId") or ""),
+                operation_id=str(out.get("batchId") or ""),
+            )
+            if locked:
+                fp = item["footprint"]
+                self.register_locked_object(oid, pos=out["objects"][0]["pos"], radius=max(float(fp[0]), float(fp[2])) * 0.5 * float(scale), name=item["name"])
         return out
 
     async def plant_forest(self, bridge, *, studio_id, option, proposal_id, project_id, denser=False, context_ok, before_write=None):
@@ -1443,7 +1466,10 @@ class MapEditorEngine:
                 continue
             ox, oy, oz = [float(v) for v in it["offset"]]
             pre_item = {
-                "objectId": f"gc_pre_{uuid.uuid4().hex[:8]}_{idx}", "assetId": asset["assetId"], "name": it.get("name") or asset["name"],
+                "objectId": f"gc_pre_{uuid.uuid4().hex[:8]}_{idx}",
+                "assetId": asset["assetId"],
+                "assetVersionId": str(asset.get("assetVersionId") or asset.get("versionId") or f"av_{asset['assetId']}_v1"),
+                "name": it.get("name") or asset["name"],
                 "pos": [round(ax + ox * ca - oz * sa, 2), round(ay + oy, 2), round(az + ox * sa + oz * ca, 2)],
                 "rotY": round((float(it.get("rotY") or 0.0) + float(rot_y)) % 360.0, 2), "scale": float(it.get("scale") or 1.0),
                 "layer": str(it.get("layer") or "default"), "locked": False, "snapToGround": bool(snap_to_ground),
@@ -1451,6 +1477,8 @@ class MapEditorEngine:
                 "material": asset.get("material", "SmoothPlastic"), "hasLight": bool(asset.get("hasLight", False)),
                 "lightColor": asset.get("lightColor"), "lightBrightness": asset.get("lightBrightness"), "lightRange": asset.get("lightRange"),
             }
+            if asset.get("draftId"):
+                pre_item["draftId"] = asset["draftId"]
             if asset.get("parts"):
                 pre_item["parts"] = asset["parts"]
             if asset.get("proceduralType"):
@@ -2829,7 +2857,392 @@ def _map_engine_handoff_context(self: MapEditorEngine, object_id: str) -> dict[s
     return {"ok": False, "error": f"地图中未找到物件 {oid}"}
 
 
+def _map_engine_inspect_terrain_region(
+    self: MapEditorEngine,
+    *,
+    region: list[float] | None = None,
+    project_id: str = "",
+) -> dict[str, Any]:
+    """Read-only terrain region summary from persisted brush history & bounds for Agent reasoning."""
+    self._state = self._load()
+    pid = str(project_id or "").strip()
+    reg = [float(v) for v in region[:4]] if (isinstance(region, list) and len(region) == 4) else None
+    if reg is not None:
+        rx1, rz1, rx2, rz2 = min(reg[0], reg[2]), min(reg[1], reg[3]), max(reg[0], reg[2]), max(reg[1], reg[3])
+    else:
+        rx1 = rz1 = rx2 = rz2 = 0.0
+    matching_ops: list[dict[str, Any]] = []
+    materials: dict[str, int] = {}
+    min_y: float | None = None
+    max_y: float | None = None
+    for t in self._state.get("terrainHistory") or []:
+        if not isinstance(t, dict) or t.get("status") == "undone":
+            continue
+        if pid and str(t.get("projectId") or "") not in ("", pid):
+            continue
+        rmin, rmax = _terrain_rec_bounds(t)
+        if reg is not None:
+            if not (float(rmin[0]) < rx2 and rx1 < float(rmax[0]) and float(rmin[2]) < rz2 and rz1 < float(rmax[2])):
+                continue
+        mat = str(t.get("material") or "Grass")
+        materials[mat] = materials.get(mat, 0) + 1
+        min_y = float(rmin[1]) if min_y is None else min(min_y, float(rmin[1]))
+        max_y = float(rmax[1]) if max_y is None else max(max_y, float(rmax[1]))
+        matching_ops.append({
+            "opId": t.get("opId"),
+            "op": t.get("op"),
+            "material": mat,
+            "status": t.get("status"),
+            "studioApplied": bool(t.get("studioApplied")),
+            "reversible": bool(t.get("reversible")),
+            "regionMin": rmin,
+            "regionMax": rmax,
+            "center": t.get("center"),
+            "radius": t.get("radius"),
+            "height": t.get("height"),
+        })
+    return {
+        "ok": True,
+        "region": [rx1, rz1, rx2, rz2] if reg is not None else None,
+        "opCount": len(matching_ops),
+        "ops": matching_ops,
+        "materials": materials,
+        "elevationRange": {"minY": min_y, "maxY": max_y} if min_y is not None and max_y is not None else None,
+        "source": "persisted_terrain_history",
+        "liveVoxelVerified": False,
+    }
+
+
+def _map_engine_find_buildable_areas(
+    self: MapEditorEngine,
+    *,
+    center: list[float] | None = None,
+    search_radius: float = 60.0,
+    min_size: list[float] | None = None,
+    avoid: list[dict[str, Any]] | None = None,
+    limit: int = 5,
+    step: float = 8.0,
+) -> dict[str, Any]:
+    """Deterministically rank clear buildable coordinates avoiding objects, locks, roads & keepouts."""
+    self._state = self._load()
+    cx = float(center[0]) if (isinstance(center, list) and len(center) >= 1) else 0.0
+    cz = float(center[-1]) if (isinstance(center, list) and len(center) >= 2) else 0.0
+    cy = float(center[1]) if (isinstance(center, list) and len(center) >= 3) else 0.0
+    srad = max(8.0, min(300.0, float(search_radius or 60.0)))
+    req_w = float(min_size[0]) if (isinstance(min_size, list) and len(min_size) >= 1) else 8.0
+    req_d = float(min_size[-1]) if (isinstance(min_size, list) and len(min_size) >= 2) else req_w
+    need_r = max(2.0, math.hypot(req_w, req_d) * 0.5)
+    grid_step = max(4.0, min(32.0, float(step or 8.0)))
+    max_n = max(1, min(20, int(limit or 5)))
+
+    obstacles: list[tuple[float, float, float, str]] = []
+    for oid, ko in (self._state.get("lockedObjects") or {}).items():
+        pos = ko.get("pos") or [0.0, 0.0, 0.0]
+        obstacles.append((float(pos[0]), float(pos[2]), float(ko.get("radius") or 6.0), f"locked:{oid}"))
+    for b in self._state.get("batches") or []:
+        if b.get("status") == "undone":
+            continue
+        for oid, obj in (b.get("committedObjects") or {}).items():
+            pos = obj.get("pos") or [0.0, 0.0, 0.0]
+            fp = obj.get("footprint") or [4.0, 4.0, 4.0]
+            obstacles.append((float(pos[0]), float(pos[2]), max(float(fp[0]), float(fp[2])) * 0.5 + 2.0, f"obj:{oid}"))
+    for idx, av in enumerate(avoid or []):
+        if isinstance(av, dict) and isinstance(av.get("pos"), list) and len(av["pos"]) >= 2:
+            obstacles.append((float(av["pos"][0]), float(av["pos"][-1]), float(av.get("radius") or 6.0), f"avoid:{idx}"))
+    corridors = list(self._state.get("roadCorridors") or [])
+
+    candidates: list[dict[str, Any]] = []
+    steps_n = int(math.ceil(srad / grid_step))
+    for ix in range(-steps_n, steps_n + 1):
+        for iz in range(-steps_n, steps_n + 1):
+            px = round(cx + ix * grid_step, 2)
+            pz = round(cz + iz * grid_step, 2)
+            dist_center = math.hypot(px - cx, pz - cz)
+            if dist_center > srad:
+                continue
+            min_clear = float("inf")
+            blocked = False
+            for ox, oz, orad, _tag in obstacles:
+                clr = math.hypot(px - ox, pz - oz) - (orad + need_r)
+                if clr < 0.0:
+                    blocked = True
+                    break
+                min_clear = min(min_clear, clr)
+            if blocked:
+                continue
+            for cor in corridors:
+                hw = float(cor.get("width") or 8.0) * 0.5
+                clr = _dist_to_corridor_2d(px, pz, cor) - (hw + need_r)
+                if clr < 0.0:
+                    blocked = True
+                    break
+                min_clear = min(min_clear, clr)
+            if blocked:
+                continue
+            eff_clear = 999.0 if not math.isfinite(min_clear) else round(min_clear, 2)
+            score = round(max(0.0, 100.0 - dist_center * 0.6 + min(eff_clear, 30.0) * 0.8), 2)
+            candidates.append({
+                "pos": [px, cy, pz],
+                "distanceFromCenter": round(dist_center, 2),
+                "clearance": eff_clear,
+                "score": score,
+                "footprint": [req_w, req_d],
+            })
+    candidates.sort(key=lambda c: (-c["score"], c["distanceFromCenter"]))
+    return {
+        "ok": True,
+        "center": [cx, cy, cz],
+        "searchRadius": srad,
+        "minSize": [req_w, req_d],
+        "candidateCount": len(candidates),
+        "areas": candidates[:max_n],
+        "source": "persisted_map_state",
+        "slopeVerified": False,
+    }
+
+
+def build_spatial_probe_luau(
+    points: list[list[float]] | None = None,
+    *,
+    los_from: list[float] | None = None,
+    los_to: list[float] | None = None,
+    ray_top_y: float = 120.0,
+    ray_depth: float = 260.0,
+    clearance_height: float = 8.0,
+    exclude_object_ids: list[str] | None = None,
+) -> str:
+    """Real Roblox workspace:Raycast probe for ground height, surface normal, slope, clearance & LOS occlusion."""
+    spec_json = json.dumps(
+        {
+            "points": [[float(c) for c in pt[:3]] for pt in (points or []) if isinstance(pt, (list, tuple)) and len(pt) >= 2],
+            "losFrom": [float(c) for c in los_from[:3]] if (isinstance(los_from, (list, tuple)) and len(los_from) == 3) else None,
+            "losTo": [float(c) for c in los_to[:3]] if (isinstance(los_to, (list, tuple)) and len(los_to) == 3) else None,
+            "rayTopY": float(ray_top_y),
+            "rayDepth": float(ray_depth),
+            "clearanceHeight": float(clearance_height),
+            "excludeObjectIds": [str(x) for x in (exclude_object_ids or []) if str(x)],
+        },
+        separators=(",", ":"),
+    )
+    return (
+        'local HttpService = game:GetService("HttpService")\n'
+        'local ws = workspace\n'
+        f'local spec = HttpService:JSONDecode({json.dumps(spec_json)})\n'
+        'local rp = RaycastParams.new()\n'
+        'rp.FilterType = Enum.RaycastFilterType.Exclude\n'
+        'local excludes = {}\n'
+        'local exclSet = {}\n'
+        'for _, oid in ipairs(spec.excludeObjectIds or {}) do exclSet[tostring(oid)] = true end\n'
+        'if next(exclSet) ~= nil then\n'
+        '  for _, d in ipairs(ws:GetDescendants()) do\n'
+        '    local attr = d:GetAttribute("GameCraftObjectId")\n'
+        '    if attr and exclSet[tostring(attr)] then table.insert(excludes, d) end\n'
+        '  end\n'
+        'end\n'
+        'rp.FilterDescendantsInstances = excludes\n'
+        'local function round2(n) return math.floor((tonumber(n) or 0) * 100 + 0.5) / 100 end\n'
+        'local samples = {}\n'
+        'for _, pt in ipairs(spec.points or {}) do\n'
+        '  local px = tonumber(pt[1]) or 0\n'
+        '  local py = (#pt >= 3 and tonumber(pt[2])) or 0\n'
+        '  local pz = (#pt >= 3 and tonumber(pt[3])) or (tonumber(pt[2]) or 0)\n'
+        '  local origin = Vector3.new(px, py + (tonumber(spec.rayTopY) or 120), pz)\n'
+        '  local dir = Vector3.new(0, -(tonumber(spec.rayDepth) or 260), 0)\n'
+        '  local hit = ws:Raycast(origin, dir, rp)\n'
+        '  if hit then\n'
+        '    local ny = math.clamp(hit.Normal.Y, -1, 1)\n'
+        '    local slopeDeg = round2(math.deg(math.acos(ny)))\n'
+        '    local inst = hit.Instance\n'
+        '    local instName = inst and inst.Name or ""\n'
+        '    local isTerrain = inst and inst:IsA("Terrain") or false\n'
+        '    local hitOid = ""\n'
+        '    local cur = inst\n'
+        '    while cur and cur ~= ws do\n'
+        '      local g = cur:GetAttribute("GameCraftObjectId")\n'
+        '      if g and tostring(g) ~= "" then hitOid = tostring(g); break end\n'
+        '      cur = cur.Parent\n'
+        '    end\n'
+        '    local occluded = (hitOid ~= "")\n'
+        '    local clrH = tonumber(spec.clearanceHeight) or 8\n'
+        '    local upHit = ws:Raycast(hit.Position + Vector3.new(0, 0.25, 0), Vector3.new(0, clrH, 0), rp)\n'
+        '    local overheadBlocked = (upHit ~= nil)\n'
+        '    table.insert(samples, {\n'
+        '      x = round2(px), y = round2(hit.Position.Y), z = round2(pz),\n'
+        '      hit = true,\n'
+        '      surfaceNormal = {round2(hit.Normal.X), round2(hit.Normal.Y), round2(hit.Normal.Z)},\n'
+        '      slopeDeg = slopeDeg,\n'
+        '      material = tostring(hit.Material.Name),\n'
+        '      hitName = instName,\n'
+        '      hitObjectId = hitOid,\n'
+        '      isTerrain = isTerrain,\n'
+        '      occluded = occluded,\n'
+        '      overheadBlocked = overheadBlocked,\n'
+        '    })\n'
+        '  else\n'
+        '    table.insert(samples, {x = round2(px), y = round2(py), z = round2(pz), hit = false, slopeDeg = 0, occluded = false, overheadBlocked = false})\n'
+        '  end\n'
+        'end\n'
+        'local los = nil\n'
+        'if type(spec.losFrom) == "table" and type(spec.losTo) == "table" then\n'
+        '  local a = Vector3.new(spec.losFrom[1], spec.losFrom[2], spec.losFrom[3])\n'
+        '  local b = Vector3.new(spec.losTo[1], spec.losTo[2], spec.losTo[3])\n'
+        '  local delta = b - a\n'
+        '  local hit = ws:Raycast(a, delta, rp)\n'
+        '  if hit then\n'
+        '    local hitOid = ""\n'
+        '    local cur = hit.Instance\n'
+        '    while cur and cur ~= ws do\n'
+        '      local g = cur:GetAttribute("GameCraftObjectId")\n'
+        '      if g and tostring(g) ~= "" then hitOid = tostring(g); break end\n'
+        '      cur = cur.Parent\n'
+        '    end\n'
+        '    los = {occluded = true, hitName = hit.Instance and hit.Instance.Name or "", hitObjectId = hitOid, hitPos = {round2(hit.Position.X), round2(hit.Position.Y), round2(hit.Position.Z)}, distance = round2((hit.Position - a).Magnitude)}\n'
+        '  else\n'
+        '    los = {occluded = false, distance = round2(delta.Magnitude)}\n'
+        '  end\n'
+        'end\n'
+        'return "@@GAS_JSON@@" .. HttpService:JSONEncode({ok = true, samples = samples, los = los}) .. "@@END_GAS_JSON@@"\n'
+    )
+
+
+async def _map_engine_probe_spatial_points(
+    self: MapEditorEngine,
+    bridge: Any,
+    *,
+    points: list[list[float]] | None = None,
+    los_from: list[float] | None = None,
+    los_to: list[float] | None = None,
+    clearance_height: float = 8.0,
+    exclude_object_ids: list[str] | None = None,
+) -> dict[str, Any]:
+    """Execute real live-Studio Raycast spatial probe (ground Y, normal, slope, overhead, LOS occlusion)."""
+    if bridge is None:
+        return {
+            "ok": False,
+            "error": "studio_disconnected",
+            "slopeVerified": False,
+            "samples": [],
+            "los": None,
+        }
+    sid, err = await self._require_studio(bridge, "")
+    if not sid:
+        return {
+            "ok": False,
+            "error": err or "studio_unavailable",
+            "slopeVerified": False,
+            "samples": [],
+            "los": None,
+        }
+    luau = build_spatial_probe_luau(
+        points,
+        los_from=los_from,
+        los_to=los_to,
+        clearance_height=clearance_height,
+        exclude_object_ids=exclude_object_ids,
+    )
+    res = await bridge.execute_luau(luau, studio_id=sid, timeout=10.0)
+    if not isinstance(res, dict) or res.get("ok") is not True:
+        return {
+            "ok": False,
+            "error": str((res or {}).get("error") or "spatial_probe_failed"),
+            "slopeVerified": False,
+            "samples": [],
+            "los": None,
+        }
+    samples = list(res.get("samples") or [])
+    return {
+        "ok": True,
+        "studioId": sid,
+        "slopeVerified": True,
+        "samples": samples,
+        "los": res.get("los"),
+        "source": "live_studio_raycast",
+    }
+
+
+async def _map_engine_find_buildable_areas_live(
+    self: MapEditorEngine,
+    bridge: Any = None,
+    *,
+    center: list[float] | None = None,
+    search_radius: float = 60.0,
+    min_size: list[float] | None = None,
+    avoid: list[dict[str, Any]] | None = None,
+    limit: int = 5,
+    step: float = 8.0,
+    max_slope: float = 15.0,
+) -> dict[str, Any]:
+    """Find buildable areas, upgrading to real Studio Raycast slope/occlusion verification when connected."""
+    base = self.find_buildable_areas(
+        center=center,
+        search_radius=search_radius,
+        min_size=min_size,
+        avoid=avoid,
+        limit=max(limit * 3, 12),
+        step=step,
+    )
+    if not base.get("ok") or bridge is None:
+        return {
+            **base,
+            "areas": list(base.get("areas") or [])[: max(1, min(20, int(limit or 5)))],
+        }
+    candidates = list(base.get("areas") or [])
+    if not candidates:
+        return {**base, "slopeVerified": False}
+    probe = await self.probe_spatial_points(
+        bridge,
+        points=[c["pos"] for c in candidates],
+        clearance_height=8.0,
+    )
+    if not probe.get("ok"):
+        return {
+            **base,
+            "areas": candidates[: max(1, min(20, int(limit or 5)))],
+            "probeError": probe.get("error"),
+        }
+    verified_areas: list[dict[str, Any]] = []
+    rejected_slope = 0
+    rejected_occluded = 0
+    for cand, smp in zip(candidates, probe.get("samples") or []):
+        slope_deg = float(smp.get("slopeDeg") or 0.0)
+        if smp.get("occluded") or smp.get("overheadBlocked"):
+            rejected_occluded += 1
+            continue
+        if smp.get("hit") and slope_deg > float(max_slope):
+            rejected_slope += 1
+            continue
+        updated = dict(cand)
+        if smp.get("hit"):
+            updated["pos"] = [float(smp["x"]), float(smp["y"]), float(smp["z"])]
+            updated["surfaceNormal"] = list(smp.get("surfaceNormal") or [0.0, 1.0, 0.0])
+            updated["slopeDeg"] = slope_deg
+            updated["material"] = str(smp.get("material") or "")
+            updated["hitName"] = str(smp.get("hitName") or "")
+        updated["occluded"] = bool(smp.get("occluded"))
+        updated["overheadBlocked"] = bool(smp.get("overheadBlocked"))
+        verified_areas.append(updated)
+    max_n = max(1, min(20, int(limit or 5)))
+    return {
+        "ok": True,
+        "studioId": probe.get("studioId", ""),
+        "center": base["center"],
+        "searchRadius": base["searchRadius"],
+        "minSize": base["minSize"],
+        "maxSlope": float(max_slope),
+        "candidateCount": len(verified_areas),
+        "rejectedBySlope": rejected_slope,
+        "rejectedByOcclusion": rejected_occluded,
+        "areas": verified_areas[:max_n],
+        "source": "live_studio_raycast",
+        "slopeVerified": True,
+    }
+
+
 MapEditorEngine.get_catalog = _map_engine_get_catalog
+MapEditorEngine.inspect_terrain_region = _map_engine_inspect_terrain_region
+MapEditorEngine.find_buildable_areas = _map_engine_find_buildable_areas
+MapEditorEngine.probe_spatial_points = _map_engine_probe_spatial_points
+MapEditorEngine.find_buildable_areas_live = _map_engine_find_buildable_areas_live
 MapEditorEngine.sculpt_terrain = _map_engine_sculpt_terrain
 MapEditorEngine.undo_terrain_op = _map_engine_undo_terrain
 MapEditorEngine.validate_spatial_layout = _map_engine_validate_spatial_layout

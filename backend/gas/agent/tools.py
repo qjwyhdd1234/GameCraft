@@ -754,6 +754,7 @@ READ_ONLY_TOOL_NAMES: frozenset[str] = frozenset(
         "roblox_search_asset",
         "ask_user",
         "read_skill_section",
+        "discover_capabilities",
     }
 )
 
@@ -782,26 +783,209 @@ STUDIO_TOOL_NAMES: frozenset[str] = frozenset(
 _READ_SKILL_SECTION_SCHEMA: dict[str, Any] = {
     "name": "read_skill_section",
     "description": (
-        "按需读取本地专项经验 Skill 的指定章节、参数表或完整代码模板（配合精简 Skill 卡片延迟加载，"
-        "避免首轮把大段代码模板塞满上下文）。"
+        "按需读取本地专项经验 Skill 的指定章节、参数表或完整代码模板，或只读浏览/搜索全部 51 个正式 Skill 目录"
+        "（mode='catalog' 列出目录，mode='search' 按自然语言或关键词搜索，默认 mode='read' 读取章节）。"
     ),
     "parameters": {
         "type": "object",
         "properties": {
+            "mode": {
+                "type": "string",
+                "enum": ["read", "catalog", "search"],
+                "description": "操作模式：'read'（默认，读取指定 Skill 章节）、'catalog'（只读列出 Skill 目录）、'search'（只读搜索匹配 Skill ID）。",
+            },
             "skill_id": {
                 "type": "string",
-                "description": "Skill ID 或文件名（如 audio_spatial_occlusion_reverb 或 modeling_vehicle_hard_surface）。",
+                "description": "Skill ID 或文件名（如 spatial_3d_audio_attenuation_occlusion_reverb 或 vehicles_mechs）。mode='read' 时必填。",
+            },
+            "query": {
+                "type": "string",
+                "description": "mode='search'（或带过滤的 mode='catalog'）时的搜索词或用户自然语言描述。",
+            },
+            "cluster": {
+                "type": "string",
+                "description": "可选领域过滤：modeling / level_design / lighting_atmosphere / gameplay / animation_vfx / ui_hud / audio。",
+            },
+            "limit": {
+                "type": "integer",
+                "description": "目录或搜索返回的最大条目数（默认 search=8 / catalog=51）。",
             },
             "section": {
                 "type": "string",
                 "description": "要读取的章节：'1'..'5'、'code'（仅代码模板）、'full'（全文不含出处）或章节标题关键词。默认 'code'。",
             },
         },
-        "required": ["skill_id"],
+        "required": [],
     },
 }
 
 TOOL_SCHEMAS.append(_READ_SKILL_SECTION_SCHEMA)
+
+_DISCOVER_CAPABILITIES_SCHEMA: dict[str, Any] = {
+    "name": "discover_capabilities",
+    "description": (
+        "动态查询当前 GameCraft 可用的真实能力清单（已注册工具、当前引擎适配状态、Studio 连接状态、"
+        "51 个正式 Skill 分类、已知限制与安全护栏）。可选 query 一键搜索匹配工具 + Skill + 引擎能力。"
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "query": {
+                "type": "string",
+                "description": "可选关键词或自然语言需求，过滤匹配的工具、Skill 与引擎能力。",
+            },
+            "domain": {
+                "type": "string",
+                "description": "可选领域过滤（如 modeling / map / vfx / audio / code / qa / studio / skills）。",
+            },
+        },
+        "required": [],
+    },
+}
+
+TOOL_SCHEMAS.append(_DISCOVER_CAPABILITIES_SCHEMA)
+
+
+def _classify_tool_domain(tool_name: str, desc: str) -> str:
+    n = str(tool_name or "").lower()
+    if n in ("read_skill_section", "discover_capabilities"):
+        return "skills"
+    if "vfx" in n:
+        return "vfx"
+    if "map_editor" in n:
+        return "map"
+    if "asset_workbench" in n or "model" in n or "blender" in n or "sculta" in n or "glb" in n:
+        return "modeling"
+    if "creation_flow" in n:
+        return "flow"
+    if "playable" in n or "verify_gameplay" in n:
+        return "playtest"
+    if "qa_" in n or "evidence" in n or "audit" in n:
+        return "qa"
+    if n.startswith("studio_") or n.startswith("roblox_"):
+        return "studio"
+    if "file" in n or "command" in n or "diff" in n:
+        return "code"
+    if "multi_engine" in n:
+        return "multi_engine"
+    if "m4_" in n:
+        return "m4"
+    return "general"
+
+
+def build_capability_manifest(
+    *,
+    engine: str = "roblox",
+    studio_connected: bool = False,
+    studio_count: int = 0,
+    query: str = "",
+    domain: str = "",
+    read_only: bool = False,
+    allow_studio: bool = True,
+) -> dict[str, Any]:
+    """Dynamically assemble the real, non-hallucinated GameCraft capability manifest."""
+    from .knowledge import list_skills_catalog, search_skills
+    from ..engines.multi_engine_adapter import ENGINE_CAPABILITIES
+
+    eng = str(engine or "roblox").strip().lower() or "roblox"
+    q = str(query or "").strip()
+    q_low = q.lower()
+    dom_filter = str(domain or "").strip().lower()
+
+    active_schemas = get_tool_schemas(read_only=read_only, allow_studio=allow_studio)
+    by_domain: dict[str, list[dict[str, Any]]] = {}
+    matched_tools: list[dict[str, Any]] = []
+    for t in active_schemas:
+        tname = str(t.get("name") or "")
+        tdesc = str(t.get("description") or "")
+        tdom = _classify_tool_domain(tname, tdesc)
+        if dom_filter and dom_filter != tdom:
+            continue
+        is_ro = tname in READ_ONLY_TOOL_NAMES
+        entry = {
+            "name": tname,
+            "domain": tdom,
+            "readOnly": is_ro,
+            "studioRequired": tname in STUDIO_TOOL_NAMES,
+            "description": tdesc[:180],
+        }
+        by_domain.setdefault(tdom, []).append(entry)
+        if q:
+            hay = f"{tname} {tdom} {tdesc}".lower()
+            if q_low in hay or any(tok in hay for tok in q_low.split() if len(tok) >= 2):
+                matched_tools.append(entry)
+
+    cat = list_skills_catalog(limit=51)
+    skills_clusters: dict[str, int] = {}
+    for s in cat.get("skills") or []:
+        c = str(s.get("cluster") or "other")
+        skills_clusters[c] = skills_clusters.get(c, 0) + 1
+    matched_skills = search_skills(q, limit=8).get("skills", []) if q else []
+
+    eng_caps_raw = ENGINE_CAPABILITIES.get(eng) or {}
+    eng_caps: dict[str, Any] = {}
+    matched_engine_caps: list[dict[str, Any]] = []
+    for op_name, meta in eng_caps_raw.items():
+        st = str(meta.get("status") or "unsupported")
+        if st == "supported" and eng == "roblox" and not studio_connected:
+            eff_status = "requires_studio_connection"
+        else:
+            eff_status = st
+        rec = {
+            "operation": op_name,
+            "status": eff_status,
+            "note": str(meta.get("note") or ""),
+            **({"alternative": str(meta["alternative"])} if meta.get("alternative") else {}),
+        }
+        eng_caps[op_name] = rec
+        if q and (q_low in f"{op_name} {rec['note']}".lower()):
+            matched_engine_caps.append(rec)
+
+    # Dynamically reflect Phase 2 Batch 2 spatial raycast & playtest safe recovery capabilities
+    eng_caps["spatial_probe"] = {
+        "operation": "spatial_probe",
+        "status": "supported" if (eng == "roblox" and studio_connected) else ("requires_studio_connection" if eng == "roblox" else "unsupported"),
+        "note": "Live Roblox workspace:Raycast ground height/normal/slope & LOS occlusion probe (slopeVerified=true when connected).",
+    }
+    eng_caps["playtest_recovery"] = {
+        "operation": "playtest_recovery",
+        "status": "supported" if eng == "roblox" else "unsupported",
+        "note": "Pre-playtest baseline snapshot + try/finally Studio Edit-mode restore & temporary fixture cleanup.",
+    }
+    for extra_cap in (eng_caps["spatial_probe"], eng_caps["playtest_recovery"]):
+        if q and (q_low in f"{extra_cap['operation']} {extra_cap['note']}".lower()):
+            matched_engine_caps.append(extra_cap)
+
+    limitations = [
+        "自定义本地子代理委派工具默认保持关闭（由用户在主会话直接调度）。",
+        "Roblox Studio 实机写入/读回与试玩验证需要打开 Place 且 Companion 插件已连接。",
+        "Godot 适配器仅支持局部 .tscn 变换/读回；VFX 挂点、Open Cloud 与 Luau 试玩为不支持状态。",
+        "VFX 离线工作台预览为近似视觉预览，最终粒子效果以 Studio 实机读回为准。",
+    ]
+    if not studio_connected:
+        limitations.insert(0, "当前未检测到已连接的 Roblox Studio 实机 Place（本地草稿、Skill、地图离线准备仍可用）。")
+
+    guardrails = [
+        "高风险操作（清空/批量删除/实机写回）与硬约束冲突必须通过服务端单次确认计划（pendingOperationId）。",
+        "一键撤回仅在回执 status='committed' 且 mutated=true 且绑定本轮 checkpointId/undoToken 时可用。",
+        "所有 Studio 写回与 VFX 挂载在写入前验证 target projectId 与 studioId，工程切换或副本同名立即停写。",
+        "地形与实例编辑采用三方对比保护人工修改，并记录不可变 assetVersionId。",
+    ]
+
+    return {
+        "ok": True,
+        "engine": eng,
+        "connected": bool(studio_connected),
+        "studioCount": int(studio_count),
+        "toolCount": len(active_schemas),
+        "availableSkills": int(cat.get("total") or 0),
+        "skillClusters": skills_clusters,
+        "capabilities": by_domain,
+        "engineCapabilities": eng_caps,
+        "limitations": limitations,
+        "guardrails": guardrails,
+        **({"query": q, "matched": {"tools": matched_tools, "skills": matched_skills, "engineCapabilities": matched_engine_caps}} if q else {}),
+    }
 
 from .creator_workbench_tools import (
     CREATOR_WORKBENCH_TOOL_NAMES,
@@ -965,6 +1149,7 @@ def get_tool_schemas(
     if stage_l in ("verify", "audit", "qa", "inspect"):
         excluded.update(_VERIFY_STAGE_EXCLUDED_TOOLS)
     excluded.discard("read_skill_section")
+    excluded.discard("discover_capabilities")
     if not excluded:
         return list(base)
     return [t for t in base if t["name"] not in excluded]
@@ -1605,18 +1790,101 @@ class LocalToolExecutor:
             }
 
         if name == "studio_verify_gameplay":
-            gp = await verify_studio_gameplay(
-                self.studio_bridge,
-                self.project_id,
-                self.project_root,
-                test_goal=str(args.get("test_goal") or "实机运行玩法与交互自检"),
-                navigate_to=str(args.get("navigate_to") or ""),
-                key_actions=args.get("key_actions") if isinstance(args.get("key_actions"), list) else None,
-                client_test_luau=str(args.get("client_test_luau") or ""),
-                server_test_luau=str(args.get("server_test_luau") or ""),
-                capture_motion=bool(args.get("capture_motion", True)),
-                stop_after=bool(args.get("stop_after", True)),
-            )
+            pre_mode = "unknown"
+            pre_is_playing = False
+            cleaned_artifacts: list[str] = []
+            restored_mode = "unknown"
+            recovery_status = "already_clean"
+            recovery_error = ""
+            gp: dict[str, Any] | None = None
+            try:
+                if self.studio_bridge is not None and hasattr(self.studio_bridge, "get_studio_state"):
+                    try:
+                        pre_st = await self.studio_bridge.get_studio_state()
+                        if isinstance(pre_st, dict):
+                            pre_mode = str(pre_st.get("mode") or pre_st.get("state") or "edit").lower()
+                            pre_is_playing = any(k in pre_mode for k in ("play", "run", "client", "server"))
+                    except Exception:
+                        pre_mode = "unknown"
+                gp = await verify_studio_gameplay(
+                    self.studio_bridge,
+                    self.project_id,
+                    self.project_root,
+                    test_goal=str(args.get("test_goal") or "实机运行玩法与交互自检"),
+                    navigate_to=str(args.get("navigate_to") or ""),
+                    key_actions=args.get("key_actions") if isinstance(args.get("key_actions"), list) else None,
+                    client_test_luau=str(args.get("client_test_luau") or ""),
+                    server_test_luau=str(args.get("server_test_luau") or ""),
+                    capture_motion=bool(args.get("capture_motion", True)),
+                    stop_after=bool(args.get("stop_after", True)),
+                )
+            except BaseException as exc:
+                recovery_error = str(exc)
+                if isinstance(exc, asyncio.CancelledError):
+                    raise
+            finally:
+                want_stop = bool(args.get("stop_after", True))
+                if want_stop and not pre_is_playing and self.studio_bridge is not None:
+                    # Guarantee Studio returns cleanly to Edit mode and removes any temporary probe markers
+                    try:
+                        if hasattr(self.studio_bridge, "get_studio_state"):
+                            post_st = await self.studio_bridge.get_studio_state()
+                            post_mode = str((post_st or {}).get("mode") or (post_st or {}).get("state") or "").lower() if isinstance(post_st, dict) else ""
+                            if any(k in post_mode for k in ("play", "run", "client", "server")):
+                                await asyncio.wait_for(
+                                    asyncio.shield(self.studio_bridge.start_stop_play(False)),
+                                    timeout=8.0,
+                                )
+                                recovery_status = "recovered"
+                                post_st2 = await self.studio_bridge.get_studio_state()
+                                restored_mode = str((post_st2 or {}).get("mode") or (post_st2 or {}).get("state") or "edit").lower() if isinstance(post_st2, dict) else "edit"
+                            else:
+                                restored_mode = post_mode or "edit"
+                                if recovery_error:
+                                    recovery_status = "recovered"
+                    except Exception as rec_exc:
+                        recovery_status = "partial_recovery"
+                        recovery_error = recovery_error or str(rec_exc)
+                    # Clean up any temporary __GC_PLAYTEST_PROBE__ marker in Edit mode
+                    if hasattr(self.studio_bridge, "execute_luau"):
+                        try:
+                            cl_lua = (
+                                "local removed = {}\n"
+                                "for _, ch in ipairs(workspace:GetChildren()) do\n"
+                                "  if string.sub(ch.Name, 1, 18) == '__GC_PLAYTEST_TMP_' then\n"
+                                "    table.insert(removed, ch.Name)\n"
+                                "    pcall(function() ch:Destroy() end)\n"
+                                "  end\n"
+                                "end\n"
+                                "return table.concat(removed, ',')"
+                            )
+                            cl_res = await asyncio.wait_for(
+                                asyncio.shield(self.studio_bridge.execute_luau(cl_lua)),
+                                timeout=6.0,
+                            )
+                            raw_txt = str(cl_res if not isinstance(cl_res, dict) else (cl_res.get("output") or cl_res.get("result") or "")).strip()
+                            if raw_txt:
+                                cleaned_artifacts = [x.strip() for x in raw_txt.split(",") if x.strip()]
+                                if recovery_status == "already_clean":
+                                    recovery_status = "recovered"
+                        except Exception:
+                            pass
+
+            recovery = {
+                "status": recovery_status,
+                "preMode": pre_mode,
+                "restoredMode": restored_mode,
+                "cleanedArtifacts": cleaned_artifacts,
+                "verified": recovery_status in ("already_clean", "recovered"),
+                **({"error": recovery_error} if recovery_error else {}),
+            }
+            if gp is None:
+                return {
+                    "ok": False,
+                    "passed": False,
+                    "error": recovery_error or "playtest_verify_failed",
+                    "recovery": recovery,
+                }
             self.latest_gameplay_result = gp
             self.latest_snapshot_payload = gp["anim_payload"]
             self.latest_visual_kind = "gameplay"
@@ -1640,6 +1908,7 @@ class LocalToolExecutor:
                 "probeResults": gp["probeResults"],
                 "anim_image_path": gp["anim_payload"]["image_path"],
                 "sheet_image_path": gp["sheet_payload"]["image_path"],
+                "recovery": recovery,
             }
 
         if name == "studio_sync_script":
@@ -2253,9 +2522,46 @@ class LocalToolExecutor:
             }
             return {"ok": True, "awaitingUser": True, "decision": self.pending_decision}
 
+        if name == "discover_capabilities":
+            studio_connected = False
+            studio_count = 0
+            if self.allow_studio and self.studio_bridge is not None and hasattr(self.studio_bridge, "list_studios"):
+                try:
+                    studios = await self.studio_bridge.list_studios(poll_attempts=1, poll_delay=0.05)
+                    studio_count = len(studios or [])
+                    studio_connected = studio_count > 0
+                except Exception:
+                    studio_connected = False
+            return build_capability_manifest(
+                engine=self.project_kind or "roblox",
+                studio_connected=studio_connected,
+                studio_count=studio_count,
+                query=str(args.get("query") or ""),
+                domain=str(args.get("domain") or ""),
+                read_only=bool(self.read_only),
+                allow_studio=bool(self.allow_studio),
+            )
+
         if name == "read_skill_section":
-            from .knowledge import load_skill_section
+            from .knowledge import list_skills_catalog, load_skill_section, search_skills
+            mode = str(args.get("mode") or "read").strip().lower()
+            cluster = str(args.get("cluster") or "").strip()
+            query = str(args.get("query") or "").strip()
             sid = str(args.get("skill_id") or "").strip()
+            if mode == "catalog":
+                raw_lim = args.get("limit")
+                lim = int(raw_lim) if raw_lim is not None else 51
+                return list_skills_catalog(cluster=cluster, query=query, limit=lim)
+            if mode == "search":
+                raw_lim = args.get("limit")
+                lim = int(raw_lim) if raw_lim is not None else 8
+                return search_skills(query or sid, cluster=cluster, limit=lim)
+            if not sid:
+                return {
+                    "ok": False,
+                    "error": "skill_id is required when mode='read'",
+                    "hint": "Use mode='catalog' or mode='search' with query='...' to discover valid skill IDs.",
+                }
             sec = str(args.get("section") or "code").strip()
             return load_skill_section(sid, sec)
 

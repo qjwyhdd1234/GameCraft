@@ -27,7 +27,7 @@ import { CreatorWorkbenchPane } from "../CreatorWorkbenchPane";
 
 type CapturedCall = { url: string; method: string; body: any; rawBody?: string };
 
-function makeTreeFetchMock(captured: CapturedCall[]) {
+function makeTreeFetchMock(captured: CapturedCall[], serverOverlays: Record<string, any> = {}) {
   let versionCounter = 1;
   return vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
@@ -38,6 +38,24 @@ function makeTreeFetchMock(captured: CapturedCall[]) {
 
     const jsonResp = (payload: any, ok = true, status = 200) =>
       ({ ok, status: ok ? status : 400, json: async () => payload }) as Response;
+
+    if (url.includes("/manual-overlay")) {
+      const did = url.match(/\/assets\/([^/]+)\/manual-overlay/)?.[1] || "tree-1";
+      if (method === "GET") {
+        const ov = serverOverlays[did] || { added: [], overrides: {}, removed: [] };
+        const hasChanges = Boolean(ov.added?.length || ov.removed?.length || Object.keys(ov.overrides || {}).length);
+        return jsonResp({ ok: true, draftId: did, overlay: ov, hasChanges });
+      }
+      if (method === "PUT") {
+        const ov = body?.overlay || body || { added: [], overrides: {}, removed: [] };
+        serverOverlays[did] = ov;
+        return jsonResp({ ok: true, draftId: did, overlay: ov, hasChanges: true });
+      }
+      if (method === "DELETE") {
+        serverOverlays[did] = { added: [], overrides: {}, removed: [] };
+        return jsonResp({ ok: true, draftId: did, overlay: serverOverlays[did], hasChanges: false });
+      }
+    }
 
     if (url.includes("/api/workbench/assets/tree/configure")) {
       const lod = body?.lodLevel ?? 0;
@@ -406,5 +424,63 @@ describe("CreatorWorkbenchPane v0.10.8 (P1-06 manual overlay/autosave & P2-11 pl
     });
     expect("expectedPlacements" in applyCall.body).toBe(false);
     expect((applyCall.rawBody || "").length).toBeLessThan(512);
+  });
+
+  it("Phase 2 AI-Native: loads and persists server-side ManualPartOverlay across remount even when localStorage is EMPTY", async () => {
+    const serverOverlays: Record<string, any> = {};
+    globalThis.fetch = makeTreeFetchMock(captured, serverOverlays) as any;
+
+    // 1. Mount, load tree, add manual part -> debounced PUT syncs to server
+    const first = render(
+      <CreatorWorkbenchPane
+        tab="workbench"
+        project="proj-p2-srv"
+        session="sess-srv-1"
+        pick={null}
+        connected={false}
+        live={false}
+        onLive={() => {}}
+        onTabChange={() => {}}
+        agentRef={React.createRef()}
+        onClose={() => {}}
+      />
+    );
+    fireEvent.click(screen.getByRole("button", { name: "森林树" }));
+    await waitFor(() => expect(screen.getByTestId("mock-stage-3d").getAttribute("data-part-count")).toBe("1"));
+
+    fireEvent.click(screen.getByRole("button", { name: "+ 部件" }));
+    await waitFor(() => {
+      expect(captured.some((c) => c.url.includes("/api/workbench/assets/tree-1/manual-overlay") && c.method === "PUT")).toBe(true);
+    });
+    expect(serverOverlays["tree-1"]?.added?.map((p: any) => p.name)).toEqual(["Block"]);
+
+    // 2. Unmount AND WIPE localStorage completely (simulate different machine / cleared browser)
+    first.unmount();
+    window.localStorage.clear();
+
+    // 3. Remount & reload same tree -> overlay MUST come back from GET /manual-overlay!
+    render(
+      <CreatorWorkbenchPane
+        tab="workbench"
+        project="proj-p2-srv"
+        session="sess-srv-2"
+        pick={null}
+        connected={false}
+        live={false}
+        onLive={() => {}}
+        onTabChange={() => {}}
+        agentRef={React.createRef()}
+        onClose={() => {}}
+      />
+    );
+    captured.length = 0;
+    fireEvent.click(screen.getByRole("button", { name: "森林树" }));
+
+    await waitFor(() => {
+      expect(captured.some((c) => c.url.includes("/api/workbench/assets/tree-1/manual-overlay") && c.method === "GET")).toBe(true);
+      const stage = screen.getByTestId("mock-stage-3d");
+      expect(stage.getAttribute("data-part-count")).toBe("2");
+      expect(stage.getAttribute("data-part-names")).toBe("Bodyblock,Block");
+    });
   });
 });

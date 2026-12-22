@@ -866,6 +866,180 @@ def _resolve_skill_file_path(skill_id: str) -> Path | None:
     return None
 
 
+def _tokenize_skill_query(text: str) -> list[str]:
+    """Extract lowercase ASCII tokens and CJK 2-grams for lightweight skill search."""
+    raw = str(text or "").strip().lower()
+    if not raw:
+        return []
+    tokens: list[str] = []
+    seen: set[str] = set()
+    for m in re.findall(r"[a-z0-9]+", raw):
+        if len(m) >= 2 and m not in seen:
+            seen.add(m)
+            tokens.append(m)
+    for chunk in re.findall(r"[\u4e00-\u9fff]+", raw):
+        if len(chunk) == 1:
+            if chunk not in seen:
+                seen.add(chunk)
+                tokens.append(chunk)
+        else:
+            if chunk not in seen:
+                seen.add(chunk)
+                tokens.append(chunk)
+            for i in range(len(chunk) - 1):
+                bg = chunk[i : i + 2]
+                if bg not in seen:
+                    seen.add(bg)
+                    tokens.append(bg)
+    return tokens
+
+
+def _load_skill_catalog_entries() -> list[dict[str, Any]]:
+    """Build read-only metadata entries for all official Skills declared in domain_workflows."""
+    try:
+        from .domain_workflows import _COLLOQUIAL_SKILL_PATTERNS, _all_subtopic_clusters
+    except Exception:
+        return []
+    entries: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for cluster_name, skills in _all_subtopic_clusters():
+        for item in skills:
+            sid = str(item.get("id") or "").strip()
+            if not sid or sid in seen_ids:
+                continue
+            seen_ids.add(sid)
+            rel_file = str(item.get("file") or "").strip()
+            path = _resolve_skill_file_path(rel_file or sid)
+            exists = bool(path and path.is_file())
+            title = str(item.get("label") or sid)
+            if exists and path is not None:
+                try:
+                    with path.open("r", encoding="utf-8") as fh:
+                        for line in fh:
+                            s = line.strip()
+                            if s.startswith("# "):
+                                title = s[2:].strip()
+                                break
+                except Exception:
+                    pass
+            entries.append(
+                {
+                    "id": sid,
+                    "cluster": cluster_name,
+                    "label": str(item.get("label") or sid),
+                    "title": title,
+                    "file": rel_file,
+                    "domains": list(item.get("domains") or ()),
+                    "exists": exists,
+                    "_pattern": item.get("pattern"),
+                    "_colloquial": _COLLOQUIAL_SKILL_PATTERNS.get(sid),
+                }
+            )
+    return entries
+
+
+def _public_skill_entry(entry: dict[str, Any], *, score: int | None = None) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "id": entry["id"],
+        "cluster": entry["cluster"],
+        "label": entry["label"],
+        "title": entry["title"],
+        "file": entry["file"],
+        "domains": list(entry["domains"]),
+        "exists": bool(entry["exists"]),
+    }
+    if score is not None:
+        out["score"] = int(score)
+    return out
+
+
+def list_skills_catalog(
+    *,
+    cluster: str = "",
+    query: str = "",
+    limit: int = 51,
+) -> dict[str, Any]:
+    """Return a read-only catalog of official Skills (optionally filtered by cluster/query)."""
+    if str(query or "").strip():
+        return search_skills(query, cluster=cluster, limit=limit)
+    want_cluster = str(cluster or "").strip().lower()
+    cap = max(1, min(200, int(limit or 51)))
+    entries = _load_skill_catalog_entries()
+    if want_cluster:
+        entries = [e for e in entries if e["cluster"].lower() == want_cluster]
+    clusters = sorted({e["cluster"] for e in _load_skill_catalog_entries()})
+    return {
+        "ok": True,
+        "mode": "catalog",
+        "total": len(entries),
+        "clusters": clusters,
+        "skills": [_public_skill_entry(e) for e in entries[:cap]],
+    }
+
+
+def search_skills(
+    query: str,
+    *,
+    cluster: str = "",
+    limit: int = 8,
+) -> dict[str, Any]:
+    """Read-only semantic + lexical search across all official Skills.
+
+    Combines regex technical/colloquial patterns with ID/label/title token and
+    CJK bigram overlap so both natural utterances and near-miss skill IDs
+    return ranked discoverable candidates.
+    """
+    q = str(query or "").strip()
+    if not q:
+        return list_skills_catalog(cluster=cluster, limit=limit)
+    q_low = q.lower()
+    q_tokens = _tokenize_skill_query(q)
+    want_cluster = str(cluster or "").strip().lower()
+    cap = max(1, min(51, int(limit or 8)))
+
+    scored: list[tuple[int, dict[str, Any]]] = []
+    for entry in _load_skill_catalog_entries():
+        if want_cluster and entry["cluster"].lower() != want_cluster:
+            continue
+        score = 0
+        sid_low = entry["id"].lower()
+        haystack = " ".join(
+            [
+                sid_low.replace("_", " "),
+                entry["label"].lower(),
+                entry["title"].lower(),
+                entry["cluster"].lower(),
+                entry["file"].lower().replace("_", " ").replace("/", " "),
+            ]
+        )
+        if q_low == sid_low:
+            score += 100
+        elif q_low in sid_low or sid_low in q_low:
+            score += 20
+        pat = entry.get("_pattern")
+        if pat is not None:
+            score += len(pat.findall(q)) * 12
+        cpat = entry.get("_colloquial")
+        if cpat is not None:
+            score += len(cpat.findall(q)) * 12
+        for tok in q_tokens:
+            if tok in sid_low:
+                score += 4
+            elif tok in haystack:
+                score += 3
+        if score > 0:
+            scored.append((score, entry))
+
+    scored.sort(key=lambda pair: (-pair[0], pair[1]["id"]))
+    return {
+        "ok": True,
+        "mode": "search",
+        "query": q,
+        "total": len(scored),
+        "skills": [_public_skill_entry(e, score=s) for s, e in scored[:cap]],
+    }
+
+
 def load_skill_section(
     skill_id: str,
     section: str = "full",
@@ -875,7 +1049,13 @@ def load_skill_section(
     """On-demand lazy loader for full Skill sections or code templates."""
     path = _resolve_skill_file_path(skill_id)
     if path is None or not path.is_file():
-        return {"ok": False, "error": f"Skill not found: {skill_id}"}
+        suggestions = search_skills(skill_id, limit=5).get("skills") or []
+        return {
+            "ok": False,
+            "error": f"Skill not found: {skill_id}",
+            "suggestions": suggestions,
+            "hint": "可先调用 read_skill_section(mode='search', query='关键词') 或 mode='catalog' 浏览全部正式 Skill ID。",
+        }
     raw = path.read_text(encoding="utf-8")
     parsed = parse_skill_sections(raw)
     avail = [

@@ -3218,6 +3218,14 @@ class VoiceAdapterEngine:
         sub_action = str(payload.get("action") or "").strip()
         if action == "ui.workbench_action" and sub_action in VOICE_MUTATING_WORKBENCH_ACTIONS:
             return self._refuse("建模内容修改请通过 gamecraft_voice_dispatch 走后台任务执行，不能绕过任务通道直接修改预览。")
+        # Allow headless backend-direct read-only workbench queries without requiring an open UI panel
+        if action == "backend.workbench_action" and sub_action in (
+            "world_state",
+            "world_state_snapshot",
+            "list_vfx_mounts",
+            "find_buildable_areas",
+        ):
+            return await self._run_backend_direct_workbench_action(sub_action, payload)
         if action not in VOICE_UI_ACTIONS or (action == "ui.workbench_action" and sub_action not in VOICE_PURE_VIEW_ACTIONS):
             return self._refuse("语音只操作界面，请使用 gamecraft_voice_dispatch 将用户原话交给后台 Agent。")
         if not action:
@@ -3304,6 +3312,120 @@ class VoiceAdapterEngine:
             return {"ok": ok, "mode": "sync", "result": res,
                     "spokenSummary": f"已完成地基升级到 {ref}。" if ok else f"地基升级未能完成：{res.get('error', '')}"}
         return {"ok": False, "mode": "sync", "spokenSummary": f"不支持的自进化操作：{action}"}
+
+    async def _run_backend_direct_workbench_action(
+        self,
+        action: str,
+        params: dict[str, Any] | None = None,
+        *,
+        data_dir: Path | None = None,
+    ) -> dict[str, Any]:
+        """Execute headless-safe workbench queries/controls directly against backend services.
+
+        Works even when zero frontend workbench panel is mounted, while still notifying
+        the UI softly if connected and preserving all high-risk / constraint gates.
+        """
+        from ..agent.creator_workbench_tools import execute_creator_workbench_tool
+        from ..config import APP_DATA_DIR as _DEFAULT_DATA_DIR
+
+        eff_dir = Path(data_dir) if data_dir is not None else _DEFAULT_DATA_DIR
+        p = dict(params or {})
+        act = str(action or "").strip().lower()
+        proj = self.config_store.get_project(None) or {}
+        eff_pid = str(p.get("projectId") or p.get("project_id") or proj.get("id") or "").strip()
+
+        mapping: dict[str, tuple[str, dict[str, Any]]] = {
+            "world_state": (
+                "creation_flow_action",
+                {"action": "world_state_snapshot", "project_id": eff_pid},
+            ),
+            "world_state_snapshot": (
+                "creation_flow_action",
+                {"action": "world_state_snapshot", "project_id": eff_pid},
+            ),
+            "list_vfx_mounts": (
+                "vfx_workbench_action",
+                {
+                    "action": "list_mounts",
+                    "target_object_id": str(p.get("targetObjectId") or p.get("target_object_id") or ""),
+                    "vfx_id": str(p.get("vfxId") or p.get("vfx_id") or ""),
+                },
+            ),
+            "set_vfx_enabled": (
+                "vfx_workbench_action",
+                {
+                    "action": "set_mount_enabled",
+                    "vfx_id": str(p.get("vfxId") or p.get("vfx_id") or ""),
+                    "target_object_id": str(p.get("targetObjectId") or p.get("target_object_id") or ""),
+                    "socket_name": str(p.get("socketName") or p.get("socket_name") or "Socket_VFX"),
+                    "enabled": bool(p.get("enabled", True)),
+                    "expected_project_id": eff_pid,
+                    "expected_studio_id": str(p.get("expectedStudioId") or p.get("studioId") or ""),
+                },
+            ),
+            "undo_instance_edit": (
+                "creation_flow_action",
+                {
+                    "action": "undo_instance_edit",
+                    "object_id": str(p.get("objectId") or p.get("object_id") or ""),
+                    "replacement_id": str(p.get("replacementId") or p.get("replacement_id") or ""),
+                    "expected_project_id": eff_pid,
+                    "expected_studio_id": str(p.get("expectedStudioId") or p.get("studioId") or ""),
+                },
+            ),
+            "find_buildable_areas": (
+                "map_editor_action",
+                {
+                    "action": "find_buildable_areas",
+                    "center": p.get("center") or p.get("near") or [0, 0, 0],
+                    "search_radius": float(p.get("searchRadius") or p.get("search_radius") or 60.0),
+                    "min_size": p.get("minSize") or p.get("min_size"),
+                    "max_slope": float(p.get("maxSlope") or p.get("max_slope") or 15.0),
+                    "limit": int(p.get("limit") or 5),
+                },
+            ),
+            "generate_parametric_prop": (
+                "asset_workbench_action",
+                {
+                    "action": "generate_parametric_prop",
+                    "preset_id": str(p.get("presetId") or p.get("preset_id") or "cabin"),
+                    "params": p.get("params") if isinstance(p.get("params"), dict) else {},
+                    "draft_id": str(p.get("draftId") or p.get("draft_id") or ""),
+                    "name": str(p.get("name") or ""),
+                    "palette_id": str(p.get("paletteId") or p.get("palette_id") or ""),
+                },
+            ),
+        }
+        if act not in mapping:
+            return {
+                "ok": False,
+                "mode": "sync",
+                "error": f"unsupported_backend_direct_action:{act}",
+                "spokenSummary": f"暂不支持无界面直调动作：{act}",
+            }
+        tool_name, tool_args = mapping[act]
+        res = await execute_creator_workbench_tool(
+            tool_name,
+            tool_args,
+            data_dir=eff_dir,
+            studio_bridge=self.studio_bridge,
+        )
+        if res.get("ok") and act in ("set_vfx_enabled", "undo_instance_edit", "generate_parametric_prop"):
+            await self._dispatch_ui_soft("ui.workbench_refresh", {"source": "voice_backend_direct", "action": act})
+        spoken = str(res.get("spokenSummary") or res.get("message") or "")
+        if not spoken:
+            if res.get("ok"):
+                spoken = f"已在后台直接完成 {act}。"
+            else:
+                spoken = f"后台执行 {act} 未完成：{res.get('error') or '未知原因'}"
+        return {
+            "ok": bool(res.get("ok")),
+            "mode": "sync",
+            "backendDirect": True,
+            "action": act,
+            "data": res,
+            "spokenSummary": spoken,
+        }
 
     async def _dispatch_ui_soft(self, action: str, payload: dict[str, Any]) -> None:
         if self.control_plane is not None:

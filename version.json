@@ -1,7 +1,7 @@
 {
-  "version": "0.10.8",
+  "version": "0.10.9",
   "repo": "https://github.com/qjwyhdd1234/GameCraft",
   "branch": "main",
   "publishedAt": "2026-12-22",
-  "notes": "修复 3 个 P0、6 个 P1 和 2 个 P2：引入本轮 OperationReceipt 安全撤回（禁止待确认/取消/未改动回合触发历史检查点恢复）与服务端单次可续接确认计划；为特效挂载/同步增加与普通写回一致的跨工程目标校验，防止写入副本工程；地形体素撤销改为 before/after 三方比对以保护手工修改；资产库采用不可变 assetVersionId 与冻结 scatter planId，支持轻量提交（去掉冗余 expectedPlacements 上传）并同步撤销/重做 instanceRefs 活动状态；工作台支持未保存手工部件自动持久化与参数重生成叠加层保留；拆分 RenderStage3D 四层 WebGL 生命周期（切换选择不重建上下文）；加固发布 CI 溯源清单/校验和、PyInstaller hidden-import 与 Windows 测试隔离（NO_PROXY ::1 与 GIT_CONFIG_VALUE_0 保护）。"
+  "notes": "完成基础功能贯通 Round 1 与 AI 原生 Phase 2 全部闭环（10×7 能力矩阵 0 缺口、0 仅 UI）：补齐 18 条优先场景与 6 条核心旅程（含无 UI 纯 Agent 的 Roblox Studio L4 实机 J05 往返验证）；修复技能示例 ID 与 51 个正式技能只读目录/检索（GET /api/skills/catalog 与 read_skill_section mode=catalog/search）；实现单实例 VFX 挂载/停播/解绑、partPatches 字段级写回、幂等防重复、服务端 ManualPartOverlay 持久化、后台参数件生成器、统一 world_state_snapshot 与 7 字段事务信封；补齐 Agent/MCP/Voice 后台直连能力对齐（discover_capabilities、GET /api/capabilities、4 个 MCP 工具）与 place/place_preset 自动建立 instanceRefs 关联；新增实机 Raycast 坡度/遮挡/视线探测（slopeVerified: true）与可玩试玩基线快照及安全恢复（recover_session 与 studio_verify_gameplay 恢复保护）。"
 }

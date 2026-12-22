@@ -77,6 +77,7 @@ _MUTATING_MCP_TOOLS = {
     "dreamcraft_forma_run",
     "dreamcraft_live_tune_patch",
     "dreamcraft_checkpoint_create",
+    "dreamcraft_workbench_action",
 }
 _IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp"}
 _GEMINI_DL_NAME_RE = re.compile(r"(gemini[_ -]?generated|imagen|unnamed|whisk|dreamcraft|^image(?: \(\d+\))?\.(?:png|jpe?g|webp)$)", re.IGNORECASE)
@@ -946,6 +947,73 @@ MCP_TOOL_SPECS: list[dict[str, Any]] = [
             "required": ["summary"],
         },
     },
+    {
+        "name": "dreamcraft_discover_capabilities",
+        "description": (
+            "Dynamically inspect GameCraft's registered tools, active engine capabilities, live Studio connection state, "
+            "all 51 official Skill clusters, limitations, and safety guardrails."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Optional search query across tools, skills, and engine ops."},
+                "domain": {"type": "string", "description": "Optional domain filter (modeling, map, vfx, studio, skills, etc.)."},
+            },
+        },
+    },
+    {
+        "name": "dreamcraft_world_state",
+        "description": (
+            "Read the unified world-state snapshot separating live engine facts, computed instance/mount/draft state, "
+            "and protection constraints (read-only)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project_id": {"type": "string", "description": "Optional project ID filter."},
+            },
+        },
+    },
+    {
+        "name": "dreamcraft_skills_catalog",
+        "description": (
+            "Browse, search, or lazy-read GameCraft's 51 official development Skills (read-only)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "mode": {"type": "string", "enum": ["catalog", "search", "read"]},
+                "query": {"type": "string"},
+                "cluster": {"type": "string"},
+                "skill_id": {"type": "string"},
+                "section": {"type": "string"},
+                "limit": {"type": "integer"},
+            },
+        },
+    },
+    {
+        "name": "dreamcraft_workbench_action",
+        "description": (
+            "Execute a GameCraft workbench tool (`map_editor_action`, `asset_workbench_action`, `vfx_workbench_action`, "
+            "or `creation_flow_action`) through the same backend contracts used by the UI and local Agent."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "tool": {
+                    "type": "string",
+                    "enum": [
+                        "map_editor_action",
+                        "asset_workbench_action",
+                        "vfx_workbench_action",
+                        "creation_flow_action",
+                    ],
+                },
+                "args": {"type": "object", "description": "Arguments passed to the selected workbench tool."},
+            },
+            "required": ["tool", "args"],
+        },
+    },
 ]
 
 # Explicit MCP 2025-03-26 ToolAnnotations so clients (e.g. Gemini Web) know read-only
@@ -962,6 +1030,9 @@ _READONLY_MCP_TOOLS = {
     "dreamcraft_mesh_qa",
     "dreamcraft_live_tune_scan",
     "dreamcraft_search_asset",
+    "dreamcraft_discover_capabilities",
+    "dreamcraft_world_state",
+    "dreamcraft_skills_catalog",
 }
 _NON_DESTRUCTIVE_MCP_TOOLS = {
     "dreamcraft_studio_save",
@@ -2438,10 +2509,37 @@ class DreamcraftMcpGateway:
             return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": f"Unknown tool: {tool_name}"}}
 
         # Permission boundary check
+        _WB_READONLY_ACTIONS = {
+            "state",
+            "search_assets",
+            "scatter_estimate",
+            "handoff_context",
+            "inspect_terrain_region",
+            "find_buildable_areas",
+            "list_drafts",
+            "list_versions",
+            "diff_versions",
+            "audit_quality",
+            "tree_presets",
+            "get_manual_overlay",
+            "list_presets",
+            "preview_offline",
+            "preview_timeline",
+            "list_event_bindings",
+            "list_mounts",
+            "audit_budget",
+            "catalog",
+            "world_state_snapshot",
+        }
         perm_mode = str(self._cfg().get("permissionMode") or "confirm_write")
         needs_confirm = tool_name in _MUTATING_MCP_TOOLS
         if tool_name == "dreamcraft_execute_luau" and not _is_mutating_luau(str(args.get("script") or "")):
             needs_confirm = False
+        elif tool_name == "dreamcraft_workbench_action":
+            wb_args = args.get("args") if isinstance(args.get("args"), dict) else {}
+            wb_action = str(wb_args.get("action") or "").strip().lower()
+            if wb_action in _WB_READONLY_ACTIONS:
+                needs_confirm = False
         if perm_mode == "confirm_write" and needs_confirm:
             detail_preview = json.dumps(args, ensure_ascii=False)[:220]
             ok_approve = await self._request_approval(
@@ -2702,6 +2800,62 @@ class DreamcraftMcpGateway:
                 touched_files.extend(mfiles)
                 summary = s_txt[:180] or "同步阶段进度"
                 out_obj = {"ok": True, "synced": True, "summary": summary}
+            elif tool_name == "dreamcraft_discover_capabilities":
+                from ..agent.tools import build_capability_manifest
+                studios = await self.studio_bridge.list_studios(poll_attempts=1, poll_delay=0.05)
+                out_obj = build_capability_manifest(
+                    engine=str(proj.get("kind") or "roblox"),
+                    studio_connected=bool(studios),
+                    studio_count=len(studios or []),
+                    query=str(args.get("query") or ""),
+                    domain=str(args.get("domain") or ""),
+                    allow_studio=True,
+                )
+                summary = f"能力清单（{out_obj['toolCount']} 工具 / {out_obj['availableSkills']} Skill）"
+            elif tool_name == "dreamcraft_skills_catalog":
+                from ..agent.knowledge import list_skills_catalog, load_skill_section, search_skills
+                smode = str(args.get("mode") or "catalog").strip().lower()
+                scluster = str(args.get("cluster") or "").strip()
+                squery = str(args.get("query") or "").strip()
+                ssid = str(args.get("skill_id") or "").strip()
+                if smode == "read":
+                    out_obj = load_skill_section(ssid, str(args.get("section") or "code").strip())
+                    summary = f"读取 Skill {ssid}"
+                elif smode == "search":
+                    out_obj = search_skills(squery or ssid, cluster=scluster, limit=int(args.get("limit") or 8))
+                    summary = f"搜索 Skill「{squery or ssid}」（{out_obj.get('total', 0)} 项）"
+                else:
+                    out_obj = list_skills_catalog(cluster=scluster, query=squery, limit=int(args.get("limit") or 51))
+                    summary = f"浏览 Skill 目录（{out_obj.get('total', 0)} 项）"
+            elif tool_name == "dreamcraft_world_state":
+                from ..agent.creator_workbench_tools import execute_creator_workbench_tool
+                eff_pid = str(args.get("project_id") or pid or "").strip()
+                out_obj = await execute_creator_workbench_tool(
+                    "creation_flow_action",
+                    {"action": "world_state_snapshot", "project_id": eff_pid},
+                    data_dir=APP_DATA_DIR,
+                    studio_bridge=self.studio_bridge,
+                )
+                summary = f"读取统一世界状态（{eff_pid or 'default'}）"
+            elif tool_name == "dreamcraft_workbench_action":
+                from ..agent.creator_workbench_tools import execute_creator_workbench_tool
+                allowed_wb = {
+                    "map_editor_action",
+                    "asset_workbench_action",
+                    "vfx_workbench_action",
+                    "creation_flow_action",
+                }
+                wb_tool = str(args.get("tool") or "").strip()
+                wb_args = args.get("args") if isinstance(args.get("args"), dict) else {}
+                if wb_tool not in allowed_wb:
+                    raise ValueError(f"Unsupported workbench tool: {wb_tool}")
+                out_obj = await execute_creator_workbench_tool(
+                    wb_tool,
+                    wb_args,
+                    data_dir=APP_DATA_DIR,
+                    studio_bridge=self.studio_bridge,
+                )
+                summary = f"{wb_tool}:{wb_args.get('action', '')}"
 
             # Persist any snapshot produced by executor onto the live Canvas immediately!
             if executor.latest_snapshot_payload:
