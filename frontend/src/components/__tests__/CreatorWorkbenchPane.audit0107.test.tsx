@@ -180,17 +180,10 @@ describe("CreatorWorkbenchPane v0.10.7 Release-Gate fixes", () => {
     });
   });
 
-  it("handles rapid consecutive model_add_part without losing parts and reports honest load_studio_target failure", async () => {
-    vi.spyOn(globalThis, "fetch").mockImplementation(async (input: any) => {
-      const url = String(input);
-      if (url.includes("/api/workbench/studio-mesh-snapshot")) {
-        return new Response(JSON.stringify({ ok: false, error: "target_not_found" }), {
-          status: 200,
-          headers: { "Content-Type": "application/json" },
-        });
-      }
-      return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "Content-Type": "application/json" } });
-    });
+  it("rejects legacy voice write and load_studio_target actions via workbenchActionRef with zero side effects", async () => {
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
+      new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "Content-Type": "application/json" } })
+    );
     const agentRef = React.createRef<any>();
     const workbenchActionRef = React.createRef<((action: string, payload: Record<string, any>) => Promise<Record<string, any>>) | null>();
 
@@ -216,65 +209,143 @@ describe("CreatorWorkbenchPane v0.10.7 Release-Gate fixes", () => {
       expect(workbenchActionRef.current).toBeTruthy();
     });
 
-    let emptyRes: any;
-    await act(async () => {
-      emptyRes = await workbenchActionRef.current!("model_mirror_part", {});
-    });
-    expect(emptyRes.ok).toBe(false);
-    expect(emptyRes.mutated).toBe(false);
-    expect(emptyRes.needsClarification).toBe(true);
-    expect(emptyRes.partCount).toBe(0);
+    const writeCallsBefore = fetchSpy.mock.calls.filter(([u]) => !String(u).includes("/api/workbench/context") && !String(u).includes("/api/workbench/assets") && !String(u).includes("/api/workbench/vfx")).length;
+    const blocked: Array<[string, Record<string, any>]> = [
+      ["model_add_part", { shape: "block" }],
+      ["model_add_socket", {}],
+      ["model_mirror_part", {}],
+      ["model_duplicate_part", {}],
+      ["model_ground_snap", {}],
+      ["model_prop_preset", { preset: "cabin" }],
+      ["model_palette", { palette: "cyber_neon" }],
+      ["model_undo", {}],
+      ["model_redo", {}],
+      ["load_studio_target", { objectId: "MISSING", path: "Workspace.Missing" }],
+    ];
+    for (const [action, payload] of blocked) {
+      let res: any;
+      await act(async () => {
+        res = await workbenchActionRef.current!(action, payload);
+      });
+      expect(res.ok).toBe(false);
+      expect(res.error).toBe("不支持的工作台动作。");
+    }
 
-    // Rapid back-to-back model_add_part in the same tick must NOT drop the first part
-    let addBlock: any;
-    let addBall: any;
-    await act(async () => {
-      [addBlock, addBall] = await Promise.all([
-        workbenchActionRef.current!("model_add_part", { shape: "block" }),
-        workbenchActionRef.current!("model_add_part", { shape: "ball" }),
-      ]);
-    });
-    expect(addBlock.ok).toBe(true);
-    expect(addBlock.mutated).toBe(true);
-    expect(addBlock.partCount).toBe(1);
-    expect(addBall.ok).toBe(true);
-    expect(addBall.mutated).toBe(true);
-    expect(addBall.partCount).toBe(2);
+    expect(screen.getByTestId("render-stage").getAttribute("data-count")).toBe("0");
+    expect(screen.getByText(/挂点 \(0\)/)).toBeTruthy();
+    const writeCallsAfter = fetchSpy.mock.calls.filter(([u]) => !String(u).includes("/api/workbench/context") && !String(u).includes("/api/workbench/assets") && !String(u).includes("/api/workbench/vfx")).length;
+    expect(writeCallsAfter).toBe(writeCallsBefore);
+  });
 
+  it("handles rapid consecutive manual additions without losing parts, repeated ground-snap, mirror, and clears stale Studio target on honest failure", async () => {
+    let snapshotCall = 0;
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input: any) => {
+      const url = String(input);
+      if (url.includes("/api/workbench/studio-mesh-snapshot")) {
+        snapshotCall += 1;
+        if (snapshotCall === 1) {
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              objectId: "OLD_LAMP",
+              name: "OldLamp",
+              className: "Model",
+              path: "Workspace.OldLamp",
+              parts: [{ name: "Pole", shape: "cylinder", pos: [0, 2, 0], size: [0.4, 4, 0.4], color: "#475569" }],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          );
+        }
+        return new Response(JSON.stringify({ ok: false, error: "target_not_found" }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "Content-Type": "application/json" } });
+    });
+    const agentRef = React.createRef<any>();
+
+    await act(async () => {
+      render(
+        <CreatorWorkbenchPane
+          tab="workbench"
+          project="demo_proj"
+          session="s1"
+          pick={null}
+          connected={false}
+          live={false}
+          onLive={() => {}}
+          onTabChange={() => {}}
+          agentRef={agentRef}
+          onClose={() => {}}
+        />
+      );
+    });
+
+    const addBtn = screen.getByRole("button", { name: "+ 部件" });
+    const shapeSelect = screen.getByLabelText("新增部件形状");
+    const mirrorBtn = screen.getByRole("button", { name: "X镜像" });
+    const groundBtn = screen.getByRole("button", { name: "贴地" });
+
+    // Empty stage: mirror is disabled and ground-snap reports honest no-op
+    expect(mirrorBtn.hasAttribute("disabled")).toBe(true);
+    await act(async () => {
+      fireEvent.click(groundBtn);
+    });
+    expect(screen.getByRole("status").textContent).toContain("当前舞台没有可贴地的部件。");
+    expect(screen.getByTestId("render-stage").getAttribute("data-count")).toBe("0");
+
+    // Rapid back-to-back manual "+ 部件" clicks in the same tick must NOT drop the first part
+    await act(async () => {
+      fireEvent.change(shapeSelect, { target: { value: "block" } });
+      fireEvent.click(addBtn);
+      fireEvent.change(shapeSelect, { target: { value: "ball" } });
+      fireEvent.click(addBtn);
+    });
     await waitFor(() => {
       expect(screen.getByTestId("render-stage").getAttribute("data-count")).toBe("2");
     });
+    expect(screen.getByRole("button", { name: /Block/ })).toBeTruthy();
+    expect(screen.getByRole("button", { name: /Sphere/ })).toBeTruthy();
 
-    // First ground snap moves stacked Sphere to Y=0.6 (mutated: true); second is a no-op (mutated: false)
-    let groundRes1: any;
-    let groundRes2: any;
+    // First ground snap moves stacked Sphere to Y=0.6; second click is an honest no-op
     await act(async () => {
-      groundRes1 = await workbenchActionRef.current!("model_ground_snap", {});
-      groundRes2 = await workbenchActionRef.current!("model_ground_snap", {});
+      fireEvent.click(groundBtn);
     });
-    expect(groundRes1.ok).toBe(true);
-    expect(groundRes1.mutated).toBe(true);
-    expect(groundRes2.ok).toBe(false);
-    expect(groundRes2.mutated).toBe(false);
+    expect((screen.getByLabelText("部件位置Y") as HTMLInputElement).value).toBe("0.6");
+    expect(screen.getByRole("status").textContent).toContain("贴地对齐");
 
-    let mirrorRes: any;
     await act(async () => {
-      mirrorRes = await workbenchActionRef.current!("model_mirror_part", {});
+      fireEvent.click(groundBtn);
     });
-    expect(mirrorRes.ok).toBe(true);
-    expect(mirrorRes.mutated).toBe(true);
-    expect(mirrorRes.partCount).toBe(3);
+    expect((screen.getByLabelText("部件位置Y") as HTMLInputElement).value).toBe("0.6");
+    expect(screen.getByRole("status").textContent).toContain("已经贴地，无需调整。");
 
-    // load_studio_target must propagate backend failure honestly
-    let loadRes: any;
+    // Mirror selected part via real UI button -> 3 parts
     await act(async () => {
-      loadRes = await workbenchActionRef.current!("load_studio_target", {
-        objectId: "MISSING",
-        path: "Workspace.Missing",
-      });
+      fireEvent.click(mirrorBtn);
     });
-    expect(loadRes.ok).toBe(false);
-    expect(loadRes.error).toBe("target_not_found");
-    expect(loadRes.action).toBe("load_studio_target");
+    expect(screen.getByTestId("render-stage").getAttribute("data-count")).toBe("3");
+
+    // "拉取 Studio 选中": first load valid OLD_LAMP target, then fail with target_not_found
+    const pullBtn = screen.getByRole("button", { name: "拉取 Studio 选中" });
+    await act(async () => {
+      fireEvent.click(pullBtn);
+    });
+    await waitFor(() => {
+      expect(screen.getByText(/多部件 Model（OldLamp · 1 部件）/)).toBeTruthy();
+    });
+
+    await act(async () => {
+      fireEvent.click(pullBtn);
+    });
+    await waitFor(() => {
+      expect(screen.getByText("target_not_found")).toBeTruthy();
+      expect(screen.queryByText(/OldLamp/)).toBeNull();
+    });
+    const ctxCalls = fetchSpy.mock.calls.filter(([u]) => String(u).includes("/api/workbench/context"));
+    const lastCtx = JSON.parse(String(ctxCalls[ctxCalls.length - 1][1]?.body || "{}"));
+    expect(lastCtx.editingSource).toBe("demo");
+    expect(fetchSpy.mock.calls.some(([u]) => String(u).includes("writeback") || String(u).includes("/promote"))).toBe(false);
   });
 });

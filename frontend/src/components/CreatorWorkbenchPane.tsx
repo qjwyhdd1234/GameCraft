@@ -1179,7 +1179,10 @@ export const CreatorWorkbenchPane: React.FC<{
     if (!commandEvent || commandEvent.seq === consumedCommandSeqRef.current) return;
     consumedCommandSeqRef.current = commandEvent.seq;
     const { action, payload } = commandEvent;
-    if (!viewActions.has(action)) return;
+    if (!viewActions.has(action)) {
+      setStatusMsg("不支持的工作台动作。");
+      return;
+    }
     if (action === "manual_panels") {
       setShowManualPanels((v) => (typeof payload.value === "boolean" ? payload.value : !v));
       setStatusMsg(payload.value === false ? "已隐藏手动面板" : "已显示手动面板");
@@ -1604,13 +1607,17 @@ export const CreatorWorkbenchPane: React.FC<{
     const curParts = stagePartsRef.current;
     const curSelName = selectedPartNameRef.current;
     if (!curParts.length) {
-      return { ok: false, mutated: false, error: "当前舞台没有可贴地的部件。", spokenSummary: "当前舞台没有可贴地的部件。", partCount: 0, selectedPartName: "" };
+      const msg = "当前舞台没有可贴地的部件。";
+      setStatusMsg(msg);
+      return { ok: false, mutated: false, error: msg, spokenSummary: msg, partCount: 0, selectedPartName: "" };
     }
     const curSel = curParts.find((p) => p.name === curSelName) || null;
     if (curSel) {
       const snappedY = Number((Math.abs(curSel.size[1]) * 0.5).toFixed(2));
       if (Math.abs(curSel.pos[1] - snappedY) < 0.001) {
-        return { ok: false, mutated: false, error: `部件「${curSel.name}」已经贴地，无需调整。`, spokenSummary: `部件「${curSel.name}」已经贴地，无需调整。`, partCount: curParts.length, selectedPartName: curSel.name };
+        const msg = `部件「${curSel.name}」已经贴地，无需调整。`;
+        setStatusMsg(msg);
+        return { ok: false, mutated: false, error: msg, spokenSummary: msg, partCount: curParts.length, selectedPartName: curSel.name };
       }
       const next = curParts.map((p) => (p.name === curSel.name ? { ...p, pos: [p.pos[0], snappedY, p.pos[2]] as [number, number, number] } : p));
       commitStageEdit(next, { status: `已将部件「${curSel.name}」贴地对齐 (Y=0)` });
@@ -1619,12 +1626,16 @@ export const CreatorWorkbenchPane: React.FC<{
     let minY = Infinity;
     for (const p of curParts) minY = Math.min(minY, p.pos[1] - Math.abs(p.size[1]) * 0.5);
     if (!Number.isFinite(minY) || Math.abs(minY) < 0.001) {
-      return { ok: false, mutated: false, error: "当前模型已经贴地，无需调整。", spokenSummary: "当前模型已经贴地，无需调整。", partCount: curParts.length, selectedPartName: curSelName };
+      const msg = "当前模型已经贴地，无需调整。";
+      setStatusMsg(msg);
+      return { ok: false, mutated: false, error: msg, spokenSummary: msg, partCount: curParts.length, selectedPartName: curSelName };
     }
     const next = curParts.map((p) => ({ ...p, pos: [p.pos[0], Number((p.pos[1] - minY).toFixed(2)), p.pos[2]] as [number, number, number] }));
     const changed = next.some((p, idx) => Math.abs(p.pos[1] - curParts[idx].pos[1]) >= 0.001);
     if (!changed) {
-      return { ok: false, mutated: false, error: "当前模型已经贴地，无需调整。", spokenSummary: "当前模型已经贴地，无需调整。", partCount: curParts.length, selectedPartName: curSelName };
+      const msg = "当前模型已经贴地，无需调整。";
+      setStatusMsg(msg);
+      return { ok: false, mutated: false, error: msg, spokenSummary: msg, partCount: curParts.length, selectedPartName: curSelName };
     }
     commitStageEdit(next, { status: `已将整体模型贴地对齐 (偏移 ${(-minY).toFixed(2)}m)` });
     return { ok: true, mutated: true, spokenSummary: "已将整体模型贴地对齐。", partCount: next.length, selectedPartName: curSelName };
@@ -2216,7 +2227,7 @@ export const CreatorWorkbenchPane: React.FC<{
               setStagePartsSync(previous.before); setSelectedPartNameSync(previous.selection); setTintHexSync(previous.tint);
               setPreviousSync(null); setStatusMsg("已撤销上次 Agent 预览修改");
             }}>撤销 Agent 预览修改</button>}
-            <RenderStage3D active={tab === "workbench"} mode="modeling" emptyMessage={modelProgress ? "正在等待后台返回首批部件…" : undefined} fitOnLoad={modelLoad} title={loadedTarget ? `${loadedTarget.name} (${stageParts.length} 部件)` : stageTitle} parts={stageParts} sockets={stageSockets} selectedPartName={selectedPartName} onSelectPart={setSelectedPartNameSync} onTransformPart={handleTransformPart} scaleVec={scaleXYZ} tintHex={tintHex || undefined} stageCommand={localStageCmd ?? commandEvent} onFrameCaptured={handleStageFrame} onRendered={parts => { rendered.current = parts; }} />
+            <RenderStage3D active={tab === "workbench"} mode="modeling" emptyMessage={modelProgress ? "正在等待后台返回首批部件…" : undefined} fitOnLoad={modelLoad} title={loadedTarget ? `${loadedTarget.name} (${stageParts.length} 部件)` : stageTitle} parts={stageParts} sockets={stageSockets} selectedPartName={selectedPartName} onSelectPart={setSelectedPartNameSync} onTransformPart={handleTransformPart} scaleVec={scaleXYZ} tintHex={tintHex || undefined} stageCommand={localStageCmd ?? (commandEvent && viewActions.has(commandEvent.action) ? commandEvent : null)} onFrameCaptured={handleStageFrame} onRendered={parts => { rendered.current = parts; }} />
           </section>
           {showManualPanels && (
             <section className="gc-panel-col">
@@ -2681,7 +2692,7 @@ export const CreatorWorkbenchPane: React.FC<{
               </section>
             )}
             <section className="gc-stage-col">
-              <RenderStage3D mode="vfx" parts={stageParts} title="特效渲染舞台 · 当前分层预览" vfx={vfxState} onRendered={() => { renderedDraft.current = vfxState; }} stageCommand={localStageCmd ?? commandEvent} onFrameCaptured={handleStageFrame} />
+              <RenderStage3D mode="vfx" parts={stageParts} title="特效渲染舞台 · 当前分层预览" vfx={vfxState} onRendered={() => { renderedDraft.current = vfxState; }} stageCommand={localStageCmd ?? (commandEvent && viewActions.has(commandEvent.action) ? commandEvent : null)} onFrameCaptured={handleStageFrame} />
             </section>
           </div>
           <footer className="gc-vfx-timeline">
@@ -2703,7 +2714,7 @@ export const CreatorWorkbenchPane: React.FC<{
               <button type="button" className="btn btn-ghost sm" onClick={() => pullStudioSnapshot("", "", true)}>拉取实机造型</button>
             </div>
           </div>
-          {tab === "entity" && <RenderStage3D mode="entity" title={`实体试测 · ${entityStage.name}`} entity={entityStage} onRendered={() => { renderedDraft.current = entityStage; }} jumpTrigger={entityJumpTick} stageCommand={localStageCmd ?? commandEvent} onFrameCaptured={handleStageFrame} />}
+          {tab === "entity" && <RenderStage3D mode="entity" title={`实体试测 · ${entityStage.name}`} entity={entityStage} onRendered={() => { renderedDraft.current = entityStage; }} jumpTrigger={entityJumpTick} stageCommand={localStageCmd ?? (commandEvent && viewActions.has(commandEvent.action) ? commandEvent : null)} onFrameCaptured={handleStageFrame} />}
         </section>
         <section hidden={!showManualPanels} className="gc-panel-col gc-entity-inspector-col">
             <EntityInspector project={project} pick={pick} connected={connected} onTarget={setInspectedId} onDraftChange={(p) => {

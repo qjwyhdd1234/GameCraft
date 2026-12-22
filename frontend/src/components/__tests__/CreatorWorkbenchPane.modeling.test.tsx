@@ -8,7 +8,7 @@
  */
 import React from "react";
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { render, screen, fireEvent, waitFor, cleanup } from "@testing-library/react";
+import { act, render, screen, fireEvent, waitFor, cleanup } from "@testing-library/react";
 
 vi.mock("../RenderStage3D", async () => {
   const actual = await vi.importActual<typeof import("../RenderStage3D")>("../RenderStage3D");
@@ -258,7 +258,57 @@ describe("Modeling Editor Phase 1 Creation Experience", () => {
     expect((screen.getByLabelText("部件位置X") as HTMLInputElement).value).not.toBe("3.5");
   });
 
-  it("Phase 3: executes voice commandEvent actions and publishes enriched live context to /api/workbench/context", async () => {
+  it("rejects legacy voice write commandEvent actions with zero part/socket changes and zero write requests", async () => {
+    const fetchMock = makeMockFetch();
+    globalThis.fetch = fetchMock as any;
+    const agentRef = React.createRef<any>();
+    const baseProps = {
+      tab: "workbench" as const,
+      project: "proj-model-deny",
+      session: "sess-deny",
+      pick: null,
+      connected: false,
+      live: false,
+      onLive: () => {},
+      onTabChange: () => {},
+      agentRef,
+      onClose: () => {},
+    };
+
+    const { rerender } = render(<CreatorWorkbenchPane {...baseProps} commandEvent={null} />);
+    const stage = screen.getByTestId("mock-stage-3d");
+    const isWriteCall = (u: unknown) => {
+      const url = String(u);
+      return !url.includes("/api/workbench/context") && !url.includes("/api/workbench/assets") && !url.includes("/api/workbench/vfx");
+    };
+    const writesBefore = fetchMock.mock.calls.filter(([u]) => isWriteCall(u)).length;
+
+    const blockedCommands = [
+      { seq: 1, action: "model_prop_preset", payload: { preset: "cabin" } },
+      { seq: 2, action: "model_palette", payload: { palette: "cyber_neon" } },
+      { seq: 3, action: "model_add_part", payload: { shape: "wedge" } },
+      { seq: 4, action: "model_add_socket", payload: {} },
+      { seq: 5, action: "model_mirror_part", payload: {} },
+      { seq: 6, action: "model_duplicate_part", payload: {} },
+      { seq: 7, action: "model_ground_snap", payload: {} },
+      { seq: 8, action: "model_undo", payload: {} },
+      { seq: 9, action: "model_redo", payload: {} },
+      { seq: 10, action: "load_studio_target", payload: { objectId: "OBJ_1", path: "Workspace.Obj1" } },
+    ];
+    for (const cmd of blockedCommands) {
+      await act(async () => {
+        rerender(<CreatorWorkbenchPane {...baseProps} commandEvent={cmd} />);
+      });
+      expect(screen.getByRole("status").textContent).toContain("不支持的工作台动作。");
+      expect(Number(stage.getAttribute("data-part-count"))).toBe(0);
+      expect(screen.getByText(/挂点 \(0\)/)).toBeTruthy();
+      expect(stage.getAttribute("data-first-color")).toBe("");
+    }
+    const writesAfter = fetchMock.mock.calls.filter(([u]) => isWriteCall(u)).length;
+    expect(writesAfter).toBe(writesBefore);
+  });
+
+  it("Phase 3: publishes enriched live context to /api/workbench/context from manual edits and view-only selection", async () => {
     const fetchMock = makeMockFetch();
     globalThis.fetch = fetchMock as any;
     const agentRef = React.createRef<any>();
@@ -278,53 +328,36 @@ describe("Modeling Editor Phase 1 Creation Experience", () => {
     const { rerender } = render(<CreatorWorkbenchPane {...baseProps} commandEvent={null} />);
     const stage = screen.getByTestId("mock-stage-3d");
 
-    // Obsolete clients must not be able to create geometry or recolor the model.
-    rerender(
-      <CreatorWorkbenchPane
-        {...baseProps}
-        commandEvent={{ seq: 1, action: "model_prop_preset", payload: { preset: "cabin" } }}
-      />
-    );
-    expect(Number(stage.getAttribute("data-part-count"))).toBe(0);
-    expect(screen.getByText(/挂点 \(0\)/)).toBeTruthy();
-
-
-    rerender(
-      <CreatorWorkbenchPane
-        {...baseProps}
-        commandEvent={{ seq: 2, action: "model_palette", payload: { palette: "cyber_neon" } }}
-      />
-    );
-    expect(stage.getAttribute("data-first-color")).toBe("");
-
-    // 3. Voice command: add wedge part (1 part)
-    rerender(
-      <CreatorWorkbenchPane
-        {...baseProps}
-        commandEvent={{ seq: 3, action: "model_add_part", payload: { shape: "wedge" } }}
-      />
-    );
+    // 1. Manual button: add wedge part (1 part)
+    await act(async () => {
+      fireEvent.change(screen.getByLabelText("新增部件形状"), { target: { value: "wedge" } });
+      fireEvent.click(screen.getByRole("button", { name: "+ 部件" }));
+    });
     expect(Number(stage.getAttribute("data-part-count"))).toBe(1);
 
-    // 4. Voice command: add socket (1 socket)
-    rerender(
-      <CreatorWorkbenchPane
-        {...baseProps}
-        commandEvent={{ seq: 4, action: "model_add_socket", payload: {} }}
-      />
-    );
+    // 2. View-only voice command: select part
+    await act(async () => {
+      rerender(
+        <CreatorWorkbenchPane
+          {...baseProps}
+          commandEvent={{ seq: 1, action: "model_select_part", payload: { name: "Wedge" } }}
+        />
+      );
+    });
+
+    // 3. Manual button: add socket (1 socket)
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "+ 挂点" }));
+    });
     expect(screen.getByText(/挂点 \(1\)/)).toBeTruthy();
 
-    // 5. Voice command: undo restores 0 sockets
-    rerender(
-      <CreatorWorkbenchPane
-        {...baseProps}
-        commandEvent={{ seq: 5, action: "model_undo", payload: {} }}
-      />
-    );
+    // 4. Manual button: undo restores 0 sockets
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "撤销" }));
+    });
     expect(screen.getByText(/挂点 \(0\)/)).toBeTruthy();
 
-    // 6. Verify /api/workbench/context received enriched modeling fields
+    // 5. Verify /api/workbench/context received enriched modeling fields
     await waitFor(() => {
       const ctxCalls = fetchMock.mock.calls.filter(([u]) => String(u).includes("/api/workbench/context"));
       expect(ctxCalls.length).toBeGreaterThan(0);
@@ -352,20 +385,37 @@ describe("Modeling Editor Phase 1 Creation Experience", () => {
       onClose: () => {},
     };
     const { rerender } = render(<CreatorWorkbenchPane {...baseProps} />);
+    const stage = screen.getByTestId("mock-stage-3d");
 
-    // Add a part via commandEvent so modelUndoStack has an entry
-    rerender(
-      <CreatorWorkbenchPane
-        {...baseProps}
-        commandEvent={{ seq: 1, action: "model_add_part", payload: { shape: "block" } }}
-      />
-    );
+    // Legacy voice command must NOT create an undoable entry
+    await act(async () => {
+      rerender(
+        <CreatorWorkbenchPane
+          {...baseProps}
+          commandEvent={{ seq: 1, action: "model_add_part", payload: { shape: "block" } }}
+        />
+      );
+    });
+    expect(Number(stage.getAttribute("data-part-count"))).toBe(0);
+    await act(async () => {
+      window.dispatchEvent(new CustomEvent("gamecraft-workbench-undo"));
+    });
+    expect(screen.getByText(/当前建模工作台没有可撤销的操作/)).toBeTruthy();
+
+    // Establish real undoable state via manual UI button
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "+ 部件" }));
+    });
+    expect(Number(stage.getAttribute("data-part-count"))).toBe(1);
 
     // Dispatch global event (same event emitted by ChatPane / DynamicIsland one-click undo)
-    window.dispatchEvent(new CustomEvent("gamecraft-workbench-undo"));
+    await act(async () => {
+      window.dispatchEvent(new CustomEvent("gamecraft-workbench-undo"));
+    });
 
     await waitFor(() => {
       expect(screen.getByText(/已撤销上一步建模操作/)).toBeTruthy();
+      expect(Number(stage.getAttribute("data-part-count"))).toBe(0);
     });
   });
 
@@ -385,38 +435,70 @@ describe("Modeling Editor Phase 1 Creation Experience", () => {
     const stage = screen.getByTestId("mock-stage-3d");
     const initialCount = Number(stage.getAttribute("data-part-count"));
 
-    // 1. Add a part via commandEvent (seq: 10)
-    const addCmd = { seq: 10, action: "model_add_part", payload: { shape: "ball" } };
-    rerender(<CreatorWorkbenchPane {...baseProps} tab="workbench" commandEvent={addCmd} />);
+    // 1. Establish first real part via manual UI button; blocked voice command must NOT add another
+    await act(async () => {
+      fireEvent.change(screen.getByLabelText("新增部件形状"), { target: { value: "ball" } });
+      fireEvent.click(screen.getByRole("button", { name: "+ 部件" }));
+    });
     expect(Number(screen.getByTestId("mock-stage-3d").getAttribute("data-part-count"))).toBe(initialCount + 1);
+
+    const blockedAddCmd = { seq: 10, action: "model_add_part", payload: { shape: "ball" } };
+    await act(async () => {
+      rerender(<CreatorWorkbenchPane {...baseProps} tab="workbench" commandEvent={blockedAddCmd} />);
+    });
+    expect(Number(screen.getByTestId("mock-stage-3d").getAttribute("data-part-count"))).toBe(initialCount + 1);
+    expect(screen.getByRole("status").textContent).toContain("不支持的工作台动作。");
+
+    // Valid view-only command deselects once (seq: 11)
+    const deselectCmd = { seq: 11, action: "model_select_part", payload: { name: "" } };
+    await act(async () => {
+      rerender(<CreatorWorkbenchPane {...baseProps} tab="workbench" commandEvent={deselectCmd} />);
+    });
+    expect(screen.queryByLabelText("单部件精修面板")).toBeNull();
+    // Re-select part manually so we can prove stale seq: 11 is NOT replayed after tab switch
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: /Sphere/ }));
+    });
+    expect(screen.getByLabelText("单部件精修面板")).toBeTruthy();
 
     // 2. Switch to VFX tab and dispatch globalUndo — must NOT mutate modeling stack!
-    rerender(<CreatorWorkbenchPane {...baseProps} tab="vfx" commandEvent={addCmd} />);
-    window.dispatchEvent(new CustomEvent("gamecraft-workbench-undo"));
+    await act(async () => {
+      rerender(<CreatorWorkbenchPane {...baseProps} tab="vfx" commandEvent={deselectCmd} />);
+    });
+    await act(async () => {
+      window.dispatchEvent(new CustomEvent("gamecraft-workbench-undo"));
+    });
 
-    // 3. Switch back to workbench with same stale commandEvent — must NOT re-add part!
-    rerender(<CreatorWorkbenchPane {...baseProps} tab="workbench" commandEvent={addCmd} />);
+    // 3. Switch back to workbench with same stale commandEvent — must NOT replay selection clear or duplicate parts!
+    await act(async () => {
+      rerender(<CreatorWorkbenchPane {...baseProps} tab="workbench" commandEvent={deselectCmd} />);
+    });
     expect(Number(screen.getByTestId("mock-stage-3d").getAttribute("data-part-count"))).toBe(initialCount + 1);
+    expect(screen.getByLabelText("单部件精修面板")).toBeTruthy();
 
     // 4. Switch to Map tab with empty batches/terrain and dispatch globalUndo — zero /undo network writes!
     const fetchSpy = globalThis.fetch as any;
     const undoCallsBefore = (fetchSpy?.mock?.calls || []).filter(([u]: any[]) => String(u).includes("/undo")).length;
-    rerender(<CreatorWorkbenchPane {...baseProps} tab="map" commandEvent={addCmd} />);
-    window.dispatchEvent(new CustomEvent("gamecraft-workbench-undo"));
+    await act(async () => {
+      rerender(<CreatorWorkbenchPane {...baseProps} tab="map" commandEvent={deselectCmd} />);
+    });
+    await act(async () => {
+      window.dispatchEvent(new CustomEvent("gamecraft-workbench-undo"));
+    });
     const undoCallsAfter = (fetchSpy?.mock?.calls || []).filter(([u]: any[]) => String(u).includes("/undo")).length;
     expect(undoCallsAfter).toBe(undoCallsBefore);
 
-    // 5. Switch back to workbench, add a new part, then globalUndo — restores title + part count!
-    rerender(<CreatorWorkbenchPane {...baseProps} tab="workbench" commandEvent={addCmd} />);
-    rerender(
-      <CreatorWorkbenchPane
-        {...baseProps}
-        tab="workbench"
-        commandEvent={{ seq: 11, action: "model_add_part", payload: { shape: "ball" } }}
-      />
-    );
-    expect(Number(screen.getByTestId("mock-stage-3d").getAttribute("data-part-count"))).toBeGreaterThan(initialCount + 1);
-    window.dispatchEvent(new CustomEvent("gamecraft-workbench-undo"));
+    // 5. Switch back to workbench, add a second part via manual button, verify stale blocked cmd doesn't duplicate, then globalUndo restores part count!
+    await act(async () => {
+      rerender(<CreatorWorkbenchPane {...baseProps} tab="workbench" commandEvent={blockedAddCmd} />);
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "+ 部件" }));
+    });
+    expect(Number(screen.getByTestId("mock-stage-3d").getAttribute("data-part-count"))).toBe(initialCount + 2);
+    await act(async () => {
+      window.dispatchEvent(new CustomEvent("gamecraft-workbench-undo"));
+    });
     await waitFor(() => {
       expect(Number(screen.getByTestId("mock-stage-3d").getAttribute("data-part-count"))).toBe(initialCount + 1);
     });
