@@ -496,9 +496,67 @@ def build_recover_playtest_luau(
         '  local legacySid = tostring(root:GetAttribute("SessionId") or "")\n'
         '  local matched = (ownerSid == sid) or (ownerSid == "" and legacySid == sid)\n'
         '  if matched then\n'
-        '    root:Destroy()\n'
-        '    rootRemoved = true\n'
-        '    table.insert(cleaned, "Workspace.__GAS_PLAYABLE_RAINY_CAMP__")\n'
+        '    local expectedPaths = {\n'
+        '      ["PlayableGround"] = "Part",\n'
+        '      ["WayfindingSpawn"] = "SpawnLocation",\n'
+        '      ["CampfireGoal"] = "Model",\n'
+        '      ["CampfireGoal/FirePit"] = "Part",\n'
+        '      ["CampfireGoal/FirePit/AudioBeacon"] = "Sound",\n'
+        '      ["CampfireGoal/FirePit/CampfireLight"] = "PointLight",\n'
+        '      ["CampfireGoal/FirePit/CampfireFlame"] = "Fire",\n'
+        '      ["CampfireGoal/FirePit/LightCampfirePrompt"] = "ProximityPrompt",\n'
+        '    }\n'
+        '    local function relPath(inst)\n'
+        '      local parts = {}\n'
+        '      local cur = inst\n'
+        '      while cur and cur ~= root do\n'
+        '        table.insert(parts, 1, cur.Name)\n'
+        '        cur = cur.Parent\n'
+        '      end\n'
+        '      return table.concat(parts, "/")\n'
+        '    end\n'
+        '    local descConflicts = {}\n'
+        '    if type(root.GetDescendants) == "function" then\n'
+        '      for _, desc in ipairs(root:GetDescendants()) do\n'
+        '        local rp = relPath(desc)\n'
+        '        local expCls = expectedPaths[rp]\n'
+        '        local dOwner = tostring(desc:GetAttribute("GameCraftPlayableSessionId") or "")\n'
+        '        local dManual = (desc:GetAttribute("GameCraftUserModified") == true) or (desc:GetAttribute("GameCraftManualEdit") == true)\n'
+        '        local dModified = false\n'
+        '        if dManual then\n'
+        '          dModified = true\n'
+        '        elseif desc:IsA("BasePart") then\n'
+        '          local oSize = desc:GetAttribute("GameCraftOrigSize")\n'
+        '          local oColor = desc:GetAttribute("GameCraftOrigColor")\n'
+        '          if typeof(oSize) == "Vector3" and (desc.Size - oSize).Magnitude > 0.01 then dModified = true end\n'
+        '          if typeof(oColor) == "Color3" and (math.abs(desc.Color.R - oColor.R) > 0.01 or math.abs(desc.Color.G - oColor.G) > 0.01 or math.abs(desc.Color.B - oColor.B) > 0.01) then dModified = true end\n'
+        '        end\n'
+        '        if expCls == nil then\n'
+        '          local rec = {target = "Workspace.__GAS_PLAYABLE_RAINY_CAMP__/" .. rp, reason = "user_added_descendant", className = desc.ClassName}\n'
+        '          table.insert(descConflicts, rec)\n'
+        '          table.insert(preservedConflicts, rec)\n'
+        '        elseif desc.ClassName ~= expCls then\n'
+        '          local rec = {target = "Workspace.__GAS_PLAYABLE_RAINY_CAMP__/" .. rp, reason = "descendant_class_changed", expectedClass = expCls, className = desc.ClassName}\n'
+        '          table.insert(descConflicts, rec)\n'
+        '          table.insert(preservedConflicts, rec)\n'
+        '        elseif dOwner ~= "" and dOwner ~= sid then\n'
+        '          local rec = {target = "Workspace.__GAS_PLAYABLE_RAINY_CAMP__/" .. rp, reason = "descendant_ownership_mismatch", owner = dOwner}\n'
+        '          table.insert(descConflicts, rec)\n'
+        '          table.insert(preservedConflicts, rec)\n'
+        '        elseif dModified then\n'
+        '          local rec = {target = "Workspace.__GAS_PLAYABLE_RAINY_CAMP__/" .. rp, reason = "descendant_modified"}\n'
+        '          table.insert(descConflicts, rec)\n'
+        '          table.insert(preservedConflicts, rec)\n'
+        '        end\n'
+        '      end\n'
+        '    end\n'
+        '    if #descConflicts > 0 then\n'
+        '      table.insert(skipped, "Workspace.__GAS_PLAYABLE_RAINY_CAMP__:descendant_conflict")\n'
+        '    else\n'
+        '      root:Destroy()\n'
+        '      rootRemoved = true\n'
+        '      table.insert(cleaned, "Workspace.__GAS_PLAYABLE_RAINY_CAMP__")\n'
+        '    end\n'
         '  else\n'
         '    foreignRoot = true\n'
         '    local owner = (ownerSid ~= "" and ownerSid or legacySid)\n'
@@ -672,6 +730,10 @@ ground.Size = Vector3.new(180, 2, 180)
 ground.Position = Vector3.new(0, -1, 20)
 ground.Color = Color3.fromRGB(36, 48, 38)
 ground.Material = Enum.Material.Grass
+ground:SetAttribute("GameCraftPlayableSessionId", sid)
+ground:SetAttribute("GameCraftPlayableManaged", true)
+ground:SetAttribute("GameCraftOrigSize", ground.Size)
+ground:SetAttribute("GameCraftOrigColor", ground.Color)
 ground.Parent = root
 local spawn = Instance.new("SpawnLocation")
 spawn.Name = "WayfindingSpawn"
@@ -679,11 +741,17 @@ spawn.Anchored = true
 spawn.Size = Vector3.new(8, 1, 8)
 spawn.Position = Vector3.new({float(sp[0])}, {float(sp[1])}, {float(sp[2])})
 spawn.Neutral = true
+spawn:SetAttribute("GameCraftPlayableSessionId", sid)
+spawn:SetAttribute("GameCraftPlayableManaged", true)
+spawn:SetAttribute("GameCraftOrigSize", spawn.Size)
+spawn:SetAttribute("GameCraftOrigColor", spawn.Color)
 spawn.Parent = root
 local campfire = Instance.new("Model")
 campfire.Name = "CampfireGoal"
 campfire:SetAttribute("GameCraftObjectId", "gc_playable_campfire")
 campfire:SetAttribute("Lit", false)
+campfire:SetAttribute("GameCraftPlayableSessionId", sid)
+campfire:SetAttribute("GameCraftPlayableManaged", true)
 campfire.Parent = root
 local pit = Instance.new("Part")
 pit.Name = "FirePit"
@@ -692,6 +760,10 @@ pit.Size = Vector3.new(4.5, 1.2, 4.5)
 pit.Position = Vector3.new({float(cp[0])}, {float(cp[1])}, {float(cp[2])})
 pit.Color = Color3.fromRGB(72, 58, 48)
 pit.Material = Enum.Material.Rock
+pit:SetAttribute("GameCraftPlayableSessionId", sid)
+pit:SetAttribute("GameCraftPlayableManaged", true)
+pit:SetAttribute("GameCraftOrigSize", pit.Size)
+pit:SetAttribute("GameCraftOrigColor", pit.Color)
 pit.Parent = campfire
 campfire.PrimaryPart = pit
 local beacon = Instance.new("Sound")
@@ -702,6 +774,8 @@ beacon.RollOffMinDistance = 6
 beacon.Looped = true
 beacon.Volume = 0.65
 beacon.RollOffMaxDistance = {float(cfg['beaconRange'])}
+beacon:SetAttribute("GameCraftPlayableSessionId", sid)
+beacon:SetAttribute("GameCraftPlayableManaged", true)
 beacon.Parent = pit
 local fireLight = Instance.new("PointLight")
 fireLight.Name = "CampfireLight"
@@ -709,10 +783,14 @@ fireLight.Color = Color3.fromRGB(255, 148, 66)
 fireLight.Brightness = {float(cfg['campfireBrightness'])}
 fireLight.Range = 28
 fireLight.Enabled = false
+fireLight:SetAttribute("GameCraftPlayableSessionId", sid)
+fireLight:SetAttribute("GameCraftPlayableManaged", true)
 fireLight.Parent = pit
 local fireFx = Instance.new("Fire")
 fireFx.Name = "CampfireFlame"
 fireFx.Enabled = false
+fireFx:SetAttribute("GameCraftPlayableSessionId", sid)
+fireFx:SetAttribute("GameCraftPlayableManaged", true)
 fireFx.Parent = pit
 local prompt = Instance.new("ProximityPrompt")
 prompt.Name = "LightCampfirePrompt"
@@ -720,6 +798,8 @@ prompt.ActionText = "点燃火堆"
 prompt.ObjectText = "雨夜营地火堆"
 prompt.HoldDuration = 0.4
 prompt.MaxActivationDistance = 12
+prompt:SetAttribute("GameCraftPlayableSessionId", sid)
+prompt:SetAttribute("GameCraftPlayableManaged", true)
 prompt.Parent = pit
 local scr = Instance.new("Script")
 scr.Name = scrName
@@ -758,8 +838,37 @@ class PlaytestTuningManager:
                 pass
         return {"version": 1, "sessions": []}
 
+    @staticmethod
+    def _is_session_protected(sess: dict[str, Any]) -> bool:
+        """Return True for any active, unconfirmed, conflicted, or pending-recovery session."""
+        if sess.get("playtestActive"):
+            return True
+        dep = str(sess.get("deployStatus") or "")
+        if dep in ("deploying", "execution_unknown", "deployed"):
+            return True
+        rec = str(sess.get("recoveryStatus") or "")
+        if rec in ("waiting_reconnect", "execution_unknown", "failed", "partially_recovered", "conflict_preserved"):
+            return True
+        st = str(sess.get("status") or "")
+        if st in ("deployed", "deploying", "execution_unknown", "conflict_preserved", "partially_recovered"):
+            return True
+        return False
+
     def _save(self) -> None:
-        self._state["sessions"] = self._state["sessions"][-self.max_sessions:]
+        sessions = list(self._state.get("sessions") or [])
+        protected_ids = {id(s) for s in sessions if self._is_session_protected(s)}
+        prunable_count = len(sessions) - len(protected_ids)
+        keep_prunable = max(0, self.max_sessions - len(protected_ids))
+        drop_prunable = max(0, prunable_count - keep_prunable)
+        kept: list[dict[str, Any]] = []
+        for s in sessions:
+            if id(s) in protected_ids:
+                kept.append(s)
+            elif drop_prunable > 0:
+                drop_prunable -= 1
+            else:
+                kept.append(s)
+        self._state["sessions"] = kept
         _atomic_write_json(self.path, self._state)
 
     @staticmethod
@@ -768,7 +877,19 @@ class PlaytestTuningManager:
                  "summary": "根据声音寻找营地，点燃火堆，支持提示和重新开始"}]
 
     def list_sessions(self) -> list[dict[str, Any]]:
-        return list(reversed(self._state["sessions"][-20:]))
+        sessions = list(self._state.get("sessions") or [])
+        protected_ids = {id(s) for s in sessions if self._is_session_protected(s)}
+        keep_ids = set(protected_ids)
+        remaining = max(0, 20 - len(keep_ids))
+        if remaining > 0:
+            for s in reversed(sessions):
+                if id(s) not in keep_ids:
+                    keep_ids.add(id(s))
+                    remaining -= 1
+                    if remaining <= 0:
+                        break
+        visible = [s for s in sessions if id(s) in keep_ids]
+        return list(reversed(visible))
 
     def get_session(self, session_id: str) -> dict[str, Any] | None:
         for s in self._state["sessions"]:
@@ -890,7 +1011,10 @@ class PlaytestTuningManager:
                 sess["deployStatus"] = "deployed"
                 sess["status"] = "deployed"
                 sess["playtestActive"] = True
-                sess["postDeployLighting"] = live_bl["lighting"]
+                # NEVER treat live post-disconnect scene state as AI's confirmed write:
+                # store separately so 3-way recovery compares against confirmed write or plannedLighting.
+                sess["reconciledObservedLighting"] = live_bl["lighting"]
+                sess["postDeployLightingConfirmed"] = bool(sess.get("postDeployLighting"))
                 sess["deployedAt"] = int(sess.get("deployedAt") or time.time())
                 sess["updatedAt"] = int(time.time())
                 self._save()
@@ -902,7 +1026,9 @@ class PlaytestTuningManager:
                     "reconciled": True,
                     "redeployed": False,
                     "hasPrePlaytestBaseline": bool(sess.get("prePlaytestBaseline")),
-                    "postDeployLighting": live_bl["lighting"],
+                    "postDeployLighting": sess.get("postDeployLighting"),
+                    "postDeployLightingConfirmed": bool(sess.get("postDeployLighting")),
+                    "reconciledObservedLighting": live_bl["lighting"],
                     "studioDeployCalls": 0,
                     "envelope": build_operation_envelope(
                         engine_session_id=sid,
@@ -938,12 +1064,16 @@ class PlaytestTuningManager:
                 "studioDeployCalls": 0,
             }
 
-        # Determine whether we must capture a fresh pre-playtest baseline
+        # Determine whether we must capture a fresh pre-playtest baseline.
+        # Prior confirmed zero-write aborts MUST re-capture so user edits made after the abort are preserved.
         need_capture = (
             not sess.get("prePlaytestBaseline")
             or (
                 not sess.get("playtestActive")
-                and str(sess.get("status") or "") in ("recovered", "conflict_preserved")
+                and (
+                    str(sess.get("status") or "") in ("recovered", "conflict_preserved")
+                    or str(sess.get("deployStatus") or "") in ("aborted", "created", "never_deployed")
+                )
             )
         )
         fresh_baseline: dict[str, Any] | None = None
@@ -1057,6 +1187,9 @@ class PlaytestTuningManager:
                 fail_status = "deployed"
             else:
                 fail_status = "aborted"
+            if fail_status == "aborted" and not sess.get("playtestActive"):
+                sess.pop("postDeployLighting", None)
+                sess["postDeployLightingConfirmed"] = False
             sess["deployStatus"] = fail_status
             sess["lastDeployError"] = err_msg
             sess["updatedAt"] = int(time.time())
@@ -1081,6 +1214,7 @@ class PlaytestTuningManager:
         sess["draftParams"] = merged
         sess["pendingNextRound"] = {}
         sess["postDeployLighting"] = post_lighting
+        sess["postDeployLightingConfirmed"] = True
         sess["status"] = "deployed"
         sess["deployStatus"] = "deployed"
         sess["playtestActive"] = True
@@ -1097,6 +1231,7 @@ class PlaytestTuningManager:
             "deployRevision": rev,
             "result": res,
             "postDeployLighting": post_lighting,
+            "postDeployLightingConfirmed": True,
             "ownedRootName": PLAYABLE_ROOT_NAME,
             "ownedScripts": [PLAYABLE_SERVER_SCRIPT_NAME, PLAYABLE_VIEW_SCRIPT_NAME],
             "hasPrePlaytestBaseline": bool(sess.get("prePlaytestBaseline")),

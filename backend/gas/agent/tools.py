@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import os
 from pathlib import Path
@@ -1532,6 +1533,10 @@ class LocalToolExecutor:
         self._last_live_progress_ts = 0.0
         self.studio_touched = False
         self.studio_mutated = False
+        self.studio_mutation_attempted = False
+        self.studio_mutation_confirmed = False
+        self.studio_last_mutation_failed = False
+        self.studio_failed_mutations: list[str] = []
         self.studio_disconnected = False
         self.studio_disconnect_error = ""
         self.code_touched_files: list[str] = []
@@ -2049,11 +2054,21 @@ class LocalToolExecutor:
             if mutated:
                 await self._ensure_before_studio_frame("修改前初始实机")
             console_warnings: list[str] = []
+            exec_fn = self.studio_bridge.execute_luau
+            supports_cw = False
             try:
-                res = await self.studio_bridge.execute_luau(script_src, capture_warnings=True)
-            except TypeError:
-                # Backward-compat for test doubles whose execute_luau doesn't accept capture_warnings
-                res = await self.studio_bridge.execute_luau(script_src)
+                sig_exec = inspect.signature(exec_fn)
+                params_exec = sig_exec.parameters
+                supports_cw = (
+                    "capture_warnings" in params_exec
+                    or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params_exec.values())
+                )
+            except (TypeError, ValueError):
+                supports_cw = False
+            if supports_cw:
+                res = await exec_fn(script_src, capture_warnings=True)
+            else:
+                res = await exec_fn(script_src)
             consume_fn = getattr(self.studio_bridge, "consume_last_console_warnings", None)
             if callable(consume_fn):
                 cw = consume_fn()
@@ -2061,7 +2076,16 @@ class LocalToolExecutor:
                     console_warnings = [str(x) for x in cw if str(x).strip()]
             luau_err = _detect_luau_error(res)
             if luau_err:
+                if mutated:
+                    self.studio_touched = True
+                    self.studio_mutation_attempted = True
+                    self.studio_last_mutation_failed = True
+                    self.studio_failed_mutations.append(str(luau_err)[:160])
                 err_out: dict[str, Any] = {"ok": False, "error": luau_err, "result": res}
+                if mutated:
+                    err_out["mutationAttempted"] = True
+                    err_out["mutationConfirmed"] = False
+                    err_out["mutationVerified"] = False
                 if isinstance(res, dict) and res.get("errorCode"):
                     err_out["errorCode"] = res["errorCode"]
                 if console_warnings:
@@ -2071,12 +2095,13 @@ class LocalToolExecutor:
                 return err_out
             archived_path = ""
             mutation_verified: bool | None = None
+            mutation_confirmed = False
             noop_warning = ""
             console_fail = _detect_console_warning_failure(console_warnings) if console_warnings else False
             if mutated:
                 self.studio_touched = True
-                self.studio_mutated = True
-                # Any mutation invalidates earlier pre-edit snapshots so post-edit capture is mandatory
+                self.studio_mutation_attempted = True
+                # Any mutation attempt invalidates earlier pre-edit snapshots so post-edit capture is mandatory
                 self.visual_verified = False
                 archived_path = self._archive_mutating_luau(script_src)
                 await self._maybe_capture_live_studio_step(f"场景修改 #{len(self.evolution_steps)}")
@@ -2084,13 +2109,24 @@ class LocalToolExecutor:
                 if console_fail:
                     mutation_verified = False
                     noop_warning = "console_warning_failure"
-            out: dict[str, Any] = {"ok": True, "mutated": mutated, "result": res}
+                if mutation_verified is False:
+                    mutation_confirmed = False
+                    self.studio_last_mutation_failed = True
+                    self.studio_failed_mutations.append(noop_warning or "no_confirmed_mutations")
+                else:
+                    mutation_confirmed = True
+                    self.studio_mutated = True
+                    self.studio_mutation_confirmed = True
+                    self.studio_last_mutation_failed = False
+            out: dict[str, Any] = {"ok": True, "mutated": (mutation_confirmed if mutated else False), "result": res}
             if archived_path:
                 out["archivedScript"] = archived_path
             if console_warnings:
                 out["consoleWarnings"] = console_warnings
             warnings = list(static_warnings)
             if mutated:
+                out["mutationAttempted"] = True
+                out["mutationConfirmed"] = mutation_confirmed
                 if mutation_verified is False:
                     out["mutationVerified"] = False
                     out["warning"] = noop_warning or "no_confirmed_mutations"

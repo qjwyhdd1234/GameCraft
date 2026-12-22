@@ -394,7 +394,9 @@ class TestR20PlayableRecoverySafety(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(bridge.calls, ["capture"])
         # Original baseline MUST remain 14.0 (never overwritten with 0.5!)
         self.assertEqual(reloaded.get_session(sid)["prePlaytestBaseline"]["lighting"]["clockTime"], 14.0)
-        self.assertEqual(reloaded.get_session(sid)["postDeployLighting"]["clockTime"], 0.5)
+        self.assertEqual(reloaded.get_session(sid)["reconciledObservedLighting"]["clockTime"], 0.5)
+        self.assertIsNone(reloaded.get_session(sid).get("postDeployLighting"))
+        self.assertFalse(reloaded.get_session(sid).get("postDeployLightingConfirmed"))
 
     # ── P0-2: Never-deployed 0 writes, strict ownership proof, 3-way merge ──
 

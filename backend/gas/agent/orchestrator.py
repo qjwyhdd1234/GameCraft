@@ -3480,6 +3480,9 @@ class AgentOrchestrator:
         wf_meta = {
             "speed": active_speed,
             "changesRecorded": bool(executor.code_touched_files or executor.studio_mutated),
+            "mutationAttempted": bool(getattr(executor, "studio_mutation_attempted", False) or executor.code_touched_files or executor.studio_mutated),
+            "mutationConfirmed": bool(getattr(executor, "studio_mutation_confirmed", False) or executor.code_touched_files or executor.studio_mutated),
+            "mutationFailed": bool(getattr(executor, "studio_last_mutation_failed", False)),
             "requestedSpeed": requested_speed,
             "route": route,
             "gate": last_gate,
