@@ -2034,6 +2034,7 @@ class AgentOrchestrator:
             on_visual_progress=_emit,
             evolution_run_id=f"evo_{uuid.uuid4().hex[:8]}",
             evolution_title=user_text.strip()[:48],
+            user_text=user_text,
         )
         # Seed baseline Before frame immediately from parent snapshot (0ms, enables Before/After split compare even for CLI turns!)
         if picks and picks[0].get("snapshot_id"):
@@ -2201,12 +2202,20 @@ class AgentOrchestrator:
             if intent_block:
                 dynamic_turn_blocks.append(intent_block)
         if allow_studio and not is_quick_qa and not is_micro_fast and mode == "agent":
-            dynamic_turn_blocks.append(
-                "=== 实机安全与工作台优先 ===\n"
-                "- 排查已放置实例/部件/挂点/锁定状态时，优先 1 次调用 `creation_flow_action(action='world_state_snapshot')`，避免多轮零散探查。\n"
-                "- 受管资产的部件改色/改写/特效/回退优先用 `creation_flow_action` / `asset_workbench_action` / `vfx_workbench_action` / `map_editor_action`（如 `writeback_to_map(partPatches)`、`attach_vfx_sync(scope='instance_only')`、`undo_instance_edit`）。\n"
-                "- 若使用 `studio_execute_luau` 写入：务必回读实际修改结果并确认数量 > 0（严禁猜测旧 RGB 或用 `pcall` 吞错）；创建 `Attachment` 时必须先设置 `Parent` 再设 `WorldPosition`。"
-            )
+            _safety_bullets = [
+                "- 排查已放置实例/部件/挂点/锁定状态时，优先 1 次调用 `creation_flow_action(action='world_state_snapshot')`，避免多轮零散探查。",
+                "- 受管资产的部件改色/改写/特效/回退优先用 `creation_flow_action` / `asset_workbench_action` / `vfx_workbench_action` / `map_editor_action`（如 `writeback_to_map(partPatches)`、`attach_vfx_sync(scope='instance_only')`、`undo_instance_edit`）。",
+                "- 若使用 `studio_execute_luau` 写入：务必回读实际修改结果并确认数量 > 0（严禁猜测旧 RGB 或用 `pcall` 吞错）；创建 `Attachment` 时必须先设置 `Parent` 再设 `WorldPosition`。",
+            ]
+            if re.search(r"(改回去|撤销|还原|恢复.*原|原来那个)", user_text or ""):
+                _safety_bullets.append(
+                    "- 本轮涉及还原/撤销：先调用 `creation_flow_action({\"action\": \"instance_edit_history\"})`，优先使用 `creation_flow_action({\"action\": \"undo_instance_edit\"})` 或历史记录里的精确 `#hex` 还原，严禁猜测 RGB。"
+                )
+            if re.search(r"(别动|不要动|保留|只改)", user_text or ""):
+                _safety_bullets.append(
+                    "- 本轮含明确保留约束：修改前先调用 `creation_flow_action({\"action\": \"inspect_instance_spatial\"})` 获取精确部件名；严禁宽泛子串匹配（如用 `Canopy` 误改 `CanopyLower`）；若返回 `preservationViolations`，必须立即把误改部件恢复至原始值。"
+                )
+            dynamic_turn_blocks.append("=== 实机安全与工作台优先 ===\n" + "\n".join(_safety_bullets))
         if dynamic_turn_blocks:
             enriched_prompt = "\n\n".join(dynamic_turn_blocks) + "\n\n=== 本轮用户指令 ===\n" + enriched_prompt
 

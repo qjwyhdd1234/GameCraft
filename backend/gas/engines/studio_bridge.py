@@ -345,6 +345,8 @@ def build_luau_sync_script(entries: list[dict[str, str]]) -> str:
 class StudioBridge:
     """Persistent daemon-thread stdio MCP client for StudioMCP.exe."""
 
+    supports_spatial_diff: bool = True
+
     def __init__(self, command_finder=find_studio_mcp_command):
         self._command_finder = command_finder
         self._thread_lock = threading.Lock()

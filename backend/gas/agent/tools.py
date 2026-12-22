@@ -1607,11 +1607,13 @@ class LocalToolExecutor:
         on_visual_progress: Any = None,
         evolution_run_id: str = "",
         evolution_title: str = "",
+        user_text: str = "",
     ):
         self.project_id = project_id
         self.project_root = project_root.resolve()
         self.project_kind = project_kind or "roblox"
         self.studio_bridge = studio_bridge
+        self.user_text = str(user_text or "")
         self.reference_camera = reference_camera
         self.reference_image = reference_image
         self.reference_multiview = list(reference_multiview or [])
@@ -1649,6 +1651,11 @@ class LocalToolExecutor:
         self.gameplay_passed: bool | None = None
         self.gameplay_errors: list[str] = []
         self.visual_verified = False
+        self.spatial_readback_verified = False
+        self.studio_over_mutation_defects: list[str] = []
+        self._turn_spatial_baseline: dict[str, Any] | None = None
+        self.capture_unavailable = False
+        self._capture_fail_count = 0
         self.loop_exhausted = False
         self.pending_decision: dict[str, Any] | None = None
         self.pending_vision_images: list[tuple[Path, str]] = []
@@ -1765,6 +1772,42 @@ class LocalToolExecutor:
             self.studio_disconnect_error = str(err or "")[:220]
             return True
         return False
+
+    async def _capture_spatial_objects_map(self) -> dict[str, Any] | None:
+        """Read live managed-object spatial snapshot for pre/post diffing."""
+        try:
+            from ..engines.map_editor import build_inspect_instance_spatial_luau
+            raw = await self.studio_bridge.execute_luau(build_inspect_instance_spatial_luau([]), timeout=15)
+            if isinstance(raw, dict):
+                if raw.get("errorCode") or raw.get("isError") is True:
+                    return None
+                objs = raw.get("objects")
+                if isinstance(objs, dict):
+                    return objs
+                if isinstance(objs, list):
+                    return {
+                        str(o.get("objectId") or o.get("id") or o.get("name") or i): o
+                        for i, o in enumerate(objs)
+                        if isinstance(o, dict)
+                    }
+        except Exception:
+            return None
+        return None
+
+    def _handle_capture_failure(self, exc: Exception) -> dict[str, Any]:
+        self._capture_fail_count += 1
+        self.capture_unavailable = True
+        return {
+            "ok": False,
+            "captureUnavailable": True,
+            "error": str(exc)[:240],
+            "guidance": (
+                "Viewport screenshot capture is unavailable in this environment; "
+                "do NOT retry studio_capture_snapshot or search for PNG files — "
+                "verify live changes via creation_flow_action('inspect_instance_spatial') "
+                "or creation_flow_action('verify_instance_constraints')."
+            ),
+        }
 
     def _archive_mutating_luau(self, script_src: str) -> str:
         """Keep a lightweight local hot-backup of substantial mutating Luau scripts outside user's src/."""
@@ -2150,8 +2193,14 @@ class LocalToolExecutor:
             script_src = str(args["script"])
             mutated = _is_mutating_luau(script_src)
             static_warnings = _analyze_luau_mutation_risks(script_src) if mutated else []
+            pre_objs: dict[str, Any] | None = None
+            supports_diff = bool(mutated and getattr(self.studio_bridge, "supports_spatial_diff", False) is True)
             if mutated:
                 await self._ensure_before_studio_frame("修改前初始实机")
+            if supports_diff:
+                pre_objs = await self._capture_spatial_objects_map()
+                if pre_objs is not None and self._turn_spatial_baseline is None:
+                    self._turn_spatial_baseline = pre_objs
             console_warnings: list[str] = []
             exec_fn = self.studio_bridge.execute_luau
             supports_cw = False
@@ -2206,12 +2255,46 @@ class LocalToolExecutor:
                 await self._maybe_capture_live_studio_step(f"场景修改 #{len(self.evolution_steps)}")
                 mutation_verified, noop_warning = _detect_silent_noop_mutation(res)
                 has_wp_bug = any("world_position_before_parent" in w for w in static_warnings)
+                post_objs: dict[str, Any] | None = None
+                step_diff: dict[str, Any] | None = None
+                turn_diff: dict[str, Any] | None = None
+                violations: list[dict[str, Any]] = []
+                if supports_diff and pre_objs is not None:
+                    post_objs = await self._capture_spatial_objects_map()
+                    if post_objs is not None:
+                        try:
+                            from ..engines.creation_flow import (
+                                CreationFlowManager,
+                                check_preservation_violations,
+                                diff_spatial_snapshots,
+                            )
+                            step_diff = diff_spatial_snapshots(pre_objs, post_objs)
+                            base_objs = self._turn_spatial_baseline if self._turn_spatial_baseline is not None else pre_objs
+                            turn_diff = diff_spatial_snapshots(base_objs, post_objs)
+                            self.spatial_readback_verified = True
+                            if step_diff.get("hasAnyChange"):
+                                try:
+                                    from ..config import APP_DATA_DIR as _RAW_HIST_DATA_DIR
+                                    CreationFlowManager(_RAW_HIST_DATA_DIR).record_raw_spatial_diff(step_diff)
+                                except Exception:
+                                    pass
+                            violations = check_preservation_violations(turn_diff, self.user_text)
+                            self.studio_over_mutation_defects = [
+                                str(v.get("message") or v.get("constraint") or "preservation_violation")
+                                for v in violations
+                            ]
+                        except Exception:
+                            step_diff = None
+                            turn_diff = None
                 if console_fail:
                     mutation_verified = False
                     noop_warning = "console_warning_failure"
                 elif has_wp_bug:
                     mutation_verified = False
                     noop_warning = "spatial_offset_bug_world_position_before_parent"
+                elif step_diff is not None and pre_objs and not step_diff.get("hasAnyChange"):
+                    mutation_verified = False
+                    noop_warning = "zero_live_studio_diff"
                 if mutation_verified is False:
                     mutation_confirmed = False
                     self.studio_last_mutation_failed = True
@@ -2230,6 +2313,16 @@ class LocalToolExecutor:
             if mutated:
                 out["mutationAttempted"] = True
                 out["mutationConfirmed"] = mutation_confirmed
+                if step_diff is not None:
+                    out["actualStudioDiff"] = step_diff.get("summary") or ""
+                    out["changedPartCount"] = int(step_diff.get("changedPartCount") or 0)
+                    out["spatialReadbackVerified"] = True
+                if violations:
+                    out["preservationViolations"] = violations
+                    for v in violations[:5]:
+                        warnings.append(
+                            f"preservation_violation: {v.get('message') or ''} — restore `{v.get('part')}` to `{v.get('before')}` immediately."
+                        )
                 if mutation_verified is False:
                     out["mutationVerified"] = False
                     out["warning"] = noop_warning or "no_confirmed_mutations"
@@ -2242,6 +2335,11 @@ class LocalToolExecutor:
                         warnings.append(
                             "spatial_offset_bug_world_position_before_parent: Attachment.WorldPosition was set before .Parent; "
                             "re-parent first and set local .Position or use vfx_workbench_action('attach_to_socket') so the light sits at the doorway."
+                        )
+                    elif noop_warning == "zero_live_studio_diff":
+                        warnings.append(
+                            "zero_live_studio_diff: live Studio spatial diff confirmed 0 parts/lights/transforms changed; "
+                            "verify exact object lookup or call creation_flow_action('instance_edit_history') / 'undo_instance_edit' — do NOT claim success."
                         )
                     else:
                         warnings.append(
@@ -2276,16 +2374,19 @@ class LocalToolExecutor:
 
         if name == "studio_capture_snapshot":
             if bool(args.get("multi_angle", False)):
-                ma = await capture_studio_multi_angle_snapshots(
-                    self.studio_bridge,
-                    self.project_id,
-                    title=str(args.get("title") or "多角度实机总览"),
-                    target_path=str(args.get("target_path") or ""),
-                    reference_camera=self.reference_camera,
-                    reference_image=self.reference_image,
-                    angles=args.get("angles") if isinstance(args.get("angles"), list) else None,
-                    scope=str(args.get("scope") or "sector"),
-                )
+                try:
+                    ma = await capture_studio_multi_angle_snapshots(
+                        self.studio_bridge,
+                        self.project_id,
+                        title=str(args.get("title") or "多角度实机总览"),
+                        target_path=str(args.get("target_path") or ""),
+                        reference_camera=self.reference_camera,
+                        reference_image=self.reference_image,
+                        angles=args.get("angles") if isinstance(args.get("angles"), list) else None,
+                        scope=str(args.get("scope") or "sector"),
+                    )
+                except Exception as exc:
+                    return self._handle_capture_failure(exc)
                 self.latest_snapshot_payload = ma["sheet_payload"]
                 self.latest_visual_kind = "snapshot"
                 self.visual_verified = True
@@ -2311,14 +2412,17 @@ class LocalToolExecutor:
                 }
             preset = str(args.get("preset") or ("reference_match" if self.reference_camera else "current"))
             restore_cam = self.reference_camera if (preset == "reference_match" and self.reference_camera) else None
-            snap = await capture_studio_spatial_snapshot(
-                self.studio_bridge,
-                self.project_id,
-                title=str(args.get("title") or "Roblox Studio 实机快照"),
-                restore_camera=restore_cam,
-                camera_preset="current" if (restore_cam or preset == "reference_match") else preset,
-                target_path=str(args.get("target_path") or ""),
-            )
+            try:
+                snap = await capture_studio_spatial_snapshot(
+                    self.studio_bridge,
+                    self.project_id,
+                    title=str(args.get("title") or "Roblox Studio 实机快照"),
+                    restore_camera=restore_cam,
+                    camera_preset="current" if (restore_cam or preset == "reference_match") else preset,
+                    target_path=str(args.get("target_path") or ""),
+                )
+            except Exception as exc:
+                return self._handle_capture_failure(exc)
             self.latest_snapshot_payload = snap
             self.latest_visual_kind = "snapshot"
             self.visual_verified = True
@@ -3202,6 +3306,13 @@ class LocalToolExecutor:
                 studio_bridge=self.studio_bridge,
             )
             action_name = str(args.get("action") or "").strip().lower()
+            if (
+                name == "creation_flow_action"
+                and action_name in ("inspect_instance_spatial", "verify_instance_constraints")
+                and isinstance(res, dict)
+                and res.get("ok")
+            ):
+                self.spatial_readback_verified = True
             receipt = _classify_workbench_mutation(name, action_name, args, res)
             outcome = receipt["outcome"]
             if isinstance(res, dict):

@@ -15,6 +15,7 @@ from __future__ import annotations
 import copy
 import json
 import math
+import re
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -1808,7 +1809,34 @@ class CreationFlowManager:
                 continue
             if oid and str(raw_rec.get("targetObjectId") or "") != oid:
                 continue
-            entries.append(copy.deepcopy(raw_rec))
+            entry = copy.deepcopy(raw_rec)
+            # Ensure uniform partDiffs schema even on legacy raw_luau entries
+            if not isinstance(entry.get("partDiffs"), list):
+                synthesized: List[Dict[str, Any]] = []
+                b_map = entry.get("before") if isinstance(entry.get("before"), dict) else {}
+                a_map = entry.get("after") if isinstance(entry.get("after"), dict) else {}
+                for pname in sorted(set(b_map) | set(a_map)):
+                    bv = b_map.get(pname)
+                    av = a_map.get(pname)
+                    if bv != av:
+                        if isinstance(bv, dict) and isinstance(av, dict):
+                            flds = sorted(k for k in (set(bv) | set(av)) if bv.get(k) != av.get(k))
+                            if flds:
+                                synthesized.append({
+                                    "part": str(pname),
+                                    "fields": flds,
+                                    "before": {k: bv.get(k) for k in flds},
+                                    "after": {k: av.get(k) for k in flds},
+                                })
+                        else:
+                            synthesized.append({
+                                "part": str(pname),
+                                "fields": ["value"],
+                                "before": {"value": bv},
+                                "after": {"value": av},
+                            })
+                entry["partDiffs"] = synthesized
+            entries.append(entry)
         entries = list(reversed(entries[-max(1, int(limit or 20)):]))
         return {
             "ok": True,
@@ -1817,6 +1845,61 @@ class CreationFlowManager:
             "hasExactHistory": any(bool(e.get("hasExactBefore")) for e in entries),
             "entries": entries,
         }
+
+    def record_raw_spatial_diff(self, diff: Dict[str, Any]) -> Dict[str, Any]:
+        """Persist per-object exact before/after partDiffs from a raw Luau spatial diff."""
+        if not isinstance(diff, dict) or not diff.get("hasAnyChange"):
+            return {"ok": True, "recorded": 0, "entryIds": []}
+        self._reload_if_changed()
+        hist = self._state.setdefault("rawEditHistory", [])
+        entry_ids: List[str] = []
+        now_s = _now_iso()
+        mod_objs = diff.get("modifiedObjects") if isinstance(diff.get("modifiedObjects"), dict) else {}
+        for oid, info in mod_objs.items():
+            if not isinstance(info, dict):
+                continue
+            mod_parts = list(info.get("modifiedParts") or [])
+            if not mod_parts and not info.get("addedLights") and not info.get("removedLights") and not info.get("addedParts") and not info.get("removedParts"):
+                continue
+            # Group field changes by part name into uniform partDiffs schema
+            by_part: Dict[str, Dict[str, Any]] = {}
+            before_map: Dict[str, Dict[str, Any]] = {}
+            after_map: Dict[str, Dict[str, Any]] = {}
+            for mp in mod_parts:
+                if not isinstance(mp, dict):
+                    continue
+                pname = str(mp.get("name") or "")
+                fld = str(mp.get("field") or "")
+                if not pname or not fld:
+                    continue
+                slot = by_part.setdefault(pname, {"part": pname, "fields": [], "before": {}, "after": {}})
+                if fld not in slot["fields"]:
+                    slot["fields"].append(fld)
+                slot["before"][fld] = copy.deepcopy(mp.get("before"))
+                slot["after"][fld] = copy.deepcopy(mp.get("after"))
+                before_map.setdefault(pname, {})[fld] = copy.deepcopy(mp.get("before"))
+                after_map.setdefault(pname, {})[fld] = copy.deepcopy(mp.get("after"))
+            eid = f"raw_{uuid.uuid4().hex[:8]}"
+            rec = {
+                "source": "raw_luau",
+                "entryId": eid,
+                "targetObjectId": str(oid),
+                "targetPath": str(info.get("path") or ""),
+                "objectName": str(info.get("name") or ""),
+                "before": before_map,
+                "after": after_map,
+                "partDiffs": list(by_part.values()),
+                "hasExactBefore": bool(before_map),
+                "summary": str(diff.get("summary") or ""),
+                "createdAt": now_s,
+            }
+            hist.append(rec)
+            entry_ids.append(eid)
+        if len(hist) > 100:
+            self._state["rawEditHistory"] = hist[-100:]
+        if entry_ids:
+            self._save()
+        return {"ok": True, "recorded": len(entry_ids), "entryIds": entry_ids}
 
     def record_raw_edit_history(
         self,
@@ -1846,6 +1929,253 @@ class CreationFlowManager:
             self._state["rawEditHistory"] = hist[-100:]
         self._save()
         return {"ok": True, "entry": rec}
+
+
+def _light_key(lt: Dict[str, Any]) -> tuple:
+    lp = lt.get("localPos")
+    lp_t = tuple(round(float(x), 2) for x in lp) if isinstance(lp, (list, tuple)) and len(lp) == 3 else None
+    return (
+        str(lt.get("name") or ""),
+        str(lt.get("color") or "").strip().lower(),
+        round(float(lt["brightness"]), 2) if isinstance(lt.get("brightness"), (int, float)) else None,
+        round(float(lt["range"]), 2) if isinstance(lt.get("range"), (int, float)) else None,
+        bool(lt.get("enabled", True)),
+        lp_t,
+    )
+
+
+def diff_spatial_snapshots(
+    before_objs: Optional[Dict[str, Dict[str, Any]]],
+    after_objs: Optional[Dict[str, Dict[str, Any]]],
+) -> Dict[str, Any]:
+    """Compare two inspect_instance_spatial object dicts deterministically by objectId.
+
+    Safely groups duplicate part names, compares pivot, rotY, per-part fields
+    (color/size/localPos/material/transparency), added/removed parts, and lights.
+    """
+    before = before_objs if isinstance(before_objs, dict) else {}
+    after = after_objs if isinstance(after_objs, dict) else {}
+    all_oids = sorted(set(before) | set(after))
+    modified_objects: Dict[str, Dict[str, Any]] = {}
+    untouched_ids: List[str] = []
+    changed_part_count = 0
+    changed_light_count = 0
+    tracked_fields = ("color", "size", "localPos", "material", "transparency")
+
+    for oid in all_oids:
+        bo = before.get(oid)
+        ao = after.get(oid)
+        if not isinstance(bo, dict) or not isinstance(ao, dict):
+            obj_name = str((ao or bo or {}).get("name") or oid)
+            modified_objects[oid] = {
+                "name": obj_name,
+                "path": str((ao or bo or {}).get("path") or ""),
+                "objectAdded": bo is None,
+                "objectRemoved": ao is None,
+                "pivotChanged": False,
+                "rotYChanged": False,
+                "modifiedParts": [],
+                "addedParts": [],
+                "removedParts": [],
+                "addedLights": [],
+                "removedLights": [],
+            }
+            continue
+
+        obj_name = str(ao.get("name") or bo.get("name") or oid)
+        piv_d = _dist3(ao.get("pivot"), bo.get("pivot"))
+        pivot_changed = (bo.get("pivot") is not None or ao.get("pivot") is not None) and (piv_d is None or piv_d > 0.05)
+
+        rot_changed = False
+        if bo.get("rotY") is not None or ao.get("rotY") is not None:
+            try:
+                rd = abs(float(ao.get("rotY") or 0.0) - float(bo.get("rotY") or 0.0)) % 360.0
+                rot_changed = min(rd, 360.0 - rd) > 0.5
+            except (TypeError, ValueError):
+                rot_changed = True
+
+        b_grouped = _group_parts_by_name(bo)
+        a_grouped = _group_parts_by_name(ao)
+        mod_parts: List[Dict[str, Any]] = []
+        added_parts: List[str] = []
+        removed_parts: List[str] = []
+
+        for pname in sorted(set(b_grouped) | set(a_grouped)):
+            bp_list = b_grouped.get(pname) or []
+            ap_list = a_grouped.get(pname) or []
+            if len(ap_list) > len(bp_list):
+                added_parts.extend([pname] * (len(ap_list) - len(bp_list)))
+            elif len(bp_list) > len(ap_list):
+                removed_parts.extend([pname] * (len(bp_list) - len(ap_list)))
+            pair_n = min(len(bp_list), len(ap_list))
+            for idx in range(pair_n):
+                bp = bp_list[idx]
+                ap = ap_list[idx]
+                for fld in tracked_fields:
+                    bv = bp.get(fld)
+                    av = ap.get(fld)
+                    differs = False
+                    if fld in ("color", "material"):
+                        if (bv is not None or av is not None) and str(bv or "").strip().lower() != str(av or "").strip().lower():
+                            differs = True
+                    elif fld in ("size", "localPos"):
+                        if bv is not None or av is not None:
+                            d = _dist3(bv, av)
+                            differs = d is None or d > 0.05
+                    elif fld == "transparency":
+                        if bv is not None or av is not None:
+                            try:
+                                differs = abs(float(bv or 0.0) - float(av or 0.0)) > 0.02
+                            except (TypeError, ValueError):
+                                differs = True
+                    if differs:
+                        mod_parts.append({
+                            "name": pname,
+                            "field": fld,
+                            "before": copy.deepcopy(bv),
+                            "after": copy.deepcopy(av),
+                        })
+
+        b_lights = [l for l in (bo.get("lights") or []) if isinstance(l, dict)]
+        a_lights = [l for l in (ao.get("lights") or []) if isinstance(l, dict)]
+        b_lkeys = [_light_key(x) for x in b_lights]
+        a_lkeys = [_light_key(x) for x in a_lights]
+        added_lights = [str(l.get("name") or "") for l in a_lights if _light_key(l) not in b_lkeys]
+        removed_lights = [str(l.get("name") or "") for l in b_lights if _light_key(l) not in a_lkeys]
+        if not added_lights and not removed_lights and sorted(b_lkeys) != sorted(a_lkeys):
+            added_lights = [str(l.get("name") or "") for l in a_lights]
+            removed_lights = [str(l.get("name") or "") for l in b_lights]
+
+        changed = bool(pivot_changed or rot_changed or mod_parts or added_parts or removed_parts or added_lights or removed_lights)
+        if changed:
+            changed_part_count += len(mod_parts) + len(added_parts) + len(removed_parts)
+            changed_light_count += len(added_lights) + len(removed_lights)
+            modified_objects[oid] = {
+                "name": obj_name,
+                "path": str(ao.get("path") or bo.get("path") or ""),
+                "pivotChanged": pivot_changed,
+                "rotYChanged": rot_changed,
+                "modifiedParts": mod_parts,
+                "addedParts": added_parts,
+                "removedParts": removed_parts,
+                "addedLights": added_lights,
+                "removedLights": removed_lights,
+            }
+        else:
+            untouched_ids.append(oid)
+
+    has_change = len(modified_objects) > 0
+    if not has_change:
+        summary = "no_changes_detected"
+    else:
+        summary = (
+            f"changed_objects={len(modified_objects)}"
+            f",changed_parts={changed_part_count}"
+            f",changed_lights={changed_light_count}"
+        )
+    return {
+        "hasAnyChange": has_change,
+        "changedObjectCount": len(modified_objects),
+        "changedPartCount": changed_part_count,
+        "changedLightCount": changed_light_count,
+        "modifiedObjects": modified_objects,
+        "untouchedObjectIds": untouched_ids,
+        "summary": summary,
+    }
+
+
+_PRESERVE_VERB_RE = r"(?:别动|不要动|不动|保留|保持原样|不要改|别改)"
+
+
+def check_preservation_violations(diff: Optional[Dict[str, Any]], user_text: str) -> List[Dict[str, Any]]:
+    """Deterministically detect edits that violate explicit preservation clauses in user_text."""
+    if not isinstance(diff, dict) or not diff.get("hasAnyChange"):
+        return []
+    txt = str(user_text or "").strip()
+    if not txt:
+        return []
+    mod_objs = diff.get("modifiedObjects") if isinstance(diff.get("modifiedObjects"), dict) else {}
+    if not mod_objs:
+        return []
+
+    violations: List[Dict[str, Any]] = []
+
+    def _add_part_violations(constraint: str, part_re: re.Pattern[str]) -> None:
+        for oid, info in mod_objs.items():
+            oname = str(info.get("name") or oid)
+            for mp in (info.get("modifiedParts") or []):
+                pname = str(mp.get("name") or "")
+                if part_re.search(pname):
+                    violations.append({
+                        "objectId": oid,
+                        "objectName": oname,
+                        "part": pname,
+                        "field": mp.get("field"),
+                        "before": mp.get("before"),
+                        "after": mp.get("after"),
+                        "constraint": constraint,
+                        "message": (
+                            f"preservation_violation[{constraint}]: `{oname}.{pname}` ({mp.get('field')}) "
+                            f"changed from {mp.get('before')!r} to {mp.get('after')!r}; restore it to {mp.get('before')!r} immediately."
+                        ),
+                    })
+
+    # Lower / bottom layer preservation (explicit clause OR "最上面(两层|一层|2层|1层)")
+    if re.search(rf"(?:底层|最底层|下层|底部)[^。；\n]{{0,10}}{_PRESERVE_VERB_RE}", txt) or re.search(
+        r"最上面(?:两层|一层|2层|1层)", txt
+    ):
+        _add_part_violations("preserve_lower_layer", re.compile(r"(?:lower|bottom|base)", re.IGNORECASE))
+
+    # Trunk preservation
+    if re.search(rf"树干[^。；\n]{{0,10}}{_PRESERVE_VERB_RE}", txt):
+        _add_part_violations("preserve_trunk", re.compile(r"trunk", re.IGNORECASE))
+
+    # Roof preservation
+    if re.search(rf"屋顶[^。；\n]{{0,10}}{_PRESERVE_VERB_RE}", txt):
+        _add_part_violations("preserve_roof", re.compile(r"roof", re.IGNORECASE))
+
+    # Door preservation (exclude doorway light placement phrasing like "门口加灯")
+    if re.search(rf"(?<!口)(?:门|木门|大门)[^。；\n]{{0,8}}{_PRESERVE_VERB_RE}", txt):
+        _add_part_violations("preserve_door", re.compile(r"door", re.IGNORECASE))
+
+    # Sibling object preservation
+    preserve_sibling = bool(
+        re.search(rf"(?:另一栋|另一棵|右边那栋|右边这棵|南边那栋|其余[^。；\n]{{0,6}})[^。；\n]{{0,4}}{_PRESERVE_VERB_RE}", txt)
+    )
+    single_left_target = bool(re.search(r"(?:左边那栋|左边这棵)", txt))
+    if preserve_sibling:
+        sibling_re = re.compile(r"(?:south|right|_b\b|_2\b|house_b|tree_2|maple_?tree_?2)", re.IGNORECASE)
+        flagged_oids: set[str] = set()
+        for oid, info in mod_objs.items():
+            oname = str(info.get("name") or oid)
+            if sibling_re.search(oname) or sibling_re.search(str(oid)):
+                flagged_oids.add(oid)
+                violations.append({
+                    "objectId": oid,
+                    "objectName": oname,
+                    "part": "",
+                    "field": "object",
+                    "before": "untouched",
+                    "after": "modified",
+                    "constraint": "preserve_sibling",
+                    "message": f"preservation_violation[preserve_sibling]: sibling object `{oname}` ({oid}) was modified despite explicit preserve request; restore it immediately.",
+                })
+        # Also flag when >1 object modified on a single left-target request
+        if single_left_target and len(mod_objs) > 1 and not flagged_oids:
+            for oid, info in list(mod_objs.items())[1:]:
+                oname = str(info.get("name") or oid)
+                violations.append({
+                    "objectId": oid,
+                    "objectName": oname,
+                    "part": "",
+                    "field": "object",
+                    "before": "untouched",
+                    "after": "modified",
+                    "constraint": "preserve_sibling",
+                    "message": f"preservation_violation[preserve_sibling]: unexpected extra object `{oname}` ({oid}) was modified on a single-target edit; restore it immediately.",
+                })
+
+    return violations
 
 
 def _parse_hex_rgb(hex_str: str) -> Optional[Tuple[int, int, int]]:

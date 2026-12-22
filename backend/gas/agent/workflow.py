@@ -1168,9 +1168,12 @@ async def evaluate_hard_finish_gate(
         except Exception:
             pass
 
-    # 0.5) Guard against explicitly-failed Studio mutations (EVEN when require_mutation=False!)
-    # AND empty-mutation continuous stages (when require_mutation=True).
+    # 0.5) Guard against explicitly-failed Studio mutations & over-mutation violations
+    # (ALWAYS checked regardless of require_mutation!) AND empty-mutation continuous stages.
     last_mut_failed = bool(getattr(executor, "studio_last_mutation_failed", False))
+    over_mut_defects = [str(x) for x in (getattr(executor, "studio_over_mutation_defects", None) or []) if str(x).strip()]
+    for od in over_mut_defects:
+        defects.append(f"越界修改/违反保留约束：{od}。请立即将误改部件恢复至原始值并重新回读核验。")
     did_mutate = bool(
         getattr(executor, "studio_mutation_confirmed", False)
         or getattr(executor, "studio_mutated", False)
@@ -1363,23 +1366,36 @@ async def evaluate_hard_finish_gate(
     elif req == "visual":
         if not executor.visual_verified and not sig.get("visual_verified"):
             if studio_online:
-                await _say("硬验收门禁：自动按对齐机位补拍实机快照…")
-                try:
-                    payload = await capture_studio_spatial_snapshot(
-                        studio_bridge,
-                        project_id,
-                        title="门禁对齐实机快照" if reference_camera else "门禁修改后实机快照",
-                        restore_camera=reference_camera,
-                        camera_preset="current",
-                        target_path=target_path,
-                    )
-                    executor.latest_snapshot_payload = payload
-                    if hasattr(executor, "latest_visual_kind"):
-                        executor.latest_visual_kind = "snapshot"
-                    executor.visual_verified = True
-                    evidence_kind = "roblox_studio"
-                except Exception as exc:
-                    defects.append(f"实机门禁抓图失败：{exc}")
+                has_spatial_fallback = bool(
+                    getattr(executor, "spatial_readback_verified", False)
+                    or getattr(executor, "studio_mutation_confirmed", False)
+                )
+                capture_known_unavailable = bool(getattr(executor, "capture_unavailable", False))
+                if capture_known_unavailable and has_spatial_fallback and not last_mut_failed and not over_mut_defects:
+                    evidence_kind = "live_spatial_readback"
+                else:
+                    await _say("硬验收门禁：自动按对齐机位补拍实机快照…")
+                    try:
+                        payload = await capture_studio_spatial_snapshot(
+                            studio_bridge,
+                            project_id,
+                            title="门禁对齐实机快照" if reference_camera else "门禁修改后实机快照",
+                            restore_camera=reference_camera,
+                            camera_preset="current",
+                            target_path=target_path,
+                        )
+                        executor.latest_snapshot_payload = payload
+                        if hasattr(executor, "latest_visual_kind"):
+                            executor.latest_visual_kind = "snapshot"
+                        executor.visual_verified = True
+                        evidence_kind = "roblox_studio"
+                    except Exception as exc:
+                        if has_spatial_fallback and not last_mut_failed and not over_mut_defects:
+                            if hasattr(executor, "capture_unavailable"):
+                                executor.capture_unavailable = True
+                            evidence_kind = "live_spatial_readback"
+                        else:
+                            defects.append(f"实机门禁抓图失败：{exc}")
             elif executor.model_touched and not executor.latest_render_path:
                 defects.append("本轮改动了 3D 模型，但未产出渲染图或实机预览")
         else:
