@@ -311,10 +311,14 @@ def _match_local_ui_control(text: str) -> tuple[str, dict[str, Any]] | None:
         return ("voice.set_tts", {"enabled": False})
     if re.fullmatch(r"(关闭|关掉|暂停|停止)(?:一下|我的|这个|软件的|左边的)?(语音|麦克风|监听|听写)|^(闭麦|先休息|暂停语音)$", t):
         return ("voice.stop", {})
-    theme = re.fullmatch(r"(?:把)?(?:软件)?(?:界面|主题|界面主题)?(?:切到|换成|切换到|改成|调成|设为|打开)?"
-                         r"(浅色|亮色|深色|暗色|跟随系统|系统|light|dark|system)\s*(?:主题|模式|界面|theme|mode)", t, re.I)
+    theme = re.fullmatch(
+        r"(?:(?:把)?(?:软件)?(?:界面|主题|界面主题)?(?:切到|切成|换成|换为|切换到|改成|改为|调成|调为|设为|打开))"
+        r"(浅色|亮色|深色|暗色|跟随系统|系统|light|dark|system)(?:\s*(?:主题|模式|界面|theme|mode))?"
+        r"|(?:把)?(?:软件)?(?:界面|主题|界面主题)?(浅色|亮色|深色|暗色|跟随系统|系统|light|dark|system)\s*(?:主题|模式|界面|theme|mode)",
+        t, re.I,
+    )
     if theme:
-        value = theme[1].lower()
+        value = (theme[1] or theme[2]).lower()
         return "ui.set_theme", {"theme": "light" if value in ("浅色", "亮色", "light") else
                                 "dark" if value in ("深色", "暗色", "dark") else "system"}
     if t == "跟随系统":
@@ -331,9 +335,9 @@ def _match_local_ui_control(text: str) -> tuple[str, dict[str, Any]] | None:
         return ("ui.toggle_panel", {"panel": "sidebar", "open": True})
     if re.fullmatch(r"(关闭|关掉|收起|隐藏)(?:一下|我的|这个|软件的|左边的)?(侧边栏|历史列表|会话列表)", t):
         return ("ui.toggle_panel", {"panel": "sidebar", "open": False})
-    if re.fullmatch(r"(收起|折叠|隐藏|关掉)(?:一下|我的|这个|软件的|左边的)?(右侧|右边|右栏|工作台)", t):
+    if re.fullmatch(r"(收起|折叠|隐藏|关掉)(?:一下|我的|这个|软件的|左边的)?(右侧栏|右边栏|右侧|右边|右栏|工作台)", t):
         return ("ui.set_layout", {"rightPaneCollapsed": True})
-    if re.fullmatch(r"(展开|打开|显示)(?:一下|我的|这个|软件的|左边的)?(右侧|右边|右栏|工作台)", t):
+    if re.fullmatch(r"(展开|打开|显示)(?:一下|我的|这个|软件的|左边的)?(右侧栏|右边栏|右侧|右边|右栏|工作台)", t):
         return ("ui.set_layout", {"rightPaneCollapsed": False})
     if re.fullmatch(r"(打开|切到|切换)(?:一下|我的|这个|软件的|左边的)?(网页伴侣|Gemini\s*网页)", t, re.I):
         return ("ui.set_left_view", {"mode": "gemini_web"})
@@ -1192,6 +1196,11 @@ class VoiceRealtimeEngine:
             return {"route": "progress", "choice": "none"}
         if _control_action(text):
             return {"route": "steer_or_stop", "choice": "none"}
+        if hasattr(self.voice_adapter, "status"):
+            st = self.voice_adapter.status() or {}
+            if st.get("pendingApprovals") and not re.search(r"别|不要|不许|不能|并|然后|顺便|清空|删除", text):
+                if _APPROVE_RE.match(text.strip()) or _REJECT_RE.match(text.strip()):
+                    return {"route": "steer_or_stop", "choice": "none"}
         if _match_local_ui_control(text):
             return {"route": "ui_control", "choice": "none"}
         if _CAPABILITY_RE.fullmatch(text.rstrip("。？?！! ")):
@@ -1532,7 +1541,7 @@ class VoiceRealtimeEngine:
         if not t:
             return None
         t = t.rstrip("。！!？? ")
-        if re.fullmatch(r"检查更新|有没有新版本|检测更新|软件更新|查一下更新", t):
+        if re.fullmatch(r"(?:请|麻烦|帮我|给我)?(?:检查更新|有没有新版本|检测更新|软件更新|查一下更新)", t):
             return "gamecraft_voice_system", {"action": "updater_check"}
         if re.fullmatch(r"(?:你用的|你是|现在用的|查看)?(?:当前模型|什么模型|当前引擎)(?:是什么|是哪一个)?", t):
             return "gamecraft_voice_system", {"action": "model_status"}
@@ -1546,7 +1555,7 @@ class VoiceRealtimeEngine:
         t_bm = (text or "").strip().rstrip(" 。！!")
         if re.fullmatch(r"[，,。；;\n]|然后|并且|顺便|再把|并把", t_bm):
             return {}
-        if re.fullmatch(r"(保存|存下|记住).{0,12}机位", t_bm):
+        if re.fullmatch(r"(保存|存下|记住).{0,12}机位(?:(?:叫|命名为|为)\s*[^\s，。,.!?！？]{1,20})?", t_bm):
             ms = re.search(r"([1-6])\s*号", t_bm)
             ml = re.search(r"(?:叫|命名为|为)\s*([^\s，。,.!?！？]{1,20})", t_bm)
             return {"bookmark_action": "save", **({"bookmark_slot": int(ms.group(1))} if ms else {}), **({"bookmark_label": ml.group(1)} if ml else {})}

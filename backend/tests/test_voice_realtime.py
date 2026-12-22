@@ -51,66 +51,119 @@ class VoiceRealtimeTests(unittest.TestCase):
         for operation in (adapter._tool_evolve(params), adapter._tool_steer_or_stop(params, "test")):
             result = asyncio.run(operation)
             self.assertFalse(result["ok"])
-            self.assertIn("未完成", result["spokenSummary"])
-            self.assertEqual(runner.undo_last.await_args.kwargs["snapshot_id"], "example")
-        self.assertEqual(runner.undo_last.await_count, 2)
+        runner.undo_last.assert_not_awaited()
+        # Direct evolution rollback stays disabled from voice; only status queries are permitted.
+        adapter.control_plane = SimpleNamespace(watchdog=SimpleNamespace(get_status=lambda: {"baseVersion": "0.10.9-r2", "snapshotCount": 2}))
+        status_res = asyncio.run(adapter._tool_evolve({"action": "status"}))
+        self.assertTrue(status_res["ok"])
+        self.assertIn("0.10.9-r2", status_res["spokenSummary"])
 
     def test_single_lamp_request_cannot_adjust_global_lighting(self):
         adapter = VoiceAdapterEngine.__new__(VoiceAdapterEngine)
-        adapter._active_project_and_session = lambda: ({"id": "project"}, "session")
+        for legacy in ("_tool_explore_intent", "_tool_tune_live"):
+            self.assertFalse(hasattr(adapter, legacy))
         adapter.studio_bridge = SimpleNamespace(list_studios=AsyncMock())
+        adapter._submit = AsyncMock(return_value={"ok": True, "mode": "awaiting_approval"})
+        adapter._submit_lock = asyncio.Lock()
+        adapter._stop_epoch = 0
+        adapter._requests = {}
+        adapter.touch_client = lambda **kw: {}
+        adapter.record_handoff_turn = lambda **kw: None
+        adapter._recent_calls, adapter._event_cursor = [], 0
+        adapter._emit_ui = AsyncMock()
+        adapter.status = lambda: {}
         request = "把吧台第二盏灯调暖一点"
-        self.assertFalse(asyncio.run(adapter._tool_explore_intent({"utterance": request}, "test"))["ok"])
-        self.assertFalse(asyncio.run(adapter._tool_tune_live({"tweaks": request}, "test"))["ok"])
+        res = asyncio.run(adapter.call_tool("gamecraft_voice_tune_live", {"tweaks": request}))
+        self.assertEqual(res["mode"], "awaiting_approval")
         adapter.studio_bridge.list_studios.assert_not_awaited()
 
     def test_lighting_undo_requires_same_studio_and_unchanged_values(self):
+        import tempfile
+        from pathlib import Path
+        from backend.gas.engines.scene_transaction import SceneTransactionManager
+
         adapter = VoiceAdapterEngine.__new__(VoiceAdapterEngine)
-        adapter._tune_baselines = []
-        adapter.status = lambda: {}
-        adapter._emit_ui = AsyncMock()
-        initial = {"ok": True, "brightness": 1, "clockTime": 10}
-        changed = {"ok": True, "brightness": 2}
-        bridge = SimpleNamespace(list_studios=AsyncMock(return_value=[{"id": "original"}]),
-                                 execute_luau=AsyncMock(side_effect=[{"ok": True}, changed]))
-        adapter.studio_bridge = bridge
-        self.assertTrue(asyncio.run(adapter._apply_lighting_live({"brightness": 2}, baseline=initial)))
-        self.assertEqual(adapter._tune_baselines[-1]["state"], {"brightness": 1})
-        bridge.list_studios.return_value = [{"id": "other"}]
-        self.assertFalse(asyncio.run(adapter._revert_last_tune_baseline())["ok"])
-        self.assertEqual(bridge.execute_luau.await_count, 2)
-        bridge.list_studios.return_value = [{"id": "original"}]
-        bridge.execute_luau.side_effect = [{"ok": True, "brightness": 3}, changed, {"ok": True}, initial]
-        self.assertFalse(asyncio.run(adapter._revert_last_tune_baseline())["ok"])
-        self.assertEqual(bridge.execute_luau.await_count, 3)
-        self.assertTrue(asyncio.run(adapter._revert_last_tune_baseline())["ok"])
-        self.assertFalse(adapter._tune_baselines)
+        self.assertFalse(hasattr(adapter, "_apply_lighting_live"))
+        self.assertFalse(hasattr(adapter, "_revert_last_tune_baseline"))
+
+        with tempfile.TemporaryDirectory() as td:
+            mgr = SceneTransactionManager(Path(td))
+            snap = {
+                "name": "Lamp1", "path": "Workspace.Lamp1", "objectId": "lamp_1", "className": "Model",
+                "light": {"className": "PointLight", "color": "#d8e6ff", "brightness": 1.0, "range": 16.0, "enabled": True},
+            }
+            changed = {**snap, "light": {**snap["light"], "brightness": 2.0}}
+            drifted = {**snap, "light": {**snap["light"], "brightness": 3.0}}
+            bridge = SimpleNamespace(
+                list_studios=AsyncMock(return_value=[{"id": "original"}]),
+                execute_luau=AsyncMock(side_effect=[
+                    {"ok": True, "focused": snap, "objects": []},
+                    {"ok": True},
+                    {"ok": True, "focused": changed, "objects": []},
+                ]),
+            )
+            tx = asyncio.run(mgr.apply_direct(bridge, studio_id="original", target_snapshot=snap, patch={"lightBrightness": 2.0}))
+            self.assertTrue(tx["ok"])
+            bridge.list_studios.return_value = [{"id": "other"}]
+            self.assertFalse(asyncio.run(mgr.undo(bridge, tx["txId"]))["ok"])
+            bridge.list_studios.return_value = [{"id": "original"}]
+            bridge.execute_luau.side_effect = [
+                {"ok": True, "focused": drifted, "objects": []},
+                {"ok": True, "focused": changed, "objects": []},
+                {"ok": True},
+                {"ok": True, "focused": snap, "objects": []},
+            ]
+            conflict = asyncio.run(mgr.undo(bridge, tx["txId"]))
+            self.assertFalse(conflict["ok"])
+            self.assertEqual(conflict["status"], "conflict")
+            self.assertTrue(asyncio.run(mgr.undo(bridge, tx["txId"]))["ok"])
 
     def test_lighting_requires_positive_ack_and_matching_readback(self):
+        import tempfile
+        from pathlib import Path
+        from backend.gas.engines.scene_transaction import SceneTransactionManager
+
         adapter = VoiceAdapterEngine.__new__(VoiceAdapterEngine)
-        adapter.studio_bridge = SimpleNamespace(list_studios=AsyncMock(return_value=[{"id": "studio"}]))
-        for responses, expected in (
-            ([{"ok": False}], False),
-            (["[Luau Error] rejected"], False),
-            ([{"ok": True}, {"ok": True, "brightness": 1}], False),
-            ([{"ok": True}, {"ok": True, "brightness": 2.5}], True),
-        ):
-            adapter.studio_bridge.execute_luau = AsyncMock(side_effect=responses)
-            self.assertEqual(asyncio.run(adapter._apply_lighting_live({"brightness": 2.5})), expected)
-            self.assertEqual(adapter.studio_bridge.execute_luau.await_count, len(responses))
+        self.assertFalse(hasattr(adapter, "_apply_lighting_live"))
+
+        with tempfile.TemporaryDirectory() as td:
+            mgr = SceneTransactionManager(Path(td))
+            snap = {
+                "name": "Lamp1", "path": "Workspace.Lamp1", "objectId": "lamp_1", "className": "Model",
+                "light": {"className": "PointLight", "color": "#d8e6ff", "brightness": 1.0, "range": 16.0, "enabled": True},
+            }
+            matched = {**snap, "light": {**snap["light"], "brightness": 2.5}}
+            for side_effect, expected in (
+                ([{"ok": True, "focused": snap}, {"ok": False}], False),
+                ([{"ok": True, "focused": snap}, "[Luau Error] rejected"], False),
+                ([{"ok": True, "focused": snap}, {"ok": True}, {"ok": True, "focused": snap}], False),
+                ([{"ok": True, "focused": snap}, {"ok": True}, {"ok": True, "focused": matched}], True),
+            ):
+                bridge = SimpleNamespace(
+                    list_studios=AsyncMock(return_value=[{"id": "studio"}]),
+                    execute_luau=AsyncMock(side_effect=side_effect),
+                )
+                res = asyncio.run(mgr.apply_direct(bridge, studio_id="studio", target_snapshot=snap, patch={"lightBrightness": 2.5}))
+                self.assertEqual(res["ok"], expected)
 
     def test_ambiguous_target_and_empty_patch_do_not_write(self):
+        import tempfile
+        from pathlib import Path
+        from backend.gas.engines.scene_transaction import SceneTransactionManager, resolve_scene_target
+
         adapter = VoiceAdapterEngine.__new__(VoiceAdapterEngine)
-        adapter._active_project_and_session = lambda: ({"id": "project"}, "session")
-        for count in (0, 1, 3):
-            objects = [{"path": f"Workspace.Bar.Lamp{number}"} for number in range(count)]
-            adapter.studio_bridge = SimpleNamespace(
-                list_studios=AsyncMock(return_value=[{"id": "studio"}]),
-                execute_luau=AsyncMock(return_value={"ok": True, "objects": objects}))
-            result = asyncio.run(adapter._tool_tune_live(
-                {"category": "object", "target": "吧台第二盏灯", "tweaks": "暖一点"}, "test"))
-            self.assertFalse(result["ok"])
-            self.assertEqual(adapter.studio_bridge.execute_luau.await_count, 1)
+        self.assertFalse(hasattr(adapter, "_tool_tune_live"))
+        for count, query in ((0, "吧台第二盏灯"), (1, "吧台第二盏灯"), (3, "灯")):
+            objects = [{"path": f"Workspace.Bar.Lamp{number}", "name": "Lamp", "pos": [number, 4, 0]} for number in range(count)]
+            res = resolve_scene_target(objects, query)
+            self.assertFalse(res["ok"], (count, query))
+        with tempfile.TemporaryDirectory() as td:
+            mgr = SceneTransactionManager(Path(td))
+            bridge = SimpleNamespace(list_studios=AsyncMock(return_value=[{"id": "studio"}]), execute_luau=AsyncMock())
+            snap = {"name": "Lamp1", "path": "Workspace.Lamp1", "objectId": "lamp_1", "light": {"brightness": 1.0}}
+            res_empty = asyncio.run(mgr.apply_direct(bridge, studio_id="studio", target_snapshot=snap, patch={}))
+            self.assertFalse(res_empty["ok"])
+            bridge.execute_luau.assert_not_awaited()
 
     def _make_engine(self, api_key: str = "test-key-1") -> VoiceRealtimeEngine:
         adapter = SimpleNamespace(
@@ -205,6 +258,8 @@ class VoiceRealtimeTests(unittest.TestCase):
             emitted.append(msg)
 
         async def _run() -> None:
+            from backend.gas.engines.voice_realtime import _LiveInput
+            turn = _LiveInput()
             await eng._handle_live_upstream_payload(
                 {
                     "serverContent": {
@@ -221,6 +276,7 @@ class VoiceRealtimeTests(unittest.TestCase):
                 send_ws=_send,
                 client_name="test",
                 client_id="test",
+                turn=turn,
             )
             await eng._handle_live_upstream_payload(
                 {"event_type": "output.transcript.start", "transcript_id": "tr_u", "source": "user"},
@@ -232,6 +288,7 @@ class VoiceRealtimeTests(unittest.TestCase):
                 send_ws=_send,
                 client_name="test",
                 client_id="test",
+                turn=turn,
             )
             await eng._handle_live_upstream_payload(
                 {"event_type": "output.transcript.delta", "transcript_id": "tr_u", "text": "你能做什么"},
@@ -243,6 +300,7 @@ class VoiceRealtimeTests(unittest.TestCase):
                 send_ws=_send,
                 client_name="test",
                 client_id="test",
+                turn=turn,
             )
             await eng._handle_live_upstream_payload(
                 {"event_type": "output.transcript.start", "transcript_id": "tr_m", "source": "model"},
@@ -254,6 +312,7 @@ class VoiceRealtimeTests(unittest.TestCase):
                 send_ws=_send,
                 client_name="test",
                 client_id="test",
+                turn=turn,
             )
             await eng._handle_live_upstream_payload(
                 {"event_type": "output.transcript.delta", "transcript_id": "tr_m", "text": "你好，我是 GameCraft。"},
@@ -265,6 +324,7 @@ class VoiceRealtimeTests(unittest.TestCase):
                 send_ws=_send,
                 client_name="test",
                 client_id="test",
+                turn=turn,
             )
             eng.config_store.load().setdefault("voiceRealtime", {})["ttsEnabled"] = True
             await eng._handle_live_upstream_payload(
@@ -277,6 +337,7 @@ class VoiceRealtimeTests(unittest.TestCase):
                 send_ws=_send,
                 client_name="test",
                 client_id="test",
+                turn=turn,
             )
             await eng._handle_live_upstream_payload(
                 {"event_type": "output.transcript.end", "transcript_id": "tr_m"},
@@ -288,6 +349,7 @@ class VoiceRealtimeTests(unittest.TestCase):
                 send_ws=_send,
                 client_name="test",
                 client_id="test",
+                turn=turn,
             )
             await eng._handle_live_upstream_payload(
                 {"event_type": "function_call", "call_id": "c1", "name": "studio_status", "arguments": {}},
@@ -299,6 +361,7 @@ class VoiceRealtimeTests(unittest.TestCase):
                 send_ws=_send,
                 client_name="test",
                 client_id="test",
+                turn=turn,
             )
 
         asyncio.run(_run())
@@ -402,34 +465,25 @@ class TestVoiceWorkspaceAndSystemCoverage(unittest.TestCase):
             self.assertTrue((await va.call_tool("gamecraft_voice_evolve", {"action": "status"}))["ok"])
             self.assertTrue((await va.call_tool("mycraft_voice_evolve", {"action": "status"}))["ok"])
             self.assertTrue((await va.call_tool("gamecraft_voice_workspace", {"action": "switch_project", "query": "space"}))["ok"] and st["activeProjectId"] == "p2")
-            cs = await self._admin_only(va, "workspace", {"action": "create_session", "title": "UI打磨"})
-            self.assertTrue(cs["ok"] and cs["session"]["title"] == "UI打磨")
+            # Privileged workspace/system mutations are refused from both call_tool and direct internal helpers.
+            self.assertFalse((await self._admin_only(va, "workspace", {"action": "create_session", "title": "UI打磨"}))["ok"])
             await va.call_tool("gamecraft_voice_workspace", {"action": "switch_project", "project_id": "p1"})
-            self.assertTrue((await self._admin_only(va, "workspace", {"action": "restore_checkpoint"}))["ok"])
-            class _Plat:
-                async def check_scripts(self, root, all_files=False): return {"ok": True, "errorCount": 0, "warningCount": 1}
-            with patch("backend.gas.engines.platforms.get_platform_adapter", return_value=_Plat()):
-                self.assertIn("0 个错误", (await self._admin_only(va, "workspace", {"action": "qa_scripts"}))["spokenSummary"])
+            self.assertFalse((await self._admin_only(va, "workspace", {"action": "restore_checkpoint"}))["ok"])
+            self.assertFalse((await self._admin_only(va, "workspace", {"action": "qa_scripts"}))["ok"])
             class _Upd:
                 async def check(self, _c): return {"currentVersion": "0.10.1", "latestVersion": "0.10.2", "updateAvailable": True}
             with patch("backend.gas.engines.updater.get_update_manager", return_value=_Upd()):
                 self.assertIn("0.10.2", (await va.call_tool("gamecraft_voice_system", {"action": "updater_check"}))["spokenSummary"])
-            class _Clash:
-                def __init__(self, _n): pass
-                async def list_selector_groups(self, preferred_group=""): return {"connected": True, "activeGroup": "PROXY", "activeNode": "HK-01", "groups": [{"name": "PROXY", "nodes": [{"name": "HK-01"}, {"name": "JP-Fast"}]}]}
-                async def test_group_delays(self, grp, timeout_ms=3500): return {"ok": True, "group": grp, "delays": {"HK-01": 140, "JP-Fast": 42}}
-                async def select_node(self, grp, node): return {"ok": True, "group": grp, "node": node}
-            with patch("backend.gas.engines.clash_ctl.ClashControllerClient", _Clash):
-                pf = await self._admin_only(va, "system", {"action": "proxy_fastest"})
-                self.assertTrue(pf["ok"] and pf["node"] == "JP-Fast" and pf["delayMs"] == 42)
+            self.assertFalse((await self._admin_only(va, "system", {"action": "proxy_fastest"}))["ok"])
         asyncio.run(_run())
 
     def test_local_fast_path_matcher(self):
         from backend.gas.engines.voice_realtime import VoiceRealtimeEngine
         self.assertEqual(VoiceRealtimeEngine._match_local_workspace_or_system("帮我检查更新"), ("gamecraft_voice_system", {"action": "updater_check"}))
-        self.assertEqual(VoiceRealtimeEngine._match_local_workspace_or_system("测速并切换到最快节点"), ("gamecraft_voice_system", {"action": "proxy_fastest"}))
-        self.assertEqual(VoiceRealtimeEngine._match_local_workspace_or_system("跑一下脚本质检"), ("gamecraft_voice_workspace", {"action": "qa_scripts"}))
-        self.assertEqual(VoiceRealtimeEngine._match_local_workspace_or_system("回档到上一个检查点"), ("gamecraft_voice_workspace", {"action": "restore_checkpoint"}))
+        # Privileged direct actions must NOT match local voice shortcuts.
+        self.assertIsNone(VoiceRealtimeEngine._match_local_workspace_or_system("测速并切换到最快节点"))
+        self.assertIsNone(VoiceRealtimeEngine._match_local_workspace_or_system("跑一下脚本质检"))
+        self.assertIsNone(VoiceRealtimeEngine._match_local_workspace_or_system("回档到上一个检查点"))
 
     def test_evolve_4_branches_and_workers(self):
         va, _st = self._make_adapter()
@@ -447,15 +501,21 @@ class TestVoiceWorkspaceAndSystemCoverage(unittest.TestCase):
             def reply(self, wid, ans): return {"id": wid, "status": "working", "answer": ans}
             def cancel(self, wid): return {"id": wid, "status": "cancelled"}
             def cancel_all(self): self.items.clear()
+        wm = _WM()
         va.overlay_manager, va.base_upgrader = _Ovl(), _BaseUp()
-        va.bind_runtime(worker_manager=_WM())
+        va.bind_runtime(worker_manager=wm)
         async def _run():
+            self.assertTrue((await va.call_tool("gamecraft_voice_evolve", {"action": "status"}))["ok"])
             for act in ("rollback", "list_overlays", "base_plan", "base_upgrade"):
-                self.assertTrue((await self._admin_only(va, "evolve", {"action": act, "target_ref": "origin/main"}))["ok"])
-            va.evolution_runner.undo_last.assert_awaited_once_with(reason="语音指令指定回滚", snapshot_id="")
-            self.assertTrue((await self._admin_only(va, "workspace", {"action": "spawn_worker", "role": "ui", "prompt": "做背包"}))["ok"])
-            self.assertTrue((await self._admin_only(va, "workspace", {"action": "reply_worker", "answer": "按方案A"}))["ok"])
-            self.assertTrue((await self._admin_only(va, "workspace", {"action": "cancel_all_workers"}))["ok"])
+                self.assertFalse((await self._admin_only(va, "evolve", {"action": act, "target_ref": "origin/main"}))["ok"])
+            va.evolution_runner.undo_last.assert_not_awaited()
+            for act, extra in (
+                ("spawn_worker", {"role": "ui", "prompt": "做背包"}),
+                ("reply_worker", {"answer": "按方案A"}),
+                ("cancel_all_workers", {}),
+            ):
+                self.assertFalse((await self._admin_only(va, "workspace", {"action": act, **extra}))["ok"])
+            self.assertEqual(len(wm.items), 1)
         asyncio.run(_run())
 
     def test_rules_model_mcp_and_ops(self):
@@ -475,16 +535,19 @@ class TestVoiceWorkspaceAndSystemCoverage(unittest.TestCase):
             def status(self): return {"running": True, "tunnelUrl": "https://x.trycloudflare.com"}
             async def start(self, with_tunnel=True, tunnel_mode=None): return {"running": True, "tunnelUrl": "https://x.trycloudflare.com"}
             async def stop(self, keep_tunnel=False): return {"running": True, "tunnelUrl": ""}
-        va.bind_runtime(rules_store=_RS(), mcp_gateway=_GW())
+        rs, gw = _RS(), _GW()
+        va.bind_runtime(rules_store=rs, mcp_gateway=gw)
         async def _run():
-            self.assertTrue((await self._admin_only(va, "workspace", {"action": "create_rule", "title": "中文注释", "content": "全部中文"}))["ok"])
-            self.assertTrue((await self._admin_only(va, "workspace", {"action": "toggle_rule", "query": "中文", "enabled": False}))["ok"])
-            self.assertTrue((await self._admin_only(va, "workspace", {"action": "delete_rule", "rule_id": "r1"}))["ok"])
-            self.assertTrue((await self._admin_only(va, "system", {"action": "model_switch", "provider": "claude", "model": "claude-sonnet-4"}))["ok"])
-            self.assertEqual(st["engine"]["provider"], "cli_claude")
-            self.assertTrue((await self._admin_only(va, "system", {"action": "mcp_start_tunnel"}))["ok"])
-            self.assertTrue((await self._admin_only(va, "system", {"action": "mcp_stop_tunnel"}))["ok"])
-            self.assertTrue((await self._admin_only(va, "system", {"action": "ops_cancel_all"}))["ok"])
+            self.assertTrue((await va.call_tool("gamecraft_voice_system", {"action": "model_status"}))["ok"])
+            self.assertFalse((await self._admin_only(va, "workspace", {"action": "create_rule", "title": "中文注释", "content": "全部中文"}))["ok"])
+            self.assertFalse((await self._admin_only(va, "workspace", {"action": "toggle_rule", "query": "中文", "enabled": False}))["ok"])
+            self.assertFalse((await self._admin_only(va, "workspace", {"action": "delete_rule", "rule_id": "r1"}))["ok"])
+            self.assertEqual(rs.rules, [])
+            self.assertFalse((await self._admin_only(va, "system", {"action": "model_switch", "provider": "claude", "model": "claude-sonnet-4"}))["ok"])
+            self.assertNotIn("engine", st)
+            self.assertFalse((await self._admin_only(va, "system", {"action": "mcp_start_tunnel"}))["ok"])
+            self.assertFalse((await self._admin_only(va, "system", {"action": "mcp_stop_tunnel"}))["ok"])
+            self.assertFalse((await self._admin_only(va, "system", {"action": "ops_cancel_all"}))["ok"])
         asyncio.run(_run())
 
     def test_viewport_fly_and_bookmarks(self):

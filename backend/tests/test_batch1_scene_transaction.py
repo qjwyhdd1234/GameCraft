@@ -283,35 +283,75 @@ class TestBatch1ThreeLampsAcceptance(unittest.TestCase):
 
     def test_round08_voice_adapter_end_to_end_explore_preview_commit_undo(self) -> None:
         adapter = self._make_voice_adapter()
-        exp = asyncio.run(adapter._tool_explore_intent(
-            {"utterance": "把吧台上方第二盏灯调暖一点，给我三个方案", "scope": "object"}, "test",
-        ))
-        self.assertTrue(exp["ok"])
-        self.assertEqual(len(exp["spokenChoices"]), 3)
-        pid = exp["data"]["proposal"]["id"]
-        prev = asyncio.run(adapter._tool_refine_or_commit({"proposal_id": pid, "mode": "preview", "choice": "B"}, "test"))
+        # Legacy direct voice executors are permanently removed.
+        for legacy in ("_tool_explore_intent", "_tool_refine_or_commit", "_tool_tune_live", "_apply_lighting_live", "_revert_last_tune_baseline"):
+            self.assertFalse(hasattr(adapter, legacy), f"legacy executor must stay removed: {legacy}")
+
+        # Public forwarding path dispatches verbatim utterance through approval -> run_turn with 0 direct Studio writes.
+        async def _check_dispatch() -> None:
+            real_va = VoiceAdapterEngine(
+                db=SimpleNamespace(list_sessions=lambda pid, limit=1: [{"id": "sess-1", "project_id": pid}],
+                                   get_session=lambda sid: {"id": sid, "project_id": "proj-1"}),
+                config_store=SimpleNamespace(load=lambda: {"voiceAgent": {"policy": "copilot_safe"}},
+                                             get_project=lambda _pid=None: {"id": "proj-1", "name": "BarDemo", "root": str(self.data_dir)}),
+                studio_bridge=self.bridge,
+                orchestrator=SimpleNamespace(
+                    checkpoints=SimpleNamespace(create=AsyncMock(return_value={"id": "cp-1"})),
+                    run_turn=AsyncMock(return_value={"ok": True, "reply": "已提供三个方案", "workflow": {"changesRecorded": True}}),
+                ),
+                broadcast=AsyncMock(),
+                get_active_session=lambda: "sess-1",
+            )
+            instruction = "把吧台上方第二盏灯调暖一点，给我三个方案"
+            res = await real_va.call_tool("gamecraft_voice_dispatch", {"instruction": instruction})
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(res["mode"], "awaiting_approval")
+            self.assertEqual(self.bridge.apply_count, 0)
+            self.assertIn(instruction, res["data"]["approval"]["detail"])
+            approved = await real_va.resolve_approval(approval_id=res["data"]["approval"]["id"], approved=True, via="ui")
+            self.assertEqual(approved["mode"], "async_job")
+            await real_va._job_tasks[approved["jobId"]]
+            self.assertEqual(real_va.orchestrator.run_turn.await_args.kwargs["user_text"], instruction)
+            self.assertEqual(self.bridge.apply_count, 0)
+
+        asyncio.run(_check_dispatch())
+
+        # Underlying SceneTransactionManager explore -> preview -> commit -> undo contract stays intact.
+        lamp2 = self.bridge._with_viewport(self.bridge.objects["gc_test_bar_lamp_2"])
+        opts = build_object_warm_lamp_options(lamp2)
+        self.assertEqual(len(opts), 3)
+        tx = self.mgr.begin_proposal(studio_id="studio-mac-1", target_snapshot=lamp2, options=opts)
+        prev = asyncio.run(self.mgr.preview(self.bridge, tx["txId"], "B"))
         self.assertTrue(prev["ok"])
         self.assertEqual(self.bridge.objects["gc_test_bar_lamp_2"]["light"]["color"], "#ffb86c")
-        comm = asyncio.run(adapter._tool_refine_or_commit({"proposal_id": pid, "mode": "commit", "choice": "B"}, "test"))
+        comm = asyncio.run(self.mgr.commit(self.bridge, tx["txId"], "B"))
         self.assertTrue(comm["ok"])
-        self.assertEqual(len(adapter._tune_baselines), 1)
-        undone = asyncio.run(adapter._revert_last_tune_baseline())
+        undone = asyncio.run(self.mgr.undo(self.bridge, tx["txId"]))
         self.assertTrue(undone["ok"])
         self.assertEqual(self.bridge.objects["gc_test_bar_lamp_2"]["light"]["color"], "#d8e6ff")
         self.assertEqual(self.bridge.objects["gc_test_bar_lamp_2"]["light"]["brightness"], 2.0)
 
     def test_round09_undo_protects_manual_user_edits(self) -> None:
         adapter = self._make_voice_adapter()
-        res = asyncio.run(adapter._tool_tune_live(
-            {"category": "object", "target": "吧台上方第二盏灯", "tweaks": "调暖一点"}, "test",
+        self.assertFalse(hasattr(adapter, "_tool_tune_live"))
+        self.assertFalse(hasattr(adapter, "_revert_last_tune_baseline"))
+
+        # SceneTransactionManager enforces manual-edit conflict protection before undo.
+        lamp2 = self.bridge._with_viewport(self.bridge.objects["gc_test_bar_lamp_2"])
+        res = asyncio.run(self.mgr.apply_direct(
+            self.bridge,
+            studio_id="studio-mac-1",
+            target_snapshot=lamp2,
+            patch={"lightColor": "#ffb86c", "lightBrightness": 2.4},
+            label="Round09 warm lamp2",
         ))
         self.assertTrue(res["ok"])
-        tx_id = res["data"]["txId"]
+        tx_id = res["txId"]
         self.bridge.objects["gc_test_bar_lamp_2"]["light"]["color"] = "#00ff88"
         self.bridge.objects["gc_test_bar_lamp_2"]["light"]["brightness"] = 3.5
-        blocked = asyncio.run(adapter._revert_last_tune_baseline())
+        blocked = asyncio.run(self.mgr.undo(self.bridge, tx_id))
         self.assertFalse(blocked["ok"])
-        self.assertEqual(blocked["data"].get("status"), "conflict")
+        self.assertEqual(blocked.get("status"), "conflict")
         self.assertEqual(self.bridge.objects["gc_test_bar_lamp_2"]["light"]["color"], "#00ff88")
         forced = asyncio.run(self.mgr.undo(self.bridge, tx_id, force=True))
         self.assertTrue(forced["ok"])

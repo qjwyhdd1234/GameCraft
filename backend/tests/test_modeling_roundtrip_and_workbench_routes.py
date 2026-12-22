@@ -17,7 +17,7 @@ from gas.engines.asset_vfx_workbench import (
     build_studio_mesh_snapshot_luau,
 )
 from gas.engines.map_editor import AssetLibraryStore
-from gas.engines.voice_navigation import VOICE_VIEW_ACTIONS
+from gas.engines.voice_navigation import VOICE_GUARDED_WORKBENCH_ACTIONS, VOICE_VIEW_ACTIONS
 
 
 class _FakeStudioRoundtripBridge:
@@ -285,7 +285,9 @@ class TestModelingClosedLoopAndWorkbenchRoutes(unittest.IsolatedAsyncioTestCase)
         self.assertIn("回读校验失败", bad_rb["error"])
 
     def test_04_snapshot_luau_voice_action_and_fixed_app_routes(self) -> None:
-        self.assertIn("load_studio_target", VOICE_VIEW_ACTIONS)
+        # load_studio_target must remain guarded (not in direct voice view allowlist).
+        self.assertNotIn("load_studio_target", VOICE_VIEW_ACTIONS)
+        self.assertIn("load_studio_target", VOICE_GUARDED_WORKBENCH_ACTIONS)
         luau = build_studio_mesh_snapshot_luau(path="Workspace.Camp.CampLampCenter", object_id="lamp_center", assign_id=True)
         self.assertIn("@@GAS_JSON@@", luau)
         self.assertIn("isSingleMesh", luau)
@@ -317,7 +319,7 @@ class TestModelingClosedLoopAndWorkbenchRoutes(unittest.IsolatedAsyncioTestCase)
                 self.commands: List[tuple[str, Dict[str, Any]]] = []
                 self.ui_state: Dict[str, Any] = {"openPanels": ["creator_workbench", "creator_workbench:map"]}
 
-            async def dispatch_command(self, action: str, payload: Dict[str, Any], wait_ack: bool = True, source: str = "voice") -> Dict[str, Any]:
+            async def dispatch_command(self, action: str, payload: Dict[str, Any], wait_ack: bool = True, source: str = "voice", **kwargs: Any) -> Dict[str, Any]:
                 self.commands.append((action, dict(payload)))
                 if action == "ui.toggle_panel" and payload.get("panel") == "creator_workbench":
                     tab = payload.get("tab") or "workbench"
@@ -326,14 +328,17 @@ class TestModelingClosedLoopAndWorkbenchRoutes(unittest.IsolatedAsyncioTestCase)
                 if action == "ui.workbench_action" and payload.get("action") == "load_studio_target":
                     return {"ok": True, "result": {"ok": True, "action": "load_studio_target"}}
                 if action == "agent.stage_snapshot":
-                    return {
+                    ed = payload.get("editor", "workbench")
+                    base = {
                         "ok": True,
-                        "result": {
-                            "ok": True,
-                            "revision": "rev-lamp-1",
-                            "project": "p1",
-                            "session": "s1",
-                            "title": "CampLampCenter (3 部件)",
+                        "editor": ed,
+                        "revision": "rev-lamp-1",
+                        "project": "p1",
+                        "session": "s1",
+                        "title": "CampLampCenter (3 部件)",
+                    }
+                    if ed == "workbench":
+                        base.update({
                             "objectId": "lamp_center",
                             "path": "Workspace.Camp.CampLampCenter",
                             "className": "Model",
@@ -342,8 +347,10 @@ class TestModelingClosedLoopAndWorkbenchRoutes(unittest.IsolatedAsyncioTestCase)
                             "selectedPartName": "",
                             "scaleXYZ": [1, 1, 1],
                             "sockets": copy.deepcopy(bridge.models["lamp_center"]["sockets"]),
-                        },
-                    }
+                        })
+                    else:
+                        base["values"] = {"maxItems": 10}
+                    return {"ok": True, "result": base}
                 return {"ok": True, "result": {"ok": True}}
 
         class _VoiceSceneBridge(_FakeStudioRoundtripBridge):
@@ -391,20 +398,34 @@ class TestModelingClosedLoopAndWorkbenchRoutes(unittest.IsolatedAsyncioTestCase)
         )
         adapter.control_plane = cp
 
-        # 1) Transfer only: "把中间那盏灯带到建模编辑器"
+        # 1) Transfer only: voice forwards verbatim instruction through awaiting_approval
+        # without directly calling ui.workbench_action: load_studio_target or scanning Studio.
+        from unittest.mock import AsyncMock
+        from types import SimpleNamespace
+        bridge.execute_luau = AsyncMock(wraps=bridge.execute_luau)
+        adapter.orchestrator = SimpleNamespace(
+            checkpoints=SimpleNamespace(create=AsyncMock(return_value={"id": "cp-transfer"})),
+            run_turn=AsyncMock(return_value={"ok": True, "reply": "已加载目标", "workflow": {"changesRecorded": True}}),
+        )
         res_transfer = await adapter._tool_dispatch({"instruction": "把中间那盏灯带到建模编辑器"}, caller="test")
         self.assertTrue(res_transfer["ok"], res_transfer)
-        self.assertEqual(res_transfer["mode"], "sync")
-        self.assertIn("CampLampCenter", res_transfer["spokenSummary"])
-        self.assertTrue(any(a == "ui.workbench_action" and p.get("action") == "load_studio_target" and p.get("objectId") == "lamp_center" for a, p in cp.commands))
+        self.assertEqual(res_transfer["mode"], "awaiting_approval")
+        self.assertIn("把中间那盏灯带到建模编辑器", res_transfer["data"]["approval"]["detail"])
+        bridge.execute_luau.assert_not_awaited()
+        self.assertFalse(any(a == "ui.workbench_action" and p.get("action") == "load_studio_target" for a, p in cp.commands))
 
-        # 2) Transfer + edit: "把中间那盏灯带到建模编辑器把灯罩改宽一点" -> enters awaiting_approval with loaded stage
+        # 2) Transfer + edit: enters awaiting_approval with loaded stage snapshot, zero direct writes,
+        # and approval forwards verbatim utterance to AgentOrchestrator.run_turn.
         cp.commands.clear()
         res_edit = await adapter._tool_dispatch({"instruction": "把中间那盏灯带到建模编辑器把灯罩改宽一点"}, caller="test")
         self.assertTrue(res_edit["ok"], res_edit)
         self.assertEqual(res_edit["mode"], "awaiting_approval")
-        self.assertTrue(any(a == "ui.workbench_action" and p.get("action") == "load_studio_target" for a, p in cp.commands))
         self.assertTrue(any(a == "agent.stage_snapshot" for a, _ in cp.commands))
+        self.assertFalse(any(a == "ui.workbench_action" and p.get("action") == "load_studio_target" for a, p in cp.commands))
+        approved = await adapter.resolve_approval(approval_id=res_edit["data"]["approval"]["id"], approved=True, via="ui")
+        self.assertEqual(approved["mode"], "async_job")
+        await adapter._job_tasks[approved["jobId"]]
+        self.assertEqual(adapter.orchestrator.run_turn.await_args.kwargs["user_text"], "把中间那盏灯带到建模编辑器把灯罩改宽一点")
 
 
 if __name__ == "__main__":

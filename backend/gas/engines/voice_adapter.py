@@ -888,22 +888,45 @@ class VoiceAdapterEngine:
         if steer and not active:
             return self._refuse("当前会话没有可插话的开发任务。")
 
+        # Pre-gate high-risk, constraint conflicts, and explicit missing-target
+        # clarifications before any navigation, stage snapshot, or Studio read.
+        pre_wb, pre_preserve, pre_locked = self._collect_intent_context()
+        pre_res = resolve_intent(instruction, workbench_ctx=pre_wb, must_preserve=pre_preserve, locked_objects=pre_locked)
+        pre_strategy = pre_res.get("strategy")
+        pre_hard_gate = pre_strategy in ("confirm_constraint_conflict", "confirm_high_risk")
+        if pre_strategy == "clarify_target" and not steer:
+            await self._emit_ui({"type": "voice_intent_resolution", "resolution": pre_res})
+            return {
+                "ok": False,
+                "mode": "sync",
+                "status": "needs_clarification",
+                "needsClarification": True,
+                "spokenSummary": str(pre_res.get("spokenPlan") or "请先明确要操作的目标对象。"),
+                "data": {"intentResolution": pre_res},
+            }
+
         # Only an explicit navigation prefix can change the visible editor.
         # A transfer request must retain the source selection for the Agent.
-        editor = match_editor_prefix(instruction)
-        if editor and editor != self._visible_editor():
-            opened = await self._tool_control_ui({"action": "ui.toggle_panel", "payload": {
-                "panel": "creator_workbench", "open": True, "tab": editor}})
-            if not opened.get("ok"):
-                return opened
-        editor = editor or self._visible_editor()
-        stage = await read_stage(self.control_plane, context, editor) if editor else None
-        if epoch != self._stop_epoch or context != self._scene_context():
-            return self._refuse("任务已停止或会话已切换，未提交。")
-        wb, preserve, locked = self._collect_intent_context()
-        if stage:
-            wb = {**wb, "open": True, "activeEditor": editor, "selectedPart": stage.get("selectedPartName")}
-        resolution = resolve_intent(instruction, workbench_ctx=wb, must_preserve=preserve, locked_objects=locked)
+        if pre_hard_gate:
+            editor = self._visible_editor()
+            stage = None
+            wb, preserve, locked = pre_wb, pre_preserve, pre_locked
+            resolution = pre_res
+        else:
+            editor = match_editor_prefix(instruction)
+            if editor and editor != self._visible_editor():
+                opened = await self._tool_control_ui({"action": "ui.toggle_panel", "payload": {
+                    "panel": "creator_workbench", "open": True, "tab": editor}})
+                if not opened.get("ok"):
+                    return opened
+            editor = editor or self._visible_editor()
+            stage = await read_stage(self.control_plane, context, editor) if editor else None
+            if epoch != self._stop_epoch or context != self._scene_context():
+                return self._refuse("任务已停止或会话已切换，未提交。")
+            wb, preserve, locked = self._collect_intent_context()
+            if stage:
+                wb = {**wb, "open": True, "activeEditor": editor, "selectedPart": stage.get("selectedPartName")}
+            resolution = resolve_intent(instruction, workbench_ctx=wb, must_preserve=preserve, locked_objects=locked)
         strategy = resolution.get("strategy")
         hard_gate = strategy in ("confirm_constraint_conflict", "confirm_high_risk")
         if not hard_gate:
@@ -1063,8 +1086,11 @@ class VoiceAdapterEngine:
         if failed and status not in ("waiting_user", "partial", "blocked", "cancelled", "unknown"):
             status = "failed"
         if not status:
-            verified = workflow.get("changesRecorded") or (gate.get("passed") is True and gate.get("required") != "none")
-            status = "done" if verified and reply else "unverified"
+            if not result or (not workflow and not reply):
+                status = "failed"
+            else:
+                verified = workflow.get("changesRecorded") or (gate.get("passed") is True and gate.get("required") != "none")
+                status = "done" if verified and reply else "unverified"
         labels = {"completed": "已完成", "done": "已完成", "waiting_user": "等待用户回复", "blocked": "执行受阻",
                   "partial": "仅部分完成", "cancelled": "已停止", "failed": "执行失败",
                   "unknown": "结果待核对", "unverified": "尚未核实修改"}

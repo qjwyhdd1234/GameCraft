@@ -49,7 +49,7 @@ class _FakeControlPlane:
         self.ack_result = ack_result or {"ok": True, "mutated": True, "partCount": 7, "selectedPartName": "Block_1"}
         self.calls = []
 
-    async def dispatch_command(self, action, payload, wait_ack=True, source="voice"):
+    async def dispatch_command(self, action, payload, wait_ack=True, source="voice", **kwargs):
         self.calls.append((action, payload, wait_ack, source))
         if action == "agent.stage_snapshot":
             return {
@@ -83,15 +83,18 @@ def _make_adapter(ui_state=None, ack_result=None):
 
 class TestAudit0107Batch2(unittest.TestCase):
     def test_compound_and_high_risk_utterances_do_not_match_local_shortcut(self):
-        # Single-action utterances with or without trailing punctuation still match
-        self.assertEqual(match_navigation("加个方块"), ("ui.workbench_action", {"action": "model_add_part", "shape": "block"}))
-        self.assertEqual(match_navigation("镜像部件。"), ("ui.workbench_action", {"action": "model_mirror_part"}))
+        # Mutating modeling commands must NEVER match local navigation shortcuts.
+        self.assertIsNone(match_navigation("加个方块"))
+        self.assertIsNone(match_navigation("镜像部件。"))
+
+        # Pure view command still matches local navigation shortcut.
+        self.assertEqual(match_navigation("切到正视图"), ("ui.workbench_action", {"action": "camera", "preset": "front"}))
 
         # Compound, constrained, or high-risk utterances MUST NOT match local shortcut
         self.assertIsNone(match_navigation("加个方块，然后把它改红色。"))
         self.assertIsNone(match_navigation("清空整个场景，然后来个木屋。"))
         self.assertIsNone(match_navigation("来个木屋，但是保留树干不变。"))
-        self.assertTrue(VOICE_CONTENT_PREVIEW_ACTIONS.issubset(VOICE_VIEW_ACTIONS))
+        self.assertTrue(VOICE_CONTENT_PREVIEW_ACTIONS.isdisjoint(VOICE_VIEW_ACTIONS))
 
     def test_high_risk_compound_enters_awaiting_approval_instead_of_executing_preset(self):
         adapter, cp = _make_adapter(
@@ -113,31 +116,35 @@ class TestAudit0107Batch2(unittest.TestCase):
                 },
             }
         )
-        res = asyncio.run(adapter.call_tool("gamecraft_voice_dispatch", {"instruction": "镜像部件。"}))
-        self.assertFalse(res.get("ok"))
-        self.assertEqual(res.get("status"), "needs_clarification")
-        self.assertTrue(res.get("needsClarification"))
-        self.assertEqual(res["data"]["job"]["status"], "needs_clarification")
-        self.assertIn("没有选中", res.get("spokenSummary", ""))
+        # Direct control_ui shortcut refuses model_mirror_part with zero side effects.
+        blocked = asyncio.run(adapter.call_tool("gamecraft_voice_control_ui", {
+            "action": "ui.workbench_action", "payload": {"action": "model_mirror_part"},
+        }))
+        self.assertFalse(blocked.get("ok"))
         self.assertEqual(cp.calls, [])
+
+        # Dispatch path gates into awaiting_approval (never executes ui.workbench_action directly).
+        res = asyncio.run(adapter.call_tool("gamecraft_voice_dispatch", {"instruction": "镜像部件。"}))
+        self.assertEqual(res.get("mode"), "awaiting_approval")
+        self.assertFalse(any(c[0] == "ui.workbench_action" for c in cp.calls))
 
     def test_honest_ui_ack_rejects_unmutated_or_clarification_ack(self):
         adapter, _ = _make_adapter(
             ui_state={"openPanels": ["creator_workbench:workbench"], "creatorWorkbench": {"open": True, "activeEditor": "workbench", "selectedPart": "Trunk"}},
             ack_result={"ok": False, "mutated": False, "needsClarification": True, "spokenSummary": "你还没有选中需要镜像的部件。"},
         )
-        res = asyncio.run(adapter.call_tool("gamecraft_voice_dispatch", {"instruction": "镜像部件。"}))
+        res = asyncio.run(adapter._confirmed_ui("ui.workbench_action", {"action": "camera", "preset": "front"}))
         self.assertFalse(res.get("ok"))
         self.assertEqual(res.get("status"), "needs_clarification")
-        self.assertEqual(res["data"]["job"]["status"], "needs_clarification")
+        self.assertTrue(res.get("needsClarification"))
 
         adapter2, _ = _make_adapter(
             ui_state={"openPanels": ["creator_workbench:workbench"], "creatorWorkbench": {"open": True, "activeEditor": "workbench"}},
             ack_result={"ok": True, "mutated": False, "spokenSummary": "当前模型已经贴地，无需调整。"},
         )
-        res2 = asyncio.run(adapter2.call_tool("gamecraft_voice_dispatch", {"instruction": "部件贴地"}))
+        res2 = asyncio.run(adapter2._confirmed_ui("ui.workbench_action", {"action": "camera", "preset": "front"}))
         self.assertFalse(res2.get("ok"))
-        self.assertEqual(res2["data"]["job"]["status"], "failed")
+        self.assertEqual(res2.get("error"), "ui_ack_failed")
 
     def test_control_ui_blocks_content_preview_actions(self):
         adapter, cp = _make_adapter()
@@ -212,7 +219,8 @@ class TestAudit0107Batch2(unittest.TestCase):
             "values": {"WalkSpeed": 16, "JumpHeight": 7.2},
             "fields": {"WalkSpeed": {"min": 4, "max": 60}, "JumpHeight": {"min": 1, "max": 30}},
         }
-        with self.assertRaises(ValueError) as ctx:
+        # Legacy edit_stage is disabled and produces zero control-plane side effects.
+        with self.assertRaises(RuntimeError) as ctx:
             asyncio.run(
                 edit_stage(
                     orchestrator,
@@ -225,7 +233,17 @@ class TestAudit0107Batch2(unittest.TestCase):
                     map_editor=MagicMock(),
                 )
             )
-        self.assertIn("JumpHeight", str(ctx.exception))
+        self.assertIn("旧执行入口已停用", str(ctx.exception))
+        self.assertEqual(control.calls, [])
+        # Underlying constraint validator still rejects forbidden JumpHeight edits.
+        err = _validate_values_constraints_before_apply(
+            "entity",
+            {"WalkSpeed": 16, "JumpHeight": 7.2},
+            {"WalkSpeed": 26, "JumpHeight": 9.5},
+            extract_constraints("把移速调到 26，不要改跳跃高度"),
+        )
+        self.assertIsNotNone(err)
+        self.assertIn("JumpHeight", err)
 
     # --- Release gate adversarial tests (P1-01..06, P1-13 + P2 edge cases) ---
 
@@ -375,18 +393,14 @@ class TestAudit0107Batch2(unittest.TestCase):
             self.assertIsNone(match_navigation(q), f"should not shortcut: {q}")
 
         self.assertIsNone(match_navigation("来个木屋"))
-        valid_singles = [
-            "镜像部件。",
-            "镜像部件",
-            "加个方块",
-            "加个方块。",
-            "切到正视图",
-            "部件贴地",
-            "复制部件",
-            "撤销建模",
-        ]
-        for q in valid_singles:
-            self.assertIsNotNone(match_navigation(q), f"valid single broken: {q}")
+        # Mutating modeling commands must go through the backend Agent, not local shortcuts.
+        for q in ("镜像部件。", "镜像部件", "加个方块", "加个方块。", "部件贴地", "复制部件", "撤销建模"):
+            self.assertIsNone(match_navigation(q), f"mutating phrase must not shortcut: {q}")
+        # Pure view single command still matches local navigation.
+        self.assertEqual(
+            match_navigation("切到正视图"),
+            ("ui.workbench_action", {"action": "camera", "preset": "front"}),
+        )
 
     def test_p1_13_extended_constraints_and_only_modify_all_four_editors(self):
         # Clean forbid_delete target ("树干", not "除树干")
@@ -462,17 +476,22 @@ class TestAudit0107Batch2(unittest.TestCase):
         for wb in edge_contexts:
             adapter, cp = _make_adapter(ui_state={"openPanels": ["creator_workbench:workbench"], "creatorWorkbench": wb})
             res = asyncio.run(adapter.call_tool("gamecraft_voice_dispatch", {"instruction": "镜像部件"}))
-            self.assertEqual(res.get("status"), "needs_clarification", str(wb))
-            self.assertEqual(cp.calls, [], str(wb))
+            self.assertEqual(res.get("mode"), "awaiting_approval", str(wb))
+            self.assertFalse(any(c[0] == "ui.workbench_action" for c in cp.calls), str(wb))
 
-        # Omitted `mutated` field rejected for VOICE_CONTENT_PREVIEW_ACTIONS
-        adapter_m, _ = _make_adapter(
+        # Omitted `mutated` field rejected by _confirmed_ui and direct model_mirror_part blocked.
+        adapter_m, cp_m = _make_adapter(
             ui_state={"openPanels": ["creator_workbench:workbench"], "creatorWorkbench": {"open": True, "activeEditor": "workbench", "selectedPart": "Trunk"}},
-            ack_result={"ok": True, "partCount": 7},
+            ack_result={"ok": True, "mutated": False, "partCount": 7},
         )
-        res_m = asyncio.run(adapter_m.call_tool("gamecraft_voice_dispatch", {"instruction": "镜像部件"}))
+        res_block = asyncio.run(adapter_m.call_tool("gamecraft_voice_control_ui", {
+            "action": "ui.workbench_action", "payload": {"action": "model_mirror_part"},
+        }))
+        self.assertFalse(res_block.get("ok"))
+        self.assertEqual(cp_m.calls, [])
+        res_m = asyncio.run(adapter_m._confirmed_ui("ui.workbench_action", {"action": "camera", "preset": "front"}))
         self.assertFalse(res_m.get("ok"))
-        self.assertEqual(res_m["data"]["job"]["status"], "failed")
+        self.assertEqual(res_m.get("error"), "ui_ack_failed")
 
 
 if __name__ == "__main__":

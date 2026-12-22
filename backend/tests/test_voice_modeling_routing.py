@@ -1,13 +1,19 @@
 """Lightweight voice/natural-language intent routing for local modeling preview & 3D Gizmo."""
 import unittest
 
-from gas.engines.voice_navigation import VOICE_VIEW_ACTIONS, match_navigation
+from gas.engines.voice_navigation import (
+    VOICE_MUTATING_WORKBENCH_ACTIONS,
+    VOICE_VIEW_ACTIONS,
+    match_navigation,
+)
 
 
 class VoiceModelingRoutingTests(unittest.TestCase):
     def test_new_actions_registered_in_allowlist(self):
-        expected = {
-            "gizmo",
+        # Only pure view action ('gizmo') stays in the voice allowlist; all
+        # mutating/guarded modeling actions must stay blocked from direct voice UI.
+        self.assertIn("gizmo", VOICE_VIEW_ACTIONS)
+        mutating = {
             "model_add_part",
             "model_ground_snap",
             "model_duplicate_part",
@@ -15,8 +21,10 @@ class VoiceModelingRoutingTests(unittest.TestCase):
             "model_undo",
             "model_redo",
             "model_add_socket",
+            "load_studio_target",
         }
-        self.assertTrue(expected.issubset(VOICE_VIEW_ACTIONS))
+        self.assertTrue(mutating.isdisjoint(VOICE_VIEW_ACTIONS))
+        self.assertTrue(mutating.issubset(VOICE_MUTATING_WORKBENCH_ACTIONS))
 
     def test_gizmo_and_camera_fit_routing(self):
         cases = [
@@ -37,22 +45,24 @@ class VoiceModelingRoutingTests(unittest.TestCase):
             self.assertIsNone(match_navigation(phrase), phrase)
 
     def test_direct_modeling_helpers_routing(self):
-        cases = [
-            ("加个方块", ("ui.workbench_action", {"action": "model_add_part", "shape": "block"})),
-            ("新增球体", ("ui.workbench_action", {"action": "model_add_part", "shape": "ball"})),
-            ("添加圆柱", ("ui.workbench_action", {"action": "model_add_part", "shape": "cylinder"})),
-            ("来个圆锥", ("ui.workbench_action", {"action": "model_add_part", "shape": "cone"})),
-            ("加个斜坡", ("ui.workbench_action", {"action": "model_add_part", "shape": "wedge"})),
-            ("贴地对齐", ("ui.workbench_action", {"action": "model_ground_snap"})),
-            ("复制当前部件", ("ui.workbench_action", {"action": "model_duplicate_part"})),
-            ("X轴镜像", ("ui.workbench_action", {"action": "model_mirror_part"})),
-            ("加个挂点", ("ui.workbench_action", {"action": "model_add_socket"})),
-            ("撤销建模", ("ui.workbench_action", {"action": "model_undo"})),
-            ("重做建模", ("ui.workbench_action", {"action": "model_redo"})),
-        ]
-        for phrase, expected in cases:
+        # Mutating/guarded modeling utterances must NEVER bypass the backend Agent
+        # via local navigation shortcuts.
+        phrases = (
+            "加个方块",
+            "新增球体",
+            "添加圆柱",
+            "来个圆锥",
+            "加个斜坡",
+            "贴地对齐",
+            "复制当前部件",
+            "X轴镜像",
+            "加个挂点",
+            "撤销建模",
+            "重做建模",
+        )
+        for phrase in phrases:
             with self.subTest(phrase=phrase):
-                self.assertEqual(match_navigation(phrase), expected)
+                self.assertIsNone(match_navigation(phrase))
 
     def test_safety_guards_reject_studio_writeback_code_tree_and_negations(self):
         blocked = [

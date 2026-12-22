@@ -2,7 +2,7 @@ import asyncio
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from gas.agent import editor_tasks
 from gas.engines.asset_vfx_workbench import (
@@ -152,7 +152,8 @@ class TestVoiceAuditP0Fixes(unittest.TestCase):
             "revision": "rev1",
             "parts": [{"name": "Shade", "shape": "block", "pos": [0, 1, 0], "size": [1, 1, 1], "color": "#ffffff"}],
         }
-        with self.assertRaises(asyncio.CancelledError):
+        # Legacy edit_stage entrypoint is disabled and produces zero side effects.
+        with self.assertRaises(RuntimeError) as ctx:
             asyncio.run(
                 editor_tasks.edit_stage(
                     orchestrator,
@@ -166,7 +167,26 @@ class TestVoiceAuditP0Fixes(unittest.TestCase):
                     job_id="job_123",
                 )
             )
+        self.assertIn("旧执行入口已停用", str(ctx.exception))
         control.send_command.assert_not_called()
+
+        # New async job path respects stop-epoch cancellation before calling run_turn.
+        async def _verify_stop_epoch() -> None:
+            adapter = self._make_voice_adapter()
+            adapter._scene_context = MagicMock(return_value=["p1", "s1"])
+            adapter._create_auto_checkpoint = AsyncMock(return_value="cp_1")
+            adapter.orchestrator.run_turn = AsyncMock(return_value={"ok": True, "reply": "done"})
+            launched = await adapter._launch_async_job(
+                instruction="把灯罩改红", title="把灯罩改红", caller="test",
+                context=["p1", "s1"], stage=None, resolution={}, adjust="", epoch=adapter._stop_epoch,
+            )
+            self.assertEqual(launched["mode"], "async_job")
+            await adapter._tool_steer_or_stop({"action": "stop"}, caller="test")
+            await adapter._job_tasks[launched["jobId"]]
+            self.assertEqual(adapter._jobs[launched["jobId"]]["status"], "cancelled")
+            adapter.orchestrator.run_turn.assert_not_awaited()
+
+        asyncio.run(_verify_stop_epoch())
 
     # ------------------------------------------------------------------
     # P0-2 & P0-4: voice_adapter stop, approval commit, selection load
@@ -184,62 +204,52 @@ class TestVoiceAuditP0Fixes(unittest.TestCase):
         return adapter
 
     def test_p0_2_stop_cancels_steering_and_avoids_forest_message(self):
-        adapter = self._make_voice_adapter()
-        planning_task = MagicMock()
-        planning_task.done.return_value = False
-        adapter._editor_steering["job_1"] = {"notes": [], "planning": planning_task}
-        adapter._jobs["job_1"] = {"id": "job_1", "status": "running", "stage": "规划中", "forest": False}
-        job_task = MagicMock()
-        job_task.done.return_value = False
-        adapter._job_tasks["job_1"] = job_task
+        from gas.engines.op_registry import get_op_registry
 
-        res = asyncio.run(adapter._tool_steer_or_stop({"action": "stop"}, caller="test"))
+        adapter = self._make_voice_adapter()
+        # Legacy _editor_steering dict was removed in favor of op_registry + _stop_epoch.
+        self.assertFalse(hasattr(adapter, "_editor_steering"))
+        adapter._active_project_and_session = MagicMock(return_value=({"id": "p1"}, "s1"))
+        adapter._visible_context = MagicMock(return_value=["p1", "s1"])
+        adapter._jobs["job_1"] = {"id": "job_1", "status": "running", "stage": "规划中", "title": "测试任务"}
+        adapter._approvals["app_1"] = {"id": "app_1", "status": "pending", "title": "待确认", "_request": {"adjust": ""}, "_context": ["p1", "s1"]}
+        prev_epoch = adapter._stop_epoch
+        reg = get_op_registry()
+        with patch.object(reg, "cancel") as mock_cancel:
+            res = asyncio.run(adapter._tool_steer_or_stop({"action": "stop"}, caller="test"))
         self.assertTrue(res["ok"])
-        self.assertTrue(adapter._editor_steering["job_1"].get("cancelled"))
-        planning_task.cancel.assert_called_once()
-        job_task.cancel.assert_called_once()
-        self.assertEqual(adapter._jobs["job_1"]["status"], "cancelled")
-        self.assertEqual(adapter._jobs["job_1"]["stage"], "已取消")
+        self.assertGreater(adapter._stop_epoch, prev_epoch)
+        self.assertTrue(adapter._jobs["job_1"].get("cancelRequested"))
+        mock_cancel.assert_called_once_with("job_1")
+        self.assertEqual(adapter._approvals["app_1"]["status"], "rejected")
         self.assertNotIn("种植", res["spokenSummary"])
-        self.assertIn("已停止当前后台任务", res["spokenSummary"])
+        self.assertIn("已发送停止请求", res["spokenSummary"])
 
     def test_p0_4_selection_transfer_uses_use_selection_without_60_object_scan(self):
         adapter = self._make_voice_adapter()
-        adapter._uses_roblox = MagicMock(return_value=True)
+        # Legacy direct transfer executor was removed; route via gamecraft_voice_dispatch.
+        self.assertFalse(hasattr(adapter, "_maybe_transfer_map_target_to_modeling"))
+        adapter.config_store.load = MagicMock(return_value={"voiceAgent": {"policy": "copilot_safe"}})
+        adapter.config_store.get_project = MagicMock(return_value={"id": "p1", "name": "Demo", "root": str(self.tmp_path)})
+        adapter.db.get_session = MagicMock(return_value={"id": "s1", "project_id": "p1"})
+        adapter.db.list_sessions = MagicMock(return_value=[{"id": "s1", "project_id": "p1"}])
         adapter.control_plane = MagicMock()
-        adapter.studio_bridge.list_studios = AsyncMock(return_value=[{"id": "st1"}])
+        adapter.control_plane.ui_state = {}
         adapter.studio_bridge.execute_luau = AsyncMock()
-        adapter._tool_control_ui = AsyncMock(return_value={"ok": True})
 
-        handled, early_res, cont, _locked_target = asyncio.run(
-            adapter._maybe_transfer_map_target_to_modeling("把当前选中的对象载入建模编辑器")
-        )
-        self.assertTrue(handled)
-        self.assertFalse(cont)
-        self.assertTrue(early_res["ok"])
-        adapter.studio_bridge.execute_luau.assert_not_called()
-        calls = [c.args[0] for c in adapter._tool_control_ui.call_args_list]
-        self.assertTrue(any(c.get("action") == "ui.workbench_action" and c.get("payload", {}).get("useSelection") is True for c in calls))
+        res = asyncio.run(adapter.call_tool("gamecraft_voice_dispatch", {"instruction": "把当前选中的对象载入建模编辑器"}))
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["mode"], "awaiting_approval")
+        self.assertIn("把当前选中的对象载入建模编辑器", res["data"]["approval"]["detail"])
+        adapter.studio_bridge.execute_luau.assert_not_awaited()
 
     def test_p0_4_refine_commit_resolves_pending_approval(self):
         adapter = self._make_voice_adapter()
-        adapter._scene_context = MagicMock(return_value=["p1", "s1"])
-        adapter._active_proposal_id = "prop_1"
-        adapter._proposals["prop_1"] = {
-            "id": "prop_1",
-            "projectId": "p1",
-            "sessionId": "s1",
-            "status": "awaiting_approval",
-        }
-        adapter._approvals["app_1"] = {
-            "id": "app_1",
-            "proposalId": "prop_1",
-            "status": "pending",
-        }
+        self.assertFalse(hasattr(adapter, "_tool_refine_or_commit"))
         adapter.resolve_approval = AsyncMock(return_value={"ok": True, "mode": "sync", "spokenSummary": "已确认执行。"})
 
         res = asyncio.run(
-            adapter._tool_refine_or_commit({"proposal_id": "prop_1", "mode": "commit", "user_confirmed": True}, caller="test")
+            adapter._tool_steer_or_stop({"action": "approve", "approval_id": "app_1"}, caller="test")
         )
         self.assertTrue(res["ok"])
         adapter.resolve_approval.assert_awaited_once_with(approval_id="app_1", approved=True, via="voice")
@@ -288,6 +298,11 @@ class TestVoiceAuditP0Fixes(unittest.TestCase):
         ws_live.send = AsyncMock()
         send_ws = AsyncMock()
 
+        from gas.engines.voice_realtime import _LiveInput
+
+        turn = _LiveInput()
+        turn.original = "测试"
+        turn.request_id = "req_1"
         asyncio.run(
             rt._handle_live_upstream_payload(
                 payload={"event_type": "function_call", "name": "gamecraft_voice_dispatch", "call_id": "c1", "arguments": {"instruction": "测试"}},
@@ -299,6 +314,7 @@ class TestVoiceAuditP0Fixes(unittest.TestCase):
                 kidx=0,
                 client_name="test",
                 client_id="c1",
+                turn=turn,
             )
         )
         self.assertIn("gamecraft_voice_dispatch", rt._live_turn_tools)

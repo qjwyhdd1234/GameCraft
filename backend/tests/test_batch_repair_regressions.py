@@ -87,37 +87,55 @@ class ReleaseTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.bridge.apply_count, 1)
 
     async def test_voice_route_and_session(self):
-        adapter = self.lamp._make_voice_adapter()
-        adapter.touch_client = lambda **kw: {}
-        adapter.record_handoff_turn = lambda **kw: None
-        adapter._recent_calls, adapter._event_cursor = [], 0
-        adapter.status = lambda: {"activeProposal": adapter._proposals.get(adapter._active_proposal_id)}
+        from backend.gas.engines.voice_adapter import VoiceAdapterEngine
+        from types import SimpleNamespace
+
+        proj = {"id": "proj-1", "name": "BarDemo", "root": str(self.root)}
+        session_id = "sess-1"
+        orch = SimpleNamespace(
+            checkpoints=SimpleNamespace(create=AsyncMock(return_value={"id": "cp-1"})),
+            run_turn=AsyncMock(return_value={"ok": True, "reply": "ok", "workflow": {"changesRecorded": True}}),
+        )
+        adapter = VoiceAdapterEngine(
+            db=SimpleNamespace(list_sessions=lambda pid, limit=1: [{"id": session_id, "project_id": pid}],
+                               get_session=lambda sid: {"id": sid, "project_id": proj["id"]}),
+            config_store=SimpleNamespace(load=lambda: {"voiceAgent": {"policy": "copilot_safe"}},
+                                         get_project=lambda _pid=None: proj),
+            studio_bridge=self.bridge,
+            orchestrator=orch,
+            broadcast=AsyncMock(),
+            get_active_session=lambda: session_id,
+        )
+        # Legacy direct voice executors stay removed.
+        self.assertFalse(hasattr(adapter, "_tool_explore_intent"))
+        self.assertFalse(hasattr(adapter, "_tool_refine_or_commit"))
+
         voice = VoiceRealtimeEngine.__new__(VoiceRealtimeEngine)
         voice.voice_adapter = adapter
+        voice._active_suggestion = None
 
         async def say(text):
             return await voice.execute_routed_utterance(text, voice._heuristic_route(text))
 
         instruction = "把吧台上方第二盏灯调暖一点，给我三个方案"
-        adapter._tool_dispatch = AsyncMock(return_value={"ok": True, "mode": "async_job", "jobId": "agent"})
         delegated = await say(instruction)
-        self.assertEqual(delegated["jobId"], "agent")
-        self.assertEqual(adapter._tool_dispatch.await_args.args[0]["instruction"], instruction)
+        self.assertEqual(delegated["mode"], "awaiting_approval")
+        self.assertIn(instruction, delegated["data"]["approval"]["detail"])
         self.assertEqual(self.bridge.apply_count, 0)
-        opened = await adapter._tool_explore_intent({"utterance": instruction, "scope": "object"}, "test")
-        self.assertTrue(opened["ok"])
-        self.assertFalse((await say("预览 B"))["ok"])
+
+        # Short preview/commit utterances do not directly mutate Studio either.
+        preview_req = await say("预览 B")
+        self.assertEqual(preview_req["mode"], "awaiting_approval")
         self.assertEqual(self.bridge.apply_count, 0)
-        self.assertTrue((await adapter._tool_refine_or_commit({"mode":"preview", "choice":"B"}, "test"))["ok"])
-        self.assertTrue((await adapter._tool_refine_or_commit({"mode":"refine", "tweaks":"再亮一点"}, "test"))["ok"])
-        prop = adapter.status()["activeProposal"]
-        self.assertEqual(prop["status"], "previewing")
-        self.assertEqual(self.target["light"]["brightness"], 2.88)
-        self.assertFalse((await adapter._tool_refine_or_commit({"mode":"commit", "choice":"Z"}, "test"))["ok"])
-        adapter._active_project_and_session = lambda: ({"id": "other"}, "other")
-        self.assertFalse((await say("确认提交"))["ok"])
-        self.assertFalse((await adapter._tool_refine_or_commit({"mode":"commit", "choice":"B"}, "test"))["ok"])
-        self.assertEqual(self.bridge.apply_count, 2)
+
+        # Switching project invalidates pending approvals with zero writes.
+        app_id = delegated["data"]["approval"]["id"]
+        proj = {"id": "other", "name": "Other", "root": str(self.root)}
+        session_id = "other"
+        resolved = await adapter.resolve_approval(approval_id=app_id, approved=True, via="ui")
+        self.assertFalse(resolved["ok"])
+        self.assertEqual(self.bridge.apply_count, 0)
+        orch.run_turn.assert_not_awaited()
 
     async def test_map_manual_edit_and_delete_checks(self):
         for mode in ("rename", "color", "read_failure", "negative_ack", "still_present"):
@@ -155,12 +173,24 @@ class ReleaseTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_ambiguous_discovery_is_read_only(self):
         adapter = self.lamp._make_voice_adapter()
+        self.assertFalse(hasattr(adapter, "_tool_explore_intent"))
         self.bridge.execute_luau = AsyncMock(wraps=self.bridge.execute_luau)
-        result = await adapter._tool_explore_intent({"scope": "object", "utterance": "吧台灯给我三个方案"}, "test")
-        self.assertFalse(result["ok"])
-        self.bridge.execute_luau.assert_awaited_once()
-        self.assertIn("local assignIds = false", self.bridge.execute_luau.await_args.args[0])
+        # Routing legacy explore_intent through public dispatch performs zero Studio reads/writes.
+        adapter._submit = AsyncMock(return_value={"ok": True, "mode": "awaiting_approval"})
+        adapter._submit_lock = __import__("asyncio").Lock()
+        adapter._stop_epoch = 0
+        adapter._requests = {}
+        adapter.touch_client = lambda **kw: {}
+        adapter.record_handoff_turn = lambda **kw: None
+        adapter._recent_calls, adapter._event_cursor = [], 0
+        result = await adapter.call_tool("gamecraft_voice_explore_intent", {"scope": "object", "utterance": "吧台灯给我三个方案"})
+        self.assertEqual(result["mode"], "awaiting_approval")
+        self.bridge.execute_luau.assert_not_awaited()
         self.assertEqual(self.bridge.apply_count, 0)
+        # Ambiguous lamp discovery via resolve_scene_target refuses without selecting a lamp.
+        objs = [self.bridge._with_viewport(o) for o in self.bridge.objects.values()]
+        amb = resolve_scene_target(objs, "吧台灯给我三个方案")
+        self.assertFalse(amb["ok"] and not amb.get("ambiguous"))
 
     async def test_map_cross_entry(self):
         old = MapEditorEngine(self.root)
