@@ -110,13 +110,33 @@ class TestR21CapabilityParity(unittest.TestCase):
         self.assertEqual(map_unavail["reason"], "requires_scope_expansion")
 
     def test_four_protocol_loops_deliver_exact_manifest_and_support_live_expansion(self) -> None:
+        from gas.agent import models as mdl
+        from gas.agent import orchestrator as orch_mod
+        from gas.agent.runtime import tools as rt_tools
+
+        # Legacy per-protocol loops & re-exported adapter must stay removed on orchestrator.
+        self.assertFalse(hasattr(orch_mod, "GeminiAPIAdapter"))
+        for removed in ("_run_gemini_loop", "_run_openai_loop", "_run_openai_responses_loop", "_run_anthropic_loop"):
+            self.assertFalse(hasattr(AgentOrchestrator, removed), f"legacy {removed} must stay removed")
+
         with tempfile.TemporaryDirectory() as td:
             cfg = ConfigStore(Path(td) / "config.json")
             cfg.save(
                 {
                     "activeProjectId": "p1",
                     "projects": [{"id": "p1", "name": "P1", "root": td, "kind": "roblox"}],
-                    "engine": {"provider": "openai"},
+                    "engine": {
+                        "provider": "openai_compat",
+                        "geminiApiKeys": ["gk"],
+                        "geminiModel": "gemini-2.5-pro",
+                        "openaiApiKey": "ok",
+                        "openaiBaseUrl": "http://127.0.0.1:9/v1",
+                        "openaiModel": "gpt-5",
+                        "customProviders": [
+                            {"id": "resp1", "protocol": "openai_responses", "apiKey": "rk", "baseUrl": "http://127.0.0.1:9/v1", "models": ["gpt-5"]},
+                            {"id": "ant1", "protocol": "anthropic", "apiKey": "ak", "baseUrl": "https://api.anthropic.com", "models": ["claude"]},
+                        ],
+                    },
                     "ui": {"theme": "dark", "splitRatio": 0.34},
                 }
             )
@@ -124,124 +144,82 @@ class TestR21CapabilityParity(unittest.TestCase):
             bridge = _OnlineHouseBridge()
             orch = AgentOrchestrator(cfg, db, bridge)
 
-            async def _noop_emit(_ev: dict[str, Any]) -> None:
-                return None
+            # Live scope expansion via LocalToolExecutor remains intact in non-read-only mode.
+            ex = LocalToolExecutor(project_id="p1", project_root=Path(td), studio_bridge=bridge, allow_studio=True)
+            ex.set_turn_tool_context(workflow_domain="gameplay_system")
+            before_names = {t["name"] for t in get_tool_schemas(read_only=False, allow_studio=True, workflow_domain="gameplay_system")}
+            self.assertNotIn("map_editor_action", before_names)
+            disc = asyncio.run(ex.execute("discover_capabilities", {"request_tools": ["map_editor_action"]}))
+            self.assertTrue(disc["ok"])
+            self.assertIn("map_editor_action", disc["scopeExpansion"]["approved"])
+            self.assertIn("map_editor_action", {t["name"] for t in disc["availableInCurrentTurn"]})
 
-            # Check all 4 protocols deliver exact gameplay_system manifest set (35), and
-            # expand to include map_editor_action on step 2 after discover_capabilities(request_tools=["map_editor_action"])
-            expected_step1 = {t["name"] for t in get_tool_schemas(read_only=False, allow_studio=True, workflow_domain="gameplay_system")}
-            self.assertNotIn("map_editor_action", expected_step1)
+            expected_ro_tools = set(rt_tools.registry({"worker": False, "allowStudio": False, "mode": "ask", "instruction": "只看"}).keys())
+            self.assertTrue(expected_ro_tools.issubset(rt_tools.READS))
+            expected_rw_tools = set(rt_tools.registry({"worker": False, "allowStudio": False, "mode": "agent", "instruction": "创建"}).keys())
+            self.assertIn("model.create", expected_rw_tools)
+            self.assertFalse(any(t.startswith("scene.") for t in expected_rw_tools))
 
-            async def _verify_protocol(proto: str) -> None:
-                seen_tools: list[set[str]] = []
-                ex = LocalToolExecutor(project_id="p1", project_root=Path(td), studio_bridge=bridge, allow_studio=True)
+            # Verify all 4 protocols deliver exact runtime tool manifest on step 1,
+            # execute skills.search observe call, receive its result on step 2, and finish cleanly.
+            async def _verify_protocol(proto: str, prov_id: str, model_id: str, mode: str, expected_tools: set[str]) -> None:
+                sess = db.create_session("p1", f"proto-{proto}-{mode}")
+                seen_payloads: list[dict[str, Any]] = []
+                step = {"n": 0}
 
-                def _record_and_expand(tools_arg: list[dict[str, Any]] | None) -> None:
-                    seen_tools.append({t["name"] for t in (tools_arg or [])})
+                def _next_json(raw_prompt: str) -> str:
+                    payload = json.loads(raw_prompt.split("\n", 1)[1]) if "\n" in raw_prompt else json.loads(raw_prompt)
+                    seen_payloads.append(payload)
+                    step["n"] += 1
+                    if step["n"] == 1:
+                        return json.dumps({"kind": "observe", "tool": "skills.search", "args": {"query": "lighting"}})
+                    return json.dumps({"kind": "finish", "message": f"{proto} ok"})
 
                 if proto == "gemini":
-                    step = {"n": 0}
-
-                    async def _gen(*, tools=None, **_kw):
-                        _record_and_expand(tools)
-                        step["n"] += 1
-                        if step["n"] == 1:
-                            return {
-                                "candidates": [
-                                    {
-                                        "content": {
-                                            "role": "model",
-                                            "parts": [{"functionCall": {"name": "discover_capabilities", "args": {"request_tools": ["map_editor_action"]}}}],
-                                        }
-                                    }
-                                ]
-                            }
-                        return {"candidates": [{"content": {"role": "model", "parts": [{"text": "ok"}]}}]}
-
-                    with patch("gas.agent.orchestrator.GeminiAPIAdapter.generate", new=AsyncMock(side_effect=_gen)):
-                        await orch._run_gemini_loop(
-                            api_keys=["k"], model="gemini-2.5-pro", base_url="http://x",
-                            history=[], enriched_prompt="hi", attached_images=[],
-                            executor=ex, tool_events=[], emit=_noop_emit, read_only=False,
-                            system_prompt="sys", workflow_domain="gameplay_system",
-                        )
+                    async def _gen(*, contents=None, **_kw):
+                        txt = contents[0]["parts"][-1]["text"]
+                        return {"candidates": [{"content": {"role": "model", "parts": [{"text": _next_json(txt)}]}}]}
+                    ctx_mgr = patch.object(mdl.GeminiAPIAdapter, "generate", new=AsyncMock(side_effect=_gen))
                 elif proto == "openai":
-                    step = {"n": 0}
-
-                    async def _chat(*, tools=None, **_kw):
-                        _record_and_expand(tools)
-                        step["n"] += 1
-                        if step["n"] == 1:
-                            return {
-                                "choices": [
-                                    {
-                                        "message": {
-                                            "content": "",
-                                            "tool_calls": [
-                                                {"id": "c1", "function": {"name": "discover_capabilities", "arguments": json.dumps({"request_tools": ["map_editor_action"]})}}
-                                            ],
-                                        }
-                                    }
-                                ]
-                            }
-                        return {"choices": [{"message": {"content": "ok"}}]}
-
-                    with patch("gas.agent.orchestrator.OpenAICompatAdapter.chat", new=AsyncMock(side_effect=_chat)):
-                        await orch._run_openai_loop(
-                            api_key="k", base_url="http://x", model="gpt-5",
-                            history=[], enriched_prompt="hi", attached_images=[],
-                            executor=ex, tool_events=[], emit=_noop_emit, read_only=False,
-                            system_prompt="sys", workflow_domain="gameplay_system",
-                        )
+                    async def _chat(*, messages=None, **_kw):
+                        txt = messages[-1]["content"]
+                        return {"choices": [{"message": {"content": _next_json(txt)}}]}
+                    ctx_mgr = patch.object(mdl.OpenAICompatAdapter, "chat", new=AsyncMock(side_effect=_chat))
                 elif proto == "responses":
-                    step = {"n": 0}
+                    async def _resp(*, input_items=None, **_kw):
+                        txt = input_items[-1]["content"][-1]["text"]
+                        return {"output": [{"type": "message", "content": [{"type": "output_text", "text": _next_json(txt)}]}]}
+                    ctx_mgr = patch.object(mdl.OpenAIResponsesAdapter, "respond", new=AsyncMock(side_effect=_resp))
+                else:
+                    async def _msg(*, messages=None, **_kw):
+                        txt = messages[-1]["content"][-1]["text"]
+                        return {"model": model_id, "content": [{"type": "text", "text": _next_json(txt)}]}
+                    ctx_mgr = patch.object(mdl.AnthropicAPIAdapter, "messages", new=AsyncMock(side_effect=_msg))
 
-                    async def _resp(*, tools=None, **_kw):
-                        _record_and_expand(tools)
-                        step["n"] += 1
-                        if step["n"] == 1:
-                            return {
-                                "output": [
-                                    {"type": "function_call", "call_id": "r1", "name": "discover_capabilities", "arguments": json.dumps({"request_tools": ["map_editor_action"]})}
-                                ]
-                            }
-                        return {"output": [{"type": "message", "content": [{"type": "output_text", "text": "ok"}]}]}
+                with ctx_mgr:
+                    res = await orch.run_turn(
+                        session_id=sess["id"],
+                        user_text="只读检查灯光知识" if mode == "ask" else "查询灯光知识并总结",
+                        mode=mode,
+                        provider_override=prov_id,
+                        model_override=model_id,
+                        request_id=f"req_{proto}_{mode}",
+                        allow_studio=False,
+                    )
+                self.assertTrue(res["ok"], f"{proto}/{mode} failed: {res}")
+                self.assertEqual(len(seen_payloads), 2, f"{proto}/{mode} expected 2 steps")
+                self.assertEqual(set(seen_payloads[0]["tools"].keys()), expected_tools, f"{proto}/{mode} step 1 tool manifest mismatch")
+                self.assertEqual(seen_payloads[1]["results"][0]["tool"], "skills.search")
+                self.assertTrue(seen_payloads[1]["results"][0]["ok"])
 
-                    with patch("gas.agent.orchestrator.OpenAIResponsesAdapter.respond", new=AsyncMock(side_effect=_resp)):
-                        await orch._run_openai_responses_loop(
-                            api_key="k", base_url="http://x", model="gpt-5",
-                            history=[], enriched_prompt="hi", attached_images=[],
-                            executor=ex, tool_events=[], emit=_noop_emit, read_only=False,
-                            system_prompt="sys", workflow_domain="gameplay_system",
-                        )
-                elif proto == "anthropic":
-                    step = {"n": 0}
-
-                    async def _msg(*, tools=None, **_kw):
-                        _record_and_expand(tools)
-                        step["n"] += 1
-                        if step["n"] == 1:
-                            return {
-                                "content": [
-                                    {"type": "tool_use", "id": "a1", "name": "discover_capabilities", "input": {"request_tools": ["map_editor_action"]}}
-                                ]
-                            }
-                        return {"content": [{"type": "text", "text": "ok"}]}
-
-                    with patch("gas.agent.orchestrator.AnthropicAPIAdapter.messages", new=AsyncMock(side_effect=_msg)):
-                        await orch._run_anthropic_loop(
-                            api_key="k", base_url="http://x", model="claude",
-                            history=[], enriched_prompt="hi", attached_images=[],
-                            executor=ex, tool_events=[], emit=_noop_emit, read_only=False,
-                            system_prompt="sys", workflow_domain="gameplay_system",
-                        )
-
-                self.assertEqual(len(seen_tools), 2, f"{proto} expected 2 steps")
-                self.assertEqual(seen_tools[0], expected_step1, f"{proto} step 1 mismatch")
-                self.assertIn("map_editor_action", seen_tools[1], f"{proto} step 2 missing expanded map_editor_action")
-
-            for p in ("gemini", "openai", "responses", "anthropic"):
-                asyncio.run(_verify_protocol(p))
+            for proto, prov_id, model_id in (
+                ("gemini", "gemini_api", "gemini-2.5-pro"),
+                ("openai", "openai_compat", "gpt-5"),
+                ("responses", "custom:resp1", "gpt-5"),
+                ("anthropic", "custom:ant1", "claude"),
+            ):
+                asyncio.run(_verify_protocol(proto, prov_id, model_id, "ask", expected_ro_tools))
+                asyncio.run(_verify_protocol(proto, prov_id, model_id, "agent", expected_rw_tools))
 
     def test_n01_n04_readonly_discovery_denies_writes_and_http_query_params(self) -> None:
         with tempfile.TemporaryDirectory() as td:

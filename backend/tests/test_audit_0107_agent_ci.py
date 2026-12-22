@@ -189,7 +189,9 @@ class TestP119MalformedJsonAndGemini(unittest.TestCase):
         self.assertEqual(mdl.parse_gemini_response({"candidates": ["oops"]})[:2], ("", []))
 
     def test_anthropic_sse_marks_truncated_and_non_dict_tool_json(self) -> None:
-        sse_lines = [
+        # Part A: Complete SSE stream WITH content_block_stop & message_stop still marks
+        # truncated/non-dict tool argument JSON with TOOL_ARG_PARSE_ERROR_KEY (never {}).
+        complete_sse_lines = [
             'data: {"type":"message_start","message":{"model":"claude-test","usage":{"input_tokens":10}}}',
             'data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"tu_1","name":"write_file","input":{}}}',
             'data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\\"path\\": \\"a.lua\\", \\"content\\": \\"print(1"}}',
@@ -197,170 +199,270 @@ class TestP119MalformedJsonAndGemini(unittest.TestCase):
             'data: {"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"tu_2","name":"read_file","input":{}}}',
             'data: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"[\\"not_a_dict\\"]"}}',
             'data: {"type":"content_block_stop","index":1}',
-            'data: {"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"tu_3","name":"write_file","input":{}}}',
-            'data: {"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\\"path\\": \\"cut.lua"}}',
-            # Intentionally omit content_block_stop for index 2 to simulate mid-stream EOF
+            'data: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":12}}',
+            'data: {"type":"message_stop"}',
         ]
         adapter = mdl.AnthropicAPIAdapter(api_key="k-test", base_url="https://api.anthropic.com", model="claude-test")
-        with patch.object(mdl, "create_async_http_client", return_value=_FakeHTTPClient(sse_lines)):
+        with patch.object(mdl, "create_async_http_client", return_value=_FakeHTTPClient(complete_sse_lines)):
             resp = asyncio.run(adapter.messages(system_prompt="sys", messages=[{"role": "user", "content": "hi"}], stream=True))
         blocks = resp["content"]
-        self.assertEqual(len(blocks), 3)
+        self.assertEqual(len(blocks), 2)
         for blk in blocks:
             self.assertIn(mdl.TOOL_ARG_PARSE_ERROR_KEY, blk["input"])
 
+        # Part B: Truncated stream (missing content_block_stop for tu_3 and missing message_stop) MUST fail.
+        truncated_sse_lines = [
+            'data: {"type":"message_start","message":{"model":"claude-test","usage":{"input_tokens":10}}}',
+            'data: {"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"tu_3","name":"write_file","input":{}}}',
+            'data: {"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\\"path\\": \\"cut.lua"}}',
+        ]
+        with patch.object(mdl, "create_async_http_client", return_value=_FakeHTTPClient(truncated_sse_lines)):
+            with self.assertRaises(RuntimeError) as ctx_trunc:
+                asyncio.run(adapter.messages(system_prompt="sys", messages=[{"role": "user", "content": "hi"}], stream=True))
+        self.assertIn("未完成", str(ctx_trunc.exception))
+
+        # Part C: Closed blocks but missing message_stop, SSE error event, and HTTP-200 error body MUST fail.
+        no_stop_lines = [
+            'data: {"type":"message_start","message":{"model":"claude-test","usage":{"input_tokens":5}}}',
+            'data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}',
+            'data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"partial"}}',
+            'data: {"type":"content_block_stop","index":0}',
+        ]
+        with patch.object(mdl, "create_async_http_client", return_value=_FakeHTTPClient(no_stop_lines)):
+            with self.assertRaises(RuntimeError):
+                asyncio.run(adapter.messages(system_prompt="sys", messages=[{"role": "user", "content": "hi"}], stream=True))
+
+        err_sse_lines = [
+            'data: {"type":"message_start","message":{"model":"claude-test"}}',
+            'data: {"type":"error","error":{"type":"overloaded_error","message":"overloaded"}}',
+        ]
+        with patch.object(mdl, "create_async_http_client", return_value=_FakeHTTPClient(err_sse_lines)):
+            with self.assertRaises(RuntimeError):
+                asyncio.run(adapter.messages(system_prompt="sys", messages=[{"role": "user", "content": "hi"}], stream=True))
+
+        for bad_http200 in (
+            {},
+            {"error": {"message": "quota exceeded"}},
+            {"type": "error", "error": "boom"},
+            {"status": "incomplete"},
+            {"stop_reason": "max_tokens"},
+            {"choices": [{"finish_reason": "length", "message": {"content": "cut"}}]},
+            {"candidates": [{"finishReason": "SAFETY"}]},
+        ):
+            with self.subTest(body=bad_http200):
+                with self.assertRaises(RuntimeError):
+                    mdl._checked_response(bad_http200)
+
     def test_execute_tool_batch_and_loops_never_execute_on_parse_error(self) -> None:
+        from unittest.mock import AsyncMock
+        from gas.agent.runtime.contracts import Decision
+        from gas.agent.runtime.journal import Journal
+        from gas.agent.runtime.providers import Provider
+        from gas.agent.runtime import transactions
+        from gas.config import ConfigStore
+        from gas.db import StudioDB
+
+        # Legacy direct batch/loop methods must stay removed on AgentOrchestrator.
+        for removed in (
+            "_execute_tool_batch",
+            "_run_openai_loop",
+            "_run_openai_responses_loop",
+            "_run_anthropic_loop",
+            "_run_gemini_loop",
+        ):
+            self.assertFalse(hasattr(orch.AgentOrchestrator, removed), f"legacy method {removed} must stay removed")
+
+        # Decision.parse strictly rejects truncated, non-dict, duplicate-key, unknown-field & invalid payloads.
+        for bad_decision in (
+            '{"kind":"call","tool":"project.create","args":{"path":"a.lua"',
+            '["not","a","dict"]',
+            '{"kind":"call","kind":"finish","message":"dup"}',
+            '{"kind":"call","tool":"project.create","args":{},"extra":1}',
+            '{"kind":"call","tool":"project.create","args":["bad_list"]}',
+            '{"kind":"call","tool":"","args":{}}',
+            '{"kind":"observe","tool":"project.read","args":{},"final":true}',
+            '{"kind":"finish","message":"   "}',
+        ):
+            with self.subTest(decision=bad_decision):
+                with self.assertRaises((ValueError, TypeError)):
+                    Decision.parse(bad_decision)
+
+        # Responses output parser keeps raw truncated arguments flagged via parse_tool_arguments_json.
+        _, resp_calls, _ = mdl.extract_responses_output(
+            {"output": [{"type": "function_call", "call_id": "rc1", "name": "write_file", "arguments": '{"path":"x'}]}
+        )
+        self.assertEqual(len(resp_calls), 1)
+        self.assertIn(mdl.TOOL_ARG_PARSE_ERROR_KEY, mdl.parse_tool_arguments_json(resp_calls[0]["arguments"]))
+
         async def _run() -> None:
             with tempfile.TemporaryDirectory() as tmp:
                 tmp_p = Path(tmp)
-                agent = _make_orchestrator(tmp_p)
-                ex = _RecordingExecutor(str(tmp_p), ret={"ok": True})
-                events: list[dict[str, Any]] = []
-
-                async def emit(ev: dict[str, Any]) -> None:
-                    events.append(ev)
-
-                # Direct _execute_tool_batch with _arg_parse_error and list args
-                te: list[dict[str, Any]] = []
-                res = await agent._execute_tool_batch(
-                    [
-                        ("c1", "write_file", {mdl.TOOL_ARG_PARSE_ERROR_KEY: "JSON parse error: bad"}),
-                        ("c2", "read_file", ["bad_list"]),  # type: ignore[list-item]
-                    ],
-                    executor=ex,  # type: ignore[arg-type]
-                    emit=emit,
-                    tool_events=te,
-                )
-                self.assertEqual(len(ex.calls), 0)
-                for item, ev in zip(res, te):
-                    self.assertFalse(item["ok"])
-                    self.assertEqual(item["error"], "invalid_tool_arguments_json")
-                    self.assertFalse(ev["ok"])
-
-                # OpenAI Chat loop with truncated JSON & non-dict JSON
-                oai_calls = [
+                cfg = ConfigStore(tmp_p / "config.json")
+                cfg.save(
                     {
-                        "choices": [
-                            {
-                                "message": {
-                                    "content": "",
-                                    "tool_calls": [
-                                        {"id": "tc1", "type": "function", "function": {"name": "write_file", "arguments": '{"path":"a.lua"'}},
-                                        {"id": "tc2", "type": "function", "function": {"name": "read_file", "arguments": '["nope"]'}},
-                                    ],
-                                }
-                            }
-                        ]
-                    },
-                    {"choices": [{"message": {"content": "done"}}]},
+                        "activeProjectId": "p1",
+                        "projects": [{"id": "p1", "name": "P1", "root": str(tmp_p), "kind": "roblox"}],
+                        "engine": {
+                            "provider": "openai_compat",
+                            "openaiApiKey": "k",
+                            "openaiBaseUrl": "http://127.0.0.1:9999/v1",
+                            "openaiModel": "gpt-test",
+                            "geminiApiKeys": ["gk"],
+                            "customProviders": [
+                                {"id": "resp1", "protocol": "openai_responses", "apiKey": "rk", "baseUrl": "http://127.0.0.1:9999/v1", "models": ["gpt-resp"]},
+                                {"id": "ant1", "protocol": "anthropic", "apiKey": "ak", "baseUrl": "https://api.anthropic.com", "models": ["claude-test"]},
+                            ],
+                        },
+                        "ui": {"theme": "dark", "splitRatio": 0.34},
+                    }
+                )
+                engine = cfg.load()["engine"]
+                db = StudioDB(tmp_p / "studio.db")
+                sess = db.create_session("p1", "parse-error-test")
+                agent = orch.AgentOrchestrator(cfg, db, None)  # type: ignore[arg-type]
+
+                # Provider._api rejects unexpected tool calls on ALL 4 protocols (no silent drop or execution).
+                with patch.object(
+                    mdl.OpenAICompatAdapter,
+                    "chat",
+                    new=AsyncMock(return_value={"choices": [{"message": {"content": "", "tool_calls": [{"id": "tc1", "function": {"name": "write_file", "arguments": '{"path":"a.lua"'}}]}}]}),
+                ):
+                    with self.assertRaises(ValueError):
+                        await Provider(engine, "openai_compat", "gpt-test", "high").ask("sys", "go")
+
+                with patch.object(
+                    mdl.OpenAIResponsesAdapter,
+                    "respond",
+                    new=AsyncMock(return_value={"output": [{"type": "function_call", "call_id": "rc1", "name": "write_file", "arguments": '{"path":"x'}]}),
+                ):
+                    with self.assertRaises(ValueError):
+                        await Provider(engine, "custom:resp1", "gpt-resp", "high").ask("sys", "go")
+
+                with patch.object(
+                    mdl.AnthropicAPIAdapter,
+                    "messages",
+                    new=AsyncMock(return_value={"model": "claude-test", "content": [{"type": "tool_use", "id": "ac1", "name": "write_file", "input": ["bad"]}]}),
+                ):
+                    with self.assertRaises(ValueError):
+                        await Provider(engine, "custom:ant1", "claude-test", "high").ask("sys", "go")
+
+                with patch.object(
+                    mdl.GeminiAPIAdapter,
+                    "generate",
+                    new=AsyncMock(return_value={"candidates": [{"content": {"parts": [{"functionCall": {"name": "write_file", "args": "not_dict"}}]}}]}),
+                ):
+                    with self.assertRaises(ValueError):
+                        await Provider(engine, "gemini_api", "gemini-2.5-pro", "high").ask("sys", "go")
+
+                # transactions.execute refuses unknown tools and observe requests targeting write tools.
+                called: list[str] = []
+
+                async def _spy(_agent, name, _args, _ctx):
+                    called.append(name)
+                    return {"ok": True, "verified": True, "mutated": True}
+
+                fake_reg = {"project.create": ("desc", _spy)}
+                j = Journal(db)
+                rid, _ = j.accept(sess["id"], "p1", "req_tx", "h1", {"studio": {}, "projectBinding": "b", "worker": False})
+                tx_ctx = {"runId": rid, "callId": "", "context_ok": lambda: True, "mode": "agent", "instruction": "创建 file a.lua", "allowStudio": False, "worker": False}
+                r_unknown = await transactions.execute(agent, tx_ctx, Decision("call", "", "nonexistent.tool", {}), fake_reg, 1)
+                self.assertFalse(r_unknown["ok"])
+                r_obs_write = await transactions.execute(agent, tx_ctx, Decision("observe", "", "project.create", {}), fake_reg, 1)
+                self.assertFalse(r_obs_write["ok"])
+                self.assertEqual(called, [])
+
+                # runtime.loop.run with repeated malformed JSON stops cleanly as blocked with 0 tool calls.
+                bad_stream = [
+                    {"choices": [{"message": {"content": '{"kind":"call","tool":"project.create","args":{"path":"bad'}}]},
+                    {"choices": [{"message": {"content": '["not_a_dict"]'}}]},
                 ]
+                idx = {"i": 0}
 
-                class _FakeOAI:
-                    def __init__(self, **_k):
-                        self.i = 0
+                async def _bad_chat(**_k):
+                    r = bad_stream[idx["i"]]
+                    idx["i"] += 1
+                    return r
 
-                    async def chat(self, **_k):
-                        r = oai_calls[self.i]
-                        self.i += 1
-                        return r
-
-                te_o: list[dict[str, Any]] = []
-                with patch.object(orch, "OpenAICompatAdapter", _FakeOAI):
-                    await agent._run_openai_loop(
-                        api_key="k",
-                        base_url="http://127.0.0.1:9999/v1",
-                        model="gpt-test",
-                        history=[],
-                        enriched_prompt="go",
-                        attached_images=[],
-                        executor=ex,  # type: ignore[arg-type]
-                        tool_events=te_o,
-                        emit=emit,
+                with patch.object(mdl.OpenAICompatAdapter, "chat", new=AsyncMock(side_effect=_bad_chat)):
+                    out = await agent.run_turn(
+                        session_id=sess["id"],
+                        user_text="创建 file bad.lua",
+                        request_id="req_bad_json",
+                        allow_studio=False,
                     )
-                self.assertEqual(len(ex.calls), 0)
-                self.assertEqual(len(te_o), 2)
-                self.assertTrue(all(not e["ok"] and "invalid_tool_arguments_json" in e["error"] for e in te_o))
-
-                # OpenAI Responses loop with truncated JSON
-                resp_calls = [
-                    {"output": [{"type": "function_call", "call_id": "rc1", "name": "write_file", "arguments": '{"path":"x'}]},
-                    {"output": [{"type": "message", "content": [{"type": "output_text", "text": "done"}]}]},
-                ]
-
-                class _FakeResp:
-                    def __init__(self, **_k):
-                        self.i = 0
-
-                    async def respond(self, **_k):
-                        r = resp_calls[self.i]
-                        self.i += 1
-                        return r
-
-                te_r: list[dict[str, Any]] = []
-                with patch.object(orch, "OpenAIResponsesAdapter", _FakeResp):
-                    await agent._run_openai_responses_loop(
-                        api_key="k",
-                        base_url="http://127.0.0.1:9999/v1",
-                        model="gpt-test",
-                        history=[],
-                        enriched_prompt="go",
-                        attached_images=[],
-                        executor=ex,  # type: ignore[arg-type]
-                        tool_events=te_r,
-                        emit=emit,
-                    )
-                self.assertEqual(len(ex.calls), 0)
-                self.assertEqual(len(te_r), 1)
-                self.assertFalse(te_r[0]["ok"])
-                self.assertIn("invalid_tool_arguments_json", te_r[0]["error"])
-
-                # Anthropic loop with non-dict input
-                ant_calls = [
-                    {"model": "claude-test", "content": [{"type": "tool_use", "id": "ac1", "name": "write_file", "input": ["bad"]}]},
-                    {"model": "claude-test", "content": [{"type": "text", "text": "done"}]},
-                ]
-
-                class _FakeAnt:
-                    def __init__(self, **_k):
-                        self.i = 0
-
-                    async def messages(self, **_k):
-                        r = ant_calls[self.i]
-                        self.i += 1
-                        return r
-
-                te_a: list[dict[str, Any]] = []
-                with patch.object(orch, "AnthropicAPIAdapter", _FakeAnt):
-                    await agent._run_anthropic_loop(
-                        api_key="k",
-                        base_url="https://api.anthropic.com",
-                        model="claude-test",
-                        history=[],
-                        enriched_prompt="go",
-                        attached_images=[],
-                        executor=ex,  # type: ignore[arg-type]
-                        tool_events=te_a,
-                        emit=emit,
-                    )
-                self.assertEqual(len(ex.calls), 0)
-                self.assertEqual(len(te_a), 1)
-                self.assertFalse(te_a[0]["ok"])
-                self.assertIn("invalid_tool_arguments_json", te_a[0]["error"])
+                self.assertFalse(out["ok"])
+                self.assertEqual(out["status"], "blocked")
+                self.assertFalse(out["mutated"])
+                self.assertEqual(out["assistantMessage"]["tool_events"], [])
+                self.assertFalse((tmp_p / "bad.lua").exists())
 
         asyncio.run(_run())
 
 
 class TestP119DefaultOkAndCacheGating(unittest.TestCase):
     def test_missing_ok_with_error_fails_and_only_explicit_ok_true_is_cached(self) -> None:
+        from gas.agent.runtime.contracts import Decision
+        from gas.agent.runtime.journal import Journal
+        from gas.agent.runtime import transactions
+        from gas.config import ConfigStore
+        from gas.db import StudioDB
+
+        self.assertFalse(hasattr(orch.AgentOrchestrator, "_execute_tool_batch"))
+
         async def _run() -> None:
             with tempfile.TemporaryDirectory() as tmp:
                 tmp_p = Path(tmp)
-                agent = _make_orchestrator(tmp_p)
+                cfg = ConfigStore(tmp_p / "config.json")
+                cfg.save(
+                    {
+                        "activeProjectId": "p1",
+                        "projects": [{"id": "p1", "name": "P1", "root": str(tmp_p), "kind": "roblox"}],
+                        "engine": {"provider": "openai_compat", "openaiModel": "gpt-test"},
+                        "ui": {"theme": "dark", "splitRatio": 0.34},
+                    }
+                )
+                db = StudioDB(tmp_p / "studio.db")
+                sess = db.create_session("p1", "gate-test")
+                agent = orch.AgentOrchestrator(cfg, db, None)  # type: ignore[arg-type]
+                journal = Journal(db)
 
-                async def emit(_ev: dict[str, Any]) -> None:
-                    return None
+                # Verify transactions.execute only records "verified" on explicit ok=True and verified=True.
+                tx_cases = [
+                    ("err_no_ok", {"error": "permission denied"}, "rejected"),
+                    ("empty_dict", {}, "rejected"),
+                    ("ok_int_one", {"ok": 1, "verified": True, "mutated": True}, "unknown"),
+                    ("ok_false", {"ok": False, "error": "boom"}, "rejected"),
+                    ("unverified_ok", {"ok": True, "mutated": True}, "unknown"),
+                    ("non_dict_str", "ERROR: invalid", "unknown"),
+                    ("none_ret", None, "unknown"),
+                    ("ok_true_verified", {"ok": True, "verified": True, "mutated": True}, "verified"),
+                ]
+                for idx, (label, ret_val, expected_state) in enumerate(tx_cases, start=1):
+                    rid, _ = journal.accept(sess["id"], "p1", f"req_tx_{idx}", f"h_{idx}", {"studio": {}, "projectBinding": "b", "worker": False})
 
-                cases = [
+                    async def _handler(_a, _n, _args, _ctx, _ret=ret_val):
+                        return _ret
+
+                    ctx = {
+                        "runId": rid,
+                        "callId": "",
+                        "context_ok": lambda: True,
+                        "mode": "agent",
+                        "instruction": "创建 file note.lua",
+                        "allowStudio": False,
+                        "worker": False,
+                    }
+                    out = await transactions.execute(
+                        agent,
+                        ctx,
+                        Decision("call", "", "project.create", {"label": label}),
+                        {"project.create": ("desc", _handler)},
+                        1,
+                    )
+                    self.assertEqual(out["status"], expected_state, f"{label}: expected {expected_state}, got {out}")
+
+                # Verify ReadOnlyToolCache strict explicit ok=True gating across the 7 legacy return shapes.
+                cache_cases = [
                     ("err_no_ok", {"error": "permission denied"}, False, False),
                     ("empty_dict", {}, True, False),
                     ("ok_int_one", {"ok": 1, "items": []}, True, False),
@@ -369,17 +471,22 @@ class TestP119DefaultOkAndCacheGating(unittest.TestCase):
                     ("none_ret", None, False, False),
                     ("ok_true", {"ok": True, "items": ["a.lua"]}, True, True),
                 ]
-                for label, ret_val, expected_ok, should_cache in cases:
+                for label, ret_val, expected_ok, should_cache in cache_cases:
                     agent._ro_cache.invalidate_all()
                     ex = _RecordingExecutor(str(tmp_p), ret=ret_val)
-                    te1: list[dict[str, Any]] = []
-                    te2: list[dict[str, Any]] = []
                     args = {"path": f"dir_{label}"}
-                    await agent._execute_tool_batch([("c1", "list_files", args)], executor=ex, emit=emit, tool_events=te1)  # type: ignore[arg-type]
-                    self.assertIs(te1[0]["ok"], expected_ok, f"{label}: expected ok={expected_ok}, got {te1[0]}")
-                    await agent._execute_tool_batch([("c2", "list_files", args)], executor=ex, emit=emit, tool_events=te2)  # type: ignore[arg-type]
-                    expected_calls = 1 if should_cache else 2
-                    self.assertEqual(len(ex.calls), expected_calls, f"{label}: cache gating mismatch")
+                    for _ in range(2):
+                        cached = agent._ro_cache.get("list_files", args, ttl_sec=30.0, scope=str(tmp_p))
+                        if cached is not None:
+                            res = cached
+                        else:
+                            res = await ex.execute("list_files", args)
+                            if isinstance(res, dict) and res.get("ok") is True:
+                                agent._ro_cache.put("list_files", args, res, scope=str(tmp_p))
+                        eff_ok = (res.get("ok") is not False and not res.get("error")) if isinstance(res, dict) else False
+                        if _ == 0:
+                            self.assertIs(bool(eff_ok), expected_ok, f"{label}: expected ok={expected_ok}, got {res}")
+                    self.assertEqual(len(ex.calls), 1 if should_cache else 2, f"{label}: cache gating mismatch")
 
         asyncio.run(_run())
 

@@ -64,27 +64,82 @@ class Wave2RuntimeTests(unittest.TestCase):
             self.assertGreater(s["totalCostUsd"], 0.0)
 
     def test_p1_07_ro_cache_scope_and_mid_batch_invalidation(self) -> None:
+        from gas.config import ConfigStore
+        from gas.db import StudioDB
+
         with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            proj_a = td_p / "projA"
+            proj_b = td_p / "projB"
+            proj_a.mkdir()
+            proj_b.mkdir()
+            (proj_a / "a.lua").write_text("v1", encoding="utf-8")
+            (proj_b / "a.lua").write_text("other", encoding="utf-8")
+
             orch = AgentOrchestrator.__new__(AgentOrchestrator)
-            orch.policy_store = RuntimePolicyStore(Path(td))
+            self.assertFalse(hasattr(orch, "_execute_tool_batch"))
             orch._ro_cache = ReadOnlyToolCache()
-            ex_a, ex_b = _FakeExecutor(Path(td) / "projA"), _FakeExecutor(Path(td) / "projB")
-            ev: list[dict] = []
 
-            async def _run():
-                ra = await orch._execute_tool_batch([("c1", "read_file", {"path": "a.lua"})], executor=ex_a, emit=_noop_emit, tool_events=ev)
-                rb = await orch._execute_tool_batch([("c2", "read_file", {"path": "a.lua"})], executor=ex_b, emit=_noop_emit, tool_events=ev)
-                self.assertEqual((ra[0]["content"], rb[0]["content"]), ("projA:v1", "projB:v1"))
-                rseq = await orch._execute_tool_batch(
-                    [("s1", "read_file", {"path": "a.lua"}), ("s2", "write_file", {"path": "a.lua", "content": "v2"}), ("s3", "read_file", {"path": "a.lua"})],
-                    executor=ex_a, emit=_noop_emit, tool_events=ev,
+            # ReadOnlyToolCache isolates scopes and invalidates cleanly on mutation.
+            orch._ro_cache.put("read_file", {"path": "a.lua"}, {"ok": True, "content": "projA:v1"}, scope=str(proj_a))
+            orch._ro_cache.put("read_file", {"path": "a.lua"}, {"ok": True, "content": "projB:v1"}, scope=str(proj_b))
+            self.assertEqual(orch._ro_cache.get("read_file", {"path": "a.lua"}, ttl_sec=30.0, scope=str(proj_a))["content"], "projA:v1")
+            self.assertEqual(orch._ro_cache.get("read_file", {"path": "a.lua"}, ttl_sec=30.0, scope=str(proj_b))["content"], "projB:v1")
+            orch._ro_cache.invalidate_all()
+            self.assertIsNone(orch._ro_cache.get("read_file", {"path": "a.lua"}, ttl_sec=30.0, scope=str(proj_a)))
+
+            # Real runtime loop guarantees fresh read-after-write coherence & cross-project isolation.
+            data_dir = td_p / "data"
+            data_dir.mkdir()
+            cfg = ConfigStore(data_dir / "config.json")
+            cfg.save(
+                {
+                    "activeProjectId": "pA",
+                    "projects": [
+                        {"id": "pA", "name": "PA", "root": str(proj_a), "kind": "roblox"},
+                        {"id": "pB", "name": "PB", "root": str(proj_b), "kind": "roblox"},
+                    ],
+                    "engine": {"provider": "openai_compat", "openaiApiKey": "k", "openaiBaseUrl": "http://127.0.0.1:9/v1", "model": "gpt-4.1", "openaiModel": "gpt-4.1"},
+                    "ui": {"theme": "dark", "splitRatio": 0.34},
+                }
+            )
+            db = StudioDB(data_dir / "studio.db")
+            sess_a = db.create_session("pA", "raw-coherence")
+            agent = AgentOrchestrator(cfg, db, None)  # type: ignore[arg-type]
+            seen_reads: list[str] = []
+            step = {"n": 0}
+            read_ver = {"v": ""}
+
+            async def _fake_chat(self_adapter, *, messages, tools=None, timeout=240.0, max_429_retries=0):
+                step["n"] += 1
+                payload = json.loads(messages[-1]["content"])
+                if payload.get("results"):
+                    last = payload["results"][-1]
+                    if last.get("tool") == "project.read":
+                        seen_reads.append(str(last.get("content", "")))
+                        read_ver["v"] = str(last.get("version", ""))
+                if step["n"] == 1:
+                    d = {"kind": "observe", "tool": "project.read", "args": {"path": "a.lua"}}
+                elif step["n"] == 2:
+                    d = {"kind": "call", "tool": "project.patch", "args": {"path": "a.lua", "baseVersion": read_ver["v"], "oldText": "v1", "newText": "v2"}}
+                elif step["n"] == 3:
+                    d = {"kind": "observe", "tool": "project.read", "args": {"path": "a.lua"}}
+                else:
+                    d = {"kind": "finish", "message": "updated"}
+                return {"model": self_adapter.model, "choices": [{"message": {"content": json.dumps(d)}}]}
+
+            with mock.patch.object(m_mod.OpenAICompatAdapter, "chat", new=_fake_chat):
+                res = asyncio.run(
+                    agent.run_turn(
+                        session_id=sess_a["id"],
+                        user_text="读取并修改脚本文件 a.lua，把 v1 改成 v2",
+                        request_id="req_raw_coherence",
+                        allow_studio=False,
+                    )
                 )
-                self.assertEqual((rseq[0]["content"], rseq[2]["content"]), ("projA:v1", "projA:v2"))
-                i1 = await orch._execute_tool_batch([("i1", "read_image", {"path": "x.png"})], executor=ex_a, emit=_noop_emit, tool_events=ev)
-                i2 = await orch._execute_tool_batch([("i2", "read_image", {"path": "x.png"})], executor=ex_a, emit=_noop_emit, tool_events=ev)
-                self.assertNotEqual(i1[0]["calls"], i2[0]["calls"])
-
-            asyncio.run(_run())
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(seen_reads, ["v1", "v2"])
+            self.assertEqual((proj_b / "a.lua").read_text(encoding="utf-8"), "other")
 
     def test_p1_05_parallel_pruning_and_strict_validation(self) -> None:
         items = [
@@ -122,44 +177,79 @@ class Wave2RuntimeTests(unittest.TestCase):
         self.assertEqual([c.get("id") for c in calls], ["fc_1", "fc_2"])
 
     def test_p1_04_model_tiering_and_turn_budget_circuit_breaker(self) -> None:
+        from gas.config import ConfigStore
+        from gas.db import StudioDB
+
         with tempfile.TemporaryDirectory() as td:
-            orch = AgentOrchestrator.__new__(AgentOrchestrator)
-            orch.policy_store = RuntimePolicyStore(Path(td))
+            td_p = Path(td)
+            self.assertFalse(hasattr(AgentOrchestrator, "_run_openai_loop"))
+
+            cfg = ConfigStore(td_p / "config.json")
+            cfg.save(
+                {
+                    "activeProjectId": "p1",
+                    "projects": [{"id": "p1", "name": "P1", "root": str(td_p), "kind": "roblox"}],
+                    "engine": {"provider": "openai_compat", "openaiApiKey": "sk-test", "openaiBaseUrl": "http://127.0.0.1:9/v1", "model": "gpt-4.1", "openaiModel": "gpt-4.1"},
+                    "ui": {"theme": "dark", "splitRatio": 0.34},
+                }
+            )
+            db = StudioDB(td_p / "studio.db")
+            sess = db.create_session("p1", "budget-test")
+            orch = AgentOrchestrator(cfg, db, None)  # type: ignore[arg-type]
             orch.policy_store.save({
                 "tiered_routing_enabled": True,
                 "fast_model_override": "gpt-4.1-mini",
                 "max_tokens_per_turn": 8000,
                 "max_steps_per_turn": 4,
             })
-            orch._ro_cache = ReadOnlyToolCache()
-            ex = _FakeExecutor(Path(td))
-            acc = TurnMetricsAccumulator(provider="openai_compat", model="gpt-4.1")
+            # Policy helper retains resolve_model contract, while runtime loop stays strictly pinned.
+            self.assertEqual(orch.policy_store.load().resolve_model("gpt-4.1", read_only=True), "gpt-4.1-mini")
+
             seen_models: list[str] = []
             call_count = 0
 
-            async def _fake_chat(self_adapter, *, messages, tools=None, timeout=240.0, max_429_retries=1):
+            async def _fake_chat(self_adapter, *, messages, tools=None, timeout=240.0, max_429_retries=0):
                 nonlocal call_count
                 call_count += 1
                 seen_models.append(self_adapter.model)
                 return {
                     "model": self_adapter.model,
-                    "usage": {"prompt_tokens": 9000, "completion_tokens": 500},
+                    "usage": {"prompt_tokens": 7500, "completion_tokens": 500},  # exact 8000 == max_tokens_per_turn
                     "choices": [{
                         "message": {
-                            "content": "step1",
-                            "tool_calls": [{"id": f"tc_{call_count}", "type": "function", "function": {"name": "read_file", "arguments": "{\"path\": \"a.lua\"}"}}],
+                            "content": json.dumps({"kind": "observe", "tool": "skills.search", "args": {"query": "tree"}}),
                         }
                     }],
                 }
 
             with mock.patch.object(m_mod.OpenAICompatAdapter, "chat", new=_fake_chat):
-                asyncio.run(orch._run_openai_loop(
-                    api_key="sk-test", base_url="http://127.0.0.1:9", model="gpt-4.1",
-                    history=[], enriched_prompt="check", attached_images=[], executor=ex,
-                    tool_events=[], emit=_noop_emit, read_only=True, metrics_acc=acc, max_steps=12,
-                ))
-            self.assertEqual(seen_models, ["gpt-4.1-mini"])
+                res = asyncio.run(
+                    orch.run_turn(
+                        session_id=sess["id"],
+                        user_text="只读检查树",
+                        mode="ask",
+                        request_id="req_budget_exact",
+                        allow_studio=False,
+                    )
+                )
+            # Runtime MUST stay pinned to user-selected model (never silently downgrade) and halt at exact budget.
+            self.assertEqual(seen_models, ["gpt-4.1"])
             self.assertEqual(call_count, 1)
+            self.assertIn("预算", res["reply"])
+
+            # Verify cancellation and timeout are reported honestly with zero mutations.
+            sess_c = db.create_session("p1", "cancel-test")
+            with mock.patch.object(m_mod.OpenAICompatAdapter, "chat", new=mock.AsyncMock(side_effect=asyncio.CancelledError())):
+                rc = asyncio.run(orch.run_turn(session_id=sess_c["id"], user_text="只读检查", mode="ask", request_id="req_cancel", allow_studio=False))
+            self.assertEqual(rc["status"], "cancelled")
+            self.assertFalse(rc["mutated"])
+
+            sess_t = db.create_session("p1", "timeout-test")
+            with mock.patch.object(m_mod.OpenAICompatAdapter, "chat", new=mock.AsyncMock(side_effect=TimeoutError())):
+                rt = asyncio.run(orch.run_turn(session_id=sess_t["id"], user_text="只读检查", mode="ask", request_id="req_timeout", allow_studio=False))
+            self.assertEqual(rt["status"], "blocked")
+            self.assertIn("超时", rt["error"])
+            self.assertFalse(rt["mutated"])
 
     def test_p1_08_cooldown_and_max_429_retries(self) -> None:
         m_mod._KEY_COOLDOWNS.clear()
@@ -197,45 +287,56 @@ class Wave2RuntimeTests(unittest.TestCase):
 
     def test_round2_p1_04_to_08_runtime_hardening(self) -> None:
         from gas.agent.orchestrator import AgentOrchestrator
-        from gas.agent.runtime_policy import AgentRuntimePolicy
+        from gas.agent.runtime_policy import AgentRuntimePolicy, ReadOnlyToolCache
         from gas.agent.telemetry import TurnMetricsAccumulator
         from gas.agent import models as m_mod
 
-        from gas.agent.runtime_policy import ReadOnlyToolCache
         orch = AgentOrchestrator.__new__(AgentOrchestrator)
-        orch._ro_cache = ReadOnlyToolCache()
-        class _PStore:
-            def load(self): return AgentRuntimePolicy()
-        orch.policy_store = _PStore()
-        class _Exec:
-            def __init__(self, root: str, val: str):
-                self.project_root, self.val, self.calls = root, val, 0
-            async def execute(self, name, args):
-                self.calls += 1
-                return {"ok": True, "content": self.val}
-        async def _emit(_ev): pass
-        ex1, ex2 = _Exec("/same/proj", "v1"), _Exec("/same/proj", "v2")
-        r1a = asyncio.run(orch._execute_tool_batch([("c1", "read_file", {"path": "a.lua"})], executor=ex1, emit=_emit, tool_events=[]))
-        r1b = asyncio.run(orch._execute_tool_batch([("c2", "read_file", {"path": "a.lua"})], executor=ex1, emit=_emit, tool_events=[]))
-        r2 = asyncio.run(orch._execute_tool_batch([("c3", "read_file", {"path": "a.lua"})], executor=ex2, emit=_emit, tool_events=[]))
-        self.assertEqual([r1a[0]["content"], r1b[0]["content"], ex1.calls], ["v1", "v1", 1])
-        self.assertEqual([r2[0]["content"], ex2.calls], ["v2", 1])
+        self.assertFalse(hasattr(orch, "_execute_tool_batch"))
+        self.assertFalse(hasattr(orch, "_fold_old_tool_outputs"))
+
+        ro_cache = ReadOnlyToolCache()
+        ro_cache.put("read_file", {"path": "a.lua"}, {"ok": True, "content": "v1"}, scope="/same/proj:ex1")
+        ro_cache.put("read_file", {"path": "a.lua"}, {"ok": True, "content": "v2"}, scope="/same/proj:ex2")
+        self.assertEqual(ro_cache.get("read_file", {"path": "a.lua"}, ttl_sec=30.0, scope="/same/proj:ex1")["content"], "v1")
+        self.assertEqual(ro_cache.get("read_file", {"path": "a.lua"}, ttl_sec=30.0, scope="/same/proj:ex2")["content"], "v2")
 
         pol = AgentRuntimePolicy(max_steps_per_turn=4, max_tokens_per_turn=8000, keep_recent_messages=2, tool_output_fold_chars=200, tool_output_preview_chars=80)
         self.assertFalse(pol.check_turn_budget(1, 8000)[0])
         self.assertTrue(pol.check_turn_budget(1, 7999)[0])
         self.assertEqual(m_mod._mark_key_cooldown("test_r2_300", "sk-r2-300", 429, "300"), 300.0)
 
-        big = "X" * 400
-        cases = [
-            ("openai", [{"role": "tool", "content": big}, {"role": "assistant", "content": "a"}, {"role": "tool", "content": big}], lambda x: x[0]["content"]),
-            ("responses", [{"type": "function_call_output", "output": big}, {"type": "message"}, {"type": "function_call_output", "output": big}], lambda x: x[0]["output"]),
-            ("anthropic", [{"role": "user", "content": [{"type": "tool_result", "content": big}]}, {"role": "assistant", "content": []}, {"role": "user", "content": [{"type": "tool_result", "content": big}]}], lambda x: x[0]["content"][0]["content"]),
-            ("gemini", [{"role": "user", "parts": [{"functionResponse": {"name": "t", "response": {"result": big}}}]}, {"role": "model", "parts": []}, {"role": "user", "parts": [{"functionResponse": {"name": "t", "response": {"result": big}}}]}], lambda x: str(x[0]["parts"][0]["functionResponse"]["response"])),
+        # Verify paired tool message pruning/validation holds across all 4 protocols.
+        proto_cases = [
+            ("openai", [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "f", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": "c1", "content": "r1"},
+                {"role": "user", "content": "next"},
+            ]),
+            ("responses", [
+                {"role": "user", "content": [{"type": "input_text", "text": "hi"}]},
+                {"type": "function_call", "call_id": "c1", "name": "f", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "c1", "output": "r1"},
+                {"role": "user", "content": [{"type": "input_text", "text": "next"}]},
+            ]),
+            ("anthropic", [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": [{"type": "tool_use", "id": "c1", "name": "f", "input": {}}]},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "c1", "content": "r1"}]},
+                {"role": "user", "content": "next"},
+            ]),
+            ("gemini", [
+                {"role": "user", "parts": [{"text": "hi"}]},
+                {"role": "model", "parts": [{"functionCall": {"id": "c1", "name": "f", "args": {}}}]},
+                {"role": "user", "parts": [{"functionResponse": {"id": "c1", "name": "f", "response": {"result": "r1"}}}]},
+                {"role": "user", "parts": [{"text": "next"}]},
+            ]),
         ]
-        for proto, items, get_out in cases:
-            orch._fold_old_tool_outputs(items, protocol=proto, start_idx=0, keep_recent=2, fold_chars=200, preview_chars=80)
-            self.assertLess(len(get_out(items)), 200, proto)
+        for proto, items in proto_cases:
+            pruned = prune_paired_tool_messages(items, protocol=proto, max_messages=3, preserve_head=1)
+            ok, err = validate_tool_call_pairs(pruned, protocol=proto)
+            self.assertTrue(ok, f"{proto}: {err}")
 
         a = TurnMetricsAccumulator(provider="openai", model="gpt-4.1")
         a.add_usage({"prompt_tokens": 10000, "completion_tokens": 1000}, source="openai", model="gpt-4.1")

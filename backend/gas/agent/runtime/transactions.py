@@ -23,9 +23,12 @@ async def execute(agent, ctx, decision, registry, step):
         ctx["callId"] = key
         try:
             r = await fn(agent, tool, args, ctx)
-            if r.get("status") in ("unknown", "partial"):
+            if not isinstance(r, dict):
+                state = "unknown"
+                r = {"ok": False, "verified": False, "summary": f"工具返回无效结果：{type(r).__name__}"}
+            elif r.get("status") in ("unknown", "partial"):
                 state = r["status"]
-            elif r.get("ok") and r.get("verified"):
+            elif r.get("ok") is True and r.get("verified") is True:
                 state = "verified" if r.get("mutated") else "no_change"
             else:
                 state = "unknown" if r.get("mutated") else "rejected"

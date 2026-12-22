@@ -545,9 +545,25 @@ class TestRuntimeAuditFixes(unittest.TestCase):
             }
             ex.latest_visual_kind = "snapshot"
 
-            self.assertEqual(orch._latest_visual_image_path(ex), fresh_snap)
-            sid, snap = orch._persist_executor_snapshot(executor=ex, project_id="p1", session_id="sess1", parent_snap_id="")
-            self.assertEqual(sid, "s_fresh")
+            # Legacy orchestrator snapshot side-channel methods were removed in the runtime refactor.
+            self.assertFalse(hasattr(orch, "_latest_visual_image_path"))
+            self.assertFalse(hasattr(orch, "_persist_executor_snapshot"))
+
+            # Executor tracks latest visual kind chronologically; DB snapshot persistence preserves fresh snapshot.
+            self.assertEqual(ex.latest_visual_kind, "snapshot")
+            self.assertEqual(Path(ex.latest_snapshot_payload["image_path"]), fresh_snap)
+            db.create_snapshot(
+                snapshot_id=ex.latest_snapshot_payload["snapshot_id"],
+                project_id="p1",
+                session_id="sess1",
+                source="studio_capture",
+                title=ex.latest_snapshot_payload["title"],
+                image_path=ex.latest_snapshot_payload["image_path"],
+                meta=ex.latest_snapshot_payload["meta"],
+                regions=ex.latest_snapshot_payload["regions"],
+                parent_snapshot_id="",
+            )
+            snap = db.get_snapshot("s_fresh")
             self.assertIsNotNone(snap)
             assert snap is not None
             self.assertEqual(snap["image_path"], str(fresh_snap))

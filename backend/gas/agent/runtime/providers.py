@@ -107,7 +107,10 @@ class Provider:
                 messages=[{"role": "user", "content": m.build_anthropic_user_content(text, images)}],
                 stream=False,
             )
-            answer = "".join(p.get("text", "") for p in data["content"] if p.get("type") == "text")
+            blocks = data.get("content") if isinstance(data.get("content"), list) else []
+            if any(isinstance(p, dict) and p.get("type") == "tool_use" for p in blocks):
+                raise ValueError("模型返回了未登记的外部调用。")
+            answer = "".join(p.get("text", "") for p in blocks if isinstance(p, dict) and p.get("type") == "text")
         elif proto == "openai_responses":
             client = m.OpenAIResponsesAdapter(key, url or "https://api.openai.com/v1", b.model)
             data = await client.respond(
@@ -116,7 +119,9 @@ class Provider:
                 stream=False,
                 max_429_retries=0,
             )
-            answer, _, _ = m.extract_responses_output(data)
+            answer, calls, _ = m.extract_responses_output(data)
+            if calls:
+                raise ValueError("模型返回了未登记的外部调用。")
         elif proto in ("openai", "openai_compat"):
             client = m.OpenAICompatAdapter(key, url or "https://api.openai.com/v1", b.model)
             data = await client.chat(
@@ -126,7 +131,15 @@ class Provider:
                 ],
                 max_429_retries=0,
             )
-            answer = data["choices"][0]["message"]["content"]
+            choices = data.get("choices") if isinstance(data.get("choices"), list) else []
+            msg = (
+                choices[0].get("message")
+                if choices and isinstance(choices[0], dict) and isinstance(choices[0].get("message"), dict)
+                else {}
+            )
+            if msg.get("tool_calls"):
+                raise ValueError("模型返回了未登记的外部调用。")
+            answer = msg.get("content") if isinstance(msg.get("content"), str) else ""
         else:
             raise ValueError(f"不支持所选协议 {proto}")
         return dict(

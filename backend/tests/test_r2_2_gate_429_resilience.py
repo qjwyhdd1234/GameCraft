@@ -33,128 +33,138 @@ class _FakeDeadStudioBridge(StudioBridge):
 
 class TestR22Gate429ResilienceAndStudioStatus(unittest.TestCase):
     def test_gate_rework_429_preserves_applied_reply_and_tool_events(self) -> None:
+        import json
+        from gas.agent import models as mdl
+        from gas.agent import orchestrator as orch_mod
+
+        # Legacy _run_gate_and_critic & orchestrator.evaluate_hard_finish_gate must stay removed.
+        self.assertFalse(hasattr(orch_mod, "evaluate_hard_finish_gate"))
+        self.assertFalse(hasattr(AgentOrchestrator, "_run_gate_and_critic"))
+
         with tempfile.TemporaryDirectory() as td:
-            cfg = ConfigStore(Path(td) / "config.json")
+            td_p = Path(td)
+            proj = td_p / "proj"
+            (proj / "src").mkdir(parents=True)
+            data_dir = td_p / "data"
+            data_dir.mkdir()
+            cfg = ConfigStore(data_dir / "config.json")
             cfg.save(
                 {
                     "activeProjectId": "p1",
-                    "projects": [{"id": "p1", "name": "P1", "root": td, "kind": "roblox"}],
-                    "engine": {"provider": "gemini", "geminiApiKeys": ["k"], "geminiModel": "gemini-3-flash-preview"},
+                    "projects": [{"id": "p1", "name": "P1", "root": str(proj), "kind": "roblox"}],
+                    "engine": {"provider": "gemini_api", "geminiApiKeys": ["k"], "model": "gemini-3-flash-preview", "geminiModel": "gemini-3-flash-preview"},
                     "ui": {"theme": "dark", "splitRatio": 0.34},
                 }
             )
-            db = StudioDB(Path(td) / "studio.db")
+            db = StudioDB(data_dir / "studio.db")
+            sess = db.create_session("p1", "429-after-write")
             orch = AgentOrchestrator(cfg, db, MagicMock())
-            ex = LocalToolExecutor(project_id="p1", project_root=Path(td), studio_bridge=MagicMock(), allow_studio=True)
-            ex.studio_touched = True
-            ex.studio_mutated = True
-            tool_events = [{"tool": "studio_execute_luau", "ok": True, "summary": "changed window to warm"}]
             emitted: list[dict[str, Any]] = []
+            calls = {"n": 0}
 
             async def _emit(ev: dict[str, Any]) -> None:
                 emitted.append(ev)
 
-            # Force rework gate to trigger, then have fix_reply raise HTTP 429 RuntimeError
-            fake_verdict = {
-                "passed": False,
-                "detail": "missing post-edit screenshot",
-                "defects": ["need capture"],
-                "reworkPrompt": "capture screenshot",
-            }
-            with patch("gas.agent.orchestrator.evaluate_hard_finish_gate", return_value=fake_verdict), patch.object(
-                orch,
-                "_invoke_provider",
-                new=AsyncMock(side_effect=RuntimeError("HTTP 429: generate_content_free_tier_requests")),
-            ):
-                reply, gate, _critic = asyncio.run(
-                    orch._run_gate_and_critic(
-                        wf={"hardFinishGate": True, "maxGateRetries": 2, "visualCritic": "off"},
-                        speed="fast",
-                        mode="agent",
-                        provider="gemini",
-                        model_name="gemini-3-flash-preview",
-                        effort="high",
-                        session_id="sess_1",
-                        project_id="p1",
-                        project_root=Path(td),
-                        engine_cfg={},
-                        history=[],
-                        user_text="改窗户颜色",
-                        reply_text="已将左侧房屋窗户改为暖黄色，屋顶保持蓝色。",
-                        picks=[],
-                        ref_file=None,
-                        ref_cam=None,
-                        ref_pal=None,
-                        executor=ex,
-                        tool_events=tool_events,
-                        system_prompt="sys",
-                        stage_gate_kind="visual",
-                        should_critic=False,
+            async def _gen(**_kw):
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    decision = {"kind": "call", "tool": "project.create", "args": {"path": "src/note.lua", "content": "-- applied\n"}}
+                    return {"candidates": [{"content": {"role": "model", "parts": [{"text": json.dumps(decision)}]}}]}
+                raise RuntimeError("HTTP 429: generate_content_free_tier_requests")
+
+            with patch.object(mdl.GeminiAPIAdapter, "generate", new=AsyncMock(side_effect=_gen)):
+                res = asyncio.run(
+                    orch.run_turn(
+                        session_id=sess["id"],
+                        user_text="在项目里创建文件 src/note.lua",
+                        request_id="req_429_after_write",
+                        allow_studio=False,
                         emit=_emit,
-                        stage_ev_start=0,
                     )
                 )
 
-            # Must NOT throw; original reply & tool_events preserved; degraded flags attached
-            self.assertIn("已将左侧房屋窗户改为暖黄色", reply)
-            self.assertTrue(gate["gateDegraded"])
-            self.assertEqual(gate["criticStatus"], "rate_limited")
-            self.assertIn("429", gate["gateError"])
-            self.assertTrue(any(e.get("tool") == "studio_execute_luau" and e.get("ok") for e in tool_events))
-            self.assertTrue(any(e.get("type") == "workflow_gate" and e.get("status") == "degraded" for e in emitted))
+            # Must NOT throw; already-landed verified write & tool_events preserved as partial with undoToken.
+            self.assertEqual(res["status"], "partial")
+            self.assertTrue(res["mutated"])
+            self.assertIn("429", res["error"])
+            self.assertEqual(res["operationReceipt"]["undoToken"], res["runId"])
+            self.assertTrue((proj / "src/note.lua").is_file())
+            tool_events = res["assistantMessage"]["tool_events"]
+            self.assertTrue(any(e.get("tool") == "project.create" and e.get("ok") and e.get("verified") and e.get("mutated") for e in tool_events))
+            self.assertTrue(any(e.get("type") == "tool_end" and e.get("tool") == "project.create" and e.get("ok") for e in emitted))
+
+            # Replaying the same request_id returns the stored receipt without invoking the model or writing again.
+            replay = asyncio.run(
+                orch.run_turn(
+                    session_id=sess["id"],
+                    user_text="在项目里创建文件 src/note.lua",
+                    request_id="req_429_after_write",
+                    allow_studio=False,
+                )
+            )
+            self.assertEqual(replay["runId"], res["runId"])
+            self.assertEqual(calls["n"], 2)
 
     def test_gate_normal_success_unchanged(self) -> None:
+        import json
+        from gas.agent import models as mdl
+
         with tempfile.TemporaryDirectory() as td:
-            cfg = ConfigStore(Path(td) / "config.json")
+            td_p = Path(td)
+            proj = td_p / "proj"
+            (proj / "src").mkdir(parents=True)
+            data_dir = td_p / "data"
+            data_dir.mkdir()
+            cfg = ConfigStore(data_dir / "config.json")
             cfg.save(
                 {
                     "activeProjectId": "p1",
-                    "projects": [{"id": "p1", "name": "P1", "root": td, "kind": "roblox"}],
-                    "engine": {"provider": "gemini"},
+                    "projects": [{"id": "p1", "name": "P1", "root": str(proj), "kind": "roblox"}],
+                    "engine": {"provider": "gemini_api", "geminiApiKeys": ["k"], "model": "gemini-3-flash-preview", "geminiModel": "gemini-3-flash-preview"},
                     "ui": {"theme": "dark", "splitRatio": 0.34},
                 }
             )
-            db = StudioDB(Path(td) / "studio.db")
+            db = StudioDB(data_dir / "studio.db")
+            sess = db.create_session("p1", "normal-success")
             orch = AgentOrchestrator(cfg, db, MagicMock())
-            ex = LocalToolExecutor(project_id="p1", project_root=Path(td), studio_bridge=MagicMock(), allow_studio=True)
-            ex.studio_mutated = True
-            ex.visual_verified = True
+            decision = {"kind": "call", "tool": "project.create", "args": {"path": "src/ok.lua", "content": "return true\n"}, "final": True}
 
-            async def _emit(_ev: dict[str, Any]) -> None:
-                return None
-
-            with patch("gas.agent.orchestrator.evaluate_hard_finish_gate", return_value={"passed": True, "detail": "ok", "defects": []}):
-                reply, gate, _critic = asyncio.run(
-                    orch._run_gate_and_critic(
-                        wf={"hardFinishGate": True, "maxGateRetries": 1, "visualCritic": "off"},
-                        speed="fast",
-                        mode="agent",
-                        provider="gemini",
-                        model_name="gemini-3-flash-preview",
-                        effort="high",
-                        session_id="sess_1",
-                        project_id="p1",
-                        project_root=Path(td),
-                        engine_cfg={},
-                        history=[],
-                        user_text="改窗户",
-                        reply_text="done",
-                        picks=[],
-                        ref_file=None,
-                        ref_cam=None,
-                        ref_pal=None,
-                        executor=ex,
-                        tool_events=[],
-                        system_prompt="sys",
-                        stage_gate_kind="visual",
-                        should_critic=False,
-                        emit=_emit,
-                        stage_ev_start=0,
+            with patch.object(
+                mdl.GeminiAPIAdapter,
+                "generate",
+                new=AsyncMock(return_value={"candidates": [{"content": {"role": "model", "parts": [{"text": json.dumps(decision)}]}}]}),
+            ):
+                res = asyncio.run(
+                    orch.run_turn(
+                        session_id=sess["id"],
+                        user_text="在项目里创建文件 src/ok.lua",
+                        request_id="req_normal_ok",
+                        allow_studio=False,
                     )
                 )
-            self.assertEqual(reply, "done")
-            self.assertTrue(gate["passed"])
-            self.assertFalse(gate.get("gateDegraded", False))
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["status"], "completed")
+            self.assertTrue(res["mutated"])
+            self.assertTrue(res["workflow"]["gate"]["passed"])
+            self.assertEqual(res["operationReceipt"]["status"], "committed")
+            self.assertEqual(res["operationReceipt"]["undoToken"], res["runId"])
+            self.assertEqual(len(res["workflow"]["gate"]["verifiedOperations"]), 1)
+            self.assertTrue((proj / "src/ok.lua").is_file())
+
+            # Undo removes created file and replay does NOT recreate it.
+            undone = asyncio.run(orch.undo_turn("p1", sess["id"], res["runId"]))
+            self.assertTrue(undone["ok"])
+            self.assertFalse((proj / "src/ok.lua").exists())
+            replayed = asyncio.run(
+                orch.run_turn(
+                    session_id=sess["id"],
+                    user_text="在项目里创建文件 src/ok.lua",
+                    request_id="req_normal_ok",
+                    allow_studio=False,
+                )
+            )
+            self.assertEqual(replayed["status"], "undone")
+            self.assertFalse((proj / "src/ok.lua").exists())
 
     def test_studio_status_and_execute_luau_propagate_unreachable(self) -> None:
         with tempfile.TemporaryDirectory() as td:

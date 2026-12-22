@@ -212,7 +212,7 @@ async def run(agent, req):
                 raise ValueError("当前工程或会话已改变，已停止。")
             if (
                 time.monotonic() - start > 420
-                or (acc.finalize().get("totalTokens") or 0) > policy.max_tokens_per_turn
+                or not policy.check_turn_budget(step, acc.finalize().get("totalTokens") or 0)[0]
             ):
                 reply = "已达到本轮时间或用量预算，停止新增操作。"
                 break
