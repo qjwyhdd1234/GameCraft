@@ -505,6 +505,7 @@ class CreationFlowManager:
 
         # Record bidirectional links + full instanceRefs with studio/version/lifecycle identity
         bound_studio_id = str((map_result.get("batch") or {}).get("studioId") or map_result.get("studioId") or "")
+        bound_place_file = str((map_result.get("batch") or {}).get("placeFile") or map_result.get("placeFile") or "")
         d2m = self._state.setdefault("draftToMapObjects", {}).setdefault(draft_id, [])
         m2d = self._state.setdefault("mapObjectToDraft", {})
         irefs = self._state.setdefault("instanceRefs", {})
@@ -520,6 +521,7 @@ class CreationFlowManager:
                 "assetId": asset_id,
                 "assetVersionId": immutable_asset_ver,
                 "studioId": bound_studio_id,
+                "placeFile": bound_place_file,
                 "projectId": str((map_result.get("batch") or {}).get("meta", {}).get("projectId") or ""),
                 "status": "active",
                 "statusUpdatedAt": now_s,
@@ -899,6 +901,165 @@ class CreationFlowManager:
             out["recovery"] = res["recovery"]
         return out
 
+    async def rebind_studio_session(
+        self,
+        *,
+        bridge: Any,
+        asset_wb: Any = None,
+        vfx_wb: Any = None,
+        confirm_rebind: bool = False,
+        expected_place_file: str = "",
+        project_id: str = "",
+        old_studio_id: str = "",
+    ) -> Dict[str, Any]:
+        """Explicitly rebind active instanceRefs, replacement records & VFX mounts to a reopened Studio session.
+
+        NEVER runs automatically. Default undo/rollback stays fail-closed unless caller passes
+        confirm_rebind=True (and matching expected_place_file / recorded placeFile basename).
+        """
+        from .asset_vfx_workbench import _norm_place_basename
+
+        if confirm_rebind is not True:
+            return {
+                "ok": False,
+                "error": "rebind_confirmation_required",
+                "message": "重绑需要显式传入 confirmRebind=True 确认是同一工程文件。",
+            }
+        if bridge is None:
+            return {"ok": False, "error": "studio_unavailable", "message": "Studio 未连接。"}
+        studios = await bridge.list_studios(poll_attempts=1, poll_delay=0.06)
+        usable = [s for s in (studios or []) if isinstance(s, dict) and s.get("id") and s.get("mode") != "Unavailable"]
+        if len(usable) != 1:
+            return {"ok": False, "error": "studio_unavailable", "message": "请先连接唯一的 Studio。"}
+        st = usable[0]
+        mode = str(st.get("mode") or "")
+        if mode and mode != "Edit":
+            return {"ok": False, "error": "studio_not_edit_mode", "message": f"需要 Edit 模式（当前 {mode}）。"}
+        live_sid = str(st["id"])
+        live_place = str(st.get("file") or st.get("placeName") or st.get("name") or "").strip()
+        live_base = _norm_place_basename(live_place)
+        exp_place = str(expected_place_file or "").strip()
+        exp_base = _norm_place_basename(exp_place)
+        if exp_base and (not live_base or exp_base != live_base):
+            return {
+                "ok": False,
+                "error": "place_file_mismatch",
+                "message": f"工程文件不匹配（期望 {exp_place}，当前 {live_place}），已拒绝重绑。",
+                "expectedPlaceFile": exp_place,
+                "livePlaceFile": live_place,
+                "liveStudioId": live_sid,
+            }
+
+        self._reload_if_changed()
+        exp_pid = str(project_id or "").strip()
+        filter_old = str(old_studio_id or "").strip()
+        rebound_refs: List[str] = []
+        skipped: List[Dict[str, Any]] = []
+        now_s = _now_iso()
+        irefs = self._state.get("instanceRefs") or {}
+        for oid, ref in irefs.items():
+            if not isinstance(ref, dict) or ref.get("status") == "removed":
+                continue
+            ref_sid = str(ref.get("studioId") or "").strip()
+            if filter_old and ref_sid != filter_old:
+                continue
+            if ref_sid == live_sid:
+                if not ref.get("placeFile") and live_place:
+                    ref["placeFile"] = live_place
+                continue
+            ref_pid = str(ref.get("projectId") or "").strip()
+            if exp_pid and ref_pid and ref_pid != exp_pid:
+                skipped.append({"kind": "instanceRef", "id": oid, "reason": "project_mismatch", "recordedProjectId": ref_pid})
+                continue
+            ref_place = str(ref.get("placeFile") or "").strip()
+            ref_base = _norm_place_basename(ref_place)
+            if ref_base and live_base and ref_base != live_base:
+                skipped.append({
+                    "kind": "instanceRef",
+                    "id": oid,
+                    "reason": "place_file_mismatch",
+                    "recordedPlaceFile": ref_place,
+                    "livePlaceFile": live_place,
+                })
+                continue
+            if ref_sid:
+                prev_list = ref.setdefault("previousStudioIds", [])
+                if ref_sid not in prev_list:
+                    prev_list.append(ref_sid)
+            ref["studioId"] = live_sid
+            if live_place:
+                ref["placeFile"] = live_place
+            ref["reboundAt"] = now_s
+            rebound_refs.append(str(oid))
+        if rebound_refs:
+            self._save()
+
+        rebound_reps: List[str] = []
+        if asset_wb is not None and hasattr(asset_wb, "rebind_studio_session"):
+            aw_res = await asset_wb.rebind_studio_session(
+                bridge,
+                confirm_rebind=True,
+                expected_place_file=exp_place,
+                project_id=exp_pid,
+                old_studio_id=filter_old,
+            )
+            if not aw_res.get("ok"):
+                return aw_res
+            rebound_reps = list(aw_res.get("reboundReplacementIds") or [])
+            for item in (aw_res.get("skippedMismatched") or []):
+                skipped.append({"kind": "replacement", **item})
+
+        rebound_mounts: List[str] = []
+        if vfx_wb is not None and isinstance(getattr(vfx_wb, "_state", None), dict):
+            mounts_changed = False
+            for mnt in (vfx_wb._state.get("mounts") or []):
+                if not isinstance(mnt, dict) or mnt.get("mountStatus") == "detached" or mnt.get("detached"):
+                    continue
+                msid = str(mnt.get("studioId") or "").strip()
+                if filter_old and msid != filter_old:
+                    continue
+                if msid == live_sid:
+                    if not mnt.get("placeFile") and live_place:
+                        mnt["placeFile"] = live_place
+                    continue
+                mpid = str(mnt.get("projectId") or "").strip()
+                if exp_pid and mpid and mpid != exp_pid:
+                    skipped.append({"kind": "vfxMount", "id": mnt.get("mountId"), "reason": "project_mismatch", "recordedProjectId": mpid})
+                    continue
+                mplace = str(mnt.get("placeFile") or "").strip()
+                mbase = _norm_place_basename(mplace)
+                if mbase and live_base and mbase != live_base:
+                    skipped.append({
+                        "kind": "vfxMount",
+                        "id": mnt.get("mountId"),
+                        "reason": "place_file_mismatch",
+                        "recordedPlaceFile": mplace,
+                        "livePlaceFile": live_place,
+                    })
+                    continue
+                if msid:
+                    prev_list = mnt.setdefault("previousStudioIds", [])
+                    if msid not in prev_list:
+                        prev_list.append(msid)
+                mnt["studioId"] = live_sid
+                if live_place:
+                    mnt["placeFile"] = live_place
+                mnt["reboundAt"] = now_s
+                rebound_mounts.append(str(mnt.get("mountId") or ""))
+                mounts_changed = True
+            if mounts_changed and hasattr(vfx_wb, "_save"):
+                vfx_wb._save()
+
+        return {
+            "ok": True,
+            "liveStudioId": live_sid,
+            "livePlaceFile": live_place,
+            "reboundInstanceRefIds": rebound_refs,
+            "reboundReplacementIds": rebound_reps,
+            "reboundMountIds": rebound_mounts,
+            "skippedMismatched": skipped,
+        }
+
     async def undo_instance_edit(
         self,
         *,
@@ -908,6 +1069,9 @@ class CreationFlowManager:
         bridge: Any = None,
         expected_studio_id: str = "",
         expected_project_id: str = "",
+        confirm_rebind: bool = False,
+        expected_place_file: str = "",
+        vfx_wb: Any = None,
     ) -> Dict[str, Any]:
         """Safely undo an instance edit via 3-way field-level diff (preserves manual roof & Studio move)."""
         from .asset_vfx_workbench import _make_recovery, validate_studio_target_refs
@@ -928,6 +1092,30 @@ class CreationFlowManager:
                     next_actions=["连接原 Studio 工程后再撤回", "或前往草稿版本历史恢复旧版本"],
                 ),
             }
+        if confirm_rebind is True:
+            rb_res = await self.rebind_studio_session(
+                bridge=bridge,
+                asset_wb=asset_wb,
+                vfx_wb=vfx_wb,
+                confirm_rebind=True,
+                expected_place_file=expected_place_file,
+                project_id=expected_project_id,
+            )
+            if not rb_res.get("ok"):
+                return {
+                    **rb_res,
+                    "recovery": _make_recovery(
+                        stage="rebind_studio_session",
+                        preserved="目标实例与所有人工修改未变动",
+                        not_done=[oid] if oid else [],
+                        next_actions=["确认打开的是同一工程文件后再重试"],
+                    ),
+                }
+            # Refresh after explicit rebind so validate_studio_target_refs sees updated studioId
+            self._reload_if_changed()
+            irefs = self._state.get("instanceRefs") or {}
+            if expected_studio_id and rb_res.get("liveStudioId"):
+                expected_studio_id = str(rb_res["liveStudioId"])
         guard = await validate_studio_target_refs(
             [oid],
             bridge=bridge,
@@ -1822,6 +2010,7 @@ def link_placed_map_objects(
     creation_flow._reload_if_changed()
     batch = result.get("batch") or {}
     bound_studio_id = str(batch.get("studioId") or result.get("studioId") or "")
+    bound_place_file = str(batch.get("placeFile") or result.get("placeFile") or "")
     batch_meta = batch.get("meta") or {}
     bound_project_id = str(project_id or batch_meta.get("projectId") or "")
     plan_versions = batch_meta.get("assetVersions") if isinstance(batch_meta.get("assetVersions"), dict) else {}
@@ -1858,6 +2047,7 @@ def link_placed_map_objects(
                 "assetId": aid,
                 "assetVersionId": av_id,
                 "studioId": bound_studio_id,
+                "placeFile": bound_place_file,
                 "projectId": bound_project_id,
                 "status": "active",
                 "statusUpdatedAt": now_s,

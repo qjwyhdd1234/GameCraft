@@ -355,9 +355,26 @@ def build_replace_in_place_luau(
     }})
 
 
-async def _single_studio(bridge):
+async def _single_studio_info(bridge) -> tuple[str, str]:
     studios = await bridge.list_studios(poll_attempts=1, poll_delay=0.06)
-    return str(studios[0]["id"]) if len(studios) == 1 else ""
+    usable = [s for s in (studios or []) if isinstance(s, dict) and s.get("id") and s.get("mode") != "Unavailable"]
+    if len(usable) != 1:
+        return "", ""
+    st = usable[0]
+    place_file = str(st.get("file") or st.get("placeName") or st.get("name") or "").strip()
+    return str(st["id"]), place_file
+
+
+def _norm_place_basename(raw: str) -> str:
+    txt = str(raw or "").strip()
+    if not txt:
+        return ""
+    return txt.replace("\\", "/").rsplit("/", 1)[-1].casefold()
+
+
+async def _single_studio(bridge):
+    sid, _ = await _single_studio_info(bridge)
+    return sid
 
 
 async def validate_studio_target_refs(
@@ -386,6 +403,11 @@ async def validate_studio_target_refs(
     studios = await bridge.list_studios(poll_attempts=1, poll_delay=0.06)
     usable = [s for s in (studios or []) if isinstance(s, dict) and s.get("id") and s.get("mode") != "Unavailable"]
     live_sid = str(usable[0]["id"]) if len(usable) == 1 else ""
+    live_place_file = (
+        str(usable[0].get("file") or usable[0].get("placeName") or usable[0].get("name") or "").strip()
+        if len(usable) == 1
+        else ""
+    )
     if not live_sid:
         return {
             "ok": False,
@@ -401,6 +423,8 @@ async def validate_studio_target_refs(
             "message": f"工程已切换（期望 {exp_sid}，当前 {live_sid}），已阻止跨工程操作。",
             "expectedStudioId": exp_sid,
             "liveStudioId": live_sid,
+            "livePlaceFile": live_place_file,
+            "rebindRequired": True,
             "targetObjectIds": oids,
         }
     exp_pid = str(expected_project_id or "").strip()
@@ -417,13 +441,20 @@ async def validate_studio_target_refs(
             }
         ref_sid = str(ref.get("studioId") or "").strip()
         if ref_sid and ref_sid != live_sid:
+            ref_place = str(ref.get("placeFile") or "").strip()
+            same_place = bool(ref_place and live_place_file and _norm_place_basename(ref_place) == _norm_place_basename(live_place_file))
             return {
                 "ok": False,
                 "error": "cross_project_target_mismatch",
                 "message": f"物件 {oid} 属于工程 {ref_sid}，当前连接工程为 {live_sid}，已阻止跨工程操作。",
                 "objectId": oid,
                 "expectedStudioId": ref_sid,
+                "recordedStudioId": ref_sid,
                 "liveStudioId": live_sid,
+                "recordedPlaceFile": ref_place,
+                "livePlaceFile": live_place_file,
+                "samePlaceFile": same_place,
+                "rebindRequired": True,
                 "targetObjectIds": oids,
             }
         ref_pid = str(ref.get("projectId") or "").strip()
@@ -440,6 +471,7 @@ async def validate_studio_target_refs(
     return {
         "ok": True,
         "liveStudioId": live_sid,
+        "livePlaceFile": live_place_file,
         "expectedStudioId": exp_sid or live_sid,
         "expectedProjectId": exp_pid,
         "targetObjectIds": oids,
@@ -988,7 +1020,7 @@ class AssetWorkbenchManager:
             procedural_type=str(draft.get("proceduralType") or ""),
             tree_recipe=draft.get("treeRecipe"),
         )
-        sid = await _single_studio(bridge)
+        sid, live_place_file = await _single_studio_info(bridge)
         if not sid:
             return {"ok": False, "error": "请先连接唯一的 Studio。"}
         if expected_studio_id and sid != expected_studio_id:
@@ -1012,6 +1044,7 @@ class AssetWorkbenchManager:
             "scope": scope,
             "targetObjectIds": list(target_object_ids),
             "studioId": sid,
+            "placeFile": live_place_file,
             "after": {r["objectId"]: r["after"] for r in replaced},
             "previousVersions": [r.get("previous") for r in replaced if isinstance(r.get("previous"), dict)],
             "blocked": blocked,
@@ -1868,6 +1901,7 @@ class AssetWorkbenchManager:
             "targetPath": resolved_path,
             "targetObjectIds": [oid],
             "studioId": sid,
+            "placeFile": str(guard.get("livePlaceFile") or ""),
             "projectId": str(expected_project_id or ""),
             "previous": prev_snap,
             "after": after_snap,
@@ -1954,18 +1988,31 @@ class AssetWorkbenchManager:
             }
         if target_rec.get("rolledBack"):
             return {"ok": False, "error": "already_rolled_back", "replacementId": target_rec["replacementId"]}
-        sid = await _single_studio(bridge)
+        sid, live_place_file = await _single_studio_info(bridge)
+        rec_sid = str(target_rec.get("studioId") or "")
+        rec_place = str(target_rec.get("placeFile") or "")
+        same_place = bool(rec_place and live_place_file and _norm_place_basename(rec_place) == _norm_place_basename(live_place_file))
         if target_rec.get("kind") == "stage_parts":
             previous = target_rec.get("previous")
             expected = target_rec.get("after")
-            if not sid or sid != target_rec.get("studioId") or not isinstance(previous, dict) or not isinstance(expected, dict):
+            if not sid or sid != rec_sid or not isinstance(previous, dict) or not isinstance(expected, dict):
                 return {
                     "ok": False,
                     "error": "无法核对原 Studio 或替换记录不完整，已保留现场。",
+                    "rebindRequired": bool(sid and rec_sid and sid != rec_sid),
+                    "recordedStudioId": rec_sid,
+                    "liveStudioId": sid,
+                    "recordedPlaceFile": rec_place,
+                    "livePlaceFile": live_place_file,
+                    "samePlaceFile": same_place,
                     "recovery": _make_recovery(
                         stage="validate_undo_studio",
                         preserved="目标实例与所有人工修改已保留",
-                        next_actions=["切回原 Studio 工程后再撤回", "或使用草稿版本历史恢复"],
+                        next_actions=(
+                            ["确认同一工程文件后执行显式 rebind_studio_session 再撤回", "或使用草稿版本历史恢复"]
+                            if same_place
+                            else ["切回原 Studio 工程后再撤回", "或使用草稿版本历史恢复"]
+                        ),
                     ),
                 }
             diff = target_rec.get("diff") or _compute_stage_parts_diff(previous, expected)
@@ -2016,8 +2063,17 @@ class AssetWorkbenchManager:
             }
         previous = {v["objectId"]: v for v in target_rec.get("previousVersions", [])}
         expected = target_rec.get("after") or {}
-        if not sid or sid != target_rec.get("studioId") or not previous or previous.keys() != expected.keys():
-            return {"ok": False, "error": "无法核对原 Studio 或替换记录不完整，已保留现场。"}
+        if not sid or sid != rec_sid or not previous or previous.keys() != expected.keys():
+            return {
+                "ok": False,
+                "error": "无法核对原 Studio 或替换记录不完整，已保留现场。",
+                "rebindRequired": bool(sid and rec_sid and sid != rec_sid),
+                "recordedStudioId": rec_sid,
+                "liveStudioId": sid,
+                "recordedPlaceFile": rec_place,
+                "livePlaceFile": live_place_file,
+                "samePlaceFile": same_place,
+            }
         raw = await bridge.execute_luau(_asset_command({
             "ids": list(previous), "restore": previous, "expected": expected,
         }), studio_id=sid)
@@ -2030,6 +2086,103 @@ class AssetWorkbenchManager:
         target_rec["rolledBackAt"] = _now_iso()
         self._save()
         return {"ok": True, "replacementId": target_rec["replacementId"], "restored": restored}
+
+    async def rebind_studio_session(
+        self,
+        bridge: Any,
+        *,
+        confirm_rebind: bool = False,
+        expected_place_file: str = "",
+        project_id: str = "",
+        old_studio_id: str = "",
+    ) -> Dict[str, Any]:
+        """Explicitly rebind un-rolled-back replacement records to a reopened Studio session.
+
+        NEVER runs automatically. Requires confirm_rebind=True, single connected Edit Studio,
+        and matching place basename when expected_place_file or record.placeFile is present.
+        """
+        if confirm_rebind is not True:
+            return {
+                "ok": False,
+                "error": "rebind_confirmation_required",
+                "message": "重绑需要显式传入 confirmRebind=True 确认是同一工程文件。",
+            }
+        if bridge is None:
+            return {"ok": False, "error": "studio_unavailable", "message": "Studio 未连接。"}
+        studios = await bridge.list_studios(poll_attempts=1, poll_delay=0.06)
+        usable = [s for s in (studios or []) if isinstance(s, dict) and s.get("id") and s.get("mode") != "Unavailable"]
+        if len(usable) != 1:
+            return {"ok": False, "error": "studio_unavailable", "message": "请先连接唯一的 Studio。"}
+        st = usable[0]
+        mode = str(st.get("mode") or "")
+        if mode and mode != "Edit":
+            return {"ok": False, "error": "studio_not_edit_mode", "message": f"需要 Edit 模式（当前 {mode}）。"}
+        live_sid = str(st["id"])
+        live_place = str(st.get("file") or st.get("placeName") or st.get("name") or "").strip()
+        live_base = _norm_place_basename(live_place)
+        exp_place = str(expected_place_file or "").strip()
+        exp_base = _norm_place_basename(exp_place)
+        if exp_base and (not live_base or exp_base != live_base):
+            return {
+                "ok": False,
+                "error": "place_file_mismatch",
+                "message": f"工程文件不匹配（期望 {exp_place}，当前 {live_place}），已拒绝重绑。",
+                "expectedPlaceFile": exp_place,
+                "livePlaceFile": live_place,
+                "liveStudioId": live_sid,
+            }
+        exp_pid = str(project_id or "").strip()
+        filter_old = str(old_studio_id or "").strip()
+        rebound_ids: List[str] = []
+        skipped: List[Dict[str, Any]] = []
+        with self._lock:
+            for rec in (self._state.get("replacements") or []):
+                if not isinstance(rec, dict) or rec.get("rolledBack"):
+                    continue
+                rec_sid = str(rec.get("studioId") or "").strip()
+                if filter_old and rec_sid != filter_old:
+                    continue
+                if rec_sid == live_sid:
+                    if not rec.get("placeFile") and live_place:
+                        rec["placeFile"] = live_place
+                    continue
+                rec_pid = str(rec.get("projectId") or "").strip()
+                if exp_pid and rec_pid and rec_pid != exp_pid:
+                    skipped.append({
+                        "replacementId": rec.get("replacementId"),
+                        "reason": "project_mismatch",
+                        "recordedProjectId": rec_pid,
+                    })
+                    continue
+                rec_place = str(rec.get("placeFile") or "").strip()
+                rec_base = _norm_place_basename(rec_place)
+                if rec_base and live_base and rec_base != live_base:
+                    skipped.append({
+                        "replacementId": rec.get("replacementId"),
+                        "reason": "place_file_mismatch",
+                        "recordedPlaceFile": rec_place,
+                        "livePlaceFile": live_place,
+                    })
+                    continue
+                if rec_sid:
+                    prev_list = rec.setdefault("previousStudioIds", [])
+                    if rec_sid not in prev_list:
+                        prev_list.append(rec_sid)
+                rec["studioId"] = live_sid
+                if live_place:
+                    rec["placeFile"] = live_place
+                rec["reboundAt"] = _now_iso()
+                rebound_ids.append(str(rec.get("replacementId") or ""))
+            if rebound_ids:
+                self._save()
+        return {
+            "ok": True,
+            "liveStudioId": live_sid,
+            "livePlaceFile": live_place,
+            "reboundReplacementIds": rebound_ids,
+            "reboundCount": len(rebound_ids),
+            "skippedMismatched": skipped,
+        }
 
 
 
@@ -3428,6 +3581,7 @@ class VfxWorkbenchManager:
             "socketName": socket_name,
             "socketPath": parsed.get("socketPath") or "",
             "studioId": sid,
+            "placeFile": str(guard.get("livePlaceFile") or ""),
             "projectId": str(expected_project_id or ""),
             "enabled": True,
             "playbackState": "playing",

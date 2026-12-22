@@ -45,7 +45,7 @@ CREATOR_WORKBENCH_TOOL_SCHEMAS: list[dict[str, Any]] = [
     },
     {
         "name": "creation_flow_action",
-        "description": "Flexible non-linear creation flow & bidirectional cross-workbench handoff: catalog, state, world_state_snapshot, inspect_instance_spatial, verify_instance_constraints, instance_edit_history, start_flow, promote_to_map, extract_from_map, writeback_to_map, undo_instance_edit, attach_vfx_sync, bind_concept.",
+        "description": "Flexible non-linear creation flow & bidirectional cross-workbench handoff: catalog, state, world_state_snapshot, inspect_instance_spatial, verify_instance_constraints, instance_edit_history, start_flow, promote_to_map, extract_from_map, writeback_to_map, undo_instance_edit, rebind_studio_session, attach_vfx_sync, bind_concept.",
         "parameters": {"type": "object", "properties": {"action": {"type": "string"}, "payload": {"type": "object"}}, "required": ["action"]},
     },
 ]
@@ -558,6 +558,19 @@ async def execute_creator_workbench_tool(
                     bridge=studio_bridge,
                     expected_studio_id=str(payload.get("expectedStudioId") or payload.get("studioId") or ""),
                     expected_project_id=str(payload.get("projectId") or payload.get("expectedProjectId") or ""),
+                    confirm_rebind=bool(payload.get("confirmRebind", False)),
+                    expected_place_file=str(payload.get("expectedPlaceFile") or ""),
+                    vfx_wb=vw,
+                )
+            if action == "rebind_studio_session":
+                return await cf.rebind_studio_session(
+                    bridge=studio_bridge,
+                    asset_wb=aw,
+                    vfx_wb=vw,
+                    confirm_rebind=bool(payload.get("confirmRebind", False)),
+                    expected_place_file=str(payload.get("expectedPlaceFile") or ""),
+                    project_id=str(payload.get("projectId") or payload.get("expectedProjectId") or ""),
+                    old_studio_id=str(payload.get("oldStudioId") or ""),
                 )
             if action == "attach_vfx_sync":
                 return await cf.attach_vfx_and_sync(
