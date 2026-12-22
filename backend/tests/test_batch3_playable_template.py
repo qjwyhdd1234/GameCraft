@@ -26,6 +26,18 @@ class _FakeRobloxPlayableBridge:
         return list(self.connected_studios)
 
     async def execute_luau(self, luau: str, studio_id: str | None = None, timeout: float = 16.0) -> dict:
+        if "hasPlayableRoot" in luau and "stillHasRoot" not in luau:
+            return {
+                "ok": True,
+                "wsChildren": ["Baseplate", "Camera", "Terrain"] + (["__GAS_PLAYABLE_RAINY_CAMP__"] if self.deployed else []),
+                "hasPlayableRoot": self.deployed,
+                "hasServerScript": self.deployed,
+                "hasViewScript": self.deployed,
+                "rootOwner": "",
+                "serverScriptOwner": "",
+                "viewScriptOwner": "",
+                "lighting": {"clockTime": 14.0, "fogStart": 0.0, "fogEnd": 500.0, "fogColor": [192, 200, 210]},
+            }
         if 'local rootName = "__GAS_PLAYABLE_RAINY_CAMP__"' in luau:
             self.deployed = True
             self.attrs = dict(DEFAULT_RAINY_CAMP_PARAMS)
@@ -33,7 +45,19 @@ class _FakeRobloxPlayableBridge:
                 m = re.search(rf'{k}=([0-9.]+)', luau)
                 if m:
                     self.attrs[k] = float(m.group(1))
-            return {"ok": True, "root": "Workspace.__GAS_PLAYABLE_RAINY_CAMP__", "spawn": "WayfindingSpawn", "campfire": "CampfireGoal", "prompt": "LightCampfirePrompt"}
+            return {
+                "ok": True,
+                "root": "Workspace.__GAS_PLAYABLE_RAINY_CAMP__",
+                "spawn": "WayfindingSpawn",
+                "campfire": "CampfireGoal",
+                "prompt": "LightCampfirePrompt",
+                "postDeployLighting": {
+                    "clockTime": 0.5,
+                    "fogStart": 12.0,
+                    "fogEnd": float(self.attrs["fogEnd"]),
+                    "fogColor": [16, 22, 34],
+                },
+            }
         if "local patch = HttpService:JSONDecode(" in luau:
             if not self.deployed:
                 return {"ok": False, "error": "Playable root not found"}

@@ -38,6 +38,7 @@ from ..engines.studio_bridge import StudioBridge
 from .domain_workflows import (
     build_domain_stage_plan,
     classify_workflow_domain,
+    is_followup_confirmation_text,
     list_workflow_domains,
 )
 from .models import (
@@ -943,6 +944,7 @@ def infer_verification_contract(
     has_picks: bool,
     stage_gate_kind: str = "",
     workflow_domain: str = "",
+    prior_workflow_domain: str = "",
 ) -> dict[str, str]:
     """Determine mandatory verification evidence for the current turn/stage."""
     if mode in ("plan", "ask"):
@@ -951,18 +953,34 @@ def infer_verification_contract(
         return {"required": stage_gate_kind, "reason": f"阶段合约指定：{stage_gate_kind}"}
 
     txt = user_text or ""
+    if not workflow_domain and prior_workflow_domain and is_followup_confirmation_text(txt):
+        workflow_domain = prior_workflow_domain
     mutated = studio_touched or bool(code_touched_files) or model_touched or has_picks
     if not mutated:
         return {"required": "none", "reason": "本轮未改动场景或代码"}
 
-    if workflow_domain == "animation_vfx" or (_MOTION_RE.search(txt) and (studio_touched or model_touched or has_picks)):
+    if workflow_domain == "animation_vfx" and _MOTION_RE.search(txt):
         return {"required": "motion", "reason": "涉及模型动作/动画/特效，必须输出多帧动态预览"}
+    if _MOTION_RE.search(txt) and (studio_touched or model_touched or has_picks):
+        # Pure static light/color/lamp edits (e.g. "提灯的光效", "暖光") must NOT force 8-frame motion captures.
+        _is_static_light_only = bool(
+            re.search(r"(光效|灯光|灯|提灯|暖黄|暖色|冷色|颜色|换色|改色|pointlight|spotlight|brightness|color)", txt, re.IGNORECASE)
+            and not re.search(r"(动作|动画|摆动|旋转|飘动|闪烁|粒子|火星|火花|烟雾|刀光|骨骼|走路|跑步|待机|循环|Keyframe|Animation|walk|run|idle|swing|spin|trail|beam)", txt, re.IGNORECASE)
+        )
+        if not _is_static_light_only:
+            return {"required": "motion", "reason": "涉及模型动作/动画/特效，必须输出多帧动态预览"}
 
     luau_touched = any(f.lower().endswith((".luau", ".lua")) for f in code_touched_files)
     if workflow_domain == "ui_hud" and (luau_touched or studio_touched) and not re.search(r"(报错|bug|玩法|服务端|存档)", txt, re.IGNORECASE):
         return {"required": "ui", "reason": "涉及 UI/HUD 响应式布局，必须通过四端多屏越界与触控体检"}
 
-    if workflow_domain == "gameplay_system" or (_GAMEPLAY_RE.search(txt) and (luau_touched or studio_touched)):
+    # Pure appearance / color / material / revert requests must NOT trigger Playtest & Remote security audits!
+    _is_pure_appearance_edit = bool(
+        not luau_touched
+        and re.search(r"(颜色|色彩|改色|换色|改回|恢复原|暖黄|暖色|冷色|蓝色|红色|绿色|黄色|白色|亮度|灯|屋顶|窗户|材质|透明度|位置|移动|缩放)", txt, re.IGNORECASE)
+        and not _GAMEPLAY_RE.search(txt)
+    )
+    if (workflow_domain == "gameplay_system" and not _is_pure_appearance_edit) or (_GAMEPLAY_RE.search(txt) and (luau_touched or studio_touched)):
         return {"required": "gameplay", "reason": "涉及玩法/UI/交互脚本，必须执行 Playtest 实机验收与 0 报错检查"}
 
     if studio_touched or model_touched or has_picks:

@@ -104,6 +104,135 @@ def _is_studio_disconnect_error(err: Any) -> bool:
     return bool(txt and _STUDIO_DISCONNECT_RE.search(txt))
 
 
+_ZERO_MUTATION_KEYS = (
+    "changed",
+    "updated",
+    "modified",
+    "count",
+    "changedCount",
+    "updatedCount",
+    "modifiedCount",
+    "affected",
+    "affectedCount",
+    "reverted",
+    "revertedCount",
+    "created",
+    "removed",
+)
+_NO_OP_TEXT_RE = re.compile(
+    r"(?:^|\b)(?:"
+    r"0\s+(?:part|parts|instance|instances|object|objects|window|windows|changed|updated|modified|reverted)|"
+    r"(?:changed|updated|modified|reverted|affected)\s*[:=]\s*0|"
+    r"not\s+found|missing\s+target|no\s+matching|"
+    r"returned\s+nil|was\s+nil|is\s+nil"
+    r")\b",
+    flags=re.IGNORECASE,
+)
+_CONSOLE_FAILURE_RE = re.compile(
+    r"(?:未找到|找不到|不存在|失败|无法|not\s+found|missing|returned\s+nil|\bnil\b|failed|error|cannot|unable)",
+    flags=re.IGNORECASE,
+)
+
+
+def _strip_luau_comments(src: str) -> str:
+    no_block = re.sub(r"--\[(=*)\[.*?\]\1\]", "", src or "", flags=re.DOTALL)
+    return re.sub(r"--[^\n]*", "", no_block)
+
+
+def _has_non_recursive_find_first_child(clean_src: str) -> bool:
+    """Detect FindFirstChild(name) calls missing the recursive `, true` second argument."""
+    for m in re.finditer(r":\s*FindFirstChild\s*\(([^()]*)\)", clean_src):
+        arg_str = m.group(1).strip()
+        if not arg_str:
+            continue
+        if "," not in arg_str:
+            return True
+    return False
+
+
+def _detect_console_warning_failure(console_warnings: list[str]) -> bool:
+    return any(_CONSOLE_FAILURE_RE.search(str(w or "")) for w in console_warnings)
+
+
+def _analyze_luau_mutation_risks(script_src: str) -> list[str]:
+    """Static zero-LLM warnings for classic Luau mutation pitfalls seen in live-Studio runs."""
+    clean = _strip_luau_comments(script_src)
+    warnings: list[str] = []
+
+    # 1. Attachment.WorldPosition assigned BEFORE .Parent =
+    m_wp = re.search(r"\b([A-Za-z_]\w*)\s*\.\s*WorldPosition\s*=", clean)
+    if m_wp:
+        var_name = m_wp.group(1)
+        m_par = re.search(rf"\b{re.escape(var_name)}\s*\.\s*Parent\s*=", clean)
+        if m_par and m_wp.start() < m_par.start():
+            warnings.append(
+                f"world_position_before_parent: `{var_name}.WorldPosition` is assigned before `{var_name}.Parent`; "
+                "set `.Parent` first so Roblox computes WorldPosition in the target frame instead of doubling offset."
+            )
+
+    # 2. PointLight/SpotLight/SurfaceLight has no .Position property
+    if re.search(r"(?:PointLight|SpotLight|SurfaceLight)\b", clean, flags=re.IGNORECASE) and re.search(
+        r"\b\w*light\w*\s*\.\s*Position\s*=", clean, flags=re.IGNORECASE
+    ):
+        warnings.append(
+            "light_has_no_position: Light instances (PointLight/SpotLight/SurfaceLight) do not have a `.Position` property; "
+            "parent the Light to a BasePart or Attachment."
+        )
+
+    # 3. Non-existent ChangeHistoryService:GetRecordingIds()
+    if re.search(r"GetRecordingIds\s*\(", clean):
+        warnings.append(
+            "nonexistent_api_get_recording_ids: `ChangeHistoryService:GetRecordingIds()` does not exist in Roblox Luau."
+        )
+
+    # 4. pcall wrapping mutating code without capturing/reporting the error
+    if re.search(r"\bpcall\s*\(", clean) and _is_mutating_luau(clean):
+        if re.search(r"(?:^|[\n;])\s*pcall\s*\(", clean):
+            warnings.append(
+                "silent_pcall_mutation: `pcall(...)` wraps a mutation without capturing or reporting its error; "
+                "capture `local ok, err = pcall(...)` and return/print `err` on failure."
+            )
+
+    # 5. FindFirstChild(name) without recursive `, true` in mutating scripts
+    if _is_mutating_luau(clean) and _has_non_recursive_find_first_child(clean):
+        warnings.append(
+            "find_first_child_non_recursive: `FindFirstChild(name)` only checks direct children; "
+            "pass `FindFirstChild(name, true)` when targeting descendants inside folders/models, and return verified before/after property values."
+        )
+
+    return warnings
+
+
+def _detect_silent_noop_mutation(res: Any) -> tuple[bool | None, str]:
+    """Check execute_luau return value for explicit zero-mutation or missing-target signals.
+
+    Returns (mutation_verified_or_none, warning_code).
+    """
+    if res is None:
+        return None, ""
+    if isinstance(res, dict):
+        has_pos = any(
+            isinstance(res.get(k), (int, float)) and not isinstance(res.get(k), bool) and res[k] > 0
+            for k in _ZERO_MUTATION_KEYS
+        ) or any(
+            isinstance(res.get(k), list) and len(res.get(k)) > 0
+            for k in ("changed", "updated", "modified", "created", "reverted", "removed")
+        )
+        if has_pos:
+            return True, ""
+        if any(k in res and res.get(k) in (0, 0.0, False, []) for k in _ZERO_MUTATION_KEYS):
+            return False, "no_confirmed_mutations"
+        for v in res.values():
+            if isinstance(v, str) and _NO_OP_TEXT_RE.search(v):
+                return False, "no_confirmed_mutations"
+        return None, ""
+    if isinstance(res, str):
+        s = res.strip()
+        if s and _NO_OP_TEXT_RE.search(s):
+            return False, "no_confirmed_mutations"
+    return None, ""
+
+
 def _detect_luau_error(res: Any) -> str | None:
     """Detect Roblox Studio Luau runtime/syntax errors hidden inside execute_luau string outputs."""
     if isinstance(res, dict):
@@ -824,8 +953,10 @@ TOOL_SCHEMAS.append(_READ_SKILL_SECTION_SCHEMA)
 _DISCOVER_CAPABILITIES_SCHEMA: dict[str, Any] = {
     "name": "discover_capabilities",
     "description": (
-        "动态查询当前 GameCraft 可用的真实能力清单（已注册工具、当前引擎适配状态、Studio 连接状态、"
-        "51 个正式 Skill 分类、已知限制与安全护栏）。可选 query 一键搜索匹配工具 + Skill + 引擎能力。"
+        "动态查询本轮实际可用的真实能力清单（严格与当前轮下发工具集合一致）："
+        "返回 availableInCurrentTurn、allCapabilities、unavailableInCurrentTurn（含不可用原因与启用方式）、"
+        "51 个正式 Skill 分类、引擎适配状态与安全护栏。"
+        "如需在当前轮临时解锁未下发但获允许的工具，可传 request_tools 或 request_domain（由宿主独立校验权限）。"
     ),
     "parameters": {
         "type": "object",
@@ -837,6 +968,15 @@ _DISCOVER_CAPABILITIES_SCHEMA: dict[str, Any] = {
             "domain": {
                 "type": "string",
                 "description": "可选领域过滤（如 modeling / map / vfx / audio / code / qa / studio / skills）。",
+            },
+            "request_tools": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "可选：申请在当前轮临时解锁的工具名列表（宿主会校验只读/Studio/引擎权限）。",
+            },
+            "request_domain": {
+                "type": "string",
+                "description": "可选：申请在当前轮临时解锁的领域名（如 level_design / map_level / modeling）。",
             },
         },
         "required": [],
@@ -873,6 +1013,124 @@ def _classify_tool_domain(tool_name: str, desc: str) -> str:
     return "general"
 
 
+_DESTRUCTIVE_TOOL_NAMES: frozenset[str] = frozenset(
+    {
+        "studio_execute_luau",
+        "studio_apply_scene_patch",
+        "roblox_open_cloud_upload_asset",
+        "roblox_open_cloud_invoke",
+        "roblox_insert_asset",
+    }
+)
+
+_DISABLED_LOCAL_SUBAGENT_TOOLS: frozenset[str] = frozenset(
+    {
+        "spawn_worker",
+        "delegate_subagent",
+    }
+)
+
+_REQUEST_DOMAIN_TOOLS: dict[str, tuple[str, ...]] = {
+    "level_design": ("map_editor_action", "studio_scene_graph", "studio_audit_scene"),
+    "map_level": ("map_editor_action", "studio_scene_graph", "studio_audit_scene", "vfx_workbench_action"),
+    "map": ("map_editor_action", "studio_scene_graph", "studio_audit_scene"),
+    "modeling": ("asset_workbench_action", "inspect_glb", "sculta_eval", "blender_run", "model_part_sculpt"),
+    "scene_prop_foliage": ("asset_workbench_action", "map_editor_action", "inspect_glb"),
+    "vfx": ("vfx_workbench_action",),
+    "animation_vfx": ("vfx_workbench_action", "studio_capture_motion_preview"),
+    "lighting_atmosphere": ("map_editor_action", "vfx_workbench_action", "studio_scene_graph"),
+    "playtest": ("playable_loop_action", "studio_verify_gameplay"),
+}
+
+
+def _describe_tool_entry(t: dict[str, Any], *, compact: bool = False) -> dict[str, Any]:
+    tname = str(t.get("name") or "")
+    tdesc = str(t.get("description") or "")
+    tdom = _classify_tool_domain(tname, tdesc)
+    is_ro = tname in READ_ONLY_TOOL_NAMES
+    if is_ro:
+        side_effect = "read_only"
+    elif tname in _DESTRUCTIVE_TOOL_NAMES:
+        side_effect = "destructive"
+    else:
+        side_effect = "mutating"
+    params_obj = t.get("parameters") if isinstance(t.get("parameters"), dict) else {}
+    props = params_obj.get("properties") if isinstance(params_obj.get("properties"), dict) else {}
+    req = list(params_obj.get("required") or [])
+    studio_req = tname in STUDIO_TOOL_NAMES
+    verification = (
+        "none_read_only"
+        if is_ro
+        else ("studio_readback" if studio_req or tname in ("map_editor_action", "vfx_workbench_action", "creation_flow_action", "playable_loop_action") else "local_readback")
+    )
+    recovery = (
+        "not_needed"
+        if is_ro
+        else ("checkpoint_or_3way_undo" if tname in ("map_editor_action", "creation_flow_action", "asset_workbench_action", "vfx_workbench_action", "playable_loop_action", "write_file", "edit_file") else "manual_or_checkpoint")
+    )
+    if compact:
+        return {
+            "name": tname,
+            "domain": tdom,
+            "readOnly": is_ro,
+            "sideEffect": side_effect,
+            "studioRequired": studio_req,
+        }
+    return {
+        "name": tname,
+        "domain": tdom,
+        "readOnly": is_ro,
+        "sideEffect": side_effect,
+        "studioRequired": studio_req,
+        "scope": "studio" if studio_req else ("workbench" if tname.endswith("_action") else "local"),
+        "requiredParams": req[:6],
+        "paramNames": list(props.keys())[:10],
+        "verification": verification,
+        "recovery": recovery,
+        "description": tdesc[:80],
+    }
+
+
+def _explain_unavailable_tool(
+    tname: str,
+    *,
+    read_only: bool,
+    allow_studio: bool,
+    workflow_domain: str,
+    micro_fast: bool,
+    strength_profile: dict[str, Any] | None,
+    task_stage: str,
+    studio_connected: bool,
+    engine: str,
+) -> tuple[str, str]:
+    if tname in _DISABLED_LOCAL_SUBAGENT_TOOLS:
+        return "disabled_by_policy", "本地自定义子代理委派工具默认保持关闭。"
+    if read_only and tname not in READ_ONLY_TOOL_NAMES:
+        return "read_only_mode", "当前为只读模式（Ask/Plan/QA）；切换至可执行 Agent 模式后可用。"
+    if not allow_studio and tname in STUDIO_TOOL_NAMES:
+        return "requires_studio_connection", "当前会话禁止访问 Studio 或为离线隔离角色；启用 Studio 连接后可用。"
+    if engine == "godot" and tname in ("roblox_open_cloud_upload_asset", "roblox_open_cloud_invoke", "roblox_search_asset", "roblox_insert_asset", "vfx_workbench_action"):
+        return "unsupported_on_engine", "当前引擎适配器（godot）不支持该操作；切换至 Roblox 项目后可用。"
+    if micro_fast and tname in _MICRO_FAST_EXCLUDED_TOOLS:
+        return "micro_fast_pruned", "极速通道（micro_fast）裁剪了重型工具；可通过 discover_capabilities(request_tools=[...]) 申请或切换标准/持续模式。"
+    if strength_profile and isinstance(strength_profile, dict) and strength_profile.get("allowBatchMutations") is False and tname in _BATCH_MUTATION_TOOLS:
+        return "strength_tier_gated", "当前模型强度档位限制批量写入；需升级强度档位或拆分为单步写入。"
+    stage_l = (task_stage or "").strip().lower()
+    if stage_l in ("verify", "audit", "qa", "inspect") and tname in _VERIFY_STAGE_EXCLUDED_TOOLS:
+        return "requires_scope_expansion", "当前处于验收/质检阶段，已收窄写入工具；可在执行阶段或通过 request_tools 申请解锁。"
+    dom = (workflow_domain or "").strip().lower()
+    if dom and dom not in ("auto", "design_orchestration"):
+        if tname in _DOMAIN_EXCLUDED_TOOLS.get(dom, frozenset()):
+            return "requires_scope_expansion", f"当前领域（{dom}）未默认下发该工具；可调用 discover_capabilities(request_tools=['{tname}']) 申请本轮临时解锁。"
+        if dom in ("ui_hud", "audio_camera_feel", "gameplay_system", "debug_qa_opt") and tname in _AUDIO_UI_EXCLUDED_WORKBENCH_TOOLS:
+            return "requires_scope_expansion", f"当前领域（{dom}）默认精简了跨领域工作台工具；可调用 discover_capabilities(request_tools=['{tname}']) 申请本轮解锁。"
+        if dom == "lighting_atmosphere" and tname in {"model_part_sculpt", "blender_run", "sculta_eval", "inspect_glb", "asset_workbench_action"}:
+            return "requires_scope_expansion", f"当前领域（{dom}）未默认下发建模工具；可调用 discover_capabilities(request_tools=['{tname}']) 申请解锁。"
+    if tname in STUDIO_TOOL_NAMES and not studio_connected:
+        return "requires_studio_connection", "请先打开 Roblox Studio 测试 Place 并确认 Companion 插件已连接。"
+    return "requires_scope_expansion", f"可通过 discover_capabilities(request_tools=['{tname}']) 申请在当前轮解锁。"
+
+
 def build_capability_manifest(
     *,
     engine: str = "roblox",
@@ -882,8 +1140,18 @@ def build_capability_manifest(
     domain: str = "",
     read_only: bool = False,
     allow_studio: bool = True,
+    workflow_domain: str = "",
+    micro_fast: bool = False,
+    strength_profile: dict[str, Any] | None = None,
+    task_stage: str = "",
+    expanded_tools: set[str] | frozenset[str] | list[str] | tuple[str, ...] | None = None,
 ) -> dict[str, Any]:
-    """Dynamically assemble the real, non-hallucinated GameCraft capability manifest."""
+    """Dynamically assemble the real, single-source GameCraft capability manifest.
+
+    `availableInCurrentTurn` is computed strictly from `get_tool_schemas(...)` with
+    the exact same turn filter arguments used by all 4 orchestrator protocol loops.
+    Discovery NEVER grants execution authority.
+    """
     from .knowledge import list_skills_catalog, search_skills
     from ..engines.multi_engine_adapter import ENGINE_CAPABILITIES
 
@@ -891,29 +1159,60 @@ def build_capability_manifest(
     q = str(query or "").strip()
     q_low = q.lower()
     dom_filter = str(domain or "").strip().lower()
+    exp_set = set(expanded_tools or ())
 
-    active_schemas = get_tool_schemas(read_only=read_only, allow_studio=allow_studio)
+    active_schemas = get_tool_schemas(
+        read_only=read_only,
+        allow_studio=allow_studio,
+        workflow_domain=workflow_domain,
+        micro_fast=micro_fast,
+        strength_profile=strength_profile,
+        task_stage=task_stage,
+        expanded_tools=exp_set,
+    )
+    active_names = {str(t.get("name") or "") for t in active_schemas}
+
+    available_in_turn: list[dict[str, Any]] = []
     by_domain: dict[str, list[dict[str, Any]]] = {}
     matched_tools: list[dict[str, Any]] = []
     for t in active_schemas:
-        tname = str(t.get("name") or "")
-        tdesc = str(t.get("description") or "")
-        tdom = _classify_tool_domain(tname, tdesc)
-        if dom_filter and dom_filter != tdom:
+        full_entry = _describe_tool_entry(t)
+        compact_entry = _describe_tool_entry(t, compact=True)
+        if dom_filter and dom_filter != full_entry["domain"]:
             continue
-        is_ro = tname in READ_ONLY_TOOL_NAMES
-        entry = {
-            "name": tname,
-            "domain": tdom,
-            "readOnly": is_ro,
-            "studioRequired": tname in STUDIO_TOOL_NAMES,
-            "description": tdesc[:180],
-        }
-        by_domain.setdefault(tdom, []).append(entry)
+        available_in_turn.append(compact_entry)
+        by_domain.setdefault(compact_entry["domain"], []).append(compact_entry)
         if q:
-            hay = f"{tname} {tdom} {tdesc}".lower()
+            hay = f"{full_entry['name']} {full_entry['domain']} {full_entry['description']}".lower()
             if q_low in hay or any(tok in hay for tok in q_low.split() if len(tok) >= 2):
-                matched_tools.append(entry)
+                matched_tools.append(full_entry)
+
+    all_capabilities: list[dict[str, Any]] = []
+    unavailable_in_turn: list[dict[str, Any]] = []
+    for t in TOOL_SCHEMAS:
+        entry = _describe_tool_entry(t, compact=True)
+        if dom_filter and dom_filter != entry["domain"]:
+            continue
+        all_capabilities.append(entry)
+        if entry["name"] not in active_names:
+            reason, how = _explain_unavailable_tool(
+                entry["name"],
+                read_only=read_only,
+                allow_studio=allow_studio,
+                workflow_domain=workflow_domain,
+                micro_fast=micro_fast,
+                strength_profile=strength_profile,
+                task_stage=task_stage,
+                studio_connected=studio_connected,
+                engine=eng,
+            )
+            unavailable_in_turn.append(
+                {
+                    **entry,
+                    "reason": reason,
+                    "howToEnable": how,
+                }
+            )
 
     cat = list_skills_catalog(limit=51)
     skills_clusters: dict[str, int] = {}
@@ -941,7 +1240,6 @@ def build_capability_manifest(
         if q and (q_low in f"{op_name} {rec['note']}".lower()):
             matched_engine_caps.append(rec)
 
-    # Dynamically reflect Phase 2 Batch 2 spatial raycast & playtest safe recovery capabilities
     eng_caps["spatial_probe"] = {
         "operation": "spatial_probe",
         "status": "supported" if (eng == "roblox" and studio_connected) else ("requires_studio_connection" if eng == "roblox" else "unsupported"),
@@ -966,6 +1264,7 @@ def build_capability_manifest(
         limitations.insert(0, "当前未检测到已连接的 Roblox Studio 实机 Place（本地草稿、Skill、地图离线准备仍可用）。")
 
     guardrails = [
+        "发现目录不授予执行权限：只读模式或未连接 Studio 时，执行器独立拒绝任何越权调用。",
         "高风险操作（清空/批量删除/实机写回）与硬约束冲突必须通过服务端单次确认计划（pendingOperationId）。",
         "一键撤回仅在回执 status='committed' 且 mutated=true 且绑定本轮 checkpointId/undoToken 时可用。",
         "所有 Studio 写回与 VFX 挂载在写入前验证 target projectId 与 studioId，工程切换或副本同名立即停写。",
@@ -977,7 +1276,19 @@ def build_capability_manifest(
         "engine": eng,
         "connected": bool(studio_connected),
         "studioCount": int(studio_count),
+        "turnContext": {
+            "workflowDomain": str(workflow_domain or ""),
+            "microFast": bool(micro_fast),
+            "readOnly": bool(read_only),
+            "allowStudio": bool(allow_studio),
+            "taskStage": str(task_stage or ""),
+            "expandedTools": sorted(exp_set),
+        },
         "toolCount": len(active_schemas),
+        "globalToolCount": len(TOOL_SCHEMAS),
+        "availableInCurrentTurn": available_in_turn,
+        "allCapabilities": all_capabilities,
+        "unavailableInCurrentTurn": unavailable_in_turn,
         "availableSkills": int(cat.get("total") or 0),
         "skillClusters": skills_clusters,
         "capabilities": by_domain,
@@ -1123,8 +1434,9 @@ def get_tool_schemas(
     micro_fast: bool = False,
     strength_profile: dict[str, Any] | None = None,
     task_stage: str = "",
+    expanded_tools: set[str] | frozenset[str] | list[str] | tuple[str, ...] | None = None,
 ) -> list[dict[str, Any]]:
-    """Return filtered tool schemas respecting read-only mode, Studio isolation, lane, domain, strength, and stage."""
+    """Return filtered tool schemas respecting read-only mode, Studio isolation, lane, domain, strength, stage, and turn scope expansions."""
     if workflow_domain == "editor_plan" and read_only and not allow_studio:
         return []
     base = READ_ONLY_TOOL_SCHEMAS if read_only else TOOL_SCHEMAS
@@ -1148,6 +1460,22 @@ def get_tool_schemas(
     stage_l = (task_stage or "").strip().lower()
     if stage_l in ("verify", "audit", "qa", "inspect"):
         excluded.update(_VERIFY_STAGE_EXCLUDED_TOOLS)
+
+    # Apply host-approved turn-scoped expansions ONLY for domain/micro_fast/stage exclusions.
+    # NEVER bypass read_only, allow_studio=False, strength tier gates, or disabled subagent policy!
+    if expanded_tools:
+        for req_name in expanded_tools:
+            rn = str(req_name or "").strip()
+            if not rn or rn in _DISABLED_LOCAL_SUBAGENT_TOOLS:
+                continue
+            if read_only and rn not in READ_ONLY_TOOL_NAMES:
+                continue
+            if not allow_studio and rn in STUDIO_TOOL_NAMES:
+                continue
+            if strength_profile and isinstance(strength_profile, dict) and strength_profile.get("allowBatchMutations") is False and rn in _BATCH_MUTATION_TOOLS:
+                continue
+            excluded.discard(rn)
+
     excluded.discard("read_skill_section")
     excluded.discard("discover_capabilities")
     if not excluded:
@@ -1228,6 +1556,79 @@ class LocalToolExecutor:
         self.latest_gameplay_result: dict[str, Any] | None = None
         self.latest_render_path: Path | None = None
         self.archived_luau_scripts: list[str] = []
+        # R2.1: Active turn context & host-approved scope expansions for discover_capabilities parity
+        self.turn_workflow_domain: str = ""
+        self.turn_micro_fast: bool = False
+        self.turn_strength_profile: dict[str, Any] | None = None
+        self.turn_task_stage: str = ""
+        self.expanded_tools: set[str] = set()
+
+    def set_turn_tool_context(
+        self,
+        *,
+        workflow_domain: str = "",
+        micro_fast: bool = False,
+        strength_profile: dict[str, Any] | None = None,
+        task_stage: str = "",
+    ) -> None:
+        self.turn_workflow_domain = str(workflow_domain or "")
+        self.turn_micro_fast = bool(micro_fast)
+        self.turn_strength_profile = dict(strength_profile) if isinstance(strength_profile, dict) else None
+        self.turn_task_stage = str(task_stage or "")
+
+    def request_scope_expansion(
+        self,
+        *,
+        request_tools: list[str] | None = None,
+        request_domain: str = "",
+        studio_connected: bool = False,
+    ) -> dict[str, Any]:
+        """Host-enforced controlled expansion for the current turn (never grants unauthorized access)."""
+        known_names = {str(t.get("name") or "") for t in TOOL_SCHEMAS}
+        candidates: list[str] = []
+        for x in request_tools or []:
+            s = str(x or "").strip()
+            if s and s not in candidates:
+                candidates.append(s)
+        rdom = str(request_domain or "").strip().lower()
+        if rdom and rdom in _REQUEST_DOMAIN_TOOLS:
+            for s in _REQUEST_DOMAIN_TOOLS[rdom]:
+                if s not in candidates:
+                    candidates.append(s)
+        approved: list[str] = []
+        denied: list[dict[str, str]] = []
+        for tname in candidates:
+            if tname not in known_names:
+                denied.append({"tool": tname, "reason": "denied_unknown_tool"})
+                continue
+            if tname in _DISABLED_LOCAL_SUBAGENT_TOOLS:
+                denied.append({"tool": tname, "reason": "denied_disabled_by_policy"})
+                continue
+            if self.read_only and tname not in READ_ONLY_TOOL_NAMES:
+                denied.append({"tool": tname, "reason": "denied_read_only_mode"})
+                continue
+            if not self.allow_studio and tname in STUDIO_TOOL_NAMES:
+                denied.append({"tool": tname, "reason": "denied_studio_forbidden"})
+                continue
+            if tname in STUDIO_TOOL_NAMES and not studio_connected:
+                denied.append({"tool": tname, "reason": "denied_studio_disconnected"})
+                continue
+            if (
+                self.turn_strength_profile
+                and self.turn_strength_profile.get("allowBatchMutations") is False
+                and tname in _BATCH_MUTATION_TOOLS
+            ):
+                denied.append({"tool": tname, "reason": "denied_strength_tier_gated"})
+                continue
+            self.expanded_tools.add(tname)
+            approved.append(tname)
+        return {
+            "requestedTools": candidates,
+            "requestedDomain": rdom,
+            "approved": approved,
+            "denied": denied,
+            "expandedTools": sorted(self.expanded_tools),
+        }
 
     def _track_script_file(self, rel_path: str, content: str = "") -> None:
         if rel_path not in self.code_touched_files:
@@ -1644,13 +2045,34 @@ class LocalToolExecutor:
         if name == "studio_execute_luau":
             script_src = str(args["script"])
             mutated = _is_mutating_luau(script_src)
+            static_warnings = _analyze_luau_mutation_risks(script_src) if mutated else []
             if mutated:
                 await self._ensure_before_studio_frame("修改前初始实机")
-            res = await self.studio_bridge.execute_luau(script_src)
+            console_warnings: list[str] = []
+            try:
+                res = await self.studio_bridge.execute_luau(script_src, capture_warnings=True)
+            except TypeError:
+                # Backward-compat for test doubles whose execute_luau doesn't accept capture_warnings
+                res = await self.studio_bridge.execute_luau(script_src)
+            consume_fn = getattr(self.studio_bridge, "consume_last_console_warnings", None)
+            if callable(consume_fn):
+                cw = consume_fn()
+                if isinstance(cw, list):
+                    console_warnings = [str(x) for x in cw if str(x).strip()]
             luau_err = _detect_luau_error(res)
             if luau_err:
-                return {"ok": False, "error": luau_err, "result": res}
+                err_out: dict[str, Any] = {"ok": False, "error": luau_err, "result": res}
+                if isinstance(res, dict) and res.get("errorCode"):
+                    err_out["errorCode"] = res["errorCode"]
+                if console_warnings:
+                    err_out["consoleWarnings"] = console_warnings
+                if static_warnings:
+                    err_out["warnings"] = static_warnings
+                return err_out
             archived_path = ""
+            mutation_verified: bool | None = None
+            noop_warning = ""
+            console_fail = _detect_console_warning_failure(console_warnings) if console_warnings else False
             if mutated:
                 self.studio_touched = True
                 self.studio_mutated = True
@@ -1658,9 +2080,39 @@ class LocalToolExecutor:
                 self.visual_verified = False
                 archived_path = self._archive_mutating_luau(script_src)
                 await self._maybe_capture_live_studio_step(f"场景修改 #{len(self.evolution_steps)}")
-            out = {"ok": True, "mutated": mutated, "result": res}
+                mutation_verified, noop_warning = _detect_silent_noop_mutation(res)
+                if console_fail:
+                    mutation_verified = False
+                    noop_warning = "console_warning_failure"
+            out: dict[str, Any] = {"ok": True, "mutated": mutated, "result": res}
             if archived_path:
                 out["archivedScript"] = archived_path
+            if console_warnings:
+                out["consoleWarnings"] = console_warnings
+            warnings = list(static_warnings)
+            if mutated:
+                if mutation_verified is False:
+                    out["mutationVerified"] = False
+                    out["warning"] = noop_warning or "no_confirmed_mutations"
+                    if console_fail:
+                        warnings.append(
+                            "console_warning_failure: captured Studio console warn() indicates a target was not found or failed; "
+                            "do NOT claim the change succeeded or guess revert colors — fix the lookup and read back live Studio values."
+                        )
+                    else:
+                        warnings.append(
+                            "no_confirmed_mutations: script returned zero/nil/not-found mutation evidence; "
+                            "do NOT claim the change succeeded without reading back live Studio values."
+                        )
+                elif mutation_verified is True:
+                    out["mutationVerified"] = True
+            elif console_fail:
+                out["consoleWarningFailure"] = True
+                warnings.append(
+                    "console_warning_failure: captured Studio console warn() reported a missing target or error."
+                )
+            if warnings:
+                out["warnings"] = warnings
             return out
 
         if name == "studio_capture_snapshot":
@@ -2532,7 +2984,16 @@ class LocalToolExecutor:
                     studio_connected = studio_count > 0
                 except Exception:
                     studio_connected = False
-            return build_capability_manifest(
+            expansion_result: dict[str, Any] | None = None
+            req_tools = args.get("request_tools") if isinstance(args.get("request_tools"), list) else None
+            req_dom = str(args.get("request_domain") or "").strip()
+            if req_tools or req_dom:
+                expansion_result = self.request_scope_expansion(
+                    request_tools=req_tools,
+                    request_domain=req_dom,
+                    studio_connected=studio_connected,
+                )
+            manifest = build_capability_manifest(
                 engine=self.project_kind or "roblox",
                 studio_connected=studio_connected,
                 studio_count=studio_count,
@@ -2540,7 +3001,15 @@ class LocalToolExecutor:
                 domain=str(args.get("domain") or ""),
                 read_only=bool(self.read_only),
                 allow_studio=bool(self.allow_studio),
+                workflow_domain=self.turn_workflow_domain,
+                micro_fast=self.turn_micro_fast,
+                strength_profile=self.turn_strength_profile,
+                task_stage=self.turn_task_stage,
+                expanded_tools=self.expanded_tools,
             )
+            if expansion_result is not None:
+                manifest["scopeExpansion"] = expansion_result
+            return manifest
 
         if name == "read_skill_section":
             from .knowledge import list_skills_catalog, load_skill_section, search_skills

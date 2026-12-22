@@ -62,7 +62,7 @@ from .feature_builder import (
     update_build_step,
     upsert_feature_plan,
 )
-from .domain_workflows import compute_workflow_routing_telemetry, build_stage_execution_footer, classify_workflow_domain
+from .domain_workflows import compute_workflow_routing_telemetry, build_stage_execution_footer, classify_workflow_domain, is_followup_confirmation_text
 from .model_strength import collapse_stages_for_strength, record_turn_outcome_to_ledger, resolve_model_strength_profile
 from .workflow import (
     CheckpointManager,
@@ -81,6 +81,49 @@ from .workflow import (
 )
 
 ProgressCallback = Callable[[dict[str, Any]], Awaitable[None]]
+
+def _is_rate_limit_or_transient_error(exc: BaseException) -> bool:
+    txt = str(exc or "").lower()
+    return any(
+        tok in txt
+        for tok in (
+            "429",
+            "rate limit",
+            "rate_limit",
+            "quota",
+            "too many requests",
+            "generate_content_free_tier_requests",
+            "resource_exhausted",
+            "503",
+            "service unavailable",
+            "timeout",
+            "timed out",
+        )
+    )
+
+
+def _summarize_executed_tools(tool_events: list[dict[str, Any]]) -> str:
+    if not tool_events:
+        return ""
+    ok_names: list[str] = []
+    fail_names: list[str] = []
+    for ev in tool_events:
+        if not isinstance(ev, dict):
+            continue
+        t = str(ev.get("tool") or "").strip()
+        if not t or t in ("checkpoint", "intent_resolution"):
+            continue
+        if ev.get("ok") is False:
+            fail_names.append(t)
+        else:
+            ok_names.append(t)
+    parts: list[str] = []
+    if ok_names:
+        parts.append(f"已执行工具：{', '.join(ok_names[:8])}")
+    if fail_names:
+        parts.append(f"失败工具：{', '.join(fail_names[:4])}")
+    return "；".join(parts)
+
 
 _DELETE_INTENT_RE = re.compile(r"(删掉|删除|移除|去掉|干掉|清掉|摧毁|remove|delete|destroy)", re.IGNORECASE)
 _DECISION_FENCE_RE = re.compile(r"```dreamcraft-choice\s*\n([\s\S]*?)```", re.IGNORECASE)
@@ -1327,25 +1370,54 @@ class AgentOrchestrator:
                     if latest_img:
                         rework_imgs.append(latest_img)
                     rework_count += 1
-                    fix_reply = await self._invoke_provider(
-                        provider=provider,
-                        model_name=model_name,
-                        effort=effort,
-                        mode=mode,
-                        session_id=session_id,
-                        project_root=project_root,
-                        engine_cfg=engine_cfg,
-                        history=history,
-                        prompt_text=rework_prompt,
-                        attached_images=rework_imgs,
-                        executor=executor,
-                        tool_events=tool_events,
-                        system_prompt=system_prompt,
-                        emit=emit,
-                        metrics_acc=metrics_acc,
-                        thinking_sink=thinking_sink,
-                        max_steps=10,
-                    )
+                    try:
+                        fix_reply = await self._invoke_provider(
+                            provider=provider,
+                            model_name=model_name,
+                            effort=effort,
+                            mode=mode,
+                            session_id=session_id,
+                            project_root=project_root,
+                            engine_cfg=engine_cfg,
+                            history=history,
+                            prompt_text=rework_prompt,
+                            attached_images=rework_imgs,
+                            executor=executor,
+                            tool_events=tool_events,
+                            system_prompt=system_prompt,
+                            emit=emit,
+                            metrics_acc=metrics_acc,
+                            thinking_sink=thinking_sink,
+                            max_steps=10,
+                        )
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        is_rl = _is_rate_limit_or_transient_error(exc)
+                        err_txt = str(exc).strip()[:240]
+                        gate_verdict["gateDegraded"] = True
+                        gate_verdict["gateError"] = err_txt
+                        gate_verdict["criticStatus"] = "rate_limited" if is_rl else "provider_error"
+                        tool_events.append(
+                            {
+                                "tool": "gate_rework",
+                                "ok": False,
+                                "summary": f"硬门禁自动返工跳过（{'限流 429' if is_rl else '模型错误'}）：{err_txt[:120]}",
+                            }
+                        )
+                        await emit(
+                            {
+                                "type": "workflow_gate",
+                                "status": "degraded",
+                                "kind": contract["required"],
+                                "attempt": attempt + 1,
+                                "maxAttempts": max_retries + 1,
+                                "detail": f"本轮已保留已完成修改；门禁返工因{'限流' if is_rl else '模型异常'}降级跳过。",
+                                "gateDegraded": True,
+                                "gateError": err_txt,
+                            }
+                        )
+                        break
                     if fix_reply:
                         reply_text = f"{reply_text}\n\n---\n**【硬验收门禁自动返工】**\n{fix_reply}".strip()
                     if is_cli:
@@ -1365,18 +1437,32 @@ class AgentOrchestrator:
         target_img = self._latest_visual_image_path(executor)
         if want_critic and target_img is not None and not gate_verdict.get("fatalDisconnect") and not executor.studio_disconnected:
             await emit({"type": "status", "text": "独立冷眼视觉评审正在打分挑刺…"})
-            critic_verdict = await run_independent_visual_critic(
-                target_image=target_img,
-                user_goal=user_text,
-                engine_cfg=engine_cfg,
-                project_root=project_root,
-                active_provider=provider,
-                active_model=model_name,
-                reference_image=ref_file,
-                reference_palette=ref_pal,
-                allow_cli_fallback=(speed == "continuous" or critic_mode == "always"),
-                metrics_acc=metrics_acc,
-            )
+            try:
+                critic_verdict = await run_independent_visual_critic(
+                    target_image=target_img,
+                    user_goal=user_text,
+                    engine_cfg=engine_cfg,
+                    project_root=project_root,
+                    active_provider=provider,
+                    active_model=model_name,
+                    reference_image=ref_file,
+                    reference_palette=ref_pal,
+                    allow_cli_fallback=(speed == "continuous" or critic_mode == "always"),
+                    metrics_acc=metrics_acc,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                is_rl = _is_rate_limit_or_transient_error(exc)
+                err_txt = str(exc).strip()[:240]
+                critic_verdict = {
+                    "skipped": True,
+                    "reason": "rate_limited" if is_rl else "critic_error",
+                    "error": err_txt,
+                }
+                gate_verdict["gateDegraded"] = True
+                gate_verdict["gateError"] = gate_verdict.get("gateError") or err_txt
+                gate_verdict["criticStatus"] = "rate_limited" if is_rl else "provider_error"
             if not critic_verdict.get("skipped"):
                 sess_mem = self.db.get_session_memory(session_id) or {}
                 prior_critic_hist = list(((sess_mem.get("facts") or {}).get("criticHistory") or []))
@@ -1449,25 +1535,42 @@ class AgentOrchestrator:
                             cprompt = f"{cprompt}\n\n{self.steer_broker.format_injection(steer_notes)}"
                         cimgs = [p for p in (ref_file, target_img) if p and p.is_file()]
                         gate_verdict["reworkCount"] = int(gate_verdict.get("reworkCount") or 0) + 1
-                        polish_reply = await self._invoke_provider(
-                            provider=provider,
-                            model_name=model_name,
-                            effort=effort,
-                            mode=mode,
-                            session_id=session_id,
-                            project_root=project_root,
-                            engine_cfg=engine_cfg,
-                            history=history,
-                            prompt_text=cprompt,
-                            attached_images=cimgs,
-                            executor=executor,
-                            tool_events=tool_events,
-                            system_prompt=system_prompt,
-                            emit=emit,
-                            metrics_acc=metrics_acc,
-                            thinking_sink=thinking_sink,
-                            max_steps=8,
-                        )
+                        try:
+                            polish_reply = await self._invoke_provider(
+                                provider=provider,
+                                model_name=model_name,
+                                effort=effort,
+                                mode=mode,
+                                session_id=session_id,
+                                project_root=project_root,
+                                engine_cfg=engine_cfg,
+                                history=history,
+                                prompt_text=cprompt,
+                                attached_images=cimgs,
+                                executor=executor,
+                                tool_events=tool_events,
+                                system_prompt=system_prompt,
+                                emit=emit,
+                                metrics_acc=metrics_acc,
+                                thinking_sink=thinking_sink,
+                                max_steps=8,
+                            )
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as exc:
+                            is_rl = _is_rate_limit_or_transient_error(exc)
+                            err_txt = str(exc).strip()[:240]
+                            polish_reply = ""
+                            gate_verdict["gateDegraded"] = True
+                            gate_verdict["gateError"] = gate_verdict.get("gateError") or err_txt
+                            gate_verdict["criticStatus"] = "rate_limited" if is_rl else "provider_error"
+                            tool_events.append(
+                                {
+                                    "tool": "critic_polish",
+                                    "ok": False,
+                                    "summary": f"冷眼精修跳过（{'限流 429' if is_rl else '模型错误'}）：{err_txt[:120]}",
+                                }
+                            )
                         if polish_reply:
                             reply_text = (
                                 f"{reply_text}\n\n---\n"
@@ -1687,6 +1790,23 @@ class AgentOrchestrator:
 
         # Step 1: Classify domain FIRST so the 4-tier Reference Radar respects domain isolation
         # (a map reference will never hijack a single character/prop modeling task!)
+        prior_domain = ""
+        prior_sub_track = ""
+        prior_user_text = ""
+        for _pm in reversed(existing_msgs[:-1]):
+            _pm_role = str(_pm.get("role") or "")
+            _pm_meta = _pm.get("meta") if isinstance(_pm.get("meta"), dict) else {}
+            if not prior_domain and _pm_role == "assistant":
+                _wd = str(_pm_meta.get("workflowDomain") or "").strip().lower()
+                if _wd and not _pm_meta.get("workflowSkipped"):
+                    prior_domain = _wd
+                    prior_sub_track = str(_pm_meta.get("workflowSubTrack") or "").strip()
+            if not prior_user_text and _pm_role == "user":
+                _ut = str(_pm.get("content") or _pm.get("text") or "").strip()
+                if _ut and not is_followup_confirmation_text(_ut):
+                    prior_user_text = _ut
+            if prior_domain and prior_user_text:
+                break
         domain_info = classify_workflow_domain(
             user_text,
             requested_domain=workflow_domain,
@@ -1695,6 +1815,9 @@ class AgentOrchestrator:
             has_picks=bool(picks),
             picks=picks,
             mentioned_files=mentioned_files,
+            prior_domain=prior_domain or None,
+            prior_sub_track=prior_sub_track or None,
+            prior_user_text=prior_user_text or None,
         )
 
         # Step 2: Run 4-tier Automatic Reference Discovery Radar (L1 Explicit -> L2 Canvas -> L3 Project Files -> MapDirector)
@@ -2077,6 +2200,13 @@ class AgentOrchestrator:
             intent_block = build_intent_turn_block(intent_resolution)
             if intent_block:
                 dynamic_turn_blocks.append(intent_block)
+        if allow_studio and not is_quick_qa and not is_micro_fast and mode == "agent":
+            dynamic_turn_blocks.append(
+                "=== 实机安全与工作台优先 ===\n"
+                "- 排查已放置实例/部件/挂点/锁定状态时，优先 1 次调用 `creation_flow_action(action='world_state_snapshot')`，避免多轮零散探查。\n"
+                "- 受管资产的部件改色/改写/特效/回退优先用 `creation_flow_action` / `asset_workbench_action` / `vfx_workbench_action` / `map_editor_action`（如 `writeback_to_map(partPatches)`、`attach_vfx_sync(scope='instance_only')`、`undo_instance_edit`）。\n"
+                "- 若使用 `studio_execute_luau` 写入：务必回读实际修改结果并确认数量 > 0（严禁猜测旧 RGB 或用 `pcall` 吞错）；创建 `Attachment` 时必须先设置 `Parent` 再设 `WorldPosition`。"
+            )
         if dynamic_turn_blocks:
             enriched_prompt = "\n\n".join(dynamic_turn_blocks) + "\n\n=== 本轮用户指令 ===\n" + enriched_prompt
 
@@ -2967,35 +3097,57 @@ class AgentOrchestrator:
                     await _emit({"type": "decision_card", "decision": parsed_card})
 
             if not is_micro_fast and not is_quick_qa and active_decision_card is None and not cli_timed_out_now and not (pure_concept_turn and not executor.studio_touched):
-                reply_text, last_gate, last_critic = await self._run_gate_and_critic(
-                    wf=wf,
-                    speed="fast",
-                    mode=mode,
-                    provider=provider,
-                    model_name=model_name,
-                    effort=effective_effort,
-                    session_id=session_id,
-                    project_id=project["id"],
-                    project_root=project_root,
-                    engine_cfg=engine_cfg,
-                    history=history_slice,
-                    user_text=user_text,
-                    reply_text=reply_text,
-                    picks=picks,
-                    ref_file=ref_file,
-                    ref_cam=ref_cam,
-                    ref_pal=ref_pal,
-                    executor=executor,
-                    tool_events=tool_events,
-                    system_prompt=active_system_prompt,
-                    stage_gate_kind="",
-                    should_critic=False,
-                    emit=_emit,
-                    stage_ev_start=0,
-                    metrics_acc=metrics_acc,
-                    thinking_sink=thinking_sink,
-                    workflow_domain=str(domain_info.get("domain") or ""),
-                )
+                try:
+                    reply_text, last_gate, last_critic = await self._run_gate_and_critic(
+                        wf=wf,
+                        speed="fast",
+                        mode=mode,
+                        provider=provider,
+                        model_name=model_name,
+                        effort=effective_effort,
+                        session_id=session_id,
+                        project_id=project["id"],
+                        project_root=project_root,
+                        engine_cfg=engine_cfg,
+                        history=history_slice,
+                        user_text=user_text,
+                        reply_text=reply_text,
+                        picks=picks,
+                        ref_file=ref_file,
+                        ref_cam=ref_cam,
+                        ref_pal=ref_pal,
+                        executor=executor,
+                        tool_events=tool_events,
+                        system_prompt=active_system_prompt,
+                        stage_gate_kind="",
+                        should_critic=False,
+                        emit=_emit,
+                        stage_ev_start=0,
+                        metrics_acc=metrics_acc,
+                        thinking_sink=thinking_sink,
+                        workflow_domain=str(domain_info.get("domain") or ""),
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    is_rl = _is_rate_limit_or_transient_error(exc)
+                    err_txt = str(exc).strip()[:240]
+                    last_gate = {
+                        "passed": False,
+                        "gateDegraded": True,
+                        "gateError": err_txt,
+                        "criticStatus": "rate_limited" if is_rl else "provider_error",
+                        "detail": f"后置门禁/评审因{'限流 429' if is_rl else '异常'}降级跳过，本轮已执行的操作与工具记录已保留。",
+                    }
+                    last_critic = {"skipped": True, "reason": "rate_limited" if is_rl else "gate_error", "error": err_txt}
+                    if not (reply_text or "").strip():
+                        tool_sum = _summarize_executed_tools(tool_events)
+                        reply_text = f"已完成本轮工具执行（{tool_sum}）。后置门禁校验因模型{'限流 429' if is_rl else '异常'}跳过，请核对当前场景结果。"
+                    else:
+                        reply_text = f"{reply_text}\n\n> [!WARNING]\n> 后置门禁/评审因模型{'限流 429' if is_rl else '异常'}跳过；本轮已执行的修改与工具轨迹均已保留。"
+                if last_gate.get("gateDegraded") and not (reply_text or "").strip():
+                    tool_sum = _summarize_executed_tools(tool_events)
+                    reply_text = f"已完成本轮工具执行（{tool_sum}）。后置门禁校验因模型异常跳过，请核对当前场景结果。"
                 if executor.pending_decision is not None:
                     active_decision_card = executor.pending_decision
 
@@ -3204,6 +3356,11 @@ class AgentOrchestrator:
             "lane": active_lane,
             "rulesApplied": applied_rules,
         }
+        if domain_info.get("domain"):
+            msg_meta["workflowDomain"] = str(domain_info.get("domain") or "")
+            msg_meta["workflowSubTrack"] = str(domain_info.get("subTrack") or "")
+            if domain_info.get("skipWorkflowPrompt"):
+                msg_meta["workflowSkipped"] = True
         if thinking_joined:
             msg_meta["thinking"] = thinking_joined[:4000]
         if active_decision_card is not None:
@@ -3328,6 +3485,9 @@ class AgentOrchestrator:
             "gate": last_gate,
             "critic": last_critic,
             "checkpoint": last_checkpoint,
+            "gateDegraded": bool(isinstance(last_gate, dict) and last_gate.get("gateDegraded")),
+            "gateError": str(last_gate.get("gateError") or "") if isinstance(last_gate, dict) else "",
+            "criticStatus": str(last_gate.get("criticStatus") or "") if isinstance(last_gate, dict) else "",
             "memoryCompacted": bool(mem_res.get("compactedNow")),
             "routingTelemetry": _routing_tel,
             "modelStrength": {
@@ -3517,7 +3677,20 @@ class AgentOrchestrator:
         contents.append({"role": "user", "parts": build_gemini_user_parts(enriched_prompt, attached_images)})
         tool_vision_start_idx = len(contents)
 
-        active_tools = get_tool_schemas(read_only=read_only, allow_studio=executor.allow_studio, workflow_domain=workflow_domain, micro_fast=micro_fast, strength_profile=strength_profile) or None
+        if hasattr(executor, "set_turn_tool_context"):
+            executor.set_turn_tool_context(
+                workflow_domain=workflow_domain,
+                micro_fast=micro_fast,
+                strength_profile=strength_profile,
+            )
+        active_tools = get_tool_schemas(
+            read_only=read_only,
+            allow_studio=executor.allow_studio,
+            workflow_domain=workflow_domain,
+            micro_fast=micro_fast,
+            strength_profile=strength_profile,
+            expanded_tools=getattr(executor, "expanded_tools", None),
+        ) or None
         final_text = ""
         completed_normally = False
         budget_tripped = False
@@ -3529,6 +3702,14 @@ class AgentOrchestrator:
                 await emit({"type": "status", "text": f"⚠️ {_b_reason}，已熔断停止后续调用。"})
                 break
             if _step > 0:
+                active_tools = get_tool_schemas(
+                    read_only=read_only,
+                    allow_studio=executor.allow_studio,
+                    workflow_domain=workflow_domain,
+                    micro_fast=micro_fast,
+                    strength_profile=strength_profile,
+                    expanded_tools=getattr(executor, "expanded_tools", None),
+                ) or None
                 self._fold_old_tool_outputs(contents, protocol="gemini", start_idx=tool_vision_start_idx, keep_recent=_pol.keep_recent_messages, fold_chars=_pol.tool_output_fold_chars, preview_chars=_pol.tool_output_preview_chars)
             resp = await adapter.generate(system_prompt=system_prompt, contents=contents, tools=active_tools, max_429_retries=_pol.max_429_retries)
             if metrics_acc is not None:
@@ -3667,7 +3848,20 @@ class AgentOrchestrator:
         messages.append({"role": "user", "content": build_openai_user_content(enriched_prompt, attached_images)})
         tool_vision_start_idx = len(messages)
 
-        active_tools = get_tool_schemas(read_only=read_only, allow_studio=executor.allow_studio, workflow_domain=workflow_domain, micro_fast=micro_fast, strength_profile=strength_profile) or None
+        if hasattr(executor, "set_turn_tool_context"):
+            executor.set_turn_tool_context(
+                workflow_domain=workflow_domain,
+                micro_fast=micro_fast,
+                strength_profile=strength_profile,
+            )
+        active_tools = get_tool_schemas(
+            read_only=read_only,
+            allow_studio=executor.allow_studio,
+            workflow_domain=workflow_domain,
+            micro_fast=micro_fast,
+            strength_profile=strength_profile,
+            expanded_tools=getattr(executor, "expanded_tools", None),
+        ) or None
         final_text = ""
         completed_normally = False
         budget_tripped = False
@@ -3679,6 +3873,14 @@ class AgentOrchestrator:
                 await emit({"type": "status", "text": f"⚠️ {_b_reason}，已熔断停止后续调用。"})
                 break
             if _step > 0:
+                active_tools = get_tool_schemas(
+                    read_only=read_only,
+                    allow_studio=executor.allow_studio,
+                    workflow_domain=workflow_domain,
+                    micro_fast=micro_fast,
+                    strength_profile=strength_profile,
+                    expanded_tools=getattr(executor, "expanded_tools", None),
+                ) or None
                 self._fold_old_tool_outputs(messages, protocol="openai", start_idx=tool_vision_start_idx, keep_recent=_pol.keep_recent_messages, fold_chars=_pol.tool_output_fold_chars, preview_chars=_pol.tool_output_preview_chars)
             resp = await adapter.chat(messages=messages, tools=active_tools, max_429_retries=_pol.max_429_retries)
             if metrics_acc is not None:
@@ -3807,7 +4009,20 @@ class AgentOrchestrator:
         input_items.append({"role": "user", "content": build_responses_user_content(enriched_prompt, attached_images)})
         tool_vision_start_idx = len(input_items)
 
-        active_tools = get_tool_schemas(read_only=read_only, allow_studio=executor.allow_studio, workflow_domain=workflow_domain, micro_fast=micro_fast, strength_profile=strength_profile) or None
+        if hasattr(executor, "set_turn_tool_context"):
+            executor.set_turn_tool_context(
+                workflow_domain=workflow_domain,
+                micro_fast=micro_fast,
+                strength_profile=strength_profile,
+            )
+        active_tools = get_tool_schemas(
+            read_only=read_only,
+            allow_studio=executor.allow_studio,
+            workflow_domain=workflow_domain,
+            micro_fast=micro_fast,
+            strength_profile=strength_profile,
+            expanded_tools=getattr(executor, "expanded_tools", None),
+        ) or None
         final_text = ""
         completed_normally = False
         budget_tripped = False
@@ -3819,6 +4034,14 @@ class AgentOrchestrator:
                 await emit({"type": "status", "text": f"⚠️ {_b_reason}，已熔断停止后续调用。"})
                 break
             if _step > 0:
+                active_tools = get_tool_schemas(
+                    read_only=read_only,
+                    allow_studio=executor.allow_studio,
+                    workflow_domain=workflow_domain,
+                    micro_fast=micro_fast,
+                    strength_profile=strength_profile,
+                    expanded_tools=getattr(executor, "expanded_tools", None),
+                ) or None
                 self._fold_old_tool_outputs(input_items, protocol="responses", start_idx=tool_vision_start_idx, keep_recent=_pol.keep_recent_messages, fold_chars=_pol.tool_output_fold_chars, preview_chars=_pol.tool_output_preview_chars)
             streamed_any = False
 
@@ -4070,7 +4293,20 @@ class AgentOrchestrator:
         _append_anthropic_msg("user", build_anthropic_user_content(enriched_prompt, attached_images))
         tool_vision_start_idx = len(messages)
 
-        active_tools = get_tool_schemas(read_only=read_only, allow_studio=executor.allow_studio, workflow_domain=workflow_domain, micro_fast=micro_fast, strength_profile=strength_profile) or None
+        if hasattr(executor, "set_turn_tool_context"):
+            executor.set_turn_tool_context(
+                workflow_domain=workflow_domain,
+                micro_fast=micro_fast,
+                strength_profile=strength_profile,
+            )
+        active_tools = get_tool_schemas(
+            read_only=read_only,
+            allow_studio=executor.allow_studio,
+            workflow_domain=workflow_domain,
+            micro_fast=micro_fast,
+            strength_profile=strength_profile,
+            expanded_tools=getattr(executor, "expanded_tools", None),
+        ) or None
         final_text = ""
         completed_normally = False
         budget_tripped = False
@@ -4082,6 +4318,14 @@ class AgentOrchestrator:
                 await emit({"type": "status", "text": f"⚠️ {_b_reason}，已熔断停止后续调用。"})
                 break
             if _step > 0:
+                active_tools = get_tool_schemas(
+                    read_only=read_only,
+                    allow_studio=executor.allow_studio,
+                    workflow_domain=workflow_domain,
+                    micro_fast=micro_fast,
+                    strength_profile=strength_profile,
+                    expanded_tools=getattr(executor, "expanded_tools", None),
+                ) or None
                 self._fold_old_tool_outputs(messages, protocol="anthropic", start_idx=tool_vision_start_idx, keep_recent=_pol.keep_recent_messages, fold_chars=_pol.tool_output_fold_chars, preview_chars=_pol.tool_output_preview_chars)
             streamed_any = False
             streamed_think = False

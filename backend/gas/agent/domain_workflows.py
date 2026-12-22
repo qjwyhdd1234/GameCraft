@@ -211,7 +211,7 @@ _MODEL_ACTION_RE = re.compile(
     re.IGNORECASE,
 )
 _MAP_STRONG_RE = re.compile(
-    r"(地图|建图|整张图|全图|地形|地貌|起伏|高低差|悬崖|台地|岸线|河道|瀑布|海湾|主岛|关卡|动线|场景布局|场景摆放|摆放|布景|铺设|撒树|撒草|草地|草坪|植被分布|光影|氛围|天空|天空盒|雾效|天气|夜景|日照|色调|lighting|atmosphere|terrain|level\s*design|scene\s*layout)",
+    r"(地图|建图|整张图|全图|地形|地貌|起伏|高低差|悬崖|台地|岸线|河道|瀑布|海湾|主岛|关卡|动线|场景布局|场景摆放|摆放|布景|铺设|撒树|撒草|草地|草坪|植被分布|光影|氛围|天空|天空盒|雾效|天气|夜景|日照|色调|灯光|暖光|冷光|灯效|提灯光效|lighting|atmosphere|terrain|level\s*design|scene\s*layout)",
     re.IGNORECASE,
 )
 _GAMEPLAY_RE = re.compile(
@@ -322,7 +322,7 @@ MODELING_SUBTOPIC_SKILLS: list[dict[str, Any]] = [
         "file": "modeling/weapons_gear.md",
         "domains": ("scene_prop_foliage", "character_outfit"),
         "pattern": re.compile(
-            r"(武器|大剑|长剑|巨剑|单手剑|双手剑|能量刀|能量剑|光剑|太刀|武士刀|长刀|战刀|长戟|长矛|战斧|盾牌|法杖|弓箭|弓弩|手枪|步枪|狙击枪|冲锋枪|霰弹枪|枪械|射线枪|双刀|匕首|镰刀|箭袋|提灯|sword|katana|lightsaber|energy\s*blade|blaster|halberd|shield|staff|axe|gun|rifle|pistol|weapon|dagger|bow|spear)",
+            r"(武器|大剑|长剑|巨剑|单手剑|双手剑|能量刀|能量剑|光剑|太刀|武士刀|长刀|战刀|长戟|长矛|战斧|盾牌|法杖|弓箭|弓弩|手枪|步枪|狙击枪|冲锋枪|霰弹枪|枪械|射线枪|双刀|匕首|镰刀|箭袋|提灯(?!.{0,4}(?:光效|灯光|暖光|冷光|亮度|光源|点光源|效果))|sword|katana|lightsaber|energy\s*blade|blaster|halberd|shield|staff|axe|gun|rifle|pistol|weapon|dagger|bow|spear)",
             re.IGNORECASE,
         ),
     },
@@ -1287,7 +1287,7 @@ _COLLOQUIAL_SKILL_PATTERNS: dict[str, re.Pattern[str]] = {
         re.IGNORECASE,
     ),
     "interior_architectural_lighting": re.compile(
-        r"(室内灯光|房间灯光|走廊灯|台灯|吊灯|壁灯|火把光|手电筒|地牢太黑|房间太暗|补光|灯调暖|调亮|暖光|冷光)",
+        r"(室内灯光|房间灯光|走廊灯|台灯|吊灯|壁灯|火把光|手电筒|地牢太黑|房间太暗|补光|灯调暖|调亮|暖光|冷光|提灯.{0,4}(?:光效|灯光|光)|灯的光效|加.{0,4}灯|灯光太冷|光效)",
         re.IGNORECASE,
     ),
     "color_grading_post_processing_tonemapping": re.compile(
@@ -1560,6 +1560,38 @@ def _sub_track_display_hint(sub_track: str) -> str:
     }.get(sub_track, "")
 
 
+_FOLLOWUP_CONFIRM_RE = re.compile(
+    r"(?:确认(?:执行|一下|修改|继续|吧|了|方案)?|执行吧?|继续(?:执行|吧|做)?|开始(?:执行|吧|做)?|"
+    r"按(?:这个|该|上述|你的?|你说的|默认)?(?:方案|计划|建议|默认)|照(?:这个|你说的|上述|方案)?(?:做|来|执行)|"
+    r"就这样|就这个|就它|就是(?:这|那|左|右|上|下|前|后|中间|里面|外面|上面|下面|旁边)|"
+    r"(?:左边|右边|左侧|右侧|前面|后面|上面|下面|中间|第\s*[一二三四五六七八九十\d]+)\s*(?:那|这)?(?:栋|座|个|盏|扇|根|处|块|台|棵|辆|把|只|套|件)|"
+    r"(?:选|要|改|指的是?|说的?是?)\s*(?:第\s*[一二三四五六七八九十\d]+[个栋座盏扇]?|[a-d]\b|左边的?|右边的?)|"
+    r"坐标\s*[:：]?\s*[\(\[（]?\s*-?\d|(?:\bx\s*=\s*-?\d+|\bz\s*=\s*-?\d+|\by\s*=\s*-?\d+)|"
+    r"^\s*[\(\[（]\s*-?\d+(?:\.\d+)?\s*,\s*-?\d+(?:\.\d+)?(?:\s*,\s*-?\d+(?:\.\d+)?)?\s*[\)\]）]\s*$|"
+    r"^\s*(?:好[的吧呀]?|行[吧啊]?|对[的呀]?|是[的呀]?|嗯[嗯啊]?|可以[的吧]?|没问题|同意|通过|批准|收到|没错|ok|okay|yes|yep|yeah|confirm(?:ed)?|proceed|go\s+ahead|approved?)\s*[，,。！!.吧啊呀]*\s*$|"
+    r"\b(?:go\s+ahead|proceed|confirm(?:ed)?|yes\s*,|the\s+(?:left|right|first|second|top|bottom)\s+one)\b)",
+    re.IGNORECASE,
+)
+_CONFIRM_ONLY_PLAN_RE = re.compile(
+    r"^(?:好的?|行|对|嗯|可以|没问题|ok|yes)?[，,、\s]*(?:就|都)?(?:按|照|依照|按照)(?:这个|该|上述|你的?|你说的|前面说的?)?(?:方案|计划|建议)(?:来|做|执行|改|办|走|处理)?(?:吧|啊|呀|就行|即可)?[。！!.]*$",
+    re.IGNORECASE,
+)
+_EXPLICIT_NON_INHERIT_RE = re.compile(
+    r"(相机|镜头|跳跃|移动|操控|手感|土狼|缓冲|穿墙|弹簧臂|传送门|门禁|墙跑|战斗|伤害|血条|血量|技能|系统|玩法|脚本|remote|改做|新建|从零|顺便加|另外加|再加个)",
+    re.IGNORECASE,
+)
+
+
+def is_followup_confirmation_text(user_text: str) -> bool:
+    """Return True for short/deictic confirmation, selection, or coordinate clarification replies."""
+    txt = str(user_text or "").strip()
+    if not txt or len(txt) > 80:
+        return False
+    if _AUDIO_CAMERA_FEEL_RE.search(txt) or _EXPLICIT_NON_INHERIT_RE.search(txt):
+        return False
+    return bool(_FOLLOWUP_CONFIRM_RE.search(txt))
+
+
 def classify_workflow_domain(
     user_text: str,
     *,
@@ -1569,6 +1601,9 @@ def classify_workflow_domain(
     has_picks: bool = False,
     picks: list[dict[str, Any]] | None = None,
     mentioned_files: list[str] | None = None,
+    prior_domain: str | None = None,
+    prior_sub_track: str | None = None,
+    prior_user_text: str | None = None,
 ) -> dict[str, Any]:
     """Classify the current turn into one of 8 specialized domain workflows + sub-track (or honor user lock)."""
     req = str(requested_domain or "auto").strip().lower()
@@ -1589,6 +1624,25 @@ def classify_workflow_domain(
         }
 
     txt = _strip_negated_clauses(user_text).strip()
+    eff_prior_domain = str(prior_domain or "").strip().lower()
+    eff_prior_sub_track = str(prior_sub_track or "").strip()
+    if eff_prior_domain not in VALID_CONCRETE_DOMAINS:
+        eff_prior_domain = ""
+        if prior_user_text and str(prior_user_text).strip():
+            prior_res = classify_workflow_domain(
+                str(prior_user_text),
+                requested_domain="auto",
+                mode=mode,
+                has_reference=False,
+                has_picks=False,
+            )
+            if not prior_res.get("skipWorkflowPrompt") and float(prior_res.get("topScore") or 0.0) >= 1.0:
+                cand_pd = str(prior_res.get("domain") or "").strip().lower()
+                if cand_pd in VALID_CONCRETE_DOMAINS:
+                    eff_prior_domain = cand_pd
+                    if not eff_prior_sub_track:
+                        eff_prior_sub_track = str(prior_res.get("subTrack") or "").strip()
+
     scores: dict[str, float] = {d: 0.0 for d in VALID_CONCRETE_DOMAINS}
 
     def _hits(pat: re.Pattern[str]) -> int:
@@ -1603,6 +1657,8 @@ def classify_workflow_domain(
     h_anim = _hits(_ANIM_VFX_RE)
     h_debug = _hits(_DEBUG_QA_RE)
     h_orch = _hits(_ORCH_RE)
+    if eff_prior_domain and _CONFIRM_ONLY_PLAN_RE.match(txt):
+        h_orch = 0
 
     if h_char:
         scores["character_outfit"] += 3.6 + min(3.0, (h_char - 1) * 1.4)
@@ -1637,6 +1693,14 @@ def classify_workflow_domain(
         scores["ui_hud"] += 3.5 + min(3.0, (h_ui - 1) * 1.4)
     if h_anim:
         scores["animation_vfx"] += 3.4 + min(3.0, (h_anim - 1) * 1.3)
+        # Static architectural/practical lighting ("提灯的光效", "暖黄窗户") belongs to map_level, NOT animation_vfx
+        if re.search(r"(光效|灯光|提灯|壁灯|吊灯|路灯|暖黄|窗户)", txt) and not re.search(
+            r"(动画|动作|骨骼|粒子|火星|火花|烟雾|刀光|火焰|爆炸|闪电|技能特效|拖尾|震屏|顿帧|hitstop|trail|beam|particle|rig|animation|keyframe|vfx)",
+            txt,
+            re.IGNORECASE,
+        ):
+            scores["animation_vfx"] = max(0.0, scores["animation_vfx"] - 2.6)
+            scores["map_level"] += 2.6
     if h_debug:
         scores["debug_qa_opt"] += 2.8 + min(2.5, (h_debug - 1) * 1.1)
     if h_orch:
@@ -1709,18 +1773,37 @@ def classify_workflow_domain(
     top_domain, top_score = ranked[0]
     neg_constraints = extract_negative_constraints(user_text)
     low_conf_default = False
+    inherited_from_prior = False
     if top_score < 1.0:
         if mode == "plan":
             top_domain = "design_orchestration"
+        elif eff_prior_domain and is_followup_confirmation_text(user_text):
+            top_domain = eff_prior_domain
+            top_score = 1.2
+            inherited_from_prior = True
         elif has_reference or has_picks:
             top_domain = "map_level"
+        elif re.search(
+            r"(窗户|屋顶|墙壁|墙面|木门|大门|灯光|灯效|暖光|冷光|灯留着|提灯|台灯|路灯|颜色|改回|恢复原|暖黄|暖色|冷色|蓝色|黄色|红色|亮度|材质)",
+            txt,
+        ) and not re.search(
+            r"(相机|镜头|跳跃|移动|操控|手感|土狼|缓冲|穿墙|弹簧臂|角色|传送门|门禁|墙跑|战斗|伤害|技能|系统|玩法|脚本|remote)",
+            txt,
+        ):
+            # Pure appearance/color/revert edits (e.g. "窗户颜色改回去，灯留着") belong to map_level lookdev, NOT gameplay_system
+            top_domain = "map_level"
+            if top_score <= 0.0:
+                top_score = 1.5
         else:
             top_domain = "gameplay_system"
             low_conf_default = True
 
     secondary = [d for d, sc in ranked[1:4] if sc >= 2.8 and d != top_domain]
     meta = DOMAIN_BY_ID[top_domain]
-    sub_track = _resolve_sub_track(top_domain, txt)
+    if inherited_from_prior and eff_prior_sub_track:
+        sub_track = eff_prior_sub_track
+    else:
+        sub_track = _resolve_sub_track(top_domain, txt)
     sub_hint = _sub_track_display_hint(sub_track)
     skip_workflow_prompt = False
     if low_conf_default and not neg_constraints:
@@ -1737,6 +1820,7 @@ def classify_workflow_domain(
         "subTrack": sub_track,
         "domainLocked": False,
         "autoDetected": True,
+        "inheritedFromPrior": inherited_from_prior,
         "topScore": round(float(top_score), 3),
         "skipWorkflowPrompt": skip_workflow_prompt,
         "creationEntryMode": classify_creation_entry_mode(
@@ -1745,7 +1829,11 @@ def classify_workflow_domain(
             has_reference=has_reference,
             has_picks=has_picks,
         ),
-        "reason": "闲聊或无明确工种信号，已跳过重型工作流注入" if skip_workflow_prompt else f"自动识别为 {meta['icon']} {meta['label']}{sub_hint}",
+        "reason": (
+            f"追问/确认沿用上一轮工作流：{meta['icon']} {meta['label']}{sub_hint}"
+            if inherited_from_prior
+            else ("闲聊或无明确工种信号，已跳过重型工作流注入" if skip_workflow_prompt else f"自动识别为 {meta['icon']} {meta['label']}{sub_hint}")
+        ),
         "secondaryDomains": secondary,
         "negativeConstraints": neg_constraints,
     }

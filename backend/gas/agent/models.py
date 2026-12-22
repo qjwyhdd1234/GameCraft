@@ -486,8 +486,11 @@ class GeminiAPIAdapter:
         try:
             bucket = f"gemini:{self.base_url}:{self.model}"
             max_attempts = max(0, int(max_429_retries)) + 1
+            max_503_retries = 2
+            transient_503_used = 0
             async with create_async_http_client(timeout=httpx.Timeout(timeout, connect=20.0), target_url=self.base_url) as client:
-                for attempt in range(max_attempts):
+                attempt = 0
+                while attempt < max_attempts:
                     avail = _select_ordered_keys(bucket, keys, exclude_cooled=True)
                     if not avail:
                         wait_s = _shortest_cooldown_sec(bucket, keys)
@@ -500,6 +503,7 @@ class GeminiAPIAdapter:
                             break
                     elif attempt > 0:
                         await asyncio.sleep(min(4.0, 0.8 * attempt))
+                    saw_transient_503 = False
                     for offset, key in enumerate(avail):
                         url = f"{base_prefix}/models/{self.model}:generateContent"
                         resp = await client.post(url, params={"key": key}, json=payload)
@@ -508,10 +512,22 @@ class GeminiAPIAdapter:
                             _mark_key_success(bucket, keys, key)
                             return resp.json()
                         last_err = f"HTTP {resp.status_code}: {resp.text[:400]}"
-                        if resp.status_code in (429, 503, 529) or "RESOURCE_EXHAUSTED" in resp.text:
+                        if resp.status_code in (503, 529):
+                            saw_transient_503 = True
+                            continue
+                        if resp.status_code == 429 or "RESOURCE_EXHAUSTED" in resp.text:
                             _mark_key_cooldown(bucket, key, resp.status_code, resp.headers.get("retry-after"))
                             continue
                         raise RuntimeError(f"Gemini API error ({last_err})")
+                    if saw_transient_503 and transient_503_used < max_503_retries:
+                        transient_503_used += 1
+                        await asyncio.sleep(min(3.0, 0.8 * (2 ** (transient_503_used - 1))))
+                        # Transient 503 gets bounded extra retry without cooling out a healthy single key
+                        continue
+                    if saw_transient_503:
+                        for key in avail:
+                            _mark_key_cooldown(bucket, key, 503, None)
+                    attempt += 1
         except httpx.HTTPError as exc:
             raise RuntimeError(format_network_error(exc, self.base_url)) from exc
         raise RuntimeError(f"All Gemini API keys exhausted or unavailable: {last_err}")

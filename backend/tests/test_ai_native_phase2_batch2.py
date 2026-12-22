@@ -8,7 +8,7 @@ Covers:
    and honestly returns slopeVerified=False offline.
 3. Playtest runtime safe recovery (deploy captures prePlaytestBaseline -> recover_session removes ONLY
    session fixtures, restores Lighting baseline, verifies clean readback, rejects session mismatch,
-   and returns honest offline_deferred when disconnected).
+   and returns honest waiting_reconnect when disconnected).
 """
 from __future__ import annotations
 
@@ -116,6 +116,9 @@ class _P2B2StudioDouble:
                 "hasPlayableRoot": self.playable_root_session is not None,
                 "hasServerScript": self.has_server_script,
                 "hasViewScript": self.has_view_script,
+                "rootOwner": self.playable_root_session or "",
+                "serverScriptOwner": self.playable_root_session if self.has_server_script else "",
+                "viewScriptOwner": self.playable_root_session if self.has_view_script else "",
                 "lighting": dict(self.lighting),
             }
 
@@ -126,8 +129,14 @@ class _P2B2StudioDouble:
             self.has_server_script = True
             self.has_view_script = True
             self.lighting["clockTime"] = 0.5
+            self.lighting["fogStart"] = 12.0
             self.lighting["fogEnd"] = 78.0
-            return {"ok": True, "root": "Workspace.__GAS_PLAYABLE_RAINY_CAMP__"}
+            self.lighting["fogColor"] = [16, 22, 34]
+            return {
+                "ok": True,
+                "root": "Workspace.__GAS_PLAYABLE_RAINY_CAMP__",
+                "postDeployLighting": dict(self.lighting),
+            }
 
         # 6. Playtest recover
         if "stillHasRoot" in script:
@@ -135,10 +144,15 @@ class _P2B2StudioDouble:
             req_sid = json.loads(m_sid.group(1)) if m_sid else ""
             m_bl = re.search(r'local bl = HttpService:JSONDecode\(("[^"]*(?:\\.[^"]*)*")\)', script)
             bl = json.loads(json.loads(m_bl.group(1))) if m_bl else {}
-            cleaned, skipped = [], []
+            m_af = re.search(r'local afterLt = HttpService:JSONDecode\(("[^"]*(?:\\.[^"]*)*")\)', script)
+            after_lt = json.loads(json.loads(m_af.group(1))) if m_af else None
+            cleaned, skipped, preserved_conflicts = [], [], []
+            lighting_audit = {}
+            root_removed = False
             if self.playable_root_session:
-                if req_sid == "" or req_sid == self.playable_root_session:
+                if req_sid and req_sid == self.playable_root_session:
                     self.playable_root_session = None
+                    root_removed = True
                     cleaned.append("Workspace.__GAS_PLAYABLE_RAINY_CAMP__")
                 else:
                     skipped.append("Workspace.__GAS_PLAYABLE_RAINY_CAMP__:session_mismatch")
@@ -150,8 +164,28 @@ class _P2B2StudioDouble:
                     self.has_view_script = False
                     cleaned.append("StarterPlayerScripts.__GAS_RainyCampView")
                 if isinstance(bl.get("lighting"), dict):
-                    self.lighting.update(bl["lighting"])
-            return {"ok": len(skipped) == 0, "cleaned": cleaned, "skipped": skipped, "stillHasRoot": self.playable_root_session is not None}
+                    for k in ("clockTime", "fogStart", "fogEnd", "fogColor"):
+                        bval = bl["lighting"].get(k)
+                        aval = after_lt.get(k) if isinstance(after_lt, dict) else None
+                        cval = self.lighting.get(k)
+                        if cval == bval:
+                            lighting_audit[k] = {"action": "already_restored", "before": bval, "after": aval, "current": cval}
+                        elif aval is not None and cval == aval:
+                            self.lighting[k] = bval
+                            lighting_audit[k] = {"action": "restored", "before": bval, "after": aval, "current": cval}
+                        else:
+                            lighting_audit[k] = {"action": "preserved_manual_edit", "before": bval, "after": aval, "current": cval}
+                            preserved_conflicts.append({"target": f"Lighting.{k}", "field": k, "before": bval, "after": aval, "current": cval})
+            return {
+                "ok": len(skipped) == 0,
+                "rootRemoved": root_removed,
+                "cleaned": cleaned,
+                "skipped": skipped,
+                "preservedConflicts": preserved_conflicts,
+                "lightingAudit": lighting_audit,
+                "scriptAudit": {},
+                "stillHasRoot": self.playable_root_session is not None,
+            }
 
         return {"ok": True}
 
@@ -278,7 +312,7 @@ class TestAiNativePhase2Batch2(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(studio.playable_root_session, sid)
         self.assertEqual(studio.lighting["clockTime"], 0.5)
 
-        # Offline recover returns honest offline_deferred
+        # Offline recover returns honest waiting_reconnect
         off_rec = await execute_creator_workbench_tool(
             "playable_loop_action",
             {"action": "recover", "session_id": sid},
@@ -286,7 +320,7 @@ class TestAiNativePhase2Batch2(unittest.IsolatedAsyncioTestCase):
             studio_bridge=None,
         )
         self.assertFalse(off_rec["ok"])
-        self.assertEqual(off_rec["recoveryStatus"], "offline_deferred")
+        self.assertEqual(off_rec["recoveryStatus"], "waiting_reconnect")
 
         # Live recover cleans ONLY session fixtures and restores Lighting baseline
         rec = await execute_creator_workbench_tool(

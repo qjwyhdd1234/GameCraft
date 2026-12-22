@@ -1307,7 +1307,17 @@ def create_app(
         return list_skills_catalog(cluster=cluster, query=query, limit=limit)
 
     @app.get("/api/capabilities")
-    async def api_capabilities(query: str = "", domain: str = "", project_id: str | None = None):
+    async def api_capabilities(
+        query: str = "",
+        domain: str = "",
+        project_id: str | None = None,
+        workflow_domain: str = "",
+        micro_fast: bool = False,
+        read_only: bool = False,
+        allow_studio: bool = True,
+        task_stage: str = "",
+        strength_allow_batch: bool | None = None,
+    ):
         from .agent.tools import build_capability_manifest
 
         proj = cfg_store.get_project(project_id) if project_id else cfg_store.get_project(None)
@@ -1320,13 +1330,23 @@ def create_app(
             studio_connected = studio_count > 0
         except Exception:
             studio_connected = False
+        strength_profile = (
+            {"allowBatchMutations": bool(strength_allow_batch)}
+            if strength_allow_batch is not None
+            else None
+        )
         return build_capability_manifest(
             engine=eng_kind,
             studio_connected=studio_connected,
             studio_count=studio_count,
             query=query,
             domain=domain,
-            allow_studio=True,
+            read_only=bool(read_only),
+            allow_studio=bool(allow_studio),
+            workflow_domain=workflow_domain,
+            micro_fast=bool(micro_fast),
+            strength_profile=strength_profile,
+            task_stage=task_stage,
         )
 
     # -- Studio Status --
@@ -1807,9 +1827,11 @@ def create_app(
 
     @app.get("/api/studio/status")
     async def studio_status():
+        from .engines.studio_bridge import is_studio_reachable
+
         try:
             studios = await bridge.list_studios(poll_attempts=2, poll_delay=0.25)
-            return {"ok": True, "connected": any(s.get("id") and s.get("mode") != "Unavailable" for s in studios), "studios": studios}
+            return {"ok": True, "connected": any(is_studio_reachable(s) for s in studios), "studios": studios}
         except Exception as exc:
             return {"ok": False, "connected": False, "studios": [], "error": str(exc)}
 
@@ -3084,6 +3106,17 @@ def create_app(
     async def api_studio_execute_luau(req: ExecuteLuauReq):
         try:
             res = await bridge.execute_luau(req.script, timeout=max(5.0, min(120.0, float(req.timeout or 45.0))))
+            # Only treat dict responses as bridge failures when explicitly tagged with errorCode or isError
+            # so user Luau returning `{ok = false, error = "not_found"}` is preserved under HTTP ok=True.
+            if isinstance(res, dict) and (res.get("errorCode") or res.get("isError") is True):
+                return {
+                    "ok": False,
+                    "error": res.get("error") or "execute_luau_failed",
+                    "errorCode": res.get("errorCode") or "mcp_error",
+                    "result": res,
+                }
+            if isinstance(res, str) and res.startswith("[Luau Error]"):
+                return {"ok": False, "error": res, "errorCode": "luau_error", "result": res}
             return {"ok": True, "result": res}
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc))

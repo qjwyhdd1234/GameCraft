@@ -1057,9 +1057,28 @@ class CreationFlowManager:
         }
         mounts = vfx_wb.list_mounts(active_only=True) if hasattr(vfx_wb, "list_mounts") else []
         locked_map = dict(map_snap.get("lockedObjects") or {})
+        engine_obj_count = len(engine_facts.get("objects") or {})
+        active_inst_count = len(active_refs)
+        active_mount_count = len(mounts)
+        locked_count = len(locked_map)
         return {
             "ok": True,
             "projectId": str(project_id or ""),
+            "engineObjectCount": engine_obj_count,
+            "computedActiveCount": active_inst_count,
+            "computedMountCount": active_mount_count,
+            "lockedCount": locked_count,
+            "counts": {
+                "engineObjects": engine_obj_count,
+                "activeInstances": active_inst_count,
+                "removedInstances": len(removed_refs),
+                "vfxMounts": active_mount_count,
+                "lockedObjects": locked_count,
+                "drafts": len(draft_versions),
+                "terrainOps": len(map_snap.get("terrainHistory") or []),
+                "batches": len(map_snap.get("batches") or []),
+                "redo": int(map_snap.get("redoCount") or 0),
+            },
             "engineFacts": engine_facts,
             "computed": {
                 "instanceRefs": active_refs,

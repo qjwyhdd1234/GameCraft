@@ -43,6 +43,160 @@ STUDIO_READ_TOOLS = frozenset(
 )
 
 
+_UNREACHABLE_RE = re.compile(
+    r"(?:^|\n)\s*(?:\[Luau Error\]\s*)?(?:"
+    r"Network action .+?\bsent to\b.+?\bfailed\b|"
+    r"Target is not reachable|"
+    r"DMN_ID_EDIT failed|"
+    r"Place is not open|"
+    r"Disconnected due to\b|"
+    r"Lost connection to the game server"
+    r")",
+    flags=re.IGNORECASE,
+)
+_PARSE_FAILURE_RE = re.compile(
+    r"(?:^|\n)\s*(?:\[Luau Error\]\s*)?(?:"
+    r"AssistantBridge/RunCodeAsync:\s*Failed to parse command code|"
+    r"Failed to parse command code"
+    r")",
+    flags=re.IGNORECASE,
+)
+_DEAD_STATE_TOKENS = ("place is not open", "disconnected", "lost connection", "unavailable")
+
+
+def is_studio_reachable(entry: Any) -> bool:
+    """Return True only when a list_roblox_studios entry represents a live, reachable Studio place."""
+    if not isinstance(entry, dict):
+        return False
+    if not str(entry.get("id") or "").strip():
+        return False
+    if entry.get("responsive") is False:
+        return False
+    mode = str(entry.get("mode") or "").strip()
+    mode_low = mode.lower()
+    if mode_low in {"unavailable", "disconnected", "closed", "none"}:
+        return False
+    state_low = str(entry.get("state") or entry.get("status") or "").strip().lower()
+    if any(tok in mode_low or tok in state_low for tok in _DEAD_STATE_TOKENS):
+        return False
+    # Reject ghost/launcher entries where every place identity field is absent/null.
+    name = str(entry.get("name") or "").strip()
+    file_name = str(entry.get("file") or entry.get("placeName") or "").strip()
+    place_id = entry.get("placeId")
+    has_identity = bool(name or file_name or (place_id not in (None, "", 0, "0")))
+    if not has_identity:
+        return False
+    return True
+
+
+_CONSOLE_WARN_MARKER_START = "@@GAS_WARN_ENV@@"
+_CONSOLE_WARN_MARKER_END = "@@END_GAS_WARN_ENV@@"
+_CONSOLE_WARN_RE = re.compile(
+    r"@@GAS_WARN_ENV@@(.*?)@@END_GAS_WARN_ENV@@",
+    flags=re.DOTALL,
+)
+_LUAU_DIRECTIVE_RE = re.compile(r"^\s*--!")
+
+
+def wrap_luau_with_warn_capture(script: str) -> tuple[str, bool]:
+    """Wrap Luau code so warn(...) calls are forwarded to Studio console AND returned in an envelope.
+
+    Roblox StudioMCP's ExecuteLuau.loadCode drops stdout print(...) output and only returns the
+    chunk's return value, so warnings are bundled into @@GAS_WARN_ENV@@...@@END_GAS_WARN_ENV@@
+    when #__gas_warns > 0. Uses pcall(JSONEncode) fallback for non-JSON-safe values (Instance,
+    Vector3, CFrame). When #__gas_warns == 0, returns original values untouched.
+    """
+    src = str(script or "")
+    stripped = src.strip()
+    if not stripped:
+        return src, False
+    # Only wrap when warn(...) is actually referenced (zero overhead & zero risk otherwise).
+    if not re.search(r"\bwarn\s*\(", src):
+        return src, False
+    # Preserve leading --!strict / --!native / --!optimize directives (must stay at top of chunk).
+    first_nonempty = next((ln for ln in src.splitlines() if ln.strip()), "")
+    if _LUAU_DIRECTIVE_RE.match(first_nonempty):
+        return src, False
+    wrapped = (
+        "local __gas_real_warn = warn\n"
+        "local __gas_warns = {}\n"
+        "local function __gas_warn(...)\n"
+        "  local __gas_parts = {}\n"
+        "  for __gas_i = 1, select('#', ...) do\n"
+        "    table.insert(__gas_parts, tostring(select(__gas_i, ...)))\n"
+        "  end\n"
+        "  local __gas_msg = table.concat(__gas_parts, ' ')\n"
+        "  if #__gas_warns < 20 then table.insert(__gas_warns, string.sub(__gas_msg, 1, 300)) end\n"
+        "  __gas_real_warn(...)\n"
+        "end\n"
+        "local __gas_res = table.pack((function(warn)\n"
+        f"{src}\n"
+        "end)(__gas_warn))\n"
+        "if #__gas_warns > 0 then\n"
+        "  local __gas_hs = game:GetService('HttpService')\n"
+        "  local __gas_ok, __gas_json = pcall(function()\n"
+        "    return __gas_hs:JSONEncode({warnings = __gas_warns, n = __gas_res.n, value = __gas_res[1]})\n"
+        "  end)\n"
+        "  if not __gas_ok then\n"
+        "    __gas_json = __gas_hs:JSONEncode({warnings = __gas_warns, n = __gas_res.n, value = tostring(__gas_res[1])})\n"
+        "  end\n"
+        f'  return "{_CONSOLE_WARN_MARKER_START}" .. __gas_json .. "{_CONSOLE_WARN_MARKER_END}"\n'
+        "end\n"
+        "return table.unpack(__gas_res, 1, __gas_res.n)"
+    )
+    return wrapped, True
+
+
+def unwrap_warn_envelope(raw: Any) -> tuple[Any, list[str], bool]:
+    """Unwrap @@GAS_WARN_ENV@@...@@END_GAS_WARN_ENV@@ return envelope.
+
+    Returns (unwrapped_value, warnings, matched_envelope).
+    If the inner value is a JSON string representing a dict/list (e.g. '{"ok":false}'),
+    leaves strings returned directly by Luau untouched unless they were already decoded by Studio.
+    """
+    if not isinstance(raw, str):
+        return raw, [], False
+    if _CONSOLE_WARN_MARKER_START not in raw or _CONSOLE_WARN_MARKER_END not in raw:
+        return raw, [], False
+    m = _CONSOLE_WARN_RE.search(raw)
+    if not m:
+        return raw, [], False
+    try:
+        env = json.loads(m.group(1).strip())
+    except ValueError:
+        return raw, [], False
+    if not isinstance(env, dict):
+        return raw, [], False
+    warnings = [str(x).strip() for x in (env.get("warnings") or []) if str(x).strip()]
+    n = env.get("n")
+    if n == 0:
+        return None, warnings, True
+    val = env.get("value")
+    return val, warnings, True
+
+
+def _extract_console_warnings_from_text(text: str) -> tuple[str, list[str]]:
+    """Compat helper delegating to unwrap_warn_envelope."""
+    val, warnings, matched = unwrap_warn_envelope(text)
+    if not matched:
+        return text, []
+    if val is None:
+        return "", warnings
+    return (val if isinstance(val, str) else json.dumps(val, ensure_ascii=False)), warnings
+
+
+def _detect_bridge_text_error(text: str) -> tuple[str, str] | None:
+    """Detect Roblox MCP network/unreachable or command-parse failure envelopes in plain text responses."""
+    raw = str(text or "").strip()
+    if not raw:
+        return None
+    if _UNREACHABLE_RE.search(raw):
+        return "studio_unreachable", raw
+    if _PARSE_FAILURE_RE.search(raw):
+        return "luau_parse_error", raw
+    return None
+
+
 def find_studio_mcp_command() -> tuple[str, list[str]]:
     """Locate StudioMCP binary cross-platform (Windows StudioMCP.exe / macOS / mcp_config.json)."""
     env_bin = os.environ.get("ROBLOX_STUDIO_MCP_EXE")
@@ -205,6 +359,13 @@ class StudioBridge:
         self._cached_tools: list[dict[str, Any]] | None = None
         self._cached_studios: tuple[float, list[dict[str, Any]]] = (0.0, [])
         self._op_lock: asyncio.Lock | None = None
+        self._last_console_warnings: list[str] = []
+
+    def consume_last_console_warnings(self) -> list[str]:
+        """Return and clear console warn(...) messages captured by the last execute_luau call."""
+        out = list(self._last_console_warnings)
+        self._last_console_warnings = []
+        return out
 
     def has_live_connection(self) -> bool:
         return bool(
@@ -465,9 +626,9 @@ class StudioBridge:
                 if st.get("id") == explicit_id:
                     return explicit_id, st
             raise RuntimeError(f"指定的 Roblox Studio 实例 `{explicit_id}` 已断开或不存在，已中止操作以防误改其他场景。")
-        # Studio may list idle launchers alongside an open place. The live
-        # viewport and the workbench must resolve the same usable instance.
-        studios = [s for s in studios if s.get("id") and s.get("mode") != "Unavailable"]
+        # Studio may list idle launchers or disconnected ghost entries alongside an open place.
+        # The live viewport and the workbench must resolve the same reachable instance.
+        studios = [s for s in studios if is_studio_reachable(s)]
         if not studios:
             raise RuntimeError("请先在 Roblox Studio 打开一个工程。")
         if target_place and len(studios) > 1:
@@ -485,8 +646,10 @@ class StudioBridge:
         timeout: float = 45.0,
         *,
         datamodel_type: str = "Edit",
+        capture_warnings: bool = False,
     ) -> Any:
         sid, _ = await self.resolve_studio_id(studio_id)
+        exec_script, wrapped = wrap_luau_with_warn_capture(script) if capture_warnings else (script, False)
         # Match StudioMCP live schema (code + datamodel_type), while falling back cleanly if older script-key binary is used.
         use_legacy_script = False
         if self._cached_tools:
@@ -495,36 +658,105 @@ class StudioBridge:
             if "script" in props and "code" not in props:
                 use_legacy_script = True
         args = (
-            {"studio_id": sid, "script": script}
+            {"studio_id": sid, "script": exec_script}
             if use_legacy_script
-            else {"studio_id": sid, "code": script, "datamodel_type": datamodel_type}
+            else {"studio_id": sid, "code": exec_script, "datamodel_type": datamodel_type}
         )
         res = await self.call_raw("execute_luau", args, timeout=timeout)
+        console_warnings: list[str] = []
         decoded = decode_text_result(res)
+        if wrapped:
+            unwrapped_val, cw, matched_env = unwrap_warn_envelope(decoded)
+            if matched_env:
+                console_warnings = cw
+                decoded = unwrapped_val
+                if isinstance(decoded, str) and decoded.strip().startswith(("{", "[")):
+                    try:
+                        decoded = json.loads(decoded)
+                    except ValueError:
+                        pass
+            elif isinstance(decoded, dict):
+                for key in ("result", "output", "return_value"):
+                    v = decoded.get(key)
+                    if isinstance(v, str):
+                        uv, cw, me = unwrap_warn_envelope(v)
+                        if me:
+                            console_warnings = cw
+                            decoded = uv
+                            break
+        if wrapped and console_warnings:
+            self._last_console_warnings = list(console_warnings)
+        else:
+            self._last_console_warnings = []
         if getattr(res, "isError", False):
             if isinstance(decoded, str):
-                return decoded if decoded.startswith("[Luau Error]") else f"[Luau Error] {decoded}"
+                text_err = _detect_bridge_text_error(decoded)
+                code = text_err[0] if text_err else "luau_error"
+                return {
+                    "ok": False,
+                    "isError": True,
+                    "errorCode": code,
+                    "error": decoded if decoded.startswith("[Luau Error]") else f"[Luau Error] {decoded}",
+                    "result": decoded,
+                }
             if decoded is None:
-                return "[Luau Error] StudioMCP execute_luau returned isError=true"
+                return {
+                    "ok": False,
+                    "isError": True,
+                    "errorCode": "mcp_error",
+                    "error": "[Luau Error] StudioMCP execute_luau returned isError=true",
+                }
             if isinstance(decoded, dict):
                 err_detail = str(
                     decoded.get("error")
                     or decoded.get("message")
                     or json.dumps(decoded, ensure_ascii=False)
                 )
-                return {
+                text_err = _detect_bridge_text_error(err_detail)
+                out: dict[str, Any] = {
                     "ok": False,
                     "isError": True,
+                    "errorCode": text_err[0] if text_err else "luau_error",
                     "error": err_detail if err_detail.startswith("[Luau Error]") else f"[Luau Error] {err_detail}",
                     "raw": decoded,
                 }
-            return f"[Luau Error] {decoded}"
+                return out
+            return {
+                "ok": False,
+                "isError": True,
+                "errorCode": "mcp_error",
+                "error": f"[Luau Error] {decoded}",
+            }
+        if isinstance(decoded, str):
+            text_err = _detect_bridge_text_error(decoded)
+            if text_err:
+                code, raw_text = text_err
+                return {
+                    "ok": False,
+                    "error": raw_text,
+                    "errorCode": code,
+                    "result": raw_text,
+                }
+        elif isinstance(decoded, dict) and decoded.get("ok") is not False:
+            # Inspect string error/result envelopes when StudioMCP wraps failures without isError=True
+            for field in ("result", "output", "error", "message"):
+                val = decoded.get(field)
+                if isinstance(val, str):
+                    text_err = _detect_bridge_text_error(val)
+                    if text_err:
+                        code, raw_text = text_err
+                        return {
+                            "ok": False,
+                            "error": raw_text,
+                            "errorCode": code,
+                            "result": raw_text,
+                        }
         return decoded
 
     async def capture_edit_viewport(self) -> bytes:
         """Read only Studio's own 3D view, without a desktop screenshot or disk file."""
         available = [s for s in await self.list_studios(poll_attempts=1, use_cache_ttl=1.5)
-                     if s.get("id") and s.get("mode") != "Unavailable"]
+                     if is_studio_reachable(s)]
         if len(available) != 1 or available[0].get("mode") != "Edit":
             raise RuntimeError("请只打开一个 Studio 编辑工程")
         response = await self.call_raw("screen_capture", {

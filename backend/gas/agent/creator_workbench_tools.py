@@ -180,9 +180,20 @@ async def _exec_playable(action: str, sid: str, payload: dict[str, Any], data_di
     if action == "templates":
         return {"ok": True, "templates": pm.list_templates(), "sessions": pm.list_sessions()}
     if action == "create":
-        return pm.create_session(template_id=str(payload.get("templateId") or "rainy_night_wayfinding"), idea=str(payload.get("idea") or ""), choices=dict(payload.get("choices") or payload.get("scopingAnswers") or {}))
+        return pm.create_session(
+            template_id=str(payload.get("templateId") or "rainy_night_wayfinding"),
+            idea=str(payload.get("idea") or ""),
+            choices=dict(payload.get("choices") or payload.get("scopingAnswers") or {}),
+            studio_id=str(payload.get("expectedStudioId") or payload.get("studioId") or ""),
+            project_id=str(payload.get("projectId") or ""),
+        )
     if action == "deploy":
-        return await pm.deploy_playable(bridge, sid)
+        return await pm.deploy_playable(
+            bridge,
+            sid,
+            project_id=str(payload.get("projectId") or ""),
+            expected_studio_id=str(payload.get("expectedStudioId") or payload.get("studioId") or ""),
+        )
     if action == "tune":
         return await pm.tune_live_feel(bridge, sid, dict(payload.get("patch") or payload))
     if action == "variant":
@@ -194,7 +205,12 @@ async def _exec_playable(action: str, sid: str, payload: dict[str, Any], data_di
     if action == "observe":
         return pm.record_observation(sid, understood_goal_sec=payload.get("understoodGoalSec"), completed=bool(payload.get("completed", False)), retries=int(payload.get("retries") or 0), notes=str(payload.get("notes") or ""))
     if action == "recover":
-        return await pm.recover_session(sid, bridge=bridge)
+        return await pm.recover_session(
+            sid,
+            bridge=bridge,
+            project_id=str(payload.get("projectId") or ""),
+            expected_studio_id=str(payload.get("expectedStudioId") or payload.get("studioId") or ""),
+        )
     return {"ok": False, "error": f"unknown playable_loop_action: {action}"}
 
 
