@@ -49,7 +49,7 @@
 - **相机 FOV 与速度感知联动**：未锁定基础 `FOV`（建议水平 `60°–90°`）与 `CameraOffset`/眼高前，空间显得太大或太小往往是镜头参数而非几何体本身的问题。
 - **移动端 `AutoJumpEnabled` 兼容**：低矮装饰边缘（< `1.5 studs`）可能误触移动端自动跳跃，阻挡物/栏杆碰撞需高于跳跃触发阈值。
 
-**黄金 Luau 实操片段（Roblox 角色尺度与跳跃跨度自动校验，直接挂入 `studio_execute_luau` 体检）**：
+**黄金 Luau 实操片段（Roblox 角色尺度与跳跃跨度自动校验，可配合 `scene.probe` 或实机体检脚本运行）**：
 ```lua
 -- 按当前 StarterPlayer / Workspace 重力实时核算安全跳跃与门洞净空指标
 local StarterPlayer = game:GetService("StarterPlayer")

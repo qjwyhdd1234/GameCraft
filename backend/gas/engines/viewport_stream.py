@@ -578,6 +578,58 @@ def _extract_luau_json(res: Any) -> dict[str, Any] | list[Any] | None:
 # ViewportStreamManager
 # ---------------------------------------------------------------------------
 
+def map_subimage_point_to_viewport_uv(
+    point_px: tuple[float, float] | list[float],
+    *,
+    original_size_px: tuple[int, int] | list[int],
+    viewport_rect_px: tuple[float, float, float, float] | list[float],
+    crop_rect_px: tuple[float, float, float, float] | list[float],
+    subimage_size_px: tuple[int, int] | list[int],
+) -> dict[str, Any]:
+    """Pure inverse transform from a cropped/resized subimage point back to Studio viewport UV."""
+    try:
+        px, py = float(point_px[0]), float(point_px[1])
+        orig_w, orig_h = float(original_size_px[0]), float(original_size_px[1])
+        vp_x, vp_y, vp_w, vp_h = (float(viewport_rect_px[i]) for i in range(4))
+        crop_x, crop_y, crop_w, crop_h = (float(crop_rect_px[i]) for i in range(4))
+        sub_w, sub_h = float(subimage_size_px[0]), float(subimage_size_px[1])
+    except (TypeError, ValueError, IndexError):
+        return {"ok": False, "errorCode": "INVALID_COORDINATES", "error": "Invalid geometry arguments"}
+
+    vals = (px, py, orig_w, orig_h, vp_x, vp_y, vp_w, vp_h, crop_x, crop_y, crop_w, crop_h, sub_w, sub_h)
+    if not all(math.isfinite(v) for v in vals):
+        return {"ok": False, "errorCode": "NON_FINITE", "error": "Coordinates and rects must be finite"}
+    if orig_w <= 0 or orig_h <= 0 or vp_w <= 0 or vp_h <= 0 or crop_w <= 0 or crop_h <= 0 or sub_w <= 0 or sub_h <= 0:
+        return {"ok": False, "errorCode": "INVALID_RECT", "error": "Image, crop, and viewport dimensions must be positive"}
+    if px < 0.0 or px > sub_w or py < 0.0 or py > sub_h:
+        return {"ok": False, "errorCode": "OUT_OF_SUBIMAGE", "error": "Point is outside the subimage bounds"}
+
+    orig_x = crop_x + (px / sub_w) * crop_w
+    orig_y = crop_y + (py / sub_h) * crop_h
+    if orig_x < 0.0 or orig_x > orig_w or orig_y < 0.0 or orig_y > orig_h:
+        return {
+            "ok": False,
+            "errorCode": "OUT_OF_ORIGINAL",
+            "error": "Mapped point is outside original frame bounds",
+            "originalPointPx": [round(orig_x, 4), round(orig_y, 4)],
+        }
+    if orig_x < vp_x or orig_x > vp_x + vp_w or orig_y < vp_y or orig_y > vp_y + vp_h:
+        return {
+            "ok": False,
+            "errorCode": "OUT_OF_VIEWPORT",
+            "error": "Mapped point lands outside the 3D viewport (toolbar/letterbox/panel)",
+            "originalPointPx": [round(orig_x, 4), round(orig_y, 4)],
+        }
+
+    u = (orig_x - vp_x) / vp_w
+    v = (orig_y - vp_y) / vp_h
+    return {
+        "ok": True,
+        "uv": [round(u, 6), round(v, 6)],
+        "originalPointPx": [round(orig_x, 4), round(orig_y, 4)],
+    }
+
+
 class ViewportStreamManager:
     """Manages on-demand 30-60 FPS background Roblox Studio capture, 3D tracking & director camera."""
 
@@ -614,9 +666,14 @@ class ViewportStreamManager:
         self._window_info: dict[str, Any] = {"found": False}
         self._latest_jpeg: bytes = b""
         self._frame_id: int = 0
+        self._generation: int = 1
         self._frame_ts: float = 0.0
         self._frame_width: int = 0
         self._frame_height: int = 0
+        self._frame_ring_max: int = 32
+        self._frame_ring: dict[int, dict[str, Any]] = {}
+        self._frame_ring_order: list[int] = []
+        self._pinned_frames: dict[int, dict[str, Any]] = {}
         self._capture_ms: float = 0.0
         self._measured_fps: float = 0.0
         self._fps_timestamps: list[float] = []
@@ -749,7 +806,10 @@ class ViewportStreamManager:
                 self._max_width = max(480, min(2560, int(max_width)))
             if smart_throttle is not None:
                 self._smart_throttle = bool(smart_throttle)
+            crop_changed = False
             if crop_mode in ("auto", "full", "custom"):
+                if crop_mode != self._crop_mode:
+                    crop_changed = True
                 self._crop_mode = crop_mode
                 if crop_mode == "auto":
                     self._auto_crop_ts = 0.0
@@ -758,10 +818,91 @@ class ViewportStreamManager:
                 y = max(0.0, min(0.9, float(crop_rect.get("y", 0.0))))
                 w = max(0.1, min(1.0 - x, float(crop_rect.get("w", 1.0))))
                 h = max(0.1, min(1.0 - y, float(crop_rect.get("h", 1.0))))
-                self._custom_crop = (round(x, 4), round(y, 4), round(w, 4), round(h, 4))
+                new_crop = (round(x, 4), round(y, 4), round(w, 4), round(h, 4))
+                if new_crop != self._custom_crop or self._crop_mode != "custom":
+                    crop_changed = True
+                self._custom_crop = new_crop
                 self._crop_mode = "custom"
+            if crop_changed:
+                self._bump_generation_locked()
         self.boost_activity(2.0)
         return self.status()
+
+    def _bump_generation_locked(self) -> int:
+        self._generation += 1
+        self._frame_ring.clear()
+        self._frame_ring_order.clear()
+        return self._generation
+
+    def _snapshot_copy(self, rec: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "frameId": rec["frameId"],
+            "generation": rec["generation"],
+            "sourceSequence": rec["sourceSequence"],
+            "jpeg": rec["jpeg"],
+            "imageSizePx": list(rec["imageSizePx"]),
+            "originalSizePx": list(rec["originalSizePx"]),
+            "cropRectPx": list(rec["cropRectPx"]),
+            "capturedAt": rec["capturedAt"],
+            "backend": rec["backend"],
+        }
+
+    def get_latest_frame_snapshot(self, *, max_age_sec: float = 5.0) -> dict[str, Any] | None:
+        """Return an atomic snapshot of the latest frame and its binding metadata."""
+        with self._lock:
+            if not self._frame_id or not self._latest_jpeg:
+                return None
+            if max_age_sec > 0 and (time.perf_counter() - self._frame_ts > max_age_sec):
+                return None
+            rec = self._frame_ring.get(self._frame_id) or self._pinned_frames.get(self._frame_id)
+            if rec is None:
+                return {
+                    "frameId": self._frame_id,
+                    "generation": self._generation,
+                    "sourceSequence": self._frame_id,
+                    "jpeg": self._latest_jpeg,
+                    "imageSizePx": [self._frame_width, self._frame_height],
+                    "originalSizePx": [self._frame_width, self._frame_height],
+                    "cropRectPx": [0, 0, self._frame_width, self._frame_height],
+                    "capturedAt": time.time(),
+                    "backend": self._backend,
+                }
+            return self._snapshot_copy(rec)
+
+    def get_frame(self, frame_id: int, *, generation: int | None = None) -> dict[str, Any] | None:
+        """Look up a frame by exact frameId (and optional generation) from pinned or ring buffers."""
+        try:
+            fid = int(frame_id)
+        except (TypeError, ValueError):
+            return None
+        with self._lock:
+            rec = self._pinned_frames.get(fid) or self._frame_ring.get(fid)
+            if rec is None:
+                return None
+            if generation is not None and int(rec["generation"]) != int(generation):
+                return None
+            return self._snapshot_copy(rec)
+
+    def pin_frame(self, frame_id: int | None = None, *, generation: int | None = None) -> dict[str, Any] | None:
+        """Pin a frame (defaulting to latest) so ring eviction cannot discard it while in use."""
+        with self._lock:
+            fid = self._frame_id if frame_id is None else int(frame_id)
+            rec = self._pinned_frames.get(fid) or self._frame_ring.get(fid)
+            if rec is None:
+                return None
+            if generation is not None and int(rec["generation"]) != int(generation):
+                return None
+            self._pinned_frames[fid] = rec
+            return self._snapshot_copy(rec)
+
+    def release_frame(self, frame_id: int) -> bool:
+        """Unpin a previously pinned frame."""
+        try:
+            fid = int(frame_id)
+        except (TypeError, ValueError):
+            return False
+        with self._lock:
+            return self._pinned_frames.pop(fid, None) is not None
 
     def get_latest_frame_jpeg(self, *, max_width: int = 0) -> tuple[bytes, int, int] | None:
         """Zero-latency (`<16ms`) live frame retrieval for Voice / VLM agents."""
@@ -864,6 +1005,7 @@ class ViewportStreamManager:
             self._wgc_control = None
             self._running = False
             self._backend = "idle"
+            self._bump_generation_locked()
         if ctrl is not None:
             try:
                 ctrl.stop()
@@ -953,14 +1095,32 @@ class ViewportStreamManager:
         jpg_bytes = enc.tobytes()
         dt_ms = (time.perf_counter() - t_start) * 1000.0
 
+        captured_wall = time.time()
         with self._lock:
             self._last_error = ""
             self._latest_jpeg = jpg_bytes
             self._frame_id += 1
+            fid = self._frame_id
             self._frame_ts = now
             self._frame_width = cw_px
             self._frame_height = ch_px
             self._capture_ms = dt_ms
+            rec = {
+                "frameId": fid,
+                "generation": self._generation,
+                "sourceSequence": fid,
+                "jpeg": jpg_bytes,
+                "imageSizePx": [cw_px, ch_px],
+                "originalSizePx": [fw, fh],
+                "cropRectPx": [x1, y1, x2 - x1, y2 - y1],
+                "capturedAt": captured_wall,
+                "backend": self._backend,
+            }
+            self._frame_ring[fid] = rec
+            self._frame_ring_order.append(fid)
+            while len(self._frame_ring_order) > self._frame_ring_max:
+                old_id = self._frame_ring_order.pop(0)
+                self._frame_ring.pop(old_id, None)
             self._fps_timestamps.append(now)
             cutoff = now - 1.5
             self._fps_timestamps = [t for t in self._fps_timestamps if t >= cutoff]
@@ -1487,7 +1647,24 @@ return "OK"
     # ------------------------------------------------------------------
     # Live 3D Raycast Pick + WorldToViewportPoint Tracking Overlay
     # ------------------------------------------------------------------
-    async def pick_at_uv(self, u: float, v: float) -> dict[str, Any]:
+    async def pick_at_uv(
+        self,
+        u: float,
+        v: float,
+        *,
+        frame_id: int | None = None,
+        generation: int | None = None,
+    ) -> dict[str, Any]:
+        if frame_id is not None:
+            bound = self.get_frame(frame_id, generation=generation)
+            if bound is None:
+                return {
+                    "ok": False,
+                    "errorCode": "STALE_FRAME",
+                    "error": f"Frame {frame_id} is unavailable or stream generation changed",
+                    "frameId": frame_id,
+                    "generation": generation,
+                }
         """Cast a 3D ray from normalized (u, v) on the live canvas, select in Studio & return 2D box."""
         u = max(0.0, min(1.0, float(u)))
         v = max(0.0, min(1.0, float(v)))
@@ -2329,9 +2506,13 @@ return HttpService:JSONEncode({{
                         await websocket.send_json({"type": "bookmark_ack", **res})
                         await websocket.send_json({"type": "status", **self.status()})
                     elif mtype == "pick":
+                        raw_fid = msg.get("frameId")
+                        raw_gen = msg.get("generation")
                         res = await self.pick_at_uv(
                             float(msg.get("u", 0.5)),
                             float(msg.get("v", 0.5)),
+                            frame_id=int(raw_fid) if raw_fid is not None else None,
+                            generation=int(raw_gen) if raw_gen is not None else None,
                         )
                         await websocket.send_json({"type": "pick_ack", **res})
                         await websocket.send_json({"type": "status", **self.status()})
@@ -2364,19 +2545,31 @@ return HttpService:JSONEncode({{
         last_status_ts = 0.0
         last_track_ts = 0.0
 
-        def _wait_next_frame(prev_id: int) -> tuple[int, bytes]:
+        def _wait_next_frame(prev_id: int) -> tuple[int, bytes, dict[str, Any]]:
             with self._frame_cond:
                 if (self._frame_id == prev_id or not self._latest_jpeg) and not self._stop_event.is_set():
                     self._frame_cond.wait(timeout=0.35)
-                return self._frame_id, self._latest_jpeg
+                with self._lock:
+                    fid = self._frame_id
+                    jpg = self._latest_jpeg
+                    rec = self._frame_ring.get(fid)
+                    meta = {
+                        "frameId": fid,
+                        "generation": rec["generation"] if rec else self._generation,
+                        "sourceSequence": rec["sourceSequence"] if rec else fid,
+                        "imageSizePx": list(rec["imageSizePx"]) if rec else [self._frame_width, self._frame_height],
+                        "capturedAt": rec["capturedAt"] if rec else time.time(),
+                    }
+                return fid, jpg, meta
 
         try:
             await websocket.send_json({"type": "status", **self.status()})
             while not stop_ws.is_set():
-                fid, jpg = await loop.run_in_executor(None, _wait_next_frame, last_sent_id)
+                fid, jpg, frame_meta = await loop.run_in_executor(None, _wait_next_frame, last_sent_id)
                 now = time.monotonic()
                 if fid != last_sent_id and jpg:
                     last_sent_id = fid
+                    await websocket.send_json({"type": "frame_meta", **frame_meta})
                     await websocket.send_bytes(jpg)
                 if now - last_track_ts >= 0.45 and self._active_focus:
                     last_track_ts = now

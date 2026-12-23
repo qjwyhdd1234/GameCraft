@@ -596,6 +596,13 @@ def _build_raygrid_masks_from_studio_payload(
     grid = flat.reshape(gh, gw)
     up = cv2.resize(grid.astype(np.int32), (w, h), interpolation=cv2.INTER_NEAREST)
 
+    full_counts: dict[str, int] = {}
+    for entry in palette:
+        if isinstance(entry, dict):
+            full_name = str(entry.get("fullName") or entry.get("name") or "")
+            if full_name:
+                full_counts[full_name] = full_counts.get(full_name, 0) + 1
+
     masks: dict[str, np.ndarray] = {}
     discovered: list[dict[str, Any]] = []
     for entry in palette:
@@ -612,7 +619,11 @@ def _build_raygrid_masks_from_studio_payload(
         m = _clean_binary_mask(m, kernel_close=5, kernel_open=3)
         if int(np.count_nonzero(m)) < 16:
             continue
-        masks[full] = m
+        cid = str(entry.get("candidateId") or f"{oid:02d}")
+        masks[f"id:{oid}"] = m
+        masks[f"cid:{cid}"] = m
+        if full_counts.get(full, 0) == 1:
+            masks[full] = m
         ys, xs = np.where(m > 0)
         box = [
             round(float(xs.min()) / max(1, w - 1), 4),
@@ -620,7 +631,7 @@ def _build_raygrid_masks_from_studio_payload(
             round(float(xs.max()) / max(1, w - 1), 4),
             round(float(ys.max()) / max(1, h - 1), 4),
         ]
-        discovered.append({**entry, "box": box, "pixelArea": px_cnt})
+        discovered.append({**entry, "rayId": oid, "candidateId": cid, "box": box, "pixelArea": px_cnt})
     return masks, discovered
 
 
@@ -657,7 +668,15 @@ def refine_regions_with_contours(
             continue
 
         full_name = str(item.get("fullName") or "")
-        ray_prior = ray_masks.get(full_name)
+        ray_id = item.get("rayId")
+        cand_id = item.get("candidateId")
+        ray_prior = None
+        if ray_id is not None:
+            ray_prior = ray_masks.get(f"id:{ray_id}")
+        if ray_prior is None and cand_id is not None:
+            ray_prior = ray_masks.get(f"cid:{cand_id}")
+        if ray_prior is None:
+            ray_prior = ray_masks.get(full_name)
         hull_prior = z_masks.get(full_name)
         prior = ray_prior if ray_prior is not None else hull_prior
 
@@ -738,21 +757,28 @@ def build_hybrid_studio_regions(
     ray_masks, ray_discovered = _build_raygrid_masks_from_studio_payload(ray_grid, w, h)
 
     merged_inputs: list[dict[str, Any]] = []
+    seen_ray_keys: set[str] = set()
     seen_full: set[str] = set()
 
     # First: instances physically hit by adaptive viewport rays (sorted by visible screen area desc)
     ray_discovered.sort(key=lambda x: int(x.get("pixelArea") or 0), reverse=True)
     for idx, rd in enumerate(ray_discovered[:26], start=1):
         full = str(rd.get("fullName") or "")
-        if not full or full in seen_full:
+        oid = int(rd.get("rayId") or rd.get("id") or 0)
+        cid = str(rd.get("candidateId") or (f"{oid:02d}" if oid > 0 else f"{idx:02d}"))
+        dedupe_key = f"id:{oid}" if oid > 0 else full
+        if not full or dedupe_key in seen_ray_keys:
             continue
         # Skip massive generic Terrain from swallowing every model click (still pickable by direct raycast)
         if str(rd.get("className") or "") == "Terrain" and int(rd.get("pixelArea") or 0) > int(w * h * 0.45):
             continue
+        seen_ray_keys.add(dedupe_key)
         seen_full.add(full)
         merged_inputs.append(
             {
                 "id": f"ray_{idx}",
+                "rayId": oid or None,
+                "candidateId": cid,
                 "label": str(rd.get("name") or f"Object {idx}"),
                 "category": str(rd.get("className") or "Model"),
                 "fullName": full,
@@ -760,6 +786,9 @@ def build_hybrid_studio_regions(
                 "worldPos": rd.get("worldPos"),
                 "worldSize": rd.get("worldSize"),
                 "childCount": rd.get("childCount", 0),
+                "hitPart": rd.get("hitPart"),
+                "nearestModel": rd.get("nearestModel"),
+                "outerModel": rd.get("outerModel"),
                 "source": "studio_raycast",
             }
         )

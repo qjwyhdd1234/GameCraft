@@ -555,6 +555,28 @@ export interface AttachedPickDraft {
   focusedPartPaths: string[];
 }
 
+export interface ViewportFrameMeta {
+  frameId: number;
+  generation: number;
+  sourceSequence?: number;
+  imageSizePx?: [number, number];
+  capturedAt?: number;
+}
+
+export interface ViewportCandidateHighlight {
+  candidateId?: string;
+  name: string;
+  fullName: string;
+  className?: string;
+  box2d?: [number, number, number, number];
+  hitPart?: string;
+  nearestModel?: string;
+  outerModel?: string;
+  level: "part" | "nearest" | "outer";
+  frameId?: number;
+  generation?: number;
+}
+
 export interface Session {
   id: string;
   project_id: string;

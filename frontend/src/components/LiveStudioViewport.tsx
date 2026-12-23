@@ -15,7 +15,7 @@ import {
   ZoomOut,
 } from "lucide-react";
 import { api, withWsAuthToken } from "../api";
-import type { Snapshot } from "../types";
+import type { Snapshot, ViewportCandidateHighlight, ViewportFrameMeta } from "../types";
 
 interface TrackingBox {
   label: string;
@@ -110,6 +110,10 @@ export const LiveStudioViewport: React.FC<Props> = ({
   const [locating, setLocating] = useState(false);
   const [freezing, setFreezing] = useState(false);
   const [showCropGuide, setShowCropGuide] = useState(false);
+  const pendingFrameMetaRef = useRef<ViewportFrameMeta | null>(null);
+  const displayedFrameMetaRef = useRef<ViewportFrameMeta | null>(null);
+  const [displayedFrameMeta, setDisplayedFrameMeta] = useState<ViewportFrameMeta | null>(null);
+  const [localHighlight, setLocalHighlight] = useState<ViewportCandidateHighlight | null>(null);
   const wheelAccRef = useRef<{ delta: number; timer: number | null }>({ delta: 0, timer: null });
   const stageHoverRef = useRef(false);
   const keysHeldRef = useRef<Set<string>>(new Set());
@@ -188,11 +192,36 @@ export const LiveStudioViewport: React.FC<Props> = ({
         if (typeof ev.data === "string") {
           try {
             const msg = JSON.parse(ev.data);
-            if (msg.type === "status") {
+            if (msg.type === "frame_meta" && typeof msg.frameId === "number") {
+              pendingFrameMetaRef.current = {
+                frameId: msg.frameId,
+                generation: typeof msg.generation === "number" ? msg.generation : 1,
+                sourceSequence: typeof msg.sourceSequence === "number" ? msg.sourceSequence : msg.frameId,
+                imageSizePx: Array.isArray(msg.imageSizePx) && msg.imageSizePx.length === 2 ? [Number(msg.imageSizePx[0]), Number(msg.imageSizePx[1])] : undefined,
+                capturedAt: typeof msg.capturedAt === "number" ? msg.capturedAt : undefined,
+              };
+            } else if (msg.type === "status") {
               setStatus(msg as StreamStatus);
-              if (["macos_capture_unavailable", "waiting_studio", "studio_minimized"].includes(msg.backend)) setHasFrame(false);
+              if (["macos_capture_unavailable", "waiting_studio", "studio_minimized"].includes(msg.backend)) {
+                setHasFrame(false);
+                displayedFrameMetaRef.current = null;
+                setDisplayedFrameMeta(null);
+              }
             } else if (msg.type === "pick_ack" && msg.ok && msg.pick?.fullName) {
               onPickRef.current?.(msg.pick.fullName);
+              const curMeta = displayedFrameMetaRef.current;
+              setLocalHighlight({
+                candidateId: msg.pick.candidateId ? String(msg.pick.candidateId) : undefined,
+                name: String(msg.pick.name || msg.pick.fullName.split(".").pop() || "Target"),
+                fullName: String(msg.pick.fullName),
+                className: msg.pick.className ? String(msg.pick.className) : undefined,
+                hitPart: msg.pick.hitPart ? String(msg.pick.hitPart) : String(msg.pick.fullName),
+                nearestModel: msg.pick.nearestModel ? String(msg.pick.nearestModel) : String(msg.pick.fullName),
+                outerModel: msg.pick.outerModel ? String(msg.pick.outerModel) : String(msg.pick.fullName),
+                level: "outer",
+                frameId: typeof msg.frameId === "number" ? msg.frameId : curMeta?.frameId,
+                generation: typeof msg.generation === "number" ? msg.generation : curMeta?.generation,
+              });
             } else if (msg.type === "pick_ack" && !msg.ok && msg.error) {
               if (msg.error !== "MISS") onToastRef.current(`点选提示：${msg.error}`);
             } else if (msg.type === "locate_ack") {
@@ -205,10 +234,12 @@ export const LiveStudioViewport: React.FC<Props> = ({
         if (ev.data instanceof Blob) {
           if (decoding) return; // Drop stale frame if GPU still decoding previous
           decoding = true;
+          const metaForBlob = pendingFrameMetaRef.current;
           createImageBitmap(ev.data)
             .then((bmp) => {
               if (closed || wsRef.current !== ws) { bmp.close(); return; }
               const canvas = canvasRef.current;
+              let drawn = false;
               if (canvas) {
                 if (canvas.width !== bmp.width || canvas.height !== bmp.height) {
                   canvas.width = bmp.width;
@@ -217,9 +248,14 @@ export const LiveStudioViewport: React.FC<Props> = ({
                 const ctx = canvas.getContext("2d");
                 if (ctx) {
                   ctx.drawImage(bmp, 0, 0);
+                  drawn = true;
                 }
               }
               bmp.close();
+              if (drawn && metaForBlob) {
+                displayedFrameMetaRef.current = metaForBlob;
+                setDisplayedFrameMeta(metaForBlob);
+              }
               setHasFrame(true);
             })
             .catch(() => {})
@@ -348,7 +384,13 @@ export const LiveStudioViewport: React.FC<Props> = ({
     if (d.mode === "click" && !d.moved) {
       const uv = eventToUv(e);
       if (uv) {
-        sendWs({ type: "pick", u: uv.u, v: uv.v });
+        const bound = displayedFrameMetaRef.current;
+        sendWs({
+          type: "pick",
+          u: uv.u,
+          v: uv.v,
+          ...(bound ? { frameId: bound.frameId, generation: bound.generation } : {}),
+        });
       }
     } else if ((d.mode === "orbit" || d.mode === "pan") && (Math.abs(d.accDx) > 1 || Math.abs(d.accDy) > 1)) {
       if (d.mode === "orbit") {
@@ -393,6 +435,10 @@ export const LiveStudioViewport: React.FC<Props> = ({
       return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || node.isContentEditable;
     };
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !isTyping(e.target)) {
+        setLocalHighlight(null);
+        return;
+      }
       if (!stageHoverRef.current || isTyping(e.target) || e.ctrlKey || e.metaKey) return;
       const k = e.key.toLowerCase();
       if (["w", "a", "s", "d", "q", "e", "shift"].includes(k)) { keysHeldRef.current.add(k); return; }
@@ -443,7 +489,12 @@ export const LiveStudioViewport: React.FC<Props> = ({
     if (freezing) return;
     setFreezing(true);
     try {
-      const res = await api.freezeViewportSnapshot(projectId);
+      const bound = displayedFrameMetaRef.current;
+      const res = await api.freezeViewportSnapshot(
+        projectId,
+        "",
+        bound ? { frameId: bound.frameId, generation: bound.generation } : undefined,
+      );
       if (res.ok && res.snapshot) {
         onSnapshotFrozen(res.snapshot);
         onToast("已定格当前实时画面为快照（可立即拆解轮廓或对比）");
@@ -861,14 +912,27 @@ export const LiveStudioViewport: React.FC<Props> = ({
             zIndex: 10,
           }}
         >
-          <span style={{ fontSize: 11, color: "rgba(226,232,240,0.8)" }}>候选切换：</span>
+          <span style={{ fontSize: 11, color: "rgba(226,232,240,0.8)" }}>候选切换（仅本地高亮）：</span>
           {candidates.map((c) => {
-            const active = activeFocus?.fullName === c.fullName;
+            const active = (localHighlight?.fullName || activeFocus?.fullName) === c.fullName;
             return (
               <button
-                key={c.fullName}
+                key={`${c.index}-${c.fullName}`}
                 type="button"
-                onClick={() => sendWs({ type: "locate", candidateIndex: c.index })}
+                onClick={() => {
+                  const bound = displayedFrameMetaRef.current;
+                  setLocalHighlight({
+                    candidateId: String(c.index).padStart(2, "0"),
+                    name: c.name,
+                    fullName: c.fullName,
+                    hitPart: c.fullName,
+                    nearestModel: c.fullName,
+                    outerModel: c.fullName,
+                    level: "outer",
+                    frameId: bound?.frameId,
+                    generation: bound?.generation,
+                  });
+                }}
                 style={{
                   padding: "3px 9px",
                   borderRadius: 999,
@@ -884,6 +948,106 @@ export const LiveStudioViewport: React.FC<Props> = ({
               </button>
             );
           })}
+        </div>
+      )}
+
+      {/* Purely Local Candidate Highlight & Ancestor Level Bar (Opt-in Studio Selection Sync) */}
+      {localHighlight && (
+        <div
+          data-testid="local-highlight-bar"
+          onMouseDown={(e) => e.stopPropagation()}
+          style={{
+            position: "absolute",
+            top: candidates.length > 1 ? 86 : 52,
+            left: 12,
+            display: "flex",
+            alignItems: "center",
+            flexWrap: "wrap",
+            gap: 6,
+            padding: "5px 10px",
+            borderRadius: 10,
+            background: "rgba(10,15,28,0.84)",
+            backdropFilter: "blur(12px)",
+            border: "1px solid rgba(56,189,248,0.55)",
+            color: "#f8fafc",
+            fontSize: 11,
+            zIndex: 11,
+          }}
+        >
+          <span data-testid="local-highlight-target" style={{ fontWeight: 600, color: "#7dd3fc" }}>
+            当帧高亮：{
+              localHighlight.level === "part"
+                ? (localHighlight.hitPart || localHighlight.fullName)
+                : localHighlight.level === "nearest"
+                  ? (localHighlight.nearestModel || localHighlight.fullName)
+                  : (localHighlight.outerModel || localHighlight.fullName)
+            }
+          </span>
+          {displayedFrameMeta && (
+            <span data-testid="displayed-frame-badge" style={{ fontSize: 10, color: "rgba(148,163,184,0.9)" }}>
+              #{displayedFrameMeta.frameId}·g{displayedFrameMeta.generation}
+            </span>
+          )}
+          {([
+            { key: "part", label: "部件" },
+            { key: "nearest", label: "最近模型" },
+            { key: "outer", label: "外层模型" },
+          ] as const).map((lvl) => (
+            <button
+              key={lvl.key}
+              type="button"
+              onClick={() => setLocalHighlight((prev) => (prev ? { ...prev, level: lvl.key } : prev))}
+              style={{
+                padding: "2px 7px",
+                borderRadius: 999,
+                border: localHighlight.level === lvl.key ? "1px solid #38bdf8" : "1px solid rgba(255,255,255,0.18)",
+                background: localHighlight.level === lvl.key ? "rgba(56,189,248,0.28)" : "transparent",
+                color: "#f8fafc",
+                fontSize: 10,
+                cursor: "pointer",
+              }}
+            >
+              {lvl.label}
+            </button>
+          ))}
+          <button
+            type="button"
+            onClick={() => {
+              const targetPath =
+                localHighlight.level === "part"
+                  ? (localHighlight.hitPart || localHighlight.fullName)
+                  : localHighlight.level === "nearest"
+                    ? (localHighlight.nearestModel || localHighlight.fullName)
+                    : (localHighlight.outerModel || localHighlight.fullName);
+              sendWs({ type: "locate", query: targetPath });
+            }}
+            style={{
+              padding: "2px 8px",
+              borderRadius: 999,
+              border: "1px solid rgba(16,185,129,0.55)",
+              background: "rgba(16,185,129,0.22)",
+              color: "#a7f3d0",
+              fontSize: 10,
+              cursor: "pointer",
+            }}
+          >
+            同步选择到 Studio
+          </button>
+          <button
+            type="button"
+            onClick={() => setLocalHighlight(null)}
+            style={{
+              padding: "2px 7px",
+              borderRadius: 999,
+              border: "1px solid rgba(255,255,255,0.18)",
+              background: "transparent",
+              color: "rgba(226,232,240,0.85)",
+              fontSize: 10,
+              cursor: "pointer",
+            }}
+          >
+            清除高亮
+          </button>
         </div>
       )}
 

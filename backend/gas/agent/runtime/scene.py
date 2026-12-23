@@ -6,6 +6,8 @@ import json
 import math
 import re
 import sqlite3
+import time
+import uuid
 from contextlib import closing
 from pathlib import Path
 from typing import Any
@@ -32,6 +34,11 @@ SCHEMAS: dict[str, str] = {
     "scene.capture": (
         '{"label?":"...","cameraPosition?":[x,y,z],"lookAtPosition?":[x,y,z]} '
         "captures the latest live Studio viewport image and saves it as verifiable evidence (read-only)."
+    ),
+    "scene.resolve": (
+        '{"frameId?":1,"generation?":1,"candidate?":"01","uv?":[u,v],"box?":[u1,v1,u2,v2]} '
+        "resolves a candidate, viewport UV point, or normalized box to read-only Studio targets "
+        "and issues a host-managed targetRef without mutating Studio selection or camera."
     ),
     "scene.create": (
         '{"name":"model name","parts":[{"name":"part name","size":[x,y,z],"position":[x,y,z]}]}. '
@@ -144,6 +151,25 @@ def _validate(name: str, args: Json) -> None:
             if vec_key in args:
                 v = args[vec_key]
                 _check(isinstance(v, list) and len(v) == 3 and all(_number(n, -100000, 100000) for n in v), f"Invalid {vec_key}")
+    elif name == "scene.resolve":
+        _check(set(args) <= {"frameId", "generation", "candidate", "uv", "box"}, SCHEMAS[name])
+        modes = [k for k in ("candidate", "uv", "box") if k in args and args[k] is not None]
+        _check(len(modes) == 1, "scene.resolve requires exactly one of candidate, uv, or box")
+        if "frameId" in args and args["frameId"] is not None:
+            _check(type(args["frameId"]) is int and args["frameId"] >= 1, "frameId must be a positive integer")
+        if "generation" in args and args["generation"] is not None:
+            _check(type(args["generation"]) is int and args["generation"] >= 1, "generation must be a positive integer")
+        if "candidate" in args and args["candidate"] is not None:
+            _check(isinstance(args["candidate"], str) and 1 <= len(args["candidate"].strip()) <= 64, "Invalid candidate")
+        if "uv" in args and args["uv"] is not None:
+            uv = args["uv"]
+            _check(isinstance(uv, list) and len(uv) == 2 and all(_number(n, 0.0, 1.0) for n in uv), "uv must be [u, v] in 0..1")
+        if "box" in args and args["box"] is not None:
+            bx = args["box"]
+            _check(
+                isinstance(bx, list) and len(bx) == 4 and all(_number(n, 0.0, 1.0) for n in bx) and bx[0] < bx[2] and bx[1] < bx[3],
+                "box must be [u1, v1, u2, v2] in 0..1 with u1<u2 and v1<v2",
+            )
     elif name == "scene.undo":
         _check(
             set(args) == {"undoToken"}
@@ -456,6 +482,100 @@ class _Scene:
             data=data,
             evidence=dict(studioId=self.sid, fingerprint=_digest(data)),
             summary=f"已完成 {data.get('kind', 'probe')} 探测（{hit_label}）。",
+        )
+
+    async def resolve(self, args: Json, *, agent: Any = None) -> Json:
+        frame_id = args.get("frameId")
+        generation = args.get("generation")
+        if frame_id is not None:
+            vs = getattr(agent, "viewport_stream", None) if agent is not None else None
+            bound = vs.get_frame(frame_id, generation=generation) if vs is not None and hasattr(vs, "get_frame") else None
+            if bound is None:
+                return dict(
+                    ok=False,
+                    mutated=False,
+                    verified=False,
+                    status="rejected",
+                    errorCode="STALE_FRAME",
+                    error=f"Frame {frame_id} is unavailable or stream generation changed.",
+                    data={"frameId": frame_id, "generation": generation},
+                    summary=f"帧 {frame_id} 已过期或流代次变化（STALE_FRAME）。",
+                )
+            generation = bound.get("generation", generation)
+
+        candidates: list[Json] = []
+        viewport_size = None
+        if args.get("candidate") is not None:
+            want = str(args["candidate"]).strip()
+            pool: list[Json] = []
+            for key in ("candidates", "picks"):
+                raw_list = self.ctx.get(key)
+                if isinstance(raw_list, list):
+                    pool.extend(item for item in raw_list if isinstance(item, dict))
+            for item in pool:
+                if want in {
+                    str(item.get("candidateId") or ""),
+                    str(item.get("id") or ""),
+                    str(item.get("fullName") or ""),
+                    str(item.get("name") or ""),
+                }:
+                    candidates.append(dict(item))
+                    break
+            if not candidates:
+                return dict(
+                    ok=False,
+                    mutated=False,
+                    verified=False,
+                    status="rejected",
+                    errorCode="CANDIDATE_NOT_FOUND",
+                    error=f"Candidate '{want}' not found in current observation context.",
+                    data={"candidate": want, "frameId": frame_id, "generation": generation},
+                    summary=f"未找到候选目标：{want}",
+                )
+        else:
+            await self.guard()
+            payload: Json = {"op": "resolve", "identity": self.binding["sceneIdentity"]}
+            if "uv" in args and args["uv"] is not None:
+                payload["uv"] = args["uv"]
+            if "box" in args and args["box"] is not None:
+                payload["box"] = args["box"]
+            res = await _execute(self.bridge, self.sid, payload)
+            await self.guard()
+            _check(res.get("ok") is True, res.get("error", "Studio 空间定位失败。"))  # read-only
+            candidates = list(res.get("candidates") or [])
+            viewport_size = res.get("viewportSize")
+
+        primary = candidates[0] if candidates else None
+        target_ref = f"tref_{uuid.uuid4().hex[:12]}" if primary is not None else None
+        if target_ref is not None:
+            store = self.ctx.setdefault("_targetRefs", {})
+            if isinstance(store, dict):
+                store[target_ref] = {
+                    "targetRef": target_ref,
+                    "frameId": frame_id,
+                    "generation": generation,
+                    "primary": primary,
+                    "candidates": candidates,
+                    "createdAt": time.time(),
+                }
+        data: Json = {
+            "targetRef": target_ref,
+            "frameId": frame_id,
+            "generation": generation,
+            "count": len(candidates),
+            "candidates": candidates,
+            "primary": primary,
+        }
+        if viewport_size is not None:
+            data["viewportSize"] = viewport_size
+        return dict(
+            ok=True,
+            mutated=False,
+            verified=True,
+            status="verified",
+            data=data,
+            evidence=dict(studioId=self.sid, fingerprint=_digest(data)),
+            summary=f"已完成只读空间定位，解析到 {len(candidates)} 个候选目标。",
         )
 
     async def capture(self, args: Json, *, agent: Any = None) -> Json:
@@ -873,6 +993,8 @@ async def invoke(agent: Any, name: str, args: dict, ctx: dict) -> dict:
             return await scene.probe(args)
         if name == "scene.capture":
             return await scene.capture(args, agent=agent)
+        if name == "scene.resolve":
+            return await scene.resolve(args, agent=agent)
         placed_meta: tuple[Json, Json] | None = None
         write_name, write_args = name, args
         if name == "scene.place_model":

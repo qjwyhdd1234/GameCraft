@@ -123,6 +123,7 @@ SCHEMAS: dict[str, str] = {
     "project.list": "{path?: relative directory, default '.'} -> entries[{path,type}], truncated",
     "project.read": "{path} -> content, version (existing UTF-8 project text, max 32 KiB)",
     "project.read_range": "{path, startLine?:1, endLine?:200, maxChars?:16000, cursor?} -> paged lines/chars for large project files (up to 512 KiB)",
+    "project.read_many": "{paths: string[] (1..4), startLine?:1, endLine?:200, maxChars?:16000} -> sequential multi-file read within shared JSON budget",
     "project.search": "{query, path?:'.', glob?:'*.luau', regex?:false, caseSensitive?:false, maxResults?:50} -> matches[{path,line,column,preview}]",
     "project.create": "{path, content} only on explicit user request, new .lua/.luau/.txt in existing directory, max 32 KiB",
     "project.patch": "{path, baseVersion: read.version, oldText, newText} unique exact replacement, 8 KiB each",
@@ -816,9 +817,126 @@ def _search_project(stack, root, data, args, active):
     )
 
 
+def _classify_read_error(exc: Exception) -> str:
+    msg = str(exc).lower()
+    if isinstance(exc, FileNotFoundError) or "not found" in msg or "no such file" in msg:
+        return "NOT_FOUND"
+    if "unsupported" in msg:
+        return "UNSUPPORTED_FILE"
+    if "symlink" in msg or "secret" in msg or "outside" in msg or "unauthorized" in msg or "invalid path" in msg:
+        return "ACCESS_DENIED"
+    return "READ_ERROR"
+
+
+def _read_many(stack, root, data, args, active):
+    _require(args.keys() <= {"paths", "startLine", "endLine", "maxChars"})
+    paths = args.get("paths")
+    _require(
+        isinstance(paths, list) and 1 <= len(paths) <= 4 and all(isinstance(p, str) and bool(p.strip()) for p in paths),
+        "paths must be a list of 1..4 non-empty file paths",
+    )
+    start_raw = args.get("startLine", 1)
+    end_raw = args.get("endLine", None)
+    max_chars_raw = args.get("maxChars", 16000)
+    _require(type(start_raw) is int and start_raw >= 1, "startLine must be a positive integer")
+    _require(end_raw is None or (type(end_raw) is int and end_raw >= start_raw), "endLine must be an integer >= startLine")
+    _require(type(max_chars_raw) is int and 1 <= max_chars_raw <= 32000, "maxChars must be an integer in 1..32000")
+
+    remaining_json = _MAX_RANGE_JSON_CHARS - 600
+    items: list[dict[str, Any]] = []
+    ok_count = 0
+    fail_count = 0
+
+    for p in paths:
+        _require(active(), "Project context changed")
+        if remaining_json <= 256:
+            fail_count += 1
+            items.append(
+                {
+                    "path": p,
+                    "ok": False,
+                    "revision": None,
+                    "content": "",
+                    "truncated": False,
+                    "nextCursor": None,
+                    "eof": False,
+                    "errorCode": "BUDGET_EXCEEDED",
+                    "error": "Shared JSON response budget exhausted",
+                }
+            )
+            continue
+        item_budget = max(256, min(max_chars_raw, remaining_json - 200))
+        try:
+            parts = _parts(p)
+            directory = _directory(stack, root, parts[:-1], data)
+            sub_args: dict[str, Any] = {"path": p, "startLine": start_raw, "maxChars": item_budget}
+            if end_raw is not None:
+                sub_args["endLine"] = end_raw
+            res = _read_range(directory, parts[-1], p, sub_args, active)
+            d = res.get("data") if isinstance(res.get("data"), dict) else res
+            content_str = str(d.get("content") or "")
+            if _json_encoded_len(content_str) > max(128, remaining_json - 200):
+                content_str = _slice_by_char_and_json_budget(content_str, item_budget, max(128, remaining_json - 200))
+                d = dict(d, content=content_str, truncated=True, eof=False)
+            remaining_json -= _json_encoded_len(content_str) + 220
+            ok_count += 1
+            items.append(
+                {
+                    "path": p,
+                    "ok": True,
+                    "revision": d.get("version"),
+                    "content": content_str,
+                    "truncated": bool(d.get("truncated", False)),
+                    "nextCursor": d.get("nextCursor"),
+                    "eof": bool(d.get("eof", False)),
+                    "startLine": d.get("startLine"),
+                    "endLine": d.get("endLine"),
+                    "totalLines": d.get("totalLines"),
+                    "errorCode": None,
+                    "error": None,
+                }
+            )
+        except (_Denied, OSError, ValueError, TypeError) as exc:
+            fail_count += 1
+            items.append(
+                {
+                    "path": p,
+                    "ok": False,
+                    "revision": None,
+                    "content": "",
+                    "truncated": False,
+                    "nextCursor": None,
+                    "eof": False,
+                    "errorCode": _classify_read_error(exc),
+                    "error": str(exc),
+                }
+            )
+
+    _require(active(), "Project context changed")
+    if ok_count == 0:
+        return {
+            "ok": False,
+            "mutated": False,
+            "verified": False,
+            "status": "rejected",
+            "summary": f"Failed to read all {len(paths)} files",
+            "data": {"items": items, "succeeded": 0, "failed": fail_count, "budgetChars": _MAX_RANGE_JSON_CHARS},
+        }
+    status = "partial" if fail_count > 0 else "ok"
+    res = _ok(
+        f"Read {ok_count}/{len(paths)} files" + (" (partial)" if fail_count else ""),
+        items=items,
+        succeeded=ok_count,
+        failed=fail_count,
+        budgetChars=_MAX_RANGE_JSON_CHARS,
+    )
+    res["status"] = status
+    return res
+
+
 def _invoke(name, args, ctx, pending):
     _require(name in SCHEMAS and isinstance(args, dict) and len(args) <= 6)
-    if name not in ("project.read_range", "project.search"):
+    if name not in ("project.read_range", "project.read_many", "project.search"):
         _require(
             len(args) <= 4
             and all(isinstance(v, str) and len(v) <= _LIMIT for v in args.values())
@@ -839,6 +957,8 @@ def _invoke(name, args, ctx, pending):
         if name == "project.search":
             _require(args.keys() <= {"query", "path", "glob", "regex", "caseSensitive", "maxResults"})
             return _search_project(stack, root, data, args, active)
+        if name == "project.read_many":
+            return _read_many(stack, root, data, args, active)
         if name == "project.read_range":
             _require(args.keys() <= {"path", "startLine", "endLine", "maxChars", "cursor"})
             path = args.get("path", "")

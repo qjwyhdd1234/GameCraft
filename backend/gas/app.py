@@ -695,6 +695,8 @@ def create_app(
     if orchestrator is not None:
         orchestrator.get_active_session = lambda: mcp_gateway._active_session_id
     viewport_stream = ViewportStreamManager(bridge)
+    if orchestrator is not None:
+        orchestrator.viewport_stream = viewport_stream
     voice_adapter = VoiceAdapterEngine(
         db=store_db,
         config_store=cfg_store,
@@ -6233,9 +6235,13 @@ def create_app(
 
     @app.post("/api/viewport-stream/pick")
     async def api_viewport_stream_pick(payload: dict[str, Any]):
+        raw_fid = payload.get("frameId")
+        raw_gen = payload.get("generation")
         return await viewport_stream.pick_at_uv(
             float(payload.get("u", 0.5)),
             float(payload.get("v", 0.5)),
+            frame_id=int(raw_fid) if raw_fid is not None else None,
+            generation=int(raw_gen) if raw_gen is not None else None,
         )
 
     @app.post("/api/viewport-stream/locate")
@@ -6267,10 +6273,23 @@ def create_app(
         body = payload or {}
         proj = cfg_store.get_project(body.get("projectId") or body.get("project_id"))
         pid = str(proj["id"])
-        got = viewport_stream.get_latest_frame_jpeg()
-        if not got:
-            raise HTTPException(status_code=400, detail="实时视口流尚未捕获到有效画面")
-        jpg_bytes, fw, fh = got
+        req_fid = body.get("frameId")
+        req_gen = body.get("generation")
+        bound_frame: dict[str, Any] | None = None
+        if req_fid is not None:
+            bound_frame = viewport_stream.get_frame(
+                int(req_fid),
+                generation=int(req_gen) if req_gen is not None else None,
+            )
+            if bound_frame is None:
+                raise HTTPException(status_code=409, detail=f"STALE_FRAME: 帧 {req_fid} 已失效或流已切换")
+            jpg_bytes = bound_frame["jpeg"]
+            fw, fh = bound_frame["imageSizePx"][0], bound_frame["imageSizePx"][1]
+        else:
+            got = viewport_stream.get_latest_frame_jpeg()
+            if not got:
+                raise HTTPException(status_code=400, detail="实时视口流尚未捕获到有效画面")
+            jpg_bytes, fw, fh = got
         if not isinstance(jpg_bytes, (bytes, bytearray)) or len(jpg_bytes) < 4 or bytes(jpg_bytes[:2]) != b"\xff\xd8":
             raise HTTPException(status_code=400, detail="实时视口流画面不是有效的 JPEG 图像")
         parsed_w, parsed_h, _mime = _image_dimensions(bytes(jpg_bytes))
@@ -6304,6 +6323,9 @@ def create_app(
             "camera": camera,
             "alignment": "camera_aligned" if camera else "image_only",
         }
+        if bound_frame is not None:
+            meta["frameId"] = bound_frame["frameId"]
+            meta["generation"] = bound_frame["generation"]
         try:
             tmp_path.write_bytes(bytes(jpg_bytes))
             os.replace(tmp_path, out_path)

@@ -1056,6 +1056,7 @@ def load_skill_section(
         suggestions = search_skills(skill_id, limit=5).get("skills") or []
         return {
             "ok": False,
+            "errorCode": "NOT_FOUND",
             "error": f"Skill not found: {skill_id}",
             "suggestions": suggestions,
             "hint": "可先调用 read_skill_section(mode='search', query='关键词') 或 mode='catalog' 浏览全部正式 Skill ID。",
@@ -1104,35 +1105,45 @@ def load_skill_section(
             return None, f"No section matching '{spec}' in {skill_id}"
         return "\n\n".join(f"{s['heading']}\n{s['body']}".strip() for s in matched), None
 
+    failed_sections: list[dict[str, str]] = []
     if sections is not None:
         if not isinstance(sections, list) or not sections:
             return {
                 "ok": False,
+                "errorCode": "INVALID_SECTION",
                 "error": "sections must be a non-empty list of section indices or titles",
                 "availableSections": avail,
             }
         resolved_blocks: list[str] = []
         norm_specs: list[str] = []
+        matched_specs: list[str] = []
         for raw_spec in sections:
             spec_str = str(raw_spec or "").strip()
             block, err = _resolve_single_section(spec_str)
             if err is not None:
-                return {
-                    "ok": False,
-                    "error": err,
-                    "availableSections": avail,
-                }
+                failed_sections.append({"selector": spec_str, "errorCode": "INVALID_SECTION", "error": err})
+                continue
             resolved_blocks.append(block or "")
             norm_specs.append(spec_str.lower())
+            matched_specs.append(spec_str)
+        if not resolved_blocks:
+            return {
+                "ok": False,
+                "errorCode": "INVALID_SECTION",
+                "error": failed_sections[0]["error"] if failed_sections else "No matching sections",
+                "failedSections": failed_sections,
+                "availableSections": avail,
+            }
         content = "\n\n".join(resolved_blocks)
         target_key = "sections:" + ",".join(norm_specs)
-        display_section: Any = [str(s).strip() for s in sections]
+        display_section: Any = matched_specs
     else:
         sec_req = (section or "full").strip().lower()
         block, err = _resolve_single_section(section or "full")
         if err is not None:
             return {
                 "ok": False,
+                "errorCode": "INVALID_SECTION",
                 "error": err,
                 "availableSections": avail,
             }
@@ -1149,6 +1160,7 @@ def load_skill_section(
     if start_offset < 0:
         return {
             "ok": False,
+            "errorCode": "INVALID_CURSOR",
             "error": f"Invalid negative offset: {offset}",
             "skillId": Path(skill_id).stem,
             "version": version,
@@ -1163,6 +1175,7 @@ def load_skill_section(
             if len(parts) != 4 or not parts[3].isdigit():
                 return {
                     "ok": False,
+                    "errorCode": "INVALID_CURSOR",
                     "error": f"Invalid cursor format: {cursor}",
                     "skillId": Path(skill_id).stem,
                     "version": version,
@@ -1173,6 +1186,7 @@ def load_skill_section(
             if cur_ver != version:
                 return {
                     "ok": False,
+                    "errorCode": "REVISION_CHANGED",
                     "error": f"Stale cursor version: expected {version}, got {cur_ver}",
                     "skillId": Path(skill_id).stem,
                     "version": version,
@@ -1182,6 +1196,7 @@ def load_skill_section(
             if cur_target != target_hash:
                 return {
                     "ok": False,
+                    "errorCode": "INVALID_CURSOR",
                     "error": "Cursor does not match requested section target",
                     "skillId": Path(skill_id).stem,
                     "version": version,
@@ -1194,6 +1209,7 @@ def load_skill_section(
         else:
             return {
                 "ok": False,
+                "errorCode": "INVALID_CURSOR",
                 "error": f"Invalid cursor: {cursor}",
                 "skillId": Path(skill_id).stem,
                 "version": version,
@@ -1204,6 +1220,7 @@ def load_skill_section(
     if (total_chars > 0 and start_offset >= total_chars) or (total_chars == 0 and start_offset > 0):
         return {
             "ok": False,
+            "errorCode": "INVALID_CURSOR",
             "error": f"Cursor out of bounds: offset {start_offset} >= totalChars {total_chars}",
             "skillId": Path(skill_id).stem,
             "version": version,
@@ -1216,12 +1233,14 @@ def load_skill_section(
     page = full_content[start_offset : start_offset + safe_max]
     end_offset = start_offset + len(page)
     truncated = end_offset < total_chars
+    unclosed_code_fence = (page.count("```") % 2) == 1
     next_cursor = f"v1:{version}:{target_hash}:{end_offset}" if truncated else ""
     display_content = page + ("\n...[truncated]" if truncated else "")
 
     rel_name = str(path.relative_to(KNOWLEDGE_DIR)) if path.is_relative_to(KNOWLEDGE_DIR) else path.name
-    return {
+    result: dict[str, Any] = {
         "ok": True,
+        "status": "partial" if failed_sections else "ok",
         "skillId": Path(skill_id).stem,
         "file": rel_name,
         "section": display_section,
@@ -1232,6 +1251,10 @@ def load_skill_section(
         "totalChars": total_chars,
         "nextCursor": next_cursor,
         "truncated": truncated,
+        "unclosedCodeFence": unclosed_code_fence,
         "estimatedTokens": estimate_tokens(page),
         "content": display_content,
     }
+    if failed_sections:
+        result["failedSections"] = failed_sections
+    return result

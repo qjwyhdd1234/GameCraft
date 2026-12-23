@@ -60,7 +60,7 @@
 - **波次刷怪点直接刷在玩家视野内或无阻挡贴脸**：S1–S3 刷怪点应藏在转角/刷怪舱/烟雾门后，或与玩家当前位置保持最小安全半径（如 `≥ 45 studs`）且先做 `Raycast` 遮挡确认，避免“凭空闪现咬背”。
 - **塔防/波次寻路 `PathfindingService` 卡死**：大波次敌人同时调用动态寻路极易掉帧并互相挤卡；静态路径波次应优先走预设 `Waypoints` 数组 + 局部横向偏移（Lane Offset），仅在可建墙（Mazing）玩法中按建筑改动事件重算流场/路径，并在放置前校验“绝不完全封死路径”。
 
-**黄金 Luau 实操片段（Roblox PvP 出生点阵营规范、到达秒数差与防堵门视线直通体检，直接挂入 `studio_execute_luau` 运行）**：
+**黄金 Luau 实操片段（Roblox PvP 出生点阵营规范、到达秒数差与防堵门视线直通体检，可配合 `scene.probe` 或实机体检脚本运行）**：
 ```lua
 -- 自动核验 Teams/SpawnLocation 配置、双队到达核心点秒数差与出生点是否被长视线直通架死
 local Teams = game:GetService("Teams")

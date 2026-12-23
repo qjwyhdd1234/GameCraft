@@ -233,6 +233,113 @@ if q.op == "probe" then
         return fail("Unsupported probe kind")
     end
 end
+
+if q.op == "resolve" then
+    local cam = workspace.CurrentCamera
+    if not cam then return fail("No active CurrentCamera") end
+    local vp = cam.ViewportSize
+    local vw, vh = math.max(1, vp.X), math.max(1, vp.Y)
+    local rp = RaycastParams.new()
+    rp.FilterType = Enum.RaycastFilterType.Exclude
+    rp.FilterDescendantsInstances = {}
+
+    local function nearestAndOuter(inst)
+        local nearM, outerM = nil, nil
+        local chain = {}
+        local cur = inst
+        while cur and cur ~= workspace and cur ~= game do
+            table.insert(chain, {name = cur.Name, className = cur.ClassName, path = cur:GetFullName(), id = oid(cur)})
+            if cur:IsA("Model") then
+                if not nearM then nearM = cur end
+                outerM = cur
+            end
+            cur = cur.Parent
+        end
+        return nearM, outerM, chain
+    end
+
+    local function projectBox2d(target)
+        local cf, sz
+        if target:IsA("Model") then
+            local okB, bcf, bsz = pcall(function() return target:GetBoundingBox() end)
+            if okB then cf, sz = bcf, bsz end
+        elseif target:IsA("BasePart") then
+            cf, sz = target.CFrame, target.Size
+        end
+        if not cf or not sz then return nil end
+        local hx, hy, hz = sz.X * 0.5, sz.Y * 0.5, sz.Z * 0.5
+        local minU, minV, maxU, maxV = 1, 1, 0, 0
+        local anyVis = false
+        for _, sx in ipairs({-hx, hx}) do
+            for _, sy in ipairs({-hy, hy}) do
+                for _, szz in ipairs({-hz, hz}) do
+                    local wp = cf:PointToWorldSpace(Vector3.new(sx, sy, szz))
+                    local sp, onScreen = cam:WorldToViewportPoint(wp)
+                    if sp.Z > 0 then
+                        local u = math.clamp(sp.X / vw, 0, 1)
+                        local v = math.clamp(sp.Y / vh, 0, 1)
+                        if u < minU then minU = u end
+                        if v < minV then minV = v end
+                        if u > maxU then maxU = u end
+                        if v > maxV then maxV = v end
+                        if onScreen then anyVis = true end
+                    end
+                end
+            end
+        end
+        if not anyVis or maxU <= minU or maxV <= minV then return nil end
+        return {minU, minV, maxU, maxV}
+    end
+
+    local seen = {}
+    local candidates = {}
+    local function samplePoint(u, v)
+        local ray = cam:ViewportPointToRay(u * vw, v * vh)
+        local hit = workspace:Raycast(ray.Origin, ray.Direction * 2400, rp)
+        if not hit or not hit.Instance then return end
+        local part = hit.Instance
+        local nearM, outerM, chain = nearestAndOuter(part)
+        local root = outerM or nearM or part
+        if seen[root] then return end
+        seen[root] = true
+        table.insert(candidates, {
+            candidateId = string.format("%02d", #candidates + 1),
+            id = oid(root),
+            name = root.Name,
+            className = root.ClassName,
+            fullName = root:GetFullName(),
+            hitPart = {name = part.Name, className = part.ClassName, path = part:GetFullName(), id = oid(part)},
+            nearestModel = nearM and {name = nearM.Name, className = nearM.ClassName, path = nearM:GetFullName(), id = oid(nearM)} or nil,
+            outerModel = outerM and {name = outerM.Name, className = outerM.ClassName, path = outerM:GetFullName(), id = oid(outerM)} or nil,
+            ancestors = chain,
+            box2d = projectBox2d(root),
+            hitPosition = vec(hit.Position),
+            distance = hit.Distance,
+        })
+    end
+
+    if type(q.uv) == "table" and #q.uv == 2 then
+        samplePoint(tonumber(q.uv[1]) or 0.5, tonumber(q.uv[2]) or 0.5)
+    elseif type(q.box) == "table" and #q.box == 4 then
+        local u1, v1, u2, v2 = tonumber(q.box[1]) or 0, tonumber(q.box[2]) or 0, tonumber(q.box[3]) or 1, tonumber(q.box[4]) or 1
+        for iy = 0, 2 do
+            for ix = 0, 2 do
+                local u = u1 + (u2 - u1) * ((ix + 0.5) / 3)
+                local v = v1 + (v2 - v1) * ((iy + 0.5) / 3)
+                samplePoint(u, v)
+            end
+        end
+    else
+        return fail("scene.resolve requires uv or box in Studio")
+    end
+
+    return reply({
+        ok = true,
+        candidates = candidates,
+        count = #candidates,
+        viewportSize = {vw, vh},
+    })
+end
 local function metadata(o)
     local a = {o.ClassName,o.Name,debugId(o),tostring(o.Archivable)}
     for k,v in pairs(o:GetAttributes()) do

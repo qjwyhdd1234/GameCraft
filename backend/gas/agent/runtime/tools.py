@@ -15,12 +15,14 @@ READS = frozenset(
         "scene.overview",
         "scene.probe",
         "scene.capture",
+        "scene.resolve",
         "stage.read",
         "model.inspect",
         "model.list",
         "project.list",
         "project.read",
         "project.read_range",
+        "project.read_many",
         "project.search",
         "project.check",
         "evidence.read",
@@ -36,6 +38,7 @@ LABELS = {
     "scene.overview": "读取场景整体概览",
     "scene.probe": "探测地表与空间关系",
     "scene.capture": "截取当前实机画面",
+    "scene.resolve": "只读定位视口候选与目标引用",
     "scene.create": "创建并回读实机模型",
     "scene.patch": "修改并回读实机部件",
     "scene.place_model": "将已保存模型草稿入场到实机",
@@ -47,6 +50,7 @@ LABELS = {
     "project.list": "列出项目目录",
     "project.read": "读取项目文件",
     "project.read_range": "分段读取大型项目文件",
+    "project.read_many": "批量读取多个项目文件",
     "project.search": "搜索整个工程文件",
     "evidence.read": "读取截图与运行证据",
     "evidence.compare": "对比前后实机证据",
@@ -334,7 +338,7 @@ async def knowledge(agent, name, args, ctx):
     )
     if not data.get("ok", False):
         err = str(data.get("error") or f"Skill not found: {skill_id}")
-        return {
+        out: dict[str, Any] = {
             "ok": False,
             "verified": False,
             "mutated": False,
@@ -342,7 +346,12 @@ async def knowledge(agent, name, args, ctx):
             "data": data,
             "summary": err,
         }
+        if data.get("errorCode"):
+            out["errorCode"] = data["errorCode"]
+        return out
     summary = f"已读取知识 {data.get('skillId') or skill_id}"
+    if data.get("status") == "partial":
+        summary += "（部分章节已读取，含未命中选择器）"
     if data.get("nextCursor"):
         summary += f"（分片返回，可传 cursor=\"{data['nextCursor']}\" 继续读取）"
-    return {"ok": True, "verified": True, "mutated": False, "data": data, "summary": summary}
+    return {"ok": True, "verified": True, "mutated": False, "status": data.get("status", "ok"), "data": data, "summary": summary}

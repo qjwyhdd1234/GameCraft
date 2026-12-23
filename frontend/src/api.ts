@@ -1039,10 +1039,19 @@ export const api = {
       method: "POST",
       body: JSON.stringify(payload),
     }),
-  freezeViewportSnapshot: (projectId: string, title = "") =>
+  freezeViewportSnapshot: (
+    projectId: string,
+    title = "",
+    frameOpts?: { frameId?: number; generation?: number },
+  ) =>
     req<{ ok: boolean; snapshot?: Snapshot }>("/api/viewport-stream/snapshot-freeze", {
       method: "POST",
-      body: JSON.stringify({ projectId, title }),
+      body: JSON.stringify({
+        projectId,
+        title,
+        ...(frameOpts?.frameId != null ? { frameId: frameOpts.frameId } : {}),
+        ...(frameOpts?.generation != null ? { generation: frameOpts.generation } : {}),
+      }),
     }),
   getToolchainStatus: () => req<Record<string, any>>("/api/toolchain/status"),
   confirmIntentOperation: (payload: {

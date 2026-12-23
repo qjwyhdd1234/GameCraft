@@ -349,24 +349,39 @@ local function findOwnerRoot(inst)
     return bestModel or inst
 end
 
-local pathToId = {}
+local function findNearestModel(inst)
+    if not inst then return nil end
+    local cur = inst
+    while cur and cur ~= workspace and cur ~= game do
+        if cur:IsA("Model") then return cur end
+        cur = cur.Parent
+    end
+    return nil
+end
+
+local instToId = {}
 local palette = {}
 local nextId = 0
 
-local function idForRoot(root)
+local function idForRoot(root, hitInst)
     if not root then return 0 end
-    local fp = root:GetFullName()
-    local existing = pathToId[fp]
+    local existing = instToId[root]
     if existing then return existing end
     if nextId >= 64 then return 0 end
     nextId += 1
-    pathToId[fp] = nextId
+    instToId[root] = nextId
+    local fp = root:GetFullName()
+    local nearM = findNearestModel(hitInst or root)
     local entry = {
         id = nextId,
+        candidateId = string.format("%02d", nextId),
         name = root.Name,
         fullName = fp,
         className = root.ClassName,
         childCount = root:IsA("Terrain") and 0 or #root:GetChildren(),
+        hitPart = hitInst and hitInst:GetFullName() or nil,
+        nearestModel = nearM and nearM:GetFullName() or nil,
+        outerModel = root:IsA("Model") and fp or nil,
     }
     if root:IsA("Model") then
         local okB, bcf, bsize = pcall(function() return root:GetBoundingBox() end)
@@ -386,7 +401,7 @@ local function sampleRayId(u, v)
     local ray = cam:ViewportPointToRay(u * vw, v * vh)
     local hit = workspace:Raycast(ray.Origin, ray.Direction * 2400, rp)
     if not hit or not hit.Instance then return 0 end
-    return idForRoot(findOwnerRoot(hit.Instance))
+    return idForRoot(findOwnerRoot(hit.Instance), hit.Instance)
 end
 
 local coarse = table.create(cw * ch, 0)
