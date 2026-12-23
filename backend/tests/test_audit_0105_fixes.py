@@ -122,7 +122,14 @@ class TestAudit0105IntentAndIsolation(unittest.IsolatedAsyncioTestCase):
                 "final": True,
             })
             with patch.object(Provider, "ask", new=AsyncMock(side_effect=[{"text": bad_plan}, {"text": json.dumps({"kind": "finish", "message": "已拦截"})}])):
-                res = await agent.run_turn(session_id=sid, user_text="树冠改白，不要动树干", model_context=live_snap, allow_studio=False)
+                # Batch 4 (N04): object protection is enforced via explicit typed locked_part_paths, not user_text regex.
+                res = await agent.run_turn(
+                    session_id=sid,
+                    user_text="树冠改白，不要动树干",
+                    model_context=live_snap,
+                    locked_part_paths=["Trunk"],
+                    allow_studio=False,
+                )
             self.assertFalse(res["mutated"])
             applied = [c for c in ctrl.dispatch_command.await_args_list if c.args and c.args[0] == "agent.stage_apply"]
             self.assertEqual(applied, [])
@@ -179,10 +186,10 @@ class TestAudit0105IntentAndIsolation(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(r_intent["strategy"], "clarify_target")
             self.assertEqual(r_intent["selectedPart"], "")
 
-            # Hard gate on /api/chat/turn blocks high-risk and unresolved deictic before model dispatch
+            # Batch 4 (N02): /api/chat/turn no longer pre-blocks text with resolve_intent(); it passes verbatim to run_turn.
             r_gate = client.post("/api/chat/turn", json={"session_id": sid, "message": "清空整个场景"}).json()
-            self.assertTrue(r_gate.get("gated"))
-            self.assertTrue(r_gate.get("requiresConfirmation"))
+            self.assertFalse(r_gate.get("gated", False))
+            self.assertEqual(r_gate.get("mutated", False), False)
 
 
 class TestAudit0105TerrainModelAndVfx(unittest.IsolatedAsyncioTestCase):

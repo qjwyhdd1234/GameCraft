@@ -153,24 +153,56 @@ def _view(snapshot):
 
 
 def _validate_change(ctx, editor, before, update):
-    constraints = ctx.get("constraints") or []
-    # A delivery constraint applies to the editor, not to a field named "地图预览".
-    scope_names = {"预览", "预览草稿", "草稿", "当前预览", "当前画布"} | {
-        tasks.EDITORS[editor] + suffix for suffix in ("预览", "草稿", "编辑器", "画布")
-    }
-    constraints = [
-        c for c in constraints if not (c.get("kind") == "only_modify" and c.get("target") in scope_names)
-    ]
+    locked_objects = {str(x).strip() for x in (ctx.get("lockedObjects") or ()) if str(x).strip()}
+    locked_part_paths = {str(x).strip() for x in (ctx.get("lockedPartPaths") or ()) if str(x).strip()}
+    locked = locked_objects | locked_part_paths
+    editable_fields = {str(x).strip() for x in (ctx.get("editableFields") or ()) if str(x).strip()}
+
     if editor == "workbench":
-        error = tasks._validate_workbench_constraints_before_apply(
-            before["parts"], update["parts"], constraints
-        )
+        after_by_name = {p["name"]: p for p in (update.get("parts") or [])}
+        for part in before.get("parts") or []:
+            name = part.get("name", "")
+            if name in locked or part.get("locked") is True:
+                if name not in after_by_name or after_by_name[name] != part:
+                    raise ValueError(f"部件「{name}」已锁定，禁止修改。")
     else:
-        error = tasks._validate_values_constraints_before_apply(
-            editor, before["values"], update["values"], constraints
-        )
-    if error:
-        raise ValueError(error)
+        before_vals = before.get("values") or {}
+        after_vals = update.get("values") or {}
+        changed_keys = [k for k in (set(before_vals) | set(after_vals)) if before_vals.get(k) != after_vals.get(k)]
+        if editable_fields:
+            disallowed = [k for k in changed_keys if k not in editable_fields]
+            if disallowed:
+                raise ValueError(f"字段未在允许编辑范围内：{', '.join(sorted(disallowed))}。")
+        for key in changed_keys:
+            if key in locked:
+                raise ValueError(f"字段「{key}」已锁定，禁止修改。")
+        if editor == "map" and "placements" in update and "placements" in before:
+            after_objs = {p.get("objectId"): p for p in update["placements"]}
+            for obj in before["placements"]:
+                oid = obj.get("objectId")
+                if obj.get("locked") or oid in locked:
+                    if oid not in after_objs or after_objs[oid] != obj:
+                        raise ValueError(f"地图对象「{obj.get('name') or oid}」已锁定，禁止修改。")
+
+    # Legacy compatibility only when constraints are explicitly supplied by caller.
+    constraints = ctx.get("constraints") or []
+    if constraints:
+        scope_names = {"预览", "预览草稿", "草稿", "当前预览", "当前画布"} | {
+            tasks.EDITORS[editor] + suffix for suffix in ("预览", "草稿", "编辑器", "画布")
+        }
+        constraints = [
+            c for c in constraints if not (c.get("kind") == "only_modify" and c.get("target") in scope_names)
+        ]
+        if editor == "workbench":
+            error = tasks._validate_workbench_constraints_before_apply(
+                before["parts"], update["parts"], constraints
+            )
+        else:
+            error = tasks._validate_values_constraints_before_apply(
+                editor, before["values"], update["values"], constraints
+            )
+        if error:
+            raise ValueError(error)
 
 
 class _Call:

@@ -460,30 +460,49 @@ class TestAudit0107Batch1(unittest.TestCase):
                     self.calls: List[str] = []
                 async def dispatch_command(self, action: str, payload: Dict[str, Any], **_kw: Any) -> Dict[str, Any]:
                     self.calls.append(action)
+                    if action == "agent.stage_snapshot":
+                        return {
+                            "ok": True,
+                            "result": {
+                                "ok": True,
+                                "editor": "workbench",
+                                "revision": "rev1",
+                                "project": "p1",
+                                "session": "s1",
+                                "parts": [],
+                            },
+                        }
                     return {"ok": True, "result": {"ok": True}}
 
             async def _noop(_ev: Dict[str, Any]) -> None:
                 return None
 
+            from unittest.mock import AsyncMock, MagicMock
+            orch = MagicMock()
+            orch.run_turn = AsyncMock(return_value={"ok": True, "reply": "等待模型判定。", "mutated": False})
             adapter = VoiceAdapterEngine(
                 db=_DummyDB(),
                 config_store=_DummyCfg(),
                 studio_bridge=None,
-                orchestrator=None,
+                orchestrator=orch,
                 broadcast=_noop,
                 get_active_session=lambda: "s1",
             )
             cp = _DummyCP()
             adapter.control_plane = cp
 
-            # High-risk utterance that also matches a VOICE_CONTENT_PREVIEW_ACTIONS shortcut ('来个木屋') must gate BEFORE shortcut execution
+            # Batch 4 (N02/N16): utterance bypasses local shortcuts and enters orchestrator.run_turn verbatim without direct UI mutation.
             res = await adapter._tool_dispatch(
                 {"instruction": "来个木屋并清空整个场景"},
                 caller="voice",
             )
+            for t in list(adapter._job_tasks.values()):
+                await t
             self.assertTrue(res.get("ok"), res)
-            self.assertEqual(res.get("mode"), "awaiting_approval")
-            self.assertEqual(cp.calls, [])
+            self.assertEqual(res.get("mode"), "async_job")
+            self.assertNotIn("ui.workbench_action", cp.calls)
+            orch.run_turn.assert_awaited_once()
+            self.assertEqual(orch.run_turn.await_args.kwargs["user_text"], "来个木屋并清空整个场景")
 
         asyncio.run(_run())
 

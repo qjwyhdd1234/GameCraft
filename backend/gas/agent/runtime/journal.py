@@ -32,6 +32,26 @@ class Journal:
                 consumed_by TEXT,updated_at REAL NOT NULL);
               CREATE INDEX IF NOT EXISTS agent_pending_plans_by_session
                 ON agent_pending_plans(session,project,state);
+              CREATE TABLE IF NOT EXISTS agent_tasks(
+                id TEXT PRIMARY KEY,session TEXT NOT NULL,project TEXT NOT NULL,
+                status TEXT NOT NULL,title TEXT NOT NULL DEFAULT '',
+                goals_json TEXT NOT NULL DEFAULT '[]',
+                completed_ops_json TEXT NOT NULL DEFAULT '[]',
+                failed_ops_json TEXT NOT NULL DEFAULT '[]',
+                open_question TEXT NOT NULL DEFAULT '',
+                last_run_id TEXT NOT NULL DEFAULT '',
+                version INTEGER NOT NULL DEFAULT 1,
+                created_at REAL NOT NULL,updated_at REAL NOT NULL);
+              CREATE INDEX IF NOT EXISTS agent_tasks_by_session
+                ON agent_tasks(session,project,status);
+              CREATE TABLE IF NOT EXISTS agent_approvals(
+                id TEXT PRIMARY KEY,session TEXT NOT NULL,project TEXT NOT NULL,
+                task_id TEXT NOT NULL DEFAULT '',tool TEXT NOT NULL,
+                args_digest TEXT NOT NULL,target TEXT NOT NULL DEFAULT '',
+                target_version TEXT NOT NULL DEFAULT '',state TEXT NOT NULL,
+                expires_at REAL NOT NULL,created_at REAL NOT NULL,consumed_by TEXT);
+              CREATE INDEX IF NOT EXISTS agent_approvals_by_session
+                ON agent_approvals(session,project,state);
             """)
             # A killed writer may have committed remotely. Never replay on startup.
             for row in conn.execute("SELECT run,scope FROM agent_runs WHERE state='running'").fetchall():
@@ -142,24 +162,87 @@ class Journal:
             ).fetchone()
             return dict(row) if row else None
 
+    @staticmethod
+    def _mark_receipt_undone(receipt, host_summary):
+        receipt.update(
+            status="undone",
+            conversationStatus="undone",
+            mutated=False,
+            mutationStatus="undone",
+            undoToken=None,
+            undoKind="none",
+            undoable=False,
+            goalCoverage="undone",
+            allGoalsVerified=False,
+            hostSummary=host_summary,
+        )
+
+    @staticmethod
+    def _mark_workflow_undone(wf, host_summary):
+        wf.update(
+            status="undone",
+            conversationStatus="undone",
+            mutated=False,
+            mutationStatus="undone",
+            changesRecorded=False,
+            mutationConfirmed=False,
+            undoable=False,
+            goalCoverage="undone",
+            allGoalsVerified=False,
+        )
+        gate = wf.get("gate")
+        if isinstance(gate, dict):
+            gate.update(passed=False, required="undone", allGoalsVerified=False)
+        else:
+            wf["gate"] = {"passed": False, "required": "undone", "allGoalsVerified": False}
+        if isinstance(wf.get("operationReceipt"), dict):
+            Journal._mark_receipt_undone(wf["operationReceipt"], host_summary)
+
     def record_undo(self, rid):
         with self.connect() as c:
             row = c.execute("SELECT response FROM agent_runs WHERE run=?", (rid,)).fetchone()
             if not row or not row["response"]:
                 return
             data = json.loads(row["response"])
-            data.update(status="undone", reply="本轮改动已撤回。", mutated=False)
+            host_summary = "已核对撤回本轮改动。"
+            data.update(
+                status="undone",
+                conversationStatus="undone",
+                mutated=False,
+                mutationStatus="undone",
+                undoable=False,
+                goalCoverage="undone",
+                allGoalsVerified=False,
+            )
             data.pop("deliverable", None)
-            msg = data.get("assistantMessage") or {}
-            msg["content"] = data["reply"]
-            meta = msg.get("meta") or {}
-            meta.pop("deliverable", None)
-            for w in (data.get("workflow") or {}, meta.get("workflow") or {}):
-                w.update(status="undone", mutated=False, changesRecorded=False, mutationConfirmed=False)
-            for r in [data, meta, data.get("workflow") or {}, meta.get("workflow") or {}]:
-                if r.get("operationReceipt"):
-                    r["operationReceipt"].update(status="undone", undoToken=None, mutated=False)
-            data["receipts"] = [data["operationReceipt"]]
+            # Never overwrite assistantMessage["content"]; preserve original model text (or "").
+            for msg_key in ("assistantMessage", "systemMessage"):
+                msg = data.get(msg_key)
+                if not isinstance(msg, dict):
+                    continue
+                meta = msg.get("meta")
+                if not isinstance(meta, dict):
+                    continue
+                meta.pop("deliverable", None)
+                meta.update(
+                    undoable=False,
+                    mutationStatus="undone",
+                    goalCoverage="undone",
+                    allGoalsVerified=False,
+                )
+                if isinstance(meta.get("workflow"), dict):
+                    self._mark_workflow_undone(meta["workflow"], host_summary)
+                if isinstance(meta.get("operationReceipt"), dict):
+                    self._mark_receipt_undone(meta["operationReceipt"], host_summary)
+            if isinstance(data.get("workflow"), dict):
+                self._mark_workflow_undone(data["workflow"], host_summary)
+            if isinstance(data.get("operationReceipt"), dict):
+                self._mark_receipt_undone(data["operationReceipt"], host_summary)
+                data["receipts"] = [data["operationReceipt"]]
+            elif isinstance(data.get("receipts"), list):
+                for item in data["receipts"]:
+                    if isinstance(item, dict):
+                        self._mark_receipt_undone(item, host_summary)
             c.execute("UPDATE agent_runs SET state='undone',response=? WHERE run=?", (encode(data), rid))
 
     @staticmethod
@@ -279,3 +362,482 @@ class Journal:
                     (state, now, session),
                 )
         return cur.rowcount
+
+    @staticmethod
+    def _hydrate_task(row):
+        return {
+            "id": row["id"],
+            "session": row["session"],
+            "project": row["project"],
+            "status": row["status"],
+            "title": row["title"],
+            "goals": json.loads(row["goals_json"] or "[]"),
+            "completedOps": json.loads(row["completed_ops_json"] or "[]"),
+            "failedOps": json.loads(row["failed_ops_json"] or "[]"),
+            "openQuestion": row["open_question"],
+            "lastRunId": row["last_run_id"],
+            "version": row["version"],
+            "createdAt": row["created_at"],
+            "updatedAt": row["updated_at"],
+        }
+
+    @staticmethod
+    def _hydrate_approval(row):
+        return {
+            "id": row["id"],
+            "session": row["session"],
+            "project": row["project"],
+            "taskId": row["task_id"],
+            "tool": row["tool"],
+            "argsDigest": row["args_digest"],
+            "target": row["target"],
+            "targetVersion": row["target_version"],
+            "state": row["state"],
+            "expiresAt": row["expires_at"],
+            "createdAt": row["created_at"],
+            "consumedBy": row["consumed_by"],
+        }
+
+    def get_active_task(self, session, project):
+        with self.connect() as c:
+            row = c.execute(
+                "SELECT * FROM agent_tasks "
+                "WHERE session=? AND project=? AND status IN ('active','waiting_user') "
+                "ORDER BY updated_at DESC, rowid DESC LIMIT 1",
+                (session, project),
+            ).fetchone()
+        return self._hydrate_task(row) if row else None
+
+    def get_task(self, task_id, session=None, project=None):
+        if not task_id:
+            return None
+        clauses = ["id=?"]
+        params = [task_id]
+        if session is not None:
+            clauses.append("session=?")
+            params.append(session)
+        if project is not None:
+            clauses.append("project=?")
+            params.append(project)
+        with self.connect() as c:
+            row = c.execute(
+                "SELECT * FROM agent_tasks WHERE " + " AND ".join(clauses),
+                tuple(params),
+            ).fetchone()
+        return self._hydrate_task(row) if row else None
+
+    def create_or_update_task(
+        self,
+        session,
+        project,
+        *,
+        task_id=None,
+        title="",
+        status="active",
+        goals=None,
+        open_question="",
+        run_id="",
+    ):
+        now = time.time()
+        with self.connect() as c:
+            if task_id:
+                existing = c.execute(
+                    "SELECT * FROM agent_tasks WHERE id=? AND session=? AND project=?",
+                    (task_id, session, project),
+                ).fetchone()
+                if existing:
+                    merged_goals = (
+                        self._merge_goals(json.loads(existing["goals_json"] or "[]"), goals)
+                        if goals is not None
+                        else json.loads(existing["goals_json"] or "[]")
+                    )
+                    new_title = str(title or existing["title"] or "")
+                    new_question = existing["open_question"] if open_question is None else str(open_question)
+                    new_run = str(run_id or existing["last_run_id"] or "")
+                    new_version = int(existing["version"] or 1) + 1
+                    c.execute(
+                        "UPDATE agent_tasks SET status=?,title=?,goals_json=?,open_question=?,"
+                        "last_run_id=?,version=?,updated_at=? WHERE id=?",
+                        (
+                            str(status or existing["status"]),
+                            new_title,
+                            encode(merged_goals),
+                            new_question,
+                            new_run,
+                            new_version,
+                            now,
+                            task_id,
+                        ),
+                    )
+                    row = c.execute("SELECT * FROM agent_tasks WHERE id=?", (task_id,)).fetchone()
+                    return self._hydrate_task(row)
+            tid = uid("task")
+            goals_val = list(goals) if goals is not None else []
+            c.execute(
+                "INSERT INTO agent_tasks("
+                "id,session,project,status,title,goals_json,completed_ops_json,failed_ops_json,"
+                "open_question,last_run_id,version,created_at,updated_at) "
+                "VALUES(?,?,?,?,?,?,'[]','[]',?,?,1,?,?)",
+                (
+                    tid,
+                    session,
+                    project,
+                    str(status or "active"),
+                    str(title or ""),
+                    encode(goals_val),
+                    "" if open_question is None else str(open_question),
+                    str(run_id or ""),
+                    now,
+                    now,
+                ),
+            )
+            row = c.execute("SELECT * FROM agent_tasks WHERE id=?", (tid,)).fetchone()
+            return self._hydrate_task(row)
+
+    @staticmethod
+    def _merge_goals(existing, incoming):
+        if not incoming:
+            return list(existing)
+        merged = list(existing)
+        seen_ids = {str(g.get("id")) for g in merged if isinstance(g, dict) and g.get("id")}
+        seen_keys = {
+            (str(g.get("target") or "").strip().lower(), str(g.get("effect") or "").strip().lower())
+            for g in merged
+            if isinstance(g, dict)
+        }
+        for item in incoming:
+            if not isinstance(item, dict):
+                continue
+            gid = str(item.get("id") or "")
+            key = (str(item.get("target") or "").strip().lower(), str(item.get("effect") or "").strip().lower())
+            if (gid and gid in seen_ids) or (key[0] and key in seen_keys):
+                continue
+            merged.append(dict(item))
+            if gid:
+                seen_ids.add(gid)
+            if key[0]:
+                seen_keys.add(key)
+        return merged
+
+    @staticmethod
+    def _op_target(op):
+        return str((op or {}).get("target") or "").strip().lower()
+
+    def record_task_progress(
+        self,
+        task_id,
+        *,
+        goals=None,
+        verified_op=None,
+        failed_op=None,
+        open_question=None,
+        status=None,
+        run_id=None,
+    ):
+        if not task_id:
+            return None
+        now = time.time()
+        with self.connect() as c:
+            row = c.execute("SELECT * FROM agent_tasks WHERE id=?", (task_id,)).fetchone()
+            if not row:
+                return None
+            cur_goals = json.loads(row["goals_json"] or "[]")
+            completed = json.loads(row["completed_ops_json"] or "[]")
+            failed = json.loads(row["failed_ops_json"] or "[]")
+            if goals is not None:
+                cur_goals = self._merge_goals(cur_goals, goals)
+            if verified_op is not None and isinstance(verified_op, dict):
+                op_entry = dict(verified_op)
+                call_id = op_entry.get("callId")
+                if not any(
+                    (call_id and e.get("callId") == call_id)
+                    or (
+                        not call_id
+                        and self._op_target(e) == self._op_target(op_entry)
+                        and e.get("tool") == op_entry.get("tool")
+                        and e.get("runId") == op_entry.get("runId")
+                    )
+                    for e in completed
+                ):
+                    completed.append(op_entry)
+                verified_target = self._op_target(op_entry)
+                if verified_target:
+                    failed = [f for f in failed if self._op_target(f) != verified_target]
+            if failed_op is not None and isinstance(failed_op, dict):
+                f_entry = dict(failed_op)
+                call_id = f_entry.get("callId")
+                if not any(
+                    (call_id and e.get("callId") == call_id)
+                    or (
+                        not call_id
+                        and self._op_target(e) == self._op_target(f_entry)
+                        and e.get("tool") == f_entry.get("tool")
+                        and e.get("reason") == f_entry.get("reason")
+                    )
+                    for e in failed
+                ):
+                    failed.append(f_entry)
+            new_question = row["open_question"] if open_question is None else str(open_question)
+            new_status = row["status"] if status is None else str(status)
+            new_run = row["last_run_id"] if run_id is None else str(run_id)
+            new_version = int(row["version"] or 1) + 1
+            c.execute(
+                "UPDATE agent_tasks SET status=?,goals_json=?,completed_ops_json=?,failed_ops_json=?,"
+                "open_question=?,last_run_id=?,version=?,updated_at=? WHERE id=?",
+                (
+                    new_status,
+                    encode(cur_goals),
+                    encode(completed),
+                    encode(failed),
+                    new_question,
+                    new_run,
+                    new_version,
+                    now,
+                    task_id,
+                ),
+            )
+            updated = c.execute("SELECT * FROM agent_tasks WHERE id=?", (task_id,)).fetchone()
+            return self._hydrate_task(updated)
+
+    def mark_task_undone(self, session, project, run_id):
+        now = time.time()
+        changed = 0
+        with self.connect() as c:
+            rows = c.execute(
+                "SELECT * FROM agent_tasks WHERE session=? AND project=?",
+                (session, project),
+            ).fetchall()
+            for row in rows:
+                completed = json.loads(row["completed_ops_json"] or "[]")
+                remaining = [op for op in completed if op.get("runId") != run_id]
+                if len(remaining) == len(completed):
+                    continue
+                failed = json.loads(row["failed_ops_json"] or "[]")
+                new_status = row["status"]
+                if not remaining and not failed and not row["open_question"]:
+                    new_status = "undone"
+                elif new_status == "completed":
+                    new_status = "partial" if remaining else "active"
+                c.execute(
+                    "UPDATE agent_tasks SET completed_ops_json=?,status=?,version=version+1,updated_at=? "
+                    "WHERE id=?",
+                    (encode(remaining), new_status, now, row["id"]),
+                )
+                changed += 1
+        return changed
+
+    def close_task(self, task_id, status="completed"):
+        now = time.time()
+        with self.connect() as c:
+            cur = c.execute(
+                "UPDATE agent_tasks SET status=?,version=version+1,updated_at=? WHERE id=?",
+                (str(status or "completed"), now, task_id),
+            )
+        return cur.rowcount == 1
+
+    def pause_task(self, task_id, *, session=None, project=None):
+        if not task_id:
+            return None
+        now = time.time()
+        clauses = ["id=?"]
+        params = [task_id]
+        if session is not None:
+            clauses.append("session=?")
+            params.append(session)
+        if project is not None:
+            clauses.append("project=?")
+            params.append(project)
+        with self.connect() as c:
+            row = c.execute("SELECT * FROM agent_tasks WHERE " + " AND ".join(clauses), tuple(params)).fetchone()
+            if not row:
+                return None
+            c.execute(
+                "UPDATE agent_tasks SET status='paused',version=version+1,updated_at=? WHERE id=?",
+                (now, task_id),
+            )
+            updated = c.execute("SELECT * FROM agent_tasks WHERE id=?", (task_id,)).fetchone()
+            return self._hydrate_task(updated)
+
+    def cancel_task(self, task_id, *, session=None, project=None):
+        if not task_id:
+            return None
+        now = time.time()
+        clauses = ["id=?"]
+        params = [task_id]
+        if session is not None:
+            clauses.append("session=?")
+            params.append(session)
+        if project is not None:
+            clauses.append("project=?")
+            params.append(project)
+        with self.connect() as c:
+            row = c.execute("SELECT * FROM agent_tasks WHERE " + " AND ".join(clauses), tuple(params)).fetchone()
+            if not row:
+                return None
+            c.execute(
+                "UPDATE agent_tasks SET status='cancelled',open_question='',version=version+1,updated_at=? WHERE id=?",
+                (now, task_id),
+            )
+            updated = c.execute("SELECT * FROM agent_tasks WHERE id=?", (task_id,)).fetchone()
+            return self._hydrate_task(updated)
+
+    def resume_task(self, task_id, session, project):
+        if not task_id:
+            return None
+        now = time.time()
+        with self.connect() as c:
+            row = c.execute(
+                "SELECT * FROM agent_tasks WHERE id=? AND session=? AND project=?",
+                (task_id, session, project),
+            ).fetchone()
+            if not row:
+                return None
+            c.execute(
+                "UPDATE agent_tasks SET status='paused',version=version+1,updated_at=? "
+                "WHERE session=? AND project=? AND id!=? AND status IN ('active','waiting_user')",
+                (now, session, project, task_id),
+            )
+            c.execute(
+                "UPDATE agent_tasks SET status='active',version=version+1,updated_at=? WHERE id=?",
+                (now, task_id),
+            )
+            updated = c.execute("SELECT * FROM agent_tasks WHERE id=?", (task_id,)).fetchone()
+            return self._hydrate_task(updated)
+
+    def revise_task_goals(self, task_id, goals, *, replace=True, session=None, project=None):
+        if not task_id:
+            return None
+        now = time.time()
+        clauses = ["id=?"]
+        params = [task_id]
+        if session is not None:
+            clauses.append("session=?")
+            params.append(session)
+        if project is not None:
+            clauses.append("project=?")
+            params.append(project)
+        with self.connect() as c:
+            row = c.execute("SELECT * FROM agent_tasks WHERE " + " AND ".join(clauses), tuple(params)).fetchone()
+            if not row:
+                return None
+            incoming = list(goals) if goals is not None else []
+            if replace:
+                new_goals = incoming
+                allowed_targets = {
+                    str(g.get("target") or "").strip().lower()
+                    for g in new_goals
+                    if isinstance(g, dict) and str(g.get("target") or "").strip()
+                }
+                completed = [
+                    op
+                    for op in json.loads(row["completed_ops_json"] or "[]")
+                    if self._op_target(op) in allowed_targets
+                ]
+                failed = [
+                    op
+                    for op in json.loads(row["failed_ops_json"] or "[]")
+                    if self._op_target(op) in allowed_targets
+                ]
+            else:
+                new_goals = self._merge_goals(json.loads(row["goals_json"] or "[]"), incoming)
+                completed = json.loads(row["completed_ops_json"] or "[]")
+                failed = json.loads(row["failed_ops_json"] or "[]")
+            c.execute(
+                "UPDATE agent_tasks SET goals_json=?,completed_ops_json=?,failed_ops_json=?,"
+                "version=version+1,updated_at=? WHERE id=?",
+                (encode(new_goals), encode(completed), encode(failed), now, task_id),
+            )
+            updated = c.execute("SELECT * FROM agent_tasks WHERE id=?", (task_id,)).fetchone()
+            return self._hydrate_task(updated)
+
+    def list_tasks(self, session, project, limit=10):
+        cap = max(1, min(int(limit or 10), 100))
+        with self.connect() as c:
+            rows = c.execute(
+                "SELECT * FROM agent_tasks WHERE session=? AND project=? "
+                "ORDER BY updated_at DESC, rowid DESC LIMIT ?",
+                (session, project, cap),
+            ).fetchall()
+        return [self._hydrate_task(r) for r in rows]
+
+    def create_approval(
+        self,
+        session,
+        project,
+        tool,
+        args_digest,
+        *,
+        task_id="",
+        target="",
+        target_version="",
+        ttl_sec=600.0,
+    ):
+        aid = uid("appr")
+        now = time.time()
+        expires_at = now + float(ttl_sec)
+        with self.connect() as c:
+            c.execute(
+                "INSERT INTO agent_approvals("
+                "id,session,project,task_id,tool,args_digest,target,target_version,"
+                "state,expires_at,created_at,consumed_by) "
+                "VALUES(?,?,?,?,?,?,?,?,'pending',?,?,NULL)",
+                (
+                    aid,
+                    session,
+                    project,
+                    str(task_id or ""),
+                    str(tool or ""),
+                    str(args_digest or ""),
+                    str(target or ""),
+                    str(target_version or ""),
+                    expires_at,
+                    now,
+                ),
+            )
+            row = c.execute("SELECT * FROM agent_approvals WHERE id=?", (aid,)).fetchone()
+            return self._hydrate_approval(row)
+
+    def get_approval(self, approval_id):
+        if not approval_id:
+            return None
+        with self.connect() as c:
+            row = c.execute("SELECT * FROM agent_approvals WHERE id=?", (approval_id,)).fetchone()
+        return self._hydrate_approval(row) if row else None
+
+    def verify_and_consume_approval(
+        self,
+        approval_id,
+        *,
+        session,
+        project,
+        tool,
+        args_digest,
+        target_version="",
+        run_id="",
+    ):
+        now = time.time()
+        with self.connect() as c:
+            row = c.execute("SELECT * FROM agent_approvals WHERE id=?", (approval_id,)).fetchone()
+            if not row:
+                return {"ok": False, "code": "not_found", "reason": "审批记录不存在。"}
+            if row["session"] != session or row["project"] != project:
+                return {"ok": False, "code": "scope_mismatch", "reason": "审批记录与当前工程或会话不匹配。"}
+            if row["tool"] != tool:
+                return {"ok": False, "code": "tool_mismatch", "reason": "审批记录与当前工具不匹配。"}
+            if row["args_digest"] != args_digest:
+                return {"ok": False, "code": "args_changed", "reason": "操作参数已改变，审批已失效。"}
+            if row["state"] not in ("pending", "approved"):
+                return {"ok": False, "code": "invalid_state", "reason": "审批记录已失效或已使用。"}
+            if row["expires_at"] <= now:
+                return {"ok": False, "code": "expired", "reason": "审批记录已过期，请重新确认。"}
+            if row["target_version"] and row["target_version"] != str(target_version or ""):
+                return {"ok": False, "code": "version_stale", "reason": "目标版本已变化，审批已失效。"}
+            cur = c.execute(
+                "UPDATE agent_approvals SET state='consumed',consumed_by=? "
+                "WHERE id=? AND state IN ('pending','approved') AND expires_at>?",
+                (str(run_id or ""), approval_id, now),
+            )
+            if cur.rowcount != 1:
+                return {"ok": False, "code": "already_consumed", "reason": "审批记录已被消费。"}
+            updated = c.execute("SELECT * FROM agent_approvals WHERE id=?", (approval_id,)).fetchone()
+            return {"ok": True, "approval": self._hydrate_approval(updated)}

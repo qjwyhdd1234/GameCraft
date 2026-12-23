@@ -89,7 +89,10 @@ class TestR22Gate429ResilienceAndStudioStatus(unittest.TestCase):
             self.assertIn("429", res["error"])
             self.assertEqual(res["operationReceipt"]["undoToken"], res["runId"])
             self.assertTrue((proj / "src/note.lua").is_file())
-            tool_events = res["assistantMessage"]["tool_events"]
+            # P1-04: 429 termination error is stored as role="system" with assistantMessage=None.
+            self.assertIsNone(res["assistantMessage"])
+            self.assertEqual(res["systemMessage"]["role"], "system")
+            tool_events = res["systemMessage"]["tool_events"]
             self.assertTrue(any(e.get("tool") == "project.create" and e.get("ok") and e.get("verified") and e.get("mutated") for e in tool_events))
             self.assertTrue(any(e.get("type") == "tool_end" and e.get("tool") == "project.create" and e.get("ok") for e in emitted))
 

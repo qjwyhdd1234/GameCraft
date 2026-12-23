@@ -3,6 +3,7 @@
 from datetime import datetime, timezone
 import json
 from ..diagnostics import record_turn_diagnostic
+from .contracts import effect_matches, normalize_target
 
 
 def brief(journal, rid):
@@ -25,62 +26,348 @@ def confirmed(name, summary, data, args):
     return summary
 
 
-def finish(agent, ctx, state, reply, events, metrics, user_msg):
-    rid, sid, pid = ctx["runId"], ctx["sessionId"], ctx["projectId"]
-    writes, unknown, partial = brief(agent.journal, rid)
-    changed = any(json.loads(op.get("result") or "{}").get("mutated") for op in writes)
+def _build_host_summary(writes, failures, host_receipts):
+    parts = []
+    if writes:
+        target_labels = []
+        for w in writes:
+            tgt = str(w.get("target") or "").strip()
+            eff = str(w.get("effect") or "").strip()
+            if tgt and eff:
+                target_labels.append(f"{tgt}（{eff}）")
+            elif tgt:
+                target_labels.append(tgt)
+            elif w.get("tool"):
+                target_labels.append(str(w["tool"]))
+        if target_labels:
+            parts.append(f"已核验 {len(writes)} 项修改：{'、'.join(target_labels)}。")
+        elif host_receipts:
+            parts.append(
+                " ".join(
+                    str(item.get("summary") if isinstance(item, dict) else item).strip()
+                    for item in host_receipts
+                    if str(item.get("summary") if isinstance(item, dict) else item).strip()
+                )
+            )
+    if failures:
+        fail_labels = []
+        for f in failures:
+            tgt = str(f.get("target") or f.get("tool") or "").strip()
+            if tgt:
+                fail_labels.append(tgt)
+        if fail_labels:
+            parts.append(f"未解决失败 {len(failures)} 项：{'、'.join(fail_labels)}。")
+    return " ".join(p for p in parts if p).strip()
+
+
+def summarize_turn(
+    *,
+    exit_kind: str,
+    reply: str,
+    outcome: str = "",
+    verified_writes: list[dict] | None = None,
+    prior_verified_writes: list[dict] | None = None,
+    unresolved_failures: list[dict] | None = None,
+    goals: list[dict] | None = None,
+    unknown: bool = False,
+    has_partial_op: bool = False,
+    worker: bool = False,
+    error_reason: str = "",
+    prior_state: str = "",
+    host_receipts: list | None = None,
+) -> dict:
+    """Single pure, side-effect-free turn summary shared by all exit paths."""
+    writes = list(verified_writes or [])
+    all_verified = list(prior_verified_writes or []) + writes
+    failures = list(unresolved_failures or [])
+    goals_list = list(goals or [])
+    changed = len(writes) > 0
+    failed_write_targets = {
+        normalize_target(f.get("target", "")).lower()
+        for f in failures
+        if f.get("effect", "modify") != "read" and f.get("target")
+    }
+    has_failure = len(failures) > 0
+    has_failed_write = any(f.get("effect", "modify") != "read" for f in failures)
+
+    if not goals_list:
+        goal_coverage = "unlisted"
+    else:
+        all_matched = True
+        for g in goals_list:
+            g_target = normalize_target(g.get("target", "")).lower()
+            g_effect = str(g.get("effect") or "").strip().lower()
+            if not g_target or g_target in failed_write_targets:
+                all_matched = False
+                break
+            matched = any(
+                normalize_target(w.get("target", "")).lower() == g_target
+                and effect_matches(g_effect, w.get("effect", "modify"))
+                for w in all_verified
+            )
+            if not matched:
+                all_matched = False
+                break
+        goal_coverage = "satisfied" if all_matched else "incomplete"
+
     if unknown:
-        state = "unknown"
-        reply = "已停止。存在未确认的写入，请先核对现场，勿重复提交。" + reply
-    elif partial or changed and state in ("blocked", "failed"):
-        state = "partial"
-    reversible = (
+        mutation_status = "unknown"
+    elif has_partial_op or (
         changed
-        and not unknown
-        and not ctx["worker"]
-        and all(json.loads(op.get("result") or "{}").get("undoToken") for op in writes)
-    )
-    ok = state in ("completed", "answered", "waiting_user")
-    if state == "waiting_user":
+        and (
+            has_failed_write
+            or goal_coverage == "incomplete"
+            or outcome in ("cannot_complete", "declined")
+        )
+    ):
+        mutation_status = "partial"
+    elif changed:
+        mutation_status = "verified"
+    else:
+        mutation_status = "none"
+
+    ek = str(exit_kind or "").strip()
+    if unknown:
+        status = "unknown"
+    elif ek == "cancelled":
+        status = "cancelled"
+    elif ek == "awaiting_approval":
+        status = "awaiting_approval"
+    elif ek in ("clarify", "propose"):
+        status = "waiting_user"
+    elif ek == "partial":
+        status = "partial"
+    elif ek in ("final", "finish"):
+        if outcome in ("cannot_complete", "declined"):
+            status = "partial" if (changed or has_partial_op) else "blocked"
+        elif has_partial_op:
+            status = "partial"
+        elif changed:
+            status = "partial" if (has_failure or goal_coverage == "incomplete") else "completed"
+        else:
+            if has_failure:
+                status = "blocked"
+            elif outcome == "completed":
+                status = "blocked"
+            else:
+                status = "answered"
+    elif ek in ("timeout", "budget", "error") or prior_state in ("blocked", "failed"):
+        status = "partial" if (changed or has_partial_op) else "blocked"
+    else:
+        # Backward compatibility when legacy callers pass prior_state directly.
+        if prior_state in ("completed", "answered", "waiting_user", "awaiting_approval", "partial", "blocked", "cancelled", "unknown"):
+            status = prior_state
+            if status in ("completed", "answered") and not changed and has_failure:
+                status = "blocked"
+            elif status == "completed" and changed and (has_failure or goal_coverage == "incomplete"):
+                status = "partial"
+            elif status == "completed" and not changed and outcome == "completed":
+                status = "blocked"
+        else:
+            status = "partial" if changed else "blocked"
+
+    verified_targets = [
+        str(w.get("target") or w.get("tool") or "").strip()
+        for w in writes
+        if str(w.get("target") or w.get("tool") or "").strip()
+    ]
+    verified_count = len(writes)
+    operation_verified = bool(changed and not unknown and not has_partial_op)
+    all_goals_verified = goal_coverage == "satisfied"
+
+    undoable = bool(changed and not unknown and not worker and all(w.get("undoToken") for w in writes))
+    ok = status in ("completed", "answered", "waiting_user", "awaiting_approval")
+    if status == "waiting_user":
         receipt_status = "awaiting_confirmation"
         gate_passed = False
         gate_required = "user_confirmation"
+    elif status == "awaiting_approval":
+        receipt_status = "awaiting_approval"
+        gate_passed = False
+        gate_required = "approval"
+    elif status == "completed":
+        receipt_status = "committed"
+        gate_passed = True
+        gate_required = "readback"
+    elif status == "answered":
+        receipt_status = "answered"
+        gate_passed = True
+        gate_required = "none"
     else:
-        receipt_status = "committed" if changed and ok else state
-        gate_passed = ok and not partial
-        gate_required = "readback" if changed else ("none" if state == "answered" else "execution")
-    host_receipts = list(ctx.get("hostReceipts") or [])
-    host_summary = " ".join(
-        str(item.get("summary") if isinstance(item, dict) else item).strip()
-        for item in host_receipts
-        if str(item.get("summary") if isinstance(item, dict) else item).strip()
+        receipt_status = status
+        gate_passed = False
+        gate_required = "readback" if changed else "execution"
+
+    # Never fabricate assistant prose or keep a conditional final message when verification failed.
+    clean_reply = str(reply or "").strip()
+    if ek == "final" and status != "completed":
+        final_reply = ""
+    elif unknown and ek not in ("finish", "clarify", "propose"):
+        prefix = "已停止。存在未确认的写入，请先核对现场，勿重复提交。"
+        final_reply = prefix + clean_reply if clean_reply and not clean_reply.startswith(prefix) else (clean_reply or prefix)
+    else:
+        final_reply = clean_reply
+
+    host_summary = _build_host_summary(writes, failures, host_receipts or [])
+    if ok:
+        reason = ""
+    elif error_reason:
+        reason = str(error_reason)[:220]
+    elif failures:
+        reason = str(failures[-1].get("summary") or failures[-1].get("target") or "操作未通过。")[:220]
+    elif outcome == "completed" and not changed:
+        reason = "没有已验证的写入回执，无法确认修改。"
+    elif goal_coverage == "incomplete":
+        reason = "部分已登记目标尚未完成。"
+    else:
+        reason = final_reply[:220]
+
+    return dict(
+        status=status,
+        conversationStatus=status,
+        mutationStatus=mutation_status,
+        goalCoverage=goal_coverage,
+        operationVerified=operation_verified,
+        allGoalsVerified=all_goals_verified,
+        verifiedCount=verified_count,
+        verifiedTargets=verified_targets,
+        undoable=undoable,
+        ok=ok,
+        reply=final_reply,
+        receiptStatus=receipt_status,
+        gatePassed=gate_passed,
+        gateRequired=gate_required,
+        reason=reason,
+        hostSummary=host_summary,
+        changed=changed,
     )
+
+
+def finish(
+    agent,
+    ctx,
+    state,
+    reply,
+    events,
+    metrics,
+    user_msg,
+    *,
+    exit_kind="",
+    outcome="",
+    goals=None,
+    verified_writes=None,
+    prior_verified_writes=None,
+    unresolved_failures=None,
+    error_reason="",
+    pending_approval=None,
+    model_authored=None,
+):
+    rid, sid, pid = ctx["runId"], ctx["sessionId"], ctx["projectId"]
+    writes, unknown, partial = brief(agent.journal, rid)
+    if verified_writes is None:
+        verified_writes = []
+        for op in writes:
+            item = json.loads(op.get("result") or "{}")
+            if item.get("mutated"):
+                verified_writes.append(
+                    dict(
+                        id=op["id"],
+                        tool=op["tool"],
+                        target=str(item.get("target") or item.get("path") or ""),
+                        effect=str(item.get("effect") or ""),
+                        undoToken=item.get("undoToken"),
+                    )
+                )
+    host_receipts = list(ctx.get("hostReceipts") or [])
+    effective_ek = exit_kind or ctx.get("exitKind", "")
+    summary = summarize_turn(
+        exit_kind=effective_ek,
+        reply=reply,
+        outcome=outcome,
+        verified_writes=verified_writes,
+        prior_verified_writes=prior_verified_writes,
+        unresolved_failures=unresolved_failures,
+        goals=goals,
+        unknown=unknown,
+        has_partial_op=partial,
+        worker=bool(ctx.get("worker")),
+        error_reason=error_reason,
+        prior_state=state,
+        host_receipts=host_receipts,
+    )
+    status = summary["status"]
+    changed = summary["changed"]
+    undoable = summary["undoable"]
+    ok = summary["ok"]
+    host_summary = summary["hostSummary"]
+    failures_list = list(unresolved_failures or [])
+    approval_payload = pending_approval if isinstance(pending_approval, dict) else None
+
+    if model_authored is None:
+        if effective_ek in ("finish", "clarify", "propose", "final"):
+            is_model_authored = True
+        elif effective_ek in ("error", "timeout", "budget", "cancelled", "awaiting_approval", "partial"):
+            is_model_authored = False
+        else:
+            is_model_authored = status in ("completed", "answered", "waiting_user")
+    else:
+        is_model_authored = bool(model_authored)
+
+    system_error_text = ""
+    if not ok:
+        system_error_text = str(error_reason or summary["reason"] or summary["reply"] or "")
+    elif not is_model_authored:
+        system_error_text = str(error_reason or summary["reply"] or "")
+
+    final_reply = summary["reply"] if is_model_authored else ""
+
     receipt = dict(
         operationId=ctx["operationId"],
         turnId=rid,
         projectId=pid,
         sessionId=sid,
-        status=receipt_status,
+        status=summary["receiptStatus"],
         mutated=changed,
-        undoKind="runtime" if reversible else "none",
-        undoToken=rid if reversible else None,
+        mutationStatus=summary["mutationStatus"],
+        goalCoverage=summary["goalCoverage"],
+        operationVerified=summary["operationVerified"],
+        allGoalsVerified=summary["allGoalsVerified"],
+        verifiedCount=summary["verifiedCount"],
+        verifiedTargets=summary["verifiedTargets"],
+        conversationStatus=summary["conversationStatus"],
+        undoable=undoable,
+        undoKind="runtime" if undoable else "none",
+        undoToken=rid if undoable else None,
         checkpointId=None,
-        pendingOperationId=None,
+        pendingOperationId=approval_payload.get("id") if approval_payload else None,
+        pendingApproval=approval_payload,
         hostSummary=host_summary,
-        reason="" if ok else reply[:220],
+        reason=summary["reason"],
         createdAt=datetime.now(timezone.utc).isoformat(),
     )
     targets = sorted({op["tool"].split(".")[0] for op in writes})
     gate = dict(
-        passed=gate_passed,
-        required=gate_required,
+        passed=summary["gatePassed"],
+        required=summary["gateRequired"],
         deliveryTargets=targets,
         visualReviewed=False,
         verifiedOperations=[op["id"] for op in writes if op["state"] == "verified"],
+        unresolvedFailures=[f.get("target") or f.get("tool") for f in failures_list],
+        goalCoverage=summary["goalCoverage"],
+        operationVerified=summary["operationVerified"],
+        allGoalsVerified=summary["allGoalsVerified"],
     )
     data = dict(
         runId=rid,
-        status=state,
+        status=status,
+        conversationStatus=summary["conversationStatus"],
+        mutationStatus=summary["mutationStatus"],
+        goalCoverage=summary["goalCoverage"],
+        operationVerified=summary["operationVerified"],
+        allGoalsVerified=summary["allGoalsVerified"],
+        verifiedCount=summary["verifiedCount"],
+        verifiedTargets=summary["verifiedTargets"],
+        undoable=undoable,
         gate=gate,
         route={"lane": "agent_runtime", "domain": "agent_runtime"},
         changesRecorded=changed,
@@ -88,11 +375,13 @@ def finish(agent, ctx, state, reply, events, metrics, user_msg):
         mutationConfirmed=changed,
         metrics=metrics,
         operationReceipt=receipt,
-        hostReceipt={"summary": host_summary, "items": host_receipts} if host_receipts else None,
+        hostReceipt={"summary": host_summary, "items": host_receipts} if (host_receipts or host_summary) else None,
+        pendingApproval=approval_payload,
+        **({"error": system_error_text} if (not ok and system_error_text) else {}),
     )
     artifact = {}
     saved = ctx.get("modelDraft")
-    if saved and state == "completed":
+    if saved and status == "completed":
         artifact["deliverable"] = dict(
             turnId=rid,
             sessionId=sid,
@@ -107,53 +396,77 @@ def finish(agent, ctx, state, reply, events, metrics, user_msg):
             draftId=saved["draftId"],
             draftVersionId=saved["versionId"],
         )
-    msg = agent.db.add_message(
-        sid,
-        "assistant",
-        reply,
-        tool_events=events,
-        meta={
-            "metrics": metrics,
-            "workflow": data,
-            "operationReceipt": receipt,
-            "runId": rid,
-            "runtimeRefs": ctx.get("refs", {}),
-            **artifact,
-        },
-    )
+    msg_meta = {
+        "metrics": metrics,
+        "workflow": data,
+        "operationReceipt": receipt,
+        "runId": rid,
+        "runtimeRefs": ctx.get("refs", {}),
+        **({"pendingApproval": approval_payload} if approval_payload else {}),
+        **({"systemError": system_error_text} if (not is_model_authored and system_error_text) else {}),
+        **artifact,
+    }
+    if is_model_authored:
+        assistant_msg = agent.db.add_message(
+            sid,
+            "assistant",
+            final_reply,
+            tool_events=events,
+            meta=msg_meta,
+        )
+        system_msg = None
+    else:
+        assistant_msg = None
+        system_msg = agent.db.add_message(
+            sid,
+            "system",
+            system_error_text,
+            tool_events=events,
+            meta=msg_meta,
+        )
     result = dict(
         runId=rid,
-        status=state,
+        status=status,
+        conversationStatus=summary["conversationStatus"],
+        mutationStatus=summary["mutationStatus"],
+        goalCoverage=summary["goalCoverage"],
+        operationVerified=summary["operationVerified"],
+        allGoalsVerified=summary["allGoalsVerified"],
+        verifiedCount=summary["verifiedCount"],
+        verifiedTargets=summary["verifiedTargets"],
+        undoable=undoable,
         receipts=[receipt],
         ok=ok,
-        reply=reply,
+        reply=final_reply,
         userMessage=user_msg,
-        assistantMessage=msg,
+        assistantMessage=assistant_msg,
+        systemMessage=system_msg,
         workflow=data,
         snapshot=None,
         operationReceipt=receipt,
         mutated=changed,
+        pendingApproval=approval_payload,
         **artifact,
     )
     if not ok:
-        result["error"] = reply
-    agent.journal.finish(rid, state, result)
+        result["error"] = system_error_text
+    agent.journal.finish(rid, status, result)
     try:
         agent.usage_ledger.record_turn(metrics, session_id=sid, tool_calls=len(events))
         record_turn_diagnostic(
             session_id=sid,
             project_id=pid,
-            message_id=msg["id"],
+            message_id=(assistant_msg or system_msg)["id"],
             user_text=user_msg["content"],
             provider=metrics["provider"],
             model=metrics["model"],
             mode=ctx["mode"],
             lane="agent_runtime",
-            status="ok" if ok else state,
+            status="ok" if ok else status,
             metrics=metrics,
             tool_events=events,
             gate=gate,
-            reply_text=reply,
+            reply_text=final_reply,
             error=result.get("error", ""),
         )
     except Exception:

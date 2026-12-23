@@ -72,7 +72,7 @@ class _DummyBridge:
 
 
 class FourEditorPreserveConstraintTests(unittest.IsolatedAsyncioTestCase):
-    async def _run_runtime_stage_edit(self, snapshot: dict, instruction: str, editor: str, patch_payload: dict):
+    async def _run_runtime_stage_edit(self, snapshot: dict, instruction: str, editor: str, patch_payload: dict, *, locked_part_paths: list[str] | None = None):
         from unittest.mock import AsyncMock
         from backend.gas.agent.orchestrator import AgentOrchestrator
         from backend.gas.agent.runtime.providers import Provider
@@ -104,7 +104,13 @@ class FourEditorPreserveConstraintTests(unittest.IsolatedAsyncioTestCase):
             })
             finish_decision = json.dumps({"kind": "finish", "message": "已拦截"})
             with patch.object(Provider, "ask", new=AsyncMock(side_effect=[{"text": bad_decision}, {"text": finish_decision}])):
-                res = await agent.run_turn(session_id=sid, user_text=instruction, model_context=live_snap, allow_studio=False)
+                res = await agent.run_turn(
+                    session_id=sid,
+                    user_text=instruction,
+                    model_context=live_snap,
+                    locked_part_paths=list(locked_part_paths or []),
+                    allow_studio=False,
+                )
             applied = [c for c in ctrl.dispatch_command.await_args_list if c.args and c.args[0] == "agent.stage_apply"]
             return res, applied
 
@@ -143,12 +149,13 @@ class FourEditorPreserveConstraintTests(unittest.IsolatedAsyncioTestCase):
             )
         self.assertEqual(ctrl.apply_calls, 0)
 
-        # Current AgentOrchestrator.run_turn path blocks smoke.opacity before agent.stage_apply
+        # Batch 4 (N04): explicit typed locked_part_paths blocks smoke.opacity before agent.stage_apply
         res, applied = await self._run_runtime_stage_edit(
             snapshot,
             "把火星发射率调到64，核心改蓝色，烟雾不变",
             "vfx",
             {"sparks.rate": 64, "core.color": "#38bdf8", "smoke.opacity": 0.9},
+            locked_part_paths=["smoke.opacity"],
         )
         self.assertFalse(res["mutated"])
         self.assertEqual(applied, [])
@@ -189,12 +196,13 @@ class FourEditorPreserveConstraintTests(unittest.IsolatedAsyncioTestCase):
             )
         self.assertEqual(ctrl.apply_calls, 0)
 
-        # Current AgentOrchestrator.run_turn path blocks JumpHeight before agent.stage_apply
+        # Batch 4 (N04): explicit typed locked_part_paths blocks JumpHeight before agent.stage_apply
         res, applied = await self._run_runtime_stage_edit(
             snapshot,
             "把移速改成24，跳跃高度不变",
             "entity",
             {"WalkSpeed": 24, "JumpHeight": 12.0},
+            locked_part_paths=["JumpHeight"],
         )
         self.assertFalse(res["mutated"])
         self.assertEqual(applied, [])
@@ -292,13 +300,14 @@ class VoiceDeterministicJobHandoffTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any(ev[0] == "job_started" for ev in adapter.pushed_events))
         self.assertTrue(any(ev[0] == "job_done" for ev in adapter.pushed_events))
 
-        # Pure view action stays direct without creating a backend job
-        jobs_before = len(adapter._jobs)
+        # Batch 4 (N16): voice utterances no longer bypass Agent via local navigation shortcuts.
         view_res = await adapter._tool_dispatch({"instruction": "打开线框"}, caller="builtin")
+        for t in list(adapter._job_tasks.values()):
+            await t
         self.assertTrue(view_res.get("ok"))
-        self.assertNotIn("jobId", view_res)
-        self.assertEqual(len(adapter._jobs), jobs_before)
-        self.assertEqual(len(adapter.ui_calls), 1)
+        self.assertEqual(view_res.get("mode"), "async_job")
+        self.assertTrue(view_res.get("jobId"))
+        self.assertEqual(adapter.ui_calls, [])
 
 
 async def _async_return(val):

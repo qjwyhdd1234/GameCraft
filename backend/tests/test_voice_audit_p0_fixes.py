@@ -272,7 +272,8 @@ class TestVoiceAuditP0Fixes(unittest.TestCase):
         })
         rt = self._make_realtime(adapter)
         route = rt._heuristic_route("确认执行刚才的地图预览")
-        self.assertEqual(route["route"], "steer_or_stop")
+        # Batch 4 (N16): free voice text no longer bypasses Agent via semantic routing; it always dispatches verbatim.
+        self.assertEqual(route["route"], "dispatch")
 
     def test_p0_2_stop_phrase_stops_active_job_instead_of_sleeping(self):
         adapter = self._make_voice_adapter()

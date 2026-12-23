@@ -1,6 +1,6 @@
 import React from "react";
 import { AlertTriangle, Check, RotateCcw, ShieldAlert, Sparkles, Target, X } from "lucide-react";
-import { canUndoReceipt, statusLabel } from "../runtimeChat";
+import { canUndoReceipt, goalCoverageLabel, mutationStatusLabel, statusLabel } from "../runtimeChat";
 import type { IntentResolution, OperationReceipt } from "../types";
 
 export function canUndoIntentResolution(resolution: Partial<IntentResolution> | null | undefined): boolean {
@@ -35,29 +35,81 @@ export const IntentResolutionBanner: React.FC<IntentResolutionBannerProps> = ({
   const strategy = resolution.strategy || "runtime";
   const receipt = resolution.operationReceipt ?? null;
   const receiptStatus = String(receipt?.status || "");
-  const pendingOpId = String(resolution.pendingOperationId || receipt?.pendingOperationId || "").trim();
+  const pendingOpId = String(
+    resolution.pendingOperationId ||
+      receipt?.pendingOperationId ||
+      (typeof receipt?.pendingApproval?.id === "string" ? receipt.pendingApproval.id : "") ||
+      ""
+  ).trim();
   const conflicts = resolution.constraintConflicts || [];
   const conflictTargets = conflicts.map((c) => c.target).filter(Boolean);
   const extracted = resolution.extractedConstraints || [];
   const isConflict = strategy === "confirm_constraint_conflict" && !resolution.confirmedByUser;
   const isHighRisk = strategy === "confirm_high_risk" && !resolution.confirmedByUser;
+  const approvalState =
+    receipt?.pendingApproval && typeof receipt.pendingApproval.state === "string"
+      ? receipt.pendingApproval.state
+      : "pending";
+  const isPendingApproval =
+    Boolean(pendingOpId) &&
+    approvalState === "pending" &&
+    (strategy === "awaiting_approval" || receiptStatus === "awaiting_approval" || Boolean(receipt?.pendingApproval));
   const isClarify = strategy === "clarify_target";
   const isCreative = strategy === "execute_preview_with_assumption";
   const isLocalPreview = strategy === "execute_local_preview";
+  const isWaitingState =
+    receiptStatus === "waiting_user" ||
+    receiptStatus === "awaiting_confirmation" ||
+    receiptStatus === "awaiting_approval" ||
+    receiptStatus === "needs_clarification";
   const isGatedPending =
-    (isConflict || isHighRisk) &&
-    (!receiptStatus || receiptStatus === "awaiting_confirmation");
-  const showUndo = !isGatedPending && !isClarify && Boolean(onUndo) && canUndoIntentResolution(resolution);
+    (isConflict || isHighRisk || isPendingApproval) &&
+    (!receiptStatus || receiptStatus === "awaiting_confirmation" || receiptStatus === "awaiting_approval");
+  const showUndo = Boolean(onUndo) && canUndoIntentResolution(resolution);
 
   const runtime = strategy === "runtime" || receipt?.undoKind === "runtime";
+  const statusOpts = {
+    goalCoverage: receipt?.goalCoverage,
+    mutationStatus: receipt?.mutationStatus,
+    mutated: receipt?.mutated,
+    allGoalsVerified: receipt?.allGoalsVerified,
+  };
+  const isUndone =
+    receiptStatus === "undone" ||
+    receipt?.mutationStatus === "undone" ||
+    receipt?.goalCoverage === "undone";
   const uncertain = receiptStatus === "unknown" || receiptStatus === "partial";
-  const tone = uncertain
+  const mutLabel = mutationStatusLabel(receipt?.mutationStatus);
+  const covLabel = goalCoverageLabel(receipt?.goalCoverage);
+  const verifiedTargets = Array.isArray(receipt?.verifiedTargets) ? receipt!.verifiedTargets.filter(Boolean) : [];
+  const verifiedSummary =
+    typeof receipt?.verifiedCount === "number" && receipt.verifiedCount > 0 && !isUndone
+      ? `已核验 ${receipt.verifiedCount} 项修改${verifiedTargets.length ? `：${verifiedTargets.join("、")}` : ""}`
+      : "";
+  const hostLine = (
+    receipt?.hostSummary ||
+    receipt?.hostReceipt?.summary ||
+    verifiedSummary ||
+    receipt?.summary ||
+    receipt?.reason ||
+    ""
+  ).trim();
+  const tone = isUndone
+    ? {
+        bg: "rgba(148, 163, 184, 0.10)",
+        border: "rgba(148, 163, 184, 0.30)",
+        accent: "#cbd5e1",
+        badgeBg: "rgba(148, 163, 184, 0.18)",
+        label: statusLabel("undone", statusOpts),
+        icon: <RotateCcw size={13} />,
+      }
+    : uncertain
     ? {
         bg: "rgba(245, 158, 11, 0.12)",
         border: "rgba(245, 158, 11, 0.38)",
         accent: "var(--amber)",
         badgeBg: "rgba(245, 158, 11, 0.15)",
-        label: statusLabel(receiptStatus),
+        label: statusLabel(receiptStatus, statusOpts),
         icon: <AlertTriangle size={13} />,
       }
     : receiptStatus === "cancelled"
@@ -69,13 +121,13 @@ export const IntentResolutionBanner: React.FC<IntentResolutionBannerProps> = ({
         label: receipt?.mutated ? "已取消 · 已有修改" : "已取消",
         icon: <X size={13} />,
       }
-    : receiptStatus === "failed"
+    : receiptStatus === "failed" || receiptStatus === "blocked"
     ? {
         bg: "rgba(239, 68, 68, 0.10)",
         border: "rgba(239, 68, 68, 0.32)",
         accent: "#f87171",
         badgeBg: "rgba(239, 68, 68, 0.18)",
-        label: receipt?.mutated ? "未完成 · 已有修改" : "未完成",
+        label: receipt?.mutated ? `${statusLabel(receiptStatus, statusOpts)} · 已有修改` : statusLabel(receiptStatus, statusOpts),
         icon: <AlertTriangle size={13} />,
       }
     : isConflict
@@ -105,6 +157,15 @@ export const IntentResolutionBanner: React.FC<IntentResolutionBannerProps> = ({
         label: "待指定目标",
         icon: <Target size={13} />,
       }
+    : isWaitingState
+    ? {
+        bg: "rgba(56, 189, 248, 0.10)",
+        border: "rgba(56, 189, 248, 0.34)",
+        accent: "#38bdf8",
+        badgeBg: "rgba(56, 189, 248, 0.18)",
+        label: showUndo ? `${statusLabel(receiptStatus, statusOpts)} · 已有可撤回修改` : statusLabel(receiptStatus, statusOpts),
+        icon: <Target size={13} />,
+      }
     : isCreative
     ? {
         bg: "rgba(139, 92, 246, 0.11)",
@@ -119,7 +180,7 @@ export const IntentResolutionBanner: React.FC<IntentResolutionBannerProps> = ({
         border: "rgba(34, 197, 94, 0.3)",
         accent: "#4ade80",
         badgeBg: "rgba(34, 197, 94, 0.18)",
-        label: runtime ? statusLabel(receiptStatus || "执行中") : isLocalPreview
+        label: runtime ? statusLabel(receiptStatus || "执行中", statusOpts) : isLocalPreview
           ? showUndo ? "本地预览 · 可撤销" : "本地预览"
           : showUndo ? "检查点执行 · 可撤销" : "检查点执行",
         icon: <Check size={13} />,
@@ -179,6 +240,32 @@ export const IntentResolutionBanner: React.FC<IntentResolutionBannerProps> = ({
             {tone.icon}
             {tone.label}
           </span>
+          {mutLabel && (
+            <span
+              style={{
+                fontSize: 10.5,
+                padding: "1px 6px",
+                borderRadius: 999,
+                border: "1px solid rgba(255,255,255,0.14)",
+                color: "var(--ink-2, #d1d5db)",
+              }}
+            >
+              {mutLabel}
+            </span>
+          )}
+          {covLabel && (
+            <span
+              style={{
+                fontSize: 10.5,
+                padding: "1px 6px",
+                borderRadius: 999,
+                border: "1px solid rgba(255,255,255,0.14)",
+                color: "var(--ink-3, #9ca3af)",
+              }}
+            >
+              {covLabel}
+            </span>
+          )}
           {conflictTargets.length > 0 && (
             <span style={{ fontSize: 11, color: tone.accent, fontWeight: 500 }}>
               受保护对象：{conflictTargets.join("、")}
@@ -211,7 +298,7 @@ export const IntentResolutionBanner: React.FC<IntentResolutionBannerProps> = ({
         )}
       </div>
 
-      {runtime && (receipt?.summary || receipt?.reason) && <div>{receipt.summary || receipt.reason}</div>}
+      {runtime && hostLine && <div>{hostLine}</div>}
       {!runtime && resolution.spokenPlan && (
         <div style={{ color: "var(--ink-2, #d1d5db)", fontSize: compact ? 11 : 11.5 }}>
           {resolution.spokenPlan}
@@ -321,6 +408,55 @@ export const IntentResolutionBanner: React.FC<IntentResolutionBannerProps> = ({
               </button>
             )}
             {((pendingOpId && onConfirmPending) || onDismiss) && (
+              <button
+                type="button"
+                data-testid="intent-btn-cancel"
+                onClick={() => handleConfirm("cancel")}
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 4,
+                  padding: "3px 9px",
+                  borderRadius: 6,
+                  border: "1px solid rgba(255, 255, 255, 0.14)",
+                  background: "transparent",
+                  color: "var(--ink-3, #9ca3af)",
+                  fontSize: 11,
+                  fontWeight: 500,
+                  cursor: "pointer",
+                }}
+              >
+                取消
+              </button>
+            )}
+          </>
+        )}
+
+        {isGatedPending && !isConflict && isPendingApproval && !isHighRisk && (
+          <>
+            {pendingOpId && onConfirmPending && (
+              <button
+                type="button"
+                data-testid="intent-btn-approve"
+                onClick={() => handleConfirm("confirm")}
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 4,
+                  padding: "3px 9px",
+                  borderRadius: 6,
+                  border: "1px solid rgba(56, 189, 248, 0.5)",
+                  background: "rgba(56, 189, 248, 0.2)",
+                  color: "#e0f2fe",
+                  fontSize: 11,
+                  fontWeight: 600,
+                  cursor: "pointer",
+                }}
+              >
+                <Check size={11} /> 批准执行
+              </button>
+            )}
+            {pendingOpId && onConfirmPending && (
               <button
                 type="button"
                 data-testid="intent-btn-cancel"

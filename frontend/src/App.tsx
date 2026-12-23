@@ -1466,7 +1466,8 @@ export default function App() {
           return { ...m, meta: { ...m.meta, ...prior.meta } };
         });
         for (const m of local.values()) {
-          if (m.role === "assistant" && (m.meta?.workflow || m.meta?.operationReceipt)) merged.push(m);
+          if ((m.role === "assistant" || m.role === "system") &&
+              (m.meta?.workflow || m.meta?.operationReceipt || m.meta?.systemError)) merged.push(m);
           if (m.id.startsWith("local_") && (sendingRef.current || !messages.some(item =>
             item.role === "user" && item.content === m.content))) merged.push(m);
         }
@@ -1825,7 +1826,7 @@ export default function App() {
     ws.onclose = () => {
       if (!cancelled) {
         if (sendingRef.current && !chatHttpOpRef.current) {
-          finishChat({ type: "unknown", reply: "连接已断开，执行结果未知。请先核对已发出的修改。" }, sessId, activeProjectIdRef.current);
+          finishChat({ type: "unknown", detail: "连接已断开，执行结果未知。请先核对已发出的修改。" }, sessId, activeProjectIdRef.current);
         }
         const delay = wsBackoffRef.current;
         wsBackoffRef.current = Math.min(15000, Math.round(delay * 1.8));
@@ -1869,8 +1870,14 @@ export default function App() {
     setLiveIntentResolution(prev => {
       const base = data.intentResolution || prev;
       if (!receipt) return base ? { ...base, operationReceipt: null } : null;
-      if (!base || receipt.undoKind === "runtime") return { strategy: "runtime", operationReceipt: receipt };
-      return { ...base, operationReceipt: receipt, pendingOperationId: receipt.pendingOperationId ?? null };
+      const pendingId =
+        receipt.pendingOperationId ??
+        (typeof receipt.pendingApproval?.id === "string" ? receipt.pendingApproval.id : null) ??
+        null;
+      if (!base || receipt.undoKind === "runtime") {
+        return { strategy: "runtime", operationReceipt: receipt, pendingOperationId: pendingId };
+      }
+      return { ...base, operationReceipt: receipt, pendingOperationId: pendingId };
     });
     if (message) setMessages(prev => [...prev.filter(m => m.id !== message.id), message]);
     presentDelivery(deliverable, sessionId, projectId);
@@ -1882,7 +1889,20 @@ export default function App() {
     refreshChatHistory(sessionId);
   };
 
-  const sendChat = async (payload: { request_id: string; project_id: string; session_id: string; message: string }) => {
+  const sendChat = async (payload: {
+    request_id: string;
+    project_id: string;
+    session_id: string;
+    message: string;
+    preview_only?: boolean;
+    locked_objects?: string[];
+    locked_part_paths?: string[];
+    editable_fields?: string[];
+    approval_id?: string;
+    pending_operation_id?: string;
+    confirmation_decision?: string;
+    [k: string]: any;
+  }) => {
     const { session_id: sessionId, project_id: projectId, request_id: requestId } = payload;
     currentRequest.current = requestId;
     const ws = wsRef.current;
@@ -1890,7 +1910,7 @@ export default function App() {
       try {
         ws.send(JSON.stringify({ ...payload, model_frames: true }));
       } catch {
-        finishChat({ type: "unknown", reply: "发送中断，请核对任务状态。" }, sessionId, projectId);
+        finishChat({ type: "unknown", detail: "发送中断，请核对任务状态。" }, sessionId, projectId);
       }
       return;
     }
@@ -1906,8 +1926,10 @@ export default function App() {
       const result: ChatResult = await resp.json().catch(() => ({}));
       if (op.cancelled || currentRequest.current !== requestId) return;
       if (!resp.ok || !result) {
+        const errMsg = result?.detail || result?.error || `HTTP ${resp.status}`;
+        if (resp.status === 409) showToast(errMsg);
         finishChat({ ...result, ok: false, type: resp.status === 499 ? "cancelled" : "error",
-          detail: result?.detail || `HTTP ${resp.status}` }, sessionId, projectId);
+          detail: errMsg }, sessionId, projectId);
         return;
       }
       finishChat(result, sessionId, projectId);
@@ -1918,7 +1940,7 @@ export default function App() {
       }
     } catch (e) {
       if (!op.cancelled && currentRequest.current === requestId) {
-        finishChat({ type: "unknown", reply: "未能确认执行结果，请先核对修改。" + String(e) }, sessionId, projectId);
+        finishChat({ type: "unknown", detail: "未能确认执行结果，请先核对修改。" + String(e) }, sessionId, projectId);
       }
     } finally {
       op.finish();
@@ -1975,11 +1997,24 @@ export default function App() {
         return;
       }
       setLiveStatus("已发送，等待后台响应…");
+      const mc = (modelContext || {}) as Record<string, any>;
+      const toStrList = (v: unknown): string[] =>
+        Array.isArray(v)
+          ? [...new Set(v.map((x) => String(x || "").trim()).filter(Boolean))]
+          : [];
+      const previewOnly = Boolean(mc.previewOnly ?? mc.preview_only ?? false);
+      const lockedObjects = toStrList(mc.lockedObjects ?? mc.locked_objects);
+      const lockedPartPaths = toStrList(mc.lockedPartPaths ?? mc.locked_part_paths);
+      const editableFields = toStrList(mc.editableFields ?? mc.editable_fields);
       const payload = {
         request_id: requestId,
         session_id: sessionId,
         project_id: projectId,
         model_context: modelContext,
+        preview_only: previewOnly,
+        ...(lockedObjects.length > 0 ? { locked_objects: lockedObjects } : {}),
+        ...(lockedPartPaths.length > 0 ? { locked_part_paths: lockedPartPaths } : {}),
+        ...(editableFields.length > 0 ? { editable_fields: editableFields } : {}),
         message: text,
         pick_ids: pickIds,
         focused_part_paths: focusedPartPaths,
@@ -2044,7 +2079,38 @@ export default function App() {
         if (sessionId === activeSessionIdRef.current && projectId === activeProjectIdRef.current) {
           refreshWorkspaceAfterRestore();
           setMessages(prev => prev.map(m => m.meta?.operationReceipt?.undoToken === undoToken
-            ? { ...m, meta: { ...m.meta, operationReceipt: { ...m.meta.operationReceipt, status: "undone", undoToken: null } } }
+            ? {
+                ...m,
+                meta: {
+                  ...m.meta,
+                  workflow: m.meta.workflow
+                    ? {
+                        ...m.meta.workflow,
+                        status: "undone",
+                        conversationStatus: "undone",
+                        mutationStatus: "undone",
+                        goalCoverage: "undone",
+                        allGoalsVerified: false,
+                        mutated: false,
+                        undoable: false,
+                        hostSummary: "已核对撤回本轮改动。",
+                      }
+                    : m.meta.workflow,
+                  operationReceipt: {
+                    ...m.meta.operationReceipt,
+                    status: "undone",
+                    conversationStatus: "undone",
+                    mutationStatus: "undone",
+                    goalCoverage: "undone",
+                    allGoalsVerified: false,
+                    mutated: false,
+                    undoable: false,
+                    undoToken: null,
+                    undoKind: "none",
+                    hostSummary: "已核对撤回本轮改动。",
+                  },
+                },
+              }
             : m));
         }
         showToast(result.summary || "已撤回本轮修改");
@@ -2127,20 +2193,74 @@ export default function App() {
     }
     const reqSessionId = activeSession.id;
     const reqProjectId = activeProjectId;
+    const isRuntimeApproval = pendingOperationId.startsWith("appr_");
     if (decision === "cancel") {
       try {
-        const res = await api.confirmIntentOperation({
-          pendingOperationId,
-          decision: "cancel",
-          sessionId: reqSessionId,
-          projectId: reqProjectId,
-        });
+        let receiptOut: OperationReceipt | null = null;
+        if (isRuntimeApproval) {
+          const resp = await fetch(`/api/agent/approvals/${encodeURIComponent(pendingOperationId)}/resolve`, {
+            method: "POST",
+            headers: getAuthHeaders({ "Content-Type": "application/json" }),
+            body: JSON.stringify({
+              sessionId: reqSessionId,
+              projectId: reqProjectId,
+              decision: "cancel",
+            }),
+          });
+          const resData = await resp.json().catch(() => ({}));
+          if (!resp.ok || resData?.ok === false) {
+            showToast(resData?.detail || resData?.error || `取消审批失败（HTTP ${resp.status}）`);
+            return;
+          }
+          receiptOut = resData?.operationReceipt ?? null;
+        } else {
+          const res = await api.confirmIntentOperation({
+            pendingOperationId,
+            decision: "cancel",
+            sessionId: reqSessionId,
+            projectId: reqProjectId,
+          });
+          receiptOut = res.operationReceipt ?? null;
+        }
+        setMessages((prev) =>
+          prev.map((m) => {
+            const rc = m.meta?.operationReceipt;
+            const apId =
+              rc?.pendingOperationId ||
+              (typeof rc?.pendingApproval?.id === "string" ? rc.pendingApproval.id : "");
+            if (apId !== pendingOperationId) return m;
+            return {
+              ...m,
+              meta: {
+                ...m.meta,
+                workflow: m.meta?.workflow
+                  ? {
+                      ...m.meta.workflow,
+                      status: "cancelled",
+                      pendingApproval: m.meta.workflow.pendingApproval
+                        ? { ...m.meta.workflow.pendingApproval, state: "cancelled" }
+                        : m.meta.workflow.pendingApproval,
+                    }
+                  : m.meta?.workflow,
+                operationReceipt: rc
+                  ? {
+                      ...rc,
+                      status: "cancelled",
+                      pendingApproval: rc.pendingApproval
+                        ? { ...rc.pendingApproval, state: "cancelled" }
+                        : rc.pendingApproval,
+                    }
+                  : rc,
+              },
+            };
+          })
+        );
         setLiveIntentResolution((prev) =>
           prev && (prev.pendingOperationId === pendingOperationId || prev.operationReceipt?.pendingOperationId === pendingOperationId)
             ? {
                 ...prev,
                 pendingOperationId: null,
-                operationReceipt: res.operationReceipt ?? {
+                operationReceipt: receiptOut ?? {
                   operationId: prev.operationReceipt?.operationId || "",
                   turnId: prev.operationReceipt?.turnId || "",
                   projectId: reqProjectId,
@@ -2180,6 +2300,7 @@ export default function App() {
       request_id: crypto.randomUUID(),
       session_id: reqSessionId,
       pending_operation_id: pendingOperationId,
+      ...(isRuntimeApproval ? { approval_id: pendingOperationId } : {}),
       confirmation_decision: decision,
       project_id: reqProjectId,
       mode: agentMode,
@@ -2271,7 +2392,7 @@ export default function App() {
       setLiveStatus("已请求停止，等待后台核对已发出的修改…");
       return;
     }
-    finishChat({ type: "unknown", reply: "已停止等待，执行结果尚未确认，请核对已发出的修改。" },
+    finishChat({ type: "unknown", detail: "已停止等待，执行结果尚未确认，请核对已发出的修改。" },
       activeSession.id, activeProjectId);
   };
 

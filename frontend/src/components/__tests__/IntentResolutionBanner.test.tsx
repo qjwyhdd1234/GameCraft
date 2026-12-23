@@ -249,4 +249,148 @@ describe("IntentResolutionBanner", () => {
     expect(screen.getByTestId("intent-banner-island")).toBeTruthy();
     expect(screen.getByText(/本地预览/)).toBeTruthy();
   });
+
+  it("shows undo for mutated awaiting_confirmation/waiting_user runtime receipts and hides it when unmutated", () => {
+    const onUndo = vi.fn();
+    const mutatedWaiting: IntentResolution = {
+      ok: true,
+      strategy: "runtime",
+      riskLevel: "low",
+      uncertainty: "clear",
+      errorClass: "deterministic_engineering",
+      reversible: true,
+      undoMechanism: "runtime",
+      spokenPlan: "",
+      operationReceipt: {
+        operationId: "op_rt_w",
+        turnId: "run_w",
+        projectId: "proj_a",
+        sessionId: "sess_1",
+        status: "awaiting_confirmation",
+        mutated: true,
+        undoKind: "runtime",
+        undoToken: "run_w",
+        hostSummary: "已回读核对 a.txt。",
+        mutationStatus: "partial",
+      },
+    };
+
+    expect(canUndoIntentResolution(mutatedWaiting)).toBe(true);
+    const { rerender } = render(
+      <IntentResolutionBanner resolution={mutatedWaiting} variant="chat" onUndo={onUndo} />,
+    );
+    expect(screen.getByText(/部分已核验/)).toBeTruthy();
+    fireEvent.click(screen.getByTestId("intent-btn-undo"));
+    expect(onUndo).toHaveBeenCalledTimes(1);
+
+    rerender(
+      <IntentResolutionBanner
+        resolution={{
+          ...mutatedWaiting,
+          operationReceipt: {
+            ...mutatedWaiting.operationReceipt!,
+            mutated: false,
+          },
+        }}
+        variant="chat"
+        onUndo={onUndo}
+      />,
+    );
+    expect(screen.queryByTestId("intent-btn-undo")).toBeNull();
+  });
+
+  it("renders approval buttons for awaiting_approval bound to a pendingOperationId", () => {
+    const onConfirmPending = vi.fn();
+    const resolution: IntentResolution = {
+      ok: true,
+      strategy: "awaiting_approval",
+      riskLevel: "high",
+      uncertainty: "clear",
+      errorClass: "deterministic_engineering",
+      reversible: true,
+      undoMechanism: "runtime",
+      spokenPlan: "",
+      operationReceipt: {
+        operationId: "op_ap",
+        turnId: "run_ap",
+        projectId: "proj_a",
+        sessionId: "sess_1",
+        status: "awaiting_approval",
+        mutated: false,
+        pendingApproval: { id: "ap_42", state: "pending" },
+        hostSummary: "待批准删除 old.txt",
+      },
+    };
+
+    render(
+      <IntentResolutionBanner
+        resolution={resolution}
+        variant="chat"
+        onConfirmPending={onConfirmPending}
+      />,
+    );
+
+    expect(screen.queryByTestId("intent-btn-undo")).toBeNull();
+    expect(screen.getByText(/待审批/)).toBeTruthy();
+    fireEvent.click(screen.getByTestId("intent-btn-approve"));
+    expect(onConfirmPending).toHaveBeenCalledWith("ap_42", "confirm", []);
+    fireEvent.click(screen.getByTestId("intent-btn-cancel"));
+    expect(onConfirmPending).toHaveBeenCalledWith("ap_42", "cancel", []);
+  });
+
+  it("P1-01 & P1-05: shows 已核验变更 for unlisted goals and 已撤回 without undo for undone receipts", () => {
+    const unlisted: IntentResolution = {
+      ok: true,
+      strategy: "runtime",
+      riskLevel: "low",
+      uncertainty: "clear",
+      errorClass: "deterministic_engineering",
+      reversible: true,
+      undoMechanism: "runtime",
+      spokenPlan: "",
+      operationReceipt: {
+        operationId: "op_ul_b",
+        turnId: "run_ul_b",
+        projectId: "proj_a",
+        sessionId: "sess_1",
+        status: "completed",
+        mutated: true,
+        undoKind: "runtime",
+        undoToken: "run_ul_b",
+        goalCoverage: "unlisted",
+        allGoalsVerified: false,
+        verifiedCount: 1,
+        verifiedTargets: ["a.txt"],
+      },
+    };
+    const { rerender } = render(
+      <IntentResolutionBanner resolution={unlisted} variant="chat" onUndo={vi.fn()} />,
+    );
+    expect(screen.getByText("已核验变更")).toBeTruthy();
+    expect(screen.queryByText("任务完成")).toBeNull();
+    expect(screen.getByText(/已核验 1 项修改：a.txt/)).toBeTruthy();
+
+    rerender(
+      <IntentResolutionBanner
+        resolution={{
+          ...unlisted,
+          operationReceipt: {
+            ...unlisted.operationReceipt!,
+            status: "undone",
+            mutated: false,
+            mutationStatus: "undone",
+            goalCoverage: "undone",
+            allGoalsVerified: false,
+            undoable: false,
+            undoKind: "none",
+            undoToken: null,
+          },
+        }}
+        variant="chat"
+        onUndo={vi.fn()}
+      />,
+    );
+    expect(screen.getByText("已撤回")).toBeTruthy();
+    expect(screen.queryByTestId("intent-btn-undo")).toBeNull();
+  });
 });

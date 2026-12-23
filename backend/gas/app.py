@@ -22,7 +22,7 @@ from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocket
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import AliasChoices, BaseModel, Field
 
 from . import __version__
 from .agent.diagnostics import (
@@ -288,7 +288,7 @@ class ChatTurnReq(BaseModel):
     request_id: str | None = None
     model_context: dict[str, Any] | None = None
     session_id: str
-    message: str
+    message: str = ""
     project_id: str | None = None
     pick_ids: list[str] = Field(default_factory=list)
     focused_part_paths: list[str] = Field(default_factory=list)
@@ -301,8 +301,51 @@ class ChatTurnReq(BaseModel):
     model: str | None = None
     effort: str | None = None
     user_confirmed: bool = False
-    pending_operation_id: str | None = None
-    confirmation_decision: str | None = None
+    pending_operation_id: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("pending_operation_id", "pendingOperationId"),
+    )
+    confirmation_decision: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("confirmation_decision", "confirmationDecision"),
+    )
+    preview_only: bool = Field(
+        default=False,
+        validation_alias=AliasChoices("preview_only", "previewOnly"),
+    )
+    locked_objects: list[str] | None = Field(
+        default=None,
+        validation_alias=AliasChoices("locked_objects", "lockedObjects"),
+    )
+    locked_part_paths: list[str] | None = Field(
+        default=None,
+        validation_alias=AliasChoices("locked_part_paths", "lockedPartPaths"),
+    )
+    editable_fields: list[str] | None = Field(
+        default=None,
+        validation_alias=AliasChoices("editable_fields", "editableFields"),
+    )
+    require_approval_tools: list[str] | None = Field(
+        default=None,
+        validation_alias=AliasChoices("require_approval_tools", "requireApprovalTools"),
+    )
+    approval_id: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("approval_id", "approvalId"),
+    )
+
+
+class RuntimeApprovalResolveReq(BaseModel):
+    sessionId: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("sessionId", "session_id"),
+    )
+    projectId: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("projectId", "project_id"),
+    )
+    decision: str = "confirm"
+    message: str | None = None
 
 
 class IntentConfirmReq(BaseModel):
@@ -2102,6 +2145,350 @@ def create_app(
             }
         return plan, resumed_intent, exec_message, None, ""
 
+    def _merge_unique_str_list(*groups: Any) -> list[str]:
+        out: list[str] = []
+        seen: set[str] = set()
+        for grp in groups:
+            if not isinstance(grp, (list, tuple, set)):
+                continue
+            for item in grp:
+                s = str(item or "").strip()
+                if s and s not in seen:
+                    seen.add(s)
+                    out.append(s)
+        return out
+
+    def _resolve_runtime_approval(
+        approval_id: str,
+        *,
+        session_id: str,
+        project_id: str,
+        decision: str,
+    ) -> tuple[dict[str, Any] | None, str | None, str]:
+        """Validate (and cancel when requested) a runtime `agent_approvals` record.
+
+        Confirm does NOT consume the approval here; `transactions.execute`
+        consumes it atomically inside the execution lock after re-verifying
+        tool name, args digest, and target version.
+        """
+        journal = getattr(orchestrator, "journal", None)
+        if journal is None or not hasattr(journal, "get_approval"):
+            return None, "journal_unavailable", "审批存储不可用。"
+        aid = str(approval_id or "").strip()
+        row = journal.get_approval(aid)
+        if not row:
+            return None, "not_found", "审批记录不存在。"
+        if session_id and row.get("session") != session_id:
+            return None, "scope_mismatch", "审批记录与当前会话不匹配。"
+        if project_id and row.get("project") != project_id:
+            return None, "scope_mismatch", "审批记录与当前工程不匹配。"
+        if row.get("state") not in ("pending", "approved"):
+            return None, "invalid_state", "审批记录已失效或已使用。"
+        if float(row.get("expiresAt") or 0) <= time.time():
+            return None, "expired", "审批记录已过期，请重新确认。"
+        dec = str(decision or "confirm").strip().lower()
+        if dec == "cancel":
+            with journal.connect() as c:
+                cur = c.execute(
+                    "UPDATE agent_approvals SET state='cancelled' "
+                    "WHERE id=? AND state IN ('pending','approved')",
+                    (aid,),
+                )
+            if cur.rowcount != 1:
+                return None, "invalid_state", "审批记录已失效或已使用。"
+            return {**row, "state": "cancelled"}, None, ""
+        if dec == "confirm":
+            return row, None, ""
+        return None, "invalid_decision", f"不支持的审批决策：{dec}"
+
+    async def _submit_agent_turn(
+        *,
+        session_id: str,
+        message: str,
+        project_id: str | None = None,
+        request_id: str | None = None,
+        model_context: dict[str, Any] | None = None,
+        model_frames: bool = False,
+        pick_ids: list[str] | None = None,
+        focused_part_paths: list[str] | None = None,
+        mentioned_files: list[str] | None = None,
+        mode: str = "agent",
+        speed: str | None = None,
+        workflow_domain: str | None = None,
+        feature_build: dict[str, Any] | None = None,
+        provider_override: str | None = None,
+        model_override: str | None = None,
+        effort_override: str | None = None,
+        pending_operation_id: str | None = None,
+        confirmation_decision: str | None = None,
+        preview_only: bool = False,
+        locked_objects: list[str] | None = None,
+        locked_part_paths: list[str] | None = None,
+        editable_fields: list[str] | None = None,
+        require_approval_tools: list[str] | None = None,
+        approval_id: str | None = None,
+        emit: Any = None,
+        on_context: Any = None,
+    ) -> dict[str, Any]:
+        """Unified HTTP/WS agent turn submission pipeline.
+
+        Ordinary chat turns are forwarded verbatim to `orchestrator.run_turn` with
+        zero pre-model `resolve_intent()` blocking or semantic gating. Explicit
+        `approval_id` / `appr_*` records validate against `agent_approvals` and
+        are consumed atomically inside `transactions.execute`. Legacy
+        `pending_operation_id` responses remain supported for old clients.
+        """
+        sess = store_db.get_session(session_id)
+        eff_project_id = str(project_id or (sess.get("project_id") if isinstance(sess, dict) else "") or "").strip()
+        pending_op_id = str(pending_operation_id or "").strip()
+        eff_approval_id = str(approval_id or "").strip()
+        is_runtime_approval = pending_op_id.startswith("appr_") or (
+            bool(eff_approval_id) and confirmation_decision is not None
+        )
+
+        if is_runtime_approval:
+            target_appr_id = eff_approval_id or pending_op_id
+            decision = str(confirmation_decision or "confirm").strip().lower()
+            appr_row, err_code, err_msg = _resolve_runtime_approval(
+                target_appr_id,
+                session_id=session_id,
+                project_id=eff_project_id,
+                decision=decision,
+            )
+            if err_code or not appr_row:
+                fail_receipt = build_operation_receipt(
+                    project_id=eff_project_id,
+                    session_id=session_id,
+                    status="failed",
+                    mutated=False,
+                    pending_operation_id=target_appr_id,
+                    reason=err_code or "approval_failed",
+                )
+                return {
+                    "_http_status": 409,
+                    "ok": False,
+                    "error": err_code or "approval_failed",
+                    "message": err_msg,
+                    "detail": err_msg,
+                    "reply": "",
+                    "operationReceipt": fail_receipt,
+                }
+            appr_pid = str(appr_row.get("project") or eff_project_id)
+            if decision == "cancel":
+                cancel_receipt = build_operation_receipt(
+                    project_id=appr_pid,
+                    session_id=session_id,
+                    status="cancelled",
+                    mutated=False,
+                    pending_operation_id=target_appr_id,
+                    reason="user_cancelled",
+                )
+                cancel_receipt["hostSummary"] = "已取消该待审批操作。"
+                cancel_intent = {
+                    "strategy": "agent_direct",
+                    "riskLevel": "none",
+                    "constraintConflicts": [],
+                    "pendingOperationId": None,
+                    "pendingApproval": appr_row,
+                    "confirmedByUser": False,
+                    "confirmationDecision": "cancel",
+                    "operationReceipt": cancel_receipt,
+                }
+                if on_context is not None:
+                    on_context(appr_pid, cancel_receipt["operationId"], cancel_receipt["turnId"], cancel_intent)
+                if emit is not None:
+                    await emit({"type": "intent_resolution", "resolution": cancel_intent})
+                    await emit({
+                        "type": "done",
+                        "ok": True,
+                        "cancelled": True,
+                        "reply": "",
+                        "approval": appr_row,
+                        "pendingApproval": appr_row,
+                        "intentResolution": cancel_intent,
+                        "operationReceipt": cancel_receipt,
+                    })
+                return {
+                    "ok": True,
+                    "cancelled": True,
+                    "reply": "",
+                    "approval": appr_row,
+                    "pendingApproval": appr_row,
+                    "intentResolution": cancel_intent,
+                    "operationReceipt": cancel_receipt,
+                    "snapshot": None,
+                }
+            eff_approval_id = target_appr_id
+            eff_project_id = appr_pid
+            if not str(message or "").strip():
+                message = f"继续执行已批准操作（{target_appr_id}）"
+        elif pending_op_id:
+            decision = str(confirmation_decision or "confirm").strip().lower()
+            plan, resumed_intent, exec_message, err_code, err_msg = _prepare_resumed_plan_execution(
+                pending_op_id,
+                decision=decision,
+                project_id=eff_project_id,
+                session_id=session_id,
+            )
+            if err_code or not plan or resumed_intent is None:
+                fail_receipt = build_operation_receipt(
+                    project_id=eff_project_id,
+                    session_id=session_id,
+                    status="failed",
+                    mutated=False,
+                    reason=err_code or "confirmation_failed",
+                )
+                return {
+                    "_http_status": 409,
+                    "ok": False,
+                    "error": err_code or "confirmation_failed",
+                    "message": err_msg,
+                    "detail": err_msg,
+                    "reply": err_msg,
+                    "operationReceipt": fail_receipt,
+                }
+            if on_context is not None:
+                on_context(plan["projectId"], plan["operationId"], plan["turnId"], resumed_intent)
+            if decision == "cancel":
+                cancel_receipt = resumed_intent["operationReceipt"]
+                if emit is not None:
+                    await emit({"type": "intent_resolution", "resolution": resumed_intent})
+                    await emit({
+                        "type": "done",
+                        "ok": True,
+                        "cancelled": True,
+                        "reply": "已取消该待确认操作。",
+                        "intentResolution": resumed_intent,
+                        "operationReceipt": cancel_receipt,
+                    })
+                return {
+                    "ok": True,
+                    "cancelled": True,
+                    "reply": "已取消该待确认操作。",
+                    "intentResolution": resumed_intent,
+                    "operationReceipt": cancel_receipt,
+                    "snapshot": None,
+                }
+            exec_receipt = build_operation_receipt(
+                project_id=plan["projectId"],
+                session_id=plan["sessionId"],
+                operation_id=plan["operationId"],
+                turn_id=plan["turnId"],
+                status="executing",
+                mutated=False,
+            )
+            resumed_intent["operationReceipt"] = exec_receipt
+            if emit is not None:
+                await emit({"type": "intent_resolution", "resolution": resumed_intent})
+            _plan_pid, _wb, _mp, host_locked_plan, _tv = _collect_intent_context(plan["projectId"])
+            merged_locked_plan = _merge_unique_str_list(host_locked_plan, locked_objects or [])
+            kwargs: dict[str, Any] = dict(
+                session_id=plan["sessionId"],
+                user_text=exec_message,
+                request_id=plan["operationId"],
+                pick_ids=list(plan.get("pickIds") or []),
+                focused_part_paths=list(plan.get("focusedPartPaths") or []),
+                mentioned_files=list(plan.get("mentionedFiles") or []),
+                mode=str(plan.get("mode") or mode or "agent"),
+                speed=plan.get("speed") if plan.get("speed") is not None else speed,
+                workflow_domain=plan.get("workflowDomain") or workflow_domain,
+                feature_build=plan.get("featureBuild") if plan.get("featureBuild") is not None else feature_build,
+                provider_override=plan.get("provider") or provider_override,
+                model_override=plan.get("model") or model_override,
+                effort_override=plan.get("effort") or effort_override,
+                intent_resolution=resumed_intent,
+                preview_only=bool(preview_only),
+                locked_objects=merged_locked_plan,
+                locked_part_paths=_merge_unique_str_list(locked_part_paths or []),
+                editable_fields=_merge_unique_str_list(editable_fields or []),
+                require_approval_tools=_merge_unique_str_list(require_approval_tools or []),
+                approval_id=eff_approval_id or None,
+            )
+            if model_frames:
+                kwargs["model_frames"] = True
+            if emit is not None:
+                kwargs["emit"] = emit
+            res = await orchestrator.run_turn(**kwargs)
+            if isinstance(res, dict):
+                receipt = _build_turn_receipt(
+                    res,
+                    project_id=plan["projectId"],
+                    session_id=plan["sessionId"],
+                    operation_id=plan["operationId"],
+                    turn_id=plan["turnId"],
+                )
+                resumed_intent["operationReceipt"] = receipt
+                res["intentResolution"] = resumed_intent
+                res["operationReceipt"] = receipt
+                res["snapshot"] = _decorate_snapshot(res.get("snapshot"))
+                if res.get("assistantMessage") is None and "systemMessage" in res:
+                    res.setdefault("reply", "")
+            return res if isinstance(res, dict) else {}
+
+        pid, _wb_ctx, _must_preserve, host_locked_objects, _target_version = _collect_intent_context(eff_project_id)
+        merged_locked_objects = _merge_unique_str_list(host_locked_objects, locked_objects or [])
+        exec_receipt = build_operation_receipt(
+            project_id=pid,
+            session_id=session_id,
+            status="executing",
+            mutated=False,
+        )
+        neutral_intent = {
+            "strategy": "agent_direct",
+            "riskLevel": "none",
+            "constraintConflicts": [],
+            "pendingOperationId": None,
+            "operationReceipt": exec_receipt,
+        }
+        if on_context is not None:
+            on_context(pid, exec_receipt["operationId"], exec_receipt["turnId"], neutral_intent)
+        if emit is not None:
+            await emit({"type": "intent_resolution", "resolution": neutral_intent})
+        kwargs = dict(
+            session_id=session_id,
+            user_text=message,
+            request_id=request_id,
+            project_id=project_id,
+            model_context=model_context,
+            pick_ids=list(pick_ids or []),
+            focused_part_paths=list(focused_part_paths or []),
+            mentioned_files=list(mentioned_files or []),
+            mode=str(mode or "agent"),
+            speed=speed,
+            workflow_domain=workflow_domain,
+            feature_build=feature_build,
+            provider_override=provider_override,
+            model_override=model_override,
+            effort_override=effort_override,
+            intent_resolution=neutral_intent,
+            preview_only=bool(preview_only),
+            locked_objects=merged_locked_objects,
+            locked_part_paths=_merge_unique_str_list(locked_part_paths or []),
+            editable_fields=_merge_unique_str_list(editable_fields or []),
+            require_approval_tools=_merge_unique_str_list(require_approval_tools or []),
+            approval_id=eff_approval_id or None,
+        )
+        if model_frames:
+            kwargs["model_frames"] = True
+        if emit is not None:
+            kwargs["emit"] = emit
+        res = await orchestrator.run_turn(**kwargs)
+        if isinstance(res, dict):
+            receipt = _build_turn_receipt(
+                res,
+                project_id=pid,
+                session_id=session_id,
+                operation_id=exec_receipt["operationId"],
+                turn_id=exec_receipt["turnId"],
+            )
+            neutral_intent["operationReceipt"] = receipt
+            res["intentResolution"] = neutral_intent
+            res["operationReceipt"] = receipt
+            res["snapshot"] = _decorate_snapshot(res.get("snapshot"))
+            if res.get("assistantMessage") is None and "systemMessage" in res:
+                res.setdefault("reply", "")
+        return res if isinstance(res, dict) else {}
+
     app.state.pending_intent_ops = pending_intent_ops
 
     @app.post("/api/intent/resolve")
@@ -2240,138 +2627,11 @@ def create_app(
         if orchestrator is None:
             raise HTTPException(status_code=503, detail=f"Agent unavailable (degraded): {getattr(app.state, 'orchestrator_error', 'uninitialized')}")
         try:
-            sess = store_db.get_session(req.session_id)
-            eff_project_id = str(req.project_id or (sess.get("project_id") if isinstance(sess, dict) else "") or "").strip()
-
-            # P1-04: Resume an existing server-side pending confirmation plan
-            if req.pending_operation_id:
-                decision = str(req.confirmation_decision or "confirm").strip().lower()
-                plan, resumed_intent, exec_message, err_code, err_msg = _prepare_resumed_plan_execution(
-                    req.pending_operation_id,
-                    decision=decision,
-                    project_id=eff_project_id,
-                    session_id=req.session_id,
-                )
-                if err_code or not plan or resumed_intent is None:
-                    fail_receipt = build_operation_receipt(
-                        project_id=eff_project_id,
-                        session_id=req.session_id,
-                        status="failed",
-                        mutated=False,
-                        reason=err_code or "confirmation_failed",
-                    )
-                    return JSONResponse(
-                        status_code=409,
-                        content={
-                            "ok": False,
-                            "error": err_code or "confirmation_failed",
-                            "message": err_msg,
-                            "detail": err_msg,
-                            "operationReceipt": fail_receipt,
-                        },
-                    )
-                if decision == "cancel":
-                    cancel_receipt = resumed_intent["operationReceipt"]
-                    return {
-                        "ok": True,
-                        "cancelled": True,
-                        "reply": "已取消该待确认操作。",
-                        "intentResolution": resumed_intent,
-                        "operationReceipt": cancel_receipt,
-                        "snapshot": None,
-                    }
-                res = await orchestrator.run_turn(
-                    session_id=plan["sessionId"],
-                    user_text=exec_message,request_id=plan["operationId"],
-                    pick_ids=list(plan.get("pickIds") or []),
-                    focused_part_paths=list(plan.get("focusedPartPaths") or []),
-                    mentioned_files=list(plan.get("mentionedFiles") or []),
-                    mode=str(plan.get("mode") or req.mode or "agent"),
-                    speed=plan.get("speed") if plan.get("speed") is not None else req.speed,
-                    workflow_domain=plan.get("workflowDomain") or req.workflow_domain,
-                    feature_build=plan.get("featureBuild") if plan.get("featureBuild") is not None else req.feature_build,
-                    provider_override=plan.get("provider") or req.provider,
-                    model_override=plan.get("model") or req.model,
-                    effort_override=plan.get("effort") or req.effort,
-                    intent_resolution=resumed_intent,
-                )
-                receipt = _build_turn_receipt(
-                    res,
-                    project_id=plan["projectId"],
-                    session_id=plan["sessionId"],
-                    operation_id=plan["operationId"],
-                    turn_id=plan["turnId"],
-                )
-                resumed_intent["operationReceipt"] = receipt
-                res["intentResolution"] = resumed_intent
-                res["operationReceipt"] = receipt
-                res["snapshot"] = _decorate_snapshot(res.get("snapshot"))
-                return res
-
-            pid, wb_ctx, must_preserve, locked_objects, target_version = _collect_intent_context(eff_project_id)
-            intent_res = resolve_intent(
-                req.message,
-                workbench_ctx=wb_ctx,
-                has_pick=bool(req.pick_ids),
-                focused_part_paths=req.focused_part_paths,
-                must_preserve=must_preserve,
-                locked_objects=locked_objects,
-            )
-            strategy = str(intent_res.get("strategy") or "")
-            if strategy in ("confirm_high_risk", "confirm_constraint_conflict"):
-                plan = pending_intent_ops.create(
-                    project_id=pid,
-                    session_id=req.session_id,
-                    strategy=strategy,
-                    original_message=req.message,
-                    intent_resolution=intent_res,
-                    pick_ids=req.pick_ids,
-                    focused_part_paths=req.focused_part_paths,
-                    mentioned_files=req.mentioned_files,
-                    mode=req.mode,
-                    speed=req.speed,
-                    workflow_domain=req.workflow_domain,
-                    feature_build=req.feature_build,
-                    provider=req.provider,
-                    model=req.model,
-                    effort=req.effort,
-                    must_preserve=must_preserve,
-                    locked_objects=locked_objects,
-                    target_version=target_version,
-                )
-                receipt = build_operation_receipt(
-                    project_id=pid,
-                    session_id=req.session_id,
-                    operation_id=plan["operationId"],
-                    turn_id=plan["turnId"],
-                    status="awaiting_confirmation",
-                    mutated=False,
-                    pending_operation_id=plan["pendingOperationId"],
-                    reason=strategy,
-                )
-                intent_res["pendingOperationId"] = plan["pendingOperationId"]
-                intent_res["operationReceipt"] = receipt
-                return {
-                    "ok": False,
-                    "gated": True,
-                    "requiresConfirmation": True,
-                    "needsClarification": False,
-                    "pendingOperationId": plan["pendingOperationId"],
-                    "reply": str(intent_res.get("spokenPlan") or "请先确认后再执行。"),
-                    "intentResolution": intent_res,
-                    "operationReceipt": receipt,
-                    "snapshot": None,
-                }
-            turn_op_receipt = build_operation_receipt(
-                project_id=pid,
+            res = await _submit_agent_turn(
                 session_id=req.session_id,
-                status="executing",
-                mutated=False,
-            )
-            intent_res["operationReceipt"] = turn_op_receipt
-            res = await orchestrator.run_turn(
-                session_id=req.session_id, request_id=req.request_id, project_id=req.project_id,
-                user_text=req.message,
+                message=req.message,
+                project_id=req.project_id,
+                request_id=req.request_id,
                 model_context=req.model_context,
                 pick_ids=req.pick_ids,
                 focused_part_paths=req.focused_part_paths,
@@ -2383,19 +2643,20 @@ def create_app(
                 provider_override=req.provider,
                 model_override=req.model,
                 effort_override=req.effort,
-                intent_resolution=intent_res,
+                pending_operation_id=req.pending_operation_id,
+                confirmation_decision=req.confirmation_decision,
+                preview_only=req.preview_only,
+                locked_objects=req.locked_objects,
+                locked_part_paths=req.locked_part_paths,
+                editable_fields=req.editable_fields,
+                require_approval_tools=req.require_approval_tools,
+                approval_id=req.approval_id,
             )
-            receipt = _build_turn_receipt(
-                res,
-                project_id=pid,
-                session_id=req.session_id,
-                operation_id=turn_op_receipt["operationId"],
-                turn_id=turn_op_receipt["turnId"],
-            )
-            intent_res["operationReceipt"] = receipt
-            res["intentResolution"] = intent_res
-            res["operationReceipt"] = receipt
-            res["snapshot"] = _decorate_snapshot(res.get("snapshot"))
+            http_status = res.pop("_http_status", None) if isinstance(res, dict) else None
+            if http_status:
+                if res.get("reply") is None:
+                    res.pop("reply", None)
+                return JSONResponse(status_code=int(http_status), content=res)
             return res
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc))
@@ -2404,6 +2665,77 @@ def create_app(
         if orchestrator is None:
             raise HTTPException(status_code=503, detail=f"Agent 引擎未就绪（降级模式）：{orchestrator_error or 'orchestrator unavailable'}")
         return orchestrator
+
+    @app.post("/api/agent/approvals/{approval_id}/resolve")
+    async def resolve_runtime_approval_endpoint(approval_id: str, req: RuntimeApprovalResolveReq):
+        _require_orchestrator()
+        decision = str(req.decision or "confirm").strip().lower()
+        eff_session_id = str(req.sessionId or "").strip()
+        sess = store_db.get_session(eff_session_id) if eff_session_id else None
+        eff_project_id = str(
+            req.projectId
+            or (sess.get("project_id") if isinstance(sess, dict) else "")
+            or ""
+        ).strip()
+        appr_row, err_code, err_msg = _resolve_runtime_approval(
+            approval_id,
+            session_id=eff_session_id,
+            project_id=eff_project_id,
+            decision=decision,
+        )
+        if err_code or not appr_row:
+            fail_receipt = build_operation_receipt(
+                project_id=eff_project_id,
+                session_id=eff_session_id,
+                status="failed",
+                mutated=False,
+                pending_operation_id=approval_id,
+                reason=err_code or "approval_failed",
+            )
+            return JSONResponse(
+                status_code=409,
+                content={
+                    "ok": False,
+                    "error": err_code or "approval_failed",
+                    "message": err_msg,
+                    "detail": err_msg,
+                    "operationReceipt": fail_receipt,
+                },
+            )
+        if decision == "cancel":
+            cancel_receipt = build_operation_receipt(
+                project_id=str(appr_row.get("project") or eff_project_id),
+                session_id=str(appr_row.get("session") or eff_session_id),
+                status="cancelled",
+                mutated=False,
+                pending_operation_id=approval_id,
+                reason="user_cancelled",
+            )
+            cancel_receipt["hostSummary"] = "已取消该待审批操作。"
+            return {
+                "ok": True,
+                "cancelled": True,
+                "approval": appr_row,
+                "operationReceipt": cancel_receipt,
+            }
+        if req.message is not None and eff_session_id:
+            res = await _submit_agent_turn(
+                session_id=eff_session_id,
+                message=str(req.message),
+                project_id=str(appr_row.get("project") or eff_project_id) or None,
+                approval_id=approval_id,
+                confirmation_decision="confirm",
+            )
+            http_status = res.pop("_http_status", None) if isinstance(res, dict) else None
+            if http_status:
+                return JSONResponse(status_code=int(http_status), content=res)
+            return res
+        return {
+            "ok": True,
+            "approved": True,
+            "approvalId": approval_id,
+            "approval": appr_row,
+        }
 
     @app.post("/api/agent/undo")
     async def runtime_undo(payload: dict[str, Any]):
@@ -2518,174 +2850,66 @@ def create_app(
                 await websocket.send_json({**ev,"request_id":raw.get("request_id") or ev.get("request_id")})
 
             try:
-                sess = store_db.get_session(session_id)
-                eff_pid = str(raw.get("project_id") or (sess.get("project_id") if isinstance(sess, dict) else "") or "").strip()
-                pending_op_id = str(raw.get("pending_operation_id") or "").strip()
+                def _set_ctx(pid_val: str, op_id: str | None, turn_id: str | None, intent_obj: dict[str, Any] | None) -> None:
+                    nonlocal active_pid, active_op_id, active_turn_id, active_intent_res
+                    active_pid = pid_val
+                    active_op_id = op_id
+                    active_turn_id = turn_id
+                    active_intent_res = intent_obj
 
-                # P1-04: Resume server-side pending confirmation plan
-                if pending_op_id:
-                    decision = str(raw.get("confirmation_decision") or "confirm").strip().lower()
-                    plan, resumed_intent, exec_message, err_code, err_msg = _prepare_resumed_plan_execution(
-                        pending_op_id,
-                        decision=decision,
-                        project_id=eff_pid,
-                        session_id=session_id,
-                    )
-                    if err_code or not plan or resumed_intent is None:
-                        fail_receipt = build_operation_receipt(
-                            project_id=eff_pid,
-                            session_id=session_id,
-                            status="failed",
-                            mutated=False,
-                            reason=err_code or "confirmation_failed",
-                        )
-                        await _send({
-                            "type": "done",
-                            "ok": False,
-                            "error": err_code or "confirmation_failed",
-                            "reply": err_msg,
-                            "operationReceipt": fail_receipt,
-                        })
-                        return
-                    active_pid = plan["projectId"]
-                    active_op_id = plan["operationId"]
-                    active_turn_id = plan["turnId"]
-                    if decision == "cancel":
-                        cancel_receipt = resumed_intent["operationReceipt"]
-                        await _send({"type": "intent_resolution", "resolution": resumed_intent})
-                        await _send({
-                            "type": "done",
-                            "ok": True,
-                            "cancelled": True,
-                            "reply": "已取消该待确认操作。",
-                            "intentResolution": resumed_intent,
-                            "operationReceipt": cancel_receipt,
-                        })
-                        return
-                    exec_receipt = build_operation_receipt(
-                        project_id=active_pid,
-                        session_id=session_id,
-                        operation_id=active_op_id,
-                        turn_id=active_turn_id,
-                        status="executing",
-                        mutated=False,
-                    )
-                    resumed_intent["operationReceipt"] = exec_receipt
-                    active_intent_res = resumed_intent
-                    await _send({"type": "intent_resolution", "resolution": resumed_intent})
-                    await orchestrator.run_turn(
-                        session_id=session_id,
-                        user_text=exec_message,request_id=plan["operationId"],model_frames=raw.get("model_frames") is True,
-                        pick_ids=list(plan.get("pickIds") or []),
-                        focused_part_paths=list(plan.get("focusedPartPaths") or []),
-                        mentioned_files=list(plan.get("mentionedFiles") or []),
-                        mode=str(plan.get("mode") or raw.get("mode") or "agent"),
-                        speed=plan.get("speed") if plan.get("speed") is not None else raw.get("speed"),
-                        workflow_domain=plan.get("workflowDomain") or raw.get("workflow_domain"),
-                        feature_build=plan.get("featureBuild") if plan.get("featureBuild") is not None else (raw.get("feature_build") if isinstance(raw.get("feature_build"), dict) else None),
-                        provider_override=plan.get("provider") or raw.get("provider"),
-                        model_override=plan.get("model") or raw.get("model"),
-                        effort_override=plan.get("effort") or raw.get("effort"),
-                        intent_resolution=resumed_intent,
-                        emit=_send,
-                    )
-                else:
-                    pid, wb_ctx, must_preserve, locked_objects, target_version = _collect_intent_context(eff_pid)
-                    active_pid = pid
-                    msg_text = str(raw.get("message") or "").strip()
-                    pick_ids = list(raw.get("pick_ids") or [])
-                    focused_parts = list(raw.get("focused_part_paths") or [])
-                    mentioned_files = list(raw.get("mentioned_files") or [])
-                    intent_res = resolve_intent(
-                        msg_text,
-                        workbench_ctx=wb_ctx,
-                        has_pick=bool(pick_ids),
-                        focused_part_paths=focused_parts,
-                        must_preserve=must_preserve,
-                        locked_objects=locked_objects,
-                    )
-                    strategy = str(intent_res.get("strategy") or "")
-                    if strategy in ("confirm_high_risk", "confirm_constraint_conflict"):
-                        plan = pending_intent_ops.create(
-                            project_id=pid,
-                            session_id=session_id,
-                            strategy=strategy,
-                            original_message=msg_text,
-                            intent_resolution=intent_res,
-                            pick_ids=pick_ids,
-                            focused_part_paths=focused_parts,
-                            mentioned_files=mentioned_files,
-                            mode=str(raw.get("mode") or "agent"),
-                            speed=raw.get("speed"),
-                            workflow_domain=raw.get("workflow_domain"),
-                            feature_build=raw.get("feature_build") if isinstance(raw.get("feature_build"), dict) else None,
-                            provider=raw.get("provider"),
-                            model=raw.get("model"),
-                            effort=raw.get("effort"),
-                            must_preserve=must_preserve,
-                            locked_objects=locked_objects,
-                            target_version=target_version,
-                        )
-                        receipt = build_operation_receipt(
-                            project_id=pid,
-                            session_id=session_id,
-                            operation_id=plan["operationId"],
-                            turn_id=plan["turnId"],
-                            status="awaiting_confirmation",
-                            mutated=False,
-                            pending_operation_id=plan["pendingOperationId"],
-                            reason=strategy,
-                        )
-                        intent_res["pendingOperationId"] = plan["pendingOperationId"]
-                        intent_res["operationReceipt"] = receipt
-                        active_op_id = plan["operationId"]
-                        active_turn_id = plan["turnId"]
-                        active_intent_res = intent_res
-                        await _send({"type": "intent_resolution", "resolution": intent_res})
-                        await _send({
-                            "type": "done",
-                            "ok": False,
-                            "gated": True,
-                            "requiresConfirmation": True,
-                            "needsClarification": False,
-                            "pendingOperationId": plan["pendingOperationId"],
-                            "reply": str(intent_res.get("spokenPlan") or "请先确认后再执行。"),
-                            "intentResolution": intent_res,
-                            "operationReceipt": receipt,
-                        })
-                        return
-                    exec_receipt = build_operation_receipt(
-                        project_id=pid,
-                        session_id=session_id,
-                        status="executing",
-                        mutated=False,
-                    )
-                    intent_res["operationReceipt"] = exec_receipt
-                    active_op_id = exec_receipt["operationId"]
-                    active_turn_id = exec_receipt["turnId"]
-                    active_intent_res = intent_res
-                    await _send({"type": "intent_resolution", "resolution": intent_res})
-                    await orchestrator.run_turn(
-                        session_id=session_id,
-                        user_text=msg_text, request_id=raw.get("request_id"),project_id=raw.get("project_id"),
-                        model_frames=raw.get("model_frames") is True, model_context=raw.get("model_context") if isinstance(raw.get("model_context"), dict) else None,
-                        pick_ids=pick_ids,
-                        focused_part_paths=focused_parts,
-                        mentioned_files=mentioned_files,
-                        mode=str(raw.get("mode") or "agent"),
-                        speed=raw.get("speed"),
-                        workflow_domain=raw.get("workflow_domain"),
-                        feature_build=raw.get("feature_build") if isinstance(raw.get("feature_build"), dict) else None,
-                        provider_override=raw.get("provider"),
-                        model_override=raw.get("model"),
-                        effort_override=raw.get("effort"),
-                        intent_resolution=intent_res,
-                        emit=_send,
-                    )
-                # If a live steering note arrived during the tail of a CLI turn, continue seamlessly
+                def _opt_str_list(data: dict[str, Any], *keys: str) -> list[str] | None:
+                    for k in keys:
+                        if k in data and data[k] is not None:
+                            return list(data[k]) if isinstance(data[k], (list, tuple, set)) else [str(data[k])]
+                    return None
+
+                ws_preview_only = bool(raw.get("preview_only") if "preview_only" in raw else raw.get("previewOnly", False))
+                ws_pending_op_id = str(raw.get("pending_operation_id") or raw.get("pendingOperationId") or "").strip() or None
+                ws_confirm_dec = raw.get("confirmation_decision") if "confirmation_decision" in raw else raw.get("confirmationDecision")
+                ws_approval_id = str(raw.get("approval_id") or raw.get("approvalId") or "").strip() or None
+
+                submit_res = await _submit_agent_turn(
+                    session_id=session_id,
+                    message=str(raw.get("message") or "").strip(),
+                    project_id=raw.get("project_id") or raw.get("projectId"),
+                    request_id=raw.get("request_id") or raw.get("requestId"),
+                    model_context=raw.get("model_context") if isinstance(raw.get("model_context"), dict) else None,
+                    model_frames=raw.get("model_frames") is True,
+                    pick_ids=list(raw.get("pick_ids") or []),
+                    focused_part_paths=list(raw.get("focused_part_paths") or []),
+                    mentioned_files=list(raw.get("mentioned_files") or []),
+                    mode=str(raw.get("mode") or "agent"),
+                    speed=raw.get("speed"),
+                    workflow_domain=raw.get("workflow_domain"),
+                    feature_build=raw.get("feature_build") if isinstance(raw.get("feature_build"), dict) else None,
+                    provider_override=raw.get("provider"),
+                    model_override=raw.get("model"),
+                    effort_override=raw.get("effort"),
+                    pending_operation_id=ws_pending_op_id,
+                    confirmation_decision=ws_confirm_dec,
+                    preview_only=ws_preview_only,
+                    locked_objects=_opt_str_list(raw, "locked_objects", "lockedObjects"),
+                    locked_part_paths=_opt_str_list(raw, "locked_part_paths", "lockedPartPaths"),
+                    editable_fields=_opt_str_list(raw, "editable_fields", "editableFields"),
+                    require_approval_tools=_opt_str_list(raw, "require_approval_tools", "requireApprovalTools"),
+                    approval_id=ws_approval_id,
+                    emit=_send,
+                    on_context=_set_ctx,
+                )
+                if isinstance(submit_res, dict) and submit_res.get("_http_status"):
+                    await _send({
+                        "type": "done",
+                        "ok": False,
+                        "error": submit_res.get("error") or "confirmation_failed",
+                        "reply": submit_res.get("reply") if submit_res.get("reply") is not None else "",
+                        "operationReceipt": submit_res.get("operationReceipt"),
+                    })
+                    return
+                # If a live steering note arrived during the tail of a turn, continue seamlessly.
+                # Stop is triggered deterministically by `type == "cancel"`, never by stop-word regex.
                 if my_seq == turn_seq and orchestrator.steer_broker.has_pending(session_id):
                     tail_notes = orchestrator.steer_broker.drain(session_id)
-                    if tail_notes and not orchestrator.steer_broker.is_stop_request(tail_notes):
+                    if tail_notes:
                         await _send({"type": "steer_applied", "notes": tail_notes})
                         joined = "\n".join(n["text"] for n in tail_notes)
                         await orchestrator.run_turn(
@@ -2763,8 +2987,9 @@ def create_app(
                                 active_task = asyncio.create_task(_run({**raw, "message": joined}, turn_seq))
                     continue
                 message = str(raw.get("message") or "").strip()
-                pending_op_id = str(raw.get("pending_operation_id") or "").strip()
-                if not message and not pending_op_id:
+                pending_op_id = str(raw.get("pending_operation_id") or raw.get("pendingOperationId") or "").strip()
+                approval_id_val = str(raw.get("approval_id") or raw.get("approvalId") or "").strip()
+                if not message and not pending_op_id and not approval_id_val:
                     continue
                 orchestrator.steer_broker.clear(session_id)
                 turn_seq += 1

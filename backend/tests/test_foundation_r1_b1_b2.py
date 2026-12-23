@@ -276,7 +276,7 @@ class TestB1B2OfflineProjectsAndConfirmationClosure(unittest.TestCase):
                 async def run_turn(self, **kwargs: Any) -> dict[str, Any]:
                     calls.append(dict(kwargs))
                     ir = kwargs.get("intent_resolution") or {}
-                    is_clarify = ir.get("strategy") == "clarify_target"
+                    is_clarify = ir.get("strategy") == "clarify_target" or "那边" in str(kwargs.get("user_text") or "")
                     status = "waiting_user" if is_clarify else "completed"
                     from gas.engines.intent_resolution import build_operation_receipt
                     rec = build_operation_receipt(
@@ -297,25 +297,57 @@ class TestB1B2OfflineProjectsAndConfirmationClosure(unittest.TestCase):
                     }
 
             cp = _MockControlPlane({"creatorWorkbench": {"projectId": "proj_a", "activeEditor": "map", "selectedPart": "HouseA", "draftVersionId": "D1"}})
+            pending_store = None
+            collect_ctx = None
             with patch("gas.app.AgentOrchestrator", _FakeOrch):
                 app = create_app(config_store=cfg, db=db, studio_bridge=MagicMock())
                 va = _extract_voice_adapter(app)
                 assert va is not None
                 va.control_plane = cp
                 va.m4_builder = MagicMock(cards=_MockCards(["HouseA"]))
+                for r in app.routes:
+                    ep = getattr(r, "endpoint", None)
+                    closure = getattr(ep, "__closure__", None)
+                    code = getattr(ep, "__code__", None)
+                    if closure and code and "pending_intent_ops" in code.co_freevars:
+                        pending_store = closure[code.co_freevars.index("pending_intent_ops")].cell_contents
+                    if closure and code and "_prepare_resumed_plan_execution" in code.co_freevars:
+                        pfn = closure[code.co_freevars.index("_prepare_resumed_plan_execution")].cell_contents
+                        pcode = getattr(pfn, "__code__", None)
+                        pclos = getattr(pfn, "__closure__", None)
+                        if pclos and pcode and "_collect_intent_context" in pcode.co_freevars:
+                            collect_ctx = pclos[pcode.co_freevars.index("_collect_intent_context")].cell_contents
 
             client = TestClient(app)
             headers = {"X-GameCraft-Token": get_local_auth_token()}
 
-            # 1) Create confirmation while HouseA is selected
-            r_gate = client.post(
+            # 1) Batch 4 (N02): normal chat reaches run_turn directly without pre-model resolve_intent() blocking.
+            assert pending_store is not None and collect_ctx is not None
+            r_direct = client.post(
                 "/api/chat/turn",
                 headers=headers,
                 json={"session_id": sess["id"], "project_id": "proj_a", "message": "把HouseA删掉"},
             )
-            self.assertEqual(r_gate.status_code, 200)
-            pend_id = r_gate.json()["pendingOperationId"]
-            self.assertFalse(can_undo_receipt(r_gate.json()["operationReceipt"]))
+            self.assertEqual(r_direct.status_code, 200)
+            self.assertFalse(r_direct.json().get("gated", False))
+            self.assertEqual(len(calls), 1)
+            calls.clear()
+
+            # Seed explicit pending confirmation bound to HouseA / target_version
+            _pid_a, _wb_a, mp_a, lk_a, tv_a = collect_ctx("proj_a")
+            ir_conflict = resolve_intent("把HouseA删掉", must_preserve=mp_a)
+            pend_rec = pending_store.create(
+                project_id="proj_a",
+                session_id=sess["id"],
+                strategy=ir_conflict["strategy"],
+                original_message="把HouseA删掉",
+                intent_resolution=ir_conflict,
+                must_preserve=mp_a,
+                locked_objects=lk_a,
+                target_version=tv_a,
+            )
+            pend_id = pend_rec["pendingOperationId"]
+            self.assertEqual(pend_rec["status"], "pending")
 
             # 2) User switches selection to HouseB -> stale confirmation MUST be rejected!
             cp.ui_state["creatorWorkbench"]["selectedPart"] = "HouseB"
@@ -340,7 +372,7 @@ class TestB1B2OfflineProjectsAndConfirmationClosure(unittest.TestCase):
             self.assertEqual(len(calls), 0)
             restore_mock.assert_not_called()
 
-            # 4) Unresolved deictic ("把那边改宽") routes to Agent clarify (waiting_user) with 0 mutations & 0 undo handles
+            # 4) Unresolved deictic ("把那边改宽") routes directly to Agent (agent_direct) -> clarify (waiting_user) with 0 mutations & 0 undo handles
             cp.ui_state["creatorWorkbench"]["selectedPart"] = ""
             r_clar = client.post(
                 "/api/chat/turn",
@@ -349,12 +381,12 @@ class TestB1B2OfflineProjectsAndConfirmationClosure(unittest.TestCase):
             )
             self.assertEqual(r_clar.status_code, 200)
             clar_body = r_clar.json()
-            self.assertEqual(clar_body["intentResolution"]["strategy"], "clarify_target")
+            self.assertEqual(clar_body["intentResolution"]["strategy"], "agent_direct")
             self.assertEqual(clar_body["status"], "waiting_user")
             self.assertFalse(clar_body["operationReceipt"]["mutated"])
             self.assertFalse(can_undo_receipt(clar_body["operationReceipt"]))
             self.assertEqual(len(calls), 1)
-            self.assertEqual(calls[0]["intent_resolution"]["strategy"], "clarify_target")
+            self.assertEqual(calls[0]["intent_resolution"]["strategy"], "agent_direct")
 
 
 if __name__ == "__main__":

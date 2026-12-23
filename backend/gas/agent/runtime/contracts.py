@@ -19,6 +19,58 @@ def digest(data):
     return hashlib.sha256(encode(data).encode()).hexdigest()
 
 
+OUTCOMES = frozenset({"answer", "completed", "cannot_complete", "declined"})
+
+
+def normalize_target(value: str) -> str:
+    raw = str(value or "").strip().replace("\\", "/")
+    while raw.startswith("./"):
+        raw = raw[2:]
+    return raw.lstrip("/")
+
+
+def infer_operation_target(tool: str, args: dict | None = None, result: dict | None = None) -> str:
+    args = args if isinstance(args, dict) else {}
+    result = result if isinstance(result, dict) else {}
+    data = result.get("data") if isinstance(result.get("data"), dict) else {}
+    for src in (result, data, args):
+        for key in ("path", "target", "fullName", "draftId", "modelId", "editor", "objectId"):
+            val = src.get(key)
+            if isinstance(val, str) and val.strip():
+                return normalize_target(val)
+    return ""
+
+
+def infer_operation_effect(tool: str, args: dict | None = None) -> str:
+    if tool.endswith(".create"):
+        return "create"
+    if tool.endswith((".patch", ".edit", ".refine")):
+        return "modify"
+    if tool.endswith((".delete", ".remove")):
+        return "delete"
+    if tool.endswith(".undo"):
+        return "undo"
+    if tool.endswith((".read", ".list", ".inspect", ".overview", ".check", ".search")):
+        return "read"
+    return "modify"
+
+
+def effect_matches(goal_effect: str, op_effect: str) -> bool:
+    ge = str(goal_effect or "").strip().lower()
+    oe = str(op_effect or "").strip().lower()
+    if not ge or not oe:
+        return False
+    if ge == oe:
+        return True
+    if ge in ("write", "update") and oe in ("create", "modify"):
+        return True
+    if ge in ("patch", "edit") and oe == "modify":
+        return True
+    if ge == "remove" and oe == "delete":
+        return True
+    return False
+
+
 @dataclass(frozen=True)
 class Binding:
     provider: str
@@ -33,6 +85,10 @@ class Decision:
     tool: str
     args: dict
     final: bool = False
+    taskId: str = ""
+    goals: tuple[dict, ...] = ()
+    goalId: str = ""
+    outcome: str = ""
 
     @classmethod
     def parse(cls, text):
@@ -46,14 +102,59 @@ class Decision:
 
         item = json.loads(raw, object_pairs_hook=unique)
         encode(item)
-        if not isinstance(item, dict) or set(item) - {"kind", "message", "tool", "args", "final"}:
+        allowed_fields = {
+            "kind",
+            "message",
+            "tool",
+            "args",
+            "final",
+            "taskId",
+            "goals",
+            "goalId",
+            "outcome",
+        }
+        if not isinstance(item, dict) or set(item) - allowed_fields:
             raise ValueError("未知的决策字段")
+        raw_goals = item.get("goals", ())
+        if raw_goals == ():
+            parsed_goals: tuple[dict, ...] = ()
+        elif not isinstance(raw_goals, list):
+            raise ValueError("goals 格式错误")
+        else:
+            parsed_list = []
+            for g in raw_goals:
+                if not isinstance(g, dict) or set(g) - {"id", "target", "effect"}:
+                    raise ValueError("goals 条目格式错误")
+                gid = g.get("id")
+                target = g.get("target")
+                effect = g.get("effect")
+                if (
+                    not isinstance(gid, str)
+                    or not gid.strip()
+                    or not isinstance(target, str)
+                    or not target.strip()
+                    or not isinstance(effect, str)
+                    or not effect.strip()
+                ):
+                    raise ValueError("goals 条目缺少 id/target/effect")
+                parsed_list.append(
+                    {
+                        "id": gid.strip(),
+                        "target": normalize_target(target),
+                        "effect": effect.strip().lower(),
+                    }
+                )
+            parsed_goals = tuple(parsed_list)
         decision = cls(
             item.get("kind"),
             item.get("message", ""),
             item.get("tool", ""),
             item.get("args", {}),
             item.get("final", False),
+            item.get("taskId", ""),
+            parsed_goals,
+            item.get("goalId", ""),
+            item.get("outcome", ""),
         )
         if type(decision.final) is not bool or (decision.final and decision.kind != "call"):
             raise ValueError("仅允许最终操作请求确认结束")
@@ -61,8 +162,13 @@ class Decision:
             not isinstance(decision.message, str)
             or not isinstance(decision.args, dict)
             or not isinstance(decision.tool, str)
+            or not isinstance(decision.taskId, str)
+            or not isinstance(decision.goalId, str)
+            or not isinstance(decision.outcome, str)
         ):
             raise ValueError("工具格式错误")
+        if decision.outcome and (decision.kind != "finish" or decision.outcome not in OUTCOMES):
+            raise ValueError("无效的结束类型")
         if decision.kind in ("call", "observe"):
             if not decision.tool:
                 raise ValueError("缺少工具名")

@@ -1,23 +1,132 @@
 """Guarded host execution with write-ahead records, readback and scoped undo."""
 
 import json
-from .contracts import digest, uid
-from .intake import check_write
+from . import authz
+from .contracts import digest, infer_operation_effect, infer_operation_target, uid
 from .tools import READS
 
 
-async def execute(agent, ctx, decision, registry, step):
+async def execute(agent, ctx, decision, registry, step, *, approval=None):
     tool, args = decision.tool, decision.args
     journal = agent.journal
+    target = authz.operation_target(tool, args) or infer_operation_target(tool, args)
+    effect = authz.operation_effect(tool) if tool in READS else infer_operation_effect(tool, args)
     if tool not in registry or (decision.kind == "observe" and tool not in READS):
-        return {"ok": False, "summary": "工具不可用或观察请求包含写操作，请检查工具清单。"}
+        return {
+            "ok": False,
+            "verified": False,
+            "mutated": False,
+            "status": "rejected",
+            "target": target,
+            "effect": effect,
+            "summary": "工具不可用或观察请求包含写操作，请检查工具清单。",
+        }
     fn = registry[tool][1]
     if tool in READS:
         ctx["callId"] = uid("observe")
-        return await fn(agent, tool, args, ctx)
+        r = await fn(agent, tool, args, ctx)
+        if isinstance(r, dict):
+            return dict(
+                r,
+                target=str(r.get("target") or infer_operation_target(tool, args, r) or target),
+                effect="read",
+            )
+        return {
+            "ok": False,
+            "verified": False,
+            "mutated": False,
+            "status": "rejected",
+            "target": target,
+            "effect": "read",
+            "summary": f"工具返回无效结果：{type(r).__name__}",
+        }
 
     async with agent.write_lock:
-        check_write(ctx, tool, args)
+        is_task_op = tool.startswith("task.")
+        approval_id = "" if is_task_op else str(ctx.get("approvalId") or "").strip()
+        effective_approval = None if is_task_op else (approval if approval is not None else ctx.get("approval"))
+        verdict = authz.authorize_operation(ctx, tool, args, approval=effective_approval)
+        target = verdict.get("target") or target
+        effect = verdict.get("effect") or effect
+        if verdict.get("requiresApproval"):
+            approval_record = None
+            if approval_id:
+                return {
+                    "ok": False,
+                    "verified": False,
+                    "mutated": False,
+                    "status": "rejected",
+                    "code": verdict.get("code", "approval_invalid"),
+                    "summary": verdict.get("reason") or "审批记录无效或已过期。",
+                    "target": target,
+                    "effect": effect,
+                }
+            if hasattr(journal, "create_approval") and ctx.get("sessionId") and ctx.get("projectId"):
+                target_ver = ""
+                if isinstance(args, dict):
+                    target_ver = str(
+                        args.get("baseVersion") or args.get("baseRevision") or args.get("versionId") or ""
+                    )
+                approval_record = journal.create_approval(
+                    ctx["sessionId"],
+                    ctx["projectId"],
+                    tool,
+                    digest([tool, args]),
+                    task_id=str(ctx.get("taskId") or ""),
+                    target=target,
+                    target_version=target_ver,
+                )
+            return {
+                "ok": False,
+                "verified": False,
+                "mutated": False,
+                "status": "awaiting_approval",
+                "requiresApproval": True,
+                "code": verdict.get("code", "approval_required"),
+                "summary": verdict.get("reason") or f"操作 {tool} 需要用户明确审批。",
+                "target": target,
+                "effect": effect,
+                "approval": approval_record,
+            }
+        if not verdict.get("allowed"):
+            return {
+                "ok": False,
+                "verified": False,
+                "mutated": False,
+                "status": "rejected",
+                "code": verdict.get("code", "denied"),
+                "summary": verdict.get("reason") or "当前权限不允许执行该操作。",
+                "target": target,
+                "effect": effect,
+            }
+        if approval_id and hasattr(journal, "verify_and_consume_approval"):
+            target_ver = ""
+            if isinstance(args, dict):
+                target_ver = str(
+                    args.get("baseVersion") or args.get("baseRevision") or args.get("versionId") or ""
+                )
+            consumed = journal.verify_and_consume_approval(
+                approval_id,
+                session=ctx.get("sessionId"),
+                project=ctx.get("projectId"),
+                tool=tool,
+                args_digest=digest([tool, args]),
+                target_version=target_ver,
+                run_id=ctx.get("runId", ""),
+            )
+            if not consumed.get("ok"):
+                return {
+                    "ok": False,
+                    "verified": False,
+                    "mutated": False,
+                    "status": "rejected",
+                    "code": consumed.get("code", "approval_invalid"),
+                    "summary": consumed.get("reason") or "审批记录无效或已过期。",
+                    "target": target,
+                    "effect": effect,
+                }
+            ctx["approvalId"] = ""
+            ctx["approval"] = None
         rid = ctx["runId"]
         key = journal.reserve(rid, tool, digest([tool, args]), step)
         ctx["callId"] = key
@@ -32,9 +141,12 @@ async def execute(agent, ctx, decision, registry, step):
                 state = "verified" if r.get("mutated") else "no_change"
             else:
                 state = "unknown" if r.get("mutated") else "rejected"
+            op_target = str(infer_operation_target(tool, args, r) or target)
             report = {k: v for k, v in r.items() if k not in ("content", "before", "after")}
+            report.setdefault("target", op_target)
+            report.setdefault("effect", effect)
             journal.mark(key, state, report)
-            return dict(r, status=state)
+            return dict(r, status=state, target=op_target, effect=effect)
         except BaseException:
             journal.mark(key, "unknown")
             raise
@@ -147,4 +259,6 @@ async def undo(agent, project, session, token):
     if not undone:
         raise ValueError("没有可撤回的改动或已经撤回。")
     j.record_undo(token)
+    if hasattr(j, "mark_task_undone"):
+        j.mark_task_undone(session, project, token)
     return dict(ok=True, undone=undone, summary=f"已核对撤回 {len(undone)} 批改动。独立保存的草稿仍保留。")

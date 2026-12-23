@@ -297,40 +297,62 @@ class TestChatTurnAndWsConfirmationFlow(unittest.TestCase):
             if va is not None:
                 va.m4_builder = dummy_m4
                 va.map_editor = dummy_me
+            pending_store = None
+            collect_ctx = None
+            for r in app.routes:
+                ep = getattr(r, "endpoint", None)
+                closure = getattr(ep, "__closure__", None)
+                code = getattr(ep, "__code__", None)
+                if closure and code and "pending_intent_ops" in code.co_freevars:
+                    idx = code.co_freevars.index("pending_intent_ops")
+                    pending_store = closure[idx].cell_contents
+                if closure and code and "_prepare_resumed_plan_execution" in code.co_freevars:
+                    pfn = closure[code.co_freevars.index("_prepare_resumed_plan_execution")].cell_contents
+                    pcode = getattr(pfn, "__code__", None)
+                    pclos = getattr(pfn, "__closure__", None)
+                    if pclos and pcode and "_collect_intent_context" in pcode.co_freevars:
+                        collect_ctx = pclos[pcode.co_freevars.index("_collect_intent_context")].cell_contents
         client = TestClient(app)
         token = get_local_auth_token()
         headers = {"X-GameCraft-Token": token}
-        return app, client, headers, token, sess, calls, dummy_m4, dummy_me
+        return app, client, headers, token, sess, calls, dummy_m4, dummy_me, pending_store, collect_ctx
 
     def test_high_risk_gate_blind_confirm_blocked_and_resumable_once(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            _app, client, headers, _tok, sess, calls, _m4, _me = self._make_client_with_mocks(td, must_preserve=[])
+            _app, client, headers, _tok, sess, calls, _m4, _me, pending_store, collect_ctx = self._make_client_with_mocks(td, must_preserve=[])
 
-            # 1) Blind user_confirmed=True without pending_operation_id MUST still gate!
-            r1 = client.post(
+            # 1) Batch 4 (N02): normal chat reaches run_turn directly without pre-model resolve_intent() blocking
+            r_direct = client.post(
                 "/api/chat/turn",
                 headers=headers,
                 json={
                     "session_id": sess["id"],
                     "project_id": "proj_a",
-                    "message": "清空整个场景，然后来个木屋",
+                    "message": "解释“清空整个场景”的意思",
                     "user_confirmed": True,
                 },
             )
-            self.assertEqual(r1.status_code, 200)
-            body1 = r1.json()
-            self.assertTrue(body1["gated"])
-            self.assertTrue(body1["requiresConfirmation"])
-            self.assertEqual(len(calls), 0)
-            rec1 = body1["operationReceipt"]
-            self.assertEqual(rec1["status"], "awaiting_confirmation")
-            self.assertFalse(rec1["mutated"])
-            self.assertIsNone(rec1["checkpointId"])
-            self.assertIsNone(rec1["undoToken"])
-            pend_id = body1["pendingOperationId"]
-            self.assertTrue(pend_id)
+            self.assertEqual(r_direct.status_code, 200)
+            self.assertFalse(r_direct.json().get("gated", False))
+            self.assertEqual(len(calls), 1)
+            calls.clear()
 
-            # 2) Confirm once -> executes ORIGINAL message ONCE and returns committed+mutated receipt
+            # 2) Explicit pending_operation_id confirmation executes ORIGINAL message ONCE and returns committed+mutated receipt
+            self.assertIsNotNone(pending_store)
+            self.assertIsNotNone(collect_ctx)
+            _pid_h, _wb_h, mp_h, lk_h, tv_h = collect_ctx("proj_a")
+            ir_high = resolve_intent("清空整个场景，然后来个木屋")
+            pend_rec = pending_store.create(
+                project_id="proj_a",
+                session_id=sess["id"],
+                strategy=ir_high["strategy"],
+                original_message="清空整个场景，然后来个木屋",
+                intent_resolution=ir_high,
+                must_preserve=mp_h,
+                locked_objects=lk_h,
+                target_version=tv_h,
+            )
+            pend_id = pend_rec["pendingOperationId"]
             r2 = client.post(
                 "/api/chat/turn",
                 headers=headers,
@@ -382,27 +404,33 @@ class TestChatTurnAndWsConfirmationFlow(unittest.TestCase):
 
     def test_constraint_conflict_confirm_preserve_cancel_and_ws_roundtrip(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            _app, client, headers, token, sess, calls, m4, _me = self._make_client_with_mocks(td, must_preserve=["红枫"])
+            _app, client, headers, token, sess, calls, m4, _me, pending_store, collect_ctx = self._make_client_with_mocks(td, must_preserve=["红枫"])
+            self.assertIsNotNone(pending_store)
+            self.assertIsNotNone(collect_ctx)
+
+            def _seed_conflict(**extra: Any) -> str:
+                _pid_c, _wb_c, mp_c, lk_c, tv_c = collect_ctx("proj_a")
+                res = resolve_intent("把红枫删掉", must_preserve=mp_c)
+                self.assertEqual(res["strategy"], "confirm_constraint_conflict")
+                rec = pending_store.create(
+                    project_id="proj_a",
+                    session_id=sess["id"],
+                    strategy=res["strategy"],
+                    original_message="把红枫删掉",
+                    intent_resolution=res,
+                    must_preserve=mp_c,
+                    locked_objects=lk_c,
+                    target_version=tv_c,
+                    **extra,
+                )
+                return rec["pendingOperationId"]
 
             # A) HTTP: confirm_constraint_conflict preserves picks/parts/files and does not re-trigger conflict
-            r_gate = client.post(
-                "/api/chat/turn",
-                headers=headers,
-                json={
-                    "session_id": sess["id"],
-                    "project_id": "proj_a",
-                    "message": "把红枫删掉",
-                    "pick_ids": ["pick_maple"],
-                    "focused_part_paths": ["Maple/Trunk"],
-                    "mentioned_files": ["map/forest.luau"],
-                },
+            pend_id = _seed_conflict(
+                pick_ids=["pick_maple"],
+                focused_part_paths=["Maple/Trunk"],
+                mentioned_files=["map/forest.luau"],
             )
-            g = r_gate.json()
-            self.assertTrue(g["gated"])
-            self.assertEqual(g["intentResolution"]["strategy"], "confirm_constraint_conflict")
-            pend_id = g["pendingOperationId"]
-            self.assertEqual(len(calls), 0)
-
             r_ok = client.post(
                 "/api/intent/confirm",
                 headers=headers,
@@ -422,12 +450,7 @@ class TestChatTurnAndWsConfirmationFlow(unittest.TestCase):
             self.assertEqual(calls[0]["intent_resolution"]["overriddenTargets"], ["红枫"])
 
             # B) Preserve decision retains protection
-            r_gate2 = client.post(
-                "/api/chat/turn",
-                headers=headers,
-                json={"session_id": sess["id"], "project_id": "proj_a", "message": "把红枫删掉"},
-            )
-            pend2 = r_gate2.json()["pendingOperationId"]
+            pend2 = _seed_conflict()
             r_preserve = client.post(
                 "/api/intent/confirm",
                 headers=headers,
@@ -444,12 +467,7 @@ class TestChatTurnAndWsConfirmationFlow(unittest.TestCase):
             self.assertEqual(calls[1]["intent_resolution"]["confirmationDecision"], "preserve")
 
             # C) Cancel decision never executes and returns cancelled receipt without undo handle
-            r_gate3 = client.post(
-                "/api/chat/turn",
-                headers=headers,
-                json={"session_id": sess["id"], "project_id": "proj_a", "message": "把红枫删掉"},
-            )
-            pend3 = r_gate3.json()["pendingOperationId"]
+            pend3 = _seed_conflict()
             r_cancel = client.post(
                 "/api/intent/confirm",
                 headers=headers,
@@ -467,12 +485,7 @@ class TestChatTurnAndWsConfirmationFlow(unittest.TestCase):
             self.assertEqual(len(calls), 2)
 
             # D) Stale confirmation rejected when mustPreserve changes
-            r_gate4 = client.post(
-                "/api/chat/turn",
-                headers=headers,
-                json={"session_id": sess["id"], "project_id": "proj_a", "message": "把红枫删掉"},
-            )
-            pend4 = r_gate4.json()["pendingOperationId"]
+            pend4 = _seed_conflict()
             m4.cards.updated_at = "v2"
             r_stale = client.post(
                 "/api/intent/confirm",
@@ -501,17 +514,9 @@ class TestChatTurnAndWsConfirmationFlow(unittest.TestCase):
             self.assertFalse(can_undo_receipt(qa_rec))
             self.assertIsNone(qa_rec["checkpointId"])
 
-            # F) WebSocket roundtrip: gate -> confirm once -> committed receipt -> replay rejected
+            # F) WebSocket roundtrip: explicit pending_operation_id confirm once -> committed receipt -> replay rejected
+            ws_pend = _seed_conflict()
             with client.websocket_connect(f"/ws/chat/{sess['id']}?token={token}") as ws:
-                ws.send_json({"message": "把红枫删掉", "project_id": "proj_a"})
-                ev_ir = ws.receive_json()
-                self.assertEqual(ev_ir["type"], "intent_resolution")
-                ev_done = ws.receive_json()
-                self.assertEqual(ev_done["type"], "done")
-                self.assertTrue(ev_done["gated"])
-                ws_pend = ev_done["pendingOperationId"]
-                self.assertFalse(can_undo_receipt(ev_done["operationReceipt"]))
-
                 ws.send_json(
                     {
                         "message": "",

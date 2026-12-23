@@ -393,7 +393,10 @@ class TestP119MalformedJsonAndGemini(unittest.TestCase):
                 self.assertFalse(out["ok"])
                 self.assertEqual(out["status"], "blocked")
                 self.assertFalse(out["mutated"])
-                self.assertEqual(out["assistantMessage"]["tool_events"], [])
+                # P1-04: malformed JSON error is stored as role="system" with assistantMessage=None.
+                self.assertIsNone(out["assistantMessage"])
+                self.assertEqual(out["systemMessage"]["role"], "system")
+                self.assertEqual(out["systemMessage"]["tool_events"], [])
                 self.assertFalse((tmp_p / "bad.lua").exists())
 
         asyncio.run(_run())

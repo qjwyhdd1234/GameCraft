@@ -235,7 +235,12 @@ class Wave2RuntimeTests(unittest.TestCase):
             # Runtime MUST stay pinned to user-selected model (never silently downgrade) and halt at exact budget.
             self.assertEqual(seen_models, ["gpt-4.1"])
             self.assertEqual(call_count, 1)
-            self.assertIn("预算", res["reply"])
+            # P1-04: budget stop is a system message, never masquerading as assistant reply.
+            self.assertEqual(res["reply"], "")
+            self.assertIsNone(res["assistantMessage"])
+            self.assertEqual(res["systemMessage"]["role"], "system")
+            self.assertIn("预算", res["error"])
+            self.assertIn("预算", res["systemMessage"]["content"])
 
             # Verify cancellation and timeout are reported honestly with zero mutations.
             sess_c = db.create_session("p1", "cancel-test")

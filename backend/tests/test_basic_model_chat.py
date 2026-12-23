@@ -252,7 +252,11 @@ class ModelChat(unittest.IsolatedAsyncioTestCase):
         )
         self.assertFalse(res["ok"])
         self.assertEqual(res["status"], "blocked")
-        self.assertIn("有效", res["reply"])
+        self.assertEqual(res["reply"], "")
+        self.assertIsNone(res["assistantMessage"])
+        self.assertEqual(res["systemMessage"]["role"], "system")
+        self.assertIn("有效", res["error"])
+        self.assertIn("有效", res["systemMessage"]["content"])
         self.assertFalse(workbench_service(AssetWorkbenchManager, self.data).list_drafts())
 
     async def test_edit_uses_canvas_and_rejects_failed_render(self):
@@ -288,7 +292,11 @@ class ModelChat(unittest.IsolatedAsyncioTestCase):
         )
         self.assertFalse(res["ok"])
         self.assertIn(res["status"], ("blocked", "unknown"))
-        self.assertIn("渲染失败", res["reply"])
+        self.assertEqual(res["reply"], "")
+        self.assertIsNone(res["assistantMessage"])
+        self.assertEqual(res["systemMessage"]["role"], "system")
+        self.assertIn("渲染失败", res["error"])
+        self.assertIn("渲染失败", res["systemMessage"]["content"])
         self.assertFalse(workbench_service(AssetWorkbenchManager, self.data).list_drafts())
 
     def test_followups_and_gameplay_do_not_request_another_local_draft(self):
@@ -313,7 +321,11 @@ class ModelChat(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertFalse(res["ok"])
                 self.assertEqual(res["status"], "blocked")
-                self.assertIn("model offline", res["reply"])
+                self.assertEqual(res["reply"], "")
+                self.assertIsNone(res["assistantMessage"])
+                self.assertEqual(res["systemMessage"]["role"], "system")
+                self.assertIn("model offline", res["error"])
+                self.assertIn("model offline", res["systemMessage"]["content"])
                 self.ask_mock.assert_awaited_once()
                 self.assertIn(text, self.ask_mock.await_args.args[1])
                 self.assertFalse(workbench_service(AssetWorkbenchManager, self.data).list_drafts())

@@ -91,7 +91,10 @@ class WorkflowEngineTests(unittest.TestCase):
         self.assertIn("蓝绿色", prompt)
         self.assertIn("屋顶", prompt)
 
-        stop_note = broker.push("s1", "先停")
+        # Batch 4 (N06/N07): free text steer never triggers regex stop; explicit cancel control does.
+        text_note = broker.push("s1", "先停")
+        self.assertFalse(broker.is_stop_request([text_note]))
+        stop_note = broker.push("s1", "先停", kind="cancel")
         self.assertTrue(broker.is_stop_request([stop_note]))
 
     def test_stage_planner_domains(self):

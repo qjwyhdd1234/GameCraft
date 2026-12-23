@@ -70,7 +70,7 @@ import type {
   WorkflowSpeed,
   WorkflowStage,
 } from "../types";
-import { statusLabel } from "../runtimeChat";
+import { canUndoReceipt, goalCoverageLabel, mutationStatusLabel, statusLabel } from "../runtimeChat";
 import { IntentResolutionBanner } from "./IntentResolutionBanner";
 
 interface Props {
@@ -1915,6 +1915,190 @@ export const ChatPane: React.FC<Props> = ({
                 </div>
               </div>
             );
+          })() : m.role === "system" ? (() => {
+            const receipt = m.meta?.operationReceipt ?? m.meta?.workflow?.operationReceipt ?? null;
+            const wf = m.meta?.workflow;
+            const hostReceipt = wf?.hostReceipt ?? receipt?.hostReceipt ?? null;
+            const mutationStatus = receipt?.mutationStatus || wf?.mutationStatus || "";
+            const goalCoverage = receipt?.goalCoverage || wf?.goalCoverage || "";
+            const allGoalsVerified =
+              typeof receipt?.allGoalsVerified === "boolean"
+                ? receipt.allGoalsVerified
+                : wf?.allGoalsVerified;
+            const receiptStatus = String(receipt?.status || wf?.status || "failed");
+            const isUndone =
+              receiptStatus === "undone" ||
+              mutationStatus === "undone" ||
+              goalCoverage === "undone";
+            const statusOpts = {
+              goalCoverage,
+              mutationStatus,
+              mutated: receipt?.mutated ?? wf?.mutated,
+              allGoalsVerified,
+            };
+            const verifiedCount =
+              typeof receipt?.verifiedCount === "number"
+                ? receipt.verifiedCount
+                : wf?.verifiedCount;
+            const verifiedTargets = Array.isArray(receipt?.verifiedTargets)
+              ? receipt!.verifiedTargets.filter(Boolean)
+              : Array.isArray(wf?.verifiedTargets)
+              ? wf!.verifiedTargets.filter(Boolean)
+              : [];
+            const fallbackSummary =
+              !isUndone && typeof verifiedCount === "number" && verifiedCount > 0
+                ? `已核验 ${verifiedCount} 项修改${verifiedTargets.length ? `：${verifiedTargets.join("、")}` : ""}`
+                : "";
+            const hostSummary = (receipt?.hostSummary || wf?.hostSummary || hostReceipt?.summary || fallbackSummary || "").trim();
+            const sysText = (
+              m.meta?.systemError ||
+              (typeof wf?.error === "string" ? wf.error : "") ||
+              receipt?.reason ||
+              m.content ||
+              ""
+            ).trim();
+            const canShowUndo = !isUndone && Boolean(onUndoLatestIntent) && canUndoReceipt(receipt);
+            const mutLabel = mutationStatusLabel(mutationStatus);
+            const covLabel = goalCoverageLabel(goalCoverage);
+            const isWarn = receiptStatus === "partial" || receiptStatus === "unknown";
+            const borderColor = isUndone || receiptStatus === "cancelled"
+              ? "rgba(148, 163, 184, 0.32)"
+              : isWarn
+              ? "rgba(245, 158, 11, 0.38)"
+              : "rgba(239, 68, 68, 0.34)";
+            const bgColor = isUndone || receiptStatus === "cancelled"
+              ? "rgba(148, 163, 184, 0.08)"
+              : isWarn
+              ? "rgba(245, 158, 11, 0.09)"
+              : "rgba(239, 68, 68, 0.08)";
+            const accentColor = isUndone || receiptStatus === "cancelled"
+              ? "#cbd5e1"
+              : isWarn
+              ? "var(--amber, #fbbf24)"
+              : "#f87171";
+            const prevUser = prevUserByIdx[idx];
+            return (
+              <div
+                key={entryKey}
+                ref={(el) => {
+                  msgNodeMapRef.current[entryKey] = el;
+                }}
+                data-testid="system-message-card"
+                data-receipt-status={receiptStatus}
+                className={`msg-block system ag-system-msg ${flashedAnchorKey === entryKey ? "dc-jump-flash" : ""}`}
+                style={{
+                  border: `1px solid ${borderColor}`,
+                  background: bgColor,
+                  borderRadius: 10,
+                  padding: "8px 10px",
+                  display: "grid",
+                  gap: 6,
+                  fontSize: 12,
+                  lineHeight: 1.45,
+                  color: "var(--ink, #e5e7eb)",
+                }}
+              >
+                <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                  <span style={{ fontSize: 10.5, fontWeight: 600, color: "var(--ink-3, #9ca3af)", letterSpacing: "0.02em" }}>
+                    系统通知
+                  </span>
+                  <span
+                    data-testid="system-status-badge"
+                    style={{
+                      fontSize: 11,
+                      fontWeight: 600,
+                      color: accentColor,
+                      padding: "1px 7px",
+                      borderRadius: 999,
+                      border: `1px solid ${borderColor}`,
+                    }}
+                  >
+                    {statusLabel(receiptStatus, statusOpts)}
+                  </span>
+                  {mutLabel && (
+                    <span
+                      data-testid="receipt-mutation-badge"
+                      style={{
+                        fontSize: 10.5,
+                        padding: "1px 6px",
+                        borderRadius: 999,
+                        border: "1px solid rgba(255,255,255,0.14)",
+                        color: "var(--ink-2, #d1d5db)",
+                      }}
+                    >
+                      {mutLabel}
+                    </span>
+                  )}
+                  {covLabel && (
+                    <span
+                      data-testid="receipt-coverage-badge"
+                      style={{
+                        fontSize: 10.5,
+                        padding: "1px 6px",
+                        borderRadius: 999,
+                        border: "1px solid rgba(255,255,255,0.14)",
+                        color: "var(--ink-3, #9ca3af)",
+                      }}
+                    >
+                      {covLabel}
+                    </span>
+                  )}
+                </div>
+                {hostSummary && (
+                  <div data-testid="receipt-host-summary" style={{ color: "var(--ink-2, #d1d5db)", fontSize: 11.5 }}>
+                    {hostSummary}
+                  </div>
+                )}
+                {sysText && sysText !== hostSummary && (
+                  <div data-testid="system-message-detail" style={{ color: isUndone || receiptStatus === "cancelled" ? "var(--ink-2, #d1d5db)" : "#fca5a5", fontSize: 11.5 }}>
+                    {sysText}
+                  </div>
+                )}
+                {m.tool_events && m.tool_events.length > 0 && (
+                  <ToolTimeline events={m.tool_events} defaultOpen={false} />
+                )}
+                {(canShowUndo || (!sending && (prevUser || receiptStatus === "failed"))) && (
+                  <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", paddingTop: 2 }}>
+                    {canShowUndo && receipt && (
+                      <button
+                        type="button"
+                        data-testid="receipt-btn-undo"
+                        onClick={() => onUndoLatestIntent?.(receipt)}
+                        style={{
+                          display: "inline-flex",
+                          alignItems: "center",
+                          gap: 4,
+                          padding: "3px 9px",
+                          borderRadius: 6,
+                          border: "1px solid rgba(255, 255, 255, 0.18)",
+                          background: "rgba(255, 255, 255, 0.07)",
+                          color: "var(--ink, #e5e7eb)",
+                          fontSize: 11,
+                          fontWeight: 500,
+                          cursor: "pointer",
+                        }}
+                      >
+                        <RotateCcw size={11} /> 一键撤回
+                      </button>
+                    )}
+                    {!sending && !isUndone && receiptStatus === "failed" && prevUser && (
+                      <button
+                        type="button"
+                        className="btn btn-primary btn-sm"
+                        onClick={() => (onRetryMessage ? onRetryMessage(prevUser) : onSend(prevUser.content))}
+                      >
+                        <RotateCcw size={11} /> 一键重试
+                      </button>
+                    )}
+                    {!sending && !isUndone && receiptStatus === "failed" && (
+                      <button type="button" className="btn btn-sm" onClick={onManageProviders}>
+                        <SlidersHorizontal size={11} /> 检查代理 / 切换模型
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
+            );
           })() : (
             <div
               key={entryKey}
@@ -2038,9 +2222,293 @@ export const ChatPane: React.FC<Props> = ({
                 />
               )}
 
-              {!isPureMcpSync && (
-                <MarkdownRenderer text={m.content} onClickFileLink={handleFileLinkClick} />
+              {!isPureMcpSync && m.content.trim().length > 0 && (
+                <div className="ag-model-reply" data-testid="assistant-model-reply">
+                  <MarkdownRenderer text={m.content} onClickFileLink={handleFileLinkClick} />
+                </div>
               )}
+
+              {!isPureMcpSync && (() => {
+                const receipt = m.meta?.operationReceipt ?? m.meta?.workflow?.operationReceipt ?? null;
+                const wf = m.meta?.workflow;
+                const hostReceipt = wf?.hostReceipt ?? receipt?.hostReceipt ?? null;
+                const mutationStatus = receipt?.mutationStatus || wf?.mutationStatus || "";
+                const goalCoverage = receipt?.goalCoverage || wf?.goalCoverage || "";
+                const allGoalsVerified =
+                  typeof receipt?.allGoalsVerified === "boolean"
+                    ? receipt.allGoalsVerified
+                    : wf?.allGoalsVerified;
+                const verifiedCount =
+                  typeof receipt?.verifiedCount === "number"
+                    ? receipt.verifiedCount
+                    : wf?.verifiedCount;
+                const verifiedTargets = Array.isArray(receipt?.verifiedTargets)
+                  ? receipt!.verifiedTargets.filter(Boolean)
+                  : Array.isArray(wf?.verifiedTargets)
+                  ? wf!.verifiedTargets.filter(Boolean)
+                  : [];
+                const systemError = (m.meta?.systemError || (typeof wf?.error === "string" ? wf.error : "") || "").trim();
+                const receiptStatus = String(receipt?.status || wf?.status || "");
+                const isUndone =
+                  receiptStatus === "undone" ||
+                  mutationStatus === "undone" ||
+                  goalCoverage === "undone";
+                const statusOpts = {
+                  goalCoverage,
+                  mutationStatus,
+                  mutated: receipt?.mutated ?? wf?.mutated,
+                  allGoalsVerified,
+                };
+                const fallbackSummary =
+                  !isUndone && typeof verifiedCount === "number" && verifiedCount > 0
+                    ? `已核验 ${verifiedCount} 项修改${verifiedTargets.length ? `：${verifiedTargets.join("、")}` : ""}`
+                    : "";
+                const hostSummary = (receipt?.hostSummary || wf?.hostSummary || hostReceipt?.summary || fallbackSummary || "").trim();
+                const hostItems = Array.isArray(hostReceipt?.items) ? hostReceipt!.items.filter((it) => it && String(it.summary || "").trim()) : [];
+                const reasonText = (receipt?.reason || "").trim();
+                const pendingApprovalObj = receipt?.pendingApproval ?? wf?.pendingApproval ?? null;
+                const pendingOpId = String(
+                  receipt?.pendingOperationId ||
+                    (pendingApprovalObj && typeof pendingApprovalObj.id === "string" ? pendingApprovalObj.id : "") ||
+                    ""
+                ).trim();
+                const canShowUndo = !isUndone && Boolean(onUndoLatestIntent) && canUndoReceipt(receipt);
+                const approvalState =
+                  pendingApprovalObj && typeof pendingApprovalObj.state === "string"
+                    ? pendingApprovalObj.state
+                    : "pending";
+                const isWaitingApproval =
+                  Boolean(pendingOpId) &&
+                  Boolean(onConfirmPendingIntent) &&
+                  approvalState === "pending" &&
+                  (receiptStatus === "awaiting_approval" ||
+                    receiptStatus === "awaiting_confirmation" ||
+                    receiptStatus === "waiting_user");
+                const showReason = Boolean(
+                  systemError ||
+                    (reasonText &&
+                      reasonText !== m.content.trim() &&
+                      ["failed", "blocked", "partial", "unknown", "cancelled"].includes(receiptStatus))
+                );
+                const hasModelText = m.content.trim().length > 0;
+                const showReceiptCard = Boolean(
+                  !hasModelText ||
+                    hostSummary ||
+                    hostItems.length > 0 ||
+                    showReason ||
+                    canShowUndo ||
+                    isWaitingApproval ||
+                    (receipt && receipt.mutated === true) ||
+                    (mutationStatus && mutationStatus !== "none") ||
+                    (goalCoverage && goalCoverage !== "unlisted") ||
+                    [
+                      "partial",
+                      "unknown",
+                      "cancelled",
+                      "blocked",
+                      "failed",
+                      "waiting_user",
+                      "awaiting_confirmation",
+                      "awaiting_approval",
+                      "undone",
+                    ].includes(receiptStatus)
+                );
+                if (!showReceiptCard) return null;
+                const isDanger = !isUndone && (receiptStatus === "failed" || receiptStatus === "blocked" || Boolean(systemError));
+                const isWarn = !isUndone && (receiptStatus === "partial" || receiptStatus === "unknown");
+                const isWait =
+                  !isUndone &&
+                  (receiptStatus === "waiting_user" ||
+                    receiptStatus === "awaiting_confirmation" ||
+                    receiptStatus === "awaiting_approval" ||
+                    receiptStatus === "needs_clarification");
+                const borderColor = isDanger
+                  ? "rgba(239, 68, 68, 0.34)"
+                  : isWarn
+                  ? "rgba(245, 158, 11, 0.38)"
+                  : isWait
+                  ? "rgba(56, 189, 248, 0.34)"
+                  : isUndone
+                  ? "rgba(148, 163, 184, 0.32)"
+                  : "rgba(34, 197, 94, 0.28)";
+                const bgColor = isDanger
+                  ? "rgba(239, 68, 68, 0.08)"
+                  : isWarn
+                  ? "rgba(245, 158, 11, 0.09)"
+                  : isWait
+                  ? "rgba(56, 189, 248, 0.08)"
+                  : isUndone
+                  ? "rgba(148, 163, 184, 0.08)"
+                  : "rgba(34, 197, 94, 0.06)";
+                const accentColor = isDanger
+                  ? "#f87171"
+                  : isWarn
+                  ? "var(--amber, #fbbf24)"
+                  : isWait
+                  ? "#38bdf8"
+                  : isUndone
+                  ? "#cbd5e1"
+                  : "#4ade80";
+                const mutLabel = mutationStatusLabel(mutationStatus);
+                const covLabel = goalCoverageLabel(goalCoverage);
+                return (
+                  <div
+                    data-testid="message-receipt-card"
+                    data-receipt-status={receiptStatus || "none"}
+                    style={{
+                      border: `1px solid ${borderColor}`,
+                      background: bgColor,
+                      borderRadius: 10,
+                      padding: "8px 10px",
+                      marginTop: hasModelText ? 8 : 0,
+                      display: "grid",
+                      gap: 6,
+                      fontSize: 12,
+                      lineHeight: 1.45,
+                      color: "var(--ink, #e5e7eb)",
+                    }}
+                  >
+                    <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                      <span style={{ fontSize: 10.5, fontWeight: 600, color: "var(--ink-3, #9ca3af)", letterSpacing: "0.02em" }}>
+                        系统回执
+                      </span>
+                      {receiptStatus && (
+                        <span
+                          data-testid="receipt-status-badge"
+                          style={{
+                            fontSize: 11,
+                            fontWeight: 600,
+                            color: accentColor,
+                            padding: "1px 7px",
+                            borderRadius: 999,
+                            border: `1px solid ${borderColor}`,
+                          }}
+                        >
+                          {statusLabel(receiptStatus, statusOpts)}
+                        </span>
+                      )}
+                      {mutLabel && (
+                        <span
+                          data-testid="receipt-mutation-badge"
+                          style={{
+                            fontSize: 10.5,
+                            padding: "1px 6px",
+                            borderRadius: 999,
+                            border: "1px solid rgba(255,255,255,0.14)",
+                            color: "var(--ink-2, #d1d5db)",
+                          }}
+                        >
+                          {mutLabel}
+                        </span>
+                      )}
+                      {covLabel && (
+                        <span
+                          data-testid="receipt-coverage-badge"
+                          style={{
+                            fontSize: 10.5,
+                            padding: "1px 6px",
+                            borderRadius: 999,
+                            border: "1px solid rgba(255,255,255,0.14)",
+                            color: "var(--ink-3, #9ca3af)",
+                          }}
+                        >
+                          {covLabel}
+                        </span>
+                      )}
+                    </div>
+                    {hostSummary && (
+                      <div data-testid="receipt-host-summary" style={{ color: "var(--ink-2, #d1d5db)", fontSize: 11.5 }}>
+                        {hostSummary}
+                      </div>
+                    )}
+                    {hostItems.length > 0 && (
+                      <ul style={{ margin: 0, paddingLeft: 16, fontSize: 11.5, color: "var(--ink-2, #d1d5db)", display: "grid", gap: 2 }}>
+                        {hostItems.map((it, itemIdx) => (
+                          <li key={it.callId || itemIdx}>
+                            {it.tool ? <span className="mono" style={{ opacity: 0.8 }}>{it.tool}: </span> : null}
+                            {it.summary}
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                    {showReason && (
+                      <div data-testid="receipt-reason" style={{ color: isDanger ? "#fca5a5" : "var(--ink-2, #d1d5db)", fontSize: 11.5 }}>
+                        {systemError || reasonText}
+                      </div>
+                    )}
+                    {(canShowUndo || isWaitingApproval) && (
+                      <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", paddingTop: 2 }}>
+                        {isWaitingApproval && (
+                          <>
+                            <button
+                              type="button"
+                              data-testid="receipt-btn-approve"
+                              onClick={() => onConfirmPendingIntent?.(pendingOpId, "confirm", [])}
+                              style={{
+                                display: "inline-flex",
+                                alignItems: "center",
+                                gap: 4,
+                                padding: "3px 9px",
+                                borderRadius: 6,
+                                border: "1px solid rgba(56, 189, 248, 0.5)",
+                                background: "rgba(56, 189, 248, 0.2)",
+                                color: "#e0f2fe",
+                                fontSize: 11,
+                                fontWeight: 600,
+                                cursor: "pointer",
+                              }}
+                            >
+                              <Check size={11} /> 批准执行
+                            </button>
+                            <button
+                              type="button"
+                              data-testid="receipt-btn-reject"
+                              onClick={() => onConfirmPendingIntent?.(pendingOpId, "cancel", [])}
+                              style={{
+                                display: "inline-flex",
+                                alignItems: "center",
+                                gap: 4,
+                                padding: "3px 9px",
+                                borderRadius: 6,
+                                border: "1px solid rgba(255, 255, 255, 0.14)",
+                                background: "transparent",
+                                color: "var(--ink-3, #9ca3af)",
+                                fontSize: 11,
+                                fontWeight: 500,
+                                cursor: "pointer",
+                              }}
+                            >
+                              取消
+                            </button>
+                          </>
+                        )}
+                        {canShowUndo && receipt && (
+                          <button
+                            type="button"
+                            data-testid="receipt-btn-undo"
+                            onClick={() => onUndoLatestIntent?.(receipt)}
+                            style={{
+                              display: "inline-flex",
+                              alignItems: "center",
+                              gap: 4,
+                              padding: "3px 9px",
+                              borderRadius: 6,
+                              border: "1px solid rgba(255, 255, 255, 0.18)",
+                              background: "rgba(255, 255, 255, 0.07)",
+                              color: "var(--ink, #e5e7eb)",
+                              fontSize: 11,
+                              fontWeight: 500,
+                              cursor: "pointer",
+                            }}
+                          >
+                            <RotateCcw size={11} /> 一键撤回
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
 
               {m.meta?.decision && (
                 <DecisionCard
@@ -2056,7 +2524,7 @@ export const ChatPane: React.FC<Props> = ({
                 />
               )}
 
-              {(m.id.startsWith("err_") || m.content.startsWith("执行出错")) &&
+              {(m.id.startsWith("err_") || m.content.startsWith("执行出错") || Boolean(m.meta?.systemError)) &&
                 !sending && (() => {
                   const prevUser = prevUserByIdx[idx];
                   return (
@@ -2190,7 +2658,14 @@ export const ChatPane: React.FC<Props> = ({
               <div className="ag-msg-footer">
                 <div className="ag-msg-footer-left">
                   {m.meta?.workflow?.status && (
-                    <span className="ag-tel-item" title={m.meta.workflow.runId}>{statusLabel(m.meta.workflow.status)}</span>
+                    <span className="ag-tel-item" title={m.meta.workflow.runId}>
+                      {statusLabel(m.meta.workflow.status, {
+                        goalCoverage: m.meta.operationReceipt?.goalCoverage ?? m.meta.workflow.goalCoverage,
+                        mutationStatus: m.meta.operationReceipt?.mutationStatus ?? m.meta.workflow.mutationStatus,
+                        mutated: m.meta.operationReceipt?.mutated ?? m.meta.workflow.mutated,
+                        allGoalsVerified: m.meta.operationReceipt?.allGoalsVerified ?? m.meta.workflow.allGoalsVerified,
+                      })}
+                    </span>
                   )}
                   {m.meta?.metrics || m.meta?.workflow?.metrics ? (
                     <MessageTelemetryBar metrics={m.meta.metrics ?? m.meta.workflow!.metrics!} rulesApplied={m.meta.rulesApplied} />
@@ -2206,17 +2681,19 @@ export const ChatPane: React.FC<Props> = ({
                   >
                     {copiedDiagId === m.id ? <Check size={12} color="var(--green)" /> : <Activity size={12} />}
                   </button>
-                  <button
-                    className="btn btn-ghost btn-icon sm"
-                    title="复制回复"
-                    onClick={() => {
-                      navigator.clipboard?.writeText(m.content).catch(() => {});
-                      setCopiedMsgId(m.id);
-                      setTimeout(() => setCopiedMsgId(""), 1300);
-                    }}
-                  >
-                    {copiedMsgId === m.id ? <Check size={12} color="var(--green)" /> : <Copy size={12} />}
-                  </button>
+                  {m.content.trim().length > 0 && (
+                    <button
+                      className="btn btn-ghost btn-icon sm"
+                      title="复制回复"
+                      onClick={() => {
+                        navigator.clipboard?.writeText(m.content).catch(() => {});
+                        setCopiedMsgId(m.id);
+                        setTimeout(() => setCopiedMsgId(""), 1300);
+                      }}
+                    >
+                      {copiedMsgId === m.id ? <Check size={12} color="var(--green)" /> : <Copy size={12} />}
+                    </button>
+                  )}
                   {(() => {
                     const prevUser = prevUserByIdx[idx];
                     if (!prevUser) return null;

@@ -202,42 +202,80 @@ class TestVoiceAdapterIntentIntegration(unittest.TestCase):
         return adapter
 
     def test_local_view_fast_path_attaches_execute_local_preview(self) -> None:
+        # Batch 4 (N16): voice dispatches verbatim through unified async_job without local shortcut;
+        # unit-level resolve_intent helper retains execute_local_preview for explicit UI actions.
         adapter = self._make_adapter(policy="copilot_auto")
-        res = asyncio.run(adapter._tool_dispatch({"instruction": "切到正视图"}, caller="voice"))
+        adapter._create_auto_checkpoint = AsyncMock(return_value="cp_test")  # type: ignore[method-assign]
+
+        async def _run() -> dict[str, Any]:
+            res = await adapter._tool_dispatch({"instruction": "切到正视图"}, caller="voice")
+            for task in list(adapter._job_tasks.values()):
+                await task
+            return res
+
+        res = asyncio.run(_run())
         self.assertTrue(res.get("ok"))
-        self.assertEqual(res.get("mode"), "sync")
-        self.assertNotIn("jobId", res)
-        adapter.orchestrator.run_turn.assert_not_awaited()
+        self.assertEqual(res.get("mode"), "async_job")
+        adapter.orchestrator.run_turn.assert_awaited_once()
         ir = resolve_intent("切到正视图", is_local_ui_action=True)
         self.assertEqual(ir["strategy"], "execute_local_preview")
 
     def test_copilot_auto_gates_when_m4_must_preserve_conflicts(self) -> None:
+        # Batch 4 (N02/N04): pre-model voice resolve_intent() gating removed; verbatim text routes
+        # as agent_direct while typed authz enforces lockedObjects protection before write.
+        from gas.agent.runtime.authz import authorize_operation
+
         adapter = self._make_adapter(
             policy="copilot_auto",
             must_preserve=["主城堡"],
         )
-        res = asyncio.run(
-            adapter._tool_dispatch({"instruction": "把主城堡拆掉重建成木屋"}, caller="voice")
+        adapter._create_auto_checkpoint = AsyncMock(return_value="cp_test")  # type: ignore[method-assign]
+
+        async def _run() -> dict[str, Any]:
+            res = await adapter._tool_dispatch({"instruction": "把主城堡拆掉重建成木屋"}, caller="voice")
+            for task in list(adapter._job_tasks.values()):
+                await task
+            return res
+
+        res = asyncio.run(_run())
+        self.assertEqual(res.get("mode"), "async_job")
+        ir = (res.get("data") or {}).get("intentResolution")
+        self.assertEqual(ir["strategy"], "agent_direct")
+        verdict = authorize_operation(
+            {"mode": "agent", "lockedObjects": ["主城堡"], "context_ok": lambda: True},
+            "scene.patch",
+            {"changes": [{"id": "主城堡"}]},
         )
-        self.assertEqual(res.get("mode"), "awaiting_approval")
-        data = res.get("data") or {}
-        self.assertIn("approval", data)
-        ir = data.get("intentResolution")
-        self.assertIsInstance(ir, dict)
-        self.assertEqual(ir["strategy"], "confirm_constraint_conflict")
-        self.assertIn("主城堡", res.get("spokenSummary", ""))
+        self.assertFalse(verdict["allowed"])
+        self.assertEqual(verdict["code"], "locked")
 
     def test_copilot_auto_gates_when_map_locked_object_conflicts(self) -> None:
+        # Batch 4 (N02/N04): pre-model voice resolve_intent() gating removed; typed authz enforces lock.
+        from gas.agent.runtime.authz import authorize_operation
+
         adapter = self._make_adapter(
             policy="copilot_auto",
             locked_objects={"obj_1": {"name": "湖畔灯塔", "objectId": "obj_1"}},
         )
-        res = asyncio.run(
-            adapter._tool_dispatch({"instruction": "删除湖畔灯塔"}, caller="voice")
-        )
-        self.assertEqual(res.get("mode"), "awaiting_approval")
+        adapter._create_auto_checkpoint = AsyncMock(return_value="cp_test")  # type: ignore[method-assign]
+
+        async def _run() -> dict[str, Any]:
+            res = await adapter._tool_dispatch({"instruction": "删除湖畔灯塔"}, caller="voice")
+            for task in list(adapter._job_tasks.values()):
+                await task
+            return res
+
+        res = asyncio.run(_run())
+        self.assertEqual(res.get("mode"), "async_job")
         ir = (res.get("data") or {}).get("intentResolution")
-        self.assertEqual(ir["strategy"], "confirm_constraint_conflict")
+        self.assertEqual(ir["strategy"], "agent_direct")
+        verdict = authorize_operation(
+            {"mode": "agent", "lockedObjects": ["obj_1"], "context_ok": lambda: True},
+            "scene.patch",
+            {"changes": [{"id": "obj_1"}]},
+        )
+        self.assertFalse(verdict["allowed"])
+        self.assertEqual(verdict["code"], "locked")
 
     def test_creative_open_prompt_launches_directly_with_assumption_in_copilot_auto(self) -> None:
         adapter = self._make_adapter(policy="copilot_auto")
@@ -261,7 +299,8 @@ class TestVoiceAdapterIntentIntegration(unittest.TestCase):
         self.assertEqual(res.get("mode"), "async_job")
         ir = (res.get("data") or {}).get("intentResolution")
         self.assertIsInstance(ir, dict)
-        self.assertEqual(ir["strategy"], "execute_preview_with_assumption")
+        # Batch 4: voice no longer rewrites prompt strategy pre-model; passes verbatim as agent_direct.
+        self.assertEqual(ir["strategy"], "agent_direct")
 
 
 class TestAppIntentResolveRoute(unittest.TestCase):

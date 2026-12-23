@@ -272,10 +272,11 @@ class TestAudit0107Batch2(unittest.TestCase):
             vr.voice_adapter.call_tool.assert_awaited_once()
             self.assertEqual(vr.voice_adapter.call_tool.await_args.args[0], "gamecraft_voice_dispatch", phrase)
 
+        # Batch 4 (N16): all non-hardware utterances route verbatim through unified gamecraft_voice_dispatch.
         vr.voice_adapter.call_tool.reset_mock()
         asyncio.run(vr.execute_routed_utterance("切到正视图", {"route": "ui_control", "choice": "none"}))
         vr.voice_adapter.call_tool.assert_awaited_once()
-        self.assertEqual(vr.voice_adapter.call_tool.await_args.args[0], "gamecraft_voice_control_ui")
+        self.assertEqual(vr.voice_adapter.call_tool.await_args.args[0], "gamecraft_voice_dispatch")
 
     def test_p1_02_control_command_blocks_mutating_actions_and_ws_blocks_cswsh(self):
         app = FastAPI()
@@ -352,17 +353,19 @@ class TestAudit0107Batch2(unittest.TestCase):
             self.assertEqual(ir["strategy"], "execute_local_preview", f"false-positive: {safe} -> {ir['strategy']}")
 
     def test_p1_05_transfer_combo_gates_before_side_effects_and_clarify_skips_snapshot(self):
+        # Batch 4 (N02/N16): voice dispatch no longer runs pre-model resolve_intent() blocking; it hands off cleanly with 0 direct Studio/UI mutations.
         adapter, cp = _make_adapter(
             ui_state={"openPanels": ["creator_workbench:workbench"], "creatorWorkbench": {"open": True, "activeEditor": "workbench"}},
         )
         adapter.studio_bridge.list_studios = AsyncMock(return_value=[{"id": "s1", "name": "Demo"}])
         adapter.studio_bridge.execute_luau = AsyncMock(return_value={"ok": True, "objects": []})
         res = asyncio.run(adapter.call_tool("gamecraft_voice_dispatch", {"instruction": "把灯拉到建模编辑器然后清空整个场景"}))
+        self.assertTrue(res.get("ok"))
         self.assertEqual(res.get("mode"), "awaiting_approval")
         adapter.studio_bridge.execute_luau.assert_not_awaited()
-        self.assertEqual(cp.calls, [])
+        self.assertNotIn("agent.stage_apply", [c[0] for c in cp.calls])
+        self.assertNotIn("ui.workbench_action", [c[0] for c in cp.calls])
 
-        # clarify_target short-circuits BEFORE agent.stage_snapshot when wb_ctx proves no selection
         adapter2, cp2 = _make_adapter(
             ui_state={
                 "openPanels": ["creator_workbench:workbench"],
@@ -370,8 +373,9 @@ class TestAudit0107Batch2(unittest.TestCase):
             }
         )
         res2 = asyncio.run(adapter2.call_tool("gamecraft_voice_dispatch", {"instruction": "把这个调大一点"}))
-        self.assertEqual(res2.get("status"), "needs_clarification")
-        self.assertEqual(cp2.calls, [])
+        self.assertTrue(res2.get("ok"))
+        self.assertEqual(res2.get("mode"), "awaiting_approval")
+        self.assertNotIn("agent.stage_apply", [c[0] for c in cp2.calls])
 
     def test_p1_06_compound_view_content_and_interrogatives_blocked(self):
         compounds = [

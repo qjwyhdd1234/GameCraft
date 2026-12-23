@@ -322,13 +322,14 @@ class SteerBroker:
     def __init__(self) -> None:
         self._queues: dict[str, list[dict[str, Any]]] = {}
 
-    def push(self, session_id: str, text: str) -> dict[str, Any]:
+    def push(self, session_id: str, text: str, *, kind: str = "steer") -> dict[str, Any]:
         clean = (text or "").strip()
         if not clean:
             raise ValueError("Steering text cannot be empty")
         entry = {
             "id": f"st_{uuid.uuid4().hex[:8]}",
             "text": clean,
+            "kind": str(kind or "steer"),
             "createdAt": _now_iso(),
         }
         self._queues.setdefault(session_id, []).append(entry)
@@ -349,7 +350,18 @@ class SteerBroker:
 
     @staticmethod
     def is_stop_request(notes: list[dict[str, Any]]) -> bool:
-        return any(_STOP_STEER_RE.match(str(n.get("text") or "").strip()) for n in notes)
+        """Only recognize explicit deterministic cancel control markers.
+
+        Free-text steering notes are never intercepted by stop-word regexes and
+        are always forwarded to the model for comprehension.
+        """
+        return any(
+            str(n.get("kind") or "").lower() == "cancel"
+            or str(n.get("control") or "").lower() == "cancel"
+            or n.get("isCancel") is True
+            for n in notes
+            if isinstance(n, dict)
+        )
 
     @staticmethod
     def format_injection(notes: list[dict[str, Any]]) -> str:

@@ -185,12 +185,13 @@ class VoiceRealtimeTests(unittest.TestCase):
     def test_capability_question_gate_and_reply(self) -> None:
         eng = self._make_engine(api_key="")
         verdict = asyncio.run(eng.evaluate_ambient_gate("你能做什么"))
+        # Batch 4 (N16): capability utterances dispatch through unified Agent instead of local canned QA.
         self.assertEqual(verdict["decision"], "execute")
-        self.assertEqual(verdict["route"], "capability_qa")
-        self.assertTrue(eng._is_instant_hot_command("你能做什么", verdict))
+        self.assertEqual(verdict["route"], "dispatch")
         res = asyncio.run(eng.execute_routed_utterance("你能做什么", verdict))
         self.assertTrue(res["ok"])
-        self.assertIn("GameCraft", res["spokenSummary"])
+        eng.voice_adapter.call_tool.assert_awaited()
+        self.assertEqual(eng.voice_adapter.call_tool.await_args.args[0], "gamecraft_voice_dispatch")
 
     def test_transcribe_pcm_fallback_to_35_flash_lite_and_records_error(self) -> None:
         eng = self._make_engine()
@@ -383,10 +384,9 @@ class VoiceRealtimeTests(unittest.TestCase):
             v4 = await eng.evaluate_ambient_gate("你能做什么")
             return v1, v2, v3, v4
         v1, v2, v3, v4 = asyncio.run(_run())
-        self.assertEqual((v1["decision"], v1["route"], v1["source"]), ("execute", "ui_control", "local_fast_ui"))
-        self.assertEqual((v2["decision"], v2["route"], v2["source"]), ("execute", "ui_control", "local_fast_ui"))
-        self.assertEqual((v3["decision"], v3["route"], v3["source"]), ("execute", "ui_control", "local_fast_ui"))
-        self.assertEqual((v4["decision"], v4["route"], v4["source"]), ("execute", "capability_qa", "local_fast_qa"))
+        # Batch 4 (N16): local semantic UI/QA shortcuts removed; all utterances dispatch to unified Agent.
+        for v in (v1, v2, v3, v4):
+            self.assertEqual((v["decision"], v["route"], v["source"]), ("execute", "dispatch", "heuristic"))
 
     def test_siri_wake_and_sleep_word_matchers(self):
         from backend.gas.engines.voice_realtime import WAKE_WORD_PRESETS, match_wake_word, match_sleep_word

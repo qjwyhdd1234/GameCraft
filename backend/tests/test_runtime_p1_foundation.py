@@ -1,7 +1,8 @@
-"""Permanent regression tests for the six GameCraft runtime P1 fixes and NEXT.md acceptance cases."""
+"""Permanent regression tests for GameCraft runtime P1 fixes, PLAN.md core contracts, R01-R19 and N01-N20."""
 
 from __future__ import annotations
 
+import ast
 import json
 import os
 import tempfile
@@ -16,8 +17,11 @@ from PIL import Image
 from backend.tests.test_ai_native_phase2_voice_playtest import _OfflineBridge
 from gas.agent.models import OpenAICompatAdapter
 from gas.agent.orchestrator import AgentOrchestrator
-from gas.agent.runtime import intake, tools
+from gas.agent.rules import RulesStore
+from gas.agent.runtime import authz, intake, tools, transactions
+from gas.agent.runtime.contracts import Decision, digest
 from gas.agent.runtime.providers import Provider
+from gas.agent.workflow import SteerBroker
 from gas.app import create_app
 from gas.config import ConfigStore, get_local_auth_token
 from gas.db import StudioDB
@@ -32,12 +36,18 @@ def _make_png(path: Path, color: tuple[int, int, int]) -> Path:
     return path
 
 
-def _decision_finish(text: str) -> dict:
-    return {"kind": "finish", "message": text}
+def _decision_finish(text: str, *, outcome: str = "") -> dict:
+    d: dict = {"kind": "finish", "message": text}
+    if outcome:
+        d["outcome"] = outcome
+    return d
 
 
-def _decision_clarify(text: str) -> dict:
-    return {"kind": "clarify", "message": text}
+def _decision_clarify(text: str, *, task_id: str = "") -> dict:
+    d: dict = {"kind": "clarify", "message": text}
+    if task_id:
+        d["taskId"] = task_id
+    return d
 
 
 def _decision_create(
@@ -46,14 +56,21 @@ def _decision_create(
     *,
     message: str = "模型原话：记录已写入，下一步可校对。",
     final: bool = True,
+    goals: list[dict] | None = None,
+    goal_id: str = "",
 ) -> dict:
-    return {
+    d: dict = {
         "kind": "call",
         "tool": "project.create",
         "args": {"path": path, "content": content},
         "message": message,
         "final": final,
     }
+    if goals is not None:
+        d["goals"] = goals
+    if goal_id:
+        d["goalId"] = goal_id
+    return d
 
 
 class RuntimeP1FoundationTest(unittest.IsolatedAsyncioTestCase):
@@ -123,7 +140,20 @@ class RuntimeP1FoundationTest(unittest.IsolatedAsyncioTestCase):
         return pid_b, sid_b
 
     # ------------------------------------------------------------------
-    # P1-1: Reply preservation, host receipt separation, partial, replay/undo
+    # Architectural guard: authz.py never accepts natural language text
+    # ------------------------------------------------------------------
+
+    def test_authz_module_does_not_accept_natural_language_parameters(self) -> None:
+        authz_path = Path(authz.__file__).resolve()
+        tree = ast.parse(authz_path.read_text(encoding="utf-8"))
+        forbidden = {"user_text", "prompt", "assistant_text", "instruction"}
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                arg_names = {a.arg for a in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs)}
+                self.assertEqual(arg_names & forbidden, set(), f"forbidden param in {node.name}")
+
+    # ------------------------------------------------------------------
+    # P1-1 / R17 / N08: Reply preservation, empty reply, receipt separation, partial, replay/undo
     # ------------------------------------------------------------------
 
     async def test_p1_1_final_preserves_model_message_and_separates_host_receipt(self) -> None:
@@ -145,11 +175,31 @@ class RuntimeP1FoundationTest(unittest.IsolatedAsyncioTestCase):
         receipt = res["operationReceipt"]
         host_receipt = res["workflow"]["hostReceipt"]
         self.assertEqual(receipt["status"], "committed")
+        self.assertEqual(receipt["mutationStatus"], "verified")
+        self.assertEqual(receipt["goalCoverage"], "unlisted")
+        self.assertTrue(receipt["undoable"])
         self.assertIn("notes.txt", receipt["hostSummary"])
         self.assertIsNotNone(host_receipt)
         self.assertIn("notes.txt", host_receipt["summary"])
         self.assertEqual(host_receipt["items"][0]["tool"], "project.create")
         self.assertEqual((self.root / "notes.txt").read_text(encoding="utf-8"), "model-710")
+
+    async def test_r17_no_msg_keeps_reply_empty_and_reports_host_receipt(self) -> None:
+        self._script_provider([_decision_create("a.txt", "A", message="", final=True)])
+        res = await self.agent.run_turn(
+            session_id=self.sid,
+            user_text="请创建 a.txt 文件",
+            mode="agent",
+            allow_studio=False,
+            request_id="rq_r17_no_msg",
+        )
+        self.assertEqual(res["status"], "completed")
+        self.assertTrue(res["mutated"])
+        self.assertEqual(res["reply"], "")
+        self.assertEqual(res["assistantMessage"]["content"], "")
+        self.assertIn("a.txt", res["operationReceipt"]["hostSummary"])
+        self.assertTrue(res["operationReceipt"]["undoable"])
+        self.assertEqual((self.root / "a.txt").read_text(encoding="utf-8"), "A")
 
     async def test_p1_1_partial_write_sets_partial_and_gate_false(self) -> None:
         (self.root / "taken.txt").write_text("existing", encoding="utf-8")
@@ -171,10 +221,101 @@ class RuntimeP1FoundationTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(res["ok"])
         self.assertFalse(res["workflow"]["gate"]["passed"])
         self.assertTrue(res["mutated"])
+        self.assertEqual(res["operationReceipt"]["mutationStatus"], "partial")
+        self.assertTrue(res["operationReceipt"]["undoable"])
+        self.assertTrue(res["operationReceipt"]["undoToken"])
         self.assertTrue((self.root / "first.txt").exists())
         self.assertEqual((self.root / "taken.txt").read_text(encoding="utf-8"), "existing")
         self.assertIn("first.txt", res["reply"])
         self.assertIn("first.txt", res["operationReceipt"]["hostSummary"])
+
+    async def test_r05_r06_missing_goal_final_and_finish_are_symmetric(self) -> None:
+        goals = [
+            {"id": "g1", "target": "a.txt", "effect": "create"},
+            {"id": "g2", "target": "b.txt", "effect": "create"},
+        ]
+        # R05: final=True missing b.txt
+        self._script_provider(
+            [_decision_create("a.txt", "A", message="应该不能报完成", final=True, goals=goals, goal_id="g1")]
+        )
+        res_final = await self.agent.run_turn(
+            session_id=self.sid,
+            user_text="请创建 a.txt 和 b.txt，内容为 A",
+            mode="agent",
+            allow_studio=False,
+            request_id="rq_r05_final",
+        )
+        self.assertEqual(res_final["status"], "partial")
+        self.assertEqual(res_final["operationReceipt"]["goalCoverage"], "incomplete")
+        self.assertFalse(res_final["workflow"]["gate"]["passed"])
+        self.assertTrue(res_final["operationReceipt"]["undoable"])
+        self.assertTrue((self.root / "a.txt").exists())
+        self.assertFalse((self.root / "b.txt").exists())
+
+        # Undo so clean slate, then R06: finish missing b.txt
+        await self.agent.undo_turn(self.pid, self.sid, res_final["operationReceipt"]["undoToken"])
+        self._script_provider(
+            [
+                _decision_create("a.txt", "A", message="写 A", final=False, goals=goals, goal_id="g1"),
+                _decision_finish("已完成 A，但还没写 B。"),
+            ]
+        )
+        res_finish = await self.agent.run_turn(
+            session_id=self.sid,
+            user_text="请创建 a.txt 和 b.txt，内容为 A",
+            mode="agent",
+            allow_studio=False,
+            request_id="rq_r06_finish",
+        )
+        self.assertEqual(res_finish["status"], res_final["status"])
+        self.assertEqual(res_finish["operationReceipt"]["goalCoverage"], res_final["operationReceipt"]["goalCoverage"])
+        self.assertEqual(res_finish["workflow"]["gate"]["passed"], res_final["workflow"]["gate"]["passed"])
+        self.assertTrue(res_finish["operationReceipt"]["undoable"])
+
+    async def test_r08_r09_late_fail_final_and_finish_are_symmetric(self) -> None:
+        (self.root / "b.txt").write_text("existing-b", encoding="utf-8")
+        # R08: a.txt ok, b.txt fail, c.txt ok with final=True -> partial
+        self._script_provider(
+            [
+                _decision_create("a.txt", "A", final=False),
+                _decision_create("b.txt", "B", final=False),
+                _decision_create("c.txt", "C", message="条件式成功文案", final=True),
+            ]
+        )
+        res_final = await self.agent.run_turn(
+            session_id=self.sid,
+            user_text="请创建 a.txt、b.txt 和 c.txt",
+            mode="agent",
+            allow_studio=False,
+            request_id="rq_r08_final",
+        )
+        self.assertEqual(res_final["status"], "partial")
+        self.assertEqual(res_final["operationReceipt"]["mutationStatus"], "partial")
+        self.assertFalse(res_final["workflow"]["gate"]["passed"])
+        self.assertTrue(res_final["operationReceipt"]["undoable"])
+        self.assertNotEqual(res_final["reply"], "条件式成功文案")
+        self.assertEqual((self.root / "b.txt").read_text(encoding="utf-8"), "existing-b")
+
+        # Undo A and C, then R09: finish preserves model explanation
+        await self.agent.undo_turn(self.pid, self.sid, res_final["operationReceipt"]["undoToken"])
+        self._script_provider(
+            [
+                _decision_create("a.txt", "A", final=False),
+                _decision_create("b.txt", "B", final=False),
+                _decision_create("c.txt", "C", final=False),
+                _decision_finish("A 和 C 已创建，B 因文件已存在未覆盖。"),
+            ]
+        )
+        res_finish = await self.agent.run_turn(
+            session_id=self.sid,
+            user_text="请创建 a.txt、b.txt 和 c.txt",
+            mode="agent",
+            allow_studio=False,
+            request_id="rq_r09_finish",
+        )
+        self.assertEqual(res_finish["status"], "partial")
+        self.assertEqual(res_finish["reply"], "A 和 C 已创建，B 因文件已存在未覆盖。")
+        self.assertFalse(res_finish["workflow"]["gate"]["passed"])
 
     async def test_p1_1_replay_idempotent_and_undo_does_not_revive(self) -> None:
         self._script_provider(
@@ -252,154 +393,92 @@ class RuntimeP1FoundationTest(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(self.prompts[-1][0]["readOnly"])
 
     # ------------------------------------------------------------------
-    # P1-3: Cross-turn confirmation, bare confirm rejection, cancel, project switch, retry
+    # P1-3 / R03 / R10 / R12 / R19 / N05 / N09 / N10 / N11 / N17: Durable tasks & approvals
     # ------------------------------------------------------------------
 
-    async def test_p1_3_cross_turn_confirm_consumes_once_and_blocks_bare_confirm(self) -> None:
+    async def test_r03_r19_write_then_clarify_undoable_and_colloquial_resume(self) -> None:
+        goals = [
+            {"id": "g1", "target": "a.txt", "effect": "create"},
+            {"id": "g2", "target": "b.txt", "effect": "create"},
+        ]
         self._script_provider(
             [
-                _decision_clarify("我将创建 test.txt，确认执行吗？"),
-                _decision_create("test.txt", "confirmed-710", message="模型原话：已创建 test.txt。", final=True),
-                _decision_create("second.txt", "should-not-write", message="不应该写入", final=True),
+                _decision_create("a.txt", "A", final=False, goals=goals, goal_id="g1"),
+                _decision_clarify("已创建 a.txt，b.txt 要写入什么内容？"),
+                _decision_create("b.txt", "蓝色", message="已按你的补充创建 b.txt。", final=True, goal_id="g2"),
             ]
         )
         r1 = await self.agent.run_turn(
             session_id=self.sid,
-            user_text="创建 test.txt 文件",
+            user_text="创建 a.txt 和 b.txt",
             mode="agent",
             allow_studio=False,
-            request_id="rq_p1_3_t1",
+            request_id="rq_r19_t1",
         )
         self.assertEqual(r1["status"], "waiting_user")
         self.assertTrue(r1["ok"])
         self.assertFalse(r1["workflow"]["gate"]["passed"])
-        self.assertEqual(r1["workflow"]["gate"]["required"], "user_confirmation")
+        self.assertTrue(r1["mutated"])
+        self.assertTrue(r1["operationReceipt"]["undoable"])
+        self.assertTrue(r1["operationReceipt"]["undoToken"])
         self.assertEqual(r1["operationReceipt"]["status"], "awaiting_confirmation")
-        self.assertFalse((self.root / "test.txt").exists())
-        pending = self.agent.journal.get_active_pending_plan(self.sid, self.pid)
-        self.assertIsNotNone(pending)
-        self.assertEqual(pending["originalText"], "创建 test.txt 文件")
+        self.assertTrue((self.root / "a.txt").exists())
+        self.assertFalse((self.root / "b.txt").exists())
 
+        task = self.agent.journal.get_active_task(self.sid, self.pid)
+        self.assertIsNotNone(task)
+        self.assertIn("b.txt", task["openQuestion"])
+
+        # Turn 2 uses colloquial parameter reply "蓝色" (no magic keyword "确认")
         r2_opts = dict(
             session_id=self.sid,
-            user_text="确认，就按你说的做",
+            user_text="蓝色",
             mode="agent",
             allow_studio=False,
-            request_id="rq_p1_3_t2",
+            request_id="rq_r19_t2",
         )
         r2 = await self.agent.run_turn(**r2_opts)
         self.assertEqual(r2["status"], "completed")
+        self.assertEqual(r2["operationReceipt"]["goalCoverage"], "satisfied")
         self.assertTrue(r2["workflow"]["gate"]["passed"])
-        self.assertEqual(r2["reply"], "模型原话：已创建 test.txt。")
-        self.assertEqual((self.root / "test.txt").read_text(encoding="utf-8"), "confirmed-710")
-        self.assertIsNone(self.agent.journal.get_active_pending_plan(self.sid, self.pid))
-        self.assertIn("pendingPlan", self.prompts[1][0])
+        self.assertEqual((self.root / "a.txt").read_text(encoding="utf-8"), "A")
+        self.assertEqual((self.root / "b.txt").read_text(encoding="utf-8"), "蓝色")
+        self.assertIn("task", self.prompts[2][0])
 
-        # Replaying confirmation with same request_id returns same receipt without rewriting
+        # Replay keeps same receipt without rewriting
         r2_replay = await self.agent.run_turn(**r2_opts)
         self.assertEqual(r2_replay["runId"], r2["runId"])
         self.assertEqual(r2_replay["operationReceipt"], r2["operationReceipt"])
-        self.assertEqual(len(self.prompts), 2)
+        self.assertEqual(len(self.prompts), 3)
 
-        # Bare confirmation after consumption must be rejected with zero new writes
-        r3 = await self.agent.run_turn(
-            session_id=self.sid,
-            user_text="确认",
-            mode="agent",
-            allow_studio=False,
-            request_id="rq_p1_3_t3",
-        )
-        self.assertEqual(r3["status"], "blocked")
-        self.assertFalse(r3["mutated"])
-        self.assertFalse(r3["workflow"]["gate"]["passed"])
-        self.assertFalse((self.root / "second.txt").exists())
-
-    async def test_p1_3_cross_turn_confirm_blocks_out_of_scope_file(self) -> None:
+    async def test_n17_undo_works_during_waiting_user_with_committed_write(self) -> None:
         self._script_provider(
             [
-                _decision_clarify("确认创建 scoped.txt 吗？"),
-                _decision_create("other.txt", "out-of-scope", message="越界写入", final=True),
+                _decision_create("a.txt", "A", final=False),
+                _decision_clarify("接下来 b.txt 要写什么？"),
             ]
         )
         r1 = await self.agent.run_turn(
             session_id=self.sid,
-            user_text="创建 scoped.txt 文件",
+            user_text="创建 a.txt 和 b.txt",
             mode="agent",
             allow_studio=False,
-            request_id="rq_p1_3_scope1",
+            request_id="rq_n17_wait",
         )
         self.assertEqual(r1["status"], "waiting_user")
-        r2 = await self.agent.run_turn(
-            session_id=self.sid,
-            user_text="确认，就按你说的做",
-            mode="agent",
-            allow_studio=False,
-            request_id="rq_p1_3_scope2",
-        )
-        self.assertEqual(r2["status"], "blocked")
-        self.assertFalse(r2["mutated"])
-        self.assertFalse((self.root / "other.txt").exists())
-        self.assertFalse((self.root / "scoped.txt").exists())
+        self.assertTrue(r1["operationReceipt"]["undoable"])
+        tok = r1["operationReceipt"]["undoToken"]
+        self.assertTrue((self.root / "a.txt").exists())
 
-    async def test_p1_3_bare_confirm_without_pending_plan_rejected(self) -> None:
-        self._script_provider([_decision_create("rogue.txt", "nope", final=True)])
-        res = await self.agent.run_turn(
-            session_id=self.sid,
-            user_text="确认",
-            mode="agent",
-            allow_studio=False,
-            request_id="rq_p1_3_bare_none",
-        )
-        self.assertEqual(res["status"], "blocked")
-        self.assertFalse(res["mutated"])
-        self.assertFalse(res["workflow"]["gate"]["passed"])
-        self.assertFalse((self.root / "rogue.txt").exists())
+        undone = await self.agent.undo_turn(self.pid, self.sid, tok)
+        self.assertTrue(undone["ok"])
+        self.assertFalse((self.root / "a.txt").exists())
 
-    async def test_p1_3_cancel_clears_pending_plan_and_blocks_later_confirm(self) -> None:
-        self._script_provider(
-            [
-                _decision_clarify("确认创建 cancel_me.txt 吗？"),
-                _decision_finish("好的，已取消，不创建任何文件。"),
-                _decision_create("cancel_me.txt", "nope", final=True),
-            ]
-        )
-        r1 = await self.agent.run_turn(
-            session_id=self.sid,
-            user_text="创建 cancel_me.txt 文件",
-            mode="agent",
-            allow_studio=False,
-            request_id="rq_p1_3_c1",
-        )
-        self.assertEqual(r1["status"], "waiting_user")
-        self.assertIsNotNone(self.agent.journal.get_active_pending_plan(self.sid, self.pid))
-
-        r2 = await self.agent.run_turn(
-            session_id=self.sid,
-            user_text="算了取消",
-            mode="agent",
-            allow_studio=False,
-            request_id="rq_p1_3_c2",
-        )
-        self.assertFalse(r2["mutated"])
-        self.assertIsNone(self.agent.journal.get_active_pending_plan(self.sid, self.pid))
-        self.assertFalse((self.root / "cancel_me.txt").exists())
-
-        r3 = await self.agent.run_turn(
-            session_id=self.sid,
-            user_text="确认",
-            mode="agent",
-            allow_studio=False,
-            request_id="rq_p1_3_c3",
-        )
-        self.assertEqual(r3["status"], "blocked")
-        self.assertFalse(r3["mutated"])
-        self.assertFalse((self.root / "cancel_me.txt").exists())
-
-    async def test_p1_3_switch_project_rejects_confirm_zero_writes(self) -> None:
+    async def test_n10_project_switch_isolates_active_task(self) -> None:
         self._script_provider(
             [
                 _decision_clarify("确认在项目 A 创建 switch.txt 吗？"),
-                _decision_create("switch.txt", "nope", final=True),
+                _decision_finish("项目 B 中没有待继续任务，请问你要做什么？"),
             ]
         )
         r1 = await self.agent.run_turn(
@@ -407,108 +486,210 @@ class RuntimeP1FoundationTest(unittest.IsolatedAsyncioTestCase):
             user_text="创建 switch.txt 文件",
             mode="agent",
             allow_studio=False,
-            request_id="rq_p1_3_sw1",
+            request_id="rq_n10_a",
         )
         self.assertEqual(r1["status"], "waiting_user")
-        self.assertIsNotNone(self.agent.journal.get_active_pending_plan(self.sid, self.pid))
+        self.assertIsNotNone(self.agent.journal.get_active_task(self.sid, self.pid))
 
         pid_b, sid_b = self._add_project_b()
-        self.assertIsNone(self.agent.journal.get_active_pending_plan(sid_b, pid_b))
-
+        self.assertIsNone(self.agent.journal.get_active_task(sid_b, pid_b))
         r2 = await self.agent.run_turn(
             session_id=sid_b,
-            user_text="确认",
+            user_text="好",
             mode="agent",
             allow_studio=False,
-            request_id="rq_p1_3_sw2",
+            request_id="rq_n10_b",
         )
-        self.assertEqual(r2["status"], "blocked")
+        self.assertNotIn("task", self.prompts[1][0])
         self.assertFalse(r2["mutated"])
         self.assertFalse((self.root / "switch.txt").exists())
         self.assertFalse((self.root_b / "switch.txt").exists())
 
-    # ------------------------------------------------------------------
-    # P1-4: Scoped negation, polite requests, and strict read-only preservation
-    # ------------------------------------------------------------------
-
-    async def test_p1_4_scoped_negation_allows_only_target_file(self) -> None:
-        self._script_provider(
-            [
-                _decision_create("other.txt", "forbidden", message="尝试越界", final=True),
-            ]
+    async def test_n05_approval_record_binding_version_and_single_use(self) -> None:
+        # 1) Create approval bound to specific argsDigest & targetVersion
+        args_ok = {"path": "x.txt", "content": "ok"}
+        ap = self.agent.journal.create_approval(
+            self.sid,
+            self.pid,
+            "project.create",
+            digest(["project.create", args_ok]),
+            target="x.txt",
+            target_version="v1",
+            ttl_sec=60.0,
         )
-        res_blocked = await self.agent.run_turn(
+        ctx = {
+            "sessionId": self.sid,
+            "projectId": self.pid,
+            "root": self.root,
+            "mode": "agent",
+            "context_ok": lambda: True,
+        }
+        # Args changed -> denied
+        v_args = authz.authorize_operation(ctx, "project.create", {"path": "x.txt", "content": "tampered"}, approval=ap)
+        self.assertFalse(v_args["allowed"])
+        self.assertEqual(v_args["code"], "approval_args_changed")
+        # Stale target version -> denied
+        ap_stale = {**ap, "currentVersion": "v2"}
+        v_ver = authz.authorize_operation(ctx, "project.create", args_ok, approval=ap_stale)
+        self.assertFalse(v_ver["allowed"])
+        self.assertEqual(v_ver["code"], "approval_stale")
+        # Atomic single-use consume
+        c1 = self.agent.journal.verify_and_consume_approval(
+            ap["id"],
+            session=self.sid,
+            project=self.pid,
+            tool="project.create",
+            args_digest=digest(["project.create", args_ok]),
+            target_version="v1",
+            run_id="run_1",
+        )
+        self.assertTrue(c1["ok"])
+        c2 = self.agent.journal.verify_and_consume_approval(
+            ap["id"],
+            session=self.sid,
+            project=self.pid,
+            tool="project.create",
+            args_digest=digest(["project.create", args_ok]),
+            target_version="v1",
+            run_id="run_2",
+        )
+        self.assertFalse(c2["ok"])
+
+        # 2) requireApprovalTools returns structured awaiting_approval without writing
+        self._script_provider([_decision_create("gated.txt", "hello", final=True)])
+        res = await self.agent.run_turn(
             session_id=self.sid,
-            user_text="不要改其他文件，只创建 extra.txt 文件",
+            user_text="创建 gated.txt",
             mode="agent",
             allow_studio=False,
-            request_id="rq_p1_4_neg_block",
+            require_approval_tools=["project.create"],
+            request_id="rq_n05_gate",
         )
-        prompt0 = self.prompts[0][0]
-        self.assertFalse(prompt0["readOnly"])
-        self.assertIn("project.create", prompt0["tools"])
-        self.assertEqual(res_blocked["status"], "blocked")
-        self.assertFalse(res_blocked["mutated"])
-        self.assertFalse((self.root / "other.txt").exists())
+        self.assertEqual(res["status"], "awaiting_approval")
+        self.assertFalse(res["mutated"])
+        self.assertFalse(res["workflow"]["gate"]["passed"])
+        self.assertIsNotNone(res["operationReceipt"]["pendingApproval"])
+        self.assertFalse((self.root / "gated.txt").exists())
 
-        self.prompts.clear()
+    async def test_n11_retry_clears_only_matching_failed_target(self) -> None:
+        task = self.agent.journal.create_or_update_task(self.sid, self.pid, title="multi-file")
+        self.agent.journal.record_task_progress(
+            task["id"],
+            failed_op={"tool": "project.create", "target": "b.txt", "effect": "create", "summary": "conflict"},
+        )
+        self.agent.journal.record_task_progress(
+            task["id"],
+            failed_op={"tool": "project.create", "target": "c.txt", "effect": "create", "summary": "still-bad"},
+        )
+        updated = self.agent.journal.record_task_progress(
+            task["id"],
+            verified_op={"tool": "project.create", "target": "b.txt", "effect": "create", "summary": "ok"},
+        )
+        self.assertEqual([op["target"] for op in updated["failedOps"]], ["c.txt"])
+        self.assertEqual([op["target"] for op in updated["completedOps"]], ["b.txt"])
+
+    # ------------------------------------------------------------------
+    # N01 / N03 / N04 / N06 / N15: Wording-invariant tools, explicit read-only, locks, steer, rules
+    # ------------------------------------------------------------------
+
+    def test_n01_wording_does_not_change_tool_catalog_or_read_only(self) -> None:
+        phrasings = (
+            "写",
+            "不要写",
+            "怎么写",
+            "write a poem",
+            "不要改其他文件，只创建 extra.txt 文件",
+            "不要改任何文件，只分析结构",
+            "可以帮我创建 notes.txt 文件吗？",
+        )
+        baseline_tools = None
+        for text in phrasings:
+            ctx = {
+                "mode": "agent",
+                "previewOnly": False,
+                "instruction": text,
+                "worker": False,
+                "allowStudio": False,
+                "studioId": "",
+            }
+            self.assertFalse(intake.read_only(ctx))
+            catalog = set(tools.registry(ctx).keys())
+            self.assertIn("project.create", catalog)
+            if baseline_tools is None:
+                baseline_tools = catalog
+            else:
+                self.assertEqual(catalog, baseline_tools, f"tool catalog differed for phrasing: {text}")
+
+    async def test_n03_explicit_ask_and_preview_block_writes(self) -> None:
+        for mode, preview_only in (("ask", False), ("agent", True)):
+            with self.subTest(mode=mode, preview_only=preview_only):
+                self._script_provider([_decision_create("blocked.txt", "nope", final=True)])
+                ctx = {
+                    "sessionId": self.sid,
+                    "projectId": self.pid,
+                    "root": self.root,
+                    "mode": mode,
+                    "previewOnly": preview_only,
+                    "worker": False,
+                    "allowStudio": False,
+                    "studioId": "",
+                    "context_ok": lambda: True,
+                }
+                self.assertTrue(intake.read_only(ctx))
+                self.assertNotIn("project.create", tools.registry(ctx))
+                res = await transactions.execute(
+                    self.agent,
+                    ctx,
+                    Decision("call", "", "project.create", {"path": "blocked.txt", "content": "nope"}),
+                    tools.registry(ctx),
+                    1,
+                )
+                self.assertFalse(res["ok"])
+                self.assertFalse((self.root / "blocked.txt").exists())
+
+    async def test_n04_locked_object_rejected_without_mutating(self) -> None:
+        (self.root / "locked.txt").write_text("keep", encoding="utf-8")
         self._script_provider(
             [
-                _decision_create("extra.txt", "allowed-only", message="已按范围创建 extra.txt。", final=True),
-            ]
-        )
-        res_ok = await self.agent.run_turn(
-            session_id=self.sid,
-            user_text="不要改其他文件，只创建 extra.txt 文件",
-            mode="agent",
-            allow_studio=False,
-            request_id="rq_p1_4_neg_ok",
-        )
-        self.assertEqual(res_ok["status"], "completed")
-        self.assertTrue(res_ok["workflow"]["gate"]["passed"])
-        self.assertEqual((self.root / "extra.txt").read_text(encoding="utf-8"), "allowed-only")
-        self.assertFalse((self.root / "other.txt").exists())
-
-    async def test_p1_4_polite_action_question_enables_project_create(self) -> None:
-        self._script_provider(
-            [
-                _decision_create("notes.txt", "polite-ok", message="已为你创建 notes.txt。", final=True),
+                _decision_create("locked.txt", "bad", final=False),
+                _decision_finish("目标 locked.txt 已锁定，未执行写入。", outcome="cannot_complete"),
             ]
         )
         res = await self.agent.run_turn(
             session_id=self.sid,
-            user_text="可以帮我创建 notes.txt 文件吗？",
+            user_text="请修改 locked.txt",
             mode="agent",
             allow_studio=False,
-            request_id="rq_p1_4_polite",
+            locked_objects=["locked.txt"],
+            request_id="rq_n04_lock",
         )
-        self.assertFalse(self.prompts[0][0]["readOnly"])
-        self.assertIn("project.create", self.prompts[0][0]["tools"])
-        self.assertEqual(res["status"], "completed")
-        self.assertEqual((self.root / "notes.txt").read_text(encoding="utf-8"), "polite-ok")
+        self.assertEqual(res["status"], "blocked")
+        self.assertFalse(res["mutated"])
+        self.assertEqual((self.root / "locked.txt").read_text(encoding="utf-8"), "keep")
 
-    def test_p1_4_true_read_only_stays_read_only(self) -> None:
-        for mode, text in (
-            ("agent", "不要改任何文件，只分析结构"),
-            ("ask", "创建 notes.txt 文件"),
-        ):
-            with self.subTest(mode=mode, text=text):
-                ctx = {
-                    "mode": mode,
-                    "instruction": text,
-                    "worker": False,
-                    "allowStudio": False,
-                    "studioId": "",
-                }
-                self.assertTrue(intake.read_only(ctx))
-                self.assertNotIn("project.create", tools.registry(ctx))
+    def test_n06_steer_text_is_not_misclassified_as_stop(self) -> None:
+        broker = SteerBroker()
+        broker.push("s1", "先停")
+        notes = broker.drain("s1")
+        self.assertFalse(broker.is_stop_request(notes))
+        broker.push("s1", "停止", kind="cancel")
+        cancel_notes = broker.drain("s1")
+        self.assertTrue(broker.is_stop_request(cancel_notes))
+
+    def test_n15_rules_do_not_inject_domain_by_user_keywords(self) -> None:
+        store = RulesStore(self.data / "rules.json")
+        store.create_rule(title="地图规则", content="MAP_RULE_TOKEN_99", scope="map", enabled=True)
+        block_plain, _ = store.build_prompt_block(user_text="普通聊天提及地图草地")
+        self.assertNotIn("MAP_RULE_TOKEN_99", block_plain)
+        block_explicit, _ = store.build_prompt_block(user_text="", workflow_domain="map")
+        self.assertIn("MAP_RULE_TOKEN_99", block_explicit)
 
     # ------------------------------------------------------------------
-    # P1-5: Honest status & gate
+    # P1-5 / R16 / R18 / N13: Honest status, outcome, failure explain, waiting_user
     # ------------------------------------------------------------------
 
-    async def test_p1_5_false_success_without_tool_call_is_blocked(self) -> None:
-        self._script_provider([_decision_finish("搞定，preview.txt 就在项目根目录。")])
+    async def test_p1_5_outcome_completed_without_write_is_blocked(self) -> None:
+        self._script_provider([_decision_finish("搞定，preview.txt 就在项目根目录。", outcome="completed")])
         res = await self.agent.run_turn(
             session_id=self.sid,
             user_text="请新建 preview.txt 文件",
@@ -521,6 +702,41 @@ class RuntimeP1FoundationTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(res["workflow"]["gate"]["passed"])
         self.assertFalse(res["mutated"])
         self.assertFalse((self.root / "preview.txt").exists())
+
+    async def test_r16_honest_limit_preserves_explanation(self) -> None:
+        msg = "当前工具只支持 .lua/.luau/.txt，无法直接创建 README.md。"
+        self._script_provider([_decision_finish(msg, outcome="cannot_complete")])
+        res = await self.agent.run_turn(
+            session_id=self.sid,
+            user_text="请创建 README.md 文件",
+            mode="agent",
+            allow_studio=False,
+            request_id="rq_r16_limit",
+        )
+        self.assertEqual(res["status"], "blocked")
+        self.assertFalse(res["workflow"]["gate"]["passed"])
+        self.assertFalse(res["mutated"])
+        self.assertEqual(res["reply"], msg)
+
+    async def test_r18_failure_explain_preserves_model_reply_and_separates_tool_reason(self) -> None:
+        self._script_provider(
+            [
+                {"kind": "observe", "tool": "project.read", "args": {"path": "missing.txt"}},
+                _decision_finish("读取 missing.txt 失败，文件不存在，请确认路径。"),
+            ]
+        )
+        res = await self.agent.run_turn(
+            session_id=self.sid,
+            user_text="请读取 missing.txt 帮我概括",
+            mode="agent",
+            allow_studio=False,
+            request_id="rq_r18_fail",
+        )
+        self.assertEqual(res["status"], "blocked")
+        self.assertFalse(res["workflow"]["gate"]["passed"])
+        self.assertFalse(res["mutated"])
+        self.assertEqual(res["reply"], "读取 missing.txt 失败，文件不存在，请确认路径。")
+        self.assertTrue(res["operationReceipt"]["reason"])
 
     async def test_p1_5_waiting_user_gate_is_false(self) -> None:
         self._script_provider([_decision_clarify("需要你确认路径。")])
@@ -535,11 +751,13 @@ class RuntimeP1FoundationTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(res["ok"])
         self.assertFalse(res["workflow"]["gate"]["passed"])
         self.assertEqual(res["operationReceipt"]["status"], "awaiting_confirmation")
+        self.assertFalse(res["operationReceipt"]["undoable"])
 
     async def test_p1_5_agent_plain_text_qa_is_answered_and_gate_passed(self) -> None:
         cases = (
             ("rq_p1_5_qa1", "请把首行原样返回：Hello-809", "Hello-809"),
             ("rq_p1_5_qa2", "什么是项目？", "模型原话：项目是你正在编辑的文件集合。"),
+            ("rq_r15_no_qmark", "怎么创建一个文件", "告诉我要创建的文件名和内容即可。"),
         )
         for req_id, user_text, reply_text in cases:
             with self.subTest(user_text=user_text):
@@ -570,7 +788,12 @@ class RuntimeP1FoundationTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(res["ok"])
         self.assertFalse(res["workflow"]["gate"]["passed"])
         self.assertFalse(res["mutated"])
-        self.assertIn("offline", res["reply"])
+        # P1-04: system errors never masquerade as assistant reply; stored as role="system"
+        self.assertEqual(res["reply"], "")
+        self.assertIsNone(res["assistantMessage"])
+        self.assertEqual(res["systemMessage"]["role"], "system")
+        self.assertIn("offline", res["error"])
+        self.assertIn("offline", res["systemMessage"]["content"])
         self.assertFalse((self.root / "offline.txt").exists())
 
     # ------------------------------------------------------------------
@@ -679,17 +902,10 @@ class RuntimeP1FoundationTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(selections), 2)
         self.assertEqual((selections[0]["u"], selections[0]["v"]), (0.5, 0.5))
         self.assertEqual((selections[1]["u"], selections[1]["v"]), (0.5, 0.5))
-        self.assertEqual(
-            {s["label"] for s in selections},
-            {"pick-note-391", "pick-note-992"},
-        )
-        self.assertEqual(
-            {s["anchor"]["objectId"] for s in selections},
-            {"obj_door", "obj_window"},
-        )
+        self.assertEqual({s["label"] for s in selections}, {"pick-note-391", "pick-note-992"})
+        self.assertEqual({s["anchor"]["objectId"] for s in selections}, {"obj_door", "obj_window"})
 
     async def test_p1_6_missing_image_and_cross_project_pick_rejected(self) -> None:
-        # 1) Missing/expired image file
         ghost = self.root / "deleted.png"
         snap_missing = self.db.create_snapshot(
             project_id=self.pid, session_id=self.sid, source="render_2d", image_path=str(ghost), meta={}
@@ -715,7 +931,6 @@ class RuntimeP1FoundationTest(unittest.IsolatedAsyncioTestCase):
                 request_id="rq_p1_6_missing",
             )
 
-        # 2) Cross-project pick
         pid_b, sid_b = self._add_project_b()
         img_b = _make_png(self.root_b / "b.png", (10, 200, 10))
         snap_b = self.db.create_snapshot(
@@ -759,9 +974,12 @@ class RuntimeP1FoundationTest(unittest.IsolatedAsyncioTestCase):
             crop_path=str(img),
             anchor={"label": "orange-swatch"},
         )
-
-        # Model marker check + explicit supportsVision=False channel check
-        p_reasoner = Provider({"provider": "openai_compat", "openaiModel": "deepseek-reasoner"}, "openai_compat", "deepseek-reasoner", "high")
+        p_reasoner = Provider(
+            {"provider": "openai_compat", "openaiModel": "deepseek-reasoner"},
+            "openai_compat",
+            "deepseek-reasoner",
+            "high",
+        )
         self.assertFalse(p_reasoner.supports_images())
         with self.assertRaisesRegex(ValueError, "不支持图片"):
             await _REAL_PROVIDER_ASK(p_reasoner, "sys", "prompt", images=(img,))
@@ -769,10 +987,7 @@ class RuntimeP1FoundationTest(unittest.IsolatedAsyncioTestCase):
         self.cfg.save(
             {
                 **self.cfg.load(),
-                "engine": {
-                    **self.cfg.load()["engine"],
-                    "supportsVision": False,
-                },
+                "engine": {**self.cfg.load()["engine"], "supportsVision": False},
             }
         )
         with self.assertRaisesRegex(ValueError, "不支持图片"):
@@ -820,7 +1035,7 @@ class RuntimeP1WebSocketE2ETest(unittest.TestCase):
                 return ev, types
         raise AssertionError(f"WebSocket turn did not terminate: {types}")
 
-    def test_ws_chat_e2e_covers_p1_critical_paths(self) -> None:
+    def test_ws_and_http_e2e_covers_core_contracts(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td).resolve()
             root = tmp / "project"
@@ -876,10 +1091,34 @@ class RuntimeP1WebSocketE2ETest(unittest.TestCase):
                 with patch.object(OpenAICompatAdapter, "chat", _chat), TestClient(
                     app, client=("127.0.0.1", 49529), base_url="http://127.0.0.1:47890"
                 ) as client:
+                    hdr = {"Host": "127.0.0.1:47890", "X-GameCraft-Token": token}
+
                     def _open_ws():
                         sid = db.create_session(pid)["id"]
                         url = f"ws://127.0.0.1:47890/ws/chat/{sid}?token={token}"
                         return sid, client.websocket_connect(url, headers={"Origin": "http://127.0.0.1:47890"})
+
+                    # N02 HTTP: quoted dangerous phrase reaches model without pre-block
+                    sid_http = db.create_session(pid)["id"]
+                    outputs[:] = [_decision_finish("“清空整个场景”是指移除场景里的所有对象。")]
+                    seen.clear()
+                    resp = client.post(
+                        "/api/chat/turn",
+                        headers=hdr,
+                        json={
+                            "session_id": sid_http,
+                            "project_id": pid,
+                            "message": "解释“清空整个场景”的意思",
+                            "mode": "agent",
+                            "provider": "openai_compat",
+                            "model": "runtime-fixture",
+                        },
+                    )
+                    self.assertEqual(resp.status_code, 200)
+                    body = resp.json()
+                    self.assertFalse(body.get("gated", False))
+                    self.assertEqual(body["status"], "answered")
+                    self.assertEqual(seen[0][0], "解释“清空整个场景”的意思")
 
                     # 1. ask mode quote preserved
                     sid, ctx_ws = _open_ws()
@@ -909,48 +1148,58 @@ class RuntimeP1WebSocketE2ETest(unittest.TestCase):
                         self.assertIn("tool_end", types)
                         self.assertEqual((root / "notes.txt").read_text(encoding="utf-8"), "fixture-817")
 
-                    # 3. cross-turn confirm then bare confirm rejected
+                    # 3. R17 no_msg keeps reply empty while reporting receipt
                     sid, ctx_ws = _open_ws()
                     with ctx_ws as ws:
-                        outputs[:] = [_decision_clarify("确认创建 test.txt 吗？")]
-                        ev1, _ = self._send_turn(ws, sid, pid, "agent", "创建 test.txt 文件")
+                        outputs[:] = [_decision_create("quiet.txt", "q", message="", final=True)]
+                        ev, _ = self._send_turn(ws, sid, pid, "agent", "创建 quiet.txt 文件")
+                        self.assertEqual(ev["status"], "completed")
+                        self.assertEqual(ev["reply"], "")
+                        self.assertIn("quiet.txt", ev["operationReceipt"]["hostSummary"])
+
+                    # 4. R19 cross-turn write -> clarify (undoable) -> colloquial resume
+                    sid, ctx_ws = _open_ws()
+                    with ctx_ws as ws:
+                        goals = [
+                            {"id": "g1", "target": "r19_a.txt", "effect": "create"},
+                            {"id": "g2", "target": "r19_b.txt", "effect": "create"},
+                        ]
+                        outputs[:] = [
+                            _decision_create("r19_a.txt", "A", final=False, goals=goals, goal_id="g1"),
+                            _decision_clarify("r19_b.txt 要写什么颜色？"),
+                        ]
+                        ev1, _ = self._send_turn(ws, sid, pid, "agent", "创建 r19_a.txt 和 r19_b.txt")
                         self.assertEqual(ev1["status"], "waiting_user")
+                        self.assertTrue(ev1["operationReceipt"]["undoable"])
                         self.assertFalse(ev1["workflow"]["gate"]["passed"])
-                        self.assertFalse((root / "test.txt").exists())
+                        self.assertTrue((root / "r19_a.txt").exists())
 
-                        outputs[:] = [_decision_create("test.txt", "fixture-817", message="已按确认创建。", final=True)]
-                        ev2, _ = self._send_turn(ws, sid, pid, "agent", "确认，就按你说的做")
+                        outputs[:] = [_decision_create("r19_b.txt", "蓝色", message="已写 r19_b.txt。", final=True, goal_id="g2")]
+                        ev2, _ = self._send_turn(ws, sid, pid, "agent", "蓝色")
                         self.assertEqual(ev2["status"], "completed")
-                        self.assertTrue(ev2["workflow"]["gate"]["passed"])
-                        self.assertEqual((root / "test.txt").read_text(encoding="utf-8"), "fixture-817")
+                        self.assertEqual(ev2["operationReceipt"]["goalCoverage"], "satisfied")
+                        self.assertEqual((root / "r19_b.txt").read_text(encoding="utf-8"), "蓝色")
 
-                        outputs[:] = [_decision_create("extra_bad.txt", "nope", message="不应写入", final=True)]
-                        ev3, _ = self._send_turn(ws, sid, pid, "agent", "确认")
-                        self.assertEqual(ev3["status"], "blocked")
-                        self.assertFalse(ev3["workflow"]["gate"]["passed"])
-                        self.assertFalse((root / "extra_bad.txt").exists())
-
-                    # 4. false success blocked
+                    # 5. outcome="completed" with zero writes blocked
                     sid, ctx_ws = _open_ws()
                     with ctx_ws as ws:
-                        outputs[:] = [_decision_finish("搞定，preview.txt 就在项目根目录。")]
+                        outputs[:] = [_decision_finish("搞定，preview.txt 就在项目根目录。", outcome="completed")]
                         ev, _ = self._send_turn(ws, sid, pid, "agent", "请新建 preview.txt 文件")
                         self.assertEqual(ev["status"], "blocked")
                         self.assertFalse(ev["workflow"]["gate"]["passed"])
                         self.assertFalse((root / "preview.txt").exists())
 
-                    # 5. scoped negation exposes project.create
+                    # 6. N01 wording invariance + N02 quoted phrase in WS
                     sid, ctx_ws = _open_ws()
                     with ctx_ws as ws:
-                        outputs[:] = [_decision_clarify("等待确认")]
+                        outputs[:] = [_decision_finish("解释完毕。")]
                         seen.clear()
-                        ev, _ = self._send_turn(ws, sid, pid, "agent", "不要改其他文件，只创建 extra.txt 文件")
+                        ev, _ = self._send_turn(ws, sid, pid, "agent", "解释“清空整个场景”的意思")
+                        self.assertEqual(ev["status"], "answered")
                         self.assertFalse(seen[0][1])
                         self.assertIn("project.create", seen[0][2])
-                        self.assertEqual(ev["status"], "waiting_user")
-                        self.assertFalse(ev["workflow"]["gate"]["passed"])
 
-                    # 6. agent plain text echo answered + gate passed
+                    # 7. agent plain text echo answered + gate passed
                     sid, ctx_ws = _open_ws()
                     with ctx_ws as ws:
                         outputs[:] = [_decision_finish("Hello-809")]
@@ -959,7 +1208,7 @@ class RuntimeP1WebSocketE2ETest(unittest.TestCase):
                         self.assertTrue(ev["workflow"]["gate"]["passed"])
                         self.assertEqual(ev["reply"], "Hello-809")
 
-                    # 7. provider disconnect blocked zero writes
+                    # 8. provider disconnect blocked zero writes
                     sid, ctx_ws = _open_ws()
                     with ctx_ws as ws:
                         outputs[:] = [RuntimeError("offline")]

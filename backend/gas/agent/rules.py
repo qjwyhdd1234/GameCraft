@@ -196,11 +196,16 @@ class RulesStore:
         user_text: str = "",
         workflow_domain: str = "",
     ) -> tuple[str, list[str]]:
-        """Compile active rules matching the current lane & 8-domain workflow into a compact prompt section."""
+        """Compile active rules matching explicit lane and active editor/domain settings.
+
+        `user_text` is kept solely for backward-compatible call signatures and is
+        never inspected for domain keywords. Domain knowledge is discovered on
+        demand via `skills.search` / `skills.read`.
+        """
+        _ = user_text
         rules = [r for r in self.list_rules() if r.get("enabled") and r.get("content")]
         if not rules:
             return "", []
-        low = (user_text or "").lower()
         active_scopes = {"always"}
         if lane in ("micro_fast", "micro_direct"):
             active_scopes.add("micro_fast")
@@ -209,15 +214,6 @@ class RulesStore:
             active_scopes.add(dom)
             for alias in _DOMAIN_LEGACY_SCOPE_ALIASES.get(dom, ()):
                 active_scopes.add(alias)
-        else:
-            if any(k in low for k in ("建模", "模型", "mesh", "glb", "blender", "sculta", "forma", "材质", "贴图")):
-                active_scopes.update({"modeling", "character_outfit", "scene_prop_foliage"})
-            if any(k in low for k in ("地图", "场景", "地形", "植被", "草", "光影", "效果图", "板块")):
-                active_scopes.update({"map", "map_level"})
-            if any(k in low for k in ("脚本", "luau", "ui", "hud", "玩法", "系统", "交互", "bug", "报错")):
-                active_scopes.update({"scripting", "gameplay_system", "ui_hud", "debug_qa_opt"})
-            if any(k in low for k in ("骨骼", "动画", "动作", "特效", "vfx", "步态")):
-                active_scopes.add("animation_vfx")
 
         matched = [r for r in rules if r["scope"] in active_scopes]
         if not matched:

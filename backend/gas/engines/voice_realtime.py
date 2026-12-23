@@ -1036,8 +1036,8 @@ class VoiceRealtimeEngine:
 
     def _format_context_for_gate(self, current_text: str, emotion: str = "") -> str:
         now = time.time()
-        st = self.voice_adapter.status()
-        prop = st.get("activeProposal")
+        st = self.voice_adapter.status() if hasattr(self.voice_adapter, "status") else {}
+        prop = st.get("activeProposal") if isinstance(st, dict) else None
         lines = []
         if now - self._last_ai_spoke_at <= 18.0:
             lines.append(f"[对话热态]: GameCraft AI 在 {int(now - self._last_ai_spoke_at)} 秒前刚向主人发问或回复过。")
@@ -1073,40 +1073,18 @@ class VoiceRealtimeEngine:
             return {"decision": "ignore", "confidence": 1.0, "route": "observe", "choice": "none"}
 
         now = time.time()
-        if _PROGRESS_RE.fullmatch(text):
-            return {"decision": "execute", "confidence": 1.0, "route": "progress", "choice": "none", "source": "local_scene"}
         if _hearing_check(text):
             return {"decision": "execute", "confidence": 1.0, "route": "hearing_check",
                     "choice": "none", "source": "local_audio_check"}
-        # Instant hot-path for pending silent suggestion affirmation ("嗯 / 调吧")
-        if self._active_suggestion and (now - float(self._active_suggestion.get("createdAt") or 0)) <= 7.5:
-            if _AFFIRM_RE.match(text):
-                return {
-                    "decision": "execute",
-                    "confidence": 0.99,
-                    "route": "accept_suggestion",
-                    "choice": "none",
-                    "source": "hot_suggestion",
-                }
-
-        if _control_action(text) and not _BYSTANDER_HINT_RE.search(text):
-            return {"decision": "execute", "confidence": 1.0, "route": "steer_or_stop", "source": "local_control"}
 
         if force_addressed:
-            route = self._heuristic_route(text)
             return {
                 "decision": "execute",
                 "confidence": 0.98,
-                "route": route["route"],
-                "choice": route["choice"],
+                "route": "dispatch",
+                "choice": "none",
                 "source": "ptt_direct",
             }
-
-        if not _BYSTANDER_HINT_RE.search(text):
-            if _match_local_ui_control(text):
-                return {"decision": "execute", "confidence": 0.97, "route": "ui_control", "choice": "none", "source": "local_fast_ui"}
-            if _CAPABILITY_RE.fullmatch(text.rstrip("。？?！! ")):
-                return {"decision": "execute", "confidence": 0.95, "route": "capability_qa", "choice": "none", "source": "local_fast_qa"}
 
         keys, base = _get_all_gemini_keys_and_base(self.config_store)
         key = keys[self._active_key_idx % len(keys)] if keys else ""
@@ -1192,19 +1170,13 @@ class VoiceRealtimeEngine:
         return {"decision": "execute", "confidence": 0.85, "route": hr["route"], "choice": hr["choice"], "source": "heuristic"}
 
     def _heuristic_route(self, text: str) -> dict[str, str]:
-        if _PROGRESS_RE.fullmatch(text):
-            return {"route": "progress", "choice": "none"}
-        if _control_action(text):
-            return {"route": "steer_or_stop", "choice": "none"}
-        if hasattr(self.voice_adapter, "status"):
-            st = self.voice_adapter.status() or {}
-            if st.get("pendingApprovals") and not re.search(r"别|不要|不许|不能|并|然后|顺便|清空|删除", text):
-                if _APPROVE_RE.match(text.strip()) or _REJECT_RE.match(text.strip()):
-                    return {"route": "steer_or_stop", "choice": "none"}
-        if _match_local_ui_control(text):
-            return {"route": "ui_control", "choice": "none"}
-        if _CAPABILITY_RE.fullmatch(text.rstrip("。？?！! ")):
-            return {"route": "capability_qa", "choice": "none"}
+        """Always dispatch accepted utterances to the unified Agent boundary.
+
+        Local regex routing based on `_PROGRESS_RE`, `_AFFIRM_RE`, `_CAPABILITY_RE`,
+        or implicit page switching is intentionally disabled so voice and text
+        share the exact same `orchestrator.run_turn` and authorization policy.
+        """
+        _ = text
         return {"route": "dispatch", "choice": "none"}
 
     async def _maybe_handle_stop_instead_of_sleep(self, text: str, send_ws: Any) -> bool:
@@ -1245,66 +1217,18 @@ class VoiceRealtimeEngine:
         utterance: str,
         gate_verdict: dict[str, Any],
     ) -> dict[str, Any]:
+        """Forward accepted voice utterances verbatim to the unified Agent loop.
+
+        Only the pure hardware/mic diagnostic (`_hearing_check`) is handled locally.
+        Verbal affirmations ("嗯"), progress queries, capability questions, and
+        navigation phrasing are never hijacked before reaching the Agent.
+        """
+        _ = gate_verdict
         if _hearing_check(utterance):
             return {"ok": True, "mode": "sync", "spokenSummary": "能听到，你说的话我收到了。"}
-        route = str(gate_verdict.get("route") or "dispatch")
         text = utterance.strip()
-        if _PROGRESS_RE.fullmatch(text):
-            return await self.voice_adapter._tool_poll_status({})
-        if route == "accept_suggestion" and self._active_suggestion:
-            sug = self._active_suggestion
-            self._active_suggestion = None
-            await self._emit_ui({"type": "voice_live_suggestion", "suggestion": None})
-            return await self.execute_routed_utterance(
-                str(sug.get("utterance") or text),
-                {"route": sug.get("route") or "dispatch", "choice": sug.get("choice") or "none"},
-            )
-
-        if route == "capability_qa" or _CAPABILITY_RE.fullmatch(text.rstrip("。？?！! ")):
-            return {
-                "ok": True,
-                "mode": "sync",
-                "spokenSummary": (
-                    "我是 GameCraft 语音助手，负责打开界面、切换视角和查询进度。建模、写代码和修改场景由后台 Agent 执行。"
-                ),
-            }
-
         # Call VoiceAdapter marked as builtin so it doesn't self-suppress built-in mic!
         self.voice_adapter.touch_client(client_name="GameCraft 内置语音", transport="ws", client_id="builtin:island", builtin=True)
-
-        action = _control_action(text)
-        if action:
-            return await self.voice_adapter.call_tool(
-                "gamecraft_voice_steer_or_stop", {"action": action, "message": text},
-                client_name="GameCraft 内置语音", transport="ws", client_id="builtin:island",
-            )
-
-        ws_sys_hit = self._match_local_workspace_or_system(text)
-        if ws_sys_hit and ws_sys_hit[1].get("action") in ("switch_project", "switch_session", "model_status", "updater_status", "updater_check"):
-            t_name, t_params = ws_sys_hit
-            return await self.voice_adapter.call_tool(t_name, t_params, client_name="GameCraft 内置语音", transport="ws", client_id="builtin:island")
-
-        ui_hit = _match_local_ui_control(text)
-        if (route == "ui_control" or ui_hit) and ui_hit:
-            ui_action, ui_payload = ui_hit
-            if ui_action == "voice.stop":
-                return {"ok": True, "mode": "sync", "voiceStop": True, "spokenSummary": "已停止收音。"}
-            if ui_action == "voice.set_tts":
-                en = bool(ui_payload.get("enabled"))
-                await self.update_settings({"ttsEnabled": en})
-                return {"ok": True, "mode": "sync", "spokenSummary": "已打开语音播报。" if en else "已切回仅文字静音模式。"}
-            return await self.voice_adapter.call_tool("gamecraft_voice_control_ui", {"action": ui_action, "payload": ui_payload}, client_name="GameCraft 内置语音", transport="ws", client_id="builtin:island")
-
-        director_hit = self._parse_director_voice_command(text, strict=True)
-        if director_hit:
-            return await self.voice_adapter.call_tool(
-                "gamecraft_voice_direct_view",
-                director_hit,
-                client_name="GameCraft 内置语音",
-                transport="ws",
-                client_id="builtin:island",
-            )
-
         return await self.voice_adapter.call_tool(
             "gamecraft_voice_dispatch",
             {"instruction": text},
@@ -2160,14 +2084,10 @@ class VoiceRealtimeEngine:
             else:
                 name = "gamecraft_voice_dispatch"
         elif name == "gamecraft_voice_control_ui" and original and action != "get_state":
-            # A Live model may split a compound request into open + edit calls.
-            # Only a complete navigation utterance may take the local UI path.
-            hit = _match_local_ui_control(original)
-            if not hit:
-                name = "gamecraft_voice_dispatch"
-                args = {"instruction": original, "request_id": turn.request_id}
-            else:
-                args = {"action": hit[0], "payload": hit[1]}
+            # Forward natural-language utterances through the unified Agent boundary
+            # instead of locally switching pages via regex heuristics.
+            name = "gamecraft_voice_dispatch"
+            args = {"instruction": original, "request_id": turn.request_id}
         self.voice_adapter.touch_client(client_name=client_name, transport="ws", client_id=client_id, builtin=True)
         result = await self.voice_adapter.call_tool(name, args, client_name=client_name, transport="ws", client_id=client_id)
         result.pop("_mcpImageBase64", None)

@@ -129,13 +129,16 @@ class CreationTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_stage_agent_uses_visible_parts_only_and_keeps_ui_separate(self):
         stage = self.open_stage()
-        self.assertTrue((await self.say("打开建模编辑器"))["ok"])
+        # Batch 4 (N16): voice utterances never bypass Agent via local UI shortcuts.
         for name in ("地图编辑器", "建模编辑器", "特效编辑器", "实体角色配置器"):
+            self.orch.run_turn.reset_mock()
             result = await self.va.call_tool("gamecraft_voice_dispatch", {"instruction": "打开" + name})
             self.assertTrue(result["ok"], result)
-            self.assertEqual(result["mode"], "sync")
+            self.assertEqual(result["mode"], "async_job")
+            await self.va._job_tasks[result["jobId"]]
+            self.orch.run_turn.assert_awaited_once()
+        self.orch.run_turn.reset_mock()
         self.orch.plan_editor_task.assert_not_awaited()
-        self.orch.run_turn.assert_not_awaited()
         text = "打开建模编辑器，然后把这棵树的树冠改成白色"
         self.orch.run_turn.return_value = {"ok": True, "reply": "树冠已改为白色", "workflow": {"changesRecorded": True}}
         response = await self.say(text)
@@ -192,13 +195,12 @@ class CreationTests(unittest.IsolatedAsyncioTestCase):
             stage = self.open_stage()
             stage.update(editor=editor, values=values, fields={"WalkSpeed": {"min": 0, "max": 500}})
             stage.pop("parts")
+            # Batch 4 (N16): voice never auto-switches editors from natural-language prefixes; use active editor context.
+            self.va.control_plane.ui_state["openPanels"] = [f"creator_workbench:{editor}"]
             events = []
 
             async def handle(action, payload, source="voice", wait_ack=True, **kwargs):
                 events.append(action)
-                if action == "ui.toggle_panel":
-                    self.assertEqual(payload["tab"], editor)
-                    return {"ok": True, "result": {"ok": True}}
                 self.assertEqual(source, "editor_agent")
                 self.assertEqual(payload["editor"], editor)
                 return {"ok": True, "result": dict(stage)}
@@ -211,7 +213,7 @@ class CreationTests(unittest.IsolatedAsyncioTestCase):
             await self.va._job_tasks[response["jobId"]]
             job = self.va._jobs[response["jobId"]]
             self.assertEqual(job["status"], "done", job)
-            self.assertEqual(events, ["ui.toggle_panel", "agent.stage_snapshot"])
+            self.assertEqual(events, ["agent.stage_snapshot"])
             self.orch.run_turn.assert_awaited_once()
             self.assertEqual(self.orch.run_turn.await_args.kwargs["user_text"], utterance)
             self.assertEqual(self.orch.run_turn.await_args.kwargs["model_context"]["editor"], editor)
@@ -473,6 +475,7 @@ class CreationTests(unittest.IsolatedAsyncioTestCase):
         stage = self.open_stage()
         stage.update(editor="map", values={"maxItems": 10})
         stage.pop("parts", None)
+        self.va.control_plane.ui_state["openPanels"] = ["creator_workbench:map"]
         self.policy = "copilot_safe"
         self.voice.config_store = SimpleNamespace(load=lambda: {"engine": {}, "voiceRealtime": {"useDecisionGate": False}})
         self.voice._context_ring = []
@@ -589,8 +592,10 @@ class CreationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.studio.writes, 0)
 
     async def test_explicit_choice_required_and_short_answer_selects_without_writing(self):
-        # Without any pending approval, saying "确认执行" must NOT execute anything.
-        self.assertFalse((await self.say("确认执行"))["ok"])
+        # Batch 4 (N07/N16): without any pending approval, explicit approve action MUST fail closed without writing.
+        self.assertFalse((await self.va.resolve_approval(approved=True, via="voice"))["ok"])
+        self.assertFalse((await self.va.call_tool("gamecraft_voice_steer_or_stop", {"action": "approve"}))["ok"])
+        self.assertFalse(self.studio.writes)
         await self.propose()
         # Short answer "C" forwards to approval without writing Studio.
         short = await self.say("C")
@@ -600,7 +605,8 @@ class CreationTests(unittest.IsolatedAsyncioTestCase):
     async def test_stop_during_backup_prevents_writes(self):
         self.policy = "copilot_auto"
         async def stop(**kwargs):
-            stopped = await self.say("停一下")
+            # Batch 4 (N07): explicit deterministic stop control cancels backup without re-entering _submit_lock.
+            stopped = await self.va.call_tool("gamecraft_voice_steer_or_stop", {"action": "stop"})
             self.assertIn("取消", stopped["spokenSummary"])
             return {"id": "backup"}
         self.cp.side_effect = stop
@@ -620,7 +626,7 @@ class CreationTests(unittest.IsolatedAsyncioTestCase):
         res = await self.say("选B")
         self.assertEqual(res["mode"], "async_job")
         await asyncio.wait_for(started.wait(), 1)
-        stopped = await self.say("停一下")
+        stopped = await self.va.call_tool("gamecraft_voice_steer_or_stop", {"action": "stop"})
         self.assertIn("核对", stopped["spokenSummary"])
         release.set()
         await self.va._job_tasks[res["jobId"]]

@@ -16,10 +16,7 @@ from ..agent.editor_tasks import EDITORS, read_stage
 from .voice_navigation import (
     VOICE_PURE_VIEW_ACTIONS,
     VOICE_UI_ACTIONS,
-    match_editor_prefix,
-    match_navigation,
 )
-from .intent_resolution import resolve_intent
 from ..config import APP_DATA_DIR, ConfigStore
 from ..db import StudioDB
 from .scene_transaction import SceneTransactionManager
@@ -858,9 +855,6 @@ class VoiceAdapterEngine:
         if not isinstance(instruction, str) or not instruction.strip():
             return self._refuse("请提供完整的用户原话。")
         instruction = instruction.strip()
-        navigation = match_navigation(instruction)
-        if navigation:
-            return await self._tool_control_ui({"action": navigation[0], "payload": navigation[1]})
 
         # Reserve through stage reads, approval creation and checkpointing. Never
         # replay a delivery on a different project after a client reconnects.
@@ -888,49 +882,21 @@ class VoiceAdapterEngine:
         if steer and not active:
             return self._refuse("当前会话没有可插话的开发任务。")
 
-        # Pre-gate high-risk, constraint conflicts, and explicit missing-target
-        # clarifications before any navigation, stage snapshot, or Studio read.
-        pre_wb, pre_preserve, pre_locked = self._collect_intent_context()
-        pre_res = resolve_intent(instruction, workbench_ctx=pre_wb, must_preserve=pre_preserve, locked_objects=pre_locked)
-        pre_strategy = pre_res.get("strategy")
-        pre_hard_gate = pre_strategy in ("confirm_constraint_conflict", "confirm_high_risk")
-        if pre_strategy == "clarify_target" and not steer:
-            await self._emit_ui({"type": "voice_intent_resolution", "resolution": pre_res})
-            return {
-                "ok": False,
-                "mode": "sync",
-                "status": "needs_clarification",
-                "needsClarification": True,
-                "spokenSummary": str(pre_res.get("spokenPlan") or "请先明确要操作的目标对象。"),
-                "data": {"intentResolution": pre_res},
-            }
-
-        # Only an explicit navigation prefix can change the visible editor.
-        # A transfer request must retain the source selection for the Agent.
-        if pre_hard_gate:
-            editor = self._visible_editor()
-            stage = None
-            wb, preserve, locked = pre_wb, pre_preserve, pre_locked
-            resolution = pre_res
-        else:
-            editor = match_editor_prefix(instruction)
-            if editor and editor != self._visible_editor():
-                opened = await self._tool_control_ui({"action": "ui.toggle_panel", "payload": {
-                    "panel": "creator_workbench", "open": True, "tab": editor}})
-                if not opened.get("ok"):
-                    return opened
-            editor = editor or self._visible_editor()
-            stage = await read_stage(self.control_plane, context, editor) if editor else None
-            if epoch != self._stop_epoch or context != self._scene_context():
-                return self._refuse("任务已停止或会话已切换，未提交。")
-            wb, preserve, locked = self._collect_intent_context()
-            if stage:
-                wb = {**wb, "open": True, "activeEditor": editor, "selectedPart": stage.get("selectedPartName")}
-            resolution = resolve_intent(instruction, workbench_ctx=wb, must_preserve=preserve, locked_objects=locked)
-        strategy = resolution.get("strategy")
-        hard_gate = strategy in ("confirm_constraint_conflict", "confirm_high_risk")
-        if not hard_gate:
-            resolution["spokenPlan"] = "等待后台 Agent 处理。"
+        # Do not run pre-model `resolve_intent()` blocking or auto-switch editors
+        # from natural-language phrasing. Accepted voice utterances enter the same
+        # `orchestrator.run_turn` and operation-level authorization boundary as text.
+        editor = self._visible_editor()
+        stage = await read_stage(self.control_plane, context, editor) if editor else None
+        if epoch != self._stop_epoch or context != self._scene_context():
+            return self._refuse("任务已停止或会话已切换，未提交。")
+        resolution: dict[str, Any] = {
+            "strategy": "agent_direct",
+            "riskLevel": "none",
+            "constraintConflicts": [],
+            "pendingOperationId": None,
+            "spokenPlan": "等待后台 Agent 处理。",
+            "source": "voice",
+        }
         await self._emit_ui({"type": "voice_intent_resolution", "resolution": resolution})
         proposal = self.status()["activeProposal"] or {}
         if params.get("proposal_id") and params["proposal_id"] != proposal.get("id"):
@@ -949,7 +915,7 @@ class VoiceAdapterEngine:
                    "epoch": epoch}
         if epoch != self._stop_epoch or context != self._scene_context():
             return self._refuse("任务已停止或会话已切换，未提交。")
-        if policy != "copilot_auto" or hard_gate:
+        if policy != "copilot_auto":
             approval = next((a for a in self._approvals.values()
                              if a["status"] == "pending" and a["_request"] == request), None)
             if not approval:
@@ -962,9 +928,9 @@ class VoiceAdapterEngine:
                 await self._emit_ui({"type": "voice_approval", "approval": self._public_approval(approval)})
                 await self._emit_ui({"type": "voice_status", "voice": self.status()})
                 await self._push_voice_event("approval_needed", {"approval": self._public_approval(approval)})
-            hint = "请在灵动岛点击放行。" if policy == "strict_ask" else "请说确认执行或点击放行。"
+            hint = "请在灵动岛点击放行。" if policy == "strict_ask" else "请点击放行按钮确认。"
             return {"ok": True, "mode": "awaiting_approval",
-                    "spokenSummary": (resolution["spokenPlan"] if hard_gate else f"等待确认「{title}」。") + hint,
+                    "spokenSummary": f"等待确认「{title}」。" + hint,
                     "data": {"approval": self._public_approval(approval), "intentResolution": resolution},
                     "uiProjection": {"pane": "unchanged", "approvalId": approval["id"]}}
         return await self._launch_async_job(**request)
@@ -1371,11 +1337,15 @@ class VoiceAdapterEngine:
         if not target or target.get("status") != "pending":
             return {"ok": False, "mode": "sync", "spokenSummary": "当前没有等待确认的操作。"}
 
-        if via == "voice" and approved and (not target.get("allowVoiceConfirm") or self.get_policy() == "strict_ask"):
+        if via == "voice" and approved and (
+            not target.get("allowVoiceConfirm")
+            or target.get("requiresExplicitUiConfirm")
+            or self.get_policy() == "strict_ask"
+        ):
             return {
                 "ok": False,
                 "mode": "awaiting_approval",
-                "spokenSummary": "当前处于严格审批模式，请点一下灵动岛上的放行按钮确认。",
+                "spokenSummary": "高风险或严格审批操作不可口头放行，请点一下灵动岛上的放行按钮确认。",
                 "data": {"approval": self._public_approval(target)},
             }
 

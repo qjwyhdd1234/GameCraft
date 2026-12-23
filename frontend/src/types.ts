@@ -640,6 +640,7 @@ export interface TurnDeliverable {
 
 export interface MessageMeta {
   operationReceipt?: OperationReceipt | null;
+  systemError?: string;
   metrics?: TurnMetrics;
   thinking?: string;
   lane?: string;
@@ -654,10 +655,22 @@ export interface MessageMeta {
   workflow?: {
     runId?: string;
     status?: string;
+    error?: string;
     metrics?: TurnMetrics;
     critic?: { skipped?: boolean; score?: number; pass?: boolean; summary?: string; reason?: string };
     criticDisplayStatus?: "skipped" | "passed" | "warn" | string;
     visualReviewed?: boolean;
+    hostSummary?: string;
+    hostReceipt?: HostReceipt | null;
+    mutationStatus?: string;
+    goalCoverage?: string;
+    conversationStatus?: string;
+    undoable?: boolean;
+    allGoalsVerified?: boolean;
+    verifiedCount?: number;
+    verifiedTargets?: string[];
+    pendingApproval?: Record<string, unknown> | null;
+    operationReceipt?: OperationReceipt | null;
     [k: string]: any;
   };
 }
@@ -871,7 +884,7 @@ export interface DestroyFxEvent {
 export interface ChatMessage {
   id: string;
   session_id: string;
-  role: "user" | "assistant";
+  role: "user" | "assistant" | "system";
   content: string;
   tool_events: ToolEventItem[];
   meta?: MessageMeta;
@@ -1243,15 +1256,32 @@ export interface IntentConflictItem {
   reason: string;
 }
 
+export interface HostReceiptItem {
+  tool?: string;
+  callId?: string;
+  summary: string;
+}
+
+export interface HostReceipt {
+  summary: string;
+  items: HostReceiptItem[];
+}
+
 export type OperationReceiptStatus =
   | "executing"
+  | "waiting_user"
   | "awaiting_confirmation"
+  | "awaiting_approval"
   | "needs_clarification"
+  | "answered"
+  | "completed"
+  | "verified"
   | "committed"
   | "partial"
   | "unknown"
   | "undone"
   | "cancelled"
+  | "blocked"
   | "failed"
   | "no_op";
 
@@ -1263,6 +1293,16 @@ export interface OperationReceipt {
   status: OperationReceiptStatus | string;
   mutated: boolean | null;
   summary?: string;
+  hostSummary?: string;
+  hostReceipt?: HostReceipt | null;
+  mutationStatus?: string;
+  goalCoverage?: string;
+  conversationStatus?: string;
+  undoable?: boolean;
+  allGoalsVerified?: boolean;
+  verifiedCount?: number;
+  verifiedTargets?: string[];
+  pendingApproval?: Record<string, unknown> | null;
   checkpointId?: string | null;
   undoToken?: string | null;
   undoKind?: "runtime" | "checkpoint" | "workbench_undo" | "none" | string;

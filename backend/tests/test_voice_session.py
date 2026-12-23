@@ -63,8 +63,9 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(replies), 3, out)
             self.assertTrue(all("能听到" in r for r in replies[:2]))
             self.engine.voice_adapter.call_tool.assert_awaited_once()
-            self.assertIn("ui.set_theme", str(self.engine.voice_adapter.call_tool.await_args))
-            self.assertIn("dark", str(self.engine.voice_adapter.call_tool.await_args))
+            # Batch 4 (N16): voice UI command forwards verbatim through unified gamecraft_voice_dispatch.
+            self.assertEqual(self.engine.voice_adapter.call_tool.await_args.args[0], "gamecraft_voice_dispatch")
+            self.assertIn("把界面切成暗色", str(self.engine.voice_adapter.call_tool.await_args))
             self.engine._connect_with_key_rotation.assert_not_called()
         self.assertIsNone(voice._match_local_ui_control("不要把界面切成暗色"))
 
