@@ -45,6 +45,11 @@ SCHEMAS: dict[str, str] = {
         "One inspected selection or created model per batch. Only changed fields: position, "
         "rotation, size, color, material, transparency, canCollide. Same formats as create."
     ),
+    "scene.place_model": (
+        '{"draftId":"...","versionId?":"...","name?":"...","position?":[x,y,z],'
+        '"rotation?":[rx,ry,rz],"scale?":1.0} places a verified saved local model draft '
+        "into live Roblox Studio with readback and undo."
+    ),
     "scene.undo": '{"undoToken":"..."} restores one verified batch in this project and session.',
 }
 
@@ -176,6 +181,23 @@ def _validate(name: str, args: Json) -> None:
                     and _number(light["range"], 0, 60),
                     "Invalid PointLight",
                 )
+    elif name == "scene.place_model":
+        _check(
+            set(args) <= {"draftId", "versionId", "name", "position", "rotation", "scale"}
+            and "draftId" in args
+            and _name(args["draftId"]),
+            SCHEMAS[name],
+        )
+        if "versionId" in args:
+            _check(_name(args["versionId"]), "Invalid versionId")
+        if "name" in args:
+            _check(_name(args["name"]), "Invalid name")
+        if "position" in args:
+            _fields({"position": args["position"]})
+        if "rotation" in args:
+            _fields({"rotation": args["rotation"]})
+        if "scale" in args:
+            _check(_number(args["scale"], 0.05, 100), "scale must be 0.05..100")
     else:
         _check(
             set(args) == {"changes"}
@@ -636,6 +658,110 @@ def _failure(summary: str, status: str = "rejected") -> Json:
     return dict(ok=False, mutated=False, verified=False, status=status, summary=summary)
 
 
+_DRAFT_SHAPE_MAP = {
+    "block": "Block",
+    "ball": "Ball",
+    "sphere": "Ball",
+    "cylinder": "Cylinder",
+    "wedge": "Wedge",
+    "cornerwedge": "CornerWedge",
+    "cone": "Wedge",
+}
+
+
+def _rotate_xyz_deg(vec: list[float], rot_deg: list[float]) -> list[float]:
+    x, y, z = float(vec[0]), float(vec[1]), float(vec[2])
+    rx, ry, rz = (math.radians(float(a)) for a in rot_deg)
+    if rx:
+        cx, sx = math.cos(rx), math.sin(rx)
+        y, z = y * cx - z * sx, y * sx + z * cx
+    if ry:
+        cy, sy = math.cos(ry), math.sin(ry)
+        x, z = x * cy + z * sy, -x * sy + z * cy
+    if rz:
+        cz, sz = math.cos(rz), math.sin(rz)
+        x, y = x * cz - y * sz, x * sz + y * cz
+    return [round(x, 4), round(y, 4), round(z, 4)]
+
+
+def _resolve_draft_placement(ctx: Json, args: Json) -> tuple[Json, Json, Json]:
+    from ..creator_workbench_tools import AssetWorkbenchManager, workbench_service
+
+    draft_id = str(args["draftId"]).strip()
+    req_version = str(args.get("versionId") or "").strip() or None
+    store = workbench_service(AssetWorkbenchManager, ctx["dataDir"])
+    store.reload_state()
+    draft = store.get_draft(draft_id)
+    _check(
+        draft and draft.get("status") == "ready" and isinstance(draft.get("parts"), list) and draft["parts"],
+        "找不到可入场的已保存模型草稿。",
+    )
+    draft_project = (
+        draft.get("projectId")
+        or (draft.get("meta") or {}).get("projectId")
+        or (ctx.get("_draftProjects") or {}).get(draft_id)
+    )
+    if draft_project and ctx.get("projectId") and str(draft_project) != str(ctx["projectId"]):
+        raise ValueError("草稿不属于当前工程，已停止入场。")
+    known = ctx.setdefault("_draftVersions", {})
+    actual_version = str(draft.get("versionId") or "")
+    if actual_version != known.get(draft_id, actual_version) or (
+        req_version is not None and req_version != actual_version
+    ):
+        raise ValueError("草稿版本已变化，请重新读取后再入场。")
+    known[draft_id] = actual_version
+
+    raw_parts = draft["parts"]
+    _check(1 <= len(raw_parts) <= _LIMIT, f"草稿部件数超出实机单次入场上限（1..{_LIMIT}）。")
+    offset = [float(v) for v in args.get("position", [0.0, 0.0, 0.0])]
+    rot_deg = [float(v) for v in args.get("rotation", [0.0, 0.0, 0.0])]
+    scale = float(args.get("scale", 1.0))
+    place_name = str(args.get("name") or draft.get("name") or draft_id).strip()[:100]
+    _check(_name(place_name), "入场模型名称无效。")
+
+    scene_parts: list[Json] = []
+    for idx, p in enumerate(raw_parts):
+        _check(isinstance(p, dict), f"草稿第 {idx + 1} 个部件格式无效。")
+        pname = str(p.get("name") or f"Part_{idx + 1}").strip()[:100]
+        pos_raw = p.get("pos") if "pos" in p else p.get("position")
+        size_raw = p.get("size")
+        _check(
+            isinstance(pos_raw, list) and len(pos_raw) == 3 and isinstance(size_raw, list) and len(size_raw) == 3,
+            f"草稿部件「{pname}」缺少有效的 pos/size。",
+        )
+        scaled_pos = [float(pos_raw[i]) * scale for i in range(3)]
+        rotated_pos = _rotate_xyz_deg(scaled_pos, rot_deg) if any(rot_deg) else scaled_pos
+        world_pos = [round(rotated_pos[i] + offset[i], 4) for i in range(3)]
+        world_size = [round(max(0.01, float(size_raw[i]) * scale), 4) for i in range(3)]
+        shape_key = str(p.get("shape") or "block").strip().lower()
+        part_obj: Json = {
+            "name": pname,
+            "shape": _DRAFT_SHAPE_MAP.get(shape_key, "Block"),
+            "position": world_pos,
+            "size": world_size,
+        }
+        if _color(p.get("color")):
+            part_obj["color"] = p["color"]
+        part_rot_rad = p.get("rot")
+        if isinstance(part_rot_rad, list) and len(part_rot_rad) == 3:
+            combined_rot = [round(math.degrees(float(part_rot_rad[i])) + rot_deg[i], 4) for i in range(3)]
+            part_obj["rotation"] = combined_rot
+        elif any(rot_deg):
+            part_obj["rotation"] = [round(r, 4) for r in rot_deg]
+        if isinstance(p.get("material"), str) and re.fullmatch("[A-Za-z]{1,40}", p["material"]):
+            part_obj["material"] = p["material"]
+        if p.get("transparency") is not None and _number(p["transparency"], 0, 1):
+            part_obj["transparency"] = float(p["transparency"])
+        if type(p.get("canCollide")) is bool:
+            part_obj["canCollide"] = p["canCollide"]
+        scene_parts.append(part_obj)
+
+    create_args: Json = {"name": place_name, "parts": scene_parts}
+    _validate("scene.create", create_args)
+    placement = {"position": offset, "rotation": rot_deg, "scale": scale}
+    return draft, create_args, placement
+
+
 async def invoke(agent: Any, name: str, args: dict, ctx: dict) -> dict:
     """Use the runtime's authorization/context gate. Never accept a Studio id from tool arguments."""
     try:
@@ -650,6 +776,12 @@ async def invoke(agent: Any, name: str, args: dict, ctx: dict) -> dict:
             return await scene.probe(args)
         if name == "scene.capture":
             return await scene.capture(args, agent=agent)
+        placed_meta: tuple[Json, Json] | None = None
+        write_name, write_args = name, args
+        if name == "scene.place_model":
+            draft, create_args, placement = _resolve_draft_placement(ctx, args)
+            write_name, write_args = "scene.create", create_args
+            placed_meta = (draft, placement)
         path = Path(ctx["dataDir"]) / "scene_operations.sqlite3"
         with closing(sqlite3.connect(path)) as db:
             db.executescript("""
@@ -657,7 +789,34 @@ async def invoke(agent: Any, name: str, args: dict, ctx: dict) -> dict:
                     token TEXT PRIMARY KEY, studio TEXT NOT NULL, status TEXT NOT NULL, record TEXT NOT NULL);
                 CREATE UNIQUE INDEX IF NOT EXISTS scene_pending ON scene_ops(studio) WHERE status='sent';
             """)
-            return await scene.write(db, name, args)
+            receipt = await scene.write(db, write_name, write_args)
+        if placed_meta is not None and receipt.get("ok") and receipt.get("verified"):
+            draft, placement = placed_meta
+            place_name = write_args["name"]
+            model_id = (receipt.get("data") or {}).get("modelId") or receipt.get("undoToken")
+            if isinstance(receipt.get("data"), dict):
+                receipt["data"].update(
+                    draftId=draft["draftId"],
+                    draftVersionId=draft["versionId"],
+                    placedInStudio=True,
+                    placement=placement,
+                )
+            ctx["placedInStudio"] = True
+            ctx["placedModel"] = {
+                "modelId": model_id,
+                "draftId": draft["draftId"],
+                "draftVersionId": draft["versionId"],
+                "name": place_name,
+                "placement": placement,
+            }
+            receipt["draftId"] = draft["draftId"]
+            receipt["draftVersionId"] = draft["versionId"]
+            receipt["placedInStudio"] = True
+            receipt["summary"] = (
+                f"已将草稿「{place_name}」（{draft['draftId']}@{draft['versionId']}）"
+                f"入场到 Studio 并回读 {len(write_args['parts'])} 个部件。"
+            )
+        return receipt
     except sqlite3.IntegrityError:
         return _failure("已有 Studio 写入待核对，未重复发送。", "conflict")
     except Exception as error:

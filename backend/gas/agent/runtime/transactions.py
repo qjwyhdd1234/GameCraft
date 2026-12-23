@@ -354,24 +354,43 @@ async def reconcile(agent, project, session, token):
         return out
 
 
-async def undo(agent, project, session, token):
+async def undo(agent, project, session, token, *, operation_id=None):
     from . import editors, project as files
 
     j = agent.journal
     ctx = _bound(agent, project, session, token)
     current = ctx["context_ok"]
     undone = []
+    undone_tools = []
+    target_op_id = str(operation_id or "").strip() or None
     async with agent.write_lock:
         ops = j.writes(token)
         if any(op["state"] in ("unknown", "sent", "undoing") for op in ops):
             raise ValueError("存在结果未确认的操作，请先核对现场。")
+
+        candidates = []
         for op in ops:
             if op["state"] not in ("verified", "partial"):
                 continue
-            item = json.loads(op["result"])
+            item = json.loads(op["result"] or "{}")
             key = item.get("undoToken")
             if not key:
                 continue
+            candidates.append((op, item, key))
+
+        if target_op_id is not None:
+            selected = [
+                (op, item, key)
+                for (op, item, key) in candidates
+                if op["id"] == target_op_id or key == target_op_id
+            ]
+            if not selected:
+                raise ValueError("未找到指定的可撤销单步操作或该操作已撤销。")
+            work_list = selected
+        else:
+            work_list = candidates
+
+        for op, item, key in work_list:
             if not current():
                 raise ValueError("工程已变化，停止撤销。")
             if op["tool"].startswith("scene."):
@@ -400,10 +419,33 @@ async def undo(agent, project, session, token):
                 return dict(ok=False, error=res.get("summary") or "撤销未确认", undone=undone)
             j.mark(op["id"], "undone")
             undone.append(op["id"])
+            undone_tools.append(op["tool"])
             j.event(token, "undone", dict(callId=op["id"], summary=res.get("summary")))
-    if not undone:
-        raise ValueError("没有可撤回的改动或已经撤回。")
-    j.record_undo(token)
-    if hasattr(j, "mark_task_undone"):
-        j.mark_task_undone(session, project, token)
+
+        if not undone:
+            raise ValueError("没有可撤回的改动或已经撤回。")
+
+        remaining_ops = [
+            op
+            for op in j.writes(token)
+            if op["state"] in ("verified", "partial")
+            and json.loads(op["result"] or "{}").get("undoToken")
+        ]
+        if target_op_id is not None and remaining_ops:
+            if hasattr(j, "mark_task_undone"):
+                j.mark_task_undone(session, project, token, call_ids=set(undone))
+            return dict(
+                ok=True,
+                undone=undone,
+                partialUndo=True,
+                remainingCount=len(remaining_ops),
+                summary=(
+                    f"已核对撤回单步改动（{', '.join(undone_tools)}），"
+                    f"其余 {len(remaining_ops)} 项改动与独立保存的草稿仍保留。"
+                ),
+            )
+
+        j.record_undo(token)
+        if hasattr(j, "mark_task_undone"):
+            j.mark_task_undone(session, project, token)
     return dict(ok=True, undone=undone, summary=f"已核对撤回 {len(undone)} 批改动。独立保存的草稿仍保留。")

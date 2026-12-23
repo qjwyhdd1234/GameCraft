@@ -884,9 +884,10 @@ class Journal:
             updated = c.execute("SELECT * FROM agent_tasks WHERE id=?", (task_id,)).fetchone()
             return self._hydrate_task(updated)
 
-    def mark_task_undone(self, session, project, run_id):
+    def mark_task_undone(self, session, project, run_id, *, call_ids=None):
         now = time.time()
         changed = 0
+        target_calls = set(call_ids) if call_ids is not None else None
         with self.connect() as c:
             rows = c.execute(
                 "SELECT * FROM agent_tasks WHERE session=? AND project=?",
@@ -894,7 +895,14 @@ class Journal:
             ).fetchall()
             for row in rows:
                 completed = json.loads(row["completed_ops_json"] or "[]")
-                remaining = [op for op in completed if op.get("runId") != run_id]
+                if target_calls is not None:
+                    remaining = [
+                        op
+                        for op in completed
+                        if not (op.get("runId") == run_id and op.get("callId") in target_calls)
+                    ]
+                else:
+                    remaining = [op for op in completed if op.get("runId") != run_id]
                 if len(remaining) == len(completed):
                     continue
                 failed = json.loads(row["failed_ops_json"] or "[]")
@@ -966,7 +974,33 @@ class Journal:
             updated = c.execute("SELECT * FROM agent_tasks WHERE id=?", (task_id,)).fetchone()
             return self._hydrate_task(updated)
 
-    def resume_task(self, task_id, session, project):
+    def get_latest_project_task(self, project, *, statuses=("active", "waiting_user", "paused", "partial")):
+        if not project:
+            return None
+        allowed = tuple(str(s) for s in statuses if s)
+        if not allowed:
+            return None
+        placeholders = ",".join("?" for _ in allowed)
+        with self.connect() as c:
+            row = c.execute(
+                f"SELECT * FROM agent_tasks WHERE project=? AND status IN ({placeholders}) "
+                "ORDER BY updated_at DESC, rowid DESC LIMIT 1",
+                (project, *allowed),
+            ).fetchone()
+        return self._hydrate_task(row) if row else None
+
+    def list_project_tasks(self, project, limit=10):
+        if not project:
+            return []
+        cap = max(1, min(int(limit or 10), 100))
+        with self.connect() as c:
+            rows = c.execute(
+                "SELECT * FROM agent_tasks WHERE project=? ORDER BY updated_at DESC, rowid DESC LIMIT ?",
+                (project, cap),
+            ).fetchall()
+        return [self._hydrate_task(r) for r in rows]
+
+    def resume_task(self, task_id, session, project, *, allow_cross_session=False):
         if not task_id:
             return None
         now = time.time()
@@ -975,6 +1009,11 @@ class Journal:
                 "SELECT * FROM agent_tasks WHERE id=? AND session=? AND project=?",
                 (task_id, session, project),
             ).fetchone()
+            if not row and allow_cross_session:
+                row = c.execute(
+                    "SELECT * FROM agent_tasks WHERE id=? AND project=?",
+                    (task_id, project),
+                ).fetchone()
             if not row:
                 return None
             c.execute(
@@ -983,8 +1022,8 @@ class Journal:
                 (now, session, project, task_id),
             )
             c.execute(
-                "UPDATE agent_tasks SET status='active',version=version+1,updated_at=? WHERE id=?",
-                (now, task_id),
+                "UPDATE agent_tasks SET session=?,status='active',version=version+1,updated_at=? WHERE id=?",
+                (session, now, task_id),
             )
             updated = c.execute("SELECT * FROM agent_tasks WHERE id=?", (task_id,)).fetchone()
             return self._hydrate_task(updated)

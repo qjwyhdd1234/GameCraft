@@ -2,15 +2,23 @@
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
 from typing import Any
 
 SCHEMAS: dict[str, str] = {
-    "task.inspect": "{taskId?:string} read the active or specified task progress in this session/project",
+    "task.inspect": (
+        "{taskId?:string,scope?:'session'|'project'} read the active or specified task progress "
+        "(use scope='project' to inspect cross-session project continuity)"
+    ),
     "task.create": (
         "{title?:string,goals?:Goal[]} start a new task and pause any previous active task in this session; "
         'Goal={"id"?:string,"target":string,"effect"?:string}'
     ),
-    "task.resume": "{taskId:string} resume a paused or prior task in this session and project",
+    "task.resume": (
+        "{taskId?:string,scope?:'session'|'project'} resume a paused or prior task in this session "
+        "(use scope='project' to resume a task from an earlier session in the same project)"
+    ),
     "task.revise": (
         "{taskId?:string,goals:Goal[],replace?:bool} revise or replace goals on the active or specified task "
         "(replace defaults to true)"
@@ -21,13 +29,16 @@ SCHEMAS: dict[str, str] = {
 }
 
 
-def _ok(summary: str, task: dict[str, Any] | None, action: str) -> dict[str, Any]:
+def _ok(summary: str, task: dict[str, Any] | None, action: str, *, extra: dict[str, Any] | None = None) -> dict[str, Any]:
+    data: dict[str, Any] = {"task": task, "action": action}
+    if extra:
+        data.update(extra)
     return {
         "ok": True,
         "verified": True,
         "mutated": False,
         "status": "verified",
-        "data": {"task": task, "action": action},
+        "data": data,
         "summary": summary,
     }
 
@@ -40,6 +51,89 @@ def _err(summary: str) -> dict[str, Any]:
         "status": "rejected",
         "data": {},
         "summary": summary,
+    }
+
+
+def _project_continuity_summary(journal: Any, ctx: dict[str, Any], pid: str) -> dict[str, Any]:
+    """Read-only continuity snapshot scoped strictly to projectId (saved drafts, recent evidence, recent tasks)."""
+    drafts_out: list[dict[str, Any]] = []
+    evidence_out: list[dict[str, Any]] = []
+    tasks_out: list[dict[str, Any]] = []
+
+    data_dir_raw = ctx.get("dataDir")
+    if data_dir_raw:
+        data_dir = Path(data_dir_raw)
+        try:
+            from ..creator_workbench_tools import AssetWorkbenchManager, workbench_service
+
+            store = workbench_service(AssetWorkbenchManager, data_dir)
+            store.reload_state()
+            for d in reversed(store.list_drafts()):
+                if d.get("status") != "ready" or not d.get("parts"):
+                    continue
+                dpid = d.get("projectId") or (d.get("meta") or {}).get("projectId")
+                if dpid and str(dpid) != pid:
+                    continue
+                drafts_out.append(
+                    {
+                        "draftId": d.get("draftId"),
+                        "versionId": d.get("versionId"),
+                        "name": d.get("name"),
+                        "partCount": len(d.get("parts") or []),
+                    }
+                )
+                if len(drafts_out) >= 5:
+                    break
+        except Exception:
+            pass
+
+        try:
+            from . import evidence as _evidence
+
+            ev_dir = _evidence._evidence_dir(data_dir, pid)
+            if ev_dir.is_dir():
+                for mf in sorted(ev_dir.glob("ev_*.json"), key=lambda p: p.stat().st_mtime, reverse=True):
+                    try:
+                        rec = json.loads(mf.read_text(encoding="utf-8"))
+                    except Exception:
+                        continue
+                    if not isinstance(rec, dict):
+                        continue
+                    if rec.get("projectId") and str(rec["projectId"]) != pid:
+                        continue
+                    evidence_out.append(
+                        {
+                            "evidenceId": rec.get("evidenceId"),
+                            "kind": rec.get("kind"),
+                            "label": rec.get("label"),
+                            "capturedAt": rec.get("capturedAt"),
+                        }
+                    )
+                    if len(evidence_out) >= 5:
+                        break
+        except Exception:
+            pass
+
+    if hasattr(journal, "list_project_tasks"):
+        try:
+            for t in journal.list_project_tasks(pid, limit=5):
+                tasks_out.append(
+                    {
+                        "id": t.get("id"),
+                        "title": t.get("title"),
+                        "status": t.get("status"),
+                        "session": t.get("session"),
+                        "updatedAt": t.get("updatedAt"),
+                    }
+                )
+        except Exception:
+            pass
+
+    return {
+        "projectId": pid,
+        "recentDrafts": drafts_out,
+        "recentEvidence": evidence_out,
+        "recentTasks": tasks_out,
     }
 
 
@@ -96,9 +190,30 @@ async def invoke(agent: Any, name: str, args: dict[str, Any], ctx: dict[str, Any
         return _err("缺少会话或工程标识。")
     try:
         if name == "task.inspect":
-            if set(args) - {"taskId"}:
-                raise ValueError("task.inspect 仅接受可选 taskId。")
+            if set(args) - {"taskId", "scope"}:
+                raise ValueError("task.inspect 仅接受可选 taskId 与 scope。")
+            scope = str(args.get("scope") or "session").strip().lower()
+            if scope not in ("session", "project"):
+                raise ValueError("scope 必须为 session 或 project。")
             explicit = str(args.get("taskId") or "").strip()
+            if scope == "project":
+                if explicit:
+                    task = journal.get_task(explicit, project=pid)
+                else:
+                    task = journal.get_active_task(sid, pid) or (
+                        journal.get_latest_project_task(pid)
+                        if hasattr(journal, "get_latest_project_task")
+                        else None
+                    )
+                if explicit and not task:
+                    raise ValueError("未找到当前工程下的指定任务。")
+                continuity = _project_continuity_summary(journal, ctx, pid)
+                return _ok(
+                    "已读取工程跨会话任务进度与延续上下文。" if task else "当前工程暂无进行中任务，已返回延续上下文。",
+                    task,
+                    "inspect",
+                    extra={"scope": "project", "continuity": continuity},
+                )
             task = (
                 journal.get_task(explicit, session=sid, project=pid)
                 if explicit
@@ -129,9 +244,43 @@ async def invoke(agent: Any, name: str, args: dict[str, Any], ctx: dict[str, Any
             return _ok(f"已创建新任务 {task['id']}。", task, "create")
 
         if name == "task.resume":
-            if set(args) != {"taskId"} or not isinstance(args.get("taskId"), str) or not args["taskId"].strip():
+            if set(args) - {"taskId", "scope"}:
+                raise ValueError("task.resume 仅接受 taskId 与可选 scope。")
+            scope = str(args.get("scope") or "session").strip().lower()
+            if scope not in ("session", "project"):
+                raise ValueError("scope 必须为 session 或 project。")
+            raw_tid = args.get("taskId")
+            tid = raw_tid.strip() if isinstance(raw_tid, str) else ""
+            if scope == "project":
+                prev_session = None
+                if not tid:
+                    latest = (
+                        journal.get_latest_project_task(pid)
+                        if hasattr(journal, "get_latest_project_task")
+                        else None
+                    )
+                    if not latest:
+                        raise ValueError("当前工程没有可恢复的历史任务。")
+                    tid = latest["id"]
+                    prev_session = latest.get("session")
+                else:
+                    found = journal.get_task(tid, project=pid)
+                    if not found:
+                        raise ValueError("未找到当前工程下的指定任务。")
+                    prev_session = found.get("session")
+                task = journal.resume_task(tid, sid, pid, allow_cross_session=True)
+                if not task:
+                    raise ValueError("未找到当前工程下的指定任务。")
+                ctx["activeTask"] = task
+                continuity = _project_continuity_summary(journal, ctx, pid)
+                extra: dict[str, Any] = {"scope": "project", "continuity": continuity}
+                if prev_session and prev_session != sid:
+                    extra["resumedFromSession"] = prev_session
+                return _ok(f"已跨会话恢复工程任务 {task['id']}。", task, "resume", extra=extra)
+
+            if not tid:
                 raise ValueError("task.resume 需要有效的 taskId。")
-            task = journal.resume_task(args["taskId"].strip(), sid, pid)
+            task = journal.resume_task(tid, sid, pid)
             if not task:
                 raise ValueError("未找到当前工程与会话下的指定任务。")
             ctx["activeTask"] = task

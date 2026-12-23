@@ -23,6 +23,7 @@ READS: frozenset[str] = frozenset(
         "project.search",
         "project.check",
         "evidence.read",
+        "evidence.compare",
         "skills.search",
         "skills.read",
         "tools.describe",
@@ -36,6 +37,7 @@ _EFFECTS: dict[str, str] = {
     "project.undo": "undo",
     "scene.create": "create",
     "scene.patch": "patch",
+    "scene.place_model": "create",
     "scene.undo": "undo",
     "model.create": "create",
     "model.patch": "patch",
@@ -89,6 +91,8 @@ def operation_target(tool: str, args: dict[str, Any] | None = None) -> str:
         return normalize_rel_path(args.get("path", ""))
     if tool == "scene.create":
         return str(args.get("name", "")).strip()
+    if tool == "scene.place_model":
+        return str(args.get("name") or args.get("draftId") or "").strip()
     if tool == "scene.patch":
         changes = args.get("changes")
         if isinstance(changes, list):

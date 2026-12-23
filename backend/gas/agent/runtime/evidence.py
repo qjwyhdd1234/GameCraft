@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import re
 import time
@@ -15,6 +16,10 @@ SCHEMAS: dict[str, str] = {
         '{"evidenceId?":"ev_...","runId?":"run_...","kind?":"list|screenshot|receipt|events|report",'
         '"limit?":20,"includeBase64?":false} read screenshots, operation receipts, or event logs '
         "scoped to the current project and session."
+    ),
+    "evidence.compare": (
+        '{"beforeEvidenceId":"ev_...","afterEvidenceId":"ev_..."} compare two saved evidence records '
+        "in the current project and session, returning digest equality, byte/dimension deltas, and metadata diff (read-only)."
     ),
 }
 
@@ -116,12 +121,30 @@ def _load_records(ev_dir: Path, project_id: str, session_id: str, limit: int) ->
     return records
 
 
+def _load_scoped_evidence(
+    ev_dir: Path, ev_id: str, project_id: str, session_id: str
+) -> tuple[dict[str, Any] | None, str | None]:
+    if not _ID_RE.fullmatch(ev_id):
+        return None, f"Invalid evidenceId: {ev_id}"
+    meta_path = (ev_dir / f"{ev_id}.json").resolve()
+    if meta_path.parent != ev_dir.resolve() or not meta_path.is_file():
+        return None, f"Evidence not found: {ev_id}"
+    try:
+        rec = json.loads(meta_path.read_text(encoding="utf-8"))
+    except Exception:
+        return None, f"Corrupted evidence metadata: {ev_id}"
+    if not isinstance(rec, dict):
+        return None, f"Corrupted evidence metadata: {ev_id}"
+    if rec.get("projectId") and project_id and rec.get("projectId") != project_id:
+        return None, "Evidence belongs to another project"
+    if rec.get("sessionId") and session_id and rec.get("sessionId") != session_id:
+        return None, "Evidence belongs to another session"
+    return rec, None
+
+
 async def invoke(agent: Any, name: str, args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
-    if name != "evidence.read" or not isinstance(args, dict):
+    if name not in SCHEMAS or not isinstance(args, dict):
         return _fail("Invalid evidence tool or arguments")
-    allowed_keys = {"evidenceId", "runId", "kind", "limit", "includeBase64"}
-    if not set(args) <= allowed_keys:
-        return _fail(f"Unsupported arguments: {sorted(set(args) - allowed_keys)}")
 
     context_ok = ctx.get("context_ok")
     if callable(context_ok) and not context_ok():
@@ -131,6 +154,77 @@ async def invoke(agent: Any, name: str, args: dict[str, Any], ctx: dict[str, Any
     project_id = str(ctx.get("projectId") or "")
     session_id = str(ctx.get("sessionId") or "")
     ev_dir = _evidence_dir(data_dir, project_id)
+
+    if name == "evidence.compare":
+        if set(args) != {"beforeEvidenceId", "afterEvidenceId"}:
+            return _fail("evidence.compare requires beforeEvidenceId and afterEvidenceId")
+        before_id = str(args.get("beforeEvidenceId") or "").strip()
+        after_id = str(args.get("afterEvidenceId") or "").strip()
+        before_rec, err = _load_scoped_evidence(ev_dir, before_id, project_id, session_id)
+        if err or before_rec is None:
+            return _fail(err or "Before evidence unavailable")
+        after_rec, err = _load_scoped_evidence(ev_dir, after_id, project_id, session_id)
+        if err or after_rec is None:
+            return _fail(err or "After evidence unavailable")
+        before_path = Path(str(before_rec.get("path") or ""))
+        after_path = Path(str(after_rec.get("path") or ""))
+        if not before_path.is_file() or not after_path.is_file():
+            return _fail("Evidence file missing on disk")
+        before_bytes = before_path.read_bytes()
+        after_bytes = after_path.read_bytes()
+        before_sha = hashlib.sha256(before_bytes).hexdigest()
+        after_sha = hashlib.sha256(after_bytes).hexdigest()
+        changed = before_sha != after_sha
+        bw, bh = before_rec.get("width"), before_rec.get("height")
+        aw, ah = after_rec.get("width"), after_rec.get("height")
+        same_dims = (bw == aw) and (bh == ah)
+        bt, at = before_rec.get("capturedAt"), after_rec.get("capturedAt")
+        time_delta = round(float(at) - float(bt), 3) if isinstance(bt, (int, float)) and isinstance(at, (int, float)) else None
+        summary = (
+            f"已对比证据 {before_id} 与 {after_id}："
+            + ("内容已变化" if changed else "内容完全一致")
+            + f"（字节差 {len(after_bytes) - len(before_bytes):+d}）。"
+        )
+        return {
+            "ok": True,
+            "verified": True,
+            "mutated": False,
+            "status": "verified",
+            "data": {
+                "before": {
+                    "evidenceId": before_id,
+                    "kind": before_rec.get("kind"),
+                    "label": before_rec.get("label"),
+                    "bytes": len(before_bytes),
+                    "width": bw,
+                    "height": bh,
+                    "mimeType": before_rec.get("mimeType"),
+                    "capturedAt": bt,
+                    "sha256": before_sha,
+                },
+                "after": {
+                    "evidenceId": after_id,
+                    "kind": after_rec.get("kind"),
+                    "label": after_rec.get("label"),
+                    "bytes": len(after_bytes),
+                    "width": aw,
+                    "height": ah,
+                    "mimeType": after_rec.get("mimeType"),
+                    "capturedAt": at,
+                    "sha256": after_sha,
+                },
+                "changed": changed,
+                "identical": not changed,
+                "bytesDelta": len(after_bytes) - len(before_bytes),
+                "sameDimensions": same_dims,
+                "timeDeltaSec": time_delta,
+            },
+            "summary": summary,
+        }
+
+    allowed_keys = {"evidenceId", "runId", "kind", "limit", "includeBase64"}
+    if not set(args) <= allowed_keys:
+        return _fail(f"Unsupported arguments: {sorted(set(args) - allowed_keys)}")
 
     kind = str(args.get("kind") or "").strip().lower()
     ev_id = str(args.get("evidenceId") or "").strip()
