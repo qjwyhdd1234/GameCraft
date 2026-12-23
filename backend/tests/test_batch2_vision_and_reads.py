@@ -390,5 +390,228 @@ class Batch2S2S3SkillContractTests(unittest.TestCase):
         self.assertEqual(hits, [])
 
 
+class Batch21RemediationTests(unittest.TestCase):
+    def test_p0_01_scene_resolve_follow_up_by_candidate_id(self) -> None:
+        mgr = viewport_stream.ViewportStreamManager(_FakeBridge())
+        mgr._crop_mode = "full"
+        mgr._ingest_bgr_frame(np.full((120, 160, 3), 90, dtype=np.uint8), 0.0)
+        snap = mgr.get_latest_frame_snapshot()
+        assert snap is not None
+
+        identity = {"workspace": "w1", "place": "1", "universe": "2", "version": "3"}
+        bridge = _FakeBridge(
+            responses=[
+                {
+                    "ok": True,
+                    "candidates": [
+                        {
+                            "candidateId": "01",
+                            "id": "gc_ground",
+                            "name": "PlayableGround",
+                            "className": "Part",
+                            "fullName": "Workspace.PlayableGround",
+                            "box2d": [0.0, 0.5, 1.0, 1.0],
+                        },
+                        {
+                            "candidateId": "02",
+                            "id": "gc_sapling_2",
+                            "name": "CompanionSapling_2",
+                            "className": "Model",
+                            "fullName": "Workspace.CompanionSapling_2",
+                            "box2d": [0.2, 0.3, 0.35, 0.6],
+                        },
+                    ],
+                    "count": 2,
+                    "viewportSize": [872, 440],
+                }
+            ]
+        )
+        agent = SimpleNamespace(studio_bridge=bridge, viewport_stream=mgr)
+        ctx = {
+            "allowStudio": True,
+            "context_ok": lambda: True,
+            "studioId": "studio_1",
+            "studioFile": "demo.rbxl",
+            "studioTarget": {"file": "demo.rbxl", "name": "demo", "placeName": "demo", "placeId": 1, "universeId": 2},
+            "sceneIdentity": identity,
+            "sceneSelection": [],
+            "projectId": "p1",
+            "sessionId": "s1",
+        }
+        r1 = asyncio.run(
+            scene.invoke(
+                agent,
+                "scene.resolve",
+                {"frameId": snap["frameId"], "generation": snap["generation"], "box": [0.0, 0.0, 1.0, 1.0]},
+                ctx,
+            )
+        )
+        self.assertTrue(r1["ok"])
+        self.assertEqual(len(r1["data"]["candidates"]), 2)
+
+        # Immediate follow-up referencing candidate "02" on the same frame/generation MUST succeed
+        r2 = asyncio.run(
+            scene.invoke(
+                agent,
+                "scene.resolve",
+                {"frameId": snap["frameId"], "generation": snap["generation"], "candidate": "02"},
+                ctx,
+            )
+        )
+        self.assertTrue(r2["ok"], r2)
+        c2 = r2["data"].get("candidate") or (r2["data"].get("candidates") or [{}])[0]
+        self.assertEqual(c2["name"], "CompanionSapling_2")
+        self.assertEqual(c2["id"], "gc_sapling_2")
+        self.assertTrue(str(r2["data"]["targetRef"]).startswith("tref_"))
+
+    def test_p0_02_03_04_05_06_viewport_pick_readonly_stop_clear_and_camera_drift(self) -> None:
+        cam_a = {"position": [0.0, 10.0, 20.0], "lookVector": [0.0, 0.0, -1.0], "fov": 52.0, "viewportSize": [872, 440]}
+        cam_b = {"position": [50.0, 10.0, 20.0], "lookVector": [0.0, 0.0, -1.0], "fov": 52.0, "viewportSize": [872, 440]}
+        bridge = _FakeBridge(
+            responses=[
+                {
+                    "ok": True,
+                    "name": "雨夜松树_10",
+                    "partName": "Trunk",
+                    "className": "Model",
+                    "fullName": "Workspace.foliage.雨夜松树_10",
+                    "instanceId": "gc_pine_v2_010",
+                    "hitPart": "Workspace.foliage.雨夜松树_10.Trunk",
+                    "hitPartId": "gc_trunk_010",
+                    "nearestModel": "Workspace.foliage.雨夜松树_10",
+                    "nearestModelId": "gc_pine_v2_010",
+                    "outerModel": "Workspace.foliage.雨夜松树_10",
+                    "outerModelId": "gc_pine_v2_010",
+                    "selectionSynced": False,
+                    "camera": cam_a,
+                    "box": {"u1": 0.2, "v1": 0.2, "u2": 0.4, "v2": 0.6},
+                },
+                {
+                    "ok": True,
+                    "camera": cam_b,
+                    "name": "Tree",
+                    "fullName": "Workspace.Tree",
+                },
+                {
+                    "ok": True,
+                    "name": "雨夜松树_10",
+                    "fullName": "Workspace.foliage.雨夜松树_10",
+                    "className": "Model",
+                    "instanceId": "gc_pine_v2_010",
+                    "cameraMoved": False,
+                },
+            ]
+        )
+        mgr = viewport_stream.ViewportStreamManager(bridge)
+        mgr._crop_mode = "full"
+        mgr._running = True
+        mgr.set_camera_snapshot(cam_a)
+        mgr._ingest_bgr_frame(np.full((120, 160, 3), 80, dtype=np.uint8), 0.0)
+        snap = mgr.get_latest_frame_snapshot()
+        assert snap is not None
+        self.assertEqual(snap["alignment"], "camera_aligned")
+
+        # P0-02/P0-03: Default pick_at_uv is strictly read-only (no Selection:Set in Luau)
+        pick_res = asyncio.run(mgr.pick_at_uv(0.5, 0.5, frame_id=snap["frameId"], generation=snap["generation"]))
+        self.assertTrue(pick_res["ok"])
+        self.assertFalse(pick_res["selectionSynced"])
+        self.assertNotIn("Selection:Set(", bridge.calls[0]["code"])
+        self.assertEqual(pick_res["pick"]["instanceId"], "gc_pine_v2_010")
+        self.assertEqual(mgr.get_local_highlight()["instanceId"], "gc_pine_v2_010")
+
+        # P0-06: Camera moved between capture and pick -> CAMERA_DRIFTED
+        drifted = asyncio.run(mgr.pick_at_uv(0.5, 0.5, frame_id=snap["frameId"], generation=snap["generation"]))
+        self.assertFalse(drifted["ok"])
+        self.assertEqual(drifted["errorCode"], "CAMERA_DRIFTED")
+
+        # P0-03: Explicit sync_selection_to_studio calls Selection:Set without camera move
+        sync_res = asyncio.run(mgr.sync_selection_to_studio(instance_id="gc_pine_v2_010"))
+        self.assertTrue(sync_res["ok"])
+        self.assertTrue(sync_res["selectionSynced"])
+        self.assertFalse(sync_res["cameraMoved"])
+        self.assertIn("Selection:Set(", bridge.calls[2]["code"])
+
+        # P0-04: User local highlight override stored cleanly
+        mgr.set_local_highlight({"fullName": "Workspace.foliage.雨夜松树_10", "instanceId": "gc_map_162858608_010", "level": "part"})
+        self.assertEqual(mgr.get_local_highlight()["instanceId"], "gc_map_162858608_010")
+
+        # P0-05: stop() clears _latest_jpeg, ring, and pinned frames
+        mgr.pin_frame(snap["frameId"])
+        mgr.stop()
+        self.assertEqual(mgr._latest_jpeg, b"")
+        self.assertIsNone(mgr.get_latest_frame_snapshot())
+        self.assertIsNone(mgr.get_frame(snap["frameId"]))
+
+    def test_p0_07_reject_null_scope_and_p1_01_read_many_escaped_quotes_and_p1_02_visual_unseen(self) -> None:
+        from gas.agent.runtime import loop as runtime_loop, transactions
+
+        # P0-07: explicit scope=None rejected with ValueError
+        with self.assertRaises(ValueError):
+            asyncio.run(
+                transactions.undo(
+                    SimpleNamespace(),
+                    "p1",
+                    "s1",
+                    "run_x",
+                    scope=None,
+                )
+            )
+
+        # P1-01: escaped quotes + tiny maxChars=10 -> zero content loss across read_many -> read_range cursor pagination
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "proj"
+            data_dir = Path(td) / "data"
+            root.mkdir()
+            data_dir.mkdir()
+            payload_lines = ['"' * 100 for _ in range(50)]  # 5000+ chars of escaped quotes
+            payload = "\n".join(payload_lines)
+            (root / "quotes.txt").write_text(payload, encoding="utf-8")
+            ctx = {"root": root, "dataDir": data_dir, "context_ok": lambda: True}
+
+            first = asyncio.run(project.invoke(None, "project.read_many", {"paths": ["quotes.txt"], "maxChars": 120}, ctx))
+            self.assertTrue(first["ok"])
+            item0 = first["items"][0]
+            self.assertTrue(item0["ok"])
+            self.assertTrue(item0["truncated"])
+            self.assertIsNotNone(item0["nextCursor"])
+            collected = [item0["content"]]
+            cursor = item0["nextCursor"]
+            for _ in range(200):
+                if not cursor:
+                    break
+                nxt = asyncio.run(
+                    project.invoke(None, "project.read_range", {"path": "quotes.txt", "maxChars": 120, "cursor": cursor}, ctx)
+                )
+                self.assertTrue(nxt["ok"], nxt)
+                collected.append(nxt["content"])
+                cursor = nxt.get("nextCursor")
+            self.assertEqual("\n".join(collected), payload)
+
+            tiny = asyncio.run(project.invoke(None, "project.read_many", {"paths": ["quotes.txt"], "maxChars": 10}, ctx))
+            self.assertTrue(tiny["ok"])
+            self.assertLessEqual(len(tiny["items"][0]["content"]), 10)
+
+        # P1-02: visual unseen replies must NOT mark visualReviewed=True
+        self.assertTrue(runtime_loop._indicates_visual_unseen("我没有看到图片，请重新发送"))
+        self.assertTrue(runtime_loop._indicates_visual_unseen("看不见图片，无法判断"))
+        self.assertFalse(runtime_loop._indicates_visual_unseen("画面中两棵松树间距合理，光照自然。"))
+
+    def test_p1_04_and_p1_05_non_string_cursor_and_pure_skill_content(self) -> None:
+        sample_files = sorted(knowledge.KNOWLEDGE_DIR.rglob("*.md"))
+        self.assertTrue(sample_files)
+        skill_id = sample_files[0].stem
+
+        for bad_cursor in (False, 0, [], {}):
+            res = knowledge.load_skill_section(skill_id, section="full", cursor=bad_cursor)  # type: ignore[arg-type]
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["errorCode"], "INVALID_CURSOR")
+
+        page = knowledge.load_skill_section(skill_id, section="full", max_chars=200)
+        self.assertTrue(page["ok"])
+        self.assertNotIn("...[truncated]", page["content"])
+        if page.get("hasMore"):
+            self.assertIn("truncationNotice", page)
+
+
 if __name__ == "__main__":
     unittest.main()

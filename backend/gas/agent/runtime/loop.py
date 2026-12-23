@@ -53,6 +53,39 @@ _PRESERVED_SUMMARY_KEYS = (
 )
 
 
+_VISUAL_UNSEEN_MARKERS = (
+    "看不见",
+    "看不到",
+    "没有看到",
+    "未看到",
+    "没有查看",
+    "未能查看",
+    "无法查看",
+    "无法看到",
+    "看不到图片",
+    "看不见图片",
+    "看不到画面",
+    "看不见画面",
+    "请重新发送",
+    "无法判断",
+    "cannot see",
+    "can't see",
+    "unable to see",
+    "unable to view",
+    "did not receive the image",
+    "didn't receive the image",
+    "no image attached",
+    "image is missing",
+)
+
+
+def _indicates_visual_unseen(text: str) -> bool:
+    low = (text or "").strip().lower()
+    if not low:
+        return True
+    return any(marker in low for marker in _VISUAL_UNSEEN_MARKERS)
+
+
 def _visual_state(ctx: dict) -> dict:
     vs = ctx.get("visualState")
     if not isinstance(vs, dict):
@@ -461,7 +494,16 @@ async def run(agent, req):
                 continue
             valid += 1
             if ctx.pop("_lastVisualAttemptImages", None):
-                _visual_state(ctx)["visualReviewed"] = True
+                vs = _visual_state(ctx)
+                vs["imageResponseReceived"] = True
+                if d.kind in ("finish", "clarify", "reply"):
+                    reply_text = str(getattr(d, "message", "") or getattr(d, "reply", "") or "")
+                    if _indicates_visual_unseen(reply_text):
+                        vs["visualReviewed"] = False
+                    else:
+                        vs["visualReviewed"] = True
+                elif d.kind in ("call", "observe", "tools"):
+                    vs["visualReviewed"] = True
             if d.goals:
                 old_goals = list(active_task.get("goals") or []) if isinstance(active_task, dict) else []
                 old_targets = {

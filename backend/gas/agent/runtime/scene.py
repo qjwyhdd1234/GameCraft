@@ -487,10 +487,11 @@ class _Scene:
     async def resolve(self, args: Json, *, agent: Any = None) -> Json:
         frame_id = args.get("frameId")
         generation = args.get("generation")
+        bound_frame: Json | None = None
+        vs = getattr(agent, "viewport_stream", None) if agent is not None else None
         if frame_id is not None:
-            vs = getattr(agent, "viewport_stream", None) if agent is not None else None
-            bound = vs.get_frame(frame_id, generation=generation) if vs is not None and hasattr(vs, "get_frame") else None
-            if bound is None:
+            bound_frame = vs.get_frame(frame_id, generation=generation) if vs is not None and hasattr(vs, "get_frame") else None
+            if bound_frame is None:
                 return dict(
                     ok=False,
                     mutated=False,
@@ -501,26 +502,63 @@ class _Scene:
                     data={"frameId": frame_id, "generation": generation},
                     summary=f"帧 {frame_id} 已过期或流代次变化（STALE_FRAME）。",
                 )
-            generation = bound.get("generation", generation)
+            generation = bound_frame.get("generation", generation)
 
         candidates: list[Json] = []
         viewport_size = None
+        resolved_camera: Json | None = None
+        spatial_alignment = bound_frame.get("alignment", "image_only") if isinstance(bound_frame, dict) else "live_studio"
+
         if args.get("candidate") is not None:
             want = str(args["candidate"]).strip()
             pool: list[Json] = []
+
+            # 1) Check frame-scoped candidate index first (populated by prior scene.resolve calls)
+            cand_index = self.ctx.get("_candidateIndex")
+            if isinstance(cand_index, dict):
+                if frame_id is not None:
+                    scoped = cand_index.get((frame_id, generation))
+                    if isinstance(scoped, list):
+                        pool.extend(item for item in scoped if isinstance(item, dict))
+                for _k, scoped_list in reversed(list(cand_index.items())):
+                    if isinstance(scoped_list, list):
+                        pool.extend(item for item in scoped_list if isinstance(item, dict))
+
+            # 2) Check ctx["candidates"], active user highlight, stored _targetRefs, and ctx["picks"]
+            if vs is not None and hasattr(vs, "get_local_highlight"):
+                hl = vs.get_local_highlight()
+                if isinstance(hl, dict):
+                    pool.append(hl)
             for key in ("candidates", "picks"):
                 raw_list = self.ctx.get(key)
                 if isinstance(raw_list, list):
                     pool.extend(item for item in raw_list if isinstance(item, dict))
-            for item in pool:
-                if want in {
-                    str(item.get("candidateId") or ""),
-                    str(item.get("id") or ""),
-                    str(item.get("fullName") or ""),
-                    str(item.get("name") or ""),
-                }:
-                    candidates.append(dict(item))
-                    break
+            trefs = self.ctx.get("_targetRefs")
+            if isinstance(trefs, dict):
+                if want in trefs and isinstance(trefs[want], dict):
+                    primary_hit = trefs[want].get("primary")
+                    if isinstance(primary_hit, dict):
+                        candidates.append(dict(primary_hit))
+                if not candidates:
+                    for ref_entry in reversed(list(trefs.values())):
+                        if not isinstance(ref_entry, dict):
+                            continue
+                        for item in ref_entry.get("candidates") or []:
+                            if isinstance(item, dict):
+                                pool.append(item)
+
+            if not candidates:
+                for item in pool:
+                    if want in {
+                        str(item.get("candidateId") or ""),
+                        str(item.get("id") or ""),
+                        str(item.get("instanceId") or ""),
+                        str(item.get("fullName") or ""),
+                        str(item.get("name") or ""),
+                    }:
+                        candidates.append(dict(item))
+                        break
+
             if not candidates:
                 return dict(
                     ok=False,
@@ -541,9 +579,50 @@ class _Scene:
                 payload["box"] = args["box"]
             res = await _execute(self.bridge, self.sid, payload)
             await self.guard()
-            _check(res.get("ok") is True, res.get("error", "Studio 空间定位失败。"))  # read-only
+            _check(res.get("ok") is True, res.get("error", "Studio 空间定位失败。"))
             candidates = list(res.get("candidates") or [])
             viewport_size = res.get("viewportSize")
+            resolved_camera = res.get("camera") if isinstance(res.get("camera"), dict) else None
+
+            # Verify bound frame camera alignment if frameId was explicitly supplied
+            if isinstance(bound_frame, dict) and isinstance(bound_frame.get("camera"), dict) and isinstance(resolved_camera, dict):
+                bc = bound_frame["camera"]
+                bpos = bc.get("position")
+                rpos = resolved_camera.get("position")
+                blook = bc.get("lookVector")
+                rlook = resolved_camera.get("lookVector")
+                drifted = False
+                if isinstance(bpos, list) and len(bpos) == 3 and isinstance(rpos, list) and len(rpos) == 3:
+                    dist_sq = sum((float(bpos[i]) - float(rpos[i])) ** 2 for i in range(3))
+                    if dist_sq > 0.05 * 0.05:
+                        drifted = True
+                if not drifted and isinstance(blook, list) and len(blook) == 3 and isinstance(rlook, list) and len(rlook) == 3:
+                    dot = sum(float(blook[i]) * float(rlook[i]) for i in range(3))
+                    if dot < 0.998:
+                        drifted = True
+                if drifted:
+                    return dict(
+                        ok=False,
+                        mutated=False,
+                        verified=False,
+                        status="rejected",
+                        errorCode="CAMERA_DRIFTED",
+                        error=f"Studio camera moved since frame {frame_id} was captured; refusing mismatched 3D raycast.",
+                        data={"frameId": frame_id, "generation": generation, "frameCamera": bc, "currentCamera": resolved_camera},
+                        summary=f"帧 {frame_id} 捕获后相机已移动（CAMERA_DRIFTED），已拒绝按旧画面误定位。",
+                    )
+                spatial_alignment = "camera_aligned"
+
+        # Persist resolved candidates back into unified context so subsequent candidate="02" lookups succeed
+        if candidates:
+            existing_cands = self.ctx.get("candidates")
+            if args.get("candidate") is None:
+                self.ctx["candidates"] = [dict(c) for c in candidates]
+                cand_index = self.ctx.setdefault("_candidateIndex", {})
+                if isinstance(cand_index, dict):
+                    cand_index[(frame_id, generation)] = [dict(c) for c in candidates]
+            elif not isinstance(existing_cands, list):
+                self.ctx["candidates"] = [dict(c) for c in candidates]
 
         primary = candidates[0] if candidates else None
         target_ref = f"tref_{uuid.uuid4().hex[:12]}" if primary is not None else None
@@ -562,12 +641,15 @@ class _Scene:
             "targetRef": target_ref,
             "frameId": frame_id,
             "generation": generation,
+            "alignment": spatial_alignment,
             "count": len(candidates),
             "candidates": candidates,
             "primary": primary,
         }
         if viewport_size is not None:
             data["viewportSize"] = viewport_size
+        if resolved_camera is not None:
+            data["camera"] = resolved_camera
         return dict(
             ok=True,
             mutated=False,

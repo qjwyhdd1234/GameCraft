@@ -338,6 +338,12 @@ if q.op == "resolve" then
         candidates = candidates,
         count = #candidates,
         viewportSize = {vw, vh},
+        camera = {
+            position = vec(cam.CFrame.Position),
+            lookVector = vec(cam.CFrame.LookVector),
+            fov = cam.FieldOfView,
+            viewportSize = {vw, vh},
+        },
     })
 end
 local function metadata(o)

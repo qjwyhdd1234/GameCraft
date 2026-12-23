@@ -323,7 +323,19 @@ async def knowledge(agent, name, args, ctx):
     skill_id = str(raw_args.get("id") or "").strip()
     section = str(raw_args.get("section") or "full").strip() or "full"
     sections = raw_args.get("sections") if "sections" in raw_args else None
-    cursor = str(raw_args.get("cursor") or "").strip()
+    raw_cursor = raw_args.get("cursor")
+    if raw_cursor is not None and not isinstance(raw_cursor, str):
+        err = f"Invalid cursor type: expected string, got {type(raw_cursor).__name__}"
+        return {
+            "ok": False,
+            "verified": False,
+            "mutated": False,
+            "errorCode": "INVALID_CURSOR",
+            "error": err,
+            "data": {"ok": False, "errorCode": "INVALID_CURSOR", "error": err},
+            "summary": err,
+        }
+    cursor = raw_cursor.strip() if isinstance(raw_cursor, str) else ""
     raw_max = raw_args.get("maxChars")
     try:
         max_chars = max(200, min(14000, int(raw_max))) if raw_max is not None else 3000

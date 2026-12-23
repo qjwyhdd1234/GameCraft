@@ -6237,12 +6237,16 @@ def create_app(
     async def api_viewport_stream_pick(payload: dict[str, Any]):
         raw_fid = payload.get("frameId")
         raw_gen = payload.get("generation")
-        return await viewport_stream.pick_at_uv(
+        res = await viewport_stream.pick_at_uv(
             float(payload.get("u", 0.5)),
             float(payload.get("v", 0.5)),
             frame_id=int(raw_fid) if raw_fid is not None else None,
             generation=int(raw_gen) if raw_gen is not None else None,
+            sync_selection=bool(payload.get("syncSelection", False)),
         )
+        if not res.get("ok") and res.get("errorCode") in ("STALE_FRAME", "CAMERA_DRIFTED"):
+            return JSONResponse(status_code=409, content=res)
+        return res
 
     @app.post("/api/viewport-stream/locate")
     async def api_viewport_stream_locate(payload: dict[str, Any]):

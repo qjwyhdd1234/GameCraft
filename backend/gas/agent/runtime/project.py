@@ -590,7 +590,7 @@ def _slice_by_char_and_json_budget(text: str, char_budget: int, json_budget: int
     return chunk[:best]
 
 
-def _read_range(directory, filename, path, args, active):
+def _read_range(directory, filename, path, args, active, *, json_budget: int | None = None):
     suffix = Path(filename).suffix.lower()
     _require(suffix in _TEXT, "Unsupported project file")
     start_raw = args.get("startLine", 1)
@@ -674,9 +674,10 @@ def _read_range(directory, filename, path, args, active):
         line_text = full_line[cur_off:] if cur_off else full_line
         add_len = len(line_text) + (1 if selected else 0)
         add_json_len = _json_encoded_len(line_text) + (2 if selected else 0)
+        eff_json_cap = _MAX_RANGE_JSON_CHARS if json_budget is None else max(1, min(_MAX_RANGE_JSON_CHARS, int(json_budget)))
         if selected and (
             used_chars + add_len > max_chars_raw
-            or used_json_chars + add_json_len > _MAX_RANGE_JSON_CHARS
+            or used_json_chars + add_json_len > eff_json_cap
         ):
             hit_char_cap = True
             next_start = line_no
@@ -684,9 +685,9 @@ def _read_range(directory, filename, path, args, active):
             break
         if not selected and (
             len(line_text) > max_chars_raw
-            or _json_encoded_len(line_text) > _MAX_RANGE_JSON_CHARS
+            or _json_encoded_len(line_text) > eff_json_cap
         ):
-            chunk = _slice_by_char_and_json_budget(line_text, max_chars_raw, _MAX_RANGE_JSON_CHARS)
+            chunk = _slice_by_char_and_json_budget(line_text, max_chars_raw, eff_json_cap)
             selected.append(chunk)
             actual_end = line_no
             hit_char_cap = True
@@ -849,7 +850,8 @@ def _read_many(stack, root, data, args, active):
 
     for p in paths:
         _require(active(), "Project context changed")
-        if remaining_json <= 256:
+        avail_json = remaining_json - 220
+        if avail_json <= 32:
             fail_count += 1
             items.append(
                 {
@@ -865,19 +867,16 @@ def _read_many(stack, root, data, args, active):
                 }
             )
             continue
-        item_budget = max(256, min(max_chars_raw, remaining_json - 200))
+        item_char_cap = min(max_chars_raw, avail_json)
         try:
             parts = _parts(p)
             directory = _directory(stack, root, parts[:-1], data)
-            sub_args: dict[str, Any] = {"path": p, "startLine": start_raw, "maxChars": item_budget}
+            sub_args: dict[str, Any] = {"path": p, "startLine": start_raw, "maxChars": item_char_cap}
             if end_raw is not None:
                 sub_args["endLine"] = end_raw
-            res = _read_range(directory, parts[-1], p, sub_args, active)
+            res = _read_range(directory, parts[-1], p, sub_args, active, json_budget=avail_json)
             d = res.get("data") if isinstance(res.get("data"), dict) else res
             content_str = str(d.get("content") or "")
-            if _json_encoded_len(content_str) > max(128, remaining_json - 200):
-                content_str = _slice_by_char_and_json_budget(content_str, item_budget, max(128, remaining_json - 200))
-                d = dict(d, content=content_str, truncated=True, eof=False)
             remaining_json -= _json_encoded_len(content_str) + 220
             ok_count += 1
             items.append(

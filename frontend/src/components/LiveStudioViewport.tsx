@@ -33,6 +33,8 @@ interface FocusCandidate {
   index: number;
   name: string;
   fullName: string;
+  instanceId?: string;
+  box2d?: [number, number, number, number];
 }
 
 interface StreamStatus {
@@ -210,20 +212,34 @@ export const LiveStudioViewport: React.FC<Props> = ({
             } else if (msg.type === "pick_ack" && msg.ok && msg.pick?.fullName) {
               onPickRef.current?.(msg.pick.fullName);
               const curMeta = displayedFrameMetaRef.current;
+              const b = msg.pick.box;
+              const box2d: [number, number, number, number] | undefined =
+                b && typeof b.u1 === "number" && typeof b.v1 === "number" && typeof b.u2 === "number" && typeof b.v2 === "number"
+                  ? [b.u1, b.v1, b.u2, b.v2]
+                  : Array.isArray(msg.pick.box2d) && msg.pick.box2d.length === 4
+                    ? (msg.pick.box2d as [number, number, number, number])
+                    : undefined;
               setLocalHighlight({
                 candidateId: msg.pick.candidateId ? String(msg.pick.candidateId) : undefined,
+                instanceId: msg.pick.instanceId ? String(msg.pick.instanceId) : undefined,
                 name: String(msg.pick.name || msg.pick.fullName.split(".").pop() || "Target"),
                 fullName: String(msg.pick.fullName),
                 className: msg.pick.className ? String(msg.pick.className) : undefined,
+                box2d,
                 hitPart: msg.pick.hitPart ? String(msg.pick.hitPart) : String(msg.pick.fullName),
+                hitPartId: msg.pick.hitPartId ? String(msg.pick.hitPartId) : undefined,
                 nearestModel: msg.pick.nearestModel ? String(msg.pick.nearestModel) : String(msg.pick.fullName),
+                nearestModelId: msg.pick.nearestModelId ? String(msg.pick.nearestModelId) : undefined,
                 outerModel: msg.pick.outerModel ? String(msg.pick.outerModel) : String(msg.pick.fullName),
+                outerModelId: msg.pick.outerModelId ? String(msg.pick.outerModelId) : undefined,
                 level: "outer",
                 frameId: typeof msg.frameId === "number" ? msg.frameId : curMeta?.frameId,
                 generation: typeof msg.generation === "number" ? msg.generation : curMeta?.generation,
               });
             } else if (msg.type === "pick_ack" && !msg.ok && msg.error) {
               if (msg.error !== "MISS") onToastRef.current(`点选提示：${msg.error}`);
+            } else if (msg.type === "sync_selection_ack") {
+              if (!msg.ok && msg.error) onToastRef.current(`同步选择失败：${msg.error}`);
             } else if (msg.type === "locate_ack") {
               setLocating(false);
               if (!msg.ok && msg.error) onToastRef.current(msg.error);
@@ -389,6 +405,7 @@ export const LiveStudioViewport: React.FC<Props> = ({
           type: "pick",
           u: uv.u,
           v: uv.v,
+          syncSelection: false,
           ...(bound ? { frameId: bound.frameId, generation: bound.generation } : {}),
         });
       }
@@ -914,24 +931,38 @@ export const LiveStudioViewport: React.FC<Props> = ({
         >
           <span style={{ fontSize: 11, color: "rgba(226,232,240,0.8)" }}>候选切换（仅本地高亮）：</span>
           {candidates.map((c) => {
-            const active = (localHighlight?.fullName || activeFocus?.fullName) === c.fullName;
+            const candId = String(c.index).padStart(2, "0");
+            const active = localHighlight
+              ? c.instanceId && localHighlight.instanceId
+                ? localHighlight.instanceId === c.instanceId
+                : localHighlight.candidateId
+                  ? localHighlight.candidateId === candId
+                  : localHighlight.fullName === c.fullName
+              : activeFocus?.fullName === c.fullName;
             return (
               <button
-                key={`${c.index}-${c.fullName}`}
+                key={`${c.index}-${c.instanceId || c.fullName}`}
                 type="button"
                 onClick={() => {
                   const bound = displayedFrameMetaRef.current;
-                  setLocalHighlight({
-                    candidateId: String(c.index).padStart(2, "0"),
+                  const nextHighlight: ViewportCandidateHighlight = {
+                    candidateId: candId,
+                    instanceId: c.instanceId,
                     name: c.name,
                     fullName: c.fullName,
+                    box2d: c.box2d,
                     hitPart: c.fullName,
+                    hitPartId: c.instanceId,
                     nearestModel: c.fullName,
+                    nearestModelId: c.instanceId,
                     outerModel: c.fullName,
+                    outerModelId: c.instanceId,
                     level: "outer",
                     frameId: bound?.frameId,
                     generation: bound?.generation,
-                  });
+                  };
+                  setLocalHighlight(nextHighlight);
+                  sendWs({ type: "set_highlight", highlight: nextHighlight });
                 }}
                 style={{
                   padding: "3px 9px",
@@ -944,11 +975,30 @@ export const LiveStudioViewport: React.FC<Props> = ({
                   cursor: "pointer",
                 }}
               >
-                {c.index}. {c.name}
+                {c.index}. {c.name}{c.instanceId ? ` (${c.instanceId.slice(-6)})` : ""}
               </button>
             );
           })}
         </div>
+      )}
+
+      {/* Visible 2D Local Highlight Box Overlay */}
+      {localHighlight?.box2d && (
+        <div
+          data-testid="local-highlight-box"
+          style={{
+            position: "absolute",
+            left: `${Math.max(0, Math.min(100, localHighlight.box2d[0] * 100))}%`,
+            top: `${Math.max(0, Math.min(100, localHighlight.box2d[1] * 100))}%`,
+            width: `${Math.max(0, Math.min(100, (localHighlight.box2d[2] - localHighlight.box2d[0]) * 100))}%`,
+            height: `${Math.max(0, Math.min(100, (localHighlight.box2d[3] - localHighlight.box2d[1]) * 100))}%`,
+            border: "2px solid #38bdf8",
+            borderRadius: 6,
+            boxShadow: "0 0 0 1px rgba(15,23,42,0.8), 0 0 14px rgba(56,189,248,0.45)",
+            pointerEvents: "none",
+            zIndex: 9,
+          }}
+        />
       )}
 
       {/* Purely Local Candidate Highlight & Ancestor Level Bar (Opt-in Studio Selection Sync) */}
@@ -996,7 +1046,23 @@ export const LiveStudioViewport: React.FC<Props> = ({
             <button
               key={lvl.key}
               type="button"
-              onClick={() => setLocalHighlight((prev) => (prev ? { ...prev, level: lvl.key } : prev))}
+              onClick={() => {
+                setLocalHighlight((prev) => {
+                  if (!prev) return prev;
+                  const next: ViewportCandidateHighlight = {
+                    ...prev,
+                    level: lvl.key,
+                    instanceId:
+                      lvl.key === "part"
+                        ? (prev.hitPartId || prev.instanceId)
+                        : lvl.key === "nearest"
+                          ? (prev.nearestModelId || prev.instanceId)
+                          : (prev.outerModelId || prev.instanceId),
+                  };
+                  sendWs({ type: "set_highlight", highlight: next });
+                  return next;
+                });
+              }}
               style={{
                 padding: "2px 7px",
                 borderRadius: 999,
@@ -1019,7 +1085,17 @@ export const LiveStudioViewport: React.FC<Props> = ({
                   : localHighlight.level === "nearest"
                     ? (localHighlight.nearestModel || localHighlight.fullName)
                     : (localHighlight.outerModel || localHighlight.fullName);
-              sendWs({ type: "locate", query: targetPath });
+              const targetInstanceId =
+                localHighlight.level === "part"
+                  ? (localHighlight.hitPartId || localHighlight.instanceId)
+                  : localHighlight.level === "nearest"
+                    ? (localHighlight.nearestModelId || localHighlight.instanceId)
+                    : (localHighlight.outerModelId || localHighlight.instanceId);
+              sendWs({
+                type: "sync_selection",
+                fullName: targetPath,
+                ...(targetInstanceId ? { instanceId: targetInstanceId } : {}),
+              });
             }}
             style={{
               padding: "2px 8px",
@@ -1035,7 +1111,10 @@ export const LiveStudioViewport: React.FC<Props> = ({
           </button>
           <button
             type="button"
-            onClick={() => setLocalHighlight(null)}
+            onClick={() => {
+              setLocalHighlight(null);
+              sendWs({ type: "set_highlight", highlight: null });
+            }}
             style={{
               padding: "2px 7px",
               borderRadius: 999,

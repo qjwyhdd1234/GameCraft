@@ -1168,8 +1168,22 @@ def load_skill_section(
             "sections": avail,
         }
 
-    if cursor is not None and str(cursor).strip() != "":
-        cur_str = str(cursor).strip()
+    if cursor is not None and cursor != "":
+        if not isinstance(cursor, str):
+            return {
+                "ok": False,
+                "errorCode": "INVALID_CURSOR",
+                "error": f"Invalid cursor type: expected string, got {type(cursor).__name__}",
+                "skillId": Path(skill_id).stem,
+                "version": version,
+                "availableSections": avail,
+                "sections": avail,
+            }
+        cur_str = cursor.strip()
+    else:
+        cur_str = ""
+
+    if cur_str != "":
         if cur_str.startswith("v1:"):
             parts = cur_str.split(":")
             if len(parts) != 4 or not parts[3].isdigit():
@@ -1233,9 +1247,10 @@ def load_skill_section(
     page = full_content[start_offset : start_offset + safe_max]
     end_offset = start_offset + len(page)
     truncated = end_offset < total_chars
-    unclosed_code_fence = (page.count("```") % 2) == 1
+    starts_inside_fence = (full_content[:start_offset].count("```") % 2) == 1
+    unclosed_code_fence = (full_content[:end_offset].count("```") % 2) == 1
     next_cursor = f"v1:{version}:{target_hash}:{end_offset}" if truncated else ""
-    display_content = page + ("\n...[truncated]" if truncated else "")
+    truncation_notice = "...[truncated]" if truncated else ""
 
     rel_name = str(path.relative_to(KNOWLEDGE_DIR)) if path.is_relative_to(KNOWLEDGE_DIR) else path.name
     result: dict[str, Any] = {
@@ -1251,9 +1266,11 @@ def load_skill_section(
         "totalChars": total_chars,
         "nextCursor": next_cursor,
         "truncated": truncated,
+        "truncationNotice": truncation_notice,
+        "startsInsideCodeFence": starts_inside_fence,
         "unclosedCodeFence": unclosed_code_fence,
         "estimatedTokens": estimate_tokens(page),
-        "content": display_content,
+        "content": page,
     }
     if failed_sections:
         result["failedSections"] = failed_sections

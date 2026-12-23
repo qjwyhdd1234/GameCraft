@@ -30,7 +30,7 @@ class MockWebSocket {
   }
 }
 
-describe("LiveStudioViewport Batch 2 V4", () => {
+describe("LiveStudioViewport Batch 2 / 2.1", () => {
   let resolveBitmap: ((bmp: any) => void) | null = null;
   const drawImageSpy = vi.fn();
 
@@ -63,7 +63,7 @@ describe("LiveStudioViewport Batch 2 V4", () => {
     vi.unstubAllGlobals();
   });
 
-  it("commits displayedFrameMeta only after drawImage and forwards frameId/generation on pick and freeze", async () => {
+  it("commits displayedFrameMeta only after drawImage and forwards frameId/generation on freeze and read-only pick", async () => {
     render(
       <LiveStudioViewport
         projectId="proj_1"
@@ -78,7 +78,6 @@ describe("LiveStudioViewport Batch 2 V4", () => {
     const ws = MockWebSocket.instances[0];
     expect(ws).toBeTruthy();
 
-    // Deliver frame 42 + Blob and resolve drawImage -> commits frameId=42, generation=3
     await act(async () => {
       ws.onmessage?.({
         data: JSON.stringify({
@@ -94,7 +93,6 @@ describe("LiveStudioViewport Batch 2 V4", () => {
     });
 
     const freezeBtn = screen.getByText("定格快照");
-    // Before first drawImage resolves, freeze button is disabled so uncommitted frameId=42 cannot be frozen
     expect((freezeBtn as HTMLButtonElement).disabled).toBe(true);
 
     await act(async () => {
@@ -103,7 +101,7 @@ describe("LiveStudioViewport Batch 2 V4", () => {
     });
     expect(drawImageSpy).toHaveBeenCalledTimes(1);
 
-    // Now deliver frame 43 + Blob, but do NOT resolve its createImageBitmap yet
+    // Deliver frame 43 + Blob, but do NOT resolve its createImageBitmap yet
     await act(async () => {
       ws.onmessage?.({
         data: JSON.stringify({
@@ -118,7 +116,6 @@ describe("LiveStudioViewport Batch 2 V4", () => {
       ws.onmessage?.({ data: new Blob(["fake-jpg-43"], { type: "image/jpeg" }) });
     });
 
-    // Freeze while frame 43 is still decoding -> MUST still bind to displayed frame 42!
     await act(async () => {
       fireEvent.click(freezeBtn);
     });
@@ -127,7 +124,6 @@ describe("LiveStudioViewport Batch 2 V4", () => {
       generation: 3,
     });
 
-    // Resolve frame 43 drawImage -> now freeze MUST bind to frame 43!
     await act(async () => {
       resolveBitmap?.({ width: 640, height: 360, close: vi.fn() });
       await Promise.resolve();
@@ -142,7 +138,90 @@ describe("LiveStudioViewport Batch 2 V4", () => {
     });
   });
 
-  it("keeps candidate highlight and ancestor level switching purely local until opt-in sync to Studio, and clears on Escape", async () => {
+  it("renders local highlight box, propagates read-only set_highlight on level/candidate change, and syncs via sync_selection without locate", async () => {
+    render(
+      <LiveStudioViewport
+        projectId="proj_1"
+        zenMode={false}
+        onToggleZenMode={() => {}}
+        onSnapshotFrozen={() => {}}
+        onSendPrompt={() => {}}
+        onToast={() => {}}
+      />,
+    );
+
+    const ws = MockWebSocket.instances[0];
+    // Production pick_at_uv payload shape with 3-tier IDs and 2D box
+    await act(async () => {
+      ws.onmessage?.({
+        data: JSON.stringify({
+          type: "pick_ack",
+          ok: true,
+          selectionSynced: false,
+          frameId: 7,
+          generation: 2,
+          pick: {
+            name: "雨夜松树_10",
+            partName: "Trunk",
+            className: "Model",
+            fullName: "Workspace.Forest.雨夜松树_10",
+            instanceId: "gc_pine_v2_010",
+            hitPart: "Workspace.Forest.雨夜松树_10.Trunk",
+            hitPartId: "gc_trunk_010",
+            nearestModel: "Workspace.Forest.雨夜松树_10",
+            nearestModelId: "gc_pine_v2_010",
+            outerModel: "Workspace.Forest",
+            outerModelId: "gc_forest_root",
+            box: { u1: 0.2, v1: 0.25, u2: 0.45, v2: 0.65 },
+          },
+        }),
+      });
+    });
+
+    expect(screen.getByTestId("local-highlight-bar")).toBeTruthy();
+    expect(screen.getByTestId("local-highlight-box")).toBeTruthy();
+    expect(screen.getByTestId("local-highlight-target").textContent).toContain("Workspace.Forest");
+
+    // Switch to part level -> sends read-only set_highlight (NEVER locate or sync_selection)
+    await act(async () => {
+      fireEvent.click(screen.getByText("部件"));
+    });
+    expect(screen.getByTestId("local-highlight-target").textContent).toContain("Workspace.Forest.雨夜松树_10.Trunk");
+    const lastPartMsg = JSON.parse(ws.sent[ws.sent.length - 1]);
+    expect(lastPartMsg.type).toBe("set_highlight");
+    expect(lastPartMsg.highlight.level).toBe("part");
+    expect(lastPartMsg.highlight.instanceId).toBe("gc_trunk_010");
+
+    // Switch to nearest model -> sends read-only set_highlight
+    await act(async () => {
+      fireEvent.click(screen.getByText("最近模型"));
+    });
+    expect(screen.getByTestId("local-highlight-target").textContent).toContain("Workspace.Forest.雨夜松树_10");
+    const lastNearestMsg = JSON.parse(ws.sent[ws.sent.length - 1]);
+    expect(lastNearestMsg.type).toBe("set_highlight");
+    expect(lastNearestMsg.highlight.level).toBe("nearest");
+    expect(lastNearestMsg.highlight.instanceId).toBe("gc_pine_v2_010");
+
+    // Opt-in sync to Studio -> sends sync_selection with instanceId (NOT locate)
+    await act(async () => {
+      fireEvent.click(screen.getByText("同步选择到 Studio"));
+    });
+    const syncMsg = JSON.parse(ws.sent[ws.sent.length - 1]);
+    expect(syncMsg).toEqual({
+      type: "sync_selection",
+      fullName: "Workspace.Forest.雨夜松树_10",
+      instanceId: "gc_pine_v2_010",
+    });
+
+    // Press Escape -> clears local highlight bar & box
+    await act(async () => {
+      fireEvent.keyDown(window, { key: "Escape" });
+    });
+    expect(screen.queryByTestId("local-highlight-bar")).toBeNull();
+    expect(screen.queryByTestId("local-highlight-box")).toBeNull();
+  });
+
+  it("disambiguates same-name sibling candidates by instanceId without mutating Studio selection", async () => {
     render(
       <LiveStudioViewport
         projectId="proj_1"
@@ -158,52 +237,58 @@ describe("LiveStudioViewport Batch 2 V4", () => {
     await act(async () => {
       ws.onmessage?.({
         data: JSON.stringify({
-          type: "pick_ack",
-          ok: true,
-          frameId: 7,
-          generation: 2,
-          pick: {
-            name: "Tree",
-            fullName: "Workspace.Forest.Tree",
-            hitPart: "Workspace.Forest.Tree.Trunk",
-            nearestModel: "Workspace.Forest.Tree",
-            outerModel: "Workspace.Forest",
+          type: "status",
+          running: true,
+          backend: "sck",
+          studioFound: true,
+          studioMinimized: false,
+          windowTitle: "GameCraft-QA",
+          targetFps: 15,
+          measuredFps: 15,
+          captureMs: 8,
+          throttled: false,
+          frameWidth: 872,
+          frameHeight: 440,
+          cropMode: "auto",
+          cropRect: { x: 0, y: 0, w: 1, h: 1 },
+          turntableActive: false,
+          activeFocus: {
+            name: "雨夜松树_10",
+            fullName: "Workspace.foliage.雨夜松树_10",
+            candidates: [
+              {
+                index: 1,
+                name: "雨夜松树_10",
+                fullName: "Workspace.foliage.雨夜松树_10",
+                instanceId: "gc_map_162858608_010",
+                box2d: [0.1, 0.2, 0.25, 0.5],
+              },
+              {
+                index: 2,
+                name: "雨夜松树_10",
+                fullName: "Workspace.foliage.雨夜松树_10",
+                instanceId: "gc_pine_v2_010",
+                box2d: [0.6, 0.2, 0.78, 0.55],
+              },
+            ],
           },
         }),
       });
     });
 
-    expect(screen.getByTestId("local-highlight-bar")).toBeTruthy();
-    expect(screen.getByTestId("local-highlight-target").textContent).toContain("Workspace.Forest");
-
-    // Switch ancestor level locally -> must NOT send any WS message
-    const sentBefore = ws.sent.length;
+    const btn2 = screen.getByText(/2\. 雨夜松树_10/);
     await act(async () => {
-      fireEvent.click(screen.getByText("部件"));
+      fireEvent.click(btn2);
     });
-    expect(screen.getByTestId("local-highlight-target").textContent).toContain("Workspace.Forest.Tree.Trunk");
-    expect(ws.sent.length).toBe(sentBefore);
+    const lastMsg = JSON.parse(ws.sent[ws.sent.length - 1]);
+    expect(lastMsg.type).toBe("set_highlight");
+    expect(lastMsg.highlight.candidateId).toBe("02");
+    expect(lastMsg.highlight.instanceId).toBe("gc_pine_v2_010");
+    expect(screen.getByTestId("local-highlight-box")).toBeTruthy();
 
-    await act(async () => {
-      fireEvent.click(screen.getByText("最近模型"));
-    });
-    expect(screen.getByTestId("local-highlight-target").textContent).toContain("Workspace.Forest.Tree");
-    expect(ws.sent.length).toBe(sentBefore);
-
-    // Opt-in sync to Studio -> NOW sends locate message
-    await act(async () => {
-      fireEvent.click(screen.getByText("同步选择到 Studio"));
-    });
-    expect(ws.sent.length).toBe(sentBefore + 1);
-    expect(JSON.parse(ws.sent[ws.sent.length - 1])).toEqual({
-      type: "locate",
-      query: "Workspace.Forest.Tree",
-    });
-
-    // Press Escape -> clears local highlight without sending WS messages
-    await act(async () => {
-      fireEvent.keyDown(window, { key: "Escape" });
-    });
-    expect(screen.queryByTestId("local-highlight-bar")).toBeNull();
+    // No locate or sync_selection was emitted during candidate switch
+    const types = ws.sent.map((s) => JSON.parse(s).type);
+    expect(types).not.toContain("locate");
+    expect(types).not.toContain("sync_selection");
   });
 });

@@ -530,6 +530,83 @@ class Journal:
                         self._mark_receipt_undone(item, host_summary)
             c.execute("UPDATE agent_runs SET state='undone',response=? WHERE run=?", (encode(data), rid))
 
+    def record_partial_undo(self, rid, *, undone_ids: set[str], remaining_ids: list[str]):
+        with self.connect() as c:
+            row = c.execute("SELECT response FROM agent_runs WHERE run=?", (rid,)).fetchone()
+            if not row or not row["response"]:
+                return
+            data = json.loads(row["response"])
+
+            def _patch_ops_list(ops_list):
+                if not isinstance(ops_list, list):
+                    return
+                for item in ops_list:
+                    if not isinstance(item, dict):
+                        continue
+                    oid = str(item.get("id") or item.get("callId") or item.get("operationId") or "")
+                    if oid and oid in undone_ids:
+                        item["state"] = "undone"
+                        item["status"] = "undone"
+                        item["undoable"] = False
+                        item["undone"] = True
+
+            def _patch_receipt_obj(rec):
+                if not isinstance(rec, dict):
+                    return
+                _patch_ops_list(rec.get("operations"))
+                _patch_ops_list(rec.get("undoableOperations"))
+                if isinstance(rec.get("undoableOperations"), list):
+                    rec["undoableOperations"] = [
+                        op for op in rec["undoableOperations"]
+                        if isinstance(op, dict)
+                        and str(op.get("id") or op.get("callId") or op.get("operationId") or "") not in undone_ids
+                    ]
+                rec["partialUndo"] = bool(remaining_ids)
+                rec["remainingOperationIds"] = list(remaining_ids)
+                rec["undoneOperationIds"] = sorted(
+                    set(rec.get("undoneOperationIds") or []) | set(undone_ids)
+                )
+                rec["undoable"] = bool(remaining_ids)
+
+            _patch_ops_list(data.get("operations"))
+            _patch_ops_list(data.get("undoableOperations"))
+            if isinstance(data.get("undoableOperations"), list):
+                data["undoableOperations"] = [
+                    op for op in data["undoableOperations"]
+                    if isinstance(op, dict)
+                    and str(op.get("id") or op.get("callId") or op.get("operationId") or "") not in undone_ids
+                ]
+            data["partialUndo"] = bool(remaining_ids)
+            data["remainingOperationIds"] = list(remaining_ids)
+            data["undoneOperationIds"] = sorted(
+                set(data.get("undoneOperationIds") or []) | set(undone_ids)
+            )
+            data["undoable"] = bool(remaining_ids)
+            if isinstance(data.get("operationReceipt"), dict):
+                _patch_receipt_obj(data["operationReceipt"])
+            if isinstance(data.get("receipts"), list):
+                for item in data["receipts"]:
+                    _patch_receipt_obj(item)
+            for msg_key in ("assistantMessage", "systemMessage"):
+                msg = data.get(msg_key)
+                if not isinstance(msg, dict):
+                    continue
+                meta = msg.get("meta")
+                if not isinstance(meta, dict):
+                    continue
+                meta["partialUndo"] = bool(remaining_ids)
+                meta["remainingOperationIds"] = list(remaining_ids)
+                meta["undoneOperationIds"] = sorted(
+                    set(meta.get("undoneOperationIds") or []) | set(undone_ids)
+                )
+                meta["undoable"] = bool(remaining_ids)
+                if isinstance(meta.get("operationReceipt"), dict):
+                    _patch_receipt_obj(meta["operationReceipt"])
+                if isinstance(meta.get("receipts"), list):
+                    for item in meta["receipts"]:
+                        _patch_receipt_obj(item)
+            c.execute("UPDATE agent_runs SET response=? WHERE run=?", (encode(data), rid))
+
     @staticmethod
     def _hydrate_pending_plan(row):
         return {

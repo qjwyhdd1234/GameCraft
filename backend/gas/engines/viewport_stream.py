@@ -684,6 +684,8 @@ class ViewportStreamManager:
         self._turntable_task: asyncio.Task[Any] | None = None
         self._turntable_active: bool = False
         self._active_focus: dict[str, Any] = {}
+        self._local_highlight: dict[str, Any] | None = None
+        self._latest_camera: dict[str, Any] | None = None
         self._last_candidates: list[dict[str, Any]] = []
         self._tracking_boxes: list[dict[str, Any]] = []
         self._selection_contours: list[dict[str, Any]] = []
@@ -832,9 +834,15 @@ class ViewportStreamManager:
         self._generation += 1
         self._frame_ring.clear()
         self._frame_ring_order.clear()
+        self._pinned_frames.clear()
+        self._latest_jpeg = b""
+        self._frame_ts = 0.0
+        self._frame_width = 0
+        self._frame_height = 0
         return self._generation
 
     def _snapshot_copy(self, rec: dict[str, Any]) -> dict[str, Any]:
+        cam = rec.get("camera")
         return {
             "frameId": rec["frameId"],
             "generation": rec["generation"],
@@ -845,7 +853,56 @@ class ViewportStreamManager:
             "cropRectPx": list(rec["cropRectPx"]),
             "capturedAt": rec["capturedAt"],
             "backend": rec["backend"],
+            "camera": dict(cam) if isinstance(cam, dict) else None,
+            "alignment": str(rec.get("alignment") or ("camera_aligned" if isinstance(cam, dict) else "image_only")),
         }
+
+    def set_camera_snapshot(self, camera: dict[str, Any] | None) -> None:
+        """Store the latest Studio camera snapshot for frame alignment."""
+        with self._lock:
+            self._latest_camera = dict(camera) if isinstance(camera, dict) else None
+
+    def set_local_highlight(self, highlight: dict[str, Any] | None) -> dict[str, Any] | None:
+        """Record the user's read-only local highlight correction without mutating Studio Selection."""
+        with self._lock:
+            if not isinstance(highlight, dict) or not (highlight.get("fullName") or highlight.get("instanceId")):
+                self._local_highlight = None
+                return None
+            level = str(highlight.get("level") or "outer")
+            if level not in ("part", "nearest", "outer"):
+                level = "outer"
+            hit_part = str(highlight.get("hitPart") or highlight.get("fullName") or "")
+            nearest_model = str(highlight.get("nearestModel") or highlight.get("fullName") or "")
+            outer_model = str(highlight.get("outerModel") or highlight.get("fullName") or "")
+            hit_part_id = str(highlight.get("hitPartId") or "")
+            nearest_model_id = str(highlight.get("nearestModelId") or "")
+            outer_model_id = str(highlight.get("outerModelId") or "")
+            active_path = hit_part if level == "part" else (nearest_model if level == "nearest" else outer_model)
+            active_id = (hit_part_id if level == "part" else (nearest_model_id if level == "nearest" else outer_model_id)) or str(highlight.get("instanceId") or "")
+            stored = {
+                "candidateId": str(highlight.get("candidateId") or ""),
+                "instanceId": active_id,
+                "name": str(highlight.get("name") or (active_path.split(".")[-1] if active_path else "")),
+                "fullName": active_path or str(highlight.get("fullName") or ""),
+                "className": str(highlight.get("className") or ""),
+                "hitPart": hit_part,
+                "hitPartId": hit_part_id,
+                "nearestModel": nearest_model,
+                "nearestModelId": nearest_model_id,
+                "outerModel": outer_model,
+                "outerModelId": outer_model_id,
+                "level": level,
+                "box2d": list(highlight["box2d"]) if isinstance(highlight.get("box2d"), (list, tuple)) and len(highlight["box2d"]) == 4 else None,
+                "frameId": highlight.get("frameId"),
+                "generation": highlight.get("generation"),
+                "updatedAt": time.time(),
+            }
+            self._local_highlight = stored
+            return dict(stored)
+
+    def get_local_highlight(self) -> dict[str, Any] | None:
+        with self._lock:
+            return dict(self._local_highlight) if isinstance(self._local_highlight, dict) else None
 
     def get_latest_frame_snapshot(self, *, max_age_sec: float = 5.0) -> dict[str, Any] | None:
         """Return an atomic snapshot of the latest frame and its binding metadata."""
@@ -856,17 +913,7 @@ class ViewportStreamManager:
                 return None
             rec = self._frame_ring.get(self._frame_id) or self._pinned_frames.get(self._frame_id)
             if rec is None:
-                return {
-                    "frameId": self._frame_id,
-                    "generation": self._generation,
-                    "sourceSequence": self._frame_id,
-                    "jpeg": self._latest_jpeg,
-                    "imageSizePx": [self._frame_width, self._frame_height],
-                    "originalSizePx": [self._frame_width, self._frame_height],
-                    "cropRectPx": [0, 0, self._frame_width, self._frame_height],
-                    "capturedAt": time.time(),
-                    "backend": self._backend,
-                }
+                return None
             return self._snapshot_copy(rec)
 
     def get_frame(self, frame_id: int, *, generation: int | None = None) -> dict[str, Any] | None:
@@ -1105,6 +1152,7 @@ class ViewportStreamManager:
             self._frame_width = cw_px
             self._frame_height = ch_px
             self._capture_ms = dt_ms
+            cam_snap = dict(self._latest_camera) if isinstance(self._latest_camera, dict) else None
             rec = {
                 "frameId": fid,
                 "generation": self._generation,
@@ -1115,6 +1163,8 @@ class ViewportStreamManager:
                 "cropRectPx": [x1, y1, x2 - x1, y2 - y1],
                 "capturedAt": captured_wall,
                 "backend": self._backend,
+                "camera": cam_snap,
+                "alignment": "camera_aligned" if cam_snap is not None else "image_only",
             }
             self._frame_ring[fid] = rec
             self._frame_ring_order.append(fid)
@@ -1647,6 +1697,25 @@ return "OK"
     # ------------------------------------------------------------------
     # Live 3D Raycast Pick + WorldToViewportPoint Tracking Overlay
     # ------------------------------------------------------------------
+    @staticmethod
+    def _cameras_drifted(cam_a: dict[str, Any] | None, cam_b: dict[str, Any] | None) -> bool:
+        if not isinstance(cam_a, dict) or not isinstance(cam_b, dict):
+            return False
+        pa, pb = cam_a.get("position"), cam_b.get("position")
+        la, lb = cam_a.get("lookVector"), cam_b.get("lookVector")
+        if isinstance(pa, (list, tuple)) and isinstance(pb, (list, tuple)) and len(pa) == 3 and len(pb) == 3:
+            dist = math.sqrt(sum((float(pa[i]) - float(pb[i])) ** 2 for i in range(3)))
+            if dist > 0.25:
+                return True
+        if isinstance(la, (list, tuple)) and isinstance(lb, (list, tuple)) and len(la) == 3 and len(lb) == 3:
+            dot = sum(float(la[i]) * float(lb[i]) for i in range(3))
+            if dot < 0.995:
+                return True
+        fa, fb = cam_a.get("fov"), cam_b.get("fov")
+        if fa is not None and fb is not None and abs(float(fa) - float(fb)) > 0.5:
+            return True
+        return False
+
     async def pick_at_uv(
         self,
         u: float,
@@ -1654,7 +1723,14 @@ return "OK"
         *,
         frame_id: int | None = None,
         generation: int | None = None,
+        sync_selection: bool = False,
+        subimage_point_px: list[float] | tuple[float, float] | None = None,
+        viewport_rect_px: list[float] | tuple[float, float, float, float] | None = None,
+        crop_rect_px: list[float] | tuple[float, float, float, float] | None = None,
+        subimage_size_px: list[int] | tuple[int, int] | None = None,
     ) -> dict[str, Any]:
+        """Cast a 3D ray from normalized (u, v) on the live canvas, returning 3-tier hierarchy & 2D box (read-only by default)."""
+        bound: dict[str, Any] | None = None
         if frame_id is not None:
             bound = self.get_frame(frame_id, generation=generation)
             if bound is None:
@@ -1665,37 +1741,71 @@ return "OK"
                     "frameId": frame_id,
                     "generation": generation,
                 }
-        """Cast a 3D ray from normalized (u, v) on the live canvas, select in Studio & return 2D box."""
+        if subimage_point_px is not None:
+            orig_sz = (bound or {}).get("originalSizePx") or [max(1, self._frame_width), max(1, self._frame_height)]
+            crop_r = crop_rect_px or (bound or {}).get("cropRectPx") or [0, 0, orig_sz[0], orig_sz[1]]
+            vp_r = viewport_rect_px or crop_r
+            sub_sz = subimage_size_px or (bound or {}).get("imageSizePx") or [max(1, self._frame_width), max(1, self._frame_height)]
+            mapped = map_subimage_point_to_viewport_uv(
+                subimage_point_px,
+                original_size_px=orig_sz,
+                viewport_rect_px=vp_r,
+                crop_rect_px=crop_r,
+                subimage_size_px=sub_sz,
+            )
+            if not mapped.get("ok"):
+                return mapped
+            u = float(mapped["u"])
+            v = float(mapped["v"])
         u = max(0.0, min(1.0, float(u)))
         v = max(0.0, min(1.0, float(v)))
         self.boost_activity(3.0)
+        selection_stmt = "Selection:Set({target})" if sync_selection else "-- read-only highlight: do not mutate Studio Selection"
         luau = f"""
 local HttpService = game:GetService("HttpService")
 local Selection = game:GetService("Selection")
 local cam = workspace.CurrentCamera
 if not cam then return HttpService:JSONEncode({{ok = false, error = "NO_CAMERA"}}) end
 local vs = cam.ViewportSize
+local camInfo = {{
+    position = {{cam.CFrame.Position.X, cam.CFrame.Position.Y, cam.CFrame.Position.Z}},
+    lookVector = {{cam.CFrame.LookVector.X, cam.CFrame.LookVector.Y, cam.CFrame.LookVector.Z}},
+    fov = cam.FieldOfView,
+    viewportSize = {{vs.X, vs.Y}},
+}}
 local ray = cam:ViewportPointToRay(vs.X * {u:.6f}, vs.Y * {v:.6f})
 local params = RaycastParams.new()
 params.FilterType = Enum.RaycastFilterType.Exclude
 local hit = workspace:Raycast(ray.Origin, ray.Direction * 2000, params)
 if not hit or not hit.Instance then
-    return HttpService:JSONEncode({{ok = false, error = "MISS"}})
+    return HttpService:JSONEncode({{ok = false, error = "MISS", camera = camInfo}})
+end
+local function _gcId(obj)
+    if not obj then return "" end
+    local okAttr, attr = pcall(function() return obj:GetAttribute("gc_id") end)
+    if okAttr and type(attr) == "string" and #attr > 0 then return attr end
+    local okDbg, dbg = pcall(function() return obj:GetDebugId(0) end)
+    if okDbg and type(dbg) == "string" and #dbg > 0 then return dbg end
+    return obj:GetFullName()
 end
 local inst = hit.Instance
-local target = inst
+local nearestModel = inst
+local outerModel = inst
 local p = inst.Parent
 while p and p ~= workspace do
     if p:IsA("Model") then
-        if target == inst then target = p end
+        if nearestModel == inst then nearestModel = p end
+        outerModel = p
         if p:FindFirstChildOfClass("Humanoid") then
-            target = p
+            nearestModel = p
+            outerModel = p
             break
         end
     end
     p = p.Parent
 end
-Selection:Set({{target}})
+local target = outerModel
+{selection_stmt}
 local cf, sz
 if target:IsA("Model") then
     cf, sz = target:GetBoundingBox()
@@ -1728,6 +1838,20 @@ return HttpService:JSONEncode({{
     partName = inst.Name,
     className = target.ClassName,
     fullName = target:GetFullName(),
+    instanceId = _gcId(target),
+    hitPart = inst:GetFullName(),
+    hitPartId = _gcId(inst),
+    nearestModel = nearestModel:GetFullName(),
+    nearestModelId = _gcId(nearestModel),
+    outerModel = outerModel:GetFullName(),
+    outerModelId = _gcId(outerModel),
+    ancestors = {{
+        {{level = "part", name = inst.Name, fullName = inst:GetFullName(), className = inst.ClassName, instanceId = _gcId(inst)}},
+        {{level = "nearest", name = nearestModel.Name, fullName = nearestModel:GetFullName(), className = nearestModel.ClassName, instanceId = _gcId(nearestModel)}},
+        {{level = "outer", name = outerModel.Name, fullName = outerModel:GetFullName(), className = outerModel.ClassName, instanceId = _gcId(outerModel)}},
+    }},
+    selectionSynced = {'true' if sync_selection else 'false'},
+    camera = camInfo,
     center = {{cf.X, cf.Y, cf.Z}},
     size = {{sz.X, sz.Y, sz.Z}},
     hitPos = {{hit.Position.X, hit.Position.Y, hit.Position.Z}},
@@ -1742,9 +1866,21 @@ return HttpService:JSONEncode({{
         try:
             res = await self.studio_bridge.execute_luau(luau)
             data = _extract_luau_json(res)
+            if isinstance(data, dict) and isinstance(data.get("camera"), dict):
+                if bound is not None and self._cameras_drifted(bound.get("camera"), data.get("camera")):
+                    return {
+                        "ok": False,
+                        "errorCode": "CAMERA_DRIFTED",
+                        "error": "Studio camera moved after the referenced frame was captured",
+                        "frameId": frame_id,
+                        "generation": generation,
+                    }
+                self.set_camera_snapshot(data.get("camera"))
             if isinstance(data, dict) and data.get("ok"):
+                data["selectionSynced"] = bool(sync_selection)
                 focus = {
                     "fullName": data.get("fullName"),
+                    "instanceId": data.get("instanceId"),
                     "name": data.get("name"),
                     "className": data.get("className"),
                     "center": data.get("center"),
@@ -1753,11 +1889,14 @@ return HttpService:JSONEncode({{
                     "regionLabel": "",
                 }
                 boxes = []
+                box2d = None
                 if isinstance(data.get("box"), dict):
                     b = data["box"]
+                    box2d = [b["u1"], b["v1"], b["u2"], b["v2"]]
                     boxes.append({
                         "label": str(data.get("name") or ""),
                         "fullName": str(data.get("fullName") or ""),
+                        "instanceId": str(data.get("instanceId") or ""),
                         "size": data.get("size"),
                         "u1": b["u1"],
                         "v1": b["v1"],
@@ -1768,9 +1907,98 @@ return HttpService:JSONEncode({{
                 with self._lock:
                     self._active_focus = focus
                     self._tracking_boxes = boxes
-                self.set_hud_banner(f"🎯 已选中：{focus['name']}")
-                return {"ok": True, "pick": data, "trackingBoxes": boxes}
+                self.set_local_highlight({
+                    "instanceId": data.get("instanceId"),
+                    "name": data.get("name"),
+                    "fullName": data.get("fullName"),
+                    "className": data.get("className"),
+                    "hitPart": data.get("hitPart") or data.get("fullName"),
+                    "hitPartId": data.get("hitPartId") or data.get("instanceId"),
+                    "nearestModel": data.get("nearestModel") or data.get("fullName"),
+                    "nearestModelId": data.get("nearestModelId") or data.get("instanceId"),
+                    "outerModel": data.get("outerModel") or data.get("fullName"),
+                    "outerModelId": data.get("outerModelId") or data.get("instanceId"),
+                    "level": "outer",
+                    "box2d": box2d,
+                    "frameId": frame_id,
+                    "generation": generation,
+                })
+                banner_prefix = "🎯 已同步选中" if sync_selection else "🔎 本地高亮"
+                self.set_hud_banner(f"{banner_prefix}：{focus['name']}")
+                return {
+                    "ok": True,
+                    "pick": data,
+                    "trackingBoxes": boxes,
+                    "selectionSynced": bool(sync_selection),
+                    "frameId": frame_id,
+                    "generation": generation,
+                }
             return {"ok": False, "error": (data or {}).get("error") if isinstance(data, dict) else "未点中 3D 物体"}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    async def sync_selection_to_studio(
+        self,
+        *,
+        instance_id: str | None = None,
+        full_name: str | None = None,
+    ) -> dict[str, Any]:
+        """Explicitly sync Studio Selection to a specific instance WITHOUT moving the camera."""
+        inst_id = str(instance_id or "").strip()
+        path = str(full_name or "").strip()
+        if not inst_id and not path:
+            return {"ok": False, "error": "instanceId or fullName is required"}
+        inst_id_json = json.dumps(inst_id, ensure_ascii=False)
+        path_json = json.dumps(path, ensure_ascii=False)
+        luau = f"""
+local HttpService = game:GetService("HttpService")
+local Selection = game:GetService("Selection")
+local wantId = {inst_id_json}
+local wantPath = {path_json}
+local function _gcId(obj)
+    if not obj then return "" end
+    local okAttr, attr = pcall(function() return obj:GetAttribute("gc_id") end)
+    if okAttr and type(attr) == "string" and #attr > 0 then return attr end
+    local okDbg, dbg = pcall(function() return obj:GetDebugId(0) end)
+    if okDbg and type(dbg) == "string" and #dbg > 0 then return dbg end
+    return ""
+end
+local found = nil
+if #wantId > 0 then
+    for _, d in ipairs(workspace:GetDescendants()) do
+        if _gcId(d) == wantId then
+            found = d
+            break
+        end
+    end
+end
+if not found and #wantPath > 0 then
+    local cur = game
+    for seg in string.gmatch(wantPath, "[^%.]+") do
+        cur = cur and cur:FindFirstChild(seg) or nil
+    end
+    if cur and cur ~= game then found = cur end
+end
+if not found then
+    return HttpService:JSONEncode({{ok = false, error = "TARGET_NOT_FOUND"}})
+end
+Selection:Set({{found}})
+return HttpService:JSONEncode({{
+    ok = true,
+    name = found.Name,
+    fullName = found:GetFullName(),
+    className = found.ClassName,
+    instanceId = _gcId(found),
+    cameraMoved = false,
+}})
+"""
+        try:
+            res = await self.studio_bridge.execute_luau(luau)
+            data = _extract_luau_json(res)
+            if isinstance(data, dict) and data.get("ok"):
+                self.set_hud_banner(f"🎯 已同步选中：{data.get('name', '')}")
+                return {"ok": True, "selectionSynced": True, "cameraMoved": False, "target": data}
+            return {"ok": False, "error": (data or {}).get("error") if isinstance(data, dict) else "未找到目标物体"}
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
 
@@ -2513,9 +2741,24 @@ return HttpService:JSONEncode({{
                             float(msg.get("v", 0.5)),
                             frame_id=int(raw_fid) if raw_fid is not None else None,
                             generation=int(raw_gen) if raw_gen is not None else None,
+                            sync_selection=bool(msg.get("syncSelection", False)),
+                            subimage_point_px=msg.get("subimagePointPx"),
+                            viewport_rect_px=msg.get("viewportRectPx"),
+                            crop_rect_px=msg.get("cropRectPx"),
+                            subimage_size_px=msg.get("subimageSizePx"),
                         )
                         await websocket.send_json({"type": "pick_ack", **res})
                         await websocket.send_json({"type": "status", **self.status()})
+                    elif mtype == "sync_selection":
+                        res = await self.sync_selection_to_studio(
+                            instance_id=msg.get("instanceId"),
+                            full_name=msg.get("fullName") or msg.get("query"),
+                        )
+                        await websocket.send_json({"type": "sync_selection_ack", **res})
+                        await websocket.send_json({"type": "status", **self.status()})
+                    elif mtype == "set_highlight":
+                        stored = self.set_local_highlight(msg.get("highlight"))
+                        await websocket.send_json({"type": "set_highlight_ack", "ok": True, "highlight": stored})
                     elif mtype == "locate":
                         res = await self.locate_and_focus(
                             query=str(msg.get("query") or ""),
@@ -2550,15 +2793,20 @@ return HttpService:JSONEncode({{
                 if (self._frame_id == prev_id or not self._latest_jpeg) and not self._stop_event.is_set():
                     self._frame_cond.wait(timeout=0.35)
                 with self._lock:
+                    if not self._running or self._stop_event.is_set() or not self._latest_jpeg:
+                        return prev_id, b"", {}
                     fid = self._frame_id
-                    jpg = self._latest_jpeg
                     rec = self._frame_ring.get(fid)
+                    if rec is None or int(rec.get("generation", -1)) != int(self._generation):
+                        return prev_id, b"", {}
+                    jpg = rec["jpeg"]
                     meta = {
                         "frameId": fid,
-                        "generation": rec["generation"] if rec else self._generation,
-                        "sourceSequence": rec["sourceSequence"] if rec else fid,
-                        "imageSizePx": list(rec["imageSizePx"]) if rec else [self._frame_width, self._frame_height],
-                        "capturedAt": rec["capturedAt"] if rec else time.time(),
+                        "generation": rec["generation"],
+                        "sourceSequence": rec["sourceSequence"],
+                        "imageSizePx": list(rec["imageSizePx"]),
+                        "capturedAt": rec["capturedAt"],
+                        "alignment": rec.get("alignment", "image_only"),
                     }
                 return fid, jpg, meta
 

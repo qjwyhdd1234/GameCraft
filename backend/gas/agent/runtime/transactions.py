@@ -368,7 +368,7 @@ async def undo(agent, project, session, token, *, operation_id=_UNSET, scope=_UN
     else:
         target_op_id = None
 
-    if scope is _UNSET or scope is None:
+    if scope is _UNSET:
         norm_scope = None
     elif isinstance(scope, str):
         stripped_scope = scope.strip().lower()
@@ -376,7 +376,7 @@ async def undo(agent, project, session, token, *, operation_id=_UNSET, scope=_UN
             raise ValueError(f"不支持的撤销范围：{scope!r}（仅支持 'turn' 或 'operation'）。")
         norm_scope = stripped_scope
     else:
-        raise ValueError("scope 必须为字符串 'turn' 或 'operation'。")
+        raise ValueError("显式传入的 scope 不能为 null 或非字符串（仅支持 'turn' 或 'operation'），已拒绝扩大为整轮撤销。")
 
     if norm_scope == "operation" and target_op_id is None:
         raise ValueError("单步撤销（scope=operation）必须指定 operationId，已拒绝扩大为整轮撤销。")
@@ -467,6 +467,8 @@ async def undo(agent, project, session, token, *, operation_id=_UNSET, scope=_UN
         ]
         remaining_ids = [op["id"] for op in remaining_ops]
         if effective_scope == "operation" and remaining_ops:
+            if hasattr(j, "record_partial_undo"):
+                j.record_partial_undo(token, undone_ids=set(undone), remaining_ids=remaining_ids)
             if hasattr(j, "mark_task_undone"):
                 j.mark_task_undone(session, project, token, call_ids=set(undone))
             return dict(

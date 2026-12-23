@@ -39,6 +39,7 @@ class _DummyOrchestrator:
         self.last_model: str = ""
         self.last_speed: str | None = None
         self.last_allow_studio: bool | None = None
+        self.last_is_worker: bool | None = None
         self.last_system_prompt_extra: str = ""
 
     async def run_turn(
@@ -54,6 +55,7 @@ class _DummyOrchestrator:
         project_root_override: Path | None = None,
         system_prompt_extra: str = "",
         allow_studio: bool = True,
+        is_worker: bool = False,
         emit=None,
     ):
         self.last_project_root = project_root_override
@@ -61,6 +63,7 @@ class _DummyOrchestrator:
         self.last_model = str(model_override or "")
         self.last_speed = speed
         self.last_allow_studio = allow_studio
+        self.last_is_worker = is_worker
         self.last_system_prompt_extra = system_prompt_extra
         if project_root_override is not None:
             target = project_root_override / self.write_filename
@@ -207,6 +210,7 @@ class TestWave2Features(unittest.TestCase):
                 self.assertEqual(orch1.last_model, "gpt-4.1")
                 self.assertEqual(orch1.last_speed, "fast")
                 self.assertFalse(orch1.last_allow_studio)
+                self.assertTrue(orch1.last_is_worker)
                 self.assertIn("并行分工角色", orch1.last_system_prompt_extra)
                 self.assertFalse((proj_root / "src" / "SandboxOnly.luau").exists())
 
