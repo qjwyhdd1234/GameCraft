@@ -490,6 +490,190 @@ class RuntimeDeliveryRecoveryTest(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(metrics["milestones"]["firstVisibleSec"])
         self.assertIsNotNone(metrics["milestones"]["deliveredAtSec"])
 
+    # --- Batch 1.1 Regressions (P0-01, P1-01, P1-03) ---
+
+    def test_p0_01_windows_winerror87_probe_does_not_crash_agent_init_and_health_ready(self) -> None:
+        from gas.agent.runtime.journal import probe_process_liveness
+
+        j1 = Journal(self.db)
+        scope = {
+            "projectBinding": "b1",
+            "studio": {"studioId": "", "studioFile": ""},
+        }
+        run_id, existing = j1.accept(self.sid, self.pid, "req_win87", "fp_win87", scope)
+        self.assertIsNone(existing)
+        op_key = j1.reserve(run_id, "model.create", "d1", 1)
+        self.assertTrue(op_key)
+        stale_scope = {**scope, "ownerPid": 999999, "ownerStartTime": 1.0}
+        with j1.connect() as conn:
+            conn.execute(
+                "UPDATE agent_runs SET scope=? WHERE run=?",
+                (json.dumps(stale_scope, ensure_ascii=False), run_id),
+            )
+
+        win_err = OSError("参数错误")
+        win_err.winerror = 87
+
+        with patch("gas.agent.runtime.journal.os.kill", side_effect=win_err):
+            state = probe_process_liveness(999999)
+            self.assertIn(state, ("exited", "unknown"))
+            j2 = Journal(StudioDB(self.data / "db.sqlite"))
+            j3 = Journal(StudioDB(self.data / "db.sqlite"))
+            self.assertEqual(j2.lookup(self.sid, self.pid, run_id)["state"], "interrupted")
+            self.assertEqual(j3.lookup(self.sid, self.pid, run_id)["state"], "interrupted")
+            self.assertEqual(j3.writes(run_id)[0]["state"], "unknown")
+            orch = AgentOrchestrator(self.cfg, StudioDB(self.data / "db.sqlite"), self.bridge)
+            self.assertIsNotNone(orch)
+            app = create_app()
+            client = TestClient(app)
+            health = client.get("/api/health")
+            self.assertEqual(health.status_code, 200)
+            body = health.json()
+            self.assertTrue(body.get("agentReady"))
+            self.assertFalse(body.get("degradedMode"))
+
+    def test_p0_01_real_subprocess_crash_restart_recovers_without_degraded_mode(self) -> None:
+        import subprocess
+        import sys
+
+        script = (
+            "import os, sys\n"
+            "from pathlib import Path\n"
+            "from gas.db import StudioDB\n"
+            "from gas.agent.runtime.journal import Journal\n"
+            f"db = StudioDB(Path({str(self.data / 'db.sqlite')!r}))\n"
+            "j = Journal(db)\n"
+            f"rid, _ = j.accept({self.sid!r}, {self.pid!r}, 'req_subproc', 'fp_subproc', {{'projectBinding': 'b', 'studio': {{}}}})\n"
+            "j.reserve(rid, 'model.create', 'd_sub', 1)\n"
+            "sys.stdout.write(rid)\n"
+            "sys.stdout.flush()\n"
+            "os._exit(1)\n"
+        )
+        env = dict(os.environ)
+        env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1])
+        proc = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        run_id = proc.stdout.strip()
+        self.assertTrue(run_id)
+
+        fresh_db = StudioDB(self.data / "db.sqlite")
+        fresh_j = Journal(fresh_db)
+        self.assertEqual(fresh_j.lookup(self.sid, self.pid, run_id)["state"], "interrupted")
+        self.assertEqual(fresh_j.writes(run_id)[0]["state"], "unknown")
+        app = create_app()
+        client = TestClient(app)
+        health = client.get("/api/health").json()
+        self.assertTrue(health.get("agentReady"))
+        self.assertFalse(health.get("degradedMode"))
+
+    async def test_p1_01_crash_after_disk_save_before_bind_recovers_draft_via_reconcile(self) -> None:
+        from gas.agent.runtime import transactions
+        from gas.agent.runtime.contracts import digest
+
+        manager = workbench_service(AssetWorkbenchManager, self.data)
+        active_proj = self.cfg.get_project(self.pid)
+        scope = {
+            "projectBinding": digest(active_proj),
+            "studio": {"studioId": "", "studioFile": ""},
+        }
+
+        op_id = "op_crash_disk_only"
+        run_id, existing = self.agent.journal.accept(
+            self.sid, self.pid, "req_crash_a", "fp_crash_a", scope
+        )
+        self.assertIsNone(existing)
+        op_key = self.agent.journal.reserve(run_id, "model.create", "dig_a", 1)
+        self.agent.journal.record_progress(
+            op_key,
+            {
+                "projectId": self.pid,
+                "taskId": "task_crash_a",
+                "operationId": op_id,
+                "target": "workbench",
+                "effect": "create",
+            },
+        )
+        saved = save_model(
+            "红色尖顶屋",
+            _SAMPLE_PARTS,
+            {"projectId": self.pid, "taskId": "task_crash_a", "operationId": op_id},
+            manager=manager,
+        )
+        stale_scope = {**scope, "ownerPid": 999998, "ownerStartTime": 1.0}
+        with self.agent.journal.connect() as conn:
+            conn.execute(
+                "UPDATE agent_runs SET scope=? WHERE run=?",
+                (json.dumps(stale_scope, ensure_ascii=False), run_id),
+            )
+
+        restarted_agent = AgentOrchestrator(self.cfg, StudioDB(self.data / "db.sqlite"), self.bridge)
+        self.assertEqual(restarted_agent.journal.lookup(self.sid, self.pid, run_id)["state"], "interrupted")
+        self.assertEqual(restarted_agent.journal.writes(run_id)[0]["state"], "unknown")
+
+        drafts_before = len(manager.list_drafts())
+        rec = await transactions.reconcile(restarted_agent, self.pid, self.sid, run_id)
+        self.assertEqual(self.ask_mock.call_count, 0)
+        self.assertEqual(len(manager.list_drafts()), drafts_before)
+        self.assertIn("deliverable", rec)
+        self.assertEqual(rec["deliverable"]["draftId"], saved["draftId"])
+        self.assertEqual(rec["deliverable"]["draftVersionId"], saved["versionId"])
+        self.assertTrue(rec["deliverable"]["draftSaved"])
+        self.assertFalse(rec["deliverable"]["previewBound"])
+        self.assertTrue(rec["deliverable"]["recoveryAvailable"])
+        self.assertEqual(rec["savedDraft"]["operationId"], op_id)
+
+        op_after = restarted_agent.journal.writes(run_id)[0]
+        self.assertEqual(op_after["state"], "partial")
+        op_res = json.loads(op_after["result"])
+        self.assertEqual(op_res["draftId"], saved["draftId"])
+        self.assertEqual(op_res["draftVersionId"], saved["versionId"])
+        run_row = restarted_agent.journal.lookup(self.sid, self.pid, run_id)
+        self.assertEqual(run_row["state"], "partial")
+        run_resp = json.loads(run_row["response"])
+        self.assertEqual(run_resp["deliverable"]["draftId"], saved["draftId"])
+
+    async def test_p1_03_step0_blank_frame_visible_true_excluded_from_first_visible(self) -> None:
+        ctrl = _FakeControlPlane(self.pid, self.sid)
+
+        async def emit_step0_visible_only(ev: dict):
+            if ev.get("type") == "model_frame":
+                return {
+                    "ok": True,
+                    "runId": ev["runId"],
+                    "turnId": ev["turnId"],
+                    "step": ev["step"],
+                    "seq": ev["seq"],
+                    "draftId": ev["draftId"],
+                    "revision": "rev_frame_0" if ev["step"] == 0 else "rev_frame_1",
+                    "visible": ev["step"] == 0,
+                }
+            return None
+
+        ctx = {
+            "dataDir": self.data,
+            "projectId": self.pid,
+            "sessionId": self.sid,
+            "runId": "run_vis_step0",
+            "turnId": "run_vis_step0",
+            "callId": "call_vis_step0",
+            "operationId": "op_vis_step0",
+            "taskId": "task_vis_step0",
+            "control": ctrl,
+            "emit": emit_step0_visible_only,
+            "modelFrames": True,
+            "context_ok": lambda: True,
+        }
+        out = await editors.invoke(
+            self.agent,
+            "model.create",
+            {"title": "红色尖顶屋", "parts": _SAMPLE_PARTS},
+            ctx,
+        )
+        self.assertTrue(out["ok"])
+        self.assertIsNot(ctx.get("canvasVisible"), True)
+        self.assertNotIn("firstVisibleMonotonic", ctx.get("timing", {}))
+        self.assertIn("firstPreviewAckMonotonic", ctx.get("timing", {}))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -87,7 +87,9 @@ def save_model(title, parts, context, *, manager=None):
     draft = manager.create_asset_draft(name=title, category=context.get("category") or "props", parts=parts, dimensions=dimensions,
                                        color_hex=parts[0]["color"], tags=["agent_model"], uv_verified=False,
                                        scale_xyz=context.get("scaleXYZ"), vfx_sockets=context.get("sockets"),
-                                       project_id=context.get("projectId"))
+                                       project_id=context.get("projectId"),
+                                       task_id=context.get("taskId"),
+                                       operation_id=context.get("operationId"))
     saved = manager.get_draft(draft["draftId"])
     if not saved or saved["status"] != "ready" or saved["parts"] != parts or saved["versionId"] != draft["versionId"]:
         raise ValueError("草稿校验失败，请检查当前预览。")

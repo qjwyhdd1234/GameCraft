@@ -659,6 +659,16 @@ export interface TurnDeliverable {
   error?: string;
 }
 
+export interface DraftOpenResult {
+  ok: boolean;
+  draftId: string;
+  versionId?: string;
+  name?: string;
+  partCount?: number;
+  errorCode?: string;
+  error?: string;
+}
+
 export interface MessageMeta {
   operationReceipt?: OperationReceipt | null;
   systemError?: string;

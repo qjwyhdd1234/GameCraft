@@ -992,6 +992,8 @@ class AssetWorkbenchManager:
         tint_hex: str = "",
         loaded_target: Optional[Dict[str, Any]] = None,
         project_id: Optional[str] = None,
+        task_id: Optional[str] = None,
+        operation_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         preflight = self.preflight_asset(
             dimensions=dimensions,
@@ -1022,6 +1024,8 @@ class AssetWorkbenchManager:
             "status": "ready" if preflight["ok"] else "needs_fix",
             "createdAt": _now_iso(),
             **({"projectId": project_id} if project_id else {}),
+            **({"taskId": task_id} if task_id else {}),
+            **({"operationId": operation_id} if operation_id else {}),
         }
         with self._lock:
             self._state.setdefault("drafts", {})[draft_id] = draft
@@ -1034,6 +1038,28 @@ class AssetWorkbenchManager:
     def get_draft(self, draft_id: str) -> Optional[Dict[str, Any]]:
         d = self._state.get("drafts", {}).get(draft_id)
         return copy.deepcopy(d) if d else None
+
+    def find_draft_by_operation(
+        self,
+        operation_id: str,
+        project_id: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        op_id = str(operation_id or "").strip()
+        if not op_id:
+            return None
+        pid = str(project_id or "").strip()
+        with self._lock:
+            drafts = list(self._state.get("drafts", {}).values())
+            for draft in reversed(drafts):
+                if not isinstance(draft, dict):
+                    continue
+                if str(draft.get("operationId") or "").strip() != op_id:
+                    continue
+                draft_pid = str(draft.get("projectId") or "").strip()
+                if pid and draft_pid and draft_pid != pid:
+                    continue
+                return copy.deepcopy(draft)
+        return None
 
     async def replace_in_place(
         self,

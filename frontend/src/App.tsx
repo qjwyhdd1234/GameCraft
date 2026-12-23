@@ -74,6 +74,7 @@ import type {
   Session,
   Snapshot,
   SpatialPick,
+  DraftOpenResult,
   TurnDeliverable,
   UpdaterConfig,
   UpdaterState,
@@ -343,6 +344,7 @@ export default function App() {
     if (creatorTab !== "workbench") setModelCanvasOnly(false);
   }, [creatorTab]);
   const [draftRequest, setDraftRequest] = useState<TurnDeliverable | null>(null);
+  const draftRecoveryWaiterRef = useRef<Map<TurnDeliverable, (res: DraftOpenResult) => void>>(new Map());
   const lastDelivery = useRef<string>("");
 
   const [liveCritic, setLiveCritic] = useState<{ skipped?: boolean; score?: number; pass?: boolean; summary?: string } | null>(null);
@@ -631,83 +633,141 @@ export default function App() {
     setCreatorTab(tab);
   };
 
-  const openChatDraft = (d: TurnDeliverable) => {
-    const canOpen = d.status === "ready" || d.status === "saved_unbound" || d.draftSaved === true;
-    if (!d.draftId || !canOpen || (d.sessionId && d.sessionId !== activeSessionIdRef.current)) return;
-    setCreatorPick(null);
-    setCreatorSplitLive(false);
-    setModelChat(true);
-    setDraftRequest({ ...d });
-    setCreatorTab("workbench");
-  };
-
-  const retryBindDraft = async (d: TurnDeliverable) => {
-    if (!d.draftId || (d.sessionId && d.sessionId !== activeSessionIdRef.current)) return;
+  const recoverSavedDraft = async (
+    d: TurnDeliverable,
+    opts?: { showSuccessToast?: boolean }
+  ): Promise<DraftOpenResult> => {
+    const draftId = d.draftId || "";
+    if (!draftId) {
+      return { ok: false, draftId: "", errorCode: "missing_draft_id", error: "缺少草稿编号" };
+    }
+    if (d.sessionId && d.sessionId !== activeSessionIdRef.current) {
+      return { ok: false, draftId, errorCode: "session_mismatch", error: "草稿不属于当前会话" };
+    }
+    if (d.projectId && activeProjectIdRef.current && d.projectId !== activeProjectIdRef.current) {
+      const msg = "草稿不属于当前工程，已停止打开";
+      showToast(msg);
+      return { ok: false, draftId, errorCode: "project_mismatch", error: msg };
+    }
     try {
-      const resp = await fetch(`/api/workbench/assets/${encodeURIComponent(d.draftId)}/draft`, {
+      const resp = await fetch(`/api/workbench/assets/${encodeURIComponent(draftId)}/draft`, {
         headers: getAuthHeaders(),
       });
       if (!resp.ok) throw new Error(`读取已保存草稿失败 (${resp.status})`);
       const payload = await resp.json();
       const saved = payload?.draft ?? payload;
-      const resolvedVersionId = d.draftVersionId || saved?.versionId;
-      const recovered: TurnDeliverable = {
+      if (!saved || saved.draftId !== draftId || !Array.isArray(saved.parts) || saved.parts.length === 0) {
+        throw new Error("草稿内容缺失或无有效部件");
+      }
+      if (saved.projectId && activeProjectIdRef.current && saved.projectId !== activeProjectIdRef.current) {
+        throw new Error("草稿不属于当前工程");
+      }
+      if (d.draftVersionId && saved.versionId && saved.versionId !== d.draftVersionId) {
+        throw new Error("草稿版本已变化，请从版本记录查看");
+      }
+      const resolvedVersionId = d.draftVersionId || saved.versionId;
+      const req: TurnDeliverable = {
         ...d,
-        name: d.name || saved?.name || "模型草稿",
-        status: "ready",
-        draftId: d.draftId,
+        name: d.name || saved.name || "模型草稿",
+        draftId,
         draftVersionId: resolvedVersionId,
+        draftSaved: true,
+        projectId: saved.projectId || d.projectId || activeProjectIdRef.current,
+        sessionId: d.sessionId || activeSessionIdRef.current,
+      };
+      const result = await new Promise<DraftOpenResult>((resolve) => {
+        const timer = window.setTimeout(() => {
+          if (draftRecoveryWaiterRef.current.has(req)) {
+            draftRecoveryWaiterRef.current.delete(req);
+            resolve({
+              ok: false,
+              draftId,
+              versionId: resolvedVersionId,
+              errorCode: "unmounted_timeout",
+              error: "工作台未就绪或画布确认超时",
+            });
+          }
+        }, 5000);
+        draftRecoveryWaiterRef.current.set(req, (res) => {
+          window.clearTimeout(timer);
+          resolve(res);
+        });
+        setCreatorPick(null);
+        setCreatorSplitLive(false);
+        setModelChat(true);
+        setCreatorTab("workbench");
+        setDraftRequest(req);
+      });
+      const confirmed =
+        result.ok === true &&
+        result.draftId === draftId &&
+        (!resolvedVersionId || result.versionId === resolvedVersionId) &&
+        (result.partCount ?? 0) > 0;
+      if (!confirmed) {
+        const errMsg = result.error || "打开或重试显示草稿失败";
+        showToast(errMsg);
+        return { ...result, ok: false, error: errMsg };
+      }
+      const confirmedDeliverable: TurnDeliverable = {
+        ...req,
+        name: result.name || req.name,
+        status: "ready",
+        draftVersionId: result.versionId || resolvedVersionId,
+        partCount: result.partCount ?? saved.parts.length,
         draftSaved: true,
         previewBound: true,
         bindError: null,
         recoveryAvailable: true,
       };
-      openChatDraft(recovered);
-      const bound = editorAgent.current?.("agent.bind_draft", {
-        editor: "workbench",
-        jobId: d.turnId || d.operationId,
-        draftId: d.draftId,
-        versionId: resolvedVersionId,
-      });
-      if (bound) {
-        const res = await bound;
-        if (!res?.ok) {
-          showToast(res?.error || "已重新打开已保存草稿");
-          return;
-        }
-      }
       setMessages((prev) =>
         prev.map((msg) => {
           const curDeliv = msg.meta?.deliverable;
           const curReceipt = msg.meta?.operationReceipt;
           const matchDraft =
-            curDeliv?.draftId === d.draftId ||
-            curReceipt?.draftId === d.draftId ||
-            curReceipt?.deliverable?.draftId === d.draftId;
+            curDeliv?.draftId === draftId ||
+            curReceipt?.draftId === draftId ||
+            curReceipt?.deliverable?.draftId === draftId;
           if (!matchDraft) return msg;
           return {
             ...msg,
             meta: {
               ...msg.meta,
-              deliverable: curDeliv ? { ...curDeliv, ...recovered } : recovered,
+              deliverable: curDeliv ? { ...curDeliv, ...confirmedDeliverable } : confirmedDeliverable,
               operationReceipt: curReceipt
                 ? {
                     ...curReceipt,
                     draftSaved: true,
+                    draftVersionId: confirmedDeliverable.draftVersionId,
                     previewBound: true,
                     bindError: null,
-                    deliverable: curReceipt.deliverable ? { ...curReceipt.deliverable, ...recovered } : recovered,
+                    recoveryAvailable: true,
+                    deliverable: curReceipt.deliverable
+                      ? { ...curReceipt.deliverable, ...confirmedDeliverable }
+                      : confirmedDeliverable,
                   }
                 : curReceipt,
             },
           };
         })
       );
-      showToast(`已重新显示草稿「${recovered.name}」`);
+      if (opts?.showSuccessToast) {
+        showToast(`已重新显示草稿「${confirmedDeliverable.name}」`);
+      }
+      return result;
     } catch (err) {
-      showToast(err instanceof Error ? err.message : "重试显示已保存草稿失败");
+      const msg = err instanceof Error ? err.message : "重试显示已保存草稿失败";
+      showToast(msg);
+      return { ok: false, draftId, errorCode: "recovery_error", error: msg };
     }
   };
+
+  const openChatDraft = (d: TurnDeliverable) => {
+    const canOpen = d.status === "ready" || d.status === "saved_unbound" || d.draftSaved === true;
+    if (!canOpen) return;
+    void recoverSavedDraft(d, { showSuccessToast: false });
+  };
+
+  const retryBindDraft = (d: TurnDeliverable) => recoverSavedDraft(d, { showSuccessToast: true });
 
   const dismissNavigationOverlays = (keepWorkbench = false) => {
     if (!keepWorkbench) setCreatorTab(null);
@@ -1621,11 +1681,19 @@ export default function App() {
             request && currentRequest.current === request && (!eventRequest || request === eventRequest) &&
             data.projectId === activeProjectIdRef.current && data.sessionId === activeSessionIdRef.current;
           const acknowledge = (ok: boolean, error?: string) => {
+            const isVisibleFrame = Boolean(
+              ok &&
+                Number(data.step || 0) >= 1 &&
+                Array.isArray(data.parts) &&
+                data.parts.length > 0 &&
+                typeof document !== "undefined" &&
+                document.visibilityState === "visible"
+            );
             if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({
               type: "model_frame_ack", frameId: data.frameId, request_id: eventRequest || request,
               runId: data.runId, turnId, step: data.step, seq: data.seq, draftId: data.draftId,
               revision: ok ? liveBuild.current?.revision : undefined, ok, error,
-              visible: typeof document !== "undefined" ? document.visibilityState === "visible" : undefined,
+              visible: isVisibleFrame,
               ackedAtMs: Date.now(),
             }));
           };
@@ -3519,7 +3587,14 @@ export default function App() {
               } : undefined}
               modelProgress={sending ? liveStatus : undefined}
               draftRequest={draftRequest}
-              onDraftHandled={(d) => setDraftRequest(current => current === d ? null : current)}
+              onDraftHandled={(d, result) => {
+                setDraftRequest(current => current === d ? null : current);
+                const waiter = draftRecoveryWaiterRef.current.get(d);
+                if (waiter) {
+                  draftRecoveryWaiterRef.current.delete(d);
+                  waiter(result || { ok: false, draftId: d.draftId || "", errorCode: "cancelled", error: "草稿打开未确认" });
+                }
+              }}
               commandEvent={workbenchCmd} agentRef={editorAgent} workbenchActionRef={workbenchActionRef}
               agentJob={voiceStatus?.activeJobs?.find(job => job.editor === creatorTab && job.sessionId === activeSession?.id && job.projectId === activeProjectId)}
               onToggleSplitLive={() => setCreatorSplitLive((prev) => { const n = !prev; if (n) { navigateWorkbench("spatial"); setCreatorLive(true); } return n; })}

@@ -3,7 +3,7 @@ import { flushSync } from "react-dom";
 import { Boxes, ChevronDown, Keyboard, Layers, Map as MapIcon, PanelLeft, Play, Pause, RefreshCw, Send, Sparkles, UserRound, X } from "lucide-react";
 import { EntityInspector, type DraftPreview } from "./EntityInspector";
 import { RenderStage3D, partBounds, type EntityStageState, type StagePart, type StageSocket, type VfxStageState } from "./RenderStage3D";
-import type { TurnDeliverable } from "../types";
+import type { DraftOpenResult, TurnDeliverable } from "../types";
 import { api, getAuthHeaders } from "../api";
 
 export type WorkbenchTab = "entity" | "map" | "playable" | "workbench" | "vfx" | "multi" | "m4";
@@ -290,7 +290,7 @@ export const CreatorWorkbenchPane: React.FC<{
   onReturnToEditor?: () => void;
   onToggleChat?: () => void;
   draftRequest?: TurnDeliverable | null;
-  onDraftHandled?: (request: TurnDeliverable) => void;
+  onDraftHandled?: (request: TurnDeliverable, result?: DraftOpenResult) => void;
   commandEvent?: { seq: number; action: string; payload: Record<string, any> } | null;
   onClose: () => void;
 }> = ({ tab, project, session, pick, connected, live, splitLive, onToggleSplitLive, onLive, onTabChange, onSendCommand, commandEvent, modelChat, modelProgress, canvasOnly, onReturnToEditor, onToggleChat, draftRequest, onDraftHandled, onClose, agentRef, workbenchActionRef, agentJob }) => {
@@ -1116,17 +1116,24 @@ export const CreatorWorkbenchPane: React.FC<{
     const keep = "已保留当前编辑。请先保存修改或等待操作结束，再从聊天卡片打开新草稿。";
     if (blocked() || loadingModel || persistingDraft) {
       setStatusMsg(keep);
-      onDraftHandled?.(request);
+      onDraftHandled?.(request, { ok: false, draftId, errorCode: "blocked_busy_or_dirty", error: keep });
       return;
     }
     let cancelled = false;
+    let handledResult: DraftOpenResult = { ok: false, draftId, errorCode: "cancelled", error: "草稿打开已取消" };
     setReadingDraft(true);
     setStatusMsg("正在读取建模草稿…");
     void apiJson(`/api/workbench/assets/${encodeURIComponent(draftId)}/draft`).then(async ({ draft: d }) => {
       if (cancelled) return;
-      if (blocked()) return setStatusMsg(keep);
+      if (blocked()) {
+        handledResult = { ok: false, draftId, errorCode: "blocked_busy_or_dirty", error: keep };
+        setStatusMsg(keep);
+        return;
+      }
       if (!d || d.draftId !== draftId || !Array.isArray(d.parts) || !d.parts.length)
         throw Error("草稿内容缺失，已保留当前模型。");
+      if (request.projectId && d.projectId && d.projectId !== request.projectId)
+        throw Error("草稿不属于当前工程，已保留当前模型。");
       if (request.draftVersionId && d.versionId !== request.draftVersionId)
         throw Error("草稿已有新版本，已保留当前模型。请从版本记录查看。");
       const tree = d.proceduralType === "tree";
@@ -1135,39 +1142,78 @@ export const CreatorWorkbenchPane: React.FC<{
       let overlay = d.manualOverlay || emptyManualOverlay();
       if (legacy && !isOverlayNonEmpty(overlay)) {
         const remote = await fetchServerManualOverlay(draftId);
-        if (cancelled || blocked()) return;
+        if (cancelled) return;
+        if (blocked()) {
+          handledResult = { ok: false, draftId, errorCode: "blocked_busy_or_dirty", error: keep };
+          setStatusMsg(keep);
+          return;
+        }
         overlay = remote && isOverlayNonEmpty(remote) ? remote : loadOverlayFromStorage(project, draftId) || overlay;
       }
-      clearParametricOverlay();
-      bumpEditingContext({ source: "draft", activeDraftId: draftId, draftVersionId: d.versionId, targetObjectId: null });
-      setLegacyDraftIdSync(legacy ? draftId : "");
-      parametricBasePartsRef.current = legacy ? base : null;
-      manualOverlayRef.current = overlay;
-      setLoadedTargetSync(null);
-      setLoadError("");
-      setTargetIdsSync("");
-      setTargetReplacements({});
-      setLastWritebackInfo(null);
-      setSelectedPartNameSync("");
-      setPreviousSync(null);
-      setModelUndoStackSync([]);
-      setModelRedoStackSync([]);
-      setSelectedModelSubcat(d.category || "props");
-      setScaleXYZSync(d.scaleXYZ || [1, 1, 1]);
-      setTintHexSync(d.tintHex || "");
-      setStagePartsSync(legacy && isOverlayNonEmpty(overlay) ? mergePartsWithOverlay(base, overlay) : d.parts);
-      setModelLoad(n => n + 1);
-      setStageSocketsSync(d.vfxSockets || []);
-      setStageTitleSync(d.name);
-      setActiveFlowMode("standalone_prop_asset");
-      setStageDirtySync(legacy && isOverlayNonEmpty(overlay));
-      setLifecycleState("saved");
-      setDrafts(prev => [...prev.filter(item => item.draftId !== draftId), d]);
-      setStatusMsg(`已加载 ${d.name}（${d.parts.length} 个部件）`);
+      const nextParts: StagePart[] = legacy && isOverlayNonEmpty(overlay) ? mergePartsWithOverlay(base, overlay) : d.parts;
+      flushSync(() => {
+        clearParametricOverlay();
+        bumpEditingContext({ source: "draft", activeDraftId: draftId, draftVersionId: d.versionId, targetObjectId: null });
+        setLegacyDraftIdSync(legacy ? draftId : "");
+        parametricBasePartsRef.current = legacy ? base : null;
+        manualOverlayRef.current = overlay;
+        setLoadedTargetSync(null);
+        setLoadError("");
+        setTargetIdsSync("");
+        setTargetReplacements({});
+        setLastWritebackInfo(null);
+        setSelectedPartNameSync("");
+        setPreviousSync(null);
+        setModelUndoStackSync([]);
+        setModelRedoStackSync([]);
+        setSelectedModelSubcat(d.category || "props");
+        setScaleXYZSync(d.scaleXYZ || [1, 1, 1]);
+        setTintHexSync(d.tintHex || "");
+        setStagePartsSync(nextParts);
+        setModelLoad(n => n + 1);
+        setStageSocketsSync(d.vfxSockets || []);
+        setStageTitleSync(d.name);
+        setActiveFlowMode("standalone_prop_asset");
+        setStageDirtySync(legacy && isOverlayNonEmpty(overlay));
+        setLifecycleState("saved");
+        setDrafts(prev => [...prev.filter(item => item.draftId !== draftId), d]);
+        setReadingDraft(false);
+      });
+      const deadline = performance.now() + 2500;
+      while (!cancelled && rendered.current !== nextParts && performance.now() < deadline) {
+        await new Promise(resolve => setTimeout(resolve, 25));
+      }
+      if (cancelled) return;
+      if (rendered.current !== nextParts) {
+        handledResult = {
+          ok: false,
+          draftId: d.draftId,
+          versionId: d.versionId,
+          name: d.name,
+          partCount: nextParts.length,
+          errorCode: "canvas_render_timeout",
+          error: "画布未确认渲染草稿",
+        };
+        setStatusMsg(`草稿 ${d.name} 已加载，但画布渲染未确认`);
+        return;
+      }
+      handledResult = {
+        ok: true,
+        draftId: d.draftId,
+        versionId: d.versionId,
+        name: d.name,
+        partCount: nextParts.length,
+      };
+      setStatusMsg(`已加载 ${d.name}（${nextParts.length} 个部件）`);
     }).catch(err => {
-      if (!cancelled) setStatusMsg(`打开草稿失败，${err.message}`);
+      if (!cancelled) {
+        const msg = err instanceof Error ? err.message : String(err);
+        const errorCode = msg.includes("版本") ? "version_mismatch" : msg.includes("工程") ? "project_mismatch" : "load_failed";
+        handledResult = { ok: false, draftId, errorCode, error: msg };
+        setStatusMsg(`打开草稿失败，${msg}`);
+      }
     }).finally(() => {
-      if (!cancelled) { setReadingDraft(false); onDraftHandled?.(request); }
+      if (!cancelled) { setReadingDraft(false); onDraftHandled?.(request, handledResult); }
     });
     return () => { cancelled = true; setReadingDraft(false); };
   }, [draftRequest, project, session, tab]);

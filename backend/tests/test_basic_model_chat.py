@@ -114,7 +114,7 @@ class ModelChat(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNotNone(meta["metrics"]["firstPreviewSec"])
                 self.assertEqual(res["workflow"]["gate"]["deliveryTargets"], ["model"])
                 self.assertFalse(res["workflow"]["gate"]["visualReviewed"])
-                # Replaying an already completed request must not re-open deliverable canvas
+                # Replaying an already completed request preserves draft reference without auto-opening canvas
                 replay = await self.agent.run_turn(
                     session_id=self.sid,
                     user_text=text,
@@ -125,9 +125,18 @@ class ModelChat(unittest.IsolatedAsyncioTestCase):
                     provider_override="openai_compat",
                     model_override="gpt-test",
                 )
-                self.assertNotIn("deliverable", replay)
-                self.assertNotIn("deliverable", replay["assistantMessage"]["meta"])
+                self.assertEqual(replay["deliverable"]["draftId"], d["draftId"])
+                self.assertEqual(replay["deliverable"]["draftVersionId"], d["draftVersionId"])
+                self.assertTrue(replay["deliverable"]["replayed"])
+                self.assertFalse(replay["deliverable"]["autoOpen"])
+                replay_meta_d = replay["assistantMessage"]["meta"]["deliverable"]
+                self.assertEqual(replay_meta_d["draftId"], d["draftId"])
+                self.assertEqual(replay_meta_d["draftVersionId"], d["draftVersionId"])
+                self.assertTrue(replay_meta_d["replayed"])
+                self.assertFalse(replay_meta_d["autoOpen"])
+                self.assertEqual(len(cache.list_drafts()), len(ids))
         self.assertEqual(self.ask_mock.await_count, 12)
+        self.assertEqual(len(cache.list_drafts()), 12)
         self.assertFalse(self.bridge.mock_calls)
 
     async def test_cli_partial_json_and_ack_order(self):

@@ -1,10 +1,174 @@
 """Durable run admission and write-ahead tool journal on StudioDB."""
 
 from contextlib import closing, contextmanager
+import ctypes
+from datetime import datetime, timezone
+import errno
 import json
-import time
 import os
+import subprocess
+import sys
+import time
 from .contracts import encode, uid
+
+_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+_STILL_ACTIVE = 259
+_WIN_ERROR_ACCESS_DENIED = 5
+_WIN_ERROR_INVALID_PARAMETER = 87
+_WIN_EPOCH_DELTA_100NS = 116444736000000000
+_CURRENT_PROCESS_START_TIME: float | None = None
+
+
+def _win_filetime_to_unix(low: int, high: int) -> float:
+    raw = (int(high) << 32) | int(low)
+    return (raw - _WIN_EPOCH_DELTA_100NS) / 10_000_000.0
+
+
+def _read_posix_process_info(pid: int) -> tuple[str | None, float | None]:
+    """Best-effort read-only POSIX process state & start epoch seconds."""
+    if sys.platform.startswith("linux"):
+        try:
+            with open(f"/proc/{pid}/stat", "r", encoding="utf-8") as fh:
+                raw = fh.read()
+            rparen = raw.rfind(")")
+            if rparen > 0:
+                fields = raw[rparen + 2 :].split()
+                state = fields[0] if fields else None
+                return state, None
+        except OSError:
+            return None, None
+    try:
+        proc = subprocess.run(
+            ["ps", "-o", "state=,lstart=", "-p", str(pid)],
+            capture_output=True,
+            text=True,
+            timeout=1.0,
+            check=False,
+        )
+        line = (proc.stdout or "").strip()
+        if not line:
+            return None, None
+        parts = line.split(None, 1)
+        state = parts[0] if parts else None
+        start_ts = None
+        if len(parts) == 2 and parts[1].strip():
+            try:
+                dt = datetime.strptime(parts[1].strip(), "%a %b %d %H:%M:%S %Y")
+                start_ts = dt.timestamp()
+            except ValueError:
+                start_ts = None
+        return state, start_ts
+    except (OSError, subprocess.SubprocessError):
+        return None, None
+
+
+def _current_process_start_time() -> float | None:
+    global _CURRENT_PROCESS_START_TIME
+    if _CURRENT_PROCESS_START_TIME is not None:
+        return _CURRENT_PROCESS_START_TIME
+    if sys.platform == "win32":
+        try:
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            handle = kernel32.GetCurrentProcess()
+
+            class _FILETIME(ctypes.Structure):
+                _fields_ = [("dwLowDateTime", ctypes.c_uint32), ("dwHighDateTime", ctypes.c_uint32)]
+
+            creation, exit_ft, kernel_ft, user_ft = _FILETIME(), _FILETIME(), _FILETIME(), _FILETIME()
+            if kernel32.GetProcessTimes(
+                handle,
+                ctypes.byref(creation),
+                ctypes.byref(exit_ft),
+                ctypes.byref(kernel_ft),
+                ctypes.byref(user_ft),
+            ):
+                _CURRENT_PROCESS_START_TIME = round(
+                    _win_filetime_to_unix(creation.dwLowDateTime, creation.dwHighDateTime), 3
+                )
+                return _CURRENT_PROCESS_START_TIME
+        except Exception:
+            pass
+    _CURRENT_PROCESS_START_TIME = round(time.time(), 3)
+    return _CURRENT_PROCESS_START_TIME
+
+
+def probe_process_liveness(pid: int | None, expected_start: float | None = None) -> str:
+    """Cross-platform read-only process probe returning 'alive', 'exited', or 'unknown'.
+
+    Never raises OSError (including Windows Python 3.13 WinError 87 on os.kill).
+    """
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return "exited"
+    if pid == os.getpid():
+        cur_start = _current_process_start_time()
+        if (
+            expected_start is not None
+            and cur_start is not None
+            and abs(float(cur_start) - float(expected_start)) > 5.0
+        ):
+            return "exited"
+        return "alive"
+    if sys.platform == "win32":
+        try:
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            handle = kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+            if not handle:
+                err = ctypes.get_last_error()
+                if err == _WIN_ERROR_INVALID_PARAMETER:
+                    return "exited"
+                if err == _WIN_ERROR_ACCESS_DENIED:
+                    return "unknown"
+                return "unknown"
+            try:
+                exit_code = ctypes.c_uint32(0)
+                if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                    return "unknown"
+                if int(exit_code.value) != _STILL_ACTIVE:
+                    return "exited"
+                if expected_start is not None:
+                    class _FILETIME(ctypes.Structure):
+                        _fields_ = [("dwLowDateTime", ctypes.c_uint32), ("dwHighDateTime", ctypes.c_uint32)]
+
+                    creation, exit_ft, kernel_ft, user_ft = _FILETIME(), _FILETIME(), _FILETIME(), _FILETIME()
+                    if kernel32.GetProcessTimes(
+                        handle,
+                        ctypes.byref(creation),
+                        ctypes.byref(exit_ft),
+                        ctypes.byref(kernel_ft),
+                        ctypes.byref(user_ft),
+                    ):
+                        actual_start = _win_filetime_to_unix(
+                            creation.dwLowDateTime, creation.dwHighDateTime
+                        )
+                        if abs(actual_start - float(expected_start)) > 5.0:
+                            return "exited"
+                return "alive"
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:
+            return "unknown"
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return "exited"
+    except PermissionError:
+        return "unknown"
+    except OSError as exc:
+        if getattr(exc, "winerror", None) == _WIN_ERROR_INVALID_PARAMETER or exc.errno in (
+            errno.ESRCH,
+            errno.EINVAL,
+        ):
+            return "exited"
+        return "unknown"
+    except Exception:
+        return "unknown"
+    if expected_start is not None:
+        state, actual_start = _read_posix_process_info(pid)
+        if state and state.upper().startswith("Z"):
+            return "exited"
+        if actual_start is not None and abs(actual_start - float(expected_start)) > 5.0:
+            return "exited"
+    return "alive"
 
 
 class Journal:
@@ -55,21 +219,25 @@ class Journal:
             """)
             # A killed writer may have committed remotely. Never replay on startup.
             for row in conn.execute("SELECT run,scope FROM agent_runs WHERE state='running'").fetchall():
-                pid = json.loads(row["scope"]).get("ownerPid")
-                if pid:
-                    try:
-                        os.kill(pid, 0)
-                        continue
-                    except PermissionError:
-                        continue
-                    except ProcessLookupError:
-                        pass
+                try:
+                    scope_data = json.loads(row["scope"] or "{}")
+                except (TypeError, ValueError):
+                    scope_data = {}
+                pid = scope_data.get("ownerPid") if isinstance(scope_data, dict) else None
+                expected_start = (
+                    scope_data.get("ownerStartTime") if isinstance(scope_data, dict) else None
+                )
+                liveness = probe_process_liveness(pid, expected_start=expected_start) if pid else "exited"
+                if liveness == "alive":
+                    continue
+                next_run_state = "interrupted" if liveness == "exited" else "unknown"
                 conn.execute(
                     "UPDATE agent_operations SET state='unknown' WHERE run=? AND state IN ('sent','undoing')",
                     (row["run"],),
                 )
                 conn.execute(
-                    "UPDATE agent_runs SET state='interrupted' WHERE run=? AND state='running'", (row["run"],)
+                    "UPDATE agent_runs SET state=?,updated=? WHERE run=? AND state='running'",
+                    (next_run_state, time.time(), row["run"]),
                 )
 
     @contextmanager
@@ -80,6 +248,9 @@ class Journal:
     def accept(self, session, project, request, fingerprint, scope):
         rid = uid("run")
         scope["ownerPid"] = os.getpid()
+        start_ts = _current_process_start_time()
+        if start_ts is not None:
+            scope["ownerStartTime"] = start_ts
         with self.connect() as c:
             if c.execute(
                 "INSERT OR IGNORE INTO agent_runs VALUES(?,?,?,?,?,'running',?,NULL,?)",
@@ -118,6 +289,120 @@ class Journal:
             c.execute(
                 "UPDATE agent_operations SET state=?,result=coalesce(?,result) WHERE id=?",
                 (state, encode(result) if result is not None else None, key),
+            )
+
+    def record_progress(self, key, progress):
+        """Durably merge incremental progress metadata into agent_operations.result without changing state."""
+        if not key or not isinstance(progress, dict):
+            return
+        with self.connect() as c:
+            row = c.execute("SELECT result FROM agent_operations WHERE id=?", (key,)).fetchone()
+            if not row:
+                return
+            try:
+                current = json.loads(row["result"]) if row["result"] else {}
+            except (TypeError, ValueError):
+                current = {}
+            if not isinstance(current, dict):
+                current = {}
+            current.update(progress)
+            c.execute("UPDATE agent_operations SET result=? WHERE id=?", (encode(current), key))
+
+    def update_run_recovery(self, rid, *, deliverable, session, project, state="partial"):
+        """Persist recovered draft reference onto agent_runs.response so restart/replay surfaces it."""
+        if not rid or not isinstance(deliverable, dict):
+            return
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with self.connect() as c:
+            row = c.execute("SELECT state,response FROM agent_runs WHERE run=?", (rid,)).fetchone()
+            if not row:
+                return
+            try:
+                data = json.loads(row["response"]) if row["response"] else {}
+            except (TypeError, ValueError):
+                data = {}
+            if not isinstance(data, dict):
+                data = {}
+            if not data:
+                receipt = {
+                    "operationId": deliverable.get("operationId") or rid,
+                    "turnId": rid,
+                    "projectId": project,
+                    "sessionId": session,
+                    "status": "partial",
+                    "mutated": True,
+                    "mutationStatus": "partial",
+                    "goalCoverage": "unlisted",
+                    "operationVerified": False,
+                    "allGoalsVerified": False,
+                    "verifiedCount": 1,
+                    "verifiedTargets": [deliverable.get("name") or deliverable.get("draftId") or "model"],
+                    "conversationStatus": "partial",
+                    "undoable": False,
+                    "undoKind": "none",
+                    "undoToken": None,
+                    "hostSummary": "草稿已保存，任务在绑定画布前中断，可直接打开已保存草稿。",
+                    "reason": deliverable.get("bindError") or "任务中断，草稿已保存。",
+                    "createdAt": now_iso,
+                    "draftSaved": True,
+                    "draftId": deliverable.get("draftId"),
+                    "draftVersionId": deliverable.get("draftVersionId"),
+                    "previewBound": False,
+                    "canvasVisible": deliverable.get("canvasVisible"),
+                    "placedInStudio": False,
+                    "bindError": deliverable.get("bindError"),
+                    "recoveryAvailable": True,
+                    "deliverable": deliverable,
+                }
+                data = {
+                    "runId": rid,
+                    "status": "partial",
+                    "conversationStatus": "partial",
+                    "mutationStatus": "partial",
+                    "ok": False,
+                    "mutated": True,
+                    "undoable": False,
+                    "reply": "",
+                    "assistantMessage": None,
+                    "systemMessage": None,
+                    "deliverable": deliverable,
+                    "savedDraft": {
+                        "projectId": deliverable.get("projectId") or project,
+                        "taskId": deliverable.get("taskId") or "",
+                        "operationId": deliverable.get("operationId") or rid,
+                        "draftId": deliverable.get("draftId"),
+                        "draftVersionId": deliverable.get("draftVersionId"),
+                    },
+                    "operationReceipt": receipt,
+                    "receipts": [receipt],
+                    "error": deliverable.get("bindError") or "任务中断，草稿已保存。",
+                }
+            else:
+                data["deliverable"] = deliverable
+                data["savedDraft"] = {
+                    "projectId": deliverable.get("projectId") or project,
+                    "taskId": deliverable.get("taskId") or "",
+                    "operationId": deliverable.get("operationId") or rid,
+                    "draftId": deliverable.get("draftId"),
+                    "draftVersionId": deliverable.get("draftVersionId"),
+                }
+                if isinstance(data.get("operationReceipt"), dict):
+                    data["operationReceipt"].update(
+                        draftSaved=True,
+                        draftId=deliverable.get("draftId"),
+                        draftVersionId=deliverable.get("draftVersionId"),
+                        previewBound=bool(deliverable.get("previewBound", False)),
+                        recoveryAvailable=True,
+                        deliverable=deliverable,
+                    )
+                for msg_key in ("assistantMessage", "systemMessage"):
+                    msg = data.get(msg_key)
+                    if isinstance(msg, dict) and isinstance(msg.get("meta"), dict):
+                        msg["meta"]["deliverable"] = deliverable
+            next_state = state if row["state"] in ("interrupted", "unknown", "running") else row["state"]
+            c.execute(
+                "UPDATE agent_runs SET state=?,updated=?,response=? WHERE run=?",
+                (next_state, time.time(), encode(data), rid),
             )
 
     def finish(self, rid, state, result):

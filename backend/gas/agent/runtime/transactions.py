@@ -130,6 +130,23 @@ async def execute(agent, ctx, decision, registry, step, *, approval=None):
         rid = ctx["runId"]
         key = journal.reserve(rid, tool, digest([tool, args]), step)
         ctx["callId"] = key
+        ctx["operationKey"] = key
+
+        def _persist_progress(progress: dict) -> None:
+            if hasattr(journal, "record_progress"):
+                journal.record_progress(key, progress)
+
+        ctx["persistProgress"] = _persist_progress
+        if tool in ("model.create", "model.patch"):
+            _persist_progress(
+                {
+                    "projectId": ctx.get("projectId"),
+                    "taskId": ctx.get("taskId") or ctx.get("turnId") or rid,
+                    "operationId": ctx.get("operationId") or rid,
+                    "target": target,
+                    "effect": effect,
+                }
+            )
         try:
             r = await fn(agent, tool, args, ctx)
             if not isinstance(r, dict):
@@ -190,23 +207,151 @@ def _bound(agent, project, session, token):
     return ctx
 
 
+def _recover_model_draft(ctx, op):
+    from ..creator_workbench_tools import AssetWorkbenchManager, workbench_service
+
+    try:
+        existing = json.loads(op.get("result") or "{}")
+    except (TypeError, ValueError):
+        existing = {}
+    if not isinstance(existing, dict):
+        existing = {}
+    store = workbench_service(AssetWorkbenchManager, ctx["dataDir"])
+    store.reload_state()
+    project_id = ctx["projectId"]
+    draft = None
+    draft_id = str(existing.get("draftId") or "").strip()
+    if draft_id:
+        candidate = store.get_draft(draft_id)
+        if candidate and candidate.get("status") == "ready" and candidate.get("parts"):
+            cand_pid = str(candidate.get("projectId") or "").strip()
+            if not cand_pid or cand_pid == project_id:
+                draft = candidate
+    if draft is None:
+        op_id = str(existing.get("operationId") or "").strip()
+        if op_id:
+            draft = store.find_draft_by_operation(op_id, project_id=project_id)
+    if not draft:
+        return None
+    task_id = str(draft.get("taskId") or existing.get("taskId") or "")
+    operation_id = str(draft.get("operationId") or existing.get("operationId") or ctx["runId"])
+    bind_error = existing.get("bindError") or "任务中断，草稿已保存，请重新打开或重试显示。"
+    deliverable = {
+        "turnId": ctx["runId"],
+        "sessionId": ctx["sessionId"],
+        "type": "model_3d",
+        "name": draft["name"],
+        "status": "saved_unbound",
+        "previewType": "interactive_3d",
+        "targetPanel": "modeling_editor",
+        "draftSaved": True,
+        "previewBound": False,
+        "canvasVisible": existing.get("canvasVisible"),
+        "placedInStudio": False,
+        "bindError": bind_error,
+        "recoveryAvailable": True,
+        "partCount": len(draft.get("parts") or []),
+        "draftId": draft["draftId"],
+        "draftVersionId": draft["versionId"],
+        "projectId": project_id,
+        "taskId": task_id,
+        "operationId": operation_id,
+        "autoOpen": False,
+    }
+    receipt = {
+        **existing,
+        "ok": False,
+        "mutated": True,
+        "verified": False,
+        "status": "partial",
+        "summary": f"已核对恢复本地草稿「{draft['name']}」（{draft['draftId']}），画布待重新显示。",
+        "projectId": project_id,
+        "taskId": task_id,
+        "operationId": operation_id,
+        "draftId": draft["draftId"],
+        "draftVersionId": draft["versionId"],
+        "draftSaved": True,
+        "previewBound": False,
+        "canvasVisible": existing.get("canvasVisible"),
+        "placedInStudio": False,
+        "bindError": bind_error,
+        "recoveryAvailable": True,
+        "deliverable": deliverable,
+    }
+    return receipt, deliverable
+
+
 async def reconcile(agent, project, session, token):
     from . import scene
 
     j = agent.journal
+    recovered_drafts = []
     async with agent.write_lock:
         ctx = _bound(agent, project, session, token)
         for op in j.writes(token):
-            if op["state"] not in ("sent", "unknown", "undoing") or not op["tool"].startswith("scene."):
-                continue
-            receipt = await scene.recover(agent, ctx, op)
-            if receipt:
-                j.mark(op["id"], receipt["status"], receipt)
-                j.event(token, "reconciled", dict(callId=op["id"], status=receipt["status"]))
-        return {
+            if op["tool"].startswith("scene."):
+                if op["state"] not in ("sent", "unknown", "undoing"):
+                    continue
+                receipt = await scene.recover(agent, ctx, op)
+                if receipt:
+                    j.mark(op["id"], receipt["status"], receipt)
+                    j.event(token, "reconciled", dict(callId=op["id"], status=receipt["status"]))
+            elif op["tool"] in ("model.create", "model.patch"):
+                if op["state"] not in ("sent", "unknown", "undoing", "partial"):
+                    continue
+                recovered = _recover_model_draft(ctx, op)
+                if recovered:
+                    receipt, deliverable = recovered
+                    j.mark(op["id"], "partial", receipt)
+                    j.event(
+                        token,
+                        "reconciled",
+                        dict(
+                            callId=op["id"],
+                            status="partial",
+                            draftId=deliverable["draftId"],
+                            draftVersionId=deliverable["draftVersionId"],
+                        ),
+                    )
+                    recovered_drafts.append(deliverable)
+        if recovered_drafts and hasattr(j, "update_run_recovery"):
+            j.update_run_recovery(
+                token,
+                deliverable=recovered_drafts[0],
+                session=session,
+                project=project,
+                state="partial",
+            )
+        ops_out = []
+        for r in j.writes(token):
+            item = {"id": r["id"], "tool": r["tool"], "state": r["state"]}
+            if r.get("result"):
+                try:
+                    res_data = json.loads(r["result"])
+                except (TypeError, ValueError):
+                    res_data = None
+                if isinstance(res_data, dict) and res_data.get("draftId"):
+                    item["draftId"] = res_data.get("draftId")
+                    item["draftVersionId"] = res_data.get("draftVersionId")
+                    item["draftSaved"] = bool(res_data.get("draftSaved", True))
+                    item["recoveryAvailable"] = bool(res_data.get("recoveryAvailable", True))
+            ops_out.append(item)
+        out = {
             "runId": token,
-            "operations": [{"id": r["id"], "tool": r["tool"], "state": r["state"]} for r in j.writes(token)],
+            "operations": ops_out,
         }
+        if recovered_drafts:
+            primary = recovered_drafts[0]
+            out["recoveredDrafts"] = recovered_drafts
+            out["deliverable"] = primary
+            out["savedDraft"] = {
+                "projectId": primary.get("projectId"),
+                "taskId": primary.get("taskId"),
+                "operationId": primary.get("operationId"),
+                "draftId": primary.get("draftId"),
+                "draftVersionId": primary.get("draftVersionId"),
+            }
+        return out
 
 
 async def undo(agent, project, session, token):

@@ -526,7 +526,7 @@ class _Call:
                 timing["firstPreviewAckMonotonic"] = time.monotonic()
                 timing["firstPreviewAckCallId"] = ctx.get("callId")
                 timing["firstPreviewAckSeq"] = step
-        if isinstance(ack, dict) and ack.get("visible") is True:
+        if step >= 1 and parts and isinstance(ack, dict) and ack.get("ok") is True and ack.get("visible") is True:
             ctx["canvasVisible"] = True
             timing = ctx.setdefault("timing", {})
             if "firstVisibleMonotonic" not in timing:
@@ -609,7 +609,13 @@ class _Call:
             for i in range(3)
         ):
             raise ValueError("模型尺寸超出草稿范围。")
-        meta = {**origin, "sockets": origin.get("vfxSockets", origin.get("sockets")), "projectId": ctx.get("projectId")}
+        meta = {
+            **origin,
+            "sockets": origin.get("vfxSockets", origin.get("sockets")),
+            "projectId": ctx.get("projectId"),
+            "taskId": ctx.get("taskId") or ctx.get("turnId") or ctx.get("runId"),
+            "operationId": ctx.get("operationId") or ctx.get("runId"),
+        }
         after = None
         if frames:
             editing = not create and (not source or bool(step))
@@ -695,6 +701,21 @@ class _Call:
         ctx["placedInStudio"] = False
         ctx["recoveryAvailable"] = True
         ctx["bindError"] = None
+        persist_progress = ctx.get("persistProgress")
+        if callable(persist_progress):
+            persist_progress(
+                {
+                    **saved_link,
+                    "name": saved["name"],
+                    "partCount": len(saved.get("parts") or []),
+                    "draftSaved": True,
+                    "previewBound": False,
+                    "canvasVisible": ctx.get("canvasVisible"),
+                    "placedInStudio": False,
+                    "recoveryAvailable": True,
+                    "mutated": True,
+                }
+            )
         if after and (frames or (create and ctx.get("origin") == "voice")):
             self.sent = True
             try:
