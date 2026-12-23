@@ -15,6 +15,30 @@ class PlanningFailure(RuntimeError):
         self.attempt = attempt
 
 
+_NON_VISION_MARKERS = (
+    "deepseek-reasoner",
+    "text-only",
+    "text_only",
+    "no-vision",
+    "no_vision",
+    "novision",
+    "vision-off",
+    "without-vision",
+)
+
+
+def _as_optional_bool(value):
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        low = value.strip().lower()
+        if low in ("true", "1", "yes", "on"):
+            return True
+        if low in ("false", "0", "no", "off"):
+            return False
+    return None
+
+
 class Provider:
     def __init__(self, engine, provider, model, effort):
         self.engine = dict(engine)
@@ -45,8 +69,29 @@ class Provider:
             raise ValueError("请先明确选择后台模型，未发起创作。")
         self.binding = Binding(provider, model.strip(), effort)
 
+    def supports_images(self) -> bool:
+        for source in (self.channel, self.engine):
+            if not isinstance(source, dict):
+                continue
+            for key in ("supportsVision", "supportsImages", "vision"):
+                if key in source and source[key] is not None:
+                    flag = _as_optional_bool(source[key])
+                    if flag is not None:
+                        return flag
+        model_low = (self.binding.model or "").lower()
+        provider_low = (self.binding.provider or "").lower()
+        if any(marker in model_low or marker in provider_low for marker in _NON_VISION_MARKERS):
+            return False
+        return True
+
     async def ask(self, system, prompt, images=()):
         b = self.binding
+        img_tuple = tuple(images or ())
+        if img_tuple and not self.supports_images():
+            raise ValueError(
+                f"当前模型通道 {b.provider} / {b.model} 不支持图片输入，"
+                "请切换到支持视觉的模型或移除图片选区。"
+            )
         if b.provider.startswith("cli_"):
             # Never point a planning subprocess at the game or grant write access.
             with tempfile.TemporaryDirectory(prefix="gc-plan-") as folder:
@@ -58,7 +103,7 @@ class Provider:
                     model=b.model,
                     effort=b.effort,
                     mode="ask",
-                    attached_images=list(images),
+                    attached_images=list(img_tuple),
                     editor_only=True,
                     timeout=150,
                 )
@@ -75,7 +120,7 @@ class Provider:
                 )
             return r
         async with asyncio.timeout(160):
-            return await self._api(system, prompt, images)
+            return await self._api(system, prompt, img_tuple)
 
     async def _api(self, system, text, images):
         b, cfg, ch = self.binding, self.engine, self.channel

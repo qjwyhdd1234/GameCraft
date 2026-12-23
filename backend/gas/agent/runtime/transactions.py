@@ -17,7 +17,7 @@ async def execute(agent, ctx, decision, registry, step):
         return await fn(agent, tool, args, ctx)
 
     async with agent.write_lock:
-        check_write(ctx, tool)
+        check_write(ctx, tool, args)
         rid = ctx["runId"]
         key = journal.reserve(rid, tool, digest([tool, args]), step)
         ctx["callId"] = key

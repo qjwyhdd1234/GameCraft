@@ -28,7 +28,7 @@ def confirmed(name, summary, data, args):
 def finish(agent, ctx, state, reply, events, metrics, user_msg):
     rid, sid, pid = ctx["runId"], ctx["sessionId"], ctx["projectId"]
     writes, unknown, partial = brief(agent.journal, rid)
-    changed = any(json.loads(op["result"]).get("mutated") for op in writes)
+    changed = any(json.loads(op.get("result") or "{}").get("mutated") for op in writes)
     if unknown:
         state = "unknown"
         reply = "已停止。存在未确认的写入，请先核对现场，勿重复提交。" + reply
@@ -38,27 +38,42 @@ def finish(agent, ctx, state, reply, events, metrics, user_msg):
         changed
         and not unknown
         and not ctx["worker"]
-        and all(json.loads(op["result"]).get("undoToken") for op in writes)
+        and all(json.loads(op.get("result") or "{}").get("undoToken") for op in writes)
     )
     ok = state in ("completed", "answered", "waiting_user")
+    if state == "waiting_user":
+        receipt_status = "awaiting_confirmation"
+        gate_passed = False
+        gate_required = "user_confirmation"
+    else:
+        receipt_status = "committed" if changed and ok else state
+        gate_passed = ok and not partial
+        gate_required = "readback" if changed else ("none" if state == "answered" else "execution")
+    host_receipts = list(ctx.get("hostReceipts") or [])
+    host_summary = " ".join(
+        str(item.get("summary") if isinstance(item, dict) else item).strip()
+        for item in host_receipts
+        if str(item.get("summary") if isinstance(item, dict) else item).strip()
+    )
     receipt = dict(
         operationId=ctx["operationId"],
         turnId=rid,
         projectId=pid,
         sessionId=sid,
-        status="committed" if changed and ok else state,
+        status=receipt_status,
         mutated=changed,
         undoKind="runtime" if reversible else "none",
         undoToken=rid if reversible else None,
         checkpointId=None,
         pendingOperationId=None,
+        hostSummary=host_summary,
         reason="" if ok else reply[:220],
         createdAt=datetime.now(timezone.utc).isoformat(),
     )
     targets = sorted({op["tool"].split(".")[0] for op in writes})
     gate = dict(
-        passed=ok and not partial,
-        required="readback" if changed else "none",
+        passed=gate_passed,
+        required=gate_required,
         deliveryTargets=targets,
         visualReviewed=False,
         verifiedOperations=[op["id"] for op in writes if op["state"] == "verified"],
@@ -73,6 +88,7 @@ def finish(agent, ctx, state, reply, events, metrics, user_msg):
         mutationConfirmed=changed,
         metrics=metrics,
         operationReceipt=receipt,
+        hostReceipt={"summary": host_summary, "items": host_receipts} if host_receipts else None,
     )
     artifact = {}
     saved = ctx.get("modelDraft")

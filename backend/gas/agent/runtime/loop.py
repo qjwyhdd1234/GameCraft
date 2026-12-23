@@ -1,7 +1,7 @@
 """Observe -> decide -> execute -> verify. All natural-language edits pass through here."""
 
 import asyncio
-import re
+import json
 import time
 from dataclasses import asdict
 
@@ -21,7 +21,7 @@ SYSTEM = """你是 GameCraft 后台游戏开发 Agent。每次只输出一个原
 地图、特效、角色编辑器预览先stage.read再按精确版本stage.edit。预览不能声称写入实机。
 修改只做用户明确要求的内容。缺少能力请明确告知。看不到实机时禁止用离线文件替代。
 当前请求内提供的 preview 是宿主已读取的实时 stage.read 结果，直接使用 revision，无需再读一次。关闭的特效层必须显式提供 enabled:true、color 及参数。
-若本次写操作回读成功即可完全满足用户请求，请务必在 call 顶层加 "final":true，由宿主据实反馈。还有后续步骤或需要分析结果时不要加。读取操作永远不能加。
+若本次写操作回读成功即可完全满足用户请求，可在 call 顶层加 "final":true，并可附带面向用户的简短 "message"；宿主会独立展示核验回执并保留你的答复。还有后续步骤或需要分析结果时不要加。读取操作永远不能加。
 每次依据本轮results决定下一步，已完成的操作严禁重复。工具返回verified代表该步已回读，不等于已保存或已试玩。
 满足请求即finish。不得虚构完成、预览、截图、保存或试玩。不要输出工具清单之外的工具。
 """
@@ -127,6 +127,7 @@ async def run(agent, req):
     events, results, edits = [], [], []
     first_preview = None
     valid = 0
+    plan_consumed = False
     acc = TurnMetricsAccumulator(**asdict(binding), lane="agent_runtime")
     user_msg = {"content": req["user_text"]}
     state, reply = "blocked", "任务未完成。"
@@ -171,6 +172,7 @@ async def run(agent, req):
             origin=ctx["origin"],
             studio=ctx.get("studioFile") or ctx.get("studioError") or "不可用",
             selectionCount=len(ctx["selection"]) or len(ctx.get("sceneSelection", [])),
+            selections=ctx.get("selectionDetails", []),
             focused=ctx["focusedPartPaths"],
             files=req.get("mentioned_files") or [],
             editor={
@@ -186,6 +188,8 @@ async def run(agent, req):
             results=results,
         )
         snapshot = ctx["modelContext"]
+        if ctx.get("activePendingPlan"):
+            base["pendingPlan"] = ctx["activePendingPlan"]
         if snapshot.get("editor") in ("map", "vfx", "entity", "workbench") and snapshot.get("revision"):
             from .editors import _view
 
@@ -239,26 +243,87 @@ async def run(agent, req):
             if d.kind == "observe" and d.final:
                 raise ValueError("读取不支持声明写入完成。")
             if not d.tool:
-                state = "completed" if d.kind == "finish" else "waiting_user"
-                reply = d.message.strip()
-                if state == "completed" and results and not results[-1].get("ok"):
-                    state, reply = "blocked", str(results[-1].get("summary") or "执行未通过。")
-                if state == "completed" and base["readOnly"]:
-                    state = "answered"
-                    # A read-only answer may contain "已完成检查". No text can establish a mutation.
-                    if re.search("已(?:经)?(?:生成|创建|写入|改为|添加|保存|放置|修改|删除)", reply):
-                        reply = (
-                            " ".join(e["summary"] for e in events if e["ok"] and e["verified"])
-                            or "本轮只读，未执行修改。"
+                all_ops = sorted(agent.journal.writes(rid), key=lambda o: o["sequence"])
+                first_verified_seq = next(
+                    (
+                        op["sequence"]
+                        for op in all_ops
+                        if op["state"] in ("verified", "partial")
+                        and json.loads(op.get("result") or "{}").get("mutated")
+                    ),
+                    None,
+                )
+                has_verified_write = first_verified_seq is not None
+                first_mut_idx = next(
+                    (i for i, e in enumerate(events) if e.get("mutated") and e.get("verified")),
+                    None,
+                )
+                has_later_write_failure = bool(
+                    has_verified_write
+                    and (
+                        any(
+                            op["sequence"] > first_verified_seq
+                            and op["state"] in ("rejected", "partial", "unknown")
+                            for op in all_ops
                         )
-                if (
-                    state == "completed"
-                    and not delivery.brief(agent.journal, rid)[0]
-                    and re.search(
-                        "已(?:经)?(?:成功|完成)?(?:生成|创建|写入|改为|添加|保存|放置|修改|删除)", reply
+                        or any(op["state"] == "partial" for op in all_ops)
+                        or (
+                            first_mut_idx is not None
+                            and any(
+                                not e.get("ok") and e.get("tool") not in tools.READS
+                                for e in events[first_mut_idx + 1 :]
+                            )
+                        )
                     )
-                ):
-                    state, reply = "blocked", "没有已验证的写入回执，无法确认修改。"
+                )
+                reply = d.message.strip()
+                if d.kind == "finish":
+                    if has_verified_write:
+                        if has_later_write_failure or (results and not results[-1].get("ok")):
+                            state = "partial"
+                            if not reply:
+                                reply = str((results[-1].get("summary") if results else "") or "部分写操作未完成。")
+                        else:
+                            state = "completed"
+                    elif results and not results[-1].get("ok"):
+                        state, reply = "blocked", str(results[-1].get("summary") or "执行未通过。")
+                    elif base["readOnly"] or intake.expected_delivery(ctx) == "answer":
+                        state = "answered"
+                    elif intake.expected_delivery(ctx) == "mutation":
+                        state, reply = "blocked", "没有已验证的写入回执，无法确认修改。"
+                    else:
+                        state = "answered"
+                else:
+                    state = "waiting_user"
+                    if (
+                        not has_verified_write
+                        and not ctx.get("pendingPlanCancelled")
+                        and hasattr(agent.journal, "save_pending_plan")
+                    ):
+                        active_pending = ctx.get("activePendingPlan")
+                        plan_original = (
+                            str(active_pending.get("originalText") or req["user_text"])
+                            if active_pending
+                            else req["user_text"]
+                        )
+                        plan_scope = (
+                            dict(active_pending.get("scope") or {})
+                            if active_pending
+                            else dict(
+                                files=list(ctx.get("scopedFileTargets") or []),
+                                tools=[k for k in registry if k not in tools.READS],
+                                mode=ctx["mode"],
+                            )
+                        )
+                        agent.journal.save_pending_plan(
+                            sid,
+                            pid,
+                            rid,
+                            plan_original,
+                            reply,
+                            plan_scope,
+                            constraints=ctx.get("constraints") or [],
+                        )
                 break
             label = tools.LABELS.get(d.tool, d.tool)
             await emit({"type": "tool_start", "id": f"{rid}_{step}", "tool": d.tool, "detail": label})
@@ -289,9 +354,21 @@ async def run(agent, req):
                 ctx.setdefault("refs", {}).update(
                     {k: v for k, v in data.items() if k in ("modelId", "draftId", "versionId", "revision")}
                 )
+                host_summary = delivery.confirmed(d.tool, summary, data, d.args)
+                ctx.setdefault("hostReceipts", []).append(
+                    dict(tool=d.tool, callId=ctx.get("callId"), summary=host_summary)
+                )
+                active_pending = ctx.get("activePendingPlan")
+                if (
+                    active_pending
+                    and not plan_consumed
+                    and hasattr(agent.journal, "consume_pending_plan")
+                ):
+                    agent.journal.consume_pending_plan(active_pending["id"], rid)
+                    plan_consumed = True
                 if d.final and r.get("ok") and not agent.steer_broker.has_pending(sid):
                     state = "completed"
-                    reply = delivery.confirmed(d.tool, summary, data, d.args)
+                    reply = d.message.strip() or host_summary
                     break
             if d.tool.startswith(("stage.", "model.")) and r.get("ok"):
                 base.pop("preview", None)

@@ -24,6 +24,14 @@ class Journal:
                 id TEXT PRIMARY KEY,run TEXT REFERENCES agent_runs(run),tool TEXT,
                 fingerprint TEXT,state TEXT,result TEXT,sequence INTEGER,
                 UNIQUE(run,fingerprint));
+              CREATE TABLE IF NOT EXISTS agent_pending_plans(
+                id TEXT PRIMARY KEY,session TEXT NOT NULL,project TEXT NOT NULL,
+                run_id TEXT NOT NULL,original_text TEXT NOT NULL,model_message TEXT NOT NULL,
+                scope TEXT NOT NULL,constraints TEXT NOT NULL,version TEXT NOT NULL DEFAULT '',
+                state TEXT NOT NULL,created_at REAL NOT NULL,expires_at REAL NOT NULL,
+                consumed_by TEXT,updated_at REAL NOT NULL);
+              CREATE INDEX IF NOT EXISTS agent_pending_plans_by_session
+                ON agent_pending_plans(session,project,state);
             """)
             # A killed writer may have committed remotely. Never replay on startup.
             for row in conn.execute("SELECT run,scope FROM agent_runs WHERE state='running'").fetchall():
@@ -153,3 +161,121 @@ class Journal:
                     r["operationReceipt"].update(status="undone", undoToken=None, mutated=False)
             data["receipts"] = [data["operationReceipt"]]
             c.execute("UPDATE agent_runs SET state='undone',response=? WHERE run=?", (encode(data), rid))
+
+    @staticmethod
+    def _hydrate_pending_plan(row):
+        return {
+            "id": row["id"],
+            "session": row["session"],
+            "project": row["project"],
+            "runId": row["run_id"],
+            "originalText": row["original_text"],
+            "modelMessage": row["model_message"],
+            "scope": json.loads(row["scope"]),
+            "constraints": json.loads(row["constraints"]),
+            "version": row["version"],
+            "state": row["state"],
+            "createdAt": row["created_at"],
+            "expiresAt": row["expires_at"],
+            "consumedBy": row["consumed_by"],
+            "updatedAt": row["updated_at"],
+        }
+
+    def save_pending_plan(
+        self,
+        session,
+        project,
+        run_id,
+        original_text,
+        model_message,
+        scope,
+        constraints=None,
+        *,
+        version="",
+        ttl_sec=1800.0,
+    ):
+        plan_id = uid("plan")
+        now = time.time()
+        expires_at = now + float(ttl_sec)
+        scope_val = {} if scope is None else scope
+        constraints_val = [] if constraints is None else constraints
+        with self.connect() as c:
+            c.execute(
+                "UPDATE agent_pending_plans SET state='superseded',updated_at=? WHERE session=? AND state='pending'",
+                (now, session),
+            )
+            c.execute(
+                "INSERT INTO agent_pending_plans("
+                "id,session,project,run_id,original_text,model_message,scope,constraints,"
+                "version,state,created_at,expires_at,consumed_by,updated_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,'pending',?,?,NULL,?)",
+                (
+                    plan_id,
+                    session,
+                    project,
+                    run_id,
+                    str(original_text or ""),
+                    str(model_message or ""),
+                    encode(scope_val),
+                    encode(constraints_val),
+                    str(version or ""),
+                    now,
+                    expires_at,
+                    now,
+                ),
+            )
+        return {
+            "id": plan_id,
+            "session": session,
+            "project": project,
+            "runId": run_id,
+            "originalText": str(original_text or ""),
+            "modelMessage": str(model_message or ""),
+            "scope": scope_val,
+            "constraints": constraints_val,
+            "version": str(version or ""),
+            "state": "pending",
+            "createdAt": now,
+            "expiresAt": expires_at,
+            "consumedBy": None,
+            "updatedAt": now,
+        }
+
+    def get_active_pending_plan(self, session, project):
+        now = time.time()
+        with self.connect() as c:
+            row = c.execute(
+                "SELECT * FROM agent_pending_plans "
+                "WHERE session=? AND project=? AND state='pending' AND expires_at>? "
+                "ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                (session, project, now),
+            ).fetchone()
+        return self._hydrate_pending_plan(row) if row else None
+
+    def consume_pending_plan(self, plan_id, run_id):
+        now = time.time()
+        with self.connect() as c:
+            cur = c.execute(
+                "UPDATE agent_pending_plans SET state='consumed',consumed_by=?,updated_at=? "
+                "WHERE id=? AND state='pending' AND expires_at>?",
+                (run_id, now, plan_id, now),
+            )
+        return cur.rowcount == 1
+
+    def cancel_pending_plan(self, session, project=None, reason="cancelled"):
+        now = time.time()
+        state = str(reason or "cancelled").strip() or "cancelled"
+        with self.connect() as c:
+            if project is not None:
+                cur = c.execute(
+                    "UPDATE agent_pending_plans SET state=?,updated_at=? "
+                    "WHERE session=? AND project=? AND state='pending'",
+                    (state, now, session, project),
+                )
+            else:
+                cur = c.execute(
+                    "UPDATE agent_pending_plans SET state=?,updated_at=? "
+                    "WHERE session=? AND state='pending'",
+                    (state, now, session),
+                )
+        return cur.rowcount
