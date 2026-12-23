@@ -512,6 +512,12 @@ class TestP121CIWorkflows(unittest.TestCase):
         self.assertIn("publish-release", jobs)
         self.assertEqual(set(jobs["publish-release"]["needs"]), {"build-macos-arm64", "build-windows-x64"})
         self.assertNotEqual(jobs["build-macos-arm64"].get("runs-on"), "macos-15")
+        # Security guard: self-hosted workflows must never trigger on untrusted PR events
+        for wf_name, wf_data in (("release.yml", rel_data), ("build-macos.yml", yaml.safe_load(mac_path.read_text(encoding="utf-8")))):
+            wf_on = wf_data.get("on") or wf_data.get(True) or {}
+            if isinstance(wf_on, dict):
+                self.assertNotIn("pull_request", wf_on, f"{wf_name} must not trigger on pull_request")
+                self.assertNotIn("pull_request_target", wf_on, f"{wf_name} must not trigger on pull_request_target")
         pub_if = str(jobs["publish-release"].get("if") or "")
         self.assertIn("always()", pub_if)
         self.assertIn("needs.build-macos-arm64.result == 'success'", pub_if)

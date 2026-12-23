@@ -1,8 +1,8 @@
 name: Build macOS Apple Silicon (.app & .dmg)
 
-# Manual macOS Apple Silicon ARM64 build workflow (runs-on: macos-latest).
-# Note: In run 50962009761, macos-latest cancelled with 0 steps after 15m queue timeout due to
-# GitHub-hosted macOS arm64 runner capacity constraints. Full dual-platform releases use release.yml.
+# Manual macOS Apple Silicon ARM64 build workflow (self-hosted macOS ARM64 runner).
+# Security: restricted strictly to manual workflow_dispatch (never pull_request).
+# Full dual-platform releases use release.yml.
 on:
   workflow_dispatch:
 
@@ -11,16 +11,44 @@ permissions:
 
 jobs:
   build-macos-arm64:
-    runs-on: macos-latest
+    runs-on: [self-hosted, macOS, ARM64]
     timeout-minutes: 30
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Python 3.12
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
+      - name: Set up isolated Python environment
+        run: |
+          export PATH="/opt/homebrew/bin:/opt/homebrew/sbin:$HOME/.local/bin:/usr/local/bin:$PATH"
+          PY_BIN=""
+          for cand in \
+            "$(command -v python3.12 2>/dev/null || true)" \
+            /opt/homebrew/bin/python3.12 \
+            "$(command -v python3.11 2>/dev/null || true)" \
+            "$HOME/.local/bin/python3.11" \
+            /opt/homebrew/bin/python3.11 \
+            "$(command -v python3.13 2>/dev/null || true)" \
+            /opt/homebrew/bin/python3.13 \
+            "$(command -v python3 2>/dev/null || true)"; do
+            if [ -n "$cand" ] && [ -x "$cand" ]; then
+              VER="$("$cand" -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")' 2>/dev/null || true)"
+              case "$VER" in
+                3.11|3.12|3.13)
+                  PY_BIN="$cand"
+                  break
+                  ;;
+              esac
+            fi
+          done
+          if [ -z "$PY_BIN" ]; then
+            echo "::error::No supported Python 3.11-3.13 interpreter found on macOS runner"
+            exit 1
+          fi
+          echo "Using base Python: $PY_BIN ($("$PY_BIN" --version))"
+          CI_VENV="${RUNNER_TEMP:-/tmp}/gc_ci_venv"
+          rm -rf "$CI_VENV"
+          "$PY_BIN" -m venv "$CI_VENV"
+          echo "$CI_VENV/bin" >> "$GITHUB_PATH"
 
       - name: Set up Node.js 22
         uses: actions/setup-node@v4
