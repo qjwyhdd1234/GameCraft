@@ -632,12 +632,81 @@ export default function App() {
   };
 
   const openChatDraft = (d: TurnDeliverable) => {
-    if (!d.draftId || d.status !== "ready" || (d.sessionId && d.sessionId !== activeSessionIdRef.current)) return;
+    const canOpen = d.status === "ready" || d.status === "saved_unbound" || d.draftSaved === true;
+    if (!d.draftId || !canOpen || (d.sessionId && d.sessionId !== activeSessionIdRef.current)) return;
     setCreatorPick(null);
     setCreatorSplitLive(false);
     setModelChat(true);
     setDraftRequest({ ...d });
     setCreatorTab("workbench");
+  };
+
+  const retryBindDraft = async (d: TurnDeliverable) => {
+    if (!d.draftId || (d.sessionId && d.sessionId !== activeSessionIdRef.current)) return;
+    try {
+      const resp = await fetch(`/api/workbench/assets/${encodeURIComponent(d.draftId)}/draft`, {
+        headers: getAuthHeaders(),
+      });
+      if (!resp.ok) throw new Error(`读取已保存草稿失败 (${resp.status})`);
+      const payload = await resp.json();
+      const saved = payload?.draft ?? payload;
+      const resolvedVersionId = d.draftVersionId || saved?.versionId;
+      const recovered: TurnDeliverable = {
+        ...d,
+        name: d.name || saved?.name || "模型草稿",
+        status: "ready",
+        draftId: d.draftId,
+        draftVersionId: resolvedVersionId,
+        draftSaved: true,
+        previewBound: true,
+        bindError: null,
+        recoveryAvailable: true,
+      };
+      openChatDraft(recovered);
+      const bound = editorAgent.current?.("agent.bind_draft", {
+        editor: "workbench",
+        jobId: d.turnId || d.operationId,
+        draftId: d.draftId,
+        versionId: resolvedVersionId,
+      });
+      if (bound) {
+        const res = await bound;
+        if (!res?.ok) {
+          showToast(res?.error || "已重新打开已保存草稿");
+          return;
+        }
+      }
+      setMessages((prev) =>
+        prev.map((msg) => {
+          const curDeliv = msg.meta?.deliverable;
+          const curReceipt = msg.meta?.operationReceipt;
+          const matchDraft =
+            curDeliv?.draftId === d.draftId ||
+            curReceipt?.draftId === d.draftId ||
+            curReceipt?.deliverable?.draftId === d.draftId;
+          if (!matchDraft) return msg;
+          return {
+            ...msg,
+            meta: {
+              ...msg.meta,
+              deliverable: curDeliv ? { ...curDeliv, ...recovered } : recovered,
+              operationReceipt: curReceipt
+                ? {
+                    ...curReceipt,
+                    draftSaved: true,
+                    previewBound: true,
+                    bindError: null,
+                    deliverable: curReceipt.deliverable ? { ...curReceipt.deliverable, ...recovered } : recovered,
+                  }
+                : curReceipt,
+            },
+          };
+        })
+      );
+      showToast(`已重新显示草稿「${recovered.name}」`);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "重试显示已保存草稿失败");
+    }
   };
 
   const dismissNavigationOverlays = (keepWorkbench = false) => {
@@ -1490,7 +1559,7 @@ export default function App() {
 
   // WS ready, final message and HTTP fallback share one delivery per turn.
   const presentDelivery = (d: TurnDeliverable | undefined, sessId: string, pid: string) => {
-    if (!d || d.status !== "ready" || sessId !== activeSessionIdRef.current ||
+    if (!d || d.autoOpen === false || d.replayed === true || d.status !== "ready" || sessId !== activeSessionIdRef.current ||
         pid !== activeProjectIdRef.current || (d.sessionId && d.sessionId !== sessId)) return;
     if (d.turnId && lastDelivery.current === d.turnId) return;
     lastDelivery.current = d.turnId || "";
@@ -1556,6 +1625,8 @@ export default function App() {
               type: "model_frame_ack", frameId: data.frameId, request_id: eventRequest || request,
               runId: data.runId, turnId, step: data.step, seq: data.seq, draftId: data.draftId,
               revision: ok ? liveBuild.current?.revision : undefined, ok, error,
+              visible: typeof document !== "undefined" ? document.visibilityState === "visible" : undefined,
+              ackedAtMs: Date.now(),
             }));
           };
           void (async () => {
@@ -3761,6 +3832,8 @@ export default function App() {
                   showToast(`已定位成品文件并复制路径：${d.primaryAsset}`);
                 }
               }}
+              onOpenSavedDraft={openChatDraft}
+              onRetryDeliverableDisplay={retryBindDraft}
               onToast={showToast}
             />
             )}

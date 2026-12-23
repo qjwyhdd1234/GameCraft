@@ -381,21 +381,62 @@ def finish(
     )
     artifact = {}
     saved = ctx.get("modelDraft")
-    if saved and status == "completed":
+    saved_link = ctx.get("savedDraft") or {}
+    if saved:
+        preview_bound = bool(ctx.get("previewBound", False))
+        canvas_visible = ctx.get("canvasVisible", None)
+        placed_in_studio = bool(ctx.get("placedInStudio", False))
+        bind_error = ctx.get("bindError") or (
+            None if (preview_bound or status == "completed") else (error_reason or summary["reason"] or None)
+        )
+        is_saved_unbound = (not preview_bound) and (status != "completed" or bool(bind_error))
+        deliv_status = "saved_unbound" if is_saved_unbound else "ready"
         artifact["deliverable"] = dict(
             turnId=rid,
             sessionId=sid,
             type="model_3d",
             name=saved["name"],
-            status="ready",
+            status=deliv_status,
             previewType="interactive_3d",
             targetPanel="modeling_editor",
-            previewBound=ctx.get("previewBound", False),
-            placedInStudio=False,
-            partCount=len(saved["parts"]),
+            draftSaved=True,
+            previewBound=preview_bound,
+            canvasVisible=canvas_visible,
+            placedInStudio=placed_in_studio,
+            bindError=bind_error,
+            recoveryAvailable=True,
+            partCount=len(saved.get("parts") or []),
             draftId=saved["draftId"],
             draftVersionId=saved["versionId"],
+            projectId=pid,
+            taskId=ctx.get("taskId") or saved_link.get("taskId") or "",
+            operationId=ctx["operationId"],
+            autoOpen=(deliv_status == "ready"),
         )
+        receipt.update(
+            draftSaved=True,
+            draftId=saved["draftId"],
+            draftVersionId=saved["versionId"],
+            previewBound=preview_bound,
+            canvasVisible=canvas_visible,
+            placedInStudio=placed_in_studio,
+            bindError=bind_error,
+            recoveryAvailable=True,
+            deliverable=artifact["deliverable"],
+        )
+        if is_saved_unbound:
+            receipt["undoable"] = False
+            receipt["undoKind"] = "none"
+            receipt["undoToken"] = None
+            unbound_note = "草稿已保存，画布连接失败"
+            if bind_error and unbound_note not in str(bind_error):
+                unbound_summary = f"{unbound_note}（{str(bind_error)[:140]}）"
+            else:
+                unbound_summary = unbound_note
+            receipt["hostSummary"] = (
+                f"{unbound_summary} {host_summary}".strip() if host_summary else unbound_summary
+            )
+            data["hostReceipt"] = {"summary": receipt["hostSummary"], "items": host_receipts}
     msg_meta = {
         "metrics": metrics,
         "workflow": data,

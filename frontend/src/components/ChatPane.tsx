@@ -160,6 +160,8 @@ interface Props {
   onPlaceDeliverableInStudio?: (d: TurnDeliverable) => void;
   onRefineDeliverable?: (d: TurnDeliverable) => void;
   onExportDeliverable?: (d: TurnDeliverable) => void;
+  onOpenSavedDraft?: (d: TurnDeliverable) => void;
+  onRetryDeliverableDisplay?: (d: TurnDeliverable) => void;
   onToast: (msg: string) => void;
 }
 
@@ -789,6 +791,8 @@ export const ChatPane: React.FC<Props> = ({
   onPlaceDeliverableInStudio,
   onRefineDeliverable,
   onExportDeliverable,
+  onOpenSavedDraft,
+  onRetryDeliverableDisplay,
   onToast,
 }) => {
   const [input, setInput] = useState("");
@@ -1957,10 +1961,39 @@ export const ChatPane: React.FC<Props> = ({
               m.content ||
               ""
             ).trim();
+            const savedDraftDeliv: TurnDeliverable | null =
+              m.meta?.deliverable ??
+              receipt?.deliverable ??
+              (receipt?.draftId
+                ? {
+                    type: "model_3d",
+                    name: "已保存模型草稿",
+                    status: receipt.previewBound === false ? "saved_unbound" : "ready",
+                    draftId: receipt.draftId,
+                    draftVersionId: receipt.draftVersionId ?? undefined,
+                    draftSaved: receipt.draftSaved ?? true,
+                    previewBound: receipt.previewBound,
+                    canvasVisible: receipt.canvasVisible,
+                    placedInStudio: receipt.placedInStudio,
+                    bindError: receipt.bindError,
+                    recoveryAvailable: receipt.recoveryAvailable ?? true,
+                    turnId: receipt.turnId,
+                    sessionId: receipt.sessionId,
+                    projectId: receipt.projectId,
+                    operationId: receipt.operationId,
+                    targetPanel: "modeling_editor",
+                  }
+                : null);
+            const isSavedUnbound = Boolean(
+              savedDraftDeliv?.draftId &&
+                (savedDraftDeliv.status === "saved_unbound" ||
+                  (savedDraftDeliv.draftSaved !== false &&
+                    (savedDraftDeliv.previewBound === false || receipt?.previewBound === false)))
+            );
             const canShowUndo = !isUndone && Boolean(onUndoLatestIntent) && canUndoReceipt(receipt);
             const mutLabel = mutationStatusLabel(mutationStatus);
             const covLabel = goalCoverageLabel(goalCoverage);
-            const isWarn = receiptStatus === "partial" || receiptStatus === "unknown";
+            const isWarn = receiptStatus === "partial" || receiptStatus === "unknown" || isSavedUnbound;
             const borderColor = isUndone || receiptStatus === "cancelled"
               ? "rgba(148, 163, 184, 0.32)"
               : isWarn
@@ -2015,6 +2048,21 @@ export const ChatPane: React.FC<Props> = ({
                   >
                     {statusLabel(receiptStatus, statusOpts)}
                   </span>
+                  {isSavedUnbound && (
+                    <span
+                      data-testid="receipt-saved-unbound-badge"
+                      style={{
+                        fontSize: 10.5,
+                        fontWeight: 600,
+                        color: "var(--amber, #fbbf24)",
+                        padding: "1px 7px",
+                        borderRadius: 999,
+                        border: "1px solid rgba(245, 158, 11, 0.45)",
+                      }}
+                    >
+                      草稿已保存，画布连接失败
+                    </span>
+                  )}
                   {mutLabel && (
                     <span
                       data-testid="receipt-mutation-badge"
@@ -2057,8 +2105,52 @@ export const ChatPane: React.FC<Props> = ({
                 {m.tool_events && m.tool_events.length > 0 && (
                   <ToolTimeline events={m.tool_events} defaultOpen={false} />
                 )}
-                {(canShowUndo || (!sending && (prevUser || receiptStatus === "failed"))) && (
+                {(canShowUndo || isSavedUnbound || (!sending && (prevUser || receiptStatus === "failed"))) && (
                   <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", paddingTop: 2 }}>
+                    {isSavedUnbound && savedDraftDeliv && (
+                      <>
+                        <button
+                          type="button"
+                          data-testid="receipt-btn-open-draft"
+                          onClick={() => (onOpenSavedDraft ? onOpenSavedDraft(savedDraftDeliv) : onOpenDeliverableWorkbench?.(savedDraftDeliv))}
+                          style={{
+                            display: "inline-flex",
+                            alignItems: "center",
+                            gap: 4,
+                            padding: "3px 9px",
+                            borderRadius: 6,
+                            border: "1px solid rgba(245, 158, 11, 0.5)",
+                            background: "rgba(245, 158, 11, 0.18)",
+                            color: "#fef3c7",
+                            fontSize: 11,
+                            fontWeight: 600,
+                            cursor: "pointer",
+                          }}
+                        >
+                          打开已保存草稿
+                        </button>
+                        <button
+                          type="button"
+                          data-testid="receipt-btn-retry-display"
+                          onClick={() => (onRetryDeliverableDisplay ? onRetryDeliverableDisplay(savedDraftDeliv) : onOpenSavedDraft?.(savedDraftDeliv))}
+                          style={{
+                            display: "inline-flex",
+                            alignItems: "center",
+                            gap: 4,
+                            padding: "3px 9px",
+                            borderRadius: 6,
+                            border: "1px solid rgba(255, 255, 255, 0.18)",
+                            background: "rgba(255, 255, 255, 0.07)",
+                            color: "var(--ink, #e5e7eb)",
+                            fontSize: 11,
+                            fontWeight: 500,
+                            cursor: "pointer",
+                          }}
+                        >
+                          重试显示
+                        </button>
+                      </>
+                    )}
                     {canShowUndo && receipt && (
                       <button
                         type="button"
@@ -2112,6 +2204,9 @@ export const ChatPane: React.FC<Props> = ({
               {m.meta?.deliverable && (() => {
                 const d = m.meta.deliverable!;
                 const isInvalid = d.status === "invalid_model" || d.status === "failed";
+                const isSavedUnbound = Boolean(
+                  d.draftId && (d.status === "saved_unbound" || (d.draftSaved === true && d.previewBound === false))
+                );
                 const isEditableDraft = Boolean(d.draftId);
                 const criticInfo = m.meta?.workflow?.critic;
                 const criticSkipped = Boolean(
@@ -2124,11 +2219,11 @@ export const ChatPane: React.FC<Props> = ({
                 if (typeof d.partCount === "number" && d.partCount > 0) statsParts.push(`${d.partCount} 部件`);
                 return (
                   <div
-                    className={`dc-deliverable-card ${isInvalid ? "is-invalid" : "is-ready"}`}
+                    className={`dc-deliverable-card ${isInvalid ? "is-invalid" : isSavedUnbound ? "is-saved-unbound" : "is-ready"}`}
                     data-testid="deliverable-card"
                     style={{
-                      border: `1px solid ${isInvalid ? "rgba(248,113,113,0.45)" : "rgba(56,189,248,0.35)"}`,
-                      background: isInvalid ? "rgba(248,113,113,0.08)" : "rgba(56,189,248,0.08)",
+                      border: `1px solid ${isInvalid ? "rgba(248,113,113,0.45)" : isSavedUnbound ? "rgba(245,158,11,0.45)" : "rgba(56,189,248,0.35)"}`,
+                      background: isInvalid ? "rgba(248,113,113,0.08)" : isSavedUnbound ? "rgba(245,158,11,0.09)" : "rgba(56,189,248,0.08)",
                       borderRadius: 10,
                       padding: 10,
                       marginBottom: 8,
@@ -2147,7 +2242,16 @@ export const ChatPane: React.FC<Props> = ({
                       <div style={{ minWidth: 0, flex: 1, display: "grid", gap: 4 }}>
                         <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
                           <strong style={{ fontSize: 13 }}>{d.name}</strong>
-                          {!isInvalid && (
+                          {isSavedUnbound && (
+                            <span
+                              className="gc-asset-chip"
+                              data-testid="deliverable-saved-unbound-badge"
+                              style={{ fontSize: 10, color: "var(--amber, #fbbf24)", borderColor: "rgba(245,158,11,0.45)" }}
+                            >
+                              草稿已保存，画布连接失败
+                            </span>
+                          )}
+                          {!isInvalid && !isSavedUnbound && (
                             <span className="gc-asset-chip" style={{ fontSize: 10 }}>
                               {d.previewType === "interactive_3d" ? "3D 交互预览" : "图片预览"}
                             </span>
@@ -2169,6 +2273,11 @@ export const ChatPane: React.FC<Props> = ({
                         {statsParts.length > 0 && (
                           <div style={{ fontSize: 11, opacity: 0.78 }}>{statsParts.join(" · ")}</div>
                         )}
+                        {isSavedUnbound && d.bindError && (
+                          <div role="status" style={{ fontSize: 11.5, color: "#fcd34d" }}>
+                            画布连接失败：{d.bindError}
+                          </div>
+                        )}
                         {isInvalid && (
                           <div role="alert" style={{ fontSize: 11.5, color: "#fca5a5" }}>
                             模型预览不可用：{d.error || "资产损坏或无法解析"}
@@ -2177,7 +2286,26 @@ export const ChatPane: React.FC<Props> = ({
                       </div>
                     </div>
                     <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
-                      {!isInvalid && (
+                      {isSavedUnbound ? (
+                        <>
+                          <button
+                            type="button"
+                            className="btn btn-primary btn-sm"
+                            data-testid="receipt-btn-open-draft"
+                            onClick={() => (onOpenSavedDraft ? onOpenSavedDraft(d) : onOpenDeliverableWorkbench?.(d))}
+                          >
+                            打开已保存草稿
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-ghost btn-sm"
+                            data-testid="receipt-btn-retry-display"
+                            onClick={() => (onRetryDeliverableDisplay ? onRetryDeliverableDisplay(d) : onOpenSavedDraft?.(d))}
+                          >
+                            重试显示
+                          </button>
+                        </>
+                      ) : !isInvalid && (
                         <button
                           type="button"
                           className="btn btn-primary btn-sm"
@@ -2272,6 +2400,36 @@ export const ChatPane: React.FC<Props> = ({
                     (pendingApprovalObj && typeof pendingApprovalObj.id === "string" ? pendingApprovalObj.id : "") ||
                     ""
                 ).trim();
+                const savedDraftDeliv: TurnDeliverable | null =
+                  m.meta?.deliverable ??
+                  receipt?.deliverable ??
+                  (receipt?.draftId
+                    ? {
+                        type: "model_3d",
+                        name: "已保存模型草稿",
+                        status: receipt.previewBound === false ? "saved_unbound" : "ready",
+                        draftId: receipt.draftId,
+                        draftVersionId: receipt.draftVersionId ?? undefined,
+                        draftSaved: receipt.draftSaved ?? true,
+                        previewBound: receipt.previewBound,
+                        canvasVisible: receipt.canvasVisible,
+                        placedInStudio: receipt.placedInStudio,
+                        bindError: receipt.bindError,
+                        recoveryAvailable: receipt.recoveryAvailable ?? true,
+                        turnId: receipt.turnId,
+                        sessionId: receipt.sessionId,
+                        projectId: receipt.projectId,
+                        operationId: receipt.operationId,
+                        targetPanel: "modeling_editor",
+                      }
+                    : null);
+                const isSavedUnbound = Boolean(
+                  savedDraftDeliv?.draftId &&
+                    (savedDraftDeliv.status === "saved_unbound" ||
+                      (savedDraftDeliv.draftSaved !== false &&
+                        (savedDraftDeliv.previewBound === false || receipt?.previewBound === false)))
+                );
+                const showSavedRecoveryInReceipt = Boolean(isSavedUnbound && !m.meta?.deliverable);
                 const canShowUndo = !isUndone && Boolean(onUndoLatestIntent) && canUndoReceipt(receipt);
                 const approvalState =
                   pendingApprovalObj && typeof pendingApprovalObj.state === "string"
@@ -2297,6 +2455,7 @@ export const ChatPane: React.FC<Props> = ({
                     hostItems.length > 0 ||
                     showReason ||
                     canShowUndo ||
+                    showSavedRecoveryInReceipt ||
                     isWaitingApproval ||
                     (receipt && receipt.mutated === true) ||
                     (mutationStatus && mutationStatus !== "none") ||
@@ -2315,7 +2474,7 @@ export const ChatPane: React.FC<Props> = ({
                 );
                 if (!showReceiptCard) return null;
                 const isDanger = !isUndone && (receiptStatus === "failed" || receiptStatus === "blocked" || Boolean(systemError));
-                const isWarn = !isUndone && (receiptStatus === "partial" || receiptStatus === "unknown");
+                const isWarn = !isUndone && (receiptStatus === "partial" || receiptStatus === "unknown" || isSavedUnbound);
                 const isWait =
                   !isUndone &&
                   (receiptStatus === "waiting_user" ||
@@ -2387,6 +2546,21 @@ export const ChatPane: React.FC<Props> = ({
                           {statusLabel(receiptStatus, statusOpts)}
                         </span>
                       )}
+                      {isSavedUnbound && (
+                        <span
+                          data-testid="receipt-saved-unbound-badge"
+                          style={{
+                            fontSize: 10.5,
+                            fontWeight: 600,
+                            color: "var(--amber, #fbbf24)",
+                            padding: "1px 7px",
+                            borderRadius: 999,
+                            border: "1px solid rgba(245, 158, 11, 0.45)",
+                          }}
+                        >
+                          草稿已保存，画布连接失败
+                        </span>
+                      )}
                       {mutLabel && (
                         <span
                           data-testid="receipt-mutation-badge"
@@ -2436,8 +2610,52 @@ export const ChatPane: React.FC<Props> = ({
                         {systemError || reasonText}
                       </div>
                     )}
-                    {(canShowUndo || isWaitingApproval) && (
+                    {(canShowUndo || isWaitingApproval || showSavedRecoveryInReceipt) && (
                       <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", paddingTop: 2 }}>
+                        {showSavedRecoveryInReceipt && savedDraftDeliv && (
+                          <>
+                            <button
+                              type="button"
+                              data-testid="receipt-btn-open-draft"
+                              onClick={() => (onOpenSavedDraft ? onOpenSavedDraft(savedDraftDeliv) : onOpenDeliverableWorkbench?.(savedDraftDeliv))}
+                              style={{
+                                display: "inline-flex",
+                                alignItems: "center",
+                                gap: 4,
+                                padding: "3px 9px",
+                                borderRadius: 6,
+                                border: "1px solid rgba(245, 158, 11, 0.5)",
+                                background: "rgba(245, 158, 11, 0.18)",
+                                color: "#fef3c7",
+                                fontSize: 11,
+                                fontWeight: 600,
+                                cursor: "pointer",
+                              }}
+                            >
+                              打开已保存草稿
+                            </button>
+                            <button
+                              type="button"
+                              data-testid="receipt-btn-retry-display"
+                              onClick={() => (onRetryDeliverableDisplay ? onRetryDeliverableDisplay(savedDraftDeliv) : onOpenSavedDraft?.(savedDraftDeliv))}
+                              style={{
+                                display: "inline-flex",
+                                alignItems: "center",
+                                gap: 4,
+                                padding: "3px 9px",
+                                borderRadius: 6,
+                                border: "1px solid rgba(255, 255, 255, 0.18)",
+                                background: "rgba(255, 255, 255, 0.07)",
+                                color: "var(--ink, #e5e7eb)",
+                                fontSize: 11,
+                                fontWeight: 500,
+                                cursor: "pointer",
+                              }}
+                            >
+                              重试显示
+                            </button>
+                          </>
+                        )}
                         {isWaitingApproval && (
                           <>
                             <button

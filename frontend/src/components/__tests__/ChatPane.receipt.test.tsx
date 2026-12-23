@@ -2,12 +2,14 @@ import React from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { ChatPane } from "../ChatPane";
-import type { ChatMessage, OperationReceipt } from "../../types";
+import type { ChatMessage, OperationReceipt, TurnDeliverable } from "../../types";
 
 function renderChatPane(
   messages: ChatMessage[],
   overrides?: {
     onUndoLatestIntent?: (receipt?: OperationReceipt) => void;
+    onOpenSavedDraft?: (d: TurnDeliverable) => void;
+    onRetryDeliverableDisplay?: (d: TurnDeliverable) => void;
     onConfirmPendingIntent?: (
       pendingOperationId: string,
       decision: "confirm" | "preserve" | "cancel",
@@ -57,6 +59,8 @@ function renderChatPane(
       onSend={vi.fn()}
       onStop={vi.fn()}
       onUndoLatestIntent={overrides?.onUndoLatestIntent}
+      onOpenSavedDraft={overrides?.onOpenSavedDraft}
+      onRetryDeliverableDisplay={overrides?.onRetryDeliverableDisplay}
       onConfirmPendingIntent={overrides?.onConfirmPendingIntent}
       onToast={vi.fn()}
     />
@@ -385,5 +389,137 @@ describe("ChatPane message & receipt separation", () => {
     expect(screen.getByTestId("receipt-coverage-badge").textContent).toBe("已撤销");
     expect(screen.getByTestId("receipt-host-summary").textContent).toContain("已核对撤回本轮改动。");
     expect(screen.queryByTestId("receipt-btn-undo")).toBeNull();
+  });
+
+  it("Batch1: renders saved_unbound deliverable recovery buttons without altering model reply and forwards exact draftId/versionId", () => {
+    const onOpenSavedDraft = vi.fn();
+    const onRetryDeliverableDisplay = vi.fn();
+    const savedDeliv: TurnDeliverable = {
+      type: "model_3d",
+      name: "红色尖顶屋",
+      status: "saved_unbound",
+      draftId: "draft_saved_001",
+      draftVersionId: "ver_001",
+      draftSaved: true,
+      previewBound: false,
+      canvasVisible: null,
+      placedInStudio: false,
+      bindError: "画布通道断开",
+      recoveryAvailable: true,
+      targetPanel: "modeling_editor",
+      partCount: 6,
+    };
+    const msg: ChatMessage = {
+      id: "m_saved_unbound",
+      session_id: "sess_1",
+      role: "assistant",
+      content: "我已经把红色尖顶屋建好并保存到本地草稿。",
+      tool_events: [],
+      pick_ids: [],
+      created_at: "2026-12-23T00:00:00Z",
+      meta: {
+        deliverable: savedDeliv,
+        operationReceipt: {
+          operationId: "op_su1",
+          turnId: "run_su1",
+          projectId: "proj_1",
+          sessionId: "sess_1",
+          status: "partial",
+          mutated: true,
+          undoable: false,
+          undoKind: "none",
+          undoToken: null,
+          draftSaved: true,
+          draftId: "draft_saved_001",
+          draftVersionId: "ver_001",
+          previewBound: false,
+          canvasVisible: null,
+          placedInStudio: false,
+          bindError: "画布通道断开",
+          recoveryAvailable: true,
+          hostSummary: "草稿已保存，画布连接失败：画布通道断开",
+        },
+        workflow: { status: "partial", hostSummary: "草稿已保存，画布连接失败：画布通道断开" },
+      },
+    };
+
+    renderChatPane([msg], {
+      onUndoLatestIntent: vi.fn(),
+      onOpenSavedDraft,
+      onRetryDeliverableDisplay,
+    });
+
+    expect(screen.getByTestId("assistant-model-reply").textContent).toBe("我已经把红色尖顶屋建好并保存到本地草稿。");
+    expect(screen.getByTestId("deliverable-saved-unbound-badge").textContent).toBe("草稿已保存，画布连接失败");
+    expect(screen.queryByTestId("receipt-btn-undo")).toBeNull();
+
+    fireEvent.click(screen.getByTestId("receipt-btn-open-draft"));
+    expect(onOpenSavedDraft).toHaveBeenCalledTimes(1);
+    expect(onOpenSavedDraft).toHaveBeenCalledWith(expect.objectContaining({
+      draftId: "draft_saved_001",
+      draftVersionId: "ver_001",
+    }));
+
+    fireEvent.click(screen.getByTestId("receipt-btn-retry-display"));
+    expect(onRetryDeliverableDisplay).toHaveBeenCalledTimes(1);
+    expect(onRetryDeliverableDisplay).toHaveBeenCalledWith(expect.objectContaining({
+      draftId: "draft_saved_001",
+      draftVersionId: "ver_001",
+    }));
+  });
+
+  it("Batch1: renders saved_unbound recovery actions inside receipt card when deliverable is only on receipt", () => {
+    const onOpenSavedDraft = vi.fn();
+    const onRetryDeliverableDisplay = vi.fn();
+    const msg: ChatMessage = {
+      id: "m_receipt_only_unbound",
+      session_id: "sess_1",
+      role: "assistant",
+      content: "模型正文保留。",
+      tool_events: [],
+      pick_ids: [],
+      created_at: "2026-12-23T00:00:00Z",
+      meta: {
+        operationReceipt: {
+          operationId: "op_su2",
+          turnId: "run_su2",
+          projectId: "proj_1",
+          sessionId: "sess_1",
+          status: "partial",
+          mutated: true,
+          undoable: false,
+          undoKind: "none",
+          undoToken: null,
+          draftSaved: true,
+          draftId: "draft_receipt_002",
+          draftVersionId: "ver_002",
+          previewBound: false,
+          bindError: "socket closed",
+          recoveryAvailable: true,
+        },
+        workflow: { status: "partial" },
+      },
+    };
+
+    renderChatPane([msg], {
+      onUndoLatestIntent: vi.fn(),
+      onOpenSavedDraft,
+      onRetryDeliverableDisplay,
+    });
+
+    expect(screen.getByTestId("assistant-model-reply").textContent).toBe("模型正文保留。");
+    expect(screen.getByTestId("receipt-saved-unbound-badge").textContent).toBe("草稿已保存，画布连接失败");
+    expect(screen.queryByTestId("receipt-btn-undo")).toBeNull();
+
+    fireEvent.click(screen.getByTestId("receipt-btn-open-draft"));
+    expect(onOpenSavedDraft).toHaveBeenCalledWith(expect.objectContaining({
+      draftId: "draft_receipt_002",
+      draftVersionId: "ver_002",
+    }));
+    fireEvent.click(screen.getByTestId("receipt-btn-retry-display"));
+    expect(onRetryDeliverableDisplay).toHaveBeenCalledWith(expect.objectContaining({
+      draftId: "draft_receipt_002",
+      draftVersionId: "ver_002",
+    }));
   });
 });

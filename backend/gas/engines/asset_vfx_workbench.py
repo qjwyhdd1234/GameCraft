@@ -991,6 +991,7 @@ class AssetWorkbenchManager:
         scale_xyz: Optional[List[float]] = None,
         tint_hex: str = "",
         loaded_target: Optional[Dict[str, Any]] = None,
+        project_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         preflight = self.preflight_asset(
             dimensions=dimensions,
@@ -1020,6 +1021,7 @@ class AssetWorkbenchManager:
             "preflight": preflight,
             "status": "ready" if preflight["ok"] else "needs_fix",
             "createdAt": _now_iso(),
+            **({"projectId": project_id} if project_id else {}),
         }
         with self._lock:
             self._state.setdefault("drafts", {})[draft_id] = draft

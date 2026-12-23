@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import time
 from contextlib import closing, contextmanager
 
 from .. import editor_tasks as tasks
@@ -437,6 +438,13 @@ class _Call:
         draft = self.store.get_draft(draft_id)
         if not draft or draft.get("status") != "ready" or not _parts(draft):
             raise ValueError("找不到可编辑的已保存草稿。")
+        draft_project = (
+            draft.get("projectId")
+            or (draft.get("meta") or {}).get("projectId")
+            or self.ctx.get("_draftProjects", {}).get(draft_id)
+        )
+        if draft_project and self.ctx.get("projectId") and draft_project != self.ctx.get("projectId"):
+            raise ValueError("草稿不属于当前工程，已停止修改。")
         known = self.ctx.setdefault("_draftVersions", {})
         if draft["versionId"] != known.get(draft_id, draft["versionId"]) or (
             version is not None and version != draft["versionId"]
@@ -512,6 +520,17 @@ class _Call:
         ):
             raise ValueError("建模画面版本不符。")
         self.sent = False
+        if step >= 1 and parts and (not isinstance(ack, dict) or ack.get("ok") is True):
+            timing = ctx.setdefault("timing", {})
+            if "firstPreviewAckMonotonic" not in timing:
+                timing["firstPreviewAckMonotonic"] = time.monotonic()
+                timing["firstPreviewAckCallId"] = ctx.get("callId")
+                timing["firstPreviewAckSeq"] = step
+        if isinstance(ack, dict) and ack.get("visible") is True:
+            ctx["canvasVisible"] = True
+            timing = ctx.setdefault("timing", {})
+            if "firstVisibleMonotonic" not in timing:
+                timing["firstVisibleMonotonic"] = time.monotonic()
         if step:
             self.mutated = True
             ctx["_modelStep"] = step
@@ -590,7 +609,7 @@ class _Call:
             for i in range(3)
         ):
             raise ValueError("模型尺寸超出草稿范围。")
-        meta = {**origin, "sockets": origin.get("vfxSockets", origin.get("sockets"))}
+        meta = {**origin, "sockets": origin.get("vfxSockets", origin.get("sockets")), "projectId": ctx.get("projectId")}
         after = None
         if frames:
             editing = not create and (not source or bool(step))
@@ -658,48 +677,117 @@ class _Call:
         self.sent = True
         saved = save_model(title, parts, meta, manager=self.store)
         self.sent, self.mutated = False, True
+        ctx.setdefault("timing", {})["savedAtMonotonic"] = time.monotonic()
+        ctx.setdefault("_draftProjects", {})[saved["draftId"]] = ctx.get("projectId")
+        ctx.setdefault("_draftVersions", {})[saved["draftId"]] = saved["versionId"]
+        saved_link = {
+            "projectId": ctx.get("projectId"),
+            "taskId": ctx.get("taskId") or ctx.get("turnId") or ctx.get("runId"),
+            "operationId": ctx.get("operationId") or ctx.get("runId"),
+            "draftId": saved["draftId"],
+            "draftVersionId": saved["versionId"],
+        }
+        ctx["savedDraft"] = saved_link
         ctx["modelDraft"] = saved
-        if after and (frames or (create and ctx["origin"] == "voice")):
+        ctx["draftSaved"] = True
+        ctx["previewBound"] = False
+        ctx.setdefault("canvasVisible", None)
+        ctx["placedInStudio"] = False
+        ctx["recoveryAvailable"] = True
+        ctx["bindError"] = None
+        if after and (frames or (create and ctx.get("origin") == "voice")):
             self.sent = True
-            await tasks.stage_command(
-                self.control,
-                "agent.bind_draft",
-                dict(
-                    editor="workbench",
-                    jobId=ctx["runId"],
-                    revision=after["revision"],
-                    draftId=saved["draftId"],
-                    versionId=saved["versionId"],
-                ),
-            )
-            after = await self.snapshot("workbench")
-            if (
-                after.get("parts") != parts
-                or after.get("dirty")
-                or after.get("draftId") != saved["draftId"]
-                or after.get("versionId") != saved["versionId"]
-            ):
-                raise ValueError("已保存草稿，画布绑定待核对。")
-            after["buildJob"] = ctx["runId"]
-            ctx["previewBound"] = True
-            self.stages["workbench"] = after
-            self.sent = False
+            try:
+                await tasks.stage_command(
+                    self.control,
+                    "agent.bind_draft",
+                    dict(
+                        editor="workbench",
+                        jobId=ctx["runId"],
+                        revision=after["revision"],
+                        draftId=saved["draftId"],
+                        versionId=saved["versionId"],
+                    ),
+                )
+                after = await self.snapshot("workbench")
+                if (
+                    after.get("parts") != parts
+                    or after.get("dirty")
+                    or after.get("draftId") != saved["draftId"]
+                    or after.get("versionId") != saved["versionId"]
+                ):
+                    raise ValueError("已保存草稿，画布绑定待核对。")
+                after["buildJob"] = ctx["runId"]
+                ctx["previewBound"] = True
+                self.stages["workbench"] = after
+                self.sent = False
+            except Exception as bind_exc:
+                self.sent = False
+                bind_error = str(bind_exc) or "画布连接失败"
+                ctx["previewBound"] = False
+                ctx["bindError"] = bind_error
+                ctx["recoveryAvailable"] = True
+                partial_data = {
+                    **_draft_info(saved),
+                    **saved_link,
+                    "revision": saved["versionId"],
+                    "rendered": False,
+                    "batches": len(batches),
+                    "draftSaved": True,
+                    "previewBound": False,
+                    "canvasVisible": ctx.get("canvasVisible"),
+                    "placedInStudio": False,
+                    "bindError": bind_error,
+                    "recoveryAvailable": True,
+                }
+                return {
+                    **_result(
+                        f"草稿已保存，画布连接失败：{bind_error}",
+                        partial_data,
+                        mutated=True,
+                        ok=False,
+                    ),
+                    "status": "partial",
+                    **saved_link,
+                    "draftSaved": True,
+                    "previewBound": False,
+                    "canvasVisible": ctx.get("canvasVisible"),
+                    "placedInStudio": False,
+                    "bindError": bind_error,
+                    "recoveryAvailable": True,
+                }
         rendered = frames or after is not None
         data = {
             **_draft_info(saved),
+            **saved_link,
             "revision": saved["versionId"],
             "rendered": rendered,
             "batches": len(batches),
+            "draftSaved": True,
+            "previewBound": bool(ctx.get("previewBound")),
+            "canvasVisible": ctx.get("canvasVisible"),
+            "placedInStudio": False,
+            "bindError": ctx.get("bindError"),
+            "recoveryAvailable": True,
         }
         if after:
             data["stageRevision"] = after["revision"]
         message = "已回读本地草稿及预览" if rendered else "已回读本地草稿，待显示"
-        return _result(
-            f"{message}「{title}」共 {len(parts)} 个部件，未写入实机。",
-            data,
-            mutated=True,
-            token=self.remember(before, after),
-        )
+        return {
+            **_result(
+                f"{message}「{title}」共 {len(parts)} 个部件，未写入实机。",
+                data,
+                mutated=True,
+                token=self.remember(before, after),
+            ),
+            **saved_link,
+            "draftSaved": True,
+            "previewBound": bool(ctx.get("previewBound")),
+            "canvasVisible": ctx.get("canvasVisible"),
+            "placedInStudio": False,
+            "bindError": ctx.get("bindError"),
+            "recoveryAvailable": True,
+        }
 
 
 async def invoke(agent, name, args, ctx) -> dict:
@@ -729,4 +817,25 @@ async def invoke(agent, name, args, ctx) -> dict:
     status = "unknown" if call.sent else "partial" if call.mutated else "rejected"
     if call.sent:
         reason += " 提交结果未确认，请回读，勿重复执行。"
-    return {**_result(reason, {}, mutated=call.mutated, ok=False), "status": status}
+    err_data = {}
+    extra = {}
+    saved = call.ctx.get("modelDraft")
+    if isinstance(saved, dict) and saved.get("draftId"):
+        saved_link = call.ctx.get("savedDraft") or {
+            "projectId": call.ctx.get("projectId"),
+            "taskId": call.ctx.get("taskId") or call.ctx.get("turnId") or call.ctx.get("runId"),
+            "operationId": call.ctx.get("operationId") or call.ctx.get("runId"),
+            "draftId": saved["draftId"],
+            "draftVersionId": saved.get("versionId"),
+        }
+        extra = {
+            **saved_link,
+            "draftSaved": True,
+            "previewBound": bool(call.ctx.get("previewBound")),
+            "canvasVisible": call.ctx.get("canvasVisible"),
+            "placedInStudio": bool(call.ctx.get("placedInStudio", False)),
+            "bindError": call.ctx.get("bindError") or reason,
+            "recoveryAvailable": True,
+        }
+        err_data = {**_draft_info(saved), **extra}
+    return {**_result(reason, err_data, mutated=call.mutated, ok=False), "status": status, **extra}

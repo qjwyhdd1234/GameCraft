@@ -599,6 +599,18 @@ export interface TurnMetrics {
   lane?: "micro_direct" | "micro_fast" | "fast" | "continuous" | string;
   durationSec?: number | null;
   ttftSec?: number | null;
+  firstPreviewSec?: number | null;
+  milestones?: {
+    requestId?: string;
+    runId?: string;
+    callId?: string | null;
+    seq?: number | null;
+    acceptedAtMs?: number | null;
+    firstPreviewAckSec?: number | null;
+    firstVisibleSec?: number | null;
+    savedAtSec?: number | null;
+    deliveredAtSec?: number | null;
+  };
   llmCalls?: number | null;
   uncachedInputTokens?: number | null;
   cacheReadTokens?: number | null;
@@ -635,6 +647,15 @@ export interface TurnDeliverable {
   partCount?: number;
   draftId?: string;
   draftVersionId?: string;
+  draftSaved?: boolean;
+  canvasVisible?: boolean | null;
+  bindError?: string | null;
+  recoveryAvailable?: boolean;
+  projectId?: string;
+  taskId?: string;
+  operationId?: string;
+  autoOpen?: boolean;
+  replayed?: boolean;
   error?: string;
 }
 
@@ -1307,6 +1328,15 @@ export interface OperationReceipt {
   undoToken?: string | null;
   undoKind?: "runtime" | "checkpoint" | "workbench_undo" | "none" | string;
   pendingOperationId?: string | null;
+  draftSaved?: boolean;
+  draftId?: string | null;
+  draftVersionId?: string | null;
+  previewBound?: boolean;
+  canvasVisible?: boolean | null;
+  placedInStudio?: boolean;
+  bindError?: string | null;
+  recoveryAvailable?: boolean;
+  deliverable?: TurnDeliverable | null;
   reason?: string;
   createdAt?: string;
 }

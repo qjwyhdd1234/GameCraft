@@ -171,14 +171,29 @@ async def run(agent, req):
         return result
 
     if replay:
-        # Never re-open an old canvas on retry, especially after an undo.
-        replay.pop("deliverable", None)
-        if isinstance(replay.get("assistantMessage"), dict):
-            replay["assistantMessage"].get("meta", {}).pop("deliverable", None)
+        # Never auto-reopen an old canvas on retry, while preserving recoverable draft linkage unless undone.
+        if replay.get("status") == "undone":
+            replay.pop("deliverable", None)
+            if isinstance(replay.get("assistantMessage"), dict):
+                replay["assistantMessage"].get("meta", {}).pop("deliverable", None)
+            if isinstance(replay.get("systemMessage"), dict):
+                replay["systemMessage"].get("meta", {}).pop("deliverable", None)
+        elif isinstance(replay.get("deliverable"), dict):
+            replayed_deliv = {**replay["deliverable"], "replayed": True, "autoOpen": False}
+            replay["deliverable"] = replayed_deliv
+            if isinstance(replay.get("operationReceipt"), dict):
+                replay["operationReceipt"]["deliverable"] = replayed_deliv
+            for msg_key in ("assistantMessage", "systemMessage"):
+                if isinstance(replay.get(msg_key), dict):
+                    meta = replay[msg_key].get("meta")
+                    if isinstance(meta, dict):
+                        meta["deliverable"] = replayed_deliv
         return await send_done(replay)
     ctx["emit"] = emit
     agent.running[sid] = rid
     start = time.monotonic()
+    accepted_at_ms = int(time.time() * 1000)
+    ctx["timing"] = {}
     events, results, edits = [], [], []
     verified_writes, unresolved_failures = [], []
     active_task = ctx.get("activeTask") if isinstance(ctx.get("activeTask"), dict) else None
@@ -186,7 +201,6 @@ async def run(agent, req):
     ctx["taskId"] = task_id
     prior_verified = list(active_task.get("completedOps") or []) if active_task else []
     turn_goals = list(active_task.get("goals") or []) if active_task else []
-    first_preview = None
     valid = 0
     plan_consumed = False
     pending_approval = None
@@ -453,10 +467,6 @@ async def run(agent, req):
                     ]
             if r.get("mutated") and r.get("verified"):
                 data = r.get("data") or {}
-                if first_preview is None and (
-                    data.get("rendered") or d.tool in ("stage.edit", "stage.refine")
-                ):
-                    first_preview = round(time.monotonic() - start, 2)
                 ctx.setdefault("refs", {}).update(
                     {k: v for k, v in data.items() if k in ("modelId", "draftId", "versionId", "revision")}
                 )
@@ -583,8 +593,41 @@ async def run(agent, req):
         error_reason = reply
     finally:
         agent.running.pop(sid, None)
+    timing = ctx.get("timing") or {}
+    first_preview_ack_sec = (
+        round(timing["firstPreviewAckMonotonic"] - start, 3)
+        if timing.get("firstPreviewAckMonotonic") is not None
+        else None
+    )
+    first_visible_sec = (
+        round(timing["firstVisibleMonotonic"] - start, 3)
+        if timing.get("firstVisibleMonotonic") is not None
+        else None
+    )
+    saved_at_sec = (
+        round(timing["savedAtMonotonic"] - start, 3)
+        if timing.get("savedAtMonotonic") is not None
+        else None
+    )
+    delivered_at_sec = round(time.monotonic() - start, 3)
+    milestones = {
+        "requestId": ctx["requestId"],
+        "runId": rid,
+        "callId": timing.get("firstPreviewAckCallId") or ctx.get("callId"),
+        "seq": timing.get("firstPreviewAckSeq"),
+        "acceptedAtMs": accepted_at_ms,
+        "firstPreviewAckSec": first_preview_ack_sec,
+        "firstVisibleSec": first_visible_sec,
+        "savedAtSec": saved_at_sec,
+        "deliveredAtSec": delivered_at_sec,
+    }
     metrics = acc.finalize(duration_sec=round(time.monotonic() - start, 2))
-    metrics.update(validResponses=valid, attempts=metrics["modelRequests"], firstPreviewSec=first_preview)
+    metrics.update(
+        validResponses=valid,
+        attempts=metrics["modelRequests"],
+        firstPreviewSec=first_preview_ack_sec,
+        milestones=milestones,
+    )
     result = delivery.finish(
         agent,
         ctx,

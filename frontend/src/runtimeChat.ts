@@ -181,7 +181,7 @@ export function chatResult(data: ChatResult, sessionId: string) {
     workflow.verifiedTargets = receipt.verifiedTargets;
   }
   const metrics = workflow.metrics ?? meta?.metrics;
-  const deliverable = data.deliverable ?? meta?.deliverable;
+  const deliverable = data.deliverable ?? meta?.deliverable ?? receipt?.deliverable ?? undefined;
   const assistantContent = typeof assistantSource?.content === "string" ? assistantSource.content : "";
   const replyContent = typeof data.reply === "string" ? data.reply : "";
   const msgString = typeof data.message === "string" ? data.message : "";
