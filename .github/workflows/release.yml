@@ -85,10 +85,22 @@ jobs:
       - name: Download MobileSAM ONNX weights
         run: |
           mkdir -p models/mobilesam
-          curl -fSL "https://huggingface.co/Acly/MobileSAM/resolve/main/mobile_sam_image_encoder.onnx" \
-            -o models/mobilesam/mobile_sam_image_encoder.onnx
-          curl -fSL "https://huggingface.co/Acly/MobileSAM/resolve/main/sam_mask_decoder_multi.onnx" \
-            -o models/mobilesam/sam_mask_decoder_multi.onnx
+          CACHE_DIR="$HOME/Library/Application Support/GameCraft/models/mobilesam"
+          for fname in mobile_sam_image_encoder.onnx sam_mask_decoder_multi.onnx; do
+            if [ -s "$CACHE_DIR/$fname" ]; then
+              echo "Using cached $fname from $CACHE_DIR"
+              cp -f "$CACHE_DIR/$fname" "models/mobilesam/$fname"
+            else
+              curl -fSL --retry 4 --retry-delay 3 --connect-timeout 20 \
+                "https://huggingface.co/Acly/MobileSAM/resolve/main/$fname" \
+                -o "models/mobilesam/$fname" || \
+              curl -fSL --retry 4 --retry-delay 3 --connect-timeout 20 \
+                "https://hf-mirror.com/Acly/MobileSAM/resolve/main/$fname" \
+                -o "models/mobilesam/$fname"
+            fi
+            test -s "models/mobilesam/$fname"
+          done
+          ls -lh models/mobilesam
 
       - name: Build native GameCraft.app, .dmg and .zip
         run: |
