@@ -2178,7 +2178,8 @@ export default function App() {
 
   const executeReceiptUndo = async (
     resolution: Partial<IntentResolution> | null | undefined,
-    receiptArg?: OperationReceipt | null
+    receiptArg?: OperationReceipt | null,
+    undoOpts?: { scope?: "turn" | "operation"; operationId?: string }
   ) => {
     const receipt = receiptArg ?? resolution?.operationReceipt ?? null;
     if (!receipt || !canUndoReceipt(receipt)) {
@@ -2205,58 +2206,117 @@ export default function App() {
         showToast("工程、会话或撤回凭据不匹配，已阻止撤回");
         return;
       }
-      if (pendingUndo.current.has(undoToken)) return;
-      pendingUndo.current.add(undoToken);
+      const reqOpId = undoOpts?.operationId ? String(undoOpts.operationId).trim() : undefined;
+      const reqScope: "turn" | "operation" = undoOpts?.scope ?? (reqOpId ? "operation" : "turn");
+      const lockKey = reqOpId ? `${undoToken}:${reqOpId}` : undoToken;
+      if (pendingUndo.current.has(lockKey)) return;
+      pendingUndo.current.add(lockKey);
       try {
-        const result = await api.undoRuntime({ sessionId, projectId, undoToken });
+        const result = await api.undoRuntime({
+          sessionId,
+          projectId,
+          undoToken,
+          scope: reqScope,
+          ...(reqOpId ? { operationId: reqOpId } : {}),
+        });
         if (result.ok !== true) {
           showToast(result.error || result.summary || "撤回未确认，请核对现场");
           return;
         }
-        setLiveIntentResolution(prev => prev?.operationReceipt?.undoToken === undoToken ? null : prev);
-        setVoiceIntentResolution(prev => prev?.operationReceipt?.undoToken === undoToken ? null : prev);
+        const isPartial = Boolean(result.partialUndo && (result.remainingCount ?? 0) > 0);
+        const undoneIds = new Set<string>(result.undoneOperationIds || result.undone || (reqOpId ? [reqOpId] : []));
+        const patchReceiptPartial = (r: OperationReceipt): OperationReceipt => {
+          const nextRecoveries = (r.recoveries || []).map(item =>
+            item.kind === "undo" && item.operationId && undoneIds.has(item.operationId)
+              ? { ...item, undoable: false, undone: true }
+              : item
+          );
+          return {
+            ...r,
+            undoable: true,
+            undoToken,
+            undoKind: "runtime",
+            partialUndo: true,
+            remainingCount: result.remainingCount,
+            undoneOperationIds: Array.from(new Set([...(r.undoneOperationIds || []), ...undoneIds])),
+            recoveries: nextRecoveries,
+            hostSummary: result.summary || r.hostSummary,
+          };
+        };
+        if (isPartial) {
+          setLiveIntentResolution(prev =>
+            prev?.operationReceipt?.undoToken === undoToken
+              ? { ...prev, operationReceipt: patchReceiptPartial(prev.operationReceipt) }
+              : prev
+          );
+          setVoiceIntentResolution(prev =>
+            prev?.operationReceipt?.undoToken === undoToken
+              ? { ...prev, operationReceipt: patchReceiptPartial(prev.operationReceipt) }
+              : prev
+          );
+        } else {
+          setLiveIntentResolution(prev => prev?.operationReceipt?.undoToken === undoToken ? null : prev);
+          setVoiceIntentResolution(prev => prev?.operationReceipt?.undoToken === undoToken ? null : prev);
+        }
         if (sessionId === activeSessionIdRef.current && projectId === activeProjectIdRef.current) {
           refreshWorkspaceAfterRestore();
-          setMessages(prev => prev.map(m => m.meta?.operationReceipt?.undoToken === undoToken
-            ? {
+          setMessages(prev => prev.map(m => {
+            if (m.meta?.operationReceipt?.undoToken !== undoToken) return m;
+            if (isPartial) {
+              return {
                 ...m,
                 meta: {
                   ...m.meta,
                   workflow: m.meta.workflow
                     ? {
                         ...m.meta.workflow,
-                        status: "undone",
-                        conversationStatus: "undone",
-                        mutationStatus: "undone",
-                        goalCoverage: "undone",
-                        allGoalsVerified: false,
-                        mutated: false,
-                        undoable: false,
-                        hostSummary: "已核对撤回本轮改动。",
+                        undoable: true,
+                        hostSummary: result.summary || m.meta.workflow.hostSummary,
                       }
                     : m.meta.workflow,
-                  operationReceipt: {
-                    ...m.meta.operationReceipt,
-                    status: "undone",
-                    conversationStatus: "undone",
-                    mutationStatus: "undone",
-                    goalCoverage: "undone",
-                    allGoalsVerified: false,
-                    mutated: false,
-                    undoable: false,
-                    undoToken: null,
-                    undoKind: "none",
-                    hostSummary: "已核对撤回本轮改动。",
-                  },
+                  operationReceipt: patchReceiptPartial(m.meta.operationReceipt),
                 },
-              }
-            : m));
+              };
+            }
+            return {
+              ...m,
+              meta: {
+                ...m.meta,
+                workflow: m.meta.workflow
+                  ? {
+                      ...m.meta.workflow,
+                      status: "undone",
+                      conversationStatus: "undone",
+                      mutationStatus: "undone",
+                      goalCoverage: "undone",
+                      allGoalsVerified: false,
+                      mutated: false,
+                      undoable: false,
+                      hostSummary: "已核对撤回本轮改动。",
+                    }
+                  : m.meta.workflow,
+                operationReceipt: {
+                  ...m.meta.operationReceipt,
+                  status: "undone",
+                  conversationStatus: "undone",
+                  mutationStatus: "undone",
+                  goalCoverage: "undone",
+                  allGoalsVerified: false,
+                  mutated: false,
+                  undoable: false,
+                  undoToken: null,
+                  undoKind: "none",
+                  hostSummary: "已核对撤回本轮改动。",
+                },
+              },
+            };
+          }));
         }
-        showToast(result.summary || "已撤回本轮修改");
+        showToast(result.summary || (isPartial ? "已撤回指定单步修改" : "已撤回本轮修改"));
       } catch (error) {
         showToast("撤回未确认，请核对现场。" + String(error));
       } finally {
-        pendingUndo.current.delete(undoToken);
+        pendingUndo.current.delete(lockKey);
       }
       return;
     }
@@ -3830,8 +3890,8 @@ export default function App() {
               onStop={handleStopTurn}
               liveIntentResolution={liveIntentResolution}
               onDismissIntentResolution={() => setLiveIntentResolution(null)}
-              onUndoLatestIntent={async (receipt) => {
-                await executeReceiptUndo(liveIntentResolution, receipt);
+              onUndoLatestIntent={async (receipt, opts) => {
+                await executeReceiptUndo(liveIntentResolution, receipt, opts);
               }}
               onConfirmPendingIntent={confirmPendingIntent}
               onUndoCheckpoint={async (cpId) => {

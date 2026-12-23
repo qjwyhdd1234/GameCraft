@@ -787,5 +787,5 @@ class AgentOrchestrator:
     async def run_turn(self, *, session_id, user_text, mode="agent", **options):
         return await run(self,dict(options,session_id=session_id,user_text=user_text,mode=mode))
 
-    async def undo_turn(self,project,session,token):
-        return await undo(self,project,session,token)
+    async def undo_turn(self, project, session, token, *, operation_id=None, scope=None):
+        return await undo(self, project, session, token, operation_id=operation_id, scope=scope)

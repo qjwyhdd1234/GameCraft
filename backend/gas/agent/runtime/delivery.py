@@ -346,11 +346,12 @@ def finish(
         createdAt=datetime.now(timezone.utc).isoformat(),
     )
     targets = sorted({op["tool"].split(".")[0] for op in writes})
+    provider_images = list(ctx.get("providerReceivedImages") or ())
     gate = dict(
         passed=summary["gatePassed"],
         required=summary["gateRequired"],
         deliveryTargets=targets,
-        visualReviewed=False,
+        visualReviewed=bool(provider_images),
         verifiedOperations=[op["id"] for op in writes if op["state"] == "verified"],
         unresolvedFailures=[f.get("target") or f.get("tool") for f in failures_list],
         goalCoverage=summary["goalCoverage"],
@@ -377,15 +378,18 @@ def finish(
         operationReceipt=receipt,
         hostReceipt={"summary": host_summary, "items": host_receipts} if (host_receipts or host_summary) else None,
         pendingApproval=approval_payload,
+        **({"providerReceivedImages": provider_images} if provider_images else {}),
+        **({"visualInputUnsupported": True} if ctx.get("visualInputUnsupported") else {}),
         **({"error": system_error_text} if (not ok and system_error_text) else {}),
     )
     artifact = {}
     saved = ctx.get("modelDraft")
     saved_link = ctx.get("savedDraft") or {}
+    placed = ctx.get("placedModel")
     if saved:
         preview_bound = bool(ctx.get("previewBound", False))
         canvas_visible = ctx.get("canvasVisible", None)
-        placed_in_studio = bool(ctx.get("placedInStudio", False))
+        placed_in_studio = bool(ctx.get("placedInStudio", False) or placed)
         bind_error = ctx.get("bindError") or (
             None if (preview_bound or status == "completed") else (error_reason or summary["reason"] or None)
         )
@@ -412,6 +416,7 @@ def finish(
             taskId=ctx.get("taskId") or saved_link.get("taskId") or "",
             operationId=ctx["operationId"],
             autoOpen=(deliv_status == "ready"),
+            **({"modelId": placed.get("modelId"), "placement": placed.get("placement")} if placed else {}),
         )
         receipt.update(
             draftSaved=True,
@@ -423,6 +428,7 @@ def finish(
             bindError=bind_error,
             recoveryAvailable=True,
             deliverable=artifact["deliverable"],
+            **({"modelId": placed.get("modelId"), "placement": placed.get("placement")} if placed else {}),
         )
         if is_saved_unbound:
             undoable_writes = [
@@ -472,6 +478,40 @@ def finish(
                 f"{unbound_summary} {host_summary}".strip() if host_summary else unbound_summary
             )
             data["hostReceipt"] = {"summary": receipt["hostSummary"], "items": host_receipts}
+    elif placed:
+        artifact["deliverable"] = dict(
+            turnId=rid,
+            sessionId=sid,
+            type="model_3d",
+            name=placed["name"],
+            status="ready",
+            previewType="interactive_3d",
+            targetPanel="modeling_editor",
+            draftSaved=True,
+            previewBound=bool(ctx.get("previewBound", False)),
+            canvasVisible=ctx.get("canvasVisible", None),
+            placedInStudio=True,
+            bindError=None,
+            recoveryAvailable=True,
+            partCount=int(placed.get("partCount") or 0),
+            draftId=placed["draftId"],
+            draftVersionId=placed["draftVersionId"],
+            modelId=placed.get("modelId"),
+            placement=placed.get("placement"),
+            projectId=pid,
+            taskId=ctx.get("taskId") or "",
+            operationId=ctx["operationId"],
+            autoOpen=False,
+        )
+        receipt.update(
+            draftSaved=True,
+            draftId=placed["draftId"],
+            draftVersionId=placed["draftVersionId"],
+            placedInStudio=True,
+            modelId=placed.get("modelId"),
+            placement=placed.get("placement"),
+            deliverable=artifact["deliverable"],
+        )
     msg_meta = {
         "metrics": metrics,
         "workflow": data,

@@ -164,9 +164,8 @@ class BatchACapabilitiesAndIsolationTests(unittest.TestCase):
                 self.assertFalse(wk_iso["allowStudio"])
 
     def test_p1_02_intake_does_not_infer_worker_from_prompt_extra(self) -> None:
-        intake_src = Path("/Users/yanjinghou/Downloads/GameCraft/backend/gas/agent/runtime/intake.py").read_text(
-            encoding="utf-8"
-        )
+        intake_path = Path(__file__).resolve().parents[1] / "gas" / "agent" / "runtime" / "intake.py"
+        intake_src = intake_path.read_text(encoding="utf-8")
         self.assertIn('worker = bool(req.get("is_worker") or req.get("worker"))', intake_src)
         self.assertNotIn('req.get("system_prompt_extra") or req.get("project_root_override")', intake_src)
 
@@ -308,7 +307,8 @@ class BatchACapabilitiesAndIsolationTests(unittest.TestCase):
             "pvp_multiplayer_wave_arenas", max_chars=2000, cursor=page1["nextCursor"]
         )
         self.assertTrue(page2["ok"])
-        self.assertEqual(page2["offset"], int(page1["nextCursor"]))
+        expected_offset = int(str(page1["nextCursor"]).rsplit(":", 1)[-1])
+        self.assertEqual(page2["offset"], expected_offset)
         self.assertEqual(page2["version"], page1["version"])
 
         bad_cursor = knowledge.load_skill_section("pvp_multiplayer_wave_arenas", cursor="not-a-number")

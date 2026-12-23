@@ -146,7 +146,7 @@ interface Props {
   onUndoCheckpoint?: (checkpointId: string) => Promise<void> | void;
   liveIntentResolution?: Partial<IntentResolution> | null;
   onDismissIntentResolution?: () => void;
-  onUndoLatestIntent?: (receipt?: OperationReceipt) => void;
+  onUndoLatestIntent?: (receipt?: OperationReceipt, opts?: { scope?: "turn" | "operation"; operationId?: string }) => void;
   onConfirmPendingIntent?: (
     pendingOperationId: string,
     decision: "confirm" | "preserve" | "cancel",
@@ -2152,26 +2152,58 @@ export const ChatPane: React.FC<Props> = ({
                       </>
                     )}
                     {canShowUndo && receipt && (
-                      <button
-                        type="button"
-                        data-testid="receipt-btn-undo"
-                        onClick={() => onUndoLatestIntent?.(receipt)}
-                        style={{
-                          display: "inline-flex",
-                          alignItems: "center",
-                          gap: 4,
-                          padding: "3px 9px",
-                          borderRadius: 6,
-                          border: "1px solid rgba(255, 255, 255, 0.18)",
-                          background: "rgba(255, 255, 255, 0.07)",
-                          color: "var(--ink, #e5e7eb)",
-                          fontSize: 11,
-                          fontWeight: 500,
-                          cursor: "pointer",
-                        }}
-                      >
-                        <RotateCcw size={11} /> 一键撤回
-                      </button>
+                      <>
+                        {(receipt.recoveries || [])
+                          .filter((item) => item.kind === "undo" && item.operationId && item.undoable !== false && !item.undone)
+                          .map((item) => (
+                            <button
+                              key={item.operationId}
+                              type="button"
+                              data-testid={`receipt-btn-undo-op-${item.operationId}`}
+                              onClick={() =>
+                                onUndoLatestIntent?.(receipt, {
+                                  scope: "operation",
+                                  operationId: item.operationId,
+                                })
+                              }
+                              style={{
+                                display: "inline-flex",
+                                alignItems: "center",
+                                gap: 4,
+                                padding: "3px 9px",
+                                borderRadius: 6,
+                                border: "1px solid rgba(255, 255, 255, 0.16)",
+                                background: "rgba(255, 255, 255, 0.05)",
+                                color: "var(--ink, #e5e7eb)",
+                                fontSize: 11,
+                                fontWeight: 500,
+                                cursor: "pointer",
+                              }}
+                            >
+                              <RotateCcw size={11} /> 撤回 {item.target || item.tool || item.operationId}
+                            </button>
+                          ))}
+                        <button
+                          type="button"
+                          data-testid="receipt-btn-undo"
+                          onClick={() => onUndoLatestIntent?.(receipt)}
+                          style={{
+                            display: "inline-flex",
+                            alignItems: "center",
+                            gap: 4,
+                            padding: "3px 9px",
+                            borderRadius: 6,
+                            border: "1px solid rgba(255, 255, 255, 0.18)",
+                            background: "rgba(255, 255, 255, 0.07)",
+                            color: "var(--ink, #e5e7eb)",
+                            fontSize: 11,
+                            fontWeight: 500,
+                            cursor: "pointer",
+                          }}
+                        >
+                          <RotateCcw size={11} /> 一键撤回
+                        </button>
+                      </>
                     )}
                     {!sending && !isUndone && receiptStatus === "failed" && prevUser && (
                       <button
@@ -2701,26 +2733,58 @@ export const ChatPane: React.FC<Props> = ({
                           </>
                         )}
                         {canShowUndo && receipt && (
-                          <button
-                            type="button"
-                            data-testid="receipt-btn-undo"
-                            onClick={() => onUndoLatestIntent?.(receipt)}
-                            style={{
-                              display: "inline-flex",
-                              alignItems: "center",
-                              gap: 4,
-                              padding: "3px 9px",
-                              borderRadius: 6,
-                              border: "1px solid rgba(255, 255, 255, 0.18)",
-                              background: "rgba(255, 255, 255, 0.07)",
-                              color: "var(--ink, #e5e7eb)",
-                              fontSize: 11,
-                              fontWeight: 500,
-                              cursor: "pointer",
-                            }}
-                          >
-                            <RotateCcw size={11} /> 一键撤回
-                          </button>
+                          <>
+                            {(receipt.recoveries || [])
+                              .filter((item) => item.kind === "undo" && item.operationId && item.undoable !== false && !item.undone)
+                              .map((item) => (
+                                <button
+                                  key={item.operationId}
+                                  type="button"
+                                  data-testid={`receipt-btn-undo-op-${item.operationId}`}
+                                  onClick={() =>
+                                    onUndoLatestIntent?.(receipt, {
+                                      scope: "operation",
+                                      operationId: item.operationId,
+                                    })
+                                  }
+                                  style={{
+                                    display: "inline-flex",
+                                    alignItems: "center",
+                                    gap: 4,
+                                    padding: "3px 9px",
+                                    borderRadius: 6,
+                                    border: "1px solid rgba(255, 255, 255, 0.16)",
+                                    background: "rgba(255, 255, 255, 0.05)",
+                                    color: "var(--ink, #e5e7eb)",
+                                    fontSize: 11,
+                                    fontWeight: 500,
+                                    cursor: "pointer",
+                                  }}
+                                >
+                                  <RotateCcw size={11} /> 撤回 {item.target || item.tool || item.operationId}
+                                </button>
+                              ))}
+                            <button
+                              type="button"
+                              data-testid="receipt-btn-undo"
+                              onClick={() => onUndoLatestIntent?.(receipt)}
+                              style={{
+                                display: "inline-flex",
+                                alignItems: "center",
+                                gap: 4,
+                                padding: "3px 9px",
+                                borderRadius: 6,
+                                border: "1px solid rgba(255, 255, 255, 0.18)",
+                                background: "rgba(255, 255, 255, 0.07)",
+                                color: "var(--ink, #e5e7eb)",
+                                fontSize: 11,
+                                fontWeight: 500,
+                                cursor: "pointer",
+                              }}
+                            >
+                              <RotateCcw size={11} /> 一键撤回
+                            </button>
+                          </>
                         )}
                       </div>
                     )}

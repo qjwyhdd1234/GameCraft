@@ -1316,6 +1316,19 @@ export type OperationReceiptStatus =
   | "failed"
   | "no_op";
 
+export interface ReceiptRecoveryItem {
+  kind: "undo" | "open_draft" | string;
+  operationId?: string;
+  tool?: string;
+  target?: string;
+  undoToken?: string;
+  undoable?: boolean;
+  undone?: boolean;
+  draftId?: string;
+  draftVersionId?: string;
+  label?: string;
+}
+
 export interface OperationReceipt {
   operationId: string;
   turnId: string;
@@ -1341,11 +1354,18 @@ export interface OperationReceipt {
   draftSaved?: boolean;
   draftId?: string | null;
   draftVersionId?: string | null;
+  modelId?: string | null;
+  placement?: Record<string, unknown> | null;
   previewBound?: boolean;
   canvasVisible?: boolean | null;
   placedInStudio?: boolean;
   bindError?: string | null;
   recoveryAvailable?: boolean;
+  recoveries?: ReceiptRecoveryItem[];
+  mixedRecovery?: boolean;
+  partialUndo?: boolean;
+  remainingCount?: number;
+  undoneOperationIds?: string[];
   deliverable?: TurnDeliverable | null;
   reason?: string;
   createdAt?: string;

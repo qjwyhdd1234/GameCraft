@@ -191,8 +191,25 @@ async function req<T>(url: string, init?: RequestInit & { opId?: string; timeout
 }
 
 export const api = {
-  undoRuntime: (payload: { sessionId: string; projectId: string; undoToken: string }) =>
-    req<{ ok: boolean; summary?: string; error?: string }>("/api/agent/undo", {
+  undoRuntime: (payload: {
+    sessionId: string;
+    projectId: string;
+    undoToken: string;
+    scope?: "turn" | "operation";
+    operationId?: string;
+  }) =>
+    req<{
+      ok: boolean;
+      summary?: string;
+      error?: string;
+      scope?: "turn" | "operation" | string;
+      operationId?: string | null;
+      partialUndo?: boolean;
+      remainingCount?: number;
+      undone?: string[];
+      undoneOperationIds?: string[];
+      remainingOperationIds?: string[];
+    }>("/api/agent/undo", {
       method: "POST", body: JSON.stringify(payload),
     }),
   undoMapBatch: (batchId: string, projectId: string) =>

@@ -222,16 +222,50 @@ def _validate(name: str, args: Json) -> None:
             seen.add(c["id"])
 
 
-async def _target(bridge: StudioBridge) -> Json:
-    studios = await bridge.list_studios(poll_attempts=2, poll_delay=0.2, use_cache_ttl=0)
+async def resolve_studio_binding(
+    bridge: StudioBridge,
+    *,
+    poll_attempts: int = 2,
+    poll_delay: float = 0.2,
+) -> Json:
+    studios = await bridge.list_studios(poll_attempts=poll_attempts, poll_delay=poll_delay, use_cache_ttl=0)
+    studios = studios if isinstance(studios, list) else []
     live = [s for s in studios if is_studio_reachable(s)]
-    _check(len(live) == 1 and live[0].get("mode") == "Edit", "请只打开一个可编辑的 Studio 工程并停止试玩。")
-    st = live[0]
+    if len(live) == 1 and live[0].get("mode") == "Edit":
+        st = live[0]
+        target = dict(
+            studioId=str(st["id"]),
+            studioFile=st.get("file") or st.get("name") or st.get("placeName") or "",
+            studioTarget={k: st.get(k) for k in ("file", "name", "placeName", "placeId", "universeId")},
+        )
+        return dict(
+            studioBound=True,
+            studioId=target["studioId"],
+            studioCount=len(studios),
+            liveCount=len(live),
+            reason="",
+            target=target,
+        )
+    if len(live) == 0:
+        reason = "studio_unavailable"
+    elif len(live) > 1:
+        reason = "multiple_studios_connected"
+    else:
+        reason = "studio_not_in_edit_mode"
     return dict(
-        studioId=str(st["id"]),
-        studioFile=st.get("file") or st.get("name") or st.get("placeName") or "",
-        studioTarget={k: st.get(k) for k in ("file", "name", "placeName", "placeId", "universeId")},
+        studioBound=False,
+        studioId="",
+        studioCount=len(studios),
+        liveCount=len(live),
+        reason=reason,
+        target=None,
     )
+
+
+async def _target(bridge: StudioBridge) -> Json:
+    binding = await resolve_studio_binding(bridge, poll_attempts=2, poll_delay=0.2)
+    _check(binding["studioBound"] and binding["target"] is not None, "请只打开一个可编辑的 Studio 工程并停止试玩。")
+    return binding["target"]
 
 
 async def _execute(bridge: StudioBridge, sid: str, payload: Json) -> Json:
@@ -660,28 +694,59 @@ def _failure(summary: str, status: str = "rejected") -> Json:
 
 _DRAFT_SHAPE_MAP = {
     "block": "Block",
+    "box": "Block",
+    "cube": "Block",
     "ball": "Ball",
     "sphere": "Ball",
     "cylinder": "Cylinder",
     "wedge": "Wedge",
     "cornerwedge": "CornerWedge",
-    "cone": "Wedge",
 }
 
 
-def _rotate_xyz_deg(vec: list[float], rot_deg: list[float]) -> list[float]:
-    x, y, z = float(vec[0]), float(vec[1]), float(vec[2])
+def _rot_mat_xyz_deg(rot_deg: list[float]) -> list[list[float]]:
     rx, ry, rz = (math.radians(float(a)) for a in rot_deg)
-    if rx:
-        cx, sx = math.cos(rx), math.sin(rx)
-        y, z = y * cx - z * sx, y * sx + z * cx
-    if ry:
-        cy, sy = math.cos(ry), math.sin(ry)
-        x, z = x * cy + z * sy, -x * sy + z * cy
-    if rz:
-        cz, sz = math.cos(rz), math.sin(rz)
-        x, y = x * cz - y * sz, x * sz + y * cz
-    return [round(x, 4), round(y, 4), round(z, 4)]
+    cx, sx = math.cos(rx), math.sin(rx)
+    cy, sy = math.cos(ry), math.sin(ry)
+    cz, sz = math.cos(rz), math.sin(rz)
+    # Rx @ Ry @ Rz (matches Roblox CFrame.fromEulerAnglesXYZ / CFrame.Angles)
+    return [
+        [cy * cz, -cy * sz, sy],
+        [cx * sz + sx * sy * cz, cx * cz - sx * sy * sz, -sx * cy],
+        [sx * sz - cx * sy * cz, sx * cz + cx * sy * sz, cx * cy],
+    ]
+
+
+def _mat_mul(a: list[list[float]], b: list[list[float]]) -> list[list[float]]:
+    return [
+        [sum(a[i][k] * b[k][j] for k in range(3)) for j in range(3)]
+        for i in range(3)
+    ]
+
+
+def _mat_vec(m: list[list[float]], v: list[float]) -> list[float]:
+    return [
+        round(m[0][0] * v[0] + m[0][1] * v[1] + m[0][2] * v[2], 4),
+        round(m[1][0] * v[0] + m[1][1] * v[1] + m[1][2] * v[2], 4),
+        round(m[2][0] * v[0] + m[2][1] * v[1] + m[2][2] * v[2], 4),
+    ]
+
+
+def _mat_to_xyz_deg(m: list[list[float]]) -> list[float]:
+    sy = max(-1.0, min(1.0, m[0][2]))
+    ry = math.asin(sy)
+    if abs(sy) < 0.999999:
+        rx = math.atan2(-m[1][2], m[2][2])
+        rz = math.atan2(-m[0][1], m[0][0])
+    else:
+        rx = math.atan2(m[2][1], m[1][1])
+        rz = 0.0
+    out = [round(math.degrees(rx), 4), round(math.degrees(ry), 4), round(math.degrees(rz), 4)]
+    return [0.0 if abs(v) < 1e-4 else v for v in out]
+
+
+def _rotate_xyz_deg(vec: list[float], rot_deg: list[float]) -> list[float]:
+    return _mat_vec(_rot_mat_xyz_deg(rot_deg), [float(vec[0]), float(vec[1]), float(vec[2])])
 
 
 def _resolve_draft_placement(ctx: Json, args: Json) -> tuple[Json, Json, Json]:
@@ -719,9 +784,23 @@ def _resolve_draft_placement(ctx: Json, args: Json) -> tuple[Json, Json, Json]:
     place_name = str(args.get("name") or draft.get("name") or draft_id).strip()[:100]
     _check(_name(place_name), "入场模型名称无效。")
 
-    scene_parts: list[Json] = []
+    place_mat = _rot_mat_xyz_deg(rot_deg)
+    cyl_align_mat = _rot_mat_xyz_deg([0.0, 0.0, 90.0])
+    unsupported_parts: list[str] = []
     for idx, p in enumerate(raw_parts):
         _check(isinstance(p, dict), f"草稿第 {idx + 1} 个部件格式无效。")
+        pname = str(p.get("name") or f"Part_{idx + 1}").strip()[:100]
+        shape_key = str(p.get("shape") or "block").strip().lower()
+        if shape_key not in _DRAFT_SHAPE_MAP:
+            unsupported_parts.append(f"{pname}({shape_key})")
+    if unsupported_parts:
+        raise ValueError(
+            "草稿包含 Studio 原生基础部件暂不支持无损转换的形状："
+            f"{', '.join(unsupported_parts)}。原草稿已保留，未执行入场写入。"
+        )
+
+    scene_parts: list[Json] = []
+    for idx, p in enumerate(raw_parts):
         pname = str(p.get("name") or f"Part_{idx + 1}").strip()[:100]
         pos_raw = p.get("pos") if "pos" in p else p.get("position")
         size_raw = p.get("size")
@@ -730,24 +809,40 @@ def _resolve_draft_placement(ctx: Json, args: Json) -> tuple[Json, Json, Json]:
             f"草稿部件「{pname}」缺少有效的 pos/size。",
         )
         scaled_pos = [float(pos_raw[i]) * scale for i in range(3)]
-        rotated_pos = _rotate_xyz_deg(scaled_pos, rot_deg) if any(rot_deg) else scaled_pos
+        rotated_pos = _mat_vec(place_mat, scaled_pos) if any(rot_deg) else [round(v, 4) for v in scaled_pos]
         world_pos = [round(rotated_pos[i] + offset[i], 4) for i in range(3)]
-        world_size = [round(max(0.01, float(size_raw[i]) * scale), 4) for i in range(3)]
         shape_key = str(p.get("shape") or "block").strip().lower()
+        roblox_shape = _DRAFT_SHAPE_MAP[shape_key]
+        if roblox_shape == "Cylinder":
+            # Three.js cylinder height is along Y (size[1]); Roblox Cylinder length is along X (size[0]).
+            world_size = [
+                round(max(0.01, float(size_raw[1]) * scale), 4),
+                round(max(0.01, float(size_raw[0]) * scale), 4),
+                round(max(0.01, float(size_raw[2]) * scale), 4),
+            ]
+        else:
+            world_size = [round(max(0.01, float(size_raw[i]) * scale), 4) for i in range(3)]
+
         part_obj: Json = {
             "name": pname,
-            "shape": _DRAFT_SHAPE_MAP.get(shape_key, "Block"),
+            "shape": roblox_shape,
             "position": world_pos,
             "size": world_size,
         }
         if _color(p.get("color")):
             part_obj["color"] = p["color"]
+
         part_rot_rad = p.get("rot")
-        if isinstance(part_rot_rad, list) and len(part_rot_rad) == 3:
-            combined_rot = [round(math.degrees(float(part_rot_rad[i])) + rot_deg[i], 4) for i in range(3)]
-            part_obj["rotation"] = combined_rot
-        elif any(rot_deg):
-            part_obj["rotation"] = [round(r, 4) for r in rot_deg]
+        has_part_rot = isinstance(part_rot_rad, list) and len(part_rot_rad) == 3
+        part_rot_deg = [math.degrees(float(part_rot_rad[i])) for i in range(3)] if has_part_rot else [0.0, 0.0, 0.0]
+        if has_part_rot or any(rot_deg) or roblox_shape == "Cylinder":
+            world_mat = _mat_mul(place_mat, _rot_mat_xyz_deg(part_rot_deg))
+            if roblox_shape == "Cylinder":
+                world_mat = _mat_mul(world_mat, cyl_align_mat)
+            combined_rot = _mat_to_xyz_deg(world_mat)
+            if any(combined_rot):
+                part_obj["rotation"] = combined_rot
+
         if isinstance(p.get("material"), str) and re.fullmatch("[A-Za-z]{1,40}", p["material"]):
             part_obj["material"] = p["material"]
         if p.get("transparency") is not None and _number(p["transparency"], 0, 1):
@@ -808,6 +903,8 @@ async def invoke(agent: Any, name: str, args: dict, ctx: dict) -> dict:
                 "draftVersionId": draft["versionId"],
                 "name": place_name,
                 "placement": placement,
+                "partCount": len(write_args["parts"]),
+                "undoToken": receipt.get("undoToken"),
             }
             receipt["draftId"] = draft["draftId"]
             receipt["draftVersionId"] = draft["versionId"]

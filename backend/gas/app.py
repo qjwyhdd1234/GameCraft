@@ -1412,32 +1412,39 @@ def create_app(
         allow_studio: bool = True,
         project_id: str | None = None,
     ):
+        from .agent.runtime.scene import resolve_studio_binding
         from .agent.runtime.tools import runtime_capabilities_snapshot
 
         proj = cfg_store.get_project(project_id) if project_id else cfg_store.get_project(None)
-        studio_id = ""
-        studio_count = 0
+        binding = {
+            "studioBound": False,
+            "studioId": "",
+            "studioCount": 0,
+            "liveCount": 0,
+            "reason": "studio_unavailable",
+        }
         try:
-            studios = await bridge.list_studios(poll_attempts=1, poll_delay=0.05)
-            studio_count = len(studios or [])
-            if studio_count > 0:
-                first = studios[0]
-                if isinstance(first, dict):
-                    studio_id = str(first.get("id") or first.get("studioId") or first.get("placeId") or "connected")
-                else:
-                    studio_id = str(first)
+            binding = await resolve_studio_binding(bridge, poll_attempts=1, poll_delay=0.05)
         except Exception:
-            studio_id = ""
+            pass
         ctx = {
             "mode": str(mode or "agent"),
             "previewOnly": bool(preview_only),
             "worker": bool(worker),
             "allowStudio": bool(allow_studio),
-            "studioId": studio_id,
-            "studioCount": studio_count,
+            "studioId": binding["studioId"] if binding["studioBound"] else "",
+            "studioBound": bool(binding["studioBound"]),
+            "studioCount": int(binding["studioCount"]),
+            "studioReason": str(binding.get("reason") or ""),
             "projectId": str((proj or {}).get("id") or ""),
         }
-        return runtime_capabilities_snapshot(ctx, include_unavailable=True)
+        snap = runtime_capabilities_snapshot(ctx, include_unavailable=True)
+        snap["studioBound"] = bool(binding["studioBound"])
+        snap["studioCount"] = int(binding["studioCount"])
+        snap["liveStudioCount"] = int(binding.get("liveCount") or 0)
+        if not binding["studioBound"]:
+            snap["studioReason"] = str(binding.get("reason") or "studio_unavailable")
+        return snap
 
     # -- Studio Status --
     @app.get("/api/models/catalog")
@@ -2782,7 +2789,14 @@ def create_app(
     @app.post("/api/agent/undo")
     async def runtime_undo(payload: dict[str, Any]):
         try:
-            return await _require_orchestrator().undo_turn(payload.get("projectId"),payload.get("sessionId"),payload.get("undoToken"))
+            op_id = payload.get("operationId") if "operationId" in payload else payload.get("operation_id")
+            return await _require_orchestrator().undo_turn(
+                payload.get("projectId"),
+                payload.get("sessionId"),
+                payload.get("undoToken"),
+                operation_id=op_id,
+                scope=payload.get("scope"),
+            )
         except (ValueError,RuntimeError) as error:
             return {"ok":False,"error":str(error)}
 

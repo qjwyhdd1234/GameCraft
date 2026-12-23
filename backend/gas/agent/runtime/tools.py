@@ -254,25 +254,47 @@ async def describe_tools(agent, name, args, ctx):
 
 
 async def knowledge(agent, name, args, ctx):
+    raw_args = args if isinstance(args, dict) else {}
     if name == "skills.search":
-        query = str((args or {}).get("query") or "")
-        cluster = str((args or {}).get("cluster") or "")
-        limit = int((args or {}).get("limit") or 6)
+        allowed_search = {"query", "cluster", "limit"}
+        unknown = sorted(set(raw_args) - allowed_search)
+        if unknown:
+            err = f"Unsupported arguments for skills.search: {unknown}"
+            return {"ok": False, "verified": False, "mutated": False, "error": err, "data": {}, "summary": err}
+        query = str(raw_args.get("query") or "")
+        cluster = str(raw_args.get("cluster") or "")
+        limit = int(raw_args.get("limit") or 6)
         data = search_skills(query, cluster=cluster, limit=limit)
         if not data.get("ok", True):
             err = str(data.get("error") or "Skill 搜索失败")
             return {"ok": False, "verified": False, "mutated": False, "error": err, "data": data, "summary": err}
         return {"ok": True, "verified": True, "mutated": False, "data": data, "summary": f"已搜索到 {data.get('total', 0)} 条相关知识"}
 
-    skill_id = str((args or {}).get("id") or "").strip()
-    section = str((args or {}).get("section") or "full").strip() or "full"
-    cursor = str((args or {}).get("cursor") or "").strip()
-    raw_max = (args or {}).get("maxChars")
+    allowed_read = {"id", "section", "sections", "cursor", "maxChars"}
+    unknown = sorted(set(raw_args) - allowed_read)
+    if unknown:
+        err = f"Unsupported arguments for skills.read: {unknown}"
+        return {"ok": False, "verified": False, "mutated": False, "error": err, "data": {}, "summary": err}
+    if "section" in raw_args and "sections" in raw_args and raw_args.get("section") and raw_args.get("sections"):
+        err = "skills.read cannot specify both 'section' and 'sections'"
+        return {"ok": False, "verified": False, "mutated": False, "error": err, "data": {}, "summary": err}
+
+    skill_id = str(raw_args.get("id") or "").strip()
+    section = str(raw_args.get("section") or "full").strip() or "full"
+    sections = raw_args.get("sections") if "sections" in raw_args else None
+    cursor = str(raw_args.get("cursor") or "").strip()
+    raw_max = raw_args.get("maxChars")
     try:
         max_chars = max(200, min(14000, int(raw_max))) if raw_max is not None else 3000
     except (TypeError, ValueError):
         max_chars = 3000
-    data = load_skill_section(skill_id, section=section, max_chars=max_chars, cursor=cursor)
+    data = load_skill_section(
+        skill_id,
+        section=section,
+        sections=sections,
+        max_chars=max_chars,
+        cursor=cursor,
+    )
     if not data.get("ok", False):
         err = str(data.get("error") or f"Skill not found: {skill_id}")
         return {

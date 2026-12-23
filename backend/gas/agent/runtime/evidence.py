@@ -180,10 +180,36 @@ async def invoke(agent: Any, name: str, args: dict[str, Any], ctx: dict[str, Any
         same_dims = (bw == aw) and (bh == ah)
         bt, at = before_rec.get("capturedAt"), after_rec.get("capturedAt")
         time_delta = round(float(at) - float(bt), 3) if isinstance(bt, (int, float)) and isinstance(at, (int, float)) else None
+
+        def _vec3_close(v1: Any, v2: Any, tol: float = 1e-3) -> bool:
+            if not (isinstance(v1, list) and isinstance(v2, list) and len(v1) == 3 and len(v2) == 3):
+                return False
+            try:
+                return all(abs(float(a) - float(b)) <= tol for a, b in zip(v1, v2))
+            except (TypeError, ValueError):
+                return False
+
+        b_cam = before_rec.get("camera")
+        a_cam = after_rec.get("camera")
+        has_b_cam = isinstance(b_cam, dict) and isinstance(b_cam.get("position"), list) and isinstance(b_cam.get("lookAt"), list)
+        has_a_cam = isinstance(a_cam, dict) and isinstance(a_cam.get("position"), list) and isinstance(a_cam.get("lookAt"), list)
+        if has_b_cam and has_a_cam:
+            camera_match = _vec3_close(b_cam.get("position"), a_cam.get("position")) and _vec3_close(
+                b_cam.get("lookAt"), a_cam.get("lookAt")
+            )
+            comp_reason = "camera_matched" if camera_match else "camera_mismatch"
+        else:
+            camera_match = False
+            comp_reason = "camera_metadata_missing"
+        comparable = bool(camera_match and same_dims)
+        if camera_match and not same_dims:
+            comp_reason = "dimensions_mismatch"
+
+        comp_note = "视角可比" if comparable else f"不可直接对比（{comp_reason}）"
         summary = (
             f"已对比证据 {before_id} 与 {after_id}："
             + ("内容已变化" if changed else "内容完全一致")
-            + f"（字节差 {len(after_bytes) - len(before_bytes):+d}）。"
+            + f"（字节差 {len(after_bytes) - len(before_bytes):+d}，{comp_note}）。"
         )
         return {
             "ok": True,
@@ -200,6 +226,7 @@ async def invoke(agent: Any, name: str, args: dict[str, Any], ctx: dict[str, Any
                     "height": bh,
                     "mimeType": before_rec.get("mimeType"),
                     "capturedAt": bt,
+                    "camera": b_cam,
                     "sha256": before_sha,
                 },
                 "after": {
@@ -211,25 +238,33 @@ async def invoke(agent: Any, name: str, args: dict[str, Any], ctx: dict[str, Any
                     "height": ah,
                     "mimeType": after_rec.get("mimeType"),
                     "capturedAt": at,
+                    "camera": a_cam,
                     "sha256": after_sha,
                 },
                 "changed": changed,
                 "identical": not changed,
                 "bytesDelta": len(after_bytes) - len(before_bytes),
                 "sameDimensions": same_dims,
+                "comparable": comparable,
+                "cameraMatch": camera_match,
+                "comparabilityReason": comp_reason,
                 "timeDeltaSec": time_delta,
             },
             "summary": summary,
         }
 
-    allowed_keys = {"evidenceId", "runId", "kind", "limit", "includeBase64"}
+    allowed_keys = {"evidenceId", "runId", "kind", "limit", "includeBase64", "attachImage", "visual", "mode", "rebind"}
     if not set(args) <= allowed_keys:
         return _fail(f"Unsupported arguments: {sorted(set(args) - allowed_keys)}")
 
     kind = str(args.get("kind") or "").strip().lower()
     ev_id = str(args.get("evidenceId") or "").strip()
     run_id = str(args.get("runId") or "").strip()
-    include_b64 = bool(args.get("includeBase64", False))
+    mode = str(args.get("mode") or "full").strip().lower()
+    if mode not in ("full", "summary"):
+        return _fail(f"Invalid mode: {mode} (expected 'full' or 'summary')")
+    rebind = bool(args.get("rebind", False))
+    want_visual = bool(args.get("attachImage", False) or args.get("visual", False) or args.get("includeBase64", False))
     try:
         limit = max(1, min(100, int(args.get("limit", 20))))
     except (TypeError, ValueError):
@@ -247,30 +282,102 @@ async def invoke(agent: Any, name: str, args: dict[str, Any], ctx: dict[str, Any
             return _fail(f"Corrupted evidence metadata: {ev_id}")
         if rec.get("projectId") and project_id and rec.get("projectId") != project_id:
             return _fail("Evidence belongs to another project")
-        if rec.get("sessionId") and session_id and rec.get("sessionId") != session_id:
-            return _fail("Evidence belongs to another session")
+
+        ev_sid = str(rec.get("sessionId") or "")
+        same_session = (not ev_sid) or (not session_id) or (ev_sid == session_id)
+        file_path = Path(str(rec.get("path") or ""))
+        file_exists = file_path.is_file()
+
+        if not same_session:
+            if mode == "summary" and not rebind:
+                access_status = "requires_rebind" if file_exists else "summary_only"
+                summary_payload = {
+                    "evidenceId": rec.get("evidenceId") or ev_id,
+                    "kind": rec.get("kind"),
+                    "label": rec.get("label"),
+                    "projectId": rec.get("projectId"),
+                    "sessionId": ev_sid,
+                    "capturedAt": rec.get("capturedAt"),
+                    "width": rec.get("width"),
+                    "height": rec.get("height"),
+                    "bytes": rec.get("bytes"),
+                    "mimeType": rec.get("mimeType"),
+                    "camera": rec.get("camera"),
+                    "exists": file_exists,
+                    "accessStatus": access_status,
+                    "rebindRequired": file_exists,
+                    "crossSessionSummary": True,
+                }
+                return {
+                    "ok": True,
+                    "verified": True,
+                    "mutated": False,
+                    "data": summary_payload,
+                    "summary": f"已读取跨会话证据摘要 {ev_id}（如需完整读取或视觉检查请显式传入 rebind=true）",
+                }
+            if rebind:
+                if not file_exists:
+                    return _fail(f"Cannot rebind evidence {ev_id}: backing file missing")
+                raw_bytes = file_path.read_bytes()
+                rebound_id = f"ev_{uuid.uuid4().hex[:12]}"
+                rebound_rec = dict(rec)
+                rebound_rec.update(
+                    evidenceId=rebound_id,
+                    sessionId=session_id,
+                    runId=str(ctx.get("runId") or rec.get("runId") or ""),
+                    reboundFrom=ev_id,
+                    originalSessionId=ev_sid,
+                    reboundAt=time.time(),
+                    sha256=rec.get("sha256") or hashlib.sha256(raw_bytes).hexdigest(),
+                    bytes=len(raw_bytes),
+                )
+                (ev_dir / f"{rebound_id}.json").write_text(
+                    json.dumps(rebound_rec, ensure_ascii=False, indent=2), encoding="utf-8"
+                )
+                rec = rebound_rec
+                ev_id = rebound_id
+            else:
+                return _fail("Evidence belongs to another session (use mode='summary' or rebind=true)")
 
         payload = dict(rec)
-        file_path = Path(str(rec.get("path") or ""))
-        payload["exists"] = file_path.is_file()
-        if rec.get("kind") == "screenshot":
-            if include_b64 and file_path.is_file():
-                raw = file_path.read_bytes()
+        payload["exists"] = file_exists
+        payload["accessStatus"] = "reopenable" if file_exists else "summary_only"
+        if rec.get("reboundFrom"):
+            payload["rebound"] = True
+        visual_attachment: dict[str, Any] | None = None
+        if rec.get("kind") == "screenshot" and file_exists:
+            raw = file_path.read_bytes()
+            sha = rec.get("sha256") or hashlib.sha256(raw).hexdigest()
+            payload["sha256"] = sha
+            payload["bytes"] = len(raw)
+            if args.get("includeBase64") and mode != "summary":
                 if len(raw) <= _MAX_BASE64_BYTES:
                     payload["base64"] = base64.b64encode(raw).decode("ascii")
                 else:
                     payload["base64Truncated"] = True
-        elif rec.get("kind") == "report" and file_path.is_file():
+            if want_visual and mode != "summary":
+                payload["visualAttachmentRequested"] = True
+                visual_attachment = {
+                    "evidenceId": payload.get("evidenceId") or ev_id,
+                    "path": str(file_path),
+                    "sha256": sha,
+                    "bytes": len(raw),
+                    "mimeType": payload.get("mimeType") or "image/png",
+                }
+        elif rec.get("kind") == "report" and file_exists and mode != "summary":
             txt = file_path.read_text(encoding="utf-8", errors="replace")
             payload["truncated"] = len(txt) > _MAX_REPORT_CHARS
             payload["content"] = txt[:_MAX_REPORT_CHARS]
-        return {
+        out: dict[str, Any] = {
             "ok": True,
             "verified": True,
             "mutated": False,
             "data": payload,
             "summary": f"已读取证据 {ev_id}",
         }
+        if visual_attachment is not None:
+            out["_visualAttachment"] = visual_attachment
+        return out
 
     if run_id or kind in ("receipt", "events"):
         journal = getattr(agent, "journal", None)

@@ -1045,6 +1045,7 @@ def load_skill_section(
     skill_id: str,
     section: str = "full",
     *,
+    sections: list[str] | None = None,
     max_chars: int = 14000,
     offset: int = 0,
     cursor: str = "",
@@ -1066,55 +1067,131 @@ def load_skill_section(
         for s in parsed["sections"]
         if not s["is_sources"]
     ]
-    sec_req = (section or "full").strip().lower()
 
-    if sec_req in ("full", "all", "*"):
-        # Strip Section 6 sources even on full load
-        parts = [parsed["title"]] if parsed["title"] else []
-        if parsed["preamble"]:
-            parts.append(parsed["preamble"])
-        for s in parsed["sections"]:
-            if not s["is_sources"]:
-                parts.append(f"{s['heading']}\n{s['body']}".strip())
-        content = "\n\n".join(parts)
-    elif sec_req == "code":
-        blocks: list[str] = []
-        for s in parsed["sections"]:
-            if s["is_sources"]:
-                continue
-            found = _FENCE_BLOCK_RE.findall(s["body"])
-            if found:
-                blocks.append(f"{s['heading']}\n" + "\n\n".join(found))
-        content = "\n\n".join(blocks) if blocks else "(此 Skill 无代码块)"
-    elif sec_req.isdigit():
-        idx = int(sec_req)
-        matched = [s for s in parsed["sections"] if s["index"] == idx and not s["is_sources"]]
-        if not matched:
-            return {
-                "ok": False,
-                "error": f"Section {idx} not found in {skill_id}",
-                "availableSections": avail,
-            }
-        s = matched[0]
-        content = f"{s['heading']}\n{s['body']}".strip()
-    else:
+    def _resolve_single_section(spec: str) -> tuple[str | None, str | None]:
+        req = (spec or "").strip().lower()
+        if not req:
+            return None, "Empty section selector"
+        if req in ("full", "all", "*"):
+            parts = [parsed["title"]] if parsed["title"] else []
+            if parsed["preamble"]:
+                parts.append(parsed["preamble"])
+            for s in parsed["sections"]:
+                if not s["is_sources"]:
+                    parts.append(f"{s['heading']}\n{s['body']}".strip())
+            return "\n\n".join(parts), None
+        if req == "code":
+            blocks: list[str] = []
+            for s in parsed["sections"]:
+                if s["is_sources"]:
+                    continue
+                found = _FENCE_BLOCK_RE.findall(s["body"])
+                if found:
+                    blocks.append(f"{s['heading']}\n" + "\n\n".join(found))
+            return ("\n\n".join(blocks) if blocks else "(此 Skill 无代码块)"), None
+        if req.isdigit():
+            idx = int(req)
+            matched = [s for s in parsed["sections"] if s["index"] == idx and not s["is_sources"]]
+            if not matched:
+                return None, f"Section {idx} not found in {skill_id}"
+            s = matched[0]
+            return f"{s['heading']}\n{s['body']}".strip(), None
         matched = [
             s for s in parsed["sections"]
-            if not s["is_sources"] and sec_req in s["heading"].lower()
+            if not s["is_sources"] and req in s["heading"].lower()
         ]
         if not matched:
+            return None, f"No section matching '{spec}' in {skill_id}"
+        return "\n\n".join(f"{s['heading']}\n{s['body']}".strip() for s in matched), None
+
+    if sections is not None:
+        if not isinstance(sections, list) or not sections:
             return {
                 "ok": False,
-                "error": f"No section matching '{section}' in {skill_id}",
+                "error": "sections must be a non-empty list of section indices or titles",
                 "availableSections": avail,
             }
-        content = "\n\n".join(f"{s['heading']}\n{s['body']}".strip() for s in matched)
+        resolved_blocks: list[str] = []
+        norm_specs: list[str] = []
+        for raw_spec in sections:
+            spec_str = str(raw_spec or "").strip()
+            block, err = _resolve_single_section(spec_str)
+            if err is not None:
+                return {
+                    "ok": False,
+                    "error": err,
+                    "availableSections": avail,
+                }
+            resolved_blocks.append(block or "")
+            norm_specs.append(spec_str.lower())
+        content = "\n\n".join(resolved_blocks)
+        target_key = "sections:" + ",".join(norm_specs)
+        display_section: Any = [str(s).strip() for s in sections]
+    else:
+        sec_req = (section or "full").strip().lower()
+        block, err = _resolve_single_section(section or "full")
+        if err is not None:
+            return {
+                "ok": False,
+                "error": err,
+                "availableSections": avail,
+            }
+        content = block or ""
+        target_key = f"section:{sec_req}"
+        display_section = section
 
     version = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
-    start_offset = max(0, int(offset or 0))
+    target_hash = hashlib.sha256(target_key.encode("utf-8")).hexdigest()[:8]
+    full_content = content
+    total_chars = len(full_content)
+
+    start_offset = int(offset or 0)
+    if start_offset < 0:
+        return {
+            "ok": False,
+            "error": f"Invalid negative offset: {offset}",
+            "skillId": Path(skill_id).stem,
+            "version": version,
+            "availableSections": avail,
+            "sections": avail,
+        }
+
     if cursor is not None and str(cursor).strip() != "":
         cur_str = str(cursor).strip()
-        if not cur_str.isdigit():
+        if cur_str.startswith("v1:"):
+            parts = cur_str.split(":")
+            if len(parts) != 4 or not parts[3].isdigit():
+                return {
+                    "ok": False,
+                    "error": f"Invalid cursor format: {cursor}",
+                    "skillId": Path(skill_id).stem,
+                    "version": version,
+                    "availableSections": avail,
+                    "sections": avail,
+                }
+            _, cur_ver, cur_target, cur_off = parts
+            if cur_ver != version:
+                return {
+                    "ok": False,
+                    "error": f"Stale cursor version: expected {version}, got {cur_ver}",
+                    "skillId": Path(skill_id).stem,
+                    "version": version,
+                    "availableSections": avail,
+                    "sections": avail,
+                }
+            if cur_target != target_hash:
+                return {
+                    "ok": False,
+                    "error": "Cursor does not match requested section target",
+                    "skillId": Path(skill_id).stem,
+                    "version": version,
+                    "availableSections": avail,
+                    "sections": avail,
+                }
+            start_offset = int(cur_off)
+        elif cur_str.isdigit():
+            start_offset = int(cur_str)
+        else:
             return {
                 "ok": False,
                 "error": f"Invalid cursor: {cursor}",
@@ -1123,18 +1200,23 @@ def load_skill_section(
                 "availableSections": avail,
                 "sections": avail,
             }
-        start_offset = int(cur_str)
 
-    full_content = content
-    total_chars = len(full_content)
+    if (total_chars > 0 and start_offset >= total_chars) or (total_chars == 0 and start_offset > 0):
+        return {
+            "ok": False,
+            "error": f"Cursor out of bounds: offset {start_offset} >= totalChars {total_chars}",
+            "skillId": Path(skill_id).stem,
+            "version": version,
+            "totalChars": total_chars,
+            "availableSections": avail,
+            "sections": avail,
+        }
+
     safe_max = max(1, int(max_chars or 14000))
-    if start_offset > total_chars:
-        start_offset = total_chars
-
     page = full_content[start_offset : start_offset + safe_max]
     end_offset = start_offset + len(page)
     truncated = end_offset < total_chars
-    next_cursor = str(end_offset) if truncated else ""
+    next_cursor = f"v1:{version}:{target_hash}:{end_offset}" if truncated else ""
     display_content = page + ("\n...[truncated]" if truncated else "")
 
     rel_name = str(path.relative_to(KNOWLEDGE_DIR)) if path.is_relative_to(KNOWLEDGE_DIR) else path.name
@@ -1142,7 +1224,7 @@ def load_skill_section(
         "ok": True,
         "skillId": Path(skill_id).stem,
         "file": rel_name,
-        "section": section,
+        "section": display_section,
         "version": version,
         "availableSections": avail,
         "sections": avail,

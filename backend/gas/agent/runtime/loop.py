@@ -3,6 +3,7 @@
 import asyncio
 import time
 from dataclasses import asdict
+from pathlib import Path
 
 from ..telemetry import TurnMetricsAccumulator
 from . import delivery, intake, scene, tools, transactions
@@ -25,7 +26,12 @@ SYSTEM = """你是 GameCraft 后台游戏开发 Agent。每次只输出一个原
 
 
 def summarize(r):
-    result = {k: v for k, v in r.items() if k not in ("undoToken", "before", "after")}
+    result = {k: v for k, v in r.items() if k not in ("undoToken", "before", "after", "_visualAttachment")}
+    if isinstance(result.get("data"), dict) and "base64" in result["data"]:
+        data_copy = dict(result["data"])
+        data_copy.pop("base64", None)
+        data_copy["base64OmittedFromText"] = True
+        result["data"] = data_copy
     if len(encode(result)) > 36000:
         return dict(ok=r.get("ok"), summary=r.get("summary"), truncated=True, excerpt=encode(result)[:20000])
     return result
@@ -87,12 +93,50 @@ def _is_explicit_cancel(notes):
     )
 
 
+def _client_supports_images(client) -> bool:
+    fn = getattr(client, "supports_images", None)
+    if callable(fn):
+        try:
+            return bool(fn())
+        except Exception:
+            return False
+    return bool(fn)
+
+
 async def decide(client, prompt, acc, ctx, agent):
     attempt = uid("attempt")
+    pending_visuals = list(ctx.pop("_pendingVisualAttachments", None) or ())
+    base_images = list(ctx.get("images", ()) or ())
+    attached_visuals: list[dict] = []
+    if pending_visuals:
+        if _client_supports_images(client):
+            for vis in pending_visuals:
+                vp = Path(str(vis.get("path") or ""))
+                if vp.is_file():
+                    base_images.append(vp)
+                    attached_visuals.append(
+                        {
+                            "attempt": attempt,
+                            "evidenceId": vis.get("evidenceId"),
+                            "sha256": vis.get("sha256"),
+                            "bytes": vis.get("bytes"),
+                            "mimeType": vis.get("mimeType") or "image/png",
+                        }
+                    )
+            if attached_visuals:
+                ctx.setdefault("providerReceivedImages", []).extend(attached_visuals)
+                agent.journal.event(ctx["runId"], "model.visual_input", {"attempt": attempt, "images": attached_visuals})
+        else:
+            ctx["visualInputUnsupported"] = True
+            agent.journal.event(
+                ctx["runId"],
+                "model.visual_unsupported",
+                {"attempt": attempt, "reason": "provider_does_not_support_images", "count": len(pending_visuals)},
+            )
     agent.journal.event(ctx["runId"], "model.request", {"attempt": attempt, **asdict(client.binding)})
     start = time.monotonic()
     try:
-        result = await client.ask(SYSTEM, prompt, ctx.get("images", ()))
+        result = await client.ask(SYSTEM, prompt, tuple(base_images))
     except BaseException as exc:
         info = getattr(exc, "attempt", None)
         if isinstance(info, dict):
@@ -564,6 +608,37 @@ async def run(agent, req):
                     base.pop("task", None)
             if d.tool.startswith(("stage.", "model.")) and r.get("ok"):
                 base.pop("preview", None)
+            if r.get("ok") and d.tool in ("evidence.read", "scene.capture"):
+                vis_att = r.get("_visualAttachment")
+                if vis_att is None and d.tool == "scene.capture":
+                    cap_data = r.get("data") if isinstance(r.get("data"), dict) else {}
+                    cap_path = str(cap_data.get("path") or "")
+                    if cap_path:
+                        vis_att = {
+                            "evidenceId": cap_data.get("evidenceId"),
+                            "path": cap_path,
+                            "sha256": cap_data.get("sha256") or "",
+                            "bytes": int(cap_data.get("bytes") or 0),
+                            "mimeType": cap_data.get("mimeType") or "image/png",
+                        }
+                if isinstance(vis_att, dict) and vis_att.get("path"):
+                    vp = Path(str(vis_att["path"])).resolve()
+                    ev_root = (Path(ctx["dataDir"]) / "evidence").resolve()
+                    if vp.is_file() and vp.is_relative_to(ev_root) and vp.stat().st_size <= 10 * 1024 * 1024:
+                        if _client_supports_images(client):
+                            queue = ctx.setdefault("_pendingVisualAttachments", [])
+                            sha = vis_att.get("sha256") or ""
+                            if not sha or not any(q.get("sha256") == sha for q in queue):
+                                queue.append(dict(vis_att, path=str(vp)))
+                                if len(queue) > 4:
+                                    queue.pop(0)
+                            if isinstance(r.get("data"), dict):
+                                r["data"]["visualAttachedForNextTurn"] = True
+                        else:
+                            ctx["visualInputUnsupported"] = True
+                            if isinstance(r.get("data"), dict):
+                                r["data"]["visualAttachedForNextTurn"] = False
+                                r["data"]["visualChannelLimitation"] = "当前模型通道不支持图像输入，仅返回元数据摘要，未向模型发送像素图像。"
             results.append(dict(tool=d.tool, **summarize(r)))
             if len(results) > 8:
                 results.pop(0)

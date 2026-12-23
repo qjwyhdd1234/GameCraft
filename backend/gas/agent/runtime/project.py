@@ -122,7 +122,7 @@ def _win_lock_path(storage: Path, key: str, stack: ExitStack) -> None:
 SCHEMAS: dict[str, str] = {
     "project.list": "{path?: relative directory, default '.'} -> entries[{path,type}], truncated",
     "project.read": "{path} -> content, version (existing UTF-8 project text, max 32 KiB)",
-    "project.read_range": "{path, startLine?:1, endLine?:200, maxChars?:16000} -> paged lines for large project files (up to 512 KiB)",
+    "project.read_range": "{path, startLine?:1, endLine?:200, maxChars?:16000, cursor?} -> paged lines/chars for large project files (up to 512 KiB)",
     "project.search": "{query, path?:'.', glob?:'*.luau', regex?:false, caseSensitive?:false, maxResults?:50} -> matches[{path,line,column,preview}]",
     "project.create": "{path, content} only on explicit user request, new .lua/.luau/.txt in existing directory, max 32 KiB",
     "project.patch": "{path, baseVersion: read.version, oldText, newText} unique exact replacement, 8 KiB each",
@@ -572,6 +572,7 @@ def _read_range(directory, filename, path, args, active):
     start_raw = args.get("startLine", 1)
     end_raw = args.get("endLine", None)
     max_chars_raw = args.get("maxChars", 16000)
+    cursor_raw = args.get("cursor", None)
     _require(
         type(start_raw) is int and start_raw >= 1,
         "startLine must be a positive integer",
@@ -584,11 +585,16 @@ def _read_range(directory, filename, path, args, active):
         type(max_chars_raw) is int and 1 <= max_chars_raw <= 32000,
         "maxChars must be an integer in 1..32000",
     )
+    _require(
+        cursor_raw is None or isinstance(cursor_raw, str),
+        "cursor must be a string",
+    )
     content, version, _ = _read(directory, filename, max_bytes=_RANGE_LIMIT)
     _require(active(), "Project context changed")
     lines = content.splitlines()
     total_lines = len(lines)
     if total_lines == 0:
+        _require(not cursor_raw, "Invalid cursor for empty file")
         return _ok(
             "Read empty file",
             path=path,
@@ -596,42 +602,87 @@ def _read_range(directory, filename, path, args, active):
             startLine=1,
             endLine=0,
             totalLines=0,
+            charOffset=0,
             content="",
             truncated=False,
+            eof=True,
             nextStartLine=None,
+            nextCursor=None,
         )
-    _require(start_raw <= total_lines, f"startLine {start_raw} exceeds totalLines {total_lines}")
-    req_end = min(total_lines, end_raw if end_raw is not None else start_raw + 199)
+
+    start_line = start_raw
+    start_char_offset = 0
+    if cursor_raw is not None and cursor_raw.strip() != "":
+        parts = cursor_raw.strip().split(":")
+        _require(
+            len(parts) == 4 and parts[0] == "v1" and parts[2].isdigit() and parts[3].isdigit(),
+            f"Invalid cursor format: {cursor_raw}",
+        )
+        _, cur_ver, cur_line_str, cur_off_str = parts
+        _require(cur_ver == version, "File changed since cursor was issued; please re-read from startLine")
+        start_line = int(cur_line_str)
+        start_char_offset = int(cur_off_str)
+        _require(1 <= start_line <= total_lines, f"Cursor line {start_line} out of bounds (totalLines={total_lines})")
+        line_len = len(lines[start_line - 1])
+        _require(
+            (start_char_offset == 0 and line_len == 0) or (0 <= start_char_offset < line_len),
+            f"Cursor charOffset {start_char_offset} out of bounds for line {start_line} (len={line_len})",
+        )
+    else:
+        _require(start_line <= total_lines, f"startLine {start_line} exceeds totalLines {total_lines}")
+
+    if end_raw is not None:
+        _require(end_raw >= start_line, "endLine must be >= cursor line")
+        req_end = min(total_lines, end_raw)
+    else:
+        req_end = min(total_lines, start_line + 199)
+
     selected: list[str] = []
     used_chars = 0
-    actual_end = start_raw - 1
+    actual_end = start_line - 1
     hit_char_cap = False
-    for line_no in range(start_raw, req_end + 1):
-        line_text = lines[line_no - 1]
+    next_cursor: str | None = None
+    next_start: int | None = None
+    cur_off = start_char_offset
+    for line_no in range(start_line, req_end + 1):
+        full_line = lines[line_no - 1]
+        line_text = full_line[cur_off:] if cur_off else full_line
         add_len = len(line_text) + (1 if selected else 0)
         if selected and used_chars + add_len > max_chars_raw:
             hit_char_cap = True
+            next_start = line_no
+            next_cursor = f"v1:{version}:{line_no}:0"
             break
         if not selected and len(line_text) > max_chars_raw:
             selected.append(line_text[:max_chars_raw])
             actual_end = line_no
             hit_char_cap = True
+            next_off = cur_off + max_chars_raw
+            next_start = line_no
+            next_cursor = f"v1:{version}:{line_no}:{next_off}"
             break
         selected.append(line_text)
         used_chars += add_len
         actual_end = line_no
-    truncated = hit_char_cap or actual_end < total_lines
-    next_start = actual_end + 1 if actual_end < total_lines else None
+        cur_off = 0
+
+    if not hit_char_cap and actual_end < total_lines:
+        next_start = actual_end + 1
+        next_cursor = f"v1:{version}:{next_start}:0"
+    truncated = next_cursor is not None
     return _ok(
-        f"Read lines {start_raw}-{actual_end} of {total_lines}",
+        f"Read lines {start_line}-{actual_end} of {total_lines}",
         path=path,
         version=version,
-        startLine=start_raw,
+        startLine=start_line,
         endLine=actual_end,
         totalLines=total_lines,
+        charOffset=start_char_offset,
         content="\n".join(selected),
         truncated=truncated,
+        eof=not truncated,
         nextStartLine=next_start,
+        nextCursor=next_cursor,
     )
 
 
@@ -756,7 +807,7 @@ def _invoke(name, args, ctx, pending):
             _require(args.keys() <= {"query", "path", "glob", "regex", "caseSensitive", "maxResults"})
             return _search_project(stack, root, data, args, active)
         if name == "project.read_range":
-            _require(args.keys() <= {"path", "startLine", "endLine", "maxChars"})
+            _require(args.keys() <= {"path", "startLine", "endLine", "maxChars", "cursor"})
             path = args.get("path", "")
             _require(isinstance(path, str) and bool(path), "path is required")
             parts = _parts(path)

@@ -90,6 +90,7 @@ def _project_continuity_summary(journal: Any, ctx: dict[str, Any], pid: str) -> 
         try:
             from . import evidence as _evidence
 
+            current_sid = str(ctx.get("sessionId") or "")
             ev_dir = _evidence._evidence_dir(data_dir, pid)
             if ev_dir.is_dir():
                 for mf in sorted(ev_dir.glob("ev_*.json"), key=lambda p: p.stat().st_mtime, reverse=True):
@@ -101,12 +102,24 @@ def _project_continuity_summary(journal: Any, ctx: dict[str, Any], pid: str) -> 
                         continue
                     if rec.get("projectId") and str(rec["projectId"]) != pid:
                         continue
+                    ev_sid = str(rec.get("sessionId") or "")
+                    same_session = (not ev_sid) or (not current_sid) or (ev_sid == current_sid)
+                    file_exists = Path(str(rec.get("path") or "")).is_file()
+                    if same_session and file_exists:
+                        access_status = "reopenable"
+                    elif (not same_session) and file_exists:
+                        access_status = "requires_rebind"
+                    else:
+                        access_status = "summary_only"
                     evidence_out.append(
                         {
                             "evidenceId": rec.get("evidenceId"),
                             "kind": rec.get("kind"),
                             "label": rec.get("label"),
                             "capturedAt": rec.get("capturedAt"),
+                            "sessionId": ev_sid,
+                            "accessStatus": access_status,
+                            "rebindRequired": access_status == "requires_rebind",
                         }
                     )
                     if len(evidence_out) >= 5:

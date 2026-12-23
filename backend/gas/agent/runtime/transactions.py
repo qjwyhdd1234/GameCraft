@@ -354,7 +354,7 @@ async def reconcile(agent, project, session, token):
         return out
 
 
-async def undo(agent, project, session, token, *, operation_id=None):
+async def undo(agent, project, session, token, *, operation_id=None, scope=None):
     from . import editors, project as files
 
     j = agent.journal
@@ -363,6 +363,15 @@ async def undo(agent, project, session, token, *, operation_id=None):
     undone = []
     undone_tools = []
     target_op_id = str(operation_id or "").strip() or None
+    norm_scope = str(scope).strip().lower() if scope is not None and str(scope).strip() != "" else None
+    if norm_scope not in (None, "turn", "operation"):
+        raise ValueError(f"不支持的撤销范围：{scope}（仅支持 turn 或 operation）。")
+    if norm_scope == "operation" and target_op_id is None:
+        raise ValueError("单步撤销（scope=operation）必须指定 operationId，已拒绝扩大为整轮撤销。")
+    if norm_scope == "turn" and target_op_id is not None:
+        raise ValueError("整轮撤销（scope=turn）不能同时指定 operationId。")
+    effective_scope = norm_scope or ("operation" if target_op_id is not None else "turn")
+
     async with agent.write_lock:
         ops = j.writes(token)
         if any(op["state"] in ("unknown", "sent", "undoing") for op in ops):
@@ -378,7 +387,7 @@ async def undo(agent, project, session, token, *, operation_id=None):
                 continue
             candidates.append((op, item, key))
 
-        if target_op_id is not None:
+        if effective_scope == "operation":
             selected = [
                 (op, item, key)
                 for (op, item, key) in candidates
@@ -416,7 +425,14 @@ async def undo(agent, project, session, token, *, operation_id=None):
                     op["id"],
                     "unknown" if res.get("status") == "unknown" or res.get("mutated") else op["state"],
                 )
-                return dict(ok=False, error=res.get("summary") or "撤销未确认", undone=undone)
+                return dict(
+                    ok=False,
+                    error=res.get("summary") or "撤销未确认",
+                    scope=effective_scope,
+                    operationId=target_op_id,
+                    undone=undone,
+                    undoneOperationIds=list(undone),
+                )
             j.mark(op["id"], "undone")
             undone.append(op["id"])
             undone_tools.append(op["tool"])
@@ -431,12 +447,17 @@ async def undo(agent, project, session, token, *, operation_id=None):
             if op["state"] in ("verified", "partial")
             and json.loads(op["result"] or "{}").get("undoToken")
         ]
-        if target_op_id is not None and remaining_ops:
+        remaining_ids = [op["id"] for op in remaining_ops]
+        if effective_scope == "operation" and remaining_ops:
             if hasattr(j, "mark_task_undone"):
                 j.mark_task_undone(session, project, token, call_ids=set(undone))
             return dict(
                 ok=True,
+                scope=effective_scope,
+                operationId=target_op_id,
                 undone=undone,
+                undoneOperationIds=list(undone),
+                remainingOperationIds=remaining_ids,
                 partialUndo=True,
                 remainingCount=len(remaining_ops),
                 summary=(
@@ -448,4 +469,14 @@ async def undo(agent, project, session, token, *, operation_id=None):
         j.record_undo(token)
         if hasattr(j, "mark_task_undone"):
             j.mark_task_undone(session, project, token)
-    return dict(ok=True, undone=undone, summary=f"已核对撤回 {len(undone)} 批改动。独立保存的草稿仍保留。")
+    return dict(
+        ok=True,
+        scope=effective_scope,
+        operationId=target_op_id,
+        undone=undone,
+        undoneOperationIds=list(undone),
+        remainingOperationIds=[],
+        partialUndo=False,
+        remainingCount=0,
+        summary=f"已核对撤回 {len(undone)} 批改动。独立保存的草稿仍保留。",
+    )
