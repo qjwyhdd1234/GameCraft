@@ -74,8 +74,9 @@ jobs:
         run: |
           python3 -m pip install -e ./backend
           CI_DATA_DIR="${RUNNER_TEMP:-/tmp}/gc_ci_data"
-          mkdir -p "$CI_DATA_DIR"
-          GAMECRAFT_DATA_DIR="$CI_DATA_DIR" PYTHONPATH=backend python3 -m unittest discover -s backend/tests -p "test_*.py"
+          CI_HOME_DIR="${RUNNER_TEMP:-/tmp}/gc_ci_home"
+          mkdir -p "$CI_DATA_DIR" "$CI_HOME_DIR"
+          HOME="$CI_HOME_DIR" GAMECRAFT_DATA_DIR="$CI_DATA_DIR" PYTHONPATH=backend python3 -m unittest discover -s backend/tests -p "test_*.py"
 
       - name: Build frontend
         run: |
