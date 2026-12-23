@@ -566,6 +566,29 @@ def _parts(path):
     return parts
 
 
+_MAX_RANGE_JSON_CHARS = 28000
+
+
+def _json_encoded_len(text: str) -> int:
+    return len(json.dumps(text, ensure_ascii=False)) - 2
+
+
+def _slice_by_char_and_json_budget(text: str, char_budget: int, json_budget: int) -> str:
+    chunk = text[: max(1, char_budget)]
+    if _json_encoded_len(chunk) <= json_budget:
+        return chunk
+    lo, hi = 1, len(chunk)
+    best = 1
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        if _json_encoded_len(chunk[:mid]) <= json_budget:
+            best = mid
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    return chunk[:best]
+
+
 def _read_range(directory, filename, path, args, active):
     suffix = Path(filename).suffix.lower()
     _require(suffix in _TEXT, "Unsupported project file")
@@ -639,6 +662,7 @@ def _read_range(directory, filename, path, args, active):
 
     selected: list[str] = []
     used_chars = 0
+    used_json_chars = 0
     actual_end = start_line - 1
     hit_char_cap = False
     next_cursor: str | None = None
@@ -648,21 +672,30 @@ def _read_range(directory, filename, path, args, active):
         full_line = lines[line_no - 1]
         line_text = full_line[cur_off:] if cur_off else full_line
         add_len = len(line_text) + (1 if selected else 0)
-        if selected and used_chars + add_len > max_chars_raw:
+        add_json_len = _json_encoded_len(line_text) + (2 if selected else 0)
+        if selected and (
+            used_chars + add_len > max_chars_raw
+            or used_json_chars + add_json_len > _MAX_RANGE_JSON_CHARS
+        ):
             hit_char_cap = True
             next_start = line_no
             next_cursor = f"v1:{version}:{line_no}:0"
             break
-        if not selected and len(line_text) > max_chars_raw:
-            selected.append(line_text[:max_chars_raw])
+        if not selected and (
+            len(line_text) > max_chars_raw
+            or _json_encoded_len(line_text) > _MAX_RANGE_JSON_CHARS
+        ):
+            chunk = _slice_by_char_and_json_budget(line_text, max_chars_raw, _MAX_RANGE_JSON_CHARS)
+            selected.append(chunk)
             actual_end = line_no
             hit_char_cap = True
-            next_off = cur_off + max_chars_raw
+            next_off = cur_off + len(chunk)
             next_start = line_no
             next_cursor = f"v1:{version}:{line_no}:{next_off}"
             break
         selected.append(line_text)
         used_chars += add_len
+        used_json_chars += add_json_len
         actual_end = line_no
         cur_off = 0
 

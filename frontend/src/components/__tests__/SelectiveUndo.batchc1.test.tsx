@@ -188,4 +188,65 @@ describe("Batch C.1 P1-01 Selective Single-Operation Undo", () => {
     expect(getByTestId("receipt-btn-undo-op-op_file_b")).toBeTruthy();
     expect(getByTestId("receipt-btn-undo")).toBeTruthy();
   });
+
+  it("renders per-operation undo buttons for ordinary committed multi-file turns (Batch 1 P1-01)", () => {
+    const onUndo = vi.fn();
+    const receipt: OperationReceipt = {
+      operationId: "op_turn_committed",
+      turnId: "run_committed",
+      projectId: "proj_1",
+      sessionId: "sess_1",
+      status: "committed",
+      mutated: true,
+      undoable: true,
+      undoKind: "runtime",
+      undoToken: "run_committed",
+      hostSummary: "已核验 2 项修改：a.txt（create）、b.txt（create）。",
+      recoveries: [
+        {
+          kind: "undo",
+          operationId: "call_a",
+          tool: "project.create",
+          target: "a.txt",
+          undoToken: "run_committed",
+          undoable: true,
+          undone: false,
+        },
+        {
+          kind: "undo",
+          operationId: "call_b",
+          tool: "project.create",
+          target: "b.txt",
+          undoToken: "run_committed",
+          undoable: true,
+          undone: false,
+        },
+      ],
+    };
+
+    const messages: ChatMessage[] = [
+      { id: "u_ord", session_id: "sess_1", role: "user", content: "创建 a.txt 和 b.txt", created_at: "2026-12-23T00:00:00Z", tool_events: [], pick_ids: [] },
+      {
+        id: "a_ord",
+        session_id: "sess_1",
+        role: "assistant",
+        content: "已创建两个文件",
+        created_at: "2026-12-23T00:00:01Z",
+        tool_events: [],
+        pick_ids: [],
+        meta: { operationReceipt: receipt },
+      },
+    ];
+
+    const { getByTestId } = renderChatPane(messages, onUndo);
+    const btnB = getByTestId("receipt-btn-undo-op-call_b");
+    fireEvent.click(btnB);
+    expect(onUndo).toHaveBeenCalledTimes(1);
+    expect(onUndo).toHaveBeenCalledWith(receipt, {
+      scope: "operation",
+      operationId: "call_b",
+    });
+    expect(getByTestId("receipt-btn-undo-op-call_a")).toBeTruthy();
+    expect(getByTestId("receipt-btn-undo")).toBeTruthy();
+  });
 });

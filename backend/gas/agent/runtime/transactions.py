@@ -354,23 +354,41 @@ async def reconcile(agent, project, session, token):
         return out
 
 
-async def undo(agent, project, session, token, *, operation_id=None, scope=None):
+_UNSET = object()
+
+
+async def undo(agent, project, session, token, *, operation_id=_UNSET, scope=_UNSET):
     from . import editors, project as files
+
+    op_provided = operation_id is not _UNSET
+    if op_provided:
+        if not isinstance(operation_id, str) or not operation_id.strip():
+            raise ValueError("显式传入的 operationId 不能为空、null 或非字符串，已拒绝扩大为整轮撤销。")
+        target_op_id = operation_id.strip()
+    else:
+        target_op_id = None
+
+    if scope is _UNSET or scope is None:
+        norm_scope = None
+    elif isinstance(scope, str):
+        stripped_scope = scope.strip().lower()
+        if stripped_scope not in ("turn", "operation"):
+            raise ValueError(f"不支持的撤销范围：{scope!r}（仅支持 'turn' 或 'operation'）。")
+        norm_scope = stripped_scope
+    else:
+        raise ValueError("scope 必须为字符串 'turn' 或 'operation'。")
+
+    if norm_scope == "operation" and target_op_id is None:
+        raise ValueError("单步撤销（scope=operation）必须指定 operationId，已拒绝扩大为整轮撤销。")
+    if norm_scope == "turn" and op_provided:
+        raise ValueError("整轮撤销（scope=turn）不能同时指定 operationId。")
+    effective_scope = norm_scope or ("operation" if op_provided else "turn")
 
     j = agent.journal
     ctx = _bound(agent, project, session, token)
     current = ctx["context_ok"]
     undone = []
     undone_tools = []
-    target_op_id = str(operation_id or "").strip() or None
-    norm_scope = str(scope).strip().lower() if scope is not None and str(scope).strip() != "" else None
-    if norm_scope not in (None, "turn", "operation"):
-        raise ValueError(f"不支持的撤销范围：{scope}（仅支持 turn 或 operation）。")
-    if norm_scope == "operation" and target_op_id is None:
-        raise ValueError("单步撤销（scope=operation）必须指定 operationId，已拒绝扩大为整轮撤销。")
-    if norm_scope == "turn" and target_op_id is not None:
-        raise ValueError("整轮撤销（scope=turn）不能同时指定 operationId。")
-    effective_scope = norm_scope or ("operation" if target_op_id is not None else "turn")
 
     async with agent.write_lock:
         ops = j.writes(token)

@@ -506,7 +506,8 @@ class _Scene:
 
         err_msg = "; ".join(errors) or "Studio 未返回图像"
         _check(bool(raw_bytes), f"无法获取实机画面：{err_msg}")
-        camera = {"position": cam_pos, "lookAt": look_at} if (cam_pos or look_at) else None
+        requested_camera = {"position": cam_pos, "lookAt": look_at} if (cam_pos or look_at) else None
+        measured_camera = None
         record = _evidence.save_screenshot_evidence(
             Path(self.ctx["dataDir"]),
             str(self.ctx.get("projectId") or ""),
@@ -515,7 +516,8 @@ class _Scene:
             raw_bytes,
             studio_id=self.sid,
             label=label,
-            camera=camera,
+            camera=measured_camera,
+            requested_camera=requested_camera,
             source=source,
         )
         return dict(

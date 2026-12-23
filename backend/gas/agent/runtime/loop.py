@@ -25,6 +25,49 @@ SYSTEM = """你是 GameCraft 后台游戏开发 Agent。每次只输出一个原
 """
 
 
+_PRESERVED_SUMMARY_KEYS = (
+    "nextCursor",
+    "eof",
+    "truncated",
+    "charOffset",
+    "version",
+    "path",
+    "section",
+    "sections",
+    "cursor",
+    "errorCode",
+    "startLine",
+    "endLine",
+    "totalLines",
+    "returnedLines",
+    "totalChars",
+    "lineLength",
+    "skillId",
+    "evidenceId",
+    "comparable",
+    "comparabilityReason",
+    "visualStatus",
+    "visualAttachedForNextTurn",
+    "visualChannelLimitation",
+    "base64OmittedFromText",
+)
+
+
+def _visual_state(ctx: dict) -> dict:
+    vs = ctx.get("visualState")
+    if not isinstance(vs, dict):
+        vs = {
+            "imageCaptured": False,
+            "imagePrepared": False,
+            "imageSubmitted": False,
+            "imageResponseReceived": False,
+            "visualReviewed": False,
+            "resultVisible": None,
+        }
+        ctx["visualState"] = vs
+    return vs
+
+
 def summarize(r):
     result = {k: v for k, v in r.items() if k not in ("undoToken", "before", "after", "_visualAttachment")}
     if isinstance(result.get("data"), dict) and "base64" in result["data"]:
@@ -33,7 +76,22 @@ def summarize(r):
         data_copy["base64OmittedFromText"] = True
         result["data"] = data_copy
     if len(encode(result)) > 36000:
-        return dict(ok=r.get("ok"), summary=r.get("summary"), truncated=True, excerpt=encode(result)[:20000])
+        preserved: dict = {}
+        for k in _PRESERVED_SUMMARY_KEYS:
+            if k in result and result[k] is not None:
+                preserved[k] = result[k]
+        data_obj = result.get("data")
+        if isinstance(data_obj, dict):
+            preserved_data = {k: data_obj[k] for k in _PRESERVED_SUMMARY_KEYS if k in data_obj and data_obj[k] is not None}
+            if preserved_data:
+                preserved["data"] = preserved_data
+        return dict(
+            ok=r.get("ok"),
+            summary=r.get("summary"),
+            truncated=True,
+            **preserved,
+            excerpt=encode(result)[:20000],
+        )
     return result
 
 
@@ -105,9 +163,11 @@ def _client_supports_images(client) -> bool:
 
 async def decide(client, prompt, acc, ctx, agent):
     attempt = uid("attempt")
+    vs = _visual_state(ctx)
     pending_visuals = list(ctx.pop("_pendingVisualAttachments", None) or ())
     base_images = list(ctx.get("images", ()) or ())
     attached_visuals: list[dict] = []
+    ctx["_lastVisualAttemptImages"] = []
     if pending_visuals:
         if _client_supports_images(client):
             for vis in pending_visuals:
@@ -124,14 +184,21 @@ async def decide(client, prompt, acc, ctx, agent):
                         }
                     )
             if attached_visuals:
-                ctx.setdefault("providerReceivedImages", []).extend(attached_visuals)
-                agent.journal.event(ctx["runId"], "model.visual_input", {"attempt": attempt, "images": attached_visuals})
+                vs["imagePrepared"] = True
+                vs["imageSubmitted"] = True
+                agent.journal.event(ctx["runId"], "model.visual_submitted", {"attempt": attempt, "images": attached_visuals})
         else:
             ctx["visualInputUnsupported"] = True
+            ctx["visualUnsupportedCode"] = "VISION_UNAVAILABLE"
             agent.journal.event(
                 ctx["runId"],
                 "model.visual_unsupported",
-                {"attempt": attempt, "reason": "provider_does_not_support_images", "count": len(pending_visuals)},
+                {
+                    "attempt": attempt,
+                    "code": "VISION_UNAVAILABLE",
+                    "reason": "provider_does_not_support_images",
+                    "count": len(pending_visuals),
+                },
             )
     agent.journal.event(ctx["runId"], "model.request", {"attempt": attempt, **asdict(client.binding)})
     start = time.monotonic()
@@ -145,6 +212,11 @@ async def decide(client, prompt, acc, ctx, agent):
             acc.add_usage(None, responded=False, attempt_id=attempt)
         agent.journal.event(ctx["runId"], "model.failed", {"attempt": attempt, "reason": type(exc).__name__})
         raise
+    if attached_visuals:
+        vs["imageResponseReceived"] = True
+        ctx.setdefault("providerReceivedImages", []).extend(attached_visuals)
+        ctx["_lastVisualAttemptImages"] = list(attached_visuals)
+        agent.journal.event(ctx["runId"], "model.visual_input", {"attempt": attempt, "images": attached_visuals})
     if client.binding.provider.startswith("cli_"):
         acc.add_cli_result(result)
     else:
@@ -376,16 +448,20 @@ async def run(agent, req):
             async with asyncio.timeout(max(0, 420 - (time.monotonic() - start))):
                 raw = await decide(client, encode(base), acc, ctx, agent)
             if agent.steer_broker.has_pending(sid):
+                ctx.pop("_lastVisualAttemptImages", None)
                 continue
             try:
                 d = Decision.parse(raw)
             except (ValueError, TypeError):
+                ctx.pop("_lastVisualAttemptImages", None)
                 invalid += 1
                 if invalid >= 2:
                     raise ValueError("模型未返回有效的工具请求或答复，已停止。")
                 results.append({"ok": False, "summary": "格式无效。只能回复一个含 kind 的 JSON，不加说明。"})
                 continue
             valid += 1
+            if ctx.pop("_lastVisualAttemptImages", None):
+                _visual_state(ctx)["visualReviewed"] = True
             if d.goals:
                 old_goals = list(active_task.get("goals") or []) if isinstance(active_task, dict) else []
                 old_targets = {
@@ -609,6 +685,9 @@ async def run(agent, req):
             if d.tool.startswith(("stage.", "model.")) and r.get("ok"):
                 base.pop("preview", None)
             if r.get("ok") and d.tool in ("evidence.read", "scene.capture"):
+                vs = _visual_state(ctx)
+                if d.tool == "scene.capture":
+                    vs["imageCaptured"] = True
                 vis_att = r.get("_visualAttachment")
                 if vis_att is None and d.tool == "scene.capture":
                     cap_data = r.get("data") if isinstance(r.get("data"), dict) else {}
@@ -626,6 +705,7 @@ async def run(agent, req):
                     ev_root = (Path(ctx["dataDir"]) / "evidence").resolve()
                     if vp.is_file() and vp.is_relative_to(ev_root) and vp.stat().st_size <= 10 * 1024 * 1024:
                         if _client_supports_images(client):
+                            vs["imagePrepared"] = True
                             queue = ctx.setdefault("_pendingVisualAttachments", [])
                             sha = vis_att.get("sha256") or ""
                             if not sha or not any(q.get("sha256") == sha for q in queue):
@@ -636,9 +716,11 @@ async def run(agent, req):
                                 r["data"]["visualAttachedForNextTurn"] = True
                         else:
                             ctx["visualInputUnsupported"] = True
+                            ctx["visualUnsupportedCode"] = "VISION_UNAVAILABLE"
                             if isinstance(r.get("data"), dict):
                                 r["data"]["visualAttachedForNextTurn"] = False
-                                r["data"]["visualChannelLimitation"] = "当前模型通道不支持图像输入，仅返回元数据摘要，未向模型发送像素图像。"
+                                r["data"]["visualStatus"] = "VISION_UNAVAILABLE"
+                                r["data"]["visualChannelLimitation"] = "当前模型通道不支持图像输入（VISION_UNAVAILABLE），仅返回元数据摘要，未向模型发送像素图像。"
             results.append(dict(tool=d.tool, **summarize(r)))
             if len(results) > 8:
                 results.pop(0)

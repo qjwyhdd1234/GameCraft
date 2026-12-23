@@ -14,8 +14,9 @@ from typing import Any
 SCHEMAS: dict[str, str] = {
     "evidence.read": (
         '{"evidenceId?":"ev_...","runId?":"run_...","kind?":"list|screenshot|receipt|events|report",'
-        '"limit?":20,"includeBase64?":false} read screenshots, operation receipts, or event logs '
-        "scoped to the current project and session."
+        '"limit?":20,"mode?":"full|summary","rebind?":false,"attachImage?":false,"visual?":false,"includeBase64?":false} '
+        "read screenshots, operation receipts, or event logs scoped to the current project and session "
+        "(use mode='summary' or rebind=true for cross-session evidence; attachImage=true attaches screenshot for visual review)."
     ),
     "evidence.compare": (
         '{"beforeEvidenceId":"ev_...","afterEvidenceId":"ev_..."} compare two saved evidence records '
@@ -33,15 +34,68 @@ def _evidence_dir(data_dir: Path, project_id: str) -> Path:
     return Path(data_dir).resolve() / "evidence" / safe_pid
 
 
+def _jpeg_dimensions(raw: bytes) -> tuple[int | None, int | None]:
+    pos = 2
+    n = len(raw)
+    while pos + 1 < n:
+        while pos < n and raw[pos] != 0xFF:
+            pos += 1
+        while pos < n and raw[pos] == 0xFF:
+            pos += 1
+        if pos >= n:
+            break
+        marker = raw[pos]
+        pos += 1
+        if marker in (0xD8, 0x01) or (0xD0 <= marker <= 0xD7):
+            continue
+        if marker in (0xD9, 0xDA):
+            break
+        if pos + 2 > n:
+            break
+        seg_len = int.from_bytes(raw[pos : pos + 2], "big")
+        if seg_len < 2 or pos + seg_len > n:
+            break
+        if marker in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
+            if seg_len >= 7 and pos + 7 <= n:
+                h = int.from_bytes(raw[pos + 3 : pos + 5], "big")
+                w = int.from_bytes(raw[pos + 5 : pos + 7], "big")
+                return (w if w > 0 else None), (h if h > 0 else None)
+            break
+        pos += seg_len
+    return None, None
+
+
+def _webp_dimensions(raw: bytes) -> tuple[int | None, int | None]:
+    if len(raw) < 30:
+        return None, None
+    chunk = raw[12:16]
+    if chunk == b"VP8 " and len(raw) >= 30 and raw[23:26] == b"\x9d\x01\x2a":
+        w = int.from_bytes(raw[26:28], "little") & 0x3FFF
+        h = int.from_bytes(raw[28:30], "little") & 0x3FFF
+        return (w if w > 0 else None), (h if h > 0 else None)
+    if chunk == b"VP8L" and len(raw) >= 25 and raw[20] == 0x2F:
+        bits = int.from_bytes(raw[21:25], "little")
+        w = (bits & 0x3FFF) + 1
+        h = ((bits >> 14) & 0x3FFF) + 1
+        return w, h
+    if chunk == b"VP8X" and len(raw) >= 30:
+        w = int.from_bytes(raw[24:27], "little") + 1
+        h = int.from_bytes(raw[27:30], "little") + 1
+        return w, h
+    return None, None
+
+
 def _image_dimensions(raw: bytes) -> tuple[int | None, int | None, str]:
     if len(raw) >= 24 and raw[:8] == b"\x89PNG\r\n\x1a\n":
         w = int.from_bytes(raw[16:20], "big")
         h = int.from_bytes(raw[20:24], "big")
-        return w, h, "image/png"
+        return (w if w > 0 else None), (h if h > 0 else None), "image/png"
     if len(raw) >= 2 and raw[:2] == b"\xff\xd8":
-        return None, None, "image/jpeg"
+        w, h = _jpeg_dimensions(raw)
+        return w, h, "image/jpeg"
     if len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
-        return None, None, "image/webp"
+        w, h = _webp_dimensions(raw)
+        return w, h, "image/webp"
     return None, None, "application/octet-stream"
 
 
@@ -55,6 +109,7 @@ def save_screenshot_evidence(
     studio_id: str = "",
     label: str = "",
     camera: dict[str, Any] | None = None,
+    requested_camera: dict[str, Any] | None = None,
     source: str = "studio_bridge",
 ) -> dict[str, Any]:
     """Persist a captured screenshot under dataDir/evidence/<projectId> and return its metadata."""
@@ -68,6 +123,13 @@ def save_screenshot_evidence(
     img_path = ev_dir / f"{ev_id}{ext}"
     meta_path = ev_dir / f"{ev_id}.json"
     img_path.write_bytes(raw_bytes)
+    measured_camera = (
+        camera
+        if isinstance(camera, dict)
+        and isinstance(camera.get("position"), list)
+        and isinstance(camera.get("lookAt"), list)
+        else None
+    )
     record: dict[str, Any] = {
         "evidenceId": ev_id,
         "kind": "screenshot",
@@ -82,7 +144,9 @@ def save_screenshot_evidence(
         "bytes": len(raw_bytes),
         "width": w,
         "height": h,
-        "camera": camera if isinstance(camera, dict) else None,
+        "camera": measured_camera,
+        "requestedCamera": requested_camera if isinstance(requested_camera, dict) else None,
+        "alignment": "camera_aligned" if measured_camera else "image_only",
         "capturedAt": time.time(),
     }
     meta_path.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -177,7 +241,12 @@ async def invoke(agent: Any, name: str, args: dict[str, Any], ctx: dict[str, Any
         changed = before_sha != after_sha
         bw, bh = before_rec.get("width"), before_rec.get("height")
         aw, ah = after_rec.get("width"), after_rec.get("height")
-        same_dims = (bw == aw) and (bh == ah)
+        if not (isinstance(bw, int) and bw > 0 and isinstance(bh, int) and bh > 0):
+            bw, bh, _ = _image_dimensions(before_bytes)
+        if not (isinstance(aw, int) and aw > 0 and isinstance(ah, int) and ah > 0):
+            aw, ah, _ = _image_dimensions(after_bytes)
+        dims_known = all(isinstance(v, int) and v > 0 for v in (bw, bh, aw, ah))
+        same_dims = bool(dims_known and bw == aw and bh == ah)
         bt, at = before_rec.get("capturedAt"), after_rec.get("capturedAt")
         time_delta = round(float(at) - float(bt), 3) if isinstance(bt, (int, float)) and isinstance(at, (int, float)) else None
 
@@ -202,7 +271,9 @@ async def invoke(agent: Any, name: str, args: dict[str, Any], ctx: dict[str, Any
             camera_match = False
             comp_reason = "camera_metadata_missing"
         comparable = bool(camera_match and same_dims)
-        if camera_match and not same_dims:
+        if camera_match and not dims_known:
+            comp_reason = "dimensions_unknown"
+        elif camera_match and not same_dims:
             comp_reason = "dimensions_mismatch"
 
         comp_note = "视角可比" if comparable else f"不可直接对比（{comp_reason}）"

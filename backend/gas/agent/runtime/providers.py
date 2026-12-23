@@ -70,6 +70,11 @@ class Provider:
         self.binding = Binding(provider, model.strip(), effort)
 
     def supports_images(self) -> bool:
+        provider_low = (self.binding.provider or "").lower()
+        # Isolated CLI planning mode (editor_only=True) only permits image attachments on cli_codex.
+        # cli_agy and other non-codex CLIs reject attachments in run_local_cli_turn and must report False honestly.
+        if provider_low.startswith("cli_") and provider_low != "cli_codex":
+            return False
         for source in (self.channel, self.engine):
             if not isinstance(source, dict):
                 continue
@@ -79,7 +84,6 @@ class Provider:
                     if flag is not None:
                         return flag
         model_low = (self.binding.model or "").lower()
-        provider_low = (self.binding.provider or "").lower()
         if any(marker in model_low or marker in provider_low for marker in _NON_VISION_MARKERS):
             return False
         return True

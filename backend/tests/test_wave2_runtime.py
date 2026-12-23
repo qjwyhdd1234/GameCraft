@@ -282,11 +282,21 @@ class Wave2RuntimeTests(unittest.TestCase):
         self.assertEqual(m_mod._select_ordered_keys(bucket, ["sk-only-one"], exclude_cooled=True), [])
 
     def test_p2_03_git_init_unaffected_after_macos_test(self) -> None:
+        import os
         from tests.test_macos_packaging import TestMacOSPackaging
+
+        before_git_keys = {k: v for k, v in os.environ.items() if k.startswith("GIT_CONFIG_")}
         t = TestMacOSPackaging("test_config_darwin_app_data_dir")
         t.test_config_darwin_app_data_dir()
+        after_git_keys = {k: v for k, v in os.environ.items() if k.startswith("GIT_CONFIG_")}
+        self.assertEqual(
+            after_git_keys,
+            before_git_keys,
+            "test_config_darwin_app_data_dir must not leak GIT_CONFIG_* env vars",
+        )
+        clean_env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_CONFIG_")}
         with tempfile.TemporaryDirectory() as td:
-            r = subprocess.run(["git", "init"], cwd=td, capture_output=True, text=True)
+            r = subprocess.run(["git", "init"], cwd=td, env=clean_env, capture_output=True, text=True)
             self.assertEqual(r.returncode, 0, r.stderr)
 
 

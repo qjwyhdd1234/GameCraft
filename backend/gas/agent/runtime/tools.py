@@ -142,9 +142,21 @@ def catalog(ctx: dict[str, Any], *, include_unavailable: bool = False) -> list[d
             )
 
     builtin_reads = (
-        ("skills.search", "{query:string, cluster?:string, limit?:number} search expert knowledge", knowledge),
-        ("skills.read", "{id:string, section?:string, cursor?:string, maxChars?:number} read expert knowledge with pagination", knowledge),
-        ("tools.describe", "{name?:string, names?:string[], includeUnavailable?:boolean} inspect current runtime tool catalog", describe_tools),
+        (
+            "skills.search",
+            "{query:string, cluster?:string, limit?:number, include?:'none'|'first', sections?:string[], maxChars?:number} search expert knowledge (opt-in include='first' also loads top skill content)",
+            knowledge,
+        ),
+        (
+            "skills.read",
+            "{id:string, section?:string, sections?:string[], cursor?:string, maxChars?:number} read expert knowledge (single section or multi-section array) with pagination",
+            knowledge,
+        ),
+        (
+            "tools.describe",
+            "{name?:string, names?:string[], includeUnavailable?:boolean} inspect current runtime tool catalog",
+            describe_tools,
+        ),
     )
     for name, desc, handler in builtin_reads:
         entries.append(
@@ -256,10 +268,14 @@ async def describe_tools(agent, name, args, ctx):
 async def knowledge(agent, name, args, ctx):
     raw_args = args if isinstance(args, dict) else {}
     if name == "skills.search":
-        allowed_search = {"query", "cluster", "limit"}
+        allowed_search = {"query", "cluster", "limit", "include", "sections", "maxChars"}
         unknown = sorted(set(raw_args) - allowed_search)
         if unknown:
             err = f"Unsupported arguments for skills.search: {unknown}"
+            return {"ok": False, "verified": False, "mutated": False, "error": err, "data": {}, "summary": err}
+        include = str(raw_args.get("include") or "none").strip().lower()
+        if include not in ("none", "first"):
+            err = f"Unsupported include mode for skills.search: {include} (expected 'none' or 'first')"
             return {"ok": False, "verified": False, "mutated": False, "error": err, "data": {}, "summary": err}
         query = str(raw_args.get("query") or "")
         cluster = str(raw_args.get("cluster") or "")
@@ -268,7 +284,28 @@ async def knowledge(agent, name, args, ctx):
         if not data.get("ok", True):
             err = str(data.get("error") or "Skill 搜索失败")
             return {"ok": False, "verified": False, "mutated": False, "error": err, "data": data, "summary": err}
-        return {"ok": True, "verified": True, "mutated": False, "data": data, "summary": f"已搜索到 {data.get('total', 0)} 条相关知识"}
+        summary = f"已搜索到 {data.get('total', 0)} 条相关知识"
+        if include == "first" and isinstance(data.get("results"), list) and data["results"]:
+            top_id = str((data["results"][0] or {}).get("id") or "").strip()
+            if top_id:
+                raw_max = raw_args.get("maxChars")
+                try:
+                    max_chars = max(200, min(14000, int(raw_max))) if raw_max is not None else 3000
+                except (TypeError, ValueError):
+                    max_chars = 3000
+                sections = raw_args.get("sections") if "sections" in raw_args else None
+                first_data = load_skill_section(
+                    top_id,
+                    section="full",
+                    sections=sections,
+                    max_chars=max_chars,
+                )
+                if not first_data.get("ok", False):
+                    err = str(first_data.get("error") or f"Skill load failed: {top_id}")
+                    return {"ok": False, "verified": False, "mutated": False, "error": err, "data": data, "summary": err}
+                data = dict(data, firstSkillContent=first_data)
+                summary += f"，并已附带首条知识 {top_id} 正文"
+        return {"ok": True, "verified": True, "mutated": False, "data": data, "summary": summary}
 
     allowed_read = {"id", "section", "sections", "cursor", "maxChars"}
     unknown = sorted(set(raw_args) - allowed_read)

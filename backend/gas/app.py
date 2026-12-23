@@ -2788,17 +2788,33 @@ def create_app(
 
     @app.post("/api/agent/undo")
     async def runtime_undo(payload: dict[str, Any]):
+        from .agent.runtime.transactions import _UNSET
         try:
-            op_id = payload.get("operationId") if "operationId" in payload else payload.get("operation_id")
+            if not isinstance(payload, dict):
+                return {"ok": False, "error": "无效请求体"}
+            has_camel = "operationId" in payload
+            has_snake = "operation_id" in payload
+            if has_camel and has_snake and payload["operationId"] != payload["operation_id"]:
+                return {"ok": False, "error": "operationId 与 operation_id 参数冲突，未执行撤销。"}
+            kwargs: dict[str, Any] = {}
+            if has_camel:
+                kwargs["operation_id"] = payload["operationId"]
+            elif has_snake:
+                kwargs["operation_id"] = payload["operation_id"]
+            else:
+                kwargs["operation_id"] = _UNSET
+            if "scope" in payload:
+                kwargs["scope"] = payload["scope"]
+            else:
+                kwargs["scope"] = _UNSET
             return await _require_orchestrator().undo_turn(
                 payload.get("projectId"),
                 payload.get("sessionId"),
                 payload.get("undoToken"),
-                operation_id=op_id,
-                scope=payload.get("scope"),
+                **kwargs,
             )
-        except (ValueError,RuntimeError) as error:
-            return {"ok":False,"error":str(error)}
+        except (ValueError, RuntimeError) as error:
+            return {"ok": False, "error": str(error)}
 
     @app.post("/api/agent/runs/{run_id}/reconcile")
     async def reconcile_run(run_id: str, payload: dict[str, Any]):
@@ -6246,6 +6262,8 @@ def create_app(
 
     @app.post("/api/viewport-stream/snapshot-freeze")
     async def api_viewport_stream_snapshot_freeze(payload: dict[str, Any] | None = None):
+        from .agent.runtime.evidence import _image_dimensions
+
         body = payload or {}
         proj = cfg_store.get_project(body.get("projectId") or body.get("project_id"))
         pid = str(proj["id"])
@@ -6253,26 +6271,54 @@ def create_app(
         if not got:
             raise HTTPException(status_code=400, detail="实时视口流尚未捕获到有效画面")
         jpg_bytes, fw, fh = got
+        if not isinstance(jpg_bytes, (bytes, bytearray)) or len(jpg_bytes) < 4 or bytes(jpg_bytes[:2]) != b"\xff\xd8":
+            raise HTTPException(status_code=400, detail="实时视口流画面不是有效的 JPEG 图像")
+        parsed_w, parsed_h, _mime = _image_dimensions(bytes(jpg_bytes))
+        real_w = parsed_w if isinstance(parsed_w, int) and parsed_w > 0 else (int(fw) if isinstance(fw, int) and fw > 0 else None)
+        real_h = parsed_h if isinstance(parsed_h, int) and parsed_h > 0 else (int(fh) if isinstance(fh, int) and fh > 0 else None)
+        if not real_w or not real_h:
+            raise HTTPException(status_code=400, detail="无法解析实时视口流图像尺寸")
         snap_id = f"snap_{uuid.uuid4().hex[:10]}"
         out_dir = SNAPSHOTS_DIR / pid
         out_dir.mkdir(parents=True, exist_ok=True)
+        tmp_path = out_dir / f".{snap_id}.tmp.jpg"
         out_path = out_dir / f"{snap_id}.jpg"
-        out_path.write_bytes(jpg_bytes)
+        st = viewport_stream.status()
+        af = st.get("activeFocus") or {}
         title = str(body.get("title") or "").strip()
         if not title:
-            st = viewport_stream.status()
-            af = st.get("activeFocus") or {}
             title = f"实时定格 · {af['name']}" if af.get("name") else "实时 3D 视口定格"
-        snap = store_db.create_snapshot(
-            project_id=pid,
-            title=title,
-            source="roblox_studio",
-            image_path=str(out_path),
-            width=fw,
-            height=fh,
-            metadata={"liveFreeze": True, "activeFocus": viewport_stream.status().get("activeFocus")},
-            snapshot_id=snap_id,
+        raw_cam = st.get("camera")
+        camera = (
+            raw_cam
+            if isinstance(raw_cam, dict)
+            and isinstance(raw_cam.get("position"), list)
+            and isinstance(raw_cam.get("lookAt"), list)
+            else None
         )
+        meta: dict[str, Any] = {
+            "liveFreeze": True,
+            "imageWidth": real_w,
+            "imageHeight": real_h,
+            "activeFocus": af or None,
+            "camera": camera,
+            "alignment": "camera_aligned" if camera else "image_only",
+        }
+        try:
+            tmp_path.write_bytes(bytes(jpg_bytes))
+            os.replace(tmp_path, out_path)
+            snap = store_db.create_snapshot(
+                project_id=pid,
+                title=title,
+                source="roblox_studio",
+                image_path=str(out_path),
+                meta=meta,
+                snapshot_id=snap_id,
+            )
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+            out_path.unlink(missing_ok=True)
+            raise
         snap["imageUrl"] = f"/api/snapshots/{snap['id']}/image"
         await _broadcast_event({"type": "snapshot_created", "projectId": pid, "snapshot": snap})
         return {"ok": True, "snapshot": snap}

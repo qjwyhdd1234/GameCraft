@@ -345,13 +345,44 @@ def finish(
         reason=summary["reason"],
         createdAt=datetime.now(timezone.utc).isoformat(),
     )
+    undoable_writes = [
+        w
+        for w in verified_writes
+        if w.get("undoToken") and w.get("id") and not ctx.get("worker") and not unknown
+    ]
+    undo_recoveries = [
+        {
+            "kind": "undo",
+            "operationId": str(w.get("id")),
+            "tool": w.get("tool"),
+            "target": w.get("target"),
+            "effect": w.get("effect"),
+            "undoToken": rid,
+            "undoable": True,
+            "undone": False,
+        }
+        for w in undoable_writes
+    ]
+    if undo_recoveries:
+        receipt["recoveries"] = list(undo_recoveries)
+
     targets = sorted({op["tool"].split(".")[0] for op in writes})
     provider_images = list(ctx.get("providerReceivedImages") or ())
+    raw_vs = ctx.get("visualState") if isinstance(ctx.get("visualState"), dict) else {}
+    visual_state = {
+        "imageCaptured": bool(raw_vs.get("imageCaptured", False)),
+        "imagePrepared": bool(raw_vs.get("imagePrepared", False)),
+        "imageSubmitted": bool(raw_vs.get("imageSubmitted", False)),
+        "imageResponseReceived": bool(raw_vs.get("imageResponseReceived", False)),
+        "visualReviewed": bool(raw_vs.get("visualReviewed", False)),
+        "resultVisible": ctx.get("canvasVisible", raw_vs.get("resultVisible", None)),
+    }
     gate = dict(
         passed=summary["gatePassed"],
         required=summary["gateRequired"],
         deliveryTargets=targets,
-        visualReviewed=bool(provider_images),
+        visualReviewed=visual_state["visualReviewed"],
+        visualState=visual_state,
         verifiedOperations=[op["id"] for op in writes if op["state"] == "verified"],
         unresolvedFailures=[f.get("target") or f.get("tool") for f in failures_list],
         goalCoverage=summary["goalCoverage"],
@@ -370,6 +401,7 @@ def finish(
         verifiedTargets=summary["verifiedTargets"],
         undoable=undoable,
         gate=gate,
+        visualState=visual_state,
         route={"lane": "agent_runtime", "domain": "agent_runtime"},
         changesRecorded=changed,
         mutated=changed,
@@ -380,6 +412,7 @@ def finish(
         pendingApproval=approval_payload,
         **({"providerReceivedImages": provider_images} if provider_images else {}),
         **({"visualInputUnsupported": True} if ctx.get("visualInputUnsupported") else {}),
+        **({"visualStatus": ctx["visualUnsupportedCode"]} if ctx.get("visualUnsupportedCode") else {}),
         **({"error": system_error_text} if (not ok and system_error_text) else {}),
     )
     artifact = {}
@@ -431,11 +464,6 @@ def finish(
             **({"modelId": placed.get("modelId"), "placement": placed.get("placement")} if placed else {}),
         )
         if is_saved_unbound:
-            undoable_writes = [
-                w
-                for w in verified_writes
-                if w.get("undoToken") and not ctx.get("worker") and not unknown
-            ]
             recoveries = [
                 {
                     "kind": "open_draft",
@@ -443,19 +471,9 @@ def finish(
                     "draftId": saved["draftId"],
                     "draftVersionId": saved["versionId"],
                     "label": "重新打开已保存草稿",
-                }
+                },
+                *undo_recoveries,
             ]
-            for w in undoable_writes:
-                recoveries.append(
-                    {
-                        "kind": "undo",
-                        "operationId": w.get("id"),
-                        "tool": w.get("tool"),
-                        "target": w.get("target"),
-                        "undoToken": rid,
-                        "undoable": True,
-                    }
-                )
             receipt["recoveries"] = recoveries
             if undoable_writes:
                 receipt["undoable"] = True
@@ -569,14 +587,15 @@ def finish(
     agent.journal.finish(rid, status, result)
     try:
         agent.usage_ledger.record_turn(metrics, session_id=sid, tool_calls=len(events))
+        diag_msg = assistant_msg or system_msg or {}
         record_turn_diagnostic(
             session_id=sid,
             project_id=pid,
-            message_id=(assistant_msg or system_msg)["id"],
-            user_text=user_msg["content"],
-            provider=metrics["provider"],
-            model=metrics["model"],
-            mode=ctx["mode"],
+            message_id=str(diag_msg.get("id") or ""),
+            user_text=str((user_msg or {}).get("content") or ""),
+            provider=str(metrics.get("provider") or ctx.get("provider") or ""),
+            model=str(metrics.get("model") or ctx.get("model") or ""),
+            mode=str(ctx.get("mode") or ""),
             lane="agent_runtime",
             status="ok" if ok else status,
             metrics=metrics,
