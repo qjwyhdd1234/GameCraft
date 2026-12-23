@@ -22,6 +22,7 @@ SYSTEM = """你是 GameCraft 后台游戏开发 Agent。每次只输出一个原
 若当前工具或权限无法完成用户请求，请用 finish 并设 outcome:"cannot_complete" 如实说明原因。
 若单步写操作回读成功即可满足用户全部请求，可在 call 顶层加 "final":true，并可附带面向用户的简短 "message"；还有后续步骤、有未解决失败或目标清单未全部完成时不要加。读取操作不能加 final。
 每次依据本轮 results 与 task 进度决定下一步，已完成且核验的操作不要重复。工具返回 verified 代表该步已回读。不要虚构完成、预览、截图、保存或试玩。不要输出工具清单之外的工具。
+若本轮收到了截图图像，必须通过可选字段 visualAssessment 显式声明审阅结论：{"evidenceId":"对应截图ID","status":"reviewed|unseen|unknown","visibility":"full|partial|none|unknown","observations?":["简短观察"]}。
 """
 
 
@@ -50,6 +51,10 @@ _PRESERVED_SUMMARY_KEYS = (
     "visualAttachedForNextTurn",
     "visualChannelLimitation",
     "base64OmittedFromText",
+    "failedItems",
+    "failedSections",
+    "items",
+    "status",
 )
 
 
@@ -474,6 +479,7 @@ async def run(agent, req):
             if active_task:
                 base["task"] = _task_prompt_view(active_task)
             step_start_hl_ver = cur_hl_ver
+            ctx["expectedHighlightVersion"] = step_start_hl_ver
             await status(f"{binding.model} · 第 {step} 次决策 · 正在等待模型")
             async with asyncio.timeout(max(0, 420 - (time.monotonic() - start))):
                 raw = await decide(client, encode(base), acc, ctx, agent)
@@ -491,29 +497,36 @@ async def run(agent, req):
                 results.append({"ok": False, "summary": "格式无效。只能回复一个含 kind 的 JSON，不加说明。"})
                 continue
             valid += 1
-            if ctx.pop("_lastVisualAttemptImages", None):
+            submitted_visuals = ctx.pop("_lastVisualAttemptImages", None)
+            if submitted_visuals:
                 vs = _visual_state(ctx)
                 vs["imageResponseReceived"] = True
+                submitted_ids = {
+                    str(img.get("evidenceId") or "").strip()
+                    for img in (submitted_visuals if isinstance(submitted_visuals, list) else [])
+                    if isinstance(img, dict) and img.get("evidenceId")
+                }
                 va = getattr(d, "visualAssessment", None)
                 if isinstance(va, dict):
                     vs["visualAssessment"] = dict(va)
+                    va_eid = str(va.get("evidenceId") or "").strip()
                     va_status = va.get("status")
                     va_vis = va.get("visibility")
-                    if va_status == "unseen" or va_vis == "none":
+                    if submitted_ids and va_eid not in submitted_ids:
+                        vs["visualReviewed"] = False
+                        vs["reviewStatus"] = "evidence_mismatch"
+                    elif va_status == "unseen" or va_vis == "none":
                         vs["visualReviewed"] = False
                         vs["reviewStatus"] = "unseen"
-                    elif va_status == "reviewed" or va_vis in ("full", "partial"):
+                    elif va_status == "reviewed" and va_vis in ("full", "partial"):
                         vs["visualReviewed"] = True
                         vs["reviewStatus"] = "reviewed"
                     else:
                         vs["visualReviewed"] = False
                         vs["reviewStatus"] = "unknown"
-                elif d.kind == "clarify":
+                else:
                     vs["visualReviewed"] = False
-                    vs["reviewStatus"] = "unknown"
-                elif d.kind in ("finish", "call", "observe", "tools"):
-                    vs["visualReviewed"] = True
-                    vs["reviewStatus"] = "assumed_from_response"
+                    vs["reviewStatus"] = "unconfirmed"
             if d.goals:
                 old_goals = list(active_task.get("goals") or []) if isinstance(active_task, dict) else []
                 old_targets = {
@@ -592,6 +605,11 @@ async def run(agent, req):
             events.append(event)
             agent.journal.event(rid, "tool", event)
             await emit({"type": "tool_end", "id": f"{rid}_{step}", **event})
+            if r.get("status") == "stale_target":
+                results.append(dict(tool=d.tool, **summarize(r)))
+                if len(results) > 8:
+                    results.pop(0)
+                continue
             if r.get("requiresApproval"):
                 exit_kind = "awaiting_approval"
                 pending_approval = r.get("approval")
@@ -604,7 +622,7 @@ async def run(agent, req):
                         run_id=rid,
                     )
                 break
-            if r.get("status") in ("unknown", "partial"):
+            if r.get("status") == "unknown" or (r.get("status") == "partial" and d.tool not in tools.READS):
                 exit_kind = "error" if r.get("status") == "unknown" else "partial"
                 error_reason = summary
                 reply = summary

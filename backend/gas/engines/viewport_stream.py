@@ -870,6 +870,17 @@ class ViewportStreamManager:
         self._frame_ts = 0.0
         self._frame_width = 0
         self._frame_height = 0
+        self._local_highlight = None
+        self._active_focus = {}
+        self._last_candidates = []
+        self._highlight_version += 1
+        self._last_highlight_event = {
+            "action": "clear",
+            "reason": "generation_bump",
+            "highlightVersion": self._highlight_version,
+            "highlight": None,
+            "updatedAt": time.time(),
+        }
         return self._generation
 
     def _snapshot_copy(self, rec: dict[str, Any]) -> dict[str, Any]:
@@ -883,6 +894,7 @@ class ViewportStreamManager:
             "originalSizePx": list(rec["originalSizePx"]),
             "cropRectPx": list(rec["cropRectPx"]),
             "capturedAt": rec["capturedAt"],
+            "cameraCapturedAt": rec.get("cameraCapturedAt"),
             "backend": rec["backend"],
             "camera": dict(cam) if isinstance(cam, dict) else None,
             "alignment": str(rec.get("alignment") or ("camera_aligned" if isinstance(cam, dict) else "image_only")),
@@ -1223,7 +1235,7 @@ class ViewportStreamManager:
             cam_fresh = (
                 isinstance(self._latest_camera, dict)
                 and self._latest_camera_ts > 0.0
-                and (time.monotonic() - self._latest_camera_ts) <= 0.75
+                and (time.monotonic() - self._latest_camera_ts) <= 0.35
             )
             cam_snap = dict(self._latest_camera) if cam_fresh else None
             rec = {
@@ -1235,6 +1247,7 @@ class ViewportStreamManager:
                 "originalSizePx": [fw, fh],
                 "cropRectPx": [x1, y1, x2 - x1, y2 - y1],
                 "capturedAt": captured_wall,
+                "cameraCapturedAt": self._latest_camera_ts if cam_fresh else None,
                 "backend": self._backend,
                 "camera": cam_snap,
                 "alignment": "camera_aligned" if cam_snap is not None else "image_only",
@@ -2212,6 +2225,16 @@ local cam = workspace.CurrentCamera
 local camPos = cam and cam.CFrame.Position or Vector3.new(0, 0, 0)
 local items = {}
 local count = 0
+local function _gcId(obj)
+    if not obj then return "" end
+    local okG, g = pcall(function() return obj:GetAttribute("GameCraftObjectId") end)
+    if okG and type(g) == "string" and #g > 0 then return g end
+    local okAttr, attr = pcall(function() return obj:GetAttribute("gc_id") end)
+    if okAttr and type(attr) == "string" and #attr > 0 then return attr end
+    local okDbg, dbg = pcall(function() return obj:GetDebugId(32) end)
+    if okDbg and type(dbg) == "string" and #dbg > 0 then return "debug:" .. dbg end
+    return obj:GetFullName()
+end
 local function walk(parent, depth)
     if depth > 6 or count >= 450 then return end
     for _, child in ipairs(parent:GetChildren()) do
@@ -2232,6 +2255,7 @@ local function walk(parent, depth)
                 table.insert(items, {
                     name = child.Name,
                     fullName = child:GetFullName(),
+                    instanceId = _gcId(child),
                     className = child.ClassName,
                     center = {math.floor(cf.X*100)/100, math.floor(cf.Y*100)/100, math.floor(cf.Z*100)/100},
                     size = {math.floor(sz.X*100)/100, math.floor(sz.Y*100)/100, math.floor(sz.Z*100)/100},
@@ -2499,7 +2523,7 @@ return HttpService:JSONEncode({{
                 "center": data.get("center"),
                 "size": data.get("size"),
                 "candidates": [
-                    {"index": i + 1, "name": c.get("name"), "fullName": c.get("fullName")}
+                    {"index": i + 1, "name": c.get("name"), "fullName": c.get("fullName"), "instanceId": c.get("instanceId")}
                     for i, c in enumerate(all_candidates)
                 ],
             }

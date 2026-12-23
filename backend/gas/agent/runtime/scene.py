@@ -491,6 +491,7 @@ class _Scene:
         generation = args.get("generation")
         bound_frame: Json | None = None
         vs = getattr(agent, "viewport_stream", None) if agent is not None else None
+        cur_gen = getattr(vs, "_generation", None) if vs is not None else None
         if frame_id is not None:
             bound_frame = vs.get_frame(frame_id, generation=generation) if vs is not None and hasattr(vs, "get_frame") else None
             if bound_frame is None:
@@ -535,6 +536,7 @@ class _Scene:
                 ref_ok = (
                     (frame_id is None or ref_entry.get("frameId") == frame_id)
                     and (generation is None or ref_entry.get("generation") == generation)
+                    and (cur_gen is None or ref_entry.get("streamGeneration") in (None, cur_gen))
                     and (not ref_entry.get("studioId") or ref_entry.get("studioId") == self.sid)
                 )
                 if ref_ok and isinstance(ref_entry.get("primary"), dict):
@@ -546,15 +548,36 @@ class _Scene:
                 scoped_pool: list[Json] = []
                 if obs_id_arg:
                     obs_rec = observations.get(obs_id_arg)
-                    if isinstance(obs_rec, dict):
-                        obs_matches_scope = (
-                            obs_rec.get("studioId") == self.sid
-                            and obs_rec.get("sceneIdentityKey") == scene_id_key
-                            and (frame_id is None or obs_rec.get("frameId") == frame_id)
-                            and (generation is None or obs_rec.get("generation") == generation)
+                    if not isinstance(obs_rec, dict):
+                        return dict(
+                            ok=False,
+                            mutated=False,
+                            verified=False,
+                            status="rejected",
+                            errorCode="OBSERVATION_NOT_FOUND",
+                            error=f"Observation '{obs_id_arg}' not found in current context.",
+                            data={"candidate": want, "observationId": obs_id_arg, "frameId": frame_id, "generation": generation},
+                            summary=f"未找到观测记录：{obs_id_arg}（OBSERVATION_NOT_FOUND）。",
                         )
-                        if obs_matches_scope:
-                            scoped_pool.extend(_norm_cand(c) for c in (obs_rec.get("candidates") or []) if isinstance(c, dict))
+                    obs_matches_scope = (
+                        obs_rec.get("studioId") == self.sid
+                        and obs_rec.get("sceneIdentityKey") == scene_id_key
+                        and (frame_id is None or obs_rec.get("frameId") == frame_id)
+                        and (generation is None or obs_rec.get("generation") == generation)
+                        and (cur_gen is None or obs_rec.get("streamGeneration") in (None, cur_gen))
+                    )
+                    if not obs_matches_scope:
+                        return dict(
+                            ok=False,
+                            mutated=False,
+                            verified=False,
+                            status="rejected",
+                            errorCode="STALE_OBSERVATION",
+                            error=f"Observation '{obs_id_arg}' is stale or out of current scope.",
+                            data={"candidate": want, "observationId": obs_id_arg, "frameId": frame_id, "generation": generation},
+                            summary=f"观测记录 {obs_id_arg} 已过期或不属于当前上下文（STALE_OBSERVATION）。",
+                        )
+                    scoped_pool.extend(_norm_cand(c) for c in (obs_rec.get("candidates") or []) if isinstance(c, dict))
                 elif frame_id is not None:
                     scope_key = (self.sid, scene_id_key, frame_id, generation)
                     latest_obs_id = obs_index.get(scope_key)
@@ -566,23 +589,30 @@ class _Scene:
                 else:
                     # No frameId/observationId given: use only active localHighlight + latest observation for this studio/scene
                     if isinstance(active_hl, dict):
-                        scoped_pool.append(_norm_cand(active_hl))
+                        hl_gen_ok = cur_gen is None or active_hl.get("generation") in (None, cur_gen)
+                        if hl_gen_ok:
+                            scoped_pool.append(_norm_cand(active_hl))
                     latest_obs_id = self.ctx.get("_latestObservationId")
                     if latest_obs_id and isinstance(observations.get(latest_obs_id), dict):
                         obs_rec = observations[latest_obs_id]
-                        if obs_rec.get("studioId") == self.sid and obs_rec.get("sceneIdentityKey") == scene_id_key:
+                        if (
+                            obs_rec.get("studioId") == self.sid
+                            and obs_rec.get("sceneIdentityKey") == scene_id_key
+                            and (cur_gen is None or obs_rec.get("streamGeneration") in (None, cur_gen))
+                        ):
                             observation_id = latest_obs_id
                             scoped_pool.extend(_norm_cand(c) for c in (obs_rec.get("candidates") or []) if isinstance(c, dict))
 
-                # Also allow active localHighlight when its frameId/generation match or when queried by exact instanceId
-                if isinstance(active_hl, dict):
+                # Allow active localHighlight only when not querying a specific observationId and generation/scope match
+                if isinstance(active_hl, dict) and obs_id_arg is None:
                     hl_norm = _norm_cand(active_hl)
-                    hl_id = str(hl_norm.get("instanceId") or "")
+                    hl_gen_ok = cur_gen is None or active_hl.get("generation") in (None, cur_gen)
                     hl_same_scope = (
-                        (frame_id is None or active_hl.get("frameId") in (None, frame_id))
+                        hl_gen_ok
+                        and (frame_id is None or active_hl.get("frameId") in (None, frame_id))
                         and (generation is None or active_hl.get("generation") in (None, generation))
                     )
-                    if (hl_id and want == hl_id) or (hl_same_scope and hl_norm not in scoped_pool):
+                    if hl_same_scope and hl_norm not in scoped_pool:
                         scoped_pool.insert(0, hl_norm)
 
                 # Match priority: exact candidateId or exact instanceId first
@@ -684,6 +714,7 @@ class _Scene:
                     "sceneIdentityKey": scene_id_key,
                     "frameId": frame_id,
                     "generation": generation,
+                    "streamGeneration": generation if generation is not None else cur_gen,
                     "candidates": [dict(c) for c in candidates],
                     "createdAt": time.time(),
                 }
@@ -704,6 +735,7 @@ class _Scene:
                     "observationId": observation_id,
                     "frameId": frame_id,
                     "generation": generation,
+                    "streamGeneration": generation if generation is not None else cur_gen,
                     "primary": primary,
                     "candidates": candidates,
                     "createdAt": time.time(),

@@ -268,7 +268,15 @@ class Batch1ThreePlansTests(unittest.TestCase):
                         "args": {"evidenceId": ev["evidenceId"], "visual": True},
                     }
                 else:
-                    d = {"kind": "finish", "message": "已查看截图"}
+                    d = {
+                        "kind": "finish",
+                        "message": "已查看截图",
+                        "visualAssessment": {
+                            "evidenceId": ev["evidenceId"],
+                            "status": "reviewed",
+                            "visibility": "full",
+                        },
+                    }
                 return {"model": self_adapter.model, "choices": [{"message": {"content": json.dumps(d)}}]}
 
             with mock.patch.object(m_mod.OpenAICompatAdapter, "chat", new=_ok_ask):

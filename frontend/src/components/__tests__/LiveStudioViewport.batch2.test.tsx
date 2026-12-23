@@ -221,12 +221,14 @@ describe("LiveStudioViewport Batch 2 / 2.1", () => {
       instanceId: "gc_pine_v2_010",
     });
 
-    // Press Escape -> clears local highlight bar & box
+    // Press Escape -> clears local highlight bar & box and notifies backend
     await act(async () => {
       fireEvent.keyDown(window, { key: "Escape" });
     });
     expect(screen.queryByTestId("local-highlight-bar")).toBeNull();
     expect(screen.queryByTestId("local-highlight-box")).toBeNull();
+    const escMsg = JSON.parse(ws.sent[ws.sent.length - 1]);
+    expect(escMsg).toEqual({ type: "set_highlight", highlight: null });
   });
 
   it("disambiguates same-name sibling candidates by instanceId without mutating Studio selection", async () => {
@@ -298,5 +300,65 @@ describe("LiveStudioViewport Batch 2 / 2.1", () => {
     const types = ws.sent.map((s) => JSON.parse(s).type);
     expect(types).not.toContain("locate");
     expect(types).not.toContain("sync_selection");
+  });
+
+  it("clears localHighlight and emits set_highlight null when stream stops or capture is unavailable", async () => {
+    render(
+      <LiveStudioViewport
+        projectId="proj_1"
+        zenMode={false}
+        onToggleZenMode={() => {}}
+        onSnapshotFrozen={() => {}}
+        onSendPrompt={() => {}}
+        onToast={() => {}}
+      />,
+    );
+
+    const ws = MockWebSocket.instances[0];
+    await act(async () => {
+      ws.onmessage?.({
+        data: JSON.stringify({
+          type: "pick_ack",
+          ok: true,
+          selectionSynced: false,
+          frameId: 9,
+          generation: 2,
+          pick: {
+            name: "Pine_A",
+            fullName: "Workspace.Forest.Pine_A",
+            instanceId: "gc_pine_a",
+            box: { u1: 0.2, v1: 0.2, u2: 0.4, v2: 0.5 },
+          },
+        }),
+      });
+    });
+    expect(screen.getByTestId("local-highlight-bar")).toBeTruthy();
+    expect(screen.getByTestId("local-highlight-box")).toBeTruthy();
+
+    await act(async () => {
+      ws.onmessage?.({
+        data: JSON.stringify({
+          type: "status",
+          running: false,
+          backend: "macos_capture_unavailable",
+          studioFound: true,
+          studioMinimized: false,
+          windowTitle: "GameCraft-QA",
+          targetFps: 15,
+          measuredFps: 0,
+          captureMs: 0,
+          throttled: false,
+          frameWidth: 0,
+          frameHeight: 0,
+          cropMode: "auto",
+          cropRect: { x: 0, y: 0, w: 1, h: 1 },
+          turntableActive: false,
+        }),
+      });
+    });
+    expect(screen.queryByTestId("local-highlight-bar")).toBeNull();
+    expect(screen.queryByTestId("local-highlight-box")).toBeNull();
+    const clearMsg = JSON.parse(ws.sent[ws.sent.length - 1]);
+    expect(clearMsg).toEqual({ type: "set_highlight", highlight: null });
   });
 });

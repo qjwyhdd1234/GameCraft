@@ -174,7 +174,7 @@ class VoiceRealtimeTests(unittest.TestCase):
         )
         cfg = {
             "engine": {"geminiApiKeys": [api_key] if api_key else [], "proxyUrl": ""},
-            "voiceRealtime": {"engine": "fusion_auto", "liveModel": "gemini-live-duplex-1"},
+            "voiceRealtime": {"engine": "fusion_auto", "liveModel": "gemini-live-duplex-1", "useDecisionGate": False},
         }
         return VoiceRealtimeEngine(
             config_store=_FakeConfigStore(cfg),
@@ -405,11 +405,10 @@ class VoiceRealtimeTests(unittest.TestCase):
         self.assertEqual(match_wake_word("Hey GameCraft", gc_ww), ("Hey GameCraft", ""))
         self.assertEqual(match_wake_word("GameCraft，打开设置", gc_ww), ("GameCraft", "打开设置"))
         self.assertIsNone(match_wake_word("今天天气真不错啊"))
-        self.assertIsNotNone(match_sleep_word("好了"))
-        self.assertIsNotNone(match_sleep_word("退下吧"))
-        self.assertIsNotNone(match_sleep_word("拜拜"))
-        for ph in ("停下", "停一下", "stop", "Stop listening", "贾维，停下", "别说了", "打住", "cancel", "暂停"):
+        for ph in ("退下吧", "拜拜", "休眠", "待机", "退出语音", "关闭语音", "Stop listening"):
             self.assertIsNotNone(match_sleep_word(ph), ph)
+        for ph in ("好了", "停下", "停一下", "stop", "贾维，停下", "别说了", "打住", "cancel", "暂停", "不要停止"):
+            self.assertIsNone(match_sleep_word(ph), ph)
         self.assertIsNone(match_sleep_word("把这个模型修好了再保存一下"))
 
 if __name__ == "__main__":

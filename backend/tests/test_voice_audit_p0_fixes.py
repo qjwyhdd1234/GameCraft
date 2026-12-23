@@ -276,17 +276,42 @@ class TestVoiceAuditP0Fixes(unittest.TestCase):
         self.assertEqual(route["route"], "dispatch")
 
     def test_p0_2_stop_phrase_stops_active_job_instead_of_sleeping(self):
+        from gas.engines.voice_realtime import _LiveInput, match_sleep_word
+
         adapter = self._make_voice_adapter()
         adapter.status = MagicMock(return_value={"activeJobs": [{"id": "job_1"}], "pendingApprovals": []})
         adapter.call_tool = AsyncMock(return_value={"ok": True, "spokenSummary": "已停止当前后台任务，后续预览步骤已取消。"})
         rt = self._make_realtime(adapter)
+        # Batch 2.3 (P0-03/P0-04): keyword stop interceptor removed; stop words are not sleep words,
+        # and partial inputTranscription fragments never trigger sleep or close the live socket.
+        self.assertFalse(hasattr(rt, "_maybe_handle_stop_instead_of_sleep"))
+        self.assertIsNone(match_sleep_word("先停一下"))
+        self.assertIsNone(match_sleep_word("停下"))
+        self.assertIsNone(match_sleep_word("不要停止"))
+
+        ws_live = MagicMock()
+        ws_live.close = AsyncMock()
         send_ws = AsyncMock()
-        handled = asyncio.run(rt._maybe_handle_stop_instead_of_sleep("先停一下", send_ws))
-        self.assertTrue(handled)
-        adapter.call_tool.assert_awaited_once()
-        self.assertEqual(adapter.call_tool.call_args.args[0], "gamecraft_voice_steer_or_stop")
-        self.assertEqual(adapter.call_tool.call_args.args[1]["action"], "stop")
-        send_ws.assert_awaited_once()
+        turn = _LiveInput()
+        for frag in ("停下", "拜拜", "不要停止"):
+            asyncio.run(
+                rt._handle_live_upstream_payload(
+                    payload={"serverContent": {"inputTranscription": {"text": frag}}},
+                    ws_live=ws_live,
+                    send_ws=send_ws,
+                    proto="bidi",
+                    settings={},
+                    active_model="gemini-live",
+                    kidx=0,
+                    client_name="test",
+                    client_id="c1",
+                    turn=turn,
+                )
+            )
+        ws_live.close.assert_not_awaited()
+        sent_types = [call.args[0].get("type") for call in send_ws.await_args_list]
+        self.assertNotIn("sleep_triggered", sent_types)
+        self.assertEqual(turn.fragments, ["停下", "拜拜", "不要停止"])
 
     def test_p0_2_live_upstream_records_awaiting_approval_tool_call(self):
         adapter = self._make_voice_adapter()

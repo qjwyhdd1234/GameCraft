@@ -687,7 +687,9 @@ class Batch22AiNativeAndIdentityTests(unittest.TestCase):
                             "args": {"evidenceId": ev["evidenceId"], "visual": True},
                         }
                     else:
-                        d = decision_payload
+                        d = dict(decision_payload)
+                        if isinstance(d.get("visualAssessment"), dict) and "evidenceId" not in d["visualAssessment"]:
+                            d["visualAssessment"] = {**d["visualAssessment"], "evidenceId": ev["evidenceId"]}
                     return {"model": self_adapter.model, "choices": [{"message": {"content": json.dumps(d, ensure_ascii=False)}}]}
 
                 with mock.patch.object(m_mod.OpenAICompatAdapter, "chat", new=_fake_chat):
@@ -732,7 +734,7 @@ class Batch22AiNativeAndIdentityTests(unittest.TestCase):
             "req_b22_clarify",
         )
         self.assertFalse(r_clarify["workflow"]["visualState"]["visualReviewed"])
-        self.assertEqual(r_clarify["workflow"]["visualState"]["reviewStatus"], "unknown")
+        self.assertEqual(r_clarify["workflow"]["visualState"]["reviewStatus"], "unconfirmed")
         self.assertFalse(r_clarify["workflow"]["gate"]["visualReviewed"])
 
     def test_p0_01_user_highlight_injected_and_mid_turn_change_discards_stale_decision(self) -> None:

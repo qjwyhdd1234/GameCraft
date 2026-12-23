@@ -43,6 +43,50 @@ async def execute(agent, ctx, decision, registry, step, *, approval=None):
 
     async with agent.write_lock:
         is_task_op = tool.startswith("task.")
+        if not is_task_op:
+            ctx_ok = ctx.get("context_ok")
+            if callable(ctx_ok) and not ctx_ok():
+                return {
+                    "ok": False,
+                    "verified": False,
+                    "mutated": False,
+                    "status": "rejected",
+                    "code": "CONTEXT_CHANGED",
+                    "summary": "工程、会话或指令已改变，已取消本次写入。",
+                    "target": target,
+                    "effect": effect,
+                }
+            sid = ctx.get("sessionId")
+            steer_broker = getattr(agent, "steer_broker", None)
+            if sid and steer_broker is not None and hasattr(steer_broker, "has_pending") and steer_broker.has_pending(sid):
+                return {
+                    "ok": False,
+                    "verified": False,
+                    "mutated": False,
+                    "status": "stale_target",
+                    "code": "USER_STEER_PENDING",
+                    "summary": "收到用户追加指令，已放弃旧写入并交由模型重新决策。",
+                    "target": target,
+                    "effect": effect,
+                }
+            vp_stream = getattr(agent, "viewport_stream", None)
+            expected_hl_ver = ctx.get("expectedHighlightVersion")
+            if (
+                vp_stream is not None
+                and expected_hl_ver is not None
+                and hasattr(vp_stream, "get_highlight_version")
+                and vp_stream.get_highlight_version() != expected_hl_ver
+            ):
+                return {
+                    "ok": False,
+                    "verified": False,
+                    "mutated": False,
+                    "status": "stale_target",
+                    "code": "TARGET_CHANGED",
+                    "summary": "用户已更新目标高亮，已放弃旧写入并交由模型按最新目标重新决策。",
+                    "target": target,
+                    "effect": effect,
+                }
         approval_id = "" if is_task_op else str(ctx.get("approvalId") or "").strip()
         effective_approval = None if is_task_op else (approval if approval is not None else ctx.get("approval"))
         verdict = authz.authorize_operation(ctx, tool, args, approval=effective_approval)

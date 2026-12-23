@@ -204,10 +204,12 @@ export const LiveStudioViewport: React.FC<Props> = ({
               };
             } else if (msg.type === "status") {
               setStatus(msg as StreamStatus);
-              if (["macos_capture_unavailable", "waiting_studio", "studio_minimized"].includes(msg.backend)) {
+              if (["macos_capture_unavailable", "waiting_studio", "studio_minimized"].includes(msg.backend) || msg.running === false) {
                 setHasFrame(false);
                 displayedFrameMetaRef.current = null;
                 setDisplayedFrameMeta(null);
+                setLocalHighlight(null);
+                sendWs({ type: "set_highlight", highlight: null });
               }
             } else if (msg.type === "pick_ack" && msg.ok && msg.pick?.fullName) {
               onPickRef.current?.(msg.pick.fullName);
@@ -460,6 +462,7 @@ export const LiveStudioViewport: React.FC<Props> = ({
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape" && !isTyping(e.target)) {
         setLocalHighlight(null);
+        sendWs({ type: "set_highlight", highlight: null });
         return;
       }
       if (!stageHoverRef.current || isTyping(e.target) || e.ctrlKey || e.metaKey) return;

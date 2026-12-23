@@ -149,14 +149,23 @@ class Decision:
             parsed_goals = tuple(parsed_list)
         raw_va = item.get("visualAssessment", None)
         if raw_va is not None:
-            if not isinstance(raw_va, dict):
-                raise ValueError("visualAssessment 必须为对象")
+            if not isinstance(raw_va, dict) or set(raw_va) - {"evidenceId", "status", "visibility", "observations"}:
+                raise ValueError("visualAssessment 格式或字段无效")
+            va_ev = raw_va.get("evidenceId")
+            if va_ev is not None and (not isinstance(va_ev, str) or not va_ev.strip()):
+                raise ValueError("visualAssessment.evidenceId 无效")
             va_status = raw_va.get("status")
             if va_status is not None and va_status not in ("reviewed", "unseen", "unknown"):
                 raise ValueError("visualAssessment.status 无效")
             va_vis = raw_va.get("visibility")
             if va_vis is not None and va_vis not in ("full", "partial", "none", "unknown"):
                 raise ValueError("visualAssessment.visibility 无效")
+            va_obs = raw_va.get("observations")
+            if va_obs is not None and not (
+                isinstance(va_obs, str)
+                or (isinstance(va_obs, list) and all(isinstance(x, str) for x in va_obs))
+            ):
+                raise ValueError("visualAssessment.observations 无效")
         decision = cls(
             item.get("kind"),
             item.get("message", ""),

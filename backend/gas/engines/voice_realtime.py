@@ -139,8 +139,22 @@ _WAKE_HOMOPHONE_MAP: dict[str, tuple[str, ...]] = {
     "史蒂夫": ("斯蒂夫", "史提夫", "施蒂夫", "史地夫", "世蒂夫", "师蒂夫", "史蒂芙", "斯蒂芙", "是蒂夫", "石蒂夫", "司蒂夫", "时蒂夫", "史迪夫", "斯迪夫", "史弟夫", "斯提夫", "斯地夫", "狮蒂夫"),
     "steve": ("steev", "steeve", "stiv", "stev", "steef", "stieve", "steave"),
 }
-_SLEEP_EXACT_WORDS = set(["停", "停下", "停一下", "停止", "停吧", "停下来", "快停", "快停下", "先停", "先停下", "先停一下", "别说了", "别讲了", "别做了", "别弄了", "别动了", "先别说了", "可以停了", "打住", "住手", "住口", "暂停", "暂停一下", "取消", "算了", "闭嘴", "闭麦", "关麦", "好了", "好了好了", "行了", "行了行了", "可以了", "够了", "退出", "退出吧", "退出了", "先退出", "退出语音", "退出对话", "退出监听", "退出聆听", "退出助手", "退出语音助手", "帮我退出", "关闭语音助手", "关掉语音助手", "结束", "结束了", "结束吧", "先结束", "先退下", "先待机", "回待机吧", "进入待机", "进入休眠", "退下", "退下吧", "下去吧", "拜拜", "再见", "休息", "休息吧", "先休息", "先这样", "先这样吧", "就这样", "就这样吧", "不用了", "不需要了", "没事了", "没别的事了", "回去吧", "待机", "回待机", "休眠", "关闭语音", "关掉语音", "停止聆听", "停止监听", "结束对话", "结束语音", "晚安", "stop", "stopit", "stopnow", "stoplistening", "halt", "pause", "cancel", "abort", "quit", "exit", "shutup", "quiet", "silence", "enough", "thatsenough", "alldone", "done", "nevermind", "nvm", "dismiss", "standby", "sleep", "gotosleep", "rest", "bye", "byebye", "goodbye", "seeya", "goodnight"])
-_SLEEP_SUFFIXES = tuple(["停下", "停一下", "停止", "停吧", "停下来", "别说了", "别讲了", "别做了", "打住", "住手", "暂停", "取消", "算了", "闭嘴", "闭麦", "关麦", "退出", "退出吧", "退出了", "退出语音", "退出对话", "退出监听", "退出聆听", "退出助手", "结束语音", "进入待机", "进入休眠", "退下", "拜拜", "再见", "休息吧", "先这样", "关闭语音", "关掉语音", "停止聆听", "停止监听", "结束对话", "不用了", "没事了", "回去吧", "回待机", "休眠", "stop", "stopnow", "stoplistening", "cancel", "pause", "sleep", "standby", "dismiss", "bye", "goodbye", "nevermind"])
+# Only explicit sleep/standby/exit-voice phrases may close the voice session locally.
+# Task stop/cancel/pause/negation utterances belong to the model, never local sleep-word interceptors.
+_SLEEP_EXACT_WORDS = set([
+    "休眠", "待机", "回待机", "回待机吧", "先待机", "进入待机", "进入休眠",
+    "退下", "退下吧", "先退下", "退出语音", "退出对话", "退出监听", "退出聆听", "退出助手", "退出语音助手",
+    "关闭语音", "关掉语音", "关闭语音助手", "关掉语音助手", "停止聆听", "停止监听", "结束对话", "结束语音",
+    "闭麦", "关麦", "拜拜", "再见", "晚安",
+    "standby", "sleep", "gotosleep", "stoplistening", "dismiss", "bye", "byebye", "goodbye", "seeya", "goodnight",
+])
+_SLEEP_SUFFIXES = tuple([
+    "休眠", "待机", "回待机", "进入待机", "进入休眠", "退下", "退下吧",
+    "退出语音", "退出对话", "退出监听", "退出聆听", "退出助手", "退出语音助手",
+    "关闭语音", "关掉语音", "关闭语音助手", "关掉语音助手", "停止聆听", "停止监听", "结束对话", "结束语音",
+    "闭麦", "关麦", "拜拜", "再见", "晚安",
+    "stoplistening", "sleep", "gotosleep", "standby", "dismiss", "bye", "goodbye", "goodnight",
+])
 
 def _norm_wake_text(text: str) -> str:
     return re.sub(r"[\s,，。！？!?、;；:：'“”‘’\-_.~～\"]+", "", (text or "").strip().lower())
@@ -1179,35 +1193,7 @@ class VoiceRealtimeEngine:
         _ = text
         return {"route": "dispatch", "choice": "none"}
 
-    async def _maybe_handle_stop_instead_of_sleep(self, text: str, send_ws: Any) -> bool:
-        """If an explicit stop/cancel phrase arrives while jobs or approvals are active, stop them instead of sleeping."""
-        raw = str(text or "").strip()
-        norm = _norm_wake_text(raw)
-        is_stop_phrase = bool(_STOP_RE.search(raw)) or norm in {
-            "停", "停下", "停止", "停一下", "快停", "快停下", "先停", "先停下", "先停一下",
-            "别做了", "别弄了", "取消", "算了", "stop", "stopnow", "cancel", "abort",
-        }
-        if not is_stop_phrase:
-            return False
-        st = self.voice_adapter.status()
-        has_active_jobs = bool(st.get("activeJobs"))
-        has_pending = bool(st.get("pendingApprovals"))
-        if not has_active_jobs and not has_pending:
-            return False
-        action = "stop" if has_active_jobs else "reject"
-        res = await self.voice_adapter.call_tool(
-            "gamecraft_voice_steer_or_stop",
-            {"action": action},
-            client_name="GameCraft 内置语音",
-            transport="ws",
-            client_id="builtin:island",
-        )
-        await send_ws({
-            "type": "reply",
-            "spokenSummary": str(res.get("spokenSummary") or "已停止当前任务。"),
-            "result": res,
-        })
-        return True
+
 
     # ------------------------------------------------------------------
     # Execute Routed Intent -> VoiceAdapter 9 Primitives
@@ -2218,19 +2204,6 @@ class VoiceRealtimeEngine:
             if isinstance(in_tr, dict) and in_tr.get("text"):
                 self._live_turn_model = active_model
                 turn.fragments.append(str(in_tr["text"]))
-                _accum_user = "".join(turn.fragments).strip()
-                _slp = match_sleep_word(_accum_user) or match_sleep_word(str(in_tr.get("text") or ""))
-                if _slp:
-                    self._flush_live_user_buf(turn, active_model)
-                    if await self._maybe_handle_stop_instead_of_sleep(_accum_user or str(in_tr.get("text") or ""), send_ws):
-                        return
-                    self._append_voice_log({"role": "system", "event": "sleep_triggered", "phrase": _slp, "model": active_model})
-                    await send_ws({"type": "sleep_triggered", "reason": "voice_sleep_word", "phrase": _slp})
-                    try:
-                        await ws_live.close()
-                    except Exception:
-                        pass
-                    return
                 await send_ws(
                     {
                         "type": "transcript",
@@ -2506,8 +2479,6 @@ class VoiceRealtimeEngine:
             elif (client_awake or self._gate_state == "hot_duplex") and settings.get("wakeWordEnabled", True):
                 slp = match_sleep_word(clean)
                 if slp:
-                    if await self._maybe_handle_stop_instead_of_sleep(clean, _send):
-                        return
                     await _send({"type": "sleep_triggered", "reason": "voice_sleep_word", "phrase": slp})
                     await _close_hot_live("voice_sleep_word")
                     return
@@ -2763,8 +2734,6 @@ class VoiceRealtimeEngine:
                 await _send({"type": "asr_empty", "error": self._last_asr_error or _UNCLEAR})
                 return
             if speaker == "owner" and settings.get("wakeWordEnabled", True) and match_sleep_word(text) and not _match_local_ui_control(text):
-                if await self._maybe_handle_stop_instead_of_sleep(text, _send):
-                    return
                 await _send({"type": "sleep_triggered", "reason": "voice_sleep_word"})
                 return
             await _send({"type": "recognized", "text": text})
