@@ -42,6 +42,197 @@ if q.selection and not same(q.selection,selection) then return fail("Studio sele
 
 local function vec(v) return {v.X,v.Y,v.Z} end
 local function rgb(v) return {v.R,v.G,v.B} end
+
+local function resolvePath(path)
+    if type(path) ~= "string" or path == "" or path == "Workspace" then return workspace end
+    local cur = workspace
+    local prefix = "Workspace."
+    local rest = path
+    if string.sub(rest, 1, #prefix) == prefix then
+        rest = string.sub(rest, #prefix + 1)
+    end
+    for seg in string.gmatch(rest, "[^%.]+") do
+        cur = cur:FindFirstChild(seg)
+        if not cur then return nil end
+    end
+    return cur
+end
+
+if q.op == "overview" then
+    local rootObj = resolvePath(q.root or "Workspace")
+    if not rootObj then return fail("Overview root not found") end
+    local maxDepth = math.max(1, math.min(6, tonumber(q.maxDepth) or 3))
+    local maxItems = math.max(1, math.min(300, tonumber(q.maxItems) or 120))
+    local items = {}
+    local classCounts = {}
+    local total = 0
+    local truncated = false
+    local minX, minY, minZ = math.huge, math.huge, math.huge
+    local maxX, maxY, maxZ = -math.huge, -math.huge, -math.huge
+    local hasBounds = false
+    local hasTerrain = false
+
+    local function expandBounds(pos, sz)
+        local hx, hy, hz = sz.X * 0.5, sz.Y * 0.5, sz.Z * 0.5
+        if pos.X - hx < minX then minX = pos.X - hx end
+        if pos.Y - hy < minY then minY = pos.Y - hy end
+        if pos.Z - hz < minZ then minZ = pos.Z - hz end
+        if pos.X + hx > maxX then maxX = pos.X + hx end
+        if pos.Y + hy > maxY then maxY = pos.Y + hy end
+        if pos.Z + hz > maxZ then maxZ = pos.Z + hz end
+        hasBounds = true
+    end
+
+    local function walk(obj, depth)
+        for _, child in ipairs(obj:GetChildren()) do
+            if child:IsA("Terrain") then
+                hasTerrain = true
+            elseif not child:IsA("Camera") then
+                total = total + 1
+                classCounts[child.ClassName] = (classCounts[child.ClassName] or 0) + 1
+                local pos, sz = nil, nil
+                if child:IsA("BasePart") then
+                    pos, sz = child.Position, child.Size
+                    expandBounds(pos, sz)
+                elseif child:IsA("Model") then
+                    local okB, cf, msz = pcall(function() return child:GetBoundingBox() end)
+                    if okB and cf and msz then
+                        pos, sz = cf.Position, msz
+                        expandBounds(pos, sz)
+                    end
+                end
+                if #items < maxItems then
+                    local entry = {
+                        name = child.Name,
+                        className = child.ClassName,
+                        path = child:GetFullName(),
+                        id = oid(child),
+                        depth = depth,
+                        childCount = #child:GetChildren(),
+                    }
+                    if pos then entry.position = vec(pos) end
+                    if sz then entry.size = vec(sz) end
+                    table.insert(items, entry)
+                else
+                    truncated = true
+                end
+                if depth < maxDepth then
+                    walk(child, depth + 1)
+                end
+            end
+        end
+    end
+    walk(rootObj, 1)
+
+    local bounds = nil
+    if hasBounds then
+        bounds = {
+            min = {minX, minY, minZ},
+            max = {maxX, maxY, maxZ},
+            center = {(minX + maxX) * 0.5, (minY + maxY) * 0.5, (minZ + maxZ) * 0.5},
+            size = {maxX - minX, maxY - minY, maxZ - minZ},
+        }
+    end
+    local lightingSvc = game:GetService("Lighting")
+    local lighting = {
+        clockTime = lightingSvc.ClockTime,
+        brightness = lightingSvc.Brightness,
+        exposureCompensation = lightingSvc.ExposureCompensation,
+        ambient = rgb(lightingSvc.Ambient),
+        outdoorAmbient = rgb(lightingSvc.OutdoorAmbient),
+    }
+    return reply({
+        ok = true,
+        root = rootObj:GetFullName(),
+        totalInstances = total,
+        classCounts = classCounts,
+        hasTerrain = hasTerrain,
+        bounds = bounds,
+        lighting = lighting,
+        items = items,
+        truncated = truncated,
+    })
+end
+
+if q.op == "probe" then
+    local kind = q.kind or "ground"
+    local orig = Vector3.new(q.origin[1], q.origin[2], q.origin[3])
+    local ignoreList = {}
+    if type(q.ignorePaths) == "table" then
+        for _, pth in ipairs(q.ignorePaths) do
+            local inst = resolvePath(pth)
+            if inst then table.insert(ignoreList, inst) end
+        end
+    end
+    if kind == "ground" or kind == "raycast" then
+        local dirVec
+        if kind == "ground" then
+            dirVec = Vector3.new(0, -1, 0)
+        else
+            dirVec = Vector3.new(q.direction[1], q.direction[2], q.direction[3])
+            if dirVec.Magnitude < 0.0001 then return fail("Zero raycast direction") end
+            dirVec = dirVec.Unit
+        end
+        local dist = tonumber(q.distance) or (kind == "ground" and 512 or 256)
+        local rp = RaycastParams.new()
+        rp.FilterType = Enum.RaycastFilterType.Exclude
+        rp.FilterDescendantsInstances = ignoreList
+        local res = workspace:Raycast(orig, dirVec * dist, rp)
+        if not res then
+            return reply({ok = true, kind = kind, origin = vec(orig), hit = false})
+        end
+        return reply({
+            ok = true,
+            kind = kind,
+            origin = vec(orig),
+            hit = true,
+            position = vec(res.Position),
+            normal = vec(res.Normal),
+            distance = res.Distance,
+            material = res.Material.Name,
+            instance = {
+                name = res.Instance.Name,
+                className = res.Instance.ClassName,
+                path = res.Instance:GetFullName(),
+                id = oid(res.Instance),
+            },
+        })
+    elseif kind == "overlap" then
+        local op = OverlapParams.new()
+        op.FilterType = Enum.RaycastFilterType.Exclude
+        op.FilterDescendantsInstances = ignoreList
+        op.MaxParts = math.max(1, math.min(64, tonumber(q.maxHits) or 32))
+        local parts
+        if type(q.size) == "table" then
+            parts = workspace:GetPartBoundsInBox(CFrame.new(orig), Vector3.new(q.size[1], q.size[2], q.size[3]), op)
+        else
+            local r = tonumber(q.radius) or 8
+            parts = workspace:GetPartBoundsInRadius(orig, r, op)
+        end
+        local hits = {}
+        for _, part in ipairs(parts) do
+            table.insert(hits, {
+                name = part.Name,
+                className = part.ClassName,
+                path = part:GetFullName(),
+                id = oid(part),
+                position = vec(part.Position),
+                size = vec(part.Size),
+                material = part.Material.Name,
+            })
+        end
+        return reply({
+            ok = true,
+            kind = "overlap",
+            origin = vec(orig),
+            hit = #hits > 0,
+            count = #hits,
+            hits = hits,
+        })
+    else
+        return fail("Unsupported probe kind")
+    end
+end
 local function metadata(o)
     local a = {o.ClassName,o.Name,debugId(o),tostring(o.Archivable)}
     for k,v in pairs(o:GetAttributes()) do

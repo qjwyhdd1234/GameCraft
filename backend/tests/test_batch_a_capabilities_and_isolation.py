@@ -30,9 +30,16 @@ class _FakeJournal:
 
 class BatchACapabilitiesAndIsolationTests(unittest.TestCase):
     # -- P1-01: Unified capability registry & tools.describe --
-    def test_p1_01_registry_matches_catalog_and_scene_overview_removed(self) -> None:
-        self.assertNotIn("scene.overview", rtools.READS)
-        self.assertNotIn("scene.overview", authz.READS)
+    def test_p1_01_registry_matches_catalog_and_no_unregistered_reads(self) -> None:
+        all_registered = {
+            item["name"]
+            for item in rtools.catalog(
+                {"mode": "agent", "previewOnly": False, "worker": False, "allowStudio": True, "studioId": "studio-1"},
+                include_unavailable=True,
+            )
+        }
+        self.assertTrue(rtools.READS <= all_registered, msg=f"Unregistered in tools.READS: {rtools.READS - all_registered}")
+        self.assertTrue(authz.READS <= all_registered, msg=f"Unregistered in authz.READS: {authz.READS - all_registered}")
 
         ctx = {
             "mode": "agent",

@@ -300,8 +300,9 @@ class TestRuntimeAuditFixes(unittest.TestCase):
 
                 async def _check_ro_spawn():
                     wm = WorkerManager(_NoopOrch(), db, cfg_store)
-                    wk = wm.spawn(project_id="p1", role="modeling", prompt="仅只读查项目植被复用核查清单")
+                    wk = wm.spawn(project_id="p1", role="modeling", prompt="仅只读查项目植被复用核查清单", readonly=True)
                     self.assertFalse(wk["isolated"])
+                    self.assertTrue(wk["readonly"])
                     await wm._tasks[wk["id"]]
 
                 asyncio.run(_check_ro_spawn())

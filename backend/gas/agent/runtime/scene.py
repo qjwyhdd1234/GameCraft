@@ -12,12 +12,26 @@ from typing import Any
 
 from ...engines.studio_bridge import StudioBridge, _luau_long_quote, is_studio_reachable
 from .contracts import digest as _digest, encode as _encode
+from . import evidence as _evidence
 from .scene_luau import SCRIPT
 
 SCHEMAS: dict[str, str] = {
     "scene.inspect": (
         '{} reads pinned picks or Studio selection, or {"modelId":"..."} reads a created model. '
         "Use returned parts[].id and fingerprint verbatim for patch."
+    ),
+    "scene.overview": (
+        '{"root?":"Workspace","maxDepth?":3,"maxItems?":120} reads live Studio hierarchy, '
+        "class counts, spatial bounds, terrain flag, and basic Lighting parameters (read-only)."
+    ),
+    "scene.probe": (
+        '{"kind":"ground|raycast|overlap","origin":[x,y,z],"direction?":[x,y,z],'
+        '"distance?":256,"radius?":8,"size?":[x,y,z],"ignorePaths?":["..."],"maxHits?":32} '
+        "queries ground height, raycast occlusion, or spatial overlap in Studio (read-only)."
+    ),
+    "scene.capture": (
+        '{"label?":"...","cameraPosition?":[x,y,z],"lookAtPosition?":[x,y,z]} '
+        "captures the latest live Studio viewport image and saves it as verifiable evidence (read-only)."
     ),
     "scene.create": (
         '{"name":"model name","parts":[{"name":"part name","size":[x,y,z],"position":[x,y,z]}]}. '
@@ -78,6 +92,53 @@ def _validate(name: str, args: Json) -> None:
     _check(name in SCHEMAS and isinstance(args, dict), "Invalid scene tool or arguments")
     if name == "scene.inspect":
         _check(not args or (set(args) == {"modelId"} and _name(args["modelId"])), SCHEMAS[name])
+    elif name == "scene.overview":
+        _check(set(args) <= {"root", "maxDepth", "maxItems"}, SCHEMAS[name])
+        if "root" in args:
+            _check(isinstance(args["root"], str) and 1 <= len(args["root"]) <= 240, "Invalid overview root")
+        if "maxDepth" in args:
+            _check(type(args["maxDepth"]) is int and 1 <= args["maxDepth"] <= 6, "maxDepth must be 1..6")
+        if "maxItems" in args:
+            _check(type(args["maxItems"]) is int and 1 <= args["maxItems"] <= 300, "maxItems must be 1..300")
+    elif name == "scene.probe":
+        _check(
+            set(args) <= {"kind", "origin", "direction", "distance", "radius", "size", "ignorePaths", "maxHits"}
+            and "origin" in args,
+            SCHEMAS[name],
+        )
+        kind = args.get("kind", "ground")
+        _check(kind in ("ground", "raycast", "overlap"), "kind must be ground, raycast, or overlap")
+        orig = args["origin"]
+        _check(isinstance(orig, list) and len(orig) == 3 and all(_number(n, -100000, 100000) for n in orig), "Invalid origin")
+        if kind == "raycast":
+            direction = args.get("direction")
+            _check(
+                isinstance(direction, list)
+                and len(direction) == 3
+                and all(_number(n, -100000, 100000) for n in direction)
+                and any(abs(n) > 1e-6 for n in direction),
+                "raycast requires non-zero direction [x,y,z]",
+            )
+        if "distance" in args:
+            _check(_number(args["distance"], 0.1, 10000), "distance must be 0.1..10000")
+        if "radius" in args:
+            _check(_number(args["radius"], 0.1, 2000), "radius must be 0.1..2000")
+        if "size" in args:
+            sz = args["size"]
+            _check(isinstance(sz, list) and len(sz) == 3 and all(_number(n, 0.1, 2048) for n in sz), "Invalid size")
+        if "ignorePaths" in args:
+            ig = args["ignorePaths"]
+            _check(isinstance(ig, list) and len(ig) <= 32 and all(isinstance(x, str) and len(x) <= 240 for x in ig), "Invalid ignorePaths")
+        if "maxHits" in args:
+            _check(type(args["maxHits"]) is int and 1 <= args["maxHits"] <= 64, "maxHits must be 1..64")
+    elif name == "scene.capture":
+        _check(set(args) <= {"label", "cameraPosition", "lookAtPosition"}, SCHEMAS[name])
+        if "label" in args:
+            _check(isinstance(args["label"], str) and len(args["label"]) <= 120, "Invalid label")
+        for vec_key in ("cameraPosition", "lookAtPosition"):
+            if vec_key in args:
+                v = args[vec_key]
+                _check(isinstance(v, list) and len(v) == 3 and all(_number(n, -100000, 100000) for n in v), f"Invalid {vec_key}")
     elif name == "scene.undo":
         _check(
             set(args) == {"undoToken"}
@@ -300,6 +361,117 @@ class _Scene:
             summary=f"已读取 Studio 选区的 {data['count']} 个部件。",
         )
 
+    async def overview(self, args: Json) -> Json:
+        await self.guard()
+        payload = {
+            "op": "overview",
+            "identity": self.binding["sceneIdentity"],
+            "root": args.get("root", "Workspace"),
+            "maxDepth": args.get("maxDepth", 3),
+            "maxItems": args.get("maxItems", 120),
+        }
+        res = await _execute(self.bridge, self.sid, payload)
+        await self.guard()
+        _check(res.get("ok") is True, res.get("error", "Studio 场景概览读取失败。"))
+        data = {k: v for k, v in res.items() if k not in ("ok", "request")}
+        return dict(
+            ok=True,
+            mutated=False,
+            verified=True,
+            status="verified",
+            data=data,
+            evidence=dict(studioId=self.sid, fingerprint=_digest(data)),
+            summary=f"已读取场景概览：{data.get('totalInstances', 0)} 个实例。",
+        )
+
+    async def probe(self, args: Json) -> Json:
+        await self.guard()
+        payload = {"op": "probe", "identity": self.binding["sceneIdentity"], "kind": args.get("kind", "ground"), **args}
+        res = await _execute(self.bridge, self.sid, payload)
+        await self.guard()
+        _check(res.get("ok") is True, res.get("error", "Studio 空间探测失败。"))
+        data = {k: v for k, v in res.items() if k not in ("ok", "request")}
+        hit_label = "命中目标" if data.get("hit") else "未命中"
+        return dict(
+            ok=True,
+            mutated=False,
+            verified=True,
+            status="verified",
+            data=data,
+            evidence=dict(studioId=self.sid, fingerprint=_digest(data)),
+            summary=f"已完成 {data.get('kind', 'probe')} 探测（{hit_label}）。",
+        )
+
+    async def capture(self, args: Json, *, agent: Any = None) -> Json:
+        await self.guard()
+        cam_pos = args.get("cameraPosition")
+        look_at = args.get("lookAtPosition")
+        label = str(args.get("label") or "").strip()
+        raw_bytes: bytes | None = None
+        source = "studio_bridge"
+        errors: list[str] = []
+
+        if hasattr(self.bridge, "capture_image"):
+            tmp_dir = Path(self.ctx["dataDir"]) / "evidence" / "_tmp"
+            tmp_dir.mkdir(parents=True, exist_ok=True)
+            tmp_file = tmp_dir / f"cap_{_digest([self.sid, label, cam_pos, look_at])[:12]}.png"
+            try:
+                out = await self.bridge.capture_image(
+                    tmp_file,
+                    studio_id=self.sid,
+                    camera_position=cam_pos,
+                    look_at_position=look_at,
+                )
+                out_path = Path(out)
+                if out_path.is_file():
+                    raw_bytes = out_path.read_bytes()
+                    out_path.unlink(missing_ok=True)
+            except Exception as exc:
+                errors.append(f"capture_image: {exc}")
+                tmp_file.unlink(missing_ok=True)
+
+        if not raw_bytes and hasattr(self.bridge, "capture_edit_viewport"):
+            try:
+                raw_bytes = await self.bridge.capture_edit_viewport()
+                source = "studio_edit_viewport"
+            except Exception as exc:
+                errors.append(f"capture_edit_viewport: {exc}")
+
+        if not raw_bytes and agent is not None:
+            vs = getattr(agent, "viewport_stream", None)
+            if vs is not None and hasattr(vs, "get_latest_frame_jpeg"):
+                try:
+                    frame = vs.get_latest_frame_jpeg()
+                    if frame and frame[0]:
+                        raw_bytes = bytes(frame[0])
+                        source = "viewport_stream"
+                except Exception as exc:
+                    errors.append(f"viewport_stream: {exc}")
+
+        err_msg = "; ".join(errors) or "Studio 未返回图像"
+        _check(bool(raw_bytes), f"无法获取实机画面：{err_msg}")
+        camera = {"position": cam_pos, "lookAt": look_at} if (cam_pos or look_at) else None
+        record = _evidence.save_screenshot_evidence(
+            Path(self.ctx["dataDir"]),
+            str(self.ctx.get("projectId") or ""),
+            str(self.ctx.get("sessionId") or ""),
+            str(self.ctx.get("runId") or ""),
+            raw_bytes,
+            studio_id=self.sid,
+            label=label,
+            camera=camera,
+            source=source,
+        )
+        return dict(
+            ok=True,
+            mutated=False,
+            verified=True,
+            status="verified",
+            data=record,
+            evidence=dict(studioId=self.sid, evidenceId=record["evidenceId"]),
+            summary=f"已截取实机画面（证据 {record['evidenceId']}，{record['bytes']} 字节）。",
+        )
+
     async def prepare(self, db: sqlite3.Connection, token: str, name: str, args: Json) -> Json:
         plan: Json
         if name == "scene.undo":
@@ -472,6 +644,12 @@ async def invoke(agent: Any, name: str, args: dict, ctx: dict) -> dict:
         scene = _Scene(agent.studio_bridge, ctx)
         if name == "scene.inspect":
             return await scene.inspect(args)
+        if name == "scene.overview":
+            return await scene.overview(args)
+        if name == "scene.probe":
+            return await scene.probe(args)
+        if name == "scene.capture":
+            return await scene.capture(args, agent=agent)
         path = Path(ctx["dataDir"]) / "scene_operations.sqlite3"
         with closing(sqlite3.connect(path)) as db:
             db.executescript("""

@@ -5,19 +5,25 @@ from __future__ import annotations
 from typing import Any
 
 from ..knowledge import search_skills, load_skill_section
-from . import project, editors, tasks as task_tools
+from . import project, editors, evidence, tasks as task_tools
 
 SCHEMA_VERSION = "1.0"
 
 READS = frozenset(
     (
         "scene.inspect",
+        "scene.overview",
+        "scene.probe",
+        "scene.capture",
         "stage.read",
         "model.inspect",
         "model.list",
         "project.list",
         "project.read",
+        "project.read_range",
+        "project.search",
         "project.check",
+        "evidence.read",
         "skills.search",
         "skills.read",
         "tools.describe",
@@ -26,6 +32,9 @@ READS = frozenset(
 )
 LABELS = {
     "scene.inspect": "读取实机对象",
+    "scene.overview": "读取场景整体概览",
+    "scene.probe": "探测地表与空间关系",
+    "scene.capture": "截取当前实机画面",
     "scene.create": "创建并回读实机模型",
     "scene.patch": "修改并回读实机部件",
     "model.create": "生成模型草稿",
@@ -35,6 +44,9 @@ LABELS = {
     "stage.refine": "局部精修画布对象",
     "project.list": "列出项目目录",
     "project.read": "读取项目文件",
+    "project.read_range": "分段读取大型项目文件",
+    "project.search": "搜索整个工程文件",
+    "evidence.read": "读取截图与运行证据",
     "project.check": "检查项目文件",
     "project.create": "创建并校验文件",
     "project.patch": "应用并校验文件差异",
@@ -65,6 +77,7 @@ def catalog(ctx: dict[str, Any], *, include_unavailable: bool = False) -> list[d
 
     module_specs: list[tuple[Any, bool, str]] = [
         (project, True, ""),
+        (evidence, True, ""),
         (editors, not is_worker, "worker_forbidden" if is_worker else ""),
         (task_tools, not is_worker, "worker_forbidden" if is_worker else ""),
         (

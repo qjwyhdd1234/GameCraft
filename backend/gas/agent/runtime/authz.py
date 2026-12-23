@@ -11,12 +11,18 @@ from .contracts import digest
 READS: frozenset[str] = frozenset(
     (
         "scene.inspect",
+        "scene.overview",
+        "scene.probe",
+        "scene.capture",
         "stage.read",
         "model.inspect",
         "model.list",
         "project.list",
         "project.read",
+        "project.read_range",
+        "project.search",
         "project.check",
+        "evidence.read",
         "skills.search",
         "skills.read",
         "tools.describe",

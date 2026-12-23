@@ -1,5 +1,6 @@
 """Bounded local text tools. The host supplies the authorized root and write gate."""
 
+import fnmatch
 import hashlib
 import json
 import os
@@ -121,6 +122,8 @@ def _win_lock_path(storage: Path, key: str, stack: ExitStack) -> None:
 SCHEMAS: dict[str, str] = {
     "project.list": "{path?: relative directory, default '.'} -> entries[{path,type}], truncated",
     "project.read": "{path} -> content, version (existing UTF-8 project text, max 32 KiB)",
+    "project.read_range": "{path, startLine?:1, endLine?:200, maxChars?:16000} -> paged lines for large project files (up to 512 KiB)",
+    "project.search": "{query, path?:'.', glob?:'*.luau', regex?:false, caseSensitive?:false, maxResults?:50} -> matches[{path,line,column,preview}]",
     "project.create": "{path, content} only on explicit user request, new .lua/.luau/.txt in existing directory, max 32 KiB",
     "project.patch": "{path, baseVersion: read.version, oldText, newText} unique exact replacement, 8 KiB each",
     "project.check": "{path, version?} verify UTF-8, version if given and JSON syntax for .json; no execution",
@@ -128,6 +131,9 @@ SCHEMAS: dict[str, str] = {
 }
 
 _LIMIT = 32 * 1024
+_RANGE_LIMIT = 512 * 1024
+_SEARCH_MAX_FILES = 300
+_SEARCH_MAX_FILE_BYTES = 256 * 1024
 _TEXT = {
     ".lua",
     ".luau",
@@ -251,9 +257,9 @@ def _list(directory, parts):
     return entries, False
 
 
-def _validate(content):
+def _validate(content, max_bytes=_LIMIT):
     _require(
-        len(content.encode()) <= _LIMIT and "\0" not in content and not _SECRET.search(content),
+        len(content.encode()) <= max_bytes and "\0" not in content and not _SECRET.search(content),
         "Oversized, binary or sensitive content",
     )
 
@@ -263,13 +269,13 @@ def _version(info, content):
     return _hash(info.st_dev, info.st_ino, info.st_mtime_ns, info.st_mode, content)
 
 
-def _read(directory, filename, lock=None, lock_storage=None):
+def _read(directory, filename, lock=None, lock_storage=None, max_bytes=_LIMIT):
     if not _use_posix_dirfd():
         child = directory / filename
         _require(not _is_reparse_or_link(child), "Symlink or junction rejected")
         info = os.lstat(child)
         _require(
-            stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_size <= _LIMIT,
+            stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_size <= max_bytes,
             "Expected a small regular file without links",
         )
         _require(
@@ -280,7 +286,7 @@ def _read(directory, filename, lock=None, lock_storage=None):
             _win_lock_path(lock_storage, str(child.resolve(strict=True)), lock)
         fd = os.open(str(child), os.O_RDONLY | getattr(os, "O_BINARY", 0))
         with os.fdopen(fd, "rb") as stream:
-            content = stream.read(_LIMIT + 1).decode("utf-8")
+            content = stream.read(max_bytes + 1).decode("utf-8")
             current = os.lstat(child)
             _require(
                 os.path.samestat(info, os.fstat(fd))
@@ -288,11 +294,11 @@ def _read(directory, filename, lock=None, lock_storage=None):
                 and info.st_ctime_ns == current.st_ctime_ns,
                 "File changed during read",
             )
-            _validate(content)
+            _validate(content, max_bytes=max_bytes)
             return content, _version(info, content), info.st_mode & 0o777
     info = os.stat(filename, dir_fd=directory, follow_symlinks=False)
     _require(
-        stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_size <= _LIMIT,
+        stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_size <= max_bytes,
         "Expected a small regular file without links",
     )
     fd = os.open(filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
@@ -301,7 +307,7 @@ def _read(directory, filename, lock=None, lock_storage=None):
             held = os.dup(fd)
             lock.callback(os.close, held)
             _fcntl.flock(held, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
-        content = stream.read(_LIMIT + 1).decode()
+        content = stream.read(max_bytes + 1).decode()
         current = os.stat(filename, dir_fd=directory, follow_symlinks=False)
         _require(
             os.path.samestat(info, os.fstat(fd))
@@ -309,7 +315,7 @@ def _read(directory, filename, lock=None, lock_storage=None):
             and info.st_ctime_ns == current.st_ctime_ns,
             "File changed during read",
         )
-        _validate(content)
+        _validate(content, max_bytes=max_bytes)
         return content, _version(info, content), info.st_mode & 0o777
 
 
@@ -560,13 +566,179 @@ def _parts(path):
     return parts
 
 
-def _invoke(name, args, ctx, pending):
+def _read_range(directory, filename, path, args, active):
+    suffix = Path(filename).suffix.lower()
+    _require(suffix in _TEXT, "Unsupported project file")
+    start_raw = args.get("startLine", 1)
+    end_raw = args.get("endLine", None)
+    max_chars_raw = args.get("maxChars", 16000)
     _require(
-        name in SCHEMAS
-        and isinstance(args, dict)
-        and len(args) <= 4
-        and all(isinstance(v, str) and len(v) <= _LIMIT for v in args.values())
+        type(start_raw) is int and start_raw >= 1,
+        "startLine must be a positive integer",
     )
+    _require(
+        end_raw is None or (type(end_raw) is int and end_raw >= start_raw),
+        "endLine must be an integer >= startLine",
+    )
+    _require(
+        type(max_chars_raw) is int and 1 <= max_chars_raw <= 32000,
+        "maxChars must be an integer in 1..32000",
+    )
+    content, version, _ = _read(directory, filename, max_bytes=_RANGE_LIMIT)
+    _require(active(), "Project context changed")
+    lines = content.splitlines()
+    total_lines = len(lines)
+    if total_lines == 0:
+        return _ok(
+            "Read empty file",
+            path=path,
+            version=version,
+            startLine=1,
+            endLine=0,
+            totalLines=0,
+            content="",
+            truncated=False,
+            nextStartLine=None,
+        )
+    _require(start_raw <= total_lines, f"startLine {start_raw} exceeds totalLines {total_lines}")
+    req_end = min(total_lines, end_raw if end_raw is not None else start_raw + 199)
+    selected: list[str] = []
+    used_chars = 0
+    actual_end = start_raw - 1
+    hit_char_cap = False
+    for line_no in range(start_raw, req_end + 1):
+        line_text = lines[line_no - 1]
+        add_len = len(line_text) + (1 if selected else 0)
+        if selected and used_chars + add_len > max_chars_raw:
+            hit_char_cap = True
+            break
+        if not selected and len(line_text) > max_chars_raw:
+            selected.append(line_text[:max_chars_raw])
+            actual_end = line_no
+            hit_char_cap = True
+            break
+        selected.append(line_text)
+        used_chars += add_len
+        actual_end = line_no
+    truncated = hit_char_cap or actual_end < total_lines
+    next_start = actual_end + 1 if actual_end < total_lines else None
+    return _ok(
+        f"Read lines {start_raw}-{actual_end} of {total_lines}",
+        path=path,
+        version=version,
+        startLine=start_raw,
+        endLine=actual_end,
+        totalLines=total_lines,
+        content="\n".join(selected),
+        truncated=truncated,
+        nextStartLine=next_start,
+    )
+
+
+def _search_project(stack, root, data, args, active):
+    query = args.get("query")
+    _require(isinstance(query, str) and 1 <= len(query) <= 500, "query must be a non-empty string")
+    rel_base = args.get("path", ".")
+    _require(isinstance(rel_base, str) and len(rel_base) <= 512, "Invalid search path")
+    glob_pat = args.get("glob", "")
+    _require(isinstance(glob_pat, str) and len(glob_pat) <= 128, "Invalid glob pattern")
+    use_regex = args.get("regex", False)
+    case_sensitive = args.get("caseSensitive", False)
+    max_results = args.get("maxResults", 50)
+    _require(type(use_regex) is bool and type(case_sensitive) is bool, "regex and caseSensitive must be boolean")
+    _require(type(max_results) is int and 1 <= max_results <= 100, "maxResults must be an integer in 1..100")
+
+    flags = 0 if case_sensitive else re.IGNORECASE
+    try:
+        pattern = re.compile(query if use_regex else re.escape(query), flags)
+    except re.error as exc:
+        raise _Denied(f"Invalid regex: {exc}")
+
+    base_parts = [] if rel_base == "." else _parts(rel_base)
+    start_dir = _directory(stack, root, base_parts, data)
+    use_posix = _use_posix_dirfd()
+
+    matches: list[dict] = []
+    files_scanned = 0
+    truncated = False
+
+    def _walk(dir_handle, parts):
+        nonlocal files_scanned, truncated
+        if len(matches) >= max_results or files_scanned >= _SEARCH_MAX_FILES or len(parts) >= 12:
+            truncated = True
+            return
+        with os.scandir(dir_handle) as items:
+            entries = sorted(items, key=lambda e: e.name)
+        for item in entries:
+            if len(matches) >= max_results or files_scanned >= _SEARCH_MAX_FILES:
+                truncated = True
+                return
+            if not _allowed(item.name):
+                continue
+            if not use_posix and _is_reparse_or_link(Path(item.path)):
+                continue
+            try:
+                info = item.stat(follow_symlinks=False) if use_posix else os.lstat(item.path)
+            except OSError:
+                continue
+            rel_parts = [*parts, item.name]
+            rel_posix = "/".join(rel_parts)
+            if stat.S_ISDIR(info.st_mode):
+                try:
+                    with ExitStack() as sub_stack:
+                        sub_dir = _directory(sub_stack, root, rel_parts, data)
+                        _walk(sub_dir, rel_parts)
+                except (_Denied, OSError):
+                    continue
+            elif (
+                stat.S_ISREG(info.st_mode)
+                and info.st_nlink == 1
+                and Path(item.name).suffix.lower() in _TEXT
+                and info.st_size <= _SEARCH_MAX_FILE_BYTES
+            ):
+                if glob_pat and not (fnmatch.fnmatch(item.name, glob_pat) or fnmatch.fnmatch(rel_posix, glob_pat)):
+                    continue
+                files_scanned += 1
+                try:
+                    content, _, _ = _read(dir_handle, item.name, max_bytes=_SEARCH_MAX_FILE_BYTES)
+                except (_Denied, OSError, UnicodeDecodeError):
+                    continue
+                for idx, line in enumerate(content.splitlines(), 1):
+                    m = pattern.search(line)
+                    if not m:
+                        continue
+                    matches.append(
+                        {
+                            "path": rel_posix,
+                            "line": idx,
+                            "column": m.start() + 1,
+                            "preview": line.strip()[:240],
+                        }
+                    )
+                    if len(matches) >= max_results:
+                        truncated = True
+                        return
+
+    _walk(start_dir, base_parts)
+    _require(active(), "Project context changed")
+    return _ok(
+        f"Found {len(matches)} matches across {files_scanned} files",
+        query=query,
+        path=rel_base,
+        matches=matches,
+        totalMatches=len(matches),
+        filesScanned=files_scanned,
+        truncated=truncated,
+    )
+
+
+def _invoke(name, args, ctx, pending):
+    _require(name in SCHEMAS and isinstance(args, dict) and len(args) <= 6)
+    if name not in ("project.read_range", "project.search"):
+        _require(
+            len(args) <= 4
+            and all(isinstance(v, str) and len(v) <= _LIMIT for v in args.values())
+        )
     root, data = ctx["root"], ctx["dataDir"]
     active = ctx["context_ok"]
     _require(
@@ -580,6 +752,16 @@ def _invoke(name, args, ctx, pending):
     with ExitStack() as stack:
         if name in ("project.create", "project.patch", "project.undo"):
             return _write(name, args, ctx, pending, stack)
+        if name == "project.search":
+            _require(args.keys() <= {"query", "path", "glob", "regex", "caseSensitive", "maxResults"})
+            return _search_project(stack, root, data, args, active)
+        if name == "project.read_range":
+            _require(args.keys() <= {"path", "startLine", "endLine", "maxChars"})
+            path = args.get("path", "")
+            _require(isinstance(path, str) and bool(path), "path is required")
+            parts = _parts(path)
+            directory = _directory(stack, root, parts[:-1], data)
+            return _read_range(directory, parts[-1], path, args, active)
         _require(args.keys() <= ({"path", "version"} if name == "project.check" else {"path"}))
         listing = name == "project.list"
         path = args.get("path", "." if listing else "")
