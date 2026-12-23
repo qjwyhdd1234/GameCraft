@@ -1,12 +1,17 @@
 """Tools registered by capability. No object noun or model name selects a handler."""
 
+from __future__ import annotations
+
+from typing import Any
+
 from ..knowledge import search_skills, load_skill_section
 from . import project, editors, tasks as task_tools
+
+SCHEMA_VERSION = "1.0"
 
 READS = frozenset(
     (
         "scene.inspect",
-        "scene.overview",
         "stage.read",
         "model.inspect",
         "model.list",
@@ -27,9 +32,15 @@ LABELS = {
     "model.patch": "精修模型",
     "stage.read": "读取编辑器",
     "stage.edit": "更新并核对画布",
+    "stage.refine": "局部精修画布对象",
+    "project.list": "列出项目目录",
     "project.read": "读取项目文件",
+    "project.check": "检查项目文件",
     "project.create": "创建并校验文件",
     "project.patch": "应用并校验文件差异",
+    "skills.search": "搜索经验知识",
+    "skills.read": "读取经验知识",
+    "tools.describe": "查看当前可用工具能力",
     "task.inspect": "读取任务进度",
     "task.create": "创建新任务",
     "task.resume": "恢复历史任务",
@@ -40,30 +51,223 @@ LABELS = {
 }
 
 
-def registry(ctx):
+def _module_for_name(name: str) -> str:
+    return name.split(".", 1)[0] if "." in name else "runtime"
+
+
+def catalog(ctx: dict[str, Any], *, include_unavailable: bool = False) -> list[dict[str, Any]]:
+    """Single source of truth for runtime tool definitions, availability, and handlers."""
+    from . import authz, scene
+
+    is_worker = bool(ctx.get("worker"))
+    ro = authz.is_read_only(ctx)
+    has_studio = bool(ctx.get("allowStudio") and ctx.get("studioId"))
+
+    module_specs: list[tuple[Any, bool, str]] = [
+        (project, True, ""),
+        (editors, not is_worker, "worker_forbidden" if is_worker else ""),
+        (task_tools, not is_worker, "worker_forbidden" if is_worker else ""),
+        (
+            scene,
+            has_studio,
+            "" if has_studio else ("studio_disabled" if not ctx.get("allowStudio") else "studio_unavailable"),
+        ),
+    ]
+
+    entries: list[dict[str, Any]] = []
+    for mod, enabled, disabled_reason in module_specs:
+        for name, desc in mod.SCHEMAS.items():
+            if name.endswith(".undo"):
+                continue
+            if not enabled:
+                if include_unavailable:
+                    entries.append(
+                        {
+                            "name": name,
+                            "description": desc,
+                            "label": LABELS.get(name, name),
+                            "group": _module_for_name(name),
+                            "effect": authz.operation_effect(name),
+                            "available": False,
+                            "reason": disabled_reason,
+                            "schemaVersion": SCHEMA_VERSION,
+                            "_handler": mod.invoke,
+                        }
+                    )
+                continue
+            if ro and name not in READS:
+                if include_unavailable:
+                    entries.append(
+                        {
+                            "name": name,
+                            "description": desc,
+                            "label": LABELS.get(name, name),
+                            "group": _module_for_name(name),
+                            "effect": authz.operation_effect(name),
+                            "available": False,
+                            "reason": "preview_only" if ctx.get("previewOnly") is True else "read_only",
+                            "schemaVersion": SCHEMA_VERSION,
+                            "_handler": mod.invoke,
+                        }
+                    )
+                continue
+            entries.append(
+                {
+                    "name": name,
+                    "description": desc,
+                    "label": LABELS.get(name, name),
+                    "group": _module_for_name(name),
+                    "effect": authz.operation_effect(name),
+                    "available": True,
+                    "reason": "",
+                    "schemaVersion": SCHEMA_VERSION,
+                    "_handler": mod.invoke,
+                }
+            )
+
+    builtin_reads = (
+        ("skills.search", "{query:string, cluster?:string, limit?:number} search expert knowledge", knowledge),
+        ("skills.read", "{id:string, section?:string, cursor?:string, maxChars?:number} read expert knowledge with pagination", knowledge),
+        ("tools.describe", "{name?:string, names?:string[], includeUnavailable?:boolean} inspect current runtime tool catalog", describe_tools),
+    )
+    for name, desc, handler in builtin_reads:
+        entries.append(
+            {
+                "name": name,
+                "description": desc,
+                "label": LABELS.get(name, name),
+                "group": _module_for_name(name),
+                "effect": "read",
+                "available": True,
+                "reason": "",
+                "schemaVersion": SCHEMA_VERSION,
+                "_handler": handler,
+            }
+        )
+    return entries
+
+
+def _public_entry(entry: dict[str, Any]) -> dict[str, Any]:
+    return {k: v for k, v in entry.items() if k != "_handler"}
+
+
+def runtime_capabilities_snapshot(ctx: dict[str, Any], *, include_unavailable: bool = True) -> dict[str, Any]:
+    """Return a clean JSON snapshot of the runtime's real capability catalog."""
     from . import authz
 
-    modules = [project]
-    if not ctx["worker"]:
-        modules.append(editors)
-        modules.append(task_tools)
-    if ctx["allowStudio"] and ctx.get("studioId"):
-        from . import scene
+    items = [_public_entry(e) for e in catalog(ctx, include_unavailable=include_unavailable)]
+    available = [e for e in items if e["available"]]
+    unavailable = [e for e in items if not e["available"]]
+    groups: dict[str, int] = {}
+    for e in available:
+        grp = e["group"]
+        groups[grp] = groups.get(grp, 0) + 1
+    return {
+        "ok": True,
+        "source": "agent_runtime",
+        "schemaVersion": SCHEMA_VERSION,
+        "mode": str(ctx.get("mode") or "agent"),
+        "readOnly": authz.is_read_only(ctx),
+        "previewOnly": bool(ctx.get("previewOnly") is True),
+        "worker": bool(ctx.get("worker")),
+        "allowStudio": bool(ctx.get("allowStudio", True)),
+        "studioBound": bool(ctx.get("allowStudio") and ctx.get("studioId")),
+        "availableCount": len(available),
+        "unavailableCount": len(unavailable),
+        "groups": groups,
+        "tools": items,
+    }
 
-        modules.append(scene)
-    tools = authz.visible_tools(ctx, modules)
-    tools.update(
-        {
-            "skills.search": ("{query:string} search expert knowledge", knowledge),
-            "skills.read": ("{id:string} read expert knowledge", knowledge),
+
+def registry(ctx: dict[str, Any]) -> dict[str, tuple[str, Any]]:
+    return {
+        entry["name"]: (entry["description"], entry["_handler"])
+        for entry in catalog(ctx, include_unavailable=False)
+    }
+
+
+async def describe_tools(agent, name, args, ctx):
+    include_unavail = bool((args or {}).get("includeUnavailable", False))
+    all_entries = [_public_entry(e) for e in catalog(ctx, include_unavailable=True)]
+    by_name = {e["name"]: e for e in all_entries}
+
+    req_name = str((args or {}).get("name") or "").strip()
+    req_names = (args or {}).get("names")
+    if req_name:
+        hit = by_name.get(req_name)
+        if not hit:
+            return {
+                "ok": False,
+                "verified": False,
+                "mutated": False,
+                "error": f"Unknown tool: {req_name}",
+                "data": {"requested": req_name, "availableTools": sorted(e["name"] for e in all_entries if e["available"])},
+                "summary": f"未找到工具：{req_name}",
+            }
+        return {
+            "ok": True,
+            "verified": True,
+            "mutated": False,
+            "data": {"tool": hit},
+            "summary": f"已读取工具能力：{req_name}",
         }
-    )
-    return tools
+
+    if isinstance(req_names, list) and req_names:
+        selected = [by_name[str(n).strip()] for n in req_names if str(n).strip() in by_name]
+        missing = [str(n).strip() for n in req_names if str(n).strip() and str(n).strip() not in by_name]
+        return {
+            "ok": len(missing) == 0,
+            "verified": len(missing) == 0,
+            "mutated": False,
+            "data": {"tools": selected, "missing": missing},
+            "summary": f"已返回 {len(selected)} 项工具能力" + (f"（未找到：{', '.join(missing)}）" if missing else ""),
+        }
+
+    filtered = all_entries if include_unavail else [e for e in all_entries if e["available"]]
+    return {
+        "ok": True,
+        "verified": True,
+        "mutated": False,
+        "data": {
+            "schemaVersion": SCHEMA_VERSION,
+            "availableCount": sum(1 for e in all_entries if e["available"]),
+            "tools": filtered,
+        },
+        "summary": f"当前可用工具 {sum(1 for e in all_entries if e['available'])} 项",
+    }
 
 
 async def knowledge(agent, name, args, ctx):
     if name == "skills.search":
-        data = search_skills(str(args["query"]), limit=4)
-    else:
-        data = load_skill_section(str(args["id"]), max_chars=3000)
-    return {"ok": True, "verified": True, "mutated": False, "data": data, "summary": "已读取相关知识"}
+        query = str((args or {}).get("query") or "")
+        cluster = str((args or {}).get("cluster") or "")
+        limit = int((args or {}).get("limit") or 6)
+        data = search_skills(query, cluster=cluster, limit=limit)
+        if not data.get("ok", True):
+            err = str(data.get("error") or "Skill 搜索失败")
+            return {"ok": False, "verified": False, "mutated": False, "error": err, "data": data, "summary": err}
+        return {"ok": True, "verified": True, "mutated": False, "data": data, "summary": f"已搜索到 {data.get('total', 0)} 条相关知识"}
+
+    skill_id = str((args or {}).get("id") or "").strip()
+    section = str((args or {}).get("section") or "full").strip() or "full"
+    cursor = str((args or {}).get("cursor") or "").strip()
+    raw_max = (args or {}).get("maxChars")
+    try:
+        max_chars = max(200, min(14000, int(raw_max))) if raw_max is not None else 3000
+    except (TypeError, ValueError):
+        max_chars = 3000
+    data = load_skill_section(skill_id, section=section, max_chars=max_chars, cursor=cursor)
+    if not data.get("ok", False):
+        err = str(data.get("error") or f"Skill not found: {skill_id}")
+        return {
+            "ok": False,
+            "verified": False,
+            "mutated": False,
+            "error": err,
+            "data": data,
+            "summary": err,
+        }
+    summary = f"已读取知识 {data.get('skillId') or skill_id}"
+    if data.get("nextCursor"):
+        summary += f"（分片返回，可传 cursor=\"{data['nextCursor']}\" 继续读取）"
+    return {"ok": True, "verified": True, "mutated": False, "data": data, "summary": summary}

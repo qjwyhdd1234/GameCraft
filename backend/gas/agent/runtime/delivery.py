@@ -425,9 +425,44 @@ def finish(
             deliverable=artifact["deliverable"],
         )
         if is_saved_unbound:
-            receipt["undoable"] = False
-            receipt["undoKind"] = "none"
-            receipt["undoToken"] = None
+            undoable_writes = [
+                w
+                for w in verified_writes
+                if w.get("undoToken") and not ctx.get("worker") and not unknown
+            ]
+            recoveries = [
+                {
+                    "kind": "open_draft",
+                    "target": saved["draftId"],
+                    "draftId": saved["draftId"],
+                    "draftVersionId": saved["versionId"],
+                    "label": "重新打开已保存草稿",
+                }
+            ]
+            for w in undoable_writes:
+                recoveries.append(
+                    {
+                        "kind": "undo",
+                        "operationId": w.get("id"),
+                        "tool": w.get("tool"),
+                        "target": w.get("target"),
+                        "undoToken": rid,
+                        "undoable": True,
+                    }
+                )
+            receipt["recoveries"] = recoveries
+            if undoable_writes:
+                receipt["undoable"] = True
+                receipt["undoKind"] = "runtime"
+                receipt["undoToken"] = rid
+                receipt["mixedRecovery"] = True
+                receipt["partialUndo"] = len(undoable_writes) < len(verified_writes)
+                data["undoable"] = True
+                undoable = True
+            else:
+                receipt["undoable"] = False
+                receipt["undoKind"] = "none"
+                receipt["undoToken"] = None
             unbound_note = "草稿已保存，画布连接失败"
             if bind_error and unbound_note not in str(bind_error):
                 unbound_summary = f"{unbound_note}（{str(bind_error)[:140]}）"

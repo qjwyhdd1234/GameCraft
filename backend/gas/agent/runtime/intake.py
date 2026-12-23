@@ -117,7 +117,7 @@ def resolve(agent, req):
     project = agent.config_store.get_project(sess["project_id"])
     if not project or not project.get("root") or req.get("project_id") not in (None, "", project["id"]):
         raise ValueError("工程与会话不一致。")
-    worker = bool(req.get("system_prompt_extra") or req.get("project_root_override"))
+    worker = bool(req.get("is_worker") or req.get("worker"))
     root = Path(req.get("project_root_override") or project["root"]).resolve()
     if not root.is_dir():
         raise ValueError("工程目录已失效，请重新选择工程。")

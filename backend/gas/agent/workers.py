@@ -47,18 +47,6 @@ _SANDBOX_SKIP_PREFIXES = (
 _SANDBOX_SKIP_EXTS = frozenset({".rbxl", ".rbxlx", ".rbxl.lock", ".sqlite3", ".db", ".exe", ".dll", ".zip", ".7z"})
 _SANDBOX_MAX_FILE_BYTES = 8 * 1024 * 1024
 _SANDBOX_MAX_TOTAL_BYTES = 120 * 1024 * 1024
-_READONLY_TASK_RE = re.compile(
-    r"(仅只读|只读|不改文件|不要修改|未修改|核查|排查|检查清单|复用核查|只查|查看项目)",
-    re.IGNORECASE,
-)
-_NO_STUDIO_HINT_RE = re.compile(
-    r"(不连接\s*Studio|不调用\s*Studio|不要.*Studio|不操作\s*Studio|不碰\s*Studio|仅.*本地)",
-    re.IGNORECASE,
-)
-_NEED_STUDIO_HINT_RE = re.compile(
-    r"(Studio|实机|Playtest|场景|UI\s*体检|Remote|安全压测)",
-    re.IGNORECASE,
-)
 _TEXT_DIFF_EXTS = frozenset(
     {
         ".luau",
@@ -314,6 +302,8 @@ class WorkerManager:
             "toolCount": len(wk.get("tools") or []),
             "recentTools": (wk.get("tools") or [])[-6:],
             "isolated": bool(wk.get("isolated", False)),
+            "readonly": bool(wk.get("readonly", False)),
+            "allowStudio": bool(wk.get("allowStudio", False)),
             "sandboxState": wk.get("sandboxState") or "none",
             "sandboxChangedCount": int(wk.get("sandboxChangedCount") or 0),
             "sandboxQaPassed": wk.get("sandboxQaPassed"),
@@ -333,6 +323,8 @@ class WorkerManager:
         model: str | None = None,
         effort: str | None = None,
         isolated: bool | None = None,
+        readonly: bool | None = None,
+        allow_studio: bool | None = None,
     ) -> dict[str, Any]:
         proj = self.config_store.get_project(project_id)
         cfg = self.config_store.load()
@@ -346,12 +338,19 @@ class WorkerManager:
         use_model = (model if model is not None else role_model).strip()
         use_effort = (effort or role_eff or "high").strip()
 
-        is_readonly_prompt = bool(_READONLY_TASK_RE.search(prompt or ""))
+        use_readonly = bool(readonly) if readonly is not None else (clean_role == "qa")
         use_isolated = (
             bool(isolated)
             if isolated is not None
-            else (clean_role in ("modeling", "scripting") and not is_readonly_prompt)
+            else (clean_role in ("modeling", "scripting") and not use_readonly)
         )
+        use_allow_studio = (
+            bool(allow_studio)
+            if allow_studio is not None
+            else (clean_role == "map")
+        )
+        if use_isolated:
+            use_allow_studio = False
 
         wid = f"wk_{uuid.uuid4().hex[:8]}"
         short_title = title.strip() or f"{prof['label']} · {prompt.strip()[:22]}"
@@ -379,6 +378,8 @@ class WorkerManager:
             "snapshotId": "",
             "tools": [],
             "isolated": use_isolated,
+            "readonly": use_readonly,
+            "allowStudio": use_allow_studio,
             "sandboxPath": "",
             "sandboxBaseline": {},
             "sandboxState": "preparing" if use_isolated else "none",
@@ -633,16 +634,13 @@ class WorkerManager:
         wk["statusText"] = f"正在运行 {wk['roleLabel']}" + ("（沙盒隔离）…" if sandbox_root else "…")
         wk["updatedAt"] = _now_iso()
         prof = ROLE_PROFILES.get(wk["role"], ROLE_PROFILES["modeling"])
-        is_ro_task = wk["role"] == "qa" or (bool(_READONLY_TASK_RE.search(wk.get("prompt") or "")) and not wk.get("isolated"))
+        is_ro_task = bool(wk.get("readonly", wk["role"] == "qa"))
         mode = "ask" if is_ro_task else "agent"
-        if wk["role"] == "map":
-            allow_studio = True
-        elif wk["role"] == "qa":
-            p_txt = wk.get("prompt") or ""
-            allow_studio = bool(_NEED_STUDIO_HINT_RE.search(p_txt)) and not bool(_NO_STUDIO_HINT_RE.search(p_txt))
-        else:
+        if wk.get("isolated"):
             # Isolated modeling/scripting workers must NEVER touch live Roblox Studio concurrently with Lead
             allow_studio = False
+        else:
+            allow_studio = bool(wk.get("allowStudio", wk["role"] == "map"))
 
         res = await self.orchestrator.run_turn(
             session_id=wk["sessionId"],
@@ -652,6 +650,7 @@ class WorkerManager:
             effort_override=wk["effort"],
             mode=mode,
             speed="fast",
+            is_worker=True,
             project_root_override=sandbox_root,
             system_prompt_extra=prof["prefix"],
             allow_studio=allow_studio,

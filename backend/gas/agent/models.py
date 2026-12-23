@@ -384,8 +384,44 @@ def _cli_failure(provider: str, detail: str) -> str:
     return f"{name} 未成功返回，请检查 CLI 配置和服务状态。"
 
 
+_CODEX_FLAGS_CACHE: dict[tuple[str, int], frozenset[str]] = {}
+
+
+def _probe_codex_exec_flags(exe: str) -> frozenset[str]:
+    """Probe and cache supported flags for `codex exec` from `--help`."""
+    try:
+        resolved = str(Path(exe).resolve())
+        mtime_ns = Path(resolved).stat().st_mtime_ns
+    except OSError:
+        return frozenset()
+    cache_key = (resolved, mtime_ns)
+    cached = _CODEX_FLAGS_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    try:
+        kwargs: dict[str, Any] = {}
+        if os.name == "nt":
+            kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        proc = subprocess.run(
+            [exe, "exec", "--help"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=6,
+            env=build_subprocess_env(),
+            **kwargs,
+        )
+        out = (proc.stdout or b"").decode("utf-8", errors="replace") + "\n" + (proc.stderr or b"").decode("utf-8", errors="replace")
+        flags = frozenset(re.findall(r"--[a-z0-9][a-z0-9-]*", out))
+        if flags:
+            _CODEX_FLAGS_CACHE[cache_key] = flags
+        return flags
+    except (OSError, subprocess.SubprocessError):
+        return frozenset()
+
+
 def codex_exec_args(exe: str, model: str, effort: str, mode: str, resume: str = "",
-                    editor_only: bool = False, images: list[Path] | None = None) -> list[str]:
+                    editor_only: bool = False, images: list[Path] | None = None,
+                    *, supported_flags: frozenset[str] | set[str] | None = None) -> list[str]:
     sandbox = "read-only" if editor_only or mode in ("plan", "ask") else "workspace-write"
     args = [exe, "exec", "--sandbox", sandbox]
     if resume:
@@ -396,7 +432,16 @@ def codex_exec_args(exe: str, model: str, effort: str, mode: str, resume: str = 
             raise ValueError("只读规划不能续接会话。")
         if images and (len(images) > 4 or not all(img.is_file() for img in images)):
             raise ValueError("Codex 规划最多支持四张有效图片。")
-        args.extend(["--ephemeral", "--ignore-user-config", "--ignore-rules", "--no-subagents"])
+        flags = frozenset(supported_flags) if supported_flags is not None else _probe_codex_exec_flags(exe)
+        if flags and "--ephemeral" not in flags:
+            raise ValueError("当前 Codex CLI 不支持只读临时隔离（缺少 --ephemeral），已拒绝启动。")
+        args.append("--ephemeral")
+        if not flags or "--ignore-user-config" in flags:
+            args.append("--ignore-user-config")
+        if not flags or "--ignore-rules" in flags:
+            args.append("--ignore-rules")
+        if flags and "--no-subagents" in flags:
+            args.append("--no-subagents")
     if model:
         if model.startswith("-") or re.search(r"\s", model):
             raise ValueError("Codex 模型名称无效，请重新选择。")

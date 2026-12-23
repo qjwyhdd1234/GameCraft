@@ -537,6 +537,8 @@ class WorkerSpawnReq(BaseModel):
     model: str | None = None
     effort: str | None = None
     isolated: bool | None = None
+    readonly: bool | None = None
+    allow_studio: bool | None = None
 
 
 class WorkerReplyReq(BaseModel):
@@ -1385,7 +1387,7 @@ def create_app(
             if strength_allow_batch is not None
             else None
         )
-        return build_capability_manifest(
+        manifest = build_capability_manifest(
             engine=eng_kind,
             studio_connected=studio_connected,
             studio_count=studio_count,
@@ -1398,6 +1400,44 @@ def create_app(
             strength_profile=strength_profile,
             task_stage=task_stage,
         )
+        if isinstance(manifest, dict):
+            manifest = {**manifest, "source": "legacy", "legacy": True}
+        return manifest
+
+    @app.get("/api/agent/runtime/capabilities")
+    async def api_runtime_capabilities(
+        mode: str = "agent",
+        preview_only: bool = False,
+        worker: bool = False,
+        allow_studio: bool = True,
+        project_id: str | None = None,
+    ):
+        from .agent.runtime.tools import runtime_capabilities_snapshot
+
+        proj = cfg_store.get_project(project_id) if project_id else cfg_store.get_project(None)
+        studio_id = ""
+        studio_count = 0
+        try:
+            studios = await bridge.list_studios(poll_attempts=1, poll_delay=0.05)
+            studio_count = len(studios or [])
+            if studio_count > 0:
+                first = studios[0]
+                if isinstance(first, dict):
+                    studio_id = str(first.get("id") or first.get("studioId") or first.get("placeId") or "connected")
+                else:
+                    studio_id = str(first)
+        except Exception:
+            studio_id = ""
+        ctx = {
+            "mode": str(mode or "agent"),
+            "previewOnly": bool(preview_only),
+            "worker": bool(worker),
+            "allowStudio": bool(allow_studio),
+            "studioId": studio_id,
+            "studioCount": studio_count,
+            "projectId": str((proj or {}).get("id") or ""),
+        }
+        return runtime_capabilities_snapshot(ctx, include_unavailable=True)
 
     # -- Studio Status --
     @app.get("/api/models/catalog")
@@ -1720,6 +1760,8 @@ def create_app(
                 model=req.model,
                 effort=req.effort,
                 isolated=req.isolated,
+                readonly=req.readonly,
+                allow_studio=req.allow_studio,
             )
             return {"ok": True, "worker": wk}
         except Exception as exc:

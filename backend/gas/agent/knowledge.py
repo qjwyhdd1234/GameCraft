@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -1045,6 +1046,8 @@ def load_skill_section(
     section: str = "full",
     *,
     max_chars: int = 14000,
+    offset: int = 0,
+    cursor: str = "",
 ) -> dict[str, Any]:
     """On-demand lazy loader for full Skill sections or code templates."""
     path = _resolve_skill_file_path(skill_id)
@@ -1107,10 +1110,32 @@ def load_skill_section(
             }
         content = "\n\n".join(f"{s['heading']}\n{s['body']}".strip() for s in matched)
 
-    truncated = False
-    if len(content) > max_chars:
-        content = content[:max_chars] + "\n...[truncated]"
-        truncated = True
+    version = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
+    start_offset = max(0, int(offset or 0))
+    if cursor is not None and str(cursor).strip() != "":
+        cur_str = str(cursor).strip()
+        if not cur_str.isdigit():
+            return {
+                "ok": False,
+                "error": f"Invalid cursor: {cursor}",
+                "skillId": Path(skill_id).stem,
+                "version": version,
+                "availableSections": avail,
+                "sections": avail,
+            }
+        start_offset = int(cur_str)
+
+    full_content = content
+    total_chars = len(full_content)
+    safe_max = max(1, int(max_chars or 14000))
+    if start_offset > total_chars:
+        start_offset = total_chars
+
+    page = full_content[start_offset : start_offset + safe_max]
+    end_offset = start_offset + len(page)
+    truncated = end_offset < total_chars
+    next_cursor = str(end_offset) if truncated else ""
+    display_content = page + ("\n...[truncated]" if truncated else "")
 
     rel_name = str(path.relative_to(KNOWLEDGE_DIR)) if path.is_relative_to(KNOWLEDGE_DIR) else path.name
     return {
@@ -1118,8 +1143,13 @@ def load_skill_section(
         "skillId": Path(skill_id).stem,
         "file": rel_name,
         "section": section,
+        "version": version,
         "availableSections": avail,
+        "sections": avail,
+        "offset": start_offset,
+        "totalChars": total_chars,
+        "nextCursor": next_cursor,
         "truncated": truncated,
-        "estimatedTokens": estimate_tokens(content),
-        "content": content,
+        "estimatedTokens": estimate_tokens(page),
+        "content": display_content,
     }
