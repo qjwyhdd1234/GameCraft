@@ -630,6 +630,32 @@ def map_subimage_point_to_viewport_uv(
     }
 
 
+def cameras_drifted(cam_a: dict[str, Any] | None, cam_b: dict[str, Any] | None) -> bool:
+    """Unified camera drift detector shared by viewport_stream.pick_at_uv and scene.resolve."""
+    if not isinstance(cam_a, dict) or not isinstance(cam_b, dict):
+        return False
+    pa, pb = cam_a.get("position"), cam_b.get("position")
+    la, lb = cam_a.get("lookVector"), cam_b.get("lookVector")
+    if isinstance(pa, (list, tuple)) and isinstance(pb, (list, tuple)) and len(pa) == 3 and len(pb) == 3:
+        dist = math.sqrt(sum((float(pa[i]) - float(pb[i])) ** 2 for i in range(3)))
+        if dist > 0.10:
+            return True
+    if isinstance(la, (list, tuple)) and isinstance(lb, (list, tuple)) and len(la) == 3 and len(lb) == 3:
+        na = math.sqrt(sum(float(la[i]) ** 2 for i in range(3))) or 1.0
+        nb = math.sqrt(sum(float(lb[i]) ** 2 for i in range(3))) or 1.0
+        dot = sum((float(la[i]) / na) * (float(lb[i]) / nb) for i in range(3))
+        if dot < 0.995:
+            return True
+    fa, fb = cam_a.get("fov"), cam_b.get("fov")
+    if fa is not None and fb is not None and abs(float(fa) - float(fb)) > 0.5:
+        return True
+    va, vb = cam_a.get("viewportSize"), cam_b.get("viewportSize")
+    if isinstance(va, (list, tuple)) and isinstance(vb, (list, tuple)) and len(va) >= 2 and len(vb) >= 2:
+        if abs(float(va[0]) - float(vb[0])) > 1.0 or abs(float(va[1]) - float(vb[1])) > 1.0:
+            return True
+    return False
+
+
 class ViewportStreamManager:
     """Manages on-demand 30-60 FPS background Roblox Studio capture, 3D tracking & director camera."""
 
@@ -685,7 +711,10 @@ class ViewportStreamManager:
         self._turntable_active: bool = False
         self._active_focus: dict[str, Any] = {}
         self._local_highlight: dict[str, Any] | None = None
+        self._highlight_version: int = 0
+        self._last_highlight_event: dict[str, Any] | None = None
         self._latest_camera: dict[str, Any] | None = None
+        self._latest_camera_ts: float = 0.0
         self._last_candidates: list[dict[str, Any]] = []
         self._tracking_boxes: list[dict[str, Any]] = []
         self._selection_contours: list[dict[str, Any]] = []
@@ -836,6 +865,8 @@ class ViewportStreamManager:
         self._frame_ring_order.clear()
         self._pinned_frames.clear()
         self._latest_jpeg = b""
+        self._latest_camera = None
+        self._latest_camera_ts = 0.0
         self._frame_ts = 0.0
         self._frame_width = 0
         self._frame_height = 0
@@ -860,13 +891,26 @@ class ViewportStreamManager:
     def set_camera_snapshot(self, camera: dict[str, Any] | None) -> None:
         """Store the latest Studio camera snapshot for frame alignment."""
         with self._lock:
-            self._latest_camera = dict(camera) if isinstance(camera, dict) else None
+            if isinstance(camera, dict):
+                self._latest_camera = dict(camera)
+                self._latest_camera_ts = time.monotonic()
+            else:
+                self._latest_camera = None
+                self._latest_camera_ts = 0.0
 
     def set_local_highlight(self, highlight: dict[str, Any] | None) -> dict[str, Any] | None:
         """Record the user's read-only local highlight correction without mutating Studio Selection."""
         with self._lock:
+            now_ts = time.time()
             if not isinstance(highlight, dict) or not (highlight.get("fullName") or highlight.get("instanceId")):
                 self._local_highlight = None
+                self._highlight_version += 1
+                self._last_highlight_event = {
+                    "action": "clear",
+                    "highlightVersion": self._highlight_version,
+                    "highlight": None,
+                    "updatedAt": now_ts,
+                }
                 return None
             level = str(highlight.get("level") or "outer")
             if level not in ("part", "nearest", "outer"):
@@ -879,6 +923,12 @@ class ViewportStreamManager:
             outer_model_id = str(highlight.get("outerModelId") or "")
             active_path = hit_part if level == "part" else (nearest_model if level == "nearest" else outer_model)
             active_id = (hit_part_id if level == "part" else (nearest_model_id if level == "nearest" else outer_model_id)) or str(highlight.get("instanceId") or "")
+            part_box = list(highlight["partBox2d"]) if isinstance(highlight.get("partBox2d"), (list, tuple)) and len(highlight["partBox2d"]) == 4 else None
+            nearest_box = list(highlight["nearestBox2d"]) if isinstance(highlight.get("nearestBox2d"), (list, tuple)) and len(highlight["nearestBox2d"]) == 4 else None
+            outer_box = list(highlight["outerBox2d"]) if isinstance(highlight.get("outerBox2d"), (list, tuple)) and len(highlight["outerBox2d"]) == 4 else None
+            level_box = part_box if level == "part" else (nearest_box if level == "nearest" else outer_box)
+            raw_box = list(highlight["box2d"]) if isinstance(highlight.get("box2d"), (list, tuple)) and len(highlight["box2d"]) == 4 else level_box
+            self._highlight_version += 1
             stored = {
                 "candidateId": str(highlight.get("candidateId") or ""),
                 "instanceId": active_id,
@@ -892,17 +942,35 @@ class ViewportStreamManager:
                 "outerModel": outer_model,
                 "outerModelId": outer_model_id,
                 "level": level,
-                "box2d": list(highlight["box2d"]) if isinstance(highlight.get("box2d"), (list, tuple)) and len(highlight["box2d"]) == 4 else None,
+                "box2d": raw_box,
+                "partBox2d": part_box,
+                "nearestBox2d": nearest_box,
+                "outerBox2d": outer_box,
                 "frameId": highlight.get("frameId"),
                 "generation": highlight.get("generation"),
-                "updatedAt": time.time(),
+                "highlightVersion": self._highlight_version,
+                "updatedAt": now_ts,
             }
             self._local_highlight = stored
+            self._last_highlight_event = {
+                "action": "set",
+                "highlightVersion": self._highlight_version,
+                "highlight": dict(stored),
+                "updatedAt": now_ts,
+            }
             return dict(stored)
 
     def get_local_highlight(self) -> dict[str, Any] | None:
         with self._lock:
             return dict(self._local_highlight) if isinstance(self._local_highlight, dict) else None
+
+    def get_highlight_version(self) -> int:
+        with self._lock:
+            return int(self._highlight_version)
+
+    def get_last_highlight_event(self) -> dict[str, Any] | None:
+        with self._lock:
+            return dict(self._last_highlight_event) if isinstance(self._last_highlight_event, dict) else None
 
     def get_latest_frame_snapshot(self, *, max_age_sec: float = 5.0) -> dict[str, Any] | None:
         """Return an atomic snapshot of the latest frame and its binding metadata."""
@@ -1152,7 +1220,12 @@ class ViewportStreamManager:
             self._frame_width = cw_px
             self._frame_height = ch_px
             self._capture_ms = dt_ms
-            cam_snap = dict(self._latest_camera) if isinstance(self._latest_camera, dict) else None
+            cam_fresh = (
+                isinstance(self._latest_camera, dict)
+                and self._latest_camera_ts > 0.0
+                and (time.monotonic() - self._latest_camera_ts) <= 0.75
+            )
+            cam_snap = dict(self._latest_camera) if cam_fresh else None
             rec = {
                 "frameId": fid,
                 "generation": self._generation,
@@ -1697,24 +1770,7 @@ return "OK"
     # ------------------------------------------------------------------
     # Live 3D Raycast Pick + WorldToViewportPoint Tracking Overlay
     # ------------------------------------------------------------------
-    @staticmethod
-    def _cameras_drifted(cam_a: dict[str, Any] | None, cam_b: dict[str, Any] | None) -> bool:
-        if not isinstance(cam_a, dict) or not isinstance(cam_b, dict):
-            return False
-        pa, pb = cam_a.get("position"), cam_b.get("position")
-        la, lb = cam_a.get("lookVector"), cam_b.get("lookVector")
-        if isinstance(pa, (list, tuple)) and isinstance(pb, (list, tuple)) and len(pa) == 3 and len(pb) == 3:
-            dist = math.sqrt(sum((float(pa[i]) - float(pb[i])) ** 2 for i in range(3)))
-            if dist > 0.25:
-                return True
-        if isinstance(la, (list, tuple)) and isinstance(lb, (list, tuple)) and len(la) == 3 and len(lb) == 3:
-            dot = sum(float(la[i]) * float(lb[i]) for i in range(3))
-            if dot < 0.995:
-                return True
-        fa, fb = cam_a.get("fov"), cam_b.get("fov")
-        if fa is not None and fb is not None and abs(float(fa) - float(fb)) > 0.5:
-            return True
-        return False
+    _cameras_drifted = staticmethod(cameras_drifted)
 
     async def pick_at_uv(
         self,
@@ -1729,7 +1785,7 @@ return "OK"
         crop_rect_px: list[float] | tuple[float, float, float, float] | None = None,
         subimage_size_px: list[int] | tuple[int, int] | None = None,
     ) -> dict[str, Any]:
-        """Cast a 3D ray from normalized (u, v) on the live canvas, returning 3-tier hierarchy & 2D box (read-only by default)."""
+        """Cast a 3D ray from normalized (u, v) on the live canvas, returning 3-tier hierarchy & 2D boxes (read-only by default)."""
         bound: dict[str, Any] | None = None
         if frame_id is not None:
             bound = self.get_frame(frame_id, generation=generation)
@@ -1755,8 +1811,9 @@ return "OK"
             )
             if not mapped.get("ok"):
                 return mapped
-            u = float(mapped["u"])
-            v = float(mapped["v"])
+            uv_pair = mapped["uv"]
+            u = float(uv_pair[0])
+            v = float(uv_pair[1])
         u = max(0.0, min(1.0, float(u)))
         v = max(0.0, min(1.0, float(v)))
         self.boost_activity(3.0)
@@ -1782,11 +1839,51 @@ if not hit or not hit.Instance then
 end
 local function _gcId(obj)
     if not obj then return "" end
+    local okG, g = pcall(function() return obj:GetAttribute("GameCraftObjectId") end)
+    if okG and type(g) == "string" and #g > 0 then return g end
     local okAttr, attr = pcall(function() return obj:GetAttribute("gc_id") end)
     if okAttr and type(attr) == "string" and #attr > 0 then return attr end
-    local okDbg, dbg = pcall(function() return obj:GetDebugId(0) end)
-    if okDbg and type(dbg) == "string" and #dbg > 0 then return dbg end
+    local okDbg, dbg = pcall(function() return obj:GetDebugId(32) end)
+    if okDbg and type(dbg) == "string" and #dbg > 0 then return "debug:" .. dbg end
     return obj:GetFullName()
+end
+local function _projectBox(o)
+    if not o then return nil end
+    local c, s
+    if o:IsA("Model") then
+        local okB, bc, bs = pcall(function() return o:GetBoundingBox() end)
+        if okB and bs then c, s = bc, bs end
+    elseif o:IsA("BasePart") then
+        c, s = o.CFrame, o.Size
+    end
+    if not c or not s then return nil end
+    local hx, hy, hz = s.X * 0.5, s.Y * 0.5, s.Z * 0.5
+    local minU, minV, maxU, maxV = 1, 1, 0, 0
+    local anyIn = false
+    for _, sx in ipairs({{-1, 1}}) do
+        for _, sy in ipairs({{-1, 1}}) do
+            for _, szs in ipairs({{-1, 1}}) do
+                local wp = c:PointToWorldSpace(Vector3.new(sx * hx, sy * hy, szs * hz))
+                local sp = cam:WorldToViewportPoint(wp)
+                if sp.Z > 0 then
+                    anyIn = true
+                    local pu = sp.X / math.max(1, vs.X)
+                    local pv = sp.Y / math.max(1, vs.Y)
+                    minU = math.min(minU, pu)
+                    minV = math.min(minV, pv)
+                    maxU = math.max(maxU, pu)
+                    maxV = math.max(maxV, pv)
+                end
+            end
+        end
+    end
+    if not anyIn then return nil end
+    return {{
+        u1 = math.clamp(minU, 0, 1),
+        v1 = math.clamp(minV, 0, 1),
+        u2 = math.clamp(maxU, 0, 1),
+        v2 = math.clamp(maxV, 0, 1),
+    }}
 end
 local inst = hit.Instance
 local nearestModel = inst
@@ -1812,26 +1909,9 @@ if target:IsA("Model") then
 else
     cf, sz = target.CFrame, target.Size
 end
-local hx, hy, hz = sz.X * 0.5, sz.Y * 0.5, sz.Z * 0.5
-local minU, minV, maxU, maxV = 1, 1, 0, 0
-local anyIn = false
-for _, sx in ipairs({{-1, 1}}) do
-    for _, sy in ipairs({{-1, 1}}) do
-        for _, szs in ipairs({{-1, 1}}) do
-            local wp = cf:PointToWorldSpace(Vector3.new(sx * hx, sy * hy, szs * hz))
-            local sp = cam:WorldToViewportPoint(wp)
-            if sp.Z > 0 then
-                anyIn = true
-                local pu = sp.X / math.max(1, vs.X)
-                local pv = sp.Y / math.max(1, vs.Y)
-                minU = math.min(minU, pu)
-                minV = math.min(minV, pv)
-                maxU = math.max(maxU, pu)
-                maxV = math.max(maxV, pv)
-            end
-        end
-    end
-end
+local partBox = _projectBox(inst)
+local nearestBox = _projectBox(nearestModel)
+local outerBox = _projectBox(outerModel)
 return HttpService:JSONEncode({{
     ok = true,
     name = target.Name,
@@ -1845,29 +1925,27 @@ return HttpService:JSONEncode({{
     nearestModelId = _gcId(nearestModel),
     outerModel = outerModel:GetFullName(),
     outerModelId = _gcId(outerModel),
+    partBox = partBox,
+    nearestBox = nearestBox,
+    outerBox = outerBox,
     ancestors = {{
-        {{level = "part", name = inst.Name, fullName = inst:GetFullName(), className = inst.ClassName, instanceId = _gcId(inst)}},
-        {{level = "nearest", name = nearestModel.Name, fullName = nearestModel:GetFullName(), className = nearestModel.ClassName, instanceId = _gcId(nearestModel)}},
-        {{level = "outer", name = outerModel.Name, fullName = outerModel:GetFullName(), className = outerModel.ClassName, instanceId = _gcId(outerModel)}},
+        {{level = "part", name = inst.Name, fullName = inst:GetFullName(), className = inst.ClassName, instanceId = _gcId(inst), box = partBox}},
+        {{level = "nearest", name = nearestModel.Name, fullName = nearestModel:GetFullName(), className = nearestModel.ClassName, instanceId = _gcId(nearestModel), box = nearestBox}},
+        {{level = "outer", name = outerModel.Name, fullName = outerModel:GetFullName(), className = outerModel.ClassName, instanceId = _gcId(outerModel), box = outerBox}},
     }},
     selectionSynced = {'true' if sync_selection else 'false'},
     camera = camInfo,
     center = {{cf.X, cf.Y, cf.Z}},
     size = {{sz.X, sz.Y, sz.Z}},
     hitPos = {{hit.Position.X, hit.Position.Y, hit.Position.Z}},
-    box = anyIn and {{
-        u1 = math.clamp(minU, 0, 1),
-        v1 = math.clamp(minV, 0, 1),
-        u2 = math.clamp(maxU, 0, 1),
-        v2 = math.clamp(maxV, 0, 1),
-    }} or nil,
+    box = outerBox,
 }})
 """
         try:
             res = await self.studio_bridge.execute_luau(luau)
             data = _extract_luau_json(res)
             if isinstance(data, dict) and isinstance(data.get("camera"), dict):
-                if bound is not None and self._cameras_drifted(bound.get("camera"), data.get("camera")):
+                if bound is not None and cameras_drifted(bound.get("camera"), data.get("camera")):
                     return {
                         "ok": False,
                         "errorCode": "CAMERA_DRIFTED",
@@ -1889,19 +1967,26 @@ return HttpService:JSONEncode({{
                     "regionLabel": "",
                 }
                 boxes = []
-                box2d = None
-                if isinstance(data.get("box"), dict):
-                    b = data["box"]
-                    box2d = [b["u1"], b["v1"], b["u2"], b["v2"]]
+                def _to_box2d(raw: Any) -> list[float] | None:
+                    if isinstance(raw, dict) and all(k in raw for k in ("u1", "v1", "u2", "v2")):
+                        return [float(raw["u1"]), float(raw["v1"]), float(raw["u2"]), float(raw["v2"])]
+                    if isinstance(raw, (list, tuple)) and len(raw) == 4:
+                        return [float(raw[0]), float(raw[1]), float(raw[2]), float(raw[3])]
+                    return None
+                box2d = _to_box2d(data.get("box"))
+                part_box2d = _to_box2d(data.get("partBox"))
+                nearest_box2d = _to_box2d(data.get("nearestBox"))
+                outer_box2d = _to_box2d(data.get("outerBox")) or box2d
+                if box2d is not None:
                     boxes.append({
                         "label": str(data.get("name") or ""),
                         "fullName": str(data.get("fullName") or ""),
                         "instanceId": str(data.get("instanceId") or ""),
                         "size": data.get("size"),
-                        "u1": b["u1"],
-                        "v1": b["v1"],
-                        "u2": b["u2"],
-                        "v2": b["v2"],
+                        "u1": box2d[0],
+                        "v1": box2d[1],
+                        "u2": box2d[2],
+                        "v2": box2d[3],
                         "primary": True,
                     })
                 with self._lock:
@@ -1919,7 +2004,10 @@ return HttpService:JSONEncode({{
                     "outerModel": data.get("outerModel") or data.get("fullName"),
                     "outerModelId": data.get("outerModelId") or data.get("instanceId"),
                     "level": "outer",
-                    "box2d": box2d,
+                    "box2d": outer_box2d,
+                    "partBox2d": part_box2d,
+                    "nearestBox2d": nearest_box2d,
+                    "outerBox2d": outer_box2d,
                     "frameId": frame_id,
                     "generation": generation,
                 })
@@ -1957,10 +2045,12 @@ local wantId = {inst_id_json}
 local wantPath = {path_json}
 local function _gcId(obj)
     if not obj then return "" end
+    local okG, g = pcall(function() return obj:GetAttribute("GameCraftObjectId") end)
+    if okG and type(g) == "string" and #g > 0 then return g end
     local okAttr, attr = pcall(function() return obj:GetAttribute("gc_id") end)
     if okAttr and type(attr) == "string" and #attr > 0 then return attr end
-    local okDbg, dbg = pcall(function() return obj:GetDebugId(0) end)
-    if okDbg and type(dbg) == "string" and #dbg > 0 then return dbg end
+    local okDbg, dbg = pcall(function() return obj:GetDebugId(32) end)
+    if okDbg and type(dbg) == "string" and #dbg > 0 then return "debug:" .. dbg end
     return ""
 end
 local found = nil

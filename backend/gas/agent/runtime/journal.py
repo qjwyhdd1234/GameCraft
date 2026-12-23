@@ -550,11 +550,24 @@ class Journal:
                         item["undoable"] = False
                         item["undone"] = True
 
+            def _patch_recoveries(rec_list):
+                if not isinstance(rec_list, list):
+                    return
+                for item in rec_list:
+                    if not isinstance(item, dict):
+                        continue
+                    oid = str(item.get("operationId") or item.get("id") or item.get("callId") or "")
+                    if oid and oid in undone_ids:
+                        item["undoable"] = False
+                        item["undone"] = True
+                        item["status"] = "undone"
+
             def _patch_receipt_obj(rec):
                 if not isinstance(rec, dict):
                     return
                 _patch_ops_list(rec.get("operations"))
                 _patch_ops_list(rec.get("undoableOperations"))
+                _patch_recoveries(rec.get("recoveries"))
                 if isinstance(rec.get("undoableOperations"), list):
                     rec["undoableOperations"] = [
                         op for op in rec["undoableOperations"]
@@ -570,6 +583,7 @@ class Journal:
 
             _patch_ops_list(data.get("operations"))
             _patch_ops_list(data.get("undoableOperations"))
+            _patch_recoveries(data.get("recoveries"))
             if isinstance(data.get("undoableOperations"), list):
                 data["undoableOperations"] = [
                     op for op in data["undoableOperations"]

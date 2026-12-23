@@ -570,6 +570,9 @@ export interface ViewportCandidateHighlight {
   fullName: string;
   className?: string;
   box2d?: [number, number, number, number];
+  partBox2d?: [number, number, number, number];
+  nearestBox2d?: [number, number, number, number];
+  outerBox2d?: [number, number, number, number];
   hitPart?: string;
   hitPartId?: string;
   nearestModel?: string;

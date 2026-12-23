@@ -53,37 +53,6 @@ _PRESERVED_SUMMARY_KEYS = (
 )
 
 
-_VISUAL_UNSEEN_MARKERS = (
-    "看不见",
-    "看不到",
-    "没有看到",
-    "未看到",
-    "没有查看",
-    "未能查看",
-    "无法查看",
-    "无法看到",
-    "看不到图片",
-    "看不见图片",
-    "看不到画面",
-    "看不见画面",
-    "请重新发送",
-    "无法判断",
-    "cannot see",
-    "can't see",
-    "unable to see",
-    "unable to view",
-    "did not receive the image",
-    "didn't receive the image",
-    "no image attached",
-    "image is missing",
-)
-
-
-def _indicates_visual_unseen(text: str) -> bool:
-    low = (text or "").strip().lower()
-    if not low:
-        return True
-    return any(marker in low for marker in _VISUAL_UNSEEN_MARKERS)
 
 
 def _visual_state(ctx: dict) -> dict:
@@ -454,6 +423,9 @@ async def run(agent, req):
             base["preferences"] = rules[:1500]
         policy = agent.policy_store.load()
         invalid = 0
+        vp_stream = getattr(agent, "viewport_stream", None)
+        seen_hl_ver = vp_stream.get_highlight_version() if vp_stream is not None and hasattr(vp_stream, "get_highlight_version") else 0
+        user_corrections: list[dict] = []
         for step in range(1, policy.max_steps_per_turn + 1):
             notes = agent.steer_broker.drain(sid)
             if notes:
@@ -463,6 +435,30 @@ async def run(agent, req):
                 ctx["instruction"] = "\n".join([req["user_text"], *edits])
                 agent.journal.event(rid, "steer", {"count": len(edits)})
                 await emit({"type": "steer_applied", "notes": notes})
+            cur_hl = vp_stream.get_local_highlight() if vp_stream is not None and hasattr(vp_stream, "get_local_highlight") else None
+            cur_hl_ver = vp_stream.get_highlight_version() if vp_stream is not None and hasattr(vp_stream, "get_highlight_version") else 0
+            if cur_hl_ver != seen_hl_ver:
+                ev_obj = vp_stream.get_last_highlight_event() if hasattr(vp_stream, "get_last_highlight_event") else None
+                corr = {
+                    "kind": "target_cleared" if cur_hl is None else "target_changed",
+                    "highlightVersion": cur_hl_ver,
+                    "previousVersion": seen_hl_ver,
+                    "highlight": cur_hl,
+                    "at": (ev_obj or {}).get("at") or time.time(),
+                }
+                user_corrections.append(corr)
+                ctx["pendingUserCorrection"] = corr
+                seen_hl_ver = cur_hl_ver
+                agent.journal.event(rid, "user_target_correction", corr)
+                await emit({"type": "user_target_correction", "correction": corr})
+            if cur_hl is not None:
+                base["localHighlight"] = cur_hl
+            else:
+                base["localHighlight"] = None
+            base["highlightVersion"] = cur_hl_ver
+            if user_corrections:
+                base["userCorrections"] = list(user_corrections)
+                base["pendingUserCorrection"] = user_corrections[-1]
             if not ctx["context_ok"]():
                 raise ValueError("当前工程或会话已改变，已停止。")
             if (
@@ -477,10 +473,12 @@ async def run(agent, req):
             base["readOnly"] = intake.read_only(ctx)
             if active_task:
                 base["task"] = _task_prompt_view(active_task)
+            step_start_hl_ver = cur_hl_ver
             await status(f"{binding.model} · 第 {step} 次决策 · 正在等待模型")
             async with asyncio.timeout(max(0, 420 - (time.monotonic() - start))):
                 raw = await decide(client, encode(base), acc, ctx, agent)
-            if agent.steer_broker.has_pending(sid):
+            post_hl_ver = vp_stream.get_highlight_version() if vp_stream is not None and hasattr(vp_stream, "get_highlight_version") else 0
+            if agent.steer_broker.has_pending(sid) or post_hl_ver != step_start_hl_ver:
                 ctx.pop("_lastVisualAttemptImages", None)
                 continue
             try:
@@ -496,14 +494,26 @@ async def run(agent, req):
             if ctx.pop("_lastVisualAttemptImages", None):
                 vs = _visual_state(ctx)
                 vs["imageResponseReceived"] = True
-                if d.kind in ("finish", "clarify", "reply"):
-                    reply_text = str(getattr(d, "message", "") or getattr(d, "reply", "") or "")
-                    if _indicates_visual_unseen(reply_text):
+                va = getattr(d, "visualAssessment", None)
+                if isinstance(va, dict):
+                    vs["visualAssessment"] = dict(va)
+                    va_status = va.get("status")
+                    va_vis = va.get("visibility")
+                    if va_status == "unseen" or va_vis == "none":
                         vs["visualReviewed"] = False
-                    else:
+                        vs["reviewStatus"] = "unseen"
+                    elif va_status == "reviewed" or va_vis in ("full", "partial"):
                         vs["visualReviewed"] = True
-                elif d.kind in ("call", "observe", "tools"):
+                        vs["reviewStatus"] = "reviewed"
+                    else:
+                        vs["visualReviewed"] = False
+                        vs["reviewStatus"] = "unknown"
+                elif d.kind == "clarify":
+                    vs["visualReviewed"] = False
+                    vs["reviewStatus"] = "unknown"
+                elif d.kind in ("finish", "call", "observe", "tools"):
                     vs["visualReviewed"] = True
+                    vs["reviewStatus"] = "assumed_from_response"
             if d.goals:
                 old_goals = list(active_task.get("goals") or []) if isinstance(active_task, dict) else []
                 old_targets = {

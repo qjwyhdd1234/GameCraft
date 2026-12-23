@@ -377,6 +377,10 @@ def finish(
         "visualReviewed": bool(raw_vs.get("visualReviewed", False)),
         "resultVisible": ctx.get("canvasVisible", raw_vs.get("resultVisible", None)),
     }
+    if raw_vs.get("reviewStatus") is not None:
+        visual_state["reviewStatus"] = raw_vs["reviewStatus"]
+    if isinstance(raw_vs.get("visualAssessment"), dict):
+        visual_state["visualAssessment"] = dict(raw_vs["visualAssessment"])
     gate = dict(
         passed=summary["gatePassed"],
         required=summary["gateRequired"],

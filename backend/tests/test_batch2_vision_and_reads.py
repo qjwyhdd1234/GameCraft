@@ -591,10 +591,9 @@ class Batch21RemediationTests(unittest.TestCase):
             self.assertTrue(tiny["ok"])
             self.assertLessEqual(len(tiny["items"][0]["content"]), 10)
 
-        # P1-02: visual unseen replies must NOT mark visualReviewed=True
-        self.assertTrue(runtime_loop._indicates_visual_unseen("我没有看到图片，请重新发送"))
-        self.assertTrue(runtime_loop._indicates_visual_unseen("看不见图片，无法判断"))
-        self.assertFalse(runtime_loop._indicates_visual_unseen("画面中两棵松树间距合理，光照自然。"))
+        # P0-00 / P1-02: keyword heuristic removed completely from loop.py
+        self.assertFalse(hasattr(runtime_loop, "_VISUAL_UNSEEN_MARKERS"))
+        self.assertFalse(hasattr(runtime_loop, "_indicates_visual_unseen"))
 
     def test_p1_04_and_p1_05_non_string_cursor_and_pure_skill_content(self) -> None:
         sample_files = sorted(knowledge.KNOWLEDGE_DIR.rglob("*.md"))
@@ -611,6 +610,416 @@ class Batch21RemediationTests(unittest.TestCase):
         self.assertNotIn("...[truncated]", page["content"])
         if page.get("hasMore"):
             self.assertIn("truncationNotice", page)
+
+
+class Batch22AiNativeAndIdentityTests(unittest.TestCase):
+    @staticmethod
+    def _make_orchestrator(td_p: Path):
+        from gas.agent.orchestrator import AgentOrchestrator
+        from gas.config import ConfigStore
+        from gas.db import StudioDB
+
+        proj = td_p / "proj"
+        proj.mkdir(exist_ok=True)
+        data_dir = td_p / "data"
+        data_dir.mkdir(exist_ok=True)
+        cfg = ConfigStore(data_dir / "config.json")
+        cfg.save(
+            {
+                "activeProjectId": "p1",
+                "projects": [{"id": "p1", "name": "P1", "root": str(proj), "kind": "roblox"}],
+                "engine": {
+                    "provider": "openai_compat",
+                    "openaiApiKey": "sk-test",
+                    "openaiBaseUrl": "http://127.0.0.1:9/v1",
+                    "model": "gpt-4.1",
+                    "openaiModel": "gpt-4.1",
+                },
+                "ui": {"theme": "dark", "splitRatio": 0.34},
+            }
+        )
+        db = StudioDB(data_dir / "studio.db")
+        sess = db.create_session("p1", "batch22-test")
+        agent = AgentOrchestrator(cfg, db, None)  # type: ignore[arg-type]
+        return proj, data_dir, cfg, db, sess, agent
+
+    @staticmethod
+    def _png_bytes(width: int = 160, height: int = 120) -> bytes:
+        import struct
+
+        ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+        return b"\x89PNG\r\n\x1a\n" + struct.pack(">I", 13) + b"IHDR" + ihdr + b"\x00\x00\x00\x00"
+
+    def test_p0_00_and_p1_02_structured_visual_assessment_no_keywords(self) -> None:
+        from unittest import mock
+
+        from gas.agent import models as m_mod
+        from gas.agent.runtime import contracts, evidence as ev_mod, loop as runtime_loop
+
+        self.assertFalse(hasattr(runtime_loop, "_VISUAL_UNSEEN_MARKERS"))
+        self.assertFalse(hasattr(runtime_loop, "_indicates_visual_unseen"))
+
+        dec_partial = contracts.Decision.parse(
+            json.dumps(
+                {
+                    "kind": "finish",
+                    "message": "树根被遮挡，但我看到了树冠和主干。",
+                    "visualAssessment": {"status": "reviewed", "visibility": "partial"},
+                }
+            )
+        )
+        self.assertEqual(dec_partial.visualAssessment, {"status": "reviewed", "visibility": "partial"})
+
+        def _run_visual_case(decision_payload: dict, req_id: str) -> dict:
+            with tempfile.TemporaryDirectory() as td:
+                _proj, data_dir, _cfg, _db, sess, agent = self._make_orchestrator(Path(td))
+                ev = ev_mod.save_screenshot_evidence(
+                    data_dir, "p1", sess["id"], "run_prev", self._png_bytes(), label="shot"
+                )
+                step = {"n": 0}
+
+                async def _fake_chat(self_adapter, *, messages, tools=None, timeout=240.0, max_429_retries=0):
+                    step["n"] += 1
+                    if step["n"] == 1:
+                        d = {
+                            "kind": "observe",
+                            "tool": "evidence.read",
+                            "args": {"evidenceId": ev["evidenceId"], "visual": True},
+                        }
+                    else:
+                        d = decision_payload
+                    return {"model": self_adapter.model, "choices": [{"message": {"content": json.dumps(d, ensure_ascii=False)}}]}
+
+                with mock.patch.object(m_mod.OpenAICompatAdapter, "chat", new=_fake_chat):
+                    return asyncio.run(
+                        agent.run_turn(
+                            session_id=sess["id"],
+                            user_text="看看画面里这棵树",
+                            request_id=req_id,
+                            allow_studio=False,
+                        )
+                    )
+
+        r_partial = _run_visual_case(
+            {
+                "kind": "finish",
+                "message": "树根被遮挡，但我看到了树冠和主干。",
+                "visualAssessment": {"status": "reviewed", "visibility": "partial"},
+            },
+            "req_b22_partial",
+        )
+        self.assertTrue(r_partial["workflow"]["visualState"]["visualReviewed"])
+        self.assertEqual(r_partial["workflow"]["visualState"]["reviewStatus"], "reviewed")
+        self.assertTrue(r_partial["workflow"]["gate"]["visualReviewed"])
+
+        r_unseen = _run_visual_case(
+            {
+                "kind": "finish",
+                "message": "画面里两棵树很清楚",
+                "visualAssessment": {"status": "unseen", "visibility": "none"},
+            },
+            "req_b22_unseen",
+        )
+        self.assertFalse(r_unseen["workflow"]["visualState"]["visualReviewed"])
+        self.assertEqual(r_unseen["workflow"]["visualState"]["reviewStatus"], "unseen")
+        self.assertFalse(r_unseen["workflow"]["gate"]["visualReviewed"])
+
+        r_clarify = _run_visual_case(
+            {
+                "kind": "clarify",
+                "message": "你想调整哪一棵？",
+            },
+            "req_b22_clarify",
+        )
+        self.assertFalse(r_clarify["workflow"]["visualState"]["visualReviewed"])
+        self.assertEqual(r_clarify["workflow"]["visualState"]["reviewStatus"], "unknown")
+        self.assertFalse(r_clarify["workflow"]["gate"]["visualReviewed"])
+
+    def test_p0_01_user_highlight_injected_and_mid_turn_change_discards_stale_decision(self) -> None:
+        from unittest import mock
+
+        from gas.agent import models as m_mod
+
+        mgr = viewport_stream.ViewportStreamManager(_FakeBridge())
+        mgr.set_local_highlight(
+            {
+                "candidateId": "01",
+                "instanceId": "gc_tree_1",
+                "name": "Tree",
+                "fullName": "Workspace.Tree",
+                "level": "outer",
+            }
+        )
+        seen_inputs: list[dict] = []
+        emitted: list[dict] = []
+
+        async def _emit(ev: dict):
+            emitted.append(ev)
+
+        async def _fake_chat(self_adapter, *, messages, tools=None, timeout=240.0, max_429_retries=0):
+            user_content = messages[-1]["content"]
+            payload = json.loads(user_content) if isinstance(user_content, str) else {}
+            seen_inputs.append(payload)
+            if len(seen_inputs) == 1:
+                mgr.set_local_highlight(
+                    {
+                        "candidateId": "02",
+                        "instanceId": "gc_tree_2_trunk",
+                        "name": "Trunk",
+                        "fullName": "Workspace.Tree.Trunk",
+                        "level": "part",
+                        "hitPart": "Workspace.Tree.Trunk",
+                        "hitPartId": "gc_tree_2_trunk",
+                    }
+                )
+                d = {"kind": "finish", "message": "STALE_REPLY_FOR_TREE_1"}
+            else:
+                d = {"kind": "finish", "message": "UPDATED_FOR_TREE_2_TRUNK"}
+            return {"model": self_adapter.model, "choices": [{"message": {"content": json.dumps(d, ensure_ascii=False)}}]}
+
+        with tempfile.TemporaryDirectory() as td:
+            _proj, _data_dir, _cfg, _db, sess, agent = self._make_orchestrator(Path(td))
+            agent.viewport_stream = mgr
+            with mock.patch.object(m_mod.OpenAICompatAdapter, "chat", new=_fake_chat):
+                out = asyncio.run(
+                    agent.run_turn(
+                        session_id=sess["id"],
+                        user_text="把这棵树调高一点",
+                        request_id="req_b22_hl",
+                        allow_studio=False,
+                        emit=_emit,
+                    )
+                )
+
+        self.assertEqual(len(seen_inputs), 2)
+        self.assertEqual(seen_inputs[0]["localHighlight"]["instanceId"], "gc_tree_1")
+        self.assertEqual(seen_inputs[1]["localHighlight"]["instanceId"], "gc_tree_2_trunk")
+        self.assertEqual(seen_inputs[1]["pendingUserCorrection"]["kind"], "target_changed")
+        self.assertEqual(out["reply"], "UPDATED_FOR_TREE_2_TRUNK")
+        self.assertTrue(any(ev.get("type") == "user_target_correction" for ev in emitted))
+
+        prev_ver = mgr.get_highlight_version()
+        mgr.set_local_highlight(None)
+        self.assertEqual(mgr.get_highlight_version(), prev_ver + 1)
+        self.assertEqual(mgr.get_last_highlight_event()["action"], "clear")
+
+    def test_p0_02_unified_id_scoped_observation_and_same_name_disambiguation(self) -> None:
+        self.assertIn('GetAttribute("GameCraftObjectId")', scene_luau.SCRIPT)
+        self.assertIn('GetAttribute("gc_id")', scene_luau.SCRIPT)
+
+        mgr = viewport_stream.ViewportStreamManager(_FakeBridge())
+        mgr._crop_mode = "full"
+        mgr._ingest_bgr_frame(np.full((120, 160, 3), 90, dtype=np.uint8), 0.0)
+        snap1 = mgr.get_latest_frame_snapshot()
+        assert snap1 is not None
+        mgr._ingest_bgr_frame(np.full((120, 160, 3), 100, dtype=np.uint8), 0.0)
+        snap2 = mgr.get_latest_frame_snapshot()
+        assert snap2 is not None
+        self.assertNotEqual(snap1["frameId"], snap2["frameId"])
+
+        identity = {"workspace": "w1", "place": "1", "universe": "2", "version": "3"}
+        bridge = _FakeBridge(
+            responses=[
+                {
+                    "ok": True,
+                    "candidates": [
+                        {
+                            "candidateId": "01",
+                            "id": "gc_tree_a",
+                            "name": "Tree",
+                            "className": "Model",
+                            "fullName": "Workspace.Tree",
+                            "box2d": [0.1, 0.2, 0.3, 0.6],
+                        },
+                        {
+                            "candidateId": "02",
+                            "id": "gc_tree_b",
+                            "name": "Tree",
+                            "className": "Model",
+                            "fullName": "Workspace.Tree",
+                            "box2d": [0.6, 0.2, 0.8, 0.6],
+                        },
+                    ],
+                    "count": 2,
+                    "viewportSize": [872, 440],
+                }
+            ]
+        )
+        agent = SimpleNamespace(studio_bridge=bridge, viewport_stream=mgr)
+        ctx = {
+            "allowStudio": True,
+            "context_ok": lambda: True,
+            "studioId": "studio_1",
+            "studioFile": "demo.rbxl",
+            "studioTarget": {"file": "demo.rbxl", "name": "demo", "placeName": "demo", "placeId": 1, "universeId": 2},
+            "sceneIdentity": identity,
+            "sceneSelection": [],
+            "projectId": "p1",
+            "sessionId": "s1",
+        }
+
+        r1 = asyncio.run(
+            scene.invoke(
+                agent,
+                "scene.resolve",
+                {"frameId": snap1["frameId"], "generation": snap1["generation"], "box": [0.0, 0.0, 1.0, 1.0]},
+                ctx,
+            )
+        )
+        self.assertTrue(r1["ok"])
+        obs_id = r1["data"].get("observationId")
+        self.assertTrue(isinstance(obs_id, str) and obs_id.startswith("obs_"))
+
+        # Cross-frame candidate lookup MUST NOT leak snap1's "02" onto snap2
+        cross_frame = asyncio.run(
+            scene.invoke(
+                agent,
+                "scene.resolve",
+                {"frameId": snap2["frameId"], "generation": snap2["generation"], "candidate": "02"},
+                ctx,
+            )
+        )
+        self.assertFalse(cross_frame["ok"])
+
+        # Same-name fullName without localHighlight MUST reject with AMBIGUOUS_TARGET
+        ambig = asyncio.run(
+            scene.invoke(
+                agent,
+                "scene.resolve",
+                {
+                    "frameId": snap1["frameId"],
+                    "generation": snap1["generation"],
+                    "observationId": obs_id,
+                    "candidate": "Workspace.Tree",
+                },
+                ctx,
+            )
+        )
+        self.assertFalse(ambig["ok"])
+        self.assertEqual(ambig["errorCode"], "AMBIGUOUS_TARGET")
+
+        # Setting localHighlight.instanceId disambiguates the shared fullName
+        mgr.set_local_highlight({"fullName": "Workspace.Tree", "instanceId": "gc_tree_b", "level": "outer"})
+        disambig = asyncio.run(
+            scene.invoke(
+                agent,
+                "scene.resolve",
+                {
+                    "frameId": snap1["frameId"],
+                    "generation": snap1["generation"],
+                    "observationId": obs_id,
+                    "candidate": "Workspace.Tree",
+                },
+                ctx,
+            )
+        )
+        self.assertTrue(disambig["ok"], disambig)
+        self.assertEqual(disambig["data"]["primary"]["id"], "gc_tree_b")
+
+    def test_p0_03_subimage_pick_unified_camera_drift_and_stop_clears_camera(self) -> None:
+        cam_base = {"position": [0.0, 10.0, 20.0], "lookVector": [0.0, 0.0, -1.0], "fov": 52.0, "viewportSize": [872, 440]}
+        cam_fov = {**cam_base, "fov": 75.0}
+        cam_pos = {**cam_base, "position": [0.15, 10.0, 20.0]}
+        cam_vp = {**cam_base, "viewportSize": [440, 872]}
+
+        self.assertFalse(viewport_stream.cameras_drifted(cam_base, dict(cam_base)))
+        self.assertTrue(viewport_stream.cameras_drifted(cam_base, cam_fov))
+        self.assertTrue(viewport_stream.cameras_drifted(cam_base, cam_pos))
+        self.assertTrue(viewport_stream.cameras_drifted(cam_base, cam_vp))
+
+        bridge = _FakeBridge(
+            responses=[
+                {
+                    "ok": True,
+                    "name": "Tree",
+                    "partName": "Trunk",
+                    "className": "Model",
+                    "fullName": "Workspace.Tree",
+                    "instanceId": "gc_tree_1",
+                    "hitPart": "Workspace.Tree.Trunk",
+                    "hitPartId": "gc_trunk_1",
+                    "nearestModel": "Workspace.Tree",
+                    "nearestModelId": "gc_tree_1",
+                    "outerModel": "Workspace.Tree",
+                    "outerModelId": "gc_tree_1",
+                    "camera": cam_base,
+                    "partBox": {"u1": 0.35, "v1": 0.4, "u2": 0.4, "v2": 0.6},
+                    "nearestBox": {"u1": 0.3, "v1": 0.2, "u2": 0.45, "v2": 0.6},
+                    "outerBox": {"u1": 0.3, "v1": 0.2, "u2": 0.45, "v2": 0.6},
+                    "box": {"u1": 0.3, "v1": 0.2, "u2": 0.45, "v2": 0.6},
+                }
+            ]
+        )
+        mgr = viewport_stream.ViewportStreamManager(bridge)
+        mgr._crop_mode = "full"
+        mgr._running = True
+        mgr.set_camera_snapshot(cam_base)
+        mgr._ingest_bgr_frame(np.full((900, 1600, 3), 80, dtype=np.uint8), 0.0)
+        snap = mgr.get_latest_frame_snapshot()
+        assert snap is not None
+        self.assertEqual(snap["alignment"], "camera_aligned")
+
+        res = asyncio.run(
+            mgr.pick_at_uv(
+                0.0,
+                0.0,
+                frame_id=snap["frameId"],
+                generation=snap["generation"],
+                subimage_point_px=(80, 45),
+                viewport_rect_px=(160, 90, 1280, 720),
+                crop_rect_px=(480, 270, 640, 360),
+                subimage_size_px=(320, 180),
+            )
+        )
+        self.assertTrue(res["ok"], res)
+        self.assertIn("vs.X * 0.375000, vs.Y * 0.375000", bridge.calls[0]["code"])
+        self.assertIn('GetAttribute("GameCraftObjectId")', bridge.calls[0]["code"])
+
+        mgr.stop()
+        mgr._running = True
+        mgr._ingest_bgr_frame(np.full((120, 160, 3), 70, dtype=np.uint8), 0.0)
+        snap_after = mgr.get_latest_frame_snapshot()
+        assert snap_after is not None
+        self.assertEqual(snap_after["alignment"], "image_only")
+        self.assertIsNone(snap_after["camera"])
+
+    def test_p1_01_partial_undo_persists_recoveries_across_db_reopen(self) -> None:
+        from gas.agent.runtime.journal import Journal
+        from gas.db import StudioDB
+
+        with tempfile.TemporaryDirectory() as td:
+            db_path = Path(td) / "studio.db"
+            db1 = StudioDB(db_path)
+            j1 = Journal(db1)
+            run_id, _ = j1.accept("s1", "p1", "req_partial_1", "fp_1", {"worker": False})
+            j1.finish(
+                run_id,
+                "completed",
+                {
+                    "runId": run_id,
+                    "reply": "done",
+                    "operationReceipt": {
+                        "operationIds": ["op_a", "op_b"],
+                        "recoveries": [
+                            {"operationId": "op_a", "label": "A", "undoable": True, "undone": False, "status": "applied"},
+                            {"operationId": "op_b", "label": "B", "undoable": True, "undone": False, "status": "applied"},
+                        ],
+                    },
+                },
+            )
+            j1.record_partial_undo(run_id, undone_ids={"op_a"}, remaining_ids=["op_b"])
+
+            db2 = StudioDB(db_path)
+            j2 = Journal(db2)
+            row = j2.lookup("s1", "p1", run_id)
+            rec = json.loads(row["response"])
+            recoveries = rec["operationReceipt"]["recoveries"]
+            by_id = {r["operationId"]: r for r in recoveries}
+            self.assertFalse(by_id["op_a"]["undoable"])
+            self.assertTrue(by_id["op_a"]["undone"])
+            self.assertEqual(by_id["op_a"]["status"], "undone")
+            self.assertTrue(by_id["op_b"]["undoable"])
+            self.assertFalse(by_id["op_b"]["undone"])
 
 
 if __name__ == "__main__":

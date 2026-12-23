@@ -16,6 +16,8 @@ end
 local function oid(o)
     local id = o:GetAttribute("GameCraftObjectId")
     if type(id) == "string" and id ~= "" then return id end
+    local gc = o:GetAttribute("gc_id")
+    if type(gc) == "string" and gc ~= "" then return gc end
     local d = debugId(o)
     return d ~= "" and ("debug:" .. d) or ""
 end

@@ -36,7 +36,7 @@ SCHEMAS: dict[str, str] = {
         "captures the latest live Studio viewport image and saves it as verifiable evidence (read-only)."
     ),
     "scene.resolve": (
-        '{"frameId?":1,"generation?":1,"candidate?":"01","uv?":[u,v],"box?":[u1,v1,u2,v2]} '
+        '{"frameId?":1,"generation?":1,"observationId?":"obs_...","candidate?":"01","uv?":[u,v],"box?":[u1,v1,u2,v2]} '
         "resolves a candidate, viewport UV point, or normalized box to read-only Studio targets "
         "and issues a host-managed targetRef without mutating Studio selection or camera."
     ),
@@ -152,13 +152,15 @@ def _validate(name: str, args: Json) -> None:
                 v = args[vec_key]
                 _check(isinstance(v, list) and len(v) == 3 and all(_number(n, -100000, 100000) for n in v), f"Invalid {vec_key}")
     elif name == "scene.resolve":
-        _check(set(args) <= {"frameId", "generation", "candidate", "uv", "box"}, SCHEMAS[name])
+        _check(set(args) <= {"frameId", "generation", "observationId", "candidate", "uv", "box"}, SCHEMAS[name])
         modes = [k for k in ("candidate", "uv", "box") if k in args and args[k] is not None]
         _check(len(modes) == 1, "scene.resolve requires exactly one of candidate, uv, or box")
         if "frameId" in args and args["frameId"] is not None:
             _check(type(args["frameId"]) is int and args["frameId"] >= 1, "frameId must be a positive integer")
         if "generation" in args and args["generation"] is not None:
             _check(type(args["generation"]) is int and args["generation"] >= 1, "generation must be a positive integer")
+        if "observationId" in args and args["observationId"] is not None:
+            _check(isinstance(args["observationId"], str) and 1 <= len(args["observationId"].strip()) <= 64, "Invalid observationId")
         if "candidate" in args and args["candidate"] is not None:
             _check(isinstance(args["candidate"], str) and 1 <= len(args["candidate"].strip()) <= 64, "Invalid candidate")
         if "uv" in args and args["uv"] is not None:
@@ -508,56 +510,126 @@ class _Scene:
         viewport_size = None
         resolved_camera: Json | None = None
         spatial_alignment = bound_frame.get("alignment", "image_only") if isinstance(bound_frame, dict) else "live_studio"
+        scene_id_key = _digest(self.binding.get("sceneIdentity") or {})
+        obs_id_arg = str(args.get("observationId") or "").strip() or None
+        observation_id: str | None = obs_id_arg
+
+        def _norm_cand(c: Json) -> Json:
+            out = dict(c)
+            uid_val = str(out.get("instanceId") or out.get("id") or "")
+            if uid_val:
+                out["id"] = uid_val
+                out["instanceId"] = uid_val
+            return out
 
         if args.get("candidate") is not None:
             want = str(args["candidate"]).strip()
-            pool: list[Json] = []
+            observations = self.ctx.get("_observations") if isinstance(self.ctx.get("_observations"), dict) else {}
+            obs_index = self.ctx.get("_observationIndex") if isinstance(self.ctx.get("_observationIndex"), dict) else {}
+            active_hl = vs.get_local_highlight() if vs is not None and hasattr(vs, "get_local_highlight") else None
 
-            # 1) Check frame-scoped candidate index first (populated by prior scene.resolve calls)
-            cand_index = self.ctx.get("_candidateIndex")
-            if isinstance(cand_index, dict):
-                if frame_id is not None:
-                    scoped = cand_index.get((frame_id, generation))
-                    if isinstance(scoped, list):
-                        pool.extend(item for item in scoped if isinstance(item, dict))
-                for _k, scoped_list in reversed(list(cand_index.items())):
-                    if isinstance(scoped_list, list):
-                        pool.extend(item for item in scoped_list if isinstance(item, dict))
-
-            # 2) Check ctx["candidates"], active user highlight, stored _targetRefs, and ctx["picks"]
-            if vs is not None and hasattr(vs, "get_local_highlight"):
-                hl = vs.get_local_highlight()
-                if isinstance(hl, dict):
-                    pool.append(hl)
-            for key in ("candidates", "picks"):
-                raw_list = self.ctx.get(key)
-                if isinstance(raw_list, list):
-                    pool.extend(item for item in raw_list if isinstance(item, dict))
+            # 1) Direct targetRef lookup (strictly respecting requested frameId/generation/studioId)
             trefs = self.ctx.get("_targetRefs")
-            if isinstance(trefs, dict):
-                if want in trefs and isinstance(trefs[want], dict):
-                    primary_hit = trefs[want].get("primary")
-                    if isinstance(primary_hit, dict):
-                        candidates.append(dict(primary_hit))
-                if not candidates:
-                    for ref_entry in reversed(list(trefs.values())):
-                        if not isinstance(ref_entry, dict):
-                            continue
-                        for item in ref_entry.get("candidates") or []:
-                            if isinstance(item, dict):
-                                pool.append(item)
+            if isinstance(trefs, dict) and want in trefs and isinstance(trefs[want], dict):
+                ref_entry = trefs[want]
+                ref_ok = (
+                    (frame_id is None or ref_entry.get("frameId") == frame_id)
+                    and (generation is None or ref_entry.get("generation") == generation)
+                    and (not ref_entry.get("studioId") or ref_entry.get("studioId") == self.sid)
+                )
+                if ref_ok and isinstance(ref_entry.get("primary"), dict):
+                    candidates.append(_norm_cand(ref_entry["primary"]))
+                    observation_id = ref_entry.get("observationId") or observation_id
 
+            # 2) Scoped observation pool ONLY (never bleed across frames, generations, or studios)
             if not candidates:
-                for item in pool:
-                    if want in {
-                        str(item.get("candidateId") or ""),
-                        str(item.get("id") or ""),
-                        str(item.get("instanceId") or ""),
-                        str(item.get("fullName") or ""),
-                        str(item.get("name") or ""),
-                    }:
-                        candidates.append(dict(item))
-                        break
+                scoped_pool: list[Json] = []
+                if obs_id_arg:
+                    obs_rec = observations.get(obs_id_arg)
+                    if isinstance(obs_rec, dict):
+                        obs_matches_scope = (
+                            obs_rec.get("studioId") == self.sid
+                            and obs_rec.get("sceneIdentityKey") == scene_id_key
+                            and (frame_id is None or obs_rec.get("frameId") == frame_id)
+                            and (generation is None or obs_rec.get("generation") == generation)
+                        )
+                        if obs_matches_scope:
+                            scoped_pool.extend(_norm_cand(c) for c in (obs_rec.get("candidates") or []) if isinstance(c, dict))
+                elif frame_id is not None:
+                    scope_key = (self.sid, scene_id_key, frame_id, generation)
+                    latest_obs_id = obs_index.get(scope_key)
+                    if latest_obs_id and isinstance(observations.get(latest_obs_id), dict):
+                        observation_id = latest_obs_id
+                        scoped_pool.extend(
+                            _norm_cand(c) for c in (observations[latest_obs_id].get("candidates") or []) if isinstance(c, dict)
+                        )
+                else:
+                    # No frameId/observationId given: use only active localHighlight + latest observation for this studio/scene
+                    if isinstance(active_hl, dict):
+                        scoped_pool.append(_norm_cand(active_hl))
+                    latest_obs_id = self.ctx.get("_latestObservationId")
+                    if latest_obs_id and isinstance(observations.get(latest_obs_id), dict):
+                        obs_rec = observations[latest_obs_id]
+                        if obs_rec.get("studioId") == self.sid and obs_rec.get("sceneIdentityKey") == scene_id_key:
+                            observation_id = latest_obs_id
+                            scoped_pool.extend(_norm_cand(c) for c in (obs_rec.get("candidates") or []) if isinstance(c, dict))
+
+                # Also allow active localHighlight when its frameId/generation match or when queried by exact instanceId
+                if isinstance(active_hl, dict):
+                    hl_norm = _norm_cand(active_hl)
+                    hl_id = str(hl_norm.get("instanceId") or "")
+                    hl_same_scope = (
+                        (frame_id is None or active_hl.get("frameId") in (None, frame_id))
+                        and (generation is None or active_hl.get("generation") in (None, generation))
+                    )
+                    if (hl_id and want == hl_id) or (hl_same_scope and hl_norm not in scoped_pool):
+                        scoped_pool.insert(0, hl_norm)
+
+                # Match priority: exact candidateId or exact instanceId first
+                exact_matches: list[Json] = []
+                name_matches: list[Json] = []
+                seen_ids: set[str] = set()
+                for item in scoped_pool:
+                    iid = str(item.get("instanceId") or item.get("id") or "")
+                    cid = str(item.get("candidateId") or "")
+                    if want and (want == cid or (iid and want == iid)):
+                        key_dedup = iid or f"cid:{cid}"
+                        if key_dedup not in seen_ids:
+                            seen_ids.add(key_dedup)
+                            exact_matches.append(item)
+                    elif want and want in {str(item.get("fullName") or ""), str(item.get("name") or "")}:
+                        key_dedup = iid or f"path:{item.get('fullName')}:{cid}"
+                        if key_dedup not in seen_ids:
+                            seen_ids.add(key_dedup)
+                            name_matches.append(item)
+
+                if exact_matches:
+                    candidates = [exact_matches[0]]
+                elif len(name_matches) == 1:
+                    candidates = [name_matches[0]]
+                elif len(name_matches) > 1:
+                    # Disambiguate same-name siblings via active localHighlight instanceId if available
+                    hl_id = str(active_hl.get("instanceId") or "") if isinstance(active_hl, dict) else ""
+                    hl_pick = [m for m in name_matches if hl_id and str(m.get("instanceId") or "") == hl_id]
+                    if len(hl_pick) == 1:
+                        candidates = [hl_pick[0]]
+                    else:
+                        return dict(
+                            ok=False,
+                            mutated=False,
+                            verified=False,
+                            status="rejected",
+                            errorCode="AMBIGUOUS_TARGET",
+                            error=f"Multiple instances match '{want}'; specify instanceId, candidateId, or highlight one target.",
+                            data={
+                                "candidate": want,
+                                "frameId": frame_id,
+                                "generation": generation,
+                                "observationId": observation_id,
+                                "matches": name_matches,
+                            },
+                            summary=f"存在 {len(name_matches)} 个同名目标「{want}」，请通过实例 ID 或工作台高亮指定具体目标。",
+                        )
 
             if not candidates:
                 return dict(
@@ -567,7 +639,7 @@ class _Scene:
                     status="rejected",
                     errorCode="CANDIDATE_NOT_FOUND",
                     error=f"Candidate '{want}' not found in current observation context.",
-                    data={"candidate": want, "frameId": frame_id, "generation": generation},
+                    data={"candidate": want, "frameId": frame_id, "generation": generation, "observationId": observation_id},
                     summary=f"未找到候选目标：{want}",
                 )
         else:
@@ -580,27 +652,15 @@ class _Scene:
             res = await _execute(self.bridge, self.sid, payload)
             await self.guard()
             _check(res.get("ok") is True, res.get("error", "Studio 空间定位失败。"))
-            candidates = list(res.get("candidates") or [])
+            candidates = [_norm_cand(c) for c in (res.get("candidates") or []) if isinstance(c, dict)]
             viewport_size = res.get("viewportSize")
             resolved_camera = res.get("camera") if isinstance(res.get("camera"), dict) else None
 
-            # Verify bound frame camera alignment if frameId was explicitly supplied
+            # Verify bound frame camera alignment using the unified drift check shared with viewport_stream
             if isinstance(bound_frame, dict) and isinstance(bound_frame.get("camera"), dict) and isinstance(resolved_camera, dict):
-                bc = bound_frame["camera"]
-                bpos = bc.get("position")
-                rpos = resolved_camera.get("position")
-                blook = bc.get("lookVector")
-                rlook = resolved_camera.get("lookVector")
-                drifted = False
-                if isinstance(bpos, list) and len(bpos) == 3 and isinstance(rpos, list) and len(rpos) == 3:
-                    dist_sq = sum((float(bpos[i]) - float(rpos[i])) ** 2 for i in range(3))
-                    if dist_sq > 0.05 * 0.05:
-                        drifted = True
-                if not drifted and isinstance(blook, list) and len(blook) == 3 and isinstance(rlook, list) and len(rlook) == 3:
-                    dot = sum(float(blook[i]) * float(rlook[i]) for i in range(3))
-                    if dot < 0.998:
-                        drifted = True
-                if drifted:
+                from gas.engines.viewport_stream import cameras_drifted
+
+                if cameras_drifted(bound_frame["camera"], resolved_camera):
                     return dict(
                         ok=False,
                         mutated=False,
@@ -608,21 +668,29 @@ class _Scene:
                         status="rejected",
                         errorCode="CAMERA_DRIFTED",
                         error=f"Studio camera moved since frame {frame_id} was captured; refusing mismatched 3D raycast.",
-                        data={"frameId": frame_id, "generation": generation, "frameCamera": bc, "currentCamera": resolved_camera},
+                        data={"frameId": frame_id, "generation": generation, "frameCamera": bound_frame["camera"], "currentCamera": resolved_camera},
                         summary=f"帧 {frame_id} 捕获后相机已移动（CAMERA_DRIFTED），已拒绝按旧画面误定位。",
                     )
                 spatial_alignment = "camera_aligned"
 
-        # Persist resolved candidates back into unified context so subsequent candidate="02" lookups succeed
-        if candidates:
-            existing_cands = self.ctx.get("candidates")
-            if args.get("candidate") is None:
-                self.ctx["candidates"] = [dict(c) for c in candidates]
-                cand_index = self.ctx.setdefault("_candidateIndex", {})
-                if isinstance(cand_index, dict):
-                    cand_index[(frame_id, generation)] = [dict(c) for c in candidates]
-            elif not isinstance(existing_cands, list):
-                self.ctx["candidates"] = [dict(c) for c in candidates]
+            # Record this fresh observation under a unique observationId scoped by (studioId, sceneIdentity, frameId, generation)
+            observation_id = f"obs_{uuid.uuid4().hex[:12]}"
+            observations = self.ctx.setdefault("_observations", {})
+            obs_index = self.ctx.setdefault("_observationIndex", {})
+            if isinstance(observations, dict):
+                observations[observation_id] = {
+                    "observationId": observation_id,
+                    "studioId": self.sid,
+                    "sceneIdentityKey": scene_id_key,
+                    "frameId": frame_id,
+                    "generation": generation,
+                    "candidates": [dict(c) for c in candidates],
+                    "createdAt": time.time(),
+                }
+                self.ctx["_latestObservationId"] = observation_id
+            if isinstance(obs_index, dict):
+                obs_index[(self.sid, scene_id_key, frame_id, generation)] = observation_id
+            self.ctx["candidates"] = [dict(c) for c in candidates]
 
         primary = candidates[0] if candidates else None
         target_ref = f"tref_{uuid.uuid4().hex[:12]}" if primary is not None else None
@@ -631,6 +699,9 @@ class _Scene:
             if isinstance(store, dict):
                 store[target_ref] = {
                     "targetRef": target_ref,
+                    "studioId": self.sid,
+                    "sceneIdentityKey": scene_id_key,
+                    "observationId": observation_id,
                     "frameId": frame_id,
                     "generation": generation,
                     "primary": primary,
@@ -639,6 +710,8 @@ class _Scene:
                 }
         data: Json = {
             "targetRef": target_ref,
+            "observationId": observation_id,
+            "studioId": self.sid,
             "frameId": frame_id,
             "generation": generation,
             "alignment": spatial_alignment,

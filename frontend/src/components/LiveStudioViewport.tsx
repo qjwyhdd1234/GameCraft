@@ -212,13 +212,16 @@ export const LiveStudioViewport: React.FC<Props> = ({
             } else if (msg.type === "pick_ack" && msg.ok && msg.pick?.fullName) {
               onPickRef.current?.(msg.pick.fullName);
               const curMeta = displayedFrameMetaRef.current;
-              const b = msg.pick.box;
-              const box2d: [number, number, number, number] | undefined =
-                b && typeof b.u1 === "number" && typeof b.v1 === "number" && typeof b.u2 === "number" && typeof b.v2 === "number"
-                  ? [b.u1, b.v1, b.u2, b.v2]
-                  : Array.isArray(msg.pick.box2d) && msg.pick.box2d.length === 4
-                    ? (msg.pick.box2d as [number, number, number, number])
+              const parseBox = (raw: any): [number, number, number, number] | undefined =>
+                raw && typeof raw.u1 === "number" && typeof raw.v1 === "number" && typeof raw.u2 === "number" && typeof raw.v2 === "number"
+                  ? [raw.u1, raw.v1, raw.u2, raw.v2]
+                  : Array.isArray(raw) && raw.length === 4
+                    ? (raw as [number, number, number, number])
                     : undefined;
+              const box2d = parseBox(msg.pick.outerBox) || parseBox(msg.pick.box) || parseBox(msg.pick.box2d);
+              const partBox2d = parseBox(msg.pick.partBox) || box2d;
+              const nearestBox2d = parseBox(msg.pick.nearestBox) || box2d;
+              const outerBox2d = parseBox(msg.pick.outerBox) || box2d;
               setLocalHighlight({
                 candidateId: msg.pick.candidateId ? String(msg.pick.candidateId) : undefined,
                 instanceId: msg.pick.instanceId ? String(msg.pick.instanceId) : undefined,
@@ -226,6 +229,9 @@ export const LiveStudioViewport: React.FC<Props> = ({
                 fullName: String(msg.pick.fullName),
                 className: msg.pick.className ? String(msg.pick.className) : undefined,
                 box2d,
+                partBox2d,
+                nearestBox2d,
+                outerBox2d,
                 hitPart: msg.pick.hitPart ? String(msg.pick.hitPart) : String(msg.pick.fullName),
                 hitPartId: msg.pick.hitPartId ? String(msg.pick.hitPartId) : undefined,
                 nearestModel: msg.pick.nearestModel ? String(msg.pick.nearestModel) : String(msg.pick.fullName),
@@ -1058,6 +1064,12 @@ export const LiveStudioViewport: React.FC<Props> = ({
                         : lvl.key === "nearest"
                           ? (prev.nearestModelId || prev.instanceId)
                           : (prev.outerModelId || prev.instanceId),
+                    box2d:
+                      lvl.key === "part"
+                        ? (prev.partBox2d || prev.box2d)
+                        : lvl.key === "nearest"
+                          ? (prev.nearestBox2d || prev.box2d)
+                          : (prev.outerBox2d || prev.box2d),
                   };
                   sendWs({ type: "set_highlight", highlight: next });
                   return next;

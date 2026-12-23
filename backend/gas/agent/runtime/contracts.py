@@ -89,6 +89,7 @@ class Decision:
     goals: tuple[dict, ...] = ()
     goalId: str = ""
     outcome: str = ""
+    visualAssessment: dict | None = None
 
     @classmethod
     def parse(cls, text):
@@ -112,6 +113,7 @@ class Decision:
             "goals",
             "goalId",
             "outcome",
+            "visualAssessment",
         }
         if not isinstance(item, dict) or set(item) - allowed_fields:
             raise ValueError("未知的决策字段")
@@ -145,6 +147,16 @@ class Decision:
                     }
                 )
             parsed_goals = tuple(parsed_list)
+        raw_va = item.get("visualAssessment", None)
+        if raw_va is not None:
+            if not isinstance(raw_va, dict):
+                raise ValueError("visualAssessment 必须为对象")
+            va_status = raw_va.get("status")
+            if va_status is not None and va_status not in ("reviewed", "unseen", "unknown"):
+                raise ValueError("visualAssessment.status 无效")
+            va_vis = raw_va.get("visibility")
+            if va_vis is not None and va_vis not in ("full", "partial", "none", "unknown"):
+                raise ValueError("visualAssessment.visibility 无效")
         decision = cls(
             item.get("kind"),
             item.get("message", ""),
@@ -155,6 +167,7 @@ class Decision:
             parsed_goals,
             item.get("goalId", ""),
             item.get("outcome", ""),
+            raw_va,
         )
         if type(decision.final) is not bool or (decision.final and decision.kind != "call"):
             raise ValueError("仅允许最终操作请求确认结束")
