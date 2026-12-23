@@ -151,12 +151,32 @@ describe("LiveStudioViewport Batch 2 / 2.1", () => {
     );
 
     const ws = MockWebSocket.instances[0];
+    await act(async () => {
+      ws.onmessage?.({
+        data: JSON.stringify({ type: "frame_meta", frameId: 7, generation: 2, sourceSequence: 7, imageSizePx: [640, 360] }),
+      });
+      ws.onmessage?.({ data: new Blob([new Uint8Array([1, 2, 3])], { type: "image/jpeg" }) });
+      resolveBitmap?.({ width: 640, height: 360, close: vi.fn() });
+      await Promise.resolve();
+    });
+    const canvas = document.querySelector("canvas")!;
+    canvas.getBoundingClientRect = () => ({
+      left: 0, top: 0, right: 640, bottom: 360, width: 640, height: 360, x: 0, y: 0, toJSON: () => ({}),
+    });
+    await act(async () => {
+      fireEvent.mouseDown(canvas, { button: 0, clientX: 320, clientY: 180 });
+      fireEvent.mouseUp(canvas, { button: 0, clientX: 320, clientY: 180 });
+    });
+    const pickSent = JSON.parse(ws.sent[ws.sent.length - 1]);
+    expect(pickSent.type).toBe("pick");
+    expect(typeof pickSent.requestSeq).toBe("number");
     // Production pick_at_uv payload shape with 3-tier IDs and 2D box
     await act(async () => {
       ws.onmessage?.({
         data: JSON.stringify({
           type: "pick_ack",
           ok: true,
+          requestSeq: pickSent.requestSeq,
           selectionSynced: false,
           frameId: 7,
           generation: 2,
@@ -317,9 +337,27 @@ describe("LiveStudioViewport Batch 2 / 2.1", () => {
     const ws = MockWebSocket.instances[0];
     await act(async () => {
       ws.onmessage?.({
+        data: JSON.stringify({ type: "frame_meta", frameId: 9, generation: 2, sourceSequence: 9, imageSizePx: [640, 360] }),
+      });
+      ws.onmessage?.({ data: new Blob([new Uint8Array([4, 5, 6])], { type: "image/jpeg" }) });
+      resolveBitmap?.({ width: 640, height: 360, close: vi.fn() });
+      await Promise.resolve();
+    });
+    const canvas = document.querySelector("canvas")!;
+    canvas.getBoundingClientRect = () => ({
+      left: 0, top: 0, right: 640, bottom: 360, width: 640, height: 360, x: 0, y: 0, toJSON: () => ({}),
+    });
+    await act(async () => {
+      fireEvent.mouseDown(canvas, { button: 0, clientX: 200, clientY: 180 });
+      fireEvent.mouseUp(canvas, { button: 0, clientX: 200, clientY: 180 });
+    });
+    const pickSent = JSON.parse(ws.sent[ws.sent.length - 1]);
+    await act(async () => {
+      ws.onmessage?.({
         data: JSON.stringify({
           type: "pick_ack",
           ok: true,
+          requestSeq: pickSent.requestSeq,
           selectionSynced: false,
           frameId: 9,
           generation: 2,
@@ -360,5 +398,94 @@ describe("LiveStudioViewport Batch 2 / 2.1", () => {
     expect(screen.queryByTestId("local-highlight-box")).toBeNull();
     const clearMsg = JSON.parse(ws.sent[ws.sent.length - 1]);
     expect(clearMsg).toEqual({ type: "set_highlight", highlight: null });
+  });
+
+  it("Batch 2.3.1: empty status/Escape is idempotent and stale pick_ack after Escape or stop is ignored", async () => {
+    render(
+      <LiveStudioViewport
+        projectId="proj_1"
+        zenMode={false}
+        onToggleZenMode={() => {}}
+        onSnapshotFrozen={() => {}}
+        onSendPrompt={() => {}}
+        onToast={() => {}}
+      />,
+    );
+
+    const ws = MockWebSocket.instances[0];
+    // Repeated waiting_studio status and Escape when no highlight and no in-flight pick -> zero set_highlight messages
+    await act(async () => {
+      for (let i = 0; i < 3; i += 1) {
+        ws.onmessage?.({
+          data: JSON.stringify({
+            type: "status",
+            running: false,
+            backend: "waiting_studio",
+            studioFound: false,
+            studioMinimized: false,
+            windowTitle: "",
+            targetFps: 15,
+            measuredFps: 0,
+            captureMs: 0,
+            throttled: false,
+            frameWidth: 0,
+            frameHeight: 0,
+            cropMode: "auto",
+            cropRect: { x: 0, y: 0, w: 1, h: 1 },
+            turntableActive: false,
+          }),
+        });
+      }
+      fireEvent.keyDown(window, { key: "Escape" });
+    });
+    const clearCallsWhenEmpty = ws.sent.map((s) => JSON.parse(s)).filter((m) => m.type === "set_highlight");
+    expect(clearCallsWhenEmpty.length).toBe(0);
+
+    // Deliver frame, start pick #1, then press Escape before pick_ack #1 arrives
+    await act(async () => {
+      ws.onmessage?.({
+        data: JSON.stringify({ type: "frame_meta", frameId: 12, generation: 4, sourceSequence: 12, imageSizePx: [640, 360] }),
+      });
+      ws.onmessage?.({ data: new Blob([new Uint8Array([7, 8, 9])], { type: "image/jpeg" }) });
+      resolveBitmap?.({ width: 640, height: 360, close: vi.fn() });
+      await Promise.resolve();
+    });
+    const canvas = document.querySelector("canvas")!;
+    canvas.getBoundingClientRect = () => ({
+      left: 0, top: 0, right: 640, bottom: 360, width: 640, height: 360, x: 0, y: 0, toJSON: () => ({}),
+    });
+    await act(async () => {
+      fireEvent.mouseDown(canvas, { button: 0, clientX: 300, clientY: 180 });
+      fireEvent.mouseUp(canvas, { button: 0, clientX: 300, clientY: 180 });
+    });
+    const pick1 = JSON.parse(ws.sent[ws.sent.length - 1]);
+    expect(pick1.type).toBe("pick");
+
+    // Escape cancels the in-flight pick and notifies backend once
+    await act(async () => {
+      fireEvent.keyDown(window, { key: "Escape" });
+    });
+    expect(JSON.parse(ws.sent[ws.sent.length - 1])).toEqual({ type: "set_highlight", highlight: null });
+
+    // Late pick_ack #1 arrives -> MUST be ignored and not resurrect local-highlight-bar
+    await act(async () => {
+      ws.onmessage?.({
+        data: JSON.stringify({
+          type: "pick_ack",
+          ok: true,
+          requestSeq: pick1.requestSeq,
+          frameId: 12,
+          generation: 4,
+          pick: {
+            name: "OldTree",
+            fullName: "Workspace.Forest.OldTree",
+            instanceId: "gc_old_tree",
+            box: { u1: 0.1, v1: 0.1, u2: 0.3, v2: 0.4 },
+          },
+        }),
+      });
+    });
+    expect(screen.queryByTestId("local-highlight-bar")).toBeNull();
+    expect(screen.queryByTestId("local-highlight-box")).toBeNull();
   });
 });

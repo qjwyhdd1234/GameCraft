@@ -713,8 +713,11 @@ class ViewportStreamManager:
         self._local_highlight: dict[str, Any] | None = None
         self._highlight_version: int = 0
         self._last_highlight_event: dict[str, Any] | None = None
+        self._selection_request_seq: int = 0
+        self._selection_epoch: int = 0
         self._latest_camera: dict[str, Any] | None = None
         self._latest_camera_ts: float = 0.0
+        self._latest_camera_wall_ts: float = 0.0
         self._last_candidates: list[dict[str, Any]] = []
         self._tracking_boxes: list[dict[str, Any]] = []
         self._selection_contours: list[dict[str, Any]] = []
@@ -867,20 +870,24 @@ class ViewportStreamManager:
         self._latest_jpeg = b""
         self._latest_camera = None
         self._latest_camera_ts = 0.0
+        self._latest_camera_wall_ts = 0.0
         self._frame_ts = 0.0
         self._frame_width = 0
         self._frame_height = 0
+        self._selection_epoch += 1
+        had_highlight = self._local_highlight is not None
         self._local_highlight = None
         self._active_focus = {}
         self._last_candidates = []
-        self._highlight_version += 1
-        self._last_highlight_event = {
-            "action": "clear",
-            "reason": "generation_bump",
-            "highlightVersion": self._highlight_version,
-            "highlight": None,
-            "updatedAt": time.time(),
-        }
+        if had_highlight:
+            self._highlight_version += 1
+            self._last_highlight_event = {
+                "action": "clear",
+                "reason": "generation_bump",
+                "highlightVersion": self._highlight_version,
+                "highlight": None,
+                "updatedAt": time.time(),
+            }
         return self._generation
 
     def _snapshot_copy(self, rec: dict[str, Any]) -> dict[str, Any]:
@@ -895,6 +902,7 @@ class ViewportStreamManager:
             "cropRectPx": list(rec["cropRectPx"]),
             "capturedAt": rec["capturedAt"],
             "cameraCapturedAt": rec.get("cameraCapturedAt"),
+            "cameraAgeMs": rec.get("cameraAgeMs"),
             "backend": rec["backend"],
             "camera": dict(cam) if isinstance(cam, dict) else None,
             "alignment": str(rec.get("alignment") or ("camera_aligned" if isinstance(cam, dict) else "image_only")),
@@ -906,71 +914,97 @@ class ViewportStreamManager:
             if isinstance(camera, dict):
                 self._latest_camera = dict(camera)
                 self._latest_camera_ts = time.monotonic()
+                self._latest_camera_wall_ts = time.time()
             else:
                 self._latest_camera = None
                 self._latest_camera_ts = 0.0
+                self._latest_camera_wall_ts = 0.0
 
-    def set_local_highlight(self, highlight: dict[str, Any] | None) -> dict[str, Any] | None:
-        """Record the user's read-only local highlight correction without mutating Studio Selection."""
-        with self._lock:
-            now_ts = time.time()
-            if not isinstance(highlight, dict) or not (highlight.get("fullName") or highlight.get("instanceId")):
-                self._local_highlight = None
-                self._highlight_version += 1
-                self._last_highlight_event = {
-                    "action": "clear",
-                    "highlightVersion": self._highlight_version,
-                    "highlight": None,
-                    "updatedAt": now_ts,
-                }
+    def _set_local_highlight_locked(
+        self,
+        highlight: dict[str, Any] | None,
+        *,
+        bump_epoch: bool = True,
+    ) -> dict[str, Any] | None:
+        if bump_epoch:
+            self._selection_epoch += 1
+        now_ts = time.time()
+        if not isinstance(highlight, dict) or not (highlight.get("fullName") or highlight.get("instanceId")):
+            if self._local_highlight is None:
                 return None
-            level = str(highlight.get("level") or "outer")
-            if level not in ("part", "nearest", "outer"):
-                level = "outer"
-            hit_part = str(highlight.get("hitPart") or highlight.get("fullName") or "")
-            nearest_model = str(highlight.get("nearestModel") or highlight.get("fullName") or "")
-            outer_model = str(highlight.get("outerModel") or highlight.get("fullName") or "")
-            hit_part_id = str(highlight.get("hitPartId") or "")
-            nearest_model_id = str(highlight.get("nearestModelId") or "")
-            outer_model_id = str(highlight.get("outerModelId") or "")
-            active_path = hit_part if level == "part" else (nearest_model if level == "nearest" else outer_model)
-            active_id = (hit_part_id if level == "part" else (nearest_model_id if level == "nearest" else outer_model_id)) or str(highlight.get("instanceId") or "")
-            part_box = list(highlight["partBox2d"]) if isinstance(highlight.get("partBox2d"), (list, tuple)) and len(highlight["partBox2d"]) == 4 else None
-            nearest_box = list(highlight["nearestBox2d"]) if isinstance(highlight.get("nearestBox2d"), (list, tuple)) and len(highlight["nearestBox2d"]) == 4 else None
-            outer_box = list(highlight["outerBox2d"]) if isinstance(highlight.get("outerBox2d"), (list, tuple)) and len(highlight["outerBox2d"]) == 4 else None
-            level_box = part_box if level == "part" else (nearest_box if level == "nearest" else outer_box)
-            raw_box = list(highlight["box2d"]) if isinstance(highlight.get("box2d"), (list, tuple)) and len(highlight["box2d"]) == 4 else level_box
+            self._local_highlight = None
             self._highlight_version += 1
-            stored = {
-                "candidateId": str(highlight.get("candidateId") or ""),
-                "instanceId": active_id,
-                "name": str(highlight.get("name") or (active_path.split(".")[-1] if active_path else "")),
-                "fullName": active_path or str(highlight.get("fullName") or ""),
-                "className": str(highlight.get("className") or ""),
-                "hitPart": hit_part,
-                "hitPartId": hit_part_id,
-                "nearestModel": nearest_model,
-                "nearestModelId": nearest_model_id,
-                "outerModel": outer_model,
-                "outerModelId": outer_model_id,
-                "level": level,
-                "box2d": raw_box,
-                "partBox2d": part_box,
-                "nearestBox2d": nearest_box,
-                "outerBox2d": outer_box,
-                "frameId": highlight.get("frameId"),
-                "generation": highlight.get("generation"),
+            self._last_highlight_event = {
+                "action": "clear",
                 "highlightVersion": self._highlight_version,
+                "highlight": None,
                 "updatedAt": now_ts,
             }
-            self._local_highlight = stored
+            return None
+        level = str(highlight.get("level") or "outer")
+        if level not in ("part", "nearest", "outer"):
+            level = "outer"
+        hit_part = str(highlight.get("hitPart") or highlight.get("fullName") or "")
+        nearest_model = str(highlight.get("nearestModel") or highlight.get("fullName") or "")
+        outer_model = str(highlight.get("outerModel") or highlight.get("fullName") or "")
+        hit_part_id = str(highlight.get("hitPartId") or "")
+        nearest_model_id = str(highlight.get("nearestModelId") or "")
+        outer_model_id = str(highlight.get("outerModelId") or "")
+        active_path = hit_part if level == "part" else (nearest_model if level == "nearest" else outer_model)
+        active_id = (hit_part_id if level == "part" else (nearest_model_id if level == "nearest" else outer_model_id)) or str(highlight.get("instanceId") or "")
+        part_box = list(highlight["partBox2d"]) if isinstance(highlight.get("partBox2d"), (list, tuple)) and len(highlight["partBox2d"]) == 4 else None
+        nearest_box = list(highlight["nearestBox2d"]) if isinstance(highlight.get("nearestBox2d"), (list, tuple)) and len(highlight["nearestBox2d"]) == 4 else None
+        outer_box = list(highlight["outerBox2d"]) if isinstance(highlight.get("outerBox2d"), (list, tuple)) and len(highlight["outerBox2d"]) == 4 else None
+        level_box = part_box if level == "part" else (nearest_box if level == "nearest" else outer_box)
+        raw_box = list(highlight["box2d"]) if isinstance(highlight.get("box2d"), (list, tuple)) and len(highlight["box2d"]) == 4 else level_box
+        new_full = active_path or str(highlight.get("fullName") or "")
+        new_cand_id = str(highlight.get("candidateId") or "")
+        prev = self._local_highlight
+        same_target = (
+            isinstance(prev, dict)
+            and prev.get("instanceId") == active_id
+            and prev.get("fullName") == new_full
+            and prev.get("level") == level
+            and prev.get("candidateId") == new_cand_id
+        )
+        if not same_target:
+            self._highlight_version += 1
+        stored = {
+            "candidateId": new_cand_id,
+            "instanceId": active_id,
+            "name": str(highlight.get("name") or (active_path.split(".")[-1] if active_path else "")),
+            "fullName": new_full,
+            "className": str(highlight.get("className") or ""),
+            "hitPart": hit_part,
+            "hitPartId": hit_part_id,
+            "nearestModel": nearest_model,
+            "nearestModelId": nearest_model_id,
+            "outerModel": outer_model,
+            "outerModelId": outer_model_id,
+            "level": level,
+            "box2d": raw_box,
+            "partBox2d": part_box,
+            "nearestBox2d": nearest_box,
+            "outerBox2d": outer_box,
+            "frameId": highlight.get("frameId"),
+            "generation": highlight.get("generation"),
+            "highlightVersion": self._highlight_version,
+            "updatedAt": prev.get("updatedAt", now_ts) if same_target and isinstance(prev, dict) else now_ts,
+        }
+        self._local_highlight = stored
+        if not same_target:
             self._last_highlight_event = {
                 "action": "set",
                 "highlightVersion": self._highlight_version,
                 "highlight": dict(stored),
                 "updatedAt": now_ts,
             }
-            return dict(stored)
+        return dict(stored)
+
+    def set_local_highlight(self, highlight: dict[str, Any] | None) -> dict[str, Any] | None:
+        """Record the user's read-only local highlight correction without mutating Studio Selection."""
+        with self._lock:
+            return self._set_local_highlight_locked(highlight, bump_epoch=True)
 
     def get_local_highlight(self) -> dict[str, Any] | None:
         with self._lock:
@@ -983,6 +1017,13 @@ class ViewportStreamManager:
     def get_last_highlight_event(self) -> dict[str, Any] | None:
         with self._lock:
             return dict(self._last_highlight_event) if isinstance(self._last_highlight_event, dict) else None
+
+    def get_highlight_snapshot(self) -> tuple[dict[str, Any] | None, int, dict[str, Any] | None]:
+        with self._lock:
+            hl = dict(self._local_highlight) if isinstance(self._local_highlight, dict) else None
+            ver = int(self._highlight_version)
+            ev = dict(self._last_highlight_event) if isinstance(self._last_highlight_event, dict) else None
+            return hl, ver, ev
 
     def get_latest_frame_snapshot(self, *, max_age_sec: float = 5.0) -> dict[str, Any] | None:
         """Return an atomic snapshot of the latest frame and its binding metadata."""
@@ -1232,12 +1273,19 @@ class ViewportStreamManager:
             self._frame_width = cw_px
             self._frame_height = ch_px
             self._capture_ms = dt_ms
+            now_mono = time.monotonic()
             cam_fresh = (
                 isinstance(self._latest_camera, dict)
                 and self._latest_camera_ts > 0.0
-                and (time.monotonic() - self._latest_camera_ts) <= 0.35
+                and (now_mono - self._latest_camera_ts) <= 0.35
             )
             cam_snap = dict(self._latest_camera) if cam_fresh else None
+            cam_age_ms = round(max(0.0, (now_mono - self._latest_camera_ts) * 1000.0), 2) if cam_fresh else None
+            cam_wall = (
+                (self._latest_camera_wall_ts if self._latest_camera_wall_ts > 0.0 else max(0.0, captured_wall - max(0.0, now_mono - self._latest_camera_ts)))
+                if cam_fresh
+                else None
+            )
             rec = {
                 "frameId": fid,
                 "generation": self._generation,
@@ -1247,7 +1295,8 @@ class ViewportStreamManager:
                 "originalSizePx": [fw, fh],
                 "cropRectPx": [x1, y1, x2 - x1, y2 - y1],
                 "capturedAt": captured_wall,
-                "cameraCapturedAt": self._latest_camera_ts if cam_fresh else None,
+                "cameraCapturedAt": cam_wall,
+                "cameraAgeMs": cam_age_ms,
                 "backend": self._backend,
                 "camera": cam_snap,
                 "alignment": "camera_aligned" if cam_snap is not None else "image_only",
@@ -1954,6 +2003,11 @@ return HttpService:JSONEncode({{
     box = outerBox,
 }})
 """
+        with self._lock:
+            start_gen = self._generation
+            start_epoch = self._selection_epoch
+            self._selection_request_seq += 1
+            req_seq = self._selection_request_seq
         try:
             res = await self.studio_bridge.execute_luau(luau)
             data = _extract_luau_json(res)
@@ -1966,64 +2020,87 @@ return HttpService:JSONEncode({{
                         "frameId": frame_id,
                         "generation": generation,
                     }
-                self.set_camera_snapshot(data.get("camera"))
-            if isinstance(data, dict) and data.get("ok"):
-                data["selectionSynced"] = bool(sync_selection)
-                focus = {
-                    "fullName": data.get("fullName"),
-                    "instanceId": data.get("instanceId"),
-                    "name": data.get("name"),
-                    "className": data.get("className"),
-                    "center": data.get("center"),
-                    "size": data.get("size"),
-                    "region": "",
-                    "regionLabel": "",
-                }
-                boxes = []
-                def _to_box2d(raw: Any) -> list[float] | None:
-                    if isinstance(raw, dict) and all(k in raw for k in ("u1", "v1", "u2", "v2")):
-                        return [float(raw["u1"]), float(raw["v1"]), float(raw["u2"]), float(raw["v2"])]
-                    if isinstance(raw, (list, tuple)) and len(raw) == 4:
-                        return [float(raw[0]), float(raw[1]), float(raw[2]), float(raw[3])]
-                    return None
-                box2d = _to_box2d(data.get("box"))
-                part_box2d = _to_box2d(data.get("partBox"))
-                nearest_box2d = _to_box2d(data.get("nearestBox"))
-                outer_box2d = _to_box2d(data.get("outerBox")) or box2d
-                if box2d is not None:
-                    boxes.append({
-                        "label": str(data.get("name") or ""),
-                        "fullName": str(data.get("fullName") or ""),
-                        "instanceId": str(data.get("instanceId") or ""),
+            def _to_box2d(raw: Any) -> list[float] | None:
+                if isinstance(raw, dict) and all(k in raw for k in ("u1", "v1", "u2", "v2")):
+                    return [float(raw["u1"]), float(raw["v1"]), float(raw["u2"]), float(raw["v2"])]
+                if isinstance(raw, (list, tuple)) and len(raw) == 4:
+                    return [float(raw[0]), float(raw[1]), float(raw[2]), float(raw[3])]
+                return None
+            with self._lock:
+                if (
+                    self._generation != start_gen
+                    or self._selection_epoch != start_epoch
+                    or req_seq != self._selection_request_seq
+                ):
+                    return {
+                        "ok": False,
+                        "stale": True,
+                        "errorCode": "STALE_PICK",
+                        "error": "Pick result superseded by a newer selection, clear, or stream reset",
+                        "frameId": frame_id,
+                        "generation": generation,
+                    }
+                if isinstance(data, dict) and isinstance(data.get("camera"), dict):
+                    self._latest_camera = dict(data["camera"])
+                    self._latest_camera_ts = time.monotonic()
+                    self._latest_camera_wall_ts = time.time()
+                if isinstance(data, dict) and data.get("ok"):
+                    data["selectionSynced"] = bool(sync_selection)
+                    focus = {
+                        "fullName": data.get("fullName"),
+                        "instanceId": data.get("instanceId"),
+                        "name": data.get("name"),
+                        "className": data.get("className"),
+                        "center": data.get("center"),
                         "size": data.get("size"),
-                        "u1": box2d[0],
-                        "v1": box2d[1],
-                        "u2": box2d[2],
-                        "v2": box2d[3],
-                        "primary": True,
-                    })
-                with self._lock:
+                        "region": "",
+                        "regionLabel": "",
+                    }
+                    boxes = []
+                    box2d = _to_box2d(data.get("box"))
+                    part_box2d = _to_box2d(data.get("partBox"))
+                    nearest_box2d = _to_box2d(data.get("nearestBox"))
+                    outer_box2d = _to_box2d(data.get("outerBox")) or box2d
+                    if box2d is not None:
+                        boxes.append({
+                            "label": str(data.get("name") or ""),
+                            "fullName": str(data.get("fullName") or ""),
+                            "instanceId": str(data.get("instanceId") or ""),
+                            "size": data.get("size"),
+                            "u1": box2d[0],
+                            "v1": box2d[1],
+                            "u2": box2d[2],
+                            "v2": box2d[3],
+                            "primary": True,
+                        })
                     self._active_focus = focus
                     self._tracking_boxes = boxes
-                self.set_local_highlight({
-                    "instanceId": data.get("instanceId"),
-                    "name": data.get("name"),
-                    "fullName": data.get("fullName"),
-                    "className": data.get("className"),
-                    "hitPart": data.get("hitPart") or data.get("fullName"),
-                    "hitPartId": data.get("hitPartId") or data.get("instanceId"),
-                    "nearestModel": data.get("nearestModel") or data.get("fullName"),
-                    "nearestModelId": data.get("nearestModelId") or data.get("instanceId"),
-                    "outerModel": data.get("outerModel") or data.get("fullName"),
-                    "outerModelId": data.get("outerModelId") or data.get("instanceId"),
-                    "level": "outer",
-                    "box2d": outer_box2d,
-                    "partBox2d": part_box2d,
-                    "nearestBox2d": nearest_box2d,
-                    "outerBox2d": outer_box2d,
-                    "frameId": frame_id,
-                    "generation": generation,
-                })
+                    self._set_local_highlight_locked(
+                        {
+                            "instanceId": data.get("instanceId"),
+                            "name": data.get("name"),
+                            "fullName": data.get("fullName"),
+                            "className": data.get("className"),
+                            "hitPart": data.get("hitPart") or data.get("fullName"),
+                            "hitPartId": data.get("hitPartId") or data.get("instanceId"),
+                            "nearestModel": data.get("nearestModel") or data.get("fullName"),
+                            "nearestModelId": data.get("nearestModelId") or data.get("instanceId"),
+                            "outerModel": data.get("outerModel") or data.get("fullName"),
+                            "outerModelId": data.get("outerModelId") or data.get("instanceId"),
+                            "level": "outer",
+                            "box2d": outer_box2d,
+                            "partBox2d": part_box2d,
+                            "nearestBox2d": nearest_box2d,
+                            "outerBox2d": outer_box2d,
+                            "frameId": frame_id,
+                            "generation": generation,
+                        },
+                        bump_epoch=False,
+                    )
+                else:
+                    focus = None
+                    boxes = []
+            if focus is not None:
                 banner_prefix = "🎯 已同步选中" if sync_selection else "🔎 本地高亮"
                 self.set_hud_banner(f"{banner_prefix}：{focus['name']}")
                 return {
@@ -2075,7 +2152,7 @@ if #wantId > 0 then
         end
     end
 end
-if not found and #wantPath > 0 then
+if not found and #wantId == 0 and #wantPath > 0 then
     local cur = game
     for seg in string.gmatch(wantPath, "[^%.]+") do
         cur = cur and cur:FindFirstChild(seg) or nil
@@ -2235,6 +2312,38 @@ local function _gcId(obj)
     if okDbg and type(dbg) == "string" and #dbg > 0 then return "debug:" .. dbg end
     return obj:GetFullName()
 end
+local function _projectBox2d(cf, sz)
+    if not cam then return nil end
+    local vs = cam.ViewportSize
+    if not vs or vs.X <= 0 or vs.Y <= 0 then return nil end
+    local hx, hy, hz = sz.X * 0.5, sz.Y * 0.5, sz.Z * 0.5
+    local minU, minV, maxU, maxV = 1, 1, 0, 0
+    local anyFront = false
+    for _, sx in ipairs({-1, 1}) do
+        for _, sy in ipairs({-1, 1}) do
+            for _, szs in ipairs({-1, 1}) do
+                local wp = cf:PointToWorldSpace(Vector3.new(hx * sx, hy * sy, hz * szs))
+                local sp = cam:WorldToViewportPoint(wp)
+                if sp.Z > 0 then
+                    anyFront = true
+                    local u = math.clamp(sp.X / vs.X, 0, 1)
+                    local v = math.clamp(sp.Y / vs.Y, 0, 1)
+                    if u < minU then minU = u end
+                    if v < minV then minV = v end
+                    if u > maxU then maxU = u end
+                    if v > maxV then maxV = v end
+                end
+            end
+        end
+    end
+    if not anyFront or maxU <= minU or maxV <= minV then return nil end
+    return {
+        math.floor(minU * 10000) / 10000,
+        math.floor(minV * 10000) / 10000,
+        math.floor(maxU * 10000) / 10000,
+        math.floor(maxV * 10000) / 10000,
+    }
+end
 local function walk(parent, depth)
     if depth > 6 or count >= 450 then return end
     for _, child in ipairs(parent:GetChildren()) do
@@ -2252,6 +2361,7 @@ local function walk(parent, depth)
             if cf and sz then
                 count = count + 1
                 local dist = (cf.Position - camPos).Magnitude
+                local b2d = _projectBox2d(cf, sz)
                 table.insert(items, {
                     name = child.Name,
                     fullName = child:GetFullName(),
@@ -2261,6 +2371,7 @@ local function walk(parent, depth)
                     size = {math.floor(sz.X*100)/100, math.floor(sz.Y*100)/100, math.floor(sz.Z*100)/100},
                     look = {math.floor(cf.LookVector.X*1000)/1000, math.floor(cf.LookVector.Y*1000)/1000, math.floor(cf.LookVector.Z*1000)/1000},
                     dist = math.floor(dist * 10) / 10,
+                    box2d = b2d,
                 })
             end
             if child:IsA("Model") or child:IsA("Folder") then
@@ -2391,6 +2502,7 @@ return HttpService:JSONEncode({
     ) -> dict[str, Any]:
         full_name = str(target.get("fullName") or "")
         esc_full = full_name.replace("\\", "\\\\").replace('"', '\\"')
+        want_id_json = json.dumps(str(target.get("instanceId") or ""), ensure_ascii=False)
         sub_kws_lua = ", ".join(
             f'"{k}"' for k in ((region_spec or {}).get("subKeywords") or ())
         )
@@ -2419,7 +2531,28 @@ local function resolveByFullName(path)
     return cur
 end
 
-local root = resolveByFullName("{esc_full}")
+local wantId = {want_id_json}
+local function _gcId(obj)
+    if not obj then return "" end
+    local okG, g = pcall(function() return obj:GetAttribute("GameCraftObjectId") end)
+    if okG and type(g) == "string" and #g > 0 then return g end
+    local okAttr, attr = pcall(function() return obj:GetAttribute("gc_id") end)
+    if okAttr and type(attr) == "string" and #attr > 0 then return attr end
+    local okDbg, dbg = pcall(function() return obj:GetDebugId(32) end)
+    if okDbg and type(dbg) == "string" and #dbg > 0 then return "debug:" .. dbg end
+    return ""
+end
+local root = nil
+if #wantId > 0 then
+    for _, d in ipairs(workspace:GetDescendants()) do
+        if _gcId(d) == wantId then
+            root = d
+            break
+        end
+    end
+elseif #"{esc_full}" > 0 then
+    root = resolveByFullName("{esc_full}")
+end
 if not root then return HttpService:JSONEncode({{ok = false, error = "NOT_FOUND"}}) end
 
 local focusInst = root
@@ -2523,7 +2656,13 @@ return HttpService:JSONEncode({{
                 "center": data.get("center"),
                 "size": data.get("size"),
                 "candidates": [
-                    {"index": i + 1, "name": c.get("name"), "fullName": c.get("fullName"), "instanceId": c.get("instanceId")}
+                    {
+                        "index": i + 1,
+                        "name": c.get("name"),
+                        "fullName": c.get("fullName"),
+                        "instanceId": c.get("instanceId"),
+                        "box2d": c.get("box2d"),
+                    }
                     for i, c in enumerate(all_candidates)
                 ],
             }
@@ -2850,6 +2989,7 @@ return HttpService:JSONEncode({{
                     elif mtype == "pick":
                         raw_fid = msg.get("frameId")
                         raw_gen = msg.get("generation")
+                        raw_req_seq = msg.get("requestSeq")
                         res = await self.pick_at_uv(
                             float(msg.get("u", 0.5)),
                             float(msg.get("v", 0.5)),
@@ -2861,7 +3001,10 @@ return HttpService:JSONEncode({{
                             crop_rect_px=msg.get("cropRectPx"),
                             subimage_size_px=msg.get("subimageSizePx"),
                         )
-                        await websocket.send_json({"type": "pick_ack", **res})
+                        ack_payload = {"type": "pick_ack", **res}
+                        if raw_req_seq is not None:
+                            ack_payload["requestSeq"] = raw_req_seq
+                        await websocket.send_json(ack_payload)
                         await websocket.send_json({"type": "status", **self.status()})
                     elif mtype == "sync_selection":
                         res = await self.sync_selection_to_studio(
@@ -2920,6 +3063,8 @@ return HttpService:JSONEncode({{
                         "sourceSequence": rec["sourceSequence"],
                         "imageSizePx": list(rec["imageSizePx"]),
                         "capturedAt": rec["capturedAt"],
+                        "cameraCapturedAt": rec.get("cameraCapturedAt"),
+                        "cameraAgeMs": rec.get("cameraAgeMs"),
                         "alignment": rec.get("alignment", "image_only"),
                     }
                 return fid, jpg, meta

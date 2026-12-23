@@ -2476,12 +2476,6 @@ class VoiceRealtimeEngine:
                     await _send({"type": "reply", "spokenSummary": "我在听，请说…", "decision": "execute"})
                     return
                 clean, force_addressed = remainder, True
-            elif (client_awake or self._gate_state == "hot_duplex") and settings.get("wakeWordEnabled", True):
-                slp = match_sleep_word(clean)
-                if slp:
-                    await _send({"type": "sleep_triggered", "reason": "voice_sleep_word", "phrase": slp})
-                    await _close_hot_live("voice_sleep_word")
-                    return
             await _send({"type": "recognized", "text": clean})
             verdict = await self.evaluate_ambient_gate(clean, emotion=emotion, force_addressed=force_addressed)
             decision = verdict["decision"]
@@ -2732,9 +2726,6 @@ class VoiceRealtimeEngine:
             text, emotion, asr_backend = await self.transcribe_pcm(raw)
             if not text:
                 await _send({"type": "asr_empty", "error": self._last_asr_error or _UNCLEAR})
-                return
-            if speaker == "owner" and settings.get("wakeWordEnabled", True) and match_sleep_word(text) and not _match_local_ui_control(text):
-                await _send({"type": "sleep_triggered", "reason": "voice_sleep_word"})
                 return
             await _send({"type": "recognized", "text": text})
             await self.process_local_utterance(

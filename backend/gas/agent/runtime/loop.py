@@ -70,6 +70,8 @@ def _visual_state(ctx: dict) -> dict:
             "imageResponseReceived": False,
             "visualReviewed": False,
             "resultVisible": None,
+            "assessmentsByEvidenceId": {},
+            "latestSubmittedEvidenceIds": [],
         }
         ctx["visualState"] = vs
     return vs
@@ -193,6 +195,14 @@ async def decide(client, prompt, acc, ctx, agent):
             if attached_visuals:
                 vs["imagePrepared"] = True
                 vs["imageSubmitted"] = True
+                vs["visualAssessment"] = None
+                vs["visualReviewed"] = False
+                vs["reviewStatus"] = "pending"
+                vs["latestSubmittedEvidenceIds"] = [
+                    str(x.get("evidenceId") or "").strip()
+                    for x in attached_visuals
+                    if isinstance(x, dict) and x.get("evidenceId")
+                ]
                 agent.journal.event(ctx["runId"], "model.visual_submitted", {"attempt": attempt, "images": attached_visuals})
         else:
             ctx["visualInputUnsupported"] = True
@@ -440,16 +450,19 @@ async def run(agent, req):
                 ctx["instruction"] = "\n".join([req["user_text"], *edits])
                 agent.journal.event(rid, "steer", {"count": len(edits)})
                 await emit({"type": "steer_applied", "notes": notes})
-            cur_hl = vp_stream.get_local_highlight() if vp_stream is not None and hasattr(vp_stream, "get_local_highlight") else None
-            cur_hl_ver = vp_stream.get_highlight_version() if vp_stream is not None and hasattr(vp_stream, "get_highlight_version") else 0
+            if vp_stream is not None and hasattr(vp_stream, "get_highlight_snapshot"):
+                cur_hl, cur_hl_ver, ev_obj = vp_stream.get_highlight_snapshot()
+            else:
+                cur_hl = vp_stream.get_local_highlight() if vp_stream is not None and hasattr(vp_stream, "get_local_highlight") else None
+                cur_hl_ver = vp_stream.get_highlight_version() if vp_stream is not None and hasattr(vp_stream, "get_highlight_version") else 0
+                ev_obj = vp_stream.get_last_highlight_event() if vp_stream is not None and hasattr(vp_stream, "get_last_highlight_event") else None
             if cur_hl_ver != seen_hl_ver:
-                ev_obj = vp_stream.get_last_highlight_event() if hasattr(vp_stream, "get_last_highlight_event") else None
                 corr = {
                     "kind": "target_cleared" if cur_hl is None else "target_changed",
                     "highlightVersion": cur_hl_ver,
                     "previousVersion": seen_hl_ver,
                     "highlight": cur_hl,
-                    "at": (ev_obj or {}).get("at") or time.time(),
+                    "at": (ev_obj or {}).get("updatedAt") or (ev_obj or {}).get("at") or time.time(),
                 }
                 user_corrections.append(corr)
                 ctx["pendingUserCorrection"] = corr
@@ -508,23 +521,28 @@ async def run(agent, req):
                 }
                 va = getattr(d, "visualAssessment", None)
                 if isinstance(va, dict):
-                    vs["visualAssessment"] = dict(va)
                     va_eid = str(va.get("evidenceId") or "").strip()
                     va_status = va.get("status")
                     va_vis = va.get("visibility")
                     if submitted_ids and va_eid not in submitted_ids:
+                        vs["visualAssessment"] = None
                         vs["visualReviewed"] = False
                         vs["reviewStatus"] = "evidence_mismatch"
-                    elif va_status == "unseen" or va_vis == "none":
-                        vs["visualReviewed"] = False
-                        vs["reviewStatus"] = "unseen"
-                    elif va_status == "reviewed" and va_vis in ("full", "partial"):
-                        vs["visualReviewed"] = True
-                        vs["reviewStatus"] = "reviewed"
                     else:
-                        vs["visualReviewed"] = False
-                        vs["reviewStatus"] = "unknown"
+                        vs["visualAssessment"] = dict(va)
+                        if va_eid:
+                            vs.setdefault("assessmentsByEvidenceId", {})[va_eid] = dict(va)
+                        if va_status == "unseen" or va_vis == "none":
+                            vs["visualReviewed"] = False
+                            vs["reviewStatus"] = "unseen"
+                        elif va_status == "reviewed" and va_vis in ("full", "partial"):
+                            vs["visualReviewed"] = True
+                            vs["reviewStatus"] = "reviewed"
+                        else:
+                            vs["visualReviewed"] = False
+                            vs["reviewStatus"] = "unknown"
                 else:
+                    vs["visualAssessment"] = None
                     vs["visualReviewed"] = False
                     vs["reviewStatus"] = "unconfirmed"
             if d.goals:

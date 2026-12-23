@@ -116,6 +116,33 @@ export const LiveStudioViewport: React.FC<Props> = ({
   const displayedFrameMetaRef = useRef<ViewportFrameMeta | null>(null);
   const [displayedFrameMeta, setDisplayedFrameMeta] = useState<ViewportFrameMeta | null>(null);
   const [localHighlight, setLocalHighlight] = useState<ViewportCandidateHighlight | null>(null);
+  const localHighlightRef = useRef<ViewportCandidateHighlight | null>(null);
+  const hasFrameRef = useRef(false);
+  const pickRequestSeqRef = useRef(0);
+  const selectionEpochRef = useRef(0);
+  const pendingPickSeqRef = useRef<number | null>(null);
+  const inFlightPickRef = useRef(false);
+
+  const updateLocalHighlight = useCallback(
+    (
+      next:
+        | ViewportCandidateHighlight
+        | null
+        | ((prev: ViewportCandidateHighlight | null) => ViewportCandidateHighlight | null),
+    ) => {
+      if (typeof next === "function") {
+        setLocalHighlight((prev) => {
+          const resolved = next(prev);
+          localHighlightRef.current = resolved;
+          return resolved;
+        });
+      } else {
+        localHighlightRef.current = next;
+        setLocalHighlight(next);
+      }
+    },
+    [],
+  );
   const wheelAccRef = useRef<{ delta: number; timer: number | null }>({ delta: 0, timer: null });
   const stageHoverRef = useRef(false);
   const keysHeldRef = useRef<Set<string>>(new Set());
@@ -201,51 +228,77 @@ export const LiveStudioViewport: React.FC<Props> = ({
                 sourceSequence: typeof msg.sourceSequence === "number" ? msg.sourceSequence : msg.frameId,
                 imageSizePx: Array.isArray(msg.imageSizePx) && msg.imageSizePx.length === 2 ? [Number(msg.imageSizePx[0]), Number(msg.imageSizePx[1])] : undefined,
                 capturedAt: typeof msg.capturedAt === "number" ? msg.capturedAt : undefined,
+                cameraCapturedAt: typeof msg.cameraCapturedAt === "number" ? msg.cameraCapturedAt : null,
+                cameraAgeMs: typeof msg.cameraAgeMs === "number" ? msg.cameraAgeMs : null,
+                alignment: typeof msg.alignment === "string" ? msg.alignment : undefined,
               };
             } else if (msg.type === "status") {
               setStatus(msg as StreamStatus);
               if (["macos_capture_unavailable", "waiting_studio", "studio_minimized"].includes(msg.backend) || msg.running === false) {
+                hasFrameRef.current = false;
                 setHasFrame(false);
                 displayedFrameMetaRef.current = null;
                 setDisplayedFrameMeta(null);
-                setLocalHighlight(null);
-                sendWs({ type: "set_highlight", highlight: null });
+                selectionEpochRef.current += 1;
+                const hadInFlight = inFlightPickRef.current;
+                inFlightPickRef.current = false;
+                pendingPickSeqRef.current = null;
+                const hadHighlight = localHighlightRef.current !== null;
+                updateLocalHighlight(null);
+                if (hadHighlight || hadInFlight) {
+                  sendWs({ type: "set_highlight", highlight: null });
+                }
               }
-            } else if (msg.type === "pick_ack" && msg.ok && msg.pick?.fullName) {
-              onPickRef.current?.(msg.pick.fullName);
+            } else if (msg.type === "pick_ack") {
               const curMeta = displayedFrameMetaRef.current;
-              const parseBox = (raw: any): [number, number, number, number] | undefined =>
-                raw && typeof raw.u1 === "number" && typeof raw.v1 === "number" && typeof raw.u2 === "number" && typeof raw.v2 === "number"
-                  ? [raw.u1, raw.v1, raw.u2, raw.v2]
-                  : Array.isArray(raw) && raw.length === 4
-                    ? (raw as [number, number, number, number])
-                    : undefined;
-              const box2d = parseBox(msg.pick.outerBox) || parseBox(msg.pick.box) || parseBox(msg.pick.box2d);
-              const partBox2d = parseBox(msg.pick.partBox) || box2d;
-              const nearestBox2d = parseBox(msg.pick.nearestBox) || box2d;
-              const outerBox2d = parseBox(msg.pick.outerBox) || box2d;
-              setLocalHighlight({
-                candidateId: msg.pick.candidateId ? String(msg.pick.candidateId) : undefined,
-                instanceId: msg.pick.instanceId ? String(msg.pick.instanceId) : undefined,
-                name: String(msg.pick.name || msg.pick.fullName.split(".").pop() || "Target"),
-                fullName: String(msg.pick.fullName),
-                className: msg.pick.className ? String(msg.pick.className) : undefined,
-                box2d,
-                partBox2d,
-                nearestBox2d,
-                outerBox2d,
-                hitPart: msg.pick.hitPart ? String(msg.pick.hitPart) : String(msg.pick.fullName),
-                hitPartId: msg.pick.hitPartId ? String(msg.pick.hitPartId) : undefined,
-                nearestModel: msg.pick.nearestModel ? String(msg.pick.nearestModel) : String(msg.pick.fullName),
-                nearestModelId: msg.pick.nearestModelId ? String(msg.pick.nearestModelId) : undefined,
-                outerModel: msg.pick.outerModel ? String(msg.pick.outerModel) : String(msg.pick.fullName),
-                outerModelId: msg.pick.outerModelId ? String(msg.pick.outerModelId) : undefined,
-                level: "outer",
-                frameId: typeof msg.frameId === "number" ? msg.frameId : curMeta?.frameId,
-                generation: typeof msg.generation === "number" ? msg.generation : curMeta?.generation,
-              });
-            } else if (msg.type === "pick_ack" && !msg.ok && msg.error) {
-              if (msg.error !== "MISS") onToastRef.current(`点选提示：${msg.error}`);
+              const isStale =
+                Boolean(msg.stale) ||
+                msg.errorCode === "STALE_PICK" ||
+                !hasFrameRef.current ||
+                curMeta === null ||
+                (typeof msg.generation === "number" && curMeta.generation !== msg.generation) ||
+                (typeof msg.requestSeq === "number" && msg.requestSeq !== pendingPickSeqRef.current) ||
+                !inFlightPickRef.current;
+              if (isStale) {
+                return;
+              }
+              inFlightPickRef.current = false;
+              pendingPickSeqRef.current = null;
+              if (msg.ok && msg.pick?.fullName) {
+                onPickRef.current?.(msg.pick.fullName);
+                const parseBox = (raw: any): [number, number, number, number] | undefined =>
+                  raw && typeof raw.u1 === "number" && typeof raw.v1 === "number" && typeof raw.u2 === "number" && typeof raw.v2 === "number"
+                    ? [raw.u1, raw.v1, raw.u2, raw.v2]
+                    : Array.isArray(raw) && raw.length === 4
+                      ? (raw as [number, number, number, number])
+                      : undefined;
+                const box2d = parseBox(msg.pick.outerBox) || parseBox(msg.pick.box) || parseBox(msg.pick.box2d);
+                const partBox2d = parseBox(msg.pick.partBox) || box2d;
+                const nearestBox2d = parseBox(msg.pick.nearestBox) || box2d;
+                const outerBox2d = parseBox(msg.pick.outerBox) || box2d;
+                updateLocalHighlight({
+                  candidateId: msg.pick.candidateId ? String(msg.pick.candidateId) : undefined,
+                  instanceId: msg.pick.instanceId ? String(msg.pick.instanceId) : undefined,
+                  name: String(msg.pick.name || msg.pick.fullName.split(".").pop() || "Target"),
+                  fullName: String(msg.pick.fullName),
+                  className: msg.pick.className ? String(msg.pick.className) : undefined,
+                  box2d,
+                  partBox2d,
+                  nearestBox2d,
+                  outerBox2d,
+                  hitPart: msg.pick.hitPart ? String(msg.pick.hitPart) : String(msg.pick.fullName),
+                  hitPartId: msg.pick.hitPartId ? String(msg.pick.hitPartId) : undefined,
+                  nearestModel: msg.pick.nearestModel ? String(msg.pick.nearestModel) : String(msg.pick.fullName),
+                  nearestModelId: msg.pick.nearestModelId ? String(msg.pick.nearestModelId) : undefined,
+                  outerModel: msg.pick.outerModel ? String(msg.pick.outerModel) : String(msg.pick.fullName),
+                  outerModelId: msg.pick.outerModelId ? String(msg.pick.outerModelId) : undefined,
+                  level: "outer",
+                  frameId: typeof msg.frameId === "number" ? msg.frameId : curMeta?.frameId,
+                  generation: typeof msg.generation === "number" ? msg.generation : curMeta?.generation,
+                });
+              } else if (!msg.ok && msg.error) {
+                if (msg.error !== "MISS") onToastRef.current(`点选提示：${msg.error}`);
+              }
             } else if (msg.type === "sync_selection_ack") {
               if (!msg.ok && msg.error) onToastRef.current(`同步选择失败：${msg.error}`);
             } else if (msg.type === "locate_ack") {
@@ -280,6 +333,7 @@ export const LiveStudioViewport: React.FC<Props> = ({
                 displayedFrameMetaRef.current = metaForBlob;
                 setDisplayedFrameMeta(metaForBlob);
               }
+              hasFrameRef.current = true;
               setHasFrame(true);
             })
             .catch(() => {})
@@ -293,6 +347,14 @@ export const LiveStudioViewport: React.FC<Props> = ({
         if (wsRef.current !== ws) return;
         wsRef.current = null;
         setConnected(false);
+        selectionEpochRef.current += 1;
+        inFlightPickRef.current = false;
+        pendingPickSeqRef.current = null;
+        hasFrameRef.current = false;
+        setHasFrame(false);
+        displayedFrameMetaRef.current = null;
+        setDisplayedFrameMeta(null);
+        updateLocalHighlight(null);
         if (closed) return;
         if (timer !== null) window.clearTimeout(timer);
         timer = window.setTimeout(connect, backoff);
@@ -409,10 +471,15 @@ export const LiveStudioViewport: React.FC<Props> = ({
       const uv = eventToUv(e);
       if (uv) {
         const bound = displayedFrameMetaRef.current;
+        pickRequestSeqRef.current += 1;
+        const reqSeq = pickRequestSeqRef.current;
+        pendingPickSeqRef.current = reqSeq;
+        inFlightPickRef.current = true;
         sendWs({
           type: "pick",
           u: uv.u,
           v: uv.v,
+          requestSeq: reqSeq,
           syncSelection: false,
           ...(bound ? { frameId: bound.frameId, generation: bound.generation } : {}),
         });
@@ -461,8 +528,15 @@ export const LiveStudioViewport: React.FC<Props> = ({
     };
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape" && !isTyping(e.target)) {
-        setLocalHighlight(null);
-        sendWs({ type: "set_highlight", highlight: null });
+        selectionEpochRef.current += 1;
+        const hadInFlight = inFlightPickRef.current;
+        inFlightPickRef.current = false;
+        pendingPickSeqRef.current = null;
+        const hadHighlight = localHighlightRef.current !== null;
+        updateLocalHighlight(null);
+        if (hadHighlight || hadInFlight) {
+          sendWs({ type: "set_highlight", highlight: null });
+        }
         return;
       }
       if (!stageHoverRef.current || isTyping(e.target) || e.ctrlKey || e.metaKey) return;
@@ -970,7 +1044,10 @@ export const LiveStudioViewport: React.FC<Props> = ({
                     frameId: bound?.frameId,
                     generation: bound?.generation,
                   };
-                  setLocalHighlight(nextHighlight);
+                  selectionEpochRef.current += 1;
+                  inFlightPickRef.current = false;
+                  pendingPickSeqRef.current = null;
+                  updateLocalHighlight(nextHighlight);
                   sendWs({ type: "set_highlight", highlight: nextHighlight });
                 }}
                 style={{
@@ -1056,7 +1133,10 @@ export const LiveStudioViewport: React.FC<Props> = ({
               key={lvl.key}
               type="button"
               onClick={() => {
-                setLocalHighlight((prev) => {
+                selectionEpochRef.current += 1;
+                inFlightPickRef.current = false;
+                pendingPickSeqRef.current = null;
+                updateLocalHighlight((prev) => {
                   if (!prev) return prev;
                   const next: ViewportCandidateHighlight = {
                     ...prev,
@@ -1127,8 +1207,15 @@ export const LiveStudioViewport: React.FC<Props> = ({
           <button
             type="button"
             onClick={() => {
-              setLocalHighlight(null);
-              sendWs({ type: "set_highlight", highlight: null });
+              selectionEpochRef.current += 1;
+              const hadInFlight = inFlightPickRef.current;
+              inFlightPickRef.current = false;
+              pendingPickSeqRef.current = null;
+              const hadHighlight = localHighlightRef.current !== null;
+              updateLocalHighlight(null);
+              if (hadHighlight || hadInFlight) {
+                sendWs({ type: "set_highlight", highlight: null });
+              }
             }}
             style={{
               padding: "2px 7px",

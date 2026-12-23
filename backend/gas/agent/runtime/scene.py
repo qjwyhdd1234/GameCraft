@@ -529,15 +529,62 @@ class _Scene:
             obs_index = self.ctx.get("_observationIndex") if isinstance(self.ctx.get("_observationIndex"), dict) else {}
             active_hl = vs.get_local_highlight() if vs is not None and hasattr(vs, "get_local_highlight") else None
 
-            # 1) Direct targetRef lookup (strictly respecting requested frameId/generation/studioId)
+            validated_obs_rec: Json | None = None
+            if obs_id_arg:
+                obs_rec = observations.get(obs_id_arg)
+                if not isinstance(obs_rec, dict):
+                    return dict(
+                        ok=False,
+                        mutated=False,
+                        verified=False,
+                        status="rejected",
+                        errorCode="OBSERVATION_NOT_FOUND",
+                        error=f"Observation '{obs_id_arg}' not found in current context.",
+                        data={"candidate": want, "observationId": obs_id_arg, "frameId": frame_id, "generation": generation},
+                        summary=f"未找到观测记录：{obs_id_arg}（OBSERVATION_NOT_FOUND）。",
+                    )
+                obs_matches_scope = (
+                    obs_rec.get("studioId") == self.sid
+                    and obs_rec.get("sceneIdentityKey") == scene_id_key
+                    and (frame_id is None or obs_rec.get("frameId") == frame_id)
+                    and (generation is None or obs_rec.get("generation") == generation)
+                    and (cur_gen is None or obs_rec.get("streamGeneration") in (None, cur_gen))
+                )
+                if not obs_matches_scope:
+                    return dict(
+                        ok=False,
+                        mutated=False,
+                        verified=False,
+                        status="rejected",
+                        errorCode="STALE_OBSERVATION",
+                        error=f"Observation '{obs_id_arg}' is stale or out of current scope.",
+                        data={"candidate": want, "observationId": obs_id_arg, "frameId": frame_id, "generation": generation},
+                        summary=f"观测记录 {obs_id_arg} 已过期或不属于当前上下文（STALE_OBSERVATION）。",
+                    )
+                validated_obs_rec = obs_rec
+
+            # 1) Direct targetRef lookup (strictly respecting observationId/frameId/generation/studioId/sceneIdentityKey)
             trefs = self.ctx.get("_targetRefs")
             if isinstance(trefs, dict) and want in trefs and isinstance(trefs[want], dict):
                 ref_entry = trefs[want]
+                if obs_id_arg is not None and ref_entry.get("observationId") != obs_id_arg:
+                    return dict(
+                        ok=False,
+                        mutated=False,
+                        verified=False,
+                        status="rejected",
+                        errorCode="STALE_OBSERVATION",
+                        error=f"targetRef '{want}' does not belong to observation '{obs_id_arg}'.",
+                        data={"candidate": want, "observationId": obs_id_arg, "frameId": frame_id, "generation": generation},
+                        summary=f"候选引用 {want} 与观测记录 {obs_id_arg} 不匹配（STALE_OBSERVATION）。",
+                    )
                 ref_ok = (
-                    (frame_id is None or ref_entry.get("frameId") == frame_id)
+                    (obs_id_arg is None or ref_entry.get("observationId") == obs_id_arg)
+                    and (frame_id is None or ref_entry.get("frameId") == frame_id)
                     and (generation is None or ref_entry.get("generation") == generation)
                     and (cur_gen is None or ref_entry.get("streamGeneration") in (None, cur_gen))
                     and (not ref_entry.get("studioId") or ref_entry.get("studioId") == self.sid)
+                    and (not ref_entry.get("sceneIdentityKey") or ref_entry.get("sceneIdentityKey") == scene_id_key)
                 )
                 if ref_ok and isinstance(ref_entry.get("primary"), dict):
                     candidates.append(_norm_cand(ref_entry["primary"]))
@@ -546,38 +593,8 @@ class _Scene:
             # 2) Scoped observation pool ONLY (never bleed across frames, generations, or studios)
             if not candidates:
                 scoped_pool: list[Json] = []
-                if obs_id_arg:
-                    obs_rec = observations.get(obs_id_arg)
-                    if not isinstance(obs_rec, dict):
-                        return dict(
-                            ok=False,
-                            mutated=False,
-                            verified=False,
-                            status="rejected",
-                            errorCode="OBSERVATION_NOT_FOUND",
-                            error=f"Observation '{obs_id_arg}' not found in current context.",
-                            data={"candidate": want, "observationId": obs_id_arg, "frameId": frame_id, "generation": generation},
-                            summary=f"未找到观测记录：{obs_id_arg}（OBSERVATION_NOT_FOUND）。",
-                        )
-                    obs_matches_scope = (
-                        obs_rec.get("studioId") == self.sid
-                        and obs_rec.get("sceneIdentityKey") == scene_id_key
-                        and (frame_id is None or obs_rec.get("frameId") == frame_id)
-                        and (generation is None or obs_rec.get("generation") == generation)
-                        and (cur_gen is None or obs_rec.get("streamGeneration") in (None, cur_gen))
-                    )
-                    if not obs_matches_scope:
-                        return dict(
-                            ok=False,
-                            mutated=False,
-                            verified=False,
-                            status="rejected",
-                            errorCode="STALE_OBSERVATION",
-                            error=f"Observation '{obs_id_arg}' is stale or out of current scope.",
-                            data={"candidate": want, "observationId": obs_id_arg, "frameId": frame_id, "generation": generation},
-                            summary=f"观测记录 {obs_id_arg} 已过期或不属于当前上下文（STALE_OBSERVATION）。",
-                        )
-                    scoped_pool.extend(_norm_cand(c) for c in (obs_rec.get("candidates") or []) if isinstance(c, dict))
+                if validated_obs_rec is not None:
+                    scoped_pool.extend(_norm_cand(c) for c in (validated_obs_rec.get("candidates") or []) if isinstance(c, dict))
                 elif frame_id is not None:
                     scope_key = (self.sid, scene_id_key, frame_id, generation)
                     latest_obs_id = obs_index.get(scope_key)

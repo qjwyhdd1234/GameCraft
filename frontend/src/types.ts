@@ -561,6 +561,9 @@ export interface ViewportFrameMeta {
   sourceSequence?: number;
   imageSizePx?: [number, number];
   capturedAt?: number;
+  cameraCapturedAt?: number | null;
+  cameraAgeMs?: number | null;
+  alignment?: string;
 }
 
 export interface ViewportCandidateHighlight {
