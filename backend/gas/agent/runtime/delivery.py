@@ -86,7 +86,7 @@ def summarize_turn(
     goals_list = list(goals or [])
     changed = len(writes) > 0
     failed_write_targets = {
-        normalize_target(f.get("target", "")).lower()
+        normalize_target(f.get("target", ""))
         for f in failures
         if f.get("effect", "modify") != "read" and f.get("target")
     }
@@ -98,13 +98,13 @@ def summarize_turn(
     else:
         all_matched = True
         for g in goals_list:
-            g_target = normalize_target(g.get("target", "")).lower()
+            g_target = normalize_target(g.get("target", ""))
             g_effect = str(g.get("effect") or "").strip().lower()
             if not g_target or g_target in failed_write_targets:
                 all_matched = False
                 break
             matched = any(
-                normalize_target(w.get("target", "")).lower() == g_target
+                normalize_target(w.get("target", "")) == g_target
                 and effect_matches(g_effect, w.get("effect", "modify"))
                 for w in all_verified
             )

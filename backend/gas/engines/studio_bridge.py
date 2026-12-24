@@ -859,7 +859,7 @@ class StudioBridge:
         sid, _ = await self.resolve_studio_id(studio_id)
         res = await self.call_raw("get_console_output", {"studio_id": sid}, timeout=15.0)
         decoded = decode_text_result(res)
-        if getattr(res, "isError", False):
+        if getattr(res, "isError", False) or getattr(res, "is_error", False):
             err = decoded.get("error") or decoded.get("message") if isinstance(decoded, dict) else decoded
             return {
                 "ok": False,

@@ -1131,6 +1131,12 @@ class Batch29UsabilitySprintTests(unittest.TestCase):
         self.assertEqual(len(kept), 1)
         self.assertEqual(rec, [])
 
+        self._check_model_transform_retry(include_failed_x=False)
+
+    def test_retrying_y_does_not_erase_a_distinct_failed_x_move(self):
+        self._check_model_transform_retry(include_failed_x=True)
+
+    def _check_model_transform_retry(self, *, include_failed_x):
         # End-to-end loop: inspect exposes modelTransformTarget; step 1 wrong modelId fails -> step 2 selection retry succeeds -> completed + undoable
         async def run():
             with tempfile.TemporaryDirectory() as td:
@@ -1170,9 +1176,20 @@ class Batch29UsabilitySprintTests(unittest.TestCase):
                 self.assertEqual(ins["data"]["modelRootId"], "mdl_1")
                 self.assertEqual(ins["data"]["modelTransformTarget"], {"mode": "selection", "patchArgs": {}})
 
+                other_calls = []
+                if include_failed_x:
+                    other_calls = [
+                        {"kind": "observe", "tool": "scene.inspect", "args": {}},
+                        {
+                            "kind": "call",
+                            "tool": "scene.patch",
+                            "args": {"modelId": "mdl_1", "modelTransform": {"deltaPosition": [1, 0, 0]}},
+                        },
+                    ]
                 client = _SequenceClient(
                     [
                         {"kind": "call", "tool": "scene.patch", "args": {"modelId": "mdl_1", "modelTransform": {"deltaPosition": [0, 2, 0]}}},
+                        *other_calls,
                         {"kind": "call", "tool": "scene.patch", "args": {"modelTransform": {"deltaPosition": [0, 2, 0]}}},
                         {"kind": "finish", "message": "已将当前选中模型整体向上移动 2 格。", "outcome": "completed"},
                     ]
@@ -1209,11 +1226,34 @@ class Batch29UsabilitySprintTests(unittest.TestCase):
                 finally:
                     loop.intake.resolve = orig_resolve
 
-                self.assertEqual(res["status"], "completed", res)
-                self.assertTrue(res["ok"])
-                self.assertEqual(res["mutationStatus"], "verified")
+                if include_failed_x:
+                    self.assertEqual(res["status"], "partial", res["operationReceipt"])
+                    self.assertFalse(res["ok"])
+                    self.assertEqual(res["mutationStatus"], "partial")
+                    self.assertEqual(res["workflow"]["gate"]["unresolvedFailures"], ["mdl_1"])
+                else:
+                    self.assertEqual(res["status"], "completed", res)
+                    self.assertTrue(res["ok"])
+                    self.assertEqual(res["mutationStatus"], "verified")
+                    self.assertEqual(res["workflow"]["gate"]["unresolvedFailures"], [])
                 self.assertTrue(res["undoable"])
-                self.assertEqual(res["workflow"]["gate"]["unresolvedFailures"], [])
+                self.assertEqual(res["operationReceipt"]["verifiedCount"], 1)
+                # Reopen the journal to verify the next turn sees the same outcome as the receipt.
+                task = Journal(agent.journal.db).list_tasks(sid, "proj_1")[0]
+                self.assertEqual(len(task["completedOps"]), 1)
+                self.assertEqual(
+                    [op["writeIntentDigest"] for op in task["failedOps"]],
+                    [contracts.infer_write_intent_digest("scene.patch", {"modelTransform": {"deltaPosition": [1, 0, 0]}})]
+                    if include_failed_x else [],
+                )
+                self.assertEqual(
+                    task["completedOps"][0]["recoveredCallIds"],
+                    [res["operationReceipt"]["recoveredFailures"][0]["callId"]],
+                )
+                self.assertEqual(
+                    res["operationReceipt"]["recoveredFailures"][0]["writeIntentDigest"],
+                    contracts.infer_write_intent_digest("scene.patch", {"modelTransform": {"deltaPosition": [0, 2, 0]}}),
+                )
                 self.assertEqual(res["workflow"]["gate"]["recoveredFailureCount"], 1)
                 self.assertEqual(res["operationReceipt"]["recoveredFailureCount"], 1)
                 self.assertIn("已自动恢复 1 次失败尝试", res["operationReceipt"]["hostSummary"])
@@ -1225,6 +1265,30 @@ class Batch29UsabilitySprintTests(unittest.TestCase):
                 self.assertEqual(bridge.model_pivot[:3], [0.0, 5.0, 0.0])
 
         asyncio.run(run())
+
+    def test_task_recovery_requires_same_run_intent_and_proven_nonmutation(self):
+        with tempfile.TemporaryDirectory() as td:
+            agent, sid, _, _ = self._make_agent(Path(td), _SceneMockBridge())
+            journal = agent.journal
+            tid = journal.create_or_update_task(sid, "proj_1", title="retry")["id"]
+            base = dict(runId="r", projectId="proj_1", studioId="s", target="same",
+                        tool="scene.patch", writeIntentDigest="Y")
+            failures = [
+                {**base, "status": "rejected", "mutated": False, "callId": str(i), **delta}
+                for i, delta in enumerate((
+                    {}, {"writeIntentDigest": "X"}, {"runId": "older"}, {"mutated": True},
+                    {"status": "unknown"}, {"status": "partial"}, {"studioId": "other"},
+                    {"projectId": "other"}, {"tool": "scene.create"}, {"writeIntentDigest": ""},
+                ))
+            ]
+            for failure in failures:
+                journal.record_task_progress(tid, failed_op=failure, run_id="r")
+            ids = [f["callId"] for f in failures]
+            verified = dict(base, callId="ok", recoveredCallIds=ids)
+            for _ in range(2):
+                updated = journal.record_task_progress(tid, verified_op=verified, run_id="r")
+                self.assertEqual(updated["failedOps"], failures[1:])
+                self.assertEqual(updated["completedOps"], [verified])
 
     # --- Batch 2.9.2 P1-02: Complete Read-Query Identity Matrix ---
     def test_b292_p1_02_complete_read_query_identity_matrix(self):

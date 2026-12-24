@@ -141,7 +141,7 @@ def _merge_goals(existing, incoming):
     merged = list(existing)
     seen_ids = {str(g.get("id")) for g in merged if isinstance(g, dict) and g.get("id")}
     seen_keys = {
-        (normalize_target(g.get("target", "")).lower(), str(g.get("effect") or "").strip().lower())
+        (normalize_target(g.get("target", "")), str(g.get("effect") or "").strip().lower())
         for g in merged
         if isinstance(g, dict)
     }
@@ -150,7 +150,7 @@ def _merge_goals(existing, incoming):
             continue
         gid = str(item.get("id") or "")
         key = (
-            normalize_target(item.get("target", "")).lower(),
+            normalize_target(item.get("target", "")),
             str(item.get("effect") or "").strip().lower(),
         )
         if (gid and gid in seen_ids) or (key[0] and key in seen_keys):
@@ -316,6 +316,7 @@ def _reconcile_recovered_write_failures(
     write_ok: bool,
     write_mutated: bool,
     write_verified: bool,
+    require_non_empty_studio_id: bool = False,
 ) -> tuple[list[dict], list[dict]]:
     """Move a prior write failure to recovered_failures only when all 6 verifiable retry conditions hold."""
     if not (write_ok and write_mutated and write_verified):
@@ -334,8 +335,11 @@ def _reconcile_recovered_write_failures(
         f_intent = str(f.get("writeIntentDigest") or "").strip()
         f_pid = str(f.get("projectId") or "").strip()
         f_sid = str(f.get("studioId") or "").strip()
-        same_project = (f_pid == pid) if (f_pid or pid) else True
-        same_studio = (f_sid == sid) if (f_sid or sid) else True
+        same_project = (f_pid == pid) if (f_pid or pid) else (not require_non_empty_studio_id)
+        if require_non_empty_studio_id:
+            same_studio = bool(f_sid and sid and f_sid == sid)
+        else:
+            same_studio = (f_sid == sid) if (f_sid or sid) else True
         same_target = bool(f_tgt) and (f_tgt in verified_targets)
         same_tool_and_intent = (f.get("tool") == tool_name) and bool(intent) and (f_intent == intent)
         provably_unmutated = (f.get("mutated") is False) and (f.get("status") in ("rejected", "conflict", "stale_target"))
@@ -767,12 +771,12 @@ async def run(agent, req):
             if d.goals:
                 old_goals = list(active_task.get("goals") or []) if isinstance(active_task, dict) else []
                 old_targets = {
-                    normalize_target(g.get("target", "")).lower()
+                    normalize_target(g.get("target", ""))
                     for g in old_goals
                     if isinstance(g, dict) and g.get("target")
                 }
                 new_targets = {
-                    normalize_target(g.get("target", "")).lower()
+                    normalize_target(g.get("target", ""))
                     for g in d.goals
                     if isinstance(g, dict) and g.get("target")
                 }
@@ -1032,11 +1036,72 @@ async def run(agent, req):
                 )
                 if newly_recovered:
                     recovered_failures.extend(newly_recovered)
+                cross_turn_recovered: list[dict] = []
+                if isinstance(active_task, dict):
+                    prior_failed = [
+                        f
+                        for f in (active_task.get("failedOps") or [])
+                        if isinstance(f, dict) and f.get("runId") and f.get("runId") != rid
+                    ]
+                    if prior_failed:
+                        _, cross_turn_recovered = _reconcile_recovered_write_failures(
+                            prior_failed,
+                            tool_name=d.tool,
+                            op_target=op_target,
+                            data=data,
+                            write_intent_digest=op_write_intent,
+                            project_id=pid,
+                            studio_id=str(ctx.get("studioId") or ""),
+                            call_id=str(ctx.get("callId") or ""),
+                            write_ok=bool(r.get("ok")),
+                            write_mutated=bool(r.get("mutated")),
+                            write_verified=bool(r.get("verified")),
+                            require_non_empty_studio_id=True,
+                        )
+                if cross_turn_recovered:
+                    recovered_failures.extend([{**f, "crossTurn": True} for f in cross_turn_recovered])
+                    agent.journal.event(
+                        rid,
+                        "task.cross_turn_failure_recovered",
+                        {
+                            "taskId": task_id,
+                            "verifiedCallId": ctx.get("callId"),
+                            "recovered": [
+                                {
+                                    "runId": f.get("runId"),
+                                    "callId": f.get("callId"),
+                                    "target": f.get("target"),
+                                    "writeIntentDigest": f.get("writeIntentDigest"),
+                                }
+                                for f in cross_turn_recovered
+                            ],
+                        },
+                    )
                 if ensure_task("active") and hasattr(agent.journal, "record_task_progress"):
                     active_task = agent.journal.record_task_progress(
                         task_id,
                         goals=turn_goals or None,
-                        verified_op=op_entry,
+                        verified_op={
+                            **op_entry,
+                            "projectId": pid,
+                            "studioId": str(ctx.get("studioId") or ""),
+                            "writeIntentDigest": op_write_intent,
+                            "recoveredCallIds": [
+                                f["callId"] for f in newly_recovered
+                                if f.get("runId") == rid and f.get("callId")
+                            ],
+                            **(
+                                {
+                                    "recoveredRefs": [
+                                        {"runId": f["runId"], "callId": f["callId"]}
+                                        for f in cross_turn_recovered
+                                        if f.get("runId") and f.get("callId")
+                                    ]
+                                }
+                                if cross_turn_recovered
+                                else {}
+                            ),
+                        },
                         run_id=rid,
                     )
                 active_pending = ctx.get("activePendingPlan")
@@ -1070,6 +1135,7 @@ async def run(agent, req):
                 if not any(
                     f.get("tool") == fail_entry["tool"]
                     and str(f.get("queryKey") or "") == fail_entry["queryKey"]
+                    and str(f.get("writeIntentDigest") or "") == fail_entry["writeIntentDigest"]
                     and normalize_target(f.get("target", ""))
                     == normalize_target(fail_entry["target"])
                     and f.get("summary") == fail_entry["summary"]

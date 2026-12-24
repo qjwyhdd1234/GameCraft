@@ -778,7 +778,7 @@ class Journal:
         with self.connect() as c:
             row = c.execute(
                 "SELECT * FROM agent_tasks "
-                "WHERE session=? AND project=? AND status IN ('active','waiting_user') "
+                "WHERE session=? AND project=? AND status IN ('active','waiting_user','partial') "
                 "ORDER BY updated_at DESC, rowid DESC LIMIT 1",
                 (session, project),
             ).fetchone()
@@ -877,7 +877,7 @@ class Journal:
         merged = list(existing)
         seen_ids = {str(g.get("id")) for g in merged if isinstance(g, dict) and g.get("id")}
         seen_keys = {
-            (str(g.get("target") or "").strip().lower(), str(g.get("effect") or "").strip().lower())
+            (str(g.get("target") or "").strip(), str(g.get("effect") or "").strip().lower())
             for g in merged
             if isinstance(g, dict)
         }
@@ -885,7 +885,7 @@ class Journal:
             if not isinstance(item, dict):
                 continue
             gid = str(item.get("id") or "")
-            key = (str(item.get("target") or "").strip().lower(), str(item.get("effect") or "").strip().lower())
+            key = (str(item.get("target") or "").strip(), str(item.get("effect") or "").strip().lower())
             if (gid and gid in seen_ids) or (key[0] and key in seen_keys):
                 continue
             merged.append(dict(item))
@@ -897,7 +897,61 @@ class Journal:
 
     @staticmethod
     def _op_target(op):
-        return str((op or {}).get("target") or "").strip().lower()
+        return str((op or {}).get("target") or "").strip()
+
+    @classmethod
+    def _matches_recovery(cls, failure, verified, project, run_id):
+        recovered = verified.get("recoveredCallIds")
+        if "recoveredCallIds" not in verified:
+            # Legacy project-file callers record bare outcomes without run or call IDs.
+            bare = ("callId", "runId", "status", "writeIntentDigest", "mutated")
+            return bool(
+                str(verified.get("tool") or "").startswith("project.")
+                and not any(key in entry for entry in (failure, verified) for key in bare)
+                and failure.get("tool") == verified.get("tool")
+                and failure.get("effect") == verified.get("effect")
+                and cls._op_target(verified)
+                and cls._op_target(failure) == cls._op_target(verified)
+            )
+        same_turn_match = bool(
+            verified.get("callId") and failure.get("callId")
+            and isinstance(recovered, list) and failure["callId"] in recovered
+            and run_id and failure.get("runId") == verified.get("runId") == run_id
+            and failure.get("projectId") == verified.get("projectId") == project
+            and failure.get("studioId") == verified.get("studioId")
+            and failure.get("tool") == verified.get("tool")
+            and verified.get("writeIntentDigest")
+            and failure.get("writeIntentDigest") == verified["writeIntentDigest"]
+            and failure.get("mutated") is False
+            and failure.get("status") in ("rejected", "conflict", "stale_target")
+        )
+        if same_turn_match:
+            return True
+        recovered_refs = verified.get("recoveredRefs")
+        if isinstance(recovered_refs, list) and recovered_refs:
+            f_run = str(failure.get("runId") or "").strip()
+            f_call = str(failure.get("callId") or "").strip()
+            v_run = str(verified.get("runId") or "").strip()
+            f_sid = str(failure.get("studioId") or "").strip()
+            v_sid = str(verified.get("studioId") or "").strip()
+            ref_matched = any(
+                isinstance(ref, dict)
+                and str(ref.get("runId") or "").strip() == f_run
+                and str(ref.get("callId") or "").strip() == f_call
+                for ref in recovered_refs
+            )
+            return bool(
+                ref_matched
+                and f_run and f_call and v_run and f_run != v_run and v_run == run_id
+                and project and failure.get("projectId") == verified.get("projectId") == project
+                and f_sid and v_sid and f_sid == v_sid
+                and failure.get("tool") == verified.get("tool")
+                and verified.get("writeIntentDigest")
+                and failure.get("writeIntentDigest") == verified["writeIntentDigest"]
+                and failure.get("mutated") is False
+                and failure.get("status") in ("rejected", "conflict", "stale_target")
+            )
+        return False
 
     def record_task_progress(
         self,
@@ -936,9 +990,11 @@ class Journal:
                     for e in completed
                 ):
                     completed.append(op_entry)
-                verified_target = self._op_target(op_entry)
-                if verified_target:
-                    failed = [f for f in failed if self._op_target(f) != verified_target]
+                # Only the runtime can assert a verified match across target aliases.
+                failed = [
+                    failure for failure in failed
+                    if not self._matches_recovery(failure, op_entry, row["project"], run_id)
+                ]
             if failed_op is not None and isinstance(failed_op, dict):
                 f_entry = dict(failed_op)
                 call_id = f_entry.get("callId")
@@ -1139,7 +1195,7 @@ class Journal:
             if replace:
                 new_goals = incoming
                 allowed_targets = {
-                    str(g.get("target") or "").strip().lower()
+                    str(g.get("target") or "").strip()
                     for g in new_goals
                     if isinstance(g, dict) and str(g.get("target") or "").strip()
                 }
