@@ -812,6 +812,89 @@ class Batch28ScriptAndPlaytestLoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.bridge.play_calls, [True, False, True, False])
         self.assertEqual(model_client.calls, 10)
 
+    async def test_playtest_real_studiomcp_plaintext_state_parsing(self) -> None:
+        """Real StudioMCP get_studio_state() returns plain text instead of dict."""
+
+        async def _plaintext_state(studio_id=None):
+            if self.bridge.is_playing:
+                return (
+                    "- Current Studio Mode: Play\n"
+                    "- Available DataModels: Client, Server\n"
+                    "- Focused DataModel in the viewport: Client\n"
+                )
+            return (
+                "- Current Studio Mode: Edit\n"
+                "- Available DataModels: Edit\n"
+                "- Focused DataModel in the viewport: Edit\n"
+            )
+
+        self.bridge.get_studio_state = _plaintext_state
+
+        st_edit = await playtest.invoke(self.agent, "playtest.control", {"action": "status"}, self.ctx)
+        self.assertTrue(st_edit["ok"])
+        self.assertFalse(st_edit["data"]["isPlaying"])
+        self.assertTrue(st_edit["data"]["isEditMode"])
+
+        started = await playtest.invoke(
+            self.agent, "playtest.control", {"action": "start", "timeoutSec": 2.0}, self.ctx
+        )
+        self.assertTrue(started["ok"])
+        self.assertTrue(started["data"]["isPlaying"])
+        self.assertFalse(started["data"]["isEditMode"])
+
+        stopped = await playtest.invoke(
+            self.agent, "playtest.control", {"action": "stop", "timeoutSec": 2.0}, self.ctx
+        )
+        self.assertTrue(stopped["ok"])
+        self.assertTrue(stopped["data"]["editModeConfirmed"])
+        self.assertTrue(stopped["data"]["isEditMode"])
+
+    async def test_playtest_console_reset_and_repeated_identical_error_capture(self) -> None:
+        """Real Roblox Studio clears Output on Play start; identical repeated errors must never be cancelled out."""
+        repeated_run_lines = [
+            "Failed to load plugin {type=BuiltInStandalone} in datamodel PlayServer",
+            "ServerScriptService.Main:2: attempt to index nil with 'MissingField'",
+            "Stack Begin",
+            "Script 'ServerScriptService.Main', Line 2",
+            "Stack End",
+        ]
+        self.bridge.console_lines = list(repeated_run_lines)
+
+        orig_exec = self.bridge.execute_luau
+
+        async def _exec_with_print(script: str, studio_id=None, timeout=25, datamodel_type="Edit"):
+            m = re.search(r'print\("(__GC_PLAY_START_[^"]+__)"\)', script)
+            if m:
+                self.bridge.console_lines.append(m.group(1))
+                return {"ok": True}
+            return await orig_exec(script, studio_id=studio_id, timeout=timeout, datamodel_type=datamodel_type)
+
+        self.bridge.execute_luau = _exec_with_print
+
+        def _clear_and_repeat(br: _FakeStudioScriptBridge):
+            br.console_lines = list(repeated_run_lines)
+
+        self.bridge.on_play_start = _clear_and_repeat
+
+        started = await playtest.invoke(
+            self.agent, "playtest.control", {"action": "start", "timeoutSec": 2.0}, self.ctx
+        )
+        self.assertTrue(started["ok"])
+
+        out1 = await playtest.invoke(self.agent, "playtest.output", {}, self.ctx)
+        self.assertTrue(out1["ok"])
+        self.assertTrue(out1["data"]["consoleBufferReset"])
+        self.assertTrue(
+            any("MissingField" in e for e in out1["data"]["newErrors"]),
+            f"Repeated error after console reset must be captured, got: {out1['data']}",
+        )
+        self.assertGreaterEqual(len(out1["data"]["stackTraces"]), 1)
+
+        out2 = await playtest.invoke(self.agent, "playtest.output", {}, self.ctx)
+        self.assertEqual(out2["data"]["incrementalLineCount"], 0)
+
+        await playtest.invoke(self.agent, "playtest.control", {"action": "stop", "timeoutSec": 2.0}, self.ctx)
+
 
 if __name__ == "__main__":
     unittest.main()

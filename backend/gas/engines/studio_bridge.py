@@ -208,8 +208,8 @@ def find_studio_mcp_command() -> tuple[str, list[str]]:
         return which_bin, []
 
     mcp_cfg = Path.home() / ".gemini" / "config" / "mcp_config.json"
-    if mcp_cfg.is_file():
-        try:
+    try:
+        if mcp_cfg.is_file():
             servers = json.loads(mcp_cfg.read_text(encoding="utf-8")).get("mcpServers", {})
             rs = servers.get("Roblox_Studio")
             if isinstance(rs, dict) and isinstance(rs.get("command"), str):
@@ -219,8 +219,8 @@ def find_studio_mcp_command() -> tuple[str, list[str]]:
                     return cmd, args
                 if cmd in {"cmd.exe", "sh", "bash"} and args:
                     return cmd, args
-        except (OSError, ValueError, TypeError):
-            pass
+    except (OSError, ValueError, TypeError):
+        pass
 
     if os.name == "nt":
         local_app = os.environ.get("LOCALAPPDATA", "")
@@ -251,11 +251,17 @@ def find_studio_mcp_command() -> tuple[str, list[str]]:
             Path.home() / "Applications" / "RobloxStudio.app" / "Contents" / "MacOS" / "StudioMCP",
             Path.home() / "Applications" / "RobloxStudio.app" / "Contents" / "MacOS" / "rbx-studio-mcp",
         ):
-            if cand.is_file():
-                return str(cand), []
+            try:
+                if cand.is_file():
+                    return str(cand), []
+            except OSError:
+                continue
         mcp_sh = Path.home() / "Library" / "Application Support" / "Roblox" / "mcp.sh"
-        if mcp_sh.is_file():
-            return "sh", [str(mcp_sh)]
+        try:
+            if mcp_sh.is_file():
+                return "sh", [str(mcp_sh)]
+        except OSError:
+            pass
 
     raise FileNotFoundError(
         "Roblox Studio MCP binary (StudioMCP.exe) not found. Open Roblox Studio with MCP enabled or set ROBLOX_STUDIO_MCP_EXE."

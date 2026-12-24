@@ -5,10 +5,10 @@ from __future__ import annotations
 import asyncio
 import re
 import time
+import uuid
 from typing import Any
 
 from ...engines.spatial_studio import (
-    _diff_console_lines,
     _extract_console_lines,
     _parse_console_diagnostics,
     _studio_has_client,
@@ -40,36 +40,74 @@ def _session_store(agent) -> dict[str, dict[str, Any]]:
     return store
 
 
+_STUDIO_MODE_RE = re.compile(r"Current\s+Studio\s+Mode\s*:\s*([A-Za-z]+)", re.IGNORECASE)
+_STUDIO_DMS_RE = re.compile(r"Available\s+DataModels\s*:\s*([^\n\r]+)", re.IGNORECASE)
+
+
+def _normalize_studio_state(state: Any) -> dict[str, Any]:
+    """Normalize both dict and real StudioMCP plain-text get_studio_state() responses."""
+    if isinstance(state, dict):
+        return dict(state)
+    if isinstance(state, str):
+        text = state.strip()
+        if not text:
+            return {}
+        out: dict[str, Any] = {"rawText": text}
+        m_mode = _STUDIO_MODE_RE.search(text)
+        mode = m_mode.group(1).strip() if m_mode else ""
+        if mode:
+            out["mode"] = mode
+        m_dms = _STUDIO_DMS_RE.search(text)
+        dms: list[str] = []
+        if m_dms:
+            dms = [x.strip() for x in m_dms.group(1).split(",") if x.strip()]
+            out["available_datamodel_types"] = dms
+        mode_low = mode.lower()
+        dm_lows = {x.lower() for x in dms}
+        if mode_low in ("play", "playing", "playtest", "run", "running", "client", "server") or bool(
+            dm_lows & {"client", "server"}
+        ):
+            out["isPlaying"] = True
+            out["isEditMode"] = False
+        elif mode_low == "edit" or (dm_lows == {"edit"}):
+            out["isPlaying"] = False
+            out["isEditMode"] = True
+        return out
+    return {}
+
+
 def _is_playing_state(state: Any) -> bool:
-    if not isinstance(state, dict):
-        return _studio_has_client(state)
-    if state.get("isPlaying") is True or state.get("is_playing") is True or state.get("isRunning") is True:
-        return True
-    if state.get("isPlaying") is False and state.get("isEditMode") is True:
+    norm = _normalize_studio_state(state)
+    if not norm:
         return False
-    mode = str(state.get("mode") or state.get("state") or state.get("datamodelType") or "").strip().lower()
+    if norm.get("isPlaying") is True or norm.get("is_playing") is True or norm.get("isRunning") is True:
+        return True
+    if norm.get("isPlaying") is False and norm.get("isEditMode") is True:
+        return False
+    mode = str(norm.get("mode") or norm.get("state") or norm.get("datamodelType") or "").strip().lower()
     if mode in ("play", "playing", "playtest", "client", "server", "run", "running"):
         return True
-    dms = state.get("available_datamodel_types") or state.get("datamodel_types") or state.get("dataModelTypes")
+    dms = norm.get("available_datamodel_types") or norm.get("datamodel_types") or norm.get("dataModelTypes")
     if isinstance(dms, list):
         return any(str(x).strip().lower() in ("client", "server") for x in dms)
-    dm_objs = state.get("datamodels")
+    dm_objs = norm.get("datamodels")
     if isinstance(dm_objs, list):
         return any(
             isinstance(x, dict) and str(x.get("type") or "").strip().lower() in ("client", "server")
             for x in dm_objs
         )
-    if state.get("isPlaying") is False or state.get("is_playing") is False or state.get("isEditMode") is True:
+    if norm.get("isPlaying") is False or norm.get("is_playing") is False or norm.get("isEditMode") is True:
         return False
-    return _studio_has_client(state)
+    return _studio_has_client(norm)
 
 
 def _is_edit_state(state: Any) -> bool:
-    if not isinstance(state, dict):
+    norm = _normalize_studio_state(state)
+    if not norm:
         return False
-    if _is_playing_state(state):
+    if _is_playing_state(norm):
         return False
-    if state.get("isEditMode") is False:
+    if norm.get("isEditMode") is False:
         return False
     return True
 
@@ -95,6 +133,32 @@ def _extract_stack_traces(lines: list[str]) -> list[list[str]]:
     if cur:
         traces.append(cur)
     return traces[:15]
+
+
+def _diff_playtest_lines(baseline: list[str], current: list[str]) -> tuple[list[str], bool]:
+    """Diff Studio Output lines while detecting Output buffer clears on Playtest start.
+
+    Returns ``(delta_lines, buffer_reset)``.
+    Real Roblox Studio clears/replaces the Output console buffer when starting a new Playtest.
+    When that happens, ``current`` either shrinks below ``baseline`` or no longer continues
+    from ``baseline``; treating ``current`` as a fresh post-reset buffer ensures real runtime
+    errors that repeat across consecutive runs are never cancelled out by multiset subtraction.
+    """
+    if not baseline:
+        return list(current), False
+    if not current:
+        return [], True
+    if len(current) >= len(baseline) and current[: len(baseline)] == baseline:
+        return list(current[len(baseline) :]), False
+    # Rolling log buffer (fixed-size ring buffer) where a suffix of baseline matches prefix of current.
+    if len(current) >= len(baseline):
+        min_overlap = min(2, len(baseline))
+        max_k = min(len(baseline) - 1, len(current))
+        for k in range(max_k, min_overlap - 1, -1):
+            if baseline[-k:] == current[:k]:
+                return list(current[k:]), False
+    # Buffer shrank or diverged completely -> Studio cleared/reset Output on Play start.
+    return list(current), True
 
 
 async def _safe_read_console(bridge, studio_id: str) -> tuple[bool, list[str], str]:
@@ -124,8 +188,9 @@ async def _poll_studio_state(
     while True:
         try:
             raw = await bridge.get_studio_state(studio_id=studio_id)
-            if isinstance(raw, dict):
-                last_state = raw
+            norm = _normalize_studio_state(raw)
+            if norm:
+                last_state = norm
         except Exception as exc:
             last_state = {"error": str(exc)[:200]}
         if predicate(last_state):
@@ -196,6 +261,7 @@ async def _do_control(agent, args: dict[str, Any], ctx: dict[str, Any]) -> dict[
 
     if action == "status":
         owner = sess.get("owner") if (isinstance(sess, dict) and playing_now) else None
+        norm_state = _normalize_studio_state(cur_state)
         return {
             "ok": True,
             "verified": True,
@@ -205,9 +271,9 @@ async def _do_control(agent, args: dict[str, Any], ctx: dict[str, Any]) -> dict[
                 "studioId": studio_id,
                 "isPlaying": playing_now,
                 "isEditMode": edit_now,
-                "hasClient": _studio_has_client(cur_state if isinstance(cur_state, dict) else {}),
+                "hasClient": _studio_has_client(norm_state),
                 "owner": owner,
-                "rawState": cur_state if isinstance(cur_state, dict) else {},
+                "rawState": norm_state,
             },
             "summary": (
                 f"Studio 当前处于试玩运行态（发起方：{owner or 'unknown'}）。"
@@ -238,7 +304,24 @@ async def _do_control(agent, args: dict[str, Any], ctx: dict[str, Any]) -> dict[
                 "summary": "Agent 启动的试玩会话已在运行中。",
             }
 
-        baseline_ok, baseline_lines, baseline_err = await _safe_read_console(bridge, studio_id)
+        baseline_ok, pre_lines, baseline_err = await _safe_read_console(bridge, studio_id)
+        start_marker = ""
+        baseline_lines = list(pre_lines)
+        if baseline_ok and hasattr(bridge, "execute_luau"):
+            cand_marker = f"__GC_PLAY_START_{uuid.uuid4().hex[:12]}__"
+            try:
+                await bridge.execute_luau(
+                    f'print("{cand_marker}") return {{ok=true}}',
+                    studio_id=studio_id,
+                    datamodel_type="Edit",
+                    timeout=5,
+                )
+                ok_after_m, after_m_lines, _ = await _safe_read_console(bridge, studio_id)
+                if ok_after_m and any(cand_marker in ln for ln in after_m_lines):
+                    start_marker = cand_marker
+                    baseline_lines = list(after_m_lines)
+            except Exception:
+                pass
         await bridge.start_stop_play(True, studio_id=studio_id)
         entered, latest_state = await _poll_studio_state(
             bridge,
@@ -270,8 +353,12 @@ async def _do_control(agent, args: dict[str, Any], ctx: dict[str, Any]) -> dict[
             "runId": str(ctx.get("runId") or ""),
             "startedAt": time.time(),
             "active": True,
+            "startMarker": start_marker,
             "baselineLines": list(baseline_lines),
+            "preResetBaselineLines": list(pre_lines),
             "lastReadLines": list(baseline_lines),
+            "lastRunDeltaLines": [],
+            "hasReadInRun": False,
             "baselineAvailable": baseline_ok,
             "baselineError": baseline_err,
         }
@@ -404,13 +491,45 @@ async def _do_output(agent, args: dict[str, Any], ctx: dict[str, Any]) -> dict[s
     max_lines = max(10, min(200, int(args.get("maxLines") or 80)))
 
     baseline_lines = list(sess.get("baselineLines") or [])
-    prev_cursor_lines = list(baseline_lines if reset_cursor else (sess.get("lastReadLines") or baseline_lines))
+    pre_baseline_lines = list(sess.get("preResetBaselineLines") or baseline_lines)
+    start_marker = str(sess.get("startMarker") or "")
 
-    run_new_lines = _diff_console_lines(baseline_lines, all_lines)
-    incremental_lines = _diff_console_lines(prev_cursor_lines, all_lines)
+    if start_marker:
+        marker_idx = -1
+        for i in range(len(all_lines) - 1, -1, -1):
+            if start_marker in all_lines[i]:
+                marker_idx = i
+                break
+        if marker_idx >= 0:
+            run_new_lines = [ln for ln in all_lines[marker_idx + 1 :] if "__GC_PLAY_START_" not in ln]
+            run_buffer_reset = False
+        else:
+            # Marker vanished -> Roblox Studio cleared/reset Output on Play start.
+            run_new_lines = [ln for ln in all_lines if "__GC_PLAY_START_" not in ln]
+            run_buffer_reset = True
+            sess["consoleBufferReset"] = True
+        prev_run_delta = [] if (reset_cursor or not sess.get("hasReadInRun")) else list(sess.get("lastRunDeltaLines") or [])
+        incremental_lines, _ = _diff_playtest_lines(prev_run_delta, run_new_lines)
+        sess["lastRunDeltaLines"] = list(run_new_lines)
+        sess["hasReadInRun"] = True
+    else:
+        prev_cursor_lines = list(baseline_lines if reset_cursor else (sess.get("lastReadLines") or baseline_lines))
+        run_new_lines, run_buffer_reset = _diff_playtest_lines(baseline_lines, all_lines)
+        if run_buffer_reset:
+            if baseline_lines and not sess.get("preResetBaselineLines"):
+                sess["preResetBaselineLines"] = list(baseline_lines)
+            sess["baselineLines"] = []
+            sess["consoleBufferReset"] = True
+            pre_baseline_lines = list(sess.get("preResetBaselineLines") or baseline_lines)
+            incremental_lines, _ = _diff_playtest_lines(
+                [] if reset_cursor else prev_cursor_lines,
+                all_lines,
+            )
+        else:
+            incremental_lines, _ = _diff_playtest_lines(prev_cursor_lines, all_lines)
     sess["lastReadLines"] = list(all_lines)
 
-    pre_errors, pre_warnings, _ = _parse_console_diagnostics(baseline_lines)
+    pre_errors, pre_warnings, _ = _parse_console_diagnostics(pre_baseline_lines)
     run_errors, run_warnings, _ = _parse_console_diagnostics(run_new_lines)
     inc_errors, inc_warnings, _ = _parse_console_diagnostics(incremental_lines)
     run_stacks = _extract_stack_traces(run_new_lines)
@@ -421,6 +540,7 @@ async def _do_output(agent, args: dict[str, Any], ctx: dict[str, Any]) -> dict[s
         "outputAvailable": True,
         "verificationComplete": True,
         "baselineAvailable": bool(sess.get("baselineAvailable", False)),
+        "consoleBufferReset": bool(run_buffer_reset or sess.get("consoleBufferReset", False)),
         "totalLineCount": len(all_lines),
         "runDeltaLineCount": len(run_new_lines),
         "incrementalLineCount": len(incremental_lines),
