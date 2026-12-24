@@ -522,13 +522,17 @@ class Batch29UsabilitySprintTests(unittest.TestCase):
         self.assertIn("maxDepth 1..6", scene.SCHEMAS["scene.overview"])
         self.assertIn("maxItems 1..300", scene.SCHEMAS["scene.overview"])
 
-        # Unit check on _clear_resolved_read_failures: preserves other targets & write failures
+        # Unit check on _clear_resolved_read_failures: clears exact queryKey, preserves other targets & write failures
+        ctx_q = {"projectId": "proj_1", "studioId": "stu_1"}
+        q_ov_bad = contracts.infer_read_query_key("scene.overview", {"maxDepth": 9}, ctx_q)
+        q_ov_ok = contracts.infer_read_query_key("scene.overview", {"maxDepth": 3}, ctx_q)
+        self.assertEqual(q_ov_bad, q_ov_ok)
         failures = [
-            {"tool": "scene.overview", "target": "", "effect": "read", "summary": "maxDepth must be 1..6"},
-            {"tool": "file.read", "target": "a.lua", "effect": "read", "summary": "not found"},
+            {"tool": "scene.overview", "target": "", "queryKey": q_ov_bad, "effect": "read", "summary": "maxDepth must be 1..6"},
+            {"tool": "file.read", "target": "a.lua", "queryKey": contracts.infer_read_query_key("file.read", {"path": "a.lua"}, ctx_q), "effect": "read", "summary": "not found"},
             {"tool": "file.write", "target": "b.lua", "effect": "write", "summary": "conflict"},
         ]
-        after = loop._clear_resolved_read_failures(failures, "scene.overview", "Workspace")
+        after = loop._clear_resolved_read_failures(failures, "scene.overview", "Workspace", query_key=q_ov_ok)
         self.assertEqual(len(after), 2)
         self.assertEqual([f["tool"] for f in after], ["file.read", "file.write"])
 
@@ -810,6 +814,226 @@ class Batch29UsabilitySprintTests(unittest.TestCase):
                 self.assertIn("hostOverheadSec", tb)
                 self.assertEqual(pp["steps"], 3)
                 self.assertGreater(pp["maxPromptChars"], 0)
+
+        asyncio.run(run())
+
+    # --- Batch 2.9.1 P1-A: External Attachment Constraints & Unresolved Endpoint Guard ---
+    def test_b291_p1a_external_attachment_and_unresolved_constraint_guard(self):
+        script = scene_luau.SCRIPT
+        for token in (
+            "local function attachmentPart(att)",
+            "local function resolveJointEndpoints(j)",
+            "local function resolveJointPartner(j, p)",
+            "local function ownerModel(part)",
+            "j.Attachment0, j.Attachment1",
+            "externalConnectionCount=externalConnectionCount",
+            "unresolvedConnectionCount=unresolvedConnectionCount",
+            "hasExternalConnections=externalConnectionCount > 0",
+            "hasUnresolvedConnections=unresolvedConnectionCount > 0",
+            "Model has unresolved constraint endpoint",
+            "Model has external constraint",
+        ):
+            self.assertIn(token, script)
+        # describe() must receive memberSet computed across all roots before describing parts
+        self.assertIn("table.insert(state.parts,describe(p, memberSet))", script)
+        self.assertIn("originals[c.id]=describe(p, memberSet)", script)
+
+        # Verify modelTransform refuses when Studio reports external HingeConstraint (zero displacement)
+        async def run():
+            with tempfile.TemporaryDirectory() as td:
+                tmp = Path(td)
+                bridge = _SceneMockBridge()
+                bridge.part["connections"] = [
+                    {
+                        "type": "HingeConstraint",
+                        "name": "HingeConstraint",
+                        "scope": "external",
+                        "target": "ExternalAnchor",
+                        "targetId": "ext_anchor",
+                        "targetPath": "Workspace.ExternalAnchor",
+                        "targetModelId": "",
+                        "targetModelPath": "",
+                    }
+                ]
+                bridge.part["transformConstraints"] = {
+                    "connected": True,
+                    "connectionCount": 1,
+                    "jointTypes": ["HingeConstraint"],
+                    "surfaceSnapOnly": False,
+                    "canDetachSurfaceSnaps": False,
+                    "externalConnectionCount": 1,
+                    "unresolvedConnectionCount": 0,
+                    "hasExternalConnections": True,
+                    "hasUnresolvedConnections": False,
+                }
+                orig_exec = bridge.execute_luau
+
+                async def _refuse_external(script_txt, studio_id=None, timeout=25, datamodel_type="Edit"):
+                    start = script_txt.find("JSONDecode(")
+                    lb = script_txt.find("[", start)
+                    eq_end = script_txt.find("[", lb + 1)
+                    eq = script_txt[lb + 1 : eq_end]
+                    end_idx = script_txt.find(f"]{eq}]", eq_end + 1)
+                    payload = json.loads(script_txt[eq_end + 1 : end_idx])
+                    if payload.get("op") == "write" and payload.get("action") == "model_transform":
+                        return {
+                            "ok": False,
+                            "request": payload["request"],
+                            "error": "Model has external constraint (HingeConstraint -> Workspace.ExternalAnchor) outside model; refusing PivotTo",
+                        }
+                    return await orig_exec(script_txt, studio_id=studio_id, timeout=timeout, datamodel_type=datamodel_type)
+
+                bridge.execute_luau = _refuse_external
+                agent, sid, data_dir, proj_dir = self._make_agent(tmp, bridge)
+                bound = await scene.bind(bridge)
+                ctx = {
+                    "projectId": "proj_1",
+                    "sessionId": sid,
+                    "dataDir": data_dir,
+                    "root": proj_dir,
+                    "runId": "run_b291_p1a",
+                    "callId": "call_p1a",
+                    "allowStudio": True,
+                    "selection": [],
+                    "context_ok": lambda: True,
+                    **bound,
+                }
+                pivot_before = list(bridge.model_pivot)
+                res = await scene.invoke(
+                    agent,
+                    "scene.patch",
+                    {"modelTransform": {"deltaPosition": [4.0, 0.0, 0.0]}},
+                    ctx,
+                )
+                self.assertFalse(res["ok"])
+                self.assertIn("external constraint", res.get("summary", "").lower())
+                self.assertEqual(bridge.model_pivot, pivot_before)
+
+        asyncio.run(run())
+
+    # --- Batch 2.9.1 P1-B: Precise Read-Failure Clearing Matrix ---
+    def test_b291_p1b_precise_read_failure_clearing_matrix(self):
+        ctx_q = {"projectId": "proj_1", "studioId": "stu_1"}
+
+        # 1. Same Workspace scene.overview (maxDepth=9 -> maxDepth=3) clears
+        q_ov9 = contracts.infer_read_query_key("scene.overview", {"maxDepth": 9}, ctx_q)
+        q_ov3 = contracts.infer_read_query_key("scene.overview", {"maxDepth": 3}, ctx_q)
+        self.assertEqual(q_ov9, q_ov3)
+        f1 = [{"tool": "scene.overview", "target": "", "queryKey": q_ov9, "effect": "read", "summary": "bad maxDepth"}]
+        self.assertEqual(loop._clear_resolved_read_failures(f1, "scene.overview", "Workspace", query_key=q_ov3), [])
+
+        # 2. Model A fail -> Model A retry succeeds -> clears
+        q_ma = contracts.infer_read_query_key("scene.inspect", {"modelId": "model_a"}, ctx_q)
+        f2 = [{"tool": "scene.inspect", "target": "model_a", "queryKey": q_ma, "effect": "read", "summary": "timeout"}]
+        self.assertEqual(loop._clear_resolved_read_failures(f2, "scene.inspect", "model_a", query_key=q_ma), [])
+
+        # 3. Model A fail -> Model B succeeds -> preserves Model A
+        q_mb = contracts.infer_read_query_key("scene.inspect", {"modelId": "model_b"}, ctx_q)
+        f3 = [{"tool": "scene.inspect", "target": "model_a", "queryKey": q_ma, "effect": "read", "summary": "missing"}]
+        kept3 = loop._clear_resolved_read_failures(f3, "scene.inspect", "model_b", query_key=q_mb)
+        self.assertEqual(len(kept3), 1)
+        self.assertEqual(kept3[0]["target"], "model_a")
+
+        # 4. Specified modelId fail -> current selection scene.inspect({}) succeeds -> preserves specified modelId fail
+        q_miss = contracts.infer_read_query_key("scene.inspect", {"modelId": "scene_missing_4fa7"}, ctx_q)
+        q_sel = contracts.infer_read_query_key("scene.inspect", {}, ctx_q)
+        self.assertNotEqual(q_miss, q_sel)
+        f4 = [{"tool": "scene.inspect", "target": "scene_missing_4fa7", "queryKey": q_miss, "effect": "read", "summary": "Model not found"}]
+        kept4 = loop._clear_resolved_read_failures(f4, "scene.inspect", "", query_key=q_sel)
+        self.assertEqual(len(kept4), 1)
+        self.assertEqual(kept4[0]["target"], "scene_missing_4fa7")
+        # Legacy empty target without queryKey must NOT act as wildcard
+        f4_legacy = [{"tool": "scene.inspect", "target": "scene_missing_4fa7", "effect": "read", "summary": "Model not found"}]
+        self.assertEqual(len(loop._clear_resolved_read_failures(f4_legacy, "scene.inspect", "")), 1)
+
+        # 5. Write failure -> any read succeeds -> preserves write failure
+        f5 = [{"tool": "scene.patch", "target": "model_a", "effect": "modify", "summary": "write failed"}]
+        kept5 = loop._clear_resolved_read_failures(f5, "scene.inspect", "model_a", query_key=q_ma)
+        self.assertEqual(len(kept5), 1)
+
+        # 6. End-to-end loop: repro29 P1-B (missing modelId fail + current selection inspect ok) & parallel 3-read with 1 fail
+        async def run():
+            with tempfile.TemporaryDirectory() as td:
+                tmp = Path(td)
+                bridge = _SceneMockBridge()
+                orig_exec = bridge.execute_luau
+
+                async def _exec_with_missing_model(script_txt, studio_id=None, timeout=25, datamodel_type="Edit"):
+                    start = script_txt.find("JSONDecode(")
+                    lb = script_txt.find("[", start)
+                    eq_end = script_txt.find("[", lb + 1)
+                    eq = script_txt[lb + 1 : eq_end]
+                    end_idx = script_txt.find(f"]{eq}]", eq_end + 1)
+                    payload = json.loads(script_txt[eq_end + 1 : end_idx])
+                    if payload.get("op") == "read" and (payload.get("scope") or {}).get("modelId") == "scene_missing_4fa7":
+                        return {"ok": False, "request": payload["request"], "error": "Missing target"}
+                    if payload.get("op") == "overview":
+                        return {"ok": True, "request": payload["request"], "root": "Workspace", "totalInstances": 1, "classCounts": {"Part": 1}, "items": [], "truncated": False}
+                    return await orig_exec(script_txt, studio_id=studio_id, timeout=timeout, datamodel_type=datamodel_type)
+
+                bridge.execute_luau = _exec_with_missing_model
+                agent, sid, data_dir, proj_dir = self._make_agent(tmp, bridge)
+                client = _SequenceClient(
+                    [
+                        {"kind": "observe", "tool": "scene.inspect", "args": {"modelId": "scene_missing_4fa7"}},
+                        {"kind": "observe", "tool": "scene.inspect", "args": {}},
+                        {"kind": "finish", "message": "指定模型不存在，当前选中对象可读取。", "outcome": "answer"},
+                    ]
+                )
+                orig_resolve = loop.intake.resolve
+
+                def _fake_resolve(ag, req):
+                    ctx = {
+                        "sessionId": sid,
+                        "projectId": "proj_1",
+                        "requestId": req.get("request_id", "req_b291_p1b"),
+                        "mode": "agent",
+                        "origin": "chat",
+                        "worker": False,
+                        "previewOnly": False,
+                        "allowStudio": True,
+                        "root": proj_dir,
+                        "dataDir": data_dir,
+                        "selection": [],
+                        "selectionDetails": [],
+                        "focusedPartPaths": [],
+                        "modelContext": {},
+                        "instruction": req["user_text"],
+                        "context_ok": lambda: True,
+                    }
+                    return ctx, client
+
+                loop.intake.resolve = _fake_resolve
+                try:
+                    res = await loop.run(
+                        agent,
+                        {"session_id": sid, "project_id": "proj_1", "request_id": "req_b291_seq", "user_text": "检查 scene_missing_4fa7 和当前选中", "mode": "agent"},
+                    )
+                    unresolved = res["workflow"]["gate"]["unresolvedFailures"]
+                    self.assertEqual(unresolved, ["scene_missing_4fa7"], res)
+                    self.assertEqual(res["status"], "blocked")
+
+                    # Parallel 3-target read with 1 failure preserves that failure independently
+                    client._responses = [
+                        {
+                            "kind": "observe",
+                            "calls": [
+                                {"tool": "scene.inspect", "args": {"modelId": "scene_missing_4fa7"}},
+                                {"tool": "scene.inspect", "args": {}},
+                                {"tool": "scene.overview", "args": {"maxDepth": 2}},
+                            ],
+                        },
+                        {"kind": "finish", "message": "并行检查完成，1项缺失。", "outcome": "answer"},
+                    ]
+                    res2 = await loop.run(
+                        agent,
+                        {"session_id": sid, "project_id": "proj_1", "request_id": "req_b291_par", "user_text": "并行检查三个目标", "mode": "agent"},
+                    )
+                    unresolved2 = res2["workflow"]["gate"]["unresolvedFailures"]
+                    self.assertEqual(unresolved2, ["scene_missing_4fa7"], res2)
+                    self.assertEqual(res2["status"], "blocked")
+                finally:
+                    loop.intake.resolve = orig_resolve
 
         asyncio.run(run())
 

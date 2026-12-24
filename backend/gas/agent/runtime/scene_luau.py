@@ -388,28 +388,83 @@ local function getJointsSafe(p)
     if ok and type(list) == "table" then return list end
     return {}
 end
-local function describe(p)
+local function attachmentPart(att)
+    if typeof(att) ~= "Instance" then return nil end
+    local parent = att.Parent
+    if parent and parent:IsA("BasePart") then return parent end
+    return att:FindFirstAncestorWhichIsA("BasePart")
+end
+local function resolveJointEndpoints(j)
+    local okP, p0, p1 = pcall(function() return j.Part0, j.Part1 end)
+    if okP then
+        if p0 and p1 then return p0, p1, "parts" end
+        return p0, p1, "unresolved"
+    end
+    local okA, a0, a1 = pcall(function() return j.Attachment0, j.Attachment1 end)
+    if okA then
+        local ap0 = a0 and attachmentPart(a0) or nil
+        local ap1 = a1 and attachmentPart(a1) or nil
+        if ap0 and ap1 then return ap0, ap1, "attachments" end
+        return ap0, ap1, "unresolved"
+    end
+    return nil, nil, "unresolved"
+end
+local function resolveJointPartner(j, p)
+    local p0, p1, kind = resolveJointEndpoints(j)
+    if kind == "unresolved" or not p0 or not p1 then
+        return nil, "unresolved"
+    end
+    if p0 == p and p1 == p then
+        return p, "self"
+    end
+    if p0 == p then
+        return p1, "ok"
+    end
+    if p1 == p then
+        return p0, "ok"
+    end
+    return nil, "unresolved"
+end
+local function ownerModel(part)
+    if not part then return nil end
+    return part:FindFirstAncestorOfClass("Model")
+end
+local function describe(p, memberSet)
     local x,y,z = p.CFrame:ToEulerAnglesXYZ()
     local isLocked = locked(p)
     local joints = getJointsSafe(p)
     local connections = {}
     local jointTypeSet = {}
     local surfaceSnapOnly = #joints > 0
+    local externalConnectionCount = 0
+    local unresolvedConnectionCount = 0
     for _,j in ipairs(joints) do
         local cls = j.ClassName
         jointTypeSet[cls] = true
         if not isSurfaceJoint(cls) then surfaceSnapOnly = false end
-        local other = nil
-        local okP, p0, p1 = pcall(function() return j.Part0, j.Part1 end)
-        if okP then
-            if p0 == p then other = p1 elseif p1 == p then other = p0 end
+        local other, status = resolveJointPartner(j, p)
+        local scope = "unresolved"
+        if status == "unresolved" then
+            scope = "unresolved"
+            unresolvedConnectionCount = unresolvedConnectionCount + 1
+        elseif status == "self" then
+            scope = "internal"
+        elseif type(memberSet) == "table" and memberSet[other] then
+            scope = "internal"
+        else
+            scope = "external"
+            externalConnectionCount = externalConnectionCount + 1
         end
+        local targetModel = (status == "ok" or status == "self") and ownerModel(other) or nil
         table.insert(connections, {
             type = cls,
             name = j.Name,
+            scope = scope,
             target = other and other.Name or "",
             targetId = other and oid(other) or "",
             targetPath = other and other:GetFullName() or "",
+            targetModelId = targetModel and oid(targetModel) or "",
+            targetModelPath = targetModel and targetModel:GetFullName() or "",
         })
     end
     table.sort(connections, function(a,b)
@@ -445,6 +500,10 @@ local function describe(p)
             jointTypes=jointTypes,
             surfaceSnapOnly=surfaceSnapOnly,
             canDetachSurfaceSnaps=(not isLocked) and surfaceSnapOnly,
+            externalConnectionCount=externalConnectionCount,
+            unresolvedConnectionCount=unresolvedConnectionCount,
+            hasExternalConnections=externalConnectionCount > 0,
+            hasUnresolvedConnections=unresolvedConnectionCount > 0,
         }}
     for _,child in ipairs(p:GetChildren()) do
         local item = metadata(child)
@@ -555,6 +614,8 @@ if q.op == "read" and q.view == "children" then
     return reply({ok=true,state=state,focus=cam and vec(cam.Focus.Position)})
 end
 local objects = {}
+local objectList = {}
+local memberSet = {}
 local scanLimit = q.limit
 if q.readLimit and tonumber(q.readLimit) then
     scanLimit = math.max(q.limit or 96, math.min(512, tonumber(q.readLimit)))
@@ -571,12 +632,16 @@ for _,root in ipairs(roots) do
             if id == "" then return fail("No stable part id available") end
             if objects[id] and objects[id] ~= p then return fail("Ambiguous part id") end
             if not objects[id] then
-                if #state.parts >= scanLimit then return fail("Select fewer parts") end
+                if #objectList >= scanLimit then return fail("Select fewer parts") end
                 objects[id]=p
-                table.insert(state.parts,describe(p))
+                memberSet[p]=true
+                table.insert(objectList,p)
             end
         end
     end
+end
+for _,p in ipairs(objectList) do
+    table.insert(state.parts,describe(p, memberSet))
 end
 table.sort(state.roots)
 table.sort(state.parts,function(a,b) return a.id < b.id end)
@@ -738,19 +803,17 @@ elseif q.action == "remove" then
 elseif q.action == "model_transform" or q.action == "model_transform_restore" then
     local targetModel = (#roots == 1 and roots[1]:IsA("Model")) and roots[1] or nil
     if not targetModel or locked(targetModel) then return fail("modelTransform requires a single unlocked Model target") end
-    local memberSet = {}
     for _,p in pairs(objects) do
         if locked(p) then return fail("Model contains locked part") end
-        memberSet[p] = true
     end
     for _,p in pairs(objects) do
         for _,j in ipairs(getJointsSafe(p)) do
-            local okP, p0, p1 = pcall(function() return j.Part0, j.Part1 end)
-            if okP then
-                local other = (p0 == p) and p1 or ((p1 == p) and p0 or nil)
-                if other and not memberSet[other] then
-                    return fail("Model has external joint (" .. j.ClassName .. ") outside model; refusing PivotTo")
-                end
+            local other, status = resolveJointPartner(j, p)
+            if status == "unresolved" then
+                return fail("Model has unresolved constraint endpoint (" .. j.ClassName .. "); refusing PivotTo")
+            end
+            if other and not memberSet[other] then
+                return fail("Model has external constraint (" .. j.ClassName .. " -> " .. other:GetFullName() .. ") outside model; refusing PivotTo")
             end
         end
     end
@@ -828,7 +891,7 @@ elseif q.action == "patch" or q.action == "restore" then
         end
         if c.set.material and p.MaterialVariant ~= "" then return fail("Custom material variant") end
         if q.action=="patch" and matches(p,c.set) then return fail("Omit unchanged parts") end
-        originals[c.id]=describe(p)
+        originals[c.id]=describe(p, memberSet)
     end
     local function change(c,old)
         local p=objects[c.id]
@@ -862,7 +925,7 @@ elseif q.action == "patch" or q.action == "restore" then
         local restored=pcall(function()
             for _,c in ipairs(q.changes) do change(c,originals[c.id]) end
             for _,snaps in pairs(detachedSnaps) do restoreJointSnapshots(snaps) end
-            for _,c in ipairs(q.changes) do assert(same(describe(objects[c.id]),originals[c.id])) end
+            for _,c in ipairs(q.changes) do assert(same(describe(objects[c.id], memberSet),originals[c.id])) end
         end)
         if restored then return fail("Patch rejected and rolled back") end
         return reply({ok=true,uncertain=true})

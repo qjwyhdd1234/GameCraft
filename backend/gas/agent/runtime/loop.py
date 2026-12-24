@@ -7,7 +7,16 @@ from pathlib import Path
 
 from ..telemetry import TurnMetricsAccumulator
 from . import delivery, intake, playtest, scene, tools, transactions
-from .contracts import Decision, digest, encode, infer_operation_effect, infer_operation_target, normalize_target, uid
+from .contracts import (
+    Decision,
+    digest,
+    encode,
+    infer_operation_effect,
+    infer_operation_target,
+    infer_read_query_key,
+    normalize_target,
+    uid,
+)
 
 SYSTEM = """你是 GameCraft 后台游戏开发 Agent。每次只输出一个原始 JSON 对象，无 Markdown。
 你自己理解用户需求并决定下一步。禁止调用命令行、内置工具、网页或文件，只能输出下面的 JSON 让宿主执行。
@@ -252,18 +261,29 @@ def _compact_prompt_payload(base: dict) -> tuple[dict, dict]:
     return compact, breakdown
 
 
-def _clear_resolved_read_failures(unresolved_failures: list[dict], tool_name: str, op_target: str) -> list[dict]:
-    """Clear prior read failures for the same target or same read tool with empty target once a retry succeeds."""
+def _clear_resolved_read_failures(
+    unresolved_failures: list[dict],
+    tool_name: str,
+    op_target: str,
+    *,
+    query_key: str = "",
+) -> list[dict]:
+    """Clear prior read failures only when the same read query identity (or exact non-empty target) succeeds."""
     tgt_key = normalize_target(op_target).lower()
+    q_key = str(query_key or "").strip()
     kept: list[dict] = []
     for f in unresolved_failures:
         if f.get("effect") != "read":
             kept.append(f)
             continue
-        f_tgt = normalize_target(f.get("target", "")).lower()
-        if tgt_key and f_tgt == tgt_key:
+        f_qkey = str(f.get("queryKey") or "").strip()
+        if q_key and f_qkey:
+            if f_qkey == q_key:
+                continue
+            kept.append(f)
             continue
-        if f.get("tool") == tool_name and (not f_tgt or not tgt_key or f_tgt == tgt_key):
+        f_tgt = normalize_target(f.get("target", "")).lower()
+        if f.get("tool") == tool_name and tgt_key and f_tgt and f_tgt == tgt_key:
             continue
         kept.append(f)
     return kept
@@ -755,6 +775,7 @@ async def run(agent, req):
                     b_args = call_item["args"]
                     b_summary = str(br.get("summary") or br.get("error") or "")[:460]
                     b_target = str(br.get("target") or infer_operation_target(b_tool, b_args, br))
+                    b_qkey = infer_read_query_key(b_tool, b_args, ctx, br)
                     b_event = dict(
                         tool=b_tool,
                         ok=bool(br.get("ok")),
@@ -770,11 +791,14 @@ async def run(agent, req):
                     agent.journal.event(rid, "tool", b_event)
                     await emit({"type": "tool_end", "id": f"{rid}_{step}_{idx}", **b_event})
                     if br.get("ok") is True and br.get("verified") is True:
-                        unresolved_failures = _clear_resolved_read_failures(unresolved_failures, b_tool, b_target)
+                        unresolved_failures = _clear_resolved_read_failures(
+                            unresolved_failures, b_tool, b_target, query_key=b_qkey
+                        )
                     elif not br.get("ok"):
                         fail_entry = dict(
                             tool=b_tool,
                             target=b_target,
+                            queryKey=b_qkey,
                             effect="read",
                             summary=b_summary,
                             reason=b_summary,
@@ -910,8 +934,11 @@ async def run(agent, req):
                         run_id=rid,
                     )
                 break
+            op_qkey = infer_read_query_key(d.tool, d.args, ctx, r) if op_effect == "read" else ""
             if r.get("ok") is True and r.get("verified") is True and op_effect == "read":
-                unresolved_failures = _clear_resolved_read_failures(unresolved_failures, d.tool, op_target)
+                unresolved_failures = _clear_resolved_read_failures(
+                    unresolved_failures, d.tool, op_target, query_key=op_qkey
+                )
             if r.get("mutated") and r.get("verified"):
                 data = r.get("data") or {}
                 ctx.setdefault("refs", {}).update(
@@ -962,6 +989,7 @@ async def run(agent, req):
                 fail_entry = dict(
                     tool=d.tool,
                     target=op_target,
+                    queryKey=op_qkey,
                     effect=op_effect,
                     summary=summary,
                     reason=summary,
@@ -970,6 +998,7 @@ async def run(agent, req):
                 )
                 if not any(
                     f.get("tool") == fail_entry["tool"]
+                    and str(f.get("queryKey") or "") == fail_entry["queryKey"]
                     and normalize_target(f.get("target", "")).lower()
                     == normalize_target(fail_entry["target"]).lower()
                     and f.get("summary") == fail_entry["summary"]

@@ -41,6 +41,64 @@ def infer_operation_target(tool: str, args: dict | None = None, result: dict | N
     return ""
 
 
+def infer_read_query_key(
+    tool: str,
+    args: dict | None = None,
+    ctx: dict | None = None,
+    result: dict | None = None,
+) -> str:
+    """Build a stable read-query identity (tool + project + studio + scope/target) for precise failure clearing."""
+    tool_key = str(tool or "").strip().lower()
+    args = args if isinstance(args, dict) else {}
+    ctx = ctx if isinstance(ctx, dict) else {}
+    result = result if isinstance(result, dict) else {}
+    project_id = str(ctx.get("projectId") or "").strip()
+    studio_id = str(ctx.get("studioId") or "").strip()
+
+    if tool_key == "scene.overview":
+        root = normalize_target(args.get("root") or "Workspace").lower() or "workspace"
+        scope = f"root:{root}"
+    elif tool_key == "scene.inspect":
+        model_id = normalize_target(args.get("modelId") or "").lower()
+        target_ref = normalize_target(args.get("targetRef") or "").lower()
+        obj_id = normalize_target(args.get("objectId") or "").lower()
+        if model_id:
+            scope = f"model:{model_id}"
+        elif target_ref:
+            scope = f"tref:{target_ref}"
+        elif obj_id:
+            scope = f"obj:{obj_id}"
+        else:
+            scope = "selection"
+    elif tool_key == "scene.probe":
+        kind = str(args.get("kind") or "ground").strip().lower()
+        origin = args.get("origin")
+        scope = f"kind:{kind}:origin:{encode(origin) if origin is not None else ''}"
+    elif tool_key == "scene.resolve":
+        level = str(args.get("level") or "outer").strip().lower()
+        scope = f"level:{level}:uv:{encode(args.get('uv'))}:box:{encode(args.get('box'))}"
+    elif tool_key in ("script.inspect", "script.check"):
+        sp = normalize_target(args.get("studioPath") or "").lower()
+        lp = normalize_target(args.get("localPath") or "").lower()
+        if sp or lp:
+            scope = f"sp:{sp}:lp:{lp}"
+        elif isinstance(args.get("paths"), list):
+            ps = sorted(normalize_target(p).lower() for p in args["paths"] if isinstance(p, str) and p.strip())
+            scope = f"paths:{encode(ps)}"
+        else:
+            tgt = normalize_target(infer_operation_target(tool, args, result)).lower()
+            scope = f"target:{tgt}" if tgt else "default"
+    elif tool_key in ("project.read", "project.list", "project.search", "file.read", "file.list"):
+        p = normalize_target(args.get("path") or args.get("dir") or args.get("root") or "").lower()
+        q = str(args.get("query") or "").strip().lower()
+        scope = f"path:{p}:q:{q}" if q else f"path:{p or '.'}"
+    else:
+        tgt = normalize_target(infer_operation_target(tool, args, result)).lower()
+        scope = f"target:{tgt}" if tgt else "default"
+
+    return f"{tool_key}|p:{project_id}|s:{studio_id}|{scope}"
+
+
 def infer_operation_effect(tool: str, args: dict | None = None) -> str:
     if tool.endswith(".create"):
         return "create"
