@@ -725,6 +725,8 @@ class ViewportStreamManager:
         self._latest_camera: dict[str, Any] | None = None
         self._latest_camera_ts: float = 0.0
         self._latest_camera_wall_ts: float = 0.0
+        self._camera_sync_seq: int = 0
+        self._camera_sync_task: asyncio.Task[Any] | None = None
         self._last_candidates: list[dict[str, Any]] = []
         self._tracking_boxes: list[dict[str, Any]] = []
         self._selection_contours: list[dict[str, Any]] = []
@@ -871,6 +873,11 @@ class ViewportStreamManager:
 
     def _bump_generation_locked(self) -> int:
         self._generation += 1
+        self._camera_sync_seq += 1
+        cam_task = self._camera_sync_task
+        self._camera_sync_task = None
+        if cam_task is not None and not cam_task.done():
+            cam_task.cancel()
         self._frame_ring.clear()
         self._frame_ring_order.clear()
         self._pinned_frames.clear()
@@ -962,8 +969,12 @@ class ViewportStreamManager:
         hit_part_id = str(highlight.get("hitPartId") or "")
         nearest_model_id = str(highlight.get("nearestModelId") or "")
         outer_model_id = str(highlight.get("outerModelId") or "")
+        hit_part_handle = str(highlight.get("hitPartHandle") or "")
+        nearest_model_handle = str(highlight.get("nearestModelHandle") or "")
+        outer_model_handle = str(highlight.get("outerModelHandle") or "")
         active_path = hit_part if level == "part" else (nearest_model if level == "nearest" else outer_model)
         active_id = (hit_part_id if level == "part" else (nearest_model_id if level == "nearest" else outer_model_id)) or str(highlight.get("instanceId") or "")
+        active_handle = (hit_part_handle if level == "part" else (nearest_model_handle if level == "nearest" else outer_model_handle)) or str(highlight.get("instanceHandle") or "")
         part_box = list(highlight["partBox2d"]) if isinstance(highlight.get("partBox2d"), (list, tuple)) and len(highlight["partBox2d"]) == 4 else None
         nearest_box = list(highlight["nearestBox2d"]) if isinstance(highlight.get("nearestBox2d"), (list, tuple)) and len(highlight["nearestBox2d"]) == 4 else None
         outer_box = list(highlight["outerBox2d"]) if isinstance(highlight.get("outerBox2d"), (list, tuple)) and len(highlight["outerBox2d"]) == 4 else None
@@ -975,6 +986,7 @@ class ViewportStreamManager:
         same_target = (
             isinstance(prev, dict)
             and prev.get("instanceId") == active_id
+            and prev.get("instanceHandle") == active_handle
             and prev.get("fullName") == new_full
             and prev.get("level") == level
             and prev.get("candidateId") == new_cand_id
@@ -984,15 +996,19 @@ class ViewportStreamManager:
         stored = {
             "candidateId": new_cand_id,
             "instanceId": active_id,
+            "instanceHandle": active_handle,
             "name": str(highlight.get("name") or (active_path.split(".")[-1] if active_path else "")),
             "fullName": new_full,
             "className": str(highlight.get("className") or ""),
             "hitPart": hit_part,
             "hitPartId": hit_part_id,
+            "hitPartHandle": hit_part_handle,
             "nearestModel": nearest_model,
             "nearestModelId": nearest_model_id,
+            "nearestModelHandle": nearest_model_handle,
             "outerModel": outer_model,
             "outerModelId": outer_model_id,
+            "outerModelHandle": outer_model_handle,
             "level": level,
             "box2d": raw_box,
             "partBox2d": part_box,
@@ -1095,12 +1111,22 @@ class ViewportStreamManager:
 
     def _prune_pinned_locked(self, now_mono: float | None = None, *, keep_fid: int | None = None) -> None:
         now = time.monotonic() if now_mono is None else now_mono
-        stale_ids = [
-            fid
-            for fid, meta in list(self._pinned_meta.items())
-            if fid != keep_fid
-            and (meta.get("expiresAt", 0.0) <= now or int(meta.get("generation", -1)) != int(self._generation))
-        ]
+        stale_ids: list[int] = []
+        for fid, meta in list(self._pinned_meta.items()):
+            if int(meta.get("generation", -1)) != int(self._generation):
+                if fid != keep_fid:
+                    stale_ids.append(fid)
+                continue
+            owners = meta.get("owners")
+            if isinstance(owners, dict):
+                alive = {k: exp for k, exp in owners.items() if exp > now}
+                if alive:
+                    meta["owners"] = alive
+                    meta["expiresAt"] = max(alive.values())
+                elif fid != keep_fid:
+                    stale_ids.append(fid)
+            elif meta.get("expiresAt", 0.0) <= now and fid != keep_fid:
+                stale_ids.append(fid)
         for fid in stale_ids:
             self._pinned_frames.pop(fid, None)
             self._pinned_meta.pop(fid, None)
@@ -1150,7 +1176,7 @@ class ViewportStreamManager:
         owner: str = "",
         ttl_sec: float | None = None,
     ) -> dict[str, Any] | None:
-        """Pin a frame (defaulting to latest) with bounded TTL, count, and memory limits."""
+        """Pin a frame (defaulting to latest) with multi-owner reference tracking, bounded TTL, count, and memory limits."""
         with self._lock:
             now_mono = time.monotonic()
             self._prune_pinned_locked(now_mono)
@@ -1161,44 +1187,129 @@ class ViewportStreamManager:
             if generation is not None and int(rec["generation"]) != int(generation):
                 return None
             ttl = max(0.05, float(self._pin_default_ttl_sec if ttl_sec is None else ttl_sec))
+            owner_key = str(owner or "__default__")
             self._pinned_frames[fid] = rec
-            self._pinned_meta[fid] = {
-                "owner": str(owner or ""),
-                "pinnedAt": now_mono,
-                "expiresAt": now_mono + ttl,
-                "bytes": len(rec.get("jpeg") or b""),
-                "generation": int(rec["generation"]),
-            }
+            existing = self._pinned_meta.get(fid)
+            if isinstance(existing, dict) and int(existing.get("generation", -1)) == int(rec["generation"]):
+                owners = dict(existing.get("owners") or {})
+                owners[owner_key] = now_mono + ttl
+                existing["owners"] = owners
+                existing["pinnedAt"] = now_mono
+                existing["expiresAt"] = max(owners.values())
+                existing["bytes"] = len(rec.get("jpeg") or b"")
+            else:
+                self._pinned_meta[fid] = {
+                    "owners": {owner_key: now_mono + ttl},
+                    "pinnedAt": now_mono,
+                    "expiresAt": now_mono + ttl,
+                    "bytes": len(rec.get("jpeg") or b""),
+                    "generation": int(rec["generation"]),
+                }
             self._prune_pinned_locked(now_mono, keep_fid=fid)
             return self._snapshot_copy(rec)
 
-    def release_frame(self, frame_id: int) -> bool:
-        """Unpin a previously pinned frame."""
+    def release_frame(self, frame_id: int, *, owner: str | None = None) -> bool:
+        """Unpin a previously pinned frame (or release only one owner's lease)."""
         try:
             fid = int(frame_id)
         except (TypeError, ValueError):
             return False
         with self._lock:
+            if owner is None:
+                self._pinned_meta.pop(fid, None)
+                return self._pinned_frames.pop(fid, None) is not None
+            meta = self._pinned_meta.get(fid)
+            if not isinstance(meta, dict):
+                return False
+            owners = meta.get("owners")
+            if isinstance(owners, dict):
+                owner_key = str(owner or "__default__")
+                if owner_key not in owners:
+                    return False
+                owners.pop(owner_key, None)
+                if owners:
+                    meta["expiresAt"] = max(owners.values())
+                    return False
             self._pinned_meta.pop(fid, None)
             return self._pinned_frames.pop(fid, None) is not None
 
     def release_pinned_frames(self, owner: str | None = None) -> int:
-        """Release all pinned frames (or only those owned by a specific run/owner)."""
+        """Release all pinned frames (or only the lease held by a specific run/owner)."""
         with self._lock:
             if owner is None:
                 count = len(self._pinned_frames)
                 self._pinned_frames.clear()
                 self._pinned_meta.clear()
                 return count
-            target_owner = str(owner)
-            to_remove = [fid for fid, meta in self._pinned_meta.items() if meta.get("owner") == target_owner]
-            for fid in to_remove:
-                self._pinned_frames.pop(fid, None)
-                self._pinned_meta.pop(fid, None)
-            return len(to_remove)
+            target_owner = str(owner or "__default__")
+            removed = 0
+            for fid, meta in list(self._pinned_meta.items()):
+                owners = meta.get("owners") if isinstance(meta, dict) else None
+                if isinstance(owners, dict):
+                    if target_owner not in owners:
+                        continue
+                    owners.pop(target_owner, None)
+                    if owners:
+                        meta["expiresAt"] = max(owners.values())
+                        continue
+                    self._pinned_frames.pop(fid, None)
+                    self._pinned_meta.pop(fid, None)
+                    removed += 1
+                elif isinstance(meta, dict) and meta.get("owner") == target_owner:
+                    self._pinned_frames.pop(fid, None)
+                    self._pinned_meta.pop(fid, None)
+                    removed += 1
+            return removed
+
+    def _ensure_camera_sync_task(self) -> None:
+        with self._lock:
+            if self._stop_event.is_set():
+                return
+            if self._camera_sync_task is not None and not self._camera_sync_task.done():
+                return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+
+        async def _cam_sync_loop() -> None:
+            try:
+                while not self._stop_event.is_set():
+                    with self._lock:
+                        has_clients = bool(self._clients)
+                    if not has_clients:
+                        break
+                    await self.sync_camera_from_studio()
+                    await asyncio.sleep(0.22)
+            except asyncio.CancelledError:
+                pass
+
+        task = loop.create_task(_cam_sync_loop())
+        with self._lock:
+            if self._stop_event.is_set() or not self._clients:
+                task.cancel()
+            else:
+                self._camera_sync_task = task
+
+    async def _stop_camera_sync_task(self) -> None:
+        with self._lock:
+            task = self._camera_sync_task
+            self._camera_sync_task = None
+        if task is not None and not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task
 
     async def sync_camera_from_studio(self) -> dict[str, Any] | None:
-        """Query Studio CurrentCamera and update snapshot for FUTURE frames (never backfills older frames)."""
+        """Query Studio CurrentCamera and update snapshot for FUTURE frames (generation- & sequence-guarded)."""
+        with self._lock:
+            if self._stop_event.is_set():
+                return None
+            start_gen = self._generation
+            self._camera_sync_seq += 1
+            req_seq = self._camera_sync_seq
+        req_mono = time.monotonic()
+        req_wall = time.time()
         luau = (
             "local HttpService = game:GetService('HttpService') "
             "local cam = workspace.CurrentCamera "
@@ -1216,10 +1327,18 @@ class ViewportStreamManager:
             res = await self.studio_bridge.execute_luau(luau)
             parsed = _extract_luau_json(res)
             if isinstance(parsed, dict) and isinstance(parsed.get("position"), list) and isinstance(parsed.get("lookVector"), list):
-                self.set_camera_snapshot(parsed)
-                vp = parsed.get("viewportSize")
-                if isinstance(vp, list) and len(vp) >= 2 and int(vp[0]) >= 200 and int(vp[1]) >= 150:
-                    with self._lock:
+                with self._lock:
+                    if (
+                        self._stop_event.is_set()
+                        or self._generation != start_gen
+                        or req_seq < self._camera_sync_seq
+                    ):
+                        return None
+                    self._latest_camera = dict(parsed)
+                    self._latest_camera_ts = req_mono
+                    self._latest_camera_wall_ts = req_wall
+                    vp = parsed.get("viewportSize")
+                    if isinstance(vp, list) and len(vp) >= 2 and int(vp[0]) >= 200 and int(vp[1]) >= 150:
                         self._viewport_size = (int(vp[0]), int(vp[1]))
                 return dict(parsed)
         except Exception:
@@ -2093,14 +2212,20 @@ local hit = workspace:Raycast(ray.Origin, ray.Direction * 2000, params)
 if not hit or not hit.Instance then
     return HttpService:JSONEncode({{ok = false, error = "MISS", camera = camInfo}})
 end
+local function _instHandle(obj)
+    if not obj then return "" end
+    local okDbg, dbg = pcall(function() return obj:GetDebugId(32) end)
+    if okDbg and type(dbg) == "string" and #dbg > 0 then return "debug:" .. dbg end
+    return ""
+end
 local function _gcId(obj)
     if not obj then return "" end
     local okG, g = pcall(function() return obj:GetAttribute("GameCraftObjectId") end)
     if okG and type(g) == "string" and #g > 0 then return g end
     local okAttr, attr = pcall(function() return obj:GetAttribute("gc_id") end)
     if okAttr and type(attr) == "string" and #attr > 0 then return attr end
-    local okDbg, dbg = pcall(function() return obj:GetDebugId(32) end)
-    if okDbg and type(dbg) == "string" and #dbg > 0 then return "debug:" .. dbg end
+    local h = _instHandle(obj)
+    if #h > 0 then return h end
     return obj:GetFullName()
 end
 local function _projectBox(o)
@@ -2175,19 +2300,23 @@ return HttpService:JSONEncode({{
     className = target.ClassName,
     fullName = target:GetFullName(),
     instanceId = _gcId(target),
+    instanceHandle = _instHandle(target),
     hitPart = inst:GetFullName(),
     hitPartId = _gcId(inst),
+    hitPartHandle = _instHandle(inst),
     nearestModel = nearestModel:GetFullName(),
     nearestModelId = _gcId(nearestModel),
+    nearestModelHandle = _instHandle(nearestModel),
     outerModel = outerModel:GetFullName(),
     outerModelId = _gcId(outerModel),
+    outerModelHandle = _instHandle(outerModel),
     partBox = partBox,
     nearestBox = nearestBox,
     outerBox = outerBox,
     ancestors = {{
-        {{level = "part", name = inst.Name, fullName = inst:GetFullName(), className = inst.ClassName, instanceId = _gcId(inst), box = partBox}},
-        {{level = "nearest", name = nearestModel.Name, fullName = nearestModel:GetFullName(), className = nearestModel.ClassName, instanceId = _gcId(nearestModel), box = nearestBox}},
-        {{level = "outer", name = outerModel.Name, fullName = outerModel:GetFullName(), className = outerModel.ClassName, instanceId = _gcId(outerModel), box = outerBox}},
+        {{level = "part", name = inst.Name, fullName = inst:GetFullName(), className = inst.ClassName, instanceId = _gcId(inst), instanceHandle = _instHandle(inst), box = partBox}},
+        {{level = "nearest", name = nearestModel.Name, fullName = nearestModel:GetFullName(), className = nearestModel.ClassName, instanceId = _gcId(nearestModel), instanceHandle = _instHandle(nearestModel), box = nearestBox}},
+        {{level = "outer", name = outerModel.Name, fullName = outerModel:GetFullName(), className = outerModel.ClassName, instanceId = _gcId(outerModel), instanceHandle = _instHandle(outerModel), box = outerBox}},
     }},
     selectionSynced = {'true' if sync_selection else 'false'},
     camera = camInfo,
@@ -2267,15 +2396,19 @@ return HttpService:JSONEncode({{
                     self._set_local_highlight_locked(
                         {
                             "instanceId": data.get("instanceId"),
+                            "instanceHandle": data.get("instanceHandle") or "",
                             "name": data.get("name"),
                             "fullName": data.get("fullName"),
                             "className": data.get("className"),
                             "hitPart": data.get("hitPart") or data.get("fullName"),
                             "hitPartId": data.get("hitPartId") or data.get("instanceId"),
+                            "hitPartHandle": data.get("hitPartHandle") or data.get("instanceHandle") or "",
                             "nearestModel": data.get("nearestModel") or data.get("fullName"),
                             "nearestModelId": data.get("nearestModelId") or data.get("instanceId"),
+                            "nearestModelHandle": data.get("nearestModelHandle") or data.get("instanceHandle") or "",
                             "outerModel": data.get("outerModel") or data.get("fullName"),
                             "outerModelId": data.get("outerModelId") or data.get("instanceId"),
+                            "outerModelHandle": data.get("outerModelHandle") or data.get("instanceHandle") or "",
                             "level": "outer",
                             "box2d": outer_box2d,
                             "partBox2d": part_box2d,
@@ -3095,6 +3228,7 @@ return HttpService:JSONEncode({{
     async def handle_websocket(self, websocket: Any) -> None:
         await websocket.accept()
         self._register_client(websocket)
+        self._ensure_camera_sync_task()
         asyncio.create_task(self.calibrate_from_studio())
 
         loop = asyncio.get_running_loop()
@@ -3286,8 +3420,6 @@ return HttpService:JSONEncode({{
         last_sent_id = 0
         last_status_ts = 0.0
         last_track_ts = 0.0
-        last_cam_sync_ts = 0.0
-        cam_sync_task: asyncio.Task[Any] | None = None
 
         def _wait_next_frame(prev_id: int) -> tuple[int, bytes, dict[str, Any]]:
             with self._frame_cond:
@@ -3322,9 +3454,6 @@ return HttpService:JSONEncode({{
                     last_sent_id = fid
                     await websocket.send_json({"type": "frame_meta", **frame_meta})
                     await websocket.send_bytes(jpg)
-                if now - last_cam_sync_ts >= 0.22 and (cam_sync_task is None or cam_sync_task.done()):
-                    last_cam_sync_ts = now
-                    cam_sync_task = asyncio.create_task(self.sync_camera_from_studio())
                 if now - last_track_ts >= 0.45 and self._active_focus:
                     last_track_ts = now
                     asyncio.create_task(self.refresh_tracking_boxes())
@@ -3343,3 +3472,7 @@ return HttpService:JSONEncode({{
             cam_wake.set()
             cam_task.cancel()
             self._unregister_client(websocket)
+            with self._lock:
+                no_clients = not self._clients
+            if no_clients:
+                await self._stop_camera_sync_task()

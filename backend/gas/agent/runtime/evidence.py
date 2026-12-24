@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import math
 import re
 import time
 import uuid
@@ -112,49 +113,80 @@ def _is_measured_camera(cam: Any) -> bool:
     )
 
 
-def _normalize_camera_for_compare(cam: Any) -> dict[str, Any] | None:
-    """Normalize lookAt or lookVector camera dicts into unified {position, lookVector, fov?, viewportSize?}."""
-    if not _is_measured_camera(cam):
-        return None
-    try:
-        pos = [float(x) for x in cam["position"]]  # type: ignore[index]
-    except (TypeError, ValueError):
-        return None
+def _inspect_camera_for_compare(cam: Any) -> tuple[dict[str, Any] | None, list[str]]:
+    """Strictly validate and normalize camera metadata for comparability; return (normalized_cam, missing_fields)."""
+    if not isinstance(cam, dict):
+        return None, ["camera"]
+    missing: list[str] = []
+    pos_raw = cam.get("position")
+    pos: list[float] | None = None
+    if isinstance(pos_raw, list) and len(pos_raw) == 3:
+        try:
+            cand = [float(x) for x in pos_raw]
+            if all(math.isfinite(x) for x in cand):
+                pos = cand
+        except (TypeError, ValueError):
+            pos = None
+    if pos is None:
+        missing.append("camera.position")
+
     lv_raw = cam.get("lookVector")
     la_raw = cam.get("lookAt")
     look_vec: list[float] | None = None
     if isinstance(lv_raw, list) and len(lv_raw) == 3:
         try:
             lv = [float(x) for x in lv_raw]
-            norm = (lv[0] ** 2 + lv[1] ** 2 + lv[2] ** 2) ** 0.5
-            if norm > 1e-9:
-                look_vec = [lv[0] / norm, lv[1] / norm, lv[2] / norm]
+            if all(math.isfinite(x) for x in lv):
+                norm = (lv[0] ** 2 + lv[1] ** 2 + lv[2] ** 2) ** 0.5
+                if norm > 1e-9:
+                    look_vec = [lv[0] / norm, lv[1] / norm, lv[2] / norm]
         except (TypeError, ValueError):
             look_vec = None
-    if look_vec is None and isinstance(la_raw, list) and len(la_raw) == 3:
+    if look_vec is None and pos is not None and isinstance(la_raw, list) and len(la_raw) == 3:
         try:
             la = [float(x) for x in la_raw]
-            dx, dy, dz = la[0] - pos[0], la[1] - pos[1], la[2] - pos[2]
-            norm = (dx ** 2 + dy ** 2 + dz ** 2) ** 0.5
-            if norm > 1e-9:
-                look_vec = [dx / norm, dy / norm, dz / norm]
+            if all(math.isfinite(x) for x in la):
+                dx, dy, dz = la[0] - pos[0], la[1] - pos[1], la[2] - pos[2]
+                norm = (dx ** 2 + dy ** 2 + dz ** 2) ** 0.5
+                if norm > 1e-9:
+                    look_vec = [dx / norm, dy / norm, dz / norm]
         except (TypeError, ValueError):
             look_vec = None
     if look_vec is None:
-        return None
-    out: dict[str, Any] = {"position": pos, "lookVector": look_vec}
+        missing.append("camera.lookVector")
+
+    fov_val: float | None = None
     if cam.get("fov") is not None:
         try:
-            out["fov"] = float(cam["fov"])
+            f = float(cam["fov"])
+            if math.isfinite(f) and f > 0:
+                fov_val = f
         except (TypeError, ValueError):
-            pass
-    vp = cam.get("viewportSize")
-    if isinstance(vp, (list, tuple)) and len(vp) >= 2:
+            fov_val = None
+    if fov_val is None:
+        missing.append("camera.fov")
+
+    vp_val: list[float] | None = None
+    vp_raw = cam.get("viewportSize")
+    if isinstance(vp_raw, (list, tuple)) and len(vp_raw) >= 2:
         try:
-            out["viewportSize"] = [float(vp[0]), float(vp[1])]
+            vw, vh = float(vp_raw[0]), float(vp_raw[1])
+            if math.isfinite(vw) and math.isfinite(vh) and vw > 0 and vh > 0:
+                vp_val = [vw, vh]
         except (TypeError, ValueError):
-            pass
-    return out
+            vp_val = None
+    if vp_val is None:
+        missing.append("camera.viewportSize")
+
+    if missing or pos is None or look_vec is None or fov_val is None or vp_val is None:
+        return None, missing
+    return {"position": pos, "lookVector": look_vec, "fov": fov_val, "viewportSize": vp_val}, []
+
+
+def _normalize_camera_for_compare(cam: Any) -> dict[str, Any] | None:
+    """Normalize lookAt or lookVector camera dicts into unified {position, lookVector, fov, viewportSize}."""
+    norm, _ = _inspect_camera_for_compare(cam)
+    return norm
 
 
 def save_screenshot_evidence(
@@ -315,55 +347,125 @@ async def invoke(agent: Any, name: str, args: dict[str, Any], ctx: dict[str, Any
         bt, at = before_rec.get("capturedAt"), after_rec.get("capturedAt")
         time_delta = round(float(at) - float(bt), 3) if isinstance(bt, (int, float)) and isinstance(at, (int, float)) else None
 
+        missing_fields: list[str] = []
+
         b_studio = str(before_rec.get("studioId") or "").strip()
         a_studio = str(after_rec.get("studioId") or "").strip()
-        studio_match = not (b_studio and a_studio and b_studio != a_studio)
+        if not b_studio:
+            missing_fields.append("before.studioId")
+        if not a_studio:
+            missing_fields.append("after.studioId")
+        if not b_studio or not a_studio:
+            studio_status = "unknown"
+        elif b_studio == a_studio:
+            studio_status = "matched"
+        else:
+            studio_status = "mismatched"
 
         b_scene = str(before_rec.get("sceneIdentityKey") or "").strip()
         a_scene = str(after_rec.get("sceneIdentityKey") or "").strip()
-        scene_match = not (b_scene and a_scene and b_scene != a_scene)
+        if not b_scene:
+            missing_fields.append("before.sceneIdentityKey")
+        if not a_scene:
+            missing_fields.append("after.sceneIdentityKey")
+        if not b_scene or not a_scene:
+            scene_status = "unknown"
+        elif b_scene == a_scene:
+            scene_status = "matched"
+        else:
+            scene_status = "mismatched"
 
         b_gen = before_rec.get("generation")
         a_gen = after_rec.get("generation")
-        gen_match = not (isinstance(b_gen, int) and isinstance(a_gen, int) and b_gen != a_gen)
+        b_gen_ok = type(b_gen) is int
+        a_gen_ok = type(a_gen) is int
+        if not b_gen_ok:
+            missing_fields.append("before.generation")
+        if not a_gen_ok:
+            missing_fields.append("after.generation")
+        if not b_gen_ok or not a_gen_ok:
+            gen_status = "unknown"
+        elif b_gen == a_gen:
+            gen_status = "matched"
+        else:
+            gen_status = "mismatched"
 
         b_cam = before_rec.get("camera")
         a_cam = after_rec.get("camera")
-        has_b_cam = _is_measured_camera(b_cam) and before_rec.get("cameraMeasured", True) is not False
-        has_a_cam = _is_measured_camera(a_cam) and after_rec.get("cameraMeasured", True) is not False
-        norm_b = _normalize_camera_for_compare(b_cam) if has_b_cam else None
-        norm_a = _normalize_camera_for_compare(a_cam) if has_a_cam else None
+        b_cam_measured = before_rec.get("cameraMeasured", True) is not False
+        a_cam_measured = after_rec.get("cameraMeasured", True) is not False
+        norm_b, b_cam_missing = _inspect_camera_for_compare(b_cam) if b_cam_measured else (None, ["camera"])
+        norm_a, a_cam_missing = _inspect_camera_for_compare(a_cam) if a_cam_measured else (None, ["camera"])
+        for mf in b_cam_missing:
+            missing_fields.append(f"before.{mf}")
+        for mf in a_cam_missing:
+            missing_fields.append(f"after.{mf}")
+        has_b_cam = norm_b is not None
+        has_a_cam = norm_a is not None
         if norm_b is not None and norm_a is not None:
             from ...engines.viewport_stream import cameras_drifted
 
-            camera_match = not cameras_drifted(norm_b, norm_a)
+            camera_status = "mismatched" if cameras_drifted(norm_b, norm_a) else "matched"
         else:
-            camera_match = False
+            camera_status = "unknown"
 
-        if not studio_match:
-            comparable = False
-            comp_reason = "studio_mismatch"
-        elif not scene_match:
-            comparable = False
-            comp_reason = "scene_mismatch"
-        elif not gen_match:
-            comparable = False
-            comp_reason = "generation_mismatch"
-        elif not (has_b_cam and has_a_cam and norm_b is not None and norm_a is not None):
-            comparable = False
-            comp_reason = "camera_metadata_missing"
-        elif not camera_match:
-            comparable = False
-            comp_reason = "camera_mismatch"
-        elif not dims_known:
-            comparable = False
-            comp_reason = "dimensions_unknown"
-        elif not same_dims:
-            comparable = False
-            comp_reason = "dimensions_mismatch"
+        if not (isinstance(bw, int) and bw > 0 and isinstance(bh, int) and bh > 0):
+            missing_fields.append("before.dimensions")
+        if not (isinstance(aw, int) and aw > 0 and isinstance(ah, int) and ah > 0):
+            missing_fields.append("after.dimensions")
+        if not dims_known:
+            dims_status = "unknown"
+        elif same_dims:
+            dims_status = "matched"
         else:
-            comparable = True
+            dims_status = "mismatched"
+
+        all_statuses = (studio_status, scene_status, gen_status, camera_status, dims_status)
+        if any(s == "mismatched" for s in all_statuses):
+            comparability_status = "mismatched"
+        elif any(s == "unknown" for s in all_statuses):
+            comparability_status = "unknown"
+        else:
+            comparability_status = "matched"
+
+        if studio_status == "mismatched":
+            comp_reason = "studio_mismatch"
+        elif scene_status == "mismatched":
+            comp_reason = "scene_mismatch"
+        elif gen_status == "mismatched":
+            comp_reason = "generation_mismatch"
+        elif camera_status == "mismatched":
+            comp_reason = "camera_mismatch"
+        elif dims_status == "mismatched":
+            comp_reason = "dimensions_mismatch"
+        elif studio_status == "unknown":
+            comp_reason = "studio_metadata_missing"
+        elif scene_status == "unknown":
+            comp_reason = "scene_metadata_missing"
+        elif gen_status == "unknown":
+            comp_reason = "generation_metadata_missing"
+        elif camera_status == "unknown":
+            comp_reason = "camera_metadata_missing"
+        elif dims_status == "unknown":
+            comp_reason = "dimensions_unknown"
+        else:
             comp_reason = "camera_matched"
+
+        studio_match = studio_status == "matched"
+        scene_match = scene_status == "matched"
+        gen_match = gen_status == "matched"
+        camera_match = camera_status == "matched"
+        comparable = comparability_status == "matched"
+        b_fid = before_rec.get("frameId")
+        a_fid = after_rec.get("frameId")
+        same_frame = bool(
+            b_fid is not None
+            and a_fid is not None
+            and b_fid == a_fid
+            and studio_match
+            and scene_match
+            and gen_match
+        )
 
         comp_note = "视角可比" if comparable else f"不可直接对比（{comp_reason}）"
         summary = (
@@ -388,7 +490,7 @@ async def invoke(agent: Any, name: str, args: dict[str, Any], ctx: dict[str, Any
                     "height": bh,
                     "mimeType": before_rec.get("mimeType"),
                     "capturedAt": bt,
-                    "frameId": before_rec.get("frameId"),
+                    "frameId": b_fid,
                     "generation": b_gen,
                     "cameraMeasured": has_b_cam,
                     "camera": b_cam,
@@ -405,7 +507,7 @@ async def invoke(agent: Any, name: str, args: dict[str, Any], ctx: dict[str, Any
                     "height": ah,
                     "mimeType": after_rec.get("mimeType"),
                     "capturedAt": at,
-                    "frameId": after_rec.get("frameId"),
+                    "frameId": a_fid,
                     "generation": a_gen,
                     "cameraMeasured": has_a_cam,
                     "camera": a_cam,
@@ -420,6 +522,14 @@ async def invoke(agent: Any, name: str, args: dict[str, Any], ctx: dict[str, Any
                 "generationMatch": gen_match,
                 "comparable": comparable,
                 "cameraMatch": camera_match,
+                "studioStatus": studio_status,
+                "sceneStatus": scene_status,
+                "generationStatus": gen_status,
+                "cameraStatus": camera_status,
+                "dimensionsStatus": dims_status,
+                "comparabilityStatus": comparability_status,
+                "missingFields": missing_fields,
+                "sameFrame": same_frame,
                 "comparabilityReason": comp_reason,
                 "timeDeltaSec": time_delta,
             },

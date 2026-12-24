@@ -274,15 +274,49 @@ class TestBatchC1Remediation(unittest.TestCase):
             png1 = _make_png(16, 16, (10, 20, 30))
             png2 = _make_png(16, 16, (40, 50, 60))
             ev_a = evidence.save_screenshot_evidence(
-                data_dir, "p1", "s1", "r1", png1, camera={"position": [0, 5, 10], "lookAt": [0, 0, 0]}
+                data_dir,
+                "p1",
+                "s1",
+                "r1",
+                png1,
+                studio_id="st_1",
+                scene_identity_key="scene_1",
+                generation=1,
+                camera={"position": [0, 5, 10], "lookAt": [0, 0, 0], "fov": 70, "viewportSize": [1280, 720]},
             )
             ev_b = evidence.save_screenshot_evidence(
-                data_dir, "p1", "s1", "r2", png2, camera={"position": [0, 5, 10], "lookAt": [0, 0, 0]}
+                data_dir,
+                "p1",
+                "s1",
+                "r2",
+                png2,
+                studio_id="st_1",
+                scene_identity_key="scene_1",
+                generation=1,
+                camera={"position": [0, 5, 10], "lookAt": [0, 0, 0], "fov": 70, "viewportSize": [1280, 720]},
             )
             ev_c = evidence.save_screenshot_evidence(
-                data_dir, "p1", "s1", "r3", png2, camera={"position": [20, 5, 10], "lookAt": [0, 0, 0]}
+                data_dir,
+                "p1",
+                "s1",
+                "r3",
+                png2,
+                studio_id="st_1",
+                scene_identity_key="scene_1",
+                generation=1,
+                camera={"position": [20, 5, 10], "lookAt": [0, 0, 0], "fov": 70, "viewportSize": [1280, 720]},
             )
-            ev_nocam = evidence.save_screenshot_evidence(data_dir, "p1", "s1", "r4", png2, camera=None)
+            ev_nocam = evidence.save_screenshot_evidence(
+                data_dir,
+                "p1",
+                "s1",
+                "r4",
+                png2,
+                studio_id="st_1",
+                scene_identity_key="scene_1",
+                generation=1,
+                camera=None,
+            )
             ctx = {"dataDir": data_dir, "projectId": "p1", "sessionId": "s1", "context_ok": lambda: True}
 
             r_same = asyncio.run(

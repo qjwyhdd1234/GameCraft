@@ -253,7 +253,7 @@ if q.op == "resolve" then
         local chain = {}
         local cur = inst
         while cur and cur ~= workspace and cur ~= game do
-            table.insert(chain, {name = cur.Name, className = cur.ClassName, path = cur:GetFullName(), id = oid(cur)})
+            table.insert(chain, {name = cur.Name, className = cur.ClassName, path = cur:GetFullName(), id = oid(cur), instanceHandle = instanceHandle(cur)})
             if cur:IsA("Model") then
                 if not nearM then nearM = cur end
                 outerM = cur
@@ -298,19 +298,28 @@ if q.op == "resolve" then
 
     local seen = {}
     local candidates = {}
+    local level = q.level or "outer"
     local function samplePoint(u, v)
         local ray = cam:ViewportPointToRay(u * vw, v * vh)
         local hit = workspace:Raycast(ray.Origin, ray.Direction * 2400, rp)
         if not hit or not hit.Instance then return end
         local part = hit.Instance
         local nearM, outerM, chain = nearestAndOuter(part)
-        local root = outerM or nearM or part
+        local root
+        if level == "part" then
+            root = part
+        elseif level == "nearest" then
+            root = nearM or part
+        else
+            root = outerM or nearM or part
+        end
         if seen[root] then return end
         seen[root] = true
         table.insert(candidates, {
             candidateId = string.format("%02d", #candidates + 1),
             id = oid(root),
             instanceHandle = instanceHandle(root),
+            level = level,
             name = root.Name,
             className = root.ClassName,
             fullName = root:GetFullName(),
@@ -441,7 +450,10 @@ elseif s.ids then
         if not seen[id] then return fail("Missing target") end
         if expHandles and type(expHandles[id]) == "string" and expHandles[id] ~= "" then
             local actualHandle = instanceHandle(seen[id])
-            if actualHandle ~= "" and actualHandle ~= expHandles[id] then
+            if actualHandle == "" then
+                return fail("Target instance handle unavailable")
+            end
+            if actualHandle ~= expHandles[id] then
                 return fail("Instance handle changed")
             end
         end
@@ -457,7 +469,44 @@ elseif s.picks then
 else
     roots=selected
 end
+if q.op == "read" and q.view == "children" then
+    local children = {}
+    for _,root in ipairs(roots) do
+        if not root:IsDescendantOf(workspace) then return fail("Select Workspace objects") end
+        table.insert(state.roots,http:JSONEncode({root:GetFullName(),oid(root),debugId(root)}))
+        for _,ch in ipairs(root:GetChildren()) do
+            local pCount = 0
+            if ch:IsA("BasePart") and not ch:IsA("Terrain") then
+                pCount = 1
+            else
+                for _,d in ipairs(ch:GetDescendants()) do
+                    if d:IsA("BasePart") and not d:IsA("Terrain") then pCount = pCount + 1 end
+                end
+            end
+            table.insert(children, {
+                id = oid(ch),
+                instanceHandle = instanceHandle(ch),
+                name = ch.Name,
+                className = ch.ClassName,
+                path = ch:GetFullName(),
+                childCount = #ch:GetChildren(),
+                partCount = pCount,
+            })
+        end
+    end
+    table.sort(state.roots)
+    table.sort(children, function(a,b) return a.id < b.id end)
+    state.children = children
+    local cam=workspace.CurrentCamera
+    return reply({ok=true,state=state,focus=cam and vec(cam.Focus.Position)})
+end
 local objects = {}
+local scanLimit = q.limit
+if q.readLimit and tonumber(q.readLimit) then
+    scanLimit = math.max(q.limit or 96, math.min(512, tonumber(q.readLimit)))
+elseif q.op == "read" then
+    scanLimit = math.max(q.limit or 96, 512)
+end
 for _,root in ipairs(roots) do
     if not root:IsDescendantOf(workspace) then return fail("Select Workspace objects") end
     table.insert(state.roots,http:JSONEncode({root:GetFullName(),oid(root),debugId(root)}))
@@ -468,7 +517,7 @@ for _,root in ipairs(roots) do
             if id == "" then return fail("No stable part id available") end
             if objects[id] and objects[id] ~= p then return fail("Ambiguous part id") end
             if not objects[id] then
-                if #state.parts >= q.limit then return fail("Select fewer parts") end
+                if #state.parts >= scanLimit then return fail("Select fewer parts") end
                 objects[id]=p
                 table.insert(state.parts,describe(p))
             end

@@ -98,6 +98,7 @@ class _FakeStudio:
         self.parts: dict[str, dict[str, Any]] = {
             "gc_left": {
                 "id": "gc_left",
+                "instanceHandle": "debug:handle_left_1",
                 "name": "Tree",
                 "className": "Part",
                 "path": "Workspace.Left.Tree",
@@ -117,6 +118,7 @@ class _FakeStudio:
             },
             "gc_right": {
                 "id": "gc_right",
+                "instanceHandle": "debug:handle_right_1",
                 "name": "Tree",
                 "className": "Part",
                 "path": "Workspace.Right.Tree",
@@ -209,6 +211,7 @@ class _FakeStudio:
                         "candidateId": "01",
                         "instanceId": "gc_right",
                         "id": "gc_right",
+                        "instanceHandle": "debug:handle_right_1",
                         "name": "Tree",
                         "fullName": "Workspace.Right.Tree",
                         "className": "Part",
@@ -691,7 +694,10 @@ class Batch24And25TargetClosureTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(parts[0]["id"], "gc_right")
             read_payload = studio.payloads[-1]
             self.assertEqual(read_payload["op"], "read")
-            self.assertEqual(read_payload["scope"], {"ids": ["gc_right"], "debug": False})
+            self.assertEqual(
+                read_payload["scope"],
+                {"ids": ["gc_right"], "debug": False, "expectedHandles": {"gc_right": "debug:handle_right_1"}},
+            )
             self.assertNotIn("selection", read_payload)
 
             fp = parts[0]["fingerprint"]

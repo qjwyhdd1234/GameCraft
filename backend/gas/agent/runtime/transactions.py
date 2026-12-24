@@ -6,6 +6,66 @@ from .contracts import digest, infer_operation_effect, infer_operation_target, u
 from .tools import READS
 
 
+def validate_target_ref_boundary(
+    agent,
+    ctx: dict,
+    args: dict | None = None,
+    *,
+    target: str = "",
+    effect: str = "",
+    studio_id: str | None = None,
+    scene_identity: dict | None = None,
+) -> dict | None:
+    """Single source of truth for validating a bound targetRef against current stream generation, studio, and scene."""
+    tref = args.get("targetRef") if isinstance(args, dict) else None
+    if not (isinstance(tref, str) and tref.strip()):
+        return None
+    trefs = ctx.get("_targetRefs")
+    entry = trefs.get(tref) if isinstance(trefs, dict) else None
+    if not isinstance(entry, dict):
+        return None
+    vp_stream = getattr(agent, "viewport_stream", None)
+    cur_gen = getattr(vp_stream, "_generation", None) if vp_stream is not None else None
+    bound_gen = entry.get("streamGeneration")
+    if cur_gen is not None and bound_gen is not None and cur_gen != bound_gen:
+        return {
+            "ok": False,
+            "verified": False,
+            "mutated": False,
+            "status": "stale_target",
+            "code": "TARGET_GENERATION_CHANGED",
+            "summary": "视口流代次已变化，targetRef 已失效，已放弃旧写入并交由模型重新观察。",
+            "target": target,
+            "effect": effect,
+        }
+    eff_studio_id = studio_id if studio_id is not None else ctx.get("studioId")
+    if eff_studio_id and entry.get("studioId") and entry.get("studioId") != eff_studio_id:
+        return {
+            "ok": False,
+            "verified": False,
+            "mutated": False,
+            "status": "stale_target",
+            "code": "TARGET_GENERATION_CHANGED",
+            "summary": "Studio 实例已切换，targetRef 已失效，已放弃旧写入并交由模型重新观察。",
+            "target": target,
+            "effect": effect,
+        }
+    eff_scene_id = scene_identity if scene_identity is not None else ctx.get("sceneIdentity")
+    if eff_scene_id and entry.get("sceneIdentityKey"):
+        if digest(eff_scene_id or {}) != entry.get("sceneIdentityKey"):
+            return {
+                "ok": False,
+                "verified": False,
+                "mutated": False,
+                "status": "stale_target",
+                "code": "TARGET_GENERATION_CHANGED",
+                "summary": "Studio 场景已切换，targetRef 已失效，已放弃旧写入并交由模型重新观察。",
+                "target": target,
+                "effect": effect,
+            }
+    return None
+
+
 def check_write_commit_boundary(
     agent,
     ctx: dict,
@@ -69,49 +129,7 @@ def check_write_commit_boundary(
                 "target": target,
                 "effect": effect,
             }
-    tref = args.get("targetRef") if isinstance(args, dict) else None
-    if isinstance(tref, str) and tref.strip():
-        trefs = ctx.get("_targetRefs")
-        entry = trefs.get(tref) if isinstance(trefs, dict) else None
-        if isinstance(entry, dict):
-            cur_gen = getattr(vp_stream, "_generation", None) if vp_stream is not None else None
-            bound_gen = entry.get("streamGeneration")
-            if cur_gen is not None and bound_gen is not None and cur_gen != bound_gen:
-                return {
-                    "ok": False,
-                    "verified": False,
-                    "mutated": False,
-                    "status": "stale_target",
-                    "code": "TARGET_GENERATION_CHANGED",
-                    "summary": "视口流代次已变化，targetRef 已失效，已放弃旧写入并交由模型重新观察。",
-                    "target": target,
-                    "effect": effect,
-                }
-            ctx_studio_id = ctx.get("studioId")
-            if ctx_studio_id and entry.get("studioId") and entry.get("studioId") != ctx_studio_id:
-                return {
-                    "ok": False,
-                    "verified": False,
-                    "mutated": False,
-                    "status": "stale_target",
-                    "code": "TARGET_GENERATION_CHANGED",
-                    "summary": "Studio 实例已切换，targetRef 已失效，已放弃旧写入并交由模型重新观察。",
-                    "target": target,
-                    "effect": effect,
-                }
-            if ctx.get("sceneIdentity") and entry.get("sceneIdentityKey"):
-                if digest(ctx.get("sceneIdentity") or {}) != entry.get("sceneIdentityKey"):
-                    return {
-                        "ok": False,
-                        "verified": False,
-                        "mutated": False,
-                        "status": "stale_target",
-                        "code": "TARGET_GENERATION_CHANGED",
-                        "summary": "Studio 场景已切换，targetRef 已失效，已放弃旧写入并交由模型重新观察。",
-                        "target": target,
-                        "effect": effect,
-                    }
-    return None
+    return validate_target_ref_boundary(agent, ctx, args, target=target, effect=effect)
 
 
 async def execute(agent, ctx, decision, registry, step, *, approval=None):

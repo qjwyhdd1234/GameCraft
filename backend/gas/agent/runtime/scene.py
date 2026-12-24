@@ -20,7 +20,8 @@ from .scene_luau import SCRIPT
 SCHEMAS: dict[str, str] = {
     "scene.inspect": (
         '{} reads pinned picks or Studio selection, {"modelId":"..."} reads a created model, '
-        'or {"targetRef":"tref_..."} reads one resolved visual target without touching Studio Selection. '
+        'or {"targetRef":"tref_...","view?":"parts|children|summary","limit?":96,"cursor?":"cur_..."} '
+        "reads one resolved visual target without touching Studio Selection (supports auto-budget pagination). "
         "Use returned parts[].id and fingerprint verbatim for patch."
     ),
     "scene.overview": (
@@ -39,7 +40,7 @@ SCHEMAS: dict[str, str] = {
         "and saves it as verifiable evidence (read-only)."
     ),
     "scene.resolve": (
-        '{"frameId?":1,"generation?":1,"observationId?":"obs_...","candidate?":"01","uv?":[u,v],"box?":[u1,v1,u2,v2]} '
+        '{"frameId?":1,"generation?":1,"observationId?":"obs_...","candidate?":"01","uv?":[u,v],"box?":[u1,v1,u2,v2],"level?":"part|nearest|outer"} '
         "resolves a candidate, viewport UV point, or normalized box to read-only Studio targets "
         "and issues a host-managed targetRef without mutating Studio selection or camera."
     ),
@@ -66,6 +67,8 @@ SCHEMAS: dict[str, str] = {
 Json = dict[str, Any]
 _FIELDS = {"position", "rotation", "size", "color", "material", "transparency", "canCollide"}
 _LIMIT = 96
+_READ_LIMIT = 512
+_INSPECT_CHAR_BUDGET = 16000
 
 
 def _check(condition: Any, message: str) -> None:
@@ -106,12 +109,18 @@ def _fields(values: Json) -> None:
 def _validate(name: str, args: Json) -> None:
     _check(name in SCHEMAS and isinstance(args, dict), "Invalid scene tool or arguments")
     if name == "scene.inspect":
-        _check(
-            not args
-            or (set(args) == {"modelId"} and _name(args["modelId"]))
-            or (set(args) == {"targetRef"} and _name(args["targetRef"])),
-            SCHEMAS[name],
-        )
+        _check(set(args) <= {"modelId", "targetRef", "view", "limit", "cursor"}, SCHEMAS[name])
+        _check(not ("modelId" in args and "targetRef" in args), "scene.inspect cannot specify both modelId and targetRef")
+        if "modelId" in args:
+            _check(_name(args["modelId"]), "Invalid modelId")
+        if "targetRef" in args:
+            _check(_name(args["targetRef"]), "Invalid targetRef")
+        if "view" in args:
+            _check(args["view"] in ("parts", "children", "summary"), "view must be parts, children, or summary")
+        if "limit" in args:
+            _check(type(args["limit"]) is int and 1 <= args["limit"] <= _LIMIT, f"limit must be 1..{_LIMIT}")
+        if "cursor" in args:
+            _check(isinstance(args["cursor"], str) and 1 <= len(args["cursor"].strip()) <= 80, "Invalid cursor")
     elif name == "scene.overview":
         _check(set(args) <= {"root", "maxDepth", "maxItems"}, SCHEMAS[name])
         if "root" in args:
@@ -169,9 +178,11 @@ def _validate(name: str, args: Json) -> None:
                 v = args[vec_key]
                 _check(isinstance(v, list) and len(v) == 3 and all(_number(n, -100000, 100000) for n in v), f"Invalid {vec_key}")
     elif name == "scene.resolve":
-        _check(set(args) <= {"frameId", "generation", "observationId", "candidate", "uv", "box"}, SCHEMAS[name])
+        _check(set(args) <= {"frameId", "generation", "observationId", "candidate", "uv", "box", "level"}, SCHEMAS[name])
         modes = [k for k in ("candidate", "uv", "box") if k in args and args[k] is not None]
         _check(len(modes) == 1, "scene.resolve requires exactly one of candidate, uv, or box")
+        if "level" in args and args["level"] is not None:
+            _check(args["level"] in ("part", "nearest", "outer"), "level must be part, nearest, or outer")
         if "frameId" in args and args["frameId"] is not None:
             _check(type(args["frameId"]) is int and args["frameId"] >= 1, "frameId must be a positive integer")
         if "generation" in args and args["generation"] is not None:
@@ -369,6 +380,12 @@ def _scope(ids: list[str], *, expected_handles: dict[str, str] | None = None) ->
     return out
 
 
+def _canonical_target_scope(target_id: str, expected_handle: str) -> Json:
+    """Canonical scope shared by inspect() and prepare() so fingerprints always match."""
+    exp = str(expected_handle or "").strip()
+    return _scope([target_id], expected_handles={target_id: exp} if exp else None)
+
+
 def _check_expected_instance_handles(state: Json, expected_handles: dict[str, str] | None) -> None:
     parts = state.get("parts") or []
     seen_ids: set[str] = set()
@@ -382,8 +399,11 @@ def _check_expected_instance_handles(state: Json, expected_handles: dict[str, st
         if isinstance(expected_handles, dict) and pid in expected_handles:
             exp = str(expected_handles[pid] or "").strip()
             actual = str(p.get("instanceHandle") or "").strip()
-            if exp and actual and actual != exp:
-                raise ValueError("目标实例句柄已变化（原实例已被替换），已停止操作，请重新定位。")
+            if exp:
+                if not actual:
+                    raise ValueError("TARGET_UNVERIFIABLE: 目标实例缺少可校验的 instanceHandle，已停止操作，请重新定位。")
+                if actual != exp:
+                    raise ValueError("TARGET_REPLACED: 目标实例句柄已变化（原实例已被替换），已停止操作，请重新定位。")
 
 
 def _view(state: Json, binding: Json, scope: Json, selection: list) -> Json:
@@ -461,7 +481,7 @@ class _Scene:
         if not reconciling:
             _check(self.ctx["context_ok"](), "工程、会话或指令已改变。")
 
-    def _resolve_target_ref(self, target_ref: str, *, agent: Any = None) -> tuple[str, Json]:
+    def _resolve_target_ref(self, target_ref: str, *, agent: Any = None, require_editable: bool = True) -> tuple[str, Json]:
         trefs = self.ctx.get("_targetRefs")
         entry = trefs.get(target_ref) if isinstance(trefs, dict) else None
         _check(isinstance(entry, dict), "无效或已过期的 targetRef，请重新定位目标。")
@@ -474,42 +494,91 @@ class _Scene:
         cur_gen = getattr(vs, "_generation", None) if vs is not None else None
         if cur_gen is not None and entry.get("streamGeneration") not in (None, cur_gen):
             raise ValueError("视口流代次已变化，targetRef 已失效，请重新定位。")
-        if entry.get("editable", True) is False or entry.get("spatialVerified", True) is False:
-            raise ValueError("该 targetRef 仅基于未对齐相机画面（image_only），不可用于精准编辑，请重新定位。")
         primary = entry.get("primary") if isinstance(entry.get("primary"), dict) else {}
+        exp_handle = str(entry.get("instanceHandle") or primary.get("instanceHandle") or "").strip()
+        if require_editable:
+            if entry.get("identityStatus") == "unverified_handle" or not exp_handle:
+                raise ValueError("TARGET_UNVERIFIABLE: 该 targetRef 缺少可校验的 instanceHandle，不可用于精准编辑，请重新定位。")
+            if entry.get("editable", True) is False or entry.get("spatialVerified", True) is False:
+                raise ValueError("该 targetRef 仅基于未对齐相机画面（image_only），不可用于精准编辑，请重新定位。")
         target_id = str(entry.get("targetId") or primary.get("instanceId") or primary.get("id") or "").strip()
         _check(bool(target_id), "targetRef 缺少有效实例 ID，无法定位唯一目标。")
         return target_id, entry
 
-    async def read(self, scope: Json, *, ignore_selection: bool = False) -> Json:
+    async def read(
+        self,
+        scope: Json,
+        *,
+        ignore_selection: bool = False,
+        view: str | None = None,
+        read_limit: int | None = None,
+    ) -> Json:
         await self.guard()
         payload: Json = dict(op="read", scope=scope, identity=self.binding["sceneIdentity"])
         if not ignore_selection:
             payload["selection"] = self.selection
+        if view:
+            payload["view"] = view
+        if read_limit is not None:
+            payload["readLimit"] = int(read_limit)
         result = await _execute(self.bridge, self.sid, payload)
         _check(result["ok"], result.get("error", "读取失败。"))
         _check(self.ctx["context_ok"](), "工程、会话或指令已改变。")
         return result
 
     async def inspect(self, args: Json, *, agent: Any = None) -> Json:
-        if args.get("targetRef"):
-            target_id, entry = self._resolve_target_ref(args["targetRef"], agent=agent)
+        view = str(args.get("view") or "parts")
+        req_limit = args.get("limit")
+        cursor_arg = str(args.get("cursor") or "").strip()
+        target_ref = str(args.get("targetRef") or "").strip() or None
+        model_id = str(args.get("modelId") or "").strip() or None
+        target_id: str | None = None
+        exp_handles: dict[str, str] | None = None
+
+        if target_ref:
+            target_id, entry = self._resolve_target_ref(target_ref, agent=agent, require_editable=True)
             exp_handle = str(entry.get("instanceHandle") or (entry.get("primary") or {}).get("instanceHandle") or "").strip()
-            exp_handles = {target_id: exp_handle} if exp_handle else None
-            scope = _scope([target_id], expected_handles=exp_handles)
-            result = await self.read(scope, ignore_selection=True)
-            state = result["state"]
-            _check(bool(state.get("parts")), "目标实例已不存在或已被替换（未找到对应部件），请重新定位。")
-            _check_expected_instance_handles(state, exp_handles)
-            if not exp_handle:
-                for p in state.get("parts") or []:
-                    if isinstance(p, dict) and p.get("id") == target_id and p.get("instanceHandle"):
-                        entry["instanceHandle"] = str(p["instanceHandle"])
-                        break
-            data = _view(state, self.binding, scope, [])
-            data["focus"] = result.get("focus")
-            data["targetRef"] = args["targetRef"]
-            data["targetId"] = target_id
+            scope = _canonical_target_scope(target_id, exp_handle)
+            exp_handles = scope.get("expectedHandles")
+            ignore_sel = True
+            eff_sel: list = []
+        elif model_id:
+            scope = {"modelId": model_id}
+            ignore_sel = False
+            eff_sel = self.selection
+        else:
+            scope = {"picks": _picks(self.ctx)} if self.ctx["selection"] else {}
+            ignore_sel = False
+            eff_sel = self.selection
+
+        result = await self.read(
+            scope,
+            ignore_selection=ignore_sel,
+            view=("children" if view == "children" else None),
+            read_limit=_READ_LIMIT,
+        )
+        state = result["state"]
+        scope_version = _digest([self.binding, scope, eff_sel, state])
+        scene_id_key = _digest(self.binding.get("sceneIdentity") or {})
+
+        if view == "children":
+            children = list(state.get("children") or [])
+            data: Json = {
+                "children": children,
+                "count": len(children),
+                "returned": len(children),
+                "total": len(children),
+                "hasMore": False,
+                "nextCursor": None,
+                "scopeVersion": scope_version,
+                "view": "children",
+                "focus": result.get("focus"),
+            }
+            if target_ref:
+                data["targetRef"] = target_ref
+                data["targetId"] = target_id
+            if model_id:
+                data["modelId"] = model_id
             return dict(
                 ok=True,
                 mutated=False,
@@ -517,22 +586,137 @@ class _Scene:
                 data=data,
                 status="verified",
                 evidence=dict(studioId=self.sid, fingerprint=_digest(state), targetId=target_id),
-                summary=f"已按 targetRef 读取目标实例的 {data['count']} 个部件。",
+                summary=f"已读取 {len(children)} 个直接子级摘要。",
             )
-        scope = args or ({"picks": _picks(self.ctx)} if self.ctx["selection"] else {})
-        result = await self.read(scope)
-        state = result["state"]
-        _check(not args or state.get("model"), "未找到指定模型。")
-        data = _view(state, self.binding, scope, self.selection)
-        data["focus"] = result.get("focus")
+
+        if target_ref:
+            _check(bool(state.get("parts")), "目标实例已不存在或已被替换（未找到对应部件），请重新定位。")
+            _check_expected_instance_handles(state, exp_handles)
+        if model_id:
+            _check(state.get("model"), "未找到指定模型。")
+
+        full_data = _view(state, self.binding, scope, eff_sel)
+        all_parts = list(full_data["parts"])
+        total_parts = len(all_parts)
+
+        if view == "summary":
+            locked_count = sum(1 for p in all_parts if p.get("locked"))
+            materials = sorted({str(p.get("material") or "") for p in all_parts if p.get("material")})[:12]
+            sample_names = [str(p.get("name") or "") for p in all_parts[:12]]
+            data = {
+                "count": 0,
+                "returned": 0,
+                "total": total_parts,
+                "lockedCount": locked_count,
+                "materials": materials,
+                "sampleNames": sample_names,
+                "hasMore": False,
+                "nextCursor": None,
+                "scopeVersion": scope_version,
+                "view": "summary",
+                "focus": result.get("focus"),
+            }
+            if target_ref:
+                data["targetRef"] = target_ref
+                data["targetId"] = target_id
+            if model_id:
+                data["modelId"] = model_id
+            return dict(
+                ok=True,
+                mutated=False,
+                verified=True,
+                data=data,
+                status="verified",
+                evidence=dict(studioId=self.sid, fingerprint=_digest(state), targetId=target_id),
+                summary=f"已读取目标摘要：共 {total_parts} 个部件（锁定 {locked_count} 个）。",
+            )
+
+        offset = 0
+        if cursor_arg:
+            cursors = self.ctx.get("_inspectCursors")
+            rec = cursors.get(cursor_arg) if isinstance(cursors, dict) else None
+            if not isinstance(rec, dict):
+                raise ValueError("CURSOR_INVALID: 分页游标无效或已过期，请从头重新读取。")
+            cursor_ok = (
+                rec.get("projectId") == self.ctx.get("projectId")
+                and rec.get("sessionId") == self.ctx.get("sessionId")
+                and rec.get("studioId") == self.sid
+                and rec.get("sceneIdentityKey") == scene_id_key
+                and rec.get("targetRef") == target_ref
+                and rec.get("modelId") == model_id
+                and rec.get("scopeVersion") == scope_version
+                and rec.get("view") == view
+            )
+            if not cursor_ok:
+                raise ValueError("CURSOR_STALE: 分页游标与当前场景版本或目标不匹配，请从头重新读取。")
+            offset = int(rec.get("offset") or 0)
+            if offset < 0 or offset > total_parts:
+                raise ValueError("CURSOR_INVALID: 分页游标偏移越界，请从头重新读取。")
+
+        max_items = int(req_limit) if req_limit is not None else _LIMIT
+        page_parts: list[Json] = []
+        used_chars = 0
+        for part in all_parts[offset:]:
+            if len(page_parts) >= max_items:
+                break
+            part_chars = len(_encode(part)) + 2
+            if page_parts and (used_chars + part_chars) > _INSPECT_CHAR_BUDGET:
+                break
+            page_parts.append(part)
+            used_chars += part_chars
+
+        next_offset = offset + len(page_parts)
+        has_more = next_offset < total_parts
+        next_cursor: str | None = None
+        if has_more:
+            next_cursor = f"cur_{uuid.uuid4().hex[:12]}"
+            self.ctx.setdefault("_inspectCursors", {})[next_cursor] = {
+                "projectId": self.ctx.get("projectId"),
+                "sessionId": self.ctx.get("sessionId"),
+                "studioId": self.sid,
+                "sceneIdentityKey": scene_id_key,
+                "targetRef": target_ref,
+                "modelId": model_id,
+                "scopeVersion": scope_version,
+                "view": view,
+                "offset": next_offset,
+                "createdAt": time.time(),
+            }
+
+        data = {
+            "parts": page_parts,
+            "count": len(page_parts),
+            "returned": len(page_parts),
+            "total": total_parts,
+            "hasMore": has_more,
+            "nextCursor": next_cursor,
+            "scopeVersion": scope_version,
+            "view": "parts",
+            "focus": result.get("focus"),
+        }
+        if target_ref:
+            data["targetRef"] = target_ref
+            data["targetId"] = target_id
+        if model_id:
+            data["modelId"] = model_id
+        if target_ref:
+            summary_text = (
+                f"已按 targetRef 读取目标实例的 {len(page_parts)}/{total_parts} 个部件" + ("（还有下一页）。" if has_more else "。")
+            )
+            ev = dict(studioId=self.sid, fingerprint=_digest(state), targetId=target_id)
+        else:
+            summary_text = (
+                f"已读取 Studio 选区的 {len(page_parts)}/{total_parts} 个部件" + ("（还有下一页）。" if has_more else "。")
+            )
+            ev = dict(studioId=self.sid, fingerprint=_digest(state))
         return dict(
             ok=True,
             mutated=False,
             verified=True,
             data=data,
             status="verified",
-            evidence=dict(studioId=self.sid, fingerprint=_digest(state)),
-            summary=f"已读取 Studio 选区的 {data['count']} 个部件。",
+            evidence=ev,
+            summary=summary_text,
         )
 
     async def overview(self, args: Json) -> Json:
@@ -796,7 +980,8 @@ class _Scene:
                 )
         else:
             await self.guard()
-            payload: Json = {"op": "resolve", "identity": self.binding["sceneIdentity"]}
+            req_level = str(args.get("level") or "outer")
+            payload: Json = {"op": "resolve", "identity": self.binding["sceneIdentity"], "level": req_level}
             if "uv" in args and args["uv"] is not None:
                 payload["uv"] = args["uv"]
             if "box" in args and args["box"] is not None:
@@ -871,6 +1056,7 @@ class _Scene:
                     "alignment": spatial_alignment,
                     "spatialVerified": spatial_verified,
                     "editable": editable,
+                    "level": req_level,
                     "candidates": [dict(c) for c in candidates],
                     "createdAt": time.time(),
                 }
@@ -880,6 +1066,10 @@ class _Scene:
             self.ctx["candidates"] = [dict(c) for c in candidates]
 
         primary = candidates[0] if candidates else None
+        primary_handle = str(primary.get("instanceHandle") or "").strip() if isinstance(primary, dict) else ""
+        identity_status = "verified_handle" if primary_handle else "unverified_handle"
+        if primary is not None and not primary_handle:
+            editable = False
         target_ref = f"tref_{uuid.uuid4().hex[:12]}" if primary is not None else None
         if target_ref is not None:
             store = self.ctx.setdefault("_targetRefs", {})
@@ -887,7 +1077,9 @@ class _Scene:
                 store[target_ref] = {
                     "targetRef": target_ref,
                     "targetId": str(primary.get("instanceId") or primary.get("id") or ""),
-                    "instanceHandle": str(primary.get("instanceHandle") or ""),
+                    "instanceHandle": primary_handle,
+                    "identityStatus": identity_status,
+                    "level": str(primary.get("level") or args.get("level") or "outer"),
                     "studioId": self.sid,
                     "sceneIdentityKey": scene_id_key,
                     "observationId": observation_id,
@@ -909,6 +1101,7 @@ class _Scene:
             "generation": generation,
             "alignment": spatial_alignment,
             "spatialVerified": spatial_verified,
+            "identityStatus": identity_status,
             "editable": editable,
             "count": len(candidates),
             "candidates": candidates,
@@ -1092,13 +1285,13 @@ class _Scene:
         elif name == "scene.create":
             plan = dict(action="create", scope={"modelId": token}, **args)
         elif args.get("targetRef"):
-            target_id, entry = self._resolve_target_ref(args["targetRef"], agent=agent)
+            target_id, entry = self._resolve_target_ref(args["targetRef"], agent=agent, require_editable=True)
             exp_handle = str(entry.get("instanceHandle") or (entry.get("primary") or {}).get("instanceHandle") or "").strip()
-            exp_handles = {target_id: exp_handle} if exp_handle else None
             plan = dict(
                 action="patch",
-                scope=_scope([target_id], expected_handles=exp_handles),
+                scope=_canonical_target_scope(target_id, exp_handle),
                 ignoreSelection=True,
+                readLimit=_READ_LIMIT,
                 targetRef=args["targetRef"],
                 targetId=target_id,
                 changes=args["changes"],
@@ -1107,7 +1300,7 @@ class _Scene:
             plan = dict(action="patch", scope=_patch_scope(self.ctx, args["changes"]), **args)
         scope = plan["scope"]
         ignore_sel = bool(plan.get("ignoreSelection"))
-        before = (await self.read(scope, ignore_selection=ignore_sel))["state"]
+        before = (await self.read(scope, ignore_selection=ignore_sel, read_limit=_READ_LIMIT))["state"]
         if name == "scene.patch":
             if ignore_sel:
                 _check(bool(before.get("parts")), "目标实例已不存在或已被替换（未找到对应部件），已停止写入。")
@@ -1212,27 +1405,17 @@ class _Scene:
                 abort = check_cb()
                 if isinstance(abort, dict):
                     return abort
-            if args.get("targetRef"):
-                trefs = ctx.get("_targetRefs")
-                tref_entry = trefs.get(args["targetRef"]) if isinstance(trefs, dict) else None
-                vs = getattr(agent, "viewport_stream", None) if agent is not None else None
-                cur_gen = getattr(vs, "_generation", None) if vs is not None else None
-                if isinstance(tref_entry, dict):
-                    bound_gen = tref_entry.get("streamGeneration")
-                    scene_id_key = _digest(self.binding.get("sceneIdentity") or {})
-                    if (
-                        (cur_gen is not None and bound_gen is not None and cur_gen != bound_gen)
-                        or (tref_entry.get("studioId") and tref_entry.get("studioId") != self.sid)
-                        or (tref_entry.get("sceneIdentityKey") and tref_entry.get("sceneIdentityKey") != scene_id_key)
-                    ):
-                        return {
-                            "ok": False,
-                            "verified": False,
-                            "mutated": False,
-                            "status": "stale_target",
-                            "code": "TARGET_GENERATION_CHANGED",
-                            "summary": "视口流代次或场景已变化，targetRef 已失效，已放弃旧写入并交由模型重新观察。",
-                        }
+            from . import transactions as _transactions
+
+            tref_abort = _transactions.validate_target_ref_boundary(
+                agent,
+                ctx,
+                args,
+                studio_id=self.sid,
+                scene_identity=self.binding.get("sceneIdentity"),
+            )
+            if isinstance(tref_abort, dict):
+                return tref_abort
             ignore_sel = bool(plan.get("ignoreSelection"))
             record = dict(
                 status="sent",
@@ -1297,7 +1480,11 @@ def _reason(error: Exception) -> str:
 
 
 def _failure(summary: str, status: str = "rejected") -> Json:
-    return dict(ok=False, mutated=False, verified=False, status=status, summary=summary)
+    out: Json = dict(ok=False, mutated=False, verified=False, status=status, summary=summary)
+    m = re.match(r"^([A-Z][A-Z0-9_]{2,40}):\s*", str(summary or ""))
+    if m:
+        out["errorCode"] = m.group(1)
+    return out
 
 
 _DRAFT_SHAPE_MAP = {

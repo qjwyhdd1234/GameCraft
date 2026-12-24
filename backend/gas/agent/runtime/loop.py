@@ -55,6 +55,12 @@ _PRESERVED_SUMMARY_KEYS = (
     "failedSections",
     "items",
     "status",
+    "targetRef",
+    "scopeVersion",
+    "hasMore",
+    "returned",
+    "total",
+    "view",
 )
 
 

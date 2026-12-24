@@ -403,12 +403,30 @@ class Batch1ThreePlansTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td:
             td_p = Path(td)
-            same_cam = {"position": [0, 10, 20], "lookAt": [0, 0, 0]}
+            same_cam = {"position": [0, 10, 20], "lookAt": [0, 0, 0], "fov": 70, "viewportSize": [1280, 720]}
             ev1 = evidence.save_screenshot_evidence(
-                td_p, "p1", "s1", "r1", b"corrupt-bytes-1", label="u1", camera=same_cam
+                td_p,
+                "p1",
+                "s1",
+                "r1",
+                b"corrupt-bytes-1",
+                studio_id="st1",
+                scene_identity_key="id_1",
+                generation=1,
+                label="u1",
+                camera=same_cam,
             )
             ev2 = evidence.save_screenshot_evidence(
-                td_p, "p1", "s1", "r1", b"corrupt-bytes-2", label="u2", camera=same_cam
+                td_p,
+                "p1",
+                "s1",
+                "r1",
+                b"corrupt-bytes-2",
+                studio_id="st1",
+                scene_identity_key="id_1",
+                generation=1,
+                label="u2",
+                camera=same_cam,
             )
             ctx = {"dataDir": str(td_p), "projectId": "p1", "sessionId": "s1", "runId": "r1"}
             cmp_res = asyncio.run(
