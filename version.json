@@ -1,7 +1,7 @@
 {
-  "version": "0.10.9-r2",
+  "version": "0.10.10",
   "repo": "https://github.com/qjwyhdd1234/GameCraft",
   "branch": "main",
-  "publishedAt": "2026-12-22",
-  "notes": "GameCraft v0.10.9-r2 正式版修复与发布加固：统一语音导航/转交边界与后台 Agent 交付契约；修复工作台手动编辑与撤销隔离、模型流式执行与异常重试边界及参数/用量可观测性；全端版本统一至 0.10.9-r2（PEP 440 为 0.10.9.post2，macOS CFBundleVersion 为 0.10.9.2），避免更新器重复提示；发布流程改为双端严格 AND 校验、全量资产与 SHA-256 强校验、草稿先行并在确认附件齐全后公开。"
+  "publishedAt": "2026-12-24",
+  "notes": "GameCraft v0.10.10（Batch 3.0 Round 1 个人开发版 M1）：统一同轮与跨轮写入失败恢复与精确目标校验；修复改选区后 scene.undo 误报选区变化与 script.sync+playtest.control 混跑无法撤销问题；强化外部机械约束识别与拒写；完成 Windows 实机 L2 验收（J01/J04/J07/J09）。"
 }

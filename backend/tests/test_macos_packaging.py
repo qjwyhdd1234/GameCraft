@@ -63,7 +63,7 @@ class TestMacOSPackaging(unittest.TestCase):
         self.assertIn("CFBundleShortVersionString string $APP_VER", script)
         self.assertIn("CFBundleVersion string $APP_BUILD_VER", script)
         self.assertNotIn("echo '1.0.9'", script)
-        self.assertIn("0.10.9-r2", script)
+        self.assertIn("0.10.10", script)
         self.assertIn("[语音资源]", script)
         self.assertIn(":models/voice\"", script)
 
