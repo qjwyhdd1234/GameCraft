@@ -134,21 +134,14 @@ def summarize_turn(
         goal_coverage = "satisfied" if all_matched else "incomplete"
 
     ek = str(exit_kind or "").strip()
-    read_only_exploratory_ok = (
-        not changed
-        and not unknown
-        and not has_partial_op
-        and not has_failed_write
-        and has_verified_reads
-        and ek in ("finish", "final")
-        and outcome in ("", "answer")
-        and bool(str(reply or "").strip())
-    )
     exploratory_read_failures = (
         [f for f in failures if f.get("effect") == "read"]
         if (
-            (changed and not unknown and not has_partial_op and not has_failed_write and goal_coverage in ("satisfied", "unlisted"))
-            or read_only_exploratory_ok
+            changed
+            and not unknown
+            and not has_partial_op
+            and not has_failed_write
+            and goal_coverage in ("satisfied", "unlisted")
         )
         else []
     )

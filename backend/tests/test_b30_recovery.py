@@ -505,14 +505,14 @@ class Batch30RecoveryTests(unittest.TestCase):
         self.assertFalse(s_fail["ok"])
         self.assertEqual(s_fail["mutationStatus"], "partial")
 
-    def test_r2_readonly_exploratory_read_miss_downgrades_only_with_verified_reads(self):
+    def test_r2_unlisted_verified_writes_downgrade_read_misses_while_readonly_stays_blocked(self):
         from gas.agent.runtime import delivery as _delivery
 
         read_fails = [
             {"tool": "scene.overview", "target": "OptionalFolder", "effect": "read", "summary": "Overview root not found"},
         ]
-        # With verified reads + answer -> answered with warnings
-        s_ans = _delivery.summarize_turn(
+        # Read-only turn with unresolved read failure stays blocked (preserves P1-02 contract)
+        s_blk = _delivery.summarize_turn(
             exit_kind="finish",
             reply="当前场景包含雨夜营地与 3 盏灯。",
             outcome="answer",
@@ -520,12 +520,11 @@ class Batch30RecoveryTests(unittest.TestCase):
             unresolved_failures=read_fails,
             has_verified_reads=True,
         )
-        self.assertEqual(s_ans["status"], "answered")
-        self.assertTrue(s_ans["ok"])
-        self.assertEqual(len(s_ans["warnings"]), 1)
-        self.assertEqual(s_ans["blockingFailures"], [])
+        self.assertEqual(s_blk["status"], "blocked")
+        self.assertFalse(s_blk["ok"])
+        self.assertEqual(len(s_blk["blockingFailures"]), 1)
 
-        # Unlisted goals with verified writes also downgrade exploratory read misses to warnings
+        # Unlisted goals with verified writes downgrade exploratory read misses to warnings
         s_unlisted = _delivery.summarize_turn(
             exit_kind="finish",
             reply="已修复脚本并完成试玩验证。",
@@ -540,18 +539,6 @@ class Batch30RecoveryTests(unittest.TestCase):
         self.assertTrue(s_unlisted["ok"])
         self.assertEqual(len(s_unlisted["warnings"]), 1)
         self.assertEqual(s_unlisted["blockingFailures"], [])
-
-        # Without any verified read -> stays blocked
-        s_blk = _delivery.summarize_turn(
-            exit_kind="finish",
-            reply="盲答内容",
-            outcome="answer",
-            verified_writes=[],
-            unresolved_failures=read_fails,
-            has_verified_reads=False,
-        )
-        self.assertEqual(s_blk["status"], "blocked")
-        self.assertFalse(s_blk["ok"])
 
     def test_r2_goal_coverage_matches_path_aliases_and_patch_modify_equivalence(self):
         from gas.agent.runtime import delivery as _delivery
