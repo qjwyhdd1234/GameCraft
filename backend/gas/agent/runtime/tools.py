@@ -94,6 +94,7 @@ def catalog(ctx: dict[str, Any], *, include_unavailable: bool = False) -> list[d
         has_studio_playtest
         and ctx.get("studioEditBound", True)
         and not ctx.get("playtestCrossTurn")
+        and ctx.get("studioMode", "Edit") == "Edit"
     )
 
     playtest_reason = "" if has_studio_playtest else ("studio_disabled" if not ctx.get("allowStudio") else "studio_unavailable")
@@ -102,7 +103,14 @@ def catalog(ctx: dict[str, Any], *, include_unavailable: bool = False) -> list[d
         if has_studio_edit
         else (
             "studio_not_in_edit_mode"
-            if (has_studio_playtest and (ctx.get("playtestCrossTurn") or ctx.get("studioEditBound") is False))
+            if (
+                has_studio_playtest
+                and (
+                    ctx.get("playtestCrossTurn")
+                    or ctx.get("studioEditBound") is False
+                    or ctx.get("studioMode", "Edit") != "Edit"
+                )
+            )
             else playtest_reason
         )
     )

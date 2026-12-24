@@ -144,8 +144,52 @@ def is_playtest_write_locked(agent, studio_id: str) -> tuple[bool, str]:
     return False, ""
 
 
-async def _rebind_edit_after_stop(bridge, ctx: dict[str, Any]) -> bool:
-    """After confirming Edit mode, re-bind sceneIdentity into ctx so Edit/script/scene tools unlock."""
+def _persist_rebound_studio_scope(agent, ctx: dict[str, Any], bound: dict[str, Any]) -> bool:
+    """Persist verified Edit binding into agent_runs.scope.studio without clobbering prior write identities."""
+    journal = getattr(agent, "journal", None)
+    run_id = str(ctx.get("runId") or "").strip()
+    if journal is None or not run_id or not hasattr(journal, "connect"):
+        return True
+    try:
+        import json
+        from .contracts import encode
+
+        prior_studio_writes = []
+        if hasattr(journal, "writes"):
+            prior_studio_writes = [
+                op
+                for op in journal.writes(run_id)
+                if op.get("state") == "verified"
+                and str(op.get("tool") or "").startswith(("scene.", "script."))
+            ]
+        with journal.connect() as db:
+            row = db.execute("SELECT scope FROM agent_runs WHERE run=?", (run_id,)).fetchone()
+            if not row:
+                return True
+            scope_obj = json.loads(row["scope"]) if row["scope"] else {}
+            if not isinstance(scope_obj, dict):
+                scope_obj = {}
+            existing_studio = scope_obj.get("studio")
+            if not isinstance(existing_studio, dict):
+                existing_studio = {}
+            old_ident = existing_studio.get("sceneIdentity")
+            new_ident = bound.get("sceneIdentity")
+            if prior_studio_writes and old_ident and new_ident and old_ident != new_ident:
+                return False
+            updated_studio = dict(existing_studio)
+            updated_studio.update(bound)
+            updated_studio["studioMode"] = "Edit"
+            updated_studio["studioEditBound"] = True
+            updated_studio["playtestCrossTurn"] = False
+            scope_obj["studio"] = updated_studio
+            db.execute("UPDATE agent_runs SET scope=? WHERE run=?", (encode(scope_obj), run_id))
+        return True
+    except Exception:
+        return False
+
+
+async def _rebind_edit_after_stop(agent, bridge, ctx: dict[str, Any]) -> bool:
+    """After confirming Edit mode, re-bind sceneIdentity into ctx and agent_runs.scope.studio."""
     if not ctx.get("playtestCrossTurn") and ctx.get("sceneIdentity"):
         ctx["studioEditBound"] = True
         ctx["studioMode"] = "Edit"
@@ -154,6 +198,22 @@ async def _rebind_edit_after_stop(bridge, ctx: dict[str, Any]) -> bool:
         from . import scene as _scene
 
         bound = await _scene.bind(bridge)
+        orig_sid = str(ctx.get("studioId") or "").strip()
+        new_sid = str(bound.get("studioId") or "").strip()
+        if orig_sid and new_sid and orig_sid != new_sid:
+            ctx["studioEditBound"] = False
+            ctx["studioMode"] = "UNKNOWN"
+            return False
+        old_ident = ctx.get("sceneIdentity")
+        new_ident = bound.get("sceneIdentity")
+        if old_ident and new_ident and old_ident != new_ident:
+            ctx["studioEditBound"] = False
+            ctx["studioMode"] = "UNKNOWN"
+            return False
+        if not _persist_rebound_studio_scope(agent, ctx, bound):
+            ctx["studioEditBound"] = False
+            ctx["studioMode"] = "UNKNOWN"
+            return False
         ctx.update(bound)
         ctx["studioEditBound"] = True
         ctx["playtestCrossTurn"] = False
@@ -162,6 +222,7 @@ async def _rebind_edit_after_stop(bridge, ctx: dict[str, Any]) -> bool:
         return True
     except Exception:
         ctx["studioEditBound"] = False
+        ctx["studioMode"] = "UNKNOWN"
         return False
 
 
@@ -394,6 +455,16 @@ async def _do_control(agent, args: dict[str, Any], ctx: dict[str, Any]) -> dict[
         sess["lifecycle"] = "EDIT"
 
     if action == "status":
+        if playing_now:
+            ctx["studioEditBound"] = False
+            ctx["studioMode"] = "Play"
+        elif edit_now:
+            ctx["studioMode"] = "Edit"
+            if ctx.get("sceneIdentity") and not ctx.get("playtestCrossTurn"):
+                ctx["studioEditBound"] = True
+        else:
+            ctx["studioEditBound"] = False
+            ctx["studioMode"] = "UNKNOWN"
         owner = sess.get("owner") if (isinstance(sess, dict) and playing_now) else None
         norm_state = _normalize_studio_state(cur_state)
         lifecycle = "PLAYING" if playing_now else ("EDIT" if edit_now else "UNKNOWN")
@@ -420,6 +491,8 @@ async def _do_control(agent, args: dict[str, Any], ctx: dict[str, Any]) -> dict[
 
     if action == "start":
         if playing_now:
+            ctx["studioEditBound"] = False
+            ctx["studioMode"] = "Play"
             owner = sess.get("owner") if isinstance(sess, dict) else "user"
             if owner != "agent":
                 return {
@@ -498,6 +571,8 @@ async def _do_control(agent, args: dict[str, Any], ctx: dict[str, Any]) -> dict[
         )
         if not entered:
             sessions[studio_id]["lifecycle"] = "UNKNOWN"
+            ctx["studioEditBound"] = False
+            ctx["studioMode"] = "UNKNOWN"
             return {
                 "ok": False,
                 "verified": False,
@@ -516,6 +591,8 @@ async def _do_control(agent, args: dict[str, Any], ctx: dict[str, Any]) -> dict[
             }
 
         sessions[studio_id]["lifecycle"] = "PLAYING"
+        ctx["studioEditBound"] = False
+        ctx["studioMode"] = "Play"
         return {
             "ok": True,
             "verified": True,
@@ -544,7 +621,7 @@ async def _do_control(agent, args: dict[str, Any], ctx: dict[str, Any]) -> dict[
         if isinstance(sess, dict):
             sess["active"] = False
             sess["lifecycle"] = "EDIT"
-        edit_bound = await _rebind_edit_after_stop(bridge, ctx)
+        edit_bound = await _rebind_edit_after_stop(agent, bridge, ctx)
         return {
             "ok": True,
             "verified": True,
@@ -599,6 +676,8 @@ async def _do_control(agent, args: dict[str, Any], ctx: dict[str, Any]) -> dict[
     if not restored:
         sess["lifecycle"] = "UNKNOWN"
         sess["active"] = True
+        ctx["studioEditBound"] = False
+        ctx["studioMode"] = "UNKNOWN"
         return {
             "ok": False,
             "verified": False,
@@ -620,7 +699,7 @@ async def _do_control(agent, args: dict[str, Any], ctx: dict[str, Any]) -> dict[
     sess["active"] = False
     sess["lifecycle"] = "EDIT"
     sess["stoppedAt"] = time.time()
-    edit_bound = await _rebind_edit_after_stop(bridge, ctx)
+    edit_bound = await _rebind_edit_after_stop(agent, bridge, ctx)
     return {
         "ok": True,
         "verified": True,

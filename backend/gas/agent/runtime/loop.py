@@ -411,7 +411,11 @@ async def run(agent, req):
             try:
                 async with asyncio.timeout(10):
                     studio.update(await scene.bind(agent.studio_bridge))
+                studio["studioMode"] = "Edit"
+                studio["studioEditBound"] = True
+                studio["playtestCrossTurn"] = False
                 ctx.update(studio)
+                ctx["studioMode"] = "Edit"
                 ctx["studioEditBound"] = True
                 ctx["playtestCrossTurn"] = False
                 with agent.journal.connect() as db:
@@ -523,7 +527,9 @@ async def run(agent, req):
             base["tools"] = {k: v[0] for k, v in registry.items()}
             base["readOnly"] = intake.read_only(ctx)
             base["studio"] = ctx.get("studioFile") or ctx.get("studioError") or "不可用"
-            if ctx.get("playtestCrossTurn"):
+            if ctx.get("studioMode"):
+                base["studioMode"] = ctx["studioMode"]
+            elif ctx.get("playtestCrossTurn"):
                 base["studioMode"] = "Play"
             elif ctx.get("studioEditBound"):
                 base["studioMode"] = "Edit"
