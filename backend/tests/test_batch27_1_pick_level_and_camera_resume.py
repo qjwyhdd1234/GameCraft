@@ -553,7 +553,7 @@ class Batch271PickLevelAndCameraResumeTests(unittest.IsolatedAsyncioTestCase):
         class _CropToggleCameraBridge:
             async def execute_luau(self, script: str, **_kwargs: Any) -> dict[str, Any]:
                 nonlocal call_count
-                if "Camera" in script:
+                if "LookVector" in script:
                     call_count += 1
                     idx = call_count
                     if idx == 1:
@@ -576,6 +576,8 @@ class Batch271PickLevelAndCameraResumeTests(unittest.IsolatedAsyncioTestCase):
                         "fov": 70.0,
                         "viewportSize": [1280, 720],
                     }
+                if "ViewportSize" in script:
+                    return {"w": 1280, "h": 720}
                 return {"ok": False}
 
         vs = ViewportStreamManager(_CropToggleCameraBridge())
@@ -616,6 +618,128 @@ class Batch271PickLevelAndCameraResumeTests(unittest.IsolatedAsyncioTestCase):
         await q.put({"_close": True})
         await asyncio.wait_for(ws_task, timeout=2.0)
         self.assertIsNone(vs._camera_sync_task)
+
+    # ------------------------------------------------------------------
+    # Scenario 4 (Batch 2.7.2 P1-01): Same-name sibling parts under same
+    #   parent model must never cross-bind on legacy/unknown/mismatched pickId
+    # ------------------------------------------------------------------
+
+    async def test_batch272_same_name_sibling_parts_prevent_cross_binding(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp_path = Path(td)
+            studio = _TreeHierarchyStudio(part_count=0)
+            trunk_b = dict(studio.parts["gc_trunk_010"])
+            trunk_b["id"] = "gc_trunk_011"
+            trunk_b["instanceHandle"] = "debug:h_trunk_011"
+            studio.parts["gc_trunk_011"] = trunk_b
+            studio.models["gc_pine_010"]["parts"].append(trunk_b)
+            studio.models["gc_forest_root"]["parts"].append(trunk_b)
+
+            vs = ViewportStreamManager(studio)
+            vs.start = lambda: None  # type: ignore[method-assign]
+            vs._stop_if_idle = lambda: None  # type: ignore[method-assign]
+            _ingest_frame(vs, camera=studio.camera)
+            agent = SimpleNamespace(studio_bridge=studio, viewport_stream=vs)
+
+            # Pick A (gc_trunk_010)
+            pick_a = await vs.pick_at_uv(0.4, 0.5)
+            self.assertTrue(pick_a["ok"])
+            pick_id_a = pick_a["pick"]["pickId"]
+
+            # Pick B (same fullName Workspace.Forest.Pine_10.Trunk, different id/handle)
+            studio.pick_result = {
+                **studio.pick_result,
+                "hitPartId": "gc_trunk_011",
+                "hitPartHandle": "debug:h_trunk_011",
+            }
+            pick_b = await vs.pick_at_uv(0.6, 0.5)
+            self.assertTrue(pick_b["ok"])
+            pick_id_b = pick_b["pick"]["pickId"]
+            self.assertNotEqual(pick_id_a, pick_id_b)
+
+            base_req_a = {
+                "name": "Trunk",
+                "fullName": "Workspace.Forest.Pine_10.Trunk",
+                "className": "Part",
+                "instanceId": "gc_trunk_010",
+                "hitPart": "Workspace.Forest.Pine_10.Trunk",
+                "hitPartId": "gc_trunk_010",
+                "nearestModel": "Workspace.Forest.Pine_10",
+                "nearestModelId": "gc_pine_010",
+                "outerModel": "Workspace.Forest",
+                "outerModelId": "gc_forest_root",
+                "level": "part",
+            }
+
+            # 1. Valid pickId for A -> binds strictly to A
+            hl_valid = vs.set_local_highlight({**base_req_a, "pickId": pick_id_a})
+            self.assertIsNotNone(hl_valid)
+            self.assertEqual(hl_valid["instanceId"], "gc_trunk_010")
+            self.assertEqual(hl_valid["instanceHandle"], "debug:h_trunk_010")
+            self.assertEqual(hl_valid["pickId"], pick_id_a)
+
+            # 2. Legacy payload (no pickId) requesting A -> matches A by per-level ID, NEVER B
+            hl_legacy = vs.set_local_highlight(dict(base_req_a))
+            self.assertIsNotNone(hl_legacy)
+            self.assertEqual(hl_legacy["instanceId"], "gc_trunk_010")
+            self.assertEqual(hl_legacy["instanceHandle"], "debug:h_trunk_010")
+            self.assertEqual(hl_legacy["pickId"], pick_id_a)
+
+            # 3. Unknown pickId -> MUST reject trusted handle recovery (no fallback to B or A)
+            hl_unknown = vs.set_local_highlight({**base_req_a, "pickId": "pick_unknown_999"})
+            self.assertIsNotNone(hl_unknown)
+            self.assertEqual(hl_unknown["instanceHandle"], "")
+            self.assertEqual(hl_unknown["pickId"], "")
+
+            # 4. Mismatched pickId (pickId of B while requesting A) -> MUST reject trusted handle recovery
+            hl_mismatch = vs.set_local_highlight({**base_req_a, "pickId": pick_id_b})
+            self.assertIsNotNone(hl_mismatch)
+            self.assertEqual(hl_mismatch["instanceHandle"], "")
+            self.assertEqual(hl_mismatch["pickId"], "")
+
+            # 5. Ambiguous legacy payload (no pickId, no hitPartId/instanceId on part level, only shared parent IDs) -> reject
+            hl_ambig = vs.set_local_highlight({
+                "name": "Trunk",
+                "fullName": "Workspace.Forest.Pine_10.Trunk",
+                "className": "Part",
+                "hitPart": "Workspace.Forest.Pine_10.Trunk",
+                "nearestModel": "Workspace.Forest.Pine_10",
+                "nearestModelId": "gc_pine_010",
+                "outerModel": "Workspace.Forest",
+                "outerModelId": "gc_forest_root",
+                "level": "part",
+            })
+            self.assertIsNotNone(hl_ambig)
+            self.assertEqual(hl_ambig["instanceHandle"], "")
+            self.assertEqual(hl_ambig["pickId"], "")
+
+            # Verify scene.resolve marks unknown pickId as non-editable and inspect refuses TARGET_UNVERIFIABLE
+            ctx = _make_ctx(tmp_path, run_id="run_272_unknown")
+            ctx["_observations"] = {
+                "obs_u": {
+                    "observationId": "obs_u",
+                    "studioId": studio.studio_id,
+                    "sceneIdentityKey": scene._digest(studio.identity),
+                    "alignment": "camera_aligned",
+                    "spatialVerified": True,
+                    "candidates": [
+                        {
+                            "candidateId": "01",
+                            "instanceId": hl_unknown["instanceId"],
+                            "instanceHandle": hl_unknown["instanceHandle"],
+                            "name": hl_unknown["name"],
+                            "fullName": hl_unknown["fullName"],
+                            "className": "Part",
+                        }
+                    ],
+                }
+            }
+            r_res = await scene.invoke(agent, "scene.resolve", {"observationId": "obs_u", "candidate": "01"}, ctx)
+            self.assertTrue(r_res["ok"])
+            self.assertFalse(r_res["data"]["editable"])
+            r_insp = await scene.invoke(agent, "scene.inspect", {"targetRef": r_res["data"]["targetRef"]}, ctx)
+            self.assertFalse(r_insp["ok"])
+            self.assertEqual(r_insp["errorCode"], "TARGET_UNVERIFIABLE")
 
 
 if __name__ == "__main__":

@@ -987,25 +987,71 @@ class ViewportStreamManager:
             outer_model_handle = str(highlight.get("outerModelHandle") or "")
             active_handle = (hit_part_handle if level == "part" else (nearest_model_handle if level == "nearest" else outer_model_handle)) or str(highlight.get("instanceHandle") or "")
         else:
+            req_inst_id = str(highlight.get("instanceId") or "")
+            def _level_id(rec: dict[str, Any], lvl: str) -> str:
+                if lvl == "part":
+                    return str(rec.get("hitPartId") or "")
+                if lvl == "nearest":
+                    return str(rec.get("nearestModelId") or "")
+                return str(rec.get("outerModelId") or "")
+
+            def _matches_record(rec: dict[str, Any], *, require_active_id: bool) -> bool:
+                if rec.get("generation") != self._generation:
+                    return False
+                if hit_part and hit_part != str(rec.get("hitPart") or ""):
+                    return False
+                if nearest_model and nearest_model != str(rec.get("nearestModel") or ""):
+                    return False
+                if outer_model and outer_model != str(rec.get("outerModel") or ""):
+                    return False
+                if hit_part_id and hit_part_id != str(rec.get("hitPartId") or ""):
+                    return False
+                if nearest_model_id and nearest_model_id != str(rec.get("nearestModelId") or ""):
+                    return False
+                if outer_model_id and outer_model_id != str(rec.get("outerModelId") or ""):
+                    return False
+                expected_active_id = _level_id(rec, level)
+                if req_inst_id and expected_active_id and req_inst_id != expected_active_id:
+                    return False
+                if require_active_id:
+                    req_active_id = (
+                        hit_part_id if level == "part"
+                        else (nearest_model_id if level == "nearest" else outer_model_id)
+                    ) or req_inst_id
+                    if not req_active_id or not expected_active_id or req_active_id != expected_active_id:
+                        return False
+                return True
+
             vrec: dict[str, Any] | None = None
-            if pick_id and pick_id in self._verified_picks:
-                cand_rec = self._verified_picks[pick_id]
-                if cand_rec.get("generation") == self._generation:
+            if pick_id:
+                cand_rec = self._verified_picks.get(pick_id)
+                if cand_rec is not None and _matches_record(cand_rec, require_active_id=False):
                     vrec = cand_rec
-            if vrec is None:
-                req_ids = {x for x in (hit_part_id, nearest_model_id, outer_model_id, str(highlight.get("instanceId") or "")) if x}
+            else:
+                matches: list[dict[str, Any]] = []
+                seen_identities: set[tuple[str, str, str, str, str, str]] = set()
                 for rec in reversed(list(self._verified_picks.values())):
-                    if rec.get("generation") != self._generation:
-                        continue
-                    if (
-                        hit_part == rec.get("hitPart")
-                        and nearest_model == rec.get("nearestModel")
-                        and outer_model == rec.get("outerModel")
+                    if not (
+                        hit_part == str(rec.get("hitPart") or "")
+                        and nearest_model == str(rec.get("nearestModel") or "")
+                        and outer_model == str(rec.get("outerModel") or "")
                     ):
-                        rec_ids = {x for x in (rec.get("hitPartId"), rec.get("nearestModelId"), rec.get("outerModelId")) if x}
-                        if not req_ids or not rec_ids or (req_ids & rec_ids):
-                            vrec = rec
-                            break
+                        continue
+                    if not _matches_record(rec, require_active_id=True):
+                        continue
+                    ident_key = (
+                        str(rec.get("hitPartId") or ""),
+                        str(rec.get("nearestModelId") or ""),
+                        str(rec.get("outerModelId") or ""),
+                        str(rec.get("hitPartHandle") or ""),
+                        str(rec.get("nearestModelHandle") or ""),
+                        str(rec.get("outerModelHandle") or ""),
+                    )
+                    if ident_key not in seen_identities:
+                        seen_identities.add(ident_key)
+                        matches.append(rec)
+                if len(matches) == 1:
+                    vrec = matches[0]
             if vrec is not None:
                 pick_id = str(vrec.get("pickId") or "")
                 hit_part = str(vrec.get("hitPart") or hit_part)
