@@ -794,7 +794,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--port", type=int, default=47890)
     parser.add_argument("--server-only", action="store_true", help="Run HTTP/WS server without opening desktop window")
     parser.add_argument("--browser", action="store_true", help="Open in default browser instead of WebView2 window")
-    args = parser.parse_args(argv)
+    args, _unknown = parser.parse_known_args(argv)
 
     port = _find_port(args.port)
     app = create_app()

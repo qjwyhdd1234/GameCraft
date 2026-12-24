@@ -67,10 +67,30 @@ def _main() -> None:
 if __name__ == "__main__":
     try:
         _main()
-    except SystemExit:
+    except SystemExit as _se:
+        if _se.code not in (None, 0):
+            try:
+                import traceback
+                from gas.config import APP_DATA_DIR
+
+                APP_DATA_DIR.mkdir(parents=True, exist_ok=True)
+                with open(APP_DATA_DIR / "desktop_crash.log", "a", encoding="utf-8") as _fh:
+                    _fh.write(f"SystemExit({_se.code}) argv={sys.argv!r}\n")
+                    traceback.print_exc(file=_fh)
+            except Exception:
+                pass
         raise
     except BaseException:
         import traceback
+        try:
+            from gas.config import APP_DATA_DIR
+
+            APP_DATA_DIR.mkdir(parents=True, exist_ok=True)
+            with open(APP_DATA_DIR / "desktop_crash.log", "a", encoding="utf-8") as _fh:
+                _fh.write(f"Unhandled exception argv={sys.argv!r}\n")
+                traceback.print_exc(file=_fh)
+        except Exception:
+            pass
         from gas.desktop import _ensure_stdio
 
         _ensure_stdio()
