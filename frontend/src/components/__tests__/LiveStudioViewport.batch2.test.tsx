@@ -181,17 +181,22 @@ describe("LiveStudioViewport Batch 2 / 2.1", () => {
           frameId: 7,
           generation: 2,
           pick: {
+            pickId: "pick_2_1",
             name: "雨夜松树_10",
             partName: "Trunk",
             className: "Model",
             fullName: "Workspace.Forest.雨夜松树_10",
             instanceId: "gc_pine_v2_010",
+            instanceHandle: "debug:forest_root",
             hitPart: "Workspace.Forest.雨夜松树_10.Trunk",
             hitPartId: "gc_trunk_010",
+            hitPartHandle: "debug:trunk_010",
             nearestModel: "Workspace.Forest.雨夜松树_10",
             nearestModelId: "gc_pine_v2_010",
+            nearestModelHandle: "debug:pine_010",
             outerModel: "Workspace.Forest",
             outerModelId: "gc_forest_root",
+            outerModelHandle: "debug:forest_root",
             partBox: { u1: 0.28, v1: 0.42, u2: 0.34, v2: 0.62 },
             nearestBox: { u1: 0.22, v1: 0.30, u2: 0.42, v2: 0.64 },
             outerBox: { u1: 0.2, v1: 0.25, u2: 0.45, v2: 0.65 },
@@ -215,7 +220,12 @@ describe("LiveStudioViewport Batch 2 / 2.1", () => {
     const lastPartMsg = JSON.parse(ws.sent[ws.sent.length - 1]);
     expect(lastPartMsg.type).toBe("set_highlight");
     expect(lastPartMsg.highlight.level).toBe("part");
+    expect(lastPartMsg.highlight.pickId).toBe("pick_2_1");
     expect(lastPartMsg.highlight.instanceId).toBe("gc_trunk_010");
+    expect(lastPartMsg.highlight.instanceHandle).toBe("debug:trunk_010");
+    expect(lastPartMsg.highlight.hitPartHandle).toBe("debug:trunk_010");
+    expect(lastPartMsg.highlight.nearestModelHandle).toBe("debug:pine_010");
+    expect(lastPartMsg.highlight.outerModelHandle).toBe("debug:forest_root");
     expect(lastPartMsg.highlight.box2d).toEqual([0.28, 0.42, 0.34, 0.62]);
 
     // Switch to nearest model -> updates rendered box to nearestBox and sends read-only set_highlight
@@ -227,7 +237,9 @@ describe("LiveStudioViewport Batch 2 / 2.1", () => {
     const lastNearestMsg = JSON.parse(ws.sent[ws.sent.length - 1]);
     expect(lastNearestMsg.type).toBe("set_highlight");
     expect(lastNearestMsg.highlight.level).toBe("nearest");
+    expect(lastNearestMsg.highlight.pickId).toBe("pick_2_1");
     expect(lastNearestMsg.highlight.instanceId).toBe("gc_pine_v2_010");
+    expect(lastNearestMsg.highlight.instanceHandle).toBe("debug:pine_010");
     expect(lastNearestMsg.highlight.box2d).toEqual([0.22, 0.3, 0.42, 0.64]);
 
     // Opt-in sync to Studio -> sends sync_selection with instanceId (NOT locate)

@@ -277,8 +277,10 @@ export const LiveStudioViewport: React.FC<Props> = ({
                 const nearestBox2d = parseBox(msg.pick.nearestBox) || box2d;
                 const outerBox2d = parseBox(msg.pick.outerBox) || box2d;
                 updateLocalHighlight({
+                  pickId: msg.pick.pickId ? String(msg.pick.pickId) : undefined,
                   candidateId: msg.pick.candidateId ? String(msg.pick.candidateId) : undefined,
                   instanceId: msg.pick.instanceId ? String(msg.pick.instanceId) : undefined,
+                  instanceHandle: msg.pick.instanceHandle ? String(msg.pick.instanceHandle) : undefined,
                   name: String(msg.pick.name || msg.pick.fullName.split(".").pop() || "Target"),
                   fullName: String(msg.pick.fullName),
                   className: msg.pick.className ? String(msg.pick.className) : undefined,
@@ -288,10 +290,13 @@ export const LiveStudioViewport: React.FC<Props> = ({
                   outerBox2d,
                   hitPart: msg.pick.hitPart ? String(msg.pick.hitPart) : String(msg.pick.fullName),
                   hitPartId: msg.pick.hitPartId ? String(msg.pick.hitPartId) : undefined,
+                  hitPartHandle: msg.pick.hitPartHandle ? String(msg.pick.hitPartHandle) : undefined,
                   nearestModel: msg.pick.nearestModel ? String(msg.pick.nearestModel) : String(msg.pick.fullName),
                   nearestModelId: msg.pick.nearestModelId ? String(msg.pick.nearestModelId) : undefined,
+                  nearestModelHandle: msg.pick.nearestModelHandle ? String(msg.pick.nearestModelHandle) : undefined,
                   outerModel: msg.pick.outerModel ? String(msg.pick.outerModel) : String(msg.pick.fullName),
                   outerModelId: msg.pick.outerModelId ? String(msg.pick.outerModelId) : undefined,
+                  outerModelHandle: msg.pick.outerModelHandle ? String(msg.pick.outerModelHandle) : undefined,
                   level: "outer",
                   frameId: typeof msg.frameId === "number" ? msg.frameId : curMeta?.frameId,
                   generation: typeof msg.generation === "number" ? msg.generation : curMeta?.generation,
@@ -1147,6 +1152,12 @@ export const LiveStudioViewport: React.FC<Props> = ({
                         : lvl.key === "nearest"
                           ? (prev.nearestModelId || prev.instanceId)
                           : (prev.outerModelId || prev.instanceId),
+                    instanceHandle:
+                      lvl.key === "part"
+                        ? (prev.hitPartHandle || prev.instanceHandle)
+                        : lvl.key === "nearest"
+                          ? (prev.nearestModelHandle || prev.instanceHandle)
+                          : (prev.outerModelHandle || prev.instanceHandle),
                     box2d:
                       lvl.key === "part"
                         ? (prev.partBox2d || prev.box2d)

@@ -727,6 +727,9 @@ class ViewportStreamManager:
         self._latest_camera_wall_ts: float = 0.0
         self._camera_sync_seq: int = 0
         self._camera_sync_task: asyncio.Task[Any] | None = None
+        self._camera_sync_loop: asyncio.AbstractEventLoop | None = None
+        self._verified_picks: dict[str, dict[str, Any]] = {}
+        self._pick_id_seq: int = 0
         self._last_candidates: list[dict[str, Any]] = []
         self._tracking_boxes: list[dict[str, Any]] = []
         self._selection_contours: list[dict[str, Any]] = []
@@ -832,6 +835,8 @@ class ViewportStreamManager:
             "balanced": (30, 80, 1280),
             "hd": (24, 92, 1920),
         }
+        need_restart_cam = False
+        cam_loop: asyncio.AbstractEventLoop | None = None
         with self._lock:
             if quality_preset in presets:
                 self._quality_preset = quality_preset
@@ -868,6 +873,10 @@ class ViewportStreamManager:
                 self._crop_mode = "custom"
             if crop_changed:
                 self._bump_generation_locked()
+                need_restart_cam = bool(self._clients) and not self._stop_event.is_set()
+                cam_loop = self._camera_sync_loop
+        if need_restart_cam:
+            self._restart_camera_sync_task(cam_loop)
         self.boost_activity(2.0)
         return self.status()
 
@@ -880,6 +889,7 @@ class ViewportStreamManager:
             cam_task.cancel()
         self._frame_ring.clear()
         self._frame_ring_order.clear()
+        self._verified_picks.clear()
         self._pinned_frames.clear()
         self._pinned_meta.clear()
         self._latest_jpeg = b""
@@ -942,6 +952,7 @@ class ViewportStreamManager:
         highlight: dict[str, Any] | None,
         *,
         bump_epoch: bool = True,
+        trust_handles: bool = False,
     ) -> dict[str, Any] | None:
         if bump_epoch:
             self._selection_epoch += 1
@@ -969,12 +980,52 @@ class ViewportStreamManager:
         hit_part_id = str(highlight.get("hitPartId") or "")
         nearest_model_id = str(highlight.get("nearestModelId") or "")
         outer_model_id = str(highlight.get("outerModelId") or "")
-        hit_part_handle = str(highlight.get("hitPartHandle") or "")
-        nearest_model_handle = str(highlight.get("nearestModelHandle") or "")
-        outer_model_handle = str(highlight.get("outerModelHandle") or "")
+        pick_id = str(highlight.get("pickId") or "")
+        if trust_handles:
+            hit_part_handle = str(highlight.get("hitPartHandle") or "")
+            nearest_model_handle = str(highlight.get("nearestModelHandle") or "")
+            outer_model_handle = str(highlight.get("outerModelHandle") or "")
+            active_handle = (hit_part_handle if level == "part" else (nearest_model_handle if level == "nearest" else outer_model_handle)) or str(highlight.get("instanceHandle") or "")
+        else:
+            vrec: dict[str, Any] | None = None
+            if pick_id and pick_id in self._verified_picks:
+                cand_rec = self._verified_picks[pick_id]
+                if cand_rec.get("generation") == self._generation:
+                    vrec = cand_rec
+            if vrec is None:
+                req_ids = {x for x in (hit_part_id, nearest_model_id, outer_model_id, str(highlight.get("instanceId") or "")) if x}
+                for rec in reversed(list(self._verified_picks.values())):
+                    if rec.get("generation") != self._generation:
+                        continue
+                    if (
+                        hit_part == rec.get("hitPart")
+                        and nearest_model == rec.get("nearestModel")
+                        and outer_model == rec.get("outerModel")
+                    ):
+                        rec_ids = {x for x in (rec.get("hitPartId"), rec.get("nearestModelId"), rec.get("outerModelId")) if x}
+                        if not req_ids or not rec_ids or (req_ids & rec_ids):
+                            vrec = rec
+                            break
+            if vrec is not None:
+                pick_id = str(vrec.get("pickId") or "")
+                hit_part = str(vrec.get("hitPart") or hit_part)
+                nearest_model = str(vrec.get("nearestModel") or nearest_model)
+                outer_model = str(vrec.get("outerModel") or outer_model)
+                hit_part_id = str(vrec.get("hitPartId") or hit_part_id)
+                nearest_model_id = str(vrec.get("nearestModelId") or nearest_model_id)
+                outer_model_id = str(vrec.get("outerModelId") or outer_model_id)
+                hit_part_handle = str(vrec.get("hitPartHandle") or "")
+                nearest_model_handle = str(vrec.get("nearestModelHandle") or "")
+                outer_model_handle = str(vrec.get("outerModelHandle") or "")
+                active_handle = hit_part_handle if level == "part" else (nearest_model_handle if level == "nearest" else outer_model_handle)
+            else:
+                pick_id = ""
+                hit_part_handle = ""
+                nearest_model_handle = ""
+                outer_model_handle = ""
+                active_handle = ""
         active_path = hit_part if level == "part" else (nearest_model if level == "nearest" else outer_model)
         active_id = (hit_part_id if level == "part" else (nearest_model_id if level == "nearest" else outer_model_id)) or str(highlight.get("instanceId") or "")
-        active_handle = (hit_part_handle if level == "part" else (nearest_model_handle if level == "nearest" else outer_model_handle)) or str(highlight.get("instanceHandle") or "")
         part_box = list(highlight["partBox2d"]) if isinstance(highlight.get("partBox2d"), (list, tuple)) and len(highlight["partBox2d"]) == 4 else None
         nearest_box = list(highlight["nearestBox2d"]) if isinstance(highlight.get("nearestBox2d"), (list, tuple)) and len(highlight["nearestBox2d"]) == 4 else None
         outer_box = list(highlight["outerBox2d"]) if isinstance(highlight.get("outerBox2d"), (list, tuple)) and len(highlight["outerBox2d"]) == 4 else None
@@ -994,6 +1045,7 @@ class ViewportStreamManager:
         if not same_target:
             self._highlight_version += 1
         stored = {
+            "pickId": pick_id,
             "candidateId": new_cand_id,
             "instanceId": active_id,
             "instanceHandle": active_handle,
@@ -1290,6 +1342,18 @@ class ViewportStreamManager:
                 task.cancel()
             else:
                 self._camera_sync_task = task
+                self._camera_sync_loop = loop
+
+    def _restart_camera_sync_task(self, fallback_loop: asyncio.AbstractEventLoop | None = None) -> None:
+        try:
+            asyncio.get_running_loop()
+            self._ensure_camera_sync_task()
+            return
+        except RuntimeError:
+            pass
+        if fallback_loop is not None and not fallback_loop.is_closed():
+            with contextlib.suppress(RuntimeError):
+                fallback_loop.call_soon_threadsafe(self._ensure_camera_sync_task)
 
     async def _stop_camera_sync_task(self) -> None:
         with self._lock:
@@ -2391,24 +2455,53 @@ return HttpService:JSONEncode({{
                             "v2": box2d[3],
                             "primary": True,
                         })
+                    self._pick_id_seq += 1
+                    pick_id = f"pick_{self._generation}_{self._pick_id_seq}"
+                    data["pickId"] = pick_id
+                    hit_part_path = str(data.get("hitPart") or data.get("fullName") or "")
+                    hit_part_id_val = str(data.get("hitPartId") or data.get("instanceId") or "")
+                    hit_part_handle_val = str(data.get("hitPartHandle") or data.get("instanceHandle") or "")
+                    nearest_path = str(data.get("nearestModel") or data.get("fullName") or "")
+                    nearest_id_val = str(data.get("nearestModelId") or data.get("instanceId") or "")
+                    nearest_handle_val = str(data.get("nearestModelHandle") or data.get("instanceHandle") or "")
+                    outer_path = str(data.get("outerModel") or data.get("fullName") or "")
+                    outer_id_val = str(data.get("outerModelId") or data.get("instanceId") or "")
+                    outer_handle_val = str(data.get("outerModelHandle") or data.get("instanceHandle") or "")
+                    self._verified_picks[pick_id] = {
+                        "pickId": pick_id,
+                        "generation": self._generation,
+                        "frameId": frame_id,
+                        "hitPart": hit_part_path,
+                        "hitPartId": hit_part_id_val,
+                        "hitPartHandle": hit_part_handle_val,
+                        "nearestModel": nearest_path,
+                        "nearestModelId": nearest_id_val,
+                        "nearestModelHandle": nearest_handle_val,
+                        "outerModel": outer_path,
+                        "outerModelId": outer_id_val,
+                        "outerModelHandle": outer_handle_val,
+                    }
+                    if len(self._verified_picks) > 32:
+                        self._verified_picks.pop(next(iter(self._verified_picks)))
                     self._active_focus = focus
                     self._tracking_boxes = boxes
                     self._set_local_highlight_locked(
                         {
+                            "pickId": pick_id,
                             "instanceId": data.get("instanceId"),
                             "instanceHandle": data.get("instanceHandle") or "",
                             "name": data.get("name"),
                             "fullName": data.get("fullName"),
                             "className": data.get("className"),
-                            "hitPart": data.get("hitPart") or data.get("fullName"),
-                            "hitPartId": data.get("hitPartId") or data.get("instanceId"),
-                            "hitPartHandle": data.get("hitPartHandle") or data.get("instanceHandle") or "",
-                            "nearestModel": data.get("nearestModel") or data.get("fullName"),
-                            "nearestModelId": data.get("nearestModelId") or data.get("instanceId"),
-                            "nearestModelHandle": data.get("nearestModelHandle") or data.get("instanceHandle") or "",
-                            "outerModel": data.get("outerModel") or data.get("fullName"),
-                            "outerModelId": data.get("outerModelId") or data.get("instanceId"),
-                            "outerModelHandle": data.get("outerModelHandle") or data.get("instanceHandle") or "",
+                            "hitPart": hit_part_path,
+                            "hitPartId": hit_part_id_val,
+                            "hitPartHandle": hit_part_handle_val,
+                            "nearestModel": nearest_path,
+                            "nearestModelId": nearest_id_val,
+                            "nearestModelHandle": nearest_handle_val,
+                            "outerModel": outer_path,
+                            "outerModelId": outer_id_val,
+                            "outerModelHandle": outer_handle_val,
                             "level": "outer",
                             "box2d": outer_box2d,
                             "partBox2d": part_box2d,
@@ -2418,6 +2511,7 @@ return HttpService:JSONEncode({{
                             "generation": generation,
                         },
                         bump_epoch=False,
+                        trust_handles=True,
                     )
                 else:
                     focus = None
@@ -3337,6 +3431,7 @@ return HttpService:JSONEncode({{
                             quality_preset=msg.get("qualityPreset"),
                             adaptive_hd=msg.get("adaptiveHd"),
                         )
+                        self._ensure_camera_sync_task()
                         await websocket.send_json({"type": "status", **st})
                     elif mtype == "calibrate":
                         st = await self.calibrate_from_studio()

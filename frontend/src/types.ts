@@ -567,8 +567,10 @@ export interface ViewportFrameMeta {
 }
 
 export interface ViewportCandidateHighlight {
+  pickId?: string;
   candidateId?: string;
   instanceId?: string;
+  instanceHandle?: string;
   name: string;
   fullName: string;
   className?: string;
@@ -578,10 +580,13 @@ export interface ViewportCandidateHighlight {
   outerBox2d?: [number, number, number, number];
   hitPart?: string;
   hitPartId?: string;
+  hitPartHandle?: string;
   nearestModel?: string;
   nearestModelId?: string;
+  nearestModelHandle?: string;
   outerModel?: string;
   outerModelId?: string;
+  outerModelHandle?: string;
   level: "part" | "nearest" | "outer";
   frameId?: number;
   generation?: number;
