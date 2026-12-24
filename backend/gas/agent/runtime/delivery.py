@@ -178,7 +178,7 @@ def summarize_turn(
     operation_verified = bool(changed and not unknown and not has_partial_op)
     all_goals_verified = goal_coverage == "satisfied"
 
-    undoable = bool(changed and not unknown and not worker and all(w.get("undoToken") for w in writes))
+    undoable = bool(changed and not unknown and not worker and any(w.get("undoToken") for w in writes))
     ok = status in ("completed", "answered", "waiting_user", "awaiting_approval")
     if status == "waiting_user":
         receipt_status = "awaiting_confirmation"

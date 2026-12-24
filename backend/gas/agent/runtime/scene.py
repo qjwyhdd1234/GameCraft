@@ -604,21 +604,25 @@ def _check_patch(plan: Json, after: Json) -> bool:
 def _undo_plan(original: Json) -> Json:
     plan, after = original["plan"], original["after"]
     if plan["action"] == "create":
-        return dict(action="remove", before=after, scope=plan["scope"])
+        return dict(action="remove", before=after, scope=plan["scope"], ignoreSelection=True)
     if plan["action"] == "model_transform":
         before, current = _rows(plan["before"]), _rows(after)
         restore_pivot = plan["before"].get("modelPivot")
         _check(isinstance(restore_pivot, list) and len(restore_pivot) == 12, "缺少原模型 Pivot 快照，无法撤销。")
+        undo_scope = dict(plan["scope"]) if isinstance(plan.get("scope"), dict) else {}
+        if not undo_scope.get("modelId") and not undo_scope.get("ids"):
+            model_root_id = str(plan["before"].get("modelRootId") or after.get("modelRootId") or "").strip()
+            if model_root_id:
+                undo_scope = _scope([model_root_id])
         restore_plan: Json = dict(
             action="model_transform_restore",
-            scope=plan["scope"],
+            scope=undo_scope,
+            ignoreSelection=True,
             restorePivot=restore_pivot,
             expectedPivot=restore_pivot,
             restoreRevisions={pid: p.get("revision", "") for pid, p in before.items()},
             expected=list(after["parts"]),
         )
-        if plan.get("ignoreSelection"):
-            restore_plan["ignoreSelection"] = True
         return restore_plan
     _check(plan["action"] == "patch", "不能撤销撤销操作。")
     before, current = _rows(plan["before"]), _rows(after)
@@ -630,9 +634,13 @@ def _undo_plan(original: Json) -> Json:
             entry["restoreJoints"] = detached[c["id"]]
         changes.append(entry)
     ids = sorted(c["id"] for c in changes)
-    restore_plan = dict(action="restore", scope=_scope(ids), changes=changes, expected=[current[i] for i in ids])
-    if plan.get("ignoreSelection"):
-        restore_plan["ignoreSelection"] = True
+    restore_plan = dict(
+        action="restore",
+        scope=_scope(ids),
+        ignoreSelection=True,
+        changes=changes,
+        expected=[current[i] for i in ids],
+    )
     return restore_plan
 
 

@@ -13,7 +13,8 @@ SCHEMAS: dict[str, str] = {
     ),
     "task.create": (
         "{title?:string,goals?:Goal[]} start a new task and pause any previous active task in this session; "
-        'Goal={"id"?:string,"target":string,"effect"?:string}'
+        'Goal={"id"?:string,"target":string,"effect"?:"create"|"modify"|"delete"|"run"} where target MUST be an exact '
+        "concrete object/script/file path (not prose step descriptions; omit goals until exact targets are known)"
     ),
     "task.resume": (
         "{taskId?:string,scope?:'session'|'project'} resume a paused or prior task in this session "
@@ -21,7 +22,7 @@ SCHEMAS: dict[str, str] = {
     ),
     "task.revise": (
         "{taskId?:string,goals:Goal[],replace?:bool} revise or replace goals on the active or specified task "
-        "(replace defaults to true)"
+        "(replace defaults to true; each Goal.target must be an exact concrete path/id)"
     ),
     "task.pause": "{taskId?:string} pause the active or specified task without discarding progress",
     "task.cancel": "{taskId?:string} cancel/abandon the active or specified task",

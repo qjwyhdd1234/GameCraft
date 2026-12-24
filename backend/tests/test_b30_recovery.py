@@ -232,6 +232,80 @@ class Batch30RecoveryTests(unittest.TestCase):
 
         asyncio.run(run())
 
+    def test_p1a_scene_undo_plan_ignores_selection_and_pins_model_root_id(self):
+        from gas.agent.runtime import scene as _scene
+
+        orig_transform = {
+            "plan": {
+                "action": "model_transform",
+                "scope": {},
+                "before": {
+                    "modelRootId": "debug:0_999111",
+                    "modelPivot": [20.0, 10.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+                    "parts": [{"id": "debug:0_111", "revision": ""}],
+                },
+            },
+            "after": {
+                "modelRootId": "debug:0_999111",
+                "parts": [{"id": "debug:0_111", "revision": "tok_1"}],
+            },
+        }
+        up = _scene._undo_plan(orig_transform)
+        self.assertEqual(up["action"], "model_transform_restore")
+        self.assertTrue(up["ignoreSelection"])
+        self.assertEqual(up["scope"]["ids"], ["debug:0_999111"])
+        self.assertTrue(up["scope"].get("debug"))
+
+        orig_patch = {
+            "plan": {
+                "action": "patch",
+                "scope": {},
+                "changes": [{"id": "debug:0_111", "set": {"color": "#ffffff"}}],
+                "before": {"parts": [{"id": "debug:0_111", "color": "#000000"}]},
+            },
+            "after": {"parts": [{"id": "debug:0_111", "color": "#ffffff"}]},
+        }
+        up_patch = _scene._undo_plan(orig_patch)
+        self.assertTrue(up_patch["ignoreSelection"])
+        self.assertEqual(up_patch["scope"]["ids"], ["debug:0_111"])
+
+    def test_p1b_mixed_script_sync_and_playtest_control_remains_undoable(self):
+        from gas.agent.runtime import delivery as _delivery
+
+        summary = _delivery.summarize_turn(
+            exit_kind="finish",
+            reply="已修复并试玩验证通过。",
+            outcome="completed",
+            verified_writes=[
+                {
+                    "id": "call_1",
+                    "tool": "playtest.control",
+                    "target": "studio_A",
+                    "effect": "run",
+                    "undoToken": None,
+                },
+                {
+                    "id": "call_2",
+                    "tool": "script.sync",
+                    "target": "ServerScriptService.GateCheck",
+                    "effect": "modify",
+                    "undoToken": "script_undo_123",
+                },
+                {
+                    "id": "call_3",
+                    "tool": "playtest.control",
+                    "target": "studio_A",
+                    "effect": "run",
+                    "undoToken": None,
+                },
+            ],
+            unresolved_failures=[],
+            goals=[{"id": "g1", "target": "ServerScriptService.GateCheck", "effect": "modify"}],
+        )
+        self.assertEqual(summary["status"], "completed")
+        self.assertTrue(summary["ok"])
+        self.assertTrue(summary["undoable"])
+
 
 if __name__ == "__main__":
     unittest.main()
