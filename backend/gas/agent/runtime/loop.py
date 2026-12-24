@@ -6,7 +6,7 @@ from dataclasses import asdict
 from pathlib import Path
 
 from ..telemetry import TurnMetricsAccumulator
-from . import delivery, intake, scene, tools, transactions
+from . import delivery, intake, playtest, scene, tools, transactions
 from .contracts import Decision, digest, encode, infer_operation_effect, infer_operation_target, normalize_target, uid
 
 SYSTEM = """你是 GameCraft 后台游戏开发 Agent。每次只输出一个原始 JSON 对象，无 Markdown。
@@ -864,6 +864,11 @@ async def run(agent, req):
         vp_cleanup = getattr(agent, "viewport_stream", None)
         if vp_cleanup is not None and hasattr(vp_cleanup, "release_pinned_frames"):
             vp_cleanup.release_pinned_frames(owner=rid)
+        if exit_kind in ("cancelled", "timeout", "error", "budget"):
+            try:
+                await playtest.cleanup_agent_playtest(agent, rid)
+            except Exception:
+                pass
     timing = ctx.get("timing") or {}
     first_preview_ack_sec = (
         round(timing["firstPreviewAckMonotonic"] - start, 3)

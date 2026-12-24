@@ -34,7 +34,7 @@ def infer_operation_target(tool: str, args: dict | None = None, result: dict | N
     result = result if isinstance(result, dict) else {}
     data = result.get("data") if isinstance(result.get("data"), dict) else {}
     for src in (result, data, args):
-        for key in ("path", "target", "fullName", "draftId", "modelId", "editor", "objectId"):
+        for key in ("studioPath", "localPath", "path", "target", "fullName", "draftId", "modelId", "editor", "objectId"):
             val = src.get(key)
             if isinstance(val, str) and val.strip():
                 return normalize_target(val)
@@ -44,13 +44,15 @@ def infer_operation_target(tool: str, args: dict | None = None, result: dict | N
 def infer_operation_effect(tool: str, args: dict | None = None) -> str:
     if tool.endswith(".create"):
         return "create"
-    if tool.endswith((".patch", ".edit", ".refine")):
+    if tool.endswith((".patch", ".edit", ".refine", ".sync")):
         return "modify"
     if tool.endswith((".delete", ".remove")):
         return "delete"
     if tool.endswith(".undo"):
         return "undo"
-    if tool.endswith((".read", ".list", ".inspect", ".overview", ".check", ".search")):
+    if tool.endswith(".control"):
+        return "run"
+    if tool.endswith((".read", ".list", ".inspect", ".overview", ".check", ".search", ".output")):
         return "read"
     return "modify"
 

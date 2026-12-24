@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from ..knowledge import search_skills, load_skill_section
-from . import project, editors, evidence, tasks as task_tools
+from . import project, editors, evidence, playtest, scripts, tasks as task_tools
 
 SCHEMA_VERSION = "1.0"
 
@@ -31,6 +31,9 @@ READS = frozenset(
         "skills.read",
         "tools.describe",
         "task.inspect",
+        "script.check",
+        "script.inspect",
+        "playtest.output",
     )
 )
 LABELS = {
@@ -67,6 +70,12 @@ LABELS = {
     "task.pause": "暂停当前任务",
     "task.cancel": "取消当前任务",
     "task.complete": "关闭任务",
+    "script.check": "执行 Luau 脚本静态检查",
+    "script.inspect": "读取 Studio 脚本内容与身份",
+    "script.sync": "安全同步脚本到 Studio 并回读校验",
+    "script.undo": "撤回 Studio 脚本同步修改",
+    "playtest.control": "控制 Studio 试玩运行状态",
+    "playtest.output": "读取 Studio 试玩增量日志与报错",
 }
 
 
@@ -82,24 +91,28 @@ def catalog(ctx: dict[str, Any], *, include_unavailable: bool = False) -> list[d
     ro = authz.is_read_only(ctx)
     has_studio = bool(ctx.get("allowStudio") and ctx.get("studioId"))
 
+    studio_reason = "" if has_studio else ("studio_disabled" if not ctx.get("allowStudio") else "studio_unavailable")
     module_specs: list[tuple[Any, bool, str]] = [
         (project, True, ""),
         (evidence, True, ""),
         (editors, not is_worker, "worker_forbidden" if is_worker else ""),
         (task_tools, not is_worker, "worker_forbidden" if is_worker else ""),
-        (
-            scene,
-            has_studio,
-            "" if has_studio else ("studio_disabled" if not ctx.get("allowStudio") else "studio_unavailable"),
-        ),
+        (scene, has_studio, studio_reason),
+        (scripts, True, ""),
+        (playtest, has_studio, studio_reason),
     ]
 
     entries: list[dict[str, Any]] = []
     for mod, enabled, disabled_reason in module_specs:
         for name, desc in mod.SCHEMAS.items():
-            if name.endswith(".undo"):
+            if name.endswith(".undo") and name != "script.undo":
                 continue
-            if not enabled:
+            tool_enabled = enabled
+            tool_reason = disabled_reason
+            if name in ("script.inspect", "script.sync", "script.undo"):
+                tool_enabled = has_studio
+                tool_reason = studio_reason
+            if not tool_enabled:
                 if include_unavailable:
                     entries.append(
                         {
@@ -109,7 +122,7 @@ def catalog(ctx: dict[str, Any], *, include_unavailable: bool = False) -> list[d
                             "group": _module_for_name(name),
                             "effect": authz.operation_effect(name),
                             "available": False,
-                            "reason": disabled_reason,
+                            "reason": tool_reason,
                             "schemaVersion": SCHEMA_VERSION,
                             "_handler": mod.invoke,
                         }

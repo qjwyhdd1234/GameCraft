@@ -258,7 +258,8 @@ async def execute(agent, ctx, decision, registry, step, *, approval=None):
             ctx["approvalId"] = ""
             ctx["approval"] = None
         rid = ctx["runId"]
-        key = journal.reserve(rid, tool, digest([tool, args]), step)
+        op_fp = digest([tool, args, step]) if tool == "playtest.control" else digest([tool, args])
+        key = journal.reserve(rid, tool, op_fp, step)
         ctx["callId"] = key
         ctx["operationKey"] = key
 
@@ -567,6 +568,13 @@ async def undo(agent, project, session, token, *, operation_id=_UNSET, scope=_UN
                 if any(ctx.get(k) != v for k, v in latest.items()):
                     raise ValueError("原实机工程或实例已切换。")
                 fn, name = scene.invoke, "scene.undo"
+            elif op["tool"].startswith("script."):
+                from . import scene, scripts
+
+                latest = await scene.bind(agent.studio_bridge)
+                if any(ctx.get(k) != v for k, v in latest.items()):
+                    raise ValueError("原实机工程或实例已切换。")
+                fn, name = scripts.invoke, "script.undo"
             elif op["tool"].startswith("project."):
                 fn, name = files.invoke, "project.undo"
             else:

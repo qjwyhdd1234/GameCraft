@@ -30,6 +30,9 @@ READS: frozenset[str] = frozenset(
         "skills.read",
         "tools.describe",
         "task.inspect",
+        "script.check",
+        "script.inspect",
+        "playtest.output",
     )
 )
 
@@ -53,6 +56,9 @@ _EFFECTS: dict[str, str] = {
     "task.pause": "task",
     "task.cancel": "task",
     "task.complete": "task",
+    "script.sync": "modify",
+    "script.undo": "undo",
+    "playtest.control": "run",
 }
 
 
@@ -111,6 +117,10 @@ def operation_target(tool: str, args: dict[str, Any] | None = None) -> str:
         return str(args.get("objectId", "")).strip()
     if tool.startswith("task."):
         return str(args.get("taskId", "")).strip()
+    if tool.startswith("script."):
+        return str(args.get("studioPath") or args.get("localPath") or args.get("undoToken") or "").strip()
+    if tool.startswith("playtest."):
+        return str(args.get("action") or "output").strip()
     return ""
 
 
@@ -292,7 +302,7 @@ def authorize_operation(
                     target=target,
                     effect=effect,
                 )
-    elif tool.startswith("scene."):
+    elif tool.startswith(("scene.", "script.", "playtest.")):
         if not ctx.get("studioId") or not ctx.get("allowStudio", True):
             return _verdict(
                 False,
@@ -301,6 +311,15 @@ def authorize_operation(
                 target=target,
                 effect=effect,
             )
+        if tool == "script.sync" and isinstance(args, dict) and args.get("localPath"):
+            if not _is_path_within_root(args.get("localPath"), ctx.get("root")):
+                return _verdict(
+                    False,
+                    reason="本地脚本路径超出当前工程目录。",
+                    code="path_escape",
+                    target=target,
+                    effect=effect,
+                )
     elif tool.startswith(("model.", "stage.", "task.")):
         if ctx.get("worker"):
             return _verdict(
