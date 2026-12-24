@@ -327,10 +327,30 @@ def _verified_write_targets(op_target: str, data: dict | None) -> set[str]:
     if t0:
         out.add(t0)
     if isinstance(data, dict):
-        for key in ("modelRootId", "modelId", "targetId", "targetRef", "studioPath", "path"):
+        for key in ("modelRootId", "modelRootPath", "modelId", "targetId", "targetRef", "studioPath", "path"):
             val = data.get(key)
             if isinstance(val, str) and val.strip():
                 out.add(normalize_target(val))
+        for list_key in ("changedPaths", "rootPaths", "changedIds"):
+            vals = data.get(list_key)
+            if isinstance(vals, list):
+                for item in vals:
+                    if isinstance(item, str) and item.strip():
+                        out.add(normalize_target(item))
+        changed_ids = set(data.get("changedIds") or []) if isinstance(data.get("changedIds"), list) else set()
+        parts = data.get("parts")
+        if isinstance(parts, list):
+            for p in parts:
+                if not isinstance(p, dict):
+                    continue
+                pid = str(p.get("id") or "").strip()
+                if changed_ids and pid and pid not in changed_ids:
+                    continue
+                if pid:
+                    out.add(normalize_target(pid))
+                ppath = p.get("path")
+                if isinstance(ppath, str) and ppath.strip():
+                    out.add(normalize_target(ppath))
     return out
 
 
@@ -1041,11 +1061,13 @@ async def run(agent, req):
                 ctx.setdefault("hostReceipts", []).append(
                     dict(tool=d.tool, callId=ctx.get("callId"), target=op_target, effect=op_effect, summary=host_summary)
                 )
+                target_aliases = sorted(_verified_write_targets(op_target, data))
                 op_entry = dict(
                     id=ctx.get("callId"),
                     callId=ctx.get("callId"),
                     tool=d.tool,
                     target=op_target,
+                    targetAliases=target_aliases,
                     effect=op_effect,
                     undoToken=r.get("undoToken"),
                     version=r.get("version"),

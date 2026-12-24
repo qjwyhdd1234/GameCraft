@@ -505,6 +505,106 @@ class Batch30RecoveryTests(unittest.TestCase):
         self.assertFalse(s_fail["ok"])
         self.assertEqual(s_fail["mutationStatus"], "partial")
 
+    def test_r2_readonly_exploratory_read_miss_downgrades_only_with_verified_reads(self):
+        from gas.agent.runtime import delivery as _delivery
+
+        read_fails = [
+            {"tool": "scene.overview", "target": "OptionalFolder", "effect": "read", "summary": "Overview root not found"},
+        ]
+        # With verified reads + answer -> answered with warnings
+        s_ans = _delivery.summarize_turn(
+            exit_kind="finish",
+            reply="当前场景包含雨夜营地与 3 盏灯。",
+            outcome="answer",
+            verified_writes=[],
+            unresolved_failures=read_fails,
+            has_verified_reads=True,
+        )
+        self.assertEqual(s_ans["status"], "answered")
+        self.assertTrue(s_ans["ok"])
+        self.assertEqual(len(s_ans["warnings"]), 1)
+        self.assertEqual(s_ans["blockingFailures"], [])
+
+        # Unlisted goals with verified writes also downgrade exploratory read misses to warnings
+        s_unlisted = _delivery.summarize_turn(
+            exit_kind="finish",
+            reply="已修复脚本并完成试玩验证。",
+            outcome="completed",
+            verified_writes=[
+                {"id": "c1", "tool": "script.sync", "target": "ServerScriptService.R2_QA_BuggyGate", "effect": "modify", "undoToken": "u1"}
+            ],
+            unresolved_failures=read_fails,
+            goals=[],
+        )
+        self.assertEqual(s_unlisted["status"], "completed")
+        self.assertTrue(s_unlisted["ok"])
+        self.assertEqual(len(s_unlisted["warnings"]), 1)
+        self.assertEqual(s_unlisted["blockingFailures"], [])
+
+        # Without any verified read -> stays blocked
+        s_blk = _delivery.summarize_turn(
+            exit_kind="finish",
+            reply="盲答内容",
+            outcome="answer",
+            verified_writes=[],
+            unresolved_failures=read_fails,
+            has_verified_reads=False,
+        )
+        self.assertEqual(s_blk["status"], "blocked")
+        self.assertFalse(s_blk["ok"])
+
+    def test_r2_goal_coverage_matches_path_aliases_and_patch_modify_equivalence(self):
+        from gas.agent.runtime import delivery as _delivery
+
+        writes = [
+            {
+                "id": "c_roof",
+                "tool": "scene.patch",
+                "target": "debug:0_4153348",
+                "targetAliases": [
+                    "debug:0_4153348",
+                    "Workspace.GameCraftQA_0103_1219.R2_InnerGroup.Roof",
+                ],
+                "effect": "patch",
+                "undoToken": "scene_tok_1",
+            }
+        ]
+        goals = [
+            {"id": "roof_color", "target": "Workspace.GameCraftQA_0103_1219.R2_InnerGroup.Roof", "effect": "modify"}
+        ]
+        s_ok = _delivery.summarize_turn(
+            exit_kind="finish",
+            reply="已把屋顶改成纯红色。",
+            outcome="completed",
+            verified_writes=writes,
+            goals=goals,
+        )
+        self.assertEqual(s_ok["status"], "completed")
+        self.assertEqual(s_ok["goalCoverage"], "satisfied")
+        self.assertTrue(s_ok["ok"])
+        self.assertTrue(s_ok["undoable"])
+
+        # Unmatched goal still stays incomplete/partial
+        s_inc = _delivery.summarize_turn(
+            exit_kind="finish",
+            reply="完成。",
+            outcome="completed",
+            verified_writes=writes,
+            goals=[
+                *goals,
+                {"id": "other", "target": "Workspace.GameCraftQA_0103_1219.R2_Neighbor", "effect": "modify"},
+            ],
+        )
+        self.assertEqual(s_inc["status"], "partial")
+        self.assertEqual(s_inc["goalCoverage"], "incomplete")
+        self.assertFalse(s_inc["ok"])
+
+    def test_r2_scene_luau_resolve_path_supports_top_level_services(self):
+        from gas.agent.runtime import scene_luau as _sl
+
+        self.assertIn("game:GetService(first)", _sl.SCRIPT)
+        self.assertIn("game:FindFirstChild(first)", _sl.SCRIPT)
+
 
 if __name__ == "__main__":
     unittest.main()

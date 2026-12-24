@@ -1578,6 +1578,26 @@ class _Scene:
             else list(_rows(after if action in ("create", "model_transform", "model_transform_restore") else plan["before"]))
         )
         data["changedIds"] = changed
+        changed_set = set(changed)
+        changed_paths: list[str] = []
+        for p in after.get("parts") or []:
+            if isinstance(p, dict) and p.get("id") in changed_set and isinstance(p.get("path"), str) and p["path"]:
+                changed_paths.append(p["path"])
+        root_paths: list[str] = []
+        for raw_root in (after.get("roots") or plan["before"].get("roots") or []):
+            if isinstance(raw_root, str):
+                try:
+                    parsed_root = json.loads(raw_root)
+                    if isinstance(parsed_root, list) and parsed_root and isinstance(parsed_root[0], str) and parsed_root[0]:
+                        root_paths.append(parsed_root[0])
+                except Exception:
+                    pass
+        if changed_paths:
+            data["changedPaths"] = changed_paths
+        if root_paths:
+            data["rootPaths"] = root_paths
+            if action in ("model_transform", "model_transform_restore") and len(root_paths) == 1:
+                data["modelRootPath"] = root_paths[0]
         if plan.get("targetRef"):
             data["targetRef"] = plan["targetRef"]
             data["targetId"] = plan.get("targetId")

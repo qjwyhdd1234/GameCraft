@@ -183,11 +183,12 @@ def effect_matches(goal_effect: str, op_effect: str) -> bool:
         return False
     if ge == oe:
         return True
-    if ge in ("write", "update") and oe in ("create", "modify"):
+    mod_family = {"modify", "patch", "edit", "update"}
+    if ge in mod_family and oe in mod_family:
         return True
-    if ge in ("patch", "edit") and oe == "modify":
+    if ge == "write" and oe in (mod_family | {"create"}):
         return True
-    if ge == "remove" and oe == "delete":
+    if ge in ("remove", "delete") and oe in ("remove", "delete"):
         return True
     return False
 

@@ -50,14 +50,39 @@ local function rgb(v) return {v.R,v.G,v.B} end
 
 local function resolvePath(path)
     if type(path) ~= "string" or path == "" or path == "Workspace" then return workspace end
-    local cur = workspace
-    local prefix = "Workspace."
     local rest = path
-    if string.sub(rest, 1, #prefix) == prefix then
-        rest = string.sub(rest, #prefix + 1)
+    if string.sub(rest, 1, 5) == "game." then
+        rest = string.sub(rest, 6)
     end
+    local segs = {}
     for seg in string.gmatch(rest, "[^%.]+") do
-        cur = cur:FindFirstChild(seg)
+        table.insert(segs, seg)
+    end
+    if #segs == 0 then return workspace end
+    local first = segs[1]
+    local cur = nil
+    local startIdx = 1
+    if first == "Workspace" or first == "workspace" then
+        cur = workspace
+        startIdx = 2
+    else
+        local okSvc, svc = pcall(function() return game:GetService(first) end)
+        if okSvc and svc then
+            cur = svc
+            startIdx = 2
+        else
+            local topChild = game:FindFirstChild(first)
+            if topChild then
+                cur = topChild
+                startIdx = 2
+            else
+                cur = workspace
+                startIdx = 1
+            end
+        end
+    end
+    for i = startIdx, #segs do
+        cur = cur:FindFirstChild(segs[i])
         if not cur then return nil end
     end
     return cur

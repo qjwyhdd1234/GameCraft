@@ -86,6 +86,7 @@ def summarize_turn(
     error_reason: str = "",
     prior_state: str = "",
     host_receipts: list | None = None,
+    has_verified_reads: bool = False,
 ) -> dict:
     """Single pure, side-effect-free turn summary shared by all exit paths."""
     writes = list(verified_writes or [])
@@ -101,6 +102,17 @@ def summarize_turn(
     has_failure = len(failures) > 0
     has_failed_write = any(f.get("effect", "modify") != "read" for f in failures)
 
+    def _write_target_set(w: dict) -> set[str]:
+        ts = set()
+        t0 = normalize_target(w.get("target", ""))
+        if t0:
+            ts.add(t0)
+        for alias in (w.get("targetAliases") or []):
+            na = normalize_target(alias)
+            if na:
+                ts.add(na)
+        return ts
+
     if not goals_list:
         goal_coverage = "unlisted"
     else:
@@ -112,7 +124,7 @@ def summarize_turn(
                 all_matched = False
                 break
             matched = any(
-                normalize_target(w.get("target", "")) == g_target
+                g_target in _write_target_set(w)
                 and effect_matches(g_effect, w.get("effect", "modify"))
                 for w in all_verified
             )
@@ -121,9 +133,23 @@ def summarize_turn(
                 break
         goal_coverage = "satisfied" if all_matched else "incomplete"
 
+    ek = str(exit_kind or "").strip()
+    read_only_exploratory_ok = (
+        not changed
+        and not unknown
+        and not has_partial_op
+        and not has_failed_write
+        and has_verified_reads
+        and ek in ("finish", "final")
+        and outcome in ("", "answer")
+        and bool(str(reply or "").strip())
+    )
     exploratory_read_failures = (
         [f for f in failures if f.get("effect") == "read"]
-        if (changed and not unknown and not has_partial_op and not has_failed_write and goal_coverage == "satisfied")
+        if (
+            (changed and not unknown and not has_partial_op and not has_failed_write and goal_coverage in ("satisfied", "unlisted"))
+            or read_only_exploratory_ok
+        )
         else []
     )
     blocking_failures = (
@@ -149,7 +175,6 @@ def summarize_turn(
     else:
         mutation_status = "none"
 
-    ek = str(exit_kind or "").strip()
     if unknown:
         status = "unknown"
     elif ek == "cancelled":
@@ -168,7 +193,7 @@ def summarize_turn(
         elif changed:
             status = "partial" if (has_blocking_failure or goal_coverage == "incomplete") else "completed"
         else:
-            if has_failure:
+            if has_blocking_failure:
                 status = "blocked"
             elif outcome == "completed":
                 status = "blocked"
@@ -313,6 +338,10 @@ def finish(
     host_receipts = list(ctx.get("hostReceipts") or [])
     effective_ek = exit_kind or ctx.get("exitKind", "")
     recovered_list = list(recovered_failures or [])
+    has_verified_reads = any(
+        isinstance(ev, dict) and ev.get("ok") is True and ev.get("verified") is True and ev.get("effect") == "read"
+        for ev in (events or [])
+    )
     summary = summarize_turn(
         exit_kind=effective_ek,
         reply=reply,
@@ -328,6 +357,7 @@ def finish(
         error_reason=error_reason,
         prior_state=state,
         host_receipts=host_receipts,
+        has_verified_reads=has_verified_reads,
     )
     status = summary["status"]
     changed = summary["changed"]
