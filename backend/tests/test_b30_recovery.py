@@ -306,6 +306,205 @@ class Batch30RecoveryTests(unittest.TestCase):
         self.assertTrue(summary["ok"])
         self.assertTrue(summary["undoable"])
 
+    def test_a1_01_model_context_and_task_inspect_strip_internal_fields_and_bound_prompt_size(self):
+        from gas.agent.runtime import tasks as _tasks
+
+        marker = "SECRET_UNDO_TOKEN_MARKER_A101"
+        raw_task = {
+            "id": "task_1",
+            "status": "partial",
+            "title": "Long task",
+            "goals": [{"id": "g1", "target": "Workspace.Tree", "effect": "modify"}],
+            "completedOps": [
+                {
+                    "id": f"call_{i}",
+                    "callId": f"call_{i}",
+                    "tool": "scene.patch",
+                    "target": f"Workspace.Part_{i}",
+                    "effect": "modify",
+                    "undoToken": f"{marker}_{i}",
+                    "before": {"x": i},
+                    "after": {"x": i + 1},
+                }
+                for i in range(100)
+            ],
+            "failedOps": [{"callId": "f1", "tool": "scene.patch", "target": "Workspace.Z", "effect": "modify"}],
+            "openQuestion": "",
+            "version": 101,
+        }
+        view = loop._task_prompt_view(raw_task)
+        view_text = json.dumps(view, ensure_ascii=False)
+        self.assertNotIn("undoToken", view_text)
+        self.assertNotIn(marker, view_text)
+        self.assertEqual(view["completedCount"], 100)
+        self.assertTrue(view.get("completedOpsTruncated"))
+        self.assertEqual(len(view["completedOps"]), loop._MAX_PROMPT_COMPLETED_OPS)
+        self.assertTrue(view["completedOps"][-1]["undoable"])
+
+        # Truncated (>36KB) tool result excerpt must also never leak undoToken
+        big_payload = _tasks._ok("ok", raw_task, "inspect")
+        big_text = json.dumps(big_payload, ensure_ascii=False)
+        self.assertNotIn("undoToken", big_text)
+        self.assertNotIn(marker, big_text)
+
+        huge_raw = {
+            "ok": True,
+            "summary": "big",
+            "data": {"task": raw_task, "blob": "x" * 40000},
+        }
+        summarized = loop.summarize(huge_raw)
+        self.assertTrue(summarized.get("truncated"))
+        self.assertNotIn("undoToken", json.dumps(summarized, ensure_ascii=False))
+        self.assertNotIn(marker, json.dumps(summarized, ensure_ascii=False))
+
+    def test_a1_02_cross_turn_partial_recovery_keeps_task_partial_until_all_failures_resolved(self):
+        helper = _b29.Batch29UsabilitySprintTests()
+
+        async def run():
+            with tempfile.TemporaryDirectory() as td:
+                bridge = _b29._SceneMockBridge()
+                orig_exec = bridge.execute_luau
+
+                async def _exec_reject_bad_model_id(script_txt, studio_id=None, timeout=25, datamodel_type="Edit"):
+                    start = script_txt.find("JSONDecode(")
+                    if start >= 0:
+                        lb = script_txt.find("[", start)
+                        eq_end = script_txt.find("[", lb + 1)
+                        eq = script_txt[lb + 1 : eq_end]
+                        end_idx = script_txt.find(f"]{eq}]", eq_end + 1)
+                        payload = json.loads(script_txt[eq_end + 1 : end_idx])
+                        if payload.get("op") == "read" and (payload.get("scope") or {}).get("modelId") == "mdl_1":
+                            return {"ok": False, "request": payload["request"], "error": "未找到指定模型。"}
+                    return await orig_exec(script_txt, studio_id=studio_id, timeout=timeout, datamodel_type=datamodel_type)
+
+                bridge.execute_luau = _exec_reject_bad_model_id
+                agent, sid, data_dir, proj_dir = helper._make_agent(Path(td), bridge)
+                orig_resolve = loop.intake.resolve
+                active_client = [None]
+                req_counter = [0]
+
+                def _fake_resolve(ag, req):
+                    req_counter[0] += 1
+                    ctx = {
+                        "sessionId": sid,
+                        "projectId": "proj_1",
+                        "requestId": f"req_a1_02_{req_counter[0]}",
+                        "mode": "agent",
+                        "origin": "chat",
+                        "worker": False,
+                        "previewOnly": False,
+                        "allowStudio": True,
+                        "root": proj_dir,
+                        "dataDir": data_dir,
+                        "selection": [],
+                        "selectionDetails": [],
+                        "focusedPartPaths": [],
+                        "modelContext": {},
+                        "activeTask": agent.journal.get_active_task(sid, "proj_1"),
+                        "instruction": req["user_text"],
+                        "context_ok": lambda: True,
+                    }
+                    return ctx, active_client[0]
+
+                loop.intake.resolve = _fake_resolve
+                try:
+                    # Turn 1: fail X and Z, succeed Y
+                    active_client[0] = _b29._SequenceClient(
+                        [
+                            {"kind": "observe", "tool": "scene.inspect", "args": {}},
+                            {"kind": "call", "tool": "scene.patch", "args": {"modelId": "mdl_1", "modelTransform": {"deltaPosition": [1, 0, 0]}}},
+                            {"kind": "call", "tool": "scene.patch", "args": {"modelTransform": {"deltaPosition": [0, 2, 0]}}},
+                            {"kind": "call", "tool": "scene.patch", "args": {"modelId": "mdl_1", "modelTransform": {"deltaPosition": [0, 0, 3]}}},
+                            {"kind": "finish", "message": "已移动 Y，X 和 Z 失败。", "outcome": "partial"},
+                        ]
+                    )
+                    r1 = await loop.run(
+                        agent,
+                        {"session_id": sid, "project_id": "proj_1", "user_text": "移动 X、Y、Z", "mode": "agent"},
+                    )
+                    self.assertEqual(r1["status"], "partial")
+
+                    # Turn 2: retry ONLY X and claim completed -> MUST stay partial because Z is still unresolved
+                    active_client[0] = _b29._SequenceClient(
+                        [
+                            {"kind": "observe", "tool": "scene.inspect", "args": {}},
+                            {"kind": "call", "tool": "scene.patch", "args": {"modelTransform": {"deltaPosition": [1, 0, 0]}}},
+                            {"kind": "finish", "message": "已完成。", "outcome": "completed"},
+                        ]
+                    )
+                    r2 = await loop.run(
+                        agent,
+                        {"session_id": sid, "project_id": "proj_1", "user_text": "先补上 X", "mode": "agent"},
+                    )
+                    self.assertEqual(r2["status"], "partial", r2)
+                    self.assertEqual(r2["mutationStatus"], "partial")
+                    self.assertTrue(r2["undoable"])
+                    t2 = Journal(agent.journal.db).get_active_task(sid, "proj_1")
+                    self.assertIsNotNone(t2)
+                    self.assertEqual(t2["status"], "partial")
+                    self.assertEqual(len(t2["failedOps"]), 1)
+
+                    # Turn 3: retry Z -> now all failures resolved, completes cleanly
+                    active_client[0] = _b29._SequenceClient(
+                        [
+                            {"kind": "observe", "tool": "scene.inspect", "args": {}},
+                            {"kind": "call", "tool": "scene.patch", "args": {"modelTransform": {"deltaPosition": [0, 0, 3]}}},
+                            {"kind": "finish", "message": "全部完成。", "outcome": "completed"},
+                        ]
+                    )
+                    r3 = await loop.run(
+                        agent,
+                        {"session_id": sid, "project_id": "proj_1", "user_text": "把剩下的 Z 补上", "mode": "agent"},
+                    )
+                    self.assertEqual(r3["status"], "completed", r3)
+                    self.assertIsNone(Journal(agent.journal.db).get_active_task(sid, "proj_1"))
+                finally:
+                    loop.intake.resolve = orig_resolve
+
+        asyncio.run(run())
+
+    def test_a1_04_exploratory_read_failures_are_warnings_when_goals_satisfied(self):
+        from gas.agent.runtime import delivery as _delivery
+
+        writes = [
+            {"id": "c1", "tool": "script.sync", "target": "ServerScriptService/GateCheck", "effect": "modify", "undoToken": "u1"},
+            {"id": "c2", "tool": "playtest.control", "target": "playtest", "effect": "run", "undoToken": None},
+        ]
+        goals = [{"id": "g1", "target": "ServerScriptService/GateCheck", "effect": "modify"}]
+        read_fails = [
+            {"tool": "scene.overview", "target": "StarterPlayer", "effect": "read", "summary": "root not found"},
+            {"tool": "scene.overview", "target": "ServerScriptService", "effect": "read", "summary": "root not found"},
+        ]
+        s_ok = _delivery.summarize_turn(
+            exit_kind="finish",
+            reply="已修复并通过试玩。",
+            outcome="completed",
+            verified_writes=writes,
+            unresolved_failures=read_fails,
+            goals=goals,
+        )
+        self.assertEqual(s_ok["status"], "completed")
+        self.assertTrue(s_ok["ok"])
+        self.assertEqual(s_ok["mutationStatus"], "verified")
+        self.assertTrue(s_ok["undoable"])
+        self.assertEqual(len(s_ok["warnings"]), 2)
+        self.assertEqual(s_ok["blockingFailures"], [])
+
+        # Write failure still forces partial
+        s_fail = _delivery.summarize_turn(
+            exit_kind="finish",
+            reply="部分完成。",
+            outcome="completed",
+            verified_writes=writes,
+            unresolved_failures=[
+                {"tool": "script.sync", "target": "ServerScriptService/Other", "effect": "modify", "summary": "conflict"}
+            ],
+            goals=goals,
+        )
+        self.assertEqual(s_fail["status"], "partial")
+        self.assertFalse(s_fail["ok"])
+        self.assertEqual(s_fail["mutationStatus"], "partial")
+
 
 if __name__ == "__main__":
     unittest.main()

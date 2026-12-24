@@ -26,7 +26,7 @@ def confirmed(name, summary, data, args):
     return summary
 
 
-def _build_host_summary(writes, failures, host_receipts, recovered_failures=None):
+def _build_host_summary(writes, failures, host_receipts, recovered_failures=None, warnings=None):
     parts = []
     if writes:
         target_labels = []
@@ -57,6 +57,14 @@ def _build_host_summary(writes, failures, host_receipts, recovered_failures=None
                 fail_labels.append(tgt)
         if fail_labels:
             parts.append(f"未解决失败 {len(failures)} 项：{'、'.join(fail_labels)}。")
+    if warnings:
+        warn_labels = []
+        for w in warnings:
+            tgt = str(w.get("target") or w.get("tool") or "").strip()
+            if tgt:
+                warn_labels.append(tgt)
+        if warn_labels:
+            parts.append(f"探索性只读提醒 {len(warnings)} 项：{'、'.join(warn_labels)}。")
     if recovered_failures:
         parts.append(f"已自动恢复 {len(recovered_failures)} 次失败尝试。")
     return " ".join(p for p in parts if p).strip()
@@ -113,6 +121,18 @@ def summarize_turn(
                 break
         goal_coverage = "satisfied" if all_matched else "incomplete"
 
+    exploratory_read_failures = (
+        [f for f in failures if f.get("effect") == "read"]
+        if (changed and not unknown and not has_partial_op and not has_failed_write and goal_coverage == "satisfied")
+        else []
+    )
+    blocking_failures = (
+        [f for f in failures if f.get("effect") != "read"]
+        if exploratory_read_failures
+        else list(failures)
+    )
+    has_blocking_failure = len(blocking_failures) > 0
+
     if unknown:
         mutation_status = "unknown"
     elif has_partial_op or (
@@ -146,7 +166,7 @@ def summarize_turn(
         elif has_partial_op:
             status = "partial"
         elif changed:
-            status = "partial" if (has_failure or goal_coverage == "incomplete") else "completed"
+            status = "partial" if (has_blocking_failure or goal_coverage == "incomplete") else "completed"
         else:
             if has_failure:
                 status = "blocked"
@@ -162,7 +182,7 @@ def summarize_turn(
             status = prior_state
             if status in ("completed", "answered") and not changed and has_failure:
                 status = "blocked"
-            elif status == "completed" and changed and (has_failure or goal_coverage == "incomplete"):
+            elif status == "completed" and changed and (has_blocking_failure or goal_coverage == "incomplete"):
                 status = "partial"
             elif status == "completed" and not changed and outcome == "completed":
                 status = "blocked"
@@ -211,13 +231,19 @@ def summarize_turn(
     else:
         final_reply = clean_reply
 
-    host_summary = _build_host_summary(writes, failures, host_receipts or [], recovered_failures=recovered_failures)
+    host_summary = _build_host_summary(
+        writes,
+        blocking_failures,
+        host_receipts or [],
+        recovered_failures=recovered_failures,
+        warnings=exploratory_read_failures,
+    )
     if ok:
         reason = ""
     elif error_reason:
         reason = str(error_reason)[:220]
-    elif failures:
-        reason = str(failures[-1].get("summary") or failures[-1].get("target") or "操作未通过。")[:220]
+    elif blocking_failures:
+        reason = str(blocking_failures[-1].get("summary") or blocking_failures[-1].get("target") or "操作未通过。")[:220]
     elif outcome == "completed" and not changed:
         reason = "没有已验证的写入回执，无法确认修改。"
     elif goal_coverage == "incomplete":
@@ -243,6 +269,8 @@ def summarize_turn(
         reason=reason,
         hostSummary=host_summary,
         changed=changed,
+        blockingFailures=blocking_failures,
+        warnings=exploratory_read_failures,
     )
 
 
@@ -306,7 +334,8 @@ def finish(
     undoable = summary["undoable"]
     ok = summary["ok"]
     host_summary = summary["hostSummary"]
-    failures_list = list(unresolved_failures or [])
+    failures_list = list(summary.get("blockingFailures") or [])
+    warnings_list = list(summary.get("warnings") or [])
     approval_payload = pending_approval if isinstance(pending_approval, dict) else None
 
     if model_authored is None:
@@ -389,6 +418,8 @@ def finish(
         visual_state["reviewStatus"] = raw_vs["reviewStatus"]
     if isinstance(raw_vs.get("visualAssessment"), dict):
         visual_state["visualAssessment"] = dict(raw_vs["visualAssessment"])
+    if warnings_list:
+        receipt["warnings"] = warnings_list
     gate = dict(
         passed=summary["gatePassed"],
         required=summary["gateRequired"],
@@ -397,6 +428,7 @@ def finish(
         visualState=visual_state,
         verifiedOperations=[op["id"] for op in writes if op["state"] == "verified"],
         unresolvedFailures=[f.get("target") or f.get("tool") for f in failures_list],
+        warnings=[w.get("target") or w.get("tool") for w in warnings_list],
         recoveredFailureCount=len(recovered_list),
         recoveredFailures=recovered_list,
         goalCoverage=summary["goalCoverage"],

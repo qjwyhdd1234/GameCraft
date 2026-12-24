@@ -591,13 +591,37 @@ async def undo(agent, project, session, token, *, operation_id=_UNSET, scope=_UN
                     op["id"],
                     "unknown" if res.get("status") == "unknown" or res.get("mutated") else op["state"],
                 )
+                remaining_ops = [
+                    row_op
+                    for row_op in j.writes(token)
+                    if row_op["state"] in ("verified", "partial")
+                    and json.loads(row_op["result"] or "{}").get("undoToken")
+                ]
+                remaining_ids = [row_op["id"] for row_op in remaining_ops]
+                if undone:
+                    if hasattr(j, "record_partial_undo"):
+                        j.record_partial_undo(token, undone_ids=set(undone), remaining_ids=remaining_ids)
+                    if hasattr(j, "mark_task_undone"):
+                        j.mark_task_undone(session, project, token, call_ids=set(undone))
+                err_text = res.get("summary") or "撤销未确认"
+                failed_target = item.get("target") or op["tool"]
                 return dict(
                     ok=False,
-                    error=res.get("summary") or "撤销未确认",
+                    error=err_text,
+                    summary=(
+                        f"已撤回 {len(undone)} 项改动，但撤回「{failed_target}」时遇到冲突并已保留现场：{err_text}"
+                        if undone
+                        else err_text
+                    ),
                     scope=effective_scope,
                     operationId=target_op_id,
+                    failedOperationId=op["id"],
+                    failedTarget=failed_target,
                     undone=undone,
                     undoneOperationIds=list(undone),
+                    remainingOperationIds=remaining_ids,
+                    partialUndo=bool(undone and remaining_ids),
+                    remainingCount=len(remaining_ids),
                 )
             j.mark(op["id"], "undone")
             undone.append(op["id"])

@@ -107,9 +107,27 @@ def _visual_state(ctx: dict) -> dict:
     return vs
 
 
+_INTERNAL_RESULT_FIELDS = frozenset({"undoToken", "before", "after", "_visualAttachment"})
+
+
+def _strip_internal_fields(obj):
+    if isinstance(obj, dict):
+        out = {}
+        for k, v in obj.items():
+            if k in _INTERNAL_RESULT_FIELDS:
+                continue
+            out[k] = _strip_internal_fields(v)
+        if "undoToken" in obj and "undoable" not in out:
+            out["undoable"] = bool(obj.get("undoToken"))
+        return out
+    if isinstance(obj, list):
+        return [_strip_internal_fields(item) for item in obj]
+    return obj
+
+
 def summarize(r):
-    result = {k: v for k, v in r.items() if k not in ("undoToken", "before", "after", "_visualAttachment")}
-    if isinstance(result.get("data"), dict) and "base64" in result["data"]:
+    result = _strip_internal_fields(r) if isinstance(r, dict) else r
+    if isinstance(result, dict) and isinstance(result.get("data"), dict) and "base64" in result["data"]:
         data_copy = dict(result["data"])
         data_copy.pop("base64", None)
         data_copy["base64OmittedFromText"] = True
@@ -163,19 +181,32 @@ def _merge_goals(existing, incoming):
     return merged
 
 
+_MAX_PROMPT_COMPLETED_OPS = 20
+
+
 def _task_prompt_view(task):
     if not isinstance(task, dict):
         return None
-    return {
-        "id": task.get("id"),
-        "status": task.get("status"),
-        "title": task.get("title"),
-        "goals": task.get("goals") or [],
-        "completedOps": task.get("completedOps") or [],
-        "failedOps": task.get("failedOps") or [],
-        "openQuestion": task.get("openQuestion") or "",
-        "version": task.get("version"),
-    }
+    raw_completed = task.get("completedOps") or []
+    completed_count = len(raw_completed)
+    truncated_completed = completed_count > _MAX_PROMPT_COMPLETED_OPS
+    shown_completed = raw_completed[-_MAX_PROMPT_COMPLETED_OPS:] if truncated_completed else raw_completed
+    out = _strip_internal_fields(
+        {
+            "id": task.get("id"),
+            "status": task.get("status"),
+            "title": task.get("title"),
+            "goals": task.get("goals") or [],
+            "completedOps": shown_completed,
+            "completedCount": completed_count,
+            "failedOps": task.get("failedOps") or [],
+            "openQuestion": task.get("openQuestion") or "",
+            "version": task.get("version"),
+        }
+    )
+    if truncated_completed:
+        out["completedOpsTruncated"] = True
+    return out
 
 
 def _is_explicit_cancel(notes):
@@ -1302,6 +1333,26 @@ async def run(agent, req):
         timingBreakdown=timing_breakdown,
         promptProfile=prompt_profile,
     )
+    effective_unresolved_failures = list(unresolved_failures)
+    if (
+        task_id
+        and isinstance(active_task, dict)
+        and (verified_writes or outcome == "completed" or exit_kind == "final")
+    ):
+        seen_fail_calls = {
+            str(f.get("callId") or "")
+            for f in effective_unresolved_failures
+            if isinstance(f, dict) and f.get("callId")
+        }
+        for pf in active_task.get("failedOps") or []:
+            if not isinstance(pf, dict) or pf.get("effect") == "read":
+                continue
+            pf_cid = str(pf.get("callId") or "")
+            if pf_cid and pf_cid in seen_fail_calls:
+                continue
+            if pf_cid:
+                seen_fail_calls.add(pf_cid)
+            effective_unresolved_failures.append(pf)
     result = delivery.finish(
         agent,
         ctx,
@@ -1315,7 +1366,7 @@ async def run(agent, req):
         goals=turn_goals,
         verified_writes=verified_writes,
         prior_verified_writes=prior_verified,
-        unresolved_failures=unresolved_failures,
+        unresolved_failures=effective_unresolved_failures,
         recovered_failures=recovered_failures,
         error_reason=error_reason,
         pending_approval=pending_approval,

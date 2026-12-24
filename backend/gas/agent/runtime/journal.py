@@ -596,6 +596,10 @@ class Journal:
                 set(data.get("undoneOperationIds") or []) | set(undone_ids)
             )
             data["undoable"] = bool(remaining_ids)
+            if isinstance(data.get("workflow"), dict):
+                data["workflow"]["undoable"] = bool(remaining_ids)
+                if isinstance(data["workflow"].get("operationReceipt"), dict):
+                    _patch_receipt_obj(data["workflow"]["operationReceipt"])
             if isinstance(data.get("operationReceipt"), dict):
                 _patch_receipt_obj(data["operationReceipt"])
             if isinstance(data.get("receipts"), list):
@@ -614,6 +618,10 @@ class Journal:
                     set(meta.get("undoneOperationIds") or []) | set(undone_ids)
                 )
                 meta["undoable"] = bool(remaining_ids)
+                if isinstance(meta.get("workflow"), dict):
+                    meta["workflow"]["undoable"] = bool(remaining_ids)
+                    if isinstance(meta["workflow"].get("operationReceipt"), dict):
+                        _patch_receipt_obj(meta["workflow"]["operationReceipt"])
                 if isinstance(meta.get("operationReceipt"), dict):
                     _patch_receipt_obj(meta["operationReceipt"])
                 if isinstance(meta.get("receipts"), list):

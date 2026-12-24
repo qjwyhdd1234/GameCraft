@@ -30,10 +30,24 @@ SCHEMAS: dict[str, str] = {
 }
 
 
+_INTERNAL_TASK_FIELDS = frozenset({"undoToken", "before", "after", "_visualAttachment"})
+
+
+def _sanitize_task_payload(obj: Any) -> Any:
+    if isinstance(obj, dict):
+        out = {k: _sanitize_task_payload(v) for k, v in obj.items() if k not in _INTERNAL_TASK_FIELDS}
+        if "undoToken" in obj and "undoable" not in out:
+            out["undoable"] = bool(obj.get("undoToken"))
+        return out
+    if isinstance(obj, list):
+        return [_sanitize_task_payload(item) for item in obj]
+    return obj
+
+
 def _ok(summary: str, task: dict[str, Any] | None, action: str, *, extra: dict[str, Any] | None = None) -> dict[str, Any]:
-    data: dict[str, Any] = {"task": task, "action": action}
+    data: dict[str, Any] = {"task": _sanitize_task_payload(task), "action": action}
     if extra:
-        data.update(extra)
+        data.update(_sanitize_task_payload(extra))
     return {
         "ok": True,
         "verified": True,

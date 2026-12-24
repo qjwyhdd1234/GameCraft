@@ -2219,30 +2219,66 @@ export default function App() {
           scope: reqScope,
           ...(reqOpId ? { operationId: reqOpId } : {}),
         });
-        if (result.ok !== true) {
-          showToast(result.error || result.summary || "撤回未确认，请核对现场");
-          return;
-        }
-        const isPartial = Boolean(result.partialUndo && (result.remainingCount ?? 0) > 0);
-        const undoneIds = new Set<string>(result.undoneOperationIds || result.undone || (reqOpId ? [reqOpId] : []));
+        const undoneIds = new Set<string>(
+          result.undoneOperationIds || result.undone || (result.ok === true && reqOpId ? [reqOpId] : [])
+        );
+        const remainingCount = result.remainingCount ?? result.remainingOperationIds?.length ?? 0;
         const patchReceiptPartial = (r: OperationReceipt): OperationReceipt => {
           const nextRecoveries = (r.recoveries || []).map(item =>
             item.kind === "undo" && item.operationId && undoneIds.has(item.operationId)
               ? { ...item, undoable: false, undone: true }
               : item
           );
+          const stillUndoable = remainingCount > 0;
           return {
             ...r,
-            undoable: true,
-            undoToken,
-            undoKind: "runtime",
-            partialUndo: true,
-            remainingCount: result.remainingCount,
+            undoable: stillUndoable,
+            undoToken: stillUndoable ? undoToken : null,
+            undoKind: stillUndoable ? "runtime" : "none",
+            partialUndo: stillUndoable,
+            remainingCount,
             undoneOperationIds: Array.from(new Set([...(r.undoneOperationIds || []), ...undoneIds])),
             recoveries: nextRecoveries,
-            hostSummary: result.summary || r.hostSummary,
+            hostSummary: result.summary || result.error || r.hostSummary,
           };
         };
+        if (result.ok !== true) {
+          if (undoneIds.size > 0) {
+            setLiveIntentResolution(prev =>
+              prev?.operationReceipt?.undoToken === undoToken
+                ? { ...prev, operationReceipt: patchReceiptPartial(prev.operationReceipt) }
+                : prev
+            );
+            setVoiceIntentResolution(prev =>
+              prev?.operationReceipt?.undoToken === undoToken
+                ? { ...prev, operationReceipt: patchReceiptPartial(prev.operationReceipt) }
+                : prev
+            );
+            if (sessionId === activeSessionIdRef.current && projectId === activeProjectIdRef.current) {
+              refreshWorkspaceAfterRestore();
+              setMessages(prev => prev.map(m => {
+                if (m.meta?.operationReceipt?.undoToken !== undoToken) return m;
+                return {
+                  ...m,
+                  meta: {
+                    ...m.meta,
+                    workflow: m.meta.workflow
+                      ? {
+                          ...m.meta.workflow,
+                          undoable: remainingCount > 0,
+                          hostSummary: result.summary || result.error || m.meta.workflow.hostSummary,
+                        }
+                      : m.meta.workflow,
+                    operationReceipt: patchReceiptPartial(m.meta.operationReceipt),
+                  },
+                };
+              }));
+            }
+          }
+          showToast(result.summary || result.error || "撤回未确认，请核对现场");
+          return;
+        }
+        const isPartial = Boolean(result.partialUndo && remainingCount > 0);
         if (isPartial) {
           setLiveIntentResolution(prev =>
             prev?.operationReceipt?.undoToken === undoToken
