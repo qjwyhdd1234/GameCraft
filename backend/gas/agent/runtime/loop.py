@@ -242,7 +242,7 @@ def _compact_prompt_payload(base: dict) -> tuple[dict, dict]:
             continue
         if k in ("localHighlight", "pendingUserCorrection") and v is None:
             continue
-        if k in ("previewOnly", "readOnly") and not v:
+        if k in ("previewOnly",) and not v:
             continue
         if k == "editor" and not v:
             continue
@@ -327,11 +327,18 @@ def _verified_write_targets(op_target: str, data: dict | None) -> set[str]:
     if t0:
         out.add(t0)
     if isinstance(data, dict):
-        for key in ("modelRootId", "modelRootPath", "modelId", "targetId", "targetRef", "studioPath", "path"):
+        is_model_transform = bool(data.get("modelTransformed")) or data.get("action") in (
+            "model_transform",
+            "model_transform_restore",
+        )
+        scalar_keys = ["modelId", "targetId", "targetRef", "studioPath", "path"]
+        if is_model_transform:
+            scalar_keys.extend(["modelRootId", "modelRootPath"])
+        for key in scalar_keys:
             val = data.get(key)
             if isinstance(val, str) and val.strip():
                 out.add(normalize_target(val))
-        for list_key in ("changedPaths", "rootPaths", "changedIds"):
+        for list_key in ("changedPaths", "changedIds"):
             vals = data.get(list_key)
             if isinstance(vals, list):
                 for item in vals:

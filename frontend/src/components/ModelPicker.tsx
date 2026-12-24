@@ -48,10 +48,26 @@ export const ModelPicker: React.FC<Props> = ({
 
   const activeDisplay = useMemo(() => {
     const grp = groups.find((g) => g.provider === provider);
-    const item = grp?.models.find((m) => m.id === model) || grp?.models[0];
+    const exact = model ? grp?.models.find((m) => m.id === model) : undefined;
+    if (exact) {
+      return {
+        label: exact.label,
+        badge: grp?.badge || "AI",
+        unmatched: false,
+      };
+    }
+    if (model) {
+      return {
+        label: `${model}（目录未匹配）`,
+        badge: grp?.badge || "AI",
+        unmatched: true,
+      };
+    }
+    const fallback = grp?.models[0];
     return {
-      label: item?.label || model || provider,
+      label: fallback?.label || provider,
       badge: grp?.badge || "AI",
+      unmatched: false,
     };
   }, [groups, provider, model]);
 

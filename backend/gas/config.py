@@ -344,7 +344,7 @@ def default_config(registry: dict[str, Any] | None = None) -> dict[str, Any]:
         "engine": {
             # "cli_agy" | "cli_codex" | "gemini_api" | "openai_compat" | "custom:<id>"
             "provider": "cli_agy",
-            "model": "gemini-4-neon-high",
+            "model": "gemini-helium-high",
             "effort": "high",
             "geminiApiKeys": [],
             "geminiModel": "gemini-2.5-pro",

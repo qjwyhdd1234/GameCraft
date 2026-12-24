@@ -472,8 +472,8 @@ class Batch30RecoveryTests(unittest.TestCase):
         ]
         goals = [{"id": "g1", "target": "ServerScriptService/GateCheck", "effect": "modify"}]
         read_fails = [
-            {"tool": "scene.overview", "target": "StarterPlayer", "effect": "read", "summary": "root not found"},
-            {"tool": "scene.overview", "target": "ServerScriptService", "effect": "read", "summary": "root not found"},
+            {"tool": "scene.overview", "target": "StarterPlayer", "effect": "read", "exploratory": True, "summary": "root not found"},
+            {"tool": "scene.overview", "target": "ServerScriptService", "effect": "read", "exploratory": True, "summary": "root not found"},
         ]
         s_ok = _delivery.summarize_turn(
             exit_kind="finish",
@@ -489,6 +489,31 @@ class Batch30RecoveryTests(unittest.TestCase):
         self.assertTrue(s_ok["undoable"])
         self.assertEqual(len(s_ok["warnings"]), 2)
         self.assertEqual(s_ok["blockingFailures"], [])
+
+        # Required verification read failure (not marked optional/exploratory) MUST keep status=partial
+        req_miss = [{"tool": "playtest.output", "target": "Studio", "effect": "read", "summary": "Output unavailable"}]
+        s_req_with_goal = _delivery.summarize_turn(
+            exit_kind="finish",
+            reply="已修改脚本。",
+            outcome="completed",
+            verified_writes=[writes[0]],
+            unresolved_failures=req_miss,
+            goals=goals,
+        )
+        self.assertEqual(s_req_with_goal["status"], "partial")
+        self.assertFalse(s_req_with_goal["ok"])
+        self.assertEqual(len(s_req_with_goal["blockingFailures"]), 1)
+
+        s_req_no_goal = _delivery.summarize_turn(
+            exit_kind="finish",
+            reply="已修改脚本。",
+            outcome="completed",
+            verified_writes=[writes[0]],
+            unresolved_failures=req_miss,
+            goals=[],
+        )
+        self.assertEqual(s_req_no_goal["status"], "partial")
+        self.assertFalse(s_req_no_goal["ok"])
 
         # Write failure still forces partial
         s_fail = _delivery.summarize_turn(
@@ -509,7 +534,7 @@ class Batch30RecoveryTests(unittest.TestCase):
         from gas.agent.runtime import delivery as _delivery
 
         read_fails = [
-            {"tool": "scene.overview", "target": "OptionalFolder", "effect": "read", "summary": "Overview root not found"},
+            {"tool": "scene.overview", "target": "OptionalFolder", "effect": "read", "exploratory": True, "summary": "Overview root not found"},
         ]
         # Read-only turn with unresolved read failure stays blocked (preserves P1-02 contract)
         s_blk = _delivery.summarize_turn(
@@ -524,7 +549,7 @@ class Batch30RecoveryTests(unittest.TestCase):
         self.assertFalse(s_blk["ok"])
         self.assertEqual(len(s_blk["blockingFailures"]), 1)
 
-        # Unlisted goals with verified writes downgrade exploratory read misses to warnings
+        # Unlisted goals with verified writes downgrade explicitly exploratory read misses to warnings
         s_unlisted = _delivery.summarize_turn(
             exit_kind="finish",
             reply="已修复脚本并完成试玩验证。",
@@ -539,6 +564,30 @@ class Batch30RecoveryTests(unittest.TestCase):
         self.assertTrue(s_unlisted["ok"])
         self.assertEqual(len(s_unlisted["warnings"]), 1)
         self.assertEqual(s_unlisted["blockingFailures"], [])
+
+    def test_r21_target_aliases_exclude_unmodified_selected_roots(self):
+        from gas.agent.runtime import delivery as _delivery
+
+        data = {
+            "changedIds": ["a"],
+            "changedPaths": ["Workspace.A"],
+            "rootPaths": ["Workspace.A", "Workspace.B"],
+            "parts": [{"id": "a", "path": "Workspace.A"}, {"id": "b", "path": "Workspace.B"}],
+        }
+        aliases = sorted(loop._verified_write_targets("a", data))
+        writes = [{"tool": "scene.patch", "target": "a", "effect": "patch", "targetAliases": aliases}]
+        r_a = _delivery.summarize_turn(
+            exit_kind="finish", outcome="completed", reply="done", verified_writes=writes,
+            goals=[{"target": "Workspace.A", "effect": "modify"}],
+        )
+        r_b = _delivery.summarize_turn(
+            exit_kind="finish", outcome="completed", reply="done", verified_writes=writes,
+            goals=[{"target": "Workspace.B", "effect": "modify"}],
+        )
+        self.assertEqual(r_a["status"], "completed")
+        self.assertEqual(r_a["goalCoverage"], "satisfied")
+        self.assertEqual(r_b["status"], "partial")
+        self.assertEqual(r_b["goalCoverage"], "incomplete")
 
     def test_r2_goal_coverage_matches_path_aliases_and_patch_modify_equivalence(self):
         from gas.agent.runtime import delivery as _delivery

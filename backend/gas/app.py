@@ -1069,6 +1069,25 @@ def create_app(
     @app.get("/api/health")
     async def health():
         degraded = bool(getattr(app.state, "degraded_mode", False))
+        build_meta: dict[str, Any] = {}
+        try:
+            _candidates = [Path(__file__).resolve().parents[2] / "build_info.json"]
+            _meipass = getattr(sys, "_MEIPASS", None)
+            if _meipass:
+                _candidates.insert(0, Path(_meipass) / "build_info.json")
+            for _bp in _candidates:
+                if _bp.is_file():
+                    build_meta = json.loads(_bp.read_text(encoding="utf-8"))
+                    break
+        except Exception:
+            build_meta = {}
+        try:
+            _exe_stat = os.stat(sys.executable)
+            _exe_inode = int(_exe_stat.st_ino)
+            _exe_size = int(_exe_stat.st_size)
+        except Exception:
+            _exe_inode = None
+            _exe_size = None
         return {
             "ok": not degraded,
             "apiReady": True,
@@ -1076,6 +1095,13 @@ def create_app(
             "version": __version__,
             "degradedMode": degraded,
             "orchestratorError": getattr(app.state, "orchestrator_error", None),
+            "pid": os.getpid(),
+            "executable": sys.executable,
+            "executableInode": _exe_inode,
+            "executableSize": _exe_size,
+            "buildSha": build_meta.get("gitSha") or "",
+            "buildDirty": build_meta.get("gitDirty"),
+            "buildTime": build_meta.get("buildTime") or "",
             **_version_mismatch_info(),
         }
 
@@ -1466,7 +1492,7 @@ def create_app(
             agy_models = []
         if not agy_models:
             agy_models = [
-                {"id": "gemini-4-neon-high", "label": "Gemini 4 Neon (High)"},
+                {"id": "gemini-helium-high", "label": "Gemini Helium (High)"},
                 {"id": "gemini-4-carbon-high", "label": "Gemini 4 Carbon (High)"},
                 {"id": "claude-opus-5-5-high", "label": "Claude Opus 5.5 (High)"},
                 {"id": "claude-sonnet-5-5-high", "label": "Claude Sonnet 5.5 (High)"},

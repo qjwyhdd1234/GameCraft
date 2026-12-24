@@ -1598,6 +1598,9 @@ class _Scene:
             data["rootPaths"] = root_paths
             if action in ("model_transform", "model_transform_restore") and len(root_paths) == 1:
                 data["modelRootPath"] = root_paths[0]
+        if action in ("model_transform", "model_transform_restore"):
+            data["action"] = action
+            data["modelTransformed"] = True
         if plan.get("targetRef"):
             data["targetRef"] = plan["targetRef"]
             data["targetId"] = plan.get("targetId")

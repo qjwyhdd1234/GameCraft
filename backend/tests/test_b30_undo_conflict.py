@@ -185,6 +185,98 @@ class Batch30UndoConflictTests(unittest.TestCase):
         self.assertFalse(out["saved_response"]["operationReceipt"]["undoable"])
         self.assertEqual(out["saved_response"]["operationReceipt"]["status"], "undone")
 
+    def test_a1_03_exception_after_first_undo_persists_partial_receipt(self):
+        from unittest.mock import patch
+        from gas.agent.runtime import project as _project
+
+        async def _go():
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td).resolve()
+                proj_dir = root / "proj"
+                data_dir = root / "data"
+                proj_dir.mkdir(parents=True, exist_ok=True)
+                data_dir.mkdir(parents=True, exist_ok=True)
+
+                db = StudioDB(data_dir / "gamecraft.db")
+                journal = Journal(db)
+                cfg = _b29._FakeConfigStore("proj_1", proj_dir)
+                sess = db.create_session("proj_1", "undo-exc", "test_mock")
+                sid = sess["id"]
+
+                agent = SimpleNamespace(
+                    db=db,
+                    journal=journal,
+                    config_store=cfg,
+                    rules_store=_b29._FakeRulesStore(),
+                    policy_store=_b29._FakePolicyStore(),
+                    steer_broker=_b29._FakeSteerBroker(),
+                    studio_bridge=None,
+                    write_lock=asyncio.Lock(),
+                    running={},
+                    viewport_stream=None,
+                    control_plane=None,
+                    usage_ledger=SimpleNamespace(record_turn=lambda *a, **kw: None),
+                )
+
+                client = _b29._SequenceClient(
+                    [
+                        {"kind": "call", "tool": "project.create", "args": {"path": "a.lua", "content": "return 1\n"}},
+                        {"kind": "call", "tool": "project.create", "args": {"path": "b.lua", "content": "return 2\n"}},
+                        {"kind": "finish", "message": "已创建 a.lua 和 b.lua。", "outcome": "completed"},
+                    ]
+                )
+                orig_resolve = loop.intake.resolve
+
+                def _fake_resolve(ag, req):
+                    return {
+                        "sessionId": sid, "projectId": "proj_1", "requestId": "req_undo_exc_1",
+                        "mode": "agent", "origin": "chat", "worker": False, "previewOnly": False,
+                        "allowStudio": False, "root": proj_dir, "dataDir": data_dir,
+                        "selection": [], "selectionDetails": [], "focusedPartPaths": [],
+                        "modelContext": {}, "activeTask": agent.journal.get_active_task(sid, "proj_1"),
+                        "instruction": req["user_text"], "context_ok": lambda: True,
+                    }, client
+
+                loop.intake.resolve = _fake_resolve
+                try:
+                    res = await loop.run(
+                        agent,
+                        {"session_id": sid, "project_id": "proj_1", "user_text": "创建 a.lua 和 b.lua", "mode": "agent"},
+                    )
+                finally:
+                    loop.intake.resolve = orig_resolve
+
+                rid = res["runId"]
+                file_a, file_b = proj_dir / "a.lua", proj_dir / "b.lua"
+                file_a.write_text("return 9\n", encoding="utf-8")
+                ops_before = {json.loads(op["result"] or "{}").get("target"): op["id"] for op in journal.writes(rid)}
+                op_a, op_b = ops_before["a.lua"], ops_before["b.lua"]
+
+                orig_invoke = _project.invoke
+
+                async def _boom_on_second(ag, name, args, ctx):
+                    if name == "project.undo" and not file_b.exists():
+                        raise RuntimeError("injected exception after first undo")
+                    return await orig_invoke(ag, name, args, ctx)
+
+                with patch.object(_project, "invoke", _boom_on_second):
+                    with self.assertRaisesRegex(RuntimeError, "injected exception after first undo"):
+                        await transactions.undo(agent, "proj_1", sid, rid, scope="turn")
+
+                reopened = Journal(StudioDB(data_dir / "gamecraft.db"))
+                states = {op["id"]: op["state"] for op in reopened.writes(rid)}
+                self.assertFalse(file_b.exists())
+                self.assertEqual(file_a.read_text(encoding="utf-8"), "return 9\n")
+                self.assertEqual(states[op_b], "undone")
+                self.assertEqual(states[op_a], "unknown")
+
+                saved = json.loads(reopened.lookup(sid, "proj_1", rid)["response"])["operationReceipt"]
+                by_id = {i["operationId"]: i for i in saved.get("recoveries", [])}
+                self.assertTrue(by_id[op_b]["undone"])
+                self.assertFalse(by_id[op_b]["undoable"])
+
+        asyncio.run(_go())
+
 
 if __name__ == "__main__":
     unittest.main()

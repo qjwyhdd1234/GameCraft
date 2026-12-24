@@ -130,6 +130,20 @@ ADD_DATA_ARGS=(
 if [[ -f "$ROOT_DIR/version.json" ]]; then
   ADD_DATA_ARGS+=(--add-data "$ROOT_DIR/version.json:.")
 fi
+GIT_SHA="$(git -C "$ROOT_DIR" rev-parse HEAD 2>/dev/null || echo 'unknown')"
+GIT_DIRTY="$(git -C "$ROOT_DIR" status --porcelain -uno 2>/dev/null | wc -l | tr -d ' ')"
+BUILD_TIME="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+mkdir -p "$ROOT_DIR/build"
+"$VENV_PY" -c "
+import json, pathlib, sys
+p = pathlib.Path(sys.argv[1]) / 'build' / 'build_info.json'
+p.write_text(json.dumps({
+    'gitSha': sys.argv[2],
+    'gitDirty': int(sys.argv[3]) > 0,
+    'buildTime': sys.argv[4],
+}, ensure_ascii=False, indent=2), encoding='utf-8')
+" "$ROOT_DIR" "$GIT_SHA" "$GIT_DIRTY" "$BUILD_TIME"
+ADD_DATA_ARGS+=(--add-data "$ROOT_DIR/build/build_info.json:.")
 if [[ -f "$ROOT_DIR/evolution/agent_runtime_policy.json" ]]; then
   ADD_DATA_ARGS+=(--add-data "$ROOT_DIR/evolution/agent_runtime_policy.json:evolution")
 fi

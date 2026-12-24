@@ -573,7 +573,9 @@ class CoreArchitectureAcceptanceTests(unittest.IsolatedAsyncioTestCase):
             session_id=self.sid, user_text="看看这个选区", mode="agent", allow_studio=False, pick_ids=[pick["id"]], request_id="n14"
         )
         self.assertEqual(res["status"], "answered")
-        self.assertGreater(len(self.prompts[0][0]["history"]), 8)
+        self.assertEqual([m["text"] for m in self.prompts[0][0]["history"]], [f"历史消息-{i}" for i in range(6, 12)])
+        self.assertEqual(self.prompts[0][0]["user"], "看看这个选区")
+        self.assertEqual([m["content"] for m in self.db.list_messages(self.sid, limit=32) if m["content"].startswith("历史消息-")], [f"历史消息-{i}" for i in range(12)])
         self.assertEqual(len(self.prompts[0][1]), 1)
 
         img.unlink()

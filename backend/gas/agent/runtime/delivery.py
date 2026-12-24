@@ -134,8 +134,19 @@ def summarize_turn(
         goal_coverage = "satisfied" if all_matched else "incomplete"
 
     ek = str(exit_kind or "").strip()
+
+    def _is_optional_exploratory_read(f: dict) -> bool:
+        return (
+            f.get("effect") == "read"
+            and (
+                f.get("optional") is True
+                or f.get("exploratory") is True
+                or f.get("superseded") is True
+            )
+        )
+
     exploratory_read_failures = (
-        [f for f in failures if f.get("effect") == "read"]
+        [f for f in failures if _is_optional_exploratory_read(f)]
         if (
             changed
             and not unknown
@@ -146,7 +157,7 @@ def summarize_turn(
         else []
     )
     blocking_failures = (
-        [f for f in failures if f.get("effect") != "read"]
+        [f for f in failures if not _is_optional_exploratory_read(f)]
         if exploratory_read_failures
         else list(failures)
     )
