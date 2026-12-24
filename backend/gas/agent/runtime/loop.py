@@ -14,6 +14,7 @@ from .contracts import (
     infer_operation_effect,
     infer_operation_target,
     infer_read_query_key,
+    infer_write_intent_digest,
     normalize_target,
     uid,
 )
@@ -269,7 +270,7 @@ def _clear_resolved_read_failures(
     query_key: str = "",
 ) -> list[dict]:
     """Clear prior read failures only when the same read query identity (or exact non-empty target) succeeds."""
-    tgt_key = normalize_target(op_target).lower()
+    tgt_key = normalize_target(op_target)
     q_key = str(query_key or "").strip()
     kept: list[dict] = []
     for f in unresolved_failures:
@@ -282,11 +283,67 @@ def _clear_resolved_read_failures(
                 continue
             kept.append(f)
             continue
-        f_tgt = normalize_target(f.get("target", "")).lower()
+        f_tgt = normalize_target(f.get("target", ""))
         if f.get("tool") == tool_name and tgt_key and f_tgt and f_tgt == tgt_key:
             continue
         kept.append(f)
     return kept
+
+
+def _verified_write_targets(op_target: str, data: dict | None) -> set[str]:
+    out: set[str] = set()
+    t0 = normalize_target(op_target)
+    if t0:
+        out.add(t0)
+    if isinstance(data, dict):
+        for key in ("modelRootId", "modelId", "targetId", "targetRef", "studioPath", "path"):
+            val = data.get(key)
+            if isinstance(val, str) and val.strip():
+                out.add(normalize_target(val))
+    return out
+
+
+def _reconcile_recovered_write_failures(
+    unresolved_failures: list[dict],
+    *,
+    tool_name: str,
+    op_target: str,
+    data: dict | None,
+    write_intent_digest: str,
+    project_id: str,
+    studio_id: str,
+    call_id: str,
+    write_ok: bool,
+    write_mutated: bool,
+    write_verified: bool,
+) -> tuple[list[dict], list[dict]]:
+    """Move a prior write failure to recovered_failures only when all 6 verifiable retry conditions hold."""
+    if not (write_ok and write_mutated and write_verified):
+        return list(unresolved_failures), []
+    verified_targets = _verified_write_targets(op_target, data)
+    intent = str(write_intent_digest or "").strip()
+    pid = str(project_id or "").strip()
+    sid = str(studio_id or "").strip()
+    kept: list[dict] = []
+    recovered: list[dict] = []
+    for f in unresolved_failures:
+        if f.get("effect") == "read":
+            kept.append(f)
+            continue
+        f_tgt = normalize_target(f.get("target", ""))
+        f_intent = str(f.get("writeIntentDigest") or "").strip()
+        f_pid = str(f.get("projectId") or "").strip()
+        f_sid = str(f.get("studioId") or "").strip()
+        same_project = (f_pid == pid) if (f_pid or pid) else True
+        same_studio = (f_sid == sid) if (f_sid or sid) else True
+        same_target = bool(f_tgt) and (f_tgt in verified_targets)
+        same_tool_and_intent = (f.get("tool") == tool_name) and bool(intent) and (f_intent == intent)
+        provably_unmutated = (f.get("mutated") is False) and (f.get("status") in ("rejected", "conflict", "stale_target"))
+        if same_project and same_studio and same_target and same_tool_and_intent and provably_unmutated:
+            recovered.append({**f, "recoveredByCallId": call_id, "recoveredTarget": op_target})
+        else:
+            kept.append(f)
+    return kept, recovered
 
 
 async def decide(client, prompt, acc, ctx, agent):
@@ -451,7 +508,7 @@ async def run(agent, req):
     accepted_at_ms = int(time.time() * 1000)
     ctx["timing"] = {}
     events, results, edits = [], [], []
-    verified_writes, unresolved_failures = [], []
+    verified_writes, unresolved_failures, recovered_failures = [], [], []
     model_total_sec = 0.0
     tool_total_sec = 0.0
     prompt_steps = 0
@@ -935,6 +992,7 @@ async def run(agent, req):
                     )
                 break
             op_qkey = infer_read_query_key(d.tool, d.args, ctx, r) if op_effect == "read" else ""
+            op_write_intent = infer_write_intent_digest(d.tool, d.args) if op_effect != "read" else ""
             if r.get("ok") is True and r.get("verified") is True and op_effect == "read":
                 unresolved_failures = _clear_resolved_read_failures(
                     unresolved_failures, d.tool, op_target, query_key=op_qkey
@@ -959,13 +1017,21 @@ async def run(agent, req):
                     runId=rid,
                 )
                 verified_writes.append(op_entry)
-                tgt_key = normalize_target(op_target).lower()
-                if tgt_key:
-                    unresolved_failures = [
-                        f
-                        for f in unresolved_failures
-                        if normalize_target(f.get("target", "")).lower() != tgt_key
-                    ]
+                unresolved_failures, newly_recovered = _reconcile_recovered_write_failures(
+                    unresolved_failures,
+                    tool_name=d.tool,
+                    op_target=op_target,
+                    data=data,
+                    write_intent_digest=op_write_intent,
+                    project_id=pid,
+                    studio_id=str(ctx.get("studioId") or ""),
+                    call_id=str(ctx.get("callId") or ""),
+                    write_ok=bool(r.get("ok")),
+                    write_mutated=bool(r.get("mutated")),
+                    write_verified=bool(r.get("verified")),
+                )
+                if newly_recovered:
+                    recovered_failures.extend(newly_recovered)
                 if ensure_task("active") and hasattr(agent.journal, "record_task_progress"):
                     active_task = agent.journal.record_task_progress(
                         task_id,
@@ -990,7 +1056,12 @@ async def run(agent, req):
                     tool=d.tool,
                     target=op_target,
                     queryKey=op_qkey,
+                    writeIntentDigest=op_write_intent,
                     effect=op_effect,
+                    status=str(r.get("status") or "rejected"),
+                    mutated=bool(r.get("mutated", False)),
+                    projectId=pid,
+                    studioId=str(ctx.get("studioId") or ""),
                     summary=summary,
                     reason=summary,
                     callId=ctx.get("callId"),
@@ -999,8 +1070,8 @@ async def run(agent, req):
                 if not any(
                     f.get("tool") == fail_entry["tool"]
                     and str(f.get("queryKey") or "") == fail_entry["queryKey"]
-                    and normalize_target(f.get("target", "")).lower()
-                    == normalize_target(fail_entry["target"]).lower()
+                    and normalize_target(f.get("target", ""))
+                    == normalize_target(fail_entry["target"])
                     and f.get("summary") == fail_entry["summary"]
                     for f in unresolved_failures
                 ):
@@ -1179,6 +1250,7 @@ async def run(agent, req):
         verified_writes=verified_writes,
         prior_verified_writes=prior_verified,
         unresolved_failures=unresolved_failures,
+        recovered_failures=recovered_failures,
         error_reason=error_reason,
         pending_approval=pending_approval,
         model_authored=(exit_kind in ("finish", "clarify", "propose", "final")),

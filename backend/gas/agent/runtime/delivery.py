@@ -26,7 +26,7 @@ def confirmed(name, summary, data, args):
     return summary
 
 
-def _build_host_summary(writes, failures, host_receipts):
+def _build_host_summary(writes, failures, host_receipts, recovered_failures=None):
     parts = []
     if writes:
         target_labels = []
@@ -57,6 +57,8 @@ def _build_host_summary(writes, failures, host_receipts):
                 fail_labels.append(tgt)
         if fail_labels:
             parts.append(f"未解决失败 {len(failures)} 项：{'、'.join(fail_labels)}。")
+    if recovered_failures:
+        parts.append(f"已自动恢复 {len(recovered_failures)} 次失败尝试。")
     return " ".join(p for p in parts if p).strip()
 
 
@@ -68,6 +70,7 @@ def summarize_turn(
     verified_writes: list[dict] | None = None,
     prior_verified_writes: list[dict] | None = None,
     unresolved_failures: list[dict] | None = None,
+    recovered_failures: list[dict] | None = None,
     goals: list[dict] | None = None,
     unknown: bool = False,
     has_partial_op: bool = False,
@@ -208,7 +211,7 @@ def summarize_turn(
     else:
         final_reply = clean_reply
 
-    host_summary = _build_host_summary(writes, failures, host_receipts or [])
+    host_summary = _build_host_summary(writes, failures, host_receipts or [], recovered_failures=recovered_failures)
     if ok:
         reason = ""
     elif error_reason:
@@ -258,6 +261,7 @@ def finish(
     verified_writes=None,
     prior_verified_writes=None,
     unresolved_failures=None,
+    recovered_failures=None,
     error_reason="",
     pending_approval=None,
     model_authored=None,
@@ -280,6 +284,7 @@ def finish(
                 )
     host_receipts = list(ctx.get("hostReceipts") or [])
     effective_ek = exit_kind or ctx.get("exitKind", "")
+    recovered_list = list(recovered_failures or [])
     summary = summarize_turn(
         exit_kind=effective_ek,
         reply=reply,
@@ -287,6 +292,7 @@ def finish(
         verified_writes=verified_writes,
         prior_verified_writes=prior_verified_writes,
         unresolved_failures=unresolved_failures,
+        recovered_failures=recovered_list,
         goals=goals,
         unknown=unknown,
         has_partial_op=partial,
@@ -342,6 +348,8 @@ def finish(
         pendingOperationId=approval_payload.get("id") if approval_payload else None,
         pendingApproval=approval_payload,
         hostSummary=host_summary,
+        recoveredFailureCount=len(recovered_list),
+        recoveredFailures=recovered_list,
         reason=summary["reason"],
         createdAt=datetime.now(timezone.utc).isoformat(),
     )
@@ -389,6 +397,8 @@ def finish(
         visualState=visual_state,
         verifiedOperations=[op["id"] for op in writes if op["state"] == "verified"],
         unresolvedFailures=[f.get("target") or f.get("tool") for f in failures_list],
+        recoveredFailureCount=len(recovered_list),
+        recoveredFailures=recovered_list,
         goalCoverage=summary["goalCoverage"],
         operationVerified=summary["operationVerified"],
         allGoalsVerified=summary["allGoalsVerified"],

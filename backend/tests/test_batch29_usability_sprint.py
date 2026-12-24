@@ -1037,6 +1037,240 @@ class Batch29UsabilitySprintTests(unittest.TestCase):
 
         asyncio.run(run())
 
+    # --- Batch 2.9.2 P1-01: Model Transform Contract & Verified Write-Retry Recovery ---
+    def test_b292_p1_01_model_transform_contract_and_verified_write_retry_recovery(self):
+        schema = scene.SCHEMAS["scene.patch"]
+        self.assertIn("NEVER pass modelRootId", schema)
+        self.assertIn("modelTransformTarget.patchArgs", schema)
+
+        # Negative tests on _reconcile_recovered_write_failures
+        intent_up2 = contracts.infer_write_intent_digest("scene.patch", {"modelTransform": {"deltaPosition": [0, 2, 0]}})
+        intent_up5 = contracts.infer_write_intent_digest("scene.patch", {"modelTransform": {"deltaPosition": [0, 5, 0]}})
+        self.assertEqual(
+            intent_up2,
+            contracts.infer_write_intent_digest("scene.patch", {"modelId": "mdl_1", "modelTransform": {"deltaPosition": [0, 2, 0]}}),
+        )
+        self.assertNotEqual(intent_up2, intent_up5)
+
+        base_fail = {
+            "tool": "scene.patch",
+            "target": "mdl_1",
+            "writeIntentDigest": intent_up2,
+            "effect": "modify",
+            "status": "rejected",
+            "mutated": False,
+            "projectId": "proj_1",
+            "studioId": "stu_scene",
+            "summary": "missing modelId",
+        }
+        # 1) Different target -> preserved
+        kept, rec = loop._reconcile_recovered_write_failures(
+            [base_fail],
+            tool_name="scene.patch",
+            op_target="mdl_other",
+            data={"modelRootId": "mdl_other"},
+            write_intent_digest=intent_up2,
+            project_id="proj_1",
+            studio_id="stu_scene",
+            call_id="c2",
+            write_ok=True,
+            write_mutated=True,
+            write_verified=True,
+        )
+        self.assertEqual(len(kept), 1)
+        self.assertEqual(rec, [])
+
+        # 2) Different modification parameters -> preserved
+        kept, rec = loop._reconcile_recovered_write_failures(
+            [base_fail],
+            tool_name="scene.patch",
+            op_target="mdl_1",
+            data={"modelRootId": "mdl_1"},
+            write_intent_digest=intent_up5,
+            project_id="proj_1",
+            studio_id="stu_scene",
+            call_id="c2",
+            write_ok=True,
+            write_mutated=True,
+            write_verified=True,
+        )
+        self.assertEqual(len(kept), 1)
+        self.assertEqual(rec, [])
+
+        # 3) Unconfirmed prior write (status="unknown") -> preserved
+        kept, rec = loop._reconcile_recovered_write_failures(
+            [{**base_fail, "status": "unknown"}],
+            tool_name="scene.patch",
+            op_target="mdl_1",
+            data={"modelRootId": "mdl_1"},
+            write_intent_digest=intent_up2,
+            project_id="proj_1",
+            studio_id="stu_scene",
+            call_id="c2",
+            write_ok=True,
+            write_mutated=True,
+            write_verified=True,
+        )
+        self.assertEqual(len(kept), 1)
+        self.assertEqual(rec, [])
+
+        # 4) Empty target -> never wildcarded
+        kept, rec = loop._reconcile_recovered_write_failures(
+            [{**base_fail, "target": ""}],
+            tool_name="scene.patch",
+            op_target="mdl_1",
+            data={"modelRootId": "mdl_1"},
+            write_intent_digest=intent_up2,
+            project_id="proj_1",
+            studio_id="stu_scene",
+            call_id="c2",
+            write_ok=True,
+            write_mutated=True,
+            write_verified=True,
+        )
+        self.assertEqual(len(kept), 1)
+        self.assertEqual(rec, [])
+
+        # End-to-end loop: inspect exposes modelTransformTarget; step 1 wrong modelId fails -> step 2 selection retry succeeds -> completed + undoable
+        async def run():
+            with tempfile.TemporaryDirectory() as td:
+                tmp = Path(td)
+                bridge = _SceneMockBridge()
+                orig_exec = bridge.execute_luau
+
+                async def _exec_reject_bad_model_id(script_txt, studio_id=None, timeout=25, datamodel_type="Edit"):
+                    start = script_txt.find("JSONDecode(")
+                    lb = script_txt.find("[", start)
+                    eq_end = script_txt.find("[", lb + 1)
+                    eq = script_txt[lb + 1 : eq_end]
+                    end_idx = script_txt.find(f"]{eq}]", eq_end + 1)
+                    payload = json.loads(script_txt[eq_end + 1 : end_idx])
+                    if payload.get("op") == "read" and (payload.get("scope") or {}).get("modelId") == "mdl_1":
+                        return {"ok": False, "request": payload["request"], "error": "未找到指定模型。"}
+                    return await orig_exec(script_txt, studio_id=studio_id, timeout=timeout, datamodel_type=datamodel_type)
+
+                bridge.execute_luau = _exec_reject_bad_model_id
+                agent, sid, data_dir, proj_dir = self._make_agent(tmp, bridge)
+                bound = await scene.bind(bridge)
+
+                # Inspect returns structured modelTransformTarget distinct from modelRootId
+                ins_ctx = {
+                    "projectId": "proj_1",
+                    "sessionId": sid,
+                    "dataDir": data_dir,
+                    "root": proj_dir,
+                    "runId": "run_ins",
+                    "allowStudio": True,
+                    "selection": [],
+                    "context_ok": lambda: True,
+                    **bound,
+                }
+                ins = await scene.invoke(agent, "scene.inspect", {}, ins_ctx)
+                self.assertTrue(ins["ok"])
+                self.assertEqual(ins["data"]["modelRootId"], "mdl_1")
+                self.assertEqual(ins["data"]["modelTransformTarget"], {"mode": "selection", "patchArgs": {}})
+
+                client = _SequenceClient(
+                    [
+                        {"kind": "call", "tool": "scene.patch", "args": {"modelId": "mdl_1", "modelTransform": {"deltaPosition": [0, 2, 0]}}},
+                        {"kind": "call", "tool": "scene.patch", "args": {"modelTransform": {"deltaPosition": [0, 2, 0]}}},
+                        {"kind": "finish", "message": "已将当前选中模型整体向上移动 2 格。", "outcome": "completed"},
+                    ]
+                )
+                orig_resolve = loop.intake.resolve
+
+                def _fake_resolve(ag, req):
+                    ctx = {
+                        "sessionId": sid,
+                        "projectId": "proj_1",
+                        "requestId": "req_b292_retry",
+                        "mode": "agent",
+                        "origin": "chat",
+                        "worker": False,
+                        "previewOnly": False,
+                        "allowStudio": True,
+                        "root": proj_dir,
+                        "dataDir": data_dir,
+                        "selection": [],
+                        "selectionDetails": [],
+                        "focusedPartPaths": [],
+                        "modelContext": {},
+                        "instruction": req["user_text"],
+                        "context_ok": lambda: True,
+                    }
+                    return ctx, client
+
+                loop.intake.resolve = _fake_resolve
+                try:
+                    res = await loop.run(
+                        agent,
+                        {"session_id": sid, "project_id": "proj_1", "user_text": "把当前选中的模型整体抬高 2 格", "mode": "agent"},
+                    )
+                finally:
+                    loop.intake.resolve = orig_resolve
+
+                self.assertEqual(res["status"], "completed", res)
+                self.assertTrue(res["ok"])
+                self.assertEqual(res["mutationStatus"], "verified")
+                self.assertTrue(res["undoable"])
+                self.assertEqual(res["workflow"]["gate"]["unresolvedFailures"], [])
+                self.assertEqual(res["workflow"]["gate"]["recoveredFailureCount"], 1)
+                self.assertEqual(res["operationReceipt"]["recoveredFailureCount"], 1)
+                self.assertIn("已自动恢复 1 次失败尝试", res["operationReceipt"]["hostSummary"])
+                self.assertEqual(bridge.model_pivot[:3], [0.0, 7.0, 0.0])
+
+                # Undo restores original coordinates cleanly
+                undo_res = await transactions.undo(agent, "proj_1", sid, res["runId"])
+                self.assertTrue(undo_res["ok"], undo_res)
+                self.assertEqual(bridge.model_pivot[:3], [0.0, 5.0, 0.0])
+
+        asyncio.run(run())
+
+    # --- Batch 2.9.2 P1-02: Complete Read-Query Identity Matrix ---
+    def test_b292_p1_02_complete_read_query_identity_matrix(self):
+        ctx_q = {"studioId": "QA", "projectId": "QA"}
+        cases = [
+            ("overview retry", "scene.overview", {"maxDepth": 7}, {"root": "Workspace", "maxDepth": 2}, False),
+            ("selected vs model", "scene.inspect", {"modelId": "scene_missing_4fa7"}, {}, True),
+            ("two visual candidates", "scene.resolve", {"observationId": "obs_A", "candidate": "01", "level": "part"}, {"observationId": "obs_A", "candidate": "02", "level": "part"}, True),
+            ("same UV new frame", "scene.resolve", {"frameId": 4, "generation": 1, "uv": [0.4, 0.3]}, {"frameId": 5, "generation": 1, "uv": [0.4, 0.3]}, True),
+            ("opposite rays", "scene.probe", {"kind": "raycast", "origin": [1, 3, 5], "direction": [1, 0, 0]}, {"kind": "raycast", "origin": [1, 3, 5], "direction": [-1, 0, 0]}, True),
+            ("distinct script paths", "script.inspect", {"studioPath": "ServerScriptService.gatecheck"}, {"studioPath": "ServerScriptService.GateCheck"}, True),
+            ("distinct workspace case", "scene.overview", {"root": "Workspace.westbeacon"}, {"root": "Workspace.WestBeacon"}, True),
+        ]
+        for label, tool, args_a, args_b, expect_diff in cases:
+            ka = contracts.infer_read_query_key(tool, args_a, ctx_q)
+            kb = contracts.infer_read_query_key(tool, args_b, ctx_q)
+            if expect_diff:
+                self.assertNotEqual(ka, kb, f"{label}: expected distinct keys, got {ka}")
+            else:
+                self.assertEqual(ka, kb, f"{label}: expected equal keys, got {ka} vs {kb}")
+
+        # Case-sensitive script.inspect failure must NOT be cleared by differently-cased script path
+        k_lower = contracts.infer_read_query_key("script.inspect", {"studioPath": "ServerScriptService.gatecheck"}, ctx_q)
+        k_upper = contracts.infer_read_query_key("script.inspect", {"studioPath": "ServerScriptService.GateCheck"}, ctx_q)
+        failures = [
+            {
+                "tool": "script.inspect",
+                "target": "ServerScriptService.gatecheck",
+                "queryKey": k_lower,
+                "effect": "read",
+                "summary": "not found",
+            }
+        ]
+        kept = loop._clear_resolved_read_failures(
+            failures, "script.inspect", "ServerScriptService.GateCheck", query_key=k_upper
+        )
+        self.assertEqual(len(kept), 1)
+        self.assertEqual(kept[0]["target"], "ServerScriptService.gatecheck")
+        # Even without queryKey fallback, exact case must not conflate Roblox paths
+        kept_no_q = loop._clear_resolved_read_failures(
+            [{"tool": "script.inspect", "target": "ServerScriptService.gatecheck", "effect": "read"}],
+            "script.inspect",
+            "ServerScriptService.GateCheck",
+        )
+        self.assertEqual(len(kept_no_q), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

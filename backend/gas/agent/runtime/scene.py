@@ -53,9 +53,10 @@ SCHEMAS: dict[str, str] = {
     ),
     "scene.patch": (
         '{"targetRef?":"tref_...","changes":[{"id":"...","fingerprint":"...","set":{"color":"#FFFFFF"},"detachSurfaceSnaps?":false}]} '
-        'or {"targetRef?":"tref_...","modelId?":"...","modelTransform":{"deltaPosition":[dx,dy,dz],"deltaRotation?":[rx,ry,rz]}}. '
-        "Connected parts still allow color/material/transparency/canCollide edits; transform on Snap/Glue-only parts requires detachSurfaceSnaps:true; "
-        "use modelTransform for whole-Model PivotTo."
+        'or whole-Model PivotTo: {"modelTransform":{"deltaPosition":[dx,dy,dz],"deltaRotation?":[rx,ry,rz]}} '
+        '(for current Studio selection, omit modelId/targetRef; NEVER pass modelRootId or debug:... as modelId; '
+        'pass modelId ONLY for models created by scene.create, or pass targetRef from scene.resolve; follow scene.inspect modelTransformTarget.patchArgs). '
+        "Connected parts still allow color/material/transparency/canCollide edits; transform on Snap/Glue-only parts requires detachSurfaceSnaps:true."
     ),
     "scene.place_model": (
         '{"draftId":"...","versionId?":"...","name?":"...","position?":[x,y,z],'
@@ -520,6 +521,10 @@ def _view(state: Json, binding: Json, scope: Json, selection: list) -> Json:
         data["modelId"] = model
     if state.get("modelPivot"):
         data["modelPivot"] = state["modelPivot"]
+        if model:
+            data["modelTransformTarget"] = {"mode": "createdModel", "patchArgs": {"modelId": model}}
+        else:
+            data["modelTransformTarget"] = {"mode": "selection", "patchArgs": {}}
     if state.get("modelRootId"):
         data["modelRootId"] = state["modelRootId"]
     return data
@@ -869,6 +874,12 @@ class _Scene:
             data["modelId"] = model_id
         if full_data.get("modelPivot"):
             data["modelPivot"] = full_data["modelPivot"]
+            if target_ref:
+                data["modelTransformTarget"] = {"mode": "targetRef", "patchArgs": {"targetRef": target_ref}}
+            elif model_id:
+                data["modelTransformTarget"] = {"mode": "createdModel", "patchArgs": {"modelId": model_id}}
+            else:
+                data["modelTransformTarget"] = {"mode": "selection", "patchArgs": {}}
         if full_data.get("modelRootId"):
             data["modelRootId"] = full_data["modelRootId"]
         if target_ref:

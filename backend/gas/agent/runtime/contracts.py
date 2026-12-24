@@ -34,11 +34,49 @@ def infer_operation_target(tool: str, args: dict | None = None, result: dict | N
     result = result if isinstance(result, dict) else {}
     data = result.get("data") if isinstance(result.get("data"), dict) else {}
     for src in (result, data, args):
-        for key in ("studioPath", "localPath", "path", "root", "target", "fullName", "draftId", "modelId", "editor", "objectId"):
+        for key in (
+            "studioPath",
+            "localPath",
+            "path",
+            "root",
+            "target",
+            "fullName",
+            "draftId",
+            "modelId",
+            "modelRootId",
+            "editor",
+            "objectId",
+        ):
             val = src.get(key)
             if isinstance(val, str) and val.strip():
                 return normalize_target(val)
     return ""
+
+
+def infer_write_intent_digest(tool: str, args: dict | None = None) -> str:
+    """Canonical digest of a write tool's modification intent (excluding target-selector wrapper keys)."""
+    tool_key = str(tool or "").strip().lower()
+    args = args if isinstance(args, dict) else {}
+    if tool_key == "scene.patch":
+        if "modelTransform" in args:
+            return digest({"tool": tool_key, "kind": "modelTransform", "modelTransform": args.get("modelTransform")})
+        changes = args.get("changes")
+        if isinstance(changes, list):
+            norm_changes = sorted(
+                (
+                    {
+                        "id": c.get("id"),
+                        "set": c.get("set"),
+                        "detachSurfaceSnaps": bool(c.get("detachSurfaceSnaps")),
+                    }
+                    for c in changes
+                    if isinstance(c, dict)
+                ),
+                key=lambda x: str(x.get("id") or ""),
+            )
+            return digest({"tool": tool_key, "kind": "changes", "changes": norm_changes})
+    stripped = {k: v for k, v in args.items() if k not in ("modelId", "targetRef")}
+    return digest({"tool": tool_key, "args": stripped})
 
 
 def infer_read_query_key(
@@ -47,7 +85,7 @@ def infer_read_query_key(
     ctx: dict | None = None,
     result: dict | None = None,
 ) -> str:
-    """Build a stable read-query identity (tool + project + studio + scope/target) for precise failure clearing."""
+    """Build a stable read-query identity (tool + project + studio + exact-case scope/target) for precise failure clearing."""
     tool_key = str(tool or "").strip().lower()
     args = args if isinstance(args, dict) else {}
     ctx = ctx if isinstance(ctx, dict) else {}
@@ -56,44 +94,67 @@ def infer_read_query_key(
     studio_id = str(ctx.get("studioId") or "").strip()
 
     if tool_key == "scene.overview":
-        root = normalize_target(args.get("root") or "Workspace").lower() or "workspace"
+        root = normalize_target(args.get("root") or "Workspace") or "Workspace"
         scope = f"root:{root}"
     elif tool_key == "scene.inspect":
-        model_id = normalize_target(args.get("modelId") or "").lower()
-        target_ref = normalize_target(args.get("targetRef") or "").lower()
-        obj_id = normalize_target(args.get("objectId") or "").lower()
+        view = str(args.get("view") or "parts").strip()
+        model_id = normalize_target(args.get("modelId") or "")
+        target_ref = normalize_target(args.get("targetRef") or "")
+        obj_id = normalize_target(args.get("objectId") or "")
         if model_id:
-            scope = f"model:{model_id}"
+            scope = f"model:{model_id}|view:{view}"
         elif target_ref:
-            scope = f"tref:{target_ref}"
+            scope = f"tref:{target_ref}|view:{view}"
         elif obj_id:
-            scope = f"obj:{obj_id}"
+            scope = f"obj:{obj_id}|view:{view}"
         else:
-            scope = "selection"
+            sel = ctx.get("sceneSelection")
+            sel_tag = f"selection:{digest(sel)[:12]}" if isinstance(sel, list) and sel else "selection"
+            scope = f"{sel_tag}|view:{view}"
     elif tool_key == "scene.probe":
-        kind = str(args.get("kind") or "ground").strip().lower()
-        origin = args.get("origin")
-        scope = f"kind:{kind}:origin:{encode(origin) if origin is not None else ''}"
+        kind = str(args.get("kind") or "ground").strip()
+        scope = (
+            f"kind:{kind}"
+            f"|origin:{encode(args.get('origin'))}"
+            f"|dir:{encode(args.get('direction'))}"
+            f"|dist:{encode(args.get('distance'))}"
+            f"|rad:{encode(args.get('radius'))}"
+            f"|size:{encode(args.get('size'))}"
+            f"|ign:{encode(args.get('ignorePaths'))}"
+            f"|max:{encode(args.get('maxHits'))}"
+        )
     elif tool_key == "scene.resolve":
-        level = str(args.get("level") or "outer").strip().lower()
-        scope = f"level:{level}:uv:{encode(args.get('uv'))}:box:{encode(args.get('box'))}"
+        obs_id = str(args.get("observationId") or "").strip()
+        cand = str(args.get("candidate") or "").strip()
+        frame_id = args.get("frameId")
+        gen = args.get("generation")
+        level = str(args.get("level") or "outer").strip()
+        scope = (
+            f"obs:{obs_id}"
+            f"|cand:{cand}"
+            f"|frame:{encode(frame_id)}"
+            f"|gen:{encode(gen)}"
+            f"|level:{level}"
+            f"|uv:{encode(args.get('uv'))}"
+            f"|box:{encode(args.get('box'))}"
+        )
     elif tool_key in ("script.inspect", "script.check"):
-        sp = normalize_target(args.get("studioPath") or "").lower()
-        lp = normalize_target(args.get("localPath") or "").lower()
+        sp = normalize_target(args.get("studioPath") or "")
+        lp = normalize_target(args.get("localPath") or "")
         if sp or lp:
-            scope = f"sp:{sp}:lp:{lp}"
+            scope = f"sp:{sp}|lp:{lp}"
         elif isinstance(args.get("paths"), list):
-            ps = sorted(normalize_target(p).lower() for p in args["paths"] if isinstance(p, str) and p.strip())
+            ps = sorted(normalize_target(p) for p in args["paths"] if isinstance(p, str) and p.strip())
             scope = f"paths:{encode(ps)}"
         else:
-            tgt = normalize_target(infer_operation_target(tool, args, result)).lower()
+            tgt = normalize_target(infer_operation_target(tool, args, result))
             scope = f"target:{tgt}" if tgt else "default"
     elif tool_key in ("project.read", "project.list", "project.search", "file.read", "file.list"):
-        p = normalize_target(args.get("path") or args.get("dir") or args.get("root") or "").lower()
-        q = str(args.get("query") or "").strip().lower()
-        scope = f"path:{p}:q:{q}" if q else f"path:{p or '.'}"
+        p = normalize_target(args.get("path") or args.get("dir") or args.get("root") or "")
+        q = str(args.get("query") or "").strip()
+        scope = f"path:{p}|q:{q}" if q else f"path:{p or '.'}"
     else:
-        tgt = normalize_target(infer_operation_target(tool, args, result)).lower()
+        tgt = normalize_target(infer_operation_target(tool, args, result))
         scope = f"target:{tgt}" if tgt else "default"
 
     return f"{tool_key}|p:{project_id}|s:{studio_id}|{scope}"
