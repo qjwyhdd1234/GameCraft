@@ -12,8 +12,9 @@ def check_write_commit_boundary(
     *,
     target: str = "",
     effect: str = "",
+    args: dict | None = None,
 ) -> dict | None:
-    """Re-verify context, pending user steer, pending pick, and highlight version right before write commit."""
+    """Re-verify context, pending user steer, pending pick, highlight version, and bound targetRef generation right before write commit."""
     ctx_ok = ctx.get("context_ok")
     if callable(ctx_ok) and not ctx_ok():
         return {
@@ -68,6 +69,48 @@ def check_write_commit_boundary(
                 "target": target,
                 "effect": effect,
             }
+    tref = args.get("targetRef") if isinstance(args, dict) else None
+    if isinstance(tref, str) and tref.strip():
+        trefs = ctx.get("_targetRefs")
+        entry = trefs.get(tref) if isinstance(trefs, dict) else None
+        if isinstance(entry, dict):
+            cur_gen = getattr(vp_stream, "_generation", None) if vp_stream is not None else None
+            bound_gen = entry.get("streamGeneration")
+            if cur_gen is not None and bound_gen is not None and cur_gen != bound_gen:
+                return {
+                    "ok": False,
+                    "verified": False,
+                    "mutated": False,
+                    "status": "stale_target",
+                    "code": "TARGET_GENERATION_CHANGED",
+                    "summary": "视口流代次已变化，targetRef 已失效，已放弃旧写入并交由模型重新观察。",
+                    "target": target,
+                    "effect": effect,
+                }
+            ctx_studio_id = ctx.get("studioId")
+            if ctx_studio_id and entry.get("studioId") and entry.get("studioId") != ctx_studio_id:
+                return {
+                    "ok": False,
+                    "verified": False,
+                    "mutated": False,
+                    "status": "stale_target",
+                    "code": "TARGET_GENERATION_CHANGED",
+                    "summary": "Studio 实例已切换，targetRef 已失效，已放弃旧写入并交由模型重新观察。",
+                    "target": target,
+                    "effect": effect,
+                }
+            if ctx.get("sceneIdentity") and entry.get("sceneIdentityKey"):
+                if digest(ctx.get("sceneIdentity") or {}) != entry.get("sceneIdentityKey"):
+                    return {
+                        "ok": False,
+                        "verified": False,
+                        "mutated": False,
+                        "status": "stale_target",
+                        "code": "TARGET_GENERATION_CHANGED",
+                        "summary": "Studio 场景已切换，targetRef 已失效，已放弃旧写入并交由模型重新观察。",
+                        "target": target,
+                        "effect": effect,
+                    }
     return None
 
 
@@ -109,7 +152,7 @@ async def execute(agent, ctx, decision, registry, step, *, approval=None):
     async with agent.write_lock:
         is_task_op = tool.startswith("task.")
         if not is_task_op:
-            abort = check_write_commit_boundary(agent, ctx, target=target, effect=effect)
+            abort = check_write_commit_boundary(agent, ctx, target=target, effect=effect, args=args)
             if abort is not None:
                 return abort
         approval_id = "" if is_task_op else str(ctx.get("approvalId") or "").strip()
@@ -209,7 +252,7 @@ async def execute(agent, ctx, decision, registry, step, *, approval=None):
         prev_boundary_cb = ctx.get("_checkCommitBoundary")
         if not is_task_op:
             ctx["_checkCommitBoundary"] = lambda: check_write_commit_boundary(
-                agent, ctx, target=target, effect=effect
+                agent, ctx, target=target, effect=effect, args=args
             )
         if tool in ("model.create", "model.patch"):
             _persist_progress(

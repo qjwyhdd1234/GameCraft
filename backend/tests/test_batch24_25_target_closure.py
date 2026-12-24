@@ -20,6 +20,7 @@ import sys
 import tempfile
 import time
 import unittest
+from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -457,7 +458,7 @@ class Batch24And25TargetClosureTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(studio.write_count, 0)
                 db_path = sub / "scene_operations.sqlite3"
                 if db_path.exists():
-                    with sqlite3.connect(db_path) as conn:
+                    with closing(sqlite3.connect(db_path)) as conn:
                         rows = conn.execute("SELECT COUNT(*) FROM scene_ops").fetchone()[0]
                         self.assertEqual(rows, 0)
 

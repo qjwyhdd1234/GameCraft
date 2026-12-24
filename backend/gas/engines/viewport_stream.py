@@ -701,6 +701,10 @@ class ViewportStreamManager:
         self._frame_ring: dict[int, dict[str, Any]] = {}
         self._frame_ring_order: list[int] = []
         self._pinned_frames: dict[int, dict[str, Any]] = {}
+        self._pinned_meta: dict[int, dict[str, Any]] = {}
+        self._pin_max_count: int = 12
+        self._pin_max_bytes: int = 24 * 1024 * 1024
+        self._pin_default_ttl_sec: float = 60.0
         self._capture_ms: float = 0.0
         self._measured_fps: float = 0.0
         self._fps_timestamps: list[float] = []
@@ -717,6 +721,7 @@ class ViewportStreamManager:
         self._selection_request_seq: int = 0
         self._selection_epoch: int = 0
         self._pending_pick_seq: int | None = None
+        self._pick_settle_waiters: list[tuple[asyncio.AbstractEventLoop, asyncio.Event]] = []
         self._latest_camera: dict[str, Any] | None = None
         self._latest_camera_ts: float = 0.0
         self._latest_camera_wall_ts: float = 0.0
@@ -869,6 +874,7 @@ class ViewportStreamManager:
         self._frame_ring.clear()
         self._frame_ring_order.clear()
         self._pinned_frames.clear()
+        self._pinned_meta.clear()
         self._latest_jpeg = b""
         self._latest_camera = None
         self._latest_camera_ts = 0.0
@@ -878,6 +884,7 @@ class ViewportStreamManager:
         self._frame_height = 0
         self._selection_epoch += 1
         self._pending_pick_seq = None
+        self._notify_pick_settled_locked()
         had_highlight = self._local_highlight is not None
         self._local_highlight = None
         self._active_focus = {}
@@ -932,6 +939,7 @@ class ViewportStreamManager:
         if bump_epoch:
             self._selection_epoch += 1
             self._pending_pick_seq = None
+            self._notify_pick_settled_locked()
         now_ts = time.time()
         if not isinstance(highlight, dict) or not (highlight.get("fullName") or highlight.get("instanceId")):
             if self._local_highlight is None:
@@ -1047,6 +1055,15 @@ class ViewportStreamManager:
                 }
             return (self._generation, self._selection_epoch, req_seq)
 
+    def _notify_pick_settled_locked(self) -> None:
+        if self._pending_pick_seq is not None or not self._pick_settle_waiters:
+            return
+        waiters = list(self._pick_settle_waiters)
+        self._pick_settle_waiters.clear()
+        for ev_loop, ev in waiters:
+            with contextlib.suppress(RuntimeError):
+                ev_loop.call_soon_threadsafe(ev.set)
+
     def is_pick_pending(self) -> bool:
         with self._lock:
             return self._pending_pick_seq is not None
@@ -1055,6 +1072,47 @@ class ViewportStreamManager:
         with self._lock:
             if req_seq is None or self._pending_pick_seq == req_seq:
                 self._pending_pick_seq = None
+                self._notify_pick_settled_locked()
+
+    async def wait_for_pick_settlement(self, timeout_sec: float = 3.0) -> bool:
+        """Event-driven wait for any in-flight pick request to settle (zero polling)."""
+        ev = asyncio.Event()
+        cur_loop = asyncio.get_running_loop()
+        pair = (cur_loop, ev)
+        with self._lock:
+            if self._pending_pick_seq is None:
+                return True
+            self._pick_settle_waiters.append(pair)
+        try:
+            await asyncio.wait_for(ev.wait(), timeout=max(0.05, float(timeout_sec)))
+            return True
+        except asyncio.TimeoutError:
+            return False
+        finally:
+            with self._lock:
+                with contextlib.suppress(ValueError):
+                    self._pick_settle_waiters.remove(pair)
+
+    def _prune_pinned_locked(self, now_mono: float | None = None, *, keep_fid: int | None = None) -> None:
+        now = time.monotonic() if now_mono is None else now_mono
+        stale_ids = [
+            fid
+            for fid, meta in list(self._pinned_meta.items())
+            if fid != keep_fid
+            and (meta.get("expiresAt", 0.0) <= now or int(meta.get("generation", -1)) != int(self._generation))
+        ]
+        for fid in stale_ids:
+            self._pinned_frames.pop(fid, None)
+            self._pinned_meta.pop(fid, None)
+        while len(self._pinned_frames) > self._pin_max_count or sum(
+            int(m.get("bytes", 0)) for m in self._pinned_meta.values()
+        ) > self._pin_max_bytes:
+            evictable = [fid for fid in self._pinned_frames if fid != keep_fid]
+            if not evictable:
+                break
+            oldest_fid = min(evictable, key=lambda f: float(self._pinned_meta.get(f, {}).get("pinnedAt", 0.0)))
+            self._pinned_frames.pop(oldest_fid, None)
+            self._pinned_meta.pop(oldest_fid, None)
 
     def get_latest_frame_snapshot(self, *, max_age_sec: float = 5.0) -> dict[str, Any] | None:
         """Return an atomic snapshot of the latest frame and its binding metadata."""
@@ -1063,6 +1121,7 @@ class ViewportStreamManager:
                 return None
             if max_age_sec > 0 and (time.perf_counter() - self._frame_ts > max_age_sec):
                 return None
+            self._prune_pinned_locked()
             rec = self._frame_ring.get(self._frame_id) or self._pinned_frames.get(self._frame_id)
             if rec is None:
                 return None
@@ -1075,6 +1134,7 @@ class ViewportStreamManager:
         except (TypeError, ValueError):
             return None
         with self._lock:
+            self._prune_pinned_locked()
             rec = self._pinned_frames.get(fid) or self._frame_ring.get(fid)
             if rec is None:
                 return None
@@ -1082,16 +1142,34 @@ class ViewportStreamManager:
                 return None
             return self._snapshot_copy(rec)
 
-    def pin_frame(self, frame_id: int | None = None, *, generation: int | None = None) -> dict[str, Any] | None:
-        """Pin a frame (defaulting to latest) so ring eviction cannot discard it while in use."""
+    def pin_frame(
+        self,
+        frame_id: int | None = None,
+        *,
+        generation: int | None = None,
+        owner: str = "",
+        ttl_sec: float | None = None,
+    ) -> dict[str, Any] | None:
+        """Pin a frame (defaulting to latest) with bounded TTL, count, and memory limits."""
         with self._lock:
+            now_mono = time.monotonic()
+            self._prune_pinned_locked(now_mono)
             fid = self._frame_id if frame_id is None else int(frame_id)
             rec = self._pinned_frames.get(fid) or self._frame_ring.get(fid)
             if rec is None:
                 return None
             if generation is not None and int(rec["generation"]) != int(generation):
                 return None
+            ttl = max(0.05, float(self._pin_default_ttl_sec if ttl_sec is None else ttl_sec))
             self._pinned_frames[fid] = rec
+            self._pinned_meta[fid] = {
+                "owner": str(owner or ""),
+                "pinnedAt": now_mono,
+                "expiresAt": now_mono + ttl,
+                "bytes": len(rec.get("jpeg") or b""),
+                "generation": int(rec["generation"]),
+            }
+            self._prune_pinned_locked(now_mono, keep_fid=fid)
             return self._snapshot_copy(rec)
 
     def release_frame(self, frame_id: int) -> bool:
@@ -1101,7 +1179,52 @@ class ViewportStreamManager:
         except (TypeError, ValueError):
             return False
         with self._lock:
+            self._pinned_meta.pop(fid, None)
             return self._pinned_frames.pop(fid, None) is not None
+
+    def release_pinned_frames(self, owner: str | None = None) -> int:
+        """Release all pinned frames (or only those owned by a specific run/owner)."""
+        with self._lock:
+            if owner is None:
+                count = len(self._pinned_frames)
+                self._pinned_frames.clear()
+                self._pinned_meta.clear()
+                return count
+            target_owner = str(owner)
+            to_remove = [fid for fid, meta in self._pinned_meta.items() if meta.get("owner") == target_owner]
+            for fid in to_remove:
+                self._pinned_frames.pop(fid, None)
+                self._pinned_meta.pop(fid, None)
+            return len(to_remove)
+
+    async def sync_camera_from_studio(self) -> dict[str, Any] | None:
+        """Query Studio CurrentCamera and update snapshot for FUTURE frames (never backfills older frames)."""
+        luau = (
+            "local HttpService = game:GetService('HttpService') "
+            "local cam = workspace.CurrentCamera "
+            "if not cam then return 'null' end "
+            "local vs = cam.ViewportSize "
+            "local p, lv = cam.CFrame.Position, cam.CFrame.LookVector "
+            "return HttpService:JSONEncode({"
+            "position={p.X,p.Y,p.Z},"
+            "lookVector={lv.X,lv.Y,lv.Z},"
+            "fov=cam.FieldOfView,"
+            "viewportSize={math.floor(vs.X+0.5),math.floor(vs.Y+0.5)}"
+            "})"
+        )
+        try:
+            res = await self.studio_bridge.execute_luau(luau)
+            parsed = _extract_luau_json(res)
+            if isinstance(parsed, dict) and isinstance(parsed.get("position"), list) and isinstance(parsed.get("lookVector"), list):
+                self.set_camera_snapshot(parsed)
+                vp = parsed.get("viewportSize")
+                if isinstance(vp, list) and len(vp) >= 2 and int(vp[0]) >= 200 and int(vp[1]) >= 150:
+                    with self._lock:
+                        self._viewport_size = (int(vp[0]), int(vp[1]))
+                return dict(parsed)
+        except Exception:
+            pass
+        return None
 
     def get_latest_frame_jpeg(self, *, max_width: int = 0) -> tuple[bytes, int, int] | None:
         """Zero-latency (`<16ms`) live frame retrieval for Voice / VLM agents."""
@@ -3163,6 +3286,8 @@ return HttpService:JSONEncode({{
         last_sent_id = 0
         last_status_ts = 0.0
         last_track_ts = 0.0
+        last_cam_sync_ts = 0.0
+        cam_sync_task: asyncio.Task[Any] | None = None
 
         def _wait_next_frame(prev_id: int) -> tuple[int, bytes, dict[str, Any]]:
             with self._frame_cond:
@@ -3197,6 +3322,9 @@ return HttpService:JSONEncode({{
                     last_sent_id = fid
                     await websocket.send_json({"type": "frame_meta", **frame_meta})
                     await websocket.send_bytes(jpg)
+                if now - last_cam_sync_ts >= 0.22 and (cam_sync_task is None or cam_sync_task.done()):
+                    last_cam_sync_ts = now
+                    cam_sync_task = asyncio.create_task(self.sync_camera_from_studio())
                 if now - last_track_ts >= 0.45 and self._active_focus:
                     last_track_ts = now
                     asyncio.create_task(self.refresh_tracking_boxes())

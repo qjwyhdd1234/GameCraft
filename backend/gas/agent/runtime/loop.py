@@ -441,6 +441,7 @@ async def run(agent, req):
         vp_stream = getattr(agent, "viewport_stream", None)
         seen_hl_ver = vp_stream.get_highlight_version() if vp_stream is not None and hasattr(vp_stream, "get_highlight_version") else 0
         user_corrections: list[dict] = []
+        pending_pick_waits = 0
         for step in range(1, policy.max_steps_per_turn + 1):
             notes = agent.steer_broker.drain(sid)
             if notes:
@@ -624,6 +625,22 @@ async def run(agent, req):
             agent.journal.event(rid, "tool", event)
             await emit({"type": "tool_end", "id": f"{rid}_{step}", **event})
             if r.get("status") == "stale_target":
+                if r.get("code") == "TARGET_PENDING":
+                    pending_pick_waits += 1
+                    if pending_pick_waits > 2:
+                        exit_kind, state = "error", "blocked"
+                        reply = "用户目标点选持续未完成，已暂停本次写入，请稍候完成后重试。"
+                        error_reason = reply
+                        break
+                    settled = False
+                    if vp_stream is not None and hasattr(vp_stream, "wait_for_pick_settlement"):
+                        await status("正在等待用户目标点选完成")
+                        settled = await vp_stream.wait_for_pick_settlement(timeout_sec=3.0)
+                    if not settled:
+                        exit_kind, state = "error", "blocked"
+                        reply = "用户目标点选尚未完成，已暂停本次写入，请点选完成后再继续。"
+                        error_reason = reply
+                        break
                 results.append(dict(tool=d.tool, **summarize(r)))
                 if len(results) > 8:
                     results.pop(0)
@@ -838,6 +855,9 @@ async def run(agent, req):
         error_reason = reply
     finally:
         agent.running.pop(sid, None)
+        vp_cleanup = getattr(agent, "viewport_stream", None)
+        if vp_cleanup is not None and hasattr(vp_cleanup, "release_pinned_frames"):
+            vp_cleanup.release_pinned_frames(owner=rid)
     timing = ctx.get("timing") or {}
     first_preview_ack_sec = (
         round(timing["firstPreviewAckMonotonic"] - start, 3)

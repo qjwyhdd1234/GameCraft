@@ -13,13 +13,16 @@ local function debugId(o)
     local ok, id = pcall(function() return o:GetDebugId(32) end)
     return ok and id or ""
 end
+local function instanceHandle(o)
+    local d = debugId(o)
+    return d ~= "" and ("debug:" .. d) or ""
+end
 local function oid(o)
     local id = o:GetAttribute("GameCraftObjectId")
     if type(id) == "string" and id ~= "" then return id end
     local gc = o:GetAttribute("gc_id")
     if type(gc) == "string" and gc ~= "" then return gc end
-    local d = debugId(o)
-    return d ~= "" and ("debug:" .. d) or ""
+    return instanceHandle(o)
 end
 local function same(a,b)
     if type(a) ~= type(b) then return false end
@@ -307,12 +310,13 @@ if q.op == "resolve" then
         table.insert(candidates, {
             candidateId = string.format("%02d", #candidates + 1),
             id = oid(root),
+            instanceHandle = instanceHandle(root),
             name = root.Name,
             className = root.ClassName,
             fullName = root:GetFullName(),
-            hitPart = {name = part.Name, className = part.ClassName, path = part:GetFullName(), id = oid(part)},
-            nearestModel = nearM and {name = nearM.Name, className = nearM.ClassName, path = nearM:GetFullName(), id = oid(nearM)} or nil,
-            outerModel = outerM and {name = outerM.Name, className = outerM.ClassName, path = outerM:GetFullName(), id = oid(outerM)} or nil,
+            hitPart = {name = part.Name, className = part.ClassName, path = part:GetFullName(), id = oid(part), instanceHandle = instanceHandle(part)},
+            nearestModel = nearM and {name = nearM.Name, className = nearM.ClassName, path = nearM:GetFullName(), id = oid(nearM), instanceHandle = instanceHandle(nearM)} or nil,
+            outerModel = outerM and {name = outerM.Name, className = outerM.ClassName, path = outerM:GetFullName(), id = oid(outerM), instanceHandle = instanceHandle(outerM)} or nil,
             ancestors = chain,
             box2d = projectBox2d(root),
             hitPosition = vec(hit.Position),
@@ -369,7 +373,7 @@ local function locked(o)
 end
 local function describe(p)
     local x,y,z = p.CFrame:ToEulerAnglesXYZ()
-    local row = {id=oid(p),path=p:GetFullName(),name=p.Name,className=p.ClassName,
+    local row = {id=oid(p),instanceHandle=instanceHandle(p),path=p:GetFullName(),name=p.Name,className=p.ClassName,
         parent=oid(p.Parent),meta=metadata(p),locked=locked(p),position=vec(p.Position),
         frame={p.CFrame:GetComponents()},rotation={math.deg(x),math.deg(y),math.deg(z)},
         size=vec(p.Size),shape=p:IsA("Part") and p.Shape.Name or p.ClassName,
@@ -432,8 +436,15 @@ if s.modelId then
             scale=model:GetScale(),streaming=model.ModelStreamingMode.Name}
     end
 elseif s.ids then
+    local expHandles = type(s.expectedHandles) == "table" and s.expectedHandles or nil
     for _,id in ipairs(s.ids) do
         if not seen[id] then return fail("Missing target") end
+        if expHandles and type(expHandles[id]) == "string" and expHandles[id] ~= "" then
+            local actualHandle = instanceHandle(seen[id])
+            if actualHandle ~= "" and actualHandle ~= expHandles[id] then
+                return fail("Instance handle changed")
+            end
+        end
         table.insert(roots,seen[id])
     end
 elseif s.picks then

@@ -360,8 +360,30 @@ def _rows(state: Json) -> dict[str, Json]:
     return {p["id"]: p for p in state["parts"]}
 
 
-def _scope(ids: list[str]) -> Json:
-    return dict(ids=ids, debug=any(i.startswith("debug:") for i in ids))
+def _scope(ids: list[str], *, expected_handles: dict[str, str] | None = None) -> Json:
+    out: Json = dict(ids=ids, debug=any(i.startswith("debug:") for i in ids))
+    if isinstance(expected_handles, dict):
+        clean = {str(k): str(v) for k, v in expected_handles.items() if k and isinstance(v, str) and v.strip()}
+        if clean:
+            out["expectedHandles"] = clean
+    return out
+
+
+def _check_expected_instance_handles(state: Json, expected_handles: dict[str, str] | None) -> None:
+    parts = state.get("parts") or []
+    seen_ids: set[str] = set()
+    for p in parts:
+        if not isinstance(p, dict):
+            continue
+        pid = str(p.get("id") or "")
+        if pid:
+            _check(pid not in seen_ids, f"检测到重复的对象 ID（{pid}），已停止操作。")
+            seen_ids.add(pid)
+        if isinstance(expected_handles, dict) and pid in expected_handles:
+            exp = str(expected_handles[pid] or "").strip()
+            actual = str(p.get("instanceHandle") or "").strip()
+            if exp and actual and actual != exp:
+                raise ValueError("目标实例句柄已变化（原实例已被替换），已停止操作，请重新定位。")
 
 
 def _view(state: Json, binding: Json, scope: Json, selection: list) -> Json:
@@ -471,11 +493,19 @@ class _Scene:
 
     async def inspect(self, args: Json, *, agent: Any = None) -> Json:
         if args.get("targetRef"):
-            target_id, _ = self._resolve_target_ref(args["targetRef"], agent=agent)
-            scope = _scope([target_id])
+            target_id, entry = self._resolve_target_ref(args["targetRef"], agent=agent)
+            exp_handle = str(entry.get("instanceHandle") or (entry.get("primary") or {}).get("instanceHandle") or "").strip()
+            exp_handles = {target_id: exp_handle} if exp_handle else None
+            scope = _scope([target_id], expected_handles=exp_handles)
             result = await self.read(scope, ignore_selection=True)
             state = result["state"]
             _check(bool(state.get("parts")), "目标实例已不存在或已被替换（未找到对应部件），请重新定位。")
+            _check_expected_instance_handles(state, exp_handles)
+            if not exp_handle:
+                for p in state.get("parts") or []:
+                    if isinstance(p, dict) and p.get("id") == target_id and p.get("instanceHandle"):
+                        entry["instanceHandle"] = str(p["instanceHandle"])
+                        break
             data = _view(state, self.binding, scope, [])
             data["focus"] = result.get("focus")
             data["targetRef"] = args["targetRef"]
@@ -857,6 +887,7 @@ class _Scene:
                 store[target_ref] = {
                     "targetRef": target_ref,
                     "targetId": str(primary.get("instanceId") or primary.get("id") or ""),
+                    "instanceHandle": str(primary.get("instanceHandle") or ""),
                     "studioId": self.sid,
                     "sceneIdentityKey": scene_id_key,
                     "observationId": observation_id,
@@ -1012,6 +1043,16 @@ class _Scene:
 
         err_msg = "; ".join(errors) or "Studio 未返回图像"
         _check(bool(raw_bytes), f"无法获取实机画面：{err_msg}")
+        if source == "viewport_stream" and frame_id_out is not None and vs is not None and hasattr(vs, "pin_frame"):
+            try:
+                vs.pin_frame(
+                    frame_id_out,
+                    generation=gen_out,
+                    owner=str(self.ctx.get("runId") or ""),
+                    ttl_sec=60.0,
+                )
+            except TypeError:
+                vs.pin_frame(frame_id_out, generation=gen_out)
         requested_camera = {"position": cam_pos, "lookAt": look_at} if (cam_pos or look_at) else None
         record = _evidence.save_screenshot_evidence(
             Path(self.ctx["dataDir"]),
@@ -1020,6 +1061,7 @@ class _Scene:
             str(self.ctx.get("runId") or ""),
             raw_bytes,
             studio_id=self.sid,
+            scene_identity_key=_digest(self.binding.get("sceneIdentity") or {}),
             label=label,
             camera=measured_camera,
             requested_camera=requested_camera,
@@ -1050,10 +1092,12 @@ class _Scene:
         elif name == "scene.create":
             plan = dict(action="create", scope={"modelId": token}, **args)
         elif args.get("targetRef"):
-            target_id, _ = self._resolve_target_ref(args["targetRef"], agent=agent)
+            target_id, entry = self._resolve_target_ref(args["targetRef"], agent=agent)
+            exp_handle = str(entry.get("instanceHandle") or (entry.get("primary") or {}).get("instanceHandle") or "").strip()
+            exp_handles = {target_id: exp_handle} if exp_handle else None
             plan = dict(
                 action="patch",
-                scope=_scope([target_id]),
+                scope=_scope([target_id], expected_handles=exp_handles),
                 ignoreSelection=True,
                 targetRef=args["targetRef"],
                 targetId=target_id,
@@ -1067,6 +1111,7 @@ class _Scene:
         if name == "scene.patch":
             if ignore_sel:
                 _check(bool(before.get("parts")), "目标实例已不存在或已被替换（未找到对应部件），已停止写入。")
+                _check_expected_instance_handles(before, scope.get("expectedHandles"))
             eff_sel = [] if ignore_sel else self.selection
             data = _view(before, self.binding, scope, eff_sel)
             versions = {p["id"]: p["fingerprint"] for p in data["parts"] if not p["locked"]}
@@ -1167,6 +1212,27 @@ class _Scene:
                 abort = check_cb()
                 if isinstance(abort, dict):
                     return abort
+            if args.get("targetRef"):
+                trefs = ctx.get("_targetRefs")
+                tref_entry = trefs.get(args["targetRef"]) if isinstance(trefs, dict) else None
+                vs = getattr(agent, "viewport_stream", None) if agent is not None else None
+                cur_gen = getattr(vs, "_generation", None) if vs is not None else None
+                if isinstance(tref_entry, dict):
+                    bound_gen = tref_entry.get("streamGeneration")
+                    scene_id_key = _digest(self.binding.get("sceneIdentity") or {})
+                    if (
+                        (cur_gen is not None and bound_gen is not None and cur_gen != bound_gen)
+                        or (tref_entry.get("studioId") and tref_entry.get("studioId") != self.sid)
+                        or (tref_entry.get("sceneIdentityKey") and tref_entry.get("sceneIdentityKey") != scene_id_key)
+                    ):
+                        return {
+                            "ok": False,
+                            "verified": False,
+                            "mutated": False,
+                            "status": "stale_target",
+                            "code": "TARGET_GENERATION_CHANGED",
+                            "summary": "视口流代次或场景已变化，targetRef 已失效，已放弃旧写入并交由模型重新观察。",
+                        }
             ignore_sel = bool(plan.get("ignoreSelection"))
             record = dict(
                 status="sent",

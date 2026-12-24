@@ -112,6 +112,51 @@ def _is_measured_camera(cam: Any) -> bool:
     )
 
 
+def _normalize_camera_for_compare(cam: Any) -> dict[str, Any] | None:
+    """Normalize lookAt or lookVector camera dicts into unified {position, lookVector, fov?, viewportSize?}."""
+    if not _is_measured_camera(cam):
+        return None
+    try:
+        pos = [float(x) for x in cam["position"]]  # type: ignore[index]
+    except (TypeError, ValueError):
+        return None
+    lv_raw = cam.get("lookVector")
+    la_raw = cam.get("lookAt")
+    look_vec: list[float] | None = None
+    if isinstance(lv_raw, list) and len(lv_raw) == 3:
+        try:
+            lv = [float(x) for x in lv_raw]
+            norm = (lv[0] ** 2 + lv[1] ** 2 + lv[2] ** 2) ** 0.5
+            if norm > 1e-9:
+                look_vec = [lv[0] / norm, lv[1] / norm, lv[2] / norm]
+        except (TypeError, ValueError):
+            look_vec = None
+    if look_vec is None and isinstance(la_raw, list) and len(la_raw) == 3:
+        try:
+            la = [float(x) for x in la_raw]
+            dx, dy, dz = la[0] - pos[0], la[1] - pos[1], la[2] - pos[2]
+            norm = (dx ** 2 + dy ** 2 + dz ** 2) ** 0.5
+            if norm > 1e-9:
+                look_vec = [dx / norm, dy / norm, dz / norm]
+        except (TypeError, ValueError):
+            look_vec = None
+    if look_vec is None:
+        return None
+    out: dict[str, Any] = {"position": pos, "lookVector": look_vec}
+    if cam.get("fov") is not None:
+        try:
+            out["fov"] = float(cam["fov"])
+        except (TypeError, ValueError):
+            pass
+    vp = cam.get("viewportSize")
+    if isinstance(vp, (list, tuple)) and len(vp) >= 2:
+        try:
+            out["viewportSize"] = [float(vp[0]), float(vp[1])]
+        except (TypeError, ValueError):
+            pass
+    return out
+
+
 def save_screenshot_evidence(
     data_dir: Path,
     project_id: str,
@@ -120,6 +165,7 @@ def save_screenshot_evidence(
     raw_bytes: bytes,
     *,
     studio_id: str = "",
+    scene_identity_key: str = "",
     label: str = "",
     camera: dict[str, Any] | None = None,
     requested_camera: dict[str, Any] | None = None,
@@ -152,6 +198,7 @@ def save_screenshot_evidence(
         "sessionId": str(session_id or ""),
         "runId": str(run_id or ""),
         "studioId": str(studio_id or ""),
+        "sceneIdentityKey": str(scene_identity_key or ""),
         "source": str(source or "studio_bridge"),
         "label": str(label or "")[:120],
         "path": str(img_path),
@@ -268,13 +315,13 @@ async def invoke(agent: Any, name: str, args: dict[str, Any], ctx: dict[str, Any
         bt, at = before_rec.get("capturedAt"), after_rec.get("capturedAt")
         time_delta = round(float(at) - float(bt), 3) if isinstance(bt, (int, float)) and isinstance(at, (int, float)) else None
 
-        def _vec3_close(v1: Any, v2: Any, tol: float = 1e-3) -> bool:
-            if not (isinstance(v1, list) and isinstance(v2, list) and len(v1) == 3 and len(v2) == 3):
-                return False
-            try:
-                return all(abs(float(a) - float(b)) <= tol for a, b in zip(v1, v2))
-            except (TypeError, ValueError):
-                return False
+        b_studio = str(before_rec.get("studioId") or "").strip()
+        a_studio = str(after_rec.get("studioId") or "").strip()
+        studio_match = not (b_studio and a_studio and b_studio != a_studio)
+
+        b_scene = str(before_rec.get("sceneIdentityKey") or "").strip()
+        a_scene = str(after_rec.get("sceneIdentityKey") or "").strip()
+        scene_match = not (b_scene and a_scene and b_scene != a_scene)
 
         b_gen = before_rec.get("generation")
         a_gen = after_rec.get("generation")
@@ -284,24 +331,25 @@ async def invoke(agent: Any, name: str, args: dict[str, Any], ctx: dict[str, Any
         a_cam = after_rec.get("camera")
         has_b_cam = _is_measured_camera(b_cam) and before_rec.get("cameraMeasured", True) is not False
         has_a_cam = _is_measured_camera(a_cam) and after_rec.get("cameraMeasured", True) is not False
-        if has_b_cam and has_a_cam:
-            if isinstance(b_cam.get("lookAt"), list) and isinstance(a_cam.get("lookAt"), list):
-                camera_match = _vec3_close(b_cam.get("position"), a_cam.get("position")) and _vec3_close(
-                    b_cam.get("lookAt"), a_cam.get("lookAt")
-                )
-            elif isinstance(b_cam.get("lookVector"), list) and isinstance(a_cam.get("lookVector"), list):
-                from ...engines.viewport_stream import cameras_drifted
+        norm_b = _normalize_camera_for_compare(b_cam) if has_b_cam else None
+        norm_a = _normalize_camera_for_compare(a_cam) if has_a_cam else None
+        if norm_b is not None and norm_a is not None:
+            from ...engines.viewport_stream import cameras_drifted
 
-                camera_match = not cameras_drifted(b_cam, a_cam)
-            else:
-                camera_match = False
+            camera_match = not cameras_drifted(norm_b, norm_a)
         else:
             camera_match = False
 
-        if not gen_match:
+        if not studio_match:
+            comparable = False
+            comp_reason = "studio_mismatch"
+        elif not scene_match:
+            comparable = False
+            comp_reason = "scene_mismatch"
+        elif not gen_match:
             comparable = False
             comp_reason = "generation_mismatch"
-        elif not (has_b_cam and has_a_cam):
+        elif not (has_b_cam and has_a_cam and norm_b is not None and norm_a is not None):
             comparable = False
             comp_reason = "camera_metadata_missing"
         elif not camera_match:
@@ -333,6 +381,8 @@ async def invoke(agent: Any, name: str, args: dict[str, Any], ctx: dict[str, Any
                     "evidenceId": before_id,
                     "kind": before_rec.get("kind"),
                     "label": before_rec.get("label"),
+                    "studioId": b_studio,
+                    "sceneIdentityKey": b_scene,
                     "bytes": len(before_bytes),
                     "width": bw,
                     "height": bh,
@@ -348,6 +398,8 @@ async def invoke(agent: Any, name: str, args: dict[str, Any], ctx: dict[str, Any
                     "evidenceId": after_id,
                     "kind": after_rec.get("kind"),
                     "label": after_rec.get("label"),
+                    "studioId": a_studio,
+                    "sceneIdentityKey": a_scene,
                     "bytes": len(after_bytes),
                     "width": aw,
                     "height": ah,
@@ -363,6 +415,8 @@ async def invoke(agent: Any, name: str, args: dict[str, Any], ctx: dict[str, Any
                 "identical": not changed,
                 "bytesDelta": len(after_bytes) - len(before_bytes),
                 "sameDimensions": same_dims,
+                "studioMatch": studio_match,
+                "sceneMatch": scene_match,
                 "generationMatch": gen_match,
                 "comparable": comparable,
                 "cameraMatch": camera_match,
