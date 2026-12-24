@@ -19,7 +19,8 @@ from .scene_luau import SCRIPT
 
 SCHEMAS: dict[str, str] = {
     "scene.inspect": (
-        '{} reads pinned picks or Studio selection, or {"modelId":"..."} reads a created model. '
+        '{} reads pinned picks or Studio selection, {"modelId":"..."} reads a created model, '
+        'or {"targetRef":"tref_..."} reads one resolved visual target without touching Studio Selection. '
         "Use returned parts[].id and fingerprint verbatim for patch."
     ),
     "scene.overview": (
@@ -32,8 +33,10 @@ SCHEMAS: dict[str, str] = {
         "queries ground height, raycast occlusion, or spatial overlap in Studio (read-only)."
     ),
     "scene.capture": (
-        '{"label?":"...","cameraPosition?":[x,y,z],"lookAtPosition?":[x,y,z]} '
-        "captures the latest live Studio viewport image and saves it as verifiable evidence (read-only)."
+        '{"label?":"...","cameraPosition?":[x,y,z],"lookAtPosition?":[x,y,z],'
+        '"useLiveFrame?":false,"frameId?":1,"generation?":1} '
+        "captures a Studio viewport image (or atomic live viewport_stream frame with measured camera) "
+        "and saves it as verifiable evidence (read-only)."
     ),
     "scene.resolve": (
         '{"frameId?":1,"generation?":1,"observationId?":"obs_...","candidate?":"01","uv?":[u,v],"box?":[u1,v1,u2,v2]} '
@@ -48,8 +51,8 @@ SCHEMAS: dict[str, str] = {
         'light {"color":"#RRGGBB","brightness":2,"range":12}. Anchored. No code.'
     ),
     "scene.patch": (
-        '{"changes":[{"id":"...","fingerprint":"...","set":{"color":"#FFFFFF"}}]}. '
-        "One inspected selection or created model per batch. Only changed fields: position, "
+        '{"targetRef?":"tref_...","changes":[{"id":"...","fingerprint":"...","set":{"color":"#FFFFFF"}}]}. '
+        "One inspected selection, targetRef, or created model per batch. Only changed fields: position, "
         "rotation, size, color, material, transparency, canCollide. Same formats as create."
     ),
     "scene.place_model": (
@@ -103,7 +106,12 @@ def _fields(values: Json) -> None:
 def _validate(name: str, args: Json) -> None:
     _check(name in SCHEMAS and isinstance(args, dict), "Invalid scene tool or arguments")
     if name == "scene.inspect":
-        _check(not args or (set(args) == {"modelId"} and _name(args["modelId"])), SCHEMAS[name])
+        _check(
+            not args
+            or (set(args) == {"modelId"} and _name(args["modelId"]))
+            or (set(args) == {"targetRef"} and _name(args["targetRef"])),
+            SCHEMAS[name],
+        )
     elif name == "scene.overview":
         _check(set(args) <= {"root", "maxDepth", "maxItems"}, SCHEMAS[name])
         if "root" in args:
@@ -144,9 +152,18 @@ def _validate(name: str, args: Json) -> None:
         if "maxHits" in args:
             _check(type(args["maxHits"]) is int and 1 <= args["maxHits"] <= 64, "maxHits must be 1..64")
     elif name == "scene.capture":
-        _check(set(args) <= {"label", "cameraPosition", "lookAtPosition"}, SCHEMAS[name])
+        _check(
+            set(args) <= {"label", "cameraPosition", "lookAtPosition", "useLiveFrame", "frameId", "generation"},
+            SCHEMAS[name],
+        )
         if "label" in args:
             _check(isinstance(args["label"], str) and len(args["label"]) <= 120, "Invalid label")
+        if "useLiveFrame" in args:
+            _check(type(args["useLiveFrame"]) is bool, "useLiveFrame must be boolean")
+        if "frameId" in args and args["frameId"] is not None:
+            _check(type(args["frameId"]) is int and args["frameId"] >= 1, "frameId must be a positive integer")
+        if "generation" in args and args["generation"] is not None:
+            _check(type(args["generation"]) is int and args["generation"] >= 1, "generation must be a positive integer")
         for vec_key in ("cameraPosition", "lookAtPosition"):
             if vec_key in args:
                 v = args[vec_key]
@@ -228,11 +245,13 @@ def _validate(name: str, args: Json) -> None:
             _check(_number(args["scale"], 0.05, 100), "scale must be 0.05..100")
     else:
         _check(
-            set(args) == {"changes"}
+            set(args) in ({"changes"}, {"targetRef", "changes"})
             and isinstance(args["changes"], list)
             and 1 <= len(args["changes"]) <= _LIMIT,
             SCHEMAS[name],
         )
+        if "targetRef" in args:
+            _check(_name(args["targetRef"]), "Invalid targetRef")
         seen = set()
         for c in args["changes"]:
             _check(
@@ -396,7 +415,10 @@ def _undo_plan(original: Json) -> Json:
     before, current = _rows(plan["before"]), _rows(after)
     changes = [dict(c, restore=before[c["id"]]) for c in plan["changes"]]
     ids = sorted(c["id"] for c in changes)
-    return dict(action="restore", scope=_scope(ids), changes=changes, expected=[current[i] for i in ids])
+    restore_plan = dict(action="restore", scope=_scope(ids), changes=changes, expected=[current[i] for i in ids])
+    if plan.get("ignoreSelection"):
+        restore_plan["ignoreSelection"] = True
+    return restore_plan
 
 
 class _Scene:
@@ -417,18 +439,56 @@ class _Scene:
         if not reconciling:
             _check(self.ctx["context_ok"](), "工程、会话或指令已改变。")
 
-    async def read(self, scope: Json) -> Json:
-        await self.guard()
-        result = await _execute(
-            self.bridge,
-            self.sid,
-            dict(op="read", scope=scope, identity=self.binding["sceneIdentity"], selection=self.selection),
+    def _resolve_target_ref(self, target_ref: str, *, agent: Any = None) -> tuple[str, Json]:
+        trefs = self.ctx.get("_targetRefs")
+        entry = trefs.get(target_ref) if isinstance(trefs, dict) else None
+        _check(isinstance(entry, dict), "无效或已过期的 targetRef，请重新定位目标。")
+        scene_id_key = _digest(self.binding.get("sceneIdentity") or {})
+        _check(
+            entry.get("studioId") == self.sid and entry.get("sceneIdentityKey") == scene_id_key,
+            "targetRef 不属于当前 Studio 工程或场景，请重新定位。",
         )
+        vs = getattr(agent, "viewport_stream", None) if agent is not None else None
+        cur_gen = getattr(vs, "_generation", None) if vs is not None else None
+        if cur_gen is not None and entry.get("streamGeneration") not in (None, cur_gen):
+            raise ValueError("视口流代次已变化，targetRef 已失效，请重新定位。")
+        if entry.get("editable", True) is False or entry.get("spatialVerified", True) is False:
+            raise ValueError("该 targetRef 仅基于未对齐相机画面（image_only），不可用于精准编辑，请重新定位。")
+        primary = entry.get("primary") if isinstance(entry.get("primary"), dict) else {}
+        target_id = str(entry.get("targetId") or primary.get("instanceId") or primary.get("id") or "").strip()
+        _check(bool(target_id), "targetRef 缺少有效实例 ID，无法定位唯一目标。")
+        return target_id, entry
+
+    async def read(self, scope: Json, *, ignore_selection: bool = False) -> Json:
+        await self.guard()
+        payload: Json = dict(op="read", scope=scope, identity=self.binding["sceneIdentity"])
+        if not ignore_selection:
+            payload["selection"] = self.selection
+        result = await _execute(self.bridge, self.sid, payload)
         _check(result["ok"], result.get("error", "读取失败。"))
         _check(self.ctx["context_ok"](), "工程、会话或指令已改变。")
         return result
 
-    async def inspect(self, args: Json) -> Json:
+    async def inspect(self, args: Json, *, agent: Any = None) -> Json:
+        if args.get("targetRef"):
+            target_id, _ = self._resolve_target_ref(args["targetRef"], agent=agent)
+            scope = _scope([target_id])
+            result = await self.read(scope, ignore_selection=True)
+            state = result["state"]
+            _check(bool(state.get("parts")), "目标实例已不存在或已被替换（未找到对应部件），请重新定位。")
+            data = _view(state, self.binding, scope, [])
+            data["focus"] = result.get("focus")
+            data["targetRef"] = args["targetRef"]
+            data["targetId"] = target_id
+            return dict(
+                ok=True,
+                mutated=False,
+                verified=True,
+                data=data,
+                status="verified",
+                evidence=dict(studioId=self.sid, fingerprint=_digest(state), targetId=target_id),
+                summary=f"已按 targetRef 读取目标实例的 {data['count']} 个部件。",
+            )
         scope = args or ({"picks": _picks(self.ctx)} if self.ctx["selection"] else {})
         result = await self.read(scope)
         state = result["state"]
@@ -511,6 +571,8 @@ class _Scene:
         viewport_size = None
         resolved_camera: Json | None = None
         spatial_alignment = bound_frame.get("alignment", "image_only") if isinstance(bound_frame, dict) else "live_studio"
+        spatial_verified = True
+        editable = True
         scene_id_key = _digest(self.binding.get("sceneIdentity") or {})
         obs_id_arg = str(args.get("observationId") or "").strip() or None
         observation_id: str | None = obs_id_arg
@@ -589,19 +651,26 @@ class _Scene:
                 if ref_ok and isinstance(ref_entry.get("primary"), dict):
                     candidates.append(_norm_cand(ref_entry["primary"]))
                     observation_id = ref_entry.get("observationId") or observation_id
+                    spatial_verified = bool(ref_entry.get("spatialVerified", True))
+                    editable = bool(ref_entry.get("editable", True))
+                    if ref_entry.get("alignment"):
+                        spatial_alignment = str(ref_entry["alignment"])
 
             # 2) Scoped observation pool ONLY (never bleed across frames, generations, or studios)
             if not candidates:
                 scoped_pool: list[Json] = []
+                source_obs_rec: Json | None = None
                 if validated_obs_rec is not None:
+                    source_obs_rec = validated_obs_rec
                     scoped_pool.extend(_norm_cand(c) for c in (validated_obs_rec.get("candidates") or []) if isinstance(c, dict))
                 elif frame_id is not None:
                     scope_key = (self.sid, scene_id_key, frame_id, generation)
                     latest_obs_id = obs_index.get(scope_key)
                     if latest_obs_id and isinstance(observations.get(latest_obs_id), dict):
                         observation_id = latest_obs_id
+                        source_obs_rec = observations[latest_obs_id]
                         scoped_pool.extend(
-                            _norm_cand(c) for c in (observations[latest_obs_id].get("candidates") or []) if isinstance(c, dict)
+                            _norm_cand(c) for c in (source_obs_rec.get("candidates") or []) if isinstance(c, dict)
                         )
                 else:
                     # No frameId/observationId given: use only active localHighlight + latest observation for this studio/scene
@@ -618,7 +687,13 @@ class _Scene:
                             and (cur_gen is None or obs_rec.get("streamGeneration") in (None, cur_gen))
                         ):
                             observation_id = latest_obs_id
+                            source_obs_rec = obs_rec
                             scoped_pool.extend(_norm_cand(c) for c in (obs_rec.get("candidates") or []) if isinstance(c, dict))
+                if isinstance(source_obs_rec, dict):
+                    spatial_verified = bool(source_obs_rec.get("spatialVerified", True))
+                    editable = bool(source_obs_rec.get("editable", True))
+                    if source_obs_rec.get("alignment"):
+                        spatial_alignment = str(source_obs_rec["alignment"])
 
                 # Allow active localHighlight only when not querying a specific observationId and generation/scope match
                 if isinstance(active_hl, dict) and obs_id_arg is None:
@@ -698,27 +773,58 @@ class _Scene:
                 payload["box"] = args["box"]
             res = await _execute(self.bridge, self.sid, payload)
             await self.guard()
+            if vs is not None:
+                post_gen = getattr(vs, "_generation", None)
+                if cur_gen is not None and post_gen != cur_gen:
+                    return dict(
+                        ok=False,
+                        mutated=False,
+                        verified=False,
+                        status="rejected",
+                        errorCode="STALE_FRAME",
+                        error="Viewport stream generation changed during 3D raycast; discarding stale resolve result.",
+                        data={"frameId": frame_id, "generation": generation, "currentGeneration": post_gen},
+                        summary="空间定位期间视口流代次已变化（STALE_FRAME），已丢弃过期结果。",
+                    )
+                if frame_id is not None and hasattr(vs, "get_frame") and vs.get_frame(frame_id, generation=generation) is None:
+                    return dict(
+                        ok=False,
+                        mutated=False,
+                        verified=False,
+                        status="rejected",
+                        errorCode="STALE_FRAME",
+                        error=f"Frame {frame_id} expired or invalidated during 3D raycast.",
+                        data={"frameId": frame_id, "generation": generation},
+                        summary=f"空间定位期间帧 {frame_id} 已失效（STALE_FRAME），已丢弃过期结果。",
+                    )
             _check(res.get("ok") is True, res.get("error", "Studio 空间定位失败。"))
             candidates = [_norm_cand(c) for c in (res.get("candidates") or []) if isinstance(c, dict)]
             viewport_size = res.get("viewportSize")
             resolved_camera = res.get("camera") if isinstance(res.get("camera"), dict) else None
 
             # Verify bound frame camera alignment using the unified drift check shared with viewport_stream
-            if isinstance(bound_frame, dict) and isinstance(bound_frame.get("camera"), dict) and isinstance(resolved_camera, dict):
-                from gas.engines.viewport_stream import cameras_drifted
+            if isinstance(bound_frame, dict):
+                if isinstance(bound_frame.get("camera"), dict) and isinstance(resolved_camera, dict):
+                    from gas.engines.viewport_stream import cameras_drifted
 
-                if cameras_drifted(bound_frame["camera"], resolved_camera):
-                    return dict(
-                        ok=False,
-                        mutated=False,
-                        verified=False,
-                        status="rejected",
-                        errorCode="CAMERA_DRIFTED",
-                        error=f"Studio camera moved since frame {frame_id} was captured; refusing mismatched 3D raycast.",
-                        data={"frameId": frame_id, "generation": generation, "frameCamera": bound_frame["camera"], "currentCamera": resolved_camera},
-                        summary=f"帧 {frame_id} 捕获后相机已移动（CAMERA_DRIFTED），已拒绝按旧画面误定位。",
-                    )
-                spatial_alignment = "camera_aligned"
+                    if cameras_drifted(bound_frame["camera"], resolved_camera):
+                        return dict(
+                            ok=False,
+                            mutated=False,
+                            verified=False,
+                            status="rejected",
+                            errorCode="CAMERA_DRIFTED",
+                            error=f"Studio camera moved since frame {frame_id} was captured; refusing mismatched 3D raycast.",
+                            data={"frameId": frame_id, "generation": generation, "frameCamera": bound_frame["camera"], "currentCamera": resolved_camera},
+                            summary=f"帧 {frame_id} 捕获后相机已移动（CAMERA_DRIFTED），已拒绝按旧画面误定位。",
+                        )
+                    spatial_alignment = "camera_aligned"
+                    spatial_verified = True
+                    editable = True
+                else:
+                    spatial_alignment = "image_only"
+                    spatial_verified = False
+                    editable = False
 
             # Record this fresh observation under a unique observationId scoped by (studioId, sceneIdentity, frameId, generation)
             observation_id = f"obs_{uuid.uuid4().hex[:12]}"
@@ -732,6 +838,9 @@ class _Scene:
                     "frameId": frame_id,
                     "generation": generation,
                     "streamGeneration": generation if generation is not None else cur_gen,
+                    "alignment": spatial_alignment,
+                    "spatialVerified": spatial_verified,
+                    "editable": editable,
                     "candidates": [dict(c) for c in candidates],
                     "createdAt": time.time(),
                 }
@@ -747,12 +856,16 @@ class _Scene:
             if isinstance(store, dict):
                 store[target_ref] = {
                     "targetRef": target_ref,
+                    "targetId": str(primary.get("instanceId") or primary.get("id") or ""),
                     "studioId": self.sid,
                     "sceneIdentityKey": scene_id_key,
                     "observationId": observation_id,
                     "frameId": frame_id,
                     "generation": generation,
                     "streamGeneration": generation if generation is not None else cur_gen,
+                    "alignment": spatial_alignment,
+                    "spatialVerified": spatial_verified,
+                    "editable": editable,
                     "primary": primary,
                     "candidates": candidates,
                     "createdAt": time.time(),
@@ -764,6 +877,8 @@ class _Scene:
             "frameId": frame_id,
             "generation": generation,
             "alignment": spatial_alignment,
+            "spatialVerified": spatial_verified,
+            "editable": editable,
             "count": len(candidates),
             "candidates": candidates,
             "primary": primary,
@@ -787,51 +902,117 @@ class _Scene:
         cam_pos = args.get("cameraPosition")
         look_at = args.get("lookAtPosition")
         label = str(args.get("label") or "").strip()
+        use_live = bool(args.get("useLiveFrame")) or args.get("frameId") is not None or args.get("generation") is not None
         raw_bytes: bytes | None = None
         source = "studio_bridge"
+        frame_id_out: int | None = None
+        gen_out: int | None = None
+        measured_camera: Json | None = None
+        camera_measured = False
         errors: list[str] = []
 
-        if hasattr(self.bridge, "capture_image"):
-            tmp_dir = Path(self.ctx["dataDir"]) / "evidence" / "_tmp"
-            tmp_dir.mkdir(parents=True, exist_ok=True)
-            tmp_file = tmp_dir / f"cap_{_digest([self.sid, label, cam_pos, look_at])[:12]}.png"
-            try:
-                out = await self.bridge.capture_image(
-                    tmp_file,
-                    studio_id=self.sid,
-                    camera_position=cam_pos,
-                    look_at_position=look_at,
-                )
-                out_path = Path(out)
-                if out_path.is_file():
-                    raw_bytes = out_path.read_bytes()
-                    out_path.unlink(missing_ok=True)
-            except Exception as exc:
-                errors.append(f"capture_image: {exc}")
-                tmp_file.unlink(missing_ok=True)
-
-        if not raw_bytes and hasattr(self.bridge, "capture_edit_viewport"):
-            try:
-                raw_bytes = await self.bridge.capture_edit_viewport()
-                source = "studio_edit_viewport"
-            except Exception as exc:
-                errors.append(f"capture_edit_viewport: {exc}")
-
-        if not raw_bytes and agent is not None:
-            vs = getattr(agent, "viewport_stream", None)
-            if vs is not None and hasattr(vs, "get_latest_frame_jpeg"):
+        vs = getattr(agent, "viewport_stream", None) if agent is not None else None
+        if use_live:
+            _check(vs is not None, "视口流不可用，无法截取同帧画面。")
+            req_fid = args.get("frameId")
+            req_gen = args.get("generation")
+            if req_fid is not None:
+                snap = vs.get_frame(req_fid, generation=req_gen) if hasattr(vs, "get_frame") else None
+                if snap is None:
+                    return dict(
+                        ok=False,
+                        mutated=False,
+                        verified=False,
+                        status="rejected",
+                        errorCode="STALE_FRAME",
+                        error=f"Frame {req_fid} is unavailable or stream generation changed.",
+                        data={"frameId": req_fid, "generation": req_gen},
+                        summary=f"帧 {req_fid} 已过期或流代次变化（STALE_FRAME）。",
+                    )
+            else:
+                snap = vs.get_latest_frame_snapshot() if hasattr(vs, "get_latest_frame_snapshot") else None
+                if snap is None:
+                    return dict(
+                        ok=False,
+                        mutated=False,
+                        verified=False,
+                        status="rejected",
+                        errorCode="NO_LIVE_FRAME",
+                        error="No fresh live frame available in viewport_stream.",
+                        data={"frameId": req_fid, "generation": req_gen},
+                        summary="视口流当前没有可用实时帧（NO_LIVE_FRAME）。",
+                    )
+                if req_gen is not None and snap.get("generation") != req_gen:
+                    return dict(
+                        ok=False,
+                        mutated=False,
+                        verified=False,
+                        status="rejected",
+                        errorCode="STALE_FRAME",
+                        error=f"Latest live frame generation {snap.get('generation')} does not match requested generation {req_gen}.",
+                        data={"frameId": snap.get("frameId"), "generation": req_gen, "currentGeneration": snap.get("generation")},
+                        summary="实时帧代次与请求不一致（STALE_FRAME）。",
+                    )
+            raw_bytes = bytes(snap["jpeg"])
+            source = "viewport_stream"
+            frame_id_out = snap.get("frameId")
+            gen_out = snap.get("generation")
+            if snap.get("alignment") == "camera_aligned" and isinstance(snap.get("camera"), dict):
+                measured_camera = dict(snap["camera"])
+                camera_measured = True
+        else:
+            if hasattr(self.bridge, "capture_image"):
+                tmp_dir = Path(self.ctx["dataDir"]) / "evidence" / "_tmp"
+                tmp_dir.mkdir(parents=True, exist_ok=True)
+                tmp_file = tmp_dir / f"cap_{_digest([self.sid, label, cam_pos, look_at])[:12]}.png"
                 try:
-                    frame = vs.get_latest_frame_jpeg()
-                    if frame and frame[0]:
-                        raw_bytes = bytes(frame[0])
-                        source = "viewport_stream"
+                    out = await self.bridge.capture_image(
+                        tmp_file,
+                        studio_id=self.sid,
+                        camera_position=cam_pos,
+                        look_at_position=look_at,
+                    )
+                    out_path = Path(out)
+                    if out_path.is_file():
+                        raw_bytes = out_path.read_bytes()
+                        out_path.unlink(missing_ok=True)
                 except Exception as exc:
-                    errors.append(f"viewport_stream: {exc}")
+                    errors.append(f"capture_image: {exc}")
+                    tmp_file.unlink(missing_ok=True)
+
+            if not raw_bytes and hasattr(self.bridge, "capture_edit_viewport"):
+                try:
+                    raw_bytes = await self.bridge.capture_edit_viewport()
+                    source = "studio_edit_viewport"
+                except Exception as exc:
+                    errors.append(f"capture_edit_viewport: {exc}")
+
+            if not raw_bytes and vs is not None:
+                if hasattr(vs, "get_latest_frame_snapshot"):
+                    try:
+                        snap = vs.get_latest_frame_snapshot()
+                        if snap and snap.get("jpeg"):
+                            raw_bytes = bytes(snap["jpeg"])
+                            source = "viewport_stream"
+                            frame_id_out = snap.get("frameId")
+                            gen_out = snap.get("generation")
+                            if snap.get("alignment") == "camera_aligned" and isinstance(snap.get("camera"), dict):
+                                measured_camera = dict(snap["camera"])
+                                camera_measured = True
+                    except Exception as exc:
+                        errors.append(f"viewport_stream: {exc}")
+                if not raw_bytes and hasattr(vs, "get_latest_frame_jpeg"):
+                    try:
+                        frame = vs.get_latest_frame_jpeg()
+                        if frame and frame[0]:
+                            raw_bytes = bytes(frame[0])
+                            source = "viewport_stream"
+                    except Exception as exc:
+                        errors.append(f"viewport_stream: {exc}")
 
         err_msg = "; ".join(errors) or "Studio 未返回图像"
         _check(bool(raw_bytes), f"无法获取实机画面：{err_msg}")
         requested_camera = {"position": cam_pos, "lookAt": look_at} if (cam_pos or look_at) else None
-        measured_camera = None
         record = _evidence.save_screenshot_evidence(
             Path(self.ctx["dataDir"]),
             str(self.ctx.get("projectId") or ""),
@@ -843,6 +1024,9 @@ class _Scene:
             camera=measured_camera,
             requested_camera=requested_camera,
             source=source,
+            frame_id=frame_id_out,
+            generation=gen_out,
+            camera_measured=camera_measured,
         )
         return dict(
             ok=True,
@@ -854,7 +1038,7 @@ class _Scene:
             summary=f"已截取实机画面（证据 {record['evidenceId']}，{record['bytes']} 字节）。",
         )
 
-    async def prepare(self, db: sqlite3.Connection, token: str, name: str, args: Json) -> Json:
+    async def prepare(self, db: sqlite3.Connection, token: str, name: str, args: Json, *, agent: Any = None) -> Json:
         plan: Json
         if name == "scene.undo":
             original = _lookup(db, args["undoToken"])
@@ -865,12 +1049,26 @@ class _Scene:
             plan = _undo_plan(original)
         elif name == "scene.create":
             plan = dict(action="create", scope={"modelId": token}, **args)
+        elif args.get("targetRef"):
+            target_id, _ = self._resolve_target_ref(args["targetRef"], agent=agent)
+            plan = dict(
+                action="patch",
+                scope=_scope([target_id]),
+                ignoreSelection=True,
+                targetRef=args["targetRef"],
+                targetId=target_id,
+                changes=args["changes"],
+            )
         else:
             plan = dict(action="patch", scope=_patch_scope(self.ctx, args["changes"]), **args)
         scope = plan["scope"]
-        before = (await self.read(scope))["state"]
+        ignore_sel = bool(plan.get("ignoreSelection"))
+        before = (await self.read(scope, ignore_selection=ignore_sel))["state"]
         if name == "scene.patch":
-            data = _view(before, self.binding, scope, self.selection)
+            if ignore_sel:
+                _check(bool(before.get("parts")), "目标实例已不存在或已被替换（未找到对应部件），已停止写入。")
+            eff_sel = [] if ignore_sel else self.selection
+            data = _view(before, self.binding, scope, eff_sel)
             versions = {p["id"]: p["fingerprint"] for p in data["parts"] if not p["locked"]}
             _check(
                 all(versions.get(c["id"]) == c["fingerprint"] for c in args["changes"]),
@@ -909,13 +1107,17 @@ class _Scene:
             )
         if action == "remove":
             _check(not after.get("model") and not after["parts"], "撤销后模型仍存在。")
-        data = _view(after, self.binding, plan["scope"], record["selection"])
+        eff_sel = [] if plan.get("ignoreSelection") else record["selection"]
+        data = _view(after, self.binding, plan["scope"], eff_sel)
         changed = (
             [c["id"] for c in plan["changes"]]
             if "changes" in plan
             else list(_rows(after if action == "create" else plan["before"]))
         )
         data["changedIds"] = changed
+        if plan.get("targetRef"):
+            data["targetRef"] = plan["targetRef"]
+            data["targetId"] = plan.get("targetId")
         label = {"create": "创建", "patch": "修改", "remove": "撤销创建", "restore": "恢复"}[action]
         receipt = dict(
             ok=True,
@@ -939,7 +1141,7 @@ class _Scene:
         record.update(after=after, result=receipt, status="verified")
         return receipt
 
-    async def write(self, db: sqlite3.Connection, name: str, args: Json) -> Json:
+    async def write(self, db: sqlite3.Connection, name: str, args: Json, *, agent: Any = None) -> Json:
         ctx = self.ctx
         _check(ctx["runId"] and ctx["callId"], "缺少写入操作编号。")
         token = "scene_" + _digest([ctx["projectId"], ctx["runId"], ctx["callId"]])[:32]
@@ -951,13 +1153,26 @@ class _Scene:
             if "result" in record:
                 return dict(record["result"], replayed=True)
         else:
-            plan = await self.prepare(db, token, name, args)
-            await self.guard()
+            check_cb = ctx.get("_checkCommitBoundary")
+            try:
+                plan = await self.prepare(db, token, name, args, agent=agent)
+                await self.guard()
+            except ValueError:
+                if callable(check_cb):
+                    abort = check_cb()
+                    if isinstance(abort, dict):
+                        return abort
+                raise
+            if callable(check_cb):
+                abort = check_cb()
+                if isinstance(abort, dict):
+                    return abort
+            ignore_sel = bool(plan.get("ignoreSelection"))
             record = dict(
                 status="sent",
                 binding=self.binding,
                 digest=digest,
-                selection=self.selection,
+                selection=[] if ignore_sel else self.selection,
                 runId=ctx["runId"],
                 callId=ctx["callId"],
                 plan=plan,
@@ -966,10 +1181,11 @@ class _Scene:
             # writers in other processes. Never hold a SQLite transaction across await.
             with db:
                 db.execute("INSERT INTO scene_ops VALUES(?,?,'sent',?)", (token, self.sid, _encode(record)))
+            write_payload = dict(plan, op="write")
+            if not ignore_sel:
+                write_payload["selection"] = self.selection
             try:
-                result = await _execute(
-                    self.bridge, self.sid, dict(plan, op="write", selection=self.selection)
-                )
+                result = await _execute(self.bridge, self.sid, write_payload)
             except Exception:
                 # Lost acknowledgement: only the independent read below may resolve it.
                 result = None
@@ -1190,7 +1406,7 @@ async def invoke(agent: Any, name: str, args: dict, ctx: dict) -> dict:
         _check(ctx.get("allowStudio", True) and ctx["context_ok"](), "Studio 上下文不可用。")
         scene = _Scene(agent.studio_bridge, ctx)
         if name == "scene.inspect":
-            return await scene.inspect(args)
+            return await scene.inspect(args, agent=agent)
         if name == "scene.overview":
             return await scene.overview(args)
         if name == "scene.probe":
@@ -1212,7 +1428,7 @@ async def invoke(agent: Any, name: str, args: dict, ctx: dict) -> dict:
                     token TEXT PRIMARY KEY, studio TEXT NOT NULL, status TEXT NOT NULL, record TEXT NOT NULL);
                 CREATE UNIQUE INDEX IF NOT EXISTS scene_pending ON scene_ops(studio) WHERE status='sent';
             """)
-            receipt = await scene.write(db, write_name, write_args)
+            receipt = await scene.write(db, write_name, write_args, agent=agent)
         if placed_meta is not None and receipt.get("ok") and receipt.get("verified"):
             draft, placement = placed_meta
             place_name = write_args["name"]

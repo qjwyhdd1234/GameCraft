@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import ctypes
 import json
 import math
@@ -715,6 +716,7 @@ class ViewportStreamManager:
         self._last_highlight_event: dict[str, Any] | None = None
         self._selection_request_seq: int = 0
         self._selection_epoch: int = 0
+        self._pending_pick_seq: int | None = None
         self._latest_camera: dict[str, Any] | None = None
         self._latest_camera_ts: float = 0.0
         self._latest_camera_wall_ts: float = 0.0
@@ -875,6 +877,7 @@ class ViewportStreamManager:
         self._frame_width = 0
         self._frame_height = 0
         self._selection_epoch += 1
+        self._pending_pick_seq = None
         had_highlight = self._local_highlight is not None
         self._local_highlight = None
         self._active_focus = {}
@@ -928,6 +931,7 @@ class ViewportStreamManager:
     ) -> dict[str, Any] | None:
         if bump_epoch:
             self._selection_epoch += 1
+            self._pending_pick_seq = None
         now_ts = time.time()
         if not isinstance(highlight, dict) or not (highlight.get("fullName") or highlight.get("instanceId")):
             if self._local_highlight is None:
@@ -1024,6 +1028,33 @@ class ViewportStreamManager:
             ver = int(self._highlight_version)
             ev = dict(self._last_highlight_event) if isinstance(self._last_highlight_event, dict) else None
             return hl, ver, ev
+
+    def begin_pick_request(self) -> tuple[int, int, int]:
+        """Synchronously register a new pick, clearing stale local highlight before async raycast."""
+        with self._lock:
+            self._selection_request_seq += 1
+            req_seq = self._selection_request_seq
+            self._pending_pick_seq = req_seq
+            if self._local_highlight is not None:
+                self._local_highlight = None
+                self._highlight_version += 1
+                self._last_highlight_event = {
+                    "action": "clear",
+                    "reason": "pick_pending",
+                    "highlightVersion": self._highlight_version,
+                    "highlight": None,
+                    "updatedAt": time.time(),
+                }
+            return (self._generation, self._selection_epoch, req_seq)
+
+    def is_pick_pending(self) -> bool:
+        with self._lock:
+            return self._pending_pick_seq is not None
+
+    def cancel_pending_pick(self, req_seq: int | None = None) -> None:
+        with self._lock:
+            if req_seq is None or self._pending_pick_seq == req_seq:
+                self._pending_pick_seq = None
 
     def get_latest_frame_snapshot(self, *, max_age_sec: float = 5.0) -> dict[str, Any] | None:
         """Return an atomic snapshot of the latest frame and its binding metadata."""
@@ -1846,40 +1877,80 @@ return "OK"
         viewport_rect_px: list[float] | tuple[float, float, float, float] | None = None,
         crop_rect_px: list[float] | tuple[float, float, float, float] | None = None,
         subimage_size_px: list[int] | tuple[int, int] | None = None,
+        _preallocated_ticket: tuple[int, int, int] | None = None,
     ) -> dict[str, Any]:
         """Cast a 3D ray from normalized (u, v) on the live canvas, returning 3-tier hierarchy & 2D boxes (read-only by default)."""
-        bound: dict[str, Any] | None = None
-        if frame_id is not None:
-            bound = self.get_frame(frame_id, generation=generation)
-            if bound is None:
-                return {
-                    "ok": False,
-                    "errorCode": "STALE_FRAME",
-                    "error": f"Frame {frame_id} is unavailable or stream generation changed",
-                    "frameId": frame_id,
-                    "generation": generation,
-                }
-        if subimage_point_px is not None:
-            orig_sz = (bound or {}).get("originalSizePx") or [max(1, self._frame_width), max(1, self._frame_height)]
-            crop_r = crop_rect_px or (bound or {}).get("cropRectPx") or [0, 0, orig_sz[0], orig_sz[1]]
-            vp_r = viewport_rect_px or crop_r
-            sub_sz = subimage_size_px or (bound or {}).get("imageSizePx") or [max(1, self._frame_width), max(1, self._frame_height)]
-            mapped = map_subimage_point_to_viewport_uv(
-                subimage_point_px,
-                original_size_px=orig_sz,
-                viewport_rect_px=vp_r,
-                crop_rect_px=crop_r,
-                subimage_size_px=sub_sz,
+        if _preallocated_ticket is not None:
+            start_gen, start_epoch, req_seq = _preallocated_ticket
+        else:
+            with self._lock:
+                start_gen = self._generation
+                start_epoch = self._selection_epoch
+                self._selection_request_seq += 1
+                req_seq = self._selection_request_seq
+                self._pending_pick_seq = req_seq
+        try:
+            bound: dict[str, Any] | None = None
+            if frame_id is not None:
+                bound = self.get_frame(frame_id, generation=generation)
+                if bound is None:
+                    return {
+                        "ok": False,
+                        "errorCode": "STALE_FRAME",
+                        "error": f"Frame {frame_id} is unavailable or stream generation changed",
+                        "frameId": frame_id,
+                        "generation": generation,
+                    }
+            if subimage_point_px is not None:
+                orig_sz = (bound or {}).get("originalSizePx") or [max(1, self._frame_width), max(1, self._frame_height)]
+                crop_r = crop_rect_px or (bound or {}).get("cropRectPx") or [0, 0, orig_sz[0], orig_sz[1]]
+                vp_r = viewport_rect_px or crop_r
+                sub_sz = subimage_size_px or (bound or {}).get("imageSizePx") or [max(1, self._frame_width), max(1, self._frame_height)]
+                mapped = map_subimage_point_to_viewport_uv(
+                    subimage_point_px,
+                    original_size_px=orig_sz,
+                    viewport_rect_px=vp_r,
+                    crop_rect_px=crop_r,
+                    subimage_size_px=sub_sz,
+                )
+                if not mapped.get("ok"):
+                    return mapped
+                uv_pair = mapped["uv"]
+                u = float(uv_pair[0])
+                v = float(uv_pair[1])
+            u = max(0.0, min(1.0, float(u)))
+            v = max(0.0, min(1.0, float(v)))
+            self.boost_activity(3.0)
+            selection_stmt = "Selection:Set({target})" if sync_selection else "-- read-only highlight: do not mutate Studio Selection"
+            return await self._pick_at_uv_exec(
+                u,
+                v,
+                bound=bound,
+                frame_id=frame_id,
+                generation=generation,
+                sync_selection=sync_selection,
+                selection_stmt=selection_stmt,
+                start_gen=start_gen,
+                start_epoch=start_epoch,
+                req_seq=req_seq,
             )
-            if not mapped.get("ok"):
-                return mapped
-            uv_pair = mapped["uv"]
-            u = float(uv_pair[0])
-            v = float(uv_pair[1])
-        u = max(0.0, min(1.0, float(u)))
-        v = max(0.0, min(1.0, float(v)))
-        self.boost_activity(3.0)
-        selection_stmt = "Selection:Set({target})" if sync_selection else "-- read-only highlight: do not mutate Studio Selection"
+        finally:
+            self.cancel_pending_pick(req_seq)
+
+    async def _pick_at_uv_exec(
+        self,
+        u: float,
+        v: float,
+        *,
+        bound: dict[str, Any] | None,
+        frame_id: int | None,
+        generation: int | None,
+        sync_selection: bool,
+        selection_stmt: str,
+        start_gen: int,
+        start_epoch: int,
+        req_seq: int,
+    ) -> dict[str, Any]:
         luau = f"""
 local HttpService = game:GetService("HttpService")
 local Selection = game:GetService("Selection")
@@ -2003,11 +2074,6 @@ return HttpService:JSONEncode({{
     box = outerBox,
 }})
 """
-        with self._lock:
-            start_gen = self._generation
-            start_epoch = self._selection_epoch
-            self._selection_request_seq += 1
-            req_seq = self._selection_request_seq
         try:
             res = await self.studio_bridge.execute_luau(luau)
             data = _extract_luau_json(res)
@@ -2912,6 +2978,71 @@ return HttpService:JSONEncode({{
         stop_ws = asyncio.Event()
         cam_wake = asyncio.Event()
         pending_cam: dict[str, dict[str, float]] = {}
+        active_pick_task: asyncio.Task[Any] | None = None
+        active_pick_req_seq: Any = None
+        active_pick_ticket: tuple[int, int, int] | None = None
+
+        async def _cancel_active_pick(*, send_stale_ack: bool) -> None:
+            nonlocal active_pick_task, active_pick_req_seq, active_pick_ticket
+            old_task = active_pick_task
+            old_req_seq = active_pick_req_seq
+            old_ticket = active_pick_ticket
+            active_pick_task = None
+            active_pick_req_seq = None
+            active_pick_ticket = None
+            if old_ticket is not None:
+                self.cancel_pending_pick(old_ticket[2])
+            if old_task is not None and not old_task.done():
+                old_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await old_task
+                if send_stale_ack and not stop_ws.is_set():
+                    stale_ack: dict[str, Any] = {
+                        "type": "pick_ack",
+                        "ok": False,
+                        "stale": True,
+                        "errorCode": "STALE_PICK",
+                        "error": "Pick superseded by a newer click or highlight change",
+                    }
+                    if old_req_seq is not None:
+                        stale_ack["requestSeq"] = old_req_seq
+                    with contextlib.suppress(Exception):
+                        await websocket.send_json(stale_ack)
+
+        async def _run_pick(msg: dict[str, Any], ticket: tuple[int, int, int]) -> None:
+            nonlocal active_pick_task, active_pick_req_seq, active_pick_ticket
+            raw_fid = msg.get("frameId")
+            raw_gen = msg.get("generation")
+            raw_req_seq = msg.get("requestSeq")
+            try:
+                res = await self.pick_at_uv(
+                    float(msg.get("u", 0.5)),
+                    float(msg.get("v", 0.5)),
+                    frame_id=int(raw_fid) if raw_fid is not None else None,
+                    generation=int(raw_gen) if raw_gen is not None else None,
+                    sync_selection=bool(msg.get("syncSelection", False)),
+                    subimage_point_px=msg.get("subimagePointPx"),
+                    viewport_rect_px=msg.get("viewportRectPx"),
+                    crop_rect_px=msg.get("cropRectPx"),
+                    subimage_size_px=msg.get("subimageSizePx"),
+                    _preallocated_ticket=ticket,
+                )
+                if stop_ws.is_set() or active_pick_ticket != ticket:
+                    return
+                ack_payload = {"type": "pick_ack", **res}
+                if raw_req_seq is not None:
+                    ack_payload["requestSeq"] = raw_req_seq
+                await websocket.send_json(ack_payload)
+                await websocket.send_json({"type": "status", **self.status()})
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                pass
+            finally:
+                if active_pick_ticket == ticket:
+                    active_pick_task = None
+                    active_pick_req_seq = None
+                    active_pick_ticket = None
 
         async def _camera_flush_loop() -> None:
             while not stop_ws.is_set():
@@ -2931,6 +3062,7 @@ return HttpService:JSONEncode({{
                         break
 
         async def _recv_loop() -> None:
+            nonlocal active_pick_task, active_pick_req_seq, active_pick_ticket
             try:
                 while not stop_ws.is_set():
                     msg = await websocket.receive_json()
@@ -2987,25 +3119,11 @@ return HttpService:JSONEncode({{
                         await websocket.send_json({"type": "bookmark_ack", **res})
                         await websocket.send_json({"type": "status", **self.status()})
                     elif mtype == "pick":
-                        raw_fid = msg.get("frameId")
-                        raw_gen = msg.get("generation")
-                        raw_req_seq = msg.get("requestSeq")
-                        res = await self.pick_at_uv(
-                            float(msg.get("u", 0.5)),
-                            float(msg.get("v", 0.5)),
-                            frame_id=int(raw_fid) if raw_fid is not None else None,
-                            generation=int(raw_gen) if raw_gen is not None else None,
-                            sync_selection=bool(msg.get("syncSelection", False)),
-                            subimage_point_px=msg.get("subimagePointPx"),
-                            viewport_rect_px=msg.get("viewportRectPx"),
-                            crop_rect_px=msg.get("cropRectPx"),
-                            subimage_size_px=msg.get("subimageSizePx"),
-                        )
-                        ack_payload = {"type": "pick_ack", **res}
-                        if raw_req_seq is not None:
-                            ack_payload["requestSeq"] = raw_req_seq
-                        await websocket.send_json(ack_payload)
-                        await websocket.send_json({"type": "status", **self.status()})
+                        ticket = self.begin_pick_request()
+                        await _cancel_active_pick(send_stale_ack=True)
+                        active_pick_ticket = ticket
+                        active_pick_req_seq = msg.get("requestSeq")
+                        active_pick_task = asyncio.create_task(_run_pick(msg, ticket))
                     elif mtype == "sync_selection":
                         res = await self.sync_selection_to_studio(
                             instance_id=msg.get("instanceId"),
@@ -3014,6 +3132,7 @@ return HttpService:JSONEncode({{
                         await websocket.send_json({"type": "sync_selection_ack", **res})
                         await websocket.send_json({"type": "status", **self.status()})
                     elif mtype == "set_highlight":
+                        await _cancel_active_pick(send_stale_ack=True)
                         stored = self.set_local_highlight(msg.get("highlight"))
                         await websocket.send_json({"type": "set_highlight_ack", "ok": True, "highlight": stored})
                     elif mtype == "locate":
@@ -3088,6 +3207,10 @@ return HttpService:JSONEncode({{
             pass
         finally:
             stop_ws.set()
+            if active_pick_ticket is not None:
+                self.cancel_pending_pick(active_pick_ticket[2])
+            if active_pick_task is not None and not active_pick_task.done():
+                active_pick_task.cancel()
             recv_task.cancel()
             cam_wake.set()
             cam_task.cancel()

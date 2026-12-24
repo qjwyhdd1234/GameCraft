@@ -6,6 +6,71 @@ from .contracts import digest, infer_operation_effect, infer_operation_target, u
 from .tools import READS
 
 
+def check_write_commit_boundary(
+    agent,
+    ctx: dict,
+    *,
+    target: str = "",
+    effect: str = "",
+) -> dict | None:
+    """Re-verify context, pending user steer, pending pick, and highlight version right before write commit."""
+    ctx_ok = ctx.get("context_ok")
+    if callable(ctx_ok) and not ctx_ok():
+        return {
+            "ok": False,
+            "verified": False,
+            "mutated": False,
+            "status": "rejected",
+            "code": "CONTEXT_CHANGED",
+            "summary": "工程、会话或指令已改变，已取消本次写入。",
+            "target": target,
+            "effect": effect,
+        }
+    sid = ctx.get("sessionId")
+    steer_broker = getattr(agent, "steer_broker", None)
+    if sid and steer_broker is not None and hasattr(steer_broker, "has_pending") and steer_broker.has_pending(sid):
+        return {
+            "ok": False,
+            "verified": False,
+            "mutated": False,
+            "status": "stale_target",
+            "code": "USER_STEER_PENDING",
+            "summary": "收到用户追加指令，已放弃旧写入并交由模型重新决策。",
+            "target": target,
+            "effect": effect,
+        }
+    vp_stream = getattr(agent, "viewport_stream", None)
+    if vp_stream is not None:
+        if hasattr(vp_stream, "is_pick_pending") and vp_stream.is_pick_pending():
+            return {
+                "ok": False,
+                "verified": False,
+                "mutated": False,
+                "status": "stale_target",
+                "code": "TARGET_PENDING",
+                "summary": "用户正在更新目标点选，已放弃旧写入并交由模型按最新目标重新决策。",
+                "target": target,
+                "effect": effect,
+            }
+        expected_hl_ver = ctx.get("expectedHighlightVersion")
+        if (
+            expected_hl_ver is not None
+            and hasattr(vp_stream, "get_highlight_version")
+            and vp_stream.get_highlight_version() != expected_hl_ver
+        ):
+            return {
+                "ok": False,
+                "verified": False,
+                "mutated": False,
+                "status": "stale_target",
+                "code": "TARGET_CHANGED",
+                "summary": "用户已更新目标高亮，已放弃旧写入并交由模型按最新目标重新决策。",
+                "target": target,
+                "effect": effect,
+            }
+    return None
+
+
 async def execute(agent, ctx, decision, registry, step, *, approval=None):
     tool, args = decision.tool, decision.args
     journal = agent.journal
@@ -44,49 +109,9 @@ async def execute(agent, ctx, decision, registry, step, *, approval=None):
     async with agent.write_lock:
         is_task_op = tool.startswith("task.")
         if not is_task_op:
-            ctx_ok = ctx.get("context_ok")
-            if callable(ctx_ok) and not ctx_ok():
-                return {
-                    "ok": False,
-                    "verified": False,
-                    "mutated": False,
-                    "status": "rejected",
-                    "code": "CONTEXT_CHANGED",
-                    "summary": "工程、会话或指令已改变，已取消本次写入。",
-                    "target": target,
-                    "effect": effect,
-                }
-            sid = ctx.get("sessionId")
-            steer_broker = getattr(agent, "steer_broker", None)
-            if sid and steer_broker is not None and hasattr(steer_broker, "has_pending") and steer_broker.has_pending(sid):
-                return {
-                    "ok": False,
-                    "verified": False,
-                    "mutated": False,
-                    "status": "stale_target",
-                    "code": "USER_STEER_PENDING",
-                    "summary": "收到用户追加指令，已放弃旧写入并交由模型重新决策。",
-                    "target": target,
-                    "effect": effect,
-                }
-            vp_stream = getattr(agent, "viewport_stream", None)
-            expected_hl_ver = ctx.get("expectedHighlightVersion")
-            if (
-                vp_stream is not None
-                and expected_hl_ver is not None
-                and hasattr(vp_stream, "get_highlight_version")
-                and vp_stream.get_highlight_version() != expected_hl_ver
-            ):
-                return {
-                    "ok": False,
-                    "verified": False,
-                    "mutated": False,
-                    "status": "stale_target",
-                    "code": "TARGET_CHANGED",
-                    "summary": "用户已更新目标高亮，已放弃旧写入并交由模型按最新目标重新决策。",
-                    "target": target,
-                    "effect": effect,
-                }
+            abort = check_write_commit_boundary(agent, ctx, target=target, effect=effect)
+            if abort is not None:
+                return abort
         approval_id = "" if is_task_op else str(ctx.get("approvalId") or "").strip()
         effective_approval = None if is_task_op else (approval if approval is not None else ctx.get("approval"))
         verdict = authz.authorize_operation(ctx, tool, args, approval=effective_approval)
@@ -181,6 +206,11 @@ async def execute(agent, ctx, decision, registry, step, *, approval=None):
                 journal.record_progress(key, progress)
 
         ctx["persistProgress"] = _persist_progress
+        prev_boundary_cb = ctx.get("_checkCommitBoundary")
+        if not is_task_op:
+            ctx["_checkCommitBoundary"] = lambda: check_write_commit_boundary(
+                agent, ctx, target=target, effect=effect
+            )
         if tool in ("model.create", "model.patch"):
             _persist_progress(
                 {
@@ -196,7 +226,7 @@ async def execute(agent, ctx, decision, registry, step, *, approval=None):
             if not isinstance(r, dict):
                 state = "unknown"
                 r = {"ok": False, "verified": False, "summary": f"工具返回无效结果：{type(r).__name__}"}
-            elif r.get("status") in ("unknown", "partial"):
+            elif r.get("status") in ("unknown", "partial", "stale_target"):
                 state = r["status"]
             elif r.get("ok") is True and r.get("verified") is True:
                 state = "verified" if r.get("mutated") else "no_change"
@@ -211,6 +241,11 @@ async def execute(agent, ctx, decision, registry, step, *, approval=None):
         except BaseException:
             journal.mark(key, "unknown")
             raise
+        finally:
+            if prev_boundary_cb is None:
+                ctx.pop("_checkCommitBoundary", None)
+            else:
+                ctx["_checkCommitBoundary"] = prev_boundary_cb
 
 
 def _bound(agent, project, session, token):

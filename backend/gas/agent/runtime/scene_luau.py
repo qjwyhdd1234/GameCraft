@@ -409,7 +409,7 @@ if next(wanted) or next(paths) then
             end
         end
         if next(wanted) then
-            local id=o:GetAttribute("GameCraftObjectId")
+            local id=o:GetAttribute("GameCraftObjectId") or o:GetAttribute("gc_id")
             if s.debug or (id and wanted[id]) then
                 id=oid(o)
                 if wanted[id] then
