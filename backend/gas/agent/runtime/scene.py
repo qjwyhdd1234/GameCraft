@@ -25,8 +25,8 @@ SCHEMAS: dict[str, str] = {
         "Use returned parts[].id and fingerprint verbatim for patch."
     ),
     "scene.overview": (
-        '{"root?":"Workspace","maxDepth?":3,"maxItems?":120} reads live Studio hierarchy, '
-        "class counts, spatial bounds, terrain flag, and basic Lighting parameters (read-only)."
+        '{"root?":"Workspace","maxDepth?":3,"maxItems?":120} reads live Studio hierarchy '
+        "(maxDepth 1..6, maxItems 1..300), class counts, spatial bounds, terrain flag, and basic Lighting parameters (read-only)."
     ),
     "scene.probe": (
         '{"kind":"ground|raycast|overlap","origin":[x,y,z],"direction?":[x,y,z],'
@@ -52,9 +52,10 @@ SCHEMAS: dict[str, str] = {
         'light {"color":"#RRGGBB","brightness":2,"range":12}. Anchored. No code.'
     ),
     "scene.patch": (
-        '{"targetRef?":"tref_...","changes":[{"id":"...","fingerprint":"...","set":{"color":"#FFFFFF"}}]}. '
-        "One inspected selection, targetRef, or created model per batch. Only changed fields: position, "
-        "rotation, size, color, material, transparency, canCollide. Same formats as create."
+        '{"targetRef?":"tref_...","changes":[{"id":"...","fingerprint":"...","set":{"color":"#FFFFFF"},"detachSurfaceSnaps?":false}]} '
+        'or {"targetRef?":"tref_...","modelId?":"...","modelTransform":{"deltaPosition":[dx,dy,dz],"deltaRotation?":[rx,ry,rz]}}. '
+        "Connected parts still allow color/material/transparency/canCollide edits; transform on Snap/Glue-only parts requires detachSurfaceSnaps:true; "
+        "use modelTransform for whole-Model PivotTo."
     ),
     "scene.place_model": (
         '{"draftId":"...","versionId?":"...","name?":"...","position?":[x,y,z],'
@@ -255,29 +256,60 @@ def _validate(name: str, args: Json) -> None:
         if "scale" in args:
             _check(_number(args["scale"], 0.05, 100), "scale must be 0.05..100")
     else:
-        _check(
-            set(args) in ({"changes"}, {"targetRef", "changes"})
-            and isinstance(args["changes"], list)
-            and 1 <= len(args["changes"]) <= _LIMIT,
-            SCHEMAS[name],
-        )
-        if "targetRef" in args:
-            _check(_name(args["targetRef"]), "Invalid targetRef")
-        seen = set()
-        for c in args["changes"]:
+        if "modelTransform" in args:
             _check(
-                isinstance(c, dict)
-                and set(c) == {"id", "fingerprint", "set"}
-                and _name(c["id"])
-                and c["id"] not in seen
-                and _name(c["fingerprint"])
-                and isinstance(c["set"], dict)
-                and c["set"]
-                and set(c["set"]) <= _FIELDS,
+                set(args) <= {"modelTransform", "targetRef", "modelId"}
+                and not ("targetRef" in args and "modelId" in args),
                 SCHEMAS[name],
             )
-            _fields(c["set"])
-            seen.add(c["id"])
+            if "targetRef" in args:
+                _check(_name(args["targetRef"]), "Invalid targetRef")
+            if "modelId" in args:
+                _check(_name(args["modelId"]), "Invalid modelId")
+            mt = args["modelTransform"]
+            _check(
+                isinstance(mt, dict)
+                and "deltaPosition" in mt
+                and set(mt) <= {"deltaPosition", "deltaRotation"},
+                "modelTransform requires deltaPosition [dx,dy,dz] and optional deltaRotation [rx,ry,rz]",
+            )
+            dp = mt["deltaPosition"]
+            _check(
+                isinstance(dp, list) and len(dp) == 3 and all(_number(n, -100000, 100000) for n in dp),
+                "deltaPosition requires three numbers",
+            )
+            if "deltaRotation" in mt:
+                dr = mt["deltaRotation"]
+                _check(
+                    isinstance(dr, list) and len(dr) == 3 and all(_number(n, -3600, 3600) for n in dr),
+                    "deltaRotation requires three numbers",
+                )
+        else:
+            _check(
+                set(args) in ({"changes"}, {"targetRef", "changes"})
+                and isinstance(args["changes"], list)
+                and 1 <= len(args["changes"]) <= _LIMIT,
+                SCHEMAS[name],
+            )
+            if "targetRef" in args:
+                _check(_name(args["targetRef"]), "Invalid targetRef")
+            seen = set()
+            for c in args["changes"]:
+                _check(
+                    isinstance(c, dict)
+                    and {"id", "fingerprint", "set"} <= set(c) <= {"id", "fingerprint", "set", "detachSurfaceSnaps"}
+                    and _name(c["id"])
+                    and c["id"] not in seen
+                    and _name(c["fingerprint"])
+                    and isinstance(c["set"], dict)
+                    and c["set"]
+                    and set(c["set"]) <= _FIELDS,
+                    SCHEMAS[name],
+                )
+                if "detachSurfaceSnaps" in c:
+                    _check(type(c["detachSurfaceSnaps"]) is bool, "detachSurfaceSnaps must be boolean")
+                _fields(c["set"])
+                seen.add(c["id"])
 
 
 async def resolve_studio_binding(
@@ -321,6 +353,59 @@ async def resolve_studio_binding(
     )
 
 
+def _non_empty_meta(v: Any) -> bool:
+    return v is not None and str(v).strip() != ""
+
+
+def _targets_compatible(bound: Json | None, live: Json | None) -> bool:
+    """Compare Studio target metadata while allowing one-way completion of empty display fields."""
+    b = bound if isinstance(bound, dict) else {}
+    l = live if isinstance(live, dict) else {}
+    # Stable identity fields: file, placeId, universeId
+    b_file, l_file = b.get("file"), l.get("file")
+    if _non_empty_meta(b_file):
+        if not _non_empty_meta(l_file) or str(b_file) != str(l_file):
+            return False
+    for key in ("placeId", "universeId"):
+        bv, lv = b.get(key), l.get(key)
+        if _non_empty_meta(bv) and _non_empty_meta(lv) and str(bv) != str(lv):
+            return False
+        if _non_empty_meta(bv) and str(bv) != "0" and not _non_empty_meta(lv):
+            return False
+    # Display-only fields: name, placeName (allow empty -> non-empty completion; reject non-empty mismatch)
+    for key in ("name", "placeName"):
+        bv, lv = b.get(key), l.get(key)
+        if _non_empty_meta(bv) and _non_empty_meta(lv) and str(bv) != str(lv):
+            return False
+    return True
+
+
+def _target_compatible(bound_target: Json, live_target: Json) -> bool:
+    if str(bound_target.get("studioId") or "") != str(live_target.get("studioId") or ""):
+        return False
+    bf, lf = bound_target.get("studioFile"), live_target.get("studioFile")
+    if _non_empty_meta(bf) and _non_empty_meta(lf) and str(bf) != str(lf):
+        return False
+    return _targets_compatible(bound_target.get("studioTarget"), live_target.get("studioTarget"))
+
+
+def studio_binding_compatible(bound: Json, live: Json) -> bool:
+    """Check stable Studio identity (studioId, studioTarget, sceneIdentity) without failing on Selection or metadata completion."""
+    if not _target_compatible(bound, live):
+        return False
+    if bound.get("sceneIdentity") and live.get("sceneIdentity") != bound.get("sceneIdentity"):
+        return False
+    return True
+
+
+def _bindings_compatible(bound: Json, live: Json) -> bool:
+    return (
+        bound.get("projectId") == live.get("projectId")
+        and bound.get("sessionId") == live.get("sessionId")
+        and studio_binding_compatible(bound, live)
+    )
+
+
 async def _target(bridge: StudioBridge) -> Json:
     binding = await resolve_studio_binding(bridge, poll_attempts=2, poll_delay=0.2)
     _check(binding["studioBound"] and binding["target"] is not None, "请只打开一个可编辑的 Studio 工程并停止试玩。")
@@ -346,8 +431,9 @@ async def bind(bridge: StudioBridge) -> dict:
         result["ok"] and result.get("identity") and isinstance(result.get("selection"), list),
         result.get("error", "Studio 身份读取失败。"),
     )
-    _check(await _target(bridge) == target, "Studio 工程已切换。")
-    return dict(target, sceneIdentity=result["identity"], sceneSelection=result["selection"])
+    live_target = await _target(bridge)
+    _check(_target_compatible(target, live_target), "Studio 工程已切换。")
+    return dict(live_target, sceneIdentity=result["identity"], sceneSelection=result["selection"])
 
 
 def _picks(ctx: Json) -> list[Json]:
@@ -410,7 +496,20 @@ def _check_expected_instance_handles(state: Json, expected_handles: dict[str, st
 def _view(state: Json, binding: Json, scope: Json, selection: list) -> Json:
     model = scope.get("modelId")
     version = _digest([binding, scope, selection, state])
-    fields = _FIELDS | {"name", "className", "id", "path", "locked", "anchored", "shape", "light"}
+    fields = _FIELDS | {
+        "name",
+        "className",
+        "id",
+        "path",
+        "locked",
+        "anchored",
+        "shape",
+        "light",
+        "connections",
+        "connectionCount",
+        "editableFields",
+        "transformConstraints",
+    }
     parts = []
     for p in state["parts"]:
         part = {k: v for k, v in p.items() if k in fields}
@@ -419,6 +518,10 @@ def _view(state: Json, binding: Json, scope: Json, selection: list) -> Json:
     data = dict(parts=parts, count=len(parts))
     if model:
         data["modelId"] = model
+    if state.get("modelPivot"):
+        data["modelPivot"] = state["modelPivot"]
+    if state.get("modelRootId"):
+        data["modelRootId"] = state["modelRootId"]
     return data
 
 
@@ -430,11 +533,52 @@ def _patch_scope(ctx: Json, changes: list[Json]) -> Json:
     return {"picks": picks} if picks else {}
 
 
+def _compute_pivot_after(before_pivot: list[float], model_transform: Json) -> list[float]:
+    """Compute expected 12-component CFrame after deltaPosition + optional deltaRotation."""
+    px, py, pz = float(before_pivot[0]), float(before_pivot[1]), float(before_pivot[2])
+    rot_mat = [
+        [float(before_pivot[3]), float(before_pivot[4]), float(before_pivot[5])],
+        [float(before_pivot[6]), float(before_pivot[7]), float(before_pivot[8])],
+        [float(before_pivot[9]), float(before_pivot[10]), float(before_pivot[11])],
+    ]
+    dp = model_transform.get("deltaPosition") or [0.0, 0.0, 0.0]
+    nx, ny, nz = px + float(dp[0]), py + float(dp[1]), pz + float(dp[2])
+    dr = model_transform.get("deltaRotation")
+    if isinstance(dr, list) and len(dr) == 3:
+        rot_mat = _mat_mul(rot_mat, _rot_mat_xyz_deg([float(v) for v in dr]))
+    return [
+        nx, ny, nz,
+        rot_mat[0][0], rot_mat[0][1], rot_mat[0][2],
+        rot_mat[1][0], rot_mat[1][1], rot_mat[1][2],
+        rot_mat[2][0], rot_mat[2][1], rot_mat[2][2],
+    ]
+
+
+def _pivot_close(a: list | None, b: list | None, tol: float = 0.002) -> bool:
+    if not (isinstance(a, list) and isinstance(b, list) and len(a) == 12 and len(b) == 12):
+        return False
+    return all(abs(float(a[i]) - float(b[i])) <= tol for i in range(12))
+
+
 def _check_patch(plan: Json, after: Json) -> bool:
     """Studio checks requested values. Independently compare everything outside that delta."""
     before, live = _rows(plan["before"]), _rows(after)
     if before.keys() != live.keys() or plan["before"].get("model") != after.get("model"):
         return False
+    action = plan.get("action")
+    if action in ("model_transform", "model_transform_restore"):
+        if not _pivot_close(after.get("modelPivot"), plan.get("expectedPivot")):
+            return False
+        for key, b_row in before.items():
+            l_row = live[key]
+            for field, val in b_row.items():
+                if field in ("position", "rotation", "frame", "revision"):
+                    continue
+                if l_row.get(field) != val:
+                    return False
+            if action == "model_transform" and l_row.get("revision") != plan["token"]:
+                return False
+        return True
     expected = dict(before)
     for c in plan["changes"]:
         key = c["id"]
@@ -446,7 +590,9 @@ def _check_patch(plan: Json, after: Json) -> bool:
             allowed.add("rgb")
         if allowed & {"position", "rotation"}:
             allowed.add("frame")
-        expected[key] = {**before[key], **{k: live[key][k] for k in allowed}, "revision": plan["token"]}
+        if c.get("detachSurfaceSnaps"):
+            allowed.update({"connections", "connectionCount", "editableFields", "transformConstraints", "children"})
+        expected[key] = {**before[key], **{k: live[key][k] for k in allowed if k in live[key]}, "revision": plan["token"]}
     return expected == live
 
 
@@ -454,9 +600,30 @@ def _undo_plan(original: Json) -> Json:
     plan, after = original["plan"], original["after"]
     if plan["action"] == "create":
         return dict(action="remove", before=after, scope=plan["scope"])
+    if plan["action"] == "model_transform":
+        before, current = _rows(plan["before"]), _rows(after)
+        restore_pivot = plan["before"].get("modelPivot")
+        _check(isinstance(restore_pivot, list) and len(restore_pivot) == 12, "缺少原模型 Pivot 快照，无法撤销。")
+        restore_plan: Json = dict(
+            action="model_transform_restore",
+            scope=plan["scope"],
+            restorePivot=restore_pivot,
+            expectedPivot=restore_pivot,
+            restoreRevisions={pid: p.get("revision", "") for pid, p in before.items()},
+            expected=list(after["parts"]),
+        )
+        if plan.get("ignoreSelection"):
+            restore_plan["ignoreSelection"] = True
+        return restore_plan
     _check(plan["action"] == "patch", "不能撤销撤销操作。")
     before, current = _rows(plan["before"]), _rows(after)
-    changes = [dict(c, restore=before[c["id"]]) for c in plan["changes"]]
+    detached = original.get("detachedJoints") if isinstance(original.get("detachedJoints"), dict) else {}
+    changes = []
+    for c in plan["changes"]:
+        entry = dict(c, restore=before[c["id"]])
+        if detached.get(c["id"]):
+            entry["restoreJoints"] = detached[c["id"]]
+        changes.append(entry)
     ids = sorted(c["id"] for c in changes)
     restore_plan = dict(action="restore", scope=_scope(ids), changes=changes, expected=[current[i] for i in ids])
     if plan.get("ignoreSelection"):
@@ -478,7 +645,7 @@ class _Scene:
         )
 
     async def guard(self, *, reconciling: bool = False) -> None:
-        _check(await _target(self.bridge) == self.target, "Studio 实例或工程已切换。")
+        _check(_target_compatible(self.target, await _target(self.bridge)), "Studio 实例或工程已切换。")
         if not reconciling:
             _check(self.ctx["context_ok"](), "工程、会话或指令已改变。")
 
@@ -700,6 +867,10 @@ class _Scene:
             data["targetId"] = target_id
         if model_id:
             data["modelId"] = model_id
+        if full_data.get("modelPivot"):
+            data["modelPivot"] = full_data["modelPivot"]
+        if full_data.get("modelRootId"):
+            data["modelRootId"] = full_data["modelRootId"]
         if target_ref:
             summary_text = (
                 f"已按 targetRef 读取目标实例的 {len(page_parts)}/{total_parts} 个部件" + ("（还有下一页）。" if has_more else "。")
@@ -1279,12 +1450,40 @@ class _Scene:
         if name == "scene.undo":
             original = _lookup(db, args["undoToken"])
             _check(
-                original and original["binding"] == self.binding and original["status"] == "verified",
+                original and _bindings_compatible(original["binding"], self.binding) and original["status"] == "verified",
                 "未找到此工程与会话的可撤销操作。",
             )
             plan = _undo_plan(original)
         elif name == "scene.create":
             plan = dict(action="create", scope={"modelId": token}, **args)
+        elif name == "scene.patch" and "modelTransform" in args:
+            if args.get("targetRef"):
+                target_id, entry = self._resolve_target_ref(args["targetRef"], agent=agent, require_editable=True)
+                exp_handle = str(entry.get("instanceHandle") or (entry.get("primary") or {}).get("instanceHandle") or "").strip()
+                plan = dict(
+                    action="model_transform",
+                    scope=_canonical_target_scope(target_id, exp_handle),
+                    ignoreSelection=True,
+                    readLimit=_READ_LIMIT,
+                    targetRef=args["targetRef"],
+                    targetId=target_id,
+                    modelTransform=args["modelTransform"],
+                )
+            elif args.get("modelId"):
+                plan = dict(
+                    action="model_transform",
+                    scope={"modelId": args["modelId"]},
+                    readLimit=_READ_LIMIT,
+                    modelTransform=args["modelTransform"],
+                )
+            else:
+                picks = _picks(self.ctx)
+                plan = dict(
+                    action="model_transform",
+                    scope={"picks": picks} if picks else {},
+                    readLimit=_READ_LIMIT,
+                    modelTransform=args["modelTransform"],
+                )
         elif args.get("targetRef"):
             target_id, entry = self._resolve_target_ref(args["targetRef"], agent=agent, require_editable=True)
             exp_handle = str(entry.get("instanceHandle") or (entry.get("primary") or {}).get("instanceHandle") or "").strip()
@@ -1302,7 +1501,13 @@ class _Scene:
         scope = plan["scope"]
         ignore_sel = bool(plan.get("ignoreSelection"))
         before = (await self.read(scope, ignore_selection=ignore_sel, read_limit=_READ_LIMIT))["state"]
-        if name == "scene.patch":
+        if name == "scene.patch" and plan["action"] == "model_transform":
+            if ignore_sel:
+                _check(bool(before.get("parts")), "目标模型已不存在或已被替换，已停止写入。")
+                _check_expected_instance_handles(before, scope.get("expectedHandles"))
+            _check(isinstance(before.get("modelPivot"), list) and len(before["modelPivot"]) == 12, "目标不是单个可变换的 Model，无法执行 modelTransform。")
+            plan["expectedPivot"] = _compute_pivot_after(before["modelPivot"], args["modelTransform"])
+        elif name == "scene.patch":
             if ignore_sel:
                 _check(bool(before.get("parts")), "目标实例已不存在或已被替换（未找到对应部件），已停止写入。")
                 _check_expected_instance_handles(before, scope.get("expectedHandles"))
@@ -1315,7 +1520,7 @@ class _Scene:
             )
         elif name == "scene.create":
             _check(not before.get("model"), "模型标识已存在。")
-        elif plan["action"] == "restore":
+        elif plan["action"] in ("restore", "model_transform_restore"):
             _check(plan.pop("expected") == before["parts"], "部件已修改，停止撤销。")
         else:
             _check(plan["before"] == before, "模型已修改，停止撤销。")
@@ -1335,7 +1540,7 @@ class _Scene:
         await self.guard(reconciling=True)
         after = result["state"]
         _check(result.get("matched") is True, "Studio 回读与预期不符。")
-        if action in ("patch", "restore"):
+        if action in ("patch", "restore", "model_transform", "model_transform_restore"):
             _check(_check_patch(plan, after), "目标或未选部件发生额外变化。")
             # The ID-only readback has different roots from a selected model.
             after["roots"] = plan["before"]["roots"]
@@ -1351,13 +1556,20 @@ class _Scene:
         changed = (
             [c["id"] for c in plan["changes"]]
             if "changes" in plan
-            else list(_rows(after if action == "create" else plan["before"]))
+            else list(_rows(after if action in ("create", "model_transform", "model_transform_restore") else plan["before"]))
         )
         data["changedIds"] = changed
         if plan.get("targetRef"):
             data["targetRef"] = plan["targetRef"]
             data["targetId"] = plan.get("targetId")
-        label = {"create": "创建", "patch": "修改", "remove": "撤销创建", "restore": "恢复"}[action]
+        label = {
+            "create": "创建",
+            "patch": "修改",
+            "remove": "撤销创建",
+            "restore": "恢复",
+            "model_transform": "整体变换",
+            "model_transform_restore": "恢复整体变换",
+        }[action]
         receipt = dict(
             ok=True,
             verified=True,
@@ -1375,7 +1587,7 @@ class _Scene:
                 unchangedCount=max(0, len(after["parts"]) - len(changed)),
             ),
         )
-        if action in ("create", "patch"):
+        if action in ("create", "patch", "model_transform"):
             receipt["undoToken"] = plan["token"]
         record.update(after=after, result=receipt, status="verified")
         return receipt
@@ -1445,6 +1657,8 @@ class _Scene:
                 with db:
                     _finish(db, record)
                 return rejected
+            if isinstance(result, dict) and isinstance(result.get("detachedJoints"), dict):
+                record["detachedJoints"] = result["detachedJoints"]
         try:
             receipt = await self.reconcile(record)
             with db:
@@ -1727,7 +1941,7 @@ async def recover(agent, ctx, op):
     token = "scene_" + _digest([ctx["projectId"], ctx["runId"], op["id"]])[:32]
     with closing(sqlite3.connect(path)) as db:
         record = _lookup(db, token)
-        if not record or record["binding"] != scene.binding or record.get("callId") != op["id"]:
+        if not record or not _bindings_compatible(record["binding"], scene.binding) or record.get("callId") != op["id"]:
             return None
         if record["status"] == "verified":
             return record["result"]

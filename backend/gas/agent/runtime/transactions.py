@@ -565,14 +565,14 @@ async def undo(agent, project, session, token, *, operation_id=_UNSET, scope=_UN
                 from . import scene
 
                 latest = await scene.bind(agent.studio_bridge)
-                if any(ctx.get(k) != v for k, v in latest.items()):
+                if not scene.studio_binding_compatible(ctx, latest):
                     raise ValueError("原实机工程或实例已切换。")
                 fn, name = scene.invoke, "scene.undo"
             elif op["tool"].startswith("script."):
                 from . import scene, scripts
 
                 latest = await scene.bind(agent.studio_bridge)
-                if any(ctx.get(k) != v for k, v in latest.items()):
+                if not scene.studio_binding_compatible(ctx, latest):
                     raise ValueError("原实机工程或实例已切换。")
                 fn, name = scripts.invoke, "script.undo"
             elif op["tool"].startswith("project."):

@@ -7,6 +7,9 @@ import difflib
 import hashlib
 import json
 import re
+import sqlite3
+import time
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -554,6 +557,87 @@ def _undo_store(agent) -> dict[str, dict[str, Any]]:
     return store
 
 
+def _script_ops_db_path(ctx: dict[str, Any]) -> Path | None:
+    data_dir = ctx.get("dataDir")
+    if not data_dir:
+        return None
+    p = Path(data_dir)
+    p.mkdir(parents=True, exist_ok=True)
+    return p / "script_operations.sqlite3"
+
+
+def _ensure_script_ops_table(db: sqlite3.Connection) -> None:
+    db.execute(
+        """
+        CREATE TABLE IF NOT EXISTS script_ops (
+            token TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL,
+            studio_id TEXT NOT NULL,
+            status TEXT NOT NULL,
+            record TEXT NOT NULL,
+            created_at REAL NOT NULL,
+            updated_at REAL NOT NULL
+        )
+        """
+    )
+
+
+def _save_undo_record(agent, ctx: dict[str, Any], token: str, record: dict[str, Any]) -> None:
+    _undo_store(agent)[token] = dict(record)
+    db_path = _script_ops_db_path(ctx)
+    if db_path is None:
+        return
+    now = time.time()
+    with closing(sqlite3.connect(db_path)) as db:
+        _ensure_script_ops_table(db)
+        with db:
+            db.execute(
+                "INSERT OR REPLACE INTO script_ops(token, project_id, studio_id, status, record, created_at, updated_at) "
+                "VALUES (?, ?, ?, 'verified', ?, ?, ?)",
+                (
+                    token,
+                    str(record.get("projectId") or ""),
+                    str(record.get("studioId") or ""),
+                    json.dumps(record, ensure_ascii=False),
+                    now,
+                    now,
+                ),
+            )
+
+
+def _load_undo_record(agent, ctx: dict[str, Any], token: str) -> dict[str, Any] | None:
+    db_path = _script_ops_db_path(ctx)
+    if db_path is not None and db_path.exists():
+        with closing(sqlite3.connect(db_path)) as db:
+            _ensure_script_ops_table(db)
+            row = db.execute("SELECT status, record FROM script_ops WHERE token=?", (token,)).fetchone()
+            if row is not None:
+                status, raw_rec = row[0], row[1]
+                if status != "verified":
+                    return None
+                try:
+                    rec = json.loads(raw_rec)
+                    return rec if isinstance(rec, dict) else None
+                except (TypeError, ValueError):
+                    return None
+    mem = _undo_store(agent).get(token)
+    return dict(mem) if isinstance(mem, dict) else None
+
+
+def _mark_undo_status(agent, ctx: dict[str, Any], token: str, status: str) -> None:
+    _undo_store(agent).pop(token, None)
+    db_path = _script_ops_db_path(ctx)
+    if db_path is None or not db_path.exists():
+        return
+    with closing(sqlite3.connect(db_path)) as db:
+        _ensure_script_ops_table(db)
+        with db:
+            db.execute(
+                "UPDATE script_ops SET status=?, updated_at=? WHERE token=?",
+                (status, time.time(), token),
+            )
+
+
 async def _do_check(agent, args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
     root = ctx.get("root")
     if not root:
@@ -1052,12 +1136,14 @@ async def _do_sync(agent, args: dict[str, Any], ctx: dict[str, Any]) -> dict[str
             },
         }
 
-    # Step 5: Record undo token (server-issued string token bound to projectId + studioId).
+    # Step 5: Persist undo token (server-issued string token bound to projectId + studioId + sceneIdentity).
     undo_token = uid("script_undo")
     undo_record = {
         "token": undo_token,
         "projectId": ctx.get("projectId"),
         "studioId": ctx.get("studioId"),
+        "sceneIdentity": ctx.get("sceneIdentity"),
+        "studioTarget": ctx.get("studioTarget"),
         "studioPath": final_path,
         "instanceHandle": final_handle,
         "instanceId": final_id,
@@ -1070,7 +1156,7 @@ async def _do_sync(agent, args: dict[str, Any], ctx: dict[str, Any]) -> dict[str
         "localPath": local_path,
         "localVersion": local_version,
     }
-    _undo_store(agent)[undo_token] = undo_record
+    _save_undo_record(agent, ctx, undo_token, undo_record)
 
     # Update inspectedScripts cache so chained edits see the new verified state.
     cache = ctx.setdefault("inspectedScripts", {})
@@ -1128,7 +1214,7 @@ async def _do_undo(agent, args: dict[str, Any], ctx: dict[str, Any]) -> dict[str
             "data": {},
         }
     token_key = token_arg.strip()
-    record = _undo_store(agent).get(token_key)
+    record = _load_undo_record(agent, ctx, token_key)
     if not isinstance(record, dict):
         return {
             "ok": False,
@@ -1155,6 +1241,15 @@ async def _do_undo(agent, args: dict[str, Any], ctx: dict[str, Any]) -> dict[str
             "mutated": False,
             "code": "STUDIO_IDENTITY_CHANGED",
             "summary": "当前 Studio 实例与原脚本同步实例不一致，已拒绝撤销。",
+            "data": {},
+        }
+    if record.get("sceneIdentity") and ctx.get("sceneIdentity") and record["sceneIdentity"] != ctx["sceneIdentity"]:
+        return {
+            "ok": False,
+            "verified": False,
+            "mutated": False,
+            "code": "STUDIO_IDENTITY_CHANGED",
+            "summary": "当前 Studio 场景身份与原脚本同步时不一致，已拒绝撤销。",
             "data": {},
         }
 
@@ -1200,7 +1295,7 @@ async def _do_undo(agent, args: dict[str, Any], ctx: dict[str, Any]) -> dict[str
 
     if created:
         if token_key:
-            _undo_store(agent).pop(token_key, None)
+            _mark_undo_status(agent, ctx, token_key, "undone")
         return {
             "ok": True,
             "verified": True,
@@ -1230,7 +1325,7 @@ async def _do_undo(agent, args: dict[str, Any], ctx: dict[str, Any]) -> dict[str
         }
 
     if token_key:
-        _undo_store(agent).pop(token_key, None)
+        _mark_undo_status(agent, ctx, token_key, "undone")
     return {
         "ok": True,
         "verified": True,

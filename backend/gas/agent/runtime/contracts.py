@@ -34,7 +34,7 @@ def infer_operation_target(tool: str, args: dict | None = None, result: dict | N
     result = result if isinstance(result, dict) else {}
     data = result.get("data") if isinstance(result.get("data"), dict) else {}
     for src in (result, data, args):
-        for key in ("studioPath", "localPath", "path", "target", "fullName", "draftId", "modelId", "editor", "objectId"):
+        for key in ("studioPath", "localPath", "path", "root", "target", "fullName", "draftId", "modelId", "editor", "objectId"):
             val = src.get(key)
             if isinstance(val, str) and val.strip():
                 return normalize_target(val)
@@ -92,6 +92,7 @@ class Decision:
     goalId: str = ""
     outcome: str = ""
     visualAssessment: dict | None = None
+    calls: tuple[dict, ...] = ()
 
     @classmethod
     def parse(cls, text):
@@ -116,9 +117,27 @@ class Decision:
             "goalId",
             "outcome",
             "visualAssessment",
+            "calls",
         }
         if not isinstance(item, dict) or set(item) - allowed_fields:
             raise ValueError("未知的决策字段")
+        raw_calls = item.get("calls", None)
+        parsed_calls: tuple[dict, ...] = ()
+        if raw_calls is not None:
+            if item.get("kind") != "observe":
+                raise ValueError("仅允许在 observe 中批量执行只读调用")
+            if not isinstance(raw_calls, list) or not (1 <= len(raw_calls) <= 4):
+                raise ValueError("observe.calls 必须包含 1 到 4 项只读调用")
+            call_list = []
+            for entry in raw_calls:
+                if not isinstance(entry, dict) or set(entry) - {"tool", "args"}:
+                    raise ValueError("observe.calls 条目格式无效")
+                ctool = entry.get("tool")
+                cargs = entry.get("args", {})
+                if not isinstance(ctool, str) or not ctool.strip() or not isinstance(cargs, dict):
+                    raise ValueError("observe.calls 条目缺少有效 tool 或 args")
+                call_list.append({"tool": ctool.strip(), "args": dict(cargs)})
+            parsed_calls = tuple(call_list)
         raw_goals = item.get("goals", ())
         if raw_goals == ():
             parsed_goals: tuple[dict, ...] = ()
@@ -179,6 +198,7 @@ class Decision:
             item.get("goalId", ""),
             item.get("outcome", ""),
             raw_va,
+            parsed_calls,
         )
         if type(decision.final) is not bool or (decision.final and decision.kind != "call"):
             raise ValueError("仅允许最终操作请求确认结束")
@@ -193,7 +213,13 @@ class Decision:
             raise ValueError("工具格式错误")
         if decision.outcome and (decision.kind != "finish" or decision.outcome not in OUTCOMES):
             raise ValueError("无效的结束类型")
-        if decision.kind in ("call", "observe"):
+        if decision.kind == "observe":
+            if decision.calls:
+                if decision.tool or decision.args:
+                    raise ValueError("observe 不能同时指定 tool/args 与 calls")
+            elif not decision.tool:
+                raise ValueError("缺少工具名")
+        elif decision.kind == "call":
             if not decision.tool:
                 raise ValueError("缺少工具名")
         elif (

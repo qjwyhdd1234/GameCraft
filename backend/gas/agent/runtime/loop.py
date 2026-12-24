@@ -11,7 +11,7 @@ from .contracts import Decision, digest, encode, infer_operation_effect, infer_o
 
 SYSTEM = """你是 GameCraft 后台游戏开发 Agent。每次只输出一个原始 JSON 对象，无 Markdown。
 你自己理解用户需求并决定下一步。禁止调用命令行、内置工具、网页或文件，只能输出下面的 JSON 让宿主执行。
-观察 {"kind":"observe","tool":"工具名","args":{}}。
+观察 {"kind":"observe","tool":"工具名","args":{}}；多个独立只读观察可合并为 {"kind":"observe","calls":[{"tool":"工具名","args":{}},...]}（最多4项，仅限只读工具）。
 申请操作 {"kind":"call","tool":"工具名","args":{}}。
 提问 {"kind":"clarify","message":"..."}；给方案选项 {"kind":"propose","message":"..."}；回答或结束 {"kind":"finish","message":"..."}。
 可选字段：taskId（引用当前活跃任务编号）、goals（多目标操作清单，数组项为 {"id","target","effect"}）、goalId（本次调用对应的目标 id）、outcome（仅 finish 可选："answer"|"completed"|"cannot_complete"|"declined"）。
@@ -191,7 +191,86 @@ def _client_supports_images(client) -> bool:
     return bool(fn)
 
 
+def _compact_prompt_payload(base: dict) -> tuple[dict, dict]:
+    """Drop empty default keys and trim older history to reduce prompt bloat without losing state or handles."""
+    compact: dict = {}
+    for k, v in base.items():
+        if k in ("focused", "files", "selections", "steering", "userCorrections") and not v:
+            continue
+        if k in ("role", "feature") and not v:
+            continue
+        if k in ("localHighlight", "pendingUserCorrection") and v is None:
+            continue
+        if k in ("previewOnly", "readOnly") and not v:
+            continue
+        if k == "editor" and not v:
+            continue
+        if k == "selectionCount" and not v:
+            continue
+        if k == "highlightVersion" and not v:
+            continue
+        if k == "history" and isinstance(v, list):
+            recent = v[-6:]
+            trimmed = []
+            for idx, m in enumerate(recent):
+                if not isinstance(m, dict):
+                    continue
+                limit = 1600 if idx >= len(recent) - 2 else 800
+                item = {"id": m.get("id"), "role": m.get("role"), "text": str(m.get("text") or "")[:limit]}
+                refs = m.get("references")
+                if isinstance(refs, dict) and refs:
+                    item["references"] = refs
+                trimmed.append(item)
+            if trimmed:
+                compact["history"] = trimmed
+            continue
+        compact[k] = v
+    system_chars = len(SYSTEM)
+    tools_chars = len(encode(compact.get("tools") or {}))
+    history_chars = len(encode(compact.get("history") or []))
+    results_chars = len(encode(compact.get("results") or []))
+    memory_chars = len(encode(compact.get("memory") or ""))
+    prefs_chars = len(encode(compact.get("preferences") or ""))
+    scene_bucket = {
+        k: compact[k]
+        for k in ("studio", "studioMode", "selections", "editor", "preview", "localHighlight")
+        if k in compact
+    }
+    scene_chars = len(encode(scene_bucket)) if scene_bucket else 0
+    payload_chars = len(encode(compact))
+    breakdown = {
+        "system": system_chars,
+        "tools": tools_chars,
+        "history": history_chars,
+        "results": results_chars,
+        "memory": memory_chars,
+        "preferences": prefs_chars,
+        "scene": scene_chars,
+        "payloadChars": payload_chars,
+        "totalChars": system_chars + payload_chars,
+    }
+    return compact, breakdown
+
+
+def _clear_resolved_read_failures(unresolved_failures: list[dict], tool_name: str, op_target: str) -> list[dict]:
+    """Clear prior read failures for the same target or same read tool with empty target once a retry succeeds."""
+    tgt_key = normalize_target(op_target).lower()
+    kept: list[dict] = []
+    for f in unresolved_failures:
+        if f.get("effect") != "read":
+            kept.append(f)
+            continue
+        f_tgt = normalize_target(f.get("target", "")).lower()
+        if tgt_key and f_tgt == tgt_key:
+            continue
+        if f.get("tool") == tool_name and (not f_tgt or not tgt_key or f_tgt == tgt_key):
+            continue
+        kept.append(f)
+    return kept
+
+
 async def decide(client, prompt, acc, ctx, agent):
+    prompt_breakdown = ctx.pop("_currentPromptBreakdown", None)
     attempt = uid("attempt")
     vs = _visual_state(ctx)
     pending_visuals = list(ctx.pop("_pendingVisualAttachments", None) or ())
@@ -238,7 +317,10 @@ async def decide(client, prompt, acc, ctx, agent):
                     "count": len(pending_visuals),
                 },
             )
-    agent.journal.event(ctx["runId"], "model.request", {"attempt": attempt, **asdict(client.binding)})
+    req_meta = {"attempt": attempt, **asdict(client.binding)}
+    if isinstance(prompt_breakdown, dict):
+        req_meta["promptBreakdown"] = prompt_breakdown
+    agent.journal.event(ctx["runId"], "model.request", req_meta)
     start = time.monotonic()
     try:
         result = await client.ask(SYSTEM, prompt, tuple(base_images))
@@ -350,6 +432,12 @@ async def run(agent, req):
     ctx["timing"] = {}
     events, results, edits = [], [], []
     verified_writes, unresolved_failures = [], []
+    model_total_sec = 0.0
+    tool_total_sec = 0.0
+    prompt_steps = 0
+    prompt_max_chars = 0
+    prompt_sum_chars = 0
+    last_prompt_breakdown: dict = {}
     active_task = ctx.get("activeTask") if isinstance(ctx.get("activeTask"), dict) else None
     task_id = str(active_task.get("id") or "") if active_task else ""
     ctx["taskId"] = task_id
@@ -537,9 +625,19 @@ async def run(agent, req):
                 base["task"] = _task_prompt_view(active_task)
             step_start_hl_ver = cur_hl_ver
             ctx["expectedHighlightVersion"] = step_start_hl_ver
+            compact_payload, prompt_breakdown = _compact_prompt_payload(base)
+            prompt_steps += 1
+            prompt_chars = int(prompt_breakdown.get("totalChars") or 0)
+            prompt_sum_chars += prompt_chars
+            if prompt_chars > prompt_max_chars:
+                prompt_max_chars = prompt_chars
+            last_prompt_breakdown = prompt_breakdown
             await status(f"{binding.model} · 第 {step} 次决策 · 正在等待模型")
+            model_tick = time.monotonic()
+            ctx["_currentPromptBreakdown"] = prompt_breakdown
             async with asyncio.timeout(max(0, 420 - (time.monotonic() - start))):
-                raw = await decide(client, encode(base), acc, ctx, agent)
+                raw = await decide(client, encode(compact_payload), acc, ctx, agent)
+            model_total_sec += time.monotonic() - model_tick
             post_hl_ver = vp_stream.get_highlight_version() if vp_stream is not None and hasattr(vp_stream, "get_highlight_version") else 0
             if agent.steer_broker.has_pending(sid) or post_hl_ver != step_start_hl_ver:
                 ctx.pop("_lastVisualAttemptImages", None)
@@ -630,6 +728,94 @@ async def run(agent, req):
             )
             if d.kind == "observe" and d.final:
                 raise ValueError("读取不支持声明写入完成。")
+            if d.kind == "observe" and d.calls:
+                bad_tools = [c["tool"] for c in d.calls if c["tool"] not in registry or c["tool"] not in tools.READS]
+                if bad_tools:
+                    err_msg = f"观察批量请求仅允许只读工具，包含不可用或写操作工具：{', '.join(bad_tools)}"
+                    results.append({"ok": False, "status": "rejected", "summary": err_msg})
+                    if len(results) > 8:
+                        results.pop(0)
+                    continue
+                batch_tick = time.monotonic()
+                for idx, call_item in enumerate(d.calls):
+                    b_tool = call_item["tool"]
+                    b_label = tools.LABELS.get(b_tool, b_tool)
+                    await emit({"type": "tool_start", "id": f"{rid}_{step}_{idx}", "tool": b_tool, "detail": b_label})
+
+                async def _run_read_item(call_item):
+                    sub_dec = Decision(kind="observe", tool=call_item["tool"], args=call_item["args"], message="")
+                    t0 = time.monotonic()
+                    res_item = await transactions.execute(agent, ctx, sub_dec, registry, step)
+                    return call_item, res_item, round(time.monotonic() - t0, 3)
+
+                batch_out = await asyncio.gather(*(_run_read_item(c) for c in d.calls))
+                tool_total_sec += time.monotonic() - batch_tick
+                for idx, (call_item, br, b_dur) in enumerate(batch_out):
+                    b_tool = call_item["tool"]
+                    b_args = call_item["args"]
+                    b_summary = str(br.get("summary") or br.get("error") or "")[:460]
+                    b_target = str(br.get("target") or infer_operation_target(b_tool, b_args, br))
+                    b_event = dict(
+                        tool=b_tool,
+                        ok=bool(br.get("ok")),
+                        summary=b_summary,
+                        duration_sec=b_dur,
+                        verified=bool(br.get("verified")),
+                        mutated=False,
+                        callId=uid("observe"),
+                        target=b_target,
+                        effect="read",
+                    )
+                    events.append(b_event)
+                    agent.journal.event(rid, "tool", b_event)
+                    await emit({"type": "tool_end", "id": f"{rid}_{step}_{idx}", **b_event})
+                    if br.get("ok") is True and br.get("verified") is True:
+                        unresolved_failures = _clear_resolved_read_failures(unresolved_failures, b_tool, b_target)
+                    elif not br.get("ok"):
+                        fail_entry = dict(
+                            tool=b_tool,
+                            target=b_target,
+                            effect="read",
+                            summary=b_summary,
+                            reason=b_summary,
+                            callId=b_event["callId"],
+                            runId=rid,
+                        )
+                        unresolved_failures.append(fail_entry)
+                    if br.get("ok") and b_tool in ("evidence.read", "scene.capture"):
+                        vs = _visual_state(ctx)
+                        if b_tool == "scene.capture":
+                            vs["imageCaptured"] = True
+                        vis_att = br.get("_visualAttachment")
+                        if vis_att is None and b_tool == "scene.capture":
+                            cap_data = br.get("data") if isinstance(br.get("data"), dict) else {}
+                            cap_path = str(cap_data.get("path") or "")
+                            if cap_path:
+                                vis_att = {
+                                    "evidenceId": cap_data.get("evidenceId"),
+                                    "path": cap_path,
+                                    "sha256": cap_data.get("sha256") or "",
+                                    "bytes": int(cap_data.get("bytes") or 0),
+                                    "mimeType": cap_data.get("mimeType") or "image/png",
+                                }
+                        if isinstance(vis_att, dict) and vis_att.get("path"):
+                            vp = Path(str(vis_att["path"])).resolve()
+                            ev_root = (Path(ctx["dataDir"]) / "evidence").resolve()
+                            if vp.is_file() and vp.is_relative_to(ev_root) and vp.stat().st_size <= 10 * 1024 * 1024:
+                                if _client_supports_images(client):
+                                    vs["imagePrepared"] = True
+                                    queue = ctx.setdefault("_pendingVisualAttachments", [])
+                                    sha = vis_att.get("sha256") or ""
+                                    if not sha or not any(q.get("sha256") == sha for q in queue):
+                                        queue.append(dict(vis_att, path=str(vp)))
+                                        if len(queue) > 4:
+                                            queue.pop(0)
+                                    if isinstance(br.get("data"), dict):
+                                        br["data"]["visualAttachedForNextTurn"] = True
+                    results.append(dict(tool=b_tool, **summarize(br)))
+                    if len(results) > max(8, len(d.calls)):
+                        results.pop(0)
+                continue
             if not d.tool:
                 exit_kind = d.kind
                 outcome = d.outcome
@@ -650,6 +836,8 @@ async def run(agent, req):
             await emit({"type": "tool_start", "id": f"{rid}_{step}", "tool": d.tool, "detail": label})
             tick = time.monotonic()
             r = await transactions.execute(agent, ctx, d, registry, step)
+            step_tool_dur = time.monotonic() - tick
+            tool_total_sec += step_tool_dur
             summary = str(r.get("summary") or r.get("error") or "")[:460]
             op_target = str(r.get("target") or infer_operation_target(d.tool, d.args, r))
             op_effect = str(r.get("effect") or infer_operation_effect(d.tool, d.args))
@@ -657,7 +845,7 @@ async def run(agent, req):
                 tool=d.tool,
                 ok=bool(r.get("ok")),
                 summary=summary,
-                duration_sec=round(time.monotonic() - tick, 3),
+                duration_sec=round(step_tool_dur, 3),
                 verified=bool(r.get("verified")),
                 mutated=bool(r.get("mutated")),
                 callId=ctx.get("callId"),
@@ -723,16 +911,7 @@ async def run(agent, req):
                     )
                 break
             if r.get("ok") is True and r.get("verified") is True and op_effect == "read":
-                tgt_key = normalize_target(op_target).lower()
-                if tgt_key:
-                    unresolved_failures = [
-                        f
-                        for f in unresolved_failures
-                        if not (
-                            f.get("effect") == "read"
-                            and normalize_target(f.get("target", "")).lower() == tgt_key
-                        )
-                    ]
+                unresolved_failures = _clear_resolved_read_failures(unresolved_failures, d.tool, op_target)
             if r.get("mutated") and r.get("verified"):
                 data = r.get("data") or {}
                 ctx.setdefault("refs", {}).update(
@@ -934,12 +1113,28 @@ async def run(agent, req):
         "savedAtSec": saved_at_sec,
         "deliveredAtSec": delivered_at_sec,
     }
-    metrics = acc.finalize(duration_sec=round(time.monotonic() - start, 2))
+    total_turn_sec = round(time.monotonic() - start, 3)
+    host_overhead_sec = round(max(0.0, total_turn_sec - model_total_sec - tool_total_sec), 3)
+    timing_breakdown = {
+        "totalSec": total_turn_sec,
+        "modelTotalSec": round(model_total_sec, 3),
+        "toolTotalSec": round(tool_total_sec, 3),
+        "hostOverheadSec": host_overhead_sec,
+    }
+    prompt_profile = {
+        "steps": prompt_steps,
+        "avgPromptChars": round(prompt_sum_chars / prompt_steps) if prompt_steps else 0,
+        "maxPromptChars": prompt_max_chars,
+        "lastBreakdown": last_prompt_breakdown,
+    }
+    metrics = acc.finalize(duration_sec=round(total_turn_sec, 2))
     metrics.update(
         validResponses=valid,
         attempts=metrics["modelRequests"],
         firstPreviewSec=first_preview_ack_sec,
         milestones=milestones,
+        timingBreakdown=timing_breakdown,
+        promptProfile=prompt_profile,
     )
     result = delivery.finish(
         agent,
