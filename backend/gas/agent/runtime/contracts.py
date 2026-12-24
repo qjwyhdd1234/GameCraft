@@ -171,7 +171,7 @@ def infer_operation_effect(tool: str, args: dict | None = None) -> str:
         return "undo"
     if tool.endswith(".control"):
         return "run"
-    if tool.endswith((".read", ".list", ".inspect", ".overview", ".check", ".search", ".output")):
+    if tool.endswith((".read", ".read_range", ".list", ".inspect", ".overview", ".check", ".search", ".output", ".capture", ".resolve", ".probe")):
         return "read"
     return "modify"
 

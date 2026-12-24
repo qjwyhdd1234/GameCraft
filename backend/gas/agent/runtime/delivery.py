@@ -322,6 +322,7 @@ def finish(
     error_reason="",
     pending_approval=None,
     model_authored=None,
+    budget_report=None,
 ):
     rid, sid, pid = ctx["runId"], ctx["sessionId"], ctx["projectId"]
     writes, unknown, partial = brief(agent.journal, rid)
@@ -454,6 +455,8 @@ def finish(
         visual_state["visualAssessment"] = dict(raw_vs["visualAssessment"])
     if warnings_list:
         receipt["warnings"] = warnings_list
+    if isinstance(budget_report, dict) and budget_report:
+        receipt["budgetReport"] = dict(budget_report)
     gate = dict(
         passed=summary["gatePassed"],
         required=summary["gateRequired"],
@@ -493,6 +496,7 @@ def finish(
         **({"providerReceivedImages": provider_images} if provider_images else {}),
         **({"visualInputUnsupported": True} if ctx.get("visualInputUnsupported") else {}),
         **({"visualStatus": ctx["visualUnsupportedCode"]} if ctx.get("visualUnsupportedCode") else {}),
+        **({"budgetReport": dict(budget_report)} if isinstance(budget_report, dict) and budget_report else {}),
         **({"error": system_error_text} if (not ok and system_error_text) else {}),
     )
     artifact = {}

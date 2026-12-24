@@ -1026,49 +1026,7 @@ def create_app(
                 res["playtestStopped"] = False
         return res
 
-    def _version_mismatch_info() -> dict[str, Any]:
-        disk_ver = ""
-        for cand in (bundle_root() / "version.json", Path(__file__).resolve().parents[2] / "version.json"):
-            try:
-                if cand.is_file():
-                    data = json.loads(cand.read_text(encoding="utf-8"))
-                    disk_ver = str(data.get("version") or "").strip()
-                    if disk_ver:
-                        break
-            except Exception:
-                continue
-        installed_ver = ""
-        if sys.platform == "darwin":
-            plist_path = Path("/Applications/GameCraft.app/Contents/Info.plist")
-            try:
-                if plist_path.is_file():
-                    with plist_path.open("rb") as fh:
-                        pl = plistlib.load(fh)
-                    installed_ver = str(pl.get("CFBundleShortVersionString") or "").strip()
-            except Exception:
-                installed_ver = ""
-        mismatch = bool(
-            (disk_ver and disk_ver != __version__)
-            or (installed_ver and installed_ver != __version__)
-        )
-        target_ver = installed_ver or disk_ver
-        diag = ""
-        if mismatch:
-            diag = (
-                f"当前运行的后端服务为 {__version__}，检测到已安装/磁盘版本为 {target_ver}，"
-                "请完全退出并重启 GameCraft 以生效最新修复。"
-            )
-        return {
-            "diskVersion": disk_ver or None,
-            "installedAppVersion": installed_ver or None,
-            "versionMismatch": mismatch,
-            "restartRecommended": mismatch,
-            "versionDiagnostic": diag or None,
-        }
-
-    @app.get("/api/health")
-    async def health():
-        degraded = bool(getattr(app.state, "degraded_mode", False))
+    def _read_disk_build_identity() -> dict[str, Any]:
         build_meta: dict[str, Any] = {}
         try:
             _candidates = [Path(__file__).resolve().parents[2] / "build_info.json"]
@@ -1089,6 +1047,87 @@ def create_app(
             _exe_inode = None
             _exe_size = None
         return {
+            "buildSha": str(build_meta.get("gitSha") or ""),
+            "buildDirty": build_meta.get("gitDirty"),
+            "buildTime": str(build_meta.get("buildTime") or ""),
+            "executableInode": _exe_inode,
+            "executableSize": _exe_size,
+        }
+
+    from datetime import datetime as _dt, timezone as _tz
+
+    _running_identity = {
+        **_read_disk_build_identity(),
+        "startedAt": _dt.now(_tz.utc).isoformat(),
+    }
+
+    def _version_mismatch_info(
+        running_id: dict[str, Any],
+        disk_id: dict[str, Any],
+    ) -> dict[str, Any]:
+        disk_ver = ""
+        for cand in (bundle_root() / "version.json", Path(__file__).resolve().parents[2] / "version.json"):
+            try:
+                if cand.is_file():
+                    data = json.loads(cand.read_text(encoding="utf-8"))
+                    disk_ver = str(data.get("version") or "").strip()
+                    if disk_ver:
+                        break
+            except Exception:
+                continue
+        installed_ver = ""
+        if sys.platform == "darwin":
+            plist_path = Path("/Applications/GameCraft.app/Contents/Info.plist")
+            try:
+                if plist_path.is_file():
+                    with plist_path.open("rb") as fh:
+                        pl = plistlib.load(fh)
+                    installed_ver = str(pl.get("CFBundleShortVersionString") or "").strip()
+            except Exception:
+                installed_ver = ""
+        ver_mismatch = bool(
+            (disk_ver and disk_ver != __version__)
+            or (installed_ver and installed_ver != __version__)
+        )
+        run_sha = str(running_id.get("buildSha") or "")
+        disk_sha = str(disk_id.get("buildSha") or "")
+        sha_mismatch = bool(run_sha and disk_sha and run_sha != disk_sha)
+        run_ino = running_id.get("executableInode")
+        disk_ino = disk_id.get("executableInode")
+        inode_mismatch = bool(run_ino is not None and disk_ino is not None and run_ino != disk_ino)
+        run_size = running_id.get("executableSize")
+        disk_size = disk_id.get("executableSize")
+        size_mismatch = bool(run_size is not None and disk_size is not None and run_size != disk_size)
+        mismatch = bool(ver_mismatch or sha_mismatch or inode_mismatch or size_mismatch)
+        target_ver = installed_ver or disk_ver or __version__
+        diag = ""
+        if mismatch:
+            reasons: list[str] = []
+            if ver_mismatch:
+                reasons.append(f"版本号变化（运行 {__version__} vs 磁盘/已安装 {target_ver}）")
+            if sha_mismatch:
+                reasons.append(f"构建提交变化（运行 {run_sha} vs 磁盘 {disk_sha}）")
+            if inode_mismatch or size_mismatch:
+                reasons.append(
+                    f"可执行文件已替换（运行 inode={run_ino}/size={run_size} vs 磁盘 inode={disk_ino}/size={disk_size}）"
+                )
+            diag = (
+                f"当前运行的后端进程与磁盘版本不一致（{'；'.join(reasons)}），"
+                "请完全退出并重启 GameCraft 以生效最新修复。"
+            )
+        return {
+            "diskVersion": disk_ver or None,
+            "installedAppVersion": installed_ver or None,
+            "versionMismatch": mismatch,
+            "restartRecommended": mismatch,
+            "versionDiagnostic": diag or None,
+        }
+
+    @app.get("/api/health")
+    async def health():
+        degraded = bool(getattr(app.state, "degraded_mode", False))
+        disk_id = _read_disk_build_identity()
+        return {
             "ok": not degraded,
             "apiReady": True,
             "agentReady": not degraded,
@@ -1097,12 +1136,18 @@ def create_app(
             "orchestratorError": getattr(app.state, "orchestrator_error", None),
             "pid": os.getpid(),
             "executable": sys.executable,
-            "executableInode": _exe_inode,
-            "executableSize": _exe_size,
-            "buildSha": build_meta.get("gitSha") or "",
-            "buildDirty": build_meta.get("gitDirty"),
-            "buildTime": build_meta.get("buildTime") or "",
-            **_version_mismatch_info(),
+            "executableInode": _running_identity["executableInode"],
+            "executableSize": _running_identity["executableSize"],
+            "buildSha": _running_identity["buildSha"],
+            "buildDirty": _running_identity["buildDirty"],
+            "buildTime": _running_identity["buildTime"],
+            "startedAt": _running_identity["startedAt"],
+            "diskBuildSha": disk_id["buildSha"],
+            "diskBuildDirty": disk_id["buildDirty"],
+            "diskBuildTime": disk_id["buildTime"],
+            "diskExecutableInode": disk_id["executableInode"],
+            "diskExecutableSize": disk_id["executableSize"],
+            **_version_mismatch_info(_running_identity, disk_id),
         }
 
     @app.get("/api/agent/runtime-policy")

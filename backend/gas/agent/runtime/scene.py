@@ -70,7 +70,7 @@ Json = dict[str, Any]
 _FIELDS = {"position", "rotation", "size", "color", "material", "transparency", "canCollide"}
 _LIMIT = 96
 _READ_LIMIT = 512
-_INSPECT_CHAR_BUDGET = 16000
+_INSPECT_CHAR_BUDGET = 9600
 
 
 def _check(condition: Any, message: str) -> None:
@@ -923,6 +923,19 @@ class _Scene:
         await self.guard()
         _check(res.get("ok") is True, res.get("error", "Studio 场景概览读取失败。"))
         data = {k: v for k, v in res.items() if k not in ("ok", "request")}
+        data["targetAcquisition"] = {
+            "readOnly": True,
+            "issuesTargetRef": False,
+            "methods": [
+                "studio_selection: 让用户在 Studio 选中目标后调用 scene.inspect({}) 与 scene.patch（不要传 modelId/targetRef）",
+                "visual_resolve: 当实时视口流可用时调用 scene.capture + scene.resolve(uv/box/candidate) 获取 targetRef",
+            ],
+            "rules": [
+                "不要把路径或 debug:... 传作 modelId",
+                "遇到 NO_LIVE_FRAME 不要盲目重试",
+                "不要按同名模糊写入",
+            ],
+        }
         return dict(
             ok=True,
             mutated=False,

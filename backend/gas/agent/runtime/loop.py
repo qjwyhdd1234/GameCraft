@@ -85,6 +85,7 @@ _PRESERVED_SUMMARY_KEYS = (
     "runBoundaryConfirmed",
     "markerConfirmed",
     "editBound",
+    "targetAcquisition",
 )
 
 
@@ -132,7 +133,7 @@ def summarize(r):
         data_copy.pop("base64", None)
         data_copy["base64OmittedFromText"] = True
         result["data"] = data_copy
-    if len(encode(result)) > 36000:
+    if len(encode(result)) > 12000:
         preserved: dict = {}
         for k in _PRESERVED_SUMMARY_KEYS:
             if k in result and result[k] is not None:
@@ -147,10 +148,30 @@ def summarize(r):
             "summary": r.get("summary"),
             **preserved,
             "truncated": True,
-            "excerpt": encode(result)[:20000],
+            "excerpt": encode(result)[:6000],
         }
         return out
     return result
+
+
+def _compact_result_entry(entry):
+    if not isinstance(entry, dict):
+        return entry
+    out = {}
+    for k in ("tool", "ok", "status", "target", "summary", "errorCode", "evidenceId", "nextCursor", "hasMore", "truncated", "reusedObservation"):
+        if k in entry and entry[k] is not None:
+            out[k] = entry[k]
+    data_obj = entry.get("data")
+    if isinstance(data_obj, dict):
+        slim_data = {
+            k: data_obj[k]
+            for k in ("targetRef", "evidenceId", "nextCursor", "hasMore", "errorCode", "modelId", "draftId", "versionId", "targetAcquisition")
+            if k in data_obj and data_obj[k] is not None
+        }
+        if slim_data:
+            out["data"] = slim_data
+    out["compacted"] = True
+    return out
 
 
 def _merge_goals(existing, incoming):
@@ -265,6 +286,13 @@ def _compact_prompt_payload(base: dict) -> tuple[dict, dict]:
             if trimmed:
                 compact["history"] = trimmed
             continue
+        if k == "results" and isinstance(v, list):
+            keep_full_from = max(0, len(v) - 3)
+            compact["results"] = [
+                entry if idx >= keep_full_from else _compact_result_entry(entry)
+                for idx, entry in enumerate(v)
+            ]
+            continue
         compact[k] = v
     system_chars = len(SYSTEM)
     tools_chars = len(encode(compact.get("tools") or {}))
@@ -293,6 +321,13 @@ def _compact_prompt_payload(base: dict) -> tuple[dict, dict]:
     return compact, breakdown
 
 
+_REQUIRED_VERIFICATION_READ_TOOLS = frozenset({"playtest.output", "script.check"})
+_NON_CACHEABLE_READ_TOOLS = frozenset({"playtest.output", "scene.capture", "task.inspect", "evidence.read"})
+_EXPLORATORY_READ_TOOLS = frozenset(
+    {"scene.inspect", "scene.resolve", "scene.overview", "project.read", "project.read_range", "project.list", "script.inspect"}
+)
+
+
 def _clear_resolved_read_failures(
     unresolved_failures: list[dict],
     tool_name: str,
@@ -319,6 +354,121 @@ def _clear_resolved_read_failures(
             continue
         kept.append(f)
     return kept
+
+
+def _mark_superseded_read_failures(
+    unresolved_failures: list[dict],
+    *,
+    tool_name: str,
+    op_target: str = "",
+    verified_targets: set[str] | None = None,
+    is_write: bool = False,
+) -> None:
+    """Tag exploratory read failures as superseded only when newer verified evidence replaces them. Never tag required verification tools."""
+    targets = set(verified_targets or ())
+    if op_target:
+        nt = normalize_target(op_target)
+        if nt:
+            targets.add(nt)
+    for f in unresolved_failures:
+        if f.get("effect") != "read":
+            continue
+        f_tool = str(f.get("tool") or "")
+        if f_tool in _REQUIRED_VERIFICATION_READ_TOOLS:
+            continue
+        f_code = str(f.get("errorCode") or "").strip()
+        if f_tool == "scene.capture" and f_code in ("NO_LIVE_FRAME", "STALE_FRAME"):
+            if is_write or tool_name in ("scene.capture", "scene.inspect", "scene.overview"):
+                f["superseded"] = True
+                f["exploratory"] = True
+                continue
+        if is_write:
+            f_tgt = normalize_target(f.get("target", ""))
+            if f_tgt and f_tgt in targets and f_tool in _EXPLORATORY_READ_TOOLS:
+                f["superseded"] = True
+                f["exploratory"] = True
+        else:
+            if f_tool in _EXPLORATORY_READ_TOOLS and (
+                tool_name == f_tool
+                or (f_tool == "scene.resolve" and tool_name == "scene.inspect")
+            ):
+                f["superseded"] = True
+                f["exploratory"] = True
+
+
+def _build_budget_report(
+    *,
+    stop_reason: str,
+    step: int,
+    policy,
+    tokens_used: int,
+    elapsed_sec: float,
+    events: list[dict],
+    unresolved_failures: list[dict],
+    goals: list[dict],
+    verified_writes: list[dict],
+) -> tuple[dict, str]:
+    checked: list[str] = []
+    for ev in events:
+        if not isinstance(ev, dict) or not ev.get("ok"):
+            continue
+        t = str(ev.get("tool") or "").strip()
+        tgt = str(ev.get("target") or "").strip()
+        label = f"{t}:{tgt}" if tgt and tgt != t else t
+        if label and label not in checked:
+            checked.append(label)
+        if len(checked) >= 12:
+            break
+    unverified: list[str] = []
+    for f in unresolved_failures:
+        if not isinstance(f, dict):
+            continue
+        label = str(f.get("target") or f.get("tool") or "").strip()
+        if label and label not in unverified:
+            unverified.append(label)
+    verified_targets = {normalize_target(w.get("target", "")) for w in verified_writes if isinstance(w, dict)}
+    for g in goals:
+        if not isinstance(g, dict):
+            continue
+        gt = str(g.get("target") or "").strip()
+        if gt and normalize_target(gt) not in verified_targets and gt not in unverified:
+            unverified.append(gt)
+    unverified = unverified[:12]
+    tools_called = {str(ev.get("tool") or "") for ev in events if isinstance(ev, dict)}
+    if "script.inspect" in tools_called and "playtest.control" not in tools_called:
+        next_step = "缩小排查范围并直接运行一次实机试玩（playtest.control）获取新日志基线后再定位修复。"
+    elif "scene.overview" in tools_called and "scene.patch" not in tools_called:
+        next_step = "在 Roblox Studio 中直接选中目标对象后重试，以便精准读取并修改。"
+    elif unverified:
+        next_step = f"从尚未核验的项继续：{'、'.join(unverified[:4])}。"
+    else:
+        next_step = "缩小本轮范围或分步继续执行。"
+    max_steps = int(getattr(policy, "max_steps_per_turn", 16) or 16)
+    max_tokens = int(getattr(policy, "max_tokens_per_turn", 250000) or 250000)
+    reason_zh = {
+        "time_budget": f"耗时已达上限（{round(elapsed_sec, 1)}s/420s）",
+        "token_budget": f"Token 用量已达上限（{tokens_used}/{max_tokens}）",
+        "step_budget": f"决策步数已达上限（{step}/{max_steps}）",
+    }.get(stop_reason, "已达到本轮预算上限")
+    report = {
+        "stopReason": stop_reason,
+        "stepsUsed": step,
+        "maxSteps": max_steps,
+        "tokensUsed": tokens_used,
+        "maxTokens": max_tokens,
+        "elapsedSec": round(elapsed_sec, 1),
+        "maxSec": 420,
+        "checkedItems": checked,
+        "unverifiedItems": unverified,
+        "nextStep": next_step,
+    }
+    parts = [f"已达到本轮预算上限（{reason_zh}），停止新增操作。"]
+    if checked:
+        parts.append(f"已检查：{'、'.join(checked[:6])}。")
+    if unverified:
+        parts.append(f"未核验：{'、'.join(unverified[:6])}。")
+    parts.append(f"建议下一步：{next_step}")
+    return report, "".join(parts)
 
 
 def _verified_write_targets(op_target: str, data: dict | None) -> set[str]:
@@ -588,6 +738,8 @@ async def run(agent, req):
     exit_kind = ""
     outcome = ""
     error_reason = ""
+    budget_report: dict | None = None
+    read_cache: dict = {}
     acc = TurnMetricsAccumulator(**asdict(binding), lane="agent_runtime")
     user_msg = {"content": req["user_text"]}
     state, reply = "", ""
@@ -743,16 +895,44 @@ async def run(agent, req):
                 base["pendingUserCorrection"] = user_corrections[-1]
             if not ctx["context_ok"]():
                 raise ValueError("当前工程或会话已改变，已停止。")
-            if (
-                time.monotonic() - start > 420
-                or not policy.check_turn_budget(step, acc.finalize().get("totalTokens") or 0)[0]
-            ):
+            elapsed_now = time.monotonic() - start
+            tokens_now = int(acc.finalize().get("totalTokens") or 0)
+            max_steps_now = int(getattr(policy, "max_steps_per_turn", 16) or 16)
+            max_tokens_now = int(getattr(policy, "max_tokens_per_turn", 250000) or 250000)
+            budget_ok, _budget_msg = policy.check_turn_budget(step, tokens_now)
+            if elapsed_now > 420 or not budget_ok:
                 exit_kind = "budget"
-                reply = "已达到本轮时间或用量预算，停止新增操作。"
+                stop_reason = (
+                    "time_budget"
+                    if elapsed_now > 420
+                    else ("token_budget" if tokens_now >= max_tokens_now else "step_budget")
+                )
+                budget_report, reply = _build_budget_report(
+                    stop_reason=stop_reason,
+                    step=step - 1,
+                    policy=policy,
+                    tokens_used=tokens_now,
+                    elapsed_sec=elapsed_now,
+                    events=events,
+                    unresolved_failures=unresolved_failures,
+                    goals=turn_goals,
+                    verified_writes=verified_writes,
+                )
+                error_reason = reply
                 break
             registry = tools.registry(ctx)
             base["tools"] = {k: v[0] for k, v in registry.items()}
             base["readOnly"] = intake.read_only(ctx)
+            base["budget"] = {
+                "step": step,
+                "maxSteps": max_steps_now,
+                "stepsRemaining": max(0, max_steps_now - step + 1),
+                "tokensUsed": tokens_now,
+                "maxTokens": max_tokens_now,
+                "tokensRemaining": max(0, max_tokens_now - tokens_now),
+                "elapsedSec": round(elapsed_now, 1),
+                "maxSec": 420,
+            }
             base["studio"] = ctx.get("studioFile") or ctx.get("studioError") or "不可用"
             if ctx.get("studioMode"):
                 base["studioMode"] = ctx["studioMode"]
@@ -881,10 +1061,34 @@ async def run(agent, req):
                     b_label = tools.LABELS.get(b_tool, b_tool)
                     await emit({"type": "tool_start", "id": f"{rid}_{step}_{idx}", "tool": b_tool, "detail": b_label})
 
+                def _read_cache_key(tname: str, targs: dict):
+                    if tname not in tools.READS or tname in _NON_CACHEABLE_READ_TOOLS:
+                        return None
+                    qk = infer_read_query_key(tname, targs, ctx, {})
+                    return (
+                        tname,
+                        qk,
+                        pid,
+                        str(ctx.get("studioId") or ""),
+                        bool(intake.read_only(ctx)),
+                        digest(ctx.get("sceneIdentity") or {}),
+                        digest(ctx.get("selection") or []),
+                        digest(ctx.get("sceneSelection") or []),
+                    )
+
                 async def _run_read_item(call_item):
+                    ckey = _read_cache_key(call_item["tool"], call_item["args"])
+                    if ckey is not None and ckey in read_cache:
+                        cached = dict(read_cache[ckey])
+                        cached["reusedObservation"] = True
+                        if cached.get("summary") and "复用本轮" not in str(cached.get("summary")):
+                            cached["summary"] = f"{cached['summary']}（复用本轮已核验只读结果）"
+                        return call_item, cached, 0.0
                     sub_dec = Decision(kind="observe", tool=call_item["tool"], args=call_item["args"], message="")
                     t0 = time.monotonic()
                     res_item = await transactions.execute(agent, ctx, sub_dec, registry, step)
+                    if ckey is not None and res_item.get("ok") is True and res_item.get("verified") is True:
+                        read_cache[ckey] = dict(res_item)
                     return call_item, res_item, round(time.monotonic() - t0, 3)
 
                 batch_out = await asyncio.gather(*(_run_read_item(c) for c in d.calls))
@@ -905,6 +1109,7 @@ async def run(agent, req):
                         callId=uid("observe"),
                         target=b_target,
                         effect="read",
+                        **({"reusedObservation": True} if br.get("reusedObservation") else {}),
                     )
                     events.append(b_event)
                     agent.journal.event(rid, "tool", b_event)
@@ -913,11 +1118,15 @@ async def run(agent, req):
                         unresolved_failures = _clear_resolved_read_failures(
                             unresolved_failures, b_tool, b_target, query_key=b_qkey
                         )
+                        _mark_superseded_read_failures(
+                            unresolved_failures, tool_name=b_tool, op_target=b_target, is_write=False
+                        )
                     elif not br.get("ok"):
                         fail_entry = dict(
                             tool=b_tool,
                             target=b_target,
                             queryKey=b_qkey,
+                            errorCode=str(br.get("errorCode") or ""),
                             effect="read",
                             summary=b_summary,
                             reason=b_summary,
@@ -977,13 +1186,38 @@ async def run(agent, req):
                 break
             label = tools.LABELS.get(d.tool, d.tool)
             await emit({"type": "tool_start", "id": f"{rid}_{step}", "tool": d.tool, "detail": label})
-            tick = time.monotonic()
-            r = await transactions.execute(agent, ctx, d, registry, step)
-            step_tool_dur = time.monotonic() - tick
-            tool_total_sec += step_tool_dur
+            single_ckey = (
+                (
+                    d.tool,
+                    infer_read_query_key(d.tool, d.args, ctx, {}),
+                    pid,
+                    str(ctx.get("studioId") or ""),
+                    bool(intake.read_only(ctx)),
+                    digest(ctx.get("sceneIdentity") or {}),
+                    digest(ctx.get("selection") or []),
+                    digest(ctx.get("sceneSelection") or []),
+                )
+                if (d.tool in tools.READS and d.tool not in _NON_CACHEABLE_READ_TOOLS)
+                else None
+            )
+            if single_ckey is not None and single_ckey in read_cache:
+                r = dict(read_cache[single_ckey])
+                r["reusedObservation"] = True
+                if r.get("summary") and "复用本轮" not in str(r.get("summary")):
+                    r["summary"] = f"{r['summary']}（复用本轮已核验只读结果）"
+                step_tool_dur = 0.0
+            else:
+                tick = time.monotonic()
+                r = await transactions.execute(agent, ctx, d, registry, step)
+                step_tool_dur = time.monotonic() - tick
+                tool_total_sec += step_tool_dur
+                if single_ckey is not None and r.get("ok") is True and r.get("verified") is True:
+                    read_cache[single_ckey] = dict(r)
             summary = str(r.get("summary") or r.get("error") or "")[:460]
             op_target = str(r.get("target") or infer_operation_target(d.tool, d.args, r))
             op_effect = str(r.get("effect") or infer_operation_effect(d.tool, d.args))
+            if op_effect != "read" or d.tool not in tools.READS or d.tool == "playtest.control":
+                read_cache.clear()
             event = dict(
                 tool=d.tool,
                 ok=bool(r.get("ok")),
@@ -994,6 +1228,7 @@ async def run(agent, req):
                 callId=ctx.get("callId"),
                 target=op_target,
                 effect=op_effect,
+                **({"reusedObservation": True} if r.get("reusedObservation") else {}),
             )
             events.append(event)
             agent.journal.event(rid, "tool", event)
@@ -1059,6 +1294,9 @@ async def run(agent, req):
                 unresolved_failures = _clear_resolved_read_failures(
                     unresolved_failures, d.tool, op_target, query_key=op_qkey
                 )
+                _mark_superseded_read_failures(
+                    unresolved_failures, tool_name=d.tool, op_target=op_target, is_write=False
+                )
             if r.get("mutated") and r.get("verified"):
                 data = r.get("data") or {}
                 ctx.setdefault("refs", {}).update(
@@ -1081,6 +1319,13 @@ async def run(agent, req):
                     runId=rid,
                 )
                 verified_writes.append(op_entry)
+                _mark_superseded_read_failures(
+                    unresolved_failures,
+                    tool_name=d.tool,
+                    op_target=op_target,
+                    verified_targets=set(target_aliases),
+                    is_write=True,
+                )
                 unresolved_failures, newly_recovered = _reconcile_recovered_write_failures(
                     unresolved_failures,
                     tool_name=d.tool,
@@ -1182,6 +1427,7 @@ async def run(agent, req):
                     target=op_target,
                     queryKey=op_qkey,
                     writeIntentDigest=op_write_intent,
+                    errorCode=str(r.get("errorCode") or ""),
                     effect=op_effect,
                     status=str(r.get("status") or "rejected"),
                     mutated=bool(r.get("mutated", False)),
@@ -1289,7 +1535,18 @@ async def run(agent, req):
                 break
         else:
             exit_kind = "budget"
-            reply = "达到调用步数上限，已暂停。"
+            budget_report, reply = _build_budget_report(
+                stop_reason="step_budget",
+                step=policy.max_steps_per_turn,
+                policy=policy,
+                tokens_used=int(acc.finalize().get("totalTokens") or 0),
+                elapsed_sec=time.monotonic() - start,
+                events=events,
+                unresolved_failures=unresolved_failures,
+                goals=turn_goals,
+                verified_writes=verified_writes,
+            )
+            error_reason = reply
     except TimeoutError:
         exit_kind, state = "timeout", "blocked"
         reply = "模型或工具等待超时，已停止后续操作。"
@@ -1400,6 +1657,7 @@ async def run(agent, req):
         error_reason=error_reason,
         pending_approval=pending_approval,
         model_authored=(exit_kind in ("finish", "clarify", "propose", "final")),
+        budget_report=budget_report,
     )
     if task_id and hasattr(agent.journal, "record_task_progress"):
         final_status = result.get("status") or "active"
