@@ -317,6 +317,7 @@ async def resolve_studio_binding(
         liveCount=len(live),
         reason=reason,
         target=None,
+        liveStudio=dict(live[0]) if len(live) == 1 else None,
     )
 
 

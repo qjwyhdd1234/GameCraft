@@ -144,6 +144,94 @@ def is_playtest_write_locked(agent, studio_id: str) -> tuple[bool, str]:
     return False, ""
 
 
+async def _rebind_edit_after_stop(bridge, ctx: dict[str, Any]) -> bool:
+    """After confirming Edit mode, re-bind sceneIdentity into ctx so Edit/script/scene tools unlock."""
+    if not ctx.get("playtestCrossTurn") and ctx.get("sceneIdentity"):
+        ctx["studioEditBound"] = True
+        ctx["studioMode"] = "Edit"
+        return True
+    try:
+        from . import scene as _scene
+
+        bound = await _scene.bind(bridge)
+        ctx.update(bound)
+        ctx["studioEditBound"] = True
+        ctx["playtestCrossTurn"] = False
+        ctx["studioMode"] = "Edit"
+        ctx.pop("studioError", None)
+        return True
+    except Exception:
+        ctx["studioEditBound"] = False
+        return False
+
+
+async def reconcile_cross_turn_binding(agent, ctx: dict[str, Any]) -> dict[str, Any] | None:
+    """Bind read/control Playtest context when a new turn starts while Studio is already in Play mode.
+
+    Keeps Edit-mode write gates intact (sceneIdentity stays unset, studioEditBound=False,
+    playtestCrossTurn=True) so only playtest.control / playtest.output are exposed until Edit
+    mode is confirmed and re-bound.
+    """
+    bridge = getattr(agent, "studio_bridge", None)
+    if bridge is None:
+        return None
+    from . import scene as _scene
+
+    binding = await _scene.resolve_studio_binding(bridge, poll_attempts=1, poll_delay=0.1)
+    if binding.get("reason") != "studio_not_in_edit_mode":
+        return None
+    st = binding.get("liveStudio")
+    if not isinstance(st, dict):
+        return None
+    sid = str(st.get("id") or "").strip()
+    if not sid:
+        return None
+    try:
+        cur_state = await bridge.get_studio_state(studio_id=sid)
+    except Exception:
+        return None
+    if not _is_playing_state(cur_state):
+        return None
+
+    sessions = _session_store(agent)
+    sess = sessions.get(sid)
+    if not isinstance(sess, dict) or not sess.get("active"):
+        sessions[sid] = {
+            "studioId": sid,
+            "owner": "user",
+            "projectId": "",
+            "sessionId": "",
+            "runId": "",
+            "startedAt": time.time(),
+            "active": True,
+            "lifecycle": "PLAYING",
+            "baselineLines": [],
+            "lastReadLines": [],
+            "baselineAvailable": False,
+            "markerConfirmed": False,
+        }
+    else:
+        sess["lifecycle"] = "PLAYING"
+
+    studio_file = st.get("file") or st.get("name") or st.get("placeName") or ""
+    studio_target = {k: st.get(k) for k in ("file", "name", "placeName", "placeId", "universeId")}
+    ctx["studioId"] = sid
+    ctx["studioFile"] = studio_file
+    ctx["studioTarget"] = studio_target
+    ctx["studioEditBound"] = False
+    ctx["playtestCrossTurn"] = True
+    ctx["studioMode"] = "Play"
+    ctx.pop("sceneIdentity", None)
+    return {
+        "studioId": sid,
+        "studioFile": studio_file,
+        "studioTarget": studio_target,
+        "studioMode": "Play",
+        "studioEditBound": False,
+        "playtestCrossTurn": True,
+    }
+
+
 def _extract_stack_traces(lines: list[str]) -> list[list[str]]:
     traces: list[list[str]] = []
     cur: list[str] = []
@@ -360,6 +448,7 @@ async def _do_control(agent, args: dict[str, Any], ctx: dict[str, Any]) -> dict[
 
         baseline_ok, pre_lines, baseline_err = await _safe_read_console(bridge, studio_id)
         start_marker = ""
+        marker_confirmed = False
         baseline_lines = list(pre_lines)
         if baseline_ok and hasattr(bridge, "execute_luau"):
             cand_marker = f"__GC_PLAY_START_{uuid.uuid4().hex[:12]}__"
@@ -373,6 +462,7 @@ async def _do_control(agent, args: dict[str, Any], ctx: dict[str, Any]) -> dict[
                 ok_after_m, after_m_lines, _ = await _safe_read_console(bridge, studio_id)
                 if ok_after_m and any(cand_marker in ln for ln in after_m_lines):
                     start_marker = cand_marker
+                    marker_confirmed = True
                     baseline_lines = list(after_m_lines)
             except Exception:
                 pass
@@ -382,11 +472,14 @@ async def _do_control(agent, args: dict[str, Any], ctx: dict[str, Any]) -> dict[
         sessions[studio_id] = {
             "studioId": studio_id,
             "owner": "agent",
+            "projectId": str(ctx.get("projectId") or ""),
+            "sessionId": str(ctx.get("sessionId") or ""),
             "runId": str(ctx.get("runId") or ""),
             "startedAt": time.time(),
             "active": True,
             "lifecycle": "STARTING",
             "startMarker": start_marker,
+            "markerConfirmed": marker_confirmed,
             "baselineLines": list(baseline_lines),
             "preResetBaselineLines": list(pre_lines),
             "lastReadLines": list(baseline_lines),
@@ -451,6 +544,7 @@ async def _do_control(agent, args: dict[str, Any], ctx: dict[str, Any]) -> dict[
         if isinstance(sess, dict):
             sess["active"] = False
             sess["lifecycle"] = "EDIT"
+        edit_bound = await _rebind_edit_after_stop(bridge, ctx)
         return {
             "ok": True,
             "verified": True,
@@ -461,6 +555,7 @@ async def _do_control(agent, args: dict[str, Any], ctx: dict[str, Any]) -> dict[
                 "lifecycle": "EDIT",
                 "isPlaying": False,
                 "isEditMode": True,
+                "editBound": edit_bound,
                 "alreadyStopped": True,
             },
             "summary": "Studio 当前已处于 Edit 编辑态，无需停止试玩。",
@@ -475,6 +570,21 @@ async def _do_control(agent, args: dict[str, Any], ctx: dict[str, Any]) -> dict[
             "target": studio_id,
             "data": {"studioId": studio_id, "owner": "user", "isPlaying": playing_now},
             "summary": "当前试玩会话由用户手动启动，Agent 禁止自动停止用户试玩。",
+        }
+
+    sess_sid = str(sess.get("sessionId") or "")
+    cur_sid = str(ctx.get("sessionId") or "")
+    sess_pid = str(sess.get("projectId") or "")
+    cur_pid = str(ctx.get("projectId") or "")
+    if (sess_sid and cur_sid and sess_sid != cur_sid) or (sess_pid and cur_pid and sess_pid != cur_pid):
+        return {
+            "ok": False,
+            "verified": False,
+            "mutated": False,
+            "code": "PLAYTEST_SESSION_OWNERSHIP_MISMATCH",
+            "target": studio_id,
+            "data": {"studioId": studio_id, "owner": sess.get("owner"), "isPlaying": playing_now},
+            "summary": "当前试玩会话属于其他工程或会话，已拒绝跨会话停止。",
         }
 
     sess["lifecycle"] = "STOPPING"
@@ -510,6 +620,7 @@ async def _do_control(agent, args: dict[str, Any], ctx: dict[str, Any]) -> dict[
     sess["active"] = False
     sess["lifecycle"] = "EDIT"
     sess["stoppedAt"] = time.time()
+    edit_bound = await _rebind_edit_after_stop(bridge, ctx)
     return {
         "ok": True,
         "verified": True,
@@ -522,6 +633,7 @@ async def _do_control(agent, args: dict[str, Any], ctx: dict[str, Any]) -> dict[
             "isPlaying": False,
             "isEditMode": True,
             "editModeConfirmed": True,
+            "editBound": edit_bound,
             "rawState": latest_state,
         },
         "summary": "已停止 Agent 启动的试玩会话，并确认 Studio 已恢复 Edit 编辑态。",
@@ -621,13 +733,26 @@ async def _do_output(agent, args: dict[str, Any], ctx: dict[str, Any]) -> dict[s
     inc_stacks = _extract_stack_traces(incremental_lines)
 
     baseline_available = bool(sess.get("baselineAvailable", False))
-    verification_complete = baseline_available
+    marker_confirmed = bool(sess.get("markerConfirmed", bool(start_marker)))
+    if not baseline_available:
+        run_boundary_confirmed = False
+    elif marker_confirmed:
+        run_boundary_confirmed = True
+    elif not pre_baseline_lines:
+        run_boundary_confirmed = True
+    elif not run_buffer_reset and len(run_new_lines) > 0:
+        run_boundary_confirmed = True
+    else:
+        run_boundary_confirmed = False
+    verification_complete = baseline_available and run_boundary_confirmed
 
     data: dict[str, Any] = {
         "studioId": studio_id,
         "outputAvailable": True,
         "verificationComplete": verification_complete,
         "baselineAvailable": baseline_available,
+        "markerConfirmed": marker_confirmed,
+        "runBoundaryConfirmed": run_boundary_confirmed,
         "consoleBufferReset": bool(run_buffer_reset or sess.get("consoleBufferReset", False)),
         "totalLineCount": len(all_lines),
         "runDeltaLineCount": len(run_new_lines),
@@ -657,10 +782,15 @@ async def _do_output(agent, args: dict[str, Any], ctx: dict[str, Any]) -> dict[s
             f"新增错误 {len(run_errors)} 条、新增警告 {len(run_warnings)} 条"
             f"（历史已有错误 {len(pre_errors)} 条已隔离）。"
         )
-    else:
+    elif not baseline_available:
         summary = (
             f"已读取 Studio Output 原始日志（共 {len(all_lines)} 行，检测到错误 {len(run_errors)} 条），"
             "但试玩启动前缺少基线日志，无法区分历史与本次新增报错，运行时验证未完成。"
+        )
+    else:
+        summary = (
+            f"已读取 Studio Output 原始日志（共 {len(all_lines)} 行），"
+            "但试玩启动标记未确认且日志与基线无明确新增边界（可能发生清空后重复报错），无法确认本次试玩零报错。"
         )
     return {
         "ok": True,

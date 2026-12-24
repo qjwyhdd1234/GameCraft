@@ -72,6 +72,9 @@ _PRESERVED_SUMMARY_KEYS = (
     "byteCount",
     "isEditMode",
     "isScript",
+    "runBoundaryConfirmed",
+    "markerConfirmed",
+    "editBound",
 )
 
 
@@ -409,10 +412,21 @@ async def run(agent, req):
                 async with asyncio.timeout(10):
                     studio.update(await scene.bind(agent.studio_bridge))
                 ctx.update(studio)
+                ctx["studioEditBound"] = True
+                ctx["playtestCrossTurn"] = False
                 with agent.journal.connect() as db:
                     db.execute("UPDATE agent_runs SET scope=? WHERE run=?", (encode(scope), rid))
             except (TimeoutError, RuntimeError, ValueError, OSError) as exc:
                 ctx["studioError"] = str(exc)[:200] or "Studio 连接超时"
+                try:
+                    async with asyncio.timeout(5):
+                        pt_bound = await playtest.reconcile_cross_turn_binding(agent, ctx)
+                    if pt_bound:
+                        studio.update(pt_bound)
+                        with agent.journal.connect() as db:
+                            db.execute("UPDATE agent_runs SET scope=? WHERE run=?", (encode(scope), rid))
+                except Exception:
+                    pass
         # Include only live, bound capabilities. No domain or object-specific routes.
         base = dict(
             history=history,
@@ -508,6 +522,11 @@ async def run(agent, req):
             registry = tools.registry(ctx)
             base["tools"] = {k: v[0] for k, v in registry.items()}
             base["readOnly"] = intake.read_only(ctx)
+            base["studio"] = ctx.get("studioFile") or ctx.get("studioError") or "不可用"
+            if ctx.get("playtestCrossTurn"):
+                base["studioMode"] = "Play"
+            elif ctx.get("studioEditBound"):
+                base["studioMode"] = "Edit"
             if active_task:
                 base["task"] = _task_prompt_view(active_task)
             step_start_hl_ver = cur_hl_ver

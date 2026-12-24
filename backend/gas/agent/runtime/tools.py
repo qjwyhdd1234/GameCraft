@@ -89,17 +89,31 @@ def catalog(ctx: dict[str, Any], *, include_unavailable: bool = False) -> list[d
 
     is_worker = bool(ctx.get("worker"))
     ro = authz.is_read_only(ctx)
-    has_studio = bool(ctx.get("allowStudio") and ctx.get("studioId"))
+    has_studio_playtest = bool(ctx.get("allowStudio") and ctx.get("studioId"))
+    has_studio_edit = bool(
+        has_studio_playtest
+        and ctx.get("studioEditBound", True)
+        and not ctx.get("playtestCrossTurn")
+    )
 
-    studio_reason = "" if has_studio else ("studio_disabled" if not ctx.get("allowStudio") else "studio_unavailable")
+    playtest_reason = "" if has_studio_playtest else ("studio_disabled" if not ctx.get("allowStudio") else "studio_unavailable")
+    edit_reason = (
+        ""
+        if has_studio_edit
+        else (
+            "studio_not_in_edit_mode"
+            if (has_studio_playtest and (ctx.get("playtestCrossTurn") or ctx.get("studioEditBound") is False))
+            else playtest_reason
+        )
+    )
     module_specs: list[tuple[Any, bool, str]] = [
         (project, True, ""),
         (evidence, True, ""),
         (editors, not is_worker, "worker_forbidden" if is_worker else ""),
         (task_tools, not is_worker, "worker_forbidden" if is_worker else ""),
-        (scene, has_studio, studio_reason),
+        (scene, has_studio_edit, edit_reason),
         (scripts, True, ""),
-        (playtest, has_studio, studio_reason),
+        (playtest, has_studio_playtest, playtest_reason),
     ]
 
     entries: list[dict[str, Any]] = []
@@ -110,8 +124,8 @@ def catalog(ctx: dict[str, Any], *, include_unavailable: bool = False) -> list[d
             tool_enabled = enabled
             tool_reason = disabled_reason
             if name in ("script.inspect", "script.sync", "script.undo"):
-                tool_enabled = has_studio
-                tool_reason = studio_reason
+                tool_enabled = has_studio_edit
+                tool_reason = edit_reason
             if not tool_enabled:
                 if include_unavailable:
                     entries.append(

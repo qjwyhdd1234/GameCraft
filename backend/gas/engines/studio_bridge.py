@@ -858,7 +858,15 @@ class StudioBridge:
     async def get_console_output(self, studio_id: str | None = None) -> Any:
         sid, _ = await self.resolve_studio_id(studio_id)
         res = await self.call_raw("get_console_output", {"studio_id": sid}, timeout=15.0)
-        return decode_text_result(res)
+        decoded = decode_text_result(res)
+        if getattr(res, "isError", False):
+            err = decoded.get("error") or decoded.get("message") if isinstance(decoded, dict) else decoded
+            return {
+                "ok": False,
+                "isError": True,
+                "error": str(err or "get_console_output returned isError=true"),
+            }
+        return decoded
 
     async def character_navigation(
         self,

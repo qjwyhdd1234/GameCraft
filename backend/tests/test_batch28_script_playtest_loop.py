@@ -1151,5 +1151,197 @@ class Batch28ScriptAndPlaytestLoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(data.get("lineCount"), 6000)
 
 
+    async def test_b282_cross_turn_playtest_observe_stop_rebind_and_ownership(self) -> None:
+        """Batch 2.8.2 P1-01: cross-turn Play mode exposes only playtest tools, enforces ownership, and rebinds Edit after stop."""
+        import asyncio
+
+        data_dir = self.tmp_path / "data_b282"
+        data_dir.mkdir(parents=True, exist_ok=True)
+        db_path = str(data_dir / "journal.sqlite3")
+
+        def _connect():
+            conn = sqlite3.connect(db_path)
+            conn.row_factory = sqlite3.Row
+            return conn
+
+        journal = Journal(SimpleNamespace(_connect=_connect))
+        proj = {"id": "proj_b282", "name": "B282Demo", "root": str(self.proj_root)}
+
+        class _DummyDB:
+            def __init__(self):
+                self.path = data_dir / "gamecraft.db"
+                self.messages = []
+
+            def list_messages(self, _sid, limit=16):
+                return list(self.messages[-limit:])
+
+            def add_message(self, _sid, role, content, **kwargs):
+                msg = {"id": f"m_{len(self.messages) + 1}", "role": role, "content": content, "meta": kwargs.get("meta") or {}}
+                self.messages.append(msg)
+                return msg
+
+            def update_session(self, _sid, **_kwargs):
+                return None
+
+            def get_session_memory(self, _sid):
+                return None
+
+        class _CaptureModel(_ScriptedModelClient):
+            def __init__(self, responses):
+                super().__init__(responses)
+                self.prompts = []
+
+            async def ask(self, system, prompt, images=()):
+                self.prompts.append(json.loads(prompt))
+                return await super().ask(system, prompt, images)
+
+        agent = SimpleNamespace(
+            db=_DummyDB(),
+            config_store=SimpleNamespace(get_project=lambda _pid: proj),
+            journal=journal,
+            policy_store=SimpleNamespace(load=lambda: SimpleNamespace(max_steps_per_turn=12, check_turn_budget=lambda *_: (True, ""))),
+            rules_store=SimpleNamespace(build_prompt_block=lambda **_kw: ("", [])),
+            steer_broker=SteerBroker(),
+            studio_bridge=self.bridge,
+            running={},
+            write_lock=asyncio.Lock(),
+            viewport_stream=None,
+            control_plane=None,
+            usage_ledger=SimpleNamespace(record_turn=lambda *a, **kw: None),
+        )
+
+        orig_resolve = loop.intake.resolve
+
+        async def _run_turn(sid: str, rid: str, text: str, actions: list[dict]):
+            client = _CaptureModel(actions + [{"kind": "finish", "outcome": "completed", "message": "ok"}])
+
+            def _fake_resolve(ag, req):
+                return (
+                    {
+                        "sessionId": sid,
+                        "projectId": proj["id"],
+                        "requestId": rid,
+                        "mode": "agent",
+                        "origin": "chat",
+                        "worker": False,
+                        "previewOnly": False,
+                        "allowStudio": True,
+                        "studioId": "",
+                        "root": self.proj_root,
+                        "dataDir": data_dir,
+                        "selection": [],
+                        "selectionDetails": [],
+                        "focusedPartPaths": [],
+                        "modelContext": {},
+                        "instruction": req["user_text"],
+                        "context_ok": lambda: True,
+                    },
+                    client,
+                )
+
+            loop.intake.resolve = _fake_resolve
+            try:
+                await loop.run(agent, {"session_id": sid, "project_id": proj["id"], "user_text": text})
+            finally:
+                loop.intake.resolve = orig_resolve
+            return client.prompts
+
+        # Turn 1: start playtest and leave it running
+        await _run_turn(
+            "sess_A",
+            "req_t1",
+            "启动试玩，先别停。",
+            [{"kind": "call", "tool": "playtest.control", "args": {"action": "start", "timeoutSec": 1.0}}],
+        )
+        self.assertTrue(self.bridge.is_playing)
+        self.bridge.console_lines.append("ServerScriptService.Main:2: attempt to index nil with 'MissingField'")
+
+        # Other session cannot stop sess_A's playtest
+        other_prompts = await _run_turn(
+            "sess_B",
+            "req_other",
+            "停止试玩",
+            [{"kind": "call", "tool": "playtest.control", "args": {"action": "stop", "timeoutSec": 1.0}}],
+        )
+        self.assertTrue(self.bridge.is_playing)
+        self.assertIn("PLAYTEST_SESSION_OWNERSHIP_MISMATCH", json.dumps(other_prompts[-1].get("results", [])))
+
+        # Turn 2 in same session: while Playing, only playtest.* Studio tools are exposed (no scene.*/script.sync);
+        # after playtest.control(stop), Edit re-binds and script.inspect unlocks in the same turn!
+        t2_prompts = await _run_turn(
+            "sess_A",
+            "req_t2",
+            "看看报错，停下来检查脚本。",
+            [
+                {"kind": "observe", "tool": "playtest.output", "args": {}},
+                {"kind": "call", "tool": "playtest.control", "args": {"action": "stop", "timeoutSec": 1.0}},
+                {"kind": "observe", "tool": "script.inspect", "args": {"studioPath": "ServerScriptService.Main"}},
+            ],
+        )
+        t2_step1_tools = set(t2_prompts[0]["tools"].keys())
+        self.assertIn("playtest.control", t2_step1_tools)
+        self.assertIn("playtest.output", t2_step1_tools)
+        self.assertNotIn("scene.patch", t2_step1_tools)
+        self.assertNotIn("script.sync", t2_step1_tools)
+        self.assertNotIn("script.inspect", t2_step1_tools)
+
+        # After stop (step 3 prompt), Edit re-bound so script.inspect and scene.patch are back!
+        t2_step3_tools = set(t2_prompts[2]["tools"].keys())
+        self.assertIn("script.inspect", t2_step3_tools)
+        self.assertIn("script.sync", t2_step3_tools)
+        self.assertIn("scene.patch", t2_step3_tools)
+        self.assertFalse(self.bridge.is_playing)
+        self.assertIn("MissingField", json.dumps(t2_prompts[-1].get("results", [])))
+
+    async def test_b282_mcp_console_iserror_and_unconfirmed_marker(self) -> None:
+        """Batch 2.8.2 P1-02: MCP CallToolResult(isError=True) and unconfirmed start marker must never report verified 0 errors."""
+        from gas.engines.studio_bridge import StudioBridge
+        from mcp.types import CallToolResult, TextContent
+
+        # Case A: real StudioBridge.get_console_output checks res.isError before decode_text_result
+        started = await playtest.invoke(
+            self.agent, "playtest.control", {"action": "start", "timeoutSec": 1.0}, self.ctx
+        )
+        self.assertTrue(started["ok"])
+
+        class _ErrTransport:
+            async def resolve_studio_id(self, *args, **kwargs):
+                return self.bridge_id, {}
+
+            async def call_raw(self, *args, **kwargs):
+                return CallToolResult(isError=True, content=[TextContent(type="text", text="Studio disconnected")])
+
+            get_console_output = StudioBridge.get_console_output
+
+        tr = _ErrTransport()
+        tr.bridge_id = self.bridge.studio_id
+        self.bridge.get_console_output = tr.get_console_output
+        out_err = await playtest.invoke(self.agent, "playtest.output", {}, self.ctx)
+        self.assertFalse(out_err["ok"])
+        self.assertFalse(out_err["verified"])
+        self.assertEqual(out_err["code"], "OUTPUT_UNAVAILABLE")
+        self.assertFalse(out_err["data"]["verificationComplete"])
+
+        # Case B: non-empty baseline + unconfirmed start marker + identical repeated error after Output clear
+        b2 = _FakeStudioScriptBridge()
+        a2 = SimpleNamespace(studio_bridge=b2)
+        ctx2 = dict(self.ctx, studioId=b2.studio_id)
+        repeated = "ServerScriptService.Main:2: attempt to index nil with 'MissingField'"
+        b2.console_lines = [repeated]
+
+        async def _marker_fail(*args, **kwargs):
+            return {"ok": False, "error": "marker unavailable"}
+
+        b2.execute_luau = _marker_fail
+        b2.on_play_start = lambda br: setattr(br, "console_lines", [repeated])
+        s2 = await playtest.invoke(a2, "playtest.control", {"action": "start", "timeoutSec": 1.0}, ctx2)
+        self.assertTrue(s2["ok"])
+        out_unconf = await playtest.invoke(a2, "playtest.output", {}, ctx2)
+        self.assertTrue(out_unconf["ok"])
+        self.assertFalse(out_unconf["verified"])
+        self.assertFalse(out_unconf["data"]["verificationComplete"])
+        self.assertFalse(out_unconf["data"]["runBoundaryConfirmed"])
+
+
 if __name__ == "__main__":
     unittest.main()
