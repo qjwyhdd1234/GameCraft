@@ -12,7 +12,7 @@ from typing import Any
 
 from ...engines.platforms.roblox import check_luau_scripts
 from ...engines.studio_bridge import _luau_long_quote
-from .playtest import _is_playing_state
+from .playtest import _is_playing_state, is_playtest_write_locked
 from .contracts import digest, normalize_target, uid
 
 VALID_SCRIPT_CLASSES = frozenset({"Script", "LocalScript", "ModuleScript"})
@@ -101,25 +101,40 @@ local function readSource(inst)
     return inst.Source
 end
 
-local function writeSource(inst, newSource)
+local function writeSource(inst, newSource, expectedSource)
     local okSes, ses = pcall(function() return game:GetService("ScriptEditorService") end)
     if okSes and ses then
-        local okUpd = pcall(function()
-            ses:UpdateSourceAsync(inst, function()
+        local conflict = false
+        local observedCurrent = nil
+        local okUpd, errUpd = pcall(function()
+            ses:UpdateSourceAsync(inst, function(currentSource)
+                observedCurrent = currentSource
+                if expectedSource ~= nil and currentSource ~= expectedSource then
+                    conflict = true
+                    return nil
+                end
                 return newSource
             end)
         end)
-        if okUpd then
-            return true, "ScriptEditorService"
+        if conflict then
+            return false, "STUDIO_SOURCE_CONFLICT", observedCurrent
         end
+        if okUpd then
+            return true, "ScriptEditorService", nil
+        end
+        return false, "SCRIPT_EDITOR_UPDATE_FAILED: " .. tostring(errUpd), observedCurrent
+    end
+    local currentSource = inst.Source
+    if expectedSource ~= nil and currentSource ~= expectedSource then
+        return false, "STUDIO_SOURCE_CONFLICT", currentSource
     end
     local okDirect, errDirect = pcall(function()
         inst.Source = newSource
     end)
     if okDirect then
-        return true, "Source"
+        return true, "Source", nil
     end
-    return false, tostring(errDirect)
+    return false, tostring(errDirect), currentSource
 end
 
 local isEdit = runService:IsEdit()
@@ -253,7 +268,52 @@ if q.op == "inspect" then
 end
 
 if q.op == "sync" then
+    local syncMode = tostring(q.syncMode or "")
     local inst, parent, leafName, errCode, errMsg = resolveTarget(q.studioPath, q.expectedHandle, q.expectedId)
+    if syncMode == "create" then
+        if inst or (parent and leafName and #findExactChildren(parent, leafName) > 0) then
+            return fail("TARGET_EXISTS", "An object already exists at target path; refusing concurrent create overwrite", {
+                studioPath = q.studioPath,
+            })
+        end
+        if errCode ~= "NOT_FOUND" then
+            return fail(errCode or "RESOLVE_FAILED", errMsg or "Failed to resolve parent for create")
+        end
+        if not q.createIfMissing then
+            return fail("NOT_FOUND", "Script does not exist and createIfMissing is false")
+        end
+        local targetClass = q.className
+        if not isScriptClass(targetClass) then
+            return fail("INVALID_CLASS_NAME", "Creating a script requires className in Script/LocalScript/ModuleScript")
+        end
+        if not parent then
+            return fail("PARENT_NOT_FOUND", "Parent container does not exist for new script")
+        end
+        local createdInst = Instance.new(targetClass)
+        createdInst.Name = leafName
+        createdInst.Parent = parent
+        local okW, via = writeSource(createdInst, q.newSource, nil)
+        if not okW then
+            createdInst:Destroy()
+            return fail("WRITE_FAILED", "Failed to write source on created script: " .. tostring(via))
+        end
+        local afterSource = readSource(createdInst)
+        return reply({
+            ok = true,
+            created = true,
+            writeMethod = via,
+            beforeSource = "",
+            afterSource = afterSource,
+            script = describeScript(createdInst),
+            identity = identity,
+            isEditMode = isEdit,
+        })
+    end
+
+    if syncMode == "update" and not inst then
+        return fail(errCode or "NOT_FOUND", errMsg or "Target script no longer exists for update")
+    end
+
     if inst then
         if not isScriptClass(inst.ClassName) then
             return fail("CLASS_MISMATCH", "Target is not a script (" .. inst.ClassName .. "); refusing overwrite", {
@@ -279,8 +339,15 @@ if q.op == "sync" then
                 currentSource = currentSource,
             })
         end
-        local okW, via = writeSource(inst, q.newSource)
+        local okW, via, observed = writeSource(inst, q.newSource, q.expectedSource)
         if not okW then
+            if via == "STUDIO_SOURCE_CONFLICT" then
+                return fail("STUDIO_SOURCE_CONFLICT", "Studio script source changed during atomic update; refusing overwrite", {
+                    fullName = inst:GetFullName(),
+                    instanceHandle = instanceHandle(inst),
+                    currentSource = observed,
+                })
+            end
             return fail("WRITE_FAILED", "Failed to update script source: " .. tostring(via))
         end
         local afterSource = readSource(inst)
@@ -299,42 +366,13 @@ if q.op == "sync" then
     if errCode ~= "NOT_FOUND" then
         return fail(errCode or "RESOLVE_FAILED", errMsg or "Failed to resolve script target")
     end
-    if not q.createIfMissing then
-        return fail("NOT_FOUND", "Script does not exist and createIfMissing is false")
-    end
-    local targetClass = q.className
-    if not isScriptClass(targetClass) then
-        return fail("INVALID_CLASS_NAME", "Creating a script requires className in Script/LocalScript/ModuleScript")
-    end
-    if not parent then
-        return fail("PARENT_NOT_FOUND", "Parent container does not exist for new script")
-    end
-    -- Double-check no same-name sibling exists before creation.
-    if #findExactChildren(parent, leafName) > 0 then
-        return fail("TARGET_EXISTS", "An object already exists at target path")
-    end
-    local createdInst = Instance.new(targetClass)
-    createdInst.Name = leafName
-    createdInst.Parent = parent
-    local okW, via = writeSource(createdInst, q.newSource)
-    if not okW then
-        createdInst:Destroy()
-        return fail("WRITE_FAILED", "Failed to write source on created script: " .. tostring(via))
-    end
-    local afterSource = readSource(createdInst)
-    return reply({
-        ok = true,
-        created = true,
-        writeMethod = via,
-        beforeSource = "",
-        afterSource = afterSource,
-        script = describeScript(createdInst),
-        identity = identity,
-        isEditMode = isEdit,
-    })
+    return fail("NOT_FOUND", "Script does not exist and syncMode was not create")
 end
 
 if q.op == "undo" then
+    if q.removeCreated and (not q.expectedHandle or q.expectedHandle == "") and (not q.expectedId or q.expectedId == "") then
+        return fail("MISSING_INSTANCE_IDENTITY", "Removing a created script requires verified expectedHandle or expectedId")
+    end
     local inst, _, _, errCode, errMsg = resolveTarget(q.studioPath, q.expectedHandle, q.expectedId)
     if not inst then
         return fail(errCode or "NOT_FOUND", errMsg or "Target script missing for undo")
@@ -351,6 +389,14 @@ if q.op == "undo" then
         })
     end
     if q.removeCreated then
+        local childCount = #inst:GetChildren()
+        if childCount > 0 then
+            return fail("UNDO_CHILD_CONFLICT", "Created script now contains child instances; refusing destructive undo", {
+                fullName = inst:GetFullName(),
+                instanceHandle = instanceHandle(inst),
+                childCount = childCount,
+            })
+        end
         local handleBefore = instanceHandle(inst)
         inst:Destroy()
         return reply({
@@ -362,8 +408,15 @@ if q.op == "undo" then
             isEditMode = isEdit,
         })
     end
-    local okW, via = writeSource(inst, q.restoreSource)
+    local okW, via, observed = writeSource(inst, q.restoreSource, q.expectedCurrentSource)
     if not okW then
+        if via == "STUDIO_SOURCE_CONFLICT" then
+            return fail("UNDO_SOURCE_CONFLICT", "Studio script changed during undo; refusing overwrite", {
+                fullName = inst:GetFullName(),
+                instanceHandle = instanceHandle(inst),
+                currentSource = observed,
+            })
+        end
         return fail("UNDO_WRITE_FAILED", "Failed to restore script source: " .. tostring(via))
     end
     local afterSource = readSource(inst)
@@ -413,6 +466,14 @@ async def _run_script_luau(agent, ctx: dict[str, Any], payload: dict[str, Any], 
             "code": "STUDIO_UNAVAILABLE",
             "error": "Studio 未绑定或不可用。",
         }
+    if payload.get("op") in ("sync", "undo"):
+        locked, lock_reason = is_playtest_write_locked(agent, str(studio_id))
+        if locked:
+            return {
+                "ok": False,
+                "code": "STUDIO_STATE_UNCONFIRMED",
+                "error": lock_reason,
+            }
     # Check live Studio state first to catch Play/Run mode before sending Edit-only Luau.
     if hasattr(bridge, "get_studio_state"):
         try:
@@ -934,13 +995,14 @@ async def _do_sync(agent, args: dict[str, Any], ctx: dict[str, Any]) -> dict[str
         if abort is not None:
             return abort
 
-    # Step 3: Atomic Luau write with compare-and-swap on expectedSource + post-write readback.
+    # Step 3: Atomic Luau write with explicit create/update mode + CAS on expectedSource + readback.
     write_payload: dict[str, Any] = {
         "op": "sync",
+        "syncMode": "update" if exists else "create",
         "studioPath": studio_path,
         "className": resolved_class,
         "newSource": target_source,
-        "createIfMissing": create_if_missing,
+        "createIfMissing": (not exists) and create_if_missing,
     }
     if exists:
         write_payload["expectedHandle"] = resolved_handle
@@ -990,10 +1052,11 @@ async def _do_sync(agent, args: dict[str, Any], ctx: dict[str, Any]) -> dict[str
             },
         }
 
-    # Step 5: Record undo token (both in-memory and serializable payload in result/journal).
+    # Step 5: Record undo token (server-issued string token bound to projectId + studioId).
     undo_token = uid("script_undo")
     undo_record = {
         "token": undo_token,
+        "projectId": ctx.get("projectId"),
         "studioId": ctx.get("studioId"),
         "studioPath": final_path,
         "instanceHandle": final_handle,
@@ -1055,25 +1118,36 @@ async def _do_sync(agent, args: dict[str, Any], ctx: dict[str, Any]) -> dict[str
 
 async def _do_undo(agent, args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
     token_arg = args.get("undoToken")
-    record: dict[str, Any] | None = None
-    token_key = ""
-    if isinstance(token_arg, str) and token_arg.strip():
-        token_key = token_arg.strip()
-        record = _undo_store(agent).get(token_key)
-    elif isinstance(token_arg, dict):
-        record = token_arg
-        token_key = str(record.get("token") or "")
-
+    if not isinstance(token_arg, str) or not token_arg.strip():
+        return {
+            "ok": False,
+            "verified": False,
+            "mutated": False,
+            "code": "INVALID_UNDO_TOKEN",
+            "summary": "脚本撤销仅接受服务端签发的字符串 undoToken，已拒绝非法凭据。",
+            "data": {},
+        }
+    token_key = token_arg.strip()
+    record = _undo_store(agent).get(token_key)
     if not isinstance(record, dict):
         return {
             "ok": False,
             "verified": False,
             "mutated": False,
             "code": "INVALID_UNDO_TOKEN",
-            "summary": "未找到对应的脚本撤销记录或凭据无效。",
+            "summary": "未找到对应的脚本撤销记录或凭据已失效。",
             "data": {},
         }
 
+    if record.get("projectId") and ctx.get("projectId") and record["projectId"] != ctx["projectId"]:
+        return {
+            "ok": False,
+            "verified": False,
+            "mutated": False,
+            "code": "PROJECT_IDENTITY_CHANGED",
+            "summary": "当前工程与原脚本同步工程不一致，已拒绝撤销。",
+            "data": {},
+        }
     if record.get("studioId") and ctx.get("studioId") and record["studioId"] != ctx["studioId"]:
         return {
             "ok": False,
@@ -1086,6 +1160,18 @@ async def _do_undo(agent, args: dict[str, Any], ctx: dict[str, Any]) -> dict[str
 
     studio_path = str(record.get("studioPath") or "")
     created = bool(record.get("created", False))
+    expected_handle = str(record.get("instanceHandle") or "")
+    expected_id = str(record.get("instanceId") or "")
+    if created and not expected_handle and not expected_id:
+        return {
+            "ok": False,
+            "verified": False,
+            "mutated": False,
+            "code": "MISSING_INSTANCE_IDENTITY",
+            "target": studio_path,
+            "summary": "撤回新建脚本缺少可验证的实例句柄，已拒绝删除。",
+            "data": {"studioPath": studio_path},
+        }
     res = await _run_script_luau(
         agent,
         ctx,

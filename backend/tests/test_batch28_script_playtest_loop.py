@@ -178,7 +178,46 @@ class _FakeStudioScriptBridge:
             )
 
         if op == "sync":
+            sync_mode = str(q.get("syncMode") or "")
             target_cls = str(q.get("className") or "")
+            if sync_mode == "create":
+                if obj is not None:
+                    return _wrap(
+                        {
+                            "ok": False,
+                            "code": "TARGET_EXISTS",
+                            "error": "Object already exists at target path; refusing concurrent create overwrite",
+                        }
+                    )
+                if not q.get("createIfMissing"):
+                    return _wrap({"ok": False, "code": "NOT_FOUND", "error": "Not found"})
+                self._handle_seq += 1
+                new_obj = {
+                    "fullName": path,
+                    "name": path.split(".")[-1],
+                    "className": target_cls,
+                    "instanceHandle": f"debug:h_new_{self._handle_seq}",
+                    "instanceId": f"gc_new_{self._handle_seq}",
+                    "source": str(q.get("newSource") or ""),
+                }
+                self.objects[path] = new_obj
+                self.write_count += 1
+                return _wrap(
+                    {
+                        "ok": True,
+                        "created": True,
+                        "writeMethod": "ScriptEditorService",
+                        "beforeSource": "",
+                        "afterSource": new_obj["source"],
+                        "script": {**new_obj, "isScript": True},
+                        "identity": dict(self.identity),
+                        "isEditMode": True,
+                    }
+                )
+
+            if sync_mode == "update" and obj is None:
+                return _wrap({"ok": False, "code": "NOT_FOUND", "error": "Target missing for update"})
+
             if obj is not None:
                 if exp_h and obj["instanceHandle"] != exp_h:
                     return _wrap({"ok": False, "code": "INSTANCE_IDENTITY_MISMATCH", "error": "Handle mismatch"})
@@ -223,33 +262,11 @@ class _FakeStudioScriptBridge:
                         "isEditMode": True,
                     }
                 )
-            if not q.get("createIfMissing"):
-                return _wrap({"ok": False, "code": "NOT_FOUND", "error": "Not found"})
-            self._handle_seq += 1
-            new_obj = {
-                "fullName": path,
-                "name": path.split(".")[-1],
-                "className": target_cls,
-                "instanceHandle": f"debug:h_new_{self._handle_seq}",
-                "instanceId": f"gc_new_{self._handle_seq}",
-                "source": str(q.get("newSource") or ""),
-            }
-            self.objects[path] = new_obj
-            self.write_count += 1
-            return _wrap(
-                {
-                    "ok": True,
-                    "created": True,
-                    "writeMethod": "ScriptEditorService",
-                    "beforeSource": "",
-                    "afterSource": new_obj["source"],
-                    "script": {**new_obj, "isScript": True},
-                    "identity": dict(self.identity),
-                    "isEditMode": True,
-                }
-            )
+            return _wrap({"ok": False, "code": "NOT_FOUND", "error": "Not found"})
 
         if op == "undo":
+            if q.get("removeCreated") and not exp_h and not exp_i:
+                return _wrap({"ok": False, "code": "MISSING_INSTANCE_IDENTITY", "error": "Missing handle/id"})
             if obj is None:
                 return _wrap({"ok": False, "code": "NOT_FOUND", "error": "Missing target for undo"})
             if exp_h and obj["instanceHandle"] != exp_h:
@@ -263,6 +280,8 @@ class _FakeStudioScriptBridge:
                     }
                 )
             if q.get("removeCreated"):
+                if obj.get("children"):
+                    return _wrap({"ok": False, "code": "UNDO_CHILD_CONFLICT", "error": "Script has children"})
                 self.objects.pop(path, None)
                 self.destroyed_paths.append(path)
                 self.write_count += 1
@@ -894,6 +913,242 @@ class Batch28ScriptAndPlaytestLoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(out2["data"]["incrementalLineCount"], 0)
 
         await playtest.invoke(self.agent, "playtest.control", {"action": "stop", "timeoutSec": 2.0}, self.ctx)
+
+
+    async def test_b281_concurrent_create_preserves_human_source(self) -> None:
+        """Probe 01: human creates same-name script between pre-inspect and commit -> must NOT overwrite."""
+        orig_exec = self.bridge.execute_luau
+        injected = {"done": False}
+
+        async def _racing_exec(script: str, studio_id=None, timeout=25, datamodel_type="Edit"):
+            res = await orig_exec(script, studio_id=studio_id, timeout=timeout, datamodel_type=datamodel_type)
+            q = self.bridge._extract_query(script)
+            if q.get("op") == "inspect" and not injected["done"]:
+                injected["done"] = True
+                self.bridge.objects["ServerScriptService.RaceScript"] = {
+                    "fullName": "ServerScriptService.RaceScript",
+                    "name": "RaceScript",
+                    "className": "Script",
+                    "instanceHandle": "debug:h_human_race",
+                    "instanceId": "gc_human_race",
+                    "source": "-- human source\nprint('keep me')\n",
+                }
+            return res
+
+        self.bridge.execute_luau = _racing_exec
+        res = await scripts.invoke(
+            self.agent,
+            "script.sync",
+            {
+                "studioPath": "ServerScriptService.RaceScript",
+                "className": "Script",
+                "source": "print('agent overwrite')\n",
+                "createIfMissing": True,
+            },
+            self.ctx,
+        )
+        self.assertFalse(res["ok"])
+        self.assertFalse(res["mutated"])
+        self.assertEqual(res["code"], "TARGET_EXISTS")
+        self.assertNotIn("undoToken", res)
+        self.assertEqual(self.bridge.write_count, 0)
+        self.assertEqual(
+            self.bridge.objects["ServerScriptService.RaceScript"]["source"],
+            "-- human source\nprint('keep me')\n",
+        )
+
+    def test_b281_writesource_luau_cas_and_no_fallback(self) -> None:
+        """Embedded Luau writeSource must re-check expectedSource in UpdateSourceAsync and never fall back."""
+        src = scripts._SCRIPT_LUAU
+        self.assertIn("ses:UpdateSourceAsync(inst, function(currentSource)", src)
+        self.assertIn("SCRIPT_EDITOR_UPDATE_FAILED", src)
+        self.assertIn("UNDO_CHILD_CONFLICT", src)
+
+    async def test_b281_undo_rejects_forged_dict_cross_project_and_children(self) -> None:
+        """script.undo must only accept server-issued string tokens, verify projectId, and refuse destroying scripts with children."""
+        forged = await scripts.invoke(
+            self.agent,
+            "script.undo",
+            {
+                "undoToken": {
+                    "token": "fake",
+                    "studioId": self.bridge.studio_id,
+                    "studioPath": "ServerScriptService.Main",
+                    "instanceHandle": "debug:h_main_1",
+                    "created": True,
+                    "afterSource": "print('hello v1')\n",
+                    "beforeSource": "",
+                }
+            },
+            self.ctx,
+        )
+        self.assertFalse(forged["ok"])
+        self.assertEqual(forged["code"], "INVALID_UNDO_TOKEN")
+        self.assertIn("ServerScriptService.Main", self.bridge.objects)
+
+        created = await scripts.invoke(
+            self.agent,
+            "script.sync",
+            {
+                "studioPath": "ServerScriptService.TempCreated",
+                "className": "Script",
+                "source": "print('temp')\n",
+                "createIfMissing": True,
+            },
+            self.ctx,
+        )
+        self.assertTrue(created["ok"])
+        tok = created["undoToken"]
+
+        # Cross-project undo rejected
+        other_ctx = dict(self.ctx, projectId="proj_other")
+        r_cross = await scripts.invoke(self.agent, "script.undo", {"undoToken": tok}, other_ctx)
+        self.assertFalse(r_cross["ok"])
+        self.assertEqual(r_cross["code"], "PROJECT_IDENTITY_CHANGED")
+
+        # Created script with child instance refused
+        self.bridge.objects["ServerScriptService.TempCreated"]["children"] = ["ChildModule"]
+        r_child = await scripts.invoke(self.agent, "script.undo", {"undoToken": tok}, self.ctx)
+        self.assertFalse(r_child["ok"])
+        self.assertEqual(r_child["code"], "UNDO_CHILD_CONFLICT")
+        self.assertIn("ServerScriptService.TempCreated", self.bridge.objects)
+
+        # Removing child allows clean undo; re-using token is rejected
+        self.bridge.objects["ServerScriptService.TempCreated"]["children"] = []
+        r_ok = await scripts.invoke(self.agent, "script.undo", {"undoToken": tok}, self.ctx)
+        self.assertTrue(r_ok["ok"])
+        self.assertNotIn("ServerScriptService.TempCreated", self.bridge.objects)
+        r_reuse = await scripts.invoke(self.agent, "script.undo", {"undoToken": tok}, self.ctx)
+        self.assertFalse(r_reuse["ok"])
+        self.assertEqual(r_reuse["code"], "INVALID_UNDO_TOKEN")
+
+    async def test_b281_playtest_no_baseline_and_error_output_unverified(self) -> None:
+        """Probes 02 & 03: missing pre-start baseline or error-dict Output must never claim verificationComplete=True."""
+        # Probe 02: baseline fails before start
+        self.bridge.console_error = RuntimeError("baseline unavailable")
+        started = await playtest.invoke(
+            self.agent, "playtest.control", {"action": "start", "timeoutSec": 2.0}, self.ctx
+        )
+        self.assertTrue(started["ok"])
+        self.assertFalse(started["data"]["baselineAvailable"])
+
+        self.bridge.console_error = None
+        self.bridge.console_lines = ["hello from play"]
+        out_no_base = await playtest.invoke(self.agent, "playtest.output", {}, self.ctx)
+        self.assertTrue(out_no_base["ok"])
+        self.assertFalse(out_no_base["verified"])
+        self.assertFalse(out_no_base["data"]["verificationComplete"])
+
+        # Probe 03: get_console_output returns {"isError": True, "error": "..."}
+        async def _err_dict_console(studio_id=None):
+            return {"isError": True, "error": "Output channel broken"}
+
+        self.bridge.get_console_output = _err_dict_console
+        out_err = await playtest.invoke(self.agent, "playtest.output", {}, self.ctx)
+        self.assertFalse(out_err["ok"])
+        self.assertFalse(out_err["verified"])
+        self.assertEqual(out_err["code"], "OUTPUT_UNAVAILABLE")
+        self.assertFalse(out_err["data"]["verificationComplete"])
+
+        await playtest.invoke(self.agent, "playtest.control", {"action": "stop", "timeoutSec": 2.0}, self.ctx)
+
+    async def test_b281_playtest_stop_no_state_and_write_lock(self) -> None:
+        """Probe 04: stop when get_studio_state returns error dict must fail confirmation and lock script writes."""
+        started = await playtest.invoke(
+            self.agent, "playtest.control", {"action": "start", "timeoutSec": 2.0}, self.ctx
+        )
+        self.assertTrue(started["ok"])
+
+        calls = {"n": 0}
+        orig_state = self.bridge.get_studio_state
+
+        async def _flaky_state(studio_id=None):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return await orig_state(studio_id=studio_id)
+            return {"error": "no state confirmation"}
+
+        self.bridge.get_studio_state = _flaky_state
+        stopped = await playtest.invoke(
+            self.agent, "playtest.control", {"action": "stop", "timeoutSec": 0.3}, self.ctx
+        )
+        self.assertFalse(stopped["ok"])
+        self.assertFalse(stopped["verified"])
+        self.assertEqual(stopped["code"], "EDIT_MODE_NOT_CONFIRMED")
+        self.assertEqual(stopped["data"]["lifecycle"], "UNKNOWN")
+
+        # Subsequent script.sync must be locked while playtest lifecycle is UNKNOWN
+        self.bridge.get_studio_state = orig_state
+        r_locked = await scripts.invoke(
+            self.agent,
+            "script.sync",
+            {
+                "studioPath": "ServerScriptService.Main",
+                "source": "print('blocked')\n",
+                "expectedInstanceHandle": "debug:h_main_1",
+                "expectedStudioSourceHash": _sha256("print('hello v1')\n"),
+            },
+            self.ctx,
+        )
+        self.assertFalse(r_locked["ok"])
+        self.assertEqual(r_locked["code"], "STUDIO_STATE_UNCONFIRMED")
+
+    async def test_b281_playtest_cancel_during_start_cleaned_up(self) -> None:
+        """Probe 05: cancelling playtest.control(start) mid-flight must still be tracked and stopped by cleanup."""
+        import asyncio
+
+        started_evt = asyncio.Event()
+        orig_start = self.bridge.start_stop_play
+
+        async def _slow_start(is_start: bool, studio_id=None):
+            res = await orig_start(is_start, studio_id=studio_id)
+            if is_start:
+                started_evt.set()
+                await asyncio.sleep(5.0)
+            return res
+
+        self.bridge.start_stop_play = _slow_start
+        task = asyncio.create_task(
+            playtest.invoke(self.agent, "playtest.control", {"action": "start", "timeoutSec": 5.0}, self.ctx)
+        )
+        await started_evt.wait()
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+
+        self.assertTrue(self.bridge.is_playing)
+        cleaned = await playtest.cleanup_agent_playtest(self.agent, self.ctx["runId"], timeout_sec=2.0)
+        self.assertTrue(cleaned)
+        self.assertTrue(cleaned[0]["restoredEditMode"])
+        self.assertFalse(self.bridge.is_playing)
+
+    async def test_b281_large_script_inspect_summarize_preserves_metadata(self) -> None:
+        """Probe 06: 45,000-char script.inspect summarized by loop.summarize must preserve sourceHash & handle."""
+        big_src = "-- line\n" * 6000  # 48,000 chars
+        self.bridge.objects["ServerScriptService.Huge"] = {
+            "fullName": "ServerScriptService.Huge",
+            "name": "Huge",
+            "className": "Script",
+            "instanceHandle": "debug:h_huge_1",
+            "instanceId": "gc_huge_1",
+            "source": big_src,
+        }
+        ins = await scripts.invoke(
+            self.agent,
+            "script.inspect",
+            {"studioPath": "ServerScriptService.Huge", "maxChars": 50000},
+            self.ctx,
+        )
+        self.assertTrue(ins["ok"])
+        summarized = loop.summarize(ins)
+        self.assertTrue(summarized["truncated"])
+        data = summarized.get("data") or {}
+        self.assertEqual(data.get("sourceHash"), _sha256(big_src))
+        self.assertEqual(data.get("instanceHandle"), "debug:h_huge_1")
+        self.assertEqual(data.get("instanceId"), "gc_huge_1")
+        self.assertEqual(data.get("studioPath"), "ServerScriptService.Huge")
+        self.assertEqual(data.get("className"), "Script")
+        self.assertEqual(data.get("lineCount"), 6000)
 
 
 if __name__ == "__main__":

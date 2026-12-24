@@ -61,6 +61,17 @@ _PRESERVED_SUMMARY_KEYS = (
     "returned",
     "total",
     "view",
+    "studioId",
+    "studioPath",
+    "instanceHandle",
+    "instanceId",
+    "className",
+    "sourceHash",
+    "sourceVersion",
+    "lineCount",
+    "byteCount",
+    "isEditMode",
+    "isScript",
 )
 
 
@@ -100,13 +111,14 @@ def summarize(r):
             preserved_data = {k: data_obj[k] for k in _PRESERVED_SUMMARY_KEYS if k in data_obj and data_obj[k] is not None}
             if preserved_data:
                 preserved["data"] = preserved_data
-        return dict(
-            ok=r.get("ok"),
-            summary=r.get("summary"),
-            truncated=True,
+        out = {
+            "ok": r.get("ok"),
+            "summary": r.get("summary"),
             **preserved,
-            excerpt=encode(result)[:20000],
-        )
+            "truncated": True,
+            "excerpt": encode(result)[:20000],
+        }
+        return out
     return result
 
 

@@ -103,13 +103,45 @@ def _is_playing_state(state: Any) -> bool:
 
 def _is_edit_state(state: Any) -> bool:
     norm = _normalize_studio_state(state)
-    if not norm:
+    if not norm or _is_playing_state(norm):
         return False
-    if _is_playing_state(norm):
+    if norm.get("error") or norm.get("isError") is True or norm.get("ok") is False:
         return False
+    if norm.get("isEditMode") is True:
+        return True
     if norm.get("isEditMode") is False:
         return False
-    return True
+    mode = str(norm.get("mode") or norm.get("state") or norm.get("datamodelType") or "").strip().lower()
+    if mode == "edit":
+        return True
+    dms = norm.get("available_datamodel_types") or norm.get("datamodel_types") or norm.get("dataModelTypes")
+    if isinstance(dms, list) and dms:
+        lows = {str(x).strip().lower() for x in dms if str(x).strip()}
+        if "edit" in lows and not (lows & {"client", "server"}):
+            return True
+    dm_objs = norm.get("datamodels")
+    if isinstance(dm_objs, list) and dm_objs:
+        lows = {
+            str(x.get("type") or "").strip().lower()
+            for x in dm_objs
+            if isinstance(x, dict) and str(x.get("type") or "").strip()
+        }
+        if "edit" in lows and not (lows & {"client", "server"}):
+            return True
+    return False
+
+
+def is_playtest_write_locked(agent, studio_id: str) -> tuple[bool, str]:
+    """Return (locked, reason) when Playtest lifecycle is not safely confirmed in Edit mode."""
+    if not studio_id:
+        return False, ""
+    sess = _session_store(agent).get(studio_id)
+    if not isinstance(sess, dict):
+        return False, ""
+    lifecycle = str(sess.get("lifecycle") or "").upper()
+    if lifecycle in ("STARTING", "PLAYING", "STOPPING", "UNKNOWN"):
+        return True, f"Studio 试玩状态处于 {lifecycle}（未确认恢复 Edit 模式），已锁定脚本写入。"
+    return False, ""
 
 
 def _extract_stack_traces(lines: list[str]) -> list[list[str]]:
@@ -170,9 +202,21 @@ async def _safe_read_console(bridge, studio_id: str) -> tuple[bool, list[str], s
         return False, [], str(exc)[:240] or type(exc).__name__
     if raw is None:
         return False, [], "Console output returned None"
-    if isinstance(raw, dict) and raw.get("ok") is False:
-        return False, [], str(raw.get("error") or "Console output unavailable")
-    return True, _extract_console_lines(raw), ""
+    if isinstance(raw, dict):
+        if raw.get("isError") is True or raw.get("ok") is False:
+            return False, [], str(raw.get("error") or raw.get("message") or "Console output returned error")[:240]
+        has_payload = any(
+            k in raw and raw[k] is not None
+            for k in ("lines", "output", "console", "logs", "entries", "text", "content", "messages")
+        )
+        if raw.get("error") and not has_payload:
+            return False, [], str(raw.get("error"))[:240]
+        if not has_payload and raw:
+            return False, [], f"Unrecognized console output structure: {list(raw.keys())[:6]}"
+        return True, _extract_console_lines(raw), ""
+    if isinstance(raw, (str, list)):
+        return True, _extract_console_lines(raw), ""
+    return False, [], f"Unsupported console output type: {type(raw).__name__}"
 
 
 async def _poll_studio_state(
@@ -251,24 +295,28 @@ async def _do_control(agent, args: dict[str, Any], ctx: dict[str, Any]) -> dict[
             "runId": "",
             "startedAt": time.time(),
             "active": True,
+            "lifecycle": "PLAYING",
             "baselineLines": [],
             "lastReadLines": [],
             "baselineAvailable": False,
         }
         sessions[studio_id] = sess
-    elif not playing_now and isinstance(sess, dict) and sess.get("active"):
+    elif edit_now and isinstance(sess, dict) and sess.get("active"):
         sess["active"] = False
+        sess["lifecycle"] = "EDIT"
 
     if action == "status":
         owner = sess.get("owner") if (isinstance(sess, dict) and playing_now) else None
         norm_state = _normalize_studio_state(cur_state)
+        lifecycle = "PLAYING" if playing_now else ("EDIT" if edit_now else "UNKNOWN")
         return {
             "ok": True,
-            "verified": True,
+            "verified": playing_now or edit_now,
             "mutated": False,
             "target": studio_id,
             "data": {
                 "studioId": studio_id,
+                "lifecycle": lifecycle,
                 "isPlaying": playing_now,
                 "isEditMode": edit_now,
                 "hasClient": _studio_has_client(norm_state),
@@ -278,7 +326,7 @@ async def _do_control(agent, args: dict[str, Any], ctx: dict[str, Any]) -> dict[
             "summary": (
                 f"Studio 当前处于试玩运行态（发起方：{owner or 'unknown'}）。"
                 if playing_now
-                else "Studio 当前处于 Edit 编辑态。"
+                else ("Studio 当前处于 Edit 编辑态。" if edit_now else "Studio 当前状态未明确确认（UNKNOWN）。")
             ),
         }
 
@@ -292,7 +340,7 @@ async def _do_control(agent, args: dict[str, Any], ctx: dict[str, Any]) -> dict[
                     "mutated": False,
                     "code": "USER_PLAYTEST_ALREADY_RUNNING",
                     "target": studio_id,
-                    "data": {"studioId": studio_id, "owner": "user", "isPlaying": True},
+                    "data": {"studioId": studio_id, "owner": "user", "isPlaying": True, "lifecycle": "PLAYING"},
                     "summary": "Studio 当前已有用户手动启动的试玩会话，Agent 不接管也不强制重启。",
                 }
             return {
@@ -300,7 +348,13 @@ async def _do_control(agent, args: dict[str, Any], ctx: dict[str, Any]) -> dict[
                 "verified": True,
                 "mutated": False,
                 "target": studio_id,
-                "data": {"studioId": studio_id, "owner": "agent", "isPlaying": True, "alreadyRunning": True},
+                "data": {
+                    "studioId": studio_id,
+                    "owner": "agent",
+                    "isPlaying": True,
+                    "lifecycle": "PLAYING",
+                    "alreadyRunning": True,
+                },
                 "summary": "Agent 启动的试玩会话已在运行中。",
             }
 
@@ -322,37 +376,16 @@ async def _do_control(agent, args: dict[str, Any], ctx: dict[str, Any]) -> dict[
                     baseline_lines = list(after_m_lines)
             except Exception:
                 pass
-        await bridge.start_stop_play(True, studio_id=studio_id)
-        entered, latest_state = await _poll_studio_state(
-            bridge,
-            studio_id,
-            _is_playing_state,
-            timeout_sec=timeout_sec,
-            poll_interval=poll_interval,
-        )
-        if not entered:
-            return {
-                "ok": False,
-                "verified": False,
-                "mutated": True,
-                "status": "unknown",
-                "code": "PLAYTEST_START_UNCONFIRMED",
-                "target": studio_id,
-                "data": {
-                    "studioId": studio_id,
-                    "isPlaying": False,
-                    "rawState": latest_state,
-                    "baselineAvailable": baseline_ok,
-                },
-                "summary": "已发送启动试玩请求，但在超时内未确认进入 Client/Server 运行态。",
-            }
 
+        # Register pending STARTING ownership BEFORE calling start_stop_play(True) so
+        # cancel/timeout during startup is still tracked and cleaned up.
         sessions[studio_id] = {
             "studioId": studio_id,
             "owner": "agent",
             "runId": str(ctx.get("runId") or ""),
             "startedAt": time.time(),
             "active": True,
+            "lifecycle": "STARTING",
             "startMarker": start_marker,
             "baselineLines": list(baseline_lines),
             "preResetBaselineLines": list(pre_lines),
@@ -362,6 +395,34 @@ async def _do_control(agent, args: dict[str, Any], ctx: dict[str, Any]) -> dict[
             "baselineAvailable": baseline_ok,
             "baselineError": baseline_err,
         }
+        await bridge.start_stop_play(True, studio_id=studio_id)
+        entered, latest_state = await _poll_studio_state(
+            bridge,
+            studio_id,
+            _is_playing_state,
+            timeout_sec=timeout_sec,
+            poll_interval=poll_interval,
+        )
+        if not entered:
+            sessions[studio_id]["lifecycle"] = "UNKNOWN"
+            return {
+                "ok": False,
+                "verified": False,
+                "mutated": True,
+                "status": "unknown",
+                "code": "PLAYTEST_START_UNCONFIRMED",
+                "target": studio_id,
+                "data": {
+                    "studioId": studio_id,
+                    "lifecycle": "UNKNOWN",
+                    "isPlaying": False,
+                    "rawState": latest_state,
+                    "baselineAvailable": baseline_ok,
+                },
+                "summary": "已发送启动试玩请求，但在超时内未确认进入 Client/Server 运行态。",
+            }
+
+        sessions[studio_id]["lifecycle"] = "PLAYING"
         return {
             "ok": True,
             "verified": True,
@@ -370,6 +431,7 @@ async def _do_control(agent, args: dict[str, Any], ctx: dict[str, Any]) -> dict[
             "data": {
                 "studioId": studio_id,
                 "owner": "agent",
+                "lifecycle": "PLAYING",
                 "isPlaying": True,
                 "isEditMode": False,
                 "hasClient": _studio_has_client(latest_state),
@@ -377,19 +439,30 @@ async def _do_control(agent, args: dict[str, Any], ctx: dict[str, Any]) -> dict[
                 "baselineAvailable": baseline_ok,
                 "rawState": latest_state,
             },
-            "summary": "已启动 Roblox Studio 试玩并确认进入运行态（已记录本次试玩基线日志）。",
+            "summary": (
+                "已启动 Roblox Studio 试玩并确认进入运行态（已记录本次试玩基线日志）。"
+                if baseline_ok
+                else "已启动 Roblox Studio 试玩并确认进入运行态（注意：启动前基线日志不可用，后续 Output 验证将标记为未完成）。"
+            ),
         }
 
     # action == "stop"
-    if not playing_now:
+    if not playing_now and edit_now:
         if isinstance(sess, dict):
             sess["active"] = False
+            sess["lifecycle"] = "EDIT"
         return {
             "ok": True,
             "verified": True,
             "mutated": False,
             "target": studio_id,
-            "data": {"studioId": studio_id, "isPlaying": False, "isEditMode": True, "alreadyStopped": True},
+            "data": {
+                "studioId": studio_id,
+                "lifecycle": "EDIT",
+                "isPlaying": False,
+                "isEditMode": True,
+                "alreadyStopped": True,
+            },
             "summary": "Studio 当前已处于 Edit 编辑态，无需停止试玩。",
         }
 
@@ -400,10 +473,11 @@ async def _do_control(agent, args: dict[str, Any], ctx: dict[str, Any]) -> dict[
             "mutated": False,
             "code": "USER_PLAYTEST_SESSION_PROTECTED",
             "target": studio_id,
-            "data": {"studioId": studio_id, "owner": "user", "isPlaying": True},
+            "data": {"studioId": studio_id, "owner": "user", "isPlaying": playing_now},
             "summary": "当前试玩会话由用户手动启动，Agent 禁止自动停止用户试玩。",
         }
 
+    sess["lifecycle"] = "STOPPING"
     await bridge.start_stop_play(False, studio_id=studio_id)
     restored, latest_state = await _poll_studio_state(
         bridge,
@@ -413,6 +487,8 @@ async def _do_control(agent, args: dict[str, Any], ctx: dict[str, Any]) -> dict[
         poll_interval=poll_interval,
     )
     if not restored:
+        sess["lifecycle"] = "UNKNOWN"
+        sess["active"] = True
         return {
             "ok": False,
             "verified": False,
@@ -420,11 +496,19 @@ async def _do_control(agent, args: dict[str, Any], ctx: dict[str, Any]) -> dict[
             "status": "unknown",
             "code": "EDIT_MODE_NOT_CONFIRMED",
             "target": studio_id,
-            "data": {"studioId": studio_id, "isPlaying": _is_playing_state(latest_state), "isEditMode": False, "rawState": latest_state},
-            "summary": "已发送停止试玩请求，但尚未确认恢复 Edit 编辑态，请先确认后再写入脚本或场景。",
+            "data": {
+                "studioId": studio_id,
+                "lifecycle": "UNKNOWN",
+                "isPlaying": _is_playing_state(latest_state),
+                "isEditMode": False,
+                "editModeConfirmed": False,
+                "rawState": latest_state,
+            },
+            "summary": "已发送停止试玩请求，但尚未确认恢复 Edit 编辑态，已锁定脚本写入。",
         }
 
     sess["active"] = False
+    sess["lifecycle"] = "EDIT"
     sess["stoppedAt"] = time.time()
     return {
         "ok": True,
@@ -434,6 +518,7 @@ async def _do_control(agent, args: dict[str, Any], ctx: dict[str, Any]) -> dict[
         "data": {
             "studioId": studio_id,
             "owner": "agent",
+            "lifecycle": "EDIT",
             "isPlaying": False,
             "isEditMode": True,
             "editModeConfirmed": True,
@@ -535,11 +620,14 @@ async def _do_output(agent, args: dict[str, Any], ctx: dict[str, Any]) -> dict[s
     run_stacks = _extract_stack_traces(run_new_lines)
     inc_stacks = _extract_stack_traces(incremental_lines)
 
+    baseline_available = bool(sess.get("baselineAvailable", False))
+    verification_complete = baseline_available
+
     data: dict[str, Any] = {
         "studioId": studio_id,
         "outputAvailable": True,
-        "verificationComplete": True,
-        "baselineAvailable": bool(sess.get("baselineAvailable", False)),
+        "verificationComplete": verification_complete,
+        "baselineAvailable": baseline_available,
         "consoleBufferReset": bool(run_buffer_reset or sess.get("consoleBufferReset", False)),
         "totalLineCount": len(all_lines),
         "runDeltaLineCount": len(run_new_lines),
@@ -563,14 +651,20 @@ async def _do_output(agent, args: dict[str, Any], ctx: dict[str, Any]) -> dict[s
         data["preExistingErrors"] = pre_errors
         data["preExistingWarnings"] = pre_warnings
 
-    summary = (
-        f"已读取 Studio Output 增量日志：本次试玩新增 {len(run_new_lines)} 行，"
-        f"新增错误 {len(run_errors)} 条、新增警告 {len(run_warnings)} 条"
-        f"（历史已有错误 {len(pre_errors)} 条已隔离）。"
-    )
+    if verification_complete:
+        summary = (
+            f"已读取 Studio Output 增量日志：本次试玩新增 {len(run_new_lines)} 行，"
+            f"新增错误 {len(run_errors)} 条、新增警告 {len(run_warnings)} 条"
+            f"（历史已有错误 {len(pre_errors)} 条已隔离）。"
+        )
+    else:
+        summary = (
+            f"已读取 Studio Output 原始日志（共 {len(all_lines)} 行，检测到错误 {len(run_errors)} 条），"
+            "但试玩启动前缺少基线日志，无法区分历史与本次新增报错，运行时验证未完成。"
+        )
     return {
         "ok": True,
-        "verified": True,
+        "verified": verification_complete,
         "mutated": False,
         "target": studio_id,
         "data": data,
@@ -579,7 +673,7 @@ async def _do_output(agent, args: dict[str, Any], ctx: dict[str, Any]) -> dict[s
 
 
 async def cleanup_agent_playtest(agent, run_id: str, *, timeout_sec: float = 5.0) -> list[dict[str, Any]]:
-    """Stop any still-running Playtest session started by this agent run on cancel/timeout/error."""
+    """Stop any still-running or starting Playtest session owned by this agent run on cancel/timeout/error."""
     if not run_id:
         return []
     bridge = getattr(agent, "studio_bridge", None)
@@ -590,25 +684,35 @@ async def cleanup_agent_playtest(agent, run_id: str, *, timeout_sec: float = 5.0
     for studio_id, sess in list(sessions.items()):
         if not isinstance(sess, dict):
             continue
-        if sess.get("owner") != "agent" or sess.get("runId") != run_id or not sess.get("active"):
+        lifecycle = str(sess.get("lifecycle") or "").upper()
+        is_tracked = bool(sess.get("active")) or lifecycle in ("STARTING", "PLAYING", "STOPPING", "UNKNOWN")
+        if sess.get("owner") != "agent" or sess.get("runId") != run_id or not is_tracked:
             continue
         try:
             cur_state = await bridge.get_studio_state(studio_id=studio_id)
-            if not _is_playing_state(cur_state):
+            if _is_edit_state(cur_state) and lifecycle != "STARTING":
                 sess["active"] = False
+                sess["lifecycle"] = "EDIT"
                 continue
-            await bridge.start_stop_play(False, studio_id=studio_id)
-            restored, _ = await _poll_studio_state(
-                bridge,
-                studio_id,
-                _is_edit_state,
-                timeout_sec=timeout_sec,
-                poll_interval=0.1,
-            )
-            sess["active"] = not restored
-            cleaned.append({"studioId": studio_id, "restoredEditMode": restored})
+            if _is_playing_state(cur_state) or not _is_edit_state(cur_state):
+                sess["lifecycle"] = "STOPPING"
+                await bridge.start_stop_play(False, studio_id=studio_id)
+                restored, _ = await _poll_studio_state(
+                    bridge,
+                    studio_id,
+                    _is_edit_state,
+                    timeout_sec=timeout_sec,
+                    poll_interval=0.1,
+                )
+                sess["active"] = not restored
+                sess["lifecycle"] = "EDIT" if restored else "UNKNOWN"
+                cleaned.append({"studioId": studio_id, "restoredEditMode": restored, "lifecycle": sess["lifecycle"]})
+            else:
+                sess["active"] = False
+                sess["lifecycle"] = "EDIT"
         except Exception as exc:
-            cleaned.append({"studioId": studio_id, "restoredEditMode": False, "error": str(exc)[:160]})
+            sess["lifecycle"] = "UNKNOWN"
+            cleaned.append({"studioId": studio_id, "restoredEditMode": False, "lifecycle": "UNKNOWN", "error": str(exc)[:160]})
     return cleaned
 
 
