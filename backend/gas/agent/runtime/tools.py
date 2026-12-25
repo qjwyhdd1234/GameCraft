@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from ..knowledge import search_skills, load_skill_section
-from . import project, editors, evidence, playtest, scripts, tasks as task_tools
+from . import project, editors, evidence, operations, playtest, scripts, tasks as task_tools
 
 SCHEMA_VERSION = "1.0"
 
@@ -31,6 +31,7 @@ READS = frozenset(
         "skills.read",
         "tools.describe",
         "task.inspect",
+        "operation.history",
         "script.check",
         "script.inspect",
         "playtest.output",
@@ -70,6 +71,8 @@ LABELS = {
     "task.pause": "暂停当前任务",
     "task.cancel": "取消当前任务",
     "task.complete": "关闭任务",
+    "operation.history": "查看当前会话可撤回操作历史",
+    "operation.undo": "安全撤回指定历史操作",
     "script.check": "执行 Luau 脚本静态检查",
     "script.inspect": "读取 Studio 脚本内容与身份",
     "script.sync": "安全同步脚本到 Studio 并回读校验",
@@ -119,6 +122,7 @@ def catalog(ctx: dict[str, Any], *, include_unavailable: bool = False) -> list[d
         (evidence, True, ""),
         (editors, not is_worker, "worker_forbidden" if is_worker else ""),
         (task_tools, not is_worker, "worker_forbidden" if is_worker else ""),
+        (operations, not is_worker, "worker_forbidden" if is_worker else ""),
         (scene, has_studio_edit, edit_reason),
         (scripts, True, ""),
         (playtest, has_studio_playtest, playtest_reason),
@@ -127,7 +131,7 @@ def catalog(ctx: dict[str, Any], *, include_unavailable: bool = False) -> list[d
     entries: list[dict[str, Any]] = []
     for mod, enabled, disabled_reason in module_specs:
         for name, desc in mod.SCHEMAS.items():
-            if name.endswith(".undo") and name != "script.undo":
+            if name.endswith(".undo") and name not in ("script.undo", "operation.undo"):
                 continue
             tool_enabled = enabled
             tool_reason = disabled_reason

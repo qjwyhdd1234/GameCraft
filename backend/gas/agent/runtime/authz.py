@@ -30,6 +30,7 @@ READS: frozenset[str] = frozenset(
         "skills.read",
         "tools.describe",
         "task.inspect",
+        "operation.history",
         "script.check",
         "script.inspect",
         "playtest.output",
@@ -56,6 +57,8 @@ _EFFECTS: dict[str, str] = {
     "task.pause": "task",
     "task.cancel": "task",
     "task.complete": "task",
+    "operation.history": "read",
+    "operation.undo": "undo",
     "script.sync": "modify",
     "script.undo": "undo",
     "playtest.control": "run",
@@ -117,6 +120,8 @@ def operation_target(tool: str, args: dict[str, Any] | None = None) -> str:
         return str(args.get("objectId", "")).strip()
     if tool.startswith("task."):
         return str(args.get("taskId", "")).strip()
+    if tool == "operation.undo":
+        return str(args.get("operationId") or args.get("turnId") or "").strip()
     if tool.startswith("script."):
         return str(args.get("studioPath") or args.get("localPath") or args.get("undoToken") or "").strip()
     if tool.startswith("playtest."):
@@ -320,11 +325,11 @@ def authorize_operation(
                     target=target,
                     effect=effect,
                 )
-    elif tool.startswith(("model.", "stage.", "task.")):
+    elif tool.startswith(("model.", "stage.", "task.")) or tool == "operation.undo":
         if ctx.get("worker"):
             return _verdict(
                 False,
-                reason="后台工作任务无权修改编辑器预览或任务状态。",
+                reason="后台工作任务无权修改编辑器预览、任务状态或执行撤销。",
                 code="worker_forbidden",
                 target=target,
                 effect=effect,

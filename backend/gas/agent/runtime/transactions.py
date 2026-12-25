@@ -296,6 +296,9 @@ async def execute(agent, ctx, decision, registry, step, *, approval=None):
                 state = "unknown" if r.get("mutated") else "rejected"
             op_target = str(infer_operation_target(tool, args, r) or target)
             report = {k: v for k, v in r.items() if k not in ("content", "before", "after")}
+            if tool == "operation.undo":
+                report.pop("undoToken", None)
+                r = {k: v for k, v in r.items() if k != "undoToken"}
             report.setdefault("target", op_target)
             report.setdefault("effect", effect)
             journal.mark(key, state, report)
@@ -310,7 +313,7 @@ async def execute(agent, ctx, decision, registry, step, *, approval=None):
                 ctx["_checkCommitBoundary"] = prev_boundary_cb
 
 
-def _bound(agent, project, session, token):
+def _bound(agent, project, session, token, *, allow_current_run_id=None):
     if not isinstance(token, str) or not token.startswith("run_"):
         raise ValueError("无效撤销凭据")
     j = agent.journal
@@ -330,7 +333,8 @@ def _bound(agent, project, session, token):
             and getattr(agent, "get_active_session", lambda: None)() in (None, "", session)
         )
 
-    if row["state"] == "running" or not current() or scope.get("worker"):
+    is_allowed_current = bool(allow_current_run_id and token == allow_current_run_id)
+    if (row["state"] == "running" and not is_allowed_current) or not current() or scope.get("worker"):
         raise ValueError("任务运行中或目标工程已变化。")
     from pathlib import Path
 
@@ -498,9 +502,7 @@ async def reconcile(agent, project, session, token):
 _UNSET = object()
 
 
-async def undo(agent, project, session, token, *, operation_id=_UNSET, scope=_UNSET):
-    from . import editors, project as files
-
+def _parse_undo_args(operation_id, scope):
     op_provided = operation_id is not _UNSET
     if op_provided:
         if not isinstance(operation_id, str) or not operation_id.strip():
@@ -524,151 +526,191 @@ async def undo(agent, project, session, token, *, operation_id=_UNSET, scope=_UN
     if norm_scope == "turn" and op_provided:
         raise ValueError("整轮撤销（scope=turn）不能同时指定 operationId。")
     effective_scope = norm_scope or ("operation" if op_provided else "turn")
+    return target_op_id, effective_scope
+
+
+async def undo_in_lock(
+    agent,
+    project,
+    session,
+    token,
+    *,
+    operation_id=_UNSET,
+    scope=_UNSET,
+    current_run_id=None,
+):
+    """Execute scoped undo while caller already holds agent.write_lock."""
+    from . import editors, project as files
+
+    target_op_id, effective_scope = _parse_undo_args(operation_id, scope)
+    is_current_run = bool(current_run_id and token == current_run_id)
+    if is_current_run and effective_scope != "operation":
+        raise ValueError("不能对正在运行的当前轮次执行整轮撤销，请改用单步撤销。")
 
     j = agent.journal
-    ctx = _bound(agent, project, session, token)
+    ctx = _bound(
+        agent,
+        project,
+        session,
+        token,
+        allow_current_run_id=current_run_id if effective_scope == "operation" else None,
+    )
     current = ctx["context_ok"]
     undone = []
     undone_tools = []
 
-    async with agent.write_lock:
-        ops = j.writes(token)
-        if any(op["state"] in ("unknown", "sent", "undoing") for op in ops):
-            raise ValueError("存在结果未确认的操作，请先核对现场。")
+    ops = j.writes(token)
 
-        candidates = []
-        for op in ops:
-            if op["state"] not in ("verified", "partial"):
-                continue
-            item = json.loads(op["result"] or "{}")
-            key = item.get("undoToken")
-            if not key:
-                continue
-            candidates.append((op, item, key))
+    def _is_current_undo_self(op):
+        return bool(is_current_run and op["tool"] == "operation.undo" and op["state"] == "sent")
 
-        if effective_scope == "operation":
-            selected = [
-                (op, item, key)
-                for (op, item, key) in candidates
-                if op["id"] == target_op_id or key == target_op_id
-            ]
-            if not selected:
-                raise ValueError("未找到指定的可撤销单步操作或该操作已撤销。")
-            work_list = selected
-        else:
-            work_list = candidates
+    if any(
+        op["state"] in ("unknown", "sent", "undoing") and not _is_current_undo_self(op)
+        for op in ops
+    ):
+        raise ValueError("存在结果未确认的操作，请先核对现场。")
 
-        def _persist_partial_undo() -> list[str]:
-            rem_ops = [
-                row_op
-                for row_op in j.writes(token)
-                if row_op["state"] in ("verified", "partial", "unknown")
-                and json.loads(row_op["result"] or "{}").get("undoToken")
-            ]
-            rem_ids = [row_op["id"] for row_op in rem_ops]
-            if undone:
-                if hasattr(j, "record_partial_undo"):
-                    j.record_partial_undo(token, undone_ids=set(undone), remaining_ids=rem_ids)
-                if hasattr(j, "mark_task_undone"):
-                    j.mark_task_undone(session, project, token, call_ids=set(undone))
-            return rem_ids
+    candidates = []
+    for op in ops:
+        if op["tool"] == "operation.undo" or op["state"] not in ("verified", "partial"):
+            continue
+        item = json.loads(op["result"] or "{}")
+        key = item.get("undoToken")
+        if not key:
+            continue
+        candidates.append((op, item, key))
 
-        try:
-            for op, item, key in work_list:
-                if not current():
-                    raise ValueError("工程已变化，停止撤销。")
-                if op["tool"].startswith("scene."):
-                    from . import scene
-
-                    latest = await scene.bind(agent.studio_bridge)
-                    if not scene.studio_binding_compatible(ctx, latest):
-                        raise ValueError("原实机工程或实例已切换。")
-                    fn, name = scene.invoke, "scene.undo"
-                elif op["tool"].startswith("script."):
-                    from . import scene, scripts
-
-                    latest = await scene.bind(agent.studio_bridge)
-                    if not scene.studio_binding_compatible(ctx, latest):
-                        raise ValueError("原实机工程或实例已切换。")
-                    fn, name = scripts.invoke, "script.undo"
-                elif op["tool"].startswith("project."):
-                    fn, name = files.invoke, "project.undo"
-                else:
-                    fn, name = editors.invoke, "stage.undo"
-                ctx["callId"] = uid("undo")
-                j.mark(op["id"], "undoing")
-                try:
-                    res = await fn(agent, name, {"undoToken": key}, ctx)
-                except BaseException:
-                    j.mark(op["id"], "unknown")
-                    raise
-                if not res.get("ok") or not res.get("verified"):
-                    j.mark(
-                        op["id"],
-                        "unknown" if res.get("status") == "unknown" or res.get("mutated") else op["state"],
-                    )
-                    remaining_ids = _persist_partial_undo()
-                    err_text = res.get("summary") or "撤销未确认"
-                    failed_target = item.get("target") or op["tool"]
-                    return dict(
-                        ok=False,
-                        error=err_text,
-                        summary=(
-                            f"已撤回 {len(undone)} 项改动，但撤回「{failed_target}」时遇到冲突并已保留现场：{err_text}"
-                            if undone
-                            else err_text
-                        ),
-                        scope=effective_scope,
-                        operationId=target_op_id,
-                        failedOperationId=op["id"],
-                        failedTarget=failed_target,
-                        undone=undone,
-                        undoneOperationIds=list(undone),
-                        remainingOperationIds=remaining_ids,
-                        partialUndo=bool(undone and remaining_ids),
-                        remainingCount=len(remaining_ids),
-                    )
-                j.mark(op["id"], "undone")
-                undone.append(op["id"])
-                undone_tools.append(op["tool"])
-                j.event(token, "undone", dict(callId=op["id"], summary=res.get("summary")))
-        except BaseException:
-            _persist_partial_undo()
-            raise
-
-        if not undone:
-            raise ValueError("没有可撤回的改动或已经撤回。")
-
-        remaining_ops = [
-            op
-            for op in j.writes(token)
-            if op["state"] in ("verified", "partial")
-            and json.loads(op["result"] or "{}").get("undoToken")
+    if effective_scope == "operation":
+        selected = [
+            (op, item, key)
+            for (op, item, key) in candidates
+            if op["id"] == target_op_id or key == target_op_id
         ]
-        remaining_ids = [op["id"] for op in remaining_ops]
-        if effective_scope == "operation" and remaining_ops:
+        if not selected:
+            raise ValueError("未找到指定的可撤销单步操作或该操作已撤销。")
+        work_list = selected
+    else:
+        work_list = candidates
+
+    def _persist_partial_undo() -> list[str]:
+        rem_ops = [
+            row_op
+            for row_op in j.writes(token)
+            if row_op["tool"] != "operation.undo"
+            and row_op["state"] in ("verified", "partial", "unknown")
+            and json.loads(row_op["result"] or "{}").get("undoToken")
+        ]
+        rem_ids = [row_op["id"] for row_op in rem_ops]
+        if undone:
             if hasattr(j, "record_partial_undo"):
-                j.record_partial_undo(token, undone_ids=set(undone), remaining_ids=remaining_ids)
+                j.record_partial_undo(token, undone_ids=set(undone), remaining_ids=rem_ids)
             if hasattr(j, "mark_task_undone"):
                 j.mark_task_undone(session, project, token, call_ids=set(undone))
-            return dict(
-                ok=True,
-                scope=effective_scope,
-                operationId=target_op_id,
-                undone=undone,
-                undoneOperationIds=list(undone),
-                remainingOperationIds=remaining_ids,
-                partialUndo=True,
-                remainingCount=len(remaining_ops),
-                summary=(
-                    f"已核对撤回单步改动（{', '.join(undone_tools)}），"
-                    f"其余 {len(remaining_ops)} 项改动与独立保存的草稿仍保留。"
-                ),
-            )
+        return rem_ids
 
-        j.record_undo(token)
+    try:
+        for op, item, key in work_list:
+            if not current():
+                raise ValueError("工程已变化，停止撤销。")
+            if op["tool"].startswith("scene."):
+                from . import scene
+
+                latest = await scene.bind(agent.studio_bridge)
+                if not scene.studio_binding_compatible(ctx, latest):
+                    raise ValueError("原实机工程或实例已切换。")
+                fn, name = scene.invoke, "scene.undo"
+            elif op["tool"].startswith("script."):
+                from . import scene, scripts
+
+                latest = await scene.bind(agent.studio_bridge)
+                if not scene.studio_binding_compatible(ctx, latest):
+                    raise ValueError("原实机工程或实例已切换。")
+                fn, name = scripts.invoke, "script.undo"
+            elif op["tool"].startswith("project."):
+                fn, name = files.invoke, "project.undo"
+            else:
+                fn, name = editors.invoke, "stage.undo"
+            ctx["callId"] = uid("undo")
+            j.mark(op["id"], "undoing")
+            try:
+                res = await fn(agent, name, {"undoToken": key}, ctx)
+            except BaseException:
+                j.mark(op["id"], "unknown")
+                raise
+            if not res.get("ok") or not res.get("verified"):
+                j.mark(
+                    op["id"],
+                    "unknown" if res.get("status") == "unknown" or res.get("mutated") else op["state"],
+                )
+                remaining_ids = _persist_partial_undo()
+                err_text = res.get("summary") or "撤销未确认"
+                failed_target = item.get("target") or op["tool"]
+                return dict(
+                    ok=False,
+                    error=err_text,
+                    summary=(
+                        f"已撤回 {len(undone)} 项改动，但撤回「{failed_target}」时遇到冲突并已保留现场：{err_text}"
+                        if undone
+                        else err_text
+                    ),
+                    scope=effective_scope,
+                    operationId=target_op_id,
+                    failedOperationId=op["id"],
+                    failedTarget=failed_target,
+                    undone=undone,
+                    undoneOperationIds=list(undone),
+                    remainingOperationIds=remaining_ids,
+                    partialUndo=bool(undone and remaining_ids),
+                    remainingCount=len(remaining_ids),
+                )
+            j.mark(op["id"], "undone")
+            undone.append(op["id"])
+            undone_tools.append(op["tool"])
+            j.event(token, "undone", dict(callId=op["id"], summary=res.get("summary")))
+    except BaseException:
+        _persist_partial_undo()
+        raise
+
+    if not undone:
+        raise ValueError("没有可撤回的改动或已经撤回。")
+
+    remaining_ops = [
+        op
+        for op in j.writes(token)
+        if op["tool"] != "operation.undo"
+        and op["state"] in ("verified", "partial")
+        and json.loads(op["result"] or "{}").get("undoToken")
+    ]
+    remaining_ids = [op["id"] for op in remaining_ops]
+    if is_current_run or (effective_scope == "operation" and remaining_ops):
+        if hasattr(j, "record_partial_undo"):
+            j.record_partial_undo(token, undone_ids=set(undone), remaining_ids=remaining_ids)
         if hasattr(j, "mark_task_undone"):
-            j.mark_task_undone(session, project, token)
+            j.mark_task_undone(session, project, token, call_ids=set(undone))
+        if remaining_ops:
+            summary_text = (
+                f"已核对撤回单步改动（{', '.join(undone_tools)}），"
+                f"其余 {len(remaining_ops)} 项改动与独立保存的草稿仍保留。"
+            )
+        else:
+            summary_text = (
+                f"已核对撤回单步改动（{', '.join(undone_tools)}）。独立保存的草稿仍保留。"
+            )
+        return dict(
+            ok=True,
+            scope=effective_scope,
+            operationId=target_op_id,
+            undone=undone,
+            undoneOperationIds=list(undone),
+            remainingOperationIds=remaining_ids,
+            partialUndo=bool(remaining_ops),
+            remainingCount=len(remaining_ops),
+            summary=summary_text,
+        )
+
+    j.record_undo(token)
+    if hasattr(j, "mark_task_undone"):
+        j.mark_task_undone(session, project, token)
     return dict(
         ok=True,
         scope=effective_scope,
@@ -680,3 +722,16 @@ async def undo(agent, project, session, token, *, operation_id=_UNSET, scope=_UN
         remainingCount=0,
         summary=f"已核对撤回 {len(undone)} 批改动。独立保存的草稿仍保留。",
     )
+
+
+async def undo(agent, project, session, token, *, operation_id=_UNSET, scope=_UNSET):
+    _parse_undo_args(operation_id, scope)
+    async with agent.write_lock:
+        return await undo_in_lock(
+            agent,
+            project,
+            session,
+            token,
+            operation_id=operation_id,
+            scope=scope,
+        )

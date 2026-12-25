@@ -302,6 +302,75 @@ class TestR21ReliabilityAndBudget(unittest.TestCase):
             self.assertEqual(client.prompts[0]["budget"]["step"], 1)
             self.assertEqual(client.prompts[0]["budget"]["maxSteps"], 16)
 
+    def test_cache_distinguishes_file_ranges(self):
+        self._check_paging_cache(False)
+
+    def test_cache_distinguishes_scene_pages_in_batches(self):
+        self._check_paging_cache(True)
+
+    def _check_paging_cache(self, batch):
+        with tempfile.TemporaryDirectory() as td:
+            agent, pid, sid = _make_agent(Path(td))
+            tool = "scene.inspect" if batch else "project.read_range"
+            first = {"view": "parts"} if batch else {"path": "main.lua", "startLine": 1, "endLine": 1}
+            second = {**first, "cursor": "page-2"} if batch else {**first, "startLine": 2, "endLine": 2}
+            calls = []
+
+            def observe(args):
+                item = {"tool": tool, "args": args}
+                if batch:
+                    return {"kind": "observe", "calls": [item, {"tool": "project.list", "args": {}}]}
+                return {"kind": "observe", **item}
+
+            client = _FakeClient(
+                [
+                    observe(first),
+                    observe(second),
+                    observe(second),
+                    {"kind": "finish", "message": "done", "outcome": "answer"},
+                ]
+            )
+            ctx = dict(
+                projectId=pid,
+                sessionId=sid,
+                requestId="req-pages",
+                mode="agent",
+                origin="chat",
+                worker=False,
+                allowStudio=batch,
+                selection=[],
+                selectionDetails=[],
+                focusedPartPaths=[],
+                modelContext={},
+                dataDir=str(agent.data_dir),
+                context_ok=lambda: True,
+            )
+            registry = {tool: ("read", None), "project.list": ("list", None)}
+
+            async def execute(_agent, context, dec, _registry, _step):
+                if dec.tool == tool:
+                    calls.append(dec.args)
+                return dict(
+                    ok=True,
+                    verified=True,
+                    mutated=False,
+                    summary="next-page" if dec.args == second else "initial-page",
+                )
+
+            with (
+                patch("gas.agent.runtime.intake.resolve", return_value=(ctx, client)),
+                patch("gas.agent.runtime.tools.registry", return_value=registry),
+                patch("gas.agent.runtime.transactions.execute", side_effect=execute),
+            ):
+                asyncio.run(loop_mod.run(agent, {"user_text": "read both", "request_id": "req-pages"}))
+            summaries = [
+                [r["summary"] for r in p["results"] if r.get("tool") == tool][-1]
+                for p in client.prompts[1:]
+            ]
+            self.assertIn("next-page", summaries[1], summaries)
+            self.assertIn("next-page", summaries[2], summaries)
+            self.assertEqual(calls, [first, second])
+
     def test_a3_structured_budget_exhaustion_without_fabricated_reply(self):
         with tempfile.TemporaryDirectory() as td:
             policy = AgentRuntimePolicy(max_steps_per_turn=2, max_tokens_per_turn=250000)

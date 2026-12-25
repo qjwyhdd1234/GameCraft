@@ -448,6 +448,118 @@ class Journal:
             return dict(row) if row else None
 
     @staticmethod
+    def _public_operation_row(row, *, include_run_state=False):
+        try:
+            res = json.loads(row["result"]) if row["result"] else {}
+        except (TypeError, ValueError):
+            res = {}
+        if not isinstance(res, dict):
+            res = {}
+        state = str(row["state"] or "")
+        run_state = str(row["run_state"] or "")
+        has_token = bool(res.get("undoToken"))
+        tool = str(row["tool"] or "")
+        undoable = bool(
+            has_token
+            and state in ("verified", "partial")
+            and tool != "operation.undo"
+            and run_state != "undone"
+        )
+        item = {
+            "operationId": str(row["id"] or ""),
+            "turnId": str(row["run"] or ""),
+            "tool": tool,
+            "target": str(res.get("target") or ""),
+            "effect": str(res.get("effect") or ""),
+            "state": state,
+            "undoable": undoable,
+            "summary": str(res.get("summary") or "")[:240],
+            "updatedAt": row["updated"],
+        }
+        if include_run_state:
+            item["runState"] = run_state
+        return item
+
+    def list_recent_operations(self, session, project, *, limit=20, undoable_only=False):
+        cap = max(1, min(int(limit or 20), 50))
+        with self.connect() as c:
+            rows = c.execute(
+                "SELECT op.id, op.run, op.tool, op.state, op.result, op.sequence, "
+                "r.state AS run_state, r.updated AS updated "
+                "FROM agent_operations op "
+                "JOIN agent_runs r ON r.run = op.run "
+                "WHERE r.session=? AND r.project=? "
+                "ORDER BY r.updated DESC, op.sequence DESC, op.rowid DESC "
+                "LIMIT ?",
+                (session, project, cap * 4 if undoable_only else cap),
+            ).fetchall()
+        items = []
+        for row in rows:
+            pub = self._public_operation_row(row)
+            if undoable_only and not pub["undoable"]:
+                continue
+            items.append(pub)
+            if len(items) >= cap:
+                break
+        return items
+
+    def find_operation_for_undo(self, session, project, *, operation_id=None, turn_id=None):
+        op_id = str(operation_id or "").strip() if operation_id is not None else ""
+        t_id = str(turn_id or "").strip() if turn_id is not None else ""
+        with self.connect() as c:
+            if op_id:
+                row = c.execute(
+                    "SELECT op.id, op.run, op.tool, op.state, op.result, op.sequence, "
+                    "r.state AS run_state, r.updated AS updated "
+                    "FROM agent_operations op "
+                    "JOIN agent_runs r ON r.run = op.run "
+                    "WHERE op.id=? AND r.session=? AND r.project=? "
+                    "LIMIT 1",
+                    (op_id, session, project),
+                ).fetchone()
+                if not row:
+                    return None
+                pub = self._public_operation_row(row, include_run_state=True)
+                return {
+                    "operationId": pub["operationId"],
+                    "turnId": pub["turnId"],
+                    "runState": pub["runState"],
+                    "tool": pub["tool"],
+                    "target": pub["target"],
+                    "state": pub["state"],
+                    "undoable": pub["undoable"],
+                    "summary": pub["summary"],
+                }
+            if t_id:
+                run_row = c.execute(
+                    "SELECT run, state FROM agent_runs WHERE run=? AND session=? AND project=? LIMIT 1",
+                    (t_id, session, project),
+                ).fetchone()
+                if not run_row:
+                    return None
+                op_rows = c.execute(
+                    "SELECT op.id, op.run, op.tool, op.state, op.result, op.sequence, "
+                    "r.state AS run_state, r.updated AS updated "
+                    "FROM agent_operations op "
+                    "JOIN agent_runs r ON r.run = op.run "
+                    "WHERE r.run=? AND r.session=? AND r.project=? "
+                    "ORDER BY op.sequence DESC, op.rowid DESC",
+                    (t_id, session, project),
+                ).fetchall()
+                undoable_ids = [
+                    self._public_operation_row(r)["operationId"]
+                    for r in op_rows
+                    if self._public_operation_row(r)["undoable"]
+                ]
+                return {
+                    "turnId": str(run_row["run"]),
+                    "runState": str(run_row["state"] or ""),
+                    "undoableCount": len(undoable_ids),
+                    "operationIds": undoable_ids,
+                }
+        return None
+
+    @staticmethod
     def _mark_receipt_undone(receipt, host_summary):
         receipt.update(
             status="undone",
