@@ -403,16 +403,17 @@ class TestRuntimeAuditFixes(unittest.TestCase):
         self.assertEqual(_diff_console_lines(pre, after_clean), ["Client initialized ok"])
 
         class _PlaytestBridge:
-            def __init__(self, *, client_ready: bool, new_error: bool = False):
+            def __init__(self, *, client_ready: bool, new_error: bool = False, pre_lines: list[str] | None = None):
                 self.client_ready = client_ready
                 self.new_error = new_error
+                self.pre_lines = list(pre if pre_lines is None else pre_lines)
                 self.playing = False
                 self.luau_calls: list[tuple[str, str]] = []
 
             async def get_console_output(self, **_kwargs):
                 if not self.playing:
-                    return {"lines": list(pre)}
-                out = list(pre) + (["Script error: attempt to index nil"] if self.new_error else ["Playtest booted ok"])
+                    return {"lines": list(self.pre_lines)}
+                out = list(self.pre_lines) + (["Script error: attempt to index nil"] if self.new_error else ["Playtest booted ok"])
                 return {"lines": out}
 
             async def get_studio_state(self, **_kwargs):
@@ -438,16 +439,26 @@ class TestRuntimeAuditFixes(unittest.TestCase):
             with patch("gas.engines.spatial_studio.SNAPSHOTS_DIR", snaps), patch(
                 "gas.engines.spatial_studio.asyncio.sleep", return_value=None
             ):
-                # 1) Pre-existing Edit-mode errors do NOT fail a clean Playtest
-                b_ok = _PlaytestBridge(client_ready=True, new_error=False)
+                # 1) Clean baseline yields verified pass (unmarked baseline containing errors must fail closed, see P1-03)
+                b_ok = _PlaytestBridge(client_ready=True, new_error=False, pre_lines=[])
                 res_ok = asyncio.run(
                     verify_studio_gameplay(b_ok, "p1", td_p, test_goal="测试中文标题", server_test_luau="return 1", capture_motion=False)
                 )
                 self.assertTrue(res_ok["passed"])
+                self.assertTrue(res_ok["verificationComplete"])
                 self.assertEqual(res_ok["errors"], [])
                 self.assertEqual(len(b_ok.luau_calls), 1)
                 # Temp snapplay_*.png files cleaned up
                 self.assertEqual(list((snaps / "p1").glob("snapplay_*.png")), [])
+
+                # 1b) Unmarked baseline with pre-existing errors must fail closed instead of claiming verified pass
+                b_ambig = _PlaytestBridge(client_ready=True, new_error=False, pre_lines=pre)
+                res_ambig = asyncio.run(
+                    verify_studio_gameplay(b_ambig, "p1", td_p, test_goal="无标记含历史错误", capture_motion=False)
+                )
+                self.assertFalse(res_ambig["passed"])
+                self.assertFalse(res_ambig["verificationComplete"])
+                self.assertTrue(res_ambig["errors"])
 
                 # 2) When clientReady=False, skip Server/Client Luau probes instead of crashing in Edit mode
                 b_not_ready = _PlaytestBridge(client_ready=False, new_error=False)

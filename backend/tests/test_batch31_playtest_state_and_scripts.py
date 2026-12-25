@@ -652,9 +652,9 @@ class Batch31PlaytestEdgeCaseTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(r_fresh["passed"])
             self.assertEqual(r_fresh["errors"], [err])
 
-            # 4. Clean run appending positive signal after pre-existing baseline -> passed=True, verificationComplete=True
+            # 4. Clean baseline appending positive signal -> passed=True, verificationComplete=True
             b_pos = _StudioSimBridge()
-            b_pos.console_lines = ["old edit error: ignore pre-existing"]
+            b_pos.console_lines = []
             b_pos.on_play_start = lambda bridge: bridge.console_lines.append("POSITIVE_SIGNAL_OK_123")
             r_pos = await verify_studio_gameplay(b_pos, "p_d201_pos", self.tmp_path, capture_motion=False)
             self.assertTrue(r_pos["passed"])
@@ -664,7 +664,30 @@ class Batch31PlaytestEdgeCaseTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(r_pos["probeResults"]["newConsoleLines"], 1)
             self.assertIn("POSITIVE_SIGNAL_OK_123", r_pos["consoleTail"])
 
-            # 5. playtest.output also reports verificationComplete=False when confirmed marker vanishes on reset
+            # 4b. Unmarked baseline with pre-existing Edit error + appended line -> fail closed (cannot prove no reset)
+            b_amb = _StudioSimBridge()
+            b_amb.console_lines = ["old edit error: ignore pre-existing"]
+            b_amb.on_play_start = lambda bridge: bridge.console_lines.append("POSITIVE_SIGNAL_OK_123")
+            r_amb = await verify_studio_gameplay(b_amb, "p_d201_amb", self.tmp_path, capture_motion=False)
+            self.assertFalse(r_amb["passed"])
+            self.assertFalse(r_amb["verificationComplete"])
+            self.assertFalse(r_amb["probeResults"]["runBoundaryConfirmed"])
+            self.assertTrue(r_amb["errors"])
+            self.assertIn("POSITIVE_SIGNAL_OK_123", r_amb["consoleTail"])
+
+            # 5. Prefix match when baseline already had an error + no start marker (e.g. [err] -> [err, "Server ready"]):
+            #    without a unique start boundary, must NOT claim passed=True / verificationComplete=True / errors=[]
+            b_pref = _StudioSimBridge()
+            b_pref.console_lines = [err]
+            b_pref.on_play_start = lambda bridge: setattr(bridge, "console_lines", [err, "Server ready"])
+            r_pref = await verify_studio_gameplay(b_pref, "p_d201_pref", self.tmp_path, capture_motion=False)
+            self.assertFalse(r_pref["passed"])
+            self.assertFalse(r_pref["verificationComplete"])
+            self.assertFalse(r_pref["probeResults"]["runBoundaryConfirmed"])
+            self.assertIn(err, r_pref["errors"])
+            self.assertIn("Server ready", r_pref["consoleTail"])
+
+            # 6. playtest.output also reports verificationComplete=False when confirmed marker vanishes on reset
             b_pt = _StudioSimBridge()
             b_pt.console_lines = [err]
             b_pt.on_play_start = lambda bridge: setattr(bridge, "console_lines", [err])

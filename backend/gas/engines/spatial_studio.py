@@ -3760,7 +3760,15 @@ async def verify_studio_gameplay(
             elif not before_console_lines:
                 run_boundary_confirmed = True
             elif not console_buffer_reset and len(delta_lines) > 0:
-                run_boundary_confirmed = True
+                # Without a unique per-run start marker, a prefix match alone cannot distinguish
+                # "appended after old error" from "Output cleared and same error repeated + Server ready".
+                # Keep pre-existing error candidates visible and fail closed whenever baseline had errors.
+                base_errors, _, _ = _parse_console_diagnostics(before_console_lines)
+                if base_errors:
+                    run_boundary_confirmed = False
+                    delta_lines = list(after_lines)
+                else:
+                    run_boundary_confirmed = True
             else:
                 # Output cleared/reset or identical lines with no growth and no start marker:
                 # cannot distinguish old vs repeated error -> preserve candidate errors and fail closed.
