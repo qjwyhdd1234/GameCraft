@@ -293,28 +293,73 @@ class ProjectMemoryStore:
         return {"ok": True, "projectId": pid, "memoryId": mid, "forgotten": True}
 
 
+def _compact_excerpt(text: str, max_len: int = 160) -> str:
+    cleaned = " ".join(str(text or "").split())
+    if len(cleaned) <= max_len:
+        return cleaned
+    return cleaned[: max(1, max_len - 1)].rstrip() + "…"
+
+
 def summarize_project_continuity(
     store: ProjectMemoryStore,
     *,
     project_id: str,
     current_revision: str = "",
     limit: int = 8,
+    max_chars: int = 3600,
 ) -> dict[str, Any]:
-    """Build a compact, read-only continuity digest strictly scoped to project_id."""
+    """Build a compact, budget-bounded continuity digest strictly scoped to project_id.
+
+    Stale memories (sourceRevision != current_revision) are excluded from active
+    keyDecisions / recentFixes and never dumped verbatim into the L1 digest.
+    """
     res = store.query(project_id=project_id, current_revision=current_revision, limit=limit)
     if not res.get("ok"):
         return res
     items = list(res.get("items") or [])
-    stale_count = sum(1 for it in items if it.get("stale"))
-    decisions = [it["title"] for it in items if it.get("category") in ("decision", "architecture")][:4]
-    recent_fixes = [it["title"] for it in items if it.get("category") == "bug_fix"][:3]
+    fresh_items = [it for it in items if not it.get("stale")]
+    stale_items = [it for it in items if it.get("stale")]
+    decisions = [
+        _compact_excerpt(it["title"], 96)
+        for it in fresh_items
+        if it.get("category") in ("decision", "architecture")
+    ][:4]
+    recent_fixes = [
+        _compact_excerpt(it["title"], 96)
+        for it in fresh_items
+        if it.get("category") == "bug_fix"
+    ][:3]
+
+    budget = max(600, int(max_chars or 3600))
+    used = 0
+    compact_entries: list[dict[str, Any]] = []
+    truncated = False
+    for it in fresh_items:
+        entry = {
+            "memoryId": it["memoryId"],
+            "category": it["category"],
+            "title": _compact_excerpt(it["title"], 96),
+            "excerpt": _compact_excerpt(it.get("content", ""), 160),
+            "sourceRevision": it.get("sourceRevision", ""),
+            "stale": False,
+        }
+        est = len(json.dumps(entry, ensure_ascii=False))
+        if used + est > budget:
+            truncated = True
+            break
+        compact_entries.append(entry)
+        used += est
+
     return {
         "ok": True,
         "projectId": str(project_id).strip(),
         "currentRevision": str(current_revision or "").strip(),
         "memoryCount": len(items),
-        "staleCount": stale_count,
+        "freshCount": len(fresh_items),
+        "staleCount": len(stale_items),
+        "staleMemoryIds": [it["memoryId"] for it in stale_items[:8]],
         "keyDecisions": decisions,
         "recentFixes": recent_fixes,
-        "entries": items,
+        "entries": compact_entries,
+        "budgetTruncated": truncated,
     }

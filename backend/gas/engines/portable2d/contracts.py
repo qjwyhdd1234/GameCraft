@@ -1,9 +1,11 @@
-"""Batch 4.0 P1: PortablePort TypeScript interface, BrowserPort runtime, and compatibility scanner."""
+"""Batch 4.0 P1/Wave 1: PortablePort contract, Browser/WeChat/Douyin port adapters, compatibility scanner, and Mini-Game exporter."""
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 import re
+import shutil
 from typing import Any
 
 PORTABLE_PORT_DTS = """// GameCraft PortablePort v1.0 — shared runtime contract for Web, WeChat Mini-Game, and Douyin Mini-Game.
@@ -114,6 +116,106 @@ export function createBrowserPort(canvasId = "game-canvas") {
 }
 """
 
+WX_PORT_JS = """// GameCraft WxMiniPort v1.0 — WeChat Mini-Game PortablePort adapter (wx.* runtime).
+export function createWxPort() {
+  const canvas = wx.createCanvas();
+  const listeners = new Set();
+  const emit = (ev) => {
+    for (const fn of listeners) {
+      try { fn(ev); } catch (err) { console.error("[WxMiniPort input error]", err); }
+    }
+  };
+  wx.onTouchStart((res) => {
+    const t = (res.touches && res.touches[0]) || {};
+    emit({ type: "pointerdown", x: t.clientX || 0, y: t.clientY || 0 });
+  });
+  wx.onTouchMove((res) => {
+    const t = (res.touches && res.touches[0]) || {};
+    emit({ type: "pointermove", x: t.clientX || 0, y: t.clientY || 0 });
+  });
+  wx.onTouchEnd((res) => {
+    const t = (res.changedTouches && res.changedTouches[0]) || {};
+    emit({ type: "pointerup", x: t.clientX || 0, y: t.clientY || 0 });
+  });
+  let lastTs = Date.now();
+  return {
+    platform: "mini_wx",
+    getCanvas: () => canvas,
+    requestFrame: (cb) =>
+      requestAnimationFrame(() => {
+        const now = Date.now();
+        const dt = Math.max(0, Math.min(100, now - lastTs));
+        lastTs = now;
+        cb(dt);
+      }),
+    cancelFrame: (id) => cancelAnimationFrame(id),
+    onInput: (handler) => {
+      listeners.add(handler);
+      return () => listeners.delete(handler);
+    },
+    storage: {
+      getItem: (k) => { try { return wx.getStorageSync(k) || null; } catch { return null; } },
+      setItem: (k, v) => { try { wx.setStorageSync(k, String(v)); } catch {} },
+      removeItem: (k) => { try { wx.removeStorageSync(k); } catch {} },
+    },
+    log: (level, message) => {
+      const fn = console[level] || console.log;
+      fn(`[GameCraft:wx:${level}]`, message);
+    },
+  };
+}
+"""
+
+TT_PORT_JS = """// GameCraft TtMiniPort v1.0 — Douyin Mini-Game PortablePort adapter (tt.* runtime).
+export function createTtPort() {
+  const canvas = tt.createCanvas();
+  const listeners = new Set();
+  const emit = (ev) => {
+    for (const fn of listeners) {
+      try { fn(ev); } catch (err) { console.error("[TtMiniPort input error]", err); }
+    }
+  };
+  tt.onTouchStart((res) => {
+    const t = (res.touches && res.touches[0]) || {};
+    emit({ type: "pointerdown", x: t.clientX || 0, y: t.clientY || 0 });
+  });
+  tt.onTouchMove((res) => {
+    const t = (res.touches && res.touches[0]) || {};
+    emit({ type: "pointermove", x: t.clientX || 0, y: t.clientY || 0 });
+  });
+  tt.onTouchEnd((res) => {
+    const t = (res.changedTouches && res.changedTouches[0]) || {};
+    emit({ type: "pointerup", x: t.clientX || 0, y: t.clientY || 0 });
+  });
+  let lastTs = Date.now();
+  return {
+    platform: "mini_tt",
+    getCanvas: () => canvas,
+    requestFrame: (cb) =>
+      requestAnimationFrame(() => {
+        const now = Date.now();
+        const dt = Math.max(0, Math.min(100, now - lastTs));
+        lastTs = now;
+        cb(dt);
+      }),
+    cancelFrame: (id) => cancelAnimationFrame(id),
+    onInput: (handler) => {
+      listeners.add(handler);
+      return () => listeners.delete(handler);
+    },
+    storage: {
+      getItem: (k) => { try { return tt.getStorageSync(k) || null; } catch { return null; } },
+      setItem: (k, v) => { try { tt.setStorageSync(k, String(v)); } catch {} },
+      removeItem: (k) => { try { tt.removeStorageSync(k); } catch {} },
+    },
+    log: (level, message) => {
+      const fn = console[level] || console.log;
+      fn(`[GameCraft:tt:${level}]`, message);
+    },
+  };
+}
+"""
+
 _BLOCKER_PATTERNS: tuple[tuple[str, re.Pattern[str], str], ...] = (
     (
         "dom_query",
@@ -143,21 +245,23 @@ _BLOCKER_PATTERNS: tuple[tuple[str, re.Pattern[str], str], ...] = (
 )
 
 _SCAN_EXTS = {".js", ".mjs", ".ts", ".jsx", ".tsx"}
-_SKIP_DIRS = {"node_modules", "dist", "build", ".git", ".gamecraft"}
+_SKIP_DIRS = {"node_modules", "dist", "build", ".git", ".gamecraft", "exports"}
 
 
 def inspect_portable_compatibility(project_root: str | Path) -> dict[str, Any]:
     """Read-only scan of game logic files for Mini-Game portability blockers.
 
-    Files under `src/ports/` (adapter layer) are intentionally excluded from DOM blocker checks
-    because adapters are where platform-specific APIs belong.
+    Empty directories with zero scanned logic files MUST NOT be reported as portableReady.
+    Files under `src/ports/` (adapter layer) are excluded from DOM blocker checks.
     """
     root = Path(project_root).resolve()
     if not root.exists() or not root.is_dir():
         return {
             "ok": False,
+            "status": "missing_root",
             "portableReady": False,
             "scannedFiles": 0,
+            "blockerCount": 1,
             "blockers": [{"rule": "missing_root", "file": str(root), "line": 0, "message": "Project root not found."}],
         }
 
@@ -167,10 +271,11 @@ def inspect_portable_compatibility(project_root: str | Path) -> dict[str, Any]:
         if not path.is_file() or path.suffix.lower() not in _SCAN_EXTS:
             continue
         rel = path.relative_to(root).as_posix()
+        if rel.endswith(".d.ts"):
+            continue
         parts = set(path.relative_to(root).parts[:-1])
         if parts & _SKIP_DIRS:
             continue
-        # Adapter layer is allowed to touch browser DOM / wx / tt APIs directly.
         if rel.startswith("src/ports/") or rel.startswith("ports/"):
             continue
         scanned += 1
@@ -194,11 +299,141 @@ def inspect_portable_compatibility(project_root: str | Path) -> dict[str, Any]:
                         }
                     )
 
+    if scanned == 0:
+        return {
+            "ok": True,
+            "status": "empty_no_logic",
+            "portableReady": False,
+            "scannedFiles": 0,
+            "blockerCount": 1,
+            "blockers": [
+                {
+                    "rule": "no_game_logic_found",
+                    "file": "",
+                    "line": 0,
+                    "message": "No portable game logic files found to scan; empty project cannot be marked portable-ready.",
+                }
+            ],
+            "targets": ["web", "mini_wx", "mini_tt"],
+        }
+
+    ready = len(blockers) == 0
     return {
         "ok": True,
-        "portableReady": len(blockers) == 0,
+        "status": "static_clean" if ready else "blockers_found",
+        "portableReady": ready,
         "scannedFiles": scanned,
         "blockerCount": len(blockers),
         "blockers": blockers,
         "targets": ["web", "mini_wx", "mini_tt"],
+    }
+
+
+def export_minigame_project(
+    project_root: str | Path,
+    *,
+    platform: str,
+    project_id: str = "",
+    app_id: str = "",
+) -> dict[str, Any]:
+    """Export an independent WeChat (mini_wx) or Douyin (mini_tt) Mini-Game project from portable core logic."""
+    plat = str(platform or "").strip().lower()
+    if plat not in ("mini_wx", "mini_tt"):
+        return {
+            "ok": False,
+            "code": "UNSUPPORTED_PROFILE",
+            "stage": "mini.export",
+            "error": f"Unsupported mini-game platform: {platform}. Expected 'mini_wx' or 'mini_tt'.",
+        }
+    root = Path(project_root).resolve()
+    pid = str(project_id or root.name)
+    scan = inspect_portable_compatibility(root)
+    if not scan.get("portableReady"):
+        return {
+            "ok": False,
+            "code": "BUILD_FAILED",
+            "stage": "mini.export",
+            "error": "Project failed portability scan; fix blockers before exporting to mini-game platform.",
+            "compatibility": scan,
+        }
+
+    export_dir = root / "exports" / plat
+    if export_dir.exists():
+        shutil.rmtree(export_dir)
+    (export_dir / "src" / "ports").mkdir(parents=True, exist_ok=True)
+
+    # Copy core portable logic (everything under src/ excluding src/ports/)
+    copied: list[str] = []
+    src_dir = root / "src"
+    if src_dir.is_dir():
+        for p in sorted(src_dir.rglob("*")):
+            if not p.is_file():
+                continue
+            rel = p.relative_to(root).as_posix()
+            if rel.startswith("src/ports/") or rel.endswith(".d.ts"):
+                continue
+            dst = export_dir / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(p, dst)
+            copied.append(rel)
+
+    if plat == "mini_wx":
+        (export_dir / "src" / "ports" / "wxPort.js").write_text(WX_PORT_JS, encoding="utf-8")
+        (export_dir / "game.js").write_text(
+            'import { createWxPort } from "./src/ports/wxPort.js";\n'
+            'import { bootGame } from "./src/main.js";\n'
+            "bootGame(createWxPort());\n",
+            encoding="utf-8",
+        )
+        (export_dir / "game.json").write_text(
+            json.dumps({"deviceOrientation": "landscape", "showStatusBar": False}, indent=2),
+            encoding="utf-8",
+        )
+        (export_dir / "project.config.json").write_text(
+            json.dumps(
+                {
+                    "projectname": pid,
+                    "appid": app_id or "touristappid",
+                    "compileType": "game",
+                    "setting": {"es6": True, "minified": False},
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        copied.extend(["src/ports/wxPort.js", "game.js", "game.json", "project.config.json"])
+    else:
+        (export_dir / "src" / "ports" / "ttPort.js").write_text(TT_PORT_JS, encoding="utf-8")
+        (export_dir / "game.js").write_text(
+            'import { createTtPort } from "./src/ports/ttPort.js";\n'
+            'import { bootGame } from "./src/main.js";\n'
+            "bootGame(createTtPort());\n",
+            encoding="utf-8",
+        )
+        (export_dir / "game.json").write_text(
+            json.dumps({"deviceOrientation": "landscape"}, indent=2),
+            encoding="utf-8",
+        )
+        (export_dir / "project.config.json").write_text(
+            json.dumps(
+                {
+                    "projectname": pid,
+                    "appid": app_id or "tt_dev_appid",
+                    "setting": {"es6": True},
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        copied.extend(["src/ports/ttPort.js", "game.js", "game.json", "project.config.json"])
+
+    return {
+        "ok": True,
+        "projectId": pid,
+        "platform": plat,
+        "exportDir": str(export_dir),
+        "files": sorted(set(copied)),
+        "verifiedLevel": "static",
+        "simulator": "not_run",
+        "device": "not_run",
     }

@@ -30,11 +30,23 @@ class ProviderSpan:
     model: str
     started_at: float
     ended_at: float = 0.0
-    prompt_tokens: int = 0
-    completion_tokens: int = 0
-    cached_tokens: int = 0
-    invisible_tokens: int = 0
+    prompt_tokens: int | None = None
+    completion_tokens: int | None = None
+    cached_tokens: int | None = None
+    invisible_tokens: int | None = None
     ok: bool = True
+
+    @property
+    def usage_known(self) -> bool:
+        return any(
+            v is not None
+            for v in (
+                self.prompt_tokens,
+                self.completion_tokens,
+                self.cached_tokens,
+                self.invisible_tokens,
+            )
+        )
 
     @property
     def latency_ms(self) -> float:
@@ -96,10 +108,10 @@ class TurnTelemetry:
         model: str,
         started_at: float,
         ended_at: float,
-        prompt_tokens: int = 0,
-        completion_tokens: int = 0,
-        cached_tokens: int = 0,
-        invisible_tokens: int = 0,
+        prompt_tokens: int | None = None,
+        completion_tokens: int | None = None,
+        cached_tokens: int | None = None,
+        invisible_tokens: int | None = None,
         ok: bool = True,
     ) -> None:
         if not self.enabled:
@@ -110,10 +122,10 @@ class TurnTelemetry:
                 model=str(model),
                 started_at=float(started_at),
                 ended_at=float(ended_at),
-                prompt_tokens=max(0, int(prompt_tokens or 0)),
-                completion_tokens=max(0, int(completion_tokens or 0)),
-                cached_tokens=max(0, int(cached_tokens or 0)),
-                invisible_tokens=max(0, int(invisible_tokens or 0)),
+                prompt_tokens=None if prompt_tokens is None else max(0, int(prompt_tokens)),
+                completion_tokens=None if completion_tokens is None else max(0, int(completion_tokens)),
+                cached_tokens=None if cached_tokens is None else max(0, int(cached_tokens)),
+                invisible_tokens=None if invisible_tokens is None else max(0, int(invisible_tokens)),
                 ok=bool(ok),
             )
         )
@@ -144,10 +156,13 @@ class TurnTelemetry:
             else None
         )
         completion_ms = round(max(0.0, (end_ts - self.started_at) * 1000.0), 2)
-        total_prompt = sum(p.prompt_tokens for p in self.provider_spans)
-        total_completion = sum(p.completion_tokens for p in self.provider_spans)
-        total_cached = sum(p.cached_tokens for p in self.provider_spans)
-        total_invisible = sum(p.invisible_tokens for p in self.provider_spans)
+
+        def _sum_optional(attr: str) -> int | None:
+            vals = [getattr(p, attr) for p in self.provider_spans if getattr(p, attr) is not None]
+            return sum(vals) if vals else None
+
+        known_calls = sum(1 for p in self.provider_spans if p.usage_known)
+        unknown_calls = len(self.provider_spans) - known_calls
         return {
             "turnId": self.turn_id,
             "projectId": self.project_id,
@@ -160,10 +175,12 @@ class TurnTelemetry:
             "concurrencyOverlapMs": self._compute_overlap_ms(),
             "providerCalls": len(self.provider_spans),
             "providerLatencyMs": round(sum(p.latency_ms for p in self.provider_spans), 2),
+            "usageKnown": bool(self.provider_spans) and unknown_calls == 0,
+            "usageUnknownCalls": unknown_calls,
             "usage": {
-                "promptTokens": total_prompt,
-                "completionTokens": total_completion,
-                "cachedTokens": total_cached,
-                "invisibleTokens": total_invisible,
+                "promptTokens": _sum_optional("prompt_tokens"),
+                "completionTokens": _sum_optional("completion_tokens"),
+                "cachedTokens": _sum_optional("cached_tokens"),
+                "invisibleTokens": _sum_optional("invisible_tokens"),
             },
         }

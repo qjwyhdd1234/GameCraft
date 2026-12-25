@@ -178,10 +178,27 @@ def resolve(agent, req):
     if approval_id and journal and hasattr(journal, "get_approval"):
         approval = journal.get_approval(approval_id)
 
+    engine_kind = str(
+        project.get("engineKind")
+        or project.get("engine_kind")
+        or project.get("kind")
+        or "roblox"
+    ).strip().lower()
+    if engine_kind not in ("roblox", "web", "mini_wx", "mini_tt"):
+        engine_kind = "roblox"
+    web_enabled = bool(cfg.get("webEnabled") or engine_kind == "web")
+    mini_enabled = bool(cfg.get("miniEnabled") or engine_kind in ("mini_wx", "mini_tt"))
+    memory_enabled = bool(cfg.get("memoryEnabled"))
+
     ctx = dict(
         sessionId=sid,
         projectId=project["id"],
         root=root,
+        projectRoot=str(root),
+        engineKind=engine_kind,
+        webEnabled=web_enabled,
+        miniEnabled=mini_enabled,
+        memoryEnabled=memory_enabled,
         requestId=request,
         mode=req.get("mode", "agent"),
         previewOnly=bool(req.get("preview_only")),

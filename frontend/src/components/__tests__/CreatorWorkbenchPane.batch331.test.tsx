@@ -56,6 +56,11 @@ describe("CreatorWorkbenchPane Batch 3.3.1 single-item undo", () => {
     render(
       <CreatorWorkbenchPane
         project="proj_a"
+        pick={null}
+        connected={true}
+        live={false}
+        onLive={() => {}}
+        onClose={() => {}}
         tab="map"
         onTabChange={() => {}}
         agentRef={{ current: null }}

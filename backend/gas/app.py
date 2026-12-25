@@ -1029,10 +1029,14 @@ def create_app(
     def _read_disk_build_identity() -> dict[str, Any]:
         build_meta: dict[str, Any] = {}
         try:
-            _candidates = [Path(__file__).resolve().parents[2] / "build_info.json"]
+            _candidates = [
+                Path(__file__).resolve().parent / "build_info.json",
+                Path(__file__).resolve().parents[2] / "build_info.json",
+            ]
             _meipass = getattr(sys, "_MEIPASS", None)
             if _meipass:
                 _candidates.insert(0, Path(_meipass) / "build_info.json")
+                _candidates.insert(1, Path(_meipass) / "gas" / "build_info.json")
             for _bp in _candidates:
                 if _bp.is_file():
                     build_meta = json.loads(_bp.read_text(encoding="utf-8"))
@@ -1046,10 +1050,13 @@ def create_app(
         except Exception:
             _exe_inode = None
             _exe_size = None
+        _dirty = build_meta.get("gitDirty")
+        if _dirty is None and "buildDirty" in build_meta:
+            _dirty = build_meta.get("buildDirty")
         return {
-            "buildSha": str(build_meta.get("gitSha") or ""),
-            "buildDirty": build_meta.get("gitDirty"),
-            "buildTime": str(build_meta.get("buildTime") or ""),
+            "buildSha": str(build_meta.get("gitSha") or build_meta.get("buildSha") or ""),
+            "buildDirty": _dirty,
+            "buildTime": str(build_meta.get("buildTime") or build_meta.get("builtAt") or ""),
             "executableInode": _exe_inode,
             "executableSize": _exe_size,
         }
@@ -5843,7 +5850,19 @@ def create_app(
             raise HTTPException(status_code=422, detail="请提交实际模型部件。")
         active_pid = _active_workbench_project_id()
         req_pid = str(payload.get("projectId") or "").strip()
-        if active_pid and req_pid and req_pid != active_pid:
+        if not active_pid:
+            return JSONResponse(
+                status_code=403,
+                content={
+                    "ok": False,
+                    "error": "missing_active_project",
+                    "status": "missing_active_project",
+                    "activeProjectId": "",
+                    "requestedProjectId": req_pid,
+                    "detail": "当前无已确认的激活工程，禁止创建工作台草稿。",
+                },
+            )
+        if req_pid and req_pid != active_pid:
             return JSONResponse(
                 status_code=403,
                 content={

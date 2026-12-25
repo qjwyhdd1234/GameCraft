@@ -3478,6 +3478,28 @@ async def _map_engine_apply_atmosphere_preset(
                     missing_pre_fields = ["readback_not_ok"]
             except Exception as exc:
                 missing_pre_fields = [f"readback_error:{type(exc).__name__}"]
+            if not pre_snapshot_valid:
+                # Fail-closed BEFORE first Studio write: zero writes, preserve prior activeAtmosphere & history.
+                return {
+                    "ok": False,
+                    "code": "PRE_SNAPSHOT_INCOMPLETE",
+                    "error": "应用前未能完整读取 Studio 光照原始状态，已拒绝写入以保护人工参数。",
+                    "undoDomain": "atmosphere",
+                    "opId": f"atmo_{uuid.uuid4().hex[:8]}",
+                    "projectId": pid,
+                    "studioId": sid,
+                    "status": "unverified",
+                    "snapshotVerified": False,
+                    "preSnapshotValid": False,
+                    "postSnapshotValid": False,
+                    "missingPreFields": missing_pre_fields,
+                    "missingPostFields": [],
+                    "atmosphere": base,
+                    "previousAtmosphere": None,
+                    "reversible": False,
+                    "studioApplied": False,
+                    "luau": luau,
+                }
             res = await bridge.execute_luau(luau, studio_id=sid, timeout=12.0)
             studio_applied = bool(isinstance(res, dict) and res.get("ok") is True)
             if studio_applied:

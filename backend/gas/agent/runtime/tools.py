@@ -51,7 +51,6 @@ READS = frozenset(
         "web.inspect",
         "web.status",
         "web.logs",
-        "web.verify",
         "mini.check_portable",
         "memory.query",
         "memory.continuity",
@@ -174,8 +173,11 @@ def catalog(ctx: dict[str, Any], *, include_unavailable: bool = False) -> list[d
         module_specs.append((memory_tools, True, ""))
 
     entries: list[dict[str, Any]] = []
+    mini_export_enabled = bool(engine_kind in ("mini_wx", "mini_tt") or ctx.get("miniExportEnabled") is True)
     for mod, enabled, disabled_reason in module_specs:
         for name, desc in mod.SCHEMAS.items():
+            if name == "mini.export" and not mini_export_enabled:
+                continue
             if name.endswith(".undo") and name not in ("script.undo", "operation.undo"):
                 continue
             tool_enabled = enabled

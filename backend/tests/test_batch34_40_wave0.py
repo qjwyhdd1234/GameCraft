@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 import shutil
 import tempfile
@@ -9,7 +10,7 @@ import time
 import unittest
 import zipfile
 
-from gas.agent.runtime import memory_tools, mini, tools, web
+from gas.agent.runtime import memory_tools, mini, tools, transactions, web
 from gas.agent.runtime.g0_contracts import (
     ERROR_CODES,
     ScopeRef,
@@ -82,12 +83,12 @@ class TestBatch34To40Wave0(unittest.TestCase):
         self.assertNotIn("scene.inspect", web_names)
         self.assertNotIn("playtest.control", web_names)
 
-        # Web ask (read-only) mode: only read tools visible
+        # Web ask (read-only) mode: only read tools visible (web.verify is an active verify action)
         web_ask_ctx = {"mode": "ask", "engineKind": "web", "memoryEnabled": True, "miniEnabled": True}
         web_ask_names = {e["name"] for e in tools.catalog(web_ask_ctx)}
         self.assertIn("web.inspect", web_ask_names)
         self.assertIn("web.status", web_ask_names)
-        self.assertIn("web.verify", web_ask_names)
+        self.assertNotIn("web.verify", web_ask_names)
         self.assertIn("memory.query", web_ask_names)
         self.assertIn("mini.check_portable", web_ask_names)
         self.assertNotIn("web.initialize", web_ask_names)
@@ -118,7 +119,21 @@ class TestBatch34To40Wave0(unittest.TestCase):
         self.assertEqual(s["usage"]["promptTokens"], 1000)
         self.assertEqual(s["usage"]["cachedTokens"], 600)
         self.assertEqual(s["usage"]["invisibleTokens"], 150)
+        self.assertTrue(s["usageKnown"])
         self.assertIsNotNone(s["firstUsefulMs"])
+
+        # Unknown provider usage must stay None rather than fabricating 0
+        tel_unknown = TurnTelemetry(turn_id="turn_u", project_id="proj_1", enabled=True)
+        tel_unknown.record_provider(
+            provider="gemini",
+            model="gemini-3-pro",
+            started_at=t0,
+            ended_at=t0 + 0.1,
+        )
+        su = tel_unknown.summary()
+        self.assertFalse(su["usageKnown"])
+        self.assertEqual(su["usageUnknownCalls"], 1)
+        self.assertIsNone(su["usage"]["promptTokens"])
 
     def test_m1_project_memory_isolation_and_continuity(self) -> None:
         db = self.tmp_path / "memory.sqlite3"
@@ -174,11 +189,11 @@ class TestBatch34To40Wave0(unittest.TestCase):
         self.assertIn("Use Canvas 2D", digest["keyDecisions"])
 
         ctx_a = {"projectId": "proj_A", "memoryStore": store, "sourceRevision": "rev_1", "engineKind": "web"}
-        tool_res = memory_tools.invoke("memory.continuity", {}, ctx_a)
+        tool_res = asyncio.run(memory_tools.invoke(None, "memory.continuity", {}, ctx_a))
         self.assertTrue(tool_res["ok"])
-        self.assertEqual(tool_res["memoryCount"], 1)
+        self.assertEqual(tool_res["data"]["memoryCount"], 1)
 
-        fg = memory_tools.invoke("memory.forget", {"memoryId": ra["memoryId"]}, ctx_a)
+        fg = asyncio.run(memory_tools.invoke(None, "memory.forget", {"memoryId": ra["memoryId"]}, ctx_a))
         self.assertTrue(fg["ok"])
         self.assertEqual(store.query(project_id="proj_A")["count"], 0)
 
@@ -203,89 +218,164 @@ class TestBatch34To40Wave0(unittest.TestCase):
             "const u = 'https://unpkg.com/three';\n",
             encoding="utf-8",
         )
-        bad = mini.invoke("mini.check_portable", {}, {"projectId": "p1", "projectRoot": str(self.tmp_path)})
+        bad = asyncio.run(mini.invoke(None, "mini.check_portable", {}, {"projectId": "p1", "projectRoot": str(self.tmp_path)}))
         self.assertTrue(bad["ok"])
-        self.assertFalse(bad["portableReady"])
-        rules = {b["rule"] for b in bad["blockers"]}
+        self.assertFalse(bad["data"]["portableReady"])
+        rules = {b["rule"] for b in bad["data"]["blockers"]}
         self.assertIn("dom_query", rules)
         self.assertIn("local_storage_direct", rules)
         self.assertIn("external_cdn", rules)
 
     def test_w1_to_w6_playable_web_game_real_browser_e2e(self) -> None:
         proj_dir = self.tmp_path / "wave0_arcade"
-        ctx = {"projectId": "wave0_arcade", "projectRoot": str(proj_dir), "engineKind": "web"}
+        ctx = {
+            "projectId": "wave0_arcade",
+            "projectRoot": str(proj_dir),
+            "root": str(proj_dir),
+            "engineKind": "web",
+            "webEnabled": True,
+            "miniEnabled": True,
+            "miniExportEnabled": True,
+            "memoryEnabled": True,
+        }
 
-        init_res = web.invoke("web.initialize", {"title": "Wave0 Arcade"}, ctx)
+        init_res = asyncio.run(web.invoke(None, "web.initialize", {"title": "Wave0 Arcade"}, ctx))
         self.assertTrue(init_res["ok"])
-        self.assertTrue(init_res["initialized"])
-        self.assertTrue(init_res["hasPortablePort"])
-        self.assertTrue(init_res["portableCompatibility"]["portableReady"])
+        self.assertTrue(init_res["verified"])
+        self.assertTrue(init_res["data"]["initialized"])
+        self.assertTrue(init_res["data"]["hasPortablePort"])
+        self.assertNotIn("state.score += 10", (proj_dir / "src" / "game.js").read_text(encoding="utf-8"))
 
-        insp = web.invoke("web.inspect", {}, ctx)
+        insp = asyncio.run(web.invoke(None, "web.inspect", {}, ctx))
         self.assertTrue(insp["ok"])
-        self.assertEqual(insp["entry"], "index.html")
+        self.assertEqual(insp["data"]["entry"], "index.html")
+
+        # Author a real interactive Canvas 2D game via PortablePort (no default preset rules in init)
+        playable_game_js = (
+            "export function createGame(port) {\n"
+            "  const canvas = port.getCanvas();\n"
+            "  const ctx = canvas.getContext('2d');\n"
+            "  const state = { x: 120, y: 120, score: 0, moves: 0 };\n"
+            "  let running = true;\n"
+            "  let rafId = 0;\n"
+            "  function render() {\n"
+            "    if (!ctx) return;\n"
+            "    ctx.fillStyle = '#0f172a';\n"
+            "    ctx.fillRect(0, 0, canvas.width, canvas.height);\n"
+            "    ctx.fillStyle = '#38bdf8';\n"
+            "    ctx.fillRect(state.x, state.y, 44, 44);\n"
+            "  }\n"
+            "  const unsub = port.onInput((ev) => {\n"
+            "    if (ev.type === 'pointerdown' || ev.type === 'keydown') {\n"
+            "      state.x += 18;\n"
+            "      state.score += 10;\n"
+            "      state.moves += 1;\n"
+            "      render();\n"
+            "    }\n"
+            "  });\n"
+            "  function step() {\n"
+            "    if (!running) return;\n"
+            "    render();\n"
+            "    rafId = port.requestFrame(step);\n"
+            "  }\n"
+            "  render();\n"
+            "  rafId = port.requestFrame(step);\n"
+            "  return {\n"
+            "    getState: () => ({ ...state, running }),\n"
+            "    stop: () => {\n"
+            "      running = false;\n"
+            "      port.cancelFrame(rafId);\n"
+            "      if (typeof unsub === 'function') unsub();\n"
+            "    },\n"
+            "  };\n"
+            "}\n"
+        )
+        game_js = proj_dir / "src" / "game.js"
+        game_js.write_text(playable_game_js, encoding="utf-8")
 
         # Inject intentional runtime bug -> real headless browser must catch it
-        game_js = proj_dir / "src" / "game.js"
-        original_game_js = game_js.read_text(encoding="utf-8")
         game_js.write_text(
-            original_game_js.replace(
-                "export function createGame(port, onHudUpdate) {",
-                "export function createGame(port, onHudUpdate) {\n  throw new Error('INTENTIONAL_WAVE0_BUG');",
+            playable_game_js.replace(
+                "export function createGame(port) {",
+                "export function createGame(port) {\n  throw new Error('INTENTIONAL_WAVE0_BUG');",
             ),
             encoding="utf-8",
         )
 
-        buggy_build = web.invoke("web.build", {}, ctx)
+        buggy_build = asyncio.run(web.invoke(None, "web.build", {}, ctx))
         self.assertTrue(buggy_build["ok"])
-        buggy_verify = web.invoke("web.verify", {"artifactId": buggy_build["artifactId"]}, ctx)
+        buggy_id = buggy_build["data"]["artifactId"]
+        buggy_verify = asyncio.run(web.invoke(None, "web.verify", {"artifactId": buggy_id}, ctx))
         self.assertFalse(buggy_verify["ok"])
-        self.assertEqual(buggy_verify["code"], "PROBE_FAILED")
-        self.assertEqual(buggy_verify["verifiedLevel"], "none")
-        self.assertTrue(any("INTENTIONAL_WAVE0_BUG" in e for e in (buggy_verify.get("jsErrors") or [])))
+        self.assertEqual(buggy_verify["data"]["code"], "PROBE_FAILED")
+        self.assertEqual(buggy_verify["data"]["verifiedLevel"], "none")
+        self.assertTrue(any("INTENTIONAL_WAVE0_BUG" in e for e in (buggy_verify["data"].get("jsErrors") or [])))
 
         # Fix bug -> rebuild -> preview -> real headless browser verify -> stop -> export ZIP
-        game_js.write_text(original_game_js, encoding="utf-8")
-        good_build = web.invoke("web.build", {}, ctx)
+        game_js.write_text(playable_game_js, encoding="utf-8")
+        good_build = asyncio.run(web.invoke(None, "web.build", {}, ctx))
         self.assertTrue(good_build["ok"])
-        self.assertNotEqual(good_build["artifactId"], buggy_build["artifactId"])
-        self.assertNotEqual(good_build["artifactDigest"], buggy_build["artifactDigest"])
+        good_id = good_build["data"]["artifactId"]
+        self.assertNotEqual(good_id, buggy_id)
+        self.assertNotEqual(good_build["data"]["artifactDigest"], buggy_build["data"]["artifactDigest"])
 
-        prev_start = web.invoke("web.preview", {"action": "start", "artifactId": good_build["artifactId"]}, ctx)
-        self.assertTrue(prev_start["ok"] and prev_start["running"])
+        prev_start = asyncio.run(web.invoke(None, "web.preview", {"action": "start", "artifactId": good_id}, ctx))
+        self.assertTrue(prev_start["ok"] and prev_start["data"]["running"])
         try:
-            st = web.invoke("web.status", {}, ctx)
-            self.assertTrue(st["ok"] and st["running"])
+            st = asyncio.run(web.invoke(None, "web.status", {}, ctx))
+            self.assertTrue(st["ok"] and st["data"]["running"])
 
-            good_verify = web.invoke("web.verify", {"artifactId": good_build["artifactId"]}, ctx)
+            good_verify = asyncio.run(web.invoke(None, "web.verify", {"artifactId": good_id}, ctx))
             self.assertTrue(good_verify["ok"], f"Real browser verify failed: {good_verify}")
-            self.assertEqual(good_verify["verifiedLevel"], "browser")
-            self.assertTrue(good_verify["canvasOk"])
-            self.assertTrue(good_verify["canvasNonBlank"])
-            self.assertTrue(good_verify["inputStateChanged"])
+            self.assertEqual(good_verify["data"]["verifiedLevel"], "interaction_verified")
+            self.assertTrue(good_verify["data"]["canvasOk"])
+            self.assertTrue(good_verify["data"]["canvasNonBlank"])
+            self.assertTrue(good_verify["data"]["inputStateChanged"])
             self.assertGreater(
-                (good_verify["afterState"] or {}).get("score", 0),
-                (good_verify["beforeState"] or {}).get("score", 0),
+                (good_verify["data"]["afterState"] or {}).get("score", 0),
+                (good_verify["data"]["beforeState"] or {}).get("score", 0),
             )
-            self.assertTrue(good_verify["screenshotPath"] and Path(good_verify["screenshotPath"]).is_file())
+            self.assertTrue(good_verify["data"]["screenshotPath"] and Path(good_verify["data"]["screenshotPath"]).is_file())
 
-            logs = web.invoke("web.logs", {"limit": 20}, ctx)
+            # Ephemeral verify must not disrupt the running user preview
+            st_after = asyncio.run(web.invoke(None, "web.status", {}, ctx))
+            self.assertTrue(st_after["ok"] and st_after["data"]["running"])
+            self.assertEqual(st_after["data"]["url"], prev_start["data"]["url"])
+
+            # Direct user preview request should appear in preview logs
+            import urllib.request
+            with urllib.request.urlopen(prev_start["data"]["url"], timeout=5) as resp:
+                self.assertEqual(resp.status, 200)
+            logs = asyncio.run(web.invoke(None, "web.logs", {"limit": 20}, ctx))
             self.assertTrue(logs["ok"])
-            self.assertGreaterEqual(len(logs["logs"]), 1)
+            self.assertGreaterEqual(len(logs["data"]["logs"]), 1)
         finally:
-            prev_stop = web.invoke("web.preview", {"action": "stop"}, ctx)
-            self.assertTrue(prev_stop["ok"] and not prev_stop["running"])
+            prev_stop = asyncio.run(web.invoke(None, "web.preview", {"action": "stop"}, ctx))
+            self.assertTrue(prev_stop["ok"] and not prev_stop["data"]["running"])
 
-        exp = web.invoke("web.export", {"artifactId": good_build["artifactId"]}, ctx)
+        exp = asyncio.run(web.invoke(None, "web.export", {"artifactId": good_id}, ctx))
         self.assertTrue(exp["ok"])
-        zip_path = Path(exp["exportZipPath"])
-        self.assertTrue(zip_path.is_file() and exp["sizeBytes"] > 0)
+        zip_path = Path(exp["data"]["exportZipPath"])
+        self.assertTrue(zip_path.is_file() and exp["data"]["sizeBytes"] > 0)
         with zipfile.ZipFile(zip_path, "r") as zf:
             names = set(zf.namelist())
             self.assertIn("index.html", names)
             self.assertIn("src/game.js", names)
             self.assertIn("src/ports/browserPort.js", names)
             self.assertNotIn(".build_manifest.json", names)
+
+        # Independent mini-game exports (WeChat + Douyin) from the same core src/game.js
+        for target in ("mini_wx", "mini_tt"):
+            mexp = asyncio.run(mini.invoke(None, "mini.export", {"platform": target}, ctx))
+            self.assertTrue(mexp["ok"], f"{target} export failed: {mexp}")
+            self.assertEqual(mexp["data"]["verifiedLevel"], "static")
+            self.assertEqual(mexp["data"]["simulator"], "not_run")
+            self.assertEqual(mexp["data"]["device"], "not_run")
+            exp_dir = Path(mexp["data"]["exportDir"])
+            self.assertTrue(exp_dir.is_dir())
+            self.assertTrue((exp_dir / "game.json").is_file())
+            self.assertTrue((exp_dir / "game.js").is_file())
+            self.assertTrue((exp_dir / "src" / "game.js").is_file())
 
 
 if __name__ == "__main__":

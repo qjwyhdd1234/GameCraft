@@ -462,12 +462,12 @@ class TestBatch33ReliabilityAndIsolation(unittest.TestCase):
             op = asyncio.run(engine.apply_atmosphere_preset(bridge, "rainy_night", project_id="proj_a"))
             self.assertEqual(op["status"], "unverified")
             self.assertFalse(op["reversible"])
-            before_writes = bridge.write_count
+            self.assertFalse(op.get("studioApplied"))
+            self.assertEqual(bridge.write_count, 0)
             bridge.read_mode = "ok"
             undo = asyncio.run(engine.undo_atmosphere_op(bridge, op["opId"], project_id="proj_a"))
             self.assertFalse(undo["ok"])
-            self.assertEqual(undo["status"], "unverified")
-            self.assertEqual(bridge.write_count, before_writes)
+            self.assertEqual(bridge.write_count, 0)
 
         # 2. Missing activeProjectId must block private draft listing & overlay mutation
         with tempfile.TemporaryDirectory() as td:

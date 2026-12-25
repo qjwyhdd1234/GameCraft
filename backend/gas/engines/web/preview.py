@@ -1,4 +1,4 @@
-"""Batch 4.0 W4 & W5: Isolated loopback HTTP preview server and real headless browser verifier."""
+"""Batch 4.0 W4 & W5: Isolated user preview server, ephemeral AI verify server, and honest headless browser verifier."""
 
 from __future__ import annotations
 
@@ -6,7 +6,6 @@ import base64
 from collections import deque
 from dataclasses import dataclass, field
 import functools
-import hashlib
 import http.server
 import json
 import os
@@ -21,6 +20,24 @@ import time
 import urllib.request
 import uuid
 from typing import Any
+
+
+_TEMPORAL_KEYS: frozenset[str] = frozenset(
+    {
+        "tick",
+        "ticks",
+        "time",
+        "now",
+        "elapsed",
+        "elapsedms",
+        "frame",
+        "frames",
+        "dt",
+        "dtms",
+        "timestamp",
+        "uptime",
+    }
+)
 
 
 class _QuietPreviewHandler(http.server.SimpleHTTPRequestHandler):
@@ -69,8 +86,28 @@ class _PreviewSession:
         return f"http://127.0.0.1:{self.port}/index.html"
 
 
+def start_ephemeral_preview(serve_dir: str | Path) -> tuple[str, http.server.ThreadingHTTPServer]:
+    """Spin up an isolated, ephemeral loopback HTTP server solely for AI background verification.
+
+    Never touches or stops the user's running preview session in WebPreviewManager.
+    """
+    root = Path(serve_dir).resolve()
+    handler_cls = type(
+        f"VerifyHandler_{uuid.uuid4().hex[:6]}",
+        (_QuietPreviewHandler,),
+        {"log_sink": None},
+    )
+    bound_handler = functools.partial(handler_cls, directory=str(root))
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), bound_handler)
+    server.daemon_threads = True
+    port = int(server.server_address[1])
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+    thread.start()
+    return f"http://127.0.0.1:{port}/index.html", server
+
+
 class WebPreviewManager:
-    """Manages isolated per-project loopback HTTP preview servers."""
+    """Manages isolated per-project loopback HTTP user-play preview servers."""
 
     def __init__(self) -> None:
         self._lock = threading.RLock()
@@ -319,19 +356,51 @@ def _pick_free_port() -> int:
         return int(s.getsockname()[1])
 
 
+def _flatten_state(obj: Any, prefix: str = "") -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            key = f"{prefix}.{k}" if prefix else str(k)
+            if isinstance(v, dict):
+                out.update(_flatten_state(v, key))
+            else:
+                out[key] = v
+    return out
+
+
+def _detect_input_driven_delta(idle_before: Any, idle_after: Any, after_input: Any) -> tuple[bool, list[str]]:
+    """Return (changed, changed_keys) excluding temporal fields and fields that already drifted during idle."""
+    if not isinstance(idle_before, dict) or not isinstance(idle_after, dict) or not isinstance(after_input, dict):
+        return False, []
+    f0 = _flatten_state(idle_before)
+    f1 = _flatten_state(idle_after)
+    f2 = _flatten_state(after_input)
+
+    passive_drifting_keys = {k for k in set(f0) | set(f1) if f0.get(k) != f1.get(k)}
+    changed_keys: list[str] = []
+    for k in sorted(set(f1) | set(f2)):
+        leaf = k.rsplit(".", 1)[-1].lower()
+        if leaf in _TEMPORAL_KEYS or k in passive_drifting_keys:
+            continue
+        if f1.get(k) != f2.get(k):
+            changed_keys.append(k)
+    return bool(changed_keys), changed_keys
+
+
 def verify_web_preview(
     *,
     url: str,
     evidence_dir: str | Path | None = None,
     timeout_seconds: float = 15.0,
+    input_key: str = "ArrowRight",
 ) -> dict[str, Any]:
-    """Run real headless Chromium/Edge verification against a local Web preview URL.
+    """Run honest real headless Chromium/Edge verification against a local Web preview URL.
 
-    Checks:
-    1. Page loads with zero uncaught JS exceptions (`Runtime.exceptionThrown`) and zero console errors.
-    2. Canvas exists with non-zero dimensions and non-blank rendered pixels.
-    3. Real keyboard (`ArrowRight`) input produces observable state progression when `__GAMECRAFT_WEB_STATE__` is exposed.
-    4. Saves real PNG screenshot evidence when `evidence_dir` is provided.
+    Verification tiers:
+    - browser_loaded: page loaded with zero JS/console errors
+    - render_verified: canvas has non-zero size and non-blank rendered pixels
+    - interaction_verified: real input produces non-temporal, non-idle-drifting state progression
+    Static canvases and time-only tickers MUST NOT pass interaction verification.
     """
     browser_bin = _find_chromium_binary()
     if not browser_bin:
@@ -390,9 +459,9 @@ def verify_web_preview(
         cdp.call("Runtime.enable")
         cdp.call("Log.enable")
         cdp.call("Page.navigate", {"url": url})
-        cdp.drain_events(0.8)
+        cdp.drain_events(0.7)
 
-        # Evaluate initial state and canvas non-blank pixel check
+        # Sample 1: initial canvas + idle state baseline
         init_eval = cdp.call(
             "Runtime.evaluate",
             {
@@ -426,11 +495,24 @@ def verify_web_preview(
             },
         )
         before_val = ((init_eval.get("result") or {}).get("result") or {}).get("value") or {}
+        idle_s0 = before_val.get("state")
 
-        # Send real keyboard input (ArrowRight) to verify interactive progression
-        cdp.call("Input.dispatchKeyEvent", {"type": "keyDown", "key": "ArrowRight", "code": "ArrowRight", "windowsVirtualKeyCode": 39})
-        cdp.call("Input.dispatchKeyEvent", {"type": "keyUp", "key": "ArrowRight", "code": "ArrowRight", "windowsVirtualKeyCode": 39})
-        cdp.drain_events(0.35)
+        # Sample 2: idle drift check (no input sent)
+        cdp.drain_events(0.25)
+        idle_eval = cdp.call(
+            "Runtime.evaluate",
+            {
+                "expression": "typeof window.__GAMECRAFT_WEB_STATE__ === 'function' ? window.__GAMECRAFT_WEB_STATE__() : null",
+                "returnByValue": True,
+            },
+        )
+        idle_s1 = ((idle_eval.get("result") or {}).get("result") or {}).get("value")
+
+        # Send real keyboard input + pointer input
+        vk = 39 if input_key == "ArrowRight" else (32 if input_key == " " else 0)
+        cdp.call("Input.dispatchKeyEvent", {"type": "keyDown", "key": input_key, "code": input_key, "windowsVirtualKeyCode": vk})
+        cdp.call("Input.dispatchKeyEvent", {"type": "keyUp", "key": input_key, "code": input_key, "windowsVirtualKeyCode": vk})
+        cdp.drain_events(0.3)
 
         after_eval = cdp.call(
             "Runtime.evaluate",
@@ -467,29 +549,36 @@ def verify_web_preview(
             elif m == "Log.entryAdded" and (p.get("entry") or {}).get("level") == "error":
                 console_errors.append(str((p.get("entry") or {}).get("text") or "log.error"))
 
-        before_state = before_val.get("state")
-        input_state_changed = bool(before_state is not None and after_state is not None and after_state != before_state)
-        passed = (
-            len(js_errors) == 0
-            and len(console_errors) == 0
-            and bool(before_val.get("canvasOk"))
-            and bool(before_val.get("nonBlank"))
-            and (input_state_changed if before_state is not None else True)
-        )
+        errors_clean = len(js_errors) == 0 and len(console_errors) == 0
+        canvas_ok = bool(before_val.get("canvasOk"))
+        canvas_non_blank = bool(before_val.get("nonBlank"))
+        input_state_changed, changed_keys = _detect_input_driven_delta(idle_s0, idle_s1, after_state)
+
+        if not errors_clean:
+            verified_level = "none"
+        elif not (canvas_ok and canvas_non_blank):
+            verified_level = "browser_loaded"
+        elif not input_state_changed:
+            verified_level = "render_verified"
+        else:
+            verified_level = "interaction_verified"
+
+        passed = bool(errors_clean and canvas_ok and canvas_non_blank and input_state_changed)
 
         return {
             "ok": passed,
             "code": "" if passed else "PROBE_FAILED",
             "stage": "web.verify",
-            "verifiedLevel": "browser" if passed else "none",
+            "verifiedLevel": verified_level,
             "browserBinary": Path(browser_bin).name,
             "url": url,
-            "canvasOk": bool(before_val.get("canvasOk")),
-            "canvasNonBlank": bool(before_val.get("nonBlank")),
+            "canvasOk": canvas_ok,
+            "canvasNonBlank": canvas_non_blank,
             "canvasSize": [int(before_val.get("width") or 0), int(before_val.get("height") or 0)],
-            "beforeState": before_state,
+            "beforeState": idle_s1,
             "afterState": after_state,
             "inputStateChanged": input_state_changed,
+            "changedKeys": changed_keys,
             "jsErrors": js_errors,
             "consoleErrors": console_errors,
             "screenshotPath": screenshot_path,
@@ -502,7 +591,11 @@ def verify_web_preview(
                     else (
                         console_errors[0]
                         if console_errors
-                        else "Canvas or interactive state check failed in real browser."
+                        else (
+                            "No non-temporal gameplay state change observed after real input (static canvas or time-only ticker)."
+                            if (canvas_ok and canvas_non_blank)
+                            else "Canvas missing or blank in real browser."
+                        )
                     )
                 )
             ),

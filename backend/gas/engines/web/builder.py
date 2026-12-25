@@ -1,4 +1,4 @@
-"""Batch 4.0 W1/W2/W3/W6: Web project inspect, initialize, immutable snapshot build, and static export."""
+"""Batch 4.0 W1/W2/W3/W6: Neutral Web project inspect, initialize, immutable snapshot build, and minimal runtime export."""
 
 from __future__ import annotations
 
@@ -19,8 +19,53 @@ from ..portable2d.contracts import (
 )
 
 _SKIP_DIRS = {".git", "node_modules", ".gamecraft", "dist", "exports", "__pycache__"}
+_RUNTIME_EXTS = {
+    ".html",
+    ".htm",
+    ".js",
+    ".mjs",
+    ".cjs",
+    ".css",
+    ".json",
+    ".svg",
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".webp",
+    ".gif",
+    ".ico",
+    ".woff",
+    ".woff2",
+    ".ttf",
+    ".mp3",
+    ".wav",
+    ".ogg",
+    ".m4a",
+    ".glsl",
+    ".vert",
+    ".frag",
+    ".wasm",
+    ".glb",
+    ".gltf",
+    ".bin",
+}
 _LOCAL_REF_RE = re.compile(r"""(?:src|href)\s*=\s*["']([^"']+)["']""", re.IGNORECASE)
 _EXTERNAL_URL_RE = re.compile(r"^(?:https?:|data:|mailto:|javascript:|#)", re.IGNORECASE)
+
+
+def _is_runtime_asset(rel_path: Path) -> bool:
+    if set(rel_path.parts[:-1]) & _SKIP_DIRS:
+        return False
+    if any(part.startswith(".") for part in rel_path.parts):
+        return False
+    name = rel_path.name.lower()
+    if name.endswith(".d.ts"):
+        return False
+    return rel_path.suffix.lower() in _RUNTIME_EXTS
+
+
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
 
 
 def _compute_source_revision(root: Path) -> str:
@@ -28,11 +73,10 @@ def _compute_source_revision(root: Path) -> str:
     for p in sorted(root.rglob("*")):
         if not p.is_file():
             continue
-        rel_parts = set(p.relative_to(root).parts[:-1])
-        if rel_parts & _SKIP_DIRS:
+        rel_path = p.relative_to(root)
+        if not _is_runtime_asset(rel_path):
             continue
-        rel = p.relative_to(root).as_posix()
-        h.update(rel.encode("utf-8"))
+        h.update(rel_path.as_posix().encode("utf-8"))
         h.update(b"\0")
         try:
             h.update(p.read_bytes())
@@ -77,7 +121,8 @@ def inspect_web_project(project_root: str | Path, *, project_id: str = "") -> di
     }
 
 
-_DEFAULT_INDEX_HTML = """<!DOCTYPE html>
+# Neutral empty shell only: zero preset gameplay, zero fixed controls/scoring/HUD rules.
+_NEUTRAL_INDEX_HTML = """<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
@@ -85,127 +130,91 @@ _DEFAULT_INDEX_HTML = """<!DOCTYPE html>
   <link rel="icon" href="data:," />
   <title>__TITLE__</title>
   <style>
-    html, body { margin: 0; padding: 0; background: #0f172a; color: #f8fafc; font-family: system-ui, sans-serif; height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center; }
-    canvas { border: 2px solid #38bdf8; border-radius: 8px; background: #1e293b; display: block; }
-    #hud { margin-bottom: 10px; font-size: 15px; letter-spacing: 0.5px; }
+    html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: #0b1020; overflow: hidden; display: flex; align-items: center; justify-content: center; }
+    canvas { display: block; max-width: 100%; max-height: 100%; }
   </style>
 </head>
 <body>
-  <div id="hud">Score: <span id="score">0</span> | Press ArrowRight / Space or Click Canvas</div>
-  <canvas id="game-canvas" width="640" height="400"></canvas>
+  <canvas id="game-canvas" width="800" height="450"></canvas>
   <script type="module" src="./src/ports/browserEntry.js"></script>
 </body>
 </html>
 """
 
-_DEFAULT_GAME_JS = """// Pure portable 2D game loop — zero direct DOM/window calls.
-export function createGame(port, onHudUpdate) {
+_NEUTRAL_GAME_JS = """// Neutral GameCraft Web entry — AI model owns all gameplay, visuals, and controls.
+export function createGame(port) {
   const canvas = port.getCanvas();
-  const ctx = canvas.getContext("2d");
-  const state = {
-    x: 80,
-    y: 200,
-    vx: 0,
-    score: 0,
-    ticks: 0,
-    inputCount: 0,
-    running: true,
-  };
-
-  const unsub = port.onInput((ev) => {
-    if (ev.type === "keydown") {
-      state.inputCount += 1;
-      if (ev.key === "ArrowRight" || ev.key === "d" || ev.key === " ") {
-        state.x = Math.min(canvas.width - 32, state.x + 28);
-        state.score += 10;
-      } else if (ev.key === "ArrowLeft" || ev.key === "a") {
-        state.x = Math.max(32, state.x - 28);
-      }
-      if (onHudUpdate) onHudUpdate(state);
-    } else if (ev.type === "pointerdown") {
-      state.inputCount += 1;
-      if (typeof ev.x === "number") state.x = ev.x;
-      if (typeof ev.y === "number") state.y = ev.y;
-      state.score += 5;
-      if (onHudUpdate) onHudUpdate(state);
-    }
-  });
+  const ctx = canvas ? canvas.getContext("2d") : null;
+  let running = true;
+  let rafId = 0;
 
   function render() {
     if (!ctx) return;
-    ctx.fillStyle = "#1e293b";
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
-    ctx.fillStyle = "#38bdf8";
-    ctx.beginPath();
-    ctx.arc(state.x, state.y, 22, 0, Math.PI * 2);
-    ctx.fill();
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
   }
 
-  let rafId = 0;
-  function step(dtMs) {
-    if (!state.running) return;
-    state.ticks += 1;
+  function step() {
+    if (!running) return;
     render();
     rafId = port.requestFrame(step);
   }
   rafId = port.requestFrame(step);
 
   return {
-    getState: () => ({ ...state }),
+    getState: () => ({ initialized: true, running }),
     stop: () => {
-      state.running = false;
+      running = false;
       port.cancelFrame(rafId);
-      unsub();
     },
   };
 }
 """
 
-_DEFAULT_MAIN_JS = """// Pure portable game entry — zero direct browser DOM calls.
+_NEUTRAL_MAIN_JS = """// Pure portable game entry — zero direct browser DOM calls.
 import { createGame } from "./game.js";
 
-export function bootGame(port, onHudUpdate) {
-  return createGame(port, onHudUpdate);
+export function bootGame(port) {
+  return createGame(port);
 }
 """
 
-_DEFAULT_BROWSER_ENTRY_JS = """// Browser-specific entry adapter (isolated under src/ports/).
+_NEUTRAL_BROWSER_ENTRY_JS = """// Browser-specific entry adapter (isolated under src/ports/).
 import { createBrowserPort } from "./browserPort.js";
 import { bootGame } from "../main.js";
 
 const port = createBrowserPort("game-canvas");
-const scoreEl = document.getElementById("score");
-const game = bootGame(port, (st) => {
-  if (scoreEl) scoreEl.textContent = String(st.score);
-});
+const game = bootGame(port);
 
-window.__GAMECRAFT_WEB_STATE__ = () => game.getState();
+window.__GAMECRAFT_WEB_STATE__ = () => (game && typeof game.getState === "function" ? game.getState() : null);
 """
 
 
 def initialize_web_project(
     project_root: str | Path,
     *,
-    title: str = "GameCraft Web Game",
+    title: str = "GameCraft Web Project",
     project_id: str = "",
     overwrite: bool = False,
 ) -> dict[str, Any]:
+    if not isinstance(overwrite, bool):
+        raise TypeError("overwrite must be an explicit boolean (True or False), not a string or truthy value.")
+
     root = Path(project_root).resolve()
     root.mkdir(parents=True, exist_ok=True)
     (root / "src" / "ports").mkdir(parents=True, exist_ok=True)
 
     files_to_write = {
-        "index.html": _DEFAULT_INDEX_HTML.replace("__TITLE__", str(title or "GameCraft Web Game")),
+        "index.html": _NEUTRAL_INDEX_HTML.replace("__TITLE__", str(title or "GameCraft Web Project")),
         "src/ports/portablePort.d.ts": PORTABLE_PORT_DTS,
         "src/ports/browserPort.js": BROWSER_PORT_JS,
-        "src/ports/browserEntry.js": _DEFAULT_BROWSER_ENTRY_JS,
-        "src/game.js": _DEFAULT_GAME_JS,
-        "src/main.js": _DEFAULT_MAIN_JS,
+        "src/ports/browserEntry.js": _NEUTRAL_BROWSER_ENTRY_JS,
+        "src/game.js": _NEUTRAL_GAME_JS,
+        "src/main.js": _NEUTRAL_MAIN_JS,
         "gamecraft.web.json": json.dumps(
             {
                 "schemaVersion": "1.0",
                 "engineKind": "web",
-                "title": str(title or "GameCraft Web Game"),
+                "title": str(title or "GameCraft Web Project"),
                 "entry": "index.html",
                 "portableContract": "PortablePort-1.0",
             },
@@ -232,7 +241,7 @@ def initialize_web_project(
 
 
 def build_web_project(project_root: str | Path, *, project_id: str = "") -> dict[str, Any]:
-    """Validate local web project and emit an immutable build snapshot under `.gamecraft/builds/<artifact_id>`."""
+    """Validate local web project and emit an immutable runtime-only snapshot under `.gamecraft/builds/<artifact_id>`."""
     root = Path(project_root).resolve()
     pid = str(project_id or root.name)
     entry_file = root / "index.html"
@@ -279,18 +288,24 @@ def build_web_project(project_root: str | Path, *, project_id: str = "") -> dict
 
     digest_hash = hashlib.sha256()
     copied_files: list[str] = []
+    file_hashes: dict[str, str] = {}
     for p in sorted(root.rglob("*")):
         if not p.is_file():
             continue
-        if set(p.relative_to(root).parts[:-1]) & _SKIP_DIRS:
+        rel_path = p.relative_to(root)
+        if not _is_runtime_asset(rel_path):
             continue
-        rel = p.relative_to(root).as_posix()
+        rel = rel_path.as_posix()
+        raw = p.read_bytes()
         dst = snapshot_dir / rel
         dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(p, dst)
+        dst.write_bytes(raw)
         copied_files.append(rel)
+        fh = _sha256_bytes(raw)
+        file_hashes[rel] = fh
         digest_hash.update(rel.encode("utf-8"))
-        digest_hash.update(p.read_bytes())
+        digest_hash.update(b"\0")
+        digest_hash.update(raw)
 
     artifact_digest = digest_hash.hexdigest()[:24]
     manifest = {
@@ -301,6 +316,7 @@ def build_web_project(project_root: str | Path, *, project_id: str = "") -> dict
         "entry": "index.html",
         "fileCount": len(copied_files),
         "files": copied_files,
+        "fileHashes": file_hashes,
         "builtAt": time.time(),
     }
     (snapshot_dir / ".build_manifest.json").write_text(
@@ -321,6 +337,45 @@ def build_web_project(project_root: str | Path, *, project_id: str = "") -> dict
     }
 
 
+def verify_artifact_integrity(snap_dir: Path) -> tuple[bool, dict[str, Any], str]:
+    """Re-verify every file in a build snapshot against `.build_manifest.json`."""
+    manifest_path = snap_dir / ".build_manifest.json"
+    if not manifest_path.is_file():
+        return False, {}, "Build manifest is missing."
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return False, {}, f"Corrupted build manifest: {exc}"
+    expected_hashes = manifest.get("fileHashes")
+    if not isinstance(expected_hashes, dict) or not expected_hashes:
+        return False, manifest, "Build manifest lacks per-file integrity hashes."
+
+    actual_files = {
+        p.relative_to(snap_dir).as_posix()
+        for p in snap_dir.rglob("*")
+        if p.is_file() and p.name != ".build_manifest.json"
+    }
+    expected_files = set(expected_hashes.keys())
+    if actual_files != expected_files:
+        return False, manifest, "Build snapshot file set differs from manifest."
+
+    digest_hash = hashlib.sha256()
+    for rel in sorted(expected_files):
+        fp = snap_dir / rel
+        if not fp.is_file():
+            return False, manifest, f"Missing snapshot file: {rel}"
+        raw = fp.read_bytes()
+        if _sha256_bytes(raw) != expected_hashes[rel]:
+            return False, manifest, f"Snapshot file integrity mismatch: {rel}"
+        digest_hash.update(rel.encode("utf-8"))
+        digest_hash.update(b"\0")
+        digest_hash.update(raw)
+
+    if digest_hash.hexdigest()[:24] != str(manifest.get("artifactDigest") or ""):
+        return False, manifest, "Aggregate artifact digest mismatch."
+    return True, manifest, ""
+
+
 def export_web_project(
     project_root: str | Path,
     *,
@@ -328,7 +383,7 @@ def export_web_project(
     project_id: str = "",
     output_zip: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Export a clean static directory and ZIP from a built immutable snapshot (or fresh build)."""
+    """Export a clean static runtime ZIP from a verified immutable snapshot (or fresh build)."""
     root = Path(project_root).resolve()
     pid = str(project_id or root.name)
     builds_root = root / ".gamecraft" / "builds"
@@ -343,15 +398,32 @@ def export_web_project(
                 "error": f"Build artifact {artifact_id} not found.",
                 "projectId": pid,
             }
-        manifest_path = snap_dir / ".build_manifest.json"
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8")) if manifest_path.is_file() else {}
+        intact, manifest, err_msg = verify_artifact_integrity(snap_dir)
+        if not intact:
+            return {
+                "ok": False,
+                "code": "STALE_REVISION",
+                "stage": "web.export",
+                "error": f"Build snapshot {artifact_id} failed integrity check: {err_msg}",
+                "projectId": pid,
+                "artifactId": artifact_id,
+            }
     else:
         built = build_web_project(root, project_id=pid)
         if not built.get("ok"):
             return built
         artifact_id = str(built["artifactId"])
         snap_dir = Path(built["snapshotDir"])
-        manifest = built
+        intact, manifest, err_msg = verify_artifact_integrity(snap_dir)
+        if not intact:
+            return {
+                "ok": False,
+                "code": "STALE_REVISION",
+                "stage": "web.export",
+                "error": f"Fresh build snapshot failed integrity check: {err_msg}",
+                "projectId": pid,
+                "artifactId": artifact_id,
+            }
 
     exports_dir = root / "exports"
     exports_dir.mkdir(parents=True, exist_ok=True)
@@ -360,10 +432,10 @@ def export_web_project(
 
     exported_files: list[str] = []
     with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        for p in sorted(snap_dir.rglob("*")):
-            if not p.is_file() or p.name == ".build_manifest.json":
+        for rel in sorted(manifest.get("files") or []):
+            p = snap_dir / rel
+            if not p.is_file():
                 continue
-            rel = p.relative_to(snap_dir).as_posix()
             zf.write(p, arcname=rel)
             exported_files.append(rel)
 
