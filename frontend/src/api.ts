@@ -1042,7 +1042,7 @@ export const api = {
   freezeViewportSnapshot: (
     projectId: string,
     title = "",
-    frameOpts?: { frameId?: number; generation?: number },
+    frameOpts?: { frameId?: number; generation?: number; renderedFrameSeq?: number; frameHash?: string },
   ) =>
     req<{ ok: boolean; snapshot?: Snapshot }>("/api/viewport-stream/snapshot-freeze", {
       method: "POST",
@@ -1051,6 +1051,8 @@ export const api = {
         title,
         ...(frameOpts?.frameId != null ? { frameId: frameOpts.frameId } : {}),
         ...(frameOpts?.generation != null ? { generation: frameOpts.generation } : {}),
+        ...(frameOpts?.renderedFrameSeq != null ? { renderedFrameSeq: frameOpts.renderedFrameSeq } : {}),
+        ...(frameOpts?.frameHash ? { frameHash: frameOpts.frameHash } : {}),
       }),
     }),
   getToolchainStatus: () => req<Record<string, any>>("/api/toolchain/status"),

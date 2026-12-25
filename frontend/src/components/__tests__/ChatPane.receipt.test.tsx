@@ -7,7 +7,10 @@ import type { ChatMessage, OperationReceipt, TurnDeliverable } from "../../types
 function renderChatPane(
   messages: ChatMessage[],
   overrides?: {
-    onUndoLatestIntent?: (receipt?: OperationReceipt) => void;
+    onUndoLatestIntent?: (
+      receipt?: OperationReceipt,
+      opts?: { scope?: "turn" | "operation"; operationId?: string }
+    ) => void;
     onOpenSavedDraft?: (d: TurnDeliverable) => void;
     onRetryDeliverableDisplay?: (d: TurnDeliverable) => void;
     onConfirmPendingIntent?: (
@@ -521,5 +524,69 @@ describe("ChatPane message & receipt separation", () => {
       draftId: "draft_receipt_002",
       draftVersionId: "ver_002",
     }));
+  });
+
+  it("B3: renders before/after comparison only when comparable=true and shows accept/continue/undo actions", () => {
+    const onUndo = vi.fn();
+    const comparableMsg: ChatMessage = {
+      id: "m_cmp_ok",
+      session_id: "sess_1",
+      role: "assistant",
+      content: "已调整灯光。",
+      tool_events: [],
+      pick_ids: [],
+      created_at: "2026-12-25T00:00:00Z",
+      meta: {
+        operationReceipt: {
+          operationId: "op_cmp_1",
+          turnId: "run_cmp_1",
+          projectId: "proj_1",
+          sessionId: "sess_1",
+          status: "committed",
+          mutated: true,
+          undoKind: "runtime",
+          undoToken: "run_cmp_1",
+          beforeImageUrl: "/files/before.png",
+          afterImageUrl: "/files/after.png",
+          visualComparison: { comparable: true, beforeFrameId: 10, afterFrameId: 12 },
+        },
+        workflow: { status: "completed", goalCoverage: "satisfied" },
+      },
+    };
+    const blockedMsg: ChatMessage = {
+      id: "m_cmp_bad",
+      session_id: "sess_1",
+      role: "assistant",
+      content: "视角已移动。",
+      tool_events: [],
+      pick_ids: [],
+      created_at: "2026-12-25T00:00:01Z",
+      meta: {
+        operationReceipt: {
+          operationId: "op_cmp_2",
+          turnId: "run_cmp_2",
+          projectId: "proj_1",
+          sessionId: "sess_1",
+          status: "committed",
+          mutated: true,
+          undoKind: "runtime",
+          undoToken: "run_cmp_2",
+          beforeImageUrl: "/files/before2.png",
+          afterImageUrl: "/files/after2.png",
+          visualComparison: { comparable: false, reason: "机位已变更" },
+        },
+        workflow: { status: "completed", goalCoverage: "satisfied" },
+      },
+    };
+
+    renderChatPane([comparableMsg, blockedMsg], { onUndoLatestIntent: onUndo });
+
+    expect(screen.getAllByTestId("receipt-visual-compare")).toHaveLength(1);
+    expect(screen.getByTestId("receipt-visual-compare-blocked").textContent).toContain("机位已变更");
+    fireEvent.click(screen.getByTestId("receipt-compare-undo"));
+    expect(onUndo).toHaveBeenCalledWith(
+      comparableMsg.meta!.operationReceipt,
+      { scope: "operation", operationId: "op_cmp_1" }
+    );
   });
 });

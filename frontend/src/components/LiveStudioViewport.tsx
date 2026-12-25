@@ -114,6 +114,7 @@ export const LiveStudioViewport: React.FC<Props> = ({
   const [showCropGuide, setShowCropGuide] = useState(false);
   const pendingFrameMetaRef = useRef<ViewportFrameMeta | null>(null);
   const displayedFrameMetaRef = useRef<ViewportFrameMeta | null>(null);
+  const renderedFrameSeqRef = useRef(0);
   const [displayedFrameMeta, setDisplayedFrameMeta] = useState<ViewportFrameMeta | null>(null);
   const [localHighlight, setLocalHighlight] = useState<ViewportCandidateHighlight | null>(null);
   const localHighlightRef = useRef<ViewportCandidateHighlight | null>(null);
@@ -226,6 +227,7 @@ export const LiveStudioViewport: React.FC<Props> = ({
                 frameId: msg.frameId,
                 generation: typeof msg.generation === "number" ? msg.generation : 1,
                 sourceSequence: typeof msg.sourceSequence === "number" ? msg.sourceSequence : msg.frameId,
+                frameHash: typeof msg.frameHash === "string" && msg.frameHash.trim() ? msg.frameHash.trim() : undefined,
                 imageSizePx: Array.isArray(msg.imageSizePx) && msg.imageSizePx.length === 2 ? [Number(msg.imageSizePx[0]), Number(msg.imageSizePx[1])] : undefined,
                 capturedAt: typeof msg.capturedAt === "number" ? msg.capturedAt : undefined,
                 cameraCapturedAt: typeof msg.cameraCapturedAt === "number" ? msg.cameraCapturedAt : null,
@@ -257,6 +259,9 @@ export const LiveStudioViewport: React.FC<Props> = ({
                 !hasFrameRef.current ||
                 curMeta === null ||
                 (typeof msg.generation === "number" && curMeta.generation !== msg.generation) ||
+                (typeof msg.frameId === "number" && curMeta.frameId !== msg.frameId) ||
+                (typeof msg.renderedFrameSeq === "number" && curMeta.renderedFrameSeq !== msg.renderedFrameSeq) ||
+                (typeof msg.frameHash === "string" && msg.frameHash && curMeta.frameHash && curMeta.frameHash !== msg.frameHash) ||
                 (typeof msg.requestSeq === "number" && msg.requestSeq !== pendingPickSeqRef.current) ||
                 !inFlightPickRef.current;
               if (isStale) {
@@ -335,11 +340,20 @@ export const LiveStudioViewport: React.FC<Props> = ({
               }
               bmp.close();
               if (drawn && metaForBlob) {
-                displayedFrameMetaRef.current = metaForBlob;
-                setDisplayedFrameMeta(metaForBlob);
+                renderedFrameSeqRef.current += 1;
+                const drawnMeta: ViewportFrameMeta = {
+                  ...metaForBlob,
+                  renderedFrameSeq: renderedFrameSeqRef.current,
+                };
+                displayedFrameMetaRef.current = drawnMeta;
+                setDisplayedFrameMeta(drawnMeta);
+                hasFrameRef.current = true;
+                setHasFrame(true);
+              } else if (drawn) {
+                renderedFrameSeqRef.current += 1;
+                hasFrameRef.current = true;
+                setHasFrame(true);
               }
-              hasFrameRef.current = true;
-              setHasFrame(true);
             })
             .catch(() => {})
             .finally(() => {
@@ -476,6 +490,11 @@ export const LiveStudioViewport: React.FC<Props> = ({
       const uv = eventToUv(e);
       if (uv) {
         const bound = displayedFrameMetaRef.current;
+        if (!hasFrameRef.current || !bound) {
+          onToastRef.current("当前尚无已绘制帧，请等待画面刷新后再点选。");
+          d.mode = "none";
+          return;
+        }
         pickRequestSeqRef.current += 1;
         const reqSeq = pickRequestSeqRef.current;
         pendingPickSeqRef.current = reqSeq;
@@ -486,7 +505,10 @@ export const LiveStudioViewport: React.FC<Props> = ({
           v: uv.v,
           requestSeq: reqSeq,
           syncSelection: false,
-          ...(bound ? { frameId: bound.frameId, generation: bound.generation } : {}),
+          frameId: bound.frameId,
+          generation: bound.generation,
+          ...(bound.renderedFrameSeq != null ? { renderedFrameSeq: bound.renderedFrameSeq } : {}),
+          ...(bound.frameHash ? { frameHash: bound.frameHash } : {}),
         });
       }
     } else if ((d.mode === "orbit" || d.mode === "pan") && (Math.abs(d.accDx) > 1 || Math.abs(d.accDy) > 1)) {
@@ -598,7 +620,14 @@ export const LiveStudioViewport: React.FC<Props> = ({
       const res = await api.freezeViewportSnapshot(
         projectId,
         "",
-        bound ? { frameId: bound.frameId, generation: bound.generation } : undefined,
+        bound
+          ? {
+              frameId: bound.frameId,
+              generation: bound.generation,
+              ...(bound.renderedFrameSeq != null ? { renderedFrameSeq: bound.renderedFrameSeq } : {}),
+              ...(bound.frameHash ? { frameHash: bound.frameHash } : {}),
+            }
+          : undefined,
       );
       if (res.ok && res.snapshot) {
         onSnapshotFrozen(res.snapshot);
@@ -1127,6 +1156,8 @@ export const LiveStudioViewport: React.FC<Props> = ({
           {displayedFrameMeta && (
             <span data-testid="displayed-frame-badge" style={{ fontSize: 10, color: "rgba(148,163,184,0.9)" }}>
               #{displayedFrameMeta.frameId}·g{displayedFrameMeta.generation}
+              {displayedFrameMeta.renderedFrameSeq != null ? `·r${displayedFrameMeta.renderedFrameSeq}` : ""}
+              {displayedFrameMeta.frameHash ? `·${displayedFrameMeta.frameHash.slice(0, 6)}` : ""}
             </span>
           )}
           {([

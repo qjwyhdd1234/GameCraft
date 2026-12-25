@@ -122,6 +122,7 @@ describe("LiveStudioViewport Batch 2 / 2.1", () => {
     expect(api.freezeViewportSnapshot).toHaveBeenLastCalledWith("proj_1", "", {
       frameId: 42,
       generation: 3,
+      renderedFrameSeq: 1,
     });
 
     await act(async () => {
@@ -135,6 +136,7 @@ describe("LiveStudioViewport Batch 2 / 2.1", () => {
     expect(api.freezeViewportSnapshot).toHaveBeenLastCalledWith("proj_1", "", {
       frameId: 43,
       generation: 3,
+      renderedFrameSeq: 2,
     });
   });
 

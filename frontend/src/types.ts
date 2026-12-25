@@ -559,11 +559,35 @@ export interface ViewportFrameMeta {
   frameId: number;
   generation: number;
   sourceSequence?: number;
+  renderedFrameSeq?: number;
+  frameHash?: string;
   imageSizePx?: [number, number];
   capturedAt?: number;
   cameraCapturedAt?: number | null;
   cameraAgeMs?: number | null;
   alignment?: string;
+}
+
+export interface StudioPlacementPreflight {
+  compatible: boolean;
+  maxParts: number;
+  partCount: number;
+  exceedsPartLimit: boolean;
+  unsupportedShapes: string[];
+  warnings?: string[];
+  reason?: string;
+}
+
+export interface VisualComparisonMeta {
+  comparable: boolean;
+  reason?: string;
+  comparabilityReason?: string;
+  beforeFrameId?: number | null;
+  afterFrameId?: number | null;
+  beforeGeneration?: number | null;
+  afterGeneration?: number | null;
+  beforeCameraHash?: string | null;
+  afterCameraHash?: string | null;
 }
 
 export interface ViewportCandidateHighlight {
@@ -693,6 +717,7 @@ export interface TurnDeliverable {
   operationId?: string;
   autoOpen?: boolean;
   replayed?: boolean;
+  studioPlacementPreflight?: StudioPlacementPreflight | null;
   error?: string;
 }
 
@@ -1254,6 +1279,10 @@ export interface VisualEvolutionRecord {
   afterLabel?: string;
   steps: VisualEvolutionStep[];
   inProgress?: boolean;
+  comparable?: boolean;
+  compareReason?: string;
+  comparison?: VisualComparisonMeta | null;
+  operationId?: string;
   createdAt?: string;
 }
 
@@ -1404,6 +1433,9 @@ export interface OperationReceipt {
   remainingCount?: number;
   undoneOperationIds?: string[];
   deliverable?: TurnDeliverable | null;
+  visualComparison?: VisualComparisonMeta | null;
+  beforeImageUrl?: string | null;
+  afterImageUrl?: string | null;
   reason?: string;
   createdAt?: string;
 }

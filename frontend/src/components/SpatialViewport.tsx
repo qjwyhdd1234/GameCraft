@@ -2166,28 +2166,52 @@ export const SpatialViewport: React.FC<Props> = ({
       </div>
 
       {/* Inline AI Live Evolution Before/After Horizontal Split-Curtain Compare Overlay */}
-      {showEvoCompare && liveEvolution && liveEvolution.beforeUrl && liveEvolution.afterUrl && (
-        <div className="m3d-evo-overlay" style={{ top: 44 }} onMouseDown={(e) => e.stopPropagation()}>
-          <div className="m3d-evo-head">
-            <span style={{ fontWeight: 650, fontSize: 12.5 }}>
-              实时制作演进对比 · {liveEvolution.title}
-            </span>
-            <button className="btn btn-ghost btn-icon sm" onClick={() => setShowEvoCompare(false)}>
-              <X size={13} />
-            </button>
+      {showEvoCompare && liveEvolution && liveEvolution.beforeUrl && liveEvolution.afterUrl && (() => {
+        const compareBlocked =
+          liveEvolution.comparison?.comparable === false || liveEvolution.comparable === false;
+        const compareReason =
+          liveEvolution.comparison?.reason || liveEvolution.comparison?.comparabilityReason || liveEvolution.compareReason || "机位、帧代次或时间顺序不一致，无法直接对比。";
+        return (
+          <div className="m3d-evo-overlay" style={{ top: 44 }} onMouseDown={(e) => e.stopPropagation()}>
+            <div className="m3d-evo-head">
+              <span style={{ fontWeight: 650, fontSize: 12.5 }}>
+                实时制作演进对比 · {liveEvolution.title}
+              </span>
+              <button className="btn btn-ghost btn-icon sm" onClick={() => setShowEvoCompare(false)}>
+                <X size={13} />
+              </button>
+            </div>
+            {compareBlocked ? (
+              <div
+                role="alert"
+                data-testid="evo-compare-blocked"
+                style={{
+                  padding: "16px",
+                  margin: 12,
+                  borderRadius: 10,
+                  border: "1px solid rgba(245, 158, 11, 0.4)",
+                  background: "rgba(245, 158, 11, 0.1)",
+                  color: "#fde68a",
+                  fontSize: 12,
+                }}
+              >
+                当前前后帧不可直接对比：{compareReason}
+              </div>
+            ) : (
+              <div style={{ flex: 1, minHeight: 0, display: "flex" }}>
+                <BeforeAfterSlider
+                  beforeUrl={liveEvolution.beforeUrl}
+                  afterUrl={liveEvolution.afterUrl}
+                  beforeLabel={liveEvolution.beforeLabel || "修改前初始状态"}
+                  afterLabel={liveEvolution.afterLabel || "最终修改结果"}
+                  steps={liveEvolution.steps || []}
+                  liveBadge={liveEvolution.inProgress ? `AI 实时改动中 · 第 ${liveEvolution.steps.length} 步` : ""}
+                />
+              </div>
+            )}
           </div>
-          <div style={{ flex: 1, minHeight: 0, display: "flex" }}>
-            <BeforeAfterSlider
-              beforeUrl={liveEvolution.beforeUrl}
-              afterUrl={liveEvolution.afterUrl}
-              beforeLabel={liveEvolution.beforeLabel || "修改前初始状态"}
-              afterLabel={liveEvolution.afterLabel || "最终修改结果"}
-              steps={liveEvolution.steps || []}
-              liveBadge={liveEvolution.inProgress ? `AI 实时改动中 · 第 ${liveEvolution.steps.length} 步` : ""}
-            />
-          </div>
-        </div>
-      )}
+        );
+      })()}
 
       {error && (
         <div style={{ padding: "7px 12px", background: "rgba(244,63,94,0.12)", color: "#fda4af", fontSize: 12, borderBottom: "1px solid rgba(244,63,94,0.28)" }}>

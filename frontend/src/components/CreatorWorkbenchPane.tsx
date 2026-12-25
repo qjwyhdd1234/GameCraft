@@ -638,6 +638,7 @@ export const CreatorWorkbenchPane: React.FC<{
           targetObjectId: loadedTarget?.objectId || "", targetPath: loadedTarget?.path || "",
           className: loadedTarget?.className || "", isSingleMesh: Boolean(loadedTarget?.isSingleMesh),
           truncated: Boolean(loadedTarget?.truncated), hasDuplicateNames: Boolean(loadedTarget?.hasDuplicateNames),
+          studioPlacementPreflight: activeDraftPreflight,
         };
       }
       if (action === "agent.restore_build") {
@@ -951,6 +952,7 @@ export const CreatorWorkbenchPane: React.FC<{
       } else if (isStudioWrite) {
         setLifecycleState(data?.readbackVerified === true || data?.verified === true ? "verified" : "applied");
         setStudioDirtyAfterWrite(true);
+        setStudioSavedConfirmed(false);
       }
       setStatusMsg(
         data.status === "partially_undone"
@@ -1185,6 +1187,7 @@ export const CreatorWorkbenchPane: React.FC<{
       }
       if (cancelled) return;
       if (rendered.current !== nextParts) {
+        setStagePreviewFailed(true);
         handledResult = {
           ok: false,
           draftId: d.draftId,
@@ -1197,6 +1200,7 @@ export const CreatorWorkbenchPane: React.FC<{
         setStatusMsg(`草稿 ${d.name} 已加载，但画布渲染未确认`);
         return;
       }
+      setStagePreviewFailed(false);
       handledResult = {
         ok: true,
         draftId: d.draftId,
@@ -1913,6 +1917,61 @@ export const CreatorWorkbenchPane: React.FC<{
     }
     setStatusMsg("当前工作台没有可撤销的操作");
   };
+  const effectivePartsForPreflight = React.useMemo(
+    () =>
+      stageParts.map((p) =>
+        tintHex && (!selectedPartName || selectedPartName === p.name) ? { ...p, color: tintHex } : p
+      ),
+    [stageParts, tintHex, selectedPartName]
+  );
+  const localPlacementPreflight = React.useMemo(() => {
+    const allowedShapes = new Set(["block", "box", "cube", "ball", "sphere", "cylinder", "wedge", "cornerwedge"]);
+    const partCount = effectivePartsForPreflight.length;
+    const exceedsPartLimit = partCount > 96;
+    const unsupportedShapes = Array.from(
+      new Set(
+        effectivePartsForPreflight
+          .map((p) => String(p.shape || "block").toLowerCase())
+          .filter((s) => !allowedShapes.has(s))
+      )
+    );
+    const warnings: string[] = [];
+    if (exceedsPartLimit) warnings.push(`当前 ${partCount} 部件，超过 Studio 单次放置上限 96 件（不会静默截断）。`);
+    if (unsupportedShapes.length > 0) {
+      warnings.push(`含不支持无损转换的形状：${unsupportedShapes.join("、")}（不会自动替换）。`);
+    }
+    return {
+      compatible: partCount >= 1 && !exceedsPartLimit && unsupportedShapes.length === 0,
+      maxParts: 96,
+      partCount,
+      exceedsPartLimit,
+      unsupportedShapes,
+      warnings,
+      reason: warnings.join(" "),
+    };
+  }, [effectivePartsForPreflight]);
+  const activeDraftPreflight = React.useMemo(() => {
+    if (editingCtx.source === "draft" && editingCtx.activeDraftId && !stageDirty) {
+      const matched = drafts.find((d: any) => d.draftId === editingCtx.activeDraftId);
+      const serverPreflight = matched?.studioPlacementPreflight;
+      if (serverPreflight && typeof serverPreflight === "object") {
+        return serverPreflight as {
+          compatible: boolean;
+          maxParts: number;
+          partCount: number;
+          exceedsPartLimit: boolean;
+          unsupportedShapes: string[];
+          warnings?: string[];
+          reason?: string;
+        };
+      }
+    }
+    return stageParts.length > 0 ? localPlacementPreflight : null;
+  }, [editingCtx.source, editingCtx.activeDraftId, stageDirty, drafts, stageParts.length, localPlacementPreflight]);
+  const [stagePreviewFailed, setStagePreviewFailed] = useState(false);
+  const [stageReloadSeq, setStageReloadSeq] = useState(0);
+  const [studioSavedConfirmed, setStudioSavedConfirmed] = useState(false);
+
   const isStageTab = STAGE_TABS.includes(tab);
   const moreTabs: [WorkbenchTab, string][] = [["playable", "可玩样板"], ["multi", "多引擎"], ["m4", "M4 创意卡"]];
   const currentScope: WorkbenchScopeLabel = (() => {
@@ -1999,6 +2058,17 @@ export const CreatorWorkbenchPane: React.FC<{
       <div className="gc-row" style={{ padding: "4px 12px", gap: 8, flexWrap: "wrap", borderBottom: "1px solid var(--border-subtle, rgba(255,255,255,0.06))", alignItems: "center", fontSize: 11 }} aria-label="目标作用域与状态提示">
         <span className="gc-asset-chip" data-testid="wb-scope-badge">作用域：{currentScope}</span>
         <span className="gc-asset-chip" data-testid="wb-lifecycle-badge">状态：{tab === "workbench" && modelProgress ? "制作中" : tab === "workbench" && !stageParts.length ? "待创建" : LIFECYCLE_LABELS[lifecycleState]}</span>
+        <span className="gc-asset-chip" data-testid="wb-layer-badges">
+          {editingCtx.source === "draft" && !stageDirty ? "本地草稿已保存" : "本地草稿未保存"}
+          {" · "}
+          {stagePreviewFailed ? "3D 预览未就绪" : rendered.current === stageParts && stageParts.length > 0 ? "3D 预览已渲染" : "3D 预览待渲染"}
+          {" · "}
+          {tab === "vfx"
+            ? (Object.values(vfxBindings).some((b) => b.status !== "detached") ? "已挂接 Studio" : "未挂接 Studio")
+            : (lifecycleState === "applied" || lifecycleState === "verified" ? "已入场 Studio" : "未入场 Studio")}
+          {" · "}
+          {studioDirtyAfterWrite ? "工程未保存" : studioSavedConfirmed ? "工程已保存" : "工程状态待核"}
+        </span>
         {editingCtx.activeDraftId && (
           <span style={{ opacity: 0.78 }} data-testid="wb-draft-ref">
             草稿 {editingCtx.activeDraftId}{editingCtx.draftVersionId ? ` @ ${editingCtx.draftVersionId}` : ""}{stageDirty ? "（有未保存修改）" : ""}
@@ -2273,7 +2343,71 @@ export const CreatorWorkbenchPane: React.FC<{
               setStagePartsSync(previous.before); setSelectedPartNameSync(previous.selection); setTintHexSync(previous.tint);
               setPreviousSync(null); setStatusMsg("已撤销上次 Agent 预览修改");
             }}>撤销 Agent 预览修改</button>}
-            <RenderStage3D active={tab === "workbench"} mode="modeling" emptyMessage={modelProgress ? "正在等待后台返回首批部件…" : undefined} fitOnLoad={modelLoad} title={loadedTarget ? `${loadedTarget.name} (${stageParts.length} 部件)` : stageTitle} parts={stageParts} sockets={stageSockets} selectedPartName={selectedPartName} onSelectPart={setSelectedPartNameSync} onTransformPart={handleTransformPart} scaleVec={scaleXYZ} tintHex={tintHex || undefined} stageCommand={localStageCmd ?? (commandEvent && viewActions.has(commandEvent.action) ? commandEvent : null)} onFrameCaptured={handleStageFrame} onRendered={parts => { rendered.current = parts; }} />
+            {tab === "workbench" && activeDraftPreflight && !activeDraftPreflight.compatible && (
+              <div
+                role="alert"
+                data-testid="wb-placement-preflight-alert"
+                style={{
+                  padding: "6px 10px",
+                  marginBottom: 6,
+                  borderRadius: 8,
+                  border: "1px solid rgba(245, 158, 11, 0.45)",
+                  background: "rgba(245, 158, 11, 0.12)",
+                  color: "#fde68a",
+                  fontSize: 11.5,
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 8,
+                  flexWrap: "wrap",
+                }}
+              >
+                <span>
+                  入场预检：{activeDraftPreflight.exceedsPartLimit ? `部件数 ${activeDraftPreflight.partCount}/${activeDraftPreflight.maxParts} 超限` : ""}
+                  {activeDraftPreflight.exceedsPartLimit && activeDraftPreflight.unsupportedShapes?.length ? "；" : ""}
+                  {activeDraftPreflight.unsupportedShapes?.length ? `不支持形状：${activeDraftPreflight.unsupportedShapes.join("、")}` : ""}
+                  {activeDraftPreflight.reason ? ` · ${activeDraftPreflight.reason}` : ""}
+                  （已完整保留本地草稿，不会静默截断或替换）
+                </span>
+              </div>
+            )}
+            {stagePreviewFailed && (
+              <div
+                role="alert"
+                data-testid="wb-preview-retry-bar"
+                style={{
+                  padding: "6px 10px",
+                  marginBottom: 6,
+                  borderRadius: 8,
+                  border: "1px solid rgba(248, 113, 113, 0.42)",
+                  background: "rgba(248, 113, 113, 0.12)",
+                  color: "#fecaca",
+                  fontSize: 11.5,
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 8,
+                }}
+              >
+                <span>3D 预览尚未确认渲染完成。</span>
+                <button
+                  type="button"
+                  className="btn btn-ghost sm"
+                  data-testid="wb-btn-retry-preview"
+                  onClick={() => {
+                    setStagePreviewFailed(false);
+                    setModelLoad((n) => n + 1);
+                    setStageReloadSeq((n) => n + 1);
+                    if (editingCtx.source === "draft" && editingCtx.activeDraftId) {
+                      setStatusMsg("正在重新打开并渲染当前草稿预览…");
+                    }
+                  }}
+                >
+                  重新打开 / 重试预览
+                </button>
+              </div>
+            )}
+            <RenderStage3D key={`modeling-${stageReloadSeq}`} active={tab === "workbench"} mode="modeling" emptyMessage={modelProgress ? "正在等待后台返回首批部件…" : undefined} fitOnLoad={modelLoad} title={loadedTarget ? `${loadedTarget.name} (${stageParts.length} 部件)` : stageTitle} parts={stageParts} sockets={stageSockets} selectedPartName={selectedPartName} onSelectPart={setSelectedPartNameSync} onTransformPart={handleTransformPart} scaleVec={scaleXYZ} tintHex={tintHex || undefined} stageCommand={localStageCmd ?? (commandEvent && viewActions.has(commandEvent.action) ? commandEvent : null)} onFrameCaptured={handleStageFrame} onRendered={parts => { rendered.current = parts; setStagePreviewFailed(false); }} />
           </section>
           {showManualPanels && (
             <section className="gc-panel-col">
@@ -2948,6 +3082,21 @@ export const CreatorWorkbenchPane: React.FC<{
                             {m4DecisionBusy === d ? `提交中…` : (decisionLabels[d] || d)}
                           </button>
                         ))}
+                        <button
+                          type="button"
+                          className="btn btn-ghost sm"
+                          data-testid="m4-btn-cancel-eval"
+                          disabled={m4DecisionBusy !== ""}
+                          onClick={() => {
+                            setM4EvalResult(null);
+                            setM4DecisionError("");
+                            const note = "已取消本次创意卡冲突处理，未修改创意卡或工程。";
+                            setM4DecisionNote(note);
+                            setStatusMsg(note);
+                          }}
+                        >
+                          取消（不写入）
+                        </button>
                       </div>
                     )}
                     {m4DecisionError && <div style={{ fontSize: 11.5, color: "var(--danger, #f87171)" }}>{m4DecisionError}</div>}

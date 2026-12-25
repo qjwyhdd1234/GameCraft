@@ -3,7 +3,7 @@ import React, { useEffect, useRef, useState } from "react";
 import { Check, Crosshair, RefreshCw, Search, Undo2, UserRound, Trash2 } from "lucide-react";
 
 type Value = string | number | boolean;
-type Field = { label: string; value: Value; min?: number; max?: number; custom?: boolean };
+type Field = { label: string; value: Value; min?: number; max?: number; custom?: boolean; locked?: boolean };
 type Target = { path: string; name: string; id: string; objectId: string; className: string; character: boolean };
 type Snapshot = { entity: Target & { fields: Record<string, Field> }; token: string; canUndo: boolean };
 export type DraftPreview = {
@@ -50,12 +50,12 @@ export function EntityInspector({ project, pick, connected, onTarget, onDraftCha
   const changes: Record<string, Value> = {};
   let invalid = false;
   for (const [k,f] of Object.entries(fields)) {
-    const v = draft[k] ?? f.value;
+    const v = f.locked ? f.value : (draft[k] ?? f.value);
     const value = typeof f.value === "number" ? (v === "" ? NaN : Number(v)) : v;
     if (typeof value !== typeof f.value || (typeof value === "number" &&
         (!Number.isFinite(value) || value < (f.min ?? -Infinity) || value > (f.max ?? Infinity)))) invalid = true;
     values[k] = value;
-    if (value !== f.value) changes[k] = value;
+    if (!f.locked && value !== f.value) changes[k] = value;
   }
   const badHealth = Number(values.Health) > Number(values.MaxHealth);
   const dirty = Object.keys(changes).length;
@@ -162,11 +162,12 @@ export function EntityInspector({ project, pick, connected, onTarget, onDraftCha
         {!Object.keys(fields).length && <small>此模型没有可编辑字段。请选择模型下的部件，或在 Studio 中为它设置自定义属性。</small>}
         {Object.entries(fields).sort(([,a],[,b])=> Number(!!a.custom)-Number(!!b.custom) || a.label.localeCompare(b.label,"zh-CN")).map(([key,f])=>{
           const v = draft[key] ?? f.value;
+          const isLocked = Boolean(f.locked);
           return <label key={key} className={key in changes ? "changed" : ""}>
-            <span>{f.label}<small>{f.custom ? "自定义属性" : key}{key in changes ? " · 原值 " + String(f.value) : ""}</small></span>
+            <span>{f.label}<small>{f.custom ? "自定义属性" : key}{isLocked ? " · 已锁定（只读保护）" : ""}{key in changes ? " · 原值 " + String(f.value) : ""}</small></span>
             {typeof f.value === "boolean" ?
-              <input type="checkbox" checked={!!v} onChange={e=>setDraft({...draft,[key]:e.target.checked})}/> :
-              <input type={typeof f.value === "number" ? "number" : "text"} step="any" min={f.min} max={f.max} value={String(v)} onChange={e=>setDraft({...draft,[key]:e.target.value})}/>}
+              <input type="checkbox" checked={!!v} disabled={isLocked} onChange={e=>setDraft({...draft,[key]:e.target.checked})}/> :
+              <input type={typeof f.value === "number" ? "number" : "text"} step="any" min={f.min} max={f.max} disabled={isLocked} value={String(v)} onChange={e=>setDraft({...draft,[key]:e.target.value})}/>}
           </label>;
         })}
       </fieldset>
