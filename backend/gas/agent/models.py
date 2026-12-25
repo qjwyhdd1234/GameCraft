@@ -1676,7 +1676,13 @@ async def _execute_cli(
             agy_mode = "plan" if mode in ("plan", "ask") else "accept-edits"
             eff_model, eff_flag = _resolve_agy_model_and_effort(model, effort, micro_fast=micro_fast)
             # Pass the actual prompt, never instructions to open a file outside the sandbox.
-            c = [exe, "-p", prompt, "--mode", agy_mode, "--output-format", "stream-json"]
+            c = [exe]
+            if os.name == "nt" and editor_only and len(subprocess.list2cmdline([prompt]).encode("utf-16-le")) > 48000:
+                c.extend(["--input-format", "stream-json"])
+                stdin_payload = (json.dumps({"event": "user", "message": {"role": "user", "content": prompt}}, ensure_ascii=False) + "\n").encode("utf-8")
+            else:
+                c.extend(["-p", prompt])
+            c.extend(["--mode", agy_mode, "--output-format", "stream-json"])
             if agy_mode == "plan":
                 # --disable-slash-commands also disables --mode plan in agy.
                 c.append("--sandbox")

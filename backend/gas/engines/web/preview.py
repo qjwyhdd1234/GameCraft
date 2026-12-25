@@ -144,6 +144,11 @@ class WebPreviewManager:
                 logs=logs,
             )
             self._sessions[pid] = sess
+            gens = getattr(self, "_generations", None)
+            if gens is None:
+                gens = {}
+                self._generations = gens
+            gens[pid] = gens.get(pid, 0) + 1
             return {
                 "ok": True,
                 "projectId": pid,
@@ -152,27 +157,34 @@ class WebPreviewManager:
                 "port": port,
                 "serveDir": str(root),
                 "running": True,
+                "lifecycleGen": gens[pid],
             }
 
     def stop(self, *, project_id: str) -> dict[str, Any]:
         pid = str(project_id or "").strip()
         with self._lock:
+            gens = getattr(self, "_generations", None)
+            if gens is None:
+                gens = {}
+                self._generations = gens
             sess = self._sessions.pop(pid, None)
             if sess is None:
-                return {"ok": True, "projectId": pid, "running": False, "stopped": False}
+                return {"ok": True, "projectId": pid, "running": False, "stopped": False, "lifecycleGen": gens.get(pid, 0)}
+            gens[pid] = gens.get(pid, 0) + 1
             try:
                 sess.server.shutdown()
                 sess.server.server_close()
             except Exception:
                 pass
-            return {"ok": True, "projectId": pid, "running": False, "stopped": True}
+            return {"ok": True, "projectId": pid, "running": False, "stopped": True, "lifecycleGen": gens[pid]}
 
     def status(self, *, project_id: str) -> dict[str, Any]:
         pid = str(project_id or "").strip()
         with self._lock:
+            gens = getattr(self, "_generations", {})
             sess = self._sessions.get(pid)
             if sess is None:
-                return {"ok": True, "projectId": pid, "running": False, "url": "", "artifactId": ""}
+                return {"ok": True, "projectId": pid, "running": False, "url": "", "artifactId": "", "lifecycleGen": gens.get(pid, 0)}
             return {
                 "ok": True,
                 "projectId": pid,
@@ -181,6 +193,7 @@ class WebPreviewManager:
                 "port": sess.port,
                 "artifactId": sess.artifact_id,
                 "serveDir": str(sess.root_dir),
+                "lifecycleGen": gens.get(pid, 0),
                 "uptimeSeconds": round(max(0.0, time.time() - sess.started_at), 2),
             }
 

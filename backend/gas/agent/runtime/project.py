@@ -155,6 +155,17 @@ _TEXT = {
     ".yaml",
     ".yml",
 }
+_WEB_TEXT = _TEXT | {".mjs", ".cjs", ".svg", ".glsl", ".vert", ".frag"}
+
+
+def _web_project(ctx):
+    return str(ctx.get("engineKind") or "roblox").strip().lower() in ("web", "mini_wx", "mini_tt")
+
+
+def _text_types(ctx):
+    return _WEB_TEXT if _web_project(ctx) else _TEXT
+
+
 _PRIVATE = re.compile(
     r"secret|credential|password|passwd|token|api[_.-]?key|private[_.-]?key|service[_.-]?account|id_(rsa|ed25519)|"
     r"(^|[._-])(env|auth|keys?|cookies?|config|settings|keystore|pem|p12|pfx|netrc)([._-]|$)|"
@@ -230,7 +241,7 @@ def _directory(stack, root, parts, data):
     return parent
 
 
-def _list(directory, parts):
+def _list(directory, parts, text_types=_TEXT):
     use_posix = _use_posix_dirfd()
     entries = []
     with os.scandir(directory) as items:
@@ -248,7 +259,7 @@ def _list(directory, parts):
             elif (
                 stat.S_ISREG(info.st_mode)
                 and info.st_nlink == 1
-                and Path(item.name).suffix.lower() in _TEXT
+                and Path(item.name).suffix.lower() in text_types
                 and info.st_size <= _LIMIT
             ):
                 kind = "file"
@@ -259,10 +270,10 @@ def _list(directory, parts):
 
 
 def _validate(content, max_bytes=_LIMIT):
-    _require(
-        len(content.encode()) <= max_bytes and "\0" not in content and not _SECRET.search(content),
-        "Oversized, binary or sensitive content",
-    )
+    size = len(content.encode())
+    _require(size <= max_bytes, f"CONTENT_TOO_LARGE: {size} UTF-8 bytes, limit {max_bytes}.")
+    _require("\0" not in content, "BINARY_CONTENT: UTF-8 text without NUL required.")
+    _require(not _SECRET.search(content), "SENSITIVE_CONTENT: potential credential detected.")
 
 
 def _version(info, content):
@@ -451,9 +462,9 @@ def _write(name, args, ctx, pending, stack):
     parts = _parts(path)
     filename = parts[-1]
     suffix = Path(filename).suffix.lower()
-    engine_kind = str(ctx.get("engineKind") or "roblox").strip().lower()
+    text_types = _text_types(ctx)
     if create:
-        if engine_kind in ("web", "mini_wx", "mini_tt"):
+        if _web_project(ctx):
             allowed_create = {
                 ".js",
                 ".mjs",
@@ -470,6 +481,9 @@ def _write(name, args, ctx, pending, stack):
                 ".txt",
                 ".md",
             }
+            _require(suffix in allowed_create, "Unsupported project file")
+            _require(args["content"].strip(), "Provide explicit file content")
+            _validate(args["content"])
             if len(parts) > 1:
                 cur_dir = root
                 for seg in parts[:-1]:
@@ -478,10 +492,9 @@ def _write(name, args, ctx, pending, stack):
                     if not cur_dir.exists():
                         cur_dir.mkdir(exist_ok=True)
         else:
-            allowed_create = {".lua", ".luau", ".txt"}
-        _require(suffix in allowed_create, "Unsupported project file")
+            _require(suffix in {".lua", ".luau", ".txt"}, "Unsupported project file")
     else:
-        _require(suffix in _TEXT, "Unsupported project file")
+        _require(suffix in text_types, "Unsupported project file")
     directory = _directory(stack, root, parts[:-1], data)
     if not use_posix:
         _win_lock_path(storage, str((directory / filename).resolve(strict=False)), stack)
@@ -620,9 +633,9 @@ def _slice_by_char_and_json_budget(text: str, char_budget: int, json_budget: int
     return chunk[:best]
 
 
-def _read_range(directory, filename, path, args, active, *, json_budget: int | None = None):
+def _read_range(directory, filename, path, args, active, *, json_budget: int | None = None, text_types=_TEXT):
     suffix = Path(filename).suffix.lower()
-    _require(suffix in _TEXT, "Unsupported project file")
+    _require(suffix in text_types, "Unsupported project file")
     start_raw = args.get("startLine", 1)
     end_raw = args.get("endLine", None)
     max_chars_raw = args.get("maxChars", 16000)
@@ -751,7 +764,7 @@ def _read_range(directory, filename, path, args, active, *, json_budget: int | N
     )
 
 
-def _search_project(stack, root, data, args, active):
+def _search_project(stack, root, data, args, active, text_types=_TEXT):
     query = args.get("query")
     _require(isinstance(query, str) and 1 <= len(query) <= 500, "query must be a non-empty string")
     rel_base = args.get("path", ".")
@@ -809,7 +822,7 @@ def _search_project(stack, root, data, args, active):
             elif (
                 stat.S_ISREG(info.st_mode)
                 and info.st_nlink == 1
-                and Path(item.name).suffix.lower() in _TEXT
+                and Path(item.name).suffix.lower() in text_types
                 and info.st_size <= _SEARCH_MAX_FILE_BYTES
             ):
                 if glob_pat and not (fnmatch.fnmatch(item.name, glob_pat) or fnmatch.fnmatch(rel_posix, glob_pat)):
@@ -859,7 +872,7 @@ def _classify_read_error(exc: Exception) -> str:
     return "READ_ERROR"
 
 
-def _read_many(stack, root, data, args, active):
+def _read_many(stack, root, data, args, active, text_types=_TEXT):
     _require(args.keys() <= {"paths", "startLine", "endLine", "maxChars"})
     paths = args.get("paths")
     _require(
@@ -904,7 +917,7 @@ def _read_many(stack, root, data, args, active):
             sub_args: dict[str, Any] = {"path": p, "startLine": start_raw, "maxChars": item_char_cap}
             if end_raw is not None:
                 sub_args["endLine"] = end_raw
-            res = _read_range(directory, parts[-1], p, sub_args, active, json_budget=avail_json)
+            res = _read_range(directory, parts[-1], p, sub_args, active, json_budget=avail_json, text_types=text_types)
             d = res.get("data") if isinstance(res.get("data"), dict) else res
             content_str = str(d.get("content") or "")
             remaining_json -= _json_encoded_len(content_str) + 220
@@ -971,6 +984,7 @@ def _invoke(name, args, ctx, pending):
             and all(isinstance(v, str) and len(v) <= _LIMIT for v in args.values())
         )
     root, data = ctx["root"], ctx["dataDir"]
+    text_types = _text_types(ctx)
     active = ctx["context_ok"]
     _require(
         active()
@@ -985,28 +999,28 @@ def _invoke(name, args, ctx, pending):
             return _write(name, args, ctx, pending, stack)
         if name == "project.search":
             _require(args.keys() <= {"query", "path", "glob", "regex", "caseSensitive", "maxResults"})
-            return _search_project(stack, root, data, args, active)
+            return _search_project(stack, root, data, args, active, text_types)
         if name == "project.read_many":
-            return _read_many(stack, root, data, args, active)
+            return _read_many(stack, root, data, args, active, text_types)
         if name == "project.read_range":
             _require(args.keys() <= {"path", "startLine", "endLine", "maxChars", "cursor"})
             path = args.get("path", "")
             _require(isinstance(path, str) and bool(path), "path is required")
             parts = _parts(path)
             directory = _directory(stack, root, parts[:-1], data)
-            return _read_range(directory, parts[-1], path, args, active)
+            return _read_range(directory, parts[-1], path, args, active, text_types=text_types)
         _require(args.keys() <= ({"path", "version"} if name == "project.check" else {"path"}))
         listing = name == "project.list"
         path = args.get("path", "." if listing else "")
         parts = [] if listing and path == "." else _parts(path)
         directory = _directory(stack, root, parts if listing else parts[:-1], data)
         if listing:
-            entries, truncated = _list(directory, parts)
+            entries, truncated = _list(directory, parts, text_types)
             _require(active(), "Project context changed")
             return _ok(f"Listed {len(entries)} entries", entries=entries, truncated=truncated)
         filename = parts[-1]
         suffix = Path(filename).suffix.lower()
-        _require(suffix in _TEXT, "Unsupported project file")
+        _require(suffix in text_types, "Unsupported project file")
         content, version, _ = _read(directory, filename)
         _require(active(), "Project context changed")
         if name == "project.read":

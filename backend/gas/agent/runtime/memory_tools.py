@@ -70,6 +70,19 @@ async def invoke(agent: Any, name: str, args: dict[str, Any], ctx: dict[str, Any
         return _wrap_tx(err, mutated=False, summary=err["error"])
     cur_rev = str(ctx.get("sourceRevision") or "")
     engine_kind = str(ctx.get("engineKind") or "roblox")
+    if ctx.get("_sourceRevisionDirty") or (not cur_rev and engine_kind in ("web", "mini_wx", "mini_tt")):
+        root_raw = ctx.get("projectRoot") or ctx.get("root")
+        if root_raw:
+            try:
+                from ...engines.web.builder import _compute_source_revision
+
+                p_root = Path(root_raw).resolve()
+                if p_root.is_dir():
+                    cur_rev = _compute_source_revision(p_root)
+                    ctx["sourceRevision"] = cur_rev
+                    ctx["_sourceRevisionDirty"] = False
+            except Exception:
+                pass
 
     if name == "memory.query":
         res = store.query(

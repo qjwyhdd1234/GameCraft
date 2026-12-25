@@ -272,9 +272,20 @@ async def execute(agent, ctx, decision, registry, step, *, approval=None):
                     if p_root.is_dir():
                         rev_token = _compute_source_revision(p_root)
                         ctx["sourceRevision"] = rev_token
+                        ctx["_sourceRevisionDirty"] = False
                 except Exception:
                     pass
-            op_fp = digest([tool, args, rev_token])
+            if tool == "web.preview":
+                try:
+                    from . import web as web_tools
+
+                    st = web_tools.get_preview_manager().status(project_id=str(ctx.get("projectId") or ""))
+                    preview_state = (bool(st.get("running")), str(st.get("artifactId") or ""), int(st.get("lifecycleGen") or 0))
+                except Exception:
+                    preview_state = ()
+                op_fp = digest([tool, args, rev_token, preview_state])
+            else:
+                op_fp = digest([tool, args, rev_token])
         else:
             op_fp = digest([tool, args])
         key = journal.reserve(rid, tool, op_fp, step)
@@ -319,6 +330,14 @@ async def execute(agent, ctx, decision, registry, step, *, approval=None):
                 r = {k: v for k, v in r.items() if k != "undoToken"}
             report.setdefault("target", op_target)
             report.setdefault("effect", effect)
+            if r.get("ok") is True and r.get("mutated") is True and tool in (
+                "project.create",
+                "project.patch",
+                "project.undo",
+                "operation.undo",
+                "web.initialize",
+            ):
+                ctx["_sourceRevisionDirty"] = True
             journal.mark(key, state, report)
             return dict(r, status=state, target=op_target, effect=effect)
         except BaseException:
@@ -367,6 +386,7 @@ def _bound(agent, project, session, token, *, allow_current_run_id=None):
         selection=[],
         **scope["studio"],
     )
+    ctx["engineKind"] = active.get("engineKind") or active.get("engine_kind") or active.get("kind") or "roblox"
     return ctx
 
 

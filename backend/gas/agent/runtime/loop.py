@@ -1195,16 +1195,28 @@ async def run(agent, req):
                     )
 
                 async def _run_read_item(call_item):
+                    started = time.perf_counter()
                     ckey = _read_cache_key(call_item["tool"], call_item["args"])
                     if ckey is not None and ckey in read_cache:
                         cached = dict(read_cache[ckey])
                         cached["reusedObservation"] = True
                         if cached.get("summary") and "复用本轮" not in str(cached.get("summary")):
                             cached["summary"] = f"{cached['summary']}（复用本轮已核验只读结果）"
+                        turn_tel.record_tool(
+                            tool=call_item["tool"], effect="read", started_at=started, ended_at=time.perf_counter(),
+                            ok=True, batch_id=str(step), cache_hit=True,
+                        )
+                        turn_tel.mark_first_useful()
                         return call_item, cached, 0.0
                     sub_dec = Decision(kind="observe", tool=call_item["tool"], args=call_item["args"], message="")
                     t0 = time.monotonic()
                     res_item = await transactions.execute(agent, ctx, sub_dec, registry, step)
+                    turn_tel.record_tool(
+                        tool=call_item["tool"], effect="read", started_at=started, ended_at=time.perf_counter(),
+                        ok=bool(res_item.get("ok")), batch_id=str(step),
+                    )
+                    if res_item.get("ok"):
+                        turn_tel.mark_first_useful()
                     if ckey is not None and res_item.get("ok") is True and res_item.get("verified") is True:
                         read_cache[ckey] = dict(res_item)
                     return call_item, res_item, round(time.monotonic() - t0, 3)
@@ -1323,7 +1335,13 @@ async def run(agent, req):
                 else None
             )
             if single_ckey is not None and single_ckey in read_cache:
+                cache_started = time.perf_counter()
                 r = dict(read_cache[single_ckey])
+                turn_tel.record_tool(
+                    tool=str(d.tool), effect="read", started_at=cache_started, ended_at=time.perf_counter(),
+                    ok=True, cache_hit=True,
+                )
+                turn_tel.mark_first_useful()
                 r["reusedObservation"] = True
                 if r.get("summary") and "复用本轮" not in str(r.get("summary")):
                     r["summary"] = f"{r['summary']}（复用本轮已核验只读结果）"

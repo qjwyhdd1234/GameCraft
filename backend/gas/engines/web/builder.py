@@ -50,10 +50,11 @@ _RUNTIME_EXTS = {
     ".bin",
 }
 _LOCAL_REF_RE = re.compile(r"""(?:src|href)\s*=\s*["']([^"']+)["']""", re.IGNORECASE)
+_FETCH_REF_RE = re.compile(r"""fetch\(\s*["']([^"']+)["']""", re.IGNORECASE)
 _EXTERNAL_URL_RE = re.compile(r"^(?:https?:|data:|mailto:|javascript:|#)", re.IGNORECASE)
 
 
-def _is_runtime_asset(rel_path: Path) -> bool:
+def _is_runtime_asset(rel_path: Path, *, explicit_refs: set[str] | None = None) -> bool:
     if set(rel_path.parts[:-1]) & _SKIP_DIRS:
         return False
     if any(part.startswith(".") for part in rel_path.parts):
@@ -61,6 +62,9 @@ def _is_runtime_asset(rel_path: Path) -> bool:
     name = rel_path.name.lower()
     if name.endswith(".d.ts"):
         return False
+    rel_posix = rel_path.as_posix()
+    if explicit_refs and rel_posix in explicit_refs:
+        return True
     suffix = rel_path.suffix.lower()
     if suffix == ".json":
         # Exclude arbitrary unreferenced root JSON files (e.g. personal notes.json)
@@ -263,18 +267,37 @@ def build_web_project(project_root: str | Path, *, project_id: str = "") -> dict
 
     html_text = entry_file.read_text(encoding="utf-8", errors="replace")
     missing_refs: list[str] = []
-    for ref in _LOCAL_REF_RE.findall(html_text):
+    uncompiled_ts: list[str] = []
+    explicit_refs: set[str] = set()
+    raw_refs = list(_LOCAL_REF_RE.findall(html_text)) + list(_FETCH_REF_RE.findall(html_text))
+    for ref in raw_refs:
         ref_clean = ref.split("?", 1)[0].split("#", 1)[0].strip()
         if not ref_clean or _EXTERNAL_URL_RE.match(ref_clean):
             continue
         target = (root / ref_clean.lstrip("/")).resolve()
         try:
-            target.relative_to(root)
+            rel_ref = target.relative_to(root).as_posix()
         except ValueError:
             missing_refs.append(ref_clean)
             continue
         if not target.exists():
             missing_refs.append(ref_clean)
+            continue
+        if target.suffix.lower() in (".ts", ".tsx"):
+            uncompiled_ts.append(rel_ref)
+        else:
+            explicit_refs.add(rel_ref)
+
+    if uncompiled_ts:
+        return {
+            "ok": False,
+            "code": "BUILD_FAILED",
+            "stage": "web.build",
+            "error": f"Uncompiled TypeScript entry referenced in index.html ({', '.join(uncompiled_ts)}); compile to JavaScript before building.",
+            "uncompiledEntries": uncompiled_ts,
+            "buildPassed": False,
+            "projectId": pid,
+        }
 
     if missing_refs:
         return {
@@ -299,7 +322,7 @@ def build_web_project(project_root: str | Path, *, project_id: str = "") -> dict
         if not p.is_file():
             continue
         rel_path = p.relative_to(root)
-        if not _is_runtime_asset(rel_path):
+        if not _is_runtime_asset(rel_path, explicit_refs=explicit_refs):
             continue
         rel = rel_path.as_posix()
         raw = p.read_bytes()

@@ -376,8 +376,10 @@ def export_minigame_project(
     export_dir = exports_root / export_id
     (staging_dir / "src" / "ports").mkdir(parents=True, exist_ok=True)
 
-    # Copy core portable logic (everything under src/ excluding src/ports/) into staging first
+    # Copy core portable logic (everything under src/ excluding src/ports/) plus transitively imported local modules
     copied: list[str] = []
+    copied_set: set[str] = set()
+    to_trace: list[Path] = []
     src_dir = root / "src"
     if src_dir.is_dir():
         for p in sorted(src_dir.rglob("*")):
@@ -390,6 +392,64 @@ def export_minigame_project(
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(p, dst)
             copied.append(rel)
+            copied_set.add(rel)
+            if p.suffix.lower() in (".js", ".mjs", ".cjs"):
+                to_trace.append(p)
+
+    js_dep_re = re.compile(
+        r"""(?:import|export)\s+(?:[^'"]*?\s+from\s+)?["'](\.[^"']+)["']|require\(\s*["'](\.[^"']+)["']\s*\)"""
+    )
+    missing_deps: list[str] = []
+    traced: set[Path] = set()
+    while to_trace:
+        cur = to_trace.pop(0)
+        if cur in traced:
+            continue
+        traced.add(cur)
+        try:
+            code_txt = cur.read_text(encoding="utf-8", errors="replace")
+        except Exception:
+            continue
+        for m in js_dep_re.finditer(code_txt):
+            spec = (m.group(1) or m.group(2) or "").split("?", 1)[0].split("#", 1)[0].strip()
+            if not spec:
+                continue
+            cand = (cur.parent / spec).resolve()
+            if not cand.is_file() and cand.suffix == "":
+                for ext in (".js", ".mjs", ".cjs", ".json"):
+                    alt = cand.with_suffix(ext)
+                    if alt.is_file():
+                        cand = alt
+                        break
+            try:
+                rel_dep = cand.relative_to(root).as_posix()
+            except ValueError:
+                missing_deps.append(spec)
+                continue
+            if not cand.is_file():
+                missing_deps.append(rel_dep)
+                continue
+            if rel_dep.startswith("src/ports/"):
+                continue
+            if rel_dep not in copied_set:
+                dst = staging_dir / rel_dep
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(cand, dst)
+                copied.append(rel_dep)
+                copied_set.add(rel_dep)
+                if cand.suffix.lower() in (".js", ".mjs", ".cjs"):
+                    to_trace.append(cand)
+
+    if missing_deps:
+        shutil.rmtree(staging_dir, ignore_errors=True)
+        return {
+            "ok": False,
+            "code": "BUILD_FAILED",
+            "stage": "mini.export",
+            "error": f"Missing referenced local module dependencies: {', '.join(sorted(set(missing_deps)))}",
+            "missingDependencies": sorted(set(missing_deps)),
+            "compatibility": scan,
+        }
 
     if plat == "mini_wx":
         (staging_dir / "src" / "ports" / "wxPort.js").write_text(WX_PORT_JS, encoding="utf-8")
