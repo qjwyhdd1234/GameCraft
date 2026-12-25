@@ -3673,12 +3673,29 @@ async def verify_studio_gameplay(
         await bridge.capture_image(boot_path, studio_id=studio_id)
         frames.append(("首屏状态", boot_path))
 
+        server_probe_requested = bool(server_test_luau.strip())
+        client_probe_requested = bool(client_test_luau.strip())
+        server_probe_passed: bool | None = None
+        client_probe_passed: bool | None = None
+
+        def _probe_result_succeeded(res: Any) -> bool:
+            if res is None:
+                return False
+            if isinstance(res, dict):
+                if res.get("ok") is False or res.get("isError") is True or res.get("is_error") is True:
+                    return False
+                if res.get("error") and res.get("ok") is not True:
+                    return False
+                return True
+            return bool(res)
+
         if probe_results.get("clientReady"):
             # 2. Optional Server probe
-            if server_test_luau.strip():
+            if server_probe_requested:
                 probe_results["serverTest"] = await bridge.execute_luau(
                     server_test_luau, studio_id=studio_id, datamodel_type="Server", timeout=25
                 )
+                server_probe_passed = _probe_result_succeeded(probe_results["serverTest"])
 
             # 3. Optional Character Navigation
             if navigate_to.strip():
@@ -3697,11 +3714,26 @@ async def verify_studio_gameplay(
                 await asyncio.sleep(0.25)
 
             # 5. Optional Client probe
-            if client_test_luau.strip():
+            if client_probe_requested:
                 probe_results["clientTest"] = await bridge.execute_luau(
                     client_test_luau, studio_id=studio_id, datamodel_type="Client", timeout=25
                 )
+                client_probe_passed = _probe_result_succeeded(probe_results["clientTest"])
+        else:
+            if server_probe_requested:
+                server_probe_passed = False
+            if client_probe_requested:
+                client_probe_passed = False
 
+        requested_probes_passed = (
+            (not server_probe_requested or server_probe_passed is True)
+            and (not client_probe_requested or client_probe_passed is True)
+        )
+        probe_results["serverProbePassed"] = server_probe_passed
+        probe_results["clientProbePassed"] = client_probe_passed
+        probe_results["requestedProbesPassed"] = requested_probes_passed
+
+        if probe_results.get("clientReady"):
             # 6. Burst capture live action frames
             burst_n = 5 if capture_motion else 1
             for i in range(burst_n):
@@ -3777,8 +3809,11 @@ async def verify_studio_gameplay(
                 # - either baseline had zero errors, OR
                 # - an explicit server/client probe executed during this run and produced fresh clean output.
                 probe_ran_clean = bool(
-                    (server_test_luau.strip() and probe_results.get("serverTest") is not None)
-                    or (client_test_luau.strip() and probe_results.get("clientTest") is not None)
+                    requested_probes_passed
+                    and (
+                        (server_probe_requested and server_probe_passed is True)
+                        or (client_probe_requested and client_probe_passed is True)
+                    )
                 )
                 pre_error_still_present = bool(base_errors) and any(e in after_lines for e in base_errors)
                 if (
@@ -3798,7 +3833,12 @@ async def verify_studio_gameplay(
                         delta_lines = list(after_lines)
 
         baseline_available_final = bool(probe_results.get("baselineAvailable", True)) if started_here else True
-        verification_complete = console_ok and baseline_available_final and run_boundary_confirmed
+        verification_complete = (
+            console_ok
+            and baseline_available_final
+            and run_boundary_confirmed
+            and requested_probes_passed
+        )
         probe_results["consoleBufferReset"] = console_buffer_reset
         probe_results["runBoundaryConfirmed"] = run_boundary_confirmed
         probe_results["verificationComplete"] = verification_complete
@@ -3820,6 +3860,7 @@ async def verify_studio_gameplay(
         len(errors) == 0
         and bool(probe_results.get("clientReady", True))
         and bool(probe_results.get("outputAvailable", True))
+        and requested_probes_passed
         and verification_complete
     )
     sheet_id = f"snapplaystrip_{uuid.uuid4().hex[:10]}"
