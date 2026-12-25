@@ -122,6 +122,14 @@ export const LiveStudioViewport: React.FC<Props> = ({
   const pickRequestSeqRef = useRef(0);
   const selectionEpochRef = useRef(0);
   const pendingPickSeqRef = useRef<number | null>(null);
+  const pendingPickMetaRef = useRef<{
+    requestSeq: number;
+    epoch: number;
+    generation: number;
+    frameId: number;
+    renderedFrameSeq?: number;
+    frameHash?: string;
+  } | null>(null);
   const inFlightPickRef = useRef(false);
 
   const updateLocalHighlight = useCallback(
@@ -245,6 +253,7 @@ export const LiveStudioViewport: React.FC<Props> = ({
                 const hadInFlight = inFlightPickRef.current;
                 inFlightPickRef.current = false;
                 pendingPickSeqRef.current = null;
+                pendingPickMetaRef.current = null;
                 const hadHighlight = localHighlightRef.current !== null;
                 updateLocalHighlight(null);
                 if (hadHighlight || hadInFlight) {
@@ -252,23 +261,42 @@ export const LiveStudioViewport: React.FC<Props> = ({
                 }
               }
             } else if (msg.type === "pick_ack") {
+              if (typeof msg.requestSeq === "number" && msg.requestSeq !== pendingPickSeqRef.current) {
+                return;
+              }
               const curMeta = displayedFrameMetaRef.current;
-              const isStale =
-                Boolean(msg.stale) ||
-                msg.errorCode === "STALE_PICK" ||
-                !hasFrameRef.current ||
-                curMeta === null ||
+              const pending = pendingPickMetaRef.current;
+              if (!inFlightPickRef.current || pendingPickSeqRef.current === null || !hasFrameRef.current || curMeta === null) {
+                return;
+              }
+              const crossGeneration =
                 (typeof msg.generation === "number" && curMeta.generation !== msg.generation) ||
-                (typeof msg.frameId === "number" && curMeta.frameId !== msg.frameId) ||
-                (typeof msg.renderedFrameSeq === "number" && curMeta.renderedFrameSeq !== msg.renderedFrameSeq) ||
-                (typeof msg.frameHash === "string" && msg.frameHash && curMeta.frameHash && curMeta.frameHash !== msg.frameHash) ||
-                (typeof msg.requestSeq === "number" && msg.requestSeq !== pendingPickSeqRef.current) ||
-                !inFlightPickRef.current;
-              if (isStale) {
+                (pending !== null && curMeta.generation !== pending.generation) ||
+                (pending !== null && typeof msg.generation === "number" && msg.generation !== pending.generation);
+              if (crossGeneration) {
+                selectionEpochRef.current += 1;
+                inFlightPickRef.current = false;
+                pendingPickSeqRef.current = null;
+                pendingPickMetaRef.current = null;
+                const hadHighlight = localHighlightRef.current !== null;
+                updateLocalHighlight(null);
+                if (hadHighlight) {
+                  sendWs({ type: "set_highlight", highlight: null });
+                }
+                return;
+              }
+              if (pending !== null && pending.epoch !== selectionEpochRef.current) {
+                return;
+              }
+              if (Boolean(msg.stale) || msg.errorCode === "STALE_PICK") {
+                inFlightPickRef.current = false;
+                pendingPickSeqRef.current = null;
+                pendingPickMetaRef.current = null;
                 return;
               }
               inFlightPickRef.current = false;
               pendingPickSeqRef.current = null;
+              pendingPickMetaRef.current = null;
               if (msg.ok && msg.pick?.fullName) {
                 onPickRef.current?.(msg.pick.fullName);
                 const parseBox = (raw: any): [number, number, number, number] | undefined =>
@@ -303,11 +331,16 @@ export const LiveStudioViewport: React.FC<Props> = ({
                   outerModelId: msg.pick.outerModelId ? String(msg.pick.outerModelId) : undefined,
                   outerModelHandle: msg.pick.outerModelHandle ? String(msg.pick.outerModelHandle) : undefined,
                   level: "outer",
-                  frameId: typeof msg.frameId === "number" ? msg.frameId : curMeta?.frameId,
-                  generation: typeof msg.generation === "number" ? msg.generation : curMeta?.generation,
+                  frameId: typeof msg.frameId === "number" ? msg.frameId : (pending?.frameId ?? curMeta.frameId),
+                  generation: typeof msg.generation === "number" ? msg.generation : curMeta.generation,
                 });
-              } else if (!msg.ok && msg.error) {
-                if (msg.error !== "MISS") onToastRef.current(`点选提示：${msg.error}`);
+              } else if (!msg.ok) {
+                const hadHighlight = localHighlightRef.current !== null;
+                updateLocalHighlight(null);
+                if (hadHighlight) {
+                  sendWs({ type: "set_highlight", highlight: null });
+                }
+                if (msg.error && msg.error !== "MISS") onToastRef.current(`点选提示：${msg.error}`);
               }
             } else if (msg.type === "sync_selection_ack") {
               if (!msg.ok && msg.error) onToastRef.current(`同步选择失败：${msg.error}`);
@@ -340,6 +373,8 @@ export const LiveStudioViewport: React.FC<Props> = ({
               }
               bmp.close();
               if (drawn && metaForBlob) {
+                const prevMeta = displayedFrameMetaRef.current;
+                const genChanged = prevMeta !== null && prevMeta.generation !== metaForBlob.generation;
                 renderedFrameSeqRef.current += 1;
                 const drawnMeta: ViewportFrameMeta = {
                   ...metaForBlob,
@@ -349,6 +384,18 @@ export const LiveStudioViewport: React.FC<Props> = ({
                 setDisplayedFrameMeta(drawnMeta);
                 hasFrameRef.current = true;
                 setHasFrame(true);
+                if (genChanged) {
+                  selectionEpochRef.current += 1;
+                  const hadInFlight = inFlightPickRef.current;
+                  inFlightPickRef.current = false;
+                  pendingPickSeqRef.current = null;
+                  pendingPickMetaRef.current = null;
+                  const hadHighlight = localHighlightRef.current !== null;
+                  updateLocalHighlight(null);
+                  if (hadHighlight || hadInFlight) {
+                    sendWs({ type: "set_highlight", highlight: null });
+                  }
+                }
               } else if (drawn) {
                 renderedFrameSeqRef.current += 1;
                 hasFrameRef.current = true;
@@ -369,6 +416,7 @@ export const LiveStudioViewport: React.FC<Props> = ({
         selectionEpochRef.current += 1;
         inFlightPickRef.current = false;
         pendingPickSeqRef.current = null;
+        pendingPickMetaRef.current = null;
         hasFrameRef.current = false;
         setHasFrame(false);
         displayedFrameMetaRef.current = null;
@@ -498,6 +546,14 @@ export const LiveStudioViewport: React.FC<Props> = ({
         pickRequestSeqRef.current += 1;
         const reqSeq = pickRequestSeqRef.current;
         pendingPickSeqRef.current = reqSeq;
+        pendingPickMetaRef.current = {
+          requestSeq: reqSeq,
+          epoch: selectionEpochRef.current,
+          generation: bound.generation,
+          frameId: bound.frameId,
+          renderedFrameSeq: bound.renderedFrameSeq,
+          frameHash: bound.frameHash,
+        };
         inFlightPickRef.current = true;
         sendWs({
           type: "pick",
@@ -559,6 +615,7 @@ export const LiveStudioViewport: React.FC<Props> = ({
         const hadInFlight = inFlightPickRef.current;
         inFlightPickRef.current = false;
         pendingPickSeqRef.current = null;
+        pendingPickMetaRef.current = null;
         const hadHighlight = localHighlightRef.current !== null;
         updateLocalHighlight(null);
         if (hadHighlight || hadInFlight) {
@@ -1081,6 +1138,7 @@ export const LiveStudioViewport: React.FC<Props> = ({
                   selectionEpochRef.current += 1;
                   inFlightPickRef.current = false;
                   pendingPickSeqRef.current = null;
+                  pendingPickMetaRef.current = null;
                   updateLocalHighlight(nextHighlight);
                   sendWs({ type: "set_highlight", highlight: nextHighlight });
                 }}
@@ -1172,6 +1230,7 @@ export const LiveStudioViewport: React.FC<Props> = ({
                 selectionEpochRef.current += 1;
                 inFlightPickRef.current = false;
                 pendingPickSeqRef.current = null;
+                pendingPickMetaRef.current = null;
                 updateLocalHighlight((prev) => {
                   if (!prev) return prev;
                   const next: ViewportCandidateHighlight = {
@@ -1253,6 +1312,7 @@ export const LiveStudioViewport: React.FC<Props> = ({
               const hadInFlight = inFlightPickRef.current;
               inFlightPickRef.current = false;
               pendingPickSeqRef.current = null;
+              pendingPickMetaRef.current = null;
               const hadHighlight = localHighlightRef.current !== null;
               updateLocalHighlight(null);
               if (hadHighlight || hadInFlight) {

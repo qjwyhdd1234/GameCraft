@@ -580,8 +580,16 @@ export interface StudioPlacementPreflight {
 
 export interface VisualComparisonMeta {
   comparable: boolean;
+  validAsVisualProof?: boolean;
   reason?: string;
   comparabilityReason?: string;
+  comparabilityReasons?: string[];
+  beforeEvidenceId?: string;
+  afterEvidenceId?: string;
+  beforeImageUrl?: string | null;
+  afterImageUrl?: string | null;
+  operationId?: string;
+  diffScore?: number | null;
   beforeFrameId?: number | null;
   afterFrameId?: number | null;
   beforeGeneration?: number | null;

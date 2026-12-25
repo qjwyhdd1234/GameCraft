@@ -589,4 +589,78 @@ describe("ChatPane message & receipt separation", () => {
       { scope: "operation", operationId: "op_cmp_1" }
     );
   });
+
+  it("B3-01: consumes delivery.py visualComparison nested fields and blocks mismatched operationId", () => {
+    const nestedMsg: ChatMessage = {
+      id: "m_cmp_nested",
+      session_id: "sess_1",
+      role: "assistant",
+      content: "真实后端对比回执。",
+      tool_events: [],
+      pick_ids: [],
+      created_at: "2026-12-25T00:00:02Z",
+      meta: {
+        operationReceipt: {
+          operationId: "op_real_1",
+          turnId: "run_real_1",
+          projectId: "proj_1",
+          sessionId: "sess_1",
+          status: "committed",
+          mutated: true,
+          undoKind: "runtime",
+          undoToken: "run_real_1",
+          visualComparison: {
+            comparable: true,
+            validAsVisualProof: true,
+            comparabilityReason: "",
+            comparabilityReasons: [],
+            beforeEvidenceId: "ev_1",
+            afterEvidenceId: "ev_2",
+            beforeImageUrl: "/api/evidence/ev_1/image",
+            afterImageUrl: "/api/evidence/ev_2/image",
+            operationId: "op_real_1",
+            diffScore: 0.18,
+          },
+        },
+        workflow: { status: "completed", goalCoverage: "satisfied" },
+      },
+    };
+    const mismatchMsg: ChatMessage = {
+      id: "m_cmp_mismatch",
+      session_id: "sess_1",
+      role: "assistant",
+      content: "旧轮次证据。",
+      tool_events: [],
+      pick_ids: [],
+      created_at: "2026-12-25T00:00:03Z",
+      meta: {
+        operationReceipt: {
+          operationId: "op_real_2",
+          turnId: "run_real_2",
+          projectId: "proj_1",
+          sessionId: "sess_1",
+          status: "committed",
+          mutated: true,
+          undoKind: "runtime",
+          undoToken: "run_real_2",
+          visualComparison: {
+            comparable: true,
+            beforeImageUrl: "/api/evidence/ev_old_1/image",
+            afterImageUrl: "/api/evidence/ev_old_2/image",
+            operationId: "op_other_99",
+          },
+        },
+        workflow: { status: "completed", goalCoverage: "satisfied" },
+      },
+    };
+
+    renderChatPane([nestedMsg, mismatchMsg]);
+
+    const compareCards = screen.getAllByTestId("receipt-visual-compare");
+    expect(compareCards).toHaveLength(1);
+    const imgs = compareCards[0].querySelectorAll("img");
+    expect(imgs[0].getAttribute("src")).toBe("/api/evidence/ev_1/image");
+    expect(imgs[1].getAttribute("src")).toBe("/api/evidence/ev_2/image");
+    expect(screen.getByTestId("receipt-visual-compare-blocked").textContent).toContain("操作编号不一致");
+  });
 });

@@ -274,4 +274,184 @@ describe("Batch 3.1 Frontend Integration (Preflight / Layer Badges / Field Locks
     expect(fetchSpy.mock.calls.length).toBe(callsBefore);
     expect(screen.getByText(/已取消本次创意卡冲突处理/)).toBeTruthy();
   });
+
+  it("E1-01: opens explicit historical versionId read-only without rolling back v2, supports save-as-new and explicit placement", async () => {
+    const onDraftHandled = vi.fn();
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input: any, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/api/workbench/assets/draft_hist/draft")) {
+        return Response.json({
+          ok: true,
+          draft: {
+            draftId: "draft_hist",
+            versionId: "v2",
+            projectId: "proj_b31",
+            name: "Lantern",
+            category: "props",
+            parts: [
+              { name: "Base_v2", shape: "block", pos: [0, 0.5, 0], size: [2, 1, 2], color: "#ffffff" },
+              { name: "Cap_v2", shape: "block", pos: [0, 1.5, 0], size: [1, 1, 1], color: "#fbbf24" },
+            ],
+          },
+        });
+      }
+      if (url.endsWith("/api/workbench/assets/draft_hist/versions/v1")) {
+        return Response.json({
+          ok: true,
+          draftId: "draft_hist",
+          versionId: "v1",
+          currentVersionId: "v2",
+          currentRevision: 2,
+          isHistoricalVersion: true,
+          name: "Lantern",
+          parts: [
+            { name: "Base_v1", shape: "block", pos: [0, 0.5, 0], size: [1, 1, 1], color: "#94a3b8" },
+          ],
+          studioPlacementPreflight: { compatible: true, maxParts: 96, partCount: 1 },
+          version: {
+            versionId: "v1",
+            label: "initial",
+            state: {
+              name: "Lantern",
+              category: "props",
+              parts: [
+                { name: "Base_v1", shape: "block", pos: [0, 0.5, 0], size: [1, 1, 1], color: "#94a3b8" },
+              ],
+            },
+          },
+        });
+      }
+      if (url.endsWith("/api/workbench/assets/draft") && init?.method === "POST") {
+        return Response.json({
+          ok: true,
+          draft: { draftId: "draft_hist_copy", versionId: "v1_copy", name: "Lantern (v1)", parts: [] },
+        });
+      }
+      if (url.endsWith("/api/workbench/flow/promote-to-map") && init?.method === "POST") {
+        return Response.json({ ok: true, placed: true });
+      }
+      return Response.json({ ok: true, assets: [], drafts: [], presets: [], state: { batches: [] } });
+    });
+
+    const { rerender } = render(
+      <CreatorWorkbenchPane
+        tab="workbench"
+        project="proj_b31"
+        session="sess_b31"
+        pick={null}
+        connected={false}
+        live={false}
+        onLive={() => {}}
+        onTabChange={() => {}}
+        agentRef={React.createRef()}
+        onClose={() => {}}
+        draftRequest={{ draftId: "draft_hist", draftVersionId: "v2", projectId: "proj_b31", type: "model_3d", name: "Lantern", status: "ready" }}
+        onDraftHandled={onDraftHandled}
+      />
+    );
+
+    await screen.findByText(/草稿 draft_hist @ v2/);
+    expect(screen.getByTestId("mock-stage").getAttribute("data-count")).toBe("2");
+
+    // Request historical v1 explicitly -> opens read-only historical preview, active stage stays on v2 (2 parts)
+    rerender(
+      <CreatorWorkbenchPane
+        tab="workbench"
+        project="proj_b31"
+        session="sess_b31"
+        pick={null}
+        connected={false}
+        live={false}
+        onLive={() => {}}
+        onTabChange={() => {}}
+        agentRef={React.createRef()}
+        onClose={() => {}}
+        draftRequest={{ draftId: "draft_hist", draftVersionId: "v1", projectId: "proj_b31", type: "model_3d", name: "Lantern", status: "ready" }}
+        onDraftHandled={onDraftHandled}
+      />
+    );
+
+    const panel = await screen.findByTestId("wb-historical-preview-panel");
+    expect(panel.textContent).toContain("v1");
+    expect(panel.textContent).toContain("当前最新：v2");
+    expect(screen.getByTestId("wb-draft-ref").textContent).toContain("draft_hist @ v2");
+    expect(screen.getByTestId("mock-stage").getAttribute("data-count")).toBe("2");
+    expect(onDraftHandled).toHaveBeenLastCalledWith(
+      expect.objectContaining({ draftId: "draft_hist", draftVersionId: "v1" }),
+      expect.objectContaining({ ok: true, draftId: "draft_hist", versionId: "v1", partCount: 1 })
+    );
+
+    // Save as new draft (does not roll back v2)
+    fireEvent.click(screen.getByTestId("wb-history-save-as-new"));
+    await waitFor(() => {
+      const saveCall = fetchSpy.mock.calls.find(
+        ([u, i]) => String(u).endsWith("/api/workbench/assets/draft") && i?.method === "POST"
+      );
+      expect(saveCall).toBeTruthy();
+      const body = JSON.parse(String(saveCall![1]!.body));
+      expect(body.parts).toHaveLength(1);
+      expect(body.parts[0].name).toBe("Base_v1");
+    });
+
+    // Explicit place sends historical draftVersionId v1
+    fireEvent.click(screen.getByTestId("wb-history-confirm-place"));
+    await waitFor(() => {
+      const placeCall = fetchSpy.mock.calls.find(
+        ([u, i]) => String(u).endsWith("/api/workbench/flow/promote-to-map") && i?.method === "POST"
+      );
+      expect(placeCall).toBeTruthy();
+      const body = JSON.parse(String(placeCall![1]!.body));
+      expect(body.draftId).toBe("draft_hist");
+      expect(body.draftVersionId).toBe("v1");
+    });
+    expect(screen.getByTestId("wb-draft-ref").textContent).toContain("draft_hist @ v2");
+  });
+
+  it("E1-01: hard-rejects missing historical versionId and keeps current model", async () => {
+    const onDraftHandled = vi.fn();
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input: any) => {
+      const url = String(input);
+      if (url.endsWith("/api/workbench/assets/draft_hist/draft")) {
+        return Response.json({
+          ok: true,
+          draft: {
+            draftId: "draft_hist",
+            versionId: "v2",
+            projectId: "proj_b31",
+            name: "Lantern",
+            parts: [{ name: "Base_v2", shape: "block", pos: [0, 0.5, 0], size: [2, 1, 2], color: "#fff" }],
+          },
+        });
+      }
+      if (url.endsWith("/api/workbench/assets/draft_hist/versions/missing")) {
+        return Response.json({ ok: false, error: "version_not_found" }, { status: 404 });
+      }
+      return Response.json({ ok: true, assets: [], drafts: [], presets: [], state: { batches: [] } });
+    });
+
+    render(
+      <CreatorWorkbenchPane
+        tab="workbench"
+        project="proj_b31"
+        session="sess_b31"
+        pick={null}
+        connected={false}
+        live={false}
+        onLive={() => {}}
+        onTabChange={() => {}}
+        agentRef={React.createRef()}
+        onClose={() => {}}
+        draftRequest={{ draftId: "draft_hist", draftVersionId: "missing", projectId: "proj_b31", type: "model_3d", name: "Lantern", status: "ready" }}
+        onDraftHandled={onDraftHandled}
+      />
+    );
+
+    await waitFor(() => {
+      expect(onDraftHandled).toHaveBeenCalledWith(
+        expect.objectContaining({ draftId: "draft_hist", draftVersionId: "missing" }),
+        expect.objectContaining({ ok: false, draftId: "draft_hist" })
+      );
+    });
+    expect(screen.queryByTestId("wb-historical-preview-panel")).toBeNull();
+  });
 });

@@ -663,7 +663,22 @@ export default function App() {
         throw new Error("草稿不属于当前工程");
       }
       if (d.draftVersionId && saved.versionId && saved.versionId !== d.draftVersionId) {
-        throw new Error("草稿版本已变化，请从版本记录查看");
+        const histResp = await fetch(
+          `/api/workbench/assets/${encodeURIComponent(draftId)}/versions/${encodeURIComponent(d.draftVersionId)}`,
+          { headers: getAuthHeaders() },
+        );
+        if (!histResp.ok) {
+          throw new Error("未找到指定历史版本，请从版本记录查看");
+        }
+        const hist = await histResp.json();
+        const histParts = Array.isArray(hist?.parts)
+          ? hist.parts
+          : Array.isArray(hist?.version?.state?.parts)
+            ? hist.version.state.parts
+            : [];
+        if (!hist?.ok || histParts.length === 0) {
+          throw new Error("未找到指定历史版本，请从版本记录查看");
+        }
       }
       const resolvedVersionId = d.draftVersionId || saved.versionId;
       const req: TurnDeliverable = {

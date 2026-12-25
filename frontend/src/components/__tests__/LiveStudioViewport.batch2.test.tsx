@@ -502,4 +502,211 @@ describe("LiveStudioViewport Batch 2 / 2.1", () => {
     expect(screen.queryByTestId("local-highlight-bar")).toBeNull();
     expect(screen.queryByTestId("local-highlight-box")).toBeNull();
   });
+
+  it("B2-01 (frame-race): accepts same-generation pick_ack after newer frame/seq/hash renders", async () => {
+    render(
+      <LiveStudioViewport
+        projectId="proj_1"
+        zenMode={false}
+        onToggleZenMode={() => {}}
+        onSnapshotFrozen={() => {}}
+        onSendPrompt={() => {}}
+        onToast={() => {}}
+      />,
+    );
+
+    const ws = MockWebSocket.instances[0];
+    await act(async () => {
+      ws.onmessage?.({
+        data: JSON.stringify({
+          type: "frame_meta",
+          frameId: 7,
+          generation: 2,
+          sourceSequence: 7,
+          frameHash: "hash_7",
+          imageSizePx: [640, 360],
+        }),
+      });
+      ws.onmessage?.({ data: new Blob([new Uint8Array([1, 2, 3])], { type: "image/jpeg" }) });
+      resolveBitmap?.({ width: 640, height: 360, close: vi.fn() });
+      await Promise.resolve();
+    });
+
+    const canvas = document.querySelector("canvas")!;
+    canvas.getBoundingClientRect = () => ({
+      left: 0, top: 0, right: 640, bottom: 360, width: 640, height: 360, x: 0, y: 0, toJSON: () => ({}),
+    });
+    await act(async () => {
+      fireEvent.mouseDown(canvas, { button: 0, clientX: 320, clientY: 180 });
+      fireEvent.mouseUp(canvas, { button: 0, clientX: 320, clientY: 180 });
+    });
+    const pickSent = JSON.parse(ws.sent[ws.sent.length - 1]);
+    expect(pickSent.type).toBe("pick");
+
+    // Same generation frame 8 arrives and renders before frame 7 pick_ack returns (frame-race.patch scenario).
+    await act(async () => {
+      ws.onmessage?.({
+        data: JSON.stringify({
+          type: "frame_meta",
+          frameId: 8,
+          generation: 2,
+          sourceSequence: 8,
+          frameHash: "hash_8",
+          imageSizePx: [640, 360],
+        }),
+      });
+      ws.onmessage?.({ data: new Blob([new Uint8Array([4, 5, 6])], { type: "image/jpeg" }) });
+      resolveBitmap?.({ width: 640, height: 360, close: vi.fn() });
+      await Promise.resolve();
+    });
+
+    await act(async () => {
+      ws.onmessage?.({
+        data: JSON.stringify({
+          type: "pick_ack",
+          ok: true,
+          requestSeq: pickSent.requestSeq,
+          selectionSynced: false,
+          frameId: 7,
+          renderedFrameSeq: 1,
+          frameHash: "hash_7",
+          generation: 2,
+          pick: {
+            pickId: "pick_2_race",
+            name: "雨夜松树_10",
+            fullName: "Workspace.Forest.雨夜松树_10",
+            outerModel: "Workspace.Forest",
+            outerBox: { u1: 0.2, v1: 0.25, u2: 0.45, v2: 0.65 },
+            box: { u1: 0.2, v1: 0.25, u2: 0.45, v2: 0.65 },
+          },
+        }),
+      });
+    });
+
+    expect(screen.getByTestId("local-highlight-bar")).toBeTruthy();
+    expect(screen.getByTestId("local-highlight-box")).toBeTruthy();
+    expect(screen.getByTestId("local-highlight-box").style.left).toBe("20%");
+    expect(screen.getByTestId("local-highlight-target").textContent).toContain("Workspace.Forest");
+  });
+
+  it("B2-01: rapid multi-click keeps only latest requestSeq, cross-generation clears, and server reject clears", async () => {
+    render(
+      <LiveStudioViewport
+        projectId="proj_1"
+        zenMode={false}
+        onToggleZenMode={() => {}}
+        onSnapshotFrozen={() => {}}
+        onSendPrompt={() => {}}
+        onToast={() => {}}
+      />,
+    );
+
+    const ws = MockWebSocket.instances[0];
+    await act(async () => {
+      ws.onmessage?.({
+        data: JSON.stringify({ type: "frame_meta", frameId: 20, generation: 5, sourceSequence: 20, imageSizePx: [640, 360] }),
+      });
+      ws.onmessage?.({ data: new Blob([new Uint8Array([1])], { type: "image/jpeg" }) });
+      resolveBitmap?.({ width: 640, height: 360, close: vi.fn() });
+      await Promise.resolve();
+    });
+
+    const canvas = document.querySelector("canvas")!;
+    canvas.getBoundingClientRect = () => ({
+      left: 0, top: 0, right: 640, bottom: 360, width: 640, height: 360, x: 0, y: 0, toJSON: () => ({}),
+    });
+
+    // Rapid click #1 then click #2
+    await act(async () => {
+      fireEvent.mouseDown(canvas, { button: 0, clientX: 100, clientY: 180 });
+      fireEvent.mouseUp(canvas, { button: 0, clientX: 100, clientY: 180 });
+    });
+    const pick1 = JSON.parse(ws.sent[ws.sent.length - 1]);
+
+    await act(async () => {
+      fireEvent.mouseDown(canvas, { button: 0, clientX: 400, clientY: 180 });
+      fireEvent.mouseUp(canvas, { button: 0, clientX: 400, clientY: 180 });
+    });
+    const pick2 = JSON.parse(ws.sent[ws.sent.length - 1]);
+    expect(pick2.requestSeq).toBeGreaterThan(pick1.requestSeq);
+
+    // Late ack for click #1 MUST be ignored without cancelling click #2
+    await act(async () => {
+      ws.onmessage?.({
+        data: JSON.stringify({
+          type: "pick_ack",
+          ok: true,
+          requestSeq: pick1.requestSeq,
+          frameId: 20,
+          generation: 5,
+          pick: { name: "First", fullName: "Workspace.First", box: { u1: 0.1, v1: 0.1, u2: 0.2, v2: 0.2 } },
+        }),
+      });
+    });
+    expect(screen.queryByTestId("local-highlight-bar")).toBeNull();
+
+    // Ack for click #2 wins
+    await act(async () => {
+      ws.onmessage?.({
+        data: JSON.stringify({
+          type: "pick_ack",
+          ok: true,
+          requestSeq: pick2.requestSeq,
+          frameId: 20,
+          generation: 5,
+          pick: { name: "Second", fullName: "Workspace.Second", box: { u1: 0.5, v1: 0.2, u2: 0.7, v2: 0.6 } },
+        }),
+      });
+    });
+    expect(screen.getByTestId("local-highlight-target").textContent).toContain("Workspace.Second");
+
+    // Server rejection on a new click clears existing highlight
+    await act(async () => {
+      fireEvent.mouseDown(canvas, { button: 0, clientX: 500, clientY: 180 });
+      fireEvent.mouseUp(canvas, { button: 0, clientX: 500, clientY: 180 });
+    });
+    const pick3 = JSON.parse(ws.sent[ws.sent.length - 1]);
+    await act(async () => {
+      ws.onmessage?.({
+        data: JSON.stringify({
+          type: "pick_ack",
+          ok: false,
+          requestSeq: pick3.requestSeq,
+          frameId: 20,
+          generation: 5,
+          error: "TARGET_LOST",
+        }),
+      });
+    });
+    expect(screen.queryByTestId("local-highlight-bar")).toBeNull();
+    expect(JSON.parse(ws.sent[ws.sent.length - 1])).toEqual({ type: "set_highlight", highlight: null });
+
+    // Start click #4 in generation 5, then generation 6 frame arrives -> cancels click #4 & ignores late gen-5 ack
+    await act(async () => {
+      fireEvent.mouseDown(canvas, { button: 0, clientX: 300, clientY: 180 });
+      fireEvent.mouseUp(canvas, { button: 0, clientX: 300, clientY: 180 });
+    });
+    const pick4 = JSON.parse(ws.sent[ws.sent.length - 1]);
+    await act(async () => {
+      ws.onmessage?.({
+        data: JSON.stringify({ type: "frame_meta", frameId: 1, generation: 6, sourceSequence: 1, imageSizePx: [640, 360] }),
+      });
+      ws.onmessage?.({ data: new Blob([new Uint8Array([2])], { type: "image/jpeg" }) });
+      resolveBitmap?.({ width: 640, height: 360, close: vi.fn() });
+      await Promise.resolve();
+    });
+    await act(async () => {
+      ws.onmessage?.({
+        data: JSON.stringify({
+          type: "pick_ack",
+          ok: true,
+          requestSeq: pick4.requestSeq,
+          frameId: 20,
+          generation: 5,
+          pick: { name: "CrossGen", fullName: "Workspace.CrossGen", box: { u1: 0.2, v1: 0.2, u2: 0.4, v2: 0.4 } },
+        }),
+      });
+    });
+    expect(screen.queryByTestId("local-highlight-bar")).toBeNull();
+  });
 });

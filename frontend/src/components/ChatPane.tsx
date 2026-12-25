@@ -2642,74 +2642,89 @@ export const ChatPane: React.FC<Props> = ({
                         {systemError || reasonText}
                       </div>
                     )}
-                    {receipt?.visualComparison && (
-                      receipt.visualComparison.comparable === true &&
-                      receipt.beforeImageUrl &&
-                      receipt.afterImageUrl ? (
-                        <div
-                          data-testid="receipt-visual-compare"
-                          style={{
-                            display: "grid",
-                            gap: 6,
-                            padding: "6px 8px",
-                            borderRadius: 8,
-                            border: "1px solid rgba(56, 189, 248, 0.28)",
-                            background: "rgba(15, 23, 42, 0.45)",
-                          }}
-                        >
-                          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6, fontSize: 11 }}>
-                            <span style={{ color: "#7dd3fc", fontWeight: 600 }}>视觉前后对比（同机位可比）</span>
-                          </div>
-                          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6 }}>
-                            <img src={receipt.beforeImageUrl} alt="修改前" style={{ width: "100%", borderRadius: 6, objectFit: "cover", maxHeight: 120 }} />
-                            <img src={receipt.afterImageUrl} alt="修改后" style={{ width: "100%", borderRadius: 6, objectFit: "cover", maxHeight: 120 }} />
-                          </div>
-                          <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                            <button
-                              type="button"
-                              className="btn btn-ghost btn-sm"
-                              data-testid="receipt-compare-accept"
-                              onClick={() => onToast("已接受本次视觉修改")}
-                            >
-                              接受
-                            </button>
-                            <button
-                              type="button"
-                              className="btn btn-ghost btn-sm"
-                              data-testid="receipt-compare-continue"
-                              onClick={() => onSend(`继续基于操作 ${receipt.operationId} 优化视觉效果`)}
-                            >
-                              继续
-                            </button>
-                            {canShowUndo && (
+                    {receipt?.visualComparison && (() => {
+                      const vc = receipt.visualComparison;
+                      const vcBeforeUrl = receipt.beforeImageUrl || vc.beforeImageUrl || null;
+                      const vcAfterUrl = receipt.afterImageUrl || vc.afterImageUrl || null;
+                      const vcOpMatches = !vc.operationId || !receipt.operationId || vc.operationId === receipt.operationId;
+                      const vcOpId = vc.operationId || receipt.operationId;
+                      const vcReason =
+                        vc.reason ||
+                        vc.comparabilityReason ||
+                        (Array.isArray(vc.comparabilityReasons) && vc.comparabilityReasons.length > 0
+                          ? vc.comparabilityReasons.join("；")
+                          : "");
+                      if (vc.comparable === true && vcOpMatches && vcBeforeUrl && vcAfterUrl) {
+                        return (
+                          <div
+                            data-testid="receipt-visual-compare"
+                            style={{
+                              display: "grid",
+                              gap: 6,
+                              padding: "6px 8px",
+                              borderRadius: 8,
+                              border: "1px solid rgba(56, 189, 248, 0.28)",
+                              background: "rgba(15, 23, 42, 0.45)",
+                            }}
+                          >
+                            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6, fontSize: 11 }}>
+                              <span style={{ color: "#7dd3fc", fontWeight: 600 }}>视觉前后对比（同机位可比）</span>
+                            </div>
+                            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6 }}>
+                              <img src={vcBeforeUrl} alt="修改前" style={{ width: "100%", borderRadius: 6, objectFit: "cover", maxHeight: 120 }} />
+                              <img src={vcAfterUrl} alt="修改后" style={{ width: "100%", borderRadius: 6, objectFit: "cover", maxHeight: 120 }} />
+                            </div>
+                            <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
                               <button
                                 type="button"
                                 className="btn btn-ghost btn-sm"
-                                data-testid="receipt-compare-undo"
-                                onClick={() => onUndoLatestIntent?.(receipt, { scope: "operation", operationId: receipt.operationId })}
+                                data-testid="receipt-compare-accept"
+                                onClick={() => onToast("已接受本次视觉修改")}
                               >
-                                撤回此操作
+                                接受
                               </button>
-                            )}
+                              <button
+                                type="button"
+                                className="btn btn-ghost btn-sm"
+                                data-testid="receipt-compare-continue"
+                                onClick={() => onSend(`继续基于操作 ${vcOpId} 优化视觉效果`)}
+                              >
+                                继续
+                              </button>
+                              {canShowUndo && (
+                                <button
+                                  type="button"
+                                  className="btn btn-ghost btn-sm"
+                                  data-testid="receipt-compare-undo"
+                                  onClick={() => onUndoLatestIntent?.(receipt, { scope: "operation", operationId: vcOpId })}
+                                >
+                                  撤回此操作
+                                </button>
+                              )}
+                            </div>
                           </div>
-                        </div>
-                      ) : receipt.visualComparison.comparable === false ? (
-                        <div
-                          role="status"
-                          data-testid="receipt-visual-compare-blocked"
-                          style={{
-                            padding: "5px 8px",
-                            borderRadius: 6,
-                            border: "1px solid rgba(245, 158, 11, 0.35)",
-                            background: "rgba(245, 158, 11, 0.08)",
-                            color: "#fde68a",
-                            fontSize: 11,
-                          }}
-                        >
-                          前后画面不可直接对比：{receipt.visualComparison.reason || receipt.visualComparison.comparabilityReason || "机位、代次或帧时序不一致"}
-                        </div>
-                      ) : null
-                    )}
+                        );
+                      }
+                      if (vc.comparable === false || !vcOpMatches) {
+                        return (
+                          <div
+                            role="status"
+                            data-testid="receipt-visual-compare-blocked"
+                            style={{
+                              padding: "5px 8px",
+                              borderRadius: 6,
+                              border: "1px solid rgba(245, 158, 11, 0.35)",
+                              background: "rgba(245, 158, 11, 0.08)",
+                              color: "#fde68a",
+                              fontSize: 11,
+                            }}
+                          >
+                            前后画面不可直接对比：{!vcOpMatches ? "视觉对比证据与当前操作编号不一致" : (vcReason || "机位、代次或帧时序不一致")}
+                          </div>
+                        );
+                      }
+                      return null;
+                    })()}
                     {(canShowUndo || isWaitingApproval || showSavedRecoveryInReceipt) && (
                       <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", paddingTop: 2 }}>
                         {showSavedRecoveryInReceipt && savedDraftDeliv && (

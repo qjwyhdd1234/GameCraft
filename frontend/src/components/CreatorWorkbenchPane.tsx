@@ -405,6 +405,21 @@ export const CreatorWorkbenchPane: React.FC<{
   const [spatialAudit, setSpatialAudit] = useState<any>(null);
   const [selectedModelSubcat, setSelectedModelSubcat] = useState<string>("props");
   const [assetAudit, setAssetAudit] = useState<any>(null);
+  const [historicalPreview, setHistoricalPreview] = useState<{
+    draftId: string;
+    versionId: string;
+    currentVersionId: string;
+    versionNumber?: number;
+    label?: string;
+    savedAt?: string;
+    name: string;
+    category?: string;
+    parts: StagePart[];
+    scaleXYZ?: [number, number, number];
+    tintHex?: string;
+    vfxSockets?: StageSocket[];
+    studioPlacementPreflight?: any;
+  } | null>(null);
   const editingRevisionRef = useRef(0);
   const [editingCtx, setEditingCtx] = useState<EditingContext>({
     projectId: project,
@@ -1111,12 +1126,18 @@ export const CreatorWorkbenchPane: React.FC<{
         (draftRequest.sessionId && draftRequest.sessionId !== session)) return;
     const request = draftRequest;
     const draftId = draftRequest.draftId;
+    const requestedVersionId = draftRequest.draftVersionId ? String(draftRequest.draftVersionId).trim() : "";
+    const isExplicitHistoryOfActiveDraft =
+      Boolean(requestedVersionId) &&
+      draftId === editingCtxRef.current.activeDraftId &&
+      Boolean(editingCtxRef.current.draftVersionId) &&
+      requestedVersionId !== editingCtxRef.current.draftVersionId;
     const rev = editingRevisionRef.current;
     const before = stagePartsRef.current;
     const blocked = () => stageDirtyRef.current || actionInFlightRef.current.size > 0 ||
       editingRevisionRef.current !== rev || stagePartsRef.current !== before;
     const keep = "已保留当前编辑。请先保存修改或等待操作结束，再从聊天卡片打开新草稿。";
-    if (blocked() || loadingModel || persistingDraft) {
+    if (!isExplicitHistoryOfActiveDraft && (blocked() || loadingModel || persistingDraft)) {
       setStatusMsg(keep);
       onDraftHandled?.(request, { ok: false, draftId, errorCode: "blocked_busy_or_dirty", error: keep });
       return;
@@ -1127,17 +1148,57 @@ export const CreatorWorkbenchPane: React.FC<{
     setStatusMsg("正在读取建模草稿…");
     void apiJson(`/api/workbench/assets/${encodeURIComponent(draftId)}/draft`).then(async ({ draft: d }) => {
       if (cancelled) return;
-      if (blocked()) {
-        handledResult = { ok: false, draftId, errorCode: "blocked_busy_or_dirty", error: keep };
-        setStatusMsg(keep);
-        return;
-      }
       if (!d || d.draftId !== draftId || !Array.isArray(d.parts) || !d.parts.length)
         throw Error("草稿内容缺失，已保留当前模型。");
       if (request.projectId && d.projectId && d.projectId !== request.projectId)
         throw Error("草稿不属于当前工程，已保留当前模型。");
-      if (request.draftVersionId && d.versionId !== request.draftVersionId)
-        throw Error("草稿已有新版本，已保留当前模型。请从版本记录查看。");
+      if (requestedVersionId && d.versionId !== requestedVersionId) {
+        const hist = await apiJson(
+          `/api/workbench/assets/${encodeURIComponent(draftId)}/versions/${encodeURIComponent(requestedVersionId)}`
+        );
+        if (cancelled) return;
+        const histParts: StagePart[] = Array.isArray(hist?.parts)
+          ? hist.parts
+          : Array.isArray(hist?.version?.state?.parts)
+            ? hist.version.state.parts
+            : [];
+        if (!hist?.ok || !histParts.length) {
+          throw Error("草稿已有新版本且未找到指定历史版本，已保留当前模型。");
+        }
+        const histState = (hist.version && typeof hist.version.state === "object" && hist.version.state) || {};
+        const resolvedName = String(hist.name || histState.name || d.name || draftId);
+        const resolvedVersionId = String(hist.versionId || requestedVersionId);
+        setHistoricalPreview({
+          draftId,
+          versionId: resolvedVersionId,
+          currentVersionId: String(hist.currentVersionId || d.versionId || ""),
+          versionNumber: typeof hist.versionNumber === "number" ? hist.versionNumber : undefined,
+          label: typeof hist.label === "string" ? hist.label : undefined,
+          savedAt: typeof hist.savedAt === "string" ? hist.savedAt : undefined,
+          name: resolvedName,
+          category: String(histState.category || d.category || "props"),
+          parts: histParts,
+          scaleXYZ: Array.isArray(histState.scaleXYZ) && histState.scaleXYZ.length === 3 ? histState.scaleXYZ : (d.scaleXYZ || [1, 1, 1]),
+          tintHex: String(histState.tintHex || ""),
+          vfxSockets: Array.isArray(histState.vfxSockets) ? histState.vfxSockets : [],
+          studioPlacementPreflight: hist.studioPlacementPreflight,
+        });
+        handledResult = {
+          ok: true,
+          draftId,
+          versionId: resolvedVersionId,
+          name: resolvedName,
+          partCount: histParts.length,
+        };
+        setStatusMsg(`已打开历史版本 ${resolvedVersionId}（只读预览），当前最新 ${d.versionId} 未被覆盖。`);
+        return;
+      }
+      if (blocked() || loadingModel || persistingDraft) {
+        handledResult = { ok: false, draftId, errorCode: "blocked_busy_or_dirty", error: keep };
+        setStatusMsg(keep);
+        return;
+      }
+      setHistoricalPreview(null);
       const tree = d.proceduralType === "tree";
       const legacy = tree || Boolean(d.propPresetId);
       const base = d.baseParts || d.parts;
@@ -2093,6 +2154,102 @@ export const CreatorWorkbenchPane: React.FC<{
       )}
       {agentJob ? <div role="status" className="gc-notice gc-wb-status"><progress aria-label="制作中" /> {agentJob.stage} · {agentJob.title}</div>
         : (modelProgress || statusMsg) && <div role="status" className="gc-notice gc-wb-status">{modelProgress || statusMsg}</div>}
+      {historicalPreview && tab === "workbench" && (
+        <div
+          role="region"
+          aria-label="历史版本只读预览"
+          data-testid="wb-historical-preview-panel"
+          style={{
+            fontSize: 12,
+            padding: "8px 12px",
+            margin: "4px 12px",
+            borderRadius: 8,
+            border: "1px solid rgba(56, 189, 248, 0.45)",
+            background: "rgba(15, 23, 42, 0.65)",
+            display: "grid",
+            gap: 6,
+          }}
+        >
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+            <strong style={{ color: "#7dd3fc" }}>
+              历史版本只读预览 · {historicalPreview.name} @ {historicalPreview.versionId}
+              {historicalPreview.label ? `（${historicalPreview.label}）` : ""}
+            </strong>
+            <span style={{ opacity: 0.85, fontSize: 11 }}>
+              当前最新：{historicalPreview.currentVersionId || "未知"} · {historicalPreview.parts.length} 个部件
+            </span>
+          </div>
+          <div style={{ opacity: 0.82, fontSize: 11 }}>
+            只读预览与当前编辑态分离，不会覆盖或回滚当前版本及未保存手改。
+          </div>
+          {historicalPreview.studioPlacementPreflight?.compatible === false && (
+            <div style={{ color: "#fde68a", fontSize: 11 }} data-testid="wb-history-preflight-warning">
+              入场预检提示：{historicalPreview.studioPlacementPreflight.reason || "该历史版本暂不满足直接入场 Studio 条件"}
+            </div>
+          )}
+          <div className="gc-row" style={{ gap: 6, flexWrap: "wrap" }}>
+            <button
+              type="button"
+              className="btn btn-primary sm"
+              data-testid="wb-history-save-as-new"
+              disabled={isActionBusy("history-save-as-new")}
+              onClick={() => void runLockedAction("history-save-as-new", async () => {
+                const dims = computePartsDimensions(historicalPreview.parts, historicalPreview.scaleXYZ || [1, 1, 1]);
+                const res = await runAction("基于历史版本另存为新草稿", () =>
+                  apiJson("/api/workbench/assets/draft", {
+                    method: "POST",
+                    body: JSON.stringify({
+                      name: `${historicalPreview.name} (${historicalPreview.versionId})`,
+                      category: historicalPreview.category || selectedModelSubcat || "props",
+                      dimensions: dims,
+                      scaleXYZ: historicalPreview.scaleXYZ || [1, 1, 1],
+                      tintHex: historicalPreview.tintHex || "",
+                      parts: historicalPreview.parts,
+                      vfxSockets: historicalPreview.vfxSockets || [],
+                      tags: ["from_history", historicalPreview.draftId, historicalPreview.versionId],
+                    }),
+                  })
+                );
+                if (res?.ok && res.draft?.draftId) {
+                  setDrafts((prev) => [...prev.filter((item: any) => item.draftId !== res.draft.draftId), res.draft]);
+                  setStatusMsg(`已基于 ${historicalPreview.versionId} 另存为新草稿 ${res.draft.draftId}（当前版本未改动）`);
+                }
+              })}
+            >
+              另存为新版本
+            </button>
+            <button
+              type="button"
+              className="btn btn-ghost sm"
+              data-testid="wb-history-confirm-place"
+              disabled={historicalPreview.studioPlacementPreflight?.compatible === false || isActionBusy("history-confirm-place")}
+              onClick={() => void runLockedAction("history-confirm-place", async () => {
+                await runAction("确认将历史版本放入 Studio", () =>
+                  apiJson("/api/workbench/flow/promote-to-map", {
+                    method: "POST",
+                    body: JSON.stringify({
+                      draftId: historicalPreview.draftId,
+                      draftVersionId: historicalPreview.versionId,
+                      mode: "place",
+                      position: [0, 0, 0],
+                    }),
+                  })
+                );
+              })}
+            >
+              确认放入 Studio
+            </button>
+            <button
+              type="button"
+              className="btn btn-ghost sm"
+              data-testid="wb-history-close"
+              onClick={() => setHistoricalPreview(null)}
+            >
+              关闭预览
+            </button>
+          </div>
+        </div>
+      )}
       {undoDraft?.revision === draftRevision && <button className="btn btn-ghost sm" onClick={() => {
         undoDraft.restore(); setUndoDraft(undefined); setStatusMsg("已撤销上一步预览修改");
       }}>撤销 Agent 预览修改</button>}
