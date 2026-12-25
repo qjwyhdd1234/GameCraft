@@ -109,14 +109,29 @@ async def _exec_map_editor(action: str, payload: dict[str, Any], data_dir: Path,
     if action == "undo":
         return await me.undo_last_batch(bridge, payload.get("batchId"), skip_conflicts=bool(payload.get("skipConflicts", False)))
     if action == "undo_batch_item":
+        force_val = payload.get("force", False)
+        if "force" in payload and not isinstance(force_val, bool):
+            return {
+                "ok": False,
+                "undoDomain": "objects",
+                "status": "invalid_force_type",
+                "error": "force 必须为严格布尔值",
+            }
+        pid_arg = str(payload.get("projectId") or payload.get("project_id") or "").strip() or None
         return await me.undo_batch_item(
             bridge,
             str(payload.get("objectId") or payload.get("object_id") or ""),
             batch_id=payload.get("batchId") or payload.get("batch_id"),
-            force=bool(payload.get("force", False)),
+            force=bool(force_val),
+            project_id=pid_arg,
         )
     if action == "undo_atmosphere":
-        return await me.undo_atmosphere_op(bridge, payload.get("opId") or payload.get("op_id"))
+        pid_arg = str(payload.get("projectId") or payload.get("project_id") or "").strip() or None
+        return await me.undo_atmosphere_op(
+            bridge,
+            payload.get("opId") or payload.get("op_id"),
+            project_id=pid_arg,
+        )
     if action == "catalog":
         return {k: v for k, v in me.get_catalog().items() if k != "atmospherePresets"}
     if action == "sculpt_terrain":

@@ -64,19 +64,38 @@ class TestBatch32Reachability(unittest.TestCase):
                 client = TestClient(app)
 
                 # 1. C2/C3: MapEditorEngine.undo_batch_item & undo_atmosphere_op (HTTP + tool)
+                active_pid = str(cfg.load().get("activeProjectId") or "")
                 me = workbench_service(MapEditorEngine, data_dir)
                 me.undo_batch_item = AsyncMock(return_value={"ok": True, "undoDomain": "objects", "objectId": "obj_1", "status": "undone"})
                 me.undo_atmosphere_op = AsyncMock(return_value={"ok": True, "undoDomain": "atmosphere", "opId": "atm_1", "status": "undone"})
 
+                # Strict boolean check on force (HTTP + tool)
+                r_bad_force = client.post("/api/map-editor/undo-batch-item", json={"objectId": "obj_1", "batchId": "b_1", "force": "false"})
+                self.assertEqual(r_bad_force.status_code, 400, r_bad_force.text)
+                self.assertEqual(r_bad_force.json()["status"], "invalid_force_type")
+                me.undo_batch_item.assert_not_awaited()
+
+                t_bad_force = asyncio.run(execute_creator_workbench_tool(
+                    "map_editor_action",
+                    {"action": "undo_batch_item", "payload": {"objectId": "obj_2", "batchId": "b_2", "force": "false"}},
+                    data_dir=data_dir,
+                    studio_bridge=fake_bridge,
+                ))
+                self.assertFalse(t_bad_force["ok"])
+                self.assertEqual(t_bad_force["status"], "invalid_force_type")
+                me.undo_batch_item.assert_not_awaited()
+
                 r_item = client.post("/api/map-editor/undo-batch-item", json={"objectId": "obj_1", "batchId": "b_1"})
                 self.assertEqual(r_item.status_code, 200, r_item.text)
                 self.assertEqual(r_item.json()["objectId"], "obj_1")
-                me.undo_batch_item.assert_awaited_once_with(fake_bridge, "obj_1", batch_id="b_1", force=False)
+                me.undo_batch_item.assert_awaited_once_with(
+                    fake_bridge, "obj_1", batch_id="b_1", force=False, project_id=active_pid
+                )
 
                 r_atmo = client.post("/api/map-editor/atmosphere/undo", json={"opId": "atm_1"})
                 self.assertEqual(r_atmo.status_code, 200, r_atmo.text)
                 self.assertEqual(r_atmo.json()["opId"], "atm_1")
-                me.undo_atmosphere_op.assert_awaited_once_with(fake_bridge, "atm_1")
+                me.undo_atmosphere_op.assert_awaited_once_with(fake_bridge, "atm_1", project_id=active_pid)
 
                 me.undo_batch_item.reset_mock()
                 me.undo_atmosphere_op.reset_mock()
@@ -87,7 +106,9 @@ class TestBatch32Reachability(unittest.TestCase):
                     studio_bridge=fake_bridge,
                 ))
                 self.assertTrue(t_item["ok"])
-                me.undo_batch_item.assert_awaited_once_with(fake_bridge, "obj_2", batch_id="b_2", force=True)
+                me.undo_batch_item.assert_awaited_once_with(
+                    fake_bridge, "obj_2", batch_id="b_2", force=True, project_id=None
+                )
 
                 t_atmo = asyncio.run(execute_creator_workbench_tool(
                     "map_editor_action",
@@ -96,7 +117,7 @@ class TestBatch32Reachability(unittest.TestCase):
                     studio_bridge=fake_bridge,
                 ))
                 self.assertTrue(t_atmo["ok"])
-                me.undo_atmosphere_op.assert_awaited_once_with(fake_bridge, "atm_2")
+                me.undo_atmosphere_op.assert_awaited_once_with(fake_bridge, "atm_2", project_id=None)
 
                 # 2. W04: PlaytestTuningManager.create_isolated_copy (HTTP + tool)
                 pm = workbench_service(PlaytestTuningManager, data_dir)
@@ -231,6 +252,140 @@ class TestBatch32Reachability(unittest.TestCase):
                 self.assertEqual(r_disc.status_code, 200, r_disc.text)
                 self.assertGreater(r_disc.json()["generation"], vs_off["generation"])
                 self.assertEqual(r_disc.json()["status"]["studioId"], "")
+
+                workbench_service.cache_clear()
+
+    def test_audit32_http_guards_filtering_evidence_and_promote(self):
+        from gas.agent.runtime import evidence
+        from gas.engines.map_editor import scatter_request
+        import test_batch31_map_scene_c1c3 as maps
+        import test_batch31_vision_b1b3 as vision
+
+        with tempfile.TemporaryDirectory() as td:
+            root, data_dir, cfg, db, _ = self._make_app(td)
+            b = maps._MapFakeBridge()
+            pid = str(cfg.load().get("activeProjectId") or "")
+            sess = db.create_session(pid, "ev-sess")
+            sid = sess["id"]
+
+            with (
+                patch("gas.config.APP_DATA_DIR", data_dir),
+                patch.object(app_mod, "StudioBridge", return_value=b),
+                patch.object(app_mod, "APP_DATA_DIR", data_dir, create=True),
+            ):
+                app = app_mod.create_app(config_store=cfg, db=db, frontend_dist=root / "no_dist")
+                client = TestClient(app)
+                me = workbench_service(MapEditorEngine, data_dir)
+
+                # HTTP_manual_text + HTTP_other_project with real MapEditorEngine
+                async def _scatter(proj_id: str):
+                    pre = await scatter_request(
+                        me,
+                        {"projectId": proj_id, "region": [10, -20, 40, 20], "assetIds": ["camp_pine_tree"], "maxItems": 3, "density": 0.03, "minSpacing": 6, "seed": 7},
+                        apply=False,
+                        bridge=b,
+                    )
+                    self.assertTrue(pre["ok"], pre)
+                    applied = await scatter_request(
+                        me,
+                        {"projectId": proj_id, "planId": pre["planId"], "previewDigest": pre["previewDigest"]},
+                        apply=True,
+                        bridge=b,
+                    )
+                    self.assertTrue(applied["ok"], applied)
+                    return applied["batchId"], [o["objectId"] for o in applied["objects"]]
+
+                bid_own, ids_own = asyncio.run(_scatter(pid))
+                b.objects[ids_own[0]]["pos"] = [99.0, 0.0, 99.0]
+                r_txt = client.post(
+                    "/api/map-editor/undo-batch-item",
+                    json={"batchId": bid_own, "objectId": ids_own[0], "force": "false"},
+                )
+                self.assertEqual(r_txt.status_code, 400, r_txt.text)
+                self.assertIn(ids_own[0], b.objects)
+
+                bid_other, ids_other = asyncio.run(_scatter("different_project"))
+                r_other = client.post(
+                    "/api/map-editor/undo-batch-item",
+                    json={"batchId": bid_other, "objectId": ids_other[1]},
+                )
+                self.assertFalse(r_other.json().get("ok"), r_other.text)
+                self.assertIn(ids_other[1], b.objects)
+
+                # HTTP_atmo_old with real MapEditorEngine
+                old_op = ""
+                for preset in ("outdoor_daylight", "rainy_night", "golden_hour"):
+                    rr = asyncio.run(me.apply_atmosphere_preset(b, preset))
+                    if preset == "rainy_night":
+                        old_op = rr["opId"]
+                writes_before = b.write_count
+                r_atmo_old = client.post("/api/map-editor/atmosphere/undo", json={"opId": old_op})
+                self.assertFalse(r_atmo_old.json().get("ok"), r_atmo_old.text)
+                self.assertEqual(b.write_count, writes_before)
+
+                # E1_filtered: project-scoped draft listing
+                aw = workbench_service(AssetWorkbenchManager, data_dir)
+                part = {"name": "Base", "shape": "block", "pos": [0, 1, 0], "size": [1, 2, 1], "color": "#445566"}
+                aw.create_asset_draft(name="OtherProjDraft", dimensions=[2, 2, 2], parts=[part], project_id="other")
+                own = aw.create_asset_draft(name="OwnBrazier", dimensions=[2, 2, 2], parts=[part], project_id=pid)
+                did, vid = own["draftId"], own["versionId"]
+                lst = client.get("/api/workbench/assets", params={"project_id": pid}).json()["drafts"]
+                self.assertFalse(any(d.get("projectId") == "other" for d in lst), lst)
+                self.assertTrue(any(d.get("draftId") == did for d in lst), lst)
+
+                # W03_desktop_route: promote historical version v1 without mutating v2
+                put_res = client.put(
+                    f"/api/workbench/assets/{did}/manual-overlay",
+                    json={"overlay": {"overrides": {"Base": {"color": "#16A34A"}}}},
+                )
+                self.assertEqual(put_res.status_code, 200, put_res.text)
+                v2_id = aw.get_draft(did)["versionId"]
+                self.assertNotEqual(v2_id, vid)
+                r_prom = client.post(
+                    "/api/workbench/flow/promote-to-map",
+                    json={"draftId": did, "draftVersionId": vid, "mode": "place", "position": [0, 0, 0]},
+                )
+                self.assertEqual(r_prom.status_code, 200, r_prom.text)
+                self.assertTrue(r_prom.json().get("ok"), r_prom.text)
+                self.assertNotEqual(r_prom.json().get("error"), "stale_draft_version")
+                self.assertEqual(aw.get_draft(did)["versionId"], v2_id)
+
+                # P1-04: protected evidence image route (200 exact PNG bytes, 403 cross-session/project)
+                png_bytes = vision._make_png(16, 16, (10, 120, 220))
+                ev = evidence.save_screenshot_evidence(
+                    data_dir,
+                    pid,
+                    sid,
+                    "run_ev_1",
+                    png_bytes,
+                    studio_id=b.studio_id,
+                    scene_identity_key="sc1",
+                    generation=1,
+                    frame_id=5,
+                    source_sequence=5,
+                    camera=vision._cam(pos=[0.0, 10.0, 20.0]),
+                    captured_at=1700000000.0,
+                )
+                ev_id = ev["evidenceId"]
+                r_img = client.get(
+                    f"/api/agent/runtime/evidence/{ev_id}/image",
+                    params={"project_id": pid, "session_id": sid},
+                )
+                self.assertEqual(r_img.status_code, 200, r_img.text)
+                self.assertEqual(r_img.content, png_bytes)
+                self.assertEqual(r_img.headers.get("content-type"), "image/png")
+
+                r_img_bad_sess = client.get(
+                    f"/api/agent/runtime/evidence/{ev_id}/image",
+                    params={"project_id": pid, "session_id": "wrong_session"},
+                )
+                self.assertEqual(r_img_bad_sess.status_code, 403, r_img_bad_sess.text)
+
+                r_img_bad_proj = client.get(
+                    f"/api/agent/runtime/evidence/{ev_id}/image",
+                    params={"project_id": "wrong_project", "session_id": sid},
+                )
+                self.assertEqual(r_img_bad_proj.status_code, 403, r_img_bad_proj.text)
 
                 workbench_service.cache_clear()
 

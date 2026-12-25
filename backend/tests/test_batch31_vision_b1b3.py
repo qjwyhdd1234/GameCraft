@@ -982,7 +982,7 @@ class TestB3ComparisonComparability(unittest.TestCase):
             self.assertIsNotNone(vc_ok["beforeCameraHash"])
             self.assertEqual(vc_ok["beforeCameraHash"], vc_ok["afterCameraHash"])
 
-            # Drifted camera -> comparable=False, no fabricated image URLs
+            # Drifted camera -> comparable=False, authorized image URLs still point to protected API route
             vc_bad = evidence.build_visual_comparison_receipt(
                 ctx,
                 before_id=ev1["evidenceId"],
@@ -993,9 +993,46 @@ class TestB3ComparisonComparability(unittest.TestCase):
             self.assertFalse(vc_bad["comparable"])
             self.assertFalse(vc_bad["validAsVisualProof"])
             self.assertEqual(vc_bad["comparabilityReason"], "camera_mismatch")
-            self.assertIsNone(vc_bad["beforeImageUrl"])
-            self.assertIsNone(vc_bad["afterImageUrl"])
+            self.assertTrue((vc_bad["beforeImageUrl"] or "").startswith(f"/api/agent/runtime/evidence/{ev1['evidenceId']}/image?"))
+            self.assertTrue((vc_bad["afterImageUrl"] or "").startswith(f"/api/agent/runtime/evidence/{ev_cam_moved['evidenceId']}/image?"))
+            self.assertIn("operation_id=op_124", vc_bad["beforeImageUrl"] or "")
             self.assertNotEqual(vc_bad["beforeCameraHash"], vc_bad["afterCameraHash"])
+
+            # Authorized resolver verifies ownership, bytes, mimeType, and rejects cross-project/cross-session/tamper
+            auth_ok = evidence.resolve_authorized_evidence_image(data_dir, ev1["evidenceId"], project_id="p1", session_id="s1")
+            self.assertTrue(auth_ok["ok"])
+            self.assertEqual(auth_ok["bytes"], png1)
+            self.assertEqual(auth_ok["mimeType"], "image/png")
+
+            auth_other_sess = evidence.resolve_authorized_evidence_image(data_dir, ev1["evidenceId"], project_id="p1", session_id="s2")
+            self.assertFalse(auth_other_sess["ok"])
+            self.assertEqual(auth_other_sess["status"], 403)
+            self.assertEqual(auth_other_sess["reason"], "session_mismatch")
+
+            auth_other_proj = evidence.resolve_authorized_evidence_image(data_dir, ev1["evidenceId"], project_id="p_other", session_id="s1")
+            self.assertFalse(auth_other_proj["ok"])
+            self.assertEqual(auth_other_proj["status"], 403)
+            self.assertEqual(auth_other_proj["reason"], "project_mismatch")
+
+            auth_missing = evidence.resolve_authorized_evidence_image(data_dir, "ev_does_not_exist", project_id="p1", session_id="s1")
+            self.assertFalse(auth_missing["ok"])
+            self.assertEqual(auth_missing["status"], 404)
+
+            # Tampered image -> no URL emitted in comparison receipt and resolver returns 404 digest_mismatch
+            Path(ev_cam_moved["path"]).write_bytes(_make_png(16, 16, (9, 9, 9)))
+            vc_tampered = evidence.build_visual_comparison_receipt(
+                ctx,
+                before_id=ev1["evidenceId"],
+                after_id=ev_cam_moved["evidenceId"],
+                operation_id="op_125",
+            )
+            assert vc_tampered is not None
+            self.assertFalse(vc_tampered["comparable"])
+            self.assertIsNone(vc_tampered["afterImageUrl"])
+            auth_tamper = evidence.resolve_authorized_evidence_image(data_dir, ev_cam_moved["evidenceId"], project_id="p1", session_id="s1")
+            self.assertFalse(auth_tamper["ok"])
+            self.assertEqual(auth_tamper["status"], 404)
+            self.assertEqual(auth_tamper["reason"], "digest_mismatch")
 
             # Missing evidence -> returns None
             self.assertIsNone(evidence.build_visual_comparison_receipt(ctx, before_id="ev_missing", after_id=ev2["evidenceId"]))

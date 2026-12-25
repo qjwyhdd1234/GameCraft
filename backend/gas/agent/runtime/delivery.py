@@ -479,8 +479,8 @@ def finish(
         if vis_cmp_receipt is None:
             before_id = str(raw_cmp.get("beforeEvidenceId") or "")
             after_id = str(raw_cmp.get("afterEvidenceId") or "")
-            before_url = raw_cmp.get("beforeImageUrl") or (f"/api/evidence/{before_id}/image" if before_id else None)
-            after_url = raw_cmp.get("afterImageUrl") or (f"/api/evidence/{after_id}/image" if after_id else None)
+            before_url = raw_cmp.get("beforeImageUrl") or None
+            after_url = raw_cmp.get("afterImageUrl") or None
             vis_cmp_receipt = {
                 "comparable": bool(raw_cmp.get("comparable") is True),
                 "validAsVisualProof": bool(raw_cmp.get("validAsVisualProof") is True),

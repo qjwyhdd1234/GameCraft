@@ -8,6 +8,7 @@ import json
 import math
 import re
 import time
+import urllib.parse
 import uuid
 from pathlib import Path
 from typing import Any
@@ -370,6 +371,102 @@ def _evidence_dir(data_dir: Path, project_id: str) -> Path:
     return Path(data_dir).resolve() / "evidence" / safe_pid
 
 
+def evidence_image_url(
+    evidence_id: str,
+    *,
+    project_id: str = "",
+    session_id: str = "",
+    operation_id: str = "",
+) -> str:
+    """Return the protected API URL for reading an evidence image without exposing disk paths."""
+    ev_id = str(evidence_id or "").strip()
+    if not ev_id or not _ID_RE.fullmatch(ev_id):
+        return ""
+    params: dict[str, str] = {}
+    if project_id:
+        params["project_id"] = str(project_id)
+    if session_id:
+        params["session_id"] = str(session_id)
+    if operation_id:
+        params["operation_id"] = str(operation_id)
+    qs = urllib.parse.urlencode(params)
+    base = f"/api/agent/runtime/evidence/{urllib.parse.quote(ev_id, safe='')}/image"
+    return f"{base}?{qs}" if qs else base
+
+
+def resolve_authorized_evidence_image(
+    data_dir: Path,
+    evidence_id: str,
+    *,
+    project_id: str,
+    session_id: str,
+) -> dict[str, Any]:
+    """Validate project/session ownership, path containment, and SHA-256 integrity for an evidence image."""
+    ev_id = str(evidence_id or "").strip()
+    pid = str(project_id or "").strip()
+    sid = str(session_id or "").strip()
+    if not ev_id or not _ID_RE.fullmatch(ev_id):
+        return {"ok": False, "status": 404, "reason": "invalid_evidence_id"}
+    if not pid or not sid:
+        return {"ok": False, "status": 403, "reason": "missing_scope"}
+    ev_dir = _evidence_dir(data_dir, pid)
+    ev_dir_resolved = ev_dir.resolve()
+    meta_path = (ev_dir / f"{ev_id}.json").resolve()
+    if meta_path.parent != ev_dir_resolved or not meta_path.is_file():
+        # Cross-project probe: distinguish 403 if the evidence exists under another project dir
+        evidence_root = (Path(data_dir).resolve() / "evidence").resolve()
+        if evidence_root.is_dir():
+            for other_dir in evidence_root.iterdir():
+                if not other_dir.is_dir() or other_dir.resolve() == ev_dir_resolved:
+                    continue
+                other_meta = (other_dir / f"{ev_id}.json").resolve()
+                if other_meta.parent == other_dir.resolve() and other_meta.is_file():
+                    return {"ok": False, "status": 403, "reason": "project_mismatch"}
+        return {"ok": False, "status": 404, "reason": "evidence_not_found"}
+    try:
+        rec = json.loads(meta_path.read_text(encoding="utf-8"))
+    except Exception:
+        return {"ok": False, "status": 404, "reason": "corrupted_metadata"}
+    if not isinstance(rec, dict):
+        return {"ok": False, "status": 404, "reason": "corrupted_metadata"}
+    rec_pid = str(rec.get("projectId") or "").strip()
+    rec_sid = str(rec.get("sessionId") or "").strip()
+    if not rec_pid or rec_pid != pid:
+        return {"ok": False, "status": 403, "reason": "project_mismatch"}
+    if not rec_sid or rec_sid != sid:
+        return {"ok": False, "status": 403, "reason": "session_mismatch"}
+    if rec.get("kind") != "screenshot":
+        return {"ok": False, "status": 404, "reason": "not_screenshot"}
+    raw_path = str(rec.get("path") or "").strip()
+    if not raw_path:
+        return {"ok": False, "status": 404, "reason": "file_missing"}
+    img_path = Path(raw_path).resolve()
+    if img_path.parent != ev_dir_resolved or not img_path.is_file():
+        return {"ok": False, "status": 404, "reason": "file_missing"}
+    try:
+        raw = img_path.read_bytes()
+    except OSError:
+        return {"ok": False, "status": 404, "reason": "file_unreadable"}
+    if not raw:
+        return {"ok": False, "status": 404, "reason": "empty_image"}
+    actual_sha = compute_image_sha256(raw)
+    stored_sha = str(rec.get("sha256") or "").strip().lower()
+    if stored_sha and actual_sha != stored_sha:
+        return {"ok": False, "status": 404, "reason": "digest_mismatch"}
+    _, _, detected_mime = _image_dimensions(raw)
+    mime = str(rec.get("mimeType") or "").strip() or detected_mime
+    return {
+        "ok": True,
+        "path": img_path,
+        "bytes": raw,
+        "mimeType": mime,
+        "sha256": actual_sha,
+        "evidenceId": ev_id,
+        "projectId": pid,
+        "sessionId": sid,
+    }
+
+
 def _jpeg_dimensions(raw: bytes) -> tuple[int | None, int | None]:
     pos = 2
     n = len(raw)
@@ -576,6 +673,7 @@ def save_screenshot_evidence(
         "source": str(source or "studio_bridge"),
         "label": str(label or "")[:120],
         "path": str(img_path),
+        "imageUrl": evidence_image_url(ev_id, project_id=str(project_id or ""), session_id=str(session_id or "")),
         "mimeType": mime,
         "bytes": len(raw_bytes),
         "sha256": sha256_hex,
@@ -939,6 +1037,28 @@ def _compare_evidence_sync(
         + ("内容已变化" if changed else "内容完全一致")
         + f"（字节差 {len(after_bytes) - len(before_bytes):+d}，{comp_note}）。"
     )
+    b_integrity_ok = not stored_b_sha or stored_b_sha == before_sha
+    a_integrity_ok = not stored_a_sha or stored_a_sha == after_sha
+    b_url = (
+        str(before_rec.get("imageUrl") or "").strip()
+        or evidence_image_url(
+            before_id,
+            project_id=str(before_rec.get("projectId") or project_id or ""),
+            session_id=str(before_rec.get("sessionId") or session_id or ""),
+        )
+        if (b_is_shot and b_integrity_ok and before_path.is_file())
+        else None
+    )
+    a_url = (
+        str(after_rec.get("imageUrl") or "").strip()
+        or evidence_image_url(
+            after_id,
+            project_id=str(after_rec.get("projectId") or project_id or ""),
+            session_id=str(after_rec.get("sessionId") or session_id or ""),
+        )
+        if (a_is_shot and a_integrity_ok and after_path.is_file())
+        else None
+    )
     return {
         "ok": True,
         "verified": True,
@@ -965,7 +1085,7 @@ def _compare_evidence_sync(
                 "cameraHash": _camera_hash(b_cam) if has_b_cam else None,
                 "sha256": before_sha,
                 "frameHash": before_rec.get("frameHash") or before_sha,
-                "imageUrl": before_rec.get("imageUrl"),
+                "imageUrl": b_url or None,
             },
             "after": {
                 "evidenceId": after_id,
@@ -987,7 +1107,7 @@ def _compare_evidence_sync(
                 "cameraHash": _camera_hash(a_cam) if has_a_cam else None,
                 "sha256": after_sha,
                 "frameHash": after_rec.get("frameHash") or after_sha,
-                "imageUrl": after_rec.get("imageUrl"),
+                "imageUrl": a_url or None,
             },
             "changed": changed,
             "identical": not changed,
@@ -1076,12 +1196,51 @@ def build_visual_comparison_receipt(
 
     b_ev_id = str(before_meta.get("evidenceId") or before_id or "").strip() or None
     a_ev_id = str(after_meta.get("evidenceId") or after_id or "").strip() or None
-    b_url = (str(before_image_url).strip() if before_image_url else None) or (
-        str(before_meta["imageUrl"]).strip() if before_meta.get("imageUrl") else None
-    )
-    a_url = (str(after_image_url).strip() if after_image_url else None) or (
-        str(after_meta["imageUrl"]).strip() if after_meta.get("imageUrl") else None
-    )
+    op_id_clean = str(operation_id).strip() if operation_id else ""
+
+    def _with_op_id(url: str | None) -> str | None:
+        if not url:
+            return None
+        if (
+            op_id_clean
+            and url.startswith("/api/agent/runtime/evidence/")
+            and "operation_id=" not in url
+        ):
+            sep = "&" if "?" in url else "?"
+            return f"{url}{sep}operation_id={urllib.parse.quote(op_id_clean, safe='')}"
+        return url
+
+    def _verified_url(explicit: str | None, meta: dict[str, Any], ev_id: str | None) -> str | None:
+        if explicit and str(explicit).strip():
+            return _with_op_id(str(explicit).strip())
+        meta_url = str(meta.get("imageUrl") or "").strip()
+        if meta_url:
+            return _with_op_id(meta_url)
+        if (
+            ev_id
+            and isinstance(ctx, dict)
+            and ctx.get("dataDir")
+            and ctx.get("projectId")
+            and ctx.get("sessionId")
+            and comp_data.get("integrityStatus") != "corrupted"
+        ):
+            auth = resolve_authorized_evidence_image(
+                Path(ctx["dataDir"]),
+                ev_id,
+                project_id=str(ctx["projectId"]),
+                session_id=str(ctx["sessionId"]),
+            )
+            if auth.get("ok"):
+                return evidence_image_url(
+                    ev_id,
+                    project_id=str(ctx["projectId"]),
+                    session_id=str(ctx["sessionId"]),
+                    operation_id=op_id_clean,
+                )
+        return None
+
+    b_url = _verified_url(before_image_url, before_meta, b_ev_id)
+    a_url = _verified_url(after_image_url, after_meta, a_ev_id)
 
     return {
         "operationId": str(operation_id).strip() if operation_id else None,

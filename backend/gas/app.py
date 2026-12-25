@@ -20,7 +20,7 @@ import uuid
 
 from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import AliasChoices, BaseModel, Field
 
@@ -2906,6 +2906,35 @@ def create_app(
         except (ValueError,RuntimeError) as exc:
             raise HTTPException(status_code=409,detail=str(exc))
 
+    @app.get("/api/agent/runtime/evidence/{evidence_id}/image")
+    async def api_runtime_evidence_image(
+        evidence_id: str,
+        project_id: str = Query(...),
+        session_id: str = Query(...),
+    ):
+        from .agent.runtime.evidence import resolve_authorized_evidence_image
+        from .config import APP_DATA_DIR as _EV_DATA_DIR
+
+        runtime = _require_orchestrator()
+        data_dir = Path(getattr(runtime, "data_dir", None) or _EV_DATA_DIR)
+        res = resolve_authorized_evidence_image(
+            data_dir,
+            evidence_id,
+            project_id=project_id,
+            session_id=session_id,
+        )
+        if not res.get("ok"):
+            status_code = int(res.get("status") or 404)
+            return JSONResponse(status_code=status_code, content=res)
+        return Response(
+            content=res["bytes"],
+            media_type=str(res.get("mimeType") or "image/png"),
+            headers={
+                "Cache-Control": "no-store",
+                "X-Evidence-Sha256": str(res.get("sha256") or ""),
+            },
+        )
+
     @app.get("/api/agent/runs/{run_id}")
     async def runtime_run(run_id: str, projectId: str, sessionId: str, after: int = 0):
         runtime = _require_orchestrator()
@@ -5487,33 +5516,50 @@ def create_app(
 
     @app.post("/api/map-editor/atmosphere")
     async def api_map_editor_atmosphere(payload: dict[str, Any]):
+        active_pid = str(cfg_store.load().get("activeProjectId") or "").strip()
         return await _safe_studio_call(
             map_editor.apply_atmosphere_preset(
                 bridge,
                 str(payload.get("presetId") or "rainy_night_camp"),
                 overrides=payload.get("overrides"),
+                project_id=active_pid,
             )
         )
 
     @app.post("/api/map-editor/atmosphere/undo")
     async def api_map_editor_atmosphere_undo(payload: dict[str, Any] | None = None):
         body = payload or {}
+        active_pid = str(cfg_store.load().get("activeProjectId") or "").strip()
         return await _safe_studio_call(
             map_editor.undo_atmosphere_op(
                 bridge,
                 body.get("opId") or body.get("op_id"),
+                project_id=active_pid,
             )
         )
 
     @app.post("/api/map-editor/undo-batch-item")
     async def api_map_editor_undo_batch_item(payload: dict[str, Any]):
         body = payload or {}
+        force_val = body.get("force", False)
+        if "force" in body and not isinstance(force_val, bool):
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "ok": False,
+                    "undoDomain": "objects",
+                    "status": "invalid_force_type",
+                    "error": "force 必须为严格布尔值",
+                },
+            )
+        active_pid = str(cfg_store.load().get("activeProjectId") or "").strip()
         return await _safe_studio_call(
             map_editor.undo_batch_item(
                 bridge,
                 str(body.get("objectId") or body.get("object_id") or ""),
                 batch_id=body.get("batchId") or body.get("batch_id"),
-                force=bool(body.get("force", False)),
+                force=bool(force_val),
+                project_id=active_pid,
             )
         )
 
@@ -5709,8 +5755,17 @@ def create_app(
         return {"ok": True, "frameId": frame_id}
 
     @app.get("/api/workbench/assets")
-    async def api_workbench_list_assets():
-        return {"ok": True, "drafts": asset_workbench.list_drafts()}
+    async def api_workbench_list_assets(
+        project_id: str | None = None,
+        include_shared: bool = False,
+    ):
+        return {
+            "ok": True,
+            "drafts": asset_workbench.list_drafts(
+                project_id=project_id,
+                include_shared=include_shared,
+            ),
+        }
 
     @app.get("/api/workbench/assets/{draft_id}/draft")
     async def api_workbench_get_draft(draft_id: str):
@@ -6045,7 +6100,7 @@ def create_app(
             seed=seed,
             layer=str(payload.get("layer") or "default"),
             recipe=payload.get("recipe"),
-            draft_version_id=str(payload.get("draftVersionId") or ""),
+            draft_version_id=str(payload.get("draftVersionId") or payload.get("draft_version_id") or ""),
         )
 
     @app.post("/api/workbench/flow/extract-from-map")
@@ -6065,7 +6120,7 @@ def create_app(
             bridge=_live_flow_bridge(),
             scope=str(payload.get("scope") or "single"),
             target_object_ids=payload.get("targetObjectIds"),
-            draft_version_id=str(payload.get("draftVersionId") or ""),
+            draft_version_id=str(payload.get("draftVersionId") or payload.get("draft_version_id") or ""),
             expected_studio_id=str(payload.get("expectedStudioId") or payload.get("studioId") or ""),
             expected_project_id=str(payload.get("projectId") or ""),
             part_patches=payload.get("partPatches"),
