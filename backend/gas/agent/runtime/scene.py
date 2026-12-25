@@ -2018,18 +2018,68 @@ def _resolve_draft_placement(ctx: Json, args: Json) -> tuple[Json, Json, Json]:
         raise ValueError("草稿不属于当前工程，已停止入场。")
     known = ctx.setdefault("_draftVersions", {})
     actual_version = str(draft.get("versionId") or "")
-    if actual_version != known.get(draft_id, actual_version) or (
-        req_version is not None and req_version != actual_version
-    ):
-        raise ValueError("草稿版本已变化，请重新读取后再入场。")
-    known[draft_id] = actual_version
+    target_draft = draft
+    if req_version is not None and req_version != actual_version:
+        hist_snap: Json | None = None
+        get_ver = getattr(store, "get_draft_version", None)
+        if callable(get_ver):
+            try:
+                ver_res = get_ver(draft_id, req_version)
+            except TypeError:
+                ver_res = None
+            if isinstance(ver_res, dict) and ver_res.get("ok") is True and isinstance(ver_res.get("parts"), list) and ver_res["parts"]:
+                hist_snap = ver_res
+        if hist_snap is None:
+            matched_ver = next(
+                (
+                    v for v in (draft.get("versions") or [])
+                    if isinstance(v, dict) and str(v.get("versionId") or "") == req_version
+                ),
+                None,
+            )
+            if isinstance(matched_ver, dict):
+                v_state = matched_ver.get("state") if isinstance(matched_ver.get("state"), dict) else {}
+                v_parts = v_state.get("parts") if isinstance(v_state.get("parts"), list) else matched_ver.get("parts")
+                if isinstance(v_parts, list) and v_parts:
+                    hist_snap = {
+                        "draftId": draft_id,
+                        "versionId": req_version,
+                        "name": v_state.get("name") or matched_ver.get("name") or draft.get("name"),
+                        "status": v_state.get("status") or matched_ver.get("status") or draft.get("status") or "ready",
+                        "parts": v_parts,
+                        "projectId": v_state.get("projectId") or draft_project,
+                        "isHistoricalVersion": True,
+                        "currentVersionId": actual_version,
+                    }
+        if hist_snap is None:
+            raise ValueError("草稿版本已变化，请重新读取后再入场。")
+        hist_project = hist_snap.get("projectId") or draft_project
+        if hist_project and ctx.get("projectId") and str(hist_project) != str(ctx["projectId"]):
+            raise ValueError("草稿不属于当前工程，已停止入场。")
+        if hist_snap.get("status") not in (None, "ready"):
+            raise ValueError("找不到可入场的已保存模型草稿。")
+        # Build a read-only shallow copy for placement without mutating the active draft.
+        target_draft = {
+            **draft,
+            "draftId": str(hist_snap.get("draftId") or draft_id),
+            "versionId": str(hist_snap.get("versionId") or req_version),
+            "name": hist_snap.get("name") or draft.get("name"),
+            "status": str(hist_snap.get("status") or draft.get("status") or "ready"),
+            "parts": [dict(p) if isinstance(p, dict) else p for p in hist_snap["parts"]],
+            "isHistoricalVersion": True,
+            "currentVersionId": actual_version,
+        }
+    else:
+        if actual_version != known.get(draft_id, actual_version):
+            raise ValueError("草稿版本已变化，请重新读取后再入场。")
+        known[draft_id] = actual_version
 
-    raw_parts = draft["parts"]
+    raw_parts = target_draft["parts"]
     _check(1 <= len(raw_parts) <= _LIMIT, f"草稿部件数超出实机单次入场上限（1..{_LIMIT}）。")
     offset = [float(v) for v in args.get("position", [0.0, 0.0, 0.0])]
     rot_deg = [float(v) for v in args.get("rotation", [0.0, 0.0, 0.0])]
     scale = float(args.get("scale", 1.0))
-    place_name = str(args.get("name") or draft.get("name") or draft_id).strip()[:100]
+    place_name = str(args.get("name") or target_draft.get("name") or draft_id).strip()[:100]
     _check(_name(place_name), "入场模型名称无效。")
 
     place_mat = _rot_mat_xyz_deg(rot_deg)
@@ -2102,7 +2152,7 @@ def _resolve_draft_placement(ctx: Json, args: Json) -> tuple[Json, Json, Json]:
     create_args: Json = {"name": place_name, "parts": scene_parts}
     _validate("scene.create", create_args)
     placement = {"position": offset, "rotation": rot_deg, "scale": scale}
-    return draft, create_args, placement
+    return target_draft, create_args, placement
 
 
 async def invoke(agent: Any, name: str, args: dict, ctx: dict) -> dict:
@@ -2143,6 +2193,7 @@ async def invoke(agent: Any, name: str, args: dict, ctx: dict) -> dict:
                 receipt["data"].update(
                     draftId=draft["draftId"],
                     draftVersionId=draft["versionId"],
+                    isHistoricalVersion=bool(draft.get("isHistoricalVersion", False)),
                     placedInStudio=True,
                     placement=placement,
                 )
@@ -2151,6 +2202,7 @@ async def invoke(agent: Any, name: str, args: dict, ctx: dict) -> dict:
                 "modelId": model_id,
                 "draftId": draft["draftId"],
                 "draftVersionId": draft["versionId"],
+                "isHistoricalVersion": bool(draft.get("isHistoricalVersion", False)),
                 "name": place_name,
                 "placement": placement,
                 "partCount": len(write_args["parts"]),

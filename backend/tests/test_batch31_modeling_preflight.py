@@ -314,10 +314,48 @@ class TestBatch31ModelingPreflight(unittest.IsolatedAsyncioTestCase):
         self.assertIn(ov1["versionId"], stale_patch["summary"])
         self.assertIn("revision=2", stale_patch["summary"])
 
-        # Stale model.reopen referencing v0 MUST also be rejected.
-        stale_reopen = await editors.invoke(None, "model.reopen", {"draftId": did, "versionId": v0}, _make_ctx(self.data_dir))
+        # Non-existent versionId on model.reopen MUST be rejected with current version & manual note.
+        stale_reopen = await editors.invoke(None, "model.reopen", {"draftId": did, "versionId": "ver_missing"}, _make_ctx(self.data_dir))
         self.assertFalse(stale_reopen["ok"])
         self.assertIn(ov1["versionId"], stale_reopen["summary"])
+        self.assertIn("人工修改", stale_reopen["summary"])
+
+        # Historical versionId (v0) on model.reopen opens as read-only preview snapshot WITHOUT rolling back active v2/manual overlay!
+        hist_reopen_ctx = _make_ctx(self.data_dir)
+        hist_reopen = await editors.invoke(None, "model.reopen", {"draftId": did, "versionId": v0}, hist_reopen_ctx)
+        self.assertTrue(hist_reopen["ok"], hist_reopen)
+        self.assertTrue(hist_reopen["data"]["isHistoricalVersion"])
+        self.assertTrue(hist_reopen["data"]["readOnly"])
+        self.assertEqual(hist_reopen["data"]["versionId"], v0)
+        self.assertEqual(hist_reopen["data"]["currentVersionId"], ov1["versionId"])
+        self.assertEqual(hist_reopen["data"]["currentRevision"], 2)
+        self.assertTrue(hist_reopen["data"]["studioPlacementPreflight"]["compatible"])
+        self.assertTrue(hist_reopen["data"]["localSaved"])
+        self.assertFalse(hist_reopen["data"]["previewRendered"])
+        self.assertFalse(hist_reopen["data"]["studioApplied"])
+        self.assertEqual(hist_reopen["data"]["parts"][0]["color"], "#888888")
+        # Must NOT bind ctx["modelDraft"] or mutate active draft/manual overlay.
+        self.assertNotIn("modelDraft", hist_reopen_ctx)
+        self.assertNotIn("_draftVersions", hist_reopen_ctx)
+        still_active = svc.get_draft(did)
+        self.assertEqual(still_active["versionId"], ov1["versionId"])
+        self.assertEqual(still_active["revision"], 2)
+        self.assertTrue(still_active["hasManualChanges"])
+        self.assertEqual(still_active["parts"][0]["color"], "#112233")
+
+        # Cross-project historical reopen MUST be rejected.
+        cross_reopen = await editors.invoke(
+            None, "model.reopen", {"draftId": did, "versionId": v0}, _make_ctx(self.data_dir, project_id="proj_other")
+        )
+        self.assertFalse(cross_reopen["ok"])
+        self.assertIn("不属于当前工程", cross_reopen["summary"])
+
+        # Reopening v0 while another model step is active in the same turn is rejected.
+        busy_ctx = _make_ctx(self.data_dir)
+        busy_ctx["_modelStep"] = 1
+        busy_reopen = await editors.invoke(None, "model.reopen", {"draftId": did, "versionId": v0}, busy_ctx)
+        self.assertFalse(busy_reopen["ok"])
+        self.assertIn("其他模型", busy_reopen["summary"])
 
         # Read-only model.inspect on old versionId returns historical snapshot without mutating active draft!
         hist_insp = await editors.invoke(None, "model.inspect", {"draftId": did, "versionId": v0}, ctx)

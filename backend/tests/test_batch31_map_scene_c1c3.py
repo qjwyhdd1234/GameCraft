@@ -811,6 +811,87 @@ class Batch31MapSceneTests(unittest.IsolatedAsyncioTestCase):
             by_id = {r["objectId"]: r["status"] for r in miss_out["itemResults"]}
             self.assertEqual(by_id, {"ok_item": "verified", "miss_item": "missing"})
 
+    def test_e1_01_resolve_historical_draft_version_read_only_and_guards(self) -> None:
+        from unittest.mock import Mock, patch
+
+        def _parts(x: float, shape: str = "block", count: int = 1) -> list[dict[str, Any]]:
+            return [
+                {"name": f"P{i}", "shape": shape, "color": "#4488CC", "pos": [x + i, 1, 0], "size": [1, 2, 1]}
+                for i in range(count)
+            ]
+
+        with tempfile.TemporaryDirectory() as td:
+            ctx = {"dataDir": Path(td), "projectId": "proj_a"}
+            active_draft = {
+                "draftId": "draft_e1",
+                "versionId": "v2",
+                "name": "Lantern",
+                "status": "ready",
+                "projectId": "proj_a",
+                "parts": _parts(9),
+                "versions": [
+                    {"versionId": "v1", "state": {"name": "Lantern_v1", "parts": _parts(1)}},
+                ],
+            }
+            orig = copy.deepcopy(active_draft)
+
+            # 1) Historical v1 via store.get_draft_version preserves active v2 untouched
+            store = Mock()
+            store.get_draft.return_value = active_draft
+            store.get_draft_version.return_value = {
+                "ok": True,
+                "draftId": "draft_e1",
+                "versionId": "v1",
+                "currentVersionId": "v2",
+                "name": "Lantern_v1",
+                "status": "ready",
+                "parts": _parts(1),
+                "isHistoricalVersion": True,
+            }
+            with patch("gas.agent.creator_workbench_tools.workbench_service", return_value=store):
+                resolved, create_args, _ = scene._resolve_draft_placement(
+                    ctx, {"draftId": "draft_e1", "versionId": "v1", "position": [2, 0, 0]}
+                )
+            self.assertEqual(resolved["versionId"], "v1")
+            self.assertTrue(resolved["isHistoricalVersion"])
+            self.assertEqual(create_args["name"], "Lantern_v1")
+            self.assertEqual(create_args["parts"][0]["position"], [3.0, 1.0, 0.0])
+            self.assertEqual(active_draft, orig)
+            self.assertNotIn("draft_e1", ctx.get("_draftVersions") or {})
+
+            # 2) Fallback to draft["versions"] when get_draft_version misses
+            store_fb = Mock()
+            store_fb.get_draft.return_value = active_draft
+            store_fb.get_draft_version.return_value = {"ok": False, "error": "version_not_found"}
+            with patch("gas.agent.creator_workbench_tools.workbench_service", return_value=store_fb):
+                resolved_fb, create_fb, _ = scene._resolve_draft_placement(
+                    {"dataDir": Path(td), "projectId": "proj_a"},
+                    {"draftId": "draft_e1", "versionId": "v1", "position": [0, 0, 0]},
+                )
+            self.assertEqual(resolved_fb["versionId"], "v1")
+            self.assertEqual(create_fb["parts"][0]["position"], [1.0, 1.0, 0.0])
+            self.assertEqual(active_draft, orig)
+
+            # 3) Hard reject unknown version, cross-project, cone, and >96 parts in history
+            for bad_label, bad_snap, bad_proj, expect in (
+                ("missing", {"ok": False, "error": "version_not_found"}, "proj_a", "版本"),
+                ("cross_project", {"ok": True, "versionId": "v_x", "projectId": "proj_b", "status": "ready", "parts": _parts(1)}, "proj_a", "工程"),
+                ("cone", {"ok": True, "versionId": "v_cone", "status": "ready", "parts": _parts(1, shape="cone")}, "proj_a", "cone"),
+                ("over_96", {"ok": True, "versionId": "v_97", "status": "ready", "parts": _parts(0, count=97)}, "proj_a", "96"),
+            ):
+                bad_store = Mock()
+                bad_store.get_draft.return_value = active_draft
+                bad_store.get_draft_version.return_value = bad_snap
+                ver_arg = "missing_ver" if bad_label == "missing" else bad_snap["versionId"]
+                with patch("gas.agent.creator_workbench_tools.workbench_service", return_value=bad_store):
+                    with self.assertRaises(ValueError, msg=bad_label) as cm:
+                        scene._resolve_draft_placement(
+                            {"dataDir": Path(td), "projectId": bad_proj},
+                            {"draftId": "draft_e1", "versionId": ver_arg, "position": [0, 0, 0]},
+                        )
+                self.assertIn(expect, str(cm.exception), bad_label)
+                self.assertEqual(active_draft, orig)
+
 
 if __name__ == "__main__":
     unittest.main()

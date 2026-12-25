@@ -32,7 +32,7 @@ SCHEMAS: dict[str, str] = {
     + ". May replace edits with batches:Edit[][] indexed against preceding batch.",
     "model.list": "{query?:string,limit?:1..50} search saved local drafts by name or id",
     "model.inspect": "{draftId?:string,versionId?:string} read current model or saved parts in index order",
-    "model.reopen": "{draftId:string,versionId:string} select saved draft for editing and delivery",
+    "model.reopen": "{draftId:string,versionId:string} open saved draft (or read-only historical version snapshot without rolling back current version or manual edits)",
     "model.undo": "{undoToken:string} restore model preview at its verified revision, keep saved copies",
     "stage.read": "{editor:workbench|map|vfx|entity} inspect open preview before stage.edit",
     "stage.edit": "{editor:workbench|map|vfx|entity,baseRevision:stage.read.revision,edits?:Edit[],patch?:object,parts?:Part[]} preview only. "
@@ -513,11 +513,60 @@ class _Call:
         draft_id = source.get("draftId")
         req_version = source.get("versionId")
         if reopen:
-            draft = self.draft(draft_id, req_version)
             if self.ctx.get("_modelStep"):
                 raise ValueError("本轮正在展示其他模型，请另起一轮打开草稿。")
+            current = self._draft_raw(draft_id)
+            cur_vid = current["versionId"]
+            cur_rev = max(1, int(current.get("revision") or 1))
+            if req_version != cur_vid:
+                hist = self.store.get_draft_version(draft_id, req_version)
+                if not hist.get("ok"):
+                    ov = current.get("manualOverlay") if isinstance(current.get("manualOverlay"), dict) else {}
+                    manual_note = (
+                        "（检测到未保存人工修改）"
+                        if (ov.get("added") or ov.get("overrides") or ov.get("removed"))
+                        else ""
+                    )
+                    raise ValueError(
+                        f"草稿版本 {req_version} 不存在或已失效{manual_note}，"
+                        f"当前 versionId={cur_vid}、revision={cur_rev}，请重新读取后再操作。"
+                    )
+                hist_parts = _parts({"parts": hist.get("parts") or []})
+                hist_name = str(hist.get("name") or current["name"])
+                hist_status = str(hist.get("status") or current.get("status") or "ready")
+                preflight = hist.get("studioPlacementPreflight") or compute_studio_placement_preflight(hist_parts)
+                # Keep historical reopen strictly read-only: do not overwrite ctx["modelDraft"],
+                # ctx["_draftVersions"], current v2, or any unsaved manual overlay.
+                data = {
+                    "draftId": draft_id,
+                    "versionId": hist["versionId"],
+                    "name": hist_name,
+                    "status": hist_status,
+                    "partCount": len(hist_parts),
+                    "parts": hist_parts,
+                    "revision": hist["versionId"],
+                    "draftRevision": None,
+                    "currentVersionId": hist.get("currentVersionId") or cur_vid,
+                    "currentRevision": hist.get("currentRevision") or cur_rev,
+                    "isHistoricalVersion": True,
+                    "readOnly": True,
+                    "localSaved": True,
+                    "previewRendered": False,
+                    "studioApplied": False,
+                    "studioPlacementPreflight": preflight,
+                }
+                return _result(
+                    f"已按只读历史快照读取版本 {hist['versionId']}（当前版本 {cur_vid} 与未保存手改均保留，未回滚），等待客户端打开预览。",
+                    data,
+                )
+            draft = self.draft(draft_id, req_version)
             self.ctx["modelDraft"] = draft
-            data = {**_draft_info(draft), "parts": draft["parts"], "revision": draft["versionId"]}
+            data = {
+                **_draft_info(draft),
+                "parts": draft["parts"],
+                "revision": draft["versionId"],
+                "isHistoricalVersion": False,
+            }
             return _result("已读取草稿，等待客户端打开。", data)
 
         # model.inspect: read-only, exposes manual edits/version drift and supports historical version snapshots.
