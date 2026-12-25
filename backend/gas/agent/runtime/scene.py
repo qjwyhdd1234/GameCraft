@@ -474,6 +474,85 @@ def _canonical_target_scope(target_id: str, expected_handle: str) -> Json:
     return _scope([target_id], expected_handles={target_id: exp} if exp else None)
 
 
+_SURFACE_JOINT_TYPES = frozenset({"Snap", "Glue"})
+
+
+def _check_model_transform_constraints(before: Json) -> None:
+    """Defense-in-depth hard rejection for whole-model PivotTo (A2 / N11).
+
+    Refuses any move with zero displacement when:
+    - the model root itself is locked,
+    - any descendant part is locked,
+    - any constraint is external to the model member set,
+    - any constraint endpoint is unresolved or unverifiable.
+    Allows whole-model transform only when all constraints are resolved and self-closed.
+    """
+    model_meta = before.get("model") if isinstance(before.get("model"), dict) else {}
+    if model_meta.get("locked"):
+        raise ValueError("Model is locked; refusing PivotTo (zero displacement).")
+    parts = [p for p in (before.get("parts") or []) if isinstance(p, dict)]
+    member_ids = {str(p.get("id") or "") for p in parts if p.get("id")}
+    for p in parts:
+        pname = str(p.get("name") or p.get("id") or "part")
+        if p.get("locked"):
+            raise ValueError(f"Model contains locked part ({pname}); refusing PivotTo (zero displacement).")
+        tc = p.get("transformConstraints") if isinstance(p.get("transformConstraints"), dict) else {}
+        if tc.get("hasUnresolvedConnections") or int(tc.get("unresolvedConnectionCount") or 0) > 0:
+            raise ValueError(f"Model has unresolved constraint endpoint on {pname}; refusing PivotTo (zero displacement).")
+        if tc.get("hasExternalConnections") or int(tc.get("externalConnectionCount") or 0) > 0:
+            raise ValueError(f"Model has external constraint on {pname} outside model; refusing PivotTo (zero displacement).")
+        for conn in p.get("connections") or []:
+            if not isinstance(conn, dict):
+                raise ValueError(f"Model has unresolved constraint endpoint on {pname}; refusing PivotTo (zero displacement).")
+            ctype = str(conn.get("type") or "Constraint")
+            scope = conn.get("scope")
+            target_id = str(conn.get("targetId") or "").strip()
+            target_path = str(conn.get("targetPath") or "").strip()
+            if scope == "unresolved":
+                raise ValueError(f"Model has unresolved constraint endpoint ({ctype}) on {pname}; refusing PivotTo (zero displacement).")
+            if scope == "external":
+                dest = target_path or target_id or "external"
+                raise ValueError(f"Model has external constraint ({ctype} -> {dest}) outside model; refusing PivotTo (zero displacement).")
+            if scope == "internal":
+                if target_id and target_id not in member_ids:
+                    raise ValueError(f"Model has external constraint ({ctype} -> {target_id}) outside model; refusing PivotTo (zero displacement).")
+            elif ctype and ctype not in _SURFACE_JOINT_TYPES:
+                # Missing scope on a mechanical joint: require verified internal targetId
+                if not target_id:
+                    raise ValueError(f"Model has unresolved constraint endpoint ({ctype}) on {pname}; refusing PivotTo (zero displacement).")
+                if target_id not in member_ids:
+                    dest = target_path or target_id
+                    raise ValueError(f"Model has external constraint ({ctype} -> {dest}) outside model; refusing PivotTo (zero displacement).")
+
+
+def _check_part_transform_constraints(before: Json, changes: list[Json]) -> None:
+    """Defense-in-depth rejection for per-part transform edits on connected/mechanical joints."""
+    by_id = {str(p.get("id") or ""): p for p in (before.get("parts") or []) if isinstance(p, dict)}
+    transform_fields = {"position", "rotation", "size"}
+    for c in changes:
+        if not (set(c.get("set") or {}) & transform_fields):
+            continue
+        p = by_id.get(str(c.get("id") or ""))
+        if not p:
+            continue
+        conns = [cn for cn in (p.get("connections") or []) if isinstance(cn, dict)]
+        tc = p.get("transformConstraints") if isinstance(p.get("transformConstraints"), dict) else {}
+        if not conns and not tc.get("connected"):
+            continue
+        joint_types = sorted({str(cn.get("type") or "") for cn in conns if cn.get("type")} or {str(t) for t in (tc.get("jointTypes") or []) if t})
+        non_surface = [jt for jt in joint_types if jt and jt not in _SURFACE_JOINT_TYPES]
+        if c.get("detachSurfaceSnaps"):
+            if non_surface:
+                raise ValueError(f"Cannot detach mechanical joint ({', '.join(non_surface)}); only surface Snap/Glue can be detached.")
+            if tc.get("surfaceSnapOnly") is False:
+                raise ValueError("Cannot detach mechanical joint; only surface Snap/Glue can be detached.")
+        else:
+            label = ",".join(joint_types) if joint_types else "unknown"
+            raise ValueError(
+                f"Connected part cannot transform without detachSurfaceSnaps (joints: {label}); appearance fields remain editable."
+            )
+
+
 def _check_expected_instance_handles(state: Json, expected_handles: dict[str, str] | None) -> None:
     parts = state.get("parts") or []
     seen_ids: set[str] = set()
@@ -779,20 +858,34 @@ class _Scene:
         full_data = _view(state, self.binding, scope, eff_sel)
         all_parts = list(full_data["parts"])
         total_parts = len(all_parts)
+        current_part_ids = [str(p.get("id") or "") for p in all_parts]
+        source_truncated = bool(result.get("truncated")) or (result.get("coverageComplete") is False)
+        source_scan_limit = int(result.get("scanLimit") or _READ_LIMIT)
+        source_total_detected = int(result.get("totalDetected") or total_parts)
+        if source_truncated and source_total_detected <= total_parts:
+            source_total_detected = total_parts + 1
 
         if view == "summary":
             locked_count = sum(1 for p in all_parts if p.get("locked"))
             materials = sorted({str(p.get("material") or "") for p in all_parts if p.get("material")})[:12]
             sample_names = [str(p.get("name") or "") for p in all_parts[:12]]
+            cov_complete = not source_truncated
+            cov_reason = str(result.get("coverageReason") or ("read_limit_exceeded" if source_truncated else ""))
             data = {
                 "count": 0,
                 "returned": 0,
                 "total": total_parts,
+                "totalDetected": source_total_detected,
+                "scanLimit": source_scan_limit,
                 "lockedCount": locked_count,
                 "materials": materials,
                 "sampleNames": sample_names,
                 "hasMore": False,
                 "nextCursor": None,
+                "truncated": source_truncated,
+                "sourceTruncated": source_truncated,
+                "coverageComplete": cov_complete,
+                "coverageReason": cov_reason,
                 "scopeVersion": scope_version,
                 "view": "summary",
                 "focus": result.get("focus"),
@@ -802,6 +895,7 @@ class _Scene:
                 data["targetId"] = target_id
             if model_id:
                 data["modelId"] = model_id
+            warn = "（扫描达到上限，未覆盖全部对象，coverageComplete=false）" if source_truncated else ""
             return dict(
                 ok=True,
                 mutated=False,
@@ -809,45 +903,73 @@ class _Scene:
                 data=data,
                 status="verified",
                 evidence=dict(studioId=self.sid, fingerprint=_digest(state), targetId=target_id),
-                summary=f"已读取目标摘要：共 {total_parts} 个部件（锁定 {locked_count} 个）。",
+                summary=f"已读取目标摘要：共 {total_parts} 个部件（锁定 {locked_count} 个）{warn}。",
             )
 
         offset = 0
+        prior_seen_ids: set[str] = set()
         if cursor_arg:
             cursors = self.ctx.get("_inspectCursors")
             rec = cursors.get(cursor_arg) if isinstance(cursors, dict) else None
             if not isinstance(rec, dict):
                 raise ValueError("CURSOR_INVALID: 分页游标无效或已过期，请从头重新读取。")
-            cursor_ok = (
-                rec.get("projectId") == self.ctx.get("projectId")
-                and rec.get("sessionId") == self.ctx.get("sessionId")
-                and rec.get("studioId") == self.sid
-                and rec.get("sceneIdentityKey") == scene_id_key
-                and rec.get("targetRef") == target_ref
-                and rec.get("modelId") == model_id
-                and rec.get("scopeVersion") == scope_version
-                and rec.get("view") == view
-            )
-            if not cursor_ok:
+            if (
+                rec.get("projectId") != self.ctx.get("projectId")
+                or rec.get("sessionId") != self.ctx.get("sessionId")
+                or rec.get("studioId") != self.sid
+                or rec.get("sceneIdentityKey") != scene_id_key
+                or rec.get("targetRef") != target_ref
+                or rec.get("modelId") != model_id
+                or rec.get("view") != view
+            ):
+                raise ValueError("CURSOR_STALE: 分页游标与当前场景版本或目标不匹配，请从头重新读取。")
+            prior_ids = rec.get("partIds")
+            if isinstance(prior_ids, list) and prior_ids != current_part_ids:
+                prior_set = set(prior_ids)
+                curr_set = set(current_part_ids)
+                deleted_cnt = len(prior_set - curr_set)
+                added_cnt = len(curr_set - prior_set)
+                raise ValueError(
+                    f"CURSOR_STALE: 翻页期间目标对象集合已变化（删除 {deleted_cnt} 个、新增 {added_cnt} 个），游标已失效，请从头重新读取。"
+                )
+            if rec.get("scopeVersion") != scope_version:
                 raise ValueError("CURSOR_STALE: 分页游标与当前场景版本或目标不匹配，请从头重新读取。")
             offset = int(rec.get("offset") or 0)
             if offset < 0 or offset > total_parts:
                 raise ValueError("CURSOR_INVALID: 分页游标偏移越界，请从头重新读取。")
+            prior_seen_ids = {str(x) for x in (rec.get("seenIds") or []) if x}
 
         max_items = int(req_limit) if req_limit is not None else _LIMIT
         page_parts: list[Json] = []
         used_chars = 0
+        deduplicated_count = 0
+        scanned_from_offset = 0
+        page_seen_ids = set(prior_seen_ids)
         for part in all_parts[offset:]:
             if len(page_parts) >= max_items:
                 break
+            pid = str(part.get("id") or "")
+            if pid and pid in page_seen_ids:
+                scanned_from_offset += 1
+                deduplicated_count += 1
+                continue
             part_chars = len(_encode(part)) + 2
             if page_parts and (used_chars + part_chars) > _INSPECT_CHAR_BUDGET:
                 break
             page_parts.append(part)
+            if pid:
+                page_seen_ids.add(pid)
             used_chars += part_chars
+            scanned_from_offset += 1
 
-        next_offset = offset + len(page_parts)
+        next_offset = offset + scanned_from_offset
         has_more = next_offset < total_parts
+        coverage_complete = (not has_more) and (not source_truncated)
+        coverage_reason = (
+            str(result.get("coverageReason") or "read_limit_exceeded")
+            if source_truncated
+            else ("more_pages" if has_more else "")
+        )
         next_cursor: str | None = None
         if has_more:
             next_cursor = f"cur_{uuid.uuid4().hex[:12]}"
@@ -861,6 +983,8 @@ class _Scene:
                 "scopeVersion": scope_version,
                 "view": view,
                 "offset": next_offset,
+                "partIds": current_part_ids,
+                "seenIds": sorted(page_seen_ids),
                 "createdAt": time.time(),
             }
 
@@ -869,8 +993,16 @@ class _Scene:
             "count": len(page_parts),
             "returned": len(page_parts),
             "total": total_parts,
+            "totalDetected": source_total_detected,
+            "scanLimit": source_scan_limit,
+            "pageOffset": offset,
             "hasMore": has_more,
             "nextCursor": next_cursor,
+            "truncated": has_more or source_truncated,
+            "sourceTruncated": source_truncated,
+            "coverageComplete": coverage_complete,
+            "coverageReason": coverage_reason,
+            "deduplicatedCount": deduplicated_count,
             "scopeVersion": scope_version,
             "view": "parts",
             "focus": result.get("focus"),
@@ -890,15 +1022,16 @@ class _Scene:
                 data["modelTransformTarget"] = {"mode": "selection", "patchArgs": {}}
         if full_data.get("modelRootId"):
             data["modelRootId"] = full_data["modelRootId"]
+        incomplete_note = (
+            "（扫描达到上限，未覆盖全部对象，coverageComplete=false，勿视为整图已查）。"
+            if source_truncated
+            else ("（还有下一页，coverageComplete=false）。" if has_more else "。")
+        )
         if target_ref:
-            summary_text = (
-                f"已按 targetRef 读取目标实例的 {len(page_parts)}/{total_parts} 个部件" + ("（还有下一页）。" if has_more else "。")
-            )
+            summary_text = f"已按 targetRef 读取目标实例的 {len(page_parts)}/{total_parts} 个部件{incomplete_note}"
             ev = dict(studioId=self.sid, fingerprint=_digest(state), targetId=target_id)
         else:
-            summary_text = (
-                f"已读取 Studio 选区的 {len(page_parts)}/{total_parts} 个部件" + ("（还有下一页）。" if has_more else "。")
-            )
+            summary_text = f"已读取 Studio 选区的 {len(page_parts)}/{total_parts} 个部件{incomplete_note}"
             ev = dict(studioId=self.sid, fingerprint=_digest(state))
         return dict(
             ok=True,
@@ -923,6 +1056,23 @@ class _Scene:
         await self.guard()
         _check(res.get("ok") is True, res.get("error", "Studio 场景概览读取失败。"))
         data = {k: v for k, v in res.items() if k not in ("ok", "request")}
+        truncated = bool(data.get("truncated"))
+        depth_truncated = bool(data.get("depthTruncated"))
+        cov_complete = bool(data.get("coverageComplete")) if "coverageComplete" in data else (not truncated and not depth_truncated)
+        cov_reason = str(data.get("coverageReason") or "")
+        if not cov_complete and not cov_reason:
+            if truncated and depth_truncated:
+                cov_reason = "max_items_and_depth_reached"
+            elif truncated:
+                cov_reason = "max_items_reached"
+            else:
+                cov_reason = "max_depth_reached"
+        data["truncated"] = truncated
+        data["depthTruncated"] = depth_truncated
+        data["coverageComplete"] = cov_complete
+        data["coverageReason"] = cov_reason
+        data["coverageScope"] = "subtree_complete" if cov_complete else "subtree_partial"
+        data["readOnly"] = True
         data["targetAcquisition"] = {
             "readOnly": True,
             "issuesTargetRef": False,
@@ -936,6 +1086,7 @@ class _Scene:
                 "不要按同名模糊写入",
             ],
         }
+        cov_note = "（未读全，coverageComplete=false，勿视为整图已查）" if not cov_complete else ""
         return dict(
             ok=True,
             mutated=False,
@@ -943,7 +1094,7 @@ class _Scene:
             status="verified",
             data=data,
             evidence=dict(studioId=self.sid, fingerprint=_digest(data)),
-            summary=f"已读取场景概览：{data.get('totalInstances', 0)} 个实例。",
+            summary=f"已读取场景概览：{data.get('totalInstances', 0)} 个实例{cov_note}。",
         )
 
     async def probe(self, args: Json) -> Json:
@@ -953,7 +1104,37 @@ class _Scene:
         await self.guard()
         _check(res.get("ok") is True, res.get("error", "Studio 空间探测失败。"))
         data = {k: v for k, v in res.items() if k not in ("ok", "request")}
+        kind = str(data.get("kind") or args.get("kind") or "ground")
+        data["readOnly"] = True
+        uncovered: list[str] = []
+        suspects: list[str] = []
+        if kind in ("ground", "raycast") and data.get("hit"):
+            mat = str(data.get("material") or "")
+            trans = data.get("transparency")
+            is_glass = bool(data.get("isGlassLike")) or mat == "Glass" or (isinstance(trans, (int, float)) and trans >= 0.5)
+            data["isGlassLike"] = is_glass
+            if is_glass:
+                data["occlusionNote"] = "glass_or_transparent_hit"
+                suspects.append("glass_or_transparent_surface_occludes_ray")
+                uncovered.append("geometry_behind_transparent_surface")
+            if data.get("intentionalSuspension"):
+                data["suspensionNote"] = "intentional_suspension_attribute_present"
+        elif kind == "overlap":
+            glass_hits = [
+                h for h in (data.get("hits") or [])
+                if isinstance(h, dict) and (h.get("isGlassLike") or h.get("material") == "Glass" or (isinstance(h.get("transparency"), (int, float)) and h["transparency"] >= 0.5))
+            ]
+            if glass_hits:
+                suspects.append(f"{len(glass_hits)}_glass_or_transparent_overlap_hits")
+        data["evidenceClassification"] = {
+            "evidenceType": "measured_overlap" if kind == "overlap" else "measured_raycast",
+            "measured": bool(data.get("hit")),
+            "suspectItems": suspects,
+            "uncoveredChecks": uncovered,
+        }
         hit_label = "命中目标" if data.get("hit") else "未命中"
+        if suspects:
+            hit_label += "，含透明/玻璃遮挡疑点"
         return dict(
             ok=True,
             mutated=False,
@@ -961,7 +1142,7 @@ class _Scene:
             status="verified",
             data=data,
             evidence=dict(studioId=self.sid, fingerprint=_digest(data)),
-            summary=f"已完成 {data.get('kind', 'probe')} 探测（{hit_label}）。",
+            summary=f"已完成 {kind} 探测（{hit_label}）。",
         )
 
     async def resolve(self, args: Json, *, agent: Any = None) -> Json:
@@ -1538,6 +1719,7 @@ class _Scene:
                 _check(bool(before.get("parts")), "目标模型已不存在或已被替换，已停止写入。")
                 _check_expected_instance_handles(before, scope.get("expectedHandles"))
             _check(isinstance(before.get("modelPivot"), list) and len(before["modelPivot"]) == 12, "目标不是单个可变换的 Model，无法执行 modelTransform。")
+            _check_model_transform_constraints(before)
             plan["expectedPivot"] = _compute_pivot_after(before["modelPivot"], args["modelTransform"])
         elif name == "scene.patch":
             if ignore_sel:
@@ -1550,6 +1732,7 @@ class _Scene:
                 all(versions.get(c["id"]) == c["fingerprint"] for c in args["changes"]),
                 "选区或版本已改变，或目标已锁定。请重新读取。",
             )
+            _check_part_transform_constraints(before, args["changes"])
         elif name == "scene.create":
             _check(not before.get("model"), "模型标识已存在。")
         elif plan["action"] in ("restore", "model_transform_restore"):

@@ -428,6 +428,84 @@ def _normalize_scatter_params(args: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _road_corridors_digest(corridors: list[dict[str, Any]]) -> str:
+    norm = sorted(
+        [
+            {
+                "id": str(c.get("id") or ""),
+                "width": round(float(c.get("width") or 8.0), 3),
+                "points": [[round(float(p[0]), 3), round(float(p[-1]), 3)] for p in (c.get("points") or []) if isinstance(p, (list, tuple)) and len(p) >= 2],
+            }
+            for c in (corridors or [])
+            if isinstance(c, dict)
+        ],
+        key=lambda x: (x["id"], x["width"], json.dumps(x["points"])),
+    )
+    return hashlib.sha256(json.dumps(norm, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()[:16]
+
+
+def _locked_objects_digest(locked_map: dict[str, Any]) -> str:
+    norm = sorted(
+        [
+            {
+                "objectId": str(oid),
+                "name": str((entry or {}).get("name") or ""),
+                "radius": round(float((entry or {}).get("radius") or 8.0), 3),
+                "pos": [round(float(v), 3) for v in ((entry or {}).get("pos") or [0, 0, 0])[:3]],
+            }
+            for oid, entry in (locked_map or {}).items()
+            if isinstance(entry, dict)
+        ],
+        key=lambda x: x["objectId"],
+    )
+    return hashlib.sha256(json.dumps(norm, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()[:16]
+
+
+def _compute_preview_digest(
+    *,
+    params: dict[str, Any],
+    asset_versions: dict[str, str],
+    road_digest: str,
+    locked_digest: str,
+    placements: list[dict[str, Any]],
+) -> str:
+    pl_sig = [
+        {
+            "objectId": str(it.get("objectId") or ""),
+            "assetId": str(it.get("assetId") or ""),
+            "assetVersionId": str(it.get("assetVersionId") or ""),
+            "pos": [round(float(v), 3) for v in (it.get("pos") or [0, 0, 0])[:3]],
+            "rotY": round(float(it.get("rotY") or 0.0), 2),
+            "scale": round(float(it.get("scale") or 1.0), 3),
+            "layer": str(it.get("layer") or "default"),
+        }
+        for it in (placements or [])
+        if isinstance(it, dict)
+    ]
+    payload = {
+        "params": params,
+        "assetVersions": dict(sorted((str(k), str(v)) for k, v in (asset_versions or {}).items())),
+        "roadCorridorsDigest": str(road_digest or ""),
+        "lockedObjectsDigest": str(locked_digest or ""),
+        "placements": pl_sig,
+    }
+    return "prv_" + hashlib.sha256(
+        json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()[:20]
+
+
+def _placement_in_region(item: dict[str, Any], region: list[float], *, eps: float = 0.05) -> bool:
+    if not isinstance(region, list) or len(region) != 4:
+        return False
+    pos = item.get("pos")
+    if not isinstance(pos, list) or len(pos) < 3:
+        return False
+    x1, z1 = min(float(region[0]), float(region[2])), min(float(region[1]), float(region[3]))
+    x2, z2 = max(float(region[0]), float(region[2])), max(float(region[1]), float(region[3]))
+    px, pz = float(pos[0]), float(pos[2])
+    return (x1 - eps) <= px <= (x2 + eps) and (z1 - eps) <= pz <= (z2 + eps)
+
+
 def build_place_map_batch_luau(placements: list[dict[str, Any]], container_name: str = "__GAS_MAP_WORLD__") -> str:
     """Create a batch of map objects with stable GameCraftObjectId, Layer, AssetId, snap-to-ground, and optional Light."""
     asset_defs, compact_instances = _compact_placements(placements)
@@ -750,17 +828,99 @@ async def scatter_request(editor, payload, *, apply=False, bridge=None):
                     exp_pl = payload["expectedPlacements"]
                     if not isinstance(exp_pl, list) or _strip_shared_nones(exp_pl) != _strip_shared_nones(frozen_placements):
                         return {"ok": False, "error": "落点已变化，请重新预览后再写入。"}
-                # Reject if current asset version explicitly passed does not match plan digest/versions
+                # N13 stale preview protection: check protection zones, locks, and asset versions
+                live_state = editor._load()
+                editor.library.refresh()
+                cur_road_digest = _road_corridors_digest(live_state.get("roadCorridors") or [])
+                cur_locked_digest = _locked_objects_digest(live_state.get("lockedObjects") or {})
+                stale_reasons: list[str] = []
+                if saved_plan.get("roadCorridorsDigest") and cur_road_digest != saved_plan["roadCorridorsDigest"]:
+                    stale_reasons.append("road_corridors_changed")
+                if saved_plan.get("lockedObjectsDigest") and cur_locked_digest != saved_plan["lockedObjectsDigest"]:
+                    stale_reasons.append("locked_objects_changed")
+                if stale_reasons:
+                    return {
+                        "ok": False,
+                        "errorCode": "PREVIEW_STALE",
+                        "staleReasons": stale_reasons,
+                        "error": "保护区或锁定对象已变化，旧预览摘要已失效，请重新预览后再写入。",
+                    }
+                saved_versions = dict(saved_plan.get("assetVersions") or {})
                 req_versions = payload.get("assetVersions")
-                if isinstance(req_versions, dict) and saved_plan.get("assetVersions"):
-                    if req_versions != saved_plan["assetVersions"]:
-                        return {"ok": False, "error": "资产版本已变化，请重新预览后再写入。"}
+                if isinstance(req_versions, dict) and saved_versions:
+                    if req_versions != saved_versions:
+                        return {
+                            "ok": False,
+                            "errorCode": "PREVIEW_STALE",
+                            "staleReasons": ["asset_version_mismatch"],
+                            "error": "资产版本已变化，请重新预览后再写入。",
+                        }
+                live_versions: dict[str, str] = {}
+                for aid in saved_versions:
+                    lib_asset = editor.library.get_asset(aid)
+                    if lib_asset is not None:
+                        live_versions[aid] = str(lib_asset.get("assetVersionId") or lib_asset.get("versionId") or saved_versions[aid])
+                    else:
+                        live_versions[aid] = saved_versions[aid]
+                live_asset_changed = bool(saved_versions) and (live_versions != saved_versions)
+                supplied_digest = str(payload.get("previewDigest") or payload.get("expectedPreviewDigest") or "").strip()
+                if supplied_digest:
+                    saved_digest = str(saved_plan.get("previewDigest") or "")
+                    live_digest = _compute_preview_digest(
+                        params=saved_plan.get("params") or req_params,
+                        asset_versions=live_versions,
+                        road_digest=cur_road_digest,
+                        locked_digest=cur_locked_digest,
+                        placements=frozen_placements,
+                    )
+                    if supplied_digest != saved_digest or (live_asset_changed and supplied_digest != live_digest):
+                        reasons = ["preview_digest_mismatch"]
+                        if live_asset_changed:
+                            reasons.append("asset_version_replaced")
+                        return {
+                            "ok": False,
+                            "errorCode": "PREVIEW_DIGEST_STALE",
+                            "staleReasons": reasons,
+                            "error": "预览摘要已失效（保护区/锁定/种子或资产版本已变化），请重新预览后再写入。",
+                        }
+                elif payload.get("requireLatestAssetVersions") and live_asset_changed:
+                    return {
+                        "ok": False,
+                        "errorCode": "PREVIEW_DIGEST_STALE",
+                        "staleReasons": ["asset_version_replaced"],
+                        "error": "资产版本已更新，请重新预览后再写入。",
+                    }
+                # Per-item target boundary & version validation (neighbor 0 writes)
+                plan_region = req_params["region"]
+                out_of_region = [str(it.get("objectId") or "") for it in frozen_placements if not _placement_in_region(it, plan_region)]
+                if out_of_region:
+                    return {
+                        "ok": False,
+                        "errorCode": "OUT_OF_REGION",
+                        "outOfRegionIds": out_of_region,
+                        "error": f"检测到 {len(out_of_region)} 个目标超出预览区域边界，已拒绝写入（邻区 0 写入）。",
+                    }
+                ver_mismatch = [
+                    str(it.get("objectId") or "")
+                    for it in frozen_placements
+                    if saved_versions.get(str(it.get("assetId") or ""))
+                    and str(it.get("assetVersionId") or "") != saved_versions[str(it.get("assetId") or "")]
+                ]
+                if ver_mismatch:
+                    return {
+                        "ok": False,
+                        "errorCode": "ASSET_VERSION_MISMATCH",
+                        "mismatchedObjectIds": ver_mismatch,
+                        "error": "部分目标的资产版本与预览快照不一致，已拒绝写入。",
+                    }
                 plan_meta = {
                     "projectId": req_project_id,
                     "planId": plan_id,
+                    "previewDigest": str(saved_plan.get("previewDigest") or ""),
                     "seed": req_params["seed"],
                     "region": req_params["region"],
-                    "assetVersions": dict(saved_plan.get("assetVersions") or {}),
+                    "assetVersions": saved_versions,
+                    "placedVersionMode": "frozen_snapshot" if live_asset_changed else "current",
                     "estimatedTriangles": sum(int(it.get("triangles") or 120) for it in frozen_placements),
                 }
                 total_tris = plan_meta["estimatedTriangles"]
@@ -776,7 +936,11 @@ async def scatter_request(editor, payload, *, apply=False, bridge=None):
                 if out.get("ok"):
                     from .creation_flow import build_operation_envelope
                     out["planId"] = plan_id
-                    out["assetVersions"] = dict(saved_plan.get("assetVersions") or {})
+                    out["previewDigest"] = str(saved_plan.get("previewDigest") or "")
+                    out["assetVersions"] = saved_versions
+                    out["liveAssetVersionChanged"] = live_asset_changed
+                    out["placedVersionMode"] = plan_meta["placedVersionMode"]
+                    out["neighborWrites"] = 0
                     out["estimate"] = {
                         "ok": True,
                         "seed": req_params["seed"],
@@ -789,7 +953,7 @@ async def scatter_request(editor, payload, *, apply=False, bridge=None):
                         project_id=req_project_id,
                         engine_session_id=str((out.get("batch") or {}).get("studioId") or expected_sid),
                         target_ids=[str(o.get("objectId") or "") for o in (out.get("objects") or []) if isinstance(o, dict)],
-                        base_revision=",".join(f"{k}:{v}" for k, v in sorted((saved_plan.get("assetVersions") or {}).items())),
+                        base_revision=",".join(f"{k}:{v}" for k, v in sorted(saved_versions.items())),
                         plan_id=plan_id,
                         operation_id=str(out.get("batchId") or ""),
                     )
@@ -824,12 +988,24 @@ async def scatter_request(editor, payload, *, apply=False, bridge=None):
         if generated:
             asset_versions[generated["assetId"]] = generated["assetVersionId"]
         editor._state = editor._load()
+        road_digest = str(plan.get("roadCorridorsDigest") or _road_corridors_digest(editor._state.get("roadCorridors") or []))
+        locked_digest = str(plan.get("lockedObjectsDigest") or _locked_objects_digest(editor._state.get("lockedObjects") or {}))
+        preview_digest = _compute_preview_digest(
+            params=req_params,
+            asset_versions=asset_versions,
+            road_digest=road_digest,
+            locked_digest=locked_digest,
+            placements=plan.get("placements") or [],
+        )
         plans = editor._state.setdefault("scatterPlans", {})
         # Prune expired entries first
         for pk in [k for k, v in plans.items() if v.get("expiresAt") and now_ts > int(v["expiresAt"])]:
             plans.pop(pk, None)
         plans[plan_id] = {
             "planId": plan_id,
+            "previewDigest": preview_digest,
+            "roadCorridorsDigest": road_digest,
+            "lockedObjectsDigest": locked_digest,
             "projectId": req_project_id,
             "studioId": sid,
             "params": req_params,
@@ -845,6 +1021,9 @@ async def scatter_request(editor, payload, *, apply=False, bridge=None):
                 plans.pop(k, None)
         editor._save()
         plan["planId"] = plan_id
+        plan["previewDigest"] = preview_digest
+        plan["roadCorridorsDigest"] = road_digest
+        plan["lockedObjectsDigest"] = locked_digest
         plan["studioId"] = sid
         plan["assetVersions"] = asset_versions
     return plan
@@ -1443,7 +1622,8 @@ class MapEditorEngine:
         keepouts = list(self._state["lockedObjects"].values()) + list(extra_keepouts or [])
         corridors = list(self._state["roadCorridors"])
         reg_tag = hashlib.sha1(f"{x1:.2f},{z1:.2f},{x2:.2f},{z2:.2f}|{','.join(sorted(asset_ids))}|{layer}".encode("utf-8")).hexdigest()[:6]
-        placed, skipped_locked, skipped_road = [], 0, 0
+        placed, skipped_locked, skipped_road, skipped_spacing = [], 0, 0, 0
+        skipped_items: list[dict[str, Any]] = []
         for _ in range(target_n * 24):
             if len(placed) >= target_n:
                 break
@@ -1451,13 +1631,28 @@ class MapEditorEngine:
             asset = assets[rng.randrange(len(assets))]
             fp = asset.get("footprint") or [4.0, 4.0, 4.0]
             arad = max(float(fp[0]), float(fp[2])) * 0.5
-            if any(math.hypot(px - float((ko.get("pos") or [0, 0, 0])[0]), pz - float((ko.get("pos") or [0, 0, 0])[2])) < (float(ko.get("radius") or 6.0) + arad) for ko in keepouts):
+            lock_blocker = next(
+                (ko for ko in keepouts if math.hypot(px - float((ko.get("pos") or [0, 0, 0])[0]), pz - float((ko.get("pos") or [0, 0, 0])[2])) < (float(ko.get("radius") or 6.0) + arad)),
+                None,
+            )
+            if lock_blocker is not None:
                 skipped_locked += 1
+                if len(skipped_items) < 32:
+                    skipped_items.append({"reason": "locked_keepout", "pos": [px, 0.0, pz], "blockerId": str(lock_blocker.get("objectId") or lock_blocker.get("name") or "keepout")})
                 continue
-            if any(_dist_to_corridor_2d(px, pz, cor) < (float(cor.get("width") or 8.0) * 0.5 + arad) for cor in corridors):
+            road_blocker = next(
+                (cor for cor in corridors if _dist_to_corridor_2d(px, pz, cor) < (float(cor.get("width") or 8.0) * 0.5 + arad)),
+                None,
+            )
+            if road_blocker is not None:
                 skipped_road += 1
+                if len(skipped_items) < 32:
+                    skipped_items.append({"reason": "road_corridor", "pos": [px, 0.0, pz], "blockerId": str(road_blocker.get("id") or "road")})
                 continue
             if any(math.hypot(px - it["pos"][0], pz - it["pos"][2]) < float(min_spacing) for it in placed):
+                skipped_spacing += 1
+                if len(skipped_items) < 32:
+                    skipped_items.append({"reason": "min_spacing", "pos": [px, 0.0, pz], "blockerId": ""})
                 continue
             idx = len(placed) + 1
             item_entry = {
@@ -1481,7 +1676,69 @@ class MapEditorEngine:
             placed.append(item_entry)
         total_tris = sum(int(it["triangles"]) for it in placed)
         tier = "low" if total_tris <= 8000 else ("medium" if total_tris <= 25000 else "high")
-        return {"ok": True, "seed": int(seed), "region": [x1, z1, x2, z2], "estimatedCount": len(placed), "estimatedTriangles": total_tris, "performanceTier": tier, "skippedByLocked": skipped_locked, "skippedByRoad": skipped_road, "placements": placed}
+        road_digest = _road_corridors_digest(corridors)
+        locked_digest = _locked_objects_digest(self._state["lockedObjects"])
+        asset_versions = {
+            str(a["assetId"]): str(a.get("assetVersionId") or a.get("versionId") or f"av_{a['assetId']}_v1")
+            for a in assets
+        }
+        norm_params = _normalize_scatter_params({
+            "region": [x1, z1, x2, z2],
+            "asset_ids": asset_ids,
+            "density": density,
+            "min_spacing": min_spacing,
+            "seed": seed,
+            "max_items": max_items,
+            "layer": layer,
+            "extra_keepouts": extra_keepouts,
+        })
+        preview_digest = _compute_preview_digest(
+            params=norm_params,
+            asset_versions=asset_versions,
+            road_digest=road_digest,
+            locked_digest=locked_digest,
+            placements=placed,
+        )
+        affected_bounds = None
+        if placed:
+            affected_bounds = [
+                round(min(it["pos"][0] for it in placed), 2),
+                round(min(it["pos"][2] for it in placed), 2),
+                round(max(it["pos"][0] for it in placed), 2),
+                round(max(it["pos"][2] for it in placed), 2),
+            ]
+        return {
+            "ok": True,
+            "seed": int(seed),
+            "region": [x1, z1, x2, z2],
+            "estimatedCount": len(placed),
+            "estimatedTriangles": total_tris,
+            "performanceTier": tier,
+            "skippedByLocked": skipped_locked,
+            "skippedByRoad": skipped_road,
+            "skippedBySpacing": skipped_spacing,
+            "skippedItems": skipped_items,
+            "lockedKeepoutIds": sorted(str(k) for k in self._state["lockedObjects"]),
+            "roadCorridorIds": sorted(str(c.get("id") or "") for c in corridors),
+            "assetVersions": asset_versions,
+            "roadCorridorsDigest": road_digest,
+            "lockedObjectsDigest": locked_digest,
+            "previewDigest": preview_digest,
+            "previewSummary": {
+                "added": len(placed),
+                "adjusted": 0,
+                "skipped": skipped_locked + skipped_road + skipped_spacing,
+                "skippedByLocked": skipped_locked,
+                "skippedByRoad": skipped_road,
+                "skippedBySpacing": skipped_spacing,
+                "lockedObjectCount": len(self._state["lockedObjects"]),
+                "roadCorridorCount": len(corridors),
+                "affectedBounds": affected_bounds,
+                "regionBounds": [x1, z1, x2, z2],
+                "neighborWrites": 0,
+            },
+            "placements": placed,
+        }
 
     async def _require_studio(self, bridge: Any, expected_studio_id: str = "") -> tuple[str | None, str]:
         studios = await bridge.list_studios(poll_attempts=1, poll_delay=0.06)
@@ -1536,14 +1793,39 @@ class MapEditorEngine:
                     or any(abs(live["pos"][i] - item["pos"][i]) > 0.1 for i in (0, 2))):
                 missing.append(oid)
         if missing:
-            return {"ok": False, "status": "unverified", "error": f"有 {len(missing)} 个物件未通过回读，请检查实机，暂勿重复提交。", "missingObjectIds": missing}
+            missing_set = set(missing)
+            item_results = [
+                {
+                    "objectId": oid,
+                    "assetId": planned[oid].get("assetId"),
+                    "assetVersionId": planned[oid].get("assetVersionId"),
+                    "status": "missing" if oid in missing_set else "verified",
+                }
+                for oid in oids
+            ]
+            return {"ok": False, "status": "unverified", "error": f"有 {len(missing)} 个物件未通过回读，请检查实机，暂勿重复提交。", "missingObjectIds": missing, "itemResults": item_results}
         committed_map: dict[str, dict[str, Any]] = {}
+        item_results: list[dict[str, Any]] = []
         for oid in oids:
             obj_copy = dict(objs_map[oid])
             pl_av = planned[oid].get("assetVersionId")
             if pl_av and not obj_copy.get("assetVersionId"):
                 obj_copy["assetVersionId"] = str(pl_av)
             committed_map[oid] = obj_copy
+            item_results.append({
+                "objectId": oid,
+                "assetId": planned[oid].get("assetId"),
+                "assetVersionId": obj_copy.get("assetVersionId") or pl_av,
+                "status": "verified",
+            })
+        for oid in planned:
+            if oid not in committed_map:
+                item_results.append({
+                    "objectId": oid,
+                    "assetId": planned[oid].get("assetId"),
+                    "assetVersionId": planned[oid].get("assetVersionId"),
+                    "status": "blocked",
+                })
         batch = {
             "batchId": f"maptx_{uuid.uuid4().hex[:10]}",
             "studioId": sid,
@@ -1561,7 +1843,7 @@ class MapEditorEngine:
         batch["opSeq"] = self._next_op_seq()
         self._state["batches"].append(batch)
         self._save()
-        return {"ok": True, "batchId": batch["batchId"], "count": len(oids), "blocked": len(planned) - len(oids), "objects": [committed_map[oid] for oid in oids], "batch": batch}
+        return {"ok": True, "batchId": batch["batchId"], "count": len(oids), "blocked": len(planned) - len(oids), "objects": [committed_map[oid] for oid in oids], "itemResults": item_results, "batch": batch}
 
     async def place_asset(self, bridge: Any, *, studio_id: str = "", asset_id: str, pos: list[float], rot_y: float = 0.0, scale: float = 1.0, layer: str = "default", locked: bool = False, snap_to_ground: bool = True, name: str = "") -> dict[str, Any]:
         asset = self.library.get_asset(asset_id)
@@ -1785,7 +2067,7 @@ class MapEditorEngine:
             stack.append(batch["batchId"])
         self._save()
         self._sync_creation_flow_lifecycle(removed_ids=list(removable), batch_id=batch["batchId"])
-        return {"ok": True, "status": batch["status"], "batchId": batch["batchId"], "removedIds": removable, "preservedConflicts": conflicts}
+        return {"ok": True, "undoDomain": "objects", "status": batch["status"], "batchId": batch["batchId"], "removedIds": removable, "preservedConflicts": conflicts, "neighborWrites": 0}
 
 
 # ---------------------------------------------------------------------------
@@ -2749,6 +3031,7 @@ async def _map_engine_undo_terrain(
     self._save()
     return {
         "ok": True,
+        "undoDomain": "terrain",
         "opId": target["opId"],
         "status": final_status,
         "studioApplied": True,
@@ -2767,22 +3050,58 @@ def _map_engine_validate_spatial_layout(
     *,
     min_clearance: float = 4.0,
     max_ground_gap: float = 1.5,
+    floor_separation: float = 10.0,
+    intentional_suspended_ids: list[str] | set[str] | None = None,
+    hollow_object_ids: list[str] | set[str] | None = None,
+    raycast_samples: dict[str, dict[str, Any]] | None = None,
+    coverage_complete: bool = True,
+    uncovered_reasons: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Audit active map batches for road intrusion, overlap collision, floating, lock integrity, and nav clearance."""
+    """Read-only spatial audit distinguishing measured facts, suspect items, and uncovered checks (J03/N12)."""
     self._state = self._load()
     active_objs: list[dict[str, Any]] = []
     for b in self._state.get("batches", []):
         if b.get("status") == "undone":
             continue
+        removed_set = set(b.get("removedIds") or [])
         for oid, obj in (b.get("committedObjects") or {}).items():
+            if oid in removed_set:
+                continue
             entry = dict(obj)
             entry.setdefault("objectId", oid)
             entry.setdefault("batchId", b.get("batchId"))
             active_objs.append(entry)
 
+    suspended_set = {str(x) for x in (intentional_suspended_ids or []) if x}
+    hollow_set = {str(x) for x in (hollow_object_ids or []) if x}
+    rc_map = raycast_samples if isinstance(raycast_samples, dict) else {}
+
     issues: list[dict[str, Any]] = []
+    measured_facts: list[dict[str, Any]] = []
+    suspect_items: list[dict[str, Any]] = []
+    uncovered_checks: list[str] = list(uncovered_reasons or [])
+    if not rc_map:
+        uncovered_checks.append("live_raycast_ground_probe")
+    if not hollow_set:
+        uncovered_checks.append("hollow_mesh_exact_collision")
+    uncovered_checks.append("hidden_under_bridge_geometry")
+
     roads = self._state.get("roadCorridors", [])
     locked_map = self._state.get("lockedObjects", {})
+
+    def _is_suspended(obj: dict[str, Any], oid: str) -> bool:
+        return (
+            oid in suspended_set
+            or bool(obj.get("suspended"))
+            or bool(obj.get("intentionalSuspension"))
+            or bool(obj.get("preserveHanging"))
+        )
+
+    def _floor_key(obj: dict[str, Any]) -> Any:
+        for fk in ("floor", "floorIndex", "elevationLayer"):
+            if obj.get(fk) is not None:
+                return obj.get(fk)
+        return None
 
     for obj in active_objs:
         pos = obj.get("pos") or [0.0, 0.0, 0.0]
@@ -2794,44 +3113,145 @@ def _map_engine_validate_spatial_layout(
             if len(pts) >= 2:
                 dist = _dist_to_corridor_2d(px, pz, rc)
                 if dist < half_w:
-                    issues.append({
+                    item = {
                         "severity": "error",
                         "code": "road_intrusion",
+                        "category": "measured",
                         "objectId": oid,
                         "detail": f"物件 {oid} 入侵道路走廊 {rc.get('id')}（距中心线 {dist:.1f} < 半宽 {half_w:.1f}）",
-                    })
-        if py > max_ground_gap or py < -max_ground_gap:
-            issues.append({
+                    }
+                    issues.append(item)
+                    measured_facts.append(item)
+        # Protected zone / locked object keepout intrusion check
+        if oid not in locked_map and not obj.get("locked"):
+            fp = obj.get("footprint") or [2.0, 2.0, 2.0]
+            obj_rad = max(float(fp[0]), float(fp[2])) * 0.5
+            for loid, lo in locked_map.items():
+                lpos = lo.get("pos") or [0.0, 0.0, 0.0]
+                lrad = float(lo.get("radius") or 6.0)
+                ldist = math.hypot(px - float(lpos[0]), pz - float(lpos[2]))
+                if ldist < lrad + obj_rad:
+                    item = {
+                        "severity": "warning",
+                        "code": "locked_keepout_intrusion",
+                        "category": "measured",
+                        "objectId": oid,
+                        "otherObjectId": str(loid),
+                        "detail": f"物件 {oid} 进入保护/锁定对象 {loid} 留白范围（距 {ldist:.1f} < 保护半径 {lrad + obj_rad:.1f}）",
+                    }
+                    issues.append(item)
+                    measured_facts.append(item)
+        # Raycast glass occlusion check
+        rc_sample = rc_map.get(oid)
+        if isinstance(rc_sample, dict) and rc_sample.get("hit"):
+            mat = str(rc_sample.get("material") or "")
+            trans = rc_sample.get("transparency")
+            if rc_sample.get("isGlassLike") or mat == "Glass" or (isinstance(trans, (int, float)) and trans >= 0.5):
+                item = {
+                    "severity": "warning",
+                    "code": "glass_raycast_occlusion",
+                    "category": "suspect",
+                    "objectId": oid,
+                    "detail": f"物件 {oid} 下方射线命中透明/玻璃表面（材质 {mat or 'Glass'}，透明度 {trans}），更深层几何未覆盖",
+                }
+                issues.append(item)
+                suspect_items.append(item)
+                if "geometry_behind_transparent_surface" not in uncovered_checks:
+                    uncovered_checks.append("geometry_behind_transparent_surface")
+        # Elevation / floating vs intentional suspension
+        if _is_suspended(obj, oid):
+            fact = {
+                "severity": "info",
+                "code": "intentional_suspension_preserved",
+                "category": "measured",
+                "objectId": oid,
+                "detail": f"物件 {oid} 已标注为刻意悬吊/悬挂（Y={py:.2f}），保留不报悬空故障",
+            }
+            measured_facts.append(fact)
+        elif py > max_ground_gap or py < -max_ground_gap:
+            item = {
                 "severity": "warning",
                 "code": "floating_or_buried",
+                "category": "measured" if oid in rc_map else "suspect",
                 "objectId": oid,
                 "detail": f"物件 {oid} 高度 Y={py:.2f} 超出地面容差 ±{max_ground_gap:.1f} studs",
-            })
+            }
+            issues.append(item)
+            if oid in rc_map:
+                measured_facts.append(item)
+            else:
+                suspect_items.append(item)
 
     n = len(active_objs)
     for i in range(n):
-        p1 = active_objs[i].get("pos") or [0.0, 0.0, 0.0]
-        oid1 = str(active_objs[i].get("objectId") or "")
+        obj1 = active_objs[i]
+        p1 = obj1.get("pos") or [0.0, 0.0, 0.0]
+        oid1 = str(obj1.get("objectId") or "")
+        f1 = _floor_key(obj1)
         for j in range(i + 1, n):
-            p2 = active_objs[j].get("pos") or [0.0, 0.0, 0.0]
-            oid2 = str(active_objs[j].get("objectId") or "")
+            obj2 = active_objs[j]
+            p2 = obj2.get("pos") or [0.0, 0.0, 0.0]
+            oid2 = str(obj2.get("objectId") or "")
+            f2 = _floor_key(obj2)
             d2d = math.hypot(float(p1[0]) - float(p2[0]), float(p1[2]) - float(p2[2]))
-            if d2d < 1.2:
-                issues.append({
-                    "severity": "error",
-                    "code": "overlap_collision",
+            if d2d >= min_clearance:
+                continue
+            dy = abs(float(p1[1]) - float(p2[1]))
+            cross_floor = (f1 is not None and f2 is not None and f1 != f2) or dy >= float(floor_separation)
+            if cross_floor:
+                item = {
+                    "severity": "info",
+                    "code": "cross_floor_projection_overlap",
+                    "category": "suspect",
                     "objectId": oid1,
                     "otherObjectId": oid2,
-                    "detail": f"物件 {oid1} 与 {oid2} 间距仅 {d2d:.2f} studs，存在穿模重叠风险",
-                })
-            elif d2d < min_clearance:
-                issues.append({
+                    "detail": f"物件 {oid1} 与 {oid2} 水平投影接近（{d2d:.2f} studs）但处于不同楼层/高度层（ΔY={dy:.2f}），禁止跨层自动改写",
+                }
+                issues.append(item)
+                suspect_items.append(item)
+                continue
+            is_hollow = (
+                oid1 in hollow_set
+                or oid2 in hollow_set
+                or bool(obj1.get("isHollow"))
+                or bool(obj1.get("hollow"))
+                or bool(obj2.get("isHollow"))
+                or bool(obj2.get("hollow"))
+            )
+            if d2d < 1.2:
+                if is_hollow:
+                    item = {
+                        "severity": "warning",
+                        "code": "suspect_bbox_overlap",
+                        "category": "suspect",
+                        "objectId": oid1,
+                        "otherObjectId": oid2,
+                        "detail": f"物件 {oid1} 与 {oid2} 存在空心模型包围盒相交疑点（水平距 {d2d:.2f} studs），需精确几何或实机复核",
+                    }
+                    issues.append(item)
+                    suspect_items.append(item)
+                else:
+                    item = {
+                        "severity": "error",
+                        "code": "overlap_collision",
+                        "category": "measured",
+                        "objectId": oid1,
+                        "otherObjectId": oid2,
+                        "detail": f"物件 {oid1} 与 {oid2} 间距仅 {d2d:.2f} studs，存在穿模重叠风险",
+                    }
+                    issues.append(item)
+                    measured_facts.append(item)
+            else:
+                item = {
                     "severity": "info",
                     "code": "nav_clearance",
+                    "category": "measured",
                     "objectId": oid1,
                     "otherObjectId": oid2,
                     "detail": f"物件 {oid1} 与 {oid2} 净距 {d2d:.2f} < 通行最小间距 {min_clearance:.1f} studs",
-                })
+                }
+                issues.append(item)
+                measured_facts.append(item)
 
     errors = sum(1 for x in issues if x["severity"] == "error")
     warnings = sum(1 for x in issues if x["severity"] == "warning")
@@ -2842,10 +3262,14 @@ def _map_engine_validate_spatial_layout(
     if any(x["code"] == "overlap_collision" for x in issues):
         auto_fix.append("对穿模重叠物件增大散点 minSpacing 或执行单对象平移")
     if any(x["code"] == "floating_or_buried" for x in issues):
-        auto_fix.append("对悬空/埋地物件重新执行 snapToGround 五点贴地落位")
+        auto_fix.append("对悬空/埋地物件重新执行 snapToGround 五点贴地落位（先确认非刻意悬吊）")
 
+    eff_coverage = bool(coverage_complete) and not bool(uncovered_checks)
     return {
         "ok": True,
+        "readOnly": True,
+        "mutated": False,
+        "coverageComplete": eff_coverage,
         "objectCount": len(active_objs),
         "roadCount": len(roads),
         "lockedCount": len(locked_map),
@@ -2855,6 +3279,9 @@ def _map_engine_validate_spatial_layout(
         "warningCount": warnings,
         "issueCount": len(issues),
         "issues": issues,
+        "measuredFacts": measured_facts,
+        "suspectItems": suspect_items,
+        "uncoveredChecks": list(dict.fromkeys(uncovered_checks)),
         "autoFixPlan": auto_fix,
     }
 
@@ -2871,17 +3298,201 @@ async def _map_engine_apply_atmosphere_preset(
         for k, v in overrides.items():
             if v is not None:
                 base[k] = v
+    self._state = self._load()
+    prev_atmo = json.loads(json.dumps(self._state["activeAtmosphere"])) if isinstance(self._state.get("activeAtmosphere"), dict) else None
     luau = build_apply_atmosphere_luau(base)
     studio_applied = False
+    sid = ""
     if bridge is not None:
         sid, _err = await self._require_studio(bridge, "")
         if sid:
             res = await bridge.execute_luau(luau, studio_id=sid, timeout=12.0)
             studio_applied = bool(isinstance(res, dict) and res.get("ok") is True)
-    self._state = self._load()
+    op_rec = {
+        "opId": f"atmo_{uuid.uuid4().hex[:8]}",
+        "presetId": str(base.get("id") or preset_id),
+        "previousAtmosphere": prev_atmo,
+        "atmosphere": base,
+        "studioApplied": studio_applied,
+        "studioId": sid if studio_applied else "",
+        "status": "committed" if studio_applied else "planned_offline",
+        "reversible": prev_atmo is not None,
+        "undoDomain": "atmosphere",
+        "createdAt": int(time.time()),
+    }
     self._state["activeAtmosphere"] = base
+    self._state.setdefault("atmosphereHistory", []).append(op_rec)
     self._save()
-    return {"ok": True, "atmosphere": base, "studioApplied": studio_applied, "luau": luau}
+    return {
+        "ok": True,
+        "undoDomain": "atmosphere",
+        "opId": op_rec["opId"],
+        "atmosphere": base,
+        "previousAtmosphere": prev_atmo,
+        "reversible": op_rec["reversible"],
+        "studioApplied": studio_applied,
+        "luau": luau,
+    }
+
+
+async def _map_engine_undo_atmosphere(
+    self: MapEditorEngine,
+    bridge: Any,
+    op_id: str | None = None,
+) -> dict[str, Any]:
+    """Independently restore a previous Lighting/Atmosphere preset without touching objects or terrain."""
+    self._state = self._load()
+    hist = self._state.setdefault("atmosphereHistory", [])
+    target = None
+    for item in reversed(hist):
+        if item.get("status") == "undone":
+            continue
+        if op_id is None or item.get("opId") == op_id:
+            target = item
+            break
+    if not target:
+        return {"ok": False, "undoDomain": "atmosphere", "error": "没有可撤回的光照/氛围记录。"}
+    prev = target.get("previousAtmosphere")
+    if not isinstance(prev, dict):
+        return {
+            "ok": False,
+            "undoDomain": "atmosphere",
+            "opId": target["opId"],
+            "studioApplied": False,
+            "error": "缺少切换前的光照/氛围快照，无法独立恢复。",
+        }
+    luau = build_apply_atmosphere_luau(prev)
+    studio_applied = False
+    if target.get("studioApplied"):
+        if bridge is None:
+            return {
+                "ok": False,
+                "undoDomain": "atmosphere",
+                "opId": target["opId"],
+                "studioApplied": False,
+                "error": "Studio 未连接，无法恢复实机光照/氛围。",
+            }
+        sid, err = await self._require_studio(bridge, str(target.get("studioId") or ""))
+        if not sid:
+            return {"ok": False, "undoDomain": "atmosphere", "opId": target["opId"], "studioApplied": False, "error": err}
+        res = await bridge.execute_luau(luau, studio_id=sid, timeout=12.0)
+        if not isinstance(res, dict) or res.get("ok") is not True:
+            return {"ok": False, "undoDomain": "atmosphere", "opId": target["opId"], "studioApplied": False, "error": str((res or {}).get("error") or "实机光照恢复失败")}
+        studio_applied = True
+    target["status"] = "undone"
+    target["undoneAt"] = int(time.time())
+    self._state["activeAtmosphere"] = prev
+    self._save()
+    return {
+        "ok": True,
+        "undoDomain": "atmosphere",
+        "opId": target["opId"],
+        "status": "undone",
+        "restoredAtmosphere": prev,
+        "studioApplied": studio_applied,
+    }
+
+
+async def _map_engine_undo_batch_item(
+    self: MapEditorEngine,
+    bridge: Any,
+    object_id: str,
+    batch_id: str | None = None,
+    *,
+    force: bool = False,
+) -> dict[str, Any]:
+    """Undo a single object inside a batch while preserving all sibling and neighbor objects (C3/X04)."""
+    oid = str(object_id or "").strip()
+    if not oid:
+        return {"ok": False, "undoDomain": "objects", "status": "invalid_object_id", "error": "objectId required"}
+    async with self._undo_lock:
+        self._state = self._load()
+        target_batch = None
+        for b in reversed(self._state.get("batches") or []):
+            if batch_id and b.get("batchId") != batch_id:
+                continue
+            if oid in (b.get("objectIds") or []):
+                target_batch = b
+                break
+        if not target_batch:
+            return {"ok": False, "undoDomain": "objects", "status": "none", "objectId": oid, "error": f"未找到包含物件 {oid} 的批次记录。"}
+        already_removed = set(target_batch.get("removedIds") or [])
+        if oid in already_removed or target_batch.get("status") == "undone":
+            return {"ok": True, "undoDomain": "objects", "status": "already_undone", "batchId": target_batch["batchId"], "objectId": oid}
+        sid, err = await self._require_studio(bridge, str(target_batch.get("studioId") or ""))
+        if not sid:
+            return {"ok": False, "undoDomain": "objects", "status": "wrong_studio", "batchId": target_batch["batchId"], "objectId": oid, "error": err}
+        rb = await bridge.execute_luau(build_read_map_objects_luau([oid]), studio_id=sid, timeout=12.0)
+        live_map = rb.get("objects") if isinstance(rb, dict) and rb.get("ok") is True else None
+        if live_map == []:
+            live_map = {}
+        if not isinstance(live_map, dict):
+            return {"ok": False, "undoDomain": "objects", "status": "unverified", "objectId": oid, "error": "未能读取目标物件，未执行单项撤销。"}
+        live = live_map.get(oid)
+        if not live:
+            return {"ok": False, "undoDomain": "objects", "status": "already_missing", "batchId": target_batch["batchId"], "objectId": oid, "error": "目标物件在实机中已不存在。"}
+        if live.get("locked") or oid in (self._state.get("lockedObjects") or {}):
+            return {
+                "ok": False,
+                "undoDomain": "objects",
+                "status": "conflict",
+                "batchId": target_batch["batchId"],
+                "objectId": oid,
+                "conflicts": [{"objectId": oid, "reason": "locked", "name": live.get("name")}],
+                "error": f"物件 {oid} 已锁定，已阻止单项撤销。",
+            }
+        orig = (target_batch.get("committedObjects") or {}).get(oid) or {}
+        changed = [
+            k for k in set(orig) | set(live)
+            if k != "locked"
+            and not (k == "assetVersionId" and k not in live)
+            and orig.get(k) != live.get(k)
+        ]
+        if not orig or live.get("objectId") != oid or (changed and not force):
+            return {
+                "ok": False,
+                "undoDomain": "objects",
+                "status": "conflict",
+                "batchId": target_batch["batchId"],
+                "objectId": oid,
+                "conflicts": [{"objectId": oid, "reason": "manual_edit", "fields": sorted(changed)}],
+                "error": f"物件 {oid} 已被手动修改，已阻止单项撤销。",
+            }
+        del_res = await bridge.execute_luau(build_delete_map_objects_luau([oid], {oid: live}), studio_id=sid, timeout=12.0)
+        if not isinstance(del_res, dict) or del_res.get("ok") is not True:
+            return {"ok": False, "undoDomain": "objects", "status": "delete_failed", "batchId": target_batch["batchId"], "objectId": oid, "error": "实机删除失败。"}
+        removed = del_res.get("removed")
+        if not isinstance(removed, list) or sorted(removed) != [oid]:
+            return {"ok": False, "undoDomain": "objects", "status": "unverified", "batchId": target_batch["batchId"], "objectId": oid, "error": "实际删除清单与请求不符。"}
+        after = await bridge.execute_luau(build_read_map_objects_luau([oid]), studio_id=sid, timeout=12.0)
+        remaining_map = after.get("objects") if isinstance(after, dict) and after.get("ok") is True else None
+        if remaining_map == []:
+            remaining_map = {}
+        if not isinstance(remaining_map, dict) or oid in remaining_map:
+            return {"ok": False, "undoDomain": "objects", "status": "unverified", "batchId": target_batch["batchId"], "objectId": oid, "error": "无法确认目标物件已移除。"}
+        self._state = self._load()
+        target_batch = self._find_batch(target_batch["batchId"])
+        if not target_batch:
+            return {"ok": False, "undoDomain": "objects", "status": "unverified", "error": "地图记录已变动。"}
+        rem_list = list(dict.fromkeys([*(target_batch.get("removedIds") or []), oid]))
+        all_oids = list(target_batch.get("objectIds") or [])
+        remaining_oids = [x for x in all_oids if x not in set(rem_list)]
+        target_batch["removedIds"] = rem_list
+        target_batch["status"] = "undone" if not remaining_oids else "partially_undone"
+        if target_batch["status"] == "undone":
+            target_batch["undoneAt"] = int(time.time())
+        self._save()
+        self._sync_creation_flow_lifecycle(removed_ids=[oid], batch_id=target_batch["batchId"])
+        return {
+            "ok": True,
+            "undoDomain": "objects",
+            "status": target_batch["status"],
+            "batchId": target_batch["batchId"],
+            "objectId": oid,
+            "removedIds": [oid],
+            "remainingObjectIds": remaining_oids,
+            "neighborWrites": 0,
+        }
 
 
 def _map_engine_manage_layer(
@@ -3461,6 +4072,8 @@ MapEditorEngine.sculpt_terrain = _map_engine_sculpt_terrain
 MapEditorEngine.undo_terrain_op = _map_engine_undo_terrain
 MapEditorEngine.validate_spatial_layout = _map_engine_validate_spatial_layout
 MapEditorEngine.apply_atmosphere_preset = _map_engine_apply_atmosphere_preset
+MapEditorEngine.undo_atmosphere_op = _map_engine_undo_atmosphere
+MapEditorEngine.undo_batch_item = _map_engine_undo_batch_item
 MapEditorEngine.manage_layer = _map_engine_manage_layer
 MapEditorEngine.undo_batches = _map_engine_undo_batches
 MapEditorEngine.redo_last_batch = _map_engine_redo_last_batch

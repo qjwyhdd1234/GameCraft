@@ -97,6 +97,7 @@ if q.op == "overview" then
     local classCounts = {}
     local total = 0
     local truncated = false
+    local depthTruncated = false
     local minX, minY, minZ = math.huge, math.huge, math.huge
     local maxX, maxY, maxZ = -math.huge, -math.huge, -math.huge
     local hasBounds = false
@@ -148,6 +149,8 @@ if q.op == "overview" then
                 end
                 if depth < maxDepth then
                     walk(child, depth + 1)
+                elseif #child:GetChildren() > 0 then
+                    depthTruncated = true
                 end
             end
         end
@@ -171,6 +174,15 @@ if q.op == "overview" then
         ambient = rgb(lightingSvc.Ambient),
         outdoorAmbient = rgb(lightingSvc.OutdoorAmbient),
     }
+    local coverageComplete = (not truncated) and (not depthTruncated)
+    local coverageReason = ""
+    if truncated and depthTruncated then
+        coverageReason = "max_items_and_depth_reached"
+    elseif truncated then
+        coverageReason = "max_items_reached"
+    elseif depthTruncated then
+        coverageReason = "max_depth_reached"
+    end
     return reply({
         ok = true,
         root = rootObj:GetFullName(),
@@ -181,6 +193,9 @@ if q.op == "overview" then
         lighting = lighting,
         items = items,
         truncated = truncated,
+        depthTruncated = depthTruncated,
+        coverageComplete = coverageComplete,
+        coverageReason = coverageReason,
     })
 end
 
@@ -211,6 +226,12 @@ if q.op == "probe" then
         if not res then
             return reply({ok = true, kind = kind, origin = vec(orig), hit = false})
         end
+        local hitInst = res.Instance
+        local hitTrans = hitInst:IsA("BasePart") and hitInst.Transparency or 0
+        local hitCollide = hitInst:IsA("BasePart") and hitInst.CanCollide or true
+        local isGlassLike = (res.Material == Enum.Material.Glass) or (hitTrans >= 0.5)
+        local floorAttr = hitInst:GetAttribute("GameCraftFloor")
+        local intentSusp = (hitInst:GetAttribute("GameCraftIntentionalSuspension") == true) or (hitInst:GetAttribute("GameCraftSuspended") == true)
         return reply({
             ok = true,
             kind = kind,
@@ -220,11 +241,16 @@ if q.op == "probe" then
             normal = vec(res.Normal),
             distance = res.Distance,
             material = res.Material.Name,
+            transparency = hitTrans,
+            canCollide = hitCollide,
+            isGlassLike = isGlassLike,
+            floorAttribute = floorAttr,
+            intentionalSuspension = intentSusp,
             instance = {
-                name = res.Instance.Name,
-                className = res.Instance.ClassName,
-                path = res.Instance:GetFullName(),
-                id = oid(res.Instance),
+                name = hitInst.Name,
+                className = hitInst.ClassName,
+                path = hitInst:GetFullName(),
+                id = oid(hitInst),
             },
         })
     elseif kind == "overlap" then
@@ -249,6 +275,10 @@ if q.op == "probe" then
                 position = vec(part.Position),
                 size = vec(part.Size),
                 material = part.Material.Name,
+                transparency = part.Transparency,
+                canCollide = part.CanCollide,
+                isGlassLike = (part.Material == Enum.Material.Glass) or (part.Transparency >= 0.5),
+                floorAttribute = part:GetAttribute("GameCraftFloor"),
             })
         end
         return reply({
@@ -408,28 +438,94 @@ end
 local function isSurfaceJoint(cls)
     return cls == "Snap" or cls == "Glue"
 end
-local function getJointsSafe(p)
-    local ok, list = pcall(function() return p:GetJoints() end)
-    if ok and type(list) == "table" then return list end
-    return {}
-end
 local function attachmentPart(att)
     if typeof(att) ~= "Instance" then return nil end
     local parent = att.Parent
     if parent and parent:IsA("BasePart") then return parent end
     return att:FindFirstAncestorWhichIsA("BasePart")
 end
+local function isRelevantConstraintClass(j)
+    if not j then return false end
+    return j:IsA("JointInstance") or j:IsA("WeldConstraint") or j:IsA("Constraint")
+end
+local function getJointsSafe(p)
+    local out = {}
+    local seenJ = {}
+    local function addJ(j)
+        if j and not seenJ[j] then
+            seenJ[j] = true
+            table.insert(out, j)
+        end
+    end
+    local ok, list = pcall(function() return p:GetJoints() end)
+    if ok and type(list) == "table" then
+        for _, j in ipairs(list) do addJ(j) end
+    end
+    for _, d in ipairs(p:GetDescendants()) do
+        if isRelevantConstraintClass(d) then addJ(d) end
+    end
+    return out
+end
+local function collectWorkspaceConstraintsFor(memberSet)
+    local extra = {}
+    if type(memberSet) ~= "table" or not next(memberSet) then return extra end
+    for _, d in ipairs(workspace:GetDescendants()) do
+        if isRelevantConstraintClass(d) then
+            local p0, p1 = nil, nil
+            local okP, rp0, rp1 = pcall(function() return d.Part0, d.Part1 end)
+            if okP then
+                p0, p1 = rp0, rp1
+            else
+                local okA, a0, a1 = pcall(function() return d.Attachment0, d.Attachment1 end)
+                if okA then
+                    p0 = a0 and attachmentPart(a0) or nil
+                    p1 = a1 and attachmentPart(a1) or nil
+                end
+            end
+            if (p0 and memberSet[p0]) or (p1 and memberSet[p1]) then
+                if p0 and memberSet[p0] then
+                    extra[p0] = extra[p0] or {}
+                    table.insert(extra[p0], d)
+                end
+                if p1 and memberSet[p1] and p1 ~= p0 then
+                    extra[p1] = extra[p1] or {}
+                    table.insert(extra[p1], d)
+                end
+            end
+        end
+    end
+    return extra
+end
+local function getJointsWithExtra(p, extraMap)
+    local base = getJointsSafe(p)
+    local ext = type(extraMap) == "table" and extraMap[p] or nil
+    if not ext then return base end
+    local seenJ = {}
+    for _, j in ipairs(base) do seenJ[j] = true end
+    for _, j in ipairs(ext) do
+        if j and not seenJ[j] then
+            seenJ[j] = true
+            table.insert(base, j)
+        end
+    end
+    return base
+end
+local extraConstraints = {}
 local function resolveJointEndpoints(j)
     local okP, p0, p1 = pcall(function() return j.Part0, j.Part1 end)
     if okP then
-        if p0 and p1 then return p0, p1, "parts" end
+        if p0 and p1 and p0:IsDescendantOf(workspace) and p1:IsDescendantOf(workspace) then
+            return p0, p1, "parts"
+        end
         return p0, p1, "unresolved"
     end
     local okA, a0, a1 = pcall(function() return j.Attachment0, j.Attachment1 end)
     if okA then
         local ap0 = a0 and attachmentPart(a0) or nil
         local ap1 = a1 and attachmentPart(a1) or nil
-        if ap0 and ap1 then return ap0, ap1, "attachments" end
+        if ap0 and ap1 and ap0:IsDescendantOf(workspace) and ap1:IsDescendantOf(workspace) then
+            return ap0, ap1, "attachments"
+        end
         return ap0, ap1, "unresolved"
     end
     return nil, nil, "unresolved"
@@ -457,10 +553,11 @@ end
 local function describe(p, memberSet)
     local x,y,z = p.CFrame:ToEulerAnglesXYZ()
     local isLocked = locked(p)
-    local joints = getJointsSafe(p)
+    local joints = getJointsWithExtra(p, extraConstraints)
     local connections = {}
     local jointTypeSet = {}
     local surfaceSnapOnly = #joints > 0
+    local internalConnectionCount = 0
     local externalConnectionCount = 0
     local unresolvedConnectionCount = 0
     for _,j in ipairs(joints) do
@@ -474,8 +571,10 @@ local function describe(p, memberSet)
             unresolvedConnectionCount = unresolvedConnectionCount + 1
         elseif status == "self" then
             scope = "internal"
+            internalConnectionCount = internalConnectionCount + 1
         elseif type(memberSet) == "table" and memberSet[other] then
             scope = "internal"
+            internalConnectionCount = internalConnectionCount + 1
         else
             scope = "external"
             externalConnectionCount = externalConnectionCount + 1
@@ -525,10 +624,12 @@ local function describe(p, memberSet)
             jointTypes=jointTypes,
             surfaceSnapOnly=surfaceSnapOnly,
             canDetachSurfaceSnaps=(not isLocked) and surfaceSnapOnly,
+            internalConnectionCount=internalConnectionCount,
             externalConnectionCount=externalConnectionCount,
             unresolvedConnectionCount=unresolvedConnectionCount,
             hasExternalConnections=externalConnectionCount > 0,
             hasUnresolvedConnections=unresolvedConnectionCount > 0,
+            selfClosed=(externalConnectionCount == 0 and unresolvedConnectionCount == 0),
         }}
     for _,child in ipairs(p:GetChildren()) do
         local item = metadata(child)
@@ -641,12 +742,15 @@ end
 local objects = {}
 local objectList = {}
 local memberSet = {}
+local readTruncated = false
+local readOverflowCount = 0
 local scanLimit = q.limit
 if q.readLimit and tonumber(q.readLimit) then
     scanLimit = math.max(q.limit or 96, math.min(512, tonumber(q.readLimit)))
 elseif q.op == "read" then
     scanLimit = math.max(q.limit or 96, 512)
 end
+local maxOverflowCount = 5000
 for _,root in ipairs(roots) do
     if not root:IsDescendantOf(workspace) then return fail("Select Workspace objects") end
     table.insert(state.roots,http:JSONEncode({root:GetFullName(),oid(root),debugId(root)}))
@@ -657,14 +761,25 @@ for _,root in ipairs(roots) do
             if id == "" then return fail("No stable part id available") end
             if objects[id] and objects[id] ~= p then return fail("Ambiguous part id") end
             if not objects[id] then
-                if #objectList >= scanLimit then return fail("Select fewer parts") end
-                objects[id]=p
-                memberSet[p]=true
-                table.insert(objectList,p)
+                if #objectList >= scanLimit then
+                    if q.op == "read" then
+                        readTruncated = true
+                        if readOverflowCount < maxOverflowCount then
+                            readOverflowCount = readOverflowCount + 1
+                        end
+                    else
+                        return fail("Select fewer parts")
+                    end
+                else
+                    objects[id]=p
+                    memberSet[p]=true
+                    table.insert(objectList,p)
+                end
             end
         end
     end
 end
+extraConstraints = collectWorkspaceConstraintsFor(memberSet)
 for _,p in ipairs(objectList) do
     table.insert(state.parts,describe(p, memberSet))
 end
@@ -679,7 +794,18 @@ if #roots == 1 and roots[1]:IsA("Model") then
 end
 if q.op == "read" then
     local cam=workspace.CurrentCamera
-    return reply({ok=true,state=state,focus=cam and vec(cam.Focus.Position)})
+    return reply({
+        ok=true,
+        state=state,
+        focus=cam and vec(cam.Focus.Position),
+        coverageComplete=not readTruncated,
+        truncated=readTruncated,
+        scanLimit=scanLimit,
+        scannedCount=#objectList,
+        totalDetected=#objectList + readOverflowCount,
+        overflowCount=readOverflowCount,
+        coverageReason=readTruncated and "read_limit_exceeded" or "",
+    })
 end
 
 local function rotation(v)
@@ -832,7 +958,7 @@ elseif q.action == "model_transform" or q.action == "model_transform_restore" th
         if locked(p) then return fail("Model contains locked part") end
     end
     for _,p in pairs(objects) do
-        for _,j in ipairs(getJointsSafe(p)) do
+        for _,j in ipairs(getJointsWithExtra(p, extraConstraints)) do
             local other, status = resolveJointPartner(j, p)
             if status == "unresolved" then
                 return fail("Model has unresolved constraint endpoint (" .. j.ClassName .. "); refusing PivotTo")
@@ -879,7 +1005,7 @@ elseif q.action == "patch" or q.action == "restore" then
         local p=objects[c.id]
         if not p or locked(p) then return fail("Missing or locked part") end
         local needsTransform = (c.set.position ~= nil or c.set.rotation ~= nil or c.set.size ~= nil)
-        local joints = getJointsSafe(p)
+        local joints = getJointsWithExtra(p, extraConstraints)
         if #joints > 0 and needsTransform then
             if q.action == "patch" then
                 if not c.detachSurfaceSnaps then
