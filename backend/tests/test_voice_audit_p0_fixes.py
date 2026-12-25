@@ -88,7 +88,7 @@ class TestVoiceAuditP0Fixes(unittest.TestCase):
         self.assertIn("ColorSequence.new(Color3.fromHex", luau)
         self.assertIn("PointLight", luau)
         self.assertIn('\\"rate\\": 42.0', luau)
-        self.assertIn("node.Rate = tonumber(pr.rate)", luau)
+        self.assertIn("node.Rate = toScalar(pr.rate, 10)", luau)
 
         studio_bridge = MagicMock()
         studio_bridge.list_studios = AsyncMock(return_value=[{"id": "st1"}])
