@@ -156,8 +156,8 @@ class TestWave131Round9(unittest.TestCase):
                 self.assertTrue(rest["ok"])
                 self.assertEqual(item_f2["content"] + rest["content"], f2)
 
-            # _compact_result_entry preserves itemsSummary for read_many.
-            compacted = loop._compact_result_entry({"tool": "project.read_many", "ok": True, "data": {"items": many_summ["items"]}})
+            # _compact_result_entry preserves itemsSummary for real production read_many output (top-level items).
+            compacted = loop._compact_result_entry({"tool": "project.read_many", **many_summ})
             self.assertTrue(compacted.get("compacted"))
             self.assertIn("itemsSummary", compacted.get("data", {}))
             self.assertEqual(len(compacted["data"]["itemsSummary"]), 3)

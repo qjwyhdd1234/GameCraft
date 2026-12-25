@@ -133,6 +133,7 @@ SCHEMAS: dict[str, str] = {
 }
 
 _LIMIT = 32 * 1024
+_WEB_FILE_LIMIT = 64 * 1024
 _RANGE_LIMIT = 512 * 1024
 _SEARCH_MAX_FILES = 300
 _SEARCH_MAX_FILE_BYTES = 256 * 1024
@@ -261,7 +262,7 @@ def _list(directory, parts, text_types=_TEXT):
                 stat.S_ISREG(info.st_mode)
                 and info.st_nlink == 1
                 and Path(item.name).suffix.lower() in text_types
-                and info.st_size <= _LIMIT
+                and info.st_size <= (_WEB_FILE_LIMIT if text_types is _WEB_TEXT else _LIMIT)
             ):
                 kind = "file"
             else:
@@ -343,7 +344,7 @@ def _record(folder, token, scope):
             return None
         with os.fdopen(fd, "rb") as stream:
             _require(stat.S_ISREG(os.fstat(fd).st_mode))
-            record = json.loads(stream.read(_LIMIT * 8))
+            record = json.loads(stream.read(_WEB_FILE_LIMIT * 8))
         _require(record["scope"] == scope, "Different project or session")
         return record
     try:
@@ -352,7 +353,7 @@ def _record(folder, token, scope):
         return None
     with os.fdopen(fd, "rb") as stream:
         _require(stat.S_ISREG(os.fstat(fd).st_mode))
-        record = json.loads(stream.read(_LIMIT * 8))
+        record = json.loads(stream.read(_WEB_FILE_LIMIT * 8))
     _require(record["scope"] == scope, "Different project or session")
     return record
 
@@ -380,15 +381,15 @@ def _ok(summary, mutated=False, **data):
     return dict(ok=True, summary=summary, verified=True, mutated=mutated, **data)
 
 
-def _snapshot(directory, filename, stack=None, lock_storage=None):
+def _snapshot(directory, filename, stack=None, lock_storage=None, *, max_bytes=_LIMIT):
     try:
-        return _read(directory, filename, stack, lock_storage=lock_storage)
+        return _read(directory, filename, stack, lock_storage=lock_storage, max_bytes=max_bytes)
     except FileNotFoundError:
         return None, None, 0o600
 
 
-def _stage(directory, content, mode, stack):
-    _validate(content)
+def _stage(directory, content, mode, stack, *, max_bytes=_LIMIT):
+    _validate(content, max_bytes=max_bytes)
     temp = ".gc-" + secrets.token_hex(16)
     if not _use_posix_dirfd():
         target = directory / temp
@@ -465,6 +466,7 @@ def _write(name, args, ctx, pending, stack):
     filename = parts[-1]
     suffix = Path(filename).suffix.lower()
     text_types = _text_types(ctx)
+    limit = _WEB_FILE_LIMIT if _web_project(ctx) else _LIMIT
     if create:
         if _web_project(ctx):
             allowed_create = {
@@ -485,7 +487,7 @@ def _write(name, args, ctx, pending, stack):
             }
             _require(suffix in allowed_create, "Unsupported project file")
             _require(args["content"].strip(), "Provide explicit file content")
-            _validate(args["content"])
+            _validate(args["content"], max_bytes=limit)
             if len(parts) > 1:
                 cur_dir = root
                 for seg in parts[:-1]:
@@ -500,14 +502,14 @@ def _write(name, args, ctx, pending, stack):
     directory = _directory(stack, root, parts[:-1], data)
     if not use_posix:
         _win_lock_path(storage, str((directory / filename).resolve(strict=False)), stack)
-    content, version, mode = _snapshot(directory, filename, stack if use_posix else None)
+    content, version, mode = _snapshot(directory, filename, stack if use_posix else None, max_bytes=limit)
     receipt = {"path": path, **({} if undo else {"undoToken": token})}
     archive = token + ".saved"
     if previous:
         _require(ctx["context_ok"](), "Project context changed")
         _require(previous["after"] == version, "Prior result not at current version; not retried")
         if version is None:
-            _require(_read(folder, archive)[1] == previous["baseVersion"], "Unconfirmed undo")
+            _require(_read(folder, archive, max_bytes=limit)[1] == previous["baseVersion"], "Unconfirmed undo")
         return _ok("Verified prior operation without writing", version=version, replayed=True, **receipt)
 
     # A verified restoration may be the base for the next undo in a multi-edit run.
@@ -527,7 +529,7 @@ def _write(name, args, ctx, pending, stack):
         _require(content is not None, "Path does not exist; use project.create")
         _require(args["baseVersion"] == version, "Version conflict; read again")
         _require(args["content"].strip(), "Provide explicit file content")
-        _validate(args["content"])
+        _validate(args["content"], max_bytes=limit)
         _require(args["content"] != content, "content must differ from existing file")
         updated = args["content"]
     else:
@@ -553,7 +555,7 @@ def _write(name, args, ctx, pending, stack):
         )
         updated = content.replace(old, new, 1)
 
-    temp, after = (None, None) if updated is None else _stage(directory, updated, mode, stack)
+    temp, after = (None, None) if updated is None else _stage(directory, updated, mode, stack, max_bytes=limit)
     _prepare(
         folder,
         token,
@@ -577,11 +579,11 @@ def _write(name, args, ctx, pending, stack):
     _require(ctx["context_ok"](), "Project context changed")
     live = _directory(stack, root, parts[:-1], data)
     if temp:
-        _require(_read(live, temp)[1] == after, "Staged file changed")
+        _require(_read(live, temp, max_bytes=limit)[1] == after, "Staged file changed")
     dir_stat = os.fstat(directory) if use_posix else os.lstat(directory)
     live_stat = os.fstat(live) if use_posix else os.lstat(live)
     _require(
-        os.path.samestat(dir_stat, live_stat) and _snapshot(live, filename)[1] == version,
+        os.path.samestat(dir_stat, live_stat) and _snapshot(live, filename, max_bytes=limit)[1] == version,
         "File changed before commit",
     )
     if use_posix:
@@ -598,7 +600,7 @@ def _write(name, args, ctx, pending, stack):
         os.fsync(live)
         if updated is None:
             os.fsync(folder)
-            _require(_read(folder, archive)[1] == version, "Archive conflict")
+            _require(_read(folder, archive, max_bytes=limit)[1] == version, "Archive conflict")
     else:
         src_temp = str(live / temp) if temp else None
         dst_file = str(live / filename)
@@ -617,8 +619,8 @@ def _write(name, args, ctx, pending, stack):
         if create:
             os.unlink(src_temp)
         if updated is None:
-            _require(_read(folder, archive)[1] == version, "Archive conflict")
-    actual, observed, _ = _snapshot(live, filename)
+            _require(_read(folder, archive, max_bytes=limit)[1] == version, "Archive conflict")
+    actual, observed, _ = _snapshot(live, filename, max_bytes=limit)
     _require(actual == updated and observed == after, "Readback conflict")
     return _ok(f"{name} verified", mutated=True, baseVersion=version, version=after, **receipt)
 
@@ -1012,15 +1014,18 @@ def _invoke(name, args, ctx, pending):
             if isinstance(value, str):
                 _require(len(value) <= _LIMIT and len(value.encode()) <= _LIMIT,
                          f"{key} exceeds {_LIMIT} byte limit; split into smaller patches or modules")
-    elif name == "project.replace_file":
+    web_content = _web_project(ctx) and name in ("project.create", "project.replace_file")
+    limit = _WEB_FILE_LIMIT if web_content else _LIMIT
+    if name in ("project.create", "project.replace_file"):
         value = args.get("content")
         if isinstance(value, str):
-            _require(len(value) <= _LIMIT and len(value.encode()) <= _LIMIT,
-                     f"content exceeds {_LIMIT} byte limit; split into smaller modules")
+            size = len(value.encode())
+            _require(size <= limit,
+                     f"content exceeds {limit} byte limit ({size} UTF-8 bytes); split into smaller modules")
     if name not in ("project.read_range", "project.read_many", "project.search"):
         _require(
             len(args) <= 4
-            and all(isinstance(v, str) and len(v) <= _LIMIT for v in args.values())
+            and all(isinstance(v, str) and len(v) <= (limit if k == "content" else _LIMIT) for k, v in args.items())
         )
     root, data = ctx["root"], ctx["dataDir"]
     text_types = _text_types(ctx)
@@ -1060,9 +1065,15 @@ def _invoke(name, args, ctx, pending):
         filename = parts[-1]
         suffix = Path(filename).suffix.lower()
         _require(suffix in text_types, "Unsupported project file")
-        content, version, _ = _read(directory, filename)
+        content, version, _ = _read(directory, filename, max_bytes=_WEB_FILE_LIMIT if _web_project(ctx) else _LIMIT)
         _require(active(), "Project context changed")
         if name == "project.read":
+            if _web_project(ctx) and (_json_encoded_len(content) > 10000 or len(content.encode()) > _LIMIT):
+                page = _read_range(directory, filename, path, {}, active, text_types=text_types)
+                _require(page.get("version") == version, "File changed during read")
+                if page.get("nextCursor"):
+                    page["summary"] += ". Continue via project.read_range(path, cursor=nextCursor)."
+                return page
             return _ok("Read UTF-8 text", path=path, version=version, content=content)
         _require(args.get("version", version) == version, "Version conflict")
         if suffix == ".json":

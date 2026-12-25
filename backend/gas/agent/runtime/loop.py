@@ -181,6 +181,10 @@ def _compact_result_entry(entry):
         if k in entry and entry[k] is not None:
             out[k] = entry[k]
     data_obj = entry.get("data")
+    # Successful project.read_many returns items at the top level. Failure
+    # envelopes and some earlier callers put them under data.
+    if entry.get("tool") == "project.read_many" and isinstance(entry.get("items"), list):
+        data_obj = {"items": entry["items"]}
     if isinstance(data_obj, dict):
         slim_data = {
             k: data_obj[k]
@@ -320,7 +324,9 @@ def _compact_prompt_payload(base: dict, *, latest_batch_size: int = 0) -> tuple[
             continue
         if k == "results" and isinstance(v, list):
             # Do not discard the first result of a parallel observe batch before the model sees it.
-            keep = 4 if latest_batch_size == 4 and len(encode(v[-4:])) <= 24000 else 3
+            # Keep the newest group intact on first delivery, even above 24k.
+            # One failed JSON decision can append a diagnostic without a new observation.
+            keep = max(3, min(latest_batch_size, 5))
             keep_full_from = max(0, len(v) - keep)
             compact["results"] = [
                 entry if idx >= keep_full_from else _compact_result_entry(entry)
@@ -1095,6 +1101,7 @@ async def run(agent, req):
             step_start_hl_ver = cur_hl_ver
             ctx["expectedHighlightVersion"] = step_start_hl_ver
             compact_payload, prompt_breakdown = _compact_prompt_payload(base, latest_batch_size=latest_batch_size)
+            delivered_count = min(len(results), max(3, latest_batch_size))
             latest_batch_size = 0
             prompt_steps += 1
             prompt_chars = int(prompt_breakdown.get("totalChars") or 0)
@@ -1105,9 +1112,11 @@ async def run(agent, req):
             await status(f"{binding.model} · 第 {step} 次决策 · 正在等待模型")
             model_tick = time.monotonic()
             ctx["_currentPromptBreakdown"] = prompt_breakdown
-            async with asyncio.timeout(max(0, 420 - (time.monotonic() - start))):
-                raw = await decide(client, encode(compact_payload), acc, ctx, agent)
-            model_total_sec += time.monotonic() - model_tick
+            try:
+                async with asyncio.timeout(max(0, 420 - (time.monotonic() - start))):
+                    raw = await decide(client, encode(compact_payload), acc, ctx, agent)
+            finally:
+                model_total_sec += time.monotonic() - model_tick
             post_hl_ver = vp_stream.get_highlight_version() if vp_stream is not None and hasattr(vp_stream, "get_highlight_version") else 0
             if agent.steer_broker.has_pending(sid) or post_hl_ver != step_start_hl_ver:
                 ctx.pop("_lastVisualAttemptImages", None)
@@ -1123,6 +1132,10 @@ async def run(agent, req):
                 })
                 if invalid >= 2:
                     raise ValueError(f"模型未返回有效的工具请求或答复，已停止。{code} {hint}") from None
+                # No tool ran. Retry with the same latest observations plus the safe hint.
+                latest_batch_size = delivered_count + 1
+                if code == "DECISION_JSON" and len(raw) >= 12000:
+                    hint += " 本次响应较长，可选择更小的独立修改以减少转义和重试成本。"
                 results.append({"ok": False, "errorCode": code, "summary": hint + " 只回复一个含 kind 的 JSON 对象。"})
                 continue
             valid += 1

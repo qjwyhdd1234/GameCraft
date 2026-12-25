@@ -177,6 +177,10 @@ def catalog(ctx: dict[str, Any], *, include_unavailable: bool = False) -> list[d
     mini_export_enabled = bool(engine_kind in ("mini_wx", "mini_tt") or ctx.get("miniExportEnabled") is True)
     for mod, enabled, disabled_reason in module_specs:
         for name, desc in mod.SCHEMAS.items():
+            if mod is project and project._web_project(ctx) and name == "project.read":
+                desc = "{path} -> content, version, truncated?, nextCursor? (up to 64 KiB UTF-8). Continue incomplete data with project.read_range(path, cursor=nextCursor)."
+            if mod is project and project._web_project(ctx) and name in ("project.create", "project.replace_file"):
+                desc = desc.replace("32 KiB", "64 KiB UTF-8") + ". Prefer small independent modules for long outputs. Use project.read_range for files over 32 KiB."
             if name == "mini.export" and not mini_export_enabled:
                 continue
             if name.endswith(".undo") and name not in ("script.undo", "operation.undo"):
