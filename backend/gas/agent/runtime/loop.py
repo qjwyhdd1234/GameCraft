@@ -446,7 +446,7 @@ def _build_budget_report(
     else:
         next_step = "缩小本轮范围或分步继续执行。"
     max_steps = int(getattr(policy, "max_steps_per_turn", 16) or 16)
-    max_tokens = int(getattr(policy, "max_tokens_per_turn", 250000) or 250000)
+    max_tokens = int(getattr(policy, "max_tokens_per_turn", 600000) or 600000)
     reason_zh = {
         "time_budget": f"耗时已达上限（{round(elapsed_sec, 1)}s/420s）",
         "token_budget": f"Token 用量已达上限（{tokens_used}/{max_tokens}）",
@@ -1015,7 +1015,7 @@ async def run(agent, req):
             elapsed_now = time.monotonic() - start
             tokens_now = int(acc.finalize().get("totalTokens") or 0)
             max_steps_now = int(getattr(policy, "max_steps_per_turn", 16) or 16)
-            max_tokens_now = int(getattr(policy, "max_tokens_per_turn", 250000) or 250000)
+            max_tokens_now = int(getattr(policy, "max_tokens_per_turn", 600000) or 600000)
             budget_ok, _budget_msg = policy.check_turn_budget(step, tokens_now)
             if elapsed_now > 420 or not budget_ok:
                 exit_kind = "budget"

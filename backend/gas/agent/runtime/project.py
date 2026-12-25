@@ -126,7 +126,7 @@ SCHEMAS: dict[str, str] = {
     "project.read_many": "{paths: string[] (1..4), startLine?:1, endLine?:200, maxChars?:16000} -> sequential multi-file read within shared JSON budget",
     "project.search": "{query, path?:'.', glob?:'*.luau', regex?:false, caseSensitive?:false, maxResults?:50} -> matches[{path,line,column,preview}]",
     "project.create": "{path, content} create a new text/code file (Roblox: .lua/.luau/.txt; Web/Mini: .js/.mjs/.ts/.html/.css/.json/.svg/.glsl/.txt/.md), max 32 KiB",
-    "project.patch": "{path, baseVersion: read.version, oldText, newText} unique exact replacement, 8 KiB each",
+    "project.patch": "{path, baseVersion: read.version, oldText, newText} unique exact replacement, 32 KiB each",
     "project.check": "{path, version?} verify UTF-8, version if given and JSON syntax for .json; no execution",
     "project.undo": "{undoToken} reverse one unchanged create or patch in this project/session",
 }
@@ -524,7 +524,12 @@ def _write(name, args, ctx, pending, stack):
     else:
         _require(args["baseVersion"] == version, "Version conflict; read again")
         old, new = args["oldText"], args["newText"]
-        _require(old and new and old != new and max(len(old.encode()), len(new.encode())) <= 8192)
+        _require(bool(old) and bool(new), "oldText and newText must be non-empty strings")
+        _require(old != new, "newText must differ from oldText")
+        _require(
+            max(len(old.encode()), len(new.encode())) <= _LIMIT,
+            f"oldText/newText exceeds {_LIMIT} byte limit; split into smaller patches or modules",
+        )
         _require(
             content.find(old) >= 0 and content.find(old) == content.rfind(old),
             "oldText must match exactly once",

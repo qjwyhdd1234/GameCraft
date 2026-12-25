@@ -34,7 +34,7 @@ class AgentRuntimePolicy:
     base_backoff_sec: float = 1.5
     max_backoff_sec: float = 30.0
     max_steps_per_turn: int = 16
-    max_tokens_per_turn: int = 250_000
+    max_tokens_per_turn: int = 600_000
 
     def clamp(self) -> "AgentRuntimePolicy":
         self.version = _clamp_int(self.version, 1, 999, 1)
@@ -52,7 +52,7 @@ class AgentRuntimePolicy:
         self.base_backoff_sec = _clamp_float(self.base_backoff_sec, 0.5, 10.0, 1.5)
         self.max_backoff_sec = max(self.base_backoff_sec, _clamp_float(self.max_backoff_sec, 2.0, 60.0, 30.0))
         self.max_steps_per_turn = _clamp_int(self.max_steps_per_turn, 4, 40, 16)
-        self.max_tokens_per_turn = _clamp_int(self.max_tokens_per_turn, 8_000, 1_000_000, 250_000)
+        self.max_tokens_per_turn = _clamp_int(self.max_tokens_per_turn, 8_000, 1_000_000, 600_000)
         return self
 
     def resolve_model(self, default_model: str, *, read_only: bool = False, micro_fast: bool = False) -> str:
