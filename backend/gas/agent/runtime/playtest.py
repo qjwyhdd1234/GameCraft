@@ -732,6 +732,9 @@ async def _do_output(agent, args: dict[str, Any], ctx: dict[str, Any]) -> dict[s
             "summary": "Studio 未绑定或不可用，无法读取 Output 日志（验证未完成）。",
         }
 
+    sessions = _session_store(agent)
+    sess = sessions.get(studio_id)
+    was_playing = isinstance(sess, dict) and sess.get("lifecycle") == "PLAYING"
     ok_read, all_lines, err_msg = await _safe_read_console(bridge, studio_id)
     if not ok_read:
         return {
@@ -748,19 +751,18 @@ async def _do_output(agent, args: dict[str, Any], ctx: dict[str, Any]) -> dict[s
             "summary": f"Studio Output 不可用（{err_msg}），运行时报错验证未完成，不能判定无报错。",
         }
 
-    sessions = _session_store(agent)
-    sess = sessions.get(studio_id)
-    if not isinstance(sess, dict):
-        sess = {
-            "studioId": studio_id,
-            "owner": None,
-            "runId": "",
-            "active": False,
-            "baselineLines": [],
-            "lastReadLines": [],
-            "baselineAvailable": False,
-        }
-        sessions[studio_id] = sess
+    # An observation may span a stop/restart. Never advance another session's cursor.
+    # A live playtest may span multiple agent turns within the same chat.
+    owns_live_run = (
+        was_playing
+        and sessions.get(studio_id) is sess
+        and sess.get("active") is True
+        and sess.get("lifecycle") == "PLAYING"
+        and sess.get("owner") == "agent"
+        and all(sess.get(k) and sess[k] == ctx.get(k) for k in ("projectId", "sessionId"))
+    )
+    if not owns_live_run:
+        sess = {}  # Isolated raw diagnostics. No shared baseline or cursor.
 
     reset_cursor = bool(args.get("resetCursor", False))
     include_pre = bool(args.get("includePreExisting", False))
@@ -829,6 +831,7 @@ async def _do_output(agent, args: dict[str, Any], ctx: dict[str, Any]) -> dict[s
         "studioId": studio_id,
         "outputAvailable": True,
         "verificationComplete": verification_complete,
+        "outputScope": "active_playtest" if owns_live_run else "unscoped_console",
         "baselineAvailable": baseline_available,
         "markerConfirmed": marker_confirmed,
         "runBoundaryConfirmed": run_boundary_confirmed,
@@ -860,6 +863,11 @@ async def _do_output(agent, args: dict[str, Any], ctx: dict[str, Any]) -> dict[s
             f"已读取 Studio Output 增量日志：本次试玩新增 {len(run_new_lines)} 行，"
             f"新增错误 {len(run_errors)} 条、新增警告 {len(run_warnings)} 条"
             f"（历史已有错误 {len(pre_errors)} 条已隔离）。"
+        )
+    elif not owns_live_run:
+        summary = (
+            f"已读取 Studio Output 原始日志（共 {len(all_lines)} 行，检测到错误 {len(run_errors)} 条）。"
+            "当前会话没有可核验的活动试玩，日志可能来自历史运行，不能证明本次修复已通过。"
         )
     elif not baseline_available:
         summary = (

@@ -1496,10 +1496,13 @@ def create_app(
             "liveCount": 0,
             "reason": "studio_unavailable",
         }
-        try:
-            binding = await resolve_studio_binding(bridge, poll_attempts=1, poll_delay=0.05)
-        except Exception:
-            pass
+        if allow_studio:
+            try:
+                binding = await resolve_studio_binding(bridge, poll_attempts=1, poll_delay=0.05)
+            except Exception:
+                pass
+        else:
+            binding["reason"] = "studio_disabled"
         ctx = {
             "mode": str(mode or "agent"),
             "previewOnly": bool(preview_only),

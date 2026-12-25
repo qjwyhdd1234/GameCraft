@@ -593,6 +593,36 @@ class Batch28ScriptAndPlaytestLoopTests(unittest.IsolatedAsyncioTestCase):
             "print('user edited after sync')\n",
         )
 
+    async def test_output_after_stop_is_diagnostic_only(self) -> None:
+        started = await playtest.invoke(self.agent, "playtest.control", {"action": "start"}, self.ctx)
+        self.assertTrue(started["ok"])
+        self.bridge.console_lines.append("R22_PASS_OLD")
+        live = await playtest.invoke(self.agent, "playtest.output", {}, self.ctx)
+        self.assertTrue(live["verified"])
+        stopped = await playtest.invoke(self.agent, "playtest.control", {"action": "stop"}, self.ctx)
+        self.assertTrue(stopped["ok"])
+        for sid in ("fresh", self.ctx["sessionId"]):
+            with self.subTest(session=sid):
+                after = await playtest.invoke(self.agent, "playtest.output", {}, dict(self.ctx, sessionId=sid))
+                self.assertTrue(after["ok"])
+                self.assertFalse(after["verified"], after["summary"])
+                self.assertFalse(after["data"]["verificationComplete"])
+                self.assertFalse(after["data"]["baselineAvailable"])
+                self.assertIn("R22_PASS_OLD", after["data"]["deltaLines"])
+
+    async def test_output_other_context_does_not_consume_owner_cursor(self) -> None:
+        started = await playtest.invoke(self.agent, "playtest.control", {"action": "start"}, self.ctx)
+        self.assertTrue(started["ok"])
+        self.bridge.console_lines.append("R22_NEW")
+        for alt in ({"sessionId": "other"}, {"projectId": "other"}):
+            with self.subTest(alt=alt):
+                obs = await playtest.invoke(self.agent, "playtest.output", {}, dict(self.ctx, **alt))
+                self.assertFalse(obs["verified"], obs["summary"])
+                self.assertFalse(obs["data"]["runBoundaryConfirmed"])
+        owner = await playtest.invoke(self.agent, "playtest.output", {}, dict(self.ctx, runId="next"))
+        self.assertTrue(owner["verified"])
+        self.assertIn("R22_NEW", owner["data"]["deltaLines"])
+
     async def test_playtest_ownership_delta_output_and_cleanup(self) -> None:
         # Pre-existing console error before playtest starts
         self.bridge.console_lines = [

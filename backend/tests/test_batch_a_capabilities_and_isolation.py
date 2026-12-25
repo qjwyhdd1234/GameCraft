@@ -99,7 +99,14 @@ class BatchACapabilitiesAndIsolationTests(unittest.TestCase):
             self.assertEqual(legacy_data.get("source"), "legacy")
             self.assertTrue(legacy_data.get("legacy"))
 
-            rt = client.get("/api/agent/runtime/capabilities?mode=agent&allow_studio=false")
+            online = dict(studioBound=True, studioId="qa-online", studioCount=1, liveCount=1, reason="")
+            with patch("gas.agent.runtime.scene.resolve_studio_binding", return_value=online) as probe:
+                rt = client.get("/api/agent/runtime/capabilities?mode=agent&allow_studio=false")
+                self.assertFalse(rt.json()["studioBound"])
+                probe.assert_not_called()
+                allowed = client.get("/api/agent/runtime/capabilities?mode=agent&allow_studio=true")
+                self.assertTrue(allowed.json()["studioBound"])
+                probe.assert_awaited_once()
             self.assertEqual(rt.status_code, 200)
             rt_data = rt.json()
             self.assertEqual(rt_data.get("source"), "agent_runtime")
