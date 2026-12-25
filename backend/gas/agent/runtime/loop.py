@@ -565,14 +565,36 @@ async def decide(client, prompt, acc, ctx, agent):
     vs = _visual_state(ctx)
     pending_visuals = list(ctx.pop("_pendingVisualAttachments", None) or ())
     base_images = list(ctx.get("images", ()) or ())
+    image_specs: list[dict] = []
+    evidence_ids: list[str | None] = []
     attached_visuals: list[dict] = []
     ctx["_lastVisualAttemptImages"] = []
+    for base_img in base_images:
+        if isinstance(base_img, dict):
+            spec = dict(base_img)
+            image_specs.append(spec)
+            evidence_ids.append(spec.get("evidenceId"))
+        else:
+            image_specs.append({"path": str(base_img)})
+            evidence_ids.append(None)
     if pending_visuals:
         if _client_supports_images(client):
             for vis in pending_visuals:
-                vp = Path(str(vis.get("path") or ""))
-                if vp.is_file():
+                vp_raw = str(vis.get("path") or "")
+                vp = Path(vp_raw)
+                if vp_raw and vp.is_file():
                     base_images.append(vp)
+                    spec = {
+                        "path": str(vp),
+                        "evidenceId": vis.get("evidenceId"),
+                        "sha256": vis.get("sha256"),
+                        "bytes": vis.get("bytes"),
+                        "mimeType": vis.get("mimeType") or "image/png",
+                    }
+                    if vis.get("bytes_data") is not None:
+                        spec["bytes_data"] = vis["bytes_data"]
+                    image_specs.append(spec)
+                    evidence_ids.append(vis.get("evidenceId"))
                     attached_visuals.append(
                         {
                             "attempt": attempt,
@@ -612,21 +634,88 @@ async def decide(client, prompt, acc, ctx, agent):
         req_meta["promptBreakdown"] = prompt_breakdown
     agent.journal.event(ctx["runId"], "model.request", req_meta)
     start = time.monotonic()
+    ask_kwargs: dict = {}
+    if image_specs:
+        try:
+            import inspect
+
+            sig_target = client.ask
+            mock_se = getattr(client.ask, "side_effect", None)
+            if callable(mock_se):
+                sig_target = mock_se
+            sig = inspect.signature(sig_target)
+            accepts_var_kw = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            )
+            if accepts_var_kw or "image_specs" in sig.parameters:
+                ask_kwargs["image_specs"] = image_specs
+            if accepts_var_kw or "attempt_id" in sig.parameters:
+                ask_kwargs["attempt_id"] = attempt
+            if accepts_var_kw or "evidence_ids" in sig.parameters:
+                ask_kwargs["evidence_ids"] = evidence_ids
+        except (TypeError, ValueError):
+            pass
     try:
-        result = await client.ask(SYSTEM, prompt, tuple(base_images))
+        result = await client.ask(SYSTEM, prompt, tuple(base_images), **ask_kwargs)
     except BaseException as exc:
+        vis_rcpt = getattr(exc, "visual_receipt", None)
+        if isinstance(vis_rcpt, dict):
+            vstate = str(vis_rcpt.get("visualState") or "image_unavailable")
+            if vstate in ("image_unavailable", "no_image"):
+                vs["imageSubmitted"] = False
+            vs["imageResponseReceived"] = False
+            vs["visualReviewed"] = False
+            vs["reviewStatus"] = vstate
+            ctx["_lastVisualAttemptReceipt"] = dict(vis_rcpt)
+            agent.journal.event(
+                ctx["runId"],
+                "model.visual_rejected",
+                {"attempt": attempt, "visualReceipt": dict(vis_rcpt)},
+            )
         info = getattr(exc, "attempt", None)
         if isinstance(info, dict):
             acc.add_cli_result(info)
         else:
             acc.add_usage(None, responded=False, attempt_id=attempt)
         agent.journal.event(ctx["runId"], "model.failed", {"attempt": attempt, "reason": type(exc).__name__})
+        if isinstance(vis_rcpt, dict) and isinstance(exc, ValueError):
+            from .providers import PlanningFailure
+
+            pf = PlanningFailure(str(exc), {"ok": False, "error": str(exc), "visualReceipt": dict(vis_rcpt)})
+            pf.visual_receipt = dict(vis_rcpt)
+            raise pf from exc
         raise
-    if attached_visuals:
+    vis_receipt = result.get("visualReceipt") if isinstance(result, dict) else None
+    if isinstance(vis_receipt, dict):
+        ctx["_lastVisualAttemptReceipt"] = dict(vis_receipt)
+        actual_imgs = vis_receipt.get("images") or vis_receipt.get("sentImages")
+        if isinstance(actual_imgs, list) and actual_imgs:
+            verified_sent = [
+                {
+                    "attempt": vis_receipt.get("attemptId") or attempt,
+                    "evidenceId": item.get("evidenceId"),
+                    "sha256": item.get("sha256"),
+                    "bytes": item.get("bytes"),
+                    "mimeType": item.get("mimeType") or "image/png",
+                }
+                for item in actual_imgs
+                if isinstance(item, dict) and item.get("available", True) and item.get("sha256")
+            ]
+        elif vis_receipt.get("visualState") in ("image_unavailable", "attempted_failed", "no_image"):
+            verified_sent = []
+        else:
+            verified_sent = list(attached_visuals)
+    else:
+        verified_sent = list(attached_visuals)
+    if verified_sent:
         vs["imageResponseReceived"] = True
-        ctx.setdefault("providerReceivedImages", []).extend(attached_visuals)
-        ctx["_lastVisualAttemptImages"] = list(attached_visuals)
-        agent.journal.event(ctx["runId"], "model.visual_input", {"attempt": attempt, "images": attached_visuals})
+        ctx.setdefault("providerReceivedImages", []).extend(verified_sent)
+        ctx["_lastVisualAttemptImages"] = list(verified_sent)
+        agent.journal.event(ctx["runId"], "model.visual_input", {"attempt": attempt, "images": verified_sent})
+    elif attached_visuals:
+        vs["imageSubmitted"] = False
+        vs["imageResponseReceived"] = False
+        vs["visualReviewed"] = False
     if client.binding.provider.startswith("cli_"):
         acc.add_cli_result(result)
     else:
@@ -1136,6 +1225,9 @@ async def run(agent, req):
                             runId=rid,
                         )
                         unresolved_failures.append(fail_entry)
+                    if br.get("ok") and b_tool == "evidence.compare":
+                        cmp_data = br.get("data") if isinstance(br.get("data"), dict) else {}
+                        ctx["lastVisualComparison"] = dict(cmp_data)
                     if br.get("ok") and b_tool in ("evidence.read", "scene.capture"):
                         vs = _visual_state(ctx)
                         if b_tool == "scene.capture":
@@ -1509,6 +1601,9 @@ async def run(agent, req):
                     base.pop("task", None)
             if d.tool.startswith(("stage.", "model.")) and r.get("ok"):
                 base.pop("preview", None)
+            if r.get("ok") and d.tool == "evidence.compare":
+                cmp_data = r.get("data") if isinstance(r.get("data"), dict) else {}
+                ctx["lastVisualComparison"] = dict(cmp_data)
             if r.get("ok") and d.tool in ("evidence.read", "scene.capture"):
                 vs = _visual_state(ctx)
                 if d.tool == "scene.capture":

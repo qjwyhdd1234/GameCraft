@@ -608,8 +608,15 @@ async def undo_in_lock(
                 j.mark_task_undone(session, project, token, call_ids=set(undone))
         return rem_ids
 
+    prev_boundary_cb = ctx.get("_checkCommitBoundary")
+    ctx["_checkCommitBoundary"] = lambda: check_write_commit_boundary(
+        agent, ctx, target=target_op_id or token, effect="undo"
+    )
     try:
         for op, item, key in work_list:
+            boundary_err = ctx["_checkCommitBoundary"]()
+            if boundary_err is not None:
+                raise ValueError(boundary_err.get("summary") or "工程或会话已变化，停止撤销。")
             if not current():
                 raise ValueError("工程已变化，停止撤销。")
             if op["tool"].startswith("scene."):
@@ -684,6 +691,11 @@ async def undo_in_lock(
     except BaseException:
         _persist_partial_undo()
         raise
+    finally:
+        if prev_boundary_cb is None:
+            ctx.pop("_checkCommitBoundary", None)
+        else:
+            ctx["_checkCommitBoundary"] = prev_boundary_cb
 
     if not undone:
         raise ValueError("没有可撤回的改动或已经撤回。")
@@ -736,6 +748,45 @@ async def undo_in_lock(
         remainingCount=0,
         summary=f"已核对撤回 {len(undone)} 批改动。独立保存的草稿仍保留。",
     )
+
+
+async def undo_map_in_lock(
+    agent,
+    ctx: dict,
+    *,
+    scope: str,
+    item_object_id: str = "",
+    batch_id: str | None = None,
+    atmosphere_op_id: str | None = None,
+) -> dict:
+    """Controlled map single-item or atmosphere undo reusing MapEditorEngine safely."""
+    from ..creator_workbench_tools import workbench_service
+    from ...engines.map_editor import MapEditorEngine
+    from pathlib import Path
+
+    ctx_ok = ctx.get("context_ok")
+    if callable(ctx_ok) and not ctx_ok():
+        raise ValueError("目标工程或会话已改变，停止地图撤销。")
+    boundary_cb = ctx.get("_checkCommitBoundary")
+    if callable(boundary_cb):
+        abort = boundary_cb()
+        if abort is not None:
+            raise ValueError(abort.get("summary") or "提交边界校验未通过，停止地图撤销。")
+    pid = str(ctx.get("projectId") or "").strip()
+    data_dir = Path(ctx["dataDir"]) if ctx.get("dataDir") else None
+    if not pid or data_dir is None:
+        raise ValueError("缺少工程或数据目录标识，无法执行地图撤销。")
+    engine = workbench_service(MapEditorEngine, data_dir, project_id=pid)
+    bridge = getattr(agent, "studio_bridge", None)
+    if scope == "map_item":
+        if not item_object_id:
+            raise ValueError("地图单项撤销（scope='map_item'）必须指定 itemObjectId。")
+        if bridge is None:
+            raise ValueError("Studio 未连接，无法撤回地图实机物件。")
+        return await engine.undo_batch_item(bridge, item_object_id, batch_id=batch_id)
+    if scope == "atmosphere":
+        return await engine.undo_atmosphere_op(bridge, op_id=atmosphere_op_id)
+    raise ValueError(f"不支持的地图撤销范围：{scope!r}。")
 
 
 async def undo(agent, project, session, token, *, operation_id=_UNSET, scope=_UNSET):

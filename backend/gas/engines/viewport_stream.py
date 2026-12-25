@@ -962,7 +962,11 @@ class ViewportStreamManager:
                 "adaptiveHd": self._adaptive_hd,
                 "isHdRefined": self._hd_refined,
                 "maxWidth": self._max_width,
+                "generation": self._generation,
+                "studioId": self._studio_id,
                 "frameId": self._frame_id,
+                "renderedFrameSeq": self._frame_id,
+                "frameHash": (self._frame_ring.get(self._frame_id) or {}).get("frameHash"),
                 "frameWidth": self._frame_width,
                 "frameHeight": self._frame_height,
                 "cropMode": self._crop_mode,
@@ -1116,6 +1120,7 @@ class ViewportStreamManager:
         generation: int | None = None,
         max_age_sec: float = 5.0,
         studio_id: str | None = None,
+        check_live_camera: bool = True,
     ) -> dict[str, Any]:
         """Strict B2 write-authorization check for a previously observed frame."""
         if frame_id is None:
@@ -1166,7 +1171,7 @@ class ViewportStreamManager:
                     "frameId": fid,
                     "generation": rec["generation"],
                 }
-            if isinstance(self._latest_camera, dict) and cameras_drifted(rec.get("camera"), self._latest_camera):
+            if check_live_camera and isinstance(self._latest_camera, dict) and cameras_drifted(rec.get("camera"), self._latest_camera):
                 return {
                     "authorized": False,
                     "reasonCode": "CAMERA_DRIFTED",
@@ -1994,13 +1999,13 @@ class ViewportStreamManager:
             with self._lock:
                 self._window_info = win
             if not win.get("found"):
+                had_win = False
                 with self._lock:
-                    if self._last_window_hwnd is not None:
-                        self._bump_generation_locked()
-                    self._last_window_hwnd = None
-                    self._last_window_pid = None
+                    had_win = self._last_window_hwnd is not None
                     self._backend = "waiting_studio"
                     self._measured_fps = 0.0
+                if had_win:
+                    self.handle_studio_disconnect("studio_window_lost")
                 self._stop_event.wait(0.8)
                 continue
             if win.get("minimized"):
@@ -2014,15 +2019,22 @@ class ViewportStreamManager:
 
             hwnd = int(win["hwnd"])
             pid = int(win.get("pid") or 0)
+            win_switched = False
+            switch_id = ""
             with self._lock:
                 win_switched = (
                     (self._last_window_hwnd is not None and self._last_window_hwnd != hwnd)
                     or (self._last_window_pid is not None and pid and self._last_window_pid != pid)
                 )
-                if win_switched:
-                    self._bump_generation_locked()
                 self._last_window_hwnd = hwnd
                 self._last_window_pid = pid or None
+                if win_switched:
+                    if not self._studio_id:
+                        switch_id = f"win:{hwnd}:{pid}"
+                    else:
+                        self._bump_generation_locked()
+            if win_switched and switch_id:
+                self.notify_studio_switched(switch_id)
             if os.name == "nt":
                 if not self._run_win_wgc_session(hwnd):
                     self._run_win_printwindow_session(hwnd)
@@ -2535,9 +2547,12 @@ return "OK"
         crop_rect_px: list[float] | tuple[float, float, float, float] | None = None,
         subimage_size_px: list[int] | tuple[int, int] | None = None,
         content_rect_px: list[float] | tuple[float, float, float, float] | None = None,
+        screen_point_px: list[float] | tuple[float, float] | None = None,
+        window_origin_px: list[float] | tuple[float, float] | None = None,
         dpi_scale: float = 1.0,
         point_in_logical_px: bool = False,
         max_frame_age_sec: float | None = None,
+        studio_id: str | None = None,
         _preallocated_ticket: tuple[int, int, int] | None = None,
     ) -> dict[str, Any]:
         """Cast a 3D ray from normalized (u, v) on the live canvas, returning 3-tier hierarchy & 2D boxes (read-only by default)."""
@@ -2553,6 +2568,30 @@ return "OK"
         try:
             bound: dict[str, Any] | None = None
             if frame_id is not None:
+                auth = self.is_frame_write_authorized(
+                    frame_id,
+                    generation=generation,
+                    max_age_sec=float(max_frame_age_sec) if (max_frame_age_sec is not None and max_frame_age_sec > 0) else 0.0,
+                    studio_id=studio_id,
+                    check_live_camera=False,
+                )
+                if not auth.get("authorized"):
+                    reason_code = str(auth.get("reasonCode") or "STALE_FRAME")
+                    if reason_code == "GENERATION_MISMATCH":
+                        reason_code = "STALE_FRAME"
+                    out_err: dict[str, Any] = {
+                        "ok": False,
+                        "writeAuthorized": False,
+                        "errorCode": reason_code,
+                        "error": f"Frame {frame_id} failed pick authorization ({reason_code})",
+                        "frameId": frame_id,
+                        "generation": generation,
+                    }
+                    if auth.get("missingFields"):
+                        out_err["missingFields"] = auth["missingFields"]
+                    if auth.get("alignment"):
+                        out_err["alignment"] = auth["alignment"]
+                    return out_err
                 bound = self.get_frame(frame_id, generation=generation)
                 if bound is None:
                     return {
@@ -2563,39 +2602,7 @@ return "OK"
                         "frameId": frame_id,
                         "generation": generation,
                     }
-                if max_frame_age_sec is not None and max_frame_age_sec > 0:
-                    cap_wall = float(bound.get("capturedAt") or 0.0)
-                    if cap_wall <= 0.0 or (time.time() - cap_wall) > max_frame_age_sec:
-                        return {
-                            "ok": False,
-                            "writeAuthorized": False,
-                            "errorCode": "FRAME_EXPIRED",
-                            "error": f"Frame {frame_id} expired beyond {max_frame_age_sec}s",
-                            "frameId": frame_id,
-                            "generation": generation,
-                        }
-                if str(bound.get("alignment") or "image_only") != "camera_aligned":
-                    return {
-                        "ok": False,
-                        "writeAuthorized": False,
-                        "errorCode": "IMAGE_ONLY_FRAME",
-                        "error": f"Frame {frame_id} is image_only and cannot authorize spatial raycast/writes",
-                        "frameId": frame_id,
-                        "generation": generation,
-                        "alignment": str(bound.get("alignment") or "image_only"),
-                    }
-                cam_ok, cam_missing = is_complete_camera(bound.get("camera"))
-                if not cam_ok:
-                    return {
-                        "ok": False,
-                        "writeAuthorized": False,
-                        "errorCode": "CAMERA_METADATA_MISSING",
-                        "missingFields": cam_missing,
-                        "error": f"Frame {frame_id} is missing required camera metadata",
-                        "frameId": frame_id,
-                        "generation": generation,
-                    }
-            if subimage_point_px is not None:
+            if screen_point_px is not None or subimage_point_px is not None:
                 orig_sz = (bound or {}).get("originalSizePx") or [max(1, self._frame_width), max(1, self._frame_height)]
                 bound_crop = (bound or {}).get("cropRectPx")
                 crop_r = crop_rect_px or bound_crop or [0, 0, orig_sz[0], orig_sz[1]]
@@ -2613,16 +2620,30 @@ return "OK"
                         }
                 vp_r = viewport_rect_px or crop_r
                 sub_sz = subimage_size_px or (bound or {}).get("imageSizePx") or [max(1, self._frame_width), max(1, self._frame_height)]
-                mapped = map_subimage_point_to_viewport_uv(
-                    subimage_point_px,
-                    original_size_px=orig_sz,
-                    viewport_rect_px=vp_r,
-                    crop_rect_px=crop_r,
-                    subimage_size_px=sub_sz,
-                    content_rect_px=content_rect_px,
-                    dpi_scale=dpi_scale,
-                    point_in_logical_px=point_in_logical_px,
-                )
+                if screen_point_px is not None:
+                    mapped = map_screen_point_to_viewport_uv(
+                        screen_point_px,
+                        window_origin_px=window_origin_px if window_origin_px is not None else (0.0, 0.0),
+                        original_size_px=orig_sz,
+                        viewport_rect_px=vp_r,
+                        crop_rect_px=crop_r,
+                        subimage_size_px=sub_sz,
+                        content_rect_px=content_rect_px,
+                        dpi_scale=dpi_scale,
+                        point_in_logical_px=point_in_logical_px,
+                    )
+                else:
+                    assert subimage_point_px is not None
+                    mapped = map_subimage_point_to_viewport_uv(
+                        subimage_point_px,
+                        original_size_px=orig_sz,
+                        viewport_rect_px=vp_r,
+                        crop_rect_px=crop_r,
+                        subimage_size_px=sub_sz,
+                        content_rect_px=content_rect_px,
+                        dpi_scale=dpi_scale,
+                        point_in_logical_px=point_in_logical_px,
+                    )
                 if not mapped.get("ok"):
                     return {**mapped, "writeAuthorized": False}
                 uv_pair = mapped["uv"]
@@ -2826,19 +2847,27 @@ return HttpService:JSONEncode({{
                     return [float(raw[0]), float(raw[1]), float(raw[2]), float(raw[3])]
                 return None
             with self._lock:
+                gen_changed = self._generation != start_gen
                 if (
-                    self._generation != start_gen
+                    gen_changed
                     or self._selection_epoch != start_epoch
                     or req_seq != self._selection_request_seq
                 ):
                     return {
                         "ok": False,
                         "stale": True,
+                        "writeAuthorized": False,
+                        "clearHighlight": gen_changed,
                         "errorCode": "STALE_PICK",
                         "error": "Pick result superseded by a newer selection, clear, or stream reset",
                         "frameId": frame_id,
-                        "generation": generation,
+                        "generation": self._generation if gen_changed else generation,
                     }
+                current_fid = self._frame_id
+                current_rec = self._frame_ring.get(current_fid) if current_fid else None
+                current_frame_hash = current_rec.get("frameHash") if isinstance(current_rec, dict) else None
+                current_rendered_seq = current_rec.get("renderedFrameSeq", current_fid) if isinstance(current_rec, dict) else current_fid
+                same_gen_advanced = bool(frame_id is not None and current_fid and int(current_fid) != int(frame_id))
                 if isinstance(data, dict) and isinstance(data.get("camera"), dict):
                     self._latest_camera = dict(data["camera"])
                     self._latest_camera_ts = time.monotonic()
@@ -2943,7 +2972,12 @@ return HttpService:JSONEncode({{
                     "trackingBoxes": boxes,
                     "selectionSynced": bool(sync_selection),
                     "frameId": frame_id,
-                    "generation": generation,
+                    "boundFrameId": frame_id,
+                    "currentFrameId": current_fid,
+                    "currentRenderedFrameSeq": current_rendered_seq,
+                    "currentFrameHash": current_frame_hash,
+                    "reprojected": same_gen_advanced,
+                    "generation": start_gen if generation is None else generation,
                     "frameHash": (bound or {}).get("frameHash"),
                 }
             return {"ok": False, "error": (data or {}).get("error") if isinstance(data, dict) else "未点中 3D 物体"}
@@ -3813,6 +3847,13 @@ return HttpService:JSONEncode({{
                     viewport_rect_px=msg.get("viewportRectPx"),
                     crop_rect_px=msg.get("cropRectPx"),
                     subimage_size_px=msg.get("subimageSizePx"),
+                    content_rect_px=msg.get("contentRectPx"),
+                    screen_point_px=msg.get("screenPointPx"),
+                    window_origin_px=msg.get("windowOriginPx"),
+                    dpi_scale=float(msg.get("dpiScale") or 1.0),
+                    point_in_logical_px=bool(msg.get("pointInLogicalPx", False)),
+                    max_frame_age_sec=float(msg["maxFrameAgeSec"]) if msg.get("maxFrameAgeSec") is not None else None,
+                    studio_id=str(msg["studioId"]) if msg.get("studioId") is not None else None,
                     _preallocated_ticket=ticket,
                 )
                 if stop_ws.is_set() or active_pick_ticket != ticket:
@@ -3924,6 +3965,16 @@ return HttpService:JSONEncode({{
                         await _cancel_active_pick(send_stale_ack=True)
                         stored = self.set_local_highlight(msg.get("highlight"))
                         await websocket.send_json({"type": "set_highlight_ack", "ok": True, "highlight": stored})
+                    elif mtype == "studio_switched":
+                        await _cancel_active_pick(send_stale_ack=True)
+                        new_gen = self.notify_studio_switched(str(msg.get("studioId") or ""))
+                        await websocket.send_json({"type": "studio_switched_ack", "ok": True, "generation": new_gen, "clearHighlight": True})
+                        await websocket.send_json({"type": "status", **self.status()})
+                    elif mtype == "studio_disconnected":
+                        await _cancel_active_pick(send_stale_ack=True)
+                        new_gen = self.handle_studio_disconnect(str(msg.get("reason") or "disconnected"))
+                        await websocket.send_json({"type": "studio_disconnected_ack", "ok": True, "generation": new_gen, "clearHighlight": True})
+                        await websocket.send_json({"type": "status", **self.status()})
                     elif mtype == "locate":
                         res = await self.locate_and_focus(
                             query=str(msg.get("query") or ""),

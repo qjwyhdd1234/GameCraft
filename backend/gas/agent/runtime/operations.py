@@ -10,9 +10,12 @@ SCHEMAS: dict[str, str] = {
         "session and project with public operationId and turnId (never exposes internal undo tokens)."
     ),
     "operation.undo": (
-        '{operationId?:string, turnId?:string, scope?:"operation"|"turn"} undo a specific verified '
-        'operation (scope="operation" requires operationId) or an entire prior turn (scope="turn" '
-        "requires turnId) via host safety & conflict checks. If target is ambiguous, clarify with user first."
+        '{operationId?:string, turnId?:string, scope?:"operation"|"turn"|"map_item"|"atmosphere", '
+        'itemObjectId?:string, batchId?:string, atmosphereOpId?:string} undo a specific verified '
+        'operation (scope="operation" requires operationId), an entire prior turn (scope="turn" '
+        'requires turnId), one object inside a map batch (scope="map_item" requires itemObjectId), '
+        'or the last/specified atmosphere preset (scope="atmosphere") via host safety & conflict checks. '
+        "If target is ambiguous, clarify with user first."
     ),
 }
 
@@ -82,13 +85,16 @@ async def invoke(agent: Any, name: str, args: dict[str, Any], ctx: dict[str, Any
         }
 
     # operation.undo
-    unknown = sorted(set(args) - {"operationId", "turnId", "scope"})
+    unknown = sorted(set(args) - {"operationId", "turnId", "scope", "itemObjectId", "batchId", "atmosphereOpId"})
     if unknown:
         return _reject(f"operation.undo 包含不支持的参数：{', '.join(unknown)}。")
 
     raw_op_id = args.get("operationId")
     raw_turn_id = args.get("turnId")
     raw_scope = args.get("scope")
+    raw_item_oid = args.get("itemObjectId")
+    raw_batch_id = args.get("batchId")
+    raw_atmo_id = args.get("atmosphereOpId")
 
     op_id = ""
     if raw_op_id is not None:
@@ -102,12 +108,78 @@ async def invoke(agent: Any, name: str, args: dict[str, Any], ctx: dict[str, Any
             return _reject("turnId 必须为非空字符串。请先调用 operation.history 核对或向用户澄清。")
         turn_id = raw_turn_id.strip()
 
+    item_oid = ""
+    if raw_item_oid is not None:
+        if not isinstance(raw_item_oid, str) or not raw_item_oid.strip():
+            return _reject("itemObjectId 必须为非空字符串。")
+        item_oid = raw_item_oid.strip()
+
+    batch_id = ""
+    if raw_batch_id is not None:
+        if not isinstance(raw_batch_id, str) or not raw_batch_id.strip():
+            return _reject("batchId 必须为非空字符串。")
+        batch_id = raw_batch_id.strip()
+
+    atmo_id = ""
+    if raw_atmo_id is not None:
+        if not isinstance(raw_atmo_id, str) or not raw_atmo_id.strip():
+            return _reject("atmosphereOpId 必须为非空字符串。")
+        atmo_id = raw_atmo_id.strip()
+
     if raw_scope is None:
-        scope = "turn" if (turn_id and not op_id) else "operation"
-    elif isinstance(raw_scope, str) and raw_scope.strip().lower() in ("operation", "turn"):
+        if item_oid:
+            scope = "map_item"
+        elif atmo_id:
+            scope = "atmosphere"
+        else:
+            scope = "turn" if (turn_id and not op_id) else "operation"
+    elif isinstance(raw_scope, str) and raw_scope.strip().lower() in ("operation", "turn", "map_item", "atmosphere"):
         scope = raw_scope.strip().lower()
     else:
-        return _reject("scope 仅支持 'operation' 或 'turn'。")
+        return _reject("scope 仅支持 'operation'、'turn'、'map_item' 或 'atmosphere'。")
+
+    if scope in ("map_item", "atmosphere"):
+        if scope == "map_item" and (not ctx.get("studioId") or not ctx.get("allowStudio", True)):
+            return _reject("没有可写的实机目标，未执行地图撤回。", code="studio_unavailable")
+        from . import transactions
+
+        try:
+            res = await transactions.undo_map_in_lock(
+                agent,
+                ctx,
+                scope=scope,
+                item_object_id=item_oid,
+                batch_id=batch_id or None,
+                atmosphere_op_id=atmo_id or None,
+            )
+        except ValueError as exc:
+            return _reject(str(exc), code="undo_rejected", data={"scope": scope})
+        clean_res = _strip_tokens(res if isinstance(res, dict) else {})
+        target_label = item_oid or atmo_id or scope
+        if clean_res.get("ok") is True:
+            return {
+                "ok": True,
+                "verified": True,
+                "mutated": clean_res.get("status") not in ("already_undone",),
+                "status": "verified",
+                "target": target_label,
+                "effect": "undo",
+                "data": clean_res,
+                "summary": str(clean_res.get("summary") or f"已核对撤回 {target_label}。"),
+            }
+        err_text = str(clean_res.get("error") or clean_res.get("summary") or "地图撤回未确认或存在冲突。")
+        return {
+            "ok": False,
+            "verified": False,
+            "mutated": False,
+            "status": "rejected",
+            "code": str(clean_res.get("status") or "undo_conflict"),
+            "error": err_text,
+            "target": target_label,
+            "effect": "undo",
+            "data": clean_res,
+            "summary": err_text,
+        }
 
     if scope == "operation":
         if not op_id:

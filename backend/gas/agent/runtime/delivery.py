@@ -457,6 +457,48 @@ def finish(
         receipt["warnings"] = warnings_list
     if isinstance(budget_report, dict) and budget_report:
         receipt["budgetReport"] = dict(budget_report)
+    vis_cmp_receipt = ctx.get("visualComparison") if isinstance(ctx.get("visualComparison"), dict) else None
+    if vis_cmp_receipt is None and isinstance(ctx.get("lastVisualComparison"), dict):
+        raw_cmp = ctx["lastVisualComparison"]
+        try:
+            from . import evidence as _ev
+
+            if hasattr(_ev, "build_visual_comparison_receipt"):
+                vis_cmp_receipt = _ev.build_visual_comparison_receipt(
+                    ctx,
+                    before_id=str(raw_cmp.get("beforeEvidenceId") or ""),
+                    after_id=str(raw_cmp.get("afterEvidenceId") or ""),
+                    operation_id=str(ctx["operationId"]),
+                    compare_result=raw_cmp,
+                    before_image_url=raw_cmp.get("beforeImageUrl"),
+                    after_image_url=raw_cmp.get("afterImageUrl"),
+                    diff_score=raw_cmp.get("diffScore"),
+                )
+        except Exception:
+            vis_cmp_receipt = None
+        if vis_cmp_receipt is None:
+            before_id = str(raw_cmp.get("beforeEvidenceId") or "")
+            after_id = str(raw_cmp.get("afterEvidenceId") or "")
+            before_url = raw_cmp.get("beforeImageUrl") or (f"/api/evidence/{before_id}/image" if before_id else None)
+            after_url = raw_cmp.get("afterImageUrl") or (f"/api/evidence/{after_id}/image" if after_id else None)
+            vis_cmp_receipt = {
+                "comparable": bool(raw_cmp.get("comparable") is True),
+                "validAsVisualProof": bool(raw_cmp.get("validAsVisualProof") is True),
+                "comparabilityReason": str(raw_cmp.get("comparabilityReason") or ""),
+                "comparabilityReasons": list(raw_cmp.get("comparabilityReasons") or ()),
+                "beforeEvidenceId": before_id,
+                "afterEvidenceId": after_id,
+                "beforeImageUrl": before_url,
+                "afterImageUrl": after_url,
+                "operationId": str(ctx["operationId"]),
+                "diffScore": raw_cmp.get("diffScore"),
+            }
+    if isinstance(vis_cmp_receipt, dict):
+        receipt["visualComparison"] = dict(vis_cmp_receipt)
+        if vis_cmp_receipt.get("beforeImageUrl"):
+            receipt["beforeImageUrl"] = vis_cmp_receipt["beforeImageUrl"]
+        if vis_cmp_receipt.get("afterImageUrl"):
+            receipt["afterImageUrl"] = vis_cmp_receipt["afterImageUrl"]
     gate = dict(
         passed=summary["gatePassed"],
         required=summary["gateRequired"],

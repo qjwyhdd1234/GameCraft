@@ -118,22 +118,152 @@ class Provider:
         prompt,
         images=(),
         *,
+        image_specs: list[dict[str, Any]] | tuple[dict[str, Any], ...] | None = None,
         attempt_id: str | None = None,
         evidence_ids: list[str | None] | tuple[str | None, ...] | None = None,
     ):
         b = self.binding
-        img_tuple = tuple(images or ())
         eff_attempt = str(attempt_id).strip() if attempt_id else f"att_{uuid.uuid4().hex[:12]}"
         supports_vision = self.supports_images()
-        manifest = (
-            ev_mod.build_image_attachment_manifest(
-                img_tuple,
-                attempt_id=eff_attempt,
-                evidence_ids=evidence_ids,
+
+        raw_sources: list[Any] = []
+        if image_specs is not None:
+            raw_sources = list(image_specs)
+            if images and len(images) != len(raw_sources):
+                err = ValueError("视觉附件数量与 image_specs 不一致，已拒绝发送。")
+                setattr(
+                    err,
+                    "visual_receipt",
+                    {
+                        "attemptId": eff_attempt,
+                        "visualState": "image_unavailable",
+                        "evaluated": False,
+                        "degraded": True,
+                        "reason": "image_spec_count_mismatch",
+                        "reasonCode": "image_spec_count_mismatch",
+                        "submittedEvidenceIds": [],
+                        "claimedEvidenceIds": [],
+                        "mismatchedEvidenceIds": [],
+                        "provider": b.provider,
+                        "model": b.model,
+                        "supportsImages": supports_vision,
+                        "images": [],
+                        "error": str(err),
+                    },
+                )
+                raise err
+        else:
+            raw_sources = list(images or ())
+
+        # Read each attachment's bytes EXACTLY ONCE, verify expected sha256/bytes, and hold
+        # immutable bytes in memory so validated payload == actually transmitted payload.
+        manifest: list[dict[str, Any]] = []
+        immutable_blobs: list[tuple[bytes, str]] = []
+        for idx, item in enumerate(raw_sources):
+            ev_id: str | None = None
+            expected_sha: str | None = None
+            expected_bytes: int | None = None
+            declared_mime: str | None = None
+            path_str = ""
+            raw: bytes | None = None
+            unavailable_reason: str | None = None
+
+            fallback_img = images[idx] if (image_specs is not None and images and idx < len(images)) else None
+            if isinstance(item, dict):
+                if item.get("evidenceId"):
+                    ev_id = str(item["evidenceId"]).strip() or None
+                if item.get("sha256"):
+                    expected_sha = str(item["sha256"]).strip().lower() or None
+                exp_bytes_raw = item.get("bytes")
+                if isinstance(exp_bytes_raw, int) and exp_bytes_raw > 0:
+                    expected_bytes = exp_bytes_raw
+                if item.get("mimeType"):
+                    declared_mime = str(item["mimeType"]).strip() or None
+                raw_field = item.get("bytes_data")
+                if raw_field is None and isinstance(item.get("rawBytes"), (bytes, bytearray, memoryview)):
+                    raw_field = item.get("rawBytes")
+                if isinstance(raw_field, (bytes, bytearray, memoryview)):
+                    raw = bytes(raw_field)
+                if item.get("path"):
+                    path_str = str(item["path"])
+                elif isinstance(fallback_img, (Path, str)):
+                    path_str = str(fallback_img)
+            elif isinstance(item, (bytes, bytearray, memoryview)):
+                raw = bytes(item)
+            elif isinstance(item, (Path, str)):
+                path_str = str(item)
+            else:
+                unavailable_reason = "unsupported_image_type"
+
+            if evidence_ids is not None and idx < len(evidence_ids) and evidence_ids[idx]:
+                ev_id = str(evidence_ids[idx]).strip() or ev_id
+
+            if raw is None and unavailable_reason is None:
+                if not path_str:
+                    unavailable_reason = "missing_path"
+                else:
+                    p = Path(path_str)
+                    if not p.is_file():
+                        unavailable_reason = "missing_file"
+                    else:
+                        try:
+                            raw = p.read_bytes()
+                        except OSError:
+                            unavailable_reason = "unreadable_file"
+
+            actual_sha: str | None = None
+            if raw is not None and unavailable_reason is None:
+                if not raw:
+                    unavailable_reason = "empty_image"
+                else:
+                    w, h, mime = ev_mod._image_dimensions(raw)
+                    actual_sha = ev_mod.compute_image_sha256(raw)
+                    if expected_sha and actual_sha != expected_sha:
+                        unavailable_reason = "sha256_mismatch"
+                    elif expected_bytes is not None and len(raw) != expected_bytes:
+                        unavailable_reason = "bytes_mismatch"
+                    elif mime == "application/octet-stream":
+                        unavailable_reason = "invalid_image"
+                    else:
+                        eff_mime = declared_mime or mime
+                        manifest.append(
+                            {
+                                "index": idx,
+                                "attemptId": eff_attempt,
+                                "evidenceId": ev_id,
+                                "path": path_str,
+                                "sha256": actual_sha,
+                                "expectedSha256": expected_sha,
+                                "bytes": len(raw),
+                                "width": w,
+                                "height": h,
+                                "mimeType": eff_mime,
+                                "available": True,
+                                "status": "ready",
+                                "unavailableReason": None,
+                            }
+                        )
+                        immutable_blobs.append((raw, eff_mime))
+                        continue
+
+            manifest.append(
+                {
+                    "index": idx,
+                    "attemptId": eff_attempt,
+                    "evidenceId": ev_id,
+                    "path": path_str,
+                    "sha256": actual_sha,
+                    "expectedSha256": expected_sha,
+                    "bytes": len(raw) if raw is not None else 0,
+                    "width": None,
+                    "height": None,
+                    "mimeType": declared_mime,
+                    "available": False,
+                    "status": "image_unavailable",
+                    "unavailableReason": unavailable_reason or "image_unavailable",
+                }
             )
-            if img_tuple
-            else []
-        )
+
         available_entries = [item for item in manifest if item.get("available") is True]
         submitted_eids = [str(item["evidenceId"]) for item in available_entries if item.get("evidenceId")]
 
@@ -142,6 +272,7 @@ class Provider:
             request_succeeded: bool,
             response_parseable: bool = True,
             error: str | None = None,
+            reason_override: str | None = None,
         ) -> dict[str, Any]:
             outcome = ev_mod.classify_visual_attempt_outcome(
                 has_images=bool(manifest),
@@ -154,85 +285,108 @@ class Provider:
                 attempt_id=eff_attempt,
                 error=error,
             )
+            if reason_override:
+                outcome["reasonCode"] = reason_override
             return {
                 **outcome,
+                "reason": outcome["reasonCode"],
                 "provider": b.provider,
                 "model": b.model,
                 "supportsImages": supports_vision,
                 "images": manifest,
             }
 
-        if img_tuple and not supports_vision:
+        if manifest and not supports_vision:
             err = ValueError(
                 f"当前模型通道 {b.provider} / {b.model} 不支持图片输入，"
                 "请切换到支持视觉的模型或移除图片选区。"
             )
-            setattr(err, "visual_receipt", _make_receipt(request_succeeded=False, error=str(err)))
+            setattr(err, "visual_receipt", _make_receipt(request_succeeded=False, error=str(err), reason_override="vision_unavailable"))
             raise err
 
-        if img_tuple and len(available_entries) < len(manifest):
+        if manifest and len(available_entries) < len(manifest):
+            bad_reasons = [
+                str(item.get("unavailableReason") or "image_unavailable")
+                for item in manifest
+                if not item.get("available")
+            ]
             bad_items = [
                 f"#{item['index']}:{item.get('unavailableReason') or 'image_unavailable'}"
                 for item in manifest
                 if not item.get("available")
             ]
+            primary_reason = "sha256_mismatch" if "sha256_mismatch" in bad_reasons else bad_reasons[0]
             err = ValueError(f"视觉附件不可用（{', '.join(bad_items)}），已拒绝静默降级为纯文本请求。")
-            setattr(err, "visual_receipt", _make_receipt(request_succeeded=False, error=str(err)))
+            setattr(err, "visual_receipt", _make_receipt(request_succeeded=False, error=str(err), reason_override=primary_reason))
             raise err
 
-        send_images = tuple(
-            Path(item["path"]) if isinstance(item, dict) and item.get("path") else item
-            for item in img_tuple
-        )
+        def _mime_ext(mime_val: str) -> str:
+            low = (mime_val or "").lower()
+            if "jpeg" in low or "jpg" in low:
+                return ".jpg"
+            if "webp" in low:
+                return ".webp"
+            return ".png"
 
-        if b.provider.startswith("cli_"):
-            # Never point a planning subprocess at the game or grant write access.
-            try:
-                with tempfile.TemporaryDirectory(prefix="gc-plan-") as folder:
-                    r = await m.run_local_cli_turn(
-                        b.provider,
-                        system + "\n" + prompt,
-                        Path(folder),
-                        engine_cfg=self.engine,
-                        model=b.model,
-                        effort=b.effort,
-                        mode="ask",
-                        attached_images=list(send_images),
-                        editor_only=True,
-                        timeout=150,
+        # Materialize verified immutable bytes into an isolated temp dir cleaned up in finally
+        # so the model adapter can never observe a mutated file on disk after verification.
+        with tempfile.TemporaryDirectory(prefix="gc-vis-") as vis_dir:
+            send_paths: list[Path] = []
+            vis_dir_path = Path(vis_dir)
+            for idx, (blob, eff_mime) in enumerate(immutable_blobs):
+                snap_path = vis_dir_path / f"img_{idx}{_mime_ext(eff_mime)}"
+                snap_path.write_bytes(blob)
+                send_paths.append(snap_path)
+            send_images = tuple(send_paths)
+
+            if b.provider.startswith("cli_"):
+                # Never point a planning subprocess at the game or grant write access.
+                try:
+                    with tempfile.TemporaryDirectory(prefix="gc-plan-") as folder:
+                        r = await m.run_local_cli_turn(
+                            b.provider,
+                            system + "\n" + prompt,
+                            Path(folder),
+                            engine_cfg=self.engine,
+                            model=b.model,
+                            effort=b.effort,
+                            mode="ask",
+                            attached_images=list(send_images),
+                            editor_only=True,
+                            timeout=150,
+                        )
+                except BaseException as exc:
+                    setattr(exc, "visual_receipt", _make_receipt(request_succeeded=False, error=str(exc)))
+                    raise
+                if not r.get("ok") or r.get("timed_out") or r.get("tool_events"):
+                    err_msg = (
+                        "规划进程尝试自行执行工具，已停止。"
+                        if r.get("tool_events")
+                        else str(r.get("error") or r.get("text") or "模型未返回有效结果")[:450]
                     )
+                    receipt = _make_receipt(request_succeeded=False, error=err_msg)
+                    r = dict(r, attemptId=eff_attempt, visualReceipt=receipt)
+                    pf = PlanningFailure(err_msg, r)
+                    setattr(pf, "visual_receipt", receipt)
+                    raise pf
+                if b.provider == "cli_agy" and r.get("reported_model") and r["reported_model"] != b.model:
+                    err_msg = f"模型不一致，选择 {b.model}，服务报告 {r['reported_model']}，未执行工具。"
+                    receipt = _make_receipt(request_succeeded=False, error=err_msg)
+                    r = dict(r, attemptId=eff_attempt, visualReceipt=receipt)
+                    pf = PlanningFailure(err_msg, r)
+                    setattr(pf, "visual_receipt", receipt)
+                    raise pf
+                receipt = _make_receipt(request_succeeded=True)
+                return dict(r, attemptId=eff_attempt, visualReceipt=receipt)
+
+            try:
+                async with asyncio.timeout(160):
+                    res = await self._api(system, prompt, send_images)
             except BaseException as exc:
                 setattr(exc, "visual_receipt", _make_receipt(request_succeeded=False, error=str(exc)))
                 raise
-            if not r.get("ok") or r.get("timed_out") or r.get("tool_events"):
-                err_msg = (
-                    "规划进程尝试自行执行工具，已停止。"
-                    if r.get("tool_events")
-                    else str(r.get("error") or r.get("text") or "模型未返回有效结果")[:450]
-                )
-                receipt = _make_receipt(request_succeeded=False, error=err_msg)
-                r = dict(r, attemptId=eff_attempt, visualReceipt=receipt)
-                pf = PlanningFailure(err_msg, r)
-                setattr(pf, "visual_receipt", receipt)
-                raise pf
-            if b.provider == "cli_agy" and r.get("reported_model") and r["reported_model"] != b.model:
-                err_msg = f"模型不一致，选择 {b.model}，服务报告 {r['reported_model']}，未执行工具。"
-                receipt = _make_receipt(request_succeeded=False, error=err_msg)
-                r = dict(r, attemptId=eff_attempt, visualReceipt=receipt)
-                pf = PlanningFailure(err_msg, r)
-                setattr(pf, "visual_receipt", receipt)
-                raise pf
             receipt = _make_receipt(request_succeeded=True)
-            return dict(r, attemptId=eff_attempt, visualReceipt=receipt)
-
-        try:
-            async with asyncio.timeout(160):
-                res = await self._api(system, prompt, send_images)
-        except BaseException as exc:
-            setattr(exc, "visual_receipt", _make_receipt(request_succeeded=False, error=str(exc)))
-            raise
-        receipt = _make_receipt(request_succeeded=True)
-        return dict(res, attemptId=eff_attempt, visualReceipt=receipt)
+            return dict(res, attemptId=eff_attempt, visualReceipt=receipt)
 
     async def _api(self, system, text, images):
         b, cfg, ch = self.binding, self.engine, self.channel

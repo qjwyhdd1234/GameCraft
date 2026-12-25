@@ -448,6 +448,120 @@ class Batch31RuntimeA1E2F1Tests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(v_lock_ent["allowed"])
         self.assertEqual(v_lock_ent["code"], "locked")
 
+    async def test_b1_01_decide_forwards_image_specs_and_rejects_tampered_pixels(self) -> None:
+        import hashlib
+        from PIL import Image
+        from gas.agent.runtime import loop as loop_mod, providers
+
+        vis = self.data / "tamper.png"
+        Image.new("RGB", (16, 16), "red").save(vis)
+        expected_sha = hashlib.sha256(vis.read_bytes()).hexdigest()
+        ctx = {
+            "runId": "run_b1_test",
+            "_pendingVisualAttachments": [
+                {"path": str(vis), "evidenceId": "ev_b1", "sha256": expected_sha, "bytes": vis.stat().st_size}
+            ],
+        }
+        # Mutate bytes after queueing.
+        Image.new("RGB", (16, 16), "blue").save(vis)
+        sent = []
+        provider = providers.Provider({}, "openai_compat", "offline-fixture", "default")
+
+        async def _fake_api(system, prompt, images):
+            sent.extend(images)
+            return {"text": "{}"}
+
+        provider._api = _fake_api
+        with self.assertRaises(providers.PlanningFailure):
+            await loop_mod.decide(provider, "check image", MagicMock(), ctx, MagicMock())
+        self.assertEqual(sent, [])
+        self.assertEqual(ctx.get("providerReceivedImages", []), [])
+
+    async def test_b3_01_delivery_attaches_visual_comparison_receipt(self) -> None:
+        from gas.agent.runtime import delivery
+        from gas.agent.telemetry import TurnMetricsAccumulator
+
+        ctx = {
+            "runId": "run_b3_cmp",
+            "sessionId": self.sid_a,
+            "projectId": self.pid_a,
+            "operationId": "op_b3_cmp",
+            "mode": "agent",
+            "worker": False,
+            "lastVisualComparison": {
+                "beforeEvidenceId": "ev_before",
+                "afterEvidenceId": "ev_after",
+                "beforeImageUrl": "data:image/png;base64,iVBORw0KGgo=",
+                "afterImageUrl": "data:image/png;base64,iVBORw0KGgo=",
+                "comparable": True,
+                "validAsVisualProof": True,
+                "comparabilityReason": "same_camera_and_generation",
+                "diffScore": 0.42,
+            },
+        }
+        self.agent.journal.accept(self.sid_a, self.pid_a, "rq_b3_cmp", "h_b3", {"studio": {}, "projectBinding": "b", "worker": False})
+        with self.agent.journal.connect() as c:
+            row = c.execute("SELECT run FROM agent_runs WHERE session=? AND request=?", (self.sid_a, "rq_b3_cmp")).fetchone()
+            ctx["runId"] = row["run"]
+        acc = TurnMetricsAccumulator(provider="openai_compat", model="gpt-test", effort="high", lane="agent_runtime")
+        res = delivery.finish(
+            self.agent,
+            ctx,
+            "answered",
+            "comparison done",
+            [],
+            acc.finalize(duration_sec=0.1),
+            {"content": "compare"},
+            exit_kind="finish",
+        )
+        vc = res["operationReceipt"].get("visualComparison")
+        self.assertIsInstance(vc, dict)
+        self.assertTrue(vc["comparable"])
+        self.assertEqual(vc["operationId"], "op_b3_cmp")
+        self.assertEqual(res["operationReceipt"]["beforeImageUrl"], "data:image/png;base64,iVBORw0KGgo=")
+        self.assertEqual(res["operationReceipt"]["afterImageUrl"], "data:image/png;base64,iVBORw0KGgo=")
+
+    async def test_c2_c3_operation_undo_map_item_and_atmosphere_routing(self) -> None:
+        fake_engine = MagicMock()
+        fake_engine.undo_batch_item = AsyncMock(return_value={"ok": True, "undoDomain": "objects", "objectId": "obj_1", "status": "undone"})
+        fake_engine.undo_atmosphere_op = AsyncMock(return_value={"ok": True, "undoDomain": "atmosphere", "opId": "atmo_1", "status": "undone"})
+        ctx = {
+            "sessionId": self.sid_a,
+            "projectId": self.pid_a,
+            "dataDir": self.data,
+            "studioId": "st_1",
+            "allowStudio": True,
+            "context_ok": lambda: True,
+        }
+        with patch("gas.agent.creator_workbench_tools.workbench_service", return_value=fake_engine):
+            r_item = await operations.invoke(
+                self.agent,
+                "operation.undo",
+                {"scope": "map_item", "itemObjectId": "obj_1", "batchId": "b_1"},
+                ctx,
+            )
+            self.assertTrue(r_item["ok"])
+            fake_engine.undo_batch_item.assert_awaited_once_with(self.agent.studio_bridge, "obj_1", batch_id="b_1")
+
+            r_atmo = await operations.invoke(
+                self.agent,
+                "operation.undo",
+                {"scope": "atmosphere", "atmosphereOpId": "atmo_1"},
+                ctx,
+            )
+            self.assertTrue(r_atmo["ok"])
+            fake_engine.undo_atmosphere_op.assert_awaited_once_with(self.agent.studio_bridge, op_id="atmo_1")
+
+        # Offline Studio rejects map_item cleanly without calling engine.
+        r_off = await operations.invoke(
+            self.agent,
+            "operation.undo",
+            {"scope": "map_item", "itemObjectId": "obj_1"},
+            {**ctx, "studioId": ""},
+        )
+        self.assertFalse(r_off["ok"])
+        self.assertEqual(r_off["code"], "studio_unavailable")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -649,6 +649,471 @@ def _load_scoped_evidence(
     return rec, None
 
 
+def _camera_hash(cam: Any) -> str | None:
+    norm, missing = _inspect_camera_for_compare(cam)
+    if norm is None or missing:
+        return None
+    canonical = json.dumps(norm, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
+
+
+def _compare_evidence_sync(
+    ev_dir: Path,
+    project_id: str,
+    session_id: str,
+    before_id: str,
+    after_id: str,
+    *,
+    current_generation: Any = None,
+    current_studio_id: Any = None,
+    current_scene_identity_key: Any = None,
+) -> dict[str, Any]:
+    before_rec, err = _load_scoped_evidence(ev_dir, before_id, project_id, session_id)
+    if err or before_rec is None:
+        return _fail(err or "Before evidence unavailable")
+    after_rec, err = _load_scoped_evidence(ev_dir, after_id, project_id, session_id)
+    if err or after_rec is None:
+        return _fail(err or "After evidence unavailable")
+    before_path = Path(str(before_rec.get("path") or ""))
+    after_path = Path(str(after_rec.get("path") or ""))
+    if not before_path.is_file() or not after_path.is_file():
+        return _fail("Evidence file missing on disk")
+    before_bytes = before_path.read_bytes()
+    after_bytes = after_path.read_bytes()
+    before_sha = compute_image_sha256(before_bytes)
+    after_sha = compute_image_sha256(after_bytes)
+    stored_b_sha = str(before_rec.get("sha256") or "").strip().lower()
+    stored_a_sha = str(after_rec.get("sha256") or "").strip().lower()
+    integrity_ok = (not stored_b_sha or stored_b_sha == before_sha) and (not stored_a_sha or stored_a_sha == after_sha)
+    integrity_status = "matched" if integrity_ok else "corrupted"
+    b_is_shot = before_rec.get("kind") == "screenshot"
+    a_is_shot = after_rec.get("kind") == "screenshot"
+    kind_ok = b_is_shot and a_is_shot
+    changed = before_sha != after_sha
+    bw, bh = before_rec.get("width"), before_rec.get("height")
+    aw, ah = after_rec.get("width"), after_rec.get("height")
+    if not (isinstance(bw, int) and bw > 0 and isinstance(bh, int) and bh > 0):
+        bw, bh, _ = _image_dimensions(before_bytes)
+    if not (isinstance(aw, int) and aw > 0 and isinstance(ah, int) and ah > 0):
+        aw, ah, _ = _image_dimensions(after_bytes)
+    dims_known = all(isinstance(v, int) and v > 0 for v in (bw, bh, aw, ah))
+    same_dims = bool(dims_known and bw == aw and bh == ah)
+    bt, at = before_rec.get("capturedAt"), after_rec.get("capturedAt")
+    time_ok = (
+        isinstance(bt, (int, float))
+        and isinstance(at, (int, float))
+        and math.isfinite(float(bt))
+        and math.isfinite(float(at))
+    )
+    time_delta = round(float(at) - float(bt), 6) if time_ok else None
+
+    missing_fields: list[str] = []
+    if not time_ok:
+        if not (isinstance(bt, (int, float)) and math.isfinite(float(bt))):
+            missing_fields.append("before.capturedAt")
+        if not (isinstance(at, (int, float)) and math.isfinite(float(at))):
+            missing_fields.append("after.capturedAt")
+
+    b_studio = str(before_rec.get("studioId") or "").strip()
+    a_studio = str(after_rec.get("studioId") or "").strip()
+    if not b_studio:
+        missing_fields.append("before.studioId")
+    if not a_studio:
+        missing_fields.append("after.studioId")
+    if not b_studio or not a_studio:
+        studio_status = "unknown"
+    elif b_studio == a_studio:
+        studio_status = "matched"
+    else:
+        studio_status = "mismatched"
+
+    b_scene = str(before_rec.get("sceneIdentityKey") or "").strip()
+    a_scene = str(after_rec.get("sceneIdentityKey") or "").strip()
+    if not b_scene:
+        missing_fields.append("before.sceneIdentityKey")
+    if not a_scene:
+        missing_fields.append("after.sceneIdentityKey")
+    if not b_scene or not a_scene:
+        scene_status = "unknown"
+    elif b_scene == a_scene:
+        scene_status = "matched"
+    else:
+        scene_status = "mismatched"
+
+    b_gen = before_rec.get("generation")
+    a_gen = after_rec.get("generation")
+    b_gen_ok = type(b_gen) is int
+    a_gen_ok = type(a_gen) is int
+    if not b_gen_ok:
+        missing_fields.append("before.generation")
+    if not a_gen_ok:
+        missing_fields.append("after.generation")
+    if not b_gen_ok or not a_gen_ok:
+        gen_status = "unknown"
+    elif b_gen == a_gen:
+        gen_status = "matched"
+    else:
+        gen_status = "mismatched"
+
+    b_cam = before_rec.get("camera")
+    a_cam = after_rec.get("camera")
+    b_cam_measured = before_rec.get("cameraMeasured", True) is not False
+    a_cam_measured = after_rec.get("cameraMeasured", True) is not False
+    norm_b, b_cam_missing = _inspect_camera_for_compare(b_cam) if b_cam_measured else (None, ["camera"])
+    norm_a, a_cam_missing = _inspect_camera_for_compare(a_cam) if a_cam_measured else (None, ["camera"])
+    for mf in b_cam_missing:
+        missing_fields.append(f"before.{mf}")
+    for mf in a_cam_missing:
+        missing_fields.append(f"after.{mf}")
+    has_b_cam = norm_b is not None
+    has_a_cam = norm_a is not None
+    if norm_b is not None and norm_a is not None:
+        from ...engines.viewport_stream import cameras_drifted
+
+        camera_status = "mismatched" if cameras_drifted(norm_b, norm_a) else "matched"
+    else:
+        camera_status = "unknown"
+
+    if not (isinstance(bw, int) and bw > 0 and isinstance(bh, int) and bh > 0):
+        missing_fields.append("before.dimensions")
+    if not (isinstance(aw, int) and aw > 0 and isinstance(ah, int) and ah > 0):
+        missing_fields.append("after.dimensions")
+    if not dims_known:
+        dims_status = "unknown"
+    elif same_dims:
+        dims_status = "matched"
+    else:
+        dims_status = "mismatched"
+
+    studio_match = studio_status == "matched"
+    scene_match = scene_status == "matched"
+    gen_match = gen_status == "matched"
+    camera_match = camera_status == "matched"
+
+    b_fid = before_rec.get("frameId")
+    a_fid = after_rec.get("frameId")
+    b_seq = before_rec.get("sourceSequence")
+    a_seq = after_rec.get("sourceSequence")
+
+    same_evidence = before_id == after_id
+    same_frame_id = bool(
+        b_fid is not None
+        and a_fid is not None
+        and b_fid == a_fid
+        and studio_status != "mismatched"
+        and scene_status != "mismatched"
+        and gen_status != "mismatched"
+    )
+    same_seq = bool(
+        type(b_seq) is int
+        and type(a_seq) is int
+        and b_seq == a_seq
+        and studio_status != "mismatched"
+        and scene_status != "mismatched"
+        and gen_status != "mismatched"
+    )
+    same_instant_dup = bool(
+        not changed
+        and time_delta == 0.0
+        and (b_fid is None or a_fid is None)
+        and studio_status != "mismatched"
+        and scene_status != "mismatched"
+        and gen_status != "mismatched"
+    )
+    same_frame = bool(same_evidence or same_frame_id or same_seq or same_instant_dup)
+
+    older_frame_id = type(b_fid) is int and type(a_fid) is int and a_fid < b_fid
+    older_seq = type(b_seq) is int and type(a_seq) is int and a_seq < b_seq
+    is_older_frame = bool(not same_frame and (older_frame_id or older_seq))
+
+    if same_frame:
+        frame_status = "same_frame"
+    elif is_older_frame:
+        frame_status = "older_frame"
+    elif (
+        (b_fid is not None and a_fid is not None and a_fid != b_fid)
+        or (type(b_seq) is int and type(a_seq) is int and a_seq > b_seq)
+    ):
+        frame_status = "new_frame"
+    else:
+        frame_status = "unknown"
+
+    if same_frame:
+        temporal_status = "same_frame"
+    elif is_older_frame:
+        temporal_status = "non_monotonic"
+    elif time_delta is None:
+        temporal_status = "unknown"
+    elif time_delta < 0.0:
+        temporal_status = "non_monotonic"
+    else:
+        temporal_status = "monotonic"
+
+    stale_after_reason: str | None = None
+    if current_studio_id is not None:
+        cur_sid = str(current_studio_id or "").strip()
+        if cur_sid and a_studio != cur_sid:
+            stale_after_reason = "stale_after_studio"
+    if stale_after_reason is None and current_scene_identity_key is not None:
+        cur_scene = str(current_scene_identity_key or "").strip()
+        if cur_scene and a_scene != cur_scene:
+            stale_after_reason = "stale_after_scene"
+    if stale_after_reason is None and current_generation is not None:
+        if type(current_generation) is int and a_gen != current_generation:
+            stale_after_reason = "stale_after_generation"
+
+    reasons: list[str] = []
+    if not integrity_ok:
+        reasons.append("evidence_digest_mismatch")
+    if not kind_ok:
+        reasons.append("not_screenshot")
+    if stale_after_reason is not None:
+        reasons.append(stale_after_reason)
+    if studio_status == "mismatched":
+        reasons.append("studio_mismatch")
+    if scene_status == "mismatched":
+        reasons.append("scene_mismatch")
+    if gen_status == "mismatched":
+        reasons.append("generation_mismatch")
+    if camera_status == "mismatched":
+        reasons.append("camera_mismatch")
+    if dims_status == "mismatched":
+        reasons.append("dimensions_mismatch")
+    if same_frame:
+        reasons.append("same_frame")
+    if is_older_frame:
+        reasons.append("older_frame")
+    if temporal_status == "non_monotonic" and not is_older_frame:
+        reasons.append("non_monotonic_time")
+    if studio_status == "unknown":
+        reasons.append("studio_metadata_missing")
+    if scene_status == "unknown":
+        reasons.append("scene_metadata_missing")
+    if gen_status == "unknown":
+        reasons.append("generation_metadata_missing")
+    if camera_status == "unknown":
+        reasons.append("camera_metadata_missing")
+    if dims_status == "unknown":
+        reasons.append("dimensions_unknown")
+    if temporal_status == "unknown":
+        reasons.append("timestamp_metadata_missing")
+
+    has_hard_mismatch = any(
+        (
+            not integrity_ok,
+            not kind_ok,
+            stale_after_reason is not None,
+            studio_status == "mismatched",
+            scene_status == "mismatched",
+            gen_status == "mismatched",
+            camera_status == "mismatched",
+            dims_status == "mismatched",
+            same_frame,
+            temporal_status == "non_monotonic",
+        )
+    )
+    has_unknown = any(
+        (
+            studio_status == "unknown",
+            scene_status == "unknown",
+            gen_status == "unknown",
+            camera_status == "unknown",
+            dims_status == "unknown",
+            temporal_status == "unknown",
+        )
+    )
+    if has_hard_mismatch:
+        comparability_status = "mismatched"
+    elif has_unknown:
+        comparability_status = "unknown"
+    else:
+        comparability_status = "matched"
+
+    comp_reason = reasons[0] if reasons else "camera_matched"
+    comparable = comparability_status == "matched"
+    valid_as_visual_proof = bool(comparable and not same_frame and changed and dims_known and has_b_cam and has_a_cam)
+
+    comp_note = "视角可比" if comparable else f"不可直接对比（{comp_reason}）"
+    summary = (
+        f"已对比证据 {before_id} 与 {after_id}："
+        + ("内容已变化" if changed else "内容完全一致")
+        + f"（字节差 {len(after_bytes) - len(before_bytes):+d}，{comp_note}）。"
+    )
+    return {
+        "ok": True,
+        "verified": True,
+        "mutated": False,
+        "status": "verified",
+        "data": {
+            "before": {
+                "evidenceId": before_id,
+                "kind": before_rec.get("kind"),
+                "label": before_rec.get("label"),
+                "studioId": b_studio,
+                "sceneIdentityKey": b_scene,
+                "bytes": len(before_bytes),
+                "width": bw,
+                "height": bh,
+                "mimeType": before_rec.get("mimeType"),
+                "capturedAt": bt,
+                "frameId": b_fid,
+                "sourceSequence": b_seq,
+                "renderedFrameSeq": before_rec.get("renderedFrameSeq"),
+                "generation": b_gen,
+                "cameraMeasured": has_b_cam,
+                "camera": b_cam,
+                "cameraHash": _camera_hash(b_cam) if has_b_cam else None,
+                "sha256": before_sha,
+                "frameHash": before_rec.get("frameHash") or before_sha,
+                "imageUrl": before_rec.get("imageUrl"),
+            },
+            "after": {
+                "evidenceId": after_id,
+                "kind": after_rec.get("kind"),
+                "label": after_rec.get("label"),
+                "studioId": a_studio,
+                "sceneIdentityKey": a_scene,
+                "bytes": len(after_bytes),
+                "width": aw,
+                "height": ah,
+                "mimeType": after_rec.get("mimeType"),
+                "capturedAt": at,
+                "frameId": a_fid,
+                "sourceSequence": a_seq,
+                "renderedFrameSeq": after_rec.get("renderedFrameSeq"),
+                "generation": a_gen,
+                "cameraMeasured": has_a_cam,
+                "camera": a_cam,
+                "cameraHash": _camera_hash(a_cam) if has_a_cam else None,
+                "sha256": after_sha,
+                "frameHash": after_rec.get("frameHash") or after_sha,
+                "imageUrl": after_rec.get("imageUrl"),
+            },
+            "changed": changed,
+            "identical": not changed,
+            "bytesDelta": len(after_bytes) - len(before_bytes),
+            "sameDimensions": same_dims,
+            "studioMatch": studio_match,
+            "sceneMatch": scene_match,
+            "generationMatch": gen_match,
+            "comparable": comparable,
+            "validAsVisualProof": valid_as_visual_proof,
+            "cameraMatch": camera_match,
+            "integrityStatus": integrity_status,
+            "studioStatus": studio_status,
+            "sceneStatus": scene_status,
+            "generationStatus": gen_status,
+            "cameraStatus": camera_status,
+            "dimensionsStatus": dims_status,
+            "frameStatus": frame_status,
+            "temporalStatus": temporal_status,
+            "comparabilityStatus": comparability_status,
+            "missingFields": missing_fields,
+            "sameFrame": same_frame,
+            "comparabilityReason": comp_reason,
+            "comparabilityReasons": reasons,
+            "timeDeltaSec": time_delta,
+        },
+        "summary": summary,
+    }
+
+
+def build_visual_comparison_receipt(
+    ctx: dict[str, Any] | None,
+    *,
+    before_id: str | None = None,
+    after_id: str | None = None,
+    operation_id: str | None = None,
+    compare_result: dict[str, Any] | None = None,
+    before_image_url: str | None = None,
+    after_image_url: str | None = None,
+    diff_score: float | None = None,
+) -> dict[str, Any] | None:
+    """Build a frontend-aligned VisualComparisonMeta dict strictly from real evidence.compare data.
+
+    Returns None when no valid comparison result or evidence pair is available.
+    Never fabricates comparability=True or synthetic image URLs.
+    """
+    comp_data: dict[str, Any] | None = None
+    if isinstance(compare_result, dict):
+        if compare_result.get("ok") is False:
+            return None
+        if isinstance(compare_result.get("data"), dict):
+            comp_data = compare_result["data"]
+        elif "comparable" in compare_result:
+            comp_data = compare_result
+    elif before_id and after_id and isinstance(ctx, dict) and ctx.get("dataDir"):
+        ev_dir = _evidence_dir(Path(ctx["dataDir"]), str(ctx.get("projectId") or ""))
+        res = _compare_evidence_sync(
+            ev_dir,
+            str(ctx.get("projectId") or ""),
+            str(ctx.get("sessionId") or ""),
+            str(before_id).strip(),
+            str(after_id).strip(),
+            current_generation=ctx.get("streamGeneration"),
+            current_studio_id=ctx.get("studioId"),
+            current_scene_identity_key=ctx.get("sceneIdentityKey"),
+        )
+        if not res.get("ok") or not isinstance(res.get("data"), dict):
+            return None
+        comp_data = res["data"]
+
+    if not isinstance(comp_data, dict):
+        return None
+
+    before_meta = comp_data.get("before") if isinstance(comp_data.get("before"), dict) else {}
+    after_meta = comp_data.get("after") if isinstance(comp_data.get("after"), dict) else {}
+    comparable = comp_data.get("comparable") is True
+    reason = str(comp_data.get("comparabilityReason") or ("camera_matched" if comparable else "unknown"))
+    reasons_raw = comp_data.get("comparabilityReasons")
+    reasons = [str(r) for r in reasons_raw] if isinstance(reasons_raw, list) else [reason]
+
+    eff_diff_score: float | None = None
+    if isinstance(diff_score, (int, float)) and math.isfinite(float(diff_score)):
+        eff_diff_score = float(diff_score)
+    elif comp_data.get("identical") is True:
+        eff_diff_score = 0.0
+
+    b_ev_id = str(before_meta.get("evidenceId") or before_id or "").strip() or None
+    a_ev_id = str(after_meta.get("evidenceId") or after_id or "").strip() or None
+    b_url = (str(before_image_url).strip() if before_image_url else None) or (
+        str(before_meta["imageUrl"]).strip() if before_meta.get("imageUrl") else None
+    )
+    a_url = (str(after_image_url).strip() if after_image_url else None) or (
+        str(after_meta["imageUrl"]).strip() if after_meta.get("imageUrl") else None
+    )
+
+    return {
+        "operationId": str(operation_id).strip() if operation_id else None,
+        "comparable": comparable,
+        "validAsVisualProof": bool(comparable and comp_data.get("validAsVisualProof") is True),
+        "reason": reason,
+        "comparabilityReason": reason,
+        "comparabilityReasons": reasons,
+        "comparabilityStatus": str(comp_data.get("comparabilityStatus") or ("matched" if comparable else "unknown")),
+        "beforeEvidenceId": b_ev_id,
+        "afterEvidenceId": a_ev_id,
+        "beforeImageUrl": b_url,
+        "afterImageUrl": a_url,
+        "beforeFrameId": before_meta.get("frameId"),
+        "afterFrameId": after_meta.get("frameId"),
+        "beforeGeneration": before_meta.get("generation"),
+        "afterGeneration": after_meta.get("generation"),
+        "beforeCameraHash": before_meta.get("cameraHash") or (_camera_hash(before_meta.get("camera")) if before_meta.get("camera") else None),
+        "afterCameraHash": after_meta.get("cameraHash") or (_camera_hash(after_meta.get("camera")) if after_meta.get("camera") else None),
+        "sameFrame": bool(comp_data.get("sameFrame", False)),
+        "changed": bool(comp_data.get("changed", False)),
+        "identical": bool(comp_data.get("identical", False)),
+        "bytesDelta": comp_data.get("bytesDelta"),
+        "timeDeltaSec": comp_data.get("timeDeltaSec"),
+        "frameStatus": comp_data.get("frameStatus"),
+        "temporalStatus": comp_data.get("temporalStatus"),
+        "integrityStatus": comp_data.get("integrityStatus"),
+        "missingFields": list(comp_data.get("missingFields") or []),
+        "diffScore": eff_diff_score,
+    }
+
+
 async def invoke(agent: Any, name: str, args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
     if name not in SCHEMAS or not isinstance(args, dict):
         return _fail("Invalid evidence tool or arguments")
@@ -669,351 +1134,16 @@ async def invoke(agent: Any, name: str, args: dict[str, Any], ctx: dict[str, Any
             return _fail("evidence.compare requires beforeEvidenceId and afterEvidenceId")
         before_id = str(args.get("beforeEvidenceId") or "").strip()
         after_id = str(args.get("afterEvidenceId") or "").strip()
-        before_rec, err = _load_scoped_evidence(ev_dir, before_id, project_id, session_id)
-        if err or before_rec is None:
-            return _fail(err or "Before evidence unavailable")
-        after_rec, err = _load_scoped_evidence(ev_dir, after_id, project_id, session_id)
-        if err or after_rec is None:
-            return _fail(err or "After evidence unavailable")
-        before_path = Path(str(before_rec.get("path") or ""))
-        after_path = Path(str(after_rec.get("path") or ""))
-        if not before_path.is_file() or not after_path.is_file():
-            return _fail("Evidence file missing on disk")
-        before_bytes = before_path.read_bytes()
-        after_bytes = after_path.read_bytes()
-        before_sha = compute_image_sha256(before_bytes)
-        after_sha = compute_image_sha256(after_bytes)
-        stored_b_sha = str(before_rec.get("sha256") or "").strip().lower()
-        stored_a_sha = str(after_rec.get("sha256") or "").strip().lower()
-        integrity_ok = (not stored_b_sha or stored_b_sha == before_sha) and (not stored_a_sha or stored_a_sha == after_sha)
-        integrity_status = "matched" if integrity_ok else "corrupted"
-        b_is_shot = before_rec.get("kind") == "screenshot"
-        a_is_shot = after_rec.get("kind") == "screenshot"
-        kind_ok = b_is_shot and a_is_shot
-        changed = before_sha != after_sha
-        bw, bh = before_rec.get("width"), before_rec.get("height")
-        aw, ah = after_rec.get("width"), after_rec.get("height")
-        if not (isinstance(bw, int) and bw > 0 and isinstance(bh, int) and bh > 0):
-            bw, bh, _ = _image_dimensions(before_bytes)
-        if not (isinstance(aw, int) and aw > 0 and isinstance(ah, int) and ah > 0):
-            aw, ah, _ = _image_dimensions(after_bytes)
-        dims_known = all(isinstance(v, int) and v > 0 for v in (bw, bh, aw, ah))
-        same_dims = bool(dims_known and bw == aw and bh == ah)
-        bt, at = before_rec.get("capturedAt"), after_rec.get("capturedAt")
-        time_ok = (
-            isinstance(bt, (int, float))
-            and isinstance(at, (int, float))
-            and math.isfinite(float(bt))
-            and math.isfinite(float(at))
+        return _compare_evidence_sync(
+            ev_dir,
+            project_id,
+            session_id,
+            before_id,
+            after_id,
+            current_generation=args.get("currentGeneration"),
+            current_studio_id=args.get("currentStudioId"),
+            current_scene_identity_key=args.get("currentSceneIdentityKey"),
         )
-        time_delta = round(float(at) - float(bt), 6) if time_ok else None
-
-        missing_fields: list[str] = []
-        if not time_ok:
-            if not (isinstance(bt, (int, float)) and math.isfinite(float(bt))):
-                missing_fields.append("before.capturedAt")
-            if not (isinstance(at, (int, float)) and math.isfinite(float(at))):
-                missing_fields.append("after.capturedAt")
-
-        b_studio = str(before_rec.get("studioId") or "").strip()
-        a_studio = str(after_rec.get("studioId") or "").strip()
-        if not b_studio:
-            missing_fields.append("before.studioId")
-        if not a_studio:
-            missing_fields.append("after.studioId")
-        if not b_studio or not a_studio:
-            studio_status = "unknown"
-        elif b_studio == a_studio:
-            studio_status = "matched"
-        else:
-            studio_status = "mismatched"
-
-        b_scene = str(before_rec.get("sceneIdentityKey") or "").strip()
-        a_scene = str(after_rec.get("sceneIdentityKey") or "").strip()
-        if not b_scene:
-            missing_fields.append("before.sceneIdentityKey")
-        if not a_scene:
-            missing_fields.append("after.sceneIdentityKey")
-        if not b_scene or not a_scene:
-            scene_status = "unknown"
-        elif b_scene == a_scene:
-            scene_status = "matched"
-        else:
-            scene_status = "mismatched"
-
-        b_gen = before_rec.get("generation")
-        a_gen = after_rec.get("generation")
-        b_gen_ok = type(b_gen) is int
-        a_gen_ok = type(a_gen) is int
-        if not b_gen_ok:
-            missing_fields.append("before.generation")
-        if not a_gen_ok:
-            missing_fields.append("after.generation")
-        if not b_gen_ok or not a_gen_ok:
-            gen_status = "unknown"
-        elif b_gen == a_gen:
-            gen_status = "matched"
-        else:
-            gen_status = "mismatched"
-
-        b_cam = before_rec.get("camera")
-        a_cam = after_rec.get("camera")
-        b_cam_measured = before_rec.get("cameraMeasured", True) is not False
-        a_cam_measured = after_rec.get("cameraMeasured", True) is not False
-        norm_b, b_cam_missing = _inspect_camera_for_compare(b_cam) if b_cam_measured else (None, ["camera"])
-        norm_a, a_cam_missing = _inspect_camera_for_compare(a_cam) if a_cam_measured else (None, ["camera"])
-        for mf in b_cam_missing:
-            missing_fields.append(f"before.{mf}")
-        for mf in a_cam_missing:
-            missing_fields.append(f"after.{mf}")
-        has_b_cam = norm_b is not None
-        has_a_cam = norm_a is not None
-        if norm_b is not None and norm_a is not None:
-            from ...engines.viewport_stream import cameras_drifted
-
-            camera_status = "mismatched" if cameras_drifted(norm_b, norm_a) else "matched"
-        else:
-            camera_status = "unknown"
-
-        if not (isinstance(bw, int) and bw > 0 and isinstance(bh, int) and bh > 0):
-            missing_fields.append("before.dimensions")
-        if not (isinstance(aw, int) and aw > 0 and isinstance(ah, int) and ah > 0):
-            missing_fields.append("after.dimensions")
-        if not dims_known:
-            dims_status = "unknown"
-        elif same_dims:
-            dims_status = "matched"
-        else:
-            dims_status = "mismatched"
-
-        studio_match = studio_status == "matched"
-        scene_match = scene_status == "matched"
-        gen_match = gen_status == "matched"
-        camera_match = camera_status == "matched"
-
-        b_fid = before_rec.get("frameId")
-        a_fid = after_rec.get("frameId")
-        b_seq = before_rec.get("sourceSequence")
-        a_seq = after_rec.get("sourceSequence")
-
-        same_evidence = before_id == after_id
-        same_frame_id = bool(
-            b_fid is not None
-            and a_fid is not None
-            and b_fid == a_fid
-            and studio_status != "mismatched"
-            and scene_status != "mismatched"
-            and gen_status != "mismatched"
-        )
-        same_seq = bool(
-            type(b_seq) is int
-            and type(a_seq) is int
-            and b_seq == a_seq
-            and studio_status != "mismatched"
-            and scene_status != "mismatched"
-            and gen_status != "mismatched"
-        )
-        same_instant_dup = bool(
-            not changed
-            and time_delta == 0.0
-            and (b_fid is None or a_fid is None)
-            and studio_status != "mismatched"
-            and scene_status != "mismatched"
-            and gen_status != "mismatched"
-        )
-        same_frame = bool(same_evidence or same_frame_id or same_seq or same_instant_dup)
-
-        older_frame_id = type(b_fid) is int and type(a_fid) is int and a_fid < b_fid
-        older_seq = type(b_seq) is int and type(a_seq) is int and a_seq < b_seq
-        is_older_frame = bool(not same_frame and (older_frame_id or older_seq))
-
-        if same_frame:
-            frame_status = "same_frame"
-        elif is_older_frame:
-            frame_status = "older_frame"
-        elif (
-            (b_fid is not None and a_fid is not None and a_fid != b_fid)
-            or (type(b_seq) is int and type(a_seq) is int and a_seq > b_seq)
-        ):
-            frame_status = "new_frame"
-        else:
-            frame_status = "unknown"
-
-        if same_frame:
-            temporal_status = "same_frame"
-        elif is_older_frame:
-            temporal_status = "non_monotonic"
-        elif time_delta is None:
-            temporal_status = "unknown"
-        elif time_delta < 0.0:
-            temporal_status = "non_monotonic"
-        else:
-            temporal_status = "monotonic"
-
-        stale_after_reason: str | None = None
-        if args.get("currentStudioId") is not None:
-            cur_sid = str(args.get("currentStudioId") or "").strip()
-            if cur_sid and a_studio != cur_sid:
-                stale_after_reason = "stale_after_studio"
-        if stale_after_reason is None and args.get("currentSceneIdentityKey") is not None:
-            cur_scene = str(args.get("currentSceneIdentityKey") or "").strip()
-            if cur_scene and a_scene != cur_scene:
-                stale_after_reason = "stale_after_scene"
-        if stale_after_reason is None and args.get("currentGeneration") is not None:
-            cur_gen = args.get("currentGeneration")
-            if type(cur_gen) is int and a_gen != cur_gen:
-                stale_after_reason = "stale_after_generation"
-
-        reasons: list[str] = []
-        if not integrity_ok:
-            reasons.append("evidence_digest_mismatch")
-        if not kind_ok:
-            reasons.append("not_screenshot")
-        if stale_after_reason is not None:
-            reasons.append(stale_after_reason)
-        if studio_status == "mismatched":
-            reasons.append("studio_mismatch")
-        if scene_status == "mismatched":
-            reasons.append("scene_mismatch")
-        if gen_status == "mismatched":
-            reasons.append("generation_mismatch")
-        if camera_status == "mismatched":
-            reasons.append("camera_mismatch")
-        if dims_status == "mismatched":
-            reasons.append("dimensions_mismatch")
-        if same_frame:
-            reasons.append("same_frame")
-        if is_older_frame:
-            reasons.append("older_frame")
-        if temporal_status == "non_monotonic" and not is_older_frame:
-            reasons.append("non_monotonic_time")
-        if studio_status == "unknown":
-            reasons.append("studio_metadata_missing")
-        if scene_status == "unknown":
-            reasons.append("scene_metadata_missing")
-        if gen_status == "unknown":
-            reasons.append("generation_metadata_missing")
-        if camera_status == "unknown":
-            reasons.append("camera_metadata_missing")
-        if dims_status == "unknown":
-            reasons.append("dimensions_unknown")
-        if temporal_status == "unknown":
-            reasons.append("timestamp_metadata_missing")
-
-        has_hard_mismatch = any(
-            (
-                not integrity_ok,
-                not kind_ok,
-                stale_after_reason is not None,
-                studio_status == "mismatched",
-                scene_status == "mismatched",
-                gen_status == "mismatched",
-                camera_status == "mismatched",
-                dims_status == "mismatched",
-                same_frame,
-                temporal_status == "non_monotonic",
-            )
-        )
-        has_unknown = any(
-            (
-                studio_status == "unknown",
-                scene_status == "unknown",
-                gen_status == "unknown",
-                camera_status == "unknown",
-                dims_status == "unknown",
-                temporal_status == "unknown",
-            )
-        )
-        if has_hard_mismatch:
-            comparability_status = "mismatched"
-        elif has_unknown:
-            comparability_status = "unknown"
-        else:
-            comparability_status = "matched"
-
-        comp_reason = reasons[0] if reasons else "camera_matched"
-        comparable = comparability_status == "matched"
-        valid_as_visual_proof = bool(comparable and not same_frame and changed and dims_known and has_b_cam and has_a_cam)
-
-        comp_note = "视角可比" if comparable else f"不可直接对比（{comp_reason}）"
-        summary = (
-            f"已对比证据 {before_id} 与 {after_id}："
-            + ("内容已变化" if changed else "内容完全一致")
-            + f"（字节差 {len(after_bytes) - len(before_bytes):+d}，{comp_note}）。"
-        )
-        return {
-            "ok": True,
-            "verified": True,
-            "mutated": False,
-            "status": "verified",
-            "data": {
-                "before": {
-                    "evidenceId": before_id,
-                    "kind": before_rec.get("kind"),
-                    "label": before_rec.get("label"),
-                    "studioId": b_studio,
-                    "sceneIdentityKey": b_scene,
-                    "bytes": len(before_bytes),
-                    "width": bw,
-                    "height": bh,
-                    "mimeType": before_rec.get("mimeType"),
-                    "capturedAt": bt,
-                    "frameId": b_fid,
-                    "sourceSequence": b_seq,
-                    "renderedFrameSeq": before_rec.get("renderedFrameSeq"),
-                    "generation": b_gen,
-                    "cameraMeasured": has_b_cam,
-                    "camera": b_cam,
-                    "sha256": before_sha,
-                    "frameHash": before_rec.get("frameHash") or before_sha,
-                },
-                "after": {
-                    "evidenceId": after_id,
-                    "kind": after_rec.get("kind"),
-                    "label": after_rec.get("label"),
-                    "studioId": a_studio,
-                    "sceneIdentityKey": a_scene,
-                    "bytes": len(after_bytes),
-                    "width": aw,
-                    "height": ah,
-                    "mimeType": after_rec.get("mimeType"),
-                    "capturedAt": at,
-                    "frameId": a_fid,
-                    "sourceSequence": a_seq,
-                    "renderedFrameSeq": after_rec.get("renderedFrameSeq"),
-                    "generation": a_gen,
-                    "cameraMeasured": has_a_cam,
-                    "camera": a_cam,
-                    "sha256": after_sha,
-                    "frameHash": after_rec.get("frameHash") or after_sha,
-                },
-                "changed": changed,
-                "identical": not changed,
-                "bytesDelta": len(after_bytes) - len(before_bytes),
-                "sameDimensions": same_dims,
-                "studioMatch": studio_match,
-                "sceneMatch": scene_match,
-                "generationMatch": gen_match,
-                "comparable": comparable,
-                "validAsVisualProof": valid_as_visual_proof,
-                "cameraMatch": camera_match,
-                "integrityStatus": integrity_status,
-                "studioStatus": studio_status,
-                "sceneStatus": scene_status,
-                "generationStatus": gen_status,
-                "cameraStatus": camera_status,
-                "dimensionsStatus": dims_status,
-                "frameStatus": frame_status,
-                "temporalStatus": temporal_status,
-                "comparabilityStatus": comparability_status,
-                "missingFields": missing_fields,
-                "sameFrame": same_frame,
-                "comparabilityReason": comp_reason,
-                "comparabilityReasons": reasons,
-                "timeDeltaSec": time_delta,
-            },
-            "summary": summary,
-        }
 
     allowed_keys = {"evidenceId", "runId", "kind", "limit", "includeBase64", "attachImage", "visual", "mode", "rebind"}
     if not set(args) <= allowed_keys:

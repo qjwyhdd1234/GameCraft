@@ -264,6 +264,79 @@ class TestB1FrameEvidenceAndProvenance(unittest.TestCase):
             self.assertFalse(rec_miss["evaluated"])
             self.assertEqual(rec_miss["images"][0]["unavailableReason"], "missing_file")
 
+    def test_b1_01_image_specs_sha256_mismatch_and_immutable_snapshot(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "frame.png"
+            red_bytes = _make_png(16, 16, (255, 0, 0))
+            blue_bytes = _make_png(16, 16, (0, 0, 255))
+            p.write_bytes(red_bytes)
+            red_sha = hashlib.sha256(red_bytes).hexdigest()
+            blue_sha = hashlib.sha256(blue_bytes).hexdigest()
+
+            engine_vis = {"openaiApiKey": "k", "openaiBaseUrl": "https://example.invalid/v1", "openaiModel": "gpt-4o"}
+            prov = providers.Provider(engine_vis, "openai_compat", "gpt-4o", "medium")
+
+            # 1) Mutate file BEFORE ask -> sha256_mismatch, zero calls to _api
+            p.write_bytes(blue_bytes)
+            api_calls: list[list[str]] = []
+
+            async def _spy_api(system, prompt, images):
+                api_calls.append([hashlib.sha256(Path(x).read_bytes()).hexdigest() for x in images])
+                return {"text": "ok"}
+
+            prov._api = _spy_api  # type: ignore[method-assign]
+            with self.assertRaises(ValueError) as err_ctx:
+                asyncio.run(
+                    prov.ask(
+                        "sys",
+                        "check",
+                        image_specs=[{"path": str(p), "evidenceId": "ev_red", "sha256": red_sha, "bytes": len(red_bytes)}],
+                        attempt_id="att_mismatch",
+                    )
+                )
+            self.assertEqual(api_calls, [])
+            rec = getattr(err_ctx.exception, "visual_receipt")
+            self.assertEqual(rec["visualState"], "image_unavailable")
+            self.assertFalse(rec["evaluated"])
+            self.assertEqual(rec["reason"], "sha256_mismatch")
+            self.assertEqual(rec["reasonCode"], "sha256_mismatch")
+            self.assertEqual(rec["submittedEvidenceIds"], [])
+            self.assertEqual(rec["images"][0]["unavailableReason"], "sha256_mismatch")
+            self.assertEqual(rec["images"][0]["expectedSha256"], red_sha)
+            self.assertEqual(rec["images"][0]["sha256"], blue_sha)
+
+            # 2) Verified snapshot isolation: temp file passed to _api is decoupled from original path
+            p.write_bytes(red_bytes)
+            captured_paths: list[Path] = []
+            captured_shas: list[str] = []
+
+            async def _mutate_during_api(system, prompt, images):
+                p.write_bytes(blue_bytes)
+                for item in images:
+                    ip = Path(item)
+                    captured_paths.append(ip)
+                    captured_shas.append(hashlib.sha256(ip.read_bytes()).hexdigest())
+                return {"text": "ok"}
+
+            prov._api = _mutate_during_api  # type: ignore[method-assign]
+            ok_res = asyncio.run(
+                prov.ask(
+                    "sys",
+                    "check",
+                    image_specs=[{"path": str(p), "evidenceId": "ev_red", "sha256": red_sha, "bytes": len(red_bytes)}],
+                    attempt_id="att_iso",
+                )
+            )
+            self.assertEqual(captured_shas, [red_sha])
+            self.assertNotEqual(captured_paths[0].resolve(), p.resolve())
+            self.assertFalse(captured_paths[0].exists(), "Temp snapshot dir must be cleaned up")
+            vrec = ok_res["visualReceipt"]
+            self.assertEqual(vrec["attemptId"], "att_iso")
+            self.assertEqual(vrec["visualState"], "model_evaluated")
+            self.assertTrue(vrec["evaluated"])
+            self.assertEqual(vrec["submittedEvidenceIds"], ["ev_red"])
+            self.assertEqual(vrec["images"][0]["sha256"], red_sha)
+
     def test_v03_n20_cross_evidence_claim_and_text_only_retry_never_evaluated(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             data_dir = Path(td)
@@ -629,6 +702,92 @@ class TestB2InverseTransformAndGates(unittest.TestCase):
         self.assertEqual(hl["instanceId"], "gc_new")
         self.assertEqual(hl["instanceHandle"], "debug:h_new")
 
+    def test_b2_01_same_gen_new_frame_reprojects_and_screen_point_path(self) -> None:
+        cam = _cam()
+
+        def _advance_frame_and_pick(_code: str) -> dict[str, Any]:
+            # Simulate a newer same-generation frame arriving during raycast
+            _ingest(mgr, cam=cam, val=120)
+            return _pick_response(inst_id="gc_lamp_7", handle="debug:h_7", camera=cam)
+
+        bridge = _FakeBridge(responses=[_advance_frame_and_pick, _pick_response(inst_id="gc_lamp_ds", handle="debug:h_ds", camera=cam)])
+        mgr = viewport_stream.ViewportStreamManager(bridge)
+        snap7 = _ingest(mgr, cam=cam, val=80)
+        res = asyncio.run(mgr.pick_at_uv(0.5, 0.5, frame_id=snap7["frameId"], generation=snap7["generation"]))
+        self.assertTrue(res["ok"], res)
+        self.assertTrue(res["reprojected"])
+        self.assertEqual(res["boundFrameId"], snap7["frameId"])
+        self.assertGreater(res["currentFrameId"], snap7["frameId"])
+        self.assertEqual(res["generation"], snap7["generation"])
+        self.assertTrue(res["writeAuthorized"])
+        hl = mgr.get_local_highlight()
+        assert hl is not None
+        self.assertEqual(hl["instanceId"], "gc_lamp_7")
+
+        # Screen-point pick path with negative dual-monitor origin invokes map_screen_point_to_viewport_uv
+        snap_ds = _ingest(mgr, cam=cam, h=180, w=320, val=90)
+        res_ds = asyncio.run(
+            mgr.pick_at_uv(
+                0.0,
+                0.0,
+                frame_id=snap_ds["frameId"],
+                generation=snap_ds["generation"],
+                screen_point_px=(-1920.0 + 160.0, -50.0 + 90.0),
+                window_origin_px=(-1920.0, -50.0),
+            )
+        )
+        self.assertTrue(res_ds["ok"], res_ds)
+        self.assertIn("vs.X * 0.500000, vs.Y * 0.500000", bridge.calls[-1])
+
+        # status() exposes generation, studioId, renderedFrameSeq, frameHash
+        st = mgr.status()
+        self.assertEqual(st["generation"], snap_ds["generation"])
+        self.assertEqual(st["renderedFrameSeq"], snap_ds["renderedFrameSeq"])
+        self.assertEqual(st["frameHash"], snap_ds["frameHash"])
+
+        # WS studio_switched and studio_disconnected bump generation and send clearHighlight=True
+        async def _ws_switch_and_disconnect() -> list[dict[str, Any]]:
+            q: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+            sent: list[dict[str, Any]] = []
+
+            class _FakeWS:
+                async def accept(self) -> None:
+                    pass
+
+                async def receive_json(self) -> dict[str, Any]:
+                    item = await q.get()
+                    if item.get("_close"):
+                        raise RuntimeError("close")
+                    return item
+
+                async def send_json(self, data: dict[str, Any]) -> None:
+                    sent.append(data)
+
+                async def send_bytes(self, _data: bytes) -> None:
+                    pass
+
+            mgr.start = lambda: None  # type: ignore[method-assign]
+            mgr._stop_if_idle = lambda: None  # type: ignore[method-assign]
+            ws_task = asyncio.create_task(mgr.handle_websocket(_FakeWS()))
+            await asyncio.sleep(0.02)
+            gen_before = mgr._generation
+            await q.put({"type": "studio_switched", "studioId": "studio_B"})
+            await asyncio.sleep(0.02)
+            gen_after_sw = mgr._generation
+            self.assertGreater(gen_after_sw, gen_before)
+            await q.put({"type": "studio_disconnected", "reason": "closed"})
+            await asyncio.sleep(0.02)
+            self.assertGreater(mgr._generation, gen_after_sw)
+            await q.put({"_close": True})
+            await asyncio.wait_for(ws_task, timeout=2.0)
+            return sent
+
+        ws_msgs = asyncio.run(_ws_switch_and_disconnect())
+        sw_ack = next(m for m in ws_msgs if m.get("type") == "studio_switched_ack")
+        dc_ack = next(m for m in ws_msgs if m.get("type") == "studio_disconnected_ack")
+        self.assertTrue(sw_ack["clearHighlight"])
+        self.assertTrue(dc_ack["clearHighlight"])
+
 
 # ---------------------------------------------------------------------------
 # B3: Before/After Visual Comparison Comparability (V09-V10)
@@ -769,6 +928,78 @@ class TestB3ComparisonComparability(unittest.TestCase):
             self.assertFalse(d_tamper["comparable"])
             self.assertEqual(d_tamper["integrityStatus"], "corrupted")
             self.assertEqual(d_tamper["comparabilityReason"], "evidence_digest_mismatch")
+
+    def test_b3_01_build_visual_comparison_receipt(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            data_dir = Path(td)
+            ctx = {
+                "dataDir": str(data_dir),
+                "projectId": "p1",
+                "sessionId": "s1",
+                "runId": "r1",
+                "studioId": "st1",
+                "sceneIdentityKey": "sc1",
+                "streamGeneration": 1,
+            }
+            png1 = _make_png(16, 16, (10, 20, 30))
+            png2 = _make_png(16, 16, (200, 100, 50))
+            cam_a = _cam(pos=[0.0, 5.0, 10.0])
+            cam_b = _cam(pos=[4.0, 5.0, 10.0])
+            t0 = 1_700_000_000.0
+            ev1 = evidence.save_screenshot_evidence(
+                data_dir, "p1", "s1", "r1", png1,
+                studio_id="st1", scene_identity_key="sc1", generation=1, frame_id=1, source_sequence=1, camera=cam_a, captured_at=t0,
+            )
+            ev2 = evidence.save_screenshot_evidence(
+                data_dir, "p1", "s1", "r1", png2,
+                studio_id="st1", scene_identity_key="sc1", generation=1, frame_id=2, source_sequence=2, camera=cam_a, captured_at=t0 + 1.0,
+            )
+            ev_cam_moved = evidence.save_screenshot_evidence(
+                data_dir, "p1", "s1", "r1", png2,
+                studio_id="st1", scene_identity_key="sc1", generation=1, frame_id=3, source_sequence=3, camera=cam_b, captured_at=t0 + 2.0,
+            )
+
+            # Direct lazy build from ctx + before/after ids
+            vc_ok = evidence.build_visual_comparison_receipt(
+                ctx,
+                before_id=ev1["evidenceId"],
+                after_id=ev2["evidenceId"],
+                operation_id="op_123",
+                before_image_url="/shots/before.png",
+                after_image_url="/shots/after.png",
+                diff_score=0.42,
+            )
+            assert vc_ok is not None
+            self.assertEqual(vc_ok["operationId"], "op_123")
+            self.assertTrue(vc_ok["comparable"])
+            self.assertTrue(vc_ok["validAsVisualProof"])
+            self.assertEqual(vc_ok["comparabilityReason"], "camera_matched")
+            self.assertEqual(vc_ok["beforeEvidenceId"], ev1["evidenceId"])
+            self.assertEqual(vc_ok["afterEvidenceId"], ev2["evidenceId"])
+            self.assertEqual(vc_ok["beforeImageUrl"], "/shots/before.png")
+            self.assertEqual(vc_ok["afterImageUrl"], "/shots/after.png")
+            self.assertEqual(vc_ok["diffScore"], 0.42)
+            self.assertIsNotNone(vc_ok["beforeCameraHash"])
+            self.assertEqual(vc_ok["beforeCameraHash"], vc_ok["afterCameraHash"])
+
+            # Drifted camera -> comparable=False, no fabricated image URLs
+            vc_bad = evidence.build_visual_comparison_receipt(
+                ctx,
+                before_id=ev1["evidenceId"],
+                after_id=ev_cam_moved["evidenceId"],
+                operation_id="op_124",
+            )
+            assert vc_bad is not None
+            self.assertFalse(vc_bad["comparable"])
+            self.assertFalse(vc_bad["validAsVisualProof"])
+            self.assertEqual(vc_bad["comparabilityReason"], "camera_mismatch")
+            self.assertIsNone(vc_bad["beforeImageUrl"])
+            self.assertIsNone(vc_bad["afterImageUrl"])
+            self.assertNotEqual(vc_bad["beforeCameraHash"], vc_bad["afterCameraHash"])
+
+            # Missing evidence -> returns None
+            self.assertIsNone(evidence.build_visual_comparison_receipt(ctx, before_id="ev_missing", after_id=ev2["evidenceId"]))
+            self.assertIsNone(evidence.build_visual_comparison_receipt(ctx, compare_result={"ok": False, "error": "nope"}))
 
 
 if __name__ == "__main__":

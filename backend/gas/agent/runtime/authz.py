@@ -128,7 +128,13 @@ def operation_target(tool: str, args: dict[str, Any] | None = None) -> str:
     if tool.startswith("task."):
         return str(args.get("taskId", "")).strip()
     if tool == "operation.undo":
-        return str(args.get("operationId") or args.get("turnId") or "").strip()
+        return str(
+            args.get("operationId")
+            or args.get("turnId")
+            or args.get("itemObjectId")
+            or args.get("atmosphereOpId")
+            or ""
+        ).strip()
     if tool.startswith("script."):
         return str(args.get("studioPath") or args.get("localPath") or args.get("undoToken") or "").strip()
     if tool.startswith("playtest."):
