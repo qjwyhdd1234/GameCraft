@@ -2009,8 +2009,14 @@ def create_app(
 
         try:
             studios = await bridge.list_studios(poll_attempts=2, poll_delay=0.25)
-            return {"ok": True, "connected": any(is_studio_reachable(s) for s in studios), "studios": studios}
+            reachable = [s for s in studios if is_studio_reachable(s)]
+            if len(reachable) == 1:
+                viewport_stream.notify_studio_switched(str(reachable[0].get("id") or ""))
+            elif len(reachable) == 0 and viewport_stream.status().get("studioId"):
+                viewport_stream.handle_studio_disconnect("studio_disconnected")
+            return {"ok": True, "connected": bool(reachable), "studios": studios}
         except Exception as exc:
+            viewport_stream.handle_studio_disconnect(str(exc) or "studio_error")
             return {"ok": False, "connected": False, "studios": [], "error": str(exc)}
 
     # -- Sessions & Chat --
@@ -5489,6 +5495,28 @@ def create_app(
             )
         )
 
+    @app.post("/api/map-editor/atmosphere/undo")
+    async def api_map_editor_atmosphere_undo(payload: dict[str, Any] | None = None):
+        body = payload or {}
+        return await _safe_studio_call(
+            map_editor.undo_atmosphere_op(
+                bridge,
+                body.get("opId") or body.get("op_id"),
+            )
+        )
+
+    @app.post("/api/map-editor/undo-batch-item")
+    async def api_map_editor_undo_batch_item(payload: dict[str, Any]):
+        body = payload or {}
+        return await _safe_studio_call(
+            map_editor.undo_batch_item(
+                bridge,
+                str(body.get("objectId") or body.get("object_id") or ""),
+                batch_id=body.get("batchId") or body.get("batch_id"),
+                force=bool(body.get("force", False)),
+            )
+        )
+
     @app.post("/api/map-editor/layers/manage")
     async def api_map_editor_manage_layer(payload: dict[str, Any]):
         return map_editor.manage_layer(
@@ -5619,6 +5647,17 @@ def create_app(
             completed=bool(payload.get("completed", False)),
             retries=int(payload.get("retries") or 0),
             notes=str(payload.get("notes") or ""),
+        )
+
+    @app.post("/api/playable/{session_id}/isolated-copy")
+    async def api_playable_isolated_copy(session_id: str, payload: dict[str, Any] | None = None):
+        body = payload or {}
+        return playtest_mgr.create_isolated_copy(
+            session_id,
+            project_id=str(body.get("projectId") or body.get("project_id") or ""),
+            studio_id=str(body.get("studioId") or body.get("studio_id") or ""),
+            idea=str(body.get("idea") or ""),
+            choices=body.get("choices") if isinstance(body.get("choices"), dict) else None,
         )
 
     @app.post("/api/playable/{session_id}/recover")
@@ -5774,6 +5813,15 @@ def create_app(
         )
 
 
+    @app.get("/api/workbench/assets/capabilities")
+    async def api_workbench_assets_capabilities(allow_cloud: bool = False):
+        studios = await _safe_list_studios()
+        has_studio = any(isinstance(s, dict) and s.get("id") and s.get("mode") != "Unavailable" for s in studios)
+        return AssetWorkbenchManager.probe_modeling_capabilities(
+            allow_cloud=bool(allow_cloud),
+            has_studio_bridge=has_studio,
+        )
+
     @app.get("/api/workbench/assets/catalog")
     async def api_workbench_assets_catalog():
         return asset_workbench.get_catalog()
@@ -5796,6 +5844,13 @@ def create_app(
     @app.get("/api/workbench/assets/{draft_id}/versions")
     async def api_workbench_asset_list_versions(draft_id: str):
         return asset_workbench.list_versions(draft_id)
+
+    @app.get("/api/workbench/assets/{draft_id}/versions/{version_id}")
+    async def api_workbench_asset_get_version(draft_id: str, version_id: str):
+        res = asset_workbench.get_draft_version(draft_id, version_id)
+        if not res.get("ok"):
+            return JSONResponse(status_code=404, content=res)
+        return res
 
     @app.post("/api/workbench/assets/{draft_id}/versions/restore")
     async def api_workbench_asset_restore_version(draft_id: str, payload: dict[str, Any]):
@@ -6170,7 +6225,11 @@ def create_app(
 
     @app.get("/api/multi-engine/capabilities")
     async def api_multi_engine_capabilities():
-        return multi_engine_router.capabilities()
+        return await multi_engine_router.probe_adapters()
+
+    @app.get("/api/multi-engine/probe")
+    async def api_multi_engine_probe():
+        return await multi_engine_router.probe_adapters()
 
     @app.post("/api/multi-engine/check")
     async def api_multi_engine_check(payload: dict[str, Any]):
@@ -6290,6 +6349,19 @@ def create_app(
             crop_rect=payload.get("cropRect"),
             smart_throttle=payload.get("smartThrottle"),
         )
+
+    @app.post("/api/viewport-stream/studio-switch")
+    async def api_viewport_stream_studio_switch(payload: dict[str, Any]):
+        sid = str(payload.get("studioId") or payload.get("studio_id") or "").strip()
+        generation = viewport_stream.notify_studio_switched(sid)
+        return {"ok": True, "studioId": sid, "generation": generation, "status": viewport_stream.status()}
+
+    @app.post("/api/viewport-stream/studio-disconnect")
+    async def api_viewport_stream_studio_disconnect(payload: dict[str, Any] | None = None):
+        body = payload or {}
+        reason = str(body.get("reason") or "disconnected")
+        generation = viewport_stream.handle_studio_disconnect(reason)
+        return {"ok": True, "reason": reason, "generation": generation, "status": viewport_stream.status()}
 
     @app.post("/api/viewport-stream/calibrate")
     async def api_viewport_stream_calibrate():

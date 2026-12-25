@@ -15,17 +15,17 @@ from ..engines.playable_template import PlaytestTuningManager
 CREATOR_WORKBENCH_TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "name": "map_editor_action",
-        "description": "Map editor & asset library: catalog, state, search_assets, lock, road, place, scatter_estimate, scatter_apply, undo, undo_batches, redo, sculpt_terrain, undo_terrain, inspect_terrain_region, find_buildable_areas, spatial_probe, validate_spatial, manage_layer, handoff_context. Use generated assets only. For new content create_draft with parts and promote_to_map first.",
+        "description": "Map editor & asset library: catalog, state, search_assets, lock, road, place, scatter_estimate, scatter_apply, undo, undo_batch_item, undo_batches, undo_atmosphere, redo, sculpt_terrain, undo_terrain, inspect_terrain_region, find_buildable_areas, spatial_probe, validate_spatial, manage_layer, handoff_context. Use generated assets only. For new content create_draft with parts and promote_to_map first.",
         "parameters": {"type": "object", "properties": {"action": {"type": "string"}, "payload": {"type": "object"}}, "required": ["action"]},
     },
     {
         "name": "playable_loop_action",
-        "description": "Existing playtest sessions only: sessions, deploy, tune, variant, commit, discard, observe, recover.",
+        "description": "Existing playtest sessions only: sessions, create_isolated_copy, deploy, tune, variant, commit, discard, observe, recover.",
         "parameters": {"type": "object", "properties": {"action": {"type": "string"}, "session_id": {"type": "string"}, "payload": {"type": "object"}}, "required": ["action"]},
     },
     {
         "name": "asset_workbench_action",
-        "description": "Modeling workbench: catalog, list_drafts, create_draft, replace_in_place, rollback, save_version, list_versions, restore_version, diff_versions, set_version_lock, set_manual_overlay, get_manual_overlay, clear_manual_overlay, update_material, configure_rig, validate_rig, configure_damage_states, export_roundtrip, import_roundtrip, audit_quality. For create_draft design original geometry in payload.parts, a non-empty array of {name, shape, pos, size, color, rot?}. Use block/ball/cylinder/cone/wedge, XYZ arrays, radians, #RRGGBB.",
+        "description": "Modeling workbench: catalog, probe_capabilities, list_drafts, create_draft, replace_in_place, rollback, save_version, list_versions, get_version, restore_version, diff_versions, set_version_lock, set_manual_overlay, get_manual_overlay, clear_manual_overlay, update_material, configure_rig, validate_rig, configure_damage_states, export_roundtrip, import_roundtrip, audit_quality. For create_draft design original geometry in payload.parts, a non-empty array of {name, shape, pos, size, color, rot?}. Use block/ball/cylinder/cone/wedge, XYZ arrays, radians, #RRGGBB.",
         "parameters": {"type": "object", "properties": {"action": {"type": "string"}, "payload": {"type": "object"}}, "required": ["action"]},
     },
     {
@@ -35,7 +35,7 @@ CREATOR_WORKBENCH_TOOL_SCHEMAS: list[dict[str, Any]] = [
     },
     {
         "name": "multi_engine_command",
-        "description": "Multi-engine adapter (Roblox & Godot): capabilities, check, godot_fixture, execute_spoken.",
+        "description": "Multi-engine adapter (Roblox & Godot): capabilities, probe, check, godot_fixture, execute_spoken.",
         "parameters": {"type": "object", "properties": {"action": {"type": "string"}, "engine": {"type": "string"}, "utterance": {"type": "string"}, "operation": {"type": "string"}, "session_id": {"type": "string"}}, "required": ["action"]},
     },
     {
@@ -108,6 +108,15 @@ async def _exec_map_editor(action: str, payload: dict[str, Any], data_dir: Path,
         return res
     if action == "undo":
         return await me.undo_last_batch(bridge, payload.get("batchId"), skip_conflicts=bool(payload.get("skipConflicts", False)))
+    if action == "undo_batch_item":
+        return await me.undo_batch_item(
+            bridge,
+            str(payload.get("objectId") or payload.get("object_id") or ""),
+            batch_id=payload.get("batchId") or payload.get("batch_id"),
+            force=bool(payload.get("force", False)),
+        )
+    if action == "undo_atmosphere":
+        return await me.undo_atmosphere_op(bridge, payload.get("opId") or payload.get("op_id"))
     if action == "catalog":
         return {k: v for k, v in me.get_catalog().items() if k != "atmospherePresets"}
     if action == "sculpt_terrain":
@@ -181,6 +190,14 @@ async def _exec_playable(action: str, sid: str, payload: dict[str, Any], data_di
     pm = workbench_service(PlaytestTuningManager, data_dir)
     if action == "sessions":
         return {"ok": True, "sessions": pm.list_sessions()}
+    if action in ("create_isolated_copy", "isolated_copy"):
+        return pm.create_isolated_copy(
+            sid,
+            project_id=str(payload.get("projectId") or payload.get("project_id") or ""),
+            studio_id=str(payload.get("studioId") or payload.get("studio_id") or ""),
+            idea=str(payload.get("idea") or ""),
+            choices=payload.get("choices") if isinstance(payload.get("choices"), dict) else None,
+        )
     if action == "deploy":
         return await pm.deploy_playable(
             bridge,
@@ -231,6 +248,23 @@ async def _exec_asset_vfx(name: str, action: str, args: dict[str, Any], payload:
             return await aw.rollback_replacement(bridge, replacement_id=payload.get("replacementId"))
         if action == "catalog":
             return aw.get_catalog()
+        if action == "probe_capabilities":
+            has_studio = False
+            if bridge is not None and hasattr(bridge, "list_studios"):
+                try:
+                    raw = await bridge.list_studios(poll_attempts=1, poll_delay=0.05)
+                    has_studio = any(isinstance(s, dict) and s.get("id") and s.get("mode") != "Unavailable" for s in (raw or []))
+                except Exception:
+                    has_studio = False
+            return AssetWorkbenchManager.probe_modeling_capabilities(
+                allow_cloud=bool(payload.get("allowCloud", False)),
+                has_studio_bridge=has_studio,
+            )
+        if action == "get_version":
+            return aw.get_draft_version(
+                str(payload.get("draftId") or payload.get("draft_id") or ""),
+                str(payload.get("versionId") or payload.get("version_id") or ""),
+            )
         if action == "save_version":
             return aw.save_version(
                 str(payload.get("draftId") or ""),
@@ -428,8 +462,8 @@ async def execute_creator_workbench_tool(
         if name == "multi_engine_command":
             rt = MultiEngineCommandRouter(data_dir, roblox_bridge=studio_bridge)
             eng = str(args.get("engine") or payload.get("engine") or "godot")
-            if action == "capabilities":
-                return rt.capabilities()
+            if action in ("capabilities", "probe"):
+                return await rt.probe_adapters()
             if action == "check":
                 return check_engine_capability(eng, str(args.get("operation") or payload.get("operation") or ""))
             if action == "godot_fixture":
