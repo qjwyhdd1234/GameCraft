@@ -820,10 +820,16 @@ def build_attach_vfx_luau(
     layers: List[Dict[str, Any]],
     attach_part_name: str = "",
     local_offset: Optional[List[float]] = None,
+    binding_id: str = "",
+    allow_replace: bool = False,
+    allow_offset_update: bool = False,
 ) -> str:
     layers_j = _lua_str(json.dumps(layers, ensure_ascii=False, allow_nan=False))
     oid_s, sk_s = _lua_str(target_object_id), _lua_str(socket_name)
     vid_s, vn_s = _lua_str(vfx_id), _lua_str(vfx_name)
+    bid_s = _lua_str(str(binding_id or "").strip())
+    allow_replace_lua = "true" if allow_replace else "false"
+    allow_offset_lua = "true" if allow_offset_update else "false"
     part_s = _lua_str(str(attach_part_name or "").strip())
     off_vec = None
     if isinstance(local_offset, (list, tuple)) and len(local_offset) == 3:
@@ -851,9 +857,14 @@ def build_attach_vfx_luau(
         'if target:GetAttribute("GameCraftLocked") or part:GetAttribute("GameCraftLocked") then return result({ok=false,error="locked"}) end',
         f"local reqPartName = {part_s}",
         f"local explicitOffset = {off_lua}",
+        f"local reqBindingId = {bid_s}",
+        f"local allowReplace = {allow_replace_lua}",
+        f"local allowOffsetUpdate = {allow_offset_lua}",
         f'local att = target:FindFirstChild({sk_s}, true)',
         'if att and not att:IsA("Attachment") then att = nil end',
+        'local socketExisted = (att ~= nil)',
         'local attachPart = (att and att.Parent and att.Parent:IsA("BasePart")) and att.Parent or nil',
+        'local socketPosBefore = att and r3(att.Position) or nil',
         'if not att then',
         '  local autoDoor = false',
         '  if reqPartName ~= "" then',
@@ -866,6 +877,7 @@ def build_attach_vfx_luau(
         '  if not attachPart then attachPart = part end',
         '  att = Instance.new("Attachment")',
         f'  att.Name = {sk_s}',
+        '  if reqBindingId ~= "" then att:SetAttribute("GameCraftVfxCreatedByBindingId", reqBindingId) end',
         '  -- Parent FIRST before setting local Position / WorldPosition (prevents double-offset bug)',
         '  att.Parent = attachPart',
         '  if explicitOffset ~= nil then',
@@ -880,9 +892,19 @@ def build_attach_vfx_luau(
         '    att.Position = outLocal * (halfDepth + 0.75) + Vector3.new(0, attachPart.Size.Y * 0.35, 0)',
         '  end',
         'elseif explicitOffset ~= nil then',
+        '  if not allowOffsetUpdate then',
+        f'    return result({{ok=false, error="shared_socket_offset_protected", targetObjectId={oid_s}, socketName={sk_s}, socketPosBefore=socketPosBefore}})',
+        '  end',
         '  att.Position = explicitOffset',
         'end',
-        f'for _, c in ipairs(att:GetChildren()) do if c:GetAttribute("GameCraftVfxId") == {vid_s} then c:Destroy() end end',
+        'local existingSame = {}',
+        f'for _, c in ipairs(att:GetChildren()) do if c:GetAttribute("GameCraftVfxId") == {vid_s} then table.insert(existingSame, c) end end',
+        'if #existingSame > 0 and not allowReplace then',
+        f'  return result({{ok=false, error="vfx_already_mounted", targetObjectId={oid_s}, socketName={sk_s}, vfxId={vid_s}, existingCount=#existingSame, socketExisted=socketExisted}})',
+        'end',
+        'if allowReplace then',
+        '  for _, c in ipairs(existingSame) do c:Destroy() end',
+        'end',
         "local mounted = {}",
         "for _, ly in ipairs(layers) do",
         "  if ly.enabled ~= false then",
@@ -894,13 +916,14 @@ def build_attach_vfx_luau(
         '    else node = Instance.new("ParticleEmitter"); node.Enabled = true; node.Rate = tonumber(pr.rate) or 10; node.Lifetime = NumberRange.new(tonumber(pr.lifetime) or 1); node.Speed = NumberRange.new(tonumber(pr.speed) or 1); node.Size = NumberSequence.new(tonumber(pr.size) or 0.3); node.Transparency = NumberSequence.new(1 - math.clamp(tonumber(pr.opacity) or 1, 0, 1)); if pr.color and tostring(pr.color) ~= "" then node.Color = ColorSequence.new(Color3.fromHex(tostring(pr.color))) end; node.WindAffectsDrag = ly.windSensitive == true; node.Drag = ly.windSensitive and 1 or 0; if pr.intensity ~= nil then node:SetAttribute("GameCraftVfxIntensity", tonumber(pr.intensity)) end end',
         '    node.Name = tostring(ly.name or ly.layerId or "layer")',
         f'    node:SetAttribute("GameCraftVfxId", {vid_s}); node:SetAttribute("GameCraftVfxName", {vn_s})',
+        '    if reqBindingId ~= "" then node:SetAttribute("GameCraftVfxBindingId", reqBindingId) end',
         '    node:SetAttribute("GameCraftVfxLayerId", tostring(ly.layerId or ""))',
         '    node:SetAttribute("GameCraftDelaySec", tonumber(ly.delaySec) or 0)',
         '    node:SetAttribute("GameCraftLoop", ly.loop ~= false)',
         '    node:SetAttribute("GameCraftTrigger", tostring(ly.trigger or "always"))',
         '    node:SetAttribute("GameCraftWindSensitive", ly.windSensitive == true)',
         "    node.Parent = att",
-        '    local rec = {layerId=ly.layerId, name=node.Name, type=lt, className=node.ClassName, enabled=node.Enabled, socketName=att.Name, socketPath=att:GetFullName()}',
+        '    local rec = {layerId=ly.layerId, name=node.Name, type=lt, className=node.ClassName, enabled=node.Enabled, socketName=att.Name, socketPath=att:GetFullName(), bindingId=reqBindingId}',
         '    if node:IsA("ParticleEmitter") then rec.rate = node.Rate; rec.color = hexOf(node.Color.Keypoints[1].Value); rec.opacity = math.floor((1 - node.Transparency.Keypoints[1].Value)*1000+0.5)/1000; local iv = node:GetAttribute("GameCraftVfxIntensity"); if iv ~= nil then rec.intensity = tonumber(iv) end',
         '    elseif node:IsA("PointLight") then rec.brightness = node.Brightness; rec.range = node.Range; rec.color = hexOf(node.Color) end',
         "    table.insert(mounted, rec)",
@@ -910,7 +933,7 @@ def build_attach_vfx_luau(
         'local pivotCF = (okP and piv) or part.CFrame',
         'local lightCount = 0',
         'for _, desc in ipairs(target:GetDescendants()) do if desc:IsA("Light") then lightCount = lightCount + 1 end end',
-        f'return result({{ok=true, targetObjectId={oid_s}, socketName={sk_s}, socketPath=att:GetFullName(), parentPartName=(att.Parent and att.Parent.Name or ""), socketWorldPos=r3(att.WorldPosition), socketLocalPos=r3(pivotCF:PointToObjectSpace(att.WorldPosition)), lightCount=lightCount, vfxId={vid_s}, mountedLayers=mounted, previewFidelity="live_engine_verified"}})',
+        f'return result({{ok=true, targetObjectId={oid_s}, socketName={sk_s}, socketPath=att:GetFullName(), parentPartName=(att.Parent and att.Parent.Name or ""), socketWorldPos=r3(att.WorldPosition), socketLocalPos=r3(pivotCF:PointToObjectSpace(att.WorldPosition)), socketExisted=socketExisted, socketPosBefore=socketPosBefore, socketPosAfter=r3(att.Position), lightCount=lightCount, vfxId={vid_s}, bindingId=reqBindingId, mountedLayers=mounted, previewFidelity="live_engine_verified"}})',
     ])
 
 

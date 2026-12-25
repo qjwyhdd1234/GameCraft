@@ -228,6 +228,41 @@ def _check_studio_edit(agent: Any, ctx: dict[str, Any], *, is_write: bool) -> tu
     return bridge, studio_id, None
 
 
+def _check_commit_boundary(ctx: dict[str, Any], *, target: str = "", effect: str = "") -> dict[str, Any] | None:
+    """Re-verify commit boundary after async pre-checks and immediately before any Studio write."""
+    cb = ctx.get("_checkCommitBoundary")
+    if callable(cb):
+        res = cb()
+        if res is not None:
+            if isinstance(res, dict):
+                return dict(
+                    res,
+                    ok=False,
+                    verified=False,
+                    mutated=False,
+                    studioApplied=False,
+                    preview=False,
+                    target=str(res.get("target") or target),
+                    effect=str(res.get("effect") or effect),
+                    error=str(res.get("error") or res.get("summary") or "提交边界校验未通过，已放弃写入。"),
+                )
+            return _reject(
+                "提交边界校验未通过，已放弃写入。",
+                code="CONTEXT_CHANGED",
+                effect=effect,
+                target=target,
+            )
+    ctx_ok = ctx.get("context_ok")
+    if callable(ctx_ok) and not ctx_ok():
+        return _reject(
+            "工程、会话或指令已改变，已取消本次写入。",
+            code="CONTEXT_CHANGED",
+            effect=effect,
+            target=target,
+        )
+    return None
+
+
 def _norm_ident(args: dict[str, Any]) -> str:
     raw = str(args.get("id") or "").strip()
     if raw:
@@ -321,11 +356,17 @@ def build_safe_remove_vfx_luau(
     target_object_id: str,
     socket_name: str,
     vfx_id: str,
+    binding_id: str = "",
+    expected_layer_ids: list[str] | None = None,
     remove_empty_attachment: bool = False,
 ) -> str:
-    """Remove only nodes matching vfx_id, keeping shared/unrelated children and the host object."""
+    """Remove ONLY nodes owned by this binding_id/vfx_id; never delete user sockets or conflicting replacements."""
     oid_s, sk_s, vid_s = _lua_str(target_object_id), _lua_str(socket_name), _lua_str(vfx_id)
-    rm_att_lua = "true" if remove_empty_attachment else "false"
+    bid_s = _lua_str(str(binding_id or "").strip())
+    exp_layers = [str(x) for x in (expected_layer_ids or [])]
+    exp_layers_lua = _lua_str(json.dumps(exp_layers, ensure_ascii=False))
+    check_layers_lua = "true" if expected_layer_ids is not None else "false"
+    rm_att_lua = "true" if (remove_empty_attachment and str(binding_id or "").strip()) else "false"
     return "\n".join([
         'local HttpService = game:GetService("HttpService")',
         'local function fp(i) if i:IsA("BasePart") then return i end if i:IsA("Model") then return i.PrimaryPart or i:FindFirstChildWhichIsA("BasePart", true) end end',
@@ -336,23 +377,60 @@ def build_safe_remove_vfx_luau(
         "local part = fp(target)",
         'if not part then return result({ok=false, error="no_basepart"}) end',
         'if target:GetAttribute("GameCraftLocked") or part:GetAttribute("GameCraftLocked") then return result({ok=false, error="locked"}) end',
+        f"local reqBindingId = {bid_s}",
+        f"local checkLayers = {check_layers_lua}",
+        f"local expectedLayers = HttpService:JSONDecode({exp_layers_lua})",
         f"local att = target:FindFirstChild({sk_s}, true)",
         f'if not (att and att:IsA("Attachment")) then att = part:FindFirstChild({sk_s}) end',
-        f'if not (att and att:IsA("Attachment")) then return result({{ok=true, removed=0, remainingOwnedNodes=0, preservedOtherChildren=0, removedAttachment=false, hostPreserved=true, targetObjectId={oid_s}, socketName={sk_s}, vfxId={vid_s}}}) end',
+        f'if not (att and att:IsA("Attachment")) then return result({{ok=true, removed=0, remainingOwnedNodes=0, preservedOtherChildren=0, removedAttachment=false, hostPreserved=true, targetObjectId={oid_s}, socketName={sk_s}, vfxId={vid_s}, bindingId=reqBindingId}}) end',
+        'local ownedNodes, otherCount = {}, 0',
+        'local foreignSameVfx = 0',
+        'for _, c in ipairs(att:GetChildren()) do',
+        f'  if c:GetAttribute("GameCraftVfxId") == {vid_s} then',
+        '    local nodeBid = tostring(c:GetAttribute("GameCraftVfxBindingId") or "")',
+        '    if reqBindingId ~= "" then',
+        '      if nodeBid == reqBindingId then table.insert(ownedNodes, c)',
+        '      else foreignSameVfx = foreignSameVfx + 1; otherCount = otherCount + 1 end',
+        '    else',
+        '      table.insert(ownedNodes, c)',
+        '    end',
+        '  else',
+        '    otherCount = otherCount + 1',
+        '  end',
+        'end',
+        'if reqBindingId ~= "" and foreignSameVfx > 0 then',
+        f'  return result({{ok=false, error="binding_conflict_replaced", targetObjectId={oid_s}, socketName={sk_s}, vfxId={vid_s}, bindingId=reqBindingId, foreignCount=foreignSameVfx, hostPreserved=true}})',
+        'end',
+        'if reqBindingId ~= "" and #ownedNodes == 0 then',
+        f'  return result({{ok=false, error="binding_not_found", targetObjectId={oid_s}, socketName={sk_s}, vfxId={vid_s}, bindingId=reqBindingId, hostPreserved=true}})',
+        'end',
+        'if checkLayers and #ownedNodes > 0 then',
+        '  local foundSet = {}',
+        '  for _, c in ipairs(ownedNodes) do foundSet[tostring(c:GetAttribute("GameCraftVfxLayerId") or "")] = true end',
+        '  if #ownedNodes ~= #expectedLayers then',
+        f'    return result({{ok=false, error="binding_fingerprint_mismatch", targetObjectId={oid_s}, socketName={sk_s}, vfxId={vid_s}, bindingId=reqBindingId, hostPreserved=true}})',
+        '  end',
+        '  for _, lid in ipairs(expectedLayers) do',
+        '    if not foundSet[tostring(lid)] then',
+        f'      return result({{ok=false, error="binding_fingerprint_mismatch", targetObjectId={oid_s}, socketName={sk_s}, vfxId={vid_s}, bindingId=reqBindingId, hostPreserved=true}})',
+        '    end',
+        '  end',
+        'end',
         "local removed = 0",
-        "for _, c in ipairs(att:GetChildren()) do",
-        f'  if c:GetAttribute("GameCraftVfxId") == {vid_s} then c:Destroy(); removed = removed + 1 end',
-        "end",
+        "for _, c in ipairs(ownedNodes) do c:Destroy(); removed = removed + 1 end",
         "local remainingOwned, otherChildren = 0, 0",
         "for _, c in ipairs(att:GetChildren()) do",
-        f'  if c:GetAttribute("GameCraftVfxId") == {vid_s} then remainingOwned = remainingOwned + 1 else otherChildren = otherChildren + 1 end',
+        f'  if c:GetAttribute("GameCraftVfxId") == {vid_s} then',
+        '    if reqBindingId == "" or tostring(c:GetAttribute("GameCraftVfxBindingId") or "") == reqBindingId then remainingOwned = remainingOwned + 1 else otherChildren = otherChildren + 1 end',
+        '  else otherChildren = otherChildren + 1 end',
         "end",
         "local removedAtt = false",
-        f"if {rm_att_lua} and remainingOwned == 0 and otherChildren == 0 then",
+        'local attOwner = tostring(att:GetAttribute("GameCraftVfxCreatedByBindingId") or "")',
+        f"if {rm_att_lua} and attOwner == reqBindingId and remainingOwned == 0 and otherChildren == 0 then",
         "  att:Destroy()",
         "  removedAtt = true",
         "end",
-        f'return result({{ok=true, removed=removed, remainingOwnedNodes=remainingOwned, preservedOtherChildren=otherChildren, removedAttachment=removedAtt, hostPreserved=(target.Parent ~= nil), targetObjectId={oid_s}, socketName={sk_s}, vfxId={vid_s}}})',
+        f'return result({{ok=true, removed=removed, remainingOwnedNodes=remainingOwned, preservedOtherChildren=otherChildren, removedAttachment=removedAtt, hostPreserved=(target.Parent ~= nil), targetObjectId={oid_s}, socketName={sk_s}, vfxId={vid_s}, bindingId=reqBindingId}})',
     ])
 
 
@@ -451,7 +529,29 @@ async def _handle_vfx_attach(agent: Any, args: dict[str, Any], ctx: dict[str, An
     if not probe.get("ok"):
         return _reject(f"挂点预检失败：{probe.get('error') or 'target_probe_failed'}", code=str(probe.get("error") or "target_probe_failed"), effect="create", target=target_oid)
     socket_existed = bool(probe.get("socketExisted"))
+    existing_owned_count = int(probe.get("ownedCount") or 0)
+    if existing_owned_count > 0:
+        return _reject(
+            f"挂点 {socket_name} 已存在同 ID 特效 {vfx_id}（{existing_owned_count} 个节点）；为保护已有内容，拒绝隐式覆盖，请先移除或使用新 vfxId。",
+            code="vfx_already_mounted",
+            effect="create",
+            target=target_oid,
+            data={"targetObjectId": target_oid, "socketName": socket_name, "vfxId": vfx_id, "existingCount": existing_owned_count},
+        )
     created_attachment = not socket_existed
+    binding_id = uid("vbind")
+
+    if socket_existed and args.get("localOffset") is not None:
+        return _reject(
+            f"挂点 {socket_name} 为已有共享挂点，禁止隐式修改其位置。",
+            code="shared_socket_offset_protected",
+            effect="create",
+            target=target_oid,
+        )
+
+    boundary_err = _check_commit_boundary(ctx, target=target_oid, effect="create")
+    if boundary_err:
+        return boundary_err
 
     luau = build_attach_vfx_luau(
         target_object_id=target_oid,
@@ -461,6 +561,9 @@ async def _handle_vfx_attach(agent: Any, args: dict[str, Any], ctx: dict[str, An
         layers=effective_layers,
         attach_part_name=str(args.get("attachPartName") or ""),
         local_offset=args.get("localOffset"),
+        binding_id=binding_id,
+        allow_replace=False,
+        allow_offset_update=False,
     )
     raw = await bridge.execute_luau(luau, studio_id=studio_id)
     parsed = _parse_bridge_dict(raw)
@@ -484,6 +587,7 @@ async def _handle_vfx_attach(agent: Any, args: dict[str, Any], ctx: dict[str, An
                     target_object_id=target_oid,
                     socket_name=str(parsed.get("socketName") or socket_name),
                     vfx_id=vfx_id,
+                    binding_id=binding_id,
                     remove_empty_attachment=created_attachment,
                 ),
                 studio_id=studio_id,
@@ -505,14 +609,19 @@ async def _handle_vfx_attach(agent: Any, args: dict[str, Any], ctx: dict[str, An
         )
 
     token = uid("vfx")
+    layer_ids = [str(m.get("layerId") or "") for m in (parsed.get("mountedLayers") or [])]
     undo_payload = {
         "targetObjectId": target_oid,
         "socketName": socket_name,
         "socketPath": str(parsed.get("socketPath") or ""),
         "parentPartName": str(parsed.get("parentPartName") or ""),
         "vfxId": vfx_id,
+        "bindingId": binding_id,
         "createdAttachment": created_attachment,
-        "layerIds": [str(m.get("layerId") or "") for m in (parsed.get("mountedLayers") or [])],
+        "socketExistedBefore": socket_existed,
+        "socketPosBefore": parsed.get("socketPosBefore"),
+        "socketPosAfter": parsed.get("socketPosAfter"),
+        "layerIds": layer_ids,
     }
     _save_undo(ctx, token=token, kind="vfx", studio_id=studio_id, payload=undo_payload)
     data = {
@@ -521,6 +630,7 @@ async def _handle_vfx_attach(agent: Any, args: dict[str, Any], ctx: dict[str, An
         "socketPath": parsed.get("socketPath"),
         "parentPartName": parsed.get("parentPartName"),
         "vfxId": vfx_id,
+        "bindingId": binding_id,
         "vfxName": vfx_name,
         "createdAttachment": created_attachment,
         "presetReused": preset_reused,
@@ -577,6 +687,10 @@ async def _handle_vfx_trigger(agent: Any, args: dict[str, Any], ctx: dict[str, A
     )
     if not guard.get("ok"):
         return _reject(str(guard.get("message") or guard.get("error") or "目标校验失败。"), code=str(guard.get("error") or "target_guard_failed"), effect="run", target=target_oid, data=guard)
+
+    boundary_err = _check_commit_boundary(ctx, target=target_oid, effect="run")
+    if boundary_err:
+        return boundary_err
 
     raw = await bridge.execute_luau(
         build_trigger_vfx_luau(
@@ -639,6 +753,8 @@ async def _handle_vfx_remove(agent: Any, args: dict[str, Any], ctx: dict[str, An
 
     undo_token = str(args.get("undoToken") or "").strip()
     record: dict[str, Any] | None = None
+    binding_id = ""
+    expected_layer_ids: list[str] | None = None
     if is_undo and not undo_token:
         return _reject("vfx.undo 必须提供 undoToken。", code="missing_undo_token", effect="undo")
     if undo_token:
@@ -648,12 +764,18 @@ async def _handle_vfx_remove(agent: Any, args: dict[str, Any], ctx: dict[str, An
         target_oid = str(record["targetObjectId"])
         socket_name = str(record["socketName"])
         vfx_id = str(record["vfxId"])
+        binding_id = str(record.get("bindingId") or "").strip()
+        if not binding_id:
+            return _reject("撤销记录缺少独立 bindingId 归属，已保护现场并拒绝删除。", code="missing_binding_id", effect="undo" if is_undo else "delete", target=target_oid)
+        if isinstance(record.get("layerIds"), list):
+            expected_layer_ids = [str(x) for x in record["layerIds"]]
         remove_empty_att = bool(record.get("createdAttachment", False))
     else:
         target_oid = str(args.get("targetObjectId") or "").strip()
         socket_name = str(args.get("socketName") or "Socket_VFX").strip() or "Socket_VFX"
         vfx_id = str(args.get("vfxId") or "").strip()
-        remove_empty_att = bool(args.get("removeEmptyCreatedAttachment", False))
+        # Without a valid binding undo record, NEVER delete an existing Attachment.
+        remove_empty_att = False
         if not target_oid or not vfx_id:
             return _reject("vfx.remove 必须提供 undoToken 或同时提供 targetObjectId 与 vfxId。", effect="delete")
 
@@ -667,11 +789,17 @@ async def _handle_vfx_remove(agent: Any, args: dict[str, Any], ctx: dict[str, An
     if not guard.get("ok"):
         return _reject(str(guard.get("message") or guard.get("error") or "目标校验失败。"), code=str(guard.get("error") or "target_guard_failed"), effect="undo" if is_undo else "delete", target=target_oid, data=guard)
 
+    boundary_err = _check_commit_boundary(ctx, target=target_oid, effect="undo" if is_undo else "delete")
+    if boundary_err:
+        return boundary_err
+
     raw = await bridge.execute_luau(
         build_safe_remove_vfx_luau(
             target_object_id=target_oid,
             socket_name=socket_name,
             vfx_id=vfx_id,
+            binding_id=binding_id,
+            expected_layer_ids=expected_layer_ids,
             remove_empty_attachment=remove_empty_att,
         ),
         studio_id=studio_id,
@@ -856,6 +984,10 @@ async def _handle_entity_apply(agent: Any, args: dict[str, Any], ctx: dict[str, 
     if ctx_locked:
         write_payload["lockedFields"] = sorted({str(k).strip() for k in ctx_locked if str(k).strip()})
 
+    boundary_err = _check_commit_boundary(ctx, target=path, effect="patch")
+    if boundary_err:
+        return boundary_err
+
     w_raw = await bridge.execute_luau(build_inspector_luau(write_payload), studio_id=studio_id, timeout=10)
     w_parsed = _parse_bridge_dict(w_raw)
     if w_parsed.get("ok") is not True or w_parsed.get("written") is not True:
@@ -959,6 +1091,11 @@ async def _handle_entity_undo(agent: Any, args: dict[str, Any], ctx: dict[str, A
     }
     if "component" in record:
         write_payload["component"] = record["component"]
+
+    boundary_err = _check_commit_boundary(ctx, target=path, effect="undo")
+    if boundary_err:
+        return boundary_err
+
     w_raw = await bridge.execute_luau(build_inspector_luau(write_payload), studio_id=studio_id, timeout=10)
     w_parsed = _parse_bridge_dict(w_raw)
     if w_parsed.get("ok") is not True or w_parsed.get("written") is not True:

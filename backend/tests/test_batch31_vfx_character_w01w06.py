@@ -124,12 +124,16 @@ class _MockVfxStudioBridge:
                 "triggeredCount": len(triggered),
             })
 
-        # 3. Safe remove VFX
+        # 3. Safe remove VFX (enforces bindingId ownership, layer fingerprint, and attachment creator ownership)
         if "remainingOwnedNodes" in code:
             oid = self._extract_lua_var(code, r'GetAttribute\("GameCraftObjectId"\) == ("(?:[^"\\]|\\.)*")')
             sk = self._extract_lua_var(code, r"local att = target:FindFirstChild\((\"(?:[^\"\\]|\\.)*\"), true\)")
             vid = self._extract_lua_var(code, r'c:GetAttribute\("GameCraftVfxId"\) == ("(?:[^"\\]|\\.)*")')
-            rm_att = "if true and remainingOwned == 0 and otherChildren == 0 then" in code
+            req_bid = self._extract_lua_var(code, r'local reqBindingId = ("(?:[^"\\]|\\.)*")')
+            check_layers = "local checkLayers = true" in code
+            m_exp = re.search(r"local expectedLayers = HttpService:JSONDecode\((\"(?:[^\"\\]|\\.)*\")\)", code)
+            expected_layers = json.loads(json.loads(m_exp.group(1))) if m_exp else []
+            rm_att = "if true and attOwner == reqBindingId and remainingOwned == 0 and otherChildren == 0 then" in code
             obj = self.objects.get(oid)
             if not obj:
                 return _wrap_json({"ok": False, "error": "target_not_found"})
@@ -147,13 +151,63 @@ class _MockVfxStudioBridge:
                     "targetObjectId": oid,
                     "socketName": sk,
                     "vfxId": vid,
+                    "bindingId": req_bid,
                 })
-            kept = [c for c in children if c["vfxId"] != vid]
-            removed = len(children) - len(kept)
+            owned = []
+            kept = []
+            foreign_same_vfx = 0
+            for c in children:
+                if c["vfxId"] == vid:
+                    if req_bid:
+                        if c.get("bindingId", "") == req_bid:
+                            owned.append(c)
+                        else:
+                            foreign_same_vfx += 1
+                            kept.append(c)
+                    else:
+                        owned.append(c)
+                else:
+                    kept.append(c)
+            if req_bid and foreign_same_vfx > 0:
+                return _wrap_json({
+                    "ok": False,
+                    "error": "binding_conflict_replaced",
+                    "targetObjectId": oid,
+                    "socketName": sk,
+                    "vfxId": vid,
+                    "bindingId": req_bid,
+                    "foreignCount": foreign_same_vfx,
+                    "hostPreserved": True,
+                })
+            if req_bid and len(owned) == 0:
+                return _wrap_json({
+                    "ok": False,
+                    "error": "binding_not_found",
+                    "targetObjectId": oid,
+                    "socketName": sk,
+                    "vfxId": vid,
+                    "bindingId": req_bid,
+                    "hostPreserved": True,
+                })
+            if check_layers and len(owned) > 0:
+                found_ids = {c.get("layerId", "") for c in owned}
+                if len(owned) != len(expected_layers) or any(lid not in found_ids for lid in expected_layers):
+                    return _wrap_json({
+                        "ok": False,
+                        "error": "binding_fingerprint_mismatch",
+                        "targetObjectId": oid,
+                        "socketName": sk,
+                        "vfxId": vid,
+                        "bindingId": req_bid,
+                        "hostPreserved": True,
+                    })
+            removed = len(owned)
             obj["sockets"][sk] = kept
             removed_att = False
-            if rm_att and len(kept) == 0:
+            att_owner = getattr(self, "_socket_owners", {}).get((oid, sk), "")
+            if rm_att and att_owner == req_bid and len(kept) == 0:
                 del obj["sockets"][sk]
+                getattr(self, "_socket_owners", {}).pop((oid, sk), None)
                 removed_att = True
             return _wrap_json({
                 "ok": True,
@@ -165,22 +219,51 @@ class _MockVfxStudioBridge:
                 "targetObjectId": oid,
                 "socketName": sk,
                 "vfxId": vid,
+                "bindingId": req_bid,
             })
 
-        # 4. Attach VFX (build_attach_vfx_luau)
+        # 4. Attach VFX (build_attach_vfx_luau: enforces no implicit replace & shared socket offset protection)
         if "local mounted = {}" in code:
             m_layers = re.search(r"local layers = HttpService:JSONDecode\((\"(?:[^\"\\]|\\.)*\")\)", code)
             layers = json.loads(json.loads(m_layers.group(1))) if m_layers else []
             oid = self._extract_lua_var(code, r'GetAttribute\("GameCraftObjectId"\) == ("(?:[^"\\]|\\.)*")')
             sk = self._extract_lua_var(code, r'att\.Name = ("(?:[^"\\]|\\.)*")')
             vid = self._extract_lua_var(code, r'GameCraftVfxId", ("(?:[^"\\]|\\.)*")')
+            req_bid = self._extract_lua_var(code, r'local reqBindingId = ("(?:[^"\\]|\\.)*")')
+            allow_replace = "local allowReplace = true" in code
+            allow_offset_update = "local allowOffsetUpdate = true" in code
+            has_explicit_offset = "local explicitOffset = Vector3.new(" in code
             obj = self.objects.get(oid)
             if not obj:
                 return _wrap_json({"ok": False, "error": "target_not_found"})
             if obj["locked"]:
                 return _wrap_json({"ok": False, "error": "locked"})
+            if not hasattr(self, "_socket_owners"):
+                self._socket_owners: dict[tuple[str, str], str] = {}
+            socket_existed = sk in obj["sockets"]
+            if socket_existed and has_explicit_offset and not allow_offset_update:
+                return _wrap_json({
+                    "ok": False,
+                    "error": "shared_socket_offset_protected",
+                    "targetObjectId": oid,
+                    "socketName": sk,
+                })
             children = obj["sockets"].setdefault(sk, [])
-            children[:] = [c for c in children if c["vfxId"] != vid]
+            if not socket_existed and req_bid:
+                self._socket_owners[(oid, sk)] = req_bid
+            existing_same = [c for c in children if c["vfxId"] == vid]
+            if existing_same and not allow_replace:
+                return _wrap_json({
+                    "ok": False,
+                    "error": "vfx_already_mounted",
+                    "targetObjectId": oid,
+                    "socketName": sk,
+                    "vfxId": vid,
+                    "existingCount": len(existing_same),
+                    "socketExisted": socket_existed,
+                })
+            if allow_replace:
+                children[:] = [c for c in children if c["vfxId"] != vid]
             mounted = []
             for ly in layers:
                 if ly.get("enabled", True) is False:
@@ -190,6 +273,7 @@ class _MockVfxStudioBridge:
                 cls_name = "PointLight" if lt == "light" else ("Trail" if lt == "trail" else "ParticleEmitter")
                 node = {
                     "vfxId": vid,
+                    "bindingId": req_bid,
                     "layerId": str(ly.get("layerId") or ""),
                     "name": str(ly.get("name") or ly.get("layerId") or "layer"),
                     "type": lt,
@@ -206,6 +290,7 @@ class _MockVfxStudioBridge:
                     "enabled": True,
                     "socketName": sk,
                     "socketPath": f"{obj['path']}.{obj['partName']}.{sk}",
+                    "bindingId": req_bid,
                 }
                 if cls_name == "ParticleEmitter":
                     rec["rate"] = float(pr.get("rate", 10))
@@ -230,8 +315,10 @@ class _MockVfxStudioBridge:
                 "parentPartName": obj["partName"],
                 "socketWorldPos": [0.0, 2.0, 0.0],
                 "socketLocalPos": [0.0, 1.0, 0.0],
+                "socketExisted": socket_existed,
                 "lightCount": 1,
                 "vfxId": vid,
+                "bindingId": req_bid,
                 "mountedLayers": mounted,
                 "previewFidelity": "live_engine_verified",
             })
@@ -639,6 +726,164 @@ class TestBatch31VfxEntitiesW01W06(unittest.IsolatedAsyncioTestCase):
         # Undo in another session/engine must fail cleanly
         self.assertFalse((await router_on.execute_spoken_command(engine_id="godot", utterance="撤销刚才的移动", session_id="s2"))["ok"])
         self.assertFalse((await router_on.execute_spoken_command(engine_id="roblox", utterance="撤销刚才的移动", session_id="s1"))["ok"])
+
+    async def test_p0_01_vfx_ownership_no_implicit_replace_and_user_socket_protection(self) -> None:
+        bridge = _MockVfxStudioBridge()
+        agent = _FakeAgent(bridge)
+        ctx = self._ctx()
+
+        # 1. Pre-existing empty user socket must NEVER be deleted by vfx.remove(removeEmptyCreatedAttachment=True)
+        bridge.objects["prop_lamp"]["sockets"]["Socket_User"] = []
+        rm_user = await vfx_entities.invoke(agent, "vfx.remove", {
+            "targetObjectId": "prop_lamp",
+            "socketName": "Socket_User",
+            "vfxId": "vfx_flame_1",
+            "removeEmptyCreatedAttachment": True,
+        }, ctx)
+        self.assertTrue(rm_user["ok"])
+        self.assertFalse(rm_user["data"]["removedAttachment"])
+        self.assertIn("Socket_User", bridge.objects["prop_lamp"]["sockets"])
+
+        # 2. First attach succeeds with unique bindingId; second same-vfxId attach is REJECTED (no implicit overwrite)
+        old = await vfx_entities.invoke(agent, "vfx.attach", {
+            "targetObjectId": "prop_lamp",
+            "socketName": "Socket_Flame",
+            "vfxId": "vfx_flame_1",
+            "layers": [{"layerId": "old", "type": "particle", "enabled": True, "params": {"rate": 12}}],
+        }, ctx)
+        self.assertTrue(old["ok"])
+        self.assertTrue(old["data"]["bindingId"])
+        dup = await vfx_entities.invoke(agent, "vfx.attach", {
+            "targetObjectId": "prop_lamp",
+            "socketName": "Socket_Flame",
+            "vfxId": "vfx_flame_1",
+            "layers": [{"layerId": "new", "type": "particle", "enabled": True, "params": {"rate": 18}}],
+        }, ctx)
+        self.assertFalse(dup["ok"])
+        self.assertEqual(dup["code"], "vfx_already_mounted")
+        self.assertEqual(
+            [n["layerId"] for n in bridge.objects["prop_lamp"]["sockets"]["Socket_Flame"]],
+            ["old"],
+        )
+
+        # 3. Simulate external replacement with a different bindingId: older undo MUST fail and preserve new
+        bridge.objects["prop_lamp"]["sockets"]["Socket_Flame"] = [{
+            "vfxId": "vfx_flame_1",
+            "bindingId": "vbind_newer",
+            "layerId": "new",
+            "name": "new",
+            "type": "particle",
+            "className": "ParticleEmitter",
+            "enabled": True,
+            "triggerCount": 0,
+        }]
+        stale_undo = await vfx_entities.invoke(agent, "vfx.undo", {"undoToken": old["undoToken"]}, ctx)
+        self.assertFalse(stale_undo["ok"])
+        self.assertEqual(stale_undo["code"], "binding_conflict_replaced")
+        self.assertEqual(
+            [n["layerId"] for n in bridge.objects["prop_lamp"]["sockets"]["Socket_Flame"]],
+            ["new"],
+        )
+
+    async def test_p0_01_shared_socket_offset_protected_in_luau_and_handler(self) -> None:
+        bridge = _MockVfxStudioBridge()
+        agent = _FakeAgent(bridge)
+        ctx = self._ctx()
+        bridge.objects["prop_lamp"]["sockets"]["Socket_Shared"] = []
+        blocked = await vfx_entities.invoke(agent, "vfx.attach", {
+            "targetObjectId": "prop_lamp",
+            "socketName": "Socket_Shared",
+            "vfxId": "vfx_shared_1",
+            "localOffset": [1.0, 2.0, 3.0],
+            "layers": [{"layerId": "c1", "type": "particle", "enabled": True, "params": {"rate": 10}}],
+        }, ctx)
+        self.assertFalse(blocked["ok"])
+        self.assertEqual(blocked["code"], "shared_socket_offset_protected")
+
+    async def test_p0_02_commit_boundary_blocks_all_writes_after_async_preflight(self) -> None:
+        # entity.apply via context_ok
+        ent_bridge = _MockEntityBridge()
+        ent_agent = _FakeAgent(ent_bridge)
+        valid = True
+        orig_exec = ent_bridge.execute_luau
+
+        async def flip_invalid(*args: Any, **kwargs: Any) -> dict[str, Any]:
+            nonlocal valid
+            ret = await orig_exec(*args, **kwargs)
+            valid = False
+            return ret
+
+        ent_bridge.execute_luau = flip_invalid
+        ctx = self._ctx(context_ok=lambda: valid)
+        res = await vfx_entities.invoke(ent_agent, "entity.apply", {
+            "path": "Workspace.Guard",
+            "handle": "debug:id_a",
+            "changes": {"WalkSpeed": 26.0},
+        }, ctx)
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["code"], "CONTEXT_CHANGED")
+        self.assertEqual(ent_bridge.write_calls, 0)
+
+        # vfx.attach via _checkCommitBoundary callback
+        vfx_bridge = _MockVfxStudioBridge()
+        vfx_agent = _FakeAgent(vfx_bridge)
+        vfx_ctx = self._ctx(
+            _checkCommitBoundary=lambda: {
+                "ok": False, "code": "USER_STEER_PENDING", "summary": "收到用户追加指令",
+            }
+        )
+        v_res = await vfx_entities.invoke(vfx_agent, "vfx.attach", {
+            "targetObjectId": "prop_lamp",
+            "socketName": "Socket_B",
+            "vfxId": "vfx_b",
+            "layers": [{"layerId": "c1", "type": "particle", "enabled": True, "params": {"rate": 10}}],
+        }, vfx_ctx)
+        self.assertFalse(v_res["ok"])
+        self.assertEqual(v_res["code"], "USER_STEER_PENDING")
+        self.assertNotIn("Socket_B", vfx_bridge.objects["prop_lamp"]["sockets"])
+
+        # vfx.trigger & vfx.remove also blocked before write
+        trig_res = await vfx_entities.invoke(vfx_agent, "vfx.trigger", {
+            "targetObjectId": "prop_lamp",
+            "socketName": "Socket_B",
+            "vfxId": "vfx_b",
+        }, vfx_ctx)
+        self.assertFalse(trig_res["ok"])
+        self.assertEqual(trig_res["code"], "USER_STEER_PENDING")
+
+        rm_res = await vfx_entities.invoke(vfx_agent, "vfx.remove", {
+            "targetObjectId": "prop_lamp",
+            "socketName": "Socket_B",
+            "vfxId": "vfx_b",
+        }, vfx_ctx)
+        self.assertFalse(rm_res["ok"])
+        self.assertEqual(rm_res["code"], "USER_STEER_PENDING")
+
+        # Generated Luau contains hard ownership & anti-replace guards
+        from gas.engines.asset_vfx_workbench import build_attach_vfx_luau
+        attach_luau = build_attach_vfx_luau(
+            target_object_id="prop_lamp",
+            socket_name="Socket_Flame",
+            vfx_id="vfx_flame_1",
+            vfx_name="Flame",
+            layers=[{"layerId": "old", "type": "particle", "enabled": True, "params": {"rate": 12}}],
+            binding_id="vbind_123",
+        )
+        self.assertIn("vfx_already_mounted", attach_luau)
+        self.assertIn("shared_socket_offset_protected", attach_luau)
+        self.assertIn("GameCraftVfxCreatedByBindingId", attach_luau)
+        self.assertIn("GameCraftVfxBindingId", attach_luau)
+        rm_luau = vfx_entities.build_safe_remove_vfx_luau(
+            target_object_id="prop_lamp",
+            socket_name="Socket_Flame",
+            vfx_id="vfx_flame_1",
+            binding_id="vbind_123",
+            expected_layer_ids=["old"],
+            remove_empty_attachment=True,
+        )
+        self.assertIn("binding_conflict_replaced", rm_luau)
+        self.assertIn("binding_fingerprint_mismatch", rm_luau)
+        self.assertIn("attOwner == reqBindingId", rm_luau)
 
 
 if __name__ == "__main__":
