@@ -1,0 +1,169 @@
+"""Batch 3.4 A1 Telemetry Baseline: Real request, tool, provider usage, and concurrency overlap metrics."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import time
+from typing import Any
+
+
+@dataclass
+class ToolSpan:
+    tool: str
+    effect: str
+    started_at: float
+    ended_at: float = 0.0
+    ok: bool = True
+    batch_id: str = ""
+    cache_hit: bool = False
+
+    @property
+    def duration_ms(self) -> float:
+        if self.ended_at <= 0:
+            return 0.0
+        return round(max(0.0, (self.ended_at - self.started_at) * 1000.0), 2)
+
+
+@dataclass
+class ProviderSpan:
+    provider: str
+    model: str
+    started_at: float
+    ended_at: float = 0.0
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    cached_tokens: int = 0
+    invisible_tokens: int = 0
+    ok: bool = True
+
+    @property
+    def latency_ms(self) -> float:
+        if self.ended_at <= 0:
+            return 0.0
+        return round(max(0.0, (self.ended_at - self.started_at) * 1000.0), 2)
+
+
+class TurnTelemetry:
+    """Per-turn telemetry collector distinguishing first useful result, completion, invisible cost, and overlap."""
+
+    def __init__(self, *, turn_id: str, project_id: str = "", enabled: bool = True) -> None:
+        self.turn_id = str(turn_id or "")
+        self.project_id = str(project_id or "")
+        self.enabled = bool(enabled)
+        self.started_at = time.perf_counter()
+        self.first_useful_at: float | None = None
+        self.completed_at: float | None = None
+        self.tool_spans: list[ToolSpan] = []
+        self.provider_spans: list[ProviderSpan] = []
+
+    def mark_first_useful(self) -> None:
+        if self.enabled and self.first_useful_at is None:
+            self.first_useful_at = time.perf_counter()
+
+    def mark_completed(self) -> None:
+        if self.enabled:
+            self.completed_at = time.perf_counter()
+
+    def record_tool(
+        self,
+        *,
+        tool: str,
+        effect: str,
+        started_at: float,
+        ended_at: float,
+        ok: bool,
+        batch_id: str = "",
+        cache_hit: bool = False,
+    ) -> None:
+        if not self.enabled:
+            return
+        self.tool_spans.append(
+            ToolSpan(
+                tool=str(tool),
+                effect=str(effect),
+                started_at=float(started_at),
+                ended_at=float(ended_at),
+                ok=bool(ok),
+                batch_id=str(batch_id or ""),
+                cache_hit=bool(cache_hit),
+            )
+        )
+
+    def record_provider(
+        self,
+        *,
+        provider: str,
+        model: str,
+        started_at: float,
+        ended_at: float,
+        prompt_tokens: int = 0,
+        completion_tokens: int = 0,
+        cached_tokens: int = 0,
+        invisible_tokens: int = 0,
+        ok: bool = True,
+    ) -> None:
+        if not self.enabled:
+            return
+        self.provider_spans.append(
+            ProviderSpan(
+                provider=str(provider),
+                model=str(model),
+                started_at=float(started_at),
+                ended_at=float(ended_at),
+                prompt_tokens=max(0, int(prompt_tokens or 0)),
+                completion_tokens=max(0, int(completion_tokens or 0)),
+                cached_tokens=max(0, int(cached_tokens or 0)),
+                invisible_tokens=max(0, int(invisible_tokens or 0)),
+                ok=bool(ok),
+            )
+        )
+
+    def _compute_overlap_ms(self) -> float:
+        if len(self.tool_spans) < 2:
+            return 0.0
+        intervals = sorted((s.started_at, s.ended_at) for s in self.tool_spans if s.ended_at > s.started_at)
+        if not intervals:
+            return 0.0
+        total_span = sum(e - s for s, e in intervals)
+        merged_start, merged_end = intervals[0]
+        union_span = 0.0
+        for s, e in intervals[1:]:
+            if s <= merged_end:
+                merged_end = max(merged_end, e)
+            else:
+                union_span += merged_end - merged_start
+                merged_start, merged_end = s, e
+        union_span += merged_end - merged_start
+        return round(max(0.0, (total_span - union_span) * 1000.0), 2)
+
+    def summary(self) -> dict[str, Any]:
+        end_ts = self.completed_at or time.perf_counter()
+        first_ms = (
+            round(max(0.0, (self.first_useful_at - self.started_at) * 1000.0), 2)
+            if self.first_useful_at is not None
+            else None
+        )
+        completion_ms = round(max(0.0, (end_ts - self.started_at) * 1000.0), 2)
+        total_prompt = sum(p.prompt_tokens for p in self.provider_spans)
+        total_completion = sum(p.completion_tokens for p in self.provider_spans)
+        total_cached = sum(p.cached_tokens for p in self.provider_spans)
+        total_invisible = sum(p.invisible_tokens for p in self.provider_spans)
+        return {
+            "turnId": self.turn_id,
+            "projectId": self.project_id,
+            "enabled": self.enabled,
+            "firstUsefulMs": first_ms,
+            "completionMs": completion_ms,
+            "toolCount": len(self.tool_spans),
+            "toolCacheHits": sum(1 for s in self.tool_spans if s.cache_hit),
+            "toolTotalMs": round(sum(s.duration_ms for s in self.tool_spans), 2),
+            "concurrencyOverlapMs": self._compute_overlap_ms(),
+            "providerCalls": len(self.provider_spans),
+            "providerLatencyMs": round(sum(p.latency_ms for p in self.provider_spans), 2),
+            "usage": {
+                "promptTokens": total_prompt,
+                "completionTokens": total_completion,
+                "cachedTokens": total_cached,
+                "invisibleTokens": total_invisible,
+            },
+        }

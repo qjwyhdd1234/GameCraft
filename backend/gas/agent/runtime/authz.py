@@ -35,6 +35,13 @@ READS: frozenset[str] = frozenset(
         "script.inspect",
         "playtest.output",
         "entity.inspect",
+        "web.inspect",
+        "web.status",
+        "web.logs",
+        "web.verify",
+        "mini.check_portable",
+        "memory.query",
+        "memory.continuity",
     )
 )
 
@@ -69,6 +76,12 @@ _EFFECTS: dict[str, str] = {
     "vfx.undo": "undo",
     "entity.apply": "patch",
     "entity.undo": "undo",
+    "web.initialize": "create",
+    "web.build": "build",
+    "web.preview": "run",
+    "web.export": "export",
+    "memory.remember": "write",
+    "memory.forget": "delete",
 }
 
 
@@ -143,6 +156,12 @@ def operation_target(tool: str, args: dict[str, Any] | None = None) -> str:
         return str(args.get("targetObjectId") or args.get("socketName") or args.get("vfxId") or args.get("undoToken") or "").strip()
     if tool.startswith("entity."):
         return str(args.get("path") or args.get("id") or args.get("handle") or args.get("undoToken") or "").strip()
+    if tool.startswith("web."):
+        return str(args.get("artifactId") or args.get("action") or args.get("title") or "web").strip()
+    if tool.startswith("memory."):
+        return str(args.get("memoryId") or args.get("category") or args.get("title") or "memory").strip()
+    if tool.startswith("mini."):
+        return str(args.get("target") or "portable2d").strip()
     return ""
 
 

@@ -5,7 +5,19 @@ from __future__ import annotations
 from typing import Any
 
 from ..knowledge import search_skills, load_skill_section
-from . import project, editors, evidence, operations, playtest, scripts, tasks as task_tools, vfx_entities
+from . import (
+    project,
+    editors,
+    evidence,
+    memory_tools,
+    mini as mini_tools,
+    operations,
+    playtest,
+    scripts,
+    tasks as task_tools,
+    vfx_entities,
+    web as web_tools,
+)
 
 SCHEMA_VERSION = "1.0"
 
@@ -36,6 +48,13 @@ READS = frozenset(
         "script.inspect",
         "playtest.output",
         "entity.inspect",
+        "web.inspect",
+        "web.status",
+        "web.logs",
+        "web.verify",
+        "mini.check_portable",
+        "memory.query",
+        "memory.continuity",
     )
 )
 LABELS = {
@@ -81,6 +100,9 @@ LABELS = {
     "playtest.control": "控制 Studio 试玩运行状态",
     "playtest.output": "读取 Studio 试玩增量日志与报错",
     **vfx_entities.LABELS,
+    **web_tools.LABELS,
+    **memory_tools.LABELS,
+    **mini_tools.LABELS,
 }
 
 
@@ -94,7 +116,13 @@ def catalog(ctx: dict[str, Any], *, include_unavailable: bool = False) -> list[d
 
     is_worker = bool(ctx.get("worker"))
     ro = authz.is_read_only(ctx)
-    has_studio_playtest = bool(ctx.get("allowStudio") and ctx.get("studioId"))
+    engine_kind = str(ctx.get("engineKind") or "roblox").strip().lower()
+    is_roblox_engine = engine_kind == "roblox"
+    web_enabled = bool(ctx.get("webEnabled") or engine_kind == "web")
+    mini_enabled = bool(ctx.get("miniEnabled") or engine_kind in ("mini_wx", "mini_tt"))
+    memory_enabled = bool(ctx.get("memoryEnabled"))
+
+    has_studio_playtest = bool(is_roblox_engine and ctx.get("allowStudio") and ctx.get("studioId"))
     has_studio_edit = bool(
         has_studio_playtest
         and ctx.get("studioEditBound", True)
@@ -102,7 +130,15 @@ def catalog(ctx: dict[str, Any], *, include_unavailable: bool = False) -> list[d
         and ctx.get("studioMode", "Edit") == "Edit"
     )
 
-    playtest_reason = "" if has_studio_playtest else ("studio_disabled" if not ctx.get("allowStudio") else "studio_unavailable")
+    playtest_reason = (
+        ""
+        if has_studio_playtest
+        else (
+            "engine_mismatch"
+            if not is_roblox_engine
+            else ("studio_disabled" if not ctx.get("allowStudio") else "studio_unavailable")
+        )
+    )
     edit_reason = (
         ""
         if has_studio_edit
@@ -127,9 +163,15 @@ def catalog(ctx: dict[str, Any], *, include_unavailable: bool = False) -> list[d
         (operations, not is_worker, "worker_forbidden" if is_worker else ""),
         (scene, has_studio_edit, edit_reason),
         (vfx_entities, has_studio_edit, edit_reason),
-        (scripts, True, ""),
+        (scripts, is_roblox_engine, "" if is_roblox_engine else "engine_mismatch"),
         (playtest, has_studio_playtest, playtest_reason),
     ]
+    if web_enabled:
+        module_specs.append((web_tools, not is_worker or ro, "worker_forbidden" if (is_worker and not ro) else ""))
+    if mini_enabled:
+        module_specs.append((mini_tools, True, ""))
+    if memory_enabled:
+        module_specs.append((memory_tools, True, ""))
 
     entries: list[dict[str, Any]] = []
     for mod, enabled, disabled_reason in module_specs:
