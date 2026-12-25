@@ -47,7 +47,9 @@ def _main() -> None:
 
         raise SystemExit(run_voice_mcp_stdio(sys.argv[2:]))
 
-    if Path(sys.argv[0]).stem in ("gamecraft", "dreamcraft") or (len(sys.argv) >= 2 and sys.argv[1] in _CLI_COMMANDS):
+    is_frozen = bool(getattr(sys, "frozen", False))
+    has_explicit_cli = len(sys.argv) >= 2 and sys.argv[1] in _CLI_COMMANDS
+    if has_explicit_cli or (not is_frozen and Path(sys.argv[0]).stem.lower() in ("gamecraft", "dreamcraft")):
         from gas.cli import main as cli_main
 
         argv = sys.argv[2:] if (len(sys.argv) >= 2 and sys.argv[1] == "--cli") else sys.argv[1:]

@@ -2366,10 +2366,51 @@ export const CreatorWorkbenchPane: React.FC<{
               };
               const label = recentBatch.label || recentBatch.batchId || "未命名批次";
               const st = statusLabels[String(recentBatch.status || "")] || String(recentBatch.status || "未知");
-              const count = Array.isArray(recentBatch.objectIds) ? recentBatch.objectIds.length : 0;
+              const objectIds: string[] = Array.isArray(recentBatch.objectIds) ? recentBatch.objectIds : [];
+              const removedSet = new Set<string>(Array.isArray(recentBatch.removedIds) ? recentBatch.removedIds : []);
+              const refsById = new Map<string, any>();
+              if (Array.isArray(recentBatch.instanceRefs)) {
+                for (const ref of recentBatch.instanceRefs) {
+                  if (ref && ref.objectId) refsById.set(String(ref.objectId), ref);
+                }
+              }
               return (
-                <div style={{ fontSize: 11, color: "var(--ink-2)" }}>
-                  最近批次：{label} · {st} {count} 件
+                <div style={{ fontSize: 11, color: "var(--ink-2)", marginTop: 4 }}>
+                  <div>最近批次：{label} · {st} {objectIds.length} 件</div>
+                  {objectIds.length > 0 && (
+                    <div className="gc-chip-grid" style={{ marginTop: 6 }} aria-label="投放对象单件撤销列表">
+                      {objectIds.slice(0, 12).map((oid: string) => {
+                        const ref = refsById.get(oid);
+                        const itemName = String(ref?.name || ref?.assetName || oid);
+                        const isRemoved = removedSet.has(oid) || recentBatch.status === "undone";
+                        return (
+                          <span key={oid} className="gc-asset-chip" style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                            <span>{itemName}</span>
+                            <button
+                              type="button"
+                              className="btn btn-ghost sm"
+                              disabled={isRemoved}
+                              style={{ padding: "1px 6px", fontSize: 10 }}
+                              aria-label={`单独撤销 ${itemName}`}
+                              onClick={() => runAction(
+                                `单独撤销 ${itemName}`,
+                                () => apiJson("/api/map-editor/undo-batch-item", {
+                                  method: "POST",
+                                  body: JSON.stringify({
+                                    batchId: recentBatch.batchId || "",
+                                    objectId: oid,
+                                    projectId: project,
+                                  }),
+                                }),
+                              )}
+                            >
+                              {isRemoved ? "已撤" : "单件撤销"}
+                            </button>
+                          </span>
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
               );
             })()}
