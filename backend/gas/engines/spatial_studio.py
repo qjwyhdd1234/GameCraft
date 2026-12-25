@@ -3770,11 +3770,32 @@ async def verify_studio_gameplay(
                 else:
                     run_boundary_confirmed = True
             else:
-                # Output cleared/reset or identical lines with no growth and no start marker:
-                # cannot distinguish old vs repeated error -> preserve candidate errors and fail closed.
-                run_boundary_confirmed = False
-                if not delta_lines and after_lines:
+                base_errors, _, _ = _parse_console_diagnostics(before_console_lines)
+                after_errors, _, _ = _parse_console_diagnostics(after_lines)
+                # Verify fresh live output after a Studio Output clear/reset when the buffer actually
+                # contains new lines with zero errors (and no pre-existing error remains in after_lines):
+                # - either baseline had zero errors, OR
+                # - an explicit server/client probe executed during this run and produced fresh clean output.
+                probe_ran_clean = bool(
+                    (server_test_luau.strip() and probe_results.get("serverTest") is not None)
+                    or (client_test_luau.strip() and probe_results.get("clientTest") is not None)
+                )
+                pre_error_still_present = bool(base_errors) and any(e in after_lines for e in base_errors)
+                if (
+                    console_buffer_reset
+                    and len(after_lines) > 0
+                    and len(after_errors) == 0
+                    and not pre_error_still_present
+                    and (len(base_errors) == 0 or probe_ran_clean)
+                ):
+                    run_boundary_confirmed = True
                     delta_lines = list(after_lines)
+                else:
+                    # Output cleared/reset or identical lines with no growth and no start marker:
+                    # cannot distinguish old vs repeated error -> preserve candidate errors and fail closed.
+                    run_boundary_confirmed = False
+                    if not delta_lines and after_lines:
+                        delta_lines = list(after_lines)
 
         baseline_available_final = bool(probe_results.get("baselineAvailable", True)) if started_here else True
         verification_complete = console_ok and baseline_available_final and run_boundary_confirmed

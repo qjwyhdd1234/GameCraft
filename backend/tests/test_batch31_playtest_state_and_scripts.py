@@ -687,7 +687,62 @@ class Batch31PlaytestEdgeCaseTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn(err, r_pref["errors"])
             self.assertIn("Server ready", r_pref["consoleTail"])
 
-            # 6. playtest.output also reports verificationComplete=False when confirmed marker vanishes on reset
+            # 7. Studio Output cleared/reset on restart with fresh zero-error output & active probe -> confirmed pass
+            #    (mirrors real live J07: baseline had old error, restart cleared buffer, probe emitted clean output)
+            b_clean_rst = _StudioSimBridge()
+            b_clean_rst.console_lines = [err, "stale edit noise"]
+            b_clean_rst.on_play_start = lambda bridge: setattr(
+                bridge, "console_lines", ["R32_REWARD_OK:360", "[QA_GATE] READY_WIN", "R32_INDEP_BOUNDARY"]
+            )
+            r_clean_rst = await verify_studio_gameplay(
+                b_clean_rst,
+                "p_d201_clean_rst",
+                self.tmp_path,
+                server_test_luau='return "R32_INDEP_BOUNDARY"',
+                capture_motion=False,
+            )
+            self.assertTrue(r_clean_rst["passed"])
+            self.assertTrue(r_clean_rst["verificationComplete"])
+            self.assertTrue(r_clean_rst["probeResults"]["consoleBufferReset"])
+            self.assertTrue(r_clean_rst["probeResults"]["runBoundaryConfirmed"])
+            self.assertEqual(r_clean_rst["errors"], [])
+            self.assertEqual(r_clean_rst["probeResults"]["newConsoleLines"], 3)
+
+            # 8. Output reset with zero errors AND zero baseline errors -> confirmed pass
+            b_clean_rst2 = _StudioSimBridge()
+            b_clean_rst2.console_lines = ["old edit info"]
+            b_clean_rst2.on_play_start = lambda bridge: setattr(bridge, "console_lines", ["fresh clean line"])
+            r_clean_rst2 = await verify_studio_gameplay(
+                b_clean_rst2, "p_d201_clean_rst2", self.tmp_path, capture_motion=False
+            )
+            self.assertTrue(r_clean_rst2["passed"])
+            self.assertTrue(r_clean_rst2["verificationComplete"])
+
+            # 9. Output reset to EMPTY lines must stay fail-closed (no fresh output observed)
+            b_empty_rst = _StudioSimBridge()
+            b_empty_rst.console_lines = [err]
+            b_empty_rst.on_play_start = lambda bridge: setattr(bridge, "console_lines", [])
+            r_empty_rst = await verify_studio_gameplay(
+                b_empty_rst,
+                "p_d201_empty_rst",
+                self.tmp_path,
+                server_test_luau='return "ok"',
+                capture_motion=False,
+            )
+            self.assertFalse(r_empty_rst["passed"])
+            self.assertFalse(r_empty_rst["verificationComplete"])
+
+            # 10. Output reset with prior error baseline, NO probe executed, clean output -> stay fail-closed
+            b_no_probe = _StudioSimBridge()
+            b_no_probe.console_lines = [err]
+            b_no_probe.on_play_start = lambda bridge: setattr(bridge, "console_lines", ["unrelated info"])
+            r_no_probe = await verify_studio_gameplay(
+                b_no_probe, "p_d201_no_probe", self.tmp_path, capture_motion=False
+            )
+            self.assertFalse(r_no_probe["passed"])
+            self.assertFalse(r_no_probe["verificationComplete"])
+
+            # 11. playtest.output also reports verificationComplete=False when confirmed marker vanishes on reset
             b_pt = _StudioSimBridge()
             b_pt.console_lines = [err]
             b_pt.on_play_start = lambda bridge: setattr(bridge, "console_lines", [err])
