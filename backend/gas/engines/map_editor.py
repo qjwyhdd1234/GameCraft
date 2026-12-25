@@ -1846,7 +1846,7 @@ class MapEditorEngine:
         self._save()
         return {"ok": True, "batchId": batch["batchId"], "count": len(oids), "blocked": len(planned) - len(oids), "objects": [committed_map[oid] for oid in oids], "itemResults": item_results, "batch": batch}
 
-    async def place_asset(self, bridge: Any, *, studio_id: str = "", asset_id: str, pos: list[float], rot_y: float = 0.0, scale: float = 1.0, layer: str = "default", locked: bool = False, snap_to_ground: bool = True, name: str = "") -> dict[str, Any]:
+    async def place_asset(self, bridge: Any, *, studio_id: str = "", project_id: str = "", asset_id: str, pos: list[float], rot_y: float = 0.0, scale: float = 1.0, layer: str = "default", locked: bool = False, snap_to_ground: bool = True, name: str = "") -> dict[str, Any]:
         asset = self.library.get_asset(asset_id)
         if not asset:
             return {"ok": False, "error": f"Asset not found in library: {asset_id}"}
@@ -1870,7 +1870,14 @@ class MapEditorEngine:
             item["proceduralType"] = asset["proceduralType"]
         if asset.get("vfxSockets"):
             item["vfxSockets"] = asset["vfxSockets"]
-        out = await self._execute_batch(bridge, studio_id=studio_id, placements=[item], kind="place_asset", label=f"放置 {item['name']}")
+        out = await self._execute_batch(
+            bridge,
+            studio_id=studio_id,
+            placements=[item],
+            kind="place_asset",
+            label=f"放置 {item['name']}",
+            meta={"projectId": str(project_id or "").strip()},
+        )
         if out.get("ok"):
             from .creation_flow import build_operation_envelope
             out["envelope"] = build_operation_envelope(
@@ -2611,7 +2618,19 @@ def build_apply_atmosphere_luau(preset: dict[str, Any]) -> str:
     oamb = preset.get("outdoorAmbient") or [135, 150, 170]
     fc = preset.get("fogColor") or [196, 218, 240]
     gs = "true" if preset.get("globalShadows", True) else "false"
+    has_atmo = preset.get("hasAtmosphere")
     preset_id_lit = _escape_luau_literal(str(preset.get("id", "custom")))
+    if has_atmo is False:
+        atmo_block = (
+            'local atmo = Lighting:FindFirstChildOfClass("Atmosphere")\n'
+            'if atmo then atmo:Destroy() end\n'
+        )
+    else:
+        atmo_block = (
+            'local atmo = Lighting:FindFirstChildOfClass("Atmosphere") or Instance.new("Atmosphere", Lighting)\n'
+            f"atmo.Density = {float(preset.get('fogDensity', 0.25)):.3f}\n"
+            f"atmo.Color = Color3.fromRGB({int(fc[0])}, {int(fc[1])}, {int(fc[2])})\n"
+        )
     return (
         'local HttpService = game:GetService("HttpService")\n'
         'local Lighting = game:GetService("Lighting")\n'
@@ -2621,10 +2640,8 @@ def build_apply_atmosphere_luau(preset: dict[str, Any]) -> str:
         f"Lighting.OutdoorAmbient = Color3.fromRGB({int(oamb[0])}, {int(oamb[1])}, {int(oamb[2])})\n"
         f"Lighting.ExposureCompensation = {float(preset.get('exposureCompensation', 0.0)):.2f}\n"
         f"Lighting.GlobalShadows = {gs}\n"
-        'local atmo = Lighting:FindFirstChildOfClass("Atmosphere") or Instance.new("Atmosphere", Lighting)\n'
-        f"atmo.Density = {float(preset.get('fogDensity', 0.25)):.3f}\n"
-        f"atmo.Color = Color3.fromRGB({int(fc[0])}, {int(fc[1])}, {int(fc[2])})\n"
-        f'return "@@GAS_JSON@@" .. HttpService:JSONEncode({{ok = true, preset = {preset_id_lit}}}) .. "@@END_GAS_JSON@@"\n'
+        + atmo_block
+        + f'return "@@GAS_JSON@@" .. HttpService:JSONEncode({{ok = true, preset = {preset_id_lit}}}) .. "@@END_GAS_JSON@@"\n'
     )
 
 
@@ -3297,6 +3314,7 @@ def build_read_atmosphere_luau() -> str:
         'return "@@GAS_JSON@@" .. HttpService:JSONEncode({\n'
         '  ok = true,\n'
         '  atmosphere = {\n'
+        '    hasAtmosphere = atmo ~= nil,\n'
         '    clockTime = Lighting.ClockTime,\n'
         '    brightness = Lighting.Brightness,\n'
         '    ambient = rgb(Lighting.Ambient),\n'
@@ -3310,26 +3328,86 @@ def build_read_atmosphere_luau() -> str:
     )
 
 
+_ATMOSPHERE_NUM_KEYS = ("clockTime", "brightness", "exposureCompensation", "fogDensity")
+_ATMOSPHERE_RGB_KEYS = ("ambient", "outdoorAmbient", "fogColor")
+_ATMOSPHERE_REQUIRED_KEYS = (
+    "clockTime",
+    "brightness",
+    "ambient",
+    "outdoorAmbient",
+    "exposureCompensation",
+    "globalShadows",
+    "fogDensity",
+    "fogColor",
+)
+
+
+def _is_valid_atmo_num(v: Any) -> bool:
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return False
+    return math.isfinite(float(v))
+
+
+def _is_valid_atmo_rgb(v: Any) -> bool:
+    return (
+        isinstance(v, (list, tuple))
+        and len(v) == 3
+        and all(_is_valid_atmo_num(x) for x in v)
+    )
+
+
+def _validate_atmosphere_snapshot(
+    snapshot: Any,
+    *,
+    required_keys: list[str] | tuple[str, ...] | None = None,
+) -> tuple[bool, list[str]]:
+    if not isinstance(snapshot, dict):
+        return False, list(required_keys or _ATMOSPHERE_REQUIRED_KEYS)
+    keys = list(required_keys or _ATMOSPHERE_REQUIRED_KEYS)
+    invalid: list[str] = []
+    for k in keys:
+        if k not in snapshot:
+            invalid.append(k)
+            continue
+        v = snapshot[k]
+        if k in _ATMOSPHERE_NUM_KEYS:
+            if not _is_valid_atmo_num(v):
+                invalid.append(k)
+        elif k == "globalShadows":
+            if not isinstance(v, bool):
+                invalid.append(k)
+        elif k in _ATMOSPHERE_RGB_KEYS:
+            if not _is_valid_atmo_rgb(v):
+                invalid.append(k)
+        elif k == "hasAtmosphere":
+            if not isinstance(v, bool):
+                invalid.append(k)
+    return len(invalid) == 0, invalid
+
+
 def _atmosphere_fields_match(expected: dict[str, Any], actual: dict[str, Any]) -> list[str]:
-    """Compare Lighting/Atmosphere numeric, bool, and RGB fields; return list of drifted field names."""
+    """Compare Lighting/Atmosphere numeric, bool, and RGB fields; return list of drifted or missing field names."""
     drifted: list[str] = []
-    for k in ("clockTime", "brightness", "exposureCompensation", "fogDensity"):
-        if k in expected and k in actual:
-            try:
-                if abs(float(expected[k]) - float(actual[k])) > 0.02:
-                    drifted.append(k)
-            except (TypeError, ValueError):
+    for k in _ATMOSPHERE_NUM_KEYS:
+        if k in expected:
+            if k not in actual or not _is_valid_atmo_num(actual[k]) or not _is_valid_atmo_num(expected[k]):
                 drifted.append(k)
-    if "globalShadows" in expected and "globalShadows" in actual:
-        if bool(expected["globalShadows"]) != bool(actual["globalShadows"]):
+            elif abs(float(expected[k]) - float(actual[k])) > 0.02:
+                drifted.append(k)
+    if "globalShadows" in expected:
+        if "globalShadows" not in actual or not isinstance(actual["globalShadows"], bool):
             drifted.append("globalShadows")
-    for k in ("ambient", "outdoorAmbient", "fogColor"):
-        ev, av = expected.get(k), actual.get(k)
-        if isinstance(ev, (list, tuple)) and isinstance(av, (list, tuple)) and len(ev) == 3 and len(av) == 3:
-            try:
-                if any(abs(int(round(float(ev[i]))) - int(round(float(av[i])))) > 2 for i in range(3)):
-                    drifted.append(k)
-            except (TypeError, ValueError):
+        elif bool(expected["globalShadows"]) != bool(actual["globalShadows"]):
+            drifted.append("globalShadows")
+    if "hasAtmosphere" in expected and "hasAtmosphere" in actual:
+        if bool(expected["hasAtmosphere"]) != bool(actual["hasAtmosphere"]):
+            drifted.append("hasAtmosphere")
+    for k in _ATMOSPHERE_RGB_KEYS:
+        if k in expected:
+            ev, av = expected.get(k), actual.get(k)
+            if not _is_valid_atmo_rgb(ev) or not _is_valid_atmo_rgb(av):
+                drifted.append(k)
+            elif any(abs(int(round(float(ev[i]))) - int(round(float(av[i])))) > 2 for i in range(3)):
                 drifted.append(k)
     return drifted
 
@@ -3520,25 +3598,60 @@ async def _map_engine_undo_atmosphere(
         sid, err = await self._require_studio(bridge, target_sid)
         if not sid:
             return {"ok": False, "undoDomain": "atmosphere", "opId": target["opId"], "studioApplied": False, "error": err}
-        # Live conflict check when bridge supports Lighting readback
+        # Mandatory live conflict check: fail closed (unverified, 0 writes) if Lighting readback fails or is incomplete.
         expected_after = target.get("afterAtmosphere") if isinstance(target.get("afterAtmosphere"), dict) else target.get("atmosphere")
-        if isinstance(expected_after, dict):
-            try:
-                live_res = await bridge.execute_luau(build_read_atmosphere_luau(), studio_id=sid, timeout=8.0)
-                if isinstance(live_res, dict) and live_res.get("ok") is True and isinstance(live_res.get("atmosphere"), dict):
-                    drifted = _atmosphere_fields_match(expected_after, live_res["atmosphere"])
-                    if drifted:
-                        return {
-                            "ok": False,
-                            "undoDomain": "atmosphere",
-                            "opId": target["opId"],
-                            "status": "conflict",
-                            "studioApplied": False,
-                            "conflicts": [{"reason": "manual_edit", "fields": drifted}],
-                            "error": f"检测到实机光照已被手动修改（{', '.join(drifted)}），已阻止自动覆盖。",
-                        }
-            except Exception:
-                pass
+        if not isinstance(expected_after, dict):
+            return {
+                "ok": False,
+                "undoDomain": "atmosphere",
+                "opId": target["opId"],
+                "status": "unverified",
+                "studioApplied": False,
+                "error": "缺少生效后的光照期望快照，无法校验是否被人工修改，已停止撤销。",
+            }
+        required_keys = [k for k in _ATMOSPHERE_REQUIRED_KEYS if k in expected_after] or list(_ATMOSPHERE_REQUIRED_KEYS)
+        try:
+            live_res = await bridge.execute_luau(build_read_atmosphere_luau(), studio_id=sid, timeout=8.0)
+        except Exception as exc:
+            return {
+                "ok": False,
+                "undoDomain": "atmosphere",
+                "opId": target["opId"],
+                "status": "unverified",
+                "studioApplied": False,
+                "error": f"读取实机光照失败（{exc}），已停止撤销以保护人工调整，可稍后重试。",
+            }
+        if not isinstance(live_res, dict) or live_res.get("ok") is not True or not isinstance(live_res.get("atmosphere"), dict):
+            return {
+                "ok": False,
+                "undoDomain": "atmosphere",
+                "opId": target["opId"],
+                "status": "unverified",
+                "studioApplied": False,
+                "error": str((live_res or {}).get("error") if isinstance(live_res, dict) else "实机光照回读失败") + "（已停止撤销以保护人工调整）",
+            }
+        valid_live, missing_live = _validate_atmosphere_snapshot(live_res["atmosphere"], required_keys=required_keys)
+        if not valid_live:
+            return {
+                "ok": False,
+                "undoDomain": "atmosphere",
+                "opId": target["opId"],
+                "status": "unverified",
+                "studioApplied": False,
+                "missingFields": missing_live,
+                "error": f"实机光照回读字段不完整或无效（{', '.join(missing_live)}），已停止撤销以保护人工调整。",
+            }
+        drifted = _atmosphere_fields_match(expected_after, live_res["atmosphere"])
+        if drifted:
+            return {
+                "ok": False,
+                "undoDomain": "atmosphere",
+                "opId": target["opId"],
+                "status": "conflict",
+                "studioApplied": False,
+                "conflicts": [{"reason": "manual_edit", "fields": drifted}],
+                "error": f"检测到实机光照已被手动修改（{', '.join(drifted)}），已阻止自动覆盖。",
+            }
         abort = _invoke_commit_boundary(check_commit_boundary)
         if abort is not None:
             return {
@@ -3552,6 +3665,51 @@ async def _map_engine_undo_atmosphere(
         res = await bridge.execute_luau(luau, studio_id=sid, timeout=12.0)
         if not isinstance(res, dict) or res.get("ok") is not True:
             return {"ok": False, "undoDomain": "atmosphere", "opId": target["opId"], "studioApplied": False, "error": str((res or {}).get("error") or "实机光照恢复失败")}
+        # Post-write readback confirmation
+        try:
+            post_res = await bridge.execute_luau(build_read_atmosphere_luau(), studio_id=sid, timeout=8.0)
+        except Exception as exc:
+            return {
+                "ok": False,
+                "undoDomain": "atmosphere",
+                "opId": target["opId"],
+                "status": "unverified",
+                "studioApplied": True,
+                "error": f"光照恢复已写入但回读确认失败（{exc}），请检查实机后重试。",
+            }
+        if not isinstance(post_res, dict) or post_res.get("ok") is not True or not isinstance(post_res.get("atmosphere"), dict):
+            return {
+                "ok": False,
+                "undoDomain": "atmosphere",
+                "opId": target["opId"],
+                "status": "unverified",
+                "studioApplied": True,
+                "error": "光照恢复后未能完成实机回读确认，记录保持可重试。",
+            }
+        prev_required = [k for k in _ATMOSPHERE_REQUIRED_KEYS if k in prev]
+        if prev_required:
+            valid_post, missing_post = _validate_atmosphere_snapshot(post_res["atmosphere"], required_keys=prev_required)
+            if not valid_post:
+                return {
+                    "ok": False,
+                    "undoDomain": "atmosphere",
+                    "opId": target["opId"],
+                    "status": "unverified",
+                    "studioApplied": True,
+                    "missingFields": missing_post,
+                    "error": f"光照恢复后回读字段不完整（{', '.join(missing_post)}）。",
+                }
+            post_drifted = _atmosphere_fields_match(prev, post_res["atmosphere"])
+            if post_drifted:
+                return {
+                    "ok": False,
+                    "undoDomain": "atmosphere",
+                    "opId": target["opId"],
+                    "status": "unverified",
+                    "studioApplied": True,
+                    "driftedFields": post_drifted,
+                    "error": f"光照恢复后回读与目标快照不一致（{', '.join(post_drifted)}）。",
+                }
         studio_applied = True
     target["status"] = "undone"
     target["undoneAt"] = int(time.time())
