@@ -29,6 +29,341 @@ _ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
 _MAX_BASE64_BYTES = 2 * 1024 * 1024
 _MAX_REPORT_CHARS = 32 * 1024
 
+# Canonical B1 visual evaluation states (strictly mutually exclusive).
+VISUAL_STATES: tuple[str, ...] = (
+    "no_image",
+    "image_unavailable",
+    "attempted_failed",
+    "model_evaluated",
+)
+
+
+def compute_image_sha256(raw: bytes) -> str:
+    """Return lowercase hex SHA-256 digest of raw image bytes."""
+    return hashlib.sha256(raw).hexdigest()
+
+
+def build_image_attachment_manifest(
+    images: Any,
+    *,
+    attempt_id: str = "",
+    evidence_ids: list[str | None] | tuple[str | None, ...] | None = None,
+) -> list[dict[str, Any]]:
+    """Build deterministic per-image provenance records with 0-based index and SHA-256 hash.
+
+    Never fabricates hashes or evidenceIds for missing, unreadable, or corrupt images.
+    """
+    items = list(images or ())
+    manifest: list[dict[str, Any]] = []
+    for idx, item in enumerate(items):
+        ev_id: str | None = None
+        expected_sha: str | None = None
+        path_str = ""
+        raw: bytes | None = None
+        unavailable_reason: str | None = None
+        declared_mime: str | None = None
+
+        if isinstance(item, dict):
+            ev_id_raw = item.get("evidenceId")
+            ev_id = str(ev_id_raw).strip() if ev_id_raw else None
+            exp_raw = item.get("sha256")
+            expected_sha = str(exp_raw).strip().lower() if exp_raw else None
+            declared_mime = str(item.get("mimeType") or "").strip() or None
+            raw_field = item.get("bytes_data")
+            if isinstance(raw_field, (bytes, bytearray, memoryview)):
+                raw = bytes(raw_field)
+            if item.get("path"):
+                path_str = str(item["path"])
+        elif isinstance(item, (bytes, bytearray, memoryview)):
+            raw = bytes(item)
+        elif isinstance(item, (Path, str)):
+            path_str = str(item)
+        else:
+            unavailable_reason = "unsupported_image_type"
+
+        if evidence_ids is not None and idx < len(evidence_ids) and evidence_ids[idx]:
+            ev_id = str(evidence_ids[idx]).strip() or ev_id
+
+        if raw is None and unavailable_reason is None:
+            if not path_str:
+                unavailable_reason = "missing_path"
+            else:
+                p = Path(path_str)
+                if not p.is_file():
+                    unavailable_reason = "missing_file"
+                else:
+                    try:
+                        raw = p.read_bytes()
+                    except OSError:
+                        unavailable_reason = "unreadable_file"
+
+        if raw is not None and unavailable_reason is None:
+            if not raw:
+                unavailable_reason = "empty_image"
+            else:
+                w, h, mime = _image_dimensions(raw)
+                actual_sha = compute_image_sha256(raw)
+                if expected_sha and actual_sha != expected_sha:
+                    unavailable_reason = "digest_mismatch"
+                elif mime == "application/octet-stream":
+                    unavailable_reason = "invalid_image"
+                else:
+                    manifest.append(
+                        {
+                            "index": idx,
+                            "attemptId": str(attempt_id or ""),
+                            "evidenceId": ev_id,
+                            "path": path_str,
+                            "sha256": actual_sha,
+                            "bytes": len(raw),
+                            "width": w,
+                            "height": h,
+                            "mimeType": declared_mime or mime,
+                            "available": True,
+                            "status": "ready",
+                            "unavailableReason": None,
+                        }
+                    )
+                    continue
+
+        manifest.append(
+            {
+                "index": idx,
+                "attemptId": str(attempt_id or ""),
+                "evidenceId": ev_id,
+                "path": path_str,
+                "sha256": None,
+                "bytes": 0,
+                "width": None,
+                "height": None,
+                "mimeType": declared_mime,
+                "available": False,
+                "status": "image_unavailable",
+                "unavailableReason": unavailable_reason or "image_unavailable",
+            }
+        )
+    return manifest
+
+
+def classify_visual_attempt_outcome(
+    *,
+    has_images: bool,
+    supports_vision: bool,
+    total_count: int = 0,
+    available_count: int = 0,
+    request_succeeded: bool = False,
+    response_parseable: bool = True,
+    submitted_evidence_ids: list[str] | tuple[str, ...] | None = None,
+    claimed_evidence_ids: list[str] | tuple[str, ...] | None = None,
+    attempt_id: str = "",
+    error: str | None = None,
+) -> dict[str, Any]:
+    """Strictly classify a single model attempt into one of VISUAL_STATES.
+
+    Invariant: evaluated is True iff visualState == 'model_evaluated'.
+    """
+    submitted = [str(x).strip() for x in (submitted_evidence_ids or ()) if str(x).strip()]
+    claimed = [str(x).strip() for x in (claimed_evidence_ids or ()) if str(x).strip()]
+    submitted_set = set(submitted)
+
+    if not has_images or total_count <= 0:
+        return {
+            "attemptId": str(attempt_id or ""),
+            "visualState": "no_image",
+            "evaluated": False,
+            "degraded": False,
+            "reasonCode": "no_image_provided",
+            "submittedEvidenceIds": [],
+            "claimedEvidenceIds": claimed,
+            "mismatchedEvidenceIds": claimed,
+            "error": str(error)[:300] if error else None,
+        }
+
+    if not supports_vision:
+        return {
+            "attemptId": str(attempt_id or ""),
+            "visualState": "image_unavailable",
+            "evaluated": False,
+            "degraded": True,
+            "reasonCode": "vision_unavailable",
+            "submittedEvidenceIds": [],
+            "claimedEvidenceIds": claimed,
+            "mismatchedEvidenceIds": claimed,
+            "error": str(error)[:300] if error else "vision_channel_unavailable",
+        }
+
+    if available_count <= 0 or available_count < total_count:
+        return {
+            "attemptId": str(attempt_id or ""),
+            "visualState": "image_unavailable",
+            "evaluated": False,
+            "degraded": True,
+            "reasonCode": "image_unavailable",
+            "submittedEvidenceIds": [],
+            "claimedEvidenceIds": claimed,
+            "mismatchedEvidenceIds": claimed,
+            "error": str(error)[:300] if error else "one_or_more_images_unavailable",
+        }
+
+    if not request_succeeded:
+        return {
+            "attemptId": str(attempt_id or ""),
+            "visualState": "attempted_failed",
+            "evaluated": False,
+            "degraded": False,
+            "reasonCode": "request_failed",
+            "submittedEvidenceIds": submitted,
+            "claimedEvidenceIds": claimed,
+            "mismatchedEvidenceIds": [],
+            "error": str(error)[:300] if error else "model_request_failed",
+        }
+
+    if not response_parseable:
+        return {
+            "attemptId": str(attempt_id or ""),
+            "visualState": "attempted_failed",
+            "evaluated": False,
+            "degraded": False,
+            "reasonCode": "unparseable_response",
+            "submittedEvidenceIds": submitted,
+            "claimedEvidenceIds": claimed,
+            "mismatchedEvidenceIds": [],
+            "error": str(error)[:300] if error else "unparseable_model_response",
+        }
+
+    mismatched = [eid for eid in claimed if eid not in submitted_set]
+    if mismatched:
+        return {
+            "attemptId": str(attempt_id or ""),
+            "visualState": "attempted_failed",
+            "evaluated": False,
+            "degraded": False,
+            "reasonCode": "evidence_id_mismatch",
+            "submittedEvidenceIds": submitted,
+            "claimedEvidenceIds": claimed,
+            "mismatchedEvidenceIds": mismatched,
+            "error": f"Claimed evidenceId not in submitted attempt images: {mismatched}",
+        }
+
+    return {
+        "attemptId": str(attempt_id or ""),
+        "visualState": "model_evaluated",
+        "evaluated": True,
+        "degraded": False,
+        "reasonCode": "evaluated",
+        "submittedEvidenceIds": submitted,
+        "claimedEvidenceIds": claimed,
+        "mismatchedEvidenceIds": [],
+        "error": None,
+    }
+
+
+class VisualAttemptLedger:
+    """Append-only ledger attributing visual outcomes per attempt and per evidenceId.
+
+    Prevents failed attempts or text-only retries from inheriting a false 'model_evaluated' state.
+    """
+
+    def __init__(self) -> None:
+        self._attempts: list[dict[str, Any]] = []
+        self._by_attempt: dict[str, dict[str, Any]] = {}
+
+    def record_attempt(
+        self,
+        attempt_id: str,
+        *,
+        manifest: list[dict[str, Any]] | None = None,
+        supports_vision: bool,
+        request_succeeded: bool,
+        response_parseable: bool = True,
+        claimed_evidence_ids: list[str] | tuple[str, ...] | None = None,
+        error: str | None = None,
+    ) -> dict[str, Any]:
+        att_id = str(attempt_id or "").strip() or f"att_{uuid.uuid4().hex[:12]}"
+        entries = [dict(x) for x in (manifest or ())]
+        available = [x for x in entries if x.get("available") is True]
+        submitted_eids = [
+            str(x["evidenceId"]).strip()
+            for x in available
+            if x.get("evidenceId")
+        ]
+        outcome = classify_visual_attempt_outcome(
+            has_images=bool(entries),
+            supports_vision=supports_vision,
+            total_count=len(entries),
+            available_count=len(available),
+            request_succeeded=request_succeeded,
+            response_parseable=response_parseable,
+            submitted_evidence_ids=submitted_eids,
+            claimed_evidence_ids=claimed_evidence_ids,
+            attempt_id=att_id,
+            error=error,
+        )
+        record = {
+            **outcome,
+            "images": entries,
+            "recordedAt": time.time(),
+        }
+        if att_id in self._by_attempt:
+            raise ValueError(f"Duplicate visual attempt_id: {att_id}")
+        self._attempts.append(record)
+        self._by_attempt[att_id] = record
+        return dict(record)
+
+    def get_attempt(self, attempt_id: str) -> dict[str, Any] | None:
+        rec = self._by_attempt.get(str(attempt_id or ""))
+        return dict(rec) if rec is not None else None
+
+    def evaluated_for(self, evidence_id: str) -> bool:
+        target = str(evidence_id or "").strip()
+        if not target:
+            return False
+        return any(
+            rec["visualState"] == "model_evaluated"
+            and target in rec["submittedEvidenceIds"]
+            for rec in self._attempts
+        )
+
+    def summary(self) -> dict[str, Any]:
+        evaluated_eids: list[str] = []
+        by_evidence: dict[str, list[dict[str, Any]]] = {}
+        failed_ids: list[str] = []
+        degraded_ids: list[str] = []
+        for rec in self._attempts:
+            if rec["visualState"] == "attempted_failed":
+                failed_ids.append(rec["attemptId"])
+            elif rec["visualState"] == "image_unavailable":
+                degraded_ids.append(rec["attemptId"])
+            if rec["visualState"] == "model_evaluated":
+                for eid in rec["submittedEvidenceIds"]:
+                    if eid not in evaluated_eids:
+                        evaluated_eids.append(eid)
+            for img in rec["images"]:
+                eid = img.get("evidenceId")
+                if eid:
+                    by_evidence.setdefault(str(eid), []).append(
+                        {
+                            "attemptId": rec["attemptId"],
+                            "imageIndex": img["index"],
+                            "sha256": img.get("sha256"),
+                            "visualState": rec["visualState"],
+                            "evaluated": rec["evaluated"],
+                        }
+                    )
+        latest = self._attempts[-1] if self._attempts else None
+        return {
+            "attemptCount": len(self._attempts),
+            "latestAttemptId": latest["attemptId"] if latest else None,
+            "latestState": latest["visualState"] if latest else "no_image",
+            "latestEvaluated": bool(latest["evaluated"]) if latest else False,
+            "anyEvaluated": bool(evaluated_eids),
+            "evaluatedEvidenceIds": evaluated_eids,
+            "failedAttemptIds": failed_ids,
+            "degradedAttemptIds": degraded_ids,
+            "byEvidenceId": by_evidence,
+            "attempts": [dict(r) for r in self._attempts],
+        }
+
 
 def _evidence_dir(data_dir: Path, project_id: str) -> Path:
     safe_pid = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(project_id or "default"))[:80] or "default"
@@ -202,9 +537,13 @@ def save_screenshot_evidence(
     camera: dict[str, Any] | None = None,
     requested_camera: dict[str, Any] | None = None,
     source: str = "studio_bridge",
-    frame_id: int | None = None,
+    frame_id: int | str | None = None,
     generation: int | None = None,
     camera_measured: bool | None = None,
+    source_sequence: int | None = None,
+    rendered_frame_seq: int | None = None,
+    frame_hash: str | None = None,
+    captured_at: float | None = None,
 ) -> dict[str, Any]:
     """Persist a captured screenshot under dataDir/evidence/<projectId> and return its metadata."""
     if not raw_bytes:
@@ -213,6 +552,7 @@ def save_screenshot_evidence(
     ev_dir.mkdir(parents=True, exist_ok=True)
     ev_id = f"ev_{uuid.uuid4().hex[:16]}"
     w, h, mime = _image_dimensions(raw_bytes)
+    sha256_hex = compute_image_sha256(raw_bytes)
     ext = ".png" if mime == "image/png" else (".jpg" if mime == "image/jpeg" else ".webp" if mime == "image/webp" else ".bin")
     img_path = ev_dir / f"{ev_id}{ext}"
     meta_path = ev_dir / f"{ev_id}.json"
@@ -223,6 +563,8 @@ def save_screenshot_evidence(
         if camera_measured is None
         else (camera_measured and measured_camera is not None)
     )
+    cap_ts = float(captured_at) if isinstance(captured_at, (int, float)) and math.isfinite(float(captured_at)) else time.time()
+    eff_frame_hash = str(frame_hash).strip().lower() if frame_hash else sha256_hex
     record: dict[str, Any] = {
         "evidenceId": ev_id,
         "kind": "screenshot",
@@ -236,15 +578,19 @@ def save_screenshot_evidence(
         "path": str(img_path),
         "mimeType": mime,
         "bytes": len(raw_bytes),
+        "sha256": sha256_hex,
+        "frameHash": eff_frame_hash,
         "width": w,
         "height": h,
         "frameId": frame_id,
+        "sourceSequence": source_sequence,
+        "renderedFrameSeq": rendered_frame_seq if rendered_frame_seq is not None else source_sequence,
         "generation": generation,
         "cameraMeasured": is_measured,
         "camera": measured_camera if is_measured else None,
         "requestedCamera": requested_camera if isinstance(requested_camera, dict) else None,
         "alignment": "camera_aligned" if is_measured else "image_only",
-        "capturedAt": time.time(),
+        "capturedAt": cap_ts,
     }
     meta_path.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
     return record
@@ -317,7 +663,9 @@ async def invoke(agent: Any, name: str, args: dict[str, Any], ctx: dict[str, Any
     ev_dir = _evidence_dir(data_dir, project_id)
 
     if name == "evidence.compare":
-        if set(args) != {"beforeEvidenceId", "afterEvidenceId"}:
+        required_keys = {"beforeEvidenceId", "afterEvidenceId"}
+        optional_keys = {"currentGeneration", "currentStudioId", "currentSceneIdentityKey"}
+        if not required_keys <= set(args) or not set(args) <= (required_keys | optional_keys):
             return _fail("evidence.compare requires beforeEvidenceId and afterEvidenceId")
         before_id = str(args.get("beforeEvidenceId") or "").strip()
         after_id = str(args.get("afterEvidenceId") or "").strip()
@@ -333,8 +681,15 @@ async def invoke(agent: Any, name: str, args: dict[str, Any], ctx: dict[str, Any
             return _fail("Evidence file missing on disk")
         before_bytes = before_path.read_bytes()
         after_bytes = after_path.read_bytes()
-        before_sha = hashlib.sha256(before_bytes).hexdigest()
-        after_sha = hashlib.sha256(after_bytes).hexdigest()
+        before_sha = compute_image_sha256(before_bytes)
+        after_sha = compute_image_sha256(after_bytes)
+        stored_b_sha = str(before_rec.get("sha256") or "").strip().lower()
+        stored_a_sha = str(after_rec.get("sha256") or "").strip().lower()
+        integrity_ok = (not stored_b_sha or stored_b_sha == before_sha) and (not stored_a_sha or stored_a_sha == after_sha)
+        integrity_status = "matched" if integrity_ok else "corrupted"
+        b_is_shot = before_rec.get("kind") == "screenshot"
+        a_is_shot = after_rec.get("kind") == "screenshot"
+        kind_ok = b_is_shot and a_is_shot
         changed = before_sha != after_sha
         bw, bh = before_rec.get("width"), before_rec.get("height")
         aw, ah = after_rec.get("width"), after_rec.get("height")
@@ -345,9 +700,20 @@ async def invoke(agent: Any, name: str, args: dict[str, Any], ctx: dict[str, Any
         dims_known = all(isinstance(v, int) and v > 0 for v in (bw, bh, aw, ah))
         same_dims = bool(dims_known and bw == aw and bh == ah)
         bt, at = before_rec.get("capturedAt"), after_rec.get("capturedAt")
-        time_delta = round(float(at) - float(bt), 3) if isinstance(bt, (int, float)) and isinstance(at, (int, float)) else None
+        time_ok = (
+            isinstance(bt, (int, float))
+            and isinstance(at, (int, float))
+            and math.isfinite(float(bt))
+            and math.isfinite(float(at))
+        )
+        time_delta = round(float(at) - float(bt), 6) if time_ok else None
 
         missing_fields: list[str] = []
+        if not time_ok:
+            if not (isinstance(bt, (int, float)) and math.isfinite(float(bt))):
+                missing_fields.append("before.capturedAt")
+            if not (isinstance(at, (int, float)) and math.isfinite(float(at))):
+                missing_fields.append("after.capturedAt")
 
         b_studio = str(before_rec.get("studioId") or "").strip()
         a_studio = str(after_rec.get("studioId") or "").strip()
@@ -420,52 +786,154 @@ async def invoke(agent: Any, name: str, args: dict[str, Any], ctx: dict[str, Any
         else:
             dims_status = "mismatched"
 
-        all_statuses = (studio_status, scene_status, gen_status, camera_status, dims_status)
-        if any(s == "mismatched" for s in all_statuses):
-            comparability_status = "mismatched"
-        elif any(s == "unknown" for s in all_statuses):
-            comparability_status = "unknown"
-        else:
-            comparability_status = "matched"
-
-        if studio_status == "mismatched":
-            comp_reason = "studio_mismatch"
-        elif scene_status == "mismatched":
-            comp_reason = "scene_mismatch"
-        elif gen_status == "mismatched":
-            comp_reason = "generation_mismatch"
-        elif camera_status == "mismatched":
-            comp_reason = "camera_mismatch"
-        elif dims_status == "mismatched":
-            comp_reason = "dimensions_mismatch"
-        elif studio_status == "unknown":
-            comp_reason = "studio_metadata_missing"
-        elif scene_status == "unknown":
-            comp_reason = "scene_metadata_missing"
-        elif gen_status == "unknown":
-            comp_reason = "generation_metadata_missing"
-        elif camera_status == "unknown":
-            comp_reason = "camera_metadata_missing"
-        elif dims_status == "unknown":
-            comp_reason = "dimensions_unknown"
-        else:
-            comp_reason = "camera_matched"
-
         studio_match = studio_status == "matched"
         scene_match = scene_status == "matched"
         gen_match = gen_status == "matched"
         camera_match = camera_status == "matched"
-        comparable = comparability_status == "matched"
+
         b_fid = before_rec.get("frameId")
         a_fid = after_rec.get("frameId")
-        same_frame = bool(
+        b_seq = before_rec.get("sourceSequence")
+        a_seq = after_rec.get("sourceSequence")
+
+        same_evidence = before_id == after_id
+        same_frame_id = bool(
             b_fid is not None
             and a_fid is not None
             and b_fid == a_fid
-            and studio_match
-            and scene_match
-            and gen_match
+            and studio_status != "mismatched"
+            and scene_status != "mismatched"
+            and gen_status != "mismatched"
         )
+        same_seq = bool(
+            type(b_seq) is int
+            and type(a_seq) is int
+            and b_seq == a_seq
+            and studio_status != "mismatched"
+            and scene_status != "mismatched"
+            and gen_status != "mismatched"
+        )
+        same_instant_dup = bool(
+            not changed
+            and time_delta == 0.0
+            and (b_fid is None or a_fid is None)
+            and studio_status != "mismatched"
+            and scene_status != "mismatched"
+            and gen_status != "mismatched"
+        )
+        same_frame = bool(same_evidence or same_frame_id or same_seq or same_instant_dup)
+
+        older_frame_id = type(b_fid) is int and type(a_fid) is int and a_fid < b_fid
+        older_seq = type(b_seq) is int and type(a_seq) is int and a_seq < b_seq
+        is_older_frame = bool(not same_frame and (older_frame_id or older_seq))
+
+        if same_frame:
+            frame_status = "same_frame"
+        elif is_older_frame:
+            frame_status = "older_frame"
+        elif (
+            (b_fid is not None and a_fid is not None and a_fid != b_fid)
+            or (type(b_seq) is int and type(a_seq) is int and a_seq > b_seq)
+        ):
+            frame_status = "new_frame"
+        else:
+            frame_status = "unknown"
+
+        if same_frame:
+            temporal_status = "same_frame"
+        elif is_older_frame:
+            temporal_status = "non_monotonic"
+        elif time_delta is None:
+            temporal_status = "unknown"
+        elif time_delta < 0.0:
+            temporal_status = "non_monotonic"
+        else:
+            temporal_status = "monotonic"
+
+        stale_after_reason: str | None = None
+        if args.get("currentStudioId") is not None:
+            cur_sid = str(args.get("currentStudioId") or "").strip()
+            if cur_sid and a_studio != cur_sid:
+                stale_after_reason = "stale_after_studio"
+        if stale_after_reason is None and args.get("currentSceneIdentityKey") is not None:
+            cur_scene = str(args.get("currentSceneIdentityKey") or "").strip()
+            if cur_scene and a_scene != cur_scene:
+                stale_after_reason = "stale_after_scene"
+        if stale_after_reason is None and args.get("currentGeneration") is not None:
+            cur_gen = args.get("currentGeneration")
+            if type(cur_gen) is int and a_gen != cur_gen:
+                stale_after_reason = "stale_after_generation"
+
+        reasons: list[str] = []
+        if not integrity_ok:
+            reasons.append("evidence_digest_mismatch")
+        if not kind_ok:
+            reasons.append("not_screenshot")
+        if stale_after_reason is not None:
+            reasons.append(stale_after_reason)
+        if studio_status == "mismatched":
+            reasons.append("studio_mismatch")
+        if scene_status == "mismatched":
+            reasons.append("scene_mismatch")
+        if gen_status == "mismatched":
+            reasons.append("generation_mismatch")
+        if camera_status == "mismatched":
+            reasons.append("camera_mismatch")
+        if dims_status == "mismatched":
+            reasons.append("dimensions_mismatch")
+        if same_frame:
+            reasons.append("same_frame")
+        if is_older_frame:
+            reasons.append("older_frame")
+        if temporal_status == "non_monotonic" and not is_older_frame:
+            reasons.append("non_monotonic_time")
+        if studio_status == "unknown":
+            reasons.append("studio_metadata_missing")
+        if scene_status == "unknown":
+            reasons.append("scene_metadata_missing")
+        if gen_status == "unknown":
+            reasons.append("generation_metadata_missing")
+        if camera_status == "unknown":
+            reasons.append("camera_metadata_missing")
+        if dims_status == "unknown":
+            reasons.append("dimensions_unknown")
+        if temporal_status == "unknown":
+            reasons.append("timestamp_metadata_missing")
+
+        has_hard_mismatch = any(
+            (
+                not integrity_ok,
+                not kind_ok,
+                stale_after_reason is not None,
+                studio_status == "mismatched",
+                scene_status == "mismatched",
+                gen_status == "mismatched",
+                camera_status == "mismatched",
+                dims_status == "mismatched",
+                same_frame,
+                temporal_status == "non_monotonic",
+            )
+        )
+        has_unknown = any(
+            (
+                studio_status == "unknown",
+                scene_status == "unknown",
+                gen_status == "unknown",
+                camera_status == "unknown",
+                dims_status == "unknown",
+                temporal_status == "unknown",
+            )
+        )
+        if has_hard_mismatch:
+            comparability_status = "mismatched"
+        elif has_unknown:
+            comparability_status = "unknown"
+        else:
+            comparability_status = "matched"
+
+        comp_reason = reasons[0] if reasons else "camera_matched"
+        comparable = comparability_status == "matched"
+        valid_as_visual_proof = bool(comparable and not same_frame and changed and dims_known and has_b_cam and has_a_cam)
 
         comp_note = "视角可比" if comparable else f"不可直接对比（{comp_reason}）"
         summary = (
@@ -491,10 +959,13 @@ async def invoke(agent: Any, name: str, args: dict[str, Any], ctx: dict[str, Any
                     "mimeType": before_rec.get("mimeType"),
                     "capturedAt": bt,
                     "frameId": b_fid,
+                    "sourceSequence": b_seq,
+                    "renderedFrameSeq": before_rec.get("renderedFrameSeq"),
                     "generation": b_gen,
                     "cameraMeasured": has_b_cam,
                     "camera": b_cam,
                     "sha256": before_sha,
+                    "frameHash": before_rec.get("frameHash") or before_sha,
                 },
                 "after": {
                     "evidenceId": after_id,
@@ -508,10 +979,13 @@ async def invoke(agent: Any, name: str, args: dict[str, Any], ctx: dict[str, Any
                     "mimeType": after_rec.get("mimeType"),
                     "capturedAt": at,
                     "frameId": a_fid,
+                    "sourceSequence": a_seq,
+                    "renderedFrameSeq": after_rec.get("renderedFrameSeq"),
                     "generation": a_gen,
                     "cameraMeasured": has_a_cam,
                     "camera": a_cam,
                     "sha256": after_sha,
+                    "frameHash": after_rec.get("frameHash") or after_sha,
                 },
                 "changed": changed,
                 "identical": not changed,
@@ -521,16 +995,21 @@ async def invoke(agent: Any, name: str, args: dict[str, Any], ctx: dict[str, Any
                 "sceneMatch": scene_match,
                 "generationMatch": gen_match,
                 "comparable": comparable,
+                "validAsVisualProof": valid_as_visual_proof,
                 "cameraMatch": camera_match,
+                "integrityStatus": integrity_status,
                 "studioStatus": studio_status,
                 "sceneStatus": scene_status,
                 "generationStatus": gen_status,
                 "cameraStatus": camera_status,
                 "dimensionsStatus": dims_status,
+                "frameStatus": frame_status,
+                "temporalStatus": temporal_status,
                 "comparabilityStatus": comparability_status,
                 "missingFields": missing_fields,
                 "sameFrame": same_frame,
                 "comparabilityReason": comp_reason,
+                "comparabilityReasons": reasons,
                 "timeDeltaSec": time_delta,
             },
             "summary": summary,
@@ -611,7 +1090,8 @@ async def invoke(agent: Any, name: str, args: dict[str, Any], ctx: dict[str, Any
                     reboundFrom=ev_id,
                     originalSessionId=ev_sid,
                     reboundAt=time.time(),
-                    sha256=rec.get("sha256") or hashlib.sha256(raw_bytes).hexdigest(),
+                    sha256=rec.get("sha256") or compute_image_sha256(raw_bytes),
+                    frameHash=rec.get("frameHash") or rec.get("sha256") or compute_image_sha256(raw_bytes),
                     bytes=len(raw_bytes),
                 )
                 (ev_dir / f"{rebound_id}.json").write_text(
@@ -630,27 +1110,58 @@ async def invoke(agent: Any, name: str, args: dict[str, Any], ctx: dict[str, Any
         visual_attachment: dict[str, Any] | None = None
         if rec.get("kind") == "screenshot" and file_exists:
             raw = file_path.read_bytes()
-            sha = rec.get("sha256") or hashlib.sha256(raw).hexdigest()
-            payload["sha256"] = sha
+            actual_sha = compute_image_sha256(raw)
+            stored_sha = str(rec.get("sha256") or "").strip().lower()
+            integrity_ok = (not stored_sha) or (stored_sha == actual_sha)
+            payload["sha256"] = actual_sha
+            payload["frameHash"] = rec.get("frameHash") or actual_sha
             payload["bytes"] = len(raw)
-            if args.get("includeBase64") and mode != "summary":
-                if len(raw) <= _MAX_BASE64_BYTES:
-                    payload["base64"] = base64.b64encode(raw).decode("ascii")
-                else:
-                    payload["base64Truncated"] = True
+            payload["integrityOk"] = integrity_ok
+            if not integrity_ok:
+                payload["visualStatus"] = "image_unavailable"
+                payload["visualEvaluated"] = False
+                payload["unavailableReason"] = "digest_mismatch"
+                if want_visual and mode != "summary":
+                    payload["visualAttachmentRequested"] = True
+            else:
+                if args.get("includeBase64") and mode != "summary":
+                    if len(raw) <= _MAX_BASE64_BYTES:
+                        payload["base64"] = base64.b64encode(raw).decode("ascii")
+                    else:
+                        payload["base64Truncated"] = True
+                if want_visual and mode != "summary":
+                    payload["visualAttachmentRequested"] = True
+                    payload["visualStatus"] = "ready_for_model"
+                    payload["visualEvaluated"] = False
+                    visual_attachment = {
+                        "index": 0,
+                        "evidenceId": payload.get("evidenceId") or ev_id,
+                        "path": str(file_path),
+                        "sha256": actual_sha,
+                        "frameHash": payload["frameHash"],
+                        "bytes": len(raw),
+                        "mimeType": payload.get("mimeType") or "image/png",
+                        "frameId": payload.get("frameId"),
+                        "generation": payload.get("generation"),
+                        "sourceSequence": payload.get("sourceSequence"),
+                        "renderedFrameSeq": payload.get("renderedFrameSeq"),
+                        "capturedAt": payload.get("capturedAt"),
+                        "cameraMeasured": bool(payload.get("cameraMeasured", False)),
+                        "alignment": payload.get("alignment") or "image_only",
+                    }
+        elif rec.get("kind") == "screenshot" and not file_exists:
+            payload["visualStatus"] = "image_unavailable"
+            payload["visualEvaluated"] = False
+            payload["unavailableReason"] = "file_missing"
             if want_visual and mode != "summary":
                 payload["visualAttachmentRequested"] = True
-                visual_attachment = {
-                    "evidenceId": payload.get("evidenceId") or ev_id,
-                    "path": str(file_path),
-                    "sha256": sha,
-                    "bytes": len(raw),
-                    "mimeType": payload.get("mimeType") or "image/png",
-                }
         elif rec.get("kind") == "report" and file_exists and mode != "summary":
             txt = file_path.read_text(encoding="utf-8", errors="replace")
             payload["truncated"] = len(txt) > _MAX_REPORT_CHARS
             payload["content"] = txt[:_MAX_REPORT_CHARS]
+        elif want_visual and mode != "summary":
+            payload["visualStatus"] = "no_image"
+            payload["visualEvaluated"] = False
         out: dict[str, Any] = {
             "ok": True,
             "verified": True,

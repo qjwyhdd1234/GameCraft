@@ -489,13 +489,14 @@ class TestBatch23AINativeControl(unittest.TestCase):
         # Fresh camera (0.05s old <= 0.35s threshold)
         ts_fresh = time.monotonic() - 0.05
         wall_fresh = time.time() - 0.05
-        vp._latest_camera = {"pos": [4, 5, 6]}
+        fresh_cam = {"position": [4, 5, 6], "lookVector": [0, 0, -1], "fov": 70}
+        vp._latest_camera = fresh_cam
         vp._latest_camera_ts = ts_fresh
         vp._latest_camera_wall_ts = wall_fresh
         vp._ingest_bgr_frame(frame, time.perf_counter())
         snap_fresh = vp.get_frame(2)
         self.assertIsNotNone(snap_fresh)
-        self.assertEqual(snap_fresh["camera"], {"pos": [4, 5, 6]})
+        self.assertEqual(snap_fresh["camera"], fresh_cam)
         self.assertEqual(snap_fresh["alignment"], "camera_aligned")
         self.assertIsNotNone(snap_fresh["cameraCapturedAt"])
         self.assertLess(abs(snap_fresh["capturedAt"] - snap_fresh["cameraCapturedAt"]), 1.0)

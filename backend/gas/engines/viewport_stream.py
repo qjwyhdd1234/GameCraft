@@ -25,6 +25,7 @@ import asyncio
 import base64
 import contextlib
 import ctypes
+import hashlib
 import json
 import math
 import os
@@ -586,35 +587,86 @@ def map_subimage_point_to_viewport_uv(
     viewport_rect_px: tuple[float, float, float, float] | list[float],
     crop_rect_px: tuple[float, float, float, float] | list[float],
     subimage_size_px: tuple[int, int] | list[int],
+    content_rect_px: tuple[float, float, float, float] | list[float] | None = None,
+    dpi_scale: float = 1.0,
+    point_in_logical_px: bool = False,
 ) -> dict[str, Any]:
-    """Pure inverse transform from a cropped/resized subimage point back to Studio viewport UV."""
+    """Pure inverse transform from a cropped/resized/letterboxed subimage point back to Studio viewport UV."""
     try:
         px, py = float(point_px[0]), float(point_px[1])
         orig_w, orig_h = float(original_size_px[0]), float(original_size_px[1])
         vp_x, vp_y, vp_w, vp_h = (float(viewport_rect_px[i]) for i in range(4))
         crop_x, crop_y, crop_w, crop_h = (float(crop_rect_px[i]) for i in range(4))
         sub_w, sub_h = float(subimage_size_px[0]), float(subimage_size_px[1])
+        dpi = float(dpi_scale)
     except (TypeError, ValueError, IndexError):
         return {"ok": False, "errorCode": "INVALID_COORDINATES", "error": "Invalid geometry arguments"}
 
-    vals = (px, py, orig_w, orig_h, vp_x, vp_y, vp_w, vp_h, crop_x, crop_y, crop_w, crop_h, sub_w, sub_h)
+    vals = (px, py, orig_w, orig_h, vp_x, vp_y, vp_w, vp_h, crop_x, crop_y, crop_w, crop_h, sub_w, sub_h, dpi)
     if not all(math.isfinite(v) for v in vals):
         return {"ok": False, "errorCode": "NON_FINITE", "error": "Coordinates and rects must be finite"}
-    if orig_w <= 0 or orig_h <= 0 or vp_w <= 0 or vp_h <= 0 or crop_w <= 0 or crop_h <= 0 or sub_w <= 0 or sub_h <= 0:
-        return {"ok": False, "errorCode": "INVALID_RECT", "error": "Image, crop, and viewport dimensions must be positive"}
-    if px < 0.0 or px > sub_w or py < 0.0 or py > sub_h:
-        return {"ok": False, "errorCode": "OUT_OF_SUBIMAGE", "error": "Point is outside the subimage bounds"}
+    if (
+        orig_w <= 0
+        or orig_h <= 0
+        or vp_w <= 0
+        or vp_h <= 0
+        or crop_w <= 0
+        or crop_h <= 0
+        or sub_w <= 0
+        or sub_h <= 0
+        or dpi <= 0
+    ):
+        return {"ok": False, "errorCode": "INVALID_RECT", "error": "Image, crop, viewport dimensions, and DPI scale must be positive"}
 
-    orig_x = crop_x + (px / sub_w) * crop_w
-    orig_y = crop_y + (py / sub_h) * crop_h
-    if orig_x < 0.0 or orig_x > orig_w or orig_y < 0.0 or orig_y > orig_h:
+    eps = 1e-3
+    if point_in_logical_px and dpi != 1.0:
+        px *= dpi
+        py *= dpi
+
+    if px < -eps or px > sub_w + eps or py < -eps or py > sub_h + eps:
+        return {"ok": False, "errorCode": "OUT_OF_SUBIMAGE", "error": "Point is outside the subimage bounds"}
+    px = max(0.0, min(sub_w, px))
+    py = max(0.0, min(sub_h, py))
+
+    if crop_x < -eps or crop_y < -eps or crop_x + crop_w > orig_w + eps or crop_y + crop_h > orig_h + eps:
+        return {"ok": False, "errorCode": "INVALID_RECT", "error": "Crop rect exceeds original frame bounds"}
+    if vp_x < -eps or vp_y < -eps or vp_x + vp_w > orig_w + eps or vp_y + vp_h > orig_h + eps:
+        return {"ok": False, "errorCode": "INVALID_RECT", "error": "Viewport rect exceeds original frame bounds"}
+
+    content_applied = False
+    if content_rect_px is not None:
+        try:
+            cx, cy, cw, ch = (float(content_rect_px[i]) for i in range(4))
+        except (TypeError, ValueError, IndexError):
+            return {"ok": False, "errorCode": "INVALID_RECT", "error": "Invalid contentRectPx"}
+        if not all(math.isfinite(v) for v in (cx, cy, cw, ch)) or cw <= 0 or ch <= 0:
+            return {"ok": False, "errorCode": "INVALID_RECT", "error": "contentRectPx dimensions must be finite and positive"}
+        if cx < -eps or cy < -eps or cx + cw > sub_w + eps or cy + ch > sub_h + eps:
+            return {"ok": False, "errorCode": "INVALID_RECT", "error": "contentRectPx exceeds subimage bounds"}
+        if px < cx - eps or px > cx + cw + eps or py < cy - eps or py > cy + ch + eps:
+            return {
+                "ok": False,
+                "errorCode": "OUT_OF_VIEWPORT",
+                "subError": "LETTERBOX",
+                "error": "Point lands inside letterbox/pillarbox black bars",
+            }
+        nx = max(0.0, min(1.0, (px - cx) / cw))
+        ny = max(0.0, min(1.0, (py - cy) / ch))
+        content_applied = True
+    else:
+        nx = px / sub_w
+        ny = py / sub_h
+
+    orig_x = crop_x + nx * crop_w
+    orig_y = crop_y + ny * crop_h
+    if orig_x < -eps or orig_x > orig_w + eps or orig_y < -eps or orig_y > orig_h + eps:
         return {
             "ok": False,
             "errorCode": "OUT_OF_ORIGINAL",
             "error": "Mapped point is outside original frame bounds",
             "originalPointPx": [round(orig_x, 4), round(orig_y, 4)],
         }
-    if orig_x < vp_x or orig_x > vp_x + vp_w or orig_y < vp_y or orig_y > vp_y + vp_h:
+    if orig_x < vp_x - eps or orig_x > vp_x + vp_w + eps or orig_y < vp_y - eps or orig_y > vp_y + vp_h + eps:
         return {
             "ok": False,
             "errorCode": "OUT_OF_VIEWPORT",
@@ -622,37 +674,155 @@ def map_subimage_point_to_viewport_uv(
             "originalPointPx": [round(orig_x, 4), round(orig_y, 4)],
         }
 
-    u = (orig_x - vp_x) / vp_w
-    v = (orig_y - vp_y) / vp_h
+    u = max(0.0, min(1.0, (orig_x - vp_x) / vp_w))
+    v = max(0.0, min(1.0, (orig_y - vp_y) / vp_h))
     return {
         "ok": True,
         "uv": [round(u, 6), round(v, 6)],
         "originalPointPx": [round(orig_x, 4), round(orig_y, 4)],
+        "dpiScale": dpi,
+        "contentRectApplied": content_applied,
     }
 
 
+def map_screen_point_to_viewport_uv(
+    screen_point_px: tuple[float, float] | list[float],
+    *,
+    window_origin_px: tuple[float, float] | list[float],
+    original_size_px: tuple[int, int] | list[int],
+    viewport_rect_px: tuple[float, float, float, float] | list[float],
+    crop_rect_px: tuple[float, float, float, float] | list[float],
+    subimage_size_px: tuple[int, int] | list[int],
+    content_rect_px: tuple[float, float, float, float] | list[float] | None = None,
+    dpi_scale: float = 1.0,
+    point_in_logical_px: bool = False,
+) -> dict[str, Any]:
+    """Convert dual-screen desktop coordinates (including negative monitor origins) to viewport UV."""
+    try:
+        sx, sy = float(screen_point_px[0]), float(screen_point_px[1])
+        ox, oy = float(window_origin_px[0]), float(window_origin_px[1])
+    except (TypeError, ValueError, IndexError):
+        return {"ok": False, "errorCode": "INVALID_COORDINATES", "error": "Invalid screen or window origin coordinates"}
+    if not all(math.isfinite(v) for v in (sx, sy, ox, oy)):
+        return {"ok": False, "errorCode": "NON_FINITE", "error": "Screen coordinates and window origin must be finite"}
+    return map_subimage_point_to_viewport_uv(
+        (sx - ox, sy - oy),
+        original_size_px=original_size_px,
+        viewport_rect_px=viewport_rect_px,
+        crop_rect_px=crop_rect_px,
+        subimage_size_px=subimage_size_px,
+        content_rect_px=content_rect_px,
+        dpi_scale=dpi_scale,
+        point_in_logical_px=point_in_logical_px,
+    )
+
+
+def _normalize_camera_dict(cam: Any, *, require_viewport_size: bool = False) -> tuple[dict[str, Any] | None, list[str]]:
+    """Strictly validate and normalize camera dict into {position, lookVector, fov, viewportSize?}."""
+    if not isinstance(cam, dict):
+        return None, ["camera"]
+    missing: list[str] = []
+    pos: list[float] | None = None
+    pos_raw = cam.get("position")
+    if isinstance(pos_raw, (list, tuple)) and len(pos_raw) == 3:
+        try:
+            cand = [float(x) for x in pos_raw]
+            if all(math.isfinite(x) for x in cand):
+                pos = cand
+        except (TypeError, ValueError):
+            pos = None
+    if pos is None:
+        missing.append("camera.position")
+
+    look_vec: list[float] | None = None
+    lv_raw = cam.get("lookVector")
+    if isinstance(lv_raw, (list, tuple)) and len(lv_raw) == 3:
+        try:
+            lv = [float(x) for x in lv_raw]
+            if all(math.isfinite(x) for x in lv):
+                norm = math.sqrt(lv[0] ** 2 + lv[1] ** 2 + lv[2] ** 2)
+                if norm > 1e-9:
+                    look_vec = [lv[0] / norm, lv[1] / norm, lv[2] / norm]
+        except (TypeError, ValueError):
+            look_vec = None
+    if look_vec is None and pos is not None:
+        la_raw = cam.get("lookAt")
+        if isinstance(la_raw, (list, tuple)) and len(la_raw) == 3:
+            try:
+                la = [float(x) for x in la_raw]
+                if all(math.isfinite(x) for x in la):
+                    dx, dy, dz = la[0] - pos[0], la[1] - pos[1], la[2] - pos[2]
+                    norm = math.sqrt(dx * dx + dy * dy + dz * dz)
+                    if norm > 1e-9:
+                        look_vec = [dx / norm, dy / norm, dz / norm]
+            except (TypeError, ValueError):
+                look_vec = None
+    if look_vec is None:
+        missing.append("camera.lookVector")
+
+    fov_val: float | None = None
+    if cam.get("fov") is not None:
+        try:
+            f = float(cam["fov"])
+            if math.isfinite(f) and f > 0:
+                fov_val = f
+        except (TypeError, ValueError):
+            fov_val = None
+    if fov_val is None:
+        missing.append("camera.fov")
+
+    vp_val: list[float] | None = None
+    vp_raw = cam.get("viewportSize")
+    if vp_raw is not None:
+        if isinstance(vp_raw, (list, tuple)) and len(vp_raw) >= 2:
+            try:
+                vw, vh = float(vp_raw[0]), float(vp_raw[1])
+                if math.isfinite(vw) and math.isfinite(vh) and vw > 0 and vh > 0:
+                    vp_val = [vw, vh]
+                else:
+                    missing.append("camera.viewportSize")
+            except (TypeError, ValueError):
+                missing.append("camera.viewportSize")
+        else:
+            missing.append("camera.viewportSize")
+    elif require_viewport_size:
+        missing.append("camera.viewportSize")
+
+    if missing or pos is None or look_vec is None or fov_val is None:
+        return None, missing
+    out: dict[str, Any] = {"position": pos, "lookVector": look_vec, "fov": fov_val}
+    if vp_val is not None:
+        out["viewportSize"] = vp_val
+    return out, []
+
+
+def is_complete_camera(cam: Any, *, require_viewport_size: bool = False) -> tuple[bool, list[str]]:
+    """Return (True, []) iff cam has finite position, lookVector/lookAt, fov (and valid viewportSize when present or required)."""
+    norm, missing = _normalize_camera_dict(cam, require_viewport_size=require_viewport_size)
+    return norm is not None, missing
+
+
 def cameras_drifted(cam_a: dict[str, Any] | None, cam_b: dict[str, Any] | None) -> bool:
-    """Unified camera drift detector shared by viewport_stream.pick_at_uv and scene.resolve."""
-    if not isinstance(cam_a, dict) or not isinstance(cam_b, dict):
-        return False
-    pa, pb = cam_a.get("position"), cam_b.get("position")
-    la, lb = cam_a.get("lookVector"), cam_b.get("lookVector")
-    if isinstance(pa, (list, tuple)) and isinstance(pb, (list, tuple)) and len(pa) == 3 and len(pb) == 3:
-        dist = math.sqrt(sum((float(pa[i]) - float(pb[i])) ** 2 for i in range(3)))
-        if dist > 0.10:
-            return True
-    if isinstance(la, (list, tuple)) and isinstance(lb, (list, tuple)) and len(la) == 3 and len(lb) == 3:
-        na = math.sqrt(sum(float(la[i]) ** 2 for i in range(3))) or 1.0
-        nb = math.sqrt(sum(float(lb[i]) ** 2 for i in range(3))) or 1.0
-        dot = sum((float(la[i]) / na) * (float(lb[i]) / nb) for i in range(3))
-        if dot < 0.995:
-            return True
-    fa, fb = cam_a.get("fov"), cam_b.get("fov")
-    if fa is not None and fb is not None and abs(float(fa) - float(fb)) > 0.5:
+    """Unified fail-closed camera drift detector shared by viewport_stream, scene, and evidence."""
+    norm_a, _ = _normalize_camera_dict(cam_a, require_viewport_size=False)
+    norm_b, _ = _normalize_camera_dict(cam_b, require_viewport_size=False)
+    if norm_a is None or norm_b is None:
         return True
-    va, vb = cam_a.get("viewportSize"), cam_b.get("viewportSize")
-    if isinstance(va, (list, tuple)) and isinstance(vb, (list, tuple)) and len(va) >= 2 and len(vb) >= 2:
-        if abs(float(va[0]) - float(vb[0])) > 1.0 or abs(float(va[1]) - float(vb[1])) > 1.0:
+    pa, pb = norm_a["position"], norm_b["position"]
+    dist = math.sqrt(sum((pa[i] - pb[i]) ** 2 for i in range(3)))
+    if dist > 0.10:
+        return True
+    la, lb = norm_a["lookVector"], norm_b["lookVector"]
+    dot = sum(la[i] * lb[i] for i in range(3))
+    if dot < 0.995:
+        return True
+    if abs(norm_a["fov"] - norm_b["fov"]) > 0.5:
+        return True
+    va, vb = norm_a.get("viewportSize"), norm_b.get("viewportSize")
+    if (va is None) != (vb is None):
+        return True
+    if va is not None and vb is not None:
+        if abs(va[0] - vb[0]) > 1.0 or abs(va[1] - vb[1]) > 1.0:
             return True
     return False
 
@@ -690,6 +860,9 @@ class ViewportStreamManager:
         # Live telemetry & latest frame buffer
         self._running: bool = False
         self._backend: str = "idle"
+        self._studio_id: str = ""
+        self._last_window_hwnd: int | None = None
+        self._last_window_pid: int | None = None
         self._window_info: dict[str, Any] = {"found": False}
         self._latest_jpeg: bytes = b""
         self._frame_id: int = 0
@@ -917,12 +1090,110 @@ class ViewportStreamManager:
             }
         return self._generation
 
+    def notify_studio_switched(self, studio_id: str) -> int:
+        """Invalidate all cached frames, picks, and highlights when the bound Studio instance changes."""
+        sid = str(studio_id or "").strip()
+        with self._lock:
+            changed = bool(self._studio_id and sid != self._studio_id) or (not self._studio_id and bool(sid))
+            self._studio_id = sid
+            if changed:
+                return self._bump_generation_locked()
+            return self._generation
+
+    def handle_studio_disconnect(self, reason: str = "disconnected") -> int:
+        """Clear frame/camera/pick authorization immediately on Studio disconnect or loss."""
+        with self._lock:
+            self._last_error = str(reason or "disconnected")[:140]
+            self._studio_id = ""
+            self._last_window_hwnd = None
+            self._last_window_pid = None
+            return self._bump_generation_locked()
+
+    def is_frame_write_authorized(
+        self,
+        frame_id: int | None,
+        *,
+        generation: int | None = None,
+        max_age_sec: float = 5.0,
+        studio_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Strict B2 write-authorization check for a previously observed frame."""
+        if frame_id is None:
+            return {"authorized": False, "reasonCode": "FRAME_REQUIRED", "alignment": "image_only"}
+        try:
+            fid = int(frame_id)
+        except (TypeError, ValueError):
+            return {"authorized": False, "reasonCode": "INVALID_FRAME_ID", "alignment": "image_only"}
+        with self._lock:
+            if studio_id is not None and self._studio_id and str(studio_id).strip() != self._studio_id:
+                return {"authorized": False, "reasonCode": "STUDIO_MISMATCH", "alignment": "image_only"}
+            if self._window_info.get("minimized"):
+                return {"authorized": False, "reasonCode": "STUDIO_MINIMIZED", "alignment": "image_only"}
+            if generation is not None and int(generation) != int(self._generation):
+                return {"authorized": False, "reasonCode": "GENERATION_MISMATCH", "alignment": "image_only"}
+            self._prune_pinned_locked()
+            rec = self._pinned_frames.get(fid) or self._frame_ring.get(fid)
+            if rec is None:
+                return {"authorized": False, "reasonCode": "STALE_FRAME", "alignment": "image_only"}
+            if int(rec["generation"]) != int(self._generation):
+                return {"authorized": False, "reasonCode": "GENERATION_MISMATCH", "alignment": "image_only"}
+            if max_age_sec > 0:
+                captured_wall = float(rec.get("capturedAt") or 0.0)
+                if captured_wall <= 0.0 or (time.time() - captured_wall) > max_age_sec:
+                    return {
+                        "authorized": False,
+                        "reasonCode": "FRAME_EXPIRED",
+                        "alignment": str(rec.get("alignment") or "image_only"),
+                        "frameId": fid,
+                        "generation": rec["generation"],
+                    }
+            alignment = str(rec.get("alignment") or "image_only")
+            if alignment != "camera_aligned":
+                return {
+                    "authorized": False,
+                    "reasonCode": "IMAGE_ONLY_FRAME",
+                    "alignment": alignment,
+                    "frameId": fid,
+                    "generation": rec["generation"],
+                }
+            cam_ok, cam_missing = is_complete_camera(rec.get("camera"))
+            if not cam_ok:
+                return {
+                    "authorized": False,
+                    "reasonCode": "CAMERA_METADATA_MISSING",
+                    "missingFields": cam_missing,
+                    "alignment": "image_only",
+                    "frameId": fid,
+                    "generation": rec["generation"],
+                }
+            if isinstance(self._latest_camera, dict) and cameras_drifted(rec.get("camera"), self._latest_camera):
+                return {
+                    "authorized": False,
+                    "reasonCode": "CAMERA_DRIFTED",
+                    "alignment": alignment,
+                    "frameId": fid,
+                    "generation": rec["generation"],
+                }
+            return {
+                "authorized": True,
+                "reasonCode": "ok",
+                "alignment": alignment,
+                "frameId": fid,
+                "generation": rec["generation"],
+                "frameHash": rec.get("frameHash"),
+            }
+
     def _snapshot_copy(self, rec: dict[str, Any]) -> dict[str, Any]:
         cam = rec.get("camera")
+        cam_measured = rec.get("cameraMeasured")
+        if cam_measured is None:
+            cam_measured = bool(isinstance(cam, dict) and is_complete_camera(cam)[0])
         return {
             "frameId": rec["frameId"],
             "generation": rec["generation"],
             "sourceSequence": rec["sourceSequence"],
+            "renderedFrameSeq": rec.get("renderedFrameSeq", rec["sourceSequence"]),
+            "frameHash": rec.get("frameHash"),
             "jpeg": rec["jpeg"],
             "imageSizePx": list(rec["imageSizePx"]),
             "originalSizePx": list(rec["originalSizePx"]),
@@ -932,7 +1203,8 @@ class ViewportStreamManager:
             "cameraAgeMs": rec.get("cameraAgeMs"),
             "backend": rec["backend"],
             "camera": dict(cam) if isinstance(cam, dict) else None,
-            "alignment": str(rec.get("alignment") or ("camera_aligned" if isinstance(cam, dict) else "image_only")),
+            "cameraMeasured": bool(cam_measured),
+            "alignment": str(rec.get("alignment") or ("camera_aligned" if cam_measured else "image_only")),
         }
 
     def set_camera_snapshot(self, camera: dict[str, Any] | None) -> None:
@@ -1011,7 +1283,7 @@ class ViewportStreamManager:
                 if outer_model_id and outer_model_id != str(rec.get("outerModelId") or ""):
                     return False
                 expected_active_id = _level_id(rec, level)
-                if req_inst_id and expected_active_id and req_inst_id != expected_active_id:
+                if req_inst_id and req_inst_id != expected_active_id:
                     return False
                 if require_active_id:
                     req_active_id = (
@@ -1023,10 +1295,13 @@ class ViewportStreamManager:
                 return True
 
             vrec: dict[str, Any] | None = None
+            pick_rejected_reason: str | None = None
             if pick_id:
                 cand_rec = self._verified_picks.get(pick_id)
                 if cand_rec is not None and _matches_record(cand_rec, require_active_id=False):
                     vrec = cand_rec
+                else:
+                    pick_rejected_reason = "INVALID_OR_STALE_PICK_ID"
             else:
                 matches: list[dict[str, Any]] = []
                 seen_identities: set[tuple[str, str, str, str, str, str]] = set()
@@ -1090,11 +1365,20 @@ class ViewportStreamManager:
         )
         if not same_target:
             self._highlight_version += 1
+        if trust_handles:
+            hl_verified = True
+            pick_rejected_reason = None
+        else:
+            hl_verified = vrec is not None
         stored = {
             "pickId": pick_id,
             "candidateId": new_cand_id,
             "instanceId": active_id,
             "instanceHandle": active_handle,
+            "verified": hl_verified,
+            "handleVerified": bool(hl_verified and active_handle),
+            "writeAuthorized": bool(hl_verified and active_handle),
+            "pickRejectedReason": pick_rejected_reason,
             "name": str(highlight.get("name") or (active_path.split(".")[-1] if active_path else "")),
             "fullName": new_full,
             "className": str(highlight.get("className") or ""),
@@ -1647,6 +1931,7 @@ class ViewportStreamManager:
         dt_ms = (time.perf_counter() - t_start) * 1000.0
 
         captured_wall = time.time()
+        frame_hash = hashlib.sha256(jpg_bytes).hexdigest()
         with self._lock:
             self._last_error = ""
             self._latest_jpeg = jpg_bytes
@@ -1663,6 +1948,7 @@ class ViewportStreamManager:
                 and (now_mono - self._latest_camera_ts) <= 0.35
             )
             cam_snap = dict(self._latest_camera) if cam_fresh else None
+            cam_measured = bool(cam_snap is not None and is_complete_camera(cam_snap)[0])
             cam_age_ms = round(max(0.0, (now_mono - self._latest_camera_ts) * 1000.0), 2) if cam_fresh else None
             cam_wall = (
                 (self._latest_camera_wall_ts if self._latest_camera_wall_ts > 0.0 else max(0.0, captured_wall - max(0.0, now_mono - self._latest_camera_ts)))
@@ -1673,6 +1959,8 @@ class ViewportStreamManager:
                 "frameId": fid,
                 "generation": self._generation,
                 "sourceSequence": fid,
+                "renderedFrameSeq": fid,
+                "frameHash": frame_hash,
                 "jpeg": jpg_bytes,
                 "imageSizePx": [cw_px, ch_px],
                 "originalSizePx": [fw, fh],
@@ -1682,7 +1970,8 @@ class ViewportStreamManager:
                 "cameraAgeMs": cam_age_ms,
                 "backend": self._backend,
                 "camera": cam_snap,
-                "alignment": "camera_aligned" if cam_snap is not None else "image_only",
+                "cameraMeasured": cam_measured,
+                "alignment": "camera_aligned" if cam_measured else "image_only",
             }
             self._frame_ring[fid] = rec
             self._frame_ring_order.append(fid)
@@ -1706,18 +1995,34 @@ class ViewportStreamManager:
                 self._window_info = win
             if not win.get("found"):
                 with self._lock:
+                    if self._last_window_hwnd is not None:
+                        self._bump_generation_locked()
+                    self._last_window_hwnd = None
+                    self._last_window_pid = None
                     self._backend = "waiting_studio"
                     self._measured_fps = 0.0
                 self._stop_event.wait(0.8)
                 continue
             if win.get("minimized"):
                 with self._lock:
+                    if self._last_window_hwnd is not None and self._backend != "studio_minimized":
+                        self._bump_generation_locked()
                     self._backend = "studio_minimized"
                     self._measured_fps = 0.0
                 self._stop_event.wait(0.8)
                 continue
 
             hwnd = int(win["hwnd"])
+            pid = int(win.get("pid") or 0)
+            with self._lock:
+                win_switched = (
+                    (self._last_window_hwnd is not None and self._last_window_hwnd != hwnd)
+                    or (self._last_window_pid is not None and pid and self._last_window_pid != pid)
+                )
+                if win_switched:
+                    self._bump_generation_locked()
+                self._last_window_hwnd = hwnd
+                self._last_window_pid = pid or None
             if os.name == "nt":
                 if not self._run_win_wgc_session(hwnd):
                     self._run_win_printwindow_session(hwnd)
@@ -2229,6 +2534,10 @@ return "OK"
         viewport_rect_px: list[float] | tuple[float, float, float, float] | None = None,
         crop_rect_px: list[float] | tuple[float, float, float, float] | None = None,
         subimage_size_px: list[int] | tuple[int, int] | None = None,
+        content_rect_px: list[float] | tuple[float, float, float, float] | None = None,
+        dpi_scale: float = 1.0,
+        point_in_logical_px: bool = False,
+        max_frame_age_sec: float | None = None,
         _preallocated_ticket: tuple[int, int, int] | None = None,
     ) -> dict[str, Any]:
         """Cast a 3D ray from normalized (u, v) on the live canvas, returning 3-tier hierarchy & 2D boxes (read-only by default)."""
@@ -2248,14 +2557,60 @@ return "OK"
                 if bound is None:
                     return {
                         "ok": False,
+                        "writeAuthorized": False,
                         "errorCode": "STALE_FRAME",
                         "error": f"Frame {frame_id} is unavailable or stream generation changed",
                         "frameId": frame_id,
                         "generation": generation,
                     }
+                if max_frame_age_sec is not None and max_frame_age_sec > 0:
+                    cap_wall = float(bound.get("capturedAt") or 0.0)
+                    if cap_wall <= 0.0 or (time.time() - cap_wall) > max_frame_age_sec:
+                        return {
+                            "ok": False,
+                            "writeAuthorized": False,
+                            "errorCode": "FRAME_EXPIRED",
+                            "error": f"Frame {frame_id} expired beyond {max_frame_age_sec}s",
+                            "frameId": frame_id,
+                            "generation": generation,
+                        }
+                if str(bound.get("alignment") or "image_only") != "camera_aligned":
+                    return {
+                        "ok": False,
+                        "writeAuthorized": False,
+                        "errorCode": "IMAGE_ONLY_FRAME",
+                        "error": f"Frame {frame_id} is image_only and cannot authorize spatial raycast/writes",
+                        "frameId": frame_id,
+                        "generation": generation,
+                        "alignment": str(bound.get("alignment") or "image_only"),
+                    }
+                cam_ok, cam_missing = is_complete_camera(bound.get("camera"))
+                if not cam_ok:
+                    return {
+                        "ok": False,
+                        "writeAuthorized": False,
+                        "errorCode": "CAMERA_METADATA_MISSING",
+                        "missingFields": cam_missing,
+                        "error": f"Frame {frame_id} is missing required camera metadata",
+                        "frameId": frame_id,
+                        "generation": generation,
+                    }
             if subimage_point_px is not None:
                 orig_sz = (bound or {}).get("originalSizePx") or [max(1, self._frame_width), max(1, self._frame_height)]
-                crop_r = crop_rect_px or (bound or {}).get("cropRectPx") or [0, 0, orig_sz[0], orig_sz[1]]
+                bound_crop = (bound or {}).get("cropRectPx")
+                crop_r = crop_rect_px or bound_crop or [0, 0, orig_sz[0], orig_sz[1]]
+                if crop_rect_px is not None and bound_crop is not None and len(bound_crop) == 4 and len(crop_rect_px) == 4:
+                    bx, by, bw, bh = (float(bound_crop[i]) for i in range(4))
+                    cx, cy, cw, ch = (float(crop_rect_px[i]) for i in range(4))
+                    if cx < bx - 1.0 or cy < by - 1.0 or (cx + cw) > (bx + bw + 1.0) or (cy + ch) > (by + bh + 1.0):
+                        return {
+                            "ok": False,
+                            "writeAuthorized": False,
+                            "errorCode": "CROP_CHANGED",
+                            "error": "Requested cropRectPx lies outside the captured frame crop bounds",
+                            "frameId": frame_id,
+                            "generation": generation,
+                        }
                 vp_r = viewport_rect_px or crop_r
                 sub_sz = subimage_size_px or (bound or {}).get("imageSizePx") or [max(1, self._frame_width), max(1, self._frame_height)]
                 mapped = map_subimage_point_to_viewport_uv(
@@ -2264,9 +2619,12 @@ return "OK"
                     viewport_rect_px=vp_r,
                     crop_rect_px=crop_r,
                     subimage_size_px=sub_sz,
+                    content_rect_px=content_rect_px,
+                    dpi_scale=dpi_scale,
+                    point_in_logical_px=point_in_logical_px,
                 )
                 if not mapped.get("ok"):
-                    return mapped
+                    return {**mapped, "writeAuthorized": False}
                 uv_pair = mapped["uv"]
                 u = float(uv_pair[0])
                 v = float(uv_pair[1])
@@ -2439,10 +2797,23 @@ return HttpService:JSONEncode({{
         try:
             res = await self.studio_bridge.execute_luau(luau)
             data = _extract_luau_json(res)
-            if isinstance(data, dict) and isinstance(data.get("camera"), dict):
-                if bound is not None and cameras_drifted(bound.get("camera"), data.get("camera")):
+            if bound is not None and isinstance(data, dict):
+                live_cam = data.get("camera")
+                live_ok, live_missing = is_complete_camera(live_cam)
+                if not live_ok:
                     return {
                         "ok": False,
+                        "writeAuthorized": False,
+                        "errorCode": "CAMERA_METADATA_MISSING",
+                        "missingFields": live_missing,
+                        "error": "Live Studio camera metadata is missing or incomplete",
+                        "frameId": frame_id,
+                        "generation": generation,
+                    }
+                if cameras_drifted(bound.get("camera"), live_cam):
+                    return {
+                        "ok": False,
+                        "writeAuthorized": False,
                         "errorCode": "CAMERA_DRIFTED",
                         "error": "Studio camera moved after the referenced frame was captured",
                         "frameId": frame_id,
@@ -2567,11 +2938,13 @@ return HttpService:JSONEncode({{
                 self.set_hud_banner(f"{banner_prefix}：{focus['name']}")
                 return {
                     "ok": True,
+                    "writeAuthorized": bool(data.get("instanceHandle") or data.get("hitPartHandle")),
                     "pick": data,
                     "trackingBoxes": boxes,
                     "selectionSynced": bool(sync_selection),
                     "frameId": frame_id,
                     "generation": generation,
+                    "frameHash": (bound or {}).get("frameHash"),
                 }
             return {"ok": False, "error": (data or {}).get("error") if isinstance(data, dict) else "未点中 3D 物体"}
         except Exception as exc:
@@ -2616,8 +2989,26 @@ if #wantId > 0 then
 end
 if not found and #wantId == 0 and #wantPath > 0 then
     local cur = game
+    local ambiguousCount = 0
     for seg in string.gmatch(wantPath, "[^%.]+") do
-        cur = cur and cur:FindFirstChild(seg) or nil
+        if seg ~= "game" then
+            if not cur then break end
+            local matches = {{}}
+            for _, ch in ipairs(cur:GetChildren()) do
+                if ch.Name == seg then
+                    table.insert(matches, ch)
+                end
+            end
+            if #matches > 1 then
+                ambiguousCount = #matches
+                cur = nil
+                break
+            end
+            cur = matches[1]
+        end
+    end
+    if ambiguousCount > 1 then
+        return HttpService:JSONEncode({{ok = false, error = "AMBIGUOUS_TARGET", matchCount = ambiguousCount}})
     end
     if cur and cur ~= game then found = cur end
 end
@@ -3555,6 +3946,8 @@ return HttpService:JSONEncode({{
                         await websocket.send_json({"type": "status", **self.status()})
             except Exception:
                 stop_ws.set()
+                with self._frame_cond:
+                    self._frame_cond.notify_all()
 
         recv_task = asyncio.create_task(_recv_loop())
         cam_task = asyncio.create_task(_camera_flush_loop())
@@ -3564,8 +3957,14 @@ return HttpService:JSONEncode({{
 
         def _wait_next_frame(prev_id: int) -> tuple[int, bytes, dict[str, Any]]:
             with self._frame_cond:
-                if (self._frame_id == prev_id or not self._latest_jpeg) and not self._stop_event.is_set():
+                if (
+                    (not self._running or self._frame_id == prev_id or not self._latest_jpeg)
+                    and not self._stop_event.is_set()
+                    and not stop_ws.is_set()
+                ):
                     self._frame_cond.wait(timeout=0.35)
+                if stop_ws.is_set():
+                    return prev_id, b"", {}
                 with self._lock:
                     if not self._running or self._stop_event.is_set() or not self._latest_jpeg:
                         return prev_id, b"", {}
@@ -3578,6 +3977,8 @@ return HttpService:JSONEncode({{
                         "frameId": fid,
                         "generation": rec["generation"],
                         "sourceSequence": rec["sourceSequence"],
+                        "renderedFrameSeq": rec.get("renderedFrameSeq", rec["sourceSequence"]),
+                        "frameHash": rec.get("frameHash"),
                         "imageSizePx": list(rec["imageSizePx"]),
                         "capturedAt": rec["capturedAt"],
                         "cameraCapturedAt": rec.get("cameraCapturedAt"),
