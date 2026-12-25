@@ -7,6 +7,7 @@ from pathlib import Path
 
 from ..telemetry import TurnMetricsAccumulator
 from . import delivery, intake, playtest, scene, tools, transactions
+from .telemetry import TurnTelemetry
 from .contracts import (
     Decision,
     digest,
@@ -655,9 +656,19 @@ async def decide(client, prompt, acc, ctx, agent):
                 ask_kwargs["evidence_ids"] = evidence_ids
         except (TypeError, ValueError):
             pass
+    t_tel_start = time.perf_counter()
     try:
         result = await client.ask(SYSTEM, prompt, tuple(base_images), **ask_kwargs)
     except BaseException as exc:
+        turn_tel_ref = ctx.get("_turnTelemetry")
+        if turn_tel_ref is not None:
+            turn_tel_ref.record_provider(
+                provider=str(getattr(getattr(client, "binding", None), "provider", "") or ""),
+                model=str(getattr(getattr(client, "binding", None), "model", "") or ""),
+                started_at=t_tel_start,
+                ended_at=time.perf_counter(),
+                ok=False,
+            )
         vis_rcpt = getattr(exc, "visual_receipt", None)
         if isinstance(vis_rcpt, dict):
             vstate = str(vis_rcpt.get("visualState") or "image_unavailable")
@@ -744,6 +755,20 @@ async def decide(client, prompt, acc, ctx, agent):
             },
         ),
     )
+    turn_tel_ref = ctx.get("_turnTelemetry")
+    if turn_tel_ref is not None and isinstance(result, dict):
+        usage_raw = result.get("usage") if isinstance(result.get("usage"), dict) else {}
+        turn_tel_ref.record_provider(
+            provider=str(getattr(getattr(client, "binding", None), "provider", "") or ""),
+            model=str(result.get("reported_model") or result.get("resolved_model") or getattr(getattr(client, "binding", None), "model", "") or ""),
+            started_at=t_tel_start,
+            ended_at=time.perf_counter(),
+            prompt_tokens=usage_raw.get("prompt_tokens") if "prompt_tokens" in usage_raw else usage_raw.get("input_tokens"),
+            completion_tokens=usage_raw.get("completion_tokens") if "completion_tokens" in usage_raw else usage_raw.get("output_tokens"),
+            cached_tokens=usage_raw.get("cached_tokens"),
+            invisible_tokens=usage_raw.get("thought_tokens") if "thought_tokens" in usage_raw else usage_raw.get("reasoning_tokens"),
+            ok=True,
+        )
     return result["text"]
 
 
@@ -831,6 +856,8 @@ async def run(agent, req):
     budget_report: dict | None = None
     read_cache: dict = {}
     acc = TurnMetricsAccumulator(**asdict(binding), lane="agent_runtime")
+    turn_tel = TurnTelemetry(turn_id=rid, project_id=pid, enabled=True)
+    ctx["_turnTelemetry"] = turn_tel
     user_msg = {"content": req["user_text"]}
     state, reply = "", ""
 
@@ -1303,9 +1330,21 @@ async def run(agent, req):
                 step_tool_dur = 0.0
             else:
                 tick = time.monotonic()
+                t_tool_start = time.perf_counter()
                 r = await transactions.execute(agent, ctx, d, registry, step)
+                t_tool_end = time.perf_counter()
                 step_tool_dur = time.monotonic() - tick
                 tool_total_sec += step_tool_dur
+                turn_tel.record_tool(
+                    tool=str(d.tool),
+                    effect=str(r.get("effect") or infer_operation_effect(d.tool, d.args)),
+                    started_at=t_tool_start,
+                    ended_at=t_tool_end,
+                    ok=bool(r.get("ok")),
+                    cache_hit=False,
+                )
+                if r.get("ok"):
+                    turn_tel.mark_first_useful()
                 if single_ckey is not None and r.get("ok") is True and r.get("verified") is True:
                     read_cache[single_ckey] = dict(r)
             summary = str(r.get("summary") or r.get("error") or "")[:460]
@@ -1731,6 +1770,7 @@ async def run(agent, req):
         "maxPromptChars": prompt_max_chars,
         "lastBreakdown": last_prompt_breakdown,
     }
+    turn_tel.mark_completed()
     metrics = acc.finalize(duration_sec=round(total_turn_sec, 2))
     metrics.update(
         validResponses=valid,
@@ -1739,6 +1779,7 @@ async def run(agent, req):
         milestones=milestones,
         timingBreakdown=timing_breakdown,
         promptProfile=prompt_profile,
+        turnTelemetry=turn_tel.summary(),
     )
     effective_unresolved_failures = list(unresolved_failures)
     if (

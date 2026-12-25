@@ -228,7 +228,10 @@ class ProjectMemoryStore:
         items: list[dict[str, Any]] = []
         for r in rows:
             rev = str(r["source_revision"] or "").strip()
-            stale = bool(cur_rev and rev and rev != cur_rev)
+            cat = str(r["category"])
+            # User preferences persist across code revisions unless explicitly updated;
+            # code/design/bug/build memories become stale when sourceRevision changes.
+            stale = bool(cat != "preference" and cur_rev and rev and rev != cur_rev)
             items.append(
                 {
                     "memoryId": str(r["memory_id"]),

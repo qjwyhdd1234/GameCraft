@@ -6,6 +6,8 @@ import json
 from pathlib import Path
 import re
 import shutil
+import time
+import uuid
 from typing import Any
 
 PORTABLE_PORT_DTS = """// GameCraft PortablePort v1.0 — shared runtime contract for Web, WeChat Mini-Game, and Douyin Mini-Game.
@@ -357,12 +359,24 @@ def export_minigame_project(
             "compatibility": scan,
         }
 
-    export_dir = root / "exports" / plat
-    if export_dir.exists():
-        shutil.rmtree(export_dir)
-    (export_dir / "src" / "ports").mkdir(parents=True, exist_ok=True)
+    main_js = root / "src" / "main.js"
+    if not main_js.is_file():
+        return {
+            "ok": False,
+            "code": "BUILD_FAILED",
+            "stage": "mini.export",
+            "error": "Missing required portable entry file src/main.js (expected export bootGame(port)).",
+            "compatibility": scan,
+        }
 
-    # Copy core portable logic (everything under src/ excluding src/ports/)
+    exports_root = root / "exports"
+    exports_root.mkdir(parents=True, exist_ok=True)
+    export_id = f"{plat}-{int(time.time())}-{uuid.uuid4().hex[:6]}"
+    staging_dir = exports_root / f".staging-{export_id}"
+    export_dir = exports_root / export_id
+    (staging_dir / "src" / "ports").mkdir(parents=True, exist_ok=True)
+
+    # Copy core portable logic (everything under src/ excluding src/ports/) into staging first
     copied: list[str] = []
     src_dir = root / "src"
     if src_dir.is_dir():
@@ -372,24 +386,24 @@ def export_minigame_project(
             rel = p.relative_to(root).as_posix()
             if rel.startswith("src/ports/") or rel.endswith(".d.ts"):
                 continue
-            dst = export_dir / rel
+            dst = staging_dir / rel
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(p, dst)
             copied.append(rel)
 
     if plat == "mini_wx":
-        (export_dir / "src" / "ports" / "wxPort.js").write_text(WX_PORT_JS, encoding="utf-8")
-        (export_dir / "game.js").write_text(
+        (staging_dir / "src" / "ports" / "wxPort.js").write_text(WX_PORT_JS, encoding="utf-8")
+        (staging_dir / "game.js").write_text(
             'import { createWxPort } from "./src/ports/wxPort.js";\n'
             'import { bootGame } from "./src/main.js";\n'
             "bootGame(createWxPort());\n",
             encoding="utf-8",
         )
-        (export_dir / "game.json").write_text(
+        (staging_dir / "game.json").write_text(
             json.dumps({"deviceOrientation": "landscape", "showStatusBar": False}, indent=2),
             encoding="utf-8",
         )
-        (export_dir / "project.config.json").write_text(
+        (staging_dir / "project.config.json").write_text(
             json.dumps(
                 {
                     "projectname": pid,
@@ -403,18 +417,18 @@ def export_minigame_project(
         )
         copied.extend(["src/ports/wxPort.js", "game.js", "game.json", "project.config.json"])
     else:
-        (export_dir / "src" / "ports" / "ttPort.js").write_text(TT_PORT_JS, encoding="utf-8")
-        (export_dir / "game.js").write_text(
+        (staging_dir / "src" / "ports" / "ttPort.js").write_text(TT_PORT_JS, encoding="utf-8")
+        (staging_dir / "game.js").write_text(
             'import { createTtPort } from "./src/ports/ttPort.js";\n'
             'import { bootGame } from "./src/main.js";\n'
             "bootGame(createTtPort());\n",
             encoding="utf-8",
         )
-        (export_dir / "game.json").write_text(
+        (staging_dir / "game.json").write_text(
             json.dumps({"deviceOrientation": "landscape"}, indent=2),
             encoding="utf-8",
         )
-        (export_dir / "project.config.json").write_text(
+        (staging_dir / "project.config.json").write_text(
             json.dumps(
                 {
                     "projectname": pid,
@@ -427,10 +441,13 @@ def export_minigame_project(
         )
         copied.extend(["src/ports/ttPort.js", "game.js", "game.json", "project.config.json"])
 
+    staging_dir.rename(export_dir)
+
     return {
         "ok": True,
         "projectId": pid,
         "platform": plat,
+        "exportId": export_id,
         "exportDir": str(export_dir),
         "files": sorted(set(copied)),
         "verifiedLevel": "static",

@@ -1495,7 +1495,20 @@ def create_app(
         from .agent.runtime.scene import resolve_studio_binding
         from .agent.runtime.tools import runtime_capabilities_snapshot
 
+        cfg = cfg_store.load()
         proj = cfg_store.get_project(project_id) if project_id else cfg_store.get_project(None)
+        engine_kind = str(
+            (proj or {}).get("engineKind")
+            or (proj or {}).get("engine_kind")
+            or (proj or {}).get("kind")
+            or "roblox"
+        ).strip().lower()
+        if engine_kind not in ("roblox", "web", "mini_wx", "mini_tt"):
+            engine_kind = "roblox"
+        web_enabled = bool(cfg.get("webEnabled") or engine_kind == "web")
+        mini_enabled = bool(cfg.get("miniEnabled") or engine_kind in ("mini_wx", "mini_tt"))
+        mini_export_enabled = bool(cfg.get("miniExportEnabled") or engine_kind in ("mini_wx", "mini_tt"))
+        memory_enabled = bool(cfg.get("memoryEnabled"))
         binding = {
             "studioBound": False,
             "studioId": "",
@@ -1503,13 +1516,13 @@ def create_app(
             "liveCount": 0,
             "reason": "studio_unavailable",
         }
-        if allow_studio:
+        if allow_studio and engine_kind == "roblox":
             try:
                 binding = await resolve_studio_binding(bridge, poll_attempts=1, poll_delay=0.05)
             except Exception:
                 pass
         else:
-            binding["reason"] = "studio_disabled"
+            binding["reason"] = "engine_mismatch" if engine_kind != "roblox" else "studio_disabled"
         ctx = {
             "mode": str(mode or "agent"),
             "previewOnly": bool(preview_only),
@@ -1520,6 +1533,12 @@ def create_app(
             "studioCount": int(binding["studioCount"]),
             "studioReason": str(binding.get("reason") or ""),
             "projectId": str((proj or {}).get("id") or ""),
+            "projectRoot": str((proj or {}).get("root") or ""),
+            "engineKind": engine_kind,
+            "webEnabled": web_enabled,
+            "miniEnabled": mini_enabled,
+            "miniExportEnabled": mini_export_enabled,
+            "memoryEnabled": memory_enabled,
         }
         snap = runtime_capabilities_snapshot(ctx, include_unavailable=True)
         snap["studioBound"] = bool(binding["studioBound"])

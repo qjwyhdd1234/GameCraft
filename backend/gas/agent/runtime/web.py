@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 import uuid
 from typing import Any
@@ -95,6 +96,14 @@ async def invoke(agent: Any, name: str, args: dict[str, Any], ctx: dict[str, Any
                 scope_ref=ScopeRef(projectId=pid, engineKind="web"),
             )
             return _wrap_tx(err_res, mutated=False, summary=err_res["error"])
+        if raw_overwrite and not ctx.get("approval"):
+            err_res = make_error(
+                "APPROVAL_REQUIRED",
+                name,
+                "禁止未经人工确认直接覆盖已有 Web 工程文件；请使用 project.read + project.patch 增量修改已有代码。",
+                scope_ref=ScopeRef(projectId=pid, engineKind="web"),
+            )
+            return _wrap_tx(err_res, mutated=False, summary=err_res["error"])
         res = initialize_web_project(
             root,
             title=str(args.get("title") or "GameCraft Web Project"),
@@ -167,26 +176,33 @@ async def invoke(agent: Any, name: str, args: dict[str, Any], ctx: dict[str, Any
 
     if name == "web.verify":
         artifact_id = str(args.get("artifactId") or "").strip()
+        artifact_digest = ""
+        source_revision = ""
         if artifact_id:
             serve_dir = root / ".gamecraft" / "builds" / artifact_id
             if not serve_dir.is_dir():
                 err_res = make_error("TARGET_UNAVAILABLE", name, f"Build artifact {artifact_id} not found.", scope_ref=ScopeRef(projectId=pid, engineKind="web"))
                 return _wrap_tx(err_res, mutated=False, summary=err_res["error"])
-            intact, _manifest, err_msg = verify_artifact_integrity(serve_dir)
+            intact, manifest, err_msg = verify_artifact_integrity(serve_dir)
             if not intact:
                 err_res = make_error("STALE_REVISION", name, f"构建快照校验失败：{err_msg}", scope_ref=ScopeRef(projectId=pid, engineKind="web"))
                 return _wrap_tx(err_res, mutated=False, summary=err_res["error"])
+            artifact_digest = str(manifest.get("artifactDigest") or "")
+            source_revision = str(manifest.get("sourceRevision") or "")
         else:
-            built = build_web_project(root, project_id=pid)
+            built = await asyncio.to_thread(build_web_project, root, project_id=pid)
             if not built.get("ok"):
                 return _wrap_tx(built, mutated=False, summary=str(built.get("error") or "Web 构建失败"))
             artifact_id = str(built["artifactId"])
+            artifact_digest = str(built.get("artifactDigest") or "")
+            source_revision = str(built.get("sourceRevision") or "")
             serve_dir = Path(built["snapshotDir"])
 
-        # Always spin up an ephemeral isolated HTTP server for AI verification — NEVER touch user preview in _PREVIEW_MGR!
-        ephemeral_url, ephemeral_srv = start_ephemeral_preview(serve_dir)
+        # Always spin up an ephemeral isolated HTTP server and run Edge verification off the main asyncio event loop!
+        ephemeral_url, ephemeral_srv = await asyncio.to_thread(start_ephemeral_preview, serve_dir)
         try:
-            ver = verify_web_preview(
+            ver = await asyncio.to_thread(
+                verify_web_preview,
                 url=ephemeral_url,
                 evidence_dir=root / ".gamecraft" / "evidence",
                 timeout_seconds=float(args.get("timeoutSeconds") or 15.0),
@@ -194,14 +210,18 @@ async def invoke(agent: Any, name: str, args: dict[str, Any], ctx: dict[str, Any
             )
             ev_refs = [ver["screenshotPath"]] if ver.get("screenshotPath") else []
             ver["artifactId"] = artifact_id
+            ver["artifactDigest"] = artifact_digest
+            ver["sourceRevision"] = source_revision
             ver["receipt"] = make_receipt(
                 operation_id=op_id,
                 project_id=pid,
+                source_revision=source_revision,
                 target="web",
                 artifact_id=artifact_id,
+                artifact_digest=artifact_digest,
                 source_saved=True,
                 build_passed=True,
-                verified_level="browser" if ver.get("ok") else "none",
+                verified_level=str(ver.get("verifiedLevel") or ("interaction_verified" if ver.get("ok") else "none")),
                 evidence_refs=ev_refs,
             )
             return _wrap_tx(
@@ -214,11 +234,14 @@ async def invoke(agent: Any, name: str, args: dict[str, Any], ctx: dict[str, Any
                 ),
             )
         finally:
-            try:
-                ephemeral_srv.shutdown()
-                ephemeral_srv.server_close()
-            except Exception:
-                pass
+            def _stop_ephemeral() -> None:
+                try:
+                    ephemeral_srv.shutdown()
+                    ephemeral_srv.server_close()
+                except Exception:
+                    pass
+
+            await asyncio.to_thread(_stop_ephemeral)
 
     if name == "web.export":
         res = export_web_project(root, artifact_id=str(args.get("artifactId") or "").strip(), project_id=pid)

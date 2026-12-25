@@ -4438,8 +4438,8 @@ export default function App() {
             onSaveUpdater={handleSaveUpdater}
             onSaveNetwork={handleSaveNetwork}
             onSaveTheme={handleSaveTheme}
-            onAddProject={async (root, name) => {
-              const updated = await api.addProject(root, name);
+            onAddProject={async (root, name, kind) => {
+              const updated = await api.addProject(root, name, kind || "roblox");
               setConfig(updated);
             }}
             onSwitchProject={async (pid) => {

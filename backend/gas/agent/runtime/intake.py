@@ -188,7 +188,16 @@ def resolve(agent, req):
         engine_kind = "roblox"
     web_enabled = bool(cfg.get("webEnabled") or engine_kind == "web")
     mini_enabled = bool(cfg.get("miniEnabled") or engine_kind in ("mini_wx", "mini_tt"))
+    mini_export_enabled = bool(cfg.get("miniExportEnabled") or engine_kind in ("mini_wx", "mini_tt"))
     memory_enabled = bool(cfg.get("memoryEnabled"))
+    source_revision = ""
+    if engine_kind in ("web", "mini_wx", "mini_tt") and root and root.is_dir():
+        try:
+            from ...engines.web.builder import _compute_source_revision
+
+            source_revision = _compute_source_revision(root)
+        except Exception:
+            source_revision = ""
 
     ctx = dict(
         sessionId=sid,
@@ -196,8 +205,10 @@ def resolve(agent, req):
         root=root,
         projectRoot=str(root),
         engineKind=engine_kind,
+        sourceRevision=source_revision,
         webEnabled=web_enabled,
         miniEnabled=mini_enabled,
+        miniExportEnabled=mini_export_enabled,
         memoryEnabled=memory_enabled,
         requestId=request,
         mode=req.get("mode", "agent"),

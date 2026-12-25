@@ -29,7 +29,9 @@ ERROR_CODES: frozenset[str] = frozenset(
 )
 
 VALID_ENGINE_KINDS: frozenset[str] = frozenset({"roblox", "web", "mini_wx", "mini_tt"})
-VALID_VERIFIED_LEVELS: frozenset[str] = frozenset({"none", "static", "browser", "simulator", "device", "studio"})
+VALID_VERIFIED_LEVELS: frozenset[str] = frozenset(
+    {"none", "static", "render_verified", "interaction_verified", "browser", "simulator", "device", "studio"}
+)
 
 
 @dataclass(frozen=True)

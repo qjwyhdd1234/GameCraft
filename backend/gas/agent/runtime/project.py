@@ -125,7 +125,7 @@ SCHEMAS: dict[str, str] = {
     "project.read_range": "{path, startLine?:1, endLine?:200, maxChars?:16000, cursor?} -> paged lines/chars for large project files (up to 512 KiB)",
     "project.read_many": "{paths: string[] (1..4), startLine?:1, endLine?:200, maxChars?:16000} -> sequential multi-file read within shared JSON budget",
     "project.search": "{query, path?:'.', glob?:'*.luau', regex?:false, caseSensitive?:false, maxResults?:50} -> matches[{path,line,column,preview}]",
-    "project.create": "{path, content} only on explicit user request, new .lua/.luau/.txt in existing directory, max 32 KiB",
+    "project.create": "{path, content} create a new text/code file (Roblox: .lua/.luau/.txt; Web/Mini: .js/.mjs/.ts/.html/.css/.json/.svg/.glsl/.txt/.md), max 32 KiB",
     "project.patch": "{path, baseVersion: read.version, oldText, newText} unique exact replacement, 8 KiB each",
     "project.check": "{path, version?} verify UTF-8, version if given and JSON syntax for .json; no execution",
     "project.undo": "{undoToken} reverse one unchanged create or patch in this project/session",
@@ -451,7 +451,37 @@ def _write(name, args, ctx, pending, stack):
     parts = _parts(path)
     filename = parts[-1]
     suffix = Path(filename).suffix.lower()
-    _require(suffix in ({".lua", ".luau", ".txt"} if create else _TEXT), "Unsupported project file")
+    engine_kind = str(ctx.get("engineKind") or "roblox").strip().lower()
+    if create:
+        if engine_kind in ("web", "mini_wx", "mini_tt"):
+            allowed_create = {
+                ".js",
+                ".mjs",
+                ".cjs",
+                ".ts",
+                ".tsx",
+                ".html",
+                ".css",
+                ".json",
+                ".svg",
+                ".glsl",
+                ".vert",
+                ".frag",
+                ".txt",
+                ".md",
+            }
+            if len(parts) > 1:
+                cur_dir = root
+                for seg in parts[:-1]:
+                    cur_dir = cur_dir / seg
+                    _require(not _is_reparse_or_link(cur_dir), "Symlink directory not allowed")
+                    if not cur_dir.exists():
+                        cur_dir.mkdir(exist_ok=True)
+        else:
+            allowed_create = {".lua", ".luau", ".txt"}
+        _require(suffix in allowed_create, "Unsupported project file")
+    else:
+        _require(suffix in _TEXT, "Unsupported project file")
     directory = _directory(stack, root, parts[:-1], data)
     if not use_posix:
         _win_lock_path(storage, str((directory / filename).resolve(strict=False)), stack)

@@ -87,7 +87,7 @@ interface Props {
   onSaveUpdater?: (patch: Partial<UpdaterConfig>) => Promise<void>;
   onSaveNetwork?: (patch: Partial<NetworkConfig>) => Promise<void>;
   onSaveTheme?: (theme: "system" | "light" | "dark") => Promise<void>;
-  onAddProject: (root: string, name: string) => Promise<void>;
+  onAddProject: (root: string, name: string, kind?: string) => Promise<void>;
   onSwitchProject: (projectId: string) => Promise<void>;
   onClose: () => void;
 }
@@ -474,6 +474,7 @@ export const SettingsModal: React.FC<Props> = ({
 
   const [newProjRoot, setNewProjRoot] = useState("");
   const [newProjName, setNewProjName] = useState("");
+  const [newProjKind, setNewProjKind] = useState<"roblox" | "web" | "mini_wx" | "mini_tt">("roblox");
   const [saving, setSaving] = useState(false);
   const [statusMsg, setStatusMsg] = useState<{ ok: boolean; text: string } | null>(null);
 
@@ -737,7 +738,7 @@ export const SettingsModal: React.FC<Props> = ({
     setSaving(true);
     setStatusMsg(null);
     try {
-      await onAddProject(newProjRoot.trim(), newProjName.trim());
+      await onAddProject(newProjRoot.trim(), newProjName.trim(), newProjKind);
       setNewProjRoot("");
       setNewProjName("");
       setStatusMsg({ ok: true, text: "已导入并切换到新项目" });
@@ -1780,6 +1781,18 @@ export const SettingsModal: React.FC<Props> = ({
                     value={newProjName}
                     onChange={(e) => setNewProjName(e.target.value)}
                   />
+                  <select
+                    className="input"
+                    style={{ flex: 1, minWidth: 120 }}
+                    aria-label="项目平台类型"
+                    value={newProjKind}
+                    onChange={(e) => setNewProjKind(e.target.value as "roblox" | "web" | "mini_wx" | "mini_tt")}
+                  >
+                    <option value="roblox">Roblox Studio</option>
+                    <option value="web">Web 游戏</option>
+                    <option value="mini_wx">微信小游戏</option>
+                    <option value="mini_tt">抖音小游戏</option>
+                  </select>
                   <button className="btn btn-primary" onClick={handleRegisterProject} disabled={saving || !newProjRoot.trim()}>
                     <FolderPlus size={13} /> 导入
                   </button>

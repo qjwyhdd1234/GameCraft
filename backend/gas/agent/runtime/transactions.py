@@ -1,6 +1,7 @@
 """Guarded host execution with write-ahead records, readback and scoped undo."""
 
 import json
+from pathlib import Path
 from . import authz
 from .contracts import digest, infer_operation_effect, infer_operation_target, uid
 from .tools import READS
@@ -258,7 +259,24 @@ async def execute(agent, ctx, decision, registry, step, *, approval=None):
             ctx["approvalId"] = ""
             ctx["approval"] = None
         rid = ctx["runId"]
-        op_fp = digest([tool, args, step]) if tool == "playtest.control" else digest([tool, args])
+        if tool == "playtest.control":
+            op_fp = digest([tool, args, step])
+        elif tool in ("web.build", "web.export", "web.verify", "web.preview", "mini.export", "memory.remember"):
+            rev_token = str(ctx.get("sourceRevision") or "")
+            root_raw = ctx.get("projectRoot") or ctx.get("root")
+            if root_raw:
+                try:
+                    from ...engines.web.builder import _compute_source_revision
+
+                    p_root = Path(root_raw).resolve()
+                    if p_root.is_dir():
+                        rev_token = _compute_source_revision(p_root)
+                        ctx["sourceRevision"] = rev_token
+                except Exception:
+                    pass
+            op_fp = digest([tool, args, rev_token])
+        else:
+            op_fp = digest([tool, args])
         key = journal.reserve(rid, tool, op_fp, step)
         ctx["callId"] = key
         ctx["operationKey"] = key

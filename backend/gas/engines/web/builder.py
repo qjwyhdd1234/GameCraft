@@ -61,7 +61,13 @@ def _is_runtime_asset(rel_path: Path) -> bool:
     name = rel_path.name.lower()
     if name.endswith(".d.ts"):
         return False
-    return rel_path.suffix.lower() in _RUNTIME_EXTS
+    suffix = rel_path.suffix.lower()
+    if suffix == ".json":
+        # Exclude arbitrary unreferenced root JSON files (e.g. personal notes.json)
+        if len(rel_path.parts) == 1:
+            return name in ("manifest.json", "gamecraft.web.json")
+        return rel_path.parts[0].lower() in ("src", "assets", "data", "levels", "config", "public")
+    return suffix in _RUNTIME_EXTS
 
 
 def _sha256_bytes(data: bytes) -> str:
