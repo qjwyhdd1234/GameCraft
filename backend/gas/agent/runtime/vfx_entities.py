@@ -210,6 +210,51 @@ def _mark_undone(ctx: dict[str, Any], token: str) -> None:
         conn.commit()
 
 
+def _find_active_vfx_bindings(
+    ctx: dict[str, Any],
+    *,
+    studio_id: str,
+    target_object_id: str,
+    socket_name: str,
+    vfx_id: str,
+    binding_id: str = "",
+) -> list[tuple[str, dict[str, Any]]]:
+    """Find active (undone=0) host-registered VFX binding records for safe removal."""
+    req_pid = str(ctx.get("projectId") or "")
+    req_sid = str(studio_id or ctx.get("studioId") or "")
+    req_bid = str(binding_id or "").strip()
+    matches: list[tuple[str, dict[str, Any]]] = []
+    with closing(_connect(ctx)) as conn:
+        rows = conn.execute(
+            """
+            SELECT token, studio_id, payload_json
+            FROM undo_records
+            WHERE kind = 'vfx' AND undone = 0 AND project_id = ?
+            ORDER BY created_at DESC
+            """,
+            (req_pid,),
+        ).fetchall()
+    for row in rows:
+        row_sid = str(row["studio_id"] or "")
+        if req_sid and row_sid and row_sid != req_sid:
+            continue
+        try:
+            payload = json.loads(row["payload_json"])
+        except (ValueError, TypeError):
+            continue
+        if not isinstance(payload, dict):
+            continue
+        if (
+            str(payload.get("targetObjectId") or "") == target_object_id
+            and str(payload.get("socketName") or "") == socket_name
+            and str(payload.get("vfxId") or "") == vfx_id
+        ):
+            if req_bid and str(payload.get("bindingId") or "").strip() != req_bid:
+                continue
+            matches.append((str(row["token"]), payload))
+    return matches
+
+
 def _check_studio_edit(agent: Any, ctx: dict[str, Any], *, is_write: bool) -> tuple[Any, str, dict[str, Any] | None]:
     if is_write and (ctx.get("mode", "agent") != "agent" or ctx.get("previewOnly") is True):
         return None, "", _reject(
@@ -814,7 +859,7 @@ async def _handle_vfx_trigger(agent: Any, args: dict[str, Any], ctx: dict[str, A
 
 
 async def _handle_vfx_remove(agent: Any, args: dict[str, Any], ctx: dict[str, Any], *, is_undo: bool = False) -> dict[str, Any]:
-    allowed = {"undoToken"} if is_undo else {"undoToken", "targetObjectId", "socketName", "vfxId", "removeEmptyCreatedAttachment"}
+    allowed = {"undoToken"} if is_undo else {"undoToken", "targetObjectId", "socketName", "vfxId", "bindingId", "removeEmptyCreatedAttachment"}
     unknown = sorted(set(args) - allowed)
     if unknown:
         return _reject(f"{'vfx.undo' if is_undo else 'vfx.remove'} 包含未知参数：{', '.join(unknown)}。", effect="undo" if is_undo else "delete")
@@ -823,6 +868,7 @@ async def _handle_vfx_remove(agent: Any, args: dict[str, Any], ctx: dict[str, An
         return err
 
     undo_token = str(args.get("undoToken") or "").strip()
+    resolved_undo_token = undo_token
     record: dict[str, Any] | None = None
     binding_id = ""
     expected_layer_ids: list[str] | None = None
@@ -848,10 +894,47 @@ async def _handle_vfx_remove(agent: Any, args: dict[str, Any], ctx: dict[str, An
         target_oid = str(args.get("targetObjectId") or "").strip()
         socket_name = str(args.get("socketName") or "Socket_VFX").strip() or "Socket_VFX"
         vfx_id = str(args.get("vfxId") or "").strip()
-        # Without a valid binding undo record, NEVER delete an existing Attachment.
-        remove_empty_att = False
+        req_binding_id = str(args.get("bindingId") or "").strip()
         if not target_oid or not vfx_id:
             return _reject("vfx.remove 必须提供 undoToken 或同时提供 targetObjectId 与 vfxId。", effect="delete")
+        early_boundary_err = _check_commit_boundary(ctx, target=target_oid, effect="delete")
+        if early_boundary_err:
+            return early_boundary_err
+        matches = _find_active_vfx_bindings(
+            ctx,
+            studio_id=studio_id,
+            target_object_id=target_oid,
+            socket_name=socket_name,
+            vfx_id=vfx_id,
+            binding_id=req_binding_id,
+        )
+        if not matches:
+            return _reject(
+                "未找到当前宿主登记的有效特效挂载记录，已保护现场并拒绝删除。",
+                code="vfx_binding_record_not_found",
+                status="rejected",
+                effect="delete",
+                target=target_oid,
+            )
+        if len(matches) > 1:
+            return _reject(
+                "当前目标存在多条未撤销的同类特效挂载记录，请指定 bindingId 或使用对应撤销操作，已拒绝模糊删除。",
+                code="ambiguous_vfx_binding",
+                status="rejected",
+                effect="delete",
+                target=target_oid,
+                data={"candidateBindingIds": [str(m[1].get("bindingId") or "") for m in matches]},
+            )
+        resolved_undo_token, record = matches[0]
+        binding_id = str(record.get("bindingId") or "").strip()
+        if not binding_id:
+            return _reject("挂载记录缺少独立 bindingId 归属，已保护现场并拒绝删除。", code="missing_binding_id", effect="delete", target=target_oid)
+        if isinstance(record.get("layerIds"), list):
+            expected_layer_ids = [str(x) for x in record["layerIds"]]
+        if isinstance(record.get("nodeSnapshots"), list):
+            expected_nodes = [dict(x) for x in record["nodeSnapshots"] if isinstance(x, dict)]
+        # Never delete a pre-existing user socket; only allow removing an empty attachment created by this binding.
+        remove_empty_att = bool(args.get("removeEmptyCreatedAttachment", False)) and bool(record.get("createdAttachment", False))
 
     guard = await validate_studio_target_refs(
         [target_oid],
@@ -893,8 +976,8 @@ async def _handle_vfx_remove(agent: Any, args: dict[str, Any], ctx: dict[str, An
         )
     if int(parsed.get("remainingOwnedNodes", 0)) != 0 or parsed.get("hostPreserved") is False:
         return _reject("清理回读未通过：仍有残留节点或宿主状态异常。", code="remove_readback_mismatch", effect="undo" if is_undo else "delete", target=target_oid, status="unknown", mutated=True, data=parsed)
-    if undo_token:
-        _mark_undone(ctx, undo_token)
+    if resolved_undo_token:
+        _mark_undone(ctx, resolved_undo_token)
 
     return {
         "ok": True,

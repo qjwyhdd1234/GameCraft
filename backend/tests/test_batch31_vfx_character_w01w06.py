@@ -802,7 +802,7 @@ class TestBatch31VfxEntitiesW01W06(unittest.IsolatedAsyncioTestCase):
         agent = _FakeAgent(bridge)
         ctx = self._ctx()
 
-        # 1. Pre-existing empty user socket must NEVER be deleted by vfx.remove(removeEmptyCreatedAttachment=True)
+        # 1. Pre-existing empty user socket with no host binding record is rejected (0 writes) and NEVER deleted
         bridge.objects["prop_lamp"]["sockets"]["Socket_User"] = []
         rm_user = await vfx_entities.invoke(agent, "vfx.remove", {
             "targetObjectId": "prop_lamp",
@@ -810,8 +810,8 @@ class TestBatch31VfxEntitiesW01W06(unittest.IsolatedAsyncioTestCase):
             "vfxId": "vfx_flame_1",
             "removeEmptyCreatedAttachment": True,
         }, ctx)
-        self.assertTrue(rm_user["ok"])
-        self.assertFalse(rm_user["data"]["removedAttachment"])
+        self.assertFalse(rm_user["ok"])
+        self.assertEqual(rm_user["code"], "vfx_binding_record_not_found")
         self.assertIn("Socket_User", bridge.objects["prop_lamp"]["sockets"])
 
         # 2. First attach succeeds with unique bindingId; second same-vfxId attach is REJECTED (no implicit overwrite)
