@@ -271,10 +271,41 @@ class _MapFakeBridge:
             }
 
         if "local Lighting = game:GetService(\"Lighting\")" in luau:
+            if "Lighting:FindFirstChildOfClass(\"Atmosphere\")" in luau and "Lighting.ClockTime =" not in luau:
+                return {
+                    "ok": True,
+                    "atmosphere": copy.deepcopy(getattr(self, "lighting_state", {
+                        "clockTime": 14.0,
+                        "brightness": 2.0,
+                        "ambient": [110, 125, 145],
+                        "outdoorAmbient": [135, 150, 170],
+                        "exposureCompensation": 0.0,
+                        "globalShadows": True,
+                        "fogDensity": 0.25,
+                        "fogColor": [196, 218, 240],
+                    })),
+                }
             self.last_atmosphere_luau = luau
             if self.fail_atmosphere:
                 return {"ok": False, "error": "lighting_write_failed"}
             self.write_count += 1
+            cur_l = dict(getattr(self, "lighting_state", {
+                "clockTime": 14.0,
+                "brightness": 2.0,
+                "ambient": [110, 125, 145],
+                "outdoorAmbient": [135, 150, 170],
+                "exposureCompensation": 0.0,
+                "globalShadows": True,
+                "fogDensity": 0.25,
+                "fogColor": [196, 218, 240],
+            }))
+            mc = re.search(r"Lighting\.ClockTime\s*=\s*([0-9.+-]+)", luau)
+            mb = re.search(r"Lighting\.Brightness\s*=\s*([0-9.+-]+)", luau)
+            if mc:
+                cur_l["clockTime"] = float(mc.group(1))
+            if mb:
+                cur_l["brightness"] = float(mb.group(1))
+            self.lighting_state = cur_l
             return {"ok": True}
 
         if "Terrain:ReadVoxels" in luau and "beforeSnap" not in luau:
@@ -891,6 +922,111 @@ class Batch31MapSceneTests(unittest.IsolatedAsyncioTestCase):
                         )
                 self.assertIn(expect, str(cm.exception), bad_label)
                 self.assertEqual(active_draft, orig)
+
+    async def test_p0_01_02_undo_guards_strict_force_project_and_atmosphere_chain_tip(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            me = MapEditorEngine(Path(td))
+            bridge = _MapFakeBridge()
+
+            # Create batch in proj_a
+            pre = await scatter_request(
+                me,
+                {"projectId": "proj_a", "region": [10, -20, 40, 20], "assetIds": ["camp_pine_tree"], "maxItems": 3, "density": 0.03, "minSpacing": 6.0, "seed": 7},
+                apply=False,
+                bridge=bridge,
+            )
+            applied = await scatter_request(
+                me,
+                {"planId": pre["planId"], "projectId": "proj_a", "previewDigest": pre["previewDigest"]},
+                apply=True,
+                bridge=bridge,
+            )
+            self.assertTrue(applied["ok"], applied)
+            bid = applied["batchId"]
+            oid0, oid1, oid2 = [o["objectId"] for o in applied["objects"]]
+
+            # Strict bool force rejects string "false" / int 1 with zero writes
+            bridge.objects[oid0]["pos"] = [88.0, 0.0, 88.0]
+            w_before = bridge.write_count
+            for bad_force in ("false", "true", 1, 0, None):
+                r_bad = await me.undo_batch_item(bridge, oid0, batch_id=bid, force=bad_force, project_id="proj_a")  # type: ignore[arg-type]
+                self.assertFalse(r_bad["ok"], f"bad_force={bad_force!r}")
+                self.assertEqual(r_bad["status"], "invalid_force_type")
+            self.assertEqual(bridge.write_count, w_before)
+            self.assertIn(oid0, bridge.objects)
+
+            # Wrong project refuses undo with zero writes
+            r_proj = await me.undo_batch_item(bridge, oid1, batch_id=bid, project_id="proj_other")
+            self.assertFalse(r_proj["ok"])
+            self.assertEqual(r_proj["status"], "wrong_project")
+            self.assertEqual(bridge.write_count, w_before)
+            self.assertIn(oid1, bridge.objects)
+
+            # Commit boundary abort after readback prevents delete
+            r_cb = await me.undo_batch_item(
+                bridge,
+                oid1,
+                batch_id=bid,
+                project_id="proj_a",
+                check_commit_boundary=lambda: {"ok": False, "status": "cancelled", "error": "context switched"},
+            )
+            self.assertFalse(r_cb["ok"])
+            self.assertEqual(r_cb["status"], "cancelled")
+            self.assertEqual(bridge.write_count, w_before)
+            self.assertIn(oid1, bridge.objects)
+
+            # Valid project + untouched item + passing boundary succeeds
+            r_ok = await me.undo_batch_item(
+                bridge,
+                oid1,
+                batch_id=bid,
+                project_id="proj_a",
+                check_commit_boundary=lambda: None,
+            )
+            self.assertTrue(r_ok["ok"], r_ok)
+            self.assertNotIn(oid1, bridge.objects)
+            self.assertIn(oid0, bridge.objects)
+            self.assertIn(oid2, bridge.objects)
+
+            # Atmosphere P0-02: chain-tip only, wrong_project, manual conflict, commit boundary
+            a_day = await me.apply_atmosphere_preset(bridge, "outdoor_daylight", project_id="proj_a")
+            a_night = await me.apply_atmosphere_preset(bridge, "rainy_night", project_id="proj_a")
+            a_gold = await me.apply_atmosphere_preset(bridge, "golden_hour", project_id="proj_a")
+            self.assertTrue(a_day["ok"] and a_night["ok"] and a_gold["ok"])
+
+            w_atmo = bridge.write_count
+            r_stale = await me.undo_atmosphere_op(bridge, a_night["opId"], project_id="proj_a")
+            self.assertFalse(r_stale["ok"])
+            self.assertEqual(r_stale["status"], "stale_atmosphere_op")
+            self.assertEqual(bridge.write_count, w_atmo)
+
+            r_atmo_proj = await me.undo_atmosphere_op(bridge, a_gold["opId"], project_id="proj_other")
+            self.assertFalse(r_atmo_proj["ok"])
+            self.assertEqual(r_atmo_proj["status"], "wrong_project")
+            self.assertEqual(bridge.write_count, w_atmo)
+
+            # Manual Lighting edit blocks undo
+            bridge.lighting_state["brightness"] = 7.5
+            r_atmo_conflict = await me.undo_atmosphere_op(bridge, a_gold["opId"], project_id="proj_a")
+            self.assertFalse(r_atmo_conflict["ok"])
+            self.assertEqual(r_atmo_conflict["status"], "conflict")
+            self.assertEqual(bridge.write_count, w_atmo)
+
+            # Restore expected brightness, then commit boundary blocks write
+            bridge.lighting_state["brightness"] = 2.1
+            r_atmo_cb = await me.undo_atmosphere_op(
+                bridge,
+                a_gold["opId"],
+                project_id="proj_a",
+                check_commit_boundary=lambda: False,
+            )
+            self.assertFalse(r_atmo_cb["ok"])
+            self.assertEqual(bridge.write_count, w_atmo)
+
+            # Undo chain tip succeeds -> restores rainy_night
+            r_atmo_ok = await me.undo_atmosphere_op(bridge, a_gold["opId"], project_id="proj_a")
+            self.assertTrue(r_atmo_ok["ok"], r_atmo_ok)
+            self.assertEqual(r_atmo_ok["restoredAtmosphere"]["clockTime"], 22.5)
 
 
 if __name__ == "__main__":

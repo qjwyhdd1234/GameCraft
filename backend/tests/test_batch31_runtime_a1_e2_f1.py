@@ -478,31 +478,52 @@ class Batch31RuntimeA1E2F1Tests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ctx.get("providerReceivedImages", []), [])
 
     async def test_b3_01_delivery_attaches_visual_comparison_receipt(self) -> None:
-        from gas.agent.runtime import delivery
+        from PIL import Image
+        import io
+        from gas.agent.runtime import delivery, evidence
         from gas.agent.telemetry import TurnMetricsAccumulator
 
+        def _png_bytes(color):
+            buf = io.BytesIO()
+            Image.new("RGB", (16, 16), color).save(buf, format="PNG")
+            return buf.getvalue()
+
+        self.agent.journal.accept(
+            self.sid_a, self.pid_a, "rq_b3_cmp", "h_b3", {"studio": {}, "projectBinding": "b", "worker": False}
+        )
+        with self.agent.journal.connect() as c:
+            row = c.execute(
+                "SELECT run FROM agent_runs WHERE session=? AND request=?", (self.sid_a, "rq_b3_cmp")
+            ).fetchone()
+            rid = row["run"]
+        cam = {"position": [0.0, 10.0, 20.0], "lookVector": [0.0, -0.4, -0.9], "fov": 70.0, "viewportSize": [640, 360]}
+        ev_before = evidence.save_screenshot_evidence(
+            self.data, self.pid_a, self.sid_a, rid, _png_bytes((20, 40, 80)),
+            studio_id="st1", scene_identity_key="sc1", generation=1, frame_id=10, source_sequence=10,
+            camera=cam, captured_at=1700000001.0,
+        )
+        ev_after = evidence.save_screenshot_evidence(
+            self.data, self.pid_a, self.sid_a, rid, _png_bytes((40, 80, 120)),
+            studio_id="st1", scene_identity_key="sc1", generation=1, frame_id=11, source_sequence=11,
+            camera=cam, captured_at=1700000002.0,
+        )
         ctx = {
-            "runId": "run_b3_cmp",
+            "runId": rid,
             "sessionId": self.sid_a,
             "projectId": self.pid_a,
             "operationId": "op_b3_cmp",
             "mode": "agent",
             "worker": False,
-            "lastVisualComparison": {
-                "beforeEvidenceId": "ev_before",
-                "afterEvidenceId": "ev_after",
-                "beforeImageUrl": "data:image/png;base64,iVBORw0KGgo=",
-                "afterImageUrl": "data:image/png;base64,iVBORw0KGgo=",
-                "comparable": True,
-                "validAsVisualProof": True,
-                "comparabilityReason": "same_camera_and_generation",
-                "diffScore": 0.42,
-            },
+            "dataDir": self.data,
         }
-        self.agent.journal.accept(self.sid_a, self.pid_a, "rq_b3_cmp", "h_b3", {"studio": {}, "projectBinding": "b", "worker": False})
-        with self.agent.journal.connect() as c:
-            row = c.execute("SELECT run FROM agent_runs WHERE session=? AND request=?", (self.sid_a, "rq_b3_cmp")).fetchone()
-            ctx["runId"] = row["run"]
+        cmp_res = await evidence.invoke(
+            self.agent,
+            "evidence.compare",
+            {"beforeEvidenceId": ev_before["evidenceId"], "afterEvidenceId": ev_after["evidenceId"]},
+            ctx,
+        )
+        self.assertTrue(cmp_res["ok"] and cmp_res["data"]["comparable"], cmp_res)
+        ctx["lastVisualComparison"] = dict(cmp_res["data"])
         acc = TurnMetricsAccumulator(provider="openai_compat", model="gpt-test", effort="high", lane="agent_runtime")
         res = delivery.finish(
             self.agent,
@@ -514,53 +535,142 @@ class Batch31RuntimeA1E2F1Tests(unittest.IsolatedAsyncioTestCase):
             {"content": "compare"},
             exit_kind="finish",
         )
-        vc = res["operationReceipt"].get("visualComparison")
+        op = res["operationReceipt"]
+        vc = op.get("visualComparison")
         self.assertIsInstance(vc, dict)
         self.assertTrue(vc["comparable"])
         self.assertEqual(vc["operationId"], "op_b3_cmp")
-        self.assertEqual(res["operationReceipt"]["beforeImageUrl"], "data:image/png;base64,iVBORw0KGgo=")
-        self.assertEqual(res["operationReceipt"]["afterImageUrl"], "data:image/png;base64,iVBORw0KGgo=")
+        self.assertTrue(op.get("beforeImageUrl") and op.get("afterImageUrl"), op)
+        self.assertIn(ev_before["evidenceId"], op["beforeImageUrl"])
+        self.assertIn(ev_after["evidenceId"], op["afterImageUrl"])
+        self.assertIn("op_b3_cmp", op["beforeImageUrl"])
 
-    async def test_c2_c3_operation_undo_map_item_and_atmosphere_routing(self) -> None:
-        fake_engine = MagicMock()
-        fake_engine.undo_batch_item = AsyncMock(return_value={"ok": True, "undoDomain": "objects", "objectId": "obj_1", "status": "undone"})
-        fake_engine.undo_atmosphere_op = AsyncMock(return_value={"ok": True, "undoDomain": "atmosphere", "opId": "atmo_1", "status": "undone"})
+    async def test_c2_c3_operation_undo_map_item_and_atmosphere_real_factory(self) -> None:
+        import sys as _sys
+        from types import SimpleNamespace
+        from gas.agent.creator_workbench_tools import workbench_service
+        from gas.engines.map_editor import MapEditorEngine, scatter_request
+
+        tests_dir = str(Path(__file__).resolve().parent)
+        if tests_dir not in _sys.path:
+            _sys.path.insert(0, tests_dir)
+        from test_batch31_map_scene_c1c3 import _MapFakeBridge
+
+        bridge = _MapFakeBridge()
+        real_agent = SimpleNamespace(
+            journal=self.agent.journal,
+            write_lock=self.agent.write_lock,
+            studio_bridge=bridge,
+        )
+        me = workbench_service(MapEditorEngine, self.data)
+        pre = await scatter_request(
+            me,
+            {
+                "projectId": self.pid_a,
+                "region": [10, -20, 40, 20],
+                "assetIds": ["camp_pine_tree"],
+                "maxItems": 3,
+                "density": 0.03,
+                "minSpacing": 6,
+                "seed": 7,
+            },
+            apply=False,
+            bridge=bridge,
+        )
+        self.assertTrue(pre["ok"], pre)
+        applied = await scatter_request(
+            me,
+            {"projectId": self.pid_a, "planId": pre["planId"], "previewDigest": pre["previewDigest"]},
+            apply=True,
+            bridge=bridge,
+        )
+        self.assertTrue(applied["ok"], applied)
+        bid = applied["batchId"]
+        ids = [obj["objectId"] for obj in applied["objects"]]
+        self.assertGreaterEqual(len(ids), 2)
+
+        # Real registry + real transactions.execute + real workbench_service (no mock factory).
+        self.agent.journal.accept(
+            self.sid_a, self.pid_a, "rq_map_undo_real", "h_mu", {"studio": {}, "projectBinding": "b", "worker": False}
+        )
+        with self.agent.journal.connect() as c:
+            rid = c.execute(
+                "SELECT run FROM agent_runs WHERE session=? AND request=?", (self.sid_a, "rq_map_undo_real")
+            ).fetchone()["run"]
         ctx = {
             "sessionId": self.sid_a,
             "projectId": self.pid_a,
+            "runId": rid,
             "dataDir": self.data,
-            "studioId": "st_1",
+            "studioId": bridge.studio_id,
+            "mode": "agent",
             "allowStudio": True,
+            "studioMode": "Edit",
+            "studioEditBound": True,
             "context_ok": lambda: True,
         }
-        with patch("gas.agent.creator_workbench_tools.workbench_service", return_value=fake_engine):
-            r_item = await operations.invoke(
-                self.agent,
-                "operation.undo",
-                {"scope": "map_item", "itemObjectId": "obj_1", "batchId": "b_1"},
-                ctx,
-            )
-            self.assertTrue(r_item["ok"])
-            fake_engine.undo_batch_item.assert_awaited_once_with(self.agent.studio_bridge, "obj_1", batch_id="b_1")
+        reg = tools.registry(ctx)
+        dec_item = SimpleNamespace(
+            tool="operation.undo",
+            args={"scope": "map_item", "batchId": bid, "itemObjectId": ids[0]},
+            kind="call",
+        )
+        r_item = await transactions.execute(real_agent, ctx, dec_item, reg, 1)
+        self.assertTrue(r_item["ok"], r_item)
+        self.assertNotIn(ids[0], bridge.objects)
+        self.assertIn(ids[1], bridge.objects)
 
-            r_atmo = await operations.invoke(
-                self.agent,
-                "operation.undo",
-                {"scope": "atmosphere", "atmosphereOpId": "atmo_1"},
-                ctx,
-            )
-            self.assertTrue(r_atmo["ok"])
-            fake_engine.undo_atmosphere_op.assert_awaited_once_with(self.agent.studio_bridge, op_id="atmo_1")
+        # Cross-project rejection (no deletion).
+        dec_cross = SimpleNamespace(
+            tool="operation.undo",
+            args={"scope": "map_item", "batchId": bid, "itemObjectId": ids[1]},
+            kind="call",
+        )
+        r_cross = await transactions.execute(real_agent, {**ctx, "projectId": "other_proj"}, dec_cross, reg, 2)
+        self.assertFalse(r_cross["ok"], r_cross)
+        self.assertIn(ids[1], bridge.objects)
 
-        # Offline Studio rejects map_item cleanly without calling engine.
+        # Atmosphere: apply two presets, reject stale opId, undo top opId via real factory.
+        atmo_1 = await me.apply_atmosphere_preset(bridge, "outdoor_daylight", project_id=self.pid_a)
+        atmo_2 = await me.apply_atmosphere_preset(bridge, "rainy_night", project_id=self.pid_a)
+        self.assertTrue(atmo_1["ok"] and atmo_2["ok"])
+
+        dec_atmo_old = SimpleNamespace(
+            tool="operation.undo",
+            args={"scope": "atmosphere", "atmosphereOpId": atmo_1["opId"]},
+            kind="call",
+        )
+        r_atmo_old = await transactions.execute(real_agent, ctx, dec_atmo_old, reg, 3)
+        self.assertFalse(r_atmo_old["ok"], r_atmo_old)
+        self.assertEqual(r_atmo_old.get("code"), "stale_atmosphere_op", r_atmo_old)
+
+        dec_atmo_top = SimpleNamespace(
+            tool="operation.undo",
+            args={"scope": "atmosphere", "atmosphereOpId": atmo_2["opId"]},
+            kind="call",
+        )
+        r_atmo_top = await transactions.execute(real_agent, ctx, dec_atmo_top, reg, 4)
+        self.assertTrue(r_atmo_top["ok"], r_atmo_top)
+
+        # Offline Studio rejects map_item cleanly.
         r_off = await operations.invoke(
-            self.agent,
+            real_agent,
             "operation.undo",
-            {"scope": "map_item", "itemObjectId": "obj_1"},
+            {"scope": "map_item", "itemObjectId": ids[1]},
             {**ctx, "studioId": ""},
         )
         self.assertFalse(r_off["ok"])
         self.assertEqual(r_off["code"], "studio_unavailable")
+
+        # Invalid context_ok blocks map_item undo before delete.
+        r_ctx_bad = await operations.invoke(
+            real_agent,
+            "operation.undo",
+            {"scope": "map_item", "batchId": bid, "itemObjectId": ids[1]},
+            {**ctx, "context_ok": lambda: False},
+        )
+        self.assertFalse(r_ctx_bad["ok"])
+        self.assertIn(ids[1], bridge.objects)
 
 
 if __name__ == "__main__":

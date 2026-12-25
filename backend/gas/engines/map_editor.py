@@ -1829,6 +1829,7 @@ class MapEditorEngine:
         batch = {
             "batchId": f"maptx_{uuid.uuid4().hex[:10]}",
             "studioId": sid,
+            "projectId": str((meta or {}).get("projectId") or "").strip(),
             "kind": kind,
             "label": label,
             "status": "committed",
@@ -3286,33 +3287,116 @@ def _map_engine_validate_spatial_layout(
     }
 
 
+def build_read_atmosphere_luau() -> str:
+    """Read current Roblox Studio Lighting + Atmosphere properties for snapshot & conflict checks."""
+    return (
+        'local HttpService = game:GetService("HttpService")\n'
+        'local Lighting = game:GetService("Lighting")\n'
+        'local function rgb(c) return {math.floor(c.R*255+0.5), math.floor(c.G*255+0.5), math.floor(c.B*255+0.5)} end\n'
+        'local atmo = Lighting:FindFirstChildOfClass("Atmosphere")\n'
+        'return "@@GAS_JSON@@" .. HttpService:JSONEncode({\n'
+        '  ok = true,\n'
+        '  atmosphere = {\n'
+        '    clockTime = Lighting.ClockTime,\n'
+        '    brightness = Lighting.Brightness,\n'
+        '    ambient = rgb(Lighting.Ambient),\n'
+        '    outdoorAmbient = rgb(Lighting.OutdoorAmbient),\n'
+        '    exposureCompensation = Lighting.ExposureCompensation,\n'
+        '    globalShadows = Lighting.GlobalShadows == true,\n'
+        '    fogDensity = atmo and atmo.Density or 0,\n'
+        '    fogColor = atmo and rgb(atmo.Color) or {196, 218, 240},\n'
+        '  }\n'
+        '}) .. "@@END_GAS_JSON@@"\n'
+    )
+
+
+def _atmosphere_fields_match(expected: dict[str, Any], actual: dict[str, Any]) -> list[str]:
+    """Compare Lighting/Atmosphere numeric, bool, and RGB fields; return list of drifted field names."""
+    drifted: list[str] = []
+    for k in ("clockTime", "brightness", "exposureCompensation", "fogDensity"):
+        if k in expected and k in actual:
+            try:
+                if abs(float(expected[k]) - float(actual[k])) > 0.02:
+                    drifted.append(k)
+            except (TypeError, ValueError):
+                drifted.append(k)
+    if "globalShadows" in expected and "globalShadows" in actual:
+        if bool(expected["globalShadows"]) != bool(actual["globalShadows"]):
+            drifted.append("globalShadows")
+    for k in ("ambient", "outdoorAmbient", "fogColor"):
+        ev, av = expected.get(k), actual.get(k)
+        if isinstance(ev, (list, tuple)) and isinstance(av, (list, tuple)) and len(ev) == 3 and len(av) == 3:
+            try:
+                if any(abs(int(round(float(ev[i]))) - int(round(float(av[i])))) > 2 for i in range(3)):
+                    drifted.append(k)
+            except (TypeError, ValueError):
+                drifted.append(k)
+    return drifted
+
+
+def _invoke_commit_boundary(check_commit_boundary: Any) -> dict[str, Any] | None:
+    if not callable(check_commit_boundary):
+        return None
+    res = check_commit_boundary()
+    if isinstance(res, dict):
+        return res
+    if res is False:
+        return {"ok": False, "status": "context_changed", "error": "工程、会话或指令已改变，已阻止写入。"}
+    return None
+
+
+def _batch_project_id(batch: dict[str, Any]) -> str:
+    return str(batch.get("projectId") or (batch.get("meta") or {}).get("projectId") or "").strip()
+
+
 async def _map_engine_apply_atmosphere_preset(
     self: MapEditorEngine,
     bridge: Any,
     preset_id: str,
     *,
     overrides: dict[str, Any] | None = None,
+    project_id: str = "",
 ) -> dict[str, Any]:
     base = dict(ATMOSPHERE_PRESETS.get(preset_id) or ATMOSPHERE_PRESETS["outdoor_daylight"])
     if overrides:
         for k, v in overrides.items():
             if v is not None:
                 base[k] = v
+    pid = str(project_id or "").strip()
     self._state = self._load()
     prev_atmo = json.loads(json.dumps(self._state["activeAtmosphere"])) if isinstance(self._state.get("activeAtmosphere"), dict) else None
+    after_snapshot = json.loads(json.dumps(base))
     luau = build_apply_atmosphere_luau(base)
     studio_applied = False
     sid = ""
     if bridge is not None:
         sid, _err = await self._require_studio(bridge, "")
         if sid:
+            # Capture live Lighting snapshot before writing when supported by bridge.
+            try:
+                live_pre = await bridge.execute_luau(build_read_atmosphere_luau(), studio_id=sid, timeout=8.0)
+                if isinstance(live_pre, dict) and live_pre.get("ok") is True and isinstance(live_pre.get("atmosphere"), dict):
+                    merged_pre = dict(prev_atmo) if isinstance(prev_atmo, dict) else {}
+                    merged_pre.update(live_pre["atmosphere"])
+                    prev_atmo = merged_pre
+            except Exception:
+                pass
             res = await bridge.execute_luau(luau, studio_id=sid, timeout=12.0)
             studio_applied = bool(isinstance(res, dict) and res.get("ok") is True)
+            if studio_applied:
+                try:
+                    live_post = await bridge.execute_luau(build_read_atmosphere_luau(), studio_id=sid, timeout=8.0)
+                    if isinstance(live_post, dict) and live_post.get("ok") is True and isinstance(live_post.get("atmosphere"), dict):
+                        after_snapshot = dict(live_post["atmosphere"])
+                except Exception:
+                    pass
     op_rec = {
         "opId": f"atmo_{uuid.uuid4().hex[:8]}",
+        "projectId": pid,
         "presetId": str(base.get("id") or preset_id),
         "previousAtmosphere": prev_atmo,
         "atmosphere": base,
+        "afterAtmosphere": after_snapshot,
         "studioApplied": studio_applied,
         "studioId": sid if studio_applied else "",
         "status": "committed" if studio_applied else "planned_offline",
@@ -3327,6 +3411,8 @@ async def _map_engine_apply_atmosphere_preset(
         "ok": True,
         "undoDomain": "atmosphere",
         "opId": op_rec["opId"],
+        "projectId": pid,
+        "studioId": op_rec["studioId"],
         "atmosphere": base,
         "previousAtmosphere": prev_atmo,
         "reversible": op_rec["reversible"],
@@ -3339,19 +3425,78 @@ async def _map_engine_undo_atmosphere(
     self: MapEditorEngine,
     bridge: Any,
     op_id: str | None = None,
+    *,
+    project_id: str | None = None,
+    check_commit_boundary: Any = None,
 ) -> dict[str, Any]:
-    """Independently restore a previous Lighting/Atmosphere preset without touching objects or terrain."""
+    """Independently restore the latest Lighting/Atmosphere op with chain-tip, project, and conflict guards."""
     self._state = self._load()
     hist = self._state.setdefault("atmosphereHistory", [])
-    target = None
-    for item in reversed(hist):
-        if item.get("status") == "undone":
-            continue
-        if op_id is None or item.get("opId") == op_id:
-            target = item
-            break
-    if not target:
+    req_pid = str(project_id or "").strip() if project_id is not None else None
+    active_items = [item for item in hist if isinstance(item, dict) and item.get("status") != "undone"]
+    if not active_items:
         return {"ok": False, "undoDomain": "atmosphere", "error": "没有可撤回的光照/氛围记录。"}
+
+    target = None
+    if op_id:
+        for item in reversed(active_items):
+            if item.get("opId") == op_id:
+                target = item
+                break
+        if not target:
+            return {"ok": False, "undoDomain": "atmosphere", "opId": op_id, "error": "没有可撤回的光照/氛围记录。"}
+    else:
+        if req_pid is not None:
+            for item in reversed(active_items):
+                if str(item.get("projectId") or "").strip() == req_pid:
+                    target = item
+                    break
+            if not target:
+                return {"ok": False, "undoDomain": "atmosphere", "status": "wrong_project", "error": "当前工程没有可撤回的光照/氛围记录。"}
+        else:
+            target = active_items[-1]
+
+    target_pid = str(target.get("projectId") or "").strip()
+    if req_pid is not None and (not req_pid or (target_pid and target_pid != req_pid)):
+        return {
+            "ok": False,
+            "undoDomain": "atmosphere",
+            "opId": target.get("opId"),
+            "status": "wrong_project",
+            "studioApplied": False,
+            "error": "氛围记录不属于当前工程，拒绝跨工程撤销。",
+        }
+    if req_pid is not None and not target_pid and target.get("studioApplied"):
+        # Legacy record created without projectId: allow ONLY when bound to a non-empty studioId
+        # (re-verified strictly against live bridge below) and still at the active chain tip.
+        if not str(target.get("studioId") or "").strip():
+            return {
+                "ok": False,
+                "undoDomain": "atmosphere",
+                "opId": target.get("opId"),
+                "status": "wrong_project",
+                "studioApplied": False,
+                "error": "氛围记录缺少工程及 Studio 归属信息，拒绝自动撤销。",
+            }
+
+    # Chain-tip guard: scope to matching (studioId) or (projectId, studioId) active chain.
+    target_sid = str(target.get("studioId") or "")
+    same_chain = [
+        item for item in active_items
+        if str(item.get("studioId") or "") == target_sid
+        and (not target_pid or not str(item.get("projectId") or "").strip() or str(item.get("projectId") or "").strip() == target_pid)
+    ]
+    if same_chain and same_chain[-1].get("opId") != target.get("opId"):
+        return {
+            "ok": False,
+            "undoDomain": "atmosphere",
+            "opId": target.get("opId"),
+            "status": "stale_atmosphere_op",
+            "studioApplied": False,
+            "latestOpId": same_chain[-1].get("opId"),
+            "error": "仅允许撤回最新一次氛围设置，禁止用旧记录覆盖后续调整。",
+        }
+
     prev = target.get("previousAtmosphere")
     if not isinstance(prev, dict):
         return {
@@ -3372,9 +3517,38 @@ async def _map_engine_undo_atmosphere(
                 "studioApplied": False,
                 "error": "Studio 未连接，无法恢复实机光照/氛围。",
             }
-        sid, err = await self._require_studio(bridge, str(target.get("studioId") or ""))
+        sid, err = await self._require_studio(bridge, target_sid)
         if not sid:
             return {"ok": False, "undoDomain": "atmosphere", "opId": target["opId"], "studioApplied": False, "error": err}
+        # Live conflict check when bridge supports Lighting readback
+        expected_after = target.get("afterAtmosphere") if isinstance(target.get("afterAtmosphere"), dict) else target.get("atmosphere")
+        if isinstance(expected_after, dict):
+            try:
+                live_res = await bridge.execute_luau(build_read_atmosphere_luau(), studio_id=sid, timeout=8.0)
+                if isinstance(live_res, dict) and live_res.get("ok") is True and isinstance(live_res.get("atmosphere"), dict):
+                    drifted = _atmosphere_fields_match(expected_after, live_res["atmosphere"])
+                    if drifted:
+                        return {
+                            "ok": False,
+                            "undoDomain": "atmosphere",
+                            "opId": target["opId"],
+                            "status": "conflict",
+                            "studioApplied": False,
+                            "conflicts": [{"reason": "manual_edit", "fields": drifted}],
+                            "error": f"检测到实机光照已被手动修改（{', '.join(drifted)}），已阻止自动覆盖。",
+                        }
+            except Exception:
+                pass
+        abort = _invoke_commit_boundary(check_commit_boundary)
+        if abort is not None:
+            return {
+                "ok": False,
+                "undoDomain": "atmosphere",
+                "opId": target["opId"],
+                "status": str(abort.get("status") or "context_changed"),
+                "studioApplied": False,
+                "error": str(abort.get("error") or abort.get("summary") or "工程或上下文已变化，已阻止恢复氛围。"),
+            }
         res = await bridge.execute_luau(luau, studio_id=sid, timeout=12.0)
         if not isinstance(res, dict) or res.get("ok") is not True:
             return {"ok": False, "undoDomain": "atmosphere", "opId": target["opId"], "studioApplied": False, "error": str((res or {}).get("error") or "实机光照恢复失败")}
@@ -3400,11 +3574,21 @@ async def _map_engine_undo_batch_item(
     batch_id: str | None = None,
     *,
     force: bool = False,
+    project_id: str | None = None,
+    check_commit_boundary: Any = None,
 ) -> dict[str, Any]:
     """Undo a single object inside a batch while preserving all sibling and neighbor objects (C3/X04)."""
+    if not isinstance(force, bool):
+        return {
+            "ok": False,
+            "undoDomain": "objects",
+            "status": "invalid_force_type",
+            "error": "force 必须为严格布尔值。",
+        }
     oid = str(object_id or "").strip()
     if not oid:
         return {"ok": False, "undoDomain": "objects", "status": "invalid_object_id", "error": "objectId required"}
+    req_pid = str(project_id or "").strip() if project_id is not None else None
     async with self._undo_lock:
         self._state = self._load()
         target_batch = None
@@ -3416,6 +3600,17 @@ async def _map_engine_undo_batch_item(
                 break
         if not target_batch:
             return {"ok": False, "undoDomain": "objects", "status": "none", "objectId": oid, "error": f"未找到包含物件 {oid} 的批次记录。"}
+        if req_pid is not None:
+            batch_pid = _batch_project_id(target_batch)
+            if not req_pid or not batch_pid or batch_pid != req_pid:
+                return {
+                    "ok": False,
+                    "undoDomain": "objects",
+                    "status": "wrong_project",
+                    "batchId": target_batch["batchId"],
+                    "objectId": oid,
+                    "error": "批次不属于当前工程，拒绝跨工程撤销。",
+                }
         already_removed = set(target_batch.get("removedIds") or [])
         if oid in already_removed or target_batch.get("status") == "undone":
             return {"ok": True, "undoDomain": "objects", "status": "already_undone", "batchId": target_batch["batchId"], "objectId": oid}
@@ -3457,6 +3652,16 @@ async def _map_engine_undo_batch_item(
                 "objectId": oid,
                 "conflicts": [{"objectId": oid, "reason": "manual_edit", "fields": sorted(changed)}],
                 "error": f"物件 {oid} 已被手动修改，已阻止单项撤销。",
+            }
+        abort = _invoke_commit_boundary(check_commit_boundary)
+        if abort is not None:
+            return {
+                "ok": False,
+                "undoDomain": "objects",
+                "status": str(abort.get("status") or "context_changed"),
+                "batchId": target_batch["batchId"],
+                "objectId": oid,
+                "error": str(abort.get("error") or abort.get("summary") or "工程或上下文已变化，已阻止单项撤销。"),
             }
         del_res = await bridge.execute_luau(build_delete_map_objects_luau([oid], {oid: live}), studio_id=sid, timeout=12.0)
         if not isinstance(del_res, dict) or del_res.get("ok") is not True:

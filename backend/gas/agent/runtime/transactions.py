@@ -776,16 +776,31 @@ async def undo_map_in_lock(
     data_dir = Path(ctx["dataDir"]) if ctx.get("dataDir") else None
     if not pid or data_dir is None:
         raise ValueError("缺少工程或数据目录标识，无法执行地图撤销。")
-    engine = workbench_service(MapEditorEngine, data_dir, project_id=pid)
+    if not ctx.get("allowStudio", True) or not ctx.get("studioId"):
+        raise ValueError("没有可写的实机目标，未执行地图撤销。")
+    if ctx.get("studioEditBound") is False or ctx.get("studioMode", "Edit") != "Edit":
+        raise ValueError("Studio 当前不在可编辑 Edit 模式，未执行地图撤销。")
+    engine = workbench_service(MapEditorEngine, data_dir)
     bridge = getattr(agent, "studio_bridge", None)
+    if bridge is None:
+        raise ValueError("Studio 未连接，无法撤回地图实机物件或氛围。")
     if scope == "map_item":
         if not item_object_id:
             raise ValueError("地图单项撤销（scope='map_item'）必须指定 itemObjectId。")
-        if bridge is None:
-            raise ValueError("Studio 未连接，无法撤回地图实机物件。")
-        return await engine.undo_batch_item(bridge, item_object_id, batch_id=batch_id)
+        return await engine.undo_batch_item(
+            bridge,
+            item_object_id,
+            batch_id=batch_id,
+            project_id=pid,
+            check_commit_boundary=boundary_cb if callable(boundary_cb) else ctx_ok,
+        )
     if scope == "atmosphere":
-        return await engine.undo_atmosphere_op(bridge, op_id=atmosphere_op_id)
+        return await engine.undo_atmosphere_op(
+            bridge,
+            op_id=atmosphere_op_id,
+            project_id=pid,
+            check_commit_boundary=boundary_cb if callable(boundary_cb) else ctx_ok,
+        )
     raise ValueError(f"不支持的地图撤销范围：{scope!r}。")
 
 
