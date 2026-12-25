@@ -5,6 +5,7 @@ import {
   Copy,
   Crosshair,
   FolderGit2,
+  Gamepad2,
   Keyboard,
   LogOut,
   Maximize2,
@@ -42,6 +43,7 @@ const QuickPeekTunerFloat = lazy(() => import("./components/QuickPeekTunerFloat"
 const SettingsModal = lazy(() => import("./components/SettingsModal").then((m) => ({ default: m.SettingsModal })));
 import { Sidebar } from "./components/Sidebar";
 const SpatialViewport = lazy(() => import("./components/SpatialViewport").then((m) => ({ default: m.SpatialViewport })));
+import { WebGamePreviewPane } from "./components/WebGamePreviewPane";
 import { VoiceProposalDeck } from "./components/VoiceProposalDeck";
 const WorkerFleetPopover = lazy(() => import("./components/WorkerFleetPopover").then((m) => ({ default: m.WorkerFleetPopover })));
 const WorkflowRunDrawer = lazy(() => import("./components/WorkflowRunDrawer").then((m) => ({ default: m.WorkflowRunDrawer })));
@@ -62,6 +64,7 @@ import type {
   EffortLevel,
   EngineConfig,
   GenexState,
+  WebPreviewState,
   IntentResolution,
   OperationReceipt,
   LiveToolItem,
@@ -403,8 +406,48 @@ export default function App() {
   const activeProjectId = config?.activeProjectId || "";
   const activeProjectIdRef = useRef(activeProjectId);
   activeProjectIdRef.current = activeProjectId;
+  const activeProjectObj = config?.projects?.find((p) => p.id === activeProjectId) || null;
+  const isWebProject = activeProjectObj?.kind === "web";
+  const [webPreviewState, setWebPreviewState] = useState<WebPreviewState | null>(null);
+  const webGenByProjectRef = useRef<Record<string, number>>({});
+  const commitWebPreviewState = (pid: string, next: WebPreviewState | null, merge = false) => {
+    if (!pid || pid !== activeProjectIdRef.current) return;
+    if (!next) {
+      setWebPreviewState(null);
+      return;
+    }
+    const incomingGen = typeof next.lifecycleGen === "number" ? next.lifecycleGen : -1;
+    const lastGen = webGenByProjectRef.current[pid] ?? -1;
+    if (incomingGen >= 0 && lastGen >= 0 && incomingGen < lastGen) {
+      return;
+    }
+    if (incomingGen >= 0) {
+      webGenByProjectRef.current[pid] = incomingGen;
+    }
+    setWebPreviewState((prev) => (merge ? { ...(prev || {}), ...next } : next));
+  };
   const activeSessionRef = useRef<Session | null>(activeSession);
   activeSessionRef.current = activeSession;
+
+  // Load Web Game preview state when switching to a Web project (immediately clear previous project state & guard against stale responses)
+  useEffect(() => {
+    setWebPreviewState(null);
+    if (!activeProjectId || !isWebProject) {
+      return;
+    }
+    const targetPid = activeProjectId;
+    let cancelled = false;
+    api.getWebState(targetPid)
+      .then((st) => {
+        if (!cancelled && activeProjectIdRef.current === targetPid) {
+          commitWebPreviewState(targetPid, st, false);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [activeProjectId, isWebProject]);
 
   // Sync active session ID to built-in MCP gateway so Gemini Web edits/captures land in the same session!
   useEffect(() => {
@@ -547,6 +590,18 @@ export default function App() {
           } else if (ev.type === "model_updated") {
             if (!ev.projectId || ev.projectId === activeProjectIdRef.current) {
               setModelReloadTick((n) => n + 1);
+            }
+          } else if (ev.type === "web_preview_updated") {
+            const evPid = String(ev.projectId || ev.state?.projectId || "");
+            if (evPid && evPid === activeProjectIdRef.current) {
+              if (ev.state) {
+                commitWebPreviewState(evPid, ev.state, true);
+              }
+              if (ev.reason === "start" && ev.state?.running) {
+                setRightPaneCollapsed(false);
+                setDrawerTab(null);
+                setRightTab("spatial");
+              }
             }
           } else if (ev.type === "session_synced" && ev.message) {
             if (ev.sessionId && ev.sessionId === activeSessionRef.current?.id) {
@@ -3517,9 +3572,9 @@ export default function App() {
                     if (creatorTab === "workbench") { setCreatorSplitLive(true); setCreatorLive(true); }
                     navigateWorkbench("spatial");
                   }}
-                  title="Roblox Studio 实机视口与指哪改哪"
+                  title={isWebProject ? "Web 游戏隔离试玩与接管" : "Roblox Studio 实机视口与指哪改哪"}
                 >
-                  <Crosshair size={12} /> 实机
+                  {isWebProject ? <><Gamepad2 size={12} /> 试玩</> : <><Crosshair size={12} /> 实机</>}
                 </button>
                 <button
                   type="button"
@@ -4081,6 +4136,21 @@ export default function App() {
                 className={`wb-slide-page wb-slide-spatial ${rightTab === "spatial" ? "is-active" : "is-inactive"}`}
                 aria-hidden={rightTab !== "spatial"}
               >
+                {isWebProject ? (
+                  <WebGamePreviewPane
+                    key={activeProjectId}
+                    projectId={activeProjectId}
+                    projectName={activeProjectObj?.name}
+                    webState={webPreviewState && (!webPreviewState.projectId || webPreviewState.projectId === activeProjectId) ? webPreviewState : null}
+                    onStateChange={(next) => commitWebPreviewState(activeProjectId, next, false)}
+                    onReturnToChat={() => {
+                      const el = document.querySelector<HTMLTextAreaElement>(".chat-composer textarea, textarea");
+                      el?.focus();
+                    }}
+                    onToast={showToast}
+                    modalOpen={showSettings}
+                  />
+                ) : (
                 <SpatialViewport
               projectId={activeProjectId}
               snapshots={snapshots}
@@ -4152,6 +4222,7 @@ export default function App() {
               zenMode={maximizeWorkbench}
               onToggleZenMode={() => setMaximizeWorkbench((v) => !v)}
             />
+                )}
               </section>
 
               <section

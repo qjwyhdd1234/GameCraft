@@ -40,6 +40,43 @@ class _DummyBridge:
                 rmax = [int(float(x.strip())) for x in m_mm.group(2).split(",")]
                 sz = [max(1, (rmax[i] - rmin[i]) // 4) for i in range(3)]
                 return {"ok": True, "min": rmin, "max": rmax, "size": sz, "resolution": 4, "palette": ["Air"], "runs": [[1, 0, sz[0] * sz[1] * sz[2]]]}
+        if "hasAtmosphere" in script and "Lighting.ClockTime" in script:
+            snap = getattr(
+                self,
+                "_atmo",
+                {
+                    "hasAtmosphere": True,
+                    "clockTime": 14.0,
+                    "brightness": 2.0,
+                    "ambient": [90, 90, 90],
+                    "outdoorAmbient": [128, 128, 128],
+                    "exposureCompensation": 0.0,
+                    "globalShadows": True,
+                    "fogDensity": 0.2,
+                    "fogColor": [196, 218, 240],
+                },
+            )
+            return {"ok": True, "atmosphere": dict(snap)}
+        if "Lighting.ClockTime =" in script and "atmo.Density =" in script:
+            import re as _re
+            def _num(pat: str, default: float) -> float:
+                m = _re.search(pat, script)
+                return float(m.group(1)) if m else default
+            def _rgb(pat: str, default: list[int]) -> list[int]:
+                m = _re.search(pat, script)
+                return [int(m.group(1)), int(m.group(2)), int(m.group(3))] if m else default
+            self._atmo = {
+                "hasAtmosphere": True,
+                "clockTime": _num(r"Lighting\.ClockTime\s*=\s*([-\d.]+)", 14.0),
+                "brightness": _num(r"Lighting\.Brightness\s*=\s*([-\d.]+)", 2.0),
+                "ambient": _rgb(r"Lighting\.Ambient\s*=\s*Color3\.fromRGB\((\d+),\s*(\d+),\s*(\d+)\)", [90, 90, 90]),
+                "outdoorAmbient": _rgb(r"Lighting\.OutdoorAmbient\s*=\s*Color3\.fromRGB\((\d+),\s*(\d+),\s*(\d+)\)", [128, 128, 128]),
+                "exposureCompensation": _num(r"Lighting\.ExposureCompensation\s*=\s*([-\d.]+)", 0.0),
+                "globalShadows": "Lighting.GlobalShadows = true" in script,
+                "fogDensity": _num(r"atmo\.Density\s*=\s*([-\d.]+)", 0.2),
+                "fogColor": _rgb(r"atmo\.Color\s*=\s*Color3\.fromRGB\((\d+),\s*(\d+),\s*(\d+)\)", [196, 218, 240]),
+            }
+            return {"ok": True, "applied": True}
         return {"ok": True, "output": 'GC_BRIDGE_JSON:{"ok":true,"applied":true,"removed":[],"restored":[]}'}
 
 

@@ -254,7 +254,7 @@ if [[ -f "$PLIST" ]]; then
   /usr/libexec/PlistBuddy -c "Add :NSHighResolutionCapable bool true" "$PLIST"
   /usr/libexec/PlistBuddy -c "Delete :CFBundleDisplayName" "$PLIST" >/dev/null 2>&1 || true
   /usr/libexec/PlistBuddy -c "Add :CFBundleDisplayName string GameCraft" "$PLIST"
-  APP_VER="$("$VENV_PY" -c "import json; print(json.load(open('$ROOT_DIR/version.json', encoding='utf-8')).get('version', '0.10.10'))" 2>/dev/null || echo '0.10.10')"
+  APP_VER="$("$VENV_PY" -c "import json; print(json.load(open('$ROOT_DIR/version.json', encoding='utf-8')).get('version', '0.10.11'))" 2>/dev/null || echo '0.10.11')"
   APP_BUILD_VER="$("$VENV_PY" -c "
 import re, sys
 v = sys.argv[1].strip().lstrip('vV')
@@ -265,7 +265,7 @@ if m:
     print(f'{base}.{rev}' if rev else base)
 else:
     nums = re.findall(r'\d+', v)
-    print('.'.join(nums[:4]) if nums else '0.10.10')
+    print('.'.join(nums[:4]) if nums else '0.10.11')
 " "$APP_VER")"
   echo "  Info.plist 版本: CFBundleShortVersionString=$APP_VER | CFBundleVersion=$APP_BUILD_VER"
   /usr/libexec/PlistBuddy -c "Delete :CFBundleShortVersionString" "$PLIST" >/dev/null 2>&1 || true

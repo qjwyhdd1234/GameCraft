@@ -560,6 +560,33 @@ class Journal:
         return None
 
     @staticmethod
+    def _mark_host_verification_undone(hv, *, partial: bool = False, remaining_ids: list[str] | None = None, undone_ids: list[str] | None = None):
+        if not isinstance(hv, dict):
+            return
+        if "initialStatus" not in hv:
+            hv["initialStatus"] = hv.get("status")
+        if "initialUndoable" not in hv:
+            hv["initialUndoable"] = bool(hv.get("undoable", False))
+        if partial:
+            rem = list(remaining_ids or [])
+            hv["undoable"] = bool(rem)
+            hv["currentUndoable"] = bool(rem)
+            hv["partialUndo"] = bool(rem)
+            hv["undone"] = not bool(rem)
+            hv["remainingOperationIds"] = rem
+            if undone_ids is not None:
+                hv["undoneOperationIds"] = sorted(set(hv.get("undoneOperationIds") or []) | set(undone_ids))
+            if not rem:
+                hv["status"] = "undone"
+        else:
+            hv["status"] = "undone"
+            hv["undoable"] = False
+            hv["currentUndoable"] = False
+            hv["undone"] = True
+            hv["partialUndo"] = False
+            hv["remainingOperationIds"] = []
+
+    @staticmethod
     def _mark_receipt_undone(receipt, host_summary):
         receipt.update(
             status="undone",
@@ -573,6 +600,14 @@ class Journal:
             allGoalsVerified=False,
             hostSummary=host_summary,
         )
+        if isinstance(receipt.get("hostVerification"), dict):
+            Journal._mark_host_verification_undone(receipt["hostVerification"], partial=False)
+        if isinstance(receipt.get("recoveries"), list):
+            for rec in receipt["recoveries"]:
+                if isinstance(rec, dict) and rec.get("kind") == "undo":
+                    rec["undoable"] = False
+                    rec["undone"] = True
+                    rec["status"] = "undone"
 
     @staticmethod
     def _mark_workflow_undone(wf, host_summary):
@@ -592,8 +627,25 @@ class Journal:
             gate.update(passed=False, required="undone", allGoalsVerified=False)
         else:
             wf["gate"] = {"passed": False, "required": "undone", "allGoalsVerified": False}
+        if isinstance(wf.get("hostVerification"), dict):
+            Journal._mark_host_verification_undone(wf["hostVerification"], partial=False)
         if isinstance(wf.get("operationReceipt"), dict):
             Journal._mark_receipt_undone(wf["operationReceipt"], host_summary)
+
+    @staticmethod
+    def _sync_persisted_messages_meta(conn, data: dict) -> None:
+        for msg_key in ("assistantMessage", "systemMessage"):
+            msg = data.get(msg_key)
+            if not isinstance(msg, dict):
+                continue
+            mid = str(msg.get("id") or "").strip()
+            meta = msg.get("meta")
+            if not mid or not isinstance(meta, dict):
+                continue
+            try:
+                conn.execute("UPDATE messages SET meta_json=? WHERE id=?", (encode(meta), mid))
+            except Exception:
+                pass
 
     def record_undo(self, rid):
         with self.connect() as c:
@@ -633,6 +685,8 @@ class Journal:
                     self._mark_receipt_undone(meta["operationReceipt"], host_summary)
             if isinstance(data.get("workflow"), dict):
                 self._mark_workflow_undone(data["workflow"], host_summary)
+            if isinstance(data.get("hostVerification"), dict):
+                self._mark_host_verification_undone(data["hostVerification"], partial=False)
             if isinstance(data.get("operationReceipt"), dict):
                 self._mark_receipt_undone(data["operationReceipt"], host_summary)
                 data["receipts"] = [data["operationReceipt"]]
@@ -641,6 +695,7 @@ class Journal:
                     if isinstance(item, dict):
                         self._mark_receipt_undone(item, host_summary)
             c.execute("UPDATE agent_runs SET state='undone',response=? WHERE run=?", (encode(data), rid))
+            self._sync_persisted_messages_meta(c, data)
 
     def record_partial_undo(self, rid, *, undone_ids: set[str], remaining_ids: list[str]):
         with self.connect() as c:
@@ -692,6 +747,13 @@ class Journal:
                     set(rec.get("undoneOperationIds") or []) | set(undone_ids)
                 )
                 rec["undoable"] = bool(remaining_ids)
+                if isinstance(rec.get("hostVerification"), dict):
+                    Journal._mark_host_verification_undone(
+                        rec["hostVerification"],
+                        partial=True,
+                        remaining_ids=remaining_ids,
+                        undone_ids=list(undone_ids),
+                    )
 
             _patch_ops_list(data.get("operations"))
             _patch_ops_list(data.get("undoableOperations"))
@@ -710,8 +772,22 @@ class Journal:
             data["undoable"] = bool(remaining_ids)
             if isinstance(data.get("workflow"), dict):
                 data["workflow"]["undoable"] = bool(remaining_ids)
+                if isinstance(data["workflow"].get("hostVerification"), dict):
+                    Journal._mark_host_verification_undone(
+                        data["workflow"]["hostVerification"],
+                        partial=True,
+                        remaining_ids=remaining_ids,
+                        undone_ids=list(undone_ids),
+                    )
                 if isinstance(data["workflow"].get("operationReceipt"), dict):
                     _patch_receipt_obj(data["workflow"]["operationReceipt"])
+            if isinstance(data.get("hostVerification"), dict):
+                Journal._mark_host_verification_undone(
+                    data["hostVerification"],
+                    partial=True,
+                    remaining_ids=remaining_ids,
+                    undone_ids=list(undone_ids),
+                )
             if isinstance(data.get("operationReceipt"), dict):
                 _patch_receipt_obj(data["operationReceipt"])
             if isinstance(data.get("receipts"), list):
@@ -732,6 +808,13 @@ class Journal:
                 meta["undoable"] = bool(remaining_ids)
                 if isinstance(meta.get("workflow"), dict):
                     meta["workflow"]["undoable"] = bool(remaining_ids)
+                    if isinstance(meta["workflow"].get("hostVerification"), dict):
+                        Journal._mark_host_verification_undone(
+                            meta["workflow"]["hostVerification"],
+                            partial=True,
+                            remaining_ids=remaining_ids,
+                            undone_ids=list(undone_ids),
+                        )
                     if isinstance(meta["workflow"].get("operationReceipt"), dict):
                         _patch_receipt_obj(meta["workflow"]["operationReceipt"])
                 if isinstance(meta.get("operationReceipt"), dict):
@@ -740,6 +823,7 @@ class Journal:
                     for item in meta["receipts"]:
                         _patch_receipt_obj(item)
             c.execute("UPDATE agent_runs SET response=? WHERE run=?", (encode(data), rid))
+            self._sync_persisted_messages_meta(c, data)
 
     @staticmethod
     def _hydrate_pending_plan(row):

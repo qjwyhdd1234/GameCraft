@@ -785,6 +785,11 @@ def create_app(
         except Exception:
             pass
         try:
+            from .agent.runtime.web import get_preview_manager as _get_web_preview_mgr
+            _get_web_preview_mgr().stop_all()
+        except Exception:
+            pass
+        try:
             await bridge.close()
         except Exception:
             pass
@@ -1417,7 +1422,18 @@ def create_app(
 
     @app.patch("/api/config")
     async def patch_config(patch: dict[str, Any]):
+        prev_cfg = cfg_store.load()
+        prev_active_pid = str(prev_cfg.get("activeProjectId") or "").strip()
         updated = cfg_store.update(patch)
+        new_active_pid = str(updated.get("activeProjectId") or "").strip()
+        if prev_active_pid and prev_active_pid != new_active_pid:
+            try:
+                from .agent.runtime.web import emit_web_preview_event, get_preview_manager
+
+                get_preview_manager().invalidate_project(project_id=prev_active_pid, stop_running=True)
+                emit_web_preview_event(prev_active_pid, "project_switched")
+            except Exception:
+                pass
         if "network" in patch:
             try:
                 apply_system_proxy_to_env(updated.get("network"))
@@ -1427,10 +1443,22 @@ def create_app(
 
     @app.post("/api/projects")
     async def add_project(req: ProjectAddReq):
+        prev_cfg = cfg_store.load()
+        prev_active_pid = str(prev_cfg.get("activeProjectId") or "").strip()
         try:
-            return cfg_store.mask_for_ui(cfg_store.add_project(req.root, req.name, req.kind))
+            updated = cfg_store.add_project(req.root, req.name, req.kind)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
+        new_active_pid = str(updated.get("activeProjectId") or "").strip()
+        if prev_active_pid and prev_active_pid != new_active_pid:
+            try:
+                from .agent.runtime.web import emit_web_preview_event, get_preview_manager
+
+                get_preview_manager().invalidate_project(project_id=prev_active_pid, stop_running=True)
+                emit_web_preview_event(prev_active_pid, "project_switched")
+            except Exception:
+                pass
+        return cfg_store.mask_for_ui(updated)
 
     @app.get("/api/skills/catalog")
     async def api_skills_catalog(cluster: str = "", query: str = "", limit: int = 51):
@@ -7101,6 +7129,266 @@ def create_app(
 
     # Serve built frontend SPA & brand icon when available
     root_dir = bundle_root()
+    # ═══════════════════════════════════════════════════════════════
+    # Wave 1.4: Web Game Desktop Preview, Takeover, Build & Export API
+    # ═══════════════════════════════════════════════════════════════
+    from fastapi import Body
+    from .agent.runtime.web import (
+        emit_web_preview_event as _emit_web_preview_event,
+        get_preview_manager as _get_web_preview_mgr,
+        set_web_event_broadcaster as _set_web_event_broadcaster,
+    )
+    from .engines.web import (
+        build_web_project as _build_web_project,
+        export_web_project as _export_web_project,
+        inspect_web_project as _inspect_web_project,
+    )
+    from .engines.web.builder import verify_artifact_integrity as _verify_web_artifact
+
+    _set_web_event_broadcaster(_broadcast_event)
+
+    def _pget(proj: Any, key: str, default: str = "") -> str:
+        if isinstance(proj, dict):
+            return str(proj.get(key) or default)
+        return str(getattr(proj, key, default) or default)
+
+    def _resolve_web_project(project_id: str | None) -> tuple[Any, Path]:
+        pid = str(project_id or "").strip() or str(cfg_store.get().activeProjectId or "")
+        proj = _require_project(pid)
+        root = Path(_pget(proj, "root")).resolve()
+        if not root.is_dir():
+            raise HTTPException(status_code=404, detail=f"Project root not found: {root}")
+        return proj, root
+
+    def _compose_web_state(proj: Any, root: Path) -> dict[str, Any]:
+        pid = _pget(proj, "id")
+        mgr = _get_web_preview_mgr()
+        st = mgr.status(project_id=pid)
+        insp = _inspect_web_project(root, project_id=pid)
+        cur_rev = str(insp.get("sourceRevision") or "")
+        running_rev = str(st.get("sourceRevision") or "")
+        stale = bool(st.get("running") and cur_rev and running_rev and cur_rev != running_rev)
+        builds_dir = root / ".gamecraft" / "builds"
+        exports_dir = root / "exports"
+        builds = sorted([d.name for d in builds_dir.iterdir() if d.is_dir()], reverse=True)[:10] if builds_dir.is_dir() else []
+        export_files: list[Path] = []
+        if exports_dir.is_dir():
+            for pat in ("*.zip", "*/*.zip"):
+                for f in exports_dir.glob(pat):
+                    if f.is_file() and not f.is_symlink():
+                        export_files.append(f)
+        export_files.sort(key=lambda p: (p.stat().st_mtime_ns if p.exists() else 0, str(p)), reverse=True)
+        exports = [str(f) for f in export_files[:10]]
+        latest_art = str(st.get("latestArtifactId") or (builds[0] if builds else ""))
+        last_export = str(st.get("lastExportZipPath") or (exports[0] if exports else ""))
+        return {
+            **st,
+            "projectName": _pget(proj, "name"),
+            "projectKind": _pget(proj, "kind"),
+            "projectRoot": str(root),
+            "hasIndexHtml": bool(insp.get("hasIndexHtml") or (root / "index.html").is_file()),
+            "fileCount": int(insp.get("fileCount") or 0),
+            "currentSourceRevision": cur_rev,
+            "stale": stale,
+            "latestArtifactId": latest_art,
+            "lastExportZipPath": last_export,
+            "recentBuilds": builds,
+            "recentExports": exports,
+        }
+
+    @app.get("/api/web/state")
+    async def api_web_state(projectId: str | None = None):
+        proj, root = _resolve_web_project(projectId)
+        return await asyncio.to_thread(_compose_web_state, proj, root)
+
+    @app.post("/api/web/build")
+    async def api_web_build(body: dict[str, Any] = Body(default={})):
+        proj, root = _resolve_web_project(body.get("projectId"))
+        pid = _pget(proj, "id")
+        mgr = _get_web_preview_mgr()
+        seq = mgr.next_build_seq(project_id=pid)
+        built = await asyncio.to_thread(_build_web_project, root, project_id=pid)
+        mgr.record_build(project_id=pid, build_result=built, build_seq=seq)
+        _emit_web_preview_event(pid, "build" if built.get("ok") else "build_failed", root=root)
+        state = await asyncio.to_thread(_compose_web_state, proj, root)
+        return {"ok": bool(built.get("ok")), "build": built, "state": state}
+
+    @app.post("/api/web/preview/start")
+    async def api_web_preview_start(body: dict[str, Any] = Body(default={})):
+        proj, root = _resolve_web_project(body.get("projectId"))
+        pid = _pget(proj, "id")
+        mgr = _get_web_preview_mgr()
+        artifact_id = str(body.get("artifactId") or "").strip()
+        auto_build = bool(body.get("autoBuild", True))
+        source_rev = ""
+        artifact_dig = ""
+        build_seq, control_epoch = mgr.begin_start_intent(project_id=pid)
+        if artifact_id:
+            serve_dir = root / ".gamecraft" / "builds" / artifact_id
+            intact, mf, err_msg = _verify_web_artifact(serve_dir)
+            if not intact:
+                raise HTTPException(status_code=400, detail=f"Invalid build artifact: {err_msg}")
+            source_rev = str(mf.get("sourceRevision") or "")
+            artifact_dig = str(mf.get("artifactDigest") or "")
+        else:
+            builds_dir = root / ".gamecraft" / "builds"
+            existing = sorted([d.name for d in builds_dir.iterdir() if d.is_dir()], reverse=True) if builds_dir.is_dir() else []
+            if not auto_build and existing:
+                artifact_id = existing[0]
+                serve_dir = builds_dir / artifact_id
+                intact, mf, err_msg = _verify_web_artifact(serve_dir)
+                if not intact:
+                    auto_build = True
+                else:
+                    source_rev = str(mf.get("sourceRevision") or "")
+                    artifact_dig = str(mf.get("artifactDigest") or "")
+            if auto_build or not artifact_id:
+                built = await asyncio.to_thread(_build_web_project, root, project_id=pid)
+                mgr.record_build(project_id=pid, build_result=built, build_seq=build_seq)
+                if not built.get("ok"):
+                    _emit_web_preview_event(pid, "build_failed", root=root)
+                    state = await asyncio.to_thread(_compose_web_state, proj, root)
+                    return {"ok": False, "error": built.get("error") or "Web build failed", "build": built, "state": state}
+                artifact_id = str(built["artifactId"])
+                source_rev = str(built.get("sourceRevision") or "")
+                artifact_dig = str(built.get("artifactDigest") or "")
+                serve_dir = Path(built["snapshotDir"])
+        started = mgr.start(
+            project_id=pid,
+            serve_dir=serve_dir,
+            artifact_id=artifact_id,
+            source_revision=source_rev,
+            artifact_digest=artifact_dig,
+            build_seq=build_seq,
+            expected_control_epoch=control_epoch,
+        )
+        state = await asyncio.to_thread(_compose_web_state, proj, root)
+        if not started.get("ok"):
+            return {
+                "ok": False,
+                "code": started.get("code") or "STALE_REVISION",
+                "error": started.get("error") or "Preview start was invalidated.",
+                "preview": started,
+                "state": state,
+            }
+        _emit_web_preview_event(pid, "start", root=root)
+        return {"ok": True, "preview": started, "state": state}
+
+    @app.post("/api/web/preview/reload")
+    async def api_web_preview_reload(body: dict[str, Any] = Body(default={})):
+        return await api_web_preview_start({**body, "artifactId": "", "autoBuild": True})
+
+    @app.post("/api/web/preview/stop")
+    async def api_web_preview_stop(body: dict[str, Any] = Body(default={})):
+        proj, root = _resolve_web_project(body.get("projectId"))
+        pid = _pget(proj, "id")
+        mgr = _get_web_preview_mgr()
+        stopped = mgr.stop(project_id=pid)
+        _emit_web_preview_event(pid, "stop", root=root)
+        state = await asyncio.to_thread(_compose_web_state, proj, root)
+        return {"ok": True, "preview": stopped, "state": state}
+
+    @app.post("/api/web/preview/takeover")
+    async def api_web_preview_takeover(body: dict[str, Any] = Body(default={})):
+        proj, root = _resolve_web_project(body.get("projectId"))
+        pid = _pget(proj, "id")
+        mgr = _get_web_preview_mgr()
+        owner = str(body.get("owner") or "user").strip().lower()
+        if owner == "none" and body.get("expectedEpoch") is not None:
+            res = mgr.release_input(project_id=pid, expected_epoch=int(body["expectedEpoch"]))
+        else:
+            res = mgr.takeover(project_id=pid, owner=owner)
+        if not res.get("ok"):
+            raise HTTPException(status_code=400, detail=str(res.get("error") or "Invalid takeover owner"))
+        _emit_web_preview_event(pid, "takeover", root=root)
+        state = await asyncio.to_thread(_compose_web_state, proj, root)
+        return {"ok": True, "takeover": res, "state": state}
+
+    @app.post("/api/web/preview/open-window")
+    async def api_web_preview_open_window(body: dict[str, Any] = Body(default={})):
+        proj, root = _resolve_web_project(body.get("projectId"))
+        pid = _pget(proj, "id")
+        mgr = _get_web_preview_mgr()
+        st = mgr.status(project_id=pid)
+        if not st.get("running"):
+            start_res = await api_web_preview_start({"projectId": pid, "autoBuild": True})
+            if not start_res.get("ok"):
+                return start_res
+        opened = mgr.open_isolated_window(project_id=pid)
+        _emit_web_preview_event(pid, "open_window", root=root)
+        state = await asyncio.to_thread(_compose_web_state, proj, root)
+        return {"ok": bool(opened.get("ok")), "window": opened, "state": state}
+
+    @app.post("/api/web/export")
+    async def api_web_export(body: dict[str, Any] = Body(default={})):
+        proj, root = _resolve_web_project(body.get("projectId"))
+        pid = _pget(proj, "id")
+        mgr = _get_web_preview_mgr()
+        artifact_id = str(body.get("artifactId") or "").strip()
+        if artifact_id:
+            snap_dir = root / ".gamecraft" / "builds" / artifact_id
+            intact, mf, err_msg = _verify_web_artifact(snap_dir)
+            if not intact:
+                state = await asyncio.to_thread(_compose_web_state, proj, root)
+                return {
+                    "ok": False,
+                    "code": "STALE_REVISION",
+                    "error": f"指定的构建快照校验失败：{err_msg}",
+                    "export": {"ok": False, "code": "STALE_REVISION", "error": err_msg, "artifactId": artifact_id},
+                    "state": state,
+                }
+            mf_pid = str(mf.get("projectId") or "").strip()
+            if mf_pid and mf_pid != pid:
+                state = await asyncio.to_thread(_compose_web_state, proj, root)
+                return {
+                    "ok": False,
+                    "code": "SCOPE_CHANGED",
+                    "error": f"构建快照 {artifact_id} 不属于当前工程 {pid}。",
+                    "export": {"ok": False, "code": "SCOPE_CHANGED", "artifactId": artifact_id},
+                    "state": state,
+                }
+        res = await asyncio.to_thread(_export_web_project, root, artifact_id=artifact_id, project_id=pid)
+        if res.get("ok") and res.get("exportZipPath"):
+            mgr.record_export(project_id=pid, zip_path=str(res["exportZipPath"]))
+            _emit_web_preview_event(pid, "export", root=root)
+        state = await asyncio.to_thread(_compose_web_state, proj, root)
+        return {"ok": bool(res.get("ok")), "export": res, "state": state}
+
+    @app.post("/api/web/export/open-dir")
+    async def api_web_export_open_dir(body: dict[str, Any] = Body(default={})):
+        proj, root = _resolve_web_project(body.get("projectId"))
+        pid = _pget(proj, "id")
+        exports_dir = (root / "exports").resolve()
+        target = exports_dir if exports_dir.is_dir() else root
+        raw_zip = str(body.get("exportZipPath") or "").strip()
+        if not raw_zip:
+            st = _get_web_preview_mgr().status(project_id=pid)
+            raw_zip = str(st.get("lastExportZipPath") or "").strip()
+        if raw_zip and exports_dir.is_dir():
+            try:
+                cand_zip = Path(raw_zip)
+                if not cand_zip.is_symlink():
+                    resolved_zip = cand_zip.resolve()
+                    if resolved_zip.is_file() and exports_dir in resolved_zip.parents:
+                        target = resolved_zip.parent
+            except OSError:
+                pass
+        try:
+            if sys.platform == "darwin":
+                subprocess.Popen(["open", str(target)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            elif os.name == "nt":
+                os.startfile(str(target))  # type: ignore[attr-defined]
+            else:
+                subprocess.Popen(["xdg-open", str(target)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"Failed to open export directory: {exc}")
+        return {"ok": True, "path": str(target)}
+
+    @app.get("/api/web/logs")
+    async def api_web_logs(projectId: str | None = None, limit: int = 50):
+        proj, _root = _resolve_web_project(projectId)
+        return _get_web_preview_mgr().logs(project_id=_pget(proj, "id"), limit=limit)
+
     brand_png = root_dir / "assets" / "gamecraft_app.png"
 
     @app.get("/icon.png")

@@ -184,7 +184,7 @@ class RuntimeDeliveryRecoveryTest(unittest.IsolatedAsyncioTestCase):
         saved = save_model("红色尖顶屋", _SAMPLE_PARTS, {"projectId": self.pid}, manager=manager)
         draft_id = saved["draftId"]
 
-        app = create_app()
+        app = create_app(config_store=self.cfg, db=self.db)
         client = TestClient(app)
         headers = {"X-GameCraft-Token": get_local_auth_token()}
 
@@ -346,7 +346,7 @@ class RuntimeDeliveryRecoveryTest(unittest.IsolatedAsyncioTestCase):
         # Zero-model, zero-new-draft recovery via real draft endpoint
         manager = workbench_service(AssetWorkbenchManager, self.data)
         draft_count_before = len(manager.list_drafts())
-        app = create_app()
+        app = create_app(config_store=self.cfg, db=self.db)
         client = TestClient(app)
         resp = client.get(
             f"/api/workbench/assets/{draft_id}/draft",
@@ -560,7 +560,7 @@ class RuntimeDeliveryRecoveryTest(unittest.IsolatedAsyncioTestCase):
         fresh_j = Journal(fresh_db)
         self.assertEqual(fresh_j.lookup(self.sid, self.pid, run_id)["state"], "interrupted")
         self.assertEqual(fresh_j.writes(run_id)[0]["state"], "unknown")
-        app = create_app()
+        app = create_app(config_store=self.cfg, db=self.db)
         client = TestClient(app)
         health = client.get("/api/health").json()
         self.assertTrue(health.get("agentReady"))

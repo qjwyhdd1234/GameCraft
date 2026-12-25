@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
+import os
 import re
 import shutil
 import time
@@ -473,6 +475,121 @@ def verify_artifact_integrity(snap_dir: Path) -> tuple[bool, dict[str, Any], str
     return True, manifest, ""
 
 
+def verify_export_zip_integrity(
+    zip_path: Path,
+    *,
+    expected_manifest: dict[str, Any] | None = None,
+    expected_sha256: str = "",
+) -> tuple[bool, str, str]:
+    """Verify an exported ZIP is readable, passes CRC check, matches manifest/hashes, and return its sha256."""
+    try:
+        if not zip_path or zip_path.is_symlink() or not zip_path.is_file():
+            return False, "", "Export ZIP file is missing or invalid."
+        with zip_path.open("rb") as stream:
+            actual_sha = hashlib.file_digest(stream, "sha256").hexdigest()
+        if expected_sha256 and actual_sha != expected_sha256:
+            return False, actual_sha, "Export ZIP digest changed after creation."
+        if not zipfile.is_zipfile(zip_path):
+            return False, actual_sha, "Export file is not a valid ZIP archive."
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            bad_member = zf.testzip()
+            if bad_member is not None:
+                return False, actual_sha, f"Corrupted ZIP entry: {bad_member}"
+            actual_names = sorted(n for n in zf.namelist() if not n.endswith("/"))
+            if not actual_names:
+                return False, actual_sha, "Export ZIP archive is empty."
+            if isinstance(expected_manifest, dict):
+                expected_hashes = expected_manifest.get("fileHashes")
+                expected_files = sorted(expected_manifest.get("files") or [])
+                if expected_files and actual_names != expected_files:
+                    return False, actual_sha, "Export ZIP file list differs from build manifest."
+                if isinstance(expected_hashes, dict) and expected_hashes:
+                    for rel in actual_names:
+                        exp_h = expected_hashes.get(rel)
+                        if not exp_h:
+                            return False, actual_sha, f"Unexpected ZIP entry: {rel}"
+                        if _sha256_bytes(zf.read(rel)) != exp_h:
+                            return False, actual_sha, f"Export ZIP content hash mismatch: {rel}"
+        return True, actual_sha, ""
+    except (OSError, zipfile.BadZipFile, RuntimeError, ValueError) as exc:
+        return False, "", f"Export ZIP verification failed: {exc}"
+
+
+_HARDLINK_UNSUPPORTED_ERRNOS = {
+    code
+    for code in (
+        getattr(errno, "EPERM", None),
+        getattr(errno, "EOPNOTSUPP", None),
+        getattr(errno, "ENOTSUP", None),
+        getattr(errno, "EXDEV", None),
+        getattr(errno, "EMLINK", None),
+        getattr(errno, "EINVAL", None),
+    )
+    if code is not None
+}
+_HARDLINK_UNSUPPORTED_WINERRORS = {1, 5, 50, 1142}
+
+
+def _is_hardlink_unsupported_error(exc: OSError) -> bool:
+    return (exc.errno in _HARDLINK_UNSUPPORTED_ERRNOS) or (
+        getattr(exc, "winerror", None) in _HARDLINK_UNSUPPORTED_WINERRORS
+    )
+
+
+def _publish_verified_default_export(
+    tmp_zip: Path,
+    exports_dir: Path,
+    pid: str,
+    artifact_id: str,
+) -> tuple[Path | None, str]:
+    """Publish a verified temporary ZIP into exports_dir without ever overwriting an existing file.
+
+    1) Prefer atomic sibling hardlink (os.link) with unique filename retry on FileExistsError.
+    2) If the underlying volume does not support hardlinks (e.g. FAT32/exFAT/SMB/restricted Windows),
+       atomically claim an exclusive new subdirectory via os.mkdir and move the verified archive there.
+    3) Never fall back to os.replace onto a pre-existing destination path.
+    """
+    zip_path = exports_dir / f"{pid}-{artifact_id}.zip"
+    try:
+        for attempt in range(8):
+            try:
+                os.link(tmp_zip, zip_path)
+                return zip_path, ""
+            except FileExistsError:
+                if attempt == 7:
+                    raise
+                zip_path = exports_dir / f"{pid}-{uuid.uuid4().hex[:10]}-{artifact_id}.zip"
+    except OSError as exc:
+        if not _is_hardlink_unsupported_error(exc):
+            return None, str(exc)
+
+    # Hardlinks unsupported on this volume: publish into a brand-new exclusive directory (atomic os.mkdir).
+    try:
+        for attempt in range(8):
+            unique_dir = exports_dir / f"{pid}-{uuid.uuid4().hex[:10]}-{artifact_id}"
+            try:
+                os.mkdir(unique_dir)
+            except FileExistsError:
+                if attempt == 7:
+                    raise
+                continue
+            target_path = unique_dir / f"{pid}-{artifact_id}.zip"
+            try:
+                if target_path.exists() or target_path.is_symlink():
+                    raise FileExistsError(f"Unexpected existing file in export directory: {target_path}")
+                os.replace(tmp_zip, target_path)
+                return target_path, ""
+            except OSError:
+                try:
+                    unique_dir.rmdir()
+                except OSError:
+                    pass
+                raise
+    except OSError as exc:
+        return None, str(exc)
+    return None, "Exhausted unique export target attempts"
+
+
 def export_web_project(
     project_root: str | Path,
     *,
@@ -527,14 +644,47 @@ def export_web_project(
     zip_path = Path(output_zip).resolve() if output_zip else (exports_dir / f"{pid}-{artifact_id}.zip")
     zip_path.parent.mkdir(parents=True, exist_ok=True)
 
+    # Publish verified default exports without replacing an existing user file.
+    tmp_zip = zip_path.parent / f".{zip_path.name}.{uuid.uuid4().hex[:8]}.tmp"
     exported_files: list[str] = []
-    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        for rel in sorted(manifest.get("files") or []):
-            p = snap_dir / rel
-            if not p.is_file():
-                continue
-            zf.write(p, arcname=rel)
-            exported_files.append(rel)
+    try:
+        with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for rel in sorted(manifest.get("files") or []):
+                p = snap_dir / rel
+                if not p.is_file():
+                    continue
+                zf.write(p, arcname=rel)
+                exported_files.append(rel)
+        zip_ok, zip_sha, zip_err = verify_export_zip_integrity(tmp_zip, expected_manifest=manifest)
+        if not zip_ok:
+            return {
+                "ok": False,
+                "code": "EXPORT_CORRUPTED",
+                "stage": "web.export",
+                "error": f"Export archive failed integrity check before publish: {zip_err}",
+                "projectId": pid,
+                "artifactId": artifact_id,
+            }
+        if output_zip:
+            os.replace(tmp_zip, zip_path)
+        else:
+            published_path, pub_err = _publish_verified_default_export(tmp_zip, exports_dir, pid, artifact_id)
+            if published_path is None:
+                return {
+                    "ok": False,
+                    "stage": "web.export",
+                    "code": "EXPORT_PUBLISH_FAILED",
+                    "projectId": pid,
+                    "artifactId": artifact_id,
+                    "error": pub_err or "Failed to publish export archive without overwriting existing files.",
+                }
+            zip_path = published_path
+    finally:
+        if tmp_zip.exists():
+            try:
+                tmp_zip.unlink()
+            except OSError:
+                pass
 
     return {
         "ok": True,
@@ -543,7 +693,9 @@ def export_web_project(
         "artifactDigest": str(manifest.get("artifactDigest") or ""),
         "sourceRevision": str(manifest.get("sourceRevision") or ""),
         "exportZipPath": str(zip_path),
-        "exportDirPath": str(snap_dir),
+        "exportDirPath": str(zip_path.parent),
+        "zipSha256": zip_sha,
+        "snapshotDir": str(snap_dir),
         "fileCount": len(exported_files),
         "files": exported_files,
         "sizeBytes": zip_path.stat().st_size,

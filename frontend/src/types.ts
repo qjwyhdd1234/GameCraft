@@ -1639,3 +1639,34 @@ export interface CockpitAccountsResponse {
   runtimeTarget?: string;
   message?: string;
 }
+
+export interface WebPreviewState {
+  ok?: boolean;
+  projectId: string;
+  projectName?: string;
+  projectKind?: string;
+  projectRoot?: string;
+  running: boolean;
+  url: string;
+  port?: number;
+  artifactId: string;
+  sourceRevision: string;
+  artifactDigest?: string;
+  currentSourceRevision?: string;
+  stale?: boolean;
+  serveDir?: string;
+  lifecycleGen?: number;
+  uptimeSeconds?: number;
+  inputOwner: "user" | "ai" | "none" | string;
+  inputEpoch: number;
+  buildSeq?: number;
+  latestArtifactId?: string;
+  latestSourceRevision?: string;
+  lastBuildError?: string;
+  lastExportZipPath?: string;
+  externalWindowOpen?: boolean;
+  hasIndexHtml?: boolean;
+  fileCount?: number;
+  recentBuilds?: string[];
+  recentExports?: string[];
+}

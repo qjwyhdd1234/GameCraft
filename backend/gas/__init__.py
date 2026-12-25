@@ -10,7 +10,7 @@ def _package_version() -> str:
     try:
         return json.loads((root / "version.json").read_text(encoding="utf-8"))["version"]
     except (OSError, ValueError, KeyError):
-        return "0.10.10"
+        return "0.10.11"
 
 
 __version__ = _package_version()

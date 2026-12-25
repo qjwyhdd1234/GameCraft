@@ -161,17 +161,47 @@ def infer_read_query_key(
 
 
 def infer_operation_effect(tool: str, args: dict | None = None) -> str:
-    if tool.endswith((".create", ".attach")):
+    t = str(tool or "").strip().lower()
+    if t == "web.build":
+        return "build"
+    if t in ("web.export", "mini.export"):
+        return "export"
+    if t == "web.verify":
+        return "verify"
+    if t == "web.initialize":
         return "create"
-    if tool.endswith((".patch", ".edit", ".refine", ".sync", ".apply")):
-        return "modify"
-    if tool.endswith((".delete", ".remove")):
-        return "delete"
-    if tool.endswith(".undo"):
-        return "undo"
-    if tool.endswith((".control", ".trigger")):
+    if t == "web.preview":
         return "run"
-    if tool.endswith((".read", ".read_range", ".list", ".inspect", ".overview", ".check", ".search", ".output", ".capture", ".resolve", ".probe")):
+    if t.endswith((".create", ".attach")):
+        return "create"
+    if t.endswith((".patch", ".edit", ".refine", ".sync", ".apply", ".replace_file")):
+        return "modify"
+    if t.endswith((".delete", ".remove")):
+        return "delete"
+    if t.endswith(".undo"):
+        return "undo"
+    if t.endswith((".control", ".trigger")):
+        return "run"
+    if t.endswith(
+        (
+            ".read",
+            ".read_range",
+            ".read_many",
+            ".list",
+            ".inspect",
+            ".overview",
+            ".check",
+            ".search",
+            ".output",
+            ".capture",
+            ".resolve",
+            ".probe",
+            ".status",
+            ".logs",
+            ".history",
+            ".compare",
+        )
+    ):
         return "read"
     return "modify"
 
@@ -190,6 +220,12 @@ def effect_matches(goal_effect: str, op_effect: str) -> bool:
         return True
     if ge in ("remove", "delete") and oe in ("remove", "delete"):
         return True
+    if ge == "build":
+        return oe == "build"
+    if ge == "export":
+        return oe == "export"
+    if ge in ("verify", "check"):
+        return oe in ("verify", "check")
     return False
 
 

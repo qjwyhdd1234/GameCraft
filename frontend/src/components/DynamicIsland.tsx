@@ -574,10 +574,11 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
   useEffect(() => {
     if (!capsuleText) { setCaptionVisible(false); return; }
     setCaptionVisible(true);
-    if (capsuleBusy) return;
-    const t = window.setTimeout(() => setCaptionVisible(false), 10000);
+    if (capsuleBusy && !voiceErr) return;
+    const timeoutMs = voiceErr ? 4500 : 10000;
+    const t = window.setTimeout(() => setCaptionVisible(false), timeoutMs);
     return () => window.clearTimeout(t);
-  }, [capsuleText, capsuleBusy, open]);
+  }, [capsuleText, capsuleBusy, open, voiceErr]);
 
   // Compact status text
   const compactText = isBusy
@@ -669,7 +670,7 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
         {/* Single Apple Liquid Glass Dynamic Island Shell */}
         <div
           data-expand-mode={expandMode}
-          className={`di-shell ${open ? "is-open" : ""} ${siriAwake || builtinSpeaking || aiStreaming || nativeVoice?.vadSpeaking ? "is-siri-awake" : siriStandby ? "is-siri-standby" : ""} ${isBusy ? "is-busy" : ""} ${showCaption ? "has-voice-inline" : ""} ${showCaption && capsuleText.length > 24 ? "is-voice-long" : ""} ${showCaption && capsuleText.length > 68 ? "is-voice-xl" : ""} ${showCaption && voiceErr ? "is-voice-warn" : ""} ${attentionCount > 0 && !isBusy ? "is-warn" : ""}`}
+          className={`di-shell ${open ? "is-open" : ""} ${siriAwake || builtinSpeaking || aiStreaming || nativeVoice?.vadSpeaking ? "is-siri-awake" : siriStandby ? "is-siri-standby" : ""} ${isBusy ? "is-busy" : ""} ${showCaption ? "has-voice-inline" : ""} ${showCaption && !voiceErr && capsuleText.length > 24 ? "is-voice-long" : ""} ${showCaption && !voiceErr && capsuleText.length > 68 ? "is-voice-xl" : ""} ${showCaption && voiceErr ? "is-voice-warn" : ""} ${attentionCount > 0 && !isBusy ? "is-warn" : ""}`}
         >
           {/* GPU-lightweight aurora ring (mounted ONLY when busy or alert) */}
           {(isBusy || attentionCount > 0) && <div className="di-aurora" aria-hidden="true" />}
@@ -810,6 +811,20 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
             {showCaption && capsuleText && (
               <div className={`di-inline-voice ${voiceErr ? "kind-warn" : ""}`} role="button" tabIndex={0} aria-label="查看语音回复" onClick={onToggle} onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") onToggle(); }} title="点击展开完整灵动岛">
                 <div className="di-vc-body" role="status" aria-live="polite">{capsuleText}</div>
+                {voiceErr && (
+                  <button
+                    type="button"
+                    className="di-inline-voice-dismiss"
+                    aria-label="关闭语音提示"
+                    title="关闭语音提示"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setCaptionVisible(false);
+                    }}
+                  >
+                    ×
+                  </button>
+                )}
               </div>
             )}
 

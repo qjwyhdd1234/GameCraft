@@ -369,7 +369,10 @@ class TestAudit5595520Baseline(unittest.TestCase):
         self.assertGreaterEqual(len(placed_ids), 1, f"Expected placed object IDs in apply response: {app_body}")
 
         # 4. Writeback from draft must find linked map objects
-        wb = client.post("/api/workbench/flow/writeback", json={"draftId": draft_id, "scope": "all"})
+        wb = client.post(
+            "/api/workbench/flow/writeback",
+            json={"draftId": draft_id, "projectId": "project-A", "scope": "all"},
+        )
         wb_body = wb.json()
         self.assertTrue(wb_body.get("ok"), f"Writeback after 2-step map scatter failed: {wb_body}")
 

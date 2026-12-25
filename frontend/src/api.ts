@@ -28,6 +28,7 @@ import type {
   ProxyNodesResponse,
   QaModelReport,
   QaScriptReport,
+  WebPreviewState,
   QaSecurityReport,
   QaUiReport,
   SearchFileItem,
@@ -1099,4 +1100,65 @@ export const api = {
       method: "POST",
       body: JSON.stringify(body),
     }),
+
+  // Wave 1.4: Web Game Desktop Preview, Takeover, Build & Export
+  getWebState: (projectId?: string) =>
+    req<WebPreviewState>(
+      `/api/web/state${projectId ? `?projectId=${encodeURIComponent(projectId)}` : ""}`
+    ),
+  buildWebProject: (projectId?: string) =>
+    req<{ ok: boolean; build?: any; state: WebPreviewState }>("/api/web/build", {
+      method: "POST",
+      body: JSON.stringify(projectId ? { projectId } : {}),
+    }),
+  startWebPreview: (projectId?: string, opts?: { artifactId?: string; autoBuild?: boolean }) =>
+    req<{ ok: boolean; error?: string; preview?: any; state: WebPreviewState }>("/api/web/preview/start", {
+      method: "POST",
+      body: JSON.stringify({
+        ...(projectId ? { projectId } : {}),
+        ...(opts?.artifactId ? { artifactId: opts.artifactId } : {}),
+        ...(opts?.autoBuild !== undefined ? { autoBuild: opts.autoBuild } : {}),
+      }),
+    }),
+  reloadWebPreview: (projectId?: string) =>
+    req<{ ok: boolean; error?: string; preview?: any; state: WebPreviewState }>("/api/web/preview/reload", {
+      method: "POST",
+      body: JSON.stringify(projectId ? { projectId } : {}),
+    }),
+  stopWebPreview: (projectId?: string) =>
+    req<{ ok: boolean; preview?: any; state: WebPreviewState }>("/api/web/preview/stop", {
+      method: "POST",
+      body: JSON.stringify(projectId ? { projectId } : {}),
+    }),
+  takeoverWebPreview: (projectId: string | undefined, owner: "user" | "ai" | "none", expectedEpoch?: number) =>
+    req<{ ok: boolean; takeover?: any; state: WebPreviewState }>("/api/web/preview/takeover", {
+      method: "POST",
+      body: JSON.stringify({
+        ...(projectId ? { projectId } : {}),
+        owner,
+        ...(expectedEpoch !== undefined ? { expectedEpoch } : {}),
+      }),
+    }),
+  openWebPreviewWindow: (projectId?: string) =>
+    req<{ ok: boolean; error?: string; window?: any; state: WebPreviewState }>("/api/web/preview/open-window", {
+      method: "POST",
+      body: JSON.stringify(projectId ? { projectId } : {}),
+    }),
+  exportWebProject: (projectId?: string, artifactId?: string) =>
+    req<{ ok: boolean; export?: any; state: WebPreviewState }>("/api/web/export", {
+      method: "POST",
+      body: JSON.stringify({
+        ...(projectId ? { projectId } : {}),
+        ...(artifactId ? { artifactId } : {}),
+      }),
+    }),
+  openWebExportDir: (projectId?: string) =>
+    req<{ ok: boolean; path: string }>("/api/web/export/open-dir", {
+      method: "POST",
+      body: JSON.stringify(projectId ? { projectId } : {}),
+    }),
+  getWebLogs: (projectId?: string, limit = 50) =>
+    req<{ ok: boolean; running: boolean; logs: Array<{ ts: number; level: string; source: string; message: string }> }>(
+      `/api/web/logs?limit=${limit}${projectId ? `&projectId=${encodeURIComponent(projectId)}` : ""}`
+    ),
 };

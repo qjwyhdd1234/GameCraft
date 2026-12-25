@@ -1,9 +1,284 @@
 """Only confirmed host operations establish a mutation, never model or CLI text."""
 
 from datetime import datetime, timezone
+import hashlib
 import json
+from pathlib import Path
+import zipfile
 from ..diagnostics import record_turn_diagnostic
 from .contracts import effect_matches, normalize_target
+
+
+_ABSTRACT_CONTAINER_TARGETS = frozenset(
+    {
+        "web",
+        "web.project",
+        "web.snapshot",
+        "web.game",
+        "web.browser",
+        "web.zip",
+        "web.build",
+        "web.export",
+        "web.verify",
+        "project",
+        "game",
+        "game_files",
+        "browser",
+        "zip",
+        "export",
+        "build",
+        "verify",
+    }
+)
+
+
+def _ev_target_set(ev: dict) -> set[str]:
+    ts: set[str] = set()
+    t0 = normalize_target(ev.get("target", ""))
+    if t0:
+        ts.add(t0)
+    for alias in (ev.get("targetAliases") or []):
+        na = normalize_target(alias)
+        if na:
+            ts.add(na)
+    return ts
+
+
+def _is_abstract_target(target: str) -> bool:
+    nt = normalize_target(target).lower()
+    if not nt:
+        return False
+    return nt in _ABSTRACT_CONTAINER_TARGETS
+
+
+def _looks_like_concrete_selector_or_path(target: str) -> bool:
+    raw = str(target or "").strip()
+    if not raw:
+        return False
+    if raw.startswith(("#", ".", "[")):
+        return True
+    if "/" in raw or "\\" in raw:
+        return True
+    # Dotted state path or filename with extension (e.g. player.x, src/game.js, index.html)
+    if "." in raw and not _is_abstract_target(raw):
+        return True
+    return False
+
+
+def _zip_file_valid(zip_path: str, expected_stamp: str = "") -> bool:
+    try:
+        p = Path(zip_path)
+        if not zip_path or p.is_symlink() or not p.is_file():
+            return False
+        if expected_stamp:
+            with p.open("rb") as stream:
+                if hashlib.file_digest(stream, "sha256").hexdigest() != expected_stamp:
+                    return False
+        if not zipfile.is_zipfile(p):
+            return False
+        with zipfile.ZipFile(p, "r") as zf:
+            if zf.testzip() is not None:
+                return False
+            return True
+    except (OSError, zipfile.BadZipFile, RuntimeError):
+        return False
+
+
+def evaluate_goals(
+    goals: list[dict] | None,
+    *,
+    goal_evidence: list[dict] | None = None,
+    all_verified_writes: list[dict] | None = None,
+    failed_write_targets: set[str] | None = None,
+    project_id: str = "",
+) -> tuple[str, list[dict]]:
+    """Evaluate declared goals strictly against host-verified, non-stale, scoped evidence."""
+    goals_list = list(goals or [])
+    if not goals_list:
+        return "unlisted", []
+    failed_targets = set(failed_write_targets or ())
+    exp_pid = str(project_id or "").strip()
+
+    # Build unified evidence pool: explicit goal_evidence first, then fallback to verified_writes for direct unit callers.
+    records: list[dict] = []
+    seen_call_ids: set[str] = set()
+    for ev in (goal_evidence or ()):
+        if not isinstance(ev, dict):
+            continue
+        cid = str(ev.get("callId") or ev.get("id") or "").strip()
+        if cid:
+            seen_call_ids.add(cid)
+        records.append(ev)
+    for w in (all_verified_writes or ()):
+        if not isinstance(w, dict):
+            continue
+        cid = str(w.get("callId") or w.get("id") or "").strip()
+        if cid and cid in seen_call_ids:
+            continue
+        records.append(
+            {
+                "callId": cid,
+                "goalId": str(w.get("goalId") or "").strip(),
+                "projectId": str(w.get("projectId") or exp_pid),
+                "tool": str(w.get("tool") or ""),
+                "effect": str(w.get("effect") or "modify"),
+                "target": str(w.get("target") or ""),
+                "targetAliases": list(w.get("targetAliases") or ()),
+                "mutated": bool(w.get("mutated", True)),
+                "verified": bool(w.get("verified", True)),
+                "sourceRevision": str(w.get("sourceRevision") or ""),
+                "artifactId": str(w.get("artifactId") or ""),
+                "artifactDigest": str(w.get("artifactDigest") or ""),
+                "exportZipPath": str(w.get("exportZipPath") or ""),
+                "verifiedLevel": str(w.get("verifiedLevel") or ""),
+                "stale": bool(w.get("stale", False)),
+            }
+        )
+
+    def _substantively_proves(g_id: str, g_target: str, g_effect: str, ev: dict) -> tuple[bool, str]:
+        if ev.get("verified") is not True:
+            return False, "unverified"
+        ev_pid = str(ev.get("projectId") or "").strip()
+        if exp_pid and ev_pid and ev_pid != exp_pid:
+            return False, "wrong_project"
+        if not effect_matches(g_effect, ev.get("effect", "")):
+            return False, "effect_mismatch"
+
+        ev_tool = str(ev.get("tool") or "").strip().lower()
+        ev_gid = str(ev.get("goalId") or "").strip()
+        ev_targets = _ev_target_set(ev)
+
+        if g_effect == "export":
+            if ev_tool and ev_tool not in ("web.export", "mini.export"):
+                return False, "wrong_tool"
+            zip_path = str(ev.get("exportZipPath") or "").strip()
+            if not zip_path:
+                return False, "missing_export_artifact"
+            if not _zip_file_valid(zip_path, str(ev.get("exportStamp") or "")):
+                return False, "invalid_export_file"
+            if ev_gid and g_id and ev_gid != g_id and g_target not in ev_targets:
+                return False, "goal_id_mismatch"
+        elif g_effect == "build":
+            if ev_tool and ev_tool != "web.build":
+                return False, "wrong_tool"
+            if not str(ev.get("artifactId") or "").strip():
+                return False, "missing_build_artifact"
+            if ev_gid and g_id and ev_gid != g_id and g_target not in ev_targets:
+                return False, "goal_id_mismatch"
+        elif g_effect in ("verify", "check"):
+            if ev_tool and ev_tool not in ("web.verify", "playtest.control", "playtest.output", "script.check"):
+                return False, "wrong_tool"
+            if ev_tool == "web.verify" and str(ev.get("verifiedLevel") or "") != "interaction_verified":
+                return False, "not_interaction_verified"
+            if ev_gid and g_id and ev_gid != g_id and g_target not in ev_targets:
+                return False, "goal_id_mismatch"
+            if ev_tool == "web.verify":
+                observed = normalize_target(ev.get("observedTarget") or "")
+                concrete_target = _looks_like_concrete_selector_or_path(g_target)
+                explicitly_bound = bool(g_id and ev_gid == g_id)
+                if concrete_target:
+                    if g_target not in ev_targets and g_target != observed:
+                        return False, "target_mismatch"
+                elif not _is_abstract_target(g_target):
+                    # Descriptive goal label (e.g. "player_movement"): require explicit goalId or exact target match.
+                    if not (explicitly_bound or g_target in ev_targets or (observed and g_target == observed)):
+                        return False, "target_mismatch"
+        elif g_effect in ("create", "modify", "patch", "edit", "update", "write", "delete", "remove", "undo"):
+            if ev.get("mutated") is not True:
+                return False, "not_mutated"
+            if _is_abstract_target(g_target):
+                if not ((g_id and ev_gid == g_id) or g_target in ev_targets):
+                    return False, "target_mismatch"
+            else:
+                if g_target not in ev_targets:
+                    return False, "target_mismatch"
+        else:
+            # Other effects (e.g. run, read): require matching target or matching goalId with compatible effect.
+            if not (g_target in ev_targets or (g_id and ev_gid == g_id and _is_abstract_target(g_target))):
+                return False, "target_mismatch"
+
+        if ev.get("stale") is True:
+            return False, "stale"
+        return True, "ok"
+
+    unsatisfied: list[dict] = []
+    claimed_unbound_verify_indices: set[int] = set()
+    for g in goals_list:
+        g_id = str(g.get("id") or "").strip()
+        g_target = normalize_target(g.get("target", ""))
+        g_effect = str(g.get("effect") or "").strip().lower()
+        if not g_target:
+            unsatisfied.append(
+                {
+                    "goalId": g_id,
+                    "tool": "",
+                    "target": g_target,
+                    "effect": g_effect,
+                    "errorCode": "GOAL_UNSATISFIED",
+                    "reason": f"目标 {g_id or '(未命名)'} 缺少有效目标对象。",
+                }
+            )
+            continue
+        if g_target in failed_targets:
+            unsatisfied.append(
+                {
+                    "goalId": g_id,
+                    "tool": "",
+                    "target": g_target,
+                    "effect": g_effect,
+                    "errorCode": "GOAL_FAILED",
+                    "reason": f"目标 {g_target}（{g_effect}）存在未解决写入失败。",
+                }
+            )
+            continue
+        matched_fresh = False
+        saw_stale = False
+        for idx, ev in enumerate(records):
+            ev_gid = str(ev.get("goalId") or "").strip()
+            if (
+                g_effect in ("verify", "check")
+                and str(ev.get("tool") or "").strip().lower() == "web.verify"
+                and not ev_gid
+                and idx in claimed_unbound_verify_indices
+            ):
+                continue
+            ok_ev, reason = _substantively_proves(g_id, g_target, g_effect, ev)
+            if ok_ev:
+                matched_fresh = True
+                if (
+                    g_effect in ("verify", "check")
+                    and str(ev.get("tool") or "").strip().lower() == "web.verify"
+                    and not ev_gid
+                ):
+                    claimed_unbound_verify_indices.add(idx)
+                break
+            if reason == "stale":
+                saw_stale = True
+        if not matched_fresh:
+            if saw_stale:
+                unsatisfied.append(
+                    {
+                        "goalId": g_id,
+                        "tool": "",
+                        "target": g_target,
+                        "effect": g_effect,
+                        "errorCode": "STALE_EVIDENCE",
+                        "reason": f"目标 {g_target}（{g_effect}）对应证据已因后续源码改动而过期，尚未重新核验。",
+                    }
+                )
+            else:
+                unsatisfied.append(
+                    {
+                        "goalId": g_id,
+                        "tool": "",
+                        "target": g_target,
+                        "effect": g_effect,
+                        "errorCode": "GOAL_UNSATISFIED",
+                        "reason": f"目标 {g_target}（{g_effect}）缺少已核验的宿主证据。",
+                    }
+                )
+
+    return ("satisfied" if not unsatisfied else "incomplete"), unsatisfied
 
 
 def brief(journal, rid):
@@ -77,6 +352,10 @@ def summarize_turn(
     outcome: str = "",
     verified_writes: list[dict] | None = None,
     prior_verified_writes: list[dict] | None = None,
+    verified_goal_ids: set[str] | None = None,
+    goal_evidence: list[dict] | None = None,
+    stale_evidence_items: list[dict] | None = None,
+    project_id: str = "",
     unresolved_failures: list[dict] | None = None,
     recovered_failures: list[dict] | None = None,
     goals: list[dict] | None = None,
@@ -93,6 +372,7 @@ def summarize_turn(
     all_verified = list(prior_verified_writes or []) + writes
     failures = list(unresolved_failures or [])
     goals_list = list(goals or [])
+    stale_items = [dict(x) for x in (stale_evidence_items or ()) if isinstance(x, dict)]
     changed = len(writes) > 0
     failed_write_targets = {
         normalize_target(f.get("target", ""))
@@ -102,36 +382,13 @@ def summarize_turn(
     has_failure = len(failures) > 0
     has_failed_write = any(f.get("effect", "modify") != "read" for f in failures)
 
-    def _write_target_set(w: dict) -> set[str]:
-        ts = set()
-        t0 = normalize_target(w.get("target", ""))
-        if t0:
-            ts.add(t0)
-        for alias in (w.get("targetAliases") or []):
-            na = normalize_target(alias)
-            if na:
-                ts.add(na)
-        return ts
-
-    if not goals_list:
-        goal_coverage = "unlisted"
-    else:
-        all_matched = True
-        for g in goals_list:
-            g_target = normalize_target(g.get("target", ""))
-            g_effect = str(g.get("effect") or "").strip().lower()
-            if not g_target or g_target in failed_write_targets:
-                all_matched = False
-                break
-            matched = any(
-                g_target in _write_target_set(w)
-                and effect_matches(g_effect, w.get("effect", "modify"))
-                for w in all_verified
-            )
-            if not matched:
-                all_matched = False
-                break
-        goal_coverage = "satisfied" if all_matched else "incomplete"
+    goal_coverage, unsatisfied_goals = evaluate_goals(
+        goals_list,
+        goal_evidence=goal_evidence,
+        all_verified_writes=all_verified,
+        failed_write_targets=failed_write_targets,
+        project_id=project_id,
+    )
 
     ek = str(exit_kind or "").strip()
 
@@ -153,6 +410,7 @@ def summarize_turn(
             and not has_partial_op
             and not has_failed_write
             and goal_coverage in ("satisfied", "unlisted")
+            and not stale_items
         )
         else []
     )
@@ -162,6 +420,7 @@ def summarize_turn(
         else list(failures)
     )
     has_blocking_failure = len(blocking_failures) > 0
+    has_stale_evidence = len(stale_items) > 0
 
     if unknown:
         mutation_status = "unknown"
@@ -170,6 +429,7 @@ def summarize_turn(
         and (
             has_failed_write
             or goal_coverage == "incomplete"
+            or has_stale_evidence
             or outcome in ("cannot_complete", "declined")
         )
     ):
@@ -195,9 +455,13 @@ def summarize_turn(
         elif has_partial_op:
             status = "partial"
         elif changed:
-            status = "partial" if (has_blocking_failure or goal_coverage == "incomplete") else "completed"
+            status = (
+                "partial"
+                if (has_blocking_failure or goal_coverage == "incomplete" or has_stale_evidence)
+                else "completed"
+            )
         else:
-            if has_blocking_failure:
+            if has_blocking_failure or goal_coverage == "incomplete" or has_stale_evidence:
                 status = "blocked"
             elif outcome == "completed":
                 status = "blocked"
@@ -209,9 +473,9 @@ def summarize_turn(
         # Backward compatibility when legacy callers pass prior_state directly.
         if prior_state in ("completed", "answered", "waiting_user", "awaiting_approval", "partial", "blocked", "cancelled", "unknown"):
             status = prior_state
-            if status in ("completed", "answered") and not changed and has_failure:
+            if status in ("completed", "answered") and not changed and (has_failure or goal_coverage == "incomplete" or has_stale_evidence):
                 status = "blocked"
-            elif status == "completed" and changed and (has_blocking_failure or goal_coverage == "incomplete"):
+            elif status == "completed" and changed and (has_blocking_failure or goal_coverage == "incomplete" or has_stale_evidence):
                 status = "partial"
             elif status == "completed" and not changed and outcome == "completed":
                 status = "blocked"
@@ -275,8 +539,10 @@ def summarize_turn(
         reason = str(blocking_failures[-1].get("summary") or blocking_failures[-1].get("target") or "操作未通过。")[:220]
     elif outcome == "completed" and not changed:
         reason = "没有已验证的写入回执，无法确认修改。"
+    elif has_stale_evidence:
+        reason = str(stale_items[-1].get("reason") or "部分验证或导出证据已因后续改动过期。")[:220]
     elif goal_coverage == "incomplete":
-        reason = "部分已登记目标尚未完成。"
+        reason = str(unsatisfied_goals[0].get("reason") if unsatisfied_goals else "部分已登记目标尚未完成。")[:220]
     else:
         reason = final_reply[:220]
 
@@ -300,6 +566,8 @@ def summarize_turn(
         changed=changed,
         blockingFailures=blocking_failures,
         warnings=exploratory_read_failures,
+        unsatisfiedGoals=unsatisfied_goals,
+        staleEvidenceItems=stale_items,
     )
 
 
@@ -317,6 +585,9 @@ def finish(
     goals=None,
     verified_writes=None,
     prior_verified_writes=None,
+    verified_goal_ids=None,
+    goal_evidence=None,
+    stale_evidence_items=None,
     unresolved_failures=None,
     recovered_failures=None,
     error_reason="",
@@ -353,6 +624,10 @@ def finish(
         outcome=outcome,
         verified_writes=verified_writes,
         prior_verified_writes=prior_verified_writes,
+        verified_goal_ids=verified_goal_ids,
+        goal_evidence=goal_evidence,
+        stale_evidence_items=stale_evidence_items,
+        project_id=pid,
         unresolved_failures=unresolved_failures,
         recovered_failures=recovered_list,
         goals=goals,
@@ -371,6 +646,8 @@ def finish(
     host_summary = summary["hostSummary"]
     failures_list = list(summary.get("blockingFailures") or [])
     warnings_list = list(summary.get("warnings") or [])
+    unsatisfied_goals_list = list(summary.get("unsatisfiedGoals") or [])
+    stale_items_list = list(summary.get("staleEvidenceItems") or [])
     approval_payload = pending_approval if isinstance(pending_approval, dict) else None
 
     if model_authored is None:
@@ -390,6 +667,71 @@ def finish(
         system_error_text = str(error_reason or summary["reply"] or "")
 
     final_reply = summary["reply"] if is_model_authored else ""
+
+    model_claims_done = bool(
+        is_model_authored
+        and effective_ek in ("finish", "final")
+        and outcome not in ("cannot_complete", "declined")
+    )
+    reply_conflicts_host = bool(model_claims_done and status in ("partial", "blocked", "unknown"))
+    unfinished_items = [
+        {
+            "tool": str(f.get("tool") or ""),
+            "target": str(f.get("target") or ""),
+            "errorCode": str(f.get("errorCode") or ""),
+            "reason": str(f.get("summary") or f.get("reason") or "")[:180],
+        }
+        for f in failures_list
+    ]
+    seen_unfinished_keys = {
+        (it["errorCode"], it["target"], it["tool"]) for it in unfinished_items
+    }
+    for ug in unsatisfied_goals_list:
+        u_entry = {
+            "goalId": str(ug.get("goalId") or ""),
+            "tool": str(ug.get("tool") or ""),
+            "target": str(ug.get("target") or ""),
+            "effect": str(ug.get("effect") or ""),
+            "errorCode": str(ug.get("errorCode") or "GOAL_UNSATISFIED"),
+            "reason": str(ug.get("reason") or "")[:180],
+        }
+        ukey = (u_entry["errorCode"], u_entry["target"], u_entry["tool"])
+        if ukey not in seen_unfinished_keys:
+            seen_unfinished_keys.add(ukey)
+            unfinished_items.append(u_entry)
+    for st in stale_items_list:
+        s_entry = {
+            "tool": str(st.get("tool") or ""),
+            "target": str(st.get("target") or ""),
+            "errorCode": str(st.get("errorCode") or "STALE_EVIDENCE"),
+            "reason": str(st.get("reason") or "")[:180],
+        }
+        skey = (s_entry["errorCode"], s_entry["target"], s_entry["tool"])
+        # Avoid duplicating when an unsatisfied goal already flagged STALE_EVIDENCE for the same target/tool
+        if skey not in seen_unfinished_keys and not any(
+            it.get("errorCode") == "STALE_EVIDENCE" and (not s_entry["target"] or it.get("target") == s_entry["target"])
+            for it in unfinished_items
+        ):
+            seen_unfinished_keys.add(skey)
+            unfinished_items.append(s_entry)
+    host_verification = {
+        "status": status,
+        "initialStatus": status,
+        "ok": ok,
+        "verifiedWritesCount": len(writes),
+        "blockingFailuresCount": len(failures_list),
+        "unsatisfiedGoalsCount": len(unsatisfied_goals_list),
+        "staleEvidenceCount": len(stale_items_list),
+        "unfinishedItems": unfinished_items,
+        "conflictWithModelReply": reply_conflicts_host,
+        "undoable": undoable,
+        "initialUndoable": undoable,
+        "currentUndoable": undoable,
+        "undone": False,
+    }
+    if reply_conflicts_host:
+        conflict_note = "宿主核验发现未完成或失败项（与模型答复不一致），请以宿主核验状态为准并按需撤销。"
+        host_summary = f"{conflict_note} {host_summary}".strip() if host_summary else conflict_note
 
     receipt = dict(
         operationId=ctx["operationId"],
@@ -412,6 +754,7 @@ def finish(
         pendingOperationId=approval_payload.get("id") if approval_payload else None,
         pendingApproval=approval_payload,
         hostSummary=host_summary,
+        hostVerification=host_verification,
         recoveredFailureCount=len(recovered_list),
         recoveredFailures=recovered_list,
         reason=summary["reason"],
@@ -533,6 +876,7 @@ def finish(
         mutationConfirmed=changed,
         metrics=metrics,
         operationReceipt=receipt,
+        hostVerification=host_verification,
         hostReceipt={"summary": host_summary, "items": host_receipts} if (host_receipts or host_summary) else None,
         pendingApproval=approval_payload,
         **({"providerReceivedImages": provider_images} if provider_images else {}),

@@ -64,6 +64,11 @@ class TurnTelemetry:
         self.enabled = bool(enabled)
         self.started_at = time.perf_counter()
         self.first_useful_at: float | None = None
+        self.first_write_at: float | None = None
+        self.first_build_at: float | None = None
+        self.first_render_at: float | None = None
+        self.first_interaction_verified_at: float | None = None
+        self.first_playable_at: float | None = None
         self.completed_at: float | None = None
         self.tool_spans: list[ToolSpan] = []
         self.provider_spans: list[ProviderSpan] = []
@@ -71,6 +76,19 @@ class TurnTelemetry:
     def mark_first_useful(self) -> None:
         if self.enabled and self.first_useful_at is None:
             self.first_useful_at = time.perf_counter()
+
+    def mark_milestone(self, name: str) -> None:
+        if not self.enabled:
+            return
+        attr = {
+            "write": "first_write_at",
+            "build": "first_build_at",
+            "render": "first_render_at",
+            "interaction_verified": "first_interaction_verified_at",
+            "playable": "first_playable_at",
+        }.get(name)
+        if attr and getattr(self, attr) is None:
+            setattr(self, attr, time.perf_counter())
 
     def mark_completed(self) -> None:
         if self.enabled:
@@ -163,11 +181,19 @@ class TurnTelemetry:
 
         known_calls = sum(1 for p in self.provider_spans if p.usage_known)
         unknown_calls = len(self.provider_spans) - known_calls
+        def _rel_ms(ts: float | None) -> float | None:
+            return round(max(0.0, (ts - self.started_at) * 1000.0), 2) if ts is not None else None
+
         return {
             "turnId": self.turn_id,
             "projectId": self.project_id,
             "enabled": self.enabled,
             "firstUsefulMs": first_ms,
+            "firstWriteMs": _rel_ms(self.first_write_at),
+            "firstBuildMs": _rel_ms(self.first_build_at),
+            "firstRenderMs": _rel_ms(self.first_render_at),
+            "firstInteractionVerifiedMs": _rel_ms(self.first_interaction_verified_at),
+            "firstPlayableMs": _rel_ms(self.first_playable_at),
             "completionMs": completion_ms,
             "toolCount": len(self.tool_spans),
             "toolCacheHits": sum(1 for s in self.tool_spans if s.cache_hit),

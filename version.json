@@ -1,7 +1,7 @@
 {
-  "version": "0.10.10",
+  "version": "0.10.11",
   "repo": "https://github.com/qjwyhdd1234/GameCraft",
   "branch": "main",
-  "publishedAt": "2026-12-24",
-  "notes": "GameCraft v0.10.10（Batch 3.0 Round 1 个人开发版 M1）：统一同轮与跨轮写入失败恢复与精确目标校验；修复改选区后 scene.undo 误报选区变化与 script.sync+playtest.control 混跑无法撤销问题；强化外部机械约束识别与拒写；完成 Windows 实机 L2 验收（J01/J04/J07/J09）。"
+  "publishedAt": "2026-12-26",
+  "notes": "GameCraft v0.10.11（Wave 1.4.3.1 稳定闭环版）：完成 Web 游戏自主制作、自然语言选择性撤销与人工修改保护闭环；加固默认导出防覆盖与 4 路并发/非硬链接卷独立目录安全发布；修正当前构建过期误报、导出恢复串包与历史快照去重隔离；修复 CI 双端全量后端测试环境与旧测试桩隔离问题，恢复 macOS ARM64 + Windows x64 双端自动发布。"
 }

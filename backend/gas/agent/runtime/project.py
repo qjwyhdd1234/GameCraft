@@ -124,7 +124,7 @@ SCHEMAS: dict[str, str] = {
     "project.read": "{path} -> content, version (existing UTF-8 project text, max 32 KiB)",
     "project.read_range": "{path, startLine?:1, endLine?:200, maxChars?:16000, cursor?} -> paged lines/chars for large project files (up to 512 KiB)",
     "project.read_many": "{paths: string[] (1..4), startLine?:1, endLine?:200, maxChars?:16000} -> sequential multi-file read within shared JSON budget",
-    "project.search": "{query, path?:'.', glob?:'*.luau', regex?:false, caseSensitive?:false, maxResults?:50} -> matches[{path,line,column,preview}]",
+    "project.search": "{query, path?:'dir or single relative file (default .)', glob?:'*.js', regex?:bool, caseSensitive?:bool, maxResults?:50} -> matches[{path,line,column,preview}]",
     "project.create": "{path, content} create a new text/code file (Roblox: .lua/.luau/.txt; Web/Mini: .js/.mjs/.ts/.html/.css/.json/.svg/.glsl/.txt/.md), max 32 KiB",
     "project.patch": "{path, baseVersion: read.version, oldText, newText} unique exact replacement, 32 KiB each",
     "project.replace_file": "{path, baseVersion: read.version, content} replace an existing file atomically with version guard (max 32 KiB); prefer for full-file rewrites",
@@ -185,6 +185,13 @@ _SECRET = re.compile(
 
 class _Denied(Exception):
     pass
+
+
+class _ProjectError(_Denied):
+    def __init__(self, error_code: str, message: str, hint: str = "") -> None:
+        super().__init__(message)
+        self.error_code = error_code
+        self.hint = hint
 
 
 def _require(condition, message="Invalid project tool arguments"):
@@ -622,7 +629,31 @@ def _write(name, args, ctx, pending, stack):
             _require(_read(folder, archive, max_bytes=limit)[1] == version, "Archive conflict")
     actual, observed, _ = _snapshot(live, filename, max_bytes=limit)
     _require(actual == updated and observed == after, "Readback conflict")
-    return _ok(f"{name} verified", mutated=True, baseVersion=version, version=after, **receipt)
+    extra_readback = {}
+    if undo:
+        if actual is None:
+            extra_readback["readback"] = {"path": path, "restoredAction": "deleted", "version": None}
+        else:
+            changed_preview = ""
+            if isinstance(content, str):
+                old_lines = content.splitlines()
+                new_lines = actual.splitlines()
+                diffs = []
+                for idx in range(max(len(old_lines), len(new_lines))):
+                    ol = old_lines[idx] if idx < len(old_lines) else None
+                    nl = new_lines[idx] if idx < len(new_lines) else None
+                    if ol != nl:
+                        diffs.append(f"L{idx + 1}: {nl if nl is not None else '<removed>'}")
+                        if len(diffs) >= 6:
+                            break
+                changed_preview = "\n".join(diffs)[:400]
+            extra_readback["readback"] = {
+                "path": path,
+                "restoredAction": "restored",
+                "version": after,
+                **({"changedLines": changed_preview} if changed_preview else {}),
+            }
+    return _ok(f"{name} verified", mutated=True, baseVersion=version, version=after, **receipt, **extra_readback)
 
 
 def _parts(path):
@@ -809,15 +840,32 @@ def _search_project(stack, root, data, args, active, text_types=_TEXT):
     try:
         pattern = re.compile(query if use_regex else re.escape(query), flags)
     except re.error as exc:
-        raise _Denied(f"Invalid regex: {exc}")
+        raise _ProjectError("INVALID_REGEX", f"Invalid regex: {exc}", "Fix regex syntax or set regex=false.")
 
     base_parts = [] if rel_base == "." else _parts(rel_base)
-    start_dir = _directory(stack, root, base_parts, data)
     use_posix = _use_posix_dirfd()
 
     matches: list[dict] = []
     files_scanned = 0
     truncated = False
+
+    def _scan_content(rel_posix: str, content: str) -> None:
+        nonlocal truncated
+        for idx, line in enumerate(content.splitlines(), 1):
+            m = pattern.search(line)
+            if not m:
+                continue
+            matches.append(
+                {
+                    "path": rel_posix,
+                    "line": idx,
+                    "column": m.start() + 1,
+                    "preview": line.strip()[:240],
+                }
+            )
+            if len(matches) >= max_results:
+                truncated = True
+                return
 
     def _walk(dir_handle, parts):
         nonlocal files_scanned, truncated
@@ -860,23 +908,84 @@ def _search_project(stack, root, data, args, active, text_types=_TEXT):
                     content, _, _ = _read(dir_handle, item.name, max_bytes=_SEARCH_MAX_FILE_BYTES)
                 except (_Denied, OSError, UnicodeDecodeError):
                     continue
-                for idx, line in enumerate(content.splitlines(), 1):
-                    m = pattern.search(line)
-                    if not m:
-                        continue
-                    matches.append(
-                        {
-                            "path": rel_posix,
-                            "line": idx,
-                            "column": m.start() + 1,
-                            "preview": line.strip()[:240],
-                        }
-                    )
-                    if len(matches) >= max_results:
-                        truncated = True
-                        return
+                _scan_content(rel_posix, content)
 
-    _walk(start_dir, base_parts)
+    # Resolve an explicit single file or directory beneath its validated parent.
+    # Never widen to adjacent files or the whole project on an invalid path.
+    is_file = False
+    parent = None
+    leaf = ""
+    if base_parts:
+        try:
+            parent = _directory(stack, root, base_parts[:-1], data)
+        except FileNotFoundError:
+            raise _ProjectError(
+                "NOT_FOUND",
+                f"Search parent directory for '{rel_base}' not found.",
+                "Verify the relative path via project.list before retrying.",
+            )
+        except NotADirectoryError:
+            raise _ProjectError(
+                "INVALID_PATH",
+                f"Search path '{rel_base}' traverses a non-directory segment.",
+                "Pass a valid relative file or directory path.",
+            )
+        leaf = base_parts[-1]
+        if not use_posix and _is_reparse_or_link(parent / leaf):
+            raise _ProjectError(
+                "ACCESS_DENIED",
+                f"Search path '{rel_base}' is a symbolic link or reparse point.",
+                "Use a regular project file or directory path.",
+            )
+        try:
+            info = os.stat(leaf, dir_fd=parent, follow_symlinks=False) if use_posix else os.lstat(parent / leaf)
+        except FileNotFoundError:
+            raise _ProjectError(
+                "NOT_FOUND",
+                f"Search path '{rel_base}' not found.",
+                "Check the exact relative path with project.list or search its parent directory.",
+            )
+        if stat.S_ISLNK(info.st_mode):
+            raise _ProjectError(
+                "ACCESS_DENIED",
+                f"Search path '{rel_base}' is a symbolic link.",
+                "Use a regular project file or directory path.",
+            )
+        is_file = stat.S_ISREG(info.st_mode)
+        if is_file:
+            if info.st_nlink != 1:
+                raise _ProjectError(
+                    "ACCESS_DENIED",
+                    f"Search path '{rel_base}' has multiple hard links.",
+                    "Use a standard single-link project file.",
+                )
+            if Path(leaf).suffix.lower() not in text_types:
+                raise _ProjectError(
+                    "UNSUPPORTED_FILE",
+                    f"Unsupported search file '{rel_base}'.",
+                    f"Allowed text extensions: {', '.join(sorted(text_types))}.",
+                )
+            if info.st_size > _SEARCH_MAX_FILE_BYTES:
+                raise _ProjectError(
+                    "FILE_TOO_LARGE",
+                    f"Search file '{rel_base}' exceeds {_SEARCH_MAX_FILE_BYTES} bytes.",
+                    "Use project.read_range to inspect large files in slices.",
+                )
+    if is_file and parent is not None:
+        if not glob_pat or fnmatch.fnmatch(leaf, glob_pat) or fnmatch.fnmatch(rel_base, glob_pat):
+            try:
+                content, _, _ = _read(parent, leaf, max_bytes=_SEARCH_MAX_FILE_BYTES)
+            except UnicodeDecodeError:
+                raise _ProjectError(
+                    "UNSUPPORTED_FILE",
+                    f"Search file '{rel_base}' is not valid UTF-8 text.",
+                    "Target a UTF-8 source file.",
+                )
+            files_scanned = 1
+            _scan_content(rel_base, content)
+    else:
+        start_dir = _directory(stack, root, base_parts, data)
+        _walk(start_dir, base_parts)
     _require(active(), "Project context changed")
     return _ok(
         f"Found {len(matches)} matches across {files_scanned} files",
@@ -1040,7 +1149,15 @@ def _invoke(name, args, ctx, pending):
     )
     with ExitStack() as stack:
         if name in ("project.create", "project.patch", "project.replace_file", "project.undo"):
-            return _write(name, args, ctx, pending, stack)
+            res = _write(name, args, ctx, pending, stack)
+            if res.get("ok") and res.get("mutated") and _web_project(ctx):
+                try:
+                    from .web import emit_web_preview_event
+
+                    emit_web_preview_event(str(ctx.get("projectId") or ""), "source_changed", root=root)
+                except Exception:
+                    pass
+            return res
         if name == "project.search":
             _require(args.keys() <= {"query", "path", "glob", "regex", "caseSensitive", "maxResults"})
             return _search_project(stack, root, data, args, active, text_types)
@@ -1088,12 +1205,30 @@ def _invoke(name, args, ctx, pending):
 async def invoke(agent, name, args, ctx) -> dict:
     """Only dispatch writes after host authorization. context_ok must recheck that grant."""
     pending = {"mutated": False}
+    error_code = ""
+    hint = ""
     try:
         return _invoke(name, args, ctx, pending)
+    except _ProjectError as exc:
+        summary = str(exc)
+        error_code = exc.error_code
+        hint = exc.hint
     except _Denied as exc:
         summary = str(exc)
+        error_code = _classify_read_error(exc)
     except json.JSONDecodeError:
         summary = "Invalid JSON"
+        error_code = "INVALID_JSON"
+    except FileNotFoundError:
+        summary = "Project file or directory not found"
+        error_code = "NOT_FOUND"
+        hint = "Check available relative paths with project.list."
     except (OSError, ValueError, TypeError, KeyError, RuntimeError, AttributeError):
         summary = "Project file or operation unavailable"
-    return dict(ok=False, summary=summary, verified=False, **pending)
+        error_code = "OPERATION_UNAVAILABLE"
+    out = dict(ok=False, summary=summary, verified=False, **pending)
+    if error_code:
+        out["errorCode"] = error_code
+    if hint:
+        out["hint"] = hint
+    return out

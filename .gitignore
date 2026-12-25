@@ -15,6 +15,7 @@ dist-mac/
 .pytest_cache/
 
 # Node / Frontend
+node_modules/
 frontend/node_modules/
 frontend/dist/
 .tmp/

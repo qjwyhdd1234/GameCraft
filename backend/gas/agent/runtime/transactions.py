@@ -284,6 +284,46 @@ async def execute(agent, ctx, decision, registry, step, *, approval=None):
                 except Exception:
                     preview_state = ()
                 op_fp = digest([tool, args, rev_token, preview_state])
+            elif tool == "web.export":
+                req_aid = str(args.get("artifactId") or "").strip() if isinstance(args, dict) else ""
+                # A pinned export is independent of live edits. An ordinary export belongs to one revision.
+                base_fp = digest([tool, "pinned", req_aid] if req_aid else [tool, "current", rev_token])
+                recovery_tag = None
+                try:
+                    from ...engines.web.builder import verify_artifact_integrity, verify_export_zip_integrity
+
+                    prior_exports = [
+                        op for op in journal.writes(rid) if op.get("tool") == "web.export"
+                    ]
+                    # Never allow recovery if any prior export is still pending/ambiguous.
+                    has_ambiguous = any(op.get("state") in ("prepared", "sent", "unknown", "partial") for op in prior_exports)
+                    if prior_exports and not has_ambiguous:
+                        matching_verified = []
+                        for op in prior_exports:
+                            if op.get("state") != "verified":
+                                continue
+                            res_obj = json.loads(op.get("result") or "{}")
+                            if res_obj.get("exportRequestFingerprint") == base_fp:
+                                matching_verified.append((op, res_obj))
+                        if matching_verified:
+                            # Inspect the newest verified export for this artifact/request.
+                            latest_op, latest_res = matching_verified[0]
+                            zpath_str = str(latest_res.get("exportZipPath") or "")
+                            zsha = str(latest_res.get("zipSha256") or "")
+                            zip_ok, _, _ = verify_export_zip_integrity(
+                                Path(zpath_str) if zpath_str else Path(""),
+                                expected_sha256=zsha,
+                            )
+                            if not zip_ok:
+                                snap_ok = True
+                                if req_aid and root_raw:
+                                    snap_dir = Path(root_raw).resolve() / ".gamecraft" / "builds" / req_aid
+                                    snap_ok, _, _ = verify_artifact_integrity(snap_dir)
+                                if snap_ok:
+                                    recovery_tag = ("export_recovery", str(latest_op.get("id") or ""), step)
+                except Exception:
+                    recovery_tag = None
+                op_fp = digest([base_fp, recovery_tag]) if recovery_tag else base_fp
             else:
                 op_fp = digest([tool, args, rev_token])
         else:
@@ -325,6 +365,8 @@ async def execute(agent, ctx, decision, registry, step, *, approval=None):
                 state = "unknown" if r.get("mutated") else "rejected"
             op_target = str(infer_operation_target(tool, args, r) or target)
             report = {k: v for k, v in r.items() if k not in ("content", "before", "after")}
+            if tool == "web.export":
+                report["exportRequestFingerprint"] = base_fp
             if tool == "operation.undo":
                 report.pop("undoToken", None)
                 r = {k: v for k, v in r.items() if k != "undoToken"}
@@ -597,6 +639,7 @@ async def undo_in_lock(
     current = ctx["context_ok"]
     undone = []
     undone_tools = []
+    restored_files = []
 
     ops = j.writes(token)
 
@@ -726,6 +769,23 @@ async def undo_in_lock(
             j.mark(op["id"], "undone")
             undone.append(op["id"])
             undone_tools.append(op["tool"])
+            if isinstance(res.get("readback"), dict):
+                restored_files.append(
+                    {
+                        "operationId": op["id"],
+                        "tool": op["tool"],
+                        **dict(res["readback"]),
+                    }
+                )
+            elif res.get("path"):
+                restored_files.append(
+                    {
+                        "operationId": op["id"],
+                        "tool": op["tool"],
+                        "path": res.get("path"),
+                        "version": res.get("version"),
+                    }
+                )
             j.event(token, "undone", dict(callId=op["id"], summary=res.get("summary")))
     except BaseException:
         _persist_partial_undo()
@@ -770,6 +830,7 @@ async def undo_in_lock(
             remainingOperationIds=remaining_ids,
             partialUndo=bool(remaining_ops),
             remainingCount=len(remaining_ops),
+            **({"restoredFiles": restored_files} if restored_files else {}),
             summary=summary_text,
         )
 
@@ -785,6 +846,7 @@ async def undo_in_lock(
         remainingOperationIds=[],
         partialUndo=False,
         remainingCount=0,
+        **({"restoredFiles": restored_files} if restored_files else {}),
         summary=f"已核对撤回 {len(undone)} 批改动。独立保存的草稿仍保留。",
     )
 

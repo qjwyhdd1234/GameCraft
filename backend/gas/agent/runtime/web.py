@@ -20,16 +20,59 @@ from ...engines.web.preview import start_ephemeral_preview
 from .g0_contracts import ScopeRef, make_error, make_receipt
 
 _PREVIEW_MGR = WebPreviewManager()
+_EVENT_BROADCASTER: Any = None
+
+
+def set_web_event_broadcaster(cb: Any) -> None:
+    global _EVENT_BROADCASTER
+    _EVENT_BROADCASTER = cb
+
+
+def emit_web_preview_event(project_id: str, reason: str, root: Path | None = None) -> None:
+    cb = _EVENT_BROADCASTER
+    if not callable(cb):
+        return
+    try:
+        st = _PREVIEW_MGR.status(project_id=project_id)
+        cur_rev = ""
+        if root is not None and root.is_dir():
+            try:
+                cur_rev = str(inspect_web_project(root, project_id=project_id).get("sourceRevision") or "")
+            except Exception:
+                cur_rev = ""
+        running_rev = str(st.get("sourceRevision") or "")
+        stale = bool(st.get("running") and cur_rev and running_rev and cur_rev != running_rev)
+        res = cb(
+            {
+                "type": "web_preview_updated",
+                "projectId": project_id,
+                "reason": reason,
+                "state": {
+                    **st,
+                    "currentSourceRevision": cur_rev,
+                    "stale": stale,
+                },
+            }
+        )
+        if asyncio.iscoroutine(res):
+            try:
+                loop = asyncio.get_running_loop()
+                loop.create_task(res)
+            except RuntimeError:
+                res.close()
+    except Exception:
+        pass
+
 
 SCHEMAS: dict[str, str] = {
-    "web.inspect": "{} inspect current Web game project structure, source revision, and PortablePort compatibility",
-    "web.initialize": "{title?:string, overwrite?:boolean} scaffold a neutral empty Web shell with PortablePort (no preset gameplay)",
-    "web.build": "{} validate references and emit an immutable runtime-only Web build snapshot",
-    "web.preview": "{action?:'start'|'stop', artifactId?:string} start or stop user-owned loopback preview server for the current Web build",
-    "web.status": "{} check current user-owned Web preview server status",
-    "web.logs": "{limit?:number} read recent HTTP/preview logs for the current Web project",
-    "web.verify": "{artifactId?:string, inputKey?:string, holdMs?:50..1500, expect?:{path:string,op:'increase'|'decrease'|'change'}, timeoutSeconds?:number} test one key in an isolated browser. Use a state field path and direction for held movement. Generic input checks do not establish other goals.",
-    "web.export": "{artifactId?:string} export a clean self-contained static ZIP from a verified immutable snapshot",
+    "web.inspect": "{} inspect Web project structure & sourceRevision",
+    "web.initialize": "{title?:str, overwrite?:bool} scaffold neutral Web shell",
+    "web.build": "{} validate refs & build immutable snapshot",
+    "web.preview": "{action?:'start'|'stop', artifactId?:str} control user preview",
+    "web.status": "{} check user preview status",
+    "web.logs": "{limit?:int} read recent preview logs",
+    "web.verify": "{artifactId?:str, inputKey?:str (e.g. 'Space'|'ArrowRight'), holdMs?:50..1500, observeSelector?:str, expect?:{path?:str,selector?:str,attr?:str,op:'increase'|'decrease'|'change'}, timeoutSeconds?:num} isolated browser causal check (DOM/SVG/Canvas/state) + screenshot evidence; reports inputDispatched & observedTarget separately from user goal verdict",
+    "web.export": "{artifactId?:str} export clean static ZIP",
 }
 
 LABELS: dict[str, str] = {
@@ -127,7 +170,10 @@ async def invoke(agent: Any, name: str, args: dict[str, Any], ctx: dict[str, Any
         )
 
     if name == "web.build":
+        seq = _PREVIEW_MGR.next_build_seq(project_id=pid)
         res = build_web_project(root, project_id=pid)
+        _PREVIEW_MGR.record_build(project_id=pid, build_result=res, build_seq=seq)
+        emit_web_preview_event(pid, "build", root=root)
         res["receipt"] = make_receipt(
             operation_id=op_id,
             project_id=pid,
@@ -149,22 +195,46 @@ async def invoke(agent: Any, name: str, args: dict[str, Any], ctx: dict[str, Any
         action = str(args.get("action") or "start").strip().lower()
         if action == "stop":
             res = _PREVIEW_MGR.stop(project_id=pid)
+            emit_web_preview_event(pid, "stop", root=root)
             return _wrap_tx(res, mutated=bool(res.get("stopped")), summary=f"已停止 Web 预览服务（{pid}）。")
         artifact_id = str(args.get("artifactId") or "").strip()
+        source_revision = ""
+        artifact_digest = ""
+        build_seq, control_epoch = _PREVIEW_MGR.begin_start_intent(project_id=pid)
         if artifact_id:
             serve_dir = root / ".gamecraft" / "builds" / artifact_id
-            intact, _manifest, err_msg = verify_artifact_integrity(serve_dir)
+            intact, manifest, err_msg = verify_artifact_integrity(serve_dir)
             if not intact:
                 err_res = make_error("STALE_REVISION", name, f"构建快照校验失败：{err_msg}", scope_ref=ScopeRef(projectId=pid, engineKind="web"))
                 return _wrap_tx(err_res, mutated=False, summary=err_res["error"])
+            source_revision = str(manifest.get("sourceRevision") or "")
+            artifact_digest = str(manifest.get("artifactDigest") or "")
         else:
             built = build_web_project(root, project_id=pid)
+            _PREVIEW_MGR.record_build(project_id=pid, build_result=built, build_seq=build_seq)
             if not built.get("ok"):
+                emit_web_preview_event(pid, "build_failed", root=root)
                 return _wrap_tx(built, mutated=False, summary=str(built.get("error") or "Web 构建失败"))
             artifact_id = str(built["artifactId"])
+            source_revision = str(built.get("sourceRevision") or "")
+            artifact_digest = str(built.get("artifactDigest") or "")
             serve_dir = Path(built["snapshotDir"])
-        res = _PREVIEW_MGR.start(project_id=pid, serve_dir=serve_dir, artifact_id=artifact_id)
-        return _wrap_tx(res, mutated=bool(res.get("ok")), summary=f"已启动 Web 用户预览：{res.get('url', '')}")
+        res = _PREVIEW_MGR.start(
+            project_id=pid,
+            serve_dir=serve_dir,
+            artifact_id=artifact_id,
+            source_revision=source_revision,
+            artifact_digest=artifact_digest,
+            build_seq=build_seq,
+            expected_control_epoch=control_epoch,
+        )
+        if res.get("ok"):
+            emit_web_preview_event(pid, "start", root=root)
+        return _wrap_tx(
+            res,
+            mutated=bool(res.get("ok")),
+            summary=f"已启动 Web 用户预览：{res.get('url', '')}" if res.get("ok") else str(res.get("error") or "预览启动已取消"),
+        )
 
     if name == "web.status":
         res = _PREVIEW_MGR.status(project_id=pid)
@@ -190,8 +260,11 @@ async def invoke(agent: Any, name: str, args: dict[str, Any], ctx: dict[str, Any
             artifact_digest = str(manifest.get("artifactDigest") or "")
             source_revision = str(manifest.get("sourceRevision") or "")
         else:
+            seq = _PREVIEW_MGR.next_build_seq(project_id=pid)
             built = await asyncio.to_thread(build_web_project, root, project_id=pid)
+            _PREVIEW_MGR.record_build(project_id=pid, build_result=built, build_seq=seq)
             if not built.get("ok"):
+                emit_web_preview_event(pid, "build_failed", root=root)
                 return _wrap_tx(built, mutated=False, summary=str(built.get("error") or "Web 构建失败"))
             artifact_id = str(built["artifactId"])
             artifact_digest = str(built.get("artifactDigest") or "")
@@ -209,6 +282,7 @@ async def invoke(agent: Any, name: str, args: dict[str, Any], ctx: dict[str, Any
                 input_key=str(args.get("inputKey") or "ArrowRight"),
                 hold_ms=args.get("holdMs", 260),
                 expect=args.get("expect"),
+                observe_selector=args.get("observeSelector"),
             )
             ev_refs = [ver["screenshotPath"]] if ver.get("screenshotPath") else []
             if ev_refs and ctx.get("dataDir") and ctx.get("sessionId") and ctx.get("runId"):
@@ -261,6 +335,9 @@ async def invoke(agent: Any, name: str, args: dict[str, Any], ctx: dict[str, Any
 
     if name == "web.export":
         res = export_web_project(root, artifact_id=str(args.get("artifactId") or "").strip(), project_id=pid)
+        if res.get("ok") and res.get("exportZipPath"):
+            _PREVIEW_MGR.record_export(project_id=pid, zip_path=str(res["exportZipPath"]))
+            emit_web_preview_event(pid, "export", root=root)
         res["receipt"] = make_receipt(
             operation_id=op_id,
             project_id=pid,

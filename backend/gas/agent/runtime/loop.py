@@ -1,6 +1,7 @@
 """Observe -> decide -> execute -> verify. All natural-language edits pass through here."""
 
 import asyncio
+import hashlib
 import json
 import time
 from dataclasses import asdict
@@ -33,8 +34,8 @@ SYSTEM = """你是 GameCraft 后台游戏开发 Agent。每次只输出一个原
 未要求修改、纯问答、建议、文案、否定或歧义都不要写入；需要用户补充或确认时用 clarify 或 propose。
 需要查看工程、实机或编辑器内容时先调用对应读取工具；当前请求内的 preview 为宿主已读取的实时结果，可直接引用其 revision。
 若当前工具或权限无法完成用户请求，请用 finish 并设 outcome:"cannot_complete" 如实说明原因。
-若单步写操作回读成功即可满足用户全部请求，可在 call 顶层加 "final":true，并可附带面向用户的简短 "message"；还有后续步骤、有未解决失败或目标清单未全部完成时不要加。读取操作不能加 final。
-每次依据本轮 results 与 task 进度决定下一步，已完成且核验的操作不要重复。工具返回 verified 代表该步已回读。不要虚构完成、预览、截图、保存或试玩。不要输出工具清单之外的工具。
+若单步写或导出操作回读成功即可满足用户全部请求（无未解决失败或待核验项），可在 call 顶层加 "final":true 并附简短 "message" 直接结束以减少往返；还有后续步骤或目标未全部完成时不要加。读取操作不能加 final。
+每次依据本轮 results 与 ledger 进度决定下一步：已完成且核验的操作不要重复，已读完且未改动的文件不要重读，未读完的大文件用 nextCursor 分段续读。工具返回 verified 代表该步已回读。不要虚构完成、预览、截图、保存或试玩。不要输出工具清单之外的工具。
 若本轮收到了截图图像，必须通过可选字段 visualAssessment 显式声明审阅结论：{"evidenceId":"对应截图ID","status":"reviewed|unseen|unknown","visibility":"full|partial|none|unknown","observations?":["简短观察"]}。
 """
 
@@ -175,31 +176,71 @@ def _compact_result_entry(entry):
     if not isinstance(entry, dict):
         return entry
     out = {}
-    for k in ("tool", "ok", "status", "target", "summary", "errorCode", "evidenceId",
+    for k in ("tool", "ok", "status", "target", "summary", "errorCode", "hint", "evidenceId",
               "path", "version", "startLine", "endLine", "eof", "artifactId", "sourceRevision",
               "artifactDigest", "verifiedLevel", "changedKeys", "nextCursor", "hasMore", "truncated", "reusedObservation"):
         if k in entry and entry[k] is not None:
             out[k] = entry[k]
     if entry.get("tool") == "web.verify":
-        # Keep input identity and the requested numeric observation only.
+        # Keep input identity, source, and bounded targeted observation receipt.
         # This is a receipt, not an independent pass or visual review.
         key = entry.get("inputKey")
         if isinstance(key, str) and 0 < len(key) <= 64:
             out["inputKey"] = key
+        req_key = entry.get("requestedInputKey")
+        if isinstance(req_key, str) and 0 < len(req_key) <= 64 and req_key != key:
+            out["requestedInputKey"] = req_key
         hold = entry.get("holdMs")
         if type(hold) is int and 50 <= hold <= 1500:
             out["holdMs"] = hold
+        ev_src = entry.get("evidenceSource")
+        if isinstance(ev_src, str) and ev_src:
+            out["evidenceSource"] = ev_src[:32]
+        dom_keys = entry.get("domChangedKeys")
+        if isinstance(dom_keys, list):
+            out["domChangedKeys"] = [str(x)[:80] for x in dom_keys[:12]]
         expected = entry.get("expect")
         if isinstance(expected, dict):
-            path, op = expected.get("path"), expected.get("op")
-            if isinstance(path, str) and 0 < len(path) <= 128 and op in ("increase", "decrease", "change"):
-                from ...engines.web.preview import _flatten_state
-                out["expect"] = {"path": path, "op": op}
-                for phase in ("beforeState", "heldState", "afterState"):
-                    # Keep a single, path-keyed scalar from the same comparison used by the probe.
-                    value = _flatten_state(entry.get(phase)).get(path)
-                    if type(value) in (int, float, bool):
-                        out[phase] = {path: value}
+            op = expected.get("op")
+            if op in ("increase", "decrease", "change"):
+                path = expected.get("path")
+                sel = expected.get("selector")
+                if isinstance(path, str) and 0 < len(path) <= 128:
+                    from ...engines.web.preview import _flatten_state
+                    out["expect"] = {"path": path, "op": op}
+                    for phase in ("beforeState", "heldState", "afterState"):
+                        # Keep a single, path-keyed scalar from the same comparison used by the probe.
+                        value = _flatten_state(entry.get(phase)).get(path)
+                        if type(value) in (int, float, bool):
+                            out[phase] = {path: value}
+                elif isinstance(sel, str) and 0 < len(sel) <= 160:
+                    exp_out = {"selector": sel, "op": op}
+                    if isinstance(expected.get("attr"), str) and expected["attr"]:
+                        exp_out["attr"] = expected["attr"][:64]
+                    out["expect"] = exp_out
+        obs_t = entry.get("observedTarget")
+        if isinstance(obs_t, dict):
+            slim_obs: dict = {}
+            for ok_k in ("kind", "target", "op", "attr", "error"):
+                if obs_t.get(ok_k) is not None:
+                    slim_obs[ok_k] = str(obs_t[ok_k])[:160]
+            if "matched" in obs_t:
+                slim_obs["matched"] = bool(obs_t["matched"])
+            for val_k in ("before", "during", "after"):
+                v = obs_t.get(val_k)
+                if type(v) in (int, float, bool) or v is None:
+                    slim_obs[val_k] = v
+                elif isinstance(v, str):
+                    slim_obs[val_k] = v[:120]
+            if slim_obs:
+                out["observedTarget"] = slim_obs
+        va = entry.get("verificationAccounting")
+        if isinstance(va, dict):
+            out["verificationAccounting"] = {
+                k: va[k]
+                for k in ("inputDispatched", "observedChange", "observedTargetMatched", "causalControlRan", "causalConfirmed")
+                if k in va
+            }
     data_obj = entry.get("data")
     # Successful project.read_many returns items at the top level. Failure
     # envelopes and some earlier callers put them under data.
@@ -384,7 +425,7 @@ def _compact_prompt_payload(base: dict, *, latest_batch_size: int = 0) -> tuple[
 _REQUIRED_VERIFICATION_READ_TOOLS = frozenset({"playtest.output", "script.check"})
 _NON_CACHEABLE_READ_TOOLS = frozenset({"playtest.output", "scene.capture", "task.inspect", "evidence.read"})
 _EXPLORATORY_READ_TOOLS = frozenset(
-    {"scene.inspect", "scene.resolve", "scene.overview", "project.read", "project.read_range", "project.list", "script.inspect"}
+    {"scene.inspect", "scene.resolve", "scene.overview", "project.read", "project.read_range", "project.read_many", "project.list", "project.search", "script.inspect"}
 )
 
 
@@ -394,24 +435,37 @@ def _clear_resolved_read_failures(
     op_target: str,
     *,
     query_key: str = "",
+    matched_paths: set[str] | None = None,
+    query_text: str = "",
 ) -> list[dict]:
-    """Clear prior read failures only when the same read query identity (or exact non-empty target) succeeds."""
+    """Clear prior read failures only when the same read query identity, target, or search purpose succeeds."""
     tgt_key = normalize_target(op_target)
     q_key = str(query_key or "").strip()
+    m_paths = {normalize_target(p) for p in (matched_paths or ()) if p}
+    q_txt = str(query_text or "").strip()
     kept: list[dict] = []
     for f in unresolved_failures:
         if f.get("effect") != "read":
             kept.append(f)
             continue
         f_qkey = str(f.get("queryKey") or "").strip()
-        if q_key and f_qkey:
-            if f_qkey == q_key:
-                continue
-            kept.append(f)
+        if q_key and f_qkey and f_qkey == q_key:
             continue
         f_tgt = normalize_target(f.get("target", ""))
-        if f.get("tool") == tool_name and tgt_key and f_tgt and f_tgt == tgt_key:
-            continue
+        f_tool = str(f.get("tool") or "")
+        if f_tool == tool_name and tgt_key and f_tgt and f_tgt == tgt_key:
+            # For project.search, require same query when both specify one.
+            f_q = str(f.get("queryText") or "").strip()
+            if tool_name != "project.search" or not (f_q and q_txt) or f_q == q_txt:
+                continue
+        # Evidence-backed association: a failed project.search on a file path is resolved
+        # when a subsequent project.search matches that exact path or searches its parent with the same query.
+        if f_tool == "project.search" and tool_name == "project.search" and f_tgt:
+            f_q = str(f.get("queryText") or "").strip()
+            same_q = (not f_q) or (not q_txt) or (f_q == q_txt)
+            parent_dir = f_tgt.rsplit("/", 1)[0] if "/" in f_tgt else "."
+            if same_q and (f_tgt in m_paths or (tgt_key in (".", parent_dir) and f_tgt in m_paths)):
+                continue
         kept.append(f)
     return kept
 
@@ -423,13 +477,21 @@ def _mark_superseded_read_failures(
     op_target: str = "",
     verified_targets: set[str] | None = None,
     is_write: bool = False,
+    matched_paths: set[str] | None = None,
+    query_text: str = "",
+    call_id: str = "",
 ) -> None:
-    """Tag exploratory read failures as superseded only when newer verified evidence replaces them. Never tag required verification tools."""
-    targets = set(verified_targets or ())
+    """Tag exploratory read failures as superseded ONLY when newer verified evidence replaces the same target/purpose. Never tag required verification tools."""
+    targets = {normalize_target(t) for t in (verified_targets or ()) if t}
     if op_target:
         nt = normalize_target(op_target)
         if nt:
             targets.add(nt)
+    for mp in (matched_paths or ()):
+        nmp = normalize_target(mp)
+        if nmp:
+            targets.add(nmp)
+    q_txt = str(query_text or "").strip()
     for f in unresolved_failures:
         if f.get("effect") != "read":
             continue
@@ -441,19 +503,43 @@ def _mark_superseded_read_failures(
             if is_write or tool_name in ("scene.capture", "scene.inspect", "scene.overview"):
                 f["superseded"] = True
                 f["exploratory"] = True
+                if call_id:
+                    f["supersededByCallId"] = call_id
                 continue
+        f_tgt = normalize_target(f.get("target", ""))
         if is_write:
-            f_tgt = normalize_target(f.get("target", ""))
             if f_tgt and f_tgt in targets and f_tool in _EXPLORATORY_READ_TOOLS:
                 f["superseded"] = True
                 f["exploratory"] = True
+                if call_id:
+                    f["supersededByCallId"] = call_id
         else:
-            if f_tool in _EXPLORATORY_READ_TOOLS and (
+            if f_tool not in _EXPLORATORY_READ_TOOLS:
+                continue
+            # Never blindly supersede unrelated targets just because the tool name matches.
+            if f_tool == "project.search":
+                f_q = str(f.get("queryText") or "").strip()
+                same_q = (not f_q) or (not q_txt) or (f_q == q_txt)
+                same_target = bool(f_tgt) and (f_tgt in targets)
+                if same_target and (
+                    tool_name in ("project.read", "project.read_range", "project.read_many")
+                    or (tool_name == "project.search" and same_q)
+                ):
+                    f["superseded"] = True
+                    f["exploratory"] = True
+                    if call_id:
+                        f["supersededByCallId"] = call_id
+                continue
+            same_or_unscoped = (not f_tgt) or (f_tgt in targets)
+            if same_or_unscoped and (
                 tool_name == f_tool
                 or (f_tool == "scene.resolve" and tool_name == "scene.inspect")
+                or (f_tool in ("project.read", "project.read_range") and tool_name in ("project.read", "project.read_range", "project.read_many"))
             ):
                 f["superseded"] = True
                 f["exploratory"] = True
+                if call_id:
+                    f["supersededByCallId"] = call_id
 
 
 def _build_budget_report(
@@ -830,6 +916,123 @@ async def decide(client, prompt, acc, ctx, agent):
     return result["text"]
 
 
+def _export_stamp(raw_path: str) -> str:
+    try:
+        path = Path(raw_path)
+        if not raw_path or path.is_symlink() or not path.is_file():
+            return ""
+        with path.open("rb") as stream:
+            return hashlib.file_digest(stream, "sha256").hexdigest()
+    except OSError:
+        return ""
+
+
+def _export_stat_sig(raw_path: str) -> tuple[int, int] | None:
+    try:
+        path = Path(raw_path)
+        if not raw_path or path.is_symlink() or not path.is_file():
+            return None
+        st = path.stat()
+        return (int(st.st_size), int(st.st_mtime_ns))
+    except OSError:
+        return None
+
+
+def _check_web_delivery(
+    ctx,
+    evidence,
+    ledger,
+    disk_issues_by_key: dict[tuple[str, str, str, str], dict] | None = None,
+    *,
+    full_zip_verify: bool = False,
+) -> list[dict]:
+    """Compare current disk source revision and exported ZIP archives against this turn's Web observations."""
+    from ...engines.web.builder import _compute_source_revision, verify_export_zip_integrity
+
+    items: list[dict] = []
+    observations = [
+        e
+        for e in evidence
+        if e.get("tool") in ("web.build", "web.verify", "web.export") and not e.get("stale")
+    ]
+    if not observations:
+        return items
+    pid = str(ctx.get("projectId") or "")
+    project_root = ctx.get("projectRoot") or ctx.get("root")
+    try:
+        current = _compute_source_revision(Path(project_root)) if project_root else ""
+    except (OSError, ValueError, TypeError):
+        current = ""
+    slot_map = {
+        "web.verify": "latestVerify",
+        "web.export": "latestExport",
+        "web.build": "latestBuild",
+    }
+    for ev in observations:
+        name = ev["tool"]
+        aid = str(ev.get("artifactId") or "")
+        zpath_raw = str(ev.get("exportZipPath") or "")
+        issue_key = (pid, name, aid, zpath_raw)
+        historical = name == "web.export" and bool(ev.get("explicitArtifactRequested"))
+        if not historical and (not current or current != ev.get("sourceRevision")):
+            ev["stale"] = True
+            slot = ledger.get(slot_map[name])
+            if isinstance(slot, dict) and slot.get("artifactId") == aid:
+                slot["stale"] = True
+            if name == "web.build" and isinstance(slot, dict) and slot.get("artifactId") == aid:
+                b_issue = {
+                    "projectId": pid,
+                    "tool": name,
+                    "artifactId": aid,
+                    "sourceRevision": str(ev.get("sourceRevision") or ""),
+                    "target": "web",
+                    "errorCode": "STALE_BUILD",
+                    "reason": "构建后工程内容已变更，不能确认当前源码构建成功。",
+                }
+                items.append(b_issue)
+                if isinstance(slot, dict) and slot.get("stale"):
+                    slot["diskIssue"] = dict(b_issue)
+                if disk_issues_by_key is not None:
+                    disk_issues_by_key[issue_key] = dict(b_issue)
+        if name == "web.export":
+            stamp = str(ev.get("exportStamp") or "")
+            stat_sig = ev.get("exportStatSig")
+            cur_sig = _export_stat_sig(zpath_raw)
+            # Avoid full ZIP re-hashing on intermediate read-only steps when file stat is unchanged.
+            if not full_zip_verify and stamp and stat_sig is not None and cur_sig == stat_sig:
+                zip_ok, zip_err = True, ""
+            else:
+                zip_ok, _sha, zip_err = verify_export_zip_integrity(
+                    Path(zpath_raw) if zpath_raw else Path(""),
+                    expected_sha256=stamp,
+                )
+            if not stamp or not zip_ok:
+                ev["stale"] = True
+                slot = ledger.get("latestExport")
+                if isinstance(slot, dict) and slot.get("artifactId") == aid:
+                    slot["stale"] = True
+                e_issue = {
+                    "projectId": pid,
+                    "tool": name,
+                    "artifactId": aid,
+                    "exportZipPath": zpath_raw,
+                    "explicitArtifactRequested": historical,
+                    "target": "web.zip",
+                    "errorCode": "EXPORT_CHANGED",
+                    "reason": (
+                        f"导出文件在交付前缺失、损坏或内容变化，需重新核对（{zip_err}）。"
+                        if zip_err
+                        else "导出文件在交付前缺失或内容变化，需重新核对。"
+                    ),
+                }
+                items.append(e_issue)
+                if isinstance(slot, dict) and slot.get("stale"):
+                    slot["diskIssue"] = dict(e_issue)
+                if disk_issues_by_key is not None:
+                    disk_issues_by_key[issue_key] = dict(e_issue)
+    return items
+
+
 async def run(agent, req):
     ctx, client = intake.resolve(agent, req)
     sid, pid = ctx["sessionId"], ctx["projectId"]
@@ -913,7 +1116,381 @@ async def run(agent, req):
     error_reason = ""
     budget_report: dict | None = None
     read_cache: dict = {}
+    # Per-turn concise objective ledger (invalidated on revision changes; zero keyword routing)
+    ledger_files_read: dict[str, dict] = {}
+    ledger_web: dict = {}
+    disk_issues_by_key: dict[tuple[str, str, str, str], dict] = {}
+    ledger_search_hits: dict[tuple[str, str], int] = {}
+    ledger_seen_meta: set[tuple[str, str]] = set()
+    goal_evidence: list[dict] = []
+    no_new_info_streak = 0
+    post_verify_observe_streak = 0
+    max_no_new_info_streak = 0
+    reused_observations_count = 0
+    repeated_tool_calls = 0
+    first_write_sec: float | None = None
+    first_build_sec: float | None = None
+    first_render_sec: float | None = None
+    first_interaction_verified_sec: float | None = None
+    first_playable_sec: float | None = None
+    last_verify_ok_sec: float | None = None
+    last_export_ok_sec: float | None = None
     acc = TurnMetricsAccumulator(**asdict(binding), lane="agent_runtime")
+
+    def _verify_expect_key(args: dict | None) -> str:
+        if not isinstance(args, dict):
+            return ""
+        raw_key = str(args.get("inputKey") or "ArrowRight").strip()
+        norm_key = "Space" if raw_key in (" ", "Space", "Spacebar") else raw_key
+        exp = args.get("expect")
+        if isinstance(exp, dict):
+            t = str(exp.get("selector") or exp.get("path") or "").strip()
+            attr = str(exp.get("attr") or "").strip()
+            op = str(exp.get("op") or "").strip()
+            return f"{norm_key}|{t}|{attr}|{op}"
+        obs = str(args.get("observeSelector") or "").strip()
+        return f"{norm_key}|{obs}"
+
+    def _collect_stale_web_evidence() -> list[dict]:
+        items: list[dict] = []
+        seen_sigs: set[tuple[str, str, str, str]] = set()
+
+        def _append(entry: dict) -> None:
+            sig = (
+                str(entry.get("tool") or ""),
+                str(entry.get("errorCode") or ""),
+                str(entry.get("target") or ""),
+                str(entry.get("artifactId") or ""),
+            )
+            if sig not in seen_sigs:
+                seen_sigs.add(sig)
+                items.append(dict(entry))
+
+        for issue in disk_issues_by_key.values():
+            _append(issue)
+        lb = ledger_web.get("latestBuild")
+        if isinstance(lb, dict) and lb.get("stale") and isinstance(lb.get("diskIssue"), dict):
+            _append(lb["diskIssue"])
+        lv = ledger_web.get("latestVerify")
+        if isinstance(lv, dict) and lv.get("ok") is True and lv.get("stale") is True:
+            _append(
+                {
+                    "tool": "web.verify",
+                    "target": "web.browser",
+                    "errorCode": "STALE_VERIFICATION",
+                    "reason": "最近一次浏览器交互验证后源码已改动，当前版本尚未重新验证。",
+                }
+            )
+        le = ledger_web.get("latestExport")
+        if isinstance(le, dict) and le.get("stale") and isinstance(le.get("diskIssue"), dict):
+            _append(le["diskIssue"])
+        elif (
+            isinstance(le, dict)
+            and le.get("stale") is True
+            and not le.get("explicitArtifactRequested")
+        ):
+            _append(
+                {
+                    "tool": "web.export",
+                    "target": "web.zip",
+                    "errorCode": "STALE_EXPORT",
+                    "reason": "最近一次导出离线包后源码已改动，当前导出包未包含最新修改。",
+                }
+            )
+        return items
+
+    def _has_fresh_verified_web_delivery() -> bool:
+        lv = ledger_web.get("latestVerify")
+        open_f = [f for f in unresolved_failures if not f.get("superseded")]
+        return bool(verified_writes and isinstance(lv, dict) and lv.get("ok") is True and not lv.get("stale") and not open_f)
+
+    def _record_read_ledger(tname: str, targs: dict, res: dict, reused: bool) -> bool:
+        """Record read into turn ledger and return True if genuinely new information was gained."""
+        nonlocal reused_observations_count, repeated_tool_calls
+        if reused:
+            reused_observations_count += 1
+            repeated_tool_calls += 1
+            return False
+        if not res.get("ok"):
+            return True
+        if tname in ("project.read", "project.read_range"):
+            p = normalize_target(res.get("path") or targs.get("path") or "")
+            ver = str(res.get("version") or "")
+            s_line = res.get("startLine")
+            e_line = res.get("endLine")
+            eof = bool(res.get("eof", not res.get("truncated", False)))
+            nc = res.get("nextCursor")
+            rng = f"{s_line}-{e_line}" if s_line is not None and e_line is not None else "full"
+            prev = ledger_files_read.get(p)
+            is_new = True
+            if prev and prev.get("version") == ver:
+                if prev.get("eof") and rng in prev.get("ranges", []):
+                    is_new = False
+                    repeated_tool_calls += 1
+                elif rng in prev.get("ranges", []):
+                    is_new = False
+                    repeated_tool_calls += 1
+            entry = prev if (prev and prev.get("version") == ver) else {"version": ver, "ranges": [], "eof": False}
+            if rng not in entry["ranges"]:
+                entry["ranges"] = (entry["ranges"] + [rng])[-6:]
+            entry["eof"] = bool(entry["eof"] or eof)
+            if nc and not entry["eof"]:
+                entry["nextCursor"] = str(nc)
+            else:
+                entry.pop("nextCursor", None)
+            if p:
+                ledger_files_read[p] = entry
+            return is_new
+        if tname == "project.read_many":
+            any_new = False
+            items = res.get("items") or (res.get("data") or {}).get("items") or []
+            for it in items:
+                if isinstance(it, dict) and it.get("ok"):
+                    sub = {
+                        "ok": True,
+                        "path": it.get("path"),
+                        "version": it.get("revision") or it.get("version"),
+                        "startLine": it.get("startLine"),
+                        "endLine": it.get("endLine"),
+                        "eof": it.get("eof"),
+                        "truncated": it.get("truncated"),
+                        "nextCursor": it.get("nextCursor"),
+                    }
+                    if _record_read_ledger("project.read_range", {"path": it.get("path")}, sub, False):
+                        any_new = True
+            return any_new
+        if tname == "project.search":
+            key = (normalize_target(targs.get("path") or "."), str(targs.get("query") or "").strip())
+            prev_cnt = ledger_search_hits.get(key)
+            cur_cnt = int(res.get("totalMatches") or len(res.get("matches") or []))
+            ledger_search_hits[key] = cur_cnt
+            if prev_cnt is not None and prev_cnt == cur_cnt:
+                repeated_tool_calls += 1
+                return False
+            return True
+        if tname == "web.inspect":
+            rev = str(res.get("sourceRevision") or "")
+            if ledger_web.get("inspectedRevision") == rev and rev:
+                repeated_tool_calls += 1
+                return False
+            ledger_web["inspectedRevision"] = rev
+            return True
+        if tname in ("evidence.read", "operation.history", "web.status", "web.logs"):
+            sig = str(targs.get("evidenceId") or targs.get("limit") or res.get("summary") or "")[:120]
+            mkey = (tname, sig)
+            if mkey in ledger_seen_meta:
+                repeated_tool_calls += 1
+                return False
+            ledger_seen_meta.add(mkey)
+            return True
+        return True
+
+    def _invalidate_ledger_on_write(tname: str, target_path: str, res: dict, targs: dict | None = None) -> None:
+        nonlocal first_write_sec, first_build_sec, first_render_sec, first_interaction_verified_sec
+        nonlocal first_playable_sec, last_verify_ok_sec, last_export_ok_sec, post_verify_observe_streak
+        now_rel = round(time.monotonic() - start, 3)
+        post_verify_observe_streak = 0
+        if tname in ("project.create", "project.patch", "project.replace_file", "web.initialize", "operation.undo"):
+            if res.get("ok") is not True or not res.get("mutated"):
+                return
+            if first_write_sec is None:
+                first_write_sec = now_rel
+            nt = normalize_target(target_path)
+            if nt:
+                ledger_files_read.pop(nt, None)
+            if tname in ("web.initialize", "operation.undo"):
+                ledger_files_read.clear()
+            ledger_search_hits.clear()
+            ledger_seen_meta.clear()
+            for bk in ("latestBuild", "latestVerify", "latestExport"):
+                if isinstance(ledger_web.get(bk), dict):
+                    if bk == "latestExport" and ledger_web[bk].get("explicitArtifactRequested"):
+                        continue
+                    ledger_web[bk]["stale"] = True
+            ledger_web.pop("inspectedRevision", None)
+            for ge in goal_evidence:
+                if ge.get("tool") in ("web.build", "web.verify", "web.export", "mini.export"):
+                    if ge.get("tool") == "web.export" and ge.get("explicitArtifactRequested"):
+                        continue
+                    ge["stale"] = True
+        elif tname == "web.build" and res.get("ok"):
+            if first_build_sec is None:
+                first_build_sec = now_rel
+            new_digest = str(res.get("artifactDigest") or "")
+            for dk in [k for k in disk_issues_by_key if k[0] == pid and k[1] == "web.build"]:
+                disk_issues_by_key.pop(dk, None)
+            ledger_web["latestBuild"] = {
+                "artifactId": res.get("artifactId"),
+                "artifactDigest": new_digest,
+                "sourceRevision": res.get("sourceRevision"),
+                "stale": False,
+            }
+            if isinstance(ledger_web.get("latestVerify"), dict):
+                if ledger_web["latestVerify"].get("artifactDigest") != new_digest:
+                    ledger_web["latestVerify"]["stale"] = True
+            if isinstance(ledger_web.get("latestExport"), dict) and not ledger_web["latestExport"].get("explicitArtifactRequested"):
+                if ledger_web["latestExport"].get("artifactDigest") and ledger_web["latestExport"].get("artifactDigest") != new_digest:
+                    ledger_web["latestExport"]["stale"] = True
+            for ge in goal_evidence:
+                if ge.get("tool") == "web.verify" and ge.get("artifactDigest") != new_digest:
+                    ge["stale"] = True
+                elif (
+                    ge.get("tool") == "web.export"
+                    and not ge.get("explicitArtifactRequested")
+                    and ge.get("artifactDigest")
+                    and ge.get("artifactDigest") != new_digest
+                ):
+                    ge["stale"] = True
+        elif tname == "web.preview" and res.get("ok"):
+            action = str((targs or {}).get("action") or "start").strip().lower()
+            if action != "stop" and first_playable_sec is None:
+                first_playable_sec = now_rel
+        elif tname == "web.verify":
+            if res.get("artifactId") and first_build_sec is None:
+                first_build_sec = now_rel
+            if first_render_sec is None and (
+                res.get("verifiedLevel") in ("render_verified", "interaction_verified")
+                or res.get("canvasNonBlank")
+                or res.get("hasSvg")
+            ):
+                first_render_sec = now_rel
+            if res.get("ok"):
+                last_verify_ok_sec = now_rel
+                if first_interaction_verified_sec is None and res.get("verifiedLevel") == "interaction_verified":
+                    first_interaction_verified_sec = now_rel
+            obs_t = res.get("observedTarget") if isinstance(res.get("observedTarget"), dict) else None
+            ledger_web["latestVerify"] = {
+                "ok": bool(res.get("ok")),
+                "verifiedLevel": res.get("verifiedLevel"),
+                "artifactId": res.get("artifactId"),
+                "artifactDigest": res.get("artifactDigest"),
+                "sourceRevision": res.get("sourceRevision"),
+                "evidenceSource": res.get("evidenceSource"),
+                "evidenceId": res.get("evidenceId"),
+                "observedTarget": (
+                    {k: obs_t[k] for k in ("target", "op", "before", "during", "after", "matched") if k in obs_t}
+                    if obs_t
+                    else None
+                ),
+                "stale": False,
+            }
+            if res.get("ok") and res.get("artifactId"):
+                for dk in [k for k in disk_issues_by_key if k[0] == pid and k[1] in ("web.build", "web.verify")]:
+                    disk_issues_by_key.pop(dk, None)
+                ledger_web["latestBuild"] = {
+                    "artifactId": res.get("artifactId"),
+                    "artifactDigest": res.get("artifactDigest"),
+                    "sourceRevision": res.get("sourceRevision"),
+                    "stale": False,
+                }
+        elif tname == "web.export" and res.get("ok"):
+            last_export_ok_sec = now_rel
+            explicit_art = bool(isinstance(targs, dict) and str(targs.get("artifactId") or "").strip())
+            new_aid = str(res.get("artifactId") or "")
+            new_zpath = str(res.get("exportZipPath") or "")
+            for ge in goal_evidence:
+                if (
+                    ge.get("tool") == "web.export"
+                    and ge.get("projectId") == pid
+                    and not ge.get("stale")
+                    and (
+                        ge.get("artifactId") == new_aid
+                        or (not explicit_art and not ge.get("explicitArtifactRequested"))
+                    )
+                ):
+                    ge["stale"] = True
+            for dk in [
+                k
+                for k, v in disk_issues_by_key.items()
+                if k[0] == pid
+                and k[1] == "web.export"
+                and (
+                    k[2] == new_aid
+                    or (new_zpath and k[3] == new_zpath)
+                    or (not explicit_art and not v.get("explicitArtifactRequested"))
+                )
+            ]:
+                disk_issues_by_key.pop(dk, None)
+            ledger_web["latestExport"] = {
+                "artifactId": res.get("artifactId"),
+                "artifactDigest": res.get("artifactDigest"),
+                "exportZipPath": res.get("exportZipPath"),
+                "sourceRevision": res.get("sourceRevision"),
+                "explicitArtifactRequested": explicit_art,
+                "stale": False,
+            }
+
+    def _build_turn_ledger(cur_step: int) -> dict | None:
+        out: dict = {}
+        if verified_writes:
+            out["verifiedWrites"] = [
+                {k: w[k] for k in ("tool", "target", "version") if w.get(k)}
+                for w in verified_writes[-8:]
+            ]
+        if ledger_web:
+            web_view = {k: v for k, v in ledger_web.items() if k in ("latestBuild", "latestVerify", "latestExport") and v}
+            if web_view:
+                out["webEvidence"] = web_view
+        if ledger_files_read:
+            out["filesRead"] = {k: ledger_files_read[k] for k in list(ledger_files_read.keys())[-8:]}
+        open_fails = [
+            {k: f[k] for k in ("tool", "target", "errorCode") if f.get(k)}
+            for f in unresolved_failures
+            if not f.get("superseded")
+        ]
+        if open_fails:
+            out["openFailures"] = open_fails[-6:]
+        gaps: list[dict] = []
+        for st_item in _collect_stale_web_evidence():
+            gaps.append(
+                {
+                    "code": st_item.get("errorCode"),
+                    "target": st_item.get("target"),
+                    "reason": st_item.get("reason"),
+                }
+            )
+        if turn_goals:
+            failed_wt = {
+                normalize_target(f.get("target", ""))
+                for f in unresolved_failures
+                if f.get("effect", "modify") != "read" and f.get("target")
+            }
+            _cov, unsat = delivery.evaluate_goals(
+                turn_goals,
+                goal_evidence=goal_evidence,
+                all_verified_writes=list(prior_verified) + list(verified_writes),
+                failed_write_targets=failed_wt,
+                project_id=pid,
+            )
+            for ug in unsat:
+                gaps.append(
+                    {
+                        "code": ug.get("errorCode"),
+                        "goalId": ug.get("goalId"),
+                        "target": ug.get("target"),
+                        "effect": ug.get("effect"),
+                    }
+                )
+        if gaps:
+            out["evidenceGaps"] = gaps[:6]
+        if _has_fresh_verified_web_delivery() and not gaps:
+            out["verifiedReady"] = True
+            le = ledger_web.get("latestExport")
+            if isinstance(le, dict) and not le.get("stale") and le.get("exportZipPath"):
+                out["deliveryReady"] = True
+            if post_verify_observe_streak >= 1:
+                out["postVerifyObserveStreak"] = post_verify_observe_streak
+                out["stagnationNotice"] = (
+                    f"最新修改已构建并通过浏览器验证且无未解决失败，验证后已额外观察 {post_verify_observe_streak} 步；"
+                    "若已满足用户要求请直接 finish 交付，仅在确有未验证要求时继续操作。"
+                )
+        if no_new_info_streak >= 2 and "stagnationNotice" not in out:
+            out["noNewInfoStreak"] = no_new_info_streak
+            out["stagnationNotice"] = (
+                f"连续 {no_new_info_streak} 步观察未获得新变化或新证据；请核对 ledger 中已确认的写入、验证与未完成项，"
+                "自主决定立即 finish 交付、补充特定缺失证据、更换策略或 clarify 询问用户。"
+            )
+        return out if out else None
     turn_tel = TurnTelemetry(turn_id=rid, project_id=pid, enabled=True)
     ctx["_turnTelemetry"] = turn_tel
     user_msg = {"content": req["user_text"]}
@@ -1097,8 +1674,25 @@ async def run(agent, req):
                 error_reason = reply
                 break
             registry = tools.registry(ctx)
-            base["tools"] = {k: v[0] for k, v in registry.items()}
+            base["tools"] = tools.compact_prompt_tools(registry)
             base["readOnly"] = intake.read_only(ctx)
+            if ledger_web and any(
+                e.get("tool") in ("web.build", "web.verify", "web.export") and not e.get("stale")
+                for e in goal_evidence
+            ):
+                await asyncio.to_thread(
+                    _check_web_delivery,
+                    ctx,
+                    goal_evidence,
+                    ledger_web,
+                    disk_issues_by_key,
+                    full_zip_verify=False,
+                )
+            ledger_view = _build_turn_ledger(step)
+            if ledger_view:
+                base["ledger"] = ledger_view
+            else:
+                base.pop("ledger", None)
             base["budget"] = {
                 "step": step,
                 "maxSteps": max_steps_now,
@@ -1295,12 +1889,14 @@ async def run(agent, req):
                 batch_out = await asyncio.gather(*(_run_read_item(c) for c in d.calls))
                 latest_batch_size = len(batch_out)
                 tool_total_sec += time.monotonic() - batch_tick
+                batch_any_new = False
                 for idx, (call_item, br, b_dur) in enumerate(batch_out):
                     b_tool = call_item["tool"]
                     b_args = call_item["args"]
                     b_summary = str(br.get("summary") or br.get("error") or "")[:460]
                     b_target = str(br.get("target") or infer_operation_target(b_tool, b_args, br))
                     b_qkey = infer_read_query_key(b_tool, b_args, ctx, br)
+                    b_cid = uid("observe")
                     b_event = dict(
                         tool=b_tool,
                         ok=bool(br.get("ok")),
@@ -1308,7 +1904,7 @@ async def run(agent, req):
                         duration_sec=b_dur,
                         verified=bool(br.get("verified")),
                         mutated=False,
-                        callId=uid("observe"),
+                        callId=b_cid,
                         target=b_target,
                         effect="read",
                         **({"reusedObservation": True} if br.get("reusedObservation") else {}),
@@ -1316,18 +1912,38 @@ async def run(agent, req):
                     events.append(b_event)
                     agent.journal.event(rid, "tool", b_event)
                     await emit({"type": "tool_end", "id": f"{rid}_{step}_{idx}", **b_event})
+                    if _record_read_ledger(b_tool, b_args, br, bool(br.get("reusedObservation"))):
+                        batch_any_new = True
+                    b_matched_paths: set[str] = set()
+                    if b_tool == "project.search" and isinstance(br.get("matches"), list):
+                        b_matched_paths = {str(m.get("path") or "") for m in br["matches"] if isinstance(m, dict) and m.get("path")}
+                    elif b_tool == "project.read_many" and isinstance(br.get("items"), list):
+                        b_matched_paths = {str(it.get("path") or "") for it in br["items"] if isinstance(it, dict) and it.get("ok") and it.get("path")}
+                    b_qtext = str(b_args.get("query") or "").strip() if b_tool == "project.search" else ""
                     if br.get("ok") is True and br.get("verified") is True:
                         unresolved_failures = _clear_resolved_read_failures(
-                            unresolved_failures, b_tool, b_target, query_key=b_qkey
+                            unresolved_failures,
+                            b_tool,
+                            b_target,
+                            query_key=b_qkey,
+                            matched_paths=b_matched_paths,
+                            query_text=b_qtext,
                         )
                         _mark_superseded_read_failures(
-                            unresolved_failures, tool_name=b_tool, op_target=b_target, is_write=False
+                            unresolved_failures,
+                            tool_name=b_tool,
+                            op_target=b_target,
+                            is_write=False,
+                            matched_paths=b_matched_paths,
+                            query_text=b_qtext,
+                            call_id=b_cid,
                         )
                     elif not br.get("ok"):
                         fail_entry = dict(
                             tool=b_tool,
                             target=b_target,
                             queryKey=b_qkey,
+                            queryText=b_qtext,
                             errorCode=str(br.get("errorCode") or ""),
                             effect="read",
                             summary=b_summary,
@@ -1372,6 +1988,14 @@ async def run(agent, req):
                     results.append(dict(tool=b_tool, **summarize(br)))
                     if len(results) > max(8, len(d.calls)):
                         results.pop(0)
+                if batch_any_new:
+                    no_new_info_streak = 0
+                else:
+                    no_new_info_streak += 1
+                    if no_new_info_streak > max_no_new_info_streak:
+                        max_no_new_info_streak = no_new_info_streak
+                if _has_fresh_verified_web_delivery():
+                    post_verify_observe_streak += 1
                 continue
             if not d.tool:
                 exit_kind = d.kind
@@ -1513,13 +2137,118 @@ async def run(agent, req):
                     )
                 break
             op_qkey = infer_read_query_key(d.tool, d.args, ctx, r) if op_effect == "read" else ""
+            op_qtext = str(d.args.get("query") or "").strip() if d.tool == "project.search" else ""
             op_write_intent = infer_write_intent_digest(d.tool, d.args) if op_effect != "read" else ""
+            if op_effect == "read":
+                gained_new = _record_read_ledger(d.tool, d.args, r, bool(r.get("reusedObservation")))
+                if gained_new:
+                    no_new_info_streak = 0
+                else:
+                    no_new_info_streak += 1
+                    if no_new_info_streak > max_no_new_info_streak:
+                        max_no_new_info_streak = no_new_info_streak
+                if _has_fresh_verified_web_delivery():
+                    post_verify_observe_streak += 1
+            else:
+                no_new_info_streak = 0
+                _invalidate_ledger_on_write(d.tool, op_target, r, d.args)
+            if r.get("ok") is True and r.get("verified") is True:
+                ev_data = r.get("data") if isinstance(r.get("data"), dict) else {}
+                ev_receipt = r.get("receipt") if isinstance(r.get("receipt"), dict) else {}
+                ev_aliases = sorted(_verified_write_targets(op_target, ev_data))
+                if d.tool == "web.initialize":
+                    ev_aliases.extend(["web", "web.project"])
+                    init_written = r.get("writtenFiles") or ev_data.get("writtenFiles") or []
+                    if isinstance(init_written, list):
+                        ev_aliases.extend(normalize_target(f) for f in init_written if isinstance(f, str) and f.strip())
+                for extra_p in (r.get("path"), d.args.get("path")):
+                    np = normalize_target(extra_p or "")
+                    if np and np not in ev_aliases:
+                        ev_aliases.append(np)
+                ev_aliases = sorted(set(a for a in ev_aliases if a))
+                export_zip = str(r.get("exportZipPath") or ev_data.get("exportZipPath") or "")
+                export_stamp = str(r.get("zipSha256") or ev_data.get("zipSha256") or "")
+                export_stat_sig = _export_stat_sig(export_zip) if (d.tool == "web.export" and export_zip) else None
+                if d.tool == "web.export" and export_zip and not export_stamp:
+                    export_stamp = await asyncio.to_thread(_export_stamp, export_zip)
+                observed = r.get("observedTarget") or ev_data.get("observedTarget")
+                goal_evidence.append(
+                    {
+                        "callId": str(ctx.get("callId") or ""),
+                        "goalId": str(d.goalId or "").strip(),
+                        "projectId": pid,
+                        "tool": str(d.tool or ""),
+                        "effect": op_effect,
+                        "target": op_target,
+                        "targetAliases": ev_aliases,
+                        "mutated": bool(r.get("mutated")),
+                        "verified": True,
+                        "sourceRevision": str(
+                            r.get("sourceRevision")
+                            or ev_receipt.get("sourceRevision")
+                            or ev_data.get("sourceRevision")
+                            or ""
+                        ),
+                        "artifactId": str(
+                            r.get("artifactId")
+                            or ev_receipt.get("artifactId")
+                            or ev_data.get("artifactId")
+                            or ""
+                        ),
+                        "artifactDigest": str(
+                            r.get("artifactDigest")
+                            or ev_receipt.get("artifactDigest")
+                            or ev_data.get("artifactDigest")
+                            or ""
+                        ),
+                        "exportZipPath": export_zip,
+                        "exportStamp": export_stamp,
+                        "exportStatSig": export_stat_sig,
+                        "explicitArtifactRequested": bool(
+                            d.tool == "web.export" and str(d.args.get("artifactId") or "").strip()
+                        ),
+                        "evidenceId": str(r.get("evidenceId") or ev_data.get("evidenceId") or ""),
+                        "verifiedLevel": str(
+                            r.get("verifiedLevel")
+                            or ev_receipt.get("verifiedLevel")
+                            or ev_data.get("verifiedLevel")
+                            or ""
+                        ),
+                        "observedTarget": observed.get("target") if isinstance(observed, dict) else None,
+                        "expectKey": _verify_expect_key(d.args) if d.tool == "web.verify" else "",
+                        "stale": False,
+                    }
+                )
+            if d.tool == "web.verify" and r.get("ok") is True and r.get("verified") is True:
+                # Only clear earlier web.verify failures matching the same verification probe target/key.
+                cur_ek = _verify_expect_key(d.args)
+                unresolved_failures = [
+                    f for f in unresolved_failures
+                    if f.get("tool") != "web.verify"
+                    or (f.get("expectKey") and cur_ek and f.get("expectKey") != cur_ek)
+                ]
+            s_matched_paths: set[str] = set()
+            if d.tool == "project.search" and isinstance(r.get("matches"), list):
+                s_matched_paths = {str(m.get("path") or "") for m in r["matches"] if isinstance(m, dict) and m.get("path")}
+            elif d.tool == "project.read_many" and isinstance(r.get("items"), list):
+                s_matched_paths = {str(it.get("path") or "") for it in r["items"] if isinstance(it, dict) and it.get("ok") and it.get("path")}
             if r.get("ok") is True and r.get("verified") is True and op_effect == "read":
                 unresolved_failures = _clear_resolved_read_failures(
-                    unresolved_failures, d.tool, op_target, query_key=op_qkey
+                    unresolved_failures,
+                    d.tool,
+                    op_target,
+                    query_key=op_qkey,
+                    matched_paths=s_matched_paths,
+                    query_text=op_qtext,
                 )
                 _mark_superseded_read_failures(
-                    unresolved_failures, tool_name=d.tool, op_target=op_target, is_write=False
+                    unresolved_failures,
+                    tool_name=d.tool,
+                    op_target=op_target,
+                    is_write=False,
+                    matched_paths=s_matched_paths,
+                    query_text=op_qtext,
+                    call_id=str(ctx.get("callId") or ""),
                 )
             if d.tool == "operation.undo":
                 undo_data = r.get("data") if isinstance(r.get("data"), dict) else {}
@@ -1539,6 +2268,9 @@ async def run(agent, req):
                         for w in prior_verified
                         if str(w.get("callId") or w.get("id") or "") not in undone_ids
                     ]
+                    for ge in goal_evidence:
+                        if str(ge.get("callId") or "") in undone_ids:
+                            ge["stale"] = True
                     if task_id and hasattr(agent.journal, "get_task"):
                         refreshed_task = agent.journal.get_task(task_id, session=sid, project=pid)
                         if isinstance(refreshed_task, dict):
@@ -1561,6 +2293,7 @@ async def run(agent, req):
                     target=op_target,
                     targetAliases=target_aliases,
                     effect=op_effect,
+                    goalId=d.goalId or "",
                     undoToken=r.get("undoToken"),
                     version=r.get("version"),
                     runId=rid,
@@ -1572,6 +2305,7 @@ async def run(agent, req):
                     op_target=op_target,
                     verified_targets=set(target_aliases),
                     is_write=True,
+                    call_id=str(ctx.get("callId") or ""),
                 )
                 unresolved_failures, newly_recovered = _reconcile_recovered_write_failures(
                     unresolved_failures,
@@ -1673,7 +2407,9 @@ async def run(agent, req):
                     tool=d.tool,
                     target=op_target,
                     queryKey=op_qkey,
+                    queryText=op_qtext,
                     writeIntentDigest=op_write_intent,
+                    expectKey=_verify_expect_key(d.args) if d.tool == "web.verify" else "",
                     errorCode=str(r.get("errorCode") or ""),
                     effect=op_effect,
                     status=str(r.get("status") or "rejected"),
@@ -1862,6 +2598,18 @@ async def run(agent, req):
     }
     turn_tel.mark_completed()
     metrics = acc.finalize(duration_sec=round(total_turn_sec, 2))
+    efficiency_profile = {
+        "firstWriteSec": first_write_sec,
+        "firstBuildSec": first_build_sec,
+        "firstRenderSec": first_render_sec if first_render_sec is not None else first_visible_sec,
+        "firstInteractionVerifiedSec": first_interaction_verified_sec,
+        "firstPlayableSec": first_playable_sec if first_playable_sec is not None else first_visible_sec,
+        "postVerifyWaitSec": round(max(0.0, total_turn_sec - last_verify_ok_sec), 3) if last_verify_ok_sec is not None else None,
+        "postExportWaitSec": round(max(0.0, total_turn_sec - last_export_ok_sec), 3) if last_export_ok_sec is not None else None,
+        "reusedObservations": reused_observations_count,
+        "repeatedToolCalls": repeated_tool_calls,
+        "maxNoNewInfoStreak": max_no_new_info_streak,
+    }
     metrics.update(
         validResponses=valid,
         attempts=metrics["modelRequests"],
@@ -1869,6 +2617,7 @@ async def run(agent, req):
         milestones=milestones,
         timingBreakdown=timing_breakdown,
         promptProfile=prompt_profile,
+        efficiencyProfile=efficiency_profile,
         turnTelemetry=turn_tel.summary(),
     )
     effective_unresolved_failures = list(unresolved_failures)
@@ -1891,6 +2640,20 @@ async def run(agent, req):
             if pf_cid:
                 seen_fail_calls.add(pf_cid)
             effective_unresolved_failures.append(pf)
+    disk_issues: list[dict] = []
+    if ledger_web:
+        disk_issues = await asyncio.to_thread(
+            _check_web_delivery,
+            ctx,
+            goal_evidence,
+            ledger_web,
+            disk_issues_by_key,
+            full_zip_verify=True,
+        )
+    stale_web_evidence = _collect_stale_web_evidence()
+    for issue in disk_issues:
+        if issue not in stale_web_evidence:
+            stale_web_evidence.append(issue)
     result = delivery.finish(
         agent,
         ctx,
@@ -1904,6 +2667,8 @@ async def run(agent, req):
         goals=turn_goals,
         verified_writes=verified_writes,
         prior_verified_writes=prior_verified,
+        goal_evidence=goal_evidence,
+        stale_evidence_items=stale_web_evidence,
         unresolved_failures=effective_unresolved_failures,
         recovered_failures=recovered_failures,
         error_reason=error_reason,

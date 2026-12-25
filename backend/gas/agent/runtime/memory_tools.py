@@ -70,9 +70,9 @@ async def invoke(agent: Any, name: str, args: dict[str, Any], ctx: dict[str, Any
         return _wrap_tx(err, mutated=False, summary=err["error"])
     cur_rev = str(ctx.get("sourceRevision") or "")
     engine_kind = str(ctx.get("engineKind") or "roblox")
-    if ctx.get("_sourceRevisionDirty") or (not cur_rev and engine_kind in ("web", "mini_wx", "mini_tt")):
-        root_raw = ctx.get("projectRoot") or ctx.get("root")
-        if root_raw:
+    root_raw = ctx.get("projectRoot") or ctx.get("root")
+    if root_raw and (ctx.get("_sourceRevisionDirty") or engine_kind in ("web", "mini_wx", "mini_tt")):
+        if True:
             try:
                 from ...engines.web.builder import _compute_source_revision
 

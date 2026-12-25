@@ -155,23 +155,27 @@ def catalog(ctx: dict[str, Any], *, include_unavailable: bool = False) -> list[d
             else playtest_reason
         )
     )
+    is_web_or_mini = engine_kind in ("web", "mini_wx", "mini_tt")
+    editors_enabled = (not is_worker) and (not is_web_or_mini)
+    editors_reason = "worker_forbidden" if is_worker else ("engine_mismatch" if is_web_or_mini else "")
     module_specs: list[tuple[Any, bool, str]] = [
         (project, True, ""),
         (evidence, True, ""),
-        (editors, not is_worker, "worker_forbidden" if is_worker else ""),
+        (editors, editors_enabled, editors_reason),
         (task_tools, not is_worker, "worker_forbidden" if is_worker else ""),
         (operations, not is_worker, "worker_forbidden" if is_worker else ""),
         (scene, has_studio_edit, edit_reason),
         (vfx_entities, has_studio_edit, edit_reason),
         (scripts, is_roblox_engine, "" if is_roblox_engine else "engine_mismatch"),
         (playtest, has_studio_playtest, playtest_reason),
+        (
+            web_tools,
+            bool(web_enabled and (not is_worker or ro)),
+            "engine_mismatch" if not web_enabled else ("worker_forbidden" if (is_worker and not ro) else ""),
+        ),
+        (mini_tools, bool(mini_enabled), "" if mini_enabled else "engine_mismatch"),
+        (memory_tools, bool(memory_enabled), "" if memory_enabled else "feature_disabled"),
     ]
-    if web_enabled:
-        module_specs.append((web_tools, not is_worker or ro, "worker_forbidden" if (is_worker and not ro) else ""))
-    if mini_enabled:
-        module_specs.append((mini_tools, True, ""))
-    if memory_enabled:
-        module_specs.append((memory_tools, True, ""))
 
     entries: list[dict[str, Any]] = []
     mini_export_enabled = bool(engine_kind in ("mini_wx", "mini_tt") or ctx.get("miniExportEnabled") is True)
@@ -307,6 +311,22 @@ def registry(ctx: dict[str, Any]) -> dict[str, tuple[str, Any]]:
         entry["name"]: (entry["description"], entry["_handler"])
         for entry in catalog(ctx, include_unavailable=False)
     }
+
+
+def compact_prompt_tools(reg: dict[str, tuple[str, Any]], *, max_desc_chars: int = 260) -> dict[str, str]:
+    """Return compact 1-line tool schemas for per-step LLM prompts (full schemas stay in tools.describe)."""
+    out: dict[str, str] = {}
+    for name, (desc, _handler) in reg.items():
+        text = " ".join(str(desc or "").split())
+        if len(text) > max_desc_chars:
+            # Keep the argument block "{...}" intact when truncating prose
+            cut = text.find("}")
+            if 0 < cut < max_desc_chars - 12:
+                text = text[:max_desc_chars - 1].rstrip(" ,;.") + "…"
+            else:
+                text = text[:max_desc_chars - 1] + "…"
+        out[name] = text
+    return out
 
 
 async def describe_tools(agent, name, args, ctx):

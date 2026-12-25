@@ -357,10 +357,16 @@ def summarize_project_continuity(
         "ok": True,
         "projectId": str(project_id).strip(),
         "currentRevision": str(current_revision or "").strip(),
+        "authoritative": False,
         "memoryCount": len(items),
         "freshCount": len(fresh_items),
         "staleCount": len(stale_items),
         "staleMemoryIds": [it["memoryId"] for it in stale_items[:8]],
+        "staleHint": (
+            "检测到工程磁盘源码已更新，部分历史记忆已过期；请先重新读取当前文件确认最新数值，切勿凭旧记忆覆盖或回滚。"
+            if stale_items
+            else ""
+        ),
         "keyDecisions": decisions,
         "recentFixes": recent_fixes,
         "entries": compact_entries,
