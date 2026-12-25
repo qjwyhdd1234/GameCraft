@@ -341,7 +341,111 @@ class MultiEngineCommandRouter:
             "ok": True,
             "parityClaim": False,
             "engines": copy.deepcopy(ENGINE_CAPABILITIES),
+            "adapters": {
+                "roblox": {
+                    "configured": self.roblox is not None,
+                    "adapterKind": "live_bridge" if self.roblox is not None else "unavailable",
+                    "liveEngineVerified": False,
+                    "status": "configured_unprobed" if self.roblox is not None else "unavailable",
+                    "note": (
+                        "已挂载 Studio 桥接器；请调用实时探测确认当前连接状态。"
+                        if self.roblox is not None
+                        else "未连接 Roblox Studio 桥接器，实机操作不可用。"
+                    ),
+                },
+                "godot": {
+                    "configured": True,
+                    "adapterKind": "local_tscn_file",
+                    "liveEngineVerified": False,
+                    "sceneExists": self.godot.scene_path.exists(),
+                    "status": "local_file_ready" if self.godot.scene_path.exists() else "local_file_missing",
+                    "note": "仅读写本地 .tscn 场景文件，无实时 Godot 编辑器视口连接，不记为实机支持。",
+                },
+            },
         }
+
+    async def probe_adapters(self) -> Dict[str, Any]:
+        """Probe real adapter reachability without claiming live support when unavailable."""
+        roblox_status: Dict[str, Any] = {
+            "configured": self.roblox is not None,
+            "connected": False,
+            "usableStudioCount": 0,
+            "adapterKind": "live_bridge" if self.roblox is not None else "unavailable",
+            "liveEngineVerified": False,
+            "status": "unavailable",
+            "reason": "no_bridge",
+        }
+        if self.roblox is not None:
+            if hasattr(self.roblox.bridge, "list_studios"):
+                try:
+                    raw_studios = await self.roblox.bridge.list_studios(poll_attempts=1, poll_delay=0.06)
+                    usable = [
+                        s for s in (raw_studios or [])
+                        if isinstance(s, dict) and s.get("id") and s.get("mode") != "Unavailable"
+                    ]
+                    roblox_status["usableStudioCount"] = len(usable)
+                    if len(usable) == 1:
+                        mode = str(usable[0].get("mode") or "Edit")
+                        roblox_status.update(
+                            connected=True,
+                            studioId=str(usable[0]["id"]),
+                            mode=mode,
+                            liveEngineVerified=(mode == "Edit"),
+                            status="ready" if mode == "Edit" else "not_in_edit_mode",
+                            reason="" if mode == "Edit" else f"studio_mode_{mode}",
+                        )
+                    elif len(usable) == 0:
+                        roblox_status["status"] = "disconnected"
+                        roblox_status["reason"] = "no_usable_studio"
+                    else:
+                        roblox_status["status"] = "ambiguous"
+                        roblox_status["reason"] = "multiple_studios_connected"
+                except Exception as exc:
+                    roblox_status["status"] = "disconnected"
+                    roblox_status["reason"] = f"probe_error:{type(exc).__name__}"
+            else:
+                roblox_status["status"] = "bridge_without_discovery"
+                roblox_status["reason"] = "list_studios_unavailable"
+
+        scene_exists = self.godot.scene_path.exists()
+        scene_readable = False
+        if scene_exists:
+            try:
+                _ = self.godot.scene_path.read_text(encoding="utf-8")
+                scene_readable = True
+            except OSError:
+                scene_readable = False
+        godot_status: Dict[str, Any] = {
+            "configured": True,
+            "connected": False,
+            "adapterKind": "local_tscn_file",
+            "liveEngineVerified": False,
+            "sceneExists": scene_exists,
+            "sceneReadable": scene_readable,
+            "status": "local_file_ready" if scene_readable else ("local_file_unreadable" if scene_exists else "local_file_missing"),
+            "reason": "" if scene_readable else ("unreadable_tscn" if scene_exists else "missing_tscn"),
+            "note": "仅读写本地 .tscn 场景文件，无实时 Godot 编辑器视口连接，不记为实机支持。",
+        }
+        return {
+            "ok": True,
+            "parityClaim": False,
+            "adapters": {"roblox": roblox_status, "godot": godot_status},
+            "engines": copy.deepcopy(ENGINE_CAPABILITIES),
+        }
+
+    def get_history(self, engine_id: str, session_id: str = "default", *, target_id: str = "") -> List[Dict[str, Any]]:
+        """Return isolated undo history strictly scoped to (engine, target, session)."""
+        eng = str(engine_id or "").strip().lower()
+        resolved_target = target_id
+        if not resolved_target:
+            if eng == "godot":
+                resolved_target = str(self.godot.scene_path.resolve())
+            elif eng == "roblox" and self.roblox is not None:
+                resolved_target = str(self.roblox.studio_id or id(self.roblox.bridge))
+        if not resolved_target:
+            return []
+        hist_key = f"{eng}:{resolved_target}:{session_id}"
+        return copy.deepcopy(self._load_history().get(hist_key, []))
 
     async def list_scene_objects(self, engine_id: str) -> List[Dict[str, Any]]:
         eng = str(engine_id or "").lower()
@@ -408,23 +512,31 @@ class MultiEngineCommandRouter:
             if not self.roblox:
                 return {"ok": False, "error": "studio_disconnected"}
             if hasattr(self.roblox.bridge, "list_studios"):
-                studios = await self.roblox.bridge.list_studios(poll_attempts=1, poll_delay=0.06)
+                raw_studios = await self.roblox.bridge.list_studios(poll_attempts=1, poll_delay=0.06)
+                studios = [
+                    s for s in (raw_studios or [])
+                    if isinstance(s, dict) and s.get("id") and s.get("mode") != "Unavailable"
+                ]
                 if len(studios) != 1:
                     return {"ok": False, "error": "studio_not_unique"}
                 target_id = str(studios[0]["id"])
                 self.roblox.studio_id = target_id
             else:
                 target_id = str(id(self.roblox.bridge))
+        adapter_meta = {
+            "adapterKind": "local_tscn_file" if eng == "godot" else "live_bridge",
+            "liveEngineVerified": bool(eng == "roblox"),
+        }
         hist_key = f"{eng}:{target_id}:{session_id}"
         stack = self._load_history().get(hist_key, [])
         if parsed["action"] == "undo":
             if not stack:
-                return {"ok": False, "engine": eng, "error": "nothing_to_undo"}
+                return {"ok": False, "engine": eng, "error": "nothing_to_undo", **adapter_meta}
             last = stack[-1]
             objs = await self.list_scene_objects(eng)
             cur = self._pick_target(objs, last["objectId"])
             if not cur or cur["objectId"] != last["objectId"]:
-                return {"ok": False, "engine": eng, "error": "undo_target_missing"}
+                return {"ok": False, "engine": eng, "error": "undo_target_missing", **adapter_meta}
             drift = sum(abs(cur["pos"][k] - last["afterPos"][k]) for k in range(3))
             if drift > 1e-2 and not force_undo:
                 return {
@@ -435,10 +547,11 @@ class MultiEngineCommandRouter:
                     "expectedPos": last["afterPos"],
                     "actualPos": cur["pos"],
                     "message": "检测到对象在提交后被外部手动修改，已保护人工改动并中止撤销。",
+                    **adapter_meta,
                 }
             res = await self._set_pos(eng, last["objectId"], last["beforePos"], cur["pos"])
             if not res.get("ok"):
-                return {"ok": False, "engine": eng, "error": "undo_write_failed", "detail": res}
+                return {"ok": False, "engine": eng, "error": "undo_write_failed", "detail": res, **adapter_meta}
             stack.pop()
             self._save_history(hist_key, stack)
             return {
@@ -448,22 +561,23 @@ class MultiEngineCommandRouter:
                 "objectId": last["objectId"],
                 "restoredPos": res["object"]["pos"],
                 "verified": bool(res.get("verified")),
+                **adapter_meta,
             }
 
         objs = await self.list_scene_objects(eng)
         target = self._pick_target(objs, parsed.get("targetHint", "middle"))
         if not target:
-            return {"ok": False, "engine": eng, "error": "target_not_found", "hint": parsed.get("targetHint")}
+            return {"ok": False, "engine": eng, "error": "target_not_found", "hint": parsed.get("targetHint"), **adapter_meta}
 
         if parsed["action"] == "select":
-            return {"ok": True, "engine": eng, "action": "select", "selected": target, "verified": True}
+            return {"ok": True, "engine": eng, "action": "select", "selected": target, "verified": True, **adapter_meta}
 
         before_pos = list(target["pos"])
         delta = parsed["delta"]
         after_pos = [round(before_pos[k] + float(delta[k]), 4) for k in range(3)]
         res = await self._set_pos(eng, target["objectId"], after_pos, before_pos)
         if not res.get("ok"):
-            return {"ok": False, "engine": eng, "error": "move_failed", "detail": res}
+            return {"ok": False, "engine": eng, "error": "move_failed", "detail": res, **adapter_meta}
         tx_id = f"me_{uuid.uuid4().hex[:8]}"
         stack.append({
             "txId": tx_id,
@@ -482,4 +596,5 @@ class MultiEngineCommandRouter:
             "beforePos": before_pos,
             "afterPos": res["object"]["pos"],
             "verified": bool(res.get("verified")),
+            **adapter_meta,
         }

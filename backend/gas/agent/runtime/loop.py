@@ -1318,6 +1318,11 @@ async def run(agent, req):
                         for w in prior_verified
                         if str(w.get("callId") or w.get("id") or "") not in undone_ids
                     ]
+                    if task_id and hasattr(agent.journal, "get_task"):
+                        refreshed_task = agent.journal.get_task(task_id, session=sid, project=pid)
+                        if isinstance(refreshed_task, dict):
+                            active_task = refreshed_task
+                            base["task"] = _task_prompt_view(active_task)
             if r.get("mutated") and r.get("verified"):
                 data = r.get("data") or {}
                 ctx.setdefault("refs", {}).update(

@@ -1013,10 +1013,27 @@ class PlaytestTuningManager:
                 return s
         return None
 
-    def create_session(self, *, template_id: str = "rainy_night_wayfinding", idea: str = "", choices: dict[str, Any] | None = None, studio_id: str = "", project_id: str = "") -> dict[str, Any]:
+    def create_session(
+        self,
+        *,
+        template_id: str = "rainy_night_wayfinding",
+        idea: str = "",
+        choices: dict[str, Any] | None = None,
+        studio_id: str = "",
+        project_id: str = "",
+        source_session_id: str = "",
+    ) -> dict[str, Any]:
         cfg = dict(DEFAULT_RAINY_CAMP_PARAMS)
         if template_id != "rainy_night_wayfinding":
             return {"ok": False, "error": "unknown_template"}
+        source_sess = None
+        if source_session_id:
+            source_sess = self.get_session(source_session_id)
+            if not source_sess:
+                return {"ok": False, "error": f"source_session_not_found: {source_session_id}"}
+            template_id = str(source_sess.get("templateId") or template_id)
+            cfg = dict(source_sess.get("draftParams") or cfg)
+            idea = idea or str(source_sess.get("idea") or "")
         ch = dict(choices or {})
         feel_key = str(ch.get("movementFeel") or cfg["movementFeel"])
         if feel_key in FEEL_VARIANTS:
@@ -1031,12 +1048,36 @@ class PlaytestTuningManager:
             "idea": idea or "雨夜找路：从出生点靠声音找到营地并点燃火堆",
             "studioId": studio_id, "targetStudioId": studio_id, "targetProjectId": project_id,
             "status": "created", "deployStatus": "created",
+            "isIsolatedCopy": True,
+            "overwritesOriginal": False,
+            "sourceTemplateId": template_id,
+            "sourceSessionId": str(source_session_id or ""),
+            "sourceProjectId": str(source_sess.get("targetProjectId") or "") if source_sess else "",
             "baselineParams": dict(cfg), "committedParams": dict(cfg), "draftParams": dict(cfg),
-            "pendingNextRound": {}, "activeFeelVariant": feel_key, "observations": [], "createdAt": now, "updatedAt": now,
+            "pendingNextRound": {}, "pendingLiveSync": {}, "syncStatus": "local_draft",
+            "activeFeelVariant": feel_key, "observations": [], "createdAt": now, "updatedAt": now,
         }
         self._state["sessions"].append(sess)
         self._save()
         return {"ok": True, "session": dict(sess)}
+
+    def create_isolated_copy(
+        self,
+        source_session_id: str,
+        *,
+        project_id: str = "",
+        studio_id: str = "",
+        idea: str = "",
+        choices: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Create an isolated editable copy from an existing playable session without mutating the source."""
+        return self.create_session(
+            source_session_id=source_session_id,
+            project_id=project_id,
+            studio_id=studio_id,
+            idea=idea,
+            choices=choices,
+        )
 
     async def _require_studio(self, bridge: Any, expected_studio_id: str = "") -> tuple[str | None, str]:
         studios = await bridge.list_studios(poll_attempts=1, poll_delay=0.06)
@@ -1706,25 +1747,64 @@ class PlaytestTuningManager:
             return {"ok": False, "error": "No valid playable parameters provided", "unknownKeys": unknown}
         readback_attrs: dict[str, Any] = {}
         if immediate:
-            sid, err = await self._require_studio(bridge, str(sess.get("studioId") or ""))
+            if bridge is None:
+                sid, err = None, "Studio 未连接，已保留本地草稿等待重连同步。"
+            else:
+                try:
+                    sid, err = await self._require_studio(bridge, str(sess.get("studioId") or ""))
+                except Exception as exc:
+                    sid, err = None, f"studio_disconnected: {type(exc).__name__}: {exc}"
             if not sid:
-                return {"ok": False, "error": err}
+                low_err = str(err or "").lower()
+                is_disconnected = (
+                    bridge is None
+                    or "found 0" in low_err
+                    or "studio_disconnected" in low_err
+                    or "未连接" in low_err
+                )
+                if is_disconnected:
+                    sess["draftParams"].update(immediate)
+                    pending_sync = dict(sess.get("pendingLiveSync") or {})
+                    pending_sync.update(immediate)
+                    sess["pendingLiveSync"] = pending_sync
+                    sess["syncStatus"] = "draft_preserved_disconnected"
+                    if deferred:
+                        sess["pendingNextRound"].update(deferred)
+                    sess["updatedAt"] = int(time.time())
+                    self._save()
+                    return {
+                        "ok": False,
+                        "error": err,
+                        "studioApplied": False,
+                        "draftPreserved": True,
+                        "syncStatus": "draft_preserved_disconnected",
+                        "preservedDraftKeys": list(immediate.keys()),
+                        "appliedImmediately": {},
+                        "deferredNextRound": deferred,
+                        "unknownKeys": unknown,
+                    }
+                return {"ok": False, "error": err, "studioApplied": False, "draftPreserved": False}
             res = await bridge.execute_luau(build_hot_tune_playable_luau(immediate, session_id, {k: sess["draftParams"][k] for k in immediate}), studio_id=sid, timeout=10.0)
             if not isinstance(res, dict) or res.get("ok") is not True:
-                return {"ok": False, "error": str((res or {}).get("error") or "Hot-tune failed")}
+                return {"ok": False, "error": str((res or {}).get("error") or "Hot-tune failed"), "studioApplied": False}
             rb = await bridge.execute_luau(build_read_playable_attrs_luau(), studio_id=sid, timeout=8.0)
             readback_attrs = (rb or {}).get("attrs") if isinstance(rb, dict) and rb.get("ok") else {}
             mismatches = [k for k, v in immediate.items() if k not in readback_attrs or abs(float(readback_attrs[k]) - float(v)) > 0.05]
             if mismatches:
-                return {"ok": False, "error": "Live readback mismatch", "mismatches": mismatches}
+                return {"ok": False, "error": "Live readback mismatch", "mismatches": mismatches, "studioApplied": False}
             sess["draftParams"].update(immediate)
+            pending_sync = dict(sess.get("pendingLiveSync") or {})
+            for k in immediate:
+                pending_sync.pop(k, None)
+            sess["pendingLiveSync"] = pending_sync
+            sess["syncStatus"] = "synced" if not pending_sync else "partial_sync"
             if "fogEnd" in immediate and isinstance(sess.get("postDeployLighting"), dict):
                 sess["postDeployLighting"]["fogEnd"] = float(immediate["fogEnd"])
         if deferred:
             sess["pendingNextRound"].update(deferred)
         sess["updatedAt"] = int(time.time())
         self._save()
-        return {"ok": True, "sessionId": session_id, "appliedImmediately": immediate, "deferredNextRound": deferred, "unknownKeys": unknown, "readback": readback_attrs}
+        return {"ok": True, "sessionId": session_id, "studioApplied": bool(immediate), "appliedImmediately": immediate, "deferredNextRound": deferred, "unknownKeys": unknown, "readback": readback_attrs}
 
     async def compare_feel_variant(self, bridge: Any, session_id: str, variant_key: str) -> dict[str, Any]:
         v = FEEL_VARIANTS.get(str(variant_key or "").strip().lower())

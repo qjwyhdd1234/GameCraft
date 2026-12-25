@@ -161,15 +161,15 @@ def infer_read_query_key(
 
 
 def infer_operation_effect(tool: str, args: dict | None = None) -> str:
-    if tool.endswith(".create"):
+    if tool.endswith((".create", ".attach")):
         return "create"
-    if tool.endswith((".patch", ".edit", ".refine", ".sync")):
+    if tool.endswith((".patch", ".edit", ".refine", ".sync", ".apply")):
         return "modify"
     if tool.endswith((".delete", ".remove")):
         return "delete"
     if tool.endswith(".undo"):
         return "undo"
-    if tool.endswith(".control"):
+    if tool.endswith((".control", ".trigger")):
         return "run"
     if tool.endswith((".read", ".read_range", ".list", ".inspect", ".overview", ".check", ".search", ".output", ".capture", ".resolve", ".probe")):
         return "read"

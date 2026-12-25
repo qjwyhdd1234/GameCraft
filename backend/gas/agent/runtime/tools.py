@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from ..knowledge import search_skills, load_skill_section
-from . import project, editors, evidence, operations, playtest, scripts, tasks as task_tools
+from . import project, editors, evidence, operations, playtest, scripts, tasks as task_tools, vfx_entities
 
 SCHEMA_VERSION = "1.0"
 
@@ -35,6 +35,7 @@ READS = frozenset(
         "script.check",
         "script.inspect",
         "playtest.output",
+        "entity.inspect",
     )
 )
 LABELS = {
@@ -79,6 +80,7 @@ LABELS = {
     "script.undo": "撤回 Studio 脚本同步修改",
     "playtest.control": "控制 Studio 试玩运行状态",
     "playtest.output": "读取 Studio 试玩增量日志与报错",
+    **vfx_entities.LABELS,
 }
 
 
@@ -124,6 +126,7 @@ def catalog(ctx: dict[str, Any], *, include_unavailable: bool = False) -> list[d
         (task_tools, not is_worker, "worker_forbidden" if is_worker else ""),
         (operations, not is_worker, "worker_forbidden" if is_worker else ""),
         (scene, has_studio_edit, edit_reason),
+        (vfx_entities, has_studio_edit, edit_reason),
         (scripts, True, ""),
         (playtest, has_studio_playtest, playtest_reason),
     ]

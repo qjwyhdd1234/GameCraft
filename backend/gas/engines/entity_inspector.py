@@ -13,12 +13,35 @@ local http = game:GetService("HttpService")
 local sel = game:GetService("Selection")
 local function finish(t) return http:JSONEncode(t) end
 local function fail(e) return finish({ok=false, error=e}) end
+local function parseLockedFields(o)
+    local locked = {}
+    local raw = o:GetAttribute("GameCraftLockedFields")
+    if type(raw) == "string" and raw ~= "" then
+        local ok, arr = pcall(function() return http:JSONDecode(raw) end)
+        if ok and type(arr) == "table" then
+            for k, v in pairs(arr) do
+                if type(v) == "string" and v ~= "" then locked[v] = true
+                elseif v == true and type(k) == "string" then locked[k] = true end
+            end
+        else
+            for item in string.gmatch(raw, "[^,%s]+") do locked[item] = true end
+        end
+    end
+    for k, v in pairs(o:GetAttributes()) do
+        local fname = string.match(k, "^GameCraftLock_(.+)$")
+        if fname and v == true then locked[fname] = true end
+    end
+    return locked
+end
 local function describe(o)
     local gc = o:GetAttribute("GameCraftObjectId")
     local ok, debugId = pcall(function() return o:GetDebugId(32) end)
     local identity = ok and debugId or gc
+    local handle = (ok and debugId and debugId ~= "") and ("debug:" .. debugId) or ""
     return {path=o:GetFullName(), name=o.Name, className=o.ClassName,
-        objectId=gc or "", id=identity or "", character=o:FindFirstChildOfClass("Humanoid") ~= nil}
+        objectId=gc or "", id=identity or "", handle=handle,
+        locked=(o:GetAttribute("GameCraftLocked") == true),
+        character=o:FindFirstChildOfClass("Humanoid") ~= nil}
 end
 local function supported(o)
     return o:IsA("Model") or o:IsA("BasePart") or o:IsA("Light")
@@ -49,6 +72,17 @@ if request.op == "list" or request.op == "select" then
     if not match then return fail("对象已变化，请刷新列表") end
     sel:Set({match})
 end
+if request.op == "inspect" and request.path and request.id and request.id ~= "" then
+    local match = nil
+    for _, o in ipairs(workspace:GetDescendants()) do
+        if supported(o) and o:GetFullName() == request.path and describe(o).id == request.id then
+            if match then return fail("找到同名同标识对象，请刷新并在实机直接点选") end
+            match = o
+        end
+    end
+    if not match then return fail("指定句柄的对象已变化或不存在，请刷新列表") end
+    sel:Set({match})
+end
 local o=selected()
 if not o then return fail("请在实机画面或 Studio 中单选一个角色、模型、灯光或部件") end
 local info=describe(o)
@@ -61,10 +95,16 @@ if request.op=="bind" then
     info=describe(o)
 end
 local hum=o:FindFirstChildOfClass("Humanoid")
+local lockedFields = parseLockedFields(o)
+if hum then
+    for k, v in pairs(parseLockedFields(hum)) do
+        if v then lockedFields[k] = true end
+    end
+end
 local fields, owners = {}, {}
 local function field(inst,k,label,lo,hi)
     local v=inst[k]
-    fields[k]={label=label, value=v, min=lo, max=hi}
+    fields[k]={label=label, value=v, min=lo, max=hi, locked=(info.locked == true or lockedFields[k] == true)}
     owners[k]=inst
 end
 if hum then
@@ -90,7 +130,8 @@ for k,v in pairs(o:GetAttributes()) do
     if string.match(k,"^_") or string.match(k,"^GameCraft") or string.match(k,"^GC_")
         or string.match(string.lower(k),"id$") then continue end
     if kind=="boolean" or (kind=="string" and #v<=256) or (kind=="number" and math.abs(v)<=1e9) then
-        fields["attr:"..k]={label=k, value=v, min=-1e9, max=1e9, custom=true}
+        local fk = "attr:"..k
+        fields[fk]={label=k, value=v, min=-1e9, max=1e9, custom=true, locked=(info.locked == true or lockedFields[fk] == true or lockedFields[k] == true)}
     end
 end
 if request.op=="write" then
@@ -98,13 +139,27 @@ if request.op=="write" then
         or info.component~=request.component or info.objectId~=request.objectId then
         return fail("实体或角色组件已更换，操作已停止")
     end
+    if info.locked == true then
+        return fail("对象已锁定，禁止修改属性")
+    end
+    local reqLocked = {}
+    if type(request.lockedFields) == "table" then
+        for _, lk in ipairs(request.lockedFields) do reqLocked[lk] = true end
+    end
     local changes=request.changes
     for k,old in pairs(request.before) do
-        if not fields[k] or fields[k].value~=old then return fail("数值已变化，请重新读取后再编辑") end
+        local f = fields[k]
+        if not f then return fail("数值已变化，请重新读取后再编辑") end
+        if type(old) == "number" and type(f.value) == "number" then
+            if math.abs(f.value - old) > 1e-5 then return fail("数值已变化，请重新读取后再编辑") end
+        elseif f.value ~= old then
+            return fail("数值已变化，请重新读取后再编辑")
+        end
     end
     for k,v in pairs(changes) do
         local f=fields[k]
         if not f or request.before[k]==nil or typeof(f.value)~=typeof(v) then return fail("字段类型已改变") end
+        if f.locked == true or reqLocked[k] == true then return fail("字段「"..tostring(f.label or k).."」已锁定，禁止修改") end
     end
     if hum and (changes.Health or changes.MaxHealth) then
         if hum.Health<=0 or (changes.Health or hum.Health)>(changes.MaxHealth or hum.MaxHealth) then
@@ -130,13 +185,16 @@ def build_inspector_luau(request):
     return 'local request=game:GetService("HttpService"):JSONDecode(' + _luau_long_quote(data) + ')\n' + _SCRIPT
 
 
-def _validate(fields, changes):
+def _validate(fields, changes, locked_fields=None):
     if not isinstance(changes, dict) or not changes or len(changes) > 64:
         raise ValueError("请选择 1 到 64 项修改")
+    ext_locked = {str(k).strip() for k in (locked_fields or ()) if str(k).strip()}
     for key, value in changes.items():
         field = fields.get(key)
         if not field:
             raise ValueError("不能编辑未知字段")
+        if field.get("locked") is True or key in ext_locked:
+            raise ValueError(f"字段「{field['label']}」已锁定，禁止修改")
         old = field["value"]
         if type(old) is bool:
             valid = type(value) is bool
@@ -215,21 +273,34 @@ class EntityInspector:
             else:
                 changes = previous if op == "undo" else req.get("changes")
                 fields = original["fields"]
-                _validate(fields, changes)
+                if original.get("locked") is True:
+                    raise ValueError("对象已锁定，禁止修改属性")
+                req_locked = req.get("lockedFields") or ()
+                _validate(fields, changes, locked_fields=req_locked)
                 if not original.get("id"):
                     raise ValueError("请先标记此对象")
                 keys = set(changes)
                 if keys & {"Health", "MaxHealth"}:
                     keys.update(("Health", "MaxHealth"))
                 old = {k: fields[k]["value"] for k in keys}
-                result = await call(op="write", id=original["id"], path=original["path"],
-                                    className=original["className"], objectId=original.get("objectId", ""),
-                                    before=old, changes=changes,
-                                    **({"component": original["component"]} if "component" in original else {}))
+                write_kwargs = {
+                    "op": "write",
+                    "id": original["id"],
+                    "path": original["path"],
+                    "className": original["className"],
+                    "objectId": original.get("objectId", ""),
+                    "before": old,
+                    "changes": changes,
+                }
+                if "component" in original:
+                    write_kwargs["component"] = original["component"]
+                if req_locked:
+                    write_kwargs["lockedFields"] = sorted({str(k).strip() for k in req_locked if str(k).strip()})
+                result = await call(**write_kwargs)
                 if result.get("written") is not True:
                     raise ValueError("实机没有确认写入")
                 self.snapshots.pop(token, None)
-                current = (await call(op="inspect", path=original["path"]))["entity"]
+                current = (await call(op="inspect", path=original["path"], id=original["id"]))["entity"]
                 if any(current.get(key) != original.get(key) for key in ("id", "objectId", "component", "path", "className")):
                     raise ValueError("回读目标不匹配")
                 for k, v in changes.items():
@@ -251,4 +322,12 @@ class EntityInspector:
         if len(self.snapshots) > 64:
             self.snapshots.popitem(last=False)
         self.viewport.follow_workbench_selection(current)
-        return {"ok": True, "entity": current, "token": token, "canUndo": bool(undo), "studioId": sid}
+        return {
+            "ok": True,
+            "entity": current,
+            "token": token,
+            "canUndo": bool(undo),
+            "studioId": sid,
+            "scopeBoundary": "property_only",
+            "behaviorVerified": False,
+        }

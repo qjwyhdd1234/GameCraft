@@ -626,6 +626,20 @@ async def undo_in_lock(
                 if not scene.studio_binding_compatible(ctx, latest):
                     raise ValueError("原实机工程或实例已切换。")
                 fn, name = scripts.invoke, "script.undo"
+            elif op["tool"].startswith("vfx."):
+                from . import scene, vfx_entities
+
+                latest = await scene.bind(agent.studio_bridge)
+                if not scene.studio_binding_compatible(ctx, latest):
+                    raise ValueError("原实机工程或实例已切换。")
+                fn, name = vfx_entities.invoke, "vfx.undo"
+            elif op["tool"].startswith("entity."):
+                from . import scene, vfx_entities
+
+                latest = await scene.bind(agent.studio_bridge)
+                if not scene.studio_binding_compatible(ctx, latest):
+                    raise ValueError("原实机工程或实例已切换。")
+                fn, name = vfx_entities.invoke, "entity.undo"
             elif op["tool"].startswith("project."):
                 fn, name = files.invoke, "project.undo"
             else:

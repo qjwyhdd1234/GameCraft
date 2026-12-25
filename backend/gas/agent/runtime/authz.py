@@ -34,6 +34,7 @@ READS: frozenset[str] = frozenset(
         "script.check",
         "script.inspect",
         "playtest.output",
+        "entity.inspect",
     )
 )
 
@@ -62,6 +63,12 @@ _EFFECTS: dict[str, str] = {
     "script.sync": "modify",
     "script.undo": "undo",
     "playtest.control": "run",
+    "vfx.attach": "create",
+    "vfx.trigger": "run",
+    "vfx.remove": "delete",
+    "vfx.undo": "undo",
+    "entity.apply": "patch",
+    "entity.undo": "undo",
 }
 
 
@@ -126,6 +133,10 @@ def operation_target(tool: str, args: dict[str, Any] | None = None) -> str:
         return str(args.get("studioPath") or args.get("localPath") or args.get("undoToken") or "").strip()
     if tool.startswith("playtest."):
         return str(args.get("action") or "output").strip()
+    if tool.startswith("vfx."):
+        return str(args.get("targetObjectId") or args.get("socketName") or args.get("vfxId") or args.get("undoToken") or "").strip()
+    if tool.startswith("entity."):
+        return str(args.get("path") or args.get("id") or args.get("handle") or args.get("undoToken") or "").strip()
     return ""
 
 
@@ -214,7 +225,7 @@ def _verify_approval(
             )
         if not current_ver and approval.get("currentVersion"):
             current_ver = str(approval.get("currentVersion"))
-        if current_ver and current_ver != approved_ver:
+        if current_ver != approved_ver:
             return False, "approval_stale", "目标版本已变化，审批已失效，请重新确认。"
     return True, "ok", ""
 
@@ -296,6 +307,25 @@ def authorize_operation(
                         target=target,
                         effect=effect,
                     )
+        if tool.startswith("vfx.") and target and (target.lower() in locked or normalize_rel_path(target).lower() in locked):
+            return _verdict(
+                False,
+                reason=f"特效目标对象已锁定，禁止修改：{target}",
+                code="locked",
+                target=target,
+                effect=effect,
+            )
+        if tool == "entity.apply" and isinstance(args, dict):
+            for key in ("path", "id", "handle"):
+                val = str(args.get(key) or "").strip()
+                if val and (val.lower() in locked or normalize_rel_path(val).lower() in locked):
+                    return _verdict(
+                        False,
+                        reason=f"实体目标已锁定，禁止修改：{val}",
+                        code="locked",
+                        target=target,
+                        effect=effect,
+                    )
 
     if tool.startswith("project."):
         if tool in ("project.create", "project.patch") and isinstance(args, dict) and "path" in args:
@@ -307,7 +337,7 @@ def authorize_operation(
                     target=target,
                     effect=effect,
                 )
-    elif tool.startswith(("scene.", "script.", "playtest.")):
+    elif tool.startswith(("scene.", "script.", "playtest.", "vfx.", "entity.")):
         if not ctx.get("studioId") or not ctx.get("allowStudio", True):
             return _verdict(
                 False,
