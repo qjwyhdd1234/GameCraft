@@ -345,11 +345,25 @@ class _MockVfxStudioBridge:
                     "childCount": 0,
                 }
                 if cls_name == "ParticleEmitter":
-                    rec["rate"] = node["rate"] = float(pr.get("rate", 10))
-                    rec["speed"] = node["speed"] = float(pr.get("speed", 1))
-                    rec["lifetime"] = node["lifetime"] = float(pr.get("lifetime", 1))
-                    rec["size"] = node["size"] = float(pr.get("size", 0.3))
-                    rec["opacity"] = float(pr.get("opacity", 1))
+                    def _num_scalar(v: Any, d: float) -> float:
+                        if isinstance(v, (list, tuple)) and v:
+                            return float(v[-1])
+                        if isinstance(v, dict):
+                            return float(v.get("max", v.get("min", d)))
+                        return float(v) if v is not None else d
+
+                    def _num_first(v: Any, d: float) -> float:
+                        if isinstance(v, (list, tuple)) and v:
+                            return float(v[0])
+                        if isinstance(v, dict):
+                            return float(v.get("min", v.get("max", d)))
+                        return float(v) if v is not None else d
+
+                    rec["rate"] = node["rate"] = _num_scalar(pr.get("rate"), 10.0)
+                    rec["speed"] = node["speed"] = _num_scalar(pr.get("speed"), 1.0)
+                    rec["lifetime"] = node["lifetime"] = _num_scalar(pr.get("lifetime"), 1.0)
+                    rec["size"] = node["size"] = _num_first(pr.get("size"), 0.3)
+                    rec["opacity"] = _num_scalar(pr.get("opacity"), 1.0)
                     if pr.get("color"):
                         rec["color"] = node["color"] = str(pr["color"]).lower()
                 elif cls_name == "PointLight":
@@ -1036,6 +1050,78 @@ class TestBatch31VfxEntitiesW01W06(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([d["draftId"] for d in only_a], [d_a["draftId"]])
         self.assertEqual(len(aw.list_drafts()), 2)
         self.assertNotEqual(d_a["draftId"], d_b["draftId"])
+
+    async def test_w02_range_list_and_dict_vfx_params_attach_trigger_undo(self) -> None:
+        from gas.engines.asset_vfx_workbench import _normalize_vfx_layers_input, build_attach_vfx_luau
+
+        # 1. Stage-dict input with 2-element lists (exact live W02 failure shape) must NOT raise TypeError
+        norm = _normalize_vfx_layers_input({
+            "core": {
+                "name": "Core",
+                "enabled": True,
+                "rate": 24,
+                "size": [0.2, 0.5],
+                "lifetime": [0.4, 0.8],
+                "speed": [5, 10],
+                "color": "#ff8822",
+            },
+            "sparks": {
+                "name": "Sparks",
+                "enabled": True,
+                "rate": 16,
+                "size": {"min": 0.1, "max": 0.3},
+                "lifetime": {"min": 0.3, "max": 0.6},
+                "speed": {"min": 4, "max": 9},
+            },
+        })
+        self.assertEqual(norm[0]["params"]["size"], [0.2, 0.5])
+        self.assertEqual(norm[0]["params"]["lifetime"], [0.4, 0.8])
+        self.assertEqual(norm[0]["params"]["speed"], [5.0, 10.0])
+        self.assertEqual(norm[1]["params"]["size"], [0.1, 0.3])
+
+        luau = build_attach_vfx_luau(
+            target_object_id="prop_lamp",
+            socket_name="Socket_Range",
+            vfx_id="vfx_range",
+            vfx_name="Range VFX",
+            layers=norm,
+            binding_id="vbind_r",
+        )
+        self.assertIn("toNumberRange(pr.lifetime, 1)", luau)
+        self.assertIn("toNumberRange(pr.speed, 1)", luau)
+        self.assertIn("toNumberSequence(pr.size, 0.3)", luau)
+
+        # 2. End-to-end attach -> trigger -> undo with 2-element list params
+        bridge = _MockVfxStudioBridge()
+        agent = _FakeAgent(bridge)
+        ctx = self._ctx()
+        att = await vfx_entities.invoke(agent, "vfx.attach", {
+            "targetObjectId": "prop_lamp",
+            "socketName": "Socket_Range",
+            "vfxId": "vfx_range",
+            "layers": {
+                "core": {
+                    "name": "Core",
+                    "enabled": True,
+                    "rate": 24,
+                    "size": [0.2, 0.5],
+                    "lifetime": [0.4, 0.8],
+                    "speed": [5, 10],
+                    "color": "#ff8822",
+                },
+            },
+        }, ctx)
+        self.assertTrue(att["ok"], att)
+        trig = await vfx_entities.invoke(agent, "vfx.trigger", {
+            "targetObjectId": "prop_lamp",
+            "socketName": "Socket_Range",
+            "vfxId": "vfx_range",
+            "count": 2,
+        }, ctx)
+        self.assertTrue(trig["ok"], trig)
+        und = await vfx_entities.invoke(agent, "vfx.undo", {"undoToken": att["undoToken"]}, ctx)
+        self.assertTrue(und["ok"], und)
+        self.assertNotIn("Socket_Range", bridge.objects["prop_lamp"]["sockets"])
 
 
 if __name__ == "__main__":

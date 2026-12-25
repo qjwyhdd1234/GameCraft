@@ -766,10 +766,77 @@ def _compute_stage_parts_diff(prev_snap: Dict[str, Any], after_snap: Dict[str, A
     }
 
 
+def _coerce_vfx_number(val: Any, default: Optional[float] = None) -> Optional[float]:
+    """Safely coerce scalar number or numeric string to finite float; never crashes on list/dict."""
+    if isinstance(val, bool) or val is None:
+        return default
+    if isinstance(val, (int, float)):
+        f = float(val)
+        return f if math.isfinite(f) else default
+    if isinstance(val, str):
+        try:
+            f = float(val.strip())
+            return f if math.isfinite(f) else default
+        except ValueError:
+            return default
+    return default
+
+
+def _coerce_vfx_range(val: Any, default_lo: float, default_hi: Optional[float] = None) -> List[float]:
+    """Parse scalar, numeric string, [min, max] list/tuple, or {min, max} dict into [lo, hi]."""
+    d_hi = default_lo if default_hi is None else default_hi
+    if isinstance(val, (list, tuple)):
+        if len(val) >= 2:
+            a = _coerce_vfx_number(val[0])
+            b = _coerce_vfx_number(val[1])
+            if a is not None and b is not None:
+                return [min(a, b), max(a, b)]
+        elif len(val) == 1:
+            a = _coerce_vfx_number(val[0])
+            if a is not None:
+                return [a, a]
+    elif isinstance(val, dict):
+        a = _coerce_vfx_number(val.get("min"))
+        b = _coerce_vfx_number(val.get("max"))
+        if a is not None and b is not None:
+            return [min(a, b), max(a, b)]
+        if a is not None:
+            return [a, a]
+        if b is not None:
+            return [b, b]
+    else:
+        a = _coerce_vfx_number(val)
+        if a is not None:
+            return [a, a]
+    return [default_lo, d_hi]
+
+
 def _normalize_vfx_layers_input(raw_layers: Any) -> List[Dict[str, Any]]:
     """Accept either canonical layer list or frontend stage dict ({core, sparks, smoke, light})."""
     if isinstance(raw_layers, list):
-        return [copy.deepcopy(x) for x in raw_layers if isinstance(x, dict)]
+        out_list: List[Dict[str, Any]] = []
+        for x in raw_layers:
+            if not isinstance(x, dict):
+                continue
+            ly = copy.deepcopy(x)
+            pr = ly.get("params")
+            if isinstance(pr, dict):
+                norm_pr = dict(pr)
+                for rk in ("lifetime", "speed", "size"):
+                    if rk in norm_pr and isinstance(norm_pr[rk], (list, tuple, dict)):
+                        lo, hi = _coerce_vfx_range(norm_pr[rk], 1.0 if rk != "size" else 0.3)
+                        norm_pr[rk] = [lo, hi] if lo != hi else lo
+                for sk in ("rate", "opacity", "intensity", "brightness", "range"):
+                    if sk in norm_pr and norm_pr[sk] is not None:
+                        num = _coerce_vfx_number(norm_pr[sk])
+                        if num is not None:
+                            norm_pr[sk] = num
+                        elif isinstance(norm_pr[sk], (list, tuple, dict)):
+                            _, hi = _coerce_vfx_range(norm_pr[sk], 1.0)
+                            norm_pr[sk] = hi
+                ly["params"] = norm_pr
+            out_list.append(ly)
+        return out_list
     if isinstance(raw_layers, dict):
         mapping = [
             ("core", "layer_core", "核心火焰", "particle"),
@@ -786,22 +853,32 @@ def _normalize_vfx_layers_input(raw_layers: Any) -> List[Dict[str, Any]]:
             if ltype == "light":
                 if val.get("color"):
                     params["color"] = str(val["color"])
-                if val.get("brightness") is not None or val.get("intensity") is not None:
-                    params["brightness"] = float(val.get("brightness") if val.get("brightness") is not None else val.get("intensity"))
+                raw_b = val.get("brightness") if val.get("brightness") is not None else val.get("intensity")
+                if raw_b is not None:
+                    num_b = _coerce_vfx_number(raw_b)
+                    params["brightness"] = num_b if num_b is not None else _coerce_vfx_range(raw_b, 2.0)[1]
                 if val.get("range") is not None:
-                    params["range"] = float(val["range"])
+                    num_r = _coerce_vfx_number(val["range"])
+                    params["range"] = num_r if num_r is not None else _coerce_vfx_range(val["range"], 14.0)[1]
             else:
                 for pk in ("rate", "speed", "lifetime", "size", "opacity", "intensity"):
-                    if val.get(pk) is not None:
-                        params[pk] = float(val[pk])
+                    if val.get(pk) is None:
+                        continue
+                    if pk in ("speed", "lifetime", "size") and isinstance(val[pk], (list, tuple, dict)):
+                        lo, hi = _coerce_vfx_range(val[pk], 1.0 if pk != "size" else 0.3)
+                        params[pk] = [lo, hi] if lo != hi else lo
+                    else:
+                        num = _coerce_vfx_number(val[pk])
+                        params[pk] = num if num is not None else _coerce_vfx_range(val[pk], 1.0)[1]
                 if val.get("color"):
                     params["color"] = str(val["color"])
+            delay_num = _coerce_vfx_number(val.get("delaySec"), 0.0) or 0.0
             out.append({
                 "layerId": lid,
                 "name": str(val.get("name") or label),
                 "type": ltype,
                 "enabled": bool(val.get("enabled", True)),
-                "delaySec": float(val.get("delaySec", 0.0) or 0.0),
+                "delaySec": delay_num,
                 "loop": bool(val.get("loop", True)),
                 "trigger": str(val.get("trigger") or "always"),
                 "windSensitive": bool(val.get("windSensitive", True)),
@@ -942,15 +1019,46 @@ def build_attach_vfx_luau(
         'if allowReplace then',
         '  for _, c in ipairs(existingSame) do c:Destroy() end',
         'end',
+        'local function toNumberRange(v, defLo, defHi)',
+        '  local lo, hi = defLo, (defHi ~= nil and defHi or defLo)',
+        '  if type(v) == "number" then return NumberRange.new(v, v)',
+        '  elseif type(v) == "string" then local n = tonumber(v); if n then return NumberRange.new(n, n) end',
+        '  elseif type(v) == "table" then',
+        '    local a = tonumber(v[1] ~= nil and v[1] or v.min)',
+        '    local b = tonumber(v[2] ~= nil and v[2] or v.max)',
+        '    if a ~= nil and b ~= nil then return NumberRange.new(math.min(a, b), math.max(a, b)) end',
+        '    if a ~= nil then return NumberRange.new(a, a) end',
+        '    if b ~= nil then return NumberRange.new(b, b) end',
+        '  end',
+        '  return NumberRange.new(lo, hi)',
+        'end',
+        'local function toNumberSequence(v, defVal)',
+        '  if type(v) == "number" then return NumberSequence.new(v)',
+        '  elseif type(v) == "string" then local n = tonumber(v); if n then return NumberSequence.new(n) end',
+        '  elseif type(v) == "table" then',
+        '    local a = tonumber(v[1] ~= nil and v[1] or v.min)',
+        '    local b = tonumber(v[2] ~= nil and v[2] or v.max)',
+        '    if a ~= nil and b ~= nil then return NumberSequence.new(a, b) end',
+        '    if a ~= nil then return NumberSequence.new(a) end',
+        '    if b ~= nil then return NumberSequence.new(b) end',
+        '  end',
+        '  return NumberSequence.new(defVal)',
+        'end',
+        'local function toScalar(v, defVal)',
+        '  if type(v) == "number" then return v end',
+        '  if type(v) == "string" then local n = tonumber(v); if n then return n end end',
+        '  if type(v) == "table" then local n = tonumber(v[2] ~= nil and v[2] or (v[1] ~= nil and v[1] or (v.max ~= nil and v.max or v.min))); if n then return n end end',
+        '  return defVal',
+        'end',
         "local mounted = {}",
         "for _, ly in ipairs(layers) do",
         "  if ly.enabled ~= false then",
         '    local lt = tostring(ly.type or "particle")',
         '    local pr = ly.params or {}',
         "    local node = nil",
-        '    if lt == "light" then node = Instance.new("PointLight"); node.Enabled = true; node.Brightness = tonumber(pr.brightness or pr.intensity) or 2; node.Range = tonumber(pr.range) or 14; if pr.color and tostring(pr.color) ~= "" then node.Color = Color3.fromHex(tostring(pr.color)) end',
+        '    if lt == "light" then node = Instance.new("PointLight"); node.Enabled = true; node.Brightness = toScalar(pr.brightness ~= nil and pr.brightness or pr.intensity, 2); node.Range = toScalar(pr.range, 14); if pr.color and tostring(pr.color) ~= "" then node.Color = Color3.fromHex(tostring(pr.color)) end',
         '    elseif lt == "trail" then node = Instance.new("Trail"); node.Enabled = true; if pr.color and tostring(pr.color) ~= "" then node.Color = ColorSequence.new(Color3.fromHex(tostring(pr.color))) end',
-        '    else node = Instance.new("ParticleEmitter"); node.Enabled = true; node.Rate = tonumber(pr.rate) or 10; node.Lifetime = NumberRange.new(tonumber(pr.lifetime) or 1); node.Speed = NumberRange.new(tonumber(pr.speed) or 1); node.Size = NumberSequence.new(tonumber(pr.size) or 0.3); node.Transparency = NumberSequence.new(1 - math.clamp(tonumber(pr.opacity) or 1, 0, 1)); if pr.color and tostring(pr.color) ~= "" then node.Color = ColorSequence.new(Color3.fromHex(tostring(pr.color))) end; node.WindAffectsDrag = ly.windSensitive == true; node.Drag = ly.windSensitive and 1 or 0; if pr.intensity ~= nil then node:SetAttribute("GameCraftVfxIntensity", tonumber(pr.intensity)) end end',
+        '    else node = Instance.new("ParticleEmitter"); node.Enabled = true; node.Rate = toScalar(pr.rate, 10); node.Lifetime = toNumberRange(pr.lifetime, 1); node.Speed = toNumberRange(pr.speed, 1); node.Size = toNumberSequence(pr.size, 0.3); node.Transparency = NumberSequence.new(1 - math.clamp(toScalar(pr.opacity, 1), 0, 1)); if pr.color and tostring(pr.color) ~= "" then node.Color = ColorSequence.new(Color3.fromHex(tostring(pr.color))) end; node.WindAffectsDrag = ly.windSensitive == true; node.Drag = ly.windSensitive and 1 or 0; if pr.intensity ~= nil then node:SetAttribute("GameCraftVfxIntensity", toScalar(pr.intensity, 1)) end end',
         '    node.Name = tostring(ly.name or ly.layerId or "layer")',
         f'    node:SetAttribute("GameCraftVfxId", {vid_s}); node:SetAttribute("GameCraftVfxName", {vn_s})',
         '    if reqBindingId ~= "" then node:SetAttribute("GameCraftVfxBindingId", reqBindingId) end',

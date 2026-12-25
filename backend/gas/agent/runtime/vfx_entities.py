@@ -19,6 +19,8 @@ from typing import Any
 
 from ...engines.asset_vfx_workbench import (
     VfxWorkbenchManager,
+    _coerce_vfx_number,
+    _coerce_vfx_range,
     _extract_bridge_json,
     _lua_str,
     _normalize_vfx_layers_input,
@@ -437,10 +439,14 @@ def build_safe_remove_vfx_luau(
         f'    if snap.className ~= nil and tostring(c.ClassName) ~= tostring(snap.className) then return result({{ok=false, error="manual_edit_conflict", status="manual_edit_conflict", reason="class_changed", layerId=lid, hostPreserved=true}}) end',
         f'    if snap.childCount ~= nil and #c:GetChildren() ~= tonumber(snap.childCount) then return result({{ok=false, error="manual_edit_conflict", status="manual_edit_conflict", reason="children_modified", layerId=lid, hostPreserved=true}}) end',
         '    if c:IsA("ParticleEmitter") then',
-        f'      if snap.rate ~= nil and not numNear(c.Rate, tonumber(snap.rate), 0.1) then return result({{ok=false, error="manual_edit_conflict", status="manual_edit_conflict", reason="rate_modified", layerId=lid, hostPreserved=true}}) end',
-        f'      if snap.speed ~= nil and not numNear(c.Speed.Max, tonumber(snap.speed), 0.1) then return result({{ok=false, error="manual_edit_conflict", status="manual_edit_conflict", reason="speed_modified", layerId=lid, hostPreserved=true}}) end',
-        f'      if snap.lifetime ~= nil and not numNear(c.Lifetime.Max, tonumber(snap.lifetime), 0.1) then return result({{ok=false, error="manual_edit_conflict", status="manual_edit_conflict", reason="lifetime_modified", layerId=lid, hostPreserved=true}}) end',
-        f'      if snap.size ~= nil and not numNear(c.Size.Keypoints[1].Value, tonumber(snap.size), 0.05) then return result({{ok=false, error="manual_edit_conflict", status="manual_edit_conflict", reason="size_modified", layerId=lid, hostPreserved=true}}) end',
+        '      local _sRate = type(snap.rate) == "table" and tonumber(snap.rate[2] or snap.rate[1] or snap.rate.max or snap.rate.min) or tonumber(snap.rate)',
+        '      local _sSpeed = type(snap.speed) == "table" and tonumber(snap.speed[2] or snap.speed[1] or snap.speed.max or snap.speed.min) or tonumber(snap.speed)',
+        '      local _sLife = type(snap.lifetime) == "table" and tonumber(snap.lifetime[2] or snap.lifetime[1] or snap.lifetime.max or snap.lifetime.min) or tonumber(snap.lifetime)',
+        '      local _sSize = type(snap.size) == "table" and tonumber(snap.size[1] or snap.size.min or snap.size[2] or snap.size.max) or tonumber(snap.size)',
+        f'      if _sRate ~= nil and not numNear(c.Rate, _sRate, 0.1) then return result({{ok=false, error="manual_edit_conflict", status="manual_edit_conflict", reason="rate_modified", layerId=lid, hostPreserved=true}}) end',
+        f'      if _sSpeed ~= nil and not numNear(c.Speed.Max, _sSpeed, 0.1) then return result({{ok=false, error="manual_edit_conflict", status="manual_edit_conflict", reason="speed_modified", layerId=lid, hostPreserved=true}}) end',
+        f'      if _sLife ~= nil and not numNear(c.Lifetime.Max, _sLife, 0.1) then return result({{ok=false, error="manual_edit_conflict", status="manual_edit_conflict", reason="lifetime_modified", layerId=lid, hostPreserved=true}}) end',
+        f'      if _sSize ~= nil and not numNear(c.Size.Keypoints[1].Value, _sSize, 0.05) then return result({{ok=false, error="manual_edit_conflict", status="manual_edit_conflict", reason="size_modified", layerId=lid, hostPreserved=true}}) end',
         f'      if snap.color ~= nil and string.lower(hexOf(c.Color.Keypoints[1].Value)) ~= string.lower(tostring(snap.color)) then return result({{ok=false, error="manual_edit_conflict", status="manual_edit_conflict", reason="color_modified", layerId=lid, hostPreserved=true}}) end',
         '    elseif c:IsA("PointLight") then',
         f'      if snap.brightness ~= nil and not numNear(c.Brightness, tonumber(snap.brightness), 0.1) then return result({{ok=false, error="manual_edit_conflict", status="manual_edit_conflict", reason="brightness_modified", layerId=lid, hostPreserved=true}}) end',
@@ -492,15 +498,22 @@ def _verify_vfx_mount_readback(
         pr = req_ly.get("params") or {}
         ltype = req_ly.get("type", "particle")
         if ltype == "light":
-            req_b = pr.get("brightness", pr.get("intensity"))
-            if req_b is not None and (mnt.get("brightness") is None or abs(float(mnt["brightness"]) - float(req_b)) > 0.1):
+            req_b = _coerce_vfx_number(pr.get("brightness", pr.get("intensity")))
+            mnt_b = _coerce_vfx_number(mnt.get("brightness"))
+            if req_b is not None and (mnt_b is None or abs(mnt_b - req_b) > 0.1):
                 return f"{req_ly.get('layerId')}.brightness"
-            if pr.get("range") is not None and (mnt.get("range") is None or abs(float(mnt["range"]) - float(pr["range"])) > 0.2):
+            req_r = _coerce_vfx_number(pr.get("range"))
+            mnt_r = _coerce_vfx_number(mnt.get("range"))
+            if req_r is not None and (mnt_r is None or abs(mnt_r - req_r) > 0.2):
                 return f"{req_ly.get('layerId')}.range"
         elif ltype == "particle":
-            if pr.get("rate") is not None and (mnt.get("rate") is None or abs(float(mnt["rate"]) - float(pr["rate"])) > 0.5):
+            req_rate = _coerce_vfx_number(pr.get("rate"))
+            mnt_rate = _coerce_vfx_number(mnt.get("rate"))
+            if req_rate is not None and (mnt_rate is None or abs(mnt_rate - req_rate) > 0.5):
                 return f"{req_ly.get('layerId')}.rate"
-            if pr.get("opacity") is not None and (mnt.get("opacity") is None or abs(float(mnt["opacity"]) - float(pr["opacity"])) > 0.05):
+            req_op = _coerce_vfx_number(pr.get("opacity"))
+            mnt_op = _coerce_vfx_number(mnt.get("opacity"))
+            if req_op is not None and (mnt_op is None or abs(mnt_op - req_op) > 0.05):
                 return f"{req_ly.get('layerId')}.opacity"
         if pr.get("color") and (not mnt.get("color") or str(mnt["color"]).lower() != str(pr["color"]).lower()):
             return f"{req_ly.get('layerId')}.color"
@@ -644,19 +657,29 @@ async def _handle_vfx_attach(agent: Any, args: dict[str, Any], ctx: dict[str, An
     token = uid("vfx")
     mounted_list = list(parsed.get("mountedLayers") or [])
     layer_ids = [str(m.get("layerId") or "") for m in mounted_list]
-    node_snapshots = [
-        {
-            k: m.get(k)
-            for k in (
-                "layerId", "instanceId", "name", "className", "type",
-                "childCount", "rate", "speed", "lifetime", "size",
-                "opacity", "brightness", "range", "color",
-            )
-            if m.get(k) is not None
-        }
-        for m in mounted_list
-        if isinstance(m, dict)
-    ]
+    node_snapshots = []
+    for m in mounted_list:
+        if not isinstance(m, dict):
+            continue
+        snap: dict[str, Any] = {}
+        for k in (
+            "layerId", "instanceId", "name", "className", "type",
+            "childCount", "rate", "speed", "lifetime", "size",
+            "opacity", "brightness", "range", "color",
+        ):
+            val = m.get(k)
+            if val is None:
+                continue
+            if k in ("speed", "lifetime"):
+                snap[k] = _coerce_vfx_range(val, 1.0)[1]
+            elif k == "size":
+                snap[k] = _coerce_vfx_range(val, 0.3)[0]
+            elif k in ("rate", "opacity", "brightness", "range"):
+                num = _coerce_vfx_number(val)
+                snap[k] = num if num is not None else _coerce_vfx_range(val, 1.0)[1]
+            else:
+                snap[k] = val
+        node_snapshots.append(snap)
     undo_payload = {
         "targetObjectId": target_oid,
         "socketName": socket_name,
