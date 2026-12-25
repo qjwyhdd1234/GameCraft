@@ -375,7 +375,9 @@ def _cli_failure(provider: str, detail: str) -> str:
         (r"quota|429|rate.limit|usage.limit|credits|resource.exhausted", "额度用尽或请求受限，请检查用量。"),
         (r"effort|conflicts with|unknown flag|invalid value|unknown option", "不支持指定参数，请核对推理强度和 CLI 版本。"),
         (r"invalid.model|unknown.model|model.*(?:not.found|unsupported|unavailable|not.available|not.supported|does.not.exist)", "所选模型不可用，请核对模型名称和权限。"),
-        (r"auth|401|403|forbidden|login|sign.in|permission.denied|credential", "登录失效或无权限，请检查账号。"),
+        (r"\b(?:401|403)\b|forbidden|permission.denied|unauthenticated|unauthorized", "登录失效或无权限，请检查账号。"),
+        (r"timeout|timed.out|deadline.exceeded|connection.refused|connection.reset|dns|certificate", "网络连接失败或超时。"),
+        (r"auth|login|sign.in|credential", "登录失效或无权限，请检查账号。"),
         (r"timeout|timed.out|deadline.exceeded|connect|network|dns|certificate", "网络连接失败或超时。"),
         (r"cancel", "请求已取消。"),
     ):

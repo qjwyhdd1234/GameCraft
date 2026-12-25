@@ -333,6 +333,7 @@ async def execute(agent, ctx, decision, registry, step, *, approval=None):
             if r.get("ok") is True and r.get("mutated") is True and tool in (
                 "project.create",
                 "project.patch",
+                "project.replace_file",
                 "project.undo",
                 "operation.undo",
                 "web.initialize",

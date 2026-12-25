@@ -80,6 +80,7 @@ LABELS = {
     "project.check": "检查项目文件",
     "project.create": "创建并校验文件",
     "project.patch": "应用并校验文件差异",
+    "project.replace_file": "按版本整文件替换并校验",
     "skills.search": "搜索经验知识",
     "skills.read": "读取经验知识",
     "tools.describe": "查看当前可用工具能力",

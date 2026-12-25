@@ -1,6 +1,7 @@
 """Observe -> decide -> execute -> verify. All natural-language edits pass through here."""
 
 import asyncio
+import json
 import time
 from dataclasses import asdict
 from pathlib import Path
@@ -126,6 +127,20 @@ def _strip_internal_fields(obj):
     if isinstance(obj, list):
         return [_strip_internal_fields(item) for item in obj]
     return obj
+
+
+def _decision_issue(exc):
+    """Only publish host-controlled codes, safe hints and offsets. Never echo the model output."""
+    if isinstance(exc, json.JSONDecodeError):
+        return "DECISION_JSON", f"JSON 语法错误，行 {exc.lineno} 列 {exc.colno}。检查引号、换行转义和闭合。"
+    # Static contract errors only. Unknown exceptions may contain arbitrary values.
+    return {
+        "重复字段": ("DECISION_DUPLICATE", "同一个 JSON 对象中不能有重复字段。"),
+        "未知的决策字段": ("DECISION_FIELDS", "只使用契约列出的顶层字段，工具参数应放入 args。"),
+        "缺少工具名": ("DECISION_TOOL", "单项工具请求应指定 tool。"),
+        "goals 条目缺少 id/target/effect": ("DECISION_GOALS", "每个目标都需要 id、target 和 effect。"),
+        "observe 不能同时指定 tool/args 与 calls": ("DECISION_BATCH", "观察请求仅选用 calls 或 tool 与 args 其中一种形式。"),
+    }.get(str(exc), ("DECISION_SCHEMA", "决策对象未通过结构校验，检查 kind 对应的字段和类型。"))
 
 
 def summarize(r):
@@ -255,7 +270,7 @@ def _client_supports_images(client) -> bool:
     return bool(fn)
 
 
-def _compact_prompt_payload(base: dict) -> tuple[dict, dict]:
+def _compact_prompt_payload(base: dict, *, latest_batch_size: int = 0) -> tuple[dict, dict]:
     """Drop empty default keys and trim older history to reduce prompt bloat without losing state or handles."""
     compact: dict = {}
     for k, v in base.items():
@@ -289,7 +304,9 @@ def _compact_prompt_payload(base: dict) -> tuple[dict, dict]:
                 compact["history"] = trimmed
             continue
         if k == "results" and isinstance(v, list):
-            keep_full_from = max(0, len(v) - 3)
+            # Do not discard a small first result before the model sees its own four-way observation.
+            keep = 4 if latest_batch_size == 4 and len(encode(v[-4:])) <= 12000 else 3
+            keep_full_from = max(0, len(v) - keep)
             compact["results"] = [
                 entry if idx >= keep_full_from else _compact_result_entry(entry)
                 for idx, entry in enumerate(v)
@@ -974,6 +991,7 @@ async def run(agent, req):
         seen_hl_ver = vp_stream.get_highlight_version() if vp_stream is not None and hasattr(vp_stream, "get_highlight_version") else 0
         user_corrections: list[dict] = []
         pending_pick_waits = 0
+        latest_batch_size = 0
         for step in range(1, policy.max_steps_per_turn + 1):
             notes = agent.steer_broker.drain(sid)
             if notes:
@@ -1061,7 +1079,8 @@ async def run(agent, req):
                 base["task"] = _task_prompt_view(active_task)
             step_start_hl_ver = cur_hl_ver
             ctx["expectedHighlightVersion"] = step_start_hl_ver
-            compact_payload, prompt_breakdown = _compact_prompt_payload(base)
+            compact_payload, prompt_breakdown = _compact_prompt_payload(base, latest_batch_size=latest_batch_size)
+            latest_batch_size = 0
             prompt_steps += 1
             prompt_chars = int(prompt_breakdown.get("totalChars") or 0)
             prompt_sum_chars += prompt_chars
@@ -1080,12 +1099,16 @@ async def run(agent, req):
                 continue
             try:
                 d = Decision.parse(raw)
-            except (ValueError, TypeError):
+            except (ValueError, TypeError) as exc:
                 ctx.pop("_lastVisualAttemptImages", None)
                 invalid += 1
+                code, hint = _decision_issue(exc)
+                agent.journal.event(rid, "decision.invalid", {
+                    "step": step, "errorCode": code, "hint": hint, "responseChars": len(raw),
+                })
                 if invalid >= 2:
-                    raise ValueError("模型未返回有效的工具请求或答复，已停止。")
-                results.append({"ok": False, "summary": "格式无效。只能回复一个含 kind 的 JSON，不加说明。"})
+                    raise ValueError(f"模型未返回有效的工具请求或答复，已停止。{code} {hint}") from None
+                results.append({"ok": False, "errorCode": code, "summary": hint + " 只回复一个含 kind 的 JSON 对象。"})
                 continue
             valid += 1
             submitted_visuals = ctx.pop("_lastVisualAttemptImages", None)
@@ -1222,6 +1245,7 @@ async def run(agent, req):
                     return call_item, res_item, round(time.monotonic() - t0, 3)
 
                 batch_out = await asyncio.gather(*(_run_read_item(c) for c in d.calls))
+                latest_batch_size = len(batch_out)
                 tool_total_sec += time.monotonic() - batch_tick
                 for idx, (call_item, br, b_dur) in enumerate(batch_out):
                     b_tool = call_item["tool"]

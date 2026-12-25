@@ -47,6 +47,7 @@ READS: frozenset[str] = frozenset(
 _EFFECTS: dict[str, str] = {
     "project.create": "create",
     "project.patch": "patch",
+    "project.replace_file": "patch",
     "project.undo": "undo",
     "scene.create": "create",
     "scene.patch": "patch",
@@ -353,7 +354,7 @@ def authorize_operation(
                     )
 
     if tool.startswith("project."):
-        if tool in ("project.create", "project.patch") and isinstance(args, dict) and "path" in args:
+        if tool in ("project.create", "project.patch", "project.replace_file") and isinstance(args, dict) and "path" in args:
             if not _is_path_within_root(args.get("path"), ctx.get("root")):
                 return _verdict(
                     False,

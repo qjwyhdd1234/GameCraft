@@ -376,7 +376,14 @@ def export_minigame_project(
     export_dir = exports_root / export_id
     (staging_dir / "src" / "ports").mkdir(parents=True, exist_ok=True)
 
-    # Copy core portable logic (everything under src/ excluding src/ports/) plus transitively imported local modules
+    # Copy core portable logic (everything under src/ excluding GameCraft's platform-adapter files) plus transitively imported local modules
+    platform_port_files = frozenset({
+        "src/ports/browserPort.js",
+        "src/ports/browserEntry.js",
+        "src/ports/portablePort.d.ts",
+        "src/ports/wxPort.js",
+        "src/ports/ttPort.js",
+    })
     copied: list[str] = []
     copied_set: set[str] = set()
     to_trace: list[Path] = []
@@ -386,7 +393,7 @@ def export_minigame_project(
             if not p.is_file():
                 continue
             rel = p.relative_to(root).as_posix()
-            if rel.startswith("src/ports/") or rel.endswith(".d.ts"):
+            if rel in platform_port_files or rel.endswith(".d.ts"):
                 continue
             dst = staging_dir / rel
             dst.parent.mkdir(parents=True, exist_ok=True)
@@ -397,9 +404,13 @@ def export_minigame_project(
                 to_trace.append(p)
 
     js_dep_re = re.compile(
-        r"""(?:import|export)\s+(?:[^'"]*?\s+from\s+)?["'](\.[^"']+)["']|require\(\s*["'](\.[^"']+)["']\s*\)"""
+        r"""(?:import|export)\s+(?:[^'"]*?\s+from\s+)?["'](\.[^"']+)["']"""
+        r"""|import\(\s*["'](\.[^"']+)["']\s*\)"""
+        r"""|require\(\s*["'](\.[^"']+)["']\s*\)"""
     )
+    dynamic_expr_import_re = re.compile(r"""import\(\s*(?!["'])([^)]+)\)""")
     missing_deps: list[str] = []
+    unsupported_dynamic: list[str] = []
     traced: set[Path] = set()
     while to_trace:
         cur = to_trace.pop(0)
@@ -410,8 +421,12 @@ def export_minigame_project(
             code_txt = cur.read_text(encoding="utf-8", errors="replace")
         except Exception:
             continue
+        for dm in dynamic_expr_import_re.finditer(code_txt):
+            expr = dm.group(1).strip()
+            if expr:
+                unsupported_dynamic.append(f"{cur.relative_to(root).as_posix()}: import({expr})")
         for m in js_dep_re.finditer(code_txt):
-            spec = (m.group(1) or m.group(2) or "").split("?", 1)[0].split("#", 1)[0].strip()
+            spec = (m.group(1) or m.group(2) or m.group(3) or "").split("?", 1)[0].split("#", 1)[0].strip()
             if not spec:
                 continue
             cand = (cur.parent / spec).resolve()
@@ -429,7 +444,7 @@ def export_minigame_project(
             if not cand.is_file():
                 missing_deps.append(rel_dep)
                 continue
-            if rel_dep.startswith("src/ports/"):
+            if rel_dep in platform_port_files:
                 continue
             if rel_dep not in copied_set:
                 dst = staging_dir / rel_dep
@@ -439,6 +454,17 @@ def export_minigame_project(
                 copied_set.add(rel_dep)
                 if cand.suffix.lower() in (".js", ".mjs", ".cjs"):
                     to_trace.append(cand)
+
+    if unsupported_dynamic:
+        shutil.rmtree(staging_dir, ignore_errors=True)
+        return {
+            "ok": False,
+            "code": "UNSUPPORTED_PROFILE",
+            "stage": "mini.export",
+            "error": f"Non-static dynamic import() is not supported for mini-game export: {', '.join(sorted(set(unsupported_dynamic)))}",
+            "unsupportedDynamicImports": sorted(set(unsupported_dynamic)),
+            "compatibility": scan,
+        }
 
     if missing_deps:
         shutil.rmtree(staging_dir, ignore_errors=True)

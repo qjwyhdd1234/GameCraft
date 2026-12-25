@@ -127,6 +127,7 @@ SCHEMAS: dict[str, str] = {
     "project.search": "{query, path?:'.', glob?:'*.luau', regex?:false, caseSensitive?:false, maxResults?:50} -> matches[{path,line,column,preview}]",
     "project.create": "{path, content} create a new text/code file (Roblox: .lua/.luau/.txt; Web/Mini: .js/.mjs/.ts/.html/.css/.json/.svg/.glsl/.txt/.md), max 32 KiB",
     "project.patch": "{path, baseVersion: read.version, oldText, newText} unique exact replacement, 32 KiB each",
+    "project.replace_file": "{path, baseVersion: read.version, content} replace an existing file atomically with version guard (max 32 KiB); prefer for full-file rewrites",
     "project.check": "{path, version?} verify UTF-8, version if given and JSON syntax for .json; no execution",
     "project.undo": "{undoToken} reverse one unchanged create or patch in this project/session",
 }
@@ -431,11 +432,12 @@ def _stage(directory, content, mode, stack):
 def _write(name, args, ctx, pending, stack):
     use_posix = _use_posix_dirfd()
     root, data = ctx["root"], ctx["dataDir"]
-    create, undo = name == "project.create", name == "project.undo"
+    create, undo, replace_file = name == "project.create", name == "project.undo", name == "project.replace_file"
     fields = {
         "project.create": {"path", "content"},
         "project.undo": {"undoToken"},
         "project.patch": {"path", "baseVersion", "oldText", "newText"},
+        "project.replace_file": {"path", "baseVersion", "content"},
     }
     _require(args.keys() == fields[name])
     _require(ctx.get("mode", "agent") == "agent", "Read-only context")
@@ -455,7 +457,7 @@ def _write(name, args, ctx, pending, stack):
     original = {}
     if undo:
         original = _record(folder, args["undoToken"], scope)
-        _require(original and original["tool"] in ("project.create", "project.patch"), "Invalid undo token")
+        _require(original and original["tool"] in ("project.create", "project.patch", "project.replace_file"), "Invalid undo token")
         path = original["path"]
     else:
         path = args["path"]
@@ -521,10 +523,25 @@ def _write(name, args, ctx, pending, stack):
     elif undo:
         _require(version and original["after"] == logical, "Undo conflict; file has changed")
         updated = original["before"]
+    elif replace_file:
+        _require(content is not None, "Path does not exist; use project.create")
+        _require(args["baseVersion"] == version, "Version conflict; read again")
+        _require(args["content"].strip(), "Provide explicit file content")
+        _validate(args["content"])
+        _require(args["content"] != content, "content must differ from existing file")
+        updated = args["content"]
     else:
         _require(args["baseVersion"] == version, "Version conflict; read again")
         old, new = args["oldText"], args["newText"]
         _require(bool(old) and bool(new), "oldText and newText must be non-empty strings")
+        # Range and batch reads expose LF. Map only an unambiguous LF edit into
+        # a uniformly CRLF source, after the strict version check above.
+        rest = content.replace("\r\n", "")
+        if "\r\n" in content and "\r" not in rest and "\n" not in rest:
+            if "\n" in old and "\r" not in old:
+                old = old.replace("\n", "\r\n")
+            if "\n" in new and "\r" not in new:
+                new = new.replace("\n", "\r\n")
         _require(old != new, "newText must differ from oldText")
         _require(
             max(len(old.encode()), len(new.encode())) <= _LIMIT,
@@ -983,6 +1000,17 @@ def _read_many(stack, root, data, args, active, text_types=_TEXT):
 
 def _invoke(name, args, ctx, pending):
     _require(name in SCHEMAS and isinstance(args, dict) and len(args) <= 6)
+    if name == "project.patch":
+        for key in ("oldText", "newText"):
+            value = args.get(key)
+            if isinstance(value, str):
+                _require(len(value) <= _LIMIT and len(value.encode()) <= _LIMIT,
+                         f"{key} exceeds {_LIMIT} byte limit; split into smaller patches or modules")
+    elif name == "project.replace_file":
+        value = args.get("content")
+        if isinstance(value, str):
+            _require(len(value) <= _LIMIT and len(value.encode()) <= _LIMIT,
+                     f"content exceeds {_LIMIT} byte limit; split into smaller modules")
     if name not in ("project.read_range", "project.read_many", "project.search"):
         _require(
             len(args) <= 4
@@ -1000,7 +1028,7 @@ def _invoke(name, args, ctx, pending):
         "Unauthorized project context",
     )
     with ExitStack() as stack:
-        if name in ("project.create", "project.patch", "project.undo"):
+        if name in ("project.create", "project.patch", "project.replace_file", "project.undo"):
             return _write(name, args, ctx, pending, stack)
         if name == "project.search":
             _require(args.keys() <= {"query", "path", "glob", "regex", "caseSensitive", "maxResults"})

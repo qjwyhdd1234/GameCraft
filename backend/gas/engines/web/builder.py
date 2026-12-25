@@ -51,7 +51,13 @@ _RUNTIME_EXTS = {
 }
 _LOCAL_REF_RE = re.compile(r"""(?:src|href)\s*=\s*["']([^"']+)["']""", re.IGNORECASE)
 _FETCH_REF_RE = re.compile(r"""fetch\(\s*["']([^"']+)["']""", re.IGNORECASE)
-_EXTERNAL_URL_RE = re.compile(r"^(?:https?:|data:|mailto:|javascript:|#)", re.IGNORECASE)
+_JS_IMPORT_RE = re.compile(
+    r"""(?:import|export)\s+(?:[^'"]*?\s+from\s+)?["'](\.[^"']+)["']"""
+    r"""|import\(\s*["'](\.[^"']+)["']\s*\)"""
+    r"""|require\(\s*["'](\.[^"']+)["']\s*\)"""
+)
+_NEW_URL_RE = re.compile(r"""new\s+URL\(\s*["']([^"']+)["']\s*,\s*import\.meta\.url\s*\)""")
+_EXTERNAL_URL_RE = re.compile(r"^(?:https?:|data:|blob:|mailto:|javascript:|//|#)", re.IGNORECASE)
 
 
 def _is_runtime_asset(rel_path: Path, *, explicit_refs: set[str] | None = None) -> bool:
@@ -74,18 +80,123 @@ def _is_runtime_asset(rel_path: Path, *, explicit_refs: set[str] | None = None) 
     return suffix in _RUNTIME_EXTS
 
 
+def collect_web_runtime_assets(root: Path) -> dict[str, Any]:
+    """Single source of truth for runtime files, explicit asset refs, and missing/uncompiled dependencies."""
+    root = root.resolve()
+    missing_refs: list[str] = []
+    uncompiled_ts: list[str] = []
+    explicit_refs: set[str] = set()
+    js_queue: list[Path] = []
+    js_seen: set[Path] = set()
+
+    def _record_target(ref_raw: str, base_dir: Path, *, allow_root_fallback: bool = False, js_module: bool = False) -> None:
+        ref_clean = ref_raw.split("?", 1)[0].split("#", 1)[0].strip()
+        if not ref_clean or _EXTERNAL_URL_RE.match(ref_clean):
+            return
+        if ref_clean.startswith("/"):
+            cand = (root / ref_clean.lstrip("/")).resolve()
+        else:
+            cand = (base_dir / ref_clean).resolve()
+            if not cand.exists() and allow_root_fallback and base_dir != root:
+                alt_root = (root / ref_clean.lstrip("./")).resolve()
+                if alt_root.exists():
+                    cand = alt_root
+        if js_module and not cand.is_file() and cand.suffix == "":
+            for ext in (".js", ".mjs", ".cjs", ".json", ".ts", ".tsx"):
+                alt = cand.with_suffix(ext)
+                if alt.is_file():
+                    cand = alt
+                    break
+        try:
+            rel_ref = cand.relative_to(root).as_posix()
+        except ValueError:
+            if ref_clean not in missing_refs:
+                missing_refs.append(ref_clean)
+            return
+        if not cand.is_file():
+            if ref_clean not in missing_refs:
+                missing_refs.append(ref_clean)
+            return
+        if cand.suffix.lower() in (".ts", ".tsx"):
+            if rel_ref not in uncompiled_ts:
+                uncompiled_ts.append(rel_ref)
+            return
+        explicit_refs.add(rel_ref)
+        if cand.suffix.lower() in (".js", ".mjs", ".cjs") and cand not in js_seen:
+            js_queue.append(cand)
+
+    entry_file = root / "index.html"
+    if entry_file.is_file():
+        html_text = entry_file.read_text(encoding="utf-8", errors="replace")
+        for ref in _LOCAL_REF_RE.findall(html_text):
+            _record_target(ref, root, allow_root_fallback=True, js_module=False)
+        for ref in _FETCH_REF_RE.findall(html_text):
+            _record_target(ref, root, allow_root_fallback=True, js_module=False)
+
+    # Seed JS scan with all base runtime JS files too
+    if root.is_dir():
+        for p in sorted(root.rglob("*")):
+            if not p.is_file():
+                continue
+            rel_path = p.relative_to(root)
+            if _is_runtime_asset(rel_path) and p.suffix.lower() in (".js", ".mjs", ".cjs"):
+                if p not in js_seen:
+                    js_queue.append(p)
+
+    while js_queue:
+        cur = js_queue.pop(0)
+        if cur in js_seen:
+            continue
+        js_seen.add(cur)
+        try:
+            code_txt = cur.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for m in _JS_IMPORT_RE.finditer(code_txt):
+            spec = m.group(1) or m.group(2) or m.group(3) or ""
+            if spec:
+                _record_target(spec, cur.parent, allow_root_fallback=False, js_module=True)
+        for ref in _FETCH_REF_RE.findall(code_txt):
+            # Browser fetch('./levels.json') resolves relative to document root (index.html), fallback to cur.parent
+            _record_target(ref, root, allow_root_fallback=False, js_module=False)
+            if ref in missing_refs:
+                alt = (cur.parent / ref.split("?", 1)[0].split("#", 1)[0].strip()).resolve()
+                try:
+                    alt_rel = alt.relative_to(root).as_posix()
+                except ValueError:
+                    alt_rel = ""
+                if alt_rel and alt.is_file():
+                    missing_refs.remove(ref)
+                    explicit_refs.add(alt_rel)
+        for ref in _NEW_URL_RE.findall(code_txt):
+            _record_target(ref, cur.parent, allow_root_fallback=True, js_module=False)
+
+    files: list[Path] = []
+    if root.is_dir():
+        for p in sorted(root.rglob("*")):
+            if not p.is_file():
+                continue
+            rel_path = p.relative_to(root)
+            if _is_runtime_asset(rel_path, explicit_refs=explicit_refs):
+                files.append(p)
+
+    return {
+        "files": files,
+        "explicitRefs": explicit_refs,
+        "missingRefs": missing_refs,
+        "uncompiledTs": uncompiled_ts,
+    }
+
+
 def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
 def _compute_source_revision(root: Path) -> str:
+    manifest = collect_web_runtime_assets(root)
     h = hashlib.sha256()
-    for p in sorted(root.rglob("*")):
-        if not p.is_file():
-            continue
-        rel_path = p.relative_to(root)
-        if not _is_runtime_asset(rel_path):
-            continue
+    for p in manifest["files"]:
+        rel_path = p.relative_to(root.resolve())
         h.update(rel_path.as_posix().encode("utf-8"))
         h.update(b"\0")
         try:
@@ -265,35 +376,16 @@ def build_web_project(project_root: str | Path, *, project_id: str = "") -> dict
             "projectId": pid,
         }
 
-    html_text = entry_file.read_text(encoding="utf-8", errors="replace")
-    missing_refs: list[str] = []
-    uncompiled_ts: list[str] = []
-    explicit_refs: set[str] = set()
-    raw_refs = list(_LOCAL_REF_RE.findall(html_text)) + list(_FETCH_REF_RE.findall(html_text))
-    for ref in raw_refs:
-        ref_clean = ref.split("?", 1)[0].split("#", 1)[0].strip()
-        if not ref_clean or _EXTERNAL_URL_RE.match(ref_clean):
-            continue
-        target = (root / ref_clean.lstrip("/")).resolve()
-        try:
-            rel_ref = target.relative_to(root).as_posix()
-        except ValueError:
-            missing_refs.append(ref_clean)
-            continue
-        if not target.exists():
-            missing_refs.append(ref_clean)
-            continue
-        if target.suffix.lower() in (".ts", ".tsx"):
-            uncompiled_ts.append(rel_ref)
-        else:
-            explicit_refs.add(rel_ref)
+    collected = collect_web_runtime_assets(root)
+    uncompiled_ts = collected["uncompiledTs"]
+    missing_refs = collected["missingRefs"]
 
     if uncompiled_ts:
         return {
             "ok": False,
             "code": "BUILD_FAILED",
             "stage": "web.build",
-            "error": f"Uncompiled TypeScript entry referenced in index.html ({', '.join(uncompiled_ts)}); compile to JavaScript before building.",
+            "error": f"Uncompiled TypeScript entry referenced ({', '.join(uncompiled_ts)}); compile to JavaScript before building.",
             "uncompiledEntries": uncompiled_ts,
             "buildPassed": False,
             "projectId": pid,
@@ -304,7 +396,7 @@ def build_web_project(project_root: str | Path, *, project_id: str = "") -> dict
             "ok": False,
             "code": "BUILD_FAILED",
             "stage": "web.build",
-            "error": f"Broken local references in index.html: {', '.join(missing_refs)}",
+            "error": f"Broken local runtime references: {', '.join(missing_refs)}",
             "missingRefs": missing_refs,
             "buildPassed": False,
             "projectId": pid,
@@ -318,12 +410,8 @@ def build_web_project(project_root: str | Path, *, project_id: str = "") -> dict
     digest_hash = hashlib.sha256()
     copied_files: list[str] = []
     file_hashes: dict[str, str] = {}
-    for p in sorted(root.rglob("*")):
-        if not p.is_file():
-            continue
+    for p in collected["files"]:
         rel_path = p.relative_to(root)
-        if not _is_runtime_asset(rel_path, explicit_refs=explicit_refs):
-            continue
         rel = rel_path.as_posix()
         raw = p.read_bytes()
         dst = snapshot_dir / rel
