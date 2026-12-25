@@ -127,6 +127,152 @@ VALID_COLLISION_MODES = ("box", "hull", "none")
 VALID_REPLACE_SCOPES = ("instance_only", "selected_references")
 VALID_VFX_LAYER_TYPES = ("particle", "light", "trail", "shockwave")
 
+STUDIO_PLACEMENT_MAX_PARTS = 96
+STUDIO_WORKBENCH_WRITEBACK_WARN_PARTS = 64
+STUDIO_PLACEMENT_SUPPORTED_SHAPES = frozenset({
+    "block",
+    "box",
+    "cube",
+    "ball",
+    "sphere",
+    "cylinder",
+    "wedge",
+    "cornerwedge",
+})
+_EMBEDDED_SCRIPT_KEYS = frozenset({
+    "script",
+    "scripts",
+    "code",
+    "luau",
+    "lua",
+    "python",
+    "command",
+    "commands",
+    "hook",
+    "hooks",
+    "onimport",
+    "onload",
+    "exec",
+    "eval",
+    "shell",
+})
+
+
+def compute_studio_placement_preflight(parts: Any) -> Dict[str, Any]:
+    """Compute Studio direct-placement preflight without mutating, truncating, or substituting parts."""
+    if not isinstance(parts, list):
+        return {
+            "compatible": False,
+            "maxParts": STUDIO_PLACEMENT_MAX_PARTS,
+            "partCount": 0,
+            "exceedsPartLimit": False,
+            "unsupportedShapes": [],
+            "warnings": ["invalid_parts_container"],
+            "reason": "草稿部件列表无效，无法直接入场 Studio；原草稿已保留。",
+        }
+    part_count = len(parts)
+    exceeds_limit = part_count > STUDIO_PLACEMENT_MAX_PARTS
+    unsupported_shapes: List[str] = []
+    unsupported_parts: List[str] = []
+    invalid_entries = 0
+    seen_names: set[str] = set()
+    dup_names: set[str] = set()
+    warnings: List[str] = []
+    reasons: List[str] = []
+
+    if part_count == 0:
+        warnings.append("no_parts")
+        reasons.append("草稿不包含可入场部件")
+
+    for idx, part in enumerate(parts):
+        if not isinstance(part, dict):
+            invalid_entries += 1
+            continue
+        pname = str(part.get("name") or f"Part_{idx + 1}").strip()
+        if pname:
+            if pname in seen_names:
+                dup_names.add(pname)
+            seen_names.add(pname)
+        shape_key = str(part.get("shape") or "block").strip().lower()
+        if shape_key not in STUDIO_PLACEMENT_SUPPORTED_SHAPES:
+            if shape_key not in unsupported_shapes:
+                unsupported_shapes.append(shape_key)
+            unsupported_parts.append(f"{pname}({shape_key})")
+
+    unsupported_shapes.sort()
+    if invalid_entries:
+        warnings.append(f"invalid_part_entries:{invalid_entries}")
+        reasons.append(f"存在 {invalid_entries} 个无效部件条目")
+    if exceeds_limit:
+        warnings.append(f"exceeds_part_limit:{part_count}>{STUDIO_PLACEMENT_MAX_PARTS}")
+        reasons.append(
+            f"部件数 {part_count} 超过 Studio 单次入场上限 {STUDIO_PLACEMENT_MAX_PARTS}（原草稿已完整保留，未截断）"
+        )
+    if unsupported_shapes:
+        for shp in unsupported_shapes:
+            warnings.append(f"unsupported_shape:{shp}")
+        sample = ", ".join(unsupported_parts[:8])
+        if len(unsupported_parts) > 8:
+            sample += f" 等共 {len(unsupported_parts)} 件"
+        reasons.append(
+            f"包含 Studio 原生基础部件暂不支持无损转换的形状：{sample}（原草稿已完整保留，未自动替换）"
+        )
+    # Advisory warnings that do not block scene.place_model directly.
+    if not exceeds_limit and part_count > STUDIO_WORKBENCH_WRITEBACK_WARN_PARTS:
+        warnings.append(f"workbench_writeback_limit:{part_count}>{STUDIO_WORKBENCH_WRITEBACK_WARN_PARTS}")
+    if dup_names:
+        warnings.append(f"duplicate_part_names:{','.join(sorted(dup_names)[:8])}")
+
+    compatible = (part_count > 0) and (not exceeds_limit) and (not unsupported_shapes) and (invalid_entries == 0)
+    return {
+        "compatible": compatible,
+        "maxParts": STUDIO_PLACEMENT_MAX_PARTS,
+        "partCount": part_count,
+        "exceedsPartLimit": exceeds_limit,
+        "unsupportedShapes": unsupported_shapes,
+        "warnings": warnings,
+        "reason": "；".join(reasons) + "。" if reasons else "",
+    }
+
+
+def _strip_embedded_scripts(obj: Any, path: str = "$") -> tuple[Any, List[str]]:
+    """Strip executable/script fields from untrusted imported packages without running them."""
+    stripped: List[str] = []
+    if isinstance(obj, dict):
+        cleaned: Dict[str, Any] = {}
+        for k, v in obj.items():
+            key_s = str(k)
+            if key_s.casefold() in _EMBEDDED_SCRIPT_KEYS:
+                stripped.append(f"{path}.{key_s}")
+                continue
+            cv, sub = _strip_embedded_scripts(v, f"{path}.{key_s}")
+            cleaned[k] = cv
+            stripped.extend(sub)
+        return cleaned, stripped
+    if isinstance(obj, list):
+        cleaned_list: List[Any] = []
+        for idx, item in enumerate(obj):
+            ci, sub = _strip_embedded_scripts(item, f"{path}[{idx}]")
+            cleaned_list.append(ci)
+            stripped.extend(sub)
+        return cleaned_list, stripped
+    return obj, stripped
+
+
+def _draft_with_preflight(draft: Dict[str, Any]) -> Dict[str, Any]:
+    """Return a deep copy of a draft enriched with fresh preflight, revision, and delivery flags."""
+    out = copy.deepcopy(draft)
+    parts = out.get("parts") or []
+    ov = out.get("manualOverlay")
+    has_manual = isinstance(ov, dict) and bool(ov.get("added") or ov.get("overrides") or ov.get("removed"))
+    out["revision"] = max(1, int(out.get("revision") or 1))
+    out["localSaved"] = bool(out.get("localSaved", out.get("status") == "ready" and bool(parts)))
+    out["previewRendered"] = bool(out.get("previewRendered", False))
+    out["studioApplied"] = bool(out.get("studioApplied", False))
+    out["hasManualChanges"] = has_manual
+    out["studioPlacementPreflight"] = compute_studio_placement_preflight(parts)
+    return out
+
 
 def _make_recovery(
     *,
@@ -1004,9 +1150,12 @@ class AssetWorkbenchManager:
         )
         draft_id = f"draft_{uuid.uuid4().hex[:8]}"
         version_id = f"ver_{uuid.uuid4().hex[:8]}"
+        parts_copy = copy.deepcopy(parts) if isinstance(parts, list) else []
+        studio_preflight = compute_studio_placement_preflight(parts_copy)
         draft = {
             "draftId": draft_id,
             "versionId": version_id,
+            "revision": 1,
             "name": name,
             "category": category,
             "dimensions": [float(x) for x in dimensions] if len(dimensions) == 3 else dimensions,
@@ -1015,12 +1164,18 @@ class AssetWorkbenchManager:
             "collisionMode": collision_mode,
             "uvVerified": bool(uv_verified),
             "vfxSockets": copy.deepcopy(vfx_sockets or []),
-            "parts": copy.deepcopy(parts) if isinstance(parts, list) else [],
+            "parts": parts_copy,
+            "baseParts": copy.deepcopy(parts_copy),
             "scaleXYZ": [float(x) for x in scale_xyz] if isinstance(scale_xyz, (list, tuple)) and len(scale_xyz) == 3 else [1.0, 1.0, 1.0],
             "tintHex": str(tint_hex or ""),
             "loadedTarget": copy.deepcopy(loaded_target) if isinstance(loaded_target, dict) else None,
             "tags": list(tags or [category]),
             "preflight": preflight,
+            "studioPlacementPreflight": studio_preflight,
+            "manualEditHistory": [],
+            "localSaved": True,
+            "previewRendered": False,
+            "studioApplied": False,
             "status": "ready" if preflight["ok"] else "needs_fix",
             "createdAt": _now_iso(),
             **({"projectId": project_id} if project_id else {}),
@@ -1030,14 +1185,79 @@ class AssetWorkbenchManager:
         with self._lock:
             self._state.setdefault("drafts", {})[draft_id] = draft
             self._save()
-            return copy.deepcopy(draft)
+            return _draft_with_preflight(draft)
 
     def list_drafts(self) -> List[Dict[str, Any]]:
-        return [copy.deepcopy(d) for d in self._state.get("drafts", {}).values()]
+        return [_draft_with_preflight(d) for d in self._state.get("drafts", {}).values()]
 
     def get_draft(self, draft_id: str) -> Optional[Dict[str, Any]]:
         d = self._state.get("drafts", {}).get(draft_id)
-        return copy.deepcopy(d) if d else None
+        return _draft_with_preflight(d) if d else None
+
+    def get_draft_version(self, draft_id: str, version_id: str) -> Dict[str, Any]:
+        """Read an immutable saved version snapshot without modifying the active draft."""
+        draft = self._state.get("drafts", {}).get(draft_id)
+        if not draft:
+            return {"ok": False, "error": f"draft not found: {draft_id}"}
+        self._ensure_draft_meta(draft)
+        cur_vid = str(draft.get("versionId") or "")
+        cur_rev = max(1, int(draft.get("revision") or 1))
+        req_vid = str(version_id or "").strip()
+        if not req_vid:
+            return {"ok": False, "error": "missing_version_id"}
+        if req_vid == cur_vid:
+            active = _draft_with_preflight(draft)
+            return {
+                "ok": True,
+                "draftId": draft_id,
+                "versionId": cur_vid,
+                "currentVersionId": cur_vid,
+                "currentRevision": cur_rev,
+                "isHistoricalVersion": False,
+                "name": active.get("name"),
+                "status": active.get("status"),
+                "parts": active.get("parts") or [],
+                "studioPlacementPreflight": active["studioPlacementPreflight"],
+                "localSaved": active["localSaved"],
+                "previewRendered": active["previewRendered"],
+                "studioApplied": active["studioApplied"],
+                "hasManualChanges": active["hasManualChanges"],
+                "draft": active,
+            }
+        target = next((v for v in (draft.get("versions") or []) if v.get("versionId") == req_vid), None)
+        if not target:
+            return {
+                "ok": False,
+                "error": "version_not_found",
+                "draftId": draft_id,
+                "versionId": req_vid,
+                "currentVersionId": cur_vid,
+                "currentRevision": cur_rev,
+            }
+        state = copy.deepcopy(target.get("state") or {})
+        parts = state.get("parts") or []
+        return {
+            "ok": True,
+            "draftId": draft_id,
+            "versionId": req_vid,
+            "versionNumber": target.get("versionNumber"),
+            "label": target.get("label"),
+            "note": target.get("note"),
+            "author": target.get("author"),
+            "savedAt": target.get("savedAt"),
+            "currentVersionId": cur_vid,
+            "currentRevision": cur_rev,
+            "isHistoricalVersion": True,
+            "name": state.get("name") or draft.get("name"),
+            "status": draft.get("status") or "ready",
+            "parts": parts,
+            "studioPlacementPreflight": compute_studio_placement_preflight(parts),
+            "localSaved": True,
+            "previewRendered": False,
+            "studioApplied": False,
+            "hasManualChanges": False,
+            "version": copy.deepcopy(target),
+        }
 
     def find_draft_by_operation(
         self,
@@ -1058,7 +1278,7 @@ class AssetWorkbenchManager:
                 draft_pid = str(draft.get("projectId") or "").strip()
                 if pid and draft_pid and draft_pid != pid:
                     continue
-                return copy.deepcopy(draft)
+                return _draft_with_preflight(draft)
         return None
 
     async def replace_in_place(
@@ -2336,13 +2556,57 @@ class AssetWorkbenchManager:
             "totalSubcategories": len(MODELING_SUBCATEGORY_CATALOG),
         }
 
+    def _snapshot_draft_state(self, draft: Dict[str, Any]) -> Dict[str, Any]:
+        return {
+            "name": draft.get("name"),
+            "category": draft.get("category"),
+            "dimensions": copy.deepcopy(draft.get("dimensions")),
+            "colorHex": draft.get("colorHex"),
+            "scaleXYZ": copy.deepcopy(draft.get("scaleXYZ")),
+            "parts": copy.deepcopy(draft.get("parts") or []),
+            "materials": copy.deepcopy(draft.get("materials") or {}),
+            "rig": copy.deepcopy(draft.get("rig") or {}),
+            "vfxSockets": copy.deepcopy(draft.get("vfxSockets") or []),
+            "damageStates": copy.deepcopy(draft.get("damageStates") or []),
+            "proceduralType": draft.get("proceduralType"),
+            "treeRecipe": copy.deepcopy(draft.get("treeRecipe")),
+            "lodSummary": copy.deepcopy(draft.get("lodSummary") or []),
+            "activeLod": copy.deepcopy(draft.get("activeLod")),
+            "tags": copy.deepcopy(draft.get("tags") or []),
+        }
+
     def _ensure_draft_meta(self, draft: Dict[str, Any]) -> None:
+        draft.setdefault("revision", 1)
         draft.setdefault("versions", [])
         draft.setdefault("versionLocked", False)
         draft.setdefault("versionLockReason", "")
         draft.setdefault("materials", {})
         draft.setdefault("rig", {"rigType": "None", "bones": [], "sockets": copy.deepcopy(draft.get("vfxSockets") or [])})
         draft.setdefault("damageStates", [])
+        draft.setdefault("manualEditHistory", [])
+        draft.setdefault("localSaved", draft.get("status") == "ready" and bool(draft.get("parts")))
+        draft.setdefault("previewRendered", False)
+        draft.setdefault("studioApplied", False)
+        if not isinstance(draft.get("baseParts"), list):
+            draft["baseParts"] = copy.deepcopy(draft.get("parts") or [])
+
+    def _ensure_baseline_version_locked(self, draft: Dict[str, Any], *, label: str = "initial") -> None:
+        """Preserve the pre-mutation active versionId as an immutable snapshot if not already recorded."""
+        cur_vid = str(draft.get("versionId") or "").strip()
+        if not cur_vid:
+            return
+        if any(v.get("versionId") == cur_vid for v in draft["versions"]):
+            return
+        ver_num = len(draft["versions"]) + 1
+        draft["versions"].append({
+            "versionId": cur_vid,
+            "versionNumber": ver_num,
+            "label": label,
+            "note": "自动保留变更前基线快照",
+            "author": "auto_backup",
+            "savedAt": _now_iso(),
+            "state": self._snapshot_draft_state(draft),
+        })
 
     def save_version(
         self,
@@ -2371,6 +2635,7 @@ class AssetWorkbenchManager:
                 "draftId": draft_id,
                 "expectedVersionId": exp_vid,
                 "currentVersionId": cur_vid,
+                "currentRevision": max(1, int(draft.get("revision") or 1)),
             }
         has_mutation = (
             parts is not None
@@ -2384,6 +2649,9 @@ class AssetWorkbenchManager:
                 "error": "version_locked",
                 "message": draft.get("versionLockReason") or "草稿版本已锁定，无法保存修改。",
             }
+        has_pending_ov = self._has_overlay_entries(draft.get("manualOverlay"))
+        if has_mutation and not draft["versions"] and not has_pending_ov:
+            self._ensure_baseline_version_locked(draft, label="initial")
         if parts is not None:
             if not isinstance(parts, list):
                 return {"ok": False, "error": "parts must be a list"}
@@ -2408,47 +2676,43 @@ class AssetWorkbenchManager:
         ver_num = len(draft["versions"]) + 1
         vid = f"v{ver_num}_{uuid.uuid4().hex[:6]}"
         # If draft has a pending manualOverlay, ensure parts reflect it unless explicit parts already passed
-        has_pending_ov = self._has_overlay_entries(draft.get("manualOverlay"))
         if parts is None and has_pending_ov:
             draft["parts"] = self._apply_manual_overlay_to_parts(draft.get("parts") or [], draft["manualOverlay"])
         # Clear pending manualOverlay once explicitly persisted into an immutable draft version
         if has_mutation or parts is not None or has_pending_ov:
             draft["manualOverlay"] = {"added": [], "overrides": {}, "removed": []}
+            draft["baseParts"] = copy.deepcopy(draft.get("parts") or [])
+            draft["previewRendered"] = False
+            draft["studioApplied"] = False
+        draft["previousVersionId"] = cur_vid
+        draft["revision"] = max(1, int(draft.get("revision") or 1)) + 1
+        draft["localSaved"] = True
         snapshot = {
             "versionId": vid,
             "versionNumber": ver_num,
+            "revision": draft["revision"],
             "label": str(label or f"v{ver_num}"),
             "note": str(note or ""),
             "author": str(author or "user"),
             "savedAt": _now_iso(),
-            "state": {
-                "name": draft.get("name"),
-                "category": draft.get("category"),
-                "dimensions": copy.deepcopy(draft.get("dimensions")),
-                "colorHex": draft.get("colorHex"),
-                "scaleXYZ": copy.deepcopy(draft.get("scaleXYZ")),
-                "parts": copy.deepcopy(draft.get("parts") or []),
-                "materials": copy.deepcopy(draft.get("materials") or {}),
-                "rig": copy.deepcopy(draft.get("rig") or {}),
-                "vfxSockets": copy.deepcopy(draft.get("vfxSockets") or []),
-                "damageStates": copy.deepcopy(draft.get("damageStates") or []),
-                "proceduralType": draft.get("proceduralType"),
-                "treeRecipe": copy.deepcopy(draft.get("treeRecipe")),
-                "lodSummary": copy.deepcopy(draft.get("lodSummary") or []),
-                "activeLod": copy.deepcopy(draft.get("activeLod")),
-                "tags": copy.deepcopy(draft.get("tags") or []),
-            },
+            "state": self._snapshot_draft_state(draft),
         }
         draft["versions"].append(snapshot)
         draft["versionId"] = vid
+        draft["studioPlacementPreflight"] = compute_studio_placement_preflight(draft.get("parts") or [])
+        draft["updatedAt"] = _now_iso()
         self._save()
+        draft_view = _draft_with_preflight(draft)
         return {
             "ok": True,
             "draftId": draft_id,
             "versionId": vid,
+            "previousVersionId": cur_vid,
+            "revision": draft_view["revision"],
             "version": copy.deepcopy(snapshot),
             "totalVersions": len(draft["versions"]),
-            "draft": copy.deepcopy(draft),
+            "studioPlacementPreflight": draft_view["studioPlacementPreflight"],
+            "draft": draft_view,
         }
 
     def list_versions(self, draft_id: str) -> Dict[str, Any]:
@@ -2460,12 +2724,14 @@ class AssetWorkbenchManager:
             {
                 "versionId": v["versionId"],
                 "versionNumber": v["versionNumber"],
+                "revision": v.get("revision"),
                 "label": v["label"],
                 "note": v["note"],
                 "author": v["author"],
                 "savedAt": v["savedAt"],
                 "partCount": len((v.get("state") or {}).get("parts") or []),
                 "materialCount": len((v.get("state") or {}).get("materials") or {}),
+                "studioPlacementPreflight": compute_studio_placement_preflight((v.get("state") or {}).get("parts") or []),
             }
             for v in draft["versions"]
         ]
@@ -2473,6 +2739,9 @@ class AssetWorkbenchManager:
             "ok": True,
             "draftId": draft_id,
             "currentVersionId": draft.get("versionId"),
+            "currentRevision": max(1, int(draft.get("revision") or 1)),
+            "hasManualChanges": self._has_overlay_entries(draft.get("manualOverlay")),
+            "manualEditHistory": copy.deepcopy(draft.get("manualEditHistory") or []),
             "versionLocked": bool(draft.get("versionLocked")),
             "versionLockReason": str(draft.get("versionLockReason") or ""),
             "versions": items,
@@ -2505,16 +2774,45 @@ class AssetWorkbenchManager:
                 "error": "version_locked",
                 "message": f"资产已开启版本保护锁定（{draft.get('versionLockReason') or '已锁定'}），请先解锁或传入 force=True。",
             }
+        if self._has_overlay_entries(draft.get("manualOverlay")) and not force:
+            return {
+                "ok": False,
+                "error": "unsaved_manual_changes",
+                "message": "草稿存在未保存的人工修改，请先保存版本或传入 force=True 再恢复旧版本。",
+                "draftId": draft_id,
+                "currentVersionId": draft.get("versionId"),
+                "currentRevision": max(1, int(draft.get("revision") or 1)),
+            }
         target = next((v for v in draft["versions"] if v["versionId"] == version_id), None)
         if not target:
             return {"ok": False, "error": f"version not found: {version_id}"}
+        prev_vid = str(draft.get("versionId") or "")
         st = copy.deepcopy(target["state"])
         for k, val in st.items():
             draft[k] = val
+        draft["previousVersionId"] = prev_vid
+        draft["restoredFromVersionId"] = prev_vid
         draft["versionId"] = version_id
+        draft["revision"] = max(1, int(draft.get("revision") or 1)) + 1
+        draft["baseParts"] = copy.deepcopy(draft.get("parts") or [])
+        draft["manualOverlay"] = self._empty_manual_overlay()
+        draft["localSaved"] = True
+        draft["previewRendered"] = False
+        draft["studioApplied"] = False
+        draft["studioPlacementPreflight"] = compute_studio_placement_preflight(draft.get("parts") or [])
         draft["restoredAt"] = _now_iso()
+        draft["updatedAt"] = _now_iso()
         self._save()
-        return {"ok": True, "draftId": draft_id, "restoredVersionId": version_id, "draft": copy.deepcopy(draft)}
+        draft_view = _draft_with_preflight(draft)
+        return {
+            "ok": True,
+            "draftId": draft_id,
+            "restoredVersionId": version_id,
+            "previousVersionId": prev_vid,
+            "revision": draft_view["revision"],
+            "studioPlacementPreflight": draft_view["studioPlacementPreflight"],
+            "draft": draft_view,
+        }
 
     def diff_versions(self, draft_id: str, from_version_id: str, to_version_id: str) -> Dict[str, Any]:
         draft = self._state.get("drafts", {}).get(draft_id)
@@ -2868,17 +3166,130 @@ class AssetWorkbenchManager:
     def import_roundtrip_package(self, package: Dict[str, Any], *, overwrite_draft_id: str = "") -> Dict[str, Any]:
         if not isinstance(package, dict) or not isinstance(package.get("draft"), dict):
             return {"ok": False, "error": "invalid_roundtrip_package"}
-        incoming = copy.deepcopy(package["draft"])
-        target_id = str(overwrite_draft_id or incoming.get("draftId") or f"draft_{uuid.uuid4().hex[:8]}")
+        schema_ver = str(package.get("schemaVersion") or "").strip()
+        if schema_ver and schema_ver != "gamecraft.asset_roundtrip.v1":
+            return {
+                "ok": False,
+                "error": "unsupported_schema_version",
+                "message": f"不支持的资产包 schemaVersion：{schema_ver}",
+            }
+        raw_incoming = copy.deepcopy(package["draft"])
+        checksum_expected = str(package.get("checksum") or "").strip()
+        checksum_actual = hashlib.sha256(
+            json.dumps(raw_incoming, sort_keys=True, ensure_ascii=False).encode("utf-8")
+        ).hexdigest()[:16]
+        checksum_valid = (not checksum_expected) or (checksum_expected == checksum_actual)
+        # Never execute or persist embedded scripts from third-party roundtrip packages.
+        incoming, stripped_pkg = _strip_embedded_scripts(
+            {k: v for k, v in package.items() if k != "draft"},
+            path="$.package",
+        )
+        del incoming
+        cleaned_draft, stripped_draft = _strip_embedded_scripts(raw_incoming, path="$.draft")
+        stripped_scripts = stripped_pkg + stripped_draft
+        if not isinstance(cleaned_draft, dict):
+            return {"ok": False, "error": "invalid_roundtrip_package"}
+        target_id = str(overwrite_draft_id or cleaned_draft.get("draftId") or f"draft_{uuid.uuid4().hex[:8]}")
         existing = self._state.get("drafts", {}).get(target_id)
         if existing and existing.get("versionLocked"):
             return {"ok": False, "error": "version_locked", "message": f"目标草稿 {target_id} 已锁定，拒绝覆盖导入。"}
-        incoming["draftId"] = target_id
-        incoming["importedAt"] = _now_iso()
-        self._ensure_draft_meta(incoming)
-        self._state.setdefault("drafts", {})[target_id] = incoming
+        if existing and self._has_overlay_entries(existing.get("manualOverlay")):
+            return {
+                "ok": False,
+                "error": "unsaved_manual_changes",
+                "message": f"目标草稿 {target_id} 存在未保存人工修改，拒绝覆盖导入。",
+            }
+        cleaned_draft["draftId"] = target_id
+        cleaned_draft["source"] = "local_import"
+        cleaned_draft["importedAt"] = _now_iso()
+        cleaned_draft["localSaved"] = True
+        cleaned_draft["previewRendered"] = False
+        cleaned_draft["studioApplied"] = False
+        cleaned_draft["scriptsExecuted"] = False
+        if stripped_scripts:
+            cleaned_draft["strippedScripts"] = stripped_scripts
+        if existing:
+            cleaned_draft["revision"] = max(
+                max(1, int(existing.get("revision") or 1)),
+                max(1, int(cleaned_draft.get("revision") or 1)),
+            ) + 1
+            cleaned_draft["previousVersionId"] = str(existing.get("versionId") or "")
+        else:
+            cleaned_draft["revision"] = max(1, int(cleaned_draft.get("revision") or 1))
+        self._ensure_draft_meta(cleaned_draft)
+        cleaned_draft["studioPlacementPreflight"] = compute_studio_placement_preflight(cleaned_draft.get("parts") or [])
+        self._state.setdefault("drafts", {})[target_id] = cleaned_draft
         self._save()
-        return {"ok": True, "draftId": target_id, "checksum": package.get("checksum", ""), "draft": copy.deepcopy(incoming)}
+        draft_view = _draft_with_preflight(cleaned_draft)
+        return {
+            "ok": True,
+            "draftId": target_id,
+            "checksum": checksum_expected,
+            "checksumActual": checksum_actual,
+            "checksumValid": checksum_valid,
+            "scriptsExecuted": False,
+            "strippedScripts": stripped_scripts,
+            "studioPlacementPreflight": draft_view["studioPlacementPreflight"],
+            "draft": draft_view,
+        }
+
+    @staticmethod
+    def probe_modeling_capabilities(
+        *,
+        allow_cloud: bool = False,
+        has_studio_bridge: bool = False,
+    ) -> Dict[str, Any]:
+        """Read-only capability probe isolating local draft/import, cloud assets, and external tools."""
+        blender_available = False
+        blender_path = ""
+        blender_reason = ""
+        try:
+            from .blender_runner import find_blender_exe
+
+            blender_path = str(find_blender_exe())
+            blender_available = True
+        except Exception as exc:
+            blender_reason = str(exc) or "Blender 未安装或不可用"
+
+        cloud_available = bool(allow_cloud and has_studio_bridge)
+        if not allow_cloud:
+            cloud_reason = "未授权云端资产访问，已保留本地草稿能力。"
+        elif not has_studio_bridge:
+            cloud_reason = "未连接 Studio 桥接，云端资产暂不可用，已保留本地草稿能力。"
+        else:
+            cloud_reason = ""
+
+        return {
+            "ok": True,
+            "localDraft": {
+                "available": True,
+                "maxDraftParts": 256,
+                "studioPlacementMaxParts": STUDIO_PLACEMENT_MAX_PARTS,
+                "supportedStudioShapes": sorted(STUDIO_PLACEMENT_SUPPORTED_SHAPES),
+                "reason": "",
+            },
+            "localImport": {
+                "available": True,
+                "allowedFormats": ["gamecraft.asset_roundtrip.v1", "glb"],
+                "executeEmbeddedScripts": False,
+                "reason": "",
+            },
+            "cloudAssets": {
+                "available": cloud_available,
+                "permissionGranted": bool(allow_cloud),
+                "studioConnected": bool(has_studio_bridge),
+                "localDraftPreserved": True,
+                "reason": cloud_reason,
+            },
+            "externalTools": {
+                "blender": {
+                    "available": blender_available,
+                    "path": blender_path,
+                    "localDraftPreserved": True,
+                    "reason": blender_reason,
+                }
+            },
+        }
 
     def audit_asset_quality(self, draft_id: str) -> Dict[str, Any]:
         draft = self._state.get("drafts", {}).get(draft_id)
@@ -2892,12 +3303,21 @@ class AssetWorkbenchManager:
             uv_verified=bool(draft.get("uvVerified", True)),
             vfx_sockets=draft.get("vfxSockets") or [],
         )
+        studio_preflight = compute_studio_placement_preflight(draft.get("parts") or [])
         rig_check = self.validate_rig_integrity(draft_id)
         issues: List[Dict[str, Any]] = []
         for e in preflight.get("errors") or []:
             issues.append({"severity": "error", "code": "preflight", "message": e})
         for w in preflight.get("warnings") or []:
             issues.append({"severity": "warning", "code": "preflight", "message": w})
+        if not studio_preflight["compatible"] and studio_preflight["partCount"] > 0:
+            issues.append({"severity": "warning", "code": "studio_placement", "message": studio_preflight["reason"]})
+        elif any(w.startswith("workbench_writeback_limit:") for w in studio_preflight["warnings"]):
+            issues.append({
+                "severity": "warning",
+                "code": "workbench_writeback",
+                "message": f"部件数 {studio_preflight['partCount']} 超过工作台按名写回建议上限 {STUDIO_WORKBENCH_WRITEBACK_WARN_PARTS}。",
+            })
         for e in rig_check.get("errors") or []:
             issues.append({"severity": "error", "code": "rig", "message": e})
         for w in rig_check.get("warnings") or []:
@@ -2917,6 +3337,7 @@ class AssetWorkbenchManager:
             "warningCount": warn_cnt,
             "issues": issues,
             "preflight": preflight,
+            "studioPlacementPreflight": studio_preflight,
             "rigValidation": rig_check,
         }
 
@@ -2988,28 +3409,39 @@ class AssetWorkbenchManager:
         draft = self._state.get("drafts", {}).get(draft_id)
         if not draft:
             return {"ok": False, "error": f"draft not found: {draft_id}"}
+        self._ensure_draft_meta(draft)
         ov = self._normalize_manual_overlay(draft.get("manualOverlay"))
-        return {"ok": True, "draftId": draft_id, "overlay": ov, "hasChanges": self._has_overlay_entries(ov)}
+        return {
+            "ok": True,
+            "draftId": draft_id,
+            "versionId": draft.get("versionId"),
+            "revision": max(1, int(draft.get("revision") or 1)),
+            "overlay": ov,
+            "hasChanges": self._has_overlay_entries(ov),
+            "manualEditHistory": copy.deepcopy(draft.get("manualEditHistory") or []),
+        }
 
     def set_manual_overlay(self, draft_id: str, overlay: Any, *, merge: bool = False) -> Dict[str, Any]:
         self.reload_state()
         draft = self._state.get("drafts", {}).get(draft_id)
         if not draft:
             return {"ok": False, "error": f"draft not found: {draft_id}"}
+        self._ensure_draft_meta(draft)
         if draft.get("versionLocked"):
             return {"ok": False, "error": "version_locked", "message": draft.get("versionLockReason") or "草稿版本已锁定，无法修改手工叠加层。"}
+        prev_ov = self._normalize_manual_overlay(draft.get("manualOverlay"))
+        prev_parts = copy.deepcopy(draft.get("parts") or [])
         incoming = self._normalize_manual_overlay(overlay)
         if merge:
-            cur = self._normalize_manual_overlay(draft.get("manualOverlay"))
-            cur_added = {str(p["name"]): p for p in cur["added"]}
+            cur_added = {str(p["name"]): p for p in prev_ov["added"]}
             for p in incoming["added"]:
                 cur_added[str(p["name"])] = p
-            cur_ov = dict(cur["overrides"])
+            cur_ov = dict(prev_ov["overrides"])
             for k, v in incoming["overrides"].items():
                 base_k = dict(cur_ov.get(k) or {})
                 base_k.update(v)
                 cur_ov[k] = base_k
-            cur_rem = list(dict.fromkeys([*cur["removed"], *incoming["removed"]]))
+            cur_rem = list(dict.fromkeys([*prev_ov["removed"], *incoming["removed"]]))
             # If a removed part is re-added or overridden, un-remove it
             active_names = set(cur_added.keys()) | set(incoming["overrides"].keys())
             cur_rem = [r for r in cur_rem if r not in active_names]
@@ -3017,19 +3449,53 @@ class AssetWorkbenchManager:
         else:
             final_ov = incoming
         with self._lock:
-            draft["manualOverlay"] = copy.deepcopy(final_ov)
-            base_src = draft.get("baseParts") if isinstance(draft.get("baseParts"), list) else (draft.get("parts") or [])
+            # Preserve pre-manual-edit baseline snapshot so original version stays inspectable/restorable.
+            if not self._has_overlay_entries(prev_ov):
+                draft["baseParts"] = copy.deepcopy(prev_parts)
+                if self._has_overlay_entries(final_ov):
+                    self._ensure_baseline_version_locked(draft, label="pre_manual_edit")
+            base_src = draft["baseParts"] if isinstance(draft.get("baseParts"), list) else prev_parts
             merged_parts = self._apply_manual_overlay_to_parts(base_src, final_ov)
+            changed = (final_ov != prev_ov) or (merged_parts != prev_parts)
+            prev_vid = str(draft.get("versionId") or "")
+            draft["manualOverlay"] = copy.deepcopy(final_ov)
             draft["parts"] = merged_parts
+            if changed:
+                next_rev = max(1, int(draft.get("revision") or 1)) + 1
+                next_vid = f"man_{next_rev}_{uuid.uuid4().hex[:6]}"
+                draft["revision"] = next_rev
+                draft["previousVersionId"] = prev_vid
+                draft["versionId"] = next_vid
+                draft["localSaved"] = True
+                draft["previewRendered"] = False
+                draft["studioApplied"] = False
+                hist = list(draft.get("manualEditHistory") or [])
+                hist.append({
+                    "revision": next_rev,
+                    "fromVersionId": prev_vid,
+                    "versionId": next_vid,
+                    "at": _now_iso(),
+                    "author": "user",
+                    "addedCount": len(final_ov["added"]),
+                    "overrideCount": len(final_ov["overrides"]),
+                    "removedCount": len(final_ov["removed"]),
+                })
+                draft["manualEditHistory"] = hist[-50:]
+            draft["studioPlacementPreflight"] = compute_studio_placement_preflight(merged_parts)
             draft["updatedAt"] = _now_iso()
             self._save()
+        draft_view = _draft_with_preflight(draft)
         return {
             "ok": True,
             "draftId": draft_id,
+            "versionId": draft_view["versionId"],
+            "previousVersionId": prev_vid,
+            "revision": draft_view["revision"],
             "overlay": copy.deepcopy(final_ov),
             "hasChanges": self._has_overlay_entries(final_ov),
             "parts": copy.deepcopy(merged_parts),
-            "draft": copy.deepcopy(draft),
+            "studioPlacementPreflight": draft_view["studioPlacementPreflight"],
+            "draft": draft_view,
         }
 
     def clear_manual_overlay(self, draft_id: str) -> Dict[str, Any]:
@@ -3037,12 +3503,47 @@ class AssetWorkbenchManager:
         draft = self._state.get("drafts", {}).get(draft_id)
         if not draft:
             return {"ok": False, "error": f"draft not found: {draft_id}"}
+        self._ensure_draft_meta(draft)
+        had_pending = self._has_overlay_entries(draft.get("manualOverlay"))
         empty = self._empty_manual_overlay()
+        prev_vid = str(draft.get("versionId") or "")
         with self._lock:
             draft["manualOverlay"] = empty
+            if had_pending:
+                restored_parts = copy.deepcopy(draft.get("baseParts") or draft.get("parts") or [])
+                draft["parts"] = restored_parts
+                next_rev = max(1, int(draft.get("revision") or 1)) + 1
+                next_vid = f"man_{next_rev}_{uuid.uuid4().hex[:6]}"
+                draft["revision"] = next_rev
+                draft["previousVersionId"] = prev_vid
+                draft["versionId"] = next_vid
+                draft["localSaved"] = True
+                draft["previewRendered"] = False
+                draft["studioApplied"] = False
+                hist = list(draft.get("manualEditHistory") or [])
+                hist.append({
+                    "revision": next_rev,
+                    "fromVersionId": prev_vid,
+                    "versionId": next_vid,
+                    "at": _now_iso(),
+                    "author": "user",
+                    "cleared": True,
+                })
+                draft["manualEditHistory"] = hist[-50:]
+            draft["studioPlacementPreflight"] = compute_studio_placement_preflight(draft.get("parts") or [])
             draft["updatedAt"] = _now_iso()
             self._save()
-        return {"ok": True, "draftId": draft_id, "overlay": empty, "hasChanges": False}
+        draft_view = _draft_with_preflight(draft)
+        return {
+            "ok": True,
+            "draftId": draft_id,
+            "versionId": draft_view["versionId"],
+            "revision": draft_view["revision"],
+            "overlay": empty,
+            "hasChanges": False,
+            "studioPlacementPreflight": draft_view["studioPlacementPreflight"],
+            "draft": draft_view,
+        }
 
 
 DEFAULT_WIND_LANTERN_VFX: Dict[str, Any] = {

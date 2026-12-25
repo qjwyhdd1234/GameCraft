@@ -10,6 +10,7 @@ from contextlib import closing, contextmanager
 from .. import editor_tasks as tasks
 from ..basic_models import save_model
 from ..creator_workbench_tools import AssetWorkbenchManager, MapEditorEngine, workbench_service
+from ...engines.asset_vfx_workbench import compute_studio_placement_preflight
 from .contracts import digest, encode, uid
 
 _PART = (
@@ -22,7 +23,7 @@ _EDIT = (
     "{index:zero-based,name:exact original,remove:true} or full part with index:'new'"
 )
 SCHEMAS: dict[str, str] = {
-    "model.create": "{title:string,parts:Part[]} original local draft, 1..256 parts. Part="
+    "model.create": "{title:string,parts:Part[]} original local draft, 1..256 parts (Studio direct placement supports 1..96 parts and block|ball|cylinder|wedge|cornerwedge; cone/97+ stay saved locally and are reported in studioPlacementPreflight). Part="
     + _PART
     + ". For progressive frames replace parts with batches:Part[][] of additions.",
     "model.patch": "{edits:Edit[],baseRevision?:string,draftId?:string,versionId?:string} "
@@ -118,9 +119,31 @@ def _parts(snapshot):
 
 
 def _draft_info(draft):
-    return {key: draft[key] for key in ("draftId", "versionId", "name", "status")} | {
-        "partCount": len(draft.get("parts") or [])
+    parts = draft.get("parts") or []
+    preflight = compute_studio_placement_preflight(parts)
+    ov = draft.get("manualOverlay") if isinstance(draft.get("manualOverlay"), dict) else {}
+    has_manual = bool(ov.get("added") or ov.get("overrides") or ov.get("removed"))
+    local_saved = bool(draft.get("localSaved", draft.get("status") == "ready" and bool(parts)))
+    info = {key: draft[key] for key in ("draftId", "versionId", "name", "status")} | {
+        "partCount": len(parts),
+        "draftRevision": max(1, int(draft.get("revision") or 1)),
+        "hasManualChanges": has_manual,
+        "versionLocked": bool(draft.get("versionLocked", False)),
+        "versionCount": len(draft.get("versions") or []),
+        "localSaved": local_saved,
+        "previewRendered": bool(draft.get("previewRendered", False)),
+        "studioApplied": bool(draft.get("studioApplied", False)),
+        "studioPlacementPreflight": preflight,
     }
+    if draft.get("previousVersionId"):
+        info["previousVersionId"] = draft["previousVersionId"]
+    if has_manual:
+        info["manualOverlaySummary"] = {
+            "addedCount": len(ov.get("added") or []),
+            "overrideCount": len(ov.get("overrides") or {}),
+            "removedCount": len(ov.get("removed") or []),
+        }
+    return info
 
 
 def _view(snapshot):
@@ -141,6 +164,8 @@ def _view(snapshot):
         )
         if k in snapshot
     }
+    if snapshot.get("editor") == "workbench" and isinstance(snapshot.get("parts"), list):
+        data["studioPlacementPreflight"] = compute_studio_placement_preflight(snapshot["parts"])
     if any(_target(snapshot)):
         data["linked"] = True
     if "placements" in snapshot:
@@ -432,7 +457,7 @@ class _Call:
             token=self.remember(before, after),
         )
 
-    def draft(self, draft_id, version=None):
+    def _draft_raw(self, draft_id):
         if not isinstance(draft_id, str) or not draft_id:
             raise ValueError("缺少 draftId。")
         draft = self.store.get_draft(draft_id)
@@ -445,12 +470,22 @@ class _Call:
         )
         if draft_project and self.ctx.get("projectId") and draft_project != self.ctx.get("projectId"):
             raise ValueError("草稿不属于当前工程，已停止修改。")
+        return draft
+
+    def draft(self, draft_id, version=None):
+        draft = self._draft_raw(draft_id)
         known = self.ctx.setdefault("_draftVersions", {})
-        if draft["versionId"] != known.get(draft_id, draft["versionId"]) or (
-            version is not None and version != draft["versionId"]
+        cur_vid = draft["versionId"]
+        cur_rev = max(1, int(draft.get("revision") or 1))
+        if cur_vid != known.get(draft_id, cur_vid) or (
+            version is not None and version != cur_vid
         ):
-            raise ValueError("草稿版本已变化，请重新选择。")
-        known[draft_id] = draft["versionId"]
+            ov = draft.get("manualOverlay") if isinstance(draft.get("manualOverlay"), dict) else {}
+            manual_note = "（检测到未保存人工修改）" if (ov.get("added") or ov.get("overrides") or ov.get("removed")) else ""
+            raise ValueError(
+                f"草稿版本已变化{manual_note}，当前 versionId={cur_vid}、revision={cur_rev}，请重新读取后再操作。"
+            )
+        known[draft_id] = cur_vid
         return draft
 
     async def query(self, name, args):
@@ -475,13 +510,58 @@ class _Call:
         if not args and not self.ctx.get("modelDraft"):
             return _result("已读取画布模型。", _view(await self.current("workbench")))
         source = args or self.ctx["modelDraft"]
-        draft = self.draft(source.get("draftId"), source.get("versionId"))
+        draft_id = source.get("draftId")
+        req_version = source.get("versionId")
         if reopen:
+            draft = self.draft(draft_id, req_version)
             if self.ctx.get("_modelStep"):
                 raise ValueError("本轮正在展示其他模型，请另起一轮打开草稿。")
             self.ctx["modelDraft"] = draft
-        data = {**_draft_info(draft), "parts": draft["parts"], "revision": draft["versionId"]}
-        return _result("已读取草稿，等待客户端打开。" if reopen else "已读取保存的模型。", data)
+            data = {**_draft_info(draft), "parts": draft["parts"], "revision": draft["versionId"]}
+            return _result("已读取草稿，等待客户端打开。", data)
+
+        # model.inspect: read-only, exposes manual edits/version drift and supports historical version snapshots.
+        current = self._draft_raw(draft_id)
+        if req_version is not None and req_version != current["versionId"]:
+            hist = self.store.get_draft_version(draft_id, req_version)
+            if not hist.get("ok"):
+                raise ValueError(
+                    f"草稿版本 {req_version} 不存在；当前 versionId={current['versionId']}、revision={max(1, int(current.get('revision') or 1))}。"
+                )
+            data = {
+                "draftId": draft_id,
+                "versionId": hist["versionId"],
+                "name": hist["name"],
+                "status": hist["status"],
+                "partCount": len(hist["parts"]),
+                "parts": hist["parts"],
+                "revision": hist["versionId"],
+                "draftRevision": None,
+                "currentVersionId": hist["currentVersionId"],
+                "currentRevision": hist["currentRevision"],
+                "isHistoricalVersion": True,
+                "localSaved": True,
+                "previewRendered": False,
+                "studioApplied": False,
+                "studioPlacementPreflight": hist["studioPlacementPreflight"],
+            }
+            return _result(f"已只读读取历史版本 {hist['versionId']}。", data)
+
+        known = self.ctx.setdefault("_draftVersions", {})
+        prev_known = known.get(draft_id)
+        version_changed = prev_known is not None and prev_known != current["versionId"]
+        known[draft_id] = current["versionId"]
+        data = {
+            **_draft_info(current),
+            "parts": current["parts"],
+            "revision": current["versionId"],
+            "isHistoricalVersion": False,
+        }
+        if version_changed:
+            data["versionChanged"] = True
+            data["previousKnownVersionId"] = prev_known
+        msg = "已读取保存的模型（检测到版本已更新，请基于当前版本修改）。" if version_changed else "已读取保存的模型。"
+        return _result(msg, data)
 
     async def frame(self, step, title, parts, editing, base_revision):
         ctx = self.ctx
@@ -576,7 +656,7 @@ class _Call:
         if before and any(_target(before)) and not source and not create:
             raise ValueError("已绑定场景对象，请用 stage.edit 保留原目标。")
         origin = {} if create else source or before
-        revision = origin.get("revision") or origin.get("versionId")
+        revision = origin.get("versionId") if source else (origin.get("revision") or origin.get("versionId"))
         if ("baseRevision" in args and args["baseRevision"] != revision) or (
             "versionId" in args and args["versionId"] != origin.get("versionId")
         ):
@@ -748,22 +828,28 @@ class _Call:
                 ctx["previewBound"] = False
                 ctx["bindError"] = bind_error
                 ctx["recoveryAvailable"] = True
+                draft_info = _draft_info(saved)
+                preflight = draft_info["studioPlacementPreflight"]
                 partial_data = {
-                    **_draft_info(saved),
+                    **draft_info,
                     **saved_link,
                     "revision": saved["versionId"],
                     "rendered": False,
                     "batches": len(batches),
                     "draftSaved": True,
+                    "localSaved": True,
                     "previewBound": False,
+                    "previewRendered": False,
                     "canvasVisible": ctx.get("canvasVisible"),
                     "placedInStudio": False,
+                    "studioApplied": False,
                     "bindError": bind_error,
                     "recoveryAvailable": True,
                 }
+                pf_note = "" if preflight["compatible"] else f"（Studio 直接入场预检未通过：{preflight['reason']}）"
                 return {
                     **_result(
-                        f"草稿已保存，画布连接失败：{bind_error}",
+                        f"草稿已保存，画布连接失败：{bind_error}{pf_note}",
                         partial_data,
                         mutated=True,
                         ok=False,
@@ -771,41 +857,55 @@ class _Call:
                     "status": "partial",
                     **saved_link,
                     "draftSaved": True,
+                    "localSaved": True,
                     "previewBound": False,
+                    "previewRendered": False,
                     "canvasVisible": ctx.get("canvasVisible"),
                     "placedInStudio": False,
+                    "studioApplied": False,
+                    "studioPlacementPreflight": preflight,
                     "bindError": bind_error,
                     "recoveryAvailable": True,
                 }
         rendered = frames or after is not None
+        draft_info = _draft_info(saved)
+        preflight = draft_info["studioPlacementPreflight"]
         data = {
-            **_draft_info(saved),
+            **draft_info,
             **saved_link,
             "revision": saved["versionId"],
             "rendered": rendered,
             "batches": len(batches),
             "draftSaved": True,
+            "localSaved": True,
             "previewBound": bool(ctx.get("previewBound")),
+            "previewRendered": bool(rendered),
             "canvasVisible": ctx.get("canvasVisible"),
             "placedInStudio": False,
+            "studioApplied": False,
             "bindError": ctx.get("bindError"),
             "recoveryAvailable": True,
         }
         if after:
             data["stageRevision"] = after["revision"]
         message = "已回读本地草稿及预览" if rendered else "已回读本地草稿，待显示"
+        pf_note = "" if preflight["compatible"] else f"（Studio 直接入场预检未通过：{preflight['reason']}）"
         return {
             **_result(
-                f"{message}「{title}」共 {len(parts)} 个部件，未写入实机。",
+                f"{message}「{title}」共 {len(parts)} 个部件，未写入实机。{pf_note}",
                 data,
                 mutated=True,
                 token=self.remember(before, after),
             ),
             **saved_link,
             "draftSaved": True,
+            "localSaved": True,
             "previewBound": bool(ctx.get("previewBound")),
+            "previewRendered": bool(rendered),
             "canvasVisible": ctx.get("canvasVisible"),
             "placedInStudio": False,
+            "studioApplied": False,
+            "studioPlacementPreflight": preflight,
             "bindError": ctx.get("bindError"),
             "recoveryAvailable": True,
         }
@@ -849,14 +949,19 @@ async def invoke(agent, name, args, ctx) -> dict:
             "draftId": saved["draftId"],
             "draftVersionId": saved.get("versionId"),
         }
+        draft_info = _draft_info(saved)
         extra = {
             **saved_link,
             "draftSaved": True,
+            "localSaved": True,
             "previewBound": bool(call.ctx.get("previewBound")),
+            "previewRendered": bool(call.ctx.get("previewBound") and call.ctx.get("canvasVisible")),
             "canvasVisible": call.ctx.get("canvasVisible"),
             "placedInStudio": bool(call.ctx.get("placedInStudio", False)),
+            "studioApplied": bool(call.ctx.get("placedInStudio", False)),
+            "studioPlacementPreflight": draft_info["studioPlacementPreflight"],
             "bindError": call.ctx.get("bindError") or reason,
             "recoveryAvailable": True,
         }
-        err_data = {**_draft_info(saved), **extra}
+        err_data = {**draft_info, **extra}
     return {**_result(reason, err_data, mutated=call.mutated, ok=False), "status": status, **extra}
