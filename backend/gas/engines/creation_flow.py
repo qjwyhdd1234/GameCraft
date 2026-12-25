@@ -352,48 +352,85 @@ class CreationFlowManager:
 
         current_draft_ver = str(draft.get("versionId") or "").strip()
         expected_draft_ver = str(draft_version_id or "").strip()
+        is_historical_version = False
+        effective_draft = draft
+        effective_draft_ver = current_draft_ver
         if expected_draft_ver and current_draft_ver and expected_draft_ver != current_draft_ver:
-            return {
-                "ok": False,
-                "error": "stale_draft_version",
-                "message": f"草稿版本已过期（提交 {expected_draft_ver}，当前 {current_draft_ver}），请刷新预览后再注册/投放。",
-                "draftId": draft_id,
-                "expectedDraftVersionId": expected_draft_ver,
-                "currentDraftVersionId": current_draft_ver,
-            }
+            hist = None
+            get_ver = getattr(asset_wb, "get_draft_version", None)
+            if callable(get_ver):
+                cand = get_ver(draft_id, expected_draft_ver)
+                if isinstance(cand, dict) and cand.get("ok"):
+                    hist = cand
+            if hist is None:
+                for ver in draft.get("versions") or []:
+                    if isinstance(ver, dict) and str(ver.get("versionId") or "").strip() == expected_draft_ver:
+                        st = copy.deepcopy(ver.get("state") or {})
+                        hist = {
+                            "ok": True,
+                            "draftId": draft_id,
+                            "versionId": expected_draft_ver,
+                            "name": st.get("name") or draft.get("name"),
+                            "parts": st.get("parts") or [],
+                            "version": {"state": st},
+                        }
+                        break
+            if hist is None:
+                return {
+                    "ok": False,
+                    "error": "stale_draft_version",
+                    "message": f"草稿版本不存在或已过期（提交 {expected_draft_ver}，当前 {current_draft_ver}），请刷新预览后再注册/投放。",
+                    "draftId": draft_id,
+                    "expectedDraftVersionId": expected_draft_ver,
+                    "currentDraftVersionId": current_draft_ver,
+                }
+            # Read-only historical snapshot: never mutate/rollback active draft or overwrite current library asset.
+            hist_state = copy.deepcopy(((hist.get("version") or {}).get("state")) or {})
+            effective_draft = copy.deepcopy(draft)
+            for k, val in hist_state.items():
+                effective_draft[k] = val
+            if hist.get("name"):
+                effective_draft["name"] = hist["name"]
+            if isinstance(hist.get("parts"), list):
+                effective_draft["parts"] = copy.deepcopy(hist["parts"])
+            effective_draft["versionId"] = expected_draft_ver
+            effective_draft_ver = expected_draft_ver
+            is_historical_version = True
 
-        asset_id = f"wb_{draft_id}"
-        merged_recipe = copy.deepcopy(recipe or draft.get("treeRecipe") or {})
+        asset_id = f"wb_{draft_id}__{effective_draft_ver}" if is_historical_version else f"wb_{draft_id}"
+        merged_recipe = copy.deepcopy(recipe or effective_draft.get("treeRecipe") or {})
         effective_seed = int(merged_recipe.get("seed", seed)) if isinstance(merged_recipe, dict) else int(seed)
         asset_record = {
             "id": asset_id,
             "assetId": asset_id,
-            "name": draft.get("name") or draft_id,
-            "category": draft.get("category") or "props",
+            "name": effective_draft.get("name") or draft_id,
+            "category": effective_draft.get("category") or "props",
             "source": "asset_workbench",
             "draftId": draft_id,
-            "draftVersionId": current_draft_ver,
-            "versionId": current_draft_ver,
-            "proceduralType": draft.get("proceduralType") or "",
-            "dimensions": copy.deepcopy(draft.get("dimensions") or [2.0, 2.0, 2.0]),
-            "footprint": copy.deepcopy(draft.get("dimensions") or [2.0, 2.0, 2.0]),
-            "size": copy.deepcopy(draft.get("dimensions") or [2.0, 2.0, 2.0]),
-            "triangles": int((draft.get("activeLod") or {}).get("actualPreviewTris") or (draft.get("activeLod") or {}).get("estimatedTris") or draft.get("triangles") or 200),
-            "color": draft.get("colorHex") or "#c8a97e",
-            "colorHex": draft.get("colorHex") or "#c8a97e",
-            "originAnchor": draft.get("originAnchor") or "bottom_center",
-            "vfxSockets": copy.deepcopy(draft.get("vfxSockets") or []),
-            "parts": copy.deepcopy(draft.get("parts") or []),
-            "lodSummary": copy.deepcopy(draft.get("lodSummary") or []),
-            "tags": list(dict.fromkeys([*(draft.get("tags") or []), "workbench", "promoted"])),
+            "draftVersionId": effective_draft_ver,
+            "versionId": effective_draft_ver,
+            "isHistoricalVersion": is_historical_version,
+            "proceduralType": effective_draft.get("proceduralType") or "",
+            "dimensions": copy.deepcopy(effective_draft.get("dimensions") or [2.0, 2.0, 2.0]),
+            "footprint": copy.deepcopy(effective_draft.get("dimensions") or [2.0, 2.0, 2.0]),
+            "size": copy.deepcopy(effective_draft.get("dimensions") or [2.0, 2.0, 2.0]),
+            "triangles": int((effective_draft.get("activeLod") or {}).get("actualPreviewTris") or (effective_draft.get("activeLod") or {}).get("estimatedTris") or effective_draft.get("triangles") or 200),
+            "color": effective_draft.get("colorHex") or "#c8a97e",
+            "colorHex": effective_draft.get("colorHex") or "#c8a97e",
+            "originAnchor": effective_draft.get("originAnchor") or "bottom_center",
+            "vfxSockets": copy.deepcopy(effective_draft.get("vfxSockets") or []),
+            "parts": copy.deepcopy(effective_draft.get("parts") or []),
+            "lodSummary": copy.deepcopy(effective_draft.get("lodSummary") or []),
+            "tags": list(dict.fromkeys([*(effective_draft.get("tags") or []), "workbench", "promoted"] + (["historical_version"] if is_historical_version else []))),
             "recipe": merged_recipe,
-            "treeRecipe": copy.deepcopy(draft.get("treeRecipe")) if draft.get("treeRecipe") else None,
+            "treeRecipe": copy.deepcopy(effective_draft.get("treeRecipe")) if effective_draft.get("treeRecipe") else None,
             "seed": effective_seed,
         }
         registered = map_editor.library.register_asset(asset_record)
         reg_asset = (registered.get("asset") if isinstance(registered, dict) else None) or {}
         immutable_asset_ver = str(reg_asset.get("assetVersionId") or reg_asset.get("versionId") or f"av_{asset_id}_v1")
-        self._state.setdefault("draftToAsset", {})[draft_id] = asset_id
+        if not is_historical_version:
+            self._state.setdefault("draftToAsset", {})[draft_id] = asset_id
 
         mode_norm = str(mode or "place").strip().lower()
         placed_ids: List[str] = []
@@ -446,7 +483,7 @@ class CreationFlowManager:
                         "assetId": asset_id,
                         "assetVersionId": immutable_asset_ver,
                         "draftId": draft_id,
-                        "draftVersionId": current_draft_ver,
+                        "draftVersionId": effective_draft_ver,
                         "pos": pos_val,
                         "rotY": float(pl.get("rotY", 0.0)),
                         "scale": float(pl.get("scale", 1.0)),
@@ -491,7 +528,7 @@ class CreationFlowManager:
                     "assetId": asset_id,
                     "assetVersionId": immutable_asset_ver,
                     "draftId": draft_id,
-                    "draftVersionId": current_draft_ver,
+                    "draftVersionId": effective_draft_ver,
                     "pos": [float(x) for x in pos],
                     "rotY": 0.0,
                     "scale": 1.0,
@@ -518,7 +555,7 @@ class CreationFlowManager:
             irefs[oid] = {
                 "objectId": oid,
                 "draftId": draft_id,
-                "draftVersionId": current_draft_ver,
+                "draftVersionId": effective_draft_ver,
                 "assetId": asset_id,
                 "assetVersionId": immutable_asset_ver,
                 "studioId": bound_studio_id,
@@ -540,7 +577,7 @@ class CreationFlowManager:
             "action": "promote_to_map",
             "mode": mode_norm,
             "draftId": draft_id,
-            "draftVersionId": current_draft_ver,
+            "draftVersionId": effective_draft_ver,
             "assetId": asset_id,
             "assetVersionId": immutable_asset_ver,
             "placedCount": len(placed_ids),
@@ -552,7 +589,7 @@ class CreationFlowManager:
         return {
             "ok": bool(map_result.get("ok", True)),
             "draftId": draft_id,
-            "draftVersionId": current_draft_ver,
+            "draftVersionId": effective_draft_ver,
             "assetId": asset_id,
             "assetVersionId": immutable_asset_ver,
             "registeredAsset": registered,

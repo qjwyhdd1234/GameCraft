@@ -370,15 +370,28 @@ class FoundationR1HarnessTests(unittest.TestCase):
                 d2_ver = saved["versionId"]
                 self.assertNotEqual(d1_ver, d2_ver)
 
-                # AS02: Stale draftVersionId must be rejected on promote
-                stale_prom = await flow.promote_asset_to_map(
+                # AS02: Nonexistent draftVersionId must still be rejected on promote
+                missing_prom = await flow.promote_asset_to_map(
                     draft_id=did,
                     map_editor=map_ed,
                     asset_wb=asset_wb,
+                    draft_version_id="ver_nonexistent_stale",
+                )
+                self.assertFalse(missing_prom["ok"])
+                self.assertEqual(missing_prom["error"], "stale_draft_version")
+
+                # E1-01/W03: Explicit valid historical version promotes read-only without mutating D2
+                hist_prom = await flow.promote_asset_to_map(
+                    draft_id=did,
+                    map_editor=map_ed,
+                    asset_wb=asset_wb,
+                    mode="register",
                     draft_version_id=d1_ver,
                 )
-                self.assertFalse(stale_prom["ok"])
-                self.assertEqual(stale_prom["error"], "stale_draft_version")
+                self.assertTrue(hist_prom["ok"])
+                self.assertEqual(hist_prom["draftVersionId"], d1_ver)
+                self.assertEqual(hist_prom["assetId"], f"wb_{did}__{d1_ver}")
+                self.assertEqual(asset_wb.get_draft(did)["versionId"], d2_ver)
 
                 # Step 2 (AS02): Promote D2 -> immutable assetVersionId V1
                 prom = await flow.promote_asset_to_map(

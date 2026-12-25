@@ -506,5 +506,76 @@ class TestBatch31ModelingPreflight(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(blocked_lock["error"], "version_locked")
 
 
+    async def test_promote_historical_version_isolated_and_rejects_missing(self) -> None:
+        from gas.engines.creation_flow import CreationFlowManager
+        from gas.engines.map_editor import MapEditorEngine
+
+        aw = AssetWorkbenchManager(self.data_dir)
+        me = MapEditorEngine(self.data_dir)
+        cf = CreationFlowManager(self.data_dir)
+
+        v1_draft = aw.create_asset_draft(
+            name="Brazier",
+            dimensions=[2, 2, 2],
+            parts=[_part("base", color="#aa4433")],
+            project_id="proj_a",
+        )
+        did, v1_id = v1_draft["draftId"], v1_draft["versionId"]
+        ov = aw.set_manual_overlay(did, {"overrides": {"base": {"color": "#16a34a"}}})
+        self.assertTrue(ov["ok"])
+        v2_id = ov["versionId"]
+        self.assertNotEqual(v1_id, v2_id)
+
+        # Register current v2 first to verify historical v1 never overwrites wb_<did>.
+        r_cur = await cf.promote_asset_to_map(
+            draft_id=did,
+            map_editor=me,
+            asset_wb=aw,
+            mode="register",
+            draft_version_id=v2_id,
+        )
+        self.assertTrue(r_cur["ok"], r_cur)
+        self.assertEqual(r_cur["assetId"], f"wb_{did}")
+
+        # Missing versionId must stay rejected as stale_draft_version.
+        r_bad = await cf.promote_asset_to_map(
+            draft_id=did,
+            map_editor=me,
+            asset_wb=aw,
+            mode="place",
+            position=[0, 0, 0],
+            draft_version_id="ver_missing",
+        )
+        self.assertFalse(r_bad["ok"])
+        self.assertEqual(r_bad["error"], "stale_draft_version")
+
+        # Explicit historical v1 promotes as versioned asset without mutating v2 or overwriting wb_<did>.
+        r_hist = await cf.promote_asset_to_map(
+            draft_id=did,
+            map_editor=me,
+            asset_wb=aw,
+            mode="place",
+            position=[3, 0, 4],
+            draft_version_id=v1_id,
+        )
+        self.assertTrue(r_hist["ok"], r_hist)
+        self.assertEqual(r_hist["draftVersionId"], v1_id)
+        self.assertEqual(r_hist["assetId"], f"wb_{did}__{v1_id}")
+        self.assertEqual(len(r_hist["placedObjectIds"]), 1)
+        oid = r_hist["placedObjectIds"][0]
+        placed = me._state["objects"][oid]
+        self.assertEqual(placed["draftVersionId"], v1_id)
+        self.assertEqual(placed["parts"][0]["color"], "#aa4433")
+
+        # Current library asset wb_<did> still holds v2 geometry and active draft v2/manual overlay remain intact.
+        cur_lib = me.library.get_asset(f"wb_{did}")
+        self.assertEqual(cur_lib["parts"][0]["color"], "#16a34a")
+        self.assertEqual(cf._state["draftToAsset"][did], f"wb_{did}")
+        active = aw.get_draft(did)
+        self.assertEqual(active["versionId"], v2_id)
+        self.assertTrue(active["hasManualChanges"])
+        self.assertEqual(active["parts"][0]["color"], "#16a34a")
+
+
 if __name__ == "__main__":
     unittest.main()
