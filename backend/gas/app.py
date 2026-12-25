@@ -5754,21 +5754,43 @@ def create_app(
                 pass
         return {"ok": True, "frameId": frame_id}
 
+    def _active_workbench_project_id() -> str:
+        try:
+            return str(cfg_store.load().get("activeProjectId") or "").strip()
+        except Exception:
+            return ""
+
+    def _guard_workbench_draft(draft_id: str, *, allow_shared_read: bool = False) -> JSONResponse | None:
+        active_pid = _active_workbench_project_id()
+        if not active_pid or not str(draft_id or "").strip():
+            return None
+        _draft, err = asset_workbench.check_draft_project_access(
+            draft_id, active_pid, allow_shared_read=allow_shared_read
+        )
+        if err is not None:
+            return JSONResponse(status_code=403, content=err)
+        return None
+
     @app.get("/api/workbench/assets")
     async def api_workbench_list_assets(
         project_id: str | None = None,
         include_shared: bool = False,
     ):
+        effective_pid = str(project_id or "").strip() or _active_workbench_project_id() or None
         return {
             "ok": True,
+            "projectId": effective_pid or "",
             "drafts": asset_workbench.list_drafts(
-                project_id=project_id,
+                project_id=effective_pid,
                 include_shared=include_shared,
             ),
         }
 
     @app.get("/api/workbench/assets/{draft_id}/draft")
     async def api_workbench_get_draft(draft_id: str):
+        denied = _guard_workbench_draft(draft_id, allow_shared_read=True)
+        if denied is not None:
+            return denied
         draft = asset_workbench.get_draft(draft_id)
         if draft is None:
             raise HTTPException(status_code=404, detail="草稿不存在或已移除")
@@ -5783,6 +5805,20 @@ def create_app(
                     isinstance(p, dict) and p.get("name") and _valid_field("size", p.get("size"))
                     and _valid_field("pos", p.get("pos")) for p in parts)):
             raise HTTPException(status_code=422, detail="请提交实际模型部件。")
+        active_pid = _active_workbench_project_id()
+        req_pid = str(payload.get("projectId") or "").strip()
+        if active_pid and req_pid and req_pid != active_pid:
+            return JSONResponse(
+                status_code=403,
+                content={
+                    "ok": False,
+                    "error": "wrong_project",
+                    "status": "wrong_project",
+                    "activeProjectId": active_pid,
+                    "requestedProjectId": req_pid,
+                    "detail": "禁止向非当前激活工程创建草稿。",
+                },
+            )
         dims = payload.get("dimensions") or [
             max(p["pos"][i] + p["size"][i]/2 for p in parts) - min(p["pos"][i] - p["size"][i]/2 for p in parts)
             for i in range(3)]
@@ -5800,16 +5836,21 @@ def create_app(
             scale_xyz=payload.get("scaleXYZ") if isinstance(payload.get("scaleXYZ"), list) else None,
             tint_hex=str(payload.get("tintHex") or ""),
             loaded_target=payload.get("loadedTarget") if isinstance(payload.get("loadedTarget"), dict) else None,
+            project_id=active_pid or req_pid or None,
         )
         return {"ok": True, "draft": draft}
 
     @app.post("/api/workbench/assets/replace-in-place")
     async def api_workbench_replace_in_place(payload: dict[str, Any]):
+        draft_id = str(payload.get("draftId") or "")
+        denied = _guard_workbench_draft(draft_id, allow_shared_read=True)
+        if denied is not None:
+            return denied
         return await _safe_studio_call(
             asset_workbench.replace_in_place(
             bridge,
             target_object_ids=list(payload.get("targetObjectIds") or []),
-            draft_id=str(payload.get("draftId") or ""),
+            draft_id=draft_id,
             scope=str(payload.get("scope") or "instance_only"),
             register_to_library=bool(payload.get("registerToLibrary", False)),
             library=map_editor.library,
@@ -5883,6 +5924,9 @@ def create_app(
 
     @app.post("/api/workbench/assets/{draft_id}/versions/save")
     async def api_workbench_asset_save_version(draft_id: str, payload: dict[str, Any] | None = None):
+        denied = _guard_workbench_draft(draft_id, allow_shared_read=False)
+        if denied is not None:
+            return denied
         body = payload or {}
         return asset_workbench.save_version(
             draft_id,
@@ -5898,10 +5942,16 @@ def create_app(
 
     @app.get("/api/workbench/assets/{draft_id}/versions")
     async def api_workbench_asset_list_versions(draft_id: str):
+        denied = _guard_workbench_draft(draft_id, allow_shared_read=True)
+        if denied is not None:
+            return denied
         return asset_workbench.list_versions(draft_id)
 
     @app.get("/api/workbench/assets/{draft_id}/versions/{version_id}")
     async def api_workbench_asset_get_version(draft_id: str, version_id: str):
+        denied = _guard_workbench_draft(draft_id, allow_shared_read=True)
+        if denied is not None:
+            return denied
         res = asset_workbench.get_draft_version(draft_id, version_id)
         if not res.get("ok"):
             return JSONResponse(status_code=404, content=res)
@@ -5909,18 +5959,30 @@ def create_app(
 
     @app.post("/api/workbench/assets/{draft_id}/versions/restore")
     async def api_workbench_asset_restore_version(draft_id: str, payload: dict[str, Any]):
+        denied = _guard_workbench_draft(draft_id, allow_shared_read=False)
+        if denied is not None:
+            return denied
         return asset_workbench.restore_version(draft_id, str(payload.get("versionId") or ""), force=bool(payload.get("force", False)))
 
     @app.post("/api/workbench/assets/{draft_id}/versions/diff")
     async def api_workbench_asset_diff_versions(draft_id: str, payload: dict[str, Any]):
+        denied = _guard_workbench_draft(draft_id, allow_shared_read=True)
+        if denied is not None:
+            return denied
         return asset_workbench.diff_versions(draft_id, str(payload.get("fromVersionId") or ""), str(payload.get("toVersionId") or ""))
 
     @app.post("/api/workbench/assets/{draft_id}/versions/lock")
     async def api_workbench_asset_lock_version(draft_id: str, payload: dict[str, Any]):
+        denied = _guard_workbench_draft(draft_id, allow_shared_read=False)
+        if denied is not None:
+            return denied
         return asset_workbench.set_version_lock(draft_id, bool(payload.get("locked", True)), reason=str(payload.get("reason") or ""))
 
     @app.post("/api/workbench/assets/{draft_id}/material")
     async def api_workbench_asset_update_material(draft_id: str, payload: dict[str, Any]):
+        denied = _guard_workbench_draft(draft_id, allow_shared_read=False)
+        if denied is not None:
+            return denied
         if payload.get("presetId"):
             raise HTTPException(status_code=422, detail="请提交具体材质参数。")
         return asset_workbench.update_material_profile(
@@ -5939,6 +6001,9 @@ def create_app(
 
     @app.post("/api/workbench/assets/{draft_id}/rig")
     async def api_workbench_asset_configure_rig(draft_id: str, payload: dict[str, Any]):
+        denied = _guard_workbench_draft(draft_id, allow_shared_read=False)
+        if denied is not None:
+            return denied
         return asset_workbench.configure_rig_and_sockets(
             draft_id,
             rig_type=str(payload.get("rigType") or ""),
@@ -5948,22 +6013,39 @@ def create_app(
 
     @app.get("/api/workbench/assets/{draft_id}/rig/validate")
     async def api_workbench_asset_validate_rig(draft_id: str):
+        denied = _guard_workbench_draft(draft_id, allow_shared_read=True)
+        if denied is not None:
+            return denied
         return asset_workbench.validate_rig_integrity(draft_id)
 
     @app.post("/api/workbench/assets/{draft_id}/damage-states")
     async def api_workbench_asset_damage_states(draft_id: str, payload: dict[str, Any]):
+        denied = _guard_workbench_draft(draft_id, allow_shared_read=False)
+        if denied is not None:
+            return denied
         return asset_workbench.configure_damage_states(draft_id, list(payload.get("states") or []))
 
     @app.get("/api/workbench/assets/{draft_id}/export")
     async def api_workbench_asset_export(draft_id: str, fmt: str = "json_bundle", include_versions: bool = True):
+        denied = _guard_workbench_draft(draft_id, allow_shared_read=True)
+        if denied is not None:
+            return denied
         return asset_workbench.export_roundtrip_package(draft_id, fmt=fmt, include_versions=include_versions)
 
     @app.post("/api/workbench/assets/import")
     async def api_workbench_asset_import(payload: dict[str, Any]):
-        return asset_workbench.import_roundtrip_package(dict(payload.get("package") or payload), overwrite_draft_id=str(payload.get("overwriteDraftId") or ""))
+        overwrite_id = str(payload.get("overwriteDraftId") or "")
+        if overwrite_id:
+            denied = _guard_workbench_draft(overwrite_id, allow_shared_read=False)
+            if denied is not None:
+                return denied
+        return asset_workbench.import_roundtrip_package(dict(payload.get("package") or payload), overwrite_draft_id=overwrite_id)
 
     @app.get("/api/workbench/assets/{draft_id}/audit")
     async def api_workbench_asset_audit(draft_id: str):
+        denied = _guard_workbench_draft(draft_id, allow_shared_read=True)
+        if denied is not None:
+            return denied
         return asset_workbench.audit_asset_quality(draft_id)
 
     @app.get("/api/workbench/vfx/catalog")
@@ -6081,6 +6163,10 @@ def create_app(
 
     @app.post("/api/workbench/flow/promote-to-map")
     async def api_workbench_flow_promote_to_map(payload: dict[str, Any]):
+        draft_id = str(payload.get("draftId") or "")
+        denied = _guard_workbench_draft(draft_id, allow_shared_read=True)
+        if denied is not None:
+            return denied
         try:
             max_items = int(payload.get("maxItems", 12))
             min_spacing = float(payload.get("minSpacing", 6.0))
@@ -6088,7 +6174,7 @@ def create_app(
         except (TypeError, ValueError):
             return JSONResponse({"ok": False, "error": "invalid numeric field in promote-to-map payload"}, status_code=400)
         return await creation_flow.promote_asset_to_map(
-            draft_id=str(payload.get("draftId") or ""),
+            draft_id=draft_id,
             map_editor=map_editor,
             asset_wb=asset_workbench,
             bridge=_live_flow_bridge(),
@@ -6101,6 +6187,7 @@ def create_app(
             layer=str(payload.get("layer") or "default"),
             recipe=payload.get("recipe"),
             draft_version_id=str(payload.get("draftVersionId") or payload.get("draft_version_id") or ""),
+            project_id=_active_workbench_project_id(),
         )
 
     @app.post("/api/workbench/flow/extract-from-map")
@@ -6113,8 +6200,12 @@ def create_app(
 
     @app.post("/api/workbench/flow/writeback")
     async def api_workbench_flow_writeback(payload: dict[str, Any]):
+        draft_id = str(payload.get("draftId") or "")
+        denied = _guard_workbench_draft(draft_id, allow_shared_read=False)
+        if denied is not None:
+            return denied
         return await creation_flow.writeback_draft_to_map(
-            draft_id=str(payload.get("draftId") or ""),
+            draft_id=draft_id,
             map_editor=map_editor,
             asset_wb=asset_workbench,
             bridge=_live_flow_bridge(),
@@ -6122,7 +6213,7 @@ def create_app(
             target_object_ids=payload.get("targetObjectIds"),
             draft_version_id=str(payload.get("draftVersionId") or payload.get("draft_version_id") or ""),
             expected_studio_id=str(payload.get("expectedStudioId") or payload.get("studioId") or ""),
-            expected_project_id=str(payload.get("projectId") or ""),
+            expected_project_id=str(payload.get("projectId") or "").strip() or _active_workbench_project_id(),
             part_patches=payload.get("partPatches"),
             idempotency_key=str(payload.get("idempotencyKey") or ""),
         )
@@ -6135,14 +6226,19 @@ def create_app(
             replacement_id=str(payload.get("replacementId") or ""),
             bridge=_live_flow_bridge(),
             expected_studio_id=str(payload.get("expectedStudioId") or payload.get("studioId") or ""),
-            expected_project_id=str(payload.get("projectId") or ""),
+            expected_project_id=str(payload.get("projectId") or "").strip() or _active_workbench_project_id(),
         )
 
     @app.post("/api/workbench/flow/attach-vfx")
     async def api_workbench_flow_attach_vfx(payload: dict[str, Any]):
+        draft_id = str(payload.get("draftId") or "")
+        if draft_id:
+            denied = _guard_workbench_draft(draft_id, allow_shared_read=False)
+            if denied is not None:
+                return denied
         return await creation_flow.attach_vfx_and_sync(
             vfx_id=str(payload.get("vfxId") or ""),
-            draft_id=str(payload.get("draftId") or ""),
+            draft_id=draft_id,
             socket_name=str(payload.get("socketName") or "Socket_VFX"),
             propagate_to_map=bool(payload.get("propagateToMap", True)),
             vfx_wb=vfx_workbench,
@@ -6150,7 +6246,7 @@ def create_app(
             map_editor=map_editor,
             bridge=_live_flow_bridge(),
             expected_studio_id=str(payload.get("expectedStudioId") or payload.get("studioId") or ""),
-            expected_project_id=str(payload.get("projectId") or ""),
+            expected_project_id=str(payload.get("projectId") or "").strip() or _active_workbench_project_id(),
             target_object_ids=payload.get("targetObjectIds"),
             scope=str(payload.get("scope") or "draft_all"),
             sync_draft_socket=payload.get("syncDraftSocket"),
@@ -6210,10 +6306,16 @@ def create_app(
 
     @app.get("/api/workbench/assets/{draft_id}/manual-overlay")
     async def api_workbench_get_manual_overlay(draft_id: str):
+        denied = _guard_workbench_draft(draft_id, allow_shared_read=True)
+        if denied is not None:
+            return denied
         return asset_workbench.get_manual_overlay(draft_id)
 
     @app.put("/api/workbench/assets/{draft_id}/manual-overlay")
     async def api_workbench_put_manual_overlay(draft_id: str, payload: dict[str, Any]):
+        denied = _guard_workbench_draft(draft_id, allow_shared_read=False)
+        if denied is not None:
+            return denied
         overlay = payload.get("overlay") if isinstance(payload.get("overlay"), dict) else payload
         return asset_workbench.set_manual_overlay(
             draft_id,
@@ -6223,6 +6325,9 @@ def create_app(
 
     @app.delete("/api/workbench/assets/{draft_id}/manual-overlay")
     async def api_workbench_delete_manual_overlay(draft_id: str):
+        denied = _guard_workbench_draft(draft_id, allow_shared_read=False)
+        if denied is not None:
+            return denied
         return asset_workbench.clear_manual_overlay(draft_id)
 
     @app.post("/api/workbench/assets/apply-stage-parts")

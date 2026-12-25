@@ -1327,16 +1327,23 @@ export const CreatorWorkbenchPane: React.FC<{
     }
   }, [commandEvent]);
 
+  const refreshSeqRef = useRef(0);
+
   const refreshAll = useCallback(async () => {
+    const reqSeq = ++refreshSeqRef.current;
     try {
+      const assetsUrl = project
+        ? `/api/workbench/assets?project_id=${encodeURIComponent(project)}`
+        : "/api/workbench/assets";
       const load = (scope: WorkbenchTab[], url: string) => scope.includes(tab) ? apiJson(url) : null;
       const [a, s, d, v, vm, c, cmp, r] = await Promise.all([
         load(["map"], "/api/map-editor/assets"), load(["map"], "/api/map-editor/state"),
-        load(["workbench"], "/api/workbench/assets"), load(["vfx", "workbench"], "/api/workbench/vfx"),
+        load(["workbench"], assetsUrl), load(["vfx", "workbench"], "/api/workbench/vfx"),
         load(["vfx"], "/api/workbench/vfx/mounts"),
         load(["multi"], "/api/multi-engine/capabilities"), load(["m4"], "/api/m4/compare?task_type=camp_playable"),
         load(["m4"], "/api/m4/runs"),
       ]);
+      if (reqSeq !== refreshSeqRef.current) return;
       if (a?.assets) setAssets(old => JSON.stringify(old) === JSON.stringify(a.assets) ? old : a.assets);
       if (s?.ok) setMapState(s.state ?? s);
       if (d?.drafts) setDrafts(d.drafts);
@@ -1366,7 +1373,10 @@ export const CreatorWorkbenchPane: React.FC<{
       if (c?.engines) setEngineCaps(c);
       if (cmp?.ok) setM4Compare(cmp);
       if (r?.runs) setM4Runs(r.runs.filter((run: any) => run.projectId === project));
-    } catch { setStatusMsg("读取数据失败，请刷新重试"); }
+    } catch {
+      if (reqSeq !== refreshSeqRef.current) return;
+      setStatusMsg("读取数据失败，请刷新重试");
+    }
   }, [tab, project]);
 
   useEffect(() => {

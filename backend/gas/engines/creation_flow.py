@@ -343,12 +343,27 @@ class CreationFlowManager:
         layer: str = "default",
         recipe: Optional[Dict[str, Any]] = None,
         draft_version_id: str = "",
+        project_id: str = "",
     ) -> Dict[str, Any]:
         """Promote a standalone modeling draft into the shared Asset Library and place/scatter it on the map."""
         self._reload_if_changed()
         draft = asset_wb.get_draft(draft_id)
         if not draft:
             return {"ok": False, "error": f"draft not found: {draft_id}"}
+        req_pid = str(project_id or "").strip()
+        if req_pid:
+            draft_pid = str(draft.get("projectId") or "").strip()
+            is_shared = bool(draft.get("shared") or draft.get("isShared") or draft_pid == "shared")
+            if draft_pid != req_pid and not is_shared:
+                return {
+                    "ok": False,
+                    "error": "wrong_project",
+                    "status": "wrong_project",
+                    "draftId": draft_id,
+                    "draftProjectId": draft_pid,
+                    "activeProjectId": req_pid,
+                    "message": "草稿不属于当前工程，已拒绝跨工程入场。",
+                }
 
         current_draft_ver = str(draft.get("versionId") or "").strip()
         expected_draft_ver = str(draft_version_id or "").strip()
@@ -443,6 +458,7 @@ class CreationFlowManager:
             if bridge is not None:
                 map_result = await map_editor.scatter_region(
                     bridge,
+                    project_id=req_pid,
                     region=[float(x) for x in reg],
                     asset_ids=[asset_id],
                     min_spacing=float(min_spacing),
@@ -484,6 +500,7 @@ class CreationFlowManager:
                         "assetVersionId": immutable_asset_ver,
                         "draftId": draft_id,
                         "draftVersionId": effective_draft_ver,
+                        "projectId": req_pid,
                         "pos": pos_val,
                         "rotY": float(pl.get("rotY", 0.0)),
                         "scale": float(pl.get("scale", 1.0)),
@@ -500,6 +517,7 @@ class CreationFlowManager:
             if bridge is not None:
                 map_result = await map_editor.place_asset(
                     bridge,
+                    project_id=req_pid,
                     asset_id=asset_id,
                     pos=[float(x) for x in pos],
                     layer=str(layer or "default"),
@@ -529,6 +547,7 @@ class CreationFlowManager:
                     "assetVersionId": immutable_asset_ver,
                     "draftId": draft_id,
                     "draftVersionId": effective_draft_ver,
+                    "projectId": req_pid,
                     "pos": [float(x) for x in pos],
                     "rotY": 0.0,
                     "scale": 1.0,
@@ -544,6 +563,12 @@ class CreationFlowManager:
         # Record bidirectional links + full instanceRefs with studio/version/lifecycle identity
         bound_studio_id = str((map_result.get("batch") or {}).get("studioId") or map_result.get("studioId") or "")
         bound_place_file = str((map_result.get("batch") or {}).get("placeFile") or map_result.get("placeFile") or "")
+        bound_project_id = str(
+            (map_result.get("batch") or {}).get("projectId")
+            or (map_result.get("batch") or {}).get("meta", {}).get("projectId")
+            or req_pid
+            or ""
+        ).strip()
         d2m = self._state.setdefault("draftToMapObjects", {}).setdefault(draft_id, [])
         m2d = self._state.setdefault("mapObjectToDraft", {})
         irefs = self._state.setdefault("instanceRefs", {})
@@ -560,7 +585,7 @@ class CreationFlowManager:
                 "assetVersionId": immutable_asset_ver,
                 "studioId": bound_studio_id,
                 "placeFile": bound_place_file,
-                "projectId": str((map_result.get("batch") or {}).get("meta", {}).get("projectId") or ""),
+                "projectId": bound_project_id,
                 "status": "active",
                 "statusUpdatedAt": now_s,
             }
@@ -597,7 +622,7 @@ class CreationFlowManager:
             "mapResult": map_result,
             "flowId": flow["flowId"],
             "envelope": build_operation_envelope(
-                project_id=str((map_result.get("batch") or {}).get("meta", {}).get("projectId") or ""),
+                project_id=bound_project_id,
                 engine_session_id=bound_studio_id,
                 target_ids=placed_ids or [asset_id],
                 base_revision=current_draft_ver,

@@ -1372,10 +1372,38 @@ class AssetWorkbenchManager:
         filtered: List[Dict[str, Any]] = []
         for item in all_drafts:
             item_pid = str(item.get("projectId") or "").strip()
-            is_shared = bool(item.get("shared") or item.get("isShared") or item_pid in ("", "shared"))
+            is_shared = bool(item.get("shared") or item.get("isShared") or item_pid == "shared")
             if item_pid == req_pid or (include_shared and is_shared):
                 filtered.append(item)
         return filtered
+
+    def check_draft_project_access(
+        self,
+        draft_id: str,
+        active_project_id: str,
+        *,
+        allow_shared_read: bool = False,
+    ) -> tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
+        """Verify draft ownership against the trusted host active project."""
+        draft = self.get_draft(draft_id)
+        if draft is None:
+            return None, None
+        req_pid = str(active_project_id or "").strip()
+        if not req_pid:
+            return draft, None
+        item_pid = str(draft.get("projectId") or "").strip()
+        is_shared = bool(draft.get("shared") or draft.get("isShared") or item_pid == "shared")
+        if item_pid == req_pid or (allow_shared_read and is_shared):
+            return draft, None
+        return None, {
+            "ok": False,
+            "error": "wrong_project",
+            "status": "wrong_project",
+            "draftId": draft_id,
+            "draftProjectId": item_pid,
+            "activeProjectId": req_pid,
+            "detail": "草稿不属于当前工程，已拒绝跨工程访问或修改。",
+        }
 
     def get_draft(self, draft_id: str) -> Optional[Dict[str, Any]]:
         d = self._state.get("drafts", {}).get(draft_id)
