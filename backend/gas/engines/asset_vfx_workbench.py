@@ -811,6 +811,44 @@ def _normalize_vfx_layers_input(raw_layers: Any) -> List[Dict[str, Any]]:
     return []
 
 
+def build_vfx_target_resolver_luau(target_ref_lua: str) -> List[str]:
+    """Shared strict Studio target locator for VFX Luau scripts.
+
+    Resolution priority:
+    1) exact GameCraftObjectId attribute
+    2) exact GetDebugId(32) handle (accepts 'debug:<id>' or raw '<id>')
+    3) exact GetFullName() hierarchy path (rejects same-path duplicates as AMBIGUOUS_TARGET)
+    """
+    return [
+        f"local _reqTargetRef = tostring({target_ref_lua} or \"\")",
+        "local _normDebugId = _reqTargetRef",
+        "if string.sub(_normDebugId, 1, 6) == \"debug:\" then _normDebugId = string.sub(_normDebugId, 7) end",
+        "local target = nil",
+        "local _byDebug, _byPath = {}, {}",
+        "for _, inst in ipairs(workspace:GetDescendants()) do",
+        f"  if inst:GetAttribute(\"GameCraftObjectId\") == {target_ref_lua} then",
+        "    if target then return result({ok=false, error=\"duplicate_id\"}) end",
+        "    target = inst",
+        "  end",
+        "  local _okD, _dId = pcall(function() return inst:GetDebugId(32) end)",
+        "  if _okD and _dId and _dId ~= \"\" and (_dId == _normDebugId or (\"debug:\" .. _dId) == _reqTargetRef) then",
+        "    table.insert(_byDebug, inst)",
+        "  end",
+        "  if _reqTargetRef ~= \"\" and inst:GetFullName() == _reqTargetRef then",
+        "    table.insert(_byPath, inst)",
+        "  end",
+        "end",
+        "if not target then",
+        "  if #_byDebug > 1 then return result({ok=false, error=\"AMBIGUOUS_TARGET\", reason=\"duplicate_debug_id\"}) end",
+        "  if #_byDebug == 1 then target = _byDebug[1] end",
+        "end",
+        "if not target then",
+        "  if #_byPath > 1 then return result({ok=false, error=\"AMBIGUOUS_TARGET\", reason=\"duplicate_full_path\"}) end",
+        "  if #_byPath == 1 then target = _byPath[1] end",
+        "end",
+    ]
+
+
 def build_attach_vfx_luau(
     *,
     target_object_id: str,
@@ -849,8 +887,7 @@ def build_attach_vfx_luau(
         'local function result(v) return "@@GAS_JSON@@" .. HttpService:JSONEncode(v) .. "@@END_GAS_JSON@@" end',
         'local function isDoorSocket(n) local l = string.lower(tostring(n or "")) return string.find(l, "door", 1, true) ~= nil or string.find(l, "entrance", 1, true) ~= nil or string.find(l, "lantern", 1, true) ~= nil or string.find(tostring(n or ""), "门", 1, true) ~= nil end',
         'local function findDoorPart(t) for _, d in ipairs(t:GetDescendants()) do if d:IsA("BasePart") then local l = string.lower(d.Name); if string.find(l, "door", 1, true) ~= nil or string.find(l, "entrance", 1, true) ~= nil or string.find(d.Name, "门", 1, true) ~= nil then return d end end end return nil end',
-        "local target = nil",
-        f'for _, inst in ipairs(workspace:GetDescendants()) do if inst:GetAttribute("GameCraftObjectId") == {oid_s} then if target then return result({{ok=false,error="duplicate_id"}}) end; target = inst end end',
+        *build_vfx_target_resolver_luau(oid_s),
         'if not target then return result({ok=false, error="target_not_found"}) end',
         "local part = fp(target)",
         'if not part then return result({ok=false, error="no_basepart"}) end',
@@ -923,9 +960,11 @@ def build_attach_vfx_luau(
         '    node:SetAttribute("GameCraftTrigger", tostring(ly.trigger or "always"))',
         '    node:SetAttribute("GameCraftWindSensitive", ly.windSensitive == true)',
         "    node.Parent = att",
-        '    local rec = {layerId=ly.layerId, name=node.Name, type=lt, className=node.ClassName, enabled=node.Enabled, socketName=att.Name, socketPath=att:GetFullName(), bindingId=reqBindingId}',
-        '    if node:IsA("ParticleEmitter") then rec.rate = node.Rate; rec.color = hexOf(node.Color.Keypoints[1].Value); rec.opacity = math.floor((1 - node.Transparency.Keypoints[1].Value)*1000+0.5)/1000; local iv = node:GetAttribute("GameCraftVfxIntensity"); if iv ~= nil then rec.intensity = tonumber(iv) end',
-        '    elseif node:IsA("PointLight") then rec.brightness = node.Brightness; rec.range = node.Range; rec.color = hexOf(node.Color) end',
+        '    local _okNodeId, _nodeId = pcall(function() return node:GetDebugId(32) end)',
+        '    local rec = {layerId=ly.layerId, name=node.Name, type=lt, className=node.ClassName, enabled=node.Enabled, socketName=att.Name, socketPath=att:GetFullName(), bindingId=reqBindingId, instanceId=(_okNodeId and _nodeId or ""), childCount=#node:GetChildren()}',
+        '    if node:IsA("ParticleEmitter") then rec.rate = node.Rate; rec.speed = node.Speed.Max; rec.lifetime = node.Lifetime.Max; rec.size = node.Size.Keypoints[1].Value; rec.color = hexOf(node.Color.Keypoints[1].Value); rec.opacity = math.floor((1 - node.Transparency.Keypoints[1].Value)*1000+0.5)/1000; local iv = node:GetAttribute("GameCraftVfxIntensity"); if iv ~= nil then rec.intensity = tonumber(iv) end',
+        '    elseif node:IsA("PointLight") then rec.brightness = node.Brightness; rec.range = node.Range; rec.color = hexOf(node.Color)',
+        '    elseif node:IsA("Trail") then rec.color = hexOf(node.Color.Keypoints[1].Value) end',
         "    table.insert(mounted, rec)",
         "  end",
         "end",
@@ -1210,8 +1249,25 @@ class AssetWorkbenchManager:
             self._save()
             return _draft_with_preflight(draft)
 
-    def list_drafts(self) -> List[Dict[str, Any]]:
-        return [_draft_with_preflight(d) for d in self._state.get("drafts", {}).values()]
+    def list_drafts(
+        self,
+        *,
+        project_id: str | None = None,
+        include_shared: bool = False,
+    ) -> List[Dict[str, Any]]:
+        all_drafts = [_draft_with_preflight(d) for d in self._state.get("drafts", {}).values()]
+        if project_id is None:
+            return all_drafts
+        req_pid = str(project_id).strip()
+        if not req_pid:
+            return all_drafts
+        filtered: List[Dict[str, Any]] = []
+        for item in all_drafts:
+            item_pid = str(item.get("projectId") or "").strip()
+            is_shared = bool(item.get("shared") or item.get("isShared") or item_pid in ("", "shared"))
+            if item_pid == req_pid or (include_shared and is_shared):
+                filtered.append(item)
+        return filtered
 
     def get_draft(self, draft_id: str) -> Optional[Dict[str, Any]]:
         d = self._state.get("drafts", {}).get(draft_id)

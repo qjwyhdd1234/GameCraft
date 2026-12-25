@@ -25,6 +25,7 @@ from ...engines.asset_vfx_workbench import (
     _validate_finite_vfx_value,
     build_attach_vfx_luau,
     build_remove_vfx_luau,
+    build_vfx_target_resolver_luau,
     validate_studio_target_refs,
 )
 from ...engines.entity_inspector import _validate as _validate_entity_changes, build_inspector_luau
@@ -288,8 +289,7 @@ def build_probe_socket_luau(*, target_object_id: str, socket_name: str, vfx_id: 
     return "\n".join([
         'local HttpService = game:GetService("HttpService")',
         'local function result(v) return "@@GAS_JSON@@" .. HttpService:JSONEncode(v) .. "@@END_GAS_JSON@@" end',
-        "local target = nil",
-        f'for _, inst in ipairs(workspace:GetDescendants()) do if inst:GetAttribute("GameCraftObjectId") == {oid_s} then if target then return result({{ok=false,error="duplicate_id"}}) end; target = inst end end',
+        *build_vfx_target_resolver_luau(oid_s),
         'if not target then return result({ok=false, error="target_not_found"}) end',
         'if target:GetAttribute("GameCraftLocked") then return result({ok=false, error="locked"}) end',
         f"local att = target:FindFirstChild({sk_s}, true)",
@@ -320,8 +320,7 @@ def build_trigger_vfx_luau(
         'local HttpService = game:GetService("HttpService")',
         'local function fp(i) if i:IsA("BasePart") then return i end if i:IsA("Model") then return i.PrimaryPart or i:FindFirstChildWhichIsA("BasePart", true) end end',
         'local function result(v) return "@@GAS_JSON@@" .. HttpService:JSONEncode(v) .. "@@END_GAS_JSON@@" end',
-        "local target = nil",
-        f'for _, inst in ipairs(workspace:GetDescendants()) do if inst:GetAttribute("GameCraftObjectId") == {oid_s} then if target then return result({{ok=false,error="duplicate_id"}}) end; target = inst end end',
+        *build_vfx_target_resolver_luau(oid_s),
         'if not target then return result({ok=false, error="target_not_found"}) end',
         "local part = fp(target)",
         'if not part then return result({ok=false, error="no_basepart"}) end',
@@ -358,21 +357,26 @@ def build_safe_remove_vfx_luau(
     vfx_id: str,
     binding_id: str = "",
     expected_layer_ids: list[str] | None = None,
+    expected_nodes: list[dict[str, Any]] | None = None,
     remove_empty_attachment: bool = False,
 ) -> str:
-    """Remove ONLY nodes owned by this binding_id/vfx_id; never delete user sockets or conflicting replacements."""
+    """Remove ONLY unmodified nodes owned by this binding_id/vfx_id; never delete user edits or sockets."""
     oid_s, sk_s, vid_s = _lua_str(target_object_id), _lua_str(socket_name), _lua_str(vfx_id)
     bid_s = _lua_str(str(binding_id or "").strip())
     exp_layers = [str(x) for x in (expected_layer_ids or [])]
     exp_layers_lua = _lua_str(json.dumps(exp_layers, ensure_ascii=False))
     check_layers_lua = "true" if expected_layer_ids is not None else "false"
+    exp_nodes = [dict(n) for n in (expected_nodes or []) if isinstance(n, dict)]
+    exp_nodes_lua = _lua_str(json.dumps(exp_nodes, ensure_ascii=False))
+    check_nodes_lua = "true" if expected_nodes is not None else "false"
     rm_att_lua = "true" if (remove_empty_attachment and str(binding_id or "").strip()) else "false"
     return "\n".join([
         'local HttpService = game:GetService("HttpService")',
         'local function fp(i) if i:IsA("BasePart") then return i end if i:IsA("Model") then return i.PrimaryPart or i:FindFirstChildWhichIsA("BasePart", true) end end',
+        'local function hexOf(c) return string.format("#%02x%02x%02x", math.floor(c.R*255+0.5), math.floor(c.G*255+0.5), math.floor(c.B*255+0.5)) end',
+        'local function numNear(a, b, eps) return type(a) == "number" and type(b) == "number" and math.abs(a - b) <= (eps or 0.05) end',
         'local function result(v) return "@@GAS_JSON@@" .. HttpService:JSONEncode(v) .. "@@END_GAS_JSON@@" end',
-        "local target = nil",
-        f'for _, inst in ipairs(workspace:GetDescendants()) do if inst:GetAttribute("GameCraftObjectId") == {oid_s} then if target then return result({{ok=false,error="duplicate_id"}}) end; target = inst end end',
+        *build_vfx_target_resolver_luau(oid_s),
         'if not target then return result({ok=false, error="target_not_found"}) end',
         "local part = fp(target)",
         'if not part then return result({ok=false, error="no_basepart"}) end',
@@ -380,6 +384,8 @@ def build_safe_remove_vfx_luau(
         f"local reqBindingId = {bid_s}",
         f"local checkLayers = {check_layers_lua}",
         f"local expectedLayers = HttpService:JSONDecode({exp_layers_lua})",
+        f"local checkNodes = {check_nodes_lua}",
+        f"local expectedNodes = HttpService:JSONDecode({exp_nodes_lua})",
         f"local att = target:FindFirstChild({sk_s}, true)",
         f'if not (att and att:IsA("Attachment")) then att = part:FindFirstChild({sk_s}) end',
         f'if not (att and att:IsA("Attachment")) then return result({{ok=true, removed=0, remainingOwnedNodes=0, preservedOtherChildren=0, removedAttachment=false, hostPreserved=true, targetObjectId={oid_s}, socketName={sk_s}, vfxId={vid_s}, bindingId=reqBindingId}}) end',
@@ -399,20 +405,47 @@ def build_safe_remove_vfx_luau(
         '  end',
         'end',
         'if reqBindingId ~= "" and foreignSameVfx > 0 then',
-        f'  return result({{ok=false, error="binding_conflict_replaced", targetObjectId={oid_s}, socketName={sk_s}, vfxId={vid_s}, bindingId=reqBindingId, foreignCount=foreignSameVfx, hostPreserved=true}})',
+        f'  return result({{ok=false, error="binding_conflict_replaced", status="binding_conflict_replaced", targetObjectId={oid_s}, socketName={sk_s}, vfxId={vid_s}, bindingId=reqBindingId, foreignCount=foreignSameVfx, hostPreserved=true}})',
         'end',
         'if reqBindingId ~= "" and #ownedNodes == 0 then',
-        f'  return result({{ok=false, error="binding_not_found", targetObjectId={oid_s}, socketName={sk_s}, vfxId={vid_s}, bindingId=reqBindingId, hostPreserved=true}})',
+        f'  return result({{ok=false, error="binding_not_found", status="binding_not_found", targetObjectId={oid_s}, socketName={sk_s}, vfxId={vid_s}, bindingId=reqBindingId, hostPreserved=true}})',
         'end',
         'if checkLayers and #ownedNodes > 0 then',
         '  local foundSet = {}',
         '  for _, c in ipairs(ownedNodes) do foundSet[tostring(c:GetAttribute("GameCraftVfxLayerId") or "")] = true end',
         '  if #ownedNodes ~= #expectedLayers then',
-        f'    return result({{ok=false, error="binding_fingerprint_mismatch", targetObjectId={oid_s}, socketName={sk_s}, vfxId={vid_s}, bindingId=reqBindingId, hostPreserved=true}})',
+        f'    return result({{ok=false, error="binding_fingerprint_mismatch", status="manual_edit_conflict", targetObjectId={oid_s}, socketName={sk_s}, vfxId={vid_s}, bindingId=reqBindingId, hostPreserved=true}})',
         '  end',
         '  for _, lid in ipairs(expectedLayers) do',
         '    if not foundSet[tostring(lid)] then',
-        f'      return result({{ok=false, error="binding_fingerprint_mismatch", targetObjectId={oid_s}, socketName={sk_s}, vfxId={vid_s}, bindingId=reqBindingId, hostPreserved=true}})',
+        f'      return result({{ok=false, error="binding_fingerprint_mismatch", status="manual_edit_conflict", targetObjectId={oid_s}, socketName={sk_s}, vfxId={vid_s}, bindingId=reqBindingId, hostPreserved=true}})',
+        '    end',
+        '  end',
+        'end',
+        'if checkNodes and #expectedNodes > 0 then',
+        '  local byLayer = {}',
+        '  for _, c in ipairs(ownedNodes) do byLayer[tostring(c:GetAttribute("GameCraftVfxLayerId") or "")] = c end',
+        '  for _, snap in ipairs(expectedNodes) do',
+        '    local lid = tostring(snap.layerId or "")',
+        '    local c = byLayer[lid]',
+        f'    if not c then return result({{ok=false, error="manual_edit_conflict", status="manual_edit_conflict", reason="missing_layer", layerId=lid, targetObjectId={oid_s}, socketName={sk_s}, vfxId={vid_s}, bindingId=reqBindingId, hostPreserved=true}}) end',
+        '    if snap.instanceId and tostring(snap.instanceId) ~= "" then',
+        '      local okId, curId = pcall(function() return c:GetDebugId(32) end)',
+        f'      if okId and curId ~= "" and curId ~= tostring(snap.instanceId) then return result({{ok=false, error="manual_edit_conflict", status="manual_edit_conflict", reason="instance_replaced", layerId=lid, hostPreserved=true}}) end',
+        '    end',
+        f'    if snap.name ~= nil and tostring(c.Name) ~= tostring(snap.name) then return result({{ok=false, error="manual_edit_conflict", status="manual_edit_conflict", reason="renamed", layerId=lid, expected=snap.name, actual=c.Name, hostPreserved=true}}) end',
+        f'    if snap.className ~= nil and tostring(c.ClassName) ~= tostring(snap.className) then return result({{ok=false, error="manual_edit_conflict", status="manual_edit_conflict", reason="class_changed", layerId=lid, hostPreserved=true}}) end',
+        f'    if snap.childCount ~= nil and #c:GetChildren() ~= tonumber(snap.childCount) then return result({{ok=false, error="manual_edit_conflict", status="manual_edit_conflict", reason="children_modified", layerId=lid, hostPreserved=true}}) end',
+        '    if c:IsA("ParticleEmitter") then',
+        f'      if snap.rate ~= nil and not numNear(c.Rate, tonumber(snap.rate), 0.1) then return result({{ok=false, error="manual_edit_conflict", status="manual_edit_conflict", reason="rate_modified", layerId=lid, hostPreserved=true}}) end',
+        f'      if snap.speed ~= nil and not numNear(c.Speed.Max, tonumber(snap.speed), 0.1) then return result({{ok=false, error="manual_edit_conflict", status="manual_edit_conflict", reason="speed_modified", layerId=lid, hostPreserved=true}}) end',
+        f'      if snap.lifetime ~= nil and not numNear(c.Lifetime.Max, tonumber(snap.lifetime), 0.1) then return result({{ok=false, error="manual_edit_conflict", status="manual_edit_conflict", reason="lifetime_modified", layerId=lid, hostPreserved=true}}) end',
+        f'      if snap.size ~= nil and not numNear(c.Size.Keypoints[1].Value, tonumber(snap.size), 0.05) then return result({{ok=false, error="manual_edit_conflict", status="manual_edit_conflict", reason="size_modified", layerId=lid, hostPreserved=true}}) end',
+        f'      if snap.color ~= nil and string.lower(hexOf(c.Color.Keypoints[1].Value)) ~= string.lower(tostring(snap.color)) then return result({{ok=false, error="manual_edit_conflict", status="manual_edit_conflict", reason="color_modified", layerId=lid, hostPreserved=true}}) end',
+        '    elseif c:IsA("PointLight") then',
+        f'      if snap.brightness ~= nil and not numNear(c.Brightness, tonumber(snap.brightness), 0.1) then return result({{ok=false, error="manual_edit_conflict", status="manual_edit_conflict", reason="brightness_modified", layerId=lid, hostPreserved=true}}) end',
+        f'      if snap.range ~= nil and not numNear(c.Range, tonumber(snap.range), 0.2) then return result({{ok=false, error="manual_edit_conflict", status="manual_edit_conflict", reason="range_modified", layerId=lid, hostPreserved=true}}) end',
+        f'      if snap.color ~= nil and string.lower(hexOf(c.Color)) ~= string.lower(tostring(snap.color)) then return result({{ok=false, error="manual_edit_conflict", status="manual_edit_conflict", reason="color_modified", layerId=lid, hostPreserved=true}}) end',
         '    end',
         '  end',
         'end',
@@ -609,7 +642,21 @@ async def _handle_vfx_attach(agent: Any, args: dict[str, Any], ctx: dict[str, An
         )
 
     token = uid("vfx")
-    layer_ids = [str(m.get("layerId") or "") for m in (parsed.get("mountedLayers") or [])]
+    mounted_list = list(parsed.get("mountedLayers") or [])
+    layer_ids = [str(m.get("layerId") or "") for m in mounted_list]
+    node_snapshots = [
+        {
+            k: m.get(k)
+            for k in (
+                "layerId", "instanceId", "name", "className", "type",
+                "childCount", "rate", "speed", "lifetime", "size",
+                "opacity", "brightness", "range", "color",
+            )
+            if m.get(k) is not None
+        }
+        for m in mounted_list
+        if isinstance(m, dict)
+    ]
     undo_payload = {
         "targetObjectId": target_oid,
         "socketName": socket_name,
@@ -622,6 +669,7 @@ async def _handle_vfx_attach(agent: Any, args: dict[str, Any], ctx: dict[str, An
         "socketPosBefore": parsed.get("socketPosBefore"),
         "socketPosAfter": parsed.get("socketPosAfter"),
         "layerIds": layer_ids,
+        "nodeSnapshots": node_snapshots,
     }
     _save_undo(ctx, token=token, kind="vfx", studio_id=studio_id, payload=undo_payload)
     data = {
@@ -755,6 +803,7 @@ async def _handle_vfx_remove(agent: Any, args: dict[str, Any], ctx: dict[str, An
     record: dict[str, Any] | None = None
     binding_id = ""
     expected_layer_ids: list[str] | None = None
+    expected_nodes: list[dict[str, Any]] | None = None
     if is_undo and not undo_token:
         return _reject("vfx.undo 必须提供 undoToken。", code="missing_undo_token", effect="undo")
     if undo_token:
@@ -769,6 +818,8 @@ async def _handle_vfx_remove(agent: Any, args: dict[str, Any], ctx: dict[str, An
             return _reject("撤销记录缺少独立 bindingId 归属，已保护现场并拒绝删除。", code="missing_binding_id", effect="undo" if is_undo else "delete", target=target_oid)
         if isinstance(record.get("layerIds"), list):
             expected_layer_ids = [str(x) for x in record["layerIds"]]
+        if isinstance(record.get("nodeSnapshots"), list):
+            expected_nodes = [dict(x) for x in record["nodeSnapshots"] if isinstance(x, dict)]
         remove_empty_att = bool(record.get("createdAttachment", False))
     else:
         target_oid = str(args.get("targetObjectId") or "").strip()
@@ -800,13 +851,23 @@ async def _handle_vfx_remove(agent: Any, args: dict[str, Any], ctx: dict[str, An
             vfx_id=vfx_id,
             binding_id=binding_id,
             expected_layer_ids=expected_layer_ids,
+            expected_nodes=expected_nodes,
             remove_empty_attachment=remove_empty_att,
         ),
         studio_id=studio_id,
     )
     parsed = _parse_bridge_dict(raw)
     if not parsed.get("ok"):
-        return _reject(f"移除特效失败：{parsed.get('error') or 'remove_vfx_failed'}", code=str(parsed.get("error") or "remove_vfx_failed"), effect="undo" if is_undo else "delete", target=target_oid, data=parsed)
+        err_code = str(parsed.get("error") or "remove_vfx_failed")
+        err_status = str(parsed.get("status") or ("manual_edit_conflict" if err_code == "manual_edit_conflict" else "rejected"))
+        return _reject(
+            f"移除特效失败：{err_code}",
+            code=err_code,
+            status=err_status,
+            effect="undo" if is_undo else "delete",
+            target=target_oid,
+            data=parsed,
+        )
     if int(parsed.get("remainingOwnedNodes", 0)) != 0 or parsed.get("hostPreserved") is False:
         return _reject("清理回读未通过：仍有残留节点或宿主状态异常。", code="remove_readback_mismatch", effect="undo" if is_undo else "delete", target=target_oid, status="unknown", mutated=True, data=parsed)
     if undo_token:

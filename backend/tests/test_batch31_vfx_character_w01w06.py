@@ -52,16 +52,36 @@ class _MockVfxStudioBridge:
         m = re.search(pattern, code)
         return json.loads(m.group(1)) if m else ""
 
+    def _resolve_target(self, target_ref: str) -> tuple[str | None, dict[str, Any] | None, str]:
+        ref = str(target_ref or "").strip()
+        if ref in self.objects:
+            return ref, self.objects[ref], ""
+        norm_dbg = ref[6:] if ref.startswith("debug:") else ref
+        by_dbg = [
+            (oid, obj) for oid, obj in self.objects.items()
+            if obj.get("debugId") and (obj["debugId"] == norm_dbg or f"debug:{obj['debugId']}" == ref)
+        ]
+        if len(by_dbg) > 1:
+            return None, None, "AMBIGUOUS_TARGET"
+        if len(by_dbg) == 1:
+            return by_dbg[0][0], by_dbg[0][1], ""
+        by_path = [(oid, obj) for oid, obj in self.objects.items() if obj.get("path") == ref]
+        if len(by_path) > 1:
+            return None, None, "AMBIGUOUS_TARGET"
+        if len(by_path) == 1:
+            return by_path[0][0], by_path[0][1], ""
+        return None, None, "target_not_found"
+
     async def execute_luau(self, code: str, studio_id: str | None = None, timeout: float = 20.0) -> str:
         self.calls.append(code)
         # 1. Probe socket
         if "socketExisted=existed" in code:
-            oid = self._extract_lua_var(code, r'GetAttribute\("GameCraftObjectId"\) == ("(?:[^"\\]|\\.)*")')
+            raw_ref = self._extract_lua_var(code, r'local _reqTargetRef = tostring\(("(?:[^"\\]|\\.)*")')
             sk = self._extract_lua_var(code, r"local att = target:FindFirstChild\((\"(?:[^\"\\]|\\.)*\"), true\)")
             vid = self._extract_lua_var(code, r'c:GetAttribute\("GameCraftVfxId"\) == ("(?:[^"\\]|\\.)*")')
-            obj = self.objects.get(oid)
+            oid, obj, err = self._resolve_target(raw_ref)
             if not obj:
-                return _wrap_json({"ok": False, "error": "target_not_found"})
+                return _wrap_json({"ok": False, "error": err})
             if obj["locked"]:
                 return _wrap_json({"ok": False, "error": "locked"})
             children = obj["sockets"].get(sk)
@@ -70,7 +90,7 @@ class _MockVfxStudioBridge:
             other = sum(1 for c in (children or []) if c["vfxId"] != vid)
             return _wrap_json({
                 "ok": True,
-                "targetObjectId": oid,
+                "targetObjectId": raw_ref,
                 "targetPath": obj["path"],
                 "socketName": sk,
                 "socketExisted": existed,
@@ -80,16 +100,16 @@ class _MockVfxStudioBridge:
 
         # 2. Trigger VFX
         if "GameCraftTriggerCount" in code and "emitPerTrigger" in code:
-            oid = self._extract_lua_var(code, r'GetAttribute\("GameCraftObjectId"\) == ("(?:[^"\\]|\\.)*")')
+            raw_ref = self._extract_lua_var(code, r'local _reqTargetRef = tostring\(("(?:[^"\\]|\\.)*")')
             sk = self._extract_lua_var(code, r"local att = target:FindFirstChild\((\"(?:[^\"\\]|\\.)*\"), true\)")
             vid = self._extract_lua_var(code, r'c:GetAttribute\("GameCraftVfxId"\) == ("(?:[^"\\]|\\.)*")')
             m_times = re.search(r"local times = (\d+)", code)
             m_emit = re.search(r"local emitPerTrigger = (\d+)", code)
             times = int(m_times.group(1)) if m_times else 1
             emit_n = int(m_emit.group(1)) if m_emit else 12
-            obj = self.objects.get(oid)
+            oid, obj, err = self._resolve_target(raw_ref)
             if not obj:
-                return _wrap_json({"ok": False, "error": "target_not_found"})
+                return _wrap_json({"ok": False, "error": err})
             if obj["locked"]:
                 return _wrap_json({"ok": False, "error": "locked"})
             children = obj["sockets"].get(sk)
@@ -114,7 +134,7 @@ class _MockVfxStudioBridge:
                 return _wrap_json({"ok": False, "error": "vfx_binding_not_found"})
             return _wrap_json({
                 "ok": True,
-                "targetObjectId": oid,
+                "targetObjectId": raw_ref,
                 "targetPath": obj["path"],
                 "socketName": sk,
                 "socketPath": f"{obj['path']}.{obj['partName']}.{sk}",
@@ -124,19 +144,22 @@ class _MockVfxStudioBridge:
                 "triggeredCount": len(triggered),
             })
 
-        # 3. Safe remove VFX (enforces bindingId ownership, layer fingerprint, and attachment creator ownership)
+        # 3. Safe remove VFX (enforces bindingId ownership, layer fingerprint, manual edit detection, and attachment creator ownership)
         if "remainingOwnedNodes" in code:
-            oid = self._extract_lua_var(code, r'GetAttribute\("GameCraftObjectId"\) == ("(?:[^"\\]|\\.)*")')
+            raw_ref = self._extract_lua_var(code, r'local _reqTargetRef = tostring\(("(?:[^"\\]|\\.)*")')
             sk = self._extract_lua_var(code, r"local att = target:FindFirstChild\((\"(?:[^\"\\]|\\.)*\"), true\)")
             vid = self._extract_lua_var(code, r'c:GetAttribute\("GameCraftVfxId"\) == ("(?:[^"\\]|\\.)*")')
             req_bid = self._extract_lua_var(code, r'local reqBindingId = ("(?:[^"\\]|\\.)*")')
             check_layers = "local checkLayers = true" in code
             m_exp = re.search(r"local expectedLayers = HttpService:JSONDecode\((\"(?:[^\"\\]|\\.)*\")\)", code)
             expected_layers = json.loads(json.loads(m_exp.group(1))) if m_exp else []
+            check_nodes = "local checkNodes = true" in code
+            m_nodes = re.search(r"local expectedNodes = HttpService:JSONDecode\((\"(?:[^\"\\]|\\.)*\")\)", code)
+            expected_nodes = json.loads(json.loads(m_nodes.group(1))) if m_nodes else []
             rm_att = "if true and attOwner == reqBindingId and remainingOwned == 0 and otherChildren == 0 then" in code
-            obj = self.objects.get(oid)
+            oid, obj, err = self._resolve_target(raw_ref)
             if not obj:
-                return _wrap_json({"ok": False, "error": "target_not_found"})
+                return _wrap_json({"ok": False, "error": err})
             if obj["locked"]:
                 return _wrap_json({"ok": False, "error": "locked"})
             children = obj["sockets"].get(sk)
@@ -148,7 +171,7 @@ class _MockVfxStudioBridge:
                     "preservedOtherChildren": 0,
                     "removedAttachment": False,
                     "hostPreserved": True,
-                    "targetObjectId": oid,
+                    "targetObjectId": raw_ref,
                     "socketName": sk,
                     "vfxId": vid,
                     "bindingId": req_bid,
@@ -172,7 +195,8 @@ class _MockVfxStudioBridge:
                 return _wrap_json({
                     "ok": False,
                     "error": "binding_conflict_replaced",
-                    "targetObjectId": oid,
+                    "status": "binding_conflict_replaced",
+                    "targetObjectId": raw_ref,
                     "socketName": sk,
                     "vfxId": vid,
                     "bindingId": req_bid,
@@ -183,7 +207,8 @@ class _MockVfxStudioBridge:
                 return _wrap_json({
                     "ok": False,
                     "error": "binding_not_found",
-                    "targetObjectId": oid,
+                    "status": "binding_not_found",
+                    "targetObjectId": raw_ref,
                     "socketName": sk,
                     "vfxId": vid,
                     "bindingId": req_bid,
@@ -195,12 +220,38 @@ class _MockVfxStudioBridge:
                     return _wrap_json({
                         "ok": False,
                         "error": "binding_fingerprint_mismatch",
-                        "targetObjectId": oid,
+                        "status": "manual_edit_conflict",
+                        "targetObjectId": raw_ref,
                         "socketName": sk,
                         "vfxId": vid,
                         "bindingId": req_bid,
                         "hostPreserved": True,
                     })
+            if check_nodes and expected_nodes:
+                by_layer = {c.get("layerId", ""): c for c in owned}
+                for snap in expected_nodes:
+                    lid = str(snap.get("layerId") or "")
+                    c = by_layer.get(lid)
+                    if not c:
+                        return _wrap_json({"ok": False, "error": "manual_edit_conflict", "status": "manual_edit_conflict", "reason": "missing_layer", "layerId": lid, "hostPreserved": True})
+                    if snap.get("name") is not None and c.get("name") != snap.get("name"):
+                        return _wrap_json({"ok": False, "error": "manual_edit_conflict", "status": "manual_edit_conflict", "reason": "renamed", "layerId": lid, "hostPreserved": True})
+                    if snap.get("className") is not None and c.get("className") != snap.get("className"):
+                        return _wrap_json({"ok": False, "error": "manual_edit_conflict", "status": "manual_edit_conflict", "reason": "class_changed", "layerId": lid, "hostPreserved": True})
+                    if snap.get("childCount") is not None and int(c.get("childCount", 0)) != int(snap.get("childCount", 0)):
+                        return _wrap_json({"ok": False, "error": "manual_edit_conflict", "status": "manual_edit_conflict", "reason": "children_modified", "layerId": lid, "hostPreserved": True})
+                    if c.get("className") == "ParticleEmitter":
+                        for pk, eps in (("rate", 0.1), ("speed", 0.1), ("lifetime", 0.1), ("size", 0.05)):
+                            if snap.get(pk) is not None and c.get(pk) is not None and abs(float(c[pk]) - float(snap[pk])) > eps:
+                                return _wrap_json({"ok": False, "error": "manual_edit_conflict", "status": "manual_edit_conflict", "reason": f"{pk}_modified", "layerId": lid, "hostPreserved": True})
+                        if snap.get("color") is not None and c.get("color") is not None and str(c["color"]).lower() != str(snap["color"]).lower():
+                            return _wrap_json({"ok": False, "error": "manual_edit_conflict", "status": "manual_edit_conflict", "reason": "color_modified", "layerId": lid, "hostPreserved": True})
+                    elif c.get("className") == "PointLight":
+                        for pk, eps in (("brightness", 0.1), ("range", 0.2)):
+                            if snap.get(pk) is not None and c.get(pk) is not None and abs(float(c[pk]) - float(snap[pk])) > eps:
+                                return _wrap_json({"ok": False, "error": "manual_edit_conflict", "status": "manual_edit_conflict", "reason": f"{pk}_modified", "layerId": lid, "hostPreserved": True})
+                        if snap.get("color") is not None and c.get("color") is not None and str(c["color"]).lower() != str(snap["color"]).lower():
+                            return _wrap_json({"ok": False, "error": "manual_edit_conflict", "status": "manual_edit_conflict", "reason": "color_modified", "layerId": lid, "hostPreserved": True})
             removed = len(owned)
             obj["sockets"][sk] = kept
             removed_att = False
@@ -216,7 +267,7 @@ class _MockVfxStudioBridge:
                 "preservedOtherChildren": len(kept),
                 "removedAttachment": removed_att,
                 "hostPreserved": True,
-                "targetObjectId": oid,
+                "targetObjectId": raw_ref,
                 "socketName": sk,
                 "vfxId": vid,
                 "bindingId": req_bid,
@@ -226,16 +277,16 @@ class _MockVfxStudioBridge:
         if "local mounted = {}" in code:
             m_layers = re.search(r"local layers = HttpService:JSONDecode\((\"(?:[^\"\\]|\\.)*\")\)", code)
             layers = json.loads(json.loads(m_layers.group(1))) if m_layers else []
-            oid = self._extract_lua_var(code, r'GetAttribute\("GameCraftObjectId"\) == ("(?:[^"\\]|\\.)*")')
+            raw_ref = self._extract_lua_var(code, r'local _reqTargetRef = tostring\(("(?:[^"\\]|\\.)*")')
             sk = self._extract_lua_var(code, r'att\.Name = ("(?:[^"\\]|\\.)*")')
             vid = self._extract_lua_var(code, r'GameCraftVfxId", ("(?:[^"\\]|\\.)*")')
             req_bid = self._extract_lua_var(code, r'local reqBindingId = ("(?:[^"\\]|\\.)*")')
             allow_replace = "local allowReplace = true" in code
             allow_offset_update = "local allowOffsetUpdate = true" in code
             has_explicit_offset = "local explicitOffset = Vector3.new(" in code
-            obj = self.objects.get(oid)
+            oid, obj, err = self._resolve_target(raw_ref)
             if not obj:
-                return _wrap_json({"ok": False, "error": "target_not_found"})
+                return _wrap_json({"ok": False, "error": err})
             if obj["locked"]:
                 return _wrap_json({"ok": False, "error": "locked"})
             if not hasattr(self, "_socket_owners"):
@@ -245,7 +296,7 @@ class _MockVfxStudioBridge:
                 return _wrap_json({
                     "ok": False,
                     "error": "shared_socket_offset_protected",
-                    "targetObjectId": oid,
+                    "targetObjectId": raw_ref,
                     "socketName": sk,
                 })
             children = obj["sockets"].setdefault(sk, [])
@@ -256,7 +307,7 @@ class _MockVfxStudioBridge:
                 return _wrap_json({
                     "ok": False,
                     "error": "vfx_already_mounted",
-                    "targetObjectId": oid,
+                    "targetObjectId": raw_ref,
                     "socketName": sk,
                     "vfxId": vid,
                     "existingCount": len(existing_same),
@@ -280,8 +331,8 @@ class _MockVfxStudioBridge:
                     "className": cls_name,
                     "enabled": True,
                     "triggerCount": 0,
+                    "childCount": 0,
                 }
-                children.append(node)
                 rec = {
                     "layerId": node["layerId"],
                     "name": node["name"],
@@ -291,17 +342,22 @@ class _MockVfxStudioBridge:
                     "socketName": sk,
                     "socketPath": f"{obj['path']}.{obj['partName']}.{sk}",
                     "bindingId": req_bid,
+                    "childCount": 0,
                 }
                 if cls_name == "ParticleEmitter":
-                    rec["rate"] = float(pr.get("rate", 10))
+                    rec["rate"] = node["rate"] = float(pr.get("rate", 10))
+                    rec["speed"] = node["speed"] = float(pr.get("speed", 1))
+                    rec["lifetime"] = node["lifetime"] = float(pr.get("lifetime", 1))
+                    rec["size"] = node["size"] = float(pr.get("size", 0.3))
                     rec["opacity"] = float(pr.get("opacity", 1))
                     if pr.get("color"):
-                        rec["color"] = str(pr["color"]).lower()
+                        rec["color"] = node["color"] = str(pr["color"]).lower()
                 elif cls_name == "PointLight":
-                    rec["brightness"] = float(pr.get("brightness", pr.get("intensity", 2)))
-                    rec["range"] = float(pr.get("range", 14))
+                    rec["brightness"] = node["brightness"] = float(pr.get("brightness", pr.get("intensity", 2)))
+                    rec["range"] = node["range"] = float(pr.get("range", 14))
                     if pr.get("color"):
-                        rec["color"] = str(pr["color"]).lower()
+                        rec["color"] = node["color"] = str(pr["color"]).lower()
+                children.append(node)
                 mounted.append(rec)
             if self.corrupt_next_attach_readback:
                 self.corrupt_next_attach_readback = False
@@ -309,7 +365,7 @@ class _MockVfxStudioBridge:
                     mounted[0]["rate"] = 999.0
             return _wrap_json({
                 "ok": True,
-                "targetObjectId": oid,
+                "targetObjectId": raw_ref,
                 "socketName": sk,
                 "socketPath": f"{obj['path']}.{obj['partName']}.{sk}",
                 "parentPartName": obj["partName"],
@@ -884,6 +940,102 @@ class TestBatch31VfxEntitiesW01W06(unittest.IsolatedAsyncioTestCase):
         self.assertIn("binding_conflict_replaced", rm_luau)
         self.assertIn("binding_fingerprint_mismatch", rm_luau)
         self.assertIn("attOwner == reqBindingId", rm_luau)
+
+    async def test_p0_03_vfx_undo_protects_manual_rename_param_and_child_edits(self) -> None:
+        bridge = _MockVfxStudioBridge()
+        agent = _FakeAgent(bridge)
+        ctx = self._ctx()
+        args = dict(targetObjectId="prop_lamp", socketName="Socket_Flame", vfxId="vfx_flame_1")
+        r = await vfx_entities.invoke(
+            agent,
+            "vfx.attach",
+            dict(args, layers=[{"layerId": "original", "type": "particle", "enabled": True, "params": {"rate": 12}}]),
+            ctx,
+        )
+        self.assertTrue(r["ok"])
+        sockets = bridge.objects["prop_lamp"]["sockets"]
+        # 1. Manual rename blocks undo
+        sockets["Socket_Flame"][0]["name"] = "ManualEdited"
+        u1 = await vfx_entities.invoke(agent, "vfx.undo", {"undoToken": r["undoToken"]}, ctx)
+        self.assertFalse(u1["ok"])
+        self.assertEqual(u1["status"], "manual_edit_conflict")
+        self.assertEqual(len(sockets["Socket_Flame"]), 1)
+        # Restore name, then trigger twice (legitimate GameCraftTriggerCount change) -> undo MUST still succeed!
+        sockets["Socket_Flame"][0]["name"] = "original"
+        t = await vfx_entities.invoke(agent, "vfx.trigger", dict(args, count=2), ctx)
+        self.assertTrue(t["ok"])
+        # 2. Manual rate change blocks undo
+        sockets["Socket_Flame"][0]["rate"] = 55.0
+        u2 = await vfx_entities.invoke(agent, "vfx.undo", {"undoToken": r["undoToken"]}, ctx)
+        self.assertFalse(u2["ok"])
+        self.assertEqual(u2["status"], "manual_edit_conflict")
+        sockets["Socket_Flame"][0]["rate"] = 12.0
+        # 3. Manual added child blocks undo
+        sockets["Socket_Flame"][0]["childCount"] = 1
+        u3 = await vfx_entities.invoke(agent, "vfx.undo", {"undoToken": r["undoToken"]}, ctx)
+        self.assertFalse(u3["ok"])
+        self.assertEqual(u3["status"], "manual_edit_conflict")
+        sockets["Socket_Flame"][0]["childCount"] = 0
+        # 4. Unmodified (even after triggers) succeeds
+        u4 = await vfx_entities.invoke(agent, "vfx.undo", {"undoToken": r["undoToken"]}, ctx)
+        self.assertTrue(u4["ok"])
+        self.assertNotIn("Socket_Flame", sockets)
+
+    async def test_p1_05_vfx_native_debug_and_full_path_target_resolution(self) -> None:
+        bridge = _MockVfxStudioBridge()
+        bridge.objects["native_1"] = {
+            "path": "Workspace.R31_VfxPedestal",
+            "partName": "PedestalTop",
+            "debugId": "dbg_pedestal_1",
+            "locked": False,
+            "sockets": {"UserPreexistingSocket": []},
+        }
+        bridge.objects["dup_a"] = {"path": "Workspace.SameName", "partName": "P", "debugId": "dbg_a", "locked": False, "sockets": {}}
+        bridge.objects["dup_b"] = {"path": "Workspace.SameName", "partName": "P", "debugId": "dbg_b", "locked": False, "sockets": {}}
+        agent = _FakeAgent(bridge)
+        ctx = self._ctx()
+
+        # Ambiguous full path rejected
+        amb = await vfx_entities.invoke(agent, "vfx.attach", {
+            "targetObjectId": "Workspace.SameName",
+            "socketName": "Socket_A",
+            "vfxId": "vfx_amb",
+            "layers": [{"layerId": "l1", "type": "particle", "enabled": True, "params": {"rate": 10}}],
+        }, ctx)
+        self.assertFalse(amb["ok"])
+        self.assertEqual(amb["code"], "AMBIGUOUS_TARGET")
+
+        # Attach via debug: handle, trigger via full path, undo preserves UserPreexistingSocket
+        att = await vfx_entities.invoke(agent, "vfx.attach", {
+            "targetObjectId": "debug:dbg_pedestal_1",
+            "socketName": "UserPreexistingSocket",
+            "vfxId": "vfx_ped",
+            "layers": [{"layerId": "flame", "type": "particle", "enabled": True, "params": {"rate": 15}}],
+        }, ctx)
+        self.assertTrue(att["ok"], att)
+        trig = await vfx_entities.invoke(agent, "vfx.trigger", {
+            "targetObjectId": "Workspace.R31_VfxPedestal",
+            "socketName": "UserPreexistingSocket",
+            "vfxId": "vfx_ped",
+            "count": 2,
+        }, ctx)
+        self.assertTrue(trig["ok"], trig)
+        self.assertEqual(trig["data"]["triggeredNodes"][0]["afterCount"], 2)
+        und = await vfx_entities.invoke(agent, "vfx.undo", {"undoToken": att["undoToken"]}, ctx)
+        self.assertTrue(und["ok"], und)
+        self.assertFalse(und["data"]["removedAttachment"])
+        self.assertIn("UserPreexistingSocket", bridge.objects["native_1"]["sockets"])
+
+    def test_p1_06_list_drafts_project_filter_and_shared_boundary(self) -> None:
+        from gas.engines.asset_vfx_workbench import AssetWorkbenchManager
+        aw = AssetWorkbenchManager(self.data_dir / "wb")
+        base_part = [{"name": "base", "shape": "block", "pos": [0, 1, 0], "size": [1, 2, 1], "color": "#4488cc"}]
+        d_a = aw.create_asset_draft(name="A", dimensions=[1, 2, 1], parts=base_part, project_id="proj_a")
+        d_b = aw.create_asset_draft(name="B", dimensions=[1, 2, 1], parts=base_part, project_id="proj_b")
+        only_a = aw.list_drafts(project_id="proj_a")
+        self.assertEqual([d["draftId"] for d in only_a], [d_a["draftId"]])
+        self.assertEqual(len(aw.list_drafts()), 2)
+        self.assertNotEqual(d_a["draftId"], d_b["draftId"])
 
 
 if __name__ == "__main__":
