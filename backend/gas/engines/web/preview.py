@@ -406,6 +406,8 @@ def verify_web_preview(
     evidence_dir: str | Path | None = None,
     timeout_seconds: float = 15.0,
     input_key: str = "ArrowRight",
+    hold_ms: int = 260,
+    expect: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Run honest real headless Chromium/Edge verification against a local Web preview URL.
 
@@ -415,6 +417,14 @@ def verify_web_preview(
     - interaction_verified: real input produces non-temporal, non-idle-drifting state progression
     Static canvases and time-only tickers MUST NOT pass interaction verification.
     """
+    if (type(hold_ms) is not int or not 50 <= hold_ms <= 1500 or
+            (expect is not None and not (
+                isinstance(expect, dict) and set(expect) == {"path", "op"}
+                and isinstance(expect["path"], str) and 0 < len(expect["path"]) <= 128
+                and expect["op"] in ("increase", "decrease", "change")
+            ))):
+        return {"ok": False, "code": "INVALID_ARGUMENT", "verifiedLevel": "none",
+                "error": "Expected holdMs 50..1500 and optional {path,op}."}
     browser_bin = _find_chromium_binary()
     if not browser_bin:
         return {
@@ -521,20 +531,29 @@ def verify_web_preview(
         )
         idle_s1 = ((idle_eval.get("result") or {}).get("result") or {}).get("value")
 
-        # Send real keyboard input + pointer input
-        vk = 39 if input_key == "ArrowRight" else (32 if input_key == " " else 0)
-        cdp.call("Input.dispatchKeyEvent", {"type": "keyDown", "key": input_key, "code": input_key, "windowsVirtualKeyCode": vk})
-        cdp.call("Input.dispatchKeyEvent", {"type": "keyUp", "key": input_key, "code": input_key, "windowsVirtualKeyCode": vk})
-        cdp.drain_events(0.3)
-
-        after_eval = cdp.call(
-            "Runtime.evaluate",
-            {
+        # Hold across multiple animation frames. Do not focus/click an arbitrary element.
+        def sample():
+            msg = cdp.call("Runtime.evaluate", {
                 "expression": "typeof window.__GAMECRAFT_WEB_STATE__ === 'function' ? window.__GAMECRAFT_WEB_STATE__() : null",
                 "returnByValue": True,
-            },
-        )
-        after_state = ((after_eval.get("result") or {}).get("result") or {}).get("value")
+            })
+            return msg.get("result", {}).get("result", {}).get("value")
+
+        vk = {"ArrowLeft": 37, "ArrowUp": 38, "ArrowRight": 39, "ArrowDown": 40,
+              " ": 32, "Enter": 13, "Escape": 27}.get(input_key, 0)
+        code = "Space" if input_key == " " else input_key
+        if len(input_key) == 1 and input_key.isascii() and input_key.isalpha():
+            code, vk = "Key" + input_key.upper(), ord(input_key.upper())
+        params = {"key": input_key, "code": code, "windowsVirtualKeyCode": vk}
+        try:
+            down = cdp.call("Input.dispatchKeyEvent", dict(params, type="keyDown"))
+            immediate = sample()
+            cdp.drain_events(hold_ms / 1000.0)
+            held = sample()
+        finally:
+            up = cdp.call("Input.dispatchKeyEvent", dict(params, type="keyUp"))
+        cdp.drain_events(0.15)
+        after_state = sample()
 
         screenshot_path = ""
         if evidence_dir:
@@ -565,7 +584,25 @@ def verify_web_preview(
         errors_clean = len(js_errors) == 0 and len(console_errors) == 0
         canvas_ok = bool(before_val.get("canvasOk"))
         canvas_non_blank = bool(before_val.get("nonBlank"))
-        input_state_changed, changed_keys = _detect_input_driven_delta(idle_s0, idle_s1, after_state)
+        _, possible = _detect_input_driven_delta(idle_s0, idle_s1, held)
+        _, immediate_keys = _detect_input_driven_delta(idle_s0, idle_s1, immediate)
+        end_fields = _flatten_state(after_state)
+        baseline = _flatten_state(idle_s1)
+        held_fields = _flatten_state(held)
+        # Generic probes need a change visible immediately on keydown AND while held.
+        # A late spawn or ambient counter alone cannot pass.
+        changed_keys = sorted(set(possible) & set(immediate_keys))
+        if expect is not None:
+            field, op = expect["path"], expect["op"]
+            before, during = baseline.get(field), held_fields.get(field)
+            numeric = type(before) in (int, float) and type(during) in (int, float)
+            matched = field in possible and field in baseline and field in held_fields and (
+                (op == "change" and field in immediate_keys)
+                or (op == "increase" and numeric and during > before)
+                or (op == "decrease" and numeric and during < before)
+            )
+            changed_keys = [field] if matched else []
+        input_state_changed = bool(changed_keys and end_fields and "error" not in down and "error" not in up)
 
         if not errors_clean:
             verified_level = "none"
@@ -589,6 +626,10 @@ def verify_web_preview(
             "canvasNonBlank": canvas_non_blank,
             "canvasSize": [int(before_val.get("width") or 0), int(before_val.get("height") or 0)],
             "beforeState": idle_s1,
+            "inputKey": input_key,
+            "holdMs": hold_ms,
+            "heldState": held,
+            "expect": expect,
             "afterState": after_state,
             "inputStateChanged": input_state_changed,
             "changedKeys": changed_keys,
@@ -605,7 +646,7 @@ def verify_web_preview(
                         console_errors[0]
                         if console_errors
                         else (
-                            "No non-temporal gameplay state change observed after real input (static canvas or time-only ticker)."
+                            "No qualifying input response. Inspect beforeState/heldState/afterState and supply expect for a specific state field."
                             if (canvas_ok and canvas_non_blank)
                             else "Canvas missing or blank in real browser."
                         )

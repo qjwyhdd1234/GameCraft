@@ -89,24 +89,13 @@ def collect_web_runtime_assets(root: Path) -> dict[str, Any]:
     js_queue: list[Path] = []
     js_seen: set[Path] = set()
 
-    def _record_target(ref_raw: str, base_dir: Path, *, allow_root_fallback: bool = False, js_module: bool = False) -> None:
+    def _record_target(ref_raw: str, base_dir: Path) -> None:
         ref_clean = ref_raw.split("?", 1)[0].split("#", 1)[0].strip()
         if not ref_clean or _EXTERNAL_URL_RE.match(ref_clean):
             return
-        if ref_clean.startswith("/"):
-            cand = (root / ref_clean.lstrip("/")).resolve()
-        else:
-            cand = (base_dir / ref_clean).resolve()
-            if not cand.exists() and allow_root_fallback and base_dir != root:
-                alt_root = (root / ref_clean.lstrip("./")).resolve()
-                if alt_root.exists():
-                    cand = alt_root
-        if js_module and not cand.is_file() and cand.suffix == "":
-            for ext in (".js", ".mjs", ".cjs", ".json", ".ts", ".tsx"):
-                alt = cand.with_suffix(ext)
-                if alt.is_file():
-                    cand = alt
-                    break
+        # A static server neither probes other directories nor infers extensions.
+        base = root if ref_clean.startswith("/") else base_dir
+        cand = (base / ref_clean.lstrip("/")).resolve()
         try:
             rel_ref = cand.relative_to(root).as_posix()
         except ValueError:
@@ -129,9 +118,9 @@ def collect_web_runtime_assets(root: Path) -> dict[str, Any]:
     if entry_file.is_file():
         html_text = entry_file.read_text(encoding="utf-8", errors="replace")
         for ref in _LOCAL_REF_RE.findall(html_text):
-            _record_target(ref, root, allow_root_fallback=True, js_module=False)
+            _record_target(ref, root)
         for ref in _FETCH_REF_RE.findall(html_text):
-            _record_target(ref, root, allow_root_fallback=True, js_module=False)
+            _record_target(ref, root)
 
     # Seed JS scan with all base runtime JS files too
     if root.is_dir():
@@ -155,21 +144,12 @@ def collect_web_runtime_assets(root: Path) -> dict[str, Any]:
         for m in _JS_IMPORT_RE.finditer(code_txt):
             spec = m.group(1) or m.group(2) or m.group(3) or ""
             if spec:
-                _record_target(spec, cur.parent, allow_root_fallback=False, js_module=True)
+                _record_target(spec, cur.parent)
         for ref in _FETCH_REF_RE.findall(code_txt):
-            # Browser fetch('./levels.json') resolves relative to document root (index.html), fallback to cur.parent
-            _record_target(ref, root, allow_root_fallback=False, js_module=False)
-            if ref in missing_refs:
-                alt = (cur.parent / ref.split("?", 1)[0].split("#", 1)[0].strip()).resolve()
-                try:
-                    alt_rel = alt.relative_to(root).as_posix()
-                except ValueError:
-                    alt_rel = ""
-                if alt_rel and alt.is_file():
-                    missing_refs.remove(ref)
-                    explicit_refs.add(alt_rel)
+            # Browser fetch('./levels.json') resolves relative to document root (index.html)
+            _record_target(ref, root)
         for ref in _NEW_URL_RE.findall(code_txt):
-            _record_target(ref, cur.parent, allow_root_fallback=True, js_module=False)
+            _record_target(ref, cur.parent)
 
     files: list[Path] = []
     if root.is_dir():

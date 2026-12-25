@@ -175,7 +175,9 @@ def _compact_result_entry(entry):
     if not isinstance(entry, dict):
         return entry
     out = {}
-    for k in ("tool", "ok", "status", "target", "summary", "errorCode", "evidenceId", "nextCursor", "hasMore", "truncated", "reusedObservation"):
+    for k in ("tool", "ok", "status", "target", "summary", "errorCode", "evidenceId",
+              "path", "version", "startLine", "endLine", "eof", "artifactId", "sourceRevision",
+              "artifactDigest", "verifiedLevel", "changedKeys", "nextCursor", "hasMore", "truncated", "reusedObservation"):
         if k in entry and entry[k] is not None:
             out[k] = entry[k]
     data_obj = entry.get("data")
@@ -185,6 +187,19 @@ def _compact_result_entry(entry):
             for k in ("targetRef", "evidenceId", "nextCursor", "hasMore", "errorCode", "modelId", "draftId", "versionId", "targetAcquisition")
             if k in data_obj and data_obj[k] is not None
         }
+        raw_items = data_obj.get("items")
+        if isinstance(raw_items, list):
+            slim_items = [
+                {
+                    k: it[k]
+                    for k in ("path", "ok", "revision", "startLine", "endLine", "totalLines", "eof", "truncated", "nextCursor", "errorCode")
+                    if k in it and it[k] is not None
+                }
+                for it in raw_items[:4]
+                if isinstance(it, dict)
+            ]
+            if slim_items:
+                slim_data["itemsSummary"] = slim_items
         if slim_data:
             out["data"] = slim_data
     out["compacted"] = True
@@ -304,8 +319,8 @@ def _compact_prompt_payload(base: dict, *, latest_batch_size: int = 0) -> tuple[
                 compact["history"] = trimmed
             continue
         if k == "results" and isinstance(v, list):
-            # Do not discard a small first result before the model sees its own four-way observation.
-            keep = 4 if latest_batch_size == 4 and len(encode(v[-4:])) <= 12000 else 3
+            # Do not discard the first result of a parallel observe batch before the model sees it.
+            keep = 4 if latest_batch_size == 4 and len(encode(v[-4:])) <= 24000 else 3
             keep_full_from = max(0, len(v) - keep)
             compact["results"] = [
                 entry if idx >= keep_full_from else _compact_result_entry(entry)

@@ -28,7 +28,7 @@ SCHEMAS: dict[str, str] = {
     "web.preview": "{action?:'start'|'stop', artifactId?:string} start or stop user-owned loopback preview server for the current Web build",
     "web.status": "{} check current user-owned Web preview server status",
     "web.logs": "{limit?:number} read recent HTTP/preview logs for the current Web project",
-    "web.verify": "{artifactId?:string, inputKey?:string, timeoutSeconds?:number} run isolated real headless browser verification without stopping user preview",
+    "web.verify": "{artifactId?:string, inputKey?:string, holdMs?:50..1500, expect?:{path:string,op:'increase'|'decrease'|'change'}, timeoutSeconds?:number} test one key in an isolated browser. Use a state field path and direction for held movement. Generic input checks do not establish other goals.",
     "web.export": "{artifactId?:string} export a clean self-contained static ZIP from a verified immutable snapshot",
 }
 
@@ -207,8 +207,24 @@ async def invoke(agent: Any, name: str, args: dict[str, Any], ctx: dict[str, Any
                 evidence_dir=root / ".gamecraft" / "evidence",
                 timeout_seconds=float(args.get("timeoutSeconds") or 15.0),
                 input_key=str(args.get("inputKey") or "ArrowRight"),
+                hold_ms=args.get("holdMs", 260),
+                expect=args.get("expect"),
             )
             ev_refs = [ver["screenshotPath"]] if ver.get("screenshotPath") else []
+            if ev_refs and ctx.get("dataDir") and ctx.get("sessionId") and ctx.get("runId"):
+                from .evidence import save_screenshot_evidence
+                def register():
+                    return save_screenshot_evidence(
+                        Path(ctx["dataDir"]), pid, str(ctx["sessionId"]), str(ctx["runId"]),
+                        Path(ev_refs[0]).read_bytes(), source="web.verify", label=artifact_id,
+                    )
+                try:
+                    record = await asyncio.to_thread(register)
+                    ver["evidenceId"] = record["evidenceId"]
+                    ev_refs = [record["evidenceId"]]
+                except (OSError, ValueError):
+                    ver["evidenceRegistrationFailed"] = True
+                    ev_refs = []
             ver["artifactId"] = artifact_id
             ver["artifactDigest"] = artifact_digest
             ver["sourceRevision"] = source_revision

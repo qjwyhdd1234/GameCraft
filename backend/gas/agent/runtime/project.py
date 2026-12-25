@@ -734,6 +734,10 @@ def _read_range(directory, filename, path, args, active, *, json_budget: int | N
     next_cursor: str | None = None
     next_start: int | None = None
     cur_off = start_char_offset
+    # Keep every Web/Mini range response safely under summarize()'s 12k JSON limit (even with long paths / CJK / escapes).
+    # Let the existing versioned line/offset cursor describe any remaining text.
+    if json_budget is None and text_types is _WEB_TEXT:
+        json_budget = max(2000, 9500 - _json_encoded_len(path))
     for line_no in range(start_line, req_end + 1):
         full_line = lines[line_no - 1]
         line_text = full_line[cur_off:] if cur_off else full_line
@@ -908,14 +912,16 @@ def _read_many(stack, root, data, args, active, text_types=_TEXT):
     _require(end_raw is None or (type(end_raw) is int and end_raw >= start_raw), "endLine must be an integer >= startLine")
     _require(type(max_chars_raw) is int and 1 <= max_chars_raw <= 32000, "maxChars must be an integer in 1..32000")
 
-    remaining_json = _MAX_RANGE_JSON_CHARS - 600
+    budget_cap = 9500 if text_types is _WEB_TEXT else (_MAX_RANGE_JSON_CHARS - 600)
+    remaining_json = budget_cap
     items: list[dict[str, Any]] = []
     ok_count = 0
     fail_count = 0
 
     for p in paths:
         _require(active(), "Project context changed")
-        avail_json = remaining_json - 220
+        item_overhead = 260 + _json_encoded_len(p)
+        avail_json = remaining_json - item_overhead
         if avail_json <= 32:
             fail_count += 1
             items.append(
@@ -942,7 +948,7 @@ def _read_many(stack, root, data, args, active, text_types=_TEXT):
             res = _read_range(directory, parts[-1], p, sub_args, active, json_budget=avail_json, text_types=text_types)
             d = res.get("data") if isinstance(res.get("data"), dict) else res
             content_str = str(d.get("content") or "")
-            remaining_json -= _json_encoded_len(content_str) + 220
+            remaining_json -= _json_encoded_len(content_str) + item_overhead
             ok_count += 1
             items.append(
                 {
@@ -984,7 +990,7 @@ def _read_many(stack, root, data, args, active, text_types=_TEXT):
             "verified": False,
             "status": "rejected",
             "summary": f"Failed to read all {len(paths)} files",
-            "data": {"items": items, "succeeded": 0, "failed": fail_count, "budgetChars": _MAX_RANGE_JSON_CHARS},
+            "data": {"items": items, "succeeded": 0, "failed": fail_count, "budgetChars": budget_cap},
         }
     status = "partial" if fail_count > 0 else "ok"
     res = _ok(
@@ -992,7 +998,7 @@ def _read_many(stack, root, data, args, active, text_types=_TEXT):
         items=items,
         succeeded=ok_count,
         failed=fail_count,
-        budgetChars=_MAX_RANGE_JSON_CHARS,
+        budgetChars=budget_cap,
     )
     res["status"] = status
     return res
