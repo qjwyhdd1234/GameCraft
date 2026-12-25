@@ -12,6 +12,9 @@ from ...engines.spatial_studio import (
     _extract_console_lines,
     _parse_console_diagnostics,
     _studio_has_client,
+    is_studio_edit_state,
+    is_studio_playing_state,
+    normalize_studio_state,
 )
 
 SCHEMAS = {
@@ -40,95 +43,9 @@ def _session_store(agent) -> dict[str, dict[str, Any]]:
     return store
 
 
-_STUDIO_MODE_RE = re.compile(r"Current\s+Studio\s+Mode\s*:\s*([A-Za-z]+)", re.IGNORECASE)
-_STUDIO_DMS_RE = re.compile(r"Available\s+DataModels\s*:\s*([^\n\r]+)", re.IGNORECASE)
-
-
-def _normalize_studio_state(state: Any) -> dict[str, Any]:
-    """Normalize both dict and real StudioMCP plain-text get_studio_state() responses."""
-    if isinstance(state, dict):
-        return dict(state)
-    if isinstance(state, str):
-        text = state.strip()
-        if not text:
-            return {}
-        out: dict[str, Any] = {"rawText": text}
-        m_mode = _STUDIO_MODE_RE.search(text)
-        mode = m_mode.group(1).strip() if m_mode else ""
-        if mode:
-            out["mode"] = mode
-        m_dms = _STUDIO_DMS_RE.search(text)
-        dms: list[str] = []
-        if m_dms:
-            dms = [x.strip() for x in m_dms.group(1).split(",") if x.strip()]
-            out["available_datamodel_types"] = dms
-        mode_low = mode.lower()
-        dm_lows = {x.lower() for x in dms}
-        if mode_low in ("play", "playing", "playtest", "run", "running", "client", "server") or bool(
-            dm_lows & {"client", "server"}
-        ):
-            out["isPlaying"] = True
-            out["isEditMode"] = False
-        elif mode_low == "edit" or (dm_lows == {"edit"}):
-            out["isPlaying"] = False
-            out["isEditMode"] = True
-        return out
-    return {}
-
-
-def _is_playing_state(state: Any) -> bool:
-    norm = _normalize_studio_state(state)
-    if not norm:
-        return False
-    if norm.get("isPlaying") is True or norm.get("is_playing") is True or norm.get("isRunning") is True:
-        return True
-    if norm.get("isPlaying") is False and norm.get("isEditMode") is True:
-        return False
-    mode = str(norm.get("mode") or norm.get("state") or norm.get("datamodelType") or "").strip().lower()
-    if mode in ("play", "playing", "playtest", "client", "server", "run", "running"):
-        return True
-    dms = norm.get("available_datamodel_types") or norm.get("datamodel_types") or norm.get("dataModelTypes")
-    if isinstance(dms, list):
-        return any(str(x).strip().lower() in ("client", "server") for x in dms)
-    dm_objs = norm.get("datamodels")
-    if isinstance(dm_objs, list):
-        return any(
-            isinstance(x, dict) and str(x.get("type") or "").strip().lower() in ("client", "server")
-            for x in dm_objs
-        )
-    if norm.get("isPlaying") is False or norm.get("is_playing") is False or norm.get("isEditMode") is True:
-        return False
-    return _studio_has_client(norm)
-
-
-def _is_edit_state(state: Any) -> bool:
-    norm = _normalize_studio_state(state)
-    if not norm or _is_playing_state(norm):
-        return False
-    if norm.get("error") or norm.get("isError") is True or norm.get("ok") is False:
-        return False
-    if norm.get("isEditMode") is True:
-        return True
-    if norm.get("isEditMode") is False:
-        return False
-    mode = str(norm.get("mode") or norm.get("state") or norm.get("datamodelType") or "").strip().lower()
-    if mode == "edit":
-        return True
-    dms = norm.get("available_datamodel_types") or norm.get("datamodel_types") or norm.get("dataModelTypes")
-    if isinstance(dms, list) and dms:
-        lows = {str(x).strip().lower() for x in dms if str(x).strip()}
-        if "edit" in lows and not (lows & {"client", "server"}):
-            return True
-    dm_objs = norm.get("datamodels")
-    if isinstance(dm_objs, list) and dm_objs:
-        lows = {
-            str(x.get("type") or "").strip().lower()
-            for x in dm_objs
-            if isinstance(x, dict) and str(x.get("type") or "").strip()
-        }
-        if "edit" in lows and not (lows & {"client", "server"}):
-            return True
-    return False
+_normalize_studio_state = normalize_studio_state
+_is_playing_state = is_studio_playing_state
+_is_edit_state = is_studio_edit_state
 
 
 def is_playtest_write_locked(agent, studio_id: str) -> tuple[bool, str]:
@@ -352,8 +269,10 @@ async def _safe_read_console(bridge, studio_id: str) -> tuple[bool, list[str], s
     if raw is None:
         return False, [], "Console output returned None"
     if isinstance(raw, dict):
-        if raw.get("isError") is True or raw.get("ok") is False:
+        if raw.get("isError") is True or raw.get("is_error") is True or raw.get("ok") is False:
             return False, [], str(raw.get("error") or raw.get("message") or "Console output returned error")[:240]
+        if raw.get("truncated") is True or raw.get("incomplete") is True or raw.get("partial") is True:
+            return False, [], "Console output incomplete or truncated"
         has_payload = any(
             k in raw and raw[k] is not None
             for k in ("lines", "output", "console", "logs", "entries", "text", "content", "messages")
@@ -821,7 +740,7 @@ async def _do_output(agent, args: dict[str, Any], ctx: dict[str, Any]) -> dict[s
         run_boundary_confirmed = True
     elif not pre_baseline_lines:
         run_boundary_confirmed = True
-    elif not run_buffer_reset and len(run_new_lines) > 0:
+    elif not run_buffer_reset and not sess.get("consoleBufferReset") and len(run_new_lines) > 0:
         run_boundary_confirmed = True
     else:
         run_boundary_confirmed = False

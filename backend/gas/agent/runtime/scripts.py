@@ -33,10 +33,12 @@ SCHEMAS = {
     "script.sync": (
         "{studioPath:string, className?:'Script'|'LocalScript'|'ModuleScript', "
         "localPath?:string, expectedLocalVersion?:string, source?:string, "
+        "oldText?:string, newText?:string, "
         "expectedInstanceHandle?:string, expectedInstanceId?:string, "
         "expectedStudioSourceHash?:string, createIfMissing?:boolean, dryRun?:boolean} "
-        "sync verified Luau script source to Studio with Edit-mode, project-binding, "
-        "identity, class-mismatch, source-conflict, diff-preview, readback, and undo protections"
+        "sync verified Luau script source (or unique oldText->newText patch preserving full file tail, "
+        "Unicode, and CRLF) to Studio with Edit-mode, project-binding, identity, class-mismatch, "
+        "source-conflict, diff-preview, readback, and undo protections"
     ),
     "script.undo": (
         "{undoToken:string} restore a Studio script previously modified by script.sync "
@@ -481,7 +483,7 @@ async def _run_script_luau(agent, ctx: dict[str, Any], payload: dict[str, Any], 
     if hasattr(bridge, "get_studio_state"):
         try:
             state = await bridge.get_studio_state(studio_id=studio_id)
-            if isinstance(state, dict) and _is_playing_state(state):
+            if _is_playing_state(state):
                 return {
                     "ok": False,
                     "code": "STUDIO_NOT_IN_EDIT_MODE",
@@ -778,6 +780,7 @@ async def _do_inspect(agent, args: dict[str, Any], ctx: dict[str, Any]) -> dict[
         "sourceVersion": source_hash,
         "lineCount": len(source.splitlines()) if isinstance(source, str) else 0,
         "byteCount": len(source.encode("utf-8")) if isinstance(source, str) else 0,
+        "sourceLength": len(source) if isinstance(source, str) else 0,
         "truncated": truncated,
         "isEditMode": bool(reply.get("isEditMode", True)),
     }
@@ -823,8 +826,24 @@ async def _do_sync(agent, args: dict[str, Any], ctx: dict[str, Any]) -> dict[str
 
     local_path = str(args.get("localPath") or "").strip()
     expected_local_ver = str(args.get("expectedLocalVersion") or "").strip()
+    has_source_arg = "source" in args and args.get("source") is not None
+    has_patch_arg = ("oldText" in args and args.get("oldText") is not None) or (
+        "newText" in args and args.get("newText") is not None
+    )
     target_source: str | None = None
+    patch_old: str | None = None
+    patch_new: str | None = None
     local_version = ""
+
+    if has_patch_arg and (local_path or has_source_arg):
+        return {
+            "ok": False,
+            "verified": False,
+            "mutated": False,
+            "code": "INVALID_PATCH_ARGS",
+            "summary": "oldText/newText 局部编辑不能与 localPath 或 source 同时使用。",
+            "data": {},
+        }
 
     if local_path:
         root = ctx.get("root")
@@ -857,7 +876,17 @@ async def _do_sync(agent, args: dict[str, Any], ctx: dict[str, Any]) -> dict[str
                 "summary": f"本地脚本文件不存在：{local_path}",
                 "data": {},
             }
-        target_source = fp.read_text(encoding="utf-8")
+        try:
+            target_source = fp.read_text(encoding="utf-8")
+        except UnicodeDecodeError as exc:
+            return {
+                "ok": False,
+                "verified": False,
+                "mutated": False,
+                "code": "INVALID_ENCODING",
+                "summary": f"本地脚本 {local_path} 不是有效的 UTF-8 编码：{exc}",
+                "data": {"localPath": local_path},
+            }
         local_version = _sha256_text(target_source)
         if expected_local_ver and expected_local_ver != local_version:
             return {
@@ -875,6 +904,20 @@ async def _do_sync(agent, args: dict[str, Any], ctx: dict[str, Any]) -> dict[str
                     "actualLocalVersion": local_version,
                 },
             }
+    elif has_patch_arg:
+        raw_old = args.get("oldText")
+        raw_new = args.get("newText")
+        if not isinstance(raw_old, str) or not isinstance(raw_new, str) or not raw_old or raw_old == raw_new:
+            return {
+                "ok": False,
+                "verified": False,
+                "mutated": False,
+                "code": "INVALID_PATCH_ARGS",
+                "summary": "局部编辑要求同时提供非空字符串 oldText 与不同的字符串 newText。",
+                "data": {},
+            }
+        patch_old = raw_old
+        patch_new = raw_new
     elif isinstance(args.get("source"), str):
         target_source = args["source"]
     else:
@@ -883,11 +926,11 @@ async def _do_sync(agent, args: dict[str, Any], ctx: dict[str, Any]) -> dict[str
             "verified": False,
             "mutated": False,
             "code": "MISSING_SOURCE",
-            "summary": "script.sync 需要提供 localPath 或 source。",
+            "summary": "script.sync 需要提供 localPath、source 或 oldText/newText。",
             "data": {},
         }
 
-    target_hash = _sha256_text(target_source)
+    target_hash = _sha256_text(target_source) if target_source is not None else ""
     expected_handle = str(args.get("expectedInstanceHandle") or "").strip()
     expected_id = str(args.get("expectedInstanceId") or "").strip()
     expected_studio_hash = str(args.get("expectedStudioSourceHash") or "").strip()
@@ -999,6 +1042,34 @@ async def _do_sync(agent, args: dict[str, Any], ctx: dict[str, Any]) -> dict[str
         resolved_handle = str(sc.get("instanceHandle") or expected_handle)
         resolved_id = str(sc.get("instanceId") or expected_id)
         resolved_class = actual_class
+        if patch_old is not None and patch_new is not None:
+            first_idx = before_source.find(patch_old)
+            if first_idx < 0:
+                return {
+                    "ok": False,
+                    "verified": False,
+                    "mutated": False,
+                    "code": "PATCH_TARGET_NOT_FOUND",
+                    "target": full_name,
+                    "summary": f"在 Studio 脚本 {full_name} 中未找到指定的 oldText 片段，已拒绝写入。",
+                    "data": {"studioPath": full_name},
+                }
+            last_idx = before_source.rfind(patch_old)
+            if first_idx != last_idx:
+                return {
+                    "ok": False,
+                    "verified": False,
+                    "mutated": False,
+                    "code": "PATCH_TARGET_AMBIGUOUS",
+                    "target": full_name,
+                    "summary": (
+                        f"oldText 在 Studio 脚本 {full_name} 中匹配到多处（非唯一），"
+                        "请补充更多上下文以确保唯一匹配后重试。"
+                    ),
+                    "data": {"studioPath": full_name},
+                }
+            target_source = before_source[:first_idx] + patch_new + before_source[first_idx + len(patch_old) :]
+            target_hash = _sha256_text(target_source)
     else:
         pre_code = str(pre.get("code") or "INSPECT_FAILED")
         if pre_code != "NOT_FOUND":
@@ -1011,6 +1082,16 @@ async def _do_sync(agent, args: dict[str, Any], ctx: dict[str, Any]) -> dict[str
                 "target": studio_path,
                 "summary": f"同步前校验失败（{pre_code}）：{err}",
                 "data": {"studioPath": studio_path, "code": pre_code, "error": err},
+            }
+        if patch_old is not None:
+            return {
+                "ok": False,
+                "verified": False,
+                "mutated": False,
+                "code": "NOT_FOUND",
+                "target": studio_path,
+                "summary": f"Studio 脚本 {studio_path} 不存在，无法执行 oldText/newText 局部编辑。",
+                "data": {"studioPath": studio_path},
             }
         if not create_if_missing:
             return {
@@ -1267,19 +1348,18 @@ async def _do_undo(agent, args: dict[str, Any], ctx: dict[str, Any]) -> dict[str
             "summary": "撤回新建脚本缺少可验证的实例句柄，已拒绝删除。",
             "data": {"studioPath": studio_path},
         }
-    res = await _run_script_luau(
-        agent,
-        ctx,
-        {
-            "op": "undo",
-            "studioPath": studio_path,
-            "expectedHandle": str(record.get("instanceHandle") or ""),
-            "expectedId": str(record.get("instanceId") or ""),
-            "expectedCurrentSource": str(record.get("afterSource") or ""),
-            "restoreSource": str(record.get("beforeSource") or ""),
-            "removeCreated": created,
-        },
-    )
+    undo_payload: dict[str, Any] = {
+        "op": "undo",
+        "studioPath": studio_path,
+        "expectedHandle": str(record.get("instanceHandle") or ""),
+        "expectedId": str(record.get("instanceId") or ""),
+        "expectedCurrentSource": str(record.get("afterSource") or ""),
+        "restoreSource": str(record.get("beforeSource") or ""),
+        "removeCreated": created,
+    }
+    if record.get("sceneIdentity"):
+        undo_payload["identity"] = record["sceneIdentity"]
+    res = await _run_script_luau(agent, ctx, undo_payload)
     if not res.get("ok"):
         code = str(res.get("code") or "UNDO_FAILED")
         err = str(res.get("error") or "脚本撤销失败")

@@ -3075,16 +3075,218 @@ async def isolate_render_studio_model(
     }
 
 
-def _studio_has_client(state: Any) -> bool:
-    """Check flexibly whether StudioMCP get_studio_state reports live Play Client datamodel."""
+_STUDIO_MODE_RE = re.compile(r"Current\s+Studio\s+Mode\s*:\s*([A-Za-z]+)", re.IGNORECASE)
+_STUDIO_DMS_RE = re.compile(r"Available\s+DataModels\s*:\s*([^\n\r]+)", re.IGNORECASE)
+_STUDIO_FOCUSED_DM_RE = re.compile(r"Focused\s+DataModel(?:\s+in\s+the\s+viewport)?\s*:\s*([A-Za-z]+)", re.IGNORECASE)
+_STUDIO_PLAY_MODES = frozenset({"play", "playing", "playtest", "run", "running", "client", "server"})
+
+
+def _extract_datamodel_names(norm: dict[str, Any]) -> tuple[set[str], bool]:
+    """Return (lowercased_datamodel_names, had_explicit_datamodel_field)."""
+    found: set[str] = set()
+    has_field = False
+    for key in ("available_datamodel_types", "datamodel_types", "dataModelTypes"):
+        if key in norm and norm[key] is not None:
+            has_field = True
+            val = norm[key]
+            if isinstance(val, list):
+                for item in val:
+                    s = str(item).strip().lower()
+                    if s:
+                        found.add(s)
+            elif isinstance(val, str):
+                for item in val.split(","):
+                    s = item.strip().lower()
+                    if s:
+                        found.add(s)
+    if "datamodels" in norm and norm["datamodels"] is not None:
+        has_field = True
+        val = norm["datamodels"]
+        if isinstance(val, list):
+            for item in val:
+                if isinstance(item, dict):
+                    s = str(item.get("type") or item.get("name") or "").strip().lower()
+                    if s:
+                        found.add(s)
+                elif isinstance(item, str):
+                    s = item.strip().lower()
+                    if s:
+                        found.add(s)
+    return found, has_field
+
+
+def _studio_state_flags(norm: dict[str, Any]) -> dict[str, Any]:
+    """Inspect a normalized Studio state dict for explicit flags, datamodels, errors, and conflicts."""
+    if not isinstance(norm, dict) or not norm:
+        return {
+            "empty": True,
+            "error": False,
+            "conflict": False,
+            "modes": set(),
+            "dms": set(),
+            "hasDmField": False,
+            "isPlayingTrue": False,
+            "isPlayingFalse": False,
+            "isEditTrue": False,
+            "isEditFalse": False,
+        }
+
+    has_error = bool(
+        norm.get("error")
+        or norm.get("isError") is True
+        or norm.get("is_error") is True
+        or norm.get("ok") is False
+    )
+
+    modes: set[str] = set()
+    for key in ("mode", "state", "datamodelType", "currentMode", "studioMode"):
+        val = norm.get(key)
+        if val is not None:
+            s = str(val).strip().lower()
+            if s:
+                modes.add(s)
+
+    dms, has_dm_field = _extract_datamodel_names(norm)
+
+    is_playing_true = any(norm.get(k) is True for k in ("isPlaying", "is_playing", "isRunning", "is_running"))
+    is_playing_false = any(norm.get(k) is False for k in ("isPlaying", "is_playing", "isRunning", "is_running"))
+    is_edit_true = any(norm.get(k) is True for k in ("isEditMode", "is_edit_mode", "isEdit"))
+    is_edit_false = any(norm.get(k) is False for k in ("isEditMode", "is_edit_mode", "isEdit"))
+
+    has_mode_edit = "edit" in modes
+    has_mode_play = bool(modes & _STUDIO_PLAY_MODES)
+    has_live_dm = bool(dms & {"client", "server"})
+    edit_only_dm = bool(dms) and dms == {"edit"}
+
+    conflict = bool(norm.get("conflict") is True)
+    if is_playing_true and is_playing_false:
+        conflict = True
+    if is_edit_true and is_edit_false:
+        conflict = True
+    if is_playing_true and is_edit_true:
+        conflict = True
+    if has_mode_edit and has_mode_play:
+        conflict = True
+    if has_mode_edit and (is_playing_true or is_edit_false or has_live_dm):
+        conflict = True
+    if has_mode_play and (is_playing_false or is_edit_true or edit_only_dm):
+        conflict = True
+    if (is_edit_true or is_playing_false) and has_live_dm:
+        conflict = True
+    if edit_only_dm and is_playing_true:
+        conflict = True
+
+    return {
+        "empty": False,
+        "error": has_error,
+        "conflict": conflict,
+        "modes": modes,
+        "dms": dms,
+        "hasDmField": has_dm_field,
+        "isPlayingTrue": is_playing_true,
+        "isPlayingFalse": is_playing_false,
+        "isEditTrue": is_edit_true,
+        "isEditFalse": is_edit_false,
+    }
+
+
+def normalize_studio_state(state: Any) -> dict[str, Any]:
+    """Normalize both dict and real StudioMCP plain-text get_studio_state() responses."""
     if isinstance(state, dict):
-        dms = state.get("available_datamodel_types") or state.get("datamodel_types") or state.get("dataModelTypes") or []
-        if isinstance(dms, list) and any(str(x).lower() == "client" for x in dms):
-            return True
-        if state.get("is_playing") or state.get("isPlaying") or str(state.get("state") or "").lower() in ("playing", "running"):
-            return True
-    txt = json.dumps(state, ensure_ascii=False).lower() if state is not None else ""
-    return '"client"' in txt or "playing" in txt
+        return dict(state)
+    if isinstance(state, str):
+        text = state.strip()
+        if not text:
+            return {}
+        if text.startswith("{") and text.endswith("}"):
+            try:
+                parsed = json.loads(text)
+                if isinstance(parsed, dict):
+                    return parsed
+            except (ValueError, TypeError):
+                pass
+        out: dict[str, Any] = {"rawText": text}
+        m_mode = _STUDIO_MODE_RE.search(text)
+        mode = m_mode.group(1).strip() if m_mode else ""
+        if mode:
+            out["mode"] = mode
+        m_dms = _STUDIO_DMS_RE.search(text)
+        dms: list[str] = []
+        if m_dms:
+            dms = [x.strip() for x in m_dms.group(1).split(",") if x.strip()]
+            out["available_datamodel_types"] = dms
+        m_focus = _STUDIO_FOCUSED_DM_RE.search(text)
+        if m_focus:
+            out["focusedDataModel"] = m_focus.group(1).strip()
+        mode_low = mode.lower()
+        dm_lows = {x.lower() for x in dms}
+        has_mode_play = mode_low in _STUDIO_PLAY_MODES
+        has_mode_edit = mode_low == "edit"
+        has_live_dm = bool(dm_lows & {"client", "server"})
+        edit_only_dm = dm_lows == {"edit"}
+        if (has_mode_edit and has_live_dm) or (has_mode_play and edit_only_dm):
+            out["conflict"] = True
+        elif has_mode_play or has_live_dm:
+            out["isPlaying"] = True
+            out["isEditMode"] = False
+        elif has_mode_edit or edit_only_dm:
+            out["isPlaying"] = False
+            out["isEditMode"] = True
+        return out
+    return {}
+
+
+def is_studio_playing_state(state: Any) -> bool:
+    """Return True only for unambiguous, error-free Play/Run states (text or dict)."""
+    norm = normalize_studio_state(state)
+    flags = _studio_state_flags(norm)
+    if flags["empty"] or flags["error"] or flags["conflict"]:
+        return False
+    if flags["isPlayingFalse"] or flags["isEditTrue"] or "edit" in flags["modes"]:
+        return False
+    if flags["modes"] and not (flags["modes"] <= _STUDIO_PLAY_MODES):
+        return False
+    if flags["isPlayingTrue"]:
+        return True
+    if flags["modes"] & _STUDIO_PLAY_MODES:
+        return True
+    if flags["dms"] & {"client", "server"}:
+        return True
+    return False
+
+
+def is_studio_edit_state(state: Any) -> bool:
+    """Return True only for unambiguous, error-free Edit states (text or dict)."""
+    norm = normalize_studio_state(state)
+    flags = _studio_state_flags(norm)
+    if flags["empty"] or flags["error"] or flags["conflict"]:
+        return False
+    if flags["isPlayingTrue"] or flags["isEditFalse"] or (flags["modes"] & _STUDIO_PLAY_MODES):
+        return False
+    if flags["modes"] and flags["modes"] != {"edit"}:
+        return False
+    if flags["dms"] & {"client", "server"}:
+        return False
+    if flags["isEditTrue"]:
+        return True
+    if "edit" in flags["modes"]:
+        return True
+    if flags["dms"] and "edit" in flags["dms"]:
+        return True
+    return False
+
+
+def _studio_has_client(state: Any) -> bool:
+    """Return True only when Studio state unambiguously reports an active Client datamodel."""
+    norm = normalize_studio_state(state)
+    flags = _studio_state_flags(norm)
+    if flags["empty"] or flags["error"] or flags["conflict"]:
+        return False
+    if flags["isPlayingFalse"] or flags["isEditTrue"] or "edit" in flags["modes"]:
+        return False
+    if flags["modes"] and not (flags["modes"] <= _STUDIO_PLAY_MODES):
+        return False
+    return "client" in flags["dms"]
 
 
 def _extract_console_lines(raw_console: Any) -> list[str]:
@@ -3420,27 +3622,41 @@ async def verify_studio_gameplay(
     try:
         st = await bridge.get_studio_state(studio_id=studio_id)
         if not _studio_has_client(st):
-            try:
-                pre_console = await bridge.get_console_output(studio_id=studio_id)
-                before_console_lines = _extract_console_lines(pre_console)
-                probe_results["preExistingConsoleLines"] = len(before_console_lines)
-            except Exception:
-                before_console_lines = []
-            start_res = await bridge.start_stop_play(True, studio_id=studio_id)
-            probe_results["startPlay"] = start_res
-            started_here = True
-            ready = False
-            for _ in range(24):
-                await asyncio.sleep(0.5)
-                st2 = await bridge.get_studio_state(studio_id=studio_id)
-                if _studio_has_client(st2):
-                    ready = True
-                    break
-            probe_results["clientReady"] = ready
-            if ready:
-                await asyncio.sleep(0.8)
+            if is_studio_playing_state(st):
+                ready = False
+                for _ in range(6):
+                    await asyncio.sleep(0.5)
+                    st2 = await bridge.get_studio_state(studio_id=studio_id)
+                    if _studio_has_client(st2):
+                        ready = True
+                        break
+                probe_results["clientReady"] = ready
+                if not ready:
+                    probe_results["clientError"] = "Studio 已处于运行态但未检测到 Client DataModel（可能是仅 Server 模式或启动中），未强行重启用户会话"
             else:
-                probe_results["clientError"] = "Playtest 未能在 12s 内进入 Client/Server 运行态（Studio 可能处于编辑态弹窗、未聚焦或云端同步中）"
+                try:
+                    pre_console = await bridge.get_console_output(studio_id=studio_id)
+                    before_console_lines = _extract_console_lines(pre_console)
+                    probe_results["preExistingConsoleLines"] = len(before_console_lines)
+                    probe_results["baselineAvailable"] = True
+                except Exception:
+                    before_console_lines = []
+                    probe_results["baselineAvailable"] = False
+                start_res = await bridge.start_stop_play(True, studio_id=studio_id)
+                probe_results["startPlay"] = start_res
+                started_here = True
+                ready = False
+                for _ in range(24):
+                    await asyncio.sleep(0.5)
+                    st2 = await bridge.get_studio_state(studio_id=studio_id)
+                    if _studio_has_client(st2):
+                        ready = True
+                        break
+                probe_results["clientReady"] = ready
+                if ready:
+                    await asyncio.sleep(0.8)
+                else:
+                    probe_results["clientError"] = "Playtest 未能在 12s 内进入 Client/Server 运行态（Studio 可能处于编辑态弹窗、未聚焦或云端同步中）"
         else:
             probe_results["clientReady"] = True
 
@@ -3489,8 +3705,39 @@ async def verify_studio_gameplay(
                     await asyncio.sleep(0.22)
 
         raw_console = await bridge.get_console_output(studio_id=studio_id)
-        after_lines = _extract_console_lines(raw_console)
-        delta_lines = _diff_console_lines(before_console_lines, after_lines)
+        console_ok = True
+        console_err = ""
+        if raw_console is None:
+            console_ok = False
+            console_err = "Console output returned None"
+        elif isinstance(raw_console, dict):
+            if (
+                raw_console.get("isError") is True
+                or raw_console.get("is_error") is True
+                or raw_console.get("ok") is False
+            ):
+                console_ok = False
+                console_err = str(
+                    raw_console.get("error") or raw_console.get("message") or "Console output returned error"
+                )[:240]
+            elif (
+                raw_console.get("truncated") is True
+                or raw_console.get("incomplete") is True
+                or raw_console.get("partial") is True
+            ):
+                console_ok = False
+                console_err = "Console output incomplete or truncated"
+            elif raw_console.get("error") and not any(
+                k in raw_console and raw_console[k] is not None
+                for k in ("lines", "output", "logs", "messages")
+            ):
+                console_ok = False
+                console_err = str(raw_console.get("error"))[:240]
+        probe_results["outputAvailable"] = console_ok
+        if console_err:
+            probe_results["consoleError"] = console_err
+        after_lines = _extract_console_lines(raw_console) if console_ok else []
+        delta_lines = _diff_console_lines(before_console_lines, after_lines) if console_ok else []
         errors, warnings, tail = _parse_console_diagnostics(delta_lines)
         probe_results["newConsoleLines"] = len(delta_lines)
     finally:
@@ -3503,7 +3750,11 @@ async def verify_studio_gameplay(
             except Exception:
                 pass
 
-    passed = len(errors) == 0 and bool(probe_results.get("clientReady", True))
+    passed = (
+        len(errors) == 0
+        and bool(probe_results.get("clientReady", True))
+        and bool(probe_results.get("outputAvailable", True))
+    )
     sheet_id = f"snapplaystrip_{uuid.uuid4().hex[:10]}"
     anim_id = f"snapplayanim_{uuid.uuid4().hex[:10]}"
     sheet_path = snap_dir / f"{sheet_id}.png"
