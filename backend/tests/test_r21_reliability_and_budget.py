@@ -146,6 +146,10 @@ class TestR21ReliabilityAndBudget(unittest.TestCase):
                 json.dumps({"gitSha": "aaaa111", "gitDirty": False, "buildTime": "2026-12-24T00:00:00Z"}),
                 encoding="utf-8",
             )
+            (tmp / "version.json").write_text(
+                json.dumps({"version": app_mod.__version__}),
+                encoding="utf-8",
+            )
             orig_stat = os.stat
             cur_fake = {"stat": SimpleNamespace(st_ino=1001, st_size=50000)}
 
@@ -158,6 +162,7 @@ class TestR21ReliabilityAndBudget(unittest.TestCase):
                 patch.object(sys, "_MEIPASS", str(tmp), create=True),
                 patch("gas.app.os.stat", side_effect=_selective_stat),
                 patch("gas.app.bundle_root", return_value=tmp),
+                patch("gas.app.plistlib.load", return_value={"CFBundleShortVersionString": app_mod.__version__}),
             ):
                 app = app_mod.create_app()
                 client = TestClient(app)

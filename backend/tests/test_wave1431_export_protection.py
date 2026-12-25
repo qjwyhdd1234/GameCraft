@@ -232,14 +232,20 @@ class TestWave1431ExportProtection(unittest.IsolatedAsyncioTestCase):
             self.assertIn(str(published_zip), exp_resp["state"]["recentExports"])
 
             opened_targets: list[str] = []
-            with patch("gas.app.subprocess.Popen", side_effect=lambda cmd, **_kw: opened_targets.append(cmd[-1])):
+            with (
+                patch("gas.app.subprocess.Popen", side_effect=lambda cmd, **_kw: opened_targets.append(cmd[-1])),
+                patch("gas.app.os.startfile", side_effect=lambda target: opened_targets.append(str(target)), create=True),
+            ):
                 open_resp = client.post("/api/web/export/open-dir", json={"projectId": pid}).json()
             self.assertTrue(open_resp["ok"])
             self.assertEqual(Path(open_resp["path"]).resolve(), published_dir.resolve())
             self.assertEqual(Path(opened_targets[-1]).resolve(), published_dir.resolve())
 
             # Path traversal attempt in open-dir body MUST be ignored (stays within exports_dir).
-            with patch("gas.app.subprocess.Popen", side_effect=lambda cmd, **_kw: opened_targets.append(cmd[-1])):
+            with (
+                patch("gas.app.subprocess.Popen", side_effect=lambda cmd, **_kw: opened_targets.append(cmd[-1])),
+                patch("gas.app.os.startfile", side_effect=lambda target: opened_targets.append(str(target)), create=True),
+            ):
                 esc_resp = client.post(
                     "/api/web/export/open-dir",
                     json={"projectId": pid, "exportZipPath": str(root / "index.html")},

@@ -123,7 +123,7 @@ class Wave14Milestone2WMATests(unittest.TestCase):
         # Undo EARLIER op (tok1) while keeping LATER op (tok2)
         u1 = asyncio.run(rt_project.invoke(None, "project.undo", {"undoToken": tok1}, {**ctx, "callId": "call_u1"}))
         self.assertTrue(u1["ok"], u1)
-        self.assertEqual((self.proj_dir / "index.html").read_text(encoding="utf-8"), orig_html)
+        self.assertEqual((self.proj_dir / "index.html").read_bytes().decode("utf-8"), orig_html)
         self.assertIn("// EDIT2_MARKER", (self.proj_dir / "src" / "game.js").read_text(encoding="utf-8"))
 
         # Re-executing tok1 must fail (no double undo)
