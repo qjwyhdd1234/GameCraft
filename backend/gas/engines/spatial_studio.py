@@ -3312,31 +3312,35 @@ def _extract_console_lines(raw_console: Any) -> list[str]:
     return [ln.strip() for ln in str(raw_console or "").splitlines() if ln.strip()]
 
 
-def _diff_console_lines(before: list[str], after: list[str]) -> list[str]:
-    """Return only console lines newly emitted after the pre-playtest baseline."""
+def _diff_console_lines_with_meta(before: list[str], after: list[str]) -> tuple[list[str], bool]:
+    """Diff Studio Output lines while detecting Output buffer clears on Playtest start.
+
+    Returns ``(delta_lines, buffer_reset)``.
+    Real Roblox Studio clears/replaces the Output console buffer when starting a new Playtest.
+    When that happens, ``current`` either shrinks below ``baseline`` or diverges completely
+    from ``baseline``. Treating ``current`` as a fresh post-reset buffer avoids cancelling
+    identical repeated runtime errors via multiset subtraction.
+    """
     if not before:
-        return list(after)
+        return list(after), False
     if not after:
-        return []
-    n_b = len(before)
-    if len(after) >= n_b and after[:n_b] == before:
-        return after[n_b:]
-    # Rolling ring-buffer overlap: find longest suffix of `before` matching prefix of `after`
-    max_ov = min(n_b, len(after))
-    for k in range(max_ov, 0, -1):
-        if before[n_b - k :] == after[:k]:
-            return after[k:]
-    # Fallback multiset subtraction preserving chronological order
-    counts: dict[str, int] = {}
-    for ln in before:
-        counts[ln] = counts.get(ln, 0) + 1
-    delta: list[str] = []
-    for ln in after:
-        c = counts.get(ln, 0)
-        if c > 0:
-            counts[ln] = c - 1
-        else:
-            delta.append(ln)
+        return [], True
+    if len(after) >= len(before) and after[: len(before)] == before:
+        return list(after[len(before) :]), False
+    # Rolling log buffer (fixed-size ring buffer) where a suffix of baseline matches prefix of current.
+    if len(after) >= len(before):
+        min_overlap = min(2, len(before))
+        max_k = min(len(before) - 1, len(after))
+        for k in range(max_k, min_overlap - 1, -1):
+            if before[-k:] == after[:k]:
+                return list(after[k:]), False
+    # Buffer shrank or diverged completely -> Studio cleared/reset Output on Play start.
+    return list(after), True
+
+
+def _diff_console_lines(before: list[str], after: list[str]) -> list[str]:
+    """Return console lines newly emitted after the pre-playtest baseline (never hides reset repeats)."""
+    delta, _ = _diff_console_lines_with_meta(before, after)
     return delta
 
 
@@ -3619,6 +3623,9 @@ async def verify_studio_gameplay(
     frames: list[tuple[str, Path]] = []
 
     before_console_lines: list[str] = []
+    console_buffer_reset = False
+    run_boundary_confirmed = False
+    verification_complete = False
     try:
         st = await bridge.get_studio_state(studio_id=studio_id)
         if not _studio_has_client(st):
@@ -3737,8 +3744,38 @@ async def verify_studio_gameplay(
         if console_err:
             probe_results["consoleError"] = console_err
         after_lines = _extract_console_lines(raw_console) if console_ok else []
-        delta_lines = _diff_console_lines(before_console_lines, after_lines) if console_ok else []
+        if not console_ok:
+            delta_lines: list[str] = []
+            console_buffer_reset = False
+            run_boundary_confirmed = False
+        elif not started_here:
+            delta_lines = [ln for ln in after_lines if "__GC_PLAY_START_" not in ln]
+            console_buffer_reset = False
+            run_boundary_confirmed = True
+        else:
+            delta_lines, console_buffer_reset = _diff_console_lines_with_meta(before_console_lines, after_lines)
+            baseline_available = bool(probe_results.get("baselineAvailable", False))
+            if not baseline_available:
+                run_boundary_confirmed = False
+            elif not before_console_lines:
+                run_boundary_confirmed = True
+            elif not console_buffer_reset and len(delta_lines) > 0:
+                run_boundary_confirmed = True
+            else:
+                # Output cleared/reset or identical lines with no growth and no start marker:
+                # cannot distinguish old vs repeated error -> preserve candidate errors and fail closed.
+                run_boundary_confirmed = False
+                if not delta_lines and after_lines:
+                    delta_lines = list(after_lines)
+
+        baseline_available_final = bool(probe_results.get("baselineAvailable", True)) if started_here else True
+        verification_complete = console_ok and baseline_available_final and run_boundary_confirmed
+        probe_results["consoleBufferReset"] = console_buffer_reset
+        probe_results["runBoundaryConfirmed"] = run_boundary_confirmed
+        probe_results["verificationComplete"] = verification_complete
         errors, warnings, tail = _parse_console_diagnostics(delta_lines)
+        if not tail and after_lines and console_ok:
+            tail = after_lines[-35:]
         probe_results["newConsoleLines"] = len(delta_lines)
     finally:
         if started_here and stop_after:
@@ -3754,6 +3791,7 @@ async def verify_studio_gameplay(
         len(errors) == 0
         and bool(probe_results.get("clientReady", True))
         and bool(probe_results.get("outputAvailable", True))
+        and verification_complete
     )
     sheet_id = f"snapplaystrip_{uuid.uuid4().hex[:10]}"
     anim_id = f"snapplayanim_{uuid.uuid4().hex[:10]}"
@@ -3789,6 +3827,7 @@ async def verify_studio_gameplay(
     return {
         "ok": True,
         "passed": passed,
+        "verificationComplete": verification_complete,
         "testGoal": test_goal,
         "errors": errors,
         "warnings": warnings,

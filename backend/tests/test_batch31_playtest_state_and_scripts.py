@@ -479,9 +479,11 @@ class Batch31PlaytestEdgeCaseTests(unittest.IsolatedAsyncioTestCase):
                 {"mode": "Play", "available_datamodel_types": ["Edit", "Server"]},
                 "- Current Studio Mode: Play\n- Available DataModels: Edit, Server, Client",
             ]
-            b_slow.console_lines = ["Booted ok"]
+            b_slow.console_lines = []
+            b_slow.on_play_start = lambda bridge: bridge.console_lines.append("Booted ok")
             res_slow = await verify_studio_gameplay(b_slow, "p_slow", self.tmp_path, capture_motion=False)
             self.assertTrue(res_slow["passed"])
+            self.assertTrue(res_slow["verificationComplete"])
             self.assertTrue(res_slow["probeResults"]["clientReady"])
             self.assertEqual(b_slow.play_calls, [True, False])
 
@@ -613,6 +615,69 @@ class Batch31PlaytestEdgeCaseTests(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(out["verified"])
                 self.assertEqual(out["code"], "OUTPUT_UNAVAILABLE")
                 self.assertFalse(out["data"]["verificationComplete"])
+
+    async def test_d201_verify_gameplay_reset_repeat_fresh_and_positive_marker(self) -> None:
+        snaps = self.tmp_path / "snaps_d201"
+        err = "ServerScriptService.Main:2: attempt to index nil with 'Value'"
+        with patch("gas.engines.spatial_studio.SNAPSHOTS_DIR", snaps), patch(
+            "gas.engines.spatial_studio.asyncio.sleep", return_value=None
+        ):
+            # 1. Reset with identical repeated error -> fails, keeps error & verificationComplete=False
+            b_rep = _StudioSimBridge()
+            b_rep.console_lines = [err]
+            b_rep.on_play_start = lambda bridge: setattr(bridge, "console_lines", [err])
+            r_rep = await verify_studio_gameplay(b_rep, "p_d201_rep", self.tmp_path, capture_motion=False)
+            self.assertFalse(r_rep["passed"])
+            self.assertFalse(r_rep["verificationComplete"])
+            self.assertFalse(r_rep["probeResults"]["runBoundaryConfirmed"])
+            self.assertEqual(r_rep["errors"], [err])
+            self.assertIn(err, r_rep["consoleTail"])
+
+            # 2. Reset with truncated/diverged buffer + identical repeated error -> fails closed, keeps error
+            b_div = _StudioSimBridge()
+            b_div.console_lines = ["old noise line", err]
+            b_div.on_play_start = lambda bridge: setattr(bridge, "console_lines", [err])
+            r_div = await verify_studio_gameplay(b_div, "p_d201_div", self.tmp_path, capture_motion=False)
+            self.assertFalse(r_div["passed"])
+            self.assertFalse(r_div["verificationComplete"])
+            self.assertTrue(r_div["probeResults"]["consoleBufferReset"])
+            self.assertFalse(r_div["probeResults"]["runBoundaryConfirmed"])
+            self.assertEqual(r_div["errors"], [err])
+
+            # 3. Fresh error after play start -> fails with captured error
+            b_fresh = _StudioSimBridge()
+            b_fresh.console_lines = []
+            b_fresh.on_play_start = lambda bridge: setattr(bridge, "console_lines", [err])
+            r_fresh = await verify_studio_gameplay(b_fresh, "p_d201_fresh", self.tmp_path, capture_motion=False)
+            self.assertFalse(r_fresh["passed"])
+            self.assertEqual(r_fresh["errors"], [err])
+
+            # 4. Clean run appending positive signal after pre-existing baseline -> passed=True, verificationComplete=True
+            b_pos = _StudioSimBridge()
+            b_pos.console_lines = ["old edit error: ignore pre-existing"]
+            b_pos.on_play_start = lambda bridge: bridge.console_lines.append("POSITIVE_SIGNAL_OK_123")
+            r_pos = await verify_studio_gameplay(b_pos, "p_d201_pos", self.tmp_path, capture_motion=False)
+            self.assertTrue(r_pos["passed"])
+            self.assertTrue(r_pos["verificationComplete"])
+            self.assertTrue(r_pos["probeResults"]["runBoundaryConfirmed"])
+            self.assertEqual(r_pos["errors"], [])
+            self.assertEqual(r_pos["probeResults"]["newConsoleLines"], 1)
+            self.assertIn("POSITIVE_SIGNAL_OK_123", r_pos["consoleTail"])
+
+            # 5. playtest.output also reports verificationComplete=False when confirmed marker vanishes on reset
+            b_pt = _StudioSimBridge()
+            b_pt.console_lines = [err]
+            b_pt.on_play_start = lambda bridge: setattr(bridge, "console_lines", [err])
+            ag_pt = SimpleNamespace(studio_bridge=b_pt)
+            ctx_pt = dict(self.ctx, studioId=b_pt.studio_id)
+            st = await playtest.invoke(ag_pt, "playtest.control", {"action": "start", "timeoutSec": 1.0}, ctx_pt)
+            self.assertTrue(st["ok"])
+            out_pt = await playtest.invoke(ag_pt, "playtest.output", {}, ctx_pt)
+            self.assertTrue(out_pt["ok"])
+            self.assertFalse(out_pt["verified"])
+            self.assertFalse(out_pt["data"]["verificationComplete"])
+            self.assertTrue(out_pt["data"]["consoleBufferReset"])
+            self.assertIn(err, out_pt["data"]["newErrors"])
 
 
 class Batch31ScriptSafetyTests(unittest.IsolatedAsyncioTestCase):

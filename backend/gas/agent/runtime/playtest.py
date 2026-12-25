@@ -9,6 +9,7 @@ import uuid
 from typing import Any
 
 from ...engines.spatial_studio import (
+    _diff_console_lines_with_meta,
     _extract_console_lines,
     _parse_console_diagnostics,
     _studio_has_client,
@@ -233,30 +234,7 @@ def _extract_stack_traces(lines: list[str]) -> list[list[str]]:
     return traces[:15]
 
 
-def _diff_playtest_lines(baseline: list[str], current: list[str]) -> tuple[list[str], bool]:
-    """Diff Studio Output lines while detecting Output buffer clears on Playtest start.
-
-    Returns ``(delta_lines, buffer_reset)``.
-    Real Roblox Studio clears/replaces the Output console buffer when starting a new Playtest.
-    When that happens, ``current`` either shrinks below ``baseline`` or no longer continues
-    from ``baseline``; treating ``current`` as a fresh post-reset buffer ensures real runtime
-    errors that repeat across consecutive runs are never cancelled out by multiset subtraction.
-    """
-    if not baseline:
-        return list(current), False
-    if not current:
-        return [], True
-    if len(current) >= len(baseline) and current[: len(baseline)] == baseline:
-        return list(current[len(baseline) :]), False
-    # Rolling log buffer (fixed-size ring buffer) where a suffix of baseline matches prefix of current.
-    if len(current) >= len(baseline):
-        min_overlap = min(2, len(baseline))
-        max_k = min(len(baseline) - 1, len(current))
-        for k in range(max_k, min_overlap - 1, -1):
-            if baseline[-k:] == current[:k]:
-                return list(current[k:]), False
-    # Buffer shrank or diverged completely -> Studio cleared/reset Output on Play start.
-    return list(current), True
+_diff_playtest_lines = _diff_console_lines_with_meta
 
 
 async def _safe_read_console(bridge, studio_id: str) -> tuple[bool, list[str], str]:
@@ -736,8 +714,11 @@ async def _do_output(agent, args: dict[str, Any], ctx: dict[str, Any]) -> dict[s
     marker_confirmed = bool(sess.get("markerConfirmed", bool(start_marker)))
     if not baseline_available:
         run_boundary_confirmed = False
-    elif marker_confirmed:
+    elif marker_confirmed and not (run_buffer_reset or sess.get("consoleBufferReset", False)):
         run_boundary_confirmed = True
+    elif marker_confirmed:
+        # Start marker vanished after Play start (Output reset) -> keep raw candidate lines, mark unconfirmed.
+        run_boundary_confirmed = False
     elif not pre_baseline_lines:
         run_boundary_confirmed = True
     elif not run_buffer_reset and not sess.get("consoleBufferReset") and len(run_new_lines) > 0:
