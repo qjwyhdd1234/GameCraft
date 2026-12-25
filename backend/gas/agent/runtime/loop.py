@@ -180,6 +180,26 @@ def _compact_result_entry(entry):
               "artifactDigest", "verifiedLevel", "changedKeys", "nextCursor", "hasMore", "truncated", "reusedObservation"):
         if k in entry and entry[k] is not None:
             out[k] = entry[k]
+    if entry.get("tool") == "web.verify":
+        # Keep input identity and the requested numeric observation only.
+        # This is a receipt, not an independent pass or visual review.
+        key = entry.get("inputKey")
+        if isinstance(key, str) and 0 < len(key) <= 64:
+            out["inputKey"] = key
+        hold = entry.get("holdMs")
+        if type(hold) is int and 50 <= hold <= 1500:
+            out["holdMs"] = hold
+        expected = entry.get("expect")
+        if isinstance(expected, dict):
+            path, op = expected.get("path"), expected.get("op")
+            if isinstance(path, str) and 0 < len(path) <= 128 and op in ("increase", "decrease", "change"):
+                from ...engines.web.preview import _flatten_state
+                out["expect"] = {"path": path, "op": op}
+                for phase in ("beforeState", "heldState", "afterState"):
+                    # Keep a single, path-keyed scalar from the same comparison used by the probe.
+                    value = _flatten_state(entry.get(phase)).get(path)
+                    if type(value) in (int, float, bool):
+                        out[phase] = {path: value}
     data_obj = entry.get("data")
     # Successful project.read_many returns items at the top level. Failure
     # envelopes and some earlier callers put them under data.

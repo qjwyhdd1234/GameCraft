@@ -220,6 +220,15 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Capture clean Windows source identity
+        shell: pwsh
+        run: |
+          $staging = Join-Path $env:RUNNER_TEMP ("gc-identity-" + [guid]::NewGuid())
+          $info = Join-Path $staging 'build_info.json'
+          python .github/scripts/write_win_build_info.py $info --expected-sha $env:GITHUB_SHA
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "GC_BUILD_META=$info" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
       - name: Set up Node.js 22
         uses: actions/setup-node@v4
         with:
@@ -267,6 +276,8 @@ jobs:
         shell: pwsh
         run: |
           $ver = python -c 'import json; print(json.load(open("version.json", encoding="utf-8"))["version"])'
+          git diff --quiet HEAD --
+          if ($LASTEXITCODE -ne 0) { throw "Tracked sources changed before packaging" }
           $argsList = @(
             "-m", "PyInstaller",
             "--noconfirm",
@@ -280,6 +291,7 @@ jobs:
             "--add-data", "knowledge;knowledge",
             "--add-data", "assets;assets",
             "--add-data", "version.json;.",
+            "--add-data", "$env:GC_BUILD_META;.",
             "--add-data", "evolution/agent_runtime_policy.json;evolution",
             "--add-data", "models/mobilesam;models/mobilesam",
             "--collect-all", "onnxruntime",
@@ -334,6 +346,13 @@ jobs:
           $argsList += "gamecraft_entry.py"
           & python @argsList
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $metaPath = "dist/GameCraft/_internal/build_info.json"
+          if (-not (Test-Path -LiteralPath $metaPath -PathType Leaf)) { throw "Missing frozen metadata" }
+          $info = Get-Content -Raw -LiteralPath $metaPath | ConvertFrom-Json
+          if ($info.buildSha -cne $env:GITHUB_SHA -or $info.buildDirty -isnot [bool] -or $info.buildDirty -or $info.version -ne $ver) {
+            throw "Invalid frozen build identity"
+          }
 
           $zipPath = "dist/GameCraft-$ver-win64.zip"
           if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
