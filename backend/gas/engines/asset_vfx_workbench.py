@@ -1367,12 +1367,14 @@ class AssetWorkbenchManager:
         if project_id is None:
             return all_drafts
         req_pid = str(project_id).strip()
-        if not req_pid:
-            return all_drafts
         filtered: List[Dict[str, Any]] = []
         for item in all_drafts:
             item_pid = str(item.get("projectId") or "").strip()
             is_shared = bool(item.get("shared") or item.get("isShared") or item_pid == "shared")
+            if not req_pid:
+                if include_shared and is_shared:
+                    filtered.append(item)
+                continue
             if item_pid == req_pid or (include_shared and is_shared):
                 filtered.append(item)
         return filtered
@@ -1384,15 +1386,25 @@ class AssetWorkbenchManager:
         *,
         allow_shared_read: bool = False,
     ) -> tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
-        """Verify draft ownership against the trusted host active project."""
+        """Verify draft ownership against the trusted host active project (fail-closed when active project is missing)."""
         draft = self.get_draft(draft_id)
         if draft is None:
             return None, None
         req_pid = str(active_project_id or "").strip()
-        if not req_pid:
-            return draft, None
         item_pid = str(draft.get("projectId") or "").strip()
         is_shared = bool(draft.get("shared") or draft.get("isShared") or item_pid == "shared")
+        if not req_pid:
+            if allow_shared_read and is_shared:
+                return draft, None
+            return None, {
+                "ok": False,
+                "error": "missing_active_project",
+                "status": "missing_active_project",
+                "draftId": draft_id,
+                "draftProjectId": item_pid,
+                "activeProjectId": "",
+                "detail": "当前未激活工程，禁止读取或修改其他工程的私有草稿。",
+            }
         if item_pid == req_pid or (allow_shared_read and is_shared):
             return draft, None
         return None, {

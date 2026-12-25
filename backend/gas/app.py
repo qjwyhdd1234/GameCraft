@@ -5761,9 +5761,21 @@ def create_app(
             return ""
 
     def _guard_workbench_draft(draft_id: str, *, allow_shared_read: bool = False) -> JSONResponse | None:
-        active_pid = _active_workbench_project_id()
-        if not active_pid or not str(draft_id or "").strip():
+        if not str(draft_id or "").strip():
             return None
+        active_pid = _active_workbench_project_id()
+        if not active_pid and not allow_shared_read:
+            return JSONResponse(
+                status_code=403,
+                content={
+                    "ok": False,
+                    "error": "missing_active_project",
+                    "status": "missing_active_project",
+                    "draftId": draft_id,
+                    "activeProjectId": "",
+                    "detail": "当前未激活工程，禁止修改工作台草稿。",
+                },
+            )
         _draft, err = asset_workbench.check_draft_project_access(
             draft_id, active_pid, allow_shared_read=allow_shared_read
         )
@@ -5776,12 +5788,36 @@ def create_app(
         project_id: str | None = None,
         include_shared: bool = False,
     ):
-        effective_pid = str(project_id or "").strip() or _active_workbench_project_id() or None
+        active_pid = _active_workbench_project_id()
+        req_pid = str(project_id or "").strip()
+        if not active_pid:
+            return {
+                "ok": True,
+                "projectId": "",
+                "activeProjectMissing": True,
+                "drafts": asset_workbench.list_drafts(
+                    project_id="",
+                    include_shared=include_shared,
+                ),
+            }
+        if req_pid and req_pid != active_pid:
+            return JSONResponse(
+                status_code=403,
+                content={
+                    "ok": False,
+                    "error": "wrong_project",
+                    "status": "wrong_project",
+                    "activeProjectId": active_pid,
+                    "requestedProjectId": req_pid,
+                    "drafts": [],
+                    "detail": "请求工程与当前激活工程不一致，请刷新工作台状态。",
+                },
+            )
         return {
             "ok": True,
-            "projectId": effective_pid or "",
+            "projectId": active_pid,
             "drafts": asset_workbench.list_drafts(
-                project_id=effective_pid,
+                project_id=active_pid,
                 include_shared=include_shared,
             ),
         }

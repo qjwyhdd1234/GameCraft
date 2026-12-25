@@ -3442,32 +3442,70 @@ async def _map_engine_apply_atmosphere_preset(
                 base[k] = v
     pid = str(project_id or "").strip()
     self._state = self._load()
-    prev_atmo = json.loads(json.dumps(self._state["activeAtmosphere"])) if isinstance(self._state.get("activeAtmosphere"), dict) else None
-    after_snapshot = json.loads(json.dumps(base))
+    prior_active = json.loads(json.dumps(self._state["activeAtmosphere"])) if isinstance(self._state.get("activeAtmosphere"), dict) else None
+    prev_atmo = prior_active
+    after_snapshot: dict[str, Any] | None = json.loads(json.dumps(base))
     luau = build_apply_atmosphere_luau(base)
     studio_applied = False
+    pre_snapshot_valid = prev_atmo is not None
+    post_snapshot_valid = True
+    missing_pre_fields: list[str] = []
+    missing_post_fields: list[str] = []
     sid = ""
     if bridge is not None:
         sid, _err = await self._require_studio(bridge, "")
         if sid:
-            # Capture live Lighting snapshot before writing when supported by bridge.
+            # Fail-closed live snapshot capture: NEVER backfill missing Studio fields from old state or preset defaults.
+            prev_atmo = None
+            pre_snapshot_valid = False
+            after_snapshot = None
+            post_snapshot_valid = False
             try:
                 live_pre = await bridge.execute_luau(build_read_atmosphere_luau(), studio_id=sid, timeout=8.0)
                 if isinstance(live_pre, dict) and live_pre.get("ok") is True and isinstance(live_pre.get("atmosphere"), dict):
-                    merged_pre = dict(prev_atmo) if isinstance(prev_atmo, dict) else {}
-                    merged_pre.update(live_pre["atmosphere"])
-                    prev_atmo = merged_pre
-            except Exception:
-                pass
+                    valid_pre, miss_pre = _validate_atmosphere_snapshot(
+                        live_pre["atmosphere"],
+                        required_keys=_ATMOSPHERE_REQUIRED_KEYS,
+                    )
+                    if valid_pre:
+                        prev_atmo = dict(live_pre["atmosphere"])
+                        if "id" not in prev_atmo and isinstance(prior_active, dict) and prior_active.get("id"):
+                            prev_atmo["id"] = prior_active["id"]
+                        pre_snapshot_valid = True
+                    else:
+                        missing_pre_fields = list(miss_pre)
+                else:
+                    missing_pre_fields = ["readback_not_ok"]
+            except Exception as exc:
+                missing_pre_fields = [f"readback_error:{type(exc).__name__}"]
             res = await bridge.execute_luau(luau, studio_id=sid, timeout=12.0)
             studio_applied = bool(isinstance(res, dict) and res.get("ok") is True)
             if studio_applied:
                 try:
                     live_post = await bridge.execute_luau(build_read_atmosphere_luau(), studio_id=sid, timeout=8.0)
                     if isinstance(live_post, dict) and live_post.get("ok") is True and isinstance(live_post.get("atmosphere"), dict):
-                        after_snapshot = dict(live_post["atmosphere"])
-                except Exception:
-                    pass
+                        valid_post, miss_post = _validate_atmosphere_snapshot(
+                            live_post["atmosphere"],
+                            required_keys=_ATMOSPHERE_REQUIRED_KEYS,
+                        )
+                        if valid_post:
+                            after_snapshot = dict(live_post["atmosphere"])
+                            if "id" not in after_snapshot:
+                                after_snapshot["id"] = str(base.get("id") or preset_id)
+                            post_snapshot_valid = True
+                        else:
+                            missing_post_fields = list(miss_post)
+                    else:
+                        missing_post_fields = ["readback_not_ok"]
+                except Exception as exc:
+                    missing_post_fields = [f"readback_error:{type(exc).__name__}"]
+    snapshot_verified = bool(pre_snapshot_valid and post_snapshot_valid)
+    op_status = (
+        ("committed" if snapshot_verified else "unverified")
+        if studio_applied
+        else "planned_offline"
+    )
+    reversible = bool(snapshot_verified and isinstance(prev_atmo, dict)) if studio_applied else (prev_atmo is not None)
     op_rec = {
         "opId": f"atmo_{uuid.uuid4().hex[:8]}",
         "projectId": pid,
@@ -3477,12 +3515,17 @@ async def _map_engine_apply_atmosphere_preset(
         "afterAtmosphere": after_snapshot,
         "studioApplied": studio_applied,
         "studioId": sid if studio_applied else "",
-        "status": "committed" if studio_applied else "planned_offline",
-        "reversible": prev_atmo is not None,
+        "status": op_status,
+        "reversible": reversible,
+        "snapshotVerified": snapshot_verified,
+        "preSnapshotValid": pre_snapshot_valid,
+        "postSnapshotValid": post_snapshot_valid,
+        "missingPreFields": missing_pre_fields,
+        "missingPostFields": missing_post_fields,
         "undoDomain": "atmosphere",
         "createdAt": int(time.time()),
     }
-    self._state["activeAtmosphere"] = base
+    self._state["activeAtmosphere"] = after_snapshot if isinstance(after_snapshot, dict) else base
     self._state.setdefault("atmosphereHistory", []).append(op_rec)
     self._save()
     return {
@@ -3491,6 +3534,10 @@ async def _map_engine_apply_atmosphere_preset(
         "opId": op_rec["opId"],
         "projectId": pid,
         "studioId": op_rec["studioId"],
+        "status": op_status,
+        "snapshotVerified": snapshot_verified,
+        "missingPreFields": missing_pre_fields,
+        "missingPostFields": missing_post_fields,
         "atmosphere": base,
         "previousAtmosphere": prev_atmo,
         "reversible": op_rec["reversible"],
@@ -3576,14 +3623,43 @@ async def _map_engine_undo_atmosphere(
         }
 
     prev = target.get("previousAtmosphere")
+    if target.get("studioApplied") and (
+        target.get("status") == "unverified"
+        or target.get("snapshotVerified") is False
+        or target.get("preSnapshotValid") is False
+        or target.get("postSnapshotValid") is False
+    ):
+        return {
+            "ok": False,
+            "undoDomain": "atmosphere",
+            "opId": target["opId"],
+            "status": "unverified",
+            "studioApplied": False,
+            "missingPreFields": list(target.get("missingPreFields") or []),
+            "missingPostFields": list(target.get("missingPostFields") or []),
+            "error": "光照应用前后快照不完整或未经实机核验，已禁止自动撤销以保护人工修改。",
+        }
     if not isinstance(prev, dict):
         return {
             "ok": False,
             "undoDomain": "atmosphere",
             "opId": target["opId"],
+            "status": "unverified",
             "studioApplied": False,
             "error": "缺少切换前的光照/氛围快照，无法独立恢复。",
         }
+    if target.get("studioApplied"):
+        valid_prev, missing_prev = _validate_atmosphere_snapshot(prev, required_keys=_ATMOSPHERE_REQUIRED_KEYS)
+        if not valid_prev:
+            return {
+                "ok": False,
+                "undoDomain": "atmosphere",
+                "opId": target["opId"],
+                "status": "unverified",
+                "studioApplied": False,
+                "missingFields": missing_prev,
+                "error": f"切换前光照快照字段不完整（{', '.join(missing_prev)}），禁止用默认值补齐或覆盖实机。",
+            }
     luau = build_apply_atmosphere_luau(prev)
     studio_applied = False
     if target.get("studioApplied"):
@@ -3598,8 +3674,8 @@ async def _map_engine_undo_atmosphere(
         sid, err = await self._require_studio(bridge, target_sid)
         if not sid:
             return {"ok": False, "undoDomain": "atmosphere", "opId": target["opId"], "studioApplied": False, "error": err}
-        # Mandatory live conflict check: fail closed (unverified, 0 writes) if Lighting readback fails or is incomplete.
-        expected_after = target.get("afterAtmosphere") if isinstance(target.get("afterAtmosphere"), dict) else target.get("atmosphere")
+        # Mandatory live conflict check: fail closed (unverified, 0 writes) if expected or live Lighting snapshot is incomplete.
+        expected_after = target.get("afterAtmosphere")
         if not isinstance(expected_after, dict):
             return {
                 "ok": False,
@@ -3607,9 +3683,23 @@ async def _map_engine_undo_atmosphere(
                 "opId": target["opId"],
                 "status": "unverified",
                 "studioApplied": False,
-                "error": "缺少生效后的光照期望快照，无法校验是否被人工修改，已停止撤销。",
+                "error": "缺少生效后的实机光照快照，无法校验是否被人工修改，已停止撤销。",
             }
-        required_keys = [k for k in _ATMOSPHERE_REQUIRED_KEYS if k in expected_after] or list(_ATMOSPHERE_REQUIRED_KEYS)
+        valid_expected, missing_expected = _validate_atmosphere_snapshot(
+            expected_after,
+            required_keys=_ATMOSPHERE_REQUIRED_KEYS,
+        )
+        if not valid_expected:
+            return {
+                "ok": False,
+                "undoDomain": "atmosphere",
+                "opId": target["opId"],
+                "status": "unverified",
+                "studioApplied": False,
+                "missingFields": missing_expected,
+                "error": f"生效后光照快照字段不完整（{', '.join(missing_expected)}），已停止撤销以保护人工调整。",
+            }
+        required_keys = list(_ATMOSPHERE_REQUIRED_KEYS)
         try:
             live_res = await bridge.execute_luau(build_read_atmosphere_luau(), studio_id=sid, timeout=8.0)
         except Exception as exc:

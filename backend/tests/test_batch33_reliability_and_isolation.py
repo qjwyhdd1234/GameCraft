@@ -442,6 +442,74 @@ class TestBatch33ReliabilityAndIsolation(unittest.TestCase):
                 self.assertTrue(r_ok["probeResults"]["serverProbePassed"])
                 self.assertTrue(r_ok["probeResults"]["requestedProbesPassed"])
 
+    def test_batch331_lighting_snapshot_integrity_and_empty_active_project_isolation(self) -> None:
+        # 1. Partial pre-apply / post-apply lighting snapshot must fail closed on undo with 0 writes
+        with tempfile.TemporaryDirectory() as td:
+            engine = MapEditorEngine(Path(td))
+            initial = {
+                "hasAtmosphere": True,
+                "clockTime": 14.0,
+                "brightness": 6.5,
+                "ambient": [110, 125, 145],
+                "outdoorAmbient": [135, 150, 170],
+                "exposureCompensation": 0.0,
+                "globalShadows": True,
+                "fogDensity": 0.1,
+                "fogColor": [196, 218, 240],
+            }
+            bridge = _FakeLightingBridge(initial)
+            bridge.read_mode = "partial"
+            op = asyncio.run(engine.apply_atmosphere_preset(bridge, "rainy_night", project_id="proj_a"))
+            self.assertEqual(op["status"], "unverified")
+            self.assertFalse(op["reversible"])
+            before_writes = bridge.write_count
+            bridge.read_mode = "ok"
+            undo = asyncio.run(engine.undo_atmosphere_op(bridge, op["opId"], project_id="proj_a"))
+            self.assertFalse(undo["ok"])
+            self.assertEqual(undo["status"], "unverified")
+            self.assertEqual(bridge.write_count, before_writes)
+
+        # 2. Missing activeProjectId must block private draft listing & overlay mutation
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            data_dir = root / "data"
+            data_dir.mkdir(parents=True, exist_ok=True)
+            cfg = ConfigStore(data_dir / "config.json")
+            db = StudioDB(data_dir / "gas.db")
+            fake_bridge = _FakeMapPlaceBridge()
+            with (
+                patch("gas.config.APP_DATA_DIR", data_dir),
+                patch.object(app_mod, "StudioBridge", return_value=fake_bridge),
+                patch.object(app_mod, "APP_DATA_DIR", data_dir, create=True),
+            ):
+                app = app_mod.create_app(config_store=cfg, db=db, frontend_dist=root / "no_dist")
+                client = TestClient(app)
+                aw = workbench_service(AssetWorkbenchManager, data_dir)
+                other = aw.create_asset_draft(
+                    name="foreign",
+                    dimensions=[2, 2, 2],
+                    parts=[{"name": "base", "shape": "block", "pos": [0, 1, 0], "size": [2, 2, 2], "color": "#4488CC"}],
+                    project_id="proj_other",
+                )
+                did = other["draftId"]
+                cfg.update({"activeProjectId": "proj_active"})
+                # Stale project_id query param must be rejected (403)
+                r_stale = client.get("/api/workbench/assets", params={"project_id": "proj_other"})
+                self.assertEqual(r_stale.status_code, 403)
+                self.assertEqual(r_stale.json().get("drafts"), [])
+                # Empty activeProjectId must hide private drafts and block overlay write
+                cfg.update({"activeProjectId": ""})
+                r_empty = client.get("/api/workbench/assets")
+                self.assertEqual(r_empty.status_code, 200)
+                self.assertEqual(r_empty.json().get("drafts"), [])
+                r_ov = client.put(
+                    f"/api/workbench/assets/{did}/manual-overlay",
+                    json={"overlay": {"overrides": {"base": {"color": "#16A34A"}}}},
+                )
+                self.assertEqual(r_ov.status_code, 403)
+                self.assertEqual(aw.get_draft(did)["parts"][0]["color"], "#4488CC")
+                client.close()
+
 
 if __name__ == "__main__":
     unittest.main()
