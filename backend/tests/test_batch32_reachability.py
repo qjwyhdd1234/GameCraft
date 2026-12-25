@@ -192,11 +192,13 @@ class TestBatch32Reachability(unittest.TestCase):
                 self.assertTrue(t_aw_cap["ok"])
                 self.assertFalse(t_aw_cap["cloudAssets"]["available"])
 
+                active_pid = str(client.get("/api/workbench/assets").json().get("projectId") or "")
                 aw = workbench_service(AssetWorkbenchManager, data_dir)
                 draft = aw.create_asset_draft(
                     name="Lantern",
                     dimensions=[1, 2, 1],
                     parts=[{"name": "Body", "shape": "block", "pos": [0, 1, 0], "size": [1, 2, 1], "color": "#aabbcc"}],
+                    project_id=active_pid or None,
                 )
                 did = draft["draftId"]
                 v1 = aw.save_version(did, label="v1", parts=[{"name": "Body", "shape": "block", "pos": [0, 1, 0], "size": [1, 2, 1], "color": "#112233"}])
