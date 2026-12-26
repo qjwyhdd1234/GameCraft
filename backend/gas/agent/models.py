@@ -1761,6 +1761,9 @@ async def run_local_cli_turn(
         message = "CLI 无法启动，请检查程序路径和执行权限。" if isinstance(exc, OSError) and not isinstance(exc, FileNotFoundError) else str(exc)
         result.update(ok=False, error=message, text=message)
 
+    # These host-local perf_counter anchors are consumed only by the turn
+    # recorder. They do not go in cli_attempts, the journal or model prompts.
+    timing = [(t_turn_0, result.pop("_stream_started_at", None))]
     first_summary = _summarize_cli_attempt(result, 1)
     if editor_only and provider == "cli_codex" and result.get("planner_tool_attempted") is True:
         prev_outer_calls = int(result.get("outer_cli_calls") or 0)
@@ -1769,6 +1772,7 @@ async def run_local_cli_turn(
         if rem_timeout >= 15 and project_root.is_dir() and not any(project_root.iterdir()):
             retry_attempt = _new_attempt()
             retry_prompt = prompt + _CODEX_PLANNER_RETRY_NOTICE
+            retry_start = time.perf_counter()
             try:
                 retry_attempt.update(await _execute_cli(
                     provider, retry_prompt, project_root, engine_cfg, model, effort, mode, attached_images,
@@ -1782,6 +1786,8 @@ async def run_local_cli_turn(
             retry_attempt["planner_tool_retry_from_event"] = first_event
             if retry_attempt.get("ok") and not retry_attempt.get("planner_tool_attempted") and not retry_attempt.get("tool_events"):
                 retry_attempt["planner_tool_attempted"] = False
+            timing.append((retry_start, retry_attempt.pop("_stream_started_at", None)))
+            retry_attempt["_cli_timing"] = timing
             retry_summary = _summarize_cli_attempt(retry_attempt, 2)
             retry_attempt["cli_attempts"] = [first_summary, retry_summary]
             retry_attempt["usage_visible"] = bool(retry_attempt.get("usage"))
@@ -1790,6 +1796,7 @@ async def run_local_cli_turn(
                 float(result.get("duration_sec") or 0.0) + float(retry_attempt.get("duration_sec") or 0.0), 3
             )
             return retry_attempt
+    result["_cli_timing"] = timing
     result["cli_attempts"] = [first_summary]
     result["usage_visible"] = bool(result.get("usage"))
     result["reported_model_present"] = bool(result.get("reported_model"))
@@ -1947,6 +1954,7 @@ async def _execute_cli(
                 pass
 
     t0 = time.perf_counter()
+    attempt["_stream_started_at"] = t0
     process_spawn_sec = round(spawn_elapsed, 4)
     first_transport_sec: float | None = None
     cli_first_input_sec: float | None = None

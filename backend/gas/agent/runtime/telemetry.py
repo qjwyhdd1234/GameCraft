@@ -19,6 +19,7 @@ _SAFE_EVENT_NAMES: frozenset[str] = frozenset(
         "decisionParsed",
         "firstToolResult",
         "previewServerReady",
+        "isolatedRenderVerified",
         "frameVisible",
         "interactionObserved",
         "goalVerified",
@@ -380,6 +381,10 @@ class TurnTelemetry:
 
         def _first_float(attr: str) -> float | None:
             for p in self.provider_spans:
+                # A discarded reply never reached the planner. Its duration
+                # still contributes to total wait and remains on its span.
+                if attr == "ttft_ms" and not p.ok:
+                    continue
                 v = getattr(p, attr)
                 if v is not None:
                     return round(float(v), 2)

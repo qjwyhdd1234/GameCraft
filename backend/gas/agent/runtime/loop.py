@@ -622,6 +622,18 @@ def _extract_provider_usage_fields(usage_raw: dict, source: str) -> dict[str, in
             "cached_tokens": _first(usage_raw.get("cachedContentTokenCount")),
             "invisible_tokens": _first(usage_raw.get("thoughtsTokenCount")),
         }
+    if source == "cli_agy" and "input_tokens" in usage_raw:
+        # AGY reports uncached input separately. Match normalize_usage;
+        # never add cache reads to Codex input, which already includes them.
+        uncached = _first(usage_raw.get("input_tokens"))
+        read = _first(usage_raw.get("cache_read_tokens"))
+        write = _first(usage_raw.get("cache_write_tokens"), usage_raw.get("cache_creation_input_tokens"))
+        return {
+            "prompt_tokens": None if uncached is None else uncached + (read or 0) + (write or 0),
+            "completion_tokens": _first(usage_raw.get("output_tokens")),
+            "cached_tokens": read,
+            "invisible_tokens": _first(usage_raw.get("thinking_tokens")),
+        }
     p_det = usage_raw.get("prompt_tokens_details") or usage_raw.get("input_tokens_details") or {}
     c_det = usage_raw.get("completion_tokens_details") or usage_raw.get("output_tokens_details") or {}
     return {
@@ -1289,6 +1301,19 @@ def _record_provider_telemetry(
     attempts = [a for a in raw_attempts if isinstance(a, dict)] if isinstance(raw_attempts, list) else []
     u_source_base = str(result_or_info.get("usage_source") or provider or "")
 
+    # duration_sec and TTFT start *after* launch. The turn clock also
+    # includes CLI discovery, login checks, process creation and retries.
+    clock = result_or_info.get("_cli_timing")
+
+    def anchor(index, field, fallback):
+        if isinstance(clock, (list, tuple)) and 0 <= index < len(clock):
+            pair = clock[index]
+            if isinstance(pair, (list, tuple)) and len(pair) == 2:
+                value = pair[field]
+                if type(value) in (int, float) and t_tel_start <= value <= t_tel_end:
+                    return value
+        return fallback
+
     if len(attempts) > 1:
         cursor = t_tel_start
         first_transport_at: float | None = None
@@ -1302,13 +1327,16 @@ def _record_provider_telemetry(
                 span_end = min(t_tel_end, cursor + float(raw_dur))
             else:
                 span_end = cursor
+            if not is_last:
+                span_end = max(cursor, anchor(idx + 1, 0, span_end))
+            stream_start = max(cursor, anchor(idx, 1, cursor))
             raw_first_tr = att.get("first_transport_sec")
             raw_ttft = att.get("ttft_sec")
             if first_transport_at is None and isinstance(raw_first_tr, (int, float)) and not isinstance(raw_first_tr, bool):
-                first_transport_at = min(span_end, cursor + max(0.0, float(raw_first_tr)))
+                first_transport_at = min(span_end, stream_start + max(0.0, float(raw_first_tr)))
             att_ok = bool(att.get("ok"))
             if first_text_at is None and default_ok and att_ok and isinstance(raw_ttft, (int, float)) and not isinstance(raw_ttft, bool):
-                first_text_at = min(span_end, cursor + max(0.0, float(raw_ttft)))
+                first_text_at = min(span_end, stream_start + max(0.0, float(raw_ttft)))
             u_raw = att.get("usage") if isinstance(att.get("usage"), dict) else {}
             extracted = _extract_provider_usage_fields(u_raw, u_source_base)
             has_reported = any(v is not None for v in extracted.values())
@@ -1343,13 +1371,14 @@ def _record_provider_telemetry(
     usage_raw = result_or_info.get("usage") if isinstance(result_or_info.get("usage"), dict) else {}
     extracted = _extract_provider_usage_fields(usage_raw, u_source_base)
     has_reported = any(v is not None for v in extracted.values())
+    stream_start = anchor(0, 1, t_tel_start)
     raw_first_tr = result_or_info.get("first_transport_sec")
     raw_ttft = result_or_info.get("ttft_sec")
     if isinstance(raw_first_tr, (int, float)) and not isinstance(raw_first_tr, bool):
-        turn_tel_ref.mark_event("firstTransportChunk", at=min(t_tel_end, t_tel_start + max(0.0, float(raw_first_tr))))
+        turn_tel_ref.mark_event("firstTransportChunk", at=min(t_tel_end, stream_start + max(0.0, float(raw_first_tr))))
     if default_ok:
         if isinstance(raw_ttft, (int, float)) and not isinstance(raw_ttft, bool):
-            turn_tel_ref.mark_event("firstModelText", at=min(t_tel_end, t_tel_start + max(0.0, float(raw_ttft))))
+            turn_tel_ref.mark_event("firstModelText", at=min(t_tel_end, stream_start + max(0.0, float(raw_ttft))))
         else:
             turn_tel_ref.mark_event("firstModelText", at=t_tel_end)
     turn_tel_ref.record_provider(
@@ -1642,6 +1671,27 @@ def _export_stat_sig(raw_path: str) -> tuple[int, int] | None:
         return None
 
 
+def _record_user_preview(
+    tel: TurnTelemetry, frame: dict, verification: dict | None,
+) -> None:
+    """Consume a live user frame, never an isolated browser result or a cached observation."""
+    if (frame.get("ok") is not True or frame.get("instanceKind") != "user_preview"
+            or frame.get("projectId") != tel.project_id or not tel.project_id
+            or frame.get("pageConnected") is not True or frame.get("frameVisible") is not True
+            or not frame.get("frameId") or not frame.get("previewGeneration")
+            or not frame.get("artifactDigest") or frame.get("showingStalePreview")
+            or frame.get("stale") or frame.get("reusedObservation")):
+        return
+    tel.mark_milestone("render")
+    tel.mark_first_user_visible("preview")
+    # A visible frame alone says nothing about gameplay. Require a successful
+    # interaction check of these same bytes, scoped to the current turn.
+    if (verification and verification.get("ok") is True and not verification.get("stale")
+            and verification.get("verifiedLevel") == "interaction_verified"
+            and verification.get("artifactDigest") == frame["artifactDigest"]):
+        tel.mark_milestone("playable")
+
+
 def _check_web_delivery(
     ctx,
     evidence,
@@ -1836,9 +1886,7 @@ async def run(agent, req):
     repeated_tool_calls = 0
     first_write_sec: float | None = None
     first_build_sec: float | None = None
-    first_render_sec: float | None = None
     first_interaction_verified_sec: float | None = None
-    first_playable_sec: float | None = None
     last_verify_ok_sec: float | None = None
     last_export_ok_sec: float | None = None
     acc = TurnMetricsAccumulator(**asdict(binding), lane="agent_runtime")
@@ -1919,6 +1967,8 @@ async def run(agent, req):
             return False
         if not res.get("ok"):
             return True
+        if tname in ("web.status", "web.observe_frame"):
+            _record_user_preview(turn_tel, res, ledger_web.get("latestVerify"))
         if tname in ("project.read", "project.read_range"):
             p = normalize_target(res.get("path") or targs.get("path") or "")
             ver = str(res.get("version") or "")
@@ -1992,8 +2042,8 @@ async def run(agent, req):
         return True
 
     def _invalidate_ledger_on_write(tname: str, target_path: str, res: dict, targs: dict | None = None) -> None:
-        nonlocal first_write_sec, first_build_sec, first_render_sec, first_interaction_verified_sec
-        nonlocal first_playable_sec, last_verify_ok_sec, last_export_ok_sec, post_verify_observe_streak
+        nonlocal first_write_sec, first_build_sec, first_interaction_verified_sec
+        nonlocal last_verify_ok_sec, last_export_ok_sec, post_verify_observe_streak
         now_rel = round(time.monotonic() - start, 3)
         post_verify_observe_streak = 0
         if tname in ("project.create", "project.patch", "project.replace_file", "project.commit_stage", "web.initialize", "operation.undo"):
@@ -2057,6 +2107,7 @@ async def run(agent, req):
                             if not new_ver or not ge_ver or ge_ver != new_ver:
                                 ge["stale"] = True
         elif tname == "web.build" and res.get("ok"):
+            turn_tel.mark_milestone("build")
             if first_build_sec is None:
                 first_build_sec = now_rel
             new_digest = str(res.get("artifactDigest") or "")
@@ -2087,17 +2138,18 @@ async def run(agent, req):
         elif tname == "web.preview" and res.get("ok"):
             action = str((targs or {}).get("action") or "start").strip().lower()
             if action != "stop":
+                if not (targs or {}).get("artifactId") and first_build_sec is None:
+                    first_build_sec = now_rel
+                    turn_tel.mark_milestone("build")
                 turn_tel.mark_event("previewServerReady")
-                if first_playable_sec is None:
-                    first_playable_sec = now_rel
+        elif tname == "web.input":
+            _record_user_preview(turn_tel, res, ledger_web.get("latestVerify"))
         elif tname == "web.verify":
-            if res.get("artifactId") and first_build_sec is None:
+            if res.get("artifactId") and not (targs or {}).get("artifactId") and first_build_sec is None:
                 first_build_sec = now_rel
-            if res.get("verifiedLevel") in ("render_verified", "interaction_verified") or res.get("canvasNonBlank") or res.get("hasSvg"):
-                turn_tel.mark_milestone("render")
-                turn_tel.mark_first_user_visible("preview")
-                if first_render_sec is None:
-                    first_render_sec = now_rel
+                turn_tel.mark_milestone("build")
+            if res.get("instanceKind") == "isolated_verify" and res.get("verifiedLevel") in ("render_verified", "interaction_verified"):
+                turn_tel.mark_event("isolatedRenderVerified")
             if res.get("ok"):
                 last_verify_ok_sec = now_rel
                 if res.get("verifiedLevel") == "interaction_verified":
@@ -3204,7 +3256,8 @@ async def run(agent, req):
                             active_task = refreshed_task
                             base["task"] = _task_prompt_view(active_task)
             if r.get("mutated") and r.get("verified"):
-                turn_tel.mark_milestone("write")
+                if not d.tool.startswith("web.") or d.tool == "web.initialize":
+                    turn_tel.mark_milestone("write")
                 if d.tool in ("project.create", "project.patch", "project.replace_file", "project.commit_stage", "script.sync", "scene.patch"):
                     turn_tel.mark_first_user_visible("diff")
                 data = r.get("data") or {}
@@ -3567,12 +3620,16 @@ async def run(agent, req):
     turn_tel_summary = turn_tel.summary()
     timing_breakdown["channelTiming"] = turn_tel_summary.get("channelTiming")
     metrics = acc.finalize(duration_sec=round(total_turn_sec, 2))
+
+    def _seconds(ms: float | None, fallback: float | None = None) -> float | None:
+        return round(ms / 1000, 3) if ms is not None else fallback
+
     efficiency_profile = {
         "firstWriteSec": first_write_sec,
         "firstBuildSec": first_build_sec,
-        "firstRenderSec": first_render_sec if first_render_sec is not None else first_visible_sec,
+        "firstRenderSec": _seconds(turn_tel_summary["firstRenderMs"], first_visible_sec),
         "firstInteractionVerifiedSec": first_interaction_verified_sec,
-        "firstPlayableSec": first_playable_sec if first_playable_sec is not None else first_visible_sec,
+        "firstPlayableSec": _seconds(turn_tel_summary["firstPlayableMs"]),
         "postVerifyWaitSec": round(max(0.0, total_turn_sec - last_verify_ok_sec), 3) if last_verify_ok_sec is not None else None,
         "postExportWaitSec": round(max(0.0, total_turn_sec - last_export_ok_sec), 3) if last_export_ok_sec is not None else None,
         "reusedObservations": reused_observations_count,

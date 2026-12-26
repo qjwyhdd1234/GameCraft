@@ -344,6 +344,67 @@ class TestWave143DeliveryAndUndoConsistency(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(ep_v["firstInteractionVerifiedSec"])
         self.assertIsNone(ep_v["firstPlayableSec"])
 
+    async def test_empty_preview_server_without_client_never_counts_as_playable(self) -> None:
+        from gas.agent.runtime.web import get_preview_manager
+        pid, _ = self._setup_web_project("<!doctype html><title>Empty</title><body></body>")
+        manager = get_preview_manager()
+        try:
+            r = await self._trial(pid, [_call("web.build"), _call("web.preview")], "ready_only")
+            state = manager.status(project_id=pid)
+            self.assertTrue(state["running"])
+            self.assertFalse(state["pageConnected"])
+            self.assertFalse(state["frameVisible"])
+            metrics = r["workflow"]["metrics"]
+            tel = metrics["turnTelemetry"]
+            self.assertIn("previewServerReady", tel["eventsMs"])
+            self.assertIsNone(metrics["efficiencyProfile"]["firstPlayableSec"])
+            self.assertIsNone(tel["firstPlayableMs"])
+            self.assertIsNone(tel["firstRenderMs"])
+            self.assertNotIn("frameVisible", tel["eventsMs"])
+            self.assertIsNotNone(tel["firstBuildMs"])
+            self.assertIsNone(tel["firstWriteMs"])
+        finally:
+            manager.stop(project_id=pid)
+
+    async def test_headless_verify_does_not_set_visible_user_frame(self) -> None:
+        html = ('<!doctype html><link rel="icon" href="data:,">'
+                '<output id="n">0</output><script>onkeydown=()=>n.value++</script>')
+        pid, _ = self._setup_web_project(html)
+        r = await self._trial(pid, [
+            _call("web.verify", inputKey="ArrowRight", expect={"selector": "#n", "op": "increase"}),
+        ], "isolated_only")
+        m = r["workflow"]["metrics"]
+        t = m["turnTelemetry"]
+        self.assertIsNotNone(t["firstInteractionVerifiedMs"])
+        self.assertIn("goalVerified", t["eventsMs"])
+        self.assertIn("isolatedRenderVerified", t["eventsMs"])
+        self.assertNotIn("frameVisible", t["eventsMs"])
+        self.assertNotEqual(t["milestoneKind"], "preview")
+        self.assertIsNone(t["firstPlayableMs"])
+        self.assertIsNone(m["efficiencyProfile"]["firstPlayableSec"])
+        self.assertIsNotNone(t["firstBuildMs"])
+        self.assertIsNone(t["firstRenderMs"])
+        self.assertIsNone(m["efficiencyProfile"]["firstRenderSec"])
+
+    def test_visible_preview_pairs_only_with_current_verified_content(self) -> None:
+        from gas.agent.runtime.loop import _record_user_preview
+        from gas.agent.runtime.telemetry import TurnTelemetry
+        t = TurnTelemetry(turn_id="live", project_id="p")
+        frame = dict(ok=True, projectId="p", instanceKind="user_preview", pageConnected=True,
+                     frameVisible=True, frameId="f", previewGeneration=7, artifactDigest="current")
+        v = dict(ok=True, verifiedLevel="interaction_verified", artifactDigest="current")
+        for change in (dict(projectId="other"), dict(reusedObservation=True), dict(frameVisible=False),
+                       dict(instanceKind="isolated_verify"), dict(showingStalePreview=True), dict(frameId="")):
+            _record_user_preview(t, dict(frame, **change), v)
+        self.assertIsNone(t.summary()["firstRenderMs"])
+        for evidence in (None, dict(v, stale=True), dict(v, artifactDigest="older"),
+                         dict(v, ok=False), dict(v, verifiedLevel="render_verified")):
+            _record_user_preview(t, frame, evidence)
+            self.assertIsNone(t.summary()["firstPlayableMs"])
+        self.assertIsNotNone(t.summary()["firstRenderMs"])
+        _record_user_preview(t, frame, v)
+        self.assertIsNotNone(t.summary()["firstPlayableMs"])
+
     def test_a3_atomic_zip_publish_and_integrity_rejection(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

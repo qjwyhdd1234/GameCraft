@@ -388,6 +388,12 @@ class TestCodexRetryAndSpawnPrecision(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(res["ok"], res)
         self.assertEqual(res["text"], '{"kind":"finish","reply":"ok"}')
         self.assertEqual(res["outer_cli_calls"], 2)
+        (first_start, first_stream), (retry_start, retry_stream) = res["_cli_timing"]
+        self.assertLessEqual(first_start, first_stream)
+        self.assertGreaterEqual(retry_start - first_stream, 0.10)
+        self.assertLessEqual(retry_start, retry_stream)
+        self.assertNotIn("_stream_started_at", res)
+        self.assertNotIn("_cli_timing", json.dumps(res["cli_attempts"]))
         first, second = res["cli_attempts"]
         self.assertTrue(first["intercepted"])
         self.assertIsNotNone(first["first_transport_sec"])

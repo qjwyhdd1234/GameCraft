@@ -348,13 +348,13 @@ class TurnMetricsAccumulator:
         """Record a terminal CLI attempt (or all retry attempts) without double-counting."""
         attempts = result.get("cli_attempts")
         if isinstance(attempts, list) and len(attempts) > 1:
-            ttft = result.get("ttft_sec")
-            if ttft is None:
+            # A stream that was discarded by the planner cannot be the
+            # first usable response. Keep these durations in diagnostics only.
+            if result.get("ok"):
                 for att in attempts:
-                    if isinstance(att, dict) and att.get("ttft_sec") is not None:
-                        ttft = att.get("ttft_sec")
-                        break
-            self.record_ttft(ttft)
+                    if isinstance(att, dict) and att.get("ok") and not att.get("intercepted"):
+                        self.record_ttft(att.get("ttft_sec"))
+                self.record_ttft(result.get("ttft_sec"))
             for att in attempts:
                 if not isinstance(att, dict):
                     continue
@@ -370,7 +370,8 @@ class TurnMetricsAccumulator:
                     provider_request_id=att.get("provider_request_id"),
                 )
             return
-        self.record_ttft(result.get("ttft_sec"))
+        if result.get("ok"):
+            self.record_ttft(result.get("ttft_sec"))
         self.add_usage(
             result.get("usage"), source=result.get("usage_source") or self.provider,
             model=result.get("resolved_model") or "", reported_model=result.get("reported_model"),
