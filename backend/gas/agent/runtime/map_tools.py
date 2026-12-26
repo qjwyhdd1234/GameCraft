@@ -46,8 +46,8 @@ TOOLS: list[tuple[str, str]] = [
     ),
     (
         "map.extract_to_workbench",
-        "{objectId:str,name?:str,category?:str,tags?:str[]} "
-        "extract one Studio object and its pivot/parts into a local editable workbench draft (no Studio mutation)",
+        "{objectId:str,maxParts?:int,allowTruncate?:bool,name?:str,category?:str,tags?:str[]} "
+        "extract one Studio object (debugId/GameCraftObjectId/gc_id/GAS_ObjectId/path) and its pivot/parts/constraints into a local editable workbench draft (no Studio mutation)",
     ),
 ]
 
@@ -96,24 +96,26 @@ DETAILED_SCHEMAS: dict[str, dict[str, Any]] = {
         "returns": ["planId", "seed", "candidates", "candidateCount", "rejectedCount", "skippedByLocked", "skippedByRoad", "skippedBySpacing", "skippedBySlope", "previewDigest", "studioApplied"],
     },
     "map.inspect_region": {
-        "description": "Live Roblox Studio Edit-mode terrain height, slope, and buildable area probe. Refuses offline or non-Roblox scopes without fabricating data.",
+        "description": "Live Roblox Studio Edit-mode terrain height, slope, and buildable area probe. Distinguishes no_terrain_samples from unbuildable and refuses offline or non-Roblox scopes.",
         "args": {
             "region": {"type": "array", "required": False},
             "center": {"type": "array", "required": False},
             "radius": {"type": "number", "required": False},
             "samples": {"type": "integer", "required": False, "description": "Grid samples per axis (2..8)."},
         },
-        "returns": ["region", "minHeight", "maxHeight", "avgHeight", "maxSlopeDeg", "meanSlopeDeg", "buildableRatio", "totalCells", "buildableCells", "samples"],
+        "returns": ["region", "terrainStatus", "validTerrainHits", "minHeight", "maxHeight", "avgHeight", "maxSlopeDeg", "meanSlopeDeg", "buildableRatio", "totalCells", "buildableCells", "samples"],
     },
     "map.extract_to_workbench": {
-        "description": "Read a single Studio Model/BasePart by objectId (with pivot and descendant parts) and save it as a project-bound local AssetWorkbench draft without modifying Studio.",
+        "description": "Read a single Studio Model/BasePart by exact handle/attribute/path (rejects ambiguous duplicates with candidates) and save it as a project-bound local AssetWorkbench draft without modifying Studio.",
         "args": {
-            "objectId": {"type": "string", "required": True},
+            "objectId": {"type": "string", "required": True, "description": "Prefer debug:<id> handle, GameCraftObjectId, gc_id, or GAS_ObjectId."},
+            "maxParts": {"type": "integer", "required": False, "description": "Part limit (1..2048, default 512). Exceeding without allowTruncate returns PART_LIMIT_EXCEEDED."},
+            "allowTruncate": {"type": "boolean", "required": False, "description": "Explicitly permit truncation when totalParts > maxParts."},
             "name": {"type": "string", "required": False},
             "category": {"type": "string", "required": False},
             "tags": {"type": "array", "required": False},
         },
-        "returns": ["draftId", "versionId", "projectId", "sourceObjectId", "sourcePivot", "sourceFullName", "partCount", "localSaved", "studioApplied"],
+        "returns": ["draftId", "versionId", "projectId", "sourceIdentity", "sourceObjectId", "sourcePivot", "sourceFullName", "partCount", "totalParts", "extractedParts", "truncated", "omittedCount", "fidelity", "lossyParts", "constraints", "lockedParts", "localSaved", "studioApplied"],
     },
 }
 
@@ -520,18 +522,122 @@ return {
 _EXTRACT_OBJECT_LUAU = r"""
 local HttpService = game:GetService("HttpService")
 local targetId = tostring(q.objectId or "")
-local target = nil
+local maxParts = math.clamp(math.floor(tonumber(q.maxParts) or 512), 1, 2048)
+local allowTruncate = (q.allowTruncate == true)
 
+local function getDebugId(o)
+    local ok, id = pcall(function() return o:GetDebugId(32) end)
+    return ok and tostring(id or "") or ""
+end
+local function getHandle(o)
+    local d = getDebugId(o)
+    return d ~= "" and ("debug:" .. d) or ""
+end
+local function getAttrStr(o, key)
+    local ok, v = pcall(function() return o:GetAttribute(key) end)
+    if ok and type(v) == "string" and v ~= "" then return v end
+    return ""
+end
+local function countBaseParts(o)
+    local n = 0
+    if o:IsA("BasePart") then n = 1 end
+    for _, d in ipairs(o:GetDescendants()) do
+        if d:IsA("BasePart") then n = n + 1 end
+    end
+    return n
+end
+local function candEntry(o)
+    local d = getDebugId(o)
+    local pv
+    if o:IsA("Model") then
+        local cf = o:GetPivot()
+        pv = {cf.X, cf.Y, cf.Z}
+    else
+        pv = {o.CFrame.X, o.CFrame.Y, o.CFrame.Z}
+    end
+    return {
+        debugId = d,
+        handle = d ~= "" and ("debug:" .. d) or "",
+        gcId = getAttrStr(o, "GameCraftObjectId") ~= "" and getAttrStr(o, "GameCraftObjectId") or getAttrStr(o, "gc_id"),
+        gasObjectId = getAttrStr(o, "GAS_ObjectId"),
+        name = o.Name,
+        fullName = o:GetFullName(),
+        className = o.ClassName,
+        pivot = pv,
+        partCount = countBaseParts(o),
+    }
+end
+
+-- Priority-ordered disambiguation: never silently pick the first duplicate.
+local mDebug, mAttr, mFull, mName = {}, {}, {}, {}
 for _, d in ipairs(workspace:GetDescendants()) do
-    if d:GetAttribute("GAS_ObjectId") == targetId or d:GetFullName() == targetId or d.Name == targetId then
-        if d:IsA("Model") or d:IsA("BasePart") then
-            target = d
-            break
+    if d:IsA("Model") or d:IsA("BasePart") then
+        local dbg = getDebugId(d)
+        local hdl = dbg ~= "" and ("debug:" .. dbg) or ""
+        if targetId ~= "" and (hdl == targetId or (dbg ~= "" and dbg == targetId)) then
+            table.insert(mDebug, d)
+        elseif targetId ~= "" and (
+            getAttrStr(d, "GameCraftObjectId") == targetId
+            or getAttrStr(d, "gc_id") == targetId
+            or getAttrStr(d, "GAS_ObjectId") == targetId
+        ) then
+            table.insert(mAttr, d)
+        elseif targetId ~= "" and d:GetFullName() == targetId then
+            table.insert(mFull, d)
+        elseif targetId ~= "" and d.Name == targetId then
+            table.insert(mName, d)
         end
     end
 end
-if not target then
+
+local matches = nil
+if #mDebug > 0 then matches = mDebug
+elseif #mAttr > 0 then matches = mAttr
+elseif #mFull > 0 then matches = mFull
+elseif #mName > 0 then matches = mName
+else matches = {} end
+
+if #matches == 0 then
     return {ok = false, request = q.request, error = "OBJECT_NOT_FOUND", message = "未找到目标对象: " .. targetId}
+end
+if #matches > 1 then
+    local cands = {}
+    for i = 1, math.min(#matches, 32) do
+        table.insert(cands, candEntry(matches[i]))
+    end
+    return {
+        ok = false,
+        request = q.request,
+        error = "AMBIGUOUS_TARGET",
+        message = "存在 " .. tostring(#matches) .. " 个同名/同路径对象，请使用 debugId 或 GameCraftObjectId 精确指定。",
+        matchCount = #matches,
+        candidates = cands,
+    }
+end
+
+local target = matches[1]
+local allParts = {}
+if target:IsA("BasePart") then
+    table.insert(allParts, target)
+else
+    for _, d in ipairs(target:GetDescendants()) do
+        if d:IsA("BasePart") then table.insert(allParts, d) end
+    end
+end
+local totalParts = #allParts
+if totalParts == 0 then
+    return {ok = false, request = q.request, error = "EMPTY_OBJECT", message = "目标对象不含可编辑 BasePart。"}
+end
+if totalParts > maxParts and not allowTruncate then
+    return {
+        ok = false,
+        request = q.request,
+        error = "PART_LIMIT_EXCEEDED",
+        message = "目标包含 " .. tostring(totalParts) .. " 个部件，超过当前上限 " .. tostring(maxParts) .. "；请提高 maxParts 或显式传入 allowTruncate=true。",
+        totalParts = totalParts,
+        maxParts = maxParts,
+        truncated = false,
+    }
 end
 
 local pivotCF, dims
@@ -544,23 +650,79 @@ else
     dims = {target.Size.X, target.Size.Y, target.Size.Z}
 end
 
+local targetLocked = false
+if target:IsA("BasePart") and target.Locked then targetLocked = true end
+if target:GetAttribute("GameCraftLocked") == true then targetLocked = true end
+
 local parts = {}
-local function collectPart(p)
-    if #parts >= 128 then return end
+local lossyParts = {}
+local lockedParts = {}
+local limitN = math.min(totalParts, maxParts)
+
+for i = 1, limitN do
+    local p = allParts[i]
     local rel = pivotCF:ToObjectSpace(p.CFrame)
     local rx, ry, rz = rel:ToEulerAnglesXYZ()
     local c = p.Color
     local hex = string.format("#%02x%02x%02x", math.floor(c.R * 255 + 0.5), math.floor(c.G * 255 + 0.5), math.floor(c.B * 255 + 0.5))
+    local pDbg = getDebugId(p)
+    local cls = p.ClassName
     local shape = "block"
-    if p:IsA("Part") then
+    local lossyReason = nil
+    local meshId = ""
+    if cls == "Part" then
         local sh = p.Shape.Name
         if sh == "Ball" then shape = "ball"
         elseif sh == "Cylinder" then shape = "cylinder"
         elseif sh == "Wedge" then shape = "wedge"
         elseif sh == "CornerWedge" then shape = "cornerwedge" end
+        local sm = p:FindFirstChildWhichIsA("SpecialMesh") or p:FindFirstChildWhichIsA("DataModelMesh")
+        if sm then
+            lossyReason = "special_mesh_substituted_with_" .. shape
+            if sm:IsA("SpecialMesh") or sm:IsA("FileMesh") then
+                meshId = tostring(sm.MeshId or "")
+            end
+        end
+    elseif cls == "WedgePart" then
+        shape = "wedge"
+        lossyReason = "wedge_part_geometry_approximate"
+    elseif cls == "CornerWedgePart" then
+        shape = "cornerwedge"
+        lossyReason = "corner_wedge_part_approximate"
+    elseif cls == "MeshPart" then
+        shape = "block"
+        lossyReason = "mesh_part_substituted_with_box"
+        meshId = tostring(p.MeshId or "")
+    elseif cls == "UnionOperation" or cls == "IntersectOperation" or cls == "NegateOperation" then
+        shape = "block"
+        lossyReason = "csg_operation_substituted_with_box"
+    elseif cls == "TrussPart" then
+        shape = "block"
+        lossyReason = "truss_part_substituted_with_box"
+    else
+        shape = "block"
+        lossyReason = cls .. "_substituted_with_box"
+    end
+    local pLocked = p.Locked == true or p:GetAttribute("GameCraftLocked") == true
+    if pLocked then
+        table.insert(lockedParts, {name = p.Name, fullName = p:GetFullName(), debugId = pDbg})
+    end
+    if lossyReason then
+        local lp = {
+            name = p.Name,
+            fullName = p:GetFullName(),
+            debugId = pDbg,
+            className = cls,
+            substitutedShape = shape,
+            reason = lossyReason,
+        }
+        if meshId ~= "" then lp.meshId = meshId end
+        table.insert(lossyParts, lp)
     end
     table.insert(parts, {
         name = p.Name,
+        debugId = pDbg,
+        className = cls,
         shape = shape,
         pos = {rel.X, rel.Y, rel.Z},
         rot = {math.deg(rx), math.deg(ry), math.deg(rz)},
@@ -569,28 +731,65 @@ local function collectPart(p)
         material = p.Material.Name,
         transparency = p.Transparency,
         canCollide = p.CanCollide,
+        locked = pLocked,
     })
 end
 
+local constraints = {}
+local function collectConstraint(c)
+    if not (c:IsA("JointInstance") or c:IsA("Constraint") or c:IsA("WeldConstraint")) then return end
+    local entry = {
+        name = c.Name,
+        className = c.ClassName,
+        debugId = getDebugId(c),
+        enabled = true,
+    }
+    pcall(function() entry.enabled = c.Enabled end)
+    pcall(function()
+        if c.Part0 then entry.part0 = c.Part0.Name; entry.part0DebugId = getDebugId(c.Part0) end
+        if c.Part1 then entry.part1 = c.Part1.Name; entry.part1DebugId = getDebugId(c.Part1) end
+    end)
+    pcall(function()
+        if c.Attachment0 then entry.attachment0 = c.Attachment0:GetFullName() end
+        if c.Attachment1 then entry.attachment1 = c.Attachment1:GetFullName() end
+    end)
+    table.insert(constraints, entry)
+end
 if target:IsA("BasePart") then
-    collectPart(target)
+    for _, ch in ipairs(target:GetChildren()) do collectConstraint(ch) end
 else
-    for _, d in ipairs(target:GetDescendants()) do
-        if d:IsA("BasePart") then collectPart(d) end
-    end
+    for _, d in ipairs(target:GetDescendants()) do collectConstraint(d) end
 end
 
 local prx, pry, prz = pivotCF:ToEulerAnglesXYZ()
+local tDbg = getDebugId(target)
+local gcId = getAttrStr(target, "GameCraftObjectId") ~= "" and getAttrStr(target, "GameCraftObjectId") or getAttrStr(target, "gc_id")
+local gasId = getAttrStr(target, "GAS_ObjectId")
+local truncated = totalParts > #parts
+
 return {
     ok = true,
     request = q.request,
     objectId = targetId,
+    debugId = tDbg,
+    handle = tDbg ~= "" and ("debug:" .. tDbg) or "",
+    gcId = gcId,
+    gasObjectId = gasId,
     name = target.Name,
     fullName = target:GetFullName(),
     className = target.ClassName,
     pivot = {pivotCF.X, pivotCF.Y, pivotCF.Z},
     pivotRotation = {math.deg(prx), math.deg(pry), math.deg(prz)},
     dimensions = dims,
+    targetLocked = targetLocked,
+    lockedParts = lockedParts,
+    constraints = constraints,
+    lossyParts = lossyParts,
+    fidelity = (#lossyParts > 0) and "approximate" or "exact",
+    totalParts = totalParts,
+    extractedParts = #parts,
+    truncated = truncated,
+    omittedCount = totalParts - #parts,
     parts = parts,
 }
 """
@@ -629,13 +828,34 @@ async def _handle_inspect_region(agent: Any, args: dict[str, Any], ctx: dict[str
     if not isinstance(raw, dict) or raw.get("ok") is not True or raw.get("request") != req_hash:
         return _err("UNVERIFIED", "未收到匹配的 Studio 地形回执。", stage="map.inspect_region")
 
+    valid_hits = int(raw.get("validCells") or 0)
+    buildable_cells = int(raw.get("buildableCells") or 0)
+    if valid_hits == 0:
+        terrain_status = "no_terrain_samples"
+        buildable_ratio: float | None = None
+        summary = "区域内无有效 Terrain 地形采样（可能为纯 Baseplate），未判定为不可建造。"
+    elif buildable_cells == 0:
+        terrain_status = "unbuildable"
+        buildable_ratio = 0.0
+        summary = f"已读取 Studio 区域地形（{valid_hits} 个采样均不可建，最大坡度 {float(raw.get('maxSlopeDeg') or 0.0):.1f}°）。"
+    elif buildable_cells < valid_hits:
+        terrain_status = "partially_buildable"
+        buildable_ratio = float(raw.get("buildableRatio") or round(buildable_cells / max(1, int(raw.get("totalCells") or valid_hits)), 4))
+        summary = f"已读取 Studio 区域地形（部分可建，可建比例 {buildable_ratio*100:.1f}%，最大坡度 {float(raw.get('maxSlopeDeg') or 0.0):.1f}°）。"
+    else:
+        terrain_status = "buildable"
+        buildable_ratio = float(raw.get("buildableRatio") or 1.0)
+        summary = f"已读取 Studio 区域地形（可建比例 {buildable_ratio*100:.1f}%，最大坡度 {float(raw.get('maxSlopeDeg') or 0.0):.1f}°）。"
+
     data = {
         "studioId": sid,
         "region": list(raw.get("region") or region),
+        "terrainStatus": terrain_status,
+        "validTerrainHits": valid_hits,
         "totalCells": int(raw.get("totalCells") or 0),
-        "validCells": int(raw.get("validCells") or 0),
-        "buildableCells": int(raw.get("buildableCells") or 0),
-        "buildableRatio": float(raw.get("buildableRatio") or 0.0),
+        "validCells": valid_hits,
+        "buildableCells": buildable_cells,
+        "buildableRatio": buildable_ratio,
         "minHeight": raw.get("minHeight"),
         "maxHeight": raw.get("maxHeight"),
         "avgHeight": raw.get("avgHeight"),
@@ -643,11 +863,7 @@ async def _handle_inspect_region(agent: Any, args: dict[str, Any], ctx: dict[str
         "meanSlopeDeg": float(raw.get("meanSlopeDeg") or 0.0),
         "samples": list(raw.get("samples") or []),
     }
-    return _ok(
-        f"已读取 Studio 区域地形（可建比例 {data['buildableRatio']*100:.1f}%，最大坡度 {data['maxSlopeDeg']:.1f}°）。",
-        data,
-        mutated=False,
-    )
+    return _ok(summary, data, mutated=False)
 
 
 async def _handle_extract_to_workbench(agent: Any, args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
@@ -667,6 +883,13 @@ async def _handle_extract_to_workbench(agent: Any, args: dict[str, Any], ctx: di
     if not object_id or len(object_id) > 256:
         return _err("INVALID_ARGUMENT", "objectId 必须为非空字符串（<=256 字符）。", stage="map.extract_to_workbench")
 
+    raw_max_parts = args.get("maxParts", 512)
+    if isinstance(raw_max_parts, bool) or not isinstance(raw_max_parts, int) or not (1 <= raw_max_parts <= 2048):
+        return _err("INVALID_ARGUMENT", "maxParts 必须为 1..2048 的整数。", stage="map.extract_to_workbench")
+    allow_truncate = args.get("allowTruncate", False)
+    if not isinstance(allow_truncate, bool):
+        return _err("INVALID_ARGUMENT", "allowTruncate 必须为严格布尔值。", stage="map.extract_to_workbench")
+
     boundary_err = _check_commit_boundary(ctx, "map.extract_to_workbench")
     if boundary_err is not None:
         return boundary_err
@@ -678,7 +901,7 @@ async def _handle_extract_to_workbench(agent: Any, args: dict[str, Any], ctx: di
     except Exception as exc:
         return _err("STUDIO_OFFLINE", f"无法读取 Studio 状态：{exc}", stage="map.extract_to_workbench")
 
-    req_payload = {"objectId": object_id}
+    req_payload = {"objectId": object_id, "maxParts": raw_max_parts, "allowTruncate": allow_truncate}
     req_hash = _digest(req_payload)
     encoded = _luau_long_quote(_encode({**req_payload, "request": req_hash}))
     script = 'local q=game:GetService("HttpService"):JSONDecode(' + encoded + ")\n" + _EXTRACT_OBJECT_LUAU
@@ -691,30 +914,121 @@ async def _handle_extract_to_workbench(agent: Any, args: dict[str, Any], ctx: di
     if not isinstance(raw, dict) or raw.get("request") != req_hash:
         return _err("UNVERIFIED", "未收到匹配的 Studio 对象取回回执。", stage="map.extract_to_workbench")
     if raw.get("ok") is not True:
-        return _err(
-            str(raw.get("error") or "OBJECT_NOT_FOUND"),
-            str(raw.get("message") or f"未找到 Studio 对象：{object_id}"),
+        err_code = str(raw.get("error") or "OBJECT_NOT_FOUND")
+        err_extra: dict[str, Any] = {}
+        if err_code == "AMBIGUOUS_TARGET":
+            err_extra["candidates"] = list(raw.get("candidates") or [])
+            err_extra["matchCount"] = int(raw.get("matchCount") or len(err_extra["candidates"]))
+        elif err_code == "PART_LIMIT_EXCEEDED":
+            err_extra["totalParts"] = int(raw.get("totalParts") or 0)
+            err_extra["maxParts"] = int(raw.get("maxParts") or raw_max_parts)
+            err_extra["truncated"] = False
+        err_out = _err(
+            err_code,
+            str(raw.get("message") or f"无法取回 Studio 对象：{object_id}"),
             stage="map.extract_to_workbench",
+            data=err_extra,
         )
+        err_out.update(err_extra)
+        return err_out
 
-    parts = [p for p in (raw.get("parts") or []) if isinstance(p, dict)]
-    if not parts:
+    raw_parts = [p for p in (raw.get("parts") or []) if isinstance(p, dict)]
+    if not raw_parts:
         return _err("EMPTY_OBJECT", f"对象 {object_id} 不含可编辑 BasePart。", stage="map.extract_to_workbench")
+
+    reported_total = int(raw.get("totalParts") if raw.get("totalParts") is not None else len(raw_parts))
+    total_parts = max(reported_total, len(raw_parts))
+    if total_parts > raw_max_parts and not allow_truncate:
+        lim_extra = {"totalParts": total_parts, "maxParts": raw_max_parts, "truncated": False}
+        lim_err = _err(
+            "PART_LIMIT_EXCEEDED",
+            f"目标包含 {total_parts} 个部件，超过当前上限 {raw_max_parts}；请提高 maxParts 或显式传入 allowTruncate=true。",
+            stage="map.extract_to_workbench",
+            data=lim_extra,
+        )
+        lim_err.update(lim_extra)
+        return lim_err
+
+    parts = raw_parts[:raw_max_parts] if (allow_truncate and len(raw_parts) > raw_max_parts) else raw_parts
+    extracted_parts = len(parts)
+    truncated = bool(raw.get("truncated")) or (total_parts > extracted_parts)
+    omitted_count = max(0, total_parts - extracted_parts)
 
     # Re-check commit boundary & context_ok right before local persistence.
     boundary_err = _check_commit_boundary(ctx, "map.extract_to_workbench")
     if boundary_err is not None:
         return boundary_err
 
+    # Normalize lossy geometry substitution report (Luau + Python defense-in-depth).
+    lossy_parts: list[dict[str, Any]] = [
+        dict(lp) for lp in (raw.get("lossyParts") or []) if isinstance(lp, dict)
+    ]
+    seen_lossy = {(str(lp.get("debugId") or ""), str(lp.get("name") or "")) for lp in lossy_parts}
+    _LOSSY_CLASS_MAP = {
+        "MeshPart": ("block", "mesh_part_substituted_with_box"),
+        "UnionOperation": ("block", "csg_operation_substituted_with_box"),
+        "IntersectOperation": ("block", "csg_operation_substituted_with_box"),
+        "NegateOperation": ("block", "csg_operation_substituted_with_box"),
+        "WedgePart": ("wedge", "wedge_part_geometry_approximate"),
+        "CornerWedgePart": ("cornerwedge", "corner_wedge_part_approximate"),
+        "TrussPart": ("block", "truss_part_substituted_with_box"),
+    }
+    for p in parts:
+        cls = str(p.get("className") or "")
+        key = (str(p.get("debugId") or ""), str(p.get("name") or ""))
+        if cls in _LOSSY_CLASS_MAP and key not in seen_lossy:
+            sub_shape, reason = _LOSSY_CLASS_MAP[cls]
+            lossy_parts.append(
+                {
+                    "name": str(p.get("name") or ""),
+                    "debugId": str(p.get("debugId") or ""),
+                    "className": cls,
+                    "substitutedShape": sub_shape,
+                    "reason": reason,
+                }
+            )
+            seen_lossy.add(key)
+
+    fidelity = "approximate" if lossy_parts else str(raw.get("fidelity") or "exact")
+    if fidelity not in ("exact", "approximate"):
+        fidelity = "approximate" if lossy_parts else "exact"
+
+    constraints = [dict(c) for c in (raw.get("constraints") or []) if isinstance(c, dict)]
+    locked_parts = [dict(lp) for lp in (raw.get("lockedParts") or []) if isinstance(lp, dict)]
+    if not locked_parts:
+        for p in parts:
+            if p.get("locked") is True:
+                locked_parts.append({"name": str(p.get("name") or ""), "debugId": str(p.get("debugId") or "")})
+    target_locked = bool(raw.get("targetLocked") or locked_parts)
+
     pivot = list(raw.get("pivot") or [0.0, 0.0, 0.0])
     pivot_rot = list(raw.get("pivotRotation") or [0.0, 0.0, 0.0])
     dims = list(raw.get("dimensions") or [4.0, 4.0, 4.0])
     full_name = str(raw.get("fullName") or object_id)
+    debug_id = str(raw.get("debugId") or "")
+    handle = str(raw.get("handle") or (f"debug:{debug_id}" if debug_id else ""))
+    gc_id = str(raw.get("gcId") or "")
+    gas_obj_id = str(raw.get("gasObjectId") or "")
     draft_name = str(args.get("name") or raw.get("name") or object_id).strip() or object_id
     category = str(args.get("category") or "props").strip() or "props"
     tags = [str(t) for t in (args.get("tags") or []) if isinstance(t, str) and t.strip()]
     if "studio_extracted" not in tags:
         tags.append("studio_extracted")
+
+    source_identity = {
+        "studioId": sid,
+        "debugId": debug_id,
+        "handle": handle,
+        "gcId": gc_id,
+        "gasObjectId": gas_obj_id,
+        "fullName": full_name,
+        "name": str(raw.get("name") or draft_name),
+        "className": str(raw.get("className") or ""),
+        "worldPivot": list(pivot),
+        "pivotRotation": list(pivot_rot),
+        "partCount": total_parts,
+        "locked": target_locked,
+    }
 
     def _save_draft() -> dict[str, Any]:
         store = workbench_service(AssetWorkbenchManager, data_dir)
@@ -723,6 +1037,7 @@ async def _handle_extract_to_workbench(agent: Any, args: dict[str, Any], ctx: di
             "sourceFullName": full_name,
             "sourcePivot": pivot,
             "sourcePivotRotation": pivot_rot,
+            "sourceIdentity": copy.deepcopy(source_identity),
             "studioId": sid,
         }
         created = store.create_asset_draft(
@@ -735,7 +1050,7 @@ async def _handle_extract_to_workbench(agent: Any, args: dict[str, Any], ctx: di
             loaded_target=loaded_target,
             project_id=pid,
         )
-        # Ensure explicit top-level traceability fields exist on persisted draft.
+        # Ensure explicit top-level traceability & fidelity fields exist on persisted draft.
         with store._lock:
             stored = store._state.get("drafts", {}).get(created["draftId"])
             if isinstance(stored, dict):
@@ -743,6 +1058,17 @@ async def _handle_extract_to_workbench(agent: Any, args: dict[str, Any], ctx: di
                 stored["sourcePivot"] = list(pivot)
                 stored["sourcePivotRotation"] = list(pivot_rot)
                 stored["sourceFullName"] = full_name
+                stored["sourceIdentity"] = copy.deepcopy(source_identity)
+                stored["fidelity"] = fidelity
+                stored["lossyParts"] = copy.deepcopy(lossy_parts)
+                stored["substitutions"] = copy.deepcopy(lossy_parts)
+                stored["constraints"] = copy.deepcopy(constraints)
+                stored["lockedParts"] = copy.deepcopy(locked_parts)
+                stored["targetLocked"] = target_locked
+                stored["totalParts"] = total_parts
+                stored["extractedParts"] = extracted_parts
+                stored["truncated"] = truncated
+                stored["omittedCount"] = omitted_count
                 stored["projectId"] = pid
                 store._save()
                 return copy.deepcopy(stored)
@@ -753,17 +1079,30 @@ async def _handle_extract_to_workbench(agent: Any, args: dict[str, Any], ctx: di
         "draftId": str(draft.get("draftId") or ""),
         "versionId": str(draft.get("versionId") or ""),
         "projectId": pid,
+        "sourceIdentity": source_identity,
         "sourceObjectId": object_id,
         "sourceFullName": full_name,
         "sourcePivot": pivot,
         "sourcePivotRotation": pivot_rot,
         "dimensions": dims,
-        "partCount": len(parts),
+        "partCount": extracted_parts,
+        "totalParts": total_parts,
+        "extractedParts": extracted_parts,
+        "truncated": truncated,
+        "omittedCount": omitted_count,
+        "fidelity": fidelity,
+        "lossyParts": lossy_parts,
+        "substitutions": lossy_parts,
+        "constraints": constraints,
+        "lockedParts": locked_parts,
+        "targetLocked": target_locked,
         "localSaved": True,
         "studioApplied": False,
     }
+    trunc_note = f"（显式截断：提取 {extracted_parts}/{total_parts} 件，省略 {omitted_count} 件）" if truncated else f"（完整 {extracted_parts} 件）"
+    loss_note = f"，保真度={fidelity}，近似替代 {len(lossy_parts)} 件" if lossy_parts else "，保真度=exact"
     return _ok(
-        f"已将 Studio 对象 {draft_name}（{len(parts)} 个部件）取回为本地草稿 {data['draftId']}，原场景未修改。",
+        f"已将 Studio 对象 {draft_name}{trunc_note}{loss_note}取回为本地草稿 {data['draftId']}，原场景未修改。",
         data,
         mutated=True,
     )

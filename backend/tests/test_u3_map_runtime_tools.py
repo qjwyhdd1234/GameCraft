@@ -284,6 +284,253 @@ class TestMapRuntimeTools(unittest.TestCase):
         # Foreign project must NOT see the extracted draft
         self.assertEqual(store.list_drafts(project_id="proj_b"), [])
 
+    def test_p1_04_ambiguous_same_name_and_handle_disambiguation(self) -> None:
+        # Verify Luau source contains exact priority matching, no 128 silent cut, and zero Studio writes
+        luau = map_tools._EXTRACT_OBJECT_LUAU
+        self.assertNotIn(">= 128", luau)
+        self.assertIn("GetDebugId", luau)
+        self.assertIn("GameCraftObjectId", luau)
+        self.assertIn("gc_id", luau)
+        self.assertIn("GAS_ObjectId", luau)
+        self.assertIn("AMBIGUOUS_TARGET", luau)
+        self.assertIn("PART_LIMIT_EXCEEDED", luau)
+        self.assertNotIn(":Destroy(", luau)
+        self.assertNotIn(".Parent =", luau)
+
+        ctx = {
+            "projectId": "proj_a",
+            "engineKind": "roblox",
+            "allowStudio": True,
+            "studioId": "st_1",
+            "studioMode": "Edit",
+            "dataDir": str(self.data_dir),
+            "context_ok": lambda: True,
+        }
+
+        # Two buildings with identical fullName/parent return AMBIGUOUS_TARGET with full candidates
+        amb_bridge = _FakeStudioBridge(
+            mode="Edit",
+            object_reply={
+                "ok": False,
+                "error": "AMBIGUOUS_TARGET",
+                "message": "存在 2 个同名/同路径对象",
+                "matchCount": 2,
+                "candidates": [
+                    {"debugId": "dbg_L", "handle": "debug:dbg_L", "gcId": "b_left", "fullName": "Workspace.City.QA_Building", "name": "QA_Building", "pivot": [0, 2, 0], "partCount": 4},
+                    {"debugId": "dbg_R", "handle": "debug:dbg_R", "gcId": "b_right", "fullName": "Workspace.City.QA_Building", "name": "QA_Building", "pivot": [20, 2, 0], "partCount": 6},
+                ],
+            },
+        )
+        r_amb = asyncio.run(
+            map_tools.invoke(None, "map.extract_to_workbench", {"objectId": "Workspace.City.QA_Building"}, {**ctx, "bridge": amb_bridge})
+        )
+        self.assertFalse(r_amb["ok"])
+        self.assertEqual(r_amb["code"], "AMBIGUOUS_TARGET")
+        self.assertEqual(len(r_amb["candidates"]), 2)
+        self.assertEqual(r_amb["candidates"][0]["debugId"], "dbg_L")
+        self.assertEqual(r_amb["candidates"][1]["debugId"], "dbg_R")
+
+        # Extracting each building by exact debug handle succeeds independently with exact identity
+        for dbg, pivot, n_parts in (("dbg_L", [0.0, 2.0, 0.0], 4), ("dbg_R", [20.0, 2.0, 0.0], 6)):
+            b = _FakeStudioBridge(
+                mode="Edit",
+                object_reply={
+                    "ok": True,
+                    "debugId": dbg,
+                    "handle": f"debug:{dbg}",
+                    "name": "QA_Building",
+                    "fullName": "Workspace.City.QA_Building",
+                    "className": "Model",
+                    "pivot": pivot,
+                    "pivotRotation": [0.0, 0.0, 0.0],
+                    "dimensions": [10.0, 6.0, 10.0],
+                    "totalParts": n_parts,
+                    "extractedParts": n_parts,
+                    "truncated": False,
+                    "omittedCount": 0,
+                    "parts": [
+                        {"name": f"Wall_{i}", "debugId": f"{dbg}_p{i}", "className": "Part", "shape": "block", "pos": [i, 0, 0], "rot": [0, 0, 0], "size": [1, 1, 1], "color": "#8899aa", "material": "Concrete", "transparency": 0.0, "canCollide": True}
+                        for i in range(n_parts)
+                    ],
+                },
+            )
+            r = asyncio.run(
+                map_tools.invoke(None, "map.extract_to_workbench", {"objectId": f"debug:{dbg}"}, {**ctx, "bridge": b})
+            )
+            self.assertTrue(r["ok"], r)
+            self.assertEqual(r["sourceIdentity"]["debugId"], dbg)
+            self.assertEqual(r["sourceIdentity"]["worldPivot"], pivot)
+            self.assertEqual(r["partCount"], n_parts)
+            self.assertFalse(r["studioApplied"])
+
+    def test_p1_04_large_parts_129_500_limit_and_explicit_truncate(self) -> None:
+        ctx = {
+            "projectId": "proj_a",
+            "engineKind": "roblox",
+            "allowStudio": True,
+            "studioId": "st_1",
+            "studioMode": "Edit",
+            "dataDir": str(self.data_dir),
+            "context_ok": lambda: True,
+        }
+
+        def _make_parts(count: int) -> list[dict]:
+            return [
+                {"name": f"P_{i}", "debugId": f"pd_{i}", "className": "Part", "shape": "block", "pos": [0, i, 0], "rot": [0, 0, 0], "size": [1, 1, 1], "color": "#445566", "material": "Plastic", "transparency": 0.0, "canCollide": True}
+                for i in range(count)
+            ]
+
+        # 129 parts: MUST NOT silently truncate at 128
+        b_129 = _FakeStudioBridge(
+            mode="Edit",
+            object_reply={
+                "ok": True,
+                "debugId": "dbg_129",
+                "name": "Hall129",
+                "fullName": "Workspace.Hall129",
+                "className": "Model",
+                "pivot": [0, 0, 0],
+                "dimensions": [10, 10, 10],
+                "totalParts": 129,
+                "extractedParts": 129,
+                "truncated": False,
+                "omittedCount": 0,
+                "parts": _make_parts(129),
+            },
+        )
+        r_129 = asyncio.run(map_tools.invoke(None, "map.extract_to_workbench", {"objectId": "debug:dbg_129"}, {**ctx, "bridge": b_129}))
+        self.assertTrue(r_129["ok"], r_129)
+        self.assertEqual(r_129["totalParts"], 129)
+        self.assertEqual(r_129["extractedParts"], 129)
+        self.assertFalse(r_129["truncated"])
+        self.assertEqual(r_129["omittedCount"], 0)
+
+        # 500 parts: fits within default maxParts=512
+        b_500 = _FakeStudioBridge(
+            mode="Edit",
+            object_reply={
+                "ok": True,
+                "debugId": "dbg_500",
+                "name": "Tower500",
+                "fullName": "Workspace.Tower500",
+                "className": "Model",
+                "pivot": [0, 0, 0],
+                "dimensions": [20, 40, 20],
+                "totalParts": 500,
+                "extractedParts": 500,
+                "truncated": False,
+                "omittedCount": 0,
+                "parts": _make_parts(500),
+            },
+        )
+        r_500 = asyncio.run(map_tools.invoke(None, "map.extract_to_workbench", {"objectId": "debug:dbg_500"}, {**ctx, "bridge": b_500}))
+        self.assertTrue(r_500["ok"], r_500)
+        self.assertEqual(r_500["totalParts"], 500)
+        self.assertEqual(r_500["extractedParts"], 500)
+        self.assertFalse(r_500["truncated"])
+
+        # 520 parts without allowTruncate -> PART_LIMIT_EXCEEDED
+        b_520 = _FakeStudioBridge(
+            mode="Edit",
+            object_reply={
+                "ok": True,
+                "debugId": "dbg_520",
+                "name": "Huge520",
+                "fullName": "Workspace.Huge520",
+                "className": "Model",
+                "pivot": [0, 0, 0],
+                "dimensions": [20, 40, 20],
+                "totalParts": 520,
+                "parts": _make_parts(520),
+            },
+        )
+        r_lim = asyncio.run(map_tools.invoke(None, "map.extract_to_workbench", {"objectId": "debug:dbg_520"}, {**ctx, "bridge": b_520}))
+        self.assertFalse(r_lim["ok"])
+        self.assertEqual(r_lim["code"], "PART_LIMIT_EXCEEDED")
+        self.assertEqual(r_lim["totalParts"], 520)
+        self.assertEqual(r_lim["maxParts"], 512)
+
+        # 520 parts with explicit allowTruncate=True -> honestly reports truncation
+        r_tr = asyncio.run(
+            map_tools.invoke(None, "map.extract_to_workbench", {"objectId": "debug:dbg_520", "maxParts": 512, "allowTruncate": True}, {**ctx, "bridge": b_520})
+        )
+        self.assertTrue(r_tr["ok"], r_tr)
+        self.assertTrue(r_tr["truncated"])
+        self.assertEqual(r_tr["totalParts"], 520)
+        self.assertEqual(r_tr["extractedParts"], 512)
+        self.assertEqual(r_tr["omittedCount"], 8)
+
+    def test_p1_04_lossy_parts_constraints_locks_and_no_terrain_samples(self) -> None:
+        ctx = {
+            "projectId": "proj_a",
+            "engineKind": "roblox",
+            "allowStudio": True,
+            "studioId": "st_1",
+            "studioMode": "Edit",
+            "dataDir": str(self.data_dir),
+            "context_ok": lambda: True,
+        }
+        bridge_lossy = _FakeStudioBridge(
+            mode="Edit",
+            object_reply={
+                "ok": True,
+                "debugId": "dbg_mesh",
+                "name": "StatueModel",
+                "fullName": "Workspace.StatueModel",
+                "className": "Model",
+                "pivot": [5.0, 3.0, 2.0],
+                "dimensions": [4.0, 8.0, 4.0],
+                "targetLocked": True,
+                "lockedParts": [{"name": "Pedestal", "debugId": "p_ped"}],
+                "constraints": [{"name": "MainWeld", "className": "WeldConstraint", "part0": "Pedestal", "part1": "HeroMesh", "enabled": True}],
+                "totalParts": 2,
+                "parts": [
+                    {"name": "HeroMesh", "debugId": "p_mesh", "className": "MeshPart", "shape": "block", "pos": [0, 4, 0], "rot": [0, 0, 0], "size": [2, 4, 2], "color": "#cccccc", "material": "Marble", "transparency": 0.0, "canCollide": True, "locked": False},
+                    {"name": "Pedestal", "debugId": "p_ped", "className": "Part", "shape": "block", "pos": [0, 1, 0], "rot": [0, 0, 0], "size": [4, 2, 4], "color": "#555555", "material": "Slate", "transparency": 0.0, "canCollide": True, "locked": True},
+                ],
+            },
+        )
+        r = asyncio.run(map_tools.invoke(None, "map.extract_to_workbench", {"objectId": "debug:dbg_mesh"}, {**ctx, "bridge": bridge_lossy}))
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(r["fidelity"], "approximate")
+        self.assertEqual(len(r["lossyParts"]), 1)
+        self.assertEqual(r["lossyParts"][0]["className"], "MeshPart")
+        self.assertEqual(len(r["constraints"]), 1)
+        self.assertEqual(r["constraints"][0]["className"], "WeldConstraint")
+        self.assertTrue(r["targetLocked"])
+        self.assertEqual(len(r["lockedParts"]), 1)
+
+        # Persisted draft keeps fidelity, lossyParts, constraints, lockedParts, sourceIdentity
+        store = workbench_service(AssetWorkbenchManager, self.data_dir)
+        saved = store.get_draft(r["draftId"])
+        self.assertEqual(saved["fidelity"], "approximate")
+        self.assertEqual(len(saved["lossyParts"]), 1)
+        self.assertEqual(len(saved["constraints"]), 1)
+        self.assertTrue(saved["targetLocked"])
+        self.assertEqual(saved["sourceIdentity"]["debugId"], "dbg_mesh")
+
+        # Terrain zero hits -> no_terrain_samples (NOT unbuildable!)
+        b_empty_terrain = _FakeStudioBridge(
+            mode="Edit",
+            region_reply={"ok": True, "region": [-10, -10, 10, 10], "totalCells": 9, "validCells": 0, "buildableCells": 0, "buildableRatio": 0, "samples": []},
+        )
+        rt_empty = asyncio.run(map_tools.invoke(None, "map.inspect_region", {"region": [-10, -10, 10, 10], "samples": 3}, {**ctx, "bridge": b_empty_terrain}))
+        self.assertTrue(rt_empty["ok"])
+        self.assertEqual(rt_empty["terrainStatus"], "no_terrain_samples")
+        self.assertEqual(rt_empty["validTerrainHits"], 0)
+        self.assertIsNone(rt_empty["buildableRatio"])
+
+        # Real terrain hits but all too steep -> unbuildable
+        b_steep = _FakeStudioBridge(
+            mode="Edit",
+            region_reply={"ok": True, "region": [-10, -10, 10, 10], "totalCells": 9, "validCells": 9, "buildableCells": 0, "buildableRatio": 0.0, "maxSlopeDeg": 68.0, "samples": []},
+        )
+        rt_steep = asyncio.run(map_tools.invoke(None, "map.inspect_region", {"region": [-10, -10, 10, 10], "samples": 3}, {**ctx, "bridge": b_steep}))
+        self.assertTrue(rt_steep["ok"])
+        self.assertEqual(rt_steep["terrainStatus"], "unbuildable")
+        self.assertEqual(rt_steep["validTerrainHits"], 9)
+        self.assertEqual(rt_steep["buildableRatio"], 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()
