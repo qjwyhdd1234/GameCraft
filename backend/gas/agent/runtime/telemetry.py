@@ -102,6 +102,10 @@ class ProviderSpan:
     attempt_id: str = ""
     decision_step: int | None = None
     ok: bool = True
+    spawn_ms: float | None = None
+    first_transport_ms: float | None = None
+    ttft_ms: float | None = None
+    stream_tail_ms: float | None = None
 
     @property
     def usage_known(self) -> bool:
@@ -272,6 +276,10 @@ class TurnTelemetry:
         attempt_id: str = "",
         decision_step: int | None = None,
         ok: bool = True,
+        spawn_ms: float | None = None,
+        first_transport_ms: float | None = None,
+        ttft_ms: float | None = None,
+        stream_tail_ms: float | None = None,
     ) -> None:
         if not self.enabled:
             return
@@ -284,6 +292,13 @@ class TurnTelemetry:
         any_tok = any(v is not None for v in (pt, ct, cat, it))
         reported = bool(any_tok if provider_reported is None else provider_reported)
         src = str(usage_source or ("provider_reported" if reported else "unknown"))[:48]
+        def _nonneg_float(val: Any) -> float | None:
+            if val is None or isinstance(val, bool):
+                return None
+            try:
+                return round(max(0.0, float(val)), 2)
+            except (TypeError, ValueError):
+                return None
         self.provider_spans.append(
             ProviderSpan(
                 provider=str(provider),
@@ -301,6 +316,10 @@ class TurnTelemetry:
                 attempt_id=str(attempt_id or ""),
                 decision_step=decision_step if isinstance(decision_step, int) else None,
                 ok=bool(ok),
+                spawn_ms=_nonneg_float(spawn_ms),
+                first_transport_ms=_nonneg_float(first_transport_ms),
+                ttft_ms=_nonneg_float(ttft_ms),
+                stream_tail_ms=_nonneg_float(stream_tail_ms),
             )
         )
 
@@ -355,6 +374,26 @@ class TurnTelemetry:
 
         events_ms = {name: _rel_ms(ts) for name, ts in self.events_at.items()}
 
+        def _sum_float(attr: str) -> float | None:
+            vals = [getattr(p, attr) for p in self.provider_spans if getattr(p, attr) is not None]
+            return round(sum(vals), 2) if vals else None
+
+        def _first_float(attr: str) -> float | None:
+            for p in self.provider_spans:
+                v = getattr(p, attr)
+                if v is not None:
+                    return round(float(v), 2)
+            return None
+
+        channel_timing = {
+            "cliSpawnTotalMs": _sum_float("spawn_ms"),
+            "firstTransportMs": _first_float("first_transport_ms"),
+            "firstModelTextMs": _first_float("ttft_ms"),
+            "ttftTotalMs": _sum_float("ttft_ms"),
+            "streamTailTotalMs": _sum_float("stream_tail_ms"),
+            "providerLatencyMs": round(sum(p.latency_ms for p in self.provider_spans), 2),
+        }
+
         return {
             "turnId": self.turn_id,
             "projectId": self.project_id,
@@ -385,6 +424,7 @@ class TurnTelemetry:
             "concurrencyOverlapMs": self._compute_overlap_ms(),
             "providerCalls": len(self.provider_spans),
             "providerLatencyMs": round(sum(p.latency_ms for p in self.provider_spans), 2),
+            "channelTiming": channel_timing,
             "usageKnown": bool(self.provider_spans) and unknown_calls == 0,
             "usageUnknownCalls": unknown_calls,
             "usageFieldStatus": usage_field_status,

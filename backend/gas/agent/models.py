@@ -387,6 +387,62 @@ def _cli_failure(provider: str, detail: str) -> str:
 
 
 _CODEX_FLAGS_CACHE: dict[tuple[str, int], frozenset[str]] = {}
+_CODEX_FEATURES_CACHE: dict[tuple[str, int], frozenset[str]] = {}
+_CODEX_PLANNER_DISABLED_FEATURES = (
+    "shell_tool",
+    "unified_exec",
+    "apps",
+    "plugins",
+    "browser_use",
+    "computer_use",
+    "image_generation",
+    "in_app_browser",
+    "sleep_tool",
+)
+_CODEX_PLANNER_RETRY_NOTICE = (
+    "\n\n[宿主安全提醒 / 严格约束]\n"
+    "上一次输出尝试调用了 CLI 内置/本地工具，已被宿主立即停止并丢弃。\n"
+    "当前处于严格只读 JSON 规划模式：禁止使用任何内置/本地工具、shell、文件读写、搜索、MCP、网页或子代理；"
+    "只能基于本提示已提供的上下文与工具 schema，直接输出单个合法 JSON 决策对象，不要调用任何工具。"
+)
+
+
+def _probe_codex_enabled_features(exe: str) -> frozenset[str]:
+    """Probe and cache currently enabled feature flags from `codex features list`."""
+    try:
+        resolved = str(Path(exe).resolve())
+        mtime_ns = Path(resolved).stat().st_mtime_ns
+    except OSError:
+        return frozenset()
+    cache_key = (resolved, mtime_ns)
+    cached = _CODEX_FEATURES_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    try:
+        kwargs: dict[str, Any] = {}
+        if os.name == "nt":
+            kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        proc = subprocess.run(
+            [exe, "features", "list"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=6,
+            env=build_subprocess_env(),
+            **kwargs,
+        )
+        if proc.returncode != 0:
+            return frozenset()
+        out = (proc.stdout or b"").decode("utf-8", errors="replace")
+        enabled: set[str] = set()
+        for raw_line in out.splitlines():
+            parts = raw_line.strip().split()
+            if len(parts) >= 2 and parts[-1].lower() == "true":
+                enabled.add(parts[0])
+        result = frozenset(enabled)
+        _CODEX_FEATURES_CACHE[cache_key] = result
+        return result
+    except (OSError, subprocess.SubprocessError):
+        return frozenset()
 
 
 def _probe_codex_exec_flags(exe: str) -> frozenset[str]:
@@ -423,7 +479,8 @@ def _probe_codex_exec_flags(exe: str) -> frozenset[str]:
 
 def codex_exec_args(exe: str, model: str, effort: str, mode: str, resume: str = "",
                     editor_only: bool = False, images: list[Path] | None = None,
-                    *, supported_flags: frozenset[str] | set[str] | None = None) -> list[str]:
+                    *, supported_flags: frozenset[str] | set[str] | None = None,
+                    disabled_features: frozenset[str] | set[str] | None = None) -> list[str]:
     sandbox = "read-only" if editor_only or mode in ("plan", "ask") else "workspace-write"
     args = [exe, "exec", "--sandbox", sandbox]
     if resume:
@@ -444,6 +501,20 @@ def codex_exec_args(exe: str, model: str, effort: str, mode: str, resume: str = 
             args.append("--ignore-rules")
         if flags and "--no-subagents" in flags:
             args.append("--no-subagents")
+        if flags and "--no-read-memories" in flags:
+            args.append("--no-read-memories")
+        if flags and "--web-search" in flags:
+            args.extend(["--web-search", "disabled"])
+        if flags and "--disable" in flags:
+            if disabled_features is not None:
+                feats_to_disable = sorted(f for f in disabled_features if f)
+            elif supported_flags is None:
+                enabled_feats = _probe_codex_enabled_features(exe)
+                feats_to_disable = [f for f in _CODEX_PLANNER_DISABLED_FEATURES if f in enabled_feats]
+            else:
+                feats_to_disable = []
+            for feat in feats_to_disable:
+                args.extend(["--disable", feat])
     if model:
         if model.startswith("-") or re.search(r"\s", model):
             raise ValueError("Codex 模型名称无效，请重新选择。")
@@ -1615,18 +1686,29 @@ async def run_local_cli_turn(
     fresh_prompt: str = "",
     editor_only: bool = False,
 ) -> dict[str, Any]:
-    """Run a single CLI attempt. An editor planner has no delegated tool authority."""
+    """Run a single CLI attempt. An editor planner has no delegated tool authority.
+
+    For ``cli_codex`` in ``editor_only`` mode, if the first attempt triggers the
+    read-only internal-tool guard, that process is immediately terminated and its
+    output discarded; one clean fresh retry is then attempted with an explicit
+    no-tools / JSON-only reminder.
+    """
     model, effort = model.strip(), effort.strip()
-    result: dict[str, Any] = {
-        "ok": False, "text": "", "attempt_id": uuid.uuid4().hex,
-        "requested_model": model, "requested_effort": effort,
-        "resolved_model": None, "reported_model": None, "effective_effort": None,
-        "provider_request_id": None, "cli_process_started": False, "outer_cli_calls": 0,
-        "inner_llm_calls": None, "usage": None, "usage_source": provider,
-        "tool_events": [], "cli_conversation_id": "", "stderr": "",
-    }
+
+    def _new_attempt() -> dict[str, Any]:
+        return {
+            "ok": False, "text": "", "attempt_id": uuid.uuid4().hex,
+            "requested_model": model, "requested_effort": effort,
+            "resolved_model": None, "reported_model": None, "effective_effort": None,
+            "provider_request_id": None, "cli_process_started": False, "outer_cli_calls": 0,
+            "inner_llm_calls": None, "usage": None, "usage_source": provider,
+            "tool_events": [], "cli_conversation_id": "", "stderr": "",
+        }
+
+    result = _new_attempt()
     if not project_root.is_dir():
         raise ValueError("当前工程目录已失效，请重新选择工程并新建对话。")
+    t_turn_0 = time.perf_counter()
     try:
         if editor_only:
             if provider not in ("cli_agy", "cli_codex"):
@@ -1651,6 +1733,28 @@ async def run_local_cli_turn(
     except (ValueError, OSError, RuntimeError) as exc:
         message = "CLI 无法启动，请检查程序路径和执行权限。" if isinstance(exc, OSError) and not isinstance(exc, FileNotFoundError) else str(exc)
         result.update(ok=False, error=message, text=message)
+
+    if editor_only and provider == "cli_codex" and result.get("planner_tool_attempted") is True:
+        prev_outer_calls = int(result.get("outer_cli_calls") or 0)
+        first_event = str(result.get("planner_tool_event") or "")
+        rem_timeout = int(timeout - (time.perf_counter() - t_turn_0))
+        if rem_timeout >= 15 and project_root.is_dir() and not any(project_root.iterdir()):
+            retry_attempt = _new_attempt()
+            retry_prompt = prompt + _CODEX_PLANNER_RETRY_NOTICE
+            try:
+                retry_attempt.update(await _execute_cli(
+                    provider, retry_prompt, project_root, engine_cfg, model, effort, mode, attached_images,
+                    "", micro_fast, emit, rem_timeout, True, retry_attempt,
+                ))
+            except (ValueError, OSError, RuntimeError) as retry_exc:
+                message = "CLI 无法启动，请检查程序路径和执行权限。" if isinstance(retry_exc, OSError) and not isinstance(retry_exc, FileNotFoundError) else str(retry_exc)
+                retry_attempt.update(ok=False, error=message, text=message)
+            retry_attempt["outer_cli_calls"] = prev_outer_calls + int(retry_attempt.get("outer_cli_calls") or 0)
+            retry_attempt["planner_tool_retry_count"] = 1
+            retry_attempt["planner_tool_retry_from_event"] = first_event
+            if retry_attempt.get("ok") and not retry_attempt.get("planner_tool_attempted") and not retry_attempt.get("tool_events"):
+                retry_attempt["planner_tool_attempted"] = False
+            return retry_attempt
     return result
 
 
@@ -1769,7 +1873,7 @@ async def _execute_cli(
         env=env,
         **kwargs,
     )
-    spawn_elapsed = round(time.perf_counter() - t_spawn_0, 2)
+    spawn_elapsed = round(max(0.0, time.perf_counter() - t_spawn_0), 4)
     suffix = _AGY_MODEL_EFFORT_SUFFIX_RE.fullmatch(model) if provider == "cli_agy" else None
     attempt.update(cli_process_started=True, outer_cli_calls=1, process_spawn_sec=spawn_elapsed,
                    resolved_model=model or None, effective_effort=effort or (suffix.group(2) if suffix else None))
@@ -1804,7 +1908,8 @@ async def _execute_cli(
                 pass
 
     t0 = time.perf_counter()
-    process_spawn_sec = spawn_elapsed
+    process_spawn_sec = round(spawn_elapsed, 4)
+    first_transport_sec: float | None = None
     cli_first_input_sec: float | None = None
     first_status_sec: float | None = None
     first_preview_sec: float | None = None
@@ -1845,7 +1950,7 @@ async def _execute_cli(
             first_preview_sec = round(time.perf_counter() - t0, 2)
 
     async def _read_stdout():
-        nonlocal final_response, found_cid, usage_info, denied_actions, last_tool_error, result_error, ttft_sec, completed, invalid_output, last_activity_ts, cli_first_input_sec, first_status_sec
+        nonlocal final_response, found_cid, usage_info, denied_actions, last_tool_error, result_error, ttft_sec, completed, invalid_output, last_activity_ts, cli_first_input_sec, first_status_sec, first_transport_sec
         assert proc.stdout is not None
         while True:
             raw = await proc.stdout.readline()
@@ -1864,13 +1969,19 @@ async def _execute_cli(
             if not isinstance(ev, dict):
                 invalid_output = True
                 continue
+            if first_transport_sec is None:
+                first_transport_sec = round(now_ev - t0, 3)
             event = ev.get("event") or ev.get("type")
             if ev.get("request_id"):
                 attempt["provider_request_id"] = str(ev["request_id"])
             if event in ("error", "turn.failed", "failed") or ev.get("error") or ev.get("is_error"):
                 result_error = str(ev.get("error") or ev.get("message") or event or "error")[:500]
             if editor_only and _planner_tool_attempt(provider, ev):
+                ev_kind = str(ev.get("type") or ev.get("event") or "unknown")[:48]
+                item_obj = ev.get("item")
+                item_kind = str(item_obj.get("type") or "")[:48] if isinstance(item_obj, dict) else ""
                 attempt["planner_tool_attempted"] = True
+                attempt["planner_tool_event"] = f"{ev_kind}:{item_kind}" if item_kind else ev_kind
                 raise RuntimeError("只读规划期间 CLI 尝试调用内部工具，已停止并丢弃回复。")
 
             if provider == "cli_agy":
@@ -1907,9 +2018,9 @@ async def _execute_cli(
                         _record_single_usage(su["usage"])
                     if stype == "agent_response" and isinstance(delta, str) and delta:
                         if first_status_sec is None:
-                            first_status_sec = round(now_ev - t0, 2)
+                            first_status_sec = round(now_ev - t0, 3)
                         if ttft_sec is None:
-                            ttft_sec = round(now_ev - t0, 2)
+                            ttft_sec = round(now_ev - t0, 3)
                         streamed_chunks.append(delta)
                         await _emit({"type": "token", "delta": delta})
                     elif stype and stype not in ("user_input", "system_message", "error", "agent_response", "planner_response", "thinking", "thought", "planner_thought"):
@@ -2012,11 +2123,14 @@ async def _execute_cli(
                     txt = str(item.get("text") or "")
                     if txt:
                         if ttft_sec is None:
-                            ttft_sec = round(time.perf_counter() - t0, 2)
+                            ttft_sec = round(now_ev - t0, 3)
                         if editor_only:
                             final_response = txt.strip()
                         streamed_chunks.append(txt)
                         await _emit({"type": "token", "delta": txt})
+                elif etype in ("item.delta", "response.output_text.delta") and isinstance(ev.get("delta"), str) and ev.get("delta"):
+                    if ttft_sec is None:
+                        ttft_sec = round(now_ev - t0, 3)
                 elif etype == "item.started" and itype in ("command_execution", "mcp_tool_call", "file_change"):
                     tname = str(item.get("tool") or itype)[:48]
                     detail = str(item.get("command") or item.get("path") or "")[:96]
@@ -2283,6 +2397,10 @@ async def _execute_cli(
     finally:
         if proc.returncode is None:
             await asyncio.to_thread(_terminate_proc_tree)
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=2.0)
+            except Exception:
+                pass
 
     stderr_text = b"".join(stderr_chunks).decode("utf-8", errors="replace").strip()
     text = final_response or "".join(streamed_chunks).strip()
@@ -2312,9 +2430,15 @@ async def _execute_cli(
         "cli_conversation_id": found_cid,
         "ttft_sec": ttft_sec,
         "process_spawn_sec": process_spawn_sec,
+        "first_transport_sec": first_transport_sec,
         "cli_first_input_sec": cli_first_input_sec,
         "first_status_sec": first_status_sec,
         "first_preview_sec": first_preview_sec,
+        "stream_tail_sec": (
+            round(max(0.0, (time.perf_counter() - t0) - ttft_sec), 3)
+            if ttft_sec is not None
+            else None
+        ),
         "outer_cli_calls": 1,
         "peak_single_input_tokens": peak_single_input_tokens,
         "current_context_tokens": current_context_tokens,
@@ -2326,7 +2450,7 @@ async def _execute_cli(
         "denied_actions": denied_actions,
         "usage": usage_info or None,
         "usage_source": provider,
-        "duration_sec": round(time.perf_counter() - t0, 2),
+        "duration_sec": round(time.perf_counter() - t0, 3),
     }
 
 

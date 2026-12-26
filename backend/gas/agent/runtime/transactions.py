@@ -738,11 +738,24 @@ async def undo_in_lock(
     ):
         raise ValueError("存在结果未确认的操作，请先核对现场。")
 
+    def _op_result_dict(op_row):
+        try:
+            parsed = json.loads(op_row["result"] or "{}")
+        except (TypeError, ValueError):
+            return {}
+        return parsed if isinstance(parsed, dict) else {}
+
+    def _op_matches_alias(item_dict, op_id_val):
+        return any(
+            isinstance(item_dict.get(field), str) and item_dict.get(field).strip() == op_id_val
+            for field in ("callId", "operationId")
+        )
+
     candidates = []
     for op in ops:
         if op["tool"] == "operation.undo" or op["state"] not in ("verified", "partial"):
             continue
-        item = json.loads(op["result"] or "{}")
+        item = _op_result_dict(op)
         key = item.get("undoToken")
         if not key:
             continue
@@ -755,6 +768,30 @@ async def undo_in_lock(
             if op["id"] == target_op_id or key == target_op_id
         ]
         if not selected:
+            alias_matches = [
+                (op, item, key)
+                for (op, item, key) in candidates
+                if _op_matches_alias(item, target_op_id)
+            ]
+            if len(alias_matches) == 1:
+                selected = alias_matches
+            elif len(alias_matches) > 1:
+                raise ValueError(
+                    f"操作标识 {target_op_id} 在当前会话与工程下匹配到多条可撤销记录，存在歧义，未执行撤回。"
+                )
+        if not selected:
+            already_undone = any(
+                op["tool"] != "operation.undo"
+                and op["state"] == "undone"
+                and (
+                    op["id"] == target_op_id
+                    or _op_result_dict(op).get("undoToken") == target_op_id
+                    or _op_matches_alias(_op_result_dict(op), target_op_id)
+                )
+                for op in ops
+            )
+            if already_undone:
+                raise ValueError(f"操作 {target_op_id} 已撤回，无需重复撤回。")
             raise ValueError("未找到指定的可撤销单步操作或该操作已撤销。")
         work_list = selected
     else:

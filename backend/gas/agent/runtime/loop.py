@@ -186,10 +186,20 @@ def _compact_result_entry(entry):
         return entry
     out = {}
     for k in ("tool", "ok", "status", "target", "summary", "errorCode", "hint", "evidenceId",
-              "path", "version", "startLine", "endLine", "eof", "artifactId", "sourceRevision",
-              "artifactDigest", "verifiedLevel", "changedKeys", "nextCursor", "hasMore", "truncated", "reusedObservation"):
+              "path", "version", "startLine", "endLine", "totalLines", "lineCount", "charOffset",
+              "nextStartLine", "eof", "artifactId", "sourceRevision", "artifactDigest",
+              "verifiedLevel", "changedKeys", "nextCursor", "hasMore", "truncated",
+              "reusedObservation", "mutated", "verified", "undoable"):
         if k in entry and entry[k] is not None:
             out[k] = entry[k]
+    if (
+        entry.get("tool") in ("project.read", "project.read_range")
+        and "lineCount" not in out
+        and "totalLines" not in out
+        and isinstance(entry.get("content"), str)
+    ):
+        raw_content = entry["content"]
+        out["lineCount"] = raw_content.count("\n") + (1 if raw_content else 0) if raw_content else 0
     if entry.get("tool") == "web.verify":
         # Keep input identity, source, and bounded targeted observation receipt.
         # This is a receipt, not an independent pass or visual review.
@@ -263,17 +273,36 @@ def _compact_result_entry(entry):
         }
         raw_items = data_obj.get("items")
         if isinstance(raw_items, list):
-            slim_items = [
-                {
+            slim_items = []
+            for it in raw_items[:4]:
+                if not isinstance(it, dict):
+                    continue
+                slim_it = {
                     k: it[k]
-                    for k in ("path", "ok", "revision", "startLine", "endLine", "totalLines", "eof", "truncated", "nextCursor", "errorCode")
+                    for k in ("path", "ok", "revision", "version", "startLine", "endLine", "totalLines", "lineCount", "eof", "truncated", "nextCursor", "errorCode")
                     if k in it and it[k] is not None
                 }
-                for it in raw_items[:4]
-                if isinstance(it, dict)
-            ]
+                if "lineCount" not in slim_it and "totalLines" not in slim_it and isinstance(it.get("content"), str):
+                    rc = it["content"]
+                    slim_it["lineCount"] = rc.count("\n") + (1 if rc else 0)
+                slim_items.append(slim_it)
             if slim_items:
                 slim_data["itemsSummary"] = slim_items
+        if entry.get("tool") == "operation.history":
+            raw_ops = data_obj.get("operations")
+            if isinstance(raw_ops, list):
+                slim_ops = [
+                    {
+                        k: op[k]
+                        for k in ("operationId", "turnId", "tool", "target", "state", "undoable", "turnOperationCount", "changedLines", "turnSummary")
+                        if k in op and op[k] is not None
+                    }
+                    for op in raw_ops[:10]
+                    if isinstance(op, dict)
+                ]
+                slim_ops = [op for op in slim_ops if op]
+                if slim_ops:
+                    slim_data["operations"] = slim_ops
         if slim_data:
             out["data"] = slim_data
     out["compacted"] = True
@@ -444,23 +473,80 @@ def _find_balanced_brace_end(text: str) -> int:
     return -1
 
 
-def _safe_compact_prompt_tools(reg: dict[str, tuple[str, object]], *, max_desc_chars: int = 260) -> dict[str, str]:
-    """Compact tool descriptions while NEVER truncating inside the `{...}` parameter block."""
+def _compact_arg_block(arg_block: str) -> str:
+    """Drop redundant whitespace around structural punctuation outside string literals."""
+    out: list[str] = []
+    in_str: str | None = None
+    escaped = False
+    i = 0
+    n = len(arg_block)
+    while i < n:
+        ch = arg_block[i]
+        if in_str is not None:
+            out.append(ch)
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == in_str:
+                in_str = None
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            in_str = ch
+            out.append(ch)
+            i += 1
+            continue
+        if ch.isspace():
+            prev = out[-1] if out else ""
+            j = i + 1
+            while j < n and arg_block[j].isspace():
+                j += 1
+            nxt = arg_block[j] if j < n else ""
+            if prev in ":,;{}[]|(" or nxt in ":,;{}[]|)":
+                i = j
+                continue
+            out.append(" ")
+            i = j
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _safe_compact_prompt_tools(
+    reg: dict[str, tuple[str, object]],
+    *,
+    max_desc_chars: int = 260,
+    max_prose_chars: int = 40,
+) -> dict[str, str]:
+    """Compact tool descriptions while NEVER truncating inside the `{...}` parameter block.
+
+    Preserves 100% of available tools, parameter names, types, enums, and complete `{...}` schemas.
+    Drops redundant structural whitespace outside string literals inside `{...}` and omits
+    already-truncated trailing prose fragments on long self-describing schemas (`>=80` chars)
+    whose full documentation remains available via `tools.describe`.
+    """
     out: dict[str, str] = {}
     for name, (desc, _handler) in reg.items():
         text = " ".join(str(desc or "").split())
-        if len(text) <= max_desc_chars:
-            out[name] = text
-            continue
         sig_end = _find_balanced_brace_end(text)
         if sig_end >= 0:
-            if sig_end + 1 >= max_desc_chars:
-                # Preserve the full parameter signature verbatim so required fields are never lost.
-                out[name] = text[: sig_end + 1]
+            arg_block = _compact_arg_block(text[: sig_end + 1])
+            prose = text[sig_end + 1 :].strip()
+            allowed_prose = min(max_prose_chars, max(0, max_desc_chars - len(arg_block) - 1))
+            if not prose or allowed_prose <= 0:
+                out[name] = arg_block
+            elif len(prose) <= allowed_prose:
+                out[name] = f"{arg_block} {prose}"
+            elif len(arg_block) >= 80 and arg_block != "{}" and not prose.startswith("->"):
+                out[name] = arg_block
             else:
-                out[name] = text[: max_desc_chars - 1].rstrip(" ,;.") + "…"
+                out[name] = f"{arg_block} {prose[: allowed_prose - 1].rstrip(' ,;.')}…"
+        elif len(text) <= max_desc_chars:
+            out[name] = text
         else:
-            out[name] = text[: max_desc_chars - 1] + "…"
+            out[name] = text[: max_desc_chars - 1].rstrip(" ,;.") + "…"
     return out
 
 
@@ -554,6 +640,145 @@ def _extract_provider_usage_fields(usage_raw: dict, source: str) -> dict[str, in
     }
 
 
+def _fold_read_many_item(it: dict, *, superseded_by_mutation: bool = False) -> dict:
+    slim_it = {
+        k: it[k]
+        for k in ("path", "ok", "revision", "version", "startLine", "endLine", "totalLines", "lineCount", "eof", "truncated", "nextCursor", "errorCode")
+        if k in it and it[k] is not None
+    }
+    if "lineCount" not in slim_it and "totalLines" not in slim_it and isinstance(it.get("content"), str):
+        rc = it["content"]
+        slim_it["lineCount"] = rc.count("\n") + (1 if rc else 0)
+    slim_it["compacted"] = True
+    if superseded_by_mutation:
+        slim_it["supersededByMutation"] = True
+    return slim_it
+
+
+def _compact_results_list(results: list, *, latest_batch_size: int = 0) -> list:
+    """Compact older results and immediately fold stale/duplicate file reads.
+
+    Preserves the latest unmodified reads and the newest batch intact (never mutating `results` in place),
+    while immediately folding any `project.read` / `project.read_range` / `project.read_many` content that
+    has been superseded by a subsequent mutation on that path (or global undo/init/unscoped commit_stage)
+    or by a later identical read of the same path and range.
+    """
+    n = len(results)
+    keep = max(3, min(latest_batch_size, 5))
+    keep_full_from = max(0, n - keep)
+    all_paths_mutated = False
+    mutated_paths: set[str] = set()
+    seen_read_keys: set[tuple] = set()
+    out_rev: list = []
+
+    for idx in range(n - 1, -1, -1):
+        entry = results[idx]
+        if not isinstance(entry, dict):
+            out_rev.append(entry)
+            continue
+        tool_name = str(entry.get("tool") or "")
+        in_window = idx >= keep_full_from
+
+        if tool_name in ("project.read", "project.read_range"):
+            norm_p = normalize_target(entry.get("path") or entry.get("target") or "")
+            s_line = entry.get("startLine")
+            e_line = entry.get("endLine")
+            c_off = entry.get("charOffset")
+            r_key = (
+                (norm_p, s_line, e_line, c_off or 0)
+                if (s_line is not None or e_line is not None or c_off)
+                else (norm_p, "full")
+            )
+            if all_paths_mutated or (norm_p and norm_p in mutated_paths):
+                folded = _compact_result_entry(entry)
+                folded["supersededByMutation"] = True
+                out_rev.append(folded)
+            elif norm_p and entry.get("ok") is True and r_key in seen_read_keys:
+                folded = _compact_result_entry(entry)
+                folded["supersededByNewerRead"] = True
+                out_rev.append(folded)
+            elif not in_window:
+                out_rev.append(_compact_result_entry(entry))
+            else:
+                out_rev.append(entry)
+            if norm_p and entry.get("ok") is True:
+                seen_read_keys.add(r_key)
+        elif tool_name == "project.read_many":
+            if all_paths_mutated:
+                folded = _compact_result_entry(entry)
+                folded["supersededByMutation"] = True
+                out_rev.append(folded)
+            elif not in_window:
+                out_rev.append(_compact_result_entry(entry))
+            elif mutated_paths:
+                items_key = "items" if isinstance(entry.get("items"), list) else None
+                data_obj = entry.get("data") if isinstance(entry.get("data"), dict) else None
+                raw_items = entry.get("items") if items_key else (data_obj.get("items") if data_obj and isinstance(data_obj.get("items"), list) else None)
+                if isinstance(raw_items, list) and raw_items:
+                    mut_flags = [
+                        isinstance(it, dict) and bool(normalize_target(it.get("path") or "")) and normalize_target(it.get("path") or "") in mutated_paths
+                        for it in raw_items
+                    ]
+                    if all(mut_flags):
+                        folded = _compact_result_entry(entry)
+                        folded["supersededByMutation"] = True
+                        out_rev.append(folded)
+                    elif any(mut_flags):
+                        new_items = [
+                            _fold_read_many_item(it, superseded_by_mutation=True) if is_m and isinstance(it, dict) else it
+                            for it, is_m in zip(raw_items, mut_flags)
+                        ]
+                        cloned = dict(entry)
+                        if items_key:
+                            cloned["items"] = new_items
+                        elif data_obj is not None:
+                            cloned["data"] = {**data_obj, "items": new_items}
+                        out_rev.append(cloned)
+                    else:
+                        out_rev.append(entry)
+                else:
+                    out_rev.append(entry)
+            else:
+                out_rev.append(entry)
+        else:
+            out_rev.append(entry if in_window else _compact_result_entry(entry))
+
+        # Record mutations after evaluating this entry so a write never supersedes itself.
+        ok = entry.get("ok") is True
+        mut_flag = entry.get("mutated")
+        is_mut_ok = ok and (
+            mut_flag is True
+            or (
+                mut_flag is None
+                and tool_name in ("project.patch", "project.replace_file", "project.create", "operation.undo", "web.initialize")
+            )
+        )
+        if tool_name in ("project.patch", "project.replace_file", "project.create") and is_mut_ok:
+            nt = normalize_target(entry.get("path") or entry.get("target") or "")
+            if nt:
+                mutated_paths.add(nt)
+        elif tool_name == "project.commit_stage" and (is_mut_ok or entry.get("status") in ("partial", "unknown", "rolled_back")):
+            data_obj = entry.get("data") if isinstance(entry.get("data"), dict) else {}
+            affected: list[str] = []
+            for k_list in ("changedPaths", "affectedFiles"):
+                for src in (entry, data_obj):
+                    vals = src.get(k_list)
+                    if isinstance(vals, list):
+                        affected.extend(str(p) for p in vals if isinstance(p, str) and p.strip())
+            if affected:
+                for p in affected:
+                    np = normalize_target(p)
+                    if np:
+                        mutated_paths.add(np)
+            else:
+                all_paths_mutated = True
+        elif tool_name in ("operation.undo", "web.initialize") and (is_mut_ok or entry.get("status") in ("partial", "unknown")):
+            all_paths_mutated = True
+
+    out_rev.reverse()
+    return out_rev
+
+
 def _compact_prompt_payload(base: dict, *, latest_batch_size: int = 0) -> tuple[dict, dict]:
     """Drop empty default keys and trim older history to reduce prompt bloat without losing state or handles."""
     compact: dict = {}
@@ -591,12 +816,8 @@ def _compact_prompt_payload(base: dict, *, latest_batch_size: int = 0) -> tuple[
             # Do not discard the first result of a parallel observe batch before the model sees it.
             # Keep the newest group intact on first delivery, even above 24k.
             # One failed JSON decision can append a diagnostic without a new observation.
-            keep = max(3, min(latest_batch_size, 5))
-            keep_full_from = max(0, len(v) - keep)
-            compact["results"] = [
-                entry if idx >= keep_full_from else _compact_result_entry(entry)
-                for idx, entry in enumerate(v)
-            ]
+            # Fold stale file reads superseded by later mutations or identical newer reads immediately.
+            compact["results"] = _compact_results_list(v, latest_batch_size=latest_batch_size)
             continue
         compact[k] = v
     system_chars = len(SYSTEM)
@@ -940,6 +1161,7 @@ def _reconcile_recovered_write_failures(
     write_verified: bool,
     require_non_empty_studio_id: bool = False,
     session_id: str = "",
+    run_id: str = "",
     args: dict | None = None,
 ) -> tuple[list[dict], list[dict]]:
     """Move a prior write failure to recovered_failures when strict retry or candidate-chain conditions hold."""
@@ -950,6 +1172,7 @@ def _reconcile_recovered_write_failures(
     pid = str(project_id or "").strip()
     sid = str(studio_id or "").strip()
     sess = str(session_id or "").strip()
+    cur_rid = str(run_id or "").strip()
     d_obj = data if isinstance(data, dict) else {}
     a_obj = args if isinstance(args, dict) else {}
     recovered_cand_ids: set[str] = set()
@@ -968,6 +1191,7 @@ def _reconcile_recovered_write_failures(
         f_pid = str(f.get("projectId") or "").strip()
         f_sid = str(f.get("studioId") or "").strip()
         f_sess = str(f.get("sessionId") or "").strip()
+        f_rid = str(f.get("runId") or "").strip()
         f_cand = str(f.get("candidateId") or "").strip()
         f_code = str(f.get("errorCode") or "").strip().upper()
         provably_unmutated = (f.get("mutated") is False) and (f.get("status") in ("rejected", "conflict", "stale_target"))
@@ -982,6 +1206,18 @@ def _reconcile_recovered_write_failures(
             and f_code not in _FATAL_CONVERGENCE_CODES
             and provably_unmutated
         )
+        # Same-turn typo recovery strictly limited to operation.undo `operation_not_found` (mutated=False, status=rejected).
+        same_turn_undo_id_typo_match = (
+            not require_non_empty_studio_id
+            and tool_name == "operation.undo"
+            and f.get("tool") == "operation.undo"
+            and f_code == "OPERATION_NOT_FOUND"
+            and f.get("mutated") is False
+            and f.get("status") == "rejected"
+            and bool(f_pid and pid and f_pid == pid)
+            and bool(f_sess and sess and f_sess == sess)
+            and (not cur_rid or f_rid == cur_rid)
+        )
         same_project = (f_pid == pid) if (f_pid or pid) else (not require_non_empty_studio_id)
         if require_non_empty_studio_id:
             same_studio = bool(f_sid and sid and f_sid == sid)
@@ -989,7 +1225,7 @@ def _reconcile_recovered_write_failures(
             same_studio = (f_sid == sid) if (f_sid or sid) else True
         same_target = bool(f_tgt) and (f_tgt in verified_targets)
         same_tool_and_intent = (f.get("tool") == tool_name) and bool(intent) and (f_intent == intent)
-        if candidate_chain_match or (same_project and same_studio and same_target and same_tool_and_intent and provably_unmutated):
+        if candidate_chain_match or same_turn_undo_id_typo_match or (same_project and same_studio and same_target and same_tool_and_intent and provably_unmutated):
             recovered.append({**f, "recoveredByCallId": call_id, "recoveredTarget": op_target})
         else:
             kept.append(f)
@@ -1186,6 +1422,7 @@ async def decide(client, prompt, acc, ctx, agent):
         dict(
             attempt=attempt,
             elapsed=round(time.monotonic() - start, 3),
+            requested_model=result.get("requested_model") or getattr(getattr(client, "binding", None), "model", None),
             **{
                 k: result.get(k)
                 for k in (
@@ -1194,6 +1431,10 @@ async def decide(client, prompt, acc, ctx, agent):
                     "effective_effort",
                     "provider_request_id",
                     "cli_process_started",
+                    "process_spawn_sec",
+                    "first_transport_sec",
+                    "ttft_sec",
+                    "stream_tail_sec",
                 )
             },
         ),
@@ -1205,7 +1446,20 @@ async def decide(client, prompt, acc, ctx, agent):
         u_source = str(result.get("usage_source") or getattr(getattr(client, "binding", None), "provider", "") or "")
         extracted = _extract_provider_usage_fields(usage_raw, u_source)
         img_bytes_total = sum(int(x.get("bytes") or 0) for x in verified_sent if isinstance(x, dict)) if verified_sent else (0 if not image_specs else None)
-        turn_tel_ref.mark_event("firstModelText", at=t_tel_end)
+        raw_spawn = result.get("process_spawn_sec")
+        raw_first_tr = result.get("first_transport_sec")
+        raw_ttft = result.get("ttft_sec")
+        raw_tail = result.get("stream_tail_sec")
+        spawn_ms = round(float(raw_spawn) * 1000.0, 2) if isinstance(raw_spawn, (int, float)) else None
+        first_tr_ms = round(float(raw_first_tr) * 1000.0, 2) if isinstance(raw_first_tr, (int, float)) else None
+        ttft_ms = round(float(raw_ttft) * 1000.0, 2) if isinstance(raw_ttft, (int, float)) else None
+        tail_ms = round(float(raw_tail) * 1000.0, 2) if isinstance(raw_tail, (int, float)) else None
+        if isinstance(raw_first_tr, (int, float)):
+            turn_tel_ref.mark_event("firstTransportChunk", at=min(t_tel_end, t_tel_start + max(0.0, float(raw_first_tr))))
+        if isinstance(raw_ttft, (int, float)):
+            turn_tel_ref.mark_event("firstModelText", at=min(t_tel_end, t_tel_start + max(0.0, float(raw_ttft))))
+        else:
+            turn_tel_ref.mark_event("firstModelText", at=t_tel_end)
         turn_tel_ref.record_provider(
             provider=str(getattr(getattr(client, "binding", None), "provider", "") or ""),
             model=str(result.get("reported_model") or result.get("resolved_model") or getattr(getattr(client, "binding", None), "model", "") or ""),
@@ -1222,6 +1476,10 @@ async def decide(client, prompt, acc, ctx, agent):
             attempt_id=attempt,
             decision_step=ctx.get("_currentDecisionStep"),
             ok=True,
+            spawn_ms=spawn_ms,
+            first_transport_ms=first_tr_ms,
+            ttft_ms=ttft_ms,
+            stream_tail_ms=tail_ms,
         )
     return result["text"]
 
@@ -2863,6 +3121,7 @@ async def run(agent, req):
                     write_mutated=bool(r.get("mutated")),
                     write_verified=bool(r.get("verified")),
                     session_id=sid,
+                    run_id=rid,
                     args=d.args,
                 )
                 if newly_recovered:
@@ -3169,6 +3428,8 @@ async def run(agent, req):
         "lastBreakdown": last_prompt_breakdown,
     }
     turn_tel.mark_completed()
+    turn_tel_summary = turn_tel.summary()
+    timing_breakdown["channelTiming"] = turn_tel_summary.get("channelTiming")
     metrics = acc.finalize(duration_sec=round(total_turn_sec, 2))
     efficiency_profile = {
         "firstWriteSec": first_write_sec,
@@ -3190,7 +3451,7 @@ async def run(agent, req):
         timingBreakdown=timing_breakdown,
         promptProfile=prompt_profile,
         efficiencyProfile=efficiency_profile,
-        turnTelemetry=turn_tel.summary(),
+        turnTelemetry=turn_tel_summary,
     )
     effective_unresolved_failures = list(unresolved_failures)
     if (

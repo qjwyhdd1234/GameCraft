@@ -313,6 +313,45 @@ class TestB02TelemetryUnionsAndUsage(unittest.TestCase):
         self.assertNotIn("undoToken", serialized)
         self.assertNotIn("apiKey", serialized)
 
+    def test_channel_timing_separates_spawn_transport_ttft_and_stream_tail(self) -> None:
+        tel = telemetry.TurnTelemetry(turn_id="t_ch", project_id="p_ch", started_at=100.0)
+        tel.mark_event("sendStart", at=100.05)
+        tel.mark_event("firstTransportChunk", at=100.40)
+        tel.mark_event("firstModelText", at=102.05)
+        tel.record_provider(
+            provider="cli_codex",
+            model="gpt-6.3-astra",
+            started_at=100.05,
+            ended_at=103.55,
+            spawn_ms=120.0,
+            first_transport_ms=350.0,
+            ttft_ms=2000.0,
+            stream_tail_ms=1500.0,
+            usage_source="cli_codex",
+        )
+        tel.record_provider(
+            provider="cli_codex",
+            model="gpt-6.3-astra",
+            started_at=103.60,
+            ended_at=105.60,
+            spawn_ms=110.0,
+            first_transport_ms=300.0,
+            ttft_ms=1200.0,
+            stream_tail_ms=800.0,
+            usage_source="cli_codex",
+        )
+        tel.mark_completed(at=105.70)
+        s = tel.summary()
+        ct = s["channelTiming"]
+        self.assertEqual(ct["cliSpawnTotalMs"], 230.0)
+        self.assertEqual(ct["firstTransportMs"], 350.0)
+        self.assertEqual(ct["firstModelTextMs"], 2000.0)
+        self.assertEqual(ct["ttftTotalMs"], 3200.0)
+        self.assertEqual(ct["streamTailTotalMs"], 2300.0)
+        self.assertEqual(ct["providerLatencyMs"], 5500.0)
+        self.assertEqual(s["eventsMs"]["firstTransportChunk"], 400.0)
+        self.assertEqual(s["eventsMs"]["firstModelText"], 2050.0)
+
     def test_extract_provider_usage_fields_zero_vs_unknown(self) -> None:
         gem = loop_mod._extract_provider_usage_fields(
             {"promptTokenCount": 500, "candidatesTokenCount": 0, "cachedContentTokenCount": 120},
@@ -368,6 +407,15 @@ class TestB03StablePrefixAndCatalog(unittest.TestCase):
         val = compacted["project.stage"]
         self.assertIn("manifestDigest:string}", val)
         self.assertIn("baseVersion:string", val)
+        self.assertLess(len(val), len(long_sig))
+        self.assertTrue(val.endswith("}"))
+
+        short_sig = "{path:string} " + ("Verbose trailing prose description. " * 6)
+        compacted_short = loop_mod._safe_compact_prompt_tools({"project.read": (short_sig, None)}, max_desc_chars=260, max_prose_chars=40)
+        val_short = compacted_short["project.read"]
+        self.assertTrue(val_short.startswith("{path:string} "))
+        self.assertLess(len(val_short), len(short_sig))
+        self.assertTrue(val_short.endswith("…"))
 
     def test_prompt_budget_shadow_estimator(self) -> None:
         payload = {"tools": {"a": "b"}, "memoryFragment": {"state": "fresh", "entries": [{"title": "t"}]}, "results": []}
@@ -376,6 +424,287 @@ class TestB03StablePrefixAndCatalog(unittest.TestCase):
         self.assertEqual(est["overBudgetReason"], "")
         over = loop_mod.project_prompt_budget(payload, window_tokens=12000, output_reserve=8192, image_tokens=2048, safety_tokens=2048)
         self.assertEqual(over["overBudgetReason"], "estimated_input_exceeds_allowance")
+
+    def test_v01012_tool_catalog_lossless_compaction_keeps_all_web_tools(self) -> None:
+        from gas.agent.runtime import tools
+
+        ctx = {"engineKind": "web", "mode": "agent", "allowStudio": False, "worker": False, "projectId": "p", "sessionId": "s"}
+        reg = tools.registry(ctx)
+        compacted = loop_mod._safe_compact_prompt_tools(reg)
+        self.assertEqual(set(compacted.keys()), set(reg.keys()))
+        self.assertLess(len(loop_mod.encode(compacted)), 8326)
+        for name, (raw_desc, _handler) in reg.items():
+            val = compacted[name]
+            raw_text = " ".join(str(raw_desc or "").split())
+            raw_end = loop_mod._find_balanced_brace_end(raw_text)
+            if raw_end >= 0:
+                val_end = loop_mod._find_balanced_brace_end(val)
+                self.assertGreaterEqual(val_end, 0, f"{name} lost balanced parameter block")
+                self.assertEqual(val[: val_end + 1], loop_mod._compact_arg_block(raw_text[: raw_end + 1]), name)
+                self.assertEqual(val[: val_end + 1].count("{"), val[: val_end + 1].count("}"), name)
+
+    def test_v01012_superseded_and_duplicate_reads_fold_safely(self) -> None:
+        big_game = "\n".join(f"const speed_{i} = {i};" for i in range(180))
+        big_html = "<!doctype html>\n<html><body><canvas id='game'></canvas></body></html>\n"
+
+        # 1. project.patch on src/game.js folds stale read of src/game.js, preserves unmodified index.html,
+        #    and does not mutate the caller's original results list.
+        results = [
+            {
+                "tool": "project.read",
+                "ok": True,
+                "path": "src/game.js",
+                "version": "v1_game",
+                "summary": "Read UTF-8 text",
+                "content": big_game,
+            },
+            {
+                "tool": "project.read",
+                "ok": True,
+                "path": "index.html",
+                "version": "v1_html",
+                "summary": "Read UTF-8 text",
+                "content": big_html,
+            },
+            {
+                "tool": "project.patch",
+                "ok": True,
+                "mutated": True,
+                "path": "src/game.js",
+                "version": "v2_game",
+                "summary": "project.patch verified",
+                "undoable": True,
+            },
+        ]
+        compact, _bd = loop_mod._compact_prompt_payload({"results": results, "user": "speed"})
+        self.assertIn("content", results[0])
+        folded_game = compact["results"][0]
+        self.assertTrue(folded_game.get("compacted"))
+        self.assertTrue(folded_game.get("supersededByMutation"))
+        self.assertNotIn("content", folded_game)
+        self.assertEqual(folded_game["path"], "src/game.js")
+        self.assertEqual(folded_game["version"], "v1_game")
+        self.assertEqual(folded_game["lineCount"], 180)
+        self.assertEqual(folded_game["summary"], "Read UTF-8 text")
+        # Unmodified sibling read stays full!
+        self.assertEqual(compact["results"][1].get("content"), big_html)
+        self.assertFalse(compact["results"][1].get("compacted", False))
+        # Latest mutation receipt stays full!
+        self.assertEqual(compact["results"][2]["version"], "v2_game")
+
+        # 2. Failed / non-mutating patch MUST NOT fold valid read.
+        failed_patch = [
+            results[0],
+            {"tool": "project.patch", "ok": False, "mutated": False, "path": "src/game.js", "errorCode": "STALE_VERSION"},
+        ]
+        compact_fail, _ = loop_mod._compact_prompt_payload({"results": failed_patch, "user": "speed"})
+        self.assertEqual(compact_fail["results"][0].get("content"), big_game)
+
+        # 3. operation.undo folds all earlier reads in the window.
+        undo_results = [
+            results[0],
+            results[1],
+            {"tool": "operation.undo", "ok": True, "mutated": True, "target": "src/game.js", "summary": "undo verified"},
+        ]
+        compact_undo, _ = loop_mod._compact_prompt_payload({"results": undo_results, "user": "undo"})
+        self.assertTrue(compact_undo["results"][0].get("supersededByMutation"))
+        self.assertTrue(compact_undo["results"][1].get("supersededByMutation"))
+        self.assertNotIn("content", compact_undo["results"][0])
+        self.assertNotIn("content", compact_undo["results"][1])
+
+        # 4. Scoped project.commit_stage folds only changedPaths.
+        staged_results = [
+            results[0],
+            results[1],
+            {
+                "tool": "project.commit_stage",
+                "ok": True,
+                "mutated": True,
+                "changedPaths": ["src/game.js"],
+                "summary": "committed",
+            },
+        ]
+        compact_staged, _ = loop_mod._compact_prompt_payload({"results": staged_results, "user": "stage"})
+        self.assertTrue(compact_staged["results"][0].get("supersededByMutation"))
+        self.assertEqual(compact_staged["results"][1].get("content"), big_html)
+
+        # 5. project.read_many partially folds only the mutated item.
+        many_results = [
+            {
+                "tool": "project.read_many",
+                "ok": True,
+                "summary": "read 2",
+                "items": [
+                    {"path": "src/game.js", "ok": True, "revision": "v1_g", "content": big_game},
+                    {"path": "index.html", "ok": True, "revision": "v1_h", "content": big_html},
+                ],
+            },
+            results[2],
+        ]
+        compact_many, _ = loop_mod._compact_prompt_payload({"results": many_results, "user": "patch"})
+        m_items = compact_many["results"][0]["items"]
+        self.assertNotIn("content", m_items[0])
+        self.assertTrue(m_items[0].get("supersededByMutation"))
+        self.assertEqual(m_items[0]["lineCount"], 180)
+        self.assertEqual(m_items[1]["content"], big_html)
+
+        # 6. Duplicate identical read folds the older copy, while distinct ranges stay intact.
+        dup_results = [
+            {"tool": "project.read_range", "ok": True, "path": "src/game.js", "startLine": 1, "endLine": 100, "version": "v1", "content": "a" * 500},
+            {"tool": "project.read_range", "ok": True, "path": "src/game.js", "startLine": 101, "endLine": 200, "version": "v1", "content": "b" * 500},
+            {"tool": "project.read_range", "ok": True, "path": "src/game.js", "startLine": 1, "endLine": 100, "version": "v1", "content": "a" * 500},
+        ]
+        compact_dup, _ = loop_mod._compact_prompt_payload({"results": dup_results, "user": "read"})
+        self.assertTrue(compact_dup["results"][0].get("supersededByNewerRead"))
+        self.assertNotIn("content", compact_dup["results"][0])
+        self.assertEqual(compact_dup["results"][1]["content"], "b" * 500)
+        self.assertEqual(compact_dup["results"][2]["content"], "a" * 500)
+
+    def test_v01012_compact_result_entry_preserves_operation_history_ids(self) -> None:
+        entry = {
+            "tool": "operation.history",
+            "ok": True,
+            "summary": "已读取当前会话最近 1 条操作记录（其中 1 条可撤回）。",
+            "data": {
+                "operations": [
+                    {
+                        "operationId": "op_pub_123",
+                        "turnId": "run_abc_456",
+                        "tool": "project.patch",
+                        "target": "src/game.js",
+                        "state": "verified",
+                        "undoable": True,
+                        "turnOperationCount": 1,
+                        "undoToken": "secret_token_should_not_leak",
+                        "extraBlob": "x" * 500,
+                    }
+                ]
+            },
+        }
+        compacted = loop_mod._compact_result_entry(entry)
+        self.assertTrue(compacted.get("compacted"))
+        ops = compacted.get("data", {}).get("operations") or []
+        self.assertEqual(len(ops), 1)
+        self.assertEqual(ops[0]["operationId"], "op_pub_123")
+        self.assertEqual(ops[0]["turnId"], "run_abc_456")
+        self.assertEqual(ops[0]["tool"], "project.patch")
+        self.assertEqual(ops[0]["target"], "src/game.js")
+        self.assertEqual(ops[0]["state"], "verified")
+        self.assertTrue(ops[0]["undoable"])
+        self.assertEqual(ops[0]["turnOperationCount"], 1)
+        self.assertNotIn("undoToken", ops[0])
+        self.assertNotIn("extraBlob", ops[0])
+
+    def test_v01012_reconcile_recovers_same_turn_undo_operation_not_found_only(self) -> None:
+        base_fail = {
+            "tool": "operation.undo",
+            "effect": "undo",
+            "target": "call_typo_id",
+            "errorCode": "operation_not_found",
+            "status": "rejected",
+            "mutated": False,
+            "projectId": "p1",
+            "sessionId": "s1",
+            "runId": "run_same",
+            "writeIntentDigest": "intent_typo",
+            "callId": "call_fail_1",
+        }
+        # Negative cases that MUST stay unresolved.
+        conflict_fail = {**base_fail, "callId": "call_conflict", "errorCode": "undo_conflict", "status": "conflict"}
+        not_undoable_fail = {**base_fail, "callId": "call_nu", "errorCode": "not_undoable"}
+        mutated_fail = {**base_fail, "callId": "call_mut", "mutated": True}
+        cross_turn_fail = {**base_fail, "callId": "call_xturn", "runId": "run_other"}
+        cross_proj_fail = {**base_fail, "callId": "call_xproj", "projectId": "p2"}
+        cross_sess_fail = {**base_fail, "callId": "call_xsess", "sessionId": "s2"}
+
+        kept, recovered = loop_mod._reconcile_recovered_write_failures(
+            [base_fail, conflict_fail, not_undoable_fail, mutated_fail, cross_turn_fail, cross_proj_fail, cross_sess_fail],
+            tool_name="operation.undo",
+            op_target="src/game.js",
+            data={"target": "src/game.js"},
+            write_intent_digest="intent_real",
+            project_id="p1",
+            studio_id="",
+            call_id="call_ok",
+            write_ok=True,
+            write_mutated=True,
+            write_verified=True,
+            session_id="s1",
+            run_id="run_same",
+        )
+        self.assertEqual([f["callId"] for f in recovered], ["call_fail_1"])
+        self.assertEqual(
+            {f["callId"] for f in kept},
+            {"call_conflict", "call_nu", "call_mut", "call_xturn", "call_xproj", "call_xsess"},
+        )
+
+        # Cross-turn reconcile call (require_non_empty_studio_id=True) must NOT recover operation_not_found.
+        kept_ct, rec_ct = loop_mod._reconcile_recovered_write_failures(
+            [base_fail],
+            tool_name="operation.undo",
+            op_target="src/game.js",
+            data={"target": "src/game.js"},
+            write_intent_digest="intent_real",
+            project_id="p1",
+            studio_id="st1",
+            call_id="call_ok",
+            write_ok=True,
+            write_mutated=True,
+            write_verified=True,
+            require_non_empty_studio_id=True,
+            session_id="s1",
+            run_id="run_same",
+        )
+        self.assertEqual(len(rec_ct), 0)
+        self.assertEqual(len(kept_ct), 1)
+
+    def test_v01012_decide_records_requested_model_in_model_response(self) -> None:
+        from dataclasses import dataclass
+        from types import SimpleNamespace
+
+        @dataclass
+        class _FakeBinding:
+            provider: str
+            model: str
+            effort: str
+
+        recorded: list[tuple[str, str, dict]] = []
+
+        class _FakeJournal:
+            def event(self, run_id: str, kind: str, data: dict) -> None:
+                recorded.append((run_id, kind, data))
+
+        class _FakeAcc:
+            def add_usage(self, *a, **kw) -> None:
+                pass
+            def add_cli_result(self, *a, **kw) -> None:
+                pass
+
+        for provider_name, ret_payload, expected_req in (
+            (
+                "cli_agy",
+                {"text": '{"kind":"finish","message":"ok"}', "requested_model": "gemini-req-explicit", "resolved_model": "gemini-res"},
+                "gemini-req-explicit",
+            ),
+            (
+                "openai_compat",
+                {"text": '{"kind":"finish","message":"ok"}', "resolved_model": "gpt-resolved"},
+                "gpt-binding-fallback",
+            ),
+        ):
+            recorded.clear()
+            binding = _FakeBinding(provider=provider_name, model="gpt-binding-fallback", effort="high")
+            client = SimpleNamespace(
+                binding=binding,
+                ask=AsyncMock(return_value=ret_payload),
+            )
+            fake_agent = SimpleNamespace(journal=_FakeJournal())
+            ctx = {"runId": "run_req_model_test", "images": ()}
+            _run_async(loop_mod.decide(client, "{}", _FakeAcc(), ctx, fake_agent))
+            resp_events = [d for _r, k, d in recorded if k == "model.response"]
+            self.assertEqual(len(resp_events), 1)
+            self.assertEqual(resp_events[0]["requested_model"], expected_req)
+            self.assertEqual(resp_events[0]["resolved_model"], ret_payload["resolved_model"])
 
 
 class TestB04MultiFileStaging(unittest.TestCase):

@@ -448,6 +448,14 @@ class Journal:
             return dict(row) if row else None
 
     @staticmethod
+    def _row_opt(row, key, default=None):
+        try:
+            keys = row.keys()
+        except AttributeError:
+            return row.get(key, default) if isinstance(row, dict) else default
+        return row[key] if key in keys else default
+
+    @staticmethod
     def _public_operation_row(row, *, include_run_state=False):
         try:
             res = json.loads(row["result"]) if row["result"] else {}
@@ -476,6 +484,18 @@ class Journal:
             "summary": str(res.get("summary") or "")[:240],
             "updatedAt": row["updated"],
         }
+        changed_lines = str(res.get("changedLines") or "").strip()
+        if changed_lines:
+            item["changedLines"] = " ".join(changed_lines.split())[:160]
+        turn_reply = Journal._row_opt(row, "turn_reply")
+        if isinstance(turn_reply, str) and turn_reply.strip():
+            # Never echo raw undo tokens even if malformed text appeared in a reply.
+            cleaned = " ".join(turn_reply.split())
+            if cleaned and (not has_token or str(res.get("undoToken")) not in cleaned):
+                item["turnSummary"] = cleaned[:160]
+        turn_op_count = Journal._row_opt(row, "turn_op_count")
+        if isinstance(turn_op_count, int) and not isinstance(turn_op_count, bool) and turn_op_count >= 1:
+            item["turnOperationCount"] = turn_op_count
         if include_run_state:
             item["runState"] = run_state
         return item
@@ -485,7 +505,11 @@ class Journal:
         with self.connect() as c:
             rows = c.execute(
                 "SELECT op.id, op.run, op.tool, op.state, op.result, op.sequence, "
-                "r.state AS run_state, r.updated AS updated "
+                "r.state AS run_state, r.updated AS updated, "
+                "CASE WHEN r.response IS NOT NULL AND json_valid(r.response) "
+                "THEN json_extract(r.response, '$.reply') END AS turn_reply, "
+                "(SELECT COUNT(*) FROM agent_operations op2 "
+                " WHERE op2.run = op.run AND op2.tool != 'operation.undo') AS turn_op_count "
                 "FROM agent_operations op "
                 "JOIN agent_runs r ON r.run = op.run "
                 "WHERE r.session=? AND r.project=? "
@@ -494,8 +518,20 @@ class Journal:
                 (session, project, cap * 4 if undoable_only else cap),
             ).fetchall()
         items = []
+        tokens_by_run: dict[str, set[str]] = {}
+        for row in rows:
+            try:
+                raw_res = json.loads(row["result"]) if row["result"] else {}
+            except (TypeError, ValueError):
+                raw_res = {}
+            tok = raw_res.get("undoToken") if isinstance(raw_res, dict) else None
+            if isinstance(tok, str) and tok:
+                tokens_by_run.setdefault(str(row["run"] or ""), set()).add(tok)
         for row in rows:
             pub = self._public_operation_row(row)
+            run_tokens = tokens_by_run.get(pub["turnId"])
+            if run_tokens and "turnSummary" in pub and any(t in pub["turnSummary"] for t in run_tokens):
+                pub.pop("turnSummary", None)
             if undoable_only and not pub["undoable"]:
                 continue
             items.append(pub)
