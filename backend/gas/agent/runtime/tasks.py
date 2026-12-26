@@ -30,7 +30,17 @@ SCHEMAS: dict[str, str] = {
 }
 
 
-_INTERNAL_TASK_FIELDS = frozenset({"undoToken", "before", "after", "_visualAttachment"})
+_INTERNAL_TASK_FIELDS = frozenset(
+    {
+        "undoToken",
+        "before",
+        "after",
+        "_visualAttachment",
+        "approvalToken",
+        "grantToken",
+        "leaseToken",
+    }
+)
 
 
 def _sanitize_task_payload(obj: Any) -> Any:
@@ -70,9 +80,15 @@ def _err(summary: str) -> dict[str, Any]:
 
 
 def _project_continuity_summary(journal: Any, ctx: dict[str, Any], pid: str) -> dict[str, Any]:
-    """Read-only continuity snapshot scoped strictly to projectId (saved drafts, recent evidence, recent tasks)."""
+    """Read-only continuity snapshot scoped strictly to projectId (saved drafts, recent evidence, recent tasks).
+
+    Legacy drafts and evidence missing projectId are quarantined under unclaimed lists/counts
+    and never silently mixed into another project's continuity context.
+    """
     drafts_out: list[dict[str, Any]] = []
+    unowned_drafts_out: list[dict[str, Any]] = []
     evidence_out: list[dict[str, Any]] = []
+    unowned_evidence_count = 0
     tasks_out: list[dict[str, Any]] = []
 
     data_dir_raw = ctx.get("dataDir")
@@ -86,18 +102,31 @@ def _project_continuity_summary(journal: Any, ctx: dict[str, Any], pid: str) -> 
             for d in reversed(store.list_drafts()):
                 if d.get("status") != "ready" or not d.get("parts"):
                     continue
-                dpid = d.get("projectId") or (d.get("meta") or {}).get("projectId")
-                if dpid and str(dpid) != pid:
+                dpid = str(d.get("projectId") or (d.get("meta") or {}).get("projectId") or "").strip()
+                if not dpid:
+                    if len(unowned_drafts_out) < 5:
+                        unowned_drafts_out.append(
+                            {
+                                "draftId": d.get("draftId"),
+                                "versionId": d.get("versionId"),
+                                "name": d.get("name"),
+                                "ownershipStatus": "unclaimed",
+                                "shared": False,
+                            }
+                        )
                     continue
-                drafts_out.append(
-                    {
-                        "draftId": d.get("draftId"),
-                        "versionId": d.get("versionId"),
-                        "name": d.get("name"),
-                        "partCount": len(d.get("parts") or []),
-                    }
-                )
-                if len(drafts_out) >= 5:
+                if dpid != pid:
+                    continue
+                if len(drafts_out) < 5:
+                    drafts_out.append(
+                        {
+                            "draftId": d.get("draftId"),
+                            "versionId": d.get("versionId"),
+                            "name": d.get("name"),
+                            "partCount": len(d.get("parts") or []),
+                        }
+                    )
+                if len(drafts_out) >= 5 and len(unowned_drafts_out) >= 5:
                     break
         except Exception:
             pass
@@ -115,10 +144,14 @@ def _project_continuity_summary(journal: Any, ctx: dict[str, Any], pid: str) -> 
                         continue
                     if not isinstance(rec, dict):
                         continue
-                    if rec.get("projectId") and str(rec["projectId"]) != pid:
+                    ev_pid = str(rec.get("projectId") or "").strip()
+                    if not ev_pid:
+                        unowned_evidence_count += 1
+                        continue
+                    if ev_pid != pid:
                         continue
                     ev_sid = str(rec.get("sessionId") or "")
-                    same_session = (not ev_sid) or (not current_sid) or (ev_sid == current_sid)
+                    same_session = bool(ev_sid and current_sid and ev_sid == current_sid)
                     file_exists = Path(str(rec.get("path") or "")).is_file()
                     if same_session and file_exists:
                         access_status = "reopenable"
@@ -160,8 +193,11 @@ def _project_continuity_summary(journal: Any, ctx: dict[str, Any], pid: str) -> 
     return {
         "projectId": pid,
         "recentDrafts": drafts_out,
+        "unownedDrafts": unowned_drafts_out,
         "recentEvidence": evidence_out,
+        "unownedEvidenceCount": unowned_evidence_count,
         "recentTasks": tasks_out,
+        "inheritsApprovals": False,
     }
 
 
@@ -301,7 +337,11 @@ async def invoke(agent: Any, name: str, args: dict[str, Any], ctx: dict[str, Any
                     raise ValueError("未找到当前工程下的指定任务。")
                 ctx["activeTask"] = task
                 continuity = _project_continuity_summary(journal, ctx, pid)
-                extra: dict[str, Any] = {"scope": "project", "continuity": continuity}
+                extra: dict[str, Any] = {
+                    "scope": "project",
+                    "continuity": continuity,
+                    "inheritsApprovals": False,
+                }
                 if prev_session and prev_session != sid:
                     extra["resumedFromSession"] = prev_session
                 return _ok(f"已跨会话恢复工程任务 {task['id']}。", task, "resume", extra=extra)
