@@ -313,4 +313,83 @@ describe("Phase 2 Track C-07 ProjectMemoryPanel", () => {
     const errBanner = await screen.findByTestId("memory-error-banner");
     expect(errBanner.textContent).toContain("无权访问此工程记忆");
   });
+
+  it("P1-03: syncs enabled/mode from host response, shows settingsError, and disables controls while busy", async () => {
+    const onSyncSettings = vi.fn();
+    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      Response.json({
+        ok: true,
+        projectId: "proj_sync",
+        enabled: true,
+        mode: "auto",
+        items: [],
+        nextCursor: null,
+      })
+    );
+
+    const { rerender } = render(
+      <ProjectMemoryPanel
+        projectId="proj_sync"
+        enabled={true}
+        scopeMode="on_demand"
+        settingsBusy={false}
+        settingsError="保存失败，已回滚"
+        onToggleEnabled={vi.fn()}
+        onChangeScopeMode={vi.fn()}
+        onSyncSettings={onSyncSettings}
+      />
+    );
+
+    await waitFor(() => {
+      expect(onSyncSettings).toHaveBeenCalledWith({ enabled: true, mode: "auto" });
+    });
+    expect(screen.getByTestId("memory-settings-error").textContent).toContain("保存失败，已回滚");
+
+    rerender(
+      <ProjectMemoryPanel
+        projectId="proj_sync"
+        enabled={true}
+        scopeMode="auto"
+        settingsBusy={true}
+        onToggleEnabled={vi.fn()}
+        onChangeScopeMode={vi.fn()}
+      />
+    );
+    expect((screen.getByTestId("memory-toggle-enabled") as HTMLInputElement).disabled).toBe(true);
+    expect((screen.getByTestId("memory-scope-select") as HTMLSelectElement).disabled).toBe(true);
+  });
+
+  it("P1-03: api settings endpoints target per-project host routes and never touch shared localStorage", async () => {
+    const { api } = await import("../../api");
+    window.localStorage.setItem("gc_project_memory_enabled", "true");
+    window.localStorage.setItem("gc_project_memory_scope", "auto");
+
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input: any, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/api/projects/proj_A/memory/settings") && (!init?.method || init.method === "GET")) {
+        return Response.json({ ok: true, projectId: "proj_A", enabled: true, mode: "auto" });
+      }
+      if (url.endsWith("/api/projects/proj_B/memory/settings") && (!init?.method || init.method === "GET")) {
+        return Response.json({ ok: true, projectId: "proj_B", enabled: false, mode: "off" });
+      }
+      if (url.endsWith("/api/projects/proj_B/memory/settings") && init?.method === "PATCH") {
+        return Response.json({ ok: false, error: "persist_failed" }, { status: 500 });
+      }
+      return Response.json({ ok: true });
+    });
+
+    const a = await api.getProjectMemorySettings("proj_A");
+    const b = await api.getProjectMemorySettings("proj_B");
+    expect(a).toEqual({ ok: true, projectId: "proj_A", enabled: true, mode: "auto" });
+    expect(b).toEqual({ ok: true, projectId: "proj_B", enabled: false, mode: "off" });
+
+    await expect(api.updateProjectMemorySettings("proj_B", { enabled: true, mode: "on_demand" })).rejects.toThrow(/persist_failed/);
+    expect(fetchSpy).toHaveBeenCalledWith(
+      "/api/projects/proj_B/memory/settings",
+      expect.objectContaining({ method: "PATCH" })
+    );
+
+    window.localStorage.removeItem("gc_project_memory_enabled");
+    window.localStorage.removeItem("gc_project_memory_scope");
+  });
 });

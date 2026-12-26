@@ -297,21 +297,11 @@ export default function App() {
   const [rightTab, setRightTab] = useState<RightTab>("spatial");
   const [canvasKind, setCanvasKind] = useState<"design" | "asset" | "tuner">("design");
   const [drawerTab, setDrawerTab] = useState<DrawerTab>(null);
-  const [projectMemoryEnabled, setProjectMemoryEnabled] = useState<boolean>(() => {
-    try {
-      return window.localStorage.getItem("gc_project_memory_enabled") === "true";
-    } catch {
-      return false;
-    }
-  });
-  const [projectMemoryScopeMode, setProjectMemoryScopeMode] = useState<ProjectMemoryScopeMode>(() => {
-    try {
-      const saved = window.localStorage.getItem("gc_project_memory_scope");
-      return saved === "auto" || saved === "off" || saved === "on_demand" ? saved : "on_demand";
-    } catch {
-      return "on_demand";
-    }
-  });
+  const [projectMemoryEnabled, setProjectMemoryEnabled] = useState<boolean>(false);
+  const [projectMemoryScopeMode, setProjectMemoryScopeMode] = useState<ProjectMemoryScopeMode>("on_demand");
+  const [projectMemorySettingsBusy, setProjectMemorySettingsBusy] = useState<boolean>(false);
+  const [projectMemorySettingsError, setProjectMemorySettingsError] = useState<string | null>(null);
+  const projectMemorySettingsGenRef = useRef<number>(0);
   const [sessionMemoryForPanel, setSessionMemoryForPanel] = useState<SessionMemory | null>(null);
   const [hostActionInFlight, setHostActionInFlight] = useState<"build" | "export" | "preview" | null>(null);
   const [exportedRevByProject, setExportedRevByProject] = useState<Record<string, string>>({});
@@ -632,6 +622,77 @@ export default function App() {
       cancelled = true;
     };
   }, [activeProjectId, isWebProject]);
+
+  // Load host-owned per-project memory settings whenever activeProjectId changes (no shared localStorage truth).
+  useEffect(() => {
+    const reqGen = ++projectMemorySettingsGenRef.current;
+    setProjectMemoryEnabled(false);
+    setProjectMemoryScopeMode("on_demand");
+    setProjectMemorySettingsError(null);
+    if (!activeProjectId) return;
+    const pid = activeProjectId;
+    api.getProjectMemorySettings(pid)
+      .then((res) => {
+        if (reqGen !== projectMemorySettingsGenRef.current || activeProjectIdRef.current !== pid) return;
+        if (res && res.ok !== false) {
+          const nextEnabled = Boolean(res.enabled);
+          const nextMode: ProjectMemoryScopeMode =
+            res.mode === "off" || res.mode === "on_demand" || res.mode === "auto"
+              ? res.mode
+              : (nextEnabled ? "on_demand" : "off");
+          setProjectMemoryEnabled(nextEnabled);
+          setProjectMemoryScopeMode(nextMode);
+        }
+      })
+      .catch((err: any) => {
+        if (reqGen !== projectMemorySettingsGenRef.current || activeProjectIdRef.current !== pid) return;
+        setProjectMemorySettingsError(err?.message || "读取项目记忆配置失败");
+      });
+  }, [activeProjectId]);
+
+  const updateHostProjectMemorySettings = async (patch: {
+    enabled?: boolean;
+    mode?: ProjectMemoryScopeMode;
+  }) => {
+    const pid = activeProjectIdRef.current;
+    if (!pid || projectMemorySettingsBusy) return;
+    const prevEnabled = projectMemoryEnabled;
+    const prevMode = projectMemoryScopeMode;
+    const reqGen = ++projectMemorySettingsGenRef.current;
+    setProjectMemorySettingsBusy(true);
+    setProjectMemorySettingsError(null);
+    try {
+      const res = await api.updateProjectMemorySettings(pid, patch);
+      if (reqGen !== projectMemorySettingsGenRef.current || activeProjectIdRef.current !== pid) return;
+      if (!res || res.ok === false) {
+        throw new Error(res?.error || "宿主拒绝保存记忆配置");
+      }
+      const nextEnabled = Boolean(res.enabled);
+      const nextMode: ProjectMemoryScopeMode =
+        res.mode === "off" || res.mode === "on_demand" || res.mode === "auto"
+          ? res.mode
+          : (nextEnabled ? "on_demand" : "off");
+      setProjectMemoryEnabled(nextEnabled);
+      setProjectMemoryScopeMode(nextMode);
+      if (typeof patch.enabled === "boolean") {
+        showToast(nextEnabled ? "已开启项目记忆（仅限当前工程）" : "已关闭项目记忆，基本功能仍完整可用");
+      } else if (patch.mode) {
+        const modeLabel = nextMode === "auto" ? "少量已确认自动注入" : nextMode === "on_demand" ? "仅按需查询" : "关闭";
+        showToast(`项目记忆模式已更新为：${modeLabel}`);
+      }
+    } catch (err: any) {
+      if (reqGen !== projectMemorySettingsGenRef.current || activeProjectIdRef.current !== pid) return;
+      setProjectMemoryEnabled(prevEnabled);
+      setProjectMemoryScopeMode(prevMode);
+      const msg = err?.message || "保存项目记忆配置失败，已恢复原状态";
+      setProjectMemorySettingsError(msg);
+      showToast(`记忆配置未生效：${msg}`);
+    } finally {
+      if (reqGen === projectMemorySettingsGenRef.current) {
+        setProjectMemorySettingsBusy(false);
+      }
+    }
+  };
 
   // Fetch current session summary only when the Project Memory drawer is open.
   useEffect(() => {
@@ -4689,14 +4750,13 @@ export default function App() {
               })()}
               enabled={projectMemoryEnabled}
               scopeMode={projectMemoryScopeMode}
-              onToggleEnabled={(next) => {
-                setProjectMemoryEnabled(next);
-                try { window.localStorage.setItem("gc_project_memory_enabled", String(next)); } catch {}
-                showToast(next ? "已开启项目记忆（仅限当前工程）" : "已关闭项目记忆，基本功能仍完整可用");
-              }}
-              onChangeScopeMode={(next) => {
-                setProjectMemoryScopeMode(next);
-                try { window.localStorage.setItem("gc_project_memory_scope", next); } catch {}
+              settingsBusy={projectMemorySettingsBusy}
+              settingsError={projectMemorySettingsError}
+              onToggleEnabled={(next) => void updateHostProjectMemorySettings({ enabled: next, mode: next ? (projectMemoryScopeMode === "off" ? "on_demand" : projectMemoryScopeMode) : "off" })}
+              onChangeScopeMode={(next) => void updateHostProjectMemorySettings({ mode: next, enabled: next !== "off" })}
+              onSyncSettings={(s) => {
+                setProjectMemoryEnabled(s.enabled);
+                setProjectMemoryScopeMode(s.mode);
               }}
               onToast={showToast}
               onOpenFile={(relPath) => {

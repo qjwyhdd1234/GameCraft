@@ -31,6 +31,8 @@ import type {
   WebPreviewState,
   ProjectMemoryItem,
   ProjectMemoryListResponse,
+  ProjectMemoryScopeMode,
+  ProjectMemorySettingsResponse,
   ProjectMemoryUpdatePayload,
   QaSecurityReport,
   QaUiReport,
@@ -1146,6 +1148,22 @@ export const api = {
         ...(expectedEpoch !== undefined ? { expectedEpoch } : {}),
       }),
     }),
+  setWebPreviewTakeover: (
+    projectId: string | undefined,
+    takenOver: boolean,
+    reason?: string,
+    expectedEpoch?: number
+  ) =>
+    req<{ ok: boolean; takeover?: any; state?: WebPreviewState }>("/api/web/preview/takeover", {
+      method: "POST",
+      body: JSON.stringify({
+        ...(projectId ? { projectId } : {}),
+        takenOver,
+        owner: takenOver ? "user" : "none",
+        ...(reason ? { reason } : {}),
+        ...(expectedEpoch !== undefined ? { expectedEpoch } : {}),
+      }),
+    }),
   openWebPreviewWindow: (projectId?: string) =>
     req<{ ok: boolean; error?: string; window?: any; state: WebPreviewState }>("/api/web/preview/open-window", {
       method: "POST",
@@ -1222,7 +1240,11 @@ export const api = {
     return {
       ok: raw?.ok !== false,
       projectId: raw?.projectId ?? raw?.project_id ?? projectId,
-      enabled: raw?.enabled,
+      enabled: typeof raw?.enabled === "boolean" ? raw.enabled : undefined,
+      mode:
+        raw?.mode === "off" || raw?.mode === "on_demand" || raw?.mode === "auto"
+          ? raw.mode
+          : undefined,
       memoryEpoch: raw?.memoryEpoch ?? raw?.memory_epoch,
       indexEpoch: raw?.indexEpoch ?? raw?.index_epoch,
       items,
@@ -1275,5 +1297,20 @@ export const api = {
     req<{ ok: boolean; indexedNodes?: number; indexEpoch?: number; error?: string }>(
       `/api/projects/${encodeURIComponent(projectId)}/memory/rebuild-index`,
       { method: "POST", body: JSON.stringify({}) }
+    ),
+  getProjectMemorySettings: (projectId: string) =>
+    req<ProjectMemorySettingsResponse>(
+      `/api/projects/${encodeURIComponent(projectId)}/memory/settings`
+    ),
+  updateProjectMemorySettings: (
+    projectId: string,
+    patch: { enabled?: boolean; mode?: ProjectMemoryScopeMode }
+  ) =>
+    req<ProjectMemorySettingsResponse>(
+      `/api/projects/${encodeURIComponent(projectId)}/memory/settings`,
+      {
+        method: "PATCH",
+        body: JSON.stringify(patch),
+      }
     ),
 };

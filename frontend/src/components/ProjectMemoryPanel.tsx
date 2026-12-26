@@ -28,8 +28,11 @@ export interface ProjectMemoryPanelProps {
   referencedMemoryIds?: string[];
   enabled: boolean;
   scopeMode: ProjectMemoryScopeMode;
-  onToggleEnabled: (next: boolean) => void;
-  onChangeScopeMode: (next: ProjectMemoryScopeMode) => void;
+  settingsBusy?: boolean;
+  settingsError?: string | null;
+  onToggleEnabled: (next: boolean) => void | Promise<void>;
+  onChangeScopeMode: (next: ProjectMemoryScopeMode) => void | Promise<void>;
+  onSyncSettings?: (settings: { enabled: boolean; mode: ProjectMemoryScopeMode }) => void;
   onToast?: (msg: string) => void;
   onOpenFile?: (relPath: string) => void;
   onOpenReceipt?: (opId: string) => void;
@@ -80,8 +83,11 @@ export const ProjectMemoryPanel: React.FC<ProjectMemoryPanelProps> = ({
   referencedMemoryIds = [],
   enabled,
   scopeMode,
+  settingsBusy = false,
+  settingsError = null,
   onToggleEnabled,
   onChangeScopeMode,
+  onSyncSettings,
   onToast,
   onOpenFile,
   onOpenReceipt,
@@ -125,6 +131,9 @@ export const ProjectMemoryPanel: React.FC<ProjectMemoryPanelProps> = ({
         setMemoryEpoch(res.memoryEpoch);
         setNextCursor(res.nextCursor ?? null);
         setItems((prev) => (opts?.append ? [...prev, ...res.items] : res.items));
+        if (typeof res.enabled === "boolean" && res.mode) {
+          onSyncSettings?.({ enabled: res.enabled, mode: res.mode });
+        }
       } catch (err: any) {
         if (myGen !== reqGenRef.current) return;
         const status = err?.status;
@@ -460,6 +469,7 @@ export const ProjectMemoryPanel: React.FC<ProjectMemoryPanelProps> = ({
               type="checkbox"
               data-testid="memory-toggle-enabled"
               checked={enabled}
+              disabled={settingsBusy}
               onChange={(e) => onToggleEnabled(e.target.checked)}
             />
             <span>{enabled ? "已开启" : "已关闭"}</span>
@@ -468,7 +478,7 @@ export const ProjectMemoryPanel: React.FC<ProjectMemoryPanelProps> = ({
             aria-label="项目记忆作用域"
             data-testid="memory-scope-select"
             value={enabled ? scopeMode : "off"}
-            disabled={!enabled}
+            disabled={!enabled || settingsBusy}
             onChange={(e) => onChangeScopeMode(e.target.value as ProjectMemoryScopeMode)}
           >
             <option value="on_demand">仅按需查询</option>
@@ -522,6 +532,13 @@ export const ProjectMemoryPanel: React.FC<ProjectMemoryPanelProps> = ({
           >
             重新加载最新修订
           </button>
+        </div>
+      )}
+
+      {settingsError && (
+        <div className="pm-error-banner" role="alert" data-testid="memory-settings-error">
+          <AlertTriangle size={14} />
+          <span>{settingsError}</span>
         </div>
       )}
 

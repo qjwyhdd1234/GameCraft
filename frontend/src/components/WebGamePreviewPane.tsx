@@ -97,10 +97,35 @@ export const WebGamePreviewPane: React.FC<WebGamePreviewPaneProps> = ({
   const [runtimeError, setRuntimeError] = useState<string>("");
   const [appChangeNote, setAppChangeNote] = useState<string>("");
   const [exportChoiceOpen, setExportChoiceOpen] = useState<boolean>(false);
+  const [bridgeStatus, setBridgeStatus] = useState<{
+    pageConnected?: boolean;
+    frameVisible?: boolean;
+    focusOwner?: string;
+    userTakenOver?: boolean;
+    lastClientAckSeq?: number;
+  } | null>(null);
 
   const running = Boolean(webState?.running && webState?.url);
   const inputOwner = (webState?.inputOwner || "none") as "user" | "ai" | "none" | string;
   const inputEpoch = Number(webState?.inputEpoch || 0);
+  const effectivePageConnected =
+    typeof bridgeStatus?.pageConnected === "boolean"
+      ? bridgeStatus.pageConnected
+      : typeof webState?.pageConnected === "boolean"
+        ? webState.pageConnected
+        : undefined;
+  const effectiveFocusOwner =
+    bridgeStatus?.focusOwner || webState?.focusOwner || inputOwner;
+  const effectiveUserTakenOver = Boolean(
+    bridgeStatus?.userTakenOver || webState?.userTakenOver || inputOwner === "user"
+  );
+  const effectiveLastClientAckSeq =
+    typeof bridgeStatus?.lastClientAckSeq === "number"
+      ? bridgeStatus.lastClientAckSeq
+      : typeof webState?.lastClientAckSeq === "number"
+        ? webState.lastClientAckSeq
+        : undefined;
+  const noConnectedClient = Boolean(running && effectivePageConnected === false);
   const revisionMismatch = Boolean(
     running &&
       webState?.currentSourceRevision &&
@@ -125,6 +150,17 @@ export const WebGamePreviewPane: React.FC<WebGamePreviewPaneProps> = ({
     [iframeToken]
   );
 
+  const notifyIframeTakeover = useCallback((takenOver: boolean, reason: string) => {
+    try {
+      iframeRef.current?.contentWindow?.postMessage(
+        { type: "gamecraft:takeover", takenOver, reason },
+        "*"
+      );
+    } catch {
+      // ignore cross-origin postMessage errors
+    }
+  }, []);
+
   // Reset runtime readiness when preview stops, reloads, or switches projects
   useEffect(() => {
     hasReceivedInputRef.current = false;
@@ -132,6 +168,7 @@ export const WebGamePreviewPane: React.FC<WebGamePreviewPaneProps> = ({
     lastAppliedChangeSeqRef.current = 0;
     setAppChangeNote("");
     setExportChoiceOpen(false);
+    setBridgeStatus(null);
     if (!running) {
       setRuntimeState("idle");
       setRuntimeError("");
@@ -144,14 +181,19 @@ export const WebGamePreviewPane: React.FC<WebGamePreviewPaneProps> = ({
   const releaseUserControl = useCallback(
     async (focusChat = false) => {
       sendIframeCmd("release_keys");
+      notifyIframeTakeover(false, focusChat ? "escape_or_return_to_chat" : "release_control");
       try {
         iframeRef.current?.blur();
       } catch {
         // ignore
       }
-      if (inputOwner === "user" && projectId) {
+      if (effectiveUserTakenOver && projectId) {
         try {
-          const res = await api.takeoverWebPreview(projectId, "none", inputEpoch);
+          const reason = focusChat ? "escape_or_return_to_chat" : "release_control";
+          const res =
+            typeof api.setWebPreviewTakeover === "function"
+              ? await api.setWebPreviewTakeover(projectId, false, reason, inputEpoch)
+              : await api.takeoverWebPreview(projectId, "none", inputEpoch);
           if (res?.state) onStateChange(res.state);
         } catch {
           // ignore
@@ -161,15 +203,30 @@ export const WebGamePreviewPane: React.FC<WebGamePreviewPaneProps> = ({
         onReturnToChat();
       }
     },
-    [sendIframeCmd, inputOwner, inputEpoch, projectId, onStateChange, onReturnToChat]
+    [sendIframeCmd, notifyIframeTakeover, effectiveUserTakenOver, inputEpoch, projectId, onStateChange, onReturnToChat]
   );
 
   // Listen to real runtime events & Escape key from inside the isolated preview iframe (strict source & token contract)
   useEffect(() => {
     const onMessage = (ev: MessageEvent) => {
       const data = ev.data;
-      if (!data || typeof data !== "object" || data.type !== "gc_preview_event") return;
+      if (!data || typeof data !== "object") return;
       const activeWin = iframeRef.current?.contentWindow;
+      if (data.type === "gamecraft:preview_bridge_status") {
+        if (activeWin && ev.source && ev.source !== activeWin) return;
+        setBridgeStatus((prev) => ({
+          pageConnected: typeof data.pageConnected === "boolean" ? data.pageConnected : prev?.pageConnected,
+          frameVisible: typeof data.frameVisible === "boolean" ? data.frameVisible : prev?.frameVisible,
+          focusOwner: typeof data.focusOwner === "string" ? data.focusOwner : prev?.focusOwner,
+          userTakenOver: typeof data.userTakenOver === "boolean" ? data.userTakenOver : prev?.userTakenOver,
+          lastClientAckSeq: typeof data.lastClientAckSeq === "number" ? data.lastClientAckSeq : prev?.lastClientAckSeq,
+        }));
+        if (data.pageConnected === true && running) {
+          setRuntimeState((prev) => (prev === "idle" || prev === "loading" ? "loaded" : prev));
+        }
+        return;
+      }
+      if (data.type !== "gc_preview_event") return;
       if (!activeWin || !ev.source || ev.source !== activeWin) return;
       if (!data.token || data.token !== iframeToken) return;
       if (data.event === "escape_pressed") {
@@ -197,12 +254,15 @@ export const WebGamePreviewPane: React.FC<WebGamePreviewPaneProps> = ({
         }
         // Receiving pointer/keyboard input only proves input arrived, never that app logic responded.
         setRuntimeState((prev) => (prev === "error" || prev === "app_changed" ? prev : "input_received"));
-        if (data.event === "pointer_down" && inputOwner !== "user" && projectId) {
-          api.takeoverWebPreview(projectId, "user")
-            .then((res) => {
-              if (res?.state) onStateChange(res.state);
-            })
-            .catch(() => {});
+        if (data.event === "pointer_down" && !effectiveUserTakenOver && projectId) {
+          notifyIframeTakeover(true, "pointer_down");
+          const p =
+            typeof api.setWebPreviewTakeover === "function"
+              ? api.setWebPreviewTakeover(projectId, true, "pointer_down")
+              : api.takeoverWebPreview(projectId, "user");
+          p.then((res) => {
+            if (res?.state) onStateChange(res.state);
+          }).catch(() => {});
         }
       } else if (data.event === "app_changed") {
         if (!running) return;
@@ -370,10 +430,16 @@ export const WebGamePreviewPane: React.FC<WebGamePreviewPaneProps> = ({
     setBusyAction("takeover");
     try {
       const nextOwner = isUserControl ? "none" : "user";
+      const nextTakenOver = nextOwner === "user";
+      notifyIframeTakeover(nextTakenOver, nextTakenOver ? "user_takeover_button" : "user_release_button");
       if (nextOwner === "none") {
         sendIframeCmd("release_keys");
       }
-      const res = await api.takeoverWebPreview(projectId, nextOwner);
+      const reason = nextTakenOver ? "user_takeover_button" : "user_release_button";
+      const res =
+        typeof api.setWebPreviewTakeover === "function"
+          ? await api.setWebPreviewTakeover(projectId, nextTakenOver, reason)
+          : await api.takeoverWebPreview(projectId, nextOwner);
       if (res?.state) onStateChange(res.state);
       if (nextOwner === "user") {
         window.setTimeout(() => {
@@ -486,6 +552,8 @@ export const WebGamePreviewPane: React.FC<WebGamePreviewPaneProps> = ({
 
   const statusText = !running
     ? "预览未运行"
+    : noConnectedClient
+    ? "服务已启动 · 未连接页面"
     : runtimeState === "error"
     ? "加载/运行失败"
     : runtimeState === "app_changed"
@@ -543,9 +611,31 @@ export const WebGamePreviewPane: React.FC<WebGamePreviewPaneProps> = ({
           >
             rev {shortRev(running ? webState?.sourceRevision : webState?.currentSourceRevision)}
           </span>
-          <span className={`web-owner-chip owner-${inputOwner}`} data-testid="web-focus-owner">
-            <Hand size={11} /> {ownerLabel}
+          <span className={`web-owner-chip owner-${effectiveFocusOwner}`} data-testid="web-focus-owner">
+            <Hand size={11} /> {effectiveUserTakenOver ? `用户接管 (#${inputEpoch})` : ownerLabel}
           </span>
+          {running && (
+            <span
+              className="web-meta-chip"
+              data-testid="web-page-conn-status"
+              title="来自预览桥接的真实页面连接状态"
+            >
+              {effectivePageConnected === true
+                ? "页面已连接"
+                : effectivePageConnected === false
+                  ? "未连接页面"
+                  : "等待页面连接"}
+            </span>
+          )}
+          {effectiveLastClientAckSeq !== undefined && (
+            <span
+              className="web-meta-chip"
+              data-testid="web-client-ack-badge"
+              title="最近一次真实客户端确认派发的输入序号"
+            >
+              ACK #{effectiveLastClientAckSeq}
+            </span>
+          )}
           {stale && (
             <button
               type="button"
@@ -687,6 +777,15 @@ export const WebGamePreviewPane: React.FC<WebGamePreviewPaneProps> = ({
       )}
 
       {/* Non-destructive Build Error Banner */}
+      {noConnectedClient && (
+        <div className="web-error-banner" role="status" data-testid="web-no-client-banner">
+          <AlertTriangle size={14} />
+          <div className="web-error-text">
+            <strong>预览服务已启动但未连接页面</strong>：当前未检测到可见客户端，输入无法送达或确认。
+          </div>
+        </div>
+      )}
+
       {webState?.lastBuildError && (
         <div className="web-error-banner" role="alert" data-testid="web-build-error-banner">
           <AlertTriangle size={14} />
@@ -698,7 +797,17 @@ export const WebGamePreviewPane: React.FC<WebGamePreviewPaneProps> = ({
       )}
 
       {/* Main Isolated Game Stage */}
-      <div className={`web-preview-stage ${isUserControl ? "is-focused" : ""}`}>
+      <div
+        className={`web-preview-stage ${isUserControl ? "is-focused" : ""}`}
+        onMouseDown={() => {
+          if (running && !effectiveUserTakenOver && projectId) {
+            notifyIframeTakeover(true, "user_stage_click");
+            if (typeof api.setWebPreviewTakeover === "function") {
+              void api.setWebPreviewTakeover(projectId, true, "user_stage_click").catch(() => {});
+            }
+          }
+        }}
+      >
         {running ? (
           <>
             <iframe

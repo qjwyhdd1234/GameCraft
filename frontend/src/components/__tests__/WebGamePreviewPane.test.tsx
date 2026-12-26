@@ -10,6 +10,7 @@ const mockApi = vi.hoisted(() => ({
   stopWebPreview: vi.fn(),
   reloadWebPreview: vi.fn(),
   takeoverWebPreview: vi.fn(),
+  setWebPreviewTakeover: vi.fn(),
   openWebPreviewWindow: vi.fn(),
   exportWebProject: vi.fn(),
   openWebExportDir: vi.fn(),
@@ -387,9 +388,9 @@ describe("WebGamePreviewPane", () => {
   it("releases user control cleanly on bridge escape_pressed message from focused iframe", async () => {
     const onStateChange = vi.fn();
     const onReturnToChat = vi.fn();
-    mockApi.takeoverWebPreview.mockResolvedValue({
+    mockApi.setWebPreviewTakeover.mockResolvedValue({
       ok: true,
-      state: { ...baseRunningState, inputOwner: "none", inputEpoch: 2 },
+      state: { ...baseRunningState, inputOwner: "none", inputEpoch: 2, userTakenOver: false },
     });
 
     render(
@@ -414,7 +415,7 @@ describe("WebGamePreviewPane", () => {
         })
       );
     });
-    expect(mockApi.takeoverWebPreview).not.toHaveBeenCalled();
+    expect(mockApi.setWebPreviewTakeover).not.toHaveBeenCalled();
 
     // Valid source + valid token releases user control
     act(() => {
@@ -427,7 +428,7 @@ describe("WebGamePreviewPane", () => {
     });
 
     await waitFor(() => {
-      expect(mockApi.takeoverWebPreview).toHaveBeenCalledWith("proj_web_1", "none", 1);
+      expect(mockApi.setWebPreviewTakeover).toHaveBeenCalledWith("proj_web_1", false, "escape_or_return_to_chat", 1);
       expect(onReturnToChat).toHaveBeenCalledTimes(1);
     });
   });
@@ -458,14 +459,14 @@ describe("WebGamePreviewPane", () => {
 
   it("toggles takeover and release controls cleanly between none and user", async () => {
     const onStateChange = vi.fn();
-    mockApi.takeoverWebPreview
+    mockApi.setWebPreviewTakeover
       .mockResolvedValueOnce({
         ok: true,
-        state: { ...baseRunningState, inputOwner: "user", inputEpoch: 2 },
+        state: { ...baseRunningState, inputOwner: "user", inputEpoch: 2, userTakenOver: true },
       })
       .mockResolvedValueOnce({
         ok: true,
-        state: { ...baseRunningState, inputOwner: "none", inputEpoch: 3 },
+        state: { ...baseRunningState, inputOwner: "none", inputEpoch: 3, userTakenOver: false },
       });
 
     const { rerender } = render(
@@ -479,16 +480,23 @@ describe("WebGamePreviewPane", () => {
       />
     );
 
+    const iframe = screen.getByTestId("web-preview-iframe") as HTMLIFrameElement;
+    const postMsgSpy = vi.spyOn(iframe.contentWindow!, "postMessage");
+
     fireEvent.click(screen.getByTestId("web-takeover-btn"));
     await waitFor(() => {
-      expect(mockApi.takeoverWebPreview).toHaveBeenCalledWith("proj_web_1", "user");
+      expect(mockApi.setWebPreviewTakeover).toHaveBeenCalledWith("proj_web_1", true, "user_takeover_button");
+      expect(postMsgSpy).toHaveBeenCalledWith(
+        { type: "gamecraft:takeover", takenOver: true, reason: "user_takeover_button" },
+        "*"
+      );
     });
 
     rerender(
       <WebGamePreviewPane
         projectId="proj_web_1"
         projectName="星际避航者"
-        webState={{ ...baseRunningState, inputOwner: "user", inputEpoch: 2 }}
+        webState={{ ...baseRunningState, inputOwner: "user", inputEpoch: 2, userTakenOver: true }}
         onStateChange={onStateChange}
         onReturnToChat={vi.fn()}
         onToast={vi.fn()}
@@ -498,7 +506,45 @@ describe("WebGamePreviewPane", () => {
     expect(screen.getByTestId("web-takeover-btn").textContent).toContain("释放控制");
     fireEvent.click(screen.getByTestId("web-takeover-btn"));
     await waitFor(() => {
-      expect(mockApi.takeoverWebPreview).toHaveBeenCalledWith("proj_web_1", "none");
+      expect(mockApi.setWebPreviewTakeover).toHaveBeenCalledWith("proj_web_1", false, "user_release_button");
     });
+  });
+
+  it("P1-02: displays explicit no-client banner when pageConnected=false and surfaces real clientAckSeq from bridge status", () => {
+    render(
+      <WebGamePreviewPane
+        projectId="proj_web_1"
+        projectName="星际避航者"
+        webState={{ ...baseRunningState, pageConnected: false, frameVisible: false }}
+        onStateChange={vi.fn()}
+        onReturnToChat={vi.fn()}
+        onToast={vi.fn()}
+      />
+    );
+
+    expect(screen.getByTestId("web-no-client-banner").textContent).toContain("未连接页面");
+    expect(screen.getByTestId("web-page-conn-status").textContent).toBe("未连接页面");
+    expect(screen.getByTestId("web-runtime-status").textContent).toContain("未连接页面");
+
+    const iframe = screen.getByTestId("web-preview-iframe") as HTMLIFrameElement;
+    act(() => {
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          source: iframe.contentWindow,
+          data: {
+            type: "gamecraft:preview_bridge_status",
+            pageConnected: true,
+            frameVisible: true,
+            focusOwner: "ai",
+            userTakenOver: false,
+            lastClientAckSeq: 7,
+          },
+        })
+      );
+    });
+
+    expect(screen.queryByTestId("web-no-client-banner")).toBeNull();
+    expect(screen.getByTestId("web-page-conn-status").textContent).toBe("页面已连接");
+    expect(screen.getByTestId("web-client-ack-badge").textContent).toBe("ACK #7");
   });
 });

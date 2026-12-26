@@ -1669,6 +1669,11 @@ export interface WebPreviewState {
   fileCount?: number;
   recentBuilds?: string[];
   recentExports?: string[];
+  pageConnected?: boolean;
+  frameVisible?: boolean;
+  focusOwner?: "user" | "ai" | "none" | string;
+  userTakenOver?: boolean;
+  lastClientAckSeq?: number;
 }
 
 // Phase 2 Track A-03: Host-driven delivery lifecycle & staleness contract
@@ -1762,11 +1767,20 @@ export interface ProjectMemoryListResponse {
   ok: boolean;
   projectId?: string;
   enabled?: boolean;
+  mode?: ProjectMemoryScopeMode;
   memoryEpoch?: number;
   indexEpoch?: number;
   items: ProjectMemoryItem[];
   nextCursor?: string | null;
   total?: number;
+  error?: string;
+}
+
+export interface ProjectMemorySettingsResponse {
+  ok: boolean;
+  projectId: string;
+  enabled: boolean;
+  mode: ProjectMemoryScopeMode;
   error?: string;
 }
 
