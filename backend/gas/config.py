@@ -341,6 +341,7 @@ def default_config(registry: dict[str, Any] | None = None) -> dict[str, Any]:
     return {
         "activeProjectId": projects[0]["id"],
         "projects": projects,
+        "projectMemorySettings": {},
         "engine": {
             # "cli_agy" | "cli_codex" | "gemini_api" | "openai_compat" | "custom:<id>"
             "provider": "cli_agy",
@@ -561,6 +562,65 @@ class ConfigStore:
         """Return config with API keys and sensitive tokens masked for UI transport."""
         source = cfg if cfg is not None else self.load()
         return _mask_config_secrets(source)
+
+    def get_project_memory_settings(self, project_id: str | None) -> dict[str, Any]:
+        """Return project-isolated memory settings {enabled, mode} without cross-project inheritance."""
+        cfg = self.load()
+        pid = str(project_id or "").strip()
+        table = cfg.get("projectMemorySettings")
+        if pid and isinstance(table, dict) and isinstance(table.get(pid), dict):
+            slot = table[pid]
+            raw_enabled = slot.get("enabled") if isinstance(slot.get("enabled"), bool) else None
+            raw_mode = str(slot.get("mode") or "").strip().lower()
+            if raw_enabled is False or raw_mode == "off":
+                return {"enabled": False, "mode": "off"}
+            if raw_mode in ("on_demand", "auto"):
+                return {"enabled": True, "mode": raw_mode}
+            if raw_enabled is True:
+                return {"enabled": True, "mode": "on_demand"}
+        default_enabled = bool(cfg.get("memoryEnabled", False))
+        return {"enabled": default_enabled, "mode": "on_demand" if default_enabled else "off"}
+
+    def set_project_memory_settings(
+        self,
+        project_id: str,
+        *,
+        enabled: bool | None = None,
+        mode: str | None = None,
+    ) -> dict[str, Any]:
+        """Persist project-isolated memory settings {enabled, mode} strictly for project_id."""
+        pid = str(project_id or "").strip()
+        if not pid:
+            raise ValueError("projectId is required.")
+        if enabled is not None and not isinstance(enabled, bool):
+            raise ValueError("enabled must be a boolean.")
+        norm_mode: str | None = None
+        if mode is not None:
+            if not isinstance(mode, str):
+                raise ValueError("mode must be one of 'off', 'on_demand', 'auto'.")
+            norm_mode = mode.strip().lower()
+            if norm_mode not in ("off", "on_demand", "auto"):
+                raise ValueError(f"Unsupported memory mode: {mode!r} (expected 'off', 'on_demand', or 'auto').")
+        with self._lock:
+            cur = self.load()
+            cur_slot = self.get_project_memory_settings(pid)
+            if enabled is False:
+                new_enabled, new_mode = False, "off"
+            elif norm_mode is not None:
+                if norm_mode == "off":
+                    new_enabled, new_mode = False, "off"
+                else:
+                    new_enabled, new_mode = True, norm_mode
+            elif enabled is True:
+                new_enabled = True
+                new_mode = cur_slot["mode"] if cur_slot["mode"] in ("on_demand", "auto") else "on_demand"
+            else:
+                new_enabled, new_mode = bool(cur_slot["enabled"]), str(cur_slot["mode"])
+            table = dict(cur.get("projectMemorySettings") or {}) if isinstance(cur.get("projectMemorySettings"), dict) else {}
+            table[pid] = {"enabled": new_enabled, "mode": new_mode}
+            cur["projectMemorySettings"] = table
+            self.save(cur)
+        return {"ok": True, "projectId": pid, "enabled": new_enabled, "mode": new_mode}
 
     def get_map_director(self, project_id: str) -> dict[str, Any]:
         """Load per-project reference concept art, palette, and locked Studio camera bookmarks."""

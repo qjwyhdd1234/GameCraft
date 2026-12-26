@@ -454,6 +454,210 @@ class TestPhase2TrackGIntegration(unittest.TestCase):
             cfg.update({"activeProjectId": ""})
             self.assertEqual(client.get(f"/api/projects/{pid_a}/memory").status_code, 403)
 
+    def test_p1_01_intake_aba_session_switch_and_worker_probe_no_bump(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            root_a = base / "proj_a"
+            root_b = base / "proj_b"
+            root_a.mkdir()
+            root_b.mkdir()
+            cfg = ConfigStore(base / "config.json")
+            pid_b = cfg.add_project(str(root_b), "B", "roblox")["activeProjectId"]
+            pid_a = cfg.add_project(str(root_a), "A", "web")["activeProjectId"]
+            db = StudioDB(base / "studio.db")
+            sid_a1 = db.create_session(pid_a)["id"]
+            sid_a2 = db.create_session(pid_a)["id"]
+            sid_b = db.create_session(pid_b)["id"]
+
+            fake_agent = MagicMock()
+            fake_agent.db = db
+            fake_agent.config_store = cfg
+            fake_agent.steer_broker.has_pending.return_value = False
+            fake_agent.get_active_session.return_value = sid_a1
+            fake_agent.journal = None
+            fake_agent.scope_epoch_tracker = ScopeEpochTracker()
+
+            with patch("gas.agent.runtime.intake.Provider") as mock_prov:
+                mock_prov.return_value.supports_images.return_value = True
+
+                # A -> B -> A permanently invalidates old A context
+                ctx_a = intake.resolve(
+                    fake_agent,
+                    {"session_id": sid_a1, "project_id": pid_a, "user_text": "step 1", "allow_studio": False},
+                )[0]
+                cfg.update({"activeProjectId": pid_b})
+                fake_agent.get_active_session.return_value = sid_b
+                ctx_b = intake.resolve(
+                    fake_agent,
+                    {"session_id": sid_b, "project_id": pid_b, "user_text": "step 2", "allow_studio": False},
+                )[0]
+                self.assertFalse(ctx_a["context_ok"]())
+
+                cfg.update({"activeProjectId": pid_a})
+                fake_agent.get_active_session.return_value = sid_a1
+                ctx_a_new = intake.resolve(
+                    fake_agent,
+                    {"session_id": sid_a1, "project_id": pid_a, "user_text": "step 3", "allow_studio": False},
+                )[0]
+                self.assertEqual(
+                    [ctx_a["scopeEpoch"], ctx_b["scopeEpoch"], ctx_a_new["scopeEpoch"]],
+                    [1, 2, 3],
+                )
+                self.assertFalse(ctx_a["context_ok"]())
+                self.assertTrue(ctx_a_new["context_ok"]())
+                self.assertTrue(ctx_a_new["scopeBootId"])
+
+                # Worker & read_only_probe MUST NOT bump epoch or kick active interactive task
+                epoch_before = fake_agent.scope_epoch_tracker.current_epoch()
+                intake.resolve(
+                    fake_agent,
+                    {"session_id": sid_b, "project_id": pid_b, "user_text": "bg work", "is_worker": True, "allow_studio": False},
+                )
+                intake.resolve(
+                    fake_agent,
+                    {"session_id": sid_a2, "project_id": pid_a, "user_text": "probe", "read_only_probe": True, "allow_studio": False},
+                )
+                self.assertEqual(fake_agent.scope_epoch_tracker.current_epoch(), epoch_before)
+                self.assertTrue(ctx_a_new["context_ok"]())
+
+                # Session switch s1 -> s2 -> s1 permanently invalidates old s1 context
+                fake_agent.get_active_session.return_value = sid_a2
+                ctx_a2 = intake.resolve(
+                    fake_agent,
+                    {"session_id": sid_a2, "project_id": pid_a, "user_text": "other session", "allow_studio": False},
+                )[0]
+                self.assertFalse(ctx_a_new["context_ok"]())
+                self.assertTrue(ctx_a2["context_ok"]())
+
+                fake_agent.get_active_session.return_value = sid_a1
+                ctx_a1_back = intake.resolve(
+                    fake_agent,
+                    {"session_id": sid_a1, "project_id": pid_a, "user_text": "back to s1", "allow_studio": False},
+                )[0]
+                self.assertFalse(ctx_a_new["context_ok"]())
+                self.assertFalse(ctx_a2["context_ok"]())
+                self.assertTrue(ctx_a1_back["context_ok"]())
+
+    def test_p1_03_project_memory_settings_isolation_restart_and_intake(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            data_dir = base / "data"
+            proj_a = base / "proj_a"
+            proj_b = base / "proj_b"
+            for d in (data_dir, proj_a, proj_b):
+                d.mkdir()
+            cfg = ConfigStore(data_dir / "config.json")
+            pid_b = cfg.add_project(str(proj_b), "B", "web")["activeProjectId"]
+            pid_a = cfg.add_project(str(proj_a), "A", "web")["activeProjectId"]
+            db = StudioDB(data_dir / "studio.db")
+            sid_a = db.create_session(pid_a)["id"]
+            sid_b = db.create_session(pid_b)["id"]
+            client = TestClient(create_app(config_store=cfg, db=db))
+
+            # Default settings off
+            s_a0 = client.get(f"/api/projects/{pid_a}/memory/settings")
+            self.assertEqual(s_a0.status_code, 200)
+            self.assertEqual((s_a0.json()["enabled"], s_a0.json()["mode"]), (False, "off"))
+
+            # Cross-project 403
+            self.assertEqual(client.get(f"/api/projects/{pid_b}/memory/settings").status_code, 403)
+            self.assertEqual(client.patch(f"/api/projects/{pid_b}/memory/settings", json={"mode": "auto"}).status_code, 403)
+
+            # Invalid payloads 400
+            self.assertEqual(client.patch(f"/api/projects/{pid_a}/memory/settings", json={"mode": "invalid"}).status_code, 400)
+            self.assertEqual(client.patch(f"/api/projects/{pid_a}/memory/settings", json={"enabled": "yes"}).status_code, 400)
+
+            # Set A -> mode='auto' enables memory
+            s_a1 = client.patch(f"/api/projects/{pid_a}/memory/settings", json={"mode": "auto"})
+            self.assertEqual(s_a1.status_code, 200)
+            self.assertEqual((s_a1.json()["enabled"], s_a1.json()["mode"]), (True, "auto"))
+
+            # GET memory list mirrors top-level enabled & mode
+            list_a = client.get(f"/api/projects/{pid_a}/memory").json()
+            self.assertTrue(list_a["enabled"])
+            self.assertEqual(list_a["mode"], "auto")
+
+            # Switch to B: B MUST NOT inherit A's auto setting
+            client.patch("/api/config", json={"activeProjectId": pid_b})
+            s_b0 = client.get(f"/api/projects/{pid_b}/memory/settings").json()
+            self.assertEqual((s_b0["enabled"], s_b0["mode"]), (False, "off"))
+
+            # Restart app against same ConfigStore: A keeps auto, B keeps off
+            fresh_cfg = ConfigStore(data_dir / "config.json")
+            fresh_client = TestClient(create_app(config_store=fresh_cfg, db=StudioDB(data_dir / "studio.db")))
+            self.assertEqual(fresh_cfg.get_project_memory_settings(pid_a), {"enabled": True, "mode": "auto"})
+            self.assertEqual(fresh_cfg.get_project_memory_settings(pid_b), {"enabled": False, "mode": "off"})
+
+            # enabled=False normalizes mode -> 'off'
+            fresh_client.patch("/api/config", json={"activeProjectId": pid_a})
+            fake_agent = MagicMock()
+            fake_agent.db = db
+            fake_agent.config_store = fresh_cfg
+            fake_agent.steer_broker.has_pending.return_value = False
+            fake_agent.get_active_session.return_value = sid_a
+            fake_agent.journal = None
+            fake_agent.scope_epoch_tracker = ScopeEpochTracker()
+            with patch("gas.agent.runtime.intake.Provider") as mock_prov:
+                mock_prov.return_value.supports_images.return_value = True
+                ctx_a = intake.resolve(
+                    fake_agent, {"session_id": sid_a, "project_id": pid_a, "user_text": "hi", "allow_studio": False}
+                )[0]
+                self.assertTrue(ctx_a["memoryEnabled"])
+                self.assertEqual(ctx_a["memoryMode"], "auto")
+
+                fresh_client.patch("/api/config", json={"activeProjectId": pid_b})
+                fake_agent.get_active_session.return_value = sid_b
+                ctx_b = intake.resolve(
+                    fake_agent, {"session_id": sid_b, "project_id": pid_b, "user_text": "hi", "allow_studio": False}
+                )[0]
+                self.assertFalse(ctx_b["memoryEnabled"])
+                self.assertEqual(ctx_b["memoryMode"], "off")
+
+            fresh_client.patch("/api/config", json={"activeProjectId": pid_a})
+            s_a_off = fresh_client.patch(f"/api/projects/{pid_a}/memory/settings", json={"enabled": False, "mode": "auto"})
+            self.assertEqual(s_a_off.status_code, 200)
+            self.assertEqual((s_a_off.json()["enabled"], s_a_off.json()["mode"]), (False, "off"))
+
+            # No active project -> 403
+            fresh_cfg.update({"activeProjectId": ""})
+            self.assertEqual(fresh_client.get(f"/api/projects/{pid_a}/memory/settings").status_code, 403)
+
+    def test_p1_02_preview_takeover_and_status_routes(self) -> None:
+        from gas.engines.web import initialize_web_project
+        from gas.engines.web.preview import WebPreviewManager
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            data_dir = base / "data"
+            root = base / "web_app"
+            data_dir.mkdir()
+            root.mkdir()
+            initialize_web_project(root, project_id="p_web")
+            cfg = ConfigStore(data_dir / "config.json")
+            pid = cfg.add_project(str(root), "WebTakeover", "web")["activeProjectId"]
+            client = TestClient(create_app(config_store=cfg, db=StudioDB(data_dir / "studio.db")))
+
+            mgr = WebPreviewManager()
+            with patch("gas.agent.runtime.web._PREVIEW_MGR", mgr):
+                st = client.get("/api/web/preview/status", params={"projectId": pid})
+                self.assertEqual(st.status_code, 200)
+                body = st.json()
+                for key in ("pageConnected", "frameVisible", "focusOwner", "userTakenOver", "lastClientAckSeq"):
+                    self.assertIn(key, body)
+
+                bad = client.post("/api/web/preview/takeover", json={"projectId": pid, "takenOver": "yes"})
+                self.assertEqual(bad.status_code, 400)
+
+                on = client.post("/api/web/preview/takeover", json={"projectId": pid, "takenOver": True, "reason": "manual"})
+                self.assertEqual(on.status_code, 200)
+                self.assertTrue(on.json()["ok"])
+                self.assertTrue(on.json()["state"]["userTakenOver"])
+
+                off = client.post("/api/web/preview/takeover", json={"projectId": pid, "takenOver": False, "reason": "done"})
+                self.assertEqual(off.status_code, 200)
+                self.assertTrue(off.json()["ok"])
+                self.assertFalse(off.json()["state"]["userTakenOver"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -6,6 +6,8 @@ from . import authz
 from .contracts import digest, uid
 from .g0_contracts import (
     ScopeRef,
+    current_scope_boot_id,
+    current_scope_epoch,
     make_root_identity,
     normalize_engine_kind,
     observe_scope_epoch,
@@ -131,8 +133,11 @@ def resolve(agent, req):
 
     project_snapshot = dict(project)
     project_binding_digest = digest(project_snapshot)
+    read_only_probe = bool(req.get("read_only_probe"))
+    is_interactive = not worker and not read_only_probe
+    scope_tracker = getattr(agent, "scope_epoch_tracker", None)
 
-    def current():
+    def _base_current():
         live = agent.db.get_session(sid)
         live_project = agent.config_store.get_project(project["id"])
         return bool(
@@ -143,6 +148,7 @@ def resolve(agent, req):
             and digest(live_project or {}) == project_binding_digest
             and (
                 worker
+                or read_only_probe
                 or (
                     agent.config_store.load().get("activeProjectId") == project["id"]
                     and getattr(agent, "get_active_session", lambda: None)() in (None, "", sid)
@@ -151,7 +157,7 @@ def resolve(agent, req):
             and not agent.steer_broker.has_pending(sid)
         )
 
-    if not current():
+    if not _base_current():
         raise ValueError("当前项目或会话已改变，请确认后再提交。")
     text = req["user_text"].strip()
     if not text:
@@ -196,13 +202,13 @@ def resolve(agent, req):
         or project.get("kind")
         or "roblox"
     )
-    flags = resolve_engine_feature_flags(engine_kind, cfg)
+    flags = resolve_engine_feature_flags(engine_kind, cfg, project_id=project["id"])
     web_enabled = flags["webEnabled"]
     mini_enabled = flags["miniEnabled"]
     mini_export_enabled = flags["miniExportEnabled"]
     memory_enabled = flags["memoryEnabled"]
+    memory_mode = flags["memoryMode"]
     root_identity = make_root_identity(root)
-    scope_tracker = getattr(agent, "scope_epoch_tracker", None)
     scope_epoch, binding_rev = observe_scope_epoch(
         project_id=project["id"],
         engine_kind=engine_kind,
@@ -210,7 +216,21 @@ def resolve(agent, req):
         session_id=sid,
         project_binding=project_snapshot,
         tracker=scope_tracker,
+        advance=is_interactive,
     )
+    captured_epoch = scope_epoch
+    captured_boot_id = current_scope_boot_id(scope_tracker)
+
+    def current():
+        if not _base_current():
+            return False
+        if is_interactive:
+            if current_scope_epoch(scope_tracker) != captured_epoch:
+                return False
+            if current_scope_boot_id(scope_tracker) != captured_boot_id:
+                return False
+        return True
+
     source_revision = ""
     if engine_kind in ("web", "mini_wx", "mini_tt") and root and root.is_dir():
         try:
@@ -225,7 +245,7 @@ def resolve(agent, req):
         target=engine_kind,
         sessionId=sid,
         sourceRevision=source_revision,
-        scopeEpoch=scope_epoch,
+        scopeEpoch=captured_epoch,
         rootIdentity=root_identity,
         bindingRev=binding_rev,
     )
@@ -238,13 +258,15 @@ def resolve(agent, req):
         rootIdentity=root_identity,
         engineKind=engine_kind,
         sourceRevision=source_revision,
-        scopeEpoch=scope_epoch,
+        scopeEpoch=captured_epoch,
+        scopeBootId=captured_boot_id,
         bindingRev=binding_rev,
         scopeRef=scope_ref.to_dict(),
         webEnabled=web_enabled,
         miniEnabled=mini_enabled,
         miniExportEnabled=mini_export_enabled,
         memoryEnabled=memory_enabled,
+        memoryMode=memory_mode,
         requestId=request,
         mode=req.get("mode", "agent"),
         previewOnly=bool(req.get("preview_only")),

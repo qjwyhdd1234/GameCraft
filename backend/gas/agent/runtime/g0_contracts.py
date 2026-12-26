@@ -6,6 +6,7 @@ from dataclasses import asdict, dataclass, field
 import hashlib
 import json
 import threading
+import uuid
 from typing import Any
 
 ERROR_CODES: frozenset[str] = frozenset(
@@ -58,10 +59,31 @@ def normalize_engine_kind(engine_kind: Any) -> str:
     return ek if ek in VALID_ENGINE_KINDS else "roblox"
 
 
-def resolve_engine_feature_flags(engine_kind: Any, cfg: dict[str, Any] | None = None) -> dict[str, bool]:
+def normalize_memory_mode(mode: Any, *, enabled: bool | None = None) -> tuple[bool, str]:
+    """Normalize project memory (enabled, mode) strictly without cross-project bleed."""
+    raw_mode = str(mode).strip().lower() if mode is not None and str(mode).strip() != "" else ""
+    if enabled is False:
+        return False, "off"
+    if raw_mode:
+        if raw_mode == "off":
+            return False, "off"
+        if raw_mode in ("on_demand", "auto"):
+            return True, raw_mode
+    if enabled is True:
+        return True, "on_demand"
+    return False, "off"
+
+
+def resolve_engine_feature_flags(
+    engine_kind: Any,
+    cfg: dict[str, Any] | None = None,
+    *,
+    project_id: str | None = None,
+) -> dict[str, Any]:
     """Single source of truth for per-engine feature flags.
 
-    Prevents global web/mini switches from leaking write/check tools into Roblox projects.
+    Prevents global web/mini switches from leaking write/check tools into Roblox projects,
+    and resolves project-scoped memory settings (enabled, mode) without A/B inheritance.
     """
     ek = normalize_engine_kind(engine_kind)
     raw = cfg if isinstance(cfg, dict) else {}
@@ -70,12 +92,32 @@ def resolve_engine_feature_flags(engine_kind: Any, cfg: dict[str, Any] | None = 
     web_enabled = is_web or (is_mini and bool(raw.get("webEnabled")))
     mini_enabled = is_mini or (is_web and bool(raw.get("miniEnabled")))
     mini_export_enabled = is_mini or (is_web and mini_enabled and bool(raw.get("miniExportEnabled") is True))
-    memory_enabled = bool(raw.get("memoryEnabled"))
+
+    pid = str(project_id or raw.get("projectId") or "").strip()
+    proj_mem_map = raw.get("projectMemorySettings")
+    if pid and isinstance(proj_mem_map, dict) and isinstance(proj_mem_map.get(pid), dict):
+        slot = proj_mem_map[pid]
+        mem_enabled, mem_mode = normalize_memory_mode(
+            slot.get("mode"),
+            enabled=slot.get("enabled") if isinstance(slot.get("enabled"), bool) else None,
+        )
+    else:
+        raw_enabled = bool(raw.get("memoryEnabled"))
+        raw_mode = raw.get("memoryMode")
+        if raw_mode is not None and str(raw_mode).strip().lower() in ("off", "on_demand", "auto"):
+            mem_enabled, mem_mode = normalize_memory_mode(
+                raw_mode,
+                enabled=raw_enabled if isinstance(raw.get("memoryEnabled"), bool) else None,
+            )
+        else:
+            mem_enabled, mem_mode = normalize_memory_mode(None, enabled=raw_enabled)
+
     return {
         "webEnabled": web_enabled,
         "miniEnabled": mini_enabled,
         "miniExportEnabled": mini_export_enabled,
-        "memoryEnabled": memory_enabled,
+        "memoryEnabled": mem_enabled,
+        "memoryMode": mem_mode,
     }
 
 
@@ -101,12 +143,17 @@ class ScopeEpochTracker:
     Switching A -> B -> A or changing a project's config binding strictly increments scopeEpoch.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, boot_id: str | None = None) -> None:
         self._lock = threading.Lock()
+        self._boot_id = str(boot_id or uuid.uuid4().hex[:12])
         self._epoch = 0
         self._last_key: tuple[str, str, str, str, str] | None = None
         self._binding_revs: dict[str, int] = {}
         self._last_binding: dict[str, str] = {}
+
+    @property
+    def boot_id(self) -> str:
+        return self._boot_id
 
     def observe(
         self,
@@ -116,6 +163,7 @@ class ScopeEpochTracker:
         root_identity: str = "",
         session_id: str = "",
         binding_digest: str = "",
+        advance: bool = True,
     ) -> tuple[int, int]:
         pid = str(project_id or "").strip()
         ek = normalize_engine_kind(engine_kind)
@@ -124,6 +172,8 @@ class ScopeEpochTracker:
         bdeg = str(binding_digest or "").strip()
         key = (pid, ek, rid, sid, bdeg)
         with self._lock:
+            if not advance:
+                return self._epoch, self._binding_revs.get(pid, 0)
             prev_binding = self._last_binding.get(pid)
             if prev_binding is None or prev_binding != bdeg:
                 self._binding_revs[pid] = self._binding_revs.get(pid, 0) + 1
@@ -149,6 +199,7 @@ def observe_scope_epoch(
     session_id: str = "",
     project_binding: dict[str, Any] | None = None,
     tracker: ScopeEpochTracker | None = None,
+    advance: bool = True,
 ) -> tuple[int, int]:
     t = tracker if tracker is not None else _DEFAULT_SCOPE_TRACKER
     return t.observe(
@@ -157,12 +208,18 @@ def observe_scope_epoch(
         root_identity=root_identity,
         session_id=session_id,
         binding_digest=_binding_digest(project_binding),
+        advance=advance,
     )
 
 
 def current_scope_epoch(tracker: ScopeEpochTracker | None = None) -> int:
     t = tracker if tracker is not None else _DEFAULT_SCOPE_TRACKER
     return t.current_epoch()
+
+
+def current_scope_boot_id(tracker: ScopeEpochTracker | None = None) -> str:
+    t = tracker if tracker is not None else _DEFAULT_SCOPE_TRACKER
+    return t.boot_id
 
 
 def make_receipt(

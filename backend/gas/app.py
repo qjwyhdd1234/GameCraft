@@ -1586,6 +1586,35 @@ def create_app(
             }
             return str(row["project_id"]), item
 
+    @app.get("/api/projects/{project_id}/memory/settings")
+    async def api_get_project_memory_settings(project_id: str):
+        proj, _root, _db_path, _cfg = _resolve_active_memory_scope(project_id)
+        pid = str(proj.get("id") or "")
+        settings = cfg_store.get_project_memory_settings(pid)
+        return {
+            "ok": True,
+            "projectId": pid,
+            "enabled": bool(settings["enabled"]),
+            "mode": str(settings["mode"]),
+        }
+
+    @app.patch("/api/projects/{project_id}/memory/settings")
+    async def api_patch_project_memory_settings(
+        project_id: str,
+        body: dict[str, Any] = Body(default={}),
+    ):
+        proj, _root, _db_path, _cfg = _resolve_active_memory_scope(project_id)
+        pid = str(proj.get("id") or "")
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=400, detail={"code": "UNVERIFIED", "error": "Request body must be an object."})
+        raw_enabled = body["enabled"] if "enabled" in body else None
+        raw_mode = body["mode"] if "mode" in body else None
+        try:
+            saved = cfg_store.set_project_memory_settings(pid, enabled=raw_enabled, mode=raw_mode)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail={"code": "UNVERIFIED", "error": str(exc)})
+        return saved
+
     @app.get("/api/projects/{project_id}/memory")
     async def api_list_project_memory(
         project_id: str,
@@ -1597,9 +1626,11 @@ def create_app(
         include_forgotten: bool = False,
         includeForgotten: bool = False,
     ):
-        proj, root, db_path, cfg = _resolve_active_memory_scope(project_id)
+        proj, root, db_path, _cfg = _resolve_active_memory_scope(project_id)
         pid = str(proj.get("id") or "")
-        enabled = bool(cfg.get("memoryEnabled"))
+        mem_settings = cfg_store.get_project_memory_settings(pid)
+        enabled = bool(mem_settings["enabled"])
+        mode = str(mem_settings["mode"])
         lim = max(1, min(100, int(limit or 50)))
         from .memory.store import list_project_memories
 
@@ -1627,6 +1658,7 @@ def create_app(
             "ok": True,
             "projectId": pid,
             "enabled": enabled,
+            "mode": mode,
             "exists": db_exists,
             "dbExists": db_exists,
             "scope": "project",
@@ -1859,11 +1891,12 @@ def create_app(
             or (proj or {}).get("kind")
             or "roblox"
         )
-        flags = resolve_engine_feature_flags(engine_kind, cfg)
+        flags = resolve_engine_feature_flags(engine_kind, cfg, project_id=str((proj or {}).get("id") or ""))
         web_enabled = flags["webEnabled"]
         mini_enabled = flags["miniEnabled"]
         mini_export_enabled = flags["miniExportEnabled"]
         memory_enabled = flags["memoryEnabled"]
+        memory_mode = flags["memoryMode"]
         binding = {
             "studioBound": False,
             "studioId": "",
@@ -1895,6 +1928,7 @@ def create_app(
             "miniEnabled": mini_enabled,
             "miniExportEnabled": mini_export_enabled,
             "memoryEnabled": memory_enabled,
+            "memoryMode": memory_mode,
         }
         snap = runtime_capabilities_snapshot(ctx, include_unavailable=True)
         snap["studioBound"] = bool(binding["studioBound"])
@@ -7565,6 +7599,11 @@ def create_app(
         last_export = str(mem_export) if mem_export is not None else (exports[0] if exports else "")
         return {
             **st,
+            "pageConnected": bool(st.get("pageConnected", False)),
+            "frameVisible": bool(st.get("frameVisible", False)),
+            "focusOwner": str(st.get("focusOwner") or "none"),
+            "userTakenOver": bool(st.get("userTakenOver", st.get("focusOwner") == "user")),
+            "lastClientAckSeq": int(st.get("lastClientAckSeq") or 0),
             "projectName": _pget(proj, "name"),
             "projectKind": _pget(proj, "kind"),
             "projectRoot": str(root),
@@ -7580,6 +7619,11 @@ def create_app(
 
     @app.get("/api/web/state")
     async def api_web_state(projectId: str | None = None):
+        proj, root = _resolve_web_project(projectId)
+        return await asyncio.to_thread(_compose_web_state, proj, root)
+
+    @app.get("/api/web/preview/status")
+    async def api_web_preview_status(projectId: str | None = None):
         proj, root = _resolve_web_project(projectId)
         return await asyncio.to_thread(_compose_web_state, proj, root)
 
@@ -7675,11 +7719,21 @@ def create_app(
         proj, root = _resolve_web_project(body.get("projectId"))
         pid = _pget(proj, "id")
         mgr = _get_web_preview_mgr()
-        owner = str(body.get("owner") or "user").strip().lower()
-        if owner == "none" and body.get("expectedEpoch") is not None:
-            res = mgr.release_input(project_id=pid, expected_epoch=int(body["expectedEpoch"]))
+        if "takenOver" in body:
+            taken_over = body.get("takenOver")
+            if not isinstance(taken_over, bool):
+                raise HTTPException(status_code=400, detail="takenOver must be a boolean")
+            reason = str(body.get("reason") or "")
+            if hasattr(mgr, "set_user_takeover"):
+                res = mgr.set_user_takeover(project_id=pid, taken_over=taken_over, reason=reason)
+            else:
+                res = mgr.takeover(project_id=pid, owner="user" if taken_over else "none")
         else:
-            res = mgr.takeover(project_id=pid, owner=owner)
+            owner = str(body.get("owner") or "user").strip().lower()
+            if owner == "none" and body.get("expectedEpoch") is not None:
+                res = mgr.release_input(project_id=pid, expected_epoch=int(body["expectedEpoch"]))
+            else:
+                res = mgr.takeover(project_id=pid, owner=owner)
         if not res.get("ok"):
             raise HTTPException(status_code=400, detail=str(res.get("error") or "Invalid takeover owner"))
         _emit_web_preview_event(pid, "takeover", root=root)
