@@ -286,7 +286,7 @@ class V01012DesktopJourneyAcceptanceTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue((self.root_a / "one.txt").exists())
         self.assertFalse((self.root_a / "two.txt").exists())
 
-    async def test_06_app_restart_cross_session_continuation(self) -> None:
+    async def test_06_reopen_db_same_session_continuation(self) -> None:
         r1 = await self._turn(
             "j06_before_restart",
             "创建 core.txt 和 ui.txt",
@@ -298,7 +298,7 @@ class V01012DesktopJourneyAcceptanceTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(r1["status"], "completed")
 
-        # Simulate full desktop app restart: fresh ConfigStore, StudioDB, AgentOrchestrator
+        # Recreate service objects in this process, then reopen the original session.
         restarted_cfg = ConfigStore(self.data / "config.json")
         restarted_db = StudioDB(self.data / "db.sqlite")
         restarted_agent = AgentOrchestrator(restarted_cfg, restarted_db, MagicMock())
@@ -337,6 +337,35 @@ class V01012DesktopJourneyAcceptanceTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(r2["ok"])
         self.assertFalse((self.root_a / "ui.txt").exists())
         self.assertEqual((self.root_a / "core.txt").read_text(encoding="utf-8"), "version = 2\n")
+
+    async def test_07_new_session_cannot_read_or_undo_original_operation(self) -> None:
+        created = await self._turn("isolation_seed", "创建 hero.txt", [
+            _call("project.create", path="hero.txt", content="original"), _finish("已创建"),
+        ])
+        self.assertEqual(created["status"], "completed")
+        op = self.agent.journal.list_recent_operations(self.sid_a, self.pid_a, undoable_only=True)[0]
+        sid = self.db.create_session(self.pid_a)["id"]
+        self.assertNotEqual(sid, self.sid_a)
+        ctx = dict(projectId=self.pid_a, sessionId=sid, runId="other_session", root=self.root_a)
+        history = await operations.invoke(self.agent, "operation.history", {}, ctx)
+        self.assertTrue(history["ok"])
+        self.assertEqual(history["data"]["operations"], [])
+        r = await operations.invoke(self.agent, "operation.undo",
+            dict(operationId=op["operationId"], scope="operation"), ctx)
+        self.assertFalse(r["ok"])
+        self.assertEqual((self.root_a / "hero.txt").read_bytes(), b"original")
+
+    async def test_08_switch_project_during_model_request_blocks_returned_write(self) -> None:
+        def switch_before_response(_):
+            self.assertNotEqual(self.cfg.add_project(str(self.root_b))["activeProjectId"], self.pid_a)
+            return _call("project.create", path="stale.txt", content="stale")
+
+        r = await self._turn("switch_inflight", "创建 stale.txt", [switch_before_response, _finish("结束")])
+        self.assertNotEqual(self.cfg.load()["activeProjectId"], self.pid_a)
+        self.assertEqual(r["status"], "blocked")
+        self.assertFalse(r.get("mutated"))
+        self.assertEqual(list(self.root_a.iterdir()), [])
+        self.assertEqual(list(self.root_b.iterdir()), [])
 
 
 if __name__ == "__main__":

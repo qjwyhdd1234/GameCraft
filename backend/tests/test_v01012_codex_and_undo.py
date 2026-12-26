@@ -355,6 +355,7 @@ class TestCodexRetryAndSpawnPrecision(unittest.IsolatedAsyncioTestCase):
 
                     if n == 0:
                         print(json.dumps({{"type": "thread.started", "thread_id": "t1"}}), flush=True)
+                        time.sleep(0.12)  # Must be charged even if the stream raises.
                         print(json.dumps({{"type": "item.started", "item": {{"id": "i1", "type": "command_execution", "command": "echo nope"}}}}), flush=True)
                         time.sleep(30)
                         sys.exit(0)
@@ -387,6 +388,15 @@ class TestCodexRetryAndSpawnPrecision(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(res["ok"], res)
         self.assertEqual(res["text"], '{"kind":"finish","reply":"ok"}')
         self.assertEqual(res["outer_cli_calls"], 2)
+        first, second = res["cli_attempts"]
+        self.assertTrue(first["intercepted"])
+        self.assertIsNotNone(first["first_transport_sec"])
+        self.assertGreaterEqual(first["duration_sec"], 0.10)
+        self.assertIsNone(first["usage"])  # Killed before turn.completed.
+        self.assertFalse(first["usage_visible"])
+        self.assertEqual(second["usage"]["input_tokens"], 10)
+        self.assertEqual(res["total_attempts_duration_sec"],
+                         round(first["duration_sec"] + second["duration_sec"], 3))
         self.assertEqual(res["planner_tool_retry_count"], 1)
         self.assertEqual(res["planner_tool_retry_from_event"], "item.started:command_execution")
         self.assertFalse(res["planner_tool_attempted"])

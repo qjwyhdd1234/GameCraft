@@ -1246,6 +1246,135 @@ def _reconcile_recovered_write_failures(
     return kept, recovered
 
 
+def _record_provider_telemetry(
+    turn_tel_ref: TurnTelemetry | None,
+    *,
+    client,
+    result_or_info: dict | None,
+    t_tel_start: float,
+    t_tel_end: float,
+    attempt_id: str,
+    decision_step: int | None,
+    default_ok: bool,
+    prompt_breakdown: dict | None = None,
+    image_bytes: int | None = None,
+) -> None:
+    """Record one or more provider attempts into TurnTelemetry, consistent with TurnMetricsAccumulator."""
+    if turn_tel_ref is None:
+        return
+    provider = str(getattr(getattr(client, "binding", None), "provider", "") or "")
+    binding_model = str(getattr(getattr(client, "binding", None), "model", "") or "")
+    tool_bytes = prompt_breakdown.get("results") if isinstance(prompt_breakdown, dict) else None
+
+    def _sec_to_ms(val) -> float | None:
+        return round(float(val) * 1000.0, 2) if isinstance(val, (int, float)) and not isinstance(val, bool) else None
+
+    if not isinstance(result_or_info, dict):
+        turn_tel_ref.record_provider(
+            provider=provider,
+            model=binding_model,
+            started_at=t_tel_start,
+            ended_at=t_tel_end,
+            tool_bytes=tool_bytes,
+            image_bytes=image_bytes,
+            usage_source="unknown",
+            provider_reported=False,
+            attempt_id=attempt_id,
+            decision_step=decision_step,
+            ok=bool(default_ok),
+        )
+        return
+
+    raw_attempts = result_or_info.get("cli_attempts")
+    attempts = [a for a in raw_attempts if isinstance(a, dict)] if isinstance(raw_attempts, list) else []
+    u_source_base = str(result_or_info.get("usage_source") or provider or "")
+
+    if len(attempts) > 1:
+        cursor = t_tel_start
+        first_transport_at: float | None = None
+        first_text_at: float | None = None
+        for idx, att in enumerate(attempts):
+            is_last = idx == len(attempts) - 1
+            raw_dur = att.get("duration_sec")
+            if is_last:
+                span_end = max(cursor, t_tel_end)
+            elif isinstance(raw_dur, (int, float)) and not isinstance(raw_dur, bool) and raw_dur >= 0:
+                span_end = min(t_tel_end, cursor + float(raw_dur))
+            else:
+                span_end = cursor
+            raw_first_tr = att.get("first_transport_sec")
+            raw_ttft = att.get("ttft_sec")
+            if first_transport_at is None and isinstance(raw_first_tr, (int, float)) and not isinstance(raw_first_tr, bool):
+                first_transport_at = min(span_end, cursor + max(0.0, float(raw_first_tr)))
+            att_ok = bool(att.get("ok"))
+            if first_text_at is None and default_ok and att_ok and isinstance(raw_ttft, (int, float)) and not isinstance(raw_ttft, bool):
+                first_text_at = min(span_end, cursor + max(0.0, float(raw_ttft)))
+            u_raw = att.get("usage") if isinstance(att.get("usage"), dict) else {}
+            extracted = _extract_provider_usage_fields(u_raw, u_source_base)
+            has_reported = any(v is not None for v in extracted.values())
+            turn_tel_ref.record_provider(
+                provider=provider,
+                model=str(att.get("reported_model") or att.get("resolved_model") or binding_model or ""),
+                started_at=cursor,
+                ended_at=span_end,
+                prompt_tokens=extracted["prompt_tokens"],
+                completion_tokens=extracted["completion_tokens"],
+                cached_tokens=extracted["cached_tokens"],
+                invisible_tokens=extracted["invisible_tokens"],
+                tool_bytes=tool_bytes if is_last else None,
+                image_bytes=image_bytes if is_last else None,
+                usage_source=(u_source_base or "provider_reported") if has_reported else "unknown",
+                provider_reported=has_reported,
+                attempt_id=str(att.get("attemptId") or att.get("attempt_id") or f"{attempt_id}_{idx + 1}"),
+                decision_step=decision_step,
+                ok=att_ok,
+                spawn_ms=_sec_to_ms(att.get("process_spawn_sec")),
+                first_transport_ms=_sec_to_ms(raw_first_tr),
+                ttft_ms=_sec_to_ms(raw_ttft),
+                stream_tail_ms=_sec_to_ms(att.get("stream_tail_sec")),
+            )
+            cursor = span_end
+        if first_transport_at is not None:
+            turn_tel_ref.mark_event("firstTransportChunk", at=first_transport_at)
+        if default_ok:
+            turn_tel_ref.mark_event("firstModelText", at=first_text_at if first_text_at is not None else t_tel_end)
+        return
+
+    usage_raw = result_or_info.get("usage") if isinstance(result_or_info.get("usage"), dict) else {}
+    extracted = _extract_provider_usage_fields(usage_raw, u_source_base)
+    has_reported = any(v is not None for v in extracted.values())
+    raw_first_tr = result_or_info.get("first_transport_sec")
+    raw_ttft = result_or_info.get("ttft_sec")
+    if isinstance(raw_first_tr, (int, float)) and not isinstance(raw_first_tr, bool):
+        turn_tel_ref.mark_event("firstTransportChunk", at=min(t_tel_end, t_tel_start + max(0.0, float(raw_first_tr))))
+    if default_ok:
+        if isinstance(raw_ttft, (int, float)) and not isinstance(raw_ttft, bool):
+            turn_tel_ref.mark_event("firstModelText", at=min(t_tel_end, t_tel_start + max(0.0, float(raw_ttft))))
+        else:
+            turn_tel_ref.mark_event("firstModelText", at=t_tel_end)
+    turn_tel_ref.record_provider(
+        provider=provider,
+        model=str(result_or_info.get("reported_model") or result_or_info.get("resolved_model") or binding_model or ""),
+        started_at=t_tel_start,
+        ended_at=t_tel_end,
+        prompt_tokens=extracted["prompt_tokens"],
+        completion_tokens=extracted["completion_tokens"],
+        cached_tokens=extracted["cached_tokens"],
+        invisible_tokens=extracted["invisible_tokens"],
+        tool_bytes=tool_bytes,
+        image_bytes=image_bytes,
+        usage_source=(u_source_base or "provider_reported") if has_reported else "unknown",
+        provider_reported=has_reported,
+        attempt_id=attempt_id,
+        decision_step=decision_step,
+        ok=bool(default_ok),
+        spawn_ms=_sec_to_ms(result_or_info.get("process_spawn_sec")),
+        first_transport_ms=_sec_to_ms(raw_first_tr),
+        ttft_ms=_sec_to_ms(raw_ttft),
+        stream_tail_ms=_sec_to_ms(result_or_info.get("stream_tail_sec")),
+    )
+
+
 async def decide(client, prompt, acc, ctx, agent):
     prompt_breakdown = ctx.pop("_currentPromptBreakdown", None)
     attempt = uid("attempt")
@@ -1349,19 +1478,18 @@ async def decide(client, prompt, acc, ctx, agent):
     try:
         result = await client.ask(SYSTEM, prompt, tuple(base_images), **ask_kwargs)
     except BaseException as exc:
-        turn_tel_ref = ctx.get("_turnTelemetry")
-        if turn_tel_ref is not None:
-            turn_tel_ref.record_provider(
-                provider=str(getattr(getattr(client, "binding", None), "provider", "") or ""),
-                model=str(getattr(getattr(client, "binding", None), "model", "") or ""),
-                started_at=t_tel_start,
-                ended_at=time.perf_counter(),
-                usage_source="unknown",
-                provider_reported=False,
-                attempt_id=attempt,
-                decision_step=ctx.get("_currentDecisionStep"),
-                ok=False,
-            )
+        info = getattr(exc, "attempt", None)
+        _record_provider_telemetry(
+            ctx.get("_turnTelemetry"),
+            client=client,
+            result_or_info=info if isinstance(info, dict) else None,
+            t_tel_start=t_tel_start,
+            t_tel_end=time.perf_counter(),
+            attempt_id=attempt,
+            decision_step=ctx.get("_currentDecisionStep"),
+            default_ok=False,
+            prompt_breakdown=prompt_breakdown if isinstance(prompt_breakdown, dict) else None,
+        )
         vis_rcpt = getattr(exc, "visual_receipt", None)
         if isinstance(vis_rcpt, dict):
             vstate = str(vis_rcpt.get("visualState") or "image_unavailable")
@@ -1376,7 +1504,6 @@ async def decide(client, prompt, acc, ctx, agent):
                 "model.visual_rejected",
                 {"attempt": attempt, "visualReceipt": dict(vis_rcpt)},
             )
-        info = getattr(exc, "attempt", None)
         if isinstance(info, dict):
             acc.add_cli_result(info)
         else:
@@ -1477,48 +1604,19 @@ async def decide(client, prompt, acc, ctx, agent):
             },
         ),
     )
-    turn_tel_ref = ctx.get("_turnTelemetry")
-    if turn_tel_ref is not None and isinstance(result, dict):
-        t_tel_end = time.perf_counter()
-        usage_raw = result.get("usage") if isinstance(result.get("usage"), dict) else {}
-        u_source = str(result.get("usage_source") or getattr(getattr(client, "binding", None), "provider", "") or "")
-        extracted = _extract_provider_usage_fields(usage_raw, u_source)
-        img_bytes_total = sum(int(x.get("bytes") or 0) for x in verified_sent if isinstance(x, dict)) if verified_sent else (0 if not image_specs else None)
-        raw_spawn = result.get("process_spawn_sec")
-        raw_first_tr = result.get("first_transport_sec")
-        raw_ttft = result.get("ttft_sec")
-        raw_tail = result.get("stream_tail_sec")
-        spawn_ms = round(float(raw_spawn) * 1000.0, 2) if isinstance(raw_spawn, (int, float)) else None
-        first_tr_ms = round(float(raw_first_tr) * 1000.0, 2) if isinstance(raw_first_tr, (int, float)) else None
-        ttft_ms = round(float(raw_ttft) * 1000.0, 2) if isinstance(raw_ttft, (int, float)) else None
-        tail_ms = round(float(raw_tail) * 1000.0, 2) if isinstance(raw_tail, (int, float)) else None
-        if isinstance(raw_first_tr, (int, float)):
-            turn_tel_ref.mark_event("firstTransportChunk", at=min(t_tel_end, t_tel_start + max(0.0, float(raw_first_tr))))
-        if isinstance(raw_ttft, (int, float)):
-            turn_tel_ref.mark_event("firstModelText", at=min(t_tel_end, t_tel_start + max(0.0, float(raw_ttft))))
-        else:
-            turn_tel_ref.mark_event("firstModelText", at=t_tel_end)
-        turn_tel_ref.record_provider(
-            provider=str(getattr(getattr(client, "binding", None), "provider", "") or ""),
-            model=str(result.get("reported_model") or result.get("resolved_model") or getattr(getattr(client, "binding", None), "model", "") or ""),
-            started_at=t_tel_start,
-            ended_at=t_tel_end,
-            prompt_tokens=extracted["prompt_tokens"],
-            completion_tokens=extracted["completion_tokens"],
-            cached_tokens=extracted["cached_tokens"],
-            invisible_tokens=extracted["invisible_tokens"],
-            tool_bytes=prompt_breakdown.get("results") if isinstance(prompt_breakdown, dict) else None,
-            image_bytes=img_bytes_total,
-            usage_source=u_source or "unknown",
-            provider_reported=any(v is not None for v in extracted.values()),
-            attempt_id=attempt,
-            decision_step=ctx.get("_currentDecisionStep"),
-            ok=True,
-            spawn_ms=spawn_ms,
-            first_transport_ms=first_tr_ms,
-            ttft_ms=ttft_ms,
-            stream_tail_ms=tail_ms,
-        )
+    img_bytes_total = sum(int(x.get("bytes") or 0) for x in verified_sent if isinstance(x, dict)) if verified_sent else (0 if not image_specs else None)
+    _record_provider_telemetry(
+        ctx.get("_turnTelemetry"),
+        client=client,
+        result_or_info=result if isinstance(result, dict) else None,
+        t_tel_start=t_tel_start,
+        t_tel_end=time.perf_counter(),
+        attempt_id=attempt,
+        decision_step=ctx.get("_currentDecisionStep"),
+        default_ok=True,
+        prompt_breakdown=prompt_breakdown if isinstance(prompt_breakdown, dict) else None,
+        image_bytes=img_bytes_total,
+    )
     return result["text"]
 
 

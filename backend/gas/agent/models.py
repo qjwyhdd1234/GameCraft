@@ -1680,6 +1680,7 @@ def _summarize_cli_attempt(att: dict[str, Any], index: int) -> dict[str, Any]:
         "process_spawn_sec": att.get("process_spawn_sec"),
         "first_transport_sec": att.get("first_transport_sec"),
         "ttft_sec": att.get("ttft_sec"),
+        "stream_tail_sec": att.get("stream_tail_sec"),
         "intercepted": bool(att.get("planner_tool_attempted")),
         "intercept_event": att.get("planner_tool_event") or "",
         "usage": usage if isinstance(usage, dict) else None,
@@ -2444,6 +2445,15 @@ async def _execute_cli(
                 await asyncio.wait_for(proc.wait(), timeout=2.0)
             except Exception:
                 pass
+
+        # Stream guards raise before the normal result is returned. Keep only
+        # observed diagnostics, never the discarded text or invented usage.
+        attempt.update(
+            duration_sec=round(time.perf_counter() - t0, 3),
+            first_transport_sec=first_transport_sec,
+            ttft_sec=ttft_sec,
+            usage=usage_info or None,
+        )
 
     stderr_text = b"".join(stderr_chunks).decode("utf-8", errors="replace").strip()
     text = final_response or "".join(streamed_chunks).strip()

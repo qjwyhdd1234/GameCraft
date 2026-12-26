@@ -1,6 +1,7 @@
 """Bounded local text tools. The host supplies the authorized root and write gate."""
 
 import ctypes
+import difflib
 import fnmatch
 import hashlib
 import json
@@ -705,27 +706,40 @@ def _stage(directory, content, mode, stack, *, max_bytes=_LIMIT):
 
 
 def _build_write_change_metadata(op, path, before_text, after_text, base_version, version, written_bytes):
-    old_lines = before_text.splitlines() if isinstance(before_text, str) else []
-    new_lines = after_text.splitlines() if isinstance(after_text, str) else []
-    old_bytes = len(before_text.encode("utf-8")) if isinstance(before_text, str) else 0
-    max_len = max(len(old_lines), len(new_lines))
-    first_changed = None
-    last_changed = None
-    changed_count = 0
-    for idx in range(max_len):
-        old_line = old_lines[idx] if idx < len(old_lines) else None
-        new_line = new_lines[idx] if idx < len(new_lines) else None
-        if old_line != new_line:
-            line_no = idx + 1
-            if first_changed is None:
-                first_changed = line_no
-            last_changed = line_no
-            changed_count += 1
+    # Include line terminators: changing only the final LF is still a write.
+    old_lines = (before_text or "").splitlines(keepends=True)
+    new_lines = (after_text or "").splitlines(keepends=True)
+    old_bytes = len((before_text or "").encode("utf-8"))
+    # Strip unchanged edges in linear time before aligning interior hunks.
+    start, old_end, new_end = 0, len(old_lines), len(new_lines)
+    while start < min(old_end, new_end) and old_lines[start] == new_lines[start]:
+        start += 1
+    while min(old_end, new_end) > start and old_lines[old_end-1] == new_lines[new_end-1]:
+        old_end -= 1
+        new_end -= 1
+    a, b = old_lines[start:old_end], new_lines[start:new_end]
+    span = max(len(a), len(b))
+    first_changed = start + 1 if span else None
+    last_changed = start + span if span else None
+    if not a or not b:
+        changed_count = span
+    elif len(a) * len(b) <= 1_000_000:
+        # Count replacements once. A shifted matching suffix is not an edit.
+        changes = difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes()
+        changed_count = sum(max(i2-i1, j2-j1) for tag, i1, i2, j1, j2 in changes if tag != "equal")
+    elif set(a).isdisjoint(b):
+        changed_count = span
+    else:
+        # Bound work under the project lock for large, repetitive diffs.
+        # Report the envelope only, never pass off its size as an exact count.
+        changed_count = None
     if before_text is None:
         if new_lines:
             changed_lines_str = f"L1-L{len(new_lines)} (+{len(new_lines)} lines)"
         else:
             changed_lines_str = "0 lines (empty file)"
+    elif changed_count is None:
+        changed_lines_str = f"L{first_changed}-L{last_changed} (change span, count unknown)"
     elif changed_count == 0:
         changed_lines_str = "no line changes"
     elif first_changed == last_changed:
@@ -832,6 +846,15 @@ def _write(name, args, ctx, pending, stack):
         _require(previous["after"] == version, "Prior result not at current version; not retried")
         if version is None:
             _require(_read(folder, archive, max_bytes=limit)[1] == previous["baseVersion"], "Unconfirmed undo")
+        if not undo:
+            # The version was checked above. Reconstruct the original receipt
+            # from the journal and disk without writing or granting a new undo.
+            base = previous["baseVersion"]
+            size = len(content.encode("utf-8"))
+            lines, summary = _build_write_change_metadata(
+                name, path, previous["before"], content, base, version, size
+            )
+            receipt.update(baseVersion=base, writtenBytes=size, changedLines=lines, changeSummary=summary)
         return _ok("Verified prior operation without writing", version=version, replayed=True, **receipt)
 
     # A verified restoration may be the base for the next undo in a multi-edit run.
