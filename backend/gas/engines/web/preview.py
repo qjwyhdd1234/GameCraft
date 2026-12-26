@@ -2139,6 +2139,35 @@ class WebPreviewManager:
             out["logs"] = list(sess.logs)[-20:]
             return out
 
+    def cancel_input(self, *, project_id: str, op_id: str = "", reason: str = "input_cancelled") -> dict[str, Any]:
+        """Cancel pending input wait(s) for a project/opId and wake waiter threads immediately."""
+        pid = str(project_id or "").strip()
+        with self._poll_cond:
+            st = self._state(pid)
+            cancelled_seqs: list[int] = []
+            for seq, waiter in list(st.pending_acks.items()):
+                cmd_op = str(waiter.get("cmd", {}).get("opId") or "")
+                if op_id and cmd_op != op_id:
+                    continue
+                if waiter.get("ack") is None:
+                    waiter["ack"] = {
+                        "seq": seq,
+                        "dispatched": False,
+                        "stateChanged": False,
+                        "error": "Input cancelled before client ACK.",
+                        "errorCode": "CANCELLED",
+                    }
+                waiter["event"].set()
+                cancelled_seqs.append(seq)
+            if op_id:
+                st.pending_commands = deque(c for c in st.pending_commands if str(c.get("opId") or "") != op_id)
+            else:
+                st.pending_commands.clear()
+            rel = self._release_ai_inputs_locked(st, reason=reason, op_id=op_id or None)
+            st.release_ai_pending = True
+            self._poll_cond.notify_all()
+            return {"ok": True, "projectId": pid, "cancelledSeqs": sorted(cancelled_seqs), "releasedAiInputs": rel}
+
     def dispatch_input(
         self,
         *,
@@ -2159,6 +2188,7 @@ class WebPreviewManager:
         op_id: str = "",
         simulate_error: str = "",
         ack_timeout_seconds: float = 2.5,
+        cancel_event: threading.Event | None = None,
     ) -> dict[str, Any]:
         """Controlled structured input delivery to a connected local preview client with real ACK (D-02 / P1-02)."""
         pid = str(project_id or "").strip()
@@ -2400,12 +2430,62 @@ class WebPreviewManager:
                 }
 
         eff_timeout = max(0.2, min(5.0, float(ack_timeout_seconds or 2.5)))
-        got_signal = wait_event.wait(timeout=eff_timeout) if wait_event is not None else False
+        got_signal = False
+        cancelled_during_wait = False
+        if wait_event is not None:
+            if cancel_event is None:
+                got_signal = wait_event.wait(timeout=eff_timeout)
+            else:
+                deadline = time.monotonic() + eff_timeout
+                while True:
+                    if cancel_event.is_set():
+                        cancelled_during_wait = True
+                        break
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    if wait_event.wait(timeout=min(0.05, remaining)):
+                        got_signal = True
+                        break
 
         with self._poll_cond:
             st = self._state(pid)
             ack = wait_entry.get("ack") if wait_entry is not None else None
             st.pending_acks.pop(seq, None)
+            if cancelled_during_wait or (cancel_event is not None and cancel_event.is_set()):
+                st.pending_commands = deque(c for c in st.pending_commands if c.get("seq") != seq)
+                rel = self._release_ai_inputs_locked(st, reason="input_cancelled", op_id=eff_op_id)
+                st.release_ai_pending = True
+                self._poll_cond.notify_all()
+                return {
+                    "ok": False,
+                    "code": "CANCELLED",
+                    "errorCode": "CANCELLED",
+                    "stage": "web.input",
+                    "error": f"Input seq={seq} cancelled while waiting for client ACK.",
+                    "instanceKind": "user_preview",
+                    "projectId": pid,
+                    "artifactId": artifact_id,
+                    "artifactDigest": artifact_digest,
+                    "previewGeneration": gen,
+                    "frameId": frame_id_out,
+                    "clientId": target_client_id,
+                    "viewport": dict(eff_vp),
+                    "focusOwner": st.input_owner,
+                    "userTakenOver": st.user_taken_over,
+                    "lastClientAckSeq": st.last_client_ack_seq,
+                    "serverRunning": pid in self._sessions,
+                    "pageConnected": target_client_id in st.clients,
+                    "frameVisible": bool(st.clients.get(target_client_id, {}).get("visible")),
+                    "inputQueued": True,
+                    "inputDispatched": False,
+                    "clientAcked": False,
+                    "appStateChanged": False,
+                    "targetChanged": False,
+                    "gameplayVerified": False,
+                    "releasedAiInputs": rel,
+                    "data": {"reason": "input_cancelled"},
+                }
             if not got_signal or ack is None:
                 st.pending_commands = deque(c for c in st.pending_commands if c.get("seq") != seq)
                 rel = self._release_ai_inputs_locked(st, reason="client_ack_timeout")
@@ -2439,6 +2519,109 @@ class WebPreviewManager:
                     "gameplayVerified": False,
                     "releasedAiInputs": rel,
                     "data": {"reason": "client_ack_timeout"},
+                }
+
+            # Re-verify scope, generation, artifact digest, and takeover owner after wait.
+            sess_post = self._sessions.get(pid)
+            gen_post = self._generations.get(pid, 0)
+            if sess_post is None or not sess_post.thread.is_alive() or gen_post != gen:
+                rel = self._release_ai_inputs_locked(st, reason="preview_generation_changed")
+                st.release_ai_pending = True
+                self._poll_cond.notify_all()
+                return {
+                    "ok": False,
+                    "code": "STALE_FRAME",
+                    "errorCode": "STALE_FRAME",
+                    "stage": "web.input",
+                    "error": "Preview generation ended or changed while waiting for client ACK.",
+                    "instanceKind": "user_preview",
+                    "projectId": pid,
+                    "artifactId": artifact_id,
+                    "artifactDigest": artifact_digest,
+                    "previewGeneration": gen_post,
+                    "frameId": st.latest_frame_id,
+                    "clientId": target_client_id,
+                    "viewport": dict(eff_vp),
+                    "focusOwner": st.input_owner,
+                    "userTakenOver": st.user_taken_over,
+                    "lastClientAckSeq": st.last_client_ack_seq,
+                    "serverRunning": bool(sess_post is not None and sess_post.thread.is_alive()),
+                    "pageConnected": False,
+                    "frameVisible": False,
+                    "inputQueued": True,
+                    "inputDispatched": False,
+                    "clientAcked": False,
+                    "appStateChanged": False,
+                    "targetChanged": False,
+                    "gameplayVerified": False,
+                    "releasedAiInputs": rel,
+                    "data": {"reason": "preview_generation_mismatch"},
+                }
+            if artifact_digest and sess_post.artifact_digest and sess_post.artifact_digest != artifact_digest:
+                rel = self._release_ai_inputs_locked(st, reason="artifact_digest_mismatch")
+                st.release_ai_pending = True
+                self._poll_cond.notify_all()
+                return {
+                    "ok": False,
+                    "code": "STALE_REVISION",
+                    "errorCode": "STALE_REVISION",
+                    "stage": "web.input",
+                    "error": "Artifact digest changed while waiting for client ACK.",
+                    "instanceKind": "user_preview",
+                    "projectId": pid,
+                    "artifactId": sess_post.artifact_id,
+                    "artifactDigest": sess_post.artifact_digest,
+                    "previewGeneration": gen_post,
+                    "frameId": st.latest_frame_id,
+                    "clientId": target_client_id,
+                    "viewport": dict(eff_vp),
+                    "focusOwner": st.input_owner,
+                    "userTakenOver": st.user_taken_over,
+                    "lastClientAckSeq": st.last_client_ack_seq,
+                    "serverRunning": True,
+                    "pageConnected": target_client_id in st.clients,
+                    "frameVisible": bool(st.clients.get(target_client_id, {}).get("visible")),
+                    "inputQueued": True,
+                    "inputDispatched": False,
+                    "clientAcked": False,
+                    "appStateChanged": False,
+                    "targetChanged": False,
+                    "gameplayVerified": False,
+                    "releasedAiInputs": rel,
+                    "data": {"reason": "artifact_digest_mismatch"},
+                }
+            if st.user_taken_over or st.input_owner == "user":
+                rel = self._release_ai_inputs_locked(st, reason="user_takeover")
+                st.release_ai_pending = True
+                self._poll_cond.notify_all()
+                return {
+                    "ok": False,
+                    "code": "INPUT_TAKEN_OVER",
+                    "errorCode": "INPUT_TAKEN_OVER",
+                    "stage": "web.input",
+                    "error": "User took over preview control while waiting for client ACK.",
+                    "instanceKind": "user_preview",
+                    "projectId": pid,
+                    "artifactId": artifact_id,
+                    "artifactDigest": artifact_digest,
+                    "previewGeneration": gen_post,
+                    "frameId": frame_id_out,
+                    "clientId": target_client_id,
+                    "viewport": dict(eff_vp),
+                    "focusOwner": st.input_owner,
+                    "userTakenOver": st.user_taken_over,
+                    "lastClientAckSeq": st.last_client_ack_seq,
+                    "serverRunning": True,
+                    "pageConnected": target_client_id in st.clients,
+                    "frameVisible": bool(st.clients.get(target_client_id, {}).get("visible")),
+                    "inputQueued": True,
+                    "inputDispatched": False,
+                    "clientAcked": False,
+                    "appStateChanged": False,
+                    "targetChanged": False,
+                    "gameplayVerified": False,
+                    "releasedAiInputs": rel,
+                    "data": {"reason": "user_takeover"},
                 }
 
             ack_err = str(ack.get("error") or "")

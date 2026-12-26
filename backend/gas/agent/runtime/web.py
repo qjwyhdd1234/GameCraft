@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
+import threading
 import uuid
 from typing import Any
 
@@ -285,24 +286,32 @@ async def invoke(agent: Any, name: str, args: dict[str, Any], ctx: dict[str, Any
         exp_gen = int(exp_gen_raw) if isinstance(exp_gen_raw, int) and not isinstance(exp_gen_raw, bool) else None
         ack_to_raw = args.get("ackTimeoutSeconds")
         ack_to = float(ack_to_raw) if isinstance(ack_to_raw, (int, float)) and not isinstance(ack_to_raw, bool) else 2.5
-        res = _PREVIEW_MGR.dispatch_input(
-            project_id=pid,
-            event=args.get("event") if isinstance(args.get("event"), dict) else args.get("event"),
-            expected_project_id=str(args.get("expectedProjectId") or "").strip(),
-            expected_artifact_digest=str(args.get("expectedArtifactDigest") or "").strip(),
-            expected_preview_generation=exp_gen,
-            frame_id=str(args.get("frameId") or "").strip(),
-            content_rect=args.get("contentRect") if isinstance(args.get("contentRect"), dict) else None,
-            logical_size=args.get("logicalSize") if isinstance(args.get("logicalSize"), dict) else None,
-            viewport=args.get("viewport") if isinstance(args.get("viewport"), dict) else None,
-            window_focused=args.get("windowFocused") if isinstance(args.get("windowFocused"), bool) else None,
-            occluded=args.get("occluded") if isinstance(args.get("occluded"), bool) else None,
-            active_window=args.get("activeWindow") if isinstance(args.get("activeWindow"), bool) else None,
-            cancel=bool(args.get("cancel", False)),
-            escape=bool(args.get("escape", False)),
-            op_id=op_id,
-            ack_timeout_seconds=ack_to,
-        )
+        cancel_ev = threading.Event()
+        try:
+            res = await asyncio.to_thread(
+                _PREVIEW_MGR.dispatch_input,
+                project_id=pid,
+                event=args.get("event") if isinstance(args.get("event"), dict) else args.get("event"),
+                expected_project_id=str(args.get("expectedProjectId") or "").strip(),
+                expected_artifact_digest=str(args.get("expectedArtifactDigest") or "").strip(),
+                expected_preview_generation=exp_gen,
+                frame_id=str(args.get("frameId") or "").strip(),
+                content_rect=args.get("contentRect") if isinstance(args.get("contentRect"), dict) else None,
+                logical_size=args.get("logicalSize") if isinstance(args.get("logicalSize"), dict) else None,
+                viewport=args.get("viewport") if isinstance(args.get("viewport"), dict) else None,
+                window_focused=args.get("windowFocused") if isinstance(args.get("windowFocused"), bool) else None,
+                occluded=args.get("occluded") if isinstance(args.get("occluded"), bool) else None,
+                active_window=args.get("activeWindow") if isinstance(args.get("activeWindow"), bool) else None,
+                cancel=bool(args.get("cancel", False)),
+                escape=bool(args.get("escape", False)),
+                op_id=op_id,
+                ack_timeout_seconds=ack_to,
+                cancel_event=cancel_ev,
+            )
+        except asyncio.CancelledError:
+            cancel_ev.set()
+            _PREVIEW_MGR.cancel_input(project_id=pid, op_id=op_id, reason="task_cancelled")
+            raise
         acked = bool(res.get("ok") and res.get("clientAcked") and res.get("inputDispatched"))
         res["receipt"] = make_receipt(
             operation_id=op_id,

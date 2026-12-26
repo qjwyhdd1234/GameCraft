@@ -601,6 +601,71 @@ class TestTrackD02ObserveInputAndVerdict(unittest.TestCase):
             stop_ev.set()
             cli_thread.join(timeout=1.0)
 
+    def test_async_web_input_does_not_block_event_loop_and_releases_on_cancel(self) -> None:
+        """G12/G13: awaiting web.input ACK runs off the event loop and cancels cleanly."""
+        _cli_id, stop_ev, cli_thread = self._start_mock_bridge_client(
+            int(self.started["port"]),
+            "p_ctrl",
+            int(self.started["lifecycleGen"]),
+            self.built["artifactDigest"],
+            auto_ack=False,
+        )
+        try:
+            async def _run_nonblocking() -> tuple[dict, float, int]:
+                ticks: list[float] = []
+
+                async def heartbeat() -> None:
+                    while True:
+                        ticks.append(time.monotonic())
+                        await asyncio.sleep(0.01)
+
+                hb = asyncio.create_task(heartbeat())
+                await asyncio.sleep(0.04)
+                with mock.patch.object(web_rt, "_PREVIEW_MGR", self.mgr):
+                    ctx = {"projectId": "p_ctrl", "engineKind": "web", "projectRoot": str(self.proj)}
+                    res = await web_rt.invoke(
+                        None,
+                        "web.input",
+                        {"event": {"kind": "key_press", "key": "Space"}, "ackTimeoutSeconds": 0.35},
+                        ctx,
+                    )
+                await asyncio.sleep(0.04)
+                hb.cancel()
+                await asyncio.gather(hb, return_exceptions=True)
+                max_gap_ms = 1000.0 * max((y - x for x, y in zip(ticks, ticks[1:])), default=0.0)
+                return res, max_gap_ms, len(ticks)
+
+            res, max_gap_ms, tick_count = asyncio.run(_run_nonblocking())
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["errorCode"], "CLIENT_ACK_TIMEOUT")
+            self.assertFalse(res["verified"])
+            self.assertFalse(res["mutated"])
+            self.assertLess(max_gap_ms, 150.0, f"Event loop blocked: maxGapMs={max_gap_ms:.2f}")
+            self.assertGreater(tick_count, 5)
+
+            async def _run_cancel() -> None:
+                with mock.patch.object(web_rt, "_PREVIEW_MGR", self.mgr):
+                    ctx = {"projectId": "p_ctrl", "engineKind": "web", "projectRoot": str(self.proj)}
+                    task = asyncio.create_task(
+                        web_rt.invoke(
+                            None,
+                            "web.input",
+                            {"event": {"kind": "key_down", "key": "KeyW"}, "ackTimeoutSeconds": 2.0},
+                            ctx,
+                        )
+                    )
+                    await asyncio.sleep(0.06)
+                    task.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await task
+
+            asyncio.run(_run_cancel())
+            st = self.mgr.status(project_id="p_ctrl")
+            self.assertFalse(st["inputQueued"])
+        finally:
+            stop_ev.set()
+            cli_thread.join(timeout=1.0)
+
     def test_real_headless_chrome_preview_bridge_e2e(self) -> None:
         """P1-02 real browser positive test: Chrome connects -> observe_frame visible -> web.input ACK + DOM change -> takeover rejects."""
         browser_bin = web_preview._find_chromium_binary()
