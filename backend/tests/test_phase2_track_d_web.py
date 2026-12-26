@@ -6,10 +6,15 @@ from __future__ import annotations
 
 import asyncio
 import json
+import shutil
 import struct
+import subprocess
 import tempfile
 import threading
+import time
 import unittest
+import urllib.error
+import urllib.request
 from pathlib import Path
 from unittest import mock
 
@@ -316,122 +321,221 @@ class TestTrackD02ObserveInputAndVerdict(unittest.TestCase):
         self.assertEqual(lb_reject["code"], "INPUT_TAKEN_OVER")
         self.assertEqual(lb_reject["reason"], "letterbox")
 
+    def _start_mock_bridge_client(self, port: int, project_id: str, gen: int, digest: str, *, auto_ack: bool = True) -> tuple[str, threading.Event, threading.Thread]:
+        base = f"http://127.0.0.1:{port}"
+        cli_id = "mock_cli_1"
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        stop_ev = threading.Event()
+        reg_body = json.dumps(
+            {
+                "clientId": cli_id,
+                "projectId": project_id,
+                "instanceKind": "user_preview",
+                "artifactDigest": digest,
+                "previewGeneration": gen,
+                "viewport": {"width": 800, "height": 600, "dpr": 1.0, "scale": 1.0},
+                "visible": True,
+                "focused": True,
+                "pageUrl": f"{base}/index.html",
+                "frameId": f"frm_{gen}_1",
+                "stateSummary": {"ready": True},
+            }
+        ).encode("utf-8")
+        req = urllib.request.Request(
+            f"{base}/__gamecraft_bridge/register",
+            data=reg_body,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with opener.open(req, timeout=2.0) as resp:
+            self.assertEqual(resp.status, 200)
+
+        def _loop() -> None:
+            while not stop_ev.is_set():
+                try:
+                    with opener.open(f"{base}/__gamecraft_bridge/poll?clientId={cli_id}&generation={gen}", timeout=2.0) as resp:
+                        data = json.loads(resp.read().decode("utf-8"))
+                    if auto_ack:
+                        for cmd in data.get("commands") or []:
+                            if cmd.get("kind") == "input":
+                                ack_body = json.dumps(
+                                    {
+                                        "clientId": cli_id,
+                                        "seq": cmd["seq"],
+                                        "generation": gen,
+                                        "artifactDigest": digest,
+                                        "dispatched": True,
+                                        "focusOwner": data.get("focusOwner", "none"),
+                                        "stateChanged": False,
+                                        "stateSummary": {"ready": True},
+                                        "viewport": {"width": 800, "height": 600, "dpr": 1.0, "scale": 1.0},
+                                        "visible": True,
+                                        "error": "",
+                                    }
+                                ).encode("utf-8")
+                                ack_req = urllib.request.Request(
+                                    f"{base}/__gamecraft_bridge/ack",
+                                    data=ack_body,
+                                    headers={"Content-Type": "application/json"},
+                                    method="POST",
+                                )
+                                with opener.open(ack_req, timeout=2.0):
+                                    pass
+                except Exception:
+                    if stop_ev.is_set():
+                        break
+                    time.sleep(0.02)
+
+        t = threading.Thread(target=_loop, daemon=True)
+        t.start()
+        return cli_id, stop_ev, t
+
     def test_t18_t44_t48_observe_readonly_input_guards_and_owner_scoped_release(self) -> None:
-        # Read-only observe_frame never changes focusOwner
-        obs = self.mgr.observe_frame(project_id="p_ctrl")
-        self.assertTrue(obs["ok"])
-        self.assertEqual(obs["instanceKind"], "user_preview")
-        self.assertEqual(obs["projectId"], "p_ctrl")
-        self.assertEqual(obs["artifactDigest"], self.built["artifactDigest"])
-        self.assertEqual(obs["previewGeneration"], self.started["lifecycleGen"])
-        self.assertTrue(obs["frameId"].startswith("frm_"))
-        self.assertEqual(obs["focusOwner"], "none")
-        self.assertFalse(obs["visualReadClaimAllowed"])
-        self.assertEqual(obs["degradedMode"], "text_only")
-        frame_id = obs["frameId"]
+        # Before any client connects, observe_frame reports pageConnected=False, frameVisible=False
+        obs_empty = self.mgr.observe_frame(project_id="p_ctrl")
+        self.assertFalse(obs_empty["ok"])
+        self.assertEqual(obs_empty["errorCode"], "NO_PREVIEW_CLIENT")
+        self.assertTrue(obs_empty["serverRunning"])
+        self.assertFalse(obs_empty["pageConnected"])
+        self.assertFalse(obs_empty["frameVisible"])
+        self.assertFalse(obs_empty["imageAttached"])
 
-        # Forbidden script payload hard rejected
-        bad_script = self.mgr.dispatch_input(
-            project_id="p_ctrl",
-            event={"kind": "click", "x": 10, "y": 10, "script": "alert(1)"},
+        # Connect real HTTP bridge mock client
+        _cli_id, stop_ev, cli_thread = self._start_mock_bridge_client(
+            int(self.started["port"]),
+            "p_ctrl",
+            int(self.started["lifecycleGen"]),
+            self.built["artifactDigest"],
         )
-        self.assertFalse(bad_script["ok"])
-        self.assertEqual(bad_script["code"], "CAPABILITY_DENIED")
+        try:
+            # Read-only observe_frame never changes focusOwner
+            obs = self.mgr.observe_frame(project_id="p_ctrl")
+            self.assertTrue(obs["ok"], obs)
+            self.assertEqual(obs["instanceKind"], "user_preview")
+            self.assertEqual(obs["projectId"], "p_ctrl")
+            self.assertEqual(obs["artifactDigest"], self.built["artifactDigest"])
+            self.assertEqual(obs["previewGeneration"], self.started["lifecycleGen"])
+            self.assertTrue(obs["frameId"].startswith("frm_"))
+            self.assertEqual(obs["focusOwner"], "none")
+            self.assertTrue(obs["serverRunning"])
+            self.assertTrue(obs["pageConnected"])
+            self.assertTrue(obs["frameVisible"])
+            self.assertFalse(obs["visualReadClaimAllowed"])
+            self.assertEqual(obs["degradedMode"], "text_only")
+            frame_id = obs["frameId"]
 
-        # Valid AI key_down hold while user ALSO holds the same key ArrowRight
-        self.mgr.record_user_key_state(project_id="p_ctrl", key="ArrowRight", pressed=True)
-        ai_down = self.mgr.dispatch_input(
-            project_id="p_ctrl",
-            event={"kind": "key_down", "key": "ArrowRight"},
-            frame_id=frame_id,
-            expected_artifact_digest=self.built["artifactDigest"],
-            expected_preview_generation=self.started["lifecycleGen"],
-        )
-        self.assertTrue(ai_down["ok"], ai_down)
-        self.assertTrue(ai_down["inputDispatched"])
-        self.assertFalse(ai_down["targetChanged"])
-        self.assertFalse(ai_down["gameplayVerified"])
-        self.assertIn("ArrowRight", ai_down["aiHeldKeys"])
-        self.assertIn("ArrowRight", ai_down["userHeldKeys"])
+            # Forbidden script payload hard rejected
+            bad_script = self.mgr.dispatch_input(
+                project_id="p_ctrl",
+                event={"kind": "click", "x": 10, "y": 10, "script": "alert(1)"},
+            )
+            self.assertFalse(bad_script["ok"])
+            self.assertEqual(bad_script["code"], "CAPABILITY_DENIED")
 
-        # Also hold Space (only AI holds Space)
-        self.mgr.dispatch_input(project_id="p_ctrl", event={"kind": "key_down", "key": "Space"})
+            # Valid AI key_down hold while user ALSO holds the same key ArrowRight
+            self.mgr.record_user_key_state(project_id="p_ctrl", key="ArrowRight", pressed=True)
+            ai_down = self.mgr.dispatch_input(
+                project_id="p_ctrl",
+                event={"kind": "key_down", "key": "ArrowRight"},
+                frame_id=frame_id,
+                expected_artifact_digest=self.built["artifactDigest"],
+                expected_preview_generation=self.started["lifecycleGen"],
+            )
+            self.assertTrue(ai_down["ok"], ai_down)
+            self.assertTrue(ai_down["inputQueued"])
+            self.assertTrue(ai_down["inputDispatched"])
+            self.assertTrue(ai_down["clientAcked"])
+            self.assertFalse(ai_down["appStateChanged"])
+            self.assertFalse(ai_down["gameplayVerified"])
+            self.assertIn("ArrowRight", ai_down["aiHeldKeys"])
+            self.assertIn("ArrowRight", ai_down["userHeldKeys"])
 
-        # Scope change (project switch) hard rejects & releases ONLY AI keys not held by user
-        sw = self.mgr.dispatch_input(
-            project_id="p_ctrl",
-            expected_project_id="other_project",
-            event={"kind": "key_press", "key": "KeyA"},
-        )
-        self.assertFalse(sw["ok"])
-        self.assertEqual(sw["code"], "SCOPE_CHANGED")
-        self.assertEqual(sw["data"]["reason"], "project_switched")
-        self.assertIn("Space", sw["releasedAiInputs"]["releasedKeys"])
-        self.assertNotIn("ArrowRight", sw["releasedAiInputs"]["releasedKeys"])
-        self.assertIn("ArrowRight", sw["releasedAiInputs"]["preservedUserKeys"])
+            # Also hold Space (only AI holds Space)
+            ai_sp = self.mgr.dispatch_input(project_id="p_ctrl", event={"kind": "key_down", "key": "Space"})
+            self.assertTrue(ai_sp["ok"], ai_sp)
+            self.assertTrue(ai_sp["clientAcked"])
 
-        # Record a newer frame -> old frameId must be rejected as STALE_FRAME
-        f2 = self.mgr.record_frame(project_id="p_ctrl", viewport={"width": 1024, "height": 768, "dpr": 2.0})
-        stale = self.mgr.dispatch_input(
-            project_id="p_ctrl",
-            event={"kind": "click", "x": 100, "y": 100},
-            frame_id=frame_id,
-        )
-        self.assertFalse(stale["ok"])
-        self.assertEqual(stale["code"], "STALE_FRAME")
-        self.assertNotEqual(f2["frameId"], frame_id)
+            # Scope change (project switch) hard rejects & releases ONLY AI keys not held by user
+            sw = self.mgr.dispatch_input(
+                project_id="p_ctrl",
+                expected_project_id="other_project",
+                event={"kind": "key_press", "key": "KeyA"},
+            )
+            self.assertFalse(sw["ok"])
+            self.assertEqual(sw["code"], "SCOPE_CHANGED")
+            self.assertEqual(sw["data"]["reason"], "project_switched")
+            self.assertIn("Space", sw["releasedAiInputs"]["releasedKeys"])
+            self.assertNotIn("ArrowRight", sw["releasedAiInputs"]["releasedKeys"])
+            self.assertIn("ArrowRight", sw["releasedAiInputs"]["preservedUserKeys"])
 
-        # Unfocused / occluded / letterbox hard rejects as INPUT_TAKEN_OVER
-        unf = self.mgr.dispatch_input(
-            project_id="p_ctrl",
-            event={"kind": "key_press", "key": "Space"},
-            window_focused=False,
-        )
-        self.assertFalse(unf["ok"])
-        self.assertEqual(unf["code"], "INPUT_TAKEN_OVER")
-        self.assertEqual(unf["data"]["reason"], "unfocused")
+            # Record a newer frame -> old frameId must be rejected as STALE_FRAME
+            f2 = self.mgr.record_frame(project_id="p_ctrl", viewport={"width": 1024, "height": 768, "dpr": 2.0})
+            stale = self.mgr.dispatch_input(
+                project_id="p_ctrl",
+                event={"kind": "click", "x": 100, "y": 100},
+                frame_id=frame_id,
+            )
+            self.assertFalse(stale["ok"])
+            self.assertEqual(stale["code"], "STALE_FRAME")
+            self.assertNotEqual(f2["frameId"], frame_id)
 
-        occ = self.mgr.dispatch_input(
-            project_id="p_ctrl",
-            event={"kind": "key_press", "key": "Space"},
-            occluded=True,
-        )
-        self.assertFalse(occ["ok"])
-        self.assertEqual(occ["code"], "INPUT_TAKEN_OVER")
-        self.assertEqual(occ["data"]["reason"], "occluded")
+            # Unfocused / occluded / letterbox hard rejects as INPUT_TAKEN_OVER
+            unf = self.mgr.dispatch_input(
+                project_id="p_ctrl",
+                event={"kind": "key_press", "key": "Space"},
+                window_focused=False,
+            )
+            self.assertFalse(unf["ok"])
+            self.assertEqual(unf["code"], "INPUT_TAKEN_OVER")
+            self.assertEqual(unf["data"]["reason"], "unfocused")
 
-        lb = self.mgr.dispatch_input(
-            project_id="p_ctrl",
-            event={"kind": "click", "x": 10, "y": 10},
-            content_rect={"x": 0, "y": 0, "width": 800, "height": 600},
-            viewport={"letterbox": {"x": 100, "y": 0, "width": 600, "height": 600}},
-        )
-        self.assertFalse(lb["ok"])
-        self.assertEqual(lb["code"], "INPUT_TAKEN_OVER")
-        self.assertEqual(lb["data"]["reason"], "letterbox")
+            occ = self.mgr.dispatch_input(
+                project_id="p_ctrl",
+                event={"kind": "key_press", "key": "Space"},
+                occluded=True,
+            )
+            self.assertFalse(occ["ok"])
+            self.assertEqual(occ["code"], "INPUT_TAKEN_OVER")
+            self.assertEqual(occ["data"]["reason"], "occluded")
 
-        # User takeover rejects AI input and releases AI held keys cleanly
-        self.mgr.dispatch_input(project_id="p_ctrl", event={"kind": "key_down", "key": "KeyW"})
-        tk = self.mgr.takeover(project_id="p_ctrl", owner="user")
-        self.assertEqual(tk["inputOwner"], "user")
-        self.assertIn("KeyW", tk["releasedAiInputs"]["releasedKeys"])
-        rej_user = self.mgr.dispatch_input(project_id="p_ctrl", event={"kind": "key_press", "key": "Space"})
-        self.assertFalse(rej_user["ok"])
-        self.assertEqual(rej_user["code"], "INPUT_TAKEN_OVER")
-        self.assertEqual(rej_user["data"]["reason"], "user_takeover")
+            lb = self.mgr.dispatch_input(
+                project_id="p_ctrl",
+                event={"kind": "click", "x": 10, "y": 10},
+                content_rect={"x": 0, "y": 0, "width": 800, "height": 600},
+                viewport={"letterbox": {"x": 100, "y": 0, "width": 600, "height": 600}},
+            )
+            self.assertFalse(lb["ok"])
+            self.assertEqual(lb["code"], "INPUT_TAKEN_OVER")
+            self.assertEqual(lb["data"]["reason"], "letterbox")
 
-        # Exception during dispatch releases AI held keys
-        self.mgr.takeover(project_id="p_ctrl", owner="ai")
-        self.mgr.dispatch_input(project_id="p_ctrl", event={"kind": "key_down", "key": "KeyD"})
-        err_disp = self.mgr.dispatch_input(
-            project_id="p_ctrl",
-            event={"kind": "key_press", "key": "KeyD"},
-            simulate_error="boom",
-        )
-        self.assertFalse(err_disp["ok"])
-        self.assertIn("KeyD", err_disp["releasedAiInputs"]["releasedKeys"])
+            # User takeover rejects AI input and releases AI held keys cleanly
+            self.mgr.dispatch_input(project_id="p_ctrl", event={"kind": "key_down", "key": "KeyW"})
+            tk = self.mgr.set_user_takeover(project_id="p_ctrl", taken_over=True, reason="user_click")
+            self.assertTrue(tk["userTakenOver"])
+            self.assertEqual(tk["inputOwner"], "user")
+            self.assertIn("KeyW", tk["releasedAiInputs"]["releasedKeys"])
+            rej_user = self.mgr.dispatch_input(project_id="p_ctrl", event={"kind": "key_press", "key": "Space"})
+            self.assertFalse(rej_user["ok"])
+            self.assertEqual(rej_user["code"], "INPUT_TAKEN_OVER")
+            self.assertEqual(rej_user["data"]["reason"], "user_takeover")
 
-    def test_runtime_web_handlers_observe_and_input(self) -> None:
+            # Release takeover restores AI control; exception during dispatch releases AI held keys
+            self.mgr.set_user_takeover(project_id="p_ctrl", taken_over=False)
+            self.mgr.takeover(project_id="p_ctrl", owner="ai")
+            self.mgr.dispatch_input(project_id="p_ctrl", event={"kind": "key_down", "key": "KeyD"})
+            err_disp = self.mgr.dispatch_input(
+                project_id="p_ctrl",
+                event={"kind": "key_press", "key": "KeyD"},
+                simulate_error="boom",
+            )
+            self.assertFalse(err_disp["ok"])
+            self.assertIn("KeyD", err_disp["releasedAiInputs"]["releasedKeys"])
+        finally:
+            stop_ev.set()
+            cli_thread.join(timeout=1.0)
+
+    def test_runtime_web_handlers_observe_and_input_reject_without_client(self) -> None:
+        """P1-02 negative regression: server running with zero connected preview page must hard-reject."""
         mgr = web_rt.get_preview_manager()
         try:
             st = mgr.start(
@@ -444,23 +548,193 @@ class TestTrackD02ObserveInputAndVerdict(unittest.TestCase):
             self.assertTrue(st["ok"])
             ctx = {"projectId": "p_rt_d", "projectRoot": str(self.proj)}
             obs = asyncio.run(web_rt.invoke(None, "web.observe_frame", {}, ctx))
-            self.assertTrue(obs["ok"])
+            self.assertFalse(obs["ok"], obs)
+            self.assertFalse(obs["verified"])
             self.assertFalse(obs["mutated"])
+            self.assertTrue(obs["serverRunning"])
+            self.assertFalse(obs["pageConnected"])
+            self.assertFalse(obs["frameVisible"])
+            self.assertFalse(obs["imageAttached"])
+            self.assertFalse(obs["visualReadClaimAllowed"])
+            self.assertEqual(obs["errorCode"], "NO_PREVIEW_CLIENT")
             self.assertEqual(obs["instanceKind"], "user_preview")
 
             inp = asyncio.run(
                 web_rt.invoke(
                     None,
                     "web.input",
-                    {"event": {"kind": "key_press", "key": "Space"}, "frameId": obs["frameId"]},
+                    {"event": {"kind": "key_press", "key": "Space"}, "frameId": obs.get("frameId", "")},
                     ctx,
                 )
             )
-            self.assertTrue(inp["ok"])
-            self.assertTrue(inp["mutated"])
-            self.assertTrue(inp["inputDispatched"])
+            self.assertFalse(inp["ok"], inp)
+            self.assertFalse(inp["inputQueued"])
+            self.assertFalse(inp["inputDispatched"])
+            self.assertFalse(inp["clientAcked"])
+            self.assertFalse(inp["mutated"])
+            self.assertFalse(inp["verified"])
+            self.assertFalse(inp["gameplayVerified"])
+            self.assertEqual(inp["errorCode"], "NO_PREVIEW_CLIENT")
         finally:
             mgr.stop(project_id="p_rt_d")
+
+    def test_client_ack_timeout_returns_unacked(self) -> None:
+        _cli_id, stop_ev, cli_thread = self._start_mock_bridge_client(
+            int(self.started["port"]),
+            "p_ctrl",
+            int(self.started["lifecycleGen"]),
+            self.built["artifactDigest"],
+            auto_ack=False,
+        )
+        try:
+            res = self.mgr.dispatch_input(
+                project_id="p_ctrl",
+                event={"kind": "key_press", "key": "Space"},
+                ack_timeout_seconds=0.3,
+            )
+            self.assertFalse(res["ok"])
+            self.assertTrue(res["inputQueued"])
+            self.assertFalse(res["inputDispatched"])
+            self.assertFalse(res["clientAcked"])
+            self.assertEqual(res["errorCode"], "CLIENT_ACK_TIMEOUT")
+        finally:
+            stop_ev.set()
+            cli_thread.join(timeout=1.0)
+
+    def test_real_headless_chrome_preview_bridge_e2e(self) -> None:
+        """P1-02 real browser positive test: Chrome connects -> observe_frame visible -> web.input ACK + DOM change -> takeover rejects."""
+        browser_bin = web_preview._find_chromium_binary()
+        if not browser_bin:
+            self.skipTest("No local Chrome/Edge binary available")
+
+        proj_dir = Path(self._tmp.name) / "chrome_live"
+        initialize_web_project(proj_dir, title="Live Bridge Test", project_id="p_live")
+        (proj_dir / "index.html").write_text(
+            """<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Bridge Live</title></head>
+<body>
+  <canvas id="game-canvas" width="320" height="200"></canvas>
+  <output id="hits">0</output>
+  <output id="lastkey">none</output>
+  <script>
+    let hits = 0;
+    const onKey = (ev) => {
+      if (ev.type === "keydown") {
+        hits += 1;
+        document.getElementById("hits").value = String(hits);
+        document.getElementById("lastkey").value = ev.code || ev.key;
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    window.__GAMECRAFT_WEB_STATE__ = () => ({ hits, lastKey: document.getElementById("lastkey").value });
+  </script>
+</body>
+</html>""",
+            encoding="utf-8",
+        )
+        built = build_web_project(proj_dir, project_id="p_live")
+        self.assertTrue(built["ok"], built)
+        mgr = web_rt.get_preview_manager()
+        started = mgr.start(
+            project_id="p_live",
+            serve_dir=built["snapshotDir"],
+            artifact_id=built["artifactId"],
+            source_revision=built["sourceRevision"],
+            artifact_digest=built["artifactDigest"],
+        )
+        self.assertTrue(started["ok"], started)
+
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        port = int(started["port"])
+        gen = int(started["lifecycleGen"])
+        # Verify bridge JS endpoint served & stale generation poll rejected with 409
+        with opener.open(f"http://127.0.0.1:{port}/__gamecraft_bridge.js", timeout=2.0) as br:
+            self.assertEqual(br.status, 200)
+            self.assertIn(b"__gamecraft_bridge/register", br.read())
+        with self.assertRaises(urllib.error.HTTPError) as ctx_409:
+            opener.open(f"http://127.0.0.1:{port}/__gamecraft_bridge/poll?clientId=old&generation={gen + 99}", timeout=2.0)
+        self.assertEqual(ctx_409.exception.code, 409)
+
+        tmp_prof = tempfile.mkdtemp(prefix="gc_p102_chrome_")
+        proc = subprocess.Popen(
+            [
+                browser_bin,
+                "--headless=new",
+                "--disable-gpu",
+                "--no-first-run",
+                "--no-default-browser-check",
+                "--no-proxy-server",
+                f"--user-data-dir={tmp_prof}",
+                "--window-size=640,480",
+                started["url"],
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        try:
+            ctx = {"projectId": "p_live", "projectRoot": str(proj_dir)}
+            # Wait for real Chrome page to load & register with /__gamecraft_bridge/register
+            obs = {}
+            deadline = time.time() + 10.0
+            while time.time() < deadline:
+                obs = asyncio.run(web_rt.invoke(None, "web.observe_frame", {}, ctx))
+                if obs.get("ok") and obs.get("pageConnected") and obs.get("frameVisible"):
+                    break
+                time.sleep(0.15)
+            self.assertTrue(obs.get("ok"), obs)
+            self.assertTrue(obs.get("pageConnected"), obs)
+            self.assertTrue(obs.get("frameVisible"), obs)
+            self.assertFalse(obs.get("imageAttached"))
+
+            # Dispatch real Space key -> Chrome executes DOM keydown/keyup and ACKs back!
+            inp = asyncio.run(
+                web_rt.invoke(
+                    None,
+                    "web.input",
+                    {
+                        "event": {"kind": "key_press", "key": "Space", "holdMs": 40},
+                        "frameId": obs["frameId"],
+                        "ackTimeoutSeconds": 3.0,
+                    },
+                    ctx,
+                )
+            )
+            self.assertTrue(inp["ok"], inp)
+            self.assertTrue(inp["inputQueued"])
+            self.assertTrue(inp["inputDispatched"])
+            self.assertTrue(inp["clientAcked"])
+            self.assertTrue(inp["mutated"])
+            self.assertTrue(inp["verified"])
+            self.assertTrue(inp["appStateChanged"], inp)
+            self.assertFalse(inp["gameplayVerified"])
+            self.assertEqual((inp.get("stateSummary") or {}).get("lastKey"), "Space")
+            self.assertGreaterEqual(int((inp.get("stateSummary") or {}).get("hits") or 0), 1)
+
+            # Hold ArrowRight via AI, then user takes over -> rejects subsequent AI input & releases AI hold
+            down_res = mgr.dispatch_input(project_id="p_live", event={"kind": "key_down", "key": "ArrowRight"})
+            self.assertTrue(down_res["ok"], down_res)
+            self.assertIn("ArrowRight", down_res["aiHeldKeys"])
+            tk = mgr.set_user_takeover(project_id="p_live", taken_over=True, reason="user_escape")
+            self.assertTrue(tk["userTakenOver"])
+            self.assertIn("ArrowRight", tk["releasedAiInputs"]["releasedKeys"])
+            blocked = asyncio.run(
+                web_rt.invoke(None, "web.input", {"event": {"kind": "key_press", "key": "Space"}}, ctx)
+            )
+            self.assertFalse(blocked["ok"])
+            self.assertEqual(blocked["code"], "INPUT_TAKEN_OVER")
+            self.assertFalse(blocked["clientAcked"])
+        finally:
+            try:
+                proc.terminate()
+                proc.wait(timeout=3)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+            shutil.rmtree(tmp_prof, ignore_errors=True)
+            mgr.stop(project_id="p_live")
 
     def test_t47_negative_verdict_guards(self) -> None:
         # 1) Forged PASS constant in state with no real change

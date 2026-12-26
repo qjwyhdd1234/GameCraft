@@ -41,7 +41,7 @@ _TEMPORAL_KEYS: frozenset[str] = frozenset(
 )
 
 
-from urllib.parse import unquote, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 
 _LOOPBACK_HOSTS = ("127.0.0.1", "localhost")
@@ -68,7 +68,14 @@ _PREVIEW_BRIDGE_JS = r"""(() => {
   const token = params.get("_g") || "";
   const heldKeys = new Map();
   const aiHeldKeys = new Map();
+  const aiHeldPointers = new Map();
+  const aiHeldTouches = new Map();
   let bridgeFrameSeq = 0;
+  let userTakenOver = false;
+  let pollStopped = false;
+  let pollTimerId = null;
+  let clientId = "cli_" + Math.random().toString(36).slice(2, 10) + "_" + Date.now().toString(36);
+  let activePressTimers = new Set();
   const TEMPORAL = new Set(["tick","ticks","time","now","elapsed","elapsedms","frame","frames","dt","dtms","timestamp","uptime"]);
   let errorCount = 0;
   let rafCount = 0;
@@ -362,8 +369,9 @@ _PREVIEW_BRIDGE_JS = r"""(() => {
       if (ev.key === "Escape") {
         ev.preventDefault();
         ev.stopPropagation();
-        releaseAllKeys();
+        releaseAiKeys();
         try { window.blur(); } catch (_) {}
+        postTakeover(true, "escape_pressed");
         post("escape_pressed", {});
         return;
       }
@@ -408,7 +416,7 @@ _PREVIEW_BRIDGE_JS = r"""(() => {
   );
 
   window.addEventListener("blur", () => {
-    releaseAllKeys();
+    releaseAiKeys();
     post("iframe_blur", {});
   });
 
@@ -431,33 +439,360 @@ _PREVIEW_BRIDGE_JS = r"""(() => {
   }, true);
 
   const releaseAiKeys = () => {
+    for (const tid of activePressTimers) {
+      window.clearTimeout(tid);
+    }
+    activePressTimers.clear();
     const entries = Array.from(aiHeldKeys.values());
     aiHeldKeys.clear();
+    const target = getInputTarget();
     for (const info of entries) {
-      if (heldKeys.has(info.code || info.key)) continue;
+      const kName = info.code || info.key;
+      if (heldKeys.has(kName) || heldKeys.has(info.key)) continue;
       try {
-        window.dispatchEvent(
+        target.dispatchEvent(
           new KeyboardEvent("keyup", {
             key: info.key,
             code: info.code,
-            keyCode: info.keyCode,
-            which: info.keyCode,
+            keyCode: info.keyCode || 0,
+            which: info.keyCode || 0,
             bubbles: true,
             cancelable: true,
           })
         );
       } catch (_) {}
     }
+    aiHeldPointers.clear();
+    aiHeldTouches.clear();
+  };
+
+  const getInputTarget = () => {
+    const ae = document.activeElement;
+    if (ae && ae !== document.body && ae !== document.documentElement) return ae;
+    const c = document.querySelector("canvas");
+    if (c) return c;
+    return document.body || window;
+  };
+
+  const getViewportInfo = () => {
+    const c = document.querySelector("canvas");
+    const rect = c && c.getBoundingClientRect ? c.getBoundingClientRect() : null;
+    const w = Math.max(0, Number(window.innerWidth || (document.documentElement && document.documentElement.clientWidth) || (rect && rect.width) || 0));
+    const h = Math.max(0, Number(window.innerHeight || (document.documentElement && document.documentElement.clientHeight) || (rect && rect.height) || 0));
+    return {
+      width: w,
+      height: h,
+      dpr: Number(window.devicePixelRatio || 1),
+      scale: 1,
+      scrollX: Number(window.scrollX || 0),
+      scrollY: Number(window.scrollY || 0),
+      orientation: w >= h ? "landscape" : "portrait",
+    };
+  };
+
+  const isFrameVisible = () => {
+    if (document.visibilityState === "hidden") return false;
+    const vp = getViewportInfo();
+    return vp.width > 0 && vp.height > 0;
+  };
+
+  const bridgeFetch = (path, opts) => {
+    try {
+      return window.fetch(path, Object.assign({ credentials: "omit", cache: "no-store" }, opts || {}));
+    } catch (_) {
+      return Promise.reject(new Error("fetch_unavailable"));
+    }
+  };
+
+  const postTakeover = (takenOver, reason) => {
+    userTakenOver = Boolean(takenOver);
+    if (userTakenOver) releaseAiKeys();
+    bridgeFetch("/__gamecraft_bridge/takeover", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        clientId,
+        takenOver: Boolean(takenOver),
+        reason: String(reason || ""),
+        generation: boundLifecycleGen,
+        artifactDigest: boundArtifactDigest,
+      }),
+    }).catch(() => {});
+  };
+
+  const snapDiffers = (a, b) => {
+    if (!a || !b) return false;
+    if (a.canvas && b.canvas && a.canvas !== b.canvas) return true;
+    const aDom = a.dom || {};
+    const bDom = b.dom || {};
+    for (const k of new Set([...Object.keys(aDom), ...Object.keys(bDom)])) {
+      if (aDom[k] !== bDom[k]) return true;
+    }
+    const aSt = a.state || {};
+    const bSt = b.state || {};
+    for (const k of new Set([...Object.keys(aSt), ...Object.keys(bSt)])) {
+      const leaf = k.split(".").pop().toLowerCase();
+      if (TEMPORAL.has(leaf)) continue;
+      if (aSt[k] !== bSt[k]) return true;
+    }
+    return false;
+  };
+
+  const sendAck = (payload) => {
+    return bridgeFetch("/__gamecraft_bridge/ack", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(
+        Object.assign(
+          {
+            clientId,
+            generation: boundLifecycleGen,
+            artifactDigest: boundArtifactDigest,
+            viewport: getViewportInfo(),
+            visible: isFrameVisible(),
+            focusOwner: userTakenOver ? "user" : "ai",
+          },
+          payload || {}
+        )
+      ),
+    }).catch(() => {});
+  };
+
+  const dispatchBridgeInput = (cmd) => {
+    const seq = Number(cmd.seq || 0);
+    const ev = cmd.event || {};
+    const kind = String(ev.kind || "").toLowerCase();
+    if (userTakenOver) {
+      sendAck({ seq, dispatched: false, stateChanged: false, error: "INPUT_TAKEN_OVER" });
+      return;
+    }
+    const beforeSnap = captureSnapshot();
+    const target = getInputTarget();
+    let dispatched = false;
+    let errText = "";
+
+    const finish = () => {
+      window.setTimeout(() => {
+        const afterSnap = captureSnapshot();
+        const changed = snapDiffers(beforeSnap, afterSnap);
+        sendAck({
+          seq,
+          dispatched,
+          stateChanged: changed,
+          stateSummary: afterSnap.state || {},
+          domSummary: afterSnap.dom || {},
+          canvasDigest: afterSnap.canvas || "",
+          error: errText,
+        });
+        emitBridgeStatus({ lastClientAckSeq: seq, appStateChanged: changed });
+      }, 25);
+    };
+
+    try {
+      if (kind === "key_down" || kind === "key_up" || kind === "key_press") {
+        const k = String(ev.key || "");
+        const code = String(ev.code || k);
+        const vk = Number(ev.vk || 0);
+        const info = { key: k, code, keyCode: vk };
+        const keyInit = { key: k, code, keyCode: vk, which: vk, bubbles: true, cancelable: true };
+        if (kind === "key_down") {
+          aiHeldKeys.set(code || k, info);
+          target.dispatchEvent(new KeyboardEvent("keydown", keyInit));
+          dispatched = true;
+          finish();
+        } else if (kind === "key_up") {
+          aiHeldKeys.delete(code || k);
+          target.dispatchEvent(new KeyboardEvent("keyup", keyInit));
+          dispatched = true;
+          finish();
+        } else {
+          const holdMs = Math.max(0, Math.min(1500, Number(ev.holdMs || 40)));
+          aiHeldKeys.set(code || k, info);
+          target.dispatchEvent(new KeyboardEvent("keydown", keyInit));
+          dispatched = true;
+          const tid = window.setTimeout(() => {
+            activePressTimers.delete(tid);
+            if (aiHeldKeys.has(code || k)) {
+              aiHeldKeys.delete(code || k);
+              if (!heldKeys.has(code || k) && !heldKeys.has(k)) {
+                try {
+                  target.dispatchEvent(new KeyboardEvent("keyup", keyInit));
+                } catch (_) {}
+              }
+            }
+            finish();
+          }, holdMs);
+          activePressTimers.add(tid);
+        }
+        return;
+      }
+      if (kind === "click" || kind === "pointer_down" || kind === "pointer_move" || kind === "pointer_up" || kind === "touch") {
+        const cx = Number((cmd.mappedPoint && cmd.mappedPoint.localX) ?? ev.x ?? 0);
+        const cy = Number((cmd.mappedPoint && cmd.mappedPoint.localY) ?? ev.y ?? 0);
+        const ptrInit = { clientX: cx, clientY: cy, bubbles: true, cancelable: true, button: Number(ev.button || 0) };
+        const ptrTarget = (document.elementFromPoint && document.elementFromPoint(cx, cy)) || target;
+        if (kind === "click") {
+          ptrTarget.dispatchEvent(new MouseEvent("pointerdown", ptrInit));
+          ptrTarget.dispatchEvent(new MouseEvent("mousedown", ptrInit));
+          ptrTarget.dispatchEvent(new MouseEvent("pointerup", ptrInit));
+          ptrTarget.dispatchEvent(new MouseEvent("mouseup", ptrInit));
+          ptrTarget.dispatchEvent(new MouseEvent("click", ptrInit));
+        } else if (kind === "pointer_down" || kind === "touch") {
+          aiHeldPointers.set(Number(ev.pointerId || 1), { x: cx, y: cy });
+          ptrTarget.dispatchEvent(new MouseEvent("pointerdown", ptrInit));
+          ptrTarget.dispatchEvent(new MouseEvent("mousedown", ptrInit));
+          if (kind === "touch") {
+            ptrTarget.dispatchEvent(new MouseEvent("pointerup", ptrInit));
+            ptrTarget.dispatchEvent(new MouseEvent("mouseup", ptrInit));
+            aiHeldPointers.delete(Number(ev.pointerId || 1));
+          }
+        } else if (kind === "pointer_move") {
+          ptrTarget.dispatchEvent(new MouseEvent("pointermove", ptrInit));
+          ptrTarget.dispatchEvent(new MouseEvent("mousemove", ptrInit));
+        } else if (kind === "pointer_up") {
+          aiHeldPointers.delete(Number(ev.pointerId || 1));
+          ptrTarget.dispatchEvent(new MouseEvent("pointerup", ptrInit));
+          ptrTarget.dispatchEvent(new MouseEvent("mouseup", ptrInit));
+        }
+        dispatched = true;
+        finish();
+        return;
+      }
+      if (kind === "scroll" || kind === "wheel") {
+        target.dispatchEvent(new WheelEvent("wheel", { deltaX: Number(ev.deltaX || 0), deltaY: Number(ev.deltaY || 0), bubbles: true, cancelable: true }));
+        dispatched = true;
+        finish();
+        return;
+      }
+      errText = "unsupported_input_kind";
+      finish();
+    } catch (exc) {
+      errText = String((exc && exc.message) || exc || "dispatch_failed");
+      releaseAiKeys();
+      finish();
+    }
+  };
+
+  const pollBridge = () => {
+    if (pollStopped || !boundProjectId) return;
+    const qs = `?clientId=${encodeURIComponent(clientId)}&generation=${encodeURIComponent(String(boundLifecycleGen))}`;
+    bridgeFetch("/__gamecraft_bridge/poll" + qs, { method: "GET" })
+      .then((resp) => {
+        if (resp.status === 409 || resp.status === 404) {
+          pollStopped = true;
+          return null;
+        }
+        return resp.json();
+      })
+      .then((data) => {
+        if (!data || pollStopped) return;
+        if (typeof data.userTakenOver === "boolean") {
+          userTakenOver = data.userTakenOver;
+        }
+        if (data.releaseAiInputs) {
+          releaseAiKeys();
+        }
+        const cmds = Array.isArray(data.commands) ? data.commands : [];
+        for (const cmd of cmds) {
+          if (!cmd || typeof cmd !== "object") continue;
+          if (cmd.kind === "release_ai_inputs") {
+            releaseAiKeys();
+          } else if (cmd.kind === "input") {
+            dispatchBridgeInput(cmd);
+          }
+        }
+        if (!pollStopped) {
+          pollTimerId = window.setTimeout(pollBridge, 30);
+        }
+      })
+      .catch(() => {
+        if (!pollStopped) {
+          pollTimerId = window.setTimeout(pollBridge, 250);
+        }
+      });
+  };
+
+  const registerBridgeClient = () => {
+    if (!boundProjectId || pollStopped) return;
+    const snap = captureSnapshot();
+    bridgeFrameSeq += 1;
+    bridgeFetch("/__gamecraft_bridge/register", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        clientId,
+        projectId: boundProjectId,
+        instanceKind: boundInstanceKind,
+        artifactDigest: boundArtifactDigest,
+        previewGeneration: boundLifecycleGen,
+        viewport: getViewportInfo(),
+        visible: isFrameVisible(),
+        focused: typeof document.hasFocus === "function" ? document.hasFocus() : true,
+        pageUrl: String(window.location.href || ""),
+        frameId: `frm_${boundLifecycleGen}_${bridgeFrameSeq}`,
+        canvasDigest: snap.canvas || "",
+        stateSummary: snap.state || {},
+      }),
+    })
+      .then((resp) => (resp.ok ? resp.json() : null))
+      .then((data) => {
+        if (data && data.ok) {
+          userTakenOver = Boolean(data.userTakenOver);
+          emitBridgeStatus({ clientId });
+          if (!pollTimerId) pollBridge();
+        } else {
+          window.setTimeout(registerBridgeClient, 300);
+        }
+      })
+      .catch(() => {});
+  };
+
+  window.addEventListener("beforeunload", () => {
+    pollStopped = true;
+    if (pollTimerId) window.clearTimeout(pollTimerId);
+    releaseAiKeys();
+  });
+
+  const emitBridgeStatus = (extra) => {
+    try {
+      if (window.parent && window.parent !== window) {
+        window.parent.postMessage(
+          Object.assign(
+            {
+              type: "gamecraft:preview_bridge_status",
+              projectId: boundProjectId,
+              artifactDigest: boundArtifactDigest,
+              previewGeneration: boundLifecycleGen,
+              pageConnected: true,
+              frameVisible: isFrameVisible(),
+              focusOwner: userTakenOver ? "user" : "ai",
+              userTakenOver,
+              viewport: getViewportInfo(),
+            },
+            extra || {}
+          ),
+          "*"
+        );
+      }
+    } catch (_) {}
   };
 
   window.addEventListener("message", (ev) => {
     const data = ev && ev.data;
-    if (!data || data.type !== "gc_preview_cmd") return;
+    if (!data || typeof data !== "object") return;
+    if (data.type === "gamecraft:takeover") {
+      postTakeover(Boolean(data.takenOver), data.reason || "host_takeover");
+      emitBridgeStatus();
+      return;
+    }
+    if (data.type !== "gc_preview_cmd") return;
     if (token && data.token && data.token !== token) return;
     if (data.cmd === "release_keys") {
       releaseAllKeys();
     } else if (data.cmd === "release_ai_keys") {
       releaseAiKeys();
+    } else if (data.cmd === "set_takeover") {
+      postTakeover(Boolean(data.takenOver), data.reason || "host_cmd");
     } else if (data.cmd === "focus") {
       try {
         window.focus();
@@ -481,6 +816,7 @@ _PREVIEW_BRIDGE_JS = r"""(() => {
       }, 250);
     }
     const canvas = document.querySelector("canvas");
+    registerBridgeClient();
     post("loaded", {
       errorCount,
       hasCanvas: Boolean(canvas),
@@ -512,15 +848,42 @@ class _QuietPreviewHandler(http.server.SimpleHTTPRequestHandler):
     log_sink: deque[dict[str, Any]] | None = None
     inject_preview_bridge: bool = False
     bridge_meta: dict[str, Any] | None = None
+    bridge_controller: Any = None
+    _BRIDGE_SCRIPTS = ("/__gc_preview_bridge.js", "/__gamecraft_bridge.js")
+    _BRIDGE_API_PREFIX = "/__gamecraft_bridge/"
 
     def _bridge_payload(self) -> bytes:
         meta_obj = self.bridge_meta if isinstance(self.bridge_meta, dict) else {}
         prefix = f"window.__GC_PREVIEW_META__={json.dumps(meta_obj, ensure_ascii=False)};\n".encode("utf-8")
         return prefix + _PREVIEW_BRIDGE_JS
 
+    def _send_json(self, status_code: int, payload: dict[str, Any]) -> None:
+        raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(status_code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def _read_json_body(self) -> dict[str, Any] | None:
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            return None
+        if length < 0 or length > 128 * 1024:
+            return None
+        if length == 0:
+            return {}
+        try:
+            raw = self.rfile.read(length)
+            parsed = json.loads(raw.decode("utf-8"))
+            return parsed if isinstance(parsed, dict) else None
+        except Exception:
+            return None
+
     def _is_forbidden_path(self) -> bool:
         raw_path = urlsplit(self.path).path
-        if raw_path == "/__gc_preview_bridge.js":
+        if raw_path in self._BRIDGE_SCRIPTS or raw_path.startswith(self._BRIDGE_API_PREFIX):
             return False
         decoded = unquote(raw_path).replace("\\", "/")
         parts = [p for p in decoded.split("/") if p]
@@ -537,11 +900,49 @@ class _QuietPreviewHandler(http.server.SimpleHTTPRequestHandler):
             return True
         return False
 
+    def do_OPTIONS(self) -> None:
+        req_path = urlsplit(self.path).path
+        if not (self.inject_preview_bridge and req_path.startswith(self._BRIDGE_API_PREFIX)):
+            self.send_error(405, "Method Not Allowed")
+            return
+        self.send_response(204)
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def do_POST(self) -> None:
+        req_path = urlsplit(self.path).path
+        if not (self.inject_preview_bridge and self.bridge_controller is not None and req_path.startswith(self._BRIDGE_API_PREFIX)):
+            self.send_error(404, "Not Found")
+            return
+        body = self._read_json_body()
+        if body is None:
+            self._send_json(400, {"ok": False, "code": "INVALID_ARGUMENT", "error": "Invalid JSON body."})
+            return
+        meta = self.bridge_meta if isinstance(self.bridge_meta, dict) else {}
+        pid = str(meta.get("projectId") or "")
+        gen = int(meta.get("lifecycleGen") or 0)
+        digest = str(meta.get("artifactDigest") or "")
+        if req_path == "/__gamecraft_bridge/register":
+            code, resp = self.bridge_controller._bridge_register(project_id=pid, session_gen=gen, session_digest=digest, payload=body)
+            self._send_json(code, resp)
+            return
+        if req_path == "/__gamecraft_bridge/ack":
+            code, resp = self.bridge_controller._bridge_ack(project_id=pid, session_gen=gen, session_digest=digest, payload=body)
+            self._send_json(code, resp)
+            return
+        if req_path == "/__gamecraft_bridge/takeover":
+            code, resp = self.bridge_controller._bridge_takeover(project_id=pid, session_gen=gen, payload=body)
+            self._send_json(code, resp)
+            return
+        self._send_json(404, {"ok": False, "error": "Unknown bridge endpoint."})
+
     def do_HEAD(self) -> None:
         if self._is_forbidden_path():
             self.send_error(403, "Forbidden")
             return
-        if urlsplit(self.path).path == "/__gc_preview_bridge.js" and self.inject_preview_bridge:
+        if urlsplit(self.path).path in self._BRIDGE_SCRIPTS and self.inject_preview_bridge:
             bridge_bytes = self._bridge_payload()
             self.send_response(200)
             self.send_header("Content-Type", "application/javascript; charset=utf-8")
@@ -554,14 +955,35 @@ class _QuietPreviewHandler(http.server.SimpleHTTPRequestHandler):
         if self._is_forbidden_path():
             self.send_error(403, "Forbidden")
             return
-        req_path = urlsplit(self.path).path
-        if req_path == "/__gc_preview_bridge.js" and self.inject_preview_bridge:
+        parsed = urlsplit(self.path)
+        req_path = parsed.path
+        if req_path in self._BRIDGE_SCRIPTS and self.inject_preview_bridge:
             bridge_bytes = self._bridge_payload()
             self.send_response(200)
             self.send_header("Content-Type", "application/javascript; charset=utf-8")
             self.send_header("Content-Length", str(len(bridge_bytes)))
             self.end_headers()
             self.wfile.write(bridge_bytes)
+            return
+        if req_path == "/__gamecraft_bridge/poll" and self.inject_preview_bridge and self.bridge_controller is not None:
+            qs = parse_qs(parsed.query)
+            client_id = str((qs.get("clientId") or [""])[0])
+            try:
+                cli_gen = int((qs.get("generation") or ["0"])[0])
+            except ValueError:
+                cli_gen = -1
+            meta = self.bridge_meta if isinstance(self.bridge_meta, dict) else {}
+            pid = str(meta.get("projectId") or "")
+            gen = int(meta.get("lifecycleGen") or 0)
+            digest = str(meta.get("artifactDigest") or "")
+            code, resp = self.bridge_controller._bridge_poll(
+                project_id=pid,
+                session_gen=gen,
+                session_digest=digest,
+                client_id=client_id,
+                client_gen=cli_gen,
+            )
+            self._send_json(code, resp)
             return
         if req_path == "/favicon.ico":
             fav = Path(self.directory) / "favicon.ico"
@@ -573,7 +995,7 @@ class _QuietPreviewHandler(http.server.SimpleHTTPRequestHandler):
             idx = Path(self.directory) / "index.html"
             if idx.is_file():
                 html_text = idx.read_text(encoding="utf-8", errors="replace")
-                tag = '<script src="/__gc_preview_bridge.js"></script>'
+                tag = '<script src="/__gamecraft_bridge.js"></script>\n  <script src="/__gc_preview_bridge.js"></script>'
                 if "<head>" in html_text:
                     html_text = html_text.replace("<head>", f"<head>\n  {tag}", 1)
                 elif "<HEAD>" in html_text:
@@ -676,8 +1098,18 @@ class _ProjectWebState:
     ai_held_pointers: dict[int, dict[str, Any]] = field(default_factory=dict)
     ai_held_touches: dict[int, dict[str, Any]] = field(default_factory=dict)
     user_held_keys: set[str] = field(default_factory=set)
+    user_taken_over: bool = False
+    takeover_reason: str = ""
+    clients: dict[str, dict[str, Any]] = field(default_factory=dict)
+    pending_commands: deque[dict[str, Any]] = field(default_factory=deque)
+    pending_acks: dict[int, dict[str, Any]] = field(default_factory=dict)
+    last_client_ack_seq: int = 0
+    release_ai_pending: bool = False
     external_window_proc: subprocess.Popen | None = None
     external_window_profile: str = ""
+
+
+_BRIDGE_CLIENT_STALE_SECONDS = 5.0
 
 
 _ALLOWED_INPUT_KINDS: frozenset[str] = frozenset(
@@ -955,9 +1387,235 @@ class WebPreviewManager:
 
     def __init__(self) -> None:
         self._lock = threading.RLock()
+        self._poll_cond = threading.Condition(self._lock)
         self._sessions: dict[str, _PreviewSession] = {}
         self._generations: dict[str, int] = {}
         self._states: dict[str, _ProjectWebState] = {}
+
+    def _active_client_locked(self, st: _ProjectWebState, sess: _PreviewSession | None, gen: int) -> dict[str, Any] | None:
+        if sess is None or not sess.thread.is_alive():
+            return None
+        now = time.time()
+        best: dict[str, Any] | None = None
+        for cid, info in list(st.clients.items()):
+            if now - float(info.get("lastSeenAt") or 0.0) > _BRIDGE_CLIENT_STALE_SECONDS:
+                st.clients.pop(cid, None)
+                continue
+            if int(info.get("generation") or 0) != gen:
+                continue
+            exp_dig = str(sess.artifact_digest or "")
+            cli_dig = str(info.get("artifactDigest") or "")
+            if exp_dig and cli_dig and cli_dig != exp_dig:
+                continue
+            if best is None or float(info.get("lastSeenAt") or 0.0) > float(best.get("lastSeenAt") or 0.0):
+                best = info
+        return best
+
+    def _fail_pending_acks_locked(self, st: _ProjectWebState, error_code: str, error_msg: str) -> None:
+        for seq, waiter in list(st.pending_acks.items()):
+            if waiter.get("ack") is None:
+                waiter["ack"] = {
+                    "seq": seq,
+                    "dispatched": False,
+                    "stateChanged": False,
+                    "error": error_msg,
+                    "errorCode": error_code,
+                }
+            waiter["event"].set()
+        st.pending_acks.clear()
+        st.pending_commands.clear()
+
+    def _bridge_register(
+        self,
+        *,
+        project_id: str,
+        session_gen: int,
+        session_digest: str,
+        payload: dict[str, Any],
+    ) -> tuple[int, dict[str, Any]]:
+        pid = str(project_id or "").strip()
+        cli_id = str(payload.get("clientId") or "").strip()
+        if not pid or not cli_id:
+            return 400, {"ok": False, "code": "INVALID_ARGUMENT", "error": "clientId and projectId are required."}
+        cli_gen = int(payload.get("previewGeneration") or 0)
+        cli_dig = str(payload.get("artifactDigest") or "")
+        with self._lock:
+            st = self._state(pid)
+            sess = self._sessions.get(pid)
+            cur_gen = self._generations.get(pid, 0)
+            if sess is None or cur_gen != session_gen or cli_gen != cur_gen:
+                return 409, {"ok": False, "code": "STALE_FRAME", "error": "Preview generation mismatch."}
+            if session_digest and cli_dig and cli_dig != session_digest:
+                return 409, {"ok": False, "code": "STALE_REVISION", "error": "Artifact digest mismatch."}
+            vp_in = payload.get("viewport")
+            if isinstance(vp_in, dict):
+                st.viewport = {**st.viewport, **vp_in}
+            now = time.time()
+            frame_id = str(payload.get("frameId") or "").strip()
+            if not frame_id or frame_id == st.latest_frame_id:
+                st.frame_seq += 1
+                frame_id = f"frm_{cur_gen}_{st.frame_seq}"
+            else:
+                parts = frame_id.rsplit("_", 1)
+                if len(parts) == 2 and parts[1].isdigit():
+                    st.frame_seq = max(st.frame_seq, int(parts[1]))
+            visible = bool(payload.get("visible", True))
+            focused = bool(payload.get("focused", True))
+            state_summary = payload.get("stateSummary") if isinstance(payload.get("stateSummary"), dict) else {}
+            st.clients[cli_id] = {
+                "clientId": cli_id,
+                "projectId": pid,
+                "instanceKind": str(payload.get("instanceKind") or "user_preview"),
+                "generation": cur_gen,
+                "artifactDigest": cli_dig or session_digest,
+                "viewport": dict(st.viewport),
+                "visible": visible,
+                "focused": focused,
+                "pageUrl": str(payload.get("pageUrl") or ""),
+                "frameId": frame_id,
+                "canvasDigest": str(payload.get("canvasDigest") or ""),
+                "stateSummary": state_summary,
+                "lastSeenAt": now,
+            }
+            st.latest_frame_id = frame_id
+            st.latest_frame = {
+                "instanceKind": "user_preview",
+                "projectId": pid,
+                "artifactId": sess.artifact_id,
+                "artifactDigest": sess.artifact_digest,
+                "sourceRevision": sess.source_revision,
+                "previewSessionId": sess.preview_session_id,
+                "previewGeneration": cur_gen,
+                "frameId": frame_id,
+                "evidenceId": "",
+                "viewport": dict(st.viewport),
+                "renderRect": {
+                    "x": 0,
+                    "y": 0,
+                    "width": st.viewport.get("width", 0),
+                    "height": st.viewport.get("height", 0),
+                },
+                "visibleLayers": ["preview_surface"] if visible else [],
+                "focusOwner": st.input_owner,
+                "imageAttached": False,
+                "visualReadClaimAllowed": False,
+                "domSummary": {},
+                "stateSummary": state_summary,
+                "capturedAt": now,
+            }
+            return 200, {
+                "ok": True,
+                "clientId": cli_id,
+                "projectId": pid,
+                "previewGeneration": cur_gen,
+                "artifactDigest": sess.artifact_digest,
+                "userTakenOver": st.user_taken_over,
+                "focusOwner": st.input_owner,
+                "serverTime": now,
+            }
+
+    def _bridge_poll(
+        self,
+        *,
+        project_id: str,
+        session_gen: int,
+        session_digest: str,
+        client_id: str,
+        client_gen: int,
+    ) -> tuple[int, dict[str, Any]]:
+        pid = str(project_id or "").strip()
+        cli_id = str(client_id or "").strip()
+        with self._poll_cond:
+            st = self._state(pid)
+            sess = self._sessions.get(pid)
+            cur_gen = self._generations.get(pid, 0)
+            if sess is None or cur_gen != session_gen or client_gen != cur_gen:
+                return 409, {"ok": False, "code": "STALE_FRAME", "error": "Preview generation ended."}
+            if cli_id and cli_id in st.clients:
+                st.clients[cli_id]["lastSeenAt"] = time.time()
+            if not st.pending_commands and not st.release_ai_pending:
+                self._poll_cond.wait(timeout=0.35)
+                sess = self._sessions.get(pid)
+                cur_gen = self._generations.get(pid, 0)
+                if sess is None or cur_gen != session_gen:
+                    return 409, {"ok": False, "code": "STALE_FRAME", "error": "Preview generation ended."}
+            if cli_id and cli_id in st.clients:
+                st.clients[cli_id]["lastSeenAt"] = time.time()
+            cmds: list[dict[str, Any]] = []
+            while st.pending_commands:
+                nxt = st.pending_commands[0]
+                target_cid = str(nxt.get("targetClientId") or "")
+                if target_cid and cli_id and target_cid != cli_id:
+                    break
+                cmds.append(st.pending_commands.popleft())
+            rel_flag = bool(st.release_ai_pending)
+            st.release_ai_pending = False
+            return 200, {
+                "ok": True,
+                "userTakenOver": st.user_taken_over,
+                "focusOwner": st.input_owner,
+                "releaseAiInputs": rel_flag,
+                "commands": cmds,
+            }
+
+    def _bridge_ack(
+        self,
+        *,
+        project_id: str,
+        session_gen: int,
+        session_digest: str,
+        payload: dict[str, Any],
+    ) -> tuple[int, dict[str, Any]]:
+        pid = str(project_id or "").strip()
+        cli_id = str(payload.get("clientId") or "").strip()
+        seq = int(payload.get("seq") or 0)
+        cli_gen = int(payload.get("generation") or 0)
+        cli_dig = str(payload.get("artifactDigest") or "")
+        with self._lock:
+            st = self._state(pid)
+            sess = self._sessions.get(pid)
+            cur_gen = self._generations.get(pid, 0)
+            if sess is None or cur_gen != session_gen or cli_gen != cur_gen:
+                return 409, {"ok": False, "code": "STALE_FRAME", "error": "Preview generation mismatch."}
+            if session_digest and cli_dig and cli_dig != session_digest:
+                return 409, {"ok": False, "code": "STALE_REVISION", "error": "Artifact digest mismatch."}
+            if cli_id in st.clients:
+                info = st.clients[cli_id]
+                info["lastSeenAt"] = time.time()
+                if isinstance(payload.get("visible"), bool):
+                    info["visible"] = payload["visible"]
+                if isinstance(payload.get("viewport"), dict):
+                    info["viewport"] = {**info.get("viewport", {}), **payload["viewport"]}
+                    st.viewport = {**st.viewport, **payload["viewport"]}
+                if isinstance(payload.get("stateSummary"), dict):
+                    info["stateSummary"] = payload["stateSummary"]
+            if seq > st.last_client_ack_seq:
+                st.last_client_ack_seq = seq
+            waiter = st.pending_acks.get(seq)
+            if waiter is not None:
+                exp_cid = str(waiter.get("cmd", {}).get("targetClientId") or "")
+                if exp_cid and cli_id and exp_cid != cli_id:
+                    return 409, {"ok": False, "code": "SCOPE_CHANGED", "error": "ACK clientId mismatch."}
+                waiter["ack"] = dict(payload)
+                waiter["event"].set()
+            return 200, {"ok": True, "acked": True, "seq": seq}
+
+    def _bridge_takeover(
+        self,
+        *,
+        project_id: str,
+        session_gen: int,
+        payload: dict[str, Any],
+    ) -> tuple[int, dict[str, Any]]:
+        pid = str(project_id or "").strip()
+        with self._lock:
+            cur_gen = self._generations.get(pid, 0)
+            if cur_gen != session_gen:
+                return 409, {"ok": False, "code": "STALE_FRAME", "error": "Preview generation mismatch."}
+        taken_over = bool(payload.get("takenOver", True))
+        reason = str(payload.get("reason") or "bridge_takeover")
+        res = self.set_user_takeover(project_id=pid, taken_over=taken_over, reason=reason)
+        return (200 if res.get("ok") else 400), res
 
     def _state(self, pid: str) -> _ProjectWebState:
         st = self._states.get(pid)
@@ -1006,10 +1664,15 @@ class WebPreviewManager:
                 self._stop_server_only(pid)
                 self.close_isolated_window(project_id=pid)
                 self._release_ai_inputs_locked(st, reason="project_invalidated")
+                self._fail_pending_acks_locked(st, "SCOPE_CHANGED", "Project invalidated.")
+                st.clients.clear()
+                st.user_taken_over = False
+                st.release_ai_pending = True
                 if st.input_owner != "none":
                     st.input_owner = "none"
                     st.input_epoch += 1
                 self._generations[pid] = self._generations.get(pid, 0) + 1
+                self._poll_cond.notify_all()
             return st.control_epoch
 
     def _release_ai_inputs_locked(
@@ -1143,21 +1806,71 @@ class WebPreviewManager:
             st = self._state(pid)
             st.last_export_zip_path = str(zip_path or "")
 
+    def set_user_takeover(
+        self,
+        *,
+        project_id: str,
+        taken_over: bool,
+        reason: str = "",
+    ) -> dict[str, Any]:
+        """Explicit user takeover toggle for app.py and bridge routes (P1-02)."""
+        pid = str(project_id or "").strip()
+        with self._poll_cond:
+            st = self._state(pid)
+            released_ai = None
+            if taken_over:
+                st.user_taken_over = True
+                st.takeover_reason = str(reason or "user_takeover")
+                st.input_owner = "user"
+                st.input_epoch += 1
+                released_ai = self._release_ai_inputs_locked(st, reason=st.takeover_reason)
+                st.release_ai_pending = True
+                self._fail_pending_acks_locked(st, "INPUT_TAKEN_OVER", "User took over preview control.")
+                st.pending_commands.append({"kind": "release_ai_inputs", "reason": st.takeover_reason})
+            else:
+                st.user_taken_over = False
+                st.takeover_reason = ""
+                if st.input_owner == "user":
+                    st.input_owner = "none"
+                    st.input_epoch += 1
+            self._poll_cond.notify_all()
+            return {
+                "ok": True,
+                "projectId": pid,
+                "userTakenOver": st.user_taken_over,
+                "reason": st.takeover_reason,
+                "inputOwner": st.input_owner,
+                "focusOwner": st.input_owner,
+                "inputEpoch": st.input_epoch,
+                "releasedAiInputs": released_ai,
+            }
+
     def takeover(self, *, project_id: str, owner: str = "user") -> dict[str, Any]:
         pid = str(project_id or "").strip()
         norm_owner = str(owner or "none").strip().lower()
         if norm_owner not in ("user", "ai", "none"):
             return {"ok": False, "code": "INVALID_ARGUMENT", "error": f"Unsupported input owner: {owner}"}
-        with self._lock:
+        with self._poll_cond:
             st = self._state(pid)
             released_ai = None
+            if norm_owner == "user":
+                st.user_taken_over = True
+                st.takeover_reason = "takeover_user"
+                st.release_ai_pending = True
+                self._fail_pending_acks_locked(st, "INPUT_TAKEN_OVER", "User took over preview control.")
+                st.pending_commands.append({"kind": "release_ai_inputs", "reason": "takeover_user"})
+            else:
+                st.user_taken_over = False
+                st.takeover_reason = ""
             if norm_owner != "ai" and (st.ai_held_keys or st.ai_held_pointers or st.ai_held_touches):
                 released_ai = self._release_ai_inputs_locked(st, reason=f"takeover_{norm_owner}")
             st.input_owner = norm_owner
             st.input_epoch += 1
+            self._poll_cond.notify_all()
             return {
                 "ok": True,
                 "projectId": pid,
+                "userTakenOver": st.user_taken_over,
                 "inputOwner": st.input_owner,
                 "focusOwner": st.input_owner,
                 "inputEpoch": st.input_epoch,
@@ -1166,25 +1879,31 @@ class WebPreviewManager:
 
     def release_input(self, *, project_id: str, expected_epoch: int | None = None) -> dict[str, Any]:
         pid = str(project_id or "").strip()
-        with self._lock:
+        with self._poll_cond:
             st = self._state(pid)
             if expected_epoch is not None and st.input_epoch != expected_epoch:
                 return {
                     "ok": True,
                     "projectId": pid,
                     "released": False,
+                    "userTakenOver": st.user_taken_over,
                     "inputOwner": st.input_owner,
                     "focusOwner": st.input_owner,
                     "inputEpoch": st.input_epoch,
                 }
             released_ai = self._release_ai_inputs_locked(st, reason="release_input")
+            st.release_ai_pending = True
+            st.user_taken_over = False
+            st.takeover_reason = ""
             if st.input_owner != "none":
                 st.input_owner = "none"
                 st.input_epoch += 1
+            self._poll_cond.notify_all()
             return {
                 "ok": True,
                 "projectId": pid,
                 "released": True,
+                "userTakenOver": st.user_taken_over,
                 "inputOwner": st.input_owner,
                 "focusOwner": st.input_owner,
                 "inputEpoch": st.input_epoch,
@@ -1252,15 +1971,25 @@ class WebPreviewManager:
         instance_kind: str = "user_preview",
         include_state: bool = True,
     ) -> dict[str, Any]:
-        """Read-only frame observation (D-02). Never takes input focus or modifies input_owner."""
+        """Read-only frame observation (D-02 / P1-02). Never takes input focus or fabricates visibility without a connected client."""
         pid = str(project_id or "").strip()
         if expected_project_id and expected_project_id != pid:
             return {
                 "ok": False,
                 "code": "SCOPE_CHANGED",
+                "errorCode": "SCOPE_CHANGED",
                 "stage": "web.observe_frame",
                 "instanceKind": instance_kind,
                 "projectId": pid,
+                "serverRunning": False,
+                "pageConnected": False,
+                "frameVisible": False,
+                "inputQueued": False,
+                "clientAcked": False,
+                "appStateChanged": False,
+                "gameplayVerified": False,
+                "imageAttached": False,
+                "visualReadClaimAllowed": False,
                 "data": {"reason": "project_switched"},
                 "error": f"Project scope changed (expected {expected_project_id}, active {pid}).",
             }
@@ -1272,11 +2001,23 @@ class WebPreviewManager:
                 return {
                     "ok": False,
                     "code": "TARGET_UNAVAILABLE",
+                    "errorCode": "TARGET_UNAVAILABLE",
                     "stage": "web.observe_frame",
                     "instanceKind": instance_kind,
                     "projectId": pid,
                     "previewGeneration": gen,
                     "focusOwner": st.input_owner,
+                    "userTakenOver": st.user_taken_over,
+                    "lastClientAckSeq": st.last_client_ack_seq,
+                    "serverRunning": False,
+                    "pageConnected": False,
+                    "frameVisible": False,
+                    "inputQueued": False,
+                    "clientAcked": False,
+                    "appStateChanged": False,
+                    "gameplayVerified": False,
+                    "imageAttached": False,
+                    "visualReadClaimAllowed": False,
                     "data": {"reason": "preview_not_running"},
                     "error": "No running Web preview session to observe.",
                 }
@@ -1284,11 +2025,21 @@ class WebPreviewManager:
                 return {
                     "ok": False,
                     "code": "STALE_REVISION",
+                    "errorCode": "STALE_REVISION",
                     "stage": "web.observe_frame",
                     "instanceKind": instance_kind,
                     "projectId": pid,
                     "artifactDigest": sess.artifact_digest,
                     "previewGeneration": gen,
+                    "serverRunning": True,
+                    "pageConnected": False,
+                    "frameVisible": False,
+                    "inputQueued": False,
+                    "clientAcked": False,
+                    "appStateChanged": False,
+                    "gameplayVerified": False,
+                    "imageAttached": False,
+                    "visualReadClaimAllowed": False,
                     "data": {"reason": "artifact_digest_mismatch"},
                     "error": "Observed artifact digest does not match current preview.",
                 }
@@ -1296,18 +2047,31 @@ class WebPreviewManager:
                 return {
                     "ok": False,
                     "code": "STALE_FRAME",
+                    "errorCode": "STALE_FRAME",
                     "stage": "web.observe_frame",
                     "instanceKind": instance_kind,
                     "projectId": pid,
                     "artifactDigest": sess.artifact_digest,
                     "previewGeneration": gen,
+                    "serverRunning": True,
+                    "pageConnected": False,
+                    "frameVisible": False,
+                    "inputQueued": False,
+                    "clientAcked": False,
+                    "appStateChanged": False,
+                    "gameplayVerified": False,
+                    "imageAttached": False,
+                    "visualReadClaimAllowed": False,
                     "data": {"reason": "preview_generation_mismatch"},
                     "error": "Preview generation does not match active preview.",
                 }
-            if not st.latest_frame or st.latest_frame.get("previewGeneration") != gen:
-                st.frame_seq += 1
-                frame_id = f"frm_{gen}_{st.frame_seq}"
-                frame = {
+            client = self._active_client_locked(st, sess, gen)
+            if client is None:
+                return {
+                    "ok": False,
+                    "code": "NO_PREVIEW_CLIENT",
+                    "errorCode": "NO_PREVIEW_CLIENT",
+                    "stage": "web.observe_frame",
                     "instanceKind": "user_preview",
                     "projectId": pid,
                     "artifactId": sess.artifact_id,
@@ -1315,34 +2079,61 @@ class WebPreviewManager:
                     "sourceRevision": sess.source_revision,
                     "previewSessionId": sess.preview_session_id,
                     "previewGeneration": gen,
-                    "frameId": frame_id,
-                    "evidenceId": "",
+                    "frameId": "",
                     "viewport": dict(st.viewport),
-                    "renderRect": {
-                        "x": 0,
-                        "y": 0,
-                        "width": st.viewport.get("width", 800),
-                        "height": st.viewport.get("height", 600),
-                    },
-                    "visibleLayers": ["preview_surface"],
                     "focusOwner": st.input_owner,
+                    "inputOwner": st.input_owner,
+                    "userTakenOver": st.user_taken_over,
+                    "lastClientAckSeq": st.last_client_ack_seq,
+                    "serverRunning": True,
+                    "serviceStarted": True,
+                    "pageConnected": False,
+                    "frameVisible": False,
+                    "inputQueued": False,
+                    "clientAcked": False,
+                    "appStateChanged": False,
+                    "gameplayVerified": False,
                     "imageAttached": False,
                     "visualReadClaimAllowed": False,
-                    "domSummary": {},
-                    "stateSummary": {},
-                    "capturedAt": time.time(),
+                    "degradedMode": "text_only",
+                    "unverifiedItems": ["no_preview_client_connected", "visual_pixels_not_attached"],
+                    "logs": list(sess.logs)[-20:],
+                    "data": {"reason": "no_preview_client"},
+                    "error": "Preview HTTP server is running, but no visible preview client page is connected.",
                 }
-                st.latest_frame_id = frame_id
-                st.latest_frame = frame
-            out = dict(st.latest_frame)
-            out["ok"] = True
-            out["focusOwner"] = st.input_owner
-            out["inputOwner"] = st.input_owner
-            out["serviceStarted"] = True
-            out["frameVisible"] = bool(out.get("renderRect", {}).get("width", 0) > 0 and out.get("renderRect", {}).get("height", 0) > 0)
+            frame_visible = bool(client.get("visible"))
+            out = dict(st.latest_frame) if st.latest_frame else {}
+            out.update(
+                {
+                    "ok": True,
+                    "instanceKind": "user_preview",
+                    "projectId": pid,
+                    "artifactId": sess.artifact_id,
+                    "artifactDigest": sess.artifact_digest,
+                    "sourceRevision": sess.source_revision,
+                    "previewSessionId": sess.preview_session_id,
+                    "previewGeneration": gen,
+                    "frameId": str(st.latest_frame_id or client.get("frameId") or ""),
+                    "clientId": str(client.get("clientId") or ""),
+                    "viewport": dict(client.get("viewport") or st.viewport),
+                    "focusOwner": st.input_owner,
+                    "inputOwner": st.input_owner,
+                    "userTakenOver": st.user_taken_over,
+                    "lastClientAckSeq": st.last_client_ack_seq,
+                    "serverRunning": True,
+                    "serviceStarted": True,
+                    "pageConnected": True,
+                    "frameVisible": frame_visible,
+                    "inputQueued": False,
+                    "clientAcked": False,
+                    "appStateChanged": False,
+                    "gameplayVerified": False,
+                }
+            )
             if not include_state:
                 out.pop("stateSummary", None)
             if not out.get("imageAttached"):
+                out["visualReadClaimAllowed"] = False
                 out["degradedMode"] = "text_only"
                 out["unverifiedItems"] = ["visual_pixels_not_attached"]
             out["logs"] = list(sess.logs)[-20:]
@@ -1367,20 +2158,37 @@ class WebPreviewManager:
         escape: bool = False,
         op_id: str = "",
         simulate_error: str = "",
+        ack_timeout_seconds: float = 2.5,
     ) -> dict[str, Any]:
-        """Controlled structured input delivery to active local preview only (D-02 / T43 / T44)."""
+        """Controlled structured input delivery to a connected local preview client with real ACK (D-02 / P1-02)."""
         pid = str(project_id or "").strip()
         eff_op_id = str(op_id or f"in_{uuid.uuid4().hex[:8]}")
 
-        def _reject(code: str, reason: str, msg: str, *, release: bool = False, extra: dict[str, Any] | None = None) -> dict[str, Any]:
-            with self._lock:
+        def _reject(
+            code: str,
+            reason: str,
+            msg: str,
+            *,
+            release: bool = False,
+            input_queued: bool = False,
+            error_code: str = "",
+            extra: dict[str, Any] | None = None,
+        ) -> dict[str, Any]:
+            with self._poll_cond:
                 st_r = self._state(pid)
                 sess_r = self._sessions.get(pid)
                 gen_r = self._generations.get(pid, 0)
+                srv_running = bool(sess_r is not None and sess_r.thread.is_alive())
+                cli_r = self._active_client_locked(st_r, sess_r, gen_r) if srv_running else None
                 rel = self._release_ai_inputs_locked(st_r, reason=reason, op_id=eff_op_id if not release else None) if release else None
+                if release:
+                    st_r.release_ai_pending = True
+                    self._poll_cond.notify_all()
+                ec = error_code or code
                 res_obj: dict[str, Any] = {
                     "ok": False,
                     "code": code,
+                    "errorCode": ec,
                     "stage": "web.input",
                     "error": msg,
                     "instanceKind": "user_preview",
@@ -1390,7 +2198,15 @@ class WebPreviewManager:
                     "frameId": st_r.latest_frame_id,
                     "viewport": dict(st_r.viewport),
                     "focusOwner": st_r.input_owner,
+                    "userTakenOver": st_r.user_taken_over,
+                    "lastClientAckSeq": st_r.last_client_ack_seq,
+                    "serverRunning": srv_running,
+                    "pageConnected": cli_r is not None,
+                    "frameVisible": bool(cli_r and cli_r.get("visible")),
+                    "inputQueued": bool(input_queued),
                     "inputDispatched": False,
+                    "clientAcked": False,
+                    "appStateChanged": False,
                     "targetChanged": False,
                     "gameplayVerified": False,
                     "data": {"reason": reason, **(extra or {})},
@@ -1415,7 +2231,23 @@ class WebPreviewManager:
         if expected_project_id and expected_project_id != pid:
             return _reject("SCOPE_CHANGED", "project_switched", f"Project switched (expected {expected_project_id}, active {pid}).", release=True)
 
-        with self._lock:
+        wait_event: threading.Event | None = None
+        wait_entry: dict[str, Any] | None = None
+        eff_vp: dict[str, Any] = {}
+        mapped_point: dict[str, Any] | None = None
+        seq = 0
+        hold_ms = 0
+        norm_key_val = ""
+        key_code = ""
+        key_vk = 0
+        ledger_key = ""
+        artifact_id = ""
+        artifact_digest = ""
+        gen = 0
+        target_client_id = ""
+        frame_id_out = ""
+
+        with self._poll_cond:
             st = self._state(pid)
             sess = self._sessions.get(pid)
             gen = self._generations.get(pid, 0)
@@ -1432,7 +2264,7 @@ class WebPreviewManager:
             eff_occluded = st.window_occluded if occluded is None else bool(occluded)
             eff_active = st.active_window if active_window is None else bool(active_window)
 
-            if st.input_owner == "user":
+            if st.user_taken_over or st.input_owner == "user":
                 return _reject("INPUT_TAKEN_OVER", "user_takeover", "User holds input control; AI input rejected.", release=True)
             if escape:
                 return _reject("INPUT_TAKEN_OVER", "escape_pressed", "Escape triggered; AI held inputs released.", release=True)
@@ -1446,7 +2278,6 @@ class WebPreviewManager:
                 return _reject("INPUT_TAKEN_OVER", "occluded", "Preview window is occluded; AI input rejected.", release=True)
 
             eff_vp = {**st.viewport, **(viewport if isinstance(viewport, dict) else {})}
-            mapped_point: dict[str, Any] | None = None
             if kind in ("click", "pointer_down", "pointer_move", "pointer_up", "touch", "scroll", "wheel"):
                 if "x" in event or "y" in event:
                     mapped_point = map_client_point_to_logical(
@@ -1464,6 +2295,23 @@ class WebPreviewManager:
                             extra={"point": mapped_point},
                         )
 
+            # P1-02: Require a real connected, visible preview client before queuing or confirming delivery.
+            client = self._active_client_locked(st, sess, gen)
+            if client is None:
+                return _reject(
+                    "TARGET_UNAVAILABLE",
+                    "no_preview_client",
+                    "No visible preview client is connected; input was not queued or dispatched.",
+                    error_code="NO_PREVIEW_CLIENT",
+                )
+            if not client.get("visible"):
+                return _reject(
+                    "INPUT_TAKEN_OVER",
+                    "page_hidden",
+                    "Preview client page is hidden/not visible; input rejected.",
+                    error_code="FRAME_NOT_VISIBLE",
+                )
+
             try:
                 if simulate_error:
                     raise RuntimeError(simulate_error)
@@ -1472,72 +2320,62 @@ class WebPreviewManager:
                     return _reject("INVALID_ARGUMENT", "invalid_hold_ms", "holdMs must be a number in 0..1500.")
                 hold_ms = int(max(0, min(1500, hold_ms_raw)))
 
-                st.input_seq += 1
-                seq = st.input_seq
-                st.viewport = dict(eff_vp)
-                norm_key_val = ""
                 if kind in ("key_down", "key_up", "key_press"):
                     raw_key = str(event.get("key") or "").strip()
                     if not raw_key or len(raw_key) > 32:
                         return _reject("INVALID_ARGUMENT", "invalid_key", "key must be a non-empty string up to 32 chars.")
                     norm_key_val, key_code, key_vk = _normalize_cdp_key(raw_key)
                     ledger_key = key_code or norm_key_val
-                    if kind == "key_down":
-                        st.ai_held_keys[ledger_key] = {"key": norm_key_val, "code": key_code, "vk": key_vk, "opId": eff_op_id}
-                    elif kind == "key_up":
-                        st.ai_held_keys.pop(ledger_key, None)
-                    elif kind == "key_press":
-                        # Atomic press/release: never leave key stuck in ai_held_keys.
-                        st.ai_held_keys.pop(ledger_key, None)
-                elif kind == "pointer_down":
-                    ptr_id = int(event.get("pointerId", 1))
-                    st.ai_held_pointers[ptr_id] = {"opId": eff_op_id, "point": mapped_point}
-                elif kind == "pointer_up":
-                    ptr_id = int(event.get("pointerId", 1))
-                    st.ai_held_pointers.pop(ptr_id, None)
-                elif kind == "touch":
-                    touch_id = int(event.get("touchId", 0))
-                    if hold_ms > 0:
-                        st.ai_held_touches.pop(touch_id, None)
-                    else:
-                        st.ai_held_touches[touch_id] = {"opId": eff_op_id, "point": mapped_point}
 
+                st.input_seq += 1
+                seq = st.input_seq
+                st.viewport = dict(eff_vp)
+                artifact_id = sess.artifact_id
+                artifact_digest = sess.artifact_digest
+                target_client_id = str(client.get("clientId") or "")
+                frame_id_out = str(st.latest_frame_id or client.get("frameId") or "")
+
+                cmd_event = dict(event)
+                cmd_event["kind"] = kind
+                cmd_event["holdMs"] = hold_ms
+                if kind in ("key_down", "key_up", "key_press"):
+                    cmd_event["key"] = norm_key_val
+                    cmd_event["code"] = key_code
+                    cmd_event["vk"] = key_vk
+
+                cmd = {
+                    "kind": "input",
+                    "seq": seq,
+                    "opId": eff_op_id,
+                    "projectId": pid,
+                    "instanceKind": "user_preview",
+                    "artifactDigest": artifact_digest,
+                    "previewGeneration": gen,
+                    "targetClientId": target_client_id,
+                    "event": cmd_event,
+                    "mappedPoint": mapped_point,
+                }
+                wait_event = threading.Event()
+                wait_entry = {"event": wait_event, "ack": None, "cmd": cmd}
+                st.pending_acks[seq] = wait_entry
+                st.pending_commands.append(cmd)
+                self._poll_cond.notify_all()
                 sess.logs.append(
                     {
                         "ts": time.time(),
                         "level": "info",
                         "source": "web.input",
-                        "message": f"seq={seq} kind={kind} key={norm_key_val} op={eff_op_id}",
+                        "message": f"queued seq={seq} kind={kind} key={norm_key_val} client={target_client_id} op={eff_op_id}",
                     }
                 )
-                return {
-                    "ok": True,
-                    "instanceKind": "user_preview",
-                    "projectId": pid,
-                    "artifactId": sess.artifact_id,
-                    "artifactDigest": sess.artifact_digest,
-                    "previewGeneration": gen,
-                    "frameId": st.latest_frame_id,
-                    "viewport": dict(eff_vp),
-                    "focusOwner": st.input_owner,
-                    "inputSeq": seq,
-                    "opId": eff_op_id,
-                    "eventKind": kind,
-                    "holdMs": hold_ms,
-                    "mappedPoint": mapped_point,
-                    "aiHeldKeys": sorted(st.ai_held_keys.keys()),
-                    "userHeldKeys": sorted(st.user_held_keys),
-                    "serviceStarted": True,
-                    "frameVisible": True,
-                    "inputDispatched": True,
-                    "targetChanged": False,
-                    "gameplayVerified": False,
-                }
             except Exception as exc:
                 rel = self._release_ai_inputs_locked(st, reason="dispatch_error")
+                st.release_ai_pending = True
+                self._poll_cond.notify_all()
                 return {
                     "ok": False,
                     "code": "PROBE_FAILED",
+                    "errorCode": "PROBE_FAILED",
                     "stage": "web.input",
                     "error": f"Input dispatch failed; AI held inputs released: {exc}",
                     "instanceKind": "user_preview",
@@ -1547,12 +2385,144 @@ class WebPreviewManager:
                     "frameId": st.latest_frame_id,
                     "viewport": dict(eff_vp),
                     "focusOwner": st.input_owner,
+                    "userTakenOver": st.user_taken_over,
+                    "serverRunning": True,
+                    "pageConnected": True,
+                    "frameVisible": True,
+                    "inputQueued": False,
                     "inputDispatched": False,
+                    "clientAcked": False,
+                    "appStateChanged": False,
                     "targetChanged": False,
                     "gameplayVerified": False,
                     "releasedAiInputs": rel,
                     "data": {"reason": "dispatch_error"},
                 }
+
+        eff_timeout = max(0.2, min(5.0, float(ack_timeout_seconds or 2.5)))
+        got_signal = wait_event.wait(timeout=eff_timeout) if wait_event is not None else False
+
+        with self._poll_cond:
+            st = self._state(pid)
+            ack = wait_entry.get("ack") if wait_entry is not None else None
+            st.pending_acks.pop(seq, None)
+            if not got_signal or ack is None:
+                st.pending_commands = deque(c for c in st.pending_commands if c.get("seq") != seq)
+                rel = self._release_ai_inputs_locked(st, reason="client_ack_timeout")
+                st.release_ai_pending = True
+                self._poll_cond.notify_all()
+                return {
+                    "ok": False,
+                    "code": "PROBE_FAILED",
+                    "errorCode": "CLIENT_ACK_TIMEOUT",
+                    "stage": "web.input",
+                    "error": f"Timed out waiting for preview client ACK for seq={seq}.",
+                    "instanceKind": "user_preview",
+                    "projectId": pid,
+                    "artifactId": artifact_id,
+                    "artifactDigest": artifact_digest,
+                    "previewGeneration": gen,
+                    "frameId": frame_id_out,
+                    "clientId": target_client_id,
+                    "viewport": dict(eff_vp),
+                    "focusOwner": st.input_owner,
+                    "userTakenOver": st.user_taken_over,
+                    "lastClientAckSeq": st.last_client_ack_seq,
+                    "serverRunning": True,
+                    "pageConnected": target_client_id in st.clients,
+                    "frameVisible": bool(st.clients.get(target_client_id, {}).get("visible")),
+                    "inputQueued": True,
+                    "inputDispatched": False,
+                    "clientAcked": False,
+                    "appStateChanged": False,
+                    "targetChanged": False,
+                    "gameplayVerified": False,
+                    "releasedAiInputs": rel,
+                    "data": {"reason": "client_ack_timeout"},
+                }
+
+            ack_err = str(ack.get("error") or "")
+            ack_dispatched = bool(ack.get("dispatched"))
+            if not ack_dispatched or ack_err:
+                ec = str(ack.get("errorCode") or ("INPUT_TAKEN_OVER" if ack_err == "INPUT_TAKEN_OVER" else "CLIENT_REJECTED"))
+                return {
+                    "ok": False,
+                    "code": "INPUT_TAKEN_OVER" if ec == "INPUT_TAKEN_OVER" else "PROBE_FAILED",
+                    "errorCode": ec,
+                    "stage": "web.input",
+                    "error": ack_err or "Preview client did not dispatch input.",
+                    "instanceKind": "user_preview",
+                    "projectId": pid,
+                    "artifactId": artifact_id,
+                    "artifactDigest": artifact_digest,
+                    "previewGeneration": gen,
+                    "frameId": frame_id_out,
+                    "clientId": target_client_id,
+                    "viewport": dict(ack.get("viewport") or eff_vp),
+                    "focusOwner": str(ack.get("focusOwner") or st.input_owner),
+                    "userTakenOver": st.user_taken_over,
+                    "lastClientAckSeq": st.last_client_ack_seq,
+                    "serverRunning": True,
+                    "pageConnected": True,
+                    "frameVisible": bool(ack.get("visible", True)),
+                    "inputQueued": True,
+                    "inputDispatched": False,
+                    "clientAcked": False,
+                    "appStateChanged": False,
+                    "targetChanged": False,
+                    "gameplayVerified": False,
+                    "data": {"reason": ack_err or "client_rejected"},
+                }
+
+            if kind == "key_down":
+                st.ai_held_keys[ledger_key] = {"key": norm_key_val, "code": key_code, "vk": key_vk, "opId": eff_op_id}
+            elif kind in ("key_up", "key_press"):
+                st.ai_held_keys.pop(ledger_key, None)
+            elif kind == "pointer_down":
+                st.ai_held_pointers[int(event.get("pointerId", 1))] = {"opId": eff_op_id, "point": mapped_point}
+            elif kind == "pointer_up":
+                st.ai_held_pointers.pop(int(event.get("pointerId", 1)), None)
+            elif kind == "touch":
+                touch_id = int(event.get("touchId", 0))
+                if hold_ms > 0:
+                    st.ai_held_touches.pop(touch_id, None)
+                else:
+                    st.ai_held_touches[touch_id] = {"opId": eff_op_id, "point": mapped_point}
+
+            state_changed = bool(ack.get("stateChanged"))
+            return {
+                "ok": True,
+                "instanceKind": "user_preview",
+                "projectId": pid,
+                "artifactId": artifact_id,
+                "artifactDigest": artifact_digest,
+                "previewGeneration": gen,
+                "frameId": frame_id_out,
+                "clientId": target_client_id,
+                "viewport": dict(ack.get("viewport") or eff_vp),
+                "focusOwner": str(ack.get("focusOwner") or st.input_owner),
+                "userTakenOver": st.user_taken_over,
+                "lastClientAckSeq": st.last_client_ack_seq,
+                "inputSeq": seq,
+                "opId": eff_op_id,
+                "eventKind": kind,
+                "holdMs": hold_ms,
+                "mappedPoint": mapped_point,
+                "aiHeldKeys": sorted(st.ai_held_keys.keys()),
+                "userHeldKeys": sorted(st.user_held_keys),
+                "serverRunning": True,
+                "serviceStarted": True,
+                "pageConnected": True,
+                "frameVisible": bool(ack.get("visible", True)),
+                "inputQueued": True,
+                "inputDispatched": True,
+                "clientAcked": True,
+                "appStateChanged": state_changed,
+                "targetChanged": state_changed,
+                "stateSummary": ack.get("stateSummary") if isinstance(ack.get("stateSummary"), dict) else {},
+                "domSummary": ack.get("domSummary") if isinstance(ack.get("domSummary"), dict) else {},
+                "gameplayVerified": False,
+            }
 
     def start(
         self,
@@ -1612,6 +2582,11 @@ class WebPreviewManager:
                 }
             self._stop_server_only(pid)
             self._release_ai_inputs_locked(st, reason="preview_restart")
+            self._fail_pending_acks_locked(st, "STALE_FRAME", "Preview restarted.")
+            st.clients.clear()
+            st.user_taken_over = False
+            st.takeover_reason = ""
+            st.release_ai_pending = False
             # Every new preview start/reload invalidates previous input leases (P0-02).
             st.input_owner = "none"
             st.input_epoch += 1
@@ -1625,6 +2600,7 @@ class WebPreviewManager:
                 {
                     "log_sink": logs,
                     "inject_preview_bridge": True,
+                    "bridge_controller": self,
                     "bridge_meta": {
                         "instanceKind": "user_preview",
                         "projectId": pid,
@@ -1778,10 +2754,16 @@ class WebPreviewManager:
             stopped_srv = self._stop_server_only(pid)
             closed_win = self.close_isolated_window(project_id=pid)
             self._release_ai_inputs_locked(st, reason="preview_stop")
+            self._fail_pending_acks_locked(st, "TARGET_UNAVAILABLE", "Preview stopped.")
+            st.clients.clear()
+            st.user_taken_over = False
+            st.takeover_reason = ""
+            st.release_ai_pending = False
             if st.input_owner != "none":
                 st.input_owner = "none"
                 st.input_epoch += 1
             self._generations[pid] = self._generations.get(pid, 0) + 1
+            self._poll_cond.notify_all()
             return {
                 "ok": True,
                 "instanceKind": "user_preview",
@@ -1826,6 +2808,16 @@ class WebPreviewManager:
                     "uptimeSeconds": 0.0,
                     "inputOwner": st.input_owner,
                     "focusOwner": st.input_owner,
+                    "userTakenOver": st.user_taken_over,
+                    "lastClientAckSeq": st.last_client_ack_seq,
+                    "serverRunning": False,
+                    "pageConnected": False,
+                    "frameVisible": False,
+                    "inputQueued": False,
+                    "clientAcked": False,
+                    "appStateChanged": False,
+                    "gameplayVerified": False,
+                    "connectedClientCount": 0,
                     "inputEpoch": st.input_epoch,
                     "buildSeq": st.build_seq,
                     "controlEpoch": st.control_epoch,
@@ -1839,11 +2831,22 @@ class WebPreviewManager:
                     "lastExportZipPath": st.last_export_zip_path,
                     "externalWindowOpen": ext_open,
                 }
+            client = self._active_client_locked(st, sess, gen)
             return {
                 "ok": True,
                 "instanceKind": "user_preview",
                 "projectId": pid,
                 "running": bool(sess.thread.is_alive()),
+                "serverRunning": bool(sess.thread.is_alive()),
+                "pageConnected": client is not None,
+                "frameVisible": bool(client and client.get("visible")),
+                "inputQueued": bool(st.pending_commands),
+                "clientAcked": st.last_client_ack_seq > 0,
+                "appStateChanged": False,
+                "gameplayVerified": False,
+                "connectedClientCount": len([c for c in st.clients.values() if int(c.get("generation") or 0) == gen]),
+                "userTakenOver": st.user_taken_over,
+                "lastClientAckSeq": st.last_client_ack_seq,
                 "url": sess.url,
                 "port": sess.port,
                 "previewSessionId": sess.preview_session_id,

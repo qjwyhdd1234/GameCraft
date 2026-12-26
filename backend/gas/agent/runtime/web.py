@@ -110,15 +110,17 @@ def _resolve_scope(ctx: dict[str, Any], stage: str) -> tuple[str, Path | None, d
     return pid, Path(root_raw).resolve(), None
 
 
-def _wrap_tx(res: dict[str, Any], *, mutated: bool, summary: str) -> dict[str, Any]:
+def _wrap_tx(res: dict[str, Any], *, mutated: bool, summary: str, verified: bool | None = None) -> dict[str, Any]:
     ok = bool(res.get("ok"))
     out = dict(res)
     out["ok"] = ok
-    out["verified"] = ok
+    out["verified"] = bool(verified) if verified is not None else ok
     out["mutated"] = bool(mutated) if ok else False
-    out["status"] = "verified" if ok else str(res.get("status") or "rejected")
+    out["status"] = "verified" if out["verified"] else ("ok" if ok else str(res.get("status") or "rejected"))
+    if not ok and (res.get("errorCode") or res.get("code")):
+        out["errorCode"] = str(res.get("errorCode") or res.get("code") or "")
     out["summary"] = summary
-    out["data"] = {k: v for k, v in res.items() if k not in ("data",)}
+    out["data"] = {k: v for k, v in out.items() if k not in ("data",)}
     return out
 
 
@@ -270,8 +272,9 @@ async def invoke(agent: Any, name: str, args: dict[str, Any], ctx: dict[str, Any
         return _wrap_tx(
             res,
             mutated=False,
+            verified=bool(res.get("ok") and res.get("pageConnected") and res.get("frameVisible")),
             summary=(
-                f"已只读观察帧 {res.get('frameId')}（instanceKind={res.get('instanceKind')}, focusOwner={res.get('focusOwner')}）"
+                f"已只读观察帧 {res.get('frameId')}（pageConnected={res.get('pageConnected')}, frameVisible={res.get('frameVisible')}, focusOwner={res.get('focusOwner')}）"
                 if res.get("ok")
                 else str(res.get("error") or "无法观察 Web 预览帧")
             ),
@@ -280,6 +283,8 @@ async def invoke(agent: Any, name: str, args: dict[str, Any], ctx: dict[str, Any
     if name == "web.input":
         exp_gen_raw = args.get("expectedPreviewGeneration")
         exp_gen = int(exp_gen_raw) if isinstance(exp_gen_raw, int) and not isinstance(exp_gen_raw, bool) else None
+        ack_to_raw = args.get("ackTimeoutSeconds")
+        ack_to = float(ack_to_raw) if isinstance(ack_to_raw, (int, float)) and not isinstance(ack_to_raw, bool) else 2.5
         res = _PREVIEW_MGR.dispatch_input(
             project_id=pid,
             event=args.get("event") if isinstance(args.get("event"), dict) else args.get("event"),
@@ -296,7 +301,9 @@ async def invoke(agent: Any, name: str, args: dict[str, Any], ctx: dict[str, Any
             cancel=bool(args.get("cancel", False)),
             escape=bool(args.get("escape", False)),
             op_id=op_id,
+            ack_timeout_seconds=ack_to,
         )
+        acked = bool(res.get("ok") and res.get("clientAcked") and res.get("inputDispatched"))
         res["receipt"] = make_receipt(
             operation_id=op_id,
             project_id=pid,
@@ -310,11 +317,12 @@ async def invoke(agent: Any, name: str, args: dict[str, Any], ctx: dict[str, Any
         )
         return _wrap_tx(
             res,
-            mutated=bool(res.get("inputDispatched")),
+            mutated=acked,
+            verified=acked,
             summary=(
-                f"已向受控预览发送输入 {res.get('eventKind')} (seq={res.get('inputSeq')})"
-                if res.get("ok")
-                else str(res.get("error") or "输入被拒绝")
+                f"预览客户端已确认收到输入 {res.get('eventKind')} (seq={res.get('inputSeq')}, appStateChanged={res.get('appStateChanged')})"
+                if acked
+                else str(res.get("error") or "输入被拒绝或未获客户端确认")
             ),
         )
 
