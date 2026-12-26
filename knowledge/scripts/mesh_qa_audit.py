@@ -19,6 +19,7 @@ import json
 import math
 import os
 import sys
+import time
 
 import bmesh
 import bpy
@@ -222,6 +223,20 @@ def _mesh_islands(bm, det_sign):
                     v1 = cf.verts[i].co
                     v2 = cf.verts[i + 1].co
                     vol += v0.dot(v1.cross(v2)) / 6.0
+        # Extract unique triangle edges and world-space AABB for exact contact / containment tests
+        edges_set = set()
+        for poly in polys:
+            plen = len(poly)
+            for k in range(plen):
+                a, b = poly[k], poly[(k + 1) % plen]
+                if a != b:
+                    edges_set.add((a, b) if a < b else (b, a))
+        if coords:
+            bmin = Vector([min(c[k] for c in coords) for k in range(3)])
+            bmax = Vector([max(c[k] for c in coords) for k in range(3)])
+        else:
+            bmin = Vector((0.0, 0.0, 0.0))
+            bmax = Vector((0.0, 0.0, 0.0))
         islands.append({
             "faces": len(comp),
             "area": area,
@@ -229,12 +244,285 @@ def _mesh_islands(bm, det_sign):
             "volume": vol * det_sign,
             "coords": coords,
             "polys": polys,
+            "edges": list(edges_set),
             "centers": centers,
             "normals": normals,
             "min_z": min_z,
             "max_z": max_z,
+            "bbox_min": bmin,
+            "bbox_max": bmax,
         })
     return islands
+
+
+def _aabb_gap(a_min, a_max, b_min, b_max):
+    """Exact minimum Euclidean distance between two axis-aligned bounding boxes (0 if overlapping)."""
+    dx = max(a_min.x - b_max.x, b_min.x - a_max.x, 0.0)
+    dy = max(a_min.y - b_max.y, b_min.y - a_max.y, 0.0)
+    dz = max(a_min.z - b_max.z, b_min.z - a_max.z, 0.0)
+    return math.sqrt(dx * dx + dy * dy + dz * dz)
+
+
+def _deterministic_sample_points(coords, centers, max_points=512):
+    """Deterministic stratified sampling across vertices + face centers (order-stable and covers >500 verts)."""
+    # Sort lexicographically by rounded coordinates so sampling is insensitive to vertex/export order
+    pts = sorted(coords, key=lambda v: (round(v.x, 6), round(v.y, 6), round(v.z, 6)))
+    n = len(pts)
+    if n + len(centers) <= max_points:
+        return pts + list(centers)
+    budget_verts = max(16, int(max_points * 0.75))
+    budget_centers = max(0, max_points - budget_verts)
+    out = []
+    if n <= budget_verts:
+        out.extend(pts)
+    else:
+        step = n / float(budget_verts)
+        for k in range(budget_verts):
+            out.append(pts[int(k * step)])
+    if centers and budget_centers > 0:
+        c_sorted = sorted(centers, key=lambda v: (round(v.x, 6), round(v.y, 6), round(v.z, 6)))
+        nc = len(c_sorted)
+        if nc <= budget_centers:
+            out.extend(c_sorted)
+        else:
+            step = nc / float(budget_centers)
+            for k in range(budget_centers):
+                out.append(c_sorted[int(k * step)])
+    return out
+
+
+def _point_inside_closed_bvh(pt, tree):
+    """Odd-even ray parity test using multiple deterministic non-degenerate directions."""
+    dirs = (
+        Vector((1.0, 0.137, 0.219)).normalized(),
+        Vector((-0.311, 1.0, 0.173)).normalized(),
+        Vector((0.233, -0.191, 1.0)).normalized(),
+    )
+    inside_votes = 0
+    for d in dirs:
+        hits = 0
+        origin = pt.copy()
+        for _ in range(64):
+            loc, _nrm, _idx, _dist = tree.ray_cast(origin, d)
+            if loc is None:
+                break
+            hits += 1
+            origin = loc + d * 1e-5
+        if (hits % 2) == 1:
+            inside_votes += 1
+    return inside_votes >= 2
+
+
+def _segment_segment_dist(p1, q1, p2, q2):
+    """Exact minimum Euclidean distance between 3D line segments [p1,q1] and [p2,q2]."""
+    d1 = q1 - p1
+    d2 = q2 - p2
+    r = p1 - p2
+    a = d1.dot(d1)
+    e = d2.dot(d2)
+    f = d2.dot(r)
+    eps = 1e-12
+    if a <= eps and e <= eps:
+        return (p1 - p2).length
+    if a <= eps:
+        s = 0.0
+        t = max(0.0, min(1.0, f / e))
+    else:
+        c = d1.dot(r)
+        if e <= eps:
+            t = 0.0
+            s = max(0.0, min(1.0, -c / a))
+        else:
+            b = d1.dot(d2)
+            denom = a * e - b * b
+            if denom != 0.0:
+                s = max(0.0, min(1.0, (b * f - c * e) / denom))
+            else:
+                s = 0.0
+            t = (b * s + f) / e
+            if t < 0.0:
+                t = 0.0
+                s = max(0.0, min(1.0, -c / a))
+            elif t > 1.0:
+                t = 1.0
+                s = max(0.0, min(1.0, (b - c) / a))
+    cp1 = p1 + d1 * s
+    cp2 = p2 + d2 * t
+    return (cp1 - cp2).length
+
+
+def _inflated_bbox_intersects(part_a, part_b, margin):
+    return _aabb_gap(part_a["bbox_min"], part_a["bbox_max"], part_b["bbox_min"], part_b["bbox_max"]) <= margin
+
+
+def _edge_bvh_close(part_a, tree_b, tol, max_edges=512):
+    """Check whether any edge of part_a passes within tol of tree_b (via raycast + midpoint sampling)."""
+    coords_a = part_a["coords"]
+    edges_a = part_a["edges"]
+    if not edges_a:
+        return False, float("inf")
+    if len(edges_a) > max_edges:
+        step = len(edges_a) / float(max_edges)
+        sampled_edges = [edges_a[int(k * step)] for k in range(max_edges)]
+    else:
+        sampled_edges = edges_a
+    best = float("inf")
+    for ia, ib in sampled_edges:
+        p0 = coords_a[ia]
+        p1 = coords_a[ib]
+        vec = p1 - p0
+        elen = vec.length
+        if elen < 1e-12:
+            continue
+        # Quick exact segment intersection against tree_b
+        loc, _nrm, _idx, dist = tree_b.ray_cast(p0, vec / elen, elen)
+        if loc is not None:
+            return True, 0.0
+        # Check midpoint and quarter points for grazing / coplanar face-to-face contact
+        for frac in (0.5, 0.25, 0.75):
+            sample = p0 + vec * frac
+            _loc, _nrm, _idx, d = tree_b.find_nearest(sample)
+            if d is not None:
+                if d < best:
+                    best = d
+                if best <= tol:
+                    return True, best
+    return False, best
+
+
+def _edge_pair_close(part_a, part_b, tol, max_edges=256):
+    """Check exact shortest edge-to-edge distance for skewed or flush-crossing edges."""
+    ca, cb = part_a["coords"], part_b["coords"]
+    ea, eb = part_a["edges"], part_b["edges"]
+    if not ea or not eb:
+        return False, float("inf")
+    # Filter edges to those inside the mutually expanded overlap box first
+    omin = Vector([max(part_a["bbox_min"][k], part_b["bbox_min"][k]) - tol for k in range(3)])
+    omax = Vector([min(part_a["bbox_max"][k], part_b["bbox_max"][k]) + tol for k in range(3)])
+
+    def _filter(coords, edges):
+        kept = []
+        for ia, ib in edges:
+            p, q = coords[ia], coords[ib]
+            if (
+                max(p.x, q.x) >= omin.x and min(p.x, q.x) <= omax.x
+                and max(p.y, q.y) >= omin.y and min(p.y, q.y) <= omax.y
+                and max(p.z, q.z) >= omin.z and min(p.z, q.z) <= omax.z
+            ):
+                kept.append((p, q))
+        if len(kept) > max_edges:
+            step = len(kept) / float(max_edges)
+            kept = [kept[int(k * step)] for k in range(max_edges)]
+        return kept
+
+    fa = _filter(ca, ea)
+    fb = _filter(cb, eb)
+    if not fa or not fb:
+        return False, float("inf")
+    best = float("inf")
+    for p1, q1 in fa:
+        for p2, q2 in fb:
+            # Fast per-pair AABB skip
+            if (
+                max(p1.x, q1.x) + tol < min(p2.x, q2.x)
+                or max(p2.x, q2.x) + tol < min(p1.x, q1.x)
+                or max(p1.y, q1.y) + tol < min(p2.y, q2.y)
+                or max(p2.y, q2.y) + tol < min(p1.y, q1.y)
+                or max(p1.z, q1.z) + tol < min(p2.z, q2.z)
+                or max(p2.z, q2.z) + tol < min(p1.z, q1.z)
+            ):
+                continue
+            d = _segment_segment_dist(p1, q1, p2, q2)
+            if d < best:
+                best = d
+                if best <= tol:
+                    return True, best
+    return False, best
+
+
+def _pair_contact_classification(part_a, part_b, tree_a, tree_b, tol, *, sample_limit=512):
+    """Classify relationship between two mesh islands symmetrically.
+
+    Returns (relation, distance) where relation is one of:
+      'intersecting' | 'touching' | 'contained' | 'separated'
+    """
+    box_gap = _aabb_gap(part_a["bbox_min"], part_a["bbox_max"], part_b["bbox_min"], part_b["bbox_max"])
+    if box_gap > tol:
+        # Still check bidirectional vertices? No: exact Euclidean surface distance >= AABB gap.
+        return "separated", box_gap
+
+    # 1. Exact BVH triangle-triangle intersection
+    if tree_a.overlap(tree_b):
+        return "intersecting", 0.0
+
+    # 2. Bidirectional deterministic stratified vertex/face-center -> BVH nearest surface distance
+    best = float("inf")
+    pts_a = _deterministic_sample_points(part_a["coords"], part_a["centers"], max_points=sample_limit)
+    for pt in pts_a:
+        _loc, _n, _idx, d = tree_b.find_nearest(pt)
+        if d is not None and d < best:
+            best = d
+            if best <= tol:
+                return "touching", best
+
+    pts_b = _deterministic_sample_points(part_b["coords"], part_b["centers"], max_points=sample_limit)
+    for pt in pts_b:
+        _loc, _n, _idx, d = tree_a.find_nearest(pt)
+        if d is not None and d < best:
+            best = d
+            if best <= tol:
+                return "touching", best
+
+    # 3. Exact edge-BVH ray/midpoint contact (catches flush face-to-face crosses whose corners sit outside)
+    hit_ab, d_ab = _edge_bvh_close(part_a, tree_b, tol)
+    if d_ab < best:
+        best = d_ab
+    if hit_ab:
+        return "touching", best
+
+    hit_ba, d_ba = _edge_bvh_close(part_b, tree_a, tol)
+    if d_ba < best:
+        best = d_ba
+    if hit_ba:
+        return "touching", best
+
+    # 4. Exact edge-to-edge minimum distance (catches flush perpendicular edges crossing in mid-span)
+    hit_ee, d_ee = _edge_pair_close(part_a, part_b, tol)
+    if d_ee < best:
+        best = d_ee
+    if hit_ee:
+        return "touching", best
+
+    # 5. Full containment check (closed shell completely enclosing a smaller island)
+    if part_a["closed"] and part_a["coords"] and part_b["coords"]:
+        if (
+            part_b["bbox_min"].x >= part_a["bbox_min"].x - tol
+            and part_b["bbox_max"].x <= part_a["bbox_max"].x + tol
+            and part_b["bbox_min"].y >= part_a["bbox_min"].y - tol
+            and part_b["bbox_max"].y <= part_a["bbox_max"].y + tol
+            and part_b["bbox_min"].z >= part_a["bbox_min"].z - tol
+            and part_b["bbox_max"].z <= part_a["bbox_max"].z + tol
+        ):
+            probe = part_b["centers"][0] if part_b["centers"] else part_b["coords"][0]
+            if _point_inside_closed_bvh(probe, tree_a):
+                return "contained", 0.0
+    if part_b["closed"] and part_a["coords"] and part_b["coords"]:
+        if (
+            part_a["bbox_min"].x >= part_b["bbox_min"].x - tol
+            and part_a["bbox_max"].x <= part_b["bbox_max"].x + tol
+            and part_a["bbox_min"].y >= part_b["bbox_min"].y - tol
+            and part_a["bbox_max"].y <= part_b["bbox_max"].y + tol
+            and part_a["bbox_min"].z >= part_b["bbox_min"].z - tol
+            and part_a["bbox_max"].z <= part_b["bbox_max"].z + tol
+        ):
+            probe = part_a["centers"][0] if part_a["centers"] else part_a["coords"][0]
+            if _point_inside_closed_bvh(probe, tree_b):
+                return "contained", 0.0
+
+    # Fall back to exact lower bound when AABB overlaps without touching
+    if not math.isfinite(best):
+        best = box_gap
+    return "separated", best
 
 
 def audit_deliverable(
@@ -245,6 +533,7 @@ def audit_deliverable(
     max_tris=None,
     accessory=False,
     max_tris_proximity=150000,
+    proximity_budget_sec=20.0,
 ):
     if profile not in PROFILES:
         raise ValueError(f"profile must be one of {PROFILES}")
@@ -423,58 +712,70 @@ def audit_deliverable(
 
         part_trees = [BVHTree.FromPolygons(p["coords"], p["polys"]) for p in parts]
         min_dist = {}
+        contact_relations = {"intersecting": 0, "touching": 0, "contained": 0, "separated": 0}
+        proximity_deadline = time.monotonic() + max(0.5, float(proximity_budget_sec))
+        proximity_start = time.monotonic()
+        proximity_timed_out = False
         for i in range(len(parts)):
+            if proximity_timed_out:
+                break
             for j in range(i + 1, len(parts)):
-                best = float("inf")
-                sample_pts = parts[i]["coords"][:500]
-                for pt in sample_pts:
-                    _loc, _n, _idx, d = part_trees[j].find_nearest(pt)
-                    if d is not None and d < best:
-                        best = d
-                        if best <= tol:
-                            break
-                if best <= tol:
+                if time.monotonic() >= proximity_deadline:
+                    proximity_timed_out = True
+                    report["skipped"].append(
+                        f"proximity check exceeded budget ({proximity_budget_sec:.1f}s) at pair ({i}, {j}) of {len(parts)} islands"
+                    )
+                    report["status"] = "undetermined"
+                    break
+                relation, dist = _pair_contact_classification(
+                    parts[i], parts[j], part_trees[i], part_trees[j], tol
+                )
+                contact_relations[relation] += 1
+                if relation in ("intersecting", "touching", "contained"):
                     union(i, j)
                 else:
-                    min_dist[(i, j)] = best
+                    min_dist[(i, j)] = dist
+        report["contact_relations"] = contact_relations
+        report["proximity_elapsed_ms"] = round((time.monotonic() - proximity_start) * 1000.0, 2)
 
-        # Anchor group: parts on ground if specified, else largest surface area component
-        if ground is not None:
-            grounded = [i for i, p in enumerate(parts) if p["min_z"] <= ground + tol and p["max_z"] >= ground - tol]
-            for k in range(1, len(grounded)):
-                union(grounded[0], grounded[k])
-            anchor_root = find(grounded[0]) if grounded else None
-        else:
-            anchor_root = None
+        if not proximity_timed_out:
+            # Anchor group: parts on ground if specified, else largest surface area component
+            if ground is not None:
+                grounded = [i for i, p in enumerate(parts) if p["min_z"] <= ground + tol and p["max_z"] >= ground - tol]
+                for k in range(1, len(grounded)):
+                    union(grounded[0], grounded[k])
+                anchor_root = find(grounded[0]) if grounded else None
+            else:
+                anchor_root = None
 
-        if anchor_root is None:
-            comp_area = {}
-            for i, p in enumerate(parts):
+            if anchor_root is None:
+                comp_area = {}
+                for i, p in enumerate(parts):
+                    r = find(i)
+                    comp_area[r] = comp_area.get(r, 0.0) + p["area"]
+                anchor_root = max(comp_area, key=comp_area.get)
+
+            checked_roots = set()
+            for i in range(len(parts)):
                 r = find(i)
-                comp_area[r] = comp_area.get(r, 0.0) + p["area"]
-            anchor_root = max(comp_area, key=comp_area.get)
-
-        checked_roots = set()
-        for i in range(len(parts)):
-            r = find(i)
-            if r == anchor_root or r in checked_roots:
-                continue
-            checked_roots.add(r)
-            # Shortest distance to anchor component
-            best = float("inf")
-            for a in range(len(parts)):
-                if find(a) != r:
+                if r == anchor_root or r in checked_roots:
                     continue
-                for b in range(len(parts)):
-                    if find(b) != anchor_root:
+                checked_roots.add(r)
+                # Shortest distance to anchor component
+                best = float("inf")
+                for a in range(len(parts)):
+                    if find(a) != r:
                         continue
-                    d = min_dist.get((min(a, b), max(a, b)), float("inf"))
-                    if d < best:
-                        best = d
-            if best > gap:
-                flag("floating", [owners[i]], f"{owners[i]}: floating part/fragment ({best:.4f} units from main asset)")
-            elif best > tol:
-                flag("gap", [owners[i]], f"{owners[i]}: gap of {best:.4f} units from main asset")
+                    for b in range(len(parts)):
+                        if find(b) != anchor_root:
+                            continue
+                        d = min_dist.get((min(a, b), max(a, b)), float("inf"))
+                        if d < best:
+                            best = d
+                if best > gap:
+                    flag("floating", [owners[i]], f"{owners[i]}: floating part/fragment ({best:.4f} units from main asset)")
+                elif best > tol:
+                    flag("gap", [owners[i]], f"{owners[i]}: gap of {best:.4f} units from main asset")
 
     report["total_tris"] = total_tris
     report["pass"] = len(report["errors"]) == 0 and len(report["skipped"]) == 0
