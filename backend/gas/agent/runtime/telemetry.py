@@ -174,6 +174,32 @@ class TurnTelemetry:
         self.provider_spans: list[ProviderSpan] = []
         self.events_at: dict[str, float] = {"requestAccepted": self.started_at}
         self.cache_stats: dict[str, int] = {"hits": 0, "revalidated": 0, "invalidated": 0}
+        self.max_no_new_info_streak: int = 0
+        self.post_reject_model_wait_ms: float | None = None
+        self.post_reject_decisions: int = 0
+        self.post_reject_tool_calls: int = 0
+        self.post_reject_known_tokens: int | None = None
+
+    def record_loop_metrics(
+        self,
+        *,
+        max_no_new_info_streak: int = 0,
+        post_reject_model_wait_ms: float | None = None,
+        post_reject_decisions: int = 0,
+        post_reject_tool_calls: int = 0,
+        post_reject_known_tokens: int | None = None,
+    ) -> None:
+        if not self.enabled:
+            return
+        self.max_no_new_info_streak = max(0, int(max_no_new_info_streak or 0))
+        self.post_reject_model_wait_ms = (
+            round(max(0.0, float(post_reject_model_wait_ms)), 2)
+            if isinstance(post_reject_model_wait_ms, (int, float)) and not isinstance(post_reject_model_wait_ms, bool)
+            else None
+        )
+        self.post_reject_decisions = max(0, int(post_reject_decisions or 0))
+        self.post_reject_tool_calls = max(0, int(post_reject_tool_calls or 0))
+        self.post_reject_known_tokens = _nonneg_int(post_reject_known_tokens)
 
     def mark_event(self, name: str, *, at: float | None = None) -> None:
         if not self.enabled or name not in _SAFE_EVENT_NAMES:
@@ -433,6 +459,8 @@ class TurnTelemetry:
             "usageKnown": bool(self.provider_spans) and unknown_calls == 0,
             "usageUnknownCalls": unknown_calls,
             "usageFieldStatus": usage_field_status,
+            "cacheFieldStatus": usage_field_status["cachedTokens"],
+            "cacheReadStatus": usage_field_status["cachedTokens"],
             "usageDetails": usage_details,
             "usage": {
                 "promptTokens": _sum_optional("prompt_tokens"),
@@ -440,6 +468,11 @@ class TurnTelemetry:
                 "cachedTokens": _sum_optional("cached_tokens"),
                 "invisibleTokens": _sum_optional("invisible_tokens"),
             },
+            "maxNoNewInfoStreak": self.max_no_new_info_streak,
+            "postRejectModelWaitMs": self.post_reject_model_wait_ms,
+            "postRejectDecisions": self.post_reject_decisions,
+            "postRejectToolCalls": self.post_reject_tool_calls,
+            "postRejectKnownTokens": self.post_reject_known_tokens,
             "eventsMs": events_ms,
             "cacheStats": dict(self.cache_stats),
         }

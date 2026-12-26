@@ -338,6 +338,11 @@ async def execute(agent, ctx, decision, registry, step, *, approval=None):
 
         ctx["persistProgress"] = _persist_progress
         prev_boundary_cb = ctx.get("_checkCommitBoundary")
+        prev_lock_held = ctx.get("_writeLockHeld")
+        prev_allow_internal = ctx.get("_allowInternalUndoToken")
+        ctx["_writeLockHeld"] = True
+        if tool == "operation.recover":
+            ctx["_allowInternalUndoToken"] = True
         if not is_task_op:
             ctx["_checkCommitBoundary"] = lambda: check_write_commit_boundary(
                 agent, ctx, target=target, effect=effect, args=args
@@ -364,12 +369,22 @@ async def execute(agent, ctx, decision, registry, step, *, approval=None):
             else:
                 state = "unknown" if r.get("mutated") else "rejected"
             op_target = str(infer_operation_target(tool, args, r) or target)
-            report = {k: v for k, v in r.items() if k not in ("content", "before", "after")}
+            internal_undo_token = r.get("_internalUndoToken") if tool == "operation.recover" else None
+            report = {
+                k: v
+                for k, v in r.items()
+                if k not in ("content", "before", "after", "candidateContent", "_internalUndoToken")
+            }
             if tool == "web.export":
                 report["exportRequestFingerprint"] = base_fp
             if tool == "operation.undo":
                 report.pop("undoToken", None)
-                r = {k: v for k, v in r.items() if k != "undoToken"}
+                r = {k: v for k, v in r.items() if k not in ("undoToken", "_internalUndoToken", "candidateContent")}
+            elif tool == "operation.recover":
+                report.pop("undoToken", None)
+                if isinstance(internal_undo_token, str) and internal_undo_token.startswith("project_") and r.get("mutated") is True:
+                    report["undoToken"] = internal_undo_token
+                r = {k: v for k, v in r.items() if k not in ("undoToken", "_internalUndoToken", "candidateContent")}
             report.setdefault("target", op_target)
             report.setdefault("effect", effect)
             if state in ("partial", "unknown"):
@@ -392,6 +407,7 @@ async def execute(agent, ctx, decision, registry, step, *, approval=None):
                 "project.commit_stage",
                 "project.undo",
                 "operation.undo",
+                "operation.recover",
                 "web.initialize",
             ):
                 ctx["_sourceRevisionDirty"] = True
@@ -405,6 +421,14 @@ async def execute(agent, ctx, decision, registry, step, *, approval=None):
                 ctx.pop("_checkCommitBoundary", None)
             else:
                 ctx["_checkCommitBoundary"] = prev_boundary_cb
+            if prev_lock_held is None:
+                ctx.pop("_writeLockHeld", None)
+            else:
+                ctx["_writeLockHeld"] = prev_lock_held
+            if prev_allow_internal is None:
+                ctx.pop("_allowInternalUndoToken", None)
+            else:
+                ctx["_allowInternalUndoToken"] = prev_allow_internal
 
 
 def _bound(agent, project, session, token, *, allow_current_run_id=None):
@@ -669,6 +693,100 @@ async def reconcile(agent, project, session, token):
 _UNSET = object()
 
 
+_FILE_WRITE_TOOLS = frozenset(
+    {
+        "project.create",
+        "project.patch",
+        "project.replace_file",
+        "project.commit_stage",
+        "operation.recover",
+    }
+)
+
+
+def _norm_rel_target(value: str) -> str:
+    raw = str(value or "").strip().replace("\\", "/")
+    while raw.startswith("./"):
+        raw = raw[2:]
+    return raw.lstrip("/")
+
+
+def find_subsequent_ai_write_conflict(
+    journal,
+    project_id: str,
+    session_id: str,
+    source_run_id: str,
+    source_op_id: str,
+    target_path: str,
+) -> dict | None:
+    """Return the first later non-undone/ambiguous AI file write touching target_path, if any."""
+    norm_target = _norm_rel_target(target_path)
+    if not (journal and project_id and session_id and source_op_id and norm_target):
+        return None
+    connect_fn = getattr(journal, "connect", None)
+    if not callable(connect_fn):
+        return None
+    try:
+        with connect_fn() as conn:
+            src_row = conn.execute(
+                "SELECT op.id, op.run, op.sequence, op.rowid AS op_rowid, r.updated AS run_updated "
+                "FROM agent_operations op JOIN agent_runs r ON r.run = op.run "
+                "WHERE op.id=? AND r.project=? AND r.session=? LIMIT 1",
+                (source_op_id, project_id, session_id),
+            ).fetchone()
+            if not src_row:
+                return None
+            src_updated = float(src_row["run_updated"] or 0.0)
+            src_seq = int(src_row["sequence"] or 0)
+            src_rowid = int(src_row["op_rowid"] or 0)
+            rows = conn.execute(
+                "SELECT op.id, op.run, op.tool, op.state, op.result, op.sequence, "
+                "op.rowid AS op_rowid, r.updated AS run_updated "
+                "FROM agent_operations op JOIN agent_runs r ON r.run = op.run "
+                "WHERE r.project=? AND r.session=? AND op.id != ? "
+                "AND op.tool IN ('project.create','project.patch','project.replace_file','project.commit_stage','operation.recover') "
+                "AND op.state IN ('verified','partial','unknown','sent','undoing') "
+                "ORDER BY r.updated ASC, op.sequence ASC, op.rowid ASC",
+                (project_id, session_id, source_op_id),
+            ).fetchall()
+    except Exception:
+        return None
+    for row in rows:
+        r_upd = float(row["run_updated"] or 0.0)
+        r_seq = int(row["sequence"] or 0)
+        r_rid = int(row["op_rowid"] or 0)
+        is_same_run = str(row["run"] or "") == str(src_row["run"] or "")
+        is_after = (r_seq, r_rid) > (src_seq, src_rowid) if is_same_run else (r_upd, r_rid) > (src_updated, src_rowid)
+        if not is_after:
+            continue
+        try:
+            res = json.loads(row["result"] or "{}")
+        except (TypeError, ValueError):
+            res = {}
+        if not isinstance(res, dict):
+            res = {}
+        if row["tool"] == "operation.recover" and res.get("mutated") is False:
+            continue
+        touched: set[str] = set()
+        raw_target = _norm_rel_target(str(res.get("target") or res.get("path") or ""))
+        if raw_target:
+            for part in raw_target.split(","):
+                p = _norm_rel_target(part)
+                if p:
+                    touched.add(p)
+        for ch in res.get("changes") or ():
+            if isinstance(ch, dict) and ch.get("path"):
+                touched.add(_norm_rel_target(str(ch["path"])))
+        if norm_target in touched:
+            return {
+                "operationId": str(row["id"] or ""),
+                "turnId": str(row["run"] or ""),
+                "tool": str(row["tool"] or ""),
+                "state": str(row["state"] or ""),
+            }
+    return None
+
+
 def _parse_undo_args(operation_id, scope):
     op_provided = operation_id is not _UNSET
     if op_provided:
@@ -840,7 +958,7 @@ async def undo_in_lock(
                 if not scene.studio_binding_compatible(ctx, latest):
                     raise ValueError("原实机工程或实例已切换。")
                 fn, name = vfx_entities.invoke, "entity.undo"
-            elif op["tool"].startswith("project."):
+            elif op["tool"].startswith("project.") or op["tool"] == "operation.recover":
                 fn, name = files.invoke, "project.undo"
             elif op["tool"] in ("mesh.generate", "material.patch"):
                 from . import mesh as mesh_tools
@@ -870,7 +988,38 @@ async def undo_in_lock(
                 remaining_ids = _persist_partial_undo()
                 err_text = res.get("summary") or "撤销未确认"
                 failed_target = item.get("target") or op["tool"]
-                return dict(
+                conflict_diag = None
+                if op["tool"].startswith("project.") or op["tool"] == "operation.recover":
+                    sub_conflict = find_subsequent_ai_write_conflict(
+                        j, project, session, token, op["id"], str(item.get("target") or "")
+                    )
+                    raw_diag = res.get("conflictDiagnostics")
+                    if isinstance(raw_diag, dict):
+                        conflict_diag = dict(raw_diag)
+                    else:
+                        conflict_diag = files.diagnose_undo_conflict(
+                            ctx,
+                            key,
+                            operation_id=op["id"],
+                            scope=effective_scope,
+                            subsequent_write_conflict=sub_conflict,
+                        )
+                    conflict_diag["operationId"] = str(op["id"] or "")
+                    conflict_diag["scope"] = effective_scope
+                    if sub_conflict and conflict_diag.get("partialRecoveryEligible"):
+                        conflict_diag["partialRecoveryEligible"] = False
+                        conflict_diag["cannotRecoverReason"] = "subsequent_ai_write_conflict"
+                        conflict_diag["reason"] = "subsequent_ai_write_conflict"
+                        conflict_diag["needsReread"] = True
+                        conflict_diag["requiresUserConfirmation"] = False
+                        conflict_diag["subsequentWriteConflict"] = {
+                            "operationId": str(sub_conflict.get("operationId") or ""),
+                            "tool": str(sub_conflict.get("tool") or ""),
+                            "state": str(sub_conflict.get("state") or ""),
+                        }
+                        conflict_diag.pop("proposedDiffPreview", None)
+                        conflict_diag.pop("suggestedNextAction", None)
+                out_conflict = dict(
                     ok=False,
                     error=err_text,
                     summary=(
@@ -888,6 +1037,9 @@ async def undo_in_lock(
                     partialUndo=bool(undone and remaining_ids),
                     remainingCount=len(remaining_ids),
                 )
+                if conflict_diag is not None:
+                    out_conflict["conflictDiagnostics"] = conflict_diag
+                return out_conflict
             j.mark(op["id"], "undone")
             undone.append(op["id"])
             undone_tools.append(op["tool"])

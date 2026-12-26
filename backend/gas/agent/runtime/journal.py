@@ -6,10 +6,59 @@ from datetime import datetime, timezone
 import errno
 import json
 import os
+import re
 import subprocess
 import sys
 import time
 from .contracts import encode, uid
+
+CONTINUABLE_TASK_STATUSES = ("active", "waiting_user", "paused", "partial")
+TERMINAL_TASK_STATUSES = ("cancelled", "completed", "superseded", "undone")
+DEFAULT_CONTINUATION_TTL_SEC = 900.0
+
+_RUNTIME_HANDLE_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:sess|session|task|run|call|appr|plan|cont|ev)_[A-Za-z0-9][A-Za-z0-9_-]*"
+    r"|(?<![A-Za-z0-9])op_[0-9a-fA-F]{12,}"
+)
+_UUID_RE = re.compile(
+    r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"
+)
+
+
+def _scrub_task_text(text, *, extra_ids=()):
+    """Strip known foreign identifiers and runtime handle patterns from summary text."""
+    out = str(text or "")
+    if not out:
+        return ""
+    for raw in extra_ids or ():
+        tok = str(raw or "").strip()
+        if tok and len(tok) >= 4:
+            out = out.replace(tok, "")
+    out = _RUNTIME_HANDLE_RE.sub("", out)
+    out = _UUID_RE.sub("", out)
+    out = re.sub(r"\(\s*\)|\[\s*\]", "", out)
+    out = re.sub(r"[ \t]{2,}", " ", out)
+    return out.strip()
+
+
+def _collect_task_foreign_ids(task_dict):
+    """Collect exact identifiers embedded in a task record for scrubbing."""
+    ids = set()
+    if not isinstance(task_dict, dict):
+        return ids
+    for k in ("id", "session", "lastRunId"):
+        v = str(task_dict.get(k) or "").strip()
+        if v:
+            ids.add(v)
+    for list_key in ("completedOps", "failedOps"):
+        for item in task_dict.get(list_key) or ():
+            if not isinstance(item, dict):
+                continue
+            for fk in ("runId", "callId", "operationId", "id", "sessionId", "turnId", "studioId"):
+                fv = str(item.get(fk) or "").strip()
+                if fv:
+                    ids.add(fv)
+    return ids
 
 _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 _STILL_ACTIVE = 259
@@ -208,6 +257,19 @@ class Journal:
                 created_at REAL NOT NULL,updated_at REAL NOT NULL);
               CREATE INDEX IF NOT EXISTS agent_tasks_by_session
                 ON agent_tasks(session,project,status);
+              CREATE TABLE IF NOT EXISTS agent_task_continuations(
+                ref TEXT PRIMARY KEY,
+                project TEXT NOT NULL,
+                target_session TEXT NOT NULL,
+                source_task_id TEXT NOT NULL,
+                source_session TEXT NOT NULL,
+                source_version INTEGER NOT NULL,
+                source_updated_at REAL NOT NULL,
+                created_at REAL NOT NULL,
+                expires_at REAL NOT NULL,
+                consumed_task_id TEXT NOT NULL DEFAULT '');
+              CREATE INDEX IF NOT EXISTS agent_task_continuations_by_target
+                ON agent_task_continuations(project,target_session,source_task_id,source_version);
               CREATE TABLE IF NOT EXISTS agent_approvals(
                 id TEXT PRIMARY KEY,session TEXT NOT NULL,project TEXT NOT NULL,
                 task_id TEXT NOT NULL DEFAULT '',tool TEXT NOT NULL,
@@ -217,6 +279,13 @@ class Journal:
               CREATE INDEX IF NOT EXISTS agent_approvals_by_session
                 ON agent_approvals(session,project,state);
             """)
+            task_cols = {
+                r["name"] for r in conn.execute("PRAGMA table_info(agent_tasks)").fetchall()
+            }
+            if "background_summary_json" not in task_cols:
+                conn.execute(
+                    "ALTER TABLE agent_tasks ADD COLUMN background_summary_json TEXT NOT NULL DEFAULT ''"
+                )
             # A killed writer may have committed remotely. Never replay on startup.
             for row in conn.execute("SELECT run,scope FROM agent_runs WHERE state='running'").fetchall():
                 try:
@@ -1007,7 +1076,7 @@ class Journal:
 
     @staticmethod
     def _hydrate_task(row):
-        return {
+        data = {
             "id": row["id"],
             "session": row["session"],
             "project": row["project"],
@@ -1022,6 +1091,15 @@ class Journal:
             "createdAt": row["created_at"],
             "updatedAt": row["updated_at"],
         }
+        raw_bg = Journal._row_opt(row, "background_summary_json", "")
+        if isinstance(raw_bg, str) and raw_bg.strip():
+            try:
+                bg = json.loads(raw_bg)
+                if isinstance(bg, dict) and bg:
+                    data["backgroundSummary"] = bg
+            except (TypeError, ValueError):
+                pass
+        return data
 
     @staticmethod
     def _hydrate_approval(row):
@@ -1387,20 +1465,25 @@ class Journal:
             updated = c.execute("SELECT * FROM agent_tasks WHERE id=?", (task_id,)).fetchone()
             return self._hydrate_task(updated)
 
-    def get_latest_project_task(self, project, *, statuses=("active", "waiting_user", "paused", "partial")):
+    def get_latest_project_task(self, project, *, statuses=CONTINUABLE_TASK_STATUSES):
+        items = self.list_continuable_project_tasks(project, statuses=statuses, limit=1)
+        return items[0] if items else None
+
+    def list_continuable_project_tasks(self, project, *, statuses=CONTINUABLE_TASK_STATUSES, limit=10):
         if not project:
-            return None
+            return []
         allowed = tuple(str(s) for s in statuses if s)
         if not allowed:
-            return None
+            return []
+        cap = max(1, min(int(limit or 10), 100))
         placeholders = ",".join("?" for _ in allowed)
         with self.connect() as c:
-            row = c.execute(
+            rows = c.execute(
                 f"SELECT * FROM agent_tasks WHERE project=? AND status IN ({placeholders}) "
-                "ORDER BY updated_at DESC, rowid DESC LIMIT 1",
-                (project, *allowed),
-            ).fetchone()
-        return self._hydrate_task(row) if row else None
+                "ORDER BY updated_at DESC, rowid DESC LIMIT ?",
+                (project, *allowed, cap),
+            ).fetchall()
+        return [self._hydrate_task(r) for r in rows]
 
     def list_project_tasks(self, project, limit=10):
         if not project:
@@ -1413,6 +1496,363 @@ class Journal:
             ).fetchall()
         return [self._hydrate_task(r) for r in rows]
 
+    @staticmethod
+    def _build_background_summary_from_task(src_task):
+        foreign_ids = _collect_task_foreign_ids(src_task)
+        title = _scrub_task_text(src_task.get("title") or "", extra_ids=foreign_ids)[:160]
+        goals = src_task.get("goals") if isinstance(src_task.get("goals"), list) else []
+        completed = src_task.get("completedOps") if isinstance(src_task.get("completedOps"), list) else []
+        failed = src_task.get("failedOps") if isinstance(src_task.get("failedOps"), list) else []
+        completed_targets = {
+            str(op.get("target") or "").strip()
+            for op in completed
+            if isinstance(op, dict) and str(op.get("target") or "").strip()
+        }
+        goal_summaries = []
+        pending_items = []
+        for g in goals:
+            if not isinstance(g, dict):
+                continue
+            target = _scrub_task_text(g.get("target") or "", extra_ids=foreign_ids)[:160]
+            label = _scrub_task_text(g.get("label") or g.get("description") or "", extra_ids=foreign_ids)[:160]
+            effect = str(g.get("effect") or "").strip()
+            g_status = str(g.get("status") or "").strip().lower()
+            raw_target = str(g.get("target") or "").strip()
+            entry_text = label or (f"{effect}: {target}" if effect and target else target)
+            if entry_text:
+                goal_summaries.append(entry_text)
+            if g_status not in ("completed", "superseded", "cancelled") and raw_target not in completed_targets:
+                if entry_text:
+                    pending_items.append(entry_text)
+        open_q = _scrub_task_text(src_task.get("openQuestion") or "", extra_ids=foreign_ids)[:240]
+        if open_q:
+            pending_items.append(open_q)
+        return {
+            "title": title,
+            "status": str(src_task.get("status") or ""),
+            "goalSummaries": goal_summaries[:16],
+            "pendingItems": pending_items[:16],
+            "completedCount": len(completed),
+            "failedCount": len(failed),
+            "pendingCount": len(pending_items),
+            "openQuestion": open_q,
+            "requiresReverify": True,
+            "inheritsApprovals": False,
+            "inheritsVerifiedOps": False,
+        }
+
+    def issue_task_continuation(
+        self,
+        source_task_id,
+        *,
+        project,
+        target_session,
+        ttl_sec=DEFAULT_CONTINUATION_TTL_SEC,
+    ):
+        """Issue (or reuse an unexpired) short-lived opaque continuationRef bound to (project, target_session, source version)."""
+        if not source_task_id or not project or not target_session:
+            return None
+        now = time.time()
+        with self.connect() as c:
+            row = c.execute(
+                "SELECT * FROM agent_tasks WHERE id=? AND project=?",
+                (source_task_id, project),
+            ).fetchone()
+            if not row:
+                return None
+            if row["session"] == target_session:
+                return None
+            if row["status"] not in CONTINUABLE_TASK_STATUSES:
+                return None
+            src_version = int(row["version"] or 1)
+            src_updated = float(row["updated_at"] or 0.0)
+            existing = c.execute(
+                "SELECT * FROM agent_task_continuations "
+                "WHERE project=? AND target_session=? AND source_task_id=? "
+                "AND source_version=? AND expires_at>? "
+                "ORDER BY created_at DESC LIMIT 1",
+                (project, target_session, source_task_id, src_version, now),
+            ).fetchone()
+            if existing and abs(float(existing["source_updated_at"]) - src_updated) <= 1e-6:
+                return {
+                    "ref": existing["ref"],
+                    "expiresAt": existing["expires_at"],
+                    "sourceVersion": src_version,
+                }
+            ref = uid("cont")
+            expires_at = now + max(1.0, float(ttl_sec))
+            c.execute(
+                "INSERT INTO agent_task_continuations("
+                "ref,project,target_session,source_task_id,source_session,"
+                "source_version,source_updated_at,created_at,expires_at,consumed_task_id) "
+                "VALUES(?,?,?,?,?,?,?,?,?,'')",
+                (
+                    ref,
+                    project,
+                    target_session,
+                    source_task_id,
+                    row["session"],
+                    src_version,
+                    src_updated,
+                    now,
+                    expires_at,
+                ),
+            )
+            return {"ref": ref, "expiresAt": expires_at, "sourceVersion": src_version}
+
+    def resolve_task_continuation(self, continuation_ref, *, project, target_session):
+        """Validate a continuationRef without mutating state."""
+        ref = str(continuation_ref or "").strip()
+        if not ref:
+            return {"ok": False, "code": "invalid_ref", "reason": "continuationRef 无效。"}
+        now = time.time()
+        with self.connect() as c:
+            row = c.execute(
+                "SELECT * FROM agent_task_continuations WHERE ref=?",
+                (ref,),
+            ).fetchone()
+            if not row:
+                return {
+                    "ok": False,
+                    "code": "not_found",
+                    "reason": "continuationRef 不存在或已失效，请重新调用 task.inspect(scope='project')。",
+                }
+            if row["project"] != project or row["target_session"] != target_session:
+                return {
+                    "ok": False,
+                    "code": "scope_mismatch",
+                    "reason": "continuationRef 与当前工程或会话不匹配，请重新调用 task.inspect(scope='project')。",
+                }
+            if float(row["expires_at"]) <= now:
+                return {
+                    "ok": False,
+                    "code": "expired",
+                    "reason": "continuationRef 已过期，请重新调用 task.inspect(scope='project')。",
+                }
+            src = c.execute(
+                "SELECT * FROM agent_tasks WHERE id=? AND project=?",
+                (row["source_task_id"], project),
+            ).fetchone()
+            if not src:
+                return {
+                    "ok": False,
+                    "code": "source_missing",
+                    "reason": "源任务已不存在，请重新调用 task.inspect(scope='project')。",
+                }
+            if src["status"] not in CONTINUABLE_TASK_STATUSES:
+                return {
+                    "ok": False,
+                    "code": "source_terminal",
+                    "reason": f"源任务处于终态（{src['status']}），不能继续恢复；如需重做请新建任务。",
+                }
+            if (
+                int(src["version"] or 1) != int(row["source_version"])
+                or abs(float(src["updated_at"] or 0.0) - float(row["source_updated_at"] or 0.0)) > 1e-6
+            ):
+                return {
+                    "ok": False,
+                    "code": "source_stale",
+                    "reason": "源任务状态已变化，请重新调用 task.inspect(scope='project') 获取最新续作引用。",
+                }
+            return {
+                "ok": True,
+                "ref": row["ref"],
+                "sourceTaskId": row["source_task_id"],
+                "sourceVersion": int(row["source_version"]),
+                "consumedTaskId": str(row["consumed_task_id"] or ""),
+                "expiresAt": float(row["expires_at"]),
+            }
+
+    def continue_task_cross_session(
+        self,
+        source_task_id,
+        target_session,
+        project,
+        *,
+        continuation_ref=None,
+        ttl_sec=DEFAULT_CONTINUATION_TTL_SEC,
+    ):
+        """Create (or idempotently return) a brand-new independent task in target_session.
+
+        The source task row in its original session is NEVER modified (session, status, version, updated_at stay intact).
+        Old completedOps/failedOps/evidence/lastRunId are NEVER copied into the new task's verified fields.
+        """
+        now = time.time()
+        ref = str(continuation_ref or "").strip() if continuation_ref is not None else ""
+        with self.connect() as c:
+            cont_row = None
+            if ref:
+                cont_row = c.execute(
+                    "SELECT * FROM agent_task_continuations WHERE ref=?",
+                    (ref,),
+                ).fetchone()
+                if not cont_row:
+                    return {
+                        "ok": False,
+                        "code": "not_found",
+                        "reason": "continuationRef 不存在或已失效，请重新调用 task.inspect(scope='project')。",
+                    }
+                if cont_row["project"] != project or cont_row["target_session"] != target_session:
+                    return {
+                        "ok": False,
+                        "code": "scope_mismatch",
+                        "reason": "continuationRef 与当前工程或会话不匹配，请重新调用 task.inspect(scope='project')。",
+                    }
+                if float(cont_row["expires_at"]) <= now:
+                    return {
+                        "ok": False,
+                        "code": "expired",
+                        "reason": "continuationRef 已过期，请重新调用 task.inspect(scope='project')。",
+                    }
+                source_task_id = cont_row["source_task_id"]
+            if not source_task_id:
+                return {"ok": False, "code": "invalid_source", "reason": "缺少源任务或续作引用。"}
+            src = c.execute(
+                "SELECT * FROM agent_tasks WHERE id=? AND project=?",
+                (source_task_id, project),
+            ).fetchone()
+            if not src:
+                return {"ok": False, "code": "source_missing", "reason": "未找到当前工程下的指定任务。"}
+            if src["status"] not in CONTINUABLE_TASK_STATUSES:
+                return {
+                    "ok": False,
+                    "code": "source_terminal",
+                    "reason": f"任务已处于终态（{src['status']}），不能通过 resume 复活；如用户决定重做，请新建任务。",
+                }
+            src_version = int(src["version"] or 1)
+            src_updated = float(src["updated_at"] or 0.0)
+            if cont_row is not None and (
+                src_version != int(cont_row["source_version"])
+                or abs(src_updated - float(cont_row["source_updated_at"] or 0.0)) > 1e-6
+            ):
+                return {
+                    "ok": False,
+                    "code": "source_stale",
+                    "reason": "源任务状态已变化，请重新调用 task.inspect(scope='project') 获取最新续作引用。",
+                }
+            # Same-session: standard resume without copying
+            if src["session"] == target_session:
+                if ref:
+                    return {
+                        "ok": False,
+                        "code": "scope_mismatch",
+                        "reason": "continuationRef 仅用于跨会话续作。",
+                    }
+                c.execute(
+                    "UPDATE agent_tasks SET status='paused',version=version+1,updated_at=? "
+                    "WHERE session=? AND project=? AND id!=? AND status IN ('active','waiting_user')",
+                    (now, target_session, project, source_task_id),
+                )
+                c.execute(
+                    "UPDATE agent_tasks SET status='active',version=version+1,updated_at=? WHERE id=?",
+                    (now, source_task_id),
+                )
+                updated = c.execute("SELECT * FROM agent_tasks WHERE id=?", (source_task_id,)).fetchone()
+                return {
+                    "ok": True,
+                    "task": self._hydrate_task(updated),
+                    "continued": False,
+                    "idempotent": False,
+                    "sourcePreserved": True,
+                }
+
+            # Cross-session: idempotency check for (project, target_session, source_task_id, source_version)
+            prior = None
+            if cont_row is not None and str(cont_row["consumed_task_id"] or "").strip():
+                prior = c.execute(
+                    "SELECT * FROM agent_tasks WHERE id=? AND session=? AND project=?",
+                    (cont_row["consumed_task_id"], target_session, project),
+                ).fetchone()
+            if prior is None:
+                prev_cont = c.execute(
+                    "SELECT consumed_task_id FROM agent_task_continuations "
+                    "WHERE project=? AND target_session=? AND source_task_id=? "
+                    "AND source_version=? AND consumed_task_id!='' "
+                    "ORDER BY created_at DESC LIMIT 1",
+                    (project, target_session, source_task_id, src_version),
+                ).fetchone()
+                if prev_cont and prev_cont["consumed_task_id"]:
+                    prior = c.execute(
+                        "SELECT * FROM agent_tasks WHERE id=? AND session=? AND project=?",
+                        (prev_cont["consumed_task_id"], target_session, project),
+                    ).fetchone()
+            if prior is not None:
+                if cont_row is not None and not str(cont_row["consumed_task_id"] or "").strip():
+                    c.execute(
+                        "UPDATE agent_task_continuations SET consumed_task_id=? WHERE ref=?",
+                        (prior["id"], cont_row["ref"]),
+                    )
+                bg = self._build_background_summary_from_task(self._hydrate_task(src))
+                return {
+                    "ok": True,
+                    "task": self._hydrate_task(prior),
+                    "continued": True,
+                    "idempotent": True,
+                    "sourcePreserved": True,
+                    "backgroundSummary": bg,
+                }
+
+            # Create a brand-new independent task in target_session.
+            # NEVER touch the source task row!
+            src_task = self._hydrate_task(src)
+            bg_summary = self._build_background_summary_from_task(src_task)
+            new_tid = uid("task")
+            c.execute(
+                "UPDATE agent_tasks SET status='paused',version=version+1,updated_at=? "
+                "WHERE session=? AND project=? AND status IN ('active','waiting_user')",
+                (now, target_session, project),
+            )
+            c.execute(
+                "INSERT INTO agent_tasks("
+                "id,session,project,status,title,goals_json,completed_ops_json,failed_ops_json,"
+                "open_question,last_run_id,version,created_at,updated_at,background_summary_json) "
+                "VALUES(?,?,?,'active',?,'[]','[]','[]',?,'',1,?,?,?)",
+                (
+                    new_tid,
+                    target_session,
+                    project,
+                    bg_summary["title"],
+                    bg_summary["openQuestion"],
+                    now,
+                    now,
+                    encode(bg_summary),
+                ),
+            )
+            if cont_row is not None:
+                c.execute(
+                    "UPDATE agent_task_continuations SET consumed_task_id=? WHERE ref=?",
+                    (new_tid, cont_row["ref"]),
+                )
+            else:
+                new_ref = uid("cont")
+                c.execute(
+                    "INSERT INTO agent_task_continuations("
+                    "ref,project,target_session,source_task_id,source_session,"
+                    "source_version,source_updated_at,created_at,expires_at,consumed_task_id) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?)",
+                    (
+                        new_ref,
+                        project,
+                        target_session,
+                        source_task_id,
+                        src["session"],
+                        src_version,
+                        src_updated,
+                        now,
+                        now + max(1.0, float(ttl_sec)),
+                        new_tid,
+                    ),
+                )
+            created = c.execute("SELECT * FROM agent_tasks WHERE id=?", (new_tid,)).fetchone()
+            return {
+                "ok": True,
+                "task": self._hydrate_task(created),
+                "continued": True,
+                "idempotent": False,
+                "sourcePreserved": True,
+                "backgroundSummary": bg_summary,
+            }
+
     def resume_task(self, task_id, session, project, *, allow_cross_session=False):
         if not task_id:
             return None
@@ -1422,24 +1862,25 @@ class Journal:
                 "SELECT * FROM agent_tasks WHERE id=? AND session=? AND project=?",
                 (task_id, session, project),
             ).fetchone()
-            if not row and allow_cross_session:
-                row = c.execute(
-                    "SELECT * FROM agent_tasks WHERE id=? AND project=?",
-                    (task_id, project),
-                ).fetchone()
-            if not row:
-                return None
-            c.execute(
-                "UPDATE agent_tasks SET status='paused',version=version+1,updated_at=? "
-                "WHERE session=? AND project=? AND id!=? AND status IN ('active','waiting_user')",
-                (now, session, project, task_id),
-            )
-            c.execute(
-                "UPDATE agent_tasks SET session=?,status='active',version=version+1,updated_at=? WHERE id=?",
-                (session, now, task_id),
-            )
-            updated = c.execute("SELECT * FROM agent_tasks WHERE id=?", (task_id,)).fetchone()
-            return self._hydrate_task(updated)
+            if row:
+                if row["status"] not in CONTINUABLE_TASK_STATUSES:
+                    return None
+                c.execute(
+                    "UPDATE agent_tasks SET status='paused',version=version+1,updated_at=? "
+                    "WHERE session=? AND project=? AND id!=? AND status IN ('active','waiting_user')",
+                    (now, session, project, task_id),
+                )
+                c.execute(
+                    "UPDATE agent_tasks SET status='active',version=version+1,updated_at=? WHERE id=?",
+                    (now, task_id),
+                )
+                updated = c.execute("SELECT * FROM agent_tasks WHERE id=?", (task_id,)).fetchone()
+                return self._hydrate_task(updated)
+        if allow_cross_session:
+            res = self.continue_task_cross_session(task_id, session, project)
+            if res.get("ok"):
+                return res["task"]
+        return None
 
     def revise_task_goals(self, task_id, goals, *, replace=True, session=None, project=None):
         if not task_id:

@@ -7,6 +7,7 @@ import hashlib
 import json
 import math
 import re
+import sqlite3
 import time
 import urllib.parse
 import uuid
@@ -16,9 +17,11 @@ from typing import Any
 SCHEMAS: dict[str, str] = {
     "evidence.read": (
         '{"evidenceId?":"ev_...","runId?":"run_...","kind?":"list|screenshot|receipt|events|report",'
-        '"limit?":20,"mode?":"full|summary","rebind?":false,"attachImage?":false,"visual?":false,"includeBase64?":false} '
-        "read screenshots, operation receipts, or event logs scoped to the current project and session "
-        "(use mode='summary' or rebind=true for cross-session evidence; attachImage=true attaches screenshot for visual review)."
+        '"limit?":20,"mode?":"full|summary","rebind?":false,"attachImage?":false,"visual?":false,"includeBase64?":false,'
+        '"cursor?":"after:123|before:123|123","afterSeq?":0,"beforeSeq?":0,"tail?":true} '
+        "read screenshots, scoped public operation receipts, or paginated run event logs for the current project and session "
+        "(use mode='summary' or rebind=true for cross-session evidence; attachImage=true attaches screenshot for visual review; "
+        "events default to true tail page with exact totalEvents and prevCursor/nextCursor)."
     ),
     "evidence.compare": (
         '{"beforeEvidenceId":"ev_...","afterEvidenceId":"ev_..."} compare two saved evidence records '
@@ -29,6 +32,29 @@ SCHEMAS: dict[str, str] = {
 _ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
 _MAX_BASE64_BYTES = 2 * 1024 * 1024
 _MAX_REPORT_CHARS = 32 * 1024
+_MAX_RECEIPT_SUMMARY_CHARS = 4000
+_SENSITIVE_EVENT_KEYS = frozenset({
+    "undoToken",
+    "content",
+    "oldText",
+    "newText",
+    "beforeText",
+    "afterText",
+    "beforeContent",
+    "afterContent",
+    "before",
+    "after",
+    "patchText",
+    "snapshot",
+    "base64",
+    "beforeDiff",
+    "afterDiff",
+    "reversePatch",
+    "inversePatch",
+    "recoveryPlanSecret",
+})
+_NON_EXISTENCE_RUN_ERROR = "run_not_found_or_forbidden"
+_NON_EXISTENCE_RUN_SUMMARY = "运行记录不存在或不属于当前会话/工程。"
 
 # Canonical B1 visual evaluation states (strictly mutually exclusive).
 VISUAL_STATES: tuple[str, ...] = (
@@ -694,15 +720,429 @@ def save_screenshot_evidence(
     return record
 
 
-def _fail(error: str, summary: str | None = None) -> dict[str, Any]:
-    return {
+def _fail(
+    error: str,
+    summary: str | None = None,
+    *,
+    error_code: str | None = None,
+    status: str = "rejected",
+    data: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    out: dict[str, Any] = {
         "ok": False,
         "verified": False,
         "mutated": False,
-        "status": "rejected",
+        "status": status,
         "error": error,
         "summary": summary or error,
     }
+    if error_code:
+        out["errorCode"] = error_code
+    if data is not None:
+        out["data"] = data
+    return out
+
+
+def _scrub_secret_tokens(text: str, secret_tokens: set[str] | tuple[str, ...]) -> str:
+    cleaned = str(text or "")
+    for tok in secret_tokens:
+        if tok and tok in cleaned:
+            cleaned = cleaned.replace(tok, "")
+    return cleaned
+
+
+def _sanitize_event_payload(value: Any, secret_tokens: set[str] | None = None) -> Any:
+    """Recursively strip undo tokens and raw file bodies from public event payloads."""
+    tokens = secret_tokens if secret_tokens is not None else set()
+    if isinstance(value, dict):
+        tok = value.get("undoToken")
+        if isinstance(tok, str) and tok:
+            tokens.add(tok)
+        out: dict[str, Any] = {}
+        for k, v in value.items():
+            if k in _SENSITIVE_EVENT_KEYS:
+                continue
+            out[k] = _sanitize_event_payload(v, tokens)
+        if "undoToken" in value and "undoable" not in out:
+            out["undoable"] = bool(value.get("undoToken"))
+        return out
+    if isinstance(value, list):
+        return [_sanitize_event_payload(item, tokens) for item in value]
+    if isinstance(value, str) and tokens:
+        return _scrub_secret_tokens(value, tokens)
+    return value
+
+
+def _parse_json_dict(raw: Any) -> tuple[dict[str, Any] | None, str]:
+    """Decode a JSON object column strictly. Returns (dict_or_none, status).
+
+    Status is one of: 'ok', 'empty', 'corrupted'.
+    """
+    if raw is None:
+        return None, "empty"
+    if isinstance(raw, dict):
+        return raw, "ok"
+    if not isinstance(raw, str):
+        return None, "corrupted"
+    if not raw.strip():
+        return None, "empty"
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, ValueError):
+        return None, "corrupted"
+    if not isinstance(parsed, dict):
+        return None, "corrupted"
+    return parsed, "ok"
+
+
+def _parse_event_cursor(args: dict[str, Any]) -> tuple[str | None, int | None, str | None]:
+    """Parse cursor/afterSeq/beforeSeq/tail into (direction, seq_bound, error)."""
+    has_after = args.get("afterSeq") is not None
+    has_before = args.get("beforeSeq") is not None
+    has_cursor = args.get("cursor") is not None and str(args.get("cursor")).strip() != ""
+    if (has_after and has_before) or (has_cursor and (has_after or has_before)):
+        return None, None, "Specify at most one of cursor, afterSeq, or beforeSeq"
+
+    def _non_neg_int(val: Any, label: str, *, min_val: int = 0) -> tuple[int | None, str | None]:
+        if isinstance(val, bool):
+            return None, f"Invalid {label}"
+        try:
+            num = int(val)
+        except (TypeError, ValueError):
+            return None, f"Invalid {label}"
+        if num < min_val:
+            return None, f"Invalid {label}"
+        return num, None
+
+    if has_after:
+        num, err = _non_neg_int(args.get("afterSeq"), "afterSeq", min_val=0)
+        return ("forward", num, None) if not err else (None, None, err)
+    if has_before:
+        num, err = _non_neg_int(args.get("beforeSeq"), "beforeSeq", min_val=1)
+        return ("backward", num, None) if not err else (None, None, err)
+    if has_cursor:
+        raw_c = args.get("cursor")
+        if isinstance(raw_c, int) and not isinstance(raw_c, bool):
+            if raw_c < 0:
+                return None, None, "Invalid cursor"
+            return "forward", raw_c, None
+        s = str(raw_c).strip()
+        if s.startswith("after:"):
+            num, err = _non_neg_int(s[6:], "cursor", min_val=0)
+            return ("forward", num, None) if not err else (None, None, err)
+        if s.startswith("before:"):
+            num, err = _non_neg_int(s[7:], "cursor", min_val=1)
+            return ("backward", num, None) if not err else (None, None, err)
+        num, err = _non_neg_int(s, "cursor", min_val=0)
+        return ("forward", num, None) if not err else (None, None, err)
+    tail_arg = args.get("tail", True)
+    if isinstance(tail_arg, bool):
+        tail = tail_arg
+    else:
+        tail = str(tail_arg).strip().lower() not in ("false", "0", "no")
+    return ("tail" if tail else "forward", None if tail else 0, None)
+
+
+def _sqlite_row_value(row: Any, key: str, default: Any = None) -> Any:
+    if isinstance(row, dict):
+        return row.get(key, default)
+    try:
+        return row[key] if key in row.keys() else default
+    except Exception:
+        return default
+
+
+def _collect_undo_outcomes(conn: sqlite3.Connection, session_id: str, project_id: str) -> dict[str, dict[str, Any]]:
+    """Map referenced operationId -> most recent undo outcome/conflict diagnostics in the same scope."""
+    outcomes: dict[str, dict[str, Any]] = {}
+    rows = conn.execute(
+        "SELECT op.id, op.run, op.state, op.result, op.sequence, r.updated "
+        "FROM agent_operations op "
+        "JOIN agent_runs r ON r.run = op.run "
+        "WHERE r.session=? AND r.project=? AND op.tool='operation.undo' "
+        "ORDER BY r.updated DESC, op.sequence DESC, op.rowid DESC "
+        "LIMIT 100",
+        (session_id, project_id),
+    ).fetchall()
+    for row in rows:
+        res, status = _parse_json_dict(_sqlite_row_value(row, "result"))
+        if status != "ok" or not isinstance(res, dict):
+            continue
+        cd = res.get("conflictDiagnostics") if isinstance(res.get("conflictDiagnostics"), dict) else None
+        ref_op = str(
+            (cd.get("operationId") if cd else None)
+            or res.get("targetOperationId")
+            or res.get("sourceOperationId")
+            or res.get("operationId")
+            or ""
+        ).strip()
+        if not ref_op or ref_op == str(_sqlite_row_value(row, "id") or ""):
+            continue
+        if ref_op in outcomes:
+            continue
+        op_state = str(_sqlite_row_value(row, "state") or "")
+        info: dict[str, Any] = {"undoState": op_state, "undoRunId": str(_sqlite_row_value(row, "run") or "")}
+        if op_state == "verified":
+            info["alreadyUndone"] = True
+            info["directUndoAvailable"] = False
+            info["conflictReason"] = "already_undone"
+            info["recoveryEligible"] = False
+        elif cd is not None:
+            info["alreadyUndone"] = False
+            info["directUndoAvailable"] = (
+                bool(cd["directUndoAvailable"]) if isinstance(cd.get("directUndoAvailable"), bool) else False
+            )
+            reason = cd.get("reason") or cd.get("cannotRecoverReason") or "undo_conflict"
+            info["conflictReason"] = str(reason)[:80] if reason else None
+            if isinstance(cd.get("partialRecoveryEligible"), bool):
+                info["recoveryEligible"] = cd["partialRecoveryEligible"]
+            elif isinstance(cd.get("recoveryEligible"), bool):
+                info["recoveryEligible"] = cd["recoveryEligible"]
+            else:
+                info["recoveryEligible"] = None
+        elif op_state in ("rejected", "blocked", "failed"):
+            info["alreadyUndone"] = False
+            info["directUndoAvailable"] = False
+            reason = res.get("code") or res.get("errorCode") or res.get("status") or "undo_conflict"
+            info["conflictReason"] = str(reason)[:80] if reason else "undo_conflict"
+            info["recoveryEligible"] = None
+        else:
+            continue
+        outcomes[ref_op] = info
+    return outcomes
+
+
+def _build_receipt_summary(
+    *,
+    run_id: str,
+    run_state: str,
+    receipt_state: str,
+    outcome: str,
+    op_rows: list[Any],
+    undo_outcomes: dict[str, dict[str, Any]] | None = None,
+    max_chars: int = _MAX_RECEIPT_SUMMARY_CHARS,
+) -> dict[str, Any]:
+    """Build a strictly bounded, token-free, content-free public receipt summary."""
+    outcomes = undo_outcomes or {}
+    secret_tokens: set[str] = set()
+    parsed_ops: list[tuple[Any, dict[str, Any]]] = []
+    for row in op_rows:
+        res, status = _parse_json_dict(_sqlite_row_value(row, "result"))
+        res_dict = res if (status == "ok" and isinstance(res, dict)) else {}
+        tok = res_dict.get("undoToken")
+        if isinstance(tok, str) and tok:
+            secret_tokens.add(tok)
+        parsed_ops.append((row, res_dict))
+
+    ops_public: list[dict[str, Any]] = []
+    writes_count = 0
+    verified_writes_count = 0
+    undo_requested_count = 0
+    undoable_count = 0
+    currently_undoable_count = 0
+
+    for row, res in parsed_ops:
+        op_id = str(_sqlite_row_value(row, "id") or _sqlite_row_value(row, "operationId") or "")
+        tool = str(_sqlite_row_value(row, "tool") or "")
+        op_state = str(_sqlite_row_value(row, "state") or "")
+        has_token = bool(res.get("undoToken"))
+        is_undo_op = tool == "operation.undo"
+        if is_undo_op:
+            undo_requested_count += 1
+        if "mutated" in res and isinstance(res.get("mutated"), bool):
+            mutated = res["mutated"]
+        else:
+            mutated = bool((not is_undo_op) and op_state in ("verified", "partial", "undone"))
+        if not is_undo_op and mutated:
+            writes_count += 1
+            if op_state == "verified":
+                verified_writes_count += 1
+
+        later_undo = outcomes.get(op_id)
+        cd = res.get("conflictDiagnostics") if isinstance(res.get("conflictDiagnostics"), dict) else None
+        raw_undoable = bool(
+            has_token
+            and op_state in ("verified", "partial")
+            and not is_undo_op
+            and run_state != "undone"
+        )
+        undoable = raw_undoable
+        direct_undo_available = raw_undoable
+        conflict_reason: str | None = None
+        recovery_eligible: bool | None = False
+
+        if op_state == "undone" or run_state == "undone":
+            undoable = False
+            direct_undo_available = False
+            conflict_reason = "already_undone"
+            recovery_eligible = False
+        elif cd is not None:
+            direct_undo_available = (
+                bool(cd["directUndoAvailable"]) if isinstance(cd.get("directUndoAvailable"), bool) else False
+            )
+            reason = cd.get("reason") or cd.get("cannotRecoverReason")
+            conflict_reason = str(reason)[:80] if reason else None
+            if isinstance(cd.get("partialRecoveryEligible"), bool):
+                recovery_eligible = cd["partialRecoveryEligible"]
+            elif isinstance(cd.get("recoveryEligible"), bool):
+                recovery_eligible = cd["recoveryEligible"]
+            else:
+                recovery_eligible = None
+        elif later_undo is not None:
+            if later_undo.get("alreadyUndone"):
+                undoable = False
+                direct_undo_available = False
+                conflict_reason = "already_undone"
+                recovery_eligible = False
+            else:
+                direct_undo_available = bool(later_undo.get("directUndoAvailable", False))
+                conflict_reason = later_undo.get("conflictReason")
+                recovery_eligible = later_undo.get("recoveryEligible")
+        elif is_undo_op:
+            undoable = False
+            direct_undo_available = False
+            if op_state in ("rejected", "blocked", "failed"):
+                reason = res.get("code") or res.get("errorCode") or res.get("status")
+                conflict_reason = str(reason)[:80] if reason else None
+                recovery_eligible = None
+        elif not undoable:
+            recovery_eligible = False
+
+        if undoable:
+            undoable_count += 1
+        if direct_undo_available:
+            currently_undoable_count += 1
+
+        target_raw = str(res.get("target") or res.get("path") or "").strip()
+        target_clean = " ".join(_scrub_secret_tokens(target_raw, secret_tokens).split())[:160]
+        changed_raw = res.get("changedLines")
+        changed_clean: str | None = None
+        if isinstance(changed_raw, str) and changed_raw.strip():
+            changed_clean = " ".join(_scrub_secret_tokens(changed_raw, secret_tokens).split())[:120] or None
+        version_raw = res.get("version") or res.get("versionAfter")
+        version_after = str(version_raw)[:96] if isinstance(version_raw, str) and version_raw else None
+        if conflict_reason:
+            conflict_reason = _scrub_secret_tokens(conflict_reason, secret_tokens)[:80] or None
+
+        ops_public.append(
+            {
+                "operationId": op_id,
+                "tool": tool,
+                "target": target_clean,
+                "status": op_state,
+                "verified": op_state == "verified",
+                "mutated": mutated,
+                "versionAfter": version_after,
+                "changedLines": changed_clean,
+                "undoable": undoable,
+                "directUndoAvailable": direct_undo_available,
+                "conflictReason": conflict_reason,
+                "recoveryEligible": recovery_eligible,
+            }
+        )
+
+    summary: dict[str, Any] = {
+        "runId": run_id,
+        "state": run_state,
+        "receiptState": receipt_state,
+        "outcome": _scrub_secret_tokens(outcome, secret_tokens)[:64] if outcome else run_state,
+        "operationsCount": len(parsed_ops),
+        "writesCount": writes_count,
+        "verifiedWritesCount": verified_writes_count,
+        "undoRequestedCount": undo_requested_count,
+        "undoableCount": undoable_count,
+        "currentlyUndoableCount": currently_undoable_count,
+        "operations": ops_public,
+    }
+
+    def _encoded_len() -> int:
+        return len(json.dumps(summary, ensure_ascii=False))
+
+    if _encoded_len() > max_chars:
+        for item in ops_public:
+            if item.get("changedLines"):
+                item["changedLines"] = item["changedLines"][:48]
+            if item.get("target"):
+                item["target"] = item["target"][:80]
+    omitted = 0
+    while ops_public and _encoded_len() > max_chars:
+        ops_public.pop()
+        omitted += 1
+        summary["operationsTruncated"] = True
+        summary["operationsOmittedCount"] = omitted
+    return summary
+
+
+def _query_scoped_run_row(
+    conn: sqlite3.Connection,
+    session_id: str,
+    project_id: str,
+    run_id: str,
+) -> dict[str, Any] | None:
+    row = conn.execute(
+        "SELECT rowid, run, session, project, state, updated, response "
+        "FROM agent_runs WHERE run=? AND session=? AND project=? LIMIT 1",
+        (run_id, session_id, project_id),
+    ).fetchone()
+    return dict(row) if row else None
+
+
+def _query_last_finished_run(
+    conn: sqlite3.Connection,
+    session_id: str,
+    project_id: str,
+) -> dict[str, Any] | None:
+    row = conn.execute(
+        "SELECT rowid, run, session, project, state, updated, response "
+        "FROM agent_runs "
+        "WHERE session=? AND project=? AND state!='running' "
+        "ORDER BY updated DESC, rowid DESC LIMIT 1",
+        (session_id, project_id),
+    ).fetchone()
+    if not row:
+        return None
+    rid = str(row["run"] or "")
+    writes_row = conn.execute(
+        "SELECT COUNT(*) FROM agent_operations "
+        "WHERE run=? AND tool!='operation.undo' AND state IN ('verified','partial','undone')",
+        (rid,),
+    ).fetchone()
+    writes_count = int(writes_row[0]) if writes_row else 0
+    return {
+        "runId": rid,
+        "state": str(row["state"] or ""),
+        "finishedAt": row["updated"],
+        "writesCount": writes_count,
+    }
+
+
+def _query_current_running_run_id(
+    conn: sqlite3.Connection,
+    session_id: str,
+    project_id: str,
+    ctx_run_id: str,
+) -> str | None:
+    if ctx_run_id and _ID_RE.fullmatch(ctx_run_id):
+        row = conn.execute(
+            "SELECT run FROM agent_runs WHERE run=? AND session=? AND project=? AND state='running' LIMIT 1",
+            (ctx_run_id, session_id, project_id),
+        ).fetchone()
+        if row:
+            return str(row["run"])
+    row = conn.execute(
+        "SELECT run FROM agent_runs WHERE session=? AND project=? AND state='running' "
+        "ORDER BY updated DESC, rowid DESC LIMIT 1",
+        (session_id, project_id),
+    ).fetchone()
+    return str(row["run"]) if row else None
+
+
+def _real_sqlite_conn(journal: Any):
+    """Return a context manager yielding a real sqlite3.Connection, or None for duck-typed test doubles."""
+    connect_fn = getattr(journal, "connect", None)
+    if not callable(connect_fn):
+        return None
+    return connect_fn()
 
 
 def _load_records(ev_dir: Path, project_id: str, session_id: str, limit: int) -> list[dict[str, Any]]:
@@ -1304,7 +1744,21 @@ async def invoke(agent: Any, name: str, args: dict[str, Any], ctx: dict[str, Any
             current_scene_identity_key=args.get("currentSceneIdentityKey"),
         )
 
-    allowed_keys = {"evidenceId", "runId", "kind", "limit", "includeBase64", "attachImage", "visual", "mode", "rebind"}
+    allowed_keys = {
+        "evidenceId",
+        "runId",
+        "kind",
+        "limit",
+        "includeBase64",
+        "attachImage",
+        "visual",
+        "mode",
+        "rebind",
+        "cursor",
+        "afterSeq",
+        "beforeSeq",
+        "tail",
+    }
     if not set(args) <= allowed_keys:
         return _fail(f"Unsupported arguments: {sorted(set(args) - allowed_keys)}")
 
@@ -1466,51 +1920,322 @@ async def invoke(agent: Any, name: str, args: dict[str, Any], ctx: dict[str, Any
         journal = getattr(agent, "journal", None)
         if journal is None:
             return _fail("Journal unavailable for evidence lookup")
-        target_rid = run_id or str(ctx.get("runId") or "")
+        ctx_run_id = str(ctx.get("runId") or "").strip()
+
+        direction: str | None = None
+        seq_bound: int | None = None
+        if kind == "events":
+            direction, seq_bound, cur_err = _parse_event_cursor(args)
+            if cur_err:
+                return _fail(cur_err)
+
+        conn_cm = _real_sqlite_conn(journal)
+        if conn_cm is not None:
+            with conn_cm as conn:
+                if isinstance(conn, sqlite3.Connection):
+                    if run_id:
+                        target_kind = "explicit"
+                        target_rid = run_id
+                    elif ctx_run_id:
+                        target_kind = "current"
+                        target_rid = ctx_run_id
+                    else:
+                        target_kind = "last_completed"
+                        last_info = _query_last_finished_run(conn, session_id, project_id)
+                        target_rid = str(last_info["runId"]) if last_info else ""
+
+                    if not target_rid or not _ID_RE.fullmatch(target_rid):
+                        return _fail(
+                            _NON_EXISTENCE_RUN_ERROR,
+                            _NON_EXISTENCE_RUN_SUMMARY,
+                            error_code=_NON_EXISTENCE_RUN_ERROR,
+                            data={"receiptState": "not_found", "runId": target_rid or None},
+                        )
+
+                    run_row = _query_scoped_run_row(conn, session_id, project_id, target_rid)
+                    if not run_row:
+                        return _fail(
+                            _NON_EXISTENCE_RUN_ERROR,
+                            _NON_EXISTENCE_RUN_SUMMARY,
+                            error_code=_NON_EXISTENCE_RUN_ERROR,
+                            data={"receiptState": "not_found_or_forbidden", "runId": target_rid},
+                        )
+
+                    run_state = str(run_row.get("state") or "")
+                    if target_kind == "current" and run_state == "running":
+                        target_kind = "current_in_progress"
+
+                    if kind == "events":
+                        total_row = conn.execute(
+                            "SELECT COUNT(*) FROM agent_events WHERE run=?",
+                            (target_rid,),
+                        ).fetchone()
+                        total_events = int(total_row[0]) if total_row else 0
+                        fetch_cap = limit + 1
+                        if direction == "tail":
+                            raw_rows = conn.execute(
+                                "SELECT seq, at, kind, data FROM agent_events "
+                                "WHERE run=? ORDER BY seq DESC LIMIT ?",
+                                (target_rid, fetch_cap),
+                            ).fetchall()
+                            has_more_dir = len(raw_rows) > limit
+                            page_rows = list(reversed(raw_rows[:limit]))
+                        elif direction == "backward":
+                            raw_rows = conn.execute(
+                                "SELECT seq, at, kind, data FROM agent_events "
+                                "WHERE run=? AND seq<? ORDER BY seq DESC LIMIT ?",
+                                (target_rid, seq_bound, fetch_cap),
+                            ).fetchall()
+                            has_more_dir = len(raw_rows) > limit
+                            page_rows = list(reversed(raw_rows[:limit]))
+                        else:
+                            bound = seq_bound if seq_bound is not None else 0
+                            raw_rows = conn.execute(
+                                "SELECT seq, at, kind, data FROM agent_events "
+                                "WHERE run=? AND seq>? ORDER BY seq ASC LIMIT ?",
+                                (target_rid, bound, fetch_cap),
+                            ).fetchall()
+                            has_more_dir = len(raw_rows) > limit
+                            page_rows = list(raw_rows[:limit])
+
+                        page_start_seq = int(page_rows[0]["seq"]) if page_rows else None
+                        page_end_seq = int(page_rows[-1]["seq"]) if page_rows else None
+                        has_older = bool(
+                            page_start_seq is not None
+                            and conn.execute(
+                                "SELECT 1 FROM agent_events WHERE run=? AND seq<? LIMIT 1",
+                                (target_rid, page_start_seq),
+                            ).fetchone()
+                        )
+                        has_newer = bool(
+                            page_end_seq is not None
+                            and conn.execute(
+                                "SELECT 1 FROM agent_events WHERE run=? AND seq>? LIMIT 1",
+                                (target_rid, page_end_seq),
+                            ).fetchone()
+                        )
+                        prev_cursor = f"before:{page_start_seq}" if (has_older and page_start_seq is not None) else None
+                        next_cursor = f"after:{page_end_seq}" if (has_newer and page_end_seq is not None) else None
+                        truncated = total_events > len(page_rows)
+                        events_out: list[dict[str, Any]] = []
+                        for r in page_rows:
+                            raw_data = r["data"]
+                            ev_data, ev_status = _parse_json_dict(raw_data)
+                            if ev_status == "ok":
+                                safe_data: Any = _sanitize_event_payload(ev_data)
+                            elif ev_status == "empty":
+                                safe_data = {}
+                            else:
+                                try:
+                                    parsed_any = json.loads(raw_data)
+                                    safe_data = _sanitize_event_payload(parsed_any)
+                                except Exception:
+                                    safe_data = {"_corrupted": True}
+                            events_out.append(
+                                {
+                                    "seq": int(r["seq"]),
+                                    "at": r["at"],
+                                    "kind": r["kind"],
+                                    "data": safe_data,
+                                }
+                            )
+                        return {
+                            "ok": True,
+                            "verified": True,
+                            "mutated": False,
+                            "data": {
+                                "runId": target_rid,
+                                "state": run_state,
+                                "targetKind": target_kind,
+                                "direction": direction,
+                                "events": events_out,
+                                "returnedCount": len(events_out),
+                                "totalEvents": total_events,
+                                "pageStartSeq": page_start_seq,
+                                "pageEndSeq": page_end_seq,
+                                "hasMore": has_more_dir,
+                                "hasOlder": has_older,
+                                "hasNewer": has_newer,
+                                "truncated": truncated,
+                                "prevCursor": prev_cursor,
+                                "nextCursor": next_cursor,
+                            },
+                            "summary": f"已读取运行 {target_rid} 的 {len(events_out)}/{total_events} 条事件",
+                        }
+
+                    # kind == "receipt" (or explicit runId without kind)
+                    op_rows = conn.execute(
+                        "SELECT id, run, tool, state, result, sequence "
+                        "FROM agent_operations WHERE run=? ORDER BY sequence DESC, rowid DESC",
+                        (target_rid,),
+                    ).fetchall()
+                    undo_outcomes = _collect_undo_outcomes(conn, session_id, project_id)
+                    resp_obj, resp_status = _parse_json_dict(run_row.get("response"))
+                    outcome_raw = ""
+                    if isinstance(resp_obj, dict):
+                        outcome_raw = str(
+                            resp_obj.get("conversationStatus")
+                            or resp_obj.get("status")
+                            or run_state
+                            or ""
+                        )
+                    else:
+                        outcome_raw = run_state
+
+                    has_op_receipt = isinstance(resp_obj, dict) and bool(resp_obj.get("operationReceipt"))
+                    has_workflow = isinstance(resp_obj, dict) and bool(resp_obj.get("workflow"))
+                    has_meaningful_resp = isinstance(resp_obj, dict) and bool(
+                        has_op_receipt
+                        or has_workflow
+                        or resp_obj.get("status")
+                        or resp_obj.get("conversationStatus")
+                        or resp_obj.get("reply")
+                        or resp_obj.get("error")
+                        or resp_obj.get("ok") is not None
+                    )
+
+                    if run_state == "running":
+                        receipt_state = "in_progress"
+                        verified = False
+                        ok = True
+                        status_label = "in_progress"
+                        summary_text = f"运行 {target_rid} 尚未结束，暂无终态回执。"
+                    elif resp_status == "corrupted":
+                        receipt_state = "corrupted"
+                        verified = False
+                        ok = False
+                        status_label = "corrupted"
+                        summary_text = f"运行 {target_rid} 的回执 JSON 损坏，无法核验。"
+                    elif resp_status == "empty" or (resp_status == "ok" and not has_meaningful_resp and not op_rows):
+                        receipt_state = "not_found"
+                        verified = False
+                        ok = True
+                        status_label = "not_found"
+                        summary_text = f"运行 {target_rid} 缺少可用的终态回执数据。"
+                    elif not op_rows and run_state == "completed":
+                        receipt_state = "completed_read_only"
+                        verified = True
+                        ok = True
+                        status_label = "completed_read_only"
+                        summary_text = f"已读取只读运行 {target_rid} 的终态回执（0 次写入）。"
+                    else:
+                        receipt_state = "verified"
+                        verified = True
+                        ok = True
+                        status_label = run_state or "verified"
+                        summary_text = f"已读取运行 {target_rid} 的公开操作回执。"
+
+                    receipt_summary = _build_receipt_summary(
+                        run_id=target_rid,
+                        run_state=run_state,
+                        receipt_state=receipt_state,
+                        outcome=outcome_raw,
+                        op_rows=op_rows,
+                        undo_outcomes=undo_outcomes,
+                    )
+                    data_payload: dict[str, Any] = {
+                        "runId": target_rid,
+                        "state": run_state,
+                        "targetKind": target_kind,
+                        "receiptState": receipt_state,
+                        "outcome": receipt_summary["outcome"],
+                        "responseDecoded": resp_status == "ok",
+                        "hasOperationReceipt": has_op_receipt,
+                        "hasWorkflow": has_workflow,
+                        "writesCount": receipt_summary["writesCount"],
+                        "operationsCount": receipt_summary["operationsCount"],
+                        "verifiedWritesCount": receipt_summary["verifiedWritesCount"],
+                        "undoRequestedCount": receipt_summary["undoRequestedCount"],
+                        "undoableCount": receipt_summary["undoableCount"],
+                        "currentlyUndoableCount": receipt_summary["currentlyUndoableCount"],
+                        "receiptSummary": receipt_summary,
+                    }
+                    if not ok:
+                        return _fail(
+                            "receipt_corrupted",
+                            summary_text,
+                            error_code="receipt_corrupted",
+                            status=status_label,
+                            data=data_payload,
+                        )
+                    return {
+                        "ok": True,
+                        "verified": verified,
+                        "mutated": False,
+                        "status": status_label,
+                        "data": data_payload,
+                        "summary": summary_text,
+                    }
+
+        # Fallback path for duck-typed non-SQLite test doubles.
+        target_rid = run_id or ctx_run_id
         if not target_rid:
             last = journal.last(session_id, project_id)
             if last:
-                target_rid = str(last.get("id") or "")
+                target_rid = str(last.get("run") or last.get("id") or "")
         if not target_rid or not _ID_RE.fullmatch(target_rid):
-            return _fail("Run not found")
-        run_rec = journal.lookup(session_id, project_id, target_rid)
+            return _fail(_NON_EXISTENCE_RUN_ERROR, _NON_EXISTENCE_RUN_SUMMARY, error_code=_NON_EXISTENCE_RUN_ERROR)
+        try:
+            run_rec = journal.lookup(session_id, project_id, target_rid)
+        except ValueError:
+            return _fail(_NON_EXISTENCE_RUN_ERROR, _NON_EXISTENCE_RUN_SUMMARY, error_code=_NON_EXISTENCE_RUN_ERROR)
         if not run_rec:
-            return _fail(f"Run not found in current session/project: {target_rid}")
-        result_obj: dict[str, Any] = {}
-        if isinstance(run_rec.get("result"), str) and run_rec["result"]:
-            try:
-                result_obj = json.loads(run_rec["result"])
-            except Exception:
-                result_obj = {}
-        elif isinstance(run_rec.get("result"), dict):
-            result_obj = run_rec["result"]
-
+            return _fail(_NON_EXISTENCE_RUN_ERROR, _NON_EXISTENCE_RUN_SUMMARY, error_code=_NON_EXISTENCE_RUN_ERROR)
+        run_state = str(run_rec.get("state") or "")
+        raw_resp = run_rec["response"] if "response" in run_rec else run_rec.get("result")
+        resp_obj, resp_status = _parse_json_dict(raw_resp)
         if kind == "events":
             evs = journal.events(target_rid) or []
+            page = evs[-limit:] if direction == "tail" else evs[:limit]
+            safe_page = [_sanitize_event_payload(ev) for ev in page]
             return {
                 "ok": True,
                 "verified": True,
                 "mutated": False,
                 "data": {
                     "runId": target_rid,
-                    "state": run_rec.get("state"),
-                    "events": evs[-limit:],
+                    "state": run_state,
+                    "events": safe_page,
+                    "returnedCount": len(safe_page),
                     "totalEvents": len(evs),
+                    "hasMore": len(evs) > len(safe_page),
+                    "truncated": len(evs) > len(safe_page),
                 },
-                "summary": f"已读取运行 {target_rid} 的 {min(len(evs), limit)} 条事件",
+                "summary": f"已读取运行 {target_rid} 的 {len(safe_page)} 条事件",
             }
-
         writes = journal.writes(target_rid) or []
+        if run_state == "running":
+            receipt_state, verified = "in_progress", False
+        elif resp_status == "corrupted":
+            receipt_state, verified = "corrupted", False
+        elif resp_status == "empty" and not writes:
+            receipt_state, verified = "not_found", False
+        elif not writes and run_state == "completed":
+            receipt_state, verified = "completed_read_only", True
+        else:
+            receipt_state, verified = "verified", True
+        receipt_summary = _build_receipt_summary(
+            run_id=target_rid,
+            run_state=run_state,
+            receipt_state=receipt_state,
+            outcome=str((resp_obj or {}).get("status") or run_state),
+            op_rows=writes,
+        )
         return {
-            "ok": True,
-            "verified": True,
+            "ok": receipt_state != "corrupted",
+            "verified": verified,
             "mutated": False,
+            "status": receipt_state,
             "data": {
                 "runId": target_rid,
-                "state": run_rec.get("state"),
-                "operationReceipt": result_obj.get("operationReceipt"),
-                "workflow": result_obj.get("workflow"),
-                "writesCount": len(writes),
+                "state": run_state,
+                "receiptState": receipt_state,
+                "writesCount": receipt_summary["writesCount"],
+                "operationsCount": receipt_summary["operationsCount"],
+                "verifiedWritesCount": receipt_summary["verifiedWritesCount"],
+                "undoRequestedCount": receipt_summary["undoRequestedCount"],
+                "currentlyUndoableCount": receipt_summary["currentlyUndoableCount"],
+                "receiptSummary": receipt_summary,
             },
             "summary": f"已读取运行 {target_rid} 的操作回执",
         }
@@ -1518,14 +2243,37 @@ async def invoke(agent: Any, name: str, args: dict[str, Any], ctx: dict[str, Any
     # Default: list available evidence in current project/session
     items = _load_records(ev_dir, project_id, session_id, limit)
     last_run_summary: dict[str, Any] | None = None
+    current_run_id: str | None = None
     journal = getattr(agent, "journal", None)
     if journal is not None:
-        try:
-            last = journal.last(session_id, project_id)
-            if last:
-                last_run_summary = {"runId": last.get("id"), "state": last.get("state")}
-        except Exception:
-            last_run_summary = None
+        conn_cm = _real_sqlite_conn(journal)
+        if conn_cm is not None:
+            with conn_cm as conn:
+                if isinstance(conn, sqlite3.Connection):
+                    last_run_summary = _query_last_finished_run(conn, session_id, project_id)
+                    current_run_id = _query_current_running_run_id(
+                        conn, session_id, project_id, str(ctx.get("runId") or "").strip()
+                    )
+                else:
+                    try:
+                        last = journal.last(session_id, project_id)
+                        if last:
+                            last_run_summary = {
+                                "runId": last.get("run") or last.get("id"),
+                                "state": last.get("state"),
+                            }
+                    except Exception:
+                        last_run_summary = None
+        else:
+            try:
+                last = journal.last(session_id, project_id)
+                if last:
+                    last_run_summary = {
+                        "runId": last.get("run") or last.get("id"),
+                        "state": last.get("state"),
+                    }
+            except Exception:
+                last_run_summary = None
     return {
         "ok": True,
         "verified": True,
@@ -1534,6 +2282,7 @@ async def invoke(agent: Any, name: str, args: dict[str, Any], ctx: dict[str, Any
             "evidence": items,
             "count": len(items),
             "lastRun": last_run_summary,
+            "currentRunId": current_run_id,
         },
         "summary": f"已列出 {len(items)} 条可用证据",
     }

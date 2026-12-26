@@ -1,10 +1,74 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime, timezone
 import hashlib
 import json
 import re
 import uuid
+
+
+VALID_GOAL_EFFECTS: frozenset[str] = frozenset(
+    {
+        "create",
+        "modify",
+        "patch",
+        "edit",
+        "update",
+        "write",
+        "delete",
+        "remove",
+        "undo",
+        "run",
+        "play",
+        "trigger",
+        "build",
+        "export",
+        "verify",
+        "check",
+        "read",
+    }
+)
+VALID_GOAL_STATUSES: frozenset[str] = frozenset(
+    {"pending", "completed", "superseded", "cancelled", "blocked"}
+)
+INACTIVE_GOAL_STATUSES: frozenset[str] = frozenset({"superseded", "cancelled"})
+GOAL_REVISION_ACTIONS: frozenset[str] = frozenset({"replace", "keep", "cancel", "add"})
+
+_GOAL_PROSE_PUNCT_RE = re.compile(r"[\r\n。，；！？、;!?]")
+_GOAL_HANDLE_DELIM_RE = re.compile(r"[/\\.:_#@\[\]=\-+]")
+_GOAL_FILE_EXT_RE = re.compile(r"\.[A-Za-z0-9]{1,10}$")
+_ALLOWED_GOAL_FIELDS: frozenset[str] = frozenset(
+    {
+        "id",
+        "goalId",
+        "target",
+        "effect",
+        "label",
+        "description",
+        "status",
+        "supersededBy",
+        "revisedAt",
+        "versionId",
+        "expectedVersion",
+        "requiresEngine",
+    }
+)
+_OPTIONAL_GOAL_META_FIELDS: tuple[str, ...] = (
+    "label",
+    "description",
+    "status",
+    "supersededBy",
+    "revisedAt",
+    "versionId",
+    "expectedVersion",
+    "requiresEngine",
+    "requiresEnginePlayback",
+    "enginePlayback",
+    "mode",
+    "cancelReason",
+    "replaces",
+)
 
 
 def uid(prefix):
@@ -274,6 +338,409 @@ def effect_matches(goal_effect: str, op_effect: str) -> bool:
     return False
 
 
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _looks_like_unbound_prose_target(raw_target: str) -> bool:
+    """Structural check separating natural-language prose from concrete paths/handles (no keyword routing)."""
+    s = str(raw_target or "").strip()
+    if not s:
+        return False
+    if _GOAL_PROSE_PUNCT_RE.search(s):
+        return True
+    if s.startswith(("#", ".", "[")):
+        return len(s.split()) > 3
+    tokens = s.split()
+    if len(tokens) > 1:
+        has_path_sep = ("/" in s) or ("\\" in s)
+        if has_path_sep and _GOAL_FILE_EXT_RE.search(s) and len(tokens) <= 3:
+            return False
+        return True
+    has_non_ascii = any(ord(ch) > 127 for ch in s)
+    if has_non_ascii and not _GOAL_HANDLE_DELIM_RE.search(s) and len(s) >= 7:
+        return True
+    return False
+
+
+def normalize_goal(
+    goal: dict,
+    *,
+    default_id: str = "",
+    default_status: str = "pending",
+) -> dict:
+    """Normalize a goal record, decoupling user-facing label/description from verifiable binding fields."""
+    if not isinstance(goal, dict):
+        raise ValueError("goal 必须为对象。")
+    gid = str(goal.get("goalId") or goal.get("id") or default_id or "").strip()
+    raw_target = str(goal.get("target") or "").strip()
+    target = normalize_target(raw_target) if raw_target else ""
+    effect = str(goal.get("effect") or "").strip().lower()
+    raw_status = str(goal.get("status") or default_status or "pending").strip().lower()
+    label = str(goal.get("label") or "").strip()
+    description = str(goal.get("description") or "").strip()
+    superseded_by = str(goal.get("supersededBy") or "").strip()
+    revised_at = str(goal.get("revisedAt") or "").strip()
+    out: dict = {
+        "id": gid,
+        "goalId": gid,
+        "label": label,
+        "description": description,
+        "target": target,
+        "effect": effect,
+        "status": raw_status,
+        "supersededBy": superseded_by,
+        "revisedAt": revised_at,
+    }
+    for key in (
+        "versionId",
+        "expectedVersion",
+        "requiresEngine",
+        "requiresEnginePlayback",
+        "enginePlayback",
+        "mode",
+        "cancelReason",
+        "replaces",
+    ):
+        if key in goal and goal.get(key) is not None and goal.get(key) != "":
+            out[key] = goal[key]
+    return out
+
+
+def validate_goal_binding(goal: dict | None) -> dict:
+    """Validate that a goal cleanly separates natural-language intent from verifiable target/effect bindings.
+
+    Returns {"valid": bool, "code": str, "field": str, "reason": str, "hint": str, "normalized": dict | None}.
+    Never silently coerces an illegal effect or prose target into a valid binding.
+    """
+    if not isinstance(goal, dict):
+        return {
+            "valid": False,
+            "code": "invalid_goal",
+            "field": "goal",
+            "reason": "目标条目必须为对象。",
+            "hint": "请提供包含 id/goalId、target、effect（以及可选 label/description）的目标对象。",
+            "normalized": None,
+        }
+
+    gid = str(goal.get("goalId") or goal.get("id") or "").strip()
+    if not gid or len(gid) > 128:
+        return {
+            "valid": False,
+            "code": "missing_id",
+            "field": "id",
+            "reason": "目标缺少有效的 id / goalId。",
+            "hint": "请为每个目标指定简短且唯一的 id/goalId（如 g_speed、g_title）。",
+            "normalized": None,
+        }
+
+    raw_status = goal.get("status")
+    status = "pending" if raw_status is None or str(raw_status).strip() == "" else str(raw_status).strip().lower()
+    if status not in VALID_GOAL_STATUSES:
+        return {
+            "valid": False,
+            "code": "invalid_status",
+            "field": "status",
+            "reason": f"非法目标状态：{raw_status!r}。",
+            "hint": f"合法 status 集合为：{', '.join(sorted(VALID_GOAL_STATUSES))}。",
+            "normalized": None,
+        }
+
+    raw_effect = str(goal.get("effect") or "").strip().lower()
+    if not raw_effect or raw_effect not in VALID_GOAL_EFFECTS:
+        return {
+            "valid": False,
+            "code": "invalid_effect",
+            "field": "effect",
+            "reason": f"非法或缺失的 effect：{raw_effect or '(空)'}。",
+            "hint": f"请使用合法 effect：{', '.join(sorted(VALID_GOAL_EFFECTS))}。",
+            "normalized": None,
+        }
+
+    raw_target = str(goal.get("target") or "").strip()
+    label = str(goal.get("label") or "").strip()
+    description = str(goal.get("description") or "").strip()
+    if status not in INACTIVE_GOAL_STATUSES:
+        if not raw_target:
+            if label or description:
+                return {
+                    "valid": False,
+                    "code": "unbound_target",
+                    "field": "target",
+                    "reason": f"目标 {gid} 仅提供了自然语言描述，尚未绑定具体 target。",
+                    "hint": "请先使用只读工具（如 project.list/project.search/project.read）探索工程，确认具体文件路径或对象句柄后再绑定 target。",
+                    "normalized": None,
+                }
+            return {
+                "valid": False,
+                "code": "missing_target",
+                "field": "target",
+                "reason": f"目标 {gid} 缺少具体 target。",
+                "hint": "请先探索工程后将具体文件路径、选择器或对象句柄填入 target；自然语言意图请放在 label/description。",
+                "normalized": None,
+            }
+        if len(raw_target) > 512:
+            return {
+                "valid": False,
+                "code": "target_too_long",
+                "field": "target",
+                "reason": f"目标 {gid} 的 target 过长（{len(raw_target)} 字符）。",
+                "hint": "target 应为标准化文件路径或对象句柄，长句描述请放入 label/description。",
+                "normalized": None,
+            }
+        if _looks_like_unbound_prose_target(raw_target):
+            return {
+                "valid": False,
+                "code": "prose_in_target",
+                "field": "target",
+                "reason": f"目标 {gid} 的 target 疑似未绑定的自然语言描述：{raw_target[:80]!r}。",
+                "hint": "请将自然语言意图放入 label/description，先用只读工具探索工程，再将具体文件路径（如 src/game.js）、选择器（如 #score）或对象句柄填入 target。",
+                "normalized": None,
+            }
+
+    return {
+        "valid": True,
+        "code": "ok",
+        "field": "",
+        "reason": "",
+        "hint": "",
+        "normalized": normalize_goal(goal, default_id=gid, default_status=status),
+    }
+
+
+def revise_goals(
+    existing_goals: list[dict] | None,
+    updates: list[dict] | None,
+    *,
+    now_iso: str | None = None,
+) -> dict:
+    """Explicitly revise goals while preserving full audit history.
+
+    Supported actions per update item:
+      - "replace": {"action": "replace", "goalId": "<old_id>", "newGoal": {...}}
+        Marks old goal status="superseded", supersededBy=<new_id>, revisedAt=<ts>,
+        and appends the validated new goal. Rejects without superseding if newGoal is invalid.
+      - "cancel": {"action": "cancel", "goalId": "<old_id>", "reason"?: "..."}
+        Marks old goal status="cancelled", revisedAt=<ts>, preserving history.
+      - "keep": {"action": "keep", "goalId": "<old_id>"}
+        Explicitly keeps an active existing goal unchanged.
+      - "add": {"action": "add", "goal": {...}}
+        Validates and appends a new goal without touching existing goals.
+
+    Never automatically clears or guesses which old goals to supersede.
+    """
+    ts = str(now_iso).strip() if now_iso else _utc_now_iso()
+    goals: list[dict] = []
+    index_by_id: dict[str, int] = {}
+    for idx, raw_g in enumerate(existing_goals or ()):
+        if not isinstance(raw_g, dict):
+            continue
+        gid = str(raw_g.get("goalId") or raw_g.get("id") or f"g{idx + 1}").strip()
+        item = normalize_goal(raw_g, default_id=gid, default_status=str(raw_g.get("status") or "pending"))
+        goals.append(item)
+        if gid and gid not in index_by_id:
+            index_by_id[gid] = len(goals) - 1
+
+    superseded_ids: list[str] = []
+    cancelled_ids: list[str] = []
+    kept_ids: list[str] = []
+    added_ids: list[str] = []
+    errors: list[dict] = []
+
+    for u_idx, upd in enumerate(updates or ()):
+        if not isinstance(upd, dict):
+            errors.append(
+                {
+                    "index": u_idx,
+                    "action": "",
+                    "goalId": "",
+                    "code": "invalid_update",
+                    "reason": "修订项必须为对象。",
+                    "hint": "请提供包含 action（replace|keep|cancel|add）的对象。",
+                }
+            )
+            continue
+        action = str(upd.get("action") or "").strip().lower()
+        if action not in GOAL_REVISION_ACTIONS:
+            errors.append(
+                {
+                    "index": u_idx,
+                    "action": action,
+                    "goalId": str(upd.get("goalId") or upd.get("id") or "").strip(),
+                    "code": "invalid_action",
+                    "reason": f"不支持的修订动作：{action!r}。",
+                    "hint": f"合法 action 为：{', '.join(sorted(GOAL_REVISION_ACTIONS))}。",
+                }
+            )
+            continue
+
+        if action == "add":
+            raw_new = upd.get("goal") if isinstance(upd.get("goal"), dict) else {
+                k: v for k, v in upd.items() if k != "action"
+            }
+            check = validate_goal_binding(raw_new)
+            if not check["valid"]:
+                errors.append(
+                    {
+                        "index": u_idx,
+                        "action": action,
+                        "goalId": str(raw_new.get("goalId") or raw_new.get("id") or "").strip(),
+                        "code": check["code"],
+                        "field": check["field"],
+                        "reason": check["reason"],
+                        "hint": check["hint"],
+                    }
+                )
+                continue
+            new_g = dict(check["normalized"])
+            new_gid = new_g["goalId"]
+            if new_gid in index_by_id and goals[index_by_id[new_gid]].get("status") not in INACTIVE_GOAL_STATUSES:
+                errors.append(
+                    {
+                        "index": u_idx,
+                        "action": action,
+                        "goalId": new_gid,
+                        "code": "duplicate_goal_id",
+                        "reason": f"活跃目标 {new_gid} 已存在，不能静默覆盖。",
+                        "hint": "如需替换请使用 action='replace'，或为新目标分配唯一 goalId。",
+                    }
+                )
+                continue
+            if not new_g.get("revisedAt"):
+                new_g["revisedAt"] = ts
+            goals.append(new_g)
+            index_by_id[new_gid] = len(goals) - 1
+            added_ids.append(new_gid)
+            continue
+
+        old_gid = str(upd.get("goalId") or upd.get("oldGoalId") or upd.get("replaces") or upd.get("id") or "").strip()
+        if not old_gid or old_gid not in index_by_id:
+            errors.append(
+                {
+                    "index": u_idx,
+                    "action": action,
+                    "goalId": old_gid,
+                    "code": "goal_not_found",
+                    "reason": f"未找到待修订的目标：{old_gid or '(空)'}。",
+                    "hint": "请先读取当前任务目标列表，使用准确的 goalId。",
+                }
+            )
+            continue
+
+        old_pos = index_by_id[old_gid]
+        old_g = goals[old_pos]
+        if old_g.get("status") in INACTIVE_GOAL_STATUSES:
+            errors.append(
+                {
+                    "index": u_idx,
+                    "action": action,
+                    "goalId": old_gid,
+                    "code": "goal_already_inactive",
+                    "reason": f"目标 {old_gid} 已处于历史状态（{old_g.get('status')}），不能再次修订或复活。",
+                    "hint": "如需新目标请使用 action='add' 创建独立目标。",
+                }
+            )
+            continue
+
+        if action == "keep":
+            if old_gid not in kept_ids:
+                kept_ids.append(old_gid)
+            continue
+
+        if action == "cancel":
+            updated_old = dict(old_g)
+            updated_old["status"] = "cancelled"
+            updated_old["revisedAt"] = ts
+            cancel_reason = str(upd.get("reason") or upd.get("cancelReason") or "").strip()
+            if cancel_reason:
+                updated_old["cancelReason"] = cancel_reason
+            goals[old_pos] = updated_old
+            cancelled_ids.append(old_gid)
+            continue
+
+        # action == "replace"
+        if isinstance(upd.get("newGoal"), dict):
+            raw_new = dict(upd["newGoal"])
+        elif isinstance(upd.get("replacement"), dict):
+            raw_new = dict(upd["replacement"])
+        elif isinstance(upd.get("goal"), dict):
+            raw_new = dict(upd["goal"])
+        else:
+            raw_new = {
+                k: v
+                for k, v in upd.items()
+                if k not in ("action", "goalId", "oldGoalId", "replaces", "id")
+            }
+            if upd.get("newGoalId"):
+                raw_new["goalId"] = upd["newGoalId"]
+        # Prevent silently replacing with the same ID as the superseded goal.
+        cand_new_id = str(raw_new.get("goalId") or raw_new.get("id") or "").strip()
+        if not cand_new_id or cand_new_id == old_gid:
+            errors.append(
+                {
+                    "index": u_idx,
+                    "action": action,
+                    "goalId": old_gid,
+                    "code": "invalid_replacement_id",
+                    "reason": f"replace 必须为新目标提供不同于旧目标 {old_gid} 的唯一 goalId。",
+                    "hint": "请为 newGoal 指定新的 goalId（如 g_speed_restore），以便完整保留旧目标历史与 supersededBy 关系。",
+                }
+            )
+            continue
+        check = validate_goal_binding(raw_new)
+        if not check["valid"]:
+            errors.append(
+                {
+                    "index": u_idx,
+                    "action": action,
+                    "goalId": old_gid,
+                    "code": check["code"],
+                    "field": check["field"],
+                    "reason": check["reason"],
+                    "hint": check["hint"],
+                }
+            )
+            continue
+        if cand_new_id in index_by_id:
+            errors.append(
+                {
+                    "index": u_idx,
+                    "action": action,
+                    "goalId": old_gid,
+                    "code": "duplicate_goal_id",
+                    "reason": f"新目标 {cand_new_id} 已存在于目标历史中。",
+                    "hint": "请为 replacement 提供尚未使用的唯一 goalId。",
+                }
+            )
+            continue
+        new_g = dict(check["normalized"])
+        new_g["status"] = "pending" if new_g.get("status") not in ("blocked",) else new_g["status"]
+        new_g["revisedAt"] = ts
+        new_g["replaces"] = old_gid
+
+        updated_old = dict(old_g)
+        updated_old["status"] = "superseded"
+        updated_old["supersededBy"] = cand_new_id
+        updated_old["revisedAt"] = ts
+        goals[old_pos] = updated_old
+        goals.append(new_g)
+        index_by_id[cand_new_id] = len(goals) - 1
+        superseded_ids.append(old_gid)
+        added_ids.append(cand_new_id)
+
+    active_goals = [g for g in goals if str(g.get("status") or "pending").strip().lower() not in INACTIVE_GOAL_STATUSES]
+    return {
+        "ok": len(errors) == 0,
+        "goals": goals,
+        "activeGoals": active_goals,
+        "supersededIds": superseded_ids,
+        "cancelledIds": cancelled_ids,
+        "keptIds": kept_ids,
+        "addedIds": added_ids,
+        "errors": errors,
+    }
+
+
 @dataclass(frozen=True)
 class Binding:
     provider: str
@@ -347,9 +814,9 @@ class Decision:
         else:
             parsed_list = []
             for g in raw_goals:
-                if not isinstance(g, dict) or set(g) - {"id", "target", "effect"}:
+                if not isinstance(g, dict) or set(g) - _ALLOWED_GOAL_FIELDS:
                     raise ValueError("goals 条目格式错误")
-                gid = g.get("id")
+                gid = g.get("id") if g.get("id") is not None else g.get("goalId")
                 target = g.get("target")
                 effect = g.get("effect")
                 if (
@@ -361,13 +828,24 @@ class Decision:
                     or not effect.strip()
                 ):
                     raise ValueError("goals 条目缺少 id/target/effect")
-                parsed_list.append(
-                    {
-                        "id": gid.strip(),
-                        "target": normalize_target(target),
-                        "effect": effect.strip().lower(),
-                    }
-                )
+                entry = {
+                    "id": gid.strip(),
+                    "target": normalize_target(target),
+                    "effect": effect.strip().lower(),
+                }
+                if "goalId" in g:
+                    entry["goalId"] = gid.strip()
+                if "status" in g and g["status"] is not None:
+                    st_val = str(g["status"]).strip().lower()
+                    if st_val not in VALID_GOAL_STATUSES:
+                        raise ValueError("goals 条目 status 无效")
+                    entry["status"] = st_val
+                for meta_key in _OPTIONAL_GOAL_META_FIELDS:
+                    if meta_key == "status":
+                        continue
+                    if meta_key in g and g[meta_key] is not None:
+                        entry[meta_key] = g[meta_key]
+                parsed_list.append(entry)
             parsed_goals = tuple(parsed_list)
         raw_va = item.get("visualAssessment", None)
         if raw_va is not None:

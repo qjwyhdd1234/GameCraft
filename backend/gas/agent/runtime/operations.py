@@ -15,7 +15,18 @@ SCHEMAS: dict[str, str] = {
         'operation (scope="operation" requires operationId), an entire prior turn (scope="turn" '
         'requires turnId), one object inside a map batch (scope="map_item" requires itemObjectId), '
         'or the last/specified atmosphere preset (scope="atmosphere") via host safety & conflict checks. '
-        "If target is ambiguous, clarify with user first."
+        "If target is ambiguous, clarify with user first. On manual-edit conflict returns structured conflictDiagnostics."
+    ),
+    "operation.recover": (
+        '{mode:"preview"|"apply", operationId?:string, recoveryPlanId?:string} '
+        "three-way safe partial recovery (X/Y/Z) for a single-file text project.patch whose direct "
+        "operation.undo hit a manual-edit conflict. First call mode='preview' with operationId to "
+        "verify non-overlapping edits and receive diffPreview plus a single-use recoveryPlanId "
+        "(no file mutation). Present the diff to the user and obtain confirmation before calling "
+        "mode='apply' with recoveryPlanId to write an independent undoable compensation operation "
+        "preserving all manual edits byte-for-byte. Refuses overlapping edits, ambiguous locations, "
+        "encoding/newline mismatches, missing files, legacy records without baseline, multi-file "
+        "batches, subsequent AI write conflicts, stale previews, and cross-session/project calls."
     ),
 }
 
@@ -33,12 +44,244 @@ def _reject(summary: str, *, data: dict[str, Any] | None = None, code: str = "re
     }
 
 
+_HIDDEN_KEYS = frozenset({"undoToken", "_internalUndoToken", "candidateContent", "sourceUndoToken"})
+
+
 def _strip_tokens(value: Any) -> Any:
     if isinstance(value, dict):
-        return {k: _strip_tokens(v) for k, v in value.items() if k != "undoToken"}
+        return {k: _strip_tokens(v) for k, v in value.items() if k not in _HIDDEN_KEYS}
     if isinstance(value, list):
         return [_strip_tokens(v) for v in value]
     return value
+
+
+def _build_project_op_ctx(agent: Any, sid: str, pid: str, ctx: dict[str, Any]) -> dict[str, Any] | None:
+    from pathlib import Path
+    from .contracts import digest
+
+    cfg_store = getattr(agent, "config_store", None)
+    db = getattr(agent, "db", None)
+    if not (cfg_store and db):
+        return None
+    active = cfg_store.get_project(pid)
+    if not active or not active.get("root"):
+        return None
+    root_path = Path(active["root"]).resolve()
+    data_dir = Path(ctx["dataDir"]).resolve() if ctx.get("dataDir") else db.path.parent.resolve()
+    active_digest = digest(active)
+    parent_ctx_ok = ctx.get("context_ok")
+
+    def _current() -> bool:
+        if callable(parent_ctx_ok) and not parent_ctx_ok():
+            return False
+        s = db.get_session(sid)
+        return bool(
+            s
+            and s["project_id"] == pid
+            and cfg_store.load().get("activeProjectId") == pid
+            and cfg_store.get_project(pid) == active
+            and digest(active) == active_digest
+            and getattr(agent, "get_active_session", lambda: None)() in (None, "", sid)
+        )
+
+    out = dict(ctx)
+    out["projectId"] = pid
+    out["sessionId"] = sid
+    out["root"] = root_path
+    out["dataDir"] = data_dir
+    out["engineKind"] = active.get("engineKind") or active.get("engine_kind") or active.get("kind") or "roblox"
+    out["context_ok"] = _current
+    return out
+
+
+def _lookup_internal_undo_token(journal: Any, turn_id: str, op_id: str) -> str:
+    import json
+
+    for row in journal.writes(turn_id):
+        if row.get("id") != op_id:
+            continue
+        try:
+            parsed = json.loads(row.get("result") or "{}")
+        except (TypeError, ValueError):
+            return ""
+        tok = parsed.get("undoToken") if isinstance(parsed, dict) else ""
+        return tok if isinstance(tok, str) and tok.startswith("project_") else ""
+    return ""
+
+
+async def _invoke_recover(agent: Any, args: dict[str, Any], ctx: dict[str, Any], sid: str, pid: str) -> dict[str, Any]:
+    from . import authz, project as files, transactions
+    from .contracts import uid
+
+    if ctx.get("worker"):
+        return _reject("后台工作任务无权执行局部恢复。", code="worker_forbidden")
+
+    unknown = sorted(set(args) - {"mode", "operationId", "recoveryPlanId"})
+    if unknown:
+        return _reject(f"operation.recover 包含不支持的参数：{', '.join(unknown)}。", code="invalid_arguments")
+    if any(value is None for value in args.values()):
+        return _reject("operation.recover 参数不能为 null。", code="invalid_arguments")
+
+    raw_mode = args.get("mode")
+    if not isinstance(raw_mode, str) or raw_mode.strip().lower() not in ("preview", "apply"):
+        return _reject("mode 必须为 'preview' 或 'apply'。", code="invalid_arguments")
+    mode = raw_mode.strip().lower()
+
+    raw_op_id = args.get("operationId")
+    op_id = ""
+    if raw_op_id is not None:
+        if not isinstance(raw_op_id, str) or not raw_op_id.strip():
+            return _reject("operationId 必须为非空字符串。", code="invalid_arguments")
+        op_id = raw_op_id.strip()
+
+    raw_plan_id = args.get("recoveryPlanId")
+    plan_id = ""
+    if raw_plan_id is not None:
+        if not isinstance(raw_plan_id, str) or not raw_plan_id.strip():
+            return _reject("recoveryPlanId 必须为非空字符串。", code="invalid_arguments")
+        plan_id = raw_plan_id.strip()
+
+    op_ctx = _build_project_op_ctx(agent, sid, pid, ctx)
+    if op_ctx is None:
+        return _reject("当前工程上下文不可用，未执行局部恢复。", code="context_unavailable")
+    if not op_ctx["context_ok"]():
+        return _reject("工程或会话已变化，未执行局部恢复。", code="context_changed")
+
+    journal = agent.journal
+    if mode == "preview":
+        if not op_id:
+            return _reject("mode='preview' 必须提供 operationId。", code="missing_operation_id")
+        if plan_id:
+            return _reject("mode='preview' 不能同时传入 recoveryPlanId。", code="conflicting_arguments")
+        found = journal.find_operation_for_undo(sid, pid, operation_id=op_id)
+        if found and found.get("ambiguous"):
+            return _reject("操作标识不唯一，请先调用 operation.history 核对。", code="ambiguous_operation")
+        if not found:
+            return _reject(f"未找到当前会话与工程下的操作 {op_id}，未生成恢复预览。", code="operation_not_found")
+        if not found.get("undoable"):
+            return _reject(
+                f"操作 {found['operationId']} 当前无可用恢复基线（状态：{found.get('state')}）。",
+                code="not_undoable",
+                data={"operation": _strip_tokens(found)},
+            )
+        undo_token = _lookup_internal_undo_token(journal, found["turnId"], found["operationId"])
+        if not undo_token:
+            return _reject(
+                "仅支持存在受保护本地事务记录的单文件文本补丁（project.patch）局部恢复。",
+                code="non_single_text_patch",
+            )
+        sub_conflict = transactions.find_subsequent_ai_write_conflict(
+            journal, pid, sid, found["turnId"], found["operationId"], str(found.get("target") or "")
+        )
+        res = files.preview_partial_recovery(
+            op_ctx,
+            undo_token,
+            operation_id=found["operationId"],
+            subsequent_write_conflict=sub_conflict,
+        )
+        clean = _strip_tokens(res)
+        if clean.get("ok") is True:
+            return {
+                "ok": True,
+                "verified": True,
+                "mutated": False,
+                "status": "verified",
+                "effect": "read",
+                "target": str(clean.get("target") or found.get("target") or op_id),
+                "data": clean,
+                "summary": str(clean.get("summary") or "已生成局部恢复预览。"),
+            }
+        diag = clean.get("conflictDiagnostics")
+        out = {
+            "ok": False,
+            "verified": False,
+            "mutated": False,
+            "status": "rejected",
+            "code": str(clean.get("code") or "recovery_not_eligible"),
+            "error": str(clean.get("summary") or "无法安全执行局部恢复。"),
+            "target": str(clean.get("target") or found.get("target") or op_id),
+            "effect": "read",
+            "data": clean,
+            "summary": str(clean.get("summary") or "无法安全执行局部恢复。"),
+        }
+        if isinstance(diag, dict):
+            out["conflictDiagnostics"] = diag
+        return out
+
+    # mode == "apply"
+    if authz.is_read_only(ctx):
+        return _reject("当前为只读模式，禁止应用局部恢复。", code="read_only")
+    if not plan_id:
+        return _reject("mode='apply' 必须提供 preview 签发的 recoveryPlanId。", code="missing_recovery_plan_id")
+    if not op_ctx.get("runId"):
+        op_ctx["runId"] = uid("run")
+    if not op_ctx.get("callId"):
+        op_ctx["callId"] = uid("recover")
+
+    def _check_subsequent(path: str, source_op_id: str) -> dict | None:
+        lookup_id = source_op_id or op_id
+        if not lookup_id:
+            return None
+        found_src = journal.find_operation_for_undo(sid, pid, operation_id=lookup_id)
+        if not found_src or found_src.get("ambiguous"):
+            return None
+        return transactions.find_subsequent_ai_write_conflict(
+            journal, pid, sid, found_src["turnId"], found_src["operationId"], path
+        )
+
+    async def _do_apply() -> dict[str, Any]:
+        return files.apply_partial_recovery(
+            op_ctx,
+            plan_id,
+            expected_operation_id=op_id,
+            check_subsequent_conflict=_check_subsequent,
+        )
+
+    if ctx.get("_writeLockHeld"):
+        res = await _do_apply()
+    else:
+        write_lock = getattr(agent, "write_lock", None)
+        if write_lock is not None:
+            async with write_lock:
+                res = await _do_apply()
+        else:
+            res = await _do_apply()
+
+    allow_internal = bool(ctx.get("_allowInternalUndoToken"))
+    internal_tok = res.get("_internalUndoToken") if (allow_internal and isinstance(res, dict)) else None
+    clean = _strip_tokens(res if isinstance(res, dict) else {})
+    if clean.get("ok") is True:
+        out = {
+            "ok": True,
+            "verified": True,
+            "mutated": bool(clean.get("mutated")),
+            "status": "verified",
+            "target": str(clean.get("target") or op_id or plan_id),
+            "effect": "patch",
+            "data": clean,
+            "summary": str(clean.get("summary") or "已完成局部恢复。"),
+        }
+        if isinstance(clean.get("changedLines"), str):
+            out["changedLines"] = clean["changedLines"]
+        if isinstance(clean.get("compensatesOperationId"), str) and clean["compensatesOperationId"]:
+            out["compensatesOperationId"] = clean["compensatesOperationId"]
+        if isinstance(clean.get("recoveryPlanId"), str) and clean["recoveryPlanId"]:
+            out["recoveryPlanId"] = clean["recoveryPlanId"]
+        if isinstance(internal_tok, str) and internal_tok.startswith("project_") and clean.get("mutated") is True:
+            out["_internalUndoToken"] = internal_tok
+        return out
+    return {
+        "ok": False,
+        "verified": False,
+        "mutated": bool(clean.get("mutated")),
+        "status": str(clean.get("status") or "rejected"),
+        "code": str(clean.get("code") or "recovery_apply_rejected"),
+        "error": str(clean.get("summary") or "局部恢复写入被拒绝。"),
+        "target": str(clean.get("target") or op_id or plan_id),
+        "effect": "patch",
+        "data": clean,
+        "summary": str(clean.get("summary") or "局部恢复写入被拒绝。"),
+    }
 
 
 async def invoke(agent: Any, name: str, args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
@@ -83,6 +326,9 @@ async def invoke(agent: Any, name: str, args: dict[str, Any], ctx: dict[str, Any
                 else "当前会话没有符合条件的操作记录。"
             ),
         }
+
+    if name == "operation.recover":
+        return await _invoke_recover(agent, args, ctx, sid, pid)
 
     # operation.undo
     unknown = sorted(set(args) - {"operationId", "turnId", "scope", "itemObjectId", "batchId", "atmosphereOpId"})
@@ -277,7 +523,19 @@ async def invoke(agent: Any, name: str, args: dict[str, Any], ctx: dict[str, Any
         }
     err_text = str(clean_res.get("error") or clean_res.get("summary") or "撤回未确认或存在冲突。")
     has_undone = bool(undone_list)
-    return {
+    conflict_diag = clean_res.get("conflictDiagnostics")
+    summary_text = str(clean_res.get("summary") or err_text)
+    if isinstance(conflict_diag, dict):
+        if conflict_diag.get("partialRecoveryEligible"):
+            summary_text = (
+                f"{summary_text}（检测到不重叠人工修改，可先调用 operation.recover(mode='preview', "
+                f"operationId='{conflict_diag.get('operationId') or target_label}') 预览差异并请求用户确认。）"
+            )
+        elif conflict_diag.get("cannotRecoverReason"):
+            summary_text = (
+                f"{summary_text}（不可自动局部恢复原因：{conflict_diag['cannotRecoverReason']}，已保留当前文件。）"
+            )
+    out = {
         "ok": False,
         "verified": False,
         "mutated": has_undone,
@@ -287,5 +545,8 @@ async def invoke(agent: Any, name: str, args: dict[str, Any], ctx: dict[str, Any
         "target": target_label,
         "effect": "undo",
         "data": clean_res,
-        "summary": str(clean_res.get("summary") or err_text),
+        "summary": summary_text,
     }
+    if isinstance(conflict_diag, dict):
+        out["conflictDiagnostics"] = conflict_diag
+    return out

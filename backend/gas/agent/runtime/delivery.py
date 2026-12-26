@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 import zipfile
 from ..diagnostics import record_turn_diagnostic
-from .contracts import effect_matches, normalize_target
+from .contracts import INACTIVE_GOAL_STATUSES, effect_matches, normalize_target
 
 
 _ABSTRACT_CONTAINER_TARGETS = frozenset(
@@ -30,9 +30,110 @@ _ABSTRACT_CONTAINER_TARGETS = frozenset(
         "verify",
     }
 )
+_READ_OR_STAGE_ONLY_TOOLS = frozenset(
+    {
+        "project.read",
+        "project.read_range",
+        "project.read_many",
+        "project.list",
+        "project.search",
+        "project.stage",
+        "project.stage_info",
+        "project.stage_read",
+        "project.stage_inspect",
+        "project.stage_status",
+        "project.stage_diff",
+        "project.discard_stage",
+        "project.stage_abort",
+        "project.stage_discard",
+        "project.stage_rollback",
+    }
+)
+_PLAYTEST_RUNTIME_TOOLS = frozenset({"web.verify", "playtest.control", "playtest.output"})
+_NON_PLAYTEST_LEVELS = frozenset({"none", "static", "static_export", "render_verified"})
+_WRITE_GOAL_EFFECTS = frozenset(
+    {"create", "modify", "patch", "edit", "update", "write", "delete", "remove", "undo"}
+)
+_PLAYTEST_GOAL_EFFECTS = frozenset({"verify", "check", "play", "run", "trigger"})
+_COMMIT_STAGE_NON_COMMITTED_STATUSES = frozenset(
+    {"rolled_back", "failed", "conflict", "unknown", "staged", "rejected"}
+)
+
+
+def _is_stage_or_read_only_evidence(ev: dict) -> bool:
+    ev_tool = str(ev.get("tool") or "").strip().lower()
+    if ev_tool in _READ_OR_STAGE_ONLY_TOOLS:
+        return True
+    if str(ev.get("effect") or "").strip().lower() == "read" and ev_tool not in _PLAYTEST_RUNTIME_TOOLS:
+        return True
+    if ev.get("staged") is True and str(ev.get("status") or "").strip().lower() != "committed":
+        return True
+    return False
+
+
+def _stage_op_to_effect(raw_op: str) -> str:
+    op = str(raw_op or "").strip().lower()
+    if op == "create":
+        return "create"
+    if op in ("delete", "remove"):
+        return "delete"
+    if op in ("replace", "patch", "modify", "edit", "update"):
+        return "modify"
+    return "modify"
+
+
+def _extract_commit_stage_paths(ev: dict) -> tuple[set[str], dict[str, str]]:
+    """Return strictly committed file paths (and optional per-path effect) for project.commit_stage."""
+    ev_status = str(ev.get("status") or "").strip().lower()
+    if ev_status and ev_status not in ("committed", "verified"):
+        return set(), {}
+    if ev.get("verified") is False or ev.get("mutated") is not True:
+        return set(), {}
+
+    path_effects: dict[str, str] = {}
+    raw_changes = ev.get("changes")
+    if isinstance(raw_changes, list):
+        for ch in raw_changes:
+            if not isinstance(ch, dict):
+                continue
+            ch_status = str(ch.get("status") or "").strip().lower()
+            if ch.get("committed") is False or ch_status in _COMMIT_STAGE_NON_COMMITTED_STATUSES:
+                continue
+            np = normalize_target(ch.get("path") or "")
+            if np:
+                path_effects[np] = _stage_op_to_effect(ch.get("op") or "")
+
+    has_explicit_lists = isinstance(ev.get("committedPaths"), list) or isinstance(ev.get("changedPaths"), list)
+    if has_explicit_lists:
+        out: set[str] = set()
+        for key in ("committedPaths", "changedPaths"):
+            vals = ev.get(key)
+            if isinstance(vals, list):
+                for p in vals:
+                    if isinstance(p, str):
+                        np = normalize_target(p)
+                        if np:
+                            out.add(np)
+        return out, {p: eff for p, eff in path_effects.items() if p in out}
+
+    if path_effects:
+        return set(path_effects.keys()), path_effects
+
+    fallback: set[str] = set()
+    t0 = normalize_target(ev.get("target", ""))
+    if t0 and "," not in t0:
+        fallback.add(t0)
+    for alias in (ev.get("targetAliases") or ()):
+        na = normalize_target(alias)
+        if na and "," not in na:
+            fallback.add(na)
+    return fallback, {}
 
 
 def _ev_target_set(ev: dict) -> set[str]:
+    if str(ev.get("tool") or "").strip().lower() == "project.commit_stage":
+        paths, _ = _extract_commit_stage_paths(ev)
+        return paths
     ts: set[str] = set()
     t0 = normalize_target(ev.get("target", ""))
     if t0:
@@ -42,6 +143,179 @@ def _ev_target_set(ev: dict) -> set[str]:
         if na:
             ts.add(na)
     return ts
+
+
+def _is_code_write_verified_record(ev: dict) -> bool:
+    if not isinstance(ev, dict):
+        return False
+    if ev.get("verified") is False or ev.get("ok") is False or ev.get("stale") is True:
+        return False
+    if str(ev.get("errorCode") or "").strip().upper() == "PROBE_FAILED":
+        return False
+    if _is_stage_or_read_only_evidence(ev):
+        return False
+    ev_tool = str(ev.get("tool") or "").strip().lower()
+    if ev_tool in _PLAYTEST_RUNTIME_TOOLS or ev_tool in ("web.build", "web.export", "mini.export", "effect.preview"):
+        return False
+    if ev_tool == "project.commit_stage":
+        paths, _ = _extract_commit_stage_paths(ev)
+        return bool(paths)
+    return bool(ev.get("mutated", True))
+
+
+def _is_playtest_verified_record(ev: dict) -> bool:
+    if not isinstance(ev, dict):
+        return False
+    if ev.get("verified") is not True or ev.get("ok") is False or ev.get("stale") is True:
+        return False
+    if str(ev.get("errorCode") or "").strip().upper() == "PROBE_FAILED":
+        return False
+    ev_tool = str(ev.get("tool") or "").strip().lower()
+    if ev_tool not in _PLAYTEST_RUNTIME_TOOLS:
+        return False
+    if str(ev.get("previewFidelity") or "").strip().lower() == "approximate_preview":
+        return False
+    if ev.get("engineTriggered") is False:
+        return False
+    v_level = str(ev.get("verifiedLevel") or "").strip().lower()
+    if ev_tool == "web.verify":
+        return v_level == "interaction_verified"
+    if v_level in _NON_PLAYTEST_LEVELS:
+        return False
+    return True
+
+
+def _infer_missing_kinds(error_code: str, effect: str) -> list[str]:
+    code = str(error_code or "").strip().upper()
+    eff = str(effect or "").strip().lower()
+    if code == "PROBE_FAILED":
+        return ["playtest"]
+    if code in ("STALE_EVIDENCE", "STALE_VERIFICATION"):
+        return ["playtest", "reverify"] if eff in _PLAYTEST_GOAL_EFFECTS else ["reverify"]
+    if code == "READ_OR_STAGE_ONLY":
+        return ["write", "readback"]
+    if code == "UNVERIFIED_EVIDENCE":
+        return ["readback"]
+    if code == "GOAL_FAILED":
+        return ["write", "readback"]
+    if eff in _PLAYTEST_GOAL_EFFECTS:
+        return ["playtest"]
+    if eff == "build":
+        return ["build_artifact"]
+    if eff == "export":
+        return ["export_artifact"]
+    if eff in _WRITE_GOAL_EFFECTS:
+        return ["write", "readback"]
+    return ["readback"]
+
+
+def build_missing_evidence_details(
+    unsatisfied_goals: list[dict] | None = None,
+    *,
+    stale_evidence_items: list[dict] | None = None,
+    blocking_failures: list[dict] | None = None,
+) -> list[dict]:
+    """Build structured, model-injectable missingEvidenceDetails from host goal/failure evidence."""
+    details: list[dict] = []
+    seen_keys: set[tuple[str, str, str]] = set()
+
+    for ug in (unsatisfied_goals or ()):
+        if not isinstance(ug, dict):
+            continue
+        gid = str(ug.get("goalId") or "").strip()
+        target = normalize_target(ug.get("target") or "")
+        effect = str(ug.get("effect") or "").strip().lower()
+        code = str(ug.get("errorCode") or "GOAL_UNSATISFIED").strip()
+        missing_kinds = list(ug.get("missingKinds") or _infer_missing_kinds(code, effect))
+        obs_tool = str(ug.get("observedTool") or "").strip()
+        obs_eff = str(ug.get("observedEffect") or "").strip()
+        obs_level = str(ug.get("observedVerifiedLevel") or "").strip()
+        observed_parts = []
+        if obs_tool:
+            observed_parts.append(obs_tool)
+        if obs_level:
+            observed_parts.append(obs_level)
+        elif obs_eff:
+            observed_parts.append(obs_eff)
+        if code == "READ_OR_STAGE_ONLY":
+            observed_str = f"{obs_tool or 'read/stage'} (未落盘提交)"
+        elif code == "PROBE_FAILED":
+            observed_str = f"{obs_tool or 'verify'} (PROBE_FAILED)"
+        else:
+            observed_str = " / ".join(observed_parts) if observed_parts else "none"
+        key = (code, gid, target)
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
+        details.append(
+            {
+                "goalId": gid,
+                "target": target,
+                "effect": effect,
+                "errorCode": code,
+                "missingKinds": missing_kinds,
+                "required": f"{target or '(unbound)'} ({effect or 'unknown'})",
+                "observed": observed_str,
+                "canReviseGoal": bool(ug.get("canReviseGoal", False)),
+                "reason": str(ug.get("reason") or "")[:220],
+            }
+        )
+
+    for fail in (blocking_failures or ()):
+        if not isinstance(fail, dict):
+            continue
+        code = str(fail.get("errorCode") or "").strip().upper()
+        if code not in ("PROBE_FAILED", "EVIDENCE_MISMATCH"):
+            continue
+        gid = str(fail.get("goalId") or "").strip()
+        target = normalize_target(fail.get("target") or "")
+        effect = str(fail.get("effect") or "").strip().lower()
+        key = (code, gid, target)
+        if key in seen_keys or any(d["errorCode"] == code and d["target"] == target for d in details):
+            continue
+        seen_keys.add(key)
+        details.append(
+            {
+                "goalId": gid,
+                "target": target,
+                "effect": effect,
+                "errorCode": code,
+                "missingKinds": _infer_missing_kinds(code, effect),
+                "required": f"{target or fail.get('tool') or '(runtime)'} ({effect or 'verify'})",
+                "observed": f"{fail.get('tool') or 'verify'} ({code})",
+                "canReviseGoal": code == "EVIDENCE_MISMATCH",
+                "reason": str(fail.get("summary") or fail.get("reason") or "")[:220],
+            }
+        )
+
+    for st in (stale_evidence_items or ()):
+        if not isinstance(st, dict):
+            continue
+        code = str(st.get("errorCode") or "STALE_EVIDENCE").strip()
+        target = normalize_target(st.get("target") or "")
+        effect = str(st.get("effect") or "").strip().lower()
+        key = (code, "", target)
+        if key in seen_keys or any(
+            d["errorCode"] in ("STALE_EVIDENCE", "STALE_VERIFICATION") and (not target or d["target"] == target)
+            for d in details
+        ):
+            continue
+        seen_keys.add(key)
+        details.append(
+            {
+                "goalId": "",
+                "target": target,
+                "effect": effect,
+                "errorCode": code,
+                "missingKinds": _infer_missing_kinds(code, effect),
+                "required": f"{target or '(artifact)'} (fresh verification)",
+                "observed": "stale",
+                "canReviseGoal": False,
+                "reason": str(st.get("reason") or "")[:220],
+            }
+        )
+
+    return details
 
 
 def _is_abstract_target(target: str) -> bool:
@@ -90,13 +364,38 @@ def evaluate_goals(
     goal_evidence: list[dict] | None = None,
     all_verified_writes: list[dict] | None = None,
     failed_write_targets: set[str] | None = None,
+    unresolved_failures: list[dict] | None = None,
     project_id: str = "",
 ) -> tuple[str, list[dict]]:
-    """Evaluate declared goals strictly against host-verified, non-stale, scoped evidence."""
-    goals_list = list(goals or [])
+    """Evaluate declared active goals strictly against host-verified, non-stale, scoped evidence.
+
+    Goals explicitly marked status in ("superseded", "cancelled") are excluded from blocking
+    while remaining preserved in the task history. Never auto-clears active goals.
+    """
+    raw_goals_list = list(goals or [])
+    if not raw_goals_list:
+        return "unlisted", []
+    goals_list = [
+        g
+        for g in raw_goals_list
+        if isinstance(g, dict)
+        and str(g.get("status") or "pending").strip().lower() not in INACTIVE_GOAL_STATUSES
+    ]
     if not goals_list:
         return "unlisted", []
     failed_targets = set(failed_write_targets or ())
+    probe_failed_targets: set[str] = set()
+    probe_failed_goal_ids: set[str] = set()
+    for fail in (unresolved_failures or ()):
+        if not isinstance(fail, dict):
+            continue
+        if str(fail.get("errorCode") or "").strip().upper() == "PROBE_FAILED":
+            ft = normalize_target(fail.get("target") or "")
+            fg = str(fail.get("goalId") or "").strip()
+            if ft:
+                probe_failed_targets.add(ft)
+            if fg:
+                probe_failed_goal_ids.add(fg)
     exp_pid = str(project_id or "").strip()
 
     # Build unified evidence pool: explicit goal_evidence first, then fallback to verified_writes for direct unit callers.
@@ -115,35 +414,41 @@ def evaluate_goals(
         cid = str(w.get("callId") or w.get("id") or "").strip()
         if cid and cid in seen_call_ids:
             continue
-        records.append(
-            {
-                "callId": cid,
-                "goalId": str(w.get("goalId") or "").strip(),
-                "projectId": str(w.get("projectId") or exp_pid),
-                "tool": str(w.get("tool") or ""),
-                "effect": str(w.get("effect") or "modify"),
-                "target": str(w.get("target") or ""),
-                "targetAliases": list(w.get("targetAliases") or ()),
-                "mutated": bool(w.get("mutated", True)),
-                "verified": bool(w.get("verified", True)),
-                "sourceRevision": str(w.get("sourceRevision") or ""),
-                "versionId": str(w.get("versionId") or w.get("version") or ""),
-                "artifactId": str(w.get("artifactId") or ""),
-                "artifactDigest": str(w.get("artifactDigest") or ""),
-                "exportZipPath": str(w.get("exportZipPath") or ""),
-                "verifiedLevel": str(w.get("verifiedLevel") or ""),
-                "previewFidelity": str(w.get("previewFidelity") or ""),
-                "engineTriggered": w.get("engineTriggered"),
-                "serverMintedCreate": bool(w.get("serverMintedCreate", False)),
-                "serverMintedId": str(w.get("serverMintedId") or ""),
-                "stale": bool(w.get("stale", False)),
-            }
-        )
+        rec = {
+            "callId": cid,
+            "goalId": str(w.get("goalId") or "").strip(),
+            "projectId": str(w.get("projectId") or exp_pid),
+            "tool": str(w.get("tool") or ""),
+            "effect": str(w.get("effect") or "modify"),
+            "target": str(w.get("target") or ""),
+            "targetAliases": list(w.get("targetAliases") or ()),
+            "mutated": bool(w.get("mutated", True)),
+            "verified": bool(w.get("verified", True)),
+            "sourceRevision": str(w.get("sourceRevision") or ""),
+            "versionId": str(w.get("versionId") or w.get("version") or ""),
+            "artifactId": str(w.get("artifactId") or ""),
+            "artifactDigest": str(w.get("artifactDigest") or ""),
+            "exportZipPath": str(w.get("exportZipPath") or ""),
+            "verifiedLevel": str(w.get("verifiedLevel") or ""),
+            "previewFidelity": str(w.get("previewFidelity") or ""),
+            "engineTriggered": w.get("engineTriggered"),
+            "serverMintedCreate": bool(w.get("serverMintedCreate", False)),
+            "serverMintedId": str(w.get("serverMintedId") or ""),
+            "stale": bool(w.get("stale", False)),
+        }
+        for extra_k in ("status", "staged", "committedPaths", "changedPaths", "changes", "errorCode", "ok"):
+            if extra_k in w:
+                rec[extra_k] = w[extra_k]
+        records.append(rec)
 
     claimed_deferred_call_ids: set[str] = set()
 
     def _substantively_proves(g_id: str, g_target: str, g_effect: str, ev: dict, goal_meta: dict | None = None) -> tuple[bool, str]:
         g_meta = goal_meta if isinstance(goal_meta, dict) else {}
+        if str(ev.get("errorCode") or "").strip().upper() == "PROBE_FAILED":
+            return False, "probe_failed"
+        if ev.get("ok") is False:
+            return False, "unverified"
         if ev.get("verified") is not True:
             return False, "unverified"
         ev_tool = str(ev.get("tool") or "").strip().lower()
@@ -170,11 +475,19 @@ def evaluate_goals(
             or ev.get("engineTriggered") is False
         ):
             return False, "offline_preview_only"
-        if not effect_matches(g_effect, ev.get("effect", "")):
-            return False, "effect_mismatch"
 
         ev_gid = str(ev.get("goalId") or "").strip()
         ev_targets = _ev_target_set(ev)
+        ev_eff = str(ev.get("effect") or "")
+        if g_effect in _WRITE_GOAL_EFFECTS and _is_stage_or_read_only_evidence(ev):
+            return False, "read_or_stage_only"
+        if ev_tool == "project.commit_stage":
+            committed_paths, path_eff_map = _extract_commit_stage_paths(ev)
+            ev_targets = committed_paths
+            if g_target in path_eff_map:
+                ev_eff = path_eff_map[g_target]
+        if not effect_matches(g_effect, ev_eff):
+            return False, "effect_mismatch"
 
         if g_effect == "export":
             if ev_tool and ev_tool not in ("web.export", "mini.export"):
@@ -211,7 +524,7 @@ def evaluate_goals(
                     # Descriptive goal label (e.g. "player_movement"): require explicit goalId or exact target match.
                     if not (explicitly_bound or g_target in ev_targets or (observed and g_target == observed)):
                         return False, "target_mismatch"
-        elif g_effect in ("create", "modify", "patch", "edit", "update", "write", "delete", "remove", "undo"):
+        elif g_effect in _WRITE_GOAL_EFFECTS:
             if ev.get("mutated") is not True:
                 return False, "not_mutated"
             if _is_abstract_target(g_target):
@@ -245,7 +558,7 @@ def evaluate_goals(
     unsatisfied: list[dict] = []
     claimed_unbound_verify_indices: set[int] = set()
     for g in goals_list:
-        g_id = str(g.get("id") or "").strip()
+        g_id = str(g.get("goalId") or g.get("id") or "").strip()
         g_target = normalize_target(g.get("target", ""))
         g_effect = str(g.get("effect") or "").strip().lower()
         if not g_target:
@@ -256,7 +569,21 @@ def evaluate_goals(
                     "target": g_target,
                     "effect": g_effect,
                     "errorCode": "GOAL_UNSATISFIED",
+                    "missingKinds": _infer_missing_kinds("GOAL_UNSATISFIED", g_effect),
                     "reason": f"目标 {g_id or '(未命名)'} 缺少有效目标对象。",
+                }
+            )
+            continue
+        if (g_target in probe_failed_targets) or (g_id and g_id in probe_failed_goal_ids):
+            unsatisfied.append(
+                {
+                    "goalId": g_id,
+                    "tool": "",
+                    "target": g_target,
+                    "effect": g_effect,
+                    "errorCode": "PROBE_FAILED",
+                    "missingKinds": ["playtest"],
+                    "reason": f"目标 {g_target}（{g_effect}）运行时试玩探测失败（PROBE_FAILED）。",
                 }
             )
             continue
@@ -268,12 +595,14 @@ def evaluate_goals(
                     "target": g_target,
                     "effect": g_effect,
                     "errorCode": "GOAL_FAILED",
+                    "missingKinds": _infer_missing_kinds("GOAL_FAILED", g_effect),
                     "reason": f"目标 {g_target}（{g_effect}）存在未解决写入失败。",
                 }
             )
             continue
         matched_fresh = False
         saw_stale = False
+        saw_probe_failed = False
         mismatch_info: dict | None = None
         for idx, ev in enumerate(records):
             ev_gid = str(ev.get("goalId") or "").strip()
@@ -304,19 +633,56 @@ def evaluate_goals(
                 break
             if reason == "stale":
                 saw_stale = True
-            elif reason in ("offline_preview_only", "effect_mismatch"):
+            elif reason in (
+                "probe_failed",
+                "read_or_stage_only",
+                "not_interaction_verified",
+                "offline_preview_only",
+                "effect_mismatch",
+                "unverified",
+            ):
                 ev_targets = _ev_target_set(ev)
+                if str(ev.get("tool") or "").strip().lower() in _READ_OR_STAGE_ONLY_TOOLS and not ev_targets:
+                    raw_t = normalize_target(ev.get("target") or "")
+                    if raw_t:
+                        ev_targets = {raw_t}
                 ev_pid = str(ev.get("projectId") or "").strip()
                 same_scope = not exp_pid or not ev_pid or ev_pid == exp_pid
                 if same_scope and (g_target in ev_targets or (g_id and ev_gid == g_id)):
-                    if mismatch_info is None or reason == "offline_preview_only":
-                        obs_eff = str(ev.get("effect") or "")
-                        obs_tool = str(ev.get("tool") or "")
-                        pf = str(ev.get("previewFidelity") or "")
-                        et = ev.get("engineTriggered")
-                        detail = ""
-                        if pf or et is False:
-                            detail = f"（previewFidelity={pf or 'unknown'}，engineTriggered={et}）"
+                    obs_eff = str(ev.get("effect") or "")
+                    obs_tool = str(ev.get("tool") or "")
+                    obs_level = str(ev.get("verifiedLevel") or "")
+                    if reason == "probe_failed":
+                        saw_probe_failed = True
+                        mismatch_info = {
+                            "goalId": g_id,
+                            "tool": "",
+                            "target": g_target,
+                            "effect": g_effect,
+                            "errorCode": "PROBE_FAILED",
+                            "observedEffect": obs_eff,
+                            "observedTool": obs_tool,
+                            "missingKinds": ["playtest"],
+                            "reason": f"目标 {g_target}（{g_effect}）运行时试玩探测失败（PROBE_FAILED）。",
+                        }
+                    elif reason == "read_or_stage_only" and not saw_probe_failed:
+                        mismatch_info = {
+                            "goalId": g_id,
+                            "tool": "",
+                            "target": g_target,
+                            "effect": g_effect,
+                            "errorCode": "READ_OR_STAGE_ONLY",
+                            "requiredEffect": g_effect,
+                            "observedEffect": obs_eff,
+                            "observedTool": obs_tool,
+                            "missingKinds": ["write", "readback"],
+                            "canReviseGoal": False,
+                            "reason": (
+                                f"目标 {g_target} 要求真实落盘 {g_effect}，但仅有 {obs_tool or 'read/stage'} "
+                                f"（只读或未提交暂存），不可视为已写入。"
+                            ),
+                        }
+                    elif reason == "not_interaction_verified" and not saw_probe_failed:
                         mismatch_info = {
                             "goalId": g_id,
                             "tool": "",
@@ -326,16 +692,57 @@ def evaluate_goals(
                             "requiredEffect": g_effect,
                             "observedEffect": obs_eff,
                             "observedTool": obs_tool,
-                            "previewFidelity": pf,
-                            "engineTriggered": et,
-                            "canReviseGoal": True,
+                            "observedVerifiedLevel": obs_level,
+                            "missingKinds": ["playtest"],
+                            "canReviseGoal": False,
                             "reason": (
-                                f"目标 {g_target} 要求 {g_effect}，但仅有 {obs_tool or 'unknown'} "
-                                f"的 {obs_eff or 'unknown'} 证据{detail}；请补充真实运行/核验或修订目标。"
+                                f"目标 {g_target} 要求交互试玩核验（interaction_verified），"
+                                f"但 {obs_tool or 'web.verify'} 仅达到 {obs_level or 'none'}。"
                             ),
                         }
+                    elif reason == "unverified" and not saw_probe_failed and mismatch_info is None:
+                        mismatch_info = {
+                            "goalId": g_id,
+                            "tool": "",
+                            "target": g_target,
+                            "effect": g_effect,
+                            "errorCode": "UNVERIFIED_EVIDENCE",
+                            "requiredEffect": g_effect,
+                            "observedEffect": obs_eff,
+                            "observedTool": obs_tool,
+                            "missingKinds": ["readback"],
+                            "canReviseGoal": False,
+                            "reason": f"目标 {g_target}（{g_effect}）存在未核验操作（缺少回读确认）。",
+                        }
+                    elif reason in ("offline_preview_only", "effect_mismatch") and not saw_probe_failed:
+                        if mismatch_info is None or reason == "offline_preview_only":
+                            pf = str(ev.get("previewFidelity") or "")
+                            et = ev.get("engineTriggered")
+                            detail = ""
+                            if pf or et is False:
+                                detail = f"（previewFidelity={pf or 'unknown'}，engineTriggered={et}）"
+                            mismatch_info = {
+                                "goalId": g_id,
+                                "tool": "",
+                                "target": g_target,
+                                "effect": g_effect,
+                                "errorCode": "EVIDENCE_MISMATCH",
+                                "requiredEffect": g_effect,
+                                "observedEffect": obs_eff,
+                                "observedTool": obs_tool,
+                                "previewFidelity": pf,
+                                "engineTriggered": et,
+                                "missingKinds": _infer_missing_kinds("EVIDENCE_MISMATCH", g_effect),
+                                "canReviseGoal": True,
+                                "reason": (
+                                    f"目标 {g_target} 要求 {g_effect}，但仅有 {obs_tool or 'unknown'} "
+                                    f"的 {obs_eff or 'unknown'} 证据{detail}；请补充真实运行/核验或修订目标。"
+                                ),
+                            }
         if not matched_fresh:
-            if saw_stale:
+            if saw_probe_failed and mismatch_info is not None:
+                unsatisfied.append(mismatch_info)
+            elif saw_stale:
                 unsatisfied.append(
                     {
                         "goalId": g_id,
@@ -343,6 +750,7 @@ def evaluate_goals(
                         "target": g_target,
                         "effect": g_effect,
                         "errorCode": "STALE_EVIDENCE",
+                        "missingKinds": _infer_missing_kinds("STALE_EVIDENCE", g_effect),
                         "reason": f"目标 {g_target}（{g_effect}）对应证据已因后续源码改动而过期，尚未重新核验。",
                     }
                 )
@@ -356,6 +764,7 @@ def evaluate_goals(
                         "target": g_target,
                         "effect": g_effect,
                         "errorCode": "GOAL_UNSATISFIED",
+                        "missingKinds": _infer_missing_kinds("GOAL_UNSATISFIED", g_effect),
                         "reason": f"目标 {g_target}（{g_effect}）缺少已核验的宿主证据。",
                     }
                 )
@@ -469,12 +878,22 @@ def summarize_turn(
         goal_evidence=goal_evidence,
         all_verified_writes=all_verified,
         failed_write_targets=failed_write_targets,
+        unresolved_failures=failures,
         project_id=project_id,
     )
+    historical_goal_ids = [
+        str(g.get("goalId") or g.get("id") or "").strip()
+        for g in goals_list
+        if isinstance(g, dict)
+        and str(g.get("status") or "pending").strip().lower() in INACTIVE_GOAL_STATUSES
+        and str(g.get("goalId") or g.get("id") or "").strip()
+    ]
 
     ek = str(exit_kind or "").strip()
 
     def _is_optional_exploratory_read(f: dict) -> bool:
+        if str(f.get("errorCode") or "").strip().upper() in ("PROBE_FAILED", "EVIDENCE_MISMATCH"):
+            return False
         return (
             f.get("effect") == "read"
             and (
@@ -564,14 +983,39 @@ def summarize_turn(
         else:
             status = "partial" if changed else "blocked"
 
-    verified_targets = [
-        str(w.get("target") or w.get("tool") or "").strip()
-        for w in writes
-        if str(w.get("target") or w.get("tool") or "").strip()
-    ]
+    verified_targets: list[str] = []
+    for w in writes:
+        w_tool = str(w.get("tool") or "").strip().lower()
+        if w_tool == "project.commit_stage":
+            c_paths, _ = _extract_commit_stage_paths(w)
+            verified_targets.extend(sorted(c_paths))
+            continue
+        vt = str(w.get("target") or w.get("tool") or "").strip()
+        if vt:
+            verified_targets.append(vt)
     verified_count = len(writes)
     operation_verified = bool(changed and not unknown and not has_partial_op)
     all_goals_verified = goal_coverage == "satisfied"
+    code_write_verified = bool(
+        not unknown
+        and (
+            any(_is_code_write_verified_record(w) for w in writes)
+            or any(_is_code_write_verified_record(ev) for ev in (goal_evidence or ()))
+        )
+    )
+    playtest_verified = bool(
+        not unknown
+        and not any(str(f.get("errorCode") or "").strip().upper() == "PROBE_FAILED" for f in blocking_failures)
+        and (
+            any(_is_playtest_verified_record(ev) for ev in (goal_evidence or ()))
+            or any(_is_playtest_verified_record(w) for w in writes)
+        )
+    )
+    missing_evidence_details = build_missing_evidence_details(
+        unsatisfied_goals,
+        stale_evidence_items=stale_items,
+        blocking_failures=blocking_failures,
+    )
 
     undoable = bool(changed and not unknown and not worker and any(w.get("undoToken") for w in writes))
     ok = status in ("completed", "answered", "waiting_user", "awaiting_approval")
@@ -635,6 +1079,12 @@ def summarize_turn(
         goalCoverage=goal_coverage,
         operationVerified=operation_verified,
         allGoalsVerified=all_goals_verified,
+        codeWriteVerified=code_write_verified,
+        playtestVerified=playtest_verified,
+        verificationSummary={
+            "codeWriteVerified": code_write_verified,
+            "playtestVerified": playtest_verified,
+        },
         verifiedCount=verified_count,
         verifiedTargets=verified_targets,
         undoable=undoable,
@@ -650,6 +1100,8 @@ def summarize_turn(
         warnings=exploratory_read_failures,
         unsatisfiedGoals=unsatisfied_goals,
         staleEvidenceItems=stale_items,
+        missingEvidenceDetails=missing_evidence_details,
+        historicalGoalIds=historical_goal_ids,
     )
 
 
@@ -684,15 +1136,17 @@ def finish(
         for op in writes:
             item = json.loads(op.get("result") or "{}")
             if item.get("mutated"):
-                verified_writes.append(
-                    dict(
-                        id=op["id"],
-                        tool=op["tool"],
-                        target=str(item.get("target") or item.get("path") or ""),
-                        effect=str(item.get("effect") or ""),
-                        undoToken=item.get("undoToken"),
-                    )
+                vw = dict(
+                    id=op["id"],
+                    tool=op["tool"],
+                    target=str(item.get("target") or item.get("path") or ""),
+                    effect=str(item.get("effect") or ""),
+                    undoToken=item.get("undoToken"),
                 )
+                for extra_k in ("status", "staged", "committedPaths", "changedPaths", "changes"):
+                    if extra_k in item:
+                        vw[extra_k] = item[extra_k]
+                verified_writes.append(vw)
     host_receipts = list(ctx.get("hostReceipts") or [])
     effective_ek = exit_kind or ctx.get("exitKind", "")
     recovered_list = list(recovered_failures or [])
@@ -730,6 +1184,11 @@ def finish(
     warnings_list = list(summary.get("warnings") or [])
     unsatisfied_goals_list = list(summary.get("unsatisfiedGoals") or [])
     stale_items_list = list(summary.get("staleEvidenceItems") or [])
+    missing_evidence_details_list = list(summary.get("missingEvidenceDetails") or [])
+    historical_goal_ids_list = list(summary.get("historicalGoalIds") or [])
+    verification_summary = dict(summary.get("verificationSummary") or {})
+    code_write_verified = bool(summary.get("codeWriteVerified", False))
+    playtest_verified = bool(summary.get("playtestVerified", False))
     approval_payload = pending_approval if isinstance(pending_approval, dict) else None
 
     if model_authored is None:
@@ -781,8 +1240,10 @@ def finish(
             "requiredEffect",
             "observedEffect",
             "observedTool",
+            "observedVerifiedLevel",
             "previewFidelity",
             "engineTriggered",
+            "missingKinds",
             "canReviseGoal",
         ):
             if extra_k in ug:
@@ -815,6 +1276,11 @@ def finish(
         "unsatisfiedGoalsCount": len(unsatisfied_goals_list),
         "staleEvidenceCount": len(stale_items_list),
         "unfinishedItems": unfinished_items,
+        "missingEvidenceDetails": missing_evidence_details_list,
+        "codeWriteVerified": code_write_verified,
+        "playtestVerified": playtest_verified,
+        "verificationSummary": verification_summary,
+        "historicalGoalIds": historical_goal_ids_list,
         "conflictWithModelReply": reply_conflicts_host,
         "undoable": undoable,
         "initialUndoable": undoable,
@@ -836,6 +1302,11 @@ def finish(
         goalCoverage=summary["goalCoverage"],
         operationVerified=summary["operationVerified"],
         allGoalsVerified=summary["allGoalsVerified"],
+        codeWriteVerified=code_write_verified,
+        playtestVerified=playtest_verified,
+        verificationSummary=verification_summary,
+        missingEvidenceDetails=missing_evidence_details_list,
+        historicalGoalIds=historical_goal_ids_list,
         verifiedCount=summary["verifiedCount"],
         verifiedTargets=summary["verifiedTargets"],
         conversationStatus=summary["conversationStatus"],
@@ -948,6 +1419,10 @@ def finish(
         goalCoverage=summary["goalCoverage"],
         operationVerified=summary["operationVerified"],
         allGoalsVerified=summary["allGoalsVerified"],
+        codeWriteVerified=code_write_verified,
+        playtestVerified=playtest_verified,
+        verificationSummary=verification_summary,
+        missingEvidenceDetails=missing_evidence_details_list,
     )
     data = dict(
         runId=rid,
@@ -957,6 +1432,11 @@ def finish(
         goalCoverage=summary["goalCoverage"],
         operationVerified=summary["operationVerified"],
         allGoalsVerified=summary["allGoalsVerified"],
+        codeWriteVerified=code_write_verified,
+        playtestVerified=playtest_verified,
+        verificationSummary=verification_summary,
+        missingEvidenceDetails=missing_evidence_details_list,
+        historicalGoalIds=historical_goal_ids_list,
         verifiedCount=summary["verifiedCount"],
         verifiedTargets=summary["verifiedTargets"],
         undoable=undoable,
@@ -1128,6 +1608,11 @@ def finish(
         goalCoverage=summary["goalCoverage"],
         operationVerified=summary["operationVerified"],
         allGoalsVerified=summary["allGoalsVerified"],
+        codeWriteVerified=code_write_verified,
+        playtestVerified=playtest_verified,
+        verificationSummary=verification_summary,
+        missingEvidenceDetails=missing_evidence_details_list,
+        historicalGoalIds=historical_goal_ids_list,
         verifiedCount=summary["verifiedCount"],
         verifiedTargets=summary["verifiedTargets"],
         undoable=undoable,

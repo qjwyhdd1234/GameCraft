@@ -140,6 +140,125 @@ def resolve_model_rate(model: str) -> dict[str, Any] | None:
     return best
 
 
+def _has_nonneg_num(val: Any) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and val >= 0
+
+
+def _first_present_num(mapping: dict[str, Any], *keys: str) -> int | None:
+    if not isinstance(mapping, dict):
+        return None
+    for k in keys:
+        val = mapping.get(k)
+        if _has_nonneg_num(val):
+            return max(0, int(val))
+    return None
+
+
+def _aggregate_field_status(statuses: list[str]) -> str:
+    if not statuses:
+        return "unknown"
+    known_count = sum(1 for s in statuses if s == "known")
+    if known_count == 0:
+        return "unknown"
+    if known_count == len(statuses):
+        return "known"
+    return "partial"
+
+
+def _resolve_usage_source(raw_usage: dict[str, Any] | None, source: str = "generic") -> str:
+    u = raw_usage if isinstance(raw_usage, dict) else {}
+    if source == "gemini_api" or "promptTokenCount" in u:
+        return "gemini"
+    if source in ("cli_claude", "anthropic") or "cache_read_input_tokens" in u or "cache_creation_input_tokens" in u:
+        return "anthropic"
+    return str(source or "generic")
+
+
+def inspect_usage_field_status(raw_usage: dict[str, Any] | None, *, source: str = "generic") -> dict[str, str]:
+    """Classify each normalized usage field as 'known' (including explicit 0) or 'unknown' (absent/None)."""
+    u = raw_usage if isinstance(raw_usage, dict) else {}
+    if not u:
+        return {
+            "promptTokens": "unknown",
+            "completionTokens": "unknown",
+            "cachedTokens": "unknown",
+            "invisibleTokens": "unknown",
+            "cacheWriteTokens": "unknown",
+            "totalTokens": "unknown",
+        }
+    src = _resolve_usage_source(u, source)
+    if src == "cli_agy":
+        p_ok = _first_present_num(u, "input_tokens") is not None
+        c_ok = _first_present_num(u, "cache_read_tokens") is not None
+        cw_ok = _first_present_num(u, "cache_write_tokens", "cache_creation_input_tokens") is not None
+        out_ok = _first_present_num(u, "output_tokens") is not None
+        inv_ok = _first_present_num(u, "thinking_tokens") is not None
+        tot_ok = _first_present_num(u, "total_tokens") is not None or (p_ok and out_ok)
+    elif src == "cli_codex":
+        p_ok = _first_present_num(u, "input_tokens") is not None
+        c_ok = _first_present_num(u, "cached_input_tokens", "cache_read_tokens") is not None
+        cw_ok = _first_present_num(u, "cache_write_tokens") is not None
+        out_ok = _first_present_num(u, "output_tokens") is not None
+        inv_ok = _first_present_num(u, "reasoning_output_tokens", "thinking_tokens") is not None
+        tot_ok = _first_present_num(u, "total_tokens") is not None or (p_ok and out_ok)
+    elif src == "anthropic":
+        out_details = u.get("output_tokens_details") if isinstance(u.get("output_tokens_details"), dict) else {}
+        p_ok = _first_present_num(u, "input_tokens") is not None
+        c_ok = _first_present_num(u, "cache_read_input_tokens", "cache_read_tokens") is not None
+        cw_ok = _first_present_num(u, "cache_creation_input_tokens", "cache_write_tokens") is not None
+        out_ok = _first_present_num(u, "output_tokens") is not None
+        inv_ok = (_first_present_num(u, "thinking_tokens") is not None) or (_first_present_num(out_details, "thinking_tokens") is not None)
+        tot_ok = _first_present_num(u, "total_tokens") is not None or (p_ok and out_ok)
+    elif src == "cli_gemini":
+        p_ok = _first_present_num(u, "input_tokens", "prompt_tokens", "input") is not None
+        c_ok = _first_present_num(u, "cached", "cached_tokens", "cache_read_tokens") is not None
+        cw_ok = _first_present_num(u, "cache_write_tokens") is not None
+        out_ok = _first_present_num(u, "output_tokens", "completion_tokens", "output") is not None
+        inv_ok = _first_present_num(u, "thoughts", "thinking_tokens") is not None
+        tot_ok = _first_present_num(u, "total_tokens") is not None or (p_ok and out_ok)
+    elif src == "gemini":
+        p_ok = _first_present_num(u, "promptTokenCount") is not None
+        c_ok = _first_present_num(u, "cachedContentTokenCount") is not None
+        cw_ok = False
+        out_ok = _first_present_num(u, "candidatesTokenCount") is not None
+        inv_ok = _first_present_num(u, "thoughtsTokenCount") is not None
+        tot_ok = _first_present_num(u, "totalTokenCount") is not None or (p_ok and out_ok)
+    else:
+        prompt_details = u.get("prompt_tokens_details") or u.get("input_tokens_details") or {}
+        comp_details = u.get("completion_tokens_details") or u.get("output_tokens_details") or {}
+        pd = prompt_details if isinstance(prompt_details, dict) else {}
+        cd = comp_details if isinstance(comp_details, dict) else {}
+        p_ok = _first_present_num(u, "prompt_tokens", "input_tokens") is not None
+        c_ok = (_first_present_num(pd, "cached_tokens") is not None) or (_first_present_num(u, "cache_read_tokens", "cached_tokens", "cached_input_tokens") is not None)
+        cw_ok = (_first_present_num(pd, "cache_write_tokens") is not None) or (_first_present_num(u, "cache_write_tokens") is not None)
+        out_ok = _first_present_num(u, "completion_tokens", "output_tokens") is not None
+        inv_ok = (_first_present_num(cd, "reasoning_tokens", "thinking_tokens") is not None) or (_first_present_num(u, "thinking_tokens", "reasoning_tokens", "reasoning_output_tokens") is not None)
+        tot_ok = _first_present_num(u, "total_tokens") is not None or (p_ok and out_ok)
+    return {
+        "promptTokens": "known" if p_ok else "unknown",
+        "completionTokens": "known" if out_ok else "unknown",
+        "cachedTokens": "known" if c_ok else "unknown",
+        "invisibleTokens": "known" if inv_ok else "unknown",
+        "cacheWriteTokens": "known" if cw_ok else "unknown",
+        "totalTokens": "known" if tot_ok else "unknown",
+    }
+
+
+def normalize_usage_optional(raw_usage: dict[str, Any] | None, *, source: str = "generic") -> dict[str, int | None]:
+    """Normalize usage while preserving None for unknown fields and 0 for explicitly reported zero."""
+    status = inspect_usage_field_status(raw_usage, source=source)
+    norm = normalize_usage(raw_usage, source=source)
+    return {
+        "uncachedInputTokens": norm["uncachedInputTokens"] if status["promptTokens"] == "known" else None,
+        "cacheReadTokens": norm["cacheReadTokens"] if status["cachedTokens"] == "known" else None,
+        "cacheWriteTokens": norm["cacheWriteTokens"] if status["cacheWriteTokens"] == "known" else None,
+        "inputTokens": norm["inputTokens"] if status["promptTokens"] == "known" else None,
+        "outputTokens": norm["outputTokens"] if status["completionTokens"] == "known" else None,
+        "thinkingTokens": norm["thinkingTokens"] if status["invisibleTokens"] == "known" else None,
+        "totalTokens": norm["totalTokens"] if status["totalTokens"] == "known" else None,
+    }
+
+
 def normalize_usage(raw_usage: dict[str, Any] | None, *, source: str = "generic") -> dict[str, int]:
     """Normalize heterogeneous CLI/API usage dicts into unified token counters."""
     u = raw_usage if isinstance(raw_usage, dict) else {}
@@ -335,6 +454,9 @@ class TurnMetricsAccumulator:
         self._any_pricing_matched = False
         self._has_per_call_cost = False
         self._last_rate: dict[str, Any] | None = None
+        self._field_statuses: list[dict[str, str]] = []
+        self._cache_read_known_sum = 0
+        self._cache_read_has_known = False
 
     def set_model(self, model: str) -> None:
         if model and model.strip():
@@ -397,6 +519,11 @@ class TurnMetricsAccumulator:
         if model:
             self.set_model(model)
         norm = normalize_usage(raw, source=source)
+        field_status = inspect_usage_field_status(raw, source=source)
+        self._field_statuses.append(field_status)
+        if field_status["cachedTokens"] == "known":
+            self._cache_read_has_known = True
+            self._cache_read_known_sum += norm["cacheReadTokens"]
         # Providers may explicitly report zero. Empty or unrelated stats are unknown.
         has_usage = any(
             isinstance(raw.get(key), (int, float)) and not isinstance(raw[key], bool) and raw[key] >= 0
@@ -415,6 +542,8 @@ class TurnMetricsAccumulator:
             "effectiveEffort": effective_effort or None, "cliProcessStarted": cli_process_started,
             "innerLlmCalls": inner_llm_calls, "responded": responded,
             "usage": norm if has_usage else None,
+            "usageFieldStatus": dict(field_status),
+            "cacheReadStatus": field_status["cachedTokens"],
         })
         if not has_usage:
             return
@@ -443,7 +572,16 @@ class TurnMetricsAccumulator:
         dur = round(duration_sec if duration_sec is not None else (time.perf_counter() - self.t0), 2)
         total_in = self.uncached_in + self.cache_read + self.cache_write
         total_tok = self.total_tokens
-        cache_hit_pct = round((self.cache_read / total_in) * 100.0, 1) if total_in > 0 else 0.0
+        usage_field_status = {
+            k: _aggregate_field_status([s[k] for s in self._field_statuses])
+            for k in ("promptTokens", "completionTokens", "cachedTokens", "invisibleTokens", "cacheWriteTokens")
+        }
+        cache_read_status = usage_field_status["cachedTokens"]
+        cache_hit_pct = (
+            round((self.cache_read / total_in) * 100.0, 1)
+            if (total_in > 0 and cache_read_status in ("known", "partial"))
+            else None
+        )
         usage_dict: dict[str, int | None] = {
             "uncachedInputTokens": self.uncached_in,
             "cacheReadTokens": self.cache_read,
@@ -491,7 +629,11 @@ class TurnMetricsAccumulator:
             "innerLlmCalls": count_known("innerLlmCalls"),
             "usage": usage_dict if self.usage_reports else None,
             **usage_dict,
-            "cacheHitPct": cache_hit_pct if total_in else None,
+            "usageFieldStatus": usage_field_status,
+            "cacheFieldStatus": cache_read_status,
+            "cacheReadStatus": cache_read_status,
+            "cacheReadTokensKnown": self._cache_read_known_sum if self._cache_read_has_known else None,
+            "cacheHitPct": cache_hit_pct,
             "costUsd": cost_info["costUsd"],
             "cacheSavedUsd": cost_info["cacheSavedUsd"],
             "pricingMatched": cost_info["pricingMatched"],

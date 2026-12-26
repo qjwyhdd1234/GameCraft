@@ -8,10 +8,11 @@ from dataclasses import asdict
 from pathlib import Path
 
 from ..telemetry import TurnMetricsAccumulator
-from . import delivery, intake, playtest, read_freshness, scene, tools, transactions
+from . import delivery, intake, playtest, read_freshness, scene, tasks as tasks_mod, tools, transactions
 from .telemetry import TurnTelemetry
 from .contracts import (
     Decision,
+    INACTIVE_GOAL_STATUSES,
     digest,
     encode,
     infer_operation_effect,
@@ -19,7 +20,9 @@ from .contracts import (
     infer_read_query_key,
     infer_write_intent_digest,
     normalize_target,
+    revise_goals,
     uid,
+    validate_goal_binding,
 )
 
 SYSTEM = """你是 GameCraft 后台游戏开发 Agent。每次只输出一个原始 JSON 对象，无 Markdown。
@@ -103,6 +106,51 @@ _PRESERVED_SUMMARY_KEYS = (
     "writtenBytes",
     "changedLines",
     "changeSummary",
+    # Group B: evidence receipt summary & pagination
+    "receiptSummary",
+    "receiptState",
+    "lastRun",
+    "currentRunId",
+    "targetKind",
+    "hasOperationReceipt",
+    "hasWorkflow",
+    "totalEvents",
+    "returnedCount",
+    "pageStartSeq",
+    "pageEndSeq",
+    "hasOlder",
+    "hasNewer",
+    "prevCursor",
+    "direction",
+    "operationsCount",
+    "writesCount",
+    "verifiedWritesCount",
+    "undoRequestedCount",
+    "undoableCount",
+    "currentlyUndoableCount",
+    # Group C: conflict diagnostics & controlled partial recovery
+    "conflictDiagnostics",
+    "recoveryPlanId",
+    "diffPreview",
+    "preservedManualEdits",
+    "revertedLineRange",
+    "candidateDigest",
+    "expiresAt",
+    "requiresUserConfirmation",
+    "compensatesOperationId",
+    "directUndoAvailable",
+    "partialRecoveryEligible",
+    "overlapDetected",
+    "cannotRecoverReason",
+    "proposedDiffPreview",
+    "suggestedNextAction",
+    "subsequentWriteConflict",
+    "needsReread",
+    "hasHistoricalUndoRecord",
+    "trustedDiffAvailable",
+    "versionMatches",
+    "expectedAfterVersion",
+    "currentVersion",
 )
 
 
@@ -125,7 +173,164 @@ def _visual_state(ctx: dict) -> dict:
     return vs
 
 
-_INTERNAL_RESULT_FIELDS = frozenset({"undoToken", "before", "after", "_visualAttachment"})
+_INTERNAL_RESULT_FIELDS = frozenset({
+    "undoToken",
+    "_internalUndoToken",
+    "candidateContent",
+    "sourceUndoToken",
+    "before",
+    "after",
+    "_visualAttachment",
+})
+
+
+_OBS_VOLATILE_KEYS = frozenset({
+    "ts",
+    "timestamp",
+    "createdAt",
+    "updatedAt",
+    "capturedAt",
+    "finishedAt",
+    "startedAt",
+    "at",
+    "duration_sec",
+    "durationSec",
+    "elapsedSec",
+    "latencyMs",
+    "continuationRef",
+    "continuationExpiresAt",
+    "recoveryPlanId",
+    "expiresAt",
+    "callId",
+    "requestId",
+    "attemptId",
+    "reusedObservation",
+    "compacted",
+})
+
+
+def _strip_obs_noise(obj):
+    if isinstance(obj, dict):
+        out = {}
+        for k, v in obj.items():
+            if k in _OBS_VOLATILE_KEYS or k in _INTERNAL_RESULT_FIELDS:
+                continue
+            out[k] = _strip_obs_noise(v)
+        return out
+    if isinstance(obj, list):
+        return [_strip_obs_noise(item) for item in obj]
+    return obj
+
+
+def _slice_coverage_sig(
+    path: str,
+    version: str,
+    start_line,
+    end_line,
+    char_offset,
+    content,
+    *,
+    eof: bool = False,
+    next_cursor=None,
+    returned_lines=None,
+    returned_chars=None,
+    max_chars=None,
+) -> tuple:
+    has_content = isinstance(content, str)
+    c_len = len(content) if has_content else None
+    c_hash = hashlib.sha256(content.encode("utf-8", errors="replace")).hexdigest()[:16] if has_content else ""
+    return (
+        path,
+        version,
+        start_line,
+        end_line,
+        char_offset or 0,
+        c_len,
+        c_hash,
+        bool(eof),
+        str(next_cursor or ""),
+        returned_lines,
+        returned_chars,
+        max_chars,
+    )
+
+
+def _canonical_obs_fingerprint(tname: str, targs: dict | None, res: dict | None, *, scope_key: str = "") -> tuple:
+    """Stable content fingerprint across all read/observe tools (strips volatile noise)."""
+    args = targs if isinstance(targs, dict) else {}
+    r = res if isinstance(res, dict) else {}
+    data_obj = r.get("data") if isinstance(r.get("data"), dict) else {}
+    scope = str(args.get("scope") or scope_key or "").strip()
+    target = normalize_target(
+        r.get("target")
+        or r.get("path")
+        or args.get("path")
+        or data_obj.get("target")
+        or args.get("taskId")
+        or args.get("operationId")
+        or args.get("runId")
+        or args.get("evidenceId")
+        or ""
+    )
+    ok_flag = bool(r.get("ok"))
+    err_code = str(r.get("errorCode") or r.get("code") or "").strip()
+    rev = str(
+        r.get("version")
+        or r.get("sourceRevision")
+        or r.get("versionId")
+        or data_obj.get("version")
+        or data_obj.get("sourceRevision")
+        or ""
+    ).strip()
+    args_dig = digest(_strip_obs_noise(args))
+    payload_for_hash: dict = {
+        "ok": ok_flag,
+        "status": r.get("status"),
+        "errorCode": err_code,
+        "rev": rev,
+    }
+    if not ok_flag:
+        payload_for_hash["summary"] = str(r.get("summary") or r.get("error") or "")[:240]
+    else:
+        for k in (
+            "summary",
+            "content",
+            "matches",
+            "totalMatches",
+            "files",
+            "entries",
+            "items",
+            "events",
+            "operations",
+            "total",
+            "count",
+            "returned",
+            "returnedCount",
+            "totalEvents",
+            "pageStartSeq",
+            "pageEndSeq",
+            "hasMore",
+            "hasOlder",
+            "hasNewer",
+            "nextCursor",
+            "prevCursor",
+            "receiptState",
+            "receiptSummary",
+            "lastRun",
+            "currentRunId",
+            "truncated",
+            "eof",
+            "startLine",
+            "endLine",
+            "charOffset",
+            "totalLines",
+            "lineCount",
+        ):
+            if k in r and r[k] is not None:
+                payload_for_hash[k] = _strip_obs_noise(r[k])
+        if data_obj:
+            payload_for_hash["data"] = _strip_obs_noise(data_obj)
+    return (scope, str(tname or ""), target, args_dig, ok_flag, err_code, rev, digest(payload_for_hash))
 
 
 def _strip_internal_fields(obj):
@@ -193,10 +398,15 @@ def _compact_result_entry(entry):
               "path", "version", "baseVersion", "writtenBytes", "changedLines", "changeSummary",
               "startLine", "endLine", "totalLines", "lineCount", "charOffset",
               "nextStartLine", "eof", "artifactId", "sourceRevision", "artifactDigest",
-              "verifiedLevel", "changedKeys", "nextCursor", "hasMore", "truncated",
-              "reusedObservation", "mutated", "verified", "undoable"):
+              "verifiedLevel", "changedKeys", "nextCursor", "prevCursor", "hasMore", "hasOlder", "hasNewer",
+              "truncated", "reusedObservation", "mutated", "verified", "undoable",
+              "receiptSummary", "receiptState", "lastRun", "currentRunId", "targetKind",
+              "totalEvents", "returnedCount", "pageStartSeq", "pageEndSeq", "direction",
+              "conflictDiagnostics", "recoveryPlanId", "diffPreview", "preservedManualEdits",
+              "revertedLineRange", "candidateDigest", "expiresAt", "requiresUserConfirmation",
+              "compensatesOperationId"):
         if k in entry and entry[k] is not None:
-            out[k] = entry[k]
+            out[k] = _strip_internal_fields(entry[k])
     if (
         entry.get("tool") in ("project.read", "project.read_range")
         and "lineCount" not in out
@@ -272,8 +482,17 @@ def _compact_result_entry(entry):
         data_obj = {"items": entry["items"]}
     if isinstance(data_obj, dict):
         slim_data = {
-            k: data_obj[k]
-            for k in ("targetRef", "evidenceId", "nextCursor", "hasMore", "errorCode", "modelId", "draftId", "versionId", "targetAcquisition", "totalParts", "returnedParts")
+            k: _strip_internal_fields(data_obj[k])
+            for k in (
+                "targetRef", "evidenceId", "nextCursor", "prevCursor", "hasMore", "hasOlder", "hasNewer",
+                "errorCode", "modelId", "draftId", "versionId", "targetAcquisition", "totalParts", "returnedParts",
+                "receiptSummary", "receiptState", "lastRun", "currentRunId", "targetKind",
+                "hasOperationReceipt", "hasWorkflow", "totalEvents", "returnedCount",
+                "pageStartSeq", "pageEndSeq", "direction", "truncated",
+                "conflictDiagnostics", "recoveryPlanId", "diffPreview", "preservedManualEdits",
+                "revertedLineRange", "baseVersion", "candidateDigest", "expiresAt",
+                "requiresUserConfirmation", "compensatesOperationId",
+            )
             if k in data_obj and data_obj[k] is not None
         }
         raw_items = data_obj.get("items")
@@ -428,6 +647,7 @@ _DYNAMIC_SUFFIX_KEYS = (
     "ledger",
     "preview",
     "results",
+    "unresolvedSummary",
     "budget",
 )
 
@@ -769,10 +989,10 @@ def _compact_results_list(results: list, *, latest_batch_size: int = 0) -> list:
             mut_flag is True
             or (
                 mut_flag is None
-                and tool_name in ("project.patch", "project.replace_file", "project.create", "operation.undo", "web.initialize")
+                and tool_name in ("project.patch", "project.replace_file", "project.create", "operation.undo", "operation.recover", "web.initialize")
             )
         )
-        if tool_name in ("project.patch", "project.replace_file", "project.create") and is_mut_ok:
+        if tool_name in ("project.patch", "project.replace_file", "project.create", "operation.recover") and is_mut_ok:
             nt = normalize_target(entry.get("path") or entry.get("target") or "")
             if nt:
                 mutated_paths.add(nt)
@@ -1857,11 +2077,18 @@ async def run(agent, req):
     prompt_max_chars = 0
     prompt_sum_chars = 0
     last_prompt_breakdown: dict = {}
-    active_task = ctx.get("activeTask") if isinstance(ctx.get("activeTask"), dict) else None
-    task_id = str(active_task.get("id") or "") if active_task else ""
+    task_ctx = tasks_mod.build_session_task_context(
+        agent,
+        pid,
+        sid,
+        active_task=ctx.get("activeTask") if isinstance(ctx.get("activeTask"), dict) else None,
+        include_project_continuity=False,
+    )
+    active_task = task_ctx["activeTask"]
+    task_id = str(task_ctx["taskId"] or "")
     ctx["taskId"] = task_id
-    prior_verified = list(active_task.get("completedOps") or []) if active_task else []
-    turn_goals = list(active_task.get("goals") or []) if active_task else []
+    prior_verified = list(task_ctx["priorVerified"])
+    turn_goals = list(task_ctx["turnGoals"])
     valid = 0
     plan_consumed = False
     pending_approval = None
@@ -1872,10 +2099,15 @@ async def run(agent, req):
     read_cache: dict = {}
     # Per-turn concise objective ledger (invalidated on revision changes; zero keyword routing)
     ledger_files_read: dict[str, dict] = {}
+    ledger_read_slice_sigs: set[tuple] = set()
     ledger_web: dict = {}
     disk_issues_by_key: dict[tuple[str, str, str, str], dict] = {}
     ledger_search_hits: dict[tuple[str, str], int] = {}
     ledger_seen_meta: set[tuple[str, str]] = set()
+    ledger_seen_obs_sigs: set[tuple] = set()
+    blocked_actions: list[dict] = []
+    confirmed_recovery_facts: list[dict] = []
+    goal_validation_issues: list[dict] = []
     goal_evidence: list[dict] = []
     failure_streak_sigs: list[tuple[str, str, str, str, str, str]] = []
     seen_write_fail_sigs: set[tuple[str, str, str, str, str, str]] = set()
@@ -1884,12 +2116,67 @@ async def run(agent, req):
     max_no_new_info_streak = 0
     reused_observations_count = 0
     repeated_tool_calls = 0
+    first_reject_at: float | None = None
+    first_reject_step: int | None = None
+    post_reject_model_wait_ms: float = 0.0
+    post_reject_decisions: int = 0
+    post_reject_tool_calls: int = 0
+    post_reject_known_tokens: int = 0
+    post_reject_has_known_tokens: bool = False
     first_write_sec: float | None = None
     first_build_sec: float | None = None
     first_interaction_verified_sec: float | None = None
     last_verify_ok_sec: float | None = None
     last_export_ok_sec: float | None = None
     acc = TurnMetricsAccumulator(**asdict(binding), lane="agent_runtime")
+
+    def _mark_first_reject(cur_step: int) -> None:
+        nonlocal first_reject_at, first_reject_step
+        if first_reject_at is None:
+            first_reject_at = time.monotonic()
+            first_reject_step = cur_step
+
+    def _record_blocked_action(tname: str, target_val: str, res: dict, summary_text: str) -> None:
+        err_code = str(res.get("errorCode") or res.get("code") or "").strip()
+        diag = res.get("conflictDiagnostics")
+        if not isinstance(diag, dict) and isinstance(res.get("data"), dict):
+            diag = res["data"].get("conflictDiagnostics")
+        item: dict = {
+            "tool": str(tname or ""),
+            "target": str(target_val or "")[:200],
+            "errorCode": err_code,
+            "reason": str(summary_text or "")[:240],
+        }
+        if isinstance(diag, dict):
+            safe_diag: dict = {}
+            for dk in (
+                "directUndoAvailable",
+                "hasHistoricalUndoRecord",
+                "partialRecoveryEligible",
+                "overlapDetected",
+                "trustedDiffAvailable",
+                "cannotRecoverReason",
+                "needsReread",
+                "requiresUserConfirmation",
+                "versionMatches",
+                "expectedAfterVersion",
+                "currentVersion",
+                "subsequentWriteConflict",
+                "suggestedNextAction",
+            ):
+                if dk in diag and diag[dk] is not None:
+                    safe_diag[dk] = _strip_internal_fields(diag[dk])
+            if safe_diag:
+                item["conflictDiagnostics"] = safe_diag
+        # Deduplicate exact same (tool, target, errorCode, reason) while keeping the newest diagnostics.
+        key = (item["tool"], item["target"], item["errorCode"], item["reason"])
+        for idx, existing in enumerate(blocked_actions):
+            if (existing.get("tool"), existing.get("target"), existing.get("errorCode"), existing.get("reason")) == key:
+                blocked_actions[idx] = item
+                return
+        blocked_actions.append(item)
+        if len(blocked_actions) > 8:
+            blocked_actions.pop(0)
 
     def _verify_expect_key(args: dict | None) -> str:
         if not isinstance(args, dict):
@@ -1966,6 +2253,12 @@ async def run(agent, req):
             repeated_tool_calls += 1
             return False
         if not res.get("ok"):
+            # Repeated identical rejections on the same (scope, tool, target, args, errorCode) provide no new info.
+            err_fp = _canonical_obs_fingerprint(tname, targs, res, scope_key=f"{pid}:{sid}")
+            if err_fp in ledger_seen_obs_sigs:
+                repeated_tool_calls += 1
+                return False
+            ledger_seen_obs_sigs.add(err_fp)
             return True
         if tname in ("web.status", "web.observe_frame"):
             _record_user_preview(turn_tel, res, ledger_web.get("latestVerify"))
@@ -1974,18 +2267,34 @@ async def run(agent, req):
             ver = str(res.get("version") or "")
             s_line = res.get("startLine")
             e_line = res.get("endLine")
+            c_off = res.get("charOffset")
+            content_val = res.get("content")
             eof = bool(res.get("eof", not res.get("truncated", False)))
             nc = res.get("nextCursor")
+            slice_sig = _slice_coverage_sig(
+                p,
+                ver,
+                s_line,
+                e_line,
+                c_off,
+                content_val,
+                eof=eof,
+                next_cursor=nc,
+                returned_lines=res.get("returnedLines"),
+                returned_chars=res.get("returnedChars"),
+                max_chars=targs.get("maxChars") if isinstance(targs, dict) else None,
+            )
             rng = f"{s_line}-{e_line}" if s_line is not None and e_line is not None else "full"
+            if c_off:
+                rng = f"{rng}@{c_off}"
+            if isinstance(content_val, str) and (targs.get("maxChars") is not None or c_off):
+                rng = f"{rng}[{len(content_val)}]"
             prev = ledger_files_read.get(p)
-            is_new = True
-            if prev and prev.get("version") == ver:
-                if prev.get("eof") and rng in prev.get("ranges", []):
-                    is_new = False
-                    repeated_tool_calls += 1
-                elif rng in prev.get("ranges", []):
-                    is_new = False
-                    repeated_tool_calls += 1
+            is_new = slice_sig not in ledger_read_slice_sigs
+            if not is_new:
+                repeated_tool_calls += 1
+            else:
+                ledger_read_slice_sigs.add(slice_sig)
             entry = prev if (prev and prev.get("version") == ver) else {"version": ver, "ranges": [], "eof": False}
             if rng not in entry["ranges"]:
                 entry["ranges"] = (entry["ranges"] + [rng])[-6:]
@@ -2008,22 +2317,24 @@ async def run(agent, req):
                         "version": it.get("revision") or it.get("version"),
                         "startLine": it.get("startLine"),
                         "endLine": it.get("endLine"),
+                        "charOffset": it.get("charOffset"),
+                        "content": it.get("content"),
+                        "returnedLines": it.get("returnedLines"),
+                        "returnedChars": it.get("returnedChars"),
                         "eof": it.get("eof"),
                         "truncated": it.get("truncated"),
                         "nextCursor": it.get("nextCursor"),
                     }
                     if _record_read_ledger("project.read_range", {"path": it.get("path")}, sub, False):
                         any_new = True
+            if not items:
+                fp = _canonical_obs_fingerprint(tname, targs, res, scope_key=f"{pid}:{sid}")
+                if fp in ledger_seen_obs_sigs:
+                    repeated_tool_calls += 1
+                    return False
+                ledger_seen_obs_sigs.add(fp)
+                return True
             return any_new
-        if tname == "project.search":
-            key = (normalize_target(targs.get("path") or "."), str(targs.get("query") or "").strip())
-            prev_cnt = ledger_search_hits.get(key)
-            cur_cnt = int(res.get("totalMatches") or len(res.get("matches") or []))
-            ledger_search_hits[key] = cur_cnt
-            if prev_cnt is not None and prev_cnt == cur_cnt:
-                repeated_tool_calls += 1
-                return False
-            return True
         if tname == "web.inspect":
             rev = str(res.get("sourceRevision") or "")
             if ledger_web.get("inspectedRevision") == rev and rev:
@@ -2031,14 +2342,17 @@ async def run(agent, req):
                 return False
             ledger_web["inspectedRevision"] = rev
             return True
-        if tname in ("evidence.read", "operation.history", "web.status", "web.logs"):
-            sig = str(targs.get("evidenceId") or targs.get("limit") or res.get("summary") or "")[:120]
-            mkey = (tname, sig)
-            if mkey in ledger_seen_meta:
-                repeated_tool_calls += 1
-                return False
-            ledger_seen_meta.add(mkey)
-            return True
+        # All other read/observe tools (including task.inspect, operation.history, evidence.read,
+        # project.list, project.search, web.status, web.logs, tools.*, etc.) use canonical content
+        # fingerprinting so unchanged repeats never silently reset no_new_info_streak.
+        fp = _canonical_obs_fingerprint(tname, targs, res, scope_key=f"{pid}:{sid}")
+        if tname == "project.search":
+            key = (normalize_target(targs.get("path") or "."), str(targs.get("query") or "").strip())
+            ledger_search_hits[key] = int(res.get("totalMatches") or len(res.get("matches") or []))
+        if fp in ledger_seen_obs_sigs:
+            repeated_tool_calls += 1
+            return False
+        ledger_seen_obs_sigs.add(fp)
         return True
 
     def _invalidate_ledger_on_write(tname: str, target_path: str, res: dict, targs: dict | None = None) -> None:
@@ -2046,7 +2360,7 @@ async def run(agent, req):
         nonlocal last_verify_ok_sec, last_export_ok_sec, post_verify_observe_streak
         now_rel = round(time.monotonic() - start, 3)
         post_verify_observe_streak = 0
-        if tname in ("project.create", "project.patch", "project.replace_file", "project.commit_stage", "web.initialize", "operation.undo"):
+        if tname in ("project.create", "project.patch", "project.replace_file", "project.commit_stage", "web.initialize", "operation.undo", "operation.recover"):
             if tname == "project.commit_stage":
                 # Invalidate read/web ledgers on committed, partial, unknown, and rolled_back stage commits.
                 if res.get("ok") is True and res.get("mutated"):
@@ -2055,8 +2369,10 @@ async def run(agent, req):
                 elif res.get("status") not in ("partial", "unknown", "rolled_back"):
                     return
                 ledger_files_read.clear()
+                ledger_read_slice_sigs.clear()
                 ledger_search_hits.clear()
                 ledger_seen_meta.clear()
+                ledger_seen_obs_sigs.clear()
                 for bk in ("latestBuild", "latestVerify", "latestExport"):
                     if isinstance(ledger_web.get(bk), dict):
                         if bk == "latestExport" and ledger_web[bk].get("explicitArtifactRequested"):
@@ -2071,10 +2387,13 @@ async def run(agent, req):
             nt = normalize_target(target_path)
             if nt:
                 ledger_files_read.pop(nt, None)
+                ledger_read_slice_sigs.difference_update({s for s in ledger_read_slice_sigs if s[0] == nt})
             if tname in ("web.initialize", "operation.undo"):
                 ledger_files_read.clear()
+                ledger_read_slice_sigs.clear()
             ledger_search_hits.clear()
             ledger_seen_meta.clear()
+            ledger_seen_obs_sigs.clear()
             for bk in ("latestBuild", "latestVerify", "latestExport"):
                 if isinstance(ledger_web.get(bk), dict):
                     if bk == "latestExport" and ledger_web[bk].get("explicitArtifactRequested"):
@@ -2300,6 +2619,97 @@ async def run(agent, req):
                 "自主决定立即 finish 交付、补充特定缺失证据、更换策略或 clarify 询问用户。"
             )
         return out if out else None
+
+    def _build_unresolved_summary(cur_step: int, elapsed_sec: float, acc_snap: dict) -> dict | None:
+        confirmed_facts: list[dict] = []
+        if intake.read_only(ctx):
+            confirmed_facts.append({"kind": "read_only_mode", "readOnly": True})
+        for w in verified_writes[-4:]:
+            if isinstance(w, dict):
+                fact = {"kind": "verified_write", "tool": w.get("tool"), "target": w.get("target")}
+                if w.get("version"):
+                    fact["version"] = w["version"]
+                confirmed_facts.append(fact)
+        for rf in confirmed_recovery_facts[-2:]:
+            confirmed_facts.append(dict(rf))
+        for p, meta in list(ledger_files_read.items())[-2:]:
+            if isinstance(meta, dict) and meta.get("version"):
+                confirmed_facts.append({"kind": "file_version", "path": p, "version": meta["version"]})
+        confirmed_facts = confirmed_facts[:8]
+
+        blocked_out = [dict(x) for x in blocked_actions[-6:]]
+        stale_items = _collect_stale_web_evidence()
+        unsat_goals: list[dict] = []
+        if turn_goals:
+            failed_wt = {
+                normalize_target(f.get("target", ""))
+                for f in unresolved_failures
+                if f.get("effect", "modify") != "read" and f.get("target")
+            }
+            _cov, unsat_goals = delivery.evaluate_goals(
+                turn_goals,
+                goal_evidence=goal_evidence,
+                all_verified_writes=list(prior_verified) + list(verified_writes),
+                failed_write_targets=failed_wt,
+                unresolved_failures=[f for f in unresolved_failures if not f.get("superseded")],
+                project_id=pid,
+            )
+        missing_ev: list[dict] = []
+        if unsat_goals or stale_items or unresolved_failures:
+            raw_missing = delivery.build_missing_evidence_details(
+                unsat_goals,
+                stale_evidence_items=stale_items,
+                blocking_failures=[f for f in unresolved_failures if not f.get("superseded") and f.get("effect", "modify") != "read"],
+            )
+            missing_ev = raw_missing[:6]
+
+        preconditions: list[str] = []
+        for ba in blocked_out:
+            diag = ba.get("conflictDiagnostics") if isinstance(ba.get("conflictDiagnostics"), dict) else {}
+            code = str(ba.get("errorCode") or "").lower()
+            if diag.get("partialRecoveryEligible"):
+                preconditions.append("preview_and_confirm_partial_recovery")
+            if diag.get("needsReread"):
+                preconditions.append("file_revision_updated_or_reread")
+            if code == "operation_not_found":
+                preconditions.append("switch_to_owning_session_or_verify_operation_id")
+            if code in ("recovery_plan_expired", "recovery_plan_conflict", "base_version_mismatch"):
+                preconditions.append("regenerate_recovery_preview_from_latest_revision")
+        if goal_validation_issues:
+            preconditions.append("revise_invalid_goal_bindings")
+        if stale_items:
+            preconditions.append("rerun_verification_after_write")
+        # Deduplicate while preserving order
+        seen_pc: set[str] = set()
+        dedup_pc = []
+        for pc in preconditions:
+            if pc not in seen_pc:
+                seen_pc.add(pc)
+                dedup_pc.append(pc)
+        dedup_pc = dedup_pc[:6]
+
+        if not (confirmed_facts or blocked_out or missing_ev or dedup_pc or no_new_info_streak > 0 or cur_step > 1):
+            return None
+        usage_status = "unknown"
+        if acc_snap.get("usageReports", 0) > 0:
+            usage_status = "known" if acc_snap.get("usageReports") == acc_snap.get("modelRequests") else "partial"
+        return {
+            "confirmedFacts": confirmed_facts,
+            "blockedOrUnavailableActions": blocked_out,
+            "missingEvidence": missing_ev,
+            "retryPreconditions": dedup_pc,
+            "budgetSnapshot": {
+                "stepsUsed": max(0, cur_step - 1),
+                "maxSteps": int(getattr(policy, "max_steps_per_turn", 16) or 16),
+                "elapsedSec": round(elapsed_sec, 1),
+                "maxSec": 420,
+                "knownTokensUsed": acc_snap.get("totalTokens") if usage_status != "unknown" else None,
+                "usageStatus": usage_status,
+                "cacheReadStatus": acc_snap.get("cacheReadStatus") or "unknown",
+                "noNewInfoStreak": no_new_info_streak,
+                "maxNoNewInfoStreak": max_no_new_info_streak,
+            },
+        }
     turn_tel = TurnTelemetry(
         turn_id=rid,
         project_id=pid,
@@ -2514,6 +2924,10 @@ async def run(agent, req):
                     raise asyncio.CancelledError
                 edits.extend(n["text"] for n in notes if isinstance(n, dict) and n.get("text"))
                 ctx["instruction"] = "\n".join([req["user_text"], *edits])
+                ledger_seen_obs_sigs.clear()
+                ledger_seen_meta.clear()
+                ledger_read_slice_sigs.clear()
+                no_new_info_streak = 0
                 agent.journal.event(rid, "steer", {"count": len(edits)})
                 await emit({"type": "steer_applied", "notes": notes})
             if vp_stream is not None and hasattr(vp_stream, "get_highlight_snapshot"):
@@ -2546,7 +2960,8 @@ async def run(agent, req):
             if not ctx["context_ok"]():
                 raise ValueError("当前工程或会话已改变，已停止。")
             elapsed_now = time.monotonic() - start
-            tokens_now = int(acc.finalize().get("totalTokens") or 0)
+            acc_snap = acc.finalize()
+            tokens_now = int(acc_snap.get("totalTokens") or 0)
             max_steps_now = int(getattr(policy, "max_steps_per_turn", 16) or 16)
             max_tokens_now = int(getattr(policy, "max_tokens_per_turn", 600000) or 600000)
             budget_ok, _budget_msg = policy.check_turn_budget(step, tokens_now)
@@ -2590,6 +3005,11 @@ async def run(agent, req):
                 base["ledger"] = ledger_view
             else:
                 base.pop("ledger", None)
+            unresolved_summary = _build_unresolved_summary(step, elapsed_now, acc_snap)
+            if unresolved_summary:
+                base["unresolvedSummary"] = unresolved_summary
+            else:
+                base.pop("unresolvedSummary", None)
             base["budget"] = {
                 "step": step,
                 "maxSteps": max_steps_now,
@@ -2622,6 +3042,8 @@ async def run(agent, req):
             last_prompt_breakdown = prompt_breakdown
             await status(f"{binding.model} · 第 {step} 次决策 · 正在等待模型")
             model_tick = time.monotonic()
+            attempts_before_step = len(acc.attempts)
+            decision_after_reject = first_reject_at is not None
             ctx["_currentPromptBreakdown"] = prompt_breakdown
             ctx["_currentDecisionStep"] = step
             model_prompt_text = serialize_model_payload(compact_payload)
@@ -2629,7 +3051,16 @@ async def run(agent, req):
                 async with asyncio.timeout(max(0, 420 - (time.monotonic() - start))):
                     raw = await decide(client, model_prompt_text, acc, ctx, agent)
             finally:
-                model_total_sec += time.monotonic() - model_tick
+                model_step_sec = time.monotonic() - model_tick
+                model_total_sec += model_step_sec
+                if decision_after_reject:
+                    post_reject_decisions += 1
+                    post_reject_model_wait_ms += model_step_sec * 1000.0
+                    for new_att in acc.attempts[attempts_before_step:]:
+                        att_u = new_att.get("usage") if isinstance(new_att, dict) else None
+                        if isinstance(att_u, dict) and att_u.get("totalTokens") is not None:
+                            post_reject_has_known_tokens = True
+                            post_reject_known_tokens += int(att_u["totalTokens"])
             post_hl_ver = vp_stream.get_highlight_version() if vp_stream is not None and hasattr(vp_stream, "get_highlight_version") else 0
             if agent.steer_broker.has_pending(sid) or post_hl_ver != step_start_hl_ver:
                 ctx.pop("_lastVisualAttemptImages", None)
@@ -2689,39 +3120,84 @@ async def run(agent, req):
                     vs["visualReviewed"] = False
                     vs["reviewStatus"] = "unconfirmed"
             if d.goals:
-                old_goals = list(active_task.get("goals") or []) if isinstance(active_task, dict) else []
-                old_targets = {
-                    normalize_target(g.get("target", ""))
-                    for g in old_goals
-                    if isinstance(g, dict) and g.get("target")
-                }
-                new_targets = {
-                    normalize_target(g.get("target", ""))
-                    for g in d.goals
-                    if isinstance(g, dict) and g.get("target")
-                }
-                explicitly_same_task = bool(task_id and d.taskId and d.taskId == task_id)
-                disjoint_new_goals = bool(
-                    active_task
-                    and old_targets
-                    and new_targets
-                    and not (old_targets & new_targets)
-                    and not explicitly_same_task
-                )
-                if disjoint_new_goals:
-                    if hasattr(agent.journal, "pause_task"):
-                        agent.journal.pause_task(task_id, session=sid, project=pid)
-                    active_task = None
-                    task_id = ""
-                    ctx["taskId"] = ""
-                    prior_verified = []
-                    turn_goals = list(d.goals)
-                    if ensure_task("active") and hasattr(agent.journal, "record_task_progress"):
-                        active_task = agent.journal.record_task_progress(task_id, goals=turn_goals, run_id=rid)
-                else:
-                    turn_goals = _merge_goals(turn_goals, d.goals)
-                    if ensure_task("active") and hasattr(agent.journal, "record_task_progress"):
-                        active_task = agent.journal.record_task_progress(task_id, goals=turn_goals, run_id=rid)
+                valid_incoming_goals: list[dict] = []
+                invalid_goal_feedback: list[dict] = []
+                for g_item in d.goals:
+                    gv = validate_goal_binding(g_item)
+                    if gv.get("valid") and isinstance(gv.get("normalized"), dict):
+                        valid_incoming_goals.append(gv["normalized"])
+                    else:
+                        invalid_goal_feedback.append(
+                            {
+                                "code": gv.get("code"),
+                                "field": gv.get("field"),
+                                "reason": gv.get("reason"),
+                                "hint": gv.get("hint"),
+                                "goalId": str(g_item.get("goalId") or g_item.get("id") or "") if isinstance(g_item, dict) else "",
+                            }
+                        )
+                if invalid_goal_feedback:
+                    goal_validation_issues.extend(invalid_goal_feedback[-4:])
+                    del goal_validation_issues[:-8]
+                    results.append(
+                        {
+                            "ok": False,
+                            "errorCode": "INVALID_GOAL_BINDING",
+                            "summary": f"部分目标未通过可核验绑定校验，请根据 hints 修订：{invalid_goal_feedback[0].get('reason') or ''}",
+                            "data": {"goalValidationIssues": invalid_goal_feedback},
+                        }
+                    )
+                    if len(results) > 8:
+                        results.pop(0)
+                if valid_incoming_goals:
+                    old_goals = list(active_task.get("goals") or []) if isinstance(active_task, dict) else []
+                    old_active_goals = [
+                        g for g in old_goals
+                        if isinstance(g, dict) and str(g.get("status") or "").strip().lower() not in INACTIVE_GOAL_STATUSES
+                    ]
+                    old_targets = {
+                        normalize_target(g.get("target", ""))
+                        for g in old_active_goals
+                        if g.get("target")
+                    }
+                    new_targets = {
+                        normalize_target(g.get("target", ""))
+                        for g in valid_incoming_goals
+                        if isinstance(g, dict) and g.get("target")
+                    }
+                    explicitly_same_task = bool(task_id and d.taskId and d.taskId == task_id)
+                    has_revision_fields = any(
+                        isinstance(g, dict) and (g.get("action") or g.get("status") in INACTIVE_GOAL_STATUSES)
+                        for g in valid_incoming_goals
+                    )
+                    disjoint_new_goals = bool(
+                        active_task
+                        and old_targets
+                        and new_targets
+                        and not (old_targets & new_targets)
+                        and not explicitly_same_task
+                        and not has_revision_fields
+                    )
+                    if disjoint_new_goals:
+                        if hasattr(agent.journal, "pause_task"):
+                            agent.journal.pause_task(task_id, session=sid, project=pid)
+                        active_task = None
+                        task_id = ""
+                        ctx["taskId"] = ""
+                        prior_verified = []
+                        turn_goals = list(valid_incoming_goals)
+                        if ensure_task("active") and hasattr(agent.journal, "record_task_progress"):
+                            active_task = agent.journal.record_task_progress(task_id, goals=turn_goals, run_id=rid)
+                    elif has_revision_fields:
+                        rev_res = revise_goals(turn_goals, valid_incoming_goals)
+                        if rev_res.get("ok"):
+                            turn_goals = list(rev_res["goals"])
+                            if ensure_task("active") and hasattr(agent.journal, "record_task_progress"):
+                                active_task = agent.journal.record_task_progress(task_id, goals=turn_goals, run_id=rid)
+                    else:
+                        turn_goals = _merge_goals(turn_goals, valid_incoming_goals)
+                        if ensure_task("active") and hasattr(agent.journal, "record_task_progress"):
+                            active_task = agent.journal.record_task_progress(task_id, goals=turn_goals, run_id=rid)
             agent.journal.event(
                 rid,
                 "decision",
@@ -2781,6 +3257,8 @@ async def run(agent, req):
                     return call_item, res_item, dur_sec
 
                 batch_out = await asyncio.gather(*(_run_read_item(c) for c in d.calls))
+                if first_reject_at is not None:
+                    post_reject_tool_calls += len(batch_out)
                 latest_batch_size = len(batch_out)
                 tool_total_sec += time.monotonic() - batch_tick
                 batch_any_new = False
@@ -2806,6 +3284,9 @@ async def run(agent, req):
                     events.append(b_event)
                     agent.journal.event(rid, "tool", b_event)
                     await emit({"type": "tool_end", "id": f"{rid}_{step}_{idx}", **b_event})
+                    if not br.get("ok"):
+                        _mark_first_reject(step)
+                        _record_blocked_action(b_tool, b_target, br, b_summary)
                     if _record_read_ledger(b_tool, b_args, br, bool(br.get("reusedObservation"))):
                         batch_any_new = True
                     b_matched_paths: set[str] = set()
@@ -2996,9 +3477,14 @@ async def run(agent, req):
                     turn_tel.mark_first_useful()
                 elif not r.get("ok"):
                     turn_tel.mark_first_user_visible("error")
+            if first_reject_at is not None:
+                post_reject_tool_calls += 1
             summary = str(r.get("summary") or r.get("error") or "")[:460]
             op_target = str(r.get("target") or infer_operation_target(d.tool, d.args, r))
             op_effect = str(r.get("effect") or infer_operation_effect(d.tool, d.args))
+            if not r.get("ok"):
+                _mark_first_reject(step)
+                _record_blocked_action(d.tool, op_target, r, summary)
             if op_effect != "read" or d.tool not in tools.READS or d.tool in ("playtest.control", "operation.undo"):
                 read_cache.clear()
             event = dict(
@@ -3258,9 +3744,21 @@ async def run(agent, req):
             if r.get("mutated") and r.get("verified"):
                 if not d.tool.startswith("web.") or d.tool == "web.initialize":
                     turn_tel.mark_milestone("write")
-                if d.tool in ("project.create", "project.patch", "project.replace_file", "project.commit_stage", "script.sync", "scene.patch"):
+                if d.tool in ("project.create", "project.patch", "project.replace_file", "project.commit_stage", "operation.recover", "script.sync", "scene.patch"):
                     turn_tel.mark_first_user_visible("diff")
                 data = r.get("data") or {}
+                if d.tool == "operation.recover":
+                    comp_id = r.get("compensatesOperationId") or data.get("compensatesOperationId")
+                    plan_id = r.get("recoveryPlanId") or data.get("recoveryPlanId")
+                    confirmed_recovery_facts.append(
+                        {
+                            "kind": "partial_recovery_applied",
+                            "target": op_target,
+                            "compensatesOperationId": comp_id,
+                            "recoveryPlanId": plan_id,
+                            "version": r.get("version"),
+                        }
+                    )
                 ctx.setdefault("refs", {}).update(
                     {k: v for k, v in data.items() if k in ("modelId", "draftId", "versionId", "revision")}
                 )
@@ -3448,17 +3946,47 @@ async def run(agent, req):
             if d.tool.startswith("task.") and r.get("ok"):
                 task_data = (r.get("data") or {}).get("task")
                 if d.tool in ("task.create", "task.resume"):
-                    active_task = task_data if isinstance(task_data, dict) else None
-                    task_id = str(active_task.get("id") or "") if active_task else ""
+                    candidate_task = ctx.get("activeTask") if isinstance(ctx.get("activeTask"), dict) else None
+                    if (
+                        not tasks_mod.is_same_session_task(candidate_task, pid, sid)
+                        and isinstance(task_data, dict)
+                        and task_data.get("id")
+                        and hasattr(agent.journal, "get_task")
+                    ):
+                        candidate_task = agent.journal.get_task(task_data["id"], session=sid, project=pid)
+                    rebuilt = tasks_mod.build_session_task_context(
+                        agent,
+                        pid,
+                        sid,
+                        active_task=candidate_task,
+                        include_project_continuity=False,
+                    )
+                    active_task = rebuilt["activeTask"]
+                    task_id = str(rebuilt["taskId"] or "")
                     ctx["taskId"] = task_id
-                    prior_verified = list(active_task.get("completedOps") or []) if active_task else []
-                    turn_goals = list(active_task.get("goals") or []) if active_task else []
+                    prior_verified = list(rebuilt["priorVerified"])
+                    turn_goals = list(rebuilt["turnGoals"])
                 elif d.tool == "task.revise" and isinstance(task_data, dict):
-                    active_task = task_data
-                    task_id = str(active_task.get("id") or "")
-                    ctx["taskId"] = task_id
-                    turn_goals = list(active_task.get("goals") or [])
-                    prior_verified = list(active_task.get("completedOps") or [])
+                    candidate_task = ctx.get("activeTask") if isinstance(ctx.get("activeTask"), dict) else None
+                    if (
+                        not tasks_mod.is_same_session_task(candidate_task, pid, sid)
+                        and task_data.get("id")
+                        and hasattr(agent.journal, "get_task")
+                    ):
+                        candidate_task = agent.journal.get_task(task_data["id"], session=sid, project=pid)
+                    rebuilt = tasks_mod.build_session_task_context(
+                        agent,
+                        pid,
+                        sid,
+                        active_task=candidate_task,
+                        include_project_continuity=False,
+                    )
+                    if rebuilt["activeTask"] is not None:
+                        active_task = rebuilt["activeTask"]
+                        task_id = str(rebuilt["taskId"] or "")
+                        ctx["taskId"] = task_id
+                        turn_goals = list(rebuilt["turnGoals"])
+                        prior_verified = list(rebuilt["priorVerified"])
                 elif d.tool in ("task.pause", "task.cancel", "task.complete"):
                     active_task = None
                     task_id = ""
@@ -3616,6 +4144,15 @@ async def run(agent, req):
         "maxPromptChars": prompt_max_chars,
         "lastBreakdown": last_prompt_breakdown,
     }
+    post_reject_wait_out = round(post_reject_model_wait_ms, 2) if first_reject_at is not None else None
+    post_reject_tokens_out = post_reject_known_tokens if post_reject_has_known_tokens else None
+    turn_tel.record_loop_metrics(
+        max_no_new_info_streak=max_no_new_info_streak,
+        post_reject_model_wait_ms=post_reject_wait_out,
+        post_reject_decisions=post_reject_decisions,
+        post_reject_tool_calls=post_reject_tool_calls,
+        post_reject_known_tokens=post_reject_tokens_out,
+    )
     turn_tel.mark_completed()
     turn_tel_summary = turn_tel.summary()
     timing_breakdown["channelTiming"] = turn_tel_summary.get("channelTiming")
@@ -3635,6 +4172,11 @@ async def run(agent, req):
         "reusedObservations": reused_observations_count,
         "repeatedToolCalls": repeated_tool_calls,
         "maxNoNewInfoStreak": max_no_new_info_streak,
+        "postRejectModelWaitMs": post_reject_wait_out,
+        "postRejectDecisions": post_reject_decisions,
+        "postRejectToolCalls": post_reject_tool_calls,
+        "postRejectKnownTokens": post_reject_tokens_out,
+        "cacheReadStatus": metrics.get("cacheReadStatus") or turn_tel_summary.get("cacheReadStatus") or "unknown",
     }
     metrics.update(
         validResponses=valid,
@@ -3645,6 +4187,11 @@ async def run(agent, req):
         promptProfile=prompt_profile,
         efficiencyProfile=efficiency_profile,
         turnTelemetry=turn_tel_summary,
+        maxNoNewInfoStreak=max_no_new_info_streak,
+        postRejectModelWaitMs=post_reject_wait_out,
+        postRejectDecisions=post_reject_decisions,
+        postRejectToolCalls=post_reject_tool_calls,
+        postRejectKnownTokens=post_reject_tokens_out,
     )
     effective_unresolved_failures = list(unresolved_failures)
     if (
@@ -3708,6 +4255,19 @@ async def run(agent, req):
         model_authored=(exit_kind in ("finish", "clarify", "propose", "final")),
         budget_report=budget_report,
     )
+    wf_metrics = (result.get("workflow") or {}).get("metrics") if isinstance(result.get("workflow"), dict) else None
+    if isinstance(wf_metrics, dict):
+        wf_metrics.setdefault("codeWriteVerified", result.get("codeWriteVerified"))
+        wf_metrics.setdefault("playtestVerified", result.get("playtestVerified"))
+        wf_metrics.setdefault("missingEvidenceDetails", result.get("missingEvidenceDetails") or [])
+        wf_metrics.setdefault("cacheReadStatus", metrics.get("cacheReadStatus") or "unknown")
+        wf_metrics.setdefault("cacheFieldStatus", metrics.get("cacheFieldStatus") or "unknown")
+        wf_metrics.setdefault("usageFieldStatus", metrics.get("usageFieldStatus") or {})
+        wf_metrics.setdefault("maxNoNewInfoStreak", max_no_new_info_streak)
+        wf_metrics.setdefault("postRejectModelWaitMs", post_reject_wait_out)
+        wf_metrics.setdefault("postRejectDecisions", post_reject_decisions)
+        wf_metrics.setdefault("postRejectToolCalls", post_reject_tool_calls)
+        wf_metrics.setdefault("postRejectKnownTokens", post_reject_tokens_out)
     if task_id and hasattr(agent.journal, "record_task_progress"):
         final_status = result.get("status") or "active"
         if final_status == "completed":

@@ -792,7 +792,10 @@ def _write(name, args, ctx, pending, stack):
     original = {}
     if undo:
         original = _record(folder, args["undoToken"], scope)
-        _require(original and original["tool"] in ("project.create", "project.patch", "project.replace_file", "project.commit_stage"), "Invalid undo token")
+        _require(
+            original and original["tool"] in ("project.create", "project.patch", "project.replace_file", "project.commit_stage", "operation.recover"),
+            "Invalid undo token",
+        )
         if original["tool"] == "project.commit_stage":
             return _undo_committed_stage(original, args["undoToken"], token, digest, scope, ctx, folder, storage, pending, stack)
         path = original["path"]
@@ -863,12 +866,31 @@ def _write(name, args, ctx, pending, stack):
 
     restored = _record(folder, restoration(version), scope) if version else None
     logical = restored["version"] if restored else version
+    patch_meta = None
     if create:
         _require(content is None, "Path already exists")
         _require(args["content"].strip(), "Provide explicit file content")
         updated = args["content"]
     elif undo:
-        _require(version and original["after"] == logical, "Undo conflict; file has changed")
+        if not (version and original["after"] == logical):
+            current_snap = _snapshot_raw(directory, filename, max_bytes=limit)
+            diag = _build_conflict_diagnostics(
+                original,
+                current_snap,
+                path=path,
+                scope="operation",
+                operation_id="",
+                max_bytes=limit,
+            )
+            return {
+                "ok": False,
+                "verified": False,
+                "mutated": False,
+                "status": "conflict",
+                "errorCode": "UNDO_CONFLICT",
+                "summary": "Undo conflict; file has changed",
+                "conflictDiagnostics": diag,
+            }
         updated = original["before"]
     elif replace_file:
         _require(content is not None, "Path does not exist; use project.create")
@@ -899,22 +921,22 @@ def _write(name, args, ctx, pending, stack):
             "oldText must match exactly once",
         )
         updated = content.replace(old, new, 1)
+        patch_meta = _build_patch_meta(content, updated, old, new)
 
     temp, after = (None, None) if updated is None else _stage(directory, updated, mode, stack, max_bytes=limit)
-    _prepare(
-        folder,
-        token,
-        dict(
-            scope=scope,
-            digest=digest,
-            tool=name,
-            path=path,
-            before=content,
-            baseVersion=version,
-            logical=logical,
-            after=after,
-        ),
+    record_payload = dict(
+        scope=scope,
+        digest=digest,
+        tool=name,
+        path=path,
+        before=content,
+        baseVersion=version,
+        logical=logical,
+        after=after,
     )
+    if patch_meta is not None:
+        record_payload["patchMeta"] = patch_meta
+    _prepare(folder, token, record_payload)
     if create:
         folder_stat = os.fstat(folder) if use_posix else os.lstat(folder)
         dir_stat = os.fstat(directory) if use_posix else os.lstat(directory)
@@ -2482,6 +2504,1183 @@ def _stage_op(name: str, args: dict, ctx: dict, pending: dict, stack: ExitStack)
         undoToken=commit_token,
         conflicts=[],
     )
+
+
+_RECOVERY_TTL_SEC = 1800
+_RECOVERY_PLAN_ID_RE = re.compile(r"^rec_[a-f0-9]{24}$")
+
+
+def _detect_newline_style(text: str) -> str:
+    if not text:
+        return "none"
+    has_crlf = "\r\n" in text
+    rest = text.replace("\r\n", "")
+    has_lf = "\n" in rest
+    has_cr = "\r" in rest
+    kinds = sum((has_crlf, has_lf, has_cr))
+    if kinds == 0:
+        return "none"
+    if kinds > 1:
+        return "mixed"
+    if has_crlf:
+        return "crlf"
+    if has_lf:
+        return "lf"
+    return "cr"
+
+
+def _line_number_at(text: str, offset: int) -> int:
+    prefix = text[: max(0, offset)]
+    return prefix.count("\n") + prefix.replace("\r\n", "").count("\r") + 1
+
+
+def _bounded_context_lines(text: str, *, from_end: bool, max_lines: int = 2, max_chars: int = 240) -> str:
+    lines = text.splitlines(keepends=True)
+    chunk = "".join(lines[-max_lines:] if from_end else lines[:max_lines])
+    if len(chunk) > max_chars:
+        chunk = chunk[-max_chars:] if from_end else chunk[:max_chars]
+    return chunk
+
+
+def _build_patch_meta(before: str, after: str, old: str, new: str) -> dict:
+    """Minimal trusted reverse-patch metadata stored inside private .project-ops record."""
+    start = before.find(old)
+    end_before = start + len(old)
+    end_after = start + len(new)
+    return {
+        "version": 1,
+        "oldText": old,
+        "newText": new,
+        "startOffset": start,
+        "endOffsetBefore": end_before,
+        "endOffsetAfter": end_after,
+        "lineStart": _line_number_at(before, start),
+        "lineEndBefore": _line_number_at(before, max(start, end_before - 1)),
+        "lineEndAfter": _line_number_at(after, max(start, end_after - 1)),
+        "contextBefore": _bounded_context_lines(before[:start], from_end=True),
+        "contextAfter": _bounded_context_lines(before[end_before:], from_end=False),
+        "newlineStyleBefore": _detect_newline_style(before),
+        "newlineStyleAfter": _detect_newline_style(after),
+        "encoding": "utf-8",
+        "hasBomBefore": before.startswith("\ufeff"),
+        "hasBomAfter": after.startswith("\ufeff"),
+        "beforeSha256": hashlib.sha256(before.encode("utf-8")).hexdigest(),
+        "afterSha256": hashlib.sha256(after.encode("utf-8")).hexdigest(),
+        "beforeBytes": len(before.encode("utf-8")),
+        "afterBytes": len(after.encode("utf-8")),
+    }
+
+
+def _snapshot_raw(directory, filename, *, max_bytes=_LIMIT) -> dict:
+    """Read raw bytes safely without following symlinks and classify missing/encoding errors."""
+    try:
+        if not _use_posix_dirfd():
+            child = directory / filename
+            if _is_reparse_or_link(child):
+                return {"exists": True, "ok": False, "error": "file_unavailable", "version": None}
+            info = os.lstat(child)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                return {"exists": True, "ok": False, "error": "file_unavailable", "version": None}
+            if info.st_size > max_bytes:
+                return {"exists": True, "ok": False, "error": "file_too_large", "version": None}
+            if not child.resolve(strict=True).is_relative_to(directory.resolve(strict=True)):
+                return {"exists": True, "ok": False, "error": "file_unavailable", "version": None}
+            fd = os.open(str(child), os.O_RDONLY | getattr(os, "O_BINARY", 0))
+            with os.fdopen(fd, "rb") as stream:
+                raw = stream.read(max_bytes + 1)
+                current = os.lstat(child)
+                if not (
+                    os.path.samestat(info, os.fstat(fd))
+                    and os.path.samestat(info, current)
+                    and info.st_ctime_ns == current.st_ctime_ns
+                ):
+                    return {"exists": True, "ok": False, "error": "file_changed_during_read", "version": None}
+        else:
+            info = os.stat(filename, dir_fd=directory, follow_symlinks=False)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                return {"exists": True, "ok": False, "error": "file_unavailable", "version": None}
+            if info.st_size > max_bytes:
+                return {"exists": True, "ok": False, "error": "file_too_large", "version": None}
+            fd = os.open(filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+            with os.fdopen(fd, "rb") as stream:
+                raw = stream.read(max_bytes + 1)
+                current = os.stat(filename, dir_fd=directory, follow_symlinks=False)
+                if not (
+                    os.path.samestat(info, os.fstat(fd))
+                    and os.path.samestat(info, current)
+                    and info.st_ctime_ns == current.st_ctime_ns
+                ):
+                    return {"exists": True, "ok": False, "error": "file_changed_during_read", "version": None}
+    except FileNotFoundError:
+        return {"exists": False, "ok": False, "error": "file_missing", "version": None}
+    except OSError:
+        return {"exists": True, "ok": False, "error": "file_unavailable", "version": None}
+
+    if len(raw) > max_bytes:
+        return {"exists": True, "ok": False, "error": "file_too_large", "version": None}
+    if b"\x00" in raw:
+        return {"exists": True, "ok": False, "error": "encoding_mismatch", "version": None}
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return {"exists": True, "ok": False, "error": "encoding_mismatch", "version": None}
+    if text.encode("utf-8") != raw:
+        return {"exists": True, "ok": False, "error": "encoding_mismatch", "version": None}
+    return {
+        "exists": True,
+        "ok": True,
+        "rawBytes": raw,
+        "content": text,
+        "version": _version(info, text),
+        "mode": info.st_mode & 0o777,
+    }
+
+
+def _safe_diff_line(line: str, limit: int = 160) -> str:
+    cleaned = line.rstrip("\r\n")
+    if _SECRET.search(cleaned):
+        return "<redacted sensitive line>"
+    if len(cleaned) > limit:
+        return cleaned[: limit - 3] + "..."
+    return cleaned
+
+
+def _build_compact_unified_diff(path: str, z_text: str, z_prime_text: str, *, max_chars: int = 1200) -> str:
+    z_lines = [(_safe_diff_line(ln) + "\n") for ln in z_text.splitlines(keepends=True)]
+    zp_lines = [(_safe_diff_line(ln) + "\n") for ln in z_prime_text.splitlines(keepends=True)]
+    diff_lines = list(
+        difflib.unified_diff(
+            z_lines,
+            zp_lines,
+            fromfile=f"a/{path}",
+            tofile=f"b/{path}",
+            n=1,
+        )
+    )
+    rendered = "".join(diff_lines)
+    if len(rendered) > max_chars:
+        rendered = rendered[: max_chars - 16] + "\n...<truncated>"
+    return rendered
+
+
+def _compute_three_way_partial_recovery(
+    original: dict,
+    current_snap: dict,
+    *,
+    path: str,
+    max_bytes: int = _LIMIT,
+) -> dict:
+    """Strict X/Y/Z three-way analysis for a single-file text project.patch.
+
+    Never mutates disk. Refuses on missing baseline, non-single text patch,
+    encoding/newline/BOM mismatch, ambiguous location, or overlapping edits.
+    """
+    tool_name = str(original.get("tool") or "")
+    if tool_name != "project.patch":
+        return {
+            "trustedDiffAvailable": False,
+            "partialRecoveryEligible": False,
+            "overlapDetected": False,
+            "cannotRecoverReason": "non_single_text_patch",
+        }
+
+    before = original.get("before")
+    patch_meta = original.get("patchMeta")
+    has_meta = isinstance(before, str) and isinstance(patch_meta, dict) and patch_meta.get("version") == 1
+    if not has_meta:
+        return {
+            "trustedDiffAvailable": False,
+            "partialRecoveryEligible": False,
+            "overlapDetected": False,
+            "cannotRecoverReason": "missing_trusted_baseline",
+        }
+
+    old_text = patch_meta.get("oldText")
+    new_text = patch_meta.get("newText")
+    start = patch_meta.get("startOffset")
+    before_sha = patch_meta.get("beforeSha256")
+    after_sha = patch_meta.get("afterSha256")
+    if not (
+        isinstance(old_text, str)
+        and bool(old_text)
+        and isinstance(new_text, str)
+        and bool(new_text)
+        and old_text != new_text
+        and type(start) is int
+        and start >= 0
+        and isinstance(before_sha, str)
+        and isinstance(after_sha, str)
+    ):
+        return {
+            "trustedDiffAvailable": False,
+            "partialRecoveryEligible": False,
+            "overlapDetected": False,
+            "cannotRecoverReason": "missing_trusted_baseline",
+        }
+
+    if hashlib.sha256(before.encode("utf-8")).hexdigest() != before_sha:
+        return {
+            "trustedDiffAvailable": False,
+            "partialRecoveryEligible": False,
+            "overlapDetected": False,
+            "cannotRecoverReason": "missing_trusted_baseline",
+        }
+    end_before = start + len(old_text)
+    if before[start:end_before] != old_text:
+        return {
+            "trustedDiffAvailable": False,
+            "partialRecoveryEligible": False,
+            "overlapDetected": False,
+            "cannotRecoverReason": "missing_trusted_baseline",
+        }
+    if before.find(old_text) != before.rfind(old_text):
+        return {
+            "trustedDiffAvailable": False,
+            "partialRecoveryEligible": False,
+            "overlapDetected": False,
+            "cannotRecoverReason": "ambiguous_patch_location",
+        }
+
+    y_text = before[:start] + new_text + before[end_before:]
+    if hashlib.sha256(y_text.encode("utf-8")).hexdigest() != after_sha:
+        return {
+            "trustedDiffAvailable": False,
+            "partialRecoveryEligible": False,
+            "overlapDetected": False,
+            "cannotRecoverReason": "missing_trusted_baseline",
+        }
+
+    if not current_snap.get("exists"):
+        return {
+            "trustedDiffAvailable": True,
+            "partialRecoveryEligible": False,
+            "overlapDetected": False,
+            "cannotRecoverReason": "file_missing",
+        }
+    if not current_snap.get("ok"):
+        return {
+            "trustedDiffAvailable": True,
+            "partialRecoveryEligible": False,
+            "overlapDetected": False,
+            "cannotRecoverReason": str(current_snap.get("error") or "encoding_mismatch"),
+        }
+
+    z_text = current_snap["content"]
+    raw_z = current_snap["rawBytes"]
+    if raw_z != z_text.encode("utf-8"):
+        return {
+            "trustedDiffAvailable": True,
+            "partialRecoveryEligible": False,
+            "overlapDetected": False,
+            "cannotRecoverReason": "encoding_mismatch",
+        }
+
+    has_bom_x = bool(patch_meta.get("hasBomBefore", before.startswith("\ufeff")))
+    has_bom_y = bool(patch_meta.get("hasBomAfter", y_text.startswith("\ufeff")))
+    has_bom_z = z_text.startswith("\ufeff")
+    if not (has_bom_x == has_bom_y == has_bom_z):
+        return {
+            "trustedDiffAvailable": True,
+            "partialRecoveryEligible": False,
+            "overlapDetected": False,
+            "cannotRecoverReason": "encoding_mismatch",
+        }
+
+    nl_x = str(patch_meta.get("newlineStyleBefore") or _detect_newline_style(before))
+    nl_y = str(patch_meta.get("newlineStyleAfter") or _detect_newline_style(y_text))
+    nl_z = _detect_newline_style(z_text)
+    if (
+        "mixed" in (nl_x, nl_y, nl_z)
+        or "cr" in (nl_x, nl_y, nl_z)
+        or nl_x != nl_y
+        or (nl_y != "none" and nl_z != "none" and nl_y != nl_z)
+        or (nl_y == "crlf" and nl_z != "crlf")
+    ):
+        return {
+            "trustedDiffAvailable": True,
+            "partialRecoveryEligible": False,
+            "overlapDetected": False,
+            "cannotRecoverReason": "encoding_mismatch",
+        }
+
+    # Exact byte uniqueness of AI-written newText in Z.
+    new_hits = z_text.count(new_text)
+    if new_hits == 0:
+        return {
+            "trustedDiffAvailable": True,
+            "partialRecoveryEligible": False,
+            "overlapDetected": True,
+            "cannotRecoverReason": "overlapping_manual_edit",
+        }
+    if new_hits > 1:
+        return {
+            "trustedDiffAvailable": True,
+            "partialRecoveryEligible": False,
+            "overlapDetected": False,
+            "cannotRecoverReason": "ambiguous_patch_location",
+        }
+
+    # Exact minimal line-level hunk of AI patch (X -> Y).
+    x_lines = before.splitlines(keepends=True)
+    y_lines = y_text.splitlines(keepends=True)
+    z_lines = z_text.splitlines(keepends=True)
+    i1 = 0
+    while i1 < min(len(x_lines), len(y_lines)) and x_lines[i1] == y_lines[i1]:
+        i1 += 1
+    x_end = len(x_lines)
+    y_end = len(y_lines)
+    while x_end > i1 and y_end > i1 and x_lines[x_end - 1] == y_lines[y_end - 1]:
+        x_end -= 1
+        y_end -= 1
+    i2, j1, j2 = x_end, i1, y_end
+    hunk_x = x_lines[i1:i2]
+    hunk_y = y_lines[j1:j2]
+
+    if hunk_y:
+        line_hits = [
+            idx
+            for idx in range(len(z_lines) - len(hunk_y) + 1)
+            if z_lines[idx : idx + len(hunk_y)] == hunk_y
+        ]
+        if len(line_hits) == 0:
+            return {
+                "trustedDiffAvailable": True,
+                "partialRecoveryEligible": False,
+                "overlapDetected": True,
+                "cannotRecoverReason": "overlapping_manual_edit",
+            }
+        if len(line_hits) > 1:
+            return {
+                "trustedDiffAvailable": True,
+                "partialRecoveryEligible": False,
+                "overlapDetected": False,
+                "cannotRecoverReason": "ambiguous_patch_location",
+            }
+    else:
+        line_hits = []
+
+    opcodes = difflib.SequenceMatcher(None, y_lines, z_lines, autojunk=False).get_opcodes()
+    containing_equal = None
+    if hunk_y:
+        for tag, a1, a2, b1, b2 in opcodes:
+            if tag == "equal" and a1 <= j1 and j2 <= a2:
+                containing_equal = (a1, a2, b1, b2)
+                break
+        if containing_equal is None:
+            return {
+                "trustedDiffAvailable": True,
+                "partialRecoveryEligible": False,
+                "overlapDetected": True,
+                "cannotRecoverReason": "overlapping_manual_edit",
+            }
+        a1, _a2, b1, _b2 = containing_equal
+        z1 = b1 + (j1 - a1)
+        z2 = b1 + (j2 - a1)
+        if z1 != line_hits[0]:
+            return {
+                "trustedDiffAvailable": True,
+                "partialRecoveryEligible": False,
+                "overlapDetected": False,
+                "cannotRecoverReason": "ambiguous_patch_location",
+            }
+    else:
+        # Pure line deletion: require immediate neighboring lines to sit inside one equal block.
+        req_lo = max(0, j1 - 1)
+        req_hi = min(len(y_lines), j1 + 1)
+        for tag, a1, a2, b1, b2 in opcodes:
+            if tag == "equal" and a1 <= req_lo and req_hi <= a2:
+                containing_equal = (a1, a2, b1, b2)
+                break
+        if containing_equal is None:
+            return {
+                "trustedDiffAvailable": True,
+                "partialRecoveryEligible": False,
+                "overlapDetected": True,
+                "cannotRecoverReason": "overlapping_manual_edit",
+            }
+        a1, _a2, b1, _b2 = containing_equal
+        z1 = b1 + (j1 - a1)
+        z2 = z1
+
+    z_prime_from_lines = "".join(z_lines[:z1] + hunk_x + z_lines[z2:])
+    pos = z_text.find(new_text)
+    z_prime_from_bytes = z_text[:pos] + old_text + z_text[pos + len(new_text) :]
+    if z_prime_from_lines != z_prime_from_bytes:
+        return {
+            "trustedDiffAvailable": True,
+            "partialRecoveryEligible": False,
+            "overlapDetected": True,
+            "cannotRecoverReason": "overlapping_manual_edit",
+        }
+
+    z_prime = z_prime_from_bytes
+    if z_prime == z_text:
+        return {
+            "trustedDiffAvailable": True,
+            "partialRecoveryEligible": False,
+            "overlapDetected": False,
+            "cannotRecoverReason": "no_effective_change",
+        }
+    if len(z_prime.encode("utf-8")) > max_bytes:
+        return {
+            "trustedDiffAvailable": True,
+            "partialRecoveryEligible": False,
+            "overlapDetected": False,
+            "cannotRecoverReason": "file_too_large",
+        }
+    if _SECRET.search(z_prime):
+        return {
+            "trustedDiffAvailable": True,
+            "partialRecoveryEligible": False,
+            "overlapDetected": False,
+            "cannotRecoverReason": "contains_sensitive_content",
+        }
+    nl_zp = _detect_newline_style(z_prime)
+    if nl_zp != nl_z:
+        return {
+            "trustedDiffAvailable": True,
+            "partialRecoveryEligible": False,
+            "overlapDetected": False,
+            "cannotRecoverReason": "encoding_mismatch",
+        }
+
+    # Summarize preserved manual edits (Z vs Y) compactly without dumping whole file.
+    preserved_edits: list[dict] = []
+    for tag, a1, a2, b1, b2 in opcodes:
+        if tag == "equal":
+            continue
+        if len(preserved_edits) >= 6:
+            break
+        added_preview = [_safe_diff_line(ln, 100) for ln in z_lines[b1:b2][:2]]
+        preserved_edits.append(
+            {
+                "kind": tag,
+                "lineStart": b1 + 1,
+                "lineEnd": max(b1 + 1, b2),
+                "lineCount": max(a2 - a1, b2 - b1),
+                "preview": added_preview,
+            }
+        )
+
+    candidate_digest = hashlib.sha256(z_prime.encode("utf-8")).hexdigest()
+    diff_preview = _build_compact_unified_diff(path, z_text, z_prime)
+    return {
+        "trustedDiffAvailable": True,
+        "partialRecoveryEligible": True,
+        "overlapDetected": False,
+        "cannotRecoverReason": None,
+        "candidateContent": z_prime,
+        "candidateDigest": candidate_digest,
+        "diffPreview": diff_preview,
+        "preservedManualEdits": preserved_edits,
+        "revertedLineRange": {"start": z1 + 1, "end": max(z1 + 1, z2)},
+        "baseVersion": current_snap["version"],
+        "baseSha256": hashlib.sha256(raw_z).hexdigest(),
+        "expectedAfterVersion": original.get("after"),
+        "expectedAfterSha256": after_sha,
+    }
+
+
+def _build_conflict_diagnostics(
+    original: dict,
+    current_snap: dict,
+    *,
+    path: str,
+    scope: str = "operation",
+    operation_id: str = "",
+    max_bytes: int = _LIMIT,
+    subsequent_write_conflict: dict | None = None,
+) -> dict:
+    analysis = _compute_three_way_partial_recovery(original, current_snap, path=path, max_bytes=max_bytes)
+    if subsequent_write_conflict:
+        analysis = {
+            **analysis,
+            "partialRecoveryEligible": False,
+            "overlapDetected": False,
+            "cannotRecoverReason": "subsequent_ai_write_conflict",
+        }
+    cannot_reason = analysis.get("cannotRecoverReason")
+    eligible = bool(analysis.get("partialRecoveryEligible"))
+    needs_reread = bool(
+        cannot_reason
+        in (
+            "file_missing",
+            "overlapping_manual_edit",
+            "ambiguous_patch_location",
+            "encoding_mismatch",
+            "subsequent_ai_write_conflict",
+            "file_unavailable",
+            "file_too_large",
+            "file_changed_during_read",
+        )
+    )
+    diag: dict = {
+        "scope": scope,
+        "target": path,
+        "operationId": str(operation_id or ""),
+        "versionMatches": False,
+        "expectedAfterVersion": original.get("after"),
+        "currentVersion": current_snap.get("version"),
+        "hasHistoricalUndoRecord": True,
+        "directUndoAvailable": False,
+        "trustedDiffAvailable": bool(analysis.get("trustedDiffAvailable")),
+        "partialRecoveryEligible": eligible,
+        "overlapDetected": bool(analysis.get("overlapDetected")),
+        "reason": str(cannot_reason or "manual_edit_non_overlapping"),
+        "cannotRecoverReason": cannot_reason,
+        "needsReread": needs_reread,
+        "requiresUserConfirmation": eligible,
+    }
+    if subsequent_write_conflict:
+        diag["subsequentWriteConflict"] = {
+            "operationId": str(subsequent_write_conflict.get("operationId") or ""),
+            "tool": str(subsequent_write_conflict.get("tool") or ""),
+            "state": str(subsequent_write_conflict.get("state") or ""),
+        }
+    if eligible:
+        diag["proposedDiffPreview"] = analysis["diffPreview"]
+        diag["preservedManualEdits"] = analysis["preservedManualEdits"]
+        diag["revertedLineRange"] = analysis["revertedLineRange"]
+        diag["suggestedNextAction"] = {
+            "tool": "operation.recover",
+            "mode": "preview",
+            "operationId": str(operation_id or ""),
+            "note": "可先调用 operation.recover(mode='preview', operationId=...) 预览三方安全局部恢复差异并向用户确认，用户确认后再用 apply 模式写入独立可撤补偿操作。",
+        }
+    return diag
+
+
+def _recovery_storage_dir(stack: ExitStack, data: Path) -> Path:
+    use_posix = _use_posix_dirfd()
+    storage = data / ".project-recovery"
+    storage.mkdir(mode=0o700, parents=True, exist_ok=True)
+    _require(not _is_reparse_or_link(storage), "Private recovery storage unavailable")
+    if use_posix:
+        fd = _directory(stack, storage, [], data)
+        _require(os.fstat(fd).st_mode & 0o077 == 0, "Recovery storage must be private")
+    return storage
+
+
+def _recovery_plan_write_atomic(storage: Path, plan_id: str, plan: dict) -> None:
+    _require(bool(_RECOVERY_PLAN_ID_RE.fullmatch(plan_id)), "Invalid recoveryPlanId")
+    target = storage / f"{plan_id}.json"
+    _require(not _is_reparse_or_link(target), "Symlink or junction rejected")
+    tmp = storage / f".{plan_id}.{secrets.token_hex(6)}.tmp"
+    raw = json.dumps(plan, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    fd = os.open(str(tmp), os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0), 0o600)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(raw)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(str(tmp), str(target))
+    except BaseException:
+        with suppress(OSError):
+            os.unlink(str(tmp))
+        raise
+
+
+def _recovery_plan_load(storage: Path, plan_id: str, scope: str) -> dict:
+    _require(isinstance(plan_id, str) and bool(_RECOVERY_PLAN_ID_RE.fullmatch(plan_id)), "Invalid recoveryPlanId")
+    target = storage / f"{plan_id}.json"
+    _require(not _is_reparse_or_link(target), "Symlink or junction rejected")
+    try:
+        fd = os.open(str(target), os.O_RDONLY | getattr(os, "O_BINARY", 0))
+    except FileNotFoundError:
+        raise _ProjectError("recovery_plan_not_found", f"Recovery plan '{plan_id}' not found.")
+    with os.fdopen(fd, "rb") as stream:
+        _require(stat.S_ISREG(os.fstat(fd).st_mode))
+        plan = json.loads(stream.read(128 * 1024))
+    _require(isinstance(plan, dict) and plan.get("scope") == scope, "Different project or session")
+    return plan
+
+
+def diagnose_undo_conflict(
+    ctx: dict,
+    undo_token: str,
+    *,
+    operation_id: str = "",
+    scope: str = "operation",
+    subsequent_write_conflict: dict | None = None,
+) -> dict:
+    """Read-only conflict diagnostic for an undo token strictly scoped to project/session."""
+    root = ctx["root"]
+    data = ctx["dataDir"]
+    limit = _WEB_FILE_LIMIT if _web_project(ctx) else _LIMIT
+    ids = [ctx.get(k) for k in ("projectId", "sessionId")]
+    if not all(x is not None and str(x).strip() for x in ids):
+        return {
+            "scope": scope,
+            "target": "",
+            "operationId": str(operation_id or ""),
+            "versionMatches": False,
+            "hasHistoricalUndoRecord": False,
+            "directUndoAvailable": False,
+            "trustedDiffAvailable": False,
+            "partialRecoveryEligible": False,
+            "overlapDetected": False,
+            "reason": "unauthorized_or_missing_record",
+            "cannotRecoverReason": "unauthorized_or_missing_record",
+            "needsReread": True,
+            "requiresUserConfirmation": False,
+        }
+    with ExitStack() as stack:
+        try:
+            info = root.stat()
+            op_scope = _hash(str(root), info.st_dev, info.st_ino, *ids[:2])
+            storage = data / ".project-ops"
+            if not storage.is_dir():
+                raise FileNotFoundError("no ops storage")
+            folder = _directory(stack, storage, [], data)
+            original = _record(folder, undo_token, op_scope)
+            if not original:
+                raise _Denied("Missing undo record")
+            path = str(original.get("path") or "")
+            if original.get("tool") == "project.commit_stage":
+                return {
+                    "scope": scope,
+                    "target": path,
+                    "operationId": str(operation_id or ""),
+                    "versionMatches": False,
+                    "expectedAfterVersion": None,
+                    "currentVersion": None,
+                    "hasHistoricalUndoRecord": True,
+                    "directUndoAvailable": False,
+                    "trustedDiffAvailable": False,
+                    "partialRecoveryEligible": False,
+                    "overlapDetected": False,
+                    "reason": "non_single_text_patch",
+                    "cannotRecoverReason": "non_single_text_patch",
+                    "needsReread": True,
+                    "requiresUserConfirmation": False,
+                }
+            parts = _parts(path)
+            try:
+                directory = _directory(stack, root, parts[:-1], data)
+                current_snap = _snapshot_raw(directory, parts[-1], max_bytes=limit)
+            except FileNotFoundError:
+                current_snap = {"exists": False, "ok": False, "error": "file_missing", "version": None}
+            return _build_conflict_diagnostics(
+                original,
+                current_snap,
+                path=path,
+                scope=scope,
+                operation_id=operation_id,
+                max_bytes=limit,
+                subsequent_write_conflict=subsequent_write_conflict,
+            )
+        except (_Denied, OSError, ValueError, TypeError, KeyError):
+            return {
+                "scope": scope,
+                "target": "",
+                "operationId": str(operation_id or ""),
+                "versionMatches": False,
+                "hasHistoricalUndoRecord": False,
+                "directUndoAvailable": False,
+                "trustedDiffAvailable": False,
+                "partialRecoveryEligible": False,
+                "overlapDetected": False,
+                "reason": "unauthorized_or_missing_record",
+                "cannotRecoverReason": "unauthorized_or_missing_record",
+                "needsReread": True,
+                "requiresUserConfirmation": False,
+            }
+
+
+def preview_partial_recovery(
+    ctx: dict,
+    undo_token: str,
+    *,
+    operation_id: str,
+    subsequent_write_conflict: dict | None = None,
+) -> dict:
+    """Compute X/Y/Z three-way recovery plan and issue a single-use recoveryPlanId (no file mutation)."""
+    root = ctx["root"]
+    data = ctx["dataDir"]
+    limit = _WEB_FILE_LIMIT if _web_project(ctx) else _LIMIT
+    active = ctx.get("context_ok")
+    if callable(active) and not active():
+        return {"ok": False, "verified": False, "mutated": False, "code": "context_changed", "summary": "工程或会话已变化，未生成恢复预览。"}
+    ids = [ctx.get(k) for k in ("projectId", "sessionId")]
+    if not all(x is not None and str(x).strip() for x in ids):
+        return {"ok": False, "verified": False, "mutated": False, "code": "unauthorized_or_missing_record", "summary": "缺少工程或会话标识。"}
+
+    with ExitStack() as stack:
+        try:
+            info = root.stat()
+            op_scope = _hash(str(root), info.st_dev, info.st_ino, *ids[:2])
+            op_storage = data / ".project-ops"
+            op_storage.mkdir(mode=0o700, parents=True, exist_ok=True)
+            folder = _directory(stack, op_storage, [], data)
+            original = _record(folder, undo_token, op_scope)
+            if not original:
+                return {"ok": False, "verified": False, "mutated": False, "code": "unauthorized_or_missing_record", "summary": "未找到当前工程与会话下的可信操作记录。"}
+            path = str(original.get("path") or "")
+            if original.get("tool") != "project.patch":
+                diag = _build_conflict_diagnostics(
+                    original,
+                    {"exists": False, "ok": False, "error": "non_single_text_patch", "version": None},
+                    path=path,
+                    scope="operation",
+                    operation_id=operation_id,
+                    max_bytes=limit,
+                )
+                return {
+                    "ok": False,
+                    "verified": False,
+                    "mutated": False,
+                    "code": "non_single_text_patch",
+                    "summary": "仅支持单文件文本补丁（project.patch）的三方安全局部恢复，已保留当前文件不变。",
+                    "conflictDiagnostics": diag,
+                }
+            parts = _parts(path)
+            try:
+                directory = _directory(stack, root, parts[:-1], data)
+                current_snap = _snapshot_raw(directory, parts[-1], max_bytes=limit)
+            except FileNotFoundError:
+                current_snap = {"exists": False, "ok": False, "error": "file_missing", "version": None}
+
+            # If current version still matches AI write after-version, direct undo is available!
+            if current_snap.get("ok") and current_snap.get("version") == original.get("after"):
+                return {
+                    "ok": False,
+                    "verified": False,
+                    "mutated": False,
+                    "code": "direct_undo_available",
+                    "summary": "当前文件未被手改，版本仍与 AI 写后一致，可直接使用 operation.undo 撤回。",
+                    "target": path,
+                    "versionMatches": True,
+                }
+
+            analysis = _compute_three_way_partial_recovery(original, current_snap, path=path, max_bytes=limit)
+            if subsequent_write_conflict or not analysis.get("partialRecoveryEligible"):
+                diag = _build_conflict_diagnostics(
+                    original,
+                    current_snap,
+                    path=path,
+                    scope="operation",
+                    operation_id=operation_id,
+                    max_bytes=limit,
+                    subsequent_write_conflict=subsequent_write_conflict,
+                )
+                reason = str(diag.get("cannotRecoverReason") or "recovery_not_eligible")
+                return {
+                    "ok": False,
+                    "verified": False,
+                    "mutated": False,
+                    "code": reason,
+                    "target": path,
+                    "summary": f"无法安全执行局部恢复（原因：{reason}），已逐字节保留当前文件。",
+                    "conflictDiagnostics": diag,
+                }
+
+            rec_storage = _recovery_storage_dir(stack, data)
+            plan_id = "rec_" + secrets.token_hex(12)
+            now = time.time()
+            expires_at = now + _RECOVERY_TTL_SEC
+            plan = {
+                "planId": plan_id,
+                "scope": op_scope,
+                "projectId": str(ctx["projectId"]),
+                "sessionId": str(ctx["sessionId"]),
+                "sourceOperationId": str(operation_id),
+                "sourceUndoToken": undo_token,
+                "path": path,
+                "baseVersion": analysis["baseVersion"],
+                "baseSha256": analysis["baseSha256"],
+                "candidateDigest": analysis["candidateDigest"],
+                "expectedAfterVersion": original.get("after"),
+                "createdAt": now,
+                "expiresAt": expires_at,
+                "state": "previewed",
+            }
+            _recovery_plan_write_atomic(rec_storage, plan_id, plan)
+            return {
+                "ok": True,
+                "verified": True,
+                "mutated": False,
+                "status": "verified",
+                "mode": "preview",
+                "target": path,
+                "sourceOperationId": str(operation_id),
+                "recoveryPlanId": plan_id,
+                "baseVersion": analysis["baseVersion"],
+                "candidateDigest": analysis["candidateDigest"],
+                "diffPreview": analysis["diffPreview"],
+                "preservedManualEdits": analysis["preservedManualEdits"],
+                "revertedLineRange": analysis["revertedLineRange"],
+                "expiresAt": expires_at,
+                "requiresUserConfirmation": True,
+                "summary": (
+                    f"已生成 {path} 的三方安全局部恢复预览（planId={plan_id}），"
+                    "当前文件尚未修改。请向用户展示差异并确认后再调用 mode='apply'。"
+                ),
+            }
+        except (_Denied, OSError, ValueError, TypeError, KeyError):
+            return {
+                "ok": False,
+                "verified": False,
+                "mutated": False,
+                "code": "recovery_preview_unavailable",
+                "summary": "恢复预览不可用，未修改任何文件。",
+            }
+
+
+def apply_partial_recovery(
+    ctx: dict,
+    plan_id: str,
+    *,
+    expected_operation_id: str = "",
+    check_subsequent_conflict=None,
+) -> dict:
+    """Re-verify recovery plan under file lock and commit an independent undoable compensation op."""
+    use_posix = _use_posix_dirfd()
+    root = ctx["root"]
+    data = ctx["dataDir"]
+    limit = _WEB_FILE_LIMIT if _web_project(ctx) else _LIMIT
+    active = ctx.get("context_ok")
+    if callable(active) and not active():
+        return {"ok": False, "verified": False, "mutated": False, "code": "context_changed", "summary": "工程或会话已变化，已取消局部恢复写入。"}
+    ids = [ctx.get(k) for k in ("projectId", "sessionId", "runId", "callId")]
+    if not all(x is not None and str(x).strip() for x in ids):
+        return {"ok": False, "verified": False, "mutated": False, "code": "missing_operation_identifiers", "summary": "缺少操作标识，已取消局部恢复写入。"}
+
+    with ExitStack() as stack:
+        try:
+            info = root.stat()
+            op_scope = _hash(str(root), info.st_dev, info.st_ino, *ids[:2])
+            rec_storage = _recovery_storage_dir(stack, data)
+            plan = _recovery_plan_load(rec_storage, plan_id, op_scope)
+            if (
+                plan.get("projectId") != str(ctx["projectId"])
+                or plan.get("sessionId") != str(ctx["sessionId"])
+            ):
+                return {"ok": False, "verified": False, "mutated": False, "code": "scope_mismatch", "summary": "恢复计划归属与当前工程或会话不匹配，已拒绝写入。"}
+            source_op_id = str(plan.get("sourceOperationId") or "")
+            if expected_operation_id and expected_operation_id != source_op_id:
+                return {"ok": False, "verified": False, "mutated": False, "code": "operation_mismatch", "summary": "指定的 operationId 与恢复计划不匹配，已拒绝写入。"}
+
+            path = str(plan.get("path") or "")
+            parts = _parts(path)
+            filename = parts[-1]
+            op_storage = data / ".project-ops"
+            op_storage.mkdir(mode=0o700, parents=True, exist_ok=True)
+            folder = _directory(stack, op_storage, [], data)
+            if use_posix:
+                _require(os.fstat(folder).st_mode & 0o077 == 0, "Operation storage must be private")
+
+            # Deterministic compensation undo token keyed by (scope, plan_id) for crash-safe idempotency.
+            comp_token = "project_" + _hash("recovery_apply", op_scope, plan_id)[:32]
+            existing_comp = _record(folder, comp_token, op_scope)
+
+            if not use_posix:
+                directory = _directory(stack, root, parts[:-1], data)
+                _win_lock_path(op_storage, str((directory / filename).resolve(strict=False)), stack)
+            else:
+                try:
+                    directory = _directory(stack, root, parts[:-1], data)
+                except FileNotFoundError:
+                    return {"ok": False, "verified": False, "mutated": False, "code": "file_missing", "target": path, "summary": "目标文件已缺失，已取消恢复写入。"}
+
+            # Idempotency check across replays AND process restarts!
+            if plan.get("state") == "applied" or existing_comp is not None:
+                live_snap = _snapshot_raw(directory, filename, max_bytes=limit)
+                expected_after = (existing_comp or {}).get("after") or plan.get("appliedAfterVersion")
+                if plan.get("state") != "applied" and existing_comp is not None:
+                    plan["state"] = "applied"
+                    plan["appliedUndoToken"] = comp_token
+                    plan["appliedAfterVersion"] = existing_comp.get("after")
+                    plan["appliedAt"] = plan.get("appliedAt") or time.time()
+                    _recovery_plan_write_atomic(rec_storage, plan_id, plan)
+                if live_snap.get("ok") and expected_after and live_snap.get("version") == expected_after:
+                    return {
+                        "ok": True,
+                        "verified": True,
+                        "mutated": False,
+                        "replayed": True,
+                        "alreadyApplied": True,
+                        "status": "verified",
+                        "mode": "apply",
+                        "target": path,
+                        "path": path,
+                        "version": expected_after,
+                        "recoveryPlanId": plan_id,
+                        "compensatesOperationId": source_op_id,
+                        "summary": f"恢复计划 {plan_id} 已应用且当前版本一致，未重复写入。",
+                    }
+                return {
+                    "ok": False,
+                    "verified": False,
+                    "mutated": False,
+                    "replayed": True,
+                    "alreadyApplied": True,
+                    "code": "recovery_plan_already_used",
+                    "target": path,
+                    "recoveryPlanId": plan_id,
+                    "compensatesOperationId": source_op_id,
+                    "summary": f"恢复计划 {plan_id} 已被使用，且当前文件版本已变化，拒绝重复应用。",
+                }
+
+            if time.time() > float(plan.get("expiresAt") or 0):
+                return {
+                    "ok": False,
+                    "verified": False,
+                    "mutated": False,
+                    "code": "recovery_plan_expired",
+                    "target": path,
+                    "recoveryPlanId": plan_id,
+                    "summary": "恢复预览已过期，请重新执行 preview 并让用户确认。",
+                }
+
+            if callable(active) and not active():
+                return {"ok": False, "verified": False, "mutated": False, "code": "context_changed", "summary": "工程或会话已变化，已取消局部恢复写入。"}
+
+            # Acquire exclusive file lock on POSIX before reading & validating Z.
+            if use_posix:
+                try:
+                    info_f = os.stat(filename, dir_fd=directory, follow_symlinks=False)
+                    if not stat.S_ISREG(info_f.st_mode) or info_f.st_nlink != 1:
+                        return {"ok": False, "verified": False, "mutated": False, "code": "file_unavailable", "target": path, "summary": "目标文件不可用，已取消恢复写入。"}
+                    lock_fd = os.open(filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+                    stack.callback(os.close, lock_fd)
+                    _fcntl.flock(lock_fd, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+                except FileNotFoundError:
+                    return {"ok": False, "verified": False, "mutated": False, "code": "file_missing", "target": path, "summary": "目标文件已缺失，已取消恢复写入。"}
+
+            current_snap = _snapshot_raw(directory, filename, max_bytes=limit)
+            if not current_snap.get("exists"):
+                return {"ok": False, "verified": False, "mutated": False, "code": "file_missing", "target": path, "summary": "目标文件已缺失，已取消恢复写入。"}
+            if not current_snap.get("ok"):
+                return {"ok": False, "verified": False, "mutated": False, "code": str(current_snap.get("error") or "encoding_mismatch"), "target": path, "summary": "目标文件编码或状态异常，已保留当前文件。"}
+
+            cur_version = current_snap["version"]
+            cur_sha = hashlib.sha256(current_snap["rawBytes"]).hexdigest()
+            if cur_version != plan.get("baseVersion") or cur_sha != plan.get("baseSha256"):
+                return {
+                    "ok": False,
+                    "verified": False,
+                    "mutated": False,
+                    "code": "recovery_base_version_changed",
+                    "target": path,
+                    "recoveryPlanId": plan_id,
+                    "expectedBaseVersion": plan.get("baseVersion"),
+                    "currentVersion": cur_version,
+                    "summary": "预览后文件再次发生变化，已拒绝应用旧恢复计划并保留当前文件。",
+                }
+
+            source_undo_token = str(plan.get("sourceUndoToken") or "")
+            original = _record(folder, source_undo_token, op_scope)
+            if not original:
+                return {"ok": False, "verified": False, "mutated": False, "code": "missing_trusted_baseline", "target": path, "summary": "源操作的可信基线已不存在，已取消恢复写入。"}
+
+            sub_conflict = (
+                check_subsequent_conflict(path, source_op_id)
+                if callable(check_subsequent_conflict)
+                else None
+            )
+            if sub_conflict:
+                return {
+                    "ok": False,
+                    "verified": False,
+                    "mutated": False,
+                    "code": "subsequent_ai_write_conflict",
+                    "target": path,
+                    "summary": "源操作之后存在未撤回或状态未知的后续 AI 写入，已拒绝局部恢复。",
+                }
+
+            analysis = _compute_three_way_partial_recovery(original, current_snap, path=path, max_bytes=limit)
+            if not analysis.get("partialRecoveryEligible"):
+                reason = str(analysis.get("cannotRecoverReason") or "recovery_not_eligible")
+                return {
+                    "ok": False,
+                    "verified": False,
+                    "mutated": False,
+                    "code": reason,
+                    "target": path,
+                    "summary": f"锁内复核未通过（原因：{reason}），已保留当前文件不变。",
+                }
+            if analysis["candidateDigest"] != plan.get("candidateDigest"):
+                return {
+                    "ok": False,
+                    "verified": False,
+                    "mutated": False,
+                    "code": "recovery_candidate_mismatch",
+                    "target": path,
+                    "summary": "锁内重算的候选差异与预览不一致，已取消恢复写入。",
+                }
+
+            z_text = current_snap["content"]
+            z_prime = analysis["candidateContent"]
+            mode = current_snap["mode"]
+            temp, after = _stage(directory, z_prime, mode, stack, max_bytes=limit)
+
+            # Re-check context right before commit boundary!
+            boundary_cb = ctx.get("_checkCommitBoundary")
+            if callable(boundary_cb):
+                abort = boundary_cb()
+                if abort is not None:
+                    return {
+                        "ok": False,
+                        "verified": False,
+                        "mutated": False,
+                        "code": str(abort.get("code") or "context_changed"),
+                        "target": path,
+                        "summary": str(abort.get("summary") or "工程或会话已变化，已取消局部恢复写入。"),
+                    }
+            if callable(active) and not active():
+                return {"ok": False, "verified": False, "mutated": False, "code": "context_changed", "summary": "工程或会话已变化，已取消局部恢复写入。"}
+
+            comp_digest = _hash("operation.recover", plan_id, cur_version, analysis["candidateDigest"])
+            _prepare(
+                folder,
+                comp_token,
+                dict(
+                    scope=op_scope,
+                    digest=comp_digest,
+                    tool="operation.recover",
+                    path=path,
+                    before=z_text,
+                    baseVersion=cur_version,
+                    logical=cur_version,
+                    after=after,
+                    afterSha256=analysis["candidateDigest"],
+                    compensatesOperationId=source_op_id,
+                    compensatesUndoToken=source_undo_token,
+                    recoveryPlanId=plan_id,
+                ),
+            )
+
+            live = _directory(stack, root, parts[:-1], data)
+            _require(_read(live, temp, max_bytes=limit)[1] == after, "Staged file changed")
+            dir_stat = os.fstat(directory) if use_posix else os.lstat(directory)
+            live_stat = os.fstat(live) if use_posix else os.lstat(live)
+            _require(
+                os.path.samestat(dir_stat, live_stat) and _snapshot(live, filename, max_bytes=limit)[1] == cur_version,
+                "File changed before commit",
+            )
+
+            if use_posix:
+                live_path = _dir_path_verified(root, parts[:-1], live)
+                backup_path = live_path / (".gc-recbak-" + secrets.token_hex(8))
+                try:
+                    swap_res = _protected_swap_with_verification(
+                        src=live_path / temp,
+                        dst=live_path / filename,
+                        backup_path=backup_path,
+                        expected_before_sha256=hashlib.sha256(z_text.encode("utf-8")).hexdigest(),
+                        expected_after_sha256=hashlib.sha256(z_prime.encode("utf-8")).hexdigest(),
+                        data_dir=data,
+                        rel_path=path,
+                        max_bytes=limit,
+                    )
+                finally:
+                    with suppress(FileNotFoundError, OSError):
+                        if backup_path.exists():
+                            os.unlink(str(backup_path))
+                if not swap_res.get("ok"):
+                    return {
+                        "ok": False,
+                        "verified": False,
+                        "mutated": bool(swap_res.get("partial")),
+                        "status": "partial" if swap_res.get("partial") else "rejected",
+                        "code": "STAGING_CONFLICT",
+                        "target": path,
+                        "summary": f"局部恢复写入期间检测到外部并发修改，已保留外部内容：{path}",
+                    }
+                os.fsync(live)
+            else:
+                src_temp = live / temp
+                dst_file = live / filename
+                _require(not _is_reparse_or_link(dst_file), "Symlink or junction rejected")
+                backup_path = live / (".gc-recbak-" + secrets.token_hex(8))
+                try:
+                    swap_res = _protected_swap_with_verification(
+                        src=src_temp,
+                        dst=dst_file,
+                        backup_path=backup_path,
+                        expected_before_sha256=hashlib.sha256(z_text.encode("utf-8")).hexdigest(),
+                        expected_after_sha256=hashlib.sha256(z_prime.encode("utf-8")).hexdigest(),
+                        data_dir=data,
+                        rel_path=path,
+                        max_bytes=limit,
+                    )
+                finally:
+                    with suppress(FileNotFoundError, OSError):
+                        if backup_path.exists():
+                            os.unlink(str(backup_path))
+                if not swap_res.get("ok"):
+                    return {
+                        "ok": False,
+                        "verified": False,
+                        "mutated": bool(swap_res.get("partial")),
+                        "status": "partial" if swap_res.get("partial") else "rejected",
+                        "code": "STAGING_CONFLICT",
+                        "target": path,
+                        "summary": f"局部恢复写入期间检测到外部并发修改，已保留外部内容：{path}",
+                    }
+
+            actual, observed, _ = _snapshot(live, filename, max_bytes=limit)
+            _require(actual == z_prime and observed == after, "Readback conflict")
+            written_bytes = len(z_prime.encode("utf-8"))
+            changed_lines_meta, change_summary_meta = _build_write_change_metadata(
+                "operation.recover", path, z_text, actual, cur_version, after, written_bytes
+            )
+
+            plan["state"] = "applied"
+            plan["appliedUndoToken"] = comp_token
+            plan["appliedAfterVersion"] = after
+            plan["appliedAt"] = time.time()
+            plan["appliedOperationId"] = str(ctx.get("callId") or "")
+            _recovery_plan_write_atomic(rec_storage, plan_id, plan)
+
+            if _web_project(ctx):
+                try:
+                    from .web import emit_web_preview_event
+
+                    emit_web_preview_event(str(ctx.get("projectId") or ""), "source_changed", root=root)
+                except Exception:
+                    pass
+
+            return {
+                "ok": True,
+                "verified": True,
+                "mutated": True,
+                "status": "verified",
+                "mode": "apply",
+                "target": path,
+                "path": path,
+                "baseVersion": cur_version,
+                "version": after,
+                "writtenBytes": written_bytes,
+                "changedLines": changed_lines_meta,
+                "changeSummary": change_summary_meta,
+                "diffPreview": analysis["diffPreview"],
+                "preservedManualEdits": analysis["preservedManualEdits"],
+                "revertedLineRange": analysis["revertedLineRange"],
+                "recoveryPlanId": plan_id,
+                "compensatesOperationId": source_op_id,
+                "_internalUndoToken": comp_token,
+                "summary": (
+                    f"已核对完成 {path} 的局部补偿恢复（关联原操作 {source_op_id}），"
+                    "全部人工修改已逐字节保留，且本笔补偿操作可独立撤回至人工编辑版。"
+                ),
+            }
+        except _ProjectError as exc:
+            return {
+                "ok": False,
+                "verified": False,
+                "mutated": False,
+                "code": exc.error_code,
+                "summary": str(exc),
+            }
+        except (_Denied, OSError, ValueError, TypeError, KeyError) as exc:
+            return {
+                "ok": False,
+                "verified": False,
+                "mutated": False,
+                "code": "recovery_apply_rejected",
+                "summary": str(exc) or "局部恢复写入被拒绝，未修改文件。",
+            }
 
 
 def _invoke(name, args, ctx, pending):

@@ -427,24 +427,77 @@ class TestBatchCDeliveryLoop(unittest.IsolatedAsyncioTestCase):
         denied_default = await tasks.invoke(self.agent, "task.resume", {"taskId": tid}, ctx_day2)
         self.assertFalse(denied_default["ok"])
 
-        # Project-scoped inspect discovers Day 1 task + continuity metadata
+        day1_before = self.journal.get_task(tid, session=day1_sid, project=self.project_id)
+        self.assertIsNotNone(day1_before)
+
+        # Project-scoped inspect returns strict cross-session whitelist view + continuationRef (no foreign handles)
         insp = await tasks.invoke(self.agent, "task.inspect", {"scope": "project"}, ctx_day2)
         self.assertTrue(insp["ok"], insp)
-        self.assertEqual(insp["data"]["task"]["id"], tid)
+        insp_json = json.dumps(insp, ensure_ascii=False)
+        self.assertNotIn(tid, insp_json)
+        self.assertNotIn(day1_sid, insp_json)
+        self.assertNotIn("run_day1", insp_json)
+        cross_task = insp["data"]["task"]
+        self.assertEqual(cross_task["title"], "完善主街广场")
+        self.assertTrue(cross_task["crossSession"])
+        self.assertTrue(cross_task["canContinue"])
+        self.assertFalse(cross_task["undoable"])
+        self.assertFalse(cross_task["inheritsApprovals"])
+        self.assertEqual(cross_task["pendingCount"], 1)
+        cref = cross_task["continuationRef"]
+        self.assertTrue(isinstance(cref, str) and cref.startswith("cont_"))
+
         cont = insp["data"]["continuity"]
         self.assertEqual(cont["projectId"], self.project_id)
         self.assertTrue(any(d["draftId"] == draft["draftId"] for d in cont["recentDrafts"]))
-        self.assertTrue(any(e["label"] == "day1_plaza" for e in cont["recentEvidence"]))
+        day1_ev = [e for e in cont["recentEvidence"] if e["label"] == "day1_plaza"]
+        self.assertEqual(len(day1_ev), 1)
+        self.assertEqual(day1_ev[0]["accessStatus"], "requires_rebind")
+        self.assertTrue(day1_ev[0]["rebindRequired"])
+        self.assertNotIn("evidenceId", day1_ev[0])
+        self.assertNotIn("sessionId", day1_ev[0])
 
-        # Project-scoped resume rebinds task to Day 2 session
-        resumed = await tasks.invoke(self.agent, "task.resume", {"scope": "project"}, ctx_day2)
+        # Project-scoped continuation creates a brand-new independent task in Day 2; Day 1 keeps ownership & version
+        resumed = await tasks.invoke(
+            self.agent, "task.resume", {"scope": "project", "continuationRef": cref}, ctx_day2
+        )
         self.assertTrue(resumed["ok"], resumed)
-        self.assertEqual(resumed["data"]["task"]["id"], tid)
-        self.assertEqual(resumed["data"]["task"]["session"], day2_sid)
-        self.assertEqual(resumed["data"]["task"]["status"], "active")
-        self.assertEqual(resumed["data"]["resumedFromSession"], day1_sid)
+        new_task = resumed["data"]["task"]
+        self.assertNotEqual(new_task["id"], tid)
+        self.assertEqual(new_task["session"], day2_sid)
+        self.assertEqual(new_task["status"], "active")
+        self.assertEqual(new_task["completedOps"], [])
+        self.assertEqual(new_task["failedOps"], [])
+        self.assertEqual(new_task["lastRunId"], "")
+        self.assertTrue(resumed["data"]["continued"])
+        self.assertTrue(resumed["data"]["sourcePreserved"])
+        self.assertFalse(resumed["data"]["inheritsApprovals"])
+        self.assertFalse(resumed["data"]["inheritsVerifiedOps"])
+        self.assertNotIn("resumedFromSession", resumed["data"])
 
-        # Cross-project resume must ALWAYS be rejected even with scope='project'
+        # Original Day 1 task ownership, status, and version remain completely unchanged
+        day1_after = self.journal.get_task(tid, session=day1_sid, project=self.project_id)
+        self.assertIsNotNone(day1_after)
+        self.assertEqual(day1_after["session"], day1_sid)
+        self.assertEqual(day1_after["status"], day1_before["status"])
+        self.assertEqual(day1_after["version"], day1_before["version"])
+        self.assertEqual(day1_after["updatedAt"], day1_before["updatedAt"])
+
+        # Repeating the continuation request is idempotent
+        resumed_again = await tasks.invoke(
+            self.agent, "task.resume", {"scope": "project", "continuationRef": cref}, ctx_day2
+        )
+        self.assertTrue(resumed_again["ok"], resumed_again)
+        self.assertTrue(resumed_again["data"]["idempotent"])
+        self.assertEqual(resumed_again["data"]["task"]["id"], new_task["id"])
+
+        # Returning to Day 1 session still sees original task with its own ID
+        day1_insp = await tasks.invoke(self.agent, "task.inspect", {"taskId": tid}, ctx_day1)
+        self.assertTrue(day1_insp["ok"])
+        self.assertEqual(day1_insp["data"]["task"]["id"], tid)
+        self.assertEqual(day1_insp["data"]["task"]["session"], day1_sid)
+
+        # Cross-project resume must ALWAYS be rejected even with scope='project' or continuationRef
         other_sid = self.db.create_session("proj_other", "Other")["id"]
         ctx_other = await self._make_ctx(session_id=other_sid, project_id="proj_other")
         denied_proj = await tasks.invoke(
@@ -454,6 +507,13 @@ class TestBatchCDeliveryLoop(unittest.IsolatedAsyncioTestCase):
             ctx_other,
         )
         self.assertFalse(denied_proj["ok"])
+        denied_ref_proj = await tasks.invoke(
+            self.agent,
+            "task.resume",
+            {"continuationRef": cref, "scope": "project"},
+            ctx_other,
+        )
+        self.assertFalse(denied_ref_proj["ok"])
 
 
 if __name__ == "__main__":
